@@ -2292,6 +2292,7 @@ int main(int argc, char* argv[]) {
         try {
             if (const auto t0 = ParseCommandLineFloatOption(argc, argv, "--timelapse-tod")) {
                 g_app.capture.timelapse_tod = *t0;
+                g_app.capture.timelapse_tod_explicit = true;
             }
         } catch (const std::invalid_argument& error) {
             LUMINUMBRA_CORE_ERROR("Invalid --timelapse-tod value; refusing capture: {}",
@@ -7406,10 +7407,13 @@ int main(int argc, char* argv[]) {
                         authoringPreview.Apply(renderPipeline, authoring.Preview());
                     // Time-lapse day drift: the live clock above rewrites time of day every
                     // frame, so re-apply the capture's drifting value here (frame order,
-                    // like the scene pins). Only the moon camera pins a zero daystep. It runs
-                    // before the scenario pins so a scenario's fixed time of day still wins.
-                    if (g_app.capture.timelapse_frames > 0 &&
-                        (g_app.capture.timelapse_daystep > 0.0f || g_app.capture.timelapse_moon)) {
+                    // like the scene pins). It runs before the scenario pins so a scenario's
+                    // fixed time of day still wins.
+                    if (Luminumbra::TimelapseVista::PinsTimeOfDay(
+                            g_app.capture.timelapse_frames,
+                            g_app.capture.timelapse_daystep,
+                            g_app.capture.timelapse_moon,
+                            g_app.capture.timelapse_tod_explicit)) {
                         renderPipeline.set_time_of_day(g_app.capture.timelapse_tod);
                     }
                     if (g_app.capture.timelapse_moon) {

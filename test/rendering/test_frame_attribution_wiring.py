@@ -2159,12 +2159,11 @@ class FrameAttributionWiring(unittest.TestCase):
         # live clock while a scenario's fixed time of day still beats the drift.
         main = self.main
         live = main.index("renderPipeline.set_time_of_day_hold(false);")
-        start = main.index("if (g_app.capture.timelapse_frames > 0 &&\n", live)
-        drift = compact(block(main[start:], "if (g_app.capture.timelapse_frames > 0 &&"))
-        self.assertEqual(drift, "renderPipeline.set_time_of_day(g_app.capture.timelapse_tod);")
-        self.assertIn("g_app.capture.timelapse_daystep > 0.0f",
-                      main[start:main.index("renderPipeline.set_time_of_day(g_app.capture"
-                                            ".timelapse_tod);", start)])
+        # PinsTimeOfDay holds the policy; client_policy_test covers it.
+        pin = "if (Luminumbra::TimelapseVista::PinsTimeOfDay("
+        start = main.index(pin, live)
+        self.assertEqual(compact(block(main[start:], pin)),
+                         "renderPipeline.set_time_of_day(g_app.capture.timelapse_tod);")
         pins = main.index("scenario_runner->onPreRenderCapturePins();", live)
         self.assertLess(start, pins)
 
