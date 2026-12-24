@@ -28,6 +28,7 @@
 #include <cmath>
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 
@@ -133,42 +134,70 @@ glm::vec3 Metres(const std::array<std::int64_t, 3>& mm) {
             static_cast<float>(static_cast<double>(mm[2]) / 1000.0)};
 }
 
-// The local body's sounds. The body controller decides when a foot or the whole body
-// strikes the ground and when an action starts; this only names the surface under it.
-// Live play only, never in scenario captures.
-void UpdatePlayerFootsteps(ClientAppContext& app,
-                           FrameAudioState& audio,
-                           GameState currentState,
-                           Luminumbra::Client::IAudioManager* audioManager,
-                           Luminumbra::world::GameSession* gameSession,
-                           const ScenarioHarness::RuntimeScenarioConfig& scenario_config,
-                           const BodySoundUpdate& player,
-                           const luminumbra::body::BodyState* body,
-                           float openness) {
-    if (currentState != GameState::IN_GAME || !audioManager || app.hud.paused ||
-        scenario_config.active() || !gameSession || !gameSession->GetWorldSystem())
-        return;
-    for (const auto& event : player.play) {
+// The sounds of one or more bodies. The body controller decides when a foot or the whole
+// body strikes the ground and when an action starts; this only names the surface under it.
+// True when something struck a surface.
+bool PlayBodies(FrameAudioState& audio,
+                IAudioManager& audioManager,
+                const Luminumbra::Systems::SHIELD_WorldSystem& world,
+                const std::vector<luminumbra::body::BodySoundEvent>& events,
+                std::span<const luminumbra::body::BodyState> present,
+                float openness) {
+    bool struck = false;
+    for (const auto& event : events) {
         const glm::vec3 fp = Metres(event.position_mm);
-        const auto step = StepOn(*gameSession->GetWorldSystem(), fp);
+        const auto step = StepOn(world, fp);
         const auto ground = GroundOf(step, audio.world.weather, openness);
         const auto requests = Audio::BodyEventSounds(event, ground, fp);
         // The first request of a strike is the contact itself, on ground or in water.
         bool heard = false;
         for (std::size_t i = 0; i < requests.size(); ++i)
-            heard = (Send(audio, *audioManager, requests[i]) && i == 0) || heard;
+            heard = (Send(audio, audioManager, requests[i]) && i == 0) || heard;
         if (!StrikesSurface(event))
             continue;
         if (!heard && step.event)
-            audioManager->PlayOneShot(step.event, fp);
-        audio.traversalCue = .35f;
+            audioManager.PlayOneShot(step.event, fp);
+        struck = true;
     }
-    if (body) {
-        const glm::vec3 at = Metres(body->position_mm);
-        const auto step = StepOn(*gameSession->GetWorldSystem(), at);
-        const auto ground = GroundOf(step, audio.world.weather, openness);
-        for (const auto& sound : audio.world.motion.Frame(*body, ground, at))
-            Send(audio, *audioManager, sound);
+    for (const auto& body : present) {
+        const glm::vec3 at = Metres(body.position_mm);
+        const auto ground = GroundOf(StepOn(world, at), audio.world.weather, openness);
+        for (const auto& sound : audio.world.motion.Frame(body, ground, at))
+            Send(audio, audioManager, sound);
+    }
+    return struck;
+}
+
+// The local body and those of other players. Live play only, never in scenario captures.
+void UpdatePlayerFootsteps(ClientAppContext& app,
+                           FrameAudioState& audio,
+                           GameState currentState,
+                           float deltaTime,
+                           Luminumbra::Client::IAudioManager* audioManager,
+                           const Luminumbra::Rendering::Camera* camera,
+                           Luminumbra::world::GameSession* gameSession,
+                           const ScenarioHarness::RuntimeScenarioConfig& scenario_config,
+                           const BodySoundUpdate& player,
+                           const luminumbra::body::BodyState* body,
+                           float openness) {
+    const auto arrived = std::exchange(audio.remoteBodies, {});
+    if (currentState != GameState::IN_GAME || !audioManager || app.hud.paused ||
+        scenario_config.active() || !gameSession || !gameSession->GetWorldSystem())
+        return;
+    const auto& world = *gameSession->GetWorldSystem();
+    if (PlayBodies(audio,
+                   *audioManager,
+                   world,
+                   player.play,
+                   body ? std::span(body, 1) : std::span<const luminumbra::body::BodyState>{},
+                   openness))
+        audio.traversalCue = .35f;
+    if (camera) {
+        const auto others = audio.remote.Observe(arrived, camera->Position, deltaTime);
+        if (auto* sounds = audioManager->Sounds())
+            for (const auto& id : others.events.fade)
+                Audio::RejectBodyEvent(*sounds, id);
+        PlayBodies(audio, *audioManager, world, others.events.play, others.present, openness);
     }
 }
 
@@ -215,12 +244,13 @@ void UpdateListenerWeather(EnvironmentalAudioSystem& environment,
 }
 
 // Objects near the listener that can burn, in their state of this frame.
+// `fires` holds those other systems reported.
 std::vector<Audio::FireSource> FiresNear(const entt::registry& registry,
-                                         const glm::vec3& listener) {
+                                         const glm::vec3& listener,
+                                         std::vector<Audio::FireSource> fires) {
     using namespace Luminumbra::Components;
     // Embers fade over their last ten seconds.
     constexpr float kFadingEmberTicks = 300.0f;
-    std::vector<Audio::FireSource> fires;
     const auto view = registry.view<const CombustibleComponent, const TransformComponent>();
     for (const auto entity : view) {
         const auto& at = view.get<const TransformComponent>(entity).position;
@@ -241,7 +271,8 @@ std::vector<Audio::FireSource> FiresNear(const entt::registry& registry,
                          .embers = prop ? std::min(1.0f,
                                                    static_cast<float>(prop->ember_ticks_remaining) /
                                                        kFadingEmberTicks)
-                                        : 0.0f});
+                                        : 0.0f,
+                         .heat = prop ? static_cast<float>(prop->heat_milli) / 1000.0f : 0.0f});
     }
     return fires;
 }
@@ -286,6 +317,7 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
                             Luminumbra::world::GameSession* gameSession,
                             Luminumbra::Rendering::RenderPipeline& renderPipeline,
                             const ScenarioHarness::RuntimeScenarioConfig& scenario_config) {
+    auto reportedFires = std::exchange(audio.world.fires, {});
     if (currentState == GameState::IN_GAME && audioManager && camera && !app.hud.paused &&
         gameSession) {
         const glm::vec3 pc = camera->Position;
@@ -306,11 +338,13 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
                               poll,
                               gameSession->GetPhysicsSystem() != nullptr,
                               audio.world.weather);
-        const float openness = envAudio->CurrentAcousticEstimate().openness;
+        const auto& surroundings = envAudio->CurrentAcousticEstimate();
+        const float openness = surroundings.openness;
         for (const auto& sound : Audio::SurroundingSounds(
                  {.position = pc,
                   .openness = openness,
-                  .underwater = world && world->IsUnderwater(Vec3(pc.x, pc.y, pc.z))},
+                  .underwater = world && world->IsUnderwater(Vec3(pc.x, pc.y, pc.z)),
+                  .opening = surroundings.open_direction},
                  audio.world.weather,
                  audio.world.tree,
                  audio.world.shore))
@@ -322,8 +356,10 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
         }
         const float rainOnFire =
             audio.world.weather.snow ? 0.0f : audio.world.weather.precipitation * openness;
-        for (const auto& sound :
-             audio.world.fire.Frame(FiresNear(gameSession->GetRegistry(), pc), pc, rainOnFire))
+        for (const auto& sound : audio.world.fire.Frame(
+                 FiresNear(gameSession->GetRegistry(), pc, std::move(reportedFires)),
+                 pc,
+                 rainOnFire))
             Send(audio, *audioManager, sound);
         audio.hum.update(
             *audioManager, renderPipeline.prepared_landmarks(), audio.traversalCue > 0);
@@ -512,7 +548,9 @@ void UpdateFrameAudio(ClientAppContext& app,
     UpdatePlayerFootsteps(app,
                           audio,
                           currentState,
+                          deltaTime,
                           audioManager,
+                          camera,
                           gameSession,
                           scenario_config,
                           player,

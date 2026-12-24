@@ -78,6 +78,9 @@ struct AcousticEnvironmentEstimate {
     Materials::BandValues band_absorption{0.20f, 0.20f, 0.20f};
     std::uint32_t valid_samples = 0u;
     std::uint32_t hit_samples = 0u;
+    // Mean direction of the probes that met nothing. Zero when all or none did; its
+    // length says how much the openings lie on one side.
+    glm::vec3 open_direction{0.0f};
 };
 
 struct AcousticReverbParameters {

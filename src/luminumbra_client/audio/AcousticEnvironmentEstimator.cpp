@@ -323,6 +323,7 @@ AcousticEnvironmentEstimate AcousticEnvironmentEstimator::ComputeRawEstimate() c
     std::uint32_t upper_hit_count = 0u;
     float hit_distance_sum = 0.0f;
     Materials::BandValues absorption_sum{0.0f, 0.0f, 0.0f};
+    glm::vec3 open_sum{0.0f};
 
     for (std::size_t i = 0; i < m_slots.size(); ++i) {
         const ProbeSlot& slot = m_slots[i];
@@ -343,6 +344,8 @@ AcousticEnvironmentEstimate AcousticEnvironmentEstimator::ComputeRawEstimate() c
             for (std::size_t band = 0; band < Materials::kAcousticBandCount; ++band) {
                 absorption_sum[band] += slot.absorption[band];
             }
+        } else {
+            open_sum += m_directions[i];
         }
     }
 
@@ -355,6 +358,9 @@ AcousticEnvironmentEstimate AcousticEnvironmentEstimator::ComputeRawEstimate() c
                                   static_cast<float>(Materials::kAcousticBandCount);
         return estimate;
     }
+
+    if (hit_count > 0u && hit_count < valid_count)
+        estimate.open_direction = open_sum / static_cast<float>(valid_count - hit_count);
 
     const float raw_miss = 1.0f - static_cast<float>(hit_count) / static_cast<float>(valid_count);
     const float upper_miss =
@@ -483,6 +489,8 @@ AcousticReverbParameters AcousticEnvironmentEstimator::Update(const glm::vec3& l
             m_smoothed_estimate.room_size_m / m_config.reference_large_room_m, 0.0f, 1.0f);
         m_smoothed_estimate.openness = std::clamp(
             Lerp(m_smoothed_estimate.openness, m_raw_estimate.openness, alpha), 0.0f, 1.0f);
+        m_smoothed_estimate.open_direction =
+            glm::mix(m_smoothed_estimate.open_direction, m_raw_estimate.open_direction, alpha);
         for (std::size_t band = 0; band < Materials::kAcousticBandCount; ++band) {
             m_smoothed_estimate.band_absorption[band] =
                 ClampAbsorption(Lerp(m_smoothed_estimate.band_absorption[band],

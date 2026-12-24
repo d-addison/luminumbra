@@ -61,11 +61,15 @@ public:
     void UnknownMaterial(const std::string& id);
     // While no event is approved yet every name is missing, which is not worth a log line.
     void MissingEvent(const std::string& name, bool log);
+    void AwaitingRecording(const std::string& event);
     [[nodiscard]] const std::set<std::string>& UnknownMaterials() const noexcept {
         return m_materials;
     }
     [[nodiscard]] const std::set<std::string>& MissingEvents() const noexcept {
         return m_events;
+    }
+    [[nodiscard]] const std::set<std::string>& AwaitedRecordings() const noexcept {
+        return m_awaited;
     }
     // Names added since the last call, as sentences for the log.
     [[nodiscard]] std::vector<std::string> TakeNew();
@@ -73,11 +77,12 @@ public:
 private:
     std::set<std::string> m_materials;
     std::set<std::string> m_events;
+    std::set<std::string> m_awaited;
     std::vector<std::string> m_new;
 };
 
-// True when the sound engine has a sound for the request and now decides about it.
-// An older recording of the same thing must then stay silent.
+// True when the sound engine has the event and now decides about it. An older recording
+// of the same thing must then stay silent, also while the event awaits its recording.
 bool SendWorldSound(SoundMixer* sounds,
                     const Materials::PhysicalMaterialRegistry* materials,
                     const WorldSound& sound,
@@ -97,7 +102,8 @@ bool SendWorldSound(SoundMixer* sounds,
 void RejectBodyEvent(SoundMixer& sounds, const luminumbra::body::BodySoundId& id);
 
 // Sounds that last as long as the body's state: sliding, moving on a ladder or
-// wall, and breathing when tired. Request them every frame.
+// wall, air rushing past in fast flight or a long fall, and breathing when tired.
+// Request them every frame, for any number of bodies.
 class BodyMotionSounds {
 public:
     [[nodiscard]] std::vector<WorldSound> Frame(const luminumbra::body::BodyState& state,
@@ -105,7 +111,7 @@ public:
                                                 const glm::vec3& at);
 
 private:
-    bool m_uses_stamina = false; // Bodies without stamina report zero forever.
+    std::set<std::uint64_t> m_uses_stamina; // Bodies without stamina report zero forever.
 };
 
 // An animal's foot on the ground, or in water deeper than its paws.
@@ -123,6 +129,8 @@ struct ListenerPlace {
     glm::vec3 position{0.0f};
     float openness = 1.0f; // 0 enclosed, 1 open sky; measured around the listener.
     bool underwater = false;
+    // Towards the open side of a sheltered place; shorter the more evenly it is open.
+    glm::vec3 opening{0.0f};
 };
 
 struct TreeHeard {
@@ -160,6 +168,7 @@ struct FireSource {
     float fuel = 0.0f; // Fractions in [0, 1].
     float moisture = 0.0f;
     float embers = 0.0f;
+    float heat = 0.0f; // Of the flame, or of an object that has not caught yet.
 };
 
 // Follows objects that can burn. An object first seen burning is heard burning,
@@ -274,6 +283,9 @@ struct WorldSoundState {
     WeatherHeard weather;
     std::optional<TreeHeard> tree;
     std::optional<glm::vec3> shore;
+    // Fires that are not burning objects of the registry, such as a camp fire. Hand in
+    // all of them every frame; whoever owns the fire fills this before the frame's audio.
+    std::vector<FireSource> fires;
     // Handed in by other parts of the client before the frame's audio. Dropped if it is silent.
     std::vector<WorldSound> handed;
 };

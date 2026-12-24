@@ -78,6 +78,7 @@ set(CLIENT_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/audio/SteamAudioBackend.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/ThunderPropagation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/WorldSounds.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/BodyActionSounds.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/MiniaudioManager.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/MiniaudioOutputDevice.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/PropAudio.cpp
@@ -111,6 +112,7 @@ set(CLIENT_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/player/BodyFeedback.cpp
     ${CMAKE_CURRENT_LIST_DIR}/player/FreeCamera.cpp
     ${CMAKE_CURRENT_LIST_DIR}/player/BodySounds.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/player/RemoteBodySounds.cpp
     ${CMAKE_CURRENT_LIST_DIR}/player/LocalBodyHost.cpp
     ${CMAKE_CURRENT_LIST_DIR}/player/PlayerCommands.cpp
 
