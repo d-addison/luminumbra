@@ -35,7 +35,7 @@ copies of worlds before loading them with changed data.
 ## Models and kits
 
 See [Authoring recipes](authoring-recipes.md), [Parts library](parts-library.md),
-[Prop kit contract](prop-kit-contract.md) and
+[Prop kit contract](@ref prop-kit-contract) and
 [Static mesh import](static-mesh-import.md).
 
 ## Scripting and native code

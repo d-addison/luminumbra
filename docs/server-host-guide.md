@@ -21,7 +21,7 @@ server**:
 | `--crash-dir <path>` | `LUMINUMBRA_CRASH_DIR`, else `logs/crash` | Crash report directory |
 
 A packaged server writes worlds to the user data directory (see the
-[Player Guide](player-guide.md)) and refuses to start without
+[Player Guide](@ref player-guide)) and refuses to start without
 one.
 
 ## Run a world locally
@@ -67,6 +67,6 @@ refuses a client whose seed, preset or systems configuration differs; see
 
 ## Server discovery
 
-[Server Discovery](server-discovery.md) describes library code and an optional
+[Server Discovery](@ref server-discovery) describes library code and an optional
 directory service. The server does not advertise itself. **Planned:** server
 browsing in the game.

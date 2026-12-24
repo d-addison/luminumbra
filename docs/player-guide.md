@@ -8,7 +8,7 @@ than the source: check the release notes for the version you run.
 
 - Packaged builds, where a release publishes them, are on the repository's
   releases page. Read that release's notes and known issues first.
-- From source, follow the [README](../README.md): build, fetch the game assets
+- From source, follow the repository `README.md`: build, fetch the game assets
   with `tools/assets/acquire.py`, then run `luminumbra_client_app`.
 - The renderer uses OpenGL. AMD and Intel GPUs are **untested**.
 - No full Windows qualification is run before 1.0, so expect rougher edges on

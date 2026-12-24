@@ -16,9 +16,9 @@ can jump directly to the relevant architecture contract, authoring workflow, or 
 | [Known Limitations](known-limitations.md) | Current boundaries and explicitly deferred capabilities |
 | [Roadmap](roadmap.md) | Milestone scope and release tracking ([Generated dependency graph](roadmap-generated.md)) |
 | [Doxygen Main Page](index.md) | Landing page for the generated C++ API reference |
-| [Player Guide](player-guide.md) | Starting, controls, saves and current limits |
-| [Server Host Guide](server-host-guide.md) | What the headless server can and cannot do |
-| [Modder Guide](modder-guide.md) | What exists for modding today, and what is planned |
+| [Player Guide](@ref player-guide) | Starting, controls, saves and current limits |
+| [Server Host Guide](@ref server-host-guide) | What the headless server can and cannot do |
+| [Modder Guide](@ref modder-guide) | What exists for modding today, and what is planned |
 
 ---
 
@@ -32,8 +32,8 @@ can jump directly to the relevant architecture contract, authoring workflow, or 
 | [Far-World Horizon v2](far-world-horizon-v2.md) | Horizon ladder, far-volume generation, meshing, reconciliation, and memory budgets |
 | [Pristine Far Pages](@ref far-pristine-pages) | Count-bounded cave depth extensions and pristine terrain pages |
 | [Far Authority Overlay](far-authority-overlay.md) | `FSV1` byte layout, limits, and refusal table for edit-baked far bricks |
-| [Far-range audit](far-range-audit.md) | What limits views beyond 16 km, and a proposed order of work |
-| [DirectStorage comparison](directstorage-comparison.md) | Unmeasured paper study of streaming I/O changes |
+| [Far-range audit](@ref far-range-audit) | What limits views beyond 16 km, and a proposed order of work |
+| [DirectStorage comparison](@ref directstorage-comparison) | Unmeasured paper study of streaming I/O changes |
 | [Terrain Resolution Options](development/terrain-resolution-options.md) | Band-limited presets and half-metre authoritative grid comparison |
 
 ---

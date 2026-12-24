@@ -27,7 +27,7 @@ publication order remains a deterministic function of simulation inputs.
 - [Architecture](architecture.md) — layer ownership and dependency boundaries.
 - [Development and testing](development.md) — toolchains, CMake presets, test tiers, and local validation.
 - [Known limitations](known-limitations.md) — honest inventory of current engine boundaries.
-- [Player guide](player-guide.md), [server host guide](server-host-guide.md), [modder guide](modder-guide.md) — what works today and what is planned.
+- [Player guide](@ref player-guide), [server host guide](@ref server-host-guide), [modder guide](@ref modder-guide) — what works today and what is planned.
 - [Generated roadmap](roadmap-generated.md) — milestone dependency graph (`tools/roadmap/generate_roadmap.py`).
 
 ### World, Terrain & Distant Simulation
@@ -36,8 +36,8 @@ publication order remains a deterministic function of simulation inputs.
 - [Distant world and distant simulation contract](distant-world.md) — 16 km volumetric far representation, active regions, and performance contract.
 - [Pristine terrain pages and the 16 km ladder](@ref far-pristine-pages) — count-bounded cave depth extensions.
 - [Far authority overlay](far-authority-overlay.md) — `FSV1` byte layout, limits, and refusal table for edit-baked far bricks.
-- [Far-range audit](far-range-audit.md) — limits beyond 16 km and a proposed order of work.
-- [DirectStorage comparison](directstorage-comparison.md) — unmeasured paper study of streaming I/O.
+- [Far-range audit](@ref far-range-audit) — limits beyond 16 km and a proposed order of work.
+- [DirectStorage comparison](@ref directstorage-comparison) — unmeasured paper study of streaming I/O.
 
 ### Rendering, Authoring & Verification
 - [Rendering backend proposal](@ref rendering-backend-proposal) — production API comparison and staged OpenGL migration parity gates.
