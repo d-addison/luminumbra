@@ -13,6 +13,7 @@ uniform uvec4 u_diagnosticIds;
 in VS_OUT {
     vec3 world_pos;
     vec3 world_normal;
+    float body; // see water.vert
 } fs_in;
 
 // --- Textures ---
@@ -384,6 +385,9 @@ void main()
     float shore_patches = smoothstep(0.50, 0.72, foam_sparkle);
     float foam_factor = clamp(shoreline_band * shore_patches * (0.25 + 0.75 * foam_wave)
                               + flow_foam * 0.5, 0.0, 0.65);
+    // Surf needs a body of water behind it. On a film the band is wider than
+    // the puddle, so the foam would paint the whole cell white.
+    foam_factor *= fs_in.body;
     // Foam is bright wind-whipped froth lit by the sky/sun; it is NOT emissive.
     // The base colour is near-white (luminance ~0.95), so without dimming it was
     // the brightest thing in a night frame -- the self-lit cyan-white shore band
@@ -417,7 +421,8 @@ void main()
     // Refraction already includes the bed. Use straight alpha for shore
     // coverage and retain the translucent pass's 0.97 ceiling so the
     // unfiltered scene contributes only a small fraction under full cover.
-    float alpha = 0.97 * mix(smoothstep(0.0, 0.15, water_depth), 1.0, foam_factor);
+    // A film thins out to bare wet ground instead of ending at its cell edge.
+    float alpha = 0.97 * mix(smoothstep(0.0, 0.15, water_depth), 1.0, foam_factor) * fs_in.body;
     o_frag_color = vec4(final_color, alpha);
 #ifdef LUMIN_DIAG_IDS
     gDiagnosticIds = u_diagnosticIds;

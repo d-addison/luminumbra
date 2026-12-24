@@ -6340,6 +6340,15 @@ TEST(RenderSmokeTest, DistantWaterStillUsesOpaqueTerrainDepthAndRejectsDryGround
     const auto rim = pond(.45f, {.45f, .12f, .30f}, .9f);
     RecordProperty("bank_pink", std::to_string(std::min(rim.r, rim.b) - rim.g));
     EXPECT_LE(std::min(rim.r, rim.b) - rim.g, .015f) << "pink bank bleeds through the shallows";
+    // A film on dry ground must fade out, not paint a pale slab up to its cell edge.
+    const float open = bed(-1.f).a;
+    glVertexAttrib3f(1, .5f, 1, 0);
+    const float thin = bed(-1.f).a;
+    glVertexAttrib3f(1, 1, 1, 0);
+    const float film = bed(-1.f).a;
+    EXPECT_GT(open, .9f);
+    EXPECT_NEAR(thin, open * .5f, .02f);
+    EXPECT_LT(film, .01f) << "a thin film paints a slab over the ground";
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
     glDeleteProgram(program);
 }

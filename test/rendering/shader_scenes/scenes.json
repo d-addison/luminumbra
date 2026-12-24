@@ -220,7 +220,7 @@
     "res/shaders/froxel_inject.comp": "8579225e25e0fa6ad760d9ee92e77829609c9e5dd5b24e2f277eeb147a96752a",
     "res/shaders/skinned_mesh.vert": "3d786b081cba4613d127a0057bad9ff73ad2ddc137e4b57577abd9cb73b84fb3",
     "res/shaders/shadow_map.vert": "f9a9a017950dd91b25966945b77ceb6fe5fe79fad1d17c4f06d9bf8703e30fe3",
-    "res/shaders/water.frag": "8c62480441f158dfd9966e145d9418772fd0c5b5206006280ebff4c1951e448b",
+    "res/shaders/water.frag": "8e4a47ce668479ce9c5fb6e7c68440b1d970bb4c4289abc7cf163016dc6555f5",
     "res/shaders/volumetric_lighting.frag": "b1bb6eede60b8de16974a0223f97588d977e93e35472fc50383f8ce3ac0aaeb3"
   },
   "schema": 3,
