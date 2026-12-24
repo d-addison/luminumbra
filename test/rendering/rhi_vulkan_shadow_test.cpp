@@ -399,9 +399,9 @@ TEST_F(RhiVulkanShadow, MatchesAuthoredModels) {
         draw.key = {"instance", "node", std::uint32_t(snapshot->draws.size())};
         draw.mesh = shape;
         draw.material = surface;
-        for (const std::size_t i : {0, 5, 10, 15})
+        for (const std::size_t i : {0u, 5u, 10u, 15u})
             draw.model[i] = 1;
-        for (const std::size_t i : {0, 4, 8})
+        for (const std::size_t i : {0u, 4u, 8u})
             draw.normal[i] = 1;
         snapshot->draws.push_back(std::move(draw));
     }

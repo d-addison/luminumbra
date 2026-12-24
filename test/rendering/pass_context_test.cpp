@@ -4023,10 +4023,12 @@ TEST(PassContext, GpuTimerPollHalvesAvailabilityCallsWithoutReadingPendingQuerie
     EXPECT_EQ(polls, pending_polls);
     EXPECT_FALSE(pending.total_ms);
     std::size_t pending_count = 0;
-    for (const auto& panel : pending.panels) {
-        ASSERT_TRUE(panel);
-        for (std::size_t i = 0; i < panel->metric_count; ++i) {
-            const auto& metric = panel->metrics[i];
+    for (const auto& entry : pending.panels) {
+        if (!entry)
+            FAIL() << "a panel is missing";
+        const auto& panel = *entry;
+        for (std::size_t i = 0; i < panel.metric_count; ++i) {
+            const auto& metric = panel.metrics[i];
             EXPECT_FALSE(metric.value);
             if (metric.availability == luminumbra::core::MetricAvailability::Pending) {
                 ++pending_count;
@@ -4045,12 +4047,14 @@ TEST(PassContext, GpuTimerPollHalvesAvailabilityCallsWithoutReadingPendingQuerie
     const auto invalid = inspector.Observe(timing, timing.observed);
     EXPECT_EQ(polls, single);
     EXPECT_FALSE(invalid.total_ms);
-    for (const auto& panel : invalid.panels) {
-        ASSERT_TRUE(panel);
-        for (std::size_t i = 0; i < panel->metric_count; ++i) {
-            EXPECT_EQ(panel->metrics[i].availability,
+    for (const auto& entry : invalid.panels) {
+        if (!entry)
+            FAIL() << "a panel is missing";
+        const auto& panel = *entry;
+        for (std::size_t i = 0; i < panel.metric_count; ++i) {
+            EXPECT_EQ(panel.metrics[i].availability,
                       luminumbra::core::MetricAvailability::Unavailable);
-            EXPECT_FALSE(panel->metrics[i].value);
+            EXPECT_FALSE(panel.metrics[i].value);
         }
     }
     const auto off = PerfLeverSwitches::Parse("gpu_timer_poll");
