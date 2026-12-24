@@ -1,4 +1,6 @@
 #include "../../BenchmarkGpuQueries.h"
+#include "../ClientBackend.h"
+#include "../PassResources.h"
 #include "LegacyLabels.h"
 #include "LegacyResources.h"
 #include "ResourceTable.h"
@@ -35,6 +37,8 @@ u32 Gl::query_name(TimestampHandle query) {
 }
 
 unsigned Timestamps::counter_bits() {
+    if (without_opengl())
+        return 0;
     GLint bits = 0;
     if (glGetQueryiv)
         glGetQueryiv(GL_TIMESTAMP, GL_QUERY_COUNTER_BITS, &bits);
@@ -42,6 +46,11 @@ unsigned Timestamps::counter_bits() {
 }
 
 bool Timestamps::software_renderer() {
+    if (const auto* client = ClientBackend::current()) {
+        const auto adapter = client->identity();
+        return luminumbra::core::IsSoftwareGlRenderer(adapter.inputs.vendor,
+                                                      adapter.inputs.renderer);
+    }
     const auto identity = [](GLenum field) -> std::string_view {
         const auto* value = glGetString ? glGetString(field) : nullptr;
         return value ? reinterpret_cast<const char*>(value) : "";
@@ -50,6 +59,8 @@ bool Timestamps::software_renderer() {
 }
 
 bool Timestamps::supported() {
+    if (without_opengl())
+        return false;
     // GL_QUERY_RESULT_NO_WAIT is core in 4.4. Never fall back to a waiting read.
     if (!GLAD_GL_VERSION_4_4 || !glQueryCounter || !glGetQueryObjectui64v || !glGetQueryObjectiv ||
         !glGenQueries || !glDeleteQueries || !counter_bits())
@@ -106,7 +117,7 @@ void Timestamps::stamp(Query query) {
 }
 
 void Timestamps::flush() {
-    if (glFlush)
+    if (!without_opengl() && glFlush)
         glFlush();
 }
 

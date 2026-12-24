@@ -15,8 +15,9 @@ target_include_directories(program_binary_cache_test_support PRIVATE ../src)
 add_library(gl_debug_groups_test_support STATIC
     ../src/luminumbra_client/rendering/rhi/gl/DebugGroups.cpp
 )
-target_include_directories(gl_debug_groups_test_support PRIVATE ../src ../src/luminumbra_client)
-target_link_libraries(gl_debug_groups_test_support PRIVATE glad)
+target_include_directories(gl_debug_groups_test_support PRIVATE
+    ../include ../src ../src/luminumbra_client)
+target_link_libraries(gl_debug_groups_test_support PRIVATE glad glm::glm entt)
 luminumbra_configure_first_party_target(gl_debug_groups_test_support)
 
 add_library(far_volume_tile_test_support STATIC
@@ -318,8 +319,8 @@ add_executable(hardware_info_test
     ../src/luminumbra_client/core/HardwareInfo.cpp
     ../src/luminumbra_client/rendering/rhi/gl/AdapterIdentity.cpp
     ../src/luminumbra_common/core/GraphicsPresetClassifier.cpp)
-target_include_directories(hardware_info_test PRIVATE support/hardware_info ../src)
-target_link_libraries(hardware_info_test PRIVATE gtest_main)
+target_include_directories(hardware_info_test PRIVATE support/hardware_info ../include ../src)
+target_link_libraries(hardware_info_test PRIVATE gtest_main glm::glm entt)
 luminumbra_configure_first_party_target(hardware_info_test)
 
 # Client decisions that need neither a window nor a GL context.
@@ -654,6 +655,7 @@ add_executable(common_tests
     common/WorldStreamingState_test.cpp
     persistence/synthetic_save_fixture_test.cpp
     sim/fire_spread_test.cpp
+    sim/fuel_bed_test.cpp
     sim/soil_nutrient_test.cpp
     sim/soil_fire_disease_ordering_test.cpp
     sim/pollination_test.cpp
@@ -717,6 +719,7 @@ target_link_libraries(common_tests PRIVATE
 add_library(server_world_test_support STATIC
     ../src/luminumbra_server/BalancedBodies.cpp
     ../src/luminumbra_server/ServerWorldRunner.cpp
+    ../src/luminumbra_server/HostSecret.cpp
     ../src/luminumbra_server/ServerWorldSession.cpp
     ../src/luminumbra_server/TerrainEditRoster.cpp
 )
@@ -729,11 +732,17 @@ add_executable(runtime_join_test
     ${_authority_profile_test_seam}
     common/LockstepReconnect_test.cpp
     common/RuntimeCheckpoint_test.cpp
+    common/SessionActions_test.cpp
+    common/SessionBodies_test.cpp
     common/SessionJoinProtocol_test.cpp
     common/SessionJoin_test.cpp
     common/SessionJoinWorld_test.cpp
+    common/SessionRecord_test.cpp
     common/SessionWorldRunner_test.cpp
+    common/SessionHost_test.cpp
+    ../src/luminumbra_server/GuestForecast.cpp
     ../src/luminumbra_server/SessionGuest.cpp
+    ../src/luminumbra_server/SessionHost.cpp
 )
 target_include_directories(runtime_join_test PRIVATE ../src ../src/luminumbra_common)
 target_compile_definitions(runtime_join_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
@@ -743,6 +752,24 @@ target_link_libraries(runtime_join_test PRIVATE
     luminumbra_common
     luminumbra_save_fixture_support
     server_smoke_artifact_test_support
+)
+
+# The client's own part of a hosted world, without a window.
+add_executable(session_visit_test
+    client/session_visit_test.cpp
+    ../src/luminumbra_client/session/SessionCredentials.cpp
+    ../src/luminumbra_client/session/SessionVisit.cpp
+    ../src/luminumbra_client/session/PlayTogether.cpp
+    ../src/luminumbra_client/session/WorldCopy.cpp
+    ../src/luminumbra_client/session/VisitActions.cpp
+    ../src/luminumbra_client/session/VisitScreen.cpp
+)
+target_include_directories(session_visit_test PRIVATE ../src ../src/luminumbra_common)
+target_compile_definitions(session_visit_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_link_libraries(session_visit_test PRIVATE
+    gtest_main
+    luminumbra_session_world
+    luminumbra_common
 )
 
 add_test(NAME RuntimeCheckpointSeparateProcess
@@ -2230,12 +2257,10 @@ else()
 endif()
 
 # async GPU readback ring. Exercises the ring's submit/poll/
-# consume contract against a real hidden GL context. Links the ring TU under test
-# directly (GL-only, no luminumbra_client dependency — same shape as the reflection
-# test below).
+# consume contract against a real hidden GL context. The ring asks the current device
+# for its storage, so this links the client library.
 add_executable(async_readback_ring_test
     rendering/async_readback_ring_test.cpp
-../src/luminumbra_client/rendering/rhi/gl/AsyncReadbackRing.cpp
 )
 
 target_compile_definitions(async_readback_ring_test PRIVATE
@@ -2250,7 +2275,7 @@ target_include_directories(async_readback_ring_test PRIVATE
 )
 
 target_link_libraries(async_readback_ring_test PRIVATE
-    gl_debug_groups_test_support
+    luminumbra_client
     glm::glm
     entt
     gtest_main
@@ -2325,15 +2350,6 @@ add_executable(shader_reflection_test
     rendering/shader_reflection_test.cpp
     rendering/rhi_shader_abi_test.cpp
     ../src/luminumbra_client/rendering/rhi/gl/ShaderBlock.cpp
-    ../src/luminumbra_client/rendering/rhi/gl/GpuFrameArena.cpp
-    ../src/luminumbra_client/rendering/rhi/gl/Program.cpp
-    ../src/luminumbra_client/rendering/rhi/gl/ProgramBinaryCache.cpp
-    ../src/luminumbra_common/core/Log.cpp
-    ../src/luminumbra_common/core/BoundedConsoleSink.cpp
-    ../src/luminumbra_common/core/FilesystemPath.cpp
-../src/luminumbra_client/rendering/ShaderReflection.cpp
-../src/luminumbra_client/rendering/rhi/gl/ShaderReflection.cpp
-../src/luminumbra_client/rendering/PassShaderLayouts.cpp
 )
 
 target_compile_definitions(shader_reflection_test PRIVATE
@@ -2350,9 +2366,7 @@ target_include_directories(shader_reflection_test PRIVATE
 )
 
 target_link_libraries(shader_reflection_test PRIVATE
-    program_binary_cache_test_support
-    gl_debug_groups_test_support
-    frame_attribution_test_support
+    luminumbra_client
     spdlog::spdlog
     entt
     glm::glm
@@ -2459,11 +2473,17 @@ target_include_directories(rhi_backend_test PRIVATE
 
 target_link_libraries(rhi_backend_test PRIVATE gtest_main luminumbra_rhi_startup)
 
+# Adapter rules and the GLSL rewrite of the Vulkan backend. Neither needs
+# Diligent or a GPU, so every configuration tests them.
+add_executable(rhi_vulkan_rewrite_test rendering/rhi_vulkan_rewrite_test.cpp)
+target_compile_definitions(rhi_vulkan_rewrite_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
+)
+target_link_libraries(rhi_vulkan_rewrite_test PRIVATE luminumbra_rhi_vulkan_rules gtest_main)
+
 # Device-creation coverage for RhiDeviceBringupGpu. This target and
-# rhi_pilot_flip_test link Diligent (GL + Vk static engines); shipping binaries
-# do not. GLFW backs a headless GL
-# context; Device.cpp + RhiBackend.cpp are compiled directly (Diligent stays out of
-# luminumbra_client). Guarded by LUMINUMBRA_ENABLE_DILIGENT so a Diligent-less
+# rhi_pilot_flip_test link Diligent (GL + Vk static engines). GLFW backs a headless GL
+# context; Device.cpp + RhiBackend.cpp are compiled directly. Guarded by LUMINUMBRA_ENABLE_DILIGENT so a Diligent-less
 # configure still builds the rest of the suite.
 if(LUMINUMBRA_ENABLE_DILIGENT)
     add_executable(rhi_device_bringup_test
@@ -2535,6 +2555,52 @@ if(LUMINUMBRA_ENABLE_DILIGENT)
         find_package(OpenGL REQUIRED)
         target_link_libraries(rhi_pilot_flip_test PRIVATE OpenGL::GL)
     endif()
+
+    # The headless Vulkan device, and production passes compared between OpenGL
+    # and Vulkan. It links the same library as the client.
+    add_executable(rhi_vulkan_pass_test
+        rendering/rhi_vulkan_compute_test.cpp
+        rendering/rhi_vulkan_device_test.cpp
+        rendering/rhi_vulkan_pass_test.cpp
+        rendering/rhi_vulkan_profiling_test.cpp
+        rendering/rhi_vulkan_scene_test.cpp
+        rendering/rhi_vulkan_particle_test.cpp
+        rendering/rhi_vulkan_atlas_test.cpp
+        rendering/rhi_vulkan_foliage_test.cpp
+        rendering/rhi_vulkan_water_test.cpp
+        rendering/rhi_vulkan_far_test.cpp
+        rendering/rhi_vulkan_lighting_test.cpp
+        rendering/rhi_vulkan_post_test.cpp
+        rendering/rhi_vulkan_gbuffer_test.cpp
+        rendering/rhi_vulkan_scene_draw_test.cpp
+        rendering/rhi_vulkan_shadow_test.cpp
+        rendering/rhi_vulkan_static_test.cpp
+        rendering/rhi_vulkan_decal_test.cpp
+        rendering/rhi_vulkan_glass_test.cpp
+        rendering/rhi_vulkan_waterfall_test.cpp
+        rendering/rhi_vulkan_window_test.cpp
+        rendering/rhi_vulkan_loss_test.cpp
+        rendering/rhi_vulkan_storage_test.cpp
+        rendering/rhi_vulkan_program_test.cpp
+        rendering/rhi_vulkan_registry_test.cpp
+        rendering/rhi_vulkan_contents_test.cpp
+        rendering/rhi_vulkan_scene_texture_test.cpp
+        rendering/rhi_vulkan_atmosphere_test.cpp
+        rendering/rhi_vulkan_ground_test.cpp
+        rendering/rhi_vulkan_ui_test.cpp
+        rendering/rhi_vulkan_client_test.cpp
+        rendering/synthetic_mesh_fixture.cpp
+        rendering/rhi_vulkan_diagnostic_test.cpp
+        rendering/rhi_vulkan_scene_mesh_test.cpp
+        rendering/rhi_vulkan_streams_test.cpp
+    )
+    target_compile_definitions(rhi_vulkan_pass_test PRIVATE
+        LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
+    )
+    target_link_libraries(rhi_vulkan_pass_test PRIVATE
+        luminumbra_rhi_vulkan
+        gtest_main
+    )
 endif()
 
 #  GL-free particle determinism unit tests (emitter descriptor surface).
@@ -2659,6 +2725,12 @@ target_compile_definitions(accessibility_localization_test PRIVATE
 target_include_directories(accessibility_localization_test PRIVATE ../src/luminumbra_client)
 target_link_libraries(accessibility_localization_test PRIVATE gtest_main nlohmann_json::nlohmann_json)
 luminumbra_configure_first_party_target(accessibility_localization_test)
+
+# In-game display layout rules: default places, limits, moves and reset (no GL or RmlUi linkage).
+add_executable(hud_layout_test ui/hud_layout_test.cpp)
+target_include_directories(hud_layout_test PRIVATE ../src ../src/luminumbra_client)
+target_link_libraries(hud_layout_test PRIVATE gtest_main)
+luminumbra_configure_first_party_target(hud_layout_test)
 
 add_executable(ui_smoke_test
     ui/ui_smoke_test.cpp
@@ -3187,7 +3259,9 @@ add_executable(frontier_gates_test
     fields/energy_field_state_test.cpp
     fields/source_identity_test.cpp
     persistence/world_save_service_test.cpp
+    persistence/creature_body_codec_test.cpp
     persistence/creature_persistence_test.cpp
+    ai/creature_tier_transfer_test.cpp
     persistence/plant_persistence_test.cpp
     persistence/plant_v2_test.cpp
     persistence/world_save_region_format_test.cpp
@@ -3984,6 +4058,33 @@ target_compile_definitions(module_components_test PRIVATE
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 luminumbra_configure_first_party_target(module_components_test)
 
+add_executable(hearths_test common/Hearths_test.cpp)
+target_include_directories(hearths_test PRIVATE ../src)
+target_link_libraries(hearths_test PRIVATE gtest_main luminumbra_common)
+target_compile_definitions(hearths_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+luminumbra_configure_first_party_target(hearths_test)
+
+add_executable(body_needs_test common/BodyNeeds_test.cpp)
+target_include_directories(body_needs_test PRIVATE ../src ../src/luminumbra_common ../include)
+target_link_libraries(body_needs_test PRIVATE gtest_main luminumbra_common)
+target_compile_definitions(body_needs_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+luminumbra_configure_first_party_target(body_needs_test)
+
+add_executable(hearth_use_test
+    client/hearth_use_test.cpp
+    ../src/luminumbra_client/app/HearthUse.cpp)
+target_include_directories(hearth_use_test PRIVATE ../src ../src/luminumbra_client)
+target_link_libraries(hearth_use_test PRIVATE gtest_main glfw luminumbra_common)
+luminumbra_configure_first_party_target(hearth_use_test)
+
+add_executable(hearth_look_test client/hearth_look_test.cpp)
+target_include_directories(hearth_look_test PRIVATE ../src ../src/luminumbra_client)
+target_compile_definitions(hearth_look_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_link_libraries(hearth_look_test PRIVATE gtest_main luminumbra_client)
+luminumbra_configure_first_party_target(hearth_look_test)
+
 add_executable(declared_component_test common/DeclaredComponent_test.cpp)
 target_include_directories(declared_component_test PRIVATE ../src)
 target_link_libraries(declared_component_test PRIVATE gtest_main luminumbra_common)
@@ -4349,6 +4450,7 @@ set_tests_properties(TemporalMontagesPython PROPERTIES LABELS "tools" TIMEOUT 60
 set(LUMINUMBRA_GTEST_TARGETS
     cave_dressing_test
     runtime_join_test
+    session_visit_test
     atlas_features_test
     inspector_registry_test
     local_capture_test
@@ -4364,6 +4466,10 @@ set(LUMINUMBRA_GTEST_TARGETS
     simulated_trace_field_test
     explored_area_record_test
     module_components_test
+    hearths_test
+    body_needs_test
+    hearth_use_test
+    hearth_look_test
     declared_component_test
     bounded_script_test
     script_module_test
@@ -4445,6 +4551,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     audio_loudness_spectral_regression_test
     sample_field_effect_test
     accessibility_localization_test
+    hud_layout_test
     ecotope_graph_test
     effect_budgets_quotas_test
     acoustic_material_table_test
@@ -4481,6 +4588,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     decal_box_gl_test
     shader_reflection_test
     rhi_backend_test
+    rhi_vulkan_rewrite_test
     waterfall_visual_test
     particle_determinism_test
     particle_motion_test
@@ -4570,6 +4678,7 @@ set(LUMINUMBRA_GL_GTEST_TARGETS
     pilot_shader_reflection_test
     rhi_device_bringup_test
     rhi_pilot_flip_test
+    rhi_vulkan_pass_test
     gamepad_player_controller_test
 )
 # register the RHI device-bringup GPU ctest only when Diligent is
@@ -4577,6 +4686,7 @@ set(LUMINUMBRA_GL_GTEST_TARGETS
 if(LUMINUMBRA_ENABLE_DILIGENT)
     list(APPEND LUMINUMBRA_GTEST_TARGETS rhi_device_bringup_test)
     list(APPEND LUMINUMBRA_GTEST_TARGETS rhi_pilot_flip_test)
+    list(APPEND LUMINUMBRA_GTEST_TARGETS rhi_vulkan_pass_test)
 endif()
 # register the pilot reflection-parity GPU ctest only when the
 # slangc toolchain was found at configure time.
@@ -4597,6 +4707,9 @@ set(LUMINUMBRA_MANUAL_GTESTS_worldgen_preview_test
     "WorldgenPreviewTest.DISABLED_MenuPlate")
 set(LUMINUMBRA_MANUAL_GTESTS_ui_smoke_test
     "Ui/ThemeCReview.DISABLED_Capture/*:UiSmokeTest.DISABLED_ThemeMockups")
+# The process that BackendRestart.StartsTheSameProgramOnOpenGl starts.
+set(LUMINUMBRA_MANUAL_GTESTS_rhi_vulkan_pass_test
+    "BackendRestart.DISABLED_IsTheNewProcess")
 if(CMAKE_VERSION VERSION_LESS 3.22)
     message(STATUS "CMake ${CMAKE_VERSION} cannot filter discovery; manual capture "
                    "cases register as disabled CTest entries")
@@ -6044,15 +6157,12 @@ add_test(NAME RenderMeasurementStatistics COMMAND render_measurement_test statis
 add_test(NAME RenderTraversalDeterministic COMMAND render_measurement_test traversal)
 add_test(NAME RenderSoakTraversalFixtures COMMAND render_measurement_test soak)
 
-# CPU traversal with the production eviction policy and pool, no client or GL context.
+# CPU traversal with the production eviction policy and pool, no window or GL context.
 add_executable(traversal_soak_test
-    rendering/traversal_soak_test.cpp
-    ../src/luminumbra_common/world/FarWantedSet.cpp
-    ../src/luminumbra_client/rendering/rhi/gl/TerrainPool.cpp
-    ../src/luminumbra_client/rendering/passes/ChunkGeometryPool.cpp)
+    rendering/traversal_soak_test.cpp)
 target_include_directories(traversal_soak_test PRIVATE ../src ../src/luminumbra_common ../include)
-target_link_libraries(traversal_soak_test PRIVATE entt glm glad nlohmann_json
-    gl_debug_groups_test_support frame_attribution_test_support)
+# The terrain pool asks the current device where its blocks live, so it needs the whole client library.
+target_link_libraries(traversal_soak_test PRIVATE luminumbra_client)
 luminumbra_configure_first_party_target(traversal_soak_test)
 add_test(NAME RenderTraversalSoakSmoke COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/perf/check_soak_drift.py"
@@ -6130,6 +6240,8 @@ add_test(NAME RuntimeConfigSourceContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/test/tools/test_runtime_config_contract.py)
 add_test(NAME ServerDiscoverySourceContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/test/tools/test_server_discovery_wiring.py)
+add_test(NAME PlayTogetherSourceContract COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/test/tools/test_play_together_wiring.py)
 add_test(NAME FramePacingSourceContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/test/tools/test_frame_pacing_contract.py)
 add_test(NAME GraphicsUiSourceContract COMMAND "${Python3_EXECUTABLE}" -I -B

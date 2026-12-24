@@ -63,7 +63,7 @@ inline BushShape BuildBushShape(int p) {
         z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
         z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
         z = z ^ (z >> 31);
-        return static_cast<float>((z >> 11) * (1.0 / 9007199254740992.0));
+        return static_cast<float>(static_cast<double>(z >> 11) * (1.0 / 9007199254740992.0));
     };
     BushShape shape;
     const int lobes = 2 + static_cast<int>(h01(p, 41) * 2.0f); // 2..3

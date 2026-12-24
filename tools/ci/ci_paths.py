@@ -57,6 +57,7 @@ PYTHON_TESTS = (
     "tools/gates/test_visual_lint.py",
     "test/tools/test_runtime_config_contract.py",
     "test/tools/test_server_discovery_wiring.py",
+    "test/tools/test_play_together_wiring.py",
     "test/tools/test_inline_texture_qualification.py",
     "test/tools/test_graphics_ui_contract.py",
     "test/tools/test_platform_services_contract.py",
@@ -394,6 +395,7 @@ PYTHON_SELF_CHECKS = {
     "tools/blender/validate_glb.py": (
         "tools/blender/test_validate_glb.py",
         "tools/blender/test_validate_glb_kit.py",
+        "tools/assets/test_validate_creature.py",
     ),
     "tools/blender/test_validate_glb.py": ("tools/blender/test_validate_glb.py",),
     "tools/blender/test_validate_glb_kit.py": ("tools/blender/test_validate_glb_kit.py",),
@@ -401,6 +403,8 @@ PYTHON_SELF_CHECKS = {
     "tools/blender/test_qualify_exports.py": ("tools/blender/test_qualify_exports.py",),
     "tools/assets/physical_materials.py": ("tools/assets/test_physical_materials.py",),
     "tools/assets/test_physical_materials.py": ("tools/assets/test_physical_materials.py",),
+    "tools/assets/validate_creature.py": ("tools/assets/test_validate_creature.py",),
+    "tools/assets/test_validate_creature.py": ("tools/assets/test_validate_creature.py",),
     "tools/assets/asset_kit.py": ("tools/assets/test_asset_kit.py",),
     "tools/assets/test_asset_kit.py": ("tools/assets/test_asset_kit.py",),
     "tools/assets/matlib.py": ("tools/assets/test_matlib.py",),
@@ -729,7 +733,7 @@ def classify_shader_scenes(root: Path, event: str, base: str, head: str) -> bool
 NATIVE_CONTRACT_DIRECTORY = "tools/qualify/"
 NATIVE_CONTRACT_NAMES = (
     "plan", "process", "manifest", "lab", "recovery", "repeats", "server", "matrix",
-    "soak", "regions", "fields", "cadence", "ladder", "night", "sweep", "end_to_end", "evidence",
+    "soak", "regions", "fields", "cadence", "ladder", "night", "sweep", "end_to_end", "evidence", "backend",
 )
 NATIVE_CONTRACT_TESTS = tuple(f"{NATIVE_CONTRACT_DIRECTORY}test_native_{name}.py"
                               for name in NATIVE_CONTRACT_NAMES)

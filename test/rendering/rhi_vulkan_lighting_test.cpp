@@ -1,0 +1,260 @@
+#include "rhi_vulkan_lockstep.h"
+
+#include "luminumbra_client/rendering/Camera.h"
+#include "luminumbra_client/rendering/RenderContext.h"
+#include "luminumbra_client/rendering/ShadowMap.h"
+#include "luminumbra_client/rendering/passes/LightingPass.h"
+#include "pass_resource_probe.h"
+
+#include <cmath>
+#include <glm/gtc/matrix_transform.hpp>
+#include <limits>
+
+namespace VulkanTest {
+namespace {
+using namespace Luminumbra::Rendering;
+
+// A floor, a wall on the right and sky above, as the G-buffer holds them.
+class RhiVulkanLighting : public VulkanLockstep {
+protected:
+    static constexpr int wide = 48, high = 32;
+
+    void SetUp() override {
+        ASSERT_NO_FATAL_FAILURE(VulkanLockstep::SetUp());
+        image_tolerance = 2e-3f;
+        relative_tolerance = 2e-3f; // Two steps at half precision.
+        glViewport(0, 0, wide, high);
+        glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(GL_GREATER);
+
+        camera.Position = {1, 3, 6};
+        camera.Front = glm::normalize(glm::vec3(0.1f, -0.25f, -1));
+        context.registry = &registry;
+        context.camera = &camera;
+        context.screen_width = context.internal_width = wide;
+        context.screen_height = context.internal_height = high;
+        context.set_gbuffer_depth_contract(
+            false, camera.GetProjectionMatrix(float(wide), float(high)), glm::vec2(0));
+        make_scene();
+        make_shadows();
+
+        pass.init_shader(LUMINUMBRA_SOURCE_ROOT);
+        pass.init_environment_brdf(registry);
+        pass.init_lighting_fbo(registry, wide, high);
+        ASSERT_TRUE(pass.lighting_fbo().scene.target);
+        context.fullscreen.scene = registry.lit_scene();
+        context.fullscreen.quad = quad;
+    }
+
+    void TearDown() override {
+        glUseProgram(0);
+        pass.reset_shader();
+        pass.destroy_lighting_fbo(registry);
+        pass.destroy_environment_brdf(registry);
+        glDeleteFramebuffers(1, &surface);
+        VulkanLockstep::TearDown();
+    }
+
+    void make_scene() {
+        const auto view = camera.GetViewMatrix();
+        const auto projection = camera.GetProjectionMatrix(float(wide), float(high));
+        const auto back = glm::inverse(projection * view);
+        std::vector<float> places, normals, colors, materials, depths, occlusion;
+        for (int y = 0; y < high; ++y)
+            for (int x = 0; x < wide; ++x) {
+                const glm::vec2 at((float(x) + .5f) / wide * 2 - 1,
+                                   (float(y) + .5f) / high * 2 - 1);
+                const auto through = back * glm::vec4(at, .5f, 1);
+                const auto ray = glm::normalize(glm::vec3(through) / through.w - camera.Position);
+                const float to_floor = ray.y < 0 ? -camera.Position.y / ray.y : 1e9f;
+                const float to_wall = ray.z < 0 ? (-5 - camera.Position.z) / ray.z : 1e9f;
+                const bool wall = x > wide * 5 / 8 && to_wall < to_floor && y < high * 7 / 8;
+                const float reach = wall ? to_wall : to_floor;
+                if (reach > 200) {
+                    for (auto* values : {&places, &normals, &colors})
+                        values->insert(values->end(), {0, 0, 0, 0});
+                    materials.insert(materials.end(), {0, 0});
+                    depths.push_back(0);
+                    occlusion.push_back(1);
+                    continue;
+                }
+                const auto place = view * glm::vec4(camera.Position + ray * reach, 1);
+                const auto clip = projection * place;
+                places.insert(places.end(), {place.x, place.y, place.z, 1});
+                auto normal = glm::mat3(view) * (wall ? glm::vec3(0, 0, 1) : glm::vec3(0, 1, 0));
+                normal /= std::abs(normal.x) + std::abs(normal.y) + std::abs(normal.z);
+                normals.insert(
+                    normals.end(),
+                    {normal.x * .5f + .5f, normal.y * .5f + .5f, 0, float((x / 6) % 4) / 255});
+                colors.insert(
+                    colors.end(),
+                    {.2f + .6f * float(x) / wide, .5f, .3f, .15f + .8f * float(y) / high});
+                materials.insert(materials.end(),
+                                 {x % 12 < 4 ? 1.f : 0.f, 1 - float(y) / high / 3});
+                depths.push_back(clip.z / clip.w);
+                occlusion.push_back(1 - .4f * float(x % 7) / 7);
+            }
+        context.gbuffer_position =
+            input("gbuffer_position", wide, high, GL_RGBA16F, GL_RGBA, places);
+        context.gbuffer_normal = input("gbuffer_normal", wide, high, GL_RGBA8, GL_RGBA, normals);
+        context.gbuffer_albedo = input("gbuffer_albedo", wide, high, GL_RGBA8, GL_RGBA, colors);
+        context.gbuffer_material =
+            input("gbuffer_material", wide, high, GL_RG16F, GL_RG, materials);
+        context.ssao_blur = input("ssao_blur", wide, high, GL_R8, GL_RED, occlusion);
+        const auto depth =
+            input("gbuffer_depth", wide, high, GL_DEPTH_COMPONENT32F, GL_DEPTH_COMPONENT, depths);
+        context.fullscreen.sampled_depth = depth;
+        glCreateFramebuffers(1, &surface);
+        glNamedFramebufferTexture(
+            surface, GL_COLOR_ATTACHMENT0, Resources::name(registry, context.gbuffer_albedo), 0);
+        glNamedFramebufferTexture(
+            surface, GL_DEPTH_ATTACHMENT, Resources::name(registry, depth), 0);
+        context.gbuffer_fbo = Resources::import_target(registry, "gbuffer", surface);
+        // Four rows of properties for 256 materials. Every other material glows.
+        std::vector<float> properties;
+        for (int row = 0; row < 4; ++row)
+            for (int i = 0; i < 256; ++i)
+                properties.insert(properties.end(), {i % 2 ? .6f : .1f, .4f, .2f, 0});
+        context.material_lut =
+            input("material_lut", 256, 4, GL_RGBA8, GL_RGBA, properties, GL_NEAREST);
+        std::vector<float> field;
+        for (int i = 0; i < 16 * 16; ++i)
+            field.insert(field.end(), {float(i % 5) / 4, float(i % 3) - 1});
+        field_image = input("aether_field", 16, 16, GL_RG16F, GL_RG, field);
+    }
+
+    // Four maps with blocks in them. One texel covers a different area in each.
+    void make_shadows() {
+        constexpr int size = 32, layers = ShadowMap::CASCADE_COUNT;
+        std::vector<float> depths, tints;
+        for (int layer = 0; layer < layers; ++layer)
+            for (int y = 0; y < size; ++y)
+                for (int x = 0; x < size; ++x) {
+                    const bool block = (x / 5 + y / 6 + layer) % 3 == 0;
+                    depths.push_back(block ? .2f : 1.f);
+                    tints.insert(tints.end(), {1, block ? .4f : 1.f, .7f, 1});
+                }
+        const auto array = [&](const char* name, GLenum internal, GLenum format, auto& values) {
+            GLuint image = 0;
+            glCreateTextures(GL_TEXTURE_2D_ARRAY, 1, &image);
+            names.push_back(image);
+            glTextureStorage3D(image, 1, internal, size, size, layers);
+            glTextureSubImage3D(
+                image, 0, 0, 0, 0, size, size, layers, format, GL_FLOAT, values.data());
+            glTextureParameteri(image, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTextureParameteri(image, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            return RenderProbe::Array(registry, name, image);
+        };
+        context.shadow_depth_array =
+            array("shadow_depth_array", GL_DEPTH_COMPONENT32F, GL_DEPTH_COMPONENT, depths);
+        tint_image = array("shadow_tint_array", GL_RGBA8, GL_RGBA, tints);
+        for (int i = 0; i < layers; ++i) {
+            const float reach = 7.3f * float(1 << i);
+            matrices.push_back(glm::ortho(-reach, reach, -reach, reach, -60.f, 60.f) *
+                               glm::lookAt(glm::vec3(3, 8, 4), glm::vec3(0), glm::vec3(0, 1, 0)));
+        }
+        context.light_space_matrices = &matrices;
+        context.cascade_splits = {8, 16, 40, 200};
+    }
+
+    std::vector<float> light(bool sky_follows) {
+        lockstep([&] { pass.execute(context, {.depth_test_enabled = true}, sky_follows); });
+        EXPECT_EQ(pass.depth_copied_from_gbuffer(), sky_follows);
+        auto lit = gl_values(context.fullscreen.scene.color);
+        const auto bright = [](float value) {
+            return value > .01f;
+        };
+        EXPECT_GT(std::ranges::count_if(lit, bright), wide * high) << "the picture is black";
+        EXPECT_EQ(glGetError(), GLenum{GL_NO_ERROR});
+        return lit;
+    }
+
+    Camera camera;
+    RenderContext context;
+    LightingPass pass;
+    std::vector<glm::mat4> matrices;
+    std::vector<PointLight> lamps;
+    Rhi::TextureHandle field_image, tint_image;
+    GLuint surface = 0;
+};
+
+TEST_F(RhiVulkanLighting, MatchesByDayWithEveryKindOfLight) {
+    context.sun.direction = glm::normalize(glm::vec3(-3, -8, -4));
+    context.sun.color = {3, 2.8f, 2.4f};
+    context.sky_ambient_color = {.2f, .3f, .5f};
+    const auto plain = light(false);
+
+    context.shadow_tint_array = tint_image;
+    context.cloud_state.enabled = context.cloud_state.shadow_enabled = true;
+    context.cloud_state.shadow_strength = .7f;
+    context.snow_cover = .6f;
+    context.aether_field = field_image;
+    context.aether_active = context.aether_polarity_active = true;
+    context.aether_extent = 16;
+    context.aether_cell_size = 1;
+    context.aether_world_origin = {-8, -8};
+    for (const float x : {-2.f, 3.f}) {
+        PointLight lamp{};
+        lamp.position = {x, 1.5f, -2};
+        lamp.color = {1, .5f, x > 0 ? .1f : .9f};
+        lamp.radius = 9;
+        lamp.intensity = 4;
+        lamps.push_back(lamp);
+    }
+    context.point_lights = &lamps;
+    context.strike_light_count = 1;
+    EXPECT_NE(light(false), plain) << "the other lights were not used";
+}
+
+TEST_F(RhiVulkanLighting, MatchesByNight) {
+    context.sun.direction = glm::normalize(glm::vec3(3, 8, 4));
+    context.sun.color = {0, 0, 0};
+    context.moon_light_dir = glm::normalize(glm::vec3(-3, -8, -4));
+    context.moon_illumination = .8f;
+    context.moon_radiance = {.4f, .5f, .7f};
+    (void)light(false);
+}
+
+// The pass copies the depth of the scene and leaves the sky for the pass after it.
+TEST_F(RhiVulkanLighting, MatchesWhenTheSkyFollows) {
+    context.sun.direction = glm::normalize(glm::vec3(-3, -8, -4));
+    context.sky_ambient_color = {.2f, .3f, .5f};
+    (void)light(true);
+    compare_image(
+        attachment(Resources::name(registry, context.fullscreen.scene.target), GL_DEPTH_ATTACHMENT),
+        0,
+        "copied depth");
+}
+
+TEST_F(RhiVulkanLighting, MatchesASnapshotAndLightning) {
+    context.sun.direction = glm::normalize(glm::vec3(-3, -8, -4));
+    context.sky_ambient_color = {.2f, .3f, .5f};
+    const auto before = light(false);
+    lockstep([&] { pass.copy_lighting_color_to_opaque_texture(context); });
+    EXPECT_EQ(gl_values(context.fullscreen.scene.opaque), before);
+
+    LightningRenderState storm;
+    storm.active = true;
+    storm.pulse_intensity = 1.4f;
+    storm.flashes.entries[0].strike_ndc = {.2f, .3f};
+    storm.flashes.entries[0].pulse = 1;
+    storm.flashes.entries[0].onscreen = true;
+    storm.flashes.count = 1;
+    storm.bolt_width_ndc = .03f;
+    storm.bolt_glow_ndc = .1f;
+    storm.ground_ndc = {.1f, -.3f};
+    storm.ground_flash = .8f;
+    storm.ground_inverse_depth = .1f; // In front of the wall for part of the way.
+    for (const glm::vec2 corner :
+         {glm::vec2(.33f, .97f), {.13f, .41f}, {.27f, .05f}, {.1f, -.3f}}) {
+        auto& point = storm.bolt_points_ndc.emplace_back(corner);
+        point.inverse_depth = .1f;
+    }
+    context.lightning_state = &storm;
+    lockstep([&] { pass.execute_lightning_overlay(context); });
+    EXPECT_NE(gl_values(context.fullscreen.scene.color), before) << "the strike left no trace";
+    EXPECT_EQ(glGetError(), GLenum{GL_NO_ERROR});
+}
+} // namespace
+} // namespace VulkanTest

@@ -44,6 +44,8 @@ inline constexpr std::size_t CreatureNodeLimit(std::size_t count, std::size_t co
 inline constexpr int kMaxCreatureEmitterRadius = 31;
 inline constexpr const char* kCreaturePath = "chunks/region/creature-entities.json";
 inline constexpr const char* kCreatureSchema = "luminumbra.creature_entities.v1";
+// Written only when a creature carries a body continuation. Every other world keeps v1.
+inline constexpr const char* kCreatureBodySchema = "luminumbra.creature_entities.v2";
 
 struct CreatureRecord {
     std::uint64_t id = 0;
@@ -53,12 +55,22 @@ struct CreatureRecord {
 struct CreatureSnapshot {
     std::vector<CreatureRecord> entities;
 };
+struct CreatureSnapshotOptions {
+    // Admit body continuations. Off, a body or a v2 document is refused, never dropped.
+    bool bodies = false;
+};
 
 // Throws on unadmitted entities, unsupported references or invalid component payloads.
 CreatureSnapshot BuildCreatureSnapshot(const entt::registry& registry);
+CreatureSnapshot BuildCreatureSnapshot(const entt::registry& registry,
+                                       const CreatureSnapshotOptions& options);
 std::string SerializeCreatureSnapshot(const CreatureSnapshot& snapshot);
 // Strict, bounded, transactional decode; out changes only on success.
 bool LoadCreatureSnapshot(std::string_view bytes, CreatureSnapshot& out, std::string& error);
+bool LoadCreatureSnapshot(std::string_view bytes,
+                          CreatureSnapshot& out,
+                          std::string& error,
+                          const CreatureSnapshotOptions& options);
 bool ValidateCreatureSnapshot(const CreatureSnapshot& snapshot,
                               const Luminumbra::world::ActiveRegionLedger& ledger,
                               const Luminumbra::world::GroundObjectStore& ground,
@@ -77,6 +89,7 @@ struct FounderCreature {
     Luminumbra::Vec3 position;
     std::uint16_t species;
     bool predator;
+    bool nocturnal;
     bool female;
 };
 // Gives an empty entity the durable components of a region-owned animal. The caller

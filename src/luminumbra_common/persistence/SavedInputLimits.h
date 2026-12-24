@@ -76,3 +76,8 @@ inline constexpr std::uint64_t kRegionReadWorkBytes = 2u * kRegionWriteWorkBytes
 inline constexpr std::uint64_t kRegionCompressedAggregateBytes =
     2u * (kRegionWriteWorkBytes + kRegionWriteWorkBytes / 255u + 16u * kRegionRecords);
 } // namespace Luminumbra::Persistence::SavedInputLimits
+
+namespace Luminumbra::Persistence {
+// The metadata entry that names the players of a hosted session. See game/SessionRecord.h.
+inline constexpr const char* kSessionPlayersKey = "session_players";
+} // namespace Luminumbra::Persistence

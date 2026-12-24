@@ -3,6 +3,7 @@
 #include "../../ImpostorBake.h"
 #include "../../Mesh.h"
 #include "../../UploadBudget.h"
+#include "../PassResources.h"
 #include "KitTexture.h"
 #include "LegacyLabels.h"
 #include "Resources.h"
@@ -14,6 +15,7 @@
 #include <bit>
 #include <glad/glad.h>
 #include <limits>
+#include <span>
 #include <utility>
 
 namespace Luminumbra::Rendering {
@@ -21,6 +23,27 @@ namespace Luminumbra::Rendering {
 void DeleteImpostorTextures(unsigned int albedo, unsigned int normal) {
     const GLuint textures[] = {albedo, normal};
     glDeleteTextures(2, textures);
+}
+
+// Another device than OpenGL gets the same image: smooth in every direction, and with edges.
+static bool upload_to(Rhi::PassResources& device,
+                      const StaticTexture& map,
+                      unsigned first,
+                      Rhi::TextureHandle& image) {
+    if (!device.block_compression())
+        return false;
+    TextureDesc desc;
+    desc.width = desc.height = map.mips[first].width;
+    desc.format = Rhi::StorageFormat::BC7Unorm;
+    desc.min_filter = Rhi::SamplerFilter::LinearMipmapLinear;
+    desc.mag_filter = Rhi::SamplerFilter::Linear;
+    desc.wrap_s = desc.wrap_t = Rhi::SamplerWrap::ClampToEdge;
+    const auto levels = static_cast<u32>(map.mips.size()) - first;
+    image = device.create_texture(desc, "tree_impostor", levels);
+    for (u32 level = 0; image && level < levels; ++level)
+        if (!device.write(image, level, 0, std::as_bytes(std::span(map.mips[first + level].rgba8))))
+            return false;
+    return bool(image);
 }
 
 ImpostorAtlasTextures TreeAtlasBake::upload(unsigned first) const {
@@ -50,6 +73,17 @@ ImpostorAtlasTextures TreeAtlasBake::upload(unsigned first) const {
         result.error = error.empty() ? "invalid atlas mip chain" : error;
         return result;
     }
+    if (auto* device = Rhi::PassResources::current()) {
+        result.imageSide = albedo.mips[first].width;
+        result.imagePacked = true;
+        result.ok = upload_to(*device, albedo, first, result.albedoImage) &&
+                    upload_to(*device, normal, first, result.normalImage);
+        if (!result.ok) {
+            result.discard();
+            result.error = "impostor upload failed";
+        }
+        return result;
+    }
     const Rhi::Gl::TextureUnpack unpack;
     const StaticSampler sampler{
         GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR};
@@ -67,7 +101,18 @@ ImpostorAtlasTextures TreeAtlasBake::upload(unsigned first) const {
 
 namespace Rhi {
 
+namespace {
+// Images of another device need no import: that device knows them by their handles.
+AtlasInputs kept_elsewhere(const std::array<TextureHandle, 3>& images) {
+    if (!std::ranges::all_of(images, [](auto image) { return PassResources::owner(image); }))
+        return {};
+    return {images[0], images[1], images[2]};
+}
+} // namespace
+
 AtlasInputs atlas_inputs(RenderResourceRegistry& registry, const TreeBakeMaterials& materials) {
+    if (const auto images = kept_elsewhere(materials.images); images.albedo)
+        return images;
     const auto borrow = [&](std::string_view key, u32 name) {
         return Gl::Resources::import_texture(registry, key, name, ViewDimension::Array2D);
     };
@@ -89,27 +134,29 @@ atlas_page(RenderResourceRegistry& registry, std::size_t part, const std::array<
     return {borrow("albedo", names[0]), borrow("normal", names[1]), borrow("surface", names[2])};
 }
 
-struct BakedAtlas::Colors {
-    GLuint albedo = 0, normal = 0;
-    int side = 0;
-
-    ~Colors() {
-        if (albedo || normal)
-            DeleteImpostorTextures(albedo, normal);
-    }
-};
+AtlasInputs
+atlas_page(RenderResourceRegistry& registry, std::size_t part, const StaticModelTex& maps) {
+    if (const auto images = kept_elsewhere(maps.maps); images.albedo)
+        return images;
+    return atlas_page(registry, part, maps.mapNames);
+}
 
 BakedAtlas::BakedAtlas() = default;
+BakedAtlas::BakedAtlas(std::unique_ptr<Images> images)
+    : images_(std::move(images)) {}
 BakedAtlas::~BakedAtlas() = default;
 BakedAtlas::BakedAtlas(BakedAtlas&&) noexcept = default;
 BakedAtlas& BakedAtlas::operator=(BakedAtlas&&) noexcept = default;
 
+bool BakedAtlas::read_normal_rgb(std::span<u8> pixels, bool include_alpha) const {
+    return images_ && images_->read_normal_rgb(pixels, include_alpha);
+}
+
 void BakedAtlas::release_to(ImpostorAtlasTextures& result) {
-    if (!colors_)
+    if (!images_)
         return;
-    result.albedoTex = std::exchange(colors_->albedo, 0);
-    result.normalTex = std::exchange(colors_->normal, 0);
-    colors_.reset();
+    images_->release_to(result);
+    images_.reset();
 }
 
 namespace {
@@ -227,9 +274,41 @@ struct BakeGlState {
     }
 };
 
-AttributedGl::Program CompileBakeProgram(std::string& err) {
-    const Luminumbra::Client::Attribution::PhaseScope shader_phase(
-        Luminumbra::Client::Attribution::Phase::ShaderLoad);
+} // namespace
+
+const AtlasInputs& part_maps(const AtlasBake& command, const AtlasPart& part) {
+    const auto& own = part.maps;
+    return own.albedo || own.normal || own.surface ? own : command.inputs;
+}
+
+bool can_bake(const AtlasBake& command, const std::array<AtlasLayers, 3>& layers) {
+    const int grid = command.grid;
+    const int tile = command.tile;
+    if (grid <= 0 || grid > kImpostorMaxGrid || tile <= 0 || tile > kImpostorMaxAtlasSide / grid ||
+        command.views.size() != static_cast<std::size_t>(grid * grid) ||
+        command.rgba.size() != ImpostorRgbaBytes(grid * tile, grid * tile, grid))
+        return false;
+
+    for (std::size_t i = 0; i < layers.size(); ++i) {
+        const auto& part = command.parts[i];
+        if (part.absent)
+            continue;
+        const auto [albedo, normal, surface] = layers[i];
+        constexpr auto limit = std::numeric_limits<std::int32_t>::max();
+        std::size_t bytes = 0;
+        if (part.layer < 0 || part.layer >= albedo || part.layer >= surface ||
+            part.normal_layer < 0 || part.normal_layer >= normal || part.vertices.empty() ||
+            part.vertices.size() > limit || part.indices.empty() || part.indices.size() > limit ||
+            part.indices.size() % 3 != 0 ||
+            !mesh_upload_bytes(part.vertices.size(), sizeof(Vertex), part.indices.size(), bytes) ||
+            std::ranges::any_of(part.indices,
+                                [&](u32 index) { return index >= part.vertices.size(); }))
+            return false;
+    }
+    return !std::ranges::all_of(command.parts, &AtlasPart::absent);
+}
+
+AtlasShader atlas_shader() {
     const char* kVert = R"GLSL(#version 450 core
 layout(location=0) in vec3 aPos;
 layout(location=1) in vec3 aNorm;
@@ -290,6 +369,14 @@ void main() {
     oNormal = vec4(encodeNormal(normal), lane, surface.r);
 }
 )GLSL";
+    return {kVert, kFrag};
+}
+
+namespace {
+AttributedGl::Program CompileBakeProgram(std::string& err) {
+    const Luminumbra::Client::Attribution::PhaseScope shader_phase(
+        Luminumbra::Client::Attribution::Phase::ShaderLoad);
+    const auto [kVert, kFrag] = atlas_shader();
     auto compile = [&](GLenum type, const char* src) -> GLuint {
         GLuint s = glCreateShader(type);
         if (!s) {
@@ -353,13 +440,6 @@ struct Materials {
 };
 
 bool resolve(const AtlasBake& command, std::array<Materials, 3>& materials) {
-    const int grid = command.grid;
-    const int tile = command.tile;
-    if (grid <= 0 || grid > kImpostorMaxGrid || tile <= 0 || tile > kImpostorMaxAtlasSide / grid ||
-        command.views.size() != static_cast<std::size_t>(grid * grid) ||
-        command.rgba.size() != ImpostorRgbaBytes(grid * tile, grid * tile, grid))
-        return false;
-
     const auto texture = [&](TextureHandle handle) {
         return Gl::Resources::sampled_name(command.resources, handle, ViewDimension::Array2D);
     };
@@ -378,29 +458,43 @@ bool resolve(const AtlasBake& command, std::array<Materials, 3>& materials) {
         glGetTextureLevelParameteriv(name, 0, GL_TEXTURE_DEPTH, &depth);
         return depth;
     };
-    for (std::size_t i = 0; i < command.parts.size(); ++i) {
-        const auto& part = command.parts[i];
-        const auto& maps =
-            part.maps.albedo || part.maps.normal || part.maps.surface ? part.maps : command.inputs;
+    std::array<AtlasLayers, 3> counts{};
+    for (std::size_t i = 0; i < counts.size(); ++i) {
+        const auto& maps = part_maps(command, command.parts[i]);
         materials[i] = {texture(maps.albedo), texture(maps.normal), texture(maps.surface)};
-        const int albedo = layers(materials[i].albedo, true);
-        const int normal = layers(materials[i].normal, false);
-        const int surface = layers(materials[i].surface, false);
-        constexpr auto limit = std::numeric_limits<GLsizei>::max();
-        std::size_t bytes = 0;
-        if (part.absent)
-            continue;
-        if (part.layer < 0 || part.layer >= albedo || part.layer >= surface ||
-            part.normal_layer < 0 || part.normal_layer >= normal || part.vertices.empty() ||
-            part.vertices.size() > limit || part.indices.empty() || part.indices.size() > limit ||
-            part.indices.size() % 3 != 0 ||
-            !mesh_upload_bytes(part.vertices.size(), sizeof(Vertex), part.indices.size(), bytes) ||
-            std::ranges::any_of(part.indices,
-                                [&](u32 index) { return index >= part.vertices.size(); }))
-            return false;
+        counts[i] = {layers(materials[i].albedo, true),
+                     layers(materials[i].normal, false),
+                     layers(materials[i].surface, false)};
     }
-    return !std::ranges::all_of(command.parts, &AtlasPart::absent);
+    return can_bake(command, counts);
 }
+
+struct Colors final : BakedAtlas::Images {
+    GLuint albedo = 0, normal = 0;
+    int side = 0;
+
+    ~Colors() override {
+        if (albedo || normal)
+            DeleteImpostorTextures(albedo, normal);
+    }
+    bool read_normal_rgb(std::span<u8> pixels, bool include_alpha) const override {
+        const auto channels = include_alpha ? 4u : 3u;
+        if (pixels.size() != ImpostorRgbaBytes(side, side, 1) / 4 * channels)
+            return false;
+        const BakeGlState gl_state;
+        glGetTextureImage(normal,
+                          0,
+                          include_alpha ? GL_RGBA : GL_RGB,
+                          GL_UNSIGNED_BYTE,
+                          static_cast<GLsizei>(pixels.size()),
+                          pixels.data());
+        return true;
+    }
+    void release_to(ImpostorAtlasTextures& result) override {
+        result.albedoTex = std::exchange(albedo, 0);
+        result.normalTex = std::exchange(normal, 0);
+    }
+};
 
 struct BakeTarget {
     BakeTarget() = default;
@@ -457,21 +551,6 @@ struct BakeTarget {
 
 } // namespace
 
-bool BakedAtlas::read_normal_rgb(std::span<u8> pixels, bool include_alpha) const {
-    const auto channels = include_alpha ? 4u : 3u;
-    if (!colors_ ||
-        pixels.size() != ImpostorRgbaBytes(colors_->side, colors_->side, 1) / 4 * channels)
-        return false;
-    const BakeGlState gl_state;
-    glGetTextureImage(colors_->normal,
-                      0,
-                      include_alpha ? GL_RGBA : GL_RGB,
-                      GL_UNSIGNED_BYTE,
-                      static_cast<GLsizei>(pixels.size()),
-                      pixels.data());
-    return true;
-}
-
 BakedAtlas Gl::bake_atlas(const AtlasBake& command, std::string& error) {
     std::array<Materials, 3> materials{};
     if (!resolve(command, materials)) {
@@ -493,7 +572,6 @@ BakedAtlas Gl::bake_atlas(const AtlasBake& command, std::string& error) {
             return {};
         }
     }
-    BakedAtlas result;
     BakeTarget target;
     target.prog = CompileBakeProgram(error);
     const auto prog = target.prog;
@@ -505,8 +583,8 @@ BakedAtlas Gl::bake_atlas(const AtlasBake& command, std::string& error) {
     const int n = command.grid;
     const int tile = command.tile;
     const int atlas = n * tile;
-    result.colors_ = std::make_unique<BakedAtlas::Colors>();
-    auto& out = *result.colors_;
+    auto colors = std::make_unique<Colors>();
+    auto& out = *colors;
     out.side = atlas;
     if (!target.create(out.albedo, out.normal, atlas)) {
         error = "impostor atlas FBO incomplete";
@@ -581,7 +659,7 @@ BakedAtlas Gl::bake_atlas(const AtlasBake& command, std::string& error) {
                       GL_UNSIGNED_BYTE,
                       static_cast<GLsizei>(command.rgba.size()),
                       command.rgba.data());
-    return result;
+    return BakedAtlas(std::move(colors));
 }
 
 } // namespace Rhi

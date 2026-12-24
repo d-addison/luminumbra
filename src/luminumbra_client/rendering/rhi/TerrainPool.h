@@ -216,9 +216,15 @@ public:
                                     u32 origins) = 0;
         virtual void seed() = 0;
         virtual void bind_far() = 0;
+        virtual void release_far() = 0;
         virtual bool begin_primitives() = 0;
+        virtual void end_primitives() = 0; // Only after a begin that returned true.
     };
     bool prewarm_occlusion(const std::filesystem::path& root, bool enabled = true);
+    // From a device that brings its own. The device must outlive the stream.
+    void adopt_occlusion(std::unique_ptr<Occlusion> occlusion) {
+        m_occlusion = std::move(occlusion);
+    }
     void begin_occlusion(const OcclusionView& view);
     void reset_occlusion();
     // Optional, nonblocking primitive queries include the unculled baseline.
@@ -230,7 +236,7 @@ public:
         PrimitiveScope& operator=(const PrimitiveScope&) = delete;
 
     private:
-        bool m_active;
+        Occlusion* m_counting;
     };
 
     // Only the synchronous ladder submission may borrow the camera pyramid.
@@ -240,6 +246,9 @@ public:
         ~FarScope();
         FarScope(const FarScope&) = delete;
         FarScope& operator=(const FarScope&) = delete;
+
+    private:
+        Occlusion* m_lent;
     };
 
     TerrainStream();
@@ -282,6 +291,26 @@ void SubmitDiagnosticTerrainBucket(GBufferDiagnosticCapture*& capture,
                                    TerrainPool& pool,
                                    u32 bucket,
                                    TerrainIdentityWriter write_identity);
+
+// The chunks of one submission that lie in the same block of the pool.
+struct TerrainBucket {
+    GeometryHandle geometry;
+    std::span<const TerrainStream::Command> commands;
+};
+// Draws with the program, images and target that the current pass chose for its terrain.
+// OpenGL submits from the stream itself and does not use this.
+struct TerrainDraw {
+    static constexpr HistoryClass history_class = HistoryClass::Rigid;
+
+    std::span<const TerrainBucket> buckets;
+    std::span<const Vec4> origins;
+    // Under a diagnostic capture each chunk is drawn alone, after its identity is written.
+    // The writer clears the capture when it can no longer be used.
+    std::span<const DiagnosticTerrainDraw> diagnostics{};
+    GBufferDiagnosticCapture* capture = nullptr;
+    TerrainIdentityWriter write_identity = nullptr;
+    bool ladder = false;
+};
 
 } // namespace Rendering::Rhi
 } // namespace Luminumbra

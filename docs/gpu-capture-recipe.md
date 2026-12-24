@@ -2,7 +2,8 @@
 
 Record the API that actually submitted the frame, the adapter and the driver.
 The shipping client runs OpenGL. The other recipes require a build that submits
-the same scene through that API. The headless Vulkan device check alone cannot produce a comparable frame. See
+the same scene through that API. A client built with `LUMINUMBRA_ENABLE_DILIGENT` runs
+Vulkan when `LUMIN_RHI=vulkan` is set. Check its log: it says so if it fell back to OpenGL. See
 the rendering backend documentation in `docs/` for backend bring-up status.
 
 Use one capture tool at a time. The ready marker
@@ -24,6 +25,17 @@ in the adapter. Launch through RenderDoc, capture a settled frame and save the
 group reference below. On NVIDIA hardware repeat in Nsight Graphics using
 Graphics Capture, then collect a separate GPU Trace for queue timing.
 Trigger Nsight from the tool. PIX GPU requests return an unsupported marker.
+
+`capture_frame` in `rhi/diligent/FrameProfiler.h` brackets one headless frame. It
+submits earlier work, starts the capture, records the frame, waits for the GPU and
+ends the capture. `FrameProfiler` turns the engine's ordinary debug groups into
+Vulkan markers and timestamps and writes the same report files as OpenGL. Diligent
+does not expose the driver version, so record it from the driver's own tool.
+
+### Recorded hardware run
+
+A vendor counts as covered only after the [hardware run](gpu-hardware-run.md) was made on
+one of its cards. Until then the capability report calls it `untested`.
 
 ## D3D12 with PIX or Nsight Graphics
 

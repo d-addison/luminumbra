@@ -112,7 +112,7 @@ public:
     // The registry verifies that output before any subsequent step or publication.
     using Migration = std::function<bool(SaveArtifact, std::string&)>;
     [[nodiscard]] bool
-    RegisterMigration(std::uint16_t from_minor, std::uint16_t to_minor, Migration fn);
+    RegisterMigration(std::uint16_t from_minor, std::uint16_t to_minor, const Migration& fn);
     [[nodiscard]] std::string Migrate(SaveArtifact kind,
                                       SaveFormatVersion from,
                                       std::string_view input,

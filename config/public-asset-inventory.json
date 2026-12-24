@@ -239,6 +239,34 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
+      "bytes": 566,
+      "license": "MIT",
+      "path": "data/common/particles/fire_flame.json",
+      "sha256": "27da1e3bc705ea3ed732ba4634996dd41f86beee75b8794719d5be459a996264",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
+      "bytes": 559,
+      "license": "MIT",
+      "path": "data/common/particles/fire_smoke.json",
+      "sha256": "33d0b5bcd0a3f01bd9e404e9b04934ab0bc7c567f395c3cd078cd0dc74eb37fe",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
+      "bytes": 566,
+      "license": "MIT",
+      "path": "data/common/particles/fire_sparks.json",
+      "sha256": "08e350fb182ea4753ad7eafe2280355b94e1e6309529713e2290703d648f7ea2",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
+      "bytes": 562,
+      "license": "MIT",
+      "path": "data/common/particles/fire_steam.json",
+      "sha256": "65e00611598ce77fcef24d9c40c4c970c3e15abaf827bc3e9d1202089c08be90",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
       "bytes": 541,
       "license": "MIT",
       "path": "data/common/particles/fixture_sparkle.json",
@@ -694,10 +722,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 1311,
+      "bytes": 1473,
       "license": "MIT",
       "path": "data/ui/hud.rml",
-      "sha256": "e1224ae89fd22cf10c755bb338bb1e6631b282600d675f86dbf900be18134601",
+      "sha256": "1eb0c9d4a0552d436fbebd705d42c83a726f6adec5c6709eff90de9d26dbea9b",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -708,10 +736,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 1205,
+      "bytes": 1614,
       "license": "MIT",
       "path": "data/ui/pages.rcss",
-      "sha256": "03bda6e431ff42075253a582e13b922a1a38ec298e32e932ba8f570b572bd6f7",
+      "sha256": "d48dbd2c230e760e006fdde690df66bc9063393bd15b7c6de410e0200dabf7af",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -722,10 +750,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 28951,
+      "bytes": 29511,
       "license": "MIT",
       "path": "data/ui/settings.rml",
-      "sha256": "432c4d1f76355f7b7f97fd5181708e98c5374ddae42ffffe5330297aa8847b21",
+      "sha256": "8fd6d5cb3ebdb0f5e6532f4f3321ea92d517f24b80d86b5c3188f833384fccbc",
       "source": "Luminumbra first-party runtime data"
     },
     {

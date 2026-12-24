@@ -1,4 +1,5 @@
 #include "DebugOutput.h"
+#include "../ClientBackend.h"
 #include "../DebugOutput.h"
 
 #include "core/Log.h"
@@ -135,6 +136,9 @@ bool install_debug_output() {
     if (InstalledState().load(std::memory_order_acquire)) {
         return true; // idempotent
     }
+    // Vulkan reads the same switch when it opens, for its validation layer.
+    if (ClientBackend::current())
+        return false;
 
     // Opt-in gate: default-OFF because SYNCHRONOUS debug output is slow.
     const auto flag = Core::ReadEnvironment("LUMIN_GL_DEBUG");

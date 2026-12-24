@@ -47,7 +47,9 @@ void main()
     vec2 base_xz = base_world.xz;
 
     // Same film fade as water.vert (see the mesher's normal X).
-    float wave_scale = u_wave_scale * (1.0 - clamp(a_normal.x, 0.0, 1.0));
+    vec3 eye = -transpose(mat3(u_view)) * u_view[3].xyz;
+    float wave_scale = u_wave_scale * (1.0 - clamp(a_normal.x, 0.0, 1.0)) *
+                       (1.0 - smoothstep(60.0, 140.0, distance(eye.xz, base_xz)));
     vec3 curr_world = base_world.xyz + water_wave_displacement(base_xz, u_time, wave_scale);
     vec3 prev_world = base_world.xyz + water_wave_displacement(base_xz, u_prev_time, wave_scale);
 

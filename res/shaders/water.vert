@@ -80,8 +80,11 @@ void main()
     // The mesher marks thin films in the normal's X. A swell on a film a few
     // centimetres deep would lift its straight cell edges clear of the ground.
     vs_out.body = 1.0 - clamp(a_normal.x, 0.0, 1.0);
-    disp *= vs_out.body;
-    nrm = mix(vec3(0.0, 1.0, 0.0), nrm, vs_out.body);
+    // The swell settles with distance, so the surface meets the level far sheet.
+    vec3 eye = -transpose(mat3(u_view)) * u_view[3].xyz;
+    float swell = vs_out.body * (1.0 - smoothstep(60.0, 140.0, distance(eye.xz, base_xz)));
+    disp *= swell;
+    nrm = mix(vec3(0.0, 1.0, 0.0), nrm, swell);
 
     world_pos_4.xyz += disp;
     vs_out.world_pos = world_pos_4.xyz;

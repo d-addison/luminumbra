@@ -22,6 +22,18 @@ include("${CMAKE_CURRENT_LIST_DIR}/luminumbra_client/sources.cmake")
 
 add_library(luminumbra_rhi_startup STATIC ${CLIENT_RHI_STARTUP_SOURCES})
 luminumbra_configure_first_party_target(luminumbra_rhi_startup)
+if(LUMINUMBRA_ENABLE_DILIGENT)
+    target_compile_definitions(luminumbra_rhi_startup PRIVATE LUMINUMBRA_VULKAN_CLIENT)
+endif()
+
+add_library(luminumbra_rhi_vulkan_rules STATIC ${CLIENT_RHI_VULKAN_RULES_SOURCES})
+target_include_directories(luminumbra_rhi_vulkan_rules PUBLIC
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/luminumbra_client
+    ${CMAKE_CURRENT_SOURCE_DIR}/luminumbra_common
+)
+target_link_libraries(luminumbra_rhi_vulkan_rules PUBLIC entt glm)
 
 # The renderer, audio, input and UI. This target links the engine only; the boundary
 # check refuses a game include, source or link here.
@@ -90,7 +102,17 @@ if(LUMINUMBRA_ENABLE_GAMEINPUT)
     target_link_libraries(luminumbra_client_engine PRIVATE luminumbra_gameinput)
 endif()
 
+include("${CMAKE_CURRENT_LIST_DIR}/luminumbra_server/sources.cmake")
+
 if(NOT LUMINUMBRA_ENGINE_ONLY)
+# A world that several players share. It has no graphics, like everything in luminumbra_server.
+add_library(luminumbra_session_world STATIC
+    ${SESSION_WORLD_SOURCES}
+)
+target_include_directories(luminumbra_session_world PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(luminumbra_session_world PUBLIC luminumbra_common)
+luminumbra_configure_first_party_target(luminumbra_session_world)
+
 # The composed client: the engine objects above plus the game's presentation.
 add_library(luminumbra_client STATIC
     ${CLIENT_GAME_SOURCES}
@@ -98,8 +120,27 @@ add_library(luminumbra_client STATIC
 )
 target_link_libraries(luminumbra_client PUBLIC
     luminumbra_client_engine
+    luminumbra_session_world
     luminumbra_common
 )
+endif()
+
+# The Vulkan backend of the client. OpenGL stays the default; LUMIN_RHI=vulkan selects this.
+if(LUMINUMBRA_ENABLE_DILIGENT)
+    add_library(luminumbra_rhi_vulkan STATIC ${CLIENT_RHI_VULKAN_SOURCES})
+    target_include_directories(luminumbra_rhi_vulkan SYSTEM PUBLIC
+        "${diligentcore_SOURCE_DIR}/Common/interface"
+        "${diligentcore_SOURCE_DIR}/Platforms/interface"
+        "${diligentcore_SOURCE_DIR}/Platforms/Basic/interface"
+        "${diligentcore_SOURCE_DIR}/Graphics/GraphicsAccessories/interface"
+    )
+    target_link_libraries(luminumbra_rhi_vulkan PUBLIC
+        luminumbra_rhi_vulkan_rules
+        luminumbra_client
+        Diligent-GraphicsEngineVk-static
+        Vulkan::Headers
+        volk::volk_headers
+    )
 endif()
 
 # The renderer without a game. Linking the object libraries places every engine object in
@@ -138,8 +179,6 @@ endif()
 # Simulation authority only: links luminumbra_common and NOTHING client-side
 # (no OpenGL, GLFW, miniaudio, imgui, RmlUi). The ServerHeadlessHygiene ctest
 # and the HeadlessServerTick validator mode enforce the include boundary.
-include("${CMAKE_CURRENT_LIST_DIR}/luminumbra_server/sources.cmake")
-
 # The server modes that start no game session. This target links the engine only;
 # the boundary check refuses a game include, source or link here.
 add_library(luminumbra_server_engine OBJECT
@@ -161,6 +200,7 @@ target_include_directories(luminumbra_server_app PRIVATE
 
 target_link_libraries(luminumbra_server_app PRIVATE
     luminumbra_server_engine
+    luminumbra_session_world
     luminumbra_common
     # Tracy seam: empty INTERFACE when LUMINUMBRA_ENABLE_TRACY=OFF (default) -> zero
     # effect, byte-identical --smoke. Carries the define + TracyClient when ON.
@@ -177,6 +217,10 @@ add_library(luminumbra_client_main OBJECT
     ${CLIENT_APP_SOURCES}
 )
 target_link_libraries(luminumbra_client_main PUBLIC luminumbra_client)
+if(LUMINUMBRA_ENABLE_DILIGENT)
+    target_compile_definitions(luminumbra_client_main PRIVATE LUMINUMBRA_VULKAN_CLIENT)
+    target_link_libraries(luminumbra_client_main PUBLIC luminumbra_rhi_vulkan)
+endif()
 
 # Shipping links the unavailable factory; QA links the scenario harness factory.
 add_library(luminumbra_client_shipping STATIC

@@ -69,6 +69,12 @@ public:
 
     // Look captured but not committed yet, in view units.
     [[nodiscard]] BodyLookAccumulator::Delta PendingLook() const;
+    // Look that Dispatch handed over and the presented state does not contain yet, because
+    // another process runs the tick. Present turns the view by it as well.
+    void SetUnapplied(std::int32_t yaw, std::int32_t pitch) {
+        m_unappliedYaw = yaw;
+        m_unappliedPitch = pitch;
+    }
     [[nodiscard]] bool Detached() const {
         return m_detached;
     }
@@ -111,6 +117,8 @@ private:
     BodyControlSample m_pad;
     BodyLookAccumulator m_look;
     glm::vec3 m_feet{};
+    std::int32_t m_unappliedYaw = 0;
+    std::int32_t m_unappliedPitch = 0;
     bool m_detached = false;
     bool m_grounded = false;
     bool m_crouching = false;

@@ -749,7 +749,8 @@ class NamedPassWiring(unittest.TestCase):
         create = compact(block(registry, 'RenderResourceRegistry::create_texture('))
         self.assertIn('glBindTexture(target, gl_id)', block(registry, 'bool allocate_texture_storage('))
         self.assertLess(create.index('allocate_texture_storage(owned.gl_id, owned.desc)'),
-                        create.index('label_gl_object( GL_TEXTURE, owned.gl_id, desc.debug_label'))
+                        create.index('label_gl_object(GL_TEXTURE, owned.gl_id, label)'))
+        self.assertIn('label = desc.debug_label ? std::string(desc.debug_label) :', create)
 
     def test_shader_program_names_survive_cache_hits_and_reload(self):
         shader = read(CLIENT / 'rendering/Shader.cpp')
@@ -2518,7 +2519,9 @@ class FrameAttributionWiring(unittest.TestCase):
             self.assertIn(f"Program {member}{{}};", atmosphere)
         backend = read(CLIENT / "rendering/rhi/gl/Atmosphere.cpp")
         self.assertIn("dispatch_lut(const Program& program", backend)
-        self.assertIn("Gl::dispatch({.program = program.handle()", block(backend, "bool dispatch_lut("))
+        dispatch = block(backend, "bool dispatch_lut(")
+        self.assertIn("ComputeDispatch command{.program = program.handle()", dispatch)
+        self.assertIn("Gl::dispatch(command)", dispatch)
         self.assertIn("m_atmosphere.prewarm(kAtmosphereKernels)",
                       block(read(CLIENT / "rendering/SkyAtmosphereLut.ipp"),
                             "void SkyAtmosphereLut::prewarm_gpu_compute("))
@@ -3401,7 +3404,11 @@ class FrameAttributionWiring(unittest.TestCase):
         main = read(CLIENT / "main_client.cpp")
         stage = main.split("case WorldEntryStage::PrepareHorizon:", 1)[1].split(
             "case WorldEntryStage::Activate:", 1)[0]
-        self.assertEqual(main.count("renderPipeline.prewarm_lazy_programs();"), 1)
+        # A visited world has no entry stages, so entering it builds the programs itself.
+        visit = block(main, "const auto enter_visited_world =")
+        self.assertEqual(stage.count("renderPipeline.prewarm_lazy_programs();"), 1)
+        self.assertEqual(visit.count("renderPipeline.prewarm_lazy_programs();"), 1)
+        self.assertEqual(main.count("renderPipeline.prewarm_lazy_programs();"), 2)
         self.assertLess(stage.index("return WorldEntryResult::Failed;"),
                         stage.index("renderPipeline.prewarm_lazy_programs();"))
         self.assertRegex(compact(read(CLIENT / "rendering/RenderPipeline.h")),
@@ -5069,6 +5076,7 @@ class TemporalSweepRuntimeWiring(unittest.TestCase):
         self.assertIn("Rendering::Rhi::capture_error()", complete)
         adapter = read(CLIENT / "rendering/rhi/gl/ReadPixels.cpp")
         self.assertEqual(compact(block(adapter, "bool capture_error(")),
+                         "if (without_opengl()) return !current_device().loss().empty(); "
                          "return glGetError() != GL_NO_ERROR;")
         self.assertIn("width != kCapturePinnedWidth", complete)
         self.assertIn("height != kCapturePinnedHeight", complete)
@@ -5857,7 +5865,7 @@ class TreeImpostorCoverageWiringTest(unittest.TestCase):
         bake = compact(block(adapter, "BakedAtlas Gl::bake_atlas("))
         self.assertLess(bake.index("resolve(command, materials)"), bake.index("const BakeGlState gl_state;"))
         self.assertIn("static_cast<GLsizei>(command.rgba.size()), command.rgba.data()", bake)
-        normal = compact(block(adapter, "bool BakedAtlas::read_normal_rgb("))
+        normal = compact(block(block(adapter, "struct Colors final"), "bool read_normal_rgb("))
         self.assertIn("const BakeGlState gl_state;", normal)
         self.assertIn("static_cast<GLsizei>(pixels.size()), pixels.data()", normal)
 
@@ -6738,7 +6746,7 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
             return value
 
         self.assertEqual(fingerprint(without_guard(self.lighting, "LUMIN_DIAG_CONTRIBUTIONS")),
-                         0xd0dbf88d2f4d69ed)
+                         0x8f87b98850b28cf0)
         self.assertEqual(fingerprint(without_guard(self.fragment, "LUMIN_DIAG_SURFACE")),
                          0x37883d9993af396c)
 
@@ -6763,8 +6771,8 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         solid = source[source.index("const LibraryObject* bound = nullptr;"):]
         solid = solid[:solid.index("++batch.stats.draws;")]
         # Unconditional, so one draw's grain never carries over to the next.
-        self.assertRegex(solid, r"\n        upload_grain\(program, grain\);\n        submit\(batch,")
-        self.assertLess(solid.index("glBindTextureUnit(grain_unit"), solid.index("upload_grain("))
+        self.assertRegex(solid, r"\n        grain_parameters\(program, grain\);\n        submit\(batch,")
+        self.assertLess(solid.index("glBindTextureUnit(grain_unit"), solid.index("grain_parameters("))
         restore = block(source, "~GlState()")
         self.assertIn("GL_TEXTURE0 + grain_unit", restore)
 

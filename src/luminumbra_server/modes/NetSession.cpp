@@ -2,6 +2,7 @@
 // waits for them. Every joined process simulates the whole world, and proves it with hashes.
 
 #include "../SessionGuest.h"
+#include "../SessionScratch.h"
 #include "JsonArtifact.h"
 #include "ModeHelpers.h"
 #include "Modes.h"
@@ -14,7 +15,6 @@
 #include <map>
 #include <thread>
 
-namespace fs = std::filesystem;
 namespace Net = Luminumbra::Net;
 using Luminumbra::Server::ServerWorldRunner;
 using Luminumbra::Server::ServerWorldRunnerConfig;
@@ -42,29 +42,6 @@ bool WriteTrace(const std::string& path, const nlohmann::json& artifact) {
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     return Luminumbra::Server::WriteJsonArtifact(out, artifact, path);
 }
-
-// Where a restored world keeps its files.
-struct ScratchDirectory {
-    fs::path path;
-    ScratchDirectory() {
-        const auto stamp = std::chrono::system_clock::now().time_since_epoch().count();
-        for (int i = 0; i < 16 && path.empty(); ++i) {
-            std::error_code error;
-            const auto candidate =
-                fs::temp_directory_path(error) /
-                ("luminumbra-session-" + std::to_string(stamp) + "-" + std::to_string(i));
-            if (!error && fs::create_directory(candidate, error) && !error)
-                path = candidate;
-        }
-    }
-    ~ScratchDirectory() {
-        std::error_code error;
-        if (!path.empty())
-            fs::remove_all(path, error);
-    }
-    ScratchDirectory(const ScratchDirectory&) = delete;
-    ScratchDirectory& operator=(const ScratchDirectory&) = delete;
-};
 } // namespace
 
 int RunSessionHost(const ServerCliOptions& options) {
@@ -151,8 +128,11 @@ int RunSessionHost(const ServerCliOptions& options) {
                  {"error", checkpoint.error}});
         }
         // A late host does not hurry to catch up.
-        due = std::max(due + kTick, Clock::now() - kTick);
+        const auto ended = Clock::now();
+        due = std::max(due + kTick, ended - kTick);
         std::this_thread::sleep_until(due);
+        std::this_thread::sleep_for(
+            Net::SessionJoinPause(runner.SessionStatus().joining, ended - due, ended - began));
     }
     runner.DrainAutosave(last);
     const auto status = runner.SessionStatus();
@@ -179,7 +159,7 @@ int RunSessionHost(const ServerCliOptions& options) {
 }
 
 int RunSessionJoin(const ServerCliOptions& options) {
-    ScratchDirectory scratch;
+    Luminumbra::Server::SessionScratch scratch;
     if (scratch.path.empty()) {
         LUMINUMBRA_CORE_ERROR("session join: no temporary directory");
         return 1;
@@ -239,6 +219,8 @@ int RunSessionJoin(const ServerCliOptions& options) {
                 finished = true;
             } else if (guest.refusal() == Net::SessionJoinRefusal::Closed ||
                        guest.refusal() == Net::SessionJoinRefusal::Timeout || guest.forgotten()) {
+                LUMINUMBRA_CORE_WARN("session join: link lost ({}), trying again",
+                                     Net::DescribeSessionJoinRefusal(guest.refusal()));
                 link.reset(); // lost: return with the same player, or join anew when forgotten
             } else {
                 LUMINUMBRA_CORE_ERROR("session join refused: {} {} {}",

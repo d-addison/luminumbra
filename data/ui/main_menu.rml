@@ -15,6 +15,7 @@
             <div id="nav">
                 <button id="new_world_btn" data-screen="world_creation.rml" class="btn primary"><img class="icon" src="glyph-new"/>New World<img class="advance" src="glyph-arrow"/></button>
                 <button id="load_world_btn" data-screen="world_selection.rml" class="btn"><img class="icon" src="glyph-continue"/>Continue<img class="advance" src="glyph-arrow"/></button>
+                <button id="play_together_btn" data-screen="play_together.rml" class="btn hidden"><img class="icon" src="glyph-new"/>Play together<img class="advance" src="glyph-arrow"/></button>
                 <button id="settings_btn" data-screen="settings.rml" class="btn"><img class="icon" src="glyph-settings"/>Settings<img class="advance" src="glyph-arrow"/></button>
                 <button id="quit_btn" class="btn"><img class="icon" src="glyph-quit"/>Quit<img class="advance" src="glyph-arrow"/></button>
             </div>

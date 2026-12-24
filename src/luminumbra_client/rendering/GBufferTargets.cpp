@@ -55,6 +55,17 @@ GBufferDiagnosticAttachment::GBufferDiagnosticAttachment(std::uint32_t framebuff
     }
 }
 
+GBufferDiagnosticAttachment::GBufferDiagnosticAttachment(Rhi::TargetHandle target,
+                                                         const DiagnosticExtent& extent)
+    : capture_(GBufferDiagnosticCapture::Current()) {
+    if (capture_) {
+        exceptions_ = std::uncaught_exceptions();
+        if (!capture_->attach_forward(target, extent)) {
+            capture_ = nullptr;
+        }
+    }
+}
+
 void CreateGBufferTargets(
     GBuffer& gbuffer, RenderResourceRegistry& registry, u32 width, u32 height, bool authored) {
     Rhi::create_gbuffer(gbuffer, registry, {width, height}, authored);

@@ -7,12 +7,17 @@
 // hooks. Presentation and sound read copies of the committed states and never write back.
 
 #include "luminumbra_common/animation/BodyPose.h"
+#include "luminumbra_common/body/BodyRegistry.h"
+#include "luminumbra_common/body/IntentLedger.h"
 #include "player/BodySounds.h"
 #include "player/LocalBodyHost.h"
+#include "session/RemoteBody.h"
 
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace Luminumbra::world {
 class GameSession;
@@ -40,6 +45,12 @@ public:
            const std::optional<glm::vec3>& restored_feet,
            Mode mode,
            std::string& error);
+    // Follows a body that is already in the session and never writes to the session. `body`
+    // must outlive the result. Null and `error` when there is no body yet.
+    [[nodiscard]] static std::unique_ptr<LocalBodySession> CreateRemote(world::GameSession& session,
+                                                                        Rendering::Camera& camera,
+                                                                        RemoteBody& body,
+                                                                        std::string& error);
     ~LocalBodySession();
     LocalBodySession(const LocalBodySession&) = delete;
     LocalBodySession& operator=(const LocalBodySession&) = delete;
@@ -64,6 +75,11 @@ public:
         return m_current;
     }
 
+    // Only for CreateRemote: takes over the ticks since the last call and sends the player's
+    // input. Call it after the host's messages were read. False when the player has another
+    // body now, or none. Then make a new object.
+    [[nodiscard]] bool Follow();
+
     // Points the camera at the newest view, between the last two committed ticks. Call it
     // after the frame's ticks. A parked or detached player leaves the camera alone.
     void Present(float seconds);
@@ -87,12 +103,22 @@ private:
     [[nodiscard]] bool Relocate(const luminumbra::body::SweepPose& pose);
     void BeforeTick(std::uint64_t tick);
     void AfterTick(std::uint64_t tick);
+    // Previous and current state, sounds and cover after a tick.
+    void Observe(const luminumbra::body::BodyState& state);
+    void Hear(const luminumbra::body::BodyState& state);
+    void ShowRemote(const luminumbra::body::BodyState& state);
     void GatherCover();
+    [[nodiscard]] bool SendRemote(const luminumbra::body::BodyIntentV1& intent);
+    [[nodiscard]] float TickShare(float seconds);
 
     world::GameSession& m_session;
     Rendering::Camera& m_camera;
     std::shared_ptr<const luminumbra::game::BipedPolicy> m_policy;
     std::unique_ptr<LocalBodyHost> m_host;
+    RemoteBody* m_remote = nullptr;
+    // Edges of the capture that the host knows under another number, newest last.
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> m_remoteEdges;
+    float m_sinceTick = 0.0f; // seconds
     bool m_live = false;
     bool m_joined = false;
 

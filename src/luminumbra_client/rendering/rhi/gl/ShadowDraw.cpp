@@ -4,6 +4,7 @@
 #include "../../FarWorldReplay.h"
 #include "../../RenderInputs.h"
 #include "../../passes/PassUniformLocations.h"
+#include "../PassResources.h"
 #include "../Program.h"
 #include "Resources.h"
 #include "core/Log.h"
@@ -37,20 +38,24 @@ struct Atlas {
     GLuint depth, tint, depth_target, tint_target;
 };
 
-bool resolve(const RenderResourceRegistry& registry,
-             ShadowTargets targets,
-             u32 size,
-             Atlas& atlas) {
+bool current(const RenderResourceRegistry& registry, ShadowTargets targets, u32 size) {
     const auto matches = [&](const char* key, TextureHandle texture, StorageFormat format) {
         const auto* desc = registry.owned_texture_desc(key);
         return desc && desc->width == size && desc->height == size &&
                desc->layers == ShadowMap::CASCADE_COUNT && desc->format == format &&
                registry.texture(key) == texture;
     };
-    if (!matches(depth_key, targets.depth, StorageFormat::Depth32F) ||
-        !matches(tint_key, targets.tint, StorageFormat::RGBA8Unorm) ||
-        registry.fbo("shadow_fbo") != targets.depth_target ||
-        registry.fbo("shadow_tint_fbo") != targets.tint_target)
+    return matches(depth_key, targets.depth, StorageFormat::Depth32F) &&
+           matches(tint_key, targets.tint, StorageFormat::RGBA8Unorm) &&
+           registry.fbo("shadow_fbo") == targets.depth_target &&
+           registry.fbo("shadow_tint_fbo") == targets.tint_target;
+}
+
+bool resolve(const RenderResourceRegistry& registry,
+             ShadowTargets targets,
+             u32 size,
+             Atlas& atlas) {
+    if (!current(registry, targets, size))
         return false;
     atlas = {Resources::sampled_name(registry, targets.depth, ViewDimension::Array2D),
              Resources::sampled_name(registry, targets.tint, ViewDimension::Array2D),
@@ -90,10 +95,16 @@ bool publish(const RenderResourceRegistry& registry, ShadowMap& map, u32 resolut
                                 registry.texture(tint_key),
                                 registry.fbo("shadow_fbo"),
                                 registry.fbo("shadow_tint_fbo")};
-    Atlas atlas{};
-    if (!resolve(registry, targets, resolution, atlas))
-        return false;
-    clear_tint(atlas);
+    if (auto* device = PassResources::owner(targets.tint)) {
+        // Shadow draws look for the images by their handles, so there are no names to find.
+        if (!current(registry, targets, resolution) || !device->clear(targets.tint, 1))
+            return false;
+    } else {
+        Atlas atlas{};
+        if (!resolve(registry, targets, resolution, atlas))
+            return false;
+        clear_tint(atlas);
+    }
     map.targets = targets;
     map.resolution = resolution;
     map.owner = &registry;
@@ -282,8 +293,10 @@ bool set_shadow_resolution(RenderResourceRegistry& registry, ShadowMap& map, u32
             RenderResourceRegistry::TargetExtent{depth_key, resolution, resolution},
             RenderResourceRegistry::TargetExtent{tint_key, resolution, resolution}};
         Atlas old{};
-        if (!resolve(registry, map.targets, map.resolution, old) ||
-            !registry.replace_targets(extents))
+        const bool known = PassResources::owner(map.targets.tint)
+                               ? current(registry, map.targets, map.resolution)
+                               : resolve(registry, map.targets, map.resolution, old);
+        if (!known || !registry.replace_targets(extents))
             return false;
     }
     return publish(registry, map, resolution);

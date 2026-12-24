@@ -717,6 +717,7 @@ TEST(UiSmokeTest, CapturesMaintainedMenuScreenshots) {
         {"main_menu", "main_menu.rml", "main_menu"},
         {"world_creation", "world_creation.rml", "world_creation"},
         {"world_selection", "world_selection.rml", "world_selection"},
+        {"play_together", "play_together.rml", "play_together"},
         {"settings_display", "settings.rml", "page_display"},
         {"settings_graphics", "settings.rml", "page_graphics"},
         {"settings_controls", "settings.rml", "page_controls"},
@@ -1257,6 +1258,229 @@ TEST(UiSmokeTest, ThemeSwitchPreservesDocumentAndChangesComputedPalette) {
     ASSERT_TRUE(ui.Back());
     ui.Update();
     EXPECT_TRUE(ui.GetContext()->GetDocument("main_menu")->IsClassSet("screen-return"));
+}
+
+// The in-game display and its edit screen, with saved settings held by the test.
+class HudScreens {
+public:
+    HudScreens(GLFWwindow* window, float text_scale)
+        : ui(SourceRoot().string() + "/")
+        , shutdown(ui) {
+        Luminumbra::Client::SettingsBridge bridge;
+        bridge.hud = &hud;
+        bridge.GetTextScale = [text_scale] {
+            return text_scale;
+        };
+        bridge.Save = [this] {
+            ++saves;
+            return true;
+        };
+        ui.SetSettingsBridge(std::move(bridge));
+        EXPECT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
+        Luminumbra::Client::UI::HudElement warning{"warning", "Warning", {0, 1, 0, 80}, {300, 40}};
+        warning.essential = true;
+        EXPECT_TRUE(ui.Documents().Hud().Register(warning));
+        for (int i = 0; i < 8; ++i)
+            EXPECT_TRUE(ui.Documents().Hud().Register(
+                {"extra" + std::to_string(i), "Extra", {-1, 0, 28, 0}, {120, 40}}));
+        ui.Init(window, nullptr);
+    }
+    void Key(int key) {
+        Luminumbra::Client::Rml_UIManager::KeyCallback(nullptr, key, 0, GLFW_PRESS, 0);
+        Luminumbra::Client::Rml_UIManager::KeyCallback(nullptr, key, 0, GLFW_RELEASE, 0);
+        ui.Update();
+    }
+    std::string Focus() {
+        const auto* element = ui.GetContext()->GetFocusElement();
+        return element ? element->GetId() : "";
+    }
+
+    luminumbra::core::HudSettings hud;
+    int saves = 0;
+    Luminumbra::Client::Rml_UIManager ui;
+    ScopedUiShutdown shutdown;
+};
+
+TEST(UiSmokeTest, EditDisplayWorksByKeyboardWithLargeTextOnASmallScreen) {
+    HiddenGlContext gl(1280, 720);
+    if (!gl.ready())
+        GTEST_SKIP() << gl.error();
+    HudScreens screens(gl.window(), 1.5f);
+    auto& ui = screens.ui;
+    auto& hud = screens.hud;
+    ASSERT_NE(LoadDocumentAndFind(ui, "settings.rml", "settings"), nullptr);
+    ClickAndUpdate(ui,
+                   ui.GetContext()->GetDocument("settings")->GetElementById("edit_display_btn"));
+    auto* doc = ui.GetContext()->GetDocument("hud_layout");
+    ASSERT_NE(doc, nullptr);
+    ui.Update();
+    EXPECT_EQ(screens.Focus(), "hud_scale");
+
+    // The panel starts on the left, over the first element, so it moves to the right.
+    auto* panel = doc->GetElementById("hud_panel");
+    ASSERT_NE(panel, nullptr);
+    EXPECT_TRUE(panel->IsClassSet("right"));
+    const float top = panel->GetAbsoluteOffset(Rml::BoxArea::Border).y;
+    const float bottom = top + panel->GetOffsetHeight();
+    EXPECT_GE(top, 0.0f);
+    EXPECT_LE(bottom, 720.0f);
+    EXPECT_LE(panel->GetAbsoluteOffset(Rml::BoxArea::Border).x + panel->GetOffsetWidth(), 1280.0f);
+
+    // Every control is reachable with the arrows and scrolls into the panel.
+    std::set<std::string> reached;
+    for (int i = 0; i < 40 && reached.insert(screens.Focus()).second; ++i) {
+        auto* focused = ui.GetContext()->GetFocusElement();
+        ASSERT_NE(focused, nullptr);
+        const float y = focused->GetAbsoluteOffset(Rml::BoxArea::Border).y;
+        EXPECT_GE(y, top - 1.0f) << screens.Focus();
+        EXPECT_LE(y + focused->GetOffsetHeight(), bottom + 1.0f) << screens.Focus();
+        screens.Key(GLFW_KEY_DOWN);
+    }
+    for (const auto& element : ui.Documents().Hud().List()) {
+        EXPECT_TRUE(reached.contains("hud_row_" + element.id)) << element.id;
+        EXPECT_NE(doc->GetElementById("hud_box_" + element.id), nullptr) << element.id;
+    }
+    for (const char* id : {"hud_size", "hud_opacity", "hud_visible", "hud_reset", "back_btn"})
+        EXPECT_TRUE(reached.contains(id)) << id;
+
+    // Enter selects, Enter again picks up, arrows move, Escape puts down.
+    auto* row = doc->GetElementById("hud_row_version");
+    ASSERT_NE(row, nullptr);
+    row->Focus();
+    screens.Key(GLFW_KEY_ENTER);
+    EXPECT_TRUE(row->IsClassSet("selected"));
+    EXPECT_FALSE(row->IsClassSet("grabbed"));
+    EXPECT_FALSE(panel->IsClassSet("right")) << "the version was under the panel";
+    EXPECT_TRUE(hud.elements.empty());
+    auto* box = doc->GetElementById("hud_box_version");
+    const float x = box->GetAbsoluteOffset(Rml::BoxArea::Border).x;
+    screens.Key(GLFW_KEY_ENTER);
+    EXPECT_TRUE(row->IsClassSet("grabbed"));
+    screens.Key(GLFW_KEY_LEFT);
+    EXPECT_NEAR(box->GetAbsoluteOffset(Rml::BoxArea::Border).x, x - 8.0f, 1.0f);
+    ASSERT_TRUE(hud.elements.contains("version"));
+    screens.Key(GLFW_KEY_ESCAPE);
+    EXPECT_FALSE(row->IsClassSet("grabbed"));
+    EXPECT_NE(ui.GetContext()->GetDocument("hud_layout"), nullptr);
+
+    // Hidden elements stay in the list and can come back.
+    const auto text = [&](const char* id) {
+        return doc->GetElementById(id)->GetInnerRML();
+    };
+    ClickAndUpdate(ui, doc->GetElementById("hud_visible"));
+    EXPECT_FALSE(hud.elements.at("version").visible);
+    EXPECT_EQ(text("hud_state_version"), "Hidden");
+    EXPECT_EQ(text("hud_visible"), "Show");
+    ClickAndUpdate(ui, doc->GetElementById("hud_reset"));
+    EXPECT_FALSE(hud.elements.contains("version"));
+    EXPECT_EQ(text("hud_state_version"), "Shown");
+
+    // A warning is never hidden and never nearly invisible.
+    ClickAndUpdate(ui, doc->GetElementById("hud_row_warning"));
+    EXPECT_TRUE(doc->GetElementById("hud_visible")->HasAttribute("disabled"));
+    EXPECT_EQ(text("hud_state_warning"), "Always shown");
+    ClickAndUpdate(ui, doc->GetElementById("hud_visible"));
+    EXPECT_FALSE(hud.elements.contains("warning"));
+    const auto low = doc->GetElementById("hud_opacity")->GetAttribute<float>("min", 0.0f);
+    EXPECT_NEAR(low, Luminumbra::Client::UI::kMinEssentialOpacity, 0.001f);
+
+    screens.Key(GLFW_KEY_ESCAPE);
+    EXPECT_EQ(screens.saves, 1);
+    EXPECT_NE(ui.GetContext()->GetDocument("settings"), nullptr);
+}
+
+TEST(UiSmokeTest, EditDisplayDragsSizesAndResetsWithTheMouse) {
+    for (const auto& [width, height] :
+         {std::pair{1920, 1080}, std::pair{3440, 1440}, std::pair{3840, 2160}}) {
+        SCOPED_TRACE(width);
+        HiddenGlContext gl(width, height);
+        if (!gl.ready())
+            GTEST_SKIP() << gl.error();
+        HudScreens screens(gl.window(), 1.0f);
+        auto& ui = screens.ui;
+        auto& hud = screens.hud;
+        auto* doc = LoadDocumentAndFind(ui, "hud_layout.rml", "hud_layout");
+        ASSERT_NE(doc, nullptr);
+        ui.Update();
+        auto* context = ui.GetContext();
+        auto* box = doc->GetElementById("hud_box_farming_panel");
+        ASSERT_NE(box, nullptr);
+        ClickAndUpdate(ui, doc->GetElementById("hud_row_farming_panel"));
+        const auto from = box->GetAbsoluteOffset(Rml::BoxArea::Border);
+        const int x = static_cast<int>(from.x + box->GetOffsetWidth() / 2);
+        const int y = static_cast<int>(from.y + box->GetOffsetHeight() / 2);
+        context->ProcessMouseMove(x, y, 0);
+        context->ProcessMouseButtonDown(0, 0);
+        context->ProcessMouseMove(x - 50, y + 50, 0);
+        context->ProcessMouseMove(x - 200, y + 300, 0);
+        context->ProcessMouseButtonUp(0, 0);
+        ui.Update();
+        EXPECT_NEAR(box->GetAbsoluteOffset(Rml::BoxArea::Border).x, from.x - 200, 1.5f);
+        EXPECT_NEAR(box->GetAbsoluteOffset(Rml::BoxArea::Border).y, from.y + 300, 1.5f);
+        context->ProcessMouseMove(x, y, 0);
+        ui.Update();
+        EXPECT_NEAR(box->GetAbsoluteOffset(Rml::BoxArea::Border).x, from.x - 200, 1.5f)
+            << "released";
+
+        const auto slide = [&](const char* id, const char* value) {
+            auto* slider = dynamic_cast<Rml::ElementFormControl*>(doc->GetElementById(id));
+            ASSERT_NE(slider, nullptr) << id;
+            slider->SetValue(value);
+            slider->DispatchEvent(Rml::EventId::Change, {});
+            ui.Update();
+        };
+        const float before = box->GetOffsetWidth();
+        slide("hud_size", "1.5");
+        slide("hud_opacity", "0.5");
+        EXPECT_NEAR(hud.elements.at("farming_panel").scale, 1.5f, 0.001f);
+        EXPECT_NEAR(hud.elements.at("farming_panel").opacity, 0.5f, 0.001f);
+        EXPECT_NEAR(box->GetOffsetWidth(), before * 1.5f, 2.0f);
+        slide("hud_scale", "1.2");
+        EXPECT_NEAR(hud.scale, 1.2f, 0.001f);
+        EXPECT_TRUE(
+            CaptureUiPng([&] { ui.Render(); },
+                         gl.window(),
+                         ArtifactRoot() / ("edit_display_" + std::to_string(width) + ".png")));
+        ClickAndUpdate(ui, doc->GetElementById("hud_reset_all"));
+        EXPECT_EQ(hud, luminumbra::core::HudSettings{});
+        EXPECT_NEAR(box->GetAbsoluteOffset(Rml::BoxArea::Border).x, from.x, 1.5f);
+    }
+}
+
+TEST(UiSmokeTest, InGameDisplayFollowsSavedLayoutWithoutChangingMenus) {
+    HiddenGlContext gl(1280, 720);
+    if (!gl.ready())
+        GTEST_SKIP() << gl.error();
+    HudScreens screens(gl.window(), 1.0f);
+    auto& ui = screens.ui;
+    auto& hud = screens.hud;
+    auto* doc = LoadDocumentAndFind(ui, "hud.rml", "hud");
+    ASSERT_NE(doc, nullptr);
+    ui.Update();
+    auto* version = doc->GetElementById("version");
+    ASSERT_NE(version, nullptr);
+    const auto right = [&] {
+        return 1280.0f - version->GetAbsoluteOffset(Rml::BoxArea::Border).x -
+               version->GetOffsetWidth();
+    };
+    const float density = ui.GetContext()->GetDensityIndependentPixelRatio();
+    EXPECT_NEAR(right(), 28 * density, 1.5f);
+    EXPECT_NEAR(version->GetAbsoluteOffset(Rml::BoxArea::Border).y, 24 * density, 1.5f);
+
+    hud.scale = 1.5f; // Applies on the next frame, without a reload.
+    ui.Update();
+    ui.Update();
+    EXPECT_FLOAT_EQ(ui.GetContext()->GetDensityIndependentPixelRatio(), density * 1.5f);
+    EXPECT_NEAR(right(), 28 * density * 1.5f, 1.5f);
+    hud.elements["version"].visible = false;
+    ui.Update();
+    EXPECT_FALSE(version->IsVisible());
+    hud.elements["version"].visible = true;
+    ui.Update();
+    EXPECT_TRUE(version->IsVisible());
+
+    ASSERT_NE(LoadDocumentAndFind(ui, "pause.rml", "pause"), nullptr);
+    EXPECT_FLOAT_EQ(ui.GetContext()->GetDensityIndependentPixelRatio(), density);
 }
 
 TEST(UiSmokeTest, AccessibilityThemeMotionCheckpointAndToastLifetime) {
@@ -1838,6 +2062,19 @@ TEST(UiSmokeTest, AuthoredRmlDocumentsLoadAndExposeRequiredElements) {
           "back_btn",
           "load_selected_btn",
           "new_world_btn"}},
+        {"play_together.rml",
+         {"play_together",
+          "together_activity",
+          "together_progress_bar",
+          "together_notice",
+          "together_as_new",
+          "together_server_7_go",
+          "together_hosted_5_go",
+          "together_address",
+          "together_join_address",
+          "together_host",
+          "together_cancel",
+          "back_btn"}},
         {"settings.rml",
          {"settings",
           "setting_resolution",

@@ -106,7 +106,7 @@ public:
 
 private:
     struct Script {
-        ScriptModule* module = nullptr;
+        ScriptModule* owner = nullptr;
         PackageScript content;
         // Hashed, saved and replicated. The script is disabled at kFailureLimit.
         std::uint32_t failures = 0;

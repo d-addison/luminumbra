@@ -1,5 +1,6 @@
 #include "../DebugGroups.h"
 #include "../GpuProfiling.h"
+#include "../PassResources.h"
 #include "LegacyLabels.h"
 
 #include <glad/glad.h>
@@ -18,6 +19,8 @@ int debug_group_depth() {
 }
 
 bool push_debug_group(const char* label) {
+    if (without_opengl())
+        return false;
     int& depth = group_depth();
     if (glPushDebugGroup && glPopDebugGroup) {
         glPushDebugGroup(GL_DEBUG_SOURCE_APPLICATION, 0u, -1, label);
@@ -28,6 +31,8 @@ bool push_debug_group(const char* label) {
 }
 
 void pop_debug_group() {
+    if (without_opengl())
+        return;
     int& depth = group_depth();
     if (glPopDebugGroup && depth > 0) {
         glPopDebugGroup();
@@ -61,6 +66,8 @@ void label_gl_object(GLenum identifier, GLuint name, const std::string& label) {
     if (name == 0) {
         return;
     }
+    if (without_opengl())
+        return;
 #ifdef GL_VERSION_4_3
     if (glObjectLabel && is_valid_gl_object_name(identifier, name)) {
         glObjectLabel(identifier, name, -1, label.c_str());
@@ -77,7 +84,8 @@ GpuMarkerSink OpenGlMarkerSink() {
     return {push_debug_group,
             pop_debug_group,
             [](RhiResourceKind kind, std::uint64_t id, const std::string& label) {
-                if (!glObjectLabel || id == 0 || id > (std::numeric_limits<GLuint>::max)())
+                if (without_opengl() || !glObjectLabel || id == 0 ||
+                    id > (std::numeric_limits<GLuint>::max)())
                     return false;
                 GLenum identifier = 0;
                 switch (kind) {
@@ -107,6 +115,8 @@ void LabelGlObject(GLenum identifier, GLuint name, const std::string& label) {
     if (name == 0) {
         return;
     }
+    if (Rhi::without_opengl())
+        return;
 #ifdef GL_VERSION_4_3
     if (glObjectLabel) {
         glObjectLabel(identifier, name, -1, label.c_str());

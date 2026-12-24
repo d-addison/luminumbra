@@ -1,13 +1,16 @@
 #include "../ReadPixels.h"
 #include "../../GBuffer.h"
 #include "../../PixelIo.h"
+#include "../ClientBackend.h"
 #include "../DiagnosticTargets.h"
+#include "../PassResources.h"
 #include "../WindowHost.h"
 #include "ReadPixels.h"
 #include "Resources.h"
 
 #include <algorithm>
 #include <limits>
+#include <tuple>
 
 namespace Luminumbra::Rendering::Rhi {
 Gl::ScopedPack::ScopedPack(GLint row_length) {
@@ -238,6 +241,8 @@ bool read_pixels(PixelSource source,
     if (capacity < w || (capacity - w) / stride < h - 1u)
         return false;
     const auto size = ((h - 1u) * stride + w) * layout.bytes;
+    if (auto* elsewhere = PassResources::current())
+        return elsewhere->read(PixelRead{source, region, format, destination.first(size)});
     GLuint framebuffer = 0, image = 0;
     GLenum buffer = GL_BACK;
     Extent extent{};
@@ -299,15 +304,20 @@ bool read_backbuffer_rgb8(const WindowHost& host,
 }
 
 bool read_texture_rgba8(TextureSlice source, std::vector<unsigned char>& destination) {
-    const auto image = Gl::Resources::name(source.resources, source.texture);
+    const auto* elsewhere = PassResources::current();
+    const auto image = elsewhere ? 0 : Gl::Resources::name(source.resources, source.texture);
     Extent extent{};
-    if (!texture_extent(source, image, PixelFormat::RGBA8, extent))
+    if (elsewhere)
+        std::tie(extent.width, extent.height) = elsewhere->size(source.texture, source.mip);
+    else if (!texture_extent(source, image, PixelFormat::RGBA8, extent))
         return false;
     std::size_t bytes = 0;
     if (!CapturePixelBytes(
             static_cast<int>(extent.width), static_cast<int>(extent.height), 4, bytes))
         return false;
     destination.resize(bytes);
+    if (elsewhere)
+        return read_pixels(source, {0, 0, extent}, PixelFormat::RGBA8, destination);
     const Gl::ScopedPack pack;
     read_slice(image,
                source,
@@ -318,6 +328,13 @@ bool read_texture_rgba8(TextureSlice source, std::vector<unsigned char>& destina
 }
 
 bool read_capture_depth(const GBuffer& gbuffer, Extent extent, std::span<float> destination) {
+    if (without_opengl()) {
+        return gbuffer.owner && destination.size() == std::size_t{extent.width} * extent.height &&
+               read_pixels(TextureSlice{*gbuffer.owner, gbuffer.images[5]},
+                           {0, 0, extent},
+                           PixelFormat::Depth32F,
+                           std::as_writable_bytes(destination));
+    }
     const DiagnosticTargets unused_ids;
     DiagnosticSource source(gbuffer, unused_ids, {extent.width, extent.height});
     return source.read_aov(DiagnosticAov::Depth, destination);
@@ -325,6 +342,11 @@ bool read_capture_depth(const GBuffer& gbuffer, Extent extent, std::span<float> 
 
 namespace {
 bool attached(const GBuffer& gbuffer, Extent extent, std::size_t index, GLenum attachment) {
+    // Elsewhere a target never changes its images, so both live or neither does.
+    if (const auto* elsewhere = PassResources::current()) {
+        return gbuffer.owner && PassResources::owner(gbuffer.target) == elsewhere &&
+               elsewhere->size(gbuffer.images[index], 0) == std::pair(extent.width, extent.height);
+    }
     return gbuffer.owner &&
            Gl::matches_attachment(Gl::Resources::name(*gbuffer.owner, gbuffer.target),
                                   attachment,
@@ -370,6 +392,22 @@ read_gbuffer_probe(const GBuffer& gbuffer, Extent extent, u32 x, u32 y) {
         !attached(gbuffer, extent, 2, GL_COLOR_ATTACHMENT2))
         return std::nullopt;
 
+    if (without_opengl()) {
+        GBufferProbe probe;
+        const auto read = [&](std::size_t index, PixelFormat format, std::span<float> values) {
+            return read_pixels(TextureSlice{*gbuffer.owner, gbuffer.images[index]},
+                               {x, y, {1, 1}},
+                               format,
+                               std::as_writable_bytes(values));
+        };
+        if (!read(5, PixelFormat::Depth32F, {&probe.depth, 1}) ||
+            !read(0, PixelFormat::RGB32F, probe.position) ||
+            !read(1, PixelFormat::RGBA32F, probe.normal) ||
+            !read(2, PixelFormat::RGB32F, probe.albedo))
+            return std::nullopt;
+        return probe;
+    }
+
     const auto target = Gl::Resources::name(*gbuffer.owner, gbuffer.target);
     const Gl::ScopedReadBuffer read(target, GL_COLOR_ATTACHMENT0);
     const Gl::ScopedPack pack;
@@ -388,10 +426,14 @@ read_gbuffer_probe(const GBuffer& gbuffer, Extent extent, u32 x, u32 y) {
 }
 
 void clear_capture_frame() {
+    if (auto* client = ClientBackend::current())
+        return client->clear({});
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 }
 
 bool capture_error() {
+    if (without_opengl())
+        return !current_device().loss().empty();
     return glGetError() != GL_NO_ERROR;
 }
 } // namespace Luminumbra::Rendering::Rhi

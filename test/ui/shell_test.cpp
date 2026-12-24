@@ -141,8 +141,10 @@ TEST(Shell, SettingsSchemaAndRoutes) {
     std::ranges::sort(ids);
     ASSERT_EQ(ids,
               (std::vector<std::string>{"hud.rml",
+                                        "hud_layout.rml",
                                         "main_menu.rml",
                                         "pause.rml",
+                                        "play_together.rml",
                                         "settings.rml",
                                         "window.rml",
                                         "world_creation.rml",
@@ -162,6 +164,20 @@ TEST(Shell, SettingsSchemaAndRoutes) {
         }
     }
     CheckSchema(registry.Find("settings.rml")->parameters);
+}
+TEST(Shell, InGameDisplayElementsExistInTheHudDocument) {
+    const auto root = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT);
+    UI::ScreenRegistry registry(root);
+    ASSERT_TRUE(App::RegisterGameScreens(registry));
+    std::ifstream file(root / "data/ui/hud.rml");
+    const std::string hud{std::istreambuf_iterator<char>(file), {}};
+    const auto& elements = registry.Hud().List();
+    ASSERT_FALSE(elements.empty());
+    for (const auto& element : elements) {
+        if (element.id != "perf.hud") // Drawn by the developer overlay instead.
+            EXPECT_NE(hud.find("id=\"" + element.id + "\""), std::string::npos) << element.id;
+    }
+    EXPECT_NE(registry.Hud().Find("perf.hud"), nullptr);
 }
 TEST(Shell, EveryPresetLeafSurvivesSchema) {
     const auto root = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT);

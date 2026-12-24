@@ -20,7 +20,7 @@
         },
         "alarm": {
           "expect_inactive": false,
-          "max_work_per_tick": 9
+          "max_work_per_tick": 2
         },
         "animation": {
           "expect_inactive": false,
@@ -28,11 +28,11 @@
         },
         "circadian": {
           "expect_inactive": false,
-          "max_work_per_tick": 0
+          "max_work_per_tick": 2
         },
         "creatures": {
           "expect_inactive": false,
-          "max_work_per_tick": 17
+          "max_work_per_tick": 36
         },
         "crops": {
           "expect_inactive": false,
@@ -40,7 +40,7 @@
         },
         "decay": {
           "expect_inactive": false,
-          "max_work_per_tick": 9
+          "max_work_per_tick": 33
         },
         "disease": {
           "expect_inactive": false,
@@ -52,7 +52,7 @@
         },
         "events": {
           "expect_inactive": false,
-          "max_work_per_tick": 0
+          "max_work_per_tick": 12
         },
         "fire": {
           "expect_inactive": false,
@@ -72,7 +72,7 @@
         },
         "lifespan": {
           "expect_inactive": false,
-          "max_work_per_tick": 12
+          "max_work_per_tick": 2
         },
         "locomotion": {
           "expect_inactive": false,
@@ -80,11 +80,11 @@
         },
         "migration": {
           "expect_inactive": false,
-          "max_work_per_tick": 9
+          "max_work_per_tick": 2
         },
         "packs": {
           "expect_inactive": false,
-          "max_work_per_tick": 3
+          "max_work_per_tick": 0
         },
         "perception": {
           "expect_inactive": false,
@@ -112,7 +112,7 @@
         },
         "server_water": {
           "expect_inactive": false,
-          "max_work_per_tick": 6144
+          "max_work_per_tick": 528
         },
         "soil": {
           "expect_inactive": false,
@@ -120,7 +120,7 @@
         },
         "territory": {
           "expect_inactive": false,
-          "max_work_per_tick": 9
+          "max_work_per_tick": 2
         },
         "weather": {
           "expect_inactive": true,
@@ -136,7 +136,7 @@
         }
       },
       "total": {
-        "max_work_per_tick": 221289
+        "max_work_per_tick": 215682
       }
     },
     "default": {
@@ -147,7 +147,7 @@
         },
         "alarm": {
           "expect_inactive": false,
-          "max_work_per_tick": 9
+          "max_work_per_tick": 18
         },
         "animation": {
           "expect_inactive": false,
@@ -155,11 +155,11 @@
         },
         "circadian": {
           "expect_inactive": false,
-          "max_work_per_tick": 0
+          "max_work_per_tick": 20
         },
         "creatures": {
           "expect_inactive": false,
-          "max_work_per_tick": 17
+          "max_work_per_tick": 108
         },
         "crops": {
           "expect_inactive": false,
@@ -167,7 +167,7 @@
         },
         "decay": {
           "expect_inactive": false,
-          "max_work_per_tick": 9
+          "max_work_per_tick": 105
         },
         "disease": {
           "expect_inactive": false,
@@ -179,7 +179,7 @@
         },
         "events": {
           "expect_inactive": false,
-          "max_work_per_tick": 0
+          "max_work_per_tick": 12
         },
         "fire": {
           "expect_inactive": false,
@@ -199,7 +199,7 @@
         },
         "lifespan": {
           "expect_inactive": false,
-          "max_work_per_tick": 12
+          "max_work_per_tick": 20
         },
         "locomotion": {
           "expect_inactive": false,
@@ -207,11 +207,11 @@
         },
         "migration": {
           "expect_inactive": false,
-          "max_work_per_tick": 9
+          "max_work_per_tick": 20
         },
         "packs": {
           "expect_inactive": false,
-          "max_work_per_tick": 3
+          "max_work_per_tick": 2
         },
         "perception": {
           "expect_inactive": false,
@@ -235,11 +235,11 @@
         },
         "server_streaming": {
           "expect_inactive": false,
-          "max_work_per_tick": 0
+          "max_work_per_tick": 480
         },
         "server_water": {
           "expect_inactive": false,
-          "max_work_per_tick": 6144
+          "max_work_per_tick": 528
         },
         "soil": {
           "expect_inactive": false,
@@ -247,7 +247,7 @@
         },
         "territory": {
           "expect_inactive": false,
-          "max_work_per_tick": 9
+          "max_work_per_tick": 20
         },
         "weather": {
           "expect_inactive": true,
@@ -263,7 +263,7 @@
         }
       },
       "total": {
-        "max_work_per_tick": 221289
+        "max_work_per_tick": 216396
       }
     },
     "mountains": {
@@ -274,7 +274,7 @@
         },
         "alarm": {
           "expect_inactive": false,
-          "max_work_per_tick": 9
+          "max_work_per_tick": 6
         },
         "animation": {
           "expect_inactive": false,
@@ -282,11 +282,11 @@
         },
         "circadian": {
           "expect_inactive": false,
-          "max_work_per_tick": 0
+          "max_work_per_tick": 9
         },
         "creatures": {
           "expect_inactive": false,
-          "max_work_per_tick": 17
+          "max_work_per_tick": 119
         },
         "crops": {
           "expect_inactive": false,
@@ -294,7 +294,7 @@
         },
         "decay": {
           "expect_inactive": false,
-          "max_work_per_tick": 9
+          "max_work_per_tick": 116
         },
         "disease": {
           "expect_inactive": false,
@@ -306,7 +306,7 @@
         },
         "events": {
           "expect_inactive": false,
-          "max_work_per_tick": 0
+          "max_work_per_tick": 12
         },
         "fire": {
           "expect_inactive": false,
@@ -326,7 +326,7 @@
         },
         "lifespan": {
           "expect_inactive": false,
-          "max_work_per_tick": 12
+          "max_work_per_tick": 9
         },
         "locomotion": {
           "expect_inactive": false,
@@ -362,11 +362,11 @@
         },
         "server_streaming": {
           "expect_inactive": false,
-          "max_work_per_tick": 0
+          "max_work_per_tick": 480
         },
         "server_water": {
           "expect_inactive": false,
-          "max_work_per_tick": 6144
+          "max_work_per_tick": 528
         },
         "soil": {
           "expect_inactive": false,
@@ -390,7 +390,7 @@
         }
       },
       "total": {
-        "max_work_per_tick": 221289
+        "max_work_per_tick": 216365
       }
     }
   },

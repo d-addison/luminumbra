@@ -18,6 +18,7 @@
 #include <glad/glad.h>
 
 #include <RmlUi/Core.h>
+#include <RmlUi/Core/Elements/ElementFormControl.h>
 
 #include <chrono>
 #include <condition_variable>
@@ -35,6 +36,7 @@
 #include "app/InputCallbacks.h"
 #include "app/UiInputRouter.h"
 #include "luminumbra_common/game/ItemDrop.h"
+#include "session/PlayTogetherMenu.h"
 #include "ui/Rml_UIManager.h"
 
 namespace fs = std::filesystem;
@@ -289,7 +291,9 @@ TEST(UiPageLoadTest, EveryShippedDocumentLoadsWithAPopulatedBody) {
         {"settings.rml", "settings", false},
         {"world_creation.rml", "world_creation", false},
         {"world_selection.rml", "world_selection", false},
+        {"play_together.rml", "play_together", false},
         {"hud.rml", "hud", true},
+        {"hud_layout.rml", "hud_layout", false},
         {"pause.rml", "pause", true},
         {"window.rml", "window", false},
     };
@@ -327,6 +331,134 @@ TEST(UiPageLoadTest, EveryShippedDocumentLoadsWithAPopulatedBody) {
     EXPECT_GE(documents_loaded, 4) << "at least the four core documents must load";
 
     ui.Shutdown();
+}
+
+namespace {
+bool Shown(Rml::ElementDocument* page, const char* id) {
+    auto* element = page->GetElementById(id);
+    return element && !element->IsClassSet("hidden");
+}
+} // namespace
+
+TEST(PlayTogetherPageTest, ShowsWhatIsHappeningAndKeepsNamesAsText) {
+    HiddenGlContext context;
+    if (!context.ready()) {
+        GTEST_SKIP() << context.error();
+    }
+    Luminumbra::Client::Rml_UIManager ui(SourceRoot().string() + "/");
+    ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
+    ui.Init(context.window(), nullptr);
+    ui.RequestLoadDocument("play_together.rml");
+    ui.Update();
+    auto* page = FindDocumentByBodyId(ui.GetContext(), "play_together");
+    ASSERT_NE(page, nullptr);
+
+    Luminumbra::Client::UI::PlayTogetherView view;
+    view.servers = {{"10.0.0.2:1", "<button>x</button>", "1 of 4 players", true},
+                    {"10.0.0.3:1", "Old", "Other game version", false}};
+    Luminumbra::Client::UI::DrawPlayTogether(*page, view);
+    EXPECT_FALSE(Shown(page, "together_status"));
+    EXPECT_FALSE(Shown(page, "together_cancel"));
+    EXPECT_TRUE(Shown(page, "together_server_1"));
+    EXPECT_FALSE(Shown(page, "together_server_2"));
+    Rml::ElementList buttons;
+    page->GetElementById("together_server_0_name")->GetElementsByTagName(buttons, "button");
+    EXPECT_TRUE(buttons.empty());
+    EXPECT_FALSE(page->GetElementById("together_server_0_go")->HasAttribute("disabled"));
+    EXPECT_TRUE(page->GetElementById("together_server_1_go")->HasAttribute("disabled"));
+
+    view.busy = true;
+    view.activity = "Receiving the world";
+    view.progress = 0.25f;
+    Luminumbra::Client::UI::DrawPlayTogether(*page, view);
+    EXPECT_TRUE(Shown(page, "together_activity"));
+    EXPECT_TRUE(Shown(page, "together_progress"));
+    EXPECT_TRUE(Shown(page, "together_cancel"));
+    EXPECT_TRUE(page->GetElementById("together_server_0_go")->HasAttribute("disabled"));
+
+    view = {};
+    view.notice = "The host does not remember you.";
+    view.can_join_as_new = true;
+    Luminumbra::Client::UI::DrawPlayTogether(*page, view);
+    EXPECT_TRUE(Shown(page, "together_notice"));
+    EXPECT_TRUE(Shown(page, "together_as_new"));
+    EXPECT_FALSE(Shown(page, "together_progress"));
+    EXPECT_FALSE(Shown(page, "together_server_0"));
+    ui.Shutdown();
+}
+
+TEST(PlayTogetherPageTest, MainMenuOffersItOnlyWhenSwitchedOn) {
+    HiddenGlContext context;
+    if (!context.ready()) {
+        GTEST_SKIP() << context.error();
+    }
+    Luminumbra::Client::Rml_UIManager ui(SourceRoot().string() + "/");
+    ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
+    ui.Init(context.window(), nullptr);
+    ui.RequestLoadDocument("main_menu.rml");
+    ui.Update();
+    auto* menu = FindDocumentByBodyId(ui.GetContext(), "main_menu");
+    ASSERT_NE(menu, nullptr);
+    auto* entry = menu->GetElementById("play_together_btn");
+    ASSERT_NE(entry, nullptr);
+    EXPECT_FALSE(entry->IsVisible());
+
+    {
+        Luminumbra::Client::PlayTogetherConfig config;
+        config.directory = fs::path(LUMINUMBRA_TEST_ARTIFACT_DIR) / "play_together_page";
+        Luminumbra::Client::PlayTogether play(std::move(config));
+        Luminumbra::Net::ServerBrowser browser;
+        Luminumbra::Client::PlayTogetherMenu together(play, browser, ui, {});
+        together.Update();
+        ui.Update();
+        EXPECT_TRUE(entry->IsVisible());
+
+        ui.PushScreen("play_together.rml");
+        ui.Update();
+        together.Update();
+        auto* page = FindDocumentByBodyId(ui.GetContext(), "play_together");
+        ASSERT_NE(page, nullptr);
+        // A world without a name is refused with a reason.
+        auto* name = dynamic_cast<Rml::ElementFormControl*>(page->GetElementById("together_name"));
+        ASSERT_NE(name, nullptr);
+        name->SetValue("");
+        page->GetElementById("together_host")->Click();
+        together.Update();
+        EXPECT_FALSE(play.Busy());
+        EXPECT_TRUE(Shown(page, "together_notice"));
+
+        // Discovery stops with the page.
+        ui.RequestLoadDocument("main_menu.rml");
+        ui.Update();
+        together.Update();
+        EXPECT_FALSE(browser.Running());
+    }
+    ui.Shutdown();
+}
+
+TEST(PlayTogetherPageTest, ServerRowsSayWhyTheyCannotBeJoined) {
+    using namespace Luminumbra;
+    Net::BrowserServer server;
+    server.server.endpoint = "192.168.1.20:24642";
+    auto row = Client::DescribeServer(server);
+    EXPECT_FALSE(row.enabled);
+    EXPECT_EQ(row.name, server.server.endpoint);
+
+    server.server.name = "Host";
+    server.server.world = "Valley";
+    server.server.players = 2;
+    server.server.max_players = 2;
+    server.full = true;
+    server.server.identity.protocol_version = Net::kSessionDiscoveryProtocol;
+    row = Client::DescribeServer(server);
+    EXPECT_TRUE(row.enabled) << "a full world still takes back its own players";
+    EXPECT_EQ(row.name, "Valley");
+    EXPECT_EQ(row.detail, "2 of 2 players, full");
+
+    server.server.identity.protocol_version = Net::kSessionDiscoveryProtocol - 1;
+    row = Client::DescribeServer(server);
+    EXPECT_FALSE(row.enabled);
+    EXPECT_EQ(row.detail, "Other game version");
 }
 
 TEST(UiPageLoadTest, SavedWorldSelectionUsesRealIdsAndReportsRefusals) {

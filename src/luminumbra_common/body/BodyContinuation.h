@@ -32,6 +32,9 @@ struct ContinuationPlan {
     // The saved bodies stand in a streamed world. The host reads the ground after
     // the load and must pass every body through CheckBodyScene before it steps one.
     bool host_checks_scene = false;
+    // `avatars` comes from the save that is opened: the host of a session does not know which
+    // players were in the world when it was saved.
+    bool takes_saved_avatars = false;
     std::vector<TraversalDescriptor> descriptors;
     // A fresh network join gets new input epochs and no offline command buffer.
     std::optional<std::uint32_t> join_epoch;
@@ -77,6 +80,21 @@ struct BodyContinuation {
     std::optional<HeldContinuation> held;
     friend bool operator==(const BodyContinuation&, const BodyContinuation&) = default;
 };
+
+// The rules that every saved body obeys, whoever controls it: shape order, coordinate
+// range, live queued edges, impulses of the committed tick and a walkable support.
+[[nodiscard]] bool ValidContinuationState(const BodyState& state,
+                                          const SweepShapeSet& shapes,
+                                          std::span<const BodyImpulse> pending);
+
+enum class BodyClearance : std::uint8_t {
+    Clear,
+    Blocked,
+    Unsupported
+};
+// Checks a resting body against a finalized scene. The body's own support must be in it.
+[[nodiscard]] BodyClearance CheckClearance(const BodyEntry& entry,
+                                           std::span<const SweepCandidate> scene);
 
 // Controller scalar v3 carries the BodyCodec bytes unchanged. The caller
 // supplies the build's precision-tagged scalar version. Refusal is atomic.

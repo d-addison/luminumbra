@@ -21,9 +21,17 @@
 #endif
 
 namespace {
-thread_local bool g_watching = false;
-thread_local std::size_t g_cAllocations = 0;
-thread_local std::size_t g_locks = 0;
+struct CallProbe {
+    bool watching = false;
+    std::size_t cAllocations = 0;
+    std::size_t locks = 0;
+};
+
+// Constant-initialized, so reading it from the malloc wrapper cannot allocate or lock.
+CallProbe& Probe() noexcept {
+    static constinit thread_local CallProbe probe;
+    return probe;
+}
 } // namespace
 
 #ifdef LUMINUMBRA_WRAP_AUDIO_CALLS
@@ -34,23 +42,23 @@ void* __real_realloc(void*, std::size_t);
 int __real_pthread_mutex_lock(pthread_mutex_t*);
 int __real_pthread_mutex_trylock(pthread_mutex_t*);
 void* __wrap_malloc(std::size_t size) {
-    g_cAllocations += g_watching;
+    Probe().cAllocations += Probe().watching;
     return __real_malloc(size);
 }
 void* __wrap_calloc(std::size_t count, std::size_t size) {
-    g_cAllocations += g_watching;
+    Probe().cAllocations += Probe().watching;
     return __real_calloc(count, size);
 }
 void* __wrap_realloc(void* storage, std::size_t size) {
-    g_cAllocations += g_watching;
+    Probe().cAllocations += Probe().watching;
     return __real_realloc(storage, size);
 }
 int __wrap_pthread_mutex_lock(pthread_mutex_t* mutex) {
-    g_locks += g_watching;
+    Probe().locks += Probe().watching;
     return __real_pthread_mutex_lock(mutex);
 }
 int __wrap_pthread_mutex_trylock(pthread_mutex_t* mutex) {
-    g_locks += g_watching;
+    Probe().locks += Probe().watching;
     return __real_pthread_mutex_trylock(mutex);
 }
 }
@@ -72,16 +80,16 @@ struct Counts {
 template<class Body>
 Counts Watch(Body&& body) {
     Counts counts;
-    g_cAllocations = g_locks = 0;
+    Probe().cAllocations = Probe().locks = 0;
     {
         const Luminumbra::TestSupport::AllocationScope allocations;
-        g_watching = true;
+        Probe().watching = true;
         body();
-        g_watching = false;
+        Probe().watching = false;
         counts.news = allocations.calls();
     }
-    counts.cAllocations = g_cAllocations;
-    counts.locks = g_locks;
+    counts.cAllocations = Probe().cAllocations;
+    counts.locks = Probe().locks;
     return counts;
 }
 
@@ -160,12 +168,10 @@ TEST(DiffuseReverbHygiene, ProbeCatchesAnAllocatingStage) {
 }
 
 #ifdef LUMINUMBRA_WRAP_AUDIO_CALLS
-void* volatile g_sink = nullptr;
-
 struct CAllocatingStage final : ReverbStage {
     void process(std::span<float>) noexcept override {
-        g_sink = std::malloc(16);
-        std::free(g_sink);
+        void* volatile sink = std::malloc(16);
+        std::free(sink);
     }
 };
 

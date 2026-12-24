@@ -740,7 +740,13 @@ def check_zones():
     require('LUMIN_PROFILE_ZONE_N("File preset load")' in preset
             and 'LUMIN_PROFILE_ZONE_N("File preset override load")' in preset,
             "Missing preset load sibling zones")
-    loader = function_body(preset, "LoadTerrainPreset(const std::filesystem::path& preset_path,")
+    head = ("LoadTerrainPreset(const std::filesystem::path& preset_path,\n" + " " * 42
+            + "const std::filesystem::path& data_root,\n" + " " * 42)
+    loader = function_body(preset, head + "const WorldgenContentRoots& roots,")
+    default_roots = function_body(preset, head + "const std::stop_token& stop)")
+    require("return LoadTerrainPreset(preset_path, data_root, WorldgenContentRoots{}, stop);" in default_roots
+            and "LUMIN_PROFILE_" not in default_roots,
+            "Default-root loads must delegate without duplicating the file-load zone")
     require(loader.lstrip().startswith('LUMIN_PROFILE_ZONE_N("File preset load");'),
             "Explicit runtime-root loads must share the file-load zone")
     wrapper = function_body(preset, "LoadTerrainPreset(const std::filesystem::path& preset_path)")

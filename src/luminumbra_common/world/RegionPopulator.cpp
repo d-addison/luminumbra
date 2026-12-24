@@ -16,13 +16,14 @@ RegionPopulator::Plan(std::uint64_t seed,
                       const Luminumbra::Systems::SHIELD_WorldSystem& terrain,
                       luminumbra::ai::DistantPopulation& counts) {
     std::vector<Founder> plan;
-    if (!policy.Founders())
+    const auto& founders = policy.Founders();
+    if (!founders)
         return plan;
     // Tick zero fixes the layout for the lifetime of the world. Each slot consumes
     // three draws even if its species is filtered out or the roster is full.
     const RegionRng rng(seed, key, RegionRngTag::Population, 0);
     std::uint64_t draw = 0;
-    for (const auto id : *policy.Founders()) {
+    for (const auto id : *founders) {
         const auto coordinate = [&](std::int32_t region) {
             const auto offset = 16 + static_cast<std::int32_t>(rng.draw(draw++) % 480);
             return static_cast<float>(static_cast<std::int64_t>(region) * 512 + offset);

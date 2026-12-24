@@ -280,6 +280,19 @@ TranscodeDirect(std::span<const std::uint8_t> bytes, MapKind kind, TextureSuppor
 }
 } // namespace
 
+std::array<std::uint8_t, 4> LastTexel(const Rendering::StaticTexture& texture) {
+    const bool blocks = texture.storage == StaticStorage::Bc7;
+    Require(!texture.mips.empty() && (blocks || texture.storage == StaticStorage::Rgba8) &&
+                texture.mips.back().rgba8.size() >= (blocks ? 16u : 4u),
+            "KTX2: no texel to read");
+    const auto* bytes = texture.mips.back().rgba8.data();
+    if (!blocks)
+        return {bytes[0], bytes[1], bytes[2], bytes[3]};
+    std::array<basisu::color_rgba, 16> texels{};
+    Require(basisu::unpack_bc7(bytes, texels.data()), "KTX2: corrupt BC7 block");
+    return {texels[0].r, texels[0].g, texels[0].b, texels[0].a};
+}
+
 std::string_view Name(MapKind kind) {
     const auto index = static_cast<std::size_t>(kind);
     Require(index < kNames.size(), "KTX2: invalid map kind");

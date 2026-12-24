@@ -2012,6 +2012,7 @@
         "status": "source_fixture",
         "description": "All sections/tabs, enabled and audio-disabled variants, roundtrip values and dependent controls; screenshots at supported scale profiles.",
         "source_paths": [
+          "data/ui/hud_layout.rml",
           "data/ui/settings.rml",
           "test/ui/ui_smoke_test.cpp",
           "test/ui/ui_page_load_test.cpp"

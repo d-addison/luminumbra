@@ -1,0 +1,86 @@
+#pragma once
+
+// What a player of a joinable session does to the world beyond moving its body: digging,
+// farming, carrying and striking. An action travels in the player's input, so every world
+// decides about it at the same tick, from the same state, with the same answer. The answer
+// stays in the state, where the player that asked can read it.
+
+#include "../../../include/luminumbra/core/Types.h"
+#include "GroundObjectStore.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+
+namespace Luminumbra::world {
+
+enum class SessionActionKind : std::uint8_t {
+    Dig = 1,
+    Fill = 2,
+    Plant = 3, // subject: the 16-bit id of the species
+    Water = 4,
+    Fertilize = 5,
+    Harvest = 6,
+    PickUp = 7,
+    Throw = 8, // the carried item in the hand lands at the aim
+    Equip = 9, // subject: the place of the carried item, from 0
+    Strike = 10,
+};
+
+struct SessionAction {
+    std::uint32_t sequence = 0; // ascends per player, from 1
+    SessionActionKind kind{};
+    std::array<std::int32_t, 3> aim_mm{};
+    std::uint32_t subject = 0;
+    bool operator==(const SessionAction&) const = default;
+};
+
+enum class SessionActionResult : std::uint8_t {
+    Done = 0,
+    TooFar = 1,
+    TooSoon = 2,
+    Unavailable = 3,  // the ground there cannot be changed now
+    Occupied = 4,     // somebody stands there
+    NothingThere = 5, // no plant, item or player at the aim
+    HandsFull = 6,
+    NothingHeld = 7,
+    NoSeeds = 8,
+    NotRipe = 9,
+    Unsupported = 10, // malformed, or something this world does not know
+};
+
+inline constexpr std::size_t kSessionActionBytes = 21;
+inline constexpr std::size_t kSessionCarriedItems = 4;
+inline constexpr float kSessionDigRadius = 3.0f;
+// From the standing eye to the aim, in metres. They leave room for a player that sees its own
+// body ahead of the host, or crouches.
+inline constexpr float kSessionTerrainReach = 7.0f;
+inline constexpr float kSessionFarmReach = 6.0f;
+inline constexpr float kSessionPickUpReach = 4.0f;
+inline constexpr float kSessionThrowReach = 9.0f;
+inline constexpr float kSessionStrikeReach = 3.5f;
+
+[[nodiscard]] bool KnownSessionAction(std::uint8_t kind);
+[[nodiscard]] float SessionActionReach(SessionActionKind kind);
+// Coordinates outside of the world give nothing.
+[[nodiscard]] std::optional<std::array<std::int32_t, 3>> SessionActionAim(const Vec3& position);
+[[nodiscard]] std::array<std::uint8_t, kSessionActionBytes>
+EncodeSessionAction(const SessionAction& action);
+[[nodiscard]] bool DecodeSessionAction(std::span<const std::uint8_t> bytes, SessionAction& action);
+
+// What a player carries, and how its last action ended.
+struct SessionHands {
+    std::uint32_t last_sequence = 0;
+    SessionActionKind last_kind{}; // 0 before the first action
+    SessionActionResult last_result = SessionActionResult::Done;
+    std::uint64_t ready_tick = 0; // no action before this tick
+    std::uint16_t seeds = 5;
+    std::uint16_t harvests = 0;
+    std::uint8_t in_hand = 0;
+    std::array<std::optional<GroundObject>, kSessionCarriedItems> items{};
+    bool operator==(const SessionHands&) const = default;
+};
+
+} // namespace Luminumbra::world

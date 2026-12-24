@@ -44,7 +44,8 @@ void Startup::fail(Backend adapter, std::string reason, int exit_code) {
 
 void Startup::attempt(Backend adapter) {
     if (!m_factory.select(adapter))
-        return fail(adapter, "Adapter unavailable");
+        return fail(adapter,
+                    m_factory.refusal ? m_factory.refusal(adapter) : "Adapter unavailable");
     if (!m_factory.initialize())
         return fail(adapter, "Window system initialization failed");
     m_owners.initialized = true;

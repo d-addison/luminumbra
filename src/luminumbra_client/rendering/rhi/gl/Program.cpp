@@ -1,7 +1,9 @@
 #include "../Program.h"
 #include "../../FarWorldReplay.h"
+#include "../../GBufferTargets.h"
 #include "../../Shader.h"
 #include "../GraphicsDevice.h"
+#include "../PassResources.h"
 #include "Compute.h"
 #include "LegacyLabels.h"
 #include "LegacyResources.h"
@@ -78,6 +80,11 @@ public:
         return owner;
     }
 
+    // Owns a program that another device made.
+    static Program foreign(ProgramHandle handle) {
+        return Program(handle);
+    }
+
     LinkedProgram* find(ProgramHandle handle) const {
         const auto* slot = m_table.find(handle);
         return slot ? m_entries[m_table.index(*slot)].get() : nullptr;
@@ -140,15 +147,19 @@ bool checkCompileErrors(GLuint shader,
 } // namespace
 
 void Program::reset() noexcept {
+    if (auto* other = PassResources::owner(m_handle))
+        other->release(m_handle);
     if (m_handle)
         registry().release(std::exchange(m_handle, {}));
 }
 
 Program::operator bool() const {
-    return registry().find(m_handle) != nullptr;
+    return registry().find(m_handle) || PassResources::owner(m_handle);
 }
 
 const ReflectedLayout& Program::reflected() const {
+    if (auto* other = PassResources::owner(m_handle))
+        return other->reflected(m_handle);
     auto* linked = registry().find(m_handle);
     if (!linked) {
         static const ReflectedLayout empty;
@@ -160,11 +171,15 @@ const ReflectedLayout& Program::reflected() const {
 }
 
 void Program::declare_layout(const ExpectedLayout& layout) const {
+    if (auto* other = PassResources::owner(m_handle))
+        return other->declare(m_handle, layout);
     if (auto* linked = registry().find(m_handle))
         linked->expected = layout;
 }
 
 const ExpectedLayout* declared_layout(ProgramHandle program) {
+    if (const auto* other = PassResources::owner(program))
+        return other->declared(program);
     const auto* linked = registry().find(program);
     return linked && linked->graphics && linked->expected ? &*linked->expected : nullptr;
 }
@@ -174,12 +189,15 @@ void bind_program(ProgramHandle program, bool preserve_for_replay) {
         if (linked->graphics || preserve_for_replay)
             PreserveReplayObject(ReplayObjectKind::Program, linked->native);
         AttributedGl::UseProgram(glUseProgram, linked->native);
+    } else if (auto* capture = GBufferDiagnosticCapture::Current()) {
+        capture->use(program);
     }
 }
 
 bool prepare_compute(ProgramHandle program, ComputeLayout layout) {
+    auto* other = PassResources::owner(program);
     auto* linked = registry().find(program);
-    if (!linked || linked->graphics || linked->compute || layout.samples.size() > 2 ||
+    if ((!other && (!linked || linked->graphics || linked->compute)) || layout.samples.size() > 2 ||
         layout.images.size() > 2 || layout.buffers.size() > 8)
         return false;
     std::array<bool, 8> used{};
@@ -187,6 +205,19 @@ bool prepare_compute(ProgramHandle program, ComputeLayout layout) {
         if (slot.binding >= used.size() || used[slot.binding] || !slot.min_bytes)
             return false;
         used[slot.binding] = true;
+    }
+    if (std::ranges::any_of(layout.constants, &std::string::empty, &ConstantSlot::name))
+        return false;
+    for (const auto& slot : layout.samples)
+        if (std::ranges::count(layout.samples, slot.name, &SampleSlot::name) != 1)
+            return false;
+    if (other) {
+        const auto name = layout.name;
+        std::string error;
+        if (other->prepare(program, std::move(layout), error))
+            return true;
+        LUMINUMBRA_CORE_ERROR("[shader-reflect] {} -- {}", name, error);
+        return false;
     }
     // An undeclared active binding could read or overwrite a previous pass's
     // resources. A compiler may strip unused blocks from a shared layout.
@@ -204,8 +235,7 @@ bool prepare_compute(ProgramHandle program, ComputeLayout layout) {
         ExpectedLayout expected;
         expected.pass_name = layout.name;
         for (const auto& slot : layout.samples) {
-            if (!linked->reflection->find_sampler(slot.name) ||
-                std::ranges::count(layout.samples, slot.name, &SampleSlot::name) != 1)
+            if (!linked->reflection->find_sampler(slot.name))
                 return false;
             const auto type = slot.dimension == ViewDimension::Array2D ? SamplerType::Sampler2DArray
                               : slot.dimension == ViewDimension::Volume3D ? SamplerType::Sampler3D
@@ -228,11 +258,8 @@ bool prepare_compute(ProgramHandle program, ComputeLayout layout) {
         bindings->level_locations.push_back(
             slot.level_parameter.empty() ? -1 : linked->getUniformLocation(slot.level_parameter));
     }
-    for (const auto& slot : layout.constants) {
-        if (slot.name.empty())
-            return false;
+    for (const auto& slot : layout.constants)
         bindings->constant_locations.push_back(linked->getUniformLocation(slot.name));
-    }
     bindings->layout = std::move(layout);
     linked->compute = std::move(bindings);
     return true;
@@ -274,6 +301,13 @@ Program Gl::adopt_ui_program(AttributedGl::Program program) {
 }
 
 Program Program::graphics(const GraphicsProgramDesc& desc, std::string& diagnostic) {
+    if (auto* other = PassResources::current()) {
+        Program made;
+        made.m_handle = other->create_graphics(desc, diagnostic);
+        if (!made.m_handle)
+            LUMINUMBRA_CORE_ERROR("PROGRAM_CREATION_ERROR ({0})\n{1}", desc.debug_name, diagnostic);
+        return made;
+    }
     const auto& [vertexCode, fragmentCode, feedback_varyings, label, debug_name, geometryCode] =
         desc;
     auto entry = std::make_unique<LinkedProgram>();
@@ -400,7 +434,43 @@ Program Program::graphics(const GraphicsProgramDesc& desc, std::string& diagnost
     return registry().adopt(std::move(entry));
 }
 
+namespace {
+UniformReceiver*& receiver() {
+    static UniformReceiver* current = nullptr;
+    return current;
+}
+bool forward(ProgramHandle program, std::string_view name, const UniformWrite& value) {
+    if (receiver())
+        receiver()->set_uniform(program, name, value);
+    return receiver() != nullptr;
+}
+} // namespace
+
+UniformReceiver* exchange_uniform_receiver(UniformReceiver* next) {
+    return std::exchange(receiver(), next);
+}
+bool has_uniform_receiver() {
+    return receiver() != nullptr;
+}
+
+void set_uniform(ProgramHandle program, std::string_view name, const glm::ivec3& value) {
+    if (forward(program, name, value))
+        return;
+    if (auto* linked = registry().find(program))
+        glUniform3iv(linked->getUniformLocation(name), 1, &value.x);
+}
+void set_uniform(ProgramHandle program, std::string_view name, std::span<const glm::vec2> values) {
+    if (forward(program, name, values))
+        return;
+    if (auto* linked = registry().find(program); linked && !values.empty())
+        glUniform2fv(linked->getUniformLocation(name),
+                     static_cast<GLsizei>(values.size()),
+                     &values.front().x);
+}
+
 void set_uniform(ProgramHandle program, std::string_view name, std::span<const Vec3> values) {
+    if (forward(program, name, values))
+        return;
     if (auto* linked = registry().find(program); linked && !values.empty())
         glUniform3fv(linked->getUniformLocation(name),
                      static_cast<GLsizei>(values.size()),
@@ -408,61 +478,92 @@ void set_uniform(ProgramHandle program, std::string_view name, std::span<const V
 }
 
 void set_uniform(ProgramHandle program, std::string_view name, bool value) {
+    if (forward(program, name, static_cast<int>(value)))
+        return;
     if (auto* linked = registry().find(program))
         glUniform1i(linked->getUniformLocation(name), static_cast<int>(value));
 }
 
 void set_uniform(ProgramHandle program, std::string_view name, int value) {
+    if (forward(program, name, value))
+        return;
     if (auto* linked = registry().find(program))
         glUniform1i(linked->getUniformLocation(name), value);
 }
 
 void set_uniform(ProgramHandle program, std::string_view name, float value) {
+    if (forward(program, name, value))
+        return;
     if (auto* linked = registry().find(program))
         glUniform1f(linked->getUniformLocation(name), value);
 }
 
 void set_uniform(ProgramHandle program, std::string_view name, const glm::vec2& value) {
+    if (forward(program, name, value))
+        return;
     if (auto* linked = registry().find(program))
         glUniform2fv(linked->getUniformLocation(name), 1, &value[0]);
 }
 
 void set_uniform(ProgramHandle program, std::string_view name, float x, float y) {
+    if (forward(program, name, glm::vec2(x, y)))
+        return;
     if (auto* linked = registry().find(program))
         glUniform2f(linked->getUniformLocation(name), x, y);
 }
 
 void set_uniform(ProgramHandle program, std::string_view name, const glm::vec3& value) {
+    if (forward(program, name, value))
+        return;
     if (auto* linked = registry().find(program))
         glUniform3fv(linked->getUniformLocation(name), 1, &value[0]);
 }
 
 void set_uniform(ProgramHandle program, std::string_view name, float x, float y, float z) {
+    if (forward(program, name, glm::vec3(x, y, z)))
+        return;
     if (auto* linked = registry().find(program))
         glUniform3f(linked->getUniformLocation(name), x, y, z);
 }
 
 void set_uniform(ProgramHandle program, std::string_view name, const glm::vec4& value) {
+    if (forward(program, name, value))
+        return;
     if (auto* linked = registry().find(program))
         glUniform4fv(linked->getUniformLocation(name), 1, &value[0]);
 }
 
+void set_uniform(ProgramHandle program, std::string_view name, const glm::uvec4& value) {
+    if (forward(program, name, value))
+        return;
+    if (auto* linked = registry().find(program))
+        glUniform4uiv(linked->getUniformLocation(name), 1, &value[0]);
+}
+
 void set_uniform(ProgramHandle program, std::string_view name, float x, float y, float z, float w) {
+    if (forward(program, name, glm::vec4(x, y, z, w)))
+        return;
     if (auto* linked = registry().find(program))
         glUniform4f(linked->getUniformLocation(name), x, y, z, w);
 }
 
 void set_uniform(ProgramHandle program, std::string_view name, const glm::mat2& mat) {
+    if (forward(program, name, mat))
+        return;
     if (auto* linked = registry().find(program))
         glUniformMatrix2fv(linked->getUniformLocation(name), 1, GL_FALSE, &mat[0][0]);
 }
 
 void set_uniform(ProgramHandle program, std::string_view name, const glm::mat3& mat) {
+    if (forward(program, name, mat))
+        return;
     if (auto* linked = registry().find(program))
         glUniformMatrix3fv(linked->getUniformLocation(name), 1, GL_FALSE, &mat[0][0]);
 }
 
 void set_uniform(ProgramHandle program, std::string_view name, const glm::mat4& mat) {
+    if (forward(program, name, mat))
+        return;
     if (auto* linked = registry().find(program))
         glUniformMatrix4fv(linked->getUniformLocation(name), 1, GL_FALSE, &mat[0][0]);
 }
@@ -500,6 +601,13 @@ ComputeProgramResult CreateCachedComputeProgram(std::string_view compute_source)
     const Luminumbra::Client::Attribution::PhaseScope shader_phase(
         Luminumbra::Client::Attribution::Phase::ShaderLoad);
     ComputeProgramResult result;
+    if (auto* other = Rhi::PassResources::current()) {
+        const auto made = other->create_compute(compute_source, result.log);
+        if (!made)
+            result.failure = ComputeProgramFailure::Compile;
+        result.program = Rhi::ProgramRegistry::foreign(made);
+        return result;
+    }
     auto entry = std::make_unique<Rhi::LinkedProgram>();
     const auto cache = Rhi::Gl::PrepareBinaryCache(
         Rhi::Gl::BinaryCache::StageDomain::Compute, compute_source, {}, {});

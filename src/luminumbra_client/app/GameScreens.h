@@ -100,7 +100,15 @@ inline std::vector<UI::Parameter> SettingsParameters() {
            2.5,
            0.05,
            "x",
-           "Scale the interface and HUD"},
+           "Scale menus and the in-game display together"},
+          {"setting_hud_scale",
+           "In-game display size",
+           1.0,
+           0.5,
+           2.0,
+           0.05,
+           "x",
+           "Size the in-game display without changing menus"},
           {"setting_text_scale",
            "Text size",
            1.0,
@@ -137,9 +145,10 @@ inline bool RegisterGameScreens(UI::ScreenRegistry& registry) {
         if (!registry.RegisterScreen(std::move(screen), "game", path))
             registered = false;
     };
-    add("main_menu.rml", "Main menu", "new_world_btn", "");
+    add("main_menu.rml", "Main menu", "new_world_btn", "", {"play_together_btn"});
     add("world_selection.rml", "Saved worlds", "new_world_btn", "main_menu.rml");
     add("world_creation.rml", "Create world", "world_name", "main_menu.rml");
+    add("play_together.rml", "Play together", "back_btn", "main_menu.rml", {"together_status"});
     add("pause.rml", "Pause", "resume_btn", "");
     std::vector<std::string> settings_elements{"perf_hud_toggle",
                                                "open_developer_console",
@@ -164,7 +173,24 @@ inline bool RegisterGameScreens(UI::ScreenRegistry& registry) {
         "main_menu.rml",
         std::move(settings_elements),
         SettingsParameters());
-    add("hud.rml", "Heads-up display", "", "", {"farming_panel", "farm_inv", "farm_crop"});
+    add("hud.rml",
+        "Heads-up display",
+        "",
+        "",
+        {"farming_panel", "farm_inv", "farm_crop", "use_prompt"});
+    add("hud_layout.rml", "Edit display", "hud_scale", "settings.rml");
+    // Elements of the in-game display: name, default place and expected size in dp. A new
+    // element needs only an entry here and its markup in hud.rml. Mark a warning the player
+    // must see `.essential = true`: it can be moved and resized but never hidden.
+    for (auto& element : std::vector<UI::HudElement>{
+             {"perf.hud", "Performance", {-1, -1, 10, 10}, {330, 190}},
+             {"version", "Version", {1, -1, 28, 24}, {120, 48}},
+             {"farming_panel", "Farming", {1, -1, 28, 92}, {352, 170}},
+             {"use_prompt", "Use prompt", {0, 1, 0, 96}, {260, 70}},
+             {"texture_pool_meter", "Texture memory", {-1, -1, 28, 24}, {340, 50}}}) {
+        if (!registry.Hud().Register(std::move(element)))
+            registered = false;
+    }
     add("window.rml", "Content window", "", "main_menu.rml");
     return registered;
 }

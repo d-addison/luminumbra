@@ -93,6 +93,7 @@ void GameSession::PopulateActiveRegions() {
                                                         .position = founder.position,
                                                         .species = founder.species,
                                                         .predator = species->predator,
+                                                        .nocturnal = species->nocturnal,
                                                         .female = founder.female});
                 // Use the promotion radius on first entry. The current owner stamp
                 // prevents a founder consuming a cadence before its first full tick.

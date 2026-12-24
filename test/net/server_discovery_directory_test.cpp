@@ -130,8 +130,8 @@ TEST(ServerDiscoveryDirectory, WorldPopulationAndAdmissionAreStrict) {
     const auto beacon = EncodeBeacon(server);
     const auto decoded = DecodeBeacon(beacon);
     ASSERT_TRUE(decoded);
-    EXPECT_EQ(*decoded, server);
-    EXPECT_EQ(decoded->Humans(), 1);
+    EXPECT_EQ(decoded, server);
+    EXPECT_EQ(decoded.value_or(ServerAdvertisement{}).Humans(), 1);
 
     const std::string fields = "\t3\t4\t2\tR\t";
     ASSERT_NE(beacon.find(fields), std::string::npos);
@@ -304,9 +304,24 @@ TEST(ServerDiscoveryDirectory, CompatibilityFollowsTheSessionNegotiationRule) {
     ++other.protocol.mod_set_identity;
     EXPECT_EQ(CompareDiscoveryIdentity(identity(1, 0, 0), other), ServerMismatch::Mods);
 
+    // A join refuses another rock pack, a missing one and an extra one, so the listing does too.
+    other = identity(1, 0, 0);
+    other.protocol.rock_kit = 77;
+    auto third = other;
+    ++third.protocol.rock_kit;
+    for (const auto& [local, peer] : {std::pair(identity(1, 0, 0), other),
+                                      std::pair(other, identity(1, 0, 0)),
+                                      std::pair(other, third)}) {
+        EXPECT_FALSE(NegotiateSessionProtocol(local.protocol, peer.protocol).accepted);
+        EXPECT_EQ(CompareDiscoveryIdentity(local, peer), ServerMismatch::RockKit);
+        EXPECT_FALSE(CompatibleListing(local, peer, ProbeStatus::Reachable));
+    }
+    EXPECT_EQ(CompareDiscoveryIdentity(other, other), ServerMismatch::None);
+
     // The versions survive the wire, and a malformed engine version is refused.
     auto server = Host();
     server.identity = identity(1, 2, 3);
+    server.identity.protocol.rock_kit = UINT64_MAX;
     auto beacon = EncodeBeacon(server);
     EXPECT_EQ(DecodeBeacon(beacon), server);
     const auto version = beacon.find("\t1.2.3\t");
@@ -458,8 +473,8 @@ TEST(ServerDiscoveryDirectory, WireResponsesOnlyExposePublicFields) {
         std::to_string(kLockstepProtocolVersion) + '\t' + std::to_string(protocol.major) + '.' +
         std::to_string(protocol.minor) + '.' + std::to_string(protocol.patch) + '\t' +
         std::to_string(protocol.replication_protocol_version) + '\t' +
-        std::to_string(protocol.mod_set_identity) + "\t42\t30\tisland\tconfig\tcontent\n";
-    EXPECT_EQ(beacon, "LUM2\t192.0.2.7:4000\tHarbour\tCove\t1\t4\t0\tN\t" + identity);
+        std::to_string(protocol.mod_set_identity) + "\t0\t42\t30\tisland\tconfig\tcontent\n";
+    EXPECT_EQ(beacon, "LUM3\t192.0.2.7:4000\tHarbour\tCove\t1\t4\t0\tN\t" + identity);
     const auto registration = EncodeDirectoryPublication(DirectoryAction::Register, server, token);
     EXPECT_EQ(registration, "REGISTER\t" + token + "\t" + beacon);
     EXPECT_EQ(service.HandleRequest(registration, 0), "OK\n");

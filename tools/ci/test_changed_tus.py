@@ -626,6 +626,13 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         # The fast databases configure LUMINUMBRA_ENABLE_DILIGENT=OFF, so neither
         # unit has a command there; a change to either must still select fully.
         for relative in ("src/luminumbra_client/rendering/rhi/Device.cpp",
+                         "src/luminumbra_client/rendering/rhi/diligent/DeviceVk.cpp",
+                         "src/luminumbra_client/rendering/rhi/diligent/FrameProfiler.cpp",
+                         "src/luminumbra_client/rendering/rhi/diligent/FullscreenDevice.cpp",
+                         "src/luminumbra_client/rendering/rhi/diligent/GpuTimestamps.cpp",
+                         "test/rendering/rhi_vulkan_device_test.cpp",
+                         "test/rendering/rhi_vulkan_pass_test.cpp",
+                         "test/rendering/rhi_vulkan_profiling_test.cpp",
                          "test/rendering/dual_backend_diligent.cpp",
                          "test/rendering/rhi_device_bringup_test.cpp"):
             fixture = self.root / relative

@@ -127,6 +127,8 @@ jobs:
             version=$(tr -d '\r' < version.txt)
             release_gate=fail
             native_gate=fail
+            main_checks=fail
+            main_checks_reason="Main's check runs could not be captured."
             # Capture one explicit UTC decision time. API failure leaves both
             # Windows gates red; no stale file can qualify this branch.
             windows_gates='{"windows-self-hosted":"fail","windows-hosted":"fail"}'
@@ -136,6 +138,26 @@ jobs:
             fi
             if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-dev|-rc\.[1-9][0-9]*)?$ ]]; then
               if test "$branch" = main; then
+                # The release gates read only the required checks. main-ready also refuses
+                # any other failed or unfinished check on this head, at every version. It
+                # tells this workflow's own runs and housekeeping apart by workflow run, so
+                # capture the workflow runs after the check runs they explain.
+                if gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/$head/check-runs?filter=latest&per_page=100" |
+                     jq -s '.' > "${RUNNER_TEMP}/main-check-runs.json" &&
+                   gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs?head_sha=$head&per_page=100" |
+                     jq -s '.' > "${RUNNER_TEMP}/main-workflow-runs.json" &&
+                   gh api "repos/${GITHUB_REPOSITORY}/commits/$head/status" > "${RUNNER_TEMP}/main-status.json" &&
+                   gh api --paginate "repos/${GITHUB_REPOSITORY}/rules/branches/main?per_page=100" --jq '.[]' |
+                     jq -s '.' > "${RUNNER_TEMP}/main-rules.json" &&
+                   gh api "repos/${GITHUB_REPOSITORY}/branches/main" > "${RUNNER_TEMP}/main-branch.json"; then
+                  if main_checks_reason=$(python3 -I -B tools/release/release_cut.py main-ready --head "$head" \
+                       --check-runs "${RUNNER_TEMP}/main-check-runs.json" --workflow-runs "${RUNNER_TEMP}/main-workflow-runs.json" \
+                       --status "${RUNNER_TEMP}/main-status.json" --rules "${RUNNER_TEMP}/main-rules.json" \
+                       --branch "${RUNNER_TEMP}/main-branch.json" 2>&1); then
+                    main_checks=pass
+                  fi
+                fi
+                echo "Main checks: $main_checks_reason" | tee -a "$GITHUB_STEP_SUMMARY"
                 # Only main is qualified for tagging: the validator needs a checkout of
                 # exactly the candidate commit, which must lie on main's history. The
                 # trusted scripts stay in this devel checkout.
@@ -211,8 +233,8 @@ jobs:
               if test "$pulls" = 0; then echo "$name" >> resumable.txt; fi
             done < branches.txt
             jq -n --arg head "$head" --arg release "$release_gate" --arg native "$native_gate" \
-              --argjson windows "$windows_gates" \
-              '{commit:$head,results:({"release-gates":$release,"native-evidence":$native} + $windows)}' > gates.json
+              --argjson windows "$windows_gates" --arg main "$main_checks" --arg reason "$main_checks_reason" \
+              '{commit:$head,"main-checks-reason":$reason,results:({"main-checks":$main,"release-gates":$release,"native-evidence":$native} + $windows)}' > gates.json
             weekly_flags=()
             if test "${GITHUB_EVENT_SCHEDULE:-}" = "0 17 * * 2" || test "${GITHUB_EVENT_SCHEDULE:-}" = "0 19 * * 2" || test "${INPUT_WEEKLY_RC:-false}" = "true"; then
               weekly_flags+=(--weekly-rc)

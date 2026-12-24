@@ -3,9 +3,11 @@
 #include "../../FarWorldReplay.h"
 #include "../../RenderContext.h"
 #include "../AtlasBake.h"
+#include "../DecalBoxDraw.h"
 #include "../FoliageDraw.h"
 #include "../GBufferDraw.h"
 #include "../ParticleDraw.h"
+#include "../PassResources.h"
 #include "../Program.h"
 #include "../SceneDraw.h"
 #include "../ShadowDraw.h"
@@ -14,10 +16,12 @@
 #include "../WaterfallDraw.h"
 #include "Compute.h"
 #include "Resources.h"
+#include "UiCommands.h"
 
 #include <array>
 #include <glad/glad.h>
 #include <limits>
+#include <utility>
 
 namespace Luminumbra::Rendering {
 Rhi::FullscreenInputs RenderContext::fullscreen_inputs() const {
@@ -665,6 +669,9 @@ private:
     BakedAtlas bake_atlas(const AtlasBake& command, std::string& error) override {
         return Gl::bake_atlas(command, error);
     }
+    u32 draw_decal_boxes(const DecalBoxes& command) override {
+        return command.storage.submit(command);
+    }
     bool begin_gbuffer(const GBufferBegin& command) override {
         return Gl::begin_gbuffer(command);
     }
@@ -698,7 +705,7 @@ private:
         const auto target = Resources::name(d.resources, d.target);
         const auto image = Resources::sampled_name(d.resources, d.image, ViewDimension::Image2D);
         const auto mask = Resources::sampled_name(d.resources, d.mask, ViewDimension::Image2D);
-        if (!Gl::program_name(d.program) || !vao || d.index_count <= 0 ||
+        if (!Gl::program_name(d.program) || !vao || d.index_count <= 0 || d.first_index < 0 ||
             (d.window ? static_cast<bool>(d.target) : !target) || (d.image && !image) ||
             (d.mask && (!mask || !image)))
             return false;
@@ -710,11 +717,21 @@ private:
         if (!d.keep_image)
             glBindTexture(GL_TEXTURE_2D, image);
         glBindVertexArray(vao);
-        AttributedGl::Submit(
-            glDrawElements, GLenum{GL_TRIANGLES}, d.index_count, GLenum{GL_UNSIGNED_INT}, nullptr);
+        AttributedGl::Submit(glDrawElements,
+                             GLenum{GL_TRIANGLES},
+                             d.index_count,
+                             GLenum{GL_UNSIGNED_INT},
+                             reinterpret_cast<const void*>(
+                                 static_cast<std::uintptr_t>(d.first_index) * sizeof(GLuint)));
         glBindVertexArray(0);
         glBindTexture(GL_TEXTURE_2D, 0);
         return true;
+    }
+    bool clear_ui(const UiClear& command) override {
+        return Gl::clear_ui(command);
+    }
+    bool copy_ui(const UiCopy& command) override {
+        return Gl::copy_ui(command);
     }
     bool present(const Blit& b) override {
         if (!bind_blit(b))
@@ -760,9 +777,24 @@ private:
         return true;
     }
 };
+// Null means OpenGL. Render thread only, like the device itself.
+Device*& scoped_device() {
+    static Device* device = nullptr;
+    return device;
+}
 } // namespace
 Device& current_device() {
     static GlDevice device;
-    return device;
+    return scoped_device() ? *scoped_device() : device;
+}
+DeviceScope::DeviceScope(Device& device)
+    : previous_(std::exchange(scoped_device(), &device)) {
+    exchange_uniform_receiver(device.uniforms());
+    PassResources::use(device.resources());
+}
+DeviceScope::~DeviceScope() {
+    scoped_device() = previous_;
+    exchange_uniform_receiver(previous_ ? previous_->uniforms() : nullptr);
+    PassResources::use(previous_ ? previous_->resources() : nullptr);
 }
 } // namespace Luminumbra::Rendering::Rhi

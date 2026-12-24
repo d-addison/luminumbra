@@ -6,6 +6,7 @@
 #include "../RenderingDefaults.h"
 #include "DebugViewPass.h"
 #include "PassGlHelpers.h"
+#include "WaterPass.h"
 #include "app/FrameAttribution.h"
 #include "core/Profiler.h"
 #include "core/StrictNumeric.h"
@@ -484,6 +485,12 @@ void LightingPass::execute(const RenderContext& ctx,
         lighting_shader->setMat4("u_inverseView", glm::inverse(view));
         lighting_shader->setFloat("u_emissiveLutScale", ctx.emissive_lut_scale);
         lighting_shader->setVec3("u_skyAmbientColor", ctx.sky_ambient_color);
+        const glm::vec3 water_light =
+            WaterPass::incident_light(ctx.sun.color, ctx.sun.direction, ctx.sky_ambient_color);
+        lighting_shader->setVec3("u_waterLight", water_light);
+        lighting_shader->setVec3("u_waterSky",
+                                 WaterPass::approximate_sky_reflection_color(
+                                     ctx.sun.intensity, water_light, ctx.sky_ambient_color));
         lighting_shader->setVec3("u_viewPos", eye);
         lighting_shader->setInt("u_orthographic",
                                 ctx.render_view && ctx.render_view->orthographic());

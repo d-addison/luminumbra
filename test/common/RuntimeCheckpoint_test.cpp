@@ -4,11 +4,15 @@
 #include "luminumbra_common/core/IntegerPrimitives.h"
 #include "luminumbra_common/fields/EnergyFieldState.h"
 #include "luminumbra_common/game/RuntimeCheckpoint.h"
+#include "luminumbra_common/net/ServerDiscovery.h"
+#include "luminumbra_common/persistence/WorldSaveService.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
+#include "luminumbra_common/world/FarWorldAuthorityProducer.h"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -24,6 +28,7 @@
 namespace {
 namespace P = Luminumbra::Persistence;
 namespace Support = Luminumbra::TestSupport;
+namespace World = Luminumbra::World;
 using Luminumbra::Vec3;
 using Luminumbra::world::GameSession;
 using Luminumbra::world::OwnerContinuationOptions;
@@ -168,6 +173,42 @@ protected:
         ASSERT_NO_FATAL_FAILURE(Continue(session, hashes));
     }
 };
+
+TEST_F(RuntimeCheckpointTest, ARestoredWorldShowsItsFarTerrainWithoutChangingIt) {
+    const World::FarWorldAuthorityConfig config{
+        {512, 1048576, 64, std::make_shared<World::FarVolumeMemoryPool>(64u * 1024u * 1024u)},
+        {{64, 128, 256, 256, 4194304, 16777216, 4194304, 16777216, 131072},
+         4,
+         {[](const void*) noexcept -> std::uint64_t { return 0; }, nullptr, 1}}};
+    std::string error;
+    auto host = Fresh();
+    host->SetReplicatedSimulationAnchors({});
+    ASSERT_NO_FATAL_FAILURE(Advance(*host));
+    // A temporary world has no saved terrain that the capture could read.
+    EXPECT_FALSE(host->EnableFarWorldAuthorityProducer(config, error));
+
+    RuntimeCheckpointReport report;
+    const auto frozen = RuntimeCheckpoint::Capture(*host, report);
+    ASSERT_TRUE(frozen) << report.error;
+    std::string bytes;
+    ASSERT_TRUE(frozen->Encode(bytes, report)) << report.error;
+    auto world = RuntimeCheckpoint::Restore(bytes, Fresh(), root.path(), report);
+    ASSERT_TRUE(world) << report.error;
+    auto& visited = world->session();
+    ASSERT_TRUE(visited.EnableFarWorldAuthorityProducer(config, error)) << error;
+    auto* producer = visited.GetFarWorldAuthorityProducer();
+    ASSERT_NE(producer, nullptr);
+    const std::array<P::WorldSaveService::AuthorityWindow, 1> windows{{{0, 0, 0, 0}}};
+    ASSERT_TRUE(producer->request_capture(windows));
+    for (int tick = 0; tick < 10; ++tick) {
+        ASSERT_NO_FATAL_FAILURE(Advance(*host));
+        ASSERT_NO_FATAL_FAILURE(Advance(visited));
+        visited.PumpFarWorldAuthorityCapture();
+        EXPECT_EQ(Hash(visited), Hash(*host)) << "tick " << tick;
+    }
+    EXPECT_TRUE(producer->capture_status().latest_ready)
+        << static_cast<int>(producer->capture_status().error);
+}
 
 TEST_F(RuntimeCheckpointTest, PopulatedWetContinuation) {
     std::string bytes, expected, actual;
@@ -378,7 +419,11 @@ struct TideModule {
             auto& self = *static_cast<TideModule*>(state);
             ++self.ticks;
             (void)context.session.GetEnergyFieldState()->QueueRegionalDeposit(
-                context.tick * 16 + 1, 201, -101, 1, static_cast<int>(self.ticks % 7 + 1) * 100);
+                context.tick * 16 + 1,
+                201,
+                -101,
+                1,
+                static_cast<std::uint32_t>(self.ticks % 7 + 1) * 100u);
         };
         Luminumbra::world::SessionModule module;
         module.tasks.push_back(std::move(task));
@@ -490,6 +535,45 @@ TEST_F(RuntimeCheckpointTest, ModuleStateContinuesAndIncompatibleModulesRefuse) 
     EXPECT_NE(refused(trailing, same).find("Trailing"), std::string::npos);
 }
 
+// Joining compares this fingerprint. It must refuse exactly the builds that discovery refuses.
+TEST_F(RuntimeCheckpointTest, FingerprintFollowsTheDiscoveryVersionRule) {
+    namespace Net = Luminumbra::Net;
+    const auto world = Fresh();
+    std::vector<Net::SessionProtocol> builds;
+    for (const auto& [major, minor, patch] : std::vector<std::array<std::uint16_t, 3>>{{0, 5, 0},
+                                                                                       {0, 5, 1},
+                                                                                       {0, 9, 0},
+                                                                                       {1, 0, 0},
+                                                                                       {1, 0, 7},
+                                                                                       {1, 1, 0},
+                                                                                       {1, 1, 7},
+                                                                                       {2, 0, 0}}) {
+        auto build = Net::CurrentSessionProtocol();
+        build.major = major;
+        build.minor = minor;
+        build.patch = patch;
+        builds.push_back(build);
+    }
+    EXPECT_EQ(RuntimeCheckpoint::Fingerprint(*world, builds[3]),
+              RuntimeCheckpoint::Fingerprint(*world, builds[4]));
+    EXPECT_NE(RuntimeCheckpoint::Fingerprint(*world, builds[3]),
+              RuntimeCheckpoint::Fingerprint(*world, builds[5]));
+    for (const auto& host : builds) {
+        for (const auto& player : builds) {
+            Net::DiscoveryIdentity listed, local;
+            listed.protocol = host;
+            local.protocol = player;
+            EXPECT_EQ(RuntimeCheckpoint::Fingerprint(*world, host) ==
+                          RuntimeCheckpoint::Fingerprint(*world, player),
+                      Net::CompareDiscoveryIdentity(local, listed) == Net::ServerMismatch::None)
+                << host.major << '.' << host.minor << '.' << host.patch << " and " << player.major
+                << '.' << player.minor << '.' << player.patch;
+        }
+    }
+    EXPECT_EQ(RuntimeCheckpoint::Fingerprint(*world),
+              RuntimeCheckpoint::Fingerprint(*world, Net::CurrentSessionProtocol()));
+}
+
 TEST_F(RuntimeCheckpointTest, ModuleCodecIsBoundedAndUncapturedStateIsReported) {
     using Luminumbra::world::SessionModuleResult;
     using Luminumbra::world::SessionModuleState;
@@ -505,7 +589,9 @@ TEST_F(RuntimeCheckpointTest, ModuleCodecIsBoundedAndUncapturedStateIsReported) 
               codec.restore = nullptr;
           }}) {
         auto module = TideModule::Make(tide);
-        spoil(*module.checkpoint);
+        ASSERT_TRUE(module.checkpoint);
+        if (module.checkpoint)
+            spoil(*module.checkpoint);
         EXPECT_EQ(host->RegisterModule("tide", module), SessionModuleResult::InvalidModule);
     }
     ASSERT_EQ(host->RegisterModule("tide", TideModule::Make(tide)), SessionModuleResult::Ok);

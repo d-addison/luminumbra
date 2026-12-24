@@ -1,0 +1,496 @@
+#include "rhi_vulkan_terrain.h"
+
+#include "../support/UniqueTempPath.h"
+#include "luminumbra_client/rendering/GBufferTargets.h"
+#include "luminumbra_client/rendering/Mesh.h"
+#include "luminumbra_client/rendering/Shader.h"
+#include "luminumbra_client/rendering/StaticCasters.h"
+#include "luminumbra_client/rendering/passes/GBufferPass.h"
+#include "luminumbra_client/rendering/passes/ShadowPass.h"
+#include "luminumbra_client/rendering/passes/StaticDrawPass.h"
+#include "luminumbra_common/animation/SkinnedMeshFormat.h"
+#include "luminumbra_common/components/CoreComponents.h"
+#include "pass_resource_probe.h"
+#include "synthetic_mesh_fixture.h"
+
+#include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/type_ptr.hpp>
+
+#include <functional>
+#include <luminumbra/rendering/RenderView.h>
+
+namespace VulkanTest {
+namespace {
+
+// The real shadow pass. Its tree callback draws whatever the test puts in `cast`.
+class RhiVulkanShadow : public VulkanLockstep {
+protected:
+    static constexpr unsigned side = 32;
+    static constexpr std::size_t layer_texels = side * side;
+
+    void SetUp() override {
+        ASSERT_NO_FATAL_FAILURE(VulkanLockstep::SetUp());
+        image_tolerance = 4e-3f;
+        pass.shadow_map().resolution = side;
+        pass.init_shader(LUMINUMBRA_SOURCE_ROOT);
+        ASSERT_TRUE(pass.init_shadow_map(registry));
+        // Every cascade looks from another place, and depth is not symmetric in it.
+        for (int i = 0; i < ShadowMap::CASCADE_COUNT; ++i)
+            input.light_space_matrices.push_back(
+                glm::translate(glm::mat4(1), glm::vec3(.1f * float(i), -.05f * float(i), .1f)));
+        input.submit_terrain = [](const glm::vec4*) {
+            return TerrainSubmitStats{};
+        };
+        pass.set_tree_casters_enabled(true);
+        pass.set_tree_caster_draw([this](Shader& shader, int cascade) {
+            if (cast)
+                cast(shader, cascade);
+        });
+
+        // The left half is solid and the right half is cut away.
+        constexpr std::array<std::array<std::uint8_t, 4>, 4> texels{
+            {{255, 255, 255, 255}, {255, 255, 255, 0}, {255, 255, 255, 255}, {255, 255, 255, 0}}};
+        GLuint image = 0;
+        glCreateTextures(GL_TEXTURE_2D_ARRAY, 1, &image);
+        names.push_back(image);
+        // A registry image with one layer is not an array on Vulkan.
+        glTextureStorage3D(image, 1, GL_RGBA8, 2, 2, 2);
+        for (const int layer : {0, 1})
+            glTextureSubImage3D(
+                image, 0, 0, 0, layer, 2, 2, 1, GL_RGBA, GL_UNSIGNED_BYTE, texels.data());
+        glTextureParameteri(image, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTextureParameteri(image, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        albedo = RenderProbe::Array(registry, "caster_albedo", image);
+        streams.create();
+        card = MeshLoader::CreateFromArrays({{{-.3f, -.4f, 0}, {0, 0, 1}, {0, 0}},
+                                             {{.3f, -.4f, 0}, {0, 0, 1}, {1, 0}},
+                                             {{.3f, .5f, 0}, {0, 0, 1}, {1, 1}},
+                                             {{-.3f, .5f, 0}, {0, 0, 1}, {0, 1}}},
+                                            {0, 2, 1, 0, 3, 2}); // Casters show their back.
+        ASSERT_TRUE(card);
+    }
+    void TearDown() override {
+        cast = {};
+        glBindVertexArray(0);
+        glDeleteVertexArrays(1, &pane_array);
+        glDeleteBuffers(1, &pane_buffer);
+        pass.reset_shader();
+        pass.destroy_shadow_map(registry);
+        VulkanLockstep::TearDown();
+    }
+
+    void glass(std::vector<GlassPaneItem> items) {
+        if (!pane_array) {
+            constexpr auto corners = std::to_array<float>({-.5f,
+                                                           -.5f,
+                                                           0,
+                                                           .5f,
+                                                           -.5f,
+                                                           0,
+                                                           .5f,
+                                                           .5f,
+                                                           0,
+                                                           -.5f,
+                                                           -.5f,
+                                                           0,
+                                                           .5f,
+                                                           .5f,
+                                                           0,
+                                                           -.5f,
+                                                           .5f,
+                                                           0});
+            glCreateVertexArrays(1, &pane_array);
+            glCreateBuffers(1, &pane_buffer);
+            glNamedBufferData(pane_buffer, sizeof(corners), corners.data(), GL_STATIC_DRAW);
+            glVertexArrayVertexBuffer(pane_array, 0, pane_buffer, 0, 3 * sizeof(float));
+            glEnableVertexArrayAttrib(pane_array, 0);
+            glVertexArrayAttribFormat(pane_array, 0, 3, GL_FLOAT, GL_FALSE, 0);
+            glVertexArrayAttribBinding(pane_array, 0, 0);
+            input.pane = Resources::import_geometry(registry, "shadow_quad", pane_array);
+        }
+        panes = std::move(items);
+        input.glass_items = &panes;
+    }
+
+    Rhi::CasterDraw trees(Shader& shader, std::span<const glm::mat4> matrices) {
+        return {shader.handle(),
+                &registry,
+                albedo,
+                {streams.handle(), card->geometry(), 6, matrices},
+                0,
+                0,
+                0,
+                false};
+    }
+    static bool plant(const Rhi::CasterDraw& command, float time = 0) {
+        if (!Rhi::bind_casters(
+                command.program, command.batch.streams, time, command.resources, command.albedo))
+            return false;
+        const bool accepted = Rhi::current_device().graphics().draw_casters(command);
+        Rhi::finish_casters();
+        return accepted;
+    }
+
+    // Every cascade is drawn again, whatever the schedule would keep.
+    void frame() {
+        ++context.frame_index;
+        ++input.frame_index;
+        pass.set_tree_casters_enabled(false);
+        pass.set_tree_casters_enabled(true);
+        lockstep([&] { pass.execute_external(context, input); });
+        EXPECT_EQ(glGetError(), GLenum{GL_NO_ERROR});
+    }
+    std::size_t covered(int cascade) const {
+        const auto depth = gl_values(pass.shadow_map().targets.depth);
+        const auto first = depth.begin() + std::ptrdiff_t(layer_texels) * cascade;
+        return static_cast<std::size_t>(std::count_if(
+            first, first + std::ptrdiff_t(layer_texels), [](float z) { return z < 1; }));
+    }
+    bool tinted() const {
+        return std::ranges::any_of(gl_values(pass.shadow_map().targets.tint),
+                                   [](float value) { return value < .99f; });
+    }
+
+    ShadowPass pass;
+    ShadowPassInput input;
+    RenderContext context;
+    Rhi::InstanceStreams streams;
+    Rhi::TextureHandle albedo;
+    std::unique_ptr<Mesh> card;
+    std::function<void(Shader&, int)> cast;
+    std::vector<GlassPaneItem> panes;
+    GLuint pane_array = 0, pane_buffer = 0;
+};
+
+TEST_F(RhiVulkanShadow, MatchesTreesInTheNearCascades) {
+    const std::array places{glm::translate(glm::mat4(1), glm::vec3(-.4f, 0, .2f)),
+                            glm::translate(glm::mat4(1), glm::vec3(.4f, .1f, -.5f))};
+    cast = [&](Shader& shader, int) {
+        EXPECT_TRUE(plant(trees(shader, places))) << draws->last_refusal();
+    };
+    frame();
+    EXPECT_GT(covered(0), 0u);
+    EXPECT_GT(covered(1), 0u);
+    EXPECT_EQ(covered(ShadowMap::CASCADE_COUNT - 1), 0u) << "trees are near only";
+    EXPECT_GT(shadow_casters(), 0u);
+}
+
+TEST_F(RhiVulkanShadow, MatchesTerrainInEveryCascade) {
+    TerrainChunks ground;
+    ASSERT_NO_FATAL_FAILURE(ground.add({-.4f, 0, .2f}, .4f, 3));
+    ASSERT_NO_FATAL_FAILURE(ground.add({.4f, .2f, -.5f}, .3f, 9));
+    input.submit_terrain = [&](const glm::vec4*) {
+        submit_terrain(ground.pool, ground.stream, ground.submission());
+        return TerrainSubmitStats{};
+    };
+    glDisable(GL_CULL_FACE);
+    frame();
+    for (int i = 0; i < ShadowMap::CASCADE_COUNT; ++i)
+        EXPECT_GT(covered(i), 0u) << i;
+    const auto both = covered(0);
+    // Now only what faces away from the light casts, and nothing here does.
+    glEnable(GL_CULL_FACE);
+    glCullFace(GL_BACK);
+    frame();
+    EXPECT_LT(covered(0), both);
+    EXPECT_EQ(terrain_draws(), 2u * ShadowMap::CASCADE_COUNT);
+}
+
+TEST_F(RhiVulkanShadow, LeavesOutTerrainBehindAWall) {
+    TerrainChunks ground;
+    ASSERT_NO_FATAL_FAILURE(ground.add_wall({0, 0, -.5f}, {.6f, 0, 0}, {0, .6f, 0}));
+    constexpr std::size_t behind = 40;
+    for (std::size_t i = 0; i < behind; ++i)
+        ASSERT_NO_FATAL_FAILURE(
+            ground.add({-.28f + .08f * float(i % 8), -.2f + .1f * float(i / 8), .3f}, .03f, 9));
+    const auto chunks = ground.commands.size();
+    CullingStreams culling;
+    ASSERT_NO_FATAL_FAILURE(culling.prepare(*draws, ground.stream));
+    std::vector<std::size_t> hidden, left;
+    input.submit_terrain = [&](const glm::vec4*) {
+        submit_terrain(ground.pool, ground.stream, ground.submission(), &culling.vulkan);
+        if (context.frame_index > 1 && &Rhi::current_device() == draws.get()) {
+            hidden.push_back(culling.hidden(*vulkan, chunks));
+            left.push_back(culling.left(*vulkan));
+        }
+        return TerrainSubmitStats{};
+    };
+    glDisable(GL_CULL_FACE);
+    const auto next = [&] {
+        hidden.clear();
+        left.clear();
+        culling.begin({.resources = &registry,
+                       .depth = pass.shadow_map().targets.depth,
+                       .width = side,
+                       .height = side,
+                       .frame = context.frame_index + 1,
+                       .forward = {0, 0, -1},
+                       .cascades = input.light_space_matrices});
+        frame();
+        return gl_values(pass.shadow_map().targets.depth);
+    };
+    const std::vector<std::size_t> all(ShadowMap::CASCADE_COUNT, behind),
+        none(ShadowMap::CASCADE_COUNT, 0);
+    const auto walled = next();
+    EXPECT_EQ(next(), walled);
+    EXPECT_EQ(hidden, all);
+    EXPECT_EQ(left, none);
+    ground.origins[0].x = 5;
+    EXPECT_NE(next(), walled);
+    EXPECT_EQ(hidden, all);
+    EXPECT_EQ(left, all);
+}
+
+TEST_F(RhiVulkanShadow, MatchesLeavesWithHolesThatSway) {
+    const std::array places{glm::mat4(1)};
+    float wind = 0;
+    int alpha = 0;
+    cast = [&](Shader& shader, int) {
+        auto command = trees(shader, places);
+        command.alpha_test = alpha;
+        command.wind = wind;
+        command.two_sided = true;
+        EXPECT_TRUE(plant(command, 1.3f)) << draws->last_refusal();
+    };
+    frame();
+    const auto whole = covered(0);
+    alpha = 3; // Cut out by the picture. 1 leaves the card whole.
+    frame();
+    EXPECT_GT(covered(0), 0u);
+    EXPECT_LT(covered(0), whole) << "the holes let light through";
+    const auto still = gl_values(pass.shadow_map().targets.depth);
+    wind = 1;
+    frame();
+    EXPECT_NE(gl_values(pass.shadow_map().targets.depth), still) << "the leaves did not move";
+}
+
+TEST_F(RhiVulkanShadow, MatchesBothFacesOfATurnedCard) {
+    const std::array places{glm::rotate(glm::mat4(1), 2.8f, glm::vec3(0, 1, 0))};
+    bool both = false;
+    cast = [&](Shader& shader, int) {
+        auto command = trees(shader, places);
+        command.two_sided = both;
+        EXPECT_TRUE(plant(command)) << draws->last_refusal();
+    };
+    frame();
+    const auto one = covered(0);
+    both = true;
+    frame();
+    EXPECT_GE(covered(0), one);
+    EXPECT_GT(covered(0), 0u);
+}
+
+TEST_F(RhiVulkanShadow, MatchesABodyInItsPose) {
+    Luminumbra::TestSupport::ScopedTempFile asset{"vulkan-shadow-", ".lmesh"};
+    luminumbra::test::WriteTwoBoneMesh(asset.Path());
+    entt::registry entities;
+    const auto actor = entities.create();
+    entities.emplace<Luminumbra::Components::SkinnedMeshComponent>(actor).meshPath =
+        asset.Path().filename().string();
+    GBufferPass scene;
+    scene.prepare_meshes(entities, asset.Path().parent_path(), UploadPresentation::Settled);
+    const auto mesh = scene.cached_mesh(asset.Path().filename().string(), true);
+    ASSERT_TRUE(mesh.has_value());
+    const auto root = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "res/shaders";
+    Shader body((root / "shadow_map.vert").string().c_str(),
+                (root / "shadow_map.frag").string().c_str(),
+                std::vector<std::string>{},
+                std::vector<std::string>{"LUMIN_SHADOW_CASTER 1", "LUMIN_BODY_CASTER 1"});
+    ASSERT_TRUE(body.IsValid());
+    Rhi::JointPalette storage;
+    storage.create();
+    std::vector<float> bones(32);
+    for (std::size_t i = 0; i < 16; i += 5)
+        bones[i] = bones[i + 16] = 1;
+    // The mesh stands four metres to the side and faces forward; casters show their back.
+    const auto model =
+        glm::translate(glm::rotate(glm::mat4(1), glm::radians(180.f), glm::vec3(0, 1, 0)) *
+                           glm::scale(glm::mat4(1), glm::vec3(.5f)),
+                       glm::vec3(-4, 0, 0));
+    const std::array split{Rhi::IndexRange{0, 3}, Rhi::IndexRange{3, 3}};
+    const auto command = [&](int cascade) {
+        return Rhi::SkinnedCasterDraw{body.handle(),
+                                      mesh->geometry,
+                                      storage.handle(),
+                                      6,
+                                      2,
+                                      bones,
+                                      input.light_space_matrices[std::size_t(cascade)],
+                                      model,
+                                      split};
+    };
+    cast = [&](Shader&, int cascade) {
+        body.use();
+        EXPECT_TRUE(Rhi::current_device().graphics().draw_skinned_caster(command(cascade)))
+            << draws->last_refusal();
+    };
+    frame();
+    EXPECT_GT(covered(0), 0u);
+    const auto rest = gl_values(pass.shadow_map().targets.depth);
+    bones[28] = .6f; // The second bone has moved.
+    frame();
+    EXPECT_NE(gl_values(pass.shadow_map().targets.depth), rest);
+
+    // Both devices turn the same bad bodies away and leave the shadow empty.
+    const std::array past{Rhi::IndexRange{3, 6}};
+    const std::vector<float> many(std::size_t(luminumbra::animation::kMaxJointsPerSkeleton + 1) *
+                                  16);
+    cast = [&](Shader&, int cascade) {
+        body.use();
+        const auto refused = [&](auto change) {
+            auto bad = command(cascade);
+            change(bad);
+            EXPECT_FALSE(Rhi::current_device().graphics().draw_skinned_caster(bad));
+        };
+        refused([&](auto& bad) {
+            bad.joints = luminumbra::animation::kMaxJointsPerSkeleton + 1;
+            bad.matrices = many;
+        });
+        refused([](auto& bad) { bad.joints = 1; });
+        refused([&](auto& bad) { bad.ranges = past; });
+        refused([](auto& bad) { bad.geometry = {}; });
+        refused([](auto& bad) { bad.palette = {}; });
+    };
+    frame();
+    EXPECT_EQ(covered(0), 0u);
+}
+
+// Authored models cast from what their own draw left on each device.
+TEST_F(RhiVulkanShadow, MatchesAuthoredModels) {
+    const auto mesh = std::make_shared<StaticMesh>();
+    mesh->identity = "card";
+    mesh->vertices = {{{-.3f, -.4f, 0}, {0, 0, 1}, {0, 0}},
+                      {{.3f, -.4f, 0}, {0, 0, 1}, {1, 0}},
+                      {{.3f, .5f, 0}, {0, 0, 1}, {1, 1}},
+                      {{-.3f, .5f, 0}, {0, 0, 1}, {0, 1}}};
+    mesh->indices = {0, 2, 1, 0, 3, 2};
+    const auto swaying = std::make_shared<StaticMesh>(*mesh);
+    swaying->identity = "swaying card";
+    swaying->wind = {{0, 0, 0, 0}, {0, 0, 0, 0}, {255, 255, 200, 90}, {255, 255, 200, 90}};
+    const auto solid = std::make_shared<StaticMaterial>();
+    solid->identity = "solid";
+    const auto cut = std::make_shared<StaticMaterial>(*solid);
+    cut->identity = "cut";
+    cut->alpha_mode = StaticAlphaMode::Mask;
+    const auto holes = std::make_shared<StaticTexture>();
+    holes->identity = "holes";
+    holes->mips = {{2, 1, {255, 255, 255, 255, 255, 255, 255, 0}}, {1, 1, {255, 255, 255, 255}}};
+    cut->textures[0].texture = holes;
+    cut->textures[0].sampler = {33071, 33071, 9728, 9728};
+
+    StaticCasterGroup group{mesh, solid, false, 0, {glm::mat4(1)}};
+    StaticDrawPass authored(LUMINUMBRA_SOURCE_ROOT);
+    bool resident = false;
+    cast = [&](Shader& shader, int) {
+        ASSERT_TRUE(Rhi::bind_casters(shader.handle(), streams.handle(), 1.3f, &registry, albedo));
+        EXPECT_EQ(authored.DrawCasters(shader.handle(), group), resident) << draws->last_refusal();
+        Rhi::finish_casters();
+    };
+    frame();
+    EXPECT_EQ(covered(0), 0u) << "nothing is there before the models were drawn once";
+
+    GBuffer scene;
+    CreateGBufferTargets(scene, registry, 16, 16, true);
+    auto snapshot = std::make_shared<StaticDrawSnapshot>();
+    snapshot->revision = 1;
+    for (const auto& [shape, surface] :
+         {std::pair{mesh, solid}, std::pair{mesh, cut}, std::pair{swaying, solid}}) {
+        StaticDraw draw;
+        draw.key = {"instance", "node", std::uint32_t(snapshot->draws.size())};
+        draw.mesh = shape;
+        draw.material = surface;
+        for (const std::size_t i : {0u, 5u, 10u, 15u})
+            draw.model[i] = 1;
+        for (const std::size_t i : {0u, 4u, 8u})
+            draw.normal[i] = 1;
+        snapshot->draws.push_back(std::move(draw));
+    }
+    RenderViewDescription eye;
+    eye.width = eye.height = 16;
+    eye.revision = 1;
+    eye.near_plane = 1;
+    eye.far_plane = 9;
+    const auto lens = glm::orthoRH_ZO(-1., 1., -1., 1., 9., 1.);
+    std::copy_n(glm::value_ptr(lens), 16, eye.projection.begin());
+    const std::shared_ptr<const StaticDrawSnapshot> shown = snapshot;
+    lockstep([&] { authored.Render(RenderView::Validate(eye), shown, scene, false, nullptr); });
+
+    resident = true;
+    const auto depth = [&] {
+        frame();
+        return gl_values(pass.shadow_map().targets.depth);
+    };
+    const auto still = depth();
+    const auto whole = covered(0);
+    EXPECT_GT(whole, 0u);
+    group.material = cut;
+    depth();
+    EXPECT_GT(covered(0), 0u);
+    EXPECT_LT(covered(0), whole) << "the holes let light through";
+    group.material = solid;
+    group.mesh = swaying;
+    EXPECT_NE(depth(), still) << "the leaves did not move";
+    group.mesh = mesh;
+    // A mirrored placement winds the other way, and two more share its draw.
+    group.models = {glm::scale(glm::mat4(1), glm::vec3(-1, 1, 1)),
+                    glm::translate(glm::mat4(1), glm::vec3(.5f, .2f, -.3f)),
+                    glm::translate(glm::mat4(1), glm::vec3(-.5f, .1f, .3f))};
+    depth();
+    const auto one_sided = covered(0);
+    group.reversed = true;
+    depth();
+    EXPECT_GT(covered(0), one_sided);
+    DestroyGBufferTargets(scene, registry);
+}
+
+TEST_F(RhiVulkanShadow, MatchesColoredGlassAndItsRemoval) {
+    const std::array places{glm::translate(glm::mat4(1), glm::vec3(-.4f, 0, -.6f))};
+    cast = [&](Shader& shader, int) {
+        EXPECT_TRUE(plant(trees(shader, places))) << draws->last_refusal();
+    };
+    // Two panes overlap, and the tree stands before part of the first.
+    glass({{.model = glm::mat4(1), .tint = {.25f, .5f, .75f}, .thickness = 1},
+           {.model = glm::translate(glm::mat4(1), glm::vec3(.3f, .2f, .3f)),
+            .tint = {.9f, .4f, .6f},
+            .thickness = 2}});
+    frame();
+    EXPECT_TRUE(tinted());
+    panes.clear();
+    frame();
+    EXPECT_FALSE(tinted()) << "glass that is gone still colors the light";
+}
+
+TEST_F(RhiVulkanShadow, RefusesTheSameBrokenCasters) {
+    const std::array places{glm::mat4(1)};
+    std::size_t tried = 0;
+    cast = [&](Shader& shader, int) {
+        const auto refused = [&](auto change) {
+            auto command = trees(shader, places);
+            change(command);
+            ++tried;
+            EXPECT_FALSE(plant(command));
+        };
+        refused([](auto& command) { command.batch.matrices = {}; });
+        refused([](auto& command) { ++command.batch.indices; });
+        refused([](auto& command) { command.batch.geometry = {}; });
+        refused([](auto& command) { command.program = {}; });
+    };
+    frame();
+    EXPECT_GT(tried, 0u);
+    EXPECT_EQ(covered(0), 0u);
+}
+
+TEST_F(RhiVulkanShadow, KeepsCastersInsideAShadowDraw) {
+    const std::array places{glm::mat4(1)};
+    ASSERT_NE(pass.caster_shader(), nullptr);
+    ASSERT_TRUE(mirror_program(pass.caster_shader()->handle()));
+    const Rhi::DeviceScope scope(*draws);
+    auto command = trees(*pass.caster_shader(), places);
+    command.albedo = {}; // Nothing else may be wrong with it.
+    command.albedo_layer = -1;
+    EXPECT_FALSE(plant(command));
+    EXPECT_NE(draws->last_refusal().find("shadow"), std::string::npos) << draws->last_refusal();
+}
+
+} // namespace
+} // namespace VulkanTest

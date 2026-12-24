@@ -30,6 +30,9 @@ public:
     void release_replay(RenderResourceRegistry& registry);
     void destroy(RenderResourceRegistry& registry);
     void reset_shader();
+    const std::unique_ptr<Shader>& shader() const {
+        return m_shader;
+    }
     void invalidate_history(HistoryReset reason = HistoryReset::ResolveChange);
     void invalidate_history(HistoryResource resource, HistoryReset reason);
     bool history_valid() const noexcept {
@@ -56,6 +59,8 @@ private:
     Rhi::TargetHandle m_fbo{}, m_replay_fbo{};
     std::array<Rhi::TextureHandle, 2> m_images{}, m_depths{};
     Rhi::TextureHandle m_scratch{};
+    // Numbers for this pass's own images, the same on every backend.
+    u32 m_last_name = 0;
     u32 m_replay_output = 0;
     std::array<u32, 2> m_names{};
     int m_history_write = 0;

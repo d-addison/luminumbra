@@ -1,0 +1,35 @@
+<rml>
+    <head>
+        <title>Edit display - Luminumbra</title>
+        <link type="text/css" href="base.rcss" />
+        <link type="text/css" href="game_theme.rcss" />
+        <link type="text/css" href="pages.rcss" />
+    </head>
+    <body id="hud_layout">
+        <!-- Boxes and rows are generated from the elements the game registers. -->
+        <div id="hud_boxes"></div>
+        <div id="hud_panel">
+            <h1>Edit display</h1>
+            <label for="hud_scale">Whole display <span class="settings-value" id="hud_scale_value"></span></label>
+            <input type="range" class="settings-slider" id="hud_scale" min="0.5" max="2" step="0.05" value="1" />
+            <div id="hud_rows"></div>
+            <h2 id="hud_selected"></h2>
+            <label for="hud_size">Size <span class="settings-value" id="hud_size_value"></span></label>
+            <input type="range" class="settings-slider" id="hud_size" min="0.5" max="2" step="0.05" value="1" />
+            <label for="hud_opacity">Opacity <span class="settings-value" id="hud_opacity_value"></span></label>
+            <input type="range" class="settings-slider" id="hud_opacity" min="0.3" max="1" step="0.05" value="1" />
+            <div class="hud-actions">
+                <button id="hud_visible">Hide</button>
+                <button id="hud_reset">Reset this</button>
+            </div>
+            <div class="hud-actions">
+                <button id="hud_reset_all">Reset all</button>
+                <button id="back_btn" class="primary">Done</button>
+            </div>
+            <p class="hud-help">Drag a box, or press Enter / A on its name to select it, again to pick it up, then use the arrows.</p>
+        </div>
+        <div id="notification" class="notification hidden">
+            <span id="notification_text"></span>
+        </div>
+    </body>
+</rml>

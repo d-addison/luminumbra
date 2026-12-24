@@ -4,6 +4,8 @@
 #include "../../DiagnosticReadback.h"
 #include "../../GBufferTargets.h"
 #include "../../Shader.h"
+#include "../PassResources.h"
+#include "../ReadPixels.h"
 #include "LegacyResources.h"
 #include "ReadPixels.h"
 #include "Resources.h"
@@ -25,7 +27,10 @@ struct GBufferDiagnosticCapture::State {
     DiagnosticTargets* forward_targets = nullptr;
     // Optional caller-owned, frame-bound evidence; outlives the scope.
     DiagnosticForwardPresence* forward_presence = nullptr;
+    // The attached OpenGL name. Any other backend stores 1 here and its handle below.
     std::uint32_t framebuffer = 0;
+    Rhi::TargetHandle target{};
+    Rhi::ProgramHandle program{};
     // GL guarantees at least eight draw buffers; refuse contexts above this
     // bounded snapshot capacity rather than partially restoring their state.
     std::array<std::uint32_t, 32> buffers{};
@@ -203,8 +208,11 @@ Shader* GBufferDiagnosticCapture::variant(Shader* shader,
     }
     auto diagnostic = std::make_unique<Shader>(
         shader->VertexPath().c_str(), shader->FragmentPath().c_str(), feedback_varyings, defines);
-    const auto program = Rhi::Gl::program_name(diagnostic->handle());
-    const GLint identity = program ? glGetUniformLocation(program, "u_diagnosticIds") : -1;
+    const bool device = static_cast<bool>(state_->target);
+    const auto name = device ? 0u : Rhi::Gl::program_name(diagnostic->handle());
+    const bool program = device ? diagnostic->IsValid() : name != 0;
+    // Only OpenGL writes the identity by its location.
+    const GLint identity = device ? 0 : name ? glGetUniformLocation(name, "u_diagnosticIds") : -1;
     if (!program || (!zero_ids && identity < 0)) {
         abort();
         unsupported("diagnostic_shader_variant_unavailable",
@@ -259,6 +267,11 @@ void GBufferDiagnosticCapture::write(const Shader& shader, const DiagnosticSubmi
         }
         // Refused draws carry no identity, never the previous draw's ID. Once
         // refused, do no more registry work or allocation for this capture.
+        if (state_->target) {
+            Rhi::set_uniform(
+                shader.handle(), "u_diagnosticIds", glm::uvec4(id[0], id[1], id[2], id[3]));
+            return;
+        }
         const auto program = Rhi::Gl::program_name(shader.handle());
         glProgramUniform4uiv(program, entry.identity, 1, id.data());
         return;
@@ -303,9 +316,13 @@ void GBufferDiagnosticCapture::write_current(const DiagnosticSubmission& submiss
         return;
     }
     GLint program = 0;
-    glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+    if (!state_->target) {
+        glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+    }
     for (const auto& entry : state_->variants) {
-        if (Rhi::Gl::program_name(entry.shader->handle()) == static_cast<GLuint>(program)) {
+        if (state_->target
+                ? entry.shader->handle() == state_->program
+                : Rhi::Gl::program_name(entry.shader->handle()) == static_cast<GLuint>(program)) {
             write(*entry.shader, submission);
             return;
         }
@@ -321,6 +338,12 @@ void GBufferDiagnosticCapture::write_current(const DiagnosticSubmission& submiss
 
 void GBufferDiagnosticCapture::clear_current_identity() {
     if (!state_->framebuffer) {
+        return;
+    }
+    if (state_->target) {
+        if (writes_ids(state_->program)) {
+            Rhi::set_uniform(state_->program, "u_diagnosticIds", glm::uvec4(0u));
+        }
         return;
     }
     GLint program = 0;
@@ -339,6 +362,33 @@ bool GBufferDiagnosticCapture::deferred_attached() const {
     return state_->framebuffer != 0 && !state_->forward;
 }
 
+Rhi::TargetHandle GBufferDiagnosticCapture::attached_target() const {
+    return state_->target;
+}
+
+Rhi::TextureHandle GBufferDiagnosticCapture::plane() const {
+    return state_->attachment_lease.image();
+}
+
+bool GBufferDiagnosticCapture::writes_ids(Rhi::ProgramHandle program) const {
+    return std::ranges::any_of(
+        state_->variants, [&](const auto& entry) { return entry.shader->handle() == program; });
+}
+
+void GBufferDiagnosticCapture::use(Rhi::ProgramHandle program) noexcept {
+    state_->program = program;
+}
+
+// What a caller that asked for an attachment gets. A failure ends the capture.
+bool GBufferDiagnosticCapture::attached(bool ok) {
+    if (!ok) {
+        abort();
+        const auto reason = std::exchange(state_->failure, {});
+        unsupported(reason, 0, DiagnosticOwnership::Live, DiagnosticPass::Forward);
+    }
+    return ok;
+}
+
 bool GBufferDiagnosticCapture::attach_forward(std::uint32_t framebuffer,
                                               std::uint32_t color_texture,
                                               const DiagnosticExtent& extent) {
@@ -348,21 +398,31 @@ bool GBufferDiagnosticCapture::attach_forward(std::uint32_t framebuffer,
         abort();
         return false;
     }
-    if (!attach_target(framebuffer, color_texture, false, extent, true)) {
+    return attached(attach_target(framebuffer, color_texture, false, extent, true));
+}
+
+bool GBufferDiagnosticCapture::attach_forward(Rhi::TargetHandle target,
+                                              const DiagnosticExtent& extent) {
+    if (!state_->forward_targets) {
         abort();
-        const auto reason = std::exchange(state_->failure, {});
-        unsupported(reason, 0, DiagnosticOwnership::Live, DiagnosticPass::Forward);
         return false;
     }
-    return true;
+    auto* device = Rhi::PassResources::owner(target);
+    if (!device) {
+        state_->failure = "missing_gbuffer";
+        return attached(false);
+    }
+    return attached(attach_device(*device, target, {}, extent, true));
 }
 
 bool GBufferDiagnosticCapture::attach(const GBuffer& gbuffer, const DiagnosticExtent& extent) {
-    if (!attach_target(Rhi::Gl::Resources::name(gbuffer.owner, gbuffer.target),
-                       Rhi::Gl::Resources::name(gbuffer.owner, gbuffer.position()),
-                       static_cast<bool>(gbuffer.authored()),
-                       extent,
-                       false)) {
+    auto* device = Rhi::PassResources::owner(gbuffer.target);
+    if (!(device ? attach_device(*device, gbuffer.target, gbuffer.position(), extent, false)
+                 : attach_target(Rhi::Gl::Resources::name(gbuffer.owner, gbuffer.target),
+                                 Rhi::Gl::Resources::name(gbuffer.owner, gbuffer.position()),
+                                 static_cast<bool>(gbuffer.authored()),
+                                 extent,
+                                 false))) {
         abort();
         const auto reason = std::exchange(state_->failure, {});
         unsupported(reason);
@@ -381,6 +441,55 @@ void GBufferDiagnosticCapture::detach() {
                     DiagnosticOwnership::Live,
                     state_->forward ? DiagnosticPass::Forward : DiagnosticPass::GBuffer);
     }
+}
+
+// The checks and the reasons are those of attach_target(). The draws themselves add the
+// output, so nothing is bound here.
+bool GBufferDiagnosticCapture::attach_device(Rhi::PassResources& device,
+                                             Rhi::TargetHandle target,
+                                             Rhi::TextureHandle position,
+                                             const DiagnosticExtent& extent,
+                                             bool forward) {
+    const auto refuse = [&](std::string_view reason) {
+        state_->failure = reason;
+        return false;
+    };
+    if (state_->framebuffer != 0 || (forward ? !state_->captured : state_->forward_captured)) {
+        return refuse("nested_gbuffer_attachment");
+    }
+    if (!state_->targets) {
+        return refuse("diagnostic_target_storage_unavailable");
+    }
+    if (!forward) {
+        if (!position) {
+            return refuse("missing_gbuffer");
+        }
+        const auto size = device.size(position, 0);
+        if (size.first != extent.width || size.second != extent.height) {
+            return refuse("diagnostic_gbuffer_extent_mismatch");
+        }
+    }
+    auto& targets = forward ? *state_->forward_targets : *state_->targets;
+    const bool already_captured = forward ? state_->forward_captured : state_->captured;
+    if (already_captured &&
+        (targets.extent().width != extent.width || targets.extent().height != extent.height)) {
+        return refuse("diagnostic_continuation_extent_mismatch");
+    }
+    if (!targets.ensure(true, extent, 7) || !targets.image()) {
+        return refuse("diagnostic_integer_target_unsupported");
+    }
+    if (!already_captured && !device.clear(targets.image(), 0.0f)) {
+        return refuse("diagnostic_integer_target_unsupported");
+    }
+    state_->attachment_lease = targets.acquire_attachment_lease();
+    if (!state_->attachment_lease) {
+        return refuse("diagnostic_attachment_lease_unavailable");
+    }
+    state_->framebuffer = 1;
+    state_->target = target;
+    state_->forward = forward;
+    (forward ? state_->forward_captured : state_->captured) = true;
+    return true;
 }
 
 bool GBufferDiagnosticCapture::attach_target(std::uint32_t framebuffer,
@@ -511,11 +620,28 @@ bool GBufferDiagnosticCapture::attach_target(std::uint32_t framebuffer,
     return true;
 }
 
+void GBufferDiagnosticCapture::detach_device() {
+    const bool retired = !Rhi::PassResources::owner(state_->target);
+    state_->framebuffer = 0;
+    state_->target = {};
+    if (retired) {
+        state_->failed = true;
+        state_->failure = "gbuffer_retired_during_capture";
+        state_->snapshot_failed = true;
+        forward_presence_unavailable();
+    }
+    state_->attachment_lease.reset();
+}
+
 void GBufferDiagnosticCapture::detach_target() {
     if (!state_->framebuffer) {
         return;
     }
     sample_forward_presence();
+    if (state_->target) {
+        detach_device();
+        return;
+    }
     GLint saved_framebuffer = 0;
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &saved_framebuffer);
     // Any registry path (destroy_owned, destroy_all_owned, replace_targets) can
@@ -566,8 +692,9 @@ void GBufferDiagnosticCapture::sample_forward_presence() noexcept {
     if (!state_->forward || !state_->forward_presence) {
         return;
     }
+    const bool device = static_cast<bool>(state_->target);
     if (state_->failed || !state_->forward_presence->can_sample() || !state_->forward_targets ||
-        !glGetTextureSubImage || glGetError() != GL_NO_ERROR) {
+        (!device && (!glGetTextureSubImage || glGetError() != GL_NO_ERROR))) {
         abort();
         return;
     }
@@ -580,6 +707,15 @@ void GBufferDiagnosticCapture::sample_forward_presence() noexcept {
             return;
         }
         std::vector<DiagnosticId> plane(static_cast<std::size_t>(extent.width) * extent.height);
+        if (device) {
+            const auto image = state_->forward_targets->image();
+            auto* owner = Rhi::PassResources::owner(image);
+            if (!owner || !owner->read(image, 0, std::as_writable_bytes(std::span(plane))) ||
+                !state_->forward_presence->join_stage(state_->table, plane, extent)) {
+                abort();
+            }
+            return;
+        }
         const Rhi::Gl::ScopedPack restore;
         glGetTextureSubImage(state_->forward_targets->texture(),
                              0,
@@ -604,7 +740,9 @@ void GBufferDiagnosticCapture::sample_forward_presence() noexcept {
 
 void GBufferDiagnosticCapture::before_destroy(const GBuffer& gbuffer) {
     if (state_->framebuffer &&
-        state_->framebuffer == Rhi::Gl::Resources::name(gbuffer.owner, gbuffer.target)) {
+        (state_->target
+             ? state_->target == gbuffer.target
+             : state_->framebuffer == Rhi::Gl::Resources::name(gbuffer.owner, gbuffer.target))) {
         detach_target();
         state_->failed = true;
         state_->snapshot_failed = true;
@@ -617,7 +755,35 @@ void GBufferDiagnosticCapture::before_destroy(const GBuffer& gbuffer) {
 
 namespace Rhi {
 
+namespace {
+// Row by row, as in read_aov().
+void decode_normals(std::span<const unsigned char> row, bool material, std::span<float> samples) {
+    for (std::size_t x = 0; x < row.size() / 4; ++x) {
+        const auto offset = x * 4U;
+        if (material) {
+            samples[x] = row[offset + 3];
+            continue;
+        }
+        float nx = static_cast<float>(row[offset]) / 255.0f * 2.0f - 1.0f;
+        float ny = static_cast<float>(row[offset + 1]) / 255.0f * 2.0f - 1.0f;
+        const float nz = 1.0f - std::abs(nx) - std::abs(ny);
+        if (nz < 0.0f) {
+            const float old_x = nx;
+            nx = (1.0f - std::abs(ny)) * (nx >= 0.0f ? 1.0f : -1.0f);
+            ny = (1.0f - std::abs(old_x)) * (ny >= 0.0f ? 1.0f : -1.0f);
+        }
+        const float length = std::sqrt(nx * nx + ny * ny + nz * nz);
+        samples[x * 3] = nx / length;
+        samples[x * 3 + 1] = ny / length;
+        samples[x * 3 + 2] = nz / length;
+    }
+}
+} // namespace
+
 bool diagnostic_readback_supported(const DiagnosticExtent& extent) {
+    // Vulkan devices of Diligent draw to eight images and to 32-bit integers.
+    if (without_opengl())
+        return extent.width <= 16384 && extent.height <= 16384;
     if (glGetInternalformativ == nullptr || glTexStorage2D == nullptr ||
         glClearTexImage == nullptr || glReadPixels == nullptr) {
         return false;
@@ -654,6 +820,20 @@ bool DiagnosticSource::read_aov(DiagnosticAov aov, std::span<float> samples) {
         albedo || depth ? GLenum{GL_COLOR_ATTACHMENT2} : GLenum{GL_COLOR_ATTACHMENT1};
     const GLenum point = depth ? GLenum{GL_DEPTH_ATTACHMENT} : color;
     const auto image = gbuffer_.images[depth ? 5u : (albedo ? 2u : 1u)];
+    if (without_opengl()) {
+        const TextureSlice source{*gbuffer_.owner, image};
+        const Extent whole{extent_.width, extent_.height};
+        if (albedo || depth)
+            return read_pixels(source,
+                               {0, 0, whole},
+                               depth ? PixelFormat::Depth32F : PixelFormat::RGB32F,
+                               std::as_writable_bytes(samples));
+        std::vector<unsigned char> stored(static_cast<std::size_t>(whole.width) * whole.height * 4);
+        if (!read_pixels(source, {0, 0, whole}, PixelFormat::RGBA8, std::span(stored)))
+            return false;
+        decode_normals(stored, aov == DiagnosticAov::Material, samples);
+        return true;
+    }
     const auto target = Gl::Resources::name(*gbuffer_.owner, gbuffer_.target);
     if (!Gl::matches_attachment(
             target, point, Gl::Resources::name(*gbuffer_.owner, image), extent_)) {
@@ -683,34 +863,22 @@ bool DiagnosticSource::read_aov(DiagnosticAov aov, std::span<float> samples) {
         if (glGetError() != GL_NO_ERROR) {
             return false;
         }
-        for (std::uint32_t x = 0; x < extent_.width; ++x) {
-            const auto pixel = static_cast<std::size_t>(y) * extent_.width + x;
-            const auto offset = static_cast<std::size_t>(x) * 4U;
-            if (aov == DiagnosticAov::Material) {
-                samples[pixel] = row[offset + 3];
-            } else {
-                float nx = static_cast<float>(row[offset]) / 255.0f * 2.0f - 1.0f;
-                float ny = static_cast<float>(row[offset + 1]) / 255.0f * 2.0f - 1.0f;
-                const float nz = 1.0f - std::abs(nx) - std::abs(ny);
-                if (nz < 0.0f) {
-                    const float old_x = nx;
-                    nx = (1.0f - std::abs(ny)) * (nx >= 0.0f ? 1.0f : -1.0f);
-                    ny = (1.0f - std::abs(old_x)) * (ny >= 0.0f ? 1.0f : -1.0f);
-                }
-                const float length = std::sqrt(nx * nx + ny * ny + nz * nz);
-                samples[pixel * 3] = nx / length;
-                samples[pixel * 3 + 1] = ny / length;
-                samples[pixel * 3 + 2] = nz / length;
-            }
-        }
+        const auto start = static_cast<std::size_t>(y) * extent_.width;
+        decode_normals(std::span(row).first(static_cast<std::size_t>(extent_.width) * 4U),
+                       aov == DiagnosticAov::Material,
+                       samples.subspan(start * (rgb ? 3U : 1U)));
     }
     return true;
 }
 
 bool DiagnosticSource::read_ids(std::span<DiagnosticId> pixels) {
-    if (!shape(pixels.size(), 1) || targets_.texture() == 0 ||
+    if (!shape(pixels.size(), 1) || (targets_.texture() == 0 && !targets_.image()) ||
         targets_.extent().width != extent_.width || targets_.extent().height != extent_.height) {
         return false;
+    }
+    if (targets_.image()) {
+        auto* device = PassResources::owner(targets_.image());
+        return device && device->read(targets_.image(), 0, std::as_writable_bytes(pixels));
     }
     if (!Gl::matches_attachment(
             targets_.framebuffer(), GL_COLOR_ATTACHMENT0, targets_.texture(), extent_)) {

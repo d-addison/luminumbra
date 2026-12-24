@@ -36,6 +36,10 @@ enum class InputAction : int {
     TerrainDig,
     TerrainFill,
     FarmCycleSpecies,
+    // Things in the world within reach. Interact is the main action, and InteractOther the
+    // second one the prompt offers. `Use` below is the body's verb for a held item.
+    Interact,
+    InteractOther,
     // Body controls (body-controller plan, input parity). They stay last: the settings screen
     // lists only the actions before them. Saved bindings use names, not indices. BodyBindings.h
     // maps each one to a body axis, held bit or manual verb; the legacy controller ignores them.
@@ -86,13 +90,15 @@ inline constexpr std::array<InputActionDef, kInputActionCount> kInputActionDefs 
     {InputAction::ToggleNoclip, "ToggleNoclip", GLFW_KEY_UNKNOWN},
     {InputAction::ToggleFreeCamera, "ToggleFreeCamera", GLFW_KEY_P},
     {InputAction::Screenshot, "Screenshot", GLFW_KEY_ENTER},
-    {InputAction::FarmPlant, "FarmPlant", GLFW_KEY_F},
+    {InputAction::FarmPlant, "FarmPlant", GLFW_KEY_K},
     {InputAction::FarmWater, "FarmWater", GLFW_KEY_G},
     {InputAction::FarmFertilize, "FarmFertilize", GLFW_KEY_H},
     {InputAction::FarmHarvest, "FarmHarvest", GLFW_KEY_J},
     {InputAction::TerrainDig, "TerrainDig", GLFW_KEY_R},
     {InputAction::TerrainFill, "TerrainFill", GLFW_KEY_T},
     {InputAction::FarmCycleSpecies, "FarmCycleSpecies", GLFW_KEY_V},
+    {InputAction::Interact, "Interact", GLFW_KEY_F},
+    {InputAction::InteractOther, "InteractOther", GLFW_KEY_L},
     // Body control defaults avoid the world interaction keys (R, T, V) and the reserved
     // window/navigation keys (Tab, Backspace, Delete, arrows, Home/End, PgUp/PgDn, F11).
     {InputAction::LeanLeft, "LeanLeft", GLFW_KEY_Q},

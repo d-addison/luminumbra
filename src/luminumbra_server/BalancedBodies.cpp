@@ -47,9 +47,20 @@ bool UseBalancedBodies(ServerWorldRunnerConfig& config) {
 bool UseDurableBodies(ServerWorldRunnerConfig& config) {
     if (config.avatar_count == 0)
         return true;
-    if (!UseBalancedBodies(config))
+    if (!UseBalancedBodies(config) || !config.body_plan)
         return false;
     config.body_plan->durable_world = true;
+    return true;
+}
+
+bool UseSessionBodies(ServerWorldRunnerConfig& config) {
+    auto plan = BalancedPlan();
+    if (!plan || config.avatar_count < 0)
+        return false;
+    for (std::uint32_t id = 0; id < static_cast<std::uint32_t>(config.avatar_count); ++id)
+        plan->owners.push_back({id, id, World::SessionBodyKey(std::uint64_t{id} + 1)});
+    plan->durable_world = true;
+    config.body_plan = std::move(*plan);
     return true;
 }
 

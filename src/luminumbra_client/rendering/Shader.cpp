@@ -67,12 +67,12 @@ bool LoadShaderSourceRecursive(const std::filesystem::path& path,
     return true;
 }
 
+} // namespace
+
 bool LoadShaderSource(const char* path, std::string& output, std::string& diagnostic) {
     std::unordered_set<std::string> include_stack;
     return LoadShaderSourceRecursive(path, include_stack, output, diagnostic);
 }
-
-} // namespace
 
 void LogShaderCacheSummary() {
     static std::atomic_flag logged = ATOMIC_FLAG_INIT;

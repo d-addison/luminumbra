@@ -183,6 +183,7 @@ Fixture: All sections/tabs, enabled and audio-disabled variants, roundtrip value
 
 Source links:
 
+- [data/ui/hud_layout.rml](https://github.com/d-addison/luminumbra/blob/945ecd295835a838eed0169ff709e7aabc134fa1/data/ui/hud_layout.rml)
 - [data/ui/settings.rml](https://github.com/d-addison/luminumbra/blob/945ecd295835a838eed0169ff709e7aabc134fa1/data/ui/settings.rml)
 - [test/ui/ui_smoke_test.cpp](https://github.com/d-addison/luminumbra/blob/945ecd295835a838eed0169ff709e7aabc134fa1/test/ui/ui_smoke_test.cpp)
 - [test/ui/ui_page_load_test.cpp](https://github.com/d-addison/luminumbra/blob/945ecd295835a838eed0169ff709e7aabc134fa1/test/ui/ui_page_load_test.cpp)

@@ -77,6 +77,7 @@ set(COMMON_ENGINE_SOURCES
     # Body state and intent ledger
     ${CMAKE_CURRENT_LIST_DIR}/body/BodyCodec.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/BodyContinuation.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/BodyOwners.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/IntentLedger.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/BodyProfile.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/ProfileEpoch.cpp
@@ -128,6 +129,7 @@ set(COMMON_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/net/SessionJoinProtocol.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/SessionProof.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/SessionJoin.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/net/SessionWorldQuery.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/BodyCommands.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/BodyPrediction.cpp
     ${CMAKE_CURRENT_LIST_DIR}/replay/BodyTickRecord.cpp
@@ -256,7 +258,9 @@ set(COMMON_ENGINE_SOURCES
 
 # Game policy compiled into luminumbra_common on top of the engine.
 set(COMMON_GAME_SOURCES
+    ${CMAKE_CURRENT_LIST_DIR}/ai/CreatureBodyCodec.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ai/CreaturePersistence.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ai/CreatureTierTransfer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/ComposedPackage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/ItemCatalogue.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/BodyItemProfile.cpp
@@ -265,9 +269,16 @@ set(COMMON_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/persistence/SessionAuthority.cpp
     ${CMAKE_CURRENT_LIST_DIR}/replay/SessionReplay.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/RuntimeCheckpoint.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/SessionActions.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/SessionRecord.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/SessionAction.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/SessionInput.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/SessionWorld.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/GameSession.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/GameSessionOwners.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/GameSessionPhysics.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/Hearths.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/BodyNeeds.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/ScriptModule.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/ScriptPackages.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/CreatureRegions.cpp

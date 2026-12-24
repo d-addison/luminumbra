@@ -610,8 +610,10 @@ must register the same modules with the same tasks and codec versions before `Re
 `BeginTick`, steps its world with the returned `SessionTickRecord`, then calls `EndTick`.
 
 1. The client sends a request. The host refuses another protocol version, another rock
-   content pack, other [script packages](scripting.md#script-packages), another fingerprint,
-   or a full session before it makes a checkpoint.
+   content pack, other [script packages](scripting.md), another fingerprint,
+   or a full session before it makes a checkpoint. The fingerprint covers the content, the
+   configuration and the engine line. From 1.0.0 on, two patch versions of one minor version
+   share a line, as in server discovery.
 2. `RuntimeCheckpointSource` captures at a tick boundary and encodes on a worker. Joiners
    that wait at the same time share one checkpoint.
 3. The client restores the checkpoint in a separate world and applies the tick records
@@ -619,6 +621,25 @@ must register the same modules with the same tasks and codec versions before `Re
 4. When the joiner is close behind with a matching hash, and the `spawn` hook says that
    collision is ready, one tick record activates the avatar. `World::SessionRoster` applies
    that record in every world, so the avatar appears everywhere at the same tick.
+
+Each player has a common body (`body::BodyEntry`). `GameSession::ChangeBodyOwners`
+changes the roster and the bodies of a tick together or not at all, and every peer repeats
+the clearance check. The body key comes from the player number, which a session never gives
+to someone else, so a returning player gets the same body and state back. `ServerWorldRunner`
+uses the balanced biped when the caller gives no plan, and refuses a plan that is not durable.
+
+`SessionInput` carries `BodyIntentV1` commands. One message repeats the last few and stays
+inside the 256-byte limit. Every peer admits them through the ledger of the body. A command
+that arrives late moves to the next tick once. A body without a command keeps its movement
+for two ticks and then stands still. Bad input is dropped and never fails a tick.
+
+An input can carry one `SessionAction` in front of the commands: dig, fill, plant, water,
+fertilize, harvest, pick up, throw, equip or strike. `SessionActions` decides about it at the
+same tick in every world, and the hosting player's own actions take the same way. It checks
+the distance from the eyes of the body, who carries an item, and the time since the last
+action. A refused action also costs its time. The answer and the carried items are part of the
+checkpoint and of the session hash. A strike pushes a player away and does no damage. Plants
+belong to nobody.
 
 An interrupted, refused or timed-out join leaves no avatar. `SessionJoinLimits` bounds the
 players, open connections, simultaneous joins, checkpoint size, pieces in flight, kept
@@ -654,9 +675,18 @@ credential, and someone who can change the traffic can take over an admitted con
 Therefore both ends refuse a TCP peer outside the local network unless
 `allow_public_plaintext` is set.
 
-The host keeps memberships in memory only. After it restarts, an old credential is refused,
-guests' avatars in its saved world are removed, and the players join again as new players. The
-same holds for a player lost before its activation.
+Players also return after the host restarts. Every save of a hosted world holds, as
+`session_players` in `world_info.json`, who owns its avatars and what they carry. It does not
+hold credentials: the host makes each one from a random salt in the record and its own secret,
+`session_host.key` in the save root. Keep that file private. A returning player's place is kept
+for `restart_reserve_ticks` (30 minutes at 30 Hz) from the start of the host.
+
+- A damaged record or key stops the host with an error that names it, and nothing is changed.
+- A record from another host's key, one with another number of the host's own avatars, or none
+  at all lets nobody return. Those avatars leave, with what they carried, and a warning is logged.
+- A player lost before its activation is not in the record.
+- The client keeps its credential per address, port, seed and preset, so a host that changes
+  its address or port is a new server to it.
 
 `Server::ServerWorldRunner` hosts when `ServerWorldRunnerConfig::session_host` is set, and
 `Server::SessionGuest` joins. `FindSessionSpawn` admits an avatar only where the streamed chunk
@@ -667,7 +697,54 @@ has collision. Without those settings, no join class is constructed. In `luminum
 - `--allow-public-plaintext` lifts the restriction to the local network.
 - `--artifact` writes the hashes, and on the host also the size and time of each checkpoint.
 
-The graphical client cannot host or join a session yet.
+The graphical client can host and join worlds too, but its menu entry is off by default. Start
+the client with `LUMIN_PLAY_TOGETHER=1` to get **Play together** in the main menu. The page
+hosts a new world, one that was hosted before or a copy of a single-player world, and joins a world from the local network list
+or a typed address and port. A typed address needs no discovery: the
+client asks the host itself for its world (`Ask` and `World` in `SessionJoinProtocol.h`), then
+joins. It takes IPv4 numbers on the local network, with port 24642 unless one is typed. Host names
+are not resolved.
+
+- A host runs its world in the same program and joins it through the same path as everybody
+  else. Hosted worlds are saved in `multiplayer` under the save root, apart from single-player
+  worlds.
+- Hosting a single-player world makes a copy in `multiplayer` first, named `<id>_copy<N>`. The
+  original is only read, because a single-player game cannot continue a world that a host saved.
+  The page says so. A save that was interrupted must be opened once in single player first.
+- Leaving gives up the player's place. Closing the game or losing the connection keeps it, and
+  the client returns with the credential that it saved. After a refused credential the page
+  offers to join as a new player.
+- A visited world follows the host's ticks, and other players are plain figures. The player's
+  own body is shown ahead of them: `SessionGuest::forecast` steps a copy of it through the
+  commands that the host has not applied yet, 30 at most. A difference from the host fades within
+  half a second, and one over 1 m moves the view at once. The forecast is never part of the
+  world, so it changes no hash. Sounds wait for the host. Digging,
+  filling, planting and tending work as at home. The Grab, Throw, Reload and Melee bindings
+  pick up, throw, choose a carried item and strike. When the host refuses an action, the player reads why.
+- A visited world looks like one of your own. The animals are the host's: every guest simulates
+  the same ones, and `UpdateVisitedWildlife` draws copies of them in the client's scene. Caves are lit
+  there too. The far terrain reads the checkpoint that the guest started from, plus the chunks
+  that are loaded now. Not shown yet: scent trails, and props that only the client places.
+
+##### Hosting simulates the world twice {#hosting-simulates-twice}
+
+A hosting client is a guest of the host inside its own process, so the world exists twice: about
+twice the memory for the loaded world, and twice the time for each tick. This is deliberate for
+now, because the host then treats every player alike. To simulate it once:
+
+1. The client shows the host's own `GameSession`. The host ticks on its own thread, so each reader
+   on the frame thread (meshes, collisions, far terrain, animals, sounds) needs a committed
+   snapshot, or the tick has to move to the frame thread at a point where nothing reads.
+2. The hosting player gets a place in `SessionPlayers` without a link. Its commands enter the same
+   sealed tick input, so checks for reach, ownership and rate stay the same.
+3. Everything that `SessionGuest` gives the view needs a source on the host: the roster, the
+   forecast, refused actions and the received ticks.
+4. Pausing, leaving and saving act on the one world. Today the visit can be dropped alone.
+5. The per-tick hash comparison with the own guest goes away. It finds differences between host and
+   guest early, so a test or a debug mode has to replace it.
+
+Proof needed: equal hashes of the host with and without the direct view, a remote guest that stays
+equal to it, and measured tick time and memory before and after.
 
 #### Reconnecting lockstep peers {#lockstep-reconnect}
 
@@ -1409,10 +1486,12 @@ variables in CMake are build options, not these runtime environment controls.
 | `LUMIN_MOON_WRAP_FLOOR` | Float, default `0.25`; parse failure retains the default. The C++ environment parser does not clamp it. | Once per process on first lighting use |
 | `LUMIN_CAVE_AO` | `enabled,maxDist,floor,steps,thickness`; defaults `1,24,0.06,8,1.5` (on). Parses a float prefix with an integer fourth field; unparsed fields retain defaults. This is screen-space cave/sky-visibility AO, independent of terrain cave generation. | Once per process on first lighting use |
 | `LUMIN_SCENT_DECAL` | On when absent. Exactly `0` disables the scent ground decal; other values enable it. Requires scent data to display. | Cached on first scent-decal initialization |
+| `LUMIN_PLAY_TOGETHER` | Off when absent. Exactly `1` shows the page to host or join a world in the main menu. Ignored in scenarios and captures. | Client startup |
 | `LUMIN_TRACE_FIELDS` | On by default. Exactly `0` disables ground traces and grass wear. | Client startup |
 | `LUMIN_FRAME_SCAN_SETTLE` | Frame-scan capture default `90` frames. A positive `atoi` result overrides the settle target; other values leave it unchanged. This diagnostic override is not set by the gates. | Client argument/capture setup |
-| `LUMIN_GL_DEBUG` | Off if absent, empty or exactly `0`. Other values install synchronous GL debug output when KHR_debug entry points exist; exactly `verbose` also enables notification messages (low/medium warnings are already enabled). | Callback installation; subsequent calls return immediately once installed |
-| `LUMIN_RHI` | Selector default `gl`; case-insensitive `gl`/`opengl`, `vulkan`/`vk`. Empty or unknown values select GL. Exposed by the RHI selector helper; the shipping client does not call it and it does not switch its renderer. | Each `SelectedBackendFromEnv()` call; no static cache |
+| `LUMIN_GL_DEBUG` | Off if absent, empty or exactly `0`. Other values install synchronous GL debug output when KHR_debug entry points exist; exactly `verbose` also enables notification messages (low/medium warnings are already enabled). With Vulkan they switch the Khronos validation layer on instead, if it is installed. | Callback installation; subsequent calls return immediately once installed |
+| `LUMIN_RHI` | Selector default `gl`; case-insensitive `gl`/`opengl`, `vulkan`/`vk`. Empty leaves the saved `backend` graphics setting in charge; unknown values log a warning and select GL. Vulkan needs a build with `LUMINUMBRA_ENABLE_DILIGENT` and is experimental. Where it cannot start, the client logs the reason and starts GL. If the Vulkan device is lost during play, the client saves, leaves and starts itself again on GL. | Once at client startup, before the window |
+| `LUMIN_RHI_LOSE_AFTER` | Off if absent. A positive number makes the client treat its Vulkan device as lost after that many frames, to test the restart. No effect with GL. | Vulkan startup |
 
 Numeric parsers accept numeric prefixes rather than requiring the entire value
 to match. Presence is preserved by `Core::ReadEnvironment`: an empty value and

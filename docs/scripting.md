@@ -127,7 +127,7 @@ loader, file, clock, random or debug access.
 
 ### Tasks and commands {#script-tasks}
 
-A `ScriptPackage` holds [declared components](engine-guide.md#declared-components) and scripts. Register the
+A `ScriptPackage` holds [declared components](engine-guide.md) and scripts. Register the
 module that `ScriptModule` makes from it like any other session module:
 
 ```cpp

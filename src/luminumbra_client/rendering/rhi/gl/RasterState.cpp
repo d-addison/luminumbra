@@ -1,5 +1,6 @@
 #include "../RasterState.h"
 #include "../../passes/PassDepthState.h"
+#include "../PassResources.h"
 
 #include <algorithm>
 #include <array>
@@ -7,6 +8,9 @@
 namespace Luminumbra::Rendering {
 
 PassDepthState PassDepthState::QueryExternal() {
+    // What the client sets at the start of a frame. Without OpenGL nothing ever changes it.
+    if (Rhi::without_opengl())
+        return {GL_GREATER, GL_TRUE, GL_TRUE};
     GLint function = 0;
     GLboolean mask = GL_FALSE;
     glGetIntegerv(GL_DEPTH_FUNC, &function);
@@ -15,6 +19,8 @@ PassDepthState PassDepthState::QueryExternal() {
 }
 
 void PassDepthState::Restore() const noexcept {
+    if (Rhi::without_opengl())
+        return;
     glDepthFunc(function);
     glDepthMask(write_mask);
     if (test_enabled)
@@ -64,6 +70,15 @@ RasterState RasterState::QueryExternal() {
 
 RasterState RasterState::QueryWithKnownDepth(const PassDepthState& known) {
     RasterState state;
+    if (without_opengl()) {
+        state.clip_origin = ClipOrigin::LowerLeft;
+        state.clip_depth = ClipDepth::ZeroToOne;
+        state.clear_depth = 0;
+        state.cull_face = CullFace::Back;
+        state.depth = decode_depth(known);
+        state.cull_enabled = true;
+        return state;
+    }
     state.clip_origin = query<ClipOrigin>(GL_CLIP_ORIGIN, origins);
     state.clip_depth = query<ClipDepth>(GL_CLIP_DEPTH_MODE, modes);
     glGetDoublev(GL_DEPTH_CLEAR_VALUE, &state.clear_depth);
@@ -82,7 +97,7 @@ bool RasterState::valid() const noexcept {
 }
 
 void RasterState::Restore() const noexcept {
-    if (!valid())
+    if (!valid() || without_opengl())
         return;
     glClipControl(origins[static_cast<std::size_t>(clip_origin)],
                   modes[static_cast<std::size_t>(clip_depth)]);

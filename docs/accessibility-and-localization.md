@@ -9,6 +9,7 @@ for the 1.0 release.
 | Area | Contract and bounds | Automated check |
 |---|---|---|
 | UI scale | Clamped to `0.5..2.5` (finite values; non-finite falls back to `1.0`) | `AccessibilityModelTest.ClampsScalingAndMotionControlsSafely` |
+| In-game display size | Clamped to `0.5..2.0` on top of UI scale; shrinking stops at 12 px text. Each element also has its own place, size and opacity | `HudLayout.ShrinkingStopsAtReadableTextWithoutEnlargingSmallText` |
 | Text scale | Clamped to `0.75..2.0` (finite values; non-finite falls back to `1.0`) | `AccessibilityModelTest.ClampsScalingAndMotionControlsSafely` |
 | High contrast | Raises `ink`/`muted` luminance and darkens `paper`/`panel` surfaces; verified against WCAG AA (`>= 4.5:1` for text, `>= 3.0:1` for accent UI elements) | `AccessibilityModelTest.ColorVisionPalettesMeetContrastAndDistinguishability` |
 | Colour-blind-safe palettes | `default`, `protanopia`, `deuteranopia`, `tritanopia` presets built through `BuildAccessibleTheme`; `accent` and `highlight` remain distinguishable under Vienot linear-RGB CVD simulation | `AccessibilityModelTest.ColorVisionPalettesMeetContrastAndDistinguishability` |

@@ -8,6 +8,7 @@
 #include "../../Shader.h"
 #include "../../passes/DebugViewPass.h"
 #include "../DiagnosticTargets.h"
+#include "../PassResources.h"
 #include "../Replay.h"
 #include "InspectorImage.h"
 #include "LegacyLabels.h"
@@ -1070,7 +1071,7 @@ void DebugView::init_shader(const std::filesystem::path& root_path) {
 }
 
 void DebugView::init_buffers() {
-    if (m_vao != 0) {
+    if (m_vao != 0 || without_opengl()) {
         return;
     }
     glCreateVertexArrays(1, &m_vao); // empty; the VS builds the triangle from gl_VertexID

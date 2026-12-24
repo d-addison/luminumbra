@@ -35,7 +35,7 @@ def advertisement(beacon):
     """Split one beacon into its public fields. An unexpected field count is an error."""
     _, endpoint, name, world, players, capacity, bots, admission, *identity = (
         beacon.removesuffix("\n").split("\t"))
-    assert len(identity) == 9, beacon
+    assert len(identity) == 10, beacon
     return {"endpoint": endpoint, "name": name, "world": world, "players": int(players),
             "capacity": int(capacity), "bots": int(bots), "admission": admission,
             "identity": identity}
@@ -228,12 +228,12 @@ class ServerDiscovery(unittest.TestCase):
 
         self.wait_for("a reachable listing",
                       lambda: state(endpoint) == ("reachable", "compatible", "open"))
-        other_world = [*identity[:4], "7", *identity[5:]]
+        other_world = [*identity[:5], "7", *identity[6:]]
         self.assertEqual(self.listing(directory_port, other_world)[endpoint],
                          ("reachable", "incompatible", "open"))
 
         # A provisioned server that registers but never answers is listed as unreachable.
-        beacon = "\t".join(["LUM2", quiet, "Silent", "Cove", "2", "2", "0", "N",
+        beacon = "\t".join(["LUM3", quiet, "Silent", "Cove", "2", "2", "0", "N",
                             *identity]) + "\n"
         self.assertEqual(self.ask(directory_port, f"REGISTER\t{'0' * 64}\t{beacon}"),
                          "UNAUTHORIZED\n")
@@ -311,7 +311,7 @@ class ServerDiscovery(unittest.TestCase):
                 return reply if reply and reply["players"] == 1 else None
 
             shown = self.wait_for("the player count", occupied)
-            expected = "\t".join(["LUM2", f"{LOOPBACK}:{port}", "Harbour", "Quiet Cove", "1", "1",
+            expected = "\t".join(["LUM3", f"{LOOPBACK}:{port}", "Harbour", "Quiet Cove", "1", "1",
                                   "0", "N", *shown["identity"]]) + "\n"
 
             def is_current(packet):

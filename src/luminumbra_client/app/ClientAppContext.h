@@ -15,7 +15,10 @@
 #include "app/DeveloperUiPolicy.h"
 #include "app/FrameAudioState.h"
 #include "app/GaitRig.h"
+#include "app/HearthDraws.h"
+#include "app/HearthLook.h"
 #include "app/PlaceMotes.h"
+#include "app/VisitedAnimals.h"
 #include "app/WildlifeContacts.h"
 #include "app/WildlifeLibrary.h"
 #include "app/WorldKits.h"
@@ -136,8 +139,11 @@ struct CaptureModes {
     float timelapse_daystep =
         0.0f; // time-of-day advance per frame [0,1] (shade/sky drift); 0 = leave
     int timelapse_captured = 0;
-    int timelapse_settle = 0;   // post-readiness settle frames rendered so far
-    bool timelapse_dig = false; // progressively carve a trench mid-capture (terraform demo)
+    bool timelapse_fixed_clock = false; // presentation time counts settle frames only
+    int timelapse_settle = 0;           // post-readiness settle frames rendered so far
+    std::string timelapse_falling;      // "rain" or "snow" that falls in fixed steps
+    int timelapse_fallen = 0;           // the settle frame whose step was taken
+    bool timelapse_dig = false;         // progressively carve a trench mid-capture (terraform demo)
     bool timelapse_drain =
         false; //  money shot: anchor on a real river/lake, breach the bank, drain it
     bool timelapse_rain = false; // finite hydrology — rain fills the land, then drain stays drained
@@ -336,6 +342,9 @@ struct WorldDressingState {
     // Animals come from the session's founder list instead of the ambient ring.
     bool regionalWildlife = false;
     std::size_t wildlifeCursor = 0;
+    // The world is a visited one: its animals are simulated there and drawn from copies.
+    bool visitedWildlife = false;
+    VisitedAnimals visited;
     std::vector<WildlifeContact> wildlifeContacts;   // feet that landed in the last frame
     std::vector<WildlifeFootfall> wildlifeFootfalls; // the audible ones, ready to play
     bool dispatched = false;
@@ -371,6 +380,11 @@ struct InteractionEdgeState {
     bool farmCycleSpecies = false;
     bool terraformDig = false;
     bool terraformFill = false;
+    // Only while visiting a world.
+    bool visitPickUp = false;
+    bool visitThrow = false;
+    bool visitEquip = false;
+    bool visitStrike = false;
     float waterProbeRing[5][2] = {
         {0.0f, 0.0f}, {4.0f, 0.0f}, {-4.0f, 0.0f}, {0.0f, 4.0f}, {0.0f, -4.0f}};
 };
@@ -442,6 +456,8 @@ struct ClientAppContext {
     // Any system may offer an anchor before UpdateEffectFrame binds the frame's set.
     Luminumbra::Rendering::EffectAnchorSet effectAnchors;
     PlaceMotes placeMotes;
+    HearthLooks hearthLooks;
+    HearthDraws hearthDraws;
     FoliageRenderState foliage;
     Luminumbra::Client::App::WorldKits kits;
     InteractionEdgeState interactions;

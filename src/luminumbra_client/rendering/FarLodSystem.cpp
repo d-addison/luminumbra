@@ -601,25 +601,36 @@ void AppendFarLodInlandWater(const Systems::SHIELD_WorldSystem& world,
             if (level > SEA_LEVEL && level > World::DequantizeFarLodHeight(tile.height_q[i]))
                 surface[i] = level;
         }
+    // A dry corner continues the wet level into the bank, so the terrain depth draws the
+    // waterline instead of the sample grid. All cells around it share that one level: a
+    // level per cell tore the sheet into a saw-toothed edge.
+    std::vector<float> sheet = surface;
+    for (u32 z = 0; z < n; ++z)
+        for (u32 x = 0; x < n; ++x) {
+            const std::size_t i = static_cast<std::size_t>(z) * n + x;
+            if (surface[i] != kDry)
+                continue;
+            float sum = 0.0f;
+            int wet = 0;
+            for (u32 v = z > 0 ? z - 1 : 0; v <= std::min(z + 1, n - 1); ++v)
+                for (u32 u = x > 0 ? x - 1 : 0; u <= std::min(x + 1, n - 1); ++u)
+                    if (const float y = surface[static_cast<std::size_t>(v) * n + u]; y != kDry) {
+                        sum += y;
+                        ++wet;
+                    }
+            if (wet > 0)
+                sheet[i] = sum / static_cast<float>(wet);
+        }
     for (u32 z = 0; z + 1 < n; ++z)
         for (u32 x = 0; x + 1 < n; ++x) {
             const std::size_t i = static_cast<std::size_t>(z) * n + x;
-            std::array<float, 4> level{
+            // Every corner of a cell with a wet corner has a level.
+            const std::array<float, 4> wet_level{
                 surface[i], surface[i + 1], surface[i + n + 1], surface[i + n]};
-            float wet_sum = 0.0f;
-            int wet = 0;
-            for (const float y : level)
-                if (y != kDry) {
-                    wet_sum += y;
-                    ++wet;
-                }
-            if (wet == 0)
+            if (std::ranges::all_of(wet_level, [](float y) { return y == kDry; }))
                 continue;
-            // A dry corner continues the wet level into the bank, so the terrain
-            // depth draws the waterline instead of the sample grid.
-            for (float& y : level)
-                if (y == kDry)
-                    y = wet_sum / static_cast<float>(wet);
+            const std::array<float, 4> level{
+                sheet[i], sheet[i + 1], sheet[i + n + 1], sheet[i + n]};
             const float x0 = static_cast<float>(x * static_cast<u32>(step));
             const float z0 = static_cast<float>(z * static_cast<u32>(step));
             const float x1 = x0 + static_cast<float>(step);

@@ -35,7 +35,7 @@ def foot_pose(phase):
     return (-half + 2 * half * u, LIFT * (1 - abs(2 * u - 1)))
 
 
-def document(extra_joints=0, triangles=None, weight=1.0):
+def document(extra_joints=0, triangles=None, weight=1.0, stance_height=0.0, idle_slide=0.0):
     blob = bytearray()
     views, accessors = [], []
 
@@ -106,13 +106,15 @@ def document(extra_joints=0, triangles=None, weight=1.0):
         for node, (name, (x, z, offset)) in enumerate(FEET.items(), start=1):
             if clip == "idle":
                 times, values = [0.0, 1.0], [[x, -0.45, z]] * 2
+                if idle_slide:  # out and back, so the clip still loops
+                    times, values = [0.0, 0.5, 1.0], [values[0], [x, -0.45, z + idle_slide], values[0]]
             else:
                 breaks = [(offset + p) % 1.0 for p in (0.0, DUTY, (1 + DUTY) / 2)]
                 times = sorted({0.0, 1.0, *(round(b, 4) for b in breaks)})
                 values = []
                 for t in times:
                     forward, up = foot_pose((t - offset) % 1.0)
-                    values.append([x, -0.45 + up, z + forward])
+                    values.append([x, -0.45 + up + stance_height, z + forward])
             samplers.append({"input": add(times, "SCALAR"), "output": add(values, "VEC3")})
             channels.append({"sampler": len(samplers) - 1,
                              "target": {"node": node, "path": "translation"}})
@@ -175,6 +177,25 @@ class CreatureGateTest(unittest.TestCase):
 
     def test_sliding_feet(self):
         self.refused(self.deliver(spec=self.species(speed_mps=1.1)), "gait.sliding")
+
+    def test_stance_drift_limit_is_two_centimetres(self):
+        # A 0.6 s stance: 3 cm/s too fast drifts 1.8 cm, 4 cm/s drifts 2.4 cm.
+        self.assertEqual(self.deliver(spec=self.species(speed_mps=1.03)), [])
+        self.refused(self.deliver(spec=self.species(speed_mps=1.04)), "gait.sliding")
+
+    def test_stance_height_limit_is_two_centimetres(self):
+        for height in (0.018, -0.018):
+            with self.subTest(height=height):
+                self.assertEqual(self.deliver(model=document(stance_height=height)), [])
+        self.refused(self.deliver(model=document(stance_height=0.022)), "gait.height")
+        self.refused(self.deliver(model=document(stance_height=-0.022)),
+                     "gait.height", "gait.penetration")
+
+    def test_feet_stay_planted_through_idle(self):
+        self.assertEqual(self.deliver(model=document(idle_slide=0.018)), [])
+        errors = self.deliver(model=document(idle_slide=0.022))
+        self.refused(errors, "gait.sliding")
+        self.assertTrue(all("'idle'" in line for line in errors), errors)
 
     def test_missing_gait_source(self):
         self.refused(self.deliver(spec=self.species(source="")), "gait.source")

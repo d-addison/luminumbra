@@ -50,6 +50,7 @@
                             <label>Performance HUD</label>
                             <button class="toggle on" id="perf_hud_toggle"><span class="toggle-knob"></span></button>
                         </div>
+                        <button id="edit_display_btn" class="btn" data-screen="hud_layout.rml">Edit display</button>
                         <button id="developer_help_btn" class="btn">Show resolved shortcuts</button>
                         <pre id="developer_help" class="hidden" style="white-space: pre-wrap; max-height: 160dp; overflow: auto;"></pre>
                         <!-- window mode stepper (drives hidden #setting_window_mode) -->
@@ -125,9 +126,17 @@
                             <span class="keybind-label">fill terrain</span>
                             <span class="keybind-chip" id="kb_TerrainFill">T</span>
                         </div>
+                        <div class="keybind-row keybind-rebind" data-action="Interact">
+                            <span class="keybind-label">interact</span>
+                            <span class="keybind-chip" id="kb_Interact">F</span>
+                        </div>
+                        <div class="keybind-row keybind-rebind" data-action="InteractOther">
+                            <span class="keybind-label">interact other</span>
+                            <span class="keybind-chip" id="kb_InteractOther">L</span>
+                        </div>
                         <div class="keybind-row keybind-rebind" data-action="FarmPlant">
                             <span class="keybind-label">farm plant</span>
-                            <span class="keybind-chip" id="kb_FarmPlant">F</span>
+                            <span class="keybind-chip" id="kb_FarmPlant">K</span>
                         </div>
                         <div class="keybind-row keybind-rebind" data-action="FarmCycleSpecies">
                             <span class="keybind-label">farm cycle species</span>

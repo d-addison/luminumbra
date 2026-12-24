@@ -289,7 +289,9 @@ TEST_F(RhiDraw, OcclusionAndBlur) {
 TEST_F(RhiDraw, TemporalHistoryAndReset) {
     taau.init_shader(LUMINUMBRA_SOURCE_ROOT);
     taau.init(registry, output_w, output_h);
-    for (auto history : taau.history_state().textures)
+    const std::array histories{Rhi::Gl::Resources::texture_name(registry, "taau_history_0"),
+                               Rhi::Gl::Resources::texture_name(registry, "taau_history_1")};
+    for (const auto history : histories)
         glClearTexImage(history, 0, GL_RGBA, GL_FLOAT, nullptr);
     auto resolve = [&](const std::string& label) {
         taau.execute(ctx);
@@ -297,7 +299,7 @@ TEST_F(RhiDraw, TemporalHistoryAndReset) {
         const auto state = taau.history_state();
         EXPECT_TRUE(state.write_index == 0 || state.write_index == 1);
         const auto resolved = state.write_index == 0 ? 1u : 0u;
-        glNamedFramebufferTexture(destination, GL_COLOR_ATTACHMENT0, state.textures[resolved], 0);
+        glNamedFramebufferTexture(destination, GL_COLOR_ATTACHMENT0, histories[resolved], 0);
         capture(label + "History", destination, output_w, output_h);
         return capture(label, lit, w, h);
     };

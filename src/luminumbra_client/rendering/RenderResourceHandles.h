@@ -98,7 +98,8 @@ enum class StorageFormat : u8 {
     Depth24,
     Depth32F,
     Depth24Stencil8,
-    BC7Unorm
+    BC7Unorm,
+    RGBA32UI // Per-pixel identities. Sampled without filtering.
 };
 
 enum class SamplerFilter : u8 {

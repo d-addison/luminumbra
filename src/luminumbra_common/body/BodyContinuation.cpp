@@ -1,6 +1,7 @@
 #include "body/BodyContinuation.h"
 
 #include "body/BodyAim.h"
+#include "body/BodyRecordFields.h"
 #include "body/GroundActions.h"
 #include "body/MeleeClock.h"
 #include "body/TraversalAction.h"
@@ -14,67 +15,9 @@ namespace luminumbra::body {
 namespace {
 namespace binary = Luminumbra::Props::Codec;
 using binary::Require;
+using namespace record_fields;
 using Luminumbra::world::GroundObjectStore;
 constexpr auto kImpulseLimit = kSweepPairBudget + kMeleeHitLimit;
-
-std::span<const std::uint8_t> Bytes(std::string_view text) {
-    return {reinterpret_cast<const std::uint8_t*>(text.data()), text.size()};
-}
-
-template<class Codec, class T>
-void Scalar(Codec& codec, T& value) {
-    if constexpr (std::is_same_v<Codec, binary::Reader>)
-        value = codec.template get<T>();
-    else
-        codec.put(value);
-}
-
-template<class Codec, class Key>
-void Address(Codec& codec, Key& key) {
-    auto kind = static_cast<std::uint8_t>(key.kind);
-    Scalar(codec, kind);
-    if constexpr (std::is_same_v<Codec, binary::Reader>)
-        key.kind = static_cast<BodyKind>(kind);
-    Scalar(codec, key.id);
-    Scalar(codec, key.generation);
-}
-
-template<class Codec, class Shape>
-void ShapeFields(Codec& codec, Shape& shape) {
-    Scalar(codec, shape.role);
-    Scalar(codec, shape.index);
-    for (auto* point : {&shape.a, &shape.b}) {
-        Scalar(codec, point->x);
-        Scalar(codec, point->y);
-        Scalar(codec, point->z);
-        for (auto v : {point->x, point->y, point->z})
-            Require(v >= -kSweepLocalRangeMm && v <= kSweepLocalRangeMm);
-    }
-    Scalar(codec, shape.radius);
-    // Scalar 3 reserves radius zero for an oriented box. Positive radii
-    // retain the capsule fields and cannot conceal an unencoded transform.
-    Require(shape.radius >= 0 && shape.radius <= kSweepLocalRangeMm);
-    if (shape.radius == 0) {
-        Scalar(codec, shape.half_mm.x);
-        Scalar(codec, shape.half_mm.y);
-        Scalar(codec, shape.half_mm.z);
-        Scalar(codec, shape.orientation.x);
-        Scalar(codec, shape.orientation.y);
-        Scalar(codec, shape.orientation.z);
-        Scalar(codec, shape.orientation.w);
-        Require(shape.a == shape.b && ValidSweepBox(shape.half_mm, shape.orientation));
-    } else {
-        Require(!shape.box() && shape.orientation == QQuat{});
-    }
-}
-
-template<class Codec, class Impulse>
-void ImpulseFields(Codec& codec, Impulse& impulse) {
-    Scalar(codec, impulse.tick);
-    Address(codec, impulse.source);
-    for (auto& v : impulse.delta_mm_s)
-        Scalar(codec, v);
-}
 
 template<class Codec, class Held>
 void HeldFields(Codec& codec, Held& held) {
@@ -128,38 +71,10 @@ bool ValidRecord(const BodyContinuation& r) {
     if (s.key.kind != BodyKind::Avatar ||
         (r.kind != ControllerKind::Avatar && r.kind != ControllerKind::Player) ||
         (r.kind == ControllerKind::Player && r.player_id != 0) || r.identity.size() != 16 ||
-        r.identity.find_first_not_of("0123456789abcdef") != std::string::npos || !r.shapes.count ||
-        r.shapes.count > kSweepShapeBudget || r.pending.size() > kImpulseLimit ||
-        r.commands.size() > kMaxCommandLeadTicks || (r.held && r.held->object.parent != s.key) ||
-        s.tick > UINT64_MAX - kMaxCommandLeadTicks || s.action_start_tick > s.tick)
-        return false;
-    for (std::size_t i = 0; i < r.shapes.count; ++i)
-        if (r.shapes.shapes[i].index != i)
-            return false;
-    for (const auto& queued : s.ledger.queue) {
-        const auto& edge = queued.edge;
-        const auto* spec = FindVerbSpec(edge.verb_namespace, edge.verb);
-        if (!spec || spec->channel == VerbChannel::Control || edge.direction == EdgeDirection::Up ||
-            queued.window_ticks != spec->window_ticks || queued.receipt_tick > s.tick ||
-            s.tick - queued.receipt_tick >= queued.window_ticks ||
-            HasTerminalResult(s.ledger, edge.sequence) ||
-            edge.sequence - s.ledger.receipt_cursor > kEdgeSequenceWindow ||
-            std::count_if(s.ledger.queue.begin(), s.ledger.queue.end(), [&](const auto& other) {
-                return other.edge.sequence == edge.sequence;
-            }) != 1)
-            return false;
-    }
-    for (const auto v : s.position_mm)
-        if (v < -kAnchorLimitMm || v >= kAnchorLimitMm)
-            return false;
-    for (const auto& impulse : r.pending)
-        if (impulse.tick != s.tick || (impulse.source != BodyKey{} && !impulse.source.valid()))
-            return false;
-    // The support digest is resolved against its actual face in ValidateLinks.
-    const bool walkable = s.support.kind == SupportKind::Terrain ? WalkableTerrain(s.support.normal)
-                                                                 : Walkable(s.support.normal);
-    if (s.support.kind == SupportKind::None ? s.support != SupportFrame{}
-                                            : !s.support.support_id || !walkable)
+        r.identity.find_first_not_of("0123456789abcdef") != std::string::npos ||
+        r.pending.size() > kImpulseLimit || r.commands.size() > kMaxCommandLeadTicks ||
+        (r.held && r.held->object.parent != s.key) ||
+        !ValidContinuationState(s, r.shapes, r.pending))
         return false;
     auto previous = s.tick;
     IntentLedger ledger(s);
@@ -169,10 +84,6 @@ bool ValidRecord(const BodyContinuation& r) {
         previous = command.tick;
     }
     return true;
-}
-
-void WriteBlock(binary::Writer& writer, std::span<const std::uint8_t> bytes, std::size_t limit) {
-    writer.blob({reinterpret_cast<const char*>(bytes.data()), bytes.size()}, limit);
 }
 
 bool ProfileMatches(const ContinuationPlan& plan, const BodyEntry& entry, const CandidateSet& set) {
@@ -242,27 +153,15 @@ bool SceneAdmitsBody(const ContinuationPlan& plan,
         error = "Invalid body feature continuation.";
         return false;
     }
-    const SweepPose pose{state.position_mm, state.yaw};
-    bool supported = state.support.kind == SupportKind::None;
-    for (const auto& candidate : scene.view()) {
-        SweepFault fault{};
-        const auto gap = Separation(entry.shapes, pose, {&candidate, 1}, 0, fault);
-        if (fault != SweepFault::None || gap < -kDistanceSlackMm - kContactGapMm) {
+    switch (CheckClearance(entry, scene.view())) {
+        case BodyClearance::Blocked:
             error = kBlockedClearance;
             return false;
-        }
-        if (state.support.kind != SupportKind::None &&
-            TargetDigest(candidate.target) == state.support.support_id) {
-            const auto kind = candidate.kind == CandidateKind::BodyShape   ? SupportKind::Body
-                              : candidate.priority == Obstruction::Terrain ? SupportKind::Terrain
-                                                                           : SupportKind::Rigid;
-            supported = state.support.kind == kind && gap <= kPerchToleranceMm &&
-                        WalkableContact(candidate.target, state.support.normal);
-        }
-    }
-    if (!supported) {
-        error = "Missing body support.";
-        return false;
+        case BodyClearance::Unsupported:
+            error = "Missing body support.";
+            return false;
+        case BodyClearance::Clear:
+            break;
     }
     return true;
 }
@@ -348,6 +247,64 @@ bool ValidateLinks(const ContinuationPlan& plan,
     return true;
 }
 } // namespace
+
+bool ValidContinuationState(const BodyState& s,
+                            const SweepShapeSet& shapes,
+                            std::span<const BodyImpulse> pending) {
+    if (!shapes.count || shapes.count > kSweepShapeBudget ||
+        s.tick > UINT64_MAX - kMaxCommandLeadTicks || s.action_start_tick > s.tick)
+        return false;
+    for (std::size_t i = 0; i < shapes.count; ++i)
+        if (shapes.shapes[i].index != i)
+            return false;
+    for (const auto& queued : s.ledger.queue) {
+        const auto& edge = queued.edge;
+        const auto* spec = FindVerbSpec(edge.verb_namespace, edge.verb);
+        if (!spec || spec->channel == VerbChannel::Control || edge.direction == EdgeDirection::Up ||
+            queued.window_ticks != spec->window_ticks || queued.receipt_tick > s.tick ||
+            s.tick - queued.receipt_tick >= queued.window_ticks ||
+            HasTerminalResult(s.ledger, edge.sequence) ||
+            edge.sequence - s.ledger.receipt_cursor > kEdgeSequenceWindow ||
+            std::count_if(s.ledger.queue.begin(), s.ledger.queue.end(), [&](const auto& other) {
+                return other.edge.sequence == edge.sequence;
+            }) != 1)
+            return false;
+    }
+    for (const auto v : s.position_mm)
+        if (v < -kAnchorLimitMm || v >= kAnchorLimitMm)
+            return false;
+    for (const auto& impulse : pending)
+        if (impulse.tick != s.tick || (impulse.source != BodyKey{} && !impulse.source.valid()))
+            return false;
+    // The support digest is resolved against its actual face in ValidateLinks.
+    const bool walkable = s.support.kind == SupportKind::Terrain ? WalkableTerrain(s.support.normal)
+                                                                 : Walkable(s.support.normal);
+    if (s.support.kind == SupportKind::None ? s.support != SupportFrame{}
+                                            : !s.support.support_id || !walkable)
+        return false;
+    return true;
+}
+
+BodyClearance CheckClearance(const BodyEntry& entry, std::span<const SweepCandidate> scene) {
+    const auto& state = entry.ledger.state();
+    const SweepPose pose{state.position_mm, state.yaw};
+    bool supported = state.support.kind == SupportKind::None;
+    for (const auto& candidate : scene) {
+        SweepFault fault{};
+        const auto gap = Separation(entry.shapes, pose, {&candidate, 1}, 0, fault);
+        if (fault != SweepFault::None || gap < -kDistanceSlackMm - kContactGapMm)
+            return BodyClearance::Blocked;
+        if (state.support.kind != SupportKind::None &&
+            TargetDigest(candidate.target) == state.support.support_id) {
+            const auto kind = candidate.kind == CandidateKind::BodyShape   ? SupportKind::Body
+                              : candidate.priority == Obstruction::Terrain ? SupportKind::Terrain
+                                                                           : SupportKind::Rigid;
+            supported = state.support.kind == kind && gap <= kPerchToleranceMm &&
+                        WalkableContact(candidate.target, state.support.normal);
+        }
+    }
+    return supported ? BodyClearance::Clear : BodyClearance::Unsupported;
+}
 
 std::string ContinuationModuleDigest(const ContinuationPlan& plan) {
     if (!Luminumbra::Props::IsDigest(plan.module_digest) || !plan.standing.count ||
@@ -575,8 +532,11 @@ bool RestoreContinuations(const ContinuationPlan& plan,
                           bool joining) {
     // A headless host has avatars and no local player.
     const std::size_t local = plan.player.valid() ? 1 : 0;
-    if (!plan.profile || plan.profile->plan != RigPlan::Biped || records.empty() ||
-        records.size() != plan.avatars.size() + local || records.size() > kViewOwnerBudget) {
+    // A session host has no body at all until its first player comes.
+    const bool may_be_empty = local == 0 && plan.host_checks_scene;
+    if (!plan.profile || plan.profile->plan != RigPlan::Biped ||
+        (records.empty() && !may_be_empty) || records.size() != plan.avatars.size() + local ||
+        records.size() > kViewOwnerBudget) {
         error = "Incomplete biped roster.";
         return false;
     }

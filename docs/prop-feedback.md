@@ -46,6 +46,110 @@ digest, replay and both rules revisions. Existing rules stay at 18 for
 regional sessions and 17 for nonregional sessions. Plant and creature
 payloads retain their existing formats.
 
+## Tended fuel beds {#fuel-bed}
+
+A hearth uses `FuelBedComponent` and `FuelBedRules` instead of the spread
+rules above. Props burn once and heat their neighbours; a bed holds up to
+four logs that come and go, and its embers light new wood. An entity with a
+fuel bed must not also carry `CombustibleComponent`. Without it the spread
+pass never sees the bed, so the bed cannot light plants or be lit by them.
+
+`FuelBedRules` offers `AddLog`, `TakeLog`, `Light` and `Extinguish`. A
+refused action returns a `FuelBedRefusal` and changes nothing. `Read` gives
+the state, heat, ember level and number of burning logs. All numbers are
+integers and every tuning value is in `FuelBedTuning`.
+
+| State | Meaning | Leaves it through |
+| --- | --- | --- |
+| Cold | No wood, never lit | Adding wood |
+| Laid | At least one log is dry enough to light | Lighting, rain, taking the wood |
+| Burning | At least one log is alight | Burning down, heavy rain, being put out |
+| Embers | No flame, still warm | New dry wood, lighting, cooling |
+| Wet | All wood is too wet to light | Drying, swapping the wood |
+| Burnt out | No wood, old ash | Adding wood |
+
+The bed burns one log at a time, the one with least fuel first, so four
+logs last four times as long as one and the fire shrinks towards the end.
+A log lasts six minutes in calm weather and four in strong wind. Embers last
+five minutes, or one minute after the fire is put out by hand. Those
+short-lived embers do not relight the wood that was just put out.
+
+Rain counts in proportion to the open sky above the bed. Below
+`heavy_rain_milli` it lowers the flame, and at or above it a fire goes out in
+60 to 90 seconds, leaving soaked wood and no embers. `AdvanceMoisture`
+applies the same wetting and drying to wood outside a bed.
+
+`Advance` takes any number of ticks under one weather sample and gives the
+same result as single ticks. It jumps between events, so its cost does not
+depend on the elapsed time. Split a catch-up window where the weather changes.
+Each reported change has the tick within the call and a running ordinal.
+
+`Valid` accepts every state the rules can produce, for use after decoding.
+Run the `FuelBed` tests in `common_tests`.
+
+### Hearths
+
+`world/Hearths.h` places fuel beds in a session. It is a session module, and
+the client, the server and the networked host all register it. Each hearth is
+one record of the required component `engine.hearth`: its position, the open
+sky above it, its bed and a covered pile of up to eight logs. The record is
+saved, hashed, checkpointed and replicated. A world without a hearth keeps the
+bytes and hash it had before.
+
+The component version is the revision of the whole feature. Raise it when the
+record, a rule or a `FuelBedTuning` value changes. Another version then refuses
+a world that holds a hearth instead of continuing it differently.
+
+Hearths burn once per tick under the rain and the ground wind above them.
+Whether the rain is heavy depends on sustained rain alone: the regional front
+or a weather schedule. Storm cells last seconds, so they add to the rain but
+cannot make light rain heavy. Snow does not count. Ticks that were skipped pass
+under the weather each hearth last had, and only the newest tick uses the new
+sample. The host says how open the sky is, or lets `PlaceMeasured` find out once
+from the collision above. Nothing measures again if a roof is built later.
+
+| Command | Effect |
+| --- | --- |
+| `hearth.place x y z [sky_open] [logs]` | Adds a hearth. Without `sky_open` the collision above decides; six logs unless given |
+| `hearth.add id`, `hearth.take id` | Moves a log between the pile and the bed |
+| `hearth.light id`, `hearth.put_out id` | Lights the fire or puts it out |
+| `hearth.remove id` | Removes the hearth and its wood |
+
+Commands run at the next tick in order, so the second player to reach for the
+last log is refused. Session commands do not name the player, so the simulation
+does not check who stands beside the hearth. Run `hearths_test`.
+
+### Warmth, wetness and food
+
+`world/BodyNeeds.h` keeps three values for each avatar body. It is a session
+module like the hearths and registers after them, in the same three hosts. The
+required component `game.body_needs` holds them, so a world in which a body has
+moved cannot continue in a build without this module or with another version.
+
+- **Wetness** rises in rain, scaled by the open sky, and in water, up to the
+  depth of the water. It falls slowly in dry air and quickly beside a fire.
+- **Warmth** settles at a level that wetness lowers. A fire lifts that level and
+  speeds up the recovery.
+- **Food** falls from full to empty in about three hours. `Eat` puts it back.
+
+A fire works within three metres, fully up to one, and in proportion to its heat.
+Only the strongest fire counts, and the static world between it and the body
+blocks it. `PhysicsSystem::sky_open_milli` measures the open sky with five upward
+rays twice a second for each body. Rays ignore creatures and other people.
+
+The lowest of warmth, dryness and food decides the effect. Below a half, stamina
+returns more slowly. Below a quarter, the body also walks more slowly. Both have a
+floor, and nothing here ever hurts. All numbers are in `BodyNeedsTuning`.
+`GameSession::SetBodyCondition` applies the effect to bodies with the composed
+modules. A host that predicts its own body must set the same condition.
+
+| Command | Effect |
+| --- | --- |
+| `needs.eat body amount` | Feeds a body; `1` is a full meal |
+| `needs.set body warmth wetness food` | Sets the three values, each 0 to 1 |
+
+The local player is body 1. Run `body_needs_test`.
+
 ## Presentation
 
 `PartSound` is the typed projection of a `luminumbra.part_sound.v2` binding. Check

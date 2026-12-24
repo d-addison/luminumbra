@@ -1,6 +1,8 @@
 #include "core/EngineVersion.h"
 #include "luminumbra_common/animation/RigCompanion.h"
 #include "luminumbra_common/body/BodyCodec.h"
+#include "luminumbra_common/body/BodyContinuation.h"
+#include "luminumbra_common/body/BodyOwners.h"
 #include "luminumbra_common/game/BodyCustody.h"
 
 #include <gtest/gtest.h>
@@ -754,6 +756,108 @@ void CheckThrowReplay() {
     testing::Test::RecordProperty("Geometry", std::to_string(a.geometry));
     testing::Test::RecordProperty("Commands", std::to_string(a.commands));
     testing::Test::RecordProperty("Publications", std::to_string(a.publications));
+}
+
+std::vector<HeldContinuation> Custody(const Course& c) {
+    std::vector<HeldContinuation> held;
+    for (const auto& object : c.graph.objects) {
+        const auto kept = c.graph.retained.find(object.key.id);
+        held.push_back(
+            {object, kept == c.graph.retained.end() ? std::nullopt : std::optional(kept->second)});
+    }
+    return held;
+}
+
+// A player who leaves with an item puts it down where it was held, and nobody else loses one.
+TEST(HeldObjectCustody, RemovedHolderDropsItem) {
+    Course c;
+    c.Tick({Action(1, verbs::kGrab, kParcel)});
+    ASSERT_EQ(c.Hands().object, kParcel);
+    ASSERT_EQ(c.Item().parent, kPlayer);
+    c.Tick({}, true);
+    const auto place = c.Item().pose.position_mm;
+
+    auto custody = Custody(c);
+    auto roster = c.registry;
+    std::vector<GroundObject> dropped;
+    ASSERT_TRUE(RemoveBodyOwner(*c.profile, kPlayer, roster, custody, dropped));
+    EXPECT_EQ(roster.Find(kPlayer), nullptr);
+    ASSERT_NE(roster.Find(kNpc), nullptr);
+    EXPECT_EQ(roster.Find(kNpc)->ledger.state(), c.State(kNpc));
+    ASSERT_EQ(dropped.size(), 1u);
+    auto expected = kGround;
+    expected.x_mm = place[0];
+    expected.y_mm = place[1];
+    expected.z_mm = place[2];
+    expected.flags = 0; // It has to fall and settle again.
+    EXPECT_EQ(dropped.front(), expected);
+    ASSERT_EQ(custody.size(), 1u);
+    EXPECT_NE(custody.front().object.key, kParcel);
+
+    // The bystander's departure moves no item.
+    custody = Custody(c);
+    roster = c.registry;
+    dropped.clear();
+    ASSERT_TRUE(RemoveBodyOwner(*c.profile, kNpc, roster, custody, dropped));
+    EXPECT_TRUE(dropped.empty());
+    EXPECT_EQ(custody, Custody(c));
+    EXPECT_EQ(roster.Find(kPlayer)->ledger.state(), c.State());
+
+    // An unknown body changes nothing.
+    ASSERT_FALSE(RemoveBodyOwner(*c.profile, kNpc, roster, custody, dropped));
+    EXPECT_TRUE(dropped.empty());
+}
+
+// A carried body that leaves empties the hands of its holder.
+TEST(HeldObjectCustody, RemovedCargoFreesHands) {
+    Course c;
+    c.Tick({Action(1, verbs::kGrab, kParcel)});
+    auto hands = c.Hands();
+    hands.object = kNpc;
+    auto state = c.State();
+    ASSERT_TRUE(BodyHands::Write(*c.profile, hands, state));
+    auto roster = c.registry;
+    roster.Find(kPlayer)->ledger = IntentLedger(state, c.profile->verbs);
+    auto custody = Custody(c);
+    for (auto& held : custody)
+        if (held.object.key == kParcel) {
+            held.object.key = kNpc;
+            held.retained.reset();
+        }
+
+    std::vector<GroundObject> dropped;
+    ASSERT_TRUE(RemoveBodyOwner(*c.profile, kNpc, roster, custody, dropped));
+    EXPECT_TRUE(dropped.empty());
+    EXPECT_EQ(custody.size(), 1u);
+    HandState after;
+    ASSERT_TRUE(BodyHands::Read(*c.profile, roster.Find(kPlayer)->ledger.state(), after));
+    EXPECT_EQ(after, HandState{});
+}
+
+// A reconnect resets the input of the body. What it carries stays in its hands.
+TEST(HeldObjectCustody, ResetHolderKeepsItem) {
+    Course c;
+    c.Tick({Action(1, verbs::kGrab, kParcel)});
+    c.Queue({Address(2, HandVerb::Drop, 1)}); // Sealed before the reset, so it must not run.
+    auto& entry = *c.registry.Find(kPlayer);
+    const auto before = entry.ledger.state();
+    ASSERT_FALSE(entry.ledger.pending_commands().empty());
+    ASSERT_FALSE(ResetBodyInput(entry, c.profile->verbs, before.session_epoch));
+    ASSERT_TRUE(ResetBodyInput(entry, c.profile->verbs, before.session_epoch + 1));
+
+    auto expected = before;
+    expected.session_epoch = before.session_epoch + 1;
+    expected.control_epoch = 1;
+    expected.ledger = {};
+    EXPECT_EQ(entry.ledger.state(), expected);
+    EXPECT_TRUE(entry.ledger.pending_commands().empty());
+    EXPECT_EQ(c.Hands().object, kParcel);
+    EXPECT_EQ(c.Item().parent, kPlayer);
+
+    // Without a new command the item stays where it is.
+    ASSERT_EQ(c.Run().status, StepStatus::Published);
+    EXPECT_EQ(c.Hands().object, kParcel);
+    EXPECT_TRUE(c.graph.ground.empty());
 }
 
 TEST(HeldObjectCustody, Transfer) {

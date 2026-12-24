@@ -8,6 +8,9 @@
 #include <string>
 #include <string_view>
 #include <vector>
+namespace Luminumbra::Rendering::Rhi {
+class PassResources;
+}
 namespace Luminumbra::Rendering {
 class RenderResourceRegistry;
 class DiagnosticDrawTable;
@@ -52,6 +55,16 @@ public:
     bool attach_forward(std::uint32_t framebuffer,
                         std::uint32_t color_texture,
                         const DiagnosticExtent& extent);
+    // The same for a target of a backend other than OpenGL.
+    bool attach_forward(Rhi::TargetHandle target, const DiagnosticExtent& extent);
+    // On such a backend: the target whose draws take the identity output, the image that
+    // the output goes to, and whether the program writes identities of this capture.
+    Rhi::TargetHandle attached_target() const;
+    Rhi::TextureHandle plane() const;
+    bool writes_ids(Rhi::ProgramHandle program) const;
+    // Such a backend has no current program to ask for, so its draws name the one that
+    // write_current() and clear_current_identity() mean.
+    void use(Rhi::ProgramHandle program) noexcept;
     // Upper bound on diagnostic programs one capture compiles. A fully populated frame needs
     // one program per producer: four deferred geometry programs (chunk, instanced static,
     // skinned, impostor refusal), authored statics, plant procgen, ground decals, the weather
@@ -82,7 +95,14 @@ private:
                        bool authored,
                        const DiagnosticExtent& extent,
                        bool forward);
+    bool attach_device(Rhi::PassResources& device,
+                       Rhi::TargetHandle target,
+                       Rhi::TextureHandle position,
+                       const DiagnosticExtent& extent,
+                       bool forward);
+    bool attached(bool ok);
     void detach_target();
+    void detach_device();
     void sample_forward_presence() noexcept;
     void forward_presence_unavailable() noexcept;
     std::unique_ptr<State> state_;
@@ -95,6 +115,7 @@ public:
     GBufferDiagnosticAttachment(std::uint32_t framebuffer,
                                 std::uint32_t color_texture,
                                 const DiagnosticExtent& extent);
+    GBufferDiagnosticAttachment(Rhi::TargetHandle target, const DiagnosticExtent& extent);
     ~GBufferDiagnosticAttachment();
     GBufferDiagnosticAttachment(const GBufferDiagnosticAttachment&) = delete;
     GBufferDiagnosticAttachment& operator=(const GBufferDiagnosticAttachment&) = delete;

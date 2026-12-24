@@ -97,18 +97,6 @@ protected:
         }
     }
 
-    // Miniaudio returns decoder memory on its own job thread, so wait until the count rests.
-    Luminumbra::Client::AudioGraphResources SettledResources() {
-        auto last = harness.Resources();
-        for (int quiet = 0, tries = 0; quiet < 10 && tries < 400; ++tries) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-            const auto now = harness.Resources();
-            quiet = now.allocations == last.allocations ? quiet + 1 : 0;
-            last = now;
-        }
-        return last;
-    }
-
     void CheckStopped() {
         const auto resources = harness.Resources();
         EXPECT_EQ(resources.voices, 0u);
@@ -153,12 +141,26 @@ TEST_F(HeadlessAudioTest, WeatherLoopCyclesLeaveNoVoiceBehind) {
         ASSERT_NO_FATAL_FAILURE(settle());
         EXPECT_EQ(manager.AmbientBedCount(), 0u);
     };
+    // miniaudio frees a finished sound on its own thread, so a count taken right after a
+    // stop can still hold it. Wait until the count has been still for a while.
+    const auto settled = [&] {
+        auto last = harness.Resources();
+        int still = 0;
+        for (int i = 0; i < 1000 && still < 20; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            const auto now = harness.Resources();
+            still = now.allocations == last.allocations ? still + 1 : 0;
+            last = now;
+        }
+        return last;
+    };
     ASSERT_NO_FATAL_FAILURE(storm());
-    const auto after_first = SettledResources();
-    for (int cycle = 0; cycle < 3; ++cycle) {
+    const auto after_first = settled();
+    // Enough storms that one lost allocation in each stands far above a late free.
+    for (int cycle = 0; cycle < 8; ++cycle) {
         ASSERT_NO_FATAL_FAILURE(storm());
     }
-    const auto after_more = SettledResources();
+    const auto after_more = settled();
     EXPECT_EQ(after_more.voices, after_first.voices);
     EXPECT_EQ(after_more.nodes, after_first.nodes);
     EXPECT_EQ(after_more.files, after_first.files);

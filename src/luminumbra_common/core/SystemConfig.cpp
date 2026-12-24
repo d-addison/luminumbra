@@ -14,6 +14,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -283,6 +284,71 @@ nlohmann::json ParseSettingsJson(const std::string& json_text) {
     }
 }
 
+// Each record and field is independent: damaged ones keep their defaults.
+void ParseHudSection(const nlohmann::json& data, HudSettings& hud) {
+    const auto number = [](const nlohmann::json& record, const char* field, float low, float high) {
+        const auto it = record.find(field);
+        if (it == record.end() || !it->is_number())
+            return std::optional<float>{};
+        const double value = it->get<double>();
+        if (!std::isfinite(value))
+            return std::optional<float>{};
+        return std::optional<float>{static_cast<float>(std::clamp<double>(value, low, high))};
+    };
+    if (const auto scale = number(data, "scale", HudSettings::kMinScale, HudSettings::kMaxScale))
+        hud.scale = *scale;
+    const auto elements = data.find("elements");
+    if (elements == data.end() || !elements->is_object())
+        return;
+    for (const auto& [id, record] : elements->items()) {
+        if (id.empty() || id.size() > HudSettings::kIdLimit || !record.is_object() ||
+            (!hud.elements.contains(id) && hud.elements.size() >= HudSettings::kRecordLimit))
+            continue;
+        HudPlacement placement;
+        if (const auto anchor = record.find("anchor");
+            anchor != record.end() && anchor->is_object()) {
+            const auto side = [&](const char* field) {
+                const auto it = anchor->find(field);
+                const bool valid = it != anchor->end() && it->is_number_integer() &&
+                                   (*it == -1 || *it == 0 || *it == 1);
+                return valid ? std::optional<int>{it->get<int>()} : std::nullopt;
+            };
+            constexpr float limit = HudSettings::kOffsetLimit;
+            const auto horizontal = side("horizontal"), vertical = side("vertical");
+            const auto x = number(*anchor, "x", -limit, limit);
+            const auto y = number(*anchor, "y", -limit, limit);
+            if (horizontal && vertical && x && y)
+                placement.anchor = HudAnchor{*horizontal, *vertical, *x, *y};
+        }
+        placement.scale =
+            number(record, "scale", HudSettings::kMinScale, HudSettings::kMaxScale).value_or(1.0f);
+        placement.opacity =
+            number(record, "opacity", HudSettings::kMinOpacity, 1.0f).value_or(1.0f);
+        if (const auto visible = record.find("visible");
+            visible != record.end() && visible->is_boolean())
+            placement.visible = visible->get<bool>();
+        hud.elements[id] = placement;
+    }
+}
+
+nlohmann::json HudSection(const HudSettings& hud) {
+    nlohmann::json section = {{"scale", hud.scale}, {"elements", nlohmann::json::object()}};
+    for (const auto& [id, placement] : hud.elements) {
+        if (placement == HudPlacement{})
+            continue;
+        auto& record = section["elements"][id];
+        record = {{"scale", placement.scale},
+                  {"opacity", placement.opacity},
+                  {"visible", placement.visible}};
+        if (const auto& anchor = placement.anchor)
+            record["anchor"] = {{"horizontal", anchor->horizontal},
+                                {"vertical", anchor->vertical},
+                                {"x", anchor->x},
+                                {"y", anchor->y}};
+    }
+    return section;
+}
+
 // Overlay the `user.*` section of `data` onto `user`, setting only named fields (merge
 // semantics: an absent field keeps its current/default value). render-client-only; never hashed.
 void ParseUserSection(const nlohmann::json& data, UserSettings& user) {
@@ -290,6 +356,8 @@ void ParseUserSection(const nlohmann::json& data, UserSettings& user) {
         return;
     const nlohmann::json& u = data["user"];
 
+    if (u.contains("hud") && u["hud"].is_object())
+        ParseHudSection(u["hud"], user.hud);
     if (u.contains("developer") && u["developer"].is_object()) {
         const auto& d = u["developer"];
         // Each record is independent: malformed siblings never discard valid preferences.
@@ -774,8 +842,9 @@ bool SystemConfig::ApplyGamePackage(const std::filesystem::path& path, std::stri
                 continue;
             const auto label = section_name + "." + name;
             const auto* key =
-                std::find_if(std::begin(kKeys), std::end(kKeys), [&](const KeyMeta& meta) {
-                    return meta.json_section == section_name && meta.json_name == name;
+                std::find_if(std::begin(kKeys), std::end(kKeys), [&label](const KeyMeta& meta) {
+                    return label ==
+                           std::string(meta.json_section) + "." + std::string(meta.json_name);
                 });
             if (key == std::end(kKeys))
                 return refuse("unknown system '" + label + "'");
@@ -1177,6 +1246,7 @@ bool SystemConfig::SaveUserOverlay(const std::filesystem::path& path) const {
         }
     }
     user["developer"] = developer;
+    user["hud"] = HudSection(m_user.hud);
 
     nlohmann::json overrides = nlohmann::json::object();
     for (const auto& [key, value] : m_user.graphics.overrides) {

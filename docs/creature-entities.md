@@ -301,6 +301,61 @@ empty creature projections add nothing. Creature ownership retains ledger
 records. The `ecology:v3:` checksum covers the complete canonical creature file,
 including the final newline. The legacy runtime roster retains its v2 hash.
 
+## Body continuation {#creature-body}
+
+A creature can carry the common body state: position in millimetres, velocity,
+gait, resources, queued actions and support. This path is switched off. No
+session adds the component, and saves without it keep the v1 schema and bytes.
+
+A document with at least one `Body` member uses
+`luminumbra.creature_entities.v2`. Load and build refuse such a document unless
+the caller passes `CreatureSnapshotOptions{.bodies = true}`. They never drop a
+body. `Body.data` has one key, `blocks`: lowercase hexadecimal text of one
+versioned record that ends in a digest, cut into blocks of 1024 characters.
+
+| Limit | Value |
+| --- | --- |
+| Record | 8,192 bytes, of which the body state is at most 4,096 |
+| Pending impulses | 16 |
+| Linked group | 64 bodies |
+| All `Body` text in one document | 64 MiB |
+
+Every check runs before the destination registry changes:
+
+- `Controller` is true exactly when `Body` is present. A true controller also
+  needs `LocomotionState`. Velocity or a missing member never implies either.
+- The body key is the persistent ID. Position, velocity, support and tier agree
+  with `Transform`, `LocomotionState` and `Coarse`.
+- A parent, impulse source or action target must be a body in the same document,
+  with the same generation. Avatar parents are refused until players have keys.
+- Each record has one spelling, so equal bodies hash alike.
+
+## Body tier transfer {#creature-body-tiers}
+
+`ai/CreatureTierTransfer.h` holds the rules that move a body between full,
+coarse and suspended simulation. No session calls them yet.
+
+| Tier | Owner | Time |
+| --- | --- | --- |
+| Full | The shared body pool, 64 owners | One step each tick |
+| Coarse | Certified route segments, X before Z | Whole visits, each tick once |
+| Suspended | Nobody | None |
+
+The plan sorts its input, so input order has no effect. A creature enters full
+simulation at 48 m. It leaves after 30 eligible ticks beyond 64 m. Bodies that
+cannot leave yet reserve owners first. Then come interactions and linked groups,
+then 8 m distance bins, then the persistent ID. Linked bodies always move
+together, and a group that does not fit is deferred and suspended.
+
+Promotion checks every body of the group against its scene in scratch. An
+overlap or a missing support changes nothing, and the creature needs another
+route. The body then takes its first step on the next tick. A suspended gap is
+skipped: action, queue and impulse ticks move with the clock.
+
+Coarse travel stops at the last millimetre before a frozen, uncertified or
+forbidden segment, or an interaction. It continues once a frozen segment opens.
+The other edges need full simulation. Time spent waiting never becomes distance.
+
 ## Coarse simulation and admission {#creature-coarse}
 
 Under revision 18 the session selects the tier before

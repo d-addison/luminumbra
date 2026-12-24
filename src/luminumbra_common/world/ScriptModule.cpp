@@ -373,14 +373,14 @@ void ScriptModule::RunTask(void* state, const SessionTaskContext& context) {
         return;
     }
     const std::array arguments{static_cast<std::int64_t>(context.tick)};
-    const auto result = script.module->Run(script, task->function, arguments, context.session);
+    const auto result = script.owner->Run(script, task->function, arguments, context.session);
     if (result.status == scripting::BoundedScriptStatus::Succeeded) {
         script.failures = 0;
         return;
     }
     ++script.failures;
     LUMINUMBRA_CORE_WARN("Package '{}', script '{}' failed at tick {} ({} of {} in a row): {}",
-                         script.module->m_id,
+                         script.owner->m_id,
                          script.content.id,
                          context.tick,
                          script.failures,
@@ -388,7 +388,7 @@ void ScriptModule::RunTask(void* state, const SessionTaskContext& context) {
                          result.message);
     if (script.failures == kFailureLimit) {
         LUMINUMBRA_CORE_ERROR(
-            "Package '{}', script '{}' is now disabled", script.module->m_id, script.content.id);
+            "Package '{}', script '{}' is now disabled", script.owner->m_id, script.content.id);
     }
 }
 
@@ -402,7 +402,7 @@ Commands::Availability ScriptModule::CommandAvailable(void* state) {
 
 Commands::Result ScriptModule::RunCommand(void* state, const Commands::Invocation& invocation) {
     const auto& command = *static_cast<const Command*>(state);
-    const ScriptModule& module = *command.script->module;
+    const ScriptModule& module = *command.script->owner;
     if (module.m_session == nullptr) {
         return {Commands::Status::Unavailable, "the package is not running", invocation.tick};
     }

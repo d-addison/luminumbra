@@ -322,8 +322,8 @@ SweepFault BipedModules::Decide(const DecideInput& in, BodyState& proposed, Deci
                          static_cast<int>(velocity.z)};
     out.mass_g = mods.mass_g;
     proposed.gait = static_cast<std::uint8_t>(!moving ? 0 : mods.limp ? 5 : gait + 1);
-    out.stamina_cost =
-        AdvanceResources(mods.stamina_enabled, sprint, !moving, memory.clocks, proposed);
+    out.stamina_cost = AdvanceResources(
+        mods.stamina_enabled, sprint, !moving, mods.recovery_gain, memory.clocks, proposed);
     return WriteBiped(profile, memory, proposed) ? SweepFault::None : SweepFault::BadShape;
 }
 

@@ -5,6 +5,7 @@
 // position, a save or a world hash.
 
 #include "../../../include/luminumbra/core/Types.h"
+#include "app/VisitedAnimals.h"
 #include "app/WildlifeContacts.h"
 #include "app/WildlifeLibrary.h"
 #include "rendering/rhi/PlantDraw.h"
@@ -146,5 +147,18 @@ void UpdateAntMarkers(Rendering::PlantProcgenPass* pass,
                       std::unordered_map<std::uint32_t, float>& cell_heights,
                       double time,
                       const Vec3& eye);
+
+// Draws the animals of a visited world. They belong to the host's simulation, so `world` is
+// only read: what the drawing needs is copied to animals in the client's own `scene`, which
+// must stay the same one for as long as `shown` is used. Call it once per frame after the
+// ticks. Without `species` nothing is drawn.
+void UpdateVisitedWildlife(VisitedAnimals& shown,
+                           entt::registry& scene,
+                           const entt::registry& world,
+                           const luminumbra::ai::CreatureSpeciesRegistry* species,
+                           const WildlifeLibrary& library,
+                           float seconds,
+                           const Vec3& viewer,
+                           std::vector<WildlifeContact>* contacts = nullptr);
 
 } // namespace Luminumbra::Client

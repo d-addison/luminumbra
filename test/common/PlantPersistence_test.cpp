@@ -38,8 +38,9 @@ TEST(PlantPersistence, LiveNonPlantOwnersStayOutOfTheSavedRosterInBothRegionMode
         auto& ledger = *registry.ctx().get<F::PlantIdentitySource>().ledger;
         const auto transient = registry.create();
         const auto identity = Luminumbra::simulation::AllocateSimulationIdentity(ledger);
-        ASSERT_TRUE(identity.has_value());
-        registry.emplace<C::SimulationIdentityComponent>(transient, identity.value());
+        if (!identity)
+            FAIL() << "no identity left to allocate";
+        registry.emplace<C::SimulationIdentityComponent>(transient, *identity);
         registry.destroy(T::ClockTestPlant(registry, {1, 0, 1}));
         const auto edible = T::ClockTestPlant(registry, {2, 0, 2});
         registry.emplace<C::GrazeableComponent>(edible, 0.375f, UINT32_MAX);

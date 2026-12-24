@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace Luminumbra::Rendering {
@@ -11,6 +12,7 @@ struct AsyncReadbackRingTestPeer;
 }
 
 namespace Luminumbra::Rendering::Rhi {
+class ReadbackSlots;
 
 // Render-thread staging storage. A busy ring skips a submission. Consumers
 // keep their last completed result, never feeding it into simulation.
@@ -83,6 +85,7 @@ private:
     struct Slot;
     BufferHandle slot_buffer(std::size_t index) const;
 
+    bool reclaim(std::size_t index);
     bool allocate(std::size_t slot_bytes, int num_slots);
     void free_slots();
     // Polls fences (non-blocking) and returns the newest completed slot index
@@ -90,6 +93,7 @@ private:
     int scan_newest();
 
     std::vector<Slot> m_slots;
+    std::unique_ptr<ReadbackSlots> m_device; // Null on OpenGL.
     std::size_t m_slot_bytes = 0;
     int m_num_slots = 0;
     int m_cursor = 0;             // next slot begin() targets

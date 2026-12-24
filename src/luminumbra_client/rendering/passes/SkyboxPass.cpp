@@ -8,6 +8,7 @@
 #include "PostPass.h"
 #include "core/Profiler.h"
 #include "rendering/rhi/DrawResources.h"
+#include "rendering/rhi/PassResources.h"
 
 #include "../PassShaderLayouts.h" // enumerable ExpectedLayout registry
 #include "../SkyTwilightModel.h"
@@ -215,6 +216,15 @@ void SkyboxPass::execute_external(const RenderContext& ctx,
     return execute(ctx, camera, draw_weather_overlay, CallerState::QueryExternal());
 }
 
+namespace {
+// Off OpenGL the atmosphere owns its tables, so the registry of the scene does not know them.
+bool sky_table_lives(const RenderResourceRegistry& registry, Rhi::TextureHandle table) {
+    if (const auto* device = Rhi::PassResources::current())
+        return device->size(table, 0).first != 0;
+    return registry.valid(table);
+}
+} // namespace
+
 bool SkyboxPass::execute_dome(const RenderContext& ctx,
                               const Camera& camera,
                               const CallerState& caller,
@@ -222,8 +232,8 @@ bool SkyboxPass::execute_dome(const RenderContext& ctx,
     LUMIN_PROFILE_ZONE_N("GL SkyboxPass.execute_dome");
     if (!m_registry || ctx.registry != m_registry || !m_registry->valid(target) ||
         (caller.target && !m_registry->valid(caller.target)) ||
-        (ctx.sky_lut_ready &&
-         (!m_registry->valid(ctx.sky_view) || !m_registry->valid(ctx.transmittance)))) {
+        (ctx.sky_lut_ready && (!sky_table_lives(*m_registry, ctx.sky_view) ||
+                               !sky_table_lives(*m_registry, ctx.transmittance)))) {
         invalidate_dome();
         return false;
     }
@@ -271,8 +281,11 @@ bool SkyboxPass::execute_dome(const RenderContext& ctx,
         return true;
     }
     invalidate_dome();
+    // A refused draw leaves nothing to keep.
+    const auto drawn = *ctx.skybox_draw_counter;
     execute(ctx, camera, false, caller);
-    m_dome = key;
+    if (*ctx.skybox_draw_counter != drawn)
+        m_dome = key;
     return false;
 }
 
