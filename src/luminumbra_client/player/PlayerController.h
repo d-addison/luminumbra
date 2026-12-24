@@ -69,8 +69,6 @@ public:
     void ProcessKeyInput(int key, int action);
     // Developer console only; no keyboard key or pad button toggles noclip by default.
     void ToggleNoclip();
-    // Already resolved by the photo UI. Do not reinterpret the key as movement.
-    void ProcessPhotoInput(InputAction control, int event);
     // Applies one polled gamepad frame (already gated by input ownership): newly pressed
     // actions take the same handlers as key presses, held actions and the left stick feed
     // the next Update, and the right stick turns the camera. Call once per frame, before Update.
@@ -100,64 +98,6 @@ public:
     void ApplyKeyBindings(const luminumbra::core::SystemConfig& cfg);
     [[nodiscard]] int key(InputAction action) const {
         return m_keys[static_cast<std::size_t>(action)];
-    }
-
-    // --- photography photo-mode capture loop (feature) ---
-    // Strictly read-only w.r.t. sim: these flags drive a client-only PhotoModeState
-    // and capture/persist, never a tick or a registry mutation.
-    [[nodiscard]] bool photo_mode_active() const {
-        return m_photoModeActive;
-    }
-    // Edge-triggered shutter request: returns true ONCE per shutter key press, then
-    // self-clears, so the caller captures exactly one frame per press.
-    [[nodiscard]] bool consume_shutter_request() {
-        const bool fired = m_shutterRequested;
-        m_shutterRequested = false;
-        return fired;
-    }
-    // Net lens nudges accumulated since the last consume (aperture stops + focus
-    // metres), applied by the caller to its PhotoModeState lens. Self-clears.
-    [[nodiscard]] float consume_aperture_nudge() {
-        const float n = m_apertureNudge;
-        m_apertureNudge = 0.0f;
-        return n;
-    }
-    [[nodiscard]] float consume_focus_nudge() {
-        const float n = m_focusNudge;
-        m_focusNudge = 0.0f;
-        return n;
-    }
-    // Manual-exposure nudges: net SHUTTER-SPEED stops (+ = faster/less light)
-    // and net ISO stops (+ = higher ISO) accumulated since the last consume. The caller
-    // applies them multiplicatively to its lens shutter_s / iso. Self-clears.
-    [[nodiscard]] float consume_shutter_speed_nudge() {
-        const float n = m_shutterSpeedNudge;
-        m_shutterSpeedNudge = 0.0f;
-        return n;
-    }
-    [[nodiscard]] float consume_iso_nudge() {
-        const float n = m_isoNudge;
-        m_isoNudge = 0.0f;
-        return n;
-    }
-    // photo-mode time-of-day scrub (net normalized-day delta, + = toward dusk)
-    // and an edge-triggered weather-preset cycle count. Self-clear.
-    [[nodiscard]] float consume_tod_nudge() {
-        const float n = m_todNudge;
-        m_todNudge = 0.0f;
-        return n;
-    }
-    [[nodiscard]] int consume_weather_cycle() {
-        const int n = m_weatherCycle;
-        m_weatherCycle = 0;
-        return n;
-    }
-    // Edge-triggered codex open/close request: true ONCE per ToggleCodex press, then
-    // self-clears. Client-only (a UI overlay), never touches the sim.
-    [[nodiscard]] bool consume_codex_toggle() {
-        const bool fired = m_codexToggleRequested;
-        m_codexToggleRequested = false;
-        return fired;
     }
 
 private:
@@ -205,19 +145,6 @@ private:
     bool m_wantsToCrouch = false;
     bool m_hasInitializedPhysicsPlayer = false;
     std::uint64_t m_replayFrameCounter = 0;
-
-    // photography photo-mode (spike): client-only, NOT sim state. The toggle flips
-    // m_photoModeActive; the shutter sets an edge-triggered one-shot flag; the lens
-    // keys accumulate nudges the main loop applies to its PhotoModeState lens.
-    bool m_photoModeActive = false;
-    bool m_shutterRequested = false;
-    float m_apertureNudge = 0.0f;        // f-number stops (+ = stop down, - = open up)
-    float m_focusNudge = 0.0f;           // metres (+ = farther, - = nearer)
-    float m_shutterSpeedNudge = 0.0f;    // shutter-speed stops (+ = faster / less light)
-    float m_isoNudge = 0.0f;             // ISO stops (+ = higher ISO / more sensitivity)
-    float m_todNudge = 0.0f;             // photo-mode time-of-day scrub delta
-    int m_weatherCycle = 0;              // photo-mode weather-preset cycle count
-    bool m_codexToggleRequested = false; // edge-triggered codex screen open/close
 };
 
 } // namespace Luminumbra::Client

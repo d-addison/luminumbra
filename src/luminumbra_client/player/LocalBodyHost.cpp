@@ -57,7 +57,6 @@ void LocalBodyHost::ApplyInputEvent(InputAction action, int event) {
         return;
     }
     m_commands.ApplyInputEvent(action, event, GameplayAllowed());
-    m_capture.SetPhotoMode(m_commands.PhotoActive());
 }
 
 void LocalBodyHost::ProcessKeyInput(int code, int event) {
@@ -89,7 +88,7 @@ void LocalBodyHost::ApplyGamepadFrame(const Input::GamepadFrame& frame, double s
         m_capture.OnGamepadFrame(frame, seconds);
         return;
     }
-    if (!m_capture.Open() || frame.dismiss_screen)
+    if (!m_capture.Open())
         return;
     const bool detached = m_detached;
     m_blockedPad &= frame.held;
@@ -136,11 +135,10 @@ void LocalBodyHost::OnFocus(bool focused) {
 }
 
 void LocalBodyHost::OnGate(const Input::GamepadGate& gate) {
-    // A closed gate can still receive UI-owned photo commands. Clear them on
+    // A closed gate can still receive UI-owned commands. Clear them on
     // the transition, not on each callback during the same ownership interval.
     if (gate.revision != m_gate.revision || (m_gate.gameplay_allowed && !gate.gameplay_allowed))
         ReleaseControls();
-    m_capture.SetPhotoMode(m_commands.PhotoActive());
     m_capture.OnGate(gate);
     m_gate = gate;
 }

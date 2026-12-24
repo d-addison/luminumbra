@@ -350,7 +350,7 @@ CreatureSliceScene SpawnCreatureSliceScene(Luminumbra::world::GameSession* game_
         mesh_component.meshPath = mesh_relative;
         mesh_component.materialId = creature_data.value("material_id", 2u);
         //  tint the creature from its species base_color (by archetype name), so
-        // the rendered creature matches its codex identity. White (no-op) if unregistered.
+        // the rendered creature matches its species. White (no-op) if unregistered.
         {
             luminumbra::ai::CreatureSpeciesRegistry _sp_reg;
             std::vector<std::string> _sp_errs;

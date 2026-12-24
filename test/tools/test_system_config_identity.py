@@ -309,7 +309,7 @@ class SystemConfigIdentityTest(unittest.TestCase):
     def test_activation_revision_is_shared_by_identity_and_replay_capture(self):
         header = (ROOT / "src/luminumbra_common/core/SystemConfig.h").read_text(encoding="utf-8")
         source = (ROOT / "src/luminumbra_common/core/SystemConfig.cpp").read_text(encoding="utf-8")
-        replay = (ROOT / "src/luminumbra_common/replay/ReplayStream.cpp").read_text(encoding="utf-8")
+        replay = (ROOT / "src/luminumbra_common/replay/SessionReplay.cpp").read_text(encoding="utf-8")
         self.assertRegex(header, r"kRegionalActivationAuthorityRulesRevision\s*=\s*9;")
         self.assertIn("kPreActivationAuthorityRulesRevision = 8;", header)
         selector = source.split("SimulationIdentityValues::EffectiveAuthorityRulesRevision() const {", 1)[1].split("}", 1)[0]

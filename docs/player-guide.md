@@ -33,14 +33,14 @@ Default keyboard bindings. The settings screen lists and rebinds them.
 | R / T | Dig / fill terrain |
 | F G H J | Plant / water / fertilize / harvest |
 | V | Cycle the species to plant |
-| C | Codex |
+| P | Free camera on or off |
+| Enter | Save a screenshot while the free camera is on |
 | Esc | Back or pause |
 | F11 or Alt+Enter | Window / fullscreen |
 
 Gamepads are supported and their buttons can be rebound.
 
-Photo mode (P) and its camera controls are being removed; only a free camera
-stays. Do not rely on the lens or photography features.
+The free camera detaches the view and hides the HUD. The world keeps running.
 
 Settings include text scale, contrast and motion controls.
 

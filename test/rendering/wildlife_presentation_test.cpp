@@ -2,7 +2,7 @@
 // dead and the ant trail, plus the promise that none of it writes simulation state.
 
 #include "../support/UniqueTempPath.h"
-#include "app/WildlifePresentation.h"
+#include "game/WildlifePresentation.h"
 #include "luminumbra_common/ai/CreatureReproductionSystem.h"
 #include "luminumbra_common/ai/CreatureSpeciesRegistry.h"
 #include "luminumbra_common/animation/SkinLod.h"

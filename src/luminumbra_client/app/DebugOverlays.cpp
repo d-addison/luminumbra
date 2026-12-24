@@ -14,18 +14,15 @@
 #include "luminumbra_common/components/PlantComponents.h"
 #include "luminumbra_common/core/FramePacing.h"
 #include "luminumbra_common/core/SystemConfig.h"
-#include "luminumbra_common/game/CodexView.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/GameSession.h"
-#include "player/PlayerController.h"
+#include "player/InputActions.h"
 #include "rendering/Camera.h"
-#include "rendering/ExposureModel.h"
 #include "rendering/FarWorldBudgetDisplay.h"
 #include "rendering/PixelIo.h"
 #include "rendering/RenderPipeline.h"
 #include "rendering/Shader.h"
 #include "rendering/rhi/ProgramInspection.h"
-#include "ui/PhotographicArt.h"
 #include "ui/Rml_UIManager.h"
 
 #include <charconv>
@@ -81,231 +78,24 @@ bool HudSignatureMatches(std::string_view signature, const Parts&... parts) {
     return ConsumeHudSignatureParts(signature, parts...) && signature.empty();
 }
 
-//  map the sun's elevation (radians, >0 above horizon) to a photographic
-// scene luminance [0,1] for photo scoring. Night (sun below horizon) is dark (~0.06);
-// low/golden-hour sun lands near the ideal (~0.5-0.7); midday is bright but not blown
-// (~0.85). CLIENT render-derived feedback ONLY — never sim / world_hash — so libm
-// (std::sin/std::pow) is fine here (unlike the pure photo headers, which stay libm-free).
-inline float SceneLuminanceFromSunElevation(float sun_elev_rad) {
-    const float e = std::sin(sun_elev_rad); // [-1,1], fraction of the way above horizon
-    if (e <= 0.0f) {
-        // Twilight → night: a small floor that dims toward midnight (e == -1).
-        return luminumbra::game::Clamp01(0.06f + 0.10f * (1.0f + e));
-    }
-    return luminumbra::game::Clamp01(0.15f + 0.70f * std::pow(e, 0.3f));
-}
-
-// feature: gather the in-frustum creature subjects for a photo-mode
-// CAPTURE. STRICTLY a read-only observer — it takes a CONST registry + CONST camera,
-// projects each creature's world position into NDC via the camera's view*proj, and
-// derives a deterministic species/luminance proxy (: no luminance component to
-// read, so a constant scene-luminance + the predator-role species proxy; no new sim
-// component). It mutates NOTHING, so it cannot perturb world_hash (the sim-isolation
-// gate test pins this on the pure path).
-std::vector<luminumbra::game::PhotoSubjectView>
-GatherPhotoSubjects(const entt::registry& reg,
-                    const Luminumbra::Rendering::Camera& camera,
-                    int width,
-                    int height,
-                    float scene_luminance = 0.6f) {
-    std::vector<luminumbra::game::PhotoSubjectView> views;
-    if (width <= 0 || height <= 0)
-        return views;
-
-    const glm::mat4 proj = glm::perspective(glm::radians(camera.Zoom),
-                                            static_cast<float>(width) / static_cast<float>(height),
-                                            camera.GetNearPlane(),
-                                            camera.GetFarPlane());
-    const glm::mat4 view_proj = proj * camera.GetViewMatrix();
-
-    auto cr_view = reg.view<const Luminumbra::Components::CreatureComponent,
-                            const Luminumbra::Components::TransformComponent>();
-    for (const entt::entity e : cr_view) {
-        const auto& tf = cr_view.get<const Luminumbra::Components::TransformComponent>(e);
-        const auto& cr = cr_view.get<const Luminumbra::Components::CreatureComponent>(e);
-
-        const glm::vec3 world(tf.position.x, tf.position.y, tf.position.z);
-        const glm::vec4 clip = view_proj * glm::vec4(world, 1.0f);
-
-        luminumbra::game::PhotoSubjectView pv;
-        pv.in_frustum = (clip.w > 0.0f);
-        if (pv.in_frustum) {
-            const glm::vec3 ndc = glm::vec3(clip) / clip.w;
-            pv.in_frustum = (ndc.x >= -1.0f && ndc.x <= 1.0f && ndc.y >= -1.0f && ndc.y <= 1.0f);
-            pv.ndc_x = ndc.x;
-            pv.ndc_y = ndc.y;
-        }
-        const glm::vec3 cam_to = world - camera.Position;
-        const float dist = glm::length(cam_to);
-        pv.distance_m = dist > 0.01f ? dist : 0.01f;
-        pv.size_m = 1.0f; // ~creature footprint
-        // Apparent footprint falls off with distance (a far subject fills less frame).
-        pv.size = luminumbra::game::Clamp01(pv.size_m / (pv.distance_m * 0.5f + 1.0f));
-        //  scene luminance is now driven by the sun (time-of-day), passed in
-        // from the render pipeline's sun elevation, so golden hour rewards and night
-        // punishes. No per-creature luminance component exists, so all subjects share the
-        // scene's light this frame (a far better proxy than the old hardcoded 0.6).
-        pv.light = scene_luminance;
-        // Real per-creature species identity (set at spawn from the archetype) keys the
-        // codex; fall back to the predator/prey role proxy only for unspecified (0)
-        // creatures so the codex can fill with actual species rather than two buckets.
-        pv.species_id =
-            cr.species_id != 0 ? static_cast<int>(cr.species_id) : (cr.is_predator ? 1 : 2);
-        //  carry the subject's current behaviour so the principal subject's
-        // action reaches the capture's ObservationMetadata (behaviour objectives).
-        pv.subject_action = cr.last_action;
-        views.push_back(pv);
-    }
-    return views;
-}
-
-// Codex toggle/populate, the HUD<->viewfinder swap, the objective tracker,
-// and the farming HUD (verbatim; the outer interactive-play guard lives in
-// UpdatePhotoModeAndHud).
-void UpdateCodexObjectivesFarmHud(ClientAppContext& app,
-                                  const PlayerHudCommands& commands,
-                                  Luminumbra::Rendering::Camera* camera,
-                                  Luminumbra::Client::Rml_UIManager* uiManager,
-                                  Luminumbra::Client::IAudioManager* audioManager,
-                                  Luminumbra::world::GameSession* gameSession) {
+// The farming HUD. Signature-gated and render-only (reads sim state). The free camera hides
+// the whole HUD, so nothing is updated behind it.
+void UpdateFarmHud(ClientAppContext& app,
+                   Luminumbra::Rendering::Camera* camera,
+                   Luminumbra::Client::Rml_UIManager* uiManager,
+                   Luminumbra::world::GameSession* gameSession) {
     if (uiManager) {
-        InvalidateHudSignaturesOnDocumentChange(app.hud.hudDocumentGeneration,
-                                                uiManager->document_generation(),
-                                                app.hud.objHudSig,
-                                                app.hud.farmHudSig,
-                                                app.hud.codexSig);
+        InvalidateHudSignaturesOnDocumentChange(
+            app.hud.hudDocumentGeneration, uiManager->document_generation(), app.hud.farmHudSig);
     }
 
-    // Codex browse overlay (client-only). Its toggle takes precedence
-    // over the HUD/viewfinder swap below and cannot open while the
-    // viewfinder is active. Closing it resyncs the hud-swap state.
-    if (commands.codex && !app.hud.photoMode.active) {
-        app.hud.codexOpen = !app.hud.codexOpen;
-        if (audioManager)
-            audioManager->PlayOneShot2D(app.hud.codexOpen ? "ui_codex_open" : "ui_codex_close");
-        if (uiManager) {
-            uiManager->RequestLoadDocument(app.hud.codexOpen ? "codex.rml" : "hud.rml");
-            app.hud.photoModeUiShown = false;
-            app.hud.codexSig.clear(); // force a repopulate on next open
-        }
-    }
-
-    //  swap the in-game overlay between the HUD and the photo-mode viewfinder
-    // when photo mode toggles (the capture loop + lens nudges below already
-    // exist).
-    if (!app.hud.codexOpen && uiManager) {
-        if (app.hud.photoMode.active && !app.hud.photoModeUiShown) {
-            uiManager->RequestLoadDocument("photo_mode.rml");
-            app.hud.photoModeUiShown = true;
-        } else if (!app.hud.photoMode.active && app.hud.photoModeUiShown) {
-            uiManager->RequestLoadDocument("hud.rml");
-            app.hud.photoModeUiShown = false;
-        }
-    }
-
-    // While the codex is open, populate it from the live codex+registry
-    // (throttled by app.hud.codexSig: only rebuild rows when discovery state
-    // changes). Skips the HUD objective update below.
-    if (app.hud.codexOpen && uiManager && uiManager->GetContext()) {
-        if (auto* doc = uiManager->GetContext()->GetDocument("codex")) {
-            const luminumbra::game::CodexView cv =
-                luminumbra::game::BuildCodexView(app.hud.creatureSpecies, app.hud.photoCodex);
-            const int pct = static_cast<int>(cv.completeness * 100.0f + 0.5f);
-            if (!HudSignatureMatches(
-                    app.hud.codexSig, cv.discovered_count, "/", cv.total_species, "|", pct)) {
-                app.hud.codexSig = std::to_string(cv.discovered_count) + "/" +
-                                   std::to_string(cv.total_species) + "|" + std::to_string(pct);
-                if (auto* h = doc->GetElementById("codex_completion")) {
-                    h->SetInnerRML(std::to_string(cv.discovered_count) + " / " +
-                                   std::to_string(cv.total_species) + " discovered \xC2\xB7 " +
-                                   std::to_string(pct) + "%");
-                }
-                if (auto* list = doc->GetElementById("codex_list")) {
-                    std::string rows_rml;
-                    for (const auto& r : cv.rows) {
-                        const auto stars = UiTexture::PhotoRating(r.stars);
-                        const std::string cls =
-                            r.discovered ? "codex-row codex-found" : "codex-row codex-locked";
-                        const std::string name = r.discovered ? r.display_name : "? ? ?";
-                        rows_rml += "<div class=\"" + cls +
-                                    "\">"
-                                    "<span class=\"codex-name\">" +
-                                    name +
-                                    "</span>"
-                                    "<span class=\"codex-stars\">" +
-                                    stars +
-                                    "</span>"
-                                    "</div>";
-                    }
-                    list->SetInnerRML(rows_rml);
-                }
-            }
-        }
-    }
-
-    //  lazily build the starter objective chain keyed on the
-    // default world's first creature, then surface the current goal +
-    // progress on the HUD. Throttled by app.hud.objHudSig so the DOM is only
-    // written when the current objective or its progress changes.
-    if (!app.hud.objectivesInit) {
-        app.hud.objectives = luminumbra::game::DefaultObjectives(
-            static_cast<int>(Luminumbra::Components::CreatureSpeciesId16("grovestrider")));
-        app.hud.objectivesInit = true;
-    }
-    if (!app.hud.codexOpen && !app.hud.photoMode.active && uiManager && uiManager->GetContext()) {
-        if (uiManager->GetContext()->GetDocument("hud")) {
-            const luminumbra::game::Objective* cur =
-                app.hud.objectives.next_incomplete(app.hud.photoCodex);
-            const std::uint32_t done = app.hud.objectives.completed_count(app.hud.photoCodex);
-            // Everything maps to sound: a newly-completed goal rings the
-            // success chime once (edge-triggered on the completed count).
-            static std::uint32_t s_objDoneLast = 0;
-            if (done > s_objDoneLast && audioManager)
-                audioManager->PlayOneShot2D("objective_complete",
-                                            Luminumbra::Client::BusId::Events);
-            s_objDoneLast = done;
-            std::string_view title = "All goals complete";
-            float progress = 1.0f;
-            if (cur) {
-                title = cur->title;
-                progress = luminumbra::game::EvaluateObjective(*cur, app.hud.photoCodex).progress;
-            }
-            const int pct = static_cast<int>(progress * 100.0f + 0.5f);
-            // Onboarding hint shows until the first capture lands a species.
-            const bool show_tutorial = app.hud.photoCodex.species_count() == 0;
-            if (!HudSignatureMatches(app.hud.objHudSig,
-                                     done,
-                                     "/",
-                                     app.hud.objectives.size(),
-                                     "|",
-                                     title,
-                                     "|",
-                                     pct,
-                                     "|",
-                                     show_tutorial ? "t1" : "t0")) {
-                app.hud.objHudSig = std::to_string(done) + "/" +
-                                    std::to_string(app.hud.objectives.size()) + "|" +
-                                    std::string(title) + "|" + std::to_string(pct) + "|" +
-                                    (show_tutorial ? "t1" : "t0");
-                if (auto* e = uiManager->HostedElement("obj_title"))
-                    e->SetInnerRML(std::string(title));
-                if (auto* e = uiManager->HostedElement("obj_progress"))
-                    e->SetInnerRML(std::to_string(pct) + "%");
-                if (auto* e = uiManager->HostedElement("obj_count"))
-                    e->SetInnerRML(std::to_string(done) + " / " +
-                                   std::to_string(app.hud.objectives.size()) + " goals");
-                if (auto* e = uiManager->HostedElement("tutorial_hint"))
-                    e->SetClass("hidden", !show_tutorial);
-            }
-        }
-    }
     //  farming HUD — seed/harvest inventory + the crop the
     // player is facing (stage + quality + a harvest hint). Shown once the
     // player is near a crop or has farmed, so it never clutters a non-farming
     // session. Signature-gated like the objective tracker; render-only (reads
     // sim state).
-    if (!app.hud.codexOpen && !app.hud.photoMode.active && uiManager && uiManager->GetContext() &&
-        gameSession && camera) {
+    if (!app.hud.freeCamera.active() && uiManager && uiManager->GetContext() && gameSession &&
+        camera) {
         if (uiManager->GetContext()->GetDocument("hud")) {
             namespace FC = Luminumbra::Components;
             const auto& freg = gameSession->GetRegistry();
@@ -391,346 +181,44 @@ void UpdateCodexObjectivesFarmHud(ClientAppContext& app,
     }
 }
 
-// Photo-mode lens/exposure nudges, viewfinder readouts and shutter capture.
-void UpdatePhotoCapture(ClientAppContext& app,
-                        GLFWwindow* window,
-                        const std::string& root_path_str,
-                        const PlayerHudCommands& commands,
-                        Luminumbra::Rendering::Camera* camera,
-                        Luminumbra::Client::Rml_UIManager* uiManager,
-                        Luminumbra::Client::IAudioManager* audioManager,
-                        Luminumbra::world::GameSession* gameSession,
-                        Luminumbra::Rendering::RenderPipeline& renderPipeline) {
-    if (app.hud.photoMode.active) {
-        // Apply lens nudges (aperture stops + focus metres), clamped
-        // to sane photographic ranges.
-        app.hud.photoMode.lens.aperture_f += commands.aperture;
-        if (app.hud.photoMode.lens.aperture_f < 1.0f)
-            app.hud.photoMode.lens.aperture_f = 1.0f;
-        if (app.hud.photoMode.lens.aperture_f > 32.0f)
-            app.hud.photoMode.lens.aperture_f = 32.0f;
-        app.hud.photoMode.lens.focus_distance_m += commands.focus;
-        if (app.hud.photoMode.lens.focus_distance_m < 0.2f)
-            app.hud.photoMode.lens.focus_distance_m = 0.2f;
-        if (app.hud.photoMode.lens.focus_distance_m > 200.0f)
-            app.hud.photoMode.lens.focus_distance_m = 200.0f;
-
-        //  manual exposure — shutter speed + ISO nudges
-        // applied multiplicatively in stops. + shutter stop = FASTER
-        // (less light, shorter time); + ISO stop = higher sensitivity.
-        const float shutter_stops = commands.shutter_speed;
-        if (shutter_stops != 0.0f) {
-            app.hud.photoMode.lens.shutter_s *= std::pow(2.0f, -shutter_stops);
-            if (app.hud.photoMode.lens.shutter_s < 1.0f / 4000.0f)
-                app.hud.photoMode.lens.shutter_s = 1.0f / 4000.0f;
-            if (app.hud.photoMode.lens.shutter_s > 30.0f)
-                app.hud.photoMode.lens.shutter_s = 30.0f;
-        }
-        const float iso_stops = commands.iso;
-        if (iso_stops != 0.0f) {
-            app.hud.photoMode.lens.iso *= std::pow(2.0f, iso_stops);
-            if (app.hud.photoMode.lens.iso < 50.0f)
-                app.hud.photoMode.lens.iso = 50.0f;
-            if (app.hud.photoMode.lens.iso > 25600.0f)
-                app.hud.photoMode.lens.iso = 25600.0f;
-        }
-
-        //  rendering ( /  ): the lens now drives
-        // the RENDER exposure. Map the (just-nudged) lens EV to an exposure
-        // multiplier and push it; it OVERRIDES the analytic TOD exposure curve
-        // so stopping down darkens and opening up brightens the frame —
-        // the photographer exposes for the light. Render-only; never
-        // world_hash.
-        app.hud.photoExposure.Apply(
-            renderPipeline,
-            Luminumbra::Rendering::ManualExposureMultiplier(app.hud.photoMode.lens));
-
-        //  live-bind the viewfinder readouts to the current lens.
-        if (uiManager && uiManager->GetContext()) {
-            if (auto* doc = uiManager->GetContext()->GetDocument("photo_mode")) {
-                char rbuf[24];
-                if (auto* e = doc->GetElementById("ro_aperture")) {
-                    std::snprintf(rbuf, sizeof(rbuf), "f/%.1f", app.hud.photoMode.lens.aperture_f);
-                    e->SetInnerRML(rbuf);
-                }
-                if (auto* e = doc->GetElementById("ro_focus")) {
-                    std::snprintf(
-                        rbuf, sizeof(rbuf), "%.1fm", app.hud.photoMode.lens.focus_distance_m);
-                    e->SetInnerRML(rbuf);
-                }
-                //  shutter + ISO + a live EV meter so the
-                // player sees whether they are exposing for the light.
-                if (auto* e = doc->GetElementById("ro_shutter")) {
-                    const float ss = app.hud.photoMode.lens.shutter_s;
-                    if (ss >= 1.0f)
-                        std::snprintf(rbuf, sizeof(rbuf), "%.1fs", ss);
-                    else
-                        std::snprintf(
-                            rbuf, sizeof(rbuf), "1/%d", static_cast<int>(1.0f / ss + 0.5f));
-                    e->SetInnerRML(rbuf);
-                }
-                if (auto* e = doc->GetElementById("ro_iso")) {
-                    std::snprintf(rbuf,
-                                  sizeof(rbuf),
-                                  "ISO %d",
-                                  static_cast<int>(app.hud.photoMode.lens.iso + 0.5f));
-                    e->SetInnerRML(rbuf);
-                }
-                if (auto* e = doc->GetElementById("ro_ev")) {
-                    const float live_lum =
-                        SceneLuminanceFromSunElevation(renderPipeline.get_sun_elevation_rad());
-                    const float lens_ev = luminumbra::game::ExposureValue(app.hud.photoMode.lens);
-                    const float target_ev =
-                        6.0f + live_lum * 9.0f;          // kSceneEvMin + lum*kSceneEvSpan
-                    const float d = lens_ev - target_ev; // + = under (dark), - = over (blown)
-                    const char* tag = (d > 0.5f) ? " dark" : (d < -0.5f) ? " bright" : " ok";
-                    std::snprintf(rbuf, sizeof(rbuf), "%+.1f EV%s", d, tag);
-                    e->SetInnerRML(rbuf);
-                }
-                // time-of-day phase (golden-hour cue for the photographer)
-                // + the active weather preset.
-                if (auto* e = doc->GetElementById("ro_tod")) {
-                    const float elev = renderPipeline.get_sun_elevation_rad();
-                    const char* ph = (elev > 0.6f)     ? "midday"
-                                     : (elev > 0.12f)  ? "day"
-                                     : (elev > -0.08f) ? "golden"
-                                                       : "night";
-                    e->SetInnerRML(ph);
-                }
-                if (auto* e = doc->GetElementById("ro_weather")) {
-                    static const char* kWN[6] = {"live", "clear", "fog", "rain", "snow", "storm"};
-                    e->SetInnerRML(kWN[app.hud.photoEnvironment.weather_index]);
-                }
-            }
-        }
-
-        if (commands.shutter) {
-            // The core action gets its sound: a soft camera shutter on every
-            // capture.
-            if (audioManager)
-                audioManager->PlayOneShot2D("camera_shutter");
-            int cap_w = 0, cap_h = 0;
-            glfwGetFramebufferSize(window, &cap_w, &cap_h);
-            //  scene luminance follows the sun so the
-            // player must expose for the light (golden hour rewards,
-            // night punishes). Render-derived; never feeds world_hash.
-            const float scene_lum =
-                SceneLuminanceFromSunElevation(renderPipeline.get_sun_elevation_rad());
-            // Build the shot from the live frame (CONST registry read).
-            const std::vector<luminumbra::game::PhotoSubjectView> subjects =
-                GatherPhotoSubjects(gameSession->GetRegistry(), *camera, cap_w, cap_h, scene_lum);
-            //  stamp the capture's time-of-day; BuildShotInput
-            // fills the principal subject's behaviour + scene luminance.
-            luminumbra::game::ObservationMetadata obs;
-            obs.time_of_day = renderPipeline.get_time_of_day();
-            const luminumbra::game::ShotInput shot = luminumbra::game::BuildShotInput(
-                subjects, app.hud.photoMode.lens, scene_lum, 0.5f, 1.0f, obs);
-            // Was this species already in the codex BEFORE the capture? A
-            // subject-bearing shot of a never-seen species is a DISCOVERY.
-            const bool had_subject = !shot.composition.subjects.empty();
-            const bool was_known =
-                had_subject && app.hud.photoCodex.discovered(shot.main_species_id);
-            const luminumbra::game::ShotVerdict verdict =
-                luminumbra::game::CaptureShot(app.hud.photoCodex, shot);
-            app.hud.photoMode.last_total = verdict.total;
-            app.hud.photoMode.last_stars = verdict.stars;
-            ++app.hud.photoMode.captures;
-
-            const bool is_discovery = had_subject && !was_known;
-            const std::string species_name =
-                had_subject ? app.hud.creatureSpecies.DisplayName(
-                                  static_cast<std::uint16_t>(shot.main_species_id))
-                            : std::string("no subject");
-
-            //  reveal the star-verdict panel on the overlay (filled to
-            //  last_stars). name the subject + flag a first-time DISCOVERY so
-            //  the codex
-            // fill is felt at the moment of capture.
-            if (uiManager && uiManager->GetContext()) {
-                if (auto* doc = uiManager->GetContext()->GetDocument("photo_mode")) {
-                    if (auto* panel = doc->GetElementById("verdict-panel"))
-                        panel->SetClass("hidden", false);
-                    if (auto* heading = doc->GetElementById("verdict_heading")) {
-                        heading->SetInnerRML(had_subject ? species_name : "captured");
-                    }
-                    if (auto* note = doc->GetElementById("verdict_note")) {
-                        if (is_discovery) {
-                            note->SetInnerRML("New species discovered! · " +
-                                              std::to_string(app.hud.photoCodex.species_count()) +
-                                              " in codex");
-                            note->SetClass("verdict-discovery", true);
-                        } else if (had_subject) {
-                            note->SetInnerRML("Codex updated \xC2\xB7 best shot kept");
-                            note->SetClass("verdict-discovery", false);
-                        } else {
-                            note->SetInnerRML("no subject in frame");
-                            note->SetClass("verdict-discovery", false);
-                        }
-                    }
-                    if (auto* st = doc->GetElementById("verdict_stars")) {
-                        st->SetInnerRML(UiTexture::PhotoRating(app.hud.photoMode.last_stars));
-                    }
-                }
-            }
-
-            // Everything maps to sound: a first-time codex fill rings the
-            // discovery chime at the moment of capture (2D, UI-felt).
-            if (is_discovery && audioManager)
-                audioManager->PlayOneShot2D("discovery", Luminumbra::Client::BusId::Events);
-
-            // Score and discovery are independent of whether persistence succeeds.
-            std::vector<unsigned char> px;
-            const bool readback_ok = ReadPhotoCapturePixels(cap_w, cap_h, px);
-            luminumbra::game::PhotoSidecar side;
-            side.verdict = verdict;
-            side.species_id = shot.main_species_id;
-            side.lens = app.hud.photoMode.lens;
-            side.observation = shot.observation; // behaviour/time/light context
-            // This render-thread cursor survives world/session counter resets.
-            static Luminumbra::Rendering::PhotoCaptureAllocator photo_allocator;
-            const int saved_id =
-                readback_ok ? photo_allocator.Persist(root_path_str, cap_w, cap_h, px, side) : 0;
-            if (saved_id > 0) {
-                LUMINUMBRA_CORE_INFO("Photo captured: {} stars (total {}), saved photo-{}",
-                                     verdict.stars,
-                                     verdict.total,
-                                     saved_id);
-            } else {
-                LUMINUMBRA_CORE_ERROR("Photo capture could not be saved");
-            }
-            if (uiManager && uiManager->GetContext()) {
-                if (auto* doc = uiManager->GetContext()->GetDocument("photo_mode")) {
-                    if (auto* note = doc->GetElementById("verdict_note")) {
-                        if (saved_id <= 0) {
-                            if (auto* heading = doc->GetElementById("verdict_heading"))
-                                heading->SetInnerRML("Photo not saved");
-                            note->SetInnerRML(
-                                "Photo could not be saved. Check the output directory.");
-                            note->SetClass("verdict-discovery", false);
-                        }
-                    }
-                }
-            }
-        }
+void SaveFreeCameraScreenshot(ClientAppContext& app,
+                              GLFWwindow* window,
+                              const std::string& root_path_str,
+                              Luminumbra::Client::IAudioManager* audioManager) {
+    if (!app.hud.freeCamera.TakeScreenshotRequest())
+        return;
+    int width = 0;
+    int height = 0;
+    glfwGetFramebufferSize(window, &width, &height);
+    std::vector<unsigned char> pixels;
+    const int saved =
+        ReadPhotoCapturePixels(width, height, pixels)
+            ? Luminumbra::Rendering::SavePlayerScreenshot(root_path_str, width, height, pixels)
+            : 0;
+    if (saved <= 0) {
+        LUMINUMBRA_CORE_ERROR("Screenshot could not be saved. Check the output directory.");
+        return;
     }
+    if (audioManager)
+        audioManager->PlayOneShot2D("camera_shutter");
+    LUMINUMBRA_CORE_INFO("Saved screenshots/screenshot-{}.ppm", saved);
 }
 
 } // namespace
 
-bool PlayerOverlayInput::photo_mode_active() const {
-    return m_commands ? m_commands->PhotoActive() : m_legacy && m_legacy->photo_mode_active();
-}
-
-PlayerHudCommands PlayerOverlayInput::TakeHud() const {
-    if (m_commands)
-        return m_commands->TakeHud();
-    PlayerHudCommands commands;
-    if (m_legacy) {
-        commands.codex = m_legacy->consume_codex_toggle();
-        if (photo_mode_active()) {
-            commands.shutter = m_legacy->consume_shutter_request();
-            commands.aperture = m_legacy->consume_aperture_nudge();
-            commands.focus = m_legacy->consume_focus_nudge();
-            commands.shutter_speed = m_legacy->consume_shutter_speed_nudge();
-            commands.iso = m_legacy->consume_iso_nudge();
-        }
-    }
-    return commands;
-}
-
-PhotoEnvironmentCommands PlayerOverlayInput::TakeEnvironment() const {
-    if (m_commands)
-        return m_commands->TakeEnvironment();
-    if (m_legacy)
-        return {m_legacy->consume_tod_nudge(), m_legacy->consume_weather_cycle()};
-    return {};
-}
-
-void UpdatePhotoEnvironment(ClientAppContext& app,
-                            PlayerOverlayInput input,
-                            Luminumbra::Rendering::RenderPipeline& renderPipeline,
-                            bool capture_pinned) {
-    auto& photo = app.hud.photoEnvironment;
-    const auto* playerController = input.get();
-    const bool photo_active = playerController && playerController->photo_mode_active();
-    app.hud.photoExposure.ReleaseIfInactive(renderPipeline, photo_active);
-    if (!photo_active || capture_pinned) {
-        photo = {};
-    } else if (!app.hud.paused) {
-        if (!photo.time_active) {
-            photo.time_active = true;
-            photo.time_of_day = renderPipeline.get_time_of_day();
-        }
-        const auto commands = playerController->TakeEnvironment();
-        photo.time_of_day += commands.day;
-        photo.time_of_day -= std::floor(photo.time_of_day);
-        if (const int cycle = commands.weather; cycle != 0) {
-            photo = CyclePhotoWeather(photo, cycle);
-        }
-    }
-    const PhotoEnvironmentValues live{.time_of_day = renderPipeline.get_time_of_day(),
-                                      .weather = renderPipeline.get_weather_type(),
-                                      .intensity = renderPipeline.get_weather_intensity()};
-    const auto selected = SelectPhotoEnvironment(live, photo, photo_active, capture_pinned);
-    renderPipeline.set_time_of_day_hold(selected.time_active);
-    if (selected.time_active) {
-        renderPipeline.set_time_of_day(selected.time_of_day);
-    }
-    if (selected.weather_active) {
-        app.hud.photoWeather.Apply(renderPipeline, selected.weather, selected.intensity);
-    }
-}
-
-// --- feature: photo-mode capture loop ---
-// Runs AFTER render_frame, on the RENDER side, against a CONST
-// registry: it reads camera + creature state, scores via the landed
-// PhotoSession scorers, and on shutter persists a PPM + verdict
-// sidecar into photos/. It NEVER ticks the sim or mutates the
-// registry, so determinism cannot regress (the sim-isolation gate
-// test pins the pure path). The interactive-only guard keeps it out
-// of the automated scenario/gate runs.
-void UpdatePhotoModeAndHud(ClientAppContext& app,
-                           GameState currentState,
-                           GLFWwindow* window,
-                           const std::string& root_path_str,
-                           PlayerOverlayInput input,
-                           Luminumbra::Rendering::Camera* camera,
-                           Luminumbra::Client::Rml_UIManager* uiManager,
-                           Luminumbra::Client::IAudioManager* audioManager,
-                           Luminumbra::world::GameSession* gameSession,
-                           Luminumbra::Rendering::RenderPipeline& renderPipeline,
-                           const ScenarioHarness::RuntimeScenarioConfig& scenario_config) {
-    const auto* playerController = input.get();
-    if (playerController && currentState == GameState::IN_GAME && !scenario_config.active() &&
-        !app.hud.paused) {
-        app.hud.photoMode.active = playerController->photo_mode_active();
-        const auto commands = playerController->TakeHud();
-        UpdateCodexObjectivesFarmHud(app, commands, camera, uiManager, audioManager, gameSession);
-        UpdatePhotoCapture(app,
-                           window,
-                           root_path_str,
-                           commands,
-                           camera,
-                           uiManager,
-                           audioManager,
-                           gameSession,
-                           renderPipeline);
-    }
-}
-
-void ReleasePhotoModeAndHud(ClientAppContext& app,
-                            Luminumbra::Rendering::RenderPipeline& renderPipeline) {
-    app.hud.photoMode = {};
-    app.hud.photoModeUiShown = false;
-    // Run the inactive path to retire capture-local scrub state as well. Inactive
-    // capture does not access the player, world, UI or capture destinations.
-    UpdatePhotoCapture(app, nullptr, {}, {}, nullptr, nullptr, nullptr, nullptr, renderPipeline);
-    // Transition cleanup must also work without a subsequent gameplay frame. Release
-    // only photo-owned overrides: untouched or simulation-driven weather is retained.
-    app.hud.photoEnvironment = {};
-    app.hud.photoWeather.Restore(renderPipeline);
-    app.hud.photoExposure.ReleaseIfInactive(renderPipeline, false);
-    renderPipeline.set_time_of_day_hold(false);
+void UpdateGameplayHud(ClientAppContext& app,
+                       GameState currentState,
+                       GLFWwindow* window,
+                       const std::string& root_path_str,
+                       Luminumbra::Rendering::Camera* camera,
+                       Luminumbra::Client::Rml_UIManager* uiManager,
+                       Luminumbra::Client::IAudioManager* audioManager,
+                       Luminumbra::world::GameSession* gameSession,
+                       const ScenarioHarness::RuntimeScenarioConfig& scenario_config) {
+    if (currentState != GameState::IN_GAME || scenario_config.active() || app.hud.paused)
+        return;
+    UpdateFarmHud(app, camera, uiManager, gameSession);
+    SaveFreeCameraScreenshot(app, window, root_path_str, audioManager);
 }
 
 void DrawCreatureNameplates(ClientAppContext& app,

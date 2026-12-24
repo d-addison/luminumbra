@@ -108,7 +108,7 @@
         "readability-function-cognitive-complexity"
       ],
       "scope": [],
-      "target": "static void UpdateFoliageScatter ( ClientAppContext & g_app , const std : : filesystem : : path & root_dir , const RuntimeScenarioConfig & scenario_config , Luminumbra : : Rendering : : Camera * g_camera , Luminumbra : : world : : GameSession * gameSession , Luminumbra : : Rendering : : RenderPipeline & renderPipeline , bool photo_mode_active , double & rb_scatter_ms , double & rb_foliage_ms ) {"
+      "target": "static void UpdateFoliageScatter ( ClientAppContext & g_app , const std : : filesystem : : path & root_dir , const RuntimeScenarioConfig & scenario_config , Luminumbra : : Rendering : : Camera * g_camera , Luminumbra : : world : : GameSession * gameSession , Luminumbra : : Rendering : : RenderPipeline & renderPipeline , bool free_camera_active , double & rb_scatter_ms , double & rb_foliage_ms ) {"
     },
     {
       "path": "src/luminumbra_client/main_client.cpp",

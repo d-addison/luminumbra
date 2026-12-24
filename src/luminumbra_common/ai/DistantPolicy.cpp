@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <set>
 #include <stdexcept>
 #include <vector>
@@ -396,4 +397,19 @@ const char* ContentMismatch(std::string_view local, std::string_view peer) {
     }
     return "preset content hash mismatch";
 }
+std::map<std::string, std::uint16_t>
+DistantPolicy::SpeciesIndex(const Luminumbra::World::WorldgenDependencySnapshot& inventory) {
+    const auto rows = World::CapturedSpeciesRows(inventory);
+    if (!rows || rows->size() > kMaxSpecies)
+        throw std::invalid_argument("Missing or oversized species inventory");
+    std::map<std::string, std::uint16_t> index;
+    std::set<std::uint16_t> ids;
+    for (const auto& species : *rows) {
+        if (!ids.insert(species.species_id).second ||
+            !index.emplace(species.name, species.species_id).second)
+            throw std::invalid_argument("Duplicate creature species or colliding species ID");
+    }
+    return index;
+}
+
 } // namespace luminumbra::ai

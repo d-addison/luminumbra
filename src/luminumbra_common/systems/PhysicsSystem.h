@@ -14,7 +14,7 @@
 #include <luminumbra/core/Types.h>
 
 #include "../body/CollisionView.h"
-#include "../world/PlayerAvatar.h"
+#include "../world/CharacterOwner.h"
 #include "AmbientContinuation.h"
 
 #include <array>

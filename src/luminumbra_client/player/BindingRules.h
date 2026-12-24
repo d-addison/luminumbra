@@ -17,13 +17,11 @@ namespace Luminumbra::Client {
     const auto pair = [a, b](InputAction x, InputAction y) {
         return (a == x && b == y) || (a == y && b == x);
     };
-    // Ascent and descent apply only in noclip, jump and crouch only while walking. Weather
-    // cycling (photo mode) and terrain fill have always shipped together on T.
+    // Ascent and descent apply only in noclip, jump and crouch only while walking.
     return pair(InputAction::Jump, InputAction::NoclipUp) ||
            pair(InputAction::Jump, InputAction::NoclipDown) ||
            pair(InputAction::Crouch, InputAction::NoclipUp) ||
-           pair(InputAction::Crouch, InputAction::NoclipDown) ||
-           pair(InputAction::PhotoWeatherCycle, InputAction::TerrainFill);
+           pair(InputAction::Crouch, InputAction::NoclipDown);
 }
 
 // "FarmCycleSpecies" -> "farm cycle species".

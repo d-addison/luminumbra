@@ -56,7 +56,7 @@ def check_configuration():
     require(any(p["name"] == "profile" and p["configurePreset"] == "profile"
                 for p in presets["buildPresets"]), "Missing profile build preset")
     common = read("src/luminumbra_common/CMakeLists.txt")
-    require(re.search(r"target_link_libraries\(luminumbra_common PUBLIC\s+luminumbra_profiler", common),
+    require(re.search(r"target_link_libraries\(luminumbra_engine PUBLIC\s+luminumbra_profiler", common),
             "Common worker code and public headers must share the profile definition")
 
 
@@ -353,7 +353,7 @@ def check_enabled_compile():
         manifest = re.sub(r"(?m)#.*$", "", read(f"src/{component}/sources.cmake"))
         # A path in set_source_files_properties alone does not compile it.
         sources = "\n".join(re.findall(
-            r"\bset\((?:COMMON_SOURCES|CLIENT_INTERNAL_SOURCES|CLIENT_VENDOR_SOURCES|"
+            r"\bset\((?:COMMON_ENGINE_SOURCES|COMMON_GAME_SOURCES|COMMON_ENGINE_ONLY_SOURCES|CLIENT_INTERNAL_SOURCES|CLIENT_VENDOR_SOURCES|"
             r"CLIENT_QA_SOURCES|CLIENT_APP_SOURCES|SERVER_APP_SOURCES)\b(.*?)\n\)",
             manifest, re.DOTALL))
         for source in (ROOT / "src" / component).rglob("*.cpp"):

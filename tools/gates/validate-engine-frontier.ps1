@@ -2536,7 +2536,7 @@ function Test-WeatherVisual {
     Assert-PpmArtifact -Path $analysis.weather_screenshot -ArtifactDir $visualDir -Name "WeatherVisual weather"
 
     # the WeatherVisual gate ALSO asserts the LIGHTNING strike FRAME --
-    # the photography timing shot. The same weather_visual_smoke run fires a
+    # the timing shot. The same weather_visual_smoke run fires a
     # deterministically scheduled strike during the weather phase and captures a
     # NEIGHBOUR (pre-strike) frame + the STRIKE frame. The gate asserts (a) a
     # full-scene luminance PULSE (frame-mean luminance spike vs the neighbour) and
@@ -6977,7 +6977,7 @@ function Test-DeterminismAudit {
     # --- 6. Exposure metering + froxel temporal jitter are render-only ---
     # Render auto-exposure / eye-adaptation / froxel volumetrics are the
     # constructs that MUST stay render-residency. Bare "exposure" is legitimate on the
-    # sim path (PhotoScoring photographic exposure; PlantGrowth light exposure) and is
+    # sim path (PlantGrowth light exposure) and is
     # deliberately NOT matched — only the render-feedback identifiers are.
     $rexRe = '(?i)(froxel|auto[_-]?exposure|autoexposure|eye[_-]?adaptation|eyeadaptation)'
     $exposureRoots = @(

@@ -78,10 +78,6 @@ void PlayerController::SetLiveInputGate(std::function<bool(int)> gate) {
 void PlayerController::ClearQueuedLiveInput() {
     m_wantsToJump = false;
     m_wantsToCrouch = false;
-    m_shutterRequested = false;
-    m_codexToggleRequested = false;
-    m_apertureNudge = m_focusNudge = m_shutterSpeedNudge = m_isoNudge = m_todNudge = 0.0f;
-    m_weatherCycle = 0;
     m_gamepad = {};
 }
 
@@ -218,11 +214,6 @@ void PlayerController::ToggleNoclip() {
     ApplyInputEvent([](InputAction a) { return a == InputAction::ToggleNoclip; }, GLFW_PRESS);
 }
 
-void PlayerController::ProcessPhotoInput(InputAction control, int event) {
-    if (control >= InputAction::TogglePhotoMode && control <= InputAction::PhotoWeatherCycle)
-        ApplyInputEvent([control](InputAction action) { return action == control; }, event);
-}
-
 void PlayerController::ApplyInputEvent(const std::function<bool(InputAction)>& matches,
                                        int action) {
     // --- Global Controls (work in any mode) ---
@@ -255,53 +246,6 @@ void PlayerController::ApplyInputEvent(const std::function<bool(InputAction)>& m
             }
             LUMINUMBRA_CORE_INFO("Noclip Disabled. Switched to Walking mode.");
         }
-    }
-
-    // --- photography photo mode (feature) — read-only w.r.t. sim ---
-    // Toggle photo mode on/off; while active the shutter + lens nudges are armed.
-    // None of these touch the physics body, the registry, or a tick — they only set
-    // client-only flags the main loop reads after render.
-    if (matches(InputAction::TogglePhotoMode) && action == GLFW_PRESS) {
-        m_photoModeActive = !m_photoModeActive;
-        LUMINUMBRA_CORE_INFO(m_photoModeActive
-                                 ? "Photo mode ON. [/] aperture, -/= focus, Enter to shutter."
-                                 : "Photo mode OFF.");
-    }
-    // Codex screen toggle (client-only overlay): edge-triggered, consumed by the main loop.
-    if (matches(InputAction::ToggleCodex) && action == GLFW_PRESS) {
-        m_codexToggleRequested = true;
-    }
-    if (m_photoModeActive) {
-        if (matches(InputAction::Shutter) && action == GLFW_PRESS) {
-            m_shutterRequested = true;
-        }
-        // Lens nudges fire on press AND repeat so holding ramps the value.
-        const bool pressed = (action == GLFW_PRESS || action == GLFW_REPEAT);
-        if (pressed && matches(InputAction::LensApertureUp))
-            m_apertureNudge += 0.3f;
-        if (pressed && matches(InputAction::LensApertureDown))
-            m_apertureNudge -= 0.3f;
-        if (pressed && matches(InputAction::LensFocusUp))
-            m_focusNudge += 0.25f;
-        if (pressed && matches(InputAction::LensFocusDown))
-            m_focusNudge -= 0.25f;
-        // Manual exposure: shutter speed + ISO in 1/3-stop steps.
-        if (pressed && matches(InputAction::LensShutterUp))
-            m_shutterSpeedNudge += 0.333f;
-        if (pressed && matches(InputAction::LensShutterDown))
-            m_shutterSpeedNudge -= 0.333f;
-        if (pressed && matches(InputAction::LensIsoUp))
-            m_isoNudge += 0.333f;
-        if (pressed && matches(InputAction::LensIsoDown))
-            m_isoNudge -= 0.333f;
-        // photo-mode environment scrub. TOD ramps on press+repeat (smooth scrub);
-        // weather cycles once per discrete PRESS (not repeat).
-        if (pressed && matches(InputAction::PhotoTodBack))
-            m_todNudge -= 0.02f;
-        if (pressed && matches(InputAction::PhotoTodForward))
-            m_todNudge += 0.02f;
-        if (action == GLFW_PRESS && matches(InputAction::PhotoWeatherCycle))
-            ++m_weatherCycle;
     }
 
     // --- Mode-Specific Controls ---

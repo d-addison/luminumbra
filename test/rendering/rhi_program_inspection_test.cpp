@@ -2,7 +2,6 @@
 
 #include "app/MenuScreens.h"
 #include "app/WindowModeControls.h"
-#include "luminumbra_common/game/PhotoMode.h"
 #include "rendering/PixelIo.h"
 #include "rendering/rhi/ProgramInspection.h"
 
@@ -106,8 +105,7 @@ void main() {
     scene.capture.plane("photo", width, height, "rgb8", 9, std::as_bytes(std::span(pixels)));
     const TestSupport::ScopedTempFile menu("inspection-", ".ppm");
     const auto root = menu.Path().parent_path();
-    PhotoCaptureAllocator allocator;
-    ASSERT_EQ(allocator.Persist(root, width, height, pixels, luminumbra::game::PhotoSidecar{}), 1);
+    ASSERT_EQ(SavePlayerScreenshot(root, width, height, pixels), 1);
     ASSERT_TRUE(Client::App::WritePixelBufferPpm(menu.Path(), width, height));
     check_pack();
     glDeleteBuffers(1, &pack);
@@ -115,7 +113,7 @@ void main() {
     std::vector<unsigned char> ppm(header.begin(), header.end());
     ppm.insert(ppm.end(), rgb.begin() + 9, rgb.end());
     ppm.insert(ppm.end(), rgb.begin(), rgb.begin() + 9);
-    for (const auto& path : {menu.Path(), root / "photos/photo-1/image.ppm"}) {
+    for (const auto& path : {menu.Path(), root / "screenshots/screenshot-1.ppm"}) {
         std::ifstream input(path, std::ios::binary);
         ASSERT_TRUE(input) << path;
         const std::vector<unsigned char> bytes{std::istreambuf_iterator<char>(input), {}};

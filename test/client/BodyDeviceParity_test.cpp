@@ -8,8 +8,8 @@
 // Ownership: the production GLFW callbacks feed BodyCapture in poll order. A rapid press and
 // release inside one tick keeps both edges, feedback is immediate, and focus loss, capture,
 // rebind and pad disconnect release every control exactly once without replaying anything
-// pressed or dismissed while gameplay did not own input. Photo, codex, farming and screen
-// dismissal keep their local owners.
+// pressed or dismissed while gameplay did not own input. The free camera, farming and
+// screen dismissal keep their local owners.
 
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
@@ -344,7 +344,7 @@ protected:
         Luminumbra::Client::App::RefreshInputOwnership(window_);
     }
     Luminumbra::Client::Input::GamepadGate Gate() const {
-        return Luminumbra::Client::Input::MakeGamepadGate(router_, app_.hud.codexOpen);
+        return Luminumbra::Client::Input::MakeGamepadGate(router_);
     }
     body::BodyIntentV1 Seal() {
         ++tick_;
@@ -593,7 +593,7 @@ TEST_F(BodyDeviceParity, PaceMatches) {
 TEST_F(BodyDeviceParity, LeanMatches) {
     // Lean: keyboard E equals the left bumper plus a full right trigger, the analog lean is
     //    the signed trigger difference, and the lean chord never fires Use (or the legacy
-    //    shutter and descent bindings that share those buttons).
+    //    screenshot and descent bindings that share those buttons).
     {
         PadRig rig;
         rig.HoldBinding(InputAction::LeanRight);
@@ -601,7 +601,7 @@ TEST_F(BodyDeviceParity, LeanMatches) {
         EXPECT_FLOAT_EQ(frame.lean, 1.0f);
         EXPECT_FALSE(frame.pressed.test(Idx(InputAction::Use)));
         EXPECT_FALSE(frame.held.test(Idx(InputAction::Use)));
-        EXPECT_FALSE(frame.pressed.test(Idx(InputAction::Shutter)));
+        EXPECT_FALSE(frame.pressed.test(Idx(InputAction::Screenshot)));
         EXPECT_FALSE(frame.held.test(Idx(InputAction::NoclipDown)));
         const BodyControlSample pad_sample = Luminumbra::Client::BodySampleFromGamepad(frame);
         const BodyMotion pad_motion = Luminumbra::Client::ComposeBodyMotion(pad_sample);
@@ -946,18 +946,17 @@ TEST_F(BodyDeviceParity, Ownership) {
         EXPECT_EQ(intent.axes[kForward], 0);
     }
 
-    // 7. Screen dismissal stays with the screen: the pad press that closes the codex never
+    // 7. Screen dismissal stays with the screen: the pad press that closes the pause menu never
     //    becomes a body press, even while it is still held after gameplay resumes.
     rig.backend.Connect();
     capture_.OnGamepadFrame(rig.pad.Poll(Gate()), 1.0 / 60.0);
-    app_.hud.codexOpen = true;
+    app_.hud.paused = true;
     EndOfBatch();
     EXPECT_FALSE(capture_.Open());
     rig.backend.Hold(GamepadButton::B);
-    const Luminumbra::Client::Input::GamepadFrame dismiss = rig.pad.Poll(Gate());
-    EXPECT_TRUE(dismiss.dismiss_screen);
-    capture_.OnGamepadFrame(dismiss, 1.0 / 60.0);
-    Luminumbra::Client::App::CloseCodexScreen(app_, nullptr);
+    capture_.OnGamepadFrame(rig.pad.Poll(Gate()), 1.0 / 60.0);
+    EXPECT_TRUE(rig.pad.NavigationPresses().test(static_cast<std::size_t>(GamepadButton::B)));
+    app_.hud.paused = false;
     EndOfBatch();
     EXPECT_TRUE(capture_.Open());
     capture_.OnGamepadFrame(rig.pad.Poll(Gate()), 1.0 / 60.0);
@@ -973,27 +972,25 @@ TEST_F(BodyDeviceParity, Ownership) {
     capture_.OnGamepadFrame(rig.pad.Poll(Gate()), 1.0 / 60.0);
     (void)capture_.TakeFeedback();
 
-    // 8. Codex, farming and photo keep their local owners; photo mode keeps the hands local.
-    Tap(KeyOf(InputAction::ToggleCodex));
-    EXPECT_TRUE(player_->consume_codex_toggle());
+    // 8. Farming keys emit no body edges, and the free camera takes every key and button.
     Tap(KeyOf(InputAction::FarmPlant));
     Tap(KeyOf(InputAction::FarmHarvest));
-    EXPECT_TRUE(capture_.TakeFeedback().empty()) << "codex and farm keys emit no body edges";
-    Tap(KeyOf(InputAction::TogglePhotoMode));
-    ASSERT_TRUE(player_->photo_mode_active());
+    EXPECT_TRUE(capture_.TakeFeedback().empty()) << "farm keys emit no body edges";
+    Tap(KeyOf(InputAction::ToggleFreeCamera));
+    ASSERT_TRUE(app_.hud.freeCamera.active());
     Mouse(GLFW_MOUSE_BUTTON_LEFT, GLFW_PRESS);
     Mouse(GLFW_MOUSE_BUTTON_LEFT, GLFW_RELEASE);
-    Tap(KeyOf(InputAction::Shutter));
-    EXPECT_TRUE(player_->consume_shutter_request());
+    Tap(KeyOf(InputAction::Screenshot));
+    EXPECT_TRUE(app_.hud.freeCamera.TakeScreenshotRequest());
     Tap(key_jump);
-    EXPECT_TRUE(capture_.TakeFeedback().empty()) << "photo tools own both hands and motion";
+    EXPECT_TRUE(capture_.TakeFeedback().empty()) << "the free camera owns both hands and motion";
     EXPECT_FALSE(player_->CaptureReplaySnapshot().wantsToJump);
-    Tap(KeyOf(InputAction::TogglePhotoMode));
-    ASSERT_FALSE(player_->photo_mode_active());
+    Tap(KeyOf(InputAction::ToggleFreeCamera));
+    ASSERT_FALSE(app_.hud.freeCamera.active());
     Tap(key_jump);
     EXPECT_EQ(capture_.TakeFeedback(),
               (std::vector<BodyCaptureFeedback>{Fb(Kind::Pending, InputAction::Jump, 18)}))
-        << "a fresh jump works after leaving photo tools";
+        << "a fresh jump works after leaving the free camera";
     (void)Seal();
 
     // 9. Capacity excess is refused visibly; nothing queued is evicted.

@@ -1874,7 +1874,7 @@ TEST(WorldEntryWiring, EarlyCancellationAndRefusalKeepTheMenuWorldAndBackdrop) {
             EXPECT_EQ(outside.find(destructive), std::string::npos) << region << destructive;
         }
         EXPECT_NE(guarded.find("menu_backdrop_active = false"), std::string::npos);
-        // Controller retirement goes through the shared helper, which also releases photo state.
+        // Controller retirement goes through the shared helper.
         EXPECT_NE(guarded.find("release_player_controller()"), std::string::npos);
         if (std::string(region) == "auto drain_entry =") {
             EXPECT_NE(guarded.find("prepare_world_entry()"), std::string::npos);

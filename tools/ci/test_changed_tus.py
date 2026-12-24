@@ -41,7 +41,7 @@ class DependencyIncludesTests(unittest.TestCase):
         dependencies = ("EnTT", "Jolt", "nlohmann_json", "Luau.VM", "Luau.Compiler",
                         "spdlog", "lz4_static", "glm", "FastNoise")
         aliases = {"EnTT": "entt", "lz4_static": "lz4"}
-        links = re.search(r"target_link_libraries\(luminumbra_common PUBLIC(.*?)\)", common, re.S)
+        links = re.search(r"target_link_libraries\(luminumbra_engine PUBLIC(.*?)\)", common, re.S)
         self.assertIsNotNone(links)
         self.assertEqual(links[1].split(),
                          ["luminumbra_profiler", "luminumbra_discovery"] + [aliases.get(name, name) for name in dependencies])
@@ -105,14 +105,14 @@ class DependencyIncludesTests(unittest.TestCase):
                 self.assertNotIn(path, system_paths)
 
     def test_common_and_client_vendor_roots_are_system_includes(self):
-        for path, target in (("src/luminumbra_common/CMakeLists.txt", "luminumbra_common"),
+        for path, target in (("src/luminumbra_common/CMakeLists.txt", "luminumbra_engine"),
                              ("src/CMakeLists.txt", "luminumbra_client")):
             with self.subTest(target=target):
                 source = (ROOT / path).read_text(encoding="utf-8")
                 source = re.sub(r"#[^\n]*", "", source)
                 blocks = re.findall(r"target_include_directories\(" + target + r"\s+(.*?)\)",
                                     source, re.S)
-                vendor = '"${CMAKE_SOURCE_DIR}/vendor"' if target == "luminumbra_common" else "${CMAKE_SOURCE_DIR}/vendor"
+                vendor = '"${CMAKE_SOURCE_DIR}/vendor"' if target == "luminumbra_engine" else "${CMAKE_SOURCE_DIR}/vendor"
                 self.assertTrue(any(block.startswith("SYSTEM PUBLIC") and vendor in block.split()
                                     for block in blocks))
                 self.assertFalse(any(not block.startswith("SYSTEM") and vendor in block.split()

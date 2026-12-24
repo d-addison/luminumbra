@@ -102,16 +102,6 @@ TEST_F(GamepadPlayerController, PressedActionsUseTheKeyboardPressHandlers) {
     EXPECT_TRUE(player->CaptureReplaySnapshot().wantsToJump);
     player->ApplyGamepadFrame(Pressed(InputAction::Crouch), 0.016f);
     EXPECT_TRUE(player->CaptureReplaySnapshot().wantsToCrouch);
-
-    EXPECT_FALSE(player->photo_mode_active());
-    player->ApplyGamepadFrame(Pressed(InputAction::TogglePhotoMode), 0.016f);
-    EXPECT_TRUE(player->photo_mode_active());
-    player->ApplyGamepadFrame(Pressed(InputAction::Shutter), 0.016f);
-    EXPECT_TRUE(player->consume_shutter_request());
-    EXPECT_FALSE(player->consume_shutter_request());
-    player->ApplyGamepadFrame(Pressed(InputAction::ToggleCodex), 0.016f);
-    EXPECT_TRUE(player->consume_codex_toggle());
-    EXPECT_FALSE(player->consume_codex_toggle());
 }
 
 TEST_F(GamepadPlayerController, NoKeyTogglesNoclipButTheConsoleCommandPathDoes) {
@@ -237,8 +227,10 @@ TEST_F(GamepadPlayerController, CapturedInputNeverReachesThePlayerOrReplaysAfter
     App::UiInputOwnership world;
     world.in_world = true;
     router.SetOwnership(world);
+    bool jump_queued = false;
     const auto step = [&](float dt) {
         player->ApplyGamepadFrame(pad.Poll(Input::MakeGamepadGate(router)), dt);
+        jump_queued = player->CaptureReplaySnapshot().wantsToJump;
         player->Update(dt);
     };
     step(0.016f);
@@ -251,87 +243,24 @@ TEST_F(GamepadPlayerController, CapturedInputNeverReachesThePlayerOrReplaysAfter
     router.SetOwnership(capture);
     player->ClearQueuedLiveInput();
     backend.state.axes[static_cast<std::size_t>(GamepadAxis::LeftY)] = 1.0f;
-    backend.state.buttons.set(static_cast<std::size_t>(GamepadButton::DpadUp));
+    backend.state.buttons.set(static_cast<std::size_t>(GamepadButton::A));
     step(0.1f);
     EXPECT_EQ(player->GetPosition(), start);
-    EXPECT_FALSE(player->photo_mode_active());
+    EXPECT_FALSE(jump_queued);
 
     router.SetOwnership(world);
     player->ClearQueuedLiveInput();
     step(0.1f);
     step(0.1f);
     EXPECT_EQ(player->GetPosition(), start);
-    EXPECT_FALSE(player->photo_mode_active());
+    EXPECT_FALSE(jump_queued);
 
     backend.state.axes[static_cast<std::size_t>(GamepadAxis::LeftY)] = 0.0f;
-    backend.state.buttons.reset(static_cast<std::size_t>(GamepadButton::DpadUp));
+    backend.state.buttons.reset(static_cast<std::size_t>(GamepadButton::A));
     step(0.1f);
-    backend.state.buttons.set(static_cast<std::size_t>(GamepadButton::DpadUp));
+    backend.state.buttons.set(static_cast<std::size_t>(GamepadButton::A));
     step(0.1f);
-    EXPECT_TRUE(player->photo_mode_active());
-}
-
-// The frame loop main_client runs around the Codex: the router reflects the Codex at the top
-// of each frame, the pad is polled through that gate with the Codex flag, a dismissal closes
-// it through the shared close path, and a toggle press is consumed as the Codex overlay does.
-TEST_F(GamepadPlayerController, ControllerClosesTheCodexItOpenedWhileOtherActionsStaySuppressed) {
-    ScriptedBackend backend;
-    backend.state.connected = true;
-    backend.state.device_id = 0;
-    GamepadInput pad(backend);
-    App::UiInputRouter router;
-    App::ClientAppContext app;
-    const auto frame_step = [&]() {
-        App::UiInputOwnership ownership;
-        ownership.in_world = true;
-        ownership.rml_interaction = app.hud.codexOpen;
-        router.SetOwnership(ownership);
-        const GamepadFrame frame = pad.Poll(Input::MakeGamepadGate(router, app.hud.codexOpen));
-        if (frame.dismiss_screen && app.hud.codexOpen)
-            App::CloseCodexScreen(app, nullptr);
-        player->ApplyGamepadFrame(frame, 0.016f);
-        if (player->consume_codex_toggle())
-            app.hud.codexOpen = !app.hud.codexOpen;
-        player->Update(0.016f);
-    };
-    const auto set = [&](GamepadButton button, bool down) {
-        backend.state.buttons.set(static_cast<std::size_t>(button), down);
-    };
-    frame_step();
-    ASSERT_FALSE(app.hud.codexOpen);
-
-    set(GamepadButton::DpadDown, true);
-    frame_step();
-    ASSERT_TRUE(app.hud.codexOpen);
-
-    // Holding the opening press does not close it; nothing else reaches the player.
-    frame_step();
-    EXPECT_TRUE(app.hud.codexOpen);
-    set(GamepadButton::A, true);
-    set(GamepadButton::DpadUp, true);
-    backend.state.axes[static_cast<std::size_t>(GamepadAxis::LeftY)] = 1.0f;
-    frame_step();
-    EXPECT_TRUE(app.hud.codexOpen);
-    EXPECT_FALSE(player->CaptureReplaySnapshot().wantsToJump);
-    EXPECT_FALSE(player->photo_mode_active());
-    set(GamepadButton::A, false);
-    set(GamepadButton::DpadUp, false);
-    backend.state.axes[static_cast<std::size_t>(GamepadAxis::LeftY)] = 0.0f;
-
-    set(GamepadButton::DpadDown, false);
-    frame_step();
-    EXPECT_TRUE(app.hud.codexOpen);
-    set(GamepadButton::DpadDown, true);
-    frame_step();
-    EXPECT_FALSE(app.hud.codexOpen);
-    // Still held after closing: it must not reopen it.
-    frame_step();
-    EXPECT_FALSE(app.hud.codexOpen);
-    set(GamepadButton::DpadDown, false);
-    frame_step();
-    set(GamepadButton::DpadDown, true);
-    frame_step();
-    EXPECT_TRUE(app.hud.codexOpen);
+    EXPECT_TRUE(jump_queued);
 }
 
 // ---- BodyIntentLedger.LegacyProjection ------------------------------------------------

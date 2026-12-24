@@ -175,7 +175,7 @@ Implementation dependencies:
 
 - S1: Immutable scenario packets, capture validation and explicit approval records.
 - S2: Serialized native capture and source-correlated measurement on freshly identified local hardware.
-- S5: Actual UI states and disposable public save/photo fixtures.
+- S5: Actual UI states and disposable public save fixtures.
 
 Capture: **missing**. No reviewed command retaining the complete required image/temporal packet has been established. Supporting source tests do not fill this gap.
 
@@ -1153,7 +1153,7 @@ Implementation dependencies:
 
 - S1: Immutable scenario packets, capture validation and explicit approval records.
 - S2: Serialized native capture and source-correlated measurement on freshly identified local hardware.
-- S5: Actual UI states and disposable public save/photo fixtures.
+- S5: Actual UI states and disposable public save fixtures.
 
 Capture: **missing**. The scenario selector and numeric/transition receipts exist, but retained original pixels for this complete visual claim are not wired in the current capture orchestrator.
 
@@ -1243,7 +1243,7 @@ Automated temporal evidence: **required**.
 Implementation dependencies:
 
 - S1: Immutable scenario packets, capture validation and explicit approval records.
-- S5: Actual UI states and disposable public save/photo fixtures.
+- S5: Actual UI states and disposable public save fixtures.
 
 Capture: **existing_subset**. Source-wired still producer only; command has not been rerun for this catalog. Review source pins and workload before capture; variants, motion evidence and performance remain unqualified.
 

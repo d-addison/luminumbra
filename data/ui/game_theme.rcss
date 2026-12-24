@@ -39,7 +39,7 @@ scrollbarvertical { width: 12dp; }
 scrollbarvertical slidertrack { background-color: $paper; }
 scrollbarvertical sliderbar { width: 12dp; min-height: 36dp; background-color: $rule; border-radius: 5dp; }
 scrollbarvertical sliderbar:hover { background-color: $accent; }
-button, select, input, .btn, .toggle, .keybind-rebind, .gallery-back, .preset-chip,
+button, select, input, .btn, .toggle, .keybind-rebind, .preset-chip,
 .preview-weather, .preview-reset, .param-tab, .customize-header, .preset-delete {
     display: inline-block; box-sizing: border-box; tab-index: auto; cursor: pointer;
     color: $ink; background-color: $field; border: 1dp $rule; border-radius: 3dp;
@@ -48,7 +48,7 @@ button, select, input, .btn, .toggle, .keybind-rebind, .gallery-back, .preset-ch
     transition: background-color 0.15s cubic-out, color 0.12s linear-in-out;
 }
 button:hover, select:hover, input:hover, .btn:hover, .toggle:hover, .keybind-rebind:hover,
-.gallery-back:hover, .preset-chip:hover, .preview-weather:hover, .preview-reset:hover,
+.preset-chip:hover, .preview-weather:hover, .preview-reset:hover,
 .param-tab:hover, .customize-header:hover, .preset-delete:hover {
     background-color: $hover; border-color: $accent; color: $highlight;
 }
@@ -128,8 +128,7 @@ body#main_menu {
 #nav button:hover .advance, #nav button:focus-visible .advance, #nav .primary .advance { opacity: 1; right: 13dp; }
 .version-info { background-color: $papere6; padding: 4dp 8dp; position: absolute; right: 4.3%; bottom: 6.5%; font-size: 0.875rem; letter-spacing: 2dp; color: $ink; }
 .pause-overlay { width: 100%; height: 100%; background-color: $paper66; backdrop-filter: blur(10px); }
-.pause-panel, .library, .creation-panel, .preview-section, .settings-panel, .modal,
-.gallery-container, .verdict-panel, .codex-panel {
+.pause-panel, .library, .creation-panel, .preview-section, .settings-panel, .modal {
     box-sizing: border-box; border: 1dp $rule; border-top-color: $highlight;
     background-color: $panelf1; box-shadow: #0007 0 6dp 12dp;
     decorator: linear-gradient(140deg, $highlight0c, transparent 50%);
@@ -255,7 +254,7 @@ button.btn-danger.primary:hover { background-color: $accent; }
     .motes { display: block; }
     .grain { display: none; }
     .pause-panel, .settings-panel, .library, .creation-panel, .preview-section,
-    .gallery-container, .codex-panel, .modal, .verdict-panel {
+    .modal {
         background-color: $panelf2; box-shadow: $accent35 0 0 12dp, $paper99 0 6dp 12dp;
         decorator: radial-gradient(ellipse at 92% 0%, $accent0c, transparent 64%);
     }
@@ -299,10 +298,10 @@ body.backdrop-half .settings-panel, body.backdrop-half .creation-panel, body.bac
 body.backdrop-off #graphics_reset, body#pause.backdrop-off #nav button, body.backdrop-off .settings-panel,
 body.backdrop-off .creation-panel, body.backdrop-off .folio { backdrop-filter: none; }
 body.contrast .settings-panel, body.contrast .library, body.contrast .pause-panel,
-body.contrast .creation-panel, body.contrast .preview-section, body#main_menu.contrast .folio, body.contrast .modal, body.contrast .codex-panel, body.contrast .gallery-container, body.contrast .verdict-panel, body.contrast .photo-readout, body.contrast .hud-objective, body.contrast .hud-tutorial, body.contrast .hud-corner, body.contrast .hud-farming { background-color: $paper; }
+body.contrast .creation-panel, body.contrast .preview-section, body#main_menu.contrast .folio, body.contrast .modal, body.contrast .hud-texture, body.contrast .hud-corner, body.contrast .hud-farming { background-color: $paper; }
 body.contrast label, body.contrast .text-secondary { color: #ffffff; }
 button:focus-visible, select:focus-visible, input:focus-visible, .keybind-rebind:focus-visible,
-.gallery-back:focus-visible, .preset-chip:focus-visible, .preview-weather:focus-visible,
+.preset-chip:focus-visible, .preview-weather:focus-visible,
 .preview-reset:focus-visible, .customize-header:focus-visible, .toggle:focus-visible,
 .param-tab:focus-visible, .save-preset-btn:focus-visible, .preset-delete:focus-visible {
     box-shadow: $paper 0 0 0 2dp, $highlight 0 0 0 4dp;

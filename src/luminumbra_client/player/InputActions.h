@@ -23,22 +23,8 @@ enum class InputAction : int {
     NoclipUp,
     NoclipDown,
     ToggleNoclip,
-    // photography photo-mode capture loop (feature). Read-only w.r.t. sim:
-    // these drive a client-only PhotoModeState + capture/persist, never a tick.
-    TogglePhotoMode,
-    Shutter,
-    LensApertureUp,    // stop DOWN (larger f-number, deeper DoF)
-    LensApertureDown,  // open UP   (smaller f-number, shallower DoF / more bokeh)
-    LensFocusUp,       // push focus distance farther
-    LensFocusDown,     // pull focus distance nearer
-    LensShutterUp,     // FASTER shutter (less light / higher EV) —  manual exposure
-    LensShutterDown,   // SLOWER shutter (more light / lower EV)
-    LensIsoUp,         // raise ISO (more sensitivity / lower required EV)
-    LensIsoDown,       // lower ISO (less sensitivity / higher required EV)
-    PhotoTodBack,      // photo mode: scrub time-of-day BACKWARD (toward dawn) —
-    PhotoTodForward,   // photo mode: scrub time-of-day FORWARD (toward dusk/night)
-    PhotoWeatherCycle, // photo mode: cycle weather/atmosphere preset (clear/fog/rain/snow/storm)
-    ToggleCodex,       // open/close the creature codex browse screen (client-only)
+    ToggleFreeCamera, // detach the view from the player and hide the HUD (client-only)
+    Screenshot,       // free camera: save the current frame
     //   farming verbs: act on the plant nearest the player's aim. The sim verbs
     // are deterministic (FarmingSystem.h); only fire on a key press, so headless gates are
     // unaffected.
@@ -98,20 +84,8 @@ inline constexpr std::array<InputActionDef, kInputActionCount> kInputActionDefs 
     {InputAction::NoclipDown, "NoclipDown", GLFW_KEY_LEFT_CONTROL},
     // No default key: the developer console's "player noclip" command toggles noclip.
     {InputAction::ToggleNoclip, "ToggleNoclip", GLFW_KEY_UNKNOWN},
-    {InputAction::TogglePhotoMode, "TogglePhotoMode", GLFW_KEY_P},
-    {InputAction::Shutter, "Shutter", GLFW_KEY_ENTER},
-    {InputAction::LensApertureUp, "LensApertureUp", GLFW_KEY_RIGHT_BRACKET},
-    {InputAction::LensApertureDown, "LensApertureDown", GLFW_KEY_LEFT_BRACKET},
-    {InputAction::LensFocusUp, "LensFocusUp", GLFW_KEY_EQUAL},
-    {InputAction::LensFocusDown, "LensFocusDown", GLFW_KEY_MINUS},
-    {InputAction::LensShutterUp, "LensShutterUp", GLFW_KEY_PERIOD},
-    {InputAction::LensShutterDown, "LensShutterDown", GLFW_KEY_COMMA},
-    {InputAction::LensIsoUp, "LensIsoUp", GLFW_KEY_APOSTROPHE},
-    {InputAction::LensIsoDown, "LensIsoDown", GLFW_KEY_SEMICOLON},
-    {InputAction::PhotoTodBack, "PhotoTodBack", GLFW_KEY_K},
-    {InputAction::PhotoTodForward, "PhotoTodForward", GLFW_KEY_L},
-    {InputAction::PhotoWeatherCycle, "PhotoWeatherCycle", GLFW_KEY_T},
-    {InputAction::ToggleCodex, "ToggleCodex", GLFW_KEY_C},
+    {InputAction::ToggleFreeCamera, "ToggleFreeCamera", GLFW_KEY_P},
+    {InputAction::Screenshot, "Screenshot", GLFW_KEY_ENTER},
     {InputAction::FarmPlant, "FarmPlant", GLFW_KEY_F},
     {InputAction::FarmWater, "FarmWater", GLFW_KEY_G},
     {InputAction::FarmFertilize, "FarmFertilize", GLFW_KEY_H},

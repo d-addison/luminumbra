@@ -1,6 +1,6 @@
 #include "InstinctLocomotionSystem.h"
 #include "BodyWish.h"
-#include "CreatureTickAdmission.h"
+#include "TickAdmission.h"
 #include "PerceptionSystem.h"
 
 #include <algorithm>
@@ -180,7 +180,7 @@ void VisitNeighbors(const NeighborGrid& grid,
 } // namespace
 
 InstinctLocomotionTickStats RunInstinctLocomotionOnTick(entt::registry& registry,
-                                                        const CreatureTickAdmission* admission) {
+                                                        const TickAdmission* admission) {
     using Luminumbra::Components::ActionPlanComponent;
     using Luminumbra::Components::LocomotionIntentComponent;
     using Luminumbra::Components::LocomotionPathComponent;

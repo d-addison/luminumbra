@@ -13,7 +13,7 @@
 // and the canonical headless determinism roster carries none (terrain/water only),
 // so wiring it into the tick does not move world_hash.
 
-#include "CreatureTickAdmission.h"
+#include "TickAdmission.h"
 
 #include <algorithm>
 #include <array>
@@ -116,7 +116,7 @@ struct PerceptionTickStats {
 };
 
 inline PerceptionTickStats RunPerceptionSystemOnTick(
-    entt::registry& registry, float dt, const CreatureTickAdmission* admission = nullptr) {
+    entt::registry& registry, float dt, const TickAdmission* admission = nullptr) {
     using Luminumbra::Components::AwarenessComponent;
     using Luminumbra::Components::PerceptionComponent;
     using Luminumbra::Components::SensableComponent;

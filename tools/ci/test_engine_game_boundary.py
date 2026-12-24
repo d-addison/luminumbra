@@ -41,6 +41,7 @@ HEADER_SUFFIXES = SOURCE_SUFFIXES - {".c", ".cc", ".cpp", ".cxx"}
 # primitives (InstinctPlanner, perception, spatial grids) are intentionally absent.
 GAME_PATTERNS = (
     "src/luminumbra_common/game/*",
+    "src/luminumbra_client/game/*",
     "src/luminumbra_client/ui/components/game/*",
     *("src/luminumbra_common/ai/" + name + "*" for name in (
         "Creature", "Ecology", "Evolution", "CircadianSystem", "DecompositionSystem",
@@ -55,13 +56,18 @@ GAME_PATTERNS = (
         "CreatureProcgen", "CropLifecycle", "Farming", "Irrigation", "PhotoScoring",
         "PlantCoarse", "PlantDisease", "PlantGrowth", "PlantProcgen", "Pollination", "SoilNutrient")),
     "src/luminumbra_common/persistence/PlantPersistence.h",
+    "src/luminumbra_common/persistence/SessionAuthority.cpp",
+    "src/luminumbra_common/replay/SessionReplay.*",
+    "src/luminumbra_common/world/CreatureRegions.*",
     "src/luminumbra_common/world/GameSession.*",
+    "src/luminumbra_common/world/GameSessionPhysics.*",
     "src/luminumbra_common/world/PlayerAvatar.*",
+    "src/luminumbra_common/world/SessionSpecies.*",
     "src/luminumbra_client/WorldDressing.*",
     "src/luminumbra_client/player/PlayerController.*",
     *("src/luminumbra_client/app/" + name + "*" for name in (
         "BushFoliage", "CaveFlourishes", "CreatureBodyAttachment", "FarmSpeciesCache",
-        "GameAssets", "MenuScreens", "PhotoEnvironment", "ProcgenPalettes")),
+        "GameAssets", "MenuScreens", "ProcgenPalettes")),
     "src/luminumbra_client/audio/EnvironmentalAudio*",
 )
 INCLUDE_ROOTS = ("src", "src/luminumbra_client", "src/luminumbra_common", "include")
@@ -140,6 +146,9 @@ def collect_edges(sources, targets):
             visited.add(source)
             if source not in graph:
                 raise ValueError(f"missing target source: {target}: {source}")
+            # Game code may use its own headers; only engine sources can break the direction.
+            if game_owned(source):
+                continue
             for header in sorted(graph[source]):
                 if game_owned(header):
                     result.add((target, source, header))
@@ -195,6 +204,44 @@ def repository_edges(tree):
     targets["unregistered"] = {path for path in sources if path not in compiled
                                and PurePosixPath(path).suffix not in HEADER_SUFFIXES}
     return collect_edges(sources, targets), targets
+
+
+# The full engine library and its headless host. Unlike the mixed targets above
+# they have no baseline: one include, source, link or content path is a failure.
+ENGINE_TARGETS = ("luminumbra_engine", "luminumbra_engine_headless")
+ENGINE_HOST = "src/luminumbra_engine_host/"
+ENGINE_ONLY_STUBS = frozenset({"src/luminumbra_common/world/EngineOnlySession.cpp",
+                               "src/luminumbra_common/persistence/EngineOnlyAuthority.cpp"})
+GAME_CONTENT = re.compile(r"\b(?:species|creatures|plants|crops|codex|aether|worlds/atlas|parts-library|luminumbra-game)\b",
+                          re.IGNORECASE)
+
+
+def verify_engine(tree):
+    current, sources = repository_edges(tree)
+    links = {target: details["links"] - {"PUBLIC", "PRIVATE", "INTERFACE"} for target, details in
+             CMAKE["targets_in"](tree.root, tree.root / "src/luminumbra_common/CMakeLists.txt",
+                                 strict_sources=True).items()}
+    problems = [f"game include: {source} -> {header}" for target, source, header in sorted(current)
+                if target in ENGINE_TARGETS]
+    for target in ENGINE_TARGETS:
+        if target not in sources:
+            raise ValueError(f"missing engine target: {target}")
+        problems += [f"game source in {target}: {path}" for path in sorted(sources[target]) if game_owned(path)]
+    problems += [f"baseline allowance: {row}" for row in sorted(read_baseline(tree)) if row[0] in ENGINE_TARGETS]
+    if "luminumbra_common" in links["luminumbra_engine"]:
+        problems.append("luminumbra_engine links the game library")
+    if links["luminumbra_engine_headless"] != {"luminumbra_engine"}:
+        problems.append(f"headless host links: {sorted(links['luminumbra_engine_headless'])}")
+    # Refusing definitions belong to the host only; in the library they would
+    # replace the game's own definitions.
+    for target, owned in sources.items():
+        if owned & ENGINE_ONLY_STUBS and target != "luminumbra_engine_headless":
+            problems.append(f"refusing definitions compiled into {target}")
+    for path in sorted(tree.paths):
+        if path.startswith(ENGINE_HOST) and GAME_CONTENT.search(path + "\n" + tree.read(path)):
+            problems.append(f"game content in the engine host: {path}")
+    if problems:
+        raise ValueError("\n".join(problems))
 
 
 # The SDK and its example hosts have a closed dependency graph. The mixed
@@ -308,6 +355,66 @@ class EngineGameBoundary(unittest.TestCase):
               for target in sorted({*targets, "headers"})))
         self.assertFalse(new, "New engine/game include edges (extract or invert the dependency):\n"
                          + '\n'.join(f"{target}: {source} -> {header}" for target, source, header in new))
+        stale = sorted(read_baseline(tree) - current)
+        self.assertFalse(stale, "Removed edges still allowed (delete these baseline rows):\n"
+                         + '\n'.join(map(str, stale)))
+
+    def test_engine_targets_are_game_free(self):
+        verify_engine(IO["Tree"](ROOT))
+
+    def test_engine_targets_refuse_each_game_dependency(self):
+        with tempfile.TemporaryDirectory(prefix="engine-target-") as directory:
+            root = Path(directory).resolve()
+            subprocess.run(["git", "init", "--quiet", str(root)], check=True)
+            common, manifest = "src/luminumbra_common/", "src/luminumbra_common/CMakeLists.txt"
+            files = {
+                "src/CMakeLists.txt": "",
+                manifest: 'add_library(luminumbra_engine OBJECT core/Service.cpp)\n'
+                          'add_library(luminumbra_common STATIC game/PhotoMode.cpp)\n'
+                          'target_link_libraries(luminumbra_common PUBLIC luminumbra_engine)\n'
+                          'add_executable(luminumbra_engine_headless ../luminumbra_engine_host/HeadlessHost.cpp '
+                          'world/EngineOnlySession.cpp)\n'
+                          'target_link_libraries(luminumbra_engine_headless PRIVATE luminumbra_engine)\n',
+                common + "core/Service.cpp": '#include "Service.h"\n',
+                common + "core/Service.h": "",
+                common + "game/PhotoMode.cpp": '#include "PhotoMode.h"\n',
+                common + "game/PhotoMode.h": "",
+                common + "world/EngineOnlySession.cpp": "",
+                ENGINE_HOST + "HeadlessHost.cpp": '#include "../luminumbra_common/core/Service.h"\n',
+                ENGINE_HOST + "content/presets/plain.json": '{"name": "plain"}',
+                BASELINE: '{"schema": 1, "edges": []}',
+            }
+            for name, text in files.items():
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(text, encoding="utf-8")
+            # Game code reading its own header is the allowed direction.
+            verify_engine(IO["Tree"](root))
+            header = common + "game/PhotoMode.h"
+            for name, text, reason in (
+                (common + "core/Service.cpp", '#include "../game/PhotoMode.h"', "game include"),
+                (common + "core/Service.h", '#include "../game/PhotoMode.h"', "game include"),
+                (ENGINE_HOST + "HeadlessHost.cpp", '#include "../luminumbra_common/game/PhotoMode.h"', "game include"),
+                (manifest, files[manifest].replace("core/Service.cpp", "core/Service.cpp game/PhotoMode.cpp"),
+                 "game source in luminumbra_engine"),
+                (manifest, files[manifest] + "target_link_libraries(luminumbra_engine PUBLIC luminumbra_common)",
+                 "links the game library"),
+                (manifest, files[manifest].replace("PRIVATE luminumbra_engine)", "PRIVATE luminumbra_common)"),
+                 "headless host links"),
+                (manifest, files[manifest].replace("core/Service.cpp", "core/Service.cpp world/EngineOnlySession.cpp", 1),
+                 "refusing definitions"),
+                (manifest, files[manifest].replace("luminumbra_engine_headless", "renamed_host"),
+                 "missing engine target"),
+                (ENGINE_HOST + "content/presets/plain.json", '{"flora": "common/plants/fern.json"}', "game content"),
+                (BASELINE, f'{{"schema": 1, "edges": [["luminumbra_engine", "{common}core/Service.cpp", "{header}"]]}}',
+                 "baseline allowance"),
+            ):
+                with self.subTest(name=name, reason=reason):
+                    (root / name).write_text(text, encoding="utf-8")
+                    try:
+                        with self.assertRaisesRegex(ValueError, reason):
+                            verify_engine(IO["Tree"](root))
+                    finally:
+                        (root / name).write_text(files[name], encoding="utf-8")
 
     def test_new_source_and_target_are_checked_from_the_working_tree(self):
         with tempfile.TemporaryDirectory(prefix="engine-boundary-") as directory:
@@ -454,6 +561,7 @@ class EngineGameBoundary(unittest.TestCase):
         for path in ("src/luminumbra_common/game/NewRules.h",
                      "src/luminumbra_common/ai/CreatureReproductionSystem.h",
                      "src/luminumbra_common/systems/FarmingSystem.h",
+                     "src/luminumbra_client/game/WildlifePresentation.cpp",
                      "src/luminumbra_client/ui/components/game/NewScreen.hpp"):
             self.assertTrue(game_owned(path), path)
         for path in ("src/luminumbra_common/ai/InstinctPlanner.h",

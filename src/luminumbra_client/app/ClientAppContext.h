@@ -14,7 +14,7 @@
 #include "app/DeveloperUiPolicy.h"
 #include "app/FarmSpeciesCache.h"
 #include "app/FrameAudioState.h"
-#include "app/PhotoEnvironment.h"
+#include "app/GaitRig.h"
 #include "app/PlaceMotes.h"
 #include "app/WildlifeContacts.h"
 #include "app/WildlifeLibrary.h"
@@ -25,9 +25,8 @@
 #include "luminumbra_common/ai/CreatureSpeciesRegistry.h"
 #include "luminumbra_common/animation/AnimationRuntime.h"
 #include "luminumbra_common/core/JobSystem.h"
-#include "luminumbra_common/game/Objectives.h"
-#include "luminumbra_common/game/PhotoMode.h"
 #include "luminumbra_common/systems/FarmingSystem.h"
+#include "player/FreeCamera.h"
 #include "rendering/EffectAnchors.h"
 #include "rendering/EffectHost.h"
 #include "rendering/LightningBolt.h"
@@ -73,37 +72,20 @@ inline constexpr int kFrameScanSettleFrames = 90;
 // instead of looping forever.
 inline constexpr int kFrameScanWatchdogFrames = 4000;
 
-// Photo mode / codex / objectives / farming HUD / settings-rebind state.
+// Free camera / farming HUD / settings-rebind state.
 // Client-only presentation state — none of it participates in any baseline
-// NetworkStateHash (PhotoCodex.h documents this), so photo mode is a pure
-// read-mostly observer. The *Sig strings cache the last-rendered DOM text so
+// NetworkStateHash. The *Sig strings cache the last-rendered DOM text so
 // the RML documents are only touched when the content actually changes.
 struct HudState {
-    luminumbra::game::PhotoModeState photoMode;
-    PhotoEnvironmentOverride photoEnvironment;
-    PhotoExposureOverride photoExposure;
-    PhotoWeatherOverride photoWeather;
-    bool photoModeUiShown = false; //  photo_mode.rml vs hud.rml is the active in-game overlay
-    luminumbra::game::PhotoCodex photoCodex;
-    // Data-driven creature species metadata (display names + rarity) the
-    // codex/discovery HUD resolve a captured species_id against. Loaded once
-    // from data/common/creatures/species after the runtime root is known;
-    // client-only, never hashed.
+    // Detached view with the HUD hidden. The HUD is not drawn while it is active.
+    FreeCamera freeCamera;
+    // Data-driven creature species metadata, loaded once from
+    // data/common/creatures/species after the runtime root is known. Interactive
+    // spawning and creature audio resolve species against it. Never hashed.
     luminumbra::ai::CreatureSpeciesRegistry creatureSpecies;
-    // Progression goals surfaced on the in-game HUD. Initialised lazily once
-    // in-game with the default world's first creature so the starter chain is
-    // always achievable. Client-only, never hashed.
-    luminumbra::game::ObjectiveSet objectives;
-    bool objectivesInit = false;
-    std::string objHudSig;
     std::string farmHudSig;
     // Document generation last observed by the cached HUD signatures.
     std::uint64_t hudDocumentGeneration = 0;
-    // Creature codex browse overlay (client-only). codexOpen toggles via the
-    // ToggleCodex key; codexSig throttles re-population so rows are rebuilt
-    // only when discovery changes.
-    bool codexOpen = false;
-    std::string codexSig;
     // Settings menu — frees the cursor so the ImGui panel is clickable. While
     // rebindCaptureAction >= 0 the next key press is captured as that action's
     // binding.

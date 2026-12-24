@@ -9,7 +9,6 @@
 #include "input/UiInputSettings.h"
 #include "luminumbra_common/core/CaptureContentPaths.h"
 #include "luminumbra_common/core/FramePacing.h"
-#include "rendering/PixelIo.h"
 #include "rendering/passes/PassGlHelpers.h"
 #include <GLFW/glfw3.h>
 #include <RmlUi/Core.h>
@@ -614,8 +613,6 @@ void RmlUiManager::LoadDocument(const std::string& rml_path, bool reload) {
     if (document->GetId() == "world_selection")
         StartWorldScan(document);
     BindEventListeners(document);
-    if (document->GetId() == "gallery")
-        PopulateGallery(document);
     document->Show();
     ApplyTheme();
     if (m_settingsSaveFailed) {
@@ -1353,101 +1350,6 @@ std::string FormatPercent(float v01) {
 }
 
 } // namespace
-
-void RmlUiManager::PopulateGallery(Rml::ElementDocument* document) {
-    if (!document)
-        return;
-    Rml::Element* grid = document->GetElementById("gallery_grid");
-    if (!grid)
-        return;
-
-    namespace fs = std::filesystem;
-    std::error_code ec;
-
-    // Fixture/capture content contains authored thumbnails. Interactive photos
-    // are published directories whose image, thumbnail and verdict all completed.
-    const bool fixture_source =
-        !m_galleryCaptureDir.empty() || Filesystem::capture_content_paths().active();
-    struct GalleryPhoto {
-        int id = 0;
-        int stars = 0;
-        bool legacy = false;
-    };
-    // Names are bounded to 65536 entries; only the newest twelve valid photos
-    // need payload reads in an intact gallery. Never read every historical image.
-    std::vector<GalleryPhoto> candidates;
-    const fs::path thumbs_dir = m_galleryCaptureDir.empty()
-                                    ? fs::path(m_assetRoot) / "data" / "ui" / "captures"
-                                    : m_galleryCaptureDir;
-    if (!Filesystem::capture_content_paths().allows(thumbs_dir))
-        return;
-    constexpr std::size_t kMaxGalleryEntries = 65536;
-    std::size_t entries = 0;
-    for (fs::directory_iterator entry(thumbs_dir, ec), end; !ec && entry != end;
-         entry.increment(ec)) {
-        if (entries == kMaxGalleryEntries) {
-            candidates.clear();
-            break;
-        }
-        ++entries;
-        const auto path = entry->path();
-        if (fixture_source && path.extension() != ".tga")
-            continue;
-        const bool legacy = path.extension() == ".tga";
-        const std::string stem =
-            Filesystem::GenericUtf8PathString(legacy ? path.stem() : path.filename());
-        if (stem.rfind("cap_", 0) != 0)
-            continue;
-        int id = 0;
-        const auto digits = std::string_view(stem).substr(4);
-        const auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), id);
-        if (parsed.ec != std::errc{} || parsed.ptr != digits.data() + digits.size() || id <= 0 ||
-            stem != "cap_" + std::to_string(id))
-            continue;
-        candidates.push_back({.id = id, .stars = 0, .legacy = legacy});
-    }
-    if (ec)
-        candidates.clear();
-    // Prefer published directories over historical flat files for a duplicate id.
-    std::sort(candidates.begin(),
-              candidates.end(),
-              [](const GalleryPhoto& left, const GalleryPhoto& right) {
-                  return left.id != right.id ? left.id > right.id : left.legacy < right.legacy;
-              });
-    std::vector<GalleryPhoto> ids;
-    for (auto photo : candidates) {
-        if (!ids.empty() && ids.back().id == photo.id)
-            continue;
-        const int id = photo.id;
-        const bool legacy = photo.legacy;
-        if (!Filesystem::capture_content_paths().active()) {
-            if (!fixture_source &&
-                !Rendering::ReadCompletedPhotoCapture(m_assetRoot, id, photo.stars, legacy))
-                continue;
-        }
-        ids.push_back(photo);
-        if (ids.size() == 12)
-            break;
-    }
-    if (ids.empty()) {
-        grid->SetInnerRML(
-            "<p class=\"gallery-empty\">No photos yet \xE2\x80\x94 enter a world, raise the "
-            "viewfinder, and press the shutter. Your shots appear here.</p>");
-        return;
-    }
-
-    std::string html;
-    for (const auto& [id, stars, legacy] : ids) {
-        const std::string image =
-            "cap_" + std::to_string(id) + (legacy ? ".tga" : "/thumbnail.tga");
-        html += "<div class=\"photo-card\"><img class=\"photo-thumb\" src=\"" + m_galleryImgPrefix +
-                image + "\"/>";
-        if (stars >= 4)
-            html += "<img class=\"photo-fav\" src=\"glyph-star\"/>";
-        html += "</div>";
-    }
-    grid->SetInnerRML(html);
-}
 
 bool RmlUiManager::SetThemeId(const std::string& id) {
     if (!m_context)

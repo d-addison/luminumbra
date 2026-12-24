@@ -155,7 +155,7 @@ void UpdateCaveFlourishes(ClientAppContext& app,
     }
 
     // LUMIN CRYSTALS — emissive point lights that light dark caves (so you can
-    // see + photograph underground without sunlight) and double as photo subjects.
+    // see underground without sunlight).
     // consume the background scan when the batch lands (non-blocking
     // poll of the JobHandle counter). Rank the deduplicated sites around the viewer.
     if (background_scan.scan && background_scan.scan->world == fws &&

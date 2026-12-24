@@ -32,7 +32,7 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/app/HangWatchdog.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/AuthoringTools.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/DebugOverlays.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/app/PhotoEnvironment.h
+    ${CMAKE_CURRENT_LIST_DIR}/app/WeatherPreview.h
     ${CMAKE_CURRENT_LIST_DIR}/app/EffectFrame.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/PlaceMotes.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/FrameAudio.cpp
@@ -57,7 +57,7 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/app/RuntimeRoot.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/RuntimeStateRecorder.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/WildlifeLibrary.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/app/WildlifePresentation.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/WildlifePresentation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/WindowModeControls.cpp
 
     # Core
@@ -107,6 +107,7 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/player/BodyPredictionHost.cpp
     ${CMAKE_CURRENT_LIST_DIR}/player/BodyView.cpp
     ${CMAKE_CURRENT_LIST_DIR}/player/BodyFeedback.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/player/FreeCamera.cpp
     ${CMAKE_CURRENT_LIST_DIR}/player/LocalBodyHost.cpp
     ${CMAKE_CURRENT_LIST_DIR}/player/PlayerCommands.cpp
     ${CMAKE_CURRENT_LIST_DIR}/player/PlayerController.cpp

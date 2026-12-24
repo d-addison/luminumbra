@@ -13,7 +13,7 @@ rules, authoritative game components, composition, content and presentation.
 |---|---|
 | Engine core | Lifecycle, stable identities, ECS services, jobs, deterministic scheduling/RNG, registration, canonical encoding, commands and diagnostics |
 | Optional engine modules | Rendering, physics/character movement, animation, voxel storage/generation/streaming, water/weather and field solvers, audio, UI/input, scripting, persistence/network/replay mechanisms, reusable AI and behavior facilities |
-| Game | Species/ecosystem rules, diets and reproduction conditions, farming yields, photography/codex/objectives/difficulty, aether meaning, abilities, authored biomes/materials/presets, screens/HUD, soundscapes and the composition of selected modules |
+| Game | Species/ecosystem rules, diets and reproduction conditions, farming yields, difficulty, aether meaning, abilities, authored biomes/materials/presets, screens/HUD, soundscapes and the composition of selected modules |
 
 Aether is a game implementation of a reusable field concept. An optional engine
 field module can supply storage, sampling, diffusion, decay and generic source/sink
@@ -50,6 +50,14 @@ network admission. Reuse the existing Lua infrastructure where justified by the
 runtime review. Its proposed API manifest is not evidence that every binding exists.
 Script or content changes may require a controlled session restart; live reload
 must have an explicit state and compatibility contract before it is advertised.
+
+## Enforced engine library boundary
+
+`luminumbra_engine` contains the engine part of `src/luminumbra_common`, and
+`luminumbra_common` adds the game part. `luminumbra_engine_headless` starts the
+engine with no game code or content. CI refuses any game include, source, link or
+content in these two targets. The other targets keep a baseline of old includes
+that can only shrink. The [slice list](plans/engine-split.md) has the current state.
 
 ## Enforced SDK boundary
 

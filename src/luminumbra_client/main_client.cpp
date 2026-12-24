@@ -49,7 +49,8 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "app/StrikePresentation.h"
 #include "app/TraceEvents.h"
 #include "app/TraversalSoak.h"
-#include "app/WildlifePresentation.h"
+#include "app/WeatherPreview.h"
+#include "game/WildlifePresentation.h"
 #include "app/WindowModeControls.h"
 #include "audio/AudioManagerFactory.h"
 #include "audio/AudioPropagationSystem.h"   // ComputeWaterfallRoar (static)
@@ -85,8 +86,8 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "debug/widgets/RenderControlWidgets.h"
 #include "input/GamepadGate.h"
 #include "input/GlfwGamepadBackend.h"
-#include "luminumbra_common/ai/CreatureSpeciesRegistry.h" // species id -> display name for the codex/discovery HUD
-#include "luminumbra_common/ai/EcologyTuningConfig.h" //  resolve sim.ecology brain tuning
+#include "luminumbra_common/ai/CreatureSpeciesRegistry.h" // species metadata for interactive spawning
+#include "luminumbra_common/ai/EcologyTuningConfig.h"     //  resolve sim.ecology brain tuning
 #include "luminumbra_common/ai/SimTuningConfig.h" // full-control: resolve per-system creature tuning
 #include "luminumbra_common/animation/AnimationRuntime.h" // skinned skeleton/clip loaders for ambient wildlife
 #include "luminumbra_common/components/AlarmComponents.h"      // herd-alarm collective flee
@@ -110,9 +111,6 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/core/SystemConfig.h" // user.* video/audio/controls settings
 #include "luminumbra_common/core/WaterAttribution.h"
-#include "luminumbra_common/game/CodexView.h" // pure presentation model for the codex browse screen
-#include "luminumbra_common/game/Objectives.h" // progression goals surfaced on the HUD
-#include "luminumbra_common/game/PhotoMode.h" // photo-capture feature: photo-mode capture loop (read-only observer)
 #include "luminumbra_common/network/NetworkLoopbackAuthority.h"
 #include "luminumbra_common/persistence/CreatedWorldArtifacts.h"
 #include "luminumbra_common/persistence/SavedInputFile.h"
@@ -144,7 +142,6 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "rendering/CaptureManifestLive.h"
 #include "rendering/CaptureVerdict.h"
 #include "rendering/CelestialBodyModel.h"
-#include "rendering/ExposureModel.h" //  rendering: lens EV -> render exposure multiplier
 #include "rendering/FarLodSystem.h"
 #include "rendering/FarWorldDiagnostics.h"
 #include "rendering/FarWorldSelection.h"
@@ -325,10 +322,10 @@ static void DrainWorldDressing(Luminumbra::JobSystem& jobs,
     worldDressing.reset();
 }
 
-// The host owns the live snapshot separately from photo mode. The authoring
+// The host owns the live snapshot. The authoring
 // panel only supplies the current draft, even when the preview lasts many frames.
 struct AuthoringPreview {
-    PhotoWeatherOverride weather;
+    WeatherPreviewOverride weather;
     std::optional<float> time;
 
     void Apply(Luminumbra::Rendering::RenderPipeline& pipeline,
@@ -337,8 +334,8 @@ struct AuthoringPreview {
             time = pipeline.get_time_of_day();
             pipeline.set_time_of_day(*preview.time_of_day);
         }
-        const auto mode = CyclePhotoWeather({}, preview.weather_index);
-        if (mode.weather_active)
+        const auto mode = WeatherPresetAt(preview.weather_index);
+        if (mode.active)
             weather.Apply(pipeline, mode.weather, preview.intensity);
     }
 
@@ -409,12 +406,10 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
         // order. Each is the grovestrider rig recolored by its species
         // base_color and scaled by its genome build — GameSession's
         // SamplePosesOnTick animates them, the CreatureBrain wanders them
-        // (grounded via a Jolt avatar like the timelapse herd), and
-        // GatherPhotoSubjects sees them so the codex fills in normal
-        // play. Water-cell candidates became capped drinking-spot
-        // WaterHoles in the computation. The EnTT emplaces + physics
-        // avatar creation here are main-thread-only — that is why the
-        // consume (not the computation) stays on this thread.
+        // (grounded via a Jolt avatar like the timelapse herd). Water-cell candidates became capped
+        // drinking-spot WaterHoles in the computation. The EnTT emplaces + physics avatar creation
+        // here are main-thread-only — that is why the consume (not the computation) stays on this
+        // thread.
         if (pend.wildlife) {
             auto* phys = gameSession->GetPhysicsSystem();
             std::size_t budget = kCreatureBudget;
@@ -1095,12 +1090,12 @@ static bool CompleteWorldDressing(const ClientAppContext& app,
 // preparation also bypasses the synchronous fallback's four-column cap.
 static bool CompleteFoliagePreparation(const ClientAppContext& app,
                                        const RuntimeScenarioConfig& scenario_config,
-                                       bool photo_mode_active) {
+                                       bool free_camera_active) {
     const auto& capture = app.capture;
     return (scenario_config.active() && !capture.play_paths) || capture.scene_active ||
            !capture.render_benchmark_path.empty() || capture.frame_scan_active ||
            capture.render_parity_active || capture.timelapse_frames > 0 || capture.survey_active ||
-           photo_mode_active;
+           free_camera_active;
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
@@ -1110,7 +1105,7 @@ static void UpdateFoliageScatter(ClientAppContext& g_app,
                                  Luminumbra::Rendering::Camera* g_camera,
                                  Luminumbra::world::GameSession* gameSession,
                                  Luminumbra::Rendering::RenderPipeline& renderPipeline,
-                                 bool photo_mode_active,
+                                 bool free_camera_active,
                                  double& rb_scatter_ms,
                                  double& rb_foliage_ms) {
     // FOLIAGE in normal play: the GPU grass scatter was previously only
@@ -1232,7 +1227,7 @@ static void UpdateFoliageScatter(ClientAppContext& g_app,
                                 .count();                             //
             const auto _rb_fol_t0 = std::chrono::steady_clock::now(); //
             const bool complete =
-                CompleteFoliagePreparation(g_app, scenario_config, photo_mode_active);
+                CompleteFoliagePreparation(g_app, scenario_config, free_camera_active);
             foliage->rebuild_instances(
                 chunk_scatter,
                 &Luminumbra::Rendering::FoliageSurfaceQuery,
@@ -2229,11 +2224,11 @@ int main(int argc, char* argv[]) {
     }
 
     // --ui-thumbs N [--ui-thumbs-dir d]: capture N clean landscape thumbnails from the menu
-    // backdrop world (varied yaw + time-of-day), one window session. For world/gallery tiles.
+    // backdrop world (varied yaw + time-of-day), one window session. For world tiles.
     if (const int n = GetCommandLineIntOption(argc, argv, "--ui-thumbs", 0); n > 0) {
         g_app.capture.ui_thumbs = n;
         g_app.capture.ui_thumbs_dir =
-            GetCommandLineOption(argc, argv, "--ui-thumbs-dir", "data/ui/thumbs");
+            GetCommandLineOption(argc, argv, "--ui-thumbs-dir", "captures/ui_thumbs");
         std::error_code _t_ec;
         std::filesystem::create_directories(g_app.capture.ui_thumbs_dir, _t_ec);
         LUMINUMBRA_CORE_INFO("UI thumbnail mode: {} thumbs -> {}/thumb_*.ppm",
@@ -2724,9 +2719,8 @@ int main(int argc, char* argv[]) {
             gameSession->SetRegionSchedulerConfig(
                 {.work_limit = 0, .hold_ticks = 30, .reduced_shift = 1});
 
-        // Load creature species metadata (display names + rarity) for the codex/discovery
-        // HUD. Missing/partial data degrades gracefully: DisplayName falls back to
-        // "Species #<id>", so the capture loop never blanks out.
+        // Load creature species metadata for interactive spawning and creature
+        // audio. Missing or partial data leaves those species out.
         {
             std::vector<std::string> species_errors;
             const std::filesystem::path species_dir =
@@ -2789,15 +2783,6 @@ int main(int argc, char* argv[]) {
             g_uiManager->Init(window, audioManager.get());
             if (!g_uiManager->GetContext())
                 return false;
-            // --ui-fixtures points capture-backed screens at
-            // deterministic committed fixture data so --ui-screenshot output is
-            // reproducible on any checkout (the live gallery is empty until a player
-            // presses the shutter). Gallery today; extend per-screen as fixtures grow.
-            if (g_app.capture.ui_fixtures) {
-                g_uiManager->SetGalleryCaptureSource(
-                    root_dir / "data" / "ui" / "fixtures" / "captures", "fixtures/captures/");
-                LUMINUMBRA_CORE_INFO("UI fixtures: gallery sourcing data/ui/fixtures/captures");
-            }
             // opt-in UI hot reload: watch data/ui and reload the active document on edits.
             if (HasCommandLineFlag(argc, argv, "--ui-hot-reload")) {
                 uiHotReload.SetEnabled(true);
@@ -3384,7 +3369,8 @@ int main(int argc, char* argv[]) {
         renderPipeline.set_look(look_follower.update({}, 0.0));
         look_follower.restart();
         if (g_playerController) {
-            ReleasePhotoModeAndHud(g_app, renderPipeline);
+            if (g_camera)
+                g_app.hud.freeCamera.Exit(*g_camera);
             g_playerController.reset();
         }
     };
@@ -4616,10 +4602,10 @@ int main(int argc, char* argv[]) {
                           GLFW_KEY_PAGE_DOWN,
                           GLFW_KEY_F11})
         developerBindings.Reserve({key, 0},
-                                  Developer::Global | Developer::Gameplay | Developer::Photo,
+                                  Developer::Global | Developer::Gameplay | Developer::FreeCamera,
                                   "window/navigation");
     developerBindings.Reserve({GLFW_KEY_ENTER, GLFW_MOD_ALT},
-                              Developer::Global | Developer::Gameplay | Developer::Photo,
+                              Developer::Global | Developer::Gameplay | Developer::FreeCamera,
                               "window mode");
     developerBindings.external_conflict = [&](Developer::KeyChord chord, unsigned scopes) {
         const std::vector<int> navigation{GLFW_KEY_ESCAPE,
@@ -4639,11 +4625,9 @@ int main(int argc, char* argv[]) {
         if (std::find(navigation.begin(), navigation.end(), chord.key) != navigation.end())
             return std::string("Reserved window/navigation key");
         for (const auto& def : Luminumbra::Client::kInputActionDefs) {
-            const bool photo_only =
-                def.action >= Luminumbra::Client::InputAction::Shutter &&
-                def.action <= Luminumbra::Client::InputAction::PhotoWeatherCycle;
-            const unsigned active =
-                photo_only ? Developer::Photo : Developer::Gameplay | Developer::Photo;
+            const bool free_camera_only = def.action == Luminumbra::Client::InputAction::Screenshot;
+            const unsigned active = free_camera_only ? Developer::FreeCamera
+                                                     : Developer::Gameplay | Developer::FreeCamera;
             if ((active & scopes) && chord.key == g_systemConfig.keybind(def.name, def.default_key))
                 return std::string("Conflicts with gameplay: ") + def.name;
         }
@@ -5667,7 +5651,6 @@ int main(int argc, char* argv[]) {
         LUMIN_PROFILE_FRAME_N("Client");
         // Release weather before any frame writer, including menu previews.
         authoringPreview.Restore(renderPipeline);
-        g_app.hud.photoWeather.Restore(renderPipeline);
         if (!startup.accepts(boot.generation))
             break;
         if (benchmark_v4 && Luminumbra::Filesystem::capture_content_paths().refused()) {
@@ -6149,17 +6132,11 @@ int main(int argc, char* argv[]) {
 
         audioManager->Update();
 
-        const auto padGate =
-            Luminumbra::Client::Input::MakeGamepadGate(uiInputRouter, g_app.hud.codexOpen);
+        const auto padGate = Luminumbra::Client::Input::MakeGamepadGate(uiInputRouter);
         Luminumbra::Client::Input::GamepadFrame gamepadFrame;
         if (!scenario_config.active()) {
             gamepadFrame = gamepadInput.Poll(padGate);
-            if (gamepadFrame.dismiss_screen) {
-                CloseCodexScreen(g_app, g_uiManager.get());
-                RefreshInputOwnership(window);
-            } else {
-                DispatchUiNavigation(window, gamepadInput);
-            }
+            DispatchUiNavigation(window, gamepadInput);
         }
         if (g_uiManager) {
             g_uiManager->Update();
@@ -6522,10 +6499,14 @@ int main(int argc, char* argv[]) {
                                              gamepadInput.BackendName());
                     if (gamepadFrame.disconnected_event)
                         LUMINUMBRA_CORE_INFO("Gamepad disconnected");
-                    const bool wasPhoto = g_playerController->photo_mode_active();
+                    if (gamepadFrame.pressed.test(static_cast<std::size_t>(
+                            Luminumbra::Client::InputAction::ToggleFreeCamera))) {
+                        SetFreeCamera(window, true);
+                        gamepadFrame = {};
+                    }
+                    if (g_camera)
+                        g_app.hud.freeCamera.ShowPlayer(*g_camera);
                     g_playerController->ApplyGamepadFrame(gamepadFrame, deltaTime);
-                    if (wasPhoto != g_playerController->photo_mode_active())
-                        RefreshInputOwnership(window);
                     g_playerController->Update(deltaTime); // live input uses current ownership
                 }
                 if (g_app.capture.timelapse_moon && g_camera && gameSession) {
@@ -6896,7 +6877,7 @@ int main(int argc, char* argv[]) {
                                      g_camera.get(),
                                      gameSession.get(),
                                      renderPipeline,
-                                     g_playerController && g_playerController->photo_mode_active(),
+                                     g_app.hud.freeCamera.active(),
                                      scatter_ms,
                                      foliage_ms);
                 const auto reload_budget_begin = begin_budget_frame();
@@ -6963,8 +6944,7 @@ int main(int argc, char* argv[]) {
                         BuildProcgenBushPalette(g_procgen, renderPipeline);
                         // LIVING WORLD: ambient WILDLIFE for interactive play. The world
                         // had no creatures in normal play (only timelapse markers /
-                        // scenario rigs), so the codex/objectives loop had nothing to
-                        // photograph. Render+client-sim only; the gated headless
+                        // scenario rigs). Render+client-sim only; the gated headless
                         // world_hash is the server's and is unaffected. Skipped in
                         // capture/scenario modes (they own their own creature handling).
                         const bool legacy_interactive_play =
@@ -7128,13 +7108,16 @@ int main(int argc, char* argv[]) {
                 }
                 window_host.begin_frame();
                 if (gameSession->GetWorldSystem() && g_camera) {
-                    // Release the previous photo hold before sampling live defaults.
+                    // The player and the streaming anchor are settled. From here on the
+                    // detached view is what gets drawn.
+                    UpdateFreeCamera(window, deltaTime);
+                    // Release any previous clock hold before sampling live defaults.
                     renderPipeline.set_time_of_day_hold(false);
                     // Live play runs on the
                     // authoritative sim tick — season AND time-of-day become pure
                     // functions of it (no more frozen season-neutral tick 0; no more
                     // wall-clock day drift). Written FIRST each frame as the default:
-                    // every scenario/scene/sweep/photo pin below runs AFTER this and
+                    // every scenario/scene/sweep pin below runs AFTER this and
                     // overwrites it, so all capture paths keep their exact pins.
                     {
                         const std::uint64_t sim_tick = gameSession->GetSimulationTickCount();
@@ -7404,22 +7387,20 @@ int main(int argc, char* argv[]) {
                             }
                         }
                     }
-                    // Environment writer order: live clock/weather, photo selection,
+                    // Environment writer order: live clock/weather, authoring preview,
                     // scenario pins, benchmark/scene pins, foliage QA, frame-scan pin,
                     // render. World sweeps render their own pins before this path;
                     // timelapse advances its next-frame pin after capture.
-                    const bool photo_capture_pinned =
+                    const bool environment_pinned =
                         scenario_config.active() || g_rb_active ||
                         g_app.capture.timelapse_frames != 0 || g_app.capture.scene_active ||
                         g_app.capture.frame_scan_active || g_app.capture.render_parity_active ||
                         g_app.capture.survey_active || !g_app.capture.bake_impostor_path.empty() ||
                         !g_app.capture.ui_screenshot_screen.empty() || g_app.capture.ui_thumbs != 0;
-                    if (!photo_capture_pinned && !g_app.hud.photoMode.active &&
+                    if (!environment_pinned && !g_app.hud.freeCamera.active() &&
                         DeveloperUiAllowed(g_app) &&
                         developerConsole.Widgets().Visible("render.environment"))
                         authoringPreview.Apply(renderPipeline, authoring.Preview());
-                    UpdatePhotoEnvironment(
-                        g_app, g_playerController.get(), renderPipeline, photo_capture_pinned);
                     // Time-lapse day drift: the live clock above rewrites time of day every
                     // frame, so re-apply the capture's drifting value here (frame order,
                     // like the scene pins). Only the moon camera pins a zero daystep. It runs
@@ -7610,8 +7591,7 @@ int main(int argc, char* argv[]) {
                                              g_camera.get(),
                                              gameSession.get(),
                                              renderPipeline,
-                                             g_playerController &&
-                                                 g_playerController->photo_mode_active(),
+                                             g_app.hud.freeCamera.active(),
                                              rb_scatter_ms,
                                              rb_foliage_ms);
                     }
@@ -7719,7 +7699,7 @@ int main(int argc, char* argv[]) {
                                    Luminumbra::Rendering::DebugViewPass::replay_mode(
                                        Luminumbra::Rendering::DebugViewPass::geometry_view()),
                          .capture =
-                             photo_capture_pinned || capture_pinned || scenario_config.active() ||
+                             environment_pinned || capture_pinned || scenario_config.active() ||
                              g_app.capture.scene_active || !g_app.capture.frame_scan_path.empty() ||
                              !g_app.capture.survey_dir.empty() ||
                              !g_app.capture.ui_screens.empty() || g_app.capture.ui_preview_live ||
@@ -7727,8 +7707,7 @@ int main(int argc, char* argv[]) {
                              g_app.capture.play_paths || g_app.capture.profile_fly_seconds != 0.0 ||
                              !g_app.capture.debug_goto.empty() ||
                              !g_app.capture.render_benchmark_screenshot.empty() ||
-                             path_options.diagnostics.enabled || g_app.hud.photoMode.active ||
-                             (g_playerController && g_playerController->photo_mode_active()),
+                             path_options.diagnostics.enabled || g_app.hud.freeCamera.active(),
                          .benchmark = !g_app.capture.render_benchmark_path.empty(),
                          .headless = hidden_window || g_windowState.mode == WindowMode::Headless,
                          .test_harness = sky_test_harness});
@@ -8234,18 +8213,17 @@ int main(int argc, char* argv[]) {
                                       g_procgen,
                                       uiInputRouter,
                                       observedFrame);
-                    // Photo-mode capture loop + codex/objectives/farming HUD
-                    // (app/DebugOverlays.cpp). Render-side, read-only observer.
-                    UpdatePhotoModeAndHud(g_app,
+                    // Free camera screenshot + farming HUD (app/DebugOverlays.cpp).
+                    // Render-side, read-only observer.
+                    if (g_playerController)
+                        UpdateGameplayHud(g_app,
                                           currentState,
                                           window,
                                           root_path_str,
-                                          g_playerController.get(),
                                           g_camera.get(),
                                           g_uiManager.get(),
                                           audioManager.get(),
                                           gameSession.get(),
-                                          renderPipeline,
                                           scenario_config);
 
                     // Per-scenario capture/pixel-analysis of the just-rendered
@@ -8324,7 +8302,7 @@ int main(int argc, char* argv[]) {
             UpdateShaderTools(g_app, currentState, renderPipeline);
         }
 
-        //  render the RmlUi overlay in-game too (HUD / photo-mode / pause), over the scene and
+        //  render the RmlUi overlay in-game too (HUD / pause), over the scene and
         // under the ImGui debug layer. Menus still render via the else-branch above; this path
         // shows whatever in-game document is loaded (hud.rml on entry).
         if (pendingBundle) {
@@ -8337,7 +8315,10 @@ int main(int argc, char* argv[]) {
         {
             Luminumbra::Rendering::PassGl::ScopedDebugGroup ui_group("UI");
             LUMIN_PROFILE_ZONE_N("UI render");
-            if (currentState == GameState::IN_GAME && g_uiManager) {
+            // The free camera hides the HUD by not drawing it. The document stays loaded.
+            const bool hud_hidden = g_app.hud.freeCamera.active() && !g_app.hud.paused &&
+                                    !(g_uiManager && g_uiManager->DeveloperDebuggerVisible());
+            if (currentState == GameState::IN_GAME && g_uiManager && !hud_hidden) {
                 g_uiManager->Render();
             }
 
