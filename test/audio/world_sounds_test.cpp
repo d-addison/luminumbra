@@ -51,6 +51,7 @@ SoundLibrary Library(const std::set<std::string>& loops, const std::set<std::str
 SoundMixer Mixer(const std::set<std::string>& loops, const std::set<std::string>& clicks) {
     SoundMixerConfig config;
     config.library = Library(loops, clicks);
+    config.telemetry = true;
     return SoundMixer(std::move(config));
 }
 
@@ -63,7 +64,8 @@ std::set<std::string> Heard(SoundMixer& mixer, int blocks = 4) {
         std::fill(out.begin(), out.end(), 0.0f);
         mixer.MixInto(out);
         for (const auto& voice : mixer.Rendered())
-            names.insert(mixer.Library().Events()[voice.event].name);
+            if (voice.handle)
+                names.insert(mixer.Library().Events()[voice.event].name);
     }
     return names;
 }
@@ -245,7 +247,8 @@ TEST(WorldSounds, MotionLastsOnlyWhileTheBodyDoesIt) {
     SoundGaps gaps;
     for (int i = 0; i < 20; ++i) {
         ASSERT_TRUE(SendWorldSound(&mixer, &Materials(), sounds[0], gaps));
-        EXPECT_FALSE(Heard(mixer, 1).empty());
+        // A placed sound is announced one update before it is heard.
+        EXPECT_EQ(Heard(mixer, 1).empty(), i == 0);
     }
     EXPECT_EQ(mixer.Counters().started, 1u);
     (void)Heard(mixer, 100);
