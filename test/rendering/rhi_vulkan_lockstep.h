@@ -392,13 +392,14 @@ private:
         EXPECT_EQ(opengl_accepted, expect_accepted);
     }
 
-    // The resolve and the window have tests of their own.
+    // The resolve has tests of its own.
     bool draw(const Rhi::Draw& command) override {
         const auto* shown = std::get_if<Rhi::Presentation>(&command.state);
         const auto run = [&](auto& encoder) {
             return encoder.draw(command);
         };
-        if (std::holds_alternative<Rhi::Resolve>(command.state) || (shown && shown->window))
+        const bool window = shown && shown->window;
+        if (std::holds_alternative<Rhi::Resolve>(command.state) || (window && !window_))
             return on_opengl(run);
         begin_command();
         const auto label = "draw " + std::to_string(compared_);
@@ -409,7 +410,8 @@ private:
         EXPECT_TRUE(mirror_program(command.program));
         mirror_images(command.textures);
         mirror_mesh(command.geometry, !std::holds_alternative<Rhi::Dome>(command.state));
-        written.push_back(mirror_target(command.target));
+        if (!window)
+            written.push_back(mirror_target(command.target));
         for (const auto mask : {command.transparency.reactive,
                                 command.transparency.composition,
                                 command.transparency.disocclusion}) {
@@ -438,6 +440,8 @@ private:
                 if (written[i])
                     compare_image(
                         written[i], image_tolerance, label + " output " + std::to_string(i));
+        if (accepted && same && window)
+            compare_window(label);
         return accepted;
     }
 
