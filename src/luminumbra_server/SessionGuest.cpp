@@ -1,10 +1,12 @@
 #include "SessionGuest.h"
 
 #include "luminumbra_common/net/BodyPrediction.h"
+#include "luminumbra_common/net/SessionProof.h"
 #include "luminumbra_common/world/SessionAction.h"
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <deque>
 #include <exception>
 #include <utility>
@@ -73,6 +75,10 @@ bool SessionGuest::Connect(std::shared_ptr<Net::ILockstepTransport> link,
     config.fingerprint = runner.SessionFingerprint();
     config.rock_kit = runner.Session()->RockKitDigest();
     config.packages = runner.Session()->PackageIdentities();
+    const auto& metadata = runner.Session()->GetMetadata();
+    config.world = {.seed = std::strtoull(metadata.seed.c_str(), nullptr, 10),
+                    .preset = metadata.worldType};
+    bool joined = true;
     try {
         m_join = std::make_unique<Net::SessionJoinClient>(
             std::move(link),
@@ -94,9 +100,14 @@ bool SessionGuest::Connect(std::shared_ptr<Net::ILockstepTransport> link,
         m_join->BindPrediction(m_prediction);
     } catch (const std::exception& error) {
         m_error = error.what();
-        return false;
+        joined = false;
     }
-    return true;
+    // The join keeps its own copies.
+    if (config.resume)
+        Net::WipeSecret(config.resume->credential);
+    if (config.identity)
+        Net::WipeSecret(*config.identity);
+    return joined;
 }
 
 void SessionGuest::BindPrediction(std::weak_ptr<Net::BodyPrediction> prediction) {

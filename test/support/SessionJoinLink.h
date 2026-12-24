@@ -81,6 +81,9 @@ public:
     void Close() override {
         m_state->open[m_side] = false;
     }
+    [[nodiscard]] bool KeepsFrameOrder() const override {
+        return m_state->faults.drop_one_in == 0 && m_state->faults.jitter == 0;
+    }
     [[nodiscard]] bool IsPublicPlaintext() const override {
         return m_state->public_plaintext;
     }

@@ -278,6 +278,12 @@ public:
     // Marks this end disconnected (so the peer observes IsPeerConnected==false).
     virtual void Close() = 0;
 
+    // True when reliable frames arrive once each and in the order they were sent. Wrappers
+    // forward it.
+    [[nodiscard]] virtual bool KeepsFrameOrder() const {
+        return true;
+    }
+
     // True when others can read the frames: no encryption, and a peer outside this machine
     // and the local network. Wrappers forward it.
     [[nodiscard]] virtual bool IsPublicPlaintext() const {

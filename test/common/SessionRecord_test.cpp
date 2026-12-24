@@ -37,7 +37,7 @@ SessionRecord Example() {
     record.roster = std::string("ros\0ter", 7);
     record.actions = "actions";
     record.members.next_player = 9;
-    record.members.members = {{3, 4, true, false, Secret(1), Secret(3)},
+    record.members.members = {{3, 4, true, false, Secret(1), Secret(3), 6},
                               {8, 1, false, true, Secret(2)}};
     return record;
 }
@@ -58,6 +58,7 @@ TEST(SessionRecordTest, KeepsEverything) {
     EXPECT_FALSE(first.departing);
     EXPECT_EQ(first.salt, Secret(1));
     EXPECT_EQ(first.identity, Secret(3));
+    EXPECT_EQ(first.credential_number, 6u);
     EXPECT_TRUE(read.members.members[1].departing);
     EXPECT_EQ(read.members.members[1].identity, Net::SessionIdentity{});
 }

@@ -42,7 +42,8 @@ static_assert(kMaxSessionPlayers * (14 + kMaxSpawnBytes + 10 + kMaxSessionInputB
 
 // Tags 0x01-0x08 and 0x10-0x17 belong to the replication protocol.
 enum class SessionJoinTag : std::uint8_t {
-    Request = 0x20,
+    // The first frame of every version, so that two versions can name the difference.
+    Hello = 0x20,
     Accept = 0x21,
     Refuse = 0x22,
     Piece = 0x23,
@@ -56,6 +57,10 @@ enum class SessionJoinTag : std::uint8_t {
     Ask = 0x2B,
     World = 0x2C,
     Signature = 0x2D,
+    LinkKey = 0x2E,
+    // A number, a code that shows it is unchanged, and one of the frames above. See SessionLink.h.
+    Sealed = 0x2F,
+    Request = 0x30,
 };
 
 enum class SessionJoinRefusal : std::uint8_t {
@@ -82,8 +87,9 @@ enum class SessionJoinRefusal : std::uint8_t {
 };
 [[nodiscard]] const char* DescribeSessionJoinRefusal(SessionJoinRefusal refusal);
 
-// Shows that a player owns its place in the session. Keep it out of logs. It crosses the
-// link once, in the answer to a first join. A return only proves it (see SessionProof.h).
+// Shows that a player owns its place in the session. Keep it out of logs. Every accepted join
+// brings a new one, always encrypted, and ends the one before it. A return only proves it (see
+// SessionProof.h).
 using SessionCredential = std::array<std::uint8_t, 32>;
 // Random bytes that are new for every connection.
 using SessionNonce = std::array<std::uint8_t, 32>;
@@ -92,6 +98,15 @@ using SessionProof = std::array<std::uint8_t, 32>;
 // and says nothing about the player. The signature shows that its sender has the other half.
 using SessionIdentity = std::array<std::uint8_t, 32>;
 using SessionSignature = std::array<std::uint8_t, 64>;
+// One X25519 key, public or secret, that serves for a single connection.
+using SessionLinkKey = std::array<std::uint8_t, 32>;
+// Names one encrypted connection. See SessionLink.h.
+using SessionBinding = std::array<std::uint8_t, 32>;
+
+struct SessionHello {
+    std::uint16_t version = kSessionJoinVersion;
+    SessionLinkKey key{};
+};
 
 struct SessionJoinRequest {
     std::uint16_t version = kSessionJoinVersion;
@@ -105,6 +120,8 @@ struct SessionJoinRequest {
     // Zero for a first join. The rest only applies to a reconnect.
     // The host answers it with a Challenge, and the player that with a Proof.
     std::uint64_t player = 0;
+    // Which of its credentials the player proves. Not zero in a reconnect.
+    std::uint32_t credential_number = 0;
     SessionNonce nonce{};
     // Last tick the player's own world completed, and its hash. Zero if there is none.
     std::uint64_t completed_tick = 0;
@@ -128,9 +145,11 @@ struct SessionJoinAccept {
     // Grows with every restarted transfer. Frames of an older attempt are ignored.
     std::uint32_t attempt = 0;
     std::uint64_t player = 0;
-    // A return carries the host's proof instead of the credential.
+    // A return also carries the host's proof.
     bool returning = false;
+    // For the next return.
     SessionCredential credential{};
+    std::uint32_t credential_number = 1;
     SessionProof proof{};
     // Tick records start at base_tick + 1.
     std::uint64_t base_tick = 0;
@@ -224,6 +243,8 @@ using SessionFrame = std::vector<std::uint8_t>;
 [[nodiscard]] SessionFrame EncodeSessionChallenge(const SessionNonce& nonce);
 [[nodiscard]] SessionFrame EncodeSessionProof(const SessionProof& proof);
 [[nodiscard]] SessionFrame EncodeSessionSignature(const SessionSignature& signature);
+[[nodiscard]] SessionFrame EncodeSessionHello(const SessionHello& hello);
+[[nodiscard]] SessionFrame EncodeSessionLinkKey(const SessionLinkKey& key);
 [[nodiscard]] SessionFrame EncodeSessionAsk();
 // Empty when the preset breaks its limit.
 [[nodiscard]] SessionFrame EncodeSessionWorld(const SessionWorldInfo& world);
@@ -249,6 +270,9 @@ using SessionFrame = std::vector<std::uint8_t>;
 [[nodiscard]] bool DecodeSessionProof(std::span<const std::uint8_t> frame, SessionProof& out);
 [[nodiscard]] bool DecodeSessionSignature(std::span<const std::uint8_t> frame,
                                           SessionSignature& out);
+// Also true for another version, with only the version read.
+[[nodiscard]] bool DecodeSessionHello(std::span<const std::uint8_t> frame, SessionHello& out);
+[[nodiscard]] bool DecodeSessionLinkKey(std::span<const std::uint8_t> frame, SessionLinkKey& out);
 [[nodiscard]] bool DecodeSessionAsk(std::span<const std::uint8_t> frame);
 [[nodiscard]] bool DecodeSessionWorld(std::span<const std::uint8_t> frame, SessionWorldInfo& out);
 

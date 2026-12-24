@@ -145,7 +145,7 @@ struct ServerCliOptions {
     // once and all have left. --ticks still ends it earlier.
     bool session_until_empty = false;
     // --allow-public-plaintext: without it a session refuses TCP peers outside the local
-    // network, because TCP shows the world and a new player's credential to everybody between.
+    // network. The session is encrypted, but nothing shows the player who the host is.
     bool allow_public_plaintext = false;
     [[nodiscard]] const char* SessionRefusal() const {
         if (!session)

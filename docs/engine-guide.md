@@ -667,13 +667,24 @@ neutral input. To return, the client starts with `SessionResume` from `resume()`
 
 `Leave` and `Remove` end the membership at once, and so does the end of the reserved time.
 
-The host sends the credential once, when it accepts a new player. To return, the player
-answers the host's random challenge with an HMAC-SHA-256 proof, and the host proves itself
-the same way, so a return never sends the credential. Keep it out of logs. `TcpTransport`
-has no encryption. Someone who can read the link sees the world and the first delivery of the
-credential, and someone who can change the traffic can take over an admitted connection.
-Therefore both ends refuse a TCP peer outside the local network unless
-`allow_public_plaintext` is set.
+`SessionLink` encrypts every session connection, whatever transport carries it. Both ends make
+an X25519 key for this connection alone. BLAKE2b turns the shared secret and both opening frames
+into one key per direction, and XChaCha20-Poly1305 seals each frame with its number. A changed,
+shortened, repeated or missing frame closes the link. A transport that loses or reorders frames
+says so in `KeepsFrameOrder`, and then a repeated frame is only dropped. Nothing about a player
+crosses an unsealed link, and there is no unencrypted way to join.
+
+Every accepted join brings a new credential, which ends the one before it as soon as the player
+answers. To return, the player answers the host's random challenge with an HMAC-SHA-256 proof,
+and the host proves itself the same way. A player that lost its credential, for example because
+the game was closed, signs the challenge with the key in `multiplayer/players/player.key` under
+its save root. The key never leaves that file, and each world sees another public half of it.
+Proofs and signatures also cover this one encrypted connection and the seed and preset of the
+world, so a host cannot pass them on to another host. Keep credentials and keys out of logs.
+
+Encryption does not show who the host is. Whoever answers at the address can be a false host that
+sees what its visitors do there. Discovery is not authenticated either. Therefore both ends still
+refuse a TCP peer outside the local network unless `allow_public_plaintext` is set.
 
 Players also return after the host restarts. Every save of a hosted world holds, as
 `session_players` in `world_info.json`, who owns its avatars and what they carry. It does not
@@ -685,8 +696,12 @@ for `restart_reserve_ticks` (30 minutes at 30 Hz) from the start of the host.
 - A record from another host's key, one with another number of the host's own avatars, or none
   at all lets nobody return. Those avatars leave, with what they carried, and a warning is logged.
 - A player lost before its activation is not in the record.
-- The client keeps its credential per address, port, seed and preset, so a host that changes
-  its address or port is a new server to it.
+- The client holds a credential in memory during a visit and never writes it down. After the game
+  was closed, or when the host moved to another address, the key brings the player back.
+- Anybody with a copy of `player.key` can take the player's place while the player is away. Of
+  two copies of the game that play at the same time, the second joins as a new player. Without
+  the file the game makes a new key, which hosts see as a new player. A damaged file is kept and
+  not used, so the player is new on every visit until the file is removed.
 
 `Server::ServerWorldRunner` hosts when `ServerWorldRunnerConfig::session_host` is set, and
 `Server::SessionGuest` joins. `FindSessionSpawn` admits an avatar only where the streamed chunk
@@ -694,7 +709,8 @@ has collision. Without those settings, no join class is constructed. In `luminum
 
 - `--net-host --session --clients <n>` hosts a world over TCP.
 - `--net-join --session --host <address>` joins it as a headless client.
-- `--allow-public-plaintext` lifts the restriction to the local network.
+- `--allow-public-plaintext` lifts the restriction to the local network. The session itself stays
+  encrypted.
 - `--artifact` writes the hashes, and on the host also the size and time of each checkpoint.
 
 The graphical client can host and join worlds too, but its menu entry is off by default. Start
@@ -712,7 +728,7 @@ are not resolved.
   original is only read, because a single-player game cannot continue a world that a host saved.
   The page says so. A save that was interrupted must be opened once in single player first.
 - Leaving gives up the player's place. Closing the game or losing the connection keeps it, and
-  the client returns with the credential that it saved. After a refused credential the page
+  the client returns with its credential or its key. After a refused credential the page
   offers to join as a new player.
 - A visited world follows the host's ticks, and other players are plain figures. The player's
   own body is shown ahead of them: `SessionGuest::forecast` steps a copy of it through the

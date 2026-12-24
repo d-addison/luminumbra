@@ -146,6 +146,13 @@ release until fixed and locked down with a deterministic regression test.
     send its token to another machine without `--directory-plaintext`.
   - Beacons, listings and probe replies are unauthenticated. Someone on the same network
     can forge them, and Hello admission still decides every join.
+- **Session links (`SessionLink.cpp`, `SessionProof.cpp`):**
+  - Every session frame after the opening is encrypted and authenticated with keys made for that
+    connection. A frame that is changed, shortened, repeated or out of order ends the link.
+  - A player's proof or signature covers the connection, the challenge, the whole request and the
+    world, so neither a recording nor a relay can take the player's place.
+  - The host is not authenticated. A false host can pose as another one to a new player, and
+    somebody on the way can still cut a connection.
 
 ## Mod Loader and Asset Kit Threat Model
 

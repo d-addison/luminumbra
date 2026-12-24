@@ -25,15 +25,28 @@ SessionProof Sha256(std::span<const std::uint8_t> bytes) {
 }
 
 // The label keeps signatures apart from any other use of the same key.
-std::vector<std::uint8_t> SignedMessage(const SessionJoinRequest& request,
-                                        const SessionNonce& host_nonce) {
-    constexpr std::string_view kLabel = "luminumbra session identity";
-    std::vector<std::uint8_t> message(kLabel.begin(), kLabel.end());
-    const auto frame = EncodeSessionJoinRequest(request);
-    message.insert(message.end(), frame.begin(), frame.end());
-    message.insert(message.end(), host_nonce.begin(), host_nonce.end());
+std::vector<std::uint8_t> ProvenMessage(std::string_view label,
+                                        SessionProofSide side,
+                                        const SessionJoinRequest& request,
+                                        const SessionProofContext& context) {
+    std::vector<std::uint8_t> message(label.begin(), label.end());
+    message.push_back(static_cast<std::uint8_t>(side));
+    const auto put = [&](std::span<const std::uint8_t> bytes) {
+        message.insert(message.end(), bytes.begin(), bytes.end());
+    };
+    put(context.link);
+    put(context.nonce);
+    for (std::size_t i = 0; i < sizeof(std::uint64_t); ++i)
+        message.push_back(static_cast<std::uint8_t>(context.world.seed >> (8 * i)));
+    // Its size first, so that it cannot run into the request.
+    const auto size = static_cast<std::uint32_t>(context.world.preset.size());
+    for (std::size_t i = 0; i < sizeof(size); ++i)
+        message.push_back(static_cast<std::uint8_t>(size >> (8 * i)));
+    message.insert(message.end(), context.world.preset.begin(), context.world.preset.end());
+    put(EncodeSessionJoinRequest(request));
     return message;
 }
+constexpr std::string_view kSignatureLabel = "luminumbra session identity";
 
 struct KeyPair {
     explicit KeyPair(SessionCredential secret) {
@@ -64,22 +77,21 @@ SessionProof HmacSha256(std::span<const std::uint8_t> key, std::span<const std::
         for (const auto byte : padded)
             bytes.push_back(static_cast<std::uint8_t>(byte ^ pad));
         bytes.insert(bytes.end(), data.begin(), data.end());
-        return Sha256(bytes);
+        const auto digest = Sha256(bytes);
+        WipeSecret(std::span(bytes).first(kBlock));
+        return digest;
     };
-    return pass(0x5c, pass(0x36, message));
+    const auto result = pass(0x5c, pass(0x36, message));
+    WipeSecret(padded);
+    return result;
 }
 
 SessionProof ProveSession(const SessionCredential& credential,
                           SessionProofSide side,
                           const SessionJoinRequest& request,
-                          const SessionNonce& host_nonce) {
-    constexpr std::string_view kLabel = "luminumbra session return";
-    std::vector<std::uint8_t> message(kLabel.begin(), kLabel.end());
-    message.push_back(static_cast<std::uint8_t>(side));
-    const auto frame = EncodeSessionJoinRequest(request);
-    message.insert(message.end(), frame.begin(), frame.end());
-    message.insert(message.end(), host_nonce.begin(), host_nonce.end());
-    return HmacSha256(credential, message);
+                          const SessionProofContext& context) {
+    return HmacSha256(credential,
+                      ProvenMessage("luminumbra session return", side, request, context));
 }
 
 SessionIdentity PublicIdentity(const SessionCredential& secret) {
@@ -88,9 +100,9 @@ SessionIdentity PublicIdentity(const SessionCredential& secret) {
 
 SessionSignature SignSession(const SessionCredential& secret,
                              const SessionJoinRequest& request,
-                             const SessionNonce& host_nonce) {
+                             const SessionProofContext& context) {
     const KeyPair keys(secret);
-    const auto message = SignedMessage(request, host_nonce);
+    const auto message = ProvenMessage(kSignatureLabel, SessionProofSide::Player, request, context);
     SessionSignature signature{};
     crypto_ed25519_sign(signature.data(), keys.private_key.data(), message.data(), message.size());
     return signature;
@@ -98,8 +110,8 @@ SessionSignature SignSession(const SessionCredential& secret,
 
 bool CheckSessionSignature(const SessionSignature& signature,
                            const SessionJoinRequest& request,
-                           const SessionNonce& host_nonce) {
-    const auto message = SignedMessage(request, host_nonce);
+                           const SessionProofContext& context) {
+    const auto message = ProvenMessage(kSignatureLabel, SessionProofSide::Player, request, context);
     return crypto_ed25519_check(
                signature.data(), request.identity.data(), message.data(), message.size()) == 0;
 }
@@ -120,6 +132,10 @@ std::array<std::uint8_t, 32> MakeSessionSecret() {
             secret[i + byte] = static_cast<std::uint8_t>(word >> (8 * byte));
     }
     return secret;
+}
+
+void WipeSecret(std::span<std::uint8_t> secret) {
+    crypto_wipe(secret.data(), secret.size());
 }
 
 } // namespace Luminumbra::Net

@@ -32,7 +32,7 @@ set_target_properties(luminumbra_monocypher PROPERTIES POSITION_INDEPENDENT_CODE
 # host hold the same object files, so neither can drift from the other.
 add_library(luminumbra_engine OBJECT ${COMMON_ENGINE_SOURCES})
 set_target_properties(luminumbra_engine PROPERTIES POSITION_INDEPENDENT_CODE ON)
-set_property(SOURCE mods/ModSignature.cpp net/SessionProof.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${_monocypher}")
+set_property(SOURCE mods/ModSignature.cpp net/SessionLink.cpp net/SessionProof.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${_monocypher}")
 # Composed hosts use the same implementations that standalone hosts import.
 target_link_libraries(luminumbra_engine PRIVATE
     Luminumbra::Runtime Luminumbra::SimulationClock Luminumbra::Commands Luminumbra::Fields)

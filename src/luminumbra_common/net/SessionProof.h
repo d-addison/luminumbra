@@ -1,7 +1,8 @@
 #pragma once
 
 // Proves that both ends of a returning player's connection know its credential, without
-// sending it. Fresh nonces from both ends make a recorded proof useless.
+// sending it. Fresh nonces from both ends make a recorded proof useless, and the binding of the
+// encrypted link makes one useless that somebody in between passes on.
 // A player that only kept its own key signs instead: the host then needs no shared secret.
 
 #include "SessionJoinProtocol.h"
@@ -15,6 +16,16 @@ namespace Luminumbra::Net {
 [[nodiscard]] SessionProof HmacSha256(std::span<const std::uint8_t> key,
                                       std::span<const std::uint8_t> message);
 
+// Where a proof or a signature holds, and nowhere else.
+struct SessionProofContext {
+    // SessionLink::binding().
+    SessionBinding link{};
+    // The host's nonce from the Challenge.
+    SessionNonce nonce{};
+    // The world that both sides believe they share. Its version is that of the protocol.
+    SessionWorldInfo world = {};
+};
+
 // Player and Host proofs differ, so neither can be sent back as the other.
 enum class SessionProofSide : std::uint8_t {
     Player = 1,
@@ -24,19 +35,21 @@ enum class SessionProofSide : std::uint8_t {
 [[nodiscard]] SessionProof ProveSession(const SessionCredential& credential,
                                         SessionProofSide side,
                                         const SessionJoinRequest& request,
-                                        const SessionNonce& host_nonce);
+                                        const SessionProofContext& context);
 // The public half of the key pair that a secret makes.
 [[nodiscard]] SessionIdentity PublicIdentity(const SessionCredential& secret);
 [[nodiscard]] SessionSignature SignSession(const SessionCredential& secret,
                                            const SessionJoinRequest& request,
-                                           const SessionNonce& host_nonce);
+                                           const SessionProofContext& context);
 // True when the owner of request.identity signed this request for this connection.
 [[nodiscard]] bool CheckSessionSignature(const SessionSignature& signature,
                                          const SessionJoinRequest& request,
-                                         const SessionNonce& host_nonce);
+                                         const SessionProofContext& context);
 // Takes the same time wherever the first difference is.
 [[nodiscard]] bool SameProof(const SessionProof& a, const SessionProof& b);
 // A new credential, nonce or ticket.
 [[nodiscard]] std::array<std::uint8_t, 32> MakeSessionSecret();
+// Overwrites a secret that is no longer needed, also where the compiler sees no later use.
+void WipeSecret(std::span<std::uint8_t> secret);
 
 } // namespace Luminumbra::Net

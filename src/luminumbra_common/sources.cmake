@@ -127,6 +127,7 @@ set(COMMON_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/net/ReplicationProtocol.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/ReplicationAdmission.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/SessionJoinProtocol.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/net/SessionLink.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/SessionProof.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/SessionJoin.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/SessionWorldQuery.cpp

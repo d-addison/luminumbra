@@ -15,8 +15,8 @@
 namespace Luminumbra::world {
 namespace {
 constexpr std::uint32_t kVersion = 1;
-constexpr std::size_t kMemberBytes =
-    8 + 4 + 1 + std::tuple_size_v<Net::SessionCredential> + std::tuple_size_v<Net::SessionIdentity>;
+constexpr std::size_t kMemberBytes = 8 + 4 + 1 + std::tuple_size_v<Net::SessionCredential> +
+                                     std::tuple_size_v<Net::SessionIdentity> + 4;
 constexpr std::size_t kMaxBytes = 4 + 8 + 4 + 8 + 4 + Net::kMaxSessionPlayers * kMemberBytes + 4 +
                                   World::SessionRoster::kMaxStateBytes + 4 +
                                   SessionActions::kMaxStateBytes + 8;
@@ -115,7 +115,7 @@ bool ReadMembers(Reader& in, Net::SessionSavedMembers& members) {
         std::string_view identity;
         if (!in.Get(member.player) || !in.Get(member.epoch) || !in.Get(flags) ||
             flags > (kSuspended | kDeparting) || !in.Take(member.salt.size(), salt) ||
-            !in.Take(member.identity.size(), identity))
+            !in.Take(member.identity.size(), identity) || !in.Get(member.credential_number))
             return false;
         member.suspended = (flags & kSuspended) != 0;
         member.departing = (flags & kDeparting) != 0;
@@ -151,6 +151,7 @@ std::string EncodeSessionRecord(const SessionRecord& record, const Net::SessionC
             Put(bytes, byte);
         for (const auto byte : member.identity)
             Put(bytes, byte);
+        Put(bytes, member.credential_number);
     }
     for (const auto* part : {&record.roster, &record.actions}) {
         Put(bytes, static_cast<std::uint32_t>(part->size()));
