@@ -442,9 +442,10 @@ TEST(FuelBed, SmotheringKeepsWoodAndLeavesShortEmbers) {
     EXPECT_GT(kRules.Read(bed).heat_milli, 0u);
 
     // The wood that was put out must stay out, although it is dry.
+    EXPECT_TRUE(kRules.Advance(bed, kCalm, 1).changes.empty());
     const auto report = kRules.Advance(bed, kCalm, 5 * kMinute);
     ASSERT_EQ(report.changes.size(), 1u);
-    EXPECT_EQ(report.changes[0], (FuelBedChange{kMinute, 4, State::Embers, State::Laid}));
+    EXPECT_EQ(report.changes[0], (FuelBedChange{kMinute - 1, 4, State::Embers, State::Laid}));
     EXPECT_EQ(FuelIn(bed), fuel);
 }
 
