@@ -24,6 +24,7 @@
 #include "core/Environment.h"
 #include "core/FilesystemPath.h"
 #include "core/FramePacing.h"
+#include "core/GraphicsCapabilitySettings.h"
 #include "core/GraphicsPresets.h"
 #include "core/Log.h"
 #include "nlohmann/json.hpp"
@@ -419,6 +420,63 @@ void ParseUserSection(const nlohmann::json& data, UserSettings& user) {
     }
 }
 
+constexpr std::array kBackendNames{"gl", "vulkan"};
+constexpr std::array kUpscalerNames{"off", "fsr", "dlss"};
+constexpr std::array kRayTracingNames{"off", "reduced", "full"};
+constexpr std::size_t kMaxFingerprintBytes = 4096;
+
+template<typename Choice, std::size_t Size>
+bool ParseFeatureChoice(const nlohmann::json& features,
+                        const char* key,
+                        const std::array<const char*, Size>& names,
+                        Choice& choice) {
+    const auto value = features.find(key);
+    if (value == features.end())
+        return true;
+    if (!value->is_string())
+        return false;
+    const auto& name = value->get_ref<const std::string&>();
+    const auto match = std::find(names.begin(), names.end(), name);
+    if (match == names.end())
+        return false;
+    choice = static_cast<Choice>(match - names.begin());
+    return true;
+}
+
+bool ParseGraphicsFeatures(const nlohmann::json& graphics, GraphicsSettings& settings) {
+    if (graphics.contains("last_verified_fingerprint")) {
+        const auto& value = graphics.at("last_verified_fingerprint");
+        if (!value.is_string() || value.get_ref<const std::string&>().size() > kMaxFingerprintBytes)
+            return false;
+        settings.last_verified_fingerprint = value.get<std::string>();
+    }
+    if (!graphics.contains("features"))
+        return true;
+    const auto& features = graphics.at("features");
+    auto& request = settings.features;
+    if (!features.is_object() ||
+        !ParseFeatureChoice(features, "backend", kBackendNames, request.backend) ||
+        !ParseFeatureChoice(features, "upscaler", kUpscalerNames, request.upscaler) ||
+        !ParseFeatureChoice(features, "ray_tracing", kRayTracingNames, request.ray_tracing))
+        return false;
+    const auto read_switch = [&](const char* key, bool& value) {
+        if (!features.contains(key))
+            return true;
+        if (!features.at(key).is_boolean())
+            return false;
+        value = features.at(key).get<bool>();
+        return true;
+    };
+    if (features.contains("shadow_distance_m")) {
+        const auto& distance = features.at("shadow_distance_m");
+        if (!distance.is_number())
+            return false;
+        request.shadow_distance_m = distance.get<double>();
+    }
+    return read_switch("hdr", request.hdr) && read_switch("mesh_shaders", request.mesh_shaders) &&
+           read_switch("temporal_aa", request.temporal_aa) && ValidGraphicsFeatures(request);
+}
+
 bool ParseGraphicsSection(const nlohmann::json& data,
                           UserSettings& user,
                           bool legacy,
@@ -458,6 +516,10 @@ bool ParseGraphicsSection(const nlohmann::json& data,
              graphics["preset_revision"] != kGraphicsPresetRevision) ||
             !graphics.contains("overrides") || !graphics["overrides"].is_object()) {
             error = "invalid graphics preset, revision or overrides";
+            return false;
+        }
+        if (!ParseGraphicsFeatures(graphics, parsed)) {
+            error = "invalid graphics feature preferences or hardware fingerprint";
             return false;
         }
         parsed.preset_revision = graphics["preset_revision"].get<std::uint32_t>();
@@ -951,6 +1013,8 @@ bool SystemConfig::SaveUserOverlay(const std::filesystem::path& path) const {
                          error,
                          {.vsync = m_user.vsync,
                           .frame_cap = IsValidFrameCap(m_user.frame_cap) ? m_user.frame_cap : 0}) ||
+        !ValidGraphicsFeatures(m_user.graphics.features) ||
+        m_user.graphics.last_verified_fingerprint.size() > kMaxFingerprintBytes ||
         GraphicsPresetName(m_user.graphics.detection.recommended_preset).empty() ||
         m_user.graphics.detection.observed_hardware.size() > 4096)
         return false;
@@ -1031,7 +1095,17 @@ bool SystemConfig::SaveUserOverlay(const std::filesystem::path& path) const {
         else
             return false;
     }
+    const auto& features = m_user.graphics.features;
     user["graphics"] = {
+        {"last_verified_fingerprint", m_user.graphics.last_verified_fingerprint},
+        {"features",
+         {{"backend", kBackendNames.at(static_cast<std::size_t>(features.backend))},
+          {"upscaler", kUpscalerNames.at(static_cast<std::size_t>(features.upscaler))},
+          {"ray_tracing", kRayTracingNames.at(static_cast<std::size_t>(features.ray_tracing))},
+          {"hdr", features.hdr},
+          {"mesh_shaders", features.mesh_shaders},
+          {"temporal_aa", features.temporal_aa},
+          {"shadow_distance_m", features.shadow_distance_m}}},
         {"base_preset", GraphicsPresetName(m_user.graphics.base_preset)},
         {"preset_revision", m_user.graphics.preset_revision},
         {"overrides", overrides},

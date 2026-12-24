@@ -51,12 +51,14 @@ struct SettingsBridge {
     std::function<bool()> GetContrast;
     std::function<void(bool)> SetContrast;
     // Video
-    std::function<std::string()> GetResolution; // "" = native/default, else "WxH"
+    std::function<std::string()> GetResolution; // "" = default, else "WxH"
     std::function<void(const std::string&)> SetResolution;
     std::function<std::string()> GetWindowMode; // "windowed" | "borderless" | "fullscreen"
     std::function<void(const std::string&)> SetWindowMode;
     std::function<bool()> GetVSync;
     std::function<void(bool)> SetVSync;
+    // True when this run ignores the saved VSync and frame cap.
+    std::function<bool()> FramePacingOverridden;
     std::function<int()> GetFrameCap; // 0 = unlimited; choices in core::kFrameCaps.
     std::function<void(int)> SetFrameCap;
     std::function<float()> GetFov;
@@ -75,6 +77,8 @@ struct SettingsBridge {
     // Controls: current binding label for a logical action (e.g. "MoveForward" -> "W"), and a
     // request to capture the next key press as that action's new binding. Optional/skippable.
     std::function<std::string(const std::string&)> GetKeybind;
+    // Refused rebind or duplicate saved bindings; empty when there is nothing to report.
+    std::function<std::string()> GetKeybindStatus;
     std::function<void(const std::string&)> BeginRebind;
     // Developer preferences share the console registry authority.
     std::function<bool()> GetPerfHud;
@@ -205,6 +209,10 @@ public:
     }
     void SetLoadWorldCallback(LoadWorldCallback callback) {
         m_actions.Set(GameUi::kLoadWorld, std::move(callback));
+    }
+    void SetServerBrowser(ServerBrowserAccess browser, ServerBrowserIdentity identity) {
+        m_actions.Set(GameUi::kServerBrowser, std::move(browser));
+        m_actions.Set(GameUi::kServerIdentity, std::move(identity));
     }
     void SetSavedWorldList(SavedWorldList callback) {
         m_actions.Set(GameUi::kListWorlds, std::move(callback));

@@ -202,7 +202,16 @@ void PlayerController::UpdateCameraFromControllerPosition() {
 }
 
 void PlayerController::ProcessKeyInput(int key, int action) {
-    ApplyInputEvent([&](InputAction a) { return key == this->key(a); }, action);
+    if (key == GLFW_KEY_UNKNOWN)
+        return;
+    // Keyboard never toggles noclip, including a ToggleNoclip binding in saved settings.
+    ApplyInputEvent(
+        [&](InputAction a) { return a != InputAction::ToggleNoclip && key == this->key(a); },
+        action);
+}
+
+void PlayerController::ToggleNoclip() {
+    ApplyInputEvent([](InputAction a) { return a == InputAction::ToggleNoclip; }, GLFW_PRESS);
 }
 
 void PlayerController::ApplyInputEvent(const std::function<bool(InputAction)>& matches,

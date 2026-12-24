@@ -31,9 +31,10 @@ class PackageTests(unittest.TestCase):
         members = {root + "config/game-asset-packs.json": manifest,
                    root + "tools/assets/acquire.py": b"fixture"}
         for name, pack in json.loads(manifest)["packs"].items():
-            if name.endswith("-runtime"):
+            if pack["required"]:
                 members.update({root + pack["install_dir"] + "/" + item["path"]: b"fixture"
                                 for item in pack["files"]})
+        members.update({root + name: b"fixture" for name in validator.wildlife_model_paths()})
         return members
 
     def test_binary_requires_manifest_repair_and_every_runtime_pack_file(self):
@@ -131,11 +132,60 @@ class PackageTests(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 validator.runtime_sentinels()
 
+    def test_wildlife_models_follow_the_client_table_and_refuse_drift(self):
+        repo = Path(__file__).resolve().parents[2]
+        paths = validator.wildlife_model_paths()
+        self.assertIn("data/models/creatures/grovestrider/grovestrider.lmesh", paths)
+        self.assertIn("data/models/creatures/grovestrider/grovestrider.walk.lanim", paths)
+        tracked = subprocess.run(["git", "-C", str(repo), "ls-files", "--", *paths],
+                                 capture_output=True, text=True, check=True).stdout.split()
+        # A file that exists only in one checkout never reaches a package.
+        self.assertEqual(sorted(tracked), sorted(paths))
+        source = (repo / "src/luminumbra_client/game/WildlifeAssets.h").read_text(encoding="utf-8")
+        updated = source.replace("grovestrider.lmesh", "other.lmesh")
+        with patch.object(Path, "read_text", return_value=updated):
+            self.assertIn("data/models/creatures/grovestrider/other.lmesh",
+                          validator.wildlife_model_paths())
+        for invalid in ("", source.replace("kWildlifeModels{{", "kOther{{"),
+                        source.replace('"data/models/creatures/grovestrider/grovestrider.lmesh",', ""),
+                        source.replace("data/models/creatures/grovestrider/grovestrider.lmesh", ""),
+                        source.replace("data/models/creatures/grovestrider/grovestrider.lmesh",
+                                       "../outside")):
+            with self.subTest(source=invalid[:40]), patch.object(Path, "read_text", return_value=invalid):
+                with self.assertRaisesRegex(ValueError, "cannot read wildlife models"):
+                    validator.wildlife_model_paths()
+
+    def test_package_without_the_plant_profiles_is_refused(self):
+        # v0.3.3-rc.1 shipped this layout: the profiles were pinned but never packaged.
+        assets = self.asset_members()
+        manifest_name = "pkg/config/game-asset-packs.json"
+        manifest = json.loads(assets[manifest_name])
+        prefix = "pkg/" + manifest["packs"]["foliage-profiles"]["install_dir"] + "/"
+        profiles = [name for name in assets if name.startswith(prefix)]
+        self.assertEqual(len(profiles), 7)
+        unstated = copy.deepcopy(manifest)
+        del unstated["packs"]["foliage-profiles"]["required"]
+        for suffix, extension in ((".tar.gz", ""), (".zip", ".exe")):
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as temp:
+                path = Path(temp) / ("package" + suffix)
+                base = {"pkg/bin/luminumbra_client_app" + extension: b"fixture",
+                        **{"pkg/" + name: b"fixture" for name in self.SENTINELS}}
+                self.make_archive(path, base | {name: data for name, data in assets.items()
+                                                if name not in profiles})
+                rc, output = self.run_main(path)
+                self.assertEqual(rc, 1, output)
+                for name in profiles:
+                    self.assertIn(name + ": missing", output)
+                self.make_archive(path, base | assets | {manifest_name: json.dumps(unstated).encode()})
+                rc, output = self.run_main(path)
+                self.assertEqual(rc, 1, output)
+                self.assertIn("foliage-profiles must set required", output)
+
     def test_pack_manifest_is_bounded_and_validated_without_reading_assets(self):
         good = {"schema": "luminumbra.game.asset-packs.v1", "packs": {
-            "one-runtime": {"install_dir": "game-assets/one", "files": [{"path": "one.lmesh"}]},
-            "two-runtime": {"install_dir": "game-assets/two", "files": [{"path": "two.ltex"}]},
-            "one-source": {"install_dir": "game-assets/source", "files": [{"path": "source.bin"}]}}}
+            "one-runtime": {"required": True, "install_dir": "game-assets/one", "files": [{"path": "one.lmesh"}]},
+            "two": {"required": True, "install_dir": "game-assets/two", "files": [{"path": "two.ltex"}]},
+            "source-runtime": {"required": False, "install_dir": "game-assets/source", "files": [{"path": "source.bin"}]}}}
         bad = [b"", b"{", b"\xff", b" " * (1024 * 1024 + 1), b"[" * 2000,
                [], None, {}, {"schema": "unknown", "packs": good["packs"]},
                {"schema": good["schema"], "packs": []},
@@ -159,6 +209,7 @@ class PackageTests(unittest.TestCase):
                 members = {"pkg/bin/luminumbra_client_app.exe": b"fixture",
                            **{"pkg/" + name: b"fixture" for name in self.SENTINELS},
                            "pkg/tools/assets/acquire.py": b"fixture",
+                           **{"pkg/" + name: b"fixture" for name in validator.wildlife_model_paths()},
                            "pkg/game-assets/one/one.lmesh": b"not parsed or executed",
                            "pkg/game-assets/two/two.ltex": b"not parsed or executed"}
                 self.make_archive(path, members | {manifest_name: json.dumps(good).encode()})
@@ -186,7 +237,7 @@ class PackageTests(unittest.TestCase):
 
     def test_manifest_size_is_checked_before_read_and_partial_reads_are_refused(self):
         manifest = b'{"schema":"luminumbra.game.asset-packs.v1","packs":' \
-                   b'{"test-runtime":{"install_dir":"game-assets/test","files":[{"path":"test"}]}}}'
+                   b'{"test":{"required":true,"install_dir":"game-assets/test","files":[{"path":"test"}]}}}'
         with tempfile.TemporaryDirectory() as temp:
             for suffix in (".zip", ".tar.gz"):
                 with self.subTest(suffix=suffix):
@@ -365,11 +416,15 @@ class PackageTests(unittest.TestCase):
             manifest_path = "config/game-asset-packs.json"
             manifest = json.loads(members[manifest_path])
             members["game-assets/additional/other.bin"] = b"fixture"
-            manifest["packs"]["additional-runtime"] = {
-                "install_dir": "game-assets/additional", "files": [{"path": "other.bin"}]}
+            manifest["packs"]["additional"] = {
+                "required": True, "version": "1.0.0", "install_dir": "game-assets/additional",
+                "archive": manifest["packs"]["foliage-profiles"]["archive"],
+                "files": [{"path": "other.bin"}]}
+            manifest["packs"]["optional"] = dict(
+                manifest["packs"]["additional"], required=False, install_dir="game-assets/optional")
             runtime_paths = []
             for name, pack in manifest["packs"].items():
-                if name.endswith("-runtime"):
+                if pack["required"]:
                     for item in pack["files"]:
                         relative = pack["install_dir"] + "/" + item["path"]
                         runtime_paths.append(relative)
@@ -382,6 +437,9 @@ class PackageTests(unittest.TestCase):
                 destination.write_bytes(payload)
             extra = source / Path(runtime_paths[0]).parent / "unlisted.txt"
             extra.write_text("excluded", encoding="utf-8")
+            optional = source / "game-assets/optional/other.bin"
+            optional.parent.mkdir()
+            optional.write_bytes(b"fixture")
             (source / "CMakeLists.txt").write_text(
                 "cmake_minimum_required(VERSION 3.20)\nproject(GameAssetInstall LANGUAGES NONE)\n"
                 "option(ENABLE_BINARY_RELEASES \"Binary packages\" ON)\n" + verify[0] + "\n" +
@@ -398,14 +456,16 @@ class PackageTests(unittest.TestCase):
                                     capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             # This pins the installed directory and every file to the real manifest.
-            for name, payload in members.items():
-                self.assertEqual((stage / name).read_bytes(), payload, name)
+            # The animals install with the rest of data/, which this project omits.
+            for name in members.keys() - set(validator.wildlife_model_paths()):
+                self.assertEqual((stage / name).read_bytes(), members[name], name)
             self.assertFalse((stage / extra.relative_to(source)).exists())
-            self.assertFalse((stage / manifest["packs"]["tree-small-02-source"]["install_dir"]).exists())
+            self.assertFalse((stage / "game-assets/optional").exists())
             result = subprocess.run([sys.executable, "-I", "-B", "tools/assets/acquire.py",
                                      "--offline", "--repair"], cwd=stage, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertIn("Verified tree-small-02-runtime", result.stdout)
+            self.assertEqual([line.split()[1] for line in result.stdout.splitlines()],
+                             [name for name, pack in manifest["packs"].items() if pack["required"]])
             for name in (runtime_paths[0], runtime_paths[-1]):
                 target = source / name
                 original = target.read_bytes()
@@ -446,14 +506,23 @@ class PackageTests(unittest.TestCase):
                 for mutation in ("../outside", "/outside", "C:/outside", "bad//path", "."):
                     with self.subTest(field=field, path=mutation):
                         changed = copy.deepcopy(manifest)
-                        pack = changed["packs"]["tree-small-02-runtime"]
+                        pack = changed["packs"]["foliage-profiles"]
                         (pack if field == "install_dir" else pack["files"][0])[field] = mutation
                         (source / manifest_path).write_text(json.dumps(changed), encoding="utf-8")
                         result = configure()
                         self.assertNotEqual(result.returncode, 0)
                         self.assertIn("Invalid runtime asset path", result.stderr)
-            for packs in ({}, {"test-source": {}},
-                          {"test-runtime": {"install_dir": "game-assets/test", "files": []}}):
+            changed = copy.deepcopy(manifest)
+            for value in (None, "true", 1):
+                changed["packs"]["foliage-profiles"].pop("required", None)
+                if value is not None:
+                    changed["packs"]["foliage-profiles"]["required"] = value
+                (source / manifest_path).write_text(json.dumps(changed), encoding="utf-8")
+                result = configure()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("foliage-profiles must set required", " ".join(result.stderr.split()))
+            for packs in ({}, {"test": {"required": False}},
+                          {"test": {"required": True, "install_dir": "game-assets/test", "files": []}}):
                 changed = {"schema": manifest["schema"], "packs": packs}
                 (source / manifest_path).write_text(json.dumps(changed), encoding="utf-8")
                 result = configure()

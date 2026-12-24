@@ -154,7 +154,7 @@ luminumbra_pin_fp_determinism(world_anomaly_checks)
 add_executable(luminumbra_world_anomaly_sweep
     world_anomaly_sweep.cpp
     HydroDomain.cpp
-    ../src/luminumbra_client/WorldDressing.cpp
+    ../src/luminumbra_client/WorldScatter.cpp
 )
 target_include_directories(luminumbra_world_anomaly_sweep PRIVATE
     ../src ../src/luminumbra_client)
@@ -322,6 +322,12 @@ set(CMAKE_CXX_LINKER_LAUNCHER [==[@CMAKE_CXX_LINKER_LAUNCHER@]==] CACHE STRING "
         COMMAND "${Python3_EXECUTABLE}" -I -B
                 "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_terrain_winding_contract.py")
     set_tests_properties(TerrainWindingContract
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME VertexFormatContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_vertex_format_contract.py")
+    set_tests_properties(VertexFormatContract
         PROPERTIES LABELS "ci;tools" TIMEOUT 30)
     add_test(
         NAME WaterMeshContract
@@ -2576,6 +2582,12 @@ set(CMAKE_CXX_LINKER_LAUNCHER [==[@CMAKE_CXX_LINKER_LAUNCHER@]==] CACHE STRING "
                 BinarySbomValidatorTests ResolveReleaseTargetTests
                 WindowsPortabilityTests RunnerDecodingTests)
     set_tests_properties(ReleaseVerifyHelpersContract
+        PROPERTIES LABELS "release;tools" TIMEOUT 60)
+    add_test(
+        NAME ReleaseSigningContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/release/test_release_signing.py")
+    set_tests_properties(ReleaseSigningContract
         PROPERTIES LABELS "release;tools" TIMEOUT 60)
     add_test(
         NAME BinaryIdentityScriptContract

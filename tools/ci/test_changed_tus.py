@@ -44,7 +44,7 @@ class DependencyIncludesTests(unittest.TestCase):
         links = re.search(r"target_link_libraries\(luminumbra_engine PUBLIC(.*?)\)", common, re.S)
         self.assertIsNotNone(links)
         self.assertEqual(links[1].split(),
-                         ["luminumbra_profiler"] + [aliases.get(name, name) for name in dependencies])
+                         ["luminumbra_discovery", "luminumbra_profiler"] + [aliases.get(name, name) for name in dependencies])
         # Fetched tool/client dependencies must follow the same export policy.
         # In particular meshoptimizer is declared by MakeAvailable before this
         # loop; testing only common-library links would miss its headers.
@@ -911,7 +911,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
     def test_pilot_reflection_compile_database_without_optional_slangc(self):
         cmake = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
         declaration = cmake[cmake.index("find_program(LUMINUMBRA_SLANGC "):
-                            cmake.index("# the LUMIN_RHI backend-selector parse gate.")]
+                            cmake.index("# Backend parsing and injected startup run without a graphics library or display.")]
         registration = re.search(
             r"if\(LUMINUMBRA_PILOT_SHADER_TEST_AVAILABLE\).*?endif\(\)", cmake, re.S)
         self.assertIsNotNone(registration)

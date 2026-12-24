@@ -31,6 +31,8 @@ struct StaticMesh {
     // Baked wear texel per vertex (convex, concave, cavity, relief); empty when the
     // compiled mesh carries no wear channel.
     std::vector<std::array<std::uint8_t, 4>> wear;
+    // Normalized trunk, branch, flutter and phase per vertex, as in canopies. Empty stands still.
+    std::vector<std::array<std::uint8_t, 4>> wind;
 };
 enum class StaticEncoding {
     Linear,

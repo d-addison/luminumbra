@@ -73,6 +73,44 @@ Pre-1.0 identity constants such as `kContainerVersion` (`2`),
 [engine-guide.md](engine-guide.md) and establish the baseline frozen or
 cleanly advanced at `v1.0.0`.
 
+### Frozen 1.0 headers
+
+The engine's numeric release version selects the policy. A 0.x build keeps
+the existing codecs and refusal in the [engine guide](engine-guide.md).
+Starting with 1.0, a recognized legacy header or a zero format major produces
+this diagnostic verbatim.
+
+> This world predates the v1.0.0 format and cannot be opened. Create a new world; migration is not supported.
+
+The save version starts at major 1, minor 0. It advances independently of
+game releases, terrain revisions, authority rules and individual codec revisions.
+A reader refuses a future major or minor before publishing any state.
+
+| Artifact | Frozen representation |
+| --- | --- |
+| Region | `LMR1`, then the binary prefix fields below, then the existing little-endian `u16` record count, 18-byte directory entries and LZ4 blocks |
+| Far-LOD tile | `FSD2`, then the same prefix fields, then the existing tile body starting with the tier byte, including descriptor and brick checksums |
+| World manifest | Existing unindexed v1 or indexed v2 schema with integer `format_major`, `format_minor` and `format_crc32` |
+| World metadata | Both integer version fields on every present `world_info.json`, including metadata-only worlds |
+
+Immediately after the four magic bytes, each binary file stores the discriminator
+`0xffff` (u16), major (u16), minor (u16) and IEEE CRC-32 (u32), all little-endian.
+The checksum covers every byte after this 14-byte header. The discriminator
+occupies the old codec revision slot so legacy readers reject a stable save.
+
+The manifest is UTF-8 JSON with sorted keys, four-space indentation and one
+final LF. Its checksum is the unsigned IEEE CRC-32 of compact, sorted UTF-8
+JSON with `format_crc32` omitted and no trailing newline. The 2 MiB limit
+includes the checksum and final LF. Readers enforce the canonical bytes.
+
+For a later minor, register each consecutive step with
+`SaveFormatRegistry::RegisterMigration`. The registry checks the entire
+route, validates the input, runs each step on a private copy and validates
+the resulting version and payload before continuing. Only the final bytes
+are released to the caller. Publication remains the save transaction's job.
+The fixed 1.0 examples and corruption corpus are in
+`test/persistence/save_format_v1_freeze_test.cpp`.
+
 ## Modding surfaces
 
 Starting at `v1.0.0`, the documented modding surfaces follow SemVer 2.0
@@ -144,11 +182,32 @@ Multiplayer and lockstep networking use strict **same-minor negotiation**:
   (`SystemConfigIdentity`) and resolved content/species identity
   (`PresetContentHash`), as specified in
   [development/system-config-identity.md](development/system-config-identity.md).
-  The current pre-1.0 baselines (`kLockstepProtocolVersion = 4` and
+  The current pre-1.0 baselines (`kLockstepProtocolVersion = 5` and
   `kReplProtocolVersion = 1`) anchor the `1.0` freeze.
 - **Replays:** `LREC1` replay artifacts remain bound to their recorded rules,
   configuration, and content identities. Playback refuses incompatible or
   elided-prefix diagnostic recordings explicitly.
+
+### Frozen network frames
+
+Session Hello version 5 ends with a mandatory 16-byte block after the
+retention limits. It carries the engine major, minor, patch and replication
+version as four little-endian unsigned 16-bit integers, then the ordered
+authoritative mod-set digest as a little-endian unsigned 64-bit integer. The
+fields before it already bind the lockstep version and content hash. An
+unmodded session uses the dependency solver's empty-set identity.
+
+A Hello of any other lockstep version is refused as soon as its version is
+read, with text naming both versions. Lockstep version, replication version,
+content identity and mod-set identity must match in every build.
+
+The freeze follows the engine version, like the save freeze. In `0.x` builds
+it is off: the wire versions may still change, and the engine version is sent
+but not compared. From `1.0.0` it is on: the build fails if either wire version
+differs from its frozen value, and peers must share the same major and minor
+version. Patch versions interoperate.
+
+Replication keeps its existing message tags and payloads.
 
 ## Supported release platforms
 

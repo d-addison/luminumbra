@@ -98,6 +98,19 @@ def runtime_sentinels() -> tuple[str, ...]:
     return paths
 
 
+def wildlife_model_paths() -> tuple[str, ...]:
+    """Read the model files the client loads for animals from its own table."""
+    source = (Path(__file__).resolve().parents[2] /
+              "src/luminumbra_client/game/WildlifeAssets.h").read_text(encoding="utf-8")
+    table = re.search(r"kWildlifeModels\{\{\n(.*?)\n\}\};", source, re.DOTALL)
+    paths = tuple(re.findall(r'"([^"\n]*)"', table[1])) if table else ()
+    # Each row names a mesh, two clips and two textures.
+    if (not paths or len(paths) % 5 or
+            any(not path or relative_path(path) in (None, PurePosixPath(".")) for path in paths)):
+        raise ValueError("cannot read wildlife models from WildlifeAssets.h")
+    return paths
+
+
 def relative_path(name: str) -> PurePosixPath | None:
     portable = name.replace("\\", "/")
     if ntpath.splitdrive(portable)[0] or portable.startswith("/") or ".." in portable.split("/"):
@@ -134,17 +147,19 @@ def manifest_paths(archive, member) -> list[PurePosixPath]:
 
     paths = []
     for pack_name, pack in manifest["packs"].items():
-        if not pack_name.endswith("-runtime"):
+        if not isinstance(pack, dict) or not isinstance(pack.get("required"), bool):
+            raise ValueError(f"pack {pack_name} must set required to true or false")
+        if not pack["required"]:
             continue
-        if not isinstance(pack, dict) or not isinstance(pack.get("files"), list) or not pack["files"]:
-            raise ValueError("invalid runtime pack files")
+        if not isinstance(pack.get("files"), list) or not pack["files"]:
+            raise ValueError(f"invalid files in required pack {pack_name}")
         directory = asset_path(pack.get("install_dir"))
         for item in pack["files"]:
             if not isinstance(item, dict):
-                raise ValueError("invalid runtime pack file")
+                raise ValueError(f"invalid file in required pack {pack_name}")
             paths.append(directory / asset_path(item.get("path")))
     if not paths:
-        raise ValueError("asset manifest has no runtime pack files")
+        raise ValueError("asset manifest has no required packs")
     return paths
 
 
@@ -201,7 +216,8 @@ def runtime_layout_errors(members: list[tuple[str, str]], archive) -> list[str]:
             continue
         checked_roots.add(key)
         required = [PurePosixPath("config/game-asset-packs.json"),
-                    PurePosixPath("tools/assets/acquire.py")]
+                    PurePosixPath("tools/assets/acquire.py"),
+                    *map(PurePosixPath, wildlife_model_paths())]
         manifest = root / required[0]
         if regular_file(manifest, windows):
             lookup = PurePosixPath(manifest.as_posix().lower()) if windows else manifest

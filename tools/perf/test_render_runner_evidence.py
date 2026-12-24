@@ -39,8 +39,7 @@ artifact, payload, code, loaders, ready, startup_delay = sys.argv[1:]
 time.sleep(float(startup_delay))
 if loaders == '1':
     print('Static-model textures registered (3 models).', flush=True)
-    for part in ('trunk', 'branches', 'leaves'):
-        print(f"tree_small_02_{part}.lmesh' (3 verts, 3 indices)", flush=True)
+    print('Forest trees ready (3 variants).', flush=True)
 if payload != '-':
     pathlib.Path(artifact).write_bytes(pathlib.Path(payload).read_bytes())
 if ready != '-':
@@ -81,9 +80,7 @@ class RenderRunnerRefusalInputsTests(unittest.TestCase):
             root = Path(directory)
             manifest = root / 'data/models/trees/tree_textures.json'
             manifest.parent.mkdir(parents=True)
-            texture = root / 'data/texture.ltex'
-            texture.write_bytes(b'texture bytes')
-            manifest.write_text(json.dumps({'models': [{'albedo': 'data/texture.ltex'}]}),
+            manifest.write_text(json.dumps({'models': [{'generated': 'trunk_bark'}]}),
                                 encoding='utf-8')
             case = runner.RenderRunnerTests(method)
             case.root = root
@@ -98,7 +95,7 @@ class RenderRunnerRefusalInputsTests(unittest.TestCase):
                 document = json.loads(manifest.read_bytes())
                 reference = document['models'][0]['albedo']
                 self.assertEqual((root / reference).resolve(), (root / 'external.ltex').resolve())
-                self.assertEqual((root / 'external.ltex').read_bytes(), texture.read_bytes())
+                self.assertTrue((root / 'external.ltex').is_file())
                 return 'Benchmark content reference escapes inventoried trees'
             with mock.patch.object(runner, 'OPTIONS', types.SimpleNamespace(
                     source=Path(__file__).resolve().parents[2]), create=True), \
@@ -140,10 +137,9 @@ class RenderRunnerLogPathsTests(unittest.TestCase):
                                   'omit --render-benchmark-frames')
                     else:
                         artifact.write_text(json.dumps(data), encoding='utf-8')
-                        output = ('Static-model textures registered (3 models).\n' +
-                                  '\n'.join(f"tree_small_02_{part}.lmesh' (3 verts, 3 indices)"
-                                            for part in ('trunk', 'branches', 'leaves')) +
-                                  '\nFar world: requested=ladder effective=legacy '
+                        output = ('Static-model textures registered (3 models).\n'
+                                  'Forest trees ready (3 variants).\n'
+                                  'Far world: requested=ladder effective=legacy '
                                   'refusal=ImmutableAuthorityUnavailable\n'
                                   'suppressed=true submission_refusal=IsolationSuppressed')
                     log.write_text(output, encoding='utf-8')

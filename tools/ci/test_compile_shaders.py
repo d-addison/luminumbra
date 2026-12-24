@@ -414,7 +414,7 @@ class DualShaderTests(unittest.TestCase):
             if stages == ["comp"]:
                 self.compute_inputs.append(text.encode())
             if "BROKEN_CONSTANT" in text:
-                return subprocess.CompletedProcess(command, 2, "ERROR: stdin:11: 'BROKEN_CONSTANT' : undeclared identifier\n")
+                return subprocess.CompletedProcess(command, 2, "ERROR: stdin:10: 'BROKEN_CONSTANT' : undeclared identifier\n")
         if vulkan:
             for stage in stages:
                 payload = b"\x03\x02#\x07" + bytes(16)
@@ -531,17 +531,18 @@ class DualShaderTests(unittest.TestCase):
                 constants = "config_constants.gen.glsl"
                 # Only mutate a copy. A macro expansion is diagnosed at its use.
                 generated = shaders.read_source(ROOT / "res/shaders" / constants)
-                generated = generated.replace("LUMIN_MOONLIGHT_STRENGTH 0.0", "LUMIN_MOONLIGHT_STRENGTH BROKEN_CONSTANT")
+                generated = generated.replace("LUMIN_MOONLIGHT_COLOR vec3(0.6, 0.7, 1.0)",
+                                              "LUMIN_MOONLIGHT_COLOR BROKEN_CONSTANT")
                 source = shaders.expand_source("fixture.frag", {
                     "fixture.frag": '#version 450 core\n#include "config_constants.gen.glsl"\n'
-                                    "layout(location=0) out float color;\nvoid main(){ color = LUMIN_MOONLIGHT_STRENGTH; }\n",
+                                    "layout(location=0) out float color;\nvoid main(){ color = LUMIN_MOONLIGHT_COLOR; }\n",
                     constants: generated}, set())
                 defines, source = shaders.apply_variant("fixture.frag", "frag", source, shaders.MANIFEST.variants["ids"], "")
                 bad = shaders.Unit("fixture.frag", "frag", defines, source, "ids")
                 variant = shaders.Program("constant", (bad,), "ids", program.targets, "constant.v1")
                 with self.assertRaisesRegex(shaders.ShaderError, "fixture.frag:4: error: .*BROKEN_CONSTANT") as caught:
                     shaders.compile_unit(bad, self.tools, target=target, program=variant)
-                self.assertIn("config_constants.gen.glsl:5: definition of LUMIN_MOONLIGHT_STRENGTH", str(caught.exception))
+                self.assertIn("config_constants.gen.glsl:5: definition of LUMIN_MOONLIGHT_COLOR", str(caught.exception))
         if not SHADER_TOOLS:
             self.assertEqual(self.compute_inputs, [unit.source.text.encode()] * 4)
             self.assertEqual(len(self.validated), 6)  # compute twice, pair linked and two standalone stages

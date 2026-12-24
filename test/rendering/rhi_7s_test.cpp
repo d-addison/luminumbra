@@ -1,9 +1,11 @@
 #include "../performance/shieldrt_gl_harness.h"
+#include "pass_resource_probe.h"
 #include "rendering/Shader.h"
 #include "rendering/passes/ShadowPass.h"
 #include "rendering/rhi/DebugGroups.h"
 #include "rendering/rhi/Replay.h"
 #include "rhi_migration_capture.h"
+#include "rhi_program_probe.h"
 
 #include <algorithm>
 #include <array>
@@ -165,7 +167,7 @@ struct Scene {
         pass.set_tree_casters_enabled(true);
         pass.set_cascade_update_intervals({1, 2, 4, 4});
         input.light_space_matrices.assign(ShadowMap::CASCADE_COUNT, glm::mat4(1));
-        input.glass_vao = quad.vao;
+        input.pane = Rhi::Gl::Resources::import_geometry(registry, "shadow_quad", quad.vao);
         glass[0].tint = {.5f, .25f, 1.f};
         glass[1].tint = {.5f, 1.f, .5f};
         glass[1].thickness = 2;
@@ -174,7 +176,8 @@ struct Scene {
         input.submit_terrain = [&](const glm::vec4(&planes)[6]) {
             const auto i = layer(GL_DEPTH_ATTACHMENT);
             Trace::events += "G" + std::to_string(i);
-            EXPECT_EQ(static_cast<GLuint>(value(GL_CURRENT_PROGRAM)), pass.shader()->Id());
+            EXPECT_EQ(static_cast<GLuint>(value(GL_CURRENT_PROGRAM)),
+                      RenderProbe::Program(pass.shader()->handle()));
             EXPECT_EQ(value(GL_CULL_FACE_MODE), GL_FRONT);
             EXPECT_EQ(glIsEnabled(GL_CULL_FACE), !external);
             EXPECT_EQ(Rhi::debug_group_depth(), external ? 1 : 0);
@@ -185,7 +188,8 @@ struct Scene {
         };
         pass.set_tree_caster_draw([&](Shader& caster, int i) {
             Trace::events += "L" + std::to_string(i);
-            EXPECT_EQ(static_cast<GLuint>(value(GL_CURRENT_PROGRAM)), caster.Id());
+            EXPECT_EQ(static_cast<GLuint>(value(GL_CURRENT_PROGRAM)),
+                      RenderProbe::Program(caster.handle()));
             EXPECT_EQ(static_cast<int>(layer(GL_DEPTH_ATTACHMENT)), i);
             caster.setInt("u_alphaTest", input.frame_index == 0 ? 2 : 3);
             caster.setInt("u_albedoLayer", 0);
@@ -216,7 +220,7 @@ struct Scene {
         glDisable(GL_SCISSOR_TEST);
         const auto size = pass.shadow_map().resolution;
         std::vector<Pixel> initial(size * size * ShadowMap::CASCADE_COUNT);
-        glGetTextureImage(pass.tint_texture_array(),
+        glGetTextureImage(RenderProbe::Name(pass.shadow_map(), pass.shadow_map().targets.tint),
                           0,
                           GL_RGBA,
                           GL_UNSIGNED_BYTE,
@@ -224,8 +228,11 @@ struct Scene {
                           initial.data());
         EXPECT_TRUE(std::ranges::all_of(initial, [](Pixel p) { return p == white; }));
         const float stale = .0625f;
-        glClearTexImage(
-            pass.shadow_map().depth_texture_array, 0, GL_DEPTH_COMPONENT, GL_FLOAT, &stale);
+        glClearTexImage(RenderProbe::Name(pass.shadow_map(), pass.shadow_map().targets.depth),
+                        0,
+                        GL_DEPTH_COMPONENT,
+                        GL_FLOAT,
+                        &stale);
         EXPECT_EQ(glGetError(), GL_NO_ERROR);
     }
 
@@ -258,8 +265,18 @@ struct Scene {
                                  pixels.data());
             capture.plane(label + suffix, size, size, storage, bytes.size() / size, bytes, i);
         };
-        read(map.depth_texture_array, GL_DEPTH_COMPONENT, GL_FLOAT, "_depth", "D32F", image.depth);
-        read(pass.tint_texture_array(), GL_RGBA, GL_UNSIGNED_BYTE, "_tint", "RGBA8", image.tint);
+        read(RenderProbe::Name(map, map.targets.depth),
+             GL_DEPTH_COMPONENT,
+             GL_FLOAT,
+             "_depth",
+             "D32F",
+             image.depth);
+        read(RenderProbe::Name(pass.shadow_map(), pass.shadow_map().targets.tint),
+             GL_RGBA,
+             GL_UNSIGNED_BYTE,
+             "_tint",
+             "RGBA8",
+             image.tint);
         capture.plane(label + "_matrix",
                       4,
                       4,

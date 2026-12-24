@@ -77,8 +77,11 @@ public:
 private:
     struct State;
     static void SetCurrent(GBufferDiagnosticCapture* capture);
-    bool
-    attach_target(const GBuffer& gbuffer, const DiagnosticExtent& extent, bool forward = false);
+    bool attach_target(std::uint32_t framebuffer,
+                       std::uint32_t position,
+                       bool authored,
+                       const DiagnosticExtent& extent,
+                       bool forward);
     void detach_target();
     void sample_forward_presence() noexcept;
     void forward_presence_unavailable() noexcept;

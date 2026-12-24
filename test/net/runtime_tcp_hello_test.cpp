@@ -364,6 +364,35 @@ TEST_F(RuntimeTcpHostTest, DirectAndDiscoveredClientsJoinLateLeaveAndReconnectOn
     EXPECT_EQ(stopped, (std::vector<std::uint32_t>{2, 1, 2, 1}));
 }
 
+// Discovery publishes this, so it has to agree with what admission does.
+TEST_F(RuntimeTcpHostTest, PopulationFollowsAdmission) {
+    const auto expect = [&](std::uint32_t players) {
+        const auto population = host.Population();
+        EXPECT_EQ(population.players, players);
+        EXPECT_EQ(population.max_players, 2u);
+        EXPECT_EQ(population.bots, 0u);
+        EXPECT_EQ(population.admission, Luminumbra::Net::ServerAdmission::AcceptingNew);
+    };
+    expect(0);
+    // The second peer takes the place that the first one left. It has no link to the first,
+    // so the host does accept a new player there.
+    for (unsigned round = 0; round < 2; ++round) {
+        TcpTransport peer;
+        ASSERT_TRUE(Join(peer, 1));
+        ASSERT_TRUE(WaitUntil([&]() {
+            Pump();
+            return server.client_count() == 1;
+        }));
+        expect(1);
+        peer.Close();
+        ASSERT_TRUE(WaitUntil([&]() {
+            Pump();
+            return server.client_count() == 0;
+        }));
+        expect(0);
+    }
+}
+
 TEST_F(RuntimeTcpHostTest, StalledAndIncompatiblePeersCannotDelayAdmissionOrSnapshots) {
     TcpTransport stalled;
     ASSERT_TRUE(stalled.Connect(address, port, 1000));
@@ -447,6 +476,25 @@ TEST_F(RuntimeTcpHostTest, DuplicateAndReservedIdsCannotReplaceLiveClient) {
     ASSERT_TRUE(Mirrored(client));
 }
 
+// 127.0.0.2 reaches this computer too, but only a listener on every interface accepts it.
+TEST(RuntimeTcpEndpointTest, OnlyAnExplicitAddressAcceptsMoreThanLoopback) {
+    const auto accepts = [](const ServerCliOptions& options, const char* address) {
+        RuntimeTcpHost host;
+        EXPECT_TRUE(host.Listen(options, 1));
+        TcpTransport peer;
+        return peer.Connect(address, host.port(), 1000);
+    };
+    ServerCliOptions options;
+    options.port = 0;
+    EXPECT_TRUE(accepts(options, "127.0.0.1"));
+    EXPECT_FALSE(accepts(options, "127.0.0.2"));
+    options.host = "127.0.0.1";
+    EXPECT_FALSE(accepts(options, "127.0.0.2"));
+    options.host = "0.0.0.0";
+    EXPECT_TRUE(accepts(options, "127.0.0.1"));
+    EXPECT_TRUE(accepts(options, "127.0.0.2"));
+}
+
 TEST(RuntimeTcpEndpointTest, InvalidBindAddressCannotBeAdvertised) {
     Luminumbra::TestSupport::ScopedTempFile discovery{"tcp-", ".json"};
     ServerCliOptions options;
@@ -460,7 +508,7 @@ TEST(RuntimeTcpEndpointTest, InvalidBindAddressCannotBeAdvertised) {
 
 TEST(RuntimeTcpEndpointTest, FirstFrameLimitRejectsOversizedPayloadBeforeDelivery) {
     Luminumbra::Net::TcpListener listener;
-    ASSERT_TRUE(listener.Listen(0));
+    ASSERT_TRUE(listener.Listen(0, /*backlog=*/1, "127.0.0.1"));
     TcpTransport peer;
     ASSERT_TRUE(peer.Connect("127.0.0.1", listener.port(), 1000));
     std::unique_ptr<TcpTransport> accepted;

@@ -61,6 +61,7 @@ set(COMMON_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/core/EngineVersion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/EventBus.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/FilesystemPath.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/core/GraphicsCapabilitySettings.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/GraphicsPresetClassifier.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/JobSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/IoExecutor.cpp
@@ -105,12 +106,15 @@ set(COMMON_ENGINE_SOURCES
     # Mods
     ${CMAKE_CURRENT_LIST_DIR}/mods/ModManifest.cpp
     ${CMAKE_CURRENT_LIST_DIR}/mods/ModDependencySolver.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/mods/ModArchive.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/mods/ModSignature.cpp
     ${CMAKE_CURRENT_LIST_DIR}/mods/PropMods.cpp
 
     # Net
     # delay-based lockstep transport (engine-generic; LoopbackTransport
     # for gates/tests, _WIN32-guarded TcpTransport for loopback+LAN).
     ${CMAKE_CURRENT_LIST_DIR}/net/LockstepSession.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/net/ProtocolNegotiation.cpp
     #  authoritative-server state-replication wire protocol.
     ${CMAKE_CURRENT_LIST_DIR}/net/ReplicationProtocol.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/ReplicationAdmission.cpp
@@ -136,9 +140,12 @@ set(COMMON_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/persistence/PropState.cpp
     ${CMAKE_CURRENT_LIST_DIR}/props/Vignette.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/WorldPersistenceRoundtrip.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/persistence/SaveFormatRegistry.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/SaveTransaction.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/SimulationPendingState.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/TraceFieldPersistence.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/persistence/ExploredAreaPersistence.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/ExploredAreaRecord.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/FarOverlaySave.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/WorldClockAuthorityAdapter.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/WorldSaveService.cpp
@@ -205,6 +212,7 @@ set(COMMON_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/world/FarFrozenObservation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/ActiveRegionLedger.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/GroundObjectStore.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/RegionPopulator.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/SimulationTerrain.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/WaterShare.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/WaterfallSites.cpp
@@ -222,6 +230,7 @@ set(COMMON_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/world/CaveSurvey.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/CaveManifest.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/PhysicsOwnerState.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/RockField.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/StructurePlacement.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/TerrainPresetLoader.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/StationDiscovery.cpp
@@ -251,6 +260,13 @@ set(COMMON_ENGINE_ONLY_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/persistence/EngineOnlyAuthority.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/EngineOnlySession.cpp
 )
+
+# The numeric project version comes from VERSION, without build metadata.
+set_property(SOURCE "${CMAKE_CURRENT_LIST_DIR}/net/ProtocolNegotiation.cpp"
+    APPEND PROPERTY COMPILE_DEFINITIONS
+    "LUMINUMBRA_NET_MAJOR=${PROJECT_VERSION_MAJOR}"
+    "LUMINUMBRA_NET_MINOR=${PROJECT_VERSION_MINOR}"
+    "LUMINUMBRA_NET_PATCH=${PROJECT_VERSION_PATCH}")
 
 # Animation pose determinism is covered by the target-wide floating-point
 # contract in the root build. Keeping the policy at target scope also prevents

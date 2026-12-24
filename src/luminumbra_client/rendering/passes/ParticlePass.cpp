@@ -90,7 +90,11 @@ struct ParticlePass::ActiveSlots {
     std::array<uint64_t, kGroups> groups{};
     uint64_t root = 0;
     // Render-thread scratch: at most one impact for each of kMaxInstances slots.
-    std::vector<glm::vec3> impacts;
+    struct Impact {
+        glm::vec3 pos;
+        ParticleCategory source;
+    };
+    std::vector<Impact> impacts;
 
     void insert(std::size_t slot) {
         const auto word = slot / kWordBits;
@@ -110,6 +114,19 @@ struct ParticlePass::ActiveSlots {
                 root &= ~(uint64_t{1} << group);
             }
         }
+    }
+
+    // Returns the first free slot at or after start, or the capacity sentinel.
+    std::size_t next_free(std::size_t start) const {
+        auto mask = ~uint64_t{0} << (start % kWordBits);
+        for (auto word = start / kWordBits; word < kSlotWords; ++word) {
+            const auto free = ~slots[word] & mask;
+            if (free != 0) {
+                return word * kWordBits + static_cast<std::size_t>(std::countr_zero(free));
+            }
+            mask = ~uint64_t{0};
+        }
+        return kMaxInstances;
     }
 
     // Returns the first active slot at or after start, or the capacity sentinel.
@@ -221,6 +238,8 @@ void ParticlePass::init_buffers() {
     m_update_slot_visits = 0;
     m_ring_head = 0;
     m_live_count = 0;
+    m_quota = {};
+    m_effect_instances.clear();
 
     m_buffers.init();
     m_frame_instance_count = 0;
@@ -237,6 +256,8 @@ void ParticlePass::destroy_buffers() {
     m_live_count = 0;
     m_ring_cursor = 0;
     m_frame_instance_count = 0;
+    m_quota = {};
+    m_effect_instances.clear();
 }
 
 void ParticlePass::reset_shader() {
@@ -247,6 +268,7 @@ void ParticlePass::reset_shader() {
 uint32_t ParticlePass::add_emitter(const std::filesystem::path& json_path,
                                    const glm::vec3& world_origin) {
     if (m_active_emitters.size() >= kMaxEmitters) {
+        ++m_quota.refused_emitters;
         LUMINUMBRA_CORE_WARN("ParticlePass: emitter cap ({}) reached, ignoring '{}'.",
                              kMaxEmitters,
                              json_path.string());
@@ -315,6 +337,9 @@ uint32_t ParticlePass::add_emitter(const std::filesystem::path& json_path,
     emitter.world_origin = world_origin + emitter.data.origin;
     emitter.rng_seed = 0; // filled by rebuild_emitter_descriptors
     emitter.rng_state = 1;
+    if (m_world_seeded) {
+        emitter.rng_state = std::max<uint64_t>(derive_emitter_seed(m_world_seed, 0, emitter.id), 1);
+    }
     m_active_emitters.push_back(std::move(emitter));
     LUMINUMBRA_CORE_INFO("ParticlePass: emitter '{}' id={} added (rate={}/s).",
                          m_active_emitters.back().data.name,
@@ -343,6 +368,111 @@ void ParticlePass::clear_emitters() {
     m_ring_head = 0;
     m_live_count = 0;
     m_have_view_basis = false;
+    m_quota = {};
+    m_refusal_reported.fill(false);
+    m_effect_instances.clear();
+}
+
+void ParticlePass::set_world_seed(uint64_t world_seed) {
+    if (m_world_seeded && m_world_seed == world_seed) {
+        return;
+    }
+    m_world_seeded = true;
+    m_world_seed = world_seed;
+    for (auto& emitter : m_active_emitters) {
+        emitter.rng_state = std::max<uint64_t>(derive_emitter_seed(world_seed, 0, emitter.id), 1);
+    }
+}
+
+void ParticlePass::set_effect_instances(std::span<const EffectInstance> instances) {
+    m_effect_instances.assign(instances.begin(), instances.end());
+}
+
+void ParticlePass::release_slot(std::size_t slot) {
+    auto& particle = m_particles[slot];
+    particle.alive = false;
+    particle.has_prev_pos = false;
+    m_active_slots->erase(slot);
+    --m_quota.of(particle.category).live;
+}
+
+std::size_t ParticlePass::claim_slot(ParticleCategory category, uint32_t remaining) {
+    auto& usage = m_quota.of(category);
+    // Authored content has no reserve to exhaust: at capacity it recycles itself.
+    if (category != ParticleCategory::Authored && usage.live >= particle_category_cap(category)) {
+        m_quota.refuse(category, remaining, EffectRefusalReason::EffectParticleQuotaExceeded);
+        return kMaxInstances;
+    }
+    const uint32_t authored = m_quota.of(ParticleCategory::Authored).live;
+    std::size_t slot = m_ring_head;
+    if (category != ParticleCategory::Authored && m_live_count < kMaxInstances) {
+        // Reserved content fills holes before it takes anything from others.
+        slot = m_active_slots->next_free(m_ring_head);
+        if (slot == kMaxInstances) {
+            slot = m_active_slots->next_free(0);
+        }
+    } else if (m_live_count == kMaxInstances && authored == 0u) {
+        m_quota.refuse(category, remaining, EffectRefusalReason::FrameParticleCapExceeded);
+        return kMaxInstances;
+    } else {
+        // Only authored particles are recycled while alive. The ring keeps its
+        // position between claims, so one update walks each slot at most twice.
+        while (m_particles[slot].alive &&
+               m_particles[slot].category != ParticleCategory::Authored) {
+            slot = (slot + 1) % kMaxInstances;
+        }
+    }
+    Particle& particle = m_particles[slot];
+    if (particle.alive) {
+        --m_quota.of(particle.category).live;
+    } else {
+        ++m_live_count;
+    }
+    particle.alive = true;
+    particle.has_prev_pos = false;
+    particle.category = category;
+    m_active_slots->insert(slot);
+    ++usage.live;
+    ++usage.accepted;
+    m_ring_head = (slot + 1) % kMaxInstances;
+    return slot;
+}
+
+void ParticlePass::append_effect_instances(InstanceRecord* records, HistoryRecord* history) {
+    const auto requested = static_cast<uint32_t>(m_effect_instances.size());
+    const uint32_t ambient = m_quota.of(ParticleCategory::Ambient).live;
+    const uint32_t quota = kAmbientParticlesTotal - std::min(ambient, kAmbientParticlesTotal);
+    const auto space = static_cast<uint32_t>(kMaxInstances - m_frame_instance_count);
+    const uint32_t accepted = std::min({requested, quota, space});
+    // The host orders its instances by priority, so overflow drops the tail.
+    for (uint32_t i = 0; i < accepted; ++i) {
+        records[m_frame_instance_count] = m_effect_instances[i].record;
+        history[m_frame_instance_count] = m_effect_instances[i].history;
+        ++m_frame_instance_count;
+    }
+    auto& usage = m_quota.of(ParticleCategory::Effect);
+    usage.live = accepted;
+    usage.requested = requested;
+    usage.accepted = accepted;
+    m_quota.refuse(ParticleCategory::Effect,
+                   requested - accepted,
+                   quota <= space ? EffectRefusalReason::EffectParticleQuotaExceeded
+                                  : EffectRefusalReason::FrameParticleCapExceeded);
+    m_effect_instances.clear();
+}
+
+void ParticlePass::report_new_refusals() {
+    for (std::size_t i = 0; i < m_refusal_reported.size(); ++i) {
+        const auto& usage = m_quota.usage[i];
+        if (usage.refused > 0u && !m_refusal_reported[i]) {
+            m_refusal_reported[i] = true;
+            LUMINUMBRA_CORE_WARN("ParticlePass: category {} refused {} of {} particles ({}).",
+                                 i,
+                                 usage.refused,
+                                 usage.requested,
+                                 effect_refusal_reason_name(usage.reason));
+        }
+    }
 }
 
 void ParticlePass::clear_waterfall_spray() {
@@ -362,9 +492,7 @@ void ParticlePass::clear_waterfall_spray() {
             continue;
         const auto replacement = remap[particle.emitter_index];
         if (replacement == kInvalidEmitter) {
-            particle.alive = false;
-            particle.has_prev_pos = false;
-            m_active_slots->erase(slot);
+            release_slot(slot);
         } else {
             particle.emitter_index = replacement;
             ++m_live_count;
@@ -414,8 +542,10 @@ void ParticlePass::update_ambient_motes(const std::filesystem::path& root_path,
                                         const glm::vec3& camera_position) {
     if (m_ambient_emitter_index == kMaxEmitters) {
         if (add_emitter(root_path / "data/common/particles/ambient_motes.json", camera_position) !=
-            kInvalidEmitter)
+            kInvalidEmitter) {
             m_ambient_emitter_index = m_active_emitters.size() - 1;
+            m_active_emitters.back().category = ParticleCategory::Ambient;
+        }
     } else {
         auto& emitter = m_active_emitters[m_ambient_emitter_index];
         emitter.world_origin = camera_position + emitter.data.origin;
@@ -436,6 +566,9 @@ void ParticlePass::set_precipitation(const std::filesystem::path& particle_data_
         if (intensity > 0.0f && !m_precip_load_attempted[i]) {
             m_precip_load_attempted[i] = true;
             m_precip_emitters[i] = add_emitter(particle_data_root / files[i], camera_position);
+            if (m_precip_emitters[i] != kInvalidEmitter) {
+                m_active_emitters.back().category = ParticleCategory::Weather;
+            }
         }
         if (m_precip_emitters[i] == kInvalidEmitter)
             continue;
@@ -489,9 +622,7 @@ void ParticlePass::retire_emitter_particles(uint32_t emitter_index) {
     for (std::size_t slot = 0; slot < m_particles.size(); ++slot) {
         auto& particle = m_particles[slot];
         if (particle.alive && particle.emitter_index == emitter_index) {
-            particle.alive = false;
-            particle.has_prev_pos = false;
-            m_active_slots->erase(slot);
+            release_slot(slot);
             --m_live_count;
         }
     }
@@ -531,6 +662,7 @@ uint32_t ParticlePass::add_waterfall_spray(const std::filesystem::path& json_pat
     }
     ActiveEmitter& spray = m_active_emitters.back();
     spray.waterfall_spray = true;
+    spray.category = ParticleCategory::Contact;
     spray.waterfall_site = sheet_site;
     spray.spawn_scale = sheet_site == kInvalidEmitter ? 1.0f : 0.0f;
     // Spawn box spans the channel width horizontally and a shallow band at the
@@ -585,9 +717,7 @@ void ParticlePass::bind_waterfall_frame(std::span<const Falls::Spray> selected) 
         for (std::size_t slot = 0; slot < m_particles.size(); ++slot) {
             auto& particle = m_particles[slot];
             if (particle.alive && retire[particle.emitter_index]) {
-                particle.alive = false;
-                particle.has_prev_pos = false;
-                m_active_slots->erase(slot);
+                release_slot(slot);
                 --m_live_count;
             }
         }
@@ -684,15 +814,13 @@ void ParticlePass::spawn_from_emitter(ActiveEmitter& emitter, float dt) {
     const uint32_t emitter_index = static_cast<uint32_t>(&emitter - m_active_emitters.data());
     auto origin = emitter.world_origin + emitter.spray_displacement;
     origin.y += emitter.landing_offset_y;
+    m_quota.of(emitter.category).requested += static_cast<uint32_t>(to_spawn);
     for (int i = 0; i < to_spawn; ++i) {
-        Particle& p = m_particles[m_ring_head];
-        if (!p.alive) {
-            ++m_live_count;
+        const auto slot = claim_slot(emitter.category, static_cast<uint32_t>(to_spawn - i));
+        if (slot == kMaxInstances) {
+            return;
         }
-        // else: oldest slot reused -> ring eviction (live count unchanged).
-        p.alive = true;
-        p.has_prev_pos = false;
-        m_active_slots->insert(m_ring_head);
+        Particle& p = m_particles[slot];
         p.age = 0.0f;
         p.lifetime = emitter.data.lifetime;
         p.emitter_index = emitter_index;
@@ -704,24 +832,23 @@ void ParticlePass::spawn_from_emitter(ActiveEmitter& emitter, float dt) {
                                                        rng_signed(emitter.rng_state),
                                                        rng_signed(emitter.rng_state)) *
                                                  emitter.data.velocity_jitter;
-        m_ring_head = (m_ring_head + 1) % kMaxInstances;
     }
 }
 
 void ParticlePass::spawn_splash_burst(const glm::vec3& world_pos,
                                       int count,
-                                      ActiveEmitter& splash_template) {
+                                      ActiveEmitter& splash_template,
+                                      ParticleCategory category) {
     // Render-only: emit `count` short-lived splash particles at the impact point.
     const uint32_t splash_index =
         static_cast<uint32_t>(&splash_template - m_active_emitters.data());
+    m_quota.of(category).requested += static_cast<uint32_t>(count);
     for (int i = 0; i < count; ++i) {
-        Particle& p = m_particles[m_ring_head];
-        if (!p.alive) {
-            ++m_live_count;
+        const auto slot = claim_slot(category, static_cast<uint32_t>(count - i));
+        if (slot == kMaxInstances) {
+            return;
         }
-        p.alive = true;
-        p.has_prev_pos = false;
-        m_active_slots->insert(m_ring_head);
+        Particle& p = m_particles[slot];
         p.age = 0.0f;
         p.lifetime = splash_template.data.lifetime;
         p.emitter_index = splash_index;
@@ -735,14 +862,15 @@ void ParticlePass::spawn_splash_burst(const glm::vec3& world_pos,
                                                            rng_unit(splash_template.rng_state),
                                                            rng_signed(splash_template.rng_state)) *
                                                      splash_template.data.velocity_jitter;
-        m_ring_head = (m_ring_head + 1) % kMaxInstances;
     }
 }
 
 void ParticlePass::update(float dt) {
     m_frame_instance_count = 0;
     m_update_slot_visits = 0;
-    if (m_active_emitters.empty() || m_particles.empty()) {
+    m_quota.begin_update();
+    m_quota.of(ParticleCategory::Effect).live = 0;
+    if (m_particles.empty() || (m_active_emitters.empty() && m_effect_instances.empty())) {
         m_live_count = 0;
         return;
     }
@@ -759,6 +887,7 @@ void ParticlePass::update(float dt) {
     InstanceRecord* dst = m_buffers.mapping(m_ring_cursor);
     HistoryRecord* history_dst = m_buffers.history_mapping(m_ring_cursor);
     if (dst == nullptr || history_dst == nullptr) {
+        m_effect_instances.clear();
         return;
     }
 
@@ -775,9 +904,7 @@ void ParticlePass::update(float dt) {
         auto& p = m_particles[slot];
         p.age += dt;
         if (p.age >= p.lifetime) {
-            p.alive = false;
-            p.has_prev_pos = false;
-            m_active_slots->erase(slot);
+            release_slot(slot);
             continue;
         }
 
@@ -803,10 +930,9 @@ void ParticlePass::update(float dt) {
         // G-buffer surface intersection visually; this is the spray response).
         if (emitter.data.impact_splash && advected_vel.y < 0.0f &&
             p.pos.y <= emitter.data.impact_plane_y && m_splash_emitter_index != kNoSplashEmitter) {
-            impacts.emplace_back(p.pos.x, emitter.data.impact_plane_y, p.pos.z);
-            p.alive = false;
-            p.has_prev_pos = false;
-            m_active_slots->erase(slot);
+            impacts.push_back(
+                {.pos = {p.pos.x, emitter.data.impact_plane_y, p.pos.z}, .source = p.category});
+            release_slot(slot);
             continue;
         }
         ++live;
@@ -908,11 +1034,18 @@ void ParticlePass::update(float dt) {
         // Sub-sample impacts so a dense storm does not flood the ring with splash
         // particles (every 4th impact yields a small crown).
         for (std::size_t i = 0; i < impacts.size(); i += 4) {
-            spawn_splash_burst(impacts[i], 3, splash);
+            spawn_splash_burst(impacts[i].pos,
+                               3,
+                               splash,
+                               impacts[i].source == ParticleCategory::Authored
+                                   ? ParticleCategory::Authored
+                                   : ParticleCategory::Contact);
         }
     }
 
     m_frame_instance_count = written;
+    append_effect_instances(dst, history_dst);
+    report_new_refusals();
 }
 
 ParticlePass::CallerState ParticlePass::CallerState::QueryExternal() {
@@ -942,7 +1075,7 @@ ParticlePass::execute(const RenderContext& ctx, const Camera& camera, const Call
         return 0;
     }
 
-    if (!ctx.lit_scene.id) {
+    if (!ctx.fullscreen.scene.target) {
         return 0;
     }
 
@@ -961,9 +1094,9 @@ ParticlePass::execute(const RenderContext& ctx, const Camera& camera, const Call
                                              "u_lightSpaceMatrices[1]",
                                              "u_lightSpaceMatrices[2]",
                                              "u_lightSpaceMatrices[3]"};
-    const bool dust_lighting = m_ambient_emitter_index != kMaxEmitters &&
-                               ctx.shadow_depth_array.id && ctx.gbuffer_normal.id &&
-                               ctx.gbuffer_albedo.id && ctx.light_space_matrices &&
+    const bool dust_lighting = m_ambient_emitter_index != kMaxEmitters && ctx.shadow_depth_array &&
+                               ctx.gbuffer_normal && ctx.gbuffer_albedo &&
+                               ctx.light_space_matrices &&
                                ctx.light_space_matrices->size() >= matrix_names.size();
     const bool motion_valid = static_cast<bool>(inputs.motion) && ctx.prev_view_proj_valid;
     const auto write = [&](Rhi::ProgramHandle program) {

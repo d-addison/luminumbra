@@ -621,7 +621,7 @@ class ContainmentLinkClosureTests(unittest.TestCase):
                 self.assertIn('MissingContent::Optional', (ROOT / source).read_text(encoding='utf-8'))
         native = (ROOT / 'test/rendering/render_configuration_test.cpp').read_text(encoding='utf-8')
         self.assertIn('optional_capture_inputs(content);', native)
-        for path in ('game-assets/tree-small-02/1.0.0/data/models/trees/staged.lmesh',
+        for path in ('game-assets/example/1.0.0/data/models/trees/staged.lmesh',
                      'data/models/creatures/grovestrider/grovestrider.lmesh',
                      'assets/audio/sfx/ui/button_click.mp3',
                      'worlds/saves/optional/missing.json'):
@@ -843,7 +843,11 @@ class ContainmentLinkClosureTests(unittest.TestCase):
         factory = source.index('scenario_runner_factory = GetScenarioRunnerFactory();')
         refusal = source.index('if (scenario_config.active() && !scenario_runner_factory)')
         exit_site = source.index('return kExitScenarioUnavailable;', refusal)
-        window = source.index('glfwInit()', exit_site)
+        window = source.index('window_host.initialize()')
+        host = (ROOT / 'src/luminumbra_client/rendering/rhi/gl/WindowHost.cpp').read_text(
+            encoding='utf-8')
+        self.assertNotIn('glfwInit()', source)
+        self.assertRegex(host, r'bool WindowHost::initialize\(\)\s*\{[^{}]*glfwInit\(\)')
         runner = source.index('scenario_runner_factory(scenario_frame_context)', window)
         self.assertLess(factory, refusal)
         self.assertLess(refusal, exit_site)

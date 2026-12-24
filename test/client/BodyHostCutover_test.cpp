@@ -58,6 +58,9 @@ protected:
         glfwSetWindowUserPointer(window, &bindings);
         RefreshInputOwnership(window);
         ASSERT_TRUE(host.GameplayAllowed());
+        // Noclip ships without a key, so give the host one to toggle with.
+        config.user().keybinds["ToggleNoclip"] = GLFW_KEY_V;
+        host.ApplyKeyBindings(config);
     }
 
     void TearDown() override {

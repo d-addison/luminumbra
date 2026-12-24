@@ -57,6 +57,55 @@ TEST(DistantPolicyTest, CanonicalRoundTripAndAtomicRosterLimits) {
     EXPECT_EQ(counts.species.size(), 2u);
 }
 
+TEST(DistantPolicyTest, FoundersAreOptionalBoundedAndPartOfPopulationIdentity) {
+    SpeciesIdentityFixture fixture;
+    fixture.Write("elk.json", R"({"id":"elk"})");
+    const auto preset = fixture.Resolve();
+    ASSERT_TRUE(preset.ok);
+    const auto& inventory = *preset.params.worldgen_dependencies;
+    DistantPolicy policy;
+    std::string error;
+    ASSERT_TRUE(DistantPolicy::Parse(document, inventory, policy, error)) << error;
+    EXPECT_FALSE(policy.Founders());
+    const auto legacy = policy.Identity();
+    auto input = Json::parse(document);
+    auto& founders = input["population"]["founders"];
+    founders = Json::array();
+    ASSERT_TRUE(DistantPolicy::Parse(input.dump(), inventory, policy, error)) << error;
+    ASSERT_TRUE(policy.Founders());
+    EXPECT_TRUE(policy.Founders()->empty());
+    EXPECT_NE(policy.Identity(), legacy);
+    const auto empty = policy.Identity();
+    founders.push_back("deer");
+    ASSERT_TRUE(DistantPolicy::Parse(input.dump(), inventory, policy, error)) << error;
+    ASSERT_TRUE(policy.Founders());
+    ASSERT_EQ(policy.Founders()->size(), 1u);
+    EXPECT_EQ(policy.Founders()->front(), CreatureSpeciesId16("deer"));
+    const auto identity = policy.Identity();
+    EXPECT_EQ(identity.substr(0, 32), legacy.substr(0, 32));
+    EXPECT_NE(identity, empty);
+    ASSERT_TRUE(DistantPolicy::Parse(policy.CanonicalBytes(), inventory, policy, error)) << error;
+    EXPECT_EQ(policy.Identity(), identity);
+    for (const auto& invalid : Json::array({nullptr,
+                                            "deer",
+                                            Json::array({123}),
+                                            Json::array({"elk"}),
+                                            Json::array({"missing"}),
+                                            Json::array({"deer", "deer"})})) {
+        founders = invalid;
+        EXPECT_FALSE(DistantPolicy::Parse(input.dump(), inventory, policy, error));
+        EXPECT_EQ(policy.Identity(), identity);
+    }
+    input["population"]["max_creatures"] = 32;
+    input["population"]["max_per_region"] = 32;
+    input["population"]["max_per_species"] = 32;
+    founders = Json::array();
+    for (unsigned i = 0; i <= DistantPolicy::kMaxFounders; ++i)
+        founders.push_back("deer");
+    EXPECT_FALSE(DistantPolicy::Parse(input.dump(), inventory, policy, error));
+    EXPECT_EQ(policy.Identity(), identity);
+}
+
 TEST(DistantPolicyTest, PlantOverridesAreBoundedAndPartOfPolicyIdentity) {
     SpeciesIdentityFixture fixture;
     const auto preset = fixture.Resolve();

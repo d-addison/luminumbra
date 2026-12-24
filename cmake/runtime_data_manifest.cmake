@@ -60,6 +60,7 @@ set(LUMINUMBRA_RUNTIME_DATA_MANIFEST
     "locales/en-US.json"
     "models/creatures/grovestrider/grovestrider.gltf"
     "models/creatures/grovestrider/grovestrider.idle.lanim"
+    "models/creatures/grovestrider/grovestrider.lmesh"
     "models/creatures/grovestrider/grovestrider.walk.lanim"
     "models/props/glow_bloom/glow_bloom.gltf"
     "models/trees/tree_textures.json"

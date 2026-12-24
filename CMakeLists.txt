@@ -49,13 +49,20 @@ if(ENABLE_BINARY_RELEASES)
     math(EXPR _binary_asset_last_pack "${_binary_asset_pack_count} - 1")
     foreach(_binary_asset_index RANGE ${_binary_asset_last_pack})
       string(JSON _binary_asset_pack MEMBER "${_binary_asset_manifest}" packs ${_binary_asset_index})
-      if(NOT _binary_asset_pack MATCHES "-runtime$")
+      # Every pin states whether the game needs it, so a pack cannot be left out by its name.
+      string(JSON _binary_asset_required_type ERROR_VARIABLE _binary_asset_error
+        TYPE "${_binary_asset_manifest}" packs "${_binary_asset_pack}" required)
+      if(NOT _binary_asset_required_type STREQUAL "BOOLEAN")
+        message(FATAL_ERROR "Asset pack ${_binary_asset_pack} must set required to true or false in config/game-asset-packs.json")
+      endif()
+      string(JSON _binary_asset_required GET "${_binary_asset_manifest}" packs "${_binary_asset_pack}" required)
+      if(NOT _binary_asset_required)
         continue()
       endif()
       string(JSON _binary_asset_dir GET "${_binary_asset_manifest}" packs "${_binary_asset_pack}" install_dir)
       string(JSON _binary_asset_file_count LENGTH "${_binary_asset_manifest}" packs "${_binary_asset_pack}" files)
       if(_binary_asset_file_count EQUAL 0)
-        message(FATAL_ERROR "Empty runtime pack; run python3 tools/assets/acquire.py --repair")
+        message(FATAL_ERROR "Empty required pack ${_binary_asset_pack}; run python3 tools/assets/acquire.py --repair")
       endif()
       math(EXPR _binary_asset_last_file "${_binary_asset_file_count} - 1")
       foreach(_binary_asset_file_index RANGE ${_binary_asset_last_file})
@@ -94,7 +101,7 @@ if(ENABLE_BINARY_RELEASES)
     endforeach()
   endif()
   if(NOT _binary_asset_files)
-    message(FATAL_ERROR "No runtime asset packs; run python3 tools/assets/acquire.py --repair")
+    message(FATAL_ERROR "No required asset packs; run python3 tools/assets/acquire.py --repair")
   endif()
 endif()
 
@@ -269,6 +276,7 @@ include(cmake/diligent.cmake)
 # INTERFACE target (empty + no fetch when LUMINUMBRA_ENABLE_TRACY=OFF, the default),
 # so gate/release builds are byte-identical. Must precede the target subdirectories.
 include(cmake/tracy.cmake)
+include(cmake/pix.cmake)
 
 # 1. Add the tools subdirectory so the asset_processor target is created.
 add_subdirectory(tools)
@@ -481,9 +489,10 @@ include(cmake/first_party_exceptions.cmake)
 if(ENABLE_BINARY_RELEASES)
   target_compile_definitions(luminumbra_client_main PRIVATE LUMINUMBRA_PACKAGED_RUNTIME)
   target_compile_definitions(luminumbra_server_app PRIVATE LUMINUMBRA_PACKAGED_RUNTIME)
-  install(TARGETS luminumbra_client_app luminumbra_server_app
+  install(TARGETS luminumbra_client_app luminumbra_server_app luminumbra_directory
           RUNTIME DESTINATION bin)
   install(FILES config/game-asset-packs.json DESTINATION config)
+  install(FILES config/luminumbra-directory.service DESTINATION config)
   install(FILES tools/assets/acquire.py DESTINATION tools/assets)
   # Install only manifest-listed files, with no OPTIONAL rules for partial packs.
   foreach(_binary_asset_file IN LISTS _binary_asset_files)

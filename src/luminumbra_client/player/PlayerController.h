@@ -67,6 +67,8 @@ public:
     PlayerReplaySnapshot CaptureReplaySnapshot() const;
     void ResetReplayFrameCounter(std::uint64_t frame = 0);
     void ProcessKeyInput(int key, int action);
+    // Developer console only; no keyboard key or pad button toggles noclip by default.
+    void ToggleNoclip();
     // Applies one polled gamepad frame (already gated by input ownership): newly pressed
     // actions take the same handlers as key presses, held actions and the left stick feed
     // the next Update, and the right stick turns the camera. Call once per frame, before Update.

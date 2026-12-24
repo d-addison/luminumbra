@@ -48,7 +48,10 @@
 #include "passes/ChunkGeometryPool.h"
 #include "passes/SsaoData.h" // SSAOData (extracted; still read here for stats)
 #include "passes/WaterfallPass.h"
+#include "rhi/FrameStages.h"
 #include "rhi/ReadPixels.h"
+#include "rhi/SceneStorage.h"
+#include "rhi/SceneTextures.h"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -130,87 +133,6 @@ namespace Luminumbra::Rendering {
 // GBuffer + ShadowMap moved to GBuffer.h / ShadowMap.h
 // (included above) so passes + PassGlHelpers reference them without this
 // god-object. Definitions unchanged.
-
-// a live chunk's terrain geometry now lives inside the shared
-// bucketed persistent-mapped geometry pool (ChunkGeometryPool) instead of a
-// dedicated VAO/VBO/EBO per chunk. ChunkRenderData keeps the per-chunk
-// LIFECYCLE bookkeeping (mark-and-sweep TTL, mesh_version, capacity for the
-// distance-budgeted upload selection in manage_chunk_gpu_resources) and now
-// records the pool slice the chunk occupies. The legacy vao/vbo/ebo fields are
-// retained ONLY for the still-per-chunk water path (WaterRenderData mirrors
-// this layout); terrain leaves them 0 and the resource-registry stats count
-// pool blocks instead (see get_resource_registry_stats). pool_handle == kInvalid
-// means "not pool-resident".
-struct ChunkRenderData {
-    NearTerrainUploadState refinement;
-    u32 vao_id = 0;
-    u32 vbo_id = 0;
-    u32 ebo_id = 0;
-    u32 element_count = 0;
-    u32 mesh_version = 0;
-    u32 vertex_capacity = 0;
-    u32 index_capacity = 0;
-    u32 frames_since_inactive = 0;
-    u64 last_seen_frame = 0;
-    //  pool slice. Packs {block_index, vertex/index slot offsets}.
-    static constexpr u32 kInvalidPoolHandle = 0xFFFFFFFFu;
-    u32 pool_handle = kInvalidPoolHandle;
-    int diagnostic_lod = -1; // LOD of the resident upload, including retained stale geometry.
-
-    void SetPresentedTerrainUpload(FarWorldLiveUpload& upload,
-                                   const ChunkGeometryPool& pool) const noexcept {
-        upload.snapshot_version = mesh_version;
-        upload.uploaded_version = mesh_version;
-        upload.uploaded_indices = element_count;
-        upload.valid_allocation = pool.valid_allocation(pool_handle, element_count);
-    }
-};
-
-struct WaterRenderData {
-    u32 vao_id = 0;
-    u32 vbo_id = 0;
-    u32 ebo_id = 0;
-    u32 element_count = 0;
-    u32 mesh_version = 0;
-    u32 vertex_capacity = 0;
-    u32 index_capacity = 0;
-    u32 frames_since_inactive = 0;
-    u64 last_seen_frame = 0;
-    // Only a validated Ladder upload certifies this exact mesh version.
-    std::optional<u32> ladder_upload_version;
-    // Sorted world Y cells of that upload, bounded by kFarWorldLiveCellLimit.
-    std::vector<std::int32_t> water_surface_cells;
-    std::optional<WaterMeshSummary> water_mesh_summary;
-
-    bool LadderUploadValid() const noexcept {
-        return vao_id != 0 && vbo_id != 0 && ebo_id != 0 && ladder_upload_version == mesh_version;
-    }
-
-    // Retained water is the presented version until replacement adoption. Both
-    // the draw list and far-water mask must consume this same certificate.
-    bool PresentedLadderWaterEligible(bool enabled) const noexcept {
-        return LadderWaterPassEligible(
-            mesh_version, mesh_version, element_count, LadderUploadValid(), enabled);
-    }
-    void SetPresentedLadderWaterUpload(FarWorldLiveUpload& upload, bool enabled) const noexcept {
-        SetLadderWaterUpload(upload, mesh_version, enabled);
-    }
-
-    void SetLadderWaterUpload(FarWorldLiveUpload& upload,
-                              u32 snapshot_version,
-                              bool pass_enabled) const noexcept {
-        upload.water_snapshot_version = snapshot_version;
-        upload.water_uploaded_version = mesh_version;
-        upload.water_uploaded_indices = element_count;
-        upload.water_surface_cells = water_surface_cells;
-        upload.water_valid_allocation = LadderUploadValid();
-        upload.water_pass_eligible = LadderWaterPassEligible(snapshot_version,
-                                                             mesh_version,
-                                                             element_count,
-                                                             upload.water_valid_allocation,
-                                                             pass_enabled);
-    }
-};
 
 // FrameBufferObject moved to FrameBufferObject.h (included above). Definition unchanged.
 
@@ -331,7 +253,7 @@ public:
         bool foliage_instance_count_known = true;
         size_t final_blits = 0;
         // Per-pass GPU timings sampled from a GL_TIMESTAMP query ring
-        // (frame N publishes the timings recorded at frame ). Values stay
+        // (frame N polls timestamps from frame N-2). Legacy values stay
         // 0.0 when timers are unsupported or no sample has resolved yet.
         bool gpu_timers_supported = false;
         double shadow_gpu_ms = 0.0;
@@ -395,6 +317,8 @@ public:
         InstanceSubmissionStats instances{};
         double cpu_static_prop_ms = 0.0; // static-mesh submit within the g-buffer pass
         double cpu_post_ms = 0.0;        // ssao + lighting + skybox + water + particles + final
+        // Inspection uses only observations resolved by this frame's poll.
+        Client::Measurement::GpuTimingFrame gpu_timing{};
     };
 
     using RenderPassMetadata = Rendering::RenderPassMetadata;
@@ -561,6 +485,7 @@ public:
     // FBO. clear_offscreen_target restores the default-0 path (byte-identical
     // to the legacy behaviour). Render-only; nothing is hashed.
     void set_offscreen_target(u32 fbo, u32 fbo_w, u32 fbo_h);
+    void set_offscreen_target(Rhi::FrameStages::OffscreenTarget target);
     void clear_offscreen_target();
     // Render-only opt-in; every preset retains the original filtered blit by default.
     void set_post_lut_enabled(bool enabled) {
@@ -612,6 +537,10 @@ public:
     } //  TAAU: prev-frame wind wall-clock
     void set_authored_static_draws(std::shared_ptr<const StaticDrawSnapshot> draws) {
         m_authored_draws = std::move(draws);
+    }
+    // Set before startup when the world places kits, so the authored program is prewarmed.
+    void set_world_static_draws(bool enabled) {
+        m_world_static_draws = enabled;
     }
     // Const diagnostic of the camera that produced the prepared frame. The live
     // camera may already have moved when CLI capture runs after rendering.
@@ -1265,6 +1194,11 @@ public:
     const PlantProcgenPass* plant_procgen() const {
         return m_plant_procgen_pass.get();
     }
+    // Animals too small to be entities with a mesh, such as ants. A second instance
+    // of the plant pass, because the plant bake owns the first one's buffers.
+    PlantProcgenPass* small_fauna() {
+        return m_small_fauna_pass.get();
+    }
     // push the one-way scent snapshot for the pheromone ground decal.
     // Defined in the.cpp (GroundDecalPass is forward-declared here). Render-only.
     void UpdateScentDecals(const ScentFieldRenderMirror& mirror);
@@ -1387,18 +1321,7 @@ private:
         }
     };
 
-    struct ChunkMeshPayload {
-        NearTerrainUploadState refinement;
-        u32 mesh_version = 0;
-        int diagnostic_lod = -1;
-        std::vector<VoxelVertex> vertices;
-        std::vector<u32> indices;
-        std::shared_ptr<const World::NearTerrainMeshSnapshot> near_terrain_snapshot;
-
-        bool has_mesh() const {
-            return !vertices.empty() && !indices.empty();
-        }
-    };
+    using ChunkMeshPayload = Rhi::ChunkMeshPayload;
 
     struct MeshUploadCandidate {
         ChunkMeshSnapshot chunk{};
@@ -1562,7 +1485,6 @@ private:
     void unload_water_resources(ChunkID chunk_id);
 
     void init_shaders();
-    void init_screen_quad();
     void cleanup_gpu_resources();
 
     // --- Per-pass GPU timers (GL_TIMESTAMP query pairs) ---
@@ -1699,15 +1621,10 @@ private:
     Rendering::TransientPoolTracker m_transient_pool;
     bool m_transient_plan_valid = false;
     u64 m_transient_plan_generation = 0;
-    //  offscreen render-target redirect for the live preview.
-    // When active, render_frame's final blit targets m_offscreen_target_fbo at
-    // m_offscreen_target_w/h instead of framebuffer 0. Default inactive == the
-    // legacy default-0 blit (byte-identical).
+    // Keep the redirect active on retirement until the host explicitly clears it.
     bool m_offscreen_target_active = false;
     bool m_legacy_far_enabled = true; // retained preview scheduling/submission hook
-    u32 m_offscreen_target_fbo = 0;
-    u32 m_offscreen_target_w = 0;
-    u32 m_offscreen_target_h = 0;
+    Rhi::FrameStages::OffscreenTarget m_offscreen_target;
     std::filesystem::path m_root_path;
 
     DirectionalLight m_sun;
@@ -1790,14 +1707,7 @@ private:
     // it into the lighting FBO. Render-only; never hashed.
     int m_cloud_quality = 0;
     int m_ssao_quality = 0; // render-optimization (ssao-gtao): 0 legacy SSAO, 1 GTAO High
-    struct HalfResCloudTarget {
-        u32 fbo = 0;
-        u32 color_texture = 0; // RGBA16F reduced-res sky dome
-        u32 width = 0;
-        u32 height = 0;
-        int scale = 0; // axis divisor the buffer is sized for (1=>off, 2, 4)
-    };
-    HalfResCloudTarget m_halfres_cloud;
+    Rhi::FrameStages::CloudTarget m_halfres_cloud;
     std::unique_ptr<Shader> m_cloud_composite_shader;
     // (Re)allocate m_halfres_cloud for the current screen size + m_cloud_quality.
     // No-op when quality 0 (releases any existing target). Idempotent if already
@@ -1838,6 +1748,7 @@ private:
     std::unique_ptr<ParticlePass> m_particle_pass;          //
     std::unique_ptr<FoliagePass> m_foliage_pass;            //
     std::unique_ptr<PlantProcgenPass> m_plant_procgen_pass; //  (flag-gated)
+    std::unique_ptr<PlantProcgenPass> m_small_fauna_pass;
     std::unique_ptr<GroundDecalPass> m_ground_decal_pass; //   pheromone trail (enabled by default)
     std::unique_ptr<DecalBoxPass> m_decal_box_pass;       // instanced box decals (docs/decals.md)
     std::unique_ptr<Materials::DecalManifest>
@@ -1874,6 +1785,7 @@ private:
     // runs and the lighting color blits through unchanged (byte-identical default render).
     bool m_taau_enabled = true;
     std::shared_ptr<const StaticDrawSnapshot> m_authored_draws;
+    bool m_world_static_draws = false;
     std::unique_ptr<RenderView> m_authored_view;
     glm::vec2 m_taau_jitter_ndc =
         glm::vec2(0.0f); // current-frame sub-pixel projection jitter (NDC); (0,0) when OFF
@@ -1904,17 +1816,8 @@ public:
     }
 
 private:
-    std::unordered_map<ChunkID, ChunkRenderData> m_chunk_render_data;
     bool m_water_mesh_audit = false;
-    std::unordered_map<ChunkID, WaterRenderData> m_water_render_data;
-    std::vector<ChunkRenderData> m_free_chunk_render_slots;
-    std::vector<WaterRenderData> m_free_water_render_slots;
-
-    // shared bucketed persistent-mapped pool backing all live terrain
-    // chunk geometry, plus fence-protected terrain command/origin buffer pairs.
-    // The G-buffer and shadow passes both submit live terrain through draw_chunks_mdi.
-    ChunkGeometryPool m_chunk_geometry_pool;
-
+    Rhi::SceneStorage m_scene{m_render_registry};
     Rhi::TerrainStream m_mdi_stream;
     using DrawElementsIndirectCommand = Rhi::TerrainStream::Command;
     using TerrainResident = ChunkGeometryPool::AllocationHandle;
@@ -1954,14 +1857,8 @@ private:
     // records (the ring slot records once per frame; timers are observability only).
     bool m_gpu_timers_suppressed = false;
 
-    u32 m_screen_quad_vao = 0;
-    u32 m_screen_quad_vbo = 0;
-
-    // the glass-pane draw list (shadow tint occluders;
-    // 's OIT glass reuses the same items) + the shared unit-quad VAO.
+    // The shadow tint and OIT passes share the same pane list and geometry.
     std::vector<GlassPaneItem> m_glass_pane_items;
-    u32 m_glass_quad_vao = 0;
-    u32 m_glass_quad_vbo = 0;
 
     // The GPU auto-exposure meter pass owns its 1-workgroup compute reduction,
     // 1-float SSBO, and readback ring. Pipeline state retains only the enable
@@ -1978,69 +1875,23 @@ private:
     int m_texture_pool_mib = 0;
     TexturePoolConfig m_texture_pool;
     unsigned m_terrain_first_mip = 0;
-    u32 m_terrainTextureArray = 0;
-    // Per-material triplanar normal-map array. Same layer order as the
-    // albedo array; layer indices come from the material LUT normal_layer
-    // column. RGBA8 tangent-space (OpenGL convention) normal maps.
-    u32 m_terrainNormalArray = 0;
-    // terrain PBR (roughness-map): per-material triplanar ROUGHNESS-map array. Same layer
-    // order as albedo/normal; linear RGBA8 (roughness in.r). Sampled in
-    // g_buffer.frag to drive per-texel roughness (was a flat per-material scalar
-    // from materials.json). m_terrainRoughnessValid is 0 when any layer fell back
-    // (then the shader keeps the scalar). Render-only — no world_hash impact.
-    u32 m_terrainRoughnessArray = 0;
-    int m_terrainRoughnessValid = 0;
-    u32 m_materialLUT = 0;
-    // Aether scalar field as an R32F texture for the lighting-pass
-    // emissive tap. Updated per frame from the sim field (one-way bridge).
-    // m_aetherFieldActive gates the glow so a no-aether world stays pixel-identical
-    // (RenderHealth-neutral until a world enables the field).
-    u32 m_aetherFieldTexture = 0;
-    glm::vec2 m_aetherFieldWorldOrigin{0.0f};
-    float m_aetherFieldCellSize = 24.0f;
-    int m_aetherFieldExtent = 0;
-    bool m_aetherFieldActive = false;
+    Rhi::SceneTextures m_scene_textures{m_render_registry};
     // the glow grade (defaults == the lighting_pass.frag initializers).
     glm::vec3 m_aetherGlowColor{0.30f, 0.55f, 0.95f};
     float m_aetherGlowIntensity = 2.0f;
     float m_aetherMaterialModulation = kDefaultAetherMaterialModulation; // 0 = pixel-identical
-    bool m_aetherPolarityActive = false;                                 // dual-tap live?
-    bool m_aetherFieldTextureIsDual = false;                             // current alloc format
     // render-only snow ground cover (0 = byte-identical default).
     float m_snowCover = 0.0f;
-    size_t m_terrain_texture_fallback_layers = 0;
 
-    // Emissive intensity LUT scale. The RGBA8 material LUT stores
-    // emissive_intensity normalized by this ceiling; the lighting pass rescales.
-    // Authored intensities run 0..~4 this iteration; 8 leaves headroom.
-    static constexpr float kEmissiveLutScale = 8.0f;
-
-    // --- Skinned/creature UV-mapped textures ---
-    // GL_TEXTURE_2D_ARRAY of UV-sampled creature textures; layer 0 = albedo,
-    // layer 1 = tangent-space normal. Sampled by the skinned-mesh G-buffer path
-    // (skinned_mesh.vert + g_buffer.frag u_skinnedTextures). Separate from the
-    // terrain triplanar arrays (different sampling model). The engine names no
-    // creature here: the texture *set* is supplied by the caller (the scenario
-    // harness reads paths from the game archetype JSON — ).
-    u32 m_skinnedTextureArray = 0;
-    static constexpr int kSkinnedTextureResolution = 256;
-    // Layer indices within m_skinnedTextureArray (-1 = absent).
-    int m_skinnedAlbedoLayer = -1;
-    int m_skinnedNormalLayer = -1;
-    // Allocates the skinned texture array with flat fallback layers (mid-grey
-    // albedo / up-normal) so the skinned mesh is always drawable even before a
-    // texture set is loaded.
-    void init_skinned_texture_array();
-    // Accessor for GBufferPass (friend) skinned-pass binding.
 public:
     u32 skinned_texture_array() const {
-        return m_skinnedTextureArray;
+        return m_scene_textures.skinned_texture_array();
     }
     int skinned_albedo_layer() const {
-        return m_skinnedAlbedoLayer;
+        return m_scene_textures.skinned_albedo_layer();
     }
     int skinned_normal_layer() const {
-        return m_skinnedNormalLayer;
+        return m_scene_textures.skinned_normal_layer();
     }
     // Generic, data-driven texture-set loader. Uploads the albedo (.ltex) into
     // layer 0 and the tangent-space normal (.ltex) into layer 1 of the skinned
@@ -2053,26 +1904,12 @@ public:
                                   int& albedo_layer_out,
                                   int& normal_layer_out);
 
-    // ---  static-model UV texture lane ---
-    // A dedicated GL_TEXTURE_2D_ARRAY (separate from the 256x256 skinned/creature
-    // array) holding per-static-model albedo+normal layers sampled by the mesh's
-    // own UVs. Used to give the tree parts (trunk/branch/leaves) real bark/leaf
-    // textures instead of the world-projected terrain triplanar. Per-meshPath
-    // layer + alpha-test lookup is consumed by GBufferPass::geometry_pass_static_meshes.
-    // StaticModelTex hoisted to namespace scope (StaticModelTex.h);
-    // alias keeps RenderPipeline::StaticModelTex (ImpostorBake.cpp:100) compatible.
+    // Keep the qualified name used by the mesh and impostor hosts.
     using StaticModelTex = Luminumbra::Rendering::StaticModelTex;
 
 private:
     bool m_staticModelContentEnabled = true;
-    u32 m_staticModelTextureArray = 0;
-    u32 m_staticModelNormalArray = 0;
-    u32 m_staticModelSurfaceArray = 0;
-    static constexpr int kStaticModelTextureResolution = 512;
-    static constexpr int kStaticModelTextureLayers = 4;
-    int m_staticModelNextLayer = 0; // next free layer in each array
     std::unordered_map<std::string, StaticModelTex> m_staticModelTextures; // meshPath -> layers
-    void init_static_model_texture_array();
 
 public:
     // Far-field tree impostors (default ON, LUMIN_TREE_IMPOSTORS=0 disables).
@@ -2082,6 +1919,14 @@ public:
     void set_canopy_variants(const Client::App::WorldContentKit& kit,
                              const std::string& anchor,
                              std::vector<Canopy> trees);
+    // The same replacement for trees that no kit describes, such as GenerateTrees().
+    void set_canopy_variants(std::vector<Canopy> trees);
+    // The tree that a single-atlas diagnostic shows; null before any tree is set.
+    const Canopy* canopy() const {
+        return m_canopies.empty() ? nullptr : m_canopies.front().get();
+    }
+    // The part name of every bound canopy, in variant order.
+    std::vector<std::string> canopy_parts() const;
     float tree_height_bound() const;
     CanopySource canopy_source(const glm::vec3& camera) const;
     bool tree_impostor_enabled() const {
@@ -2104,8 +1949,16 @@ public:
         return m_treeImpostorCenter;
     }
 
+    // Why startup kept the engine's trees instead of a kit's. Empty when it did not.
+    const std::string& canopy_refusal() const {
+        return m_canopyRefusal;
+    }
+
 private:
     std::vector<std::shared_ptr<const Canopy>> m_canopies;
+    std::vector<std::shared_ptr<const Canopy>> m_replacedCanopies;
+    bool m_canopiesFromKit = false;
+    std::string m_canopyRefusal;
     void refresh_tree_atlases(TexturePoolConfig pool, bool shared);
     std::vector<std::shared_ptr<const TreeAtlasBake>> m_treeBakes;
     TreeAtlasPlan m_treeAtlasPlan;
@@ -2119,20 +1972,13 @@ private:
     int m_treeImpostorGrid = 0;
     float m_treeImpostorRadius = 0.0f;
     glm::vec3 m_treeImpostorCenter{0.0f};
-    // Loads albedo+normal.ltex into the next free layer pair; returns false +
-    // keeps the flat fallback on failure. Layer indices come back via the outs.
-    bool load_static_model_texture_set(const std::filesystem::path& albedo_path,
-                                       const std::filesystem::path& normal_path,
-                                       const std::filesystem::path& surface_path,
-                                       int& albedo_layer_out,
-                                       int& normal_layer_out);
-    // Loads the tree-part textures and populates m_staticModelTextures (data-driven
+    // Loads or generates the tree-part textures and populates m_staticModelTextures (data-driven
     // from data/models/trees/tree_textures.json; silently no-ops if absent).
     void register_static_model_textures();
 
 public:
     u32 static_model_texture_array() const {
-        return m_staticModelTextureArray;
+        return m_scene_textures.static_model_texture_array();
     }
     // Set before startup when an application refuses its content pack. Generic
     // rendering and the main menu remain available without loading corrupt files.
@@ -2140,101 +1986,22 @@ public:
         m_staticModelContentEnabled = enabled;
     }
     u32 static_model_normal_array() const {
-        return m_staticModelNormalArray;
+        return m_scene_textures.static_model_normal_array();
     }
     u32 static_model_surface_array() const {
-        return m_staticModelSurfaceArray;
+        return m_scene_textures.static_model_surface_array();
     }
     const StaticModelTex* static_model_tex(const std::string& mesh_path) const {
-        auto it = m_staticModelTextures.find(mesh_path);
-        if (it != m_staticModelTextures.end())
-            return &it->second;
-        // VAST-FOREST: the procedural tree palette (procgen://tree_N_{leaf,bark}[.lodN])
-        // has no JSON entry, so its leaf/bark submeshes fell through to the world
-        // triplanar GRASS texture with NO alpha cutout -> flat green solid blobs.
-        // Reuse the baked tree-part textures by part suffix: leaves -> the alpha-tested
-        // leaf plate (cutout foliage cards), bark -> the branch plate. Render-only.
-        if (mesh_path.rfind("procgen://tree", 0) == 0) {
-            const char* baked = nullptr;
-            if (mesh_path.find("_leaf") != std::string::npos)
-                baked = "data/models/trees/tree_small_02_leaves.lmesh";
-            else if (mesh_path.find("_bark") != std::string::npos)
-                baked = "data/models/trees/tree_small_02_branches.lmesh";
-            if (baked) {
-                auto b = m_staticModelTextures.find(baked);
-                if (b != m_staticModelTextures.end())
-                    return &b->second;
-            }
-        }
-        return nullptr;
+        const auto it = m_staticModelTextures.find(mesh_path);
+        return it == m_staticModelTextures.end() ? nullptr : &it->second;
     }
 
 private:
-private:
-    // Per-material LUT columns parsed from data/common/materials.json
-    // (texture_layer / normal_layer / tiling — documented design, owned by ).
-    // Indexed by material id; defaults mean "untextured / flat" so unknown ids
-    // and the crystal/water render kinds keep the G-buffer base color.
-    struct MaterialTextureLut {
-        std::array<int, 256> texture_layer;        // -1 = untextured
-        std::array<int, 256> normal_layer;         // -1 = flat
-        std::array<float, 256> tiling;             // world-units per repeat (>0)
-        std::array<float, 256> emissive_intensity; // 0 = non-emissive ()
-        std::array<float, 256> roughness;          // 0..1, default 0.85 ()
-        std::array<bool, 256> roughness_set;       // material declared roughness
-        // terrain PBR: per-material metallic, data-driven from materials.json (was
-        // hardcoded per-id in init_material_lut, leaving the JSON `metallic`
-        // column dead). 0..1; absent -> the authored row0.r fallback is kept.
-        std::array<float, 256> metallic;    // 0..1, default 0.0
-        std::array<bool, 256> metallic_set; // material declared metallic
-        //  per-material albedo multiplier applied to the
-        // baked (textured) G-buffer albedo. Default 1.0 (unscaled). Calibrates a
-        // physically-bright photographic texture down to a natural lit tone when
-        // the irradiance chain would otherwise clip it past the ACES knee (the
-        // sun-bright near-sea-level sand-flat). Render-only.
-        std::array<float, 256> albedo_scale; // >0, default 1.0
-        //  dusty- palette: per-material warm albedo TINT (render-only
-        // content). Multiplied onto the baked textured albedo alongside
-        // albedo_scale in the g_buffer triplanar branch. Default [1,1,1] is a
-        // byte-identical no-op. Distinct from the post-process LUMIN_GRADE /
-        // LUMIN_ATMOS stages: this nudges the base surface color (khaki/ochre)
-        // so the warmth survives relighting. Keep small + luminance-preserving.
-        std::array<glm::vec3, 256> albedo_tint; // default [1,1,1] (no-op)
-        int terrain_layer_count = 0;            // distinct albedo layers loaded
-        MaterialTextureLut() {
-            texture_layer.fill(-1);
-            normal_layer.fill(-1);
-            tiling.fill(4.0f);
-            emissive_intensity.fill(0.0f);
-            roughness.fill(0.85f);
-            roughness_set.fill(false);
-            metallic.fill(0.0f);
-            metallic_set.fill(false);
-            albedo_scale.fill(1.0f);
-            albedo_tint.fill(glm::vec3(1.0f));
-        }
-    };
+    using MaterialTextureLut = Rhi::SceneTextures::MaterialTextureLut;
     MaterialTextureLut m_material_texture_lut;
     // Parses materials.json texture_layer/normal_layer/tiling columns into
     // m_material_texture_lut. Missing file/columns leave defaults (untextured).
     void load_material_texture_lut();
-
-    void init_terrain_textures();
-    void init_material_lut();
-
-    // --- Texture-array residency manager ---
-    // Imports.ltex assets into GL_TEXTURE_2D_ARRAY objects bucketed by size
-    struct LtexCpuImage {
-        uint32_t width = 0;
-        uint32_t height = 0;
-        uint32_t channels = 0;
-        uint16_t mip_count = 0;
-        std::vector<unsigned char> bytes; // full mip chain, level 0 first
-    };
-
-    // Loads a.ltex file from disk into a CPU image (full mip chain). Returns
-    // false on any header/size error.
-    static bool load_ltex_cpu_image(const std::filesystem::path& path, LtexCpuImage& out);
 
     ScratchVector<PointLightCandidate> m_light_candidate_scratch{
         RenderScratchAllocator<PointLightCandidate>(m_preparation_scratch_allocations)};

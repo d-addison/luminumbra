@@ -359,6 +359,11 @@
     [
       "luminumbra_client_main",
       "src/luminumbra_client/main_client.cpp",
+      "src/luminumbra_client/game/WildlifePresentation.h"
+    ],
+    [
+      "luminumbra_client_main",
+      "src/luminumbra_client/main_client.cpp",
       "src/luminumbra_client/player/PlayerController.h"
     ],
     [

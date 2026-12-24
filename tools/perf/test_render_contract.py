@@ -1426,7 +1426,7 @@ def workload_artifact(kind, script):
             'data/common/creatures/species/example.json', 'data/common/materials.json',
             'data/ui/main_menu.rml', 'res/shaders/water.frag', 'config/game-asset-packs.json',
             'assets/audio/music/themes/main_menu_theme.mp3',
-            'game-assets/tree-small-02/1.0.0/data/models/trees/tree.lmesh',
+            'game-assets/foliage/1.0.0/data/common/foliage/scatter_set.json',
             'inputs/systems_config.json', 'inputs/preset.json', 'inputs/user_settings.json')}
     content = data['settings']['content_files']
     # Match the native recursive inventories; their scan roots are not entries.
@@ -1626,7 +1626,11 @@ class ScriptedWorkloadTests(unittest.TestCase):
         for condition in ('runtime_boot_recorder.enabled()', 'scenario_config.hidden_window',
                           'scenario_config.window_mode == WindowMode::Headless'):
             self.assertIn(condition, predicate)
-        self.assertIn('if (hidden_window) {\n        glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);', source)
+        self.assertIn('.hidden = hidden_window', source)
+        host = (Path(__file__).resolve().parents[2] /
+                'src/luminumbra_client/rendering/rhi/gl/WindowHost.cpp').read_text(encoding='utf-8')
+        self.assertRegex(host, r'if \(options.hidden \|\| options.preview\)\s+'
+                               r'glfwWindowHint\(GLFW_VISIBLE, GLFW_FALSE\);')
         capture_source = source.split('j["schema"] = "luminumbra.render_benchmark.v3";', 1)[1]
         visibility, remainder = capture_source.split('{"window_visible",', 1)
         self.assertIn('j["settings"]["effective_render"] =', visibility)
@@ -1947,7 +1951,7 @@ class ScriptedWorkloadTests(unittest.TestCase):
                      lambda s: s['content_files'].pop('data/common/foliage/scatter_set.json'),
                      lambda s: s['content_files'].pop('res/shaders/water.frag'),
                      lambda s: s['content_files'].pop('config/game-asset-packs.json'),
-                     lambda s: s['content_files'].pop('game-assets/tree-small-02/1.0.0/data/models/trees/tree.lmesh'),
+                     lambda s: s['content_files'].pop('game-assets/foliage/1.0.0/data/common/foliage/scatter_set.json'),
                      lambda s: s['content_files'].update({'data/../outside': 'fnv1a64:0000000000000000'}),
                      lambda s: s['content_files'].update({'assets/private.mp3': 'fnv1a64:0000000000000000'}),
                      lambda s: s['content_files'].update({'assets/audio/../private.mp3': 'fnv1a64:0000000000000000'}),

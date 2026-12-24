@@ -1,31 +1,25 @@
 {
-  "_comment": " static-model UV texture lane: maps each tree-part mesh to its albedo+normal .ltex (sampled by the mesh's own UVs in g_buffer.frag). Render-only; never hashed. leaves carry an authored opacity map in albedo alpha; alpha_test uses a 0.5 cutoff. Albedo is sRGB, normal maps are linear.",
+  "_comment": "Maps each tree part to its material, sampled by the mesh UVs in g_buffer.frag. \"generated\" names a texture the engine makes in GeneratedTrees.cpp; an entry may instead give \"albedo\", \"normal\" and \"surface\" .ltex files (512x512 RGBA, full mip chain). Leaves carry opacity in albedo alpha; alpha_test uses a 0.5 cutoff. Render-only; never hashed.",
   "models": [
     {
-      "mesh": "game-assets/tree-small-02/1.0.0/data/models/trees/tree_small_02_trunk.lmesh",
-      "albedo": "game-assets/tree-small-02/1.0.0/data/textures/models/tree_trunk_albedo_512.ltex",
-      "normal": "game-assets/tree-small-02/1.0.0/data/textures/models/tree_trunk_normal_512.ltex",
+      "mesh": "trees/generated/1/trunk.lmesh",
+      "generated": "trunk_bark",
       "alpha_test": false,
-      "surface": "game-assets/tree-small-02/1.0.0/data/textures/models/tree_trunk_arm_512.ltex",
-      "double_sided": true,
+      "double_sided": false,
       "metallic_factor": 0.0
     },
     {
-      "mesh": "game-assets/tree-small-02/1.0.0/data/models/trees/tree_small_02_branches.lmesh",
-      "albedo": "game-assets/tree-small-02/1.0.0/data/textures/models/tree_branch_albedo_512.ltex",
-      "normal": "game-assets/tree-small-02/1.0.0/data/textures/models/tree_branch_normal_512.ltex",
+      "mesh": "trees/generated/1/branches.lmesh",
+      "generated": "branch_bark",
       "alpha_test": false,
-      "surface": "game-assets/tree-small-02/1.0.0/data/textures/models/tree_branch_arm_512.ltex",
-      "double_sided": true,
+      "double_sided": false,
       "metallic_factor": 0.0
     },
     {
-      "mesh": "game-assets/tree-small-02/1.0.0/data/models/trees/tree_small_02_leaves.lmesh",
-      "albedo": "game-assets/tree-small-02/1.0.0/data/textures/models/tree_leaves_albedo_512.ltex",
-      "normal": "game-assets/tree-small-02/1.0.0/data/textures/models/tree_leaves_normal_512.ltex",
+      "mesh": "trees/generated/1/leaves.lmesh",
+      "generated": "leaf_spray",
       "alpha_test": true,
       "season_ramp": [[1.12, 1.14, 0.88], [1, 1, 1], [3.5, 0.78, 0.28], [1.4, 0.62, 0.56]],
-      "surface": "game-assets/tree-small-02/1.0.0/data/textures/models/tree_leaves_arm_512.ltex",
       "double_sided": true,
       "metallic_factor": 0.0
     }

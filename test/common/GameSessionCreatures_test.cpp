@@ -5,11 +5,13 @@
 #include "components/InstinctComponents.h"
 #include "core/JobSystem.h"
 #include "foliage/SpeciesRegistry.h"
+#include "simulation/RegionObservation.h"
 #include "systems/PhysicsSystem.h"
 #include "systems/RegionalFoliage.h"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <fstream>
@@ -33,6 +35,9 @@ struct CreatureWorld {
     JobSystem jobs;
     GameSession game;
     world::RegionSchedulerConfig schedule{.hold_ticks = 100, .reduced_shift = 4};
+    Json founders;
+    unsigned travel = 0;
+    unsigned limit = 8;
 
     void Configure(GameSession& session) {
         session.SetRootPath(fixture.Root().string());
@@ -51,6 +56,13 @@ struct CreatureWorld {
                 "promote_distance_m":512,"lifespan_cadences":0,"reproduce_cadences":0}}
         })");
         policy["creature_species"]["deer"]["promote_distance_m"] = radius;
+        if (!founders.is_null()) {
+            policy["population"] = {{"max_creatures", limit},
+                                    {"max_per_species", limit},
+                                    {"max_per_region", limit},
+                                    {"founders", founders}};
+            policy["creature_species"]["deer"]["coarse_travel_m_per_cadence"] = travel;
+        }
         if (cap)
             policy["plant_species"]["wheat"] = {{"max_cadence_shift", 1},
                                                 {"resume_cap_ticks", *cap}};
@@ -345,6 +357,198 @@ TEST(GameSessionCreatures, ControllerContinuationAcrossTiersWorkersAndReload) {
     ASSERT_NO_FATAL_FAILURE(ControllerJourney(1, one));
     ASSERT_NO_FATAL_FAILURE(ControllerJourney(2, two));
     EXPECT_EQ(one, two);
+}
+
+TEST(GameSessionCreatures, OverlappingVisitsUseHabitatAndDeferFirstControllerTick) {
+    for (const bool suitable : {false, true}) {
+        SCOPED_TRACE(suitable);
+        CreatureWorld world;
+        if (!suitable)
+            world.fixture.Write("deer.json", R"({"id":"deer","biomes":["absent-habitat"]})");
+        world.founders = Json::array({"deer"});
+        world.limit = 1;
+        ASSERT_NO_FATAL_FAILURE(world.Start(2048));
+        auto& game = world.game;
+        auto& registry = game.GetRegistry();
+        const Vec3 centre{256, 0, 256};
+        game.SetReplicatedSimulationAnchors({centre, centre});
+        const auto cursor = game.GetActiveRegionLedger().next_persistent_id();
+        ASSERT_NO_FATAL_FAILURE(Tick(game));
+        const RegionKey first{-1, -1};
+        const auto& batch = game.GetRegionSchedule().activations;
+        ASSERT_EQ(batch.size(), ActiveRegionLedger::kActivationBudget);
+        EXPECT_EQ(batch.front(), first);
+        EXPECT_TRUE(game.GetActiveRegionLedger().population_decided(first));
+        EXPECT_EQ(game.GetActiveRegionLedger().records().at(first).populated, suitable);
+        EXPECT_EQ(game.GetActiveRegionLedger().next_persistent_id(), cursor + (suitable ? 1 : 0));
+        auto owners = registry.view<C::CreatureRegionComponent>();
+        if (!suitable) {
+            EXPECT_TRUE(owners.empty());
+            continue;
+        }
+        ASSERT_EQ(owners.size(), 1u);
+        const auto entity = *owners.begin();
+        EXPECT_EQ(registry.get<C::CreatureCoarseComponent>(entity).tier, CreatureTier::Full);
+        EXPECT_FALSE(registry.all_of<C::CreaturePhysicsComponent>(entity));
+        ASSERT_NO_FATAL_FAILURE(Tick(game));
+        EXPECT_TRUE(registry.all_of<C::CreaturePhysicsComponent>(entity));
+        EXPECT_EQ(registry.get<C::CreatureRegionComponent>(entity).persistent_id, cursor);
+        EXPECT_EQ(owners.size(), 1u);
+    }
+}
+
+TEST(GameSessionCreatures, FounderTravelsAcrossCheckpointAndReturnsToCoarseWithSameId) {
+    CreatureWorld world;
+    world.founders = Json::array({"deer"});
+    world.limit = 1;
+    world.travel = 512;
+    ASSERT_NO_FATAL_FAILURE(world.Start(32));
+    auto& game = world.game;
+    auto& registry = game.GetRegistry();
+    game.PinActiveRegion(origin, true);
+    ASSERT_NO_FATAL_FAILURE(Tick(game));
+    auto owners = registry.view<C::CreatureRegionComponent>();
+    ASSERT_EQ(owners.size(), 1u);
+    const auto entity = *owners.begin();
+    const auto id = registry.get<C::CreatureRegionComponent>(entity).persistent_id;
+    auto& state = registry.get<C::CreatureCoarseComponent>(entity);
+    ASSERT_EQ(state.tier, CreatureTier::Coarse);
+    EXPECT_EQ(state.age_cadences, 0u);
+    EXPECT_FALSE(registry.all_of<C::CreaturePhysicsComponent>(entity));
+    state.travel_pending = true;
+    state.destination_x = 1;
+    state.destination_z = 0;
+    const RegionKey destination{1, 0};
+    game.PinActiveRegion(destination, true);
+    const auto cursor = game.GetActiveRegionLedger().next_persistent_id();
+    ASSERT_TRUE(game.SaveWorldState());
+    GameSession restored;
+    world.Configure(restored);
+    ASSERT_TRUE(restored.LoadWorld(game.GetMetadata().worldId)) << restored.GetWorldOpenError();
+    auto& copy = restored.GetRegistry();
+    ASSERT_EQ(copy.view<C::CreatureRegionComponent>().size(), 1u);
+    const auto other = *copy.view<C::CreatureRegionComponent>().begin();
+    ASSERT_EQ(A::ComputeEcologySubHash(registry), A::ComputeEcologySubHash(copy));
+    const auto step = [&](std::vector<Vec3> anchors) {
+        for (auto* branch : {&game, &restored}) {
+            branch->SetReplicatedSimulationAnchors(anchors);
+            ASSERT_NO_FATAL_FAILURE(Tick(*branch));
+            EXPECT_EQ(branch->GetActiveRegionLedger().next_persistent_id(), cursor);
+        }
+        // Only the restored branch is watched, so the comparisons below also show that
+        // the region panel leaves a populated world untouched.
+        const auto panel = Luminumbra::simulation::ObserveRegions(restored.GetActiveRegionLedger(),
+                                                                  restored.GetRegionSchedule(),
+                                                                  restored.GetFieldPages());
+        EXPECT_EQ(panel.tick, restored.GetActiveRegionLedger().tick());
+        EXPECT_FALSE(panel.rows.empty());
+        EXPECT_EQ(A::ComputeEcologySubHash(registry), A::ComputeEcologySubHash(copy));
+        EXPECT_EQ(game.GetActiveRegionLedger().canonical_bytes(),
+                  restored.GetActiveRegionLedger().canonical_bytes());
+        EXPECT_EQ(copy.get<C::CreatureRegionComponent>(other).persistent_id, id);
+        EXPECT_EQ(registry.get<C::CreatureRegionComponent>(entity).persistent_id, id);
+    };
+    ASSERT_NO_FATAL_FAILURE(step({}));
+    ASSERT_EQ(registry.get<C::CreatureRegionComponent>(entity).owner_x, 1);
+    EXPECT_FALSE(game.GetActiveRegionLedger().records().at(origin).populated);
+    EXPECT_TRUE(game.GetActiveRegionLedger().population_decided(origin));
+    EXPECT_TRUE(game.GetActiveRegionLedger().population_decided(destination));
+    EXPECT_EQ(state.age_cadences, 1u);
+    EXPECT_EQ(state.hunger_ppm, 1000u);
+    const auto arrival = registry.get<C::TransformComponent>(entity).position;
+    ASSERT_NO_FATAL_FAILURE(step({arrival}));
+    EXPECT_EQ(state.tier, CreatureTier::Full);
+    ASSERT_TRUE(registry.all_of<C::CreaturePhysicsComponent>(entity));
+    EXPECT_TRUE(copy.all_of<C::CreaturePhysicsComponent>(other));
+    ASSERT_NO_FATAL_FAILURE(step({}));
+    EXPECT_EQ(state.tier, CreatureTier::Coarse);
+    EXPECT_EQ(state.age_cadences, 2u);
+    EXPECT_FALSE(registry.all_of<C::CreaturePhysicsComponent>(entity));
+    EXPECT_FALSE(copy.all_of<C::CreaturePhysicsComponent>(other));
+}
+
+void PopulateInOrder(unsigned workers, bool reverse, std::vector<std::string>& observations) {
+    CreatureWorld world;
+    world.founders = Json::array({"deer"});
+    ASSERT_NO_FATAL_FAILURE(world.Start(0, workers));
+    auto& game = world.game;
+    auto& registry = game.GetRegistry();
+    std::vector<RegionKey> keys;
+    for (int x = -4; x <= 4; ++x)
+        keys.push_back({x, -1});
+    if (reverse)
+        std::reverse(keys.begin(), keys.end());
+    for (const auto key : keys)
+        game.PinActiveRegion(key, true);
+    const auto subscribe = [&](GameSession& branch) {
+        branch.GetSimulationEventBus().subscribe([&observations](const auto& event) {
+            if (event.topic == "region.activated")
+                observations.push_back(std::to_string(event.tick) + "/" + event.payload);
+        });
+    };
+    subscribe(game);
+    ASSERT_NO_FATAL_FAILURE(Tick(game));
+    ASSERT_EQ(observations.size(), ActiveRegionLedger::kActivationBudget);
+    EXPECT_EQ(observations.front(), "1/-4,-1,first");
+    EXPECT_EQ(observations.back(), "1/3,-1,first");
+    ASSERT_EQ(registry.view<C::CreatureRegionComponent>().size(), 8u);
+    EXPECT_FALSE(game.GetActiveRegionLedger().population_decided({4, -1}));
+    observations.push_back(A::ComputeEcologySubHash(registry));
+    ASSERT_TRUE(game.SaveWorldState());
+
+    GameSession resumed;
+    world.Configure(resumed);
+    ASSERT_TRUE(resumed.LoadWorld(game.GetMetadata().worldId)) << resumed.GetWorldOpenError();
+    resumed.SetReplicatedSimulationAnchors({});
+    subscribe(resumed);
+    ASSERT_NO_FATAL_FAILURE(Tick(game));
+    ASSERT_NO_FATAL_FAILURE(Tick(resumed));
+    ASSERT_EQ(observations.size(), 11u);
+    EXPECT_EQ(observations.at(9), "2/4,-1,first");
+    EXPECT_EQ(observations.back(), "2/4,-1,first");
+    EXPECT_TRUE(game.GetActiveRegionLedger().population_decided({4, -1}));
+    EXPECT_EQ(game.GetActiveRegionLedger().canonical_bytes(),
+              resumed.GetActiveRegionLedger().canonical_bytes());
+    observations.push_back(A::ComputeEcologySubHash(registry));
+    EXPECT_EQ(A::ComputeEcologySubHash(resumed.GetRegistry()), observations.back());
+
+    // A capped decision stays empty and an extinct population stays extinct.
+    const auto cursor = game.GetActiveRegionLedger().next_persistent_id();
+    while (!registry.view<C::CreatureComponent>().empty())
+        registry.destroy(*registry.view<C::CreatureComponent>().begin());
+    ASSERT_TRUE(game.SaveWorldState());
+    ASSERT_TRUE(resumed.LoadWorldState()) << resumed.GetWorldOpenError();
+    resumed.SetReplicatedSimulationAnchors({});
+    ASSERT_NO_FATAL_FAILURE(Tick(resumed));
+    EXPECT_TRUE(resumed.GetRegistry().view<C::CreatureComponent>().empty());
+    EXPECT_EQ(resumed.GetActiveRegionLedger().next_persistent_id(), cursor);
+    EXPECT_TRUE(resumed.GetRegionSchedule().activations.empty());
+}
+
+TEST(GameSessionCreatures, ActivationBudgetSurvivesReloadAndIgnoresPinOrderAndWorkers) {
+    std::vector<std::string> one, two;
+    ASSERT_NO_FATAL_FAILURE(PopulateInOrder(1, false, one));
+    ASSERT_NO_FATAL_FAILURE(PopulateInOrder(2, true, two));
+    EXPECT_EQ(one, two);
+}
+
+TEST(GameSessionCreatures, RefusedActivationDoesNotConsumeIdsOrLeaveFounders) {
+    CreatureWorld world;
+    world.founders = Json::array({"deer", "deer"});
+    ASSERT_NO_FATAL_FAILURE(world.Start());
+    auto& game = world.game;
+    auto& bus = game.GetSimulationEventBus();
+    const auto exhausted = std::numeric_limits<std::uint64_t>::max();
+    bus.install_pending(luminumbra::simulation::OrderedEventBus::prepare_pending({}, exhausted));
+    game.PinActiveRegion(origin, true);
+    const auto cursor = game.GetActiveRegionLedger().next_persistent_id();
+    EXPECT_EQ(game.TickSimulation(game.GetSimulationClock().fixed_dt()), 1u);
+    ASSERT_TRUE(game.GetRegionSchedulerFault());
+    EXPECT_FALSE(game.GetActiveRegionLedger().population_decided(origin));
+    EXPECT_EQ(game.GetActiveRegionLedger().next_persistent_id(), cursor);
+    EXPECT_TRUE(game.GetRegistry().view<C::CreatureComponent>().empty());
+    EXPECT_EQ(bus.next_sequence(), exhausted);
+    EXPECT_EQ(bus.pending_count(), 0u);
 }
 
 constexpr Vec3 plantPosition{8, 0, 8};

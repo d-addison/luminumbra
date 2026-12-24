@@ -11,11 +11,9 @@
 #include "luminumbra_common/components/DecayComponents.h"
 #include "luminumbra_common/components/ForagingComponents.h"
 #include "luminumbra_common/components/LightingComponents.h"
-#include "luminumbra_common/core/DeterministicRng.h"
 #include "luminumbra_common/foliage/SpeciesRegistry.h"
 #include "luminumbra_common/systems/FarmingSystem.h"
 #include "luminumbra_common/systems/PlantGrowthSystem.h"
-#include "luminumbra_common/systems/PlantProcgen.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/GameSession.h"
 #include "rendering/Mesh.h"
@@ -293,150 +291,6 @@ void BakeCombustibleMarkers(Luminumbra::Rendering::PlantProcgenPass* pp,
     }
     pp->set_plants(verts, indices, s_fsig);
     pp->set_enabled(true);
-}
-
-// VAST FOREST: a small PALETTE of procedurally-generated tree meshes (no baked model). Each
-// palette entry is built once at world load into the instanced static-mesh cache (with 3 LODs,
-// split into bark + leaf submeshes so the existing material LUT colours them), then the world
-// scatters THOUSANDS of cheap instances of the palette through the engine's instanced + tree
-// rendering LOD + frustum-cull path. Variety comes from the palette + per-instance transform; scale
-// comes from instancing. The maintained path uses palette tinting and mesh LODs.
-constexpr int kTreePaletteSize = 12; // distinct procedural trees (mix of species)
-
-void BuildProcgenTreePalette(ProcgenPlantState& state,
-                             Luminumbra::Rendering::RenderPipeline& rp,
-                             const glm::vec3& sunDir) {
-    if (state.treePaletteCount > 0)
-        return; // build once
-    namespace fol = luminumbra::foliage;
-    fol::PlantEnvDir env;
-    env.sun_dir = sunDir;
-    env.phototropism = 0.5f;
-    const std::uint8_t stage =
-        static_cast<std::uint8_t>(Luminumbra::Components::PlantStage::Fruiting);
-    const int radialForLod[3] = {8, 5, 3}; // branch detail per LOD (far = coarser)
-    auto pal = luminumbra::core::DeterministicRng::seeded(fol::kPlantSeedOffset, 0xA11CE5ull, 99u);
-    int built = 0;
-    using V = Luminumbra::Rendering::Vertex;
-    for (int p = 0; p < kTreePaletteSize; ++p) {
-        const auto genome = fol::RandomGenome(pal);
-        const fol::PlantStructure ps = fol::GeneratePlant(genome, stage, env);
-        const std::size_t leafQuads = ps.leaves.size();
-        glm::vec3 lo(1.0e9f), hi(-1.0e9f);         // tree AABB (from LOD0)
-        float leafLoY = 1.0e9f, leafHiY = -1.0e9f; // canopy vertical band (leaf verts)
-        for (int lod = 0; lod < 3; ++lod) {
-            // Larger leaf cards -> fuller canopy from the same leaf COUNT (render-only
-            // tessellation param; no PlantStructure/sim change, no world_hash impact).
-            // The alpha-cut leaf texture overlaps into a denser canopy vs the default 0.20.
-            const fol::ProcMesh pm = fol::TessellatePlant(ps, radialForLod[lod], 0.36f);
-            const std::size_t leafStart = pm.vertices.size() >= leafQuads * 4u
-                                              ? pm.vertices.size() - leafQuads * 4u
-                                              : pm.vertices.size();
-            std::vector<V> barkV, leafV;
-            std::vector<std::uint32_t> barkI, leafI;
-            barkV.reserve(leafStart);
-            leafV.reserve(pm.vertices.size() - leafStart);
-            for (std::size_t i = 0; i < pm.vertices.size(); ++i) {
-                const fol::ProcVertex& s = pm.vertices[i];
-                if (lod == 0) {
-                    lo = glm::min(lo, s.pos);
-                    hi = glm::max(hi, s.pos);
-                    if (i >= leafStart) {
-                        leafLoY = std::min(leafLoY, s.pos.y);
-                        leafHiY = std::max(leafHiY, s.pos.y);
-                    }
-                }
-                V v{s.pos, s.normal, s.uv};
-                if (i < leafStart)
-                    barkV.push_back(v);
-                else
-                    leafV.push_back(v);
-            }
-            for (std::uint32_t idx : pm.indices) {
-                if (idx < leafStart)
-                    barkI.push_back(idx);
-                else
-                    leafI.push_back(idx - static_cast<std::uint32_t>(leafStart));
-            }
-            const std::string base = "procgen://tree_" + std::to_string(p);
-            const std::string suf = lod == 0 ? "" : (lod == 1 ? ".lod1" : ".lod2");
-            rp.register_procgen_mesh(
-                base + kBarkMatKey + suf,
-                Luminumbra::Rendering::MeshLoader::CreateFromArrays(barkV, barkI));
-            rp.register_procgen_mesh(
-                base + kLeafMatKey + suf,
-                Luminumbra::Rendering::MeshLoader::CreateFromArrays(leafV, leafI));
-        }
-        // LOD3 FAR-FIELD cross-billboard: a few quads spanning the tree's silhouette (~6 tris vs
-        // hundreds), so a vast forest stays in budget out to the horizon. Leaf = two crossed
-        // vertical quads over the canopy band; bark = one slim trunk quad. Sized from the LOD0
-        // AABB.
-        const float H = std::max(hi.y, 0.5f);
-        const float W = std::max({hi.x, -lo.x, hi.z, -lo.z, 0.5f}); // canopy half-width
-        const float cLo = (leafLoY < leafHiY) ? leafLoY : H * 0.35f;
-        const float cHi = (leafHiY > leafLoY) ? leafHiY : H;
-        auto addQuad = [](std::vector<V>& vv,
-                          std::vector<std::uint32_t>& ii,
-                          glm::vec3 a,
-                          glm::vec3 b,
-                          glm::vec3 c,
-                          glm::vec3 d,
-                          glm::vec3 n) {
-            const std::uint32_t k = static_cast<std::uint32_t>(vv.size());
-            vv.push_back({a, n, {0, 0}});
-            vv.push_back({b, n, {1, 0}});
-            vv.push_back({c, n, {1, 1}});
-            vv.push_back({d, n, {0, 1}});
-            ii.push_back(k);
-            ii.push_back(k + 1);
-            ii.push_back(k + 2);
-            ii.push_back(k);
-            ii.push_back(k + 2);
-            ii.push_back(k + 3);
-        };
-        std::vector<V> bbLeafV;
-        std::vector<std::uint32_t> bbLeafI;
-        const glm::vec3 up(0, 1, 0);
-        addQuad(
-            bbLeafV, bbLeafI, {-W, cLo, 0}, {W, cLo, 0}, {W, cHi, 0}, {-W, cHi, 0}, up); // X-facing
-        addQuad(
-            bbLeafV, bbLeafI, {0, cLo, -W}, {0, cLo, W}, {0, cHi, W}, {0, cHi, -W}, up); // Z-facing
-        // FAR-TREE LEAVES (rendering contract): the two crossed quads above are VERTICAL, so an
-        // aerial / top-down view sees them edge-on and the canopy vanishes -> bare brown trunk
-        // skeleton. Add a HORIZONTAL canopy "cap" over the top of the leaf band so looking DOWN
-        // at a far tree still reads green leaf coverage. Up-facing normal (matches the leaf cards);
-        // ~mid-to-upper canopy height; render-only, +2 tris/far tree, green tint via fs_in.Tint.
-        const float capY = cLo + (cHi - cLo) * 0.72f;
-        addQuad(bbLeafV,
-                bbLeafI,
-                {-W, capY, -W},
-                {W, capY, -W},
-                {W, capY, W},
-                {-W, capY, W},
-                up); // top cap
-        std::vector<V> bbBarkV;
-        std::vector<std::uint32_t> bbBarkI;
-        const float tw = W * 0.12f;
-        addQuad(bbBarkV,
-                bbBarkI,
-                {-tw, 0, 0},
-                {tw, 0, 0},
-                {tw, cLo, 0},
-                {-tw, cLo, 0},
-                glm::vec3(0, 0, 1));
-        const std::string base = "procgen://tree_" + std::to_string(p);
-        rp.register_procgen_mesh(
-            base + kLeafMatKey + ".lod3",
-            Luminumbra::Rendering::MeshLoader::CreateFromArrays(bbLeafV, bbLeafI));
-        rp.register_procgen_mesh(
-            base + kBarkMatKey + ".lod3",
-            Luminumbra::Rendering::MeshLoader::CreateFromArrays(bbBarkV, bbBarkI));
-        ++built;
-    }
-    state.treePaletteCount = built;
-    LUMINUMBRA_CORE_INFO("VAST-FOREST: built procedural tree palette of {} entries (x4 LODs incl "
-                         "far-field billboard)",
-                         built);
 }
 
 // ROCK FORMATIONS (worldgen-richness ): a small palette of procedural

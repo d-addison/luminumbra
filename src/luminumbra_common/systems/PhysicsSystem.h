@@ -385,6 +385,9 @@ public:
         // static_cast<int>(MaterialType) codes (core/Types.h) when a world
         // system is attached; legacy 0=stone/1=dirt/2=grass band codes otherwise.
         int material_type = 0;
+        // Unambiguous acoustic classification alongside the legacy scalar and band codes.
+        MaterialType acoustic_surface = MaterialType::Stone;
+        bool dynamic_body = false;
     };
 
     AudioRaycastResult audio_raycast(const glm::vec3& from, const glm::vec3& to) const;

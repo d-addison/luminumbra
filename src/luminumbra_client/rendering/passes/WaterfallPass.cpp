@@ -192,7 +192,8 @@ void WaterfallPass::execute(const RenderContext& ctx) {
         const auto target = Rhi::draw_inputs(ctx, registry).shared.scene.target;
         // Direct hosts without a registry can draw to their window. A failed
         // resolution of an offscreen handle must never select that path.
-        const bool window = !ctx.registry && !ctx.lit_scene.id && !ctx.fullscreen.scene.target;
+        const bool window = !ctx.registry && !ctx.offscreen_active && !ctx.presentation &&
+                            !ctx.fullscreen.scene.target;
         const Rhi::WaterfallDraw draw{.resources = registry,
                                       .target = target,
                                       .window = window,

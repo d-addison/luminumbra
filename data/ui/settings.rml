@@ -31,11 +31,11 @@
                         <div id="fields_display"></div>
                         <!-- vsync toggle (drives hidden #setting_vsync via C++ handler) -->
                         <div class="form-group settings-row-inline">
-                            <label>VSync</label>
+                            <label>VSync <span class="settings-value" id="setting_vsync_value"></span></label>
                             <button class="toggle on" id="vsync_toggle"><span class="toggle-knob"></span></button>
                         </div>
                         <div class="form-group settings-row">
-                            <label for="setting_frame_cap">Frame cap</label>
+                            <label for="setting_frame_cap">Frame cap <span class="settings-value" id="setting_frame_cap_value"></span></label>
                             <select id="setting_frame_cap" name="frame_cap" class="form-control">
                                 <option value="0">Unlimited</option>
                                 <option value="30">30</option>
@@ -69,6 +69,7 @@
                     <div id="page_controls" class="hidden">
                         <div id="fields_controls"></div>
                         <button id="open_developer_console" class="btn">Developer shortcuts</button>
+                        <div id="keybind_status"></div>
                         <!-- Keybind rows bound to real input actions; click a row to rebind
                         (the next key press is captured). Chips are filled from the current
                         bindings on load. -->
@@ -88,13 +89,61 @@
                             <span class="keybind-label">move back</span>
                             <span class="keybind-chip" id="kb_MoveBack">S</span>
                         </div>
+                        <div class="keybind-row keybind-rebind" data-action="MoveLeft">
+                            <span class="keybind-label">move left</span>
+                            <span class="keybind-chip" id="kb_MoveLeft">A</span>
+                        </div>
+                        <div class="keybind-row keybind-rebind" data-action="MoveRight">
+                            <span class="keybind-label">move right</span>
+                            <span class="keybind-chip" id="kb_MoveRight">D</span>
+                        </div>
                         <div class="keybind-row keybind-rebind" data-action="Jump">
                             <span class="keybind-label">jump</span>
                             <span class="keybind-chip" id="kb_Jump">Space</span>
                         </div>
+                        <div class="keybind-row keybind-rebind" data-action="Crouch">
+                            <span class="keybind-label">crouch</span>
+                            <span class="keybind-chip" id="kb_Crouch">Ctrl</span>
+                        </div>
                         <div class="keybind-row keybind-rebind" data-action="Sprint">
                             <span class="keybind-label">sprint</span>
                             <span class="keybind-chip" id="kb_Sprint">Shift</span>
+                        </div>
+                        <div class="keybind-row keybind-rebind" data-action="NoclipUp">
+                            <span class="keybind-label">fly up (noclip)</span>
+                            <span class="keybind-chip" id="kb_NoclipUp">Space</span>
+                        </div>
+                        <div class="keybind-row keybind-rebind" data-action="NoclipDown">
+                            <span class="keybind-label">fly down (noclip)</span>
+                            <span class="keybind-chip" id="kb_NoclipDown">Ctrl</span>
+                        </div>
+                        <div class="keybind-row keybind-rebind" data-action="TerrainDig">
+                            <span class="keybind-label">dig terrain</span>
+                            <span class="keybind-chip" id="kb_TerrainDig">R</span>
+                        </div>
+                        <div class="keybind-row keybind-rebind" data-action="TerrainFill">
+                            <span class="keybind-label">fill terrain</span>
+                            <span class="keybind-chip" id="kb_TerrainFill">T</span>
+                        </div>
+                        <div class="keybind-row keybind-rebind" data-action="FarmPlant">
+                            <span class="keybind-label">farm plant</span>
+                            <span class="keybind-chip" id="kb_FarmPlant">F</span>
+                        </div>
+                        <div class="keybind-row keybind-rebind" data-action="FarmCycleSpecies">
+                            <span class="keybind-label">farm cycle species</span>
+                            <span class="keybind-chip" id="kb_FarmCycleSpecies">V</span>
+                        </div>
+                        <div class="keybind-row keybind-rebind" data-action="FarmWater">
+                            <span class="keybind-label">farm water</span>
+                            <span class="keybind-chip" id="kb_FarmWater">G</span>
+                        </div>
+                        <div class="keybind-row keybind-rebind" data-action="FarmFertilize">
+                            <span class="keybind-label">farm fertilize</span>
+                            <span class="keybind-chip" id="kb_FarmFertilize">H</span>
+                        </div>
+                        <div class="keybind-row keybind-rebind" data-action="FarmHarvest">
+                            <span class="keybind-label">farm harvest</span>
+                            <span class="keybind-chip" id="kb_FarmHarvest">J</span>
                         </div>
                     </div>
                     <div id="page_accessibility" class="hidden">
@@ -117,7 +166,7 @@
                         <div class="graphics-section settings-section">
                             <div class="preset-tools">
                                 <div class="form-group settings-row">
-                                    <label for="graphics_preset">Preset</label>
+                                    <label for="graphics_preset">Preset<span id="graphics_preset_session"></span></label>
                                     <select id="graphics_preset" class="form-control">
                                         <option value="low">Low</option>
                                         <option value="medium">Medium</option>
@@ -177,6 +226,28 @@
                                             <option value="off">Off</option>
                                         </select>
                                     </div>
+                                    <div class="form-group settings-row">
+                                        <label for="graphics_backend">Renderer (restart)<span id="graphics_backend_session"></span></label>
+                                        <select id="graphics_backend" data-key="backend" class="form-control graphics-control">
+                                            <option value="gl">OpenGL</option>
+                                            <option value="vulkan">Vulkan</option>
+                                        </select>
+                                    </div>
+                                    <div class="form-group settings-row">
+                                        <label for="graphics_temporal_aa">Temporal anti-aliasing<span id="graphics_temporal_aa_session"></span></label>
+                                        <select id="graphics_temporal_aa" data-key="temporal_aa" class="form-control graphics-control">
+                                            <option value="on">On</option>
+                                            <option value="off">Off</option>
+                                        </select>
+                                    </div>
+                                    <div class="form-group settings-row">
+                                        <label for="graphics_upscaler">Upscaler<span id="graphics_upscaler_session"></span></label>
+                                        <select id="graphics_upscaler" data-key="upscaler" class="form-control graphics-control">
+                                            <option value="off">Off</option>
+                                            <option value="fsr">FSR</option>
+                                            <option value="dlss">DLSS</option>
+                                        </select>
+                                    </div>
                                 </div>
                                 <div class="settings-column">
                                     <div class="form-group settings-row">
@@ -202,6 +273,10 @@
                                         </select>
                                     </div>
                                     <div class="form-group settings-row">
+                                        <label for="graphics_shadow_distance">Shadow distance (m) <span id="graphics_shadow_distance_value" class="settings-value"></span><span id="graphics_shadow_distance_session"></span></label>
+                                        <input type="range" id="graphics_shadow_distance" data-key="shadow_distance" min="50" max="250" step="1" class="form-control settings-slider graphics-control" />
+                                    </div>
+                                    <div class="form-group settings-row">
                                         <label for="graphics_volumetric_quality">Froxel volumetrics<span id="graphics_volumetric_quality_session"></span></label>
                                         <select id="graphics_volumetric_quality" data-key="volumetric_quality" class="form-control graphics-control">
                                             <option value="0">Off</option>
@@ -214,6 +289,13 @@
                                             <option value="0">Off</option>
                                             <option value="1">Medium</option>
                                             <option value="2">High</option>
+                                        </select>
+                                    </div>
+                                    <div class="form-group settings-row">
+                                        <label for="graphics_live_menu_preview">Live menu background<span id="graphics_live_menu_preview_session"></span></label>
+                                        <select id="graphics_live_menu_preview" data-key="live_menu_preview" class="form-control graphics-control">
+                                            <option value="on">On</option>
+                                            <option value="off">Off</option>
                                         </select>
                                     </div>
                                     <div class="form-group settings-row">
@@ -235,6 +317,27 @@
                                         <label for="graphics_mip_debug">Mip debug view<span id="graphics_mip_debug_session"></span></label>
                                         <select id="graphics_mip_debug" data-key="mip_debug" class="form-control graphics-control">
                                             <option value="on">On</option>
+                                            <option value="off">Off</option>
+                                        </select>
+                                    </div>
+                                    <div class="form-group settings-row">
+                                        <label for="graphics_ray_tracing">Ray tracing<span id="graphics_ray_tracing_session"></span></label>
+                                        <select id="graphics_ray_tracing" data-key="ray_tracing" class="form-control graphics-control">
+                                            <option value="off">Off</option>
+                                            <option value="reduced">Reduced</option>
+                                            <option value="full">Full</option>
+                                        </select>
+                                    </div>
+                                    <div class="form-group settings-row">
+                                        <label for="graphics_hdr">HDR output (restart)<span id="graphics_hdr_session"></span></label>
+                                        <select id="graphics_hdr" data-key="hdr" class="form-control graphics-control">
+                                            <option value="off">Off</option>
+                                            <option value="on">On</option>
+                                        </select>
+                                    </div>
+                                    <div class="form-group settings-row">
+                                        <label for="graphics_latency">Latency reduction<span id="graphics_latency_session"></span></label>
+                                        <select id="graphics_latency" data-key="latency" class="form-control graphics-control">
                                             <option value="off">Off</option>
                                         </select>
                                     </div>

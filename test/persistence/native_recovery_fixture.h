@@ -20,9 +20,10 @@
 // Batch D (the recovery controller) drives the same phases through the guest's command line.
 // Its per-case manifest names the index and payload members whose barriers are qualified.
 //
-// Scope: the Linux/POSIX model only. Windows MSVC and UCRT64 guest bindings are a named
-// follow-up (seam: the `kWindows` selection in RetryPhase and the Windows branches of the
-// trace checker); they are not exercised or qualified here.
+// The same phases run in Linux and in Windows (MSVC, UCRT64) guests; RetryPhase selects the
+// barrier family of the platform it was built for. Nothing here qualifies a platform: only an
+// external lab run does. A broken commit point (CommitPoint::Broken) is the red control that
+// each Windows cell needs before its honest run counts.
 
 #include <array>
 #include <cstddef>
@@ -60,6 +61,16 @@ enum class Interrupt : std::uint8_t {
     Fault, // in-process: after the cut every later step fails; safe for ordinary tests
     Hold   // lab only: block at the cut until an external controller interrupts the process
 };
+
+// Sound: production order. Broken: right after the cut, the journal and every retained receipt
+// are durably removed, as if the commit point had been acknowledged before its barriers. A lab
+// that cannot see this loses the only evidence recovery has, so Inspect must refuse it.
+enum class CommitPoint : std::uint8_t {
+    Sound,
+    Broken
+};
+inline constexpr std::string_view kCommitPointBrokenEvent = "commit_point_broken";
+inline constexpr std::string_view kBrokenCommitPointReason = "retired-before-retry";
 
 enum class Phase : std::uint8_t {
     Prepare,
@@ -138,6 +149,13 @@ private:
 
 // One phase of one case. Each phase re-reads whatever earlier phases persisted.
 bool RunPhase(Case id, Phase phase, Interrupt interrupt, const FixturePaths& paths, Errors& errors);
+// The same, with the commit point of the Arm phase; the other phases ignore it.
+bool RunPhase(Case id,
+              Phase phase,
+              Interrupt interrupt,
+              CommitPoint commit_point,
+              const FixturePaths& paths,
+              Errors& errors);
 
 // Test seam for Interrupt::Hold. When set, a hold reports its cut step here instead of
 // blocking, and the process is then treated as interrupted (every later step fails), as if

@@ -195,7 +195,7 @@ ImpostorBakeResult BakeTreeImpostorAtlas(const std::string& outPpmPath,
                                          const OctaImpostorGrid& grid) {
     Rhi::ScopedDebugGroup group("impostor_bake");
     ImpostorBakeResult out;
-    RenderedAtlas ra = RenderAtlas(rootDir, TreeMaterials(rp), grid);
+    RenderedAtlas ra = RenderAtlas(rootDir, TreeMaterials(rp), grid, rp.canopy());
     out.atlas_size = ra.size;
     if (!ra.ok) {
         out.error = ra.err;
@@ -267,7 +267,7 @@ ImpostorAtlasTextures BakeTreeImpostorAtlasToTextures(const std::string& rootDir
                                                       const OctaImpostorGrid& grid) {
     Rhi::ScopedDebugGroup group("impostor_bake");
     ImpostorAtlasTextures out;
-    RenderedAtlas ra = RenderAtlas(rootDir, TreeMaterials(rp), grid);
+    RenderedAtlas ra = RenderAtlas(rootDir, TreeMaterials(rp), grid, rp.canopy());
     out.alpha_coverage = ra.alpha_coverage;
     if (!ra.ok) {
         out.error = ra.err;
@@ -291,6 +291,24 @@ ImpostorAtlasTextures BakeCanopyAtlas(const Canopy& tree, const TreeBakeMaterial
     // for diagnostics. Runtime views use the selected hardware grid.
     double worst = 1;
     std::array<std::vector<std::uint8_t>, 3> masks;
+    const auto alpha_of = [](const std::vector<unsigned char>& rgba) {
+        std::vector<std::uint8_t> alpha(rgba.size() / 4);
+        for (std::size_t i = 0; i < alpha.size(); ++i)
+            alpha[i] = rgba[i * 4 + 3];
+        return alpha;
+    };
+    // Without a producer's views, the coarser levels answer to the full-detail mesh.
+    std::vector<std::uint8_t> own;
+    if (tree.reference.empty()) {
+        const auto atlas = RenderAtlas({}, materials, tree.grid, &tree);
+        out.alpha_coverage = atlas.alpha_coverage;
+        if (!atlas.ok) {
+            out.error = atlas.err;
+            return out;
+        }
+        own = alpha_of(atlas.rgba);
+    }
+    const std::span<const std::uint8_t> reference = own.empty() ? tree.reference : own;
     for (std::size_t level : {2u, 1u, 0u}) {
         auto atlas = RenderAtlas({}, materials, tree.grid, &tree, level);
         out.alpha_coverage = atlas.alpha_coverage;
@@ -299,11 +317,9 @@ ImpostorAtlasTextures BakeCanopyAtlas(const Canopy& tree, const TreeBakeMaterial
             return out;
         }
         try {
-            worst = std::min(worst, tree.CheckViews(atlas.rgba, level));
+            worst = std::min(worst, tree.CheckViews(atlas.rgba, level, reference));
             auto& mask = masks[level];
-            mask.resize(atlas.rgba.size() / 4);
-            for (std::size_t i = 0; i < mask.size(); ++i)
-                mask[i] = atlas.rgba[i * 4 + 3];
+            mask = alpha_of(atlas.rgba);
             if (level < 2)
                 out.max_switch_pixels = std::max(
                     out.max_switch_pixels, tree.CheckSwitch(mask, masks[level + 1], level + 1));

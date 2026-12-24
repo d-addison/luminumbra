@@ -9,6 +9,8 @@
 #include "input/GamepadInput.h"
 #include "luminumbra_common/body/BodyCodec.h"
 #include "luminumbra_common/core/Log.h"
+#include "luminumbra_common/core/SystemConfig.h"
+#include "player/BindingRules.h"
 #include "player/PlayerController.h"
 #include "rendering/Camera.h"
 #include "systems/PhysicsSystem.h"
@@ -20,7 +22,10 @@
 #include <glm/glm.hpp>
 
 #include <cmath>
+#include <fstream>
+#include <iterator>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace Luminumbra::Client {
@@ -97,6 +102,44 @@ TEST_F(GamepadPlayerController, PressedActionsUseTheKeyboardPressHandlers) {
     EXPECT_TRUE(player->CaptureReplaySnapshot().wantsToJump);
     player->ApplyGamepadFrame(Pressed(InputAction::Crouch), 0.016f);
     EXPECT_TRUE(player->CaptureReplaySnapshot().wantsToCrouch);
+}
+
+TEST_F(GamepadPlayerController, NoKeyTogglesNoclipButTheConsoleCommandPathDoes) {
+    // Settings saved by an earlier build may still name V for noclip.
+    luminumbra::core::SystemConfig saved;
+    saved.user().keybinds["ToggleNoclip"] = GLFW_KEY_V;
+    player->ApplyKeyBindings(saved);
+    player->ProcessKeyInput(GLFW_KEY_V, GLFW_PRESS);
+    EXPECT_EQ(player->GetMovementMode(), MovementMode::Walking);
+    player->ToggleNoclip();
+    EXPECT_EQ(player->GetMovementMode(), MovementMode::Noclip);
+    player->ToggleNoclip();
+    EXPECT_EQ(player->GetMovementMode(), MovementMode::Walking);
+}
+
+TEST(SettingsBindings, DefaultsDoNotConflictAndEveryListedActionHasARow) {
+    const auto default_key = [](const InputActionDef& def) {
+        return def.default_key;
+    };
+    EXPECT_EQ(DescribeBindingConflicts(default_key), "");
+
+    std::ifstream file(std::string(LUMINUMBRA_UI_DIR) + "/settings.rml");
+    ASSERT_TRUE(file.good());
+    const std::string page{std::istreambuf_iterator<char>(file), {}};
+    for (const auto& def : kInputActionDefs) {
+        const bool row = page.find("id=\"kb_" + std::string(def.name) + "\"") != std::string::npos;
+        EXPECT_EQ(row, ListedInSettings(def.action)) << def.name;
+    }
+}
+
+TEST(SettingsBindings, ADuplicateKeyIsReportedForBothActions) {
+    const auto key_of = [](const InputActionDef& def) {
+        return def.action == InputAction::Jump ? GLFW_KEY_W : def.default_key;
+    };
+    const auto* other = FindBindingConflict(InputAction::Jump, GLFW_KEY_W, key_of);
+    ASSERT_NE(other, nullptr);
+    EXPECT_EQ(other->action, InputAction::MoveForward);
+    EXPECT_EQ(DescribeBindingConflicts(key_of), "Actions share a key: move forward and jump");
 }
 
 TEST_F(GamepadPlayerController, AFrameWithoutPressesQueuesNoOneShots) {

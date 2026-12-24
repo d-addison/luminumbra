@@ -26,6 +26,7 @@
 #include "../systems/PollinationSystem.h"
 #include "../systems/RegionalFieldSource.h"
 #include "ActiveRegionLedger.h"
+#include "ExploredAreaRecord.h"
 #include "GroundObjectStore.h"
 #include "SessionModule.h"
 #include "TerrainPresetLoader.h"
@@ -38,6 +39,7 @@
 #include <ctime>
 #include <deque>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -58,6 +60,7 @@ struct PlayerAvatar;
 struct PlayerAvatarOwnerState;
 struct PhysicsOwnerState;
 struct FarWorldAuthorityConfig;
+class RockField;
 } // namespace Luminumbra::World
 
 namespace Luminumbra::Ecs {
@@ -250,6 +253,8 @@ public:
     // Runtime content and subsequent persistence retain this session's configured roots.
     bool LoadWorldFrom(const std::string& worldId, const std::filesystem::path& save_root);
 
+    using RockFieldSource = std::function<std::shared_ptr<const World::RockField>(
+        const Systems::SHIELD_WorldSystem& world)>;
     // Copy on the owner thread, then prepare without reading any live session.
     // The opaque result owns all admitted input; cancellation never adopts it.
     struct WorldPreparationOptions {
@@ -283,6 +288,7 @@ public:
         bool owner_water_smoke = false;
         // Definition and item tables the container member is validated against.
         std::shared_ptr<const Containers::ContainerTables> container_tables;
+        RockFieldSource rock_fields{};
         Destruction::FractureLibrary fractures{};
     };
     struct WorldPreparation;
@@ -731,6 +737,14 @@ public:
         return m_speciesTable.get();
     }
 
+    // Collision for the kit rocks that stand in the world. The source gets each new world
+    // and returns its field, or null for none. Host and clients must install the same
+    // source and kit before the world opens. A saved-world check may call it off the main
+    // thread, for a world that nothing else uses.
+    void SetRockFieldSource(RockFieldSource source) {
+        m_rockFieldSource = std::move(source);
+    }
+
     // Container definition and item tables. A save that carries container state refuses to load
     // without them, and a save validates its containers against them when set. Install before
     // opening a world; the tables are immutable once shared.
@@ -773,6 +787,10 @@ public:
     [[nodiscard]] const FieldPageState& GetFieldPages() const {
         return m_fieldPages;
     }
+    // Diagnostics for the reused storage of scheduled page ticks.
+    [[nodiscard]] const ScheduledFieldBuffers& GetScheduledFieldBuffers() const {
+        return m_scheduledFieldBuffers;
+    }
     // Authoritative simulated ground trace field (trample/paths, burn scorch, spills/blood).
     // Empty by default: worlds without traces write no member and add no hash bytes.
     [[nodiscard]] SimulatedTraceField& GetTraceField() {
@@ -781,6 +799,13 @@ public:
     [[nodiscard]] const SimulatedTraceField& GetTraceField() const {
         return m_traceField;
     }
+    // Land players have visited and the terrain generator revision that made it. Saved with the
+    // world; adds nothing to world hashes.
+    [[nodiscard]] const ExploredAreaRecord& GetExploredAreas() const {
+        return m_exploredAreas;
+    }
+    // The local-player and anchor setters call this; hosts that use neither call it directly.
+    void RecordExploredAreas(std::span<const Vec3> players);
     void SetSimulatedTracesEnabled(bool enabled) {
         m_simulatedTracesEnabled = enabled;
     }
@@ -1214,6 +1239,8 @@ private:
         if (enabled)
             SyncCreatureRegions();
     }
+    void PopulateActiveRegions();
+    void EnterCoarseSimulation(entt::entity entity);
     void AdvanceCreatureRegions();
     std::vector<Vec3> CreatureCollisionCandidates() const;
     std::vector<entt::entity>
@@ -1275,7 +1302,9 @@ private:
     GroundObjectStore m_groundObjects;
     // Authoritative field state, staged with the other saved-world members.
     FieldPageState m_fieldPages;
+    ScheduledFieldBuffers m_scheduledFieldBuffers; // Reused storage only.
     SimulatedTraceField m_traceField;
+    ExploredAreaRecord m_exploredAreas;
     bool m_simulatedTracesEnabled = false;
     std::map<std::uint64_t, Vec3> m_traceMoverPrevious;
     std::map<std::uint64_t, std::uint8_t> m_traceFireStates;
@@ -1433,6 +1462,7 @@ private:
     std::shared_ptr<const luminumbra::ai::CreatureSpeciesRegistry> m_speciesTable;
     std::shared_ptr<const luminumbra::ai::DistantPolicy> m_distantPolicy;
     std::shared_ptr<const Containers::ContainerTables> m_containerTables;
+    RockFieldSource m_rockFieldSource;
     // Living-world substrate fields (lazily created when a participant first opts in, so a world
     // with none stays byte-identical). Anchored at the spawn point with a fixed grid extent.
     std::unique_ptr<luminumbra::foliage::SoilGrid> m_soilGrid;

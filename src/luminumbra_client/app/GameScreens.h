@@ -1,4 +1,5 @@
 #pragma once
+#include "player/BindingRules.h"
 #include "ui/core/ScreenRegistry.h"
 
 namespace Luminumbra::Client::App {
@@ -67,9 +68,17 @@ inline std::vector<UI::Parameter> SettingsParameters() {
           {"graphics_terrain_near_refinement", "Near terrain refinement", false},
           Choice(
               "graphics_shadow_resolution", "Shadow resolution", "2048", {"1024", "1536", "2048"}),
+          {"graphics_shadow_distance", "Shadow distance", 250.0, 50, 250, 1, "m"},
           Choice("graphics_volumetric_quality", "Froxel volumetrics", "1", {"0", "1"}),
           Choice("graphics_bloom_quality", "HDR bloom", "0", {"0", "1", "2"}),
-          Choice("graphics_ui_blur", "UI backdrop blur", "full", {"off", "half", "full"})});
+          {"graphics_live_menu_preview", "Live menu background", true},
+          Choice("graphics_ui_blur", "UI backdrop blur", "full", {"off", "half", "full"}),
+          Choice("graphics_backend", "Renderer", "gl", {"gl", "vulkan"}, true),
+          {"graphics_temporal_aa", "Temporal anti-aliasing", true},
+          Choice("graphics_upscaler", "Upscaler", "off", {"off", "fsr", "dlss"}),
+          Choice("graphics_ray_tracing", "Ray tracing", "off", {"off", "reduced", "full"}),
+          Choice("graphics_hdr", "HDR output", "off", {"off", "on"}, true),
+          Choice("graphics_latency", "Latency reduction", "off", {"off"})});
     page("audio",
          {{"setting_audio_master", "Master volume", 1.0, 0, 1, 0.01},
           {"setting_audio_music", "Music", 1.0, 0, 1, 0.01},
@@ -125,29 +134,28 @@ inline bool RegisterGameScreens(UI::ScreenRegistry& registry) {
     add("world_selection.rml", "Saved worlds", "new_world_btn", "main_menu.rml");
     add("world_creation.rml", "Create world", "world_name", "main_menu.rml");
     add("pause.rml", "Pause", "resume_btn", "");
+    std::vector<std::string> settings_elements{"perf_hud_toggle",
+                                               "open_developer_console",
+                                               "developer_help_btn",
+                                               "window_mode_prev",
+                                               "window_mode_next",
+                                               "vsync_toggle",
+                                               "graphics_reset",
+                                               "graphics_detect",
+                                               "graphics_retry_save",
+                                               "settings_defaults",
+                                               "settings_revert",
+                                               "apply_settings_btn",
+                                               "back_btn"};
+    for (const auto& def : kInputActionDefs) {
+        if (ListedInSettings(def.action))
+            settings_elements.push_back(std::string("kb_") + def.name);
+    }
     add("settings.rml",
         "Settings",
         "tab_display",
         "main_menu.rml",
-        {"perf_hud_toggle",
-         "open_developer_console",
-         "developer_help_btn",
-         "window_mode_prev",
-         "window_mode_next",
-         "vsync_toggle",
-         "graphics_reset",
-         "graphics_detect",
-         "graphics_retry_save",
-         "settings_defaults",
-         "settings_revert",
-         "apply_settings_btn",
-         "back_btn",
-         "kb_ToggleFreeCamera",
-         "kb_Screenshot",
-         "kb_MoveForward",
-         "kb_MoveBack",
-         "kb_Jump",
-         "kb_Sprint"},
+        std::move(settings_elements),
         SettingsParameters());
     add("hud.rml", "Heads-up display", "", "", {"farming_panel", "farm_inv", "farm_crop"});
     add("window.rml", "Content window", "", "main_menu.rml");

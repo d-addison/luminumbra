@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../performance/shieldrt_gl_harness.h"
+#include "pass_resource_probe.h"
 #include "rendering/Camera.h"
 #include "rendering/DiagnosticDrawTable.h"
 #include "rendering/GBufferTargets.h"
@@ -56,15 +57,16 @@ struct MigrationGBuffer {
         ctx.internal_width = w;
         ctx.internal_height = h;
         ctx.registry = &registry;
+        ctx.gbuffer_fbo = target.target;
         ctx.time_seconds = 1.25f;
         ctx.set_gbuffer_depth_contract(ladder,
                                        camera.GetProjectionMatrix(24, 16),
                                        ladder ? glm::vec2(.025f, -.03f) : glm::vec2(0));
-        ctx.gbuffer_position = {target.position_texture};
-        ctx.gbuffer_depth = {target.depth_texture};
+        ctx.gbuffer_position = target.position();
+        ctx.fullscreen.sampled_depth = target.depth();
         glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
         glPixelStorei(GL_PACK_ALIGNMENT, 1);
-        glBindFramebuffer(GL_FRAMEBUFFER, target.fbo_id);
+        glBindFramebuffer(GL_FRAMEBUFFER, RenderProbe::Framebuffer(target));
         glViewport(0, 0, static_cast<GLsizei>(w), static_cast<GLsizei>(h));
         glDisable(GL_CULL_FACE);
         glDepthFunc(GL_GREATER);
@@ -88,12 +90,17 @@ struct MigrationGBuffer {
         glDisable(GL_BLEND);
         const std::array<float, 4> ground{1, 2, -4, .5f};
         const float depth = .025f;
-        glClearTexImage(target.position_texture, 0, GL_RGB, GL_FLOAT, ground.data());
-        glClearTexImage(target.normal_texture, 0, GL_RGBA, GL_UNSIGNED_BYTE, base.data());
-        glClearTexImage(target.albedo_texture, 0, GL_RGBA, GL_UNSIGNED_BYTE, base.data());
-        glClearTexImage(target.material_texture, 0, GL_RG, GL_FLOAT, ground.data());
-        glClearTexImage(target.motion_vector_texture, 0, GL_RG, GL_FLOAT, ground.data());
-        glClearTexImage(target.depth_texture, 0, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
+        glClearTexImage(
+            RenderProbe::Name(target, target.position()), 0, GL_RGB, GL_FLOAT, ground.data());
+        glClearTexImage(
+            RenderProbe::Name(target, target.normal()), 0, GL_RGBA, GL_UNSIGNED_BYTE, base.data());
+        glClearTexImage(
+            RenderProbe::Name(target, target.albedo()), 0, GL_RGBA, GL_UNSIGNED_BYTE, base.data());
+        glClearTexImage(
+            RenderProbe::Name(target, target.material()), 0, GL_RG, GL_FLOAT, ground.data());
+        glClearTexImage(
+            RenderProbe::Name(target, target.motion()), 0, GL_RG, GL_FLOAT, ground.data());
+        glClearTexImage(RenderProbe::DepthImage(target), 0, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
         if (diagnostics) {
             frame.emplace(surface, table, &forward);
             ASSERT_TRUE(frame->attach(target, {w, h}));
@@ -106,7 +113,9 @@ struct MigrationGBuffer {
             glClearTexImage(surface.texture(), 0, GL_RGBA_INTEGER, GL_UNSIGNED_INT, terrain.data());
             frame->detach();
             if (decal) {
-                ASSERT_TRUE(frame->attach_forward(target.fbo_id, target.position_texture, {w, h}));
+                ASSERT_TRUE(frame->attach_forward(RenderProbe::Framebuffer(target),
+                                                  RenderProbe::Name(target, target.position()),
+                                                  {w, h}));
                 frame->detach();
             }
         }
@@ -130,12 +139,15 @@ struct MigrationGBuffer {
 
     Pixels read_pixels() const {
         Pixels p{};
-        p.position = read<Position>(target.position_texture, GL_RGB, GL_HALF_FLOAT);
-        p.normal = read<Color>(target.normal_texture, GL_RGBA, GL_UNSIGNED_BYTE);
-        p.albedo = read<Color>(target.albedo_texture, GL_RGBA, GL_UNSIGNED_BYTE);
-        p.material = read<Pair>(target.material_texture, GL_RG, GL_HALF_FLOAT);
-        p.motion = read<Pair>(target.motion_vector_texture, GL_RG, GL_HALF_FLOAT);
-        p.depth = read<float>(target.depth_texture, GL_DEPTH_COMPONENT, GL_FLOAT);
+        p.position =
+            read<Position>(RenderProbe::Name(target, target.position()), GL_RGB, GL_HALF_FLOAT);
+        p.normal =
+            read<Color>(RenderProbe::Name(target, target.normal()), GL_RGBA, GL_UNSIGNED_BYTE);
+        p.albedo =
+            read<Color>(RenderProbe::Name(target, target.albedo()), GL_RGBA, GL_UNSIGNED_BYTE);
+        p.material = read<Pair>(RenderProbe::Name(target, target.material()), GL_RG, GL_HALF_FLOAT);
+        p.motion = read<Pair>(RenderProbe::Name(target, target.motion()), GL_RG, GL_HALF_FLOAT);
+        p.depth = read<float>(RenderProbe::DepthImage(target), GL_DEPTH_COMPONENT, GL_FLOAT);
         if (frame) {
             p.surface = read<Id>(surface.texture(), GL_RGBA_INTEGER, GL_UNSIGNED_INT);
             if (forward.texture())
@@ -187,7 +199,8 @@ struct MigrationGBuffer {
         EXPECT_EQ(actual, primitives);
         if (actual)
             ++draws;
-        EXPECT_EQ(state(GL_DRAW_FRAMEBUFFER_BINDING), static_cast<GLint>(target.fbo_id));
+        EXPECT_EQ(state(GL_DRAW_FRAMEBUFFER_BINDING),
+                  static_cast<GLint>(RenderProbe::Framebuffer(target)));
         EXPECT_EQ(state(GL_VERTEX_ARRAY_BINDING), 0);
         EXPECT_EQ(state(GL_DEPTH_FUNC), GL_GREATER);
         EXPECT_EQ(state(GL_DEPTH_WRITEMASK), decal ? GL_FALSE : GL_TRUE);

@@ -78,7 +78,8 @@ public:
         Deferred
     };
 
-    // Unknown callers stay synchronous; only ordinary interactive play opts in.
+    // Gameplay defaults to same-frame publication. The timing sweep can opt
+    // into the interactive path to measure deferred submission and adoption.
     struct RefreshPolicy {
         bool interactive = false;
         bool replay = false;
@@ -150,6 +151,9 @@ public:
     // the GPU path is off or already warmed. Call once before initialize.
     void prewarm_gpu_compute();
 
+    void populate_sky(RenderContext& ctx) const {
+        m_atmosphere.populate_sky(ctx);
+    }
     unsigned int transmittance_texture() const {
         return m_atmosphere.transmittance_texture();
     }

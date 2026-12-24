@@ -392,11 +392,11 @@ Next action: Identify the concrete missing feature and dependency, implement in 
 
 **New game foliage asset**
 
-Deliver newly authored foliage with source/provenance and composed game acceptance while preserving all 30,250 accepted Tree Small 02 leaf surfaces.
+Deliver newly authored foliage with source/provenance and composed game acceptance without third-party models.
 
 Origin: added. Parents: B02, G01, G03, G04. Priority: P2. Execution: **not_captured**. Approval: **pending**.
 
-Fixture: Deliver newly authored foliage with source/provenance and composed game acceptance while preserving all 30,250 accepted Tree Small 02 leaf surfaces. Author and version the fixture with GLB plus versioned sidecars and immutable generations.
+Fixture: Deliver newly authored foliage with source/provenance and composed game acceptance without third-party models. Author and version the fixture with GLB plus versioned sidecars and immutable generations.
 
 Source links:
 
@@ -424,7 +424,7 @@ Capture: **missing**. Implementation and a reproducible installed/native capture
 
 Acceptance checks:
 
-- Deliver newly authored foliage with source/provenance and composed game acceptance while preserving all 30,250 accepted Tree Small 02 leaf surfaces.
+- Deliver newly authored foliage with source/provenance and composed game acceptance without third-party models.
 - Meet the shared packet contract for every required variant and parent mapping.
 
 Source reconciliation at `945ecd295835a838eed0169ff709e7aabc134fa1`: Additional completion coverage. This row adds explicit coverage without replacing any original group; implementation and acceptance remain unfinished.

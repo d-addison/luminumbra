@@ -21,10 +21,6 @@
 
 namespace Luminumbra::Rendering {
 Rhi::FullscreenInputs RenderContext::fullscreen_inputs() const {
-    // Legacy GL callers can still supply a standalone VAO. Production
-    // builders capture all three bindings before entering the pass.
-    if (!fullscreen.quad && screen_quad_vao && registry)
-        return Rhi::Gl::Resources::fullscreen_inputs(*registry, screen_quad_vao);
     return fullscreen;
 }
 } // namespace Luminumbra::Rendering
@@ -620,6 +616,9 @@ private:
     }
     bool draw_static(const StaticBatch& batch) override {
         return Gl::draw_static(batch);
+    }
+    bool draw_static_casters(const StaticCasterBatch& batch) override {
+        return Gl::draw_static_casters(batch);
     }
     FoliageResult draw_foliage(const FoliageDraw& command) override {
         return valid_extent(command.extent) ? Gl::draw_foliage(command) : FoliageResult{};

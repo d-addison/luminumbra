@@ -57,7 +57,7 @@ public:
     // renderbuffer) and the standalone opaque-color copy are REGISTRY-OWNED. The
     // lightning scene-copy scratch (m_lightning_scene_copy) uses the same registry. It
     // is a lazily-sized strike-only scratch, not created here. The
-    // FrameBufferObject struct caches the owned ids so every reader is unchanged.
+    // FrameBufferObject struct captures the complete lighting attachment group.
     void init_lighting_fbo(RenderResourceRegistry& registry, u32 width, u32 height);
     void destroy_lighting_fbo(RenderResourceRegistry& registry);
     void reset_shader();

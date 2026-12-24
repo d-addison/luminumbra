@@ -5,12 +5,15 @@
 #include "components/InstinctComponents.h"
 #include "components/SimulationIdentityComponent.h"
 #include "systems/PhysicsSystem.h"
+#include "world/RegionPopulator.h"
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <set>
 #include <stdexcept>
+#include <utility>
 
 namespace Luminumbra::world {
 namespace {
@@ -26,8 +29,96 @@ void Demote(C::CreatureCoarseComponent& coarse, const Vec3& position) {
     coarse.y_mm = Millimetres(position.y);
     coarse.z_mm = Millimetres(position.z);
 }
-
 } // namespace
+
+void GameSession::PopulateActiveRegions() {
+    if (m_regionSchedule.activations.empty())
+        return;
+    auto& ledger = m_activeRegionLedger;
+    // Refuse an exhausted outbox before creating even the first entity in the batch.
+    constexpr auto topic = "region.activated";
+    const auto& activations = m_regionSchedule.activations;
+    if (activations.size() >
+        std::numeric_limits<std::uint64_t>::max() - m_simulationEventBus.next_sequence())
+        throw std::overflow_error("Simulation event sequence exhausted");
+    auto usage = m_simulationEventBus.pending_usage();
+    std::vector<std::string> payloads;
+    payloads.reserve(activations.size());
+    for (const auto key : activations) {
+        payloads.push_back(std::to_string(key.x) + "," + std::to_string(key.z) +
+                           (ledger.population_decided(key) ? ",wake" : ",first"));
+        usage.add(topic, payloads.back());
+    }
+
+    luminumbra::ai::DistantPopulation counts;
+    for (const auto entity : m_registry.view<C::CreatureRegionComponent>()) {
+        const auto& owner = m_registry.get<C::CreatureRegionComponent>(entity);
+        const auto species = m_registry.get<C::CreatureComponent>(entity).species_id;
+        if (!m_distantPolicy->TryAdd(counts, species, owner.owner_x, owner.owner_z))
+            throw std::invalid_argument("Invalid pre-activation creature roster");
+    }
+    const auto tick = ledger.tick();
+    m_regionCompletedWork.reserve(m_regionCompletedWork.size() + activations.size());
+    m_creatureOwners.reserve(m_creatureOwners.size() + activations.size());
+    const auto lives_in = [this](std::uint16_t id, const std::string& biome) {
+        const auto* species = m_speciesTable->Find(id);
+        if (!species)
+            throw std::invalid_argument("Missing regional founder species");
+        return species->lives_in(biome);
+    };
+    auto payload = payloads.begin();
+    for (const auto key : activations) {
+        const bool first = !ledger.population_decided(key);
+        std::vector<RegionPopulator::Founder> founders;
+        if (first) {
+            founders = RegionPopulator::Plan(
+                m_numericSeed, key, *m_distantPolicy, lives_in, *m_worldSystem, counts);
+        }
+        auto next = ledger.next_persistent_id();
+        if (founders.size() > ActiveRegionLedger::kPersistentIdLimit - next)
+            throw std::length_error("Regional founder identities exhausted");
+        std::vector<entt::entity> created;
+        created.reserve(founders.size());
+        try {
+            for (const auto& founder : founders) {
+                created.push_back(m_registry.create());
+                const auto* species = m_speciesTable->Find(founder.species);
+                if (!species)
+                    throw std::invalid_argument("Missing regional founder species");
+                luminumbra::ai::InstallFounderCreature(m_registry,
+                                                       created.back(),
+                                                       {.persistent_id = next++,
+                                                        .region = key,
+                                                        .tick = tick,
+                                                        .position = founder.position,
+                                                        .species = founder.species,
+                                                        .predator = species->predator,
+                                                        .female = founder.female});
+                // Use the promotion radius on first entry. The current owner stamp
+                // prevents a founder consuming a cadence before its first full tick.
+                EnterCoarseSimulation(created.back());
+            }
+            ledger.commit_activation(key, next, [&] {
+                m_simulationEventBus.publish(tick, topic, std::move(*payload), -1);
+            });
+        } catch (...) {
+            for (const auto entity : created)
+                m_registry.destroy(entity);
+            throw;
+        }
+        ++payload;
+        if (!created.empty()) {
+            // The scheduler already admitted this owner. Publish occupancy before
+            // starting another region, even if the next activation later fails.
+            const auto where =
+                std::lower_bound(m_creatureOwners.begin(), m_creatureOwners.end(), key);
+            if (where == m_creatureOwners.end() || *where != key)
+                m_creatureOwners.insert(where, key);
+            ledger.set_populated(key, true);
+            m_regionCompletedWork.push_back({.key = key, .entity_updates = created.size()});
+        }
+    }
+}
 
 bool GameSession::AdmitCreature(entt::entity entity) {
     if (!m_activeRegionsEnabled || !IsSimulationTickBoundary() || !m_registry.valid(entity) ||
@@ -197,6 +288,12 @@ Vec3 Velocity(const C::CreatureLocomotionStateComponent& state) {
 }
 } // namespace
 
+void GameSession::EnterCoarseSimulation(entt::entity entity) {
+    auto& state = m_registry.get<C::CreatureCoarseComponent>(entity);
+    CaptureNeeds(m_registry, entity, state);
+    Demote(state, m_registry.get<C::TransformComponent>(entity).position);
+}
+
 void GameSession::AdvanceCreatureRegions() {
     const auto anchors = SimulationAnchors();
     for (const auto entity : m_registry.view<C::CreatureComponent, C::CreatureRegionComponent>()) {
@@ -216,8 +313,7 @@ void GameSession::AdvanceCreatureRegions() {
             RestoreFull(m_registry, entity, state);
             state.tier = C::CreatureTier::Full;
         } else if (!full && state.tier == C::CreatureTier::Full) {
-            CaptureNeeds(m_registry, entity, state);
-            Demote(state, position);
+            EnterCoarseSimulation(entity);
         }
         state.transition = C::CreatureTransition::None;
     }

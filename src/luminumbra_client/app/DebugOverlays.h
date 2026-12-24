@@ -27,6 +27,10 @@ namespace luminumbra::core {
 class SystemConfig;
 }
 
+namespace Luminumbra::Client::Debug {
+struct GpuInspection;
+}
+
 namespace Luminumbra::Client::App {
 
 // Gameplay HUD and free-camera screenshots. Runs after render_frame and before the UI is
@@ -50,6 +54,9 @@ void DrawCreatureNameplates(ClientAppContext& app,
 
 // Registered widget contents; visibility/window ownership belongs to the registry.
 void DrawFarmDiagnosticsContents(ClientAppContext& app);
+void DrawGpuProfilerContents(Luminumbra::Rendering::RenderPipeline& renderPipeline,
+                             Luminumbra::Client::RmlUiManager* uiManager,
+                             const Debug::GpuInspection& inspection);
 void DrawGpuProfilerContents(Luminumbra::Rendering::RenderPipeline& renderPipeline,
                              Luminumbra::Client::RmlUiManager* uiManager);
 

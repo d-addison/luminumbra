@@ -53,6 +53,14 @@
       "reason": "Fake shader files the test writes into its own temporary directory."
     },
     {
+      "file": "test/rendering/pass_context_test.cpp",
+      "names": [
+        "probe.frag",
+        "probe.vert"
+      ],
+      "reason": "Fake shader files the test writes into its own temporary directory."
+    },
+    {
       "file": "test/rendering/render_smoke_test.cpp",
       "names": [
         "cache_parity.frag",

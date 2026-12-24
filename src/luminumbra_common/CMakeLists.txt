@@ -1,16 +1,46 @@
 # Include the list of source files for this library.
 include("${CMAKE_CURRENT_LIST_DIR}/sources.cmake")
 
+# Discovery is shared by the engine, standalone directory and headless tests.
+add_library(luminumbra_discovery STATIC
+    net/ServerDiscovery.cpp
+    net/DirectoryService.cpp
+    net/DirectoryExchange.cpp
+    net/DiscoveryHost.cpp
+    net/DiscoverySocket.cpp
+    net/ServerBrowser.cpp
+)
+target_include_directories(luminumbra_discovery PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+set_target_properties(luminumbra_discovery PROPERTIES POSITION_INDEPENDENT_CODE ON)
+if(WIN32)
+    target_link_libraries(luminumbra_discovery PUBLIC ws2_32)
+endif()
+luminumbra_configure_first_party_target(luminumbra_discovery)
+
+add_executable(luminumbra_directory net/DirectoryMain.cpp)
+target_link_libraries(luminumbra_directory PRIVATE luminumbra_discovery)
+luminumbra_configure_first_party_target(luminumbra_directory)
+
+# Ed25519 for mod package signatures; see vendor/monocypher/README.md.
+set(_monocypher "${CMAKE_SOURCE_DIR}/vendor/monocypher")
+add_library(luminumbra_monocypher OBJECT
+    "${_monocypher}/monocypher.c" "${_monocypher}/monocypher-ed25519.c")
+target_include_directories(luminumbra_monocypher SYSTEM PUBLIC "${_monocypher}")
+set_target_properties(luminumbra_monocypher PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
 # The engine compiles once, as objects. The composed archive and the engine-only
 # host hold the same object files, so neither can drift from the other.
 add_library(luminumbra_engine OBJECT ${COMMON_ENGINE_SOURCES})
 set_target_properties(luminumbra_engine PROPERTIES POSITION_INDEPENDENT_CODE ON)
+set_property(SOURCE mods/ModSignature.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${_monocypher}")
 # Composed hosts use the same implementations that standalone hosts import.
 target_link_libraries(luminumbra_engine PRIVATE
     Luminumbra::Runtime Luminumbra::SimulationClock Luminumbra::Commands Luminumbra::Fields)
 
 # Engine plus game policy: what the client, the server, tools and tests link.
-add_library(luminumbra_common STATIC ${COMMON_GAME_SOURCES})
+# Object files do not travel through a second library, so both users name monocypher's.
+add_library(luminumbra_common STATIC ${COMMON_GAME_SOURCES}
+    $<TARGET_OBJECTS:luminumbra_monocypher>)
 set_target_properties(luminumbra_common PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(luminumbra_common PUBLIC luminumbra_engine)
 target_link_libraries(luminumbra_common PRIVATE
@@ -20,7 +50,8 @@ target_link_libraries(luminumbra_common PRIVATE
 # program, used or not, so a leaked game reference is an undefined symbol at link time.
 add_executable(luminumbra_engine_headless
     "${CMAKE_SOURCE_DIR}/src/luminumbra_engine_host/HeadlessHost.cpp"
-    ${COMMON_ENGINE_ONLY_SOURCES})
+    ${COMMON_ENGINE_ONLY_SOURCES}
+    $<TARGET_OBJECTS:luminumbra_monocypher>)
 target_include_directories(luminumbra_engine_headless PRIVATE "${CMAKE_SOURCE_DIR}/src")
 target_link_libraries(luminumbra_engine_headless PRIVATE luminumbra_engine)
 
@@ -111,6 +142,7 @@ target_include_directories(luminumbra_engine SYSTEM PUBLIC
 
 target_link_libraries(luminumbra_engine PUBLIC
     luminumbra_profiler
+    luminumbra_discovery
     entt
     Jolt
     nlohmann_json

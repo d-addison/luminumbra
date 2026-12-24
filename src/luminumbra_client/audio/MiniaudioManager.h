@@ -1,6 +1,7 @@
 #pragma once
 
 #include "audio/AcousticEnvironmentEstimator.h"
+#include "audio/AcousticMaterialTable.h"
 #include "audio/AcousticOcclusion.h"
 #include "audio/AudioAcceptance.h"
 #include "audio/DiffuseReverb.h"
@@ -11,6 +12,7 @@
 #include <cstdint>
 #include <miniaudio.h>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <random>
 #include <unordered_map>
 #include <vector>
@@ -185,6 +187,10 @@ public:
                      BusId bus = BusId::Sfx) override;
     bool
     PlayOneShot2D(const AudioEventID& eventID, BusId bus = BusId::Sfx, float gain = 1.0f) override;
+    bool ScheduleThunder(const Systems::StrikeEvent& strike,
+                         float ground_y,
+                         const glm::vec3& listener,
+                         double elapsed_seconds) override;
     void PlayMusic(const AudioEventID& musicEventID) override;
     void StopMusic() override;
 
@@ -243,6 +249,7 @@ public:
     // World-replacement boundary: unbind so Update() cannot touch a freed PhysicsSystem.
     void DetachPhysicsSystem() override {
         SetPhysicsSystem(nullptr);
+        ClearThunder();
     }
     // Number of times the spatial-cluster physics binding actually changed (the
     // per-frame re-issue is not a change). Diagnostic; used by the regression test.
@@ -321,6 +328,10 @@ public:
     }
 
 private:
+    friend class HeadlessAudioHarness;
+    bool InitEngine(EngineInitializer initialize_engine, ma_engine_config capture_config);
+    void UpdateGraph(std::optional<float> block_seconds);
+
     ma_result LoadSoundResource(const std::string& path, ma_sound* sound, uint32_t flags);
     const AudioEventDefinition* GetEventDefinition(const AudioEventID& eventID);
     void ApplyEnvironmentalEffects(ma_sound* sound);
@@ -366,6 +377,11 @@ private:
         BusId bus = BusId::Sfx;
     };
     std::vector<OneShotVoice> m_oneShotSounds;
+
+    void ClearThunder();
+    struct ThunderSound;
+    std::vector<std::unique_ptr<ThunderSound>> m_thunderSounds;
+    Audio::AcousticMaterialTable m_thunderMaterials;
 
     struct PropSound {
         ma_audio_buffer buffer{};
@@ -420,7 +436,7 @@ private:
     float m_windStrength = 0.0f;
 
     // Echo and ambient reverb
-    ma_delay m_echoDelay;
+    ma_delay m_echoDelay{};
     bool m_echoInitialized = false;
 
     struct ReverbNode;

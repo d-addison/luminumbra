@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <string>
 #include <utility>
 
 namespace {
@@ -20,13 +21,12 @@ bool RuntimeTcpHost::Listen(const ServerCliOptions& options, std::uint32_t clien
     if (!clients || clients > kMaxClients || m_listener.IsListening())
         return false;
     const auto backlog = std::max(static_cast<int>(clients), static_cast<int>(kPendingLimit));
-    // Keep the default listener reachable on every interface. An explicit LAN address
-    // must bind successfully before it can be advertised to other machines.
-    const auto address = options.host == "127.0.0.1" ? "0.0.0.0" : options.host;
-    if (!m_listener.Listen(options.port, backlog, address) || !port()) {
-        LUMINUMBRA_CORE_ERROR("net-host: cannot listen on TCP {}:{}", address, options.port);
+    // An address must bind successfully before it can be advertised to other machines.
+    if (!m_listener.Listen(options.port, backlog, options.host) || !port()) {
+        LUMINUMBRA_CORE_ERROR("net-host: cannot listen on TCP {}:{}", options.host, options.port);
         return false;
     }
+    // The endpoint record needs an address that a client can dial.
     m_host = options.host == "0.0.0.0" ? "127.0.0.1" : options.host;
     m_slots.resize(clients);
     std::uint32_t id = 0;
@@ -34,8 +34,13 @@ bool RuntimeTcpHost::Listen(const ServerCliOptions& options, std::uint32_t clien
         slot.client_id = ++id;
 
     // Publish while the listener is live, including when the OS selected the port.
-    LUMINUMBRA_CORE_INFO(
-        "net-host: listening on TCP {}:{} for {} clients", m_host, port(), clients);
+    LUMINUMBRA_CORE_INFO("net-host: listening on TCP {}:{} for {} clients{}",
+                         options.host,
+                         port(),
+                         clients,
+                         options.host.starts_with("127.")
+                             ? " on this computer only (--host 0.0.0.0 accepts other computers)"
+                             : "");
     if (options.artifact_path.empty())
         return true;
     const std::filesystem::path path(options.artifact_path);
@@ -85,14 +90,19 @@ std::vector<RuntimeTcpClientSlot*> RuntimeTcpHost::Poll(const Luminumbra::Net::H
         Luminumbra::Net::HelloMsg hello;
         if (!Luminumbra::Net::DecodeHello(frame, hello) ||
             Luminumbra::Net::EncodeHello(hello) != frame) {
-            LUMINUMBRA_CORE_WARN("net-host: malformed or incompatible Hello");
+            const auto problem = Luminumbra::Net::UnsupportedHelloVersion(frame);
+            LUMINUMBRA_CORE_WARN("net-host: {}", problem.empty() ? "malformed Hello" : problem);
             continue;
         }
         if (!Luminumbra::Net::HelloMatches(expected, hello)) {
-            const auto* reason = expected.preset_content_hash != hello.preset_content_hash
-                                     ? luminumbra::ai::ContentMismatch(expected.preset_content_hash,
-                                                                       hello.preset_content_hash)
-                                     : "incompatible session identity";
+            const auto verdict =
+                Luminumbra::Net::NegotiateSessionProtocol(expected.protocol, hello.protocol);
+            const std::string reason =
+                !verdict.accepted ? verdict.reason
+                : expected.preset_content_hash != hello.preset_content_hash
+                    ? luminumbra::ai::ContentMismatch(expected.preset_content_hash,
+                                                      hello.preset_content_hash)
+                    : "incompatible session identity";
             LUMINUMBRA_CORE_WARN("net-host: {} for client {}", reason, hello.client_id);
             continue;
         }
@@ -113,6 +123,17 @@ std::vector<RuntimeTcpClientSlot*> RuntimeTcpHost::Poll(const Luminumbra::Net::H
     while (m_pending.size() > kPendingLimit)
         m_pending.pop_front();
     return joined;
+}
+
+Luminumbra::Net::ServerPopulation RuntimeTcpHost::Population() const {
+    const auto players = std::ranges::count_if(
+        m_slots, [](const RuntimeTcpClientSlot& slot) { return slot.transport != nullptr; });
+    // Only Poll fills a slot, and only for a remote connection, so none holds a bot. It gives a
+    // vacant slot to any matching Hello and reserves none for a returning player.
+    return {.players = static_cast<std::uint32_t>(players),
+            .max_players = static_cast<std::uint32_t>(m_slots.size()),
+            .bots = 0,
+            .admission = Luminumbra::Net::ServerAdmission::AcceptingNew};
 }
 
 std::uint32_t RuntimeTcpHost::Prune(Luminumbra::Net::ReplicationServer& server,

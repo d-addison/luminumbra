@@ -363,8 +363,8 @@ class RenderRunnerTests(unittest.TestCase):
         # the real loaders to accept the synthetic inputs on every success path.
         output = log.read_text(errors='replace', encoding="utf-8")
         self.assertIn('Static-model textures registered (3 models).', output)
-        for part in ('trunk', 'branches', 'leaves'):
-            self.assertIn(f"tree_small_02_{part}.lmesh' (3 verts, 3 indices)", output)
+        self.assertIn('Forest trees ready (3 variants).', output)
+        self.assertNotIn("The game's plant profiles are not in use", output)
         data = json.loads(artifact.read_bytes())
         _require_evidence(evidence_errors)
         return data
@@ -561,7 +561,7 @@ class RenderRunnerTests(unittest.TestCase):
         manifest = self.root / 'data/models/trees/tree_textures.json'
         document = json.loads(manifest.read_bytes())
         external = self.root / 'external.ltex'
-        shutil.copy2(self.root / document['models'][0]['albedo'], external)
+        external.write_bytes(b'outside the inventoried trees')
         document['models'][0]['albedo'] = (str(external) if absolute
                                            else 'data/../external.ltex')
         # The fixture may share a hard link with the source; replace its inode.

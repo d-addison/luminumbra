@@ -221,12 +221,7 @@ struct FakeDriver : FarVolumeGpuDriver {
             bad_call = true;
         const bool integer = attribute == FarVolumeVertexAttribute::Material;
         vaos[vao].attributes[std::size_t(attribute)] = {
-            vbo,
-            stride,
-            offset,
-            integer ? 1 : (attribute == FarVolumeVertexAttribute::Normal ? 2 : 3),
-            integer,
-            false};
+            vbo, stride, offset, integer ? 1 : 4, integer, false};
     }
     bool DrawIndexed(std::int32_t count) noexcept override {
         Step(Call::Draw);
@@ -370,14 +365,15 @@ TEST(FarVolumeGpuBackend, ExactStoresLayoutIndicesAndUniqueOwnership) {
                           mesh.indices.size() * sizeof(std::uint32_t)),
               0);
     const std::array<std::size_t, 3> offsets = {offsetof(FarTileVertex, position),
-                                                offsetof(FarTileVertex, normal),
+                                                kFarTileNormalAttributeOffset,
                                                 offsetof(FarTileVertex, material)};
     for (std::size_t i = 0; i < 3; ++i) {
         const auto& attribute = state.attributes[i];
         EXPECT_EQ(attribute.vbo, vbo);
         EXPECT_EQ(attribute.stride, sizeof(FarTileVertex));
         EXPECT_EQ(attribute.offset, offsets[i]);
-        EXPECT_EQ(attribute.components, i == 2 ? 1 : (i == 1 ? 2 : 3));
+        EXPECT_EQ(attribute.offset % 4, 0u);
+        EXPECT_EQ(attribute.components, i == 2 ? 1 : 4);
         EXPECT_EQ(attribute.integer, i == 2);
         EXPECT_TRUE(attribute.enabled);
     }

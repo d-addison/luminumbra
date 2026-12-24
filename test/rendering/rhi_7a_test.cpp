@@ -1,9 +1,14 @@
 #include "../performance/shieldrt_gl_harness.h"
 #include "core/IsolationConfig.h"
+#include "pass_resource_probe.h"
 #include "rendering/Camera.h"
+#include "rendering/FoliageSway.h"
 #include "rendering/RenderResourceRegistry.h"
 #include "rendering/Shader.h"
+#include "rendering/StaticCasters.h"
+#include "rendering/StaticTemporalView.h"
 #include "rendering/passes/GBufferPass.h"
+#include "rendering/passes/ShadowPass.h"
 #include "rendering/passes/StaticDrawPass.h"
 #include "rendering/rhi/DebugGroups.h"
 #include "rendering/rhi/Replay.h"
@@ -129,7 +134,7 @@ struct Scene {
     }
 
     void resize(const RenderView& view) {
-        if (pass.gbuffer().fbo_id)
+        if (RenderProbe::Framebuffer(pass.gbuffer()))
             pass.destroy_gbuffer(resources);
         ctx.screen_width = view.description().width;
         ctx.screen_height = view.description().height;
@@ -168,8 +173,13 @@ struct Scene {
         EXPECT_EQ(Rhi::debug_group_depth(), 0);
         ASSERT_EQ(diagnostic.complete(), !isolated);
         ASSERT_TRUE(diagnostic.snapshot_ready());
-        Panels::read_panels(
-            capture, label, ctx.screen_height, pass.gbuffer().fbo_id, targets, table, isolated);
+        Panels::read_panels(capture,
+                            label,
+                            ctx.screen_height,
+                            RenderProbe::Framebuffer(pass.gbuffer()),
+                            targets,
+                            table,
+                            isolated);
     }
 };
 
@@ -296,7 +306,7 @@ TEST(RhiMigration, StaticRejectsPartialBatch) {
         restored();
         trace.events.clear();
         auto wrong = target;
-        wrong.normal_texture = target.albedo_texture;
+        wrong.images[1] = target.albedo();
         EXPECT_THROW(pass.Render(view, snapshot, wrong), std::invalid_argument);
         EXPECT_TRUE(trace.events.empty());
         restored();
@@ -314,5 +324,252 @@ TEST(RhiMigration, StaticRejectsPartialBatch) {
     glDeleteVertexArrays(1, &vao);
     DestroyGBufferTargets(target, registry);
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+// A world caller resolves over time and skips what the camera cannot see.
+TEST(RhiMigration, StaticDrawsReportCameraMotionAndSkipHiddenPlacements) {
+    luminumbra_shieldrt::HiddenGlContext context("authored-temporal");
+    ASSERT_TRUE(context.ready()) << context.error();
+    const auto view = Panels::view(32);
+    auto snapshot = std::make_shared<StaticDrawSnapshot>(*Panels::panels());
+    for (auto& draw : snapshot->draws)
+        draw.world_bounds = {{draw.model[12] - 1, -1, draw.model[14] - 3},
+                             {draw.model[12] + 1, 1, draw.model[14] - 3}};
+    snapshot->draws[2].key.instance_id = "right";
+    auto away = snapshot->draws[2];
+    away.key.instance_id = "away";
+    away.model[12] = 40;
+    away.world_bounds = {{39, -1, -3}, {41, 1, -3}};
+    snapshot->draws.push_back(away);
+    std::swap(snapshot->draws[2], snapshot->draws[3]); // Keep each placement contiguous.
+
+    RenderResourceRegistry registry;
+    GBuffer target;
+    CreateGBufferTargets(target, registry, 64, 32, true);
+    glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
+    glViewport(0, 0, 64, 32);
+    const auto motion = [&](const StaticDrawPass::CallerState* caller, StaticDrawStats& stats) {
+        glBindFramebuffer(GL_FRAMEBUFFER, RenderProbe::Framebuffer(target));
+        glDepthMask(GL_TRUE);
+        glClearDepth(0);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        StaticDrawPass pass(LUMINUMBRA_SOURCE_ROOT);
+        stats = pass.Render(view, snapshot, target, false, caller);
+        std::vector<glm::vec2> pixels(64u * 32u);
+        glGetTextureImage(RenderProbe::Name(target, target.motion()),
+                          0,
+                          GL_RG,
+                          GL_FLOAT,
+                          static_cast<GLsizei>(pixels.size() * sizeof(glm::vec2)),
+                          pixels.data());
+        return pixels[16 * 64 + 48]; // The right panel.
+    };
+
+    StaticDrawStats all, some;
+    StaticDrawPass::CallerState caller{};
+    caller.draw_framebuffer = RenderProbe::Framebuffer(target);
+    EXPECT_EQ(motion(&caller, all), glm::vec2(0));
+    EXPECT_EQ(all.draws, 5u);
+    EXPECT_EQ(all.culled, 0u);
+
+    // The camera moved by a tenth of the half width since the last frame.
+    const glm::vec2 jitter{.02f, -.01f};
+    const auto current = glm::make_mat4(view.projection().data());
+    auto raster = current;
+    raster[3][0] += jitter.x;
+    raster[3][1] += jitter.y;
+    auto previous = current;
+    previous[3][0] += .1f;
+    caller.temporal = StaticTemporalView{raster, previous, jitter};
+    caller.frustum_cull = true;
+    const auto moved = motion(&caller, some);
+    EXPECT_NEAR(moved.x, -.1f, 1e-3f);
+    EXPECT_NEAR(moved.y, 0, 1e-3f);
+    EXPECT_EQ(some.draws, 4u);
+    EXPECT_EQ(some.culled, 1u);
+    EXPECT_EQ(some.indices, 24u);
+    EXPECT_EQ(some.model_detail.lod_histogram[0], 2u) << "one count for each visible placement";
+    DestroyGBufferTargets(target, registry);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(RhiMigration, StaticCastersAreTheNearestSolidDrawsWithinTheBudget) {
+    auto snapshot = *Panels::panels();
+    snapshot.draws.resize(3);
+    const auto put = [&](std::size_t index, double x) {
+        snapshot.draws[index].world_bounds = {{x - 1, 0, -1}, {x + 1, 1, 1}};
+    };
+    put(0, 30);
+    put(1, 5);
+    put(2, 41); // Its near side is exactly at the limit.
+    const auto select = [&](std::size_t instances, std::size_t groups) {
+        return SelectStaticCasters(snapshot, {0, 100, 0}, {40, instances, groups});
+    };
+    auto groups = select(8, 8);
+    ASSERT_EQ(groups.size(), 3u) << "height does not count";
+    EXPECT_EQ(groups[0].material, snapshot.draws[1].material) << "nearest first";
+    EXPECT_TRUE(groups[1].reversed);
+    EXPECT_FLOAT_EQ(groups[2].models.at(0)[3][0], 2);
+    EXPECT_EQ(select(2, 8).size(), 2u);
+    EXPECT_EQ(select(8, 1).size(), 1u);
+    EXPECT_TRUE(select(0, 8).empty());
+
+    put(2, 41.5);
+    EXPECT_EQ(select(8, 8).size(), 2u) << "out of reach";
+
+    snapshot.draws[2] = snapshot.draws[1];
+    put(2, 6);
+    groups = select(8, 8);
+    ASSERT_EQ(groups.size(), 2u) << "one mesh and material make one instanced draw";
+    EXPECT_EQ(groups[0].models.size(), 2u);
+
+    auto glass = std::make_shared<StaticMaterial>(*snapshot.draws[1].material);
+    glass->alpha_mode = StaticAlphaMode::Blend;
+    snapshot.draws[1].material = snapshot.draws[2].material = glass;
+    EXPECT_EQ(select(8, 8).size(), 1u) << "glass casts no solid shadow";
+}
+
+TEST(RhiMigration, StaticCastersDrawResidentPanelsIntoTheNearCascades) {
+    luminumbra_shieldrt::HiddenGlContext context("authored-casters");
+    ASSERT_TRUE(context.ready()) << context.error();
+    auto snapshot = std::make_shared<StaticDrawSnapshot>(*Panels::panels());
+    snapshot->draws.resize(3); // A mirrored opaque, a cutout and a two-sided panel.
+    auto swaying = std::make_shared<StaticMesh>(*snapshot->draws[2].mesh);
+    swaying->identity += "/wind";
+    swaying->wind.assign(swaying->vertices.size(), {255, 128, 255, 64});
+    snapshot->draws[2].mesh = swaying;
+    const auto groups = SelectStaticCasters(*snapshot, {}, {40, 8, 8});
+    ASSERT_EQ(groups.size(), 3u);
+
+    constexpr int resolution = 16, layer_pixels = resolution * resolution;
+    RenderResourceRegistry registry;
+    ShadowPass shadow;
+    shadow.shadow_map().resolution = resolution;
+    shadow.init_shader(LUMINUMBRA_SOURCE_ROOT);
+    ASSERT_TRUE(shadow.init_shadow_map(registry));
+    shadow.set_tree_casters_enabled(true);
+    StaticDrawPass authored(LUMINUMBRA_SOURCE_ROOT);
+    std::size_t drawn = 0;
+    shadow.set_tree_caster_draw([&](Shader& caster, int) {
+        for (const auto& group : groups)
+            drawn += authored.DrawCasters(caster.handle(), group);
+    });
+    ShadowPassInput input;
+    // The light looks along +Z, at the back faces that casters draw. World X runs right to left.
+    input.light_space_matrices.assign(
+        ShadowMap::CASCADE_COUNT,
+        glm::orthoRH_NO(-4.f, 4.f, -2.f, 2.f, -9.f, 9.f) *
+            glm::mat4({-1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, -1, 0}, {0, 0, 0, 1}));
+    input.submit_terrain = [](const glm::vec4*) {
+        return TerrainSubmitStats{};
+    };
+    std::vector<float> depth(layer_pixels * ShadowMap::CASCADE_COUNT);
+    const auto run = [&] {
+        drawn = 0;
+        ++input.frame_index;
+        shadow.execute_external({}, input);
+        glGetTextureImage(shadow.shadow_map().depth_texture_array,
+                          0,
+                          GL_DEPTH_COMPONENT,
+                          GL_FLOAT,
+                          static_cast<GLsizei>(depth.size() * sizeof(float)),
+                          depth.data());
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    };
+    const auto casts = [&](int cascade, int column) {
+        return depth[static_cast<std::size_t>(cascade * layer_pixels + 8 * resolution + column)] <
+               1.0f;
+    };
+    run();
+    EXPECT_EQ(drawn, 0u) << "a caster never uploads a mesh";
+    EXPECT_FALSE(casts(0, 4));
+
+    GBuffer target;
+    CreateGBufferTargets(target, registry, 64, 32, true);
+    glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
+    glViewport(0, 0, 64, 32);
+    ASSERT_EQ(authored.Render(Panels::view(32), snapshot, target).draws, 3u);
+    glClipControl(GL_LOWER_LEFT, GL_NEGATIVE_ONE_TO_ONE);
+    run();
+    EXPECT_EQ(drawn, 3u * kTreeCasterCascades);
+    for (int cascade = 0; cascade < ShadowMap::CASCADE_COUNT; ++cascade) {
+        SCOPED_TRACE(cascade);
+        const bool near = cascade < kTreeCasterCascades;
+        EXPECT_EQ(casts(cascade, 12), near) << "mirrored panel";
+        EXPECT_EQ(casts(cascade, 7), near) << "the solid half of the cutout";
+        EXPECT_FALSE(casts(cascade, 9)) << "the clear half of the cutout";
+        EXPECT_EQ(casts(cascade, 4), near) << "two-sided panel";
+        EXPECT_FALSE(casts(cascade, 0)) << "open ground";
+    }
+    // The swaying panel draws last, with the strength of the visible mesh.
+    const auto program = shadow.caster_shader()->Id();
+    GLint wind = 0;
+    GLfloat strength = 0;
+    glGetUniformiv(program, glGetUniformLocation(program, "u_hasWind"), &wind);
+    glGetUniformfv(program, glGetUniformLocation(program, "u_windStrength"), &strength);
+    EXPECT_EQ(wind, 1);
+    EXPECT_FLOAT_EQ(strength, StaticWind{}.strength);
+    shadow.destroy_shadow_map(registry);
+}
+
+TEST(RhiMigration, StaticWindSwaysLikeCanopiesAndReportsItsMotion) {
+    luminumbra_shieldrt::HiddenGlContext context("authored-wind");
+    ASSERT_TRUE(context.ready()) << context.error();
+    const auto view = Panels::view(32);
+    auto snapshot = std::make_shared<StaticDrawSnapshot>(*Panels::panels());
+    // The right panel sways. The other panels carry no weights and stand still.
+    const auto right = snapshot->draws[2].model;
+    auto mesh = std::make_shared<StaticMesh>(*snapshot->draws[2].mesh);
+    mesh->identity += "/wind";
+    mesh->wind.assign(mesh->vertices.size(), {255, 128, 255, 64});
+    snapshot->draws[2].mesh = mesh;
+
+    RenderResourceRegistry registry;
+    GBuffer target;
+    CreateGBufferTargets(target, registry, 64, 32, true);
+    glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
+    glViewport(0, 0, 64, 32);
+    StaticDrawPass::CallerState caller{};
+    caller.draw_framebuffer = target.fbo_id;
+    const auto projection = glm::make_mat4(view.projection().data());
+    caller.temporal = StaticTemporalView{projection, projection, {}};
+    const auto motion = [&](int column) {
+        glBindFramebuffer(GL_FRAMEBUFFER, target.fbo_id);
+        glDepthMask(GL_TRUE);
+        glClearDepth(0);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        StaticDrawPass pass(LUMINUMBRA_SOURCE_ROOT);
+        EXPECT_EQ(pass.Render(view, snapshot, target, false, &caller).draws,
+                  snapshot->draws.size());
+        std::vector<glm::vec2> pixels(64u * 32u);
+        glGetTextureImage(target.motion_vector_texture,
+                          0,
+                          GL_RG,
+                          GL_FLOAT,
+                          static_cast<GLsizei>(pixels.size() * sizeof(glm::vec2)),
+                          pixels.data());
+        return pixels[16 * 64 + column];
+    };
+    EXPECT_EQ(motion(48), glm::vec2(0)) << "no wind clock";
+
+    caller.wind = StaticWind{1.0f, 0.4f, 1.0f};
+    const TreeWindParams weights{.instance_origin_xz = {right[12], right[14]},
+                                 .wind_weights = {1, 128 / 255.0f, 1, 64 / 255.0f},
+                                 .wind_strength = 1,
+                                 .has_wind = true};
+    const auto sway = [&](float time) {
+        return EvaluateTreeWindSway({}, weights, time).x;
+    };
+    const float expected = projection[0][0] * (sway(1.0f) - sway(0.4f));
+    ASSERT_GT(std::abs(expected), 1e-3f);
+    EXPECT_NEAR(motion(48).x, expected, 1e-4f);
+    EXPECT_EQ(motion(16), glm::vec2(0));
+
+    mesh->wind.pop_back();
+    mesh->identity += "/short";
+    EXPECT_THROW(motion(48), std::exception);
+    DestroyGBufferTargets(target, registry);
 }
 } // namespace

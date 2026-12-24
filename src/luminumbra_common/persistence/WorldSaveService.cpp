@@ -1,15 +1,18 @@
 #include "WorldSaveService.h"
 #include "AuthorityContributor.h"
 #include "CreatedWorldArtifacts.h"
+#include "ExploredAreaPersistence.h"
 #include "PublicationFilesystem.h"
 #include "RecoveryDurability.h"
 #include "RegionFileWriteGuard.h"
 #include "RegionWriteWatch.h"
 #include "ReplacementOutputFile.h"
+#include "SaveFormatRegistry.h"
 #include "SimulationPendingState.h"
 #include "TraceFieldPersistence.h"
 #include "WorldSaveEncoding.h"
 #include "containers/ContainerPersistence.h"
+#include "core/Crc32.h"
 #include "core/Profiler.h"
 #include "core/SystemConfig.h"
 #include "systems/WeatherSystem.h"
@@ -503,15 +506,13 @@ constexpr const char* kWorldStateFileName = "world-state.json";
 constexpr const char* kWorldStateBackupFileName = "world-state.json.bak";
 constexpr const char* kRegionDirectoryName = "region";
 constexpr const char* kWorldManifestFileName = "world-manifest.json";
-constexpr const char* kWorldManifestSchema = "luminumbra.persistence.world_manifest.v1";
-constexpr const char* kIndexedWorldManifestSchema = "luminumbra.persistence.world_manifest.v2";
+constexpr const char* kWorldManifestSchema = FormatGate::kManifestSchema;
+constexpr const char* kIndexedWorldManifestSchema = FormatGate::kIndexedSchema;
 constexpr const char* kRegionFileExtension = ".lmr";
 
 // Container constants (the deterministic runtime contract section 3).
-constexpr char kRegionMagic[4] = {'L', 'M', 'R', '1'};
 constexpr std::uint16_t kRegionVersion = WorldSaveService::kContainerVersion;
-// Header: magic u32 | version u16 | record_count u16.
-constexpr std::size_t kRegionFileHeaderSize = 8;
+static_assert(kRegionVersion == FormatGate::kRegionRevision);
 // Record header: u64 id | u8 lod_level | u8 flags | u32 uncompressed_size |
 // u32 compressed_size.
 constexpr std::size_t kRecordHeaderSize = 18;
@@ -760,16 +761,6 @@ std::atomic<std::size_t>& WaitingSaveWriters() {
 }
 
 using SaveGuard = WorldSaveService::SaveOwnership;
-
-// One record of an LMR1 region file kept in its on-disk (compressed) form so
-// untouched records survive a merge byte-for-byte without a decode pass.
-struct RegionRecord {
-    std::uint64_t id = 0;
-    std::uint8_t lod_level = 0;
-    std::uint8_t flags = 0;
-    std::uint32_t uncompressed_size = 0;
-    std::string compressed_payload;
-};
 
 int FloorDiv(int value, int divisor) {
     const int quotient = value / divisor;
@@ -3236,6 +3227,110 @@ struct AuthorityReadScratch {
     const std::uint64_t initial_retained;
 };
 
+template<typename Input>
+std::string ReadRegionData(const Input& input,
+                           std::uint64_t file_size,
+                           FormatGate gate,
+                           std::vector<RegionRecord>& records,
+                           const std::stop_token& stop,
+                           AuthorityReadBudget* budget) {
+    std::array<char, FormatGate::kStablePrefix + 2> header{};
+    const auto header_size = gate.prefix_size() + 2;
+    const auto available =
+        static_cast<std::size_t>(std::min<std::uint64_t>(file_size, header_size));
+    if (!input.read_exact(header.data(), available, stop))
+        return "truncated region file header";
+    std::uint32_t checksum = 0;
+    const std::string_view bytes(header.data(), available);
+    const auto* control = reinterpret_cast<const unsigned char*>(header.data());
+    if (!gate.stable() && available != header_size)
+        return "truncated region file header";
+    if (auto error = gate.ReadPrefix(SaveArtifact::Region, bytes, checksum); !error.empty())
+        return error;
+    if (available != header_size)
+        return "truncated region file header";
+    const auto count = ReadU16(control + gate.prefix_size());
+    if (budget && !AuthorityReadBudget::Charge(count, budget->limits.headers, budget->headers))
+        return "authority record or header limit exceeded";
+    const std::size_t manifest_bytes = static_cast<std::size_t>(count) * kRecordHeaderSize;
+    if (file_size < header_size + manifest_bytes)
+        return "region file record manifest is truncated";
+    // u16 count bounds this manifest to 65535 * 18 bytes.
+    if (budget) {
+        budget->charge_storage(file_size, 2);
+        budget->charge_storage(count, sizeof(RegionRecord) + 256);
+    }
+    std::string manifest(manifest_bytes, '\0');
+    if (!input.read_exact(manifest.data(), manifest.size(), stop))
+        return "region file record manifest is truncated";
+    Core::Crc32Accumulator crc;
+    if (gate.stable()) {
+        crc.Update(header.data() + gate.prefix_size(), 2);
+        crc.Update(manifest.data(), manifest.size());
+    }
+    std::vector<RegionRecord> candidate(count);
+    std::set<std::pair<u8, u64>> keys;
+    std::uint64_t payload_bytes = 0;
+    std::uint64_t work_bytes = 0;
+    for (std::size_t index = 0; index < count; ++index) {
+        if (stop.stop_requested())
+            return "Saved-world validation cancelled.";
+        const auto* entry =
+            reinterpret_cast<const unsigned char*>(manifest.data()) + index * kRecordHeaderSize;
+        auto& record = candidate[index];
+        record.id = ReadU64(entry);
+        record.lod_level = entry[8];
+        record.flags = entry[9];
+        if (budget && (record.lod_level != 0 || (record.flags & kRecordFlagEdited) != 0u) &&
+            !AuthorityReadBudget::Charge(1, budget->limits.records, budget->records))
+            return "authority record limit exceeded";
+        record.uncompressed_size = ReadU32(entry + 10);
+        const auto compressed_size = ReadU32(entry + 14);
+        if (record.lod_level > 2 || (record.flags & ~3u) != 0u ||
+            !keys.emplace(record.lod_level, record.id).second)
+            return "corrupt or unknown region record header";
+        if (record.uncompressed_size == 0 ||
+            record.uncompressed_size > SavedInputLimits::kRegionRecordBytes ||
+            compressed_size == 0 || compressed_size > SavedInputLimits::kRegionCompressedBytes ||
+            record.uncompressed_size > SavedInputLimits::kRegionReadWorkBytes - work_bytes)
+            return "Saved-input admission refused: region record or aggregate exceeds "
+                   "compatibility limit";
+        work_bytes += record.uncompressed_size;
+        if (compressed_size > SavedInputLimits::kRegionCompressedAggregateBytes - payload_bytes)
+            return "Saved-input admission refused: region compressed aggregate exceeds "
+                   "compatibility limit";
+        payload_bytes += compressed_size; // u16 * bounded u32 fits u64.
+    }
+    if (budget && (work_bytes > budget->limits.decoded_member_bytes ||
+                   !AuthorityReadBudget::Charge(
+                       work_bytes, budget->limits.decoded_total_bytes, budget->decoded)))
+        return "authority decoded byte limit exceeded";
+    const auto available_payload_bytes = file_size - header_size - manifest_bytes;
+    if (payload_bytes > available_payload_bytes)
+        return "region record payload is truncated: payload lengths do not match file size";
+    if (payload_bytes != available_payload_bytes)
+        return "region file payload lengths do not match file size";
+    // All declared sizes and aggregate decompression work pass before any payload allocation.
+    for (std::size_t index = 0; index < count; ++index) {
+        if (stop.stop_requested())
+            return "Saved-world validation cancelled.";
+        const auto* entry =
+            reinterpret_cast<const unsigned char*>(manifest.data()) + index * kRecordHeaderSize;
+        auto& payload = candidate[index].compressed_payload;
+        payload.resize(ReadU32(entry + 14));
+        if (!input.read_exact(payload.data(), payload.size(), stop))
+            return "truncated region record payload";
+        if (gate.stable())
+            crc.Update(payload.data(), payload.size());
+    }
+    if (gate.stable() && crc.Value() != checksum)
+        return "LMR1 region CRC mismatch";
+    if (!input.at_end(stop))
+        return "region file has trailing bytes after the last record";
+    records = std::move(candidate);
+    return {};
+}
+
 bool ReadRegionFile(const std::filesystem::path& path,
                     std::vector<RegionRecord>& out_records,
                     std::vector<std::string>* errors,
@@ -3269,7 +3364,6 @@ bool ReadRegionFile(const std::filesystem::path& path,
     if (budget && (!input.version(before) || (expected_version && before != *expected_version)))
         return refuse("authority member identity changed or unreadable");
     std::uint64_t file_size = 0;
-    std::array<char, kRegionFileHeaderSize> header{};
     if (!input.length(file_size))
         return refuse("Saved-input admission refused: unreadable or non-regular region file");
     if (!SavedInputLimits::RegionFileLengthAllowed(file_size))
@@ -3280,88 +3374,14 @@ bool ReadRegionFile(const std::filesystem::path& path,
                        file_size, budget->limits.compressed_total_bytes, budget->compressed) ||
                    !AuthorityReadBudget::Charge(1, budget->limits.headers, budget->headers)))
         return refuse("authority compressed byte or header limit exceeded");
-    if (!input.read_exact(header.data(), header.size(), stop))
-        return refuse("truncated region file header");
-    if (std::memcmp(header.data(), kRegionMagic, sizeof(kRegionMagic)) != 0)
-        return refuse("region file is missing the LMR1 magic");
-    const auto* control = reinterpret_cast<const unsigned char*>(header.data());
-    const auto version = ReadU16(control + 4);
-    if (version < kRegionVersion) {
-        AddError(errors, WorldSaveService::kObsoleteWorldMessage);
+    std::vector<RegionRecord> candidate;
+    const auto error = ReadRegionData(input, file_size, FormatGate{}, candidate, stop, budget);
+    if (error == WorldSaveService::kObsoleteWorldMessage) {
+        AddError(errors, error);
         return false;
     }
-    if (version > kRegionVersion)
-        return refuse("unsupported future LMR1 container version " + std::to_string(version));
-    const auto count = ReadU16(control + 6);
-    if (budget && !AuthorityReadBudget::Charge(count, budget->limits.headers, budget->headers))
-        return refuse("authority record or header limit exceeded");
-    const std::size_t manifest_bytes = static_cast<std::size_t>(count) * kRecordHeaderSize;
-    if (file_size < kRegionFileHeaderSize + manifest_bytes)
-        return refuse("region file record manifest is truncated");
-    // The 8-byte control is validated before buffering anything proportional.
-    // u16 count bounds this manifest to 65535 * 18 bytes.
-    if (budget) {
-        budget->charge_storage(file_size, 2);
-        budget->charge_storage(count, sizeof(RegionRecord) + 256);
-    }
-    std::string manifest(manifest_bytes, '\0');
-    if (!input.read_exact(manifest.data(), manifest.size(), stop))
-        return refuse("region file record manifest is truncated");
-    std::vector<RegionRecord> candidate(count);
-    std::set<std::pair<u8, u64>> keys;
-    std::uint64_t payload_bytes = 0;
-    std::uint64_t work_bytes = 0;
-    for (std::size_t index = 0; index < count; ++index) {
-        if (stop.stop_requested())
-            return refuse("Saved-world validation cancelled.");
-        const auto* entry =
-            reinterpret_cast<const unsigned char*>(manifest.data()) + index * kRecordHeaderSize;
-        auto& record = candidate[index];
-        record.id = ReadU64(entry);
-        record.lod_level = entry[8];
-        record.flags = entry[9];
-        if (budget && (record.lod_level != 0 || (record.flags & kRecordFlagEdited) != 0u) &&
-            !AuthorityReadBudget::Charge(1, budget->limits.records, budget->records))
-            return refuse("authority record limit exceeded");
-        record.uncompressed_size = ReadU32(entry + 10);
-        const auto compressed_size = ReadU32(entry + 14);
-        if (record.lod_level > 2 || (record.flags & ~3u) != 0u ||
-            !keys.emplace(record.lod_level, record.id).second)
-            return refuse("corrupt or unknown region record header");
-        if (record.uncompressed_size == 0 ||
-            record.uncompressed_size > SavedInputLimits::kRegionRecordBytes ||
-            compressed_size == 0 || compressed_size > SavedInputLimits::kRegionCompressedBytes ||
-            record.uncompressed_size > SavedInputLimits::kRegionReadWorkBytes - work_bytes)
-            return refuse("Saved-input admission refused: region record or aggregate exceeds "
-                          "compatibility limit");
-        work_bytes += record.uncompressed_size;
-        if (compressed_size > SavedInputLimits::kRegionCompressedAggregateBytes - payload_bytes)
-            return refuse("Saved-input admission refused: region compressed aggregate exceeds "
-                          "compatibility limit");
-        payload_bytes += compressed_size; // u16 * bounded u32 fits u64.
-    }
-    if (budget && (work_bytes > budget->limits.decoded_member_bytes ||
-                   !AuthorityReadBudget::Charge(
-                       work_bytes, budget->limits.decoded_total_bytes, budget->decoded)))
-        return refuse("authority decoded byte limit exceeded");
-    const auto available_payload_bytes = file_size - kRegionFileHeaderSize - manifest_bytes;
-    if (payload_bytes > available_payload_bytes)
-        return refuse("region record payload is truncated: payload lengths do not match file size");
-    if (payload_bytes != available_payload_bytes)
-        return refuse("region file payload lengths do not match file size");
-    // All declared sizes and aggregate decompression work pass before any payload allocation.
-    for (std::size_t index = 0; index < count; ++index) {
-        if (stop.stop_requested())
-            return refuse("Saved-world validation cancelled.");
-        const auto* entry =
-            reinterpret_cast<const unsigned char*>(manifest.data()) + index * kRecordHeaderSize;
-        auto& payload = candidate[index].compressed_payload;
-        payload.resize(ReadU32(entry + 14));
-        if (!input.read_exact(payload.data(), payload.size(), stop))
-            return refuse("truncated region record payload");
-    }
-    if (!input.at_end(stop))
-        return refuse("region file has trailing bytes after the last record");
+    if (!error.empty())
+        return refuse(error);
     SavedInputFile::Version after{};
     if (budget && (!input.version(after) || before != after))
         return refuse("authority member changed during read");
@@ -3413,6 +3433,45 @@ bool CreatePayloadDirectory(const std::filesystem::path& destination,
     return false;
 }
 
+std::string RegionHeader(const std::vector<RegionRecord>& records, FormatGate gate) {
+    std::string header;
+    header.reserve(gate.prefix_size() + 2 + records.size() * kRecordHeaderSize);
+    header.resize(gate.prefix_size());
+    AppendU16(header, static_cast<std::uint16_t>(records.size()));
+    for (const auto& record : records) {
+        AppendU64(header, record.id);
+        header.push_back(static_cast<char>(record.lod_level));
+        header.push_back(static_cast<char>(record.flags));
+        AppendU32(header, record.uncompressed_size);
+        AppendU32(header, static_cast<std::uint32_t>(record.compressed_payload.size()));
+    }
+    Core::Crc32Accumulator crc;
+    if (gate.stable()) {
+        crc.Update(header.data() + gate.prefix_size(), header.size() - gate.prefix_size());
+        for (const auto& record : records)
+            crc.Update(record.compressed_payload.data(), record.compressed_payload.size());
+    }
+    header.replace(0, gate.prefix_size(), gate.Prefix(SaveArtifact::Region, crc.Value()));
+    return header;
+}
+
+bool SerializeRegion(const std::vector<RegionRecord>& records,
+                     FormatGate gate,
+                     std::string& bytes) {
+    std::size_t total_bytes = gate.prefix_size() + 2 + records.size() * kRecordHeaderSize;
+    for (const auto& record : records) {
+        if (record.compressed_payload.size() > bytes.max_size() - total_bytes)
+            return false;
+        total_bytes += record.compressed_payload.size();
+    }
+    auto candidate = RegionHeader(records, gate);
+    candidate.reserve(total_bytes);
+    for (const auto& record : records)
+        candidate.append(record.compressed_payload);
+    bytes = std::move(candidate);
+    return true;
+}
+
 bool WriteRegionFile(const std::filesystem::path& path,
                      std::vector<RegionRecord>& records,
                      std::vector<std::string>* errors,
@@ -3429,34 +3488,15 @@ bool WriteRegionFile(const std::filesystem::path& path,
     });
 
     std::string bytes;
-    std::size_t total_bytes = kRegionFileHeaderSize + records.size() * kRecordHeaderSize;
-    for (const RegionRecord& record : records) {
-        if (record.compressed_payload.size() > std::numeric_limits<std::uint32_t>::max() ||
-            record.compressed_payload.size() > bytes.max_size() - total_bytes) {
-            AddError(errors,
-                     "region file exceeds the serializable size limit: " +
-                         Filesystem::GenericUtf8PathString(path));
-            return false;
-        }
-        total_bytes += record.compressed_payload.size();
+    if (!SerializeRegion(records, FormatGate{}, bytes)) {
+        AddError(errors,
+                 "region file exceeds the serializable size limit: " +
+                     Filesystem::GenericUtf8PathString(path));
+        return false;
     }
-    bytes.reserve(total_bytes);
-
-    bytes.append(kRegionMagic, sizeof(kRegionMagic));
-    AppendU16(bytes, kRegionVersion);
-    AppendU16(bytes, static_cast<std::uint16_t>(records.size()));
     std::uint64_t owners_rewritten = 0;
-    for (const RegionRecord& record : records) {
+    for (const auto& record : records)
         owners_rewritten += record.lod_level == 0 ? 1u : 0u;
-        AppendU64(bytes, record.id);
-        bytes.push_back(static_cast<char>(record.lod_level));
-        bytes.push_back(static_cast<char>(record.flags));
-        AppendU32(bytes, record.uncompressed_size);
-        AppendU32(bytes, static_cast<std::uint32_t>(record.compressed_payload.size()));
-    }
-    for (const RegionRecord& record : records) {
-        bytes.append(record.compressed_payload);
-    }
 
     WrittenRegionDigest written;
     std::string admission_error;
@@ -4227,6 +4267,7 @@ WorldPersistenceInventory ReadWorldPersistenceInventory(const std::filesystem::p
             entry_path == save_dir / kSessionRosterPath ||
             entry_path == save_dir / Luminumbra::Containers::kContainerStatePath ||
             entry_path == save_dir / Luminumbra::Persistence::kTraceFieldStatePath ||
+            entry_path == save_dir / Luminumbra::Persistence::kExploredAreaPath ||
             entry_path == save_dir / SimulationPendingState::kMember ||
             entry_path == WorldSaveService::ground_objects_path(save_dir) ||
             entry_path == WorldSaveService::field_pages_path(save_dir) ||
@@ -4252,7 +4293,9 @@ WorldPersistenceInventory ReadWorldPersistenceInventory(const std::filesystem::p
     // never supply an implicit revision, even if both controls were removed.
     if (!has_generation && inventory.present &&
         (!inventory.region_files.empty() || !SaveTransaction::active_for(save_dir)))
-        throw WorldPersistenceRefusal(WorldSaveService::kObsoleteTerrainMessage);
+        throw WorldPersistenceRefusal(FormatGate{}.stable()
+                                          ? kPreStableSaveMessage
+                                          : WorldSaveService::kObsoleteTerrainMessage);
     return inventory;
 }
 
@@ -4274,13 +4317,17 @@ bool PublishTransactionManifest(const std::filesystem::path& save_dir,
     return WorldSaveService::write_member_bytes(save_dir, kManifest, bytes, errors);
 }
 
-nlohmann::json WorldManifest(bool indexed) {
-    return {{"schema", indexed ? kIndexedWorldManifestSchema : kWorldManifestSchema},
-            {"container", "LMR1"},
-            {"container_version", kRegionVersion},
-            {"terrainGenerationRevision", WorldSaveService::kTerrainGenerationRevision},
-            {"authorityRulesRevision",
-             luminumbra::core::SimulationIdentityValues::kAuthorityRulesRevision}};
+bool EncodeWorldManifest(bool indexed, std::string& bytes) {
+    const nlohmann::json manifest = {
+        {"schema", indexed ? kIndexedWorldManifestSchema : kWorldManifestSchema},
+        {"container", "LMR1"},
+        {"container_version", kRegionVersion},
+        {"terrainGenerationRevision", WorldSaveService::kTerrainGenerationRevision},
+        {"authorityRulesRevision",
+         luminumbra::core::SimulationIdentityValues::kAuthorityRulesRevision}};
+    if constexpr (FormatGate{}.stable())
+        return SaveFormatRegistry{}.EncodeManifest(manifest, bytes).empty();
+    return BoundedJsonDump(manifest, SavedInputLimits::kManifestBytes, bytes, 4);
 }
 
 bool WriteWorldManifest(const std::filesystem::path& manifest_path,
@@ -4288,10 +4335,8 @@ bool WriteWorldManifest(const std::filesystem::path& manifest_path,
     const detail::RegionFileWriteGuard transaction(manifest_path);
     const auto save_dir = manifest_path.parent_path().parent_path().parent_path();
     const auto* active = SaveTransaction::active_for(save_dir);
-    const auto manifest = WorldManifest(active != nullptr);
-
     std::string bytes;
-    if (!BoundedJsonDump(manifest, SavedInputLimits::kManifestBytes, bytes, 4)) {
+    if (!EncodeWorldManifest(active != nullptr, bytes)) {
         AddError(errors, "world manifest exceeds 2 MiB compatibility limit");
         return false;
     }
@@ -4428,6 +4473,8 @@ std::string CheckMetadataValue(const nlohmann::json& metadata,
                                std::int64_t* snapshot_format = nullptr) {
     if (!metadata.is_object())
         return "corrupt world metadata: expected an object";
+    if (const auto error = FormatGate{}.CheckMetadata(metadata); !error.empty())
+        return error;
     // Old worlds can contain only metadata: no chunk container exists yet
     // to reveal their version. Refuse them before the clean-miss path.
     if (!metadata.contains("container_version"))
@@ -4503,6 +4550,8 @@ std::string CheckMetadataValue(const nlohmann::json& metadata,
 // Legacy direct metadata writes retain their opaque-byte contract. Admit new
 // schedule fields and explicit unsupported versions before any publication.
 std::string CheckMetadataVersionInput(const nlohmann::json& metadata) {
+    if constexpr (FormatGate{}.stable())
+        return CheckMetadataValue(metadata);
     if (metadata.contains("weatherSchedule") || metadata.contains("weatherScheduleTick") ||
         metadata.contains("weatherScheduleAnchor") ||
         (metadata.contains("container_version") && metadata.at("container_version") != 1 &&
@@ -4532,7 +4581,7 @@ std::string CheckMetadataFile(const std::filesystem::path& save_dir,
 }
 
 // Manifest gate shared by load_world and member_digest (same contract as CheckMetadataFile).
-std::string CheckManifestValue(const nlohmann::json& manifest) {
+std::string CheckManifestValue(const nlohmann::json& manifest, std::string_view bytes) {
     if (manifest.is_object() && manifest.contains("schema") && manifest.at("schema").is_string()) {
         const auto schema = manifest.at("schema").get<std::string>();
         const std::string prefix = "luminumbra.persistence.world_manifest.v";
@@ -4563,6 +4612,12 @@ std::string CheckManifestValue(const nlohmann::json& manifest) {
         if (version > kRegionVersion)
             return "unsupported future world manifest container version " + version.dump();
         return "corrupt world manifest container version";
+    }
+    if constexpr (FormatGate{}.stable()) {
+        if (auto error = SaveFormatRegistry{}.CheckManifest(manifest, bytes); !error.empty())
+            return error;
+    } else if (auto error = FormatGate{}.CheckMetadata(manifest); !error.empty()) {
+        return error;
     }
     return CheckSaveRevisions(manifest);
 }
@@ -4975,6 +5030,7 @@ std::string VerifySnapshotIndex(const std::filesystem::path& save_dir,
                                               kSessionRosterPath,
                                               Luminumbra::Containers::kContainerStatePath,
                                               Luminumbra::Persistence::kTraceFieldStatePath,
+                                              Luminumbra::Persistence::kExploredAreaPath,
                                               "chunks/region/field-pages.fpg",
                                               "chunks/region/active-regions.arl"};
     std::set<std::string> listed;
@@ -5098,7 +5154,78 @@ bool ReadVerifiedRegionFile(const std::filesystem::path& region_file,
     return true;
 }
 
+std::string CheckFarPayload(const SaveFormatRegistry& registry,
+                            const RegionRecord& record,
+                            std::string_view payload) {
+    World::FarLodTile tile;
+    if (auto error = registry.DecodeFar(payload, tile); !error.empty())
+        return error;
+    if (record.lod_level != static_cast<u8>(tile.tier) ||
+        record.id != World::FarLodStore::tile_record_id(tile.tier, tile.rx, tile.rz) ||
+        tile.edited != ((record.flags & kRecordFlagEdited) != 0))
+        return "far-LOD record identity mismatch";
+    return {};
+}
+
+std::string CheckRegionPayloads(const SaveFormatRegistry& registry,
+                                const std::vector<RegionRecord>& records) {
+    std::string payload;
+    std::vector<std::string> errors;
+    for (const auto& record : records) {
+        if (!DecompressPayload(record, payload, &errors))
+            return errors.front();
+        if (record.lod_level == 0)
+            continue;
+        if (auto error = CheckFarPayload(registry, record, payload); !error.empty())
+            return error;
+    }
+    return {};
+}
+
 } // namespace
+
+std::string SaveFormatRegistry::DecodeRegion(std::string_view bytes,
+                                             std::vector<RegionRecord>& records) const {
+    struct RegionInput {
+        mutable std::string_view remaining;
+        bool read_exact(char* destination, std::size_t size, const std::stop_token&) const {
+            if (size > remaining.size())
+                return false;
+            if (size != 0)
+                std::memcpy(destination, remaining.data(), size);
+            remaining.remove_prefix(size);
+            return true;
+        }
+        bool at_end(const std::stop_token&) const {
+            return remaining.empty();
+        }
+    };
+    if (!SavedInputLimits::RegionFileLengthAllowed(bytes.size()))
+        return "region exceeds compatibility limit";
+    std::vector<RegionRecord> candidate;
+    if (auto error =
+            ReadRegionData(RegionInput{bytes}, bytes.size(), gate_, candidate, {}, nullptr);
+        !error.empty())
+        return error;
+    if (auto error = CheckRegionPayloads(*this, candidate); !error.empty())
+        return error;
+    records = std::move(candidate);
+    return {};
+}
+
+std::string SaveFormatRegistry::EncodeRegion(const std::vector<RegionRecord>& records,
+                                             std::string& bytes) const {
+    if (auto error = gate_.CheckVersion(gate_.version); !error.empty())
+        return error;
+    std::vector<std::string> errors;
+    if (!AdmitRegionWrite(records, &errors))
+        return errors.front();
+    if (auto error = CheckRegionPayloads(*this, records); !error.empty())
+        return error;
+    if (!SerializeRegion(records, gate_, bytes))
+        return "region exceeds serializable size limit";
+    return {};
+}
 
 bool ReadFarEditRegion(const std::filesystem::path& path,
                        const SnapshotIndex* committed,
@@ -5285,6 +5412,11 @@ bool WorldSaveService::admit_metadata_bytes(const std::string& bytes,
             "Saved-input admission refused: world name or seed exceeds 4 KiB compatibility limit.");
         return false;
     }
+    // Only new writer input can lack the format marker. Installed metadata always
+    // passes the read gate before publication, including metadata-only worlds.
+    if (metadata.is_object() && !metadata.contains("format_major") &&
+        !metadata.contains("format_minor"))
+        FormatGate{}.Stamp(metadata);
     if (const auto seed_error = CheckMetadataVersionInput(metadata); !seed_error.empty()) {
         AddError(errors, seed_error);
         return false;
@@ -5302,7 +5434,7 @@ bool WorldSaveService::admit_metadata_bytes(const std::string& bytes,
     }
     const bool has_clock = metadata.contains("simulationTick") || metadata.contains("calendar");
     const bool has_render_calendar = metadata.contains("renderCalendar");
-    if (has_clock || has_render_calendar) {
+    if (FormatGate{}.stable() || has_clock || has_render_calendar) {
         // Match save_metadata's normalization before a paired writer can publish
         // its ledger. Even adding an absent simulationTick can cross the byte cap.
         world::WorldClock clock;
@@ -5338,7 +5470,8 @@ bool WorldSaveService::read_save_format(const std::filesystem::path& save_dir,
                                         SnapshotIndex* admitted_index) {
     const detail::SnapshotReadOwnership ownership;
     SavedJsonFailure json_failure = SavedJsonFailure::None;
-    format = {};
+    if constexpr (!FormatGate{}.stable())
+        format = {};
     nlohmann::json metadata;
     nlohmann::json manifest;
     bool metadata_missing = false;
@@ -5366,13 +5499,15 @@ bool WorldSaveService::read_save_format(const std::filesystem::path& save_dir,
             return false;
         }
     }
+    std::string manifest_bytes;
     if (!ReadSavedJson(world_manifest_path(save_dir),
                        SavedInputLimits::kManifestBytes,
                        manifest,
                        manifest_missing,
                        false,
                        &json_failure,
-                       stop)) {
+                       stop,
+                       FormatGate{}.stable() ? &manifest_bytes : nullptr)) {
         AddError(errors,
                  stop.stop_requested() ? "Saved-world validation cancelled."
                  : json_failure == SavedJsonFailure::Limit
@@ -5381,7 +5516,7 @@ bool WorldSaveService::read_save_format(const std::filesystem::path& save_dir,
         return false;
     }
     if (!manifest_missing) {
-        const auto error = CheckManifestValue(manifest);
+        const auto error = CheckManifestValue(manifest, manifest_bytes);
         if (!error.empty()) {
             AddError(errors, error);
             return false;
@@ -5401,13 +5536,16 @@ bool WorldSaveService::read_save_format(const std::filesystem::path& save_dir,
     SnapshotIndex index;
     if (!read_snapshot_index(save_dir, index, errors, stop))
         return false;
-    format.indexed = index.generation != 0;
-    format.requires_index =
+    const bool indexed = index.generation != 0;
+    const bool requires_index =
         marker != 0 || (!manifest_missing && manifest.at("schema") == kIndexedWorldManifestSchema);
-    if (!format.indexed && format.requires_index) {
+    if (!indexed && requires_index) {
+        if constexpr (!FormatGate{}.stable())
+            format = {indexed, requires_index};
         AddError(errors, "inconsistent snapshot: index missing");
         return false;
     }
+    format = {indexed, requires_index};
     if (admitted_index)
         *admitted_index = std::move(index);
     return true;
@@ -5480,9 +5618,8 @@ bool WorldSaveService::finalize_indexed_envelope(const std::filesystem::path& sa
                 return false;
         }
     }
-    const auto manifest = WorldManifest(true);
     std::string bytes;
-    if (!BoundedJsonDump(manifest, SavedInputLimits::kManifestBytes, bytes, 4))
+    if (!EncodeWorldManifest(true, bytes))
         return false;
     const auto destination = world_manifest_path(save_dir);
     if (artifacts) {
@@ -5570,9 +5707,11 @@ bool WorldSaveService::save_metadata(const std::string& bytes,
                                             : kIndexedMetadataVersion;
         metadata["snapshotFormat"] = 1;
     }
-    const std::string output_bytes = (scope.engaged() || has_clock || has_render_calendar)
-                                         ? detail::dump_json_guarded(metadata, 4) + "\n"
-                                         : bytes;
+    FormatGate{}.Stamp(metadata);
+    const std::string output_bytes =
+        (FormatGate{}.stable() || scope.engaged() || has_clock || has_render_calendar)
+            ? detail::dump_json_guarded(metadata, 4) + "\n"
+            : bytes;
     if (!admit_metadata_bytes(output_bytes, errors))
         return false;
     const auto destination = save_dir / "world_info.json";
@@ -5774,6 +5913,7 @@ bool ReadWeatherSchedule(const std::filesystem::path& save_dir,
         if (!error.empty()) {
             AddError(errors,
                      error != WorldSaveService::kObsoleteTerrainMessage &&
+                             error != kPreStableSaveMessage &&
                              !error.starts_with("Saved-input admission refused:") &&
                              (metadata.contains("weatherSchedule") ||
                               metadata.contains("weatherScheduleTick") ||
@@ -7370,22 +7510,30 @@ bool WorldSaveService::read_container_records(const std::filesystem::path& regio
                                               std::vector<ContainerRecord>& out_records,
                                               std::vector<std::string>* errors) {
     const detail::SnapshotReadOwnership ownership;
-    out_records.clear();
+    if constexpr (!FormatGate{}.stable())
+        out_records.clear();
     std::vector<RegionRecord> raw_records;
     if (!ReadVerifiedRegionFile(region_file, raw_records, errors))
         return false;
-    out_records.reserve(raw_records.size());
+    std::vector<ContainerRecord> candidate;
+    candidate.reserve(raw_records.size());
     for (const RegionRecord& raw : raw_records) {
         ContainerRecord record;
         record.id = raw.id;
         record.lod_level = raw.lod_level;
         record.flags = raw.flags;
-        if (!DecompressPayload(raw, record.payload, errors)) {
-            out_records.clear();
+        if (!DecompressPayload(raw, record.payload, errors))
             return false;
+        if (FormatGate{}.stable() && record.lod_level != 0) {
+            const auto error = CheckFarPayload(SaveFormatRegistry{}, raw, record.payload);
+            if (!error.empty()) {
+                AddError(errors, error);
+                return false;
+            }
         }
-        out_records.push_back(std::move(record));
+        candidate.push_back(std::move(record));
     }
+    out_records = std::move(candidate);
     return true;
 }
 
@@ -7568,6 +7716,13 @@ bool WorldSaveService::upsert_container_records(const SaveOwnership&,
             raw.id = record.id;
             raw.lod_level = record.lod_level;
             raw.flags = record.flags;
+            if (FormatGate{}.stable() && record.lod_level != 0) {
+                const auto error = CheckFarPayload(SaveFormatRegistry{}, raw, record.payload);
+                if (!error.empty()) {
+                    AddError(errors, error);
+                    return false;
+                }
+            }
             if (!CompressPayload(record.payload, raw, errors, SaveWork().bytes_compressed)) {
                 return false;
             }
@@ -8539,6 +8694,8 @@ bool WorldSaveService::member_digest_cancellable(const std::filesystem::path& sa
             maximum = Luminumbra::Containers::kMaxPersistedBytes;
         else if (relative == Luminumbra::Persistence::kTraceFieldStatePath)
             maximum = Luminumbra::Persistence::kMaxTraceFieldBytes;
+        else if (relative == Luminumbra::Persistence::kExploredAreaPath)
+            maximum = Luminumbra::Persistence::kMaxExploredAreaBytes;
         else if (relative == "chunks/region/ground-objects.json")
             maximum = world::GroundObjectStore::kMaxFileBytes;
         else if (relative == world::FieldPageState::kRelativePath)
@@ -8600,7 +8757,7 @@ bool WorldSaveService::member_digest_cancellable(const std::filesystem::path& sa
                 }
             }
         } else if (relative == "chunks/region/world-manifest.json") {
-            const std::string message = CheckManifestValue(document);
+            const std::string message = CheckManifestValue(document, member_bytes);
             if (!message.empty()) {
                 error = message;
                 return false;
@@ -8627,6 +8784,11 @@ bool WorldSaveService::member_digest_cancellable(const std::filesystem::path& sa
                 return false;
         } else if (relative == Luminumbra::Persistence::kTraceFieldStatePath) {
             if (!Luminumbra::Persistence::ValidateTraceFieldMemberFraming(member_bytes, error))
+                return false;
+        } else if (relative == Luminumbra::Persistence::kExploredAreaPath) {
+            world::ExploredAreaRecord explored;
+            if (!Luminumbra::Persistence::DecodeExploredAreas(
+                    member_bytes, WorldSaveService::kTerrainGenerationRevision, explored, error))
                 return false;
         } else if (relative == "chunks/region/ground-objects.json") {
             world::GroundObjectStore objects;
@@ -9698,7 +9860,7 @@ SnapshotIndex AuthorityEnvelopeIndex(const std::array<std::optional<std::string>
             if (!AdmitMetadata(document) || !error.empty())
                 throw std::runtime_error(error.empty() ? "malformed authority metadata" : error);
         } else if (i == 1) {
-            const auto error = CheckManifestValue(document);
+            const auto error = CheckManifestValue(document, bytes);
             if (!error.empty())
                 throw std::runtime_error(error);
             requires_index = document.at("schema") == kIndexedWorldManifestSchema;
@@ -9868,17 +10030,10 @@ std::shared_ptr<Chunk> DecodeAuthorityRecord(const RegionRecord& record,
 
 ChunkReadCache::Region IndexChunkReadRegion(std::vector<RegionRecord> records) {
     ChunkReadCache::Region region;
-    region.header.append(kRegionMagic, sizeof(kRegionMagic));
-    AppendU16(region.header, kRegionVersion);
-    AppendU16(region.header, static_cast<std::uint16_t>(records.size()));
-    std::uint64_t offset = kRegionFileHeaderSize + records.size() * kRecordHeaderSize;
+    region.header = RegionHeader(records, FormatGate{});
+    std::uint64_t offset = region.header.size();
     for (std::size_t i = 0; i < records.size(); ++i) {
         const auto& record = records[i];
-        AppendU64(region.header, record.id);
-        region.header.push_back(static_cast<char>(record.lod_level));
-        region.header.push_back(static_cast<char>(record.flags));
-        AppendU32(region.header, record.uncompressed_size);
-        AppendU32(region.header, static_cast<std::uint32_t>(record.compressed_payload.size()));
         if (record.lod_level == 0)
             region.positions.emplace(record.id, std::pair{i, offset});
         offset += record.compressed_payload.size();
@@ -10768,20 +10923,22 @@ bool WorldSaveService::load_world_impl(WorldStreamingState& state,
         }
         nlohmann::json manifest;
         bool manifest_missing = false;
+        std::string manifest_bytes;
         if (!ReadSavedJson(world_manifest_path(save_dir),
                            SavedInputLimits::kManifestBytes,
                            manifest,
                            manifest_missing,
                            false,
                            &json_failure,
-                           stop))
+                           stop,
+                           FormatGate{}.stable() ? &manifest_bytes : nullptr))
             return reject(json_failure == SavedJsonFailure::Cancelled
                               ? "Saved-world validation cancelled."
                           : json_failure == SavedJsonFailure::Limit
                               ? "Saved-input admission refused: world manifest compatibility limit."
                               : "corrupt or unreadable world manifest");
         if (!manifest_missing) {
-            const auto manifest_error = CheckManifestValue(manifest);
+            const auto manifest_error = CheckManifestValue(manifest, manifest_bytes);
             if (!manifest_error.empty())
                 return reject(manifest_error);
         }
@@ -11027,6 +11184,11 @@ bool WorldSaveService::load_world_impl(WorldStreamingState& state,
             std::string trace_error;
             if (!ValidateTraceFieldMember(save_dir, stop, trace_error))
                 return reject(trace_error);
+            world::ExploredAreaRecord explored;
+            std::string explored_error;
+            if (!ReadExploredAreaMember(
+                    save_dir, stop, kTerrainGenerationRevision, explored, explored_error))
+                return reject(explored_error);
             const SavedInputFile creature_input(save_dir / kSessionRosterPath);
             const SavedInputFile container_input(save_dir / Containers::kContainerStatePath);
             // Only a regional world draws container ids from the ledger's allocator.
@@ -11114,6 +11276,30 @@ bool WorldSaveService::load_world(WorldStreamingState& state,
                                   bool regional_water,
                                   luminumbra::ai::CreatureSnapshot* creatures,
                                   SimulationPendingState* pending) const {
+    if constexpr (FormatGate{}.stable()) {
+        WorldStreamingState staged;
+        std::vector<IVec3> inventory;
+        std::size_t count = 0;
+        if (!load_world_impl(staged,
+                             save_dir,
+                             errors,
+                             stop,
+                             retain_chunks,
+                             regional_water,
+                             authoritative_inventory ? &inventory : nullptr,
+                             decoded_chunk_count ? &count : nullptr,
+                             false,
+                             nullptr,
+                             creatures,
+                             pending))
+            return false;
+        state.replace_with(staged);
+        if (authoritative_inventory)
+            *authoritative_inventory = std::move(inventory);
+        if (decoded_chunk_count)
+            *decoded_chunk_count = count;
+        return true;
+    }
     return load_world_impl(state,
                            save_dir,
                            errors,

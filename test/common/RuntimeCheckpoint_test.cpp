@@ -92,6 +92,8 @@ protected:
         host->SetReplicatedSimulationAnchors({});
         ASSERT_NO_FATAL_FAILURE(Advance(*host));
         ASSERT_NO_FATAL_FAILURE(Advance(*host));
+        const Vec3 visited(-1000, 40, 1000);
+        host->RecordExploredAreas({&visited, 1});
         auto chunk = Support::SchedulerChunk(0, 32);
         chunk->sdf_data.front() = 2.5f;
         chunk->mark_voxel_data_dirty();
@@ -141,6 +143,7 @@ protected:
         ASSERT_EQ(session.GetSimulationTickCount(), 2u);
         EXPECT_EQ(session.GetActiveRegionLedger().next_persistent_id(), 3u);
         EXPECT_EQ(session.GetGroundObjects().size(), 1u);
+        EXPECT_EQ(session.GetExploredAreas().revision_at({-63, 62}), 1u);
         EXPECT_EQ(session.GetRegistry().view<Luminumbra::Components::PlantTag>().size(), 1u);
         EXPECT_EQ(session.GetWorldSystem()->GetWaterSimWindowCursor(), 19u);
         const auto chunk = session.GetWorldSystem()->find_streamed_chunk({0, 0, 0});

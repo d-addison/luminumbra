@@ -165,9 +165,8 @@ ReplicationAdmissionState::OnFrame(const std::vector<std::uint8_t>& frame, Frame
     }
     // Inspect version before the shared decoder rejects unsupported versions,
     // so admission retains its specific protocol mismatch diagnostic.
-    if (length >= 7 &&
-        (frame[10] != static_cast<std::uint8_t>(kLockstepProtocolVersion) || frame[11] != 0)) {
-        Fail("protocol version mismatch");
+    if (auto problem = UnsupportedHelloVersion(frame); !problem.empty()) {
+        Fail(std::move(problem));
         return ReplicationAdmissionAction::Discard;
     }
     HelloMsg peer;
@@ -180,6 +179,9 @@ ReplicationAdmissionState::OnFrame(const std::vector<std::uint8_t>& frame, Frame
     } else if (m_local.protocol_version != kLockstepProtocolVersion ||
                peer.protocol_version != m_local.protocol_version) {
         Fail("protocol version mismatch");
+    } else if (const auto result = NegotiateSessionProtocol(m_local.protocol, peer.protocol);
+               !result.accepted) {
+        Fail(result.reason);
     } else if (m_local.system_config_identity.empty() || peer.system_config_identity.empty() ||
                peer.system_config_identity != m_local.system_config_identity) {
         Fail("SystemConfig identity mismatch");

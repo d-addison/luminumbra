@@ -23,6 +23,7 @@ struct GraphicsRuntimeConfig {
     bool shared_tree_impostors = false;
     bool grass_enabled = true;
     luminumbra::core::UiBlurQuality ui_blur = luminumbra::core::UiBlurQuality::Full;
+    float shadow_distance_m = 250.0f;
 };
 
 inline bool operator==(const GraphicsRuntimeConfig& lhs, const GraphicsRuntimeConfig& rhs) {
@@ -37,7 +38,8 @@ inline bool operator==(const GraphicsRuntimeConfig& lhs, const GraphicsRuntimeCo
            lhs.specular_aa_threshold == rhs.specular_aa_threshold &&
            lhs.texture_pool_mib == rhs.texture_pool_mib && lhs.mip_debug == rhs.mip_debug &&
            lhs.shared_tree_impostors == rhs.shared_tree_impostors &&
-           lhs.grass_enabled == rhs.grass_enabled && lhs.ui_blur == rhs.ui_blur;
+           lhs.grass_enabled == rhs.grass_enabled && lhs.ui_blur == rhs.ui_blur &&
+           lhs.shadow_distance_m == rhs.shadow_distance_m;
 }
 
 inline GraphicsRuntimeConfig
@@ -58,7 +60,8 @@ GraphicsRuntimeValues(const luminumbra::core::ResolvedGraphics& resolved) {
             .mip_debug = v.mip_debug,
             .shared_tree_impostors = v.shared_tree_impostors,
             .grass_enabled = v.grass_enabled,
-            .ui_blur = v.ui_blur};
+            .ui_blur = v.ui_blur,
+            .shadow_distance_m = static_cast<float>(v.shadow_splits_m.back())};
 }
 
 } // namespace Luminumbra::Rendering

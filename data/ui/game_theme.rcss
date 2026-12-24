@@ -164,6 +164,8 @@ body#main_menu {
 #section_title { text-transform: capitalize; margin-bottom: 16dp; }
 #settings_body { flex: 1; overflow-y: auto; min-height: 0; padding-right: 10dp; }
 #settings_actions { margin-top: 12dp; }
+/* The key binding list is longer than the panel, so the Controls page scrolls on its own. */
+#page_controls { height: 100%; overflow-y: auto; }
 .settings-row, .settings-row-inline, .keybind-row {
     display: flex; justify-content: space-between; align-items: center; min-height: 52dp;
 }

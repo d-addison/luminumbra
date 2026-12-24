@@ -13,9 +13,6 @@
 
 namespace luminumbra::core::config_constants {
 
-// RenderMoonlight.strength — config default (scalar).
-inline constexpr float kMoonlightStrength = 0.0f;
-
 // RenderMoonlight.color — config default (vec3); components exposed as
 // scalars for the shader-side twin and a compile-safe fallback.
 inline constexpr float kMoonlightColorR = 0.6f;

@@ -55,7 +55,6 @@ GamepadBindings GamepadBindings::Defaults() {
     bindings.Bind(InputAction::Sprint, GamepadButton::LeftStick);
     bindings.Bind(InputAction::NoclipUp, GamepadButton::RightBumper);
     bindings.Bind(InputAction::NoclipDown, GamepadButton::LeftBumper);
-    bindings.Bind(InputAction::ToggleNoclip, GamepadButton::Back);
     bindings.Bind(InputAction::ToggleFreeCamera, GamepadButton::DpadUp);
     bindings.Bind(InputAction::Screenshot, GamepadButton::RightTrigger);
     // Body controls. Plain buttons first, then chords on the left bumper (which keeps its

@@ -333,8 +333,6 @@ std::vector<StaticDraw> MaterialLibrary::LoadPart(const Path& mesh,
     const auto bytes = Read(mesh, 256u << 20, "matlib.mesh");
     constexpr std::size_t header = 28;
     static_assert(sizeof(StaticVertex) == 32);
-    // Static previews draw at rest, but the pinned file may carry the
-    // instanced renderer's wind stream after its indices.
     const bool wind = Text(bytes).starts_with("LMS5");
     Require(doc.at("mesh_sha256") == Sha256(bytes) && bytes.size() >= header &&
                 (wind || Text(bytes).starts_with("LMSH")),
@@ -380,6 +378,10 @@ std::vector<StaticDraw> MaterialLibrary::LoadPart(const Path& mesh,
                 auto& vertex = submesh->vertices.emplace_back();
                 std::memcpy(
                     &vertex, bytes.data() + header + sizeof(vertex) * index, sizeof(vertex));
+                if (wind)
+                    std::memcpy(submesh->wind.emplace_back().data(),
+                                bytes.data() + start + 4ull * indices + 4ull * index,
+                                4);
                 Require(strip.empty() || (vertex.uv[1] >= 0 && vertex.uv[1] <= 1), "matlib.uv");
                 auto& box = submesh->bounds;
                 for (std::size_t axis = 0; axis < 3; ++axis) {

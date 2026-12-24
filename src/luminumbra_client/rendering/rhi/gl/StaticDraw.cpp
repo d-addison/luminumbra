@@ -2,6 +2,7 @@
 
 #include "../../AttributedGl.h"
 #include "../../GBuffer.h"
+#include "../../StaticCasters.h"
 #include "../../passes/PassUniformLocations.h"
 #include "../../passes/StaticDrawPass.h"
 #include "../Program.h"
@@ -9,6 +10,7 @@
 #include "KitTexture.h"
 #include "LegacyLabels.h"
 #include "LegacyResources.h"
+#include "Resources.h"
 #include "authoring/GlassOptics.h"
 
 #include <algorithm>
@@ -39,11 +41,10 @@ void Require(bool condition, const char* message) {
         throw std::invalid_argument(message);
 }
 
-// The G-buffer still lends native attachments until its own migration.
 // Reject a retired, incomplete or misdirected target before any state changes.
 bool valid_target(const StaticBatch& batch, bool diagnostic) {
     const auto& target = batch.target;
-    const auto fbo = target.fbo_id;
+    const auto fbo = Gl::Resources::name(target.owner, target.target);
     if (!fbo || !glIsFramebuffer(fbo) ||
         glCheckNamedFramebufferStatus(fbo, GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE ||
         (batch.caller && batch.caller->draw_framebuffer != fbo))
@@ -76,17 +77,20 @@ bool valid_target(const StaticBatch& batch, bool diagnostic) {
                  property(GL_COLOR_ATTACHMENT6, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME),
                  GL_RGBA32UI))
         return false;
+    const auto image = [&](TextureHandle handle) {
+        return Gl::Resources::name(target.owner, handle);
+    };
     // Only these same-format pairs could alias each other. All sampled
     // textures are private to this pass and never exported as targets.
-    return target.normal_texture != target.albedo_texture &&
-           target.material_texture != target.motion_vector_texture &&
-           matches(GL_COLOR_ATTACHMENT0, target.position_texture, GL_RGB32F) &&
-           matches(GL_COLOR_ATTACHMENT1, target.normal_texture, GL_RGBA8) &&
-           matches(GL_COLOR_ATTACHMENT2, target.albedo_texture, GL_RGBA8) &&
-           matches(GL_COLOR_ATTACHMENT3, target.material_texture, GL_RG16F) &&
-           matches(GL_COLOR_ATTACHMENT4, target.motion_vector_texture, GL_RG16F) &&
-           matches(GL_COLOR_ATTACHMENT5, target.authored_texture, GL_RGBA16F) &&
-           matches(GL_DEPTH_ATTACHMENT, target.depth_texture, GL_DEPTH_COMPONENT32F);
+    return image(target.normal()) != image(target.albedo()) &&
+           image(target.material()) != image(target.motion()) &&
+           matches(GL_COLOR_ATTACHMENT0, image(target.position()), GL_RGB32F) &&
+           matches(GL_COLOR_ATTACHMENT1, image(target.normal()), GL_RGBA8) &&
+           matches(GL_COLOR_ATTACHMENT2, image(target.albedo()), GL_RGBA8) &&
+           matches(GL_COLOR_ATTACHMENT3, image(target.material()), GL_RG16F) &&
+           matches(GL_COLOR_ATTACHMENT4, image(target.motion()), GL_RG16F) &&
+           matches(GL_COLOR_ATTACHMENT5, image(target.authored()), GL_RGBA16F) &&
+           matches(GL_DEPTH_ATTACHMENT, image(target.depth()), GL_DEPTH_COMPONENT32F);
 }
 
 constexpr std::array<const char*, 5> sampler_names{
@@ -122,6 +126,18 @@ bool valid_program(GLuint program, bool diagnostic) {
             return false;
     return matches("u_propVariation", GL_FLOAT_VEC3) && matches("u_hasWearBake", GL_BOOL) &&
            matches("u_propStory", GL_FLOAT_VEC3) && matches("u_propMarks", GL_FLOAT_VEC4);
+}
+
+bool visible(const RenderView& view, const StaticBounds& bounds) {
+    for (const auto& plane : view.frustum_planes()) {
+        double distance = plane[3];
+        for (unsigned axis = 0; axis < 3; ++axis)
+            distance +=
+                plane[axis] * (plane[axis] < 0 ? bounds.minimum[axis] : bounds.maximum[axis]);
+        if (distance < 0)
+            return false;
+    }
+    return true;
 }
 
 constexpr GLuint base_unit = 5, data_unit = 6;
@@ -201,19 +217,24 @@ struct Residency {
     Residency& operator=(const Residency&) = delete;
 };
 struct MeshObject : Residency {
-    GLuint vao = 0, vbo = 0, ebo = 0, wear_vbo = 0;
+    GLuint vao = 0, vbo = 0, ebo = 0, wear_vbo = 0, wind_vbo = 0;
+    GLuint caster_vao = 0; // Built when the mesh first casts a shadow.
     bool has_wear = false;
     GLsizei count = 0;
     std::shared_ptr<const StaticMesh> source;
     ~MeshObject() {
         if (vao)
             glDeleteVertexArrays(1, &vao);
+        if (caster_vao)
+            glDeleteVertexArrays(1, &caster_vao);
         if (vbo)
             glDeleteBuffers(1, &vbo);
         if (ebo)
             glDeleteBuffers(1, &ebo);
         if (wear_vbo)
             glDeleteBuffers(1, &wear_vbo);
+        if (wind_vbo)
+            glDeleteBuffers(1, &wind_vbo);
     }
 };
 struct PooledTexture : Residency {
@@ -322,6 +343,8 @@ void validate_mesh(const StaticMesh& mesh) {
             "Unsupported static mesh extent");
     Require(mesh.wear.empty() || mesh.wear.size() == mesh.vertices.size(),
             "Static wear channel must match the vertex count");
+    Require(mesh.wind.empty() || mesh.wind.size() == mesh.vertices.size(),
+            "Static wind channel must match the vertex count");
     for (const auto& v : mesh.vertices) {
         for (const auto x : v.position)
             Value(x);
@@ -482,6 +505,17 @@ void upload_mesh(MeshObject& result) {
         glVertexAttribPointer(3, 4, GL_UNSIGNED_BYTE, GL_TRUE, 4, nullptr);
         result.has_wear = true;
     }
+    if (!mesh->wind.empty()) {
+        glGenBuffers(1, &result.wind_vbo);
+        glBindBuffer(GL_ARRAY_BUFFER, result.wind_vbo);
+        Gl::label_gl_object(GL_BUFFER, result.wind_vbo, "static_draw_pass.result.wind_vbo");
+        glBufferData(GL_ARRAY_BUFFER,
+                     static_cast<GLsizeiptr>(mesh->wind.size() * 4),
+                     mesh->wind.data(),
+                     GL_STATIC_DRAW);
+        glEnableVertexAttribArray(4);
+        glVertexAttribPointer(4, 4, GL_UNSIGNED_BYTE, GL_TRUE, 4, nullptr);
+    }
     Require(glGetError() == GL_NO_ERROR, "Static mesh GPU allocation/upload failed");
 }
 
@@ -553,6 +587,16 @@ glm::vec4 finish_layer(const StaticFinish& f) {
     throw std::invalid_argument("Unknown static finish");
 }
 
+struct InstanceBuffer {
+    GLuint name = 0;
+    InstanceBuffer() = default;
+    InstanceBuffer(const InstanceBuffer&) = delete;
+    InstanceBuffer& operator=(const InstanceBuffer&) = delete;
+    ~InstanceBuffer() {
+        if (name)
+            glDeleteBuffers(1, &name);
+    }
+};
 struct Prepared {
     glm::vec4 finish{};
     MeshObject* mesh;
@@ -560,6 +604,20 @@ struct Prepared {
     LibraryObject* library = nullptr;
 };
 
+glm::mat3 uv_transform(const StaticTextureBinding& binding) {
+    const float cosine = std::cos(Value(binding.rotation)),
+                sine = std::sin(Value(binding.rotation));
+    const float x = Value(binding.scale[0]), y = Value(binding.scale[1]);
+    return {cosine * x,
+            sine * x,
+            0,
+            -sine * y,
+            cosine * y,
+            0,
+            Value(binding.offset[0]),
+            Value(binding.offset[1]),
+            1};
+}
 void glass_parameters(ProgramHandle program, const StaticMaterial& material) {
     if (!material.glass.has_value()) {
         set_uniform(program, "u_glass", glm::vec4(0));
@@ -635,6 +693,7 @@ void submit(const auto& batch,
                     story.FractureWeight(),
                     story.flags / 255.f,
                     Value(draw.story_origin_y));
+        set_uniform(program, "u_hasWind", prepared.mesh->wind_vbo != 0);
         set_uniform(program, "u_hasWearBake", prepared.mesh->has_wear ? 1 : 0);
         const auto& wear = material.wear;
         // Library tiles can use world-space tint without a baked wear channel.
@@ -675,19 +734,7 @@ void submit(const auto& batch,
         glActiveTexture(GL_TEXTURE0 + unit);
         glBindTexture(GL_TEXTURE_2D, prepared.bindings[i].texture->name);
         glBindSampler(unit, prepared.bindings[i].sampler->name);
-        const float cosine = std::cos(Value(binding.rotation)),
-                    sine = std::sin(Value(binding.rotation));
-        const float x = Value(binding.scale[0]), y = Value(binding.scale[1]);
-        const glm::mat3 uv(cosine * x,
-                           sine * x,
-                           0,
-                           -sine * y,
-                           cosine * y,
-                           0,
-                           Value(binding.offset[0]),
-                           Value(binding.offset[1]),
-                           1);
-        set_uniform(program, uv_names[i], uv);
+        set_uniform(program, uv_names[i], uv_transform(binding));
     }
     glFrontFace(draw.reverse_front_face ? GL_CW : GL_CCW);
     if (material.double_sided)
@@ -713,6 +760,7 @@ struct StaticResources::Storage {
     std::map<std::string_view, TextureObject> textures;
     std::map<std::string_view, LibraryObject> libraries;
     std::map<SamplerKey, SamplerObject> samplers;
+    InstanceBuffer caster_instances;
     // Prepared pointers refer to stable map nodes, never to caller storage.
     // Compare snapshot ownership, since revisions can repeat across scenes.
     std::weak_ptr<const StaticDrawSnapshot> generation;
@@ -863,20 +911,9 @@ struct StaticResources::Storage {
         // all consumers before reducing any immutable resource.
         for (std::size_t i = 0; i < prepared.size(); ++i) {
             const auto& draw = batch.snapshot->draws[i];
-            const auto& bounds = draw.world_bounds;
-            bool visible = true;
-            for (const auto& plane : batch.view.frustum_planes()) {
-                double distance = plane[3];
-                for (unsigned axis = 0; axis < 3; ++axis)
-                    distance += plane[axis] *
-                                (plane[axis] < 0 ? bounds.minimum[axis] : bounds.maximum[axis]);
-                if (distance < 0) {
-                    visible = false;
-                    break;
-                }
-            }
+            const bool in_view = visible(batch.view, draw.world_bounds);
             const auto touch = [&](PooledTexture& entry) {
-                entry.demand.visible |= visible;
+                entry.demand.visible |= in_view;
                 entry.demand.hero_held |= draw.hero_held;
             };
             const auto& item = prepared[i];
@@ -1036,7 +1073,8 @@ bool Gl::draw_static(const StaticBatch& batch) {
             next.textures += 2;
         }
     }
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, batch.target.fbo_id);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER,
+                      Gl::Resources::name(batch.target.owner, batch.target.target));
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_GREATER);
     glDepthMask(GL_TRUE);
@@ -1048,7 +1086,25 @@ bool Gl::draw_static(const StaticBatch& batch) {
     const auto& view = batch.view;
     bind_program(program);
     set_uniform(program, "u_view", glm::make_mat4(view.view().data()));
-    set_uniform(program, "u_projection", glm::make_mat4(view.projection().data()));
+    const auto* temporal =
+        batch.caller && batch.caller->temporal ? &*batch.caller->temporal : nullptr;
+    set_uniform(program,
+                "u_projection",
+                temporal ? temporal->projection : glm::make_mat4(view.projection().data()));
+    set_uniform(program, "u_temporal", temporal != nullptr);
+    if (temporal) {
+        set_uniform(program, "u_prev_view_proj", temporal->previous_view_projection);
+        set_uniform(program,
+                    "u_inv_screen_size",
+                    1.0f / static_cast<float>(view.description().width),
+                    1.0f / static_cast<float>(view.description().height));
+        set_uniform(program, "u_jitter_ndc", temporal->jitter.x, temporal->jitter.y);
+    }
+    const auto wind =
+        batch.caller && batch.caller->wind ? *batch.caller->wind : StaticWind{.strength = 0.0f};
+    set_uniform(program, "u_time", wind.time);
+    set_uniform(program, "u_prevTime", wind.previous_time);
+    set_uniform(program, "u_windStrength", wind.strength);
     set_uniform(program, "u_normalView", glm::mat3(glm::make_mat4(view.view().data())));
     const auto specular_aa = batch.caller ? batch.caller->specular_aa : SpecularAntialiasing{};
     set_uniform(program, "u_mipDebug", batch.caller && batch.caller->texture_pool.debug);
@@ -1059,9 +1115,22 @@ bool Gl::draw_static(const StaticBatch& batch) {
 
     // Both arrays stay bound across ordinary draws and changes of material index.
     const LibraryObject* bound = nullptr;
+    const bool cull = batch.caller && batch.caller->frustum_cull;
     for (size_t i = 0; i < draws.size(); ++i) {
         if (draws[i].material->alpha_mode == StaticAlphaMode::Blend)
             continue;
+        auto bounds = draws[i].world_bounds;
+        if (storage.prepared[i].mesh->wind_vbo) {
+            // The largest sway of windSway() in static_asset.vert, rounded up.
+            for (const std::size_t axis : {0, 2}) {
+                bounds.minimum[axis] -= 0.1;
+                bounds.maximum[axis] += 0.1;
+            }
+        }
+        if (cull && !visible(batch.view, bounds)) {
+            ++batch.stats.culled;
+            continue;
+        }
         const auto* library = storage.prepared[i].library;
         if (library && library != bound) {
             glActiveTexture(GL_TEXTURE0 + base_unit);
@@ -1086,6 +1155,101 @@ bool Gl::draw_static(const StaticBatch& batch) {
                              batch.snapshot,
                              storage.blended.size(),
                              storage.blended_indices};
+    return true;
+}
+
+namespace {
+// The shadow-caster layout of shadow_map.vert over the buffers of a resident mesh.
+void create_caster_layout(MeshObject& mesh, GLuint instances) {
+    glCreateVertexArrays(1, &mesh.caster_vao);
+    const auto vao = mesh.caster_vao;
+    Gl::label_gl_object(GL_VERTEX_ARRAY, mesh.caster_vao, "static_draw_pass.caster_vao");
+    const auto attribute =
+        [vao](GLuint index, GLuint binding, GLint size, GLenum type, GLuint offset) {
+            glEnableVertexArrayAttrib(vao, index);
+            glVertexArrayAttribFormat(vao, index, size, type, type != GL_FLOAT, offset);
+            glVertexArrayAttribBinding(vao, index, binding);
+        };
+    glVertexArrayElementBuffer(vao, mesh.ebo);
+    glVertexArrayVertexBuffer(vao, 0, mesh.vbo, 0, sizeof(StaticVertex));
+    attribute(0, 0, 3, GL_FLOAT, offsetof(StaticVertex, position));
+    attribute(2, 0, 2, GL_FLOAT, offsetof(StaticVertex, uv));
+    glVertexArrayVertexBuffer(vao, 1, instances, 0, sizeof(glm::mat4));
+    glVertexArrayBindingDivisor(vao, 1, 1);
+    for (GLuint column = 0; column < 4; ++column)
+        attribute(3 + column, 1, 4, GL_FLOAT, column * static_cast<GLuint>(sizeof(glm::vec4)));
+    if (mesh.wind_vbo) {
+        glVertexArrayVertexBuffer(vao, 2, mesh.wind_vbo, 0, 4);
+        attribute(8, 2, 4, GL_UNSIGNED_BYTE, 0);
+    }
+}
+} // namespace
+
+bool Gl::draw_static_casters(const StaticCasterBatch& batch) {
+    auto& storage = *batch.resources.storage_;
+    const auto& group = batch.group;
+    const auto name = program_name(batch.program);
+    GLint active = 0;
+    glGetIntegerv(GL_CURRENT_PROGRAM, &active);
+    if (!name || static_cast<GLuint>(active) != name || !group.mesh || !group.material ||
+        group.models.empty() || group.material->alpha_mode == StaticAlphaMode::Blend)
+        return false;
+    const auto found = storage.meshes.find(group.mesh->identity);
+    if (found == storage.meshes.end() || !found->second.vao)
+        return false;
+    auto& mesh = found->second;
+    const auto& material = *group.material;
+    int alpha_test = 0;
+    if (material.alpha_mode == StaticAlphaMode::Mask && !material.library &&
+        material.textures[0].texture) {
+        const auto& binding = material.textures[0];
+        const auto texture = storage.textures.find(binding.texture->identity);
+        const auto& sampler = binding.sampler;
+        const auto filter = storage.samplers.find(
+            SamplerKey{sampler.wrap_s, sampler.wrap_t, sampler.min_filter, sampler.mag_filter});
+        if (texture == storage.textures.end() || !texture->second.name ||
+            filter == storage.samplers.end() || !filter->second.name)
+            return false;
+        alpha_test = 4;
+        glBindTextureUnit(4, texture->second.name);
+        glBindSampler(4, filter->second.name);
+        set_uniform(batch.program, "u_cutoutUv", uv_transform(binding));
+        set_uniform(batch.program, "u_cutoutAlpha", Value(material.base_color[3]));
+        set_uniform(batch.program, "u_cutoutCutoff", Value(material.alpha_cutoff));
+    }
+    auto& instances = storage.caster_instances.name;
+    if (!instances) {
+        glCreateBuffers(1, &instances);
+        Gl::label_gl_object(GL_BUFFER, instances, "static_draw_pass.caster_vbo");
+    }
+    if (!mesh.caster_vao)
+        create_caster_layout(mesh, instances);
+    // A fresh store per draw; an earlier draw may still read the previous one.
+    glNamedBufferData(instances,
+                      static_cast<GLsizeiptr>(group.models.size() * sizeof(glm::mat4)),
+                      group.models.data(),
+                      GL_STREAM_DRAW);
+    set_uniform(batch.program, "u_alphaTest", alpha_test);
+    set_uniform(batch.program, "u_albedoLayer", -1);
+    set_uniform(batch.program, "u_windStrength", mesh.wind_vbo ? batch.wind : 0.0f);
+    set_uniform(batch.program, "u_hasWind", mesh.wind_vbo ? 1 : 0);
+    // Casters render back faces. A mirrored placement winds the other way.
+    if (material.double_sided || group.reversed)
+        glDisable(GL_CULL_FACE);
+    else
+        glEnable(GL_CULL_FACE);
+    glCullFace(GL_FRONT);
+    glBindVertexArray(mesh.caster_vao);
+    AttributedGl::Submit(glDrawElementsInstanced,
+                         GLenum{GL_TRIANGLES},
+                         mesh.count,
+                         GLenum{GL_UNSIGNED_INT},
+                         nullptr,
+                         static_cast<GLsizei>(group.models.size()));
+    if (alpha_test == 4) {
+        glBindSampler(4, 0);
+        glBindTextureUnit(4, 0);
+    }
     return true;
 }
 
