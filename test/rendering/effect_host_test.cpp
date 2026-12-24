@@ -184,6 +184,30 @@ TEST(EffectHost, SwitchingOffWaterAndColdGroundLeaveNothing) {
     EXPECT_EQ(flooded.stats().tiles_built, EffectHost::kMaxTilesBuiltPerUpdate);
 }
 
+TEST(EffectHost, FollowsDugAndClosedGround) {
+    EffectHost host;
+    float depth = 0.0f;
+    const auto ground = [&](float x, float) {
+        return x < 0.0f ? std::numeric_limits<float>::quiet_NaN() : 40.0f - depth;
+    };
+    EffectHostFrame frame = SunnyFrame();
+    const auto settle = [&] {
+        for (std::size_t i = 0; i < EffectHost::kMaxTiles; ++i) {
+            host.prepare(frame, ground);
+            frame.time_s += kTick;
+        }
+        return host.prepare(frame, ground);
+    };
+    settle();
+    depth = 5.0f; // Dug while every tile is already in place.
+    const auto dug = settle();
+    ASSERT_FALSE(dug.empty());
+    for (const auto& instance : dug) {
+        EXPECT_GE(instance.record.pos[0], 0.0f);
+        EXPECT_LT(instance.record.pos[1], 37.0f);
+    }
+}
+
 TEST(EffectHost, FarJumpDropsTheOldTiles) {
     EffectHost host;
     Settle(host, SunnyFrame());

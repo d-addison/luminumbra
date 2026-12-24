@@ -16,6 +16,7 @@
 #include "app/FrameAudioState.h"
 #include "app/GaitRig.h"
 #include "app/PhotoEnvironment.h"
+#include "app/PlaceMotes.h"
 #include "app/WorldKits.h"
 
 #include "../../../include/luminumbra/core/Types.h"
@@ -26,6 +27,7 @@
 #include "luminumbra_common/game/Objectives.h"
 #include "luminumbra_common/game/PhotoMode.h"
 #include "luminumbra_common/systems/FarmingSystem.h"
+#include "rendering/EffectAnchors.h"
 #include "rendering/EffectHost.h"
 #include "rendering/LightningBolt.h"
 #include "rendering/LiveStrikeTracker.h"
@@ -203,6 +205,10 @@ struct CaptureModes {
     // --effect-heat-shimmer or scene-config "heat_shimmer": warm haze over sunlit
     // ground. Off until the owner approves the look.
     bool heat_shimmer = false;
+    // --effect-place-motes or scene-config "place_motes": glow motes at lit
+    // landmarks and pollen, dust or frost by biome. Off until the owner approves
+    // the look.
+    bool place_motes = false;
     // --profile-fly <seconds> drives the player FORWARD at a constant noclip
     // speed in NORMAL-PLAY mode (no scenario, no gate-mode). 0 = off.
     double profile_fly_seconds = 0.0;
@@ -453,6 +459,9 @@ struct ClientAppContext {
     WorldDressingState worldDressing;
     LiveWeatherState weather;
     Luminumbra::Rendering::EffectHost effects;
+    // Any system may offer an anchor before UpdateEffectFrame binds the frame's set.
+    Luminumbra::Rendering::EffectAnchorSet effectAnchors;
+    PlaceMotes placeMotes;
     FoliageRenderState foliage;
     Luminumbra::Client::App::WorldKits kits;
     InteractionEdgeState interactions;

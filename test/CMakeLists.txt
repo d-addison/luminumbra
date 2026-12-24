@@ -2333,6 +2333,7 @@ endif()
 add_executable(particle_determinism_test
     rendering/particle_determinism_test.cpp
     rendering/effect_host_test.cpp
+    rendering/effect_anchors_test.cpp
     rendering/waterfall_adoption_test.cpp
     rendering/WaterfallSurvey_test.cpp
 )
