@@ -160,6 +160,7 @@ class PackageTests(unittest.TestCase):
                 ("'dodo' is not a registered", lambda t: t["species"].update(dodo={})),
                 ("unknown model", lambda t: t["species"]["dusk_heron"].update(model="none")),
                 ("no usable 'walk_clip'", lambda t: t["models"][model].pop("walk_clip")),
+                ("no usable 'gait'", lambda t: t["models"][model].pop("gait")),
                 ("no usable 'mesh'", lambda t: t["models"][model].update(mesh="data/../out"))):
             with self.subTest(message), self.assertRaisesRegex(ValueError, message):
                 read(change)

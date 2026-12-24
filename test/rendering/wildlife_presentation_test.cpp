@@ -335,6 +335,164 @@ TEST_F(WildlifePresentation, WalkingAnimatesTheLegsAndFacesThePath) {
     EXPECT_NEAR(nose.z, 0.0f, 0.05f);
 }
 
+TEST_F(WildlifePresentation, PosesAtMostThirtyTwoAnimalsAndLeavesNoneBehind) {
+    constexpr std::size_t kCount = 100;
+    // The nearest are created last, so storage order cannot pass for distance.
+    std::vector<entt::entity> herd;
+    for (std::size_t i = 0; i < kCount; ++i) {
+        herd.push_back(AddDressed());
+        registry.get<C::TransformComponent>(herd.back()).position =
+            Vec3(static_cast<float>(kCount - i) * 5.0f, 0.0f, 0.0f);
+    }
+    const auto age = [&](std::size_t i) {
+        return registry.get<WildlifeMotion>(herd[i]).pose_age;
+    };
+    const std::size_t near = kDetailedWildlife - kRotatingWildlife;
+    const std::size_t round = (kCount - near + kRotatingWildlife - 1) / kRotatingWildlife;
+    for (std::size_t frame = 0; frame < 3 * round; ++frame) {
+        EXPECT_EQ(UpdateWildlifePresentation(registry, kFrame), kDetailedWildlife);
+        for (std::size_t i = kCount - near; i < kCount; ++i)
+            EXPECT_EQ(age(i), 0u) << "frame " << frame;
+        if (frame + 1 < round)
+            continue;
+        for (std::size_t i = 0; i < kCount; ++i) {
+            EXPECT_LT(age(i), round) << i;
+            EXPECT_FALSE(registry.get<AnimationPlayerComponent>(herd[i]).palette.empty()) << i;
+        }
+    }
+
+    // Those that are not posed still move with the simulation.
+    std::size_t resting = 0;
+    while (age(resting) == 0u)
+        ++resting;
+    const float before = registry.get<WildlifeMotion>(herd[resting]).drawn_position.x;
+    registry.get<C::TransformComponent>(herd[resting]).position.x += 0.5f;
+    UpdateWildlifePresentation(registry, kFrame);
+    EXPECT_GT(registry.get<WildlifeMotion>(herd[resting]).drawn_position.x, before);
+
+    // The viewer decides who is near.
+    UpdateWildlifePresentation(
+        registry, kFrame, Vec3(static_cast<float>(kCount) * 5.0f, 0.0f, 0.0f));
+    for (std::size_t i = 0; i < near; ++i)
+        EXPECT_EQ(age(i), 0u) << i;
+}
+
+TEST_F(WildlifePresentation, EqualDistancesArePosedInAStableOrder) {
+    std::vector<entt::entity> herd;
+    for (std::size_t i = 0; i < 2 * kDetailedWildlife; ++i)
+        herd.push_back(AddDressed()); // all in one place
+    std::ranges::sort(herd);
+    UpdateWildlifePresentation(registry, kFrame);
+    for (std::size_t i = 0; i < herd.size(); ++i)
+        EXPECT_EQ(registry.get<AnimationPlayerComponent>(herd[i]).palette.empty(),
+                  i >= kDetailedWildlife)
+            << i;
+}
+
+TEST_F(WildlifePresentation, EveryStepOfTheWalkIsReportedOnce) {
+    const auto entity = AddDressed();
+    const auto& feet = Look("grovestrider").feet;
+    ASSERT_EQ(feet.size(), 4u);
+    std::vector<WildlifeContact> contacts;
+    std::vector<int> landed(feet.size());
+    const auto run = [&](float speed, int frames) {
+        auto& position = registry.get<C::TransformComponent>(entity).position;
+        for (int frame = 0; frame < frames; ++frame) {
+            position.x += speed * kFrame;
+            UpdateWildlifePresentation(registry, kFrame, position, &contacts);
+            for (const auto& contact : contacts) {
+                EXPECT_EQ(contact.animal, entity);
+                EXPECT_LT(glm::distance(contact.position, position), 1.5f);
+                ++landed[static_cast<std::size_t>(contact.foot - feet.data())];
+            }
+        }
+    };
+    run(0.0f, 120);
+    EXPECT_EQ(landed, std::vector<int>(4, 0)) << "standing makes no steps";
+
+    run(1.0f, 60);
+    std::ranges::fill(landed, 0);
+    const auto& motion = registry.get<WildlifeMotion>(entity);
+    const float duration = motion.look->rig->walk.duration;
+    const float rate = std::clamp(1.0f / motion.look->gait_speed, 0.6f, 2.5f);
+    run(1.0f, 600);
+    for (const int count : landed)
+        EXPECT_NEAR(static_cast<float>(count), 10.0f * rate / duration, 1.1f);
+
+    UpdateWildlifePresentation(registry, 0.0f, Vec3(0.0f), &contacts);
+    EXPECT_TRUE(contacts.empty()) << "a paused game makes no steps";
+}
+
+TEST_F(WildlifePresentation, FeetLandWhereTheClipPutsThemDown) {
+    const auto& look = Look("grovestrider");
+    const auto& rig = *look.rig;
+    for (const auto& foot : look.feet) {
+        // The sole hangs straight below its joint, which `rest` locates.
+        const auto reach = [&](const std::string& joint, float phase) {
+            std::vector<float> palette;
+            luminumbra::animation::ComputeJointPalette(
+                rig.skeleton,
+                luminumbra::animation::SamplePose(
+                    rig.skeleton, rig.walk, phase * rig.walk.duration),
+                palette);
+            const auto index = std::ranges::find(rig.skeleton.joints,
+                                                 luminumbra::animation::HashJointName(joint),
+                                                 &luminumbra::animation::SkeletonJoint::nameHash) -
+                               rig.skeleton.joints.begin();
+            return (glm::make_mat4(&palette[static_cast<std::size_t>(index) * 16]) *
+                    glm::vec4(foot.rest, 1.0f))
+                .z;
+        };
+        const std::string joint = std::string("leg_") + (foot.rest.z > 0.0f ? "f" : "b") +
+                                  (foot.rest.x > 0.0f ? "l" : "r");
+        ASSERT_EQ(foot.events.size(), 1u);
+        const float landing = reach(joint, foot.events.front());
+        for (float phase = 0.0f; phase < 1.0f; phase += 0.05f)
+            EXPECT_LE(reach(joint, phase), landing + 1e-3f) << joint << " at " << phase;
+    }
+}
+
+TEST_F(WildlifePresentation, EverySpeciesHasFeetAndABrokenGaitOnlySilencesIt) {
+    for (const auto& kind : species.all())
+        EXPECT_FALSE(library.Find(kind.species_id())->feet.empty()) << kind.id;
+
+    const TableRoot root(TableText());
+    const auto file = root.Path() / "data/models/creatures/grovestrider/grovestrider.gait.json";
+    std::ifstream input(file);
+    auto gait = nlohmann::json::parse(input);
+    input.close();
+    auto& rows = gait["species"];
+    rows.erase("gloomstalker");
+    rows["dusk_heron"] = {{"profile", "flight"}};
+    rows["tide_grazer"]["feet"]["fin"] = {{"events", {0.0}}};
+    rows["grovestrider"]["feet"]["leg_fl"]["events"] = {1.5};
+    std::ofstream(file) << gait.dump();
+    WildlifeLibrary partial;
+    std::vector<std::string> errors;
+    EXPECT_TRUE(LoadWildlife(root.Path(), species, partial, errors));
+    EXPECT_EQ(errors.size(), 3u) << Joined(errors);
+    for (const char* problem : {"'gloomstalker': has no gait", "no joint 'fin'", "foot 'leg_fl'"})
+        EXPECT_NE(Joined(errors).find(problem), std::string::npos) << problem;
+    EXPECT_TRUE(partial.Find(species.FindByName("dusk_heron")->species_id())->feet.empty());
+    EXPECT_EQ(partial.Find(Plain().species_id())->feet.size(), 3u);
+}
+
+TEST(WildlifeFootfalls, NameTheSoundAndDropTheDistant) {
+    const WildlifeFoot hoof{.sound = "creature_grovestrider_footstep", .events = {0.0f}};
+    const WildlifeFoot paw{.sound = std::string(kSurfaceSound), .events = {0.0f}};
+    const std::vector<WildlifeContact> contacts{
+        {entt::null, Vec3(1.0f, 0.0f, 0.0f), &hoof},
+        {entt::null, Vec3(2.0f, 0.0f, 0.0f), &paw},
+        {entt::null, Vec3(kAudibleFootfallDistance + 1.0f, 0.0f, 0.0f), &hoof}};
+    const auto heard = HeardFootfalls(contacts, Vec3(0.0f), [](const Vec3& at) {
+        return "at_" + std::to_string(static_cast<int>(at.x));
+    });
+    ASSERT_EQ(heard.size(), 2u);
+    EXPECT_EQ(heard[0].event, "creature_grovestrider_footstep");
+    EXPECT_EQ(heard[1].event, "at_2");
+    EXPECT_EQ(heard[1].position, contacts[1].position);
+}
+
 TEST_F(WildlifePresentation, NeverWritesSimulationState) {
     const auto entity = AddDressed();
     auto& transform = registry.get<C::TransformComponent>(entity);

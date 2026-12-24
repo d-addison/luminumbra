@@ -28,6 +28,7 @@ struct WildlifeModel {
     std::string walk_clip;
     std::string albedo;
     std::string normal;
+    std::string gait; // when the feet land in the walk clip, per species
 };
 
 // Reshapes one joint, and what hangs from it, on top of every clip.
@@ -59,6 +60,15 @@ bool ReadWildlifeTable(const std::filesystem::path& root,
                        WildlifeTable& table,
                        std::vector<std::string>& errors);
 
+// A foot whose landing makes a sound.
+struct WildlifeFoot {
+    std::string sound;         // an audio event, or kSurfaceSound
+    std::vector<float> events; // phases of the walk clip, in [0, 1)
+    Vec3 rest{0.0f};           // where it lands, in the drawn animal's own space
+};
+// The foot sounds like the material it steps on.
+inline constexpr std::string_view kSurfaceSound = "surface";
+
 // One species ready to draw.
 struct WildlifeLook {
     const GaitRig* rig = nullptr;
@@ -71,6 +81,7 @@ struct WildlifeLook {
     float centre_height = 0.0f;
     float half_width = 0.0f;
     std::vector<luminumbra::animation::JointPose> proportions; // one per joint, or empty
+    std::vector<WildlifeFoot> feet;                            // empty for a flyer
 };
 
 // Reshapes a sampled pose to the species' build.
@@ -94,7 +105,8 @@ public:
 
     // Builds a look for every kind. A species without a table entry is
     // reported and drawn as the first model in its base colour. False, leaving the
-    // library empty, when the table or any model cannot be used.
+    // library empty, when the table or any model cannot be used. A gait file that
+    // cannot be used is reported and only silences the feet.
     bool Load(const std::filesystem::path& root,
               std::span<const WildlifeKind> kinds,
               std::vector<std::string>& errors);

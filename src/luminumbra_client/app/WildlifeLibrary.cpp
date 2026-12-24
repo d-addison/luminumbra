@@ -78,14 +78,15 @@ private:
 
 WildlifeModel ReadModel(Reader& read, const std::string& id, const Json& row) {
     const std::string where = "model '" + id + "'";
-    if (!read.Object(row, where, {"mesh", "idle_clip", "walk_clip", "albedo", "normal"}))
+    if (!read.Object(row, where, {"mesh", "idle_clip", "walk_clip", "albedo", "normal", "gait"}))
         return {};
     return {id,
             read.Path(row, where, "mesh"),
             read.Path(row, where, "idle_clip"),
             read.Path(row, where, "walk_clip"),
             read.Path(row, where, "albedo"),
-            read.Path(row, where, "normal")};
+            read.Path(row, where, "normal"),
+            read.Path(row, where, "gait")};
 }
 
 WildlifeSpecies ReadSpecies(Reader& read,
@@ -198,6 +199,69 @@ void Shape(const WildlifeSpecies& row,
     look.centre_height = 0.5f * (bounds.low.y + bounds.high.y);
     look.half_width = std::max(-bounds.low.x, bounds.high.x);
 }
+
+Json ReadJson(const std::filesystem::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    return Json::parse(input, nullptr, false);
+}
+
+// Fills the feet from the model's gait file. The asset gate checks the measurements in
+// it; this reads only what sounds need.
+void ReadFeet(const Json& gait,
+              const std::string& file,
+              const std::string& species,
+              WildlifeLook& look,
+              std::vector<std::string>& errors) {
+    const auto fail = [&](const std::string& what) {
+        errors.push_back(file + ": species '" + species + "': " + what);
+    };
+    const auto field = [](const Json& value, const char* key) {
+        const auto found = value.is_object() ? value.find(key) : value.end();
+        return value.is_object() && found != value.end() ? *found : Json();
+    };
+    const Json row = field(field(gait, "species"), species.c_str());
+    if (!row.is_object())
+        return fail("has no gait");
+    if (field(row, "profile") == Json("flight"))
+        return; // nothing touches the ground
+    const Json feet = field(row, "feet");
+    if (!feet.is_object() || feet.empty())
+        return fail("'feet' must name the joints that touch the ground");
+
+    const auto& skeleton = look.rig->skeleton;
+    auto pose = anim::MakeBindPose(skeleton);
+    ApplyProportions(look, pose);
+    std::vector<float> palette;
+    anim::ComputeJointPalette(skeleton, pose, palette);
+    for (const auto& [name, value] : feet.items()) {
+        const auto joint = std::ranges::find(
+            skeleton.joints, anim::HashJointName(name), &anim::SkeletonJoint::nameHash);
+        if (joint == skeleton.joints.end()) {
+            fail("the model has no joint '" + name + "'");
+            continue;
+        }
+        WildlifeFoot foot;
+        const Json own = field(value, "sound");
+        const Json sound = own.is_null() ? field(row, "contact_sound") : own;
+        if (sound.is_string())
+            foot.sound = sound.get<std::string>();
+        const Json events = field(value, "events");
+        for (const auto& event : events)
+            if (event.is_number() && event.get<float>() >= 0.0f && event.get<float>() < 1.0f)
+                foot.events.push_back(event.get<float>());
+        if (foot.sound.empty() || !events.is_array() || events.empty() ||
+            foot.events.size() != events.size()) {
+            fail("foot '" + name + "' needs a sound and 'events' from 0 up to 1");
+            continue;
+        }
+        const auto index = static_cast<std::size_t>(joint - skeleton.joints.begin()) * 16;
+        const auto place = glm::make_mat4(&palette[index]) *
+                           glm::inverse(glm::make_mat4(joint->inverseBind)) *
+                           glm::vec4(0.0f, 0.0f, 0.0f, 1.0f);
+        foot.rest = Vec3(place.x, 0.0f, place.z) * look.scale;
+        look.feet.push_back(std::move(foot));
+    }
+}
 } // namespace
 
 void ApplyProportions(const WildlifeLook& look, anim::Pose& pose) {
@@ -265,6 +329,7 @@ bool WildlifeLibrary::Load(const std::filesystem::path& root,
     WildlifeLibrary loaded;
     std::vector<anim::SkinnedMeshAsset> meshes(table.models.size());
     loaded.m_rigs.resize(table.models.size());
+    std::vector<Json> gaits;
     // Try every file, so one report names everything that is missing.
     bool usable = true;
     for (std::size_t i = 0; i < table.models.size(); ++i) {
@@ -285,6 +350,8 @@ bool WildlifeLibrary::Load(const std::filesystem::path& root,
     }
     if (!usable)
         return false;
+    for (const auto& model : table.models)
+        gaits.push_back(ReadJson(root / model.gait));
 
     for (const auto& kind : kinds) {
         auto row = std::ranges::find(table.species, kind.name, &WildlifeSpecies::id);
@@ -304,6 +371,7 @@ bool WildlifeLibrary::Load(const std::filesystem::path& root,
         look.tint = source.tint;
         look.gait_speed = source.gait_speed;
         Shape(source, meshes[source.model], look, errors);
+        ReadFeet(gaits[source.model], table.models[source.model].gait, kind.name, look, errors);
         loaded.m_looks.emplace(kind.species_id, std::move(look));
     }
     *this = std::move(loaded);

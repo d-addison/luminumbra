@@ -16,6 +16,7 @@
 #include <cmath>
 #include <limits>
 #include <string>
+#include <tuple>
 
 #include <glm/gtc/constants.hpp>
 #include <glm/gtc/matrix_transform.hpp>
@@ -90,7 +91,7 @@ void UpdateGait(WildlifeMotion& motion, float scale, float dt) {
     motion.walk_time = Wrapped(motion.walk_time + dt * rate, motion.look->rig->walk.duration);
 }
 
-void SampleGait(const WildlifeMotion& motion, anim::AnimationPlayerComponent& player) {
+void SampleGait(WildlifeMotion& motion, anim::AnimationPlayerComponent& player) {
     const auto& rig = *motion.look->rig;
     const auto sample = [&](const anim::AnimationClip& clip, double time) {
         return anim::SamplePose(rig.skeleton, clip, static_cast<float>(time));
@@ -105,6 +106,47 @@ void SampleGait(const WildlifeMotion& motion, anim::AnimationPlayerComponent& pl
                                        motion.walk_weight);
     ApplyProportions(*motion.look, player.pose);
     anim::ComputeJointPalette(rig.skeleton, player.pose, player.palette);
+    motion.pose_age = 0;
+}
+
+struct PoseCandidate {
+    float distance = 0.0f; // squared
+    std::uint32_t age = 0;
+    entt::entity entity = entt::null;
+};
+
+// Puts the animals to pose this frame first and returns how many they are. Ties
+// break on the entity, so the choice does not depend on storage order.
+std::size_t ChoosePoses(std::vector<PoseCandidate>& animals) {
+    if (animals.size() <= kDetailedWildlife)
+        return animals.size();
+    const auto nearer = [](const PoseCandidate& a, const PoseCandidate& b) {
+        return std::tie(a.distance, a.entity) < std::tie(b.distance, b.entity);
+    };
+    const auto longer = [&](const PoseCandidate& a, const PoseCandidate& b) {
+        return a.age != b.age ? a.age > b.age : nearer(a, b);
+    };
+    const auto rest =
+        animals.begin() + static_cast<std::ptrdiff_t>(kDetailedWildlife - kRotatingWildlife);
+    std::nth_element(animals.begin(), rest, animals.end(), nearer);
+    std::nth_element(
+        rest, rest + static_cast<std::ptrdiff_t>(kRotatingWildlife), animals.end(), longer);
+    return kDetailedWildlife;
+}
+
+// Reports each foot that landed while the walk clip went from phase `from` to `to`.
+void AddContacts(entt::entity entity,
+                 const WildlifeMotion& motion,
+                 const Vec3& scale,
+                 float from,
+                 float to,
+                 std::vector<WildlifeContact>& contacts) {
+    const Quat facing = glm::angleAxis(motion.yaw, Vec3(0.0f, 1.0f, 0.0f));
+    for (const auto& foot : motion.look->feet)
+        for (const float event : foot.events)
+            if (from <= to ? from < event && event <= to : from < event || event <= to)
+                contacts.push_back(
+                    {entity, motion.drawn_position + facing * (foot.rest * scale), &foot});
 }
 
 // The renderer draws translate(position) * rotation * drawOffset * scale. Undo the
@@ -250,8 +292,27 @@ void DressRegionalWildlife(entt::registry& registry,
     }
 }
 
-void UpdateWildlifePresentation(entt::registry& registry, float dt) {
+std::vector<WildlifeFootfall>
+HeardFootfalls(std::span<const WildlifeContact> contacts,
+               const Vec3& listener,
+               const std::function<std::string(const Vec3&)>& surface_event) {
+    std::vector<WildlifeFootfall> heard;
+    for (const auto& contact : contacts)
+        if (glm::distance(contact.position, listener) <= kAudibleFootfallDistance)
+            heard.push_back({contact.foot->sound == kSurfaceSound ? surface_event(contact.position)
+                                                                  : contact.foot->sound,
+                             contact.position});
+    return heard;
+}
+
+std::size_t UpdateWildlifePresentation(entt::registry& registry,
+                                       float dt,
+                                       const Vec3& viewer,
+                                       std::vector<WildlifeContact>* contacts) {
     std::vector<entt::entity> gone;
+    std::vector<PoseCandidate> unposed;
+    if (contacts)
+        contacts->clear();
     auto view = registry.view<WildlifeMotion,
                               const C::TransformComponent,
                               C::SkinnedMeshComponent,
@@ -276,19 +337,36 @@ void UpdateWildlifePresentation(entt::registry& registry, float dt) {
                                        static_cast<float>(decay->decay_duration);
                 sink = std::clamp(progress * 2.0f - 1.0f, 0.0f, 1.0f);
             }
-            if (player.palette.empty())
-                SampleGait(motion, player); // otherwise hold the last living pose
         } else {
             motion.fallen = 0.0f;
+            const float walk = std::max(motion.look->rig->walk.duration, 1e-3f);
+            const auto phase = [&] {
+                return static_cast<float>(motion.walk_time) / walk;
+            };
+            const float from = phase();
             UpdateGait(motion, transform.scale.y, dt);
-            SampleGait(motion, player);
+            if (contacts && motion.walking && dt > 0.0f)
+                AddContacts(entity, motion, transform.scale, from, phase(), *contacts);
+        }
+        // The dead hold their last living pose, and so does everything while paused.
+        const bool posed = !player.palette.empty();
+        if (!posed || (motion.fallen <= 0.0f && dt > 0.0f)) {
+            const Vec3 away = motion.drawn_position - viewer;
+            unposed.push_back({glm::dot(away, away), motion.pose_age, entity});
+            if (posed)
+                ++motion.pose_age;
         }
         view.get<C::SkinnedMeshComponent>(entity).drawOffset = DrawOffset(motion, transform, sink);
     }
+    const std::size_t posed = ChoosePoses(unposed);
+    for (std::size_t i = 0; i < posed; ++i)
+        SampleGait(view.get<WildlifeMotion>(unposed[i].entity),
+                   view.get<anim::AnimationPlayerComponent>(unposed[i].entity));
     // A finished carcass of a founder stays in the simulation; stop drawing it.
     for (const auto entity : gone)
         registry.remove<WildlifeMotion, C::SkinnedMeshComponent, anim::AnimationPlayerComponent>(
             entity);
+    return posed;
 }
 
 AntPose AntPoseAt(double time, std::size_t index, std::size_t count, Vec2 nest, Vec2 food) {

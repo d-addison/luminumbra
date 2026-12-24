@@ -5,6 +5,7 @@
 // position, a save or a world hash.
 
 #include "../../../include/luminumbra/core/Types.h"
+#include "app/WildlifeContacts.h"
 #include "app/WildlifeLibrary.h"
 #include "rendering/rhi/PlantDraw.h"
 
@@ -12,6 +13,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -72,6 +74,7 @@ struct WildlifeMotion {
     double walk_time = 0.0;
     bool walking = false;
     bool placed = false;
+    std::uint32_t pose_age = std::numeric_limits<std::uint32_t>::max(); // frames; max = never
 };
 
 // Gives an animal its species' mesh, tint, build and clips. `phase` in [0, 1) staggers
@@ -100,7 +103,18 @@ void DressRegionalWildlife(entt::registry& registry,
 
 // Call once per frame after the simulation. Picks idle or walk from the speed the
 // animal really moves at, turns it to face its path, and lays the dead down.
-void UpdateWildlifePresentation(entt::registry& registry, float dt);
+//
+// Moving and turning are cheap and happen to every animal every frame. Posing the
+// skeleton is not: at most kDetailedWildlife animals are posed per call. Those nearest
+// to `viewer` are posed every frame; kRotatingWildlife of the places go round the
+// rest, longest unposed first, which hold their last pose in between. Returns how
+// many were posed. Replaces `contacts`, when given, with the feet that landed.
+inline constexpr std::size_t kDetailedWildlife = 32;
+inline constexpr std::size_t kRotatingWildlife = 8;
+std::size_t UpdateWildlifePresentation(entt::registry& registry,
+                                       float dt,
+                                       const Vec3& viewer = Vec3(0.0f),
+                                       std::vector<WildlifeContact>* contacts = nullptr);
 
 struct AntPose {
     Vec2 position{0.0f}; // x/z

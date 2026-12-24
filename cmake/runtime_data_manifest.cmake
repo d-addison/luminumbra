@@ -60,6 +60,7 @@ set(LUMINUMBRA_RUNTIME_DATA_MANIFEST
     "fonts/Lora/static/Lora-SemiBold.ttf"
     "fonts/Lora/static/Lora-SemiBoldItalic.ttf"
     "locales/en-US.json"
+    "models/creatures/grovestrider/grovestrider.gait.json"
     "models/creatures/grovestrider/grovestrider.gltf"
     "models/creatures/grovestrider/grovestrider.idle.lanim"
     "models/creatures/grovestrider/grovestrider.lmesh"

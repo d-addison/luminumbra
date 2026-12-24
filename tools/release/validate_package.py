@@ -119,7 +119,7 @@ def wildlife_model_paths() -> tuple[str, ...]:
             raise ValueError(f"{WILDLIFE_TABLE}: species '{name}' names an unknown model")
     paths = [WILDLIFE_TABLE, WILDLIFE_POPULATION]
     for name, row in models.items():
-        for key in ("mesh", "idle_clip", "walk_clip", "albedo", "normal"):
+        for key in ("mesh", "idle_clip", "walk_clip", "albedo", "normal", "gait"):
             path = row.get(key)
             if (not isinstance(path, str) or not path.startswith("data/") or
                     relative_path(path) is None):

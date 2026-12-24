@@ -7317,8 +7317,11 @@ int main(int argc, char* argv[]) {
                                 g_app.worldDressing.wildlife,
                                 g_app.worldDressing.wildlifeCursor);
                         }
-                        Luminumbra::Client::UpdateWildlifePresentation(wreg,
-                                                                       static_cast<float>(wdt));
+                        Luminumbra::Client::UpdateWildlifePresentation(
+                            wreg,
+                            static_cast<float>(wdt),
+                            g_camera->Position,
+                            &g_app.worldDressing.wildlifeContacts);
                         g_app.foragers.antTime += wdt;
                         Luminumbra::Client::UpdateAntMarkers(renderPipeline.small_fauna(),
                                                              *gameSession,

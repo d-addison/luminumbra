@@ -6,7 +6,8 @@
       "idle_clip": "data/models/creatures/grovestrider/grovestrider.idle.lanim",
       "walk_clip": "data/models/creatures/grovestrider/grovestrider.walk.lanim",
       "albedo": "data/textures/creatures/grovestrider/grovestrider_albedo_256.ltex",
-      "normal": "data/textures/creatures/grovestrider/grovestrider_normal_256.ltex"
+      "normal": "data/textures/creatures/grovestrider/grovestrider_normal_256.ltex",
+      "gait": "data/models/creatures/grovestrider/grovestrider.gait.json"
     }
   },
   "species": {
