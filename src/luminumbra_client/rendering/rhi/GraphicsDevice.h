@@ -356,6 +356,11 @@ public:
         return nullptr;
     }
     [[nodiscard]] virtual Capabilities capabilities() const = 0;
+    // Why the device can take no more work. Empty while it works. OpenGL never says so: its
+    // context asks for no reset notification.
+    [[nodiscard]] virtual std::string loss() const {
+        return {};
+    }
     virtual CommandEncoder& graphics() = 0;
     // Where set_uniform goes while this device is in use. Null means OpenGL.
     virtual UniformReceiver* uniforms() {

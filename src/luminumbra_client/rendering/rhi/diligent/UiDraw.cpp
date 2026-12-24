@@ -148,7 +148,7 @@ void FullscreenDevice::clear_image(ITexture& image) {
     Step step;
     step.outputs[0] = &image;
     step.clears[0] = transparent;
-    record({step});
+    static_cast<void>(record({step})); // The next draw reports a lost device.
 }
 
 bool FullscreenDevice::create_ui_layer(const Layer& layer) {
@@ -344,8 +344,7 @@ bool FullscreenDevice::copy_ui(const UiCopy& command) {
         if (!copy_image(
                 source, extent, texture(command.texture), extent, Filter::Nearest, nullptr, steps))
             return false;
-        record(steps);
-        return true;
+        return record(steps);
     }
     if (command.source == command.destination)
         return refuse("a UI layer cannot be copied to itself");

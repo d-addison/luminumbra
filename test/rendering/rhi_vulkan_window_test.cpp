@@ -138,6 +138,15 @@ TEST_F(RhiVulkanWindow, WaitsWhileMinimized) {
     EXPECT_TRUE(shown->present(true));
 }
 
+TEST_F(RhiVulkanWindow, ShowsNothingOnALostDevice) {
+    paint();
+    ASSERT_TRUE(shown->present(false));
+    device->lose("removed by the test");
+    EXPECT_FALSE(shown->present(true));
+    EXPECT_EQ(shown->compose(), nullptr);
+    EXPECT_FALSE(shown->resize(size()));
+}
+
 TEST_F(RhiVulkanWindow, RefusesAWindowWithoutASize) {
     std::string error;
     EXPECT_FALSE(Vk::Window::open(*device, native(), {0, 90}, error));

@@ -168,7 +168,10 @@ BakedAtlas FullscreenDevice::bake_atlas(const AtlasBake& bake, std::string& erro
         error = refusal_;
         return {};
     }
-    record(steps);
+    if (!record(steps)) {
+        error = refusal_;
+        return {};
+    }
     const auto pixels = device_.read(*albedo, 4);
     if (pixels.size() != bake.rgba.size())
         return fail("the atlas could not be read back");

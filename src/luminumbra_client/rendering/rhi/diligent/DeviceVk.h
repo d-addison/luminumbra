@@ -67,13 +67,24 @@ public:
                                 std::uint32_t layer = 0);
     // The whole buffer, under the same conditions.
     std::vector<std::byte> read(Diligent::IBuffer& buffer);
-    // Submits recorded work and waits for it.
+    // Submits recorded work and waits for it, unless the device is lost.
     void finish();
+
+    // Asks the driver whether the device still takes work. Diligent keeps that answer to
+    // itself. Call it once per frame, between frames.
+    bool working();
+    // Why the device can take no more work. Empty while it works. Once set it stays set: only
+    // a new device helps. From then on nothing here submits work or waits for it.
+    const std::string& loss() const {
+        return loss_;
+    }
+    void lose(std::string reason);
 
 private:
     DeviceVk() = default;
 
     CapabilitySnapshot snapshot_;
+    std::string loss_;
     Diligent::RefCntAutoPtr<Diligent::IRenderDevice> device_;
     Diligent::RefCntAutoPtr<Diligent::IDeviceContext> context_;
 };

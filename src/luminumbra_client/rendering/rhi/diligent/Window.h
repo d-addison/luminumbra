@@ -35,9 +35,10 @@ public:
         return minimized_;
     }
     // An empty side means that the window is minimized. The canvas then stays as it was.
-    // False when there is no memory for the new size: the old canvas also stays.
+    // False when there is no memory for the new size, and then the old canvas also stays, or
+    // when the device is lost.
     bool resize(Extent extent);
-    // Shows the canvas. False while the window is minimized.
+    // Shows the canvas. False while the window is minimized and once the device is lost.
     bool present(bool wait_for_display);
     // Draws the canvas to the next image of the window without showing it. For tests.
     Diligent::ITexture* compose();

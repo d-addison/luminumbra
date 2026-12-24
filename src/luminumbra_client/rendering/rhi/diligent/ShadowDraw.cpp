@@ -101,7 +101,8 @@ bool FullscreenDevice::draw_shadow_depth(const ShadowDraw& draw) {
             return false;
         Steps steps;
         steps.push_back(std::move(clear));
-        record(steps);
+        if (!record(steps))
+            return false;
         const auto matrix = light_space(draw.matrices[index]);
         set_uniform(draw.terrain, "u_useInstanceOrigin", 1);
         set_uniform(draw.terrain, "u_lightSpaceMatrix", matrix);
@@ -182,8 +183,8 @@ bool FullscreenDevice::draw_shadow(const ShadowDraw& draw) {
     parameter_error_.clear();
     if (!plan_shadow_tint(draw, program, tint) || !draw_shadow_depth(draw))
         return false;
-    if (!tint.empty())
-        record(tint);
+    if (!tint.empty() && !record(tint))
+        return false;
     refusal_.clear();
     return true;
 }

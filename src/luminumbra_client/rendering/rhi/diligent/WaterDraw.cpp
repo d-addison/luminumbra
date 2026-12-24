@@ -183,7 +183,8 @@ WaterResult FullscreenDevice::draw_water(const WaterDraw& draw) {
             program->values = std::move(values);
         return {};
     }
-    record(steps);
+    if (!record(steps))
+        return {};
 
     WaterResult result;
     result.generated = static_cast<bool>(draw.caustics.target);

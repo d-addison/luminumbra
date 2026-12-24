@@ -157,8 +157,7 @@ bool FullscreenDevice::begin_gbuffer(const GBufferBegin& command) {
     step.clear_depth = true;
     Steps steps;
     steps.push_back(std::move(step));
-    record(steps);
-    return true;
+    return record(steps);
 }
 
 // Each draw names its program and images again, except terrain. The checks are made now

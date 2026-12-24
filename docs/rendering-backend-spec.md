@@ -637,8 +637,11 @@ the only backend the client can run:
   geometry stage of the particles, which only a test switches on. The window has no depth image,
   so a scene draw that tests depth cannot go straight into it.
 - Row 15 is partial. `Window` shows an image through a swap chain, follows the size of
-  the window and waits while it is minimized. Device loss, UI restore and the selector
-  are missing. A Vulkan client also needs its own path for the storage that passes still
+  the window and waits while it is minimized. The client reads
+  the backend request, and `Startup` already retries once with OpenGL and restores the
+  UI and input. A lost device stops submissions, hands out no pending sample and never
+  starts a wait; the client does not yet restart from one, because it cannot run Vulkan.
+  A Vulkan client also needs its own path for the storage that passes still
   allocate through OpenGL, such as the terrain pool.
 - Row 16 is partial. Capability reports and the vendor list exist. The hardware runs and
   the qualification fixtures do not.

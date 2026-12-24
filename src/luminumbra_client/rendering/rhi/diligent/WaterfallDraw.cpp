@@ -83,7 +83,8 @@ bool FullscreenDevice::draw_waterfalls(const WaterfallDraw& draw) {
         program->values = kept;
         return false;
     }
-    record(steps);
+    if (!record(steps))
+        return false;
     for (const auto& sheet : draw.sheets)
         draw.submitted[sheet.index] = 1;
     return true;

@@ -105,6 +105,8 @@ bool Window::make_canvas(Extent extent) {
 }
 
 bool Window::resize(Extent extent) {
+    if (!device_.loss().empty())
+        return false;
     minimized_ = !extent.width || !extent.height;
     if (minimized_)
         return true;
@@ -118,7 +120,8 @@ bool Window::resize(Extent extent) {
 }
 
 ITexture* Window::compose() {
-    auto* view = minimized_ ? nullptr : chain_->GetCurrentBackBufferRTV();
+    auto* view =
+        minimized_ || !device_.loss().empty() ? nullptr : chain_->GetCurrentBackBufferRTV();
     if (!view)
         return nullptr;
     auto& context = device_.context();
@@ -135,6 +138,10 @@ ITexture* Window::compose() {
 
 bool Window::present(bool wait_for_display) {
     if (!compose())
+        return false;
+    // Presenting waits for the next image, and a lost device may never give one.
+    device_.context().Flush();
+    if (!device_.working())
         return false;
     chain_->Present(wait_for_display ? 1 : 0);
     return true;

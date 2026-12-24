@@ -233,7 +233,8 @@ DeviceVk::Creation DeviceVk::create(const DeviceRequest& request) {
 }
 
 DeviceVk::~DeviceVk() {
-    // Diligent reports an error if a context dies with unsubmitted work.
+    // Diligent reports an error if a context dies with unsubmitted work. This is safe on a
+    // lost device too: Vulkan has every wait return in finite time once the device is lost.
     if (context_) {
         context_->Flush();
         context_->WaitForIdle();
@@ -271,6 +272,8 @@ std::vector<std::byte> DeviceVk::read(ITexture& texture,
                                       std::size_t texel_bytes,
                                       std::uint32_t level,
                                       std::uint32_t layer) {
+    if (!loss_.empty())
+        return {};
     auto desc = texture.GetDesc();
     const bool volume = desc.Type == RESOURCE_DIM_TEX_3D;
     if (level >= desc.MipLevels || layer >= (volume ? 1u : desc.ArraySize))
@@ -322,6 +325,8 @@ std::vector<std::byte> DeviceVk::read(ITexture& texture,
 }
 
 std::vector<std::byte> DeviceVk::read(IBuffer& buffer) {
+    if (!loss_.empty())
+        return {};
     BufferDesc desc;
     desc.Name = "Readback";
     desc.Size = buffer.GetDesc().Size;
@@ -346,7 +351,11 @@ std::vector<std::byte> DeviceVk::read(IBuffer& buffer) {
 }
 
 void DeviceVk::finish() {
+    if (!loss_.empty())
+        return;
     context_->Flush();
+    if (!working())
+        return;
     context_->WaitForIdle();
     context_->FinishFrame();
 }

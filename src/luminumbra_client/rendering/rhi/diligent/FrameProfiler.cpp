@@ -38,6 +38,8 @@ FrameProfiler::~FrameProfiler() {
 }
 
 void FrameProfiler::begin_frame() {
+    if (!device_.loss().empty())
+        return;
     session_.BeginPresentation();
     group_timing() = {.owner = this,
                       .begin =
@@ -52,12 +54,16 @@ void FrameProfiler::begin_frame() {
 
 bool FrameProfiler::end_frame(std::uint64_t attribution_frame) {
     detach();
+    if (!device_.loss().empty())
+        return false;
     return session_.EndPresentation(attribution_frame);
 }
 
 bool FrameProfiler::finish() {
     detach();
     device_.finish();
+    if (!device_.loss().empty())
+        return false;
     return session_.Finish();
 }
 

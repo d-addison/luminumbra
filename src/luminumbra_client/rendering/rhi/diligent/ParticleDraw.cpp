@@ -119,7 +119,6 @@ bool FullscreenDevice::draw_particles(const ParticleDraw& draw) {
         program->values = kept;
         return false;
     }
-    record(steps);
-    return true;
+    return record(steps);
 }
 } // namespace Luminumbra::Rendering::Rhi::DiligentBackend

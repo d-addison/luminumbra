@@ -206,8 +206,7 @@ bool FullscreenDevice::draw_glass(const GlassAccum& draw) {
         program->values = kept;
         return false;
     }
-    record(steps);
-    return true;
+    return record(steps);
 }
 
 bool FullscreenDevice::plan_glass_resolve(const GlassResolve& draw,
@@ -259,7 +258,6 @@ bool FullscreenDevice::resolve_glass(const GlassResolve& draw) {
     Steps steps;
     if (!plan_glass_resolve(draw, *program, steps))
         return false;
-    record(steps);
-    return true;
+    return record(steps);
 }
 } // namespace Luminumbra::Rendering::Rhi::DiligentBackend

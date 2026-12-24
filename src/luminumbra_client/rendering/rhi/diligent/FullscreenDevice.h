@@ -189,6 +189,9 @@ public:
 
     std::unique_ptr<ReadbackSlots> create_readback(std::size_t bytes, std::size_t slots) override;
     Capabilities capabilities() const override;
+    std::string loss() const override {
+        return device_.loss();
+    }
     CommandEncoder& graphics() override {
         return *this;
     }
@@ -390,11 +393,11 @@ private:
         parameter_error_.clear();
         const DeviceScope scope(*this);
         Steps steps;
-        if (!plan(steps) || (!parameter_error_.empty() && !refuse(parameter_error_))) {
+        if (!plan(steps) || (!parameter_error_.empty() && !refuse(parameter_error_)) ||
+            !record(steps)) {
             program.values = kept;
             return false;
         }
-        record(steps);
         return true;
     }
     // Gives the step a buffer of its own. Null if it cannot be made.
@@ -509,7 +512,8 @@ private:
                      Diligent::ITexture* normal,
                      Diligent::ITexture* depth,
                      Steps& steps);
-    void record(const Steps& steps);
+    // False, with nothing recorded, once the device is lost.
+    [[nodiscard]] bool record(const Steps& steps);
 
     bool add_ui_program(ProgramHandle program,
                         std::string_view vertex,

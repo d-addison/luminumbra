@@ -345,6 +345,10 @@ bool ComputeStore::resolve(const ComputeDispatch& command,
 }
 
 bool ComputeStore::dispatch(const ComputeDispatch& command, std::string& refusal) {
+    if (!device_.loss().empty()) {
+        refusal = "the device is lost: " + device_.loss();
+        return false;
+    }
     auto* program = lookup(programs_, command.program);
     if (!program) {
         refusal = "the compute program is not registered";

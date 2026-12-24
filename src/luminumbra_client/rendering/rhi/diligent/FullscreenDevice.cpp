@@ -968,11 +968,12 @@ bool FullscreenDevice::draw(const Draw& draw) {
         program->values = kept;
         return false;
     }
-    record(steps);
-    return true;
+    return record(steps);
 }
 
-void FullscreenDevice::record(const Steps& steps) {
+bool FullscreenDevice::record(const Steps& steps) {
+    if (!device_.loss().empty())
+        return refuse("the device is lost: " + device_.loss());
     auto& context = device_.context();
     constexpr auto transition = RESOURCE_STATE_TRANSITION_MODE_TRANSITION;
     constexpr auto keep = RESOURCE_STATE_TRANSITION_MODE_NONE;
@@ -1091,6 +1092,7 @@ void FullscreenDevice::record(const Steps& steps) {
     context.SetRenderTargets(0, nullptr, nullptr, keep);
     refusal_.clear();
     ++draws_;
+    return true;
 }
 
 bool FullscreenDevice::present(const Blit& blit) {
@@ -1105,8 +1107,7 @@ bool FullscreenDevice::present(const Blit& blit) {
                     opaque_black,
                     steps))
         return false;
-    record(steps);
-    return true;
+    return record(steps);
 }
 
 bool FullscreenDevice::copy_depth(const Blit& blit, bool already_copied) {
@@ -1119,9 +1120,7 @@ bool FullscreenDevice::copy_depth(const Blit& blit, bool already_copied) {
     Steps steps;
     if (!copy_depth_image(source->depth, destination->depth, blit.from, steps))
         return false;
-    if (!already_copied)
-        record(steps);
-    return true;
+    return already_copied || record(steps);
 }
 
 bool FullscreenDevice::copy_color(const RenderResourceRegistry&,
@@ -1138,8 +1137,7 @@ bool FullscreenDevice::copy_color(const RenderResourceRegistry&,
                     nullptr,
                     steps))
         return false;
-    record(steps);
-    return true;
+    return record(steps);
 }
 
 bool FullscreenDevice::dispatch(const ComputeDispatch& command) {

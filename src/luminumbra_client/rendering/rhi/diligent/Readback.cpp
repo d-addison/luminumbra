@@ -39,6 +39,8 @@ public:
               std::size_t from,
               std::size_t to,
               std::size_t bytes) override {
+        if (!device_.loss().empty())
+            return false;
         auto& slot = slots_[index];
         const auto* known = buffers_.find(source);
         const auto size = known ? known->buffer->GetDesc().Size : 0;
@@ -60,6 +62,9 @@ public:
     }
 
     const void* finished(std::size_t index) override {
+        // What a lost device left in its memory means nothing.
+        if (!device_.loss().empty())
+            return nullptr;
         auto& slot = slots_[index];
         if (!slot.mapped && slot.signal && fence_->GetCompletedValue() >= slot.signal)
             device_.context().MapBuffer(slot.buffer, MAP_READ, MAP_FLAG_DO_NOT_WAIT, slot.mapped);

@@ -755,9 +755,13 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertNotIn("if(exit_code==0)exit_code=1;", final)
 
     def test_all_initialization_refusals_share_normal_teardown(self):
-        self.assertIn("startup.start(Rhi::Backend::Gl);", self.client)
-        self.assertNotIn("SelectedBackendFromEnv(", self.client)
-        self.assertIn("returnfailure.exit_code;", cpp_block(self.client, "if(!boot.effective)"))
+        # LUMIN_RHI and the saved setting choose; an unset request stays on OpenGL.
+        self.assertIn('ReadEnvironment("LUMIN_RHI")', self.client)
+        self.assertIn("startup.start(backend_request.backend);", self.client)
+        self.assertIn("returnRhi::BackendRefusal(adapter).empty();", self.client)
+        self.assertIn("factory.refusal=Rhi::BackendRefusal;", self.client)
+        self.assertIn("returnboot.failures.back().exit_code;",
+                      cpp_block(self.client, "if(!boot.effective)"))
         attempt = cpp_block(self.startup, "voidStartup::attempt(")
         for hook in ("select(adapter)", "initialize()", "create_window()", "load_graphics()",
                      "create_imgui()", "start_platform()", "start_imgui_renderer()", "start_ui()"):
