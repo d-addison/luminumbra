@@ -134,6 +134,17 @@ release until fixed and locked down with a deterministic regression test.
     slots, caps outstanding work at 4096 ticks and `max(64 MiB, T)` bytes, caps
     disk segments, and latches overload cleanly without altering simulation or
     exhausting storage.
+- **Local-only server discovery (`DiscoverySocket.cpp`, `DiscoveryHost.cpp`, `ServerBrowser.cpp`, `DirectoryMain.cpp`):**
+  - Off by default. Every discovery socket refuses peers outside private, link-local and
+    loopback ranges and sends with an IP hop limit of 1.
+  - Fixed-size datagrams, strict decoding, capped tables and budgets per source and in
+    total bound the work of beacons, probes and directory requests. Probe replies are never
+    larger than the challenge.
+  - Directory writes need a per-endpoint random token that is unrelated to reconnect
+    credentials and is never logged or listed. The protocol is plaintext, so a server refuses to
+    send its token to another machine without `--directory-plaintext`.
+  - Beacons, listings and probe replies are unauthenticated. Someone on the same network
+    can forge them, and Hello admission still decides every join.
 
 ## Mod Loader and Asset Kit Threat Model
 
@@ -228,6 +239,7 @@ corpus before closing the finding.
 | --- | --- | --- | --- |
 | `save-loader-corruption-corpus` | Save loader | `test/persistence/save_load_corruption_corpus_test.cpp`, `test/persistence/persistence_hardening_test.cpp`, `test/persistence/world_open_refusal_test.cpp` | Bit-flipped LZ4 payloads, multi-offset truncation, JSON depth/size caps, schema skew, symlink/rollback refusal |
 | `network-wire-framing` | Network replication & packets | `test/net/tcp_frame_bounds_test.cpp`, `test/net/message_receive_queue_test.cpp`, `test/net/runtime_tcp_hello_test.cpp`, `test/net/BodyWireRoundTrip_test.cpp` | Oversized/truncated TCP frames, Hello v4 admission & timeout, receive-work saturation, malformed replication/body wire bytes |
+| `server-discovery` | LAN beacons, probes & directory requests | `test/net/server_discovery_directory_test.cpp`, `test/net/discovery_sockets_test.cpp` | Malformed, truncated and oversized datagrams and requests, forged sources, floods, wrong tokens |
 | `kit-glb-manifest` | Mod loader & asset kits | `test/client/world_content_kit_test.cpp`, `tools/assets/test_asset_kit.py`, `tools/blender/test_validate_glb.py`, `tools/assets/test_validate_prop_container.py` | Kit `manifest.json` path traversal, geometric bounds, corrupt GLB chunks/accessors, prop container & sidecar refusals |
 | `luau-sandbox-escape` | Luau scripting sandbox | `test/scripting/lua_sandbox_escape_test.cpp`, `test/scripting/lua_api_manifest_gate_test.cpp`, `test/common/Ecotope_test.cpp`, `test/scripting/SimScriptDeterminism_test.cpp` | Disallowed stdlib/loader probes, builtin immutability, cross-state isolation, AST subset rejection, instruction/memory caps |
 
