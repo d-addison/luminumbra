@@ -338,6 +338,10 @@ TEST(CaveCollision, BodyReplaysEachContactThroughLockstep) {
     config.preset_content_hash = Luminumbra::TestSupport::PresetIdentityFixtureHash();
     config.hash_cadence_ticks = 1;
     constexpr std::uint64_t ticks = 140;
+    // 60 ticks each way at 3 m/s, 100 mm per tick, over a flat floor and clear
+    // of the walls: the edges between floor triangles must take nothing.
+    constexpr std::int64_t start_x = 5000;
+    constexpr std::int64_t far_x = start_x + 60 * 100;
     {
         auto world = FlatCaveWorld(true);
         ASSERT_TRUE(world->adopt_streamed_chunk(Tunnel(*world)));
@@ -362,11 +366,11 @@ TEST(CaveCollision, BodyReplaysEachContactThroughLockstep) {
                 ASSERT_EQ(walker.state.support.kind, body::SupportKind::Terrain) << tick;
             }
             if (tick == 80) {
-                EXPECT_EQ(walker.state.position_mm[0], 10989);
+                EXPECT_EQ(walker.state.position_mm[0], far_x);
             }
             writer.RecordCheckpoint(walker.checkpoint(tick));
         }
-        EXPECT_EQ(walker.state.position_mm[0], 4995);
+        EXPECT_EQ(walker.state.position_mm[0], start_x);
         ASSERT_TRUE(writer.Finalize(ticks));
     }
     const auto recorded = replay::ReadReplay(path);
@@ -403,7 +407,7 @@ TEST(CaveCollision, BodyReplaysEachContactThroughLockstep) {
         ASSERT_EQ(session.AdmissionStatus().confirmed_hash_tick, record.tick);
     }
     EXPECT_FALSE(session.Status().desynced);
-    EXPECT_EQ(replayed.state.position_mm[0], 4995);
+    EXPECT_EQ(replayed.state.position_mm[0], start_x);
 }
 
 TEST(CaveCollision, LayerBudgetsRefuseExcessWithoutReplacingPublishedTerrain) {

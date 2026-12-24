@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <bit>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -187,9 +188,48 @@ TEST(PlayerBodyContinuation, Scalars) {
     record.free_slots = {0};
     EXPECT_FALSE(P::EncodeOwnerContinuation(record, unchanged));
     record.free_slots = {1, 0};
-    record.player.reset();
-    EXPECT_FALSE(P::EncodeOwnerContinuation(record, unchanged)) << "missing local shared owner";
     EXPECT_EQ(unchanged, "prior");
+
+    // A headless host has no local player. Its first avatar names the shared
+    // body group, and every other rule still holds.
+    record.player.reset();
+    const auto add = [&](std::uint64_t id, const char* identity) {
+        auto body = Sample(ControllerKind::Avatar);
+        body.state.key.id = id;
+        body.identity = identity;
+        body.player_id = static_cast<std::uint32_t>(record.avatars.size());
+        W::PlayerAvatarOwnerState owner;
+        owner.avatar = W::ProjectBodyAvatar(body.player_id, body.state);
+        EXPECT_TRUE(EncodeContinuation(body, version, owner.physics.bytes, owner.physics.size));
+        record.avatars.push_back(owner);
+    };
+    add(19, "0123456789abcdef");
+    ASSERT_TRUE(P::EncodeOwnerContinuation(record, encoded));
+    ASSERT_TRUE(P::DecodeOwnerContinuation(encoded, copy));
+    EXPECT_FALSE(copy.player.has_value());
+    EXPECT_EQ(copy.avatars.size(), 2u);
+    std::string again;
+    ASSERT_TRUE(P::EncodeOwnerContinuation(copy, again));
+    EXPECT_EQ(again, encoded);
+    const auto headless = record;
+    const auto refused = [&](const char* reason) {
+        EXPECT_FALSE(P::EncodeOwnerContinuation(record, unchanged)) << reason;
+        EXPECT_EQ(unchanged, "prior") << reason;
+        record = headless;
+    };
+    record.version = 1;
+    refused("common body in a version 1 record");
+    record.simulation_tick = 1;
+    refused("body saved at another tick");
+    std::swap(record.avatars.front(), record.avatars.back());
+    record.anchor = record.avatars.front().avatar.position;
+    refused("avatars out of order");
+    record.avatars.pop_back();
+    add(17, "0123456789abcdef");
+    refused("two owners of one body");
+    record.avatars.pop_back();
+    add(19, "fedcba9876543210");
+    refused("body of another group");
 
     // Account for the wrapper, including a final player after 15 large records.
     P::OwnerContinuation budget;
