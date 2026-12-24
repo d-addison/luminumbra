@@ -1,0 +1,49 @@
+# Engine and game split {#engine-split}
+
+This is the slice list for issue #79. The ownership rules are in
+[Engine, modules, and game ownership](../engine-game-boundary.md).
+
+`tools/ci/test_engine_game_boundary.py` measures the state. It counts every
+include that goes from an engine file to a game file, per CMake target. There were
+380 before this work. The common library now has none.
+
+## Done
+
+1. **Game policy leaves the engine sources.** The engine declares neutral functions
+   and interfaces, and the game library defines them at link time:
+   `world/SessionContent.h` (species content), `persistence/SessionAuthority.h`
+   (plants and creature roster), `systems/RegionalFieldSource.h` (regional wind,
+   weather and aether) and `ai/TickAdmission.h` (which owners run this tick).
+   Replay capture of a game session is in `replay/SessionReplay.cpp`.
+2. **Two libraries.** `luminumbra_engine` holds the engine objects.
+   `luminumbra_common` adds the game sources and links the engine, so existing
+   consumers do not change.
+3. **Engine-only headless start.** `luminumbra_engine_headless` links only
+   `luminumbra_engine` and starts terrain, wind, weather and physics from
+   `src/luminumbra_engine_host/content`. Its species, plant and creature functions
+   refuse such data instead of dropping it. A leaked game symbol fails its link.
+4. **Direction checks.** The two engine targets have no baseline: a game include,
+   source, link or content name fails. The baseline of the other targets can only
+   shrink; a removed edge must also be removed from the file.
+
+Engine-only graphical start and the installed consumer were already covered by the
+hosts in `test/sdk/runtime_hosts`. They use the installed runtime SDK only, which
+does not contain the renderer.
+
+## Next
+
+1. **Install `luminumbra_engine`.** Decide which of its headers are public, then
+   export it from the SDK and build the headless host from the installed package.
+2. **Client library split.** Give `luminumbra_client` the same engine and game
+   libraries. Game presentation goes to `src/luminumbra_client/game/`, which the
+   check already treats as game code. Then start the full renderer without a game.
+3. **Server modes.** Move the game modes of `luminumbra_server_app` behind the
+   session runner interface.
+
+## Last
+
+These wait for the lanes that are editing the same files.
+
+1. Mass moves in client and player, `rendering/rhi`, persistence and replay.
+2. Moving the game library and its content to the game repository.
+3. The class renames of #1603 and #1604.

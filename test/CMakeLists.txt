@@ -369,6 +369,12 @@ add_test(NAME PopulatedContinuationContract
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/gates/test_populated_continuation.py"
             "$<TARGET_FILE:luminumbra_server_app>")
 
+# The engine with game code and content physically absent.
+add_test(NAME EngineOnlyHeadlessHost
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/test/sdk/test_engine_headless.py"
+            "$<TARGET_FILE:luminumbra_engine_headless>")
+set_tests_properties(EngineOnlyHeadlessHost PROPERTIES TIMEOUT 300)
+
 add_test(NAME EditedTerrainContract
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/gates/test_edited_terrain.py"
             "$<TARGET_FILE:luminumbra_server_app>" -v)

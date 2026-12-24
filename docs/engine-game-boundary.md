@@ -51,6 +51,14 @@ runtime review. Its proposed API manifest is not evidence that every binding exi
 Script or content changes may require a controlled session restart; live reload
 must have an explicit state and compatibility contract before it is advertised.
 
+## Enforced engine library boundary
+
+`luminumbra_engine` contains the engine part of `src/luminumbra_common`, and
+`luminumbra_common` adds the game part. `luminumbra_engine_headless` starts the
+engine with no game code or content. CI refuses any game include, source, link or
+content in these two targets. The other targets keep a baseline of old includes
+that can only shrink. The [slice list](plans/engine-split.md) has the current state.
+
 ## Enforced SDK boundary
 
 The [standalone SDK](@ref installed-runtime-sdk) exports the module registry and
