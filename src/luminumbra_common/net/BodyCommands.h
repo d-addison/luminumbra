@@ -183,8 +183,9 @@ public:
     // control epoch starts a fresh group. False when the command is not newer than
     // the newest one held or is already consumed.
     bool Push(const body::BodyIntentV1& sealed);
-    // The newest three sealed commands and every outstanding edge. Empty command
-    // list when nothing is sealed.
+    // The newest sealed commands and every outstanding edge, at most three commands.
+    // One of them may be a consumed command whose edges still have no result. Empty
+    // command list when nothing is sealed.
     [[nodiscard]] BodyCommandEnvelope Build(std::uint32_t last_applied_state_seq);
     // A consumption acknowledgement: drops commands at or below `tick`.
     void OnConsumed(std::uint64_t tick);
@@ -206,7 +207,12 @@ public:
 
 private:
     std::uint32_t m_epoch = 0;
+    [[nodiscard]] bool AwaitsResult(const body::BodyIntentV1& command) const;
+    [[nodiscard]] const body::BodyIntentV1* NextUnresolved();
+
     std::vector<body::BodyIntentV1> m_sealed;
+    std::vector<body::BodyIntentV1> m_unresolved; // consumed, edges without a result
+    std::size_t m_resend_cursor = 0;
     std::set<std::uint32_t> m_outstanding;
     std::uint32_t m_packet_sequence = 0;
     std::uint64_t m_consumed = 0;

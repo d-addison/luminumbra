@@ -55,7 +55,7 @@ net::BodyPredictionProxy Ground(std::uint64_t tick) {
     slab.priority = body::Obstruction::Solid;
     slab.target.geometry = body::detail::SolidId({5, 8, 0}, 0);
     slab.origin_mm = {static_cast<std::int64_t>(tick - 1) * 5, height(tick - 1) - 500, 0};
-    slab.half_mm = {900000, 500, 900000};
+    slab.half_mm = {50000, 500, 50000};
     slab.delta_mm = {5, static_cast<std::int32_t>(height(tick) - height(tick - 1)), 0};
     return {{19, 23 + tick, 29}, {slab}};
 }
@@ -162,10 +162,8 @@ private:
             state.key = key;
             state.session_epoch = 4;
             state.control_epoch = 8;
-            state.position_mm = {key == m_key ? 0 : 400000, 2, 0};
+            state.position_mm = {key == m_key ? 0 : 20000, 2, 0};
             state.stamina = 10000;
-            state.support.kind = body::SupportKind::Rigid;
-            state.support.normal[1] = body::kQ15One;
             EXPECT_TRUE(group.Add(body::BodyEntry(state, shapes)));
         }
         return group;
@@ -196,23 +194,23 @@ private:
         return command;
     }
 
-    // Pre-correction error of each new owner baseline, at its own tick.
+    // Pre-correction error of every owner baseline, at its own tick.
     void Sample() {
-        const auto& last = m_prediction->last_correction();
-        ASSERT_FALSE(m_prediction->suspended()) << static_cast<int>(last.status);
-        if (last.tick == m_sampled)
-            return;
-        m_sampled = last.tick;
-        const auto& e = last.error_mm;
-        m_errors.push_back(std::hypot(
-            static_cast<double>(e[0]), static_cast<double>(e[1]), static_cast<double>(e[2])));
+        ASSERT_FALSE(m_prediction->suspended())
+            << static_cast<int>(m_prediction->last_correction().status);
+        const auto counts = m_prediction->counts();
+        ASSERT_LE(counts.comparisons - m_errors.size(), counts.recent_error_mm.size());
+        while (m_errors.size() < counts.comparisons) {
+            const auto& e = counts.recent_error_mm[m_errors.size() % counts.recent_error_mm.size()];
+            m_errors.push_back(std::hypot(
+                static_cast<double>(e[0]), static_cast<double>(e[1]), static_cast<double>(e[2])));
+        }
     }
 
     void RecordLimits(const net::PredictionCounts& counts) {
-        // Baselines that share one pump are compared but only the newest is
-        // visible here. Most must be sampled, or the percentile means nothing.
+        // No comparison may hide its drift, and the wire must deliver most of them.
+        ASSERT_EQ(m_errors.size(), counts.comparisons);
         ASSERT_GT(m_errors.size(), kTicks / 2);
-        EXPECT_GE(m_errors.size() * 10, counts.comparisons * 7);
         std::sort(m_errors.begin(), m_errors.end());
         const auto rank = (m_errors.size() * 99 + 99) / 100;
         const double p99 = m_errors[rank - 1], worst = m_errors.back();
@@ -246,7 +244,6 @@ private:
     std::shared_ptr<net::BodyPrediction> m_prediction;
     body::BodyRegistry m_world;
     std::vector<double> m_errors;
-    std::uint64_t m_sampled = 0;
     std::uint32_t m_presses = 0;
 };
 

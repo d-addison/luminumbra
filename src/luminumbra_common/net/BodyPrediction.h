@@ -76,10 +76,15 @@ struct BodyCorrectionResult {
     std::size_t reinserted = 0;
 };
 
+// Several baselines can arrive in one pump; the ring keeps each comparison visible.
+inline constexpr std::size_t kPredictionErrorRing = 16;
+
 struct PredictionCounts {
     body::WorkCounter history;
     body::WorkCounter replay;
     std::uint64_t comparisons = 0;
+    // Signed pre-correction error of comparison n (from zero) at n % size.
+    std::array<std::array<std::int64_t, 3>, kPredictionErrorRing> recent_error_mm{};
     std::uint64_t resets = 0;
     std::size_t state_bytes = 0;
     std::size_t oldest_pre_bytes = 0;

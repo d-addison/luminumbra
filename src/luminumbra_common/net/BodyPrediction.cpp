@@ -498,6 +498,7 @@ BodyPrediction::Restore(std::uint64_t tick, std::span<const std::uint8_t> bytes,
     const auto& before = predicted.Find(m_owner)->ledger.state();
     for (std::size_t i = 0; i < result.error_mm.size(); ++i)
         result.error_mm[i] = before.position_mm[i] - settled.position_mm[i];
+    m_counts.recent_error_mm[m_counts.comparisons % kPredictionErrorRing] = result.error_mm;
     ++m_counts.comparisons;
     if (revision != saved || serial != relocation)
         return finish(PredictionStatus::MissingProxy);
