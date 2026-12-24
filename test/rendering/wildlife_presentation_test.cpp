@@ -164,6 +164,8 @@ TEST(WildlifeTableText, NamesEveryProblem) {
     refuses([](auto& t) { t["species"]["dusk_heron"]["scale"] = {1, 0, 1}; }, heron, "'scale'");
     refuses([](auto& t) { t["species"]["dusk_heron"].erase("tint"); }, heron, "'tint'");
     refuses([](auto& t) { t["species"]["dusk_heron"]["gait_speed"] = 0; }, heron, "'gait_speed'");
+    refuses([](auto& t) { t["species"]["dusk_heron"].erase("coat"); }, heron, "'coat'");
+    refuses([](auto& t) { t["species"]["dusk_heron"]["coat"] = "scales"; }, heron, "'coat'");
     refuses([](auto& t) { t["species"]["dusk_heron"]["colour"] = 1; }, heron, "'colour'");
     errors.clear();
     EXPECT_FALSE(ParseWildlifeTable("{", table, errors));
@@ -193,6 +195,27 @@ TEST_F(WildlifePresentation, AMissingEntryIsNamedAndStillDrawn) {
     const auto* look = partial.Find(kind.species_id());
     ASSERT_NE(look, nullptr);
     EXPECT_FLOAT_EQ(look->tint.b, kind.base_color[2]);
+}
+
+TEST_F(WildlifePresentation, TheTableDecidesTheCoatWhateverTheSpeciesIsCalled) {
+    auto text = nlohmann::json::parse(TableText());
+    text["species"]["dusk_heron"]["coat"] = "none";
+    text["species"]["ember_skink"]["coat"] = "fur";
+    const TableRoot root(text.dump());
+    WildlifeLibrary changed;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(LoadWildlife(root.Path(), species, changed, errors)) << Joined(errors);
+    const auto strength = [&](const WildlifeLibrary& from, const char* id) {
+        const auto entity = registry.create();
+        AttachWildlifeModel(registry, entity, *species.FindByName(id), from, 0.0f);
+        return registry.get<C::SkinnedMeshComponent>(entity).coatStrength;
+    };
+    EXPECT_GT(strength(library, "dusk_heron"), 0.0f);
+    EXPECT_EQ(strength(changed, "dusk_heron"), 0.0f);
+    EXPECT_EQ(strength(library, "ember_skink"), 0.0f);
+    EXPECT_GT(strength(changed, "ember_skink"), 0.0f);
+    EXPECT_GT(WildlifeCoat(root.Path(), "ember_skink").strength, 0.0f);
+    EXPECT_EQ(WildlifeCoat(root.Path(), "unknown").strength, 0.0f);
 }
 
 TEST_F(WildlifePresentation, AMissingModelFileLeavesTheLibraryEmpty) {

@@ -4,7 +4,7 @@ import struct
 import hashlib
 
 from .contracts import ID, MAX_DOCUMENT, MAX_OUTPUT, MAX_SNAPSHOT, PREFAB_PROFILE, canonical, digest, require
-from .formats import FINISH_EXTENSIONS, FINISH_KEY, LEGACY_FINISHES, has_kit_finishes, validate_glb
+from .formats import FINISH_EXTENSIONS, FINISH_KEY, GRAIN_KEY, GRAINS, LEGACY_FINISHES, has_kit_finishes, validate_glb
 from . import kit_finish_glass as glass
 from .vignette import compile_vignette
 
@@ -356,6 +356,11 @@ class PrefabPlan:
                     material["textures"][role] = self.texture(selectors[role], "data", None)
         material["normal_scale"] = number(source.get("normalTexture", {}).get("scale", 1), "normal.scale", 0)
         material["occlusion_strength"] = number(source.get("occlusionTexture", {}).get("strength", 1), "occlusion.strength", 0, 1)
+        extras = source.get("extras")
+        if isinstance(extras, dict) and GRAIN_KEY in extras:
+            require(extras[GRAIN_KEY] in GRAINS, "prefab.grain",
+                    f"{GRAIN_KEY} must be one of {', '.join(GRAINS)}.", key)
+            material["grain"] = extras[GRAIN_KEY]
         coordinates = [value["coordinates"] for value in material["textures"].values()]
         require(not coordinates or all(value == coordinates[0] for value in coordinates),
                 "prefab.uv_mismatch", "Bake maps to matching UV sets and transforms for the current vertex layout.")

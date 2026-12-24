@@ -9,7 +9,7 @@ namespace Luminumbra::Rendering {
 namespace {
 
 glm::vec4 World(float x, float z) {
-    return {.2f, .1f, .05f, .5f * x + z};
+    return {.01f * x, .02f * z, .05f, .5f * x + z}; // Colour and height differ in every cell.
 }
 
 std::size_t Slot(int x, int z) {

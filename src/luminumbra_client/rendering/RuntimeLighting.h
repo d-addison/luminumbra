@@ -16,6 +16,8 @@ struct RuntimeLighting {
     float scatter_scale = 1.0f;  // multiplies light scattered into distance haze
     float bloom_intensity = 0.08f;
     bool volumetric_lighting = true; // false holds back the user's volumetrics
+    bool cascaded_shadows = true;    // false leaves every shadow layer fully lit
+    bool screen_space_ao = true;     // false leaves the occlusion image white
     float tone_curve = 1.0f;
     Rgb ramp_low = kUnit;
     Rgb ramp_high = kUnit;

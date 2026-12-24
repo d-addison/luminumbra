@@ -9,7 +9,6 @@
 #include "luminumbra_common/components/ForagingComponents.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/GameSession.h"
-#include "rendering/kit/CreatureCoat.h"
 #include "rendering/passes/PlantProcgenPass.h"
 
 #include <algorithm>
@@ -223,9 +222,8 @@ void AttachWildlifeModel(entt::registry& registry,
     mesh.tintG = look->tint.g;
     mesh.tintB = look->tint.b;
     mesh.textureSet = look->texture_set;
-    const auto coat = Luminumbra::Rendering::SurfaceStateModel::CoatFor(species.id);
-    mesh.coatStrength = coat.strength;
-    mesh.coatLay = coat.lay;
+    mesh.coatStrength = look->coat.strength;
+    mesh.coatLay = look->coat.lay;
     registry.emplace<C::SkinnedMeshComponent>(entity, std::move(mesh));
 
     // No clip on the player: the simulation tick must not advance or resample it.

@@ -32,6 +32,32 @@ namespace Luminumbra::Rendering {
     return chart > 1e-12 ? static_cast<float>(std::sqrt(surface / chart)) : 0.f;
 }
 
+struct MaterialGrain {
+    SurfaceStateModel::Grain grain = SurfaceStateModel::Grain::None;
+    bool guessed = false; // Relief is drawn, but only the id asked for it.
+};
+
+// The authored grain always wins, including an authored "none".
+[[nodiscard]] inline MaterialGrain GrainOf(const StaticDraw& draw) {
+    using SurfaceStateModel::Grain;
+    switch (draw.material ? draw.material->grain : StaticGrain::Unset) {
+        case StaticGrain::None:
+            return {};
+        case StaticGrain::Cloth:
+            return {Grain::ClothWeave};
+        case StaticGrain::Wood:
+            return {Grain::WoodGrain};
+        case StaticGrain::Leather:
+            return {Grain::LeatherGrain};
+        case StaticGrain::Stone:
+            return {Grain::StoneGrain};
+        case StaticGrain::Unset:
+            break;
+    }
+    const auto guess = SurfaceStateModel::GrainFor(draw.material_id);
+    return {guess, guess != Grain::None};
+}
+
 // Close-up relief of one submission. Repeats are per UV unit, ready to upload.
 [[nodiscard]] inline SurfaceStateModel::DetailParameters
 SelectStaticGrain(const StaticDraw& draw,

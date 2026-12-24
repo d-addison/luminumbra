@@ -451,13 +451,18 @@ class GameplayPhotoRelease(unittest.TestCase):
             self.player = False
             return
         owner = compact(block(self.main, "auto release_player_controller ="))
-        # Frame-audio and biome-atmosphere resets run first; neither owns photo or exposure state.
+        # Frame-audio, biome-atmosphere and look resets run first; none owns photo or exposure state.
         audio_reset = "g_app.audio.Reset(audioManager.get()); envAudio->ResetAtmosphere(); "
         self.assertTrue(owner.startswith(audio_reset), owner)
         owner = owner[len(audio_reset):]
         biome_reset = "renderPipeline.set_biome_atmosphere({}); "
         if owner.startswith(biome_reset):
             owner = owner[len(biome_reset):]
+        look_reset = ("look_follower.restart(); "
+                      "renderPipeline.set_look(look_follower.update({}, 0.0)); "
+                      "look_follower.restart(); ")
+        if owner.startswith(look_reset):
+            owner = owner[len(look_reset):]
         self.assertEqual(owner, "if (g_playerController) { "
                          "ReleasePhotoModeAndHud(g_app, renderPipeline); "
                          "g_playerController.reset(); }")

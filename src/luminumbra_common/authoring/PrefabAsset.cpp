@@ -1,6 +1,7 @@
 #include "../core/CaptureContentPaths.h"
 #include "PrefabRuntime.h"
 
+#include "MaterialGrain.h"
 #include "PrefabDigest.h"
 #include "PrefabValidation.h"
 #include "StaticMeshFormat.h"
@@ -316,7 +317,8 @@ Material(const Json& value,
             "textures",
             "normal_scale",
             "occlusion_strength"},
-           {"finish", "emissive_strength", "glass"});
+           {"finish", "emissive_strength", "glass", "grain"});
+    Require(!value.contains("grain") || GrainIndex(value.at("grain")), "Unknown material grain");
     Vector(value.at("base_color"), 4, 0, 1);
     Vector(value.at("emissive"), 3, 0, 1);
     for (const auto key : {"metallic", "roughness", "alpha_cutoff", "occlusion_strength"})

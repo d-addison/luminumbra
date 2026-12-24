@@ -117,6 +117,8 @@ def wildlife_model_paths() -> tuple[str, ...]:
     for name, row in species.items():
         if row.get("model") not in models:
             raise ValueError(f"{WILDLIFE_TABLE}: species '{name}' names an unknown model")
+        if row.get("coat") not in ("fur", "feathers", "none"):
+            raise ValueError(f"{WILDLIFE_TABLE}: species '{name}' names no coat")
     paths = [WILDLIFE_TABLE, WILDLIFE_POPULATION]
     for name, row in models.items():
         for key in ("mesh", "idle_clip", "walk_clip", "albedo", "normal", "gait"):

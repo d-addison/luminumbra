@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <gtest/gtest.h>
 #include <memory>
+#include <utility>
 
 using namespace Luminumbra::Rendering;
 using namespace Luminumbra::Rendering::SurfaceStateModel;
@@ -108,4 +109,29 @@ TEST(StaticGrain, ParallaxAndGrainEndCloseToTheCamera) {
     EXPECT_LT(at(1, 2).layer, 0);
     EXPECT_LT(at(1, 0, true).layer, 0);
     EXPECT_LT(SelectStaticGrain(Square(1, 1), Grain::None, 1, kEye).layer, 0);
+}
+
+TEST(GrainTiles, TheMaterialDecidesItsGrainWhateverItIsCalled) {
+    auto draw = Square(1, 1);
+    const auto authored = [&](const char* id, StaticGrain grain) {
+        auto material = std::make_shared<StaticMaterial>();
+        material->grain = grain;
+        draw.material_id = id;
+        draw.material = material;
+        return GrainOf(draw);
+    };
+    for (const auto& [grain, tile] : {std::pair{StaticGrain::Cloth, Grain::ClothWeave},
+                                      {StaticGrain::Wood, Grain::WoodGrain},
+                                      {StaticGrain::Leather, Grain::LeatherGrain},
+                                      {StaticGrain::Stone, Grain::StoneGrain}}) {
+        const auto found = authored("m-7c1f", grain);
+        EXPECT_EQ(found.grain, tile);
+        EXPECT_FALSE(found.guessed);
+    }
+    // An authored "none" beats the word in the id.
+    EXPECT_EQ(authored("painted_wood", StaticGrain::None).grain, Grain::None);
+    // Older content falls back to the words, and says so for the log.
+    EXPECT_EQ(authored("oak_plank", StaticGrain::Unset).grain, Grain::WoodGrain);
+    EXPECT_TRUE(authored("oak_plank", StaticGrain::Unset).guessed);
+    EXPECT_FALSE(authored("m-7c1f", StaticGrain::Unset).guessed);
 }

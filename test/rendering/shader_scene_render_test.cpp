@@ -1176,6 +1176,28 @@ TEST_F(ShaderScene, MaterialLinearReferenceAndOcclusionBlend) {
     EXPECT_LT(footed[1], .03f);
     const auto floor = tile(1, 1, 0, 0);
     EXPECT_NEAR(floor[1], dry[1] + (footed[1] - dry[1]) * .15f, .01f) << "floors are walked clean";
+    // Each spot takes the soil and the terrain line under it, one metre apart.
+    // The patch repeats every four metres here, so x = 0.5 reads column 0 and
+    // x = -0.5 reads column 3.
+    const auto spots = [&](const std::array<float, 4>& west, const std::array<float, 4>& east) {
+        std::array<float, 64> texels{};
+        for (std::size_t at = 0; at < 16; ++at)
+            std::ranges::copy(at % 4 < 2 ? east : west, texels.begin() + at * 4);
+        glActiveTexture(GL_TEXTURE14);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 4, 4, GL_RGBA, GL_FLOAT, texels.data());
+        glActiveTexture(GL_TEXTURE0);
+        tile(0, 1, 0, 0);
+        std::array<std::array<float, 4>, 2> seen{};
+        glReadPixels(32, 64, 1, 1, GL_RGBA, GL_FLOAT, seen[0].data());
+        glReadPixels(96, 64, 1, 1, GL_RGBA, GL_FLOAT, seen[1].data());
+        return seen;
+    };
+    const auto soils = spots({.02f, .30f, .01f, .5f}, {.30f, .02f, .01f, .5f});
+    EXPECT_GT(soils[0][1], soils[0][0] * 5) << "the green soil under the west side";
+    EXPECT_GT(soils[1][0], soils[1][1] * 5) << "the red soil under the east side";
+    const auto step = spots({.30f, .02f, .01f, -3}, {.30f, .02f, .01f, .5f});
+    EXPECT_EQ(step[0], wall) << "the ground falls away under the west side";
+    EXPECT_GT(step[1][0], wall[0] + .02f);
     ground(-3);
     EXPECT_EQ(tile(0, 1, 0, 0), wall) << "no soil above the skirt";
     ground(6);

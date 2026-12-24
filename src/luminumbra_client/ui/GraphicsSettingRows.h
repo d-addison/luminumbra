@@ -53,6 +53,10 @@ inline constexpr GraphicsChoices<luminumbra::core::GraphicsUpscaler, 3> kUpscale
     {"off", "fsr", "dlss"}};
 inline constexpr GraphicsChoices<luminumbra::core::RayTracingTier, 3> kRayTracingChoices{
     {"off", "reduced", "full"}};
+inline constexpr GraphicsChoices<luminumbra::core::LightingPreset, 3> kLightingChoices{
+    {"low", "high", "ultra-rt"}};
+inline constexpr GraphicsChoices<luminumbra::core::LookStyle, 3> kLookChoices{
+    {"natural", "film", "painterly"}};
 inline constexpr GraphicsChoices<bool, 2> kSwitchChoices{{"off", "on"}};
 
 // The row's range. A longer distance stretches the same shadow map over more ground, so
@@ -71,12 +75,14 @@ GraphicsFeatureValues(const luminumbra::core::GraphicsFeatures& features) {
             {"temporal_aa", kSwitchChoices.name(features.temporal_aa)},
             {"shadow_distance",
              std::to_string(std::lround(std::clamp(
-                 features.shadow_distance_m, kMinShadowDistanceRow, kMaxShadowDistanceRow)))}};
+                 features.shadow_distance_m, kMinShadowDistanceRow, kMaxShadowDistanceRow)))},
+            {"lighting", kLightingChoices.name(features.lighting)},
+            {"look", kLookChoices.name(features.look)}};
 }
 
 [[nodiscard]] inline bool IsGraphicsFeature(std::string_view key) {
     return key == "backend" || key == "upscaler" || key == "ray_tracing" || key == "hdr" ||
-           key == "temporal_aa" || key == "shadow_distance";
+           key == "temporal_aa" || key == "shadow_distance" || key == "lighting" || key == "look";
 }
 
 // Leaves the features unchanged for an unknown key or value.
@@ -93,6 +99,10 @@ GraphicsFeatureValues(const luminumbra::core::GraphicsFeatures& features) {
         return kSwitchChoices.parse(value, features.hdr);
     if (key == "temporal_aa")
         return kSwitchChoices.parse(value, features.temporal_aa);
+    if (key == "lighting")
+        return kLightingChoices.parse(value, features.lighting);
+    if (key == "look")
+        return kLookChoices.parse(value, features.look);
     if (key == "shadow_distance") {
         double metres = 0.0;
         const auto* end = value.data() + value.size();
@@ -125,6 +135,10 @@ GraphicsFeatureValues(const luminumbra::core::GraphicsFeatures& features) {
             return "shadow_resolution";
         case ShadowDistance:
             return "shadow_distance";
+        case Lighting:
+            return "lighting";
+        case Look:
+            return "look";
         case ViewDistance:
             return "far_terrain_radius_m";
         case RenderScale:

@@ -136,6 +136,7 @@ class GraphicsUiContract(unittest.TestCase):
             "bloom_quality": ["0", "1", "2"],
             "volumetric_quality": ["0", "1"], "ui_blur": ["off", "half", "full"],
             "grass_enabled": ["on", "off"], "live_menu_preview": ["on", "off"],
+            "lighting": ["low", "high", "ultra-rt"], "look": ["natural", "film", "painterly"],
         }.items():
             self.assertEqual([option.get("value") for option in controls[f"graphics_{key}"]], choices)
         for key in ("graphics_state", "graphics_hardware", "graphics_status", "graphics_reset",
@@ -231,6 +232,27 @@ class GraphicsUiContract(unittest.TestCase):
         self.assertIn('g_app.menu.live_background_skipped)display.rows["live_menu_preview"]'
                       ".reason=", main)
         self.assertIn("constboolscenic=!previewActive&&app.menu.live_background&&", menu)
+
+    def test_saved_lighting_and_look_reach_the_renderer(self):
+        main = compact_cpp(ROOT / "src/luminumbra_client/main_client.cpp")
+        choices = main.split("constautoapply_lighting_choices=", 1)[1].split("};", 1)[0]
+        self.assertIn("if(!lighting_from_command_line)lighting_settings.preset=", choices)
+        self.assertIn("if(!look_from_command_line)look_follower.set_model(", choices)
+        # Startup and every later apply.
+        self.assertEqual(main.count(
+            "apply_lighting_choices(graphics_state.Settings().features);"), 2)
+        self.assertIn("LightingSettingMessage(renderPipeline.resolve_lighting().report.tier);"
+                      '!message.empty())display.rows["lighting"].reason=message;', main)
+        for row in ("lighting", "look"):
+            self.assertIn(f'display.rows["{row}"]={{.locked=true,', main)
+
+    def test_the_look_follows_the_player(self):
+        main = compact_cpp(ROOT / "src/luminumbra_client/main_client.cpp")
+        frame = main.split("renderPipeline.set_look(look_follower.update({.biome=", 1)[1]
+        frame = frame.split("deltaTime));", 1)[0]
+        for part in ("border.primary", "border.neighbor", "border.neighbor_weight",
+                     '"underwater"', '"underground"', ".x=at.x", ".z=at.z"):
+            self.assertIn(part, frame)
 
     def test_a_shadow_distance_change_refits_every_cascade(self):
         shadow = compact_cpp(ROOT / "src/luminumbra_client/rendering/passes/ShadowPass.h")

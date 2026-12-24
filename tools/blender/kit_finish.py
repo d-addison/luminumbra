@@ -9,6 +9,9 @@ import struct
 import zlib
 
 CLASS_KEY = "luminumbra_material_class"
+# Close-up relief, also `grain` in a material library row. MaterialGrain.h holds the same names.
+GRAIN_KEY = "luminumbra_grain"
+GRAINS = ("none", "cloth", "wood", "leather", "stone")
 BASIS = "KHR_texture_basisu"
 DIRECT = "EXT_luminumbra_texture_bc"
 _table = Path(__file__).with_name("kit_finish.json")

@@ -308,6 +308,33 @@ TEST_F(StaticSceneTest, CompiledWaxAndEmissionRemainIndependentAndBounded) {
     EXPECT_THROW(Load(), std::runtime_error);
 }
 
+TEST_F(StaticSceneTest, TheAuthoredGrainReachesTheRenderDescription) {
+    auto& material = descriptor["materials"]["mat.copper"];
+    const auto loaded = [&] {
+        Publish();
+        StaticScene scene;
+        scene.Replace("instance.grain",
+                      StaticPrefab::Load(project.string(), kGeneration, digest),
+                      kStaticIdentity,
+                      0);
+        return scene.Snapshot()->draws[0].material->grain;
+    };
+    EXPECT_EQ(loaded(), StaticGrain::Unset);
+    const std::pair<const char*, StaticGrain> named[]{{"none", StaticGrain::None},
+                                                      {"cloth", StaticGrain::Cloth},
+                                                      {"wood", StaticGrain::Wood},
+                                                      {"leather", StaticGrain::Leather},
+                                                      {"stone", StaticGrain::Stone}};
+    for (const auto& [name, grain] : named) {
+        material["grain"] = name;
+        EXPECT_EQ(loaded(), grain) << name;
+    }
+    for (const auto& wrong : {Json("oak"), Json(1), Json(nullptr)}) {
+        material["grain"] = wrong;
+        EXPECT_THROW(loaded(), std::runtime_error) << wrong;
+    }
+}
+
 TEST_F(StaticSceneTest, WearBytesAndResolvedKnobsReachTheRenderDescription) {
     // Unbaked meshes and wearless materials keep the neutral description.
     {

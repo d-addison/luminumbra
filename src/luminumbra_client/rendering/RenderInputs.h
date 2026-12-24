@@ -198,6 +198,8 @@ struct GlassPaneItem {
 struct ShadowPassInput {
     std::vector<glm::mat4> light_space_matrices;
     SubmitTerrainChunksFn submit_terrain;
+    // Clears every layer and draws no caster, so all readers see full light.
+    bool unshadowed = false;
     //  translucent occluders drawn into the tint cascades after the
     // opaque depth sub-pass (empty -> the tint stays init-cleared white = identity).
     const std::vector<GlassPaneItem>* glass_items = nullptr;

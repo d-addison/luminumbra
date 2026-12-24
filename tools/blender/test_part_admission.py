@@ -222,6 +222,7 @@ class PartAdmission(unittest.TestCase):
                 lamp = dict(surface(kind), emissiveFactor=[1, .5, .25])
                 extras = lamp.setdefault("extras", {})
                 extras["luminumbra.material_id"] = "lamp"
+                extras["luminumbra_grain"] = "stone"
                 if sidecar:
                     extras["luminumbra_emission"] = {"intensity": 6}
                 else:
@@ -234,6 +235,7 @@ class PartAdmission(unittest.TestCase):
                 doc["buffers"][0]["byteLength"] = len(binary)
                 plan = PrefabPlan(encode_glb(doc, binary), "fixture")
                 self.assertTrue(plan.kit_finishes)
+                self.assertEqual(plan.materials["lamp"]["grain"], "stone")
                 report = self.check((doc, binary))["finishes"]
                 binding, = report["materials"]
                 self.assertEqual(binding["emissiveStrength"], 6)

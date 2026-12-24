@@ -1,6 +1,7 @@
 #include "luminumbra_client/core/HardwareInfo.h"
 #include "luminumbra_client/ui/FarWorldSettingMessage.h"
 #include "luminumbra_client/ui/GraphicsSettingsState.h"
+#include "luminumbra_client/ui/LightingSettingMessage.h"
 #include "luminumbra_client/ui/TgaTexture.h"
 #include "luminumbra_common/core/SystemConfig.h"
 
@@ -322,6 +323,39 @@ TEST(GraphicsSettingsState, SupportedFeatureEditsApplyAndDefaultsRestoreThem) {
     ASSERT_TRUE(Apply(state, adapter));
     EXPECT_TRUE(state.Display().effective.values.taau);
     EXPECT_EQ(state.Settings().features, GraphicsFeatures{});
+}
+
+TEST(GraphicsSettingsState, LightingAndLookAreSavedAsChosen) {
+    const auto adapter = ClientGraphicsCapabilities({}, true);
+    GraphicsSettingsState state({}, {});
+    ASSERT_TRUE(Apply(state, adapter));
+    auto values = GraphicsFeatureValues(state.Display().features);
+    EXPECT_EQ(values.at("lighting"), "high");
+    EXPECT_EQ(values.at("look"), "natural");
+    EXPECT_FALSE(state.Stage(Feature("lighting", "medium")));
+    EXPECT_FALSE(state.Stage(Feature("look", "sepia")));
+    ASSERT_TRUE(state.Stage(Feature("lighting", "ultra-rt")));
+    ASSERT_TRUE(state.Stage(Feature("look", "painterly")));
+    ASSERT_TRUE(Apply(state, adapter));
+    EXPECT_EQ(state.Settings().features.lighting, LightingPreset::UltraRt);
+    EXPECT_EQ(state.Settings().features.look, LookStyle::Painterly);
+    values = GraphicsFeatureValues(state.Display().features);
+    EXPECT_EQ(values.at("lighting"), "ultra-rt");
+    EXPECT_EQ(values.at("look"), "painterly");
+}
+
+TEST(GraphicsSettingsState, LightingRowSaysWhichTierIsReallyDrawn) {
+    using Luminumbra::Rendering::LightingTierPreset;
+    EXPECT_EQ(LightingSettingMessage({.requested = LightingTierPreset::High,
+                                      .effective = LightingTierPreset::Low,
+                                      .refusal_reason = "needs the new renderer"}),
+              "Showing Low: needs the new renderer");
+    EXPECT_EQ(LightingSettingMessage({.requested = LightingTierPreset::Low,
+                                      .effective = LightingTierPreset::Low,
+                                      .refusal_reason = {}}),
+              "");
+    EXPECT_EQ(LightingTierFor(LightingPreset::UltraRt), LightingTierPreset::UltraRt);
+    EXPECT_EQ(LookFor(LookStyle::Film), Luminumbra::Rendering::LookPreset::AtmosphericFilm);
 }
 
 TEST(GraphicsSettingsState, ShadowDistanceScalesTheCascadesOnlyWhereItIsAdjustable) {
