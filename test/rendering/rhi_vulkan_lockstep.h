@@ -164,6 +164,11 @@ protected:
         EXPECT_EQ(draws->last_refusal(), "");
     }
 
+    // The program of the pass that is drawing terrain.
+    Rhi::ProgramHandle terrain_program() const {
+        return terrain_program_ ? terrain_program_->program : Rhi::ProgramHandle{};
+    }
+
     // For the distant land callback of a pass. The driver under it draws on both devices.
     template<class Submit>
     auto submit_far_land(const Submit& submit) {

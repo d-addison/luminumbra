@@ -1,4 +1,5 @@
 #include "rendering/rhi/FarUpload.h"
+#include "../GraphicsDevice.h"
 #include "FarTilePool.h"
 #include "luminumbra_common/world/Chunk.h"
 #include "rendering/passes/PassGlHelpers.h"
@@ -238,6 +239,7 @@ void FarVolumeGlDriver::EnableAttribute(FarVolumeVertexAttribute attribute) noex
 namespace Rhi {
 struct FarRegionStorage {
     GLuint vao = 0, vbo = 0, ebo = 0;
+    std::unique_ptr<RegionMesh> other; // On a device other than OpenGL, instead of the names.
 };
 
 void ReleaseFarRegion::operator()(FarRegionStorage* storage) const noexcept {
@@ -254,6 +256,10 @@ void ReleaseFarRegion::operator()(FarRegionStorage* storage) const noexcept {
     delete storage;
 }
 
+const RegionMesh* region_mesh(const FarRegionMesh& mesh) {
+    return mesh ? mesh->other.get() : nullptr;
+}
+
 void bind_far_region(const FarRegionMesh& mesh) {
     glBindVertexArray(mesh->vao);
 }
@@ -263,6 +269,11 @@ FarRegionMesh upload_far_region(std::span<const VoxelVertex> vertices,
                                 const std::string& label) {
     FarRegionMesh storage(new FarRegionStorage);
     auto& region = *storage;
+    if (current_device().capabilities().backend != Backend::Gl) {
+        if (!indices.empty())
+            region.other = current_device().create_region(vertices, indices);
+        return storage;
+    }
     glGenVertexArrays(1, &region.vao);
     glGenBuffers(1, &region.vbo);
     glGenBuffers(1, &region.ebo);

@@ -437,5 +437,70 @@ TEST_F(RhiVulkanFar, ReportsADrawOutsideAPassOnce) {
     driver.ReleasePooledTile(slot);
 }
 
+// The distant land from before the ladder: whole regions, drawn by the pass that the client uses.
+TEST_F(RhiVulkanFar, MatchesRegions) {
+    std::vector<VoxelVertex> vertices;
+    std::vector<u32> indices;
+    constexpr u32 side = 24;
+    for (u32 z = 0; z <= side; ++z)
+        for (u32 x = 0; x <= side; ++x) {
+            const float height = 11 * std::sin(float(x) / 3) * std::cos(float(z) / 4);
+            const glm::vec3 slope(-0.4f * std::cos(float(x) / 3), 1, 0.3f * std::sin(float(z) / 4));
+            vertices.push_back({{x * 11.0f, height, z * 11.0f}, glm::normalize(slope), 3});
+        }
+    for (u32 z = 0; z < side; ++z)
+        for (u32 x = 0; x < side; ++x) {
+            const u32 corner = z * (side + 1) + x, below = corner + side + 1;
+            for (const u32 index : {corner, below, corner + 1, corner + 1, below, below + 1})
+                indices.push_back(index);
+        }
+    const auto on_gl = Rhi::upload_far_region(vertices, indices, "test region");
+    EXPECT_EQ(Rhi::region_mesh(on_gl), nullptr);
+    Rhi::FarRegionMesh on_vulkan;
+    {
+        const Rhi::DeviceScope scope(*draws);
+        on_vulkan = Rhi::upload_far_region(vertices, indices, "test region");
+    }
+    ASSERT_NE(Rhi::region_mesh(on_vulkan), nullptr);
+    const auto count = static_cast<u32>(indices.size());
+
+    std::vector<float> depths[2];
+    input.far_selection =
+        SelectFarWorld(FarWorldMode::Legacy, FarWorldPurpose::World, FarWorldRefusal::None);
+    for (const float clip : {0.0f, 170.0f}) { // Then without the land near the camera.
+        SCOPED_TRACE(clip);
+        input.submit_terrain_chunks = [&](const glm::vec4(&)[6]) {
+            return submit_far_land([&] {
+                const auto program = terrain_program();
+                auto identity = [](Rhi::ProgramHandle) {
+                };
+                const Rhi::FarRegionDraw command{HistoryClass::Rigid, Rhi::ParameterWriter(identity)};
+                const Rhi::FarRegionPass regions(program, clip);
+                for (const glm::vec3 place :
+                     {glm::vec3(-300, 0, -300), glm::vec3(-264, 14, -340)}) {
+                    const auto model = glm::translate(glm::mat4(1), place);
+                    Rhi::set_uniform(program, "model", model);
+                    Rhi::set_uniform(
+                        program,
+                        "normalMatrix",
+                        glm::transpose(glm::inverse(glm::mat3(camera.GetViewMatrix() * model))));
+                    regions.draw(on_gl, count, command);
+                    const Rhi::DeviceScope scope(*draws);
+                    regions.draw(on_vulkan, count, command);
+                }
+                return TerrainSubmitStats{};
+            });
+        };
+        lockstep([&] { (void)pass.execute(context, entities, input, {.cull_enabled = GL_TRUE}); });
+        depths[clip > 0] = gl_values(registry.texture("gbuffer_depth"));
+        EXPECT_EQ(glGetError(), GLenum{GL_NO_ERROR});
+    }
+    const auto drawn = [](const auto& depth) {
+        return std::ranges::count_if(depth, [](float z) { return z > 0; });
+    };
+    EXPECT_GT(drawn(depths[0]), wide * high / 8);
+    EXPECT_GT(drawn(depths[1]), 0);
+    EXPECT_LT(drawn(depths[1]), drawn(depths[0])) << "the near land was not cut away";
+}
 } // namespace
 } // namespace VulkanTest

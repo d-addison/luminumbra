@@ -4,11 +4,16 @@
 #include "../RenderResourceHandles.h"
 #include "RhiBackend.h"
 
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
 #include <variant>
+
+namespace Luminumbra {
+struct VoxelVertex;
+}
 
 namespace Luminumbra::Rendering {
 class RenderResourceRegistry;
@@ -259,6 +264,12 @@ class BakedAtlas;
 struct FoliageDraw;
 struct FoliageResult;
 
+// Distant land on a device other than OpenGL. It frees itself.
+class RegionMesh {
+public:
+    virtual ~RegionMesh() = default;
+};
+
 class CommandEncoder {
 public:
     virtual ~CommandEncoder() = default;
@@ -295,6 +306,12 @@ public:
     [[nodiscard]] virtual bool draw_terrain(const TerrainDraw&) {
         return false;
     }
+    // One distant region in the state of the terrain pass, lifted towards the camera.
+    // OpenGL draws its regions itself.
+    [[nodiscard]] virtual bool draw_region(const RegionMesh&, u32 count) {
+        (void)count;
+        return false;
+    }
     [[nodiscard]] virtual bool draw_glass(const GlassAccum& draw) = 0;
     [[nodiscard]] virtual bool resolve_glass(const GlassResolve& draw) = 0;
 };
@@ -302,6 +319,11 @@ public:
 class Device {
 public:
     virtual ~Device() = default;
+    // Null means that the device keeps no regions, as on OpenGL, or that this one failed.
+    [[nodiscard]] virtual std::unique_ptr<RegionMesh> create_region(std::span<const VoxelVertex>,
+                                                                    std::span<const u32>) {
+        return nullptr;
+    }
     [[nodiscard]] virtual Capabilities capabilities() const = 0;
     virtual CommandEncoder& graphics() = 0;
     // Where set_uniform goes while this device is in use. Null means OpenGL.

@@ -2285,6 +2285,7 @@ if(LUMINUMBRA_ENABLE_DILIGENT)
         ../src/luminumbra_client/rendering/rhi/diligent/StaticDraw.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/DecalBoxDraw.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/FarDraw.cpp
+        ../src/luminumbra_client/rendering/rhi/diligent/RegionDraw.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/TerrainDraw.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/GlassDraw.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/ParticleDraw.cpp

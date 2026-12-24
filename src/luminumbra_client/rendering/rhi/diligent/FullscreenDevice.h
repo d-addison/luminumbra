@@ -90,6 +90,9 @@ class FullscreenDevice final : public Device,
 public:
     explicit FullscreenDevice(DeviceVk& device);
 
+    std::unique_ptr<RegionMesh> create_region(std::span<const VoxelVertex>,
+                                              std::span<const u32>) override;
+
     // Sources with their includes expanded. False leaves the program unknown.
     bool add_program(ProgramHandle program,
                      std::string_view vertex,
@@ -530,6 +533,7 @@ private:
     bool draw_casters(const CasterDraw&) override;
     bool draw_impostors(const ImpostorDraw&) override;
     bool draw_terrain(const TerrainDraw&) override;
+    bool draw_region(const RegionMesh&, u32 count) override;
     bool draw_glass(const GlassAccum&) override;
     bool resolve_glass(const GlassResolve&) override;
 

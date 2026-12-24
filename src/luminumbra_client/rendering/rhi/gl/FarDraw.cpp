@@ -1347,19 +1347,28 @@ std::unique_ptr<FarVolumeGpuDriver> make_far_volume_driver() {
     return std::make_unique<FarVolumeGlDriver>();
 }
 
+// Other devices keep no state between draws.
+static bool draws_with_opengl() {
+    return current_device().capabilities().backend == Backend::Gl;
+}
+
 FarRegionPass::FarRegionPass(ProgramHandle program, float inner_radius)
     : program_(program) {
+    set_uniform(program_, "u_farClipInnerRadius", inner_radius);
+    if (!draws_with_opengl())
+        return;
     glEnable(GL_POLYGON_OFFSET_FILL);
     glPolygonOffset(-2.0f, -4.0f);
-    set_uniform(program_, "u_farClipInnerRadius", inner_radius);
     glEnable(GL_CLIP_DISTANCE0);
 }
 
 FarRegionPass::~FarRegionPass() {
-    glBindVertexArray(0);
-    glDisable(GL_POLYGON_OFFSET_FILL);
-    glPolygonOffset(0.0f, 0.0f);
-    glDisable(GL_CLIP_DISTANCE0);
+    if (draws_with_opengl()) {
+        glBindVertexArray(0);
+        glDisable(GL_POLYGON_OFFSET_FILL);
+        glPolygonOffset(0.0f, 0.0f);
+        glDisable(GL_CLIP_DISTANCE0);
+    }
     set_uniform(program_, "u_farClipInnerRadius", 0.0f);
     set_uniform(program_, "u_farClipNearRadius", 0.0f);
     set_uniform(program_, "u_farClipFarRadius", 0.0f);
@@ -1367,6 +1376,12 @@ FarRegionPass::~FarRegionPass() {
 }
 
 void FarRegionPass::draw(const FarRegionMesh& mesh, u32 count, FarRegionDraw command) const {
+    if (!draws_with_opengl()) {
+        command.identity(program_);
+        if (const auto* region = region_mesh(mesh))
+            (void)current_device().graphics().draw_region(*region, count);
+        return;
+    }
     bind_far_region(mesh);
     command.identity(program_);
     AttributedGl::Submit(glDrawElements,
