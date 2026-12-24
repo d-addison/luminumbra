@@ -1,6 +1,7 @@
 #include "RockField.h"
 
 #include "../authoring/KitJson.h"
+#include "../core/CaptureContentPaths.h"
 #include "../core/DeterministicRng.h"
 #include "../core/FilesystemPath.h"
 #include "luminumbra/core/Types.h"
