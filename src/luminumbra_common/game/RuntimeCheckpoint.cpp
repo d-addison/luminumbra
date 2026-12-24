@@ -18,7 +18,6 @@
 #include "../systems/WeatherSystem.h"
 #include "../world/AuthorityHashState.h"
 #include "../world/MarchingCubes.h"
-#include <core/EngineVersion.h>
 
 #include <algorithm>
 #include <array>
@@ -392,7 +391,8 @@ RuntimeCheckpoint::RuntimeCheckpoint()
     : m_frozen(std::make_unique<FrozenRuntime>()) {}
 RuntimeCheckpoint::~RuntimeCheckpoint() = default;
 
-std::string RuntimeCheckpoint::Configuration(const GameSession& session) {
+std::string RuntimeCheckpoint::Configuration(const GameSession& session,
+                                             const Net::SessionProtocol& build) {
     auto boot =
         Replay::CaptureReplayBoot(session, session.m_numericSeed, session.GetRenderCalendar());
     boot.seed_conversion_version = session.m_metadata.seedConversionVersion;
@@ -404,7 +404,10 @@ std::string RuntimeCheckpoint::Configuration(const GameSession& session) {
     if (!EncodeAuthorityBootDescriptor(boot, descriptor, error))
         throw std::runtime_error(error);
     CheckpointWriter config(64 * 1024);
-    config.field(luminumbra::core::GetEngineVersionString());
+    // The same rule as server discovery: another patch version may restore this world.
+    const auto line = Net::EngineLineOf(build);
+    config.number(line.major, 2);
+    config.number(line.minor, 2);
     config.field({reinterpret_cast<const char*>(descriptor.data()), descriptor.size()});
     config.field(session.PresetContentHash());
     config.field(P::StableChecksum(session.m_savedPresetJson));
@@ -426,9 +429,18 @@ std::string RuntimeCheckpoint::Configuration(const GameSession& session) {
     return config.finish();
 }
 
+std::string RuntimeCheckpoint::Configuration(const GameSession& session) {
+    return Configuration(session, Net::CurrentSessionProtocol());
+}
+
 std::uint64_t RuntimeCheckpoint::Fingerprint(const GameSession& session) {
+    return Fingerprint(session, Net::CurrentSessionProtocol());
+}
+
+std::uint64_t RuntimeCheckpoint::Fingerprint(const GameSession& session,
+                                             const Net::SessionProtocol& build) {
     std::vector<std::string> ignored;
-    std::string text = Configuration(session);
+    std::string text = Configuration(session, build);
     for (const auto& slot : Modules(session, ignored))
         text +=
             slot.owner + '\n' + std::to_string(slot.codec.version) + '\n' + slot.schedule + '\n';

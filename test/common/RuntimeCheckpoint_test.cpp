@@ -4,11 +4,13 @@
 #include "luminumbra_common/core/IntegerPrimitives.h"
 #include "luminumbra_common/fields/EnergyFieldState.h"
 #include "luminumbra_common/game/RuntimeCheckpoint.h"
+#include "luminumbra_common/net/ServerDiscovery.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -488,6 +490,45 @@ TEST_F(RuntimeCheckpointTest, ModuleStateContinuesAndIncompatibleModulesRefuse) 
     trailing.insert(trailing.size() - 8, 1, '\0');
     ResealCheckpoint(trailing);
     EXPECT_NE(refused(trailing, same).find("Trailing"), std::string::npos);
+}
+
+// Joining compares this fingerprint. It must refuse exactly the builds that discovery refuses.
+TEST_F(RuntimeCheckpointTest, FingerprintFollowsTheDiscoveryVersionRule) {
+    namespace Net = Luminumbra::Net;
+    const auto world = Fresh();
+    std::vector<Net::SessionProtocol> builds;
+    for (const auto& [major, minor, patch] : std::vector<std::array<std::uint16_t, 3>>{{0, 5, 0},
+                                                                                       {0, 5, 1},
+                                                                                       {0, 9, 0},
+                                                                                       {1, 0, 0},
+                                                                                       {1, 0, 7},
+                                                                                       {1, 1, 0},
+                                                                                       {1, 1, 7},
+                                                                                       {2, 0, 0}}) {
+        auto build = Net::CurrentSessionProtocol();
+        build.major = major;
+        build.minor = minor;
+        build.patch = patch;
+        builds.push_back(build);
+    }
+    EXPECT_EQ(RuntimeCheckpoint::Fingerprint(*world, builds[3]),
+              RuntimeCheckpoint::Fingerprint(*world, builds[4]));
+    EXPECT_NE(RuntimeCheckpoint::Fingerprint(*world, builds[3]),
+              RuntimeCheckpoint::Fingerprint(*world, builds[5]));
+    for (const auto& host : builds) {
+        for (const auto& player : builds) {
+            Net::DiscoveryIdentity listed, local;
+            listed.protocol = host;
+            local.protocol = player;
+            EXPECT_EQ(RuntimeCheckpoint::Fingerprint(*world, host) ==
+                          RuntimeCheckpoint::Fingerprint(*world, player),
+                      Net::CompareDiscoveryIdentity(local, listed) == Net::ServerMismatch::None)
+                << host.major << '.' << host.minor << '.' << host.patch << " and " << player.major
+                << '.' << player.minor << '.' << player.patch;
+        }
+    }
+    EXPECT_EQ(RuntimeCheckpoint::Fingerprint(*world),
+              RuntimeCheckpoint::Fingerprint(*world, Net::CurrentSessionProtocol()));
 }
 
 TEST_F(RuntimeCheckpointTest, ModuleCodecIsBoundedAndUncapturedStateIsReported) {

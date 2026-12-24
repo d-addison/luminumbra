@@ -482,6 +482,8 @@ must register the same modules with the same tasks and codec versions before `Re
 
 1. The client sends a request. The host refuses another protocol version, another rock
    content pack, another fingerprint, or a full session before it makes a checkpoint.
+   The fingerprint covers the content, the configuration and the engine line. From 1.0.0
+   on, two patch versions of one minor version share a line, as in server discovery.
 2. `RuntimeCheckpointSource` captures at a tick boundary and encodes on a worker. Joiners
    that wait at the same time share one checkpoint.
 3. The client restores the checkpoint in a separate world and applies the tick records
