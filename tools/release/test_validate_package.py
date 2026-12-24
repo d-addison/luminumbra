@@ -34,6 +34,7 @@ class PackageTests(unittest.TestCase):
             if name.endswith("-runtime"):
                 members.update({root + pack["install_dir"] + "/" + item["path"]: b"fixture"
                                 for item in pack["files"]})
+        members.update({root + name: b"fixture" for name in validator.wildlife_model_paths()})
         return members
 
     def test_binary_requires_manifest_repair_and_every_runtime_pack_file(self):
@@ -131,6 +132,29 @@ class PackageTests(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 validator.runtime_sentinels()
 
+    def test_wildlife_models_follow_the_client_table_and_refuse_drift(self):
+        repo = Path(__file__).resolve().parents[2]
+        paths = validator.wildlife_model_paths()
+        self.assertIn("data/models/creatures/grovestrider/grovestrider.lmesh", paths)
+        self.assertIn("data/models/creatures/grovestrider/grovestrider.walk.lanim", paths)
+        tracked = subprocess.run(["git", "-C", str(repo), "ls-files", "--", *paths],
+                                 capture_output=True, text=True, check=True).stdout.split()
+        # A file that exists only in one checkout never reaches a package.
+        self.assertEqual(sorted(tracked), sorted(paths))
+        source = (repo / "src/luminumbra_client/app/WildlifeAssets.h").read_text(encoding="utf-8")
+        updated = source.replace("grovestrider.lmesh", "other.lmesh")
+        with patch.object(Path, "read_text", return_value=updated):
+            self.assertIn("data/models/creatures/grovestrider/other.lmesh",
+                          validator.wildlife_model_paths())
+        for invalid in ("", source.replace("kWildlifeModels{{", "kOther{{"),
+                        source.replace('"data/models/creatures/grovestrider/grovestrider.lmesh",', ""),
+                        source.replace("data/models/creatures/grovestrider/grovestrider.lmesh", ""),
+                        source.replace("data/models/creatures/grovestrider/grovestrider.lmesh",
+                                       "../outside")):
+            with self.subTest(source=invalid[:40]), patch.object(Path, "read_text", return_value=invalid):
+                with self.assertRaisesRegex(ValueError, "cannot read wildlife models"):
+                    validator.wildlife_model_paths()
+
     def test_pack_manifest_is_bounded_and_validated_without_reading_assets(self):
         good = {"schema": "luminumbra.game.asset-packs.v1", "packs": {
             "one-runtime": {"install_dir": "game-assets/one", "files": [{"path": "one.lmesh"}]},
@@ -159,6 +183,7 @@ class PackageTests(unittest.TestCase):
                 members = {"pkg/bin/luminumbra_client_app.exe": b"fixture",
                            **{"pkg/" + name: b"fixture" for name in self.SENTINELS},
                            "pkg/tools/assets/acquire.py": b"fixture",
+                           **{"pkg/" + name: b"fixture" for name in validator.wildlife_model_paths()},
                            "pkg/game-assets/one/one.lmesh": b"not parsed or executed",
                            "pkg/game-assets/two/two.ltex": b"not parsed or executed"}
                 self.make_archive(path, members | {manifest_name: json.dumps(good).encode()})
@@ -398,8 +423,9 @@ class PackageTests(unittest.TestCase):
                                     capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             # This pins the installed directory and every file to the real manifest.
-            for name, payload in members.items():
-                self.assertEqual((stage / name).read_bytes(), payload, name)
+            # The animals install with the rest of data/, which this project omits.
+            for name in members.keys() - set(validator.wildlife_model_paths()):
+                self.assertEqual((stage / name).read_bytes(), members[name], name)
             self.assertFalse((stage / extra.relative_to(source)).exists())
             self.assertFalse((stage / manifest["packs"]["tree-small-02-source"]["install_dir"]).exists())
             result = subprocess.run([sys.executable, "-I", "-B", "tools/assets/acquire.py",

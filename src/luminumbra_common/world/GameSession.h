@@ -1213,6 +1213,8 @@ private:
         if (enabled)
             SyncCreatureRegions();
     }
+    void PopulateActiveRegions();
+    void EnterCoarseSimulation(entt::entity entity);
     void AdvanceCreatureRegions();
     std::vector<Vec3> CreatureCollisionCandidates() const;
     std::vector<entt::entity>

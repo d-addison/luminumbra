@@ -604,7 +604,9 @@ bool ServerWorldRunner::Boot() {
     // kinematic lane never queries terrain.
     // Only region-owned creatures enter the snapshot. Admit them in spawn order before
     // the first tick and leave the restored roster (including any deaths) authoritative.
-    const bool regional_snapshot = m_config.heavy_snapshot && m_session->ActiveRegionsEnabled();
+    const auto* policy = m_session->GetDistantPolicy();
+    const bool regional_snapshot = m_session->ActiveRegionsEnabled() &&
+                                   (m_config.heavy_snapshot || (policy && policy->Founders()));
     if (m_config.ecology_roster && (!regional_snapshot || m_config.world_id.empty())) {
         if (!SpawnEcologyRoster(*m_session, spawn_anchor, regional_snapshot)) {
             m_bootError = "Regional creature roster admission refused";
