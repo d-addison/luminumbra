@@ -3401,7 +3401,11 @@ class FrameAttributionWiring(unittest.TestCase):
         main = read(CLIENT / "main_client.cpp")
         stage = main.split("case WorldEntryStage::PrepareHorizon:", 1)[1].split(
             "case WorldEntryStage::Activate:", 1)[0]
-        self.assertEqual(main.count("renderPipeline.prewarm_lazy_programs();"), 1)
+        # A visited world has no entry stages, so entering it builds the programs itself.
+        visit = block(main, "const auto enter_visited_world =")
+        self.assertEqual(stage.count("renderPipeline.prewarm_lazy_programs();"), 1)
+        self.assertEqual(visit.count("renderPipeline.prewarm_lazy_programs();"), 1)
+        self.assertEqual(main.count("renderPipeline.prewarm_lazy_programs();"), 2)
         self.assertLess(stage.index("return WorldEntryResult::Failed;"),
                         stage.index("renderPipeline.prewarm_lazy_programs();"))
         self.assertRegex(compact(read(CLIENT / "rendering/RenderPipeline.h")),

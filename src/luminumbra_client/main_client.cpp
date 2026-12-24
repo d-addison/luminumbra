@@ -5142,10 +5142,11 @@ int main(int argc, char* argv[]) {
     };
     // A return to the host can bring another body, so this also replaces a player view.
     const auto follow_visiting_player = [&] {
-        if (g_localPlayer && g_localPlayer->Follow())
-            return;
-        inputCallbackBindings.localBody = nullptr;
-        g_localPlayer.reset();
+        if (g_localPlayer) {
+            if (g_localPlayer->Follow())
+                return;
+            release_player_controller();
+        }
         std::string error; // No body yet: the next frame asks again.
         g_localPlayer =
             LocalBodySession::CreateRemote(*gameSession, *g_camera, *together->body(), error);
@@ -5701,11 +5702,6 @@ int main(int argc, char* argv[]) {
             glfwSetWindowShouldClose(window, true);
         }
     }
-    // Automated runs never contact a store platform.
-    Luminumbra::Client::Platform::PlatformSession platformSession(
-        scenario_config.active() || g_app.capture.automated()
-            ? std::make_unique<Luminumbra::Client::Platform::NullPlatformServices>()
-            : Luminumbra::Client::Platform::CreatePlatformServices());
     // Lets go of the visited world. SessionVisit calls it too, just before it replaces one.
     const auto release_visited_world = [&] {
         if (!gameSession.visiting())
@@ -5779,6 +5775,25 @@ int main(int argc, char* argv[]) {
         if (leave)
             together->Cancel();
     };
+    // One loading frame of a visit. Enters the world once its presentation is ready.
+    const auto load_visit = [&] {
+        const bool waiting = !gameSession.visiting() || wait_for_world_presentation();
+        if (gameSession.visiting()) {
+            // The preload draw is never presented as an in-game frame.
+            window_host.clear();
+            // A returning player is not at the spawn point.
+            if (const auto* body = together->body()->Body())
+                g_camera->Position = glm::vec3(body->ledger.state().position_mm[0],
+                                               body->ledger.state().position_mm[1],
+                                               body->ledger.state().position_mm[2]) /
+                                         1000.0f +
+                                     glm::vec3(0.0f, 1.6f, 0.0f);
+        }
+        if (waiting)
+            draw_visit_loading();
+        else
+            activate_loaded_world();
+    };
     if (g_uiManager && !scenario_config.active() && !benchmark_v4 && !g_app.capture.automated() &&
         Luminumbra::Client::VisitClient::SwitchedOn()) {
         Luminumbra::Client::VisitClientConfig config;
@@ -5793,6 +5808,11 @@ int main(int argc, char* argv[]) {
             Luminumbra::Client::ClientDiscoveryIdentity(
                 gameSession->SystemConfigIdentity(Luminumbra::world::WorldCalendar{})));
     }
+    // Automated runs never contact a store platform.
+    Luminumbra::Client::Platform::PlatformSession platformSession(
+        scenario_config.active() || g_app.capture.automated()
+            ? std::make_unique<Luminumbra::Client::Platform::NullPlatformServices>()
+            : Luminumbra::Client::Platform::CreatePlatformServices());
     while (!glfwWindowShouldClose(window)) {
         // Cover event polling, scenario driving and nested sweep renders. Scope
         // exit restores live input on completion, early exit and exceptions.
@@ -6517,22 +6537,7 @@ int main(int argc, char* argv[]) {
                 if (entry_activated_this_frame)
                     break;
                 if (together && together->screen != Luminumbra::Client::VisitScreen::None) {
-                    const bool waiting = !gameSession.visiting() || wait_for_world_presentation();
-                    if (gameSession.visiting()) {
-                        // The preload draw is never presented as an in-game frame.
-                        window_host.clear();
-                        // A returning player is not at the spawn point.
-                        if (const auto* body = together->body()->Body())
-                            g_camera->Position = glm::vec3(body->ledger.state().position_mm[0],
-                                                           body->ledger.state().position_mm[1],
-                                                           body->ledger.state().position_mm[2]) /
-                                                     1000.0f +
-                                                 glm::vec3(0.0f, 1.6f, 0.0f);
-                    }
-                    if (waiting)
-                        draw_visit_loading();
-                    else
-                        activate_loaded_world();
+                    load_visit();
                 } else if (world_entry.active()) {
                     Luminumbra::Client::DrawLoadingOverlay(
                         Luminumbra::Client::WorldEntryStageName(world_entry.stage()),
