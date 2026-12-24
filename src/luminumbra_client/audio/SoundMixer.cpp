@@ -18,6 +18,7 @@ namespace {
 constexpr std::uint32_t kNoClip = std::numeric_limits<std::uint32_t>::max();
 constexpr float kInaudibleLufs = -70.0f;
 constexpr float kKeepPlaceDb = 3.0f;
+constexpr float kMaxReverbCompensation = 4.0f;
 constexpr float kSustainGraceSeconds = 0.25f;
 constexpr double kLeadFrames = 4'800.0; // A delayed layer takes its slot this early.
 constexpr std::size_t kRememberedIds = 1'024;
@@ -266,12 +267,14 @@ struct Layer {
     bool present = false;
     bool heard = false; // Rendered at least once.
     bool displaced = false;
+    bool settled = false; // Waited for its first scene.
     std::uint32_t clip = kNoClip;
     std::uint32_t seed = 1;
     double cursor = 0.0;
     float gain_db = 0.0f;
     float pitch = 1.0f;
     int slot = -1;
+    std::uint64_t scene = 0; // The last scene that listed it.
 };
 
 struct Instance {
@@ -583,7 +586,11 @@ struct SoundMixer::Impl {
             if (!layer.present)
                 continue;
             const SoundLayer& spec = event.layers[l];
-            double frames = instance.fresh ? 0.0 : static_cast<double>(dt) * kMixSampleRate;
+            // A new sound loses nothing while the spatializer first looks at it.
+            const bool held =
+                !layer.heard && layer.scene != 0 && layer.scene == scene_number && !layer.settled;
+            layer.settled = layer.settled || held;
+            double frames = instance.fresh || held ? 0.0 : static_cast<double>(dt) * kMixSampleRate;
             if (layer.cursor < 0.0) {
                 const double wait = std::min(frames, -layer.cursor);
                 layer.cursor += wait;
@@ -718,6 +725,9 @@ struct SoundMixer::Impl {
         for (const Candidate& candidate : candidates) {
             Instance& instance = instances[candidate.instance];
             Layer& layer = instance.layers[candidate.layer];
+            // The spatializer needs one update to find how a sound reaches the listener.
+            if (EventOf(instance).spatial && (layer.scene == 0 || layer.scene != scene_number))
+                continue;
             std::size_t& used = per_bus[static_cast<std::size_t>(EventOf(instance).bus)];
             if (count < budget &&
                 used < bus_caps[static_cast<std::size_t>(EventOf(instance).bus)]) {
@@ -770,7 +780,12 @@ struct SoundMixer::Impl {
             voice.loop_crossfade = voice.clip && spec.loop ? Overlap(spec, *voice.clip) : 0.0;
             voice.position = instance.state.position;
             voice.radius_m = event.radius_m;
-            voice.reverb_send = event.spatial ? event.reverb_send : 0.0f;
+            // A room's reverb hardly falls with distance, so undo part of the distance gain.
+            voice.reverb_send =
+                event.spatial
+                    ? event.reverb_send * std::min(DbToGain(-DistanceDb(event, voice.position)),
+                                                   kMaxReverbCompensation)
+                    : 0.0f;
             voice.gain = candidate.gain;
             voice.pitch = candidate.pitch;
             voice.lowpass_hz = candidate.lowpass_hz;
@@ -810,12 +825,15 @@ struct SoundMixer::Impl {
         shared.Publish();
 
         scene.clear();
+        ++scene_number;
         for (const Candidate& candidate : candidates) {
-            const Instance& instance = instances[candidate.instance];
+            Instance& instance = instances[candidate.instance];
             const SoundEvent& event = EventOf(instance);
-            if (event.spatial && scene.size() < kMaxSoundSources)
+            if (event.spatial && scene.size() < kMaxSoundSources) {
                 scene.push_back(
                     {SoundOf(instance, candidate.layer), instance.state.position, event.radius_m});
+                instance.layers[candidate.layer].scene = scene_number;
+            }
         }
         spatializer->UpdateScene(listener, scene);
     }
@@ -929,6 +947,7 @@ struct SoundMixer::Impl {
     std::vector<std::uint32_t> pick;
     std::vector<Candidate> candidates;
     std::vector<SpatialSceneSource> scene;
+    std::uint64_t scene_number = 0;
     std::array<VoiceInfo, kMaxRenderedVoices> rendered{};
     std::array<bool, kMaxRenderedVoices> snap{};
 

@@ -6,7 +6,8 @@
 // voice into stereo and may add shared output such as a reverb tail. HRTF,
 // occlusion and reverb live behind this interface; the mixer never sees them.
 // Samples arrive with distance gain applied. Muffling by air or by obstacles
-// belongs to the spatializer.
+// belongs to the spatializer; Doppler is the mixer's. Interface sounds and music
+// never come here.
 //
 // Two threads call it:
 //   control thread  Prepare, UpdateScene. May allocate, lock and trace rays.
@@ -58,6 +59,8 @@ struct SpatialVoice {
     float radius_m = 0.0f;
     // Extra gain for the reverb send. The samples already carry every other gain,
     // including distance, bus, duck and fade, so a muted bus also mutes its reverb.
+    // It compensates distance gain up to 4x, so reverb falls more slowly with
+    // distance than the direct sound.
     float reverb_send = 1.0f;
 };
 
@@ -81,6 +84,7 @@ public:
 
     // Control thread, once per game update. `sources` holds the sounds that may be
     // rendered soon, most audible first. The span is valid only during the call.
+    // Every sound is listed in at least one update before its first RenderVoice.
     virtual void UpdateScene(const ListenerPose& listener,
                              std::span<const SpatialSceneSource> sources) {
         (void)listener;

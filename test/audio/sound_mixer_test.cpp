@@ -73,6 +73,12 @@ SoundRequest At(const SoundMixer& mixer, std::string_view name, glm::vec3 positi
     return request;
 }
 
+// A spatial sound is rendered from the second update on: the spatializer sees it first.
+void Show(SoundMixer& mixer, float dt) {
+    mixer.Update(0.0f);
+    mixer.Update(dt);
+}
+
 std::size_t RenderedCount(const SoundMixer& mixer) {
     return static_cast<std::size_t>(std::ranges::count_if(
         mixer.Rendered(), [](const auto& info) { return static_cast<bool>(info.handle); }));
@@ -133,7 +139,7 @@ TEST(SoundMixer, SameCallsGiveTheSameSamplesForAnyCallbackSize) {
         auto mixer = Mixer({{"hit", event}});
         for (int i = 0; i < 3; ++i)
             mixer->Play(At(*mixer, "hit", {static_cast<float>(i), 0, 0}));
-        mixer->Update(0.0f);
+        Show(*mixer, 0.0f);
         std::vector<float> out(48'000, 0.0f);
         for (std::size_t i = 0; i < out.size(); i += frames * 2)
             mixer->MixInto(std::span(out).subspan(i, std::min(frames * 2, out.size() - i)));
@@ -154,11 +160,11 @@ TEST(SoundMixer, OverBudgetTheLowestPriorityLosesItsPlace) {
                        [](SoundMixerConfig& config) { config.bus_caps.fill(256); });
     for (int i = 0; i < 60; ++i)
         ASSERT_TRUE(mixer->Play(At(*mixer, "debris")));
-    mixer->Update(0.01f);
+    Show(*mixer, 0.01f);
     EXPECT_EQ(RenderedByEvent(*mixer)["debris"], 60u);
     for (int i = 0; i < 40; ++i)
         ASSERT_TRUE(mixer->Play(At(*mixer, "impact")));
-    mixer->Update(0.01f);
+    Show(*mixer, 0.01f);
     auto counts = RenderedByEvent(*mixer);
     EXPECT_EQ(counts["impact"], 40u);
     EXPECT_EQ(counts["debris"], kMaxRenderedVoices - 40u);
@@ -175,7 +181,7 @@ TEST(SoundMixer, EachBusKeepsToItsCap) {
         mixer->Sustain(i + 1, At(*mixer, "torch"));
         mixer->Play(At(*mixer, "hit"));
     }
-    mixer->Update(0.01f);
+    Show(*mixer, 0.01f);
     auto counts = RenderedByEvent(*mixer);
     EXPECT_EQ(counts["torch"], 24u);
     EXPECT_EQ(counts["hit"], 32u);
@@ -196,7 +202,7 @@ TEST(SoundMixer, NearestOfAThousandSourcesAreHeard) {
                           "torch_" + std::to_string(i % 5),
                           {static_cast<float>((i * 7) % 1'100) * 0.05f + 1.0f, 0, 0}));
     EXPECT_EQ(mixer->PlayingCount(), kMaxSoundSources);
-    mixer->Update(0.6f);
+    Show(*mixer, 0.6f);
     EXPECT_EQ(RenderedCount(*mixer), kMaxRenderedVoices);
     float quietest = 0.0f;
     for (const auto& info : mixer->Rendered())
@@ -215,7 +221,7 @@ TEST(SoundMixer, RecordingsDoNotRepeatWhileOthersAreFresh) {
     std::map<std::uint32_t, int> uses;
     for (int i = 0; i < 600; ++i) {
         const SoundHandle handle = mixer->Play(At(*mixer, "step"));
-        mixer->Update(0.01f);
+        Show(*mixer, 0.01f);
         for (const auto& info : mixer->Rendered()) {
             if (info.handle == handle) {
                 order.push_back(info.clip);
@@ -354,7 +360,7 @@ TEST(SoundMixer, WetnessAndWearShapeTheSound) {
         SoundRequest request = At(*mixer, "step");
         request.state.parameters = {1.0f, wetness, wear};
         mixer->Play(request);
-        mixer->Update(0.0f);
+        Show(*mixer, 0.0f);
         const std::size_t layers = RenderedCount(*mixer);
         const double level = Rms(RenderOffline(*mixer, 0.5));
         mixer->ResetWorld(0.01f);
@@ -488,4 +494,149 @@ TEST(SoundMixer, AudioThreadNeverAllocatesWhileTheGameKeepsChangingEverything) {
     audio.join();
     EXPECT_EQ(allocations.load(), 0u);
     EXPECT_TRUE(finite.load());
+}
+
+namespace {
+// Records what the mixer hands over, and renders every voice hard left.
+struct SeenVoices {
+    std::set<std::uint64_t> listed;
+    std::set<std::uint64_t> rendered;
+    bool rendered_unlisted = false;
+    float send = -1.0f;
+};
+class RecordingSpatializer final : public ISpatializer {
+public:
+    explicit RecordingSpatializer(SeenVoices& seen)
+        : m_seen(seen) {}
+    bool Prepare() override {
+        return true;
+    }
+    void UpdateScene(const ListenerPose&, std::span<const SpatialSceneSource> sources) override {
+        // A real one works on another thread: results arrive after this update.
+        m_seen.listed.insert(m_next.begin(), m_next.end());
+        m_next.clear();
+        for (const auto& source : sources)
+            m_next.insert(source.sound);
+    }
+    void BeginBlock(const SpatialBlock&) noexcept override {}
+    void StartVoice(std::size_t) noexcept override {}
+    void
+    RenderVoice(const SpatialVoice& voice, MonoBlock samples, StereoMix mix) noexcept override {
+        m_seen.rendered.insert(voice.sound);
+        m_seen.rendered_unlisted |= !m_seen.listed.contains(voice.sound);
+        m_seen.send = voice.reverb_send;
+        for (std::size_t i = 0; i < kMixBlockFrames; ++i)
+            mix.left[i] += samples[i];
+    }
+
+private:
+    SeenVoices& m_seen;
+    std::set<std::uint64_t> m_next;
+};
+
+std::unique_ptr<SoundMixer> Recorded(Json events, SeenVoices& seen) {
+    return Mixer(std::move(events), [&](SoundMixerConfig& config) {
+        config.spatializer = std::make_unique<RecordingSpatializer>(seen);
+    });
+}
+double SideRms(const std::vector<float>& audio, std::size_t side) {
+    double sum = 0.0;
+    for (std::size_t i = side; i < audio.size(); i += 2)
+        sum += static_cast<double>(audio[i]) * audio[i];
+    return std::sqrt(sum / static_cast<double>(audio.size() / 2));
+}
+} // namespace
+
+TEST(SoundMixer, InterfaceAndMusicBypassTheSpatializerAndStayCentred) {
+    for (const char* role : {"interface", "music"}) {
+        SeenVoices seen;
+        auto mixer = Recorded(
+            {{"sound", OneShot(role, {"tone_440"})}, {"world", OneShot("impact", {"tone_440"})}},
+            seen);
+        // Far to the right of a listener who faces away: neither may matter.
+        mixer->SetListener({{0, 0, 0}, {0, 0, 1}, {0, 1, 0}});
+        ASSERT_TRUE(mixer->Play(At(*mixer, "sound", {40, 0, 0}))) << role;
+        const auto out = RenderOffline(*mixer, 0.5);
+        EXPECT_GT(SideRms(out, 0), 1e-4) << role;
+        for (std::size_t i = 0; i < out.size(); i += 2)
+            ASSERT_EQ(out[i], out[i + 1]) << role;
+        EXPECT_TRUE(seen.listed.empty()) << role;
+        EXPECT_TRUE(seen.rendered.empty()) << role;
+
+        // The same rig does see a world sound, so the checks above can fail.
+        ASSERT_TRUE(mixer->Play(At(*mixer, "world", {1, 0, 0})));
+        const auto world = RenderOffline(*mixer, 0.3);
+        EXPECT_EQ(seen.rendered.size(), 1u);
+        EXPECT_GT(SideRms(world, 0), SideRms(world, 1) * 1.1);
+    }
+}
+
+TEST(SoundMixer, SpatializerSeesASoundOneUpdateBeforeItIsRendered) {
+    SeenVoices seen;
+    Json late = OneShot("impact", {"tone_700"});
+    late["layers"][0]["delay_s"] = {0.05, 0.06};
+    auto mixer = Recorded({{"hit", OneShot("impact", {"tone_900"})}, {"late", late}}, seen);
+    const auto out = RenderOffline(*mixer, 1.5, [&](double t) {
+        if (t == 0.0) {
+            mixer->Play(At(*mixer, "hit", {2, 0, 0}));
+            mixer->Play(At(*mixer, "late", {3, 0, 0}));
+        }
+    });
+    EXPECT_EQ(seen.rendered.size(), 2u);
+    EXPECT_FALSE(seen.rendered_unlisted);
+    EXPECT_GT(Rms(Between(out, 0.1, 0.9)), 1e-4);
+
+    // Out of earshot for a while: the old path is stale, so it is listed again first.
+    SeenVoices again;
+    Json fire = Bed("fire", "bed_300");
+    fire["spatial"] = true;
+    fire["max_distance_m"] = 20.0;
+    auto torch = Recorded({{"torch", fire}}, again);
+    std::set<std::uint64_t> before;
+    (void)RenderOffline(*torch, 3.0, [&](double t) {
+        const float x = t < 1.0 || t >= 2.0 ? 2.0f : 100.0f;
+        torch->Sustain(1, At(*torch, "torch", {x, 0, 0}));
+        if (t >= 1.5 && t < 1.9)
+            again.listed.clear();
+    });
+    EXPECT_FALSE(again.rendered_unlisted);
+    EXPECT_FALSE(again.rendered.empty());
+}
+
+TEST(SoundMixer, HeldStartLosesNoneOfTheRecording) {
+    // The wait for the spatializer delays a hit; it must not cut its attack.
+    auto mixer = Mixer({{"hit", OneShot("impact", {"tone_1000"})}});
+    ASSERT_TRUE(mixer->Play(At(*mixer, "hit")));
+    mixer->Update(0.016f);
+    mixer->Update(0.016f);
+    std::vector<float> out(48'000 * 3, 0.0f);
+    for (std::size_t i = 0; i < out.size(); i += 960) {
+        mixer->MixInto(std::span(out).subspan(i, 960));
+        mixer->Update(0.01f);
+    }
+    std::size_t first = 0, last = 0;
+    for (std::size_t i = 0; i < out.size(); i += 2)
+        if (std::abs(out[i]) > 1e-5f) {
+            first = first ? first : i / 2;
+            last = i / 2;
+        }
+    EXPECT_NEAR(static_cast<double>(last - first), 48'000.0, 100.0);
+}
+
+TEST(SoundMixer, ReverbSendMakesUpForDistanceUpToFourTimes) {
+    const auto send = [](float distance, double event_send) {
+        SeenVoices seen;
+        Json hit = OneShot("impact", {"tone_900"});
+        hit["min_distance_m"] = 1.0;
+        hit["max_distance_m"] = 1'000.0;
+        hit["reverb_send"] = event_send;
+        auto mixer = Recorded({{"hit", hit}}, seen);
+        mixer->Play(At(*mixer, "hit", {distance, 0, 0}));
+        (void)RenderOffline(*mixer, 0.1);
+        return seen.send;
+    };
+    EXPECT_NEAR(send(0.5f, 1.0), 1.0f, 1e-4f);
+    EXPECT_NEAR(send(3.0f, 1.0), 3.0f, 1e-3f);
+    EXPECT_NEAR(send(30.0f, 1.0), 4.0f, 1e-4f);
+    EXPECT_NEAR(send(3.0f, 0.5), 1.5f, 1e-3f);
 }
