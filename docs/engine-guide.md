@@ -610,7 +610,7 @@ must register the same modules with the same tasks and codec versions before `Re
 `BeginTick`, steps its world with the returned `SessionTickRecord`, then calls `EndTick`.
 
 1. The client sends a request. The host refuses another protocol version, another rock
-   content pack, other [script packages](scripting.md#script-packages), another fingerprint,
+   content pack, other [script packages](scripting.md), another fingerprint,
    or a full session before it makes a checkpoint.
 2. `RuntimeCheckpointSource` captures at a tick boundary and encodes on a worker. Joiners
    that wait at the same time share one checkpoint.

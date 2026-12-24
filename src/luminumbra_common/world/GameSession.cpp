@@ -2485,7 +2485,7 @@ struct GameSession::SimulationSchedule {
     }
 
     struct ModuleTask {
-        const RegisteredModule* module = nullptr;
+        const RegisteredModule* owner = nullptr;
         const SessionTask* task = nullptr;
     };
     ModuleTask FindModuleTask(std::string_view id) const {
