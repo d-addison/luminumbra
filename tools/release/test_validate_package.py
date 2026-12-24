@@ -142,6 +142,7 @@ class PackageTests(unittest.TestCase):
         # A file that exists only in one checkout never reaches a package.
         self.assertEqual(sorted(tracked), sorted(paths))
         self.assertIn(validator.WILDLIFE_TABLE, paths)
+        self.assertIn("data/common/sim/distant_policy.json", paths)
         table = json.loads((repo / validator.WILDLIFE_TABLE).read_text(encoding="utf-8"))
 
         def read(change):

@@ -9,9 +9,6 @@
     0.14,
     0.2
   ],
-  "biomes": [
-    "tundra",
-    "alpine"
-  ],
+  "biomes": ["tundra", "alpine", "woodland"],
   "nocturnal": true
 }

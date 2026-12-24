@@ -39,6 +39,7 @@ set(LUMINUMBRA_RUNTIME_DATA_MANIFEST
     "common/particles/waterfall_spray.json"
     "common/physical_materials.json"
     "common/scenario/skinned_showcase_model.json"
+    "common/sim/distant_policy.json"
     "common/structures/cairn/cairn.json"
     "common/structures/cairn/placement.json"
     "common/structures/ruin/a_base.json"

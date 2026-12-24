@@ -4163,7 +4163,16 @@ function Test-PopulatedWorldReplay {
     if (Test-Path $continuation) {
         Remove-Item $continuation
     }
-    & $serverExe --populated-continuation --ticks 54000 --artifact $continuation
+    # The fixed pair needs a world without the shipped founders.
+    $fixedRoot = Join-Path $artifactDir "fixed-pair-root"
+    if (Test-Path $fixedRoot) {
+        Remove-Item $fixedRoot -Recurse
+    }
+    New-Item -ItemType Directory -Force "$fixedRoot/data", "$fixedRoot/worlds/atlas" | Out-Null
+    Copy-Item "data/common" "$fixedRoot/data/common" -Recurse
+    Copy-Item "worlds/atlas/presets" "$fixedRoot/worlds/atlas/presets" -Recurse
+    Remove-Item "$fixedRoot/data/common/sim/distant_policy.json"
+    & $serverExe --root $fixedRoot --populated-continuation --ticks 54000 --artifact $continuation
     if ($LASTEXITCODE -ne 0) {
         throw "Populated continuation producer failed ($LASTEXITCODE)"
     }

@@ -85,6 +85,8 @@ def names(path: Path) -> list[str]:
 
 
 WILDLIFE_TABLE = "data/common/creatures/presentation.json"
+# Without its founder list a new world has no persistent animals.
+WILDLIFE_POPULATION = "data/common/sim/distant_policy.json"
 
 
 def runtime_sentinels() -> tuple[str, ...]:
@@ -115,7 +117,7 @@ def wildlife_model_paths() -> tuple[str, ...]:
     for name, row in species.items():
         if row.get("model") not in models:
             raise ValueError(f"{WILDLIFE_TABLE}: species '{name}' names an unknown model")
-    paths = [WILDLIFE_TABLE]
+    paths = [WILDLIFE_TABLE, WILDLIFE_POPULATION]
     for name, row in models.items():
         for key in ("mesh", "idle_clip", "walk_clip", "albedo", "normal"):
             path = row.get(key)
