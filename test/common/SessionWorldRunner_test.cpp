@@ -255,6 +255,27 @@ TEST_F(SessionWorldRunnerTest, AGuestFollowsAStreamedWorldThatIsEditedAndReturns
     EXPECT_EQ(host->Avatars().size(), 1u);
 }
 
+TEST_F(SessionWorldRunnerTest, AGuestSharesTheWildfireRuleOfTheHost) {
+    auto config = Config();
+    config.avatar_count = 1;
+    ASSERT_NO_FATAL_FAILURE(Host(std::move(config), 2));
+    // Neither world refuses the command, so both carry the rule, which their traces hash.
+    ASSERT_EQ(host->SubmitCommand("danger.wildfire 1", Commands::Permission::Modify).status,
+              Commands::Status::Queued);
+    ASSERT_NO_FATAL_FAILURE(Steps(10));
+    ASSERT_NO_FATAL_FAILURE(Connect());
+    ASSERT_NO_FATAL_FAILURE(UntilActive());
+    ASSERT_NO_FATAL_FAILURE(ExpectSameTraces(10));
+    for (const auto* line : {"danger.wildfire 0", "danger.wildfire 1"}) {
+        ASSERT_EQ(host->SubmitCommand(line, Commands::Permission::Modify).status,
+                  Commands::Status::Queued);
+        ASSERT_NO_FATAL_FAILURE(Steps(20));
+        ASSERT_EQ(guest->phase(), SessionJoinPhase::Active)
+            << DescribeSessionJoinRefusal(guest->refusal());
+        ASSERT_NO_FATAL_FAILURE(ExpectSameTraces(10));
+    }
+}
+
 TEST_F(SessionWorldRunnerTest, WhatAGuestDoesHappensInBothWorldsAndIsAnswered) {
     using Kind = Luminumbra::world::SessionActionKind;
     using Result = Luminumbra::world::SessionActionResult;

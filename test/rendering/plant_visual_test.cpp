@@ -3,6 +3,7 @@
 #include "app/WorldContentKit.h"
 #include "foliage_rebuild_fixture.h"
 #include "luminumbra_common/ai/WildlifeFoliageSystem.h"
+#include "luminumbra_common/components/CombustionComponents.h"
 #include "luminumbra_common/components/IrrigationComponents.h"
 #include "luminumbra_common/components/SimulationIdentityComponent.h"
 #include "luminumbra_common/components/SoilComponents.h"
@@ -123,6 +124,26 @@ TEST_F(PlantVisualTest, GrazeAndRestChangeTheUploadedSilhouette) {
     EXPECT_FALSE(FollowsGrazeAndRest(frozen));
     EXPECT_TRUE(FollowsGrazeAndRest(heights))
         << "graze/rest heights " << testing::PrintToString(heights);
+}
+
+TEST_F(PlantVisualTest, ABurntPlantIsUploadedCharred) {
+    const auto plant = Plant(registry);
+    const auto brightness = [&] {
+        pass.begin_plant_frame();
+        EXPECT_EQ(Bake(), 1u);
+        float sum = 0;
+        const auto vertices = Vertices();
+        for (const auto& vertex : vertices)
+            sum += vertex.color.r + vertex.color.g + vertex.color.b;
+        return sum / static_cast<float>(std::max<std::size_t>(vertices.size(), 1));
+    };
+    const float living = brightness();
+    auto& fuel = registry.emplace<C::CombustibleComponent>(plant);
+    EXPECT_EQ(brightness(), living) << "Fuel alone changes nothing";
+    fuel.set_state(C::BurnState::Burnt);
+    EXPECT_LT(brightness(), 0.5f * living);
+    registry.remove<C::CombustibleComponent>(plant);
+    EXPECT_EQ(brightness(), living);
 }
 
 TEST_F(PlantVisualTest, RestAfterDepletionMatchesTheUninterruptedUpload) {
