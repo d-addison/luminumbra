@@ -11,6 +11,7 @@
 // byte for byte, and none of the member types logs from a destructor (the
 // teardown contract that moved the UI hot-reload watcher into main() scope).
 
+#include "app/ComponentPresentation.h"
 #include "app/DeveloperUiPolicy.h"
 #include "app/FrameAudioState.h"
 #include "app/GaitRig.h"
@@ -431,6 +432,8 @@ struct ClientAppContext {
     LoadingState loading;
     MouseLookState input;
     FrameAudioState audio;
+    // Lights and sounds of module components. A host registers them beside the module.
+    ComponentPresenter components;
     ForagerRenderState foragers;
     ProfileFlyState profileFly;
     WorldDressingState worldDressing;

@@ -3418,6 +3418,24 @@ target_link_libraries(client_policy_test PRIVATE
     luminumbra_common
 )
 
+add_executable(component_presentation_test
+    client/component_presentation_test.cpp
+    ../src/luminumbra_client/app/ComponentPresentation.cpp
+)
+target_include_directories(component_presentation_test PRIVATE
+    ../src
+    ../src/luminumbra_client
+)
+target_link_libraries(component_presentation_test PRIVATE
+    gtest_main
+    glm::glm
+    luminumbra_common
+    Luminumbra::ModuleContracts
+)
+target_compile_definitions(component_presentation_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+luminumbra_configure_first_party_target(component_presentation_test)
+
 # Real key callback + ownership router + developer console + LocalBodyHost: a one-shot
 # Jump/Crouch queued before a capture opens must never replay after it closes. Uses a
 # hidden no-API window (no GL context) and the shared client library.
@@ -4347,6 +4365,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     audio_propagation_metrics_test
     audio_prune_guard_test
     client_policy_test
+    component_presentation_test
     gamepad_input_test
     gamepad_player_controller_test
     engine_version_scan_test
