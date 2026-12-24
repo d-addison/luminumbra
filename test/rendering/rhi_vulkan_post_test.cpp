@@ -1,11 +1,13 @@
 #include "rhi_vulkan_lockstep.h"
 
+#include "luminumbra_client/core/IsolationConfig.h"
 #include "luminumbra_client/rendering/Camera.h"
 #include "luminumbra_client/rendering/GBufferTargets.h"
 #include "luminumbra_client/rendering/PassShaderLayouts.h"
 #include "luminumbra_client/rendering/RenderContext.h"
 #include "luminumbra_client/rendering/passes/PostPass.h"
 #include "luminumbra_client/rendering/passes/SkyboxPass.h"
+#include "luminumbra_client/rendering/rhi/FrameStages.h"
 #include "pass_resource_probe.h"
 
 #include <GLFW/glfw3.h>
@@ -214,6 +216,57 @@ TEST_F(RhiVulkanPost, MatchesTheSmallSkyBehindTheScene) {
     EXPECT_TRUE(std::equal(after.begin(), after.begin() + 24 * row, before.begin()))
         << "the sky covers the ground";
     EXPECT_FALSE(std::equal(after.begin() + 24 * row, after.end(), before.begin() + 24 * row));
+}
+
+// What a frame does: draw the dome small, stretch it over the scene, then reuse it.
+TEST_F(RhiVulkanPost, MatchesASmallNightSkyThatIsKept) {
+    const std::filesystem::path root = LUMINUMBRA_SOURCE_ROOT;
+    SkyboxPass sky;
+    sky.init_shader(root);
+    sky.init_geometry(&registry);
+    ASSERT_TRUE(sky.shader() && sky.shader()->IsValid());
+    Shader shader((root / "res/shaders/ssao.vert").string().c_str(),
+                  (root / "res/shaders/cloud_composite.frag").string().c_str());
+    ASSERT_TRUE(shader.IsValid() &&
+                shader.ValidateLayout(*FindPassExpectedLayout("cloud_composite")));
+    auto clouds = Rhi::FrameStages::create_cloud(registry, {wide / 3, high}, 3);
+    ASSERT_TRUE(clouds.target && clouds.color);
+
+    Camera camera;
+    camera.Pitch = 20;
+    camera.updateCameraVectors();
+    Luminumbra::Client::ScenarioHarness::IsolationConfig isolation;
+    WeatherRenderState weather;
+    std::size_t domes = 0;
+    context.camera = &camera;
+    context.weather_state = &weather;
+    context.isolation = &isolation;
+    context.skybox_draw_counter = &domes;
+    context.time_seconds = 12;
+    context.moon_illumination = 1;
+    context.sky_day_factor = 0;
+    context.sun.direction = glm::normalize(glm::vec3(-1, .6f, -.2f));
+    context.moon_direction = -context.sun.direction;
+    const auto before = gl_values(lit.color);
+    for (const bool kept : {false, true}) {
+        SCOPED_TRACE(kept ? "kept" : "drawn");
+        bool reused = false;
+        lockstep([&] {
+            reused = sky.execute_dome(context,
+                                      camera,
+                                      {.cull_enabled = true,
+                                       .target = clouds.target,
+                                       .extent = clouds.extent,
+                                       .reduced = true},
+                                      clouds.color);
+            SkyboxPass::composite(context, shader, clouds.color);
+        });
+        EXPECT_EQ(reused, kept);
+        EXPECT_NE(gl_values(lit.color), before);
+    }
+    EXPECT_EQ(domes, 1u);
+    Rhi::FrameStages::destroy_cloud(registry, clouds);
+    sky.destroy_geometry();
 }
 } // namespace
 } // namespace VulkanTest
