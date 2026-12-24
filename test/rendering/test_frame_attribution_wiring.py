@@ -1756,7 +1756,7 @@ class ProgramCreationCoverage(unittest.TestCase):
         panel = mask_cpp(read(ROOT / panel_file))
         # Feeding happens in Submit only; Restore clears the draws again.
         self.assertIn("renderer.set_authored_static_draws(std::move(draws));",
-                      block(panel, "void KitBrowserPanel::Submit("))
+                      block(panel, "bool KitBrowserPanel::Submit("))
         self.assertIn("renderer.set_authored_static_draws({});",
                       block(panel, "void KitBrowserPanel::Restore("))
         begin = compact(block(panel, "void KitBrowserPanel::BeginFrame("))
@@ -1771,7 +1771,7 @@ class ProgramCreationCoverage(unittest.TestCase):
         self.assertEqual(main.count("g_app.kits.Draws("), 1)
         self.assertEqual(panel.count("set_authored_static_draws("), 3)
         self.assertIn("renderer.set_authored_static_draws(std::move(world));",
-                      block(panel, "void KitBrowserPanel::Submit("))
+                      block(panel, "bool KitBrowserPanel::Submit("))
         # Without these calls an installed kit loads but never appears.
         structures = "g_app.kits.UpdateStructures(*world, g_camera->Position);"
         self.assertEqual(main.count(structures), 1)
