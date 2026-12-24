@@ -699,12 +699,15 @@ has collision. Without those settings, no join class is constructed. In `luminum
 
 The graphical client can host and join worlds too, but its menu entry is off by default. Start
 the client with `LUMIN_PLAY_TOGETHER=1` to get **Play together** in the main menu. The page
-hosts a new world or one that was hosted before, and joins a world from the local network list
+hosts a new world, one that was hosted before or a copy of a single-player world, and joins a world from the local network list
 or a typed address and port. A typed address must also answer server discovery.
 
 - A host runs its world in the same program and joins it through the same path as everybody
   else. Hosted worlds are saved in `multiplayer` under the save root, apart from single-player
-  worlds, which cannot be hosted.
+  worlds.
+- Hosting a single-player world makes a copy in `multiplayer` first, named `<id>_copy<N>`. The
+  original is only read, because a single-player game cannot continue a world that a host saved.
+  The page says so. A save that was interrupted must be opened once in single player first.
 - Leaving gives up the player's place. Closing the game or losing the connection keeps it, and
   the client returns with the credential that it saved. After a refused credential the page
   offers to join as a new player.

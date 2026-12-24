@@ -747,6 +747,7 @@ add_executable(session_visit_test
     ../src/luminumbra_client/session/SessionCredentials.cpp
     ../src/luminumbra_client/session/SessionVisit.cpp
     ../src/luminumbra_client/session/PlayTogether.cpp
+    ../src/luminumbra_client/session/WorldCopy.cpp
     ../src/luminumbra_client/session/VisitActions.cpp
     ../src/luminumbra_client/session/VisitScreen.cpp
 )

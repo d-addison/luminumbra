@@ -16,6 +16,7 @@ namespace Luminumbra::Client::UI {
 
 inline constexpr std::size_t kTogetherServerRows = 8;
 inline constexpr std::size_t kTogetherHostedRows = 6;
+inline constexpr std::size_t kTogetherOwnRows = 6;
 
 struct PlayTogetherView {
     struct Row {
@@ -37,6 +38,9 @@ struct PlayTogetherView {
     std::string servers_note;
     std::vector<Row> hosted;
     std::string hosted_note;
+    // Single-player worlds. Hosting one makes a copy.
+    std::vector<Row> own;
+    std::string own_note;
     bool operator==(const PlayTogetherView&) const = default;
 };
 

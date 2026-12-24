@@ -5882,7 +5882,8 @@ int main(int argc, char* argv[]) {
         Luminumbra::Client::VisitClientConfig config;
         config.root_path = root_path_str;
         config.packages_path = path_options.packages;
-        config.directory = gameSession->GetSaveRootPath() / "multiplayer";
+        config.own_directory = gameSession->GetSaveRootPath();
+        config.directory = config.own_directory / "multiplayer";
         config.before_release = release_visited_world;
         together = std::make_unique<Luminumbra::Client::VisitClient>(
             std::move(config),

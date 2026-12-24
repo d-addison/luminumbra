@@ -100,6 +100,33 @@
                     <div class="together-text"><p id="together_hosted_5_name"></p><p id="together_hosted_5_detail" class="text-secondary"></p></div>
                     <button id="together_hosted_5_go" data-ui-action="together.host_saved" data-value="5">Host</button>
                 </div>
+                <h2>Host a copy of a single-player world</h2>
+                <p class="text-secondary">The host plays in a copy. Your single-player world stays as it is, and changes in the copy do not come back to it. Next time, host the copy from the list above.</p>
+                <p id="together_own_note" class="text-secondary"></p>
+                <div id="together_own_0" class="together-row hidden">
+                    <div class="together-text"><p id="together_own_0_name"></p><p id="together_own_0_detail" class="text-secondary"></p></div>
+                    <button id="together_own_0_go" data-ui-action="together.host_copy" data-value="0">Host a copy</button>
+                </div>
+                <div id="together_own_1" class="together-row hidden">
+                    <div class="together-text"><p id="together_own_1_name"></p><p id="together_own_1_detail" class="text-secondary"></p></div>
+                    <button id="together_own_1_go" data-ui-action="together.host_copy" data-value="1">Host a copy</button>
+                </div>
+                <div id="together_own_2" class="together-row hidden">
+                    <div class="together-text"><p id="together_own_2_name"></p><p id="together_own_2_detail" class="text-secondary"></p></div>
+                    <button id="together_own_2_go" data-ui-action="together.host_copy" data-value="2">Host a copy</button>
+                </div>
+                <div id="together_own_3" class="together-row hidden">
+                    <div class="together-text"><p id="together_own_3_name"></p><p id="together_own_3_detail" class="text-secondary"></p></div>
+                    <button id="together_own_3_go" data-ui-action="together.host_copy" data-value="3">Host a copy</button>
+                </div>
+                <div id="together_own_4" class="together-row hidden">
+                    <div class="together-text"><p id="together_own_4_name"></p><p id="together_own_4_detail" class="text-secondary"></p></div>
+                    <button id="together_own_4_go" data-ui-action="together.host_copy" data-value="4">Host a copy</button>
+                </div>
+                <div id="together_own_5" class="together-row hidden">
+                    <div class="together-text"><p id="together_own_5_name"></p><p id="together_own_5_detail" class="text-secondary"></p></div>
+                    <button id="together_own_5_go" data-ui-action="together.host_copy" data-value="5">Host a copy</button>
+                </div>
             </div>
             <div class="actions">
                 <button id="back_btn">Back</button>

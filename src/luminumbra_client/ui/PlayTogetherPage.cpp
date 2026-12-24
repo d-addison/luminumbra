@@ -65,6 +65,8 @@ void DrawPlayTogether(Rml::ElementDocument& page, const PlayTogetherView& view) 
     DrawRows(page, "together_server_", kTogetherServerRows, view.servers, view.busy);
     Write(page, "together_hosted_note", view.hosted_note);
     DrawRows(page, "together_hosted_", kTogetherHostedRows, view.hosted, view.busy);
+    Write(page, "together_own_note", view.own_note);
+    DrawRows(page, "together_own_", kTogetherOwnRows, view.own, view.busy);
 }
 
 std::string ReadPlayTogetherField(Rml::ElementDocument& page, const std::string& id) {

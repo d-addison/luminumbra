@@ -18,6 +18,7 @@ constexpr const char* kActions[] = {"together.join",
                                     "together.as_new",
                                     "together.host",
                                     "together.host_saved",
+                                    "together.host_copy",
                                     "together.refresh",
                                     "together.cancel"};
 
@@ -63,6 +64,25 @@ Row DescribeServer(const Net::BrowserServer& row) {
     return out;
 }
 
+std::vector<Row> DescribeWorlds(const std::vector<Persistence::SavedWorld>& worlds,
+                                std::size_t capacity) {
+    std::vector<Row> rows;
+    for (const auto& world : worlds) {
+        if (rows.size() == capacity)
+            break;
+        Row row;
+        row.id = world.metadata.worldId;
+        row.name = world.metadata.name.empty() ? row.id : world.metadata.name;
+        row.enabled = world.error.empty();
+        if (!row.enabled)
+            row.detail = world.error;
+        else if (IsWorldCopy(row.id))
+            row.detail = "Copy of a single-player world";
+        rows.push_back(std::move(row));
+    }
+    return rows;
+}
+
 PlayTogetherMenu::PlayTogetherMenu(PlayTogether& play,
                                    Net::ServerBrowser& browser,
                                    RmlUiManager& ui,
@@ -80,6 +100,7 @@ PlayTogetherMenu::PlayTogetherMenu(PlayTogether& play,
     on("together.as_new", [this](const UI::ButtonEvent&) { (void)m_play.JoinAsNewPlayer(); });
     on("together.host", [this](const UI::ButtonEvent&) { HostNew(); });
     on("together.host_saved", [this](const UI::ButtonEvent& event) { HostRow(event.value); });
+    on("together.host_copy", [this](const UI::ButtonEvent& event) { CopyRow(event.value); });
     on("together.refresh", [this](const UI::ButtonEvent&) {
         if (m_play.Busy())
             return;
@@ -110,11 +131,18 @@ void PlayTogetherMenu::Open() {
     m_browser.Refresh();
     m_hosted.clear();
     m_hosted_note = "Looking for your worlds";
-    // The scan runs on another thread, so it gets copies.
-    m_catalog.Request([worlds = m_play.WorldsDirectory(),
-                       runtime = m_play.RuntimeDirectory()](const std::stop_token& stop) {
-        return Persistence::EnumerateSavedWorlds(worlds, runtime, stop);
-    });
+    m_own.clear();
+    m_own_note = "Looking for your worlds";
+    // The scans run on other threads, so they get copies.
+    const auto scan = [this](Persistence::AsyncSavedWorldCatalog& catalog,
+                             std::filesystem::path worlds) {
+        catalog.Request([worlds = std::move(worlds),
+                         runtime = m_play.RuntimeDirectory()](const std::stop_token& stop) {
+            return Persistence::EnumerateSavedWorlds(worlds, runtime, stop);
+        });
+    };
+    scan(m_catalog, m_play.WorldsDirectory());
+    scan(m_own_catalog, m_play.OwnWorldsDirectory());
 }
 
 void PlayTogetherMenu::Close() {
@@ -123,6 +151,7 @@ void PlayTogetherMenu::Close() {
     m_open = false;
     m_drawn.reset();
     m_catalog.Cancel();
+    m_own_catalog.Cancel();
     m_direct.clear();
     // The game may have started the browser for another screen.
     if (std::exchange(m_own_browser, false))
@@ -145,6 +174,11 @@ void PlayTogetherMenu::JoinRow(const std::string& index) {
 void PlayTogetherMenu::HostRow(const std::string& index) {
     if (const Row* row = m_drawn ? PickRow(m_drawn->hosted, index) : nullptr)
         (void)m_play.HostSaved(row->id);
+}
+
+void PlayTogetherMenu::CopyRow(const std::string& index) {
+    if (const Row* row = m_drawn ? PickRow(m_drawn->own, index) : nullptr)
+        (void)m_play.HostCopy(row->id);
 }
 
 void PlayTogetherMenu::JoinAddress() {
@@ -189,6 +223,8 @@ UI::PlayTogetherView PlayTogetherMenu::View() const {
         view.servers_note = "Looking for worlds on your local network";
     view.hosted = m_hosted;
     view.hosted_note = m_hosted_note;
+    view.own = m_own;
+    view.own_note = m_own_note;
     return view;
 }
 
@@ -208,21 +244,19 @@ void PlayTogetherMenu::Update() {
     }
     if (!m_open)
         Open();
-    if (auto scanned = m_catalog.Poll()) {
-        m_hosted.clear();
-        for (const auto& world : scanned->worlds) {
-            if (m_hosted.size() == UI::kTogetherHostedRows)
-                break;
-            const bool good = world.error.empty();
-            m_hosted.push_back(
-                {world.metadata.worldId,
-                 world.metadata.name.empty() ? world.metadata.worldId : world.metadata.name,
-                 good ? std::string{} : world.error,
-                 good});
-        }
+    if (const auto scanned = m_catalog.Poll()) {
+        m_hosted = DescribeWorlds(scanned->worlds, UI::kTogetherHostedRows);
         m_hosted_note = scanned->error;
         if (scanned->worlds.size() > UI::kTogetherHostedRows)
-            m_hosted_note = "Only some of your hosted worlds are shown.";
+            m_hosted_note = "Only your newest hosted worlds are shown.";
+    }
+    if (const auto scanned = m_own_catalog.Poll()) {
+        m_own = DescribeWorlds(scanned->worlds, UI::kTogetherOwnRows);
+        m_own_note = scanned->error;
+        if (scanned->worlds.empty() && m_own_note.empty())
+            m_own_note = "You have no single-player worlds yet.";
+        else if (scanned->worlds.size() > UI::kTogetherOwnRows)
+            m_own_note = "Only your newest worlds are shown.";
     }
     auto view = View();
     if (m_drawn && m_drawn_document == m_ui.document_generation() && *m_drawn == view)

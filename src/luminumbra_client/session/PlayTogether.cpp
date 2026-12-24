@@ -80,6 +80,11 @@ PlayTogether::PlayTogether(PlayTogetherConfig config)
     , m_credentials(m_config.directory / "players")
     , m_visit(&m_credentials) {}
 
+PlayTogether::~PlayTogether() {
+    // The future waits for the copy.
+    m_copy_stop.request_stop();
+}
+
 bool PlayTogether::Refuse(std::string notice) {
     m_notice = std::move(notice);
     return false;
@@ -136,6 +141,21 @@ bool PlayTogether::HostSaved(const std::string& world_id) {
     auto world = m_config.world;
     world.world_id = world_id;
     return StartHost(std::move(world), "Luminumbra world");
+}
+
+bool PlayTogether::HostCopy(const std::string& world_id) {
+    if (!Ready())
+        return false;
+    if (world_id.empty() || m_config.own_directory.empty())
+        return Refuse("Choose a world first.");
+    m_copy_stop = {};
+    m_copy = std::async(
+        std::launch::async,
+        [from = m_config.own_directory,
+         world_id,
+         to = m_config.directory,
+         stop = m_copy_stop.get_token()] { return CopySavedWorld(from, world_id, to, stop); });
+    return true;
 }
 
 bool PlayTogether::BeginVisit(std::string address,
@@ -199,6 +219,7 @@ bool PlayTogether::JoinAsNewPlayer() {
 void PlayTogether::Leave() {
     m_asking = false;
     m_host_starting = false;
+    m_copy_stop.request_stop();
     if (m_hosting)
         m_visit.Cancel();
     else
@@ -209,13 +230,26 @@ void PlayTogether::Leave() {
 void PlayTogether::Cancel() {
     m_asking = false;
     m_host_starting = false;
+    m_copy_stop.request_stop();
     m_visit.Cancel();
 }
 
 void PlayTogether::Shutdown() {
     Cancel();
+    if (m_copy.valid())
+        (void)m_copy.get();
     m_host.Stop();
     m_visit.Clear();
+}
+
+void PlayTogether::PollCopy() {
+    if (!m_copy.valid() || m_copy.wait_for(0s) != std::future_status::ready)
+        return;
+    const auto copy = m_copy.get();
+    if (!copy.error.empty())
+        m_notice = copy.error;
+    else if (!copy.world_id.empty() && !m_copy_stop.stop_requested())
+        (void)HostSaved(copy.world_id);
 }
 
 void PlayTogether::PollHost() {
@@ -292,6 +326,7 @@ void PlayTogether::PollVisit(Clock::time_point now) {
 
 void PlayTogether::Poll(Clock::time_point now) {
     PollAddress(now);
+    PollCopy();
     PollVisit(now);
     PollHost();
 }
@@ -299,7 +334,7 @@ void PlayTogether::Poll(Clock::time_point now) {
 PlayStage PlayTogether::stage() const {
     if (m_asking)
         return PlayStage::Asking;
-    if (m_host_starting)
+    if (m_host_starting || m_copy.valid())
         return PlayStage::StartingHost;
     switch (m_visit.state()) {
         case VisitState::Preparing:
@@ -324,7 +359,7 @@ std::string PlayTogether::Activity() const {
         case PlayStage::Idle:
             return {};
         case PlayStage::StartingHost:
-            return "Starting your world";
+            return m_copy.valid() ? "Copying your world" : "Starting your world";
         case PlayStage::Asking:
             return "Asking " + m_asked;
         case PlayStage::Joining:

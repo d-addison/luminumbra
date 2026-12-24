@@ -23,6 +23,8 @@ inline constexpr const char* kPlayTogetherSwitch = "LUMIN_PLAY_TOGETHER";
 
 // Pure, so that every wording can be tested without a window.
 [[nodiscard]] UI::PlayTogetherView::Row DescribeServer(const Net::BrowserServer& server);
+[[nodiscard]] std::vector<UI::PlayTogetherView::Row>
+DescribeWorlds(const std::vector<Persistence::SavedWorld>& worlds, std::size_t capacity);
 
 class PlayTogetherMenu {
 public:
@@ -46,6 +48,7 @@ private:
     void Close();
     void JoinRow(const std::string& index);
     void HostRow(const std::string& index);
+    void CopyRow(const std::string& index);
     void JoinAddress();
     void HostNew();
     [[nodiscard]] UI::PlayTogetherView View() const;
@@ -57,6 +60,9 @@ private:
     Persistence::AsyncSavedWorldCatalog m_catalog;
     std::vector<UI::PlayTogetherView::Row> m_hosted;
     std::string m_hosted_note;
+    Persistence::AsyncSavedWorldCatalog m_own_catalog;
+    std::vector<UI::PlayTogetherView::Row> m_own;
+    std::string m_own_note;
     // What the page shows. A button names a row of this view, not of the list as it is now.
     std::optional<UI::PlayTogetherView> m_drawn;
     std::uint64_t m_drawn_document = 0;

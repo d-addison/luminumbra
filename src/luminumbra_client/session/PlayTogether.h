@@ -6,6 +6,7 @@
 
 #include "SessionCredentials.h"
 #include "SessionVisit.h"
+#include "WorldCopy.h"
 
 #include "luminumbra_common/net/ServerBrowser.h"
 #include "luminumbra_server/SessionHost.h"
@@ -14,7 +15,9 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -25,8 +28,10 @@ struct PlayTogetherConfig {
     // Runtime root, packages and streaming limits that every hosted and joined world shares.
     Server::ServerWorldRunnerConfig world;
     // Holds hosted worlds and what the player needs to return to others. It is separate from
-    // the single-player saves, which a host cannot continue.
+    // the single-player saves, which a host does not write.
     std::filesystem::path directory;
+    // The save root of the single-player worlds that HostCopy reads. Empty when there are none.
+    std::filesystem::path own_directory;
     // The hosted world listens here. Zero takes a free one.
     std::uint16_t port = 0;
     // Takes a free one when `port` is in use.
@@ -57,12 +62,15 @@ public:
     using Clock = SessionVisit::Clock;
 
     explicit PlayTogether(PlayTogetherConfig config);
+    ~PlayTogether();
     PlayTogether(const PlayTogether&) = delete;
     PlayTogether& operator=(const PlayTogether&) = delete;
 
     // Each of these returns false and sets notice() when it cannot begin.
     bool HostNew(const std::string& name, const std::string& seed, const std::string& preset);
     bool HostSaved(const std::string& world_id);
+    // Hosts a new copy of a single-player world. The player's own save stays as it is.
+    bool HostCopy(const std::string& world_id);
     bool Join(const Net::BrowserServer& server);
     // Joins once `rows` shows an answer from the address. The caller has the browser watch it.
     bool
@@ -109,6 +117,9 @@ public:
     [[nodiscard]] std::filesystem::path WorldsDirectory() const {
         return m_config.directory;
     }
+    [[nodiscard]] std::filesystem::path OwnWorldsDirectory() const {
+        return m_config.own_directory;
+    }
     [[nodiscard]] std::filesystem::path RuntimeDirectory() const {
         return m_config.world.root_path;
     }
@@ -122,6 +133,7 @@ private:
                     std::string seed,
                     std::string preset,
                     std::string remember_as = {});
+    void PollCopy();
     void PollHost();
     void PollAddress(Clock::time_point now);
     void PollVisit(Clock::time_point now);
@@ -132,6 +144,9 @@ private:
     // After the host, so that the visit ends first.
     SessionVisit m_visit;
     std::string m_notice;
+    // Valid from HostCopy until PollCopy has seen the result.
+    std::future<WorldCopyResult> m_copy;
+    std::stop_source m_copy_stop;
     std::string m_asked;
     ServerRows m_rows;
     Clock::time_point m_ask_until{};

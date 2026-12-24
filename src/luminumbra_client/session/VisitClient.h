@@ -40,6 +40,8 @@ struct VisitClientConfig {
     std::string packages_path;
     // Holds hosted worlds and the credentials of this player.
     std::filesystem::path directory;
+    // The save root of the player's single-player worlds. They are only read.
+    std::filesystem::path own_directory;
     // Called just before the visited world goes away. Let go of everything that reads it.
     std::function<void()> before_release;
 };
