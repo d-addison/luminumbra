@@ -1731,12 +1731,16 @@ TEST(WorldEntryWiring, CreateAndLoadCallbacksOnlyRecordRequests) {
             EXPECT_EQ(callback.find(heavy), std::string::npos) << heavy;
     }
     const auto loading = source.find("case GameState::WORLD_LOADING:");
-    const auto present = source.find(
-        "LUMIN_PROFILE_WAIT(\"Client present wait\", glfwSwapBuffers(window));", loading);
+    const auto present = source.find("const bool presented = window_host.present();", loading);
     const auto painted = source.find("world_entry.loading_painted();");
+    const auto gate =
+        source.find("if (presented && currentState == GameState::WORLD_LOADING)", present);
     ASSERT_NE(present, std::string::npos);
     ASSERT_NE(painted, std::string::npos);
     EXPECT_GT(painted, present);
+    ASSERT_NE(gate, std::string::npos);
+    EXPECT_LT(gate, painted);
+    EXPECT_EQ(source.find(';', gate), source.find(';', painted));
     EXPECT_NE(source.find("\"Stages complete\""), std::string::npos);
     EXPECT_NE(source.find("entry_activated_this_frame ? GameState::WORLD_LOADING"),
               std::string::npos);
