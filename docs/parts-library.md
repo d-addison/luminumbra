@@ -222,7 +222,10 @@ location for it. At startup it lists the packs of `config/game-asset-packs.json`
 - The world hash, saves and the simulation never see a kit. Kit rocks have no collision,
   like the generated dressing rocks they replace.
 
-A pack holds:
+A pack holds at most 1024 files and 512 MiB, packed and unpacked. No file is larger than
+64 MiB. The pins of all packs share one 1 MiB file, about 250 bytes for each packed file.
+
+It holds:
 
 | Path | Content |
 |---|---|

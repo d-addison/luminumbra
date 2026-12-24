@@ -250,4 +250,28 @@ TEST_F(GameAssets, KitPacksAreOptionalButNeverPartial) {
     EXPECT_TRUE(InstalledKitPacks(root).empty());
 }
 
+TEST_F(GameAssets, KitPackFileLimitIs1024) {
+    const std::string location = "game-assets/kits/plants/2.1.0";
+    auto files = nlohmann::json::array();
+    const auto add = [&](int index) {
+        const auto name = "p" + std::to_string(index);
+        write(fs::path(location) / name, "x");
+        files.push_back(
+            {{"path", name}, {"size", 1}, {"sha256", AssetFileSha256(root / location / name)}});
+    };
+    const auto pin = [&] {
+        manifest["packs"]["plants-kit"] = {
+            {"version", "2.1.0"}, {"install_dir", location}, {"files", files}};
+        writeManifest();
+    };
+    makePack();
+    for (int index = 0; index < 1024; ++index)
+        add(index);
+    pin();
+    EXPECT_EQ(InstalledKitPacks(root).size(), 1u);
+    add(1024);
+    pin();
+    EXPECT_THROW(InstalledKitPacks(root), std::runtime_error);
+}
+
 } // namespace

@@ -266,7 +266,7 @@ std::string VerifyGameAssets(const std::filesystem::path& root) {
 
 std::vector<InstalledPack> InstalledKitPacks(const std::filesystem::path& root) {
     // The same limit as tools/assets/acquire.py.
-    constexpr std::size_t kMaxKitFiles = 256;
+    constexpr std::size_t kMaxKitFiles = 1024;
     constexpr std::string_view kKitRoot = "game-assets/kits/";
     if (!std::filesystem::exists(CheckedPath(root, "game-assets/kits")))
         return {};
