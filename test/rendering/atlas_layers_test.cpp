@@ -97,7 +97,7 @@ TEST(AtlasLayers, RegistryAndContactAgreeForEverySurfaceRole) {
                      "footstep_water");
         const auto& assets = kTerrainLayers.at(layer.at("texture").get<std::size_t>());
         const auto plate = layer.at("plate").get<std::string>();
-        const auto prefix = "data/textures/terrain/" + plate + "/" + plate;
+        const auto prefix = "data/textures/ground/" + plate + "/" + plate;
         EXPECT_EQ(prefix + "_albedo_1024.ltex", assets.albedo);
         EXPECT_EQ(prefix + "_normal_1024.ltex", assets.normal);
         EXPECT_EQ(prefix + "_roughness_1024.ltex", assets.roughness);

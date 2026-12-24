@@ -5670,6 +5670,9 @@ foreach(_cand ${_vc_candidates})
     endif()
 endforeach()
 if(_vl_python)
+    add_test(NAME GroundTextureGenerator
+        COMMAND "${_vl_python}" -I -B ${CMAKE_SOURCE_DIR}/tools/assets/test_ground_textures.py)
+    set_tests_properties(GroundTextureGenerator PROPERTIES LABELS "tools" TIMEOUT 300)
     add_test(NAME CaptureRepetition
         COMMAND "${_vl_python}" -I -B ${CMAKE_SOURCE_DIR}/tools/test_capture_repetition.py)
     set_tests_properties(CaptureRepetition PROPERTIES LABELS "visual;critique" TIMEOUT 60)
