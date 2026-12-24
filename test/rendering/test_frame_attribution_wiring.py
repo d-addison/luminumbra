@@ -1773,7 +1773,7 @@ class ProgramCreationCoverage(unittest.TestCase):
                       block(panel, "void KitBrowserPanel::Submit("))
         world = "renderPipeline.set_world_static_draws(g_app.kits.HasDraws());"
         self.assertEqual(main.count(world), 1)
-        self.assertLess(main.index("g_app.kits.Load(root_dir)"), main.index(world))
+        self.assertLess(main.index("g_app.kits.Load(root_dir, &InstalledKitPacks)"), main.index(world))
         self.assertLess(main.index(world), main.index("!renderPipeline.startup("))
         prewarm = compact(block(read(CLIENT / "rendering/RenderPipeline.cpp"),
                                 "void RenderPipeline::prewarm_lazy_programs()"))
@@ -5942,7 +5942,7 @@ class TreeImpostorCoverageWiringTest(unittest.TestCase):
             consumer = block(source, marker)
             # Both consumers render through the validating RenderAtlas with the
             # pipeline's own tree materials.
-            self.assertIn("RenderAtlas(rootDir, TreeMaterials(rp), grid)", consumer)
+            self.assertIn("RenderAtlas(rootDir, TreeMaterials(rp), grid, rp.canopy())", consumer)
             self.assertIn("if (!ra.ok)", consumer)
             self.assertNotIn("glGetTexImage", consumer)
         materials = block(source, "TreeBakeMaterials TreeMaterials(const RenderPipeline& rp)")

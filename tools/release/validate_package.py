@@ -147,17 +147,19 @@ def manifest_paths(archive, member) -> list[PurePosixPath]:
 
     paths = []
     for pack_name, pack in manifest["packs"].items():
-        if not pack_name.endswith("-runtime"):
+        if not isinstance(pack, dict) or not isinstance(pack.get("required"), bool):
+            raise ValueError(f"pack {pack_name} must set required to true or false")
+        if not pack["required"]:
             continue
-        if not isinstance(pack, dict) or not isinstance(pack.get("files"), list) or not pack["files"]:
-            raise ValueError("invalid runtime pack files")
+        if not isinstance(pack.get("files"), list) or not pack["files"]:
+            raise ValueError(f"invalid files in required pack {pack_name}")
         directory = asset_path(pack.get("install_dir"))
         for item in pack["files"]:
             if not isinstance(item, dict):
-                raise ValueError("invalid runtime pack file")
+                raise ValueError(f"invalid file in required pack {pack_name}")
             paths.append(directory / asset_path(item.get("path")))
     if not paths:
-        raise ValueError("asset manifest has no runtime pack files")
+        raise ValueError("asset manifest has no required packs")
     return paths
 
 

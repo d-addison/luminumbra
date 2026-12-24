@@ -1922,6 +1922,14 @@ public:
     void set_canopy_variants(const Client::App::WorldContentKit& kit,
                              const std::string& anchor,
                              std::vector<Canopy> trees);
+    // The same replacement for trees that no kit describes, such as GenerateTrees().
+    void set_canopy_variants(std::vector<Canopy> trees);
+    // The tree that a single-atlas diagnostic shows; null before any tree is set.
+    const Canopy* canopy() const {
+        return m_canopies.empty() ? nullptr : m_canopies.front().get();
+    }
+    // The part name of every bound canopy, in variant order.
+    std::vector<std::string> canopy_parts() const;
     float tree_height_bound() const;
     CanopySource canopy_source(const glm::vec3& camera) const;
     bool tree_impostor_enabled() const {
@@ -1967,7 +1975,7 @@ private:
     int m_treeImpostorGrid = 0;
     float m_treeImpostorRadius = 0.0f;
     glm::vec3 m_treeImpostorCenter{0.0f};
-    // Loads the tree-part textures and populates m_staticModelTextures (data-driven
+    // Loads or generates the tree-part textures and populates m_staticModelTextures (data-driven
     // from data/models/trees/tree_textures.json; silently no-ops if absent).
     void register_static_model_textures();
 
@@ -1987,27 +1995,8 @@ public:
         return m_scene_textures.static_model_surface_array();
     }
     const StaticModelTex* static_model_tex(const std::string& mesh_path) const {
-        auto it = m_staticModelTextures.find(mesh_path);
-        if (it != m_staticModelTextures.end())
-            return &it->second;
-        // VAST-FOREST: the procedural tree palette (procgen://tree_N_{leaf,bark}[.lodN])
-        // has no JSON entry, so its leaf/bark submeshes fell through to the world
-        // triplanar GRASS texture with NO alpha cutout -> flat green solid blobs.
-        // Reuse the baked tree-part textures by part suffix: leaves -> the alpha-tested
-        // leaf plate (cutout foliage cards), bark -> the branch plate. Render-only.
-        if (mesh_path.rfind("procgen://tree", 0) == 0) {
-            const char* baked = nullptr;
-            if (mesh_path.find("_leaf") != std::string::npos)
-                baked = "data/models/trees/tree_small_02_leaves.lmesh";
-            else if (mesh_path.find("_bark") != std::string::npos)
-                baked = "data/models/trees/tree_small_02_branches.lmesh";
-            if (baked) {
-                auto b = m_staticModelTextures.find(baked);
-                if (b != m_staticModelTextures.end())
-                    return &b->second;
-            }
-        }
-        return nullptr;
+        const auto it = m_staticModelTextures.find(mesh_path);
+        return it == m_staticModelTextures.end() ? nullptr : &it->second;
     }
 
 private:

@@ -828,6 +828,50 @@ TEST(GBufferInstances, TransformChangesRefreshCacheWithoutPopulationChanges) {
     EXPECT_EQ(glm::vec3((*pass.cached_static_prop_model(replacement_entity))[3]), glm::vec3(9));
 }
 
+// Streamed scatter loads and unloads cells every few seconds. A change must cost
+// its own size and never the population, and the result must match a fresh cache.
+TEST(GBufferInstances, StreamedCellsRebuildOnlyThemselvesAndMatchAFreshCache) {
+    using namespace Luminumbra::Rendering;
+    namespace C = Luminumbra::Components;
+    entt::registry registry;
+    GBufferPass pass;
+    constexpr std::size_t kCell = 200, kCells = 40;
+    std::vector<entt::entity> pool(kCell * kCells);
+    registry.create(pool.begin(), pool.end());
+    const auto load = [&](std::size_t cell, float x) {
+        for (std::size_t i = 0; i < kCell; ++i) {
+            const auto entity = pool[cell * kCell + i];
+            registry.emplace<C::TransformComponent>(entity).position =
+                glm::vec3(x + static_cast<float>(i % 16) * 8.0f, 0, static_cast<float>(i) * 0.6f);
+            registry.emplace<C::StaticMeshComponent>(entity).meshPath =
+                "part_" + std::to_string(i % 3);
+        }
+    };
+    const auto unload = [&](std::size_t cell) {
+        for (std::size_t i = 0; i < kCell; ++i)
+            registry.remove<C::StaticMeshComponent, C::TransformComponent>(pool[cell * kCell + i]);
+    };
+    for (std::size_t cell = 0; cell < kCells; ++cell)
+        load(cell, static_cast<float>(cell) * 128.0f);
+    EXPECT_EQ(pass.prepare_static_props(registry), kCell * kCells);
+    for (std::size_t step = 0; step < 3 * kCells; ++step) {
+        const auto cell = step % kCells;
+        unload(cell);
+        EXPECT_EQ(pass.prepare_static_props(registry), 0u);
+        EXPECT_EQ(pass.cached_static_prop_model(pool[cell * kCell]), nullptr);
+        load(cell, static_cast<float>(kCells + step) * 128.0f);
+        EXPECT_EQ(pass.prepare_static_props(registry), kCell);
+        EXPECT_EQ(pass.prepare_static_props(registry), 0u);
+    }
+    GBufferPass fresh;
+    EXPECT_EQ(fresh.prepare_static_props(registry), kCell * kCells);
+    for (const auto entity : pool) {
+        ASSERT_NE(pass.cached_static_prop_model(entity), nullptr);
+        ASSERT_NE(fresh.cached_static_prop_model(entity), nullptr);
+        ASSERT_EQ(*pass.cached_static_prop_model(entity), *fresh.cached_static_prop_model(entity));
+    }
+}
+
 TEST(GBufferInstances, EmptyCachesAndBothRegistryLifetimesRemainValid) {
     using namespace Luminumbra::Rendering;
     namespace C = Luminumbra::Components;

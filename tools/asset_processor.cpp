@@ -2946,7 +2946,7 @@ static bool ProcessMesh(const std::string& input_path,
                                 sizeof(Vertex));
 
     // optional decimation to a triangle budget (LOD0). Photogrammetry/SpeedTree
-    // exports can be millions of tris (tree_small_02 = ~2.06M); at instance scale
+    // exports can be millions of tris (a scanned tree can exceed 2M); at instance scale
     // that is a vertex/overdraw bomb with no LOD. meshopt_simplify collapses toward
     // the target while bounding the geometric error and preserving the UV seams;
     // we then re-optimize and COMPACT the vertex buffer so the written mesh is tight.

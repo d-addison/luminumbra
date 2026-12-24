@@ -9,6 +9,7 @@
 #include "FarWorldSessionController.h"
 #include "FroxelGrid.h" // froxel volume extent for the transient target plan
 #include "GBufferTargets.h"
+#include "GeneratedTrees.h"
 #include "GraphicsRuntimeConfig.h"
 #include "ImpostorBake.h"
 #include "InProcessFlip.h" // Deterministic in-process FLIP image comparison.
@@ -346,6 +347,28 @@ void RenderPipeline::set_canopy_variants(const Client::App::WorldContentKit& kit
     m_canopiesFromKit = true;
 }
 
+void RenderPipeline::set_canopy_variants(std::vector<Canopy> trees) {
+    if (m_started)
+        throw std::logic_error("canopy replacement requires startup");
+    if (trees.empty() || trees.size() > 5)
+        throw std::invalid_argument("invalid canopy variant count");
+    decltype(m_canopies) ordered;
+    for (auto& tree : trees) {
+        if (tree.impostorRange != trees.front().impostorRange)
+            throw std::invalid_argument("inconsistent canopy impostor range");
+        ordered.push_back(std::make_shared<const Canopy>(std::move(tree)));
+    }
+    m_canopies = std::move(ordered);
+    m_canopiesFromKit = false;
+}
+
+std::vector<std::string> RenderPipeline::canopy_parts() const {
+    std::vector<std::string> parts;
+    for (const auto& canopy : m_canopies)
+        parts.push_back(canopy->part);
+    return parts;
+}
+
 float RenderPipeline::tree_height_bound() const {
     float bound = 0.0f;
     for (const auto& canopy : m_canopies) {
@@ -544,8 +567,10 @@ bool RenderPipeline::startup(u32 screen_width,
                 pool.pinned = m_render_registry.tracked_texture_bytes();
                 refresh_tree_atlases(pool, m_sharedTreeImpostors);
             }
-            if (!m_canopies.empty())
+            if (!m_canopies.empty()) {
                 m_gbuffer_pass->bind_canopies(m_canopies);
+                LUMINUMBRA_CORE_INFO("Forest trees ready ({} variants).", m_canopies.size());
+            }
         }
         m_water_pass->init_water_fallback_textures(m_render_registry);
         init_gpu_pass_timers();
@@ -5850,7 +5875,8 @@ bool RenderPipeline::load_skinned_texture_set(const std::filesystem::path& albed
 
 void RenderPipeline::register_static_model_textures() {
     // Data-driven: data/models/trees/tree_textures.json maps each part mesh to its
-    // albedo/normal.ltex + an alpha-test flag (leaves). Render-only; absent file
+    // albedo/normal/surface .ltex files, or to the name of an engine-generated texture
+    // ("generated"), plus an alpha-test flag (leaves). Render-only; absent file
     // is a graceful no-op (parts keep the flat fallback / terrain look).
     const std::filesystem::path manifest = m_root_path / "data/models/trees/tree_textures.json";
     Filesystem::ContentInput in(manifest);
@@ -5863,16 +5889,29 @@ void RenderPipeline::register_static_model_textures() {
             const std::string mesh = m.value("mesh", std::string{});
             if (mesh.empty())
                 continue;
-            const std::filesystem::path albedo =
-                m.contains("albedo") ? (m_root_path / m["albedo"].get<std::string>())
-                                     : std::filesystem::path{};
-            const std::filesystem::path normal =
-                m.contains("normal") ? (m_root_path / m["normal"].get<std::string>())
-                                     : std::filesystem::path{};
-            const std::filesystem::path surface = m_root_path / m.at("surface").get<std::string>();
             int al = -1, nl = -1;
-            const bool ok =
-                m_scene_textures.load_static_model_texture_set(albedo, normal, surface, al, nl);
+            bool ok = false;
+            if (const auto generated = m.value("generated", std::string{}); !generated.empty()) {
+                static_assert(GeneratedTreeTexture::side ==
+                                  Rhi::SceneTextures::kStaticModelTextureResolution &&
+                              GeneratedTreeTexture::mips ==
+                                  Rhi::SceneTextures::kStaticModelTextureMips);
+                const auto texture = GenerateTreeTexture(generated);
+                al = nl = m_scene_textures.upload_static_model_layer(
+                    {texture.albedo.data(), texture.normal.data(), texture.surface.data()});
+                ok = al >= 0;
+            } else {
+                const std::filesystem::path albedo =
+                    m.contains("albedo") ? (m_root_path / m["albedo"].get<std::string>())
+                                         : std::filesystem::path{};
+                const std::filesystem::path normal =
+                    m.contains("normal") ? (m_root_path / m["normal"].get<std::string>())
+                                         : std::filesystem::path{};
+                const std::filesystem::path surface =
+                    m_root_path / m.at("surface").get<std::string>();
+                ok =
+                    m_scene_textures.load_static_model_texture_set(albedo, normal, surface, al, nl);
+            }
             if (!ok)
                 continue;
             StaticModelTex tex;

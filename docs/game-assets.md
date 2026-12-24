@@ -1,9 +1,9 @@
 # Game assets
 
 The engine builds, runs its unit tests and starts its menu or headless server
-without the game content pack. Entering a game world requires the authored tree
-meshes and materials. The client refuses missing or corrupt content before
-creating or replacing a world.
+without the game content packs. A world can be entered without them too: the engine
+generates its own trees and supplies a small plant palette. The client refuses
+damaged or unpinned content before creating or replacing a world.
 
 From the repository or packaged game root, run:
 
@@ -12,13 +12,19 @@ python3 tools/assets/acquire.py
 ```
 
 On Windows, use `py -3` instead of `python3`. Restart the client after setup.
-The pack is installed beneath `game-assets/tree-small-02/1.0.0/`; source releases
+This installs every pack that `config/game-asset-packs.json` marks
+`"required": true`, each beneath its own `game-assets/` directory. Source releases
 contain the manifest and acquisition tool, while art is versioned separately in
 [luminumbra-game Releases](https://github.com/d-addison/luminumbra-game/releases).
 Game code extraction into that repository is a subsequent change.
 
 `config/game-asset-packs.json` pins each archive's URL, compressed and expanded
-sizes, SHA-256 and every required file. The cache contains only verified archives.
+sizes, SHA-256 and every file. Each pin must also set `required` to `true` or
+`false`; there is no default, and the pack's name has no meaning. Binary packages
+contain every required pack. CMake refuses to configure a package when a required
+file is missing or differs from its pin, and `tools/release/validate_package.py`
+refuses a finished archive that lacks one. To add a pack, add its pin and its
+[provenance record](#provenance). The workflows need no change. The cache contains only verified archives.
 Downloads have byte limits, a transfer deadline and socket timeouts. Extraction
 rejects links, traversal, duplicate or unexpected files and excess expanded data.
 Installation verifies all staged files before renaming the complete version
@@ -27,7 +33,7 @@ directory into place.
 For offline setup, copy the exact archive from another machine and run:
 
 ```sh
-python3 tools/assets/acquire.py --offline --archive tree-small-02-runtime-v1.0.0.tar.gz
+python3 tools/assets/acquire.py --pack foliage-profiles --offline --archive foliage-profiles-v1.0.0.tar.gz
 ```
 
 An already verified installation or cached archive can be reused with `--offline`.
@@ -35,14 +41,32 @@ Use `--repair` to replace a corrupt installation; the previous directory is
 preserved with a `.corrupt-` suffix. A failed transfer or extraction does not
 replace installed content. These directories and the cache are excluded from Git.
 
-## Optional foliage profiles {#optional-foliage-profiles}
+## Provenance {#provenance}
+
+Every pin records who made the content. `tools/assets/check_provenance.py` runs in CI
+and refuses a pin without a complete record:
+
+- our own work: `"provenance": {"origin": "own-work", "made_by": "..."}`;
+- anything else: `"origin": "third-party"` with `author`, `license`, an HTTPS `source`
+  and `owner_approval` holding `approved_by`, `date` and an HTTPS `record` of the
+  decision.
+
+A free licence is not an approval. The project owner decides what ships in the game.
+
+## Plant profiles {#optional-foliage-profiles}
 
 The engine supplies a synthetic annual, a perennial and a matching scatter
-palette under `data/common/foliage/`. The optional `foliage-profiles` pack
+palette under `data/common/foliage/`. The required `foliage-profiles` pack
 replaces the whole palette and species directory together. The client verifies
 the version, member sizes and SHA-256 pins before use. An incomplete or modified
 installation blocks world entry. Menu previews fall back to the engine data.
-The separate tree mesh requirement still applies.
+
+When the pack is absent, the client still runs with the engine data and logs a
+warning at startup. Only the synthetic annual and perennial can be planted. A saved
+world that contains other species loads without loss: each plant's genome, growth,
+lifespan and species ID are stored in the save, so it keeps growing, seeding and
+saving. It is drawn with the default plant look and the farming display calls it
+"crop". Its name and look return when the pack is installed.
 
 The v1.0.0 archive is published as the `foliage-profiles-v1.0.0` release of the
 game repository and pinned in `config/game-asset-packs.json`. Install it with
@@ -67,19 +91,23 @@ install it offline to verify it against the pin.
 
 ## Tree materials
 
-The tree is Poly Haven's **Tree Small 02** by Rico Cilliers, distributed under CC0.
-The game repository's source manifest records upstream identities and license
-provenance. Its conversion tool verifies those source files, exports separate
-trunk, branch and leaf meshes, applies the glTF texture-coordinate transform and
-produces three mesh LODs. It records actual triangle counts because topology can
-prevent a simplification target from being reached.
+The engine generates its forest trees when the client starts
+(`src/luminumbra_client/rendering/GeneratedTrees.cpp`). Three broadleaf shapes,
+rounded, spreading and upright, come from fixed recipes, together with one bark
+texture for trunks, one for branches and one leaf texture. No model, photograph or
+other asset file is involved. Trees are decoration only: they never enter the
+simulation or the world hash, and a site always shows the same tree.
 
-Runtime materials use sRGB albedo, linear normal and ARM maps, and a separate
-source opacity mask for leaf cutouts. Texture mips preserve linear-light color,
-normal direction and leaf coverage. The renderer bakes a full-sphere atlas for
-distant trees; texture arrays and atlas handles are released on shutdown.
-The QA launcher uses the same required game content and does not install
-placeholder trees. Generic renderer unit tests may use explicit synthetic inputs.
+`data/models/trees/tree_textures.json` binds the three parts to their textures. An
+entry names a generated texture (`"generated": "leaf_spray"`) or gives `.ltex` files
+for albedo, normal and surface. Albedo is sRGB, normal and surface maps are linear,
+and leaf mips keep the coverage of the cutout. At startup the renderer checks each
+mesh level against the full-detail tree from every atlas direction and bakes a
+full-sphere atlas per shape for distant trees.
+
+A kit can replace the generated trees; see
+[Canopy qualification](parts-library.md#parts-canopy). The QA launcher uses the same content as the game. Generic
+renderer unit tests may use explicit synthetic inputs.
 
 Private audio recordings and Steam payloads are not included in public art packs.
 

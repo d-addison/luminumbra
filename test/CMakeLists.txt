@@ -827,6 +827,7 @@ luminumbra_configure_first_party_target(headless_audio_harness_test)
 # Link the client library: Mesh now uploads through the RHI scene geometry.
 add_executable(world_content_kit_test
     rendering/canopy_test.cpp
+    rendering/generated_trees_test.cpp
     client/world_content_kit_test.cpp
     audio/part_audio_test.cpp
     support/AllocationScope.cpp)
@@ -1486,20 +1487,21 @@ target_include_directories(hrtf_spatializer_test PRIVATE ../include ../src)
 target_link_libraries(hrtf_spatializer_test PRIVATE gtest_main glm::glm)
 luminumbra_configure_first_party_target(hrtf_spatializer_test)
 
-# world-dressing placement determinism. Compiles the
-# extracted client-side WorldDressing.cpp directly (it depends only on
-# luminumbra_common's DeterministicRng / plant-genome / creature-build headers +
-# glm — no GL, no entt storage, no world system) and drives it with synthetic
-# callbacks: same inputs must produce a byte-identical placement stream, and the
-# tree/rock/bush loops must share ONE sequential RNG stream (the legacy layout
-# contract that keeps the async extraction byte-equal to the old inline loops).
-add_library(world_dressing_test_support STATIC ../src/luminumbra_client/WorldDressing.cpp)
+# Client-side world placement without GL: the ambient wildlife, the scatter cells
+# and their streamer.
+add_library(world_dressing_test_support STATIC
+    ../src/luminumbra_client/WorldDressing.cpp
+    ../src/luminumbra_client/WorldScatter.cpp
+    ../src/luminumbra_client/WorldScatterStreamer.cpp)
 target_include_directories(world_dressing_test_support PRIVATE ../src ../src/luminumbra_client)
 target_link_libraries(world_dressing_test_support PUBLIC luminumbra_common)
 luminumbra_configure_first_party_target(world_dressing_test_support)
 luminumbra_pin_fp_determinism(world_dressing_test_support)
 
-add_executable(world_dressing_test client/world_dressing_test.cpp client/landmark_volumes_test.cpp)
+add_executable(world_dressing_test
+    client/world_dressing_test.cpp
+    client/world_scatter_test.cpp
+    client/landmark_volumes_test.cpp)
 
 target_include_directories(world_dressing_test PRIVATE
 ../src
@@ -1530,7 +1532,7 @@ luminumbra_pin_fp_determinism(world_anomaly_sweep_test)
 # draw-call / triangle counts) at a pinned 16k-tree load over the pure TreeLod.h
 # selection + the GBufferPass batching model, emits forest_perf_budget.json, and
 # RED-fails the geometry budget at today's load (impostors flip it green in ).
-# Links luminumbra_common for DeterministicMath + nlohmann_json (no world/GL).
+# Uses no world and no GL context.
 add_executable(forest_perf_budget_test
     rendering/forest_perf_budget_test.cpp
 )
@@ -1542,12 +1544,14 @@ target_compile_definitions(forest_perf_budget_test PRIVATE
 
 target_include_directories(forest_perf_budget_test PRIVATE
 ../src
+../src/luminumbra_client
 ../src/luminumbra_common
 )
 
+# The client library supplies the generated trees; the harness still needs no GL context.
 target_link_libraries(forest_perf_budget_test PRIVATE
     gtest_main
-    luminumbra_common
+    luminumbra_client
 )
 
 # GL-free regression coverage for the foliage surface-grid cache prune: the

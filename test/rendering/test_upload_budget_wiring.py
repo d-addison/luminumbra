@@ -420,7 +420,7 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("atlas.selection.Begin();", draw)
         self.assertIn("atlas.selection.Finish()", draw)
         cache = body(source, "void GBufferPass::build_static_prop_cache(")
-        self.assertIn('cp.authoredTree = bp.starts_with("game-assets/tree-small-02/");', cache)
+        self.assertIn('cp.authoredTree = bp.starts_with(TreeMeshPrefix());', cache)
         self.assertIn("m_staticPropIndexValid = false;", cache)
         bounds = body(source, "StaticPropSpatialIndex BuildStaticPropSpatialIndex(")
         self.assertIn("item.lodBounds[3].Include(item.lodBounds[2]);", bounds)
@@ -2181,7 +2181,8 @@ class UploadBudgetWiring(unittest.TestCase):
     def test_fallible_world_open_waits_without_discarding_until_revision_changes(self):
         wait = compact(body(self.main, "auto wait_for_world_entry_readers ="))
         self.assertEqual(wait, "renderPipeline.wait_for_world_readers(); "
-                         "WaitForBackgroundWorldScan(jobSystem); jobSystem.wait(s_worldDressingHandle);")
+                         "WaitForBackgroundWorldScan(jobSystem); jobSystem.wait(s_worldDressingHandle); "
+                         "if (world_scatter) world_scatter->wait_for_jobs();")
         cleanup = body(self.main, "auto finish_world_replacement =")
         guard = "if (gameSession->WorldRevision() != entry_world_revision)"
         self.assertIn(guard, cleanup)

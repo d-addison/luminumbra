@@ -248,11 +248,6 @@
     ],
     [
       "luminumbra_client",
-      "src/luminumbra_client/WorldDressing.cpp",
-      "src/luminumbra_common/systems/PlantGrowthSystem.h"
-    ],
-    [
-      "luminumbra_client",
       "src/luminumbra_client/app/CaveFlourishes.cpp",
       "src/luminumbra_client/app/CaveFlourishes.h"
     ],
