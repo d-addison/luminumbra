@@ -1,5 +1,6 @@
 #include "../performance/shieldrt_gl_harness.h"
 #include "../support/UniqueTempPath.h"
+#include "luminumbra/rendering/StaticScene.h"
 #include "pass_resource_probe.h"
 #include "rendering/Camera.h"
 #include "rendering/Shader.h"

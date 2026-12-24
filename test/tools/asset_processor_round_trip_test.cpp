@@ -373,6 +373,35 @@ TEST(AssetProcessorRoundTrip, AppliesMaterialTextureTransformAndItsUvSetOverride
             }));
 }
 
+TEST(AssetProcessorRoundTrip, CommandReportsMissingInputAndLodWriteFailure) {
+    TempDirectory temp;
+    const auto input = temp.path() / "source.gltf";
+    const auto output = temp.path() / "mesh.lmesh";
+    EXPECT_NE(Import({input.string(), output.string()}), 0);
+    EXPECT_FALSE(std::filesystem::exists(output));
+    WriteTwoPrimitiveGltf(input);
+    std::filesystem::create_directory(temp.path() / "mesh.lod1.lmesh");
+    EXPECT_NE(Import({input.string(), output.string(), "--emit-lods"}), 0);
+    EXPECT_TRUE(std::filesystem::is_regular_file(output));
+}
+
+namespace {
+
+bool ReplaceGltf(const std::filesystem::path& path,
+                 const std::string& from,
+                 const std::string& to) {
+    std::ifstream input(path);
+    std::string json((std::istreambuf_iterator<char>(input)), {});
+    input.close();
+    const auto position = json.find(from);
+    if (position == std::string::npos)
+        return false;
+    json.replace(position, from.size(), to);
+    std::ofstream output(path);
+    output << json;
+    return static_cast<bool>(output);
+}
+
 TEST(AssetProcessorRoundTrip, LeafLightKeepsColorAlphaInTheNormal) {
     TempDirectory temp;
     const auto input = temp.path() / "leaves.gltf";
@@ -408,35 +437,6 @@ TEST(AssetProcessorRoundTrip, LeafLightKeepsColorAlphaInTheNormal) {
     ASSERT_EQ(Import({input.string(), output.string()}), 0);
     for (const auto& vertex : ReadLmesh(output).vertices)
         EXPECT_EQ(vertex.norm[2], 1.0f);
-}
-
-TEST(AssetProcessorRoundTrip, CommandReportsMissingInputAndLodWriteFailure) {
-    TempDirectory temp;
-    const auto input = temp.path() / "source.gltf";
-    const auto output = temp.path() / "mesh.lmesh";
-    EXPECT_NE(Import({input.string(), output.string()}), 0);
-    EXPECT_FALSE(std::filesystem::exists(output));
-    WriteTwoPrimitiveGltf(input);
-    std::filesystem::create_directory(temp.path() / "mesh.lod1.lmesh");
-    EXPECT_NE(Import({input.string(), output.string(), "--emit-lods"}), 0);
-    EXPECT_TRUE(std::filesystem::is_regular_file(output));
-}
-
-namespace {
-
-bool ReplaceGltf(const std::filesystem::path& path,
-                 const std::string& from,
-                 const std::string& to) {
-    std::ifstream input(path);
-    std::string json((std::istreambuf_iterator<char>(input)), {});
-    input.close();
-    const auto position = json.find(from);
-    if (position == std::string::npos)
-        return false;
-    json.replace(position, from.size(), to);
-    std::ofstream output(path);
-    output << json;
-    return static_cast<bool>(output);
 }
 
 std::string FileBytes(const std::filesystem::path& path) {

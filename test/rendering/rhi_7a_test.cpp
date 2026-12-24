@@ -544,7 +544,7 @@ TEST(RhiMigration, StaticWindSwaysLikeCanopiesAndReportsItsMotion) {
         EXPECT_EQ(pass.Render(view, snapshot, target, false, &caller).draws,
                   snapshot->draws.size());
         std::vector<glm::vec2> pixels(64u * 32u);
-        glGetTextureImage(target.motion_vector_texture,
+        glGetTextureImage(RenderProbe::Name(target, target.motion()),
                           0,
                           GL_RG,
                           GL_FLOAT,
