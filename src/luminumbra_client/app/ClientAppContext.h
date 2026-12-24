@@ -186,6 +186,7 @@ struct CaptureModes {
     // Sky showcase: a low camera near the horizon looking toward the setting sun (-x), so the sky
     // fills the upper half of the frame. Render-only; takes precedence over the other framings.
     bool timelapse_vista = false;
+    std::optional<float> timelapse_snow; // settled snow cover pinned by --timelapse-snow
     bool timelapse_moon = false; // clear, full moon at midnight, tracking the disc as time advances
     float timelapse_pan = 0.0f;  // vista only: degrees of yaw added per captured frame (0 = fixed)
     // Frames rendered before frame 0 so terrain, far LOD and foliage stream in.

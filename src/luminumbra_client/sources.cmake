@@ -360,7 +360,11 @@ if(NOT TARGET luminumbra_hybrid_lighting)
     luminumbra_configure_first_party_target(luminumbra_hybrid_lighting)
     luminumbra_pin_fp_determinism(luminumbra_hybrid_lighting)
 endif()
-list(APPEND CLIENT_INTERNAL_SOURCES $<TARGET_OBJECTS:luminumbra_hybrid_lighting>)
+list(APPEND CLIENT_INTERNAL_SOURCES
+    $<TARGET_OBJECTS:luminumbra_hybrid_lighting>
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/LightingSettings.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/LightingReport.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/LightingRuntime.cpp)
 
 # Complete executable source set for legacy consumers that include this file
 # directly.

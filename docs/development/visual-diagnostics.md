@@ -1537,6 +1537,11 @@ direction with the disc centred horizontally one third down the image.
 `--timelapse-tod` and a positive `--timelapse-daystep` can track it across
 midnight. Each tagged frame must show the disc.
 
+Use `--timelapse-snow` to pin settled snow on the ground and props without
+waiting for snowfall. It covers fully by default. `--timelapse-snow-percent 40`
+sets a partial cover. Combine it with `--timelapse-weather clear` for an open sky.
+Only the presentation changes. The live accumulation and simulation are untouched.
+
 `tools/timelapse_critique.py analyze FRAMES_DIR --strict` checks frames tagged
 with `render_settings.timelapse_camera` set to `moon` using the recorded camera
 and sun direction. The frame report includes `moon_disc_pixels`. An absent

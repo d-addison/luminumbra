@@ -249,7 +249,8 @@ void Finish(const Json& value, const Json& material) {
     Require(value.is_object() && value.contains("class") && value.at("class").is_string(),
             "Invalid compiled finish");
     const auto kind = value.at("class").get<std::string>();
-    const bool metal = kind == "polished_metal" || kind == "brushed_metal";
+    const bool metal =
+        kind == "polished_metal" || kind == "brushed_metal" || kind == "iridescent_metal";
     Require(material.at("alpha_mode") != "BLEND" &&
                 (kind == "clearcoat" || material.at("metallic") == (metal ? 1 : 0)),
             "Finish and base material disagree");
@@ -267,7 +268,7 @@ void Finish(const Json& value, const Json& material) {
     if (kind == "clearcoat" || kind == "eye") {
         Number(field("clearcoatFactor"), kind == "eye" ? .7 : .1, 1);
         Number(field("clearcoatRoughnessFactor"), .05, kind == "eye" ? .18 : .45);
-    } else if (kind == "pearlescent") {
+    } else if (kind == "pearlescent" || kind == "iridescent_metal") {
         Number(field("iridescenceFactor"), .1, 1);
         Number(field("iridescenceIor"), 1.2, 1.8);
         Number(field("iridescenceThicknessMinimum"), 0, 800);

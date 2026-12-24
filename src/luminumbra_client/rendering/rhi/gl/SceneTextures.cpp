@@ -11,6 +11,8 @@
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
 #include <algorithm>
+#include <bit>
+#include <cmath>
 #include <glad/glad.h>
 #include <istream>
 #include <string>
@@ -41,6 +43,27 @@ std::vector<unsigned char> make_terrain_fallback_texture(int width, int height, 
 
 using Texel = std::array<unsigned char, 4>;
 constexpr Texel kFlatNormal{128, 128, 255, 255};
+
+// Linear mean colour per layer of the bound sRGB array, from its 1x1 level.
+std::vector<glm::vec4> bound_array_means(int level, int layers) {
+    GLint side = 0, depth = 0;
+    glGetTexLevelParameteriv(GL_TEXTURE_2D_ARRAY, level, GL_TEXTURE_WIDTH, &side);
+    glGetTexLevelParameteriv(GL_TEXTURE_2D_ARRAY, level, GL_TEXTURE_DEPTH, &depth);
+    if (side != 1 || layers <= 0 || depth != layers)
+        return {};
+    std::vector<unsigned char> bytes(static_cast<std::size_t>(layers) * 4);
+    glGetTexImage(GL_TEXTURE_2D_ARRAY, level, GL_RGBA, GL_UNSIGNED_BYTE, bytes.data());
+    // The read returns stored sRGB values, while shaders see them decoded.
+    const auto linear = [](unsigned char byte) {
+        const float value = static_cast<float>(byte) / 255.0f;
+        return value <= 0.04045f ? value / 12.92f : std::pow((value + 0.055f) / 1.055f, 2.4f);
+    };
+    std::vector<glm::vec4> means;
+    means.reserve(static_cast<std::size_t>(layers));
+    for (std::size_t at = 0; at < bytes.size(); at += 4)
+        means.emplace_back(linear(bytes[at]), linear(bytes[at + 1]), linear(bytes[at + 2]), 1.0f);
+    return means;
+}
 
 void upload_layer(int layer, int mip, int side, const void* data) {
     glTexSubImage3D(
@@ -137,6 +160,8 @@ void SceneTextures::init_terrain_textures(const std::filesystem::path& root, uns
         glTexParameterf(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_ANISOTROPY, terrain_anisotropy);
     }
     glGenerateMipmap(GL_TEXTURE_2D_ARRAY); // build full mip chain from level 0
+    m_terrain_layer_means =
+        bound_array_means(std::countr_zero(static_cast<unsigned>(res)), layer_count);
 
     // --- Normal-map array (linear RGBA8, tangent space) ---
     if (!m_terrainNormalArray)
@@ -605,6 +630,7 @@ std::size_t SceneTextures::texture_count() const {
                                        m_terrainNormalArray,
                                        m_terrainRoughnessArray,
                                        m_materialLUT,
+                                       m_groundPatch,
                                        m_skinnedTextureArray,
                                        m_staticModelTextureArray,
                                        m_staticModelNormalArray,
@@ -733,7 +759,34 @@ void Gl::Resources::destroy_tracked_texture(RenderResourceRegistry& registry, u3
     }
 }
 
+bool SceneTextures::upload_ground_patch(std::span<const glm::vec4> texels, int side) {
+    if (side <= 0 || texels.size() != static_cast<std::size_t>(side) * side)
+        return false;
+    if (m_groundPatch == 0) {
+        glCreateTextures(GL_TEXTURE_2D, 1, &m_groundPatch);
+        if (m_groundPatch == 0)
+            return false;
+        Gl::label_gl_object(GL_TEXTURE, m_groundPatch, "props.ground_patch");
+        glTextureStorage2D(m_groundPatch, 1, GL_RGBA32F, side, side);
+        glTextureParameteri(m_groundPatch, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTextureParameteri(m_groundPatch, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTextureParameteri(m_groundPatch, GL_TEXTURE_WRAP_S, GL_REPEAT);
+        glTextureParameteri(m_groundPatch, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    }
+    glTextureSubImage2D(m_groundPatch, 0, 0, 0, side, side, GL_RGBA, GL_FLOAT, texels.data());
+    return true;
+}
+
+void SceneTextures::bind_ground_patch() const {
+    glBindTextureUnit(kGroundPatchUnit, m_groundPatch);
+    glBindSampler(kGroundPatchUnit, 0);
+}
+
 void SceneTextures::destroy() {
+    if (m_groundPatch != 0)
+        glDeleteTextures(1, &m_groundPatch);
+    m_groundPatch = 0;
+    m_terrain_layer_means.clear();
     for (auto* texture : {&m_terrainTextureArray,
                           &m_terrainNormalArray,
                           &m_terrainRoughnessArray,

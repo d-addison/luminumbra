@@ -924,6 +924,10 @@ Shadow cascades retain conventional orthographic depth, clear to 1, and use
 `GL_LESS`; ShadowPass temporarily selects `GL_NEGATIVE_ONE_TO_ONE` and restores
 the scene convention afterward. Shadow-coordinate sampling remains unchanged.
 
+See [lighting settings and mod submissions](@ref lighting-settings) for the
+Low, High and Ultra-RT presets, scene overrides, capability refusals and
+the bounded SDK queue for dynamic lights and effects.
+
 Directional-light inputs describe ray travel; surface lighting uses their
 opposite. Each shadow cascade clears its own depth layer every frame. Aether
 enhances authored emissive materials without making ordinary ground emit light.

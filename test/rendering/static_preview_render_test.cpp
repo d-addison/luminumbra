@@ -449,6 +449,17 @@ TEST_F(StaticPreviewRender, PearlFilmChangesHighlightHue) {
     EXPECT_GT(std::abs((first[0] - first[2]) - (second[0] - second[2])), 12);
 }
 
+TEST_F(StaticPreviewRender, MetalFilmTintsWithoutAddingLight) {
+    const auto bare = Tile(*renderer, {.kind = StaticFinishKind::Polished}, Halfway, .45, .6, 1);
+    StaticFinish film{.kind = StaticFinishKind::Pearl, .iridescence = 1, .film_ior = 1.4};
+    film.thickness_nm = 420;
+    const auto tinted = Tile(*renderer, film, Halfway, .45, .6, 1);
+    for (std::size_t channel = 0; channel < 3; ++channel)
+        EXPECT_LE(tinted[channel], bare[channel] + 2);
+    const auto [low, high] = std::minmax({tinted[0], tinted[1], tinted[2]});
+    EXPECT_GT(high - low, 12);
+}
+
 TEST_F(StaticPreviewRender, SheenTintsTheGrazingFibreLobe) {
     StaticFinish velvet{.kind = StaticFinishKind::Sheen, .sheen = {.9, .04, .04}};
     const auto grazing = Tile(*renderer, velvet, {-.98f, 0, .2f}, .8);

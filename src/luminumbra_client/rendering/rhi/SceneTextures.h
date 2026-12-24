@@ -90,6 +90,18 @@ public:
                                   int extent,
                                   float cell_size);
 
+    // Linear mean colour of each terrain albedo layer, from its smallest mip.
+    const std::vector<glm::vec4>& terrain_layer_means() const {
+        return m_terrain_layer_means;
+    }
+    // Ground colour and height read by prop contact shading.
+    static constexpr u32 kGroundPatchUnit = 14;
+    bool upload_ground_patch(std::span<const glm::vec4> texels, int side);
+    void bind_ground_patch() const;
+    bool has_ground_patch() const {
+        return m_groundPatch != 0;
+    }
+
     void populate_lighting(RenderContext& ctx) const;
     void populate_gbuffer(RenderContext& ctx) const;
     TextureHandle model_albedo() const;
@@ -157,6 +169,8 @@ private:
     u32 m_terrainRoughnessArray = 0;
     int m_terrainRoughnessValid = 0;
     std::size_t m_terrain_texture_fallback_layers = 0;
+    std::vector<glm::vec4> m_terrain_layer_means;
+    u32 m_groundPatch = 0;
     u32 m_materialLUT = 0;
     u32 m_skinnedTextureArray = 0;
     u32 m_staticModelTextureArray = 0;

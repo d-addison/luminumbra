@@ -269,6 +269,7 @@ public:
     // Returns the number of instances rebuilt (zero for an unchanged registry). Only
     // changed entities are rebuilt, except on the first call and after a large change.
     std::size_t prepare_static_props(entt::registry& registry, bool frozen = false);
+    void refresh_prop_fire(const entt::registry& registry);
     // Read-only diagnostic; the pointer remains valid until the next cache rebuild.
     const glm::mat4* cached_static_prop_model(entt::entity entity) const;
 
@@ -405,9 +406,11 @@ private:
         glm::vec3 position; // transform.position (distance + sphere center)
         StaticInstanceSurface surface;
         std::uint64_t placement_tick = 0;
-        float maxScale = 1.0f;          // largest model basis length for the cull radius
-        std::uint64_t baseMeshHash = 0; // fnv64(meshPath) — resolve memo / group key seed
-        std::uint32_t pathIndex = 0;    // index into m_propMeshPaths (stable storage)
+        PropSurfaceState authored_state; // floor under the live fire below
+        bool live_fire = false;          // read the fire simulation every frame
+        float maxScale = 1.0f;           // largest model basis length for the cull radius
+        std::uint64_t baseMeshHash = 0;  // fnv64(meshPath) — resolve memo / group key seed
+        std::uint32_t pathIndex = 0;     // index into m_propMeshPaths (stable storage)
         std::uint32_t materialId = 0;
         //  impostors: classified ONCE at cache build (not per-frame string search). 1 = this prop
         // is a tree part replaced by the LOD3 impostor; impostorLeaf = the per-tree representative.
@@ -495,6 +498,7 @@ private:
     void clear_static_prop_cache();
     void remove_static_prop(std::size_t slot);
     void index_tree_region(StaticPropRegionKey key);
+    std::vector<std::size_t> m_fireProps; // cache slots with live fire
 
     // Reused across frames (avoid per-frame unordered_map / vector reallocation).
     // A group's mesh / drawPath / basePath / material are fixed by its key, so we

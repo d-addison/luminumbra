@@ -1,5 +1,6 @@
 #include "CaptureManifestLive.h"
 
+#include "LightingReport.h"
 #include "RenderPipeline.h"
 #include "WeatherOverlayModel.h"
 #include "core/EngineVersion.h"
@@ -112,6 +113,10 @@ CaptureManifestInput ObserveCaptureManifest(const world::GameSession& session,
     input.render_settings.emplace("aerial_max_distance", double(atmosphere.aerial_max_distance));
     input.render_settings.emplace("inscatter_strength", double(atmosphere.inscatter_strength));
     input.render_settings.emplace("atmosphere_warmth", double(atmosphere.warmth));
+    const auto lighting = pipeline.resolve_lighting();
+    input.render_settings.emplace("lighting_values", DescribeSceneValues(lighting.values));
+    input.render_settings.emplace("look_values", DescribeLookValues(lighting.values));
+    input.render_settings.emplace("lighting_refused", RefusedLightingNames(lighting.report));
     // A direct scene pin leaves the previous simulation payload available for
     // restoration. Record the weather seen by the overlay and capture verdict.
     const auto weather = ResolveWeatherOverlayState(pipeline.get_weather_state(),

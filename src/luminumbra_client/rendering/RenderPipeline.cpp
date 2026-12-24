@@ -23,6 +23,7 @@
 #include "RenderingDefaults.h"
 #include "SceneRenderScale.h"
 #include "ShadowCascadeSchedule.h"
+#include "SubmittedLights.h"
 #include "SunLightModel.h"  //  rendering: SunIrradiance (transmittance-coupled sun magnitude)
 #include "TimeOfDayModel.h" // Pure time-of-day policy helpers.
 #include "TreeAtlasBake.h"
@@ -45,6 +46,7 @@
 #include "luminumbra_common/persistence/CreatedWorldArtifacts.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/Chunk.h"
+#include "luminumbra_common/world/MarchingCubes.h"
 #include "luminumbra_common/world/NearTerrainMeshSnapshot.h"
 #include "passes/AerialPass.h"
 #include "passes/DebugViewPass.h" // render-only G-buffer debug visualizer (default-OFF)
@@ -524,6 +526,7 @@ bool RenderPipeline::startup(u32 screen_width,
         load_material_texture_lut();
         load_surface_profiles();
         m_scene_textures.init_terrain_textures(m_root_path, m_terrain_first_mip);
+        m_ground_patch.Invalidate();
         m_scene_textures.init_skinned_texture_array();
         if (m_staticModelContentEnabled)
             register_static_model_textures(); // Tree-part bark and leaf textures.
@@ -1342,6 +1345,7 @@ RenderContext RenderPipeline::make_lighting_context(const Camera& camera) {
         m_exposureOverride,
         MoonScaledAutoExposure(
             auto_exposure, -m_sun.direction.y, m_moonIllumination, m_moonUpFactor));
+    ctx.lighting = m_runtime_lighting;
     ctx.point_lights = &m_point_lights_this_frame;
     ctx.strike_light_count = m_last_render_pass_stats.strike_lights;
     ctx.cloud_state = m_cloud_state;
@@ -1480,7 +1484,7 @@ RenderContext RenderPipeline::make_froxel_context(const Camera& camera) {
     ctx.screen_width = m_screen_width;
     ctx.screen_height = m_screen_height;
     ctx.registry = &m_render_registry;
-    ctx.volumetric_quality = m_volumetric_quality;
+    ctx.volumetric_quality = drawn_volumetric_quality();
     ctx.sun = m_sun;
     ctx.sky_ambient_color = m_skyAmbientColor;
     const ShadowMap& shadow_map = m_shadow_pass->shadow_map();
@@ -2882,6 +2886,29 @@ void RenderPipeline::finish_gpu_pass_timer_frame() {
     }
 }
 
+RendererLightingState RenderPipeline::lighting_state() const {
+    return {.bloom = m_bloom_quality > 0,
+            .volumetric_lighting = m_volumetric_quality > 0,
+            .bloom_intensity = PostPass::kBloomGain};
+}
+
+ResolvedRuntimeLighting RenderPipeline::resolve_lighting() const {
+    return ResolveRuntimeLighting(m_lighting_request.caps,
+                                  m_lighting_request.settings,
+                                  m_lighting_request.scene,
+                                  m_lighting_request.look,
+                                  lighting_state());
+}
+
+// Resolving builds refusal text, so do it only when an input changed.
+void RenderPipeline::refresh_runtime_lighting() {
+    const auto state = lighting_state();
+    if (m_resolved_lighting_state == state)
+        return;
+    m_runtime_lighting = resolve_lighting().values;
+    m_resolved_lighting_state = state;
+}
+
 std::size_t RenderPipeline::gather_lights(entt::registry& registry, const glm::vec3& camera_pos) {
     m_landmarks.clear();
     if (m_authored_draws)
@@ -2912,6 +2939,8 @@ std::size_t RenderPipeline::gather_lights(entt::registry& registry, const glm::v
         const auto delta = landmark.light.position - camera_pos;
         cands.push_back({landmark.light, glm::dot(delta, delta)});
     }
+    AppendSubmittedLights(m_light_submissions->accepted(), camera_pos, cands);
+    m_light_submissions->reset_frame();
     if (m_point_lights_this_frame.capacity() < kLegacyUniformLightLimit) {
         m_point_lights_this_frame.reserve(kLegacyUniformLightLimit);
         ++m_preparation_scratch_allocations;
@@ -3325,6 +3354,7 @@ void RenderPipeline::prepare_frame(entt::registry& registry,
                                    UploadPresentation presentation,
                                    SkyAtmosphereLut::Publication sky_publication) {
     m_frame_prepared.valid = false;
+    refresh_runtime_lighting();
     m_mdi_stream.begin_frame();
     m_frame_stage_trace.clear();
     m_cpu_frame_t0 = std::chrono::steady_clock::now(); // CPU per-phase submit cost
@@ -3783,11 +3813,44 @@ void RenderPipeline::load_surface_profiles() {
                              frame.Profile("soil"));
 }
 
+void RenderPipeline::prepare_ground_contact(const Camera& camera) {
+    auto& contact = m_surfaceWeather.contact;
+    contact = glm::vec4(0);
+    const auto* world = m_frame_prepared.world_system;
+    const auto& layer_means = m_scene_textures.terrain_layer_means();
+    if (layer_means.empty() || !world)
+        return;
+    if (m_ground_patch_world != world) {
+        m_ground_patch.Invalidate();
+        m_ground_patch_world = world;
+    }
+    // A paired replay must see exactly the ground of the frame it repeats.
+    const bool changed =
+        !m_far_world_paired &&
+        m_ground_patch.Follow({camera.Position.x, camera.Position.z}, [&](float x, float z) {
+            const float height = world->GetTerrainHeightAt(x, z);
+            const auto id = static_cast<std::size_t>(
+                World::MarchingCubes::TerrainSurfaceMaterialAt(*world, x, z, height));
+            const auto& lut = m_material_texture_lut;
+            const int layer = id < lut.texture_layer.size() ? lut.texture_layer[id] : -1;
+            if (layer < 0 || static_cast<std::size_t>(layer) >= layer_means.size())
+                return glm::vec4(0, 0, 0, GroundPatch::unknown);
+            const glm::vec3 mean(layer_means[static_cast<std::size_t>(layer)]);
+            return glm::vec4(mean * lut.albedo_scale[id] * lut.albedo_tint[id], height);
+        });
+    if ((changed || !m_scene_textures.has_ground_patch()) &&
+        !m_scene_textures.upload_ground_patch(m_ground_patch.Texels(), GroundPatch::side))
+        return;
+    m_scene_textures.bind_ground_patch();
+    contact = {camera.Position.x, camera.Position.z, GroundPatch::reach, 1.0f};
+}
+
 void RenderPipeline::prepare_surface_weather(const Camera& camera) {
     const auto weather =
         ResolveWeatherOverlayState(m_weather_state, m_weather_type, m_weather_intensity);
     auto& frame = m_surfaceWeather;
     frame.Prepare(weather.surface, weather.wetness);
+    frame.snow_cover = m_snowCover;
     auto& local = frame.local;
     local.roof = glm::vec4(0);
     if (!weather.surface.tick && weather.wetness <= 0.0f && m_snowCover <= .001f)
@@ -3824,6 +3887,7 @@ void RenderPipeline::prepare_surface_weather(const Camera& camera) {
 
 void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
     prepare_surface_weather(camera);
+    prepare_ground_contact(camera);
     entt::registry& registry = *m_frame_prepared.registry;
     glm::vec4 frustum_planes[6];
     std::memcpy(frustum_planes, m_frame_prepared.frustum_planes, sizeof(frustum_planes));
@@ -4206,7 +4270,7 @@ Rendering::RenderGraphPlan RenderPipeline::plan_frame_passes() const {
     facts.weather_overlay_runs = weather_overlay_will_run();
     facts.god_rays_run = m_god_rays_pass->can_execute(m_frame_god_rays_ctx);
     facts.aerial_runs = m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Aerial);
-    facts.froxels_enabled = m_volumetric_quality > 0;
+    facts.froxels_enabled = drawn_volumetric_quality() > 0;
     facts.lighting_readback = m_terrain_coverage_enabled;
     facts.force_snapshot = !PerformanceLevers().Enabled(PerfLever::OpaqueCopyPrune);
     facts.deferred_only = m_frame_deferred_only;
@@ -4549,7 +4613,8 @@ void RenderPipeline::execute_stage_aerial(const Camera& camera) {
     RenderContext aerial_ctx = make_aerial_context(camera);
     aerial_ctx.transparency = m_transparency;
     if (!m_far_world_paired)
-        m_aerial_pass->set_froxel_input(m_volumetric_quality, m_froxel_pass->integrated_texture());
+        m_aerial_pass->set_froxel_input(drawn_volumetric_quality(),
+                                        m_froxel_pass->integrated_texture());
     begin_gpu_pass_timer(GpuTimerPass::Aerial);
     m_aerial_pass->execute(aerial_ctx);
     end_gpu_pass_timer(GpuTimerPass::Aerial);
@@ -4689,6 +4754,7 @@ void RenderPipeline::execute_stage_final_blit(const Camera& camera) {
         ctx.internal_height = m_internal_height;
         m_scene.populate_fullscreen(ctx);
         ctx.exposure = m_frame_lighting_ctx.exposure;
+        ctx.lighting = m_frame_lighting_ctx.lighting;
         if (Rhi::FrameStages::prepare_output(
                 ctx, m_offscreen_target_active ? &m_offscreen_target : nullptr) &&
             m_post_pass->execute(ctx, ctx.presentation, m_post_lut_enabled, m_bloom_quality))
@@ -4988,6 +5054,7 @@ bool RenderPipeline::apply_graphics(const luminumbra::core::ResolvedGraphics& re
         m_terrain_first_mip = first;
         if (m_started)
             m_scene_textures.init_terrain_textures(m_root_path, m_terrain_first_mip);
+        m_ground_patch.Invalidate();
     }
     if (m_near_terrain_refinement.set_enabled(resolved.values.terrain_near_refinement)) {
         m_taau_pass->invalidate_history();
@@ -5160,7 +5227,7 @@ RenderContext RenderPipeline::make_aerial_context(const Camera& camera) {
     ctx.aerial_max_distance = ctx.far_world_ladder
                                   ? static_cast<float>(World::kFarOuterRadiusMeters)
                                   : atmo.aerial_max_distance;
-    ctx.inscatter_strength = atmo.inscatter_strength;
+    ctx.inscatter_strength = atmo.inscatter_strength * m_runtime_lighting.scatter_scale;
     ctx.atmosphere_warmth = atmo.warmth;
     return ctx;
 }
@@ -5955,6 +6022,7 @@ void RenderPipeline::load_material_texture_lut() {
     // (documented design). Defaults (untextured/flat, tiling 4) are kept for any
     // material that omits the columns or for a missing file.
     m_material_texture_lut = MaterialTextureLut{};
+    m_ground_patch.Invalidate();
     const std::filesystem::path path = m_root_path / "data/common/materials.json";
     Filesystem::ContentInput in(path);
     if (!in) {

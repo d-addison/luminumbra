@@ -153,6 +153,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "rendering/GeneratedTrees.h"
 #include "rendering/ImpostorBake.h" // far-field tree impostor atlas bake (render-only)
 #include "rendering/ImpostorCoverage.h"
+#include "rendering/LightingReport.h"
 #include "rendering/LightningBolt.h" // Deterministic bolt geometry.
 #include "rendering/LiveStrikeComposer.h"
 #include "rendering/LiveStrikeVisibility.h"
@@ -169,6 +170,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "rendering/UploadBudget.h"
 #include "rendering/WeatherRenderBridge.h" // Live weather bridge.
 #include "rendering/WorldLoadingVisualizer.h"
+#include "rendering/kit/CreatureCoat.h"
 #include "rendering/passes/DebugViewPass.h"
 #include "rendering/passes/ParticlePass.h" //  EmitterDescriptor + accessor type
 #include "rendering/passes/PassGlHelpers.h"
@@ -2265,6 +2267,9 @@ int main(int argc, char* argv[]) {
     g_app.capture.timelapse_rain = HasCommandLineFlag(argc, argv, "--timelapse-rain");
     g_app.capture.timelapse_rain_mm =
         GetCommandLineIntOption(argc, argv, "--timelapse-rain-mm", 18);
+    g_app.capture.timelapse_snow = Luminumbra::TimelapseVista::SettledSnow(
+        HasCommandLineFlag(argc, argv, "--timelapse-snow"),
+        GetCommandLineIntOption(argc, argv, "--timelapse-snow-percent", 100));
     const std::string timelapse_weather = GetCommandLineOption(
         argc, argv, "--timelapse-weather", g_app.capture.timelapse_moon ? "clear" : "");
     const bool pin_clear_weather = timelapse_weather == "clear";
@@ -2338,6 +2343,27 @@ int main(int argc, char* argv[]) {
     if (HasCommandLineOption(argc, argv, "--timelapse-weather") &&
         (!pin_clear_weather || g_app.capture.timelapse_frames <= 0)) {
         return refuse_verdict_run("--timelapse-weather accepts only clear in a timelapse run");
+    }
+    // An authored look and a lighting preset, for captures and look development.
+    Luminumbra::Rendering::LightingSettings lighting_settings;
+    if (HasCommandLineOption(argc, argv, "--lighting-preset")) {
+        const auto preset = Luminumbra::Rendering::ParseLightingPreset(
+            GetCommandLineOption(argc, argv, "--lighting-preset", ""));
+        if (!preset)
+            return refuse_verdict_run("--lighting-preset accepts low, high or ultra-rt");
+        lighting_settings.preset = *preset;
+    }
+    Luminumbra::Rendering::LookParameters look_parameters;
+    if (HasCommandLineOption(argc, argv, "--look-model")) {
+        std::ifstream look_file(GetCommandLineOption(argc, argv, "--look-model", ""),
+                                std::ios::binary);
+        const std::string look_bytes{std::istreambuf_iterator<char>(look_file), {}};
+        std::string look_error;
+        const auto look = Luminumbra::Rendering::LookModel::Parse(look_bytes, look_error);
+        if (!look)
+            return refuse_verdict_run("--look-model: " + look_error);
+        look_parameters = look->Resolve(GetCommandLineOption(argc, argv, "--look-biome", ""),
+                                        GetCommandLineOption(argc, argv, "--look-scene", ""));
     }
     // The verdict records at most kMaxFrames; plain time-lapses keep their old limit.
     if (capture_verdict &&
@@ -2966,6 +2992,23 @@ int main(int argc, char* argv[]) {
         // scale before any capture frame renders.
         if (pin_native_render_scale && renderPipeline.render_scale() != 1.0f) {
             renderPipeline.set_render_scale(1.0f);
+        }
+        renderPipeline.set_lighting_capabilities(
+            {.hardware = Luminumbra::Rendering::GlLightingHardware(
+                 inputs.vendor,
+                 luminumbra::core::IsSoftwareGlRenderer(inputs.vendor, inputs.renderer),
+                 inputs.dedicatedVideoMemoryBytes)});
+        renderPipeline.set_lighting_settings(lighting_settings);
+        renderPipeline.set_look(look_parameters);
+        for (const auto& entry :
+             Luminumbra::Rendering::DescribeLighting(renderPipeline.resolve_lighting().report)) {
+            if (!entry.applied)
+                LUMINUMBRA_CORE_INFO("Lighting {}: requested {}, using {} ({}: {})",
+                                     entry.name,
+                                     entry.requested,
+                                     entry.effective,
+                                     entry.refusal,
+                                     entry.reason);
         }
         // Render-optimization (cloud-raymarch-optimization): apply the reduced-res
         // sky-dome quality once the GL targets exist. No-op at 0 (full).
@@ -7475,6 +7518,9 @@ int main(int argc, char* argv[]) {
                             particles->set_wind(glm::vec3(0.0f));
                         }
                     }
+                    // After the clear-weather pin, so snow can be seen under an open sky.
+                    if (g_app.capture.timelapse_frames > 0 && g_app.capture.timelapse_snow)
+                        renderPipeline.set_snow_cover(*g_app.capture.timelapse_snow);
                     // Snapshot completed simulation events once, before scatter and decals.
                     if (traces_enabled) {
                         const auto tick = gameSession->GetSimulationTickCount();

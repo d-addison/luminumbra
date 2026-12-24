@@ -1222,9 +1222,31 @@ target_link_libraries(sky_deck_metrics_test PRIVATE gtest_main)
 luminumbra_configure_first_party_target(sky_deck_metrics_test)
 
 # GL-free lighting and reference ray contracts.
+add_library(lighting_settings_test_support STATIC
+    ../src/luminumbra_client/rendering/LightingSettings.cpp)
+target_include_directories(lighting_settings_test_support PUBLIC ../src ../src/luminumbra_client)
+target_link_libraries(lighting_settings_test_support PUBLIC Luminumbra::ModuleContracts)
+luminumbra_configure_first_party_target(lighting_settings_test_support)
+
 add_executable(lighting_capabilities_test rendering/lighting_capabilities_test.cpp)
 target_link_libraries(lighting_capabilities_test PRIVATE gtest_main luminumbra_hybrid_lighting)
 luminumbra_configure_first_party_target(lighting_capabilities_test)
+
+add_executable(lighting_settings_test rendering/lighting_settings_test.cpp)
+target_link_libraries(lighting_settings_test PRIVATE gtest_main lighting_settings_test_support luminumbra_hybrid_lighting)
+luminumbra_configure_first_party_target(lighting_settings_test)
+
+add_executable(lighting_runtime_test
+    rendering/lighting_runtime_test.cpp
+    ../src/luminumbra_client/rendering/LightingReport.cpp
+    ../src/luminumbra_client/rendering/LightingRuntime.cpp)
+target_link_libraries(lighting_runtime_test PRIVATE
+    gtest_main lighting_settings_test_support luminumbra_hybrid_lighting luminumbra_look_model glm::glm)
+luminumbra_configure_first_party_target(lighting_runtime_test)
+
+add_executable(light_and_effect_submission_test rendering/light_and_effect_submission_test.cpp)
+target_link_libraries(light_and_effect_submission_test PRIVATE gtest_main Luminumbra::ModuleContracts)
+luminumbra_configure_first_party_target(light_and_effect_submission_test)
 
 add_executable(dlss_ray_reconstruction_test rendering/dlss_ray_reconstruction_test.cpp)
 target_compile_definitions(dlss_ray_reconstruction_test PRIVATE
@@ -1438,6 +1460,10 @@ add_executable(prop_feedback_test
     audio/prop_audio_test.cpp
     audio/prop_fire_feedback_test.cpp
     rendering/prop_surface_test.cpp
+    rendering/surface_state_model_test.cpp
+    rendering/ground_patch_test.cpp
+    rendering/grain_tiles_test.cpp
+    rendering/creature_coat_test.cpp
     ../src/luminumbra_client/audio/PropAudioDrive.cpp
     ../src/luminumbra_common/world/WorldClock.cpp
     ../src/luminumbra_common/world/ActiveRegionLedger.cpp)
@@ -4113,6 +4139,9 @@ set(LUMINUMBRA_GTEST_TARGETS
     rendering_defaults_test
     look_model_test
     lighting_capabilities_test
+    lighting_settings_test
+    lighting_runtime_test
+    light_and_effect_submission_test
     dlss_ray_reconstruction_test
     rhi_acceleration_structure_test
     hybrid_rt_shadows_test
