@@ -1897,7 +1897,8 @@ FoliagePass::execute(const RenderContext& ctx, const Camera& camera, const Calle
                           .prev_view_proj = ctx.prev_view_proj,
                           .jitter_ndc = ctx.taau_jitter_ndc,
                           .prev_time = prev_time,
-                          .sway_motion_enabled = m_sway_motion_enabled};
+                          .sway_motion_enabled = m_sway_motion_enabled,
+                          .cover = {m_cover_maps, m_cover_pages}};
     if (m_gpu_active) {
         draw.indirect = Rhi::FoliageIndirect{
             m_blade_ssbo.handle(), m_count_ssbo.handle(), kGrassDrawCommandOffsetBytes};

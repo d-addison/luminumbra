@@ -22,6 +22,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include <glm/glm.hpp>
@@ -287,6 +288,13 @@ public:
                           const std::filesystem::path& bindings_path = {});
     const GroundCover* cover() const {
         return m_cover.get();
+    }
+    // The kit's cover surface: three layered images and the page vectors of u_coverPage. Left
+    // empty, every cover card is drawn as the plain blade.
+    void set_cover_surface(const std::array<Rhi::TextureHandle, 3>& maps,
+                           std::vector<Vec4> pages) {
+        m_cover_maps = maps;
+        m_cover_pages = std::move(pages);
     }
     // Every candidate of a column on the rendered ground, with its version, once the
     // column's build finished. Null before that and on the CPU fallback.
@@ -666,6 +674,8 @@ private:
     bool m_instances_from_gpu_readback = false;
 
     std::shared_ptr<const GroundCover> m_cover;
+    std::array<Rhi::TextureHandle, 3> m_cover_maps{};
+    std::vector<Vec4> m_cover_pages;
     std::shared_ptr<const LandmarkVolumes> m_landmarks;
     RustleSource m_rustle;
     std::uint64_t m_rustle_column = 0;
