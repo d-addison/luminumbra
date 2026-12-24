@@ -138,7 +138,7 @@ versions). For each record adapter,
 driver, feature bits, memory budget/peak, resolution, quality, frame and present
 mode, scene/seed, UI, resize and recovery results, capture IDs, CPU/GPU p50 and
 p99, drops and VRAM pressure. Include integrated as well as discrete adapters.
-Currently these hardware rows are **unqualified**. Set tiers only after measuring
+Currently these hardware rows are **untested**. Set tiers only after measuring
 native, uninjected runs. Software raster, translated and tool-injected results have
 separate labels. A vendor name never enables an optional feature.
 
@@ -615,26 +615,31 @@ Each row below includes the preceding GL checks while GL is changing. Rows with
 multiple passes or subsystems are repeated **once per named pass or subsystem**,
 each with a separate diff and active fixture. Paths are relative to client
 rendering unless qualified. Dependencies denote prerequisites, independent
-repetitions can land separately. Rows 1–9 are implemented. Row 10 has raw calls left
-in the files that `tools/ci/raw_gl_baseline.txt` lists. Row 11 has its tooling but no
-migrated shader family.
+repetitions can land separately. Rows 1–10 are implemented: no raw GL call is left
+outside `rhi/gl/`. Row 11 has its tooling but no migrated shader family.
 
-Parts of rows 12–14 exist behind `LUMINUMBRA_ENABLE_DILIGENT`, in
+Rows 12–14 exist behind `LUMINUMBRA_ENABLE_DILIGENT`, in
 `src/luminumbra_client/rendering/rhi/diligent/`. Only tests use them, and OpenGL stays
 the only backend the client can run:
 
-- Row 12: `DeviceProbe` judges adapters and `DeviceVk` creates one headless device with
-  one graphics queue. Both report what is live, and why anything was refused. A clean
-  run with the Khronos validation layer is still needed.
-- Row 13: `GpuTimestamps` and `DebugScope` provide queries and markers. `FullscreenDevice`
-  runs the additive, alpha and cleared fullscreen draws of the unchanged passes.
-  `CaptureHooks` and the capture recipe are not connected.
-- Row 14: only what those fullscreen draws need, and the pilot's `InstanceDraw`.
+- Row 12 is implemented. `DeviceProbe` judges adapters and `DeviceVk` creates one
+  headless device with one graphics queue. The tests fail on any message from the
+  Khronos validation layer.
+- Row 13 is implemented. `FrameProfiler` feeds `GpuTimestamps` to the shared profiling
+  session, and `CaptureHooks` marks the frames that `docs/gpu-capture-recipe.md` captures.
+- Row 14 is partial. Compute, occlusion, lighting, sky, temporal, G-buffer, terrain,
+  shadow, foliage, far world, static, water, particle, glass, decal, atlas, post and UI
+  commands run on Vulkan. Each family has a test against OpenGL. Still refused: GPU
+  occlusion culling of terrain, foliage feedback, point geometry, scene draws and
+  waterfalls straight into the window, and diagnostic captures.
+- Rows 15 and 16 are not started. A Vulkan client needs its own path for the storage
+  that passes still allocate through OpenGL, such as the terrain pool.
 - `VulkanGlsl` rewrites the OpenGL sources in memory, so parity can be proven before
   row 11. Row 11's compiled families replace it.
 
-`rhi_vulkan_pass_test` compares god rays, aerial haze and the occlusion blur between both
-backends. Its result on a software driver does not stand in for a hardware run.
+A result on a software driver does not stand in for a hardware run.
+`docs/gpu-hardware-run.md` describes that run. A vendor without a recorded run is
+**untested**.
 
 | Step | Needs | Owner backend choice first | Files and work | Additional detector and acceptance |
 |---|---|---|---|---|
