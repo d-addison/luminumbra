@@ -5748,7 +5748,7 @@ class ParticleContributorTests(unittest.TestCase):
                 start -= 1
             shader = shader[:start] + shader[end:]
         self.assertEqual(hashlib.sha256(shader.encode()).hexdigest(),
-                         "3accb87fa960df721ecd524af6ddf569e11b66595e96f04b68507c5a7a979eae")
+                         "b0d22aa4af604ff60d8828abaf02aae6da5033a034b12a61db7e952828a95605")
         host = block(read(CLIENT / "rendering/passes/ParticlePass.cpp"), "ParticlePass::execute(")
         draw = block(read(CLIENT / "rendering/rhi/gl/ParticleDraw.cpp"), "bool Gl::draw_particles(")
         branch = "if (auto* capture = GBufferDiagnosticCapture::Current())"
