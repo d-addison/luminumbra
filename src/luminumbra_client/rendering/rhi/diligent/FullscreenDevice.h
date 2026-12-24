@@ -20,7 +20,10 @@
 #include <vector>
 
 namespace Luminumbra::Rendering::Rhi {
+struct ArrayRange;
 struct CausticsDraw;
+struct IndexedRange;
+struct IndirectRange;
 struct ParticleInstance;
 struct ParticleMotionHistory;
 } // namespace Luminumbra::Rendering::Rhi
@@ -53,8 +56,9 @@ struct VertexLayout {
 // one generation, so a reloaded program or recreated image must be tied again.
 //
 // Every fullscreen state is implemented except those that need a window. So are
-// compute, water, waterfalls, particles, glass, except glass from a static scene, and
-// the props, animated bodies and distant trees of the scene.
+// compute, water, waterfalls, particles, glass, except glass from a static scene,
+// the props, animated bodies and distant trees of the scene, and
+// draws that a pass describes in full, such as plants and ground decals.
 // Anything else is refused before a command is recorded, and last_refusal() says why.
 class FullscreenDevice final : public Device, private CommandEncoder, private UniformReceiver {
 public:
@@ -76,6 +80,10 @@ public:
     void bind_target(TargetHandle handle, Diligent::ITexture& texture);
     // Images known by handle. An empty depth handle leaves the target without depth.
     bool bind_target(TargetHandle handle, TextureHandle color, TextureHandle depth = {});
+    // Several outputs, in their order.
+    bool bind_target(TargetHandle handle,
+                     std::span<const TextureHandle> colors,
+                     TextureHandle depth = {});
     // The same for a target the resolve pass fills through its named outputs.
     void bind_empty_target(TargetHandle handle);
     // A depth image that a pass names on its own.
@@ -89,6 +97,14 @@ public:
                    VertexLayout layout,
                    std::span<const std::span<const std::byte>> buffers,
                    std::span<const std::uint32_t> indices = {});
+    // A draw of so many vertices that the program makes from their number alone.
+    bool bind_generated(GeometryHandle handle, std::uint32_t vertices);
+    // Draws kept in a buffer. Each must fit the geometry, which must be tied first.
+    bool
+    bind_commands(BufferHandle handle, GeometryHandle geometry, std::span<const ArrayRange> ranges);
+    bool bind_commands(BufferHandle handle,
+                       GeometryHandle geometry,
+                       std::span<const IndexedRange> ranges);
     // The images a mesh brings along. The mesh must be tied first; either may be empty.
     bool bind_mesh_maps(GeometryHandle handle, TextureHandle base, TextureHandle emission);
     // The joint matrices kept from the frame before, the whole buffer. A skinned draw
@@ -138,7 +154,8 @@ private:
         None,
         Greater,
         GreaterEqual,
-        Less
+        Less,
+        Always
     };
     // Which sides of a triangle are dropped. Mirrored says that the front is clockwise
     // on OpenGL.
@@ -160,6 +177,8 @@ private:
         int depth_bias = 0; // For the slope and the constant alike.
         Cull cull = Cull::None;
         VertexLayout layout; // Without slots the program makes its own vertices.
+        // Undefined leaves the choice between triangles and a strip to the layout.
+        Diligent::PRIMITIVE_TOPOLOGY topology = Diligent::PRIMITIVE_TOPOLOGY_UNDEFINED;
 
         bool operator==(const State&) const = default;
     };
@@ -182,6 +201,8 @@ private:
         std::vector<Ref<Diligent::IBuffer>> vertices;
         Ref<Diligent::IBuffer> indices;
         std::uint32_t count = 0; // Indices if there are any, else vertices.
+        std::uint32_t vertex_count = 0;
+        std::uint32_t lowest = 0, highest = 0; // The indices found when it was tied.
         TextureHandle base{}, emission{};
     };
     // One draw or copy with nothing left to decide. Recording it cannot fail.
@@ -191,17 +212,21 @@ private:
         Diligent::ITexture* depth = nullptr;
         std::array<const float*, max_outputs> clears{};
         bool clear_depth = false;
+        float cleared_depth = 0; // Reversed, so this is the furthest.
         float furthest_depth = 1;
+        int layer = -1; // Of array images. Otherwise the whole image is attached.
         Extent extent{};
         std::vector<Diligent::IBuffer*> vertices;
         Diligent::IBuffer* indices = nullptr;
         std::uint32_t count = 0, first = 0, instances = 1;
+        std::int32_t base_vertex = 0;
+        std::uint32_t first_instance = 0;
         // Commands made on the GPU. They replace the three numbers above.
         struct Indirect {
             Diligent::IBuffer* commands = nullptr;
             Diligent::IBuffer* counts = nullptr; // Null draws every command there is room for.
             std::uint64_t offset = 0, count_offset = 0;
-            std::uint32_t capacity = 0;
+            std::uint32_t capacity = 0, stride = 0; // No stride means packed commands.
         } indirect;
         // What the storage blocks of the program read, by OpenGL binding. A block that
         // is left out reads zeros.
@@ -216,6 +241,7 @@ private:
         Ref<Diligent::IShaderResourceBinding> resources;
         Diligent::IBuffer* uniforms = nullptr;
         std::vector<std::byte> values;
+        std::vector<Ref<Diligent::ITextureView>> layer_views; // The outputs, then the depth.
         // A copy has these and no pipeline. Its extent is the copied region.
         Diligent::ITexture* source = nullptr;
         Diligent::ITexture* destination = nullptr;
@@ -228,6 +254,15 @@ private:
     struct Particles {
         GeometryHandle handle;
         std::vector<ParticleRing> rings;
+    };
+    // Commands that were checked against one geometry when they were made.
+    struct Commands {
+        BufferHandle handle;
+        GeometryHandle geometry;
+        bool indexed = false;
+        bool moves_instances = false; // Some start at a later instance than the first.
+        std::uint64_t bytes = 0;
+        Ref<Diligent::IBuffer> buffer;
     };
     struct Depth {
         DepthHandle handle;
@@ -318,6 +353,20 @@ private:
     bool plan_indirect(const InstanceDraw& draw, Step step, Steps& steps, Program&, const Views&);
     bool plan_skinned(const SkinnedDraw& draw, Program& program, Steps& steps);
     bool plan_impostors(const ImpostorDraw& draw, Program& program, Steps& steps);
+    // The first output, or the depth image of a draw without outputs.
+    static Diligent::ITexture* any_attachment(const Step& step) {
+        return step.outputs[0] ? step.outputs[0] : step.depth;
+    }
+    bool make_layer_views(Step& step);
+    static bool fits(const Geometry& geometry, const ArrayRange& range);
+    static bool fits(const Geometry& geometry, const IndexedRange& range);
+    template<class Range>
+    bool keep_commands(BufferHandle handle, GeometryHandle geometry, std::span<const Range> ranges);
+    bool select(const Geometry& geometry, const ArrayRange& range, Step& step);
+    bool select(const Geometry& geometry, const IndexedRange& range, Step& step);
+    bool select(const Geometry& geometry, const IndirectRange& range, Step& step);
+    bool scene_target(const SceneDraw& draw, Step& step);
+    bool plan_scene(const SceneDraw& draw, Program& program, Steps& steps);
     void record(const Steps& steps);
 
     bool draw(const Draw& draw) override;
@@ -350,6 +399,7 @@ private:
     std::vector<Program> programs_;
     std::vector<Geometry> geometry_;
     std::vector<Particles> particles_;
+    std::vector<Commands> commands_;
     std::vector<Depth> depths_;
     std::vector<GlassImages> glass_;
     Ref<Diligent::IBuffer> default_attributes_, zeros_; // Built on first use.

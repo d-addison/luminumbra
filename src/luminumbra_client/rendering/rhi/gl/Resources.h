@@ -78,6 +78,7 @@ struct MeshNames {
     u32 vao, vbo, ebo;
     u32 wind = 0;
     u32 base = 0, emission = 0;
+    u32 vertices = 0, indices = 0; // How many the geometry may use.
 };
 bool valid_static_mesh(MeshNames mesh, u32 indices);
 

@@ -84,6 +84,31 @@ protected:
         return color;
     }
 
+    // Every color image of a framebuffer. Returns them with the depth at the end.
+    std::vector<Rhi::TextureHandle> mirror_outputs(const RenderResourceRegistry& resources,
+                                                   Rhi::TargetHandle target) {
+        const auto name = Resources::name(resources, target);
+        EXPECT_NE(name, 0u);
+        std::vector<Rhi::TextureHandle> images;
+        std::vector<Diligent::ITexture*> colors;
+        for (GLenum i = 0; i < 8; ++i) {
+            const auto color =
+                name ? attachment(name, GL_COLOR_ATTACHMENT0 + i) : decltype(images)::value_type{};
+            if (!color)
+                break;
+            mirror_image(color, "Lockstep color");
+            images.push_back(color);
+            colors.push_back(draws->texture(color));
+        }
+        const auto depth = name ? attachment(name, GL_DEPTH_ATTACHMENT) : Rhi::TextureHandle{};
+        if (depth) {
+            mirror_image(depth, "Lockstep depth");
+            images.push_back(depth);
+        }
+        draws->images().bind(target, colors, draws->texture(depth));
+        return images;
+    }
+
     // The layout and contents that a vertex array records.
     void mirror_mesh(Rhi::GeometryHandle handle, bool strip = false) {
         mirror_mesh(handle, Resources::name(registry, handle), strip);
@@ -92,7 +117,8 @@ protected:
     // instance streams of the last draw on it, which are not part of the mesh.
     void mirror_runtime_mesh(Rhi::GeometryHandle handle) {
         const auto mesh = Resources::mesh_names(handle);
-        ASSERT_NO_FATAL_FAILURE(mirror_mesh(handle, mesh.vao, false, false));
+        ASSERT_NO_FATAL_FAILURE(
+            mirror_mesh(handle, mesh.vao, false, false, mesh.vertices, mesh.indices));
         const auto base = tracked(mesh.base), emission = tracked(mesh.emission);
         mirror_image(base, "Lockstep base map");
         mirror_image(emission, "Lockstep emission map");
@@ -106,7 +132,14 @@ protected:
         mirror_image(copy, "Lockstep shared depth");
         ASSERT_TRUE(draws->bind_depth(handle, copy));
     }
-    void mirror_mesh(Rhi::GeometryHandle handle, GLuint name, bool strip, bool instances = true) {
+    // A buffer may have room for more than the mesh uses. The limits cut that off, and
+    // give the number of vertices to a mesh that has no buffers at all.
+    void mirror_mesh(Rhi::GeometryHandle handle,
+                     GLuint name,
+                     bool strip,
+                     bool instances = true,
+                     std::size_t vertex_limit = 0,
+                     std::size_t index_limit = 0) {
         ASSERT_NE(name, 0u);
         GLint before = 0, elements = 0, limit = 0;
         glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &before);
@@ -140,6 +173,9 @@ protected:
                 bindings.push_back(binding);
                 contents.push_back(buffer_bytes(static_cast<GLuint>(buffer), offset));
                 layout.slots.push_back({static_cast<std::uint32_t>(stride), divisor != 0});
+                const auto used = vertex_limit * static_cast<std::size_t>(stride);
+                if (used && !divisor && used < contents.back().size())
+                    contents.back().resize(used);
             }
             layout.attributes.push_back(
                 {index,
@@ -155,6 +191,12 @@ protected:
             const auto raw = buffer_bytes(static_cast<GLuint>(elements), 0);
             indices.resize(raw.size() / sizeof(std::uint32_t));
             std::memcpy(indices.data(), raw.data(), indices.size() * sizeof(std::uint32_t));
+            if (index_limit && index_limit < indices.size())
+                indices.resize(index_limit);
+        }
+        if (contents.empty() && vertex_limit) {
+            ASSERT_TRUE(draws->bind_generated(handle, static_cast<std::uint32_t>(vertex_limit)));
+            return;
         }
         const std::vector<std::span<const std::byte>> buffers(contents.begin(), contents.end());
         ASSERT_TRUE(draws->bind_mesh(handle, std::move(layout), buffers, indices));

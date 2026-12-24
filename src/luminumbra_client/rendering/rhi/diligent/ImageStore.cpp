@@ -269,7 +269,14 @@ bool ImageStore::share(TextureHandle handle, TextureHandle known) {
 }
 
 void ImageStore::bind(TargetHandle handle, ITexture* color, ITexture* depth) {
-    store(targets_, Target{handle, Ref<ITexture>(color), Ref<ITexture>(depth)});
+    store(targets_, Target{handle, Ref<ITexture>(color), Ref<ITexture>(depth), {}});
+}
+void ImageStore::bind(TargetHandle handle, std::span<ITexture* const> colors, ITexture* depth) {
+    Target target{
+        handle, Ref<ITexture>(colors.empty() ? nullptr : colors[0]), Ref<ITexture>(depth), {}};
+    for (std::size_t i = 1; i < colors.size(); ++i)
+        target.more.emplace_back(colors[i]);
+    store(targets_, std::move(target));
 }
 
 ITextureView* ImageStore::empty(ViewDimension dimension) {

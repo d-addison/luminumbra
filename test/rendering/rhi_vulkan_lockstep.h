@@ -9,6 +9,7 @@
 #include "luminumbra_client/rendering/rhi/GBufferDraw.h"
 #include "luminumbra_client/rendering/rhi/GlassDraw.h"
 #include "luminumbra_client/rendering/rhi/ParticleDraw.h"
+#include "luminumbra_client/rendering/rhi/SceneDraw.h"
 #include "luminumbra_client/rendering/rhi/WaterDraw.h"
 #include "luminumbra_client/rendering/rhi/WaterfallDraw.h"
 #include "luminumbra_client/rendering/rhi/gl/FrameBuffers.h"
@@ -79,6 +80,9 @@ protected:
     }
     std::size_t impostors() const {
         return impostors_;
+    }
+    std::size_t scene_draws() const {
+        return scene_draws_;
     }
 
 private:
@@ -500,13 +504,27 @@ private:
         return on_opengl([&](auto& encoder) { return encoder.draw_foliage(command); });
     }
     bool draw_scene(const Rhi::SceneDraw& command) override {
-        return on_opengl([&](auto& encoder) { return encoder.draw_scene(command); });
+        begin_command();
+        const auto label = "scene draw " + std::to_string(compared_);
+        SCOPED_TRACE(label);
+        EXPECT_TRUE(mirror_program(command.program));
+        for (const auto& sampled : command.textures)
+            mirror_image(sampled.texture, "Lockstep scene input");
+        if (command.geometry)
+            mirror_runtime_mesh(command.geometry);
+        const auto& target = command.target.framebuffer;
+        const auto written = target == command.resources.fbo("gbuffer_fbo")
+                                 ? mirror_scene_images(command.resources)
+                                 : mirror_outputs(command.resources, target);
+        ++scene_draws_;
+        return compare_gbuffer(
+            written, label, [&](auto& encoder) { return encoder.draw_scene(command); });
     }
     Rhi::BakedAtlas bake_atlas(const Rhi::AtlasBake& command, std::string& error) override {
         return on_opengl([&](auto& encoder) { return encoder.bake_atlas(command, error); });
     }
     // The images of the scene, in the order the shaders write them.
-    std::vector<Rhi::TextureHandle> mirror_gbuffer(const Rhi::GBufferBegin& stage) {
+    std::vector<Rhi::TextureHandle> mirror_scene_images(const RenderResourceRegistry& resources) {
         std::vector<Rhi::TextureHandle> written;
         for (const auto* key : {"gbuffer_position",
                                 "gbuffer_normal",
@@ -515,12 +533,16 @@ private:
                                 "gbuffer_motion",
                                 "gbuffer_depth",
                                 "gbuffer_authored"}) {
-            const auto image = stage.resources.texture(key);
+            const auto image = resources.texture(key);
             if (!image)
                 continue;
             mirror_image(image, key);
             written.push_back(image);
         }
+        return written;
+    }
+    std::vector<Rhi::TextureHandle> mirror_gbuffer(const Rhi::GBufferBegin& stage) {
+        auto written = mirror_scene_images(stage.resources);
         for (const auto image : {stage.samples.material,
                                  stage.samples.terrain,
                                  stage.samples.normals,
@@ -617,6 +639,6 @@ private:
     std::map<std::string, std::string> compute_sources_;
     std::vector<Rhi::ProgramHandle> programs_;
     std::size_t compared_ = 0;
-    std::size_t skinned_ = 0, instanced_ = 0, impostors_ = 0;
+    std::size_t skinned_ = 0, instanced_ = 0, impostors_ = 0, scene_draws_ = 0;
 };
 } // namespace VulkanTest

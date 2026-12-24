@@ -66,7 +66,8 @@ public:
     };
     struct Target {
         TargetHandle handle;
-        Ref<Diligent::ITexture> color, depth; // Either may be absent.
+        Ref<Diligent::ITexture> color, depth;      // Either may be absent.
+        std::vector<Ref<Diligent::ITexture>> more; // The color images after the first.
     };
 
     explicit ImageStore(DeviceVk& device);
@@ -79,6 +80,10 @@ public:
     bool upload(TextureHandle handle, std::span<const std::byte> pixels, std::uint32_t level = 0);
     void bind(TextureHandle handle, Diligent::ITexture& texture, Filter filter, Wrap wrap);
     void bind(TargetHandle handle, Diligent::ITexture* color, Diligent::ITexture* depth);
+    // Every color image, in the order of the outputs.
+    void bind(TargetHandle handle,
+              std::span<Diligent::ITexture* const> colors,
+              Diligent::ITexture* depth);
     // Two handles may name one OpenGL image. Gives the second the image of the first.
     bool share(TextureHandle handle, TextureHandle known);
 

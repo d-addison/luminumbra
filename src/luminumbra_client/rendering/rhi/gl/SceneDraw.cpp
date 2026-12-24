@@ -544,7 +544,9 @@ Gl::MeshNames Gl::Resources::mesh_names(GeometryHandle handle) {
                          g->indices.name,
                          g->wind.name,
                          g->base,
-                         g->emission}
+                         g->emission,
+                         g->vertex_count,
+                         g->index_count}
              : MeshNames{};
 }
 

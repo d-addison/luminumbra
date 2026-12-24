@@ -215,6 +215,20 @@ bool FullscreenDevice::bind_target(TargetHandle handle, TextureHandle color, Tex
     return true;
 }
 
+bool FullscreenDevice::bind_target(TargetHandle handle,
+                                   std::span<const TextureHandle> colors,
+                                   TextureHandle depth) {
+    auto* furthest = texture(depth);
+    std::vector<ITexture*> outputs;
+    for (const auto color : colors)
+        outputs.push_back(texture(color));
+    if (!handle || (depth && !furthest) || (outputs.empty() && !furthest) ||
+        std::ranges::find(outputs, nullptr) != outputs.end())
+        return false;
+    images_.bind(handle, outputs, furthest);
+    return true;
+}
+
 void FullscreenDevice::bind_empty_target(TargetHandle handle) {
     images_.bind(handle, nullptr, nullptr);
 }
@@ -246,12 +260,16 @@ bool FullscreenDevice::bind_mesh(GeometryHandle handle,
     };
     const auto vertices = buffers[0].size() / layout.slots[0].stride;
     Geometry geometry{handle, std::move(layout), {}, {}, 0};
+    geometry.vertex_count = static_cast<std::uint32_t>(vertices);
     for (const auto& bytes : buffers) {
         geometry.vertices.push_back(create(bytes, BIND_VERTEX_BUFFER));
         if (!geometry.vertices.back())
             return false;
     }
     if (!indices.empty()) {
+        const auto [low, high] = std::ranges::minmax_element(indices);
+        geometry.lowest = *low;
+        geometry.highest = *high;
         geometry.indices = create(std::as_bytes(indices), BIND_INDEX_BUFFER);
         if (!geometry.indices)
             return false;
@@ -327,8 +345,9 @@ IPipelineState* FullscreenDevice::pipeline(Program& program, const State& key) {
     info.PSODesc.Name = "Fullscreen pass";
     info.PSODesc.ResourceLayout.DefaultVariableType = SHADER_RESOURCE_VARIABLE_TYPE_MUTABLE;
     auto& graphics = info.GraphicsPipeline;
-    graphics.PrimitiveTopology =
-        key.layout.strip ? PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP : PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    graphics.PrimitiveTopology = key.topology != PRIMITIVE_TOPOLOGY_UNDEFINED ? key.topology
+                                 : key.layout.strip ? PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP
+                                                    : PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     graphics.RasterizerDesc.CullMode = key.cull == Cull::None    ? CULL_MODE_NONE
                                        : key.cull == Cull::Front ? CULL_MODE_FRONT
                                                                  : CULL_MODE_BACK;
@@ -339,10 +358,11 @@ IPipelineState* FullscreenDevice::pipeline(Program& program, const State& key) {
     graphics.RasterizerDesc.SlopeScaledDepthBias = static_cast<float>(key.depth_bias);
     graphics.DepthStencilDesc.DepthEnable = key.depth_test != DepthTest::None;
     graphics.DepthStencilDesc.DepthWriteEnable = key.depth_write;
-    graphics.DepthStencilDesc.DepthFunc = key.depth_test == DepthTest::Less ? COMPARISON_FUNC_LESS
-                                          : key.depth_test == DepthTest::Greater
-                                              ? COMPARISON_FUNC_GREATER
-                                              : COMPARISON_FUNC_GREATER_EQUAL;
+    graphics.DepthStencilDesc.DepthFunc =
+        key.depth_test == DepthTest::Less      ? COMPARISON_FUNC_LESS
+        : key.depth_test == DepthTest::Always  ? COMPARISON_FUNC_ALWAYS
+        : key.depth_test == DepthTest::Greater ? COMPARISON_FUNC_GREATER
+                                               : COMPARISON_FUNC_GREATER_EQUAL;
     graphics.DSVFormat = key.depth_format;
     for (const auto format : key.formats)
         if (format != TEX_FORMAT_UNKNOWN)
@@ -541,7 +561,32 @@ bool FullscreenDevice::fill_attributes(const Program& program, Step& step) {
     return true;
 }
 
+// One layer of each array image as an attachment.
+bool FullscreenDevice::make_layer_views(Step& step) {
+    const auto add = [&](ITexture* image, TEXTURE_VIEW_TYPE type) {
+        const auto& whole = image->GetDesc();
+        if (whole.Type != RESOURCE_DIM_TEX_2D_ARRAY ||
+            static_cast<Uint32>(step.layer) >= whole.ArraySize)
+            return false;
+        TextureViewDesc desc;
+        desc.Name = "One layer";
+        desc.ViewType = type;
+        desc.TextureDim = RESOURCE_DIM_TEX_2D_ARRAY;
+        desc.NumMipLevels = 1;
+        desc.FirstArraySlice = static_cast<Uint32>(step.layer);
+        desc.NumArraySlices = 1;
+        image->CreateView(desc, &step.layer_views.emplace_back());
+        return step.layer_views.back() != nullptr;
+    };
+    for (auto* output : step.outputs)
+        if (output && !add(output, TEXTURE_VIEW_RENDER_TARGET))
+            return refuse("the target has no such layer");
+    return !step.depth || add(step.depth, TEXTURE_VIEW_DEPTH_STENCIL) ||
+           refuse("the depth image has no such layer");
+}
+
 bool FullscreenDevice::prepare(Program& program, const Views& views, Step step, Steps& steps) {
+    const auto* any = any_attachment(step);
     std::size_t count = 0;
     for (auto* output : step.outputs) {
         if (!output)
@@ -550,19 +595,19 @@ bool FullscreenDevice::prepare(Program& program, const Views& views, Step step, 
         if (!(desc.BindFlags & BIND_RENDER_TARGET))
             return refuse("the target cannot be drawn to");
         // Attachments of one pass must share an extent on Vulkan.
-        if (!same_size(*output, *step.outputs[0]))
+        if (!same_size(*output, *any))
             return refuse("the outputs of the draw differ in size");
         step.state.formats[count++] = desc.Format;
     }
-    if (!step.outputs[0] || !covers(*step.outputs[0], step.extent))
+    if (!any || !covers(*any, step.extent))
         return refuse("the draw extent does not fit the target");
     if (step.depth) {
         if (!(step.depth->GetDesc().BindFlags & BIND_DEPTH_STENCIL) ||
-            !same_size(*step.depth, *step.outputs[0]))
+            !same_size(*step.depth, *any))
             return refuse("the depth image does not match the target");
         step.state.depth_format = step.depth->GetDesc().Format;
     }
-    if (!fill_attributes(program, step))
+    if ((step.layer >= 0 && !make_layer_views(step)) || !fill_attributes(program, step))
         return false;
     step.pipeline = pipeline(program, step.state);
     if (!step.pipeline)
@@ -896,12 +941,17 @@ void FullscreenDevice::record(const Steps& steps) {
             if (output)
                 attachments[count++] = output->GetDefaultView(TEXTURE_VIEW_RENDER_TARGET);
         auto* depth = step.depth ? step.depth->GetDefaultView(TEXTURE_VIEW_DEPTH_STENCIL) : nullptr;
+        if (step.layer >= 0) {
+            std::ranges::copy_n(step.layer_views.begin(), count, attachments.begin());
+            if (depth)
+                depth = step.layer_views.back();
+        }
         context.SetRenderTargets(count, attachments.data(), depth, transition);
         for (std::size_t i = 0; i < count; ++i)
             if (step.clears[i])
                 context.ClearRenderTarget(attachments[i], step.clears[i], transition);
         if (step.clear_depth)
-            context.ClearDepthStencil(depth, CLEAR_DEPTH_FLAG, 0, 0, transition);
+            context.ClearDepthStencil(depth, CLEAR_DEPTH_FLAG, step.cleared_depth, 0, transition);
         if (!step.pipeline) // This step only clears.
             continue;
         context.SetPipelineState(step.pipeline);
@@ -912,7 +962,7 @@ void FullscreenDevice::record(const Steps& steps) {
                                 static_cast<float>(step.extent.height),
                                 0.0f,
                                 step.furthest_depth);
-        const auto& size = step.outputs[0]->GetDesc();
+        const auto& size = any_attachment(step)->GetDesc();
         context.SetViewports(1, &viewport, size.Width, size.Height);
         if (!step.vertices.empty())
             context.SetVertexBuffers(0,
@@ -921,13 +971,22 @@ void FullscreenDevice::record(const Steps& steps) {
                                      nullptr,
                                      transition,
                                      SET_VERTEX_BUFFERS_FLAG_RESET);
-        if (step.indirect.commands) {
+        if (step.indirect.commands && !step.indices) {
+            DrawIndirectAttribs draw(step.indirect.commands,
+                                     DRAW_FLAG_VERIFY_ALL,
+                                     step.indirect.capacity,
+                                     step.indirect.offset,
+                                     step.indirect.stride,
+                                     transition);
+            context.DrawIndirect(draw);
+        } else if (step.indirect.commands) {
             context.SetIndexBuffer(step.indices, 0, transition);
             DrawIndexedIndirectAttribs draw;
             draw.IndexType = VT_UINT32;
             draw.pAttribsBuffer = step.indirect.commands;
             draw.DrawArgsOffset = step.indirect.offset;
-            draw.DrawArgsStride = sizeof(IndexedRange);
+            draw.DrawArgsStride =
+                step.indirect.stride ? step.indirect.stride : std::uint32_t{sizeof(IndexedRange)};
             draw.DrawCount = step.indirect.capacity;
             draw.Flags = DRAW_FLAG_VERIFY_ALL;
             draw.AttribsBufferStateTransitionMode = transition;
@@ -939,10 +998,16 @@ void FullscreenDevice::record(const Steps& steps) {
             context.DrawIndexedIndirect(draw);
         } else if (step.indices) {
             context.SetIndexBuffer(step.indices, 0, transition);
-            context.DrawIndexed(DrawIndexedAttribs{
-                step.count, VT_UINT32, DRAW_FLAG_VERIFY_ALL, step.instances, step.first});
+            context.DrawIndexed(DrawIndexedAttribs{step.count,
+                                                   VT_UINT32,
+                                                   DRAW_FLAG_VERIFY_ALL,
+                                                   step.instances,
+                                                   step.first,
+                                                   static_cast<Uint32>(step.base_vertex),
+                                                   step.first_instance});
         } else {
-            context.Draw(DrawAttribs{step.count, DRAW_FLAG_VERIFY_ALL, step.instances, step.first});
+            context.Draw(DrawAttribs{
+                step.count, DRAW_FLAG_VERIFY_ALL, step.instances, step.first, step.first_instance});
         }
     }
     // Leave no attachment bound: the next pass may sample this target.
@@ -1025,9 +1090,6 @@ bool FullscreenDevice::draw_static(const StaticBatch&) {
 FoliageResult FullscreenDevice::draw_foliage(const FoliageDraw&) {
     refuse(unavailable);
     return {};
-}
-bool FullscreenDevice::draw_scene(const SceneDraw&) {
-    return refuse(unavailable);
 }
 BakedAtlas FullscreenDevice::bake_atlas(const AtlasBake&, std::string& error) {
     refuse(unavailable);
