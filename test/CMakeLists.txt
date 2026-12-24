@@ -909,6 +909,12 @@ add_test(NAME CreatureModelGate COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/assets/test_validate_creature.py")
 set_tests_properties(CreatureModelAdmission CreatureModelGate PROPERTIES
     LABELS "tools" TIMEOUT 120)
+add_test(NAME AudioDependencyRecord COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/audio/check_audio_dependencies.py" --repository "${CMAKE_SOURCE_DIR}")
+add_test(NAME AudioDependencyGate COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/audio/test_check_audio_dependencies.py")
+set_tests_properties(AudioDependencyRecord AudioDependencyGate PROPERTIES
+    LABELS "audio;tools" TIMEOUT 60)
 add_test(NAME WorldContentKitDetail COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/assets/test_asset_kit.py" --checker "$<TARGET_FILE:world_content_kit_test>")
 add_test(NAME WorldContentKitLodGeneration COMMAND "${Python3_EXECUTABLE}" -I -B

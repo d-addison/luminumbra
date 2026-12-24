@@ -46,6 +46,11 @@ software is freely granted, provided that this notice
 is preserved.
 ```
 
+The audio libraries' versions, commits, licences and vendored file hashes are in
+[`vendor/audio-dependencies.json`](vendor/audio-dependencies.json), checked by
+`tools/audio/check_audio_dependencies.py`. Audio data must be CC0 or US National
+Park Service work; SADIE II (Apache-2.0) is the only exception.
+
 ## Fetched at configure time
 
 | Project | Use | License |
