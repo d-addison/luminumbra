@@ -5904,15 +5904,12 @@ add_test(NAME RenderMeasurementStatistics COMMAND render_measurement_test statis
 add_test(NAME RenderTraversalDeterministic COMMAND render_measurement_test traversal)
 add_test(NAME RenderSoakTraversalFixtures COMMAND render_measurement_test soak)
 
-# CPU traversal with the production eviction policy and pool, no client or GL context.
+# CPU traversal with the production eviction policy and pool, no window or GL context.
 add_executable(traversal_soak_test
-    rendering/traversal_soak_test.cpp
-    ../src/luminumbra_common/world/FarWantedSet.cpp
-    ../src/luminumbra_client/rendering/rhi/gl/TerrainPool.cpp
-    ../src/luminumbra_client/rendering/passes/ChunkGeometryPool.cpp)
+    rendering/traversal_soak_test.cpp)
 target_include_directories(traversal_soak_test PRIVATE ../src ../src/luminumbra_common ../include)
-target_link_libraries(traversal_soak_test PRIVATE entt glm glad nlohmann_json
-    gl_debug_groups_test_support frame_attribution_test_support)
+# The terrain pool asks the current device where its blocks live, so it needs the whole client library.
+target_link_libraries(traversal_soak_test PRIVATE luminumbra_client)
 luminumbra_configure_first_party_target(traversal_soak_test)
 add_test(NAME RenderTraversalSoakSmoke COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/perf/check_soak_drift.py"
