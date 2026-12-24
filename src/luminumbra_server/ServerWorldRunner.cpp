@@ -1188,6 +1188,29 @@ Commands::Result ServerWorldRunner::SubmitCommand(std::string_view line,
     return m_session->SubmitCommand(line, {entry, Commands::Authority::Authoritative, permission});
 }
 
+// Const reads of counters the tick already produced.
+ServerStageWork ServerWorldRunner::MeasureStageWork(std::uint64_t tick) const {
+    ServerStageWork work{};
+    const auto set = [&work](ServerStage stage, std::uint64_t value) {
+        work[static_cast<std::size_t>(stage)] = value;
+    };
+    const auto physics = m_session->GetPhysicsSystem()->work_items();
+    set(ServerStage::Physics, physics.bodies + physics.characters);
+    if (m_session->ActiveRegionsEnabled())
+        set(ServerStage::Simulation, m_session->GetRegionSchedule().due.size());
+    const auto& bodies = m_session->LastBodyStep();
+    if (bodies.tick == tick)
+        set(ServerStage::BodyStep, bodies.published.size());
+    const auto& streaming = m_session->GetWorldSystem()->get_last_streaming_budget_stats();
+    set(ServerStage::Terrain, streaming.scheduled_generation + streaming.scheduled_meshing);
+    set(ServerStage::Activation, streaming.loading_chunks + streaming.meshing_chunks);
+    if (const auto* water = m_session->GetWaterSystem())
+        set(ServerStage::Water, water->cells_stepped_last_update());
+    if (m_config.body_plan)
+        set(ServerStage::Replication, m_config.body_plan->owners.size());
+    return work;
+}
+
 ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count,
                                                   std::optional<Vec3> station) {
     ServerTickReport report;
@@ -1242,6 +1265,8 @@ ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count,
     // Retain the vector across updates, including the single-anchor smoke path.
     m_streamingAnchors.reserve(std::max<std::size_t>(1, m_avatars.size()));
     auto& timing = report.timing;
+    ServerStageSampler stage_sampler(static_cast<std::size_t>(tick_count));
+    report.stage_telemetry.regions_enabled = m_session->ActiveRegionsEnabled();
     const auto wall_start = std::chrono::steady_clock::now();
     // Keep batch tick indices and telemetry in this invocation. Retries cannot
     // exceed the requested tick budget, even if preparation refuses permanently.
@@ -1286,6 +1311,8 @@ ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count,
         auto& budget = m_session->GetSimBudgetTelemetry();
         const auto snapshots_before = budget.Enabled() ? world_system->snapshot_copies() : 0;
         const std::uint64_t budget_tick = m_session->GetSimulationTickCount() + 1;
+        const ServerStageMs stages_before = timing.StageTotals();
+        const std::uint64_t autosave_writes_before = report.autosave_writes;
         // A refused preparation consumes no tick, so it records no ServerPhysics
         // sample: completed-tick work traces stay identical across retries.
         const auto physics_start = std::chrono::steady_clock::now();
@@ -1596,11 +1623,28 @@ ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count,
         ServiceAutosave(report, m_session->GetSimulationTickCount());
         timing.autosave_ms += ElapsedMs(save_start);
         timing.ticks += advanced;
+        if (advanced != 0) {
+            ServerStageWork work = MeasureStageWork(budget_tick);
+            work[static_cast<std::size_t>(ServerStage::Autosave)] =
+                report.autosave_writes - autosave_writes_before;
+            stage_sampler.Record(stages_before, timing.StageTotals(), work);
+            if (report.stage_telemetry.regions_enabled) {
+                const auto& schedule = m_session->GetRegionSchedule();
+                report.stage_telemetry.regions.Add(schedule.due.size(),
+                                                   schedule.work,
+                                                   schedule.transitions.size(),
+                                                   schedule.ledger_records,
+                                                   std::uint64_t{schedule.rejected.anchors} +
+                                                       schedule.rejected.work +
+                                                       schedule.rejected.capacity);
+            }
+        }
 
         // One server tick == one frame: delimit it for the profiler timeline.
         LUMIN_PROFILE_FRAME(); // no-op unless LUMINUMBRA_ENABLE_TRACY
     }
     const auto wall_end = std::chrono::steady_clock::now();
+    stage_sampler.Summarize(report.stage_telemetry);
 
     report.simulated_seconds = static_cast<double>(report.ticks_executed) * fixed_dt;
     report.wall_seconds = std::chrono::duration<double>(wall_end - wall_start).count();

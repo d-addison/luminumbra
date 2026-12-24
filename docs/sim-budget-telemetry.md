@@ -113,6 +113,28 @@ serialization are outside these stage distributions. No warm-up simulation
 ticks are excluded after boot. The supplements have no samples in a session
 driven directly without the server runner.
 
+## Always-on server stage summary
+
+Every run in a smoke artifact also carries `stage_telemetry`
+(`luminumbra.server_stages.v1`): p50/p95/p99/max/total milliseconds and total and
+largest per-tick work for the eight host stages of `tick_subsystem_ms`. It needs no
+option, reads the clocks that block already used, and samples completed ticks only.
+Percentiles are nearest rank, as in `main_wait_ms`. No verdict or hash reads it.
+
+| Stage | Integer work unit |
+|---|---|
+| `physics` | bodies given to the latest solver update plus character steps |
+| `simulation` | regions due this tick; 0 with active regions off |
+| `body_step` | bodies published by this tick's body step |
+| `terrain` | generation plus meshing jobs scheduled by the streaming update |
+| `water` | cells stepped by the latest water update |
+| `activation` | chunks loading or meshing at the streaming update (timing-dependent) |
+| `replication` | body owners committed; 0 without a body plan |
+| `autosave` | autosave writes collected this tick |
+
+With active regions on, `regions` adds the scheduler's totals and per-tick maxima for due
+regions and work, plus transitions, the largest ledger and rejected inputs.
+
 ## Artifact extension and compatibility
 
 The existing `luminumbra.server_tick.v1` JSON artifact gains exactly one
