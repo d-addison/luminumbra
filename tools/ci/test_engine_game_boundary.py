@@ -210,7 +210,14 @@ def repository_edges(tree):
 # they have no baseline: one include, source, link or content path is a failure.
 ENGINE_HOSTS = ("luminumbra_engine_headless", "luminumbra_engine_host")
 # Engine parts of a composed executable. They link the engine and never the game library.
-ENGINE_PARTS = {"luminumbra_server_engine": {"luminumbra_engine", "luminumbra_profiler"}}
+ENGINE_PARTS = {
+    "luminumbra_server_engine": {"luminumbra_engine", "luminumbra_profiler"},
+    "luminumbra_client_engine": {
+        "luminumbra_engine", "luminumbra_profiler", "luminumbra_matlib", "luminumbra_rhi_startup",
+        "luminumbra_reverb", "luminumbra_gameinput", "kit_texture", "lod_deviation", "meshoptimizer", "rmlui",
+        "glfw", "miniaudio", "soil2", "glad", "Jolt::Jolt", "spdlog", "glm", "nlohmann_json", "imgui",
+        "stb_headers", "winmm"},
+}
 ENGINE_TARGETS = ("luminumbra_engine", *ENGINE_HOSTS, *ENGINE_PARTS)
 ENGINE_HOST = "src/luminumbra_engine_host/"
 ENGINE_ONLY_STUBS = frozenset({"src/luminumbra_common/world/EngineOnlySession.cpp",
@@ -374,9 +381,10 @@ class EngineGameBoundary(unittest.TestCase):
             subprocess.run(["git", "init", "--quiet", str(root)], check=True)
             common, manifest = "src/luminumbra_common/", "src/luminumbra_common/CMakeLists.txt"
             files = {
-                "src/CMakeLists.txt": 'add_library(luminumbra_server_engine OBJECT luminumbra_server/Bench.cpp)\n'
-                                      'target_link_libraries(luminumbra_server_engine PUBLIC luminumbra_engine)\n',
-                "src/luminumbra_server/Bench.cpp": '#include "luminumbra_common/core/Service.h"\n',
+                "src/CMakeLists.txt": "".join(f'add_library({part} OBJECT {part}/Part.cpp)\n'
+                                              f'target_link_libraries({part} PUBLIC luminumbra_engine)\n'
+                                              for part in ENGINE_PARTS),
+                **{f"src/{part}/Part.cpp": '#include "luminumbra_common/core/Service.h"\n' for part in ENGINE_PARTS},
                 manifest: 'add_library(luminumbra_engine OBJECT core/Service.cpp)\n'
                           'add_library(luminumbra_common STATIC game/PhotoMode.cpp)\n'
                           'target_link_libraries(luminumbra_common PUBLIC luminumbra_engine)\n'
@@ -418,10 +426,11 @@ class EngineGameBoundary(unittest.TestCase):
                  "refusing definitions"),
                 (manifest, files[manifest].replace("luminumbra_engine_host SHARED", "renamed_host SHARED"),
                  "missing engine target"),
-                ("src/luminumbra_server/Bench.cpp", '#include "luminumbra_common/game/PhotoMode.h"', "game include"),
-                ("src/CMakeLists.txt", files["src/CMakeLists.txt"].replace("PUBLIC luminumbra_engine",
-                                                                          "PUBLIC luminumbra_common"),
-                 "engine part links: luminumbra_server_engine"),
+                *((f"src/{part}/Part.cpp", '#include "luminumbra_common/game/PhotoMode.h"', "game include")
+                  for part in ENGINE_PARTS),
+                *(("src/CMakeLists.txt", files["src/CMakeLists.txt"].replace(f"{part} PUBLIC luminumbra_engine",
+                                                                            f"{part} PUBLIC luminumbra_common"),
+                   "engine part links: " + part) for part in ENGINE_PARTS),
                 (ENGINE_HOST + "content/presets/plain.json", '{"flora": "common/plants/fern.json"}', "game content"),
                 (BASELINE, f'{{"schema": 1, "edges": [["luminumbra_engine", "{common}core/Service.cpp", "{header}"]]}}',
                  "baseline allowance"),

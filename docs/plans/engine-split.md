@@ -36,15 +36,17 @@ include that goes from an engine file to a game file, per CMake target. There we
 7. **Server engine part.** `luminumbra_server_engine` holds the server modes that
    start no game session: the wind, weather and aether benches and the TCP slot code.
    It links the engine only, and the check treats it like the engine library.
+8. **Client engine part.** `luminumbra_client_engine` holds the renderer, audio, input
+   and UI, and links the engine only. `luminumbra_client` adds the 17 files that present
+   the game or read a game session.
 
 The graphical host in `test/sdk/runtime_hosts` uses the installed runtime SDK only,
 which does not contain the renderer.
 
 ## Next
 
-1. **Client library split.** Give `luminumbra_client` the same engine and game
-   libraries. Game presentation goes to `src/luminumbra_client/game/`, which the
-   check already treats as game code. Then start the full renderer without a game.
+1. **Renderer start without a game.** Open a window and draw plain terrain from a program
+   that links only `luminumbra_client_engine`.
 2. **Session server modes.** `ServerWorldRunner` is a concrete game class: it builds the
    creature and plant rosters itself, and the engine has no interface for it. The modes
    that use it stay game code until the engine gets a session runner interface.

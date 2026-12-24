@@ -57,8 +57,9 @@ must have an explicit state and compatibility contract before it is advertised.
 `luminumbra_common` adds the game part. `luminumbra_engine_headless` starts the
 engine with no game code or content. `luminumbra_engine_host` is the same engine as
 an installed SDK library, `Luminumbra::EngineHost`. `luminumbra_server_engine` holds
-the server modes that start no game session. CI refuses any game include, source,
-link or content in these targets. The other targets keep a baseline of old includes
+the server modes that start no game session, and `luminumbra_client_engine` holds the
+renderer, audio, input and UI. CI refuses any game include, source, link or content
+in these targets. The other targets keep a baseline of old includes
 that can only shrink. The [slice list](plans/engine-split.md) has the current state.
 
 ## Enforced SDK boundary

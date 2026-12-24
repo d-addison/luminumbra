@@ -268,11 +268,6 @@
     ],
     [
       "luminumbra_client",
-      "src/luminumbra_client/audio/MiniaudioManager.cpp",
-      "src/luminumbra_client/audio/EnvironmentalAudioModel.h"
-    ],
-    [
-      "luminumbra_client",
       "src/luminumbra_client/rendering/CaptureManifestLive.cpp",
       "src/luminumbra_common/world/GameSession.h"
     ],

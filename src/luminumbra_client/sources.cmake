@@ -18,23 +18,20 @@ if(NOT TARGET luminumbra_hybrid_rt_gi)
     luminumbra_pin_fp_determinism(luminumbra_hybrid_rt_gi)
 endif()
 
-set(CLIENT_INTERNAL_SOURCES
+# Rendering, audio, input and UI that need no game code. The boundary check refuses
+# a game include here; such a file belongs in CLIENT_GAME_SOURCES.
+set(CLIENT_ENGINE_SOURCES
     # App (pre-main() helpers + frame-loop regions peeled out of main_client.cpp)
     ${CMAKE_CURRENT_LIST_DIR}/app/FrameAttribution.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/CaveContent.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/CaveDressing.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/app/CaveFlourishes.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/CaveLive.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/BackgroundWorldScanState.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/CrashHandler.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/HangWatchdog.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/AuthoringTools.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/app/DebugOverlays.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/WeatherPreview.h
-    ${CMAKE_CURRENT_LIST_DIR}/app/EffectFrame.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/PlaceMotes.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/app/FrameAudio.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/app/GameAssets.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/BodyKit.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/BodyTuning.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/WorldContentKit.cpp
@@ -48,14 +45,8 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/../luminumbra_common/authoring/PrefabScene.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/UiInputService.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/UiInputRouter.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/app/InputCallbacks.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/app/MenuScreens.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/app/ProcgenPalettes.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/app/PlantVisuals.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/RuntimeRoot.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/app/RuntimeStateRecorder.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/WildlifeLibrary.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/game/WildlifePresentation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/WindowModeControls.cpp
 
     # Core
@@ -71,7 +62,6 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/audio/AudioManagerFactory.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/AudioPropagationSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/AudioSpatialCluster.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/audio/EnvironmentalAudioSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/HrtfSpatializer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/Soundscape.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/ThunderPropagation.cpp
@@ -108,12 +98,9 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/player/FreeCamera.cpp
     ${CMAKE_CURRENT_LIST_DIR}/player/LocalBodyHost.cpp
     ${CMAKE_CURRENT_LIST_DIR}/player/PlayerCommands.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/player/PlayerController.cpp
 
     # Rendering
     ${CMAKE_CURRENT_LIST_DIR}/rendering/ClusteredLights.cpp
-    $<TARGET_OBJECTS:luminumbra_look_model>
-    $<TARGET_OBJECTS:luminumbra_hybrid_rt_gi>
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/GpuFrameArena.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/Timestamps.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/GpuFrameArena.h
@@ -123,7 +110,6 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/CaptureHooks.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/DiagnosticCapture.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/CaptureManifest.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/rendering/CaptureManifestLive.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FarLodSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FarWorldWaterMesh.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FarVolumeRenderMesh.cpp
@@ -156,7 +142,6 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/GeneratedTrees.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/ImpostorBake.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/PixelIo.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/rendering/SceneSurvey.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/LightningBolt.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/Mesh.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/TerrainCoverageCapture.cpp
@@ -249,7 +234,6 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/world/WorldgenOverride.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/WorldgenPreview.cpp
     # ambient-wildlife placement, and the streamed tree/rock/bush scatter
-    ${CMAKE_CURRENT_LIST_DIR}/WorldDressing.cpp
     ${CMAKE_CURRENT_LIST_DIR}/WorldScatter.cpp
     ${CMAKE_CURRENT_LIST_DIR}/WorldScatterContent.cpp
     ${CMAKE_CURRENT_LIST_DIR}/WorldScatterStreamer.cpp
@@ -262,13 +246,33 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/ui/components/common/Button.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ui/components/common/Input.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ui/components/common/Panel.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/ui/components/game/WorldList.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ui/core/UIComponent.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ui/core/UIDataStream.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ui/core/UIHotReload.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ui/core/UIStateManager.cpp
     # RmlUi callback glue. The GL implementation and embedded shaders live in the RHI.
     ${CMAKE_CURRENT_LIST_DIR}/ui/gl3/RmlUi_Renderer_GL3.cpp
+)
+
+# Sources that present the game or read a game session.
+set(CLIENT_GAME_SOURCES
+    ${CMAKE_CURRENT_LIST_DIR}/app/CaveFlourishes.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/DebugOverlays.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/EffectFrame.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/FrameAudio.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/GameAssets.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/InputCallbacks.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/MenuScreens.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/PlantVisuals.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/ProcgenPalettes.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/RuntimeStateRecorder.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/EnvironmentalAudioSystem.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/WildlifePresentation.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/player/PlayerController.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/CaptureManifestLive.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/SceneSurvey.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ui/components/game/WorldList.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/WorldDressing.cpp
 )
 
 # QA scenario-harness sources (the luminumbra_client_qa static library).
@@ -343,7 +347,7 @@ if(MSVC)
 endif()
 
 # GL-free temporal plan admission (shared by both client source sets).
-list(APPEND CLIENT_INTERNAL_SOURCES ${CMAKE_CURRENT_LIST_DIR}/rendering/TemporalAudit.cpp)
+list(APPEND CLIENT_ENGINE_SOURCES ${CMAKE_CURRENT_LIST_DIR}/rendering/TemporalAudit.cpp)
 
 # Share the GL-free lighting implementation with the standalone rendering tests.
 if(NOT TARGET luminumbra_hybrid_lighting)
@@ -361,16 +365,25 @@ if(NOT TARGET luminumbra_hybrid_lighting)
     luminumbra_configure_first_party_target(luminumbra_hybrid_lighting)
     luminumbra_pin_fp_determinism(luminumbra_hybrid_lighting)
 endif()
-list(APPEND CLIENT_INTERNAL_SOURCES
-    $<TARGET_OBJECTS:luminumbra_hybrid_lighting>
+list(APPEND CLIENT_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/LightingSettings.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/LightingReport.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/LightingRuntime.cpp)
 
+# Objects of the shared GL-free libraries above. An OBJECT library does not pass on
+# the objects of another one, so each archive or executable takes them directly.
+set(CLIENT_ENGINE_OBJECTS
+    $<TARGET_OBJECTS:luminumbra_look_model>
+    $<TARGET_OBJECTS:luminumbra_hybrid_rt_gi>
+    $<TARGET_OBJECTS:luminumbra_hybrid_lighting>
+)
+
 # Complete executable source set for legacy consumers that include this file
 # directly.
 set(CLIENT_SOURCES
-    ${CLIENT_INTERNAL_SOURCES}
+    ${CLIENT_ENGINE_SOURCES}
+    ${CLIENT_ENGINE_OBJECTS}
+    ${CLIENT_GAME_SOURCES}
     ${CLIENT_RHI_STARTUP_SOURCES}
     ${CLIENT_QA_SOURCES}
     ${CLIENT_VENDOR_SOURCES}
@@ -402,7 +415,7 @@ if(MINGW)
 endif()
 
 # GL-free capture feature resolution and capability serialization.
-list(APPEND CLIENT_INTERNAL_SOURCES
+list(APPEND CLIENT_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/CaptureFeatureProfile.cpp)
 list(APPEND CLIENT_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/CaptureFeatureProfile.cpp)
