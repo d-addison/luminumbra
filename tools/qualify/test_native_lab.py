@@ -478,7 +478,8 @@ class WindowsGuestControllerTests(unittest.TestCase):
         self.assertEqual(load()[1]["lane"], "windows-msvc")
         command = guest_lab.CommandTransport(transport)
         self.assertEqual(command._exec_argv(["a", "b"]), ["ssh", "guest", "a", "b"])
-        self.assertEqual(command._argv("terminate", pid="7")[-1], "taskkill /F /PID 7")
+        pid = "7"
+        self.assertEqual(command._argv("terminate", pid=pid)[-1], f"taskkill /F /PID {pid}")
 
 
 if __name__ == "__main__":
