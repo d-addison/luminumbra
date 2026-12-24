@@ -4837,11 +4837,14 @@ class TerrainMaterialWiring(unittest.TestCase):
                 self.assertIn(f"vs_out.PropVariation = {variation};", source)
                 self.assertIn("flat vec3 PropStory;", fragment_interface)
                 self.assertIn("flat vec4 PropMarks;", fragment_interface)
+                self.assertIn("flat vec2 PropFire;", fragment_interface)
                 instanced = name == "instanced_mesh.vert"
-                story = "aPropStory" if instanced else "vec3(0.0)"
-                marks = "vec4(aPropMarks, aInstanceMatrix[3].y)" if instanced else "vec4(0.0)"
+                story = "aPropStory.xyz" if instanced else "vec3(0.0)"
+                marks = "vec4(aPropStory.w, aPropMarks.xy, aInstanceMatrix[3].y)" if instanced else "vec4(0.0)"
+                fire = "aPropMarks.zw" if instanced else "vec2(0.0)"
                 self.assertIn(f"vs_out.PropStory = {story};", source)
                 self.assertIn(f"vs_out.PropMarks = {marks};", source)
+                self.assertIn(f"vs_out.PropFire = {fire};", source)
                 self.assertIn("vec4 GroundWeights;", fragment_interface)
                 self.assertIn("float DeepslateWeight;", fragment_interface)
                 if name != "g_buffer.vert":
@@ -6821,7 +6824,16 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         self.assertEqual(fingerprint(without_guard(self.lighting, "LUMIN_DIAG_CONTRIBUTIONS")),
                          0x5275941418c4d8e0)
         self.assertEqual(fingerprint(without_guard(self.fragment, "LUMIN_DIAG_SURFACE")),
-                         0x7a966ebb20b6b510)
+                         0x0be6299a8db36d72)
+
+    def test_live_prop_fire_reaches_cached_instances(self):
+        source = read(ROOT / "src/luminumbra_client/rendering/passes/GBufferPass.cpp")
+        refresh = block(source, "void GBufferPass::refresh_prop_fire(")
+        self.assertIn("ApplyPropFire(cp.surface, registry, cp.entity, cp.authored_state);", refresh)
+        self.assertRegex(source, r"prepare_static_props\([^;]*;[^{}]*(?:\{[^{}]*)?refresh_prop_fire\(registry\);")
+        # Slots index the final cache, so a slot is recorded with its entry.
+        self.assertRegex(source, r"if \(cp\.live_fire\)\s+m_fireProps\.push_back\(m_staticPropCache\.size\(\)\);"
+                                 r"\s+m_staticPropCache\.push_back\(cp\);")
 
     def test_twilight_mist_density_retains_one_day_envelope(self):
         aerial = read(ROOT / "res/shaders/volumetric_lighting.frag")

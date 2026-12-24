@@ -1,3 +1,4 @@
+#include "rendering/PropFireState.h"
 #include "rendering/PropSurface.h"
 #include "rendering/RenderFrameTypes.h"
 #include "rendering/SnowCoverModel.h"
@@ -266,6 +267,51 @@ TEST(SurfaceDetail, StaticFinishUsesNearestBoundsAndRetainsOtherLayers) {
     material->finish.kind = Kind::Coat;
     EXPECT_EQ(SelectStaticFinish(draw, {}).kind, Kind::Coat);
     EXPECT_EQ(SelectStaticFinish(draw, {}).layer_scale, 1);
+}
+
+TEST(SurfaceState, SnowIsTheFreezingSignAndZoneIdsAreStable) {
+    EXPECT_EQ(FreezingFromSnow(0), 0);
+    EXPECT_EQ(FreezingFromSnow(kNan), 0);
+    EXPECT_GT(FreezingFromSnow(.3f), 0);
+    EXPECT_EQ(FreezingFromSnow(1), 1);
+    // The published FNV-1a vectors keep grime identical on every platform.
+    EXPECT_EQ(ZoneId(""), 0x811c9dc5u);
+    EXPECT_EQ(ZoneId("a"), 0xe40c292cu);
+    EXPECT_NE(ZoneId("wall"), ZoneId("roof"));
+}
+
+TEST(SurfaceState, LiveFireReachesTheInstanceAndCharOutlivesTheFlame) {
+    using namespace Luminumbra::Components;
+    entt::registry registry;
+    const auto entity = registry.create();
+    StaticInstanceSurface surface;
+    const auto bytes = [&] {
+        return std::bit_cast<std::array<std::uint8_t, 2>>(surface.story.reserved);
+    };
+    EXPECT_FALSE(ApplyPropFire(surface, registry, entity));
+    EXPECT_EQ(surface.story.reserved, 0) << "an untouched prop keeps the neutral bytes";
+    EXPECT_FALSE(ApplyPropFire(surface, registry, entity, {.5f, .25f, 0}));
+    EXPECT_NEAR(bytes()[0], 128, 1);
+    EXPECT_NEAR(bytes()[1], 64, 1);
+
+    auto& fuel = registry.emplace<CombustibleComponent>(entity);
+    auto& prop = registry.emplace<PropCombustionComponent>(entity);
+    fuel.set_state(BurnState::Burning);
+    prop.heat_milli = 1000;
+    prop.char_milli = 600;
+    EXPECT_TRUE(ApplyPropFire(surface, registry, entity));
+    const auto burning = bytes();
+    EXPECT_GT(burning[0], 0);
+    EXPECT_GT(burning[1], 0);
+    fuel.set_state(BurnState::Burnt);
+    prop.heat_milli = 0;
+    prop.char_milli = 1000;
+    EXPECT_TRUE(ApplyPropFire(surface, registry, entity));
+    EXPECT_GE(bytes()[0], burning[0]);
+    EXPECT_EQ(bytes()[1], 0) << "a cold prop must stop glowing";
+    prop.char_milli = 0;
+    EXPECT_TRUE(ApplyPropFire(surface, registry, entity, {1, 0, 0}));
+    EXPECT_EQ(bytes()[0], 255) << "authored char is the floor";
 }
 
 TEST(SurfaceState, InvalidMeasurementsCannotInjectNonFiniteValues) {

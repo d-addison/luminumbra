@@ -27,6 +27,7 @@ uniform sampler2D u_baseColor;
 uniform bool u_mipDebug = false;
 uniform float u_snowCover = 0.0; // the lighting pass snows only surfaces without authored data
 uniform float u_firstMip;
+uniform vec4 u_propState = vec4(0.0); // live char, ember glow, grime darkening, grime matting
 uniform sampler2D u_metallicRoughness;
 uniform sampler2D u_normalMap;
 uniform sampler2D u_occlusion;
@@ -189,11 +190,15 @@ void main() {
     float side = u_doubleSided != 0 && !gl_FrontFacing ? -1.0 : 1.0;
     propDeposits(worldPosition, side * normalize(worldNormal).y, ao, metallic,
                  u_propStory, u_propMarks, albedo, roughness);
+    albedo *= 1.0 - u_propState.z;
+    roughness += (1.0 - roughness) * u_propState.w;
+    vec3 ember = propFire(worldPosition, u_propState.xy, albedo, roughness, metallic);
     gAlbedoRoughness = vec4(albedo, roughness);
     gMetallicAO = vec2(metallic, ao);
     applySurfaceWeather(gAlbedoRoughness, worldPosition,
                         normalize(worldNormal).y * (u_doubleSided != 0 && !gl_FrontFacing ? -1.0 : 1.0),
                         ao, u_surfaceResponse, 1.0, false);
+    applyFrozenWater(gAlbedoRoughness, gMetallicAO.x, worldPosition, side * normal.y);
     // Same colour, slope and roof rules as snow on the ground in lighting_pass.frag.
     float snow = u_snowCover > 0.001 ? localSnowCover(u_snowCover, worldPosition, normal.y) : 0.0;
     if (snow > 0.0) {
@@ -209,7 +214,7 @@ void main() {
     }
     // The first static profile has no temporal history; its caller refuses TAAU.
     gMotionVector = vec2(0.0);
-    gAuthoredSurface = vec4(sharedTile ? vec3(0.0) : texture(u_emissive, sampleUv(4)).rgb * u_emissiveFactor,
+    gAuthoredSurface = vec4(sharedTile ? vec3(0.0) : texture(u_emissive, sampleUv(4)).rgb * u_emissiveFactor + ember * (1.0 - snow),
                             authoredTag(SurfaceFinish(0u, 0u)) + u_glowResponse);
     // A finish tag replaces the glow response lane; finish materials keep the authored factor.
     // Under settled snow the coat, film or sheen is buried.

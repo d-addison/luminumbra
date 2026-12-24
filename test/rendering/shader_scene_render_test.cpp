@@ -1040,6 +1040,39 @@ TEST_F(ShaderScene, MaterialLinearReferenceAndOcclusionBlend) {
     EXPECT_LT(dusting[0], snowy[0]);
     glUniform1f(Uniform("u_snowCover"), 0);
     EXPECT_EQ(tile(1, 1, 0, 0), dry);
+    // Fire: char alone darkens and mattes, embers emit, and zero is untouched.
+    const auto unlit = readTarget(GL_COLOR_ATTACHMENT5);
+    glUniform4f(Uniform("u_propState"), 1, 0, 0, 0);
+    const auto charred = tile(1, 1, 0, 0);
+    EXPECT_LT(charred[0], .17f);
+    EXPECT_NEAR(charred[3], .95f, 1e-3f);
+    EXPECT_EQ(readTarget(GL_COLOR_ATTACHMENT5), unlit) << "cold char must not glow";
+    glUniform4f(Uniform("u_propState"), 1, 1, 0, 0);
+    tile(1, 1, 0, 0);
+    const auto glowing = readTarget(GL_COLOR_ATTACHMENT5);
+    EXPECT_GT(glowing[0], unlit[0] + .1f);
+    EXPECT_GT(glowing[0] - unlit[0], glowing[2] - unlit[2]) << "embers are red to orange";
+    glUniform4f(Uniform("u_propState"), 0, 0, .2f, .5f);
+    const auto grimy = tile(1, 1, 0, 0);
+    EXPECT_NEAR(grimy[0], dry[0] * .8f, 1e-3f);
+    EXPECT_NEAR(grimy[3], dry[3] + (1 - dry[3]) * .5f, 1e-3f);
+    glUniform4f(Uniform("u_propState"), 0, 0, 0, 0);
+    EXPECT_EQ(tile(1, 1, 0, 0), dry);
+    // Frozen water: ice is smooth, frost is pale; both need cold and open sky.
+    glUniform1f(Uniform("u_surfaceCold"), 1);
+    EXPECT_EQ(tile(1, 1, 0, 0), dry) << "a dry prop has nothing to freeze";
+    const auto ice = tile(1, 0, 1, 0);
+    EXPECT_LT(ice[3], .2f);
+    const auto frost = tile(1, 0, 0, 1);
+    EXPECT_GT(frost[2], dry[2] + .1f);
+    EXPECT_GT(frost[3], ice[3]);
+    glUniform4f(Uniform("u_surfaceRoof"), -1, -1, 2, 1);
+    glUniform1f(Uniform("u_surfaceCold"), 0);
+    const auto sheltered = tile(1, 0, 0, 1);
+    glUniform1f(Uniform("u_surfaceCold"), 1);
+    EXPECT_EQ(tile(1, 0, 0, 1), sheltered) << "no frost forms under a roof";
+    glUniform1f(Uniform("u_surfaceCold"), 0);
+    glUniform4f(Uniform("u_surfaceRoof"), 0, 0, 0, 0);
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
     ASSERT_FALSE(HasFatalFailure());
     ResetTargets();
@@ -1456,6 +1489,8 @@ void ShaderScene::ShrubLeafReflectanceCutoutAndScaledNormals() {
                           reinterpret_cast<const void*>(3 * sizeof(float)));
     glVertexAttrib3f(1, 1, 1, 1);
     glVertexAttrib3f(7, 1, 1, 1);
+    glVertexAttrib4f(10, 0, 0, 0, 0); // an unbound vec4 would read one in w
+    glVertexAttrib4f(11, 0, 0, 0, 0);
     glGenFramebuffers(1, &framebuffer);
     glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
     glGenTextures(static_cast<GLsizei>(attachments.size()), attachments.data());

@@ -43,11 +43,26 @@ struct PropVariationRanges {
     }
 };
 
+// Live surface state from the simulation, unlike the authored variation above.
+// Zero leaves the material alone. Grime is soot or soil the prop picked up.
+struct PropSurfaceState {
+    float char_fraction = 0;
+    float ember_glow = 0;
+    float grime = 0;
+
+    [[nodiscard]] constexpr bool Valid() const {
+        const auto unit = [](float value) { return value >= 0 && value <= 1; };
+        return unit(char_fraction) && unit(ember_glow) && unit(grime);
+    }
+    bool operator==(const PropSurfaceState&) const = default;
+};
+
 // Optional client component alongside StaticMeshComponent, also accepted by StaticScene.
 struct PropAppearance {
     PropVariationRanges ranges{};
     std::uint64_t seed = 0;
     Props::StoryPlacement story{};
+    PropSurfaceState surface{};
 
     // Cosmetic placements reconstruct initial wear from their stable seed.
     // Leave the default constructor neutral for parts without a story.
@@ -58,12 +73,15 @@ struct PropAppearance {
         base.age = static_cast<std::uint8_t>(initial.edgeWear * 32.f);
         base.neglect = static_cast<std::uint8_t>(initial.dirt * 32.f);
         base.flags = Props::StoryState::decay;
-        return {ranges, seed, {base, placement_tick}};
+        return {ranges, seed, {base, placement_tick}, {}};
     }
 
     [[nodiscard]] constexpr PropVariation Sample() const {
         if (!story.base.Valid()) {
             throw std::invalid_argument("Invalid prop story flags or padding");
+        }
+        if (!surface.Valid()) {
+            throw std::invalid_argument("Prop surface state outside the unit interval");
         }
         return ranges.Sample(seed);
     }

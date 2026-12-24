@@ -1624,6 +1624,22 @@ projected role stamps pass the sampled story to `AppendPartDecals`.
 Damage weights cracks and repairs, and `FractureWeight()` exposes the
 same fraction to visual fracture or morph consumers.
 
+### Fire, frost and grime
+
+`PropAppearance::surface` holds a charred fraction, an ember glow and an edge
+grime amount, each from 0 to 1. Zero leaves the finish unchanged. Char spreads
+from patches until it covers the prop. Embers show through its cracks and add
+light to the emissive target. An entity with `CombustibleComponent` and
+`PropCombustionComponent` also takes both values from the running fire, never
+below the authored amounts. The renderer only reads fire state. The packed
+copy uses the two spare story bytes on the GPU; saved stories keep them zero.
+
+Static draws add the grime amount at a strength fixed by the material id, so
+neighbouring wall zones do not match. While snow lies on the ground, surface
+films freeze: standing water turns to smooth ice and damp pores to pale frost.
+Both need open sky and an upward face, and lying snow covers them. No ambient
+temperature reaches the renderer yet, so snow cover stands in for freezing air.
+
 ## Edge wear, grime and layering {#prop-kit-wear}
 
 Kit props can draw procedural wear from the baked channel described in

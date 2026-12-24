@@ -609,6 +609,7 @@ TEST_F(StaticSceneTest, CompleteReplacementCommitsOnceAndRemovesAbsentInstances)
     ASSERT_EQ(old->draws.size(), 4u);
     instances.resize(1);
     instances[0].appearance = PropAppearance::Cosmetic({}, 7, 17);
+    instances[0].appearance.surface = {.5f, .25f, .75f};
     instances[0].placement[13] = 3;
     instances[0].locals[0].local[12] += 7;
     scene.ReplaceAll(instances, 1);
@@ -620,8 +621,13 @@ TEST_F(StaticSceneTest, CompleteReplacementCommitsOnceAndRemovesAbsentInstances)
     for (const auto& draw : next->draws) {
         EXPECT_EQ(draw.story, instances[0].appearance.story);
         EXPECT_EQ(draw.story_origin_y, 3);
+        EXPECT_EQ(draw.surface, instances[0].appearance.surface);
     }
     EXPECT_EQ(old->draws[0].story, Luminumbra::Props::StoryPlacement{});
+    EXPECT_EQ(old->draws[0].surface, PropSurfaceState{});
+    instances[0].appearance.surface.char_fraction = 2;
+    EXPECT_THROW(scene.ReplaceAll(instances, 2), std::exception);
+    EXPECT_EQ(scene.Snapshot(), next) << "invalid char must not change the scene";
     scene.ReplaceAll({}, 2);
     EXPECT_TRUE(scene.Snapshot()->draws.empty());
     EXPECT_EQ(old->draws.size(), 4u);

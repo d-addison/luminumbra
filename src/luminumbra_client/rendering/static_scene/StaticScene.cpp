@@ -214,6 +214,7 @@ std::shared_ptr<const StaticDrawSnapshot> PlaceStaticDraws(const StaticDrawSnaps
         draw.variation = variation;
         draw.story = appearance.story;
         draw.story_origin_y = transform[3].y;
+        draw.surface = appearance.surface;
     }
     return snapshot;
 }
@@ -363,6 +364,7 @@ struct StaticScene::Impl {
         std::map<std::string, glm::dmat4> local_overrides;
         PropVariation variation{};
         Props::StoryPlacement story{};
+        PropSurfaceState surface{};
     };
     using Instances = std::map<std::string, Instance>;
     struct State {
@@ -440,7 +442,8 @@ struct StaticScene::Impl {
                                                bounds,
                                                instance.variation,
                                                instance.story,
-                                               instance.placement[3].y});
+                                               instance.placement[3].y,
+                                               instance.surface});
                 }
             }
         }
@@ -464,7 +467,7 @@ void StaticScene::Replace(const std::string& instance_id,
             "Invalid static scene instance");
     auto instances = m_impl->state->instances;
     instances[instance_id] = {
-        std::move(prefab), Matrix(placement), {}, appearance.Sample(), appearance.story};
+        std::move(prefab), Matrix(placement), {}, appearance.Sample(), appearance.story, appearance.surface};
     m_impl->Commit(std::move(instances));
 }
 void StaticScene::UpdateLocalMatrices(std::span<const StaticLocalMatrixUpdate> updates,
@@ -509,7 +512,8 @@ void StaticScene::ReplaceAll(std::span<const StaticInstanceDescription> descript
                                 Matrix(description.placement),
                                 {},
                                 description.appearance.Sample(),
-                                description.appearance.story};
+                                description.appearance.story,
+                                description.appearance.surface};
         for (const auto& local : description.locals)
             Require(instance.local_overrides.emplace(local.node_id, Matrix(local.local)).second,
                     "Duplicate complete static node");

@@ -227,6 +227,7 @@ in VS_OUT {
     flat vec3 PropVariation;
     flat vec3 PropStory;
     flat vec4 PropMarks;
+    flat vec2 PropFire;
     vec3 Tint;         // per-instance albedo tint (1,1,1 = no-op)
     vec3 PrevWorldPos; //  TAAU: world pos with PREVIOUS-frame wind sway (== WorldPos for static)
     vec3 FarRelativeWorldPos; // ladder-only, unbiased and never view-rotated
@@ -966,6 +967,8 @@ void main()
     float propSide = u_staticDoubleSided == 1 && !gl_FrontFacing ? -1.0 : 1.0;
     propDeposits(fs_in.WorldPos, propSide * normalize(fs_in.WorldNormal).y, ao, metallic,
                  fs_in.PropStory, fs_in.PropMarks, albedo, roughness);
+    vec3 ember = propFire(fs_in.WorldPos, fs_in.PropFire, albedo, roughness, metallic);
+    if (ember.r > 0.0) gAuthoredSurface = vec4(gAuthoredSurface.rgb + ember, max(gAuthoredSurface.a, 1.0));
     if (lodMasked()) discard;
     gAlbedoRoughness = vec4(albedo * fs_in.Tint, roughness);
     if (fs_in.MaterialID != 200u) {

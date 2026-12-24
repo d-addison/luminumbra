@@ -240,6 +240,7 @@ public:
     // must use registry.patch/replace so EnTT emits its component update signal.
     // Returns the number of instances rebuilt (zero for an unchanged registry).
     std::size_t prepare_static_props(entt::registry& registry, bool frozen = false);
+    void refresh_prop_fire(const entt::registry& registry);
     // Read-only diagnostic; the pointer remains valid until the next cache rebuild.
     const glm::mat4* cached_static_prop_model(entt::entity entity) const;
 
@@ -365,6 +366,8 @@ private:
         glm::vec3 position; // transform.position (distance + sphere center)
         StaticInstanceSurface surface;
         std::uint64_t placement_tick = 0;
+        PropSurfaceState authored_state; // floor under the live fire below
+        bool live_fire = false;          // read the fire simulation every frame
         float maxScale = 1.0f;          // largest model basis length for the cull radius
         std::uint64_t baseMeshHash = 0; // fnv64(meshPath) — resolve memo / group key seed
         std::uint32_t pathIndex = 0;    // index into m_propMeshPaths (stable storage)
@@ -437,6 +440,7 @@ private:
     std::vector<std::string> m_propMeshPaths;           // interned unique mesh paths
     std::size_t m_staticPropCachePopulation = SIZE_MAX; // invalidation signal
     void build_static_prop_cache(entt::registry& registry);
+    std::vector<std::size_t> m_fireProps; // cache slots with live fire
 
     // Reused across frames (avoid per-frame unordered_map / vector reallocation).
     // A group's mesh / drawPath / basePath / material are fixed by its key, so we

@@ -364,15 +364,15 @@ TEST(DiagnosticAttribution, DefaultShaderTextIsUnchangedWithoutTheVariant) {
     // The default path projects both poses into unjittered render pixels.
     // Distant cutout leaves are roughened.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/g_buffer.frag"))),
-              0x425cafde68dc31ddull);
+              0x9b5f188670dbc6a7ull);
     // Foliage separates diffuse sky attenuation from direct cloud shadows and emits sway
     // in render pixels.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/foliage.frag"))),
               0x75bc6535f9c1e040ull);
-    EXPECT_EQ(SourceHash(Read("res/shaders/skinned_mesh.vert")), 0x63c6e0b4ee37f6e8ull);
+    EXPECT_EQ(SourceHash(Read("res/shaders/skinned_mesh.vert")), 0x7e4c569dd296b74full);
     EXPECT_EQ(SourceHash(Read("res/shaders/shadow_map.vert")), 0x4d547f89a90cfd03ull);
     // Instanced leaves sample the seasonal ramp at the world-space root and carry story inputs.
-    EXPECT_EQ(SourceHash(Read("res/shaders/instanced_mesh.vert")), 0x18e3beac741bdd52ull);
+    EXPECT_EQ(SourceHash(Read("res/shaders/instanced_mesh.vert")), 0xf0a40727eb65ae41ull);
     Contains(Body(TargetSources(), "void CreateGBufferTargets("), "Rhi::create_gbuffer(");
     const auto adapter = Read(kGBufferAdapter);
     const auto create = Body(adapter, "void create_gbuffer(");
@@ -3471,7 +3471,7 @@ TEST(DiagnosticAttribution, AuthoredSurfacesAttributeImmutableMeshesAtTheOrigina
     // Includes specular AA roughness widening, finish glow bloom threshold, authored variation
     // uniform, story state, baked wear path, the brushed finish isotropic fallback at UV poles and
     // settled snow.
-    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(fragment)), 0x1608ebf7a2f07a6full);
+    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(fragment)), 0xce07ee70fe0d4446ull);
     Contains(fragment,
              "#ifdef LUMIN_DIAG_IDS\nlayout (location = 6) out uvec4 gDiagnosticIds;\n"
              "uniform uvec4 u_diagnosticIds;\n#endif");

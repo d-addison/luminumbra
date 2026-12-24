@@ -3065,6 +3065,8 @@ TEST(RenderSmokeTest, ProceduralLeafHasACutoutAndConsistentAlbedo) {
         glVertexAttrib4fv(3 + column, value.data());
     }
     glVertexAttrib3f(7, 1, 1, 1);
+    glVertexAttrib4f(10, 0, 0, 0, 0); // an unbound vec4 would read one in w
+    glVertexAttrib4f(11, 0, 0, 0, 0);
     glUseProgram(program);
     SetMat4Identity(program, "view");
     SetMat4Identity(program, "projection");
@@ -3794,6 +3796,8 @@ TEST(RenderSmokeTest, DistantLeafCardsLoseTheirMirrorShine) {
     glVertexAttrib3f(1, 0, 0, 1);
     glVertexAttrib2f(2, 0.5f, 0.5f);
     glVertexAttrib3f(7, 1, 1, 1);
+    glVertexAttrib4f(10, 0, 0, 0, 0); // an unbound vec4 would read one in w
+    glVertexAttrib4f(11, 0, 0, 0, 0);
     for (GLuint attribute = 8; attribute < 12; ++attribute)
         glVertexAttrib4f(attribute, 0, 0, 0, 0);
     constexpr float glossy = 0.3f;
@@ -11630,6 +11634,8 @@ public:
                     glVertexAttrib4fv(3 + column, &value[0]);
                 }
                 glVertexAttrib3f(7, 1, 1, 1);
+                glVertexAttrib4f(10, 0, 0, 0, 0); // an unbound vec4 would read one in w
+                glVertexAttrib4f(11, 0, 0, 0, 0);
             } else {
                 glVertexAttribI4ui(3, 0, 0, 0, 0);
                 glVertexAttrib4f(4, 1, 0, 0, 0);

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <string_view>
 
 namespace Luminumbra::Rendering::SurfaceStateModel {
 
@@ -40,6 +41,12 @@ struct ColdExposure {
     float pores = 0;
 };
 
+// Lying snow is the renderer's only sign of freezing air. A thin cover
+// already implies it, and no snow means no frost.
+[[nodiscard]] inline float FreezingFromSnow(float snow_cover) {
+    return Smooth(4.f * Unit(snow_cover));
+}
+
 struct FrozenCover {
     float snow = 0;
     float frost = 0;
@@ -64,6 +71,14 @@ struct SurfaceModulation {
     float roughness_gain = 0; // fraction of remaining headroom to matte
     float char_fraction = 0;
 };
+
+// FNV-1a, so a named material keeps its zone in every build.
+[[nodiscard]] constexpr std::uint32_t ZoneId(std::string_view material) {
+    std::uint32_t hash = 2166136261u;
+    for (const char character : material)
+        hash = (hash ^ static_cast<unsigned char>(character)) * 16777619u;
+    return hash;
+}
 
 // Zone IDs are stable across UV seams, LODs and frames. Integer mixing keeps
 // neighbouring zones distinct without noise textures or a mutable RNG.

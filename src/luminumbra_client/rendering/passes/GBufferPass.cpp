@@ -21,6 +21,7 @@
 #include "../FarLodSystem.h"
 #include "../FarWorldRenderer.h"
 #include "../PassShaderLayouts.h"      // enumerable ExpectedLayout registry
+#include "../PropFireState.h"
 #include "../RenderResourceRegistry.h" // /: registry-owned G-buffer
 #include "../TerrainAnchor.h"
 #include "../TreeLod.h" // tree rendering: per-instance distance LOD mesh selection (render-only)
@@ -1555,6 +1556,10 @@ std::size_t GBufferPass::prepare_static_props(entt::registry& registry, bool fro
         registry.on_construct<PropAppearance>().connect<&StaticPropCacheEvents::Changed>();
         registry.on_update<PropAppearance>().connect<&StaticPropCacheEvents::Changed>();
         registry.on_destroy<PropAppearance>().connect<&StaticPropCacheEvents::Changed>();
+        registry.on_construct<Components::PropCombustionComponent>()
+            .connect<&StaticPropCacheEvents::Changed>();
+        registry.on_destroy<Components::PropCombustionComponent>()
+            .connect<&StaticPropCacheEvents::Changed>();
         registry.on_construct<Components::TransformComponent>()
             .connect<&StaticPropCacheEvents::TransformChanged>();
         registry.on_update<Components::TransformComponent>()
@@ -1583,6 +1588,15 @@ std::size_t GBufferPass::prepare_static_props(entt::registry& registry, bool fro
     preparation.staticProps = *events;
     preparation.staticPropsRevision = (*events)->revision;
     return m_staticPropCache.size();
+}
+
+// Fire advances in place every tick without a component signal, so read the few
+// combustible props here instead of rebuilding the cache.
+void GBufferPass::refresh_prop_fire(const entt::registry& registry) {
+    for (const auto slot : m_fireProps) {
+        auto& cp = m_staticPropCache[slot];
+        ApplyPropFire(cp.surface, registry, cp.entity, cp.authored_state);
+    }
 }
 
 const glm::mat4* GBufferPass::cached_static_prop_model(entt::entity entity) const {
@@ -1652,6 +1666,7 @@ void GBufferPass::build_static_prop_cache(entt::registry& registry) {
     auto view =
         registry
             .view<const Components::TransformComponent, const Components::StaticMeshComponent>();
+    m_fireProps.clear();
     m_staticPropCache.reserve(view.size_hint());
     for (auto entity : view) {
         auto const& transform = view.get<const Components::TransformComponent>(entity);
@@ -1686,7 +1701,14 @@ void GBufferPass::build_static_prop_cache(entt::registry& registry) {
             cp.surface.variation = appearance->Sample();
             cp.surface.story = appearance->story.base;
             cp.placement_tick = appearance->story.placement_tick;
+            cp.authored_state = appearance->surface;
+            cp.surface.variation.dirt =
+                std::max(cp.surface.variation.dirt, appearance->surface.grime);
         }
+        cp.live_fire = ApplyPropFire(cp.surface, registry, entity, cp.authored_state);
+        // Embers need the emission target before the first one glows.
+        if (cp.live_fire || cp.authored_state.ember_glow > 0)
+            m_mesh_preparation->needsEmission = true;
         //  impostor classification (once here; the per-frame loop must not string-search the far
         //  field).
         cp.authoredTree = bp.starts_with("game-assets/tree-small-02/");
@@ -1739,6 +1761,8 @@ void GBufferPass::build_static_prop_cache(entt::registry& registry) {
         cp.materialId = mesh_info.materialId;
         if (cp.impostorTree && cp.authoredTree)
             m_mesh_preparation->roots.Include(cp.position);
+        if (cp.live_fire)
+            m_fireProps.push_back(m_staticPropCache.size());
         m_staticPropCache.push_back(cp);
     }
     // Canonical content order: matrix components, base path, then material. This is
@@ -2210,6 +2234,8 @@ template<class Batch, class CachedProp>
 void ApplyPropCosmeticDecay(Batch& batch, const CachedProp& cp, std::uint64_t world_tick) {
     // Selection can reuse an unchanged prefix. Resolve from the cached base
     // even then, so advancing or rewinding the clock never compounds wear.
+    if (cp.live_fire)
+        batch.surfaces[batch.selection.size() - 1].story = cp.surface.story;
     if (cp.surface.story.flags & Props::StoryState::decay) {
         batch.surfaces[batch.selection.size() - 1].story =
             Props::CosmeticDecay(cp.placement_tick, world_tick, cp.surface.story);
@@ -2541,6 +2567,8 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
         static_proj[2][1] += static_taau_jit.y;
     }
     prepare_static_props(registry, ctx.frozen_replay);
+    if (!ctx.frozen_replay)
+        refresh_prop_fire(registry);
     // Group by the resolved mesh after per-instance selection. Keep material
     // lookup on the base path so every level retains its bark/leaf textures.
     const glm::vec3 cameraPos = camera.Position;

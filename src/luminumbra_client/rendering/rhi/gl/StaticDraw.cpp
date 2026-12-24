@@ -639,6 +639,16 @@ void submit(const auto& batch,
                     story.FractureWeight(),
                     story.flags / 255.f,
                     Value(draw.story_origin_y));
+        // Every part of one material gets its own share of the grime.
+        const auto& state = draw.surface;
+        const auto zone = SurfaceStateModel::Modulate(
+            SurfaceStateModel::ZoneId(draw.material_id), state.grime, 0, 0);
+        set_uniform(program,
+                    "u_propState",
+                    state.char_fraction,
+                    state.ember_glow,
+                    1.f - zone.albedo_scale,
+                    zone.roughness_gain);
         set_uniform(program, "u_hasWearBake", prepared.mesh->has_wear ? 1 : 0);
         const auto& wear = material.wear;
         // Library tiles can use world-space tint without a baked wear channel.
