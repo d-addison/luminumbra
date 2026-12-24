@@ -3,6 +3,7 @@
 
 #include "../support/GameSessionTestWorld.h"
 
+#include "luminumbra_client/session/PlayTogether.h"
 #include "luminumbra_client/session/SessionCredentials.h"
 #include "luminumbra_client/session/SessionVisit.h"
 #include "luminumbra_common/net/LockstepSession.h"
@@ -18,6 +19,7 @@
 #include <functional>
 #include <iterator>
 #include <memory>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -28,6 +30,10 @@ namespace fs = std::filesystem;
 namespace Net = Luminumbra::Net;
 namespace Server = Luminumbra::Server;
 namespace Support = Luminumbra::TestSupport;
+using Luminumbra::Client::DescribeVisitFailure;
+using Luminumbra::Client::PlayStage;
+using Luminumbra::Client::PlayTogether;
+using Luminumbra::Client::PlayTogetherConfig;
 using Luminumbra::Client::SessionCredentials;
 using Luminumbra::Client::SessionVisit;
 using Luminumbra::Client::VisitFailure;
@@ -343,4 +349,155 @@ TEST_F(SessionVisitTest, AHostWithAnotherWorldIsRefusedByName) {
     EXPECT_EQ(visit.failure(), VisitFailure::Refused);
     EXPECT_EQ(visit.refusal(), Refusal::Incompatible);
 }
+
+class PlayTogetherTest : public SessionVisitTest {
+protected:
+    PlayTogetherConfig Config(const char* player) const {
+        PlayTogetherConfig config;
+        config.world = World();
+        config.directory = root.path() / player;
+        config.listen = "127.0.0.1";
+        return config;
+    }
+    bool Until(PlayTogether& play, PlayStage stage) const {
+        return SessionVisitTest::Until([&] {
+            play.Poll();
+            return play.stage() == stage;
+        });
+    }
+    // What the browser shows for `host`.
+    Net::BrowserServer Row() const {
+        const auto status = host.status();
+        Net::BrowserServer row;
+        row.server.endpoint = "127.0.0.1:" + std::to_string(status.port);
+        row.server.max_players = 4;
+        row.server.identity.protocol_version = Net::kSessionDiscoveryProtocol;
+        row.server.identity.seed = status.seed;
+        row.server.identity.preset = status.preset;
+        return row;
+    }
+};
+
+TEST_F(PlayTogetherTest, AHostedWorldIsSavedAndCanBeHostedAgain) {
+    PlayTogether play(Config("me"));
+    ASSERT_TRUE(play.HostNew("Our valley", "a word", "default")) << play.notice();
+    EXPECT_FALSE(play.HostNew("Another", "", "")) << "one world at a time";
+    ASSERT_TRUE(Until(play, PlayStage::Playing)) << play.notice();
+    EXPECT_TRUE(play.hosting());
+    EXPECT_EQ(play.host_status().players, 1u);
+    const auto first = play.host_status();
+    ASSERT_NE(play.visit().world(), nullptr);
+    play.Leave();
+    ASSERT_TRUE(Until(play, PlayStage::Idle));
+    EXPECT_EQ(play.notice(), "");
+    EXPECT_FALSE(play.hosting());
+    play.visit().Clear();
+
+    ASSERT_TRUE(play.HostSaved(first.world_id)) << play.notice();
+    ASSERT_TRUE(Until(play, PlayStage::Playing)) << play.notice();
+    EXPECT_EQ(play.host_status().world_id, first.world_id);
+    EXPECT_EQ(play.host_status().seed, first.seed);
+    play.Shutdown();
+    EXPECT_EQ(play.stage(), PlayStage::Idle);
+    EXPECT_EQ(play.visit().world(), nullptr);
+}
+
+TEST_F(PlayTogetherTest, AHostThatCannotStartSaysWhy) {
+    Host();
+    auto config = Config("me");
+    config.port = host.status().port;
+    PlayTogether play(std::move(config));
+    ASSERT_TRUE(play.HostNew("Our valley", "1", "default"));
+    ASSERT_TRUE(Until(play, PlayStage::Idle));
+    EXPECT_NE(play.notice().find("in use"), std::string::npos) << play.notice();
+    EXPECT_FALSE(play.HostNew("two\nlines", "1", "default"));
+    EXPECT_NE(play.notice(), "");
+    EXPECT_FALSE(play.HostSaved(""));
+}
+
+TEST_F(PlayTogetherTest, ALaterStartReturnsAndAForgottenPlayerCanBeSomebodyNew) {
+    Host();
+    {
+        PlayTogether play(Config("me"));
+        ASSERT_TRUE(play.Join(Row())) << play.notice();
+        ASSERT_TRUE(Until(play, PlayStage::Playing)) << play.notice();
+        EXPECT_FALSE(play.hosting());
+        EXPECT_FALSE(play.visit().returning());
+        play.Shutdown();
+    }
+    PlayTogether play(Config("me"));
+    ASSERT_TRUE(play.Join(Row()));
+    EXPECT_TRUE(play.visit().returning());
+    ASSERT_TRUE(Until(play, PlayStage::Playing)) << play.notice();
+    play.Cancel();
+    ASSERT_TRUE(Until(play, PlayStage::Idle));
+    play.visit().Clear();
+
+    // A restarted host starts without the players of the last one.
+    const auto before = host.status();
+    host.Stop();
+    Host(before.port, before.world_id);
+    ASSERT_TRUE(play.Join(Row()));
+    ASSERT_TRUE(Until(play, PlayStage::Idle));
+    EXPECT_EQ(play.notice(), DescribeVisitFailure(VisitFailure::Refused, Refusal::Credential, {}));
+    ASSERT_TRUE(play.CanJoinAsNewPlayer());
+    ASSERT_TRUE(play.JoinAsNewPlayer());
+    EXPECT_EQ(play.notice(), "");
+    ASSERT_TRUE(Until(play, PlayStage::Playing)) << play.notice();
+    play.Shutdown();
+}
+
+TEST_F(PlayTogetherTest, ATypedAddressIsJoinedOnceItAnswers) {
+    std::vector<Net::BrowserServer> rows;
+    const auto list = [&]() -> const std::vector<Net::BrowserServer>& {
+        return rows;
+    };
+    PlayTogether play(Config("me"));
+    EXPECT_FALSE(play.JoinAddress("my friend", list));
+    EXPECT_NE(play.notice(), "");
+    EXPECT_FALSE(play.JoinAddress("8.8.8.8:24642", list));
+    EXPECT_EQ(play.notice(), DescribeVisitFailure(VisitFailure::Refused, Refusal::Unprotected, {}));
+
+    const auto start = PlayTogether::Clock::now();
+    ASSERT_TRUE(play.JoinAddress("127.0.0.1:9", list, start));
+    play.Poll(start + std::chrono::seconds(1));
+    EXPECT_EQ(play.stage(), PlayStage::Asking);
+    play.Poll(start + std::chrono::minutes(1));
+    EXPECT_EQ(play.stage(), PlayStage::Idle);
+    EXPECT_EQ(play.notice(), DescribeVisitFailure(VisitFailure::Unreachable, Refusal::None, {}));
+
+    Host();
+    const auto answer = Row();
+    auto silent = answer;
+    silent.server.max_players = 0;
+    rows = {silent};
+    EXPECT_FALSE(play.Join(silent)) << "its world is not known yet";
+    ASSERT_TRUE(play.JoinAddress(answer.server.endpoint, list));
+    play.Poll();
+    EXPECT_EQ(play.stage(), PlayStage::Asking);
+    rows = {answer};
+    ASSERT_TRUE(Until(play, PlayStage::Playing)) << play.notice();
+    play.Shutdown();
+
+    auto old = answer;
+    old.server.identity.protocol_version = Net::kSessionDiscoveryProtocol - 1;
+    EXPECT_FALSE(play.Join(old));
+    EXPECT_EQ(play.notice(), DescribeVisitFailure(VisitFailure::Refused, Refusal::Version, {}));
+}
+
+TEST(VisitFailureText, EveryRefusalHasItsOwnSentence) {
+    std::set<std::string> texts;
+    for (auto refusal = static_cast<int>(Refusal::Version);
+         refusal <= static_cast<int>(Refusal::Package);
+         ++refusal)
+        texts.insert(
+            DescribeVisitFailure(VisitFailure::Refused, static_cast<Refusal>(refusal), {}));
+    EXPECT_EQ(texts.size(), static_cast<std::size_t>(Refusal::Package));
+    EXPECT_FALSE(texts.contains(""));
+    EXPECT_EQ(DescribeVisitFailure(VisitFailure::None, Refusal::None, {}), "");
+    EXPECT_NE(DescribeVisitFailure(VisitFailure::Refused, Refusal::Package, "needs trees 2")
+                  .find("needs trees 2"),
+              std::string::npos);
+}
+
 } // namespace
