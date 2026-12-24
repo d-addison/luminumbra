@@ -124,6 +124,9 @@ public:
     void bind_empty_target(TargetHandle handle);
     // Stands for the window. Like every image here, its first row is the lowest one.
     void bind_window(Diligent::ITexture& texture);
+    // The same, with a depth image of its size like the one an OpenGL window has.
+    bool bind_window(Diligent::ITexture& texture, bool with_depth);
+    void clear_window(const std::array<float, 4>& color);
     // A depth image that a pass names on its own.
     bool bind_depth(DepthHandle handle, TextureHandle depth);
     // Four corners as a strip: position in three floats, then two for UV.

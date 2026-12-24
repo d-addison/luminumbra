@@ -705,7 +705,7 @@ private:
         const auto target = Resources::name(d.resources, d.target);
         const auto image = Resources::sampled_name(d.resources, d.image, ViewDimension::Image2D);
         const auto mask = Resources::sampled_name(d.resources, d.mask, ViewDimension::Image2D);
-        if (!Gl::program_name(d.program) || !vao || d.index_count <= 0 ||
+        if (!Gl::program_name(d.program) || !vao || d.index_count <= 0 || d.first_index < 0 ||
             (d.window ? static_cast<bool>(d.target) : !target) || (d.image && !image) ||
             (d.mask && (!mask || !image)))
             return false;
@@ -717,8 +717,12 @@ private:
         if (!d.keep_image)
             glBindTexture(GL_TEXTURE_2D, image);
         glBindVertexArray(vao);
-        AttributedGl::Submit(
-            glDrawElements, GLenum{GL_TRIANGLES}, d.index_count, GLenum{GL_UNSIGNED_INT}, nullptr);
+        AttributedGl::Submit(glDrawElements,
+                             GLenum{GL_TRIANGLES},
+                             d.index_count,
+                             GLenum{GL_UNSIGNED_INT},
+                             reinterpret_cast<const void*>(
+                                 static_cast<std::uintptr_t>(d.first_index) * sizeof(GLuint)));
         glBindVertexArray(0);
         glBindTexture(GL_TEXTURE_2D, 0);
         return true;

@@ -252,6 +252,14 @@ std::vector<std::string> DeviceVk::recorded() {
     return logged();
 }
 
+std::vector<std::string> DeviceVk::recorded(std::size_t skip) {
+    auto& log = message_log();
+    const std::lock_guard lock(log.mutex);
+    if (skip >= log.lines.size())
+        return {};
+    return {log.lines.begin() + static_cast<std::ptrdiff_t>(skip), log.lines.end()};
+}
+
 RefCntAutoPtr<ITexture> DeviceVk::create_target(const char* name,
                                                 std::uint32_t width,
                                                 std::uint32_t height,

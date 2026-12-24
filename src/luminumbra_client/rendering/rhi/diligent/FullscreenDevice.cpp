@@ -297,6 +297,24 @@ bool FullscreenDevice::bind_target(TargetHandle handle,
 
 void FullscreenDevice::bind_window(ITexture& texture) {
     window_.color = Ref<ITexture>(&texture);
+    window_.depth.Release();
+}
+bool FullscreenDevice::bind_window(ITexture& texture, bool with_depth) {
+    bind_window(texture);
+    if (!with_depth)
+        return true;
+    Diligent::TextureDesc desc;
+    desc.Name = "Window depth";
+    desc.Type = RESOURCE_DIM_TEX_2D;
+    desc.Width = texture.GetDesc().Width;
+    desc.Height = texture.GetDesc().Height;
+    desc.Format = vulkan_format(StorageFormat::Depth24Stencil8);
+    desc.BindFlags = BIND_DEPTH_STENCIL;
+    device_.device().CreateTexture(desc, nullptr, &window_.depth);
+    if (!window_.depth)
+        return false;
+    clear_window({0, 0, 0, 0});
+    return true;
 }
 const ImageStore::Target* FullscreenDevice::output(TargetHandle handle, bool window) const {
     return window ? &window_ : images_.find(handle);

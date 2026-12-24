@@ -13,8 +13,7 @@
 #include <string>
 #include <vector>
 
-// One headless Vulkan device with one graphics queue. Private to the Diligent
-// backend and its tests: nothing selects it at run time yet.
+// One Vulkan device with one graphics queue. Private to the Diligent backend and its tests.
 namespace Luminumbra::Rendering::Rhi::DiligentBackend {
 
 struct DeviceRequest {
@@ -53,6 +52,8 @@ public:
     std::vector<std::string> messages() const;
     // The same log, readable after the device is gone and until the next one.
     static std::vector<std::string> recorded();
+    // Those after the first ones, which costs nothing while there are none.
+    static std::vector<std::string> recorded(std::size_t skip);
 
     Diligent::RefCntAutoPtr<Diligent::ITexture> create_target(const char* name,
                                                               std::uint32_t width,

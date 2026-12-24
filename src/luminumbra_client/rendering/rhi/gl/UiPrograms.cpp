@@ -27,6 +27,7 @@
  */
 
 #include "../GraphicsDevice.h"
+#include "../PassResources.h"
 #include "../Ui.h"
 #include "../UiBackend.h"
 #include "LegacyLabels.h"
@@ -556,10 +557,28 @@ struct Programs::Data {
         return uniforms[active][id];
     }
     bool create();
+    bool create_elsewhere(); // Without OpenGL, the device in use compiles the text.
 };
+
+bool Programs::Data::create_elsewhere() {
+    for (const ProgramDefinition& def : program_definitions) {
+        const auto vertex =
+            portable_source(vert_shader_definitions[static_cast<int>(def.vert_shader)].code_str);
+        const auto fragment =
+            portable_source(frag_shader_definitions[static_cast<int>(def.frag_shader)].code_str);
+        const auto name = std::string("ui.program.") + def.name_str;
+        std::string error;
+        programs[def.id] = Program::graphics({vertex, fragment, {}, name, name}, error);
+        if (!programs[def.id])
+            return false; // Already in the log.
+    }
+    return true;
+}
 
 bool Programs::Data::create() {
     const Client::Attribution::PhaseScope phase_scope(Client::Attribution::Phase::ShaderLoad);
+    if (Rhi::PassResources::current())
+        return create_elsewhere();
     Stages stages;
     auto ReportError = [](const char* type, const char* name) {
         Rml::Log::Message(Rml::Log::LT_ERROR, "Could not create OpenGL %s: '%s'.", type, name);
@@ -621,28 +640,34 @@ ProgramHandle Programs::select(ProgramId id) {
     return program.handle();
 }
 void Programs::set(UniformId id, int value) const {
-    glUniform1i(data->location(id), value);
+    if (!PassResources::current())
+        glUniform1i(data->location(id), value);
     send(data->program(), id, value);
 }
 void Programs::set(UniformId id, float value) const {
-    glUniform1f(data->location(id), value);
+    if (!PassResources::current())
+        glUniform1f(data->location(id), value);
     send(data->program(), id, std::span<const float>(&value, 1));
 }
 void Programs::set(UniformId id, float x, float y) const {
-    glUniform2f(data->location(id), x, y);
+    if (!PassResources::current())
+        glUniform2f(data->location(id), x, y);
     const float both[] = {x, y};
     send(data->program(), id, std::span<const float>(both));
 }
 void Programs::set(UniformId id, std::span<const float> values) const {
-    glUniform1fv(data->location(id), static_cast<GLsizei>(values.size()), values.data());
+    if (!PassResources::current())
+        glUniform1fv(data->location(id), static_cast<GLsizei>(values.size()), values.data());
     send(data->program(), id, values);
 }
 void Programs::colors(UniformId id, int count, const float* rgba) const {
-    glUniform4fv(data->location(id), count, rgba);
+    if (!PassResources::current())
+        glUniform4fv(data->location(id), count, rgba);
     send(data->program(), id, std::span(rgba, static_cast<std::size_t>(count) * 4));
 }
 void Programs::matrix(UniformId id, const float* values, bool transpose) const {
-    glUniformMatrix4fv(data->location(id), 1, transpose, values);
+    if (!PassResources::current())
+        glUniformMatrix4fv(data->location(id), 1, transpose, values);
     std::array<float, 16> columns{};
     for (std::size_t i = 0; i < columns.size(); ++i)
         columns[i] = values[transpose ? i % 4 * 4 + i / 4 : i];

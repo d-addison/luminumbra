@@ -151,6 +151,17 @@ void FullscreenDevice::clear_image(ITexture& image) {
     static_cast<void>(record({step})); // The next draw reports a lost device.
 }
 
+void FullscreenDevice::clear_window(const std::array<float, 4>& color) {
+    if (!window_.color)
+        return;
+    Step step;
+    step.outputs[0] = window_.color;
+    step.clears[0] = color.data();
+    step.depth = window_.depth;
+    step.clear_depth = window_.depth != nullptr;
+    static_cast<void>(record({step}));
+}
+
 bool FullscreenDevice::create_ui_layer(const Layer& layer) {
     if (!layer.target || layer.width < 1 || layer.height < 1 || layer.samples < 0)
         return refuse("the UI layer has no size");
@@ -255,7 +266,10 @@ bool FullscreenDevice::draw_ui(const UiDraw& command) {
     auto* program = lookup(programs_, command.program);
     const auto* mesh = lookup(geometry_, command.geometry);
     if (!program || !mesh || !mesh->indices || command.index_count <= 0 ||
-        static_cast<std::uint32_t>(command.index_count) > mesh->count)
+        command.first_index < 0 ||
+        std::uint64_t{static_cast<std::uint32_t>(command.first_index)} +
+                static_cast<std::uint32_t>(command.index_count) >
+            mesh->count)
         return refuse("the UI program or mesh is not registered");
     if (command.keep_image)
         return refuse("a UI draw must name its image");
@@ -275,6 +289,7 @@ bool FullscreenDevice::draw_ui(const UiDraw& command) {
             give(*program, views, "_texMask", mask->view);
         use(*mesh, step);
         step.count = static_cast<std::uint32_t>(command.index_count);
+        step.first = static_cast<std::uint32_t>(command.first_index);
         const auto& state = command.state;
         step.viewport = Viewport(static_cast<float>(state.viewport.left),
                                  static_cast<float>(state.viewport.bottom),

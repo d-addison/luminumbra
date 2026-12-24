@@ -206,6 +206,7 @@ struct UiDraw {
     TextureHandle mask;
     bool keep_image = false;
     UiState state{};
+    int first_index = 0;
 };
 
 // Clears one part of a layer or of the window. The scissor limits it.
@@ -384,8 +385,8 @@ public:
 // happens here. The headless Diligent probe remains a separate test target.
 Device& current_device();
 
-// Sends this process's draws to another device until the scope ends. Parity tests
-// use it to run one pass on both backends. The client never creates one.
+// Sends this process's draws to another device until the scope ends. A client without
+// OpenGL keeps one for its life. Parity tests run one pass on both backends with it.
 class DeviceScope {
 public:
     explicit DeviceScope(Device& device);
