@@ -266,6 +266,7 @@ private:
     float m_debounce_remaining = 0.0f;
     static constexpr float kDebounceSeconds = 0.25f;
     unsigned m_rebuild_generation = 0;
+    unsigned m_presented_generation = 0; // last world whose meshes were all uploaded first
     bool m_built_once = false;
 
     // --- Worker thread + its signals. ---

@@ -376,6 +376,20 @@ TEST(WorldgenPreviewTest, RendersCandidateDioramaToTargetWithoutCrashing) {
     EXPECT_FALSE(fx.pipeline.has_offscreen_target());
 }
 
+// The far ground is cut away over the slice, so every mesh of the slice has to be on the card
+// before the first picture; the rest of the slice showed as a torn hole full of sky.
+TEST(WorldgenPreviewTest, FirstPictureHasEveryMeshOfTheSlice) {
+    HiddenGlContext ctx;
+    if (!ctx.ready())
+        GTEST_SKIP() << ctx.error();
+
+    PreviewFixture fx;
+    ASSERT_TRUE(fx.ok);
+    ASSERT_TRUE(fx.preview.world_ready());
+    ASSERT_TRUE(fx.preview.render_to_backbuffer(fx.pipeline, 1.0f / 60.0f));
+    EXPECT_TRUE(fx.pipeline.render_uploads_settled());
+}
+
 TEST(WorldgenPreviewTest, ChangingParamsChangesTargetPixels) {
     HiddenGlContext ctx;
     if (!ctx.ready())

@@ -4824,18 +4824,22 @@ int main(int argc, char* argv[]) {
                 gameSession->CreateTransientWorld("Menu Vista", "424242", "mountains");
             finish_world_replacement();
             if (created && gameSession->LoadWorldState()) {
+                using Luminumbra::Client::App::MenuBackdropSlice;
+                const glm::vec3 backdrop_vantage(MenuBackdropSlice::kCenterX,
+                                                 MenuBackdropSlice::kCenterY,
+                                                 MenuBackdropSlice::kCenterZ);
                 // Prepare the fixed vantage before publishing the backdrop as ready.
                 if (auto* ws = gameSession->GetWorldSystem();
                     ws && gameSession->GetPhysicsSystem() &&
-                    ws->EnsureSurfaceReadyNear(Luminumbra::Vec3(8.0f, 58.0f, 8.0f),
+                    ws->EnsureSurfaceReadyNear(backdrop_vantage,
                                                gameSession->GetPhysicsSystem(),
-                                               6,
-                                               2)) {
-                    g_camera = std::make_unique<Luminumbra::Rendering::Camera>(
-                        glm::vec3(8.0f, 58.0f, 8.0f),
-                        glm::vec3(0.0f, 1.0f, 0.0f),
-                        /*yaw*/ 95.0f,
-                        /*pitch*/ -2.0f);
+                                               MenuBackdropSlice::kSurfaceRings,
+                                               MenuBackdropSlice::kCollisionRings)) {
+                    g_camera =
+                        std::make_unique<Luminumbra::Rendering::Camera>(backdrop_vantage,
+                                                                        glm::vec3(0.0f, 1.0f, 0.0f),
+                                                                        /*yaw*/ 95.0f,
+                                                                        /*pitch*/ -2.0f);
                     g_camera->Zoom = 62.0f; // scenic FOV (matches dusk.json)
                     // Soft cloud cover for the warm dusk sky.
                     Luminumbra::Rendering::CloudRenderState cs;

@@ -259,6 +259,28 @@ bool MenuCaptureContentReady(const MenuSceneState& previewState,
           !previewState.candidate_source_failed));
     return content_ready;
 }
+
+// Starts the far ground inside the backdrop's own small slice while a backdrop image is drawn.
+// A game entered from the menu streams around its player again.
+class BackdropFarGround {
+public:
+    explicit BackdropFarGround(Rendering::RenderPipeline& pipeline)
+        : m_pipeline(pipeline) {
+        using Slice = MenuBackdropSlice;
+        static_assert(Slice::kChunkM == CHUNK_SIZE_X);
+        m_pipeline.set_far_lod_preview_anchor(
+            glm::vec3(Slice::kCenterX, Slice::kCenterY, Slice::kCenterZ),
+            Slice::far_inner_radius_m());
+    }
+    ~BackdropFarGround() {
+        m_pipeline.clear_far_lod_preview_anchor();
+    }
+    BackdropFarGround(const BackdropFarGround&) = delete;
+    BackdropFarGround& operator=(const BackdropFarGround&) = delete;
+
+private:
+    Rendering::RenderPipeline& m_pipeline;
+};
 } // namespace
 
 // Scene samples are retained independently of the per-frame UI composition.
@@ -331,6 +353,7 @@ void RenderMenuScreens(ClientAppContext& app,
         }
         renderPipeline.set_time_of_day(tod);
         const Attribution::PhaseScope scene_phase(Attribution::Phase::MenuScene);
+        const BackdropFarGround far_ground(renderPipeline);
         renderPipeline.render_frame(gameSession->GetRegistry(),
                                     *gameSession->GetWorldSystem(),
                                     *camera,
@@ -577,6 +600,7 @@ void RenderMenuScreens(ClientAppContext& app,
                     rendered = worldgenPreview->render_to_backbuffer(renderPipeline, render_delta);
                 } else {
                     renderPipeline.set_time_of_day(0.24f);
+                    const BackdropFarGround far_ground(renderPipeline);
                     renderPipeline.render_frame(gameSession->GetRegistry(),
                                                 *gameSession->GetWorldSystem(),
                                                 *camera,
