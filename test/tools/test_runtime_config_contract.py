@@ -199,13 +199,13 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertIn("contributors.WriteMetadata(modules,kRequiredModules,metadata)", adapter)
         self.assertIn("contributors.LegacyCanonicalState(modules,kRequiredModules,kContributorId)", adapter)
 
-    def test_clock_contributor_registration_stays_in_game_source(self):
+    def test_clock_contributor_registration_stays_in_its_adapter(self):
         for relative in ("persistence/WorldSaveService.cpp", "world/GameSession.cpp",
                          "world/AuthorityHashState.cpp"):
             with self.subTest(source=relative):
                 source = (ROOT / "src/luminumbra_common" / relative).read_text(encoding="utf-8")
                 self.assertNotIn("WorldClockAuthorityAdapter", source)
-        source = (ROOT / "src/luminumbra_common/game/WorldClockAuthorityAdapter.cpp").read_text(
+        source = (ROOT / "src/luminumbra_common/persistence/WorldClockAuthorityAdapter.cpp").read_text(
             encoding="utf-8")
         for header in re.findall(r'^\s*#\s*include\s*["<]([^">]+)', source, re.MULTILINE):
             with self.subTest(header=header):

@@ -1,7 +1,7 @@
-#include "../persistence/WorldClockAuthority.h"
+#include "WorldClockAuthority.h"
 
-#include "../persistence/AuthorityContributor.h"
 #include "../world/WorldClock.h"
+#include "AuthorityContributor.h"
 
 #include <nlohmann/json.hpp>
 

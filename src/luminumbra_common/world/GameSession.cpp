@@ -10050,30 +10050,6 @@ WorldSeedFromWindowsCommandLine(const wchar_t* command_line, int argument_count,
 }
 #endif
 
-std::uint32_t ResolveWorldSeed(const std::string& seedStr, std::uint32_t conversion_version) {
-    if (conversion_version != 0 && conversion_version != kSeedConversionVersion)
-        throw std::invalid_argument("Unsupported seed conversion version.");
-    if (seedStr.empty()) {
-        return std::random_device{}();
-    }
-
-    try {
-        // Use std::stoull for 64-bit seed range, then cast
-        return static_cast<uint32_t>(std::stoull(seedStr));
-    } catch (...) {
-        if (conversion_version == 0) {
-            const std::hash<std::string> hasher;
-            return static_cast<std::uint32_t>(hasher(seedStr));
-        }
-        std::uint64_t hash = UINT64_C(14695981039346656037);
-        for (const char byte : seedStr) {
-            hash ^= static_cast<unsigned char>(byte);
-            hash *= UINT64_C(1099511628211);
-        }
-        return static_cast<std::uint32_t>(hash ^ (hash >> 32));
-    }
-}
-
 // scent/foraging grid <-> world helpers. The field is kScentFieldCells wide, cell
 // kScentCellSize, centered on the spawn anchor (ScentOriginFor). Used by the client colony spawner.
 float GameSession::ScentCellSize() const {
