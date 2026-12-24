@@ -138,7 +138,7 @@ versions). For each record adapter,
 driver, feature bits, memory budget/peak, resolution, quality, frame and present
 mode, scene/seed, UI, resize and recovery results, capture IDs, CPU/GPU p50 and
 p99, drops and VRAM pressure. Include integrated as well as discrete adapters.
-Currently these hardware rows are **unqualified**. Set tiers only after measuring
+Currently these hardware rows are **untested**. Set tiers only after measuring
 native, uninjected runs. Software raster, translated and tool-injected results have
 separate labels. A vendor name never enables an optional feature.
 
@@ -207,10 +207,11 @@ draw, borrowed resources, binding validation and its capabilities.
 
 ### Pluggable backend architecture
 
-**Select once at startup.** Today the unused [`LUMIN_RHI` helper](engine-guide.md)
-recognizes `gl`/`opengl` and `vk`/`vulkan` case-insensitively. Unset, empty and
-unknown values resolve to GL. In step 15, read the request before creating the
-window. Keep those aliases and map `vulkan` to the build's chosen Vulkan
+**Select once at startup.** The client reads [`LUMIN_RHI`](engine-guide.md) before
+creating the window. It recognizes `gl`/`opengl` and `vk`/`vulkan`
+case-insensitively. Unknown values resolve to GL with a warning; when it is unset
+the saved graphics setting decides, and that defaults to GL. A Vulkan request is
+refused with its reason and falls back to GL until step 15 is done. Keep those aliases and map `vulkan` to the build's chosen Vulkan
 implementation. When multiple adapters are built, extend the parser with
 explicit choices such as `diligent-vulkan`, `nvrhi-vulkan`, `native-vulkan`
 and `native-d3d12`. These names are proposals. Log the request, effective
@@ -615,7 +616,49 @@ Each row below includes the preceding GL checks while GL is changing. Rows with
 multiple passes or subsystems are repeated **once per named pass or subsystem**,
 each with a separate diff and active fixture. Paths are relative to client
 rendering unless qualified. Dependencies denote prerequisites, independent
-repetitions can land separately. Rows 1–6 and 9 are implemented.
+repetitions can land separately. Rows 1–10 are implemented: no raw GL call is left
+outside `rhi/gl/`. Row 11 has its tooling but no migrated shader family.
+
+Rows 12–14 exist behind `LUMINUMBRA_ENABLE_DILIGENT`, in
+`src/luminumbra_client/rendering/rhi/diligent/`. OpenGL stays the default. With
+`LUMIN_RHI=vulkan` the client runs on Vulkan. If it cannot, it logs why and uses OpenGL:
+
+- Row 12 is implemented. `DeviceProbe` judges adapters and `DeviceVk` creates one
+  headless device with one graphics queue. The tests fail on any message from the
+  Khronos validation layer.
+- Row 13 is implemented. `FrameProfiler` feeds `GpuTimestamps` to the shared profiling
+  session, and `CaptureHooks` marks the frames that `docs/gpu-capture-recipe.md` captures.
+- Row 14 is partial. Compute, occlusion, lighting, sky, temporal, G-buffer, terrain,
+  shadow, foliage, far world, static, water, particle, glass, decal, atlas, post and UI
+  commands run on Vulkan. Each family has a test against OpenGL. Terrain and
+  far tiles that the depth pyramid hides are culled there too, and `LUMIN_HIZ_STATS` counts
+  their triangles. The vertex stage reports where sampled plants put their vertices,
+  where OpenGL uses transform feedback. Diagnostic captures work. The geometry stage of the
+  particles, which only a test switches on, is refused. Still OpenGL only: the debug views,
+  the parity and coverage captures, the far world replay, and reading uniforms back for the
+  benchmark report and the debug panel.
+- Row 15 is partial. `Window` shows an image through a swap chain, follows the size of
+  the window and waits while it is minimized. The client reads
+  the backend request, and `Startup` already retries once with OpenGL and restores the
+  UI and input. A lost device stops submissions, hands out no pending sample and never
+  starts a wait. The client then saves, leaves and starts itself again on OpenGL, once,
+  because OpenGL reports no loss. Captures and hidden runs end with an error instead.
+  `PassResources` gives compute and graphics programs, storage images and buffers, and
+  the textures, depth buffers and targets of the resource registry to the Vulkan device
+  when it is the one in use. It also takes float uploads, clears the transparency masks and
+  holds the screen quads, the sky dome, the meshes of the terrain and the water, and the
+  scene textures: terrain, models, characters, materials and fields. The sky tables and the
+  readback ring also live there. So do the baked atlases of distant trees and the far
+  terrain driver. Nothing in production uses the per-frame arena, which stays on OpenGL.
+- Row 16 is partial. Capability reports, the vendor list and the qualification fixture
+  `tools/qualify/native_backend.py` exist. No card has a recorded run, and the fixture's
+  image limits wait for approval.
+- `VulkanGlsl` rewrites the OpenGL sources in memory, so parity can be proven before
+  row 11. Row 11's compiled families replace it.
+
+A result on a software driver does not stand in for a hardware run.
+`docs/gpu-hardware-run.md` describes that run. A vendor without a recorded run is
+**untested**.
 
 | Step | Needs | Owner backend choice first | Files and work | Additional detector and acceptance |
 |---|---|---|---|---|

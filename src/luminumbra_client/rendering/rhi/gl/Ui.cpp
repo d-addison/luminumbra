@@ -28,16 +28,63 @@
 
 #include "../Ui.h"
 #include "../GraphicsDevice.h"
+#include "../PassResources.h"
+#include "../UiBackend.h"
 #include "FrameBuffers.h"
 #include "LegacyLabels.h"
 #include "Resources.h"
+#include "UiCommands.h"
 #include <RmlUi/Core/Log.h>
 #include <array>
 #include <cstdlib>
 #include <limits>
 #include <unordered_map>
 
-namespace Luminumbra::Rendering::Rhi::Ui {
+namespace Luminumbra::Rendering::Rhi {
+
+// The canvas has already bound the output and set the state.
+bool Gl::clear_ui(const UiClear& command) {
+    if (command.part == UiClear::Part::Stencil) {
+        glClear(GL_STENCIL_BUFFER_BIT);
+        return true;
+    }
+    if (command.part == UiClear::Part::OpaqueBlack)
+        glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    return true;
+}
+
+bool Gl::copy_ui(const UiCopy& command) {
+    const auto input = Resources::name(command.resources, command.source);
+    if (command.texture) {
+        const auto image = Resources::name(command.resources, command.texture);
+        if (!input || !image || command.destination)
+            return false;
+        glBindTexture(GL_TEXTURE_2D, image);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, input);
+        glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, command.to.right, command.to.top);
+        return true;
+    }
+    const auto output = Resources::name(command.resources, command.destination);
+    if (!input || !output || input == output)
+        return false;
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, input);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, output);
+    const auto &from = command.from, &to = command.to;
+    glBlitFramebuffer(from.left,
+                      from.bottom,
+                      from.right,
+                      from.top,
+                      to.left,
+                      to.bottom,
+                      to.right,
+                      to.top,
+                      GL_COLOR_BUFFER_BIT,
+                      command.linear ? GL_LINEAR : GL_NEAREST);
+    return true;
+}
+
+namespace Ui {
 namespace {
 using Gl::Resources;
 
@@ -47,6 +94,14 @@ Canvas::Token next_token() {
     if (++next >= std::numeric_limits<Canvas::Token>::max() - 1)
         std::abort();
     return next;
+}
+
+// The canvas tells its objects apart by their OpenGL names. Without OpenGL it counts them.
+GLuint counted_name() {
+    static GLuint last = 0;
+    if (++last == 0)
+        std::abort();
+    return last;
 }
 
 struct FramebufferData {
@@ -92,6 +147,19 @@ static bool CreateFramebuffer(FramebufferData& out_fb,
                               int samples,
                               bool stencil,
                               GLuint shared_depth_stencil_buffer) {
+    if (without_opengl()) {
+        out_fb = {.width = width,
+                  .height = height,
+                  .framebuffer = counted_name(),
+                  .color_tex_buffer = samples > 0 ? 0 : counted_name(),
+                  .color_render_buffer = samples > 0 ? counted_name() : 0,
+                  .depth_stencil_buffer = !stencil ? 0
+                                          : shared_depth_stencil_buffer
+                                              ? shared_depth_stencil_buffer
+                                              : counted_name(),
+                  .owns_depth_stencil_buffer = !shared_depth_stencil_buffer};
+        return true;
+    }
     constexpr GLint wrap_mode = GL_CLAMP_TO_BORDER;
     const auto color_format = Gl::native_format(StorageFormat::RGBA8Unorm);
     constexpr GLint min_mag_filter = GL_LINEAR; // GL_NEAREST
@@ -219,6 +287,10 @@ static bool CreateFramebuffer(FramebufferData& out_fb,
 }
 
 static void DestroyFramebuffer(FramebufferData& fb) {
+    if (without_opengl()) {
+        fb = {};
+        return;
+    }
     if (fb.framebuffer)
         glDeleteFramebuffers(1, &fb.framebuffer);
     if (fb.color_tex_buffer)
@@ -231,6 +303,8 @@ static void DestroyFramebuffer(FramebufferData& fb) {
 }
 
 static GLuint CreateTexture(std::span<const unsigned char> source_data, int width, int height) {
+    if (without_opengl())
+        return counted_name();
     GLuint texture_id = 0;
     glGenTextures(1, &texture_id);
     if (texture_id == 0)
@@ -267,6 +341,53 @@ static GLuint CreateTexture(std::span<const unsigned char> source_data, int widt
     return texture_id;
 }
 
+static bool CreateGeometry(GLuint& vao,
+                           GLuint& vbo,
+                           GLuint& ibo,
+                           std::span<const std::byte> vertices,
+                           std::span<const int> indices) {
+    if (without_opengl()) {
+        vao = counted_name();
+        vbo = counted_name();
+        ibo = counted_name();
+        return true;
+    }
+    glGenVertexArrays(1, &vao);
+    glGenBuffers(1, &vbo);
+    glGenBuffers(1, &ibo);
+    if (!vao || !vbo || !ibo) {
+        glDeleteVertexArrays(1, &vao);
+        glDeleteBuffers(1, &vbo);
+        glDeleteBuffers(1, &ibo);
+        return false;
+    }
+    glBindVertexArray(vao);
+    Gl::label_gl_object(GL_VERTEX_ARRAY, vao, "ui.vao");
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    Gl::label_gl_object(GL_BUFFER, vbo, "ui.vbo");
+    glBufferData(GL_ARRAY_BUFFER,
+                 static_cast<GLsizeiptr>(vertices.size_bytes()),
+                 vertices.data(),
+                 GL_STATIC_DRAW);
+    // Packed xy, premultiplied RGBA8, uv. The callback verifies this ABI.
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 20, nullptr);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, 20, reinterpret_cast<void*>(8));
+    glEnableVertexAttribArray(2);
+    glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, 20, reinterpret_cast<void*>(12));
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
+    Gl::label_gl_object(GL_BUFFER, ibo, "ui.ibo");
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER,
+                 static_cast<GLsizeiptr>(indices.size_bytes()),
+                 indices.data(),
+                 GL_STATIC_DRAW);
+    glBindVertexArray(0);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    CheckGLError("CompileGeometry");
+    return true;
+}
+
 } // namespace
 
 struct Canvas::Storage {
@@ -275,8 +396,23 @@ struct Canvas::Storage {
     std::unordered_map<Token, TextureHandle> textures;
     std::unordered_map<GLuint, FramebufferData> targets;
     TargetHandle output;
-    bool window = false;
+    bool window = true; // Until a layer is bound.
     int clip_reference = 0;
+    // What OpenGL is set to, for the other backends.
+    UiState state;
+    bool blending = false, stencil_enabled = false;
+    UiState::Blend blend = UiState::Blend::Premultiplied;
+    UiState::Stencil stencil = UiState::Stencil::Any;
+    UiState current() const {
+        auto result = state;
+        result.blend = blending ? blend : UiState::Blend::Off;
+        result.stencil = stencil_enabled ? stencil : UiState::Stencil::Off;
+        result.reference = clip_reference;
+        return result;
+    }
+    void clear(UiClear::Part part) const {
+        (void)current_device().graphics().clear_ui({resources, output, window, part, current()});
+    }
     struct GLStateBackup {
         bool enable_cull_face;
         bool enable_blend;
@@ -333,44 +469,16 @@ Canvas::Token Canvas::compile(std::span<const std::byte> vertices, std::span<con
         indices.size() > static_cast<std::size_t>(std::numeric_limits<GLsizei>::max()))
         return {};
     GLuint vao = 0, vbo = 0, ibo = 0;
-    glGenVertexArrays(1, &vao);
-    glGenBuffers(1, &vbo);
-    glGenBuffers(1, &ibo);
-    if (!vao || !vbo || !ibo) {
-        glDeleteVertexArrays(1, &vao);
-        glDeleteBuffers(1, &vbo);
-        glDeleteBuffers(1, &ibo);
+    if (!CreateGeometry(vao, vbo, ibo, vertices, indices))
         return {};
-    }
-    glBindVertexArray(vao);
-    Gl::label_gl_object(GL_VERTEX_ARRAY, vao, "ui.vao");
-    glBindBuffer(GL_ARRAY_BUFFER, vbo);
-    Gl::label_gl_object(GL_BUFFER, vbo, "ui.vbo");
-    glBufferData(GL_ARRAY_BUFFER,
-                 static_cast<GLsizeiptr>(vertices.size_bytes()),
-                 vertices.data(),
-                 GL_STATIC_DRAW);
-    // Packed xy, premultiplied RGBA8, uv. The callback verifies this ABI.
-    glEnableVertexAttribArray(0);
-    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 20, nullptr);
-    glEnableVertexAttribArray(1);
-    glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, 20, reinterpret_cast<void*>(8));
-    glEnableVertexAttribArray(2);
-    glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, 20, reinterpret_cast<void*>(12));
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
-    Gl::label_gl_object(GL_BUFFER, ibo, "ui.ibo");
-    glBufferData(GL_ELEMENT_ARRAY_BUFFER,
-                 static_cast<GLsizeiptr>(indices.size_bytes()),
-                 indices.data(),
-                 GL_STATIC_DRAW);
-    glBindVertexArray(0);
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
-    CheckGLError("CompileGeometry");
 
     const auto token = next_token();
+    const auto handle = Resources::track<ResourceKind::Geometry>(storage->resources, vao);
+    if (auto* backend = current_device().ui())
+        (void)backend->create_ui_mesh(handle, vertices, indices);
     storage->geometries.emplace(
         token,
-        Geometry{Resources::track<ResourceKind::Geometry>(storage->resources, vao),
+        Geometry{handle,
                  Gl::frame_buffers().insert_buffer(vbo, vertices.size_bytes()),
                  Gl::frame_buffers().insert_buffer(ibo, indices.size_bytes()),
                  static_cast<int>(indices.size())});
@@ -386,10 +494,18 @@ void Canvas::release_geometry(Token token) {
     if (const auto* mesh = geometry(token)) {
         auto& registry = storage->resources;
         const auto vao = Resources::name(registry, mesh->handle);
-        if (registry.release(mesh->handle))
-            glDeleteVertexArrays(1, &vao);
-        Gl::release_buffer(mesh->vertices);
-        Gl::release_buffer(mesh->indices);
+        if (auto* backend = current_device().ui())
+            backend->release_ui(mesh->handle);
+        const bool released = registry.release(mesh->handle);
+        if (without_opengl()) {
+            Gl::frame_buffers().retire(mesh->vertices);
+            Gl::frame_buffers().retire(mesh->indices);
+        } else {
+            if (released)
+                glDeleteVertexArrays(1, &vao);
+            Gl::release_buffer(mesh->vertices);
+            Gl::release_buffer(mesh->indices);
+        }
         storage->geometries.erase(token);
     }
 }
@@ -403,8 +519,10 @@ Canvas::Token Canvas::create_texture(std::span<const unsigned char> pixels, int 
     if (!image)
         return {};
     const auto token = next_token();
-    storage->textures.emplace(token,
-                              Resources::track<ResourceKind::Texture>(storage->resources, image));
+    const auto handle = Resources::track<ResourceKind::Texture>(storage->resources, image);
+    if (auto* backend = current_device().ui())
+        (void)backend->create_ui_texture(handle, pixels, width, height);
+    storage->textures.emplace(token, handle);
     return token;
 }
 
@@ -417,7 +535,9 @@ void Canvas::release_texture(Token token) {
     const auto handle = texture(token);
     auto& registry = storage->resources;
     const auto name = Resources::name(registry, handle);
-    if (registry.release(handle))
+    if (auto* backend = current_device().ui(); backend && handle)
+        backend->release_ui(handle);
+    if (registry.release(handle) && !without_opengl())
         glDeleteTextures(1, &name);
     storage->textures.erase(token);
 }
@@ -449,12 +569,21 @@ void Canvas::draw(ProgramHandle program,
                          storage->window,
                          image,
                          mask,
-                         keep_image};
+                         keep_image,
+                         storage->current()};
     if (current_device().graphics().draw_ui(command))
         CheckGLError("RenderCompiledGeometry");
 }
 
 void Canvas::begin(int viewport_width, int viewport_height) {
+    storage->state = {};
+    storage->blending = storage->stencil_enabled = true;
+    storage->blend = UiState::Blend::Premultiplied;
+    storage->stencil = UiState::Stencil::Any;
+    storage->clip_reference = 1;
+    if (without_opengl())
+        return viewport(0, 0, viewport_width, viewport_height);
+
     auto& glstate_backup = storage->glstate_backup;
     // Backup GL state.
     glstate_backup.enable_cull_face = glIsEnabled(GL_CULL_FACE);
@@ -496,7 +625,7 @@ void Canvas::begin(int viewport_width, int viewport_height) {
     glGetIntegerv(GL_STENCIL_BACK_PASS_DEPTH_PASS, &glstate_backup.stencil_back.pass_depth_pass);
 
     // Setup expected GL state.
-    glViewport(0, 0, viewport_width, viewport_height);
+    viewport(0, 0, viewport_width, viewport_height);
 
     glClearStencil(0);
     glClearColor(0, 0, 0, 0);
@@ -516,7 +645,6 @@ void Canvas::begin(int viewport_width, int viewport_height) {
     glDisable(GL_FRAMEBUFFER_SRGB);
 
     glEnable(GL_STENCIL_TEST);
-    storage->clip_reference = 1;
     glStencilFunc(GL_ALWAYS, 1, GLuint(-1));
     glStencilMask(GLuint(-1));
     glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
@@ -525,6 +653,8 @@ void Canvas::begin(int viewport_width, int viewport_height) {
 }
 
 void Canvas::end() {
+    if (without_opengl())
+        return;
     const auto& glstate_backup = storage->glstate_backup;
     // Restore GL state.
     if (glstate_backup.enable_cull_face)
@@ -604,23 +734,33 @@ void Canvas::end() {
 }
 
 void Canvas::viewport(int x, int y, int width, int height) {
+    storage->state.viewport = {x, y, width, height};
+    if (without_opengl())
+        return;
     glViewport(x, y, width, height);
 }
 void Canvas::clear(bool opaque) {
-    if (opaque)
-        glClearColor(0, 0, 0, 1);
-    glClear(GL_COLOR_BUFFER_BIT);
+    storage->clear(opaque ? UiClear::Part::OpaqueBlack : UiClear::Part::Transparent);
 }
 void Canvas::scissor(bool enabled) {
+    storage->state.scissored = enabled;
+    if (without_opengl())
+        return;
     if (enabled)
         glEnable(GL_SCISSOR_TEST);
     else
         glDisable(GL_SCISSOR_TEST);
 }
 void Canvas::scissor(int x, int y, int width, int height) {
+    storage->state.scissor = {x, y, width, height};
+    if (without_opengl())
+        return;
     glScissor(x, y, width, height);
 }
 void Canvas::clip(bool enabled) {
+    storage->stencil_enabled = enabled;
+    if (without_opengl())
+        return;
     if (enabled)
         glEnable(GL_STENCIL_TEST);
     else
@@ -631,29 +771,46 @@ void Canvas::begin_clip(Clip operation) {
     if (operation == Clip::Intersect) {
         ++reference;
     } else {
-        glClear(GL_STENCIL_BUFFER_BIT);
+        storage->clear(UiClear::Part::Stencil);
         reference = operation == Clip::Set ? 1 : 0;
     }
+    storage->stencil =
+        operation == Clip::Intersect ? UiState::Stencil::Increase : UiState::Stencil::Replace;
+    if (without_opengl())
+        return;
     glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
     glStencilFunc(GL_ALWAYS, 1, ~0u);
     glStencilOp(GL_KEEP, GL_KEEP, operation == Clip::Intersect ? GL_INCR : GL_REPLACE);
 }
 void Canvas::end_clip() {
+    storage->stencil = UiState::Stencil::Equal;
+    if (without_opengl())
+        return;
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
     glStencilFunc(GL_EQUAL, storage->clip_reference, ~0u);
 }
 void Canvas::blend(bool enabled) {
+    storage->blending = enabled;
+    if (without_opengl())
+        return;
     if (enabled)
         glEnable(GL_BLEND);
     else
         glDisable(GL_BLEND);
 }
 void Canvas::opacity(float factor) {
+    storage->blend = UiState::Blend::Factor;
+    storage->state.factor = factor;
+    if (without_opengl())
+        return;
     glBlendFunc(GL_CONSTANT_COLOR, GL_ZERO);
     glBlendColor(factor, factor, factor, factor);
 }
 void Canvas::premultiplied() {
+    storage->blend = UiState::Blend::Premultiplied;
+    if (without_opengl())
+        return;
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 }
 
@@ -674,6 +831,13 @@ bool Canvas::create_target(
               shared ? shared
                      : Resources::track<ResourceKind::DepthAttachment>(registry,
                                                                        fb.depth_stencil_buffer)};
+    if (auto* backend = current_device().ui())
+        (void)backend->create_ui_layer({target.framebuffer,
+                                        target.image,
+                                        stencil ? target.depth_stencil_buffer : DepthHandle{},
+                                        width,
+                                        height,
+                                        samples});
     return true;
 }
 
@@ -683,6 +847,13 @@ void Canvas::destroy_target(Target& target) {
     auto it = storage->targets.find(name);
     if (it == storage->targets.end())
         return;
+    if (auto* backend = current_device().ui()) {
+        backend->release_ui(target.framebuffer);
+        if (target.image)
+            backend->release_ui(target.image);
+        if (it->second.owns_depth_stencil_buffer && target.depth_stencil_buffer)
+            backend->release_ui(target.depth_stencil_buffer);
+    }
     (void)registry.release(target.framebuffer);
     (void)registry.release(target.image);
     if (it->second.owns_depth_stencil_buffer)
@@ -695,6 +866,8 @@ void Canvas::destroy_target(Target& target) {
 void Canvas::bind(TargetHandle target) {
     storage->output = target;
     storage->window = false;
+    if (without_opengl())
+        return;
     const auto name = Resources::name(storage->resources, target);
     // A failed base layer restores the window binding but cannot draw there.
     if (!target || name)
@@ -703,6 +876,8 @@ void Canvas::bind(TargetHandle target) {
 void Canvas::window() {
     storage->window = true;
     storage->output = {};
+    if (without_opengl())
+        return;
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glActiveTexture(GL_TEXTURE0);
 }
@@ -715,34 +890,33 @@ bool Canvas::resolve(const Target& source, const Target& destination) {
 }
 bool Canvas::blit(
     const Target& source, const Target& destination, Rect from, Rect to, Sampling sampling) {
-    const auto input = Resources::name(storage->resources, source.framebuffer);
-    const auto output = Resources::name(storage->resources, destination.framebuffer);
-    if (!input || !output || input == output)
+    const UiCopy command{storage->resources,
+                         source.framebuffer,
+                         destination.framebuffer,
+                         {},
+                         {from.left, from.bottom, from.right, from.top},
+                         {to.left, to.bottom, to.right, to.top},
+                         sampling == Sampling::Linear,
+                         storage->current()};
+    if (!current_device().graphics().copy_ui(command))
         return false;
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, input);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, output);
     storage->output = destination.framebuffer;
     storage->window = false;
-    glBlitFramebuffer(from.left,
-                      from.bottom,
-                      from.right,
-                      from.top,
-                      to.left,
-                      to.bottom,
-                      to.right,
-                      to.top,
-                      GL_COLOR_BUFFER_BIT,
-                      sampling == Sampling::Linear ? GL_LINEAR : GL_NEAREST);
     return true;
 }
 void Canvas::copy_to_texture(const Target& source, TextureHandle texture, int width, int height) {
-    const auto target = Resources::name(storage->resources, source.framebuffer);
-    const auto image = Resources::name(storage->resources, texture);
-    if (!target || !image || texture == source.image)
+    if (!texture || texture == source.image)
         return;
-    glBindTexture(GL_TEXTURE_2D, image);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, target);
-    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
+    const UiCopy::Edges region{0, 0, width, height};
+    (void)current_device().graphics().copy_ui({storage->resources,
+                                               source.framebuffer,
+                                               {},
+                                               texture,
+                                               region,
+                                               region,
+                                               false,
+                                               storage->current()});
 }
 
-} // namespace Luminumbra::Rendering::Rhi::Ui
+} // namespace Ui
+} // namespace Luminumbra::Rendering::Rhi

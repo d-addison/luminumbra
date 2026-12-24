@@ -1,4 +1,5 @@
 #include "../AsyncReadbackRing.h"
+#include "../GraphicsDevice.h"
 #include "FrameBuffers.h"
 #include "LegacyLabels.h"
 
@@ -17,7 +18,7 @@ constexpr GLbitfield kReadbackFlags = GL_MAP_READ_BIT | GL_MAP_PERSISTENT_BIT | 
 
 struct AsyncReadbackRing::Slot {
     BufferHandle buffer;
-    void* mapped = nullptr;
+    const void* mapped = nullptr;
     GLsync fence = nullptr;
     std::size_t payload_bytes = 0;
     std::uint64_t seq = 0;
@@ -40,6 +41,15 @@ struct AsyncReadbackRing::Slot {
 
 AsyncReadbackRing::AsyncReadbackRing() = default;
 
+bool AsyncReadbackRing::reclaim(std::size_t index) {
+    auto& slot = m_slots[index];
+    if (!m_device || slot.seq == 0 || slot.completed)
+        return slot.reclaim();
+    slot.mapped = m_device->finished(index);
+    slot.completed = slot.mapped != nullptr;
+    return slot.completed;
+}
+
 BufferHandle AsyncReadbackRing::slot_buffer(std::size_t index) const {
     return m_slots.at(index).buffer;
 }
@@ -60,7 +70,18 @@ AsyncReadbackRing::~AsyncReadbackRing() {
 bool AsyncReadbackRing::allocate(std::size_t slot_bytes, int num_slots) {
     free_slots();
     m_slots.assign(static_cast<std::size_t>(num_slots), Slot{});
+    auto& device = current_device();
+    const bool opengl = device.capabilities().backend == Backend::Gl;
+    if (!opengl) {
+        m_device = device.create_readback(slot_bytes, m_slots.size());
+        if (!m_device) {
+            free_slots();
+            return false;
+        }
+    }
     for (auto& slot : m_slots) {
+        if (!opengl)
+            break;
         GLuint buffer = 0;
         glGenBuffers(1, &buffer);
         if (!buffer) {
@@ -80,7 +101,8 @@ bool AsyncReadbackRing::allocate(std::size_t slot_bytes, int num_slots) {
             return false;
         }
     }
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    if (opengl)
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
     m_slot_bytes = slot_bytes;
     m_num_slots = num_slots;
     m_cursor = 0;
@@ -95,8 +117,10 @@ void AsyncReadbackRing::free_slots() {
     for (auto& slot : m_slots) {
         if (slot.fence)
             glDeleteSync(slot.fence);
-        Gl::release_buffer(slot.buffer);
+        if (!m_device)
+            Gl::release_buffer(slot.buffer);
     }
+    m_device.reset();
     m_slots.clear();
     m_initialized = false;
     m_open_slot = -1;
@@ -125,7 +149,7 @@ bool AsyncReadbackRing::begin() {
         return false;
     }
     Slot& slot = m_slots[static_cast<std::size_t>(m_cursor)];
-    if (!slot.reclaim())
+    if (!reclaim(static_cast<std::size_t>(m_cursor)))
         return false;
     slot.completed = false;
     slot.valid = true;
@@ -141,6 +165,17 @@ bool AsyncReadbackRing::copy_region(BufferHandle src_buffer,
     if (m_open_slot < 0)
         return false;
     Slot& slot = m_slots[static_cast<std::size_t>(m_open_slot)];
+    if (m_device) {
+        const auto from = static_cast<std::size_t>(src_offset);
+        const auto to = static_cast<std::size_t>(dst_offset);
+        slot.valid =
+            slot.valid && src_offset >= 0 && dst_offset >= 0 && num_bytes && to <= m_slot_bytes &&
+            num_bytes <= m_slot_bytes - to &&
+            m_device->copy(static_cast<std::size_t>(m_open_slot), src_buffer, from, to, num_bytes);
+        if (slot.valid)
+            slot.payload_bytes = std::max(slot.payload_bytes, to + num_bytes);
+        return slot.valid;
+    }
     const auto* source = Gl::frame_buffers().find(src_buffer);
     const auto target = Gl::buffer_name(slot.buffer);
     const auto src = static_cast<std::size_t>(src_offset);
@@ -169,9 +204,13 @@ void AsyncReadbackRing::submit(std::uint64_t user_tag) {
         return;
     }
     Slot& slot = m_slots[static_cast<std::size_t>(m_open_slot)];
-    // Ensure the copies are ordered before the fence's commands, then fence.
-    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
-    slot.fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    if (m_device) {
+        m_device->submit(static_cast<std::size_t>(m_open_slot));
+    } else {
+        // Ensure the copies are ordered before the fence's commands, then fence.
+        glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+        slot.fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    }
     slot.seq = m_next_seq++;
     slot.user_tag = user_tag;
     slot.completed = false;
@@ -187,8 +226,8 @@ int AsyncReadbackRing::scan_newest() {
     std::uint64_t best_seq = m_last_consumed_seq;
     for (int i = 0; i < m_num_slots; ++i) {
         Slot& slot = m_slots[static_cast<std::size_t>(i)];
-        if (slot.fence)
-            slot.reclaim();
+        if (slot.fence || m_device)
+            reclaim(static_cast<std::size_t>(i));
         if (slot.valid && slot.completed && slot.payload_bytes && slot.seq > best_seq) {
             best = i;
             best_seq = slot.seq;

@@ -1,5 +1,7 @@
 #include "../ImGuiBackend.h"
 
+#include "../ClientBackend.h"
+#include "../ImGuiOverlay.h"
 #include "../PreviewImage.h"
 #include "Resources.h"
 #include <backends/imgui_impl_glfw.h>
@@ -9,10 +11,13 @@
 namespace Luminumbra::Rendering::Rhi::ImGuiBackend {
 
 bool initialize_platform(GLFWwindow* window) {
-    return ImGui_ImplGlfw_InitForOpenGL(window, false);
+    return ClientBackend::current() ? ImGui_ImplGlfw_InitForOther(window, false)
+                                    : ImGui_ImplGlfw_InitForOpenGL(window, false);
 }
 
 bool initialize_renderer() {
+    if (current_device().ui())
+        return ImGuiOverlay::start();
     return ImGui_ImplOpenGL3_Init("#version 450");
 }
 
@@ -28,14 +33,20 @@ bool initialize(GLFWwindow* window) {
 }
 
 void new_frame() {
+    if (auto* overlay = ImGuiOverlay::current())
+        return overlay->new_frame();
     ImGui_ImplOpenGL3_NewFrame();
 }
 
 void render(ImDrawData* data) {
+    if (auto* overlay = ImGuiOverlay::current())
+        return overlay->render(*data);
     ImGui_ImplOpenGL3_RenderDrawData(data);
 }
 
 void shutdown_renderer() {
+    if (ImGuiOverlay::current())
+        return ImGuiOverlay::stop();
     ImGui_ImplOpenGL3_Shutdown();
 }
 
@@ -50,6 +61,8 @@ void shutdown(GLFWwindow* window) {
 }
 
 ImTextureRef image(const PreviewImage& preview) {
+    if (auto* overlay = ImGuiOverlay::current())
+        return ImTextureRef(static_cast<ImTextureID>(overlay->borrow(preview.texture())));
     const auto name =
         Gl::Resources::sampled_name(preview.resources(), preview.texture(), ViewDimension::Image2D);
     return ImTextureRef(static_cast<ImTextureID>(name));

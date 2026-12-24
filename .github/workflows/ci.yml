@@ -740,14 +740,14 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
         run: |
-          # Pull requests build only the targets the two Diligent suites need
+          # Pull requests build only the targets the three Diligent suites need
           # (plus copy_data, which the whole-tree build also ran). Pushes to
           # devel/main still build the whole tree so DiligentCore's other targets
           # (for example Diligent-Archiver-static) keep their compile and link
           # coverage after every merge.
           if [ "$EVENT_NAME" = "pull_request" ]; then
             cmake --build --preset release --parallel 4 \
-              --target rhi_device_bringup_test rhi_pilot_flip_test copy_data
+              --target rhi_device_bringup_test rhi_pilot_flip_test rhi_vulkan_pass_test copy_data
           else
             cmake --build --preset release --parallel 4
           fi
@@ -796,6 +796,11 @@ jobs:
               -R '^RhiPilotParityGpu\.' --parallel 1 --timeout 180 \
               --output-on-failure --output-junit ctest-pilot.junit.xml
           python3 tools/ci/check_ctest_junit.py build/release/ctest-pilot.junit.xml --minimum-tests 2
+          env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 LIBGL_ALWAYS_SOFTWARE=1 \
+            xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" ctest --preset release --no-tests=error \
+              -R '^RhiVulkan[A-Za-z]+\.' --parallel 1 --timeout 180 \
+              --output-on-failure --output-junit ctest-vulkan.junit.xml
+          python3 tools/ci/check_ctest_junit.py build/release/ctest-vulkan.junit.xml --minimum-tests 13
       - name: Upload Diligent test evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -804,6 +809,7 @@ jobs:
           path: |
             build/release/ctest-bringup.junit.xml
             build/release/ctest-pilot.junit.xml
+            build/release/ctest-vulkan.junit.xml
           if-no-files-found: warn
           retention-days: 14
 

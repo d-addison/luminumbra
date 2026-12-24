@@ -1,4 +1,5 @@
 #include "../AdapterIdentity.h"
+#include "../ClientBackend.h"
 
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
@@ -34,6 +35,12 @@ std::string ReadIdentity(GLenum name) {
 } // namespace
 
 AdapterIdentity AdapterIdentity::read(GLFWwindow* window) {
+    if (const auto* backend = ClientBackend::current()) {
+        auto result = backend->identity();
+        glfwGetFramebufferSize(
+            window, &result.inputs.framebufferWidth, &result.inputs.framebufferHeight);
+        return result;
+    }
     AdapterIdentity info;
     // Isolate each startup probe from stale errors and from the following renderer work.
     (void)ConsumeGlErrors();

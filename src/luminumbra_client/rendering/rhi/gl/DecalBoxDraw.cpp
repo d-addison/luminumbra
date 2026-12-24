@@ -1,11 +1,15 @@
 #include "../DecalBoxDraw.h"
 #include "../../AttributedGl.h"
+#include "../PassResources.h"
+#include "../Program.h"
 #include "LegacyLabels.h"
+#include "LegacyResources.h"
 #include "Resources.h"
 
 #include <algorithm>
 #include <array>
 #include <glad/glad.h>
+#include <utility>
 
 namespace Luminumbra::Rendering::Rhi {
 namespace {
@@ -57,6 +61,8 @@ void DecalBoxDraw::init_buffers() {
     if (storage_)
         return;
     storage_ = std::make_unique<Storage>();
+    if (without_opengl())
+        return; // The device makes its own from the images below.
     auto& s = *storage_;
     glGenVertexArrays(1, &s.vao); // no attributes: the box is generated from gl_VertexID
     glBindVertexArray(s.vao);
@@ -91,16 +97,18 @@ void DecalBoxDraw::init_buffers() {
 void DecalBoxDraw::destroy_buffers() {
     if (!storage_)
         return;
-    auto& s = *storage_;
-    glDeleteVertexArrays(1, &s.vao);
-    glDeleteBuffers(1, &s.instance_block);
-    const std::array<GLuint, 4> textures = {s.atlas, s.receiver_table, s.blank, s.normal_copy};
-    glDeleteTextures(static_cast<GLsizei>(textures.size()), textures.data());
+    if (auto& s = *storage_; s.vao) {
+        glDeleteVertexArrays(1, &s.vao);
+        glDeleteBuffers(1, &s.instance_block);
+        const std::array<GLuint, 4> textures = {s.atlas, s.receiver_table, s.blank, s.normal_copy};
+        glDeleteTextures(static_cast<GLsizei>(textures.size()), textures.data());
+    }
     storage_.reset();
+    images_.reset();
 }
 
 bool DecalBoxDraw::ready() const {
-    return storage_ && storage_->atlas != 0;
+    return storage_ && (storage_->vao ? storage_->atlas != 0 : images_ && images_->width != 0);
 }
 
 void DecalBoxDraw::upload_atlas(std::uint32_t width,
@@ -109,7 +117,16 @@ void DecalBoxDraw::upload_atlas(std::uint32_t width,
     if (!storage_ || width == 0 || height == 0 ||
         rgba.size() != static_cast<std::size_t>(width) * height * 4u)
         return;
+    auto images = std::make_shared<DecalBoxImages>();
+    if (images_)
+        images->receivers = images_->receivers;
+    images->width = width;
+    images->height = height;
+    images->rgba.assign(rgba.begin(), rgba.end());
+    images_ = std::move(images);
     auto& s = *storage_;
+    if (!s.vao)
+        return;
     if (s.atlas != 0 && (s.atlas_width != width || s.atlas_height != height)) {
         glDeleteTextures(1, &s.atlas);
         s.atlas = 0;
@@ -140,6 +157,12 @@ void DecalBoxDraw::upload_atlas(std::uint32_t width,
 
 void DecalBoxDraw::upload_receiver_table(std::span<const std::uint16_t> masks) {
     if (!storage_ || masks.size() != kDecalReceiverTableSize)
+        return;
+    auto images =
+        images_ ? std::make_shared<DecalBoxImages>(*images_) : std::make_shared<DecalBoxImages>();
+    std::ranges::copy(masks, images->receivers.begin());
+    images_ = std::move(images);
+    if (!storage_->vao)
         return;
     glBindTexture(GL_TEXTURE_2D, storage_->receiver_table);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
@@ -270,6 +293,30 @@ void DecalBoxDraw::end() {
     glDrawBuffers(static_cast<GLsizei>(kRestoreBuffers.size()), kRestoreBuffers.data());
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     storage_->in_frame = false;
+}
+
+std::uint32_t DecalBoxDraw::submit(const DecalBoxes& command) {
+    const auto program = Gl::program_name(command.program);
+    if (!program || command.instances.empty() ||
+        !begin(command.gbuffer, command.extent.width, command.extent.height))
+        return 0;
+    AttributedGl::UseProgram(glUseProgram, program);
+    constexpr std::array samplers{"u_gPosition",
+                                  "u_gDepth",
+                                  "u_normalCopy",
+                                  "u_authoredSurface",
+                                  "u_decalAtlas",
+                                  "u_receiverLut"};
+    for (std::size_t unit = 0; unit < samplers.size(); ++unit)
+        set_uniform(command.program, samplers[unit], static_cast<int>(unit));
+    command.write(command.program);
+    const auto draws = for_each_decal_draw(command.instances, [&](auto batch, DecalBoxPass pass) {
+        set_uniform(command.program, "u_decalPass", static_cast<int>(pass));
+        draw(batch, pass);
+        return true;
+    });
+    end();
+    return draws;
 }
 
 } // namespace Luminumbra::Rendering::Rhi

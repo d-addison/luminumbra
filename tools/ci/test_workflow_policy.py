@@ -2871,7 +2871,8 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             # Runs in the pinned image and follows the base-loaded native route.
             # #85 adds the shared socket tests and a two-process GNS loopback run.
             "gns-compile-probe": "70c718980a2bb7b644cc5ad2ffff0f72e88a95e15cfbd5d53be64a1fb6b289d8",
-            "diligent-rhi": "3e95e478549b608579ad0ada53b38d7eebe12eeff24a145d84201e7e54897d0a",
+            # Adds the headless Vulkan device and pass parity suites.
+            "diligent-rhi": "caa0dea55f3b670bc4cbe664dda0c098d1ef8b0b58a653557b570e3e24307281",
             "linux-result": "54406ca920e7abcac46da370da16433f9ae942b2f14bacad5c906058871ed632",
             "lint": "1c3f16ca83af19751ae8361feefabf8d1dd33650744f4d16e70c7cbade291a29",
             # Runs in the pinned image and follows the base-loaded native route (8 shards).

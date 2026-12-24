@@ -3,6 +3,7 @@
 #include "../../FarWorldReplay.h"
 #include "../../GBufferTargets.h"
 #include "../../Shader.h"
+#include "../PassResources.h"
 #include "LegacyLabels.h"
 #include "Resources.h"
 #include "rendering/AttributedGl.h"
@@ -134,8 +135,12 @@ ParticleBuffers::~ParticleBuffers() {
 }
 
 void ParticleBuffers::reset() {
+    if (auto* device = PassResources::owner(handle_))
+        device->release(std::exchange(handle_, {}));
     if (handle_)
         billboards().retire(std::exchange(handle_, {}));
+    kept_ = {};
+    kept_history_ = {};
     mappings_ = {};
     history_mappings_ = {};
 }
@@ -155,8 +160,30 @@ u32 ParticleBuffers::history_buffer(std::size_t ring) const {
     return storage ? storage->history_buffers.at(ring) : 0;
 }
 
+void ParticleBuffers::publish(std::size_t ring, std::size_t count) const {
+    auto* device = PassResources::owner(handle_);
+    if (device && count && ring < kRingFrames && count <= kMaxInstances)
+        device->write(handle_,
+                      ring,
+                      std::span<const ParticleInstance>(mappings_[ring], count),
+                      std::span<const ParticleMotionHistory>(history_mappings_[ring], count));
+}
+
 void ParticleBuffers::init() {
     reset();
+    if (auto* device = PassResources::current()) {
+        handle_ = device->create_stream();
+        if (!handle_)
+            return;
+        kept_.resize(kRingFrames * kMaxInstances);
+        kept_history_.resize(kRingFrames * kMaxInstances);
+        for (std::size_t ring = 0; ring < kRingFrames; ++ring) {
+            mappings_[ring] = &kept_[ring * kMaxInstances];
+            history_mappings_[ring] = &kept_history_[ring * kMaxInstances];
+        }
+        history_allocations_ += kRingFrames;
+        return;
+    }
     auto next = std::make_unique<BillboardStorage>();
     auto& vao = next->vao;
     auto& buffers = next->buffers;
@@ -242,6 +269,8 @@ void ParticleBuffers::init() {
 }
 
 void apply_particle_blend(bool mark_coverage) {
+    if (without_opengl())
+        return; // Each draw brings its own blending.
     // Premultiplied source over the scene scaled by one minus source alpha. The
     // lit target is float, so a negative dust alpha brightens without clamping.
     // Every surviving billboard fragment covers the dome, even when additive

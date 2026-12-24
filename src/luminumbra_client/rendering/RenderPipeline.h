@@ -2054,6 +2054,12 @@ public:
     u32 static_model_surface_array() const {
         return m_scene_textures.static_model_surface_array();
     }
+    // Albedo, normal and surface, as passes take them.
+    std::array<Rhi::TextureHandle, 3> static_model_images() const {
+        return {m_scene_textures.model_albedo(),
+                m_scene_textures.model_normal(),
+                m_scene_textures.model_surface()};
+    }
     // Dresses a mesh made by GenerateBush in the engine's own leaf sprays, also while a kit
     // supplies the trees. Returns false, and the mesh keeps plain green leaves, without them.
     bool share_leaf_texture(const std::string& mesh_path);

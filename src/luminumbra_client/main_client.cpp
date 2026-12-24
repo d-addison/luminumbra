@@ -16,6 +16,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "WorldScatterContent.h"
 #include "WorldScatterStreamer.h"
 #include "app/AuthoringTools.h"
+#include "app/BackendRestart.h"
 #include "app/BodyTuning.h"
 #include "app/CaveFlourishes.h"
 #include "app/ClientAppContext.h"
@@ -178,6 +179,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "rendering/passes/PassGlHelpers.h"
 #include "rendering/passes/PlantProcgenPass.h" //  render-only procedural plant bake (flag-gated)
 #include "rendering/passes/WaterPass.h"
+#include "rendering/rhi/ClientBackend.h"
 #include "rendering/rhi/DebugOutput.h" // KHR_debug annotations; callback opt-in via LUMIN_GL_DEBUG
 #include "rendering/rhi/ImGuiBackend.h"
 #include "rendering/rhi/ProgramInspection.h"
@@ -820,6 +822,9 @@ static bool CaptureTimelapseFrame(ClientAppContext& g_app,
             g_app.capture.timelapse_settle < g_app.capture.timelapse_settle_frames) {
             ++g_app.capture.timelapse_settle;
             presentation_ready = false;
+            if (g_app.capture.timelapse_fixed_clock)
+                Luminumbra::Client::presentation_clock().set_capture_tick(
+                    static_cast<std::uint64_t>(g_app.capture.timelapse_settle), 60);
         }
         if (!presentation_ready) {
             renderPipeline.set_time_of_day(
@@ -1564,6 +1569,7 @@ int main(int argc, char* argv[]) {
             argc, argv, luminumbra::core::SimulationIdentityValues::kAuthorityRulesRevision)) {
         return 0;
     }
+    Luminumbra::Client::BackendRestart backend_restart(argc, argv);
     // Engine previews and scenarios read foliage through the verified game pack.
     Luminumbra::Client::SetFoliageDirectoryResolver(&Luminumbra::Client::App::FoliageDirectory);
     // After --version (which runs nothing), a --verdict-out run replaces any stale verdict
@@ -1681,7 +1687,9 @@ int main(int argc, char* argv[]) {
         return 2;
     }
     scenario_config.packages_path = path_options.packages;
-    if (scenario_config.temporal_audit) {
+    // --timelapse-fixed-clock: water, sky and clouds show the same moment in every run.
+    if (scenario_config.temporal_audit ||
+        HasCommandLineFlag(argc, argv, "--timelapse-fixed-clock")) {
         Luminumbra::Client::presentation_clock().set_capture_tick(0, 60);
     }
     std::string override_error;
@@ -2305,6 +2313,7 @@ int main(int argc, char* argv[]) {
     g_app.capture.timelapse_fire = HasCommandLineFlag(argc, argv, "--timelapse-fire");
     g_app.capture.timelapse_dig = HasCommandLineFlag(argc, argv, "--timelapse-dig");
     g_app.capture.timelapse_vista = HasCommandLineFlag(argc, argv, "--timelapse-vista");
+    g_app.capture.timelapse_fixed_clock = HasCommandLineFlag(argc, argv, "--timelapse-fixed-clock");
     g_app.capture.timelapse_moon = HasCommandLineFlag(argc, argv, "--timelapse-moon");
     if (g_app.capture.timelapse_moon)
         g_app.capture.timelapse_tod = 0.5f; // midnight unless --timelapse-tod overrides it
@@ -2396,6 +2405,14 @@ int main(int argc, char* argv[]) {
     if (HasCommandLineOption(argc, argv, "--timelapse-weather") &&
         (!pin_clear_weather || g_app.capture.timelapse_frames <= 0)) {
         return refuse_verdict_run("--timelapse-weather accepts only clear in a timelapse run");
+    }
+    // --timelapse-falling: --timelapse-rain floods the land and --timelapse-snow only covers it.
+    g_app.capture.timelapse_falling = GetCommandLineOption(argc, argv, "--timelapse-falling", "");
+    if (HasCommandLineOption(argc, argv, "--timelapse-falling") &&
+        ((g_app.capture.timelapse_falling != "rain" && g_app.capture.timelapse_falling != "snow") ||
+         !g_app.capture.timelapse_fixed_clock || g_app.capture.timelapse_frames <= 0)) {
+        return refuse_verdict_run("--timelapse-falling accepts rain or snow in a timelapse run "
+                                  "with --timelapse-fixed-clock");
     }
     // An authored look and a lighting preset, for captures and look development.
     Luminumbra::Rendering::LightingSettings lighting_settings;
@@ -2646,9 +2663,12 @@ int main(int argc, char* argv[]) {
     static double entry_cursor_y = 0.0;
 
     Rhi::Startup::Factory factory;
-    factory.select = [](Rhi::Backend adapter) {
-        return adapter == Rhi::Backend::Gl;
+    auto selected_backend = Rhi::Backend::Gl;
+    factory.select = [&](Rhi::Backend adapter) {
+        selected_backend = adapter;
+        return Rhi::BackendRefusal(adapter).empty();
     };
+    factory.refusal = Rhi::BackendRefusal;
     factory.initialize = [&] {
         glfwSetErrorCallback(GLFWErrorCallback);
         if (window_host.initialize())
@@ -2663,10 +2683,23 @@ int main(int argc, char* argv[]) {
                                 .hidden = hidden_window,
                                 .pinned = capture_pinned,
                                 .unfocused = scenario_config.active(),
-                                .unscaled = !capture_size.empty() || capture_verdict != nullptr});
+                                .unscaled = !capture_size.empty() || capture_verdict != nullptr,
+                                .opengl = selected_backend == Rhi::Backend::Gl});
         return window != nullptr;
     };
     factory.load_graphics = [&] {
+#ifdef LUMINUMBRA_VULKAN_CLIENT
+        if (selected_backend == Rhi::Backend::Vulkan) {
+            std::string error;
+            auto vulkan = Rhi::open_vulkan_client(*window, error);
+            if (!vulkan) {
+                LUMINUMBRA_CORE_ERROR("Vulkan cannot start: {}", error);
+                return false;
+            }
+            if (!window_host.attach(std::move(vulkan)))
+                return false;
+        }
+#endif
         const int initial_swap_interval =
             luminumbra::core::ResolveFramePacing(
                 g_systemConfig.user().vsync, g_systemConfig.user().frame_cap, pacing_overrides)
@@ -3296,12 +3329,25 @@ int main(int argc, char* argv[]) {
     };
 
     Rhi::Startup startup(std::move(factory));
-    const auto boot = startup.start(Rhi::Backend::Gl);
+    const auto backend_text = Luminumbra::Core::ReadEnvironment("LUMIN_RHI");
+    const auto backend_request = Rhi::RequestedBackend(
+        backend_text ? backend_text->c_str() : nullptr,
+        g_systemConfig.user().graphics.features.backend == luminumbra::core::GraphicsBackend::Vulkan
+            ? Rhi::Backend::Vulkan
+            : Rhi::Backend::Gl);
+    if (!backend_request.warning.empty())
+        LUMINUMBRA_CORE_WARN("{}", backend_request.warning);
+    const auto boot = startup.start(backend_request.backend);
+    for (const auto& failure : boot.failures)
+        LUMINUMBRA_CORE_ERROR(
+            "Graphics backend {} failed: {}", Rhi::BackendName(failure.adapter), failure.reason);
     if (!boot.effective) {
-        const auto& failure = boot.failures.back();
-        LUMINUMBRA_CORE_ERROR("FATAL: GL startup failed: {}", failure.reason);
-        return failure.exit_code;
+        LUMINUMBRA_CORE_ERROR("FATAL: no graphics backend started");
+        return boot.failures.back().exit_code;
     }
+    LUMINUMBRA_CORE_INFO("Graphics backend requested={} effective={}",
+                         Rhi::BackendName(boot.requested),
+                         Rhi::BackendName(*boot.effective));
     auto& renderPipeline = *render_pipeline_owner;
     const auto& inputSettings = uiInputRouter.Contexts().Settings();
 
@@ -5763,6 +5809,15 @@ int main(int argc, char* argv[]) {
         authoringPreview.Restore(renderPipeline);
         if (!startup.accepts(boot.generation))
             break;
+        if (!Rhi::current_device().loss().empty()) {
+            // Leaves as usual, so the world is saved. A measured run must not go on with
+            // another renderer than the one it was started for.
+            exit_code = 1;
+            if (!hidden_window && !scenario_config.active() && !g_app.capture.automated() &&
+                !runtime_boot_recorder.enabled())
+                backend_restart.request();
+            break;
+        }
         if (benchmark_v4 && Luminumbra::Filesystem::capture_content_paths().refused()) {
             LUMINUMBRA_CORE_ERROR("Benchmark content reference escapes inventoried trees");
             exit_code = 2;
@@ -7683,6 +7738,28 @@ int main(int argc, char* argv[]) {
                     // After the clear-weather pin, so snow can be seen under an open sky.
                     if (g_app.capture.timelapse_frames > 0 && g_app.capture.timelapse_snow)
                         renderPipeline.set_snow_cover(*g_app.capture.timelapse_snow);
+                    float effect_step = deltaTime;
+                    if (const auto& falling = g_app.capture.timelapse_falling; !falling.empty()) {
+                        Luminumbra::Rendering::WeatherRenderState weather;
+                        weather.driven = true;
+                        weather.rain_intensity = falling == "rain" ? 1.0f : 0.0f;
+                        weather.snow_intensity = falling == "snow" ? 1.0f : 0.0f;
+                        weather.wetness = weather.rain_intensity;
+                        renderPipeline.set_weather_state(weather);
+                        renderPipeline.set_lightning_state({});
+                        if (auto* particles = renderPipeline.particles()) {
+                            particles->set_precipitation(root_dir / "data/common/particles",
+                                                         g_camera->Position,
+                                                         weather.rain_intensity,
+                                                         weather.snow_intensity);
+                            particles->set_wind(glm::vec3(0.0f));
+                        }
+                        // The number of frames before the world is ready differs between runs.
+                        const bool settled_one =
+                            g_app.capture.timelapse_fallen != g_app.capture.timelapse_settle;
+                        effect_step = settled_one ? 1.0f / 20.0f : 0.0f;
+                        g_app.capture.timelapse_fallen = g_app.capture.timelapse_settle;
+                    }
                     // Snapshot completed simulation events once, before scatter and decals.
                     if (traces_enabled) {
                         const auto tick = gameSession->GetSimulationTickCount();
@@ -7892,7 +7969,7 @@ int main(int argc, char* argv[]) {
                         gameSession->GetRegistry(),
                         *gameSession->GetWorldSystem(),
                         *g_camera,
-                        settling_benchmark_uploads || settling_capture_uploads ? 0.0f : deltaTime,
+                        settling_benchmark_uploads || settling_capture_uploads ? 0.0f : effect_step,
                         g_app.overlay.wireframe_mode,
                         settling_benchmark_uploads || settling_capture_uploads
                             ? Luminumbra::Rendering::UploadPresentation::Settled

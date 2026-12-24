@@ -2,11 +2,14 @@
 
 #include "../DrawHistory.h"
 #include "../GBuffer.h"
+#include "GraphicsDevice.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <vector>
 
 namespace Luminumbra::Rendering::Rhi {
 
@@ -39,13 +42,61 @@ enum class DecalBoxPass : std::uint32_t {
 
 inline constexpr std::uint32_t kDecalReceiverTableSize = 256;
 
-// All GL for the box decal pass. The pass owns the shader and sets its uniforms; this class owns
-// the generated-box vertex array, the instance block, the atlas, the material-id receiver table
-// and the one-per-frame copy of the normal attachment, and it brackets the frame state.
-class DecalBoxDraw {
-public:
+// What the shader reads besides the G-buffer. A backend without the images below keeps its own,
+// made from these.
+struct DecalBoxImages {
+    std::uint32_t width = 0, height = 0;
+    std::vector<std::uint8_t> rgba;
+    std::array<std::uint16_t, kDecalReceiverTableSize> receivers{};
+};
+
+class DecalBoxDraw;
+
+// Every decal of a frame, blended into the normal and albedo of the G-buffer.
+struct DecalBoxes {
     static constexpr HistoryClass history_class = HistoryClass::Other;
 
+    ProgramHandle program;
+    const GBuffer& gbuffer;
+    Extent extent;
+    DecalBoxDraw& storage;
+    std::span<const DecalBoxInstance> instances;
+    ParameterWriter write{};
+};
+
+// Calls submit(batch, pass) for each draw the instances need, in order, and counts the draws.
+// It stops early when submit returns false.
+template<class Submit>
+std::uint32_t for_each_decal_draw(std::span<const DecalBoxInstance> instances,
+                                  const Submit& submit) {
+    std::uint32_t draws = 0;
+    while (!instances.empty()) {
+        const auto batch =
+            instances.first(std::min<std::size_t>(instances.size(), kDecalBatchSize));
+        instances = instances.subspan(batch.size());
+        bool raises = false, lowers = false;
+        for (const auto& decal : batch) {
+            raises |= decal.shape[1] > 0.0f;
+            lowers |= decal.shape[1] < 0.0f;
+        }
+        for (const auto pass :
+             {DecalBoxPass::Colour, DecalBoxPass::RoughnessPlus, DecalBoxPass::RoughnessMinus}) {
+            if ((pass == DecalBoxPass::RoughnessPlus && !raises) ||
+                (pass == DecalBoxPass::RoughnessMinus && !lowers))
+                continue;
+            if (!submit(batch, pass))
+                return draws;
+            ++draws;
+        }
+    }
+    return draws;
+}
+
+// The GL objects of the box decal pass: the generated-box vertex array, the instance block, the
+// atlas, the material-id receiver table and the one-per-frame copy of the normal attachment. The
+// pass owns the shader and gives its parameters with the command.
+class DecalBoxDraw {
+public:
     DecalBoxDraw();
     ~DecalBoxDraw();
     DecalBoxDraw(const DecalBoxDraw&) = delete;
@@ -61,6 +112,14 @@ public:
     // Receiver class mask per G-buffer material id (attachment 1 alpha times 255).
     void upload_receiver_table(std::span<const std::uint16_t> masks);
 
+    [[nodiscard]] const std::shared_ptr<const DecalBoxImages>& images() const {
+        return images_;
+    }
+
+    // The OpenGL encoder's part of draw_decal_boxes.
+    [[nodiscard]] std::uint32_t submit(const DecalBoxes& command);
+
+private:
     // Binds the G-buffer framebuffer, copies the normal attachment and sets the draw state. The
     // texture units are fixed: 0 position, 1 depth, 2 normal copy, 3 authored, 4 atlas, 5 table.
     // Returns false (and changes nothing) when the resources are not ready.
@@ -70,9 +129,10 @@ public:
     // Restores the default blend, mask, depth and framebuffer state.
     void end();
 
-private:
     struct Storage;
     std::unique_ptr<Storage> storage_;
+    std::shared_ptr<const DecalBoxImages>
+        images_; // Replaced whole, so its address tells versions apart.
 };
 
 } // namespace Luminumbra::Rendering::Rhi

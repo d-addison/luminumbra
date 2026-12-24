@@ -15,6 +15,10 @@ namespace Luminumbra::Rendering {
 struct StaticTexture;
 struct RenderContext;
 class RenderResourceRegistry;
+namespace Rhi {
+struct LayeredImage;
+class PassResources;
+} // namespace Rhi
 struct TerrainCullingTestPeer;
 struct TextureFileTestPeer;
 
@@ -113,21 +117,22 @@ public:
     bool upload_ground_patch(std::span<const glm::vec4> texels, int side);
     void bind_ground_patch() const;
     bool has_ground_patch() const {
-        return m_groundPatch != 0;
+        return m_groundPatch != 0 || m_device.ground;
     }
 
     void populate_lighting(RenderContext& ctx) const;
     void populate_gbuffer(RenderContext& ctx) const;
+    TextureHandle material_lut() const;
     TextureHandle model_albedo() const;
     TextureHandle model_normal() const;
     TextureHandle model_surface() const;
     void destroy();
 
     bool has_terrain() const {
-        return m_terrainTextureArray != 0;
+        return m_terrainTextureArray != 0 || m_device.terrain;
     }
     bool has_material_lut() const {
-        return m_materialLUT != 0;
+        return m_materialLUT != 0 || m_device.materials;
     }
     std::size_t terrain_fallback_layers() const {
         return m_terrain_texture_fallback_layers;
@@ -143,10 +148,10 @@ public:
         return m_skinnedTextureArray;
     }
     int skinned_albedo_layer() const {
-        return m_skinnedTextureArray ? 0 : -1;
+        return m_skinnedTextureArray || m_device.skinned ? 0 : -1;
     }
     int skinned_normal_layer() const {
-        return m_skinnedTextureArray ? 1 : -1;
+        return m_skinnedTextureArray || m_device.skinned ? 1 : -1;
     }
     u32 static_model_texture_array() const {
         return m_staticModelTextureArray;
@@ -160,7 +165,8 @@ public:
 
 private:
     static constexpr int kSkinnedTextureResolution = 256;
-    static bool upload_skinned_texture(const std::filesystem::path& path, int layer);
+    bool upload_skinned_texture(const std::filesystem::path& path, int layer);
+    void finish_skinned_textures();
     static constexpr int kStaticModelTextureLayers = 4;
     static constexpr float kEmissiveLutScale = 8.0f;
 
@@ -176,6 +182,27 @@ private:
 
     // Reject malformed headers and payloads before publishing the mip chain.
     static bool load_ltex_cpu_image(const std::filesystem::path& path, LtexCpuImage& out);
+
+    // The first level of one terrain plate at the chosen size, or null.
+    static const unsigned char*
+    load_plate(const std::filesystem::path& path, unsigned first_mip, LtexCpuImage& image);
+
+    // The same images on a device other than OpenGL, which has no names for them.
+    struct DeviceTextures {
+        TextureHandle terrain, normals, roughness;
+        TextureHandle materials, ground, skinned;
+        std::array<TextureHandle, 3> models; // Albedo, normal, surface.
+    };
+    // Gives back what the slot held and makes the image anew.
+    bool renew(PassResources& device,
+               TextureHandle& slot,
+               const char* key,
+               const char* label,
+               const LayeredImage& image);
+    void init_device_terrain(PassResources& device,
+                             const std::filesystem::path& root,
+                             unsigned first_mip);
+    ModelPage upload_device_page(PassResources& device, const std::array<StaticTexture, 3>& maps);
 
     void upload_field(
         std::span<const float> pixels, glm::vec2 origin, int extent, float cell_size, bool dual);
@@ -196,8 +223,10 @@ private:
     struct PageMap {
         u32 name = 0;
         std::size_t bytes = 0;
+        TextureHandle image; // In place of the name, away from OpenGL.
     };
     std::deque<PageMap> m_modelPages; // The ledger borrows the address of each name.
+    DeviceTextures m_device;
     TextureHandle m_field;
     glm::vec2 m_field_origin{0.0f};
     float m_cell_size = 24.0f;

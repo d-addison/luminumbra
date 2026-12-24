@@ -1,4 +1,5 @@
 #include "../ProgramInspection.h"
+#include "../PassResources.h"
 #include "../ReadPixels.h"
 #include "LegacyResources.h"
 #include "core/Log.h"
@@ -109,6 +110,9 @@ bool inspect_constant(ProgramHandle program, const char* name, std::span<float> 
 }
 
 bool read_photo_pixels(Extent extent, std::span<unsigned char> destination) {
+    if (without_opengl())
+        return read_pixels(
+            WindowBackBuffer{extent}, {0, 0, extent}, PixelFormat::RGB8, destination);
     unsigned stale_errors = 0;
     for (unsigned query = 0; query < 8; ++query) {
         if (glGetError() == GL_NO_ERROR)

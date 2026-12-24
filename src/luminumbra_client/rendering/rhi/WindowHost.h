@@ -1,10 +1,12 @@
 #pragma once
 
 #include <array>
+#include <memory>
 
 struct GLFWwindow;
 
 namespace Luminumbra::Rendering::Rhi {
+class ClientBackend;
 
 // Owns GLFW and one context on the calling thread. Input and window mode
 // callbacks stay with the application and borrow the returned window.
@@ -18,9 +20,10 @@ public:
         bool unfocused = false;
         bool unscaled = false;
         bool preview = false;
+        bool opengl = true; // Otherwise attach() gives the window its images.
     };
 
-    WindowHost() = default;
+    WindowHost();
     virtual ~WindowHost();
     WindowHost(const WindowHost&) = delete;
     WindowHost& operator=(const WindowHost&) = delete;
@@ -29,6 +32,8 @@ public:
     [[nodiscard]] GLFWwindow* create(Options options);
     void make_current() const noexcept;
     [[nodiscard]] bool load_graphics();
+    // For a window without OpenGL, before load_graphics().
+    bool attach(std::unique_ptr<ClientBackend> backend);
     void stop_submissions() noexcept;
     void destroy_window() noexcept;
     void shutdown() noexcept;
@@ -59,11 +64,17 @@ protected:
     virtual void swap_buffers();
 
 private:
+    bool usable() const;
+
     GLFWwindow* m_window = nullptr;
+    std::unique_ptr<ClientBackend> m_backend;
+    bool m_opengl = true;
     bool m_initialized = false;
     bool m_preview = false;
     bool m_loaded = false;
     int m_interval = -1;
+    // OpenGL remembers the last color that was cleared to.
+    mutable std::array<float, 4> m_color{0, 0, 0, 0};
     Framebuffer m_frame{};
 };
 

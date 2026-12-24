@@ -5,6 +5,8 @@
 #include "../../RenderContext.h"
 #include "../../SurfaceWeatherFrame.h"
 #include "../AsyncReadbackRing.h"
+#include "../ClientBackend.h"
+#include "../PassResources.h"
 #include "../Program.h"
 #include "Compute.h"
 #include "FrameBuffers.h"
@@ -472,6 +474,8 @@ FoliageInputs foliage_inputs(const RenderContext& ctx, RenderResourceRegistry& r
 }
 
 bool foliage_feedback_supported() {
+    if (without_opengl())
+        return true; // The program says so if the device cannot.
     return glTransformFeedbackVaryings && glGetTransformFeedbackVarying &&
            glGenTransformFeedbacks && glBindTransformFeedback && glBeginTransformFeedback &&
            glEndTransformFeedback && glDeleteTransformFeedbacks &&
@@ -479,6 +483,13 @@ bool foliage_feedback_supported() {
 }
 
 void foliage_identity(FoliageQualificationEvidence& evidence) {
+    if (const auto* client = ClientBackend::current()) {
+        const auto adapter = client->identity();
+        evidence.gl_vendor = adapter.inputs.vendor;
+        evidence.gl_renderer = adapter.inputs.renderer;
+        evidence.gl_version = adapter.inputs.version;
+        return;
+    }
     const auto identity = [](GLenum name) {
         const auto* value = glGetString(name);
         return value ? std::string(reinterpret_cast<const char*>(value)) : std::string();
@@ -493,6 +504,11 @@ FoliageBuffers::~FoliageBuffers() {
 }
 
 void FoliageBuffers::init() {
+    if (auto* device = PassResources::current()) {
+        reset();
+        handle_ = device->create_stream();
+        return;
+    }
     auto storage = std::make_unique<Storage>();
     glGenVertexArrays(1, &storage->vao);
     if (!storage->vao)
@@ -534,6 +550,10 @@ void FoliageBuffers::init() {
 }
 
 void FoliageBuffers::reset() {
+    if (auto* device = PassResources::owner(handle_)) {
+        device->release(std::exchange(handle_, {}));
+        return;
+    }
     if (handle_) {
         foliage().retire(std::exchange(handle_, {}));
         glBindBuffer(GL_ARRAY_BUFFER, 0);
@@ -553,6 +573,10 @@ void FoliageBuffers::cache_draw_uniforms(ProgramHandle program) {
 }
 
 std::size_t FoliageBuffers::upload(std::span<const FoliageInstance> instances) {
+    if (auto* device = PassResources::owner(handle_)) {
+        const auto blades = instances.first(std::min(capacity, instances.size()));
+        return !blades.empty() && device->write(handle_, blades) ? blades.size() : 0;
+    }
     const auto* storage = foliage().find(handle_);
     if (!storage)
         return 0;

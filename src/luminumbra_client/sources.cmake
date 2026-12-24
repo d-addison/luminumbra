@@ -25,6 +25,7 @@ endif()
 set(CLIENT_ENGINE_SOURCES
     # App (pre-main() helpers + frame-loop regions peeled out of main_client.cpp)
     ${CMAKE_CURRENT_LIST_DIR}/app/FrameAttribution.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/BackendRestart.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/CaveContent.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/CaveDressing.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/CaveLive.cpp
@@ -172,6 +173,8 @@ set(CLIENT_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DecalBoxDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DecalDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/LoadingDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/CallGuard.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ImGuiOverlay.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ImGuiBackend.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/WindowHost.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/InspectorImage.cpp
@@ -329,7 +332,54 @@ set(CLIENT_VENDOR_SOURCES)
 
 # Graphics-independent attempt coordinator shared with the backend tests.
 set(CLIENT_RHI_STARTUP_SOURCES
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/RhiBackend.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/Startup.cpp
+)
+
+# Adapter rules and the GLSL rewrite of the Vulkan backend. Neither needs Diligent or a
+# GPU, so every configuration builds and tests them.
+set(CLIENT_RHI_VULKAN_RULES_SOURCES
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/DeviceProbe.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/VulkanGlsl.cpp
+)
+
+# The Vulkan backend. Built only with LUMINUMBRA_ENABLE_DILIGENT.
+set(CLIENT_RHI_VULKAN_SOURCES
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/AtlasBake.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/ComputeStore.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/DecalBoxDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/DeviceFeatures.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/DeviceLoss.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/DeviceVk.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/FarDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/FoliageDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/FrameProfiler.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/FullscreenDevice.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/GBufferDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/GlassDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/GpuTimestamps.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/Ground.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/ImageStore.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/NativeWindow.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/ParticleDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/PassStorage.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/PixelRead.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/Readback.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/RegionDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/SceneDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/SceneMesh.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/StaticImages.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/ShadowDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/StaticDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/TerrainDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/TerrainOcclusion.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/TriangleCounts.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/UiDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/VulkanClient.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/WaterDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/WaterfallDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/LineDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/Window.cpp
 )
 
 # Shared client main body.

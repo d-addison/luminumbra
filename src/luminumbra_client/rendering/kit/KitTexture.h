@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -47,6 +48,10 @@ std::vector<std::uint8_t> DirectDescriptor(MapKind kind);
 // BC format of the map kind.
 Rendering::StaticTexture
 Transcode(std::span<const std::uint8_t> bytes, MapKind kind, TextureSupport support = {});
+
+// The first texel of the last level as RGBA8, which in a complete chain is the mean. Only for
+// BC7 and RGBA8.
+std::array<std::uint8_t, 4> LastTexel(const Rendering::StaticTexture& texture);
 
 // Pad a square of tightly packed linear RGBA8 views to the tier extent
 // and generate a complete deterministic BC7 chain.

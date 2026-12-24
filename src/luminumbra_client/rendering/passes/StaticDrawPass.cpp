@@ -204,7 +204,7 @@ StaticDrawStats StaticDrawPass::Render(const RenderView& view,
     auto& shader = *selected_shader;
     std::string mesh_key;
     const auto* surface = caller ? caller->surface_weather : nullptr;
-    bool first_draw = true;
+    const StaticDraw* first_draw = nullptr;
     const bool culls = caller && caller->frustum_cull;
     ModelDetailStats visible;
     const StaticDraw* last_visible = nullptr;
@@ -218,12 +218,12 @@ StaticDrawStats StaticDrawPass::Render(const RenderView& view,
             last_visible = &draw;
         }
         // The batch binds its program before this per-draw callback.
-        if (first_draw) {
+        if (!first_draw || first_draw == &draw) {
             UploadSurfaceWeather(shader, surface, "matte_dielectric");
             const float snow = surface ? surface->snow_cover : 0.0f;
             shader.setFloat("u_snowCover", snow);
             shader.setFloat("u_surfaceCold", SurfaceStateModel::FreezingFromSnow(snow));
-            first_draw = false;
+            first_draw = &draw;
         }
         const auto& bounds = draw.world_bounds;
         UploadGroundContact(shader,

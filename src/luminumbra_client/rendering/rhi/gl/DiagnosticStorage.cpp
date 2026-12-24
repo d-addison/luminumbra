@@ -1,4 +1,6 @@
+#include "../../RenderResourceRegistry.h"
 #include "../DiagnosticTargets.h"
+#include "../PassResources.h"
 #include "LegacyLabels.h"
 
 #include <cassert>
@@ -29,6 +31,10 @@ void destroy(GLuint texture, GLuint framebuffer) {
         glDeleteTextures(1, &texture);
     }
 }
+void release(TextureHandle image) {
+    if (auto* owner = PassResources::owner(image))
+        owner->release(image);
+}
 } // namespace
 
 DiagnosticTargets::~DiagnosticTargets() {
@@ -38,6 +44,7 @@ DiagnosticTargets::~DiagnosticTargets() {
         std::terminate();
     }
     destroy(texture_, framebuffer_);
+    release(image_);
 }
 
 // Off performs no GL calls when already empty. Refusal retains old storage.
@@ -52,6 +59,10 @@ bool DiagnosticTargets::ensure(bool enabled,
     if (extent.width == 0 || extent.height == 0 || extent.width > 16384 || extent.height > 16384 ||
         extent.width > max_pixels / extent.height || draw_buffers == 0) {
         return false;
+    }
+    if (auto* device = PassResources::current()) {
+        // Outputs 0 to 7 are what every device must have.
+        return draw_buffers <= 8 && ensure_image(*device, extent);
     }
     if (glGetInternalformativ == nullptr || glTexStorage2D == nullptr ||
         glClearTexImage == nullptr) {
@@ -132,11 +143,38 @@ bool DiagnosticTargets::reset() {
         return false;
     }
     destroy(texture_, framebuffer_);
+    release(image_);
     texture_ = 0;
     framebuffer_ = 0;
+    image_ = {};
     extent_ = {};
     return true;
 }
+
+bool DiagnosticTargets::ensure_image(PassResources& device, const DiagnosticExtent& extent) {
+    if (image_ && extent_.width == extent.width && extent_.height == extent.height)
+        return true;
+    if (leases_ != 0)
+        return false;
+    TextureDesc desc;
+    desc.width = extent.width;
+    desc.height = extent.height;
+    desc.format = StorageFormat::RGBA32UI;
+    desc.min_filter = desc.mag_filter = SamplerFilter::Nearest;
+    desc.wrap_s = desc.wrap_t = SamplerWrap::ClampToEdge;
+    const auto image = device.create_texture(desc, "diagnostic_targets.texture");
+    if (!image)
+        return false;
+    if (!device.clear(image, 0.0f)) {
+        device.release(image);
+        return false;
+    }
+    release(image_);
+    image_ = image;
+    extent_ = extent;
+    return true;
+}
+
 bool DiagnosticTargets::texture_bound() const {
     if (texture_ == 0) {
         return false;

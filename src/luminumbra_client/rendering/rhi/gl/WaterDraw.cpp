@@ -1,6 +1,7 @@
 #include "../WaterDraw.h"
 #include "../../AttributedGl.h"
 #include "../DrawResources.h"
+#include "../PassResources.h"
 #include "../Program.h"
 #include "../ReadPixels.h"
 #include "LegacyLabels.h"
@@ -16,6 +17,17 @@ using Gl::Resources;
 
 TextureHandle
 solid(RenderResourceRegistry& registry, std::array<unsigned char, 4> rgba, const char* label) {
+    if (auto* device = PassResources::current()) {
+        TextureDesc desc;
+        desc.width = desc.height = 1;
+        desc.format = StorageFormat::RGBA8Unorm;
+        desc.min_filter = desc.mag_filter = SamplerFilter::Linear;
+        desc.wrap_s = desc.wrap_t = SamplerWrap::Repeat;
+        const auto image = device->create_texture(desc, label);
+        if (image)
+            (void)device->write(image, 0, 0, std::as_bytes(std::span(rgba)));
+        return image;
+    }
     GLuint texture = 0;
     glGenTextures(1, &texture);
     if (!texture)
@@ -291,6 +303,10 @@ WaterTextures create_water_textures(RenderResourceRegistry& registry, u32 resolu
         result.pattern = {};
         return result;
     }
+    if (auto* device = PassResources::owner(result.pattern)) {
+        (void)device->clear(result.pattern, 0);
+        return result;
+    }
     glBindFramebuffer(GL_FRAMEBUFFER, Resources::name(registry, result.generator));
     glClearColor(0, 0, 0, 0);
     glClear(GL_COLOR_BUFFER_BIT);
@@ -310,6 +326,10 @@ WaterInventory water_inventory(const RenderResourceRegistry& registry,
 
 void destroy_water_textures(RenderResourceRegistry& registry, WaterTextures& textures) {
     for (auto handle : {textures.normal, textures.flow, textures.black, textures.underwater}) {
+        if (auto* device = PassResources::owner(handle)) {
+            device->release(handle);
+            continue;
+        }
         const auto name = Resources::name(registry, handle);
         if (name && registry.release(handle))
             glDeleteTextures(1, &name);
@@ -321,6 +341,8 @@ void destroy_water_textures(RenderResourceRegistry& registry, WaterTextures& tex
 }
 
 void water_shader_unavailable() {
+    if (without_opengl())
+        return;
     begin_water();
     end_water();
 }

@@ -22,6 +22,9 @@ FarRegionMesh upload_far_region(std::span<const VoxelVertex> vertices,
                                 std::span<const std::uint32_t> indices,
                                 const std::string& label);
 void bind_far_region(const FarRegionMesh& mesh);
+// Null on OpenGL.
+class RegionMesh;
+const RegionMesh* region_mesh(const FarRegionMesh& mesh);
 
 } // namespace Rendering::Rhi
 } // namespace Luminumbra

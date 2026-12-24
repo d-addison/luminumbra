@@ -1,11 +1,15 @@
 #include "../DrawResources.h"
 #include "../../GBufferTargets.h"
 #include "../../RenderContext.h"
+#include "../PassResources.h"
 #include "FrameBuffers.h"
 #include "LegacyLabels.h"
 #include "Resources.h"
 
+#include <algorithm>
 #include <glad/glad.h>
+#include <glm/gtc/packing.hpp>
+#include <vector>
 
 namespace Luminumbra::Rendering::Rhi {
 DrawInputs draw_inputs(const RenderContext& ctx, RenderResourceRegistry& registry) {
@@ -39,6 +43,8 @@ OcclusionTargets occlusion_targets(const RenderResourceRegistry& registry) {
 }
 
 PositionMesh create_dome(RenderResourceRegistry& registry, std::span<const float, 108> positions) {
+    if (auto* other = PassResources::current())
+        return {registry.create_mesh(*other, MeshShape::Triangles, positions), {}};
     GLuint geometry = 0, vertices = 0;
     glGenVertexArrays(1, &geometry);
     glGenBuffers(1, &vertices);
@@ -59,19 +65,23 @@ PositionMesh create_dome(RenderResourceRegistry& registry, std::span<const float
 
 void destroy_dome(RenderResourceRegistry& registry, PositionMesh& mesh) {
     const auto geometry = Gl::Resources::name(registry, mesh.geometry);
-    if (geometry && registry.release(mesh.geometry))
+    if (registry.release(mesh.geometry) && geometry)
         glDeleteVertexArrays(1, &geometry);
     Gl::release_buffer(mesh.vertices);
     mesh = {};
 }
 
 TargetHandle create_dynamic_target(RenderResourceRegistry& registry, const char* label) {
+    if (auto* other = PassResources::current())
+        return other->create_open_target();
     GLuint target = 0;
     glCreateFramebuffers(1, &target);
     Gl::label_gl_object(GL_FRAMEBUFFER, target, label);
     return Gl::Resources::import_target(registry, label, target);
 }
 void destroy_dynamic_target(RenderResourceRegistry& registry, TargetHandle& handle) {
+    if (auto* other = PassResources::owner(handle))
+        other->release(handle);
     const auto target = Gl::Resources::name(registry, handle);
     if (target && registry.release(handle))
         glDeleteFramebuffers(1, &target);
@@ -85,7 +95,8 @@ void detach_color(const RenderResourceRegistry& registry, TargetHandle handle) {
 TextureHandle
 create_scratch(RenderResourceRegistry& registry, const char* key, const TextureDesc& desc) {
     // Null data allocates storage, even when the replay host has a bound unpack buffer.
-    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    if (!PassResources::current())
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
     return registry.create_texture(key, desc);
 }
 
@@ -93,6 +104,10 @@ void attach_forward(std::optional<GBufferDiagnosticAttachment>& diagnostic_attac
                     const RenderResourceRegistry& registry,
                     TargetHandle handle,
                     Extent extent) {
+    if (without_opengl()) {
+        diagnostic_attachment.emplace(handle, DiagnosticExtent{extent.width, extent.height});
+        return;
+    }
     const auto framebuffer = Gl::Resources::name(registry, handle);
     if (!framebuffer || !glIsFramebuffer(framebuffer)) {
         // A stale target must refuse the active capture just like a missing
@@ -116,10 +131,10 @@ void attach_forward(std::optional<GBufferDiagnosticAttachment>& diagnostic_attac
 }
 
 bool depth_test_enabled() {
-    return glIsEnabled(GL_DEPTH_TEST) == GL_TRUE;
+    return without_opengl() || glIsEnabled(GL_DEPTH_TEST) == GL_TRUE;
 }
 bool culling_enabled() {
-    return glIsEnabled(GL_CULL_FACE) == GL_TRUE;
+    return without_opengl() || glIsEnabled(GL_CULL_FACE) == GL_TRUE;
 }
 
 TextureHandle create_color(RenderResourceRegistry& registry,
@@ -259,8 +274,14 @@ prepare_transparency_masks(RenderResourceRegistry& registry, Extent extent, bool
         return {};
     // Clear even on frames where the scheduler prunes both OIT stages.
     constexpr GLubyte zero = 0;
-    for (auto handle : std::to_array({masks.reactive, masks.composition}))
+    for (auto handle : std::to_array({masks.reactive, masks.composition})) {
+        if (auto* other = PassResources::owner(handle)) {
+            if (!other->clear(handle, 0))
+                return {};
+            continue;
+        }
         glClearTexImage(Gl::Resources::name(registry, handle), 0, GL_RED, GL_UNSIGNED_BYTE, &zero);
+    }
     return masks;
 }
 
@@ -288,6 +309,16 @@ create_depth(RenderResourceRegistry& registry, const char* key, Extent extent, c
 }
 
 TextureHandle create_attachment(RenderResourceRegistry& registry, Extent extent) {
+    constexpr const char* label = "lighting_pass.contribution_texture";
+    if (auto* other = PassResources::current())
+        return other->create_texture({.width = extent.width,
+                                      .height = extent.height,
+                                      .format = StorageFormat::RGBA16F,
+                                      .min_filter = SamplerFilter::Nearest,
+                                      .mag_filter = SamplerFilter::Nearest,
+                                      .wrap_s = SamplerWrap::ClampToEdge,
+                                      .wrap_t = SamplerWrap::ClampToEdge},
+                                     label);
     GLuint texture = 0;
     GLint maximum = 0;
     glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maximum);
@@ -302,7 +333,7 @@ TextureHandle create_attachment(RenderResourceRegistry& registry, Extent extent)
         return {};
     }
     glBindTexture(GL_TEXTURE_2D, texture);
-    Gl::label_gl_object(GL_TEXTURE, texture, "lighting_pass.contribution_texture");
+    Gl::label_gl_object(GL_TEXTURE, texture, label);
     glTexStorage2D(GL_TEXTURE_2D,
                    1,
                    GL_RGBA16F,
@@ -323,6 +354,8 @@ TextureHandle create_attachment(RenderResourceRegistry& registry, Extent extent)
     return Gl::Resources::import_texture(registry, "lighting.contributions", texture);
 }
 void destroy_attachment(RenderResourceRegistry& registry, TextureHandle& handle) {
+    if (auto* other = PassResources::owner(handle))
+        other->release(handle);
     const auto texture = Gl::Resources::name(registry, handle);
     if (texture && registry.release(handle))
         glDeleteTextures(1, &texture);
@@ -337,6 +370,11 @@ bool upload_half_color(const RenderResourceRegistry& registry,
     if (!desc || desc->format != StorageFormat::RG16F || desc->layers != 1 || desc->depth ||
         registry.texture_allocation_bytes(*desc) != data.size_bytes() || data.empty())
         return false;
+    if (auto* other = PassResources::owner(handle)) {
+        std::vector<float> texels(data.size());
+        std::ranges::transform(data, texels.begin(), glm::unpackHalf1x16);
+        return other->write(handle, texels);
+    }
     glBindTexture(GL_TEXTURE_2D, Gl::Resources::name(registry, handle));
     glTexSubImage2D(GL_TEXTURE_2D,
                     0,
@@ -360,6 +398,8 @@ bool upload_color(const RenderResourceRegistry& registry,
         (desc->format != StorageFormat::RGB16F && desc->format != StorageFormat::RGBA16F) ||
         registry.texture_allocation_bytes(*desc) != data.size_bytes() / 2 || data.empty())
         return false;
+    if (auto* other = PassResources::owner(handle))
+        return other->write(handle, data);
     const auto texture = Gl::Resources::name(registry, handle);
     const auto width = static_cast<GLsizei>(desc->width);
     const auto height = static_cast<GLsizei>(desc->height);

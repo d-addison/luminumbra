@@ -105,10 +105,11 @@ struct RenderContext {
             return false;
         if (!offscreen_active)
             return !presentation && !preview_source;
-        if (!registry->valid(presentation))
+        // A device without OpenGL draws to the preview itself, not to a local import of it.
+        if (presentation != preview_source && !registry->valid(presentation))
             return false;
         if (!preview_source)
-            return true;
+            return static_cast<bool>(presentation);
         const auto source = preview_owner.lock();
         return source && source->valid(preview_source);
     }

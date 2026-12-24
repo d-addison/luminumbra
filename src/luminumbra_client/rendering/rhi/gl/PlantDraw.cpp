@@ -1,6 +1,7 @@
 #include "../PlantDraw.h"
 #include "../../GBufferTargets.h"
 #include "../../RenderContext.h"
+#include "../PassResources.h"
 #include "Compute.h"
 #include "FrameBuffers.h"
 #include "LegacyLabels.h"
@@ -16,6 +17,8 @@ namespace {
 
 constexpr auto max_count = std::numeric_limits<GLsizei>::max();
 constexpr std::array<SceneColor, 4> outputs{};
+// Every Vulkan device lets a shader read this much of a buffer.
+constexpr GLint64 vulkan_block_limit = 1 << 27;
 
 struct Store {
     StorageBuffer buffer;
@@ -60,6 +63,12 @@ PlantDraw::~PlantDraw() = default;
 
 void PlantDraw::init_buffers() {
     auto next = std::make_unique<Storage>();
+    if (without_opengl()) {
+        next->block_limit = vulkan_block_limit;
+        destroy_buffers();
+        storage_ = std::move(next);
+        return;
+    }
     glCreateVertexArrays(1, &next->vao);
     if (!next->vao)
         return;
@@ -85,9 +94,15 @@ void PlantDraw::destroy_buffers() {
 }
 
 std::vector<PlantVertex> PlantDraw::read_vertex_store() const {
-    if (!storage_ || !storage_->vertices.name())
+    if (!storage_ || !storage_->vertices.capacity)
         return {};
     std::vector<PlantVertex> mesh(storage_->vertices.capacity / sizeof(PlantVertex));
+    const auto handle = storage_->vertices.buffer.handle();
+    if (auto* device = PassResources::owner(handle)) {
+        if (!device->read(handle, std::as_writable_bytes(std::span(mesh))))
+            mesh.clear();
+        return mesh;
+    }
     glGetNamedBufferSubData(storage_->vertices.name(),
                             0,
                             static_cast<GLsizeiptr>(mesh.size() * sizeof(PlantVertex)),
@@ -112,18 +127,28 @@ void PlantDraw::set_plants(std::span<const PlantVertex> vertices,
         indices.size() > max_count / sizeof(u32) ||
         std::ranges::any_of(indices, [&](u32 index) { return index >= vertices.size(); }))
         return;
-    const bool complete = storage_->vertices.upload(
-                              std::as_bytes(vertices), "plant_procgen.vbo", BufferUsage::Vertex) &&
-                          storage_->indices.upload(std::as_bytes(indices), "plant_procgen.ebo");
-    // Preserve the pass's existing exit binding without editing the caller's VAO.
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
-    if (!complete)
-        return;
-    glVertexArrayVertexBuffer(storage_->vao, 0, storage_->vertices.name(), 0, sizeof(PlantVertex));
-    glVertexArrayElementBuffer(storage_->vao, storage_->indices.name());
+    const bool placed = storage_->vertices.upload(
+        std::as_bytes(vertices), "plant_procgen.vbo", BufferUsage::Vertex);
     const auto count = static_cast<u32>(indices.size());
-    storage_->geometry =
-        Gl::Resources::borrow_indexed(storage_->vao, static_cast<u32>(vertices.size()), count);
+    if (auto* device = PassResources::current()) {
+        if (placed)
+            storage_->geometry = Gl::Resources::adopt(
+                device->create_plants(storage_->vertices.buffer.handle(),
+                                      static_cast<std::uint32_t>(vertices.size()),
+                                      indices));
+    } else {
+        const bool complete =
+            placed && storage_->indices.upload(std::as_bytes(indices), "plant_procgen.ebo");
+        // Preserve the pass's existing exit binding without editing the caller's VAO.
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        if (!complete)
+            return;
+        glVertexArrayVertexBuffer(
+            storage_->vao, 0, storage_->vertices.name(), 0, sizeof(PlantVertex));
+        glVertexArrayElementBuffer(storage_->vao, storage_->indices.name());
+        storage_->geometry =
+            Gl::Resources::borrow_indexed(storage_->vao, static_cast<u32>(vertices.size()), count);
+    }
     if (!storage_->geometry.handle())
         return;
     count_ = count;
@@ -177,10 +202,13 @@ std::optional<SceneDraw>
 PlantDraw::prepare(const RenderContext& ctx,
                    ProgramHandle program,
                    std::optional<GBufferDiagnosticAttachment>& diagnostic_attachment) {
-    if (!count_ || !storage_ || !Gl::program_name(program))
+    // Only OpenGL has a current target to draw into. Elsewhere the caller names it.
+    const bool vulkan = without_opengl();
+    if (!count_ || !storage_ || (vulkan ? !program || !ctx.registry : !Gl::program_name(program)))
         return {};
     auto& registry = ctx.registry ? *ctx.registry : storage_->external;
-    const auto target = Gl::Resources::inherited_target(registry, ctx.registry);
+    const auto target =
+        vulkan ? ctx.gbuffer_fbo : Gl::Resources::inherited_target(registry, ctx.registry);
     if (!target || (ctx.gbuffer_fbo && ctx.gbuffer_fbo != target))
         return {};
     const Extent extent{ctx.internal_w(), ctx.internal_h()};
@@ -194,20 +222,24 @@ PlantDraw::prepare(const RenderContext& ctx,
     if (!ctx.registry && !glIsEnabled(GL_DEPTH_TEST))
         draw.raster.depth = DepthTest::Disabled;
     if (auto* capture = GBufferDiagnosticCapture::Current()) {
-        if (!Gl::validate_stage(draw)) {
+        if (!vulkan && !Gl::validate_stage(draw)) {
             capture->abort();
             return {};
         }
         GBuffer buffer{};
         buffer.owner = &registry;
         buffer.target = target;
-        GLint position = 0;
-        glGetNamedFramebufferAttachmentParameteriv(Gl::Resources::name(registry, target),
-                                                   GL_COLOR_ATTACHMENT0,
-                                                   GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME,
-                                                   &position);
-        buffer.images[0] = Gl::Resources::import_texture(
-            registry, "plant.position", static_cast<GLuint>(position));
+        if (vulkan) {
+            buffer.images[0] = ctx.gbuffer_position;
+        } else {
+            GLint position = 0;
+            glGetNamedFramebufferAttachmentParameteriv(Gl::Resources::name(registry, target),
+                                                       GL_COLOR_ATTACHMENT0,
+                                                       GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME,
+                                                       &position);
+            buffer.images[0] = Gl::Resources::import_texture(
+                registry, "plant.position", static_cast<GLuint>(position));
+        }
         diagnostic_attachment.emplace(buffer, DiagnosticExtent{extent.width, extent.height});
         draw.target.diagnostic_ids = capture->deferred_attached();
     }

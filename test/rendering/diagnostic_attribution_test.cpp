@@ -850,7 +850,12 @@ TEST(DiagnosticAttribution, LeaseProtectsAttachmentThroughRollbackAndCallerResto
            "glDrawBuffers(state_->buffer_count, state_->buffers.data())",
            "attachment_lease.reset()");
     Before(detach, "static_cast<GLuint>(saved_framebuffer)", "attachment_lease.reset()");
-    EXPECT_EQ(Count(targets, "attachment_lease.reset()"), 1u);
+    // One release for each kind of device.
+    EXPECT_EQ(Count(detach, "attachment_lease.reset()"), 1u);
+    const auto device = Body(targets, "void GBufferDiagnosticCapture::detach_device()");
+    Before(device, "state_->target = {}", "attachment_lease.reset()");
+    EXPECT_EQ(Count(device, "attachment_lease.reset()"), 1u);
+    EXPECT_EQ(Count(targets, "attachment_lease.reset()"), 2u);
 }
 
 TEST(DiagnosticAttribution, RetirementChecksLiveObjectAndAttachmentBeforeRestoringDrawBuffers) {
@@ -3170,8 +3175,10 @@ TEST(DiagnosticAttribution, ForwardAttachmentUsesTheSelectedLeaseAndPreservesDef
     Contains(forward, "if (!state_->forward_targets)");
     Contains(forward, "abort();");
     EXPECT_EQ(forward.find("foliage_forward_contributor_target_unavailable"), std::string::npos);
-    Contains(forward, "attach_target(framebuffer, color_texture, false, extent, true)");
-    Contains(forward, "unsupported(reason, 0, DiagnosticOwnership::Live, DiagnosticPass::Forward)");
+    Contains(forward, "attached(attach_target(framebuffer, color_texture, false, extent, true))");
+    const auto refused = Body(source, "bool GBufferDiagnosticCapture::attached(");
+    Before(refused, "if (!ok)", "abort();");
+    Contains(refused, "unsupported(reason, 0, DiagnosticOwnership::Live, DiagnosticPass::Forward)");
     Contains(Body(source, "bool GBufferDiagnosticCapture::deferred_attached()"),
              "state_->framebuffer != 0 && !state_->forward");
     const auto scope =

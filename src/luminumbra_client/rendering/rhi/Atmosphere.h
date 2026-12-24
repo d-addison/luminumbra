@@ -15,6 +15,7 @@ struct RenderContext;
 }
 
 namespace Luminumbra::Rendering::Rhi {
+class PassResources;
 
 // The host owns the embedded sources and the sun/ambient publication policy.
 // All three kernels share one tightly packed RGB output on the context thread.
@@ -64,6 +65,9 @@ private:
     bool ensure_base_programs(Kernels kernels);
     bool dispatch_sky_view_gpu(std::string_view kernel, const Vec3& sun);
     bool upload_sky_view_from_gpu() const;
+    DeferredResult adopt_from_device(std::span<Vec3> sky);
+    // Null when OpenGL holds the images.
+    PassResources* device() const;
 
     RenderResourceRegistry m_textures;
     TextureHandle m_transmittance_tex, m_multiscatter_tex, m_skyview_tex;
@@ -73,6 +77,9 @@ private:
     StorageBuffer m_output;
     AsyncReadbackRing m_skyview_readback;
     std::uint64_t m_skyview_request_tag = 0;
+    // Another device reads a synchronous result at once, and uses the ring for a deferred one.
+    std::uint64_t m_device_read_tag = 0;
+    bool m_device_pending = false;
 
     // At most one pending copy may refer to the current output generation.
     struct DeferredCopy;

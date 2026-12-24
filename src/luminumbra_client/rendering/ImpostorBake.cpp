@@ -27,6 +27,7 @@ TreeBakeMaterials TreeMaterials(const RenderPipeline& rp) {
     for (std::size_t i = 0; i < result.parts.size(); ++i)
         if (const auto* texture = rp.static_model_tex(Canopy::Key(i)))
             result.parts[i] = *texture;
+    result.images = rp.static_model_images();
     return result;
 }
 
@@ -151,7 +152,7 @@ RenderedAtlas RenderAtlas(const std::string& rootDir,
     for (std::size_t role = 0; role < parts.size(); ++role) {
         if (parts[role].absent)
             continue;
-        parts[role].maps = Rhi::atlas_page(resources, role, materials.parts[role].mapNames);
+        parts[role].maps = Rhi::atlas_page(resources, role, materials.parts[role]);
         leafLight |= parts[role].transmitted_light > 0;
     }
     const Rhi::AtlasBake command{resources,
@@ -298,7 +299,9 @@ ImpostorAtlasTextures BakeTreeImpostorAtlasToTextures(const std::string& rootDir
 
 ImpostorAtlasTextures BakeCanopyAtlas(const Canopy& tree, const TreeBakeMaterials& materials) {
     ImpostorAtlasTextures out;
-    if (!materials.albedo || !materials.normal || !materials.surface) {
+    const auto& [albedo, normal, surface] = materials.images;
+    if ((!materials.albedo || !materials.normal || !materials.surface) &&
+        (!albedo || !normal || !surface)) {
         out.error = "missing canopy materials";
         return out;
     }

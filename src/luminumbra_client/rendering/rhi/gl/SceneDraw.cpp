@@ -2,6 +2,7 @@
 #include "../../AttributedGl.h"
 #include "../../FarWorldReplay.h"
 #include "../../Mesh.h"
+#include "../PassResources.h"
 #include "../Program.h"
 #include "KitTexture.h"
 #include "LegacyLabels.h"
@@ -75,7 +76,7 @@ struct Buffer {
 
 // Runtime mesh maps use the decoder's portable RGBA fallback. They belong
 // to the same generation as the VAO and never require I/O during submission.
-bool upload_map(const StaticTextureBinding& binding, GLuint& name, const char* label) {
+bool valid_map(const StaticTextureBinding& binding) {
     if (!binding.texture)
         return true;
     const auto& texture = *binding.texture;
@@ -100,13 +101,15 @@ bool upload_map(const StaticTextureBinding& binding, GLuint& name, const char* l
     const auto wrap = [](GLuint mode) {
         return mode == GL_REPEAT || mode == GL_CLAMP_TO_EDGE || mode == GL_MIRRORED_REPEAT;
     };
-    if (!wrap(sampler.wrap_s) || !wrap(sampler.wrap_t) ||
-        (sampler.mag_filter != GL_NEAREST && sampler.mag_filter != GL_LINEAR) ||
-        (sampler.min_filter != GL_NEAREST && sampler.min_filter != GL_LINEAR &&
-         (sampler.min_filter < GL_NEAREST_MIPMAP_NEAREST ||
-          sampler.min_filter > GL_LINEAR_MIPMAP_LINEAR)))
-        return false;
-    return Gl::UploadSampledTexture(texture, sampler, name, label);
+    return wrap(sampler.wrap_s) && wrap(sampler.wrap_t) &&
+           (sampler.mag_filter == GL_NEAREST || sampler.mag_filter == GL_LINEAR) &&
+           (sampler.min_filter == GL_NEAREST || sampler.min_filter == GL_LINEAR ||
+            (sampler.min_filter >= GL_NEAREST_MIPMAP_NEAREST &&
+             sampler.min_filter <= GL_LINEAR_MIPMAP_LINEAR));
+}
+bool upload_map(const StaticTextureBinding& binding, GLuint& name, const char* label) {
+    return !binding.texture ||
+           Gl::UploadSampledTexture(*binding.texture, binding.sampler, name, label);
 }
 
 struct Geometry {
@@ -155,6 +158,10 @@ GeometryHandle create_geometry(u32 count,
         return {};
     if (!count || count > max_count || indices.size() > max_count)
         return {};
+    if (morph.size() % count || morph.size() / count > luminumbra::animation::kMaxSkinMorphs)
+        return {};
+    if (maps && (!valid_map(maps->base) || !valid_map(maps->emission)))
+        return {};
     auto record = std::make_unique<Geometry>();
     record->vertex_count = count;
     record->index_count = static_cast<u32>(indices.size());
@@ -165,6 +172,16 @@ GeometryHandle create_geometry(u32 count,
         record->min_index = *low;
         record->max_index = *high;
     }
+    if (auto* device = PassResources::current())
+        return device->create_scene_mesh(
+            {.vertices = count,
+             .data = data,
+             .skinned = stride == sizeof(SkinnedVertex),
+             .indices = indices,
+             .wind = wind,
+             .morph = morph,
+             .base = maps && maps->base.texture ? &maps->base : nullptr,
+             .emission = maps && maps->emission.texture ? &maps->emission : nullptr});
     if (maps && (maps->base.texture || maps->emission.texture)) {
         Gl::TextureUnpack unpack;
         if (!upload_map(maps->base, record->base, "static_mesh.base_color") ||
@@ -184,11 +201,8 @@ GeometryHandle create_geometry(u32 count,
             return {};
         if (!morph.empty()) {
             using luminumbra::animation::MorphDelta;
-            if (morph.size() % count ||
-                morph.size() / count > luminumbra::animation::kMaxSkinMorphs ||
-                !record->morph.upload(std::as_bytes(morph), "mesh.morph")) {
+            if (!record->morph.upload(std::as_bytes(morph), "mesh.morph"))
                 return {};
-            }
             const auto targets = static_cast<GLuint>(morph.size() / count);
             for (GLuint t = 0; t < targets; ++t) {
                 const auto offset = static_cast<GLintptr>(size_t(t) * count * sizeof(MorphDelta));
@@ -269,6 +283,8 @@ bool valid(const Geometry& g, IndexedRange r) {
 template<class Range>
 BufferHandle
 create_commands(GeometryHandle geometry, std::span<const Range> ranges, SceneIndexing indexing) {
+    if (auto* device = PassResources::current())
+        return device->create_commands(geometry, ranges);
     const auto* g = geometries().find(geometry);
     if (!g || ranges.empty() || ranges.size() > max_count)
         return {};
@@ -283,6 +299,19 @@ create_commands(GeometryHandle geometry, std::span<const Range> ranges, SceneInd
         return {};
     const auto name = record->buffer.name;
     return commands().insert(name, std::move(record));
+}
+
+void retire(GeometryHandle handle) {
+    if (auto* device = PassResources::owner(handle))
+        device->release(handle);
+    else
+        geometries().retire(handle);
+}
+void retire(BufferHandle handle) {
+    if (auto* device = PassResources::owner(handle))
+        device->release(handle);
+    else
+        commands().retire(handle);
 }
 
 GLuint resolve_indirect(GeometryHandle geometry, IndirectRange range) {
@@ -544,7 +573,9 @@ Gl::MeshNames Gl::Resources::mesh_names(GeometryHandle handle) {
                          g->indices.name,
                          g->wind.name,
                          g->base,
-                         g->emission}
+                         g->emission,
+                         g->vertex_count,
+                         g->index_count}
              : MeshNames{};
 }
 
@@ -560,13 +591,17 @@ SceneGeometry Gl::Resources::borrow_indexed(u32 vao, u32 vertices, u32 indices) 
     return SceneGeometry(geometries().insert(vao, std::move(record)));
 }
 
+SceneGeometry Gl::Resources::adopt(GeometryHandle mesh) {
+    return SceneGeometry(mesh);
+}
+
 SceneGeometry::~SceneGeometry() {
     if (handle_)
-        geometries().retire(handle_);
+        retire(handle_);
 }
 SceneGeometry& SceneGeometry::operator=(SceneGeometry&& other) noexcept {
     if (this != &other) {
-        geometries().retire(handle_);
+        retire(handle_);
         handle_ = std::exchange(other.handle_, {});
     }
     return *this;
@@ -614,11 +649,11 @@ SceneGeometry SceneGeometry::generated(u32 vertices) {
 
 SceneCommands::~SceneCommands() {
     if (handle_)
-        commands().retire(handle_);
+        retire(handle_);
 }
 SceneCommands& SceneCommands::operator=(SceneCommands&& other) noexcept {
     if (this != &other) {
-        commands().retire(handle_);
+        retire(handle_);
         handle_ = std::exchange(other.handle_, {});
     }
     return *this;
