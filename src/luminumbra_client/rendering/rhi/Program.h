@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 
 namespace Luminumbra::Rendering {
 class Shader;
@@ -70,6 +71,27 @@ private:
 
 const ExpectedLayout* declared_layout(ProgramHandle program);
 void bind_program(ProgramHandle program, bool preserve_for_replay = false);
+
+// One loose parameter on its way to a backend other than OpenGL.
+using UniformWrite = std::variant<int,
+                                  float,
+                                  glm::vec2,
+                                  glm::vec3,
+                                  glm::vec4,
+                                  glm::mat2,
+                                  glm::mat3,
+                                  glm::mat4,
+                                  std::span<const Vec3>>;
+class UniformReceiver {
+public:
+    virtual void set_uniform(ProgramHandle, std::string_view name, const UniformWrite&) = 0;
+
+protected:
+    ~UniformReceiver() = default;
+};
+// Sends every set_uniform below to the receiver. Null means OpenGL. Render thread
+// only. Returns the receiver that was in use.
+UniformReceiver* exchange_uniform_receiver(UniformReceiver* receiver);
 
 // Transitional loose parameters until the per-program block migration.
 void set_uniform(ProgramHandle program, std::string_view name, bool value);

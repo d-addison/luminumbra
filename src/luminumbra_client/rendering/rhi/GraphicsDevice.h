@@ -14,6 +14,7 @@ namespace Luminumbra::Rendering {
 class RenderResourceRegistry;
 
 namespace Rhi {
+class UniformReceiver;
 
 struct Capabilities {
     Backend backend;
@@ -237,6 +238,10 @@ public:
     virtual ~Device() = default;
     [[nodiscard]] virtual Capabilities capabilities() const = 0;
     virtual CommandEncoder& graphics() = 0;
+    // Where set_uniform goes while this device is in use. Null means OpenGL.
+    virtual UniformReceiver* uniforms() {
+        return nullptr;
+    }
 };
 
 // The render thread owns the current context. No selection or device creation

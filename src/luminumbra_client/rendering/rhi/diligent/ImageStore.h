@@ -1,0 +1,95 @@
+#pragma once
+
+#include "../../RenderResourceHandles.h"
+#include "DeviceVk.h"
+
+#include "Sampler.h"
+
+#include <array>
+#include <cstdint>
+#include <span>
+#include <utility>
+#include <vector>
+
+namespace Luminumbra::Rendering {
+struct TextureDesc;
+}
+
+namespace Luminumbra::Rendering::Rhi::DiligentBackend {
+
+enum class Filter {
+    Nearest,
+    Linear
+};
+
+// What a read outside the image returns. Repeat is the OpenGL default.
+enum class Wrap {
+    Clamp,
+    Repeat
+};
+
+// Finds the entry with this handle. An empty handle finds nothing.
+template<class Entries, class Handle>
+auto* lookup(Entries& entries, Handle handle) {
+    auto* found = handle ? entries.data() : entries.data() + entries.size();
+    while (found != entries.data() + entries.size() && !(found->handle == handle))
+        ++found;
+    return found == entries.data() + entries.size() ? nullptr : found;
+}
+template<class Entries, class Entry>
+void store(Entries& entries, Entry entry) {
+    if (auto* known = lookup(entries, entry.handle))
+        *known = std::move(entry);
+    else
+        entries.push_back(std::move(entry));
+}
+
+// The Vulkan format that holds every value of an OpenGL one. Three-channel
+// formats gain an alpha, and every depth format becomes 32-bit float, because
+// neither is sure to exist on a Vulkan driver. Unknown when there is none.
+Diligent::TEXTURE_FORMAT vulkan_format(StorageFormat format);
+bool lacks_alpha(StorageFormat format);
+
+// The Vulkan image and target that stand for each OpenGL handle.
+class ImageStore {
+public:
+    template<class T>
+    using Ref = Diligent::RefCntAutoPtr<T>;
+    struct Image {
+        TextureHandle handle;
+        Ref<Diligent::ITexture> texture;
+        Ref<Diligent::ITextureView> view; // Carries the sampler.
+    };
+    struct Target {
+        TargetHandle handle;
+        Ref<Diligent::ITexture> color, depth; // Either may be absent.
+    };
+
+    explicit ImageStore(DeviceVk& device);
+
+    // An empty image that the same description would give on OpenGL. False if the
+    // format, or a filter that needs levels the image lacks, has no equivalent.
+    bool create(TextureHandle handle, const TextureDesc& desc, std::uint32_t levels = 1);
+    bool upload(TextureHandle handle, std::span<const std::byte> pixels, std::uint32_t level = 0);
+    void bind(TextureHandle handle, Diligent::ITexture& texture, Filter filter, Wrap wrap);
+    void bind(TargetHandle handle, Diligent::ITexture* color, Diligent::ITexture* depth);
+
+    const Image* find(TextureHandle handle) const {
+        return lookup(images_, handle);
+    }
+    const Target* find(TargetHandle handle) const {
+        return lookup(targets_, handle);
+    }
+    // An unbound OpenGL sampler reads opaque black. Vulkan needs a real image.
+    Diligent::ITextureView* empty(ViewDimension dimension);
+    Diligent::ISampler* sampler(Filter filter, Wrap wrap);
+
+private:
+    DeviceVk& device_;
+    std::vector<Image> images_;
+    std::vector<Target> targets_;
+    std::array<Ref<Diligent::ISampler>, 4> samplers_; // By filter, then wrap.
+    std::array<Ref<Diligent::ITexture>, 3> empty_;    // By dimension: 2D, 3D, 2D array.
+};
+
+} // namespace Luminumbra::Rendering::Rhi::DiligentBackend

@@ -30,6 +30,9 @@ public:
     void release_replay(RenderResourceRegistry& registry);
     void destroy(RenderResourceRegistry& registry);
     void reset_shader();
+    const std::unique_ptr<Shader>& shader() const {
+        return m_shader;
+    }
     void invalidate_history(HistoryReset reason = HistoryReset::ResolveChange);
     void invalidate_history(HistoryResource resource, HistoryReset reason);
     bool history_valid() const noexcept {

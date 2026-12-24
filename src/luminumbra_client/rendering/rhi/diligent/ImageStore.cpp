@@ -1,0 +1,261 @@
+#include "ImageStore.h"
+
+#include "../../RenderResourceRegistry.h"
+
+#include "GraphicsAccessories.hpp"
+#include "TextureView.h"
+
+#include <algorithm>
+#include <optional>
+
+namespace Luminumbra::Rendering::Rhi::DiligentBackend {
+namespace {
+using namespace Diligent;
+
+TEXTURE_ADDRESS_MODE address(SamplerWrap wrap) {
+    switch (wrap) {
+        case SamplerWrap::ClampToEdge:
+            return TEXTURE_ADDRESS_CLAMP;
+        case SamplerWrap::ClampToBorder:
+            return TEXTURE_ADDRESS_BORDER;
+        case SamplerWrap::MirroredRepeat:
+            return TEXTURE_ADDRESS_MIRROR;
+        default:
+            return TEXTURE_ADDRESS_WRAP; // The OpenGL default.
+    }
+}
+
+// Vulkan offers only these three border colors on every driver.
+bool known_border(const std::array<float, 4>& color) {
+    const bool rgb = color[0] == color[1] && color[1] == color[2];
+    return rgb && ((color[0] == 0 && (color[3] == 0 || color[3] == 1)) ||
+                   (color[0] == 1 && color[3] == 1));
+}
+
+std::optional<SamplerDesc> sampler_desc(const Rendering::TextureDesc& desc, std::uint32_t levels) {
+    // The OpenGL default minification reads mip levels. Without them the image is
+    // incomplete and reads black, which no caller can want.
+    if (desc.min_filter == SamplerFilter::Default && levels < 2)
+        return std::nullopt;
+    if (desc.has_border_color && !known_border(desc.border_color))
+        return std::nullopt;
+    SamplerDesc result;
+    result.Name = desc.debug_label;
+    const bool compare = desc.compare != SamplerCompare::Disabled;
+    const auto linear = compare ? FILTER_TYPE_COMPARISON_LINEAR : FILTER_TYPE_LINEAR;
+    const auto point = compare ? FILTER_TYPE_COMPARISON_POINT : FILTER_TYPE_POINT;
+    result.MagFilter = desc.mag_filter == SamplerFilter::Nearest ? point : linear;
+    result.MinFilter = desc.min_filter == SamplerFilter::Linear ||
+                               desc.min_filter == SamplerFilter::LinearMipmapLinear
+                           ? linear
+                           : point;
+    if (compare && result.MagFilter != result.MinFilter)
+        return std::nullopt;
+    // Nearest-mipmap-linear is the default. The two plain filters read level zero.
+    const bool mipmapped = desc.min_filter == SamplerFilter::LinearMipmapLinear ||
+                           desc.min_filter == SamplerFilter::Default;
+    result.MipFilter = mipmapped ? linear : point;
+    if (!mipmapped)
+        result.MaxLOD = 0;
+    if (compare)
+        result.ComparisonFunc = COMPARISON_FUNC_LESS_EQUAL;
+    result.AddressU = address(desc.wrap_s);
+    result.AddressV = address(desc.wrap_t);
+    result.AddressW = address(desc.wrap_r);
+    std::ranges::copy(desc.border_color, result.BorderColor);
+    return result;
+}
+} // namespace
+
+TEXTURE_FORMAT vulkan_format(StorageFormat format) {
+    switch (format) {
+        case StorageFormat::R8Unorm:
+            return TEX_FORMAT_R8_UNORM;
+        case StorageFormat::RG8Unorm:
+            return TEX_FORMAT_RG8_UNORM;
+        case StorageFormat::RGB8Unorm:
+        case StorageFormat::RGBA8Unorm:
+            return TEX_FORMAT_RGBA8_UNORM;
+        case StorageFormat::RGB8Srgb:
+        case StorageFormat::RGBA8Srgb:
+            return TEX_FORMAT_RGBA8_UNORM_SRGB;
+        case StorageFormat::RGB10A2Unorm:
+            return TEX_FORMAT_RGB10A2_UNORM;
+        case StorageFormat::R16F:
+            return TEX_FORMAT_R16_FLOAT;
+        case StorageFormat::RG16F:
+            return TEX_FORMAT_RG16_FLOAT;
+        case StorageFormat::RGB16F:
+        case StorageFormat::RGBA16F:
+            return TEX_FORMAT_RGBA16_FLOAT;
+        case StorageFormat::R32F:
+            return TEX_FORMAT_R32_FLOAT;
+        case StorageFormat::RG32F:
+            return TEX_FORMAT_RG32_FLOAT;
+        case StorageFormat::RGB32F:
+        case StorageFormat::RGBA32F:
+            return TEX_FORMAT_RGBA32_FLOAT;
+        case StorageFormat::Depth24:
+        case StorageFormat::Depth32F:
+            return TEX_FORMAT_D32_FLOAT;
+        case StorageFormat::Depth24Stencil8:
+            return TEX_FORMAT_D32_FLOAT_S8X24_UINT;
+        case StorageFormat::BC7Unorm:
+            return TEX_FORMAT_BC7_UNORM;
+        case StorageFormat::Unknown:
+            break;
+    }
+    return TEX_FORMAT_UNKNOWN;
+}
+
+bool lacks_alpha(StorageFormat format) {
+    return format == StorageFormat::RGB8Unorm || format == StorageFormat::RGB8Srgb ||
+           format == StorageFormat::RGB16F || format == StorageFormat::RGB32F;
+}
+
+ImageStore::ImageStore(DeviceVk& device)
+    : device_(device) {
+    for (std::size_t i = 0; i < samplers_.size(); ++i) {
+        SamplerDesc desc;
+        desc.Name = "Fullscreen input";
+        desc.MinFilter = desc.MagFilter = desc.MipFilter =
+            i / 2 == static_cast<std::size_t>(Filter::Linear) ? FILTER_TYPE_LINEAR
+                                                              : FILTER_TYPE_POINT;
+        desc.AddressU = desc.AddressV = desc.AddressW =
+            i % 2 == static_cast<std::size_t>(Wrap::Repeat) ? TEXTURE_ADDRESS_WRAP
+                                                            : TEXTURE_ADDRESS_CLAMP;
+        device_.device().CreateSampler(desc, &samplers_[i]);
+    }
+}
+
+ISampler* ImageStore::sampler(Filter filter, Wrap wrap) {
+    return samplers_[static_cast<std::size_t>(filter) * 2 + static_cast<std::size_t>(wrap)];
+}
+
+bool ImageStore::create(TextureHandle handle,
+                        const Rendering::TextureDesc& source,
+                        std::uint32_t levels) {
+    const auto format = vulkan_format(source.format);
+    const auto filtering = sampler_desc(source, levels);
+    if (!handle || format == TEX_FORMAT_UNKNOWN || !filtering || !source.width || !source.height ||
+        !levels)
+        return false;
+    Diligent::TextureDesc desc;
+    desc.Name = source.debug_label;
+    desc.Width = source.width;
+    desc.Height = source.height;
+    desc.Format = format;
+    desc.MipLevels = levels;
+    desc.Type = RESOURCE_DIM_TEX_2D;
+    if (source.depth) {
+        desc.Type = RESOURCE_DIM_TEX_3D;
+        desc.Depth = source.depth;
+    } else if (source.layers > 1) {
+        desc.Type = RESOURCE_DIM_TEX_2D_ARRAY;
+        desc.ArraySize = source.layers;
+    }
+    desc.Usage = USAGE_DEFAULT;
+    desc.BindFlags = BIND_SHADER_RESOURCE;
+    const bool depth = GetTextureFormatAttribs(format).IsDepthStencil();
+    if (depth)
+        desc.BindFlags |= BIND_DEPTH_STENCIL;
+    else if (format != TEX_FORMAT_BC7_UNORM)
+        desc.BindFlags |= BIND_RENDER_TARGET;
+    const bool storage = format == TEX_FORMAT_RGBA16_FLOAT || format == TEX_FORMAT_R32_FLOAT ||
+                         format == TEX_FORMAT_RGBA32_FLOAT;
+    // Vulkan promises storage use of these formats on every driver.
+    if (storage)
+        desc.BindFlags |= BIND_UNORDERED_ACCESS;
+    Image image{handle, {}, {}};
+    device_.device().CreateTexture(desc, nullptr, &image.texture);
+    if (!image.texture)
+        return false;
+
+    Ref<ISampler> sampler;
+    device_.device().CreateSampler(*filtering, &sampler);
+    TextureViewDesc view;
+    view.Name = source.debug_label;
+    view.ViewType = TEXTURE_VIEW_SHADER_RESOURCE;
+    // OpenGL reads one where a format has no alpha.
+    if (lacks_alpha(source.format))
+        view.Swizzle.A = TEXTURE_COMPONENT_SWIZZLE_ONE;
+    image.texture->CreateView(view, &image.view);
+    if (!sampler || !image.view)
+        return false;
+    image.view->SetSampler(sampler);
+    store(images_, std::move(image));
+    return true;
+}
+
+bool ImageStore::upload(TextureHandle handle,
+                        std::span<const std::byte> pixels,
+                        std::uint32_t level) {
+    const auto* image = find(handle);
+    if (!image || level >= image->texture->GetDesc().MipLevels)
+        return false;
+    const auto& desc = image->texture->GetDesc();
+    const auto mip = GetMipLevelProperties(desc, level);
+    const auto slices = desc.Type == RESOURCE_DIM_TEX_2D_ARRAY ? desc.ArraySize : 1u;
+    if (pixels.size() != mip.MipSize * slices)
+        return false;
+    const Box box(0, mip.LogicalWidth, 0, mip.LogicalHeight, 0, mip.Depth);
+    for (std::uint32_t slice = 0; slice < slices; ++slice) {
+        const TextureSubResData data(
+            pixels.data() + slice * mip.MipSize, mip.RowSize, mip.DepthSliceSize);
+        device_.context().UpdateTexture(image->texture,
+                                        level,
+                                        slice,
+                                        box,
+                                        data,
+                                        RESOURCE_STATE_TRANSITION_MODE_NONE,
+                                        RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+    }
+    return true;
+}
+
+void ImageStore::bind(TextureHandle handle, ITexture& texture, Filter filter, Wrap wrap) {
+    // A view of its own, because the sampler belongs to the view.
+    TextureViewDesc desc;
+    desc.Name = "Fullscreen input";
+    desc.ViewType = TEXTURE_VIEW_SHADER_RESOURCE;
+    Image image{handle, Ref<ITexture>(&texture), {}};
+    texture.CreateView(desc, &image.view);
+    if (image.view)
+        image.view->SetSampler(sampler(filter, wrap));
+    store(images_, std::move(image));
+}
+
+void ImageStore::bind(TargetHandle handle, ITexture* color, ITexture* depth) {
+    store(targets_, Target{handle, Ref<ITexture>(color), Ref<ITexture>(depth)});
+}
+
+ITextureView* ImageStore::empty(ViewDimension dimension) {
+    std::size_t index = 0;
+    Diligent::TextureDesc desc;
+    desc.Name = "Unbound input";
+    desc.Type = RESOURCE_DIM_TEX_2D;
+    if (dimension == ViewDimension::Volume3D) {
+        index = 1;
+        desc.Type = RESOURCE_DIM_TEX_3D;
+    } else if (dimension == ViewDimension::Array2D) {
+        index = 2;
+        desc.Type = RESOURCE_DIM_TEX_2D_ARRAY;
+    }
+    auto& texture = empty_[index];
+    if (!texture) {
+        desc.Width = desc.Height = 1;
+        desc.Format = TEX_FORMAT_RGBA8_UNORM;
+        desc.Usage = USAGE_IMMUTABLE;
+        desc.BindFlags = BIND_SHADER_RESOURCE;
+        constexpr std::array<std::uint8_t, 4> black{0, 0, 0, 255};
+        TextureSubResData level(black.data(), black.size(), black.size());
+        const TextureData data(&level, 1);
+        device_.device().CreateTexture(desc, &data, &texture);
+        if (!texture)
+            return nullptr;
+        texture->GetDefaultView(TEXTURE_VIEW_SHADER_RESOURCE)
+            ->SetSampler(sampler(Filter::Nearest, Wrap::Clamp));
+    }
+    return texture->GetDefaultView(TEXTURE_VIEW_SHADER_RESOURCE);
+}
+} // namespace Luminumbra::Rendering::Rhi::DiligentBackend

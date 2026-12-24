@@ -2257,9 +2257,11 @@ if(LUMINUMBRA_ENABLE_DILIGENT)
         rendering/rhi_vulkan_device_test.cpp
         rendering/rhi_vulkan_pass_test.cpp
         rendering/rhi_vulkan_profiling_test.cpp
+        rendering/rhi_vulkan_scene_test.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/DeviceVk.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/FrameProfiler.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/FullscreenDevice.cpp
+        ../src/luminumbra_client/rendering/rhi/diligent/ImageStore.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/GpuTimestamps.cpp
     )
     target_compile_definitions(rhi_vulkan_pass_test PRIVATE
@@ -2269,6 +2271,7 @@ if(LUMINUMBRA_ENABLE_DILIGENT)
         "${diligentcore_SOURCE_DIR}/Common/interface"
         "${diligentcore_SOURCE_DIR}/Platforms/interface"
         "${diligentcore_SOURCE_DIR}/Platforms/Basic/interface"
+        "${diligentcore_SOURCE_DIR}/Graphics/GraphicsAccessories/interface"
     )
     target_link_libraries(rhi_vulkan_pass_test PRIVATE
         rhi_vulkan_rules

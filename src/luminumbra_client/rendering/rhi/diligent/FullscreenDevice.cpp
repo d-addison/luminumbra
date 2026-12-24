@@ -1,5 +1,6 @@
 #include "FullscreenDevice.h"
 
+#include "../../RenderResourceRegistry.h"
 #include "../AtlasBake.h"
 #include "../FoliageDraw.h"
 #include "../WaterDraw.h"
@@ -18,72 +19,98 @@ namespace Luminumbra::Rendering::Rhi::DiligentBackend {
 namespace {
 using namespace Diligent;
 
-// Values of Pipeline::blend.
-constexpr int blend_none = 0;
-constexpr int blend_additive = 1;
-constexpr int blend_source_alpha = 2;
+constexpr float opaque_black[] = {0, 0, 0, 1};
+constexpr float no_color[] = {0, 0, 0, 0};
 
-template<class Entries, class Handle>
-auto* lookup(Entries& entries, Handle handle) {
-    const auto found =
-        std::ranges::find_if(entries, [&](const auto& entry) { return entry.handle == handle; });
-    return handle && found != entries.end() ? &*found : nullptr;
-}
+// The corners come from the vertex number, so a scaled copy needs no buffer.
+constexpr char scaled_vertex[] =
+    "#version 450 core\n"
+    "void main() {\n"
+    "    vec2 corner = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);\n"
+    "    gl_Position = vec4(corner * 2.0 - 1.0, 0.0, 1.0);\n"
+    "}\n";
+// Same texel choice as an OpenGL blit. Linear reads stay inside the source region.
+constexpr char scaled_fragment[] =
+    "#version 450 core\n"
+    "layout (location = 0) out vec4 color;\n"
+    "uniform sampler2D u_source;\n"
+    "uniform vec2 u_scale;\n"
+    "uniform vec2 u_extent;\n"
+    "uniform bool u_linear;\n"
+    "void main() {\n"
+    "    vec2 position = gl_FragCoord.xy * u_scale;\n"
+    "    if (u_linear) {\n"
+    "        vec2 inside = clamp(position, vec2(0.5), u_extent - 0.5);\n"
+    "        color = textureLod(u_source, inside / vec2(textureSize(u_source, 0)), 0.0);\n"
+    "    } else {\n"
+    "        color = texelFetch(u_source, ivec2(position), 0);\n"
+    "    }\n"
+    "}\n";
 
-template<class Entries, class Entry>
-void store(Entries& entries, Entry entry) {
-    if (auto* known = lookup(entries, entry.handle))
-        *known = std::move(entry);
-    else
-        entries.push_back(std::move(entry));
-}
-
-// Array parameters name their first element, as OpenGL reflection does.
-std::string_view base_name(std::string_view name) {
-    return name.ends_with("[0]") ? name.substr(0, name.size() - 3) : name;
-}
-
-bool accepts(const UniformField& field, const Parameter& parameter) {
+// Whether the parameter can hold this kind of value.
+bool accepts(const UniformField& field, const UniformWrite& value) {
+    const auto type = field.type;
     return std::visit(
-        [&]<class T>(const T& value) {
+        [&]<class T>(const T& given) {
             if constexpr (std::is_same_v<T, std::span<const Vec3>>)
-                return field.type == UniformType::Vec3 && value.size() <= field.count;
-            else if (field.count)
-                return false;
+                return type == UniformType::Vec3 && given.size() <= std::max(field.count, 1u);
             else if constexpr (std::is_same_v<T, int>)
-                return field.type == UniformType::Int || field.type == UniformType::Bool;
+                return type == UniformType::Int || type == UniformType::Bool;
             else if constexpr (std::is_same_v<T, float>)
-                return field.type == UniformType::Float || field.type == UniformType::Bool;
-            else if constexpr (std::is_same_v<T, Vec2>)
-                return field.type == UniformType::Vec2;
-            else if constexpr (std::is_same_v<T, Vec3>)
-                return field.type == UniformType::Vec3;
+                return type == UniformType::Float || type == UniformType::Bool;
+            else if constexpr (std::is_same_v<T, glm::vec2>)
+                return type == UniformType::Vec2;
+            else if constexpr (std::is_same_v<T, glm::vec3>)
+                return type == UniformType::Vec3;
+            else if constexpr (std::is_same_v<T, glm::vec4>)
+                return type == UniformType::Vec4;
+            else if constexpr (std::is_same_v<T, glm::mat3>)
+                return type == UniformType::Mat3;
+            else if constexpr (std::is_same_v<T, glm::mat4>)
+                return type == UniformType::Mat4;
             else
-                return field.type == UniformType::Mat4;
+                return false; // No shipped shader has a mat2 parameter.
         },
-        parameter.value);
+        value);
 }
 
-void write(std::vector<std::byte>& block, const UniformField& field, const Parameter& parameter) {
+// Array elements and mat3 columns take 16 bytes each in the block.
+template<class Columns>
+void write_columns(std::byte* destination, const Columns& columns, std::size_t count) {
+    for (std::size_t i = 0; i < count; ++i)
+        std::memcpy(destination + i * 16, &columns[static_cast<int>(i)], sizeof(Vec3));
+}
+
+void write(std::vector<std::byte>& block, const UniformField& field, const UniformWrite& value) {
     auto* destination = block.data() + field.offset;
     std::visit(
-        [&]<class T>(const T& value) {
+        [&]<class T>(const T& given) {
             if constexpr (std::is_same_v<T, std::span<const Vec3>>) {
-                // std140 pads every element to 16 bytes.
-                for (std::size_t i = 0; i < value.size(); ++i)
-                    std::memcpy(destination + i * 16, &value[i], sizeof(Vec3));
+                write_columns(destination, given.data(), given.size());
+            } else if constexpr (std::is_same_v<T, glm::mat3>) {
+                write_columns(destination, given, 3);
             } else if constexpr (std::is_arithmetic_v<T>) {
                 if (field.type == UniformType::Bool) {
-                    const std::uint32_t flag = value != T{};
+                    const std::uint32_t flag = given != T{};
                     std::memcpy(destination, &flag, sizeof(flag));
                 } else {
-                    std::memcpy(destination, &value, sizeof(value));
+                    std::memcpy(destination, &given, sizeof(given));
                 }
             } else {
-                std::memcpy(destination, &value, sizeof(value));
+                std::memcpy(destination, &given, sizeof(given));
             }
         },
-        parameter.value);
+        value);
+}
+
+bool same_size(const ITexture& one, const ITexture& other) {
+    return one.GetDesc().Width == other.GetDesc().Width &&
+           one.GetDesc().Height == other.GetDesc().Height;
+}
+bool covers(const ITexture& texture, Extent extent) {
+    const auto& desc = texture.GetDesc();
+    return extent.width && extent.height && extent.width <= desc.Width &&
+           extent.height <= desc.Height;
 }
 
 RefCntAutoPtr<IShader>
@@ -110,19 +137,8 @@ compile(IRenderDevice& device, SHADER_TYPE type, const std::string& source, std:
 } // namespace
 
 FullscreenDevice::FullscreenDevice(DeviceVk& device)
-    : device_(device) {
-    for (std::size_t i = 0; i < samplers_.size(); ++i) {
-        SamplerDesc desc;
-        desc.Name = "Fullscreen input";
-        desc.MinFilter = desc.MagFilter = desc.MipFilter =
-            i / 2 == static_cast<std::size_t>(Filter::Linear) ? FILTER_TYPE_LINEAR
-                                                              : FILTER_TYPE_POINT;
-        desc.AddressU = desc.AddressV = desc.AddressW =
-            i % 2 == static_cast<std::size_t>(Wrap::Repeat) ? TEXTURE_ADDRESS_WRAP
-                                                            : TEXTURE_ADDRESS_CLAMP;
-        device_.device().CreateSampler(desc, &samplers_[i]);
-    }
-}
+    : device_(device)
+    , images_(device) {}
 
 Capabilities FullscreenDevice::capabilities() const {
     // Vulkan promises at least sixteen samplers per stage. Diligent hides the limit.
@@ -140,11 +156,22 @@ bool FullscreenDevice::add_program(ProgramHandle handle,
     auto source = to_vulkan(vertex, fragment, error);
     if (!source)
         return false;
-    if (source->samplers.size() > capabilities().fragment_texture_slots) {
+    Program program{handle, std::move(*source)};
+    if (!link(program, error))
+        return false;
+    store(programs_, std::move(program));
+    return true;
+}
+
+bool FullscreenDevice::link(Program& program, std::string& error) {
+    if (program.source.samplers.size() > capabilities().fragment_texture_slots) {
         error = "the program samples too many images";
         return false;
     }
-    Program program{handle, std::move(*source)};
+    if (!program.source.buffers.empty() || !program.source.images.empty()) {
+        error = "a fullscreen program cannot use buffers or storage images";
+        return false;
+    }
     auto& device = device_.device();
     program.vertex = compile(device, SHADER_TYPE_VERTEX, program.source.vertex, error);
     if (program.vertex)
@@ -164,43 +191,65 @@ bool FullscreenDevice::add_program(ProgramHandle handle,
             return false;
         }
     }
-    store(programs_, std::move(program));
     return true;
+}
+
+bool FullscreenDevice::create_texture(TextureHandle handle,
+                                      const Rendering::TextureDesc& desc,
+                                      std::uint32_t levels) {
+    return images_.create(handle, desc, levels);
 }
 
 void FullscreenDevice::bind_texture(TextureHandle handle,
                                     ITexture& texture,
                                     Filter filter,
                                     Wrap wrap) {
-    // A view of its own, because the sampler belongs to the view.
-    TextureViewDesc desc;
-    desc.Name = "Fullscreen input";
-    desc.ViewType = TEXTURE_VIEW_SHADER_RESOURCE;
-    Image image{handle, Ref<ITexture>(&texture), {}};
-    texture.CreateView(desc, &image.view);
-    if (image.view)
-        image.view->SetSampler(
-            samplers_[static_cast<std::size_t>(filter) * 2 + static_cast<std::size_t>(wrap)]);
-    store(images_, std::move(image));
+    images_.bind(handle, texture, filter, wrap);
 }
 
 void FullscreenDevice::bind_target(TargetHandle handle, ITexture& texture) {
-    store(targets_, Target{handle, Ref<ITexture>(&texture)});
+    images_.bind(handle, &texture, nullptr);
 }
 
-bool FullscreenDevice::bind_quad(GeometryHandle handle, std::span<const float, 20> vertices) {
+bool FullscreenDevice::bind_target(TargetHandle handle, TextureHandle color, TextureHandle depth) {
+    auto* first = texture(color);
+    auto* second = texture(depth);
+    if (!handle || (color && !first) || (depth && !second) || (!first && !second))
+        return false;
+    images_.bind(handle, first, second);
+    return true;
+}
+
+void FullscreenDevice::bind_empty_target(TargetHandle handle) {
+    images_.bind(handle, nullptr, nullptr);
+}
+
+ITexture* FullscreenDevice::texture(TextureHandle handle) const {
+    const auto* image = images_.find(handle);
+    return image ? image->texture.RawPtr() : nullptr;
+}
+
+bool FullscreenDevice::bind_vertices(GeometryHandle handle,
+                                     std::span<const float> vertices,
+                                     std::uint32_t count) {
     BufferDesc desc;
-    desc.Name = "Fullscreen quad";
+    desc.Name = "Fullscreen geometry";
     desc.Size = vertices.size_bytes();
     desc.BindFlags = BIND_VERTEX_BUFFER;
     desc.Usage = USAGE_IMMUTABLE;
     const BufferData data(vertices.data(), desc.Size);
-    Quad quad{handle, {}};
-    device_.device().CreateBuffer(desc, &data, &quad.vertices);
-    if (!quad.vertices)
+    Geometry geometry{handle, {}, count};
+    device_.device().CreateBuffer(desc, &data, &geometry.vertices);
+    if (!handle || !geometry.vertices)
         return false;
-    store(quads_, std::move(quad));
+    store(geometry_, std::move(geometry));
     return true;
+}
+bool FullscreenDevice::bind_quad(GeometryHandle handle, std::span<const float, 20> vertices) {
+    return bind_vertices(handle, vertices, quad_vertices);
+}
+bool FullscreenDevice::bind_dome(GeometryHandle handle, std::span<const float, 108> vertices) {
+    return bind_vertices(handle, vertices, dome_vertices);
 }
 
 bool FullscreenDevice::refuse(std::string reason) {
@@ -208,79 +257,75 @@ bool FullscreenDevice::refuse(std::string reason) {
     return false;
 }
 
-// An unbound OpenGL sampler reads opaque black. Vulkan needs a real image.
-ITextureView* FullscreenDevice::empty_view(ViewDimension dimension) {
-    std::size_t index = 0;
-    TextureDesc desc;
-    desc.Name = "Unbound input";
-    desc.Type = RESOURCE_DIM_TEX_2D;
-    if (dimension == ViewDimension::Volume3D) {
-        index = 1;
-        desc.Type = RESOURCE_DIM_TEX_3D;
-    } else if (dimension == ViewDimension::Array2D) {
-        index = 2;
-        desc.Type = RESOURCE_DIM_TEX_2D_ARRAY;
-    }
-    auto& texture = empty_[index];
-    if (!texture) {
-        desc.Width = desc.Height = 1;
-        desc.Format = TEX_FORMAT_RGBA8_UNORM;
-        desc.Usage = USAGE_IMMUTABLE;
-        desc.BindFlags = BIND_SHADER_RESOURCE;
-        constexpr std::array<std::uint8_t, 4> black{0, 0, 0, 255};
-        TextureSubResData level(black.data(), black.size(), black.size());
-        const TextureData data(&level, 1);
-        device_.device().CreateTexture(desc, &data, &texture);
-        if (!texture)
-            return nullptr;
-        texture->GetDefaultView(TEXTURE_VIEW_SHADER_RESOURCE)->SetSampler(samplers_[0]);
-    }
-    return texture->GetDefaultView(TEXTURE_VIEW_SHADER_RESOURCE);
+void FullscreenDevice::set_uniform(ProgramHandle handle,
+                                   std::string_view name,
+                                   const UniformWrite& value) {
+    auto* program = lookup(programs_, handle);
+    if (!program)
+        return;
+    if (const auto* span = std::get_if<std::span<const Vec3>>(&value); span && span->empty())
+        return;
+    // OpenGL ignores a name the program does not have, and a sampler's unit number
+    // means nothing here. A wrong type is a bug.
+    const auto field = program->source.locate(name);
+    if (!field)
+        return;
+    if (accepts(*field, value))
+        write(program->values, *field, value);
+    else
+        parameter_error_ = "parameter '" + std::string(name) + "' has the wrong type";
 }
 
-IPipelineState* FullscreenDevice::pipeline(Program& program,
-                                           const std::array<TEXTURE_FORMAT, 3>& formats,
-                                           int blend) {
+IPipelineState* FullscreenDevice::pipeline(Program& program, const State& key) {
     for (auto& known : program.pipelines)
-        if (known.formats == formats && known.blend == blend)
+        if (known.key == key)
             return known.state;
 
     GraphicsPipelineStateCreateInfo info;
     info.PSODesc.Name = "Fullscreen pass";
     info.PSODesc.ResourceLayout.DefaultVariableType = SHADER_RESOURCE_VARIABLE_TYPE_MUTABLE;
     auto& graphics = info.GraphicsPipeline;
-    graphics.PrimitiveTopology = PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+    graphics.PrimitiveTopology = key.vertices == quad_vertices ? PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP
+                                                               : PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     graphics.RasterizerDesc.CullMode = CULL_MODE_NONE;
-    graphics.DepthStencilDesc.DepthEnable = False;
+    graphics.DepthStencilDesc.DepthEnable = key.depth_test != DepthTest::None;
     graphics.DepthStencilDesc.DepthWriteEnable = False;
-    for (const auto format : formats)
+    graphics.DepthStencilDesc.DepthFunc =
+        key.depth_test == DepthTest::Less ? COMPARISON_FUNC_LESS : COMPARISON_FUNC_GREATER_EQUAL;
+    graphics.DSVFormat = key.depth_format;
+    for (const auto format : key.formats)
         if (format != TEX_FORMAT_UNKNOWN)
             graphics.RTVFormats[graphics.NumRenderTargets++] = format;
-    if (blend != blend_none) {
+    graphics.BlendDesc.IndependentBlendEnable = graphics.NumRenderTargets > 1;
+    auto& color = graphics.BlendDesc.RenderTargets[0];
+    color.RenderTargetWriteMask = static_cast<COLOR_MASK>(key.color_mask);
+    if (key.blending != Blending::Replace) {
         // Light over the scene leaves the stored alpha alone.
-        auto& color = graphics.BlendDesc.RenderTargets[0];
+        const bool add = key.blending == Blending::Additive;
         color.BlendEnable = True;
-        color.SrcBlend = blend == blend_additive ? BLEND_FACTOR_ONE : BLEND_FACTOR_SRC_ALPHA;
-        color.DestBlend = blend == blend_additive ? BLEND_FACTOR_ONE : BLEND_FACTOR_INV_SRC_ALPHA;
+        color.SrcBlend = add ? BLEND_FACTOR_ONE : BLEND_FACTOR_SRC_ALPHA;
+        color.DestBlend = add ? BLEND_FACTOR_ONE : BLEND_FACTOR_INV_SRC_ALPHA;
         color.SrcBlendAlpha = BLEND_FACTOR_ZERO;
         color.DestBlendAlpha = BLEND_FACTOR_ONE;
-        // The reactive and composition masks gather coverage instead.
-        graphics.BlendDesc.IndependentBlendEnable = graphics.NumRenderTargets > 1;
-        for (Uint8 i = 1; i < graphics.NumRenderTargets; ++i) {
-            auto& mask = graphics.BlendDesc.RenderTargets[i];
-            mask.BlendEnable = True;
-            mask.SrcBlend = mask.SrcBlendAlpha = BLEND_FACTOR_ONE;
-            mask.DestBlend = BLEND_FACTOR_INV_SRC_COLOR;
-            mask.DestBlendAlpha = BLEND_FACTOR_INV_SRC_ALPHA;
-        }
     }
+    // The reactive and composition masks gather coverage instead.
+    for (Uint8 i = 1; key.masks && i < graphics.NumRenderTargets; ++i) {
+        auto& mask = graphics.BlendDesc.RenderTargets[i];
+        mask.BlendEnable = True;
+        mask.SrcBlend = mask.SrcBlendAlpha = BLEND_FACTOR_ONE;
+        mask.DestBlend = BLEND_FACTOR_INV_SRC_COLOR;
+        mask.DestBlendAlpha = BLEND_FACTOR_INV_SRC_ALPHA;
+    }
+    // The dome has positions only.
     const LayoutElement elements[] = {LayoutElement{0, 0, 3, VT_FLOAT32, False},
                                       LayoutElement{1, 0, 2, VT_FLOAT32, False}};
     graphics.InputLayout.LayoutElements = elements;
-    graphics.InputLayout.NumElements = 2;
+    graphics.InputLayout.NumElements = key.vertices == quad_vertices   ? 2
+                                       : key.vertices == dome_vertices ? 1
+                                                                       : 0;
     info.pVS = program.vertex;
     info.pPS = program.fragment;
-    Pipeline created{formats, blend, {}};
+    Pipeline created{key, {}};
     device_.device().CreateGraphicsPipelineState(info, &created.state);
     if (!created.state)
         return nullptr;
@@ -288,151 +333,467 @@ IPipelineState* FullscreenDevice::pipeline(Program& program,
     return program.pipelines.back().state;
 }
 
-bool FullscreenDevice::draw(const Draw& draw) {
-    // Decide everything first. Nothing below the last refusal may fail quietly.
-    const auto* blend = std::get_if<Blend>(&draw.state);
-    if (!blend && !std::holds_alternative<ClearColor>(draw.state))
-        return refuse("this draw state is not implemented on Vulkan");
-    if (draw.write)
-        return refuse("a uniform writer issues OpenGL calls");
-    auto* program = lookup(programs_, draw.program);
-    if (!program)
-        return refuse("the program is not registered");
-    const auto* target = lookup(targets_, draw.target);
-    if (!target)
-        return refuse("the target is not registered");
-    const auto* quad = lookup(quads_, draw.geometry);
-    if (!quad)
-        return refuse("the geometry is not registered");
-    const auto& size = target->texture->GetDesc();
-    if (!draw.width || !draw.height || draw.width > size.Width || draw.height > size.Height)
-        return refuse("the draw extent does not fit the target");
-
-    // Both color attachments and sampled images, so a feedback loop is caught.
-    std::array<ITexture*, 3> outputs{target->texture};
-    const auto& masks = draw.transparency;
-    if (masks) {
-        const auto* reactive = lookup(images_, masks.reactive);
-        const auto* composition = lookup(images_, masks.composition);
-        if (!reactive || !composition || !lookup(images_, masks.disocclusion))
-            return refuse("a transparency mask is not registered");
-        if (blend) {
-            outputs[1] = reactive->texture;
-            outputs[2] = composition->texture;
-        }
-        for (const auto* mask : {reactive, composition}) {
-            const auto& desc = mask->texture->GetDesc();
-            if (desc.Width != draw.width || desc.Height != draw.height ||
-                !(desc.BindFlags & BIND_RENDER_TARGET))
-                return refuse("a transparency mask does not match the draw");
-        }
-        // Attachments of one pass must share an extent on Vulkan.
-        if (blend && (size.Width != draw.width || size.Height != draw.height))
-            return refuse("the transparency masks do not match the target");
-    } else if (masks.reactive || masks.composition || masks.disocclusion) {
-        return refuse("the transparency masks are incomplete");
-    }
-
-    const auto& declared = program->source.samplers;
-    if (draw.textures.size() != declared.size())
-        return refuse("the sampled images do not match the program");
-    std::vector<ITextureView*> views(declared.size());
-    for (const auto& input : draw.textures) {
-        const auto* sampler = program->source.sampler(input.name);
+bool FullscreenDevice::resolve_inputs(const Program& program,
+                                      std::span<const SampledTexture> textures,
+                                      Views& views) {
+    const auto& declared = program.source.samplers;
+    views.assign(declared.size(), {});
+    for (const auto& input : textures) {
+        const auto name = "sampled image '" + std::string(input.name) + "' ";
+        const auto* sampler = program.source.sampler(input.name);
         if (!sampler || sampler->dimension != input.dimension)
-            return refuse("sampled image '" + std::string(input.name) +
-                          "' does not match the program");
+            return refuse(name + "does not match the program");
         auto& view = views[static_cast<std::size_t>(sampler - declared.data())];
         if (view)
-            return refuse("sampled image '" + std::string(input.name) + "' is given twice");
+            return refuse(name + "is given twice");
         if (!input.texture) {
             if (!input.allow_unbound)
-                return refuse("sampled image '" + std::string(input.name) + "' is missing");
-            view = empty_view(input.dimension);
-        } else if (const auto* image = lookup(images_, input.texture)) {
+                return refuse(name + "is missing");
+            if (sampler->integer)
+                return refuse(name + "holds integers and cannot be left out");
+            view = images_.empty(input.dimension);
+        } else if (const auto* image = images_.find(input.texture)) {
             const auto type = image->texture->GetDesc().Type;
             const auto expected = input.dimension == ViewDimension::Volume3D ? RESOURCE_DIM_TEX_3D
                                   : input.dimension == ViewDimension::Array2D
                                       ? RESOURCE_DIM_TEX_2D_ARRAY
                                       : RESOURCE_DIM_TEX_2D;
             if (type != expected)
-                return refuse("sampled image '" + std::string(input.name) +
-                              "' has another dimension");
-            if (std::ranges::find(outputs, image->texture.RawPtr()) != outputs.end())
-                return refuse("sampled image '" + std::string(input.name) +
-                              "' is also being drawn to");
+                return refuse(name + "has another dimension");
             view = image->view;
         }
         if (!view)
-            return refuse("sampled image '" + std::string(input.name) + "' is not registered");
+            return refuse(name + "is not registered");
     }
-    for (const auto& parameter : draw.parameters) {
-        // OpenGL ignores a name the program does not have. A wrong type is a bug.
-        const auto* field = program->source.uniform(base_name(parameter.name));
-        if (field && !accepts(*field, parameter))
-            return refuse("parameter '" + std::string(parameter.name) + "' has the wrong type");
-    }
+    return true;
+}
 
-    std::array<TEXTURE_FORMAT, 3> formats{};
-    std::array<ITextureView*, 3> attachments{};
-    Uint32 attachment_count = 0;
-    for (auto* output : outputs) {
+bool FullscreenDevice::resolve_masks(const Draw& draw, bool writes, Step& step) {
+    const auto& masks = draw.transparency;
+    if (!masks)
+        return masks.reactive || masks.composition || masks.disocclusion
+                   ? refuse("the transparency masks are incomplete")
+                   : true;
+    auto* reactive = texture(masks.reactive);
+    auto* composition = texture(masks.composition);
+    if (!reactive || !composition || !texture(masks.disocclusion))
+        return refuse("a transparency mask is not registered");
+    for (const auto* mask : {reactive, composition}) {
+        const auto& desc = mask->GetDesc();
+        if (desc.Width != draw.width || desc.Height != draw.height)
+            return refuse("a transparency mask does not match the draw");
+    }
+    if (writes) {
+        step.outputs[1] = reactive;
+        step.outputs[2] = composition;
+        step.state.masks = true;
+    }
+    return true;
+}
+
+bool FullscreenDevice::prepare(Program& program, const Views& views, Step step, Steps& steps) {
+    std::size_t count = 0;
+    for (auto* output : step.outputs) {
         if (!output)
             continue;
-        formats[attachment_count] = output->GetDesc().Format;
-        attachments[attachment_count] = output->GetDefaultView(TEXTURE_VIEW_RENDER_TARGET);
-        if (!attachments[attachment_count++])
+        const auto& desc = output->GetDesc();
+        if (!(desc.BindFlags & BIND_RENDER_TARGET))
             return refuse("the target cannot be drawn to");
+        // Attachments of one pass must share an extent on Vulkan.
+        if (!same_size(*output, *step.outputs[0]))
+            return refuse("the outputs of the draw differ in size");
+        step.state.formats[count++] = desc.Format;
     }
-    const int mode = !blend                      ? blend_none
-                     : *blend == Blend::Additive ? blend_additive
-                                                 : blend_source_alpha;
-    auto* state = pipeline(*program, formats, mode);
-    if (!state)
+    if (!step.outputs[0] || !covers(*step.outputs[0], step.extent))
+        return refuse("the draw extent does not fit the target");
+    if (step.depth) {
+        if (!(step.depth->GetDesc().BindFlags & BIND_DEPTH_STENCIL) ||
+            !same_size(*step.depth, *step.outputs[0]))
+            return refuse("the depth image does not match the target");
+        step.state.depth_format = step.depth->GetDesc().Format;
+    }
+    step.pipeline = pipeline(program, step.state);
+    if (!step.pipeline)
         return refuse("the pipeline could not be created");
-    RefCntAutoPtr<IShaderResourceBinding> resources;
-    state->CreateShaderResourceBinding(&resources, true);
-    if (!resources)
+    step.pipeline->CreateShaderResourceBinding(&step.resources, true);
+    if (!step.resources)
         return refuse("the resource bindings could not be created");
+    const auto& declared = program.source.samplers;
     for (const auto stage : {SHADER_TYPE_VERTEX, SHADER_TYPE_PIXEL}) {
         // The compiler drops what a stage never reads, so a variable may be absent.
-        if (auto* block = resources->GetVariableByName(stage, VulkanProgram::block_name))
-            block->Set(program->uniforms);
-        for (std::size_t i = 0; i < declared.size(); ++i)
-            if (auto* image = resources->GetVariableByName(stage, declared[i].name.c_str()))
-                image->Set(views[i]);
+        if (auto* block = step.resources->GetVariableByName(stage, VulkanProgram::block_name))
+            block->Set(program.uniforms);
+        for (std::size_t i = 0; i < declared.size(); ++i) {
+            auto* variable = step.resources->GetVariableByName(stage, declared[i].name.c_str());
+            if (!variable)
+                continue;
+            if (!views[i])
+                return refuse("sampled image '" + declared[i].name + "' is missing");
+            const auto* source = views[i]->GetTexture();
+            if (source == step.depth ||
+                std::ranges::find(step.outputs, source) != step.outputs.end())
+                return refuse("sampled image '" + declared[i].name + "' is also being drawn to");
+            variable->Set(views[i]);
+        }
     }
+    step.uniforms = program.uniforms;
+    step.values = program.values;
+    steps.push_back(std::move(step));
+    return true;
+}
 
+bool FullscreenDevice::copy_image(ITexture* from,
+                                  Extent from_extent,
+                                  ITexture* to,
+                                  Extent to_extent,
+                                  Filter filter,
+                                  const float* clear,
+                                  Steps& steps) {
+    if (!from || !to || from == to)
+        return refuse("the images of the copy are not registered");
+    if (!covers(*from, from_extent) || !covers(*to, to_extent))
+        return refuse("the copied region does not fit the images");
+    const bool same_extent =
+        from_extent.width == to_extent.width && from_extent.height == to_extent.height;
+    if (!clear && same_extent && from->GetDesc().Format == to->GetDesc().Format) {
+        Step step;
+        step.extent = from_extent;
+        step.source = from;
+        step.destination = to;
+        steps.push_back(std::move(step));
+        return true;
+    }
+    if (!scaled_copy_.fragment) {
+        std::string error;
+        auto source = to_vulkan(scaled_vertex, scaled_fragment, error);
+        if (source)
+            scaled_copy_.source = std::move(*source);
+        if (!source || !link(scaled_copy_, error))
+            return refuse("the scaled copy: " + error);
+    }
+    const auto set = [&](std::string_view name, const UniformWrite& value) {
+        if (const auto field = scaled_copy_.source.locate(name))
+            write(scaled_copy_.values, *field, value);
+    };
+    const glm::vec2 source_size(from_extent.width, from_extent.height);
+    set("u_scale", source_size / glm::vec2(to_extent.width, to_extent.height));
+    set("u_extent", source_size);
+    set("u_linear", filter == Filter::Linear ? 1 : 0);
+    TextureViewDesc desc;
+    desc.Name = "Scaled copy source";
+    desc.ViewType = TEXTURE_VIEW_SHADER_RESOURCE;
+    Views views(1);
+    from->CreateView(desc, &views[0]);
+    if (!views[0])
+        return refuse("the source of the copy cannot be read");
+    views[0]->SetSampler(images_.sampler(filter, Wrap::Clamp));
+    Step step;
+    step.state.vertices = 3;
+    step.outputs[0] = to;
+    step.clears[0] = clear;
+    step.extent = to_extent;
+    return prepare(scaled_copy_, views, std::move(step), steps);
+}
+
+// Vulkan copies depth only between equal formats, and Diligent only whole images.
+bool FullscreenDevice::copy_depth_image(ITexture* from, ITexture* to, Extent extent, Steps& steps) {
+    if (!from || !to || from == to)
+        return refuse("the depth images of the copy are not registered");
+    const auto& desc = from->GetDesc();
+    if (desc.Format != to->GetDesc().Format || !same_size(*from, *to) ||
+        desc.Width != extent.width || desc.Height != extent.height)
+        return refuse("the depth images of the copy differ");
+    Step step;
+    step.extent = extent;
+    step.source = from;
+    step.destination = to;
+    steps.push_back(std::move(step));
+    return true;
+}
+
+bool FullscreenDevice::plan(const Draw& draw,
+                            Program& program,
+                            const ImageStore::Target& target,
+                            Steps& steps) {
+    Views views;
+    if (!resolve_inputs(program, draw.textures, views))
+        return false;
+    const auto* dome = std::get_if<Dome>(&draw.state);
+    const auto* geometry = lookup(geometry_, draw.geometry);
+    if (!geometry || geometry->count != (dome ? dome_vertices : quad_vertices))
+        return refuse("the geometry is not registered");
+    Step step;
+    step.state.vertices = geometry->count;
+    step.vertices = geometry->vertices;
+    step.extent = {draw.width, draw.height};
+    if (const auto* resolve = std::get_if<Resolve>(&draw.state))
+        return resolve_masks(draw, false, step) &&
+               plan_resolve(draw, program, *resolve, std::move(views), step, steps);
+
+    if (!target.color)
+        return refuse("the target has no color image");
+    step.outputs[0] = target.color;
+    const auto* overlay = std::get_if<Overlay>(&draw.state);
+    const auto* blend = std::get_if<Blend>(&draw.state);
+    if (!resolve_masks(draw, blend || overlay, step))
+        return false;
+    if (blend) {
+        step.state.blending =
+            *blend == Blend::Additive ? Blending::Additive : Blending::SourceAlpha;
+    } else if (std::holds_alternative<ClearColor>(draw.state)) {
+        step.clears[0] = opaque_black;
+    } else if (const auto* presentation = std::get_if<Presentation>(&draw.state)) {
+        if (presentation->window)
+            return refuse("there is no Vulkan window yet");
+        step.clears[0] = opaque_black;
+    } else if (overlay) {
+        // Weather and lightning replace the color and keep the stored alpha.
+        step.state.color_mask = COLOR_MASK_RGB;
+        if (overlay->snapshot) {
+            auto* snapshot = texture(overlay->snapshot);
+            if (!snapshot || draw.textures.empty() ||
+                draw.textures.front().texture != overlay->snapshot)
+                return refuse("the snapshot must be the first sampled image");
+            if (!copy_image(target.color,
+                            step.extent,
+                            snapshot,
+                            step.extent,
+                            Filter::Nearest,
+                            nullptr,
+                            steps))
+                return false;
+        }
+    } else if (dome) {
+        if (dome->inherited_target)
+            return refuse("a draw must name its target");
+        if (target.depth && !dome->reduced) {
+            step.depth = target.depth;
+            step.state.depth_test = DepthTest::GreaterEqual;
+        }
+    } else if (const auto* deferred = std::get_if<Deferred>(&draw.state)) {
+        step.depth = target.depth;
+        if (deferred->copy_depth_from) {
+            const auto* source = images_.find(deferred->copy_depth_from);
+            if (!copy_depth_image(
+                    source ? source->depth.RawPtr() : nullptr, target.depth, step.extent, steps))
+                return false;
+            // Reversed-Z sky is zero. Only shade samples with positive depth.
+            step.clears[0] = no_color;
+            step.state.depth_test = DepthTest::Less;
+            step.furthest_depth = 0;
+        } else {
+            step.clears[0] = opaque_black;
+            step.clear_depth = step.depth != nullptr;
+        }
+        if (deferred->second_color) {
+            step.outputs[1] = texture(deferred->second_color);
+            step.clears[1] = no_color;
+            if (!step.outputs[1])
+                return refuse("the second output is not registered");
+        }
+    }
+    return prepare(program, views, std::move(step), steps);
+}
+
+bool FullscreenDevice::plan_resolve(const Draw& draw,
+                                    Program& program,
+                                    const Resolve& state,
+                                    Views views,
+                                    const Step& base,
+                                    Steps& steps) {
+    auto* output = texture(state.output);
+    const auto* copy_to = images_.find(state.copy_to);
+    if (!output || !copy_to || state.copy_to == draw.target)
+        return refuse("the outputs of the resolve are not registered");
+    auto* depth_history = texture(state.depth_history);
+    if (state.depth_history && (!depth_history || depth_history == output))
+        return refuse("the depth history is not registered");
+    const auto set_mode = [&](int mode) {
+        set_uniform(program.handle, "u_resolveMode", mode);
+    };
+    if (state.disocclusion) {
+        auto* mask = texture(state.disocclusion);
+        if (!mask || draw.textures.size() != 8 || draw.textures.back().name != "u_disocclusion" ||
+            draw.textures.back().texture != state.disocclusion)
+            return refuse("the disocclusion mask must be the last sampled image");
+        // Generate correspondence at render resolution even when upscaling. Its own
+        // input stays empty until it has been drawn.
+        auto step = base;
+        step.outputs[0] = mask;
+        step.extent = state.copy_extent;
+        auto first = views;
+        const auto* sampler = program.source.sampler("u_disocclusion");
+        first[static_cast<std::size_t>(sampler - program.source.samplers.data())] =
+            images_.empty(ViewDimension::Image2D);
+        set_mode(1);
+        const bool ready = prepare(program, first, std::move(step), steps);
+        set_mode(0);
+        if (!ready)
+            return false;
+    }
+    auto step = base;
+    step.outputs[0] = output;
+    step.outputs[1] = depth_history;
+    if (!prepare(program, views, std::move(step), steps) || !copy_image(output,
+                                                                        base.extent,
+                                                                        copy_to->color,
+                                                                        state.copy_extent,
+                                                                        Filter::Nearest,
+                                                                        nullptr,
+                                                                        steps))
+        return false;
+    if (!state.disocclusion)
+        return true;
+    // Scene alpha has reached its consumer. Only the private history alpha can now
+    // carry the depth and composition sign into the next frame.
+    step = base;
+    step.outputs[0] = output;
+    step.state.color_mask = COLOR_MASK_ALPHA;
+    set_mode(2);
+    const bool ready = prepare(program, views, std::move(step), steps);
+    set_mode(0);
+    return ready;
+}
+
+bool FullscreenDevice::draw(const Draw& draw) {
+    // Decide everything first. Nothing below the last refusal may fail quietly.
+    const auto* target = images_.find(draw.target);
+    if (!target)
+        return refuse("the target is not registered");
+    auto* program = lookup(programs_, draw.program);
+    const auto* deferred = std::get_if<Deferred>(&draw.state);
+    if (deferred && (deferred->second_color || deferred->second_output_program)) {
+        if (!program || !deferred->second_color)
+            return refuse("the second output is incomplete");
+        program = lookup(programs_, deferred->second_output_program);
+    }
+    if (!program)
+        return refuse("the program is not registered");
+
+    const auto kept = program->values;
+    parameter_error_.clear();
     for (const auto& parameter : draw.parameters)
-        if (const auto* field = program->source.uniform(base_name(parameter.name)))
-            write(program->values, *field, parameter);
-
-    auto& context = device_.context();
-    const DebugScope scope(context, "Fullscreen pass");
-    constexpr auto transition = RESOURCE_STATE_TRANSITION_MODE_TRANSITION;
-    if (program->uniforms)
-        context.UpdateBuffer(
-            program->uniforms, 0, program->values.size(), program->values.data(), transition);
-    // Move inputs out of their attachment layout before the render pass begins.
-    context.SetRenderTargets(0, nullptr, nullptr, RESOURCE_STATE_TRANSITION_MODE_NONE);
-    context.SetPipelineState(state);
-    context.CommitShaderResources(resources, transition);
-    context.SetRenderTargets(attachment_count, attachments.data(), nullptr, transition);
-    if (!blend) {
-        constexpr float black[] = {0, 0, 0, 1};
-        context.ClearRenderTarget(attachments[0], black, transition);
+        std::visit([&](const auto& value) { set_uniform(program->handle, parameter.name, value); },
+                   parameter.value);
+    if (draw.write) {
+        const DeviceScope scope(*this);
+        draw.write(program->handle);
     }
-    const Viewport viewport(
-        0.0f, 0.0f, static_cast<float>(draw.width), static_cast<float>(draw.height));
-    context.SetViewports(1, &viewport, size.Width, size.Height);
-    IBuffer* buffers[] = {quad->vertices};
-    const Uint64 offsets[] = {0};
-    context.SetVertexBuffers(0, 1, buffers, offsets, transition, SET_VERTEX_BUFFERS_FLAG_RESET);
-    context.Draw(DrawAttribs{4, DRAW_FLAG_VERIFY_ALL});
+    Steps steps;
+    if (!parameter_error_.empty() ? !refuse(parameter_error_)
+                                  : !plan(draw, *program, *target, steps)) {
+        program->values = kept;
+        return false;
+    }
+    record(steps);
+    return true;
+}
+
+void FullscreenDevice::record(const Steps& steps) {
+    auto& context = device_.context();
+    constexpr auto transition = RESOURCE_STATE_TRANSITION_MODE_TRANSITION;
+    constexpr auto keep = RESOURCE_STATE_TRANSITION_MODE_NONE;
+    const DebugScope scope(context, "Fullscreen pass");
+    for (const auto& step : steps) {
+        // Move inputs out of their attachment layout before the render pass begins.
+        context.SetRenderTargets(0, nullptr, nullptr, keep);
+        if (step.source) {
+            CopyTextureAttribs copy(step.source, transition, step.destination, transition);
+            const Box region(0, step.extent.width, 0, step.extent.height);
+            // Null copies a whole level, the only way to copy depth.
+            const bool whole = step.source->GetDesc().Width == step.extent.width &&
+                               step.source->GetDesc().Height == step.extent.height;
+            copy.pSrcBox = whole ? nullptr : &region;
+            context.CopyTexture(copy);
+            continue;
+        }
+        if (step.uniforms)
+            context.UpdateBuffer(
+                step.uniforms, 0, step.values.size(), step.values.data(), transition);
+        context.SetPipelineState(step.pipeline);
+        context.CommitShaderResources(step.resources, transition);
+        std::array<ITextureView*, 3> attachments{};
+        Uint32 count = 0;
+        for (auto* output : step.outputs)
+            if (output)
+                attachments[count++] = output->GetDefaultView(TEXTURE_VIEW_RENDER_TARGET);
+        auto* depth = step.depth ? step.depth->GetDefaultView(TEXTURE_VIEW_DEPTH_STENCIL) : nullptr;
+        context.SetRenderTargets(count, attachments.data(), depth, transition);
+        for (std::size_t i = 0; i < count; ++i)
+            if (step.clears[i])
+                context.ClearRenderTarget(attachments[i], step.clears[i], transition);
+        if (step.clear_depth)
+            context.ClearDepthStencil(depth, CLEAR_DEPTH_FLAG, 0, 0, transition);
+        const Viewport viewport(0.0f,
+                                0.0f,
+                                static_cast<float>(step.extent.width),
+                                static_cast<float>(step.extent.height),
+                                0.0f,
+                                step.furthest_depth);
+        const auto& size = step.outputs[0]->GetDesc();
+        context.SetViewports(1, &viewport, size.Width, size.Height);
+        if (step.vertices) {
+            IBuffer* buffers[] = {step.vertices};
+            const Uint64 offsets[] = {0};
+            context.SetVertexBuffers(
+                0, 1, buffers, offsets, transition, SET_VERTEX_BUFFERS_FLAG_RESET);
+        }
+        context.Draw(DrawAttribs{step.state.vertices, DRAW_FLAG_VERIFY_ALL});
+    }
     // Leave no attachment bound: the next pass may sample this target.
-    context.SetRenderTargets(0, nullptr, nullptr, RESOURCE_STATE_TRANSITION_MODE_NONE);
+    context.SetRenderTargets(0, nullptr, nullptr, keep);
     refusal_.clear();
     ++draws_;
+}
+
+bool FullscreenDevice::present(const Blit& blit) {
+    if (blit.window)
+        return refuse("there is no Vulkan window yet");
+    const auto* source = images_.find(blit.source);
+    const auto* destination = images_.find(blit.destination);
+    Steps steps;
+    if (!copy_image(source ? source->color.RawPtr() : nullptr,
+                    blit.from,
+                    destination ? destination->color.RawPtr() : nullptr,
+                    blit.to,
+                    Filter::Linear,
+                    opaque_black,
+                    steps))
+        return false;
+    record(steps);
+    return true;
+}
+
+bool FullscreenDevice::copy_depth(const Blit& blit, bool already_copied) {
+    const auto* source = images_.find(blit.source);
+    const auto* destination = images_.find(blit.destination);
+    if (blit.window || !source || !destination)
+        return refuse("the depth images of the copy are not registered");
+    if (blit.from.width != blit.to.width || blit.from.height != blit.to.height)
+        return refuse("the depth images of the copy differ");
+    Steps steps;
+    if (!copy_depth_image(source->depth, destination->depth, blit.from, steps))
+        return false;
+    if (!already_copied)
+        record(steps);
+    return true;
+}
+
+bool FullscreenDevice::copy_color(const RenderResourceRegistry&,
+                                  TargetHandle source,
+                                  TextureHandle destination,
+                                  Extent extent) {
+    const auto* target = images_.find(source);
+    Steps steps;
+    if (!copy_image(target ? target->color.RawPtr() : nullptr,
+                    extent,
+                    texture(destination),
+                    extent,
+                    Filter::Nearest,
+                    nullptr,
+                    steps))
+        return false;
+    record(steps);
     return true;
 }
 
@@ -443,18 +804,6 @@ bool FullscreenDevice::draw_ui(const UiDraw&) {
     return refuse(unavailable);
 }
 bool FullscreenDevice::dispatch(const ComputeDispatch&) {
-    return refuse(unavailable);
-}
-bool FullscreenDevice::present(const Blit&) {
-    return refuse(unavailable);
-}
-bool FullscreenDevice::copy_depth(const Blit&, bool) {
-    return refuse(unavailable);
-}
-bool FullscreenDevice::copy_color(const RenderResourceRegistry&,
-                                  TargetHandle,
-                                  TextureHandle,
-                                  Extent) {
     return refuse(unavailable);
 }
 bool FullscreenDevice::draw_shadow(const ShadowDraw&) {

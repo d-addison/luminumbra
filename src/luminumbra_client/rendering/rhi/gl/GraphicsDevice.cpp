@@ -766,8 +766,11 @@ Device& current_device() {
     return scoped_device ? *scoped_device : device;
 }
 DeviceScope::DeviceScope(Device& device)
-    : previous_(std::exchange(scoped_device, &device)) {}
+    : previous_(std::exchange(scoped_device, &device)) {
+    exchange_uniform_receiver(device.uniforms());
+}
 DeviceScope::~DeviceScope() {
     scoped_device = previous_;
+    exchange_uniform_receiver(previous_ ? previous_->uniforms() : nullptr);
 }
 } // namespace Luminumbra::Rendering::Rhi

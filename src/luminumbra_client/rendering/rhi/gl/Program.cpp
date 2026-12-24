@@ -400,7 +400,22 @@ Program Program::graphics(const GraphicsProgramDesc& desc, std::string& diagnost
     return registry().adopt(std::move(entry));
 }
 
+namespace {
+UniformReceiver* receiver = nullptr;
+bool forward(ProgramHandle program, std::string_view name, const UniformWrite& value) {
+    if (receiver)
+        receiver->set_uniform(program, name, value);
+    return receiver != nullptr;
+}
+} // namespace
+
+UniformReceiver* exchange_uniform_receiver(UniformReceiver* next) {
+    return std::exchange(receiver, next);
+}
+
 void set_uniform(ProgramHandle program, std::string_view name, std::span<const Vec3> values) {
+    if (forward(program, name, values))
+        return;
     if (auto* linked = registry().find(program); linked && !values.empty())
         glUniform3fv(linked->getUniformLocation(name),
                      static_cast<GLsizei>(values.size()),
@@ -408,61 +423,85 @@ void set_uniform(ProgramHandle program, std::string_view name, std::span<const V
 }
 
 void set_uniform(ProgramHandle program, std::string_view name, bool value) {
+    if (forward(program, name, static_cast<int>(value)))
+        return;
     if (auto* linked = registry().find(program))
         glUniform1i(linked->getUniformLocation(name), static_cast<int>(value));
 }
 
 void set_uniform(ProgramHandle program, std::string_view name, int value) {
+    if (forward(program, name, value))
+        return;
     if (auto* linked = registry().find(program))
         glUniform1i(linked->getUniformLocation(name), value);
 }
 
 void set_uniform(ProgramHandle program, std::string_view name, float value) {
+    if (forward(program, name, value))
+        return;
     if (auto* linked = registry().find(program))
         glUniform1f(linked->getUniformLocation(name), value);
 }
 
 void set_uniform(ProgramHandle program, std::string_view name, const glm::vec2& value) {
+    if (forward(program, name, value))
+        return;
     if (auto* linked = registry().find(program))
         glUniform2fv(linked->getUniformLocation(name), 1, &value[0]);
 }
 
 void set_uniform(ProgramHandle program, std::string_view name, float x, float y) {
+    if (forward(program, name, glm::vec2(x, y)))
+        return;
     if (auto* linked = registry().find(program))
         glUniform2f(linked->getUniformLocation(name), x, y);
 }
 
 void set_uniform(ProgramHandle program, std::string_view name, const glm::vec3& value) {
+    if (forward(program, name, value))
+        return;
     if (auto* linked = registry().find(program))
         glUniform3fv(linked->getUniformLocation(name), 1, &value[0]);
 }
 
 void set_uniform(ProgramHandle program, std::string_view name, float x, float y, float z) {
+    if (forward(program, name, glm::vec3(x, y, z)))
+        return;
     if (auto* linked = registry().find(program))
         glUniform3f(linked->getUniformLocation(name), x, y, z);
 }
 
 void set_uniform(ProgramHandle program, std::string_view name, const glm::vec4& value) {
+    if (forward(program, name, value))
+        return;
     if (auto* linked = registry().find(program))
         glUniform4fv(linked->getUniformLocation(name), 1, &value[0]);
 }
 
 void set_uniform(ProgramHandle program, std::string_view name, float x, float y, float z, float w) {
+    if (forward(program, name, glm::vec4(x, y, z, w)))
+        return;
     if (auto* linked = registry().find(program))
         glUniform4f(linked->getUniformLocation(name), x, y, z, w);
 }
 
 void set_uniform(ProgramHandle program, std::string_view name, const glm::mat2& mat) {
+    if (forward(program, name, mat))
+        return;
     if (auto* linked = registry().find(program))
         glUniformMatrix2fv(linked->getUniformLocation(name), 1, GL_FALSE, &mat[0][0]);
 }
 
 void set_uniform(ProgramHandle program, std::string_view name, const glm::mat3& mat) {
+    if (forward(program, name, mat))
+        return;
     if (auto* linked = registry().find(program))
         glUniformMatrix3fv(linked->getUniformLocation(name), 1, GL_FALSE, &mat[0][0]);
 }
 
 void set_uniform(ProgramHandle program, std::string_view name, const glm::mat4& mat) {
+    if (forward(program, name, mat))
+        return;
     if (auto* linked = registry().find(program))
         glUniformMatrix4fv(linked->getUniformLocation(name), 1, GL_FALSE, &mat[0][0]);
 }
