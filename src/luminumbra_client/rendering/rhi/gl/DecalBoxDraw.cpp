@@ -1,5 +1,6 @@
 #include "../DecalBoxDraw.h"
 #include "../../AttributedGl.h"
+#include "../PassResources.h"
 #include "../Program.h"
 #include "LegacyLabels.h"
 #include "LegacyResources.h"
@@ -60,6 +61,8 @@ void DecalBoxDraw::init_buffers() {
     if (storage_)
         return;
     storage_ = std::make_unique<Storage>();
+    if (without_opengl())
+        return; // The device makes its own from the images below.
     auto& s = *storage_;
     glGenVertexArrays(1, &s.vao); // no attributes: the box is generated from gl_VertexID
     glBindVertexArray(s.vao);
@@ -94,17 +97,18 @@ void DecalBoxDraw::init_buffers() {
 void DecalBoxDraw::destroy_buffers() {
     if (!storage_)
         return;
-    auto& s = *storage_;
-    glDeleteVertexArrays(1, &s.vao);
-    glDeleteBuffers(1, &s.instance_block);
-    const std::array<GLuint, 4> textures = {s.atlas, s.receiver_table, s.blank, s.normal_copy};
-    glDeleteTextures(static_cast<GLsizei>(textures.size()), textures.data());
+    if (auto& s = *storage_; s.vao) {
+        glDeleteVertexArrays(1, &s.vao);
+        glDeleteBuffers(1, &s.instance_block);
+        const std::array<GLuint, 4> textures = {s.atlas, s.receiver_table, s.blank, s.normal_copy};
+        glDeleteTextures(static_cast<GLsizei>(textures.size()), textures.data());
+    }
     storage_.reset();
     images_.reset();
 }
 
 bool DecalBoxDraw::ready() const {
-    return storage_ && storage_->atlas != 0;
+    return storage_ && (storage_->vao ? storage_->atlas != 0 : images_ && images_->width != 0);
 }
 
 void DecalBoxDraw::upload_atlas(std::uint32_t width,
@@ -121,6 +125,8 @@ void DecalBoxDraw::upload_atlas(std::uint32_t width,
     images->rgba.assign(rgba.begin(), rgba.end());
     images_ = std::move(images);
     auto& s = *storage_;
+    if (!s.vao)
+        return;
     if (s.atlas != 0 && (s.atlas_width != width || s.atlas_height != height)) {
         glDeleteTextures(1, &s.atlas);
         s.atlas = 0;
@@ -156,6 +162,8 @@ void DecalBoxDraw::upload_receiver_table(std::span<const std::uint16_t> masks) {
         images_ ? std::make_shared<DecalBoxImages>(*images_) : std::make_shared<DecalBoxImages>();
     std::ranges::copy(masks, images->receivers.begin());
     images_ = std::move(images);
+    if (!storage_->vao)
+        return;
     glBindTexture(GL_TEXTURE_2D, storage_->receiver_table);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
     glTexSubImage2D(GL_TEXTURE_2D,

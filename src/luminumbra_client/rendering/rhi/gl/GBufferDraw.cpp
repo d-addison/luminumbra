@@ -548,6 +548,8 @@ bool Gl::draw_skinned(const SkinnedDraw& draw) {
 }
 
 void finish_skinned() {
+    if (without_opengl())
+        return;
     // Leave the indexed slot live as before. Only the generic binding is cleared.
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
 }
@@ -1170,6 +1172,8 @@ bool Gl::draw_impostors(const ImpostorDraw& draw) {
 }
 
 void GBufferCaller::save(const GBuffer& target, bool cull) {
+    if (without_opengl())
+        return;
     original_ = Resources::name(target.owner, target.target);
     cull_ = cull;
     glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao_);
@@ -1178,6 +1182,8 @@ void GBufferCaller::save(const GBuffer& target, bool cull) {
 }
 
 void GBufferCaller::restore(const GBuffer& target) const noexcept {
+    if (without_opengl())
+        return;
     const auto current = [&](int saved) {
         const auto name = static_cast<GLuint>(saved);
         return original_ && name == original_ ? Resources::name(target.owner, target.target) : name;
@@ -1197,9 +1203,13 @@ StaticCallerState authored_caller(const GBuffer& target) {
 }
 
 void finish_terrain() {
+    if (without_opengl())
+        return;
     glBindVertexArray(0);
 }
 void finish_gbuffer() {
+    if (without_opengl())
+        return;
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
 } // namespace Rhi

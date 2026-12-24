@@ -195,6 +195,12 @@ GeometryHandle PassStorage::create_mesh(MeshShape shape, std::span<const float> 
     return {};
 }
 
+bool PassStorage::write(GeometryHandle mesh,
+                        std::size_t first_float,
+                        std::span<const float> corners) {
+    return made(mesh) && device_.loss().empty() && raster_.change_mesh(mesh, first_float, corners);
+}
+
 GeometryHandle PassStorage::create_scene_mesh(const SceneMesh& mesh) {
     if (!device_.loss().empty())
         return {};

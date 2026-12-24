@@ -1,14 +1,20 @@
 // The buffers that passes keep and fill themselves, made and drawn without any OpenGL.
 #include "../support/UniqueTempPath.h"
+#include "luminumbra_client/rendering/passes/DecalBoxPass.h"
 #include "luminumbra_client/rendering/passes/FoliagePass.h"
 #include "luminumbra_client/rendering/passes/ParticlePass.h"
+#include "luminumbra_client/rendering/passes/WaterPass.h"
+#include "luminumbra_client/rendering/passes/WaterfallPass.h"
 #include "luminumbra_common/animation/AnimationRuntime.h"
 #include "rendering/rhi/FoliageDraw.h"
 #include "rendering/rhi/ParticleDraw.h"
+#include "rendering/rhi/WaterDraw.h"
+#include "rendering/rhi/WaterfallDraw.h"
 #include "synthetic_mesh_fixture.h"
 #include "vulkan_scene_fixture.h"
 
 #include <glm/ext/matrix_clip_space.hpp>
+#include <glm/ext/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
 #include <luminumbra/rendering/RenderView.h>
 #include <luminumbra/rendering/StaticScene.h>
@@ -214,5 +220,159 @@ TEST_F(RhiVulkanStreams, DrawsAuthoredModels) {
     const auto [left, right] = solid();
     EXPECT_GT(left, 100u);
     EXPECT_EQ(right, 0u);
+}
+
+// The sheets arrive in pages, and later their heights follow the water.
+TEST_F(RhiVulkanStreams, DrawsWaterfallsAndMovesOneSite) {
+    ASSERT_NO_FATAL_FAILURE(open_lit());
+    WaterfallPass falls;
+    falls.init_shader(LUMINUMBRA_SOURCE_ROOT);
+    ASSERT_TRUE(falls.shader() && falls.shader()->IsValid());
+    constexpr auto per_site = Rhi::WaterfallGeometry::kFloatsPerSite;
+    constexpr auto page = Rhi::WaterfallGeometry::kSitesPerPage;
+    constexpr auto last = page; // The only site of the second page.
+    const auto site = [](float left) {
+        std::array<float, per_site> floats{};
+        for (std::size_t corner = 0; corner < 12; ++corner) {
+            constexpr std::array<std::array<float, 2>, 6> quad{
+                {{0, 0}, {1, 0}, {1, 1}, {0, 0}, {1, 1}, {0, 1}}};
+            const auto [x, y] = quad[corner % 6];
+            const std::array values{left + 2 * x, 2 * y - 1, 0.f, 0.f, corner < 6 ? 0.f : 1.f, 0.f};
+            std::ranges::copy(values, floats.begin() + static_cast<std::ptrdiff_t>(corner * 6));
+        }
+        return floats;
+    };
+    std::vector<float> corners;
+    for (std::size_t i = 0; i <= last; ++i)
+        std::ranges::copy(site(i == last ? -3.f : 100.f), std::back_inserter(corners));
+
+    Rhi::WaterfallGeometry geometry;
+    geometry.begin(last + 1);
+    geometry.append(std::span(corners).first(page * per_site));
+    EXPECT_FALSE(geometry.handle()) << "half of the sites are not a waterfall yet";
+    geometry.append(std::span(corners).subspan(page * per_site));
+    ASSERT_TRUE(geometry.handle());
+
+    Rhi::WaterfallBindings bindings;
+    std::vector<unsigned char> submitted(last + 1);
+    const std::array sheets{Rhi::WaterfallSheet{last,
+                                                {.live_factor = 1,
+                                                 .crest_y = 1,
+                                                 .foot_y = -1,
+                                                 .frame = {0, 0, 0, 1},
+                                                 .extent = {4, 1, 4}}}};
+    const auto write = [](Rhi::ProgramHandle program) {
+        Rhi::set_uniform(program, "model", glm::mat4(1));
+        Rhi::set_uniform(program, "view", glm::mat4(1));
+        Rhi::set_uniform(program, "projection", glm::orthoRH_ZO(-4.f, 4.f, -2.f, 2.f, 1.f, -1.f));
+        Rhi::set_uniform(program, "normalMatrix", glm::mat3(1));
+        Rhi::set_uniform(program, "u_camera_pos", glm::vec3(0, 0, 4));
+        Rhi::set_uniform(program, "u_sun_color", glm::vec3(1));
+        Rhi::set_uniform(program, "u_scene_light", glm::vec3(1));
+    };
+    const auto show = [&] {
+        EXPECT_TRUE(Rhi::PassResources::current()->clear(lit, 0));
+        EXPECT_TRUE(Rhi::current_device().graphics().draw_waterfalls(
+            {.resources = *registry,
+             .target = target,
+             .extent = {wide, high},
+             .program = falls.shader()->handle(),
+             .bindings = bindings,
+             .geometry = geometry.handle(),
+             .sheets = sheets,
+             .submitted = submitted,
+             .write = Rhi::ParameterWriter(write),
+             .diagnostic_source = falls.shader().get()}))
+            << draws->last_refusal();
+        return covered<Half>(lit);
+    };
+    const auto before = show();
+    EXPECT_GT(before[0], 4u);
+    EXPECT_EQ(before[1], 0u);
+    const auto moved = site(1);
+    geometry.update(last, moved);
+    const auto after = show();
+    EXPECT_EQ(after[0], 0u);
+    EXPECT_GT(after[1], 4u);
+    EXPECT_THROW(geometry.update(last + 1, moved), std::out_of_range);
+    geometry.reset();
+    EXPECT_FALSE(geometry.handle());
+    falls.reset_shader();
+}
+
+TEST_F(RhiVulkanStreams, KeepsTheImagesThatWaterFallsBackOn) {
+    auto textures = Rhi::create_water_textures(*registry, 8);
+    auto& device_images = *Rhi::PassResources::current();
+    const auto texel = [&](Rhi::TextureHandle from) {
+        Texel value{1, 1, 1, 1};
+        EXPECT_TRUE(device_images.read(from, 0, std::as_writable_bytes(std::span(value))));
+        return value;
+    };
+    EXPECT_EQ(texel(textures.normal), (Texel{128, 128, 255, 255}));
+    EXPECT_EQ(texel(textures.flow), (Texel{128, 128, 0, 0}));
+    EXPECT_EQ(texel(textures.black), (Texel{0, 0, 0, 255}));
+    EXPECT_EQ(texel(textures.underwater), (Texel{5, 28, 48, 255}));
+    ASSERT_TRUE(textures.pattern && textures.generator && textures.motion_target);
+    std::vector<Texel> pattern(64, Texel{1, 1, 1, 1});
+    EXPECT_TRUE(
+        device_images.read(textures.pattern, 0, std::as_writable_bytes(std::span(pattern))));
+    EXPECT_EQ(pattern, std::vector<Texel>(64));
+    const auto gone = textures.normal;
+    Rhi::destroy_water_textures(*registry, textures);
+    EXPECT_FALSE(textures.normal);
+    EXPECT_FALSE(Rhi::PassResources::owner(gone));
+}
+
+TEST_F(RhiVulkanStreams, StampsDecalsFromItsOwnAtlas) {
+    context.set_gbuffer_depth_contract(
+        false, glm::perspective(glm::radians(90.f), 2.f, .1f, 100.f), glm::vec2(0));
+    GBuffer scene;
+    scene.owner = &*registry;
+    auto& device_images = *Rhi::PassResources::current();
+    std::vector<glm::vec4> positions;
+    for (unsigned y = 0; y < high; ++y)
+        for (unsigned x = 0; x < wide; ++x)
+            positions.emplace_back(
+                (float(x) + .5f) / wide * 20 - 10, (float(y) + .5f) / high * 10 - 5, -5, 1);
+    using Rhi::StorageFormat;
+    scene.images[0] = image<glm::vec4>("decal.position", StorageFormat::RGBA32F, {{}}, wide, high);
+    ASSERT_TRUE(device_images.write(scene.images[0], 0, 0, std::as_bytes(std::span(positions))));
+    const Texel ground{200, 200, 200, 100};
+    scene.images[1] =
+        image<Texel>("decal.normal", StorageFormat::RGBA8Unorm, {{128, 128, 0, 1}}, wide, high);
+    scene.images[2] = image<Texel>("decal.albedo", StorageFormat::RGBA8Unorm, {ground}, wide, high);
+    scene.images[5] = image<float>("decal.depth", StorageFormat::R32F, {.5f}, wide, high);
+    const std::array colors{scene.images[1], scene.images[2]};
+    scene.target = target = device_images.create_target({colors, {}, {}});
+    ASSERT_TRUE(target);
+
+    const auto manifest = Luminumbra::Materials::DecalManifest::Parse(
+        R"({"schema": "luminumbra.decal_stamps.v1", "summary": "one", "classes": ["earth"],
+            "atlas": {"cell_px": 32, "columns": 1}, "stamps": [{"id": "disc",
+            "kind": "splatter", "layer": "damage", "size_m": [1.0, 1.0], "depth_m": 0.5,
+            "tint": [0.2, 0.1, 0.05], "opacity": 0.8, "angle_fade_deg": [10.0, 75.0],
+            "edge_fade": 0.1, "receivers": ["earth"], "normal_strength": 1.0,
+            "roughness_delta": 0.0}], "rules": []})");
+    DecalBoxPass decals;
+    decals.init_shader(LUMINUMBRA_SOURCE_ROOT);
+    decals.init_buffers();
+    decals.configure(manifest);
+    DecalWorldInstance stamp;
+    stamp.id = 1;
+    stamp.box_to_world = glm::scale(glm::translate(glm::mat4(1), {-5, 0, -5}), {6, 6, 8});
+    decals.set_instances({stamp});
+    decals.execute(context, scene, glm::mat4(1));
+    EXPECT_EQ(decals.stats().drawn, 1u) << draws->last_refusal();
+    std::vector<Texel> albedo(std::size_t{wide} * high);
+    ASSERT_TRUE(device_images.read(scene.images[2], 0, std::as_writable_bytes(std::span(albedo))));
+    Sides changed{};
+    for (std::size_t i = 0; i < albedo.size(); ++i)
+        changed[i % wide >= wide / 2] += albedo[i] != ground;
+    EXPECT_GT(changed[0], 20u);
+    EXPECT_EQ(changed[1], 0u);
+    decals.destroy_buffers();
+    decals.execute(context, scene, glm::mat4(1));
+    EXPECT_EQ(decals.stats().drawn, 0u) << "its images are gone";
+    decals.reset_shader();
 }
 } // namespace

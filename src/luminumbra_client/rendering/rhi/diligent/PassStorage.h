@@ -23,6 +23,8 @@ public:
     virtual void unlink(ProgramHandle program) = 0;
     virtual bool
     keep_mesh(GeometryHandle mesh, MeshShape shape, std::span<const float> corners) = 0;
+    virtual bool
+    change_mesh(GeometryHandle mesh, std::size_t first_float, std::span<const float> corners) = 0;
     virtual bool keep_scene_mesh(GeometryHandle handle, const SceneMesh& mesh) = 0;
     virtual bool keep_plants(GeometryHandle mesh,
                              Diligent::IBuffer& vertices,
@@ -77,6 +79,8 @@ public:
     TargetHandle create_target(const TargetImages& images) override;
     TargetHandle create_open_target() override;
     GeometryHandle create_mesh(MeshShape shape, std::span<const float> corners) override;
+    bool
+    write(GeometryHandle mesh, std::size_t first_float, std::span<const float> corners) override;
     GeometryHandle create_scene_mesh(const SceneMesh& mesh) override;
     GeometryHandle create_plants(BufferHandle vertices,
                                  std::uint32_t vertex_count,

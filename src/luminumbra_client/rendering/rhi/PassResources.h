@@ -46,10 +46,11 @@ struct LayeredImage {
     bool srgb_blocks = false; // The storage format has one entry for both kinds of BC7.
 };
 
-// Small meshes that never change.
+// Small meshes.
 enum class MeshShape {
     TexturedStrip, // Position in three floats, then two for UV. One triangle strip.
-    Triangles      // Position only. Three corners for each triangle.
+    Triangles,     // Position only. Three corners for each triangle.
+    LitTriangles   // Position, then normal. The only shape that may change later.
 };
 
 // A mesh of the scene that never changes. Whoever makes one has checked that the parts fit.
@@ -110,6 +111,9 @@ public:
     // Has no images of its own. A resolve names the ones it writes.
     virtual TargetHandle create_open_target() = 0;
     virtual GeometryHandle create_mesh(MeshShape shape, std::span<const float> corners) = 0;
+    // Replaces some corners of lit triangles, in the order of the draws.
+    virtual bool
+    write(GeometryHandle mesh, std::size_t first_float, std::span<const float> corners) = 0;
     virtual GeometryHandle create_scene_mesh(const SceneMesh& mesh) = 0;
     // Plants keep their vertices in a buffer that compute passes may change.
     virtual GeometryHandle create_plants(BufferHandle vertices,

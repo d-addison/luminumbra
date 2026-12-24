@@ -384,6 +384,8 @@ bool FullscreenDevice::bind_dome(GeometryHandle handle, std::span<const float, 1
 bool FullscreenDevice::keep_mesh(GeometryHandle mesh,
                                  MeshShape shape,
                                  std::span<const float> corners) {
+    if (shape == MeshShape::LitTriangles)
+        return keep_lit_mesh(mesh, corners);
     const auto& layout = shape == MeshShape::TexturedStrip ? quad_layout() : dome_layout();
     const auto floats = layout.slots[0].stride / sizeof(float);
     if (corners.empty() || corners.size() % (shape == MeshShape::Triangles ? 3 * floats : floats))

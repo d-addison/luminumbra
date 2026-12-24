@@ -436,6 +436,10 @@ private:
               std::string& error) override;
     void unlink(ProgramHandle program) override;
     bool keep_mesh(GeometryHandle mesh, MeshShape shape, std::span<const float> corners) override;
+    bool keep_lit_mesh(GeometryHandle mesh, std::span<const float> corners);
+    bool change_mesh(GeometryHandle mesh,
+                     std::size_t first_float,
+                     std::span<const float> corners) override;
     bool keep_scene_mesh(GeometryHandle handle, const SceneMesh& mesh) override;
     TextureHandle keep_map(const StaticTextureBinding& map);
     bool keep_plants(GeometryHandle mesh,
