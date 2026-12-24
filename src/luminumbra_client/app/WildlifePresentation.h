@@ -83,9 +83,19 @@ void AttachWildlifeModel(entt::registry& registry,
                          float phase);
 
 // Attaches a model to each living newborn that has none. Returns how many.
+// Leaves out distant animals, which DressRegionalWildlife keeps undrawn.
 std::size_t DressNewbornWildlife(entt::registry& registry,
                                  const luminumbra::ai::CreatureSpeciesRegistry& species,
                                  const WildlifeLibrary& library);
+
+// Keeps the models of region-owned animals in step with their tier: a promoted or
+// restored animal gets one, a demoted animal loses it. Visits at most
+// kRegionalDressBudget animals per call and continues from `cursor` on the next.
+inline constexpr std::size_t kRegionalDressBudget = 64;
+void DressRegionalWildlife(entt::registry& registry,
+                           const luminumbra::ai::CreatureSpeciesRegistry& species,
+                           const WildlifeLibrary& library,
+                           std::size_t& cursor);
 
 // Call once per frame after the simulation. Picks idle or walk from the speed the
 // animal really moves at, turns it to face its path, and lays the dead down.

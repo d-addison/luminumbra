@@ -376,6 +376,57 @@ TEST_F(WildlifePresentation, DressesOnlyLivingNewborns) {
     EXPECT_FALSE(registry.get<AnimationPlayerComponent>(newborn).palette.empty());
 }
 
+TEST_F(WildlifePresentation, RegionalModelsFollowPromotionAndDemotion) {
+    const auto entity = AddCreature();
+    registry.emplace<C::CreatureRegionComponent>(entity);
+    registry.emplace<C::CreatureCoarseComponent>(entity).tier = C::CreatureTier::Coarse;
+    const auto ambient = AddCreature();
+    std::size_t cursor = 0;
+    DressRegionalWildlife(registry, species, library, cursor);
+    EXPECT_FALSE(registry.any_of<C::SkinnedMeshComponent>(entity));
+
+    registry.get<C::CreatureCoarseComponent>(entity).tier = C::CreatureTier::Full;
+    DressRegionalWildlife(registry, species, library, cursor);
+    ASSERT_TRUE(registry.all_of<WildlifeMotion>(entity));
+    EXPECT_FALSE(registry.any_of<C::SkinnedMeshComponent>(ambient));
+    UpdateWildlifePresentation(registry, kFrame);
+    EXPECT_FALSE(registry.get<AnimationPlayerComponent>(entity).palette.empty());
+
+    registry.get<C::CreatureCoarseComponent>(entity).tier = C::CreatureTier::Coarse;
+    DressRegionalWildlife(registry, species, library, cursor);
+    EXPECT_FALSE((registry.any_of<WildlifeMotion, C::SkinnedMeshComponent>(entity)));
+    EXPECT_FALSE(registry.any_of<AnimationPlayerComponent>(entity));
+}
+
+TEST_F(WildlifePresentation, ADistantNewbornIsNotDrawn) {
+    const auto entity = AddCreature();
+    registry.emplace<luminumbra::ai::ReproductionBorn>(entity);
+    registry.emplace<C::CreatureCoarseComponent>(entity).tier = C::CreatureTier::Coarse;
+    EXPECT_EQ(DressNewbornWildlife(registry, species, library), 0u);
+    registry.get<C::CreatureCoarseComponent>(entity).tier = C::CreatureTier::Full;
+    EXPECT_EQ(DressNewbornWildlife(registry, species, library), 1u);
+}
+
+TEST_F(WildlifePresentation, AFinishedRegionalCarcassStaysHidden) {
+    const auto entity = AddCreature();
+    registry.emplace<C::CreatureRegionComponent>(entity);
+    registry.emplace<C::DecayComponent>(entity).fully_decomposed = true;
+    std::size_t cursor = 0;
+    DressRegionalWildlife(registry, species, library, cursor);
+    EXPECT_FALSE(registry.any_of<C::SkinnedMeshComponent>(entity));
+}
+
+TEST_F(WildlifePresentation, RegionalDressingIsBoundedAndReachesEveryAnimal) {
+    const std::size_t count = kRegionalDressBudget + 10;
+    for (std::size_t i = 0; i < count; ++i)
+        registry.emplace<C::CreatureRegionComponent>(AddCreature());
+    std::size_t cursor = 0;
+    DressRegionalWildlife(registry, species, library, cursor);
+    EXPECT_EQ(registry.storage<WildlifeMotion>().size(), kRegionalDressBudget);
+    DressRegionalWildlife(registry, species, library, cursor);
+    EXPECT_EQ(registry.storage<WildlifeMotion>().size(), count);
+}
+
 TEST_F(WildlifePresentation, TheDeadLieDownSinkAndDisappear) {
     const auto entity = AddDressed();
     Walk(entity, Vec2(0.0f), 5);

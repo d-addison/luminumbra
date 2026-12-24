@@ -330,9 +330,11 @@ water simulates only where its millimetre arrays are resident; a
 simulation-only residency class is not part of this contract and would be a
 separate decision.
 
-Current behaviour: every creature and plant in the registry ticks every tick
-regardless of distance; creatures are not persisted. With `sim.active_regions`
-off, wind, weather and aether remain spawn-anchored. C1's enabled path persists
+Active regions persist admitted creatures and select Full or coarse simulation
+from the scheduler state and anchor distance. Game data can enable
+[regional wildlife activation](creature-entities.md#regional-wildlife-activation).
+With `sim.active_regions` off, wind, weather and aether remain spawn-anchored.
+C1's enabled path persists
 `ambientFieldAnchor` beside the clock and uses it for both live ambient updates
 and reconstruction, so saving a new player respawn point preserves surviving
 storms. These fixed grids do not follow the player; C4 replaces them with the

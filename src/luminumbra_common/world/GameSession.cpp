@@ -3809,6 +3809,7 @@ std::uint32_t GameSession::TickSimulation(double frame_dt,
             if (m_regionFault)
                 return i + 1;
             if (m_activeRegionsEnabled) {
+                PopulateActiveRegions();
                 schedule.Run(schedule.ground,
                              [&](std::string_view) { AdvanceGroundObjects(current_tick); });
                 if (m_regionFault)
@@ -4671,6 +4672,8 @@ void GameSession::RunRegionScheduler(std::uint64_t current_tick) {
                 ActiveRegionLedger::valid_anchor(m_replicatedSimulationAnchors->front())) {
                 m_activeRegionLedger.set_local_anchor(m_replicatedSimulationAnchors->front());
             }
+            m_activeRegionLedger.collect_activations(m_distantPolicy &&
+                                                     m_distantPolicy->Founders().has_value());
             m_regionSchedule = m_activeRegionLedger.schedule(
                 m_worldClock,
                 anchors,

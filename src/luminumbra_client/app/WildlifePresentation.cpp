@@ -35,6 +35,12 @@ constexpr float kTeleportDistance = 3.0f;
 constexpr float kTurnRate = 6.0f; // radians per second
 constexpr float kFallSeconds = 0.6f;
 
+// Distant animals advance by whole steps with no body, so they are not drawn.
+bool IsDistant(const entt::registry& registry, entt::entity entity) {
+    const auto* coarse = registry.try_get<C::CreatureCoarseComponent>(entity);
+    return coarse && coarse->tier != C::CreatureTier::Full;
+}
+
 float YawOf(const Quat& rotation) {
     const Vec3 forward = rotation * Vec3(0.0f, 0.0f, 1.0f);
     return std::atan2(forward.x, forward.z);
@@ -194,7 +200,7 @@ std::size_t DressNewbornWildlife(entt::registry& registry,
          registry
              .view<luminumbra::ai::ReproductionBorn, C::CreatureComponent, C::TransformComponent>(
                  entt::exclude<C::SkinnedMeshComponent>)) {
-        if (!luminumbra::ai::DecompIsDead(registry, entity))
+        if (!luminumbra::ai::DecompIsDead(registry, entity) && !IsDistant(registry, entity))
             newborns.push_back(entity);
     }
     std::size_t dressed = 0;
@@ -207,6 +213,39 @@ std::size_t DressNewbornWildlife(entt::registry& registry,
         ++dressed;
     }
     return dressed;
+}
+
+void DressRegionalWildlife(entt::registry& registry,
+                           const luminumbra::ai::CreatureSpeciesRegistry& species,
+                           const WildlifeLibrary& library,
+                           std::size_t& cursor) {
+    const auto& owners = registry.storage<C::CreatureRegionComponent>();
+    const std::size_t visits = std::min(owners.size(), kRegionalDressBudget);
+    for (std::size_t i = 0; i < visits; ++i) {
+        if (cursor >= owners.size())
+            cursor = 0;
+        const auto entity = owners.data()[cursor++];
+        if (IsDistant(registry, entity)) {
+            // Only a model attached here; a scenario may have drawn its own.
+            if (registry.all_of<WildlifeMotion>(entity)) {
+                registry.remove<WildlifeMotion,
+                                C::SkinnedMeshComponent,
+                                anim::AnimationPlayerComponent>(entity);
+            }
+            continue;
+        }
+        // UpdateWildlifePresentation stops drawing a finished carcass; keep it so.
+        const auto* decay = registry.try_get<C::DecayComponent>(entity);
+        if ((decay && decay->fully_decomposed) ||
+            registry.any_of<C::SkinnedMeshComponent, anim::AnimationPlayerComponent>(entity) ||
+            !registry.all_of<C::CreatureComponent, C::TransformComponent>(entity))
+            continue;
+        const auto* kind = species.Find(registry.get<C::CreatureComponent>(entity).species_id);
+        if (!kind)
+            continue;
+        const float phase = static_cast<float>(entt::to_entity(entity) % 16u) / 16.0f;
+        AttachWildlifeModel(registry, entity, *kind, library, phase);
+    }
 }
 
 void UpdateWildlifePresentation(entt::registry& registry, float dt) {

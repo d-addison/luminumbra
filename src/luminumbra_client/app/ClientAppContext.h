@@ -34,6 +34,7 @@
 #include <glm/glm.hpp>
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -332,6 +333,9 @@ struct ProfileFlyState {
 // stable because ClientAppContext has process lifetime.
 struct WorldDressingState {
     WildlifeLibrary wildlife; // empty until the ambient animals of normal play are loaded
+    // Animals come from the session's founder list instead of the ambient ring.
+    bool regionalWildlife = false;
+    std::size_t wildlifeCursor = 0;
     bool dispatched = false;
 };
 

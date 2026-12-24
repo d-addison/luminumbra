@@ -69,6 +69,44 @@ restore. Existing unbound v1 to v3 ledgers admit a legacy roster only after
 validation. The next save carries its binding. The ledger size limit and
 the creature snapshot schema stay unchanged.
 
+## Regional wildlife activation
+
+To populate wildlife from game data, add `"founders": ["grovestrider", "grovestrider"]`
+inside the example's `population` object. The optional list contains up to eight
+allowlisted names in spawn order. Repeats request multiple animals. The list must
+fit the limits of an empty world. An empty list enables notifications alone.
+Omitting the key preserves manual admission, existing policy bytes and legacy
+client dressing. Changing the list changes the population part of content identity.
+
+On each fixed tick, the scheduler selects up to eight Active regions in signed
+X then Z order. A visit, edit or pin qualifies a region. Weather and energy
+ownership alone leave it untouched. Remaining eligible regions wait for another
+tick. The game samples each slot from the world seed, region key and population
+RNG domain at tick zero. Each slot consumes three indexed draws for horizontal
+position and sex. Terrain height, water level and species habitat use world
+generation data independent of streaming. Slots outside the habitat, under water
+or beyond live roster limits stay empty. A completed decision remains final even when every slot was empty.
+
+Founders share the persistent allocator and enter the ordinary coarse projection
+before proximity selection. Their creation stamp defers movement and metabolism
+until a later due tick. Each admission charges one entity update to the region.
+The client dresses Full animals with the ambient rig and leaves controller creation
+and retirement to the simulation.
+
+The ordered bus delivers `region.activated` on lane -1 with payload `x,z,first`
+for the first decision and `x,z,wake` on direct thaw or reactivation after eviction.
+The event tick is the tick of admission to the bus. The existing pending-event
+codec saves undelivered events and their sequence cursor. Loading alone emits
+nothing. Subscribers can observe a committed decision and must leave spawning to
+the game. Failed enqueue rolls back that region's founders, cursor and decision.
+
+ARL1 version 4 adds optional type 8 after the content binding. Its value is a
+little-endian u32 count followed by strictly ascending rows of i32 X, i32 Z and
+a one-byte pending-wake flag (0 or 1). History is bounded by the ledger's region
+count limit and shares its byte ceiling. Rows survive eviction and extinction.
+The same value follows `|population:v1:` in canonical ledger bytes. Absent
+history contributes no bytes. The creature codec and rules revision stay unchanged.
+
 ## Creature snapshot
 
 Enabled sessions store complete creature authority in
@@ -324,6 +362,12 @@ One run reopens a checkpoint with a journey in progress. It compares full
 projections, cyclic references, allocator state and observed ownership and tier
 changes against the uninterrupted run. CTest runs the same producer for 16 ticks
 and checks rejected evidence, including a changed state with a valid checksum.
+
+When the root's distant policy authors founders, the same server mode drops its
+fixed pair and uses the regional population. The host alternates between two
+regions every 900 ticks. `PopulatedContinuationContract` runs this for 1,200
+ticks with `test/fixtures/regional_population/distant_policy.json` and requires
+travel, promotion, demotion and an identical result after a reload.
 
 With `sim.active_regions` false, GameSession does not project, write,
 remove or restore creature records, sample their controllers, or include their
