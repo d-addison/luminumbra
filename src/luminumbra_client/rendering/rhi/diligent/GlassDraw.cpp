@@ -17,7 +17,7 @@ constexpr std::uint32_t pane_vertices = 6;
 constexpr float nothing[] = {0, 0, 0, 0};
 constexpr float uncovered[] = {1, 1, 1, 1};
 
-bool fits(const ITexture* image, Extent extent) {
+bool image_fits(const ITexture* image, Extent extent) {
     return image && image->GetDesc().Type == RESOURCE_DIM_TEX_2D &&
            image->GetDesc().Width == extent.width && image->GetDesc().Height == extent.height;
 }
@@ -34,7 +34,7 @@ const FullscreenDevice::GlassImages* FullscreenDevice::glass_images(TargetHandle
     if (!handle || !extent.width || !extent.height)
         return nullptr;
     const auto* known = lookup(glass_, handle);
-    if (known && fits(known->accum, extent))
+    if (known && image_fits(known->accum, extent))
         return known;
     const auto [width, height] = extent;
     GlassImages created{
@@ -51,8 +51,8 @@ bool FullscreenDevice::plan_glass(const GlassAccum& draw, Program& program, Step
     const auto* target = glass_images(draw.targets, draw.extent);
     const auto* depth = lookup(depths_, draw.depth);
     const auto* opaque = images_.find(draw.opaque);
-    if (!target || !depth || !fits(depth->texture, draw.extent) || !opaque ||
-        !fits(opaque->texture, draw.extent))
+    if (!target || !depth || !image_fits(depth->texture, draw.extent) || !opaque ||
+        !image_fits(opaque->texture, draw.extent))
         return refuse("the glass targets or the opaque scene are not registered");
     Views views;
     if (!empty_views(program, views))
@@ -78,8 +78,8 @@ bool FullscreenDevice::plan_glass(const GlassAccum& draw, Program& program, Step
     if (track) {
         const auto* sampled_depth = images_.find(draw.sampled_depth);
         const auto* motion = images_.find(draw.motion);
-        if (!sampled_depth || !motion || !fits(sampled_depth->texture, draw.extent) ||
-            !fits(motion->texture, draw.extent))
+        if (!sampled_depth || !motion || !image_fits(sampled_depth->texture, draw.extent) ||
+            !image_fits(motion->texture, draw.extent))
             return refuse("the glass depth or motion image is not registered");
         // This mask is made later in the frame. Until then it counts the layers.
         step.outputs[2] = texture(draw.transparency.disocclusion);
@@ -215,9 +215,9 @@ bool FullscreenDevice::plan_glass_resolve(const GlassResolve& draw,
     const auto* glass = lookup(glass_, draw.targets);
     const auto* target = images_.find(draw.destination);
     const auto* quad = lookup(geometry_, draw.quad);
-    if (!glass || !fits(glass->accum, draw.extent))
+    if (!glass || !image_fits(glass->accum, draw.extent))
         return refuse("no glass was drawn at this size");
-    if (!target || !fits(target->color, draw.extent) || !quad || quad->count != quad_vertices)
+    if (!target || !image_fits(target->color, draw.extent) || !quad || quad->count != quad_vertices)
         return refuse("the glass destination or the quad is not registered");
     Views views;
     if (!empty_views(program, views))
