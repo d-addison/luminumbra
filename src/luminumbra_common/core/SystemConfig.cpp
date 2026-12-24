@@ -767,8 +767,9 @@ bool SystemConfig::ApplyGamePackage(const std::filesystem::path& path, std::stri
                 continue;
             const auto label = section_name + "." + name;
             const auto* key =
-                std::find_if(std::begin(kKeys), std::end(kKeys), [&](const KeyMeta& meta) {
-                    return meta.json_section == section_name && meta.json_name == name;
+                std::find_if(std::begin(kKeys), std::end(kKeys), [&label](const KeyMeta& meta) {
+                    return label ==
+                           std::string(meta.json_section) + "." + std::string(meta.json_name);
                 });
             if (key == std::end(kKeys))
                 return refuse("unknown system '" + label + "'");

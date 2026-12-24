@@ -165,8 +165,8 @@ ReplicationAdmissionState::OnFrame(const std::vector<std::uint8_t>& frame, Frame
     }
     // Inspect version before the shared decoder rejects unsupported versions,
     // so admission retains its specific protocol mismatch diagnostic.
-    if (auto problem = UnsupportedHelloVersion(frame); !problem.empty()) {
-        Fail(std::move(problem));
+    if (const auto problem = UnsupportedHelloVersion(frame); !problem.empty()) {
+        Fail(problem);
         return ReplicationAdmissionAction::Discard;
     }
     HelloMsg peer;
