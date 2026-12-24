@@ -439,18 +439,20 @@ TEST_F(SessionJoinTest, AnotherPackageIsNamedAsTheCause) {
         {{{"test.water", 2}, {"test.fire", 1}},
          "Package 'test.water' loads in another order on the other side."},
     };
-    std::vector<std::pair<Client*, std::string>> refused;
     for (const auto& [packages, detail] : cases) {
         player_packages = packages;
-        refused.emplace_back(&Join(), detail);
         // Other packages can change the fingerprint too. The answer still names the package.
-        refused.emplace_back(&Join({}, kFingerprint + 1), detail);
-        refused.emplace_back(&Return(client, client.join->resume(), {}, kFingerprint + 1), detail);
-    }
-    ASSERT_NO_FATAL_FAILURE(Steps(10));
-    for (const auto& [attempt, detail] : refused) {
-        EXPECT_EQ(attempt->join->refusal(), SessionJoinRefusal::Package);
-        EXPECT_EQ(attempt->join->refusal_detail(), detail);
+        const Client* const refused[] = {
+            &Join(),
+            &Join({}, kFingerprint + 1),
+            &Return(client, client.join->resume(), {}, kFingerprint + 1),
+        };
+        // The host lets only a few connections wait, so each case ends before the next.
+        ASSERT_NO_FATAL_FAILURE(Steps(10));
+        for (const auto* attempt : refused) {
+            EXPECT_EQ(attempt->join->refusal(), SessionJoinRefusal::Package);
+            EXPECT_EQ(attempt->join->refusal_detail(), detail);
+        }
     }
     EXPECT_TRUE(Active(client));
 }
