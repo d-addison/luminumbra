@@ -42,10 +42,12 @@ namespace Rhi = Luminumbra::Rendering::Rhi;
 namespace Vk = Rhi::DiligentBackend;
 using Json = nlohmann::json;
 
-// Programs that Vulkan does not run, by their name in shader_programs.json. An entry that
+// Programs that Vulkan does not run, by their name in shader_programs.json and after a dot
+// that of the variant. An entry that
 // could be compiled after all is an error too, so the list cannot outlive its reasons.
 const std::map<std::string, std::string, std::less<>> left_out{
     {"magical_particles", "has a geometry stage; the client draws magical_particles_billboards"},
+    {"debug_view.views", "writes a storage buffer; Vulkan shows the same views without it"},
 };
 
 [[noreturn]] void fail(const std::string& message) {
@@ -107,6 +109,8 @@ void add_listed(const Json& manifest, const fs::path& shaders, std::vector<Progr
         for (const auto& variant : variants) {
             Program program;
             program.text.name = entry.at("name").get<std::string>();
+            if (!variant.empty())
+                program.text.name += "." + variant;
             for (const auto& stage : entry.at("stages")) {
                 const auto path = shaders / stage.get<std::string>();
                 const auto extension = path.extension();

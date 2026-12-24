@@ -279,6 +279,28 @@ TEST(VulkanGlslRewrite, ResolvesConditionsTheSourceDecidesItself) {
     EXPECT_EQ(program.fragment.find("#ifdef"), std::string::npos) << program.fragment;
 }
 
+// The identity capture wraps the main function of a shader that knows no identities.
+TEST(VulkanGlslRewrite, KeepsTheWrappedMainApartFromTheWrapper) {
+    std::string error;
+    const auto program = to_vulkan("#version 450 core\nvoid main() { gl_Position = vec4(0); }\n",
+                                   R"(#version 450 core
+#define main original_main
+layout(location = 0) out vec4 color;
+// main draws the picture.
+void main() { color = vec4(1); }
+#undef main
+layout(location = 6) out uvec4 zero;
+void main() { original_main(); zero = uvec4(0); }
+)",
+                                   error);
+    ASSERT_TRUE(program) << error;
+    const auto& text = program->fragment;
+    EXPECT_EQ(text.find("#define main"), std::string::npos) << text;
+    EXPECT_NE(text.find("void original_main() { color = vec4(1); }"), std::string::npos) << text;
+    EXPECT_NE(text.find("void main() { original_main(); zero = uvec4(0); }"), std::string::npos)
+        << text;
+}
+
 TEST(VulkanGlslRewrite, LaysOutStructuresAndMatricesAsStd140) {
     std::string error;
     const auto made = to_vulkan(vertex,
