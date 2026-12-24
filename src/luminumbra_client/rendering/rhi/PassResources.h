@@ -24,6 +24,12 @@ struct TargetImages {
     DepthHandle depth_only; // In place of the depth image, when nothing samples it.
 };
 
+// Small meshes that never change.
+enum class MeshShape {
+    TexturedStrip, // Position in three floats, then two for UV. One triangle strip.
+    Triangles      // Position only. Three corners for each triangle.
+};
+
 // The objects that passes own on a device other than OpenGL. The owners in Compute.h and
 // Program.h and the RenderResourceRegistry hold only a handle, so they send a new object to the
 // device in use, and everything after that to the device that made it. Render thread only.
@@ -65,6 +71,14 @@ public:
     virtual DepthHandle create_depth(const RenderbufferDesc& desc, const char* label) = 0;
     // Keeps the images alive, but not their handles.
     virtual TargetHandle create_target(const TargetImages& images) = 0;
+    // Has no images of its own. A resolve names the ones it writes.
+    virtual TargetHandle create_open_target() = 0;
+    virtual GeometryHandle create_mesh(MeshShape shape, std::span<const float> corners) = 0;
+    // The whole first level of an image with 16-bit float channels. The texels have the
+    // channels of the format that the pass asked for, even if the device stores more.
+    virtual bool write(TextureHandle image, std::span<const float> texels) = 0;
+    // Sets a color image that targets can hold to zero.
+    virtual bool clear(TextureHandle image) = 0;
 
     // The joint matrices of the last frames, which animated draws find by their offset.
     // Zero bytes give the storage back.
@@ -85,6 +99,7 @@ public:
     virtual void release(BufferHandle buffer) = 0;
     virtual void release(DepthHandle depth) = 0;
     virtual void release(TargetHandle target) = 0;
+    virtual void release(GeometryHandle mesh) = 0;
 
 protected:
     PassResources()
@@ -105,6 +120,7 @@ private:
     virtual bool made(BufferHandle buffer) const = 0;
     virtual bool made(DepthHandle depth) const = 0;
     virtual bool made(TargetHandle target) const = 0;
+    virtual bool made(GeometryHandle mesh) const = 0;
 
     // Without destructors, so owners that outlive every static object can still ask.
     static inline PassResources* first_ = nullptr;

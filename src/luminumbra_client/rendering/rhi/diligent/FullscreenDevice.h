@@ -414,6 +414,8 @@ private:
               ReflectedLayout& reflection,
               std::string& error) override;
     void unlink(ProgramHandle program) override;
+    bool keep_mesh(GeometryHandle mesh, MeshShape shape, std::span<const float> corners) override;
+    void drop_mesh(GeometryHandle mesh) override;
     bool reserve_palette_history(std::size_t bytes) override;
     bool write_palette_history(std::size_t offset, std::span<const std::byte> data) override;
     // A program of this device that covers the target with one triangle.

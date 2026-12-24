@@ -643,8 +643,9 @@ the only backend the client can run:
   starts a wait; the client does not yet restart from one, because it cannot run Vulkan.
   `PassResources` gives compute and graphics programs, storage images and buffers, and
   the textures, depth buffers and targets of the resource registry to the Vulkan device
-  when it is the one in use. Meshes, the terrain pool, the scene texture arrays and the
-  uploads that write to OpenGL names directly still need OpenGL.
+  when it is the one in use. It also takes float uploads, clears the transparency masks and
+  holds the screen quads and the sky dome. Water and terrain meshes, the scene texture
+  arrays and the other uploads that write to OpenGL names directly still need OpenGL.
 - Row 16 is partial. Capability reports and the vendor list exist. The hardware runs and
   the qualification fixtures do not.
 - `VulkanGlsl` rewrites the OpenGL sources in memory, so parity can be proven before

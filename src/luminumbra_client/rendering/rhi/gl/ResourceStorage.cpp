@@ -565,6 +565,10 @@ void RenderResourceRegistry::destroy_all_owned() {
     }
     m_palette_bytes = 0;
     clear_palette_history();
+    for (const auto mesh : m_device_meshes)
+        if (auto* maker = Rhi::PassResources::owner(mesh))
+            maker->release(mesh);
+    m_device_meshes.clear();
     for (auto& [name, fbo_entry] : m_owned_fbos) {
         (void)name;
         retire(fbo_entry, glDeleteFramebuffers);

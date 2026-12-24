@@ -155,6 +155,32 @@ TargetHandle PassStorage::create_target(const TargetImages& images) {
     return handle;
 }
 
+TargetHandle PassStorage::create_open_target() {
+    if (!device_.loss().empty())
+        return {};
+    const auto handle = handles_.insert<ResourceKind::Target>(1);
+    images_.bind(handle, nullptr, nullptr);
+    return handle;
+}
+
+GeometryHandle PassStorage::create_mesh(MeshShape shape, std::span<const float> corners) {
+    if (!device_.loss().empty())
+        return {};
+    const auto handle = handles_.insert<ResourceKind::Geometry>(1);
+    if (raster_.keep_mesh(handle, shape, corners))
+        return handle;
+    handles_.retire(handle);
+    return {};
+}
+
+bool PassStorage::write(TextureHandle image, std::span<const float> texels) {
+    return made(image) && device_.loss().empty() && images_.upload_halves(image, texels);
+}
+
+bool PassStorage::clear(TextureHandle image) {
+    return made(image) && device_.loss().empty() && images_.clear(image);
+}
+
 BufferHandle PassStorage::create_buffer(std::size_t bytes,
                                         BufferUsage usage,
                                         const char* label,
@@ -221,6 +247,13 @@ void PassStorage::release(TargetHandle target) {
         return;
     handles_.retire(target);
     images_.erase(target);
+}
+
+void PassStorage::release(GeometryHandle mesh) {
+    if (!made(mesh))
+        return;
+    handles_.retire(mesh);
+    raster_.drop_mesh(mesh);
 }
 
 void PassStorage::release(TextureHandle image) {

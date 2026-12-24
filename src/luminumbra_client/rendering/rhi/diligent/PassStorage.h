@@ -21,6 +21,9 @@ public:
                       ReflectedLayout& reflection,
                       std::string& error) = 0;
     virtual void unlink(ProgramHandle program) = 0;
+    virtual bool
+    keep_mesh(GeometryHandle mesh, MeshShape shape, std::span<const float> corners) = 0;
+    virtual void drop_mesh(GeometryHandle mesh) = 0;
     virtual bool reserve_palette_history(std::size_t bytes) = 0;
     virtual bool write_palette_history(std::size_t offset, std::span<const std::byte> data) = 0;
 
@@ -44,6 +47,10 @@ public:
     TextureHandle create_texture(const TextureDesc& desc, const char* label) override;
     DepthHandle create_depth(const RenderbufferDesc& desc, const char* label) override;
     TargetHandle create_target(const TargetImages& images) override;
+    TargetHandle create_open_target() override;
+    GeometryHandle create_mesh(MeshShape shape, std::span<const float> corners) override;
+    bool write(TextureHandle image, std::span<const float> texels) override;
+    bool clear(TextureHandle image) override;
     bool reserve_palette_history(std::size_t bytes) override {
         return raster_.reserve_palette_history(bytes);
     }
@@ -62,6 +69,7 @@ public:
     void release(BufferHandle buffer) override;
     void release(DepthHandle depth) override;
     void release(TargetHandle target) override;
+    void release(GeometryHandle mesh) override;
 
 private:
     struct Drawing {
@@ -91,6 +99,9 @@ private:
     }
     bool made(TargetHandle target) const override {
         return handles_.find(target) != nullptr;
+    }
+    bool made(GeometryHandle mesh) const override {
+        return handles_.find(mesh) != nullptr;
     }
 
     DeviceVk& device_;

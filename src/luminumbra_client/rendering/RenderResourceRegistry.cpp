@@ -484,6 +484,15 @@ void RenderResourceRegistry::clear_adopted() {
     m_imports->reset();
 }
 
+Rhi::GeometryHandle RenderResourceRegistry::create_mesh(Rhi::PassResources& device,
+                                                        Rhi::MeshShape shape,
+                                                        std::span<const float> corners) {
+    const auto mesh = device.create_mesh(shape, corners);
+    if (mesh)
+        m_device_meshes.push_back(mesh);
+    return mesh;
+}
+
 template<Rhi::ResourceKind K>
 bool RenderResourceRegistry::valid(Rhi::Handle<K> handle) const {
     if (m_table->find(handle) || m_imports->find(handle))
@@ -499,6 +508,9 @@ bool RenderResourceRegistry::valid(Rhi::Handle<K> handle) const {
         return has(m_owned_fbos);
     if constexpr (K == Rhi::ResourceKind::DepthAttachment)
         return has(m_owned_renderbuffers);
+    if constexpr (K == Rhi::ResourceKind::Geometry)
+        return Rhi::PassResources::owner(handle) &&
+               std::ranges::find(m_device_meshes, handle) != m_device_meshes.end();
     return false;
 }
 
@@ -525,6 +537,10 @@ bool RenderResourceRegistry::release(Rhi::Handle<K> handle) {
         return release_owned(m_owned_fbos);
     if constexpr (K == Rhi::ResourceKind::DepthAttachment)
         return release_owned(m_owned_renderbuffers);
+    if constexpr (K == Rhi::ResourceKind::Geometry) {
+        Rhi::PassResources::owner(handle)->release(handle);
+        return std::erase(m_device_meshes, handle) != 0;
+    }
     return false;
 }
 

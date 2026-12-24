@@ -360,6 +360,20 @@ bool FullscreenDevice::bind_dome(GeometryHandle handle, std::span<const float, 1
     return bind_mesh(handle, dome_layout(), buffers);
 }
 
+bool FullscreenDevice::keep_mesh(GeometryHandle mesh,
+                                 MeshShape shape,
+                                 std::span<const float> corners) {
+    const auto& layout = shape == MeshShape::TexturedStrip ? quad_layout() : dome_layout();
+    const auto floats = layout.slots[0].stride / sizeof(float);
+    if (corners.empty() || corners.size() % (shape == MeshShape::Triangles ? 3 * floats : floats))
+        return false;
+    const std::span<const std::byte> buffers[] = {std::as_bytes(corners)};
+    return bind_mesh(mesh, layout, buffers);
+}
+void FullscreenDevice::drop_mesh(GeometryHandle mesh) {
+    std::erase_if(geometry_, [&](const Geometry& known) { return known.handle == mesh; });
+}
+
 bool FullscreenDevice::bind_depth(DepthHandle handle, TextureHandle depth) {
     auto* image = texture(depth);
     if (!handle || !image)

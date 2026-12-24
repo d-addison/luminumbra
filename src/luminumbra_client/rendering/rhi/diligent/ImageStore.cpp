@@ -7,6 +7,7 @@
 #include "TextureView.h"
 
 #include <algorithm>
+#include <glm/gtc/packing.hpp>
 #include <optional>
 
 namespace Luminumbra::Rendering::Rhi::DiligentBackend {
@@ -264,6 +265,41 @@ bool ImageStore::upload(TextureHandle handle,
                                         RESOURCE_STATE_TRANSITION_MODE_NONE,
                                         RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
     }
+    return true;
+}
+
+bool ImageStore::upload_halves(TextureHandle handle, std::span<const float> texels) {
+    const auto* image = find(handle);
+    if (!image)
+        return false;
+    const auto& desc = image->texture->GetDesc();
+    const auto& format = GetTextureFormatAttribs(desc.Format);
+    if (format.ComponentType != COMPONENT_TYPE_FLOAT || format.ComponentSize != 2)
+        return false;
+    const auto count = std::size_t{desc.Width} * desc.Height * desc.ArraySizeOrDepth();
+    const std::size_t stored = format.NumComponents;
+    const auto given = texels.size() / count;
+    if (texels.size() % count || (given != stored && !(given == 3 && stored == 4)))
+        return false;
+    std::vector<std::uint16_t> halves(count * stored, glm::packHalf1x16(1.0f));
+    for (std::size_t texel = 0; texel < count; ++texel)
+        for (std::size_t channel = 0; channel < given; ++channel)
+            halves[texel * stored + channel] = glm::packHalf1x16(texels[texel * given + channel]);
+    return upload(handle, std::as_bytes(std::span(halves)));
+}
+
+bool ImageStore::clear(TextureHandle handle) {
+    const auto* image = find(handle);
+    if (!image || image->texture->GetDesc().Type != RESOURCE_DIM_TEX_2D ||
+        !(image->texture->GetDesc().BindFlags & BIND_RENDER_TARGET))
+        return false;
+    constexpr float zero[4] = {};
+    constexpr auto transition = RESOURCE_STATE_TRANSITION_MODE_TRANSITION;
+    auto* view = image->texture->GetDefaultView(TEXTURE_VIEW_RENDER_TARGET);
+    auto& context = device_.context();
+    context.SetRenderTargets(1, &view, nullptr, transition);
+    context.ClearRenderTarget(view, zero, transition);
+    context.SetRenderTargets(0, nullptr, nullptr, RESOURCE_STATE_TRANSITION_MODE_NONE);
     return true;
 }
 

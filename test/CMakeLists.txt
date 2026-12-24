@@ -2459,6 +2459,7 @@ if(LUMINUMBRA_ENABLE_DILIGENT)
         rendering/rhi_vulkan_storage_test.cpp
         rendering/rhi_vulkan_program_test.cpp
         rendering/rhi_vulkan_registry_test.cpp
+        rendering/rhi_vulkan_contents_test.cpp
         rendering/rhi_vulkan_ui_test.cpp
         rendering/synthetic_mesh_fixture.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/ComputeStore.cpp

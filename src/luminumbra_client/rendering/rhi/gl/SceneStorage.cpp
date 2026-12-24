@@ -1,6 +1,7 @@
 #include "../SceneStorage.h"
 #include "../../FarVolumeGpuBackend.h"
 #include "../../RenderContext.h"
+#include "../PassResources.h"
 #include "FrameBuffers.h"
 #include "LegacyLabels.h"
 #include "Resources.h"
@@ -19,7 +20,7 @@ constexpr std::size_t kMaxFreeWaterRenderSlots = 1024;
 
 void delete_geometry(RenderResourceRegistry& registry, GeometryHandle geometry) {
     const auto vao = Resources::name(registry, geometry);
-    if (vao && registry.release(geometry))
+    if (registry.release(geometry) && vao)
         glDeleteVertexArrays(1, &vao);
 }
 
@@ -40,6 +41,10 @@ PositionMesh create_quad(RenderResourceRegistry& registry,
                          std::span<const float> data,
                          const std::string& label,
                          bool textured) {
+    if (auto* other = PassResources::current())
+        return {registry.create_mesh(
+                    *other, textured ? MeshShape::TexturedStrip : MeshShape::Triangles, data),
+                {}};
     GLuint vao = 0, vbo = 0;
     glGenVertexArrays(1, &vao);
     glGenBuffers(1, &vbo);
@@ -96,6 +101,8 @@ bool SceneStorage::init_screen_quad() {
         destroy_quad(registry_, screen_);
         return false;
     }
+    if (!screen_.vertices)
+        return true; // The ledger counts OpenGL buffers.
     registry_.track_buffer_allocation("screen_quad", screen_.vertices, sizeof(strip));
     registry_.track_buffer_allocation("glass_quad", glass_.vertices, sizeof(pane));
     return true;

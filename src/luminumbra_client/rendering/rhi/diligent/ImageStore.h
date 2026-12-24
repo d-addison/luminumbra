@@ -86,6 +86,11 @@ public:
     // Depth that nothing samples.
     bool create(DepthHandle handle, const RenderbufferDesc& desc, const char* label);
     bool upload(TextureHandle handle, std::span<const std::byte> pixels, std::uint32_t level = 0);
+    // Level zero of an image with 16-bit float channels. Three channels gain an alpha of one
+    // where the image stores four.
+    bool upload_halves(TextureHandle handle, std::span<const float> texels);
+    // Zero in every channel. Only for a plain image that targets can hold.
+    bool clear(TextureHandle handle);
     void bind(TextureHandle handle, Diligent::ITexture& texture, Filter filter, Wrap wrap);
     void bind(TargetHandle handle, Diligent::ITexture* color, Diligent::ITexture* depth);
     void bind(DepthHandle handle, Diligent::ITexture& depth);

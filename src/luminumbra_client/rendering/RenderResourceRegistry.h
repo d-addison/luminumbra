@@ -75,7 +75,8 @@ struct FboDesc {
 
 namespace Rhi {
 class PassResources;
-}
+enum class MeshShape;
+} // namespace Rhi
 namespace Rhi::Gl {
 class Resources;
 }
@@ -104,6 +105,9 @@ public:
     [[nodiscard]] bool valid(Rhi::Handle<K> handle) const;
     template<Rhi::ResourceKind K>
     [[nodiscard]] bool release(Rhi::Handle<K> handle);
+    // A small mesh that stays the same, on a device other than OpenGL. Release it by its handle.
+    [[nodiscard]] Rhi::GeometryHandle
+    create_mesh(Rhi::PassResources& device, Rhi::MeshShape shape, std::span<const float> corners);
     // Call before relinquishing the context. Imports remain the caller's
     // property. No token from the old context can address the next one.
     void reset();
@@ -271,6 +275,7 @@ private:
     ResourceMap<OwnedTexture> m_owned_textures;
     ResourceMap<OwnedFbo> m_owned_fbos;
     ResourceMap<OwnedRenderbuffer> m_owned_renderbuffers;
+    std::vector<Rhi::GeometryHandle> m_device_meshes;
 };
 
 } // namespace Luminumbra::Rendering
