@@ -1645,6 +1645,10 @@ static OtherPresses HandlePropVerbs(
     return left;
 }
 
+static const std::string& FirstOf(const std::string& error, const std::string& other) {
+    return error.empty() ? other : error;
+}
+
 // The same keys in a visited world. Nothing changes here: the host decides, and its answer
 // arrives with a later tick.
 static void HandleVisitVerbs(const PlayerVerbs& verbs,
@@ -3287,7 +3291,7 @@ int main(int argc, char* argv[]) {
         // A damaged kit blocks world entry with its message, like a damaged required pack.
         if (const auto refusal = g_app.kits.Load(root_dir, &InstalledKitPacks);
             game_asset_startup_error.empty())
-            game_asset_startup_error = refusal.empty() ? prop_error : refusal;
+            game_asset_startup_error = FirstOf(refusal, prop_error);
         if (auto& trees = g_app.kits.Content().trees) {
             renderPipeline.set_canopy_variants(
                 trees->kit, trees->anchor, std::move(trees->variants));

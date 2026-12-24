@@ -401,12 +401,10 @@ void LoadCaves(const KitBrowser& browser, const Json& role, WorldKitContent& res
 void LoadPieces(const KitBrowser& browser,
                 const std::string& key,
                 const std::string& id,
-                const KitPart& part,
+                const Destruction::FractureSet& fractures,
                 std::map<std::string, WorldKitContent::Model>& models) {
-    if (!part.prop->fractureSet)
-        return;
     std::uint64_t piece = 0;
-    for (const auto& fragment : part.prop->fractureSet->fragments) {
+    for (const auto& fragment : fractures.fragments) {
         if (fragment.stage != Destruction::FragmentStageClass::Break)
             continue;
         const auto name = PropPieceModel(id, ++piece);
@@ -439,7 +437,9 @@ void LoadProps(const KitBrowser& browser, const Json& role, WorldKitContent& res
         Require(result.props.emplace(id, PropModel(browser, kit, key, "loose prop", id, nullptr))
                     .second,
                 "loose prop " + id + " is named twice");
-        LoadPieces(browser, key, id, kit.manifest.parts.at(id), result.props);
+        const auto& prop = kit.manifest.parts.at(id).prop;
+        if (prop && prop->fractureSet)
+            LoadPieces(browser, key, id, *prop->fractureSet, result.props);
     }
 }
 
