@@ -2919,6 +2919,9 @@ void RenderPipeline::collect_gpu_pass_timers() {
             m_gpu_stage_attribution ? kGpuTimerPassCount : Client::Measurement::kLegacyPassCount;
         for (size_t pass = 0; pass < count; ++pass) {
             if (!read_slot.issued[pass]) {
+                if (pass < timing.skipped.size() && timing.producer) {
+                    timing.skipped[pass] = true;
+                }
                 if (pass >= Client::Measurement::kLegacyPassCount) {
                     m_gpu_timers.last_gpu_ms[pass] = 0.0;
                 }

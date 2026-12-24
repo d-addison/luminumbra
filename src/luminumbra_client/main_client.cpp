@@ -8810,7 +8810,7 @@ int main(int argc, char* argv[]) {
                 // Legacy stats retain the last value on a missed poll. Do not present
                 // a rolling value as a completed average for the measured window.
                 for (std::size_t pass = 0; pass < missing_gpu_samples.size(); ++pass)
-                    if (!s.gpu_timing.milliseconds[pass])
+                    if (!s.gpu_timing.milliseconds[pass] && !s.gpu_timing.skipped[pass])
                         missing_gpu_samples[pass] = true;
                 rb_shadow += s.shadow_gpu_ms;
                 rb_gbuffer += s.gbuffer_gpu_ms;

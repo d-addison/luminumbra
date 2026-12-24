@@ -70,6 +70,7 @@ public:
         GpuInspection result;
         double total = 0.0;
         bool complete = true;
+        bool measured = false;
         const std::span all(samples);
         for (std::size_t i = 0; i < m_handles.size(); ++i) {
             const auto part =
@@ -82,10 +83,12 @@ public:
                 return {};
             for (std::size_t j = 0; j < panel->metric_count; ++j) {
                 const auto value = panel->metrics[j].value;
-                if (value)
+                if (value) {
                     total += *value;
-                else
+                    measured = true;
+                } else if (!frame.skipped[i * kInspectorMetricLimit + j]) {
                     complete = false;
+                }
             }
         }
         static_assert(std::string_view(Measurement::kPassNames[2]) == "ssao" &&
@@ -95,7 +98,7 @@ public:
         const auto blur = passes[3].value;
         if (ssao && blur && std::isfinite(*ssao + *blur))
             result.ssao_total_ms = *ssao + *blur;
-        if (complete && std::isfinite(total))
+        if (complete && measured && std::isfinite(total))
             result.total_ms = total;
         return result;
     }

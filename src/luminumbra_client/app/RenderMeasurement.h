@@ -54,6 +54,8 @@ struct GpuTimingFrame {
     std::uint64_t observed = 0;
     std::optional<std::uint64_t> producer;
     std::array<bool, kLegacyPassCount> pending{};
+    // The producer frame did not record this pass, so its absence is not a lost sample.
+    std::array<bool, kLegacyPassCount> skipped{};
     std::array<std::optional<double>, kLegacyPassCount> milliseconds{};
 };
 

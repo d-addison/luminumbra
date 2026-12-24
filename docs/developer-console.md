@@ -163,7 +163,8 @@ the local manifest. This checks accidental corruption and missing or extra files
 It provides no authentication against someone rewriting both manifest and artifacts.
 
 The GPU panel shows completed timestamp pairs from the rendering context. Age counts
-rendered frames. A pending, skipped, invalid or stale pass withholds the sum. CPU
+rendered frames. A pending, invalid or stale
+pass withholds the sum. A pass the frame did not record shows unavailable and is left out. CPU
 counters without a producer frame show unknown age. NVML benchmark data requires
 one NVIDIA board matching the GL renderer and successful power and clock reads.
 

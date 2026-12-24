@@ -263,6 +263,18 @@ TEST(GpuInspectionMetrics, PendingInvalidAndStaleNeverContributeToTotal) {
     EXPECT_FALSE(inspector.Observe(timing, 6).total_ms);
     ASSERT_TRUE(fresh.panels.front());
     EXPECT_EQ(fresh.panels.front()->metrics.front().value, 0.25);
+    // A pass the frame never recorded stays unavailable without withholding the sum.
+    timing.skipped.back() = true;
+    const auto skipped = inspector.Observe(timing, 6);
+    ASSERT_TRUE(skipped.total_ms);
+    EXPECT_EQ(*skipped.total_ms, 2.5);
+    ASSERT_TRUE(skipped.panels.back());
+    const auto& absent = skipped.panels.back()->metrics[skipped.panels.back()->metric_count - 1];
+    EXPECT_EQ(absent.availability, MetricAvailability::Unavailable);
+    EXPECT_FALSE(absent.value);
+    timing.skipped.fill(true);
+    timing.milliseconds.fill(std::nullopt);
+    EXPECT_FALSE(inspector.Observe(timing, 6).total_ms);
 }
 
 TEST(GpuInspectionMetrics, RefusesAmbiguousOrUnrelatedBoard) {
