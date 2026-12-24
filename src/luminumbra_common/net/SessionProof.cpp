@@ -6,13 +6,54 @@
 
 #include <algorithm>
 #include <array>
-#include <random>
+#include <atomic>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+// windows.h comes first: bcrypt.h needs its types.
+#include <windows.h>
+
+#include <bcrypt.h>
+#else
+#include <cerrno>
+#ifdef __linux__
+#include <sys/random.h>
+#else
+#include <unistd.h>
+#endif
+#endif
+
 namespace Luminumbra::Net {
 namespace {
+std::atomic<Detail::RandomSource> g_test_random{nullptr};
+
+bool SystemRandom(std::span<std::uint8_t> bytes) {
+#ifdef _WIN32
+    return ::BCryptGenRandom(nullptr,
+                             bytes.data(),
+                             static_cast<ULONG>(bytes.size()),
+                             BCRYPT_USE_SYSTEM_PREFERRED_RNG) >= 0;
+#elif defined(__linux__)
+    while (!bytes.empty()) {
+        const auto count = ::getrandom(bytes.data(), bytes.size(), 0);
+        if (count < 0 && errno == EINTR)
+            continue;
+        if (count <= 0)
+            return false;
+        bytes = bytes.subspan(static_cast<std::size_t>(count));
+    }
+    return true;
+#else
+    return ::getentropy(bytes.data(), bytes.size()) == 0;
+#endif
+}
+
 SessionProof Sha256(std::span<const std::uint8_t> bytes) {
     const std::string text = Authoring::Detail::Sha256(bytes);
     const auto digit = [](char c) {
@@ -123,15 +164,23 @@ bool SameProof(const SessionProof& a, const SessionProof& b) {
     return difference == 0;
 }
 
-std::array<std::uint8_t, 32> MakeSessionSecret() {
+std::optional<std::array<std::uint8_t, 32>> TryMakeSessionSecret() {
     std::array<std::uint8_t, 32> secret{};
-    std::random_device entropy;
-    for (std::size_t i = 0; i < secret.size(); i += 4) {
-        const std::uint32_t word = entropy();
-        for (std::size_t byte = 0; byte < 4; ++byte)
-            secret[i + byte] = static_cast<std::uint8_t>(word >> (8 * byte));
-    }
-    return secret;
+    const auto test = g_test_random.load();
+    if (test ? test(secret) : SystemRandom(secret))
+        return secret;
+    return std::nullopt;
+}
+
+std::array<std::uint8_t, 32> MakeSessionSecret() {
+    const auto secret = TryMakeSessionSecret();
+    if (!secret)
+        throw std::runtime_error("The system gave no random bytes");
+    return *secret;
+}
+
+void Detail::SetSessionRandomForTests(RandomSource source) {
+    g_test_random = source;
 }
 
 void WipeSecret(std::span<std::uint8_t> secret) {

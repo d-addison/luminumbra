@@ -9,6 +9,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <span>
 
 namespace Luminumbra::Net {
@@ -47,8 +48,16 @@ enum class SessionProofSide : std::uint8_t {
                                          const SessionProofContext& context);
 // Takes the same time wherever the first difference is.
 [[nodiscard]] bool SameProof(const SessionProof& a, const SessionProof& b);
-// A new credential, nonce or ticket.
+// A new credential, nonce or ticket, from the random source of the system. Empty when that fails,
+// which a running host must survive.
+[[nodiscard]] std::optional<std::array<std::uint8_t, 32>> TryMakeSessionSecret();
+// The same, for a place that cannot go on without one. Throws std::runtime_error.
 [[nodiscard]] std::array<std::uint8_t, 32> MakeSessionSecret();
+namespace Detail {
+// For tests. Null goes back to the system. Fills every byte or returns false.
+using RandomSource = bool (*)(std::span<std::uint8_t> bytes);
+void SetSessionRandomForTests(RandomSource source);
+} // namespace Detail
 // Overwrites a secret that is no longer needed, also where the compiler sees no later use.
 void WipeSecret(std::span<std::uint8_t> secret);
 

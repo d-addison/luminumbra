@@ -205,8 +205,9 @@ target_link_libraries(luminumbra_engine PUBLIC ${CMAKE_DL_LIBS})
 # the TcpTransport (net/LockstepSession.cpp) uses winsock2 under _WIN32; link
 # ws2_32 where (and only where) the platform needs it. The gates/tests drive
 # LoopbackTransport (no sockets), so this link is for the real loopback/LAN session path.
+# bcrypt gives net/SessionProof.cpp its random bytes.
 if(WIN32)
-    target_link_libraries(luminumbra_engine PUBLIC ws2_32)
+    target_link_libraries(luminumbra_engine PUBLIC ws2_32 bcrypt)
 endif()
 
 # The shared socket implementation uses one backend's headers and accessors.

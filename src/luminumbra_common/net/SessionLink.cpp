@@ -142,7 +142,10 @@ void SessionLink::Greet() {
     if (m_side != SessionProofSide::Player || m_cipher || m_closed)
         return;
     if (m_own.empty()) {
-        m_secret = MakeSessionSecret();
+        const auto secret = TryMakeSessionSecret();
+        if (!secret)
+            return Close();
+        m_secret = *secret;
         SessionHello hello;
         crypto_x25519_public_key(hello.key.data(), m_secret.data());
         m_own = EncodeSessionHello(hello);
@@ -199,7 +202,10 @@ SessionLink::Taken SessionLink::TakePlain(SessionFrame& out) {
             out = std::move(m_received);
             return Taken::Frame;
         }
-        m_secret = MakeSessionSecret();
+        const auto secret = TryMakeSessionSecret();
+        if (!secret)
+            return Taken::Broken;
+        m_secret = *secret;
         SessionLinkKey key{};
         crypto_x25519_public_key(key.data(), m_secret.data());
         m_own = EncodeSessionLinkKey(key);

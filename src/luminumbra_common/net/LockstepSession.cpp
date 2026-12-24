@@ -2374,7 +2374,11 @@ bool LockstepSession::SendTicket() {
     if (!m_resume || m_transport->IsPublicPlaintext() ||
         m_transport->MaxFramePayloadBytes() < kLockstepResumeFrameBytes)
         return true;
-    m_resume->ticket = MakeSessionSecret();
+    const auto ticket = TryMakeSessionSecret();
+    // The session goes on. It only cannot be resumed after a lost connection.
+    if (!ticket)
+        return true;
+    m_resume->ticket = *ticket;
     return SendOrQueueFrame(EncodeLockstepTicket(m_resume->ticket));
 }
 
@@ -2407,6 +2411,9 @@ bool LockstepSession::Reconnect(ILockstepTransport* transport) {
     if (!m_status.suspended || !CanResume() || !transport || transport == m_resume->link ||
         transport->MaxFramePayloadBytes() < std::max(kLockstepResumeFrameBytes, m_frame_limit))
         return false;
+    const auto nonce = TryMakeSessionSecret();
+    if (!nonce)
+        return false;
     if (m_resume->link)
         m_resume->link->Close();
     m_resume->link = transport;
@@ -2414,7 +2421,7 @@ bool LockstepSession::Reconnect(ILockstepTransport* transport) {
                       .epoch = m_status.epoch,
                       .agreed_tick = m_agreed_tick,
                       .confirmed_tick = m_confirmed_peer_hash_tick,
-                      .nonce = MakeSessionSecret()};
+                      .nonce = *nonce};
     m_resume->peer.reset();
     m_resume->request_sent = m_resume->proof_sent = m_resume->peer_proven = false;
     m_status.reconnecting = true;

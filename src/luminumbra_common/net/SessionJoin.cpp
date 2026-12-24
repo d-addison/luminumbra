@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -57,7 +59,7 @@ SessionJoinHost::SessionJoinHost(const SessionJoinHostConfig& config, SessionJoi
         throw std::invalid_argument("Invalid session join limits");
     RestoreMembers();
     // Without a lasting secret the places end with this host.
-    m_credentials = m_config.secret.value_or(MakeSessionSecret());
+    m_credentials = m_config.secret ? *m_config.secret : MakeSessionSecret();
 }
 
 SessionJoinHost::~SessionJoinHost() {
@@ -76,7 +78,8 @@ void SessionJoinHost::RestoreMembers() {
     std::uint64_t previous = m_config.first_player - 1;
     for (const auto& entry : saved.members) {
         valid = valid && entry.player > previous && entry.player < saved.next_player &&
-                entry.credential_number != 0;
+                entry.credential_number != 0 &&
+                entry.credential_number != std::numeric_limits<std::uint32_t>::max();
         previous = entry.player;
         valid =
             valid &&
@@ -114,7 +117,8 @@ SessionSavedMembers SessionJoinHost::Save() const {
                                      member.suspended,
                                      member.departing,
                                      member.salt,
-                                     member.identity,
+                                     // Its player can already have joined again.
+                                     member.departing ? SessionIdentity{} : member.identity,
                                      member.oldest});
     return saved;
 }
@@ -291,8 +295,11 @@ bool SessionJoinHost::Challenge(Connection& connection, const SessionFrame& fram
     }
     // The player repeats its request until it sees the challenge. Unknown players get one too.
     if (!connection.request) {
+        const auto nonce = TryMakeSessionSecret();
+        if (!nonce)
+            return refuse(SessionJoinRefusal::Busy);
         connection.request = request;
-        connection.nonce = MakeSessionSecret();
+        connection.nonce = *nonce;
     }
     (void)connection.link->SendFrame(EncodeSessionChallenge(connection.nonce));
     return true;
@@ -353,8 +360,11 @@ void SessionJoinHost::Admit(Connection& connection, SessionIdentity identity) {
         return Refuse(link, SessionJoinRefusal::Full);
     if (Joining() >= limits.joining)
         return Refuse(link, SessionJoinRefusal::Busy);
+    const auto salt = TryMakeSessionSecret();
+    if (!salt)
+        return Refuse(link, SessionJoinRefusal::Busy);
     Member member;
-    member.salt = MakeSessionSecret();
+    member.salt = *salt;
     member.identity = identity;
     member.issued = 1;
     member.reserve = limits.reserve_ticks;
@@ -858,9 +868,12 @@ SessionJoinClient::SessionJoinClient(std::shared_ptr<SessionLink> link,
     m_request.fingerprint = config.fingerprint;
     m_request.rock_kit = config.rock_kit;
     m_request.packages = config.packages;
+    bool no_random = false;
     if (config.resume) {
         m_request.player = config.resume->player;
-        m_request.nonce = MakeSessionSecret();
+        const auto nonce = TryMakeSessionSecret();
+        no_random = !nonce;
+        m_request.nonce = nonce.value_or(SessionNonce{});
         m_credential = config.resume->credential;
         m_request.credential_number = m_credentialNumber = config.resume->credential_number;
         WipeSecret(m_config.resume->credential);
@@ -873,6 +886,8 @@ SessionJoinClient::SessionJoinClient(std::shared_ptr<SessionLink> link,
     }
     if (m_link->IsPublicPlaintext() && !config.allow_public_plaintext)
         Fail(SessionJoinRefusal::Unprotected);
+    else if (no_random)
+        Fail(SessionJoinRefusal::Busy); // the player keeps what it needs to try again
 }
 
 SessionJoinClient::~SessionJoinClient() {

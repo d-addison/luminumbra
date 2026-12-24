@@ -9,9 +9,11 @@
 #include <algorithm>
 #include <cstdint>
 #include <initializer_list>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -1661,6 +1663,94 @@ TEST_F(SessionJoinTest, ARestartedHostRecognisesAnInstallation) {
     EXPECT_THROW(Start(), std::invalid_argument) << "two places for one installation";
 }
 
+TEST_F(SessionJoinTest, ASaveDuringARejoinHoldsAnInstallationOnce) {
+    config.secret.emplace().fill(9);
+    Start();
+    player_identity = Installation(1);
+    auto& first = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(first); }));
+    auto& second = Join();
+    Meet({&second});
+    host->Poll();
+    second.join->Poll();
+    // The host sees that the first one leaves and that the same player joins, before a tick.
+    first.join->Leave();
+    first.join->Poll();
+    host->Poll();
+    const auto between = host->Save();
+    ASSERT_EQ(between.members.size(), 1u);
+    EXPECT_TRUE(between.members[0].departing);
+    EXPECT_EQ(between.members[0].identity, SessionIdentity{});
+
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(second); }));
+    EXPECT_EQ(second.player(), 3u);
+    const auto after = host->Save();
+    ASSERT_EQ(after.members.size(), 1u);
+    EXPECT_EQ(after.members[0].identity, PublicIdentity(Installation(1)));
+    config.completed_tick = world.tick;
+    for (const auto& saved : {between, after}) {
+        config.saved = saved;
+        EXPECT_NO_THROW(Start());
+    }
+}
+
+// The system gives no random bytes while this lives.
+struct NoRandomBytes {
+    NoRandomBytes() {
+        Detail::SetSessionRandomForTests([](std::span<std::uint8_t>) { return false; });
+    }
+    ~NoRandomBytes() {
+        Detail::SetSessionRandomForTests(nullptr);
+    }
+};
+
+// Red: the exception left Poll and ended the host with everybody in it.
+TEST_F(SessionJoinTest, AHostWithoutRandomBytesGoesOn) {
+    Start();
+    auto& playing = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(playing); }));
+
+    auto& opening = Join();
+    opening.join->Poll();
+    {
+        const NoRandomBytes none;
+        EXPECT_NO_THROW(host->Poll());
+    }
+    opening.join->Poll();
+    EXPECT_EQ(opening.join->refusal(), SessionJoinRefusal::Closed);
+
+    // The challenge of a known player needs random bytes, and so does the place of a new one.
+    for (const bool known : {true, false}) {
+        SCOPED_TRACE(known);
+        player_identity = known ? std::optional(Installation(1)) : std::nullopt;
+        auto& asking = Join();
+        Meet({&asking});
+        {
+            const NoRandomBytes none;
+            EXPECT_NO_THROW(host->Poll());
+        }
+        asking.join->Poll();
+        EXPECT_EQ(asking.join->refusal(), SessionJoinRefusal::Busy) << "it can try again";
+    }
+    player_identity.reset();
+    ASSERT_NO_FATAL_FAILURE(Steps(5));
+    EXPECT_TRUE(Active(playing));
+
+    // The same on the side of a returning player, which must not lose its way back.
+    const auto resume = ResumeOf(playing);
+    Break(playing);
+    Client* failed = nullptr;
+    {
+        const NoRandomBytes none;
+        failed = &Return(playing);
+    }
+    EXPECT_EQ(failed->join->refusal(), SessionJoinRefusal::Busy);
+    EXPECT_EQ(ResumeOf(*failed).credential, resume.credential);
+    auto& back = Return(*failed);
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(back); }));
+    EXPECT_EQ(back.player(), playing.player());
+}
+
 TEST_F(SessionJoinTest, SavedPlayersThatCannotBeRightAreRefused) {
     Start();
     EXPECT_TRUE(host->Save().members.empty()) << "nothing can return without a secret";
@@ -1671,6 +1761,8 @@ TEST_F(SessionJoinTest, SavedPlayersThatCannotBeRightAreRefused) {
          {SessionSavedMembers{1, {}},
           SessionSavedMembers{5, {{1, 1, false, false, {}}}},
           SessionSavedMembers{5, {{3, 1, false, false, {}, {}, 0}}},
+          SessionSavedMembers{
+              5, {{3, 1, false, false, {}, {}, std::numeric_limits<std::uint32_t>::max()}}},
           SessionSavedMembers{5, {{5, 1, false, false, {}}}},
           SessionSavedMembers{5, {{3, 1, false, false, {}}, {3, 1, false, false, {}}}},
           SessionSavedMembers{5, {{3, 1, false, false, {}}, {2, 1, false, false, {}}}}}) {
