@@ -1728,6 +1728,13 @@ class ProgramCreationCoverage(unittest.TestCase):
         self.assertEqual(panel.count("set_authored_static_draws("), 3)
         self.assertIn("renderer.set_authored_static_draws(std::move(world));",
                       block(panel, "void KitBrowserPanel::Submit("))
+        # Without these calls an installed kit loads but never appears.
+        structures = "g_app.kits.UpdateStructures(*world, g_camera->Position);"
+        self.assertEqual(main.count(structures), 1)
+        self.assertLess(main.index(structures), main.index("g_app.kits.Draws("))
+        self.assertEqual(main.count(
+            "g_app.kits.UpdatePlants(*foliage, chunk_scatter, g_camera->Position);"), 1)
+        self.assertEqual(main.count("= g_app.kits.Cover();"), 1)
         world = "renderPipeline.set_world_static_draws(g_app.kits.HasDraws());"
         self.assertEqual(main.count(world), 1)
         self.assertLess(main.index("g_app.kits.Load(root_dir)"), main.index(world))
