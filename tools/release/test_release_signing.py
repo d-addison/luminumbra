@@ -281,7 +281,8 @@ class WorkflowWiringTests(unittest.TestCase):
 
     def test_downloads_are_signed_and_verified_before_upload(self):
         self.assertOrder("source", "name: release-source", "release_signing.py label",
-                         '--output "$labelled"', "gh release create", '--notes-file "$labelled"')
+                         '--output "$labelled"', 'notes="$labelled"', "gh release create",
+                         '--notes-file "$notes"')
         self.assertOrder(
             "publish-binaries", "secrets.RELEASE_PACKAGE_SIGNING_KEY", "release_signing.py sign",
             "release_signing.py verify", "gh release upload")

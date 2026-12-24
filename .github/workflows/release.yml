@@ -154,7 +154,8 @@ jobs:
           labelled="${RUNNER_TEMP}/labelled-release-notes.md"
           python3 -I -B tools/release/release_signing.py label --version "${GITHUB_REF_NAME#v}" \
             --notes "$notes" --output "$labelled"
-          gh release create "${GITHUB_REF_NAME}" dist/* --draft --verify-tag --notes-file "$labelled" --title "Luminumbra ${GITHUB_REF_NAME}"
+          notes="$labelled"
+          gh release create "${GITHUB_REF_NAME}" dist/* --draft --verify-tag --notes-file "$notes" --title "Luminumbra ${GITHUB_REF_NAME}"
 
   binary-linux:
     name: Dormant binary package / Linux
