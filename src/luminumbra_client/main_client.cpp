@@ -6146,6 +6146,7 @@ int main(int argc, char* argv[]) {
         GameState currentState = entry_activated_this_frame ? GameState::WORLD_LOADING
                                                             : gameStateManager.GetCurrentState();
         platformSession.update(currentState);
+        platformSession.report_objectives(g_app.hud.objectives, g_app.hud.photoCodex);
 
         try {
             kitBrowser.BeginFrame(
