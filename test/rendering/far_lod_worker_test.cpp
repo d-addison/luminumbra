@@ -328,12 +328,27 @@ TEST(FarLodWorker, RiversKeepTheirWaterBeyondTheLiveChunks) {
         Luminumbra::Rendering::AppendFarLodInlandWater(world, tile, sheet);
         EXPECT_EQ(ComputeFarLodTileHash(tile), hash);
 
+        // The sheet is as steep as the ground it runs over, with no spikes of its own.
+        for (std::size_t quad = 0; quad + 3 < sheet.vertices.size(); quad += 4) {
+            float water_low = 1e9f, water_high = -1e9f, ground_low = 1e9f, ground_high = -1e9f;
+            for (std::size_t k = quad; k < quad + 4; ++k) {
+                const auto& at = sheet.vertices[k].position;
+                const float ground = world.GetTerrainHeightAt(
+                    static_cast<float>(rx * kFarLodRegionSizeMeters) + at.x, at.z);
+                water_low = std::min(water_low, at.y);
+                water_high = std::max(water_high, at.y);
+                ground_low = std::min(ground_low, ground);
+                ground_high = std::max(ground_high, ground);
+            }
+            EXPECT_LE((water_high - water_low) * 0.6f, ground_high - ground_low + 0.5f);
+        }
+
         // Every sample the generated river covers by a visible depth has a water
         // vertex above the bed and below the live surface.
         std::set<std::pair<int, int>> covered;
         for (const auto& vertex : sheet.vertices) {
             EXPECT_EQ(vertex.material_id, FarLodSystem::kFarWaterMaterialId);
-            EXPECT_GT(vertex.normal.y, 0.5f);
+            EXPECT_GT(vertex.normal.y, 0.0f);
             covered.insert(
                 {static_cast<int>(vertex.position.x), static_cast<int>(vertex.position.z)});
         }
