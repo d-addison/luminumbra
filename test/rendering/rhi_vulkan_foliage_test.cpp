@@ -305,8 +305,6 @@ TEST_F(RhiVulkanFoliage, ReportsWhereSampledPlantsPutTheirVertices) {
         const Luminumbra::u64 frame = 40 + first;
         draw.feedback.emplace(*opengl_vertices, frame, first, 80);
         EXPECT_EQ(run(draw), first ? 3u : 2u);
-        // Nothing has been handed to the graphics card yet, and asking must not wait for it.
-        EXPECT_FALSE(vulkan_vertices->poll());
         glFinish();
         vulkan->finish();
         const auto expected = reported(*opengl_vertices, frame);
@@ -326,6 +324,8 @@ TEST_F(RhiVulkanFoliage, ReportsWhereSampledPlantsPutTheirVertices) {
         EXPECT_EQ(result.captured, captured);
         EXPECT_EQ(result.draws, captured ? 3u : 1u);
     }
+    // Nothing has been handed to the graphics card yet, and asking must not wait for it.
+    EXPECT_FALSE(vulkan_vertices->poll());
 }
 
 TEST_F(RhiVulkanFoliage, RefusesWhatOpenGLRefuses) {

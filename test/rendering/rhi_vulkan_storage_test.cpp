@@ -203,6 +203,7 @@ TEST_F(RhiVulkanStorage, ABadProgramIsACompileFailure) {
     EXPECT_FALSE(made.program);
     EXPECT_EQ(made.failure, ComputeProgramFailure::Compile);
     EXPECT_FALSE(made.log.empty());
+    bad_shaders = 1;
 }
 
 // One owner may be filled again after the backend changed. The old object must go back to

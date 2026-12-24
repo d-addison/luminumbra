@@ -110,7 +110,7 @@ protected:
     void TearDown() override {
         draws.reset();
         drawn.Release();
-        VulkanTest::expect_clean(vulkan);
+        VulkanTest::expect_clean(vulkan, bad_shaders);
         registry.reset();
         if (!gl || !gl->ready())
             return;
@@ -120,6 +120,9 @@ protected:
         glDeleteBuffers(1, &vertex_buffer);
         glDeleteVertexArrays(1, &vertex_array);
     }
+
+    // How many shaders the test gives to Vulkan that must not compile.
+    std::ptrdiff_t bad_shaders = 0;
 
     Rhi::TextureHandle image(const char* name,
                              const Pixels& pixels,

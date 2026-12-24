@@ -338,7 +338,6 @@ protected:
         ASSERT_EQ(land->BindFixture(
                       jobs, std::make_shared<const Hills>(), 1, 1, FarWorldDevelopmentLimits()),
                   FarWorldRefusal::None);
-        std::vector<FarVolumeWantedRequest> wanted;
         for (const World::FarTileKey key : {World::FarTileKey{2, -1, -1}, {2, -2, -1}, {2, -1, -2}})
             wanted.push_back({{1, 93, 0, key, 1, 1},
                               {{static_cast<std::size_t>(key.tier), key.tx, key.tz},
@@ -404,6 +403,7 @@ protected:
     GBufferPassInput input;
     GBufferPass pass;
     std::unique_ptr<FarWorldRenderer> land;
+    std::vector<FarVolumeWantedRequest> wanted;
     BothDrivers* drivers = nullptr;
     // Set when the depth of near land may hide tiles.
     Rhi::TerrainStream* near_land = nullptr;
@@ -438,11 +438,12 @@ TEST_F(RhiVulkanFar, LeavesOutTilesBehindNearLand) {
         return TerrainSubmitStats{};
     };
     const auto next = [&] {
+        EXPECT_TRUE(land->AdvanceFrame(++context.frame_index, eye, wanted));
         culling.begin({.resources = &registry,
                        .depth = registry.texture("gbuffer_depth"),
                        .width = wide,
                        .height = high,
-                       .frame = ++context.frame_index,
+                       .frame = context.frame_index,
                        .eye = camera.Position,
                        .forward = camera.Front,
                        .projection = context.gbuffer_projection,

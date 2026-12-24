@@ -165,14 +165,14 @@ protected:
     void
     expect_same_picture(Rhi::TextureHandle expected, Rhi::TextureHandle actual, bool flat = false) {
         const auto path = folder / (flat ? "flat.frag" : "page.frag");
-        std::ofstream(path, std::ios::trunc)
-            << "#version 450 core\n#define KIND "
-            << (flat ? "sampler2D\n#define AT vec2\n" : "sampler2DArray\n#define AT vec3\n") << R"(
+        std::ofstream(path, std::ios::trunc) << R"(#version 450 core
 in vec2 TexCoords;
 layout(location = 0) out vec4 color;
-layout(binding = 0) uniform KIND u_page;
+layout(binding = 0) uniform )" << (flat ? "sampler2D" : "sampler2DArray")
+                                             << R"( u_page;
 void main() {
-    AT at = AT(vec3(TexCoords * vec2(2.5, 1.5) - 0.4, 0.0));
+    )" << (flat ? "vec2 at = vec2" : "vec3 at = vec3")
+                                             << R"((vec3(TexCoords * vec2(2.5, 1.5) - 0.4, 0.0));
     color = gl_FragCoord.x < 8.0 ? texture(u_page, at) : textureLod(u_page, at, 1.5);
 }
 )";

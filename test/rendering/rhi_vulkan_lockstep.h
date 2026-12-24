@@ -507,7 +507,9 @@ private:
         const auto label = "waterfalls " + std::to_string(compared_);
         SCOPED_TRACE(label);
         EXPECT_TRUE(mirror_program(command.program));
-        const auto color = mirror_target(command.target);
+        Rhi::TextureHandle color; // None when the sheets go to the window.
+        if (command.target || !command.window)
+            color = mirror_target(command.target);
         std::vector<unsigned char> submitted(command.submitted.begin(), command.submitted.end());
         const auto accepted =
             on_opengl([&](auto& encoder) { return encoder.draw_waterfalls(command); });
@@ -518,7 +520,8 @@ private:
         ++compared_;
         expect_outcome(same, accepted);
         EXPECT_TRUE(std::ranges::equal(submitted, command.submitted));
-        compare_image(color, image_tolerance, label + " color");
+        if (color)
+            compare_image(color, image_tolerance, label + " color");
         if (command.window && accepted && same)
             compare_window(label);
         return accepted;

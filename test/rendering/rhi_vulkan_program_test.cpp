@@ -86,6 +86,7 @@ TEST_F(RhiVulkanProgram, DrawsLikeOpenGlAndFollowsReloads) {
     auto& opengl = Rhi::current_device();
     const auto on_gl = image_shader();
     ASSERT_TRUE(on_gl->IsValid());
+    ASSERT_TRUE(on_gl->ValidateLayout(image_layout()));
 
     const Rhi::DeviceScope scope(*draws);
     const auto shader = image_shader();
@@ -107,6 +108,7 @@ TEST_F(RhiVulkanProgram, DrawsLikeOpenGlAndFollowsReloads) {
     // A bad edit keeps the program, its layout and its picture.
     const auto before = shader->handle();
     write("image.frag", changed(kFragment, "u_scale, 1.0", "u_missing, 1.0"));
+    bad_shaders = 1;
     EXPECT_FALSE(shader->Reload());
     EXPECT_FALSE(shader->Diagnostic().empty());
     write("image.frag", changed(kFragment, "binding = 3", "binding = 4"));

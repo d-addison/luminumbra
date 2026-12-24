@@ -210,25 +210,27 @@ TEST_F(RhiVulkanGBuffer, MatchesModelTexturesWithHolesAndBothSides) {
 }
 
 TEST_F(RhiVulkanGBuffer, MatchesKitPagesAndLeavesThatPassLight) {
-    // A page has its own three maps, so the shared arrays must not show through.
+    // A page has its own three maps, so the shared arrays and other layers must not show through.
+    const Texel shared{255, 0, 255, 255};
     const auto page = [&](std::string name, Texel color, Texel normal, Texel surface) {
         StaticModelTex tex;
         tex.albedoLayer = tex.normalLayer = tex.surfaceLayer = 0;
-        tex.maps = {RenderProbe::Array(registry, (name + "_color").c_str(), array({color})),
-                    RenderProbe::Array(registry, (name + "_normal").c_str(), array({normal})),
-                    RenderProbe::Array(registry, (name + "_surface").c_str(), array({surface}))};
+        tex.maps = {
+            RenderProbe::Array(registry, (name + "_color").c_str(), array({color, shared})),
+            RenderProbe::Array(registry, (name + "_normal").c_str(), array({normal, shared})),
+            RenderProbe::Array(registry, (name + "_surface").c_str(), array({surface, shared}))};
         return tex;
     };
     auto bark = page("bark", {120, 70, 30, 255}, {108, 121, 251, 255}, {200, 180, 10, 255});
     auto leaf = page("leaf", {40, 160, 60, 255}, {153, 129, 249, 255}, {240, 120, 0, 255});
     leaf.leafLight = {.4f, .9f, .2f, .7f};
     leaf.doubleSided = true;
-    const Texel shared{255, 0, 255, 255};
     input.static_model_texture_array =
-        RenderProbe::Array(registry, "model_texture", array({shared}));
-    input.static_model_normal_array = RenderProbe::Array(registry, "model_normal", array({shared}));
+        RenderProbe::Array(registry, "model_texture", array({shared, shared}));
+    input.static_model_normal_array =
+        RenderProbe::Array(registry, "model_normal", array({shared, shared}));
     input.static_model_surface_array =
-        RenderProbe::Array(registry, "model_surface", array({shared}));
+        RenderProbe::Array(registry, "model_surface", array({shared, shared}));
     input.static_model_tex = [&](const std::string& key) -> const StaticModelTex* {
         return key == "procgen://bark"                            ? &bark
                : key == "procgen://leaf" || key == Canopy::Key(2) ? &leaf

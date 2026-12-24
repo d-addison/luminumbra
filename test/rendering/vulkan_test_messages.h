@@ -4,9 +4,11 @@
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <cstdlib>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 // Failure text for the Vulkan device and pass suites.
@@ -46,14 +48,25 @@ inline Luminumbra::Rendering::Rhi::DiligentBackend::DeviceVk::Creation validated
     return made;
 }
 
-// Destroys the device first, so mistakes made during release count too.
+// Destroys the device first, so mistakes made during release count too. Diligent reports
+// each shader that does not compile, so a test that makes some must say how many.
 inline void
-expect_clean(std::unique_ptr<Luminumbra::Rendering::Rhi::DiligentBackend::DeviceVk>& device) {
+expect_clean(std::unique_ptr<Luminumbra::Rendering::Rhi::DiligentBackend::DeviceVk>& device,
+             std::ptrdiff_t bad_shaders = 0) {
     if (!device)
         return;
     device->finish();
     device.reset();
-    const auto messages = Luminumbra::Rendering::Rhi::DiligentBackend::DeviceVk::recorded();
+    auto messages = Luminumbra::Rendering::Rhi::DiligentBackend::DeviceVk::recorded();
+    if (bad_shaders) {
+        const auto drop = [&](std::string_view start) {
+            return static_cast<std::ptrdiff_t>(
+                std::erase_if(messages, [&](const auto& line) { return line.starts_with(start); }));
+        };
+        drop("Failed to parse shader source");
+        drop("Failed to compile shader");
+        EXPECT_EQ(drop("Failed to create Shader object"), bad_shaders);
+    }
     EXPECT_TRUE(messages.empty()) << joined(messages);
 }
 } // namespace VulkanTest

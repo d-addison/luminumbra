@@ -1,3 +1,4 @@
+#include "luminumbra_client/rendering/PassShaderLayouts.h"
 #include "luminumbra_client/rendering/RenderResourceRegistry.h"
 #include "rhi_vulkan_pass_fixture.h"
 
@@ -81,6 +82,10 @@ protected:
         std::ofstream(fragment, std::ios::trunc) << kFragment;
         auto made = std::make_unique<Shader>(vertex.c_str(), fragment.c_str());
         EXPECT_TRUE(made->IsValid()) << made->Diagnostic();
+        ExpectedLayout layout;
+        layout.pass_name = "both";
+        layout.samplers = {{"u_image", SamplerType::Sampler2D, 0}};
+        EXPECT_TRUE(made->ValidateLayout(layout));
         std::error_code ignored;
         std::filesystem::remove_all(folder, ignored);
         return made;
@@ -101,7 +106,9 @@ TEST_F(RhiVulkanRegistry, TargetsDrawLikeOpenGlBeforeAndAfterAResize) {
              .binding_exit = Rhi::BindingExit::Unbind,
              .textures = inputs});
     };
-    RenderResourceRegistry on_gl, on_vulkan;
+    // OpenGL needs the target, the image and the quad in one registry.
+    auto& on_gl = registry;
+    RenderResourceRegistry on_vulkan;
     const auto gl_shader = shader();
     ASSERT_TRUE(allocate(on_gl, width, height));
     ASSERT_TRUE(draw(*gl_shader, on_gl));

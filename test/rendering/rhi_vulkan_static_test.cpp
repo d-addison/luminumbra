@@ -406,6 +406,8 @@ TEST_F(RhiVulkanStatic, MatchesSoilAtTheFootOfAModel) {
         on_vulkan.bind_ground_patch();
     }
     SurfaceWeatherFrame weather;
+    weather.profiles["matte_dielectric"] = {.8f, .6f, .7f, .5f};
+    weather.profiles["painted_worn_metal"] = {.5f, .3f, .4f, .6f};
     auto caller = caller_state();
     caller.surface_weather = &weather;
     const auto given = snapshot({place(pyramid("shape"), material("post"), at(0))});

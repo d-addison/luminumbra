@@ -365,6 +365,7 @@ void main() {
     auto draw = command();
     draw.program = points.handle();
     draw.raster.topology = Rhi::Topology::Points;
+    draw.raster.depth = Rhi::DepthTest::Always;
     using Range = decltype(draw.range);
     for (const Range range : {Range(Rhi::ArrayRange{4, 1, 4}), Range(Rhi::IndexedRange{3})}) {
         draw.range = range;
@@ -383,6 +384,7 @@ TEST_F(RhiVulkanDrawRange, MatchesDrawsToTheWindow) {
     draw.target = {{}, {wide, high}};
     draw.target.destination = Rhi::SceneDestination::Window;
     draw.target.colors = std::span(two).first(1);
+    draw.raster.depth = Rhi::DepthTest::Disabled; // The Vulkan window has no depth image.
     {
         const Rhi::DeviceScope scope(*draws);
         EXPECT_FALSE(draws->graphics().draw_scene(draw)) << "there is no window yet";
