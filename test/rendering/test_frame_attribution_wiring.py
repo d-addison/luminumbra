@@ -6961,7 +6961,7 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
             return value
 
         self.assertEqual(fingerprint(without_guard(self.lighting, "LUMIN_DIAG_CONTRIBUTIONS")),
-                         0x101b09c8ff12b2e3)
+                         0xd0dbf88d2f4d69ed)
         self.assertEqual(fingerprint(without_guard(self.fragment, "LUMIN_DIAG_SURFACE")),
                          0x37883d9993af396c)
 
@@ -7004,7 +7004,9 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
             self.assertEqual(source.count("tintB ="), source.count("coatStrength = coat.strength;"), path)
         # A coat must not cost the creature its settled snow or change its occlusion.
         lighting = read(ROOT / "res/shaders/lighting_pass.frag")
-        self.assertIn("if ((!authored || finish.kind == COATED) && u_snowCover", lighting)
+        self.assertIn("if (tag > 0.5 && finish.kind != COATED && !leaf) return;", lighting)
+        self.assertIn("if (u_snowCover > 0.001 && MaterialID != 200u)\n"
+                      "        settleSnow(authoredSurface.a,", lighting)
         self.assertIn("if (authored && finish.kind != COATED) ao *=", lighting)
 
     def test_live_prop_fire_reaches_cached_instances(self):

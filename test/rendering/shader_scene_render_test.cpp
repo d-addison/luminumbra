@@ -1984,6 +1984,10 @@ void main() {
 // A leaf's share travels through the G-buffer to the diffuse light of the lighting pass.
 void ShaderScene::LeafLight() {
     const auto decoder = Expand(Source("res/shaders/lighting_pass.frag"));
+    const auto declarations = decoder.find("const int COAT =");
+    const auto reader = decoder.find("void readFinish(");
+    ASSERT_NE(declarations, std::string::npos);
+    ASSERT_NE(reader, std::string::npos);
     Kernel(R"GLSL(#version 450 core
 void main() {
     gl_Position = vec4((vec2(gl_VertexID % 128, gl_VertexID / 128) + 0.5) / 64.0 - 1.0, 0, 1);
@@ -1991,18 +1995,27 @@ void main() {
 }
 )GLSL",
            "#version 450 core\nout vec3 color;\nuniform mat4 u_inverseView;\n"
-           "uniform vec4 leaf;\nuniform float side;\nconst float PI = 3.14159265359;\n"
-           "const int COAT = 2, PEARL = 3, SHEEN = 4, THIN = 5, BRUSHED = 7, SUBSURFACE = 8;\n"
-           "struct KitFinish { int kind; float f0; vec4 layer; };\n"
-           "KitFinish finish = KitFinish(0, .04, vec4(0.0));\n" +
+           "uniform vec4 leaf;\nuniform float side;\nuniform float prop;\n"
+           "uniform float u_snowCover;\nconst float PI = 3.14159265359;\n"
+           "float localSnowCover(float cover, vec3 position, float up) { return cover * up; }\n" +
+               decoder.substr(declarations, reader - declarations) +
                Helper(Source("res/shaders/leaf_light.glsl"), "void writeLeafLight(") +
                Helper(decoder, "vec3 decode_octahedral(") + Helper(decoder, "void readFinish(") +
-               Helper(decoder, "vec3 fresnelSchlick(") + Helper(decoder, "float scatterCosine(") +
+               Helper(decoder, "void settleSnow(") + Helper(decoder, "vec3 fresnelSchlick(") +
+               Helper(decoder, "float scatterCosine(") +
                Helper(decoder, "vec3 subsurfaceDiffuse(") + R"GLSL(
 void main() {
     vec4 normalMaterial = vec4(0.5), authored = vec4(0.0);
     writeLeafLight(leaf.rgb, leaf.a, normalMaterial, authored);
+    if (prop > 0.0) authored.a = prop;
     if (authored.a >= 2048.0) readFinish(authored.a, normalMaterial.ba, vec3(0, 0, 1));
+    if (u_snowCover > 0.0) {
+        vec3 albedo = vec3(0.1);
+        float roughness = 0.5;
+        settleSnow(authored.a, vec3(0.0), 1.0, albedo, roughness);
+        color = vec3(albedo.r, roughness, finish.layer.a);
+        return;
+    }
     color = finish.kind == SUBSURFACE
         ? subsurfaceDiffuse(side, 1.0, vec3(finish.f0), vec3(1.0))
         : vec3(max(side, 0.0) / PI); // Any other surface.
@@ -2030,6 +2043,22 @@ void main() {
     EXPECT_NEAR(tinted.r, more.r, 1e-5f);
     EXPECT_NEAR(tinted.g, more.g * .5f, .01f);
     EXPECT_EQ(tinted.b, 0.f);
+    // Snow whitens a leaf that passes light like any other, and stops that light. A kit prop
+    // with the same finish took its snow in its own shader.
+    const auto snow = [&](float cover, float share, float prop) {
+        glUniform1f(Uniform("u_snowCover"), cover);
+        glUniform1f(Uniform("prop"), prop);
+        return light({1, 1, 1, share}, 1);
+    };
+    for (const float cover : {.25f, 1.f}) {
+        const auto plain = snow(cover, 0, 0);
+        const auto passing = snow(cover, .8f, 0);
+        EXPECT_NEAR(plain.r, .1f + .78f * cover, 1e-5f);
+        EXPECT_EQ(passing.r, plain.r);
+        EXPECT_EQ(passing.g, plain.g);
+        EXPECT_NEAR(passing.b, 25.f / 31.f * (1 - cover), 1e-5f);
+        EXPECT_NEAR(snow(cover, .8f, 2048).r, .1f, 1e-6f);
+    }
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 

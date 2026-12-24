@@ -790,10 +790,11 @@ TEST_F(CanopyRender, LeavesPassTheSameLightNearAndFarAndWoodPassesNone) {
         for (std::size_t i = 0; i < lit[0].size(); ++i) {
             EXPECT_EQ(dark[0][i].a, 0.f);
             const auto tag = static_cast<unsigned>(std::lround(lit[0][i].a));
-            if (tag >= 2048) {
+            if (tag != 0) {
+                ASSERT_GE(tag, 3072u); // The tag that takes snow, near and far.
                 ++leaves;
                 const auto& packed = lit[1][i];
-                const auto bits = (tag - 2048) / 2 |
+                const auto bits = (tag - 3072) / 2 |
                                   static_cast<unsigned>(std::lround(packed.b * 255)) << 8 |
                                   static_cast<unsigned>(std::lround(packed.a * 255)) << 16;
                 EXPECT_EQ(bits & 31, 31u);
