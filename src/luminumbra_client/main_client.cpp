@@ -1873,6 +1873,7 @@ int main(int argc, char* argv[]) {
         argv,
         "--play-paths"); // runtime telemetry: normal-play paths under a scripted scenario camera
     g_app.capture.heat_shimmer = HasCommandLineFlag(argc, argv, "--effect-heat-shimmer");
+    g_app.capture.place_motes = HasCommandLineFlag(argc, argv, "--effect-place-motes");
     // stage the stained-glass capture subject near spawn.
     g_app.overlay.debug_glass_panes = HasCommandLineFlag(argc, argv, "--debug-glass-pane");
     // Opt-in GPU auto-exposure metering for capture diagnostics; the analytic
@@ -2040,6 +2041,8 @@ int main(int argc, char* argv[]) {
                 g_app.capture.scene_moon = j["moon"].get<float>(); // rendering: night-mode capture
             if (j.contains("heat_shimmer"))
                 g_app.capture.heat_shimmer = j["heat_shimmer"].get<bool>();
+            if (j.contains("place_motes"))
+                g_app.capture.place_motes = j["place_motes"].get<bool>();
             if (j.contains("weather")) {
                 const auto& w = j["weather"];
                 const std::string t = w.value("type", "none");
@@ -7503,6 +7506,7 @@ int main(int argc, char* argv[]) {
                             particles->update_ambient_motes(root_dir, g_camera->Position);
                         }
                         UpdateEffectFrame(g_app,
+                                          root_dir,
                                           gameSession->GetWorldSystem(),
                                           gameSession->GetSimulationTickCount(),
                                           g_camera->Position,

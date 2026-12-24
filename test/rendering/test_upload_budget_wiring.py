@@ -4239,9 +4239,9 @@ class SkyAppearanceWiring(unittest.TestCase):
         self.assertIn("m_buffers.init();", body(particles, "void ParticlePass::init_buffers("))
         setup = compact(body(adapter, "void ParticleBuffers::init("))
         self.assertIn("kMaxInstances * sizeof(InstanceRecord)", setup)
-        self.assertIn("glVertexAttribIFormat(6, 1, GL_BYTE, "
-                      "offsetof(InstanceRecord, rotation))", setup)
-        self.assertIn("glVertexAttribBinding(6, 0)", setup)
+        self.assertIn("glVertexAttribIFormat(3, 1, GL_UNSIGNED_INT, "
+                      "offsetof(InstanceRecord, atlas_layer))", setup)
+        self.assertIn("glVertexAttribBinding(3, 0)", setup)
         # The magical fixture and the authored ambient descriptor keep layer 0.
         for filename in ("ambient_motes.json", "fixture_sparkle.json"):
             self.assertRegex(read(ROOT / "data/common/particles" / filename),
@@ -4251,8 +4251,9 @@ class SkyAppearanceWiring(unittest.TestCase):
             self.assertIn("flat float atlasLayer;", source)
             self.assertIn("flat uint ambientMote;", source)
         vertex = read(ROOT / "res/shaders/magical_particles.vert")
-        self.assertIn("layout (location = 6) in int aAmbientMote;", vertex)
-        self.assertIn("vs_out.ambientMote = aAmbientMote == -128 ? 1u : 0u;", vertex)
+        self.assertIn("layout (location = 3) in uint  aLayerRotationStreak;", vertex)
+        self.assertIn("rotationCode = bitfieldExtract(int(word), 16, 8);", vertex)
+        self.assertIn("vs_out.ambientMote = rotationCode == -128 ? 1u : 0u;", vertex)
         geometry = read(ROOT / "res/shaders/magical_particles.geom")
         self.assertIn("gs_out.ambientMote = gs_in[0].ambientMote;", geometry)
         native = read(ROOT / "test/rendering/particle_determinism_test.cpp")

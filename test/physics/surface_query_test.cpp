@@ -466,6 +466,46 @@ TEST_P(TerrainEditCollision, RefreshAdmitsBrushAfterClearedOrEmptyHorizon) {
     EXPECT_TRUE(physics.audio_raycast({8, 20, 8}, {8, 0, 8}).hit);
 }
 
+TEST_P(TerrainEditCollision, LoadedSurfaceHeightFollowsEditsWithoutReadingSaves) {
+    const auto expect_collision_heights = [](const SHIELD_WorldSystem& source) {
+        std::array<float, 17 * 17> heights{};
+        ASSERT_TRUE(source.sample_simulation_collision(0, 0, heights));
+        for (int z = 0; z < 16; ++z)
+            for (int x = 0; x < 16; ++x)
+                EXPECT_EQ(source.LoadedSurfaceHeightAt(x, z), heights[z * 17 + x]) << x << ' ' << z;
+    };
+    EXPECT_EQ(world->LoadedSurfaceHeightAt(8, 8), world->GetTerrainHeightAt(8, 8));
+    ASSERT_GT(world->EditTerrainVoxel({8, 8, 8}, 4, false, &physics), 0);
+    ASSERT_TRUE(world->LoadedSurfaceHeightAt(8, 8));
+    EXPECT_LT(*world->LoadedSurfaceHeightAt(8, 8), 5);
+    expect_collision_heights(*world);
+    ASSERT_GT(world->EditTerrainVoxel({8, 8, 8}, 6, true, &physics), 0);
+    EXPECT_GT(*world->LoadedSurfaceHeightAt(8, 8), 11);
+    expect_collision_heights(*world);
+
+    // Saved edits that nothing has loaded yet: no answer, and no disk read.
+    auto cold = std::make_unique<SHIELD_WorldSystem>(nullptr, nullptr, world->get_params(), 4242);
+    cold->set_durable_residency(true);
+    std::size_t reads = 0;
+    cold->set_durable_chunk_loader(
+        [&](const IVec3& coords) {
+            ++reads;
+            auto slab = MakeFlatFloorChunk(coords, 8);
+            slab->sdf_data.assign(17 * 17 * 17, 1);
+            slab->mark_sdf_loaded_or_edited();
+            return slab;
+        },
+        {});
+    const std::vector<IVec3> inventory{{0, 0, 0}, {-1, 0, -1}};
+    cold->remember_durable_chunks(inventory);
+    EXPECT_FALSE(cold->LoadedSurfaceHeightAt(8, 8));
+    EXPECT_FALSE(cold->LoadedSurfaceHeightAt(-1, -16));
+    EXPECT_EQ(cold->LoadedSurfaceHeightAt(-1, 0), cold->GetTerrainHeightAt(-1, 0));
+    EXPECT_EQ(reads, 0u);
+    expect_collision_heights(*cold);
+    EXPECT_EQ(reads, 1u);
+}
+
 TEST_P(TerrainEditCollision, ColdInventoryAllocatesProjectionSamplesOnlyWhenQueried) {
     // Use a fresh world so resident fixture data cannot hide cold allocations.
     auto cold = std::make_unique<SHIELD_WorldSystem>(nullptr, nullptr, world->get_params(), 4242);

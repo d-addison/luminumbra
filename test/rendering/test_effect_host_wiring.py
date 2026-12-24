@@ -6,7 +6,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 CLIENT = ROOT / "src/luminumbra_client"
-EFFECT_HEADERS = ("EffectHost.h", "EffectBudget.h", "SampleFieldEffect.h", "ParticlePass.h")
+EFFECT_HEADERS = ("EffectHost.h", "EffectAnchors.h", "PlaceMotes.h", "EffectBudget.h", "SampleFieldEffect.h", "ParticlePass.h")
 
 
 def code(path: Path) -> str:
@@ -22,7 +22,7 @@ class EffectHostWiring(unittest.TestCase):
     def test_every_world_frame_runs_the_host(self):
         frame = code(CLIENT / "main_client.cpp")
         call = (
-            "UpdateEffectFrame(g_app,gameSession->GetWorldSystem(),"
+            "UpdateEffectFrame(g_app,root_dir,gameSession->GetWorldSystem(),"
             "gameSession->GetSimulationTickCount(),g_camera->Position,renderPipeline);"
         )
         packed = re.sub(r"\s+", "", frame)
@@ -39,11 +39,35 @@ class EffectHostWiring(unittest.TestCase):
         self.assertIn("particles.set_world_seed(frame.world_seed);", host)
         self.assertIn("particles.set_effect_instances(prepare(frame, ground));", host)
 
+    def test_rain_and_shimmer_read_the_edited_ground(self):
+        adapter = code(CLIENT / "app/EffectFrame.cpp")
+        self.assertIn("world.LoadedSurfaceHeightAt(", adapter)
+        self.assertIn("world.ResidentWaterAt(x, z)", adapter)
+        self.assertNotIn("GetTerrainHeightAt", adapter)
+        self.assertIn("particles->follow_rain_ground(camera,", adapter)
+        # The splash template belongs to the pass, not only to previews and scenarios.
+        follow = code(CLIENT / "rendering/passes/ParticlePass.cpp").split(
+            "void ParticlePass::follow_rain_ground(", 1)[1].split("\n}", 1)[0]
+        self.assertIn('add_splash_emitter(m_precip_root / "precip_splash.json")', follow)
+
     def test_the_effect_is_off_by_default_and_can_be_requested(self):
         self.assertIn("bool heat_shimmer = false;", code(CLIENT / "app/ClientAppContext.h"))
         frame = code(CLIENT / "main_client.cpp")
         self.assertIn('HasCommandLineFlag(argc, argv, "--effect-heat-shimmer")', frame)
         self.assertIn('g_app.capture.heat_shimmer = j["heat_shimmer"].get<bool>();', frame)
+
+    def test_place_anchors_reach_the_pass_every_frame(self):
+        adapter = code(CLIENT / "app/EffectFrame.cpp")
+        bind = "    particles->bind_effect_anchors(particle_root, app.effectAnchors.select(camera));"
+        self.assertIn("\n" + bind, adapter)  # Unconditional, so absent anchors retire.
+        looks = adapter.split("if (app.capture.place_motes) {", 1)[1].split("\n    }", 1)[0]
+        self.assertIn("OfferLandmarks(app.effectAnchors, pipeline.prepared_landmarks());", looks)
+        self.assertIn("app.placeMotes.offer_biomes(", looks)
+        self.assertIn("world->SurfaceBiomeIdAt(x, z)", looks)
+        self.assertIn("bool place_motes = false;", code(CLIENT / "app/ClientAppContext.h"))
+        frame = code(CLIENT / "main_client.cpp")
+        self.assertIn('HasCommandLineFlag(argc, argv, "--effect-place-motes")', frame)
+        self.assertIn('g_app.capture.place_motes = j["place_motes"].get<bool>();', frame)
 
     def test_authoritative_code_never_includes_effects(self):
         self.assertEqual(effect_includes('#include "rendering/EffectHost.h"\n'),

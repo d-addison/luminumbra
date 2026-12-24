@@ -99,6 +99,17 @@ std::span<const ParticlePass::EffectInstance> EffectHost::prepare(const EffectHo
     return m_instances;
 }
 
+void EffectHost::sample_tile(Tile& tile, const GroundSampler& ground) {
+    tile.sampled = ++m_samplings;
+    for (std::size_t z = 0; z < kCorners; ++z) {
+        for (std::size_t x = 0; x < kCorners; ++x) {
+            tile.heights[z * kCorners + x] =
+                ground(static_cast<float>(tile.x) * kTileSizeM + static_cast<float>(x) * kCellSizeM,
+                       static_cast<float>(tile.z) * kTileSizeM + static_cast<float>(z) * kCellSizeM);
+        }
+    }
+}
+
 void EffectHost::refresh_tiles(const glm::vec3& camera, const GroundSampler& ground) {
     const int center_x = static_cast<int>(std::floor(camera.x / kTileSizeM));
     const int center_z = static_cast<int>(std::floor(camera.z / kTileSizeM));
@@ -132,15 +143,14 @@ void EffectHost::refresh_tiles(const glm::vec3& camera, const GroundSampler& gro
         if (!missing) {
             break;
         }
-        for (std::size_t z = 0; z < kCorners; ++z) {
-            for (std::size_t x = 0; x < kCorners; ++x) {
-                next.heights[z * kCorners + x] = ground(
-                    static_cast<float>(next.x) * kTileSizeM + static_cast<float>(x) * kCellSizeM,
-                    static_cast<float>(next.z) * kTileSizeM + static_cast<float>(z) * kCellSizeM);
-            }
-        }
+        sample_tile(next, ground);
         m_tiles.push_back(next);
         ++m_stats.tiles_built;
+    }
+    // With every tile in place, read the oldest one again: digging, filling and
+    // rising water move or remove its samples within one round of the tiles.
+    if (m_stats.tiles_built == 0 && !m_tiles.empty()) {
+        sample_tile(*std::ranges::min_element(m_tiles, {}, &Tile::sampled), ground);
     }
     std::sort(m_tiles.begin(), m_tiles.end(), [&](const Tile& a, const Tile& b) {
         return rank(a.x, a.z) < rank(b.x, b.z);
