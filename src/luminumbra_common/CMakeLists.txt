@@ -21,6 +21,7 @@ target_link_libraries(luminumbra_common PRIVATE
 add_executable(luminumbra_engine_headless
     "${CMAKE_SOURCE_DIR}/src/luminumbra_engine_host/HeadlessHost.cpp"
     ${COMMON_ENGINE_ONLY_SOURCES})
+target_include_directories(luminumbra_engine_headless PRIVATE "${CMAKE_SOURCE_DIR}/src")
 target_link_libraries(luminumbra_engine_headless PRIVATE luminumbra_engine)
 
 # config-schema drift gate (compile/CI). SystemConfig.h/.cpp GENERATE the
