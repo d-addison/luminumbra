@@ -30,6 +30,7 @@ enum class SoundParameter : std::uint8_t {
     Intensity = 0,
     Wetness,
     Wear,
+    Cover, // 0 under open sky, 1 deep inside: how much is between it and the listener.
     Count
 };
 inline constexpr std::size_t kSoundParameterCount = static_cast<std::size_t>(SoundParameter::Count);
@@ -150,6 +151,9 @@ struct SoundEvent {
     float max_distance_m = 60.0f;
     float radius_m = 0.0f;
     float reverb_send = 1.0f;
+    // Weather and distant life all around. It has no single place that could be hidden, so
+    // no path is searched for it; its cover curves say what shelter does.
+    bool surrounds = false;
     float fade_in_s = 0.0f;
     float fade_out_s = 0.1f;
     // A sustained sound starts above the first intensity and ends below the second.

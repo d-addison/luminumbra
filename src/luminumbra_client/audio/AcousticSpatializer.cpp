@@ -1,6 +1,7 @@
 #include "AcousticSpatializer.h"
 
 #include "DiffuseReverb.h"
+#include "ReverbWidth.h"
 
 #include <algorithm>
 #include <array>
@@ -25,10 +26,13 @@ namespace {
 constexpr std::size_t kFrames = kMixBlockFrames;
 // The response is traced from the ear, so on open ground the nearest bounces come back as
 // if every sound stood there: a loud, hollow echo. Closed spaces keep the full level.
-constexpr float kOpenReverbGain = 0.15f;
+constexpr float kOpenReverbGain = 0.25f;
 constexpr float kOpenSpace = 0.3f; // Openness; level ground hides half of all directions.
-// Share of the way to a new reverb level taken in one block, about half a second in all.
-constexpr float kReverbGainStep = 0.06f;
+// Share of the way to a new reverb level taken in one block: walking into a cave, the echo
+// grows over a second or two and not at one step.
+constexpr float kReverbGainStep = 0.01f;
+// A path that opens or closes between two solves is not heard as a switch.
+constexpr float kPathGlideS = 0.15f;
 constexpr float kBlockSeconds = static_cast<float>(kFrames) / static_cast<float>(kMixSampleRate);
 
 // Share of the way to the target covered in one block.
@@ -169,6 +173,7 @@ struct AcousticSpatializer::Impl {
     AcousticSpatializerConfig config{};
     std::unique_ptr<SteamAudioBackend> steam;
     std::unique_ptr<DiffuseReverb> simple;
+    ReverbWidth width; // Audio thread.
 
     // Control thread.
     AcousticGridBuilder builder;
@@ -418,7 +423,7 @@ void AcousticSpatializer::RenderVoice(const SpatialVoice& voice,
         std::max(path ? path->path_m : 0.0f, glm::length(voice.position - impl.listener.position));
     const float low_pass =
         LowPassCoefficient(CutoffThroughAir(path ? path->low_pass_hz : kOpenLowPassHz, route));
-    const float glide = state.started ? Approach(0.05f) : 1.0f;
+    const float glide = state.started ? Approach(kPathGlideS) : 1.0f;
     const Voice before = state;
     state.gain += (gain - state.gain) * glide;
     state.send += (send - state.send) * glide;
@@ -505,6 +510,7 @@ void AcousticSpatializer::EndBlock(StereoMix mix) noexcept {
     if (impl.steam) {
         impl.steam->RenderReverb(
             impl.listener, impl.headphones, impl.send, {impl.left, impl.right_ear});
+        impl.width.Process(impl.left, impl.right_ear);
     } else {
         for (std::size_t i = 0; i < kFrames; ++i)
             impl.interleaved[2 * i] = impl.interleaved[2 * i + 1] = impl.send[i];

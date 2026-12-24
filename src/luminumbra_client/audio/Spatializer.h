@@ -84,7 +84,9 @@ public:
 
     // Control thread, once per game update. `sources` holds the sounds that may be
     // rendered soon, most audible first. The span is valid only during the call.
-    // Every sound is listed in at least one update before its first RenderVoice.
+    // Every sound that something could hide is listed in at least one update before its first
+    // RenderVoice. One that is never listed surrounds the listener: render it without
+    // occlusion.
     virtual void UpdateScene(const ListenerPose& listener,
                              std::span<const SpatialSceneSource> sources) {
         (void)listener;

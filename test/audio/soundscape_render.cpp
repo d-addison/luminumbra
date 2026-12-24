@@ -162,14 +162,11 @@ public:
         std::optional<glm::vec3> shore;
         if (feet.x < 70.0f)
             shore = glm::vec3(std::min(feet.x, 40.0f), 0.0f, std::min(feet.z, -3.0f));
-        Send(t,
-             SurroundingSounds(
-                 {.position = ear, .openness = space.openness, .opening = space.open_direction},
-                 weather,
-                 tree,
-                 shore));
+        const auto around = m_shelter.Follow(
+            {.position = ear, .openness = space.openness, .opening = space.open_direction}, dt);
+        Send(t, SurroundingSounds(around, weather, tree, shore));
         const WildPlace place{.listener = ear,
-                              .openness = space.openness,
+                              .openness = around.openness,
                               .underground = feet.x > 95.0f,
                               .sun_height = Along(kSun, t),
                               .weather = weather,
@@ -307,7 +304,7 @@ private:
                               .moisture = 0.1f,
                               .embers = 0.4f * burning,
                               .heat = 0.2f + 0.5f * burning};
-        Send(t, m_fire.Frame(std::span(&fire, 1), ear, 0.0f));
+        Send(t, m_fire.Frame(std::span(&fire, 1), ear, 0.0f, dt));
     }
 
     SoundMixer& m_sounds;
@@ -318,6 +315,7 @@ private:
     CaveDrips m_drips;
     AnimalSounds m_animals;
     FireSounds m_fire;
+    ShelterGlide m_shelter;
     glm::vec3 m_forward{1.0f, 0.0f, 0.0f};
     glm::vec3 m_last = Walker(0.0f);
     float m_walked = 0.0f;
