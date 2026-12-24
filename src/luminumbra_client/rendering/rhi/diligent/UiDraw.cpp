@@ -191,14 +191,14 @@ bool FullscreenDevice::create_ui_layer(const Layer& layer) {
         return refuse("the UI layer could not be created");
     Ref<ITexture> stencil;
     if (layer.stencil) {
-        if (const auto* shared = lookup(depths_, layer.stencil)) {
+        if (const auto* shared = images_.find(layer.stencil)) {
             stencil = shared->texture;
         } else {
             stencil =
                 attachment(StorageFormat::Depth24Stencil8, BIND_DEPTH_STENCIL, "UI layer stencil");
             if (!stencil)
                 return refuse("the stencil of the UI layer could not be created");
-            store(depths_, Depth{layer.stencil, stencil});
+            images_.bind(layer.stencil, *stencil);
         }
     }
     images_.bind(layer.target, color, stencil);
@@ -213,7 +213,7 @@ void FullscreenDevice::release_ui(TextureHandle image) {
     images_.erase(image);
 }
 void FullscreenDevice::release_ui(DepthHandle stencil) {
-    std::erase_if(depths_, [&](const Depth& known) { return known.handle == stencil; });
+    images_.erase(stencil);
 }
 void FullscreenDevice::release_ui(TargetHandle target) {
     images_.erase(target);

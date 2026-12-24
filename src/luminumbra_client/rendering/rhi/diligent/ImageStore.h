@@ -12,6 +12,7 @@
 #include <vector>
 
 namespace Luminumbra::Rendering {
+struct RenderbufferDesc;
 struct TextureDesc;
 namespace Rhi {
 struct ImageDesc;
@@ -70,6 +71,11 @@ public:
         std::vector<Ref<Diligent::ITexture>> more; // The color images after the first.
     };
 
+    struct Depth {
+        DepthHandle handle;
+        Ref<Diligent::ITexture> texture;
+    };
+
     explicit ImageStore(DeviceVk& device);
 
     // An empty image that the same description would give on OpenGL. False if the
@@ -77,12 +83,16 @@ public:
     bool create(TextureHandle handle, const TextureDesc& desc, std::uint32_t levels = 1);
     // What a compute pass writes. The levels start undefined, as on OpenGL.
     bool create(TextureHandle handle, const ImageDesc& desc, const char* label);
+    // Depth that nothing samples.
+    bool create(DepthHandle handle, const RenderbufferDesc& desc, const char* label);
     bool upload(TextureHandle handle, std::span<const std::byte> pixels, std::uint32_t level = 0);
     void bind(TextureHandle handle, Diligent::ITexture& texture, Filter filter, Wrap wrap);
     void bind(TargetHandle handle, Diligent::ITexture* color, Diligent::ITexture* depth);
+    void bind(DepthHandle handle, Diligent::ITexture& depth);
     // Forgets the handle. Commands already recorded keep the image alive.
     void erase(TextureHandle handle);
     void erase(TargetHandle handle);
+    void erase(DepthHandle handle);
     // Every color image, in the order of the outputs.
     void bind(TargetHandle handle,
               std::span<Diligent::ITexture* const> colors,
@@ -96,6 +106,9 @@ public:
     const Target* find(TargetHandle handle) const {
         return lookup(targets_, handle);
     }
+    const Depth* find(DepthHandle handle) const {
+        return lookup(depths_, handle);
+    }
     // An unbound OpenGL sampler reads opaque black. Vulkan needs a real image.
     Diligent::ITextureView* empty(ViewDimension dimension);
     Diligent::ISampler* sampler(Filter filter, Wrap wrap);
@@ -104,6 +117,7 @@ private:
     DeviceVk& device_;
     std::vector<Image> images_;
     std::vector<Target> targets_;
+    std::vector<Depth> depths_;
     std::array<Ref<Diligent::ISampler>, 4> samplers_; // By filter, then wrap.
     std::array<Ref<Diligent::ITexture>, 3> empty_;    // By dimension: 2D, 3D, 2D array.
 };

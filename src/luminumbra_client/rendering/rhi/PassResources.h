@@ -10,10 +10,22 @@
 #include <string_view>
 #include <utility>
 
+namespace Luminumbra::Rendering {
+struct RenderbufferDesc;
+struct TextureDesc;
+} // namespace Luminumbra::Rendering
+
 namespace Luminumbra::Rendering::Rhi {
 
-// The programs, images and buffers that passes own on a device other than OpenGL. The
-// owners in Compute.h and Program.h hold only a handle, so they send a new object to the
+// The images that a target draws to, in the order of the outputs.
+struct TargetImages {
+    std::span<const TextureHandle> colors;
+    TextureHandle depth;
+    DepthHandle depth_only; // In place of the depth image, when nothing samples it.
+};
+
+// The objects that passes own on a device other than OpenGL. The owners in Compute.h and
+// Program.h and the RenderResourceRegistry hold only a handle, so they send a new object to the
 // device in use, and everything after that to the device that made it. Render thread only.
 class PassResources {
 public:
@@ -47,6 +59,18 @@ public:
     virtual const ReflectedLayout& reflected(ProgramHandle program) = 0;
 
     virtual TextureHandle create_image(const ImageDesc& desc, const char* label) = 0;
+    // The contents start undefined, as on OpenGL. An image never changes its size: whoever
+    // resizes one makes another, and the handle of the old one is no longer valid.
+    virtual TextureHandle create_texture(const TextureDesc& desc, const char* label) = 0;
+    virtual DepthHandle create_depth(const RenderbufferDesc& desc, const char* label) = 0;
+    // Keeps the images alive, but not their handles.
+    virtual TargetHandle create_target(const TargetImages& images) = 0;
+
+    // The joint matrices of the last frames, which animated draws find by their offset.
+    // Zero bytes give the storage back.
+    virtual bool reserve_palette_history(std::size_t bytes) = 0;
+    virtual bool write_palette_history(std::size_t offset, std::span<const std::byte> data) = 0;
+
     // Null data leaves the contents undefined.
     virtual BufferHandle
     create_buffer(std::size_t bytes, BufferUsage usage, const char* label, const void* data) = 0;
@@ -59,6 +83,8 @@ public:
     virtual void release(ProgramHandle program) = 0;
     virtual void release(TextureHandle image) = 0;
     virtual void release(BufferHandle buffer) = 0;
+    virtual void release(DepthHandle depth) = 0;
+    virtual void release(TargetHandle target) = 0;
 
 protected:
     PassResources()
@@ -77,6 +103,8 @@ private:
     virtual bool made(ProgramHandle program) const = 0;
     virtual bool made(TextureHandle image) const = 0;
     virtual bool made(BufferHandle buffer) const = 0;
+    virtual bool made(DepthHandle depth) const = 0;
+    virtual bool made(TargetHandle target) const = 0;
 
     // Without destructors, so owners that outlive every static object can still ask.
     static inline PassResources* first_ = nullptr;

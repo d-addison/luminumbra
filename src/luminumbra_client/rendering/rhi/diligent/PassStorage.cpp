@@ -1,5 +1,7 @@
 #include "PassStorage.h"
 
+#include "../../RenderResourceRegistry.h"
+
 #include <algorithm>
 #include <utility>
 
@@ -26,7 +28,7 @@ ReflectedLayout reflect(const VulkanProgram& program) {
 }
 
 PassStorage::PassStorage(DeviceVk& device,
-                         RasterPrograms& raster,
+                         RasterStorage& raster,
                          ComputeStore& compute,
                          ImageStore& images)
     : device_(device)
@@ -104,6 +106,55 @@ TextureHandle PassStorage::create_image(const ImageDesc& desc, const char* label
     return {};
 }
 
+TextureHandle PassStorage::create_texture(const TextureDesc& desc, const char* label) {
+    if (!device_.loss().empty())
+        return {};
+    const auto dimension = desc.depth        ? ViewDimension::Volume3D
+                           : desc.layers > 1 ? ViewDimension::Array2D
+                                             : ViewDimension::Image2D;
+    auto named = desc;
+    named.debug_label = label;
+    const auto handle = handles_.insert<ResourceKind::Texture>(1, dimension);
+    if (images_.create(handle, named))
+        return handle;
+    release(handle);
+    return {};
+}
+
+DepthHandle PassStorage::create_depth(const RenderbufferDesc& desc, const char* label) {
+    if (!device_.loss().empty())
+        return {};
+    const auto handle = handles_.insert<ResourceKind::DepthAttachment>(1);
+    if (images_.create(handle, desc, label))
+        return handle;
+    release(handle);
+    return {};
+}
+
+TargetHandle PassStorage::create_target(const TargetImages& images) {
+    if (!device_.loss().empty())
+        return {};
+    std::vector<Diligent::ITexture*> colors;
+    for (const auto color : images.colors) {
+        const auto* image = images_.find(color);
+        if (!image)
+            return {};
+        colors.push_back(image->texture);
+    }
+    Diligent::ITexture* depth = nullptr;
+    if (const auto* image = images_.find(images.depth))
+        depth = image->texture;
+    else if (const auto* buffer = images_.find(images.depth_only))
+        depth = buffer->texture;
+    if ((images.depth || images.depth_only) && !depth)
+        return {};
+    if (colors.empty() && !depth)
+        return {};
+    const auto handle = handles_.insert<ResourceKind::Target>(1);
+    images_.bind(handle, colors, depth);
+    return handle;
+}
+
 BufferHandle PassStorage::create_buffer(std::size_t bytes,
                                         BufferUsage usage,
                                         const char* label,
@@ -156,6 +207,20 @@ void PassStorage::release(ProgramHandle program) {
         return raster_.unlink(program);
     std::erase_if(programs_, same);
     compute_.erase(program);
+}
+
+void PassStorage::release(DepthHandle depth) {
+    if (!made(depth))
+        return;
+    handles_.retire(depth);
+    images_.erase(depth);
+}
+
+void PassStorage::release(TargetHandle target) {
+    if (!made(target))
+        return;
+    handles_.retire(target);
+    images_.erase(target);
 }
 
 void PassStorage::release(TextureHandle image) {

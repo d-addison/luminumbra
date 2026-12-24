@@ -749,7 +749,8 @@ class NamedPassWiring(unittest.TestCase):
         create = compact(block(registry, 'RenderResourceRegistry::create_texture('))
         self.assertIn('glBindTexture(target, gl_id)', block(registry, 'bool allocate_texture_storage('))
         self.assertLess(create.index('allocate_texture_storage(owned.gl_id, owned.desc)'),
-                        create.index('label_gl_object( GL_TEXTURE, owned.gl_id, desc.debug_label'))
+                        create.index('label_gl_object(GL_TEXTURE, owned.gl_id, label)'))
+        self.assertIn('label = desc.debug_label ? std::string(desc.debug_label) :', create)
 
     def test_shader_program_names_survive_cache_hits_and_reload(self):
         shader = read(CLIENT / 'rendering/Shader.cpp')

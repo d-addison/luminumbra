@@ -11,8 +11,9 @@
 
 namespace Luminumbra::Rendering::Rhi::DiligentBackend {
 
-// The device that draws keeps the graphics programs, with their pipelines.
-class RasterPrograms {
+// What the device that draws keeps itself: graphics programs with their pipelines, and
+// the joint matrices of the last frames.
+class RasterStorage {
 public:
     // Fails when the device cannot do all that the description asks for.
     virtual bool link(ProgramHandle program,
@@ -20,19 +21,18 @@ public:
                       ReflectedLayout& reflection,
                       std::string& error) = 0;
     virtual void unlink(ProgramHandle program) = 0;
+    virtual bool reserve_palette_history(std::size_t bytes) = 0;
+    virtual bool write_palette_history(std::size_t offset, std::span<const std::byte> data) = 0;
 
 protected:
-    ~RasterPrograms() = default;
+    ~RasterStorage() = default;
 };
 
 // Gives passes their programs, images and buffers on Vulkan. The stores next to it
 // keep them, so dispatches and draws find them like any other.
 class PassStorage final : public PassResources {
 public:
-    PassStorage(DeviceVk& device,
-                RasterPrograms& raster,
-                ComputeStore& compute,
-                ImageStore& images);
+    PassStorage(DeviceVk& device, RasterStorage& raster, ComputeStore& compute, ImageStore& images);
 
     ProgramHandle create_graphics(const GraphicsProgramDesc& desc, std::string& error) override;
     void declare(ProgramHandle program, const ExpectedLayout& layout) override;
@@ -41,6 +41,15 @@ public:
     bool prepare(ProgramHandle program, ComputeLayout layout, std::string& error) override;
     const ReflectedLayout& reflected(ProgramHandle program) override;
     TextureHandle create_image(const ImageDesc& desc, const char* label) override;
+    TextureHandle create_texture(const TextureDesc& desc, const char* label) override;
+    DepthHandle create_depth(const RenderbufferDesc& desc, const char* label) override;
+    TargetHandle create_target(const TargetImages& images) override;
+    bool reserve_palette_history(std::size_t bytes) override {
+        return raster_.reserve_palette_history(bytes);
+    }
+    bool write_palette_history(std::size_t offset, std::span<const std::byte> data) override {
+        return raster_.write_palette_history(offset, data);
+    }
     BufferHandle create_buffer(std::size_t bytes,
                                BufferUsage usage,
                                const char* label,
@@ -51,6 +60,8 @@ public:
     void release(ProgramHandle program) override;
     void release(TextureHandle image) override;
     void release(BufferHandle buffer) override;
+    void release(DepthHandle depth) override;
+    void release(TargetHandle target) override;
 
 private:
     struct Drawing {
@@ -75,9 +86,15 @@ private:
     bool made(BufferHandle buffer) const override {
         return handles_.find(buffer) != nullptr;
     }
+    bool made(DepthHandle depth) const override {
+        return handles_.find(depth) != nullptr;
+    }
+    bool made(TargetHandle target) const override {
+        return handles_.find(target) != nullptr;
+    }
 
     DeviceVk& device_;
-    RasterPrograms& raster_;
+    RasterStorage& raster_;
     ComputeStore& compute_;
     ImageStore& images_;
     ResourceTable handles_;

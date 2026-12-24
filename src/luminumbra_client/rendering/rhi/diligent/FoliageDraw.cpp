@@ -289,7 +289,7 @@ bool FullscreenDevice::plan_foliage(const FoliageDraw& draw,
         return refuse("the number of plants or seasonal colors is not valid");
     const auto& scene = draw.inputs.scene;
     const auto* target = images_.find(scene.target);
-    const auto* depth = lookup(depths_, scene.depth);
+    const auto* depth = images_.find(scene.depth);
     if (!target || !target->color || (scene.color && texture(scene.color) != target->color) ||
         (scene.depth && (!target->depth || !depth || depth->texture != target->depth)))
         return refuse("the plant target is not registered");

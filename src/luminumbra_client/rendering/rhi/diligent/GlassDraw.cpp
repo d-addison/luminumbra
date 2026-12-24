@@ -49,7 +49,7 @@ const FullscreenDevice::GlassImages* FullscreenDevice::glass_images(TargetHandle
 
 bool FullscreenDevice::plan_glass(const GlassAccum& draw, Program& program, Steps& steps) {
     const auto* target = glass_images(draw.targets, draw.extent);
-    const auto* depth = lookup(depths_, draw.depth);
+    const auto* depth = images_.find(draw.depth);
     const auto* opaque = images_.find(draw.opaque);
     if (!target || !depth || !image_fits(depth->texture, draw.extent) || !opaque ||
         !image_fits(opaque->texture, draw.extent))

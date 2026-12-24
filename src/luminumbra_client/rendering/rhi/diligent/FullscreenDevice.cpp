@@ -187,6 +187,19 @@ void FullscreenDevice::unlink(ProgramHandle handle) {
     std::erase_if(foliage_feedback_, same);
 }
 
+bool FullscreenDevice::reserve_palette_history(std::size_t bytes) {
+    palette_history_.assign(bytes, {});
+    palette_history_.shrink_to_fit();
+    return true;
+}
+
+bool FullscreenDevice::write_palette_history(std::size_t offset, std::span<const std::byte> data) {
+    if (offset > palette_history_.size() || data.size() > palette_history_.size() - offset)
+        return false;
+    std::ranges::copy(data, palette_history_.begin() + static_cast<std::ptrdiff_t>(offset));
+    return true;
+}
+
 bool FullscreenDevice::link(Program& program, std::string& error, bool writes) {
     if (program.source.samplers.size() > capabilities().fragment_texture_slots) {
         error = "the program samples too many images";
@@ -351,7 +364,7 @@ bool FullscreenDevice::bind_depth(DepthHandle handle, TextureHandle depth) {
     auto* image = texture(depth);
     if (!handle || !image)
         return false;
-    store(depths_, Depth{handle, Ref<ITexture>(image)});
+    images_.bind(handle, *image);
     return true;
 }
 bool FullscreenDevice::bind_mesh_maps(GeometryHandle handle,

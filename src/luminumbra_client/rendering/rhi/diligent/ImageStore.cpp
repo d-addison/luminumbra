@@ -220,6 +220,27 @@ bool ImageStore::create(TextureHandle handle, const ImageDesc& source, const cha
     return true;
 }
 
+bool ImageStore::create(DepthHandle handle, const RenderbufferDesc& source, const char* label) {
+    const auto format = vulkan_format(source.format);
+    if (!handle || !source.width || !source.height || format == TEX_FORMAT_UNKNOWN ||
+        !GetTextureFormatAttribs(format).IsDepthStencil())
+        return false;
+    Diligent::TextureDesc desc;
+    desc.Name = label;
+    desc.Type = RESOURCE_DIM_TEX_2D;
+    desc.Width = source.width;
+    desc.Height = source.height;
+    desc.Format = format;
+    desc.Usage = USAGE_DEFAULT;
+    desc.BindFlags = BIND_DEPTH_STENCIL;
+    Ref<ITexture> texture;
+    device_.device().CreateTexture(desc, nullptr, &texture);
+    if (!texture)
+        return false;
+    store(depths_, Depth{handle, std::move(texture)});
+    return true;
+}
+
 bool ImageStore::upload(TextureHandle handle,
                         std::span<const std::byte> pixels,
                         std::uint32_t level) {
@@ -279,11 +300,19 @@ void ImageStore::bind(TargetHandle handle, std::span<ITexture* const> colors, IT
     store(targets_, std::move(target));
 }
 
+void ImageStore::bind(DepthHandle handle, ITexture& depth) {
+    store(depths_, Depth{handle, Ref<ITexture>(&depth)});
+}
+
 void ImageStore::erase(TextureHandle handle) {
     std::erase_if(images_, [&](const Image& known) { return known.handle == handle; });
 }
 void ImageStore::erase(TargetHandle handle) {
     std::erase_if(targets_, [&](const Target& known) { return known.handle == handle; });
+}
+
+void ImageStore::erase(DepthHandle handle) {
+    std::erase_if(depths_, [&](const Depth& known) { return known.handle == handle; });
 }
 
 ITextureView* ImageStore::empty(ViewDimension dimension) {

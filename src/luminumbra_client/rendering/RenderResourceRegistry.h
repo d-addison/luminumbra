@@ -73,6 +73,9 @@ struct FboDesc {
     const char* debug_label = nullptr;
 };
 
+namespace Rhi {
+class PassResources;
+}
 namespace Rhi::Gl {
 class Resources;
 }
@@ -241,6 +244,8 @@ private:
     };
 
     bool redefine_texture(OwnedTexture& owned, u32 width, u32 height);
+    bool replace_target(Rhi::PassResources& device, OwnedFbo& target);
+    void retire(const auto& entry, auto delete_name);
     bool valid_fbo(const FboDesc& desc) const;
     bool attach_fbo(OwnedFbo& fbo_entry); // (re)binds attachments per desc
 

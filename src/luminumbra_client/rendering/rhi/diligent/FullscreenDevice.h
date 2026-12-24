@@ -92,7 +92,7 @@ class FullscreenDevice final : public Device,
                                private CommandEncoder,
                                private UniformReceiver,
                                private UiBackend,
-                               private RasterPrograms {
+                               private RasterStorage {
 public:
     explicit FullscreenDevice(DeviceVk& device);
 
@@ -358,10 +358,6 @@ private:
         std::uint64_t bytes = 0;
         Ref<Diligent::IBuffer> buffer;
     };
-    struct Depth {
-        DepthHandle handle;
-        Ref<Diligent::ITexture> texture;
-    };
     // The two images that gather the panes of a frame. They follow the size of the draw.
     struct GlassImages {
         TargetHandle handle;
@@ -418,6 +414,8 @@ private:
               ReflectedLayout& reflection,
               std::string& error) override;
     void unlink(ProgramHandle program) override;
+    bool reserve_palette_history(std::size_t bytes) override;
+    bool write_palette_history(std::size_t offset, std::span<const std::byte> data) override;
     // A program of this device that covers the target with one triangle.
     bool make_internal(Program& program, std::string_view fragment, const char* what);
     // The window, or a target by its handle. Null if there is none.
@@ -597,7 +595,6 @@ private:
     std::vector<Particles> particles_;
     std::vector<Foliage> foliage_;
     std::vector<Commands> commands_;
-    std::vector<Depth> depths_;
     std::vector<GlassImages> glass_;
     std::vector<std::shared_ptr<StaticSet>> static_sets_;
     std::vector<std::shared_ptr<DecalSet>> decal_sets_;

@@ -1,5 +1,6 @@
 #include "RenderResourceRegistry.h"
 
+#include "rhi/PassResources.h"
 #include "rhi/gl/ResourceTable.h"
 
 #include <algorithm>
@@ -202,7 +203,7 @@ std::size_t RenderResourceRegistry::allocated_bytes() const {
 std::vector<RenderResourceRegistry::AllocationRecord>
 RenderResourceRegistry::allocation_ledger() const {
     std::vector<AllocationRecord> result;
-    if (m_palette_buffer)
+    if (m_palette_bytes)
         result.push_back(
             {"palette_history", AllocationKind::Buffer, m_palette_buffer, m_palette_bytes});
     for (const auto& [name, texture] : m_owned_textures) {
@@ -348,13 +349,23 @@ bool RenderResourceRegistry::replace_targets(std::span<const TargetExtent> exten
         if (found && found != fbo.desc.attachments.size())
             return false;
     }
+    // New storage goes to the device in use, so it cannot stand for that of another.
+    const bool elsewhere = Rhi::PassResources::current() != nullptr;
+    for (const auto& e : extents) {
+        const bool kept_elsewhere = e.kind == Rhi::ResourceKind::Texture
+                                        ? !m_owned_textures.find(e.name)->second.gl_id
+                                        : !m_owned_renderbuffers.find(e.name)->second.gl_id;
+        if (kept_elsewhere != elsewhere)
+            return false;
+    }
     RenderResourceRegistry replacement;
     const TargetExtent* motion = nullptr;
     // The temporary registry retires partial allocations on every exit.
     for (const auto& e : extents) {
         const auto key = std::string(e.name);
         if (const auto it = m_owned_textures.find(key); it != m_owned_textures.end()) {
-            if (e.name == "gbuffer_motion" &&
+            // A Vulkan image has one size for life, so there it is made anew like the rest.
+            if (!elsewhere && e.name == "gbuffer_motion" &&
                 it->second.desc.lifetime == ResourceLifetime::History) {
                 motion = &e;
                 replacement.m_borrowed_motion = &it->second;
@@ -398,6 +409,11 @@ bool RenderResourceRegistry::replace_targets(std::span<const TargetExtent> exten
             auto& live = current.at(name);
             // Never transfer a handle between devices. Each table keeps its
             // slot and publishes a fresh generation for the exchanged storage.
+            // The other device gave each image a handle of its own, so they go along.
+            if (elsewhere) {
+                std::swap(live, candidate);
+                continue;
+            }
             m_imports->retire_aliases(live.handle, live.gl_id);
             std::swap(live, candidate);
             std::swap(live.handle, candidate.handle);
@@ -470,7 +486,20 @@ void RenderResourceRegistry::clear_adopted() {
 
 template<Rhi::ResourceKind K>
 bool RenderResourceRegistry::valid(Rhi::Handle<K> handle) const {
-    return m_table->find(handle) || m_imports->find(handle);
+    if (m_table->find(handle) || m_imports->find(handle))
+        return true;
+    const auto has = [&](const auto& entries) {
+        return Rhi::PassResources::owner(handle) &&
+               std::ranges::any_of(
+                   entries, [&](const auto& entry) { return entry.second.handle == handle; });
+    };
+    if constexpr (K == Rhi::ResourceKind::Texture)
+        return has(m_owned_textures);
+    if constexpr (K == Rhi::ResourceKind::Target)
+        return has(m_owned_fbos);
+    if constexpr (K == Rhi::ResourceKind::DepthAttachment)
+        return has(m_owned_renderbuffers);
+    return false;
 }
 
 template<Rhi::ResourceKind K>
@@ -479,7 +508,7 @@ bool RenderResourceRegistry::release(Rhi::Handle<K> handle) {
         m_imports->retire(handle);
         return true;
     }
-    if (!m_table->find(handle))
+    if (!valid(handle))
         return false;
     const auto release_owned = [&](const auto& entries) {
         for (const auto& [key, entry] : entries) {
