@@ -1542,6 +1542,10 @@ waiting for snowfall. It covers fully by default. `--timelapse-snow-percent 40`
 sets a partial cover. Combine it with `--timelapse-weather clear` for an open sky.
 Only the presentation changes. The live accumulation and simulation are untouched.
 
+Use `--timelapse-fixed-clock` when two runs must show the same water, sky and clouds.
+With it, `--timelapse-falling rain` or `--timelapse-falling snow` draws falling
+particles in fixed steps. `--timelapse-rain` is something else: it floods the land.
+
 `tools/timelapse_critique.py analyze FRAMES_DIR --strict` checks frames tagged
 with `render_settings.timelapse_camera` set to `moon` using the recorded camera
 and sun direction. The frame report includes `moon_disc_pixels`. An absent

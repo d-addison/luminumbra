@@ -149,6 +149,8 @@ struct CaptureModes {
     int timelapse_captured = 0;
     bool timelapse_fixed_clock = false; // presentation time counts settle frames only
     int timelapse_settle = 0;           // post-readiness settle frames rendered so far
+    std::string timelapse_falling;      // "rain" or "snow" that falls in fixed steps
+    int timelapse_fallen = 0;           // the settle frame whose step was taken
     bool timelapse_dig = false;         // progressively carve a trench mid-capture (terraform demo)
     bool timelapse_drain =
         false; //  money shot: anchor on a real river/lake, breach the bank, drain it

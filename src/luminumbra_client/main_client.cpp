@@ -2338,6 +2338,14 @@ int main(int argc, char* argv[]) {
         (!pin_clear_weather || g_app.capture.timelapse_frames <= 0)) {
         return refuse_verdict_run("--timelapse-weather accepts only clear in a timelapse run");
     }
+    // --timelapse-falling: --timelapse-rain floods the land and --timelapse-snow only covers it.
+    g_app.capture.timelapse_falling = GetCommandLineOption(argc, argv, "--timelapse-falling", "");
+    if (HasCommandLineOption(argc, argv, "--timelapse-falling") &&
+        ((g_app.capture.timelapse_falling != "rain" && g_app.capture.timelapse_falling != "snow") ||
+         !g_app.capture.timelapse_fixed_clock || g_app.capture.timelapse_frames <= 0)) {
+        return refuse_verdict_run("--timelapse-falling accepts rain or snow in a timelapse run "
+                                  "with --timelapse-fixed-clock");
+    }
     // An authored look and a lighting preset, for captures and look development.
     Luminumbra::Rendering::LightingSettings lighting_settings;
     if (HasCommandLineOption(argc, argv, "--lighting-preset")) {
@@ -7609,6 +7617,28 @@ int main(int argc, char* argv[]) {
                     // After the clear-weather pin, so snow can be seen under an open sky.
                     if (g_app.capture.timelapse_frames > 0 && g_app.capture.timelapse_snow)
                         renderPipeline.set_snow_cover(*g_app.capture.timelapse_snow);
+                    float effect_step = deltaTime;
+                    if (const auto& falling = g_app.capture.timelapse_falling; !falling.empty()) {
+                        Luminumbra::Rendering::WeatherRenderState weather;
+                        weather.driven = true;
+                        weather.rain_intensity = falling == "rain" ? 1.0f : 0.0f;
+                        weather.snow_intensity = falling == "snow" ? 1.0f : 0.0f;
+                        weather.wetness = weather.rain_intensity;
+                        renderPipeline.set_weather_state(weather);
+                        renderPipeline.set_lightning_state({});
+                        if (auto* particles = renderPipeline.particles()) {
+                            particles->set_precipitation(root_dir / "data/common/particles",
+                                                         g_camera->Position,
+                                                         weather.rain_intensity,
+                                                         weather.snow_intensity);
+                            particles->set_wind(glm::vec3(0.0f));
+                        }
+                        // The number of frames before the world is ready differs between runs.
+                        const bool settled_one =
+                            g_app.capture.timelapse_fallen != g_app.capture.timelapse_settle;
+                        effect_step = settled_one ? 1.0f / 20.0f : 0.0f;
+                        g_app.capture.timelapse_fallen = g_app.capture.timelapse_settle;
+                    }
                     // Snapshot completed simulation events once, before scatter and decals.
                     if (traces_enabled) {
                         const auto tick = gameSession->GetSimulationTickCount();
@@ -7813,7 +7843,7 @@ int main(int argc, char* argv[]) {
                         gameSession->GetRegistry(),
                         *gameSession->GetWorldSystem(),
                         *g_camera,
-                        settling_benchmark_uploads || settling_capture_uploads ? 0.0f : deltaTime,
+                        settling_benchmark_uploads || settling_capture_uploads ? 0.0f : effect_step,
                         g_app.overlay.wireframe_mode,
                         settling_benchmark_uploads || settling_capture_uploads
                             ? Luminumbra::Rendering::UploadPresentation::Settled

@@ -115,8 +115,11 @@ public:
 
     bool present(bool wait_for_display) override {
         const bool shown = window_->present(wait_for_display);
-        if (lose_after_ > 0 && --lose_after_ == 0)
-            device_->lose("LUMIN_RHI_LOSE_AFTER asked for it");
+        if (lose_after_ > 0) {
+            --lose_after_;
+            if (lose_after_ == 0)
+                device_->lose("LUMIN_RHI_LOSE_AFTER asked for it");
+        }
         report();
         if (++frames_ % 64 == 0)
             measure_memory();

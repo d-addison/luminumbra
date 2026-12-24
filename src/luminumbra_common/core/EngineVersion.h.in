@@ -128,6 +128,7 @@ inline constexpr auto kEarlyScanValueOptions = std::to_array<std::string_view>({
     "--timed-run",
     "--timelapse-daystep",
     "--timelapse-dir",
+    "--timelapse-falling",
     "--timelapse-frames",
     "--timelapse-pan",
     "--timelapse-rain-mm",
