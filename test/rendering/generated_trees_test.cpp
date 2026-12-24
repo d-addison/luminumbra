@@ -462,7 +462,7 @@ TEST(GeneratedBushes, HaveAnUnevenOutlineAndTheColoursOfTheTrees) {
             const auto cell = (hi - lo) / static_cast<float>(cells);
             int covered = 0;
             for (int at = 0; at < cells * cells; ++at) {
-                const auto q = lo + cell * glm::vec2(at % cells + .5f, at / cells + .5f);
+                const auto q = lo + cell * (glm::vec2(at % cells, at / cells) + .5f);
                 for (std::size_t i = 0; i < mesh.indices.size(); i += 3) {
                     const auto a = points[mesh.indices[i]], b = points[mesh.indices[i + 1]],
                                c = points[mesh.indices[i + 2]];
