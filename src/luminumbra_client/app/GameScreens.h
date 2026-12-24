@@ -68,8 +68,10 @@ inline std::vector<UI::Parameter> SettingsParameters() {
           {"graphics_terrain_near_refinement", "Near terrain refinement", false},
           Choice(
               "graphics_shadow_resolution", "Shadow resolution", "2048", {"1024", "1536", "2048"}),
+          {"graphics_shadow_distance", "Shadow distance", 250.0, 50, 250, 1, "m"},
           Choice("graphics_volumetric_quality", "Froxel volumetrics", "1", {"0", "1"}),
           Choice("graphics_bloom_quality", "HDR bloom", "0", {"0", "1", "2"}),
+          {"graphics_live_menu_preview", "Live menu background", true},
           Choice("graphics_ui_blur", "UI backdrop blur", "full", {"off", "half", "full"}),
           Choice("graphics_backend", "Renderer", "gl", {"gl", "vulkan"}, true),
           {"graphics_temporal_aa", "Temporal anti-aliasing", true},

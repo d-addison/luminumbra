@@ -175,6 +175,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "rendering/rhi/ReadPixels.h"
 #include "rendering/rhi/Startup.h"
 #include "rendering/rhi/WindowHost.h"
+#include "ui/FarWorldSettingMessage.h"
 #include "ui/GraphicsSettingsState.h"
 #include "ui/Rml_UIManager.h"
 #include "ui/core/UIDataStream.h"
@@ -2931,6 +2932,7 @@ int main(int argc, char* argv[]) {
         if (graphics_ready) {
             graphics_ready = renderPipeline.apply_graphics(resolved_graphics);
             g_app.overlay.volumetric_quality = resolved_graphics.values.volumetric_quality;
+            g_app.menu.live_background = resolved_graphics.values.live_menu_preview;
             if (g_uiManager)
                 g_uiManager->SetBackdropBlurQuality(resolved_graphics.values.ui_blur);
         } else {
@@ -3311,6 +3313,7 @@ int main(int argc, char* argv[]) {
             resolved_graphics = std::move(candidate);
             renderPipeline.set_taau_enabled(resolved_graphics.values.taau);
             g_app.overlay.volumetric_quality = resolved_graphics.values.volumetric_quality;
+            g_app.menu.live_background = resolved_graphics.values.live_menu_preview;
             if (g_uiManager)
                 g_uiManager->SetBackdropBlurQuality(resolved_graphics.values.ui_blur);
         } else {
@@ -4002,6 +4005,12 @@ int main(int argc, char* argv[]) {
                 display.effective.values.volumetric_quality = renderPipeline.volumetric_quality();
                 display.rows["volumetric_quality"].reason = "Unavailable on this graphics driver.";
             }
+            if (display.effective.values.live_menu_preview && g_app.menu.live_background_skipped)
+                display.rows["live_menu_preview"].reason = "Shows the next time the game starts.";
+            if (const auto message = Luminumbra::Client::FarWorldSettingMessage(
+                    renderPipeline.far_world_reporting_state().selection);
+                !message.empty())
+                display.rows["far_terrain_radius_m"].reason = message;
             const auto& recovery = g_systemConfig.settings_load_report().recovery_reason;
             if (!recovery.empty())
                 display.status += " | Settings recovery: " + recovery + "; original file preserved";
@@ -4764,9 +4773,11 @@ int main(int argc, char* argv[]) {
                                       runtime_boot_recorder.enabled() ||
                                       g_app.capture.timelapse_frames > 0 ||
                                       !g_app.capture.render_benchmark_path.empty();
-        const bool want_backdrop = !drives_own_world &&
-                                   !HasCommandLineFlag(argc, argv, "--no-menu-backdrop") &&
-                                   gameStateManager.GetCurrentState() == GameState::MAIN_MENU;
+        const bool offer_backdrop = !drives_own_world &&
+                                    !HasCommandLineFlag(argc, argv, "--no-menu-backdrop") &&
+                                    gameStateManager.GetCurrentState() == GameState::MAIN_MENU;
+        const bool want_backdrop = offer_backdrop && g_app.menu.live_background;
+        g_app.menu.live_background_skipped = offer_backdrop && !want_backdrop;
         if (want_backdrop) {
             // Use a deterministic golden-hour mountain vista behind the menu:
             // fixed seed, camera, dusk time-of-day, and cloud cover.

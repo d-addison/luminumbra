@@ -167,9 +167,10 @@ public:
         // Refuse a choice that would be saved as active while something else runs.
         if (edit.kind == GraphicsEditKind::Feature) {
             const auto row = m_rows.find(edit.key);
-            if (row != m_rows.end() && std::ranges::find(row->second.unavailable_options,
+            if (row != m_rows.end() &&
+                (row->second.locked || std::ranges::find(row->second.unavailable_options,
                                                          std::get<std::string>(edit.value)) !=
-                                           row->second.unavailable_options.end()) {
+                                           row->second.unavailable_options.end())) {
                 m_status = row->second.reason;
                 return false;
             }

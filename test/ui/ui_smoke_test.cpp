@@ -2591,6 +2591,7 @@ TEST(UiSmokeTest, GraphicsRowsExplainWhatThisMachineCannotDo) {
     ASSERT_NE(ui.GetContext(), nullptr);
     AdapterCapabilities adapter;
     adapter.gl = adapter.compute = adapter.temporal_aa = adapter.fsr = true;
+    adapter.adjustable_shadow_distance = true;
     GraphicsSettingsState state({}, {});
     const auto apply = [&] {
         ResolvedGraphics resolved;
@@ -2638,8 +2639,26 @@ TEST(UiSmokeTest, GraphicsRowsExplainWhatThisMachineCannotDo) {
     temporal->DispatchEvent(Rml::EventId::Change, {});
     ui.Update();
     EXPECT_FALSE(state.Display().effective.values.taau);
+    auto* distance = dynamic_cast<Rml::ElementFormControl*>(
+        settings->GetElementById("graphics_shadow_distance"));
+    ASSERT_NE(distance, nullptr);
+    EXPECT_FALSE(distance->HasAttribute("disabled"));
+    distance->SetValue("100");
+    distance->DispatchEvent(Rml::EventId::Change, {});
+    ui.Update();
+    EXPECT_DOUBLE_EQ(state.Display().effective.values.shadow_splits_m.back(), 100.0);
+    EXPECT_EQ(settings->GetElementById("graphics_shadow_distance_value")->GetInnerRML(), "100");
+    auto* background = dynamic_cast<Rml::ElementFormControl*>(
+        settings->GetElementById("graphics_live_menu_preview"));
+    ASSERT_NE(background, nullptr);
+    EXPECT_EQ(background->GetValue(), "on");
+    background->SetValue("off");
+    background->DispatchEvent(Rml::EventId::Change, {});
+    ui.Update();
+    EXPECT_FALSE(state.Display().effective.values.live_menu_preview);
     ClickAndUpdate(ui, settings->GetElementById("settings_defaults"));
     EXPECT_TRUE(state.Display().effective.values.taau);
+    EXPECT_DOUBLE_EQ(state.Display().effective.values.shadow_splits_m.back(), 250.0);
     EXPECT_TRUE(settings->GetElementById("setting_vsync")->HasAttribute("disabled"));
     EXPECT_TRUE(settings->GetElementById("setting_frame_cap")->HasAttribute("disabled"));
     ui.Shutdown();

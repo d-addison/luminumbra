@@ -287,6 +287,10 @@ struct CaptureModes {
 // real world loads.
 struct MenuBackdrop {
     bool menu_backdrop_active = false;
+    // The live_menu_preview graphics setting, and whether it kept the world from being
+    // created at startup. That world is only created then.
+    bool live_background = true;
+    bool live_background_skipped = false;
     float menu_backdrop_yaw = 30.0f; // orbit accumulator (degrees)
     //  scroll-wheel accumulator for the create-world preview diorama. GLFW
     // scroll is event-driven (no poll API), so the menu scroll callback

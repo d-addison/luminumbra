@@ -35,6 +35,7 @@ inline luminumbra::core::AdapterCapabilities ClientGraphicsCapabilities(const Ha
     adapter.gl = true;
     adapter.compute = true;
     adapter.temporal_aa = temporal_aa;
+    adapter.adjustable_shadow_distance = true;
     return adapter;
 }
 

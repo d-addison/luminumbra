@@ -102,6 +102,22 @@ public:
     void set_cascade_update_intervals(const ShadowCascadeSchedule::Intervals& intervals) noexcept {
         m_schedule.set_intervals(intervals);
     }
+    // Near plane and the far edge of each cascade, in metres; the last one is the shadow
+    // distance. Kept across target recreation. A change re-renders every cascade, because
+    // a skipped one would keep a matrix fitted to the old range.
+    using CascadeSplits = std::array<float, ShadowMap::CASCADE_COUNT + 1>;
+    void set_cascade_splits(const CascadeSplits& splits) {
+        if (splits != m_cascade_splits)
+            m_schedule.invalidate();
+        m_cascade_splits = splits;
+        restore_cascade_splits();
+    }
+    void restore_cascade_splits() {
+        m_shadow_map.cascade_splits.assign(m_cascade_splits.begin(), m_cascade_splits.end());
+    }
+    const CascadeSplits& cascade_splits() const noexcept {
+        return m_cascade_splits;
+    }
     const ShadowCascadeSchedule& cascade_schedule() const noexcept {
         return m_schedule;
     }
@@ -144,6 +160,7 @@ public:
 private:
     RenderResourceRegistry* m_registry = nullptr;
     ShadowMap m_shadow_map;
+    CascadeSplits m_cascade_splits{0.1f, 15.0f, 40.0f, 100.0f, 250.0f};
     std::unique_ptr<Shader> m_shadow_shader;
     std::unique_ptr<Shader> m_caster_shader;
     std::function<void(Shader&, int)> m_tree_caster_draw;

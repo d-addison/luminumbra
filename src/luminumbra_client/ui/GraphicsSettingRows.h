@@ -4,12 +4,15 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
+#include <cmath>
 #include <cstddef>
 #include <functional>
 #include <iterator>
 #include <map>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -52,20 +55,28 @@ inline constexpr GraphicsChoices<luminumbra::core::RayTracingTier, 3> kRayTracin
     {"off", "reduced", "full"}};
 inline constexpr GraphicsChoices<bool, 2> kSwitchChoices{{"off", "on"}};
 
-// The rows a player can edit in GraphicsFeatures. Mesh shaders and shadow distance
-// have no row: no renderer path reads another value for them.
+// The row's range. A longer distance stretches the same shadow map over more ground, so
+// a larger hand-edited value is honoured but not offered.
+inline constexpr double kMinShadowDistanceRow = 50.0;
+inline constexpr double kMaxShadowDistanceRow = 250.0;
+
+// The rows a player can edit in GraphicsFeatures. Mesh shaders have no row: no renderer
+// path draws with them, so there is nothing to turn on or off.
 [[nodiscard]] inline std::map<std::string, std::string>
 GraphicsFeatureValues(const luminumbra::core::GraphicsFeatures& features) {
     return {{"backend", kBackendChoices.name(features.backend)},
             {"upscaler", kUpscalerChoices.name(features.upscaler)},
             {"ray_tracing", kRayTracingChoices.name(features.ray_tracing)},
             {"hdr", kSwitchChoices.name(features.hdr)},
-            {"temporal_aa", kSwitchChoices.name(features.temporal_aa)}};
+            {"temporal_aa", kSwitchChoices.name(features.temporal_aa)},
+            {"shadow_distance",
+             std::to_string(std::lround(std::clamp(
+                 features.shadow_distance_m, kMinShadowDistanceRow, kMaxShadowDistanceRow)))}};
 }
 
 [[nodiscard]] inline bool IsGraphicsFeature(std::string_view key) {
     return key == "backend" || key == "upscaler" || key == "ray_tracing" || key == "hdr" ||
-           key == "temporal_aa";
+           key == "temporal_aa" || key == "shadow_distance";
 }
 
 // Leaves the features unchanged for an unknown key or value.
@@ -82,6 +93,16 @@ GraphicsFeatureValues(const luminumbra::core::GraphicsFeatures& features) {
         return kSwitchChoices.parse(value, features.hdr);
     if (key == "temporal_aa")
         return kSwitchChoices.parse(value, features.temporal_aa);
+    if (key == "shadow_distance") {
+        double metres = 0.0;
+        const auto* end = value.data() + value.size();
+        const auto parsed = std::from_chars(value.data(), end, metres);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || !(metres >= kMinShadowDistanceRow) ||
+            !(metres <= kMaxShadowDistanceRow))
+            return false;
+        features.shadow_distance_m = metres;
+        return true;
+    }
     return false;
 }
 
@@ -102,6 +123,8 @@ GraphicsFeatureValues(const luminumbra::core::GraphicsFeatures& features) {
             return "temporal_aa";
         case ShadowResolution:
             return "shadow_resolution";
+        case ShadowDistance:
+            return "shadow_distance";
         case ViewDistance:
             return "far_terrain_radius_m";
         case RenderScale:
@@ -165,6 +188,9 @@ BuildGraphicsRows(const luminumbra::core::AdapterCapabilities& adapter,
           std::exchange(missing, {}),
           2,
           "Temporal anti-aliasing is turned off for this run.");
+    if (!adapter.adjustable_shadow_distance)
+        rows["shadow_distance"] = {.locked = true,
+                                   .reason = "Shadow distance is fixed with this renderer."};
     rows[std::string(kLatencyRow)] = {
         .locked = true, .reason = "Latency reduction is unavailable with this renderer."};
 

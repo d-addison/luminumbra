@@ -1,3 +1,5 @@
+#include "luminumbra_client/core/HardwareInfo.h"
+#include "luminumbra_client/ui/FarWorldSettingMessage.h"
 #include "luminumbra_client/ui/GraphicsSettingsState.h"
 #include "luminumbra_client/ui/TgaTexture.h"
 #include "luminumbra_common/core/SystemConfig.h"
@@ -320,6 +322,66 @@ TEST(GraphicsSettingsState, SupportedFeatureEditsApplyAndDefaultsRestoreThem) {
     ASSERT_TRUE(Apply(state, adapter));
     EXPECT_TRUE(state.Display().effective.values.taau);
     EXPECT_EQ(state.Settings().features, GraphicsFeatures{});
+}
+
+TEST(GraphicsSettingsState, ShadowDistanceScalesTheCascadesOnlyWhereItIsAdjustable) {
+    const auto adapter = ClientGraphicsCapabilities({}, true);
+    GraphicsSettingsState state({}, {});
+    ASSERT_TRUE(Apply(state, adapter));
+    EXPECT_FALSE(state.Display().rows.contains("shadow_distance"));
+    EXPECT_EQ(GraphicsFeatureValues(state.Display().features).at("shadow_distance"), "250");
+    for (const char* refused : {"49", "251", "nan", "far", "100m", ""})
+        EXPECT_FALSE(state.Stage(Feature("shadow_distance", refused))) << refused;
+    ASSERT_TRUE(state.Stage(Feature("shadow_distance", "100")));
+    ASSERT_TRUE(Apply(state, adapter));
+    const auto& splits = state.Display().effective.values.shadow_splits_m;
+    EXPECT_DOUBLE_EQ(splits.front(), 0.1);
+    EXPECT_NEAR(splits[1], 6.05, 0.02);
+    EXPECT_DOUBLE_EQ(splits.back(), 100.0);
+
+    auto fixed = adapter;
+    fixed.adjustable_shadow_distance = false;
+    ASSERT_TRUE(Apply(state, fixed));
+    EXPECT_TRUE(state.Display().rows.at("shadow_distance").locked);
+    EXPECT_FALSE(state.Display().rows.at("shadow_distance").reason.empty());
+    EXPECT_FALSE(state.Stage(Feature("shadow_distance", "150")));
+}
+
+TEST(GraphicsSettingsState, LiveMenuBackgroundIsASavedSwitch) {
+    GraphicsSettingsState state({}, {});
+    AdapterCapabilities adapter;
+    adapter.gl = adapter.compute = adapter.temporal_aa = true;
+    EXPECT_FALSE(state.Stage(Override("live_menu_preview", 0.0)));
+    ASSERT_TRUE(state.Stage(Override("live_menu_preview", false)));
+    ASSERT_TRUE(Apply(state, adapter));
+    EXPECT_FALSE(state.Display().effective.values.live_menu_preview);
+}
+
+TEST(FarWorldSettingMessage, SpeaksOnlyWhenTheDetailedFarViewWasRefused) {
+    using namespace Luminumbra::Rendering;
+    FarWorldSelection selection{.requested = FarWorldMode::Ladder,
+                                .effective = FarWorldMode::Ladder};
+    EXPECT_TRUE(FarWorldSettingMessage(selection).empty());
+    selection.effective = FarWorldMode::Legacy;
+    for (const auto quiet : {FarWorldRefusal::None,
+                             FarWorldRefusal::PreviewOverride,
+                             FarWorldRefusal::OffscreenSuppressed}) {
+        selection.refusal = quiet;
+        EXPECT_TRUE(FarWorldSettingMessage(selection).empty());
+    }
+    for (int value = 1; value <= static_cast<int>(FarWorldRefusal::HostAttachFailed); ++value) {
+        selection.refusal = static_cast<FarWorldRefusal>(value);
+        if (selection.refusal == FarWorldRefusal::PreviewOverride ||
+            selection.refusal == FarWorldRefusal::OffscreenSuppressed)
+            continue;
+        EXPECT_NE(FarWorldSettingMessage(selection).find("Detailed far view is off"),
+                  std::string::npos)
+            << value;
+    }
+    selection.refusal = FarWorldRefusal::BackendUnavailable;
+    EXPECT_NE(FarWorldSettingMessage(selection).find("graphics driver"), std::string::npos);
+    selection.requested = FarWorldMode::Legacy;
+    EXPECT_TRUE(FarWorldSettingMessage(selection).empty());
 }
 
 TEST(GraphicsSettingsState, ASavedUnsupportedFeatureShowsWhatReallyRuns) {

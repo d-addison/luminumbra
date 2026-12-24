@@ -1834,6 +1834,11 @@ void RmlUiManager::PopulateGraphicsForm(Rml::ElementDocument* document) {
                                                                               : "full");
     for (const auto& [key, value] : GraphicsFeatureValues(display.features))
         SetControlValue(document->GetElementById("graphics_" + key), value);
+    SetValueLabel(document,
+                  "graphics_shadow_distance_value",
+                  std::to_string(std::lround(display.features.shadow_distance_m)));
+    SetControlValue(document->GetElementById("graphics_live_menu_preview"),
+                    values.live_menu_preview ? "on" : "off");
     const auto enable = [](Rml::Element* element, bool enabled) {
         if (enabled)
             element->RemoveAttribute("disabled");
@@ -2000,7 +2005,7 @@ void RmlUiManager::BindSettingsListeners(Rml::ElementDocument* document) {
                     edit.value = text;
                 } else if (edit.key == "grass_enabled" || edit.key == "terrain_near_refinement" ||
                            edit.key == "texture_overlay" || edit.key == "mip_debug" ||
-                           edit.key == "shared_tree_impostors") {
+                           edit.key == "shared_tree_impostors" || edit.key == "live_menu_preview") {
                     if (text != "on" && text != "off")
                         return;
                     edit.value = text == "on";
