@@ -650,8 +650,9 @@ Rows 12–14 exist behind `LUMINUMBRA_ENABLE_DILIGENT`, in
   scene textures: terrain, models, characters, materials and fields. The sky tables and the
   readback ring also live there. So do the baked atlases of distant trees and the far
   terrain driver. Nothing in production uses the per-frame arena, which stays on OpenGL.
-- Row 16 is partial. Capability reports and the vendor list exist. The hardware runs and
-  the qualification fixtures do not.
+- Row 16 is partial. Capability reports, the vendor list and the qualification fixture
+  `tools/qualify/native_backend.py` exist. No card has a recorded run, and the fixture's
+  image limits wait for approval.
 - `VulkanGlsl` rewrites the OpenGL sources in memory, so parity can be proven before
   row 11. Row 11's compiled families replace it.
 

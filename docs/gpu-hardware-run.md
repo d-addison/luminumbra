@@ -50,68 +50,59 @@ below cover the composed frame, so record both.
 
 ## Client runs {#client-runs}
 
-These three runs use the client itself. Build it, then set the common arguments. Each
-run makes a new world in its own save folder and writes one image. The game files come
-from the checkout, so start the client there.
+One command runs the client itself through every scene with both backends. It compares
+the images, checks the logs and writes one row of the hardware matrix. Start it from a
+clean checkout of the commit that you built.
 
 ```sh
 cmake --build --preset release --target luminumbra_client_app -j 4
 CLIENT=$(find build/release -name luminumbra_client_app.exe)
-run() { # run NAME BACKEND EXTRA...
-  name=$1; backend=$2; shift 2
-  mkdir -p "evidence/$name/save"
-  LUMIN_RHI=$backend LUMIN_GL_DEBUG=1 "$CLIENT" --runtime-root "$PWD" \
-    --save-root "$PWD/evidence/$name/save" --runtime-artifact-dir "$PWD/evidence/$name" \
-    --auto-create-world --auto-enter-world --world-preset default --no-audio \
-    --no-menu-backdrop --window-mode windowed --resolution 1280x720 \
-    --timelapse-frames 1 --timelapse-settle 60 --timelapse-ticks 1 \
-    --timelapse-dir "$PWD/evidence/$name/frames" "$@" > "evidence/$name/log.txt" 2>&1
-  echo "$name exit=$?"
-}
+python -B tools/qualify/native_backend.py --client "$CLIENT" --passes "$P" \
+  --vendor 0x10DE --out ../backend-nvidia --visible-restart
 ```
 
-`LUMIN_GL_DEBUG=1` turns on the Vulkan validation layer. Move `settings.json` out of
-`%APPDATA%\Luminumbra` first if it exists, because saved settings change the picture.
+`--out` must be a new folder outside the checkout. Each client has its own settings and
+save folders in there, so your own settings and worlds are neither used nor changed. All
+windows stay hidden except those of `--visible-restart`. Leave that option out if no
+window may open. The row then lists the restart as not run.
 
-**Distant land (Ladder).** The shipped configuration asks for it. The software driver
-cannot finish loading it in time, so only a real card shows this frame.
+| Part | What it shows |
+| --- | --- |
+| `first-light`, `noon`, `night`, `rain`, `snow` | The composed frame with distant land (Ladder) |
+| `noon-low`, `noon-ultra` | The lowest and the highest quality |
+| `noon-large` | 1920 by 1080 instead of 1280 by 720 |
+| `noon-legacy` | The older distant land |
+| `screens` | Menus, settings and the HUD |
+| Lost device | A hidden client stops with an error |
+| No driver | The client says why Vulkan failed and draws with OpenGL |
+| `--visible-restart` | After a lost device a second client starts on OpenGL |
+| `--passes` | Single passes, resizing and recovery |
 
-```sh
-run ladder-vulkan vulkan --hidden-window
-run ladder-opengl gl --hidden-window
-```
+`--scenes noon night` runs only those scenes, and the row lists the others.
 
-**Daylight.** Time 0 is noon. The zero step holds it there.
+The command exits with 0 only if all of this holds:
 
-```sh
-run day-vulkan vulkan --hidden-window --timelapse-tod 0 --timelapse-daystep 0
-run day-opengl gl --hidden-window --timelapse-tod 0 --timelapse-daystep 0
-```
+- Every Vulkan run was really on Vulkan, on a card of that vendor, with the validation
+  layer loaded and without one message.
+- Distant land ran in the mode that the scene asked for.
+- Each scene gave its images in the right size, and none is blank.
+- Vulkan and OpenGL agree within the limits, and so do two runs of OpenGL.
+- No flipped or shifted copy of an image fits better than the image itself.
 
-Check these four runs:
+`row.json` has the adapter, driver, feature bits, memory, host, scenes, differences and
+failures. `views` has both images of each scene and their difference, eight times
+brighter. Look at them, because the limits are **proposed**. They come from software
+drivers and need approval after the first run on a card.
 
-- Each exits with 0 and leaves one image in `frames`.
-- The log of a Vulkan run says `Graphics backend requested=vulkan effective=vulkan` and
-  has no validation message.
-- The log says `Far world: requested=ladder effective=ladder`.
-- The Vulkan image matches the OpenGL image of the same name.
+On Windows, close the second window of `--visible-restart` by hand.
 
 **Ground detail.** `StaysAsSharpWithExplicitGradients` in `rhi_vulkan_pass_test` checks
 grazing angles only on a graphics card. Mesa's software Vulkan driver ignores anisotropic filtering when a shader
 gives its own gradients, as the ground shader does, so the ground and grass there are
 slightly softer than with OpenGL. The images from a graphics card must not differ this way.
 
-**Lost device.** This run opens a visible window, because a hidden client does not start
-itself again. After 2000 frames the client treats its Vulkan device as lost.
-
-```sh
-LUMIN_RHI_LOSE_AFTER=2000 LUMIN_RHI=vulkan "$CLIENT" --runtime-root "$PWD" \
-  --save-root "$PWD/evidence/lost-save" --runtime-artifact-dir "$PWD/evidence/lost" \
-  --auto-create-world --auto-enter-world --world-preset default --no-audio \
-  --window-mode windowed --resolution 1280x720 2>&1 | tee evidence/lost.txt
-```
-
-The log has to say `The Vulkan device is lost: LUMIN_RHI_LOSE_AFTER asked for it` and
-then `Starting again with OpenGL`. A second window opens and its log says
-`effective=gl`. Close that window by hand. The arguments are passed on, so the second
-client makes another world. The first one has to be in `evidence/lost-save`.
+**Other hosts.** A row counts for one adapter, driver and host. Windows, Linux and Proton
+each need their own. Under Proton add `--host proton`. The row calls a run on a software
+or translated driver by that name and fails it, because such a run says nothing about a
+card. To rehearse the command without a card, use `--software`. It takes smaller images
+and the older distant land, which a software driver can finish.
