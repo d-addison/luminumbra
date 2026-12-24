@@ -82,8 +82,8 @@ private:
     std::size_t m_record_bytes = 0;
 };
 
-// The values of one declared component, by stable entity identity. They stay while a
-// creature's region sleeps, so the owner must remove the values of an entity that is gone.
+// The values of one declared component, by stable entity identity. A session removes the
+// values of an entity that is gone for good.
 class DeclaredComponent {
 public:
     // One value for each declared field, in that order.
@@ -118,6 +118,7 @@ private:
     Validate(const void* state, std::span<const ComponentRecord> records, std::string& reason);
     static void
     Decode(void* state, entt::registry&, std::span<const ComponentRecord> records) noexcept;
+    static void Forget(void* state, std::uint64_t entity) noexcept;
 
     const ComponentDeclaration m_declaration;
     std::map<std::uint64_t, Row> m_rows;

@@ -197,6 +197,17 @@ TEST(DeclaredComponentTest, ChangesAreCheckedAndAllOrNothing) {
     EXPECT_TRUE(fire.Add(6));
 }
 
+TEST(DeclaredComponentTest, ForgetsAnEntityThatIsGone) {
+    DeclaredComponent fire(Declared(kFire));
+    ASSERT_TRUE(fire.Add(2));
+    ASSERT_TRUE(fire.Add(9));
+    const auto registry = Registry(fire);
+    registry.Forget(9);
+    registry.Forget(9);
+    ASSERT_EQ(fire.rows().size(), 1u);
+    EXPECT_TRUE(fire.rows().contains(2));
+}
+
 TEST(DeclaredComponentTest, BytesArePinnedAndRoundTrip) {
     DeclaredComponent fire(Declared(kFire));
     ASSERT_TRUE(fire.Add(7));

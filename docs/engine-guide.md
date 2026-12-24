@@ -475,9 +475,11 @@ A module can add its own values to entities and have the engine carry them. List
   `validate_with_state` in place of `validate`; it also gets the codec's state.
 
 A record names its entity by `SimulationIdentityComponent::id` or
-`CreatureRegionComponent::persistent_id`, never by an `entt` handle. The engine removes
-a creature from the registry while its region sleeps. To keep a value through that,
-store it in the module's own state by identity, not only as an `entt` component.
+`CreatureRegionComponent::persistent_id`, never by an `entt` handle. A creature stays in
+the registry while its region sleeps, so its values stay too. If a module keeps values in
+its own state by identity, set `forget`. The engine calls it when a plant, a creature, a
+container or a ground object is gone for good, so that no value outlives its entity. An
+`entt` component goes away with its entity and does not need it.
 
 `required` decides what the values are:
 
@@ -556,8 +558,8 @@ fit in a save is refused when it loads, not when a world has grown.
 
 `ComponentDeclaration::Parse` reads the file. `DeclaredComponent` keeps the values by
 entity identity, and its `Codec()` goes into `SessionModule::components`. Keep that object
-while the module is registered. Remove the values of an entity that is gone for good: the
-engine cannot tell it from a creature whose region sleeps.
+while the module is registered. The session removes the values of an entity that is gone
+for good.
 
 The codec version is a hash of the whole declaration, except spaces and key order. After
 any change, even to a default, the engine treats older values as another version (see the

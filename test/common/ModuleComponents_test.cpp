@@ -426,6 +426,43 @@ TEST_F(ModuleComponentTest, WorldsWithoutValuesKeepTheirBytes) {
     EXPECT_FALSE(registered.contains(P::kComponentStatePath));
 }
 
+TEST_F(ModuleComponentTest, ValuesLeaveWithTheirEntity) {
+    using Identity = Luminumbra::Components::SimulationIdentityComponent;
+    Values warmth, plain;
+    auto codec = Codec(warmth, "camp.warmth");
+    codec.forget = [](void* state, std::uint64_t entity) noexcept {
+        static_cast<Values*>(state)->erase(entity);
+    };
+    auto session = Session();
+    // Without the callback a module keeps the value, as before.
+    ASSERT_EQ(session->RegisterModule("camp", Module({codec, Codec(plain, "camp.plain")})),
+              SessionModuleResult::Ok);
+    auto& entities = session->GetRegistry();
+    const auto kept = Luminumbra::TestSupport::ClockTestPlant(entities, {8, 20, 8});
+    const auto felled = Luminumbra::TestSupport::ClockTestPlant(entities, {9, 20, 8});
+    const auto kept_id = entities.get<Identity>(kept).id;
+    const auto felled_id = entities.get<Identity>(felled).id;
+    const auto object = session->SpawnGroundObject(7, 5200, 0, -1500, 3, 0);
+    ASSERT_NE(object, 0u);
+    warmth = {{kept_id, "warm"}, {felled_id, "hot"}, {object, "ember"}};
+    plain = warmth;
+
+    entities.destroy(felled);
+    EXPECT_EQ(warmth, (Values{{kept_id, "warm"}, {object, "ember"}}));
+    for (int tick = 0; tick < 3; ++tick) {
+        EXPECT_TRUE(warmth.contains(object));
+        ASSERT_EQ(session->TickSimulation(session->GetSimulationClock().fixed_dt()), 1u);
+        ASSERT_FALSE(session->GetRegionSchedulerFault());
+    }
+    ASSERT_TRUE(session->GetGroundObjects().objects().empty());
+    EXPECT_EQ(warmth, (Values{{kept_id, "warm"}}));
+    EXPECT_EQ(plain.size(), 3u);
+
+    // Closing the session is not the end of its entities.
+    session.reset();
+    EXPECT_EQ(warmth.size(), 1u);
+}
+
 TEST_F(ModuleComponentTest, CheckpointsCarryValuesAndRefuseAnotherSchema) {
     Values warmth{{7, "warm"}};
     auto host = Session(false);
