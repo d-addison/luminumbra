@@ -14,7 +14,7 @@
 namespace Luminumbra::Net {
 
 // Changes whenever a join frame or its meaning changes.
-inline constexpr std::uint16_t kSessionJoinVersion = 2;
+inline constexpr std::uint16_t kSessionJoinVersion = 3;
 inline constexpr std::size_t kMaxSessionPlayers = 64;
 inline constexpr std::size_t kMaxJoinPieceBytes = 64u * 1024u;
 inline constexpr std::size_t kMaxJoinCheckpointBytes = 128u * 1024u * 1024u;
@@ -56,6 +56,8 @@ enum class SessionJoinRefusal : std::uint8_t {
     Closed,
     // The link has no encryption and reaches beyond the local network.
     Unprotected,
+    // One side has another rock content pack, or none.
+    RockKit,
 };
 [[nodiscard]] const char* DescribeSessionJoinRefusal(SessionJoinRefusal refusal);
 
@@ -70,6 +72,9 @@ struct SessionJoinRequest {
     std::uint16_t version = kSessionJoinVersion;
     // Covers the build, content and configuration that the checkpoint depends on.
     std::uint64_t fingerprint = 0;
+    // Digest of the rock content pack, zero without one. The fingerprint covers it too;
+    // the separate value lets the host name the cause.
+    std::uint64_t rock_kit = 0;
     // Zero for a first join. The rest only applies to a reconnect.
     // The host answers it with a Challenge, and the player that with a Proof.
     std::uint64_t player = 0;

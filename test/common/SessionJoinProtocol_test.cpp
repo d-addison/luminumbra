@@ -56,6 +56,7 @@ auto With(bool (*decode)(std::span<const std::uint8_t>, Message&)) {
 
 TEST(SessionJoinProtocolTest, EveryMessageRoundTripsAndRefusesOtherLengths) {
     const SessionJoinRequest request{.fingerprint = 11,
+                                     .rock_kit = 15,
                                      .player = 12,
                                      .nonce = Credential(),
                                      .completed_tick = 13,
@@ -65,6 +66,7 @@ TEST(SessionJoinProtocolTest, EveryMessageRoundTripsAndRefusesOtherLengths) {
     SessionJoinRequest request_out;
     ASSERT_TRUE(DecodeSessionJoinRequest(frame, request_out));
     EXPECT_EQ(request_out.fingerprint, 11u);
+    EXPECT_EQ(request_out.rock_kit, 15u);
     EXPECT_EQ(request_out.player, 12u);
     EXPECT_EQ(request_out.nonce, Credential());
     EXPECT_EQ(request_out.completed_tick, 13u);

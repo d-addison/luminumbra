@@ -20,6 +20,7 @@ using Luminumbra::TestSupport::LinkFaults;
 using Luminumbra::TestSupport::LinkState;
 
 constexpr std::uint64_t kFingerprint = 0xF00D;
+constexpr std::uint64_t kRockKit = 0x20CC;
 
 // A small deterministic world. Its hash covers every value, so a missed or repeated record
 // shows up at once.
@@ -159,6 +160,7 @@ protected:
     bool checkpoint_fails = false;
     bool spawn_ready = true;
     std::uint64_t verify_every = 3;
+    std::uint64_t player_rock_kit = kRockKit;
     std::optional<std::pair<int, JoinCheckpoint>> encoding;
     // Every event the host published, to look for duplicates.
     std::vector<SessionEvent> events;
@@ -166,6 +168,7 @@ protected:
 
     void SetUp() override {
         config.fingerprint = kFingerprint;
+        config.rock_kit = kRockKit;
         config.limits.players = 4;
         config.limits.piece_bytes = 1000;
         config.limits.stall_ticks = 120;
@@ -224,6 +227,7 @@ protected:
         client.link->faults = faults;
         SessionJoinClientConfig settings;
         settings.fingerprint = fingerprint;
+        settings.rock_kit = player_rock_kit;
         settings.resume = std::move(resume);
         client.join = std::make_unique<SessionJoinClient>(
             std::make_shared<LinkEnd>(client.link, 1), settings, client.Hooks());
@@ -382,6 +386,23 @@ TEST_F(SessionJoinTest, LimitsConcurrentTransfersAndOpenConnections) {
     ASSERT_NO_FATAL_FAILURE(Steps(160));
     EXPECT_FALSE(extra->open[0]);
     EXPECT_EQ(host->status().connections, 0u);
+}
+
+TEST_F(SessionJoinTest, AnotherRockKitIsNamedAsTheCause) {
+    Start();
+    auto& client = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(client); }));
+    // Another kit also changes the fingerprint. The answer still names the kit.
+    std::vector<Client*> refused;
+    for (const std::uint64_t kit : {kRockKit + 1, std::uint64_t{0}}) {
+        player_rock_kit = kit;
+        refused.push_back(&Join({}, kFingerprint + 1));
+        refused.push_back(&Return(client, client.join->resume(), {}, kFingerprint + 1));
+    }
+    ASSERT_NO_FATAL_FAILURE(Steps(10));
+    for (const auto* attempt : refused)
+        EXPECT_EQ(attempt->join->refusal(), SessionJoinRefusal::RockKit);
+    EXPECT_TRUE(Active(client));
 }
 
 TEST_F(SessionJoinTest, IncompatiblePeersAreRefusedBeforeACheckpoint) {
@@ -763,6 +784,7 @@ TEST_F(SessionJoinTest, AReturnChecksTheHostToo) {
         victim.link = std::make_shared<LinkState>();
         SessionJoinClientConfig settings;
         settings.fingerprint = kFingerprint;
+        settings.rock_kit = kRockKit;
         settings.resume = resume;
         victim.join = std::make_unique<SessionJoinClient>(
             std::make_shared<LinkEnd>(victim.link, 1), settings, victim.Hooks());
@@ -788,6 +810,7 @@ TEST_F(SessionJoinTest, PublicPlaintextLinksNeedPermissionAtBothEnds) {
     Client client;
     SessionJoinClientConfig settings;
     settings.fingerprint = kFingerprint;
+    settings.rock_kit = kRockKit;
     const auto connect = [&] {
         client.join = std::make_unique<SessionJoinClient>(
             std::make_shared<LinkEnd>(link, 1), settings, client.Hooks());

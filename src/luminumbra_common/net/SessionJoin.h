@@ -81,6 +81,7 @@ struct SessionJoinHostHooks {
 
 struct SessionJoinHostConfig {
     std::uint64_t fingerprint = 0;
+    std::uint64_t rock_kit = 0;
     // Players below this id belong to the host. Joining players get ids from here on.
     std::uint64_t first_player = 2;
     std::size_t host_players = 1;
@@ -245,6 +246,7 @@ struct SessionResume {
 
 struct SessionJoinClientConfig {
     std::uint64_t fingerprint = 0;
+    std::uint64_t rock_kit = 0;
     // Set for a return. apply then continues the player's own world when the host still has
     // the records it missed. Otherwise restore replaces that world.
     std::optional<SessionResume> resume;

@@ -155,6 +155,8 @@ const char* DescribeSessionJoinRefusal(SessionJoinRefusal refusal) {
             return "the connection closed";
         case SessionJoinRefusal::Unprotected:
             return "the connection has no encryption and leaves the local network";
+        case SessionJoinRefusal::RockKit:
+            return "the rock content pack does not match the session";
     }
     return "unknown refusal";
 }
@@ -170,6 +172,7 @@ SessionFrame EncodeSessionJoinRequest(const SessionJoinRequest& message) {
     Writer out(SessionJoinTag::Request);
     out.put(message.version);
     out.put(message.fingerprint);
+    out.put(message.rock_kit);
     out.put(message.player);
     out.bytes(message.nonce);
     out.put(message.completed_tick);
@@ -184,6 +187,7 @@ bool DecodeSessionJoinRequest(Bytes frame, SessionJoinRequest& out) {
     if (in.ok() && out.version != kSessionJoinVersion)
         return true;
     out.fingerprint = in.get<std::uint64_t>();
+    out.rock_kit = in.get<std::uint64_t>();
     out.player = in.get<std::uint64_t>();
     in.secret(out.nonce);
     out.completed_tick = in.get<std::uint64_t>();
@@ -230,7 +234,7 @@ bool DecodeSessionJoinRefuse(Bytes frame, SessionJoinRefusal& out) {
     const auto value = in.get<std::uint8_t>();
     out = static_cast<SessionJoinRefusal>(value);
     return in.end() && value != 0 &&
-           value <= static_cast<std::uint8_t>(SessionJoinRefusal::Unprotected);
+           value <= static_cast<std::uint8_t>(SessionJoinRefusal::RockKit);
 }
 
 SessionFrame EncodeSessionJoinPiece(std::uint32_t attempt, std::uint32_t index, Bytes bytes) {

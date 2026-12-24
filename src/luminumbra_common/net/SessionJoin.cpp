@@ -155,6 +155,8 @@ bool SessionJoinHost::Challenge(Connection& connection, const SessionFrame& fram
         return refuse(SessionJoinRefusal::Protocol);
     if (request.version != kSessionJoinVersion)
         return refuse(SessionJoinRefusal::Version);
+    if (request.rock_kit != m_config.rock_kit)
+        return refuse(SessionJoinRefusal::RockKit);
     if (request.fingerprint != m_config.fingerprint)
         return refuse(SessionJoinRefusal::Incompatible);
     if (request.player == 0) {
@@ -620,6 +622,7 @@ SessionJoinClient::SessionJoinClient(std::shared_ptr<ILockstepTransport> link,
         config.buffered_ticks == 0 || config.resend_polls == 0)
         throw std::invalid_argument("Invalid session join client");
     m_request.fingerprint = config.fingerprint;
+    m_request.rock_kit = config.rock_kit;
     if (config.resume) {
         m_request.player = config.resume->player;
         m_request.nonce = MakeSessionSecret();

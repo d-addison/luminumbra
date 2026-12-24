@@ -45,7 +45,9 @@ bool SessionGuest::Connect(std::shared_ptr<Net::ILockstepTransport> link,
     config.resume = m_join ? m_join->resume() : std::nullopt;
     if (!Prepare())
         return false;
-    config.fingerprint = (m_world ? *m_world : *m_candidate).SessionFingerprint();
+    auto& runner = m_world ? *m_world : *m_candidate;
+    config.fingerprint = runner.SessionFingerprint();
+    config.rock_kit = runner.Session()->RockKitDigest();
     try {
         m_join = std::make_unique<Net::SessionJoinClient>(
             std::move(link),
