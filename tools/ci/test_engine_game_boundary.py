@@ -218,7 +218,8 @@ ENGINE_PARTS = {
     "luminumbra_server_engine": {"luminumbra_engine", "luminumbra_profiler"},
     "luminumbra_client_engine": {
         "luminumbra_engine", "luminumbra_profiler", "luminumbra_matlib", "luminumbra_rhi_startup",
-        "luminumbra_reverb", "luminumbra_gameinput", "kit_texture", "lod_deviation", "meshoptimizer", "rmlui",
+        "luminumbra_reverb", "luminumbra_steam_audio", "luminumbra_gameinput", "kit_texture", "lod_deviation",
+        "meshoptimizer", "rmlui",
         "glfw", "miniaudio", "soil2", "glad", "Jolt::Jolt", "spdlog", "glm", "nlohmann_json", "imgui",
         "stb_headers", "winmm"},
 }

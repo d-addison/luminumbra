@@ -3,7 +3,6 @@
 #include "AudioSpatialCluster.h"
 #include "app/WorldContentKit.h"
 #include "audio/DiffuseReverb.h"
-#include "audio/EnvironmentalAudioModel.h"
 #include "audio/MiniaudioOutputDevice.h"
 #include "audio/PropAudio.h"
 #include "audio/SampleRamp.h"
