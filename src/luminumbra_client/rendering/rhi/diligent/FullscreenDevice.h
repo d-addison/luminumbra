@@ -98,6 +98,7 @@ public:
 
     std::unique_ptr<RegionMesh> create_region(std::span<const VoxelVertex>,
                                               std::span<const u32>) override;
+    void create_far_driver(std::unique_ptr<FarVolumeGpuDriver>&) override;
 
     // Sources with their includes expanded. False leaves the program unknown.
     bool add_program(ProgramHandle program,

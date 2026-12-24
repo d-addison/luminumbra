@@ -79,7 +79,8 @@ public:
     virtual TextureHandle create_image(const ImageDesc& desc, const char* label) = 0;
     // The contents start undefined, as on OpenGL. An image never changes its size: whoever
     // resizes one makes another, and the handle of the old one is no longer valid.
-    virtual TextureHandle create_texture(const TextureDesc& desc, const char* label) = 0;
+    virtual TextureHandle
+    create_texture(const TextureDesc& desc, const char* label, std::uint32_t levels = 1) = 0;
     virtual TextureHandle create_layers(const LayeredImage& desc, const char* label) = 0;
     virtual DepthHandle create_depth(const RenderbufferDesc& desc, const char* label) = 0;
     // Keeps the images alive, but not their handles.

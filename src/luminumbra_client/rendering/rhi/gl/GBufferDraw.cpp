@@ -12,6 +12,7 @@
 #include "../../passes/StaticDrawPass.h"
 #include "../DrawResources.h"
 #include "../GraphicsDevice.h"
+#include "../PassResources.h"
 #include "../Program.h"
 #include "../SceneDraw.h"
 #include "Compute.h"
@@ -1188,6 +1189,11 @@ void finish_gbuffer() {
 void ImpostorAtlasTextures::discard() {
     if (albedoTex || normalTex)
         DeleteImpostorTextures(std::exchange(albedoTex, 0), std::exchange(normalTex, 0));
+    for (auto* image : {&albedoImage, &normalImage}) {
+        const auto old = std::exchange(*image, {});
+        if (auto* device = Rhi::PassResources::owner(old))
+            device->release(old);
+    }
 }
 
 void Rhi::ImpostorImages::retire(RenderResourceRegistry& resources) {
@@ -1201,12 +1207,22 @@ Rhi::ImpostorImages
 ImpostorAtlasTextures::adopt(RenderResourceRegistry& resources, u32 side, const std::string& part) {
     using Rhi::Gl::Resources;
     Rhi::ImpostorImages images;
+    const auto suffix = part.empty() ? std::string{} : "_" + part;
     try {
+        if (albedoImage || normalImage) {
+            if (!drawable() || !side || !ValidTreeAtlasGrid(side, grid) ||
+                albedoImage == normalImage || imageSide != side)
+                throw std::invalid_argument("Invalid baked impostor atlas");
+            images.albedo = resources.adopt_square(
+                "tree_impostor_albedo" + suffix, albedoImage, side, imagePacked);
+            images.normal = resources.adopt_square(
+                "tree_impostor_normal" + suffix, normalImage, side, imagePacked);
+            return images;
+        }
         if (!drawable() || !side || !ValidTreeAtlasGrid(side, grid) || albedoTex == normalTex ||
             static_cast<u32>(Rhi::atlas_side(albedoTex)) != side ||
             static_cast<u32>(Rhi::atlas_side(normalTex)) != side)
             throw std::invalid_argument("Invalid baked impostor atlas");
-        const auto suffix = part.empty() ? std::string{} : "_" + part;
         images.albedo = Resources::adopt_atlas_image(
             resources, ("tree_impostor_albedo" + suffix).c_str(), albedoTex, side);
         images.normal = Resources::adopt_atlas_image(

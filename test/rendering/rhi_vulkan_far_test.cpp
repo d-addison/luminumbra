@@ -323,8 +323,14 @@ protected:
 
     // Builds the tiles through the real queue and sends them to both devices.
     void settle(bool pooled) {
-        auto both = std::make_unique<BothDrivers>(
-            Rhi::make_far_volume_driver(), std::make_unique<FarVolumeVkDriver>(*vulkan, *draws));
+        auto reference = Rhi::make_far_volume_driver();
+        std::unique_ptr<FarVolumeGpuDriver> other;
+        { // As the client asks for one.
+            const Rhi::DeviceScope scope(*draws);
+            other = Rhi::make_far_volume_driver();
+        }
+        ASSERT_TRUE(dynamic_cast<FarVolumeVkDriver*>(other.get()));
+        auto both = std::make_unique<BothDrivers>(std::move(reference), std::move(other));
         drivers = both.get();
         drivers->pooled = pooled;
         land = std::make_unique<FarWorldRenderer>(FarWorldMode::Ladder);

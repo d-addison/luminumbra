@@ -51,7 +51,10 @@ public:
     bool prepare(ProgramHandle program, ComputeLayout layout, std::string& error) override;
     const ReflectedLayout& reflected(ProgramHandle program) override;
     TextureHandle create_image(const ImageDesc& desc, const char* label) override;
-    TextureHandle create_texture(const TextureDesc& desc, const char* label) override;
+    TextureHandle
+    create_texture(const TextureDesc& desc, const char* label, std::uint32_t levels = 1) override;
+    // A flat image that the device drew itself. It is read smoothly and has edges.
+    TextureHandle adopt(Diligent::ITexture& texture);
     DepthHandle create_depth(const RenderbufferDesc& desc, const char* label) override;
     TargetHandle create_target(const TargetImages& images) override;
     TargetHandle create_open_target() override;

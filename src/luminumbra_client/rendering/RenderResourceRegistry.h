@@ -117,6 +117,11 @@ public:
                                      std::string_view name,
                                      const Rhi::LayeredImage& image,
                                      const char* label);
+    // Takes over a square image that a device other than OpenGL already has, and empties the
+    // handle of the caller. Packed means BC7 with all levels, otherwise it is one of RGBA8.
+    // Throws if the name is in use or the image has no device.
+    Rhi::TextureHandle
+    adopt_square(const std::string& name, Rhi::TextureHandle& image, u32 side, bool packed);
     // Call before relinquishing the context. Imports remain the caller's
     // property. No token from the old context can address the next one.
     void reset();

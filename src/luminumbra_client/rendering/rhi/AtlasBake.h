@@ -8,6 +8,7 @@
 
 namespace Luminumbra::Rendering {
 struct ImpostorAtlasTextures;
+struct StaticModelTex;
 struct TreeBakeMaterials;
 struct Vertex;
 
@@ -21,6 +22,8 @@ struct AtlasInputs {
 AtlasInputs atlas_inputs(RenderResourceRegistry&, const TreeBakeMaterials&);
 // The textures a kit gives one part. Zero names give null handles.
 AtlasInputs atlas_page(RenderResourceRegistry&, std::size_t part, const std::array<u32, 3>& names);
+// The same from whichever device has the maps.
+AtlasInputs atlas_page(RenderResourceRegistry&, std::size_t part, const StaticModelTex& maps);
 
 struct AtlasPart {
     std::span<const Vertex> vertices;
@@ -73,7 +76,6 @@ public:
     struct Images {
         virtual ~Images() = default;
         virtual bool read_normal_rgb(std::span<u8> pixels, bool include_alpha) const = 0;
-        // Leaves the result without images if the pipeline cannot take them over.
         virtual void release_to(ImpostorAtlasTextures& result) = 0;
     };
     BakedAtlas();

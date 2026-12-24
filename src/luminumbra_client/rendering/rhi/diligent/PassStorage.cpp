@@ -108,7 +108,14 @@ TextureHandle PassStorage::create_image(const ImageDesc& desc, const char* label
     return {};
 }
 
-TextureHandle PassStorage::create_texture(const TextureDesc& desc, const char* label) {
+TextureHandle PassStorage::adopt(Diligent::ITexture& texture) {
+    const auto handle = handles_.insert<ResourceKind::Texture>(1, ViewDimension::Image2D);
+    images_.bind(handle, texture, Filter::Linear, Wrap::Clamp);
+    return handle;
+}
+
+TextureHandle
+PassStorage::create_texture(const TextureDesc& desc, const char* label, std::uint32_t levels) {
     if (!device_.loss().empty())
         return {};
     const auto dimension = desc.depth        ? ViewDimension::Volume3D
@@ -117,7 +124,7 @@ TextureHandle PassStorage::create_texture(const TextureDesc& desc, const char* l
     auto named = desc;
     named.debug_label = label;
     const auto handle = handles_.insert<ResourceKind::Texture>(1, dimension);
-    if (images_.create(handle, named))
+    if (images_.create(handle, named, levels))
         return handle;
     release(handle);
     return {};

@@ -126,6 +126,10 @@ FarVolumeVkDriver::FarVolumeVkDriver(DeviceVk& device, FullscreenDevice& draws)
     : device_(device)
     , draws_(draws) {}
 
+void FullscreenDevice::create_far_driver(std::unique_ptr<FarVolumeGpuDriver>& driver) {
+    driver = std::make_unique<FarVolumeVkDriver>(device_, *this);
+}
+
 FarVolumeVkDriver::~FarVolumeVkDriver() noexcept {
     // As on OpenGL: the tiles of another thread cannot be given back from here.
     if (!ValidContext())

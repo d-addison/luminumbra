@@ -17,6 +17,7 @@ struct VoxelVertex;
 }
 
 namespace Luminumbra::Rendering {
+class FarVolumeGpuDriver;
 class RenderResourceRegistry;
 
 namespace Rhi {
@@ -350,6 +351,8 @@ public:
     [[nodiscard]] virtual bool prepare_occlusion(TerrainStream&, const std::filesystem::path&) {
         return false;
     }
+    // Fills in what stores and draws distant land. OpenGL has its own and leaves it empty.
+    virtual void create_far_driver(std::unique_ptr<FarVolumeGpuDriver>&) {}
     // Null on OpenGL, which has its own, or if the memory could not be had.
     [[nodiscard]] virtual std::unique_ptr<ReadbackSlots> create_readback(std::size_t bytes,
                                                                          std::size_t slots) {

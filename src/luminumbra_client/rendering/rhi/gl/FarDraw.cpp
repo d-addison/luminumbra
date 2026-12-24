@@ -1260,7 +1260,11 @@ bool FarVolumeGlDriver::DrawPooledTile(const FarVolumePoolSlot& slot,
 
 namespace Rhi {
 std::unique_ptr<FarVolumeGpuDriver> make_far_volume_driver() {
-    return std::make_unique<FarVolumeGlDriver>();
+    std::unique_ptr<FarVolumeGpuDriver> driver;
+    current_device().create_far_driver(driver);
+    if (!driver)
+        driver = std::make_unique<FarVolumeGlDriver>();
+    return driver;
 }
 
 // Other devices keep no state between draws.

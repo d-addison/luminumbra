@@ -646,8 +646,8 @@ the only backend the client can run:
   when it is the one in use. It also takes float uploads, clears the transparency masks and
   holds the screen quads, the sky dome, the meshes of the terrain and the water, and the
   scene textures: terrain, models, characters, materials and fields. The sky tables and the
-  readback ring also live there. The baked atlases and the per-frame arena write to OpenGL
-  names directly and still need OpenGL.
+  readback ring also live there. So do the baked atlases of distant trees and the far
+  terrain driver. Nothing in production uses the per-frame arena, which stays on OpenGL.
 - Row 16 is partial. Capability reports and the vendor list exist. The hardware runs and
   the qualification fixtures do not.
 - `VulkanGlsl` rewrites the OpenGL sources in memory, so parity can be proven before

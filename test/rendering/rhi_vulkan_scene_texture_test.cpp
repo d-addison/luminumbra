@@ -1,7 +1,10 @@
 #include "../support/UniqueTempPath.h"
+#include "luminumbra_client/rendering/GBufferInstanceData.h"
 #include "luminumbra_client/rendering/PassShaderLayouts.h"
 #include "luminumbra_client/rendering/RenderContext.h"
 #include "luminumbra_client/rendering/TerrainLayers.h"
+#include "luminumbra_client/rendering/TreeAtlas.h"
+#include "luminumbra_client/rendering/TreeAtlasBake.h"
 #include "luminumbra_client/rendering/rhi/PassResources.h"
 #include "luminumbra_client/rendering/rhi/SceneTextures.h"
 #include "rhi_vulkan_pass_fixture.h"
@@ -66,6 +69,7 @@ protected:
         folder = std::filesystem::path(testing::TempDir()) /
                  (std::string("lumin_vulkan_textures_") + test->name());
         std::filesystem::create_directories(folder);
+        opengl_device = &Rhi::current_device();
         reference.emplace(registry);
         textures.emplace(own);
     }
@@ -158,14 +162,17 @@ protected:
     }
 
     // Draws one image across the target on both devices, at its own size and smaller.
-    void expect_same_picture(Rhi::TextureHandle expected, Rhi::TextureHandle actual) {
-        const auto path = folder / "page.frag";
-        std::ofstream(path, std::ios::trunc) << R"(#version 450 core
+    void
+    expect_same_picture(Rhi::TextureHandle expected, Rhi::TextureHandle actual, bool flat = false) {
+        const auto path = folder / (flat ? "flat.frag" : "page.frag");
+        std::ofstream(path, std::ios::trunc)
+            << "#version 450 core\n#define KIND "
+            << (flat ? "sampler2D\n#define AT vec2\n" : "sampler2DArray\n#define AT vec3\n") << R"(
 in vec2 TexCoords;
 layout(location = 0) out vec4 color;
-layout(binding = 0) uniform sampler2DArray u_page;
+layout(binding = 0) uniform KIND u_page;
 void main() {
-    vec3 at = vec3(TexCoords * vec2(2.5, 1.5) - 0.4, 0.0);
+    AT at = AT(vec3(TexCoords * vec2(2.5, 1.5) - 0.4, 0.0));
     color = gl_FragCoord.x < 8.0 ? texture(u_page, at) : textureLod(u_page, at, 1.5);
 }
 )";
@@ -174,7 +181,8 @@ void main() {
         ASSERT_TRUE(shader.IsValid());
         ExpectedLayout layout;
         layout.pass_name = "page";
-        layout.samplers = {{"u_page", SamplerType::Sampler2DArray, 0}};
+        layout.samplers = {
+            {"u_page", flat ? SamplerType::Sampler2D : SamplerType::Sampler2DArray, 0}};
         ASSERT_TRUE(shader.ValidateLayout(layout));
         ASSERT_NO_FATAL_FAILURE(add(shader));
         if (!target)
@@ -182,7 +190,8 @@ void main() {
         const auto draw = [&](Rhi::CommandEncoder& device,
                               RenderResourceRegistry& resources,
                               Rhi::TextureHandle page) {
-            const Rhi::SampledTexture inputs[] = {{"u_page", page}};
+            const Rhi::SampledTexture inputs[] = {
+                {"u_page", page, flat ? Rhi::ViewDimension::Image2D : Rhi::ViewDimension::Array2D}};
             return device.draw_fullscreen({.program = shader.handle(),
                                            .resources = resources,
                                            .target = shown,
@@ -204,6 +213,7 @@ void main() {
     RenderResourceRegistry own; // For Vulkan. The fixture has the one for OpenGL.
     std::optional<Rhi::SceneTextures> reference, textures;
     Rhi::TargetHandle shown;
+    Rhi::Device* opengl_device = nullptr;
 };
 
 TEST_F(RhiVulkanSceneTexture, LoadsTerrainAndReplacesItAtHalfSize) {
@@ -368,6 +378,51 @@ TEST_F(RhiVulkanSceneTexture, DrawsModelPagesOfBothKinds) {
     on_both([&](auto& images) {
         EXPECT_THROW((void)images.upload_model_page(wrong), std::invalid_argument);
     });
+}
+
+// The packed pictures of distant trees, from the first level or without the largest one.
+TEST_F(RhiVulkanSceneTexture, KeepsTheAtlasOfDistantTrees) {
+    if (!vulkan->snapshot().adapter.block_compression)
+        GTEST_SKIP() << "this device has no block compression";
+    TreeAtlasBake bake;
+    bake.albedo = page_map(StaticStorage::Bc7, StaticEncoding::Linear, 5);
+    bake.normal = page_map(StaticStorage::Bc7, StaticEncoding::Linear, 6);
+    bake.coverage.state = ImpostorCoverageState::Accepted;
+    bake.grid = 4;
+    bake.radius = 2;
+    for (const unsigned first : {0u, 1u}) {
+        SCOPED_TRACE(first);
+        const unsigned side = 16 >> first;
+        auto expected = bake.upload(first);
+        ASSERT_TRUE(expected.drawable()) << expected.error;
+        auto opengl = expected.adopt(registry, side);
+        const Rhi::DeviceScope scope(*draws);
+        auto uploaded = bake.upload(first);
+        ASSERT_TRUE(uploaded.drawable()) << uploaded.error;
+        EXPECT_FALSE(uploaded.albedoTex || uploaded.normalTex);
+        const auto albedo = uploaded.albedoImage;
+        auto trees = uploaded.adopt(own, side);
+        EXPECT_EQ(trees.albedo, albedo);
+        EXPECT_FALSE(uploaded.drawable()) << "the registry has the images now";
+        EXPECT_EQ(own.allocated_bytes(), 2 * TreeAtlasBytes(side));
+        {
+            const Rhi::DeviceScope back(*opengl_device);
+            ASSERT_NO_FATAL_FAILURE(expect_same_picture(opengl.albedo, trees.albedo, true));
+            ASSERT_NO_FATAL_FAILURE(expect_same_picture(opengl.normal, trees.normal, true));
+        }
+        // A second set under the same names goes away and leaves the first alone.
+        auto second = bake.upload(first);
+        const auto spare = second.normalImage;
+        EXPECT_THROW((void)second.adopt(own, side), std::logic_error);
+        EXPECT_FALSE(draws->texture(spare));
+        EXPECT_TRUE(own.valid(trees.normal));
+        auto wrong = bake.upload(first);
+        EXPECT_THROW((void)wrong.adopt(own, side * 2, "other"), std::invalid_argument);
+        trees.retire(own);
+        EXPECT_FALSE(draws->texture(albedo));
+        EXPECT_EQ(own.allocated_bytes(), 0u);
+        opengl.retire(registry);
+    }
 }
 
 TEST_F(RhiVulkanSceneTexture, KeepsMaterialsAndFields) {

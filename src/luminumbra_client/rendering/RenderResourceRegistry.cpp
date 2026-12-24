@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <limits>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <utility>
 
@@ -499,6 +500,23 @@ RenderResourceRegistry::create_ground(Rhi::PassResources& device, u32 vertices, 
     if (mesh)
         m_device_meshes.push_back(mesh);
     return mesh;
+}
+
+Rhi::TextureHandle RenderResourceRegistry::adopt_square(const std::string& name,
+                                                        Rhi::TextureHandle& image,
+                                                        u32 side,
+                                                        bool packed) {
+    if (owns_texture(name) || owns_renderbuffer(name))
+        throw std::logic_error("Duplicate image " + name);
+    if (!Rhi::PassResources::owner(image))
+        throw std::invalid_argument("No device has the image " + name);
+    OwnedTexture owned;
+    owned.desc.width = owned.desc.height = side;
+    owned.desc.format = packed ? Rhi::StorageFormat::BC7Unorm : Rhi::StorageFormat::RGBA8Unorm;
+    owned.handle = image;
+    owned.allocation_bytes = texture_allocation_bytes(owned.desc, packed ? 32u : 1u);
+    m_owned_textures.emplace(name, owned);
+    return std::exchange(image, {});
 }
 
 Rhi::TextureHandle RenderResourceRegistry::create_layers(Rhi::PassResources& device,

@@ -2054,6 +2054,12 @@ public:
     u32 static_model_surface_array() const {
         return m_scene_textures.static_model_surface_array();
     }
+    // Albedo, normal and surface, as passes take them.
+    std::array<Rhi::TextureHandle, 3> static_model_images() const {
+        return {m_scene_textures.model_albedo(),
+                m_scene_textures.model_normal(),
+                m_scene_textures.model_surface()};
+    }
     const StaticModelTex* static_model_tex(const std::string& mesh_path) const {
         const auto it = m_staticModelTextures.find(mesh_path);
         return it == m_staticModelTextures.end() ? nullptr : &it->second;

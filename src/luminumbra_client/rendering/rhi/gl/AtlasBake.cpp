@@ -3,6 +3,7 @@
 #include "../../ImpostorBake.h"
 #include "../../Mesh.h"
 #include "../../UploadBudget.h"
+#include "../PassResources.h"
 #include "KitTexture.h"
 #include "LegacyLabels.h"
 #include "Resources.h"
@@ -14,6 +15,7 @@
 #include <bit>
 #include <glad/glad.h>
 #include <limits>
+#include <span>
 #include <utility>
 
 namespace Luminumbra::Rendering {
@@ -21,6 +23,27 @@ namespace Luminumbra::Rendering {
 void DeleteImpostorTextures(unsigned int albedo, unsigned int normal) {
     const GLuint textures[] = {albedo, normal};
     glDeleteTextures(2, textures);
+}
+
+// Another device than OpenGL gets the same image: smooth in every direction, and with edges.
+static bool upload_to(Rhi::PassResources& device,
+                      const StaticTexture& map,
+                      unsigned first,
+                      Rhi::TextureHandle& image) {
+    if (!device.block_compression())
+        return false;
+    TextureDesc desc;
+    desc.width = desc.height = map.mips[first].width;
+    desc.format = Rhi::StorageFormat::BC7Unorm;
+    desc.min_filter = Rhi::SamplerFilter::LinearMipmapLinear;
+    desc.mag_filter = Rhi::SamplerFilter::Linear;
+    desc.wrap_s = desc.wrap_t = Rhi::SamplerWrap::ClampToEdge;
+    const auto levels = static_cast<u32>(map.mips.size()) - first;
+    image = device.create_texture(desc, "tree_impostor", levels);
+    for (u32 level = 0; image && level < levels; ++level)
+        if (!device.write(image, level, 0, std::as_bytes(std::span(map.mips[first + level].rgba8))))
+            return false;
+    return bool(image);
 }
 
 ImpostorAtlasTextures TreeAtlasBake::upload(unsigned first) const {
@@ -50,6 +73,17 @@ ImpostorAtlasTextures TreeAtlasBake::upload(unsigned first) const {
         result.error = error.empty() ? "invalid atlas mip chain" : error;
         return result;
     }
+    if (auto* device = Rhi::PassResources::current()) {
+        result.imageSide = albedo.mips[first].width;
+        result.imagePacked = true;
+        result.ok = upload_to(*device, albedo, first, result.albedoImage) &&
+                    upload_to(*device, normal, first, result.normalImage);
+        if (!result.ok) {
+            result.discard();
+            result.error = "impostor upload failed";
+        }
+        return result;
+    }
     const Rhi::Gl::TextureUnpack unpack;
     const StaticSampler sampler{
         GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR};
@@ -67,7 +101,18 @@ ImpostorAtlasTextures TreeAtlasBake::upload(unsigned first) const {
 
 namespace Rhi {
 
+namespace {
+// Images of another device need no import: that device knows them by their handles.
+AtlasInputs kept_elsewhere(const std::array<TextureHandle, 3>& images) {
+    if (!std::ranges::all_of(images, [](auto image) { return PassResources::owner(image); }))
+        return {};
+    return {images[0], images[1], images[2]};
+}
+} // namespace
+
 AtlasInputs atlas_inputs(RenderResourceRegistry& registry, const TreeBakeMaterials& materials) {
+    if (const auto images = kept_elsewhere(materials.images); images.albedo)
+        return images;
     const auto borrow = [&](std::string_view key, u32 name) {
         return Gl::Resources::import_texture(registry, key, name, ViewDimension::Array2D);
     };
@@ -87,6 +132,13 @@ atlas_page(RenderResourceRegistry& registry, std::size_t part, const std::array<
                                              ViewDimension::Array2D);
     };
     return {borrow("albedo", names[0]), borrow("normal", names[1]), borrow("surface", names[2])};
+}
+
+AtlasInputs
+atlas_page(RenderResourceRegistry& registry, std::size_t part, const StaticModelTex& maps) {
+    if (const auto images = kept_elsewhere(maps.maps); images.albedo)
+        return images;
+    return atlas_page(registry, part, maps.mapNames);
 }
 
 BakedAtlas::BakedAtlas() = default;

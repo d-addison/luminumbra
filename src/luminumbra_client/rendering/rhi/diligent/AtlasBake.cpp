@@ -34,8 +34,13 @@ int layers(const ITexture* image, bool color) {
 }
 
 struct AtlasImages final : BakedAtlas::Images {
-    AtlasImages(DeviceVk& device, RefCntAutoPtr<ITexture> normal)
+    AtlasImages(DeviceVk& device,
+                PassStorage& storage,
+                RefCntAutoPtr<ITexture> albedo,
+                RefCntAutoPtr<ITexture> normal)
         : device(device)
+        , storage(storage)
+        , albedo(std::move(albedo))
         , normal(std::move(normal)) {}
 
     bool read_normal_rgb(std::span<u8> pixels, bool include_alpha) const override {
@@ -51,11 +56,16 @@ struct AtlasImages final : BakedAtlas::Images {
             pixels[i] = std::to_integer<u8>(rgba[i / channels * 4 + i % channels]);
         return true;
     }
-    // The pipeline still takes OpenGL names. Without images the trees keep their meshes.
-    void release_to(ImpostorAtlasTextures&) override {}
+    void release_to(ImpostorAtlasTextures& result) override {
+        result.albedoImage = storage.adopt(*albedo);
+        result.normalImage = storage.adopt(*normal);
+        result.imageSide = albedo->GetDesc().Width;
+        result.imagePacked = false;
+    }
 
     DeviceVk& device;
-    RefCntAutoPtr<ITexture> normal;
+    PassStorage& storage;
+    RefCntAutoPtr<ITexture> albedo, normal;
 };
 } // namespace
 
@@ -176,6 +186,7 @@ BakedAtlas FullscreenDevice::bake_atlas(const AtlasBake& bake, std::string& erro
     if (pixels.size() != bake.rgba.size())
         return fail("the atlas could not be read back");
     std::ranges::transform(pixels, bake.rgba.begin(), std::to_integer<u8>);
-    return BakedAtlas(std::make_unique<AtlasImages>(device_, std::move(normal)));
+    return BakedAtlas(
+        std::make_unique<AtlasImages>(device_, storage_, std::move(albedo), std::move(normal)));
 }
 } // namespace Luminumbra::Rendering::Rhi::DiligentBackend

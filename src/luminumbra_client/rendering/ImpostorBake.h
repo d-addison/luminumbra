@@ -55,9 +55,13 @@ struct ImpostorAtlasTextures {
     bool ok = false;
     unsigned int albedoTex = 0; // linear albedo, alpha zero outside the silhouette
     unsigned int normalTex = 0; // octahedral object normal RG, roughness B, occlusion A
-    int grid = 0;               // tiles per axis (== OctaImpostorGrid.gridResolution)
-    Vec3f center{};             // tree local bounding-sphere center
-    float radius = 0;           // tree local bounding-sphere radius (billboard half-size)
+    // The same two on a device other than OpenGL, which gives them no names.
+    Rhi::TextureHandle albedoImage, normalImage;
+    unsigned int imageSide = 0;
+    bool imagePacked = false; // BC7 with all its mip levels, rather than plain RGBA8.
+    int grid = 0;             // tiles per axis (== OctaImpostorGrid.gridResolution)
+    Vec3f center{};           // tree local bounding-sphere center
+    float radius = 0;         // tree local bounding-sphere radius (billboard half-size)
     std::string error;
     ImpostorCoverage alpha_coverage;
     double max_switch_pixels = 0;
@@ -67,7 +71,8 @@ struct ImpostorAtlasTextures {
     [[nodiscard]] Rhi::ImpostorImages
     adopt(RenderResourceRegistry& resources, unsigned int side, const std::string& part = {});
     bool drawable() const {
-        return ok && albedoTex != 0 && normalTex != 0 && alpha_coverage.usable();
+        const bool complete = albedoImage ? bool(normalImage) : albedoTex != 0 && normalTex != 0;
+        return ok && complete && alpha_coverage.usable();
     }
 };
 ImpostorAtlasTextures BakeTreeImpostorAtlasToTextures(const std::string& rootDir,
@@ -81,6 +86,8 @@ struct Canopy;
 struct TreeBakeMaterials {
     unsigned int albedo = 0, normal = 0, surface = 0;
     std::array<StaticModelTex, 3> parts{};
+    // The three shared arrays on a device other than OpenGL, in the same order.
+    std::array<Rhi::TextureHandle, 3> images{};
 };
 TreeBakeMaterials TreeMaterials(const RenderPipeline& rp);
 ImpostorAtlasTextures BakeCanopyAtlas(const Canopy& tree, const TreeBakeMaterials& materials);
