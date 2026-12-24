@@ -25,7 +25,7 @@ constexpr const char* kMinorRefusal = "Engine version mismatch (local 1.0.0, pee
 // The bytes a released 1.0.258 build sends. Changing them needs a new lockstep version,
 // which 1.x builds do not allow.
 const Bytes kGoldenHello{
-    0x01, 107,  0,    0,    0,                      // Hello tag and payload length
+    0x01, 109,  0,    0,    0,                      // Hello tag and payload length
     'L',  'S',  'T',  'P',  '1',                    // magic
     5,    0,                                        // lockstep version
     42,   0,    0,    0,    0,    0,    0,    0,    // seed
@@ -43,11 +43,12 @@ const Bytes kGoldenHello{
     1,    0,                                        // replication version
     0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01, // ordered mod set
     0,    0,    0,    0,    0,    0,    0,    0,    // rock kit, none installed
+    0,    0,                                        // package count
 };
 
-// A genuine version 4 frame: the same fields, ending before the 24-byte block.
+// A genuine version 4 frame: the same fields, ending before the last 26 bytes.
 Bytes VersionFourHello() {
-    Bytes bytes(kGoldenHello.begin(), kGoldenHello.end() - 24);
+    Bytes bytes(kGoldenHello.begin(), kGoldenHello.end() - 26);
     bytes[1] = 83;
     bytes[10] = 4;
     return bytes;
@@ -218,6 +219,41 @@ TEST(ProtocolV1Negotiation, RockKitsMustMatchAndNoKitStaysCompatible) {
     EXPECT_NE(join.find("Rock content pack mismatch"), std::string::npos);
 }
 
+TEST(ProtocolV1Negotiation, PackagesMustMatchAndTheRefusalNamesOne) {
+    const SessionProtocol without{0, 3, 3, 1, 7};
+    auto with = without;
+    with.packages = {{"test.fire", 1}, {"test.water", 2}};
+    auto other = with;
+    other.packages[1].digest = 3;
+    auto swapped = with;
+    std::swap(swapped.packages[0], swapped.packages[1]);
+    EXPECT_TRUE(NegotiateSessionProtocol(with, with).accepted);
+    const std::string end = " Host and players need the same packages.";
+    const auto refusal = [](const SessionProtocol& local, const SessionProtocol& peer) {
+        const auto result = NegotiateSessionProtocol(local, peer);
+        EXPECT_FALSE(result.accepted);
+        return result.reason;
+    };
+    EXPECT_EQ(refusal(with, without),
+              "Package mismatch. This side has package 'test.fire', the other side does not." +
+                  end);
+    EXPECT_EQ(refusal(without, with),
+              "Package mismatch. The other side has package 'test.fire', this side does not." +
+                  end);
+    EXPECT_EQ(refusal(with, other),
+              "Package mismatch. Package 'test.water' is different on the two sides." + end);
+    EXPECT_NE(refusal(with, swapped).find("loads in another order"), std::string::npos);
+    // Other mods too: the refusal still names the package.
+    other.mod_set_identity = 8;
+    EXPECT_NE(refusal(with, other).find("'test.water'"), std::string::npos);
+
+    const std::pair<std::string, std::string> accepted;
+    EXPECT_EQ(LoopbackHandshake(with, with), accepted);
+    const auto [host, join] = LoopbackHandshake(with, other);
+    EXPECT_NE(host.find("'test.water'"), std::string::npos);
+    EXPECT_NE(join.find("'test.water'"), std::string::npos);
+}
+
 TEST(ProtocolV1Negotiation, LoopbackAcceptsPatchAndRefusesMinorOrMajor) {
     const SessionProtocol local{1, 0, 0, 1, 7};
     const std::pair<std::string, std::string> accepted;
@@ -262,9 +298,9 @@ TEST(ProtocolV1Negotiation, VersionFourHelloIsRefusedByVersionOnEveryPath) {
 }
 
 TEST(ProtocolV1Negotiation, TruncatedVersionFiveHelloIsMalformedOnEveryPath) {
-    for (std::size_t cut = 1; cut <= 24; ++cut) {
+    for (std::size_t cut = 1; cut <= 26; ++cut) {
         Bytes bytes(kGoldenHello.begin(), kGoldenHello.end() - static_cast<std::ptrdiff_t>(cut));
-        bytes[1] = static_cast<std::uint8_t>(107 - cut);
+        bytes[1] = static_cast<std::uint8_t>(109 - cut);
         EXPECT_TRUE(UnsupportedHelloVersion(bytes).empty()) << cut;
 
         auto [host_wire, peer_wire] = MakeLoopbackPair();
@@ -296,10 +332,12 @@ TEST(ProtocolV1Negotiation, SessionHelloRequiresCompleteCompatibilityBlock) {
     auto hello = MakeLockstepHello(SessionConfig());
     hello.protocol.patch = 3;
     hello.protocol.rock_kit = 0x1122334455667788;
+    hello.protocol.packages = {{"a.b", 9}};
     auto bytes = EncodeHello(hello);
     constexpr auto suffix = std::to_array<std::uint8_t>(
-        {1,    0,    0,    0,    3,    0,    1,    0,    0xef, 0xcd, 0xab, 0x89,
-         0x67, 0x45, 0x23, 0x01, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11});
+        {1,    0,    0,    0,    3,    0,    1,    0,    0xef, 0xcd, 0xab, 0x89, 0x67, 0x45,
+         0x23, 0x01, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 1,    0,    3,    0,
+         0,    0,    'a',  '.',  'b',  9,    0,    0,    0,    0,    0,    0,    0});
     ASSERT_GE(bytes.size(), suffix.size() + 5);
     EXPECT_TRUE(std::equal(suffix.rbegin(), suffix.rend(), bytes.rbegin()));
     HelloMsg decoded;

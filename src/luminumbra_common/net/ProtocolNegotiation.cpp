@@ -24,7 +24,8 @@ SessionProtocol CurrentSessionProtocol() {
             LUMINUMBRA_NET_PATCH,
             kReplProtocolVersion,
             luminumbra::mods::ModSolution{}.identity,
-            0};
+            0,
+            {}};
 }
 
 ProtocolVerdict NegotiateSessionProtocol(const SessionProtocol& local,
@@ -40,6 +41,12 @@ ProtocolVerdict NegotiateSessionProtocol(const SessionProtocol& local,
                 "Unsupported replication protocol (local " +
                     std::to_string(local.replication_protocol_version) + ", peer " +
                     std::to_string(peer.replication_protocol_version) + ")."};
+    }
+    if (const auto mismatch =
+            luminumbra::mods::DescribePackageMismatch(local.packages, peer.packages);
+        !mismatch.empty()) {
+        return {false,
+                "Package mismatch. " + mismatch + " Host and players need the same packages."};
     }
     if (local.mod_set_identity != peer.mod_set_identity) {
         return {false, "Mod-set identity mismatch."};

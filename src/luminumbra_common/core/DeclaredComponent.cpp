@@ -2,94 +2,25 @@
 
 #include "AuthorityContributor.h"
 #include "IntegerPrimitives.h"
+#include "StrictJson.h"
 
 #include <algorithm>
 #include <exception>
-#include <initializer_list>
 #include <iterator>
-#include <nlohmann/json.hpp>
-#include <set>
 #include <stdexcept>
 #include <utility>
 
 namespace Luminumbra {
 namespace {
 
-using Json = nlohmann::json;
+using namespace strict_json;
 
 constexpr std::string_view kSchema = "luminumbra.component.v1";
 constexpr int kMaxDepth = 4;
 // ComponentRegistry frames each record with an identity and a size.
 constexpr std::size_t kRecordFrameBytes = 12;
-// Its header, trailer and the longest component header.
-constexpr std::size_t kEnvelopeBytes = 256;
-constexpr std::size_t kMaxValueBytes = ComponentRegistry::kMaxBytes - kEnvelopeBytes;
-
-[[noreturn]] void Refuse(const std::string& reason) {
-    throw std::invalid_argument(reason);
-}
-
-Json ParseStrict(std::string_view source) {
-    std::vector<std::set<std::string>> keys;
-    const auto check = [&keys](int depth, Json::parse_event_t event, Json& value) {
-        if (depth > kMaxDepth)
-            Refuse("nested too deeply");
-        if (event == Json::parse_event_t::object_start) {
-            keys.emplace_back();
-        } else if (event == Json::parse_event_t::object_end) {
-            keys.pop_back();
-        } else if (event == Json::parse_event_t::key) {
-            auto key = value.get<std::string>();
-            if (keys.back().contains(key))
-                Refuse("repeated key '" + key + "'");
-            keys.back().insert(std::move(key));
-        }
-        return true;
-    };
-    return Json::parse(source.begin(), source.end(), check);
-}
-
-void RequireKeys(const Json& object, std::initializer_list<std::string_view> names) {
-    if (!object.is_object())
-        Refuse("must be an object");
-    for (const auto name : names) {
-        if (!object.contains(name))
-            Refuse("has no '" + std::string(name) + "'");
-    }
-    for (const auto& [key, value] : object.items()) {
-        if (std::ranges::find(names, key) == names.end())
-            Refuse("has an unknown key '" + key + "'");
-    }
-}
-
-std::string Text(const Json& object, const char* key) {
-    const auto& value = object.at(key);
-    if (!value.is_string())
-        Refuse("'" + std::string(key) + "' must be a string");
-    return value.get<std::string>();
-}
-
-bool Flag(const Json& object, const char* key) {
-    const auto& value = object.at(key);
-    if (!value.is_boolean())
-        Refuse("'" + std::string(key) + "' must be true or false");
-    return value.get<bool>();
-}
-
-std::int64_t
-Number(const Json& object, const char* key, std::int64_t minimum, std::int64_t maximum) {
-    const auto& value = object.at(key);
-    // A literal above the signed range would wrap in get<int64_t>.
-    const bool fits = value.is_number_unsigned()
-                          ? value.get<std::uint64_t>() <=
-                                static_cast<std::uint64_t>(ComponentDeclaration::kMaxValue)
-                          : value.is_number_integer();
-    const auto number = fits ? value.get<std::int64_t>() : 0;
-    if (!fits || number < minimum || number > maximum)
-        Refuse("'" + std::string(key) + "' must be an integer from " + std::to_string(minimum) +
-               " to " + std::to_string(maximum));
-    return number;
-}
+constexpr std::size_t kMaxValueBytes =
+    ComponentRegistry::kMaxBytes - ComponentDeclaration::kEnvelopeBytes;
 
 bool ValidFieldName(std::string_view name) {
     const auto lower = [](char value) {
@@ -161,7 +92,7 @@ std::optional<ComponentDeclaration> ComponentDeclaration::Parse(std::string_view
     }
     std::string where = "component declaration";
     try {
-        const auto document = ParseStrict(json);
+        const auto document = ParseStrict(json, kMaxDepth);
         RequireKeys(document, {"schema", "id", "version", "required", "max_entities", "fields"});
         if (Text(document, "schema") != kSchema)
             Refuse("'schema' must be " + std::string(kSchema));

@@ -37,6 +37,8 @@ public:
     static constexpr std::size_t kMaxSourceBytes = 64u * 1024u;
     static constexpr std::size_t kMaxFields = 64;
     static constexpr std::size_t kMaxFieldNameBytes = 64;
+    // At least what a save adds around the values of one component.
+    static constexpr std::size_t kEnvelopeBytes = 256;
     static constexpr std::int64_t kMaxScale = 1'000'000;
     // A script number holds every integer up to here exactly.
     static constexpr std::int64_t kMaxValue = 9'007'199'254'740'991;

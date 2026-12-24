@@ -161,6 +161,7 @@ protected:
     bool spawn_ready = true;
     std::uint64_t verify_every = 3;
     std::uint64_t player_rock_kit = kRockKit;
+    std::vector<luminumbra::mods::PackageIdentity> player_packages;
     std::optional<std::pair<int, JoinCheckpoint>> encoding;
     // Every event the host published, to look for duplicates.
     std::vector<SessionEvent> events;
@@ -228,6 +229,7 @@ protected:
         SessionJoinClientConfig settings;
         settings.fingerprint = fingerprint;
         settings.rock_kit = player_rock_kit;
+        settings.packages = player_packages;
         settings.resume = std::move(resume);
         client.join = std::make_unique<SessionJoinClient>(
             std::make_shared<LinkEnd>(client.link, 1), settings, client.Hooks());
@@ -404,6 +406,38 @@ TEST_F(SessionJoinTest, AnotherRockKitIsNamedAsTheCause) {
     ASSERT_NO_FATAL_FAILURE(Steps(10));
     for (const auto* attempt : refused)
         EXPECT_EQ(attempt->join->refusal(), SessionJoinRefusal::RockKit);
+    EXPECT_TRUE(Active(client));
+}
+
+TEST_F(SessionJoinTest, AnotherPackageIsNamedAsTheCause) {
+    config.packages = {{"test.fire", 1}, {"test.water", 2}};
+    player_packages = config.packages;
+    Start();
+    auto& client = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(client); }));
+    using Packages = std::vector<luminumbra::mods::PackageIdentity>;
+    const std::pair<Packages, std::string> cases[] = {
+        {{{"test.fire", 1}, {"test.water", 3}},
+         "Package 'test.water' is different on the two sides."},
+        {{{"test.fire", 1}}, "The other side has package 'test.water', this side does not."},
+        {{{"test.fire", 1}, {"test.water", 2}, {"test.wind", 4}},
+         "This side has package 'test.wind', the other side does not."},
+        {{{"test.water", 2}, {"test.fire", 1}},
+         "Package 'test.water' loads in another order on the other side."},
+    };
+    std::vector<std::pair<Client*, std::string>> refused;
+    for (const auto& [packages, detail] : cases) {
+        player_packages = packages;
+        refused.emplace_back(&Join(), detail);
+        // Other packages can change the fingerprint too. The answer still names the package.
+        refused.emplace_back(&Join({}, kFingerprint + 1), detail);
+        refused.emplace_back(&Return(client, client.join->resume(), {}, kFingerprint + 1), detail);
+    }
+    ASSERT_NO_FATAL_FAILURE(Steps(10));
+    for (const auto& [attempt, detail] : refused) {
+        EXPECT_EQ(attempt->join->refusal(), SessionJoinRefusal::Package);
+        EXPECT_EQ(attempt->join->refusal_detail(), detail);
+    }
     EXPECT_TRUE(Active(client));
 }
 
