@@ -68,6 +68,9 @@ GAME_PATTERNS = (
     *("src/luminumbra_client/app/" + name + "*" for name in (
         "BushFoliage", "CaveFlourishes", "CreatureBodyAttachment", "FarmSpeciesCache",
         "GameAssets", "MenuScreens", "ProcgenPalettes")),
+    # They show and play this game's farming and creatures; the engine must not compile them.
+    "src/luminumbra_client/app/DebugOverlays.cpp",
+    "src/luminumbra_client/app/FrameAudio.cpp",
     "src/luminumbra_client/audio/EnvironmentalAudio*",
 )
 INCLUDE_ROOTS = ("src", "src/luminumbra_client", "src/luminumbra_common", "include")

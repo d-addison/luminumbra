@@ -3,21 +3,6 @@
   "edges": [
     [
       "headers",
-      "src/luminumbra_client/app/ClientAppContext.h",
-      "src/luminumbra_client/app/FarmSpeciesCache.h"
-    ],
-    [
-      "headers",
-      "src/luminumbra_client/app/ClientAppContext.h",
-      "src/luminumbra_common/ai/CreatureSpeciesRegistry.h"
-    ],
-    [
-      "headers",
-      "src/luminumbra_client/app/ClientAppContext.h",
-      "src/luminumbra_common/systems/FarmingSystem.h"
-    ],
-    [
-      "headers",
       "src/luminumbra_client/app/SessionExit.h",
       "src/luminumbra_common/world/GameSession.h"
     ],
@@ -193,56 +178,6 @@
     ],
     [
       "luminumbra_client",
-      "src/luminumbra_client/app/ClientAppContext.h",
-      "src/luminumbra_client/app/FarmSpeciesCache.h"
-    ],
-    [
-      "luminumbra_client",
-      "src/luminumbra_client/app/ClientAppContext.h",
-      "src/luminumbra_common/ai/CreatureSpeciesRegistry.h"
-    ],
-    [
-      "luminumbra_client",
-      "src/luminumbra_client/app/ClientAppContext.h",
-      "src/luminumbra_common/systems/FarmingSystem.h"
-    ],
-    [
-      "luminumbra_client",
-      "src/luminumbra_client/app/DebugOverlays.cpp",
-      "src/luminumbra_common/components/CreatureComponents.h"
-    ],
-    [
-      "luminumbra_client",
-      "src/luminumbra_client/app/DebugOverlays.cpp",
-      "src/luminumbra_common/components/PlantComponents.h"
-    ],
-    [
-      "luminumbra_client",
-      "src/luminumbra_client/app/DebugOverlays.cpp",
-      "src/luminumbra_common/world/GameSession.h"
-    ],
-    [
-      "luminumbra_client",
-      "src/luminumbra_client/app/FrameAudio.cpp",
-      "src/luminumbra_client/audio/EnvironmentalAudioSystem.h"
-    ],
-    [
-      "luminumbra_client",
-      "src/luminumbra_client/app/FrameAudio.cpp",
-      "src/luminumbra_common/components/CreatureComponents.h"
-    ],
-    [
-      "luminumbra_client",
-      "src/luminumbra_client/app/FrameAudio.cpp",
-      "src/luminumbra_common/components/ForagingComponents.h"
-    ],
-    [
-      "luminumbra_client",
-      "src/luminumbra_client/app/FrameAudio.cpp",
-      "src/luminumbra_common/world/GameSession.h"
-    ],
-    [
-      "luminumbra_client",
       "src/luminumbra_client/app/PlantVisuals.cpp",
       "src/luminumbra_client/app/ProcgenPalettes.h"
     ],
@@ -275,21 +210,6 @@
       "luminumbra_client",
       "src/luminumbra_common/foliage/SpeciesRegistry.h",
       "src/luminumbra_common/components/PlantComponents.h"
-    ],
-    [
-      "luminumbra_client_main",
-      "src/luminumbra_client/app/ClientAppContext.h",
-      "src/luminumbra_client/app/FarmSpeciesCache.h"
-    ],
-    [
-      "luminumbra_client_main",
-      "src/luminumbra_client/app/ClientAppContext.h",
-      "src/luminumbra_common/ai/CreatureSpeciesRegistry.h"
-    ],
-    [
-      "luminumbra_client_main",
-      "src/luminumbra_client/app/ClientAppContext.h",
-      "src/luminumbra_common/systems/FarmingSystem.h"
     ],
     [
       "luminumbra_client_main",
@@ -470,21 +390,6 @@
       "luminumbra_client_main",
       "src/luminumbra_common/ai/SimTuningConfig.h",
       "src/luminumbra_common/systems/PollinationSystem.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/app/ClientAppContext.h",
-      "src/luminumbra_client/app/FarmSpeciesCache.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/app/ClientAppContext.h",
-      "src/luminumbra_common/ai/CreatureSpeciesRegistry.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/app/ClientAppContext.h",
-      "src/luminumbra_common/systems/FarmingSystem.h"
     ],
     [
       "luminumbra_client_qa",
