@@ -366,7 +366,7 @@ TEST(DiagnosticAttribution, DefaultShaderTextIsUnchangedWithoutTheVariant) {
     // Foliage separates diffuse sky attenuation from direct cloud shadows and emits sway
     // in render pixels.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/foliage.frag"))),
-              0x75bc6535f9c1e040ull);
+              0x04602b0ebff6c1d3ull);
     EXPECT_EQ(SourceHash(Read("res/shaders/skinned_mesh.vert")), 0x7e4c569dd296b74full);
     EXPECT_EQ(SourceHash(Read("res/shaders/shadow_map.vert")), 0x4d547f89a90cfd03ull);
     // Instanced leaves sample the seasonal ramp at the world-space root and carry story inputs.

@@ -14,9 +14,11 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -2768,7 +2770,12 @@ protected:
 
     // The page's vectors are the transmitted tint and light, the back tint and cut-off, then
     // thickness in alpha, a drawn back, and the page marked as bound.
-    void Draw(float page, float sun_travel_z, float transmitted, float bound, GLsizei count = 1) {
+    void Draw(float page,
+              float sun_travel_z,
+              float transmitted,
+              float bound,
+              GLsizei count = 1,
+              bool read = true) {
         std::array<float, 48 * 4> vectors{};
         const std::array<float, 12> first{
             .3f, .9f, .3f, transmitted, .8f, .9f, .8f, .5f, 1.f, 1.f, bound, 0.f};
@@ -2779,7 +2786,8 @@ protected:
         constexpr std::array<float, 4> clear{};
         glClearBufferfv(GL_COLOR, 0, clear.data());
         glDrawArraysInstanced(GL_TRIANGLES, 0, 12, count);
-        glReadPixels(0, 0, Size, Size, GL_RGBA, GL_FLOAT, pixels.data());
+        if (read)
+            glReadPixels(0, 0, Size, Size, GL_RGBA, GL_FLOAT, pixels.data());
         ASSERT_EQ(glGetError(), GL_NO_ERROR);
     }
 };
@@ -2819,38 +2827,38 @@ TEST_F(CoverScene, ALeafIsLitFromBehindAndAPageNeverBoundKeepsTheBlade) {
 }
 
 // The cost of a dense patch of cover cards, drawn as blades and from a surface page. It stacks
-// every card on one spot, which is the worst case for overdraw. Opt in, as it measures time:
+// every card on one spot, which is the worst case for overdraw. By default it draws a few cards
+// for a few frames, so that the measurement itself stays working. For the real figure:
 //   LUMINUMBRA_MEASURE_COVER_PATCH=1 [LUMINUMBRA_COVER_PATCH_CARDS=65536] shader_scene_render_test
 //     --gtest_filter=CoverScene.TheCostOfADensePatch
+// It prints one COVER_PATCH_COST line with the mean milliseconds of each frame.
 TEST_F(CoverScene, TheCostOfADensePatch) {
-    if (!std::getenv("LUMINUMBRA_MEASURE_COVER_PATCH"))
-        GTEST_SKIP() << "set LUMINUMBRA_MEASURE_COVER_PATCH=1 to measure";
     Prepare();
     ASSERT_FALSE(HasFailure());
-    GLsizei cards = 16384;
-    if (const char* text = std::getenv("LUMINUMBRA_COVER_PATCH_CARDS"))
+    const bool measuring = std::getenv("LUMINUMBRA_MEASURE_COVER_PATCH") != nullptr;
+    GLsizei cards = measuring ? 16384 : 16;
+    if (const char* text = measuring ? std::getenv("LUMINUMBRA_COVER_PATCH_CARDS") : nullptr)
         cards = std::clamp(std::atoi(text), 1, 1 << 20);
-    constexpr int warmup = 5, frames = 30;
-    GLuint query = 0;
-    glGenQueries(1, &query);
-    // Mean GPU milliseconds per frame of one kind of card: blade, surface page, or backlit page.
+    const int warmup = measuring ? 5 : 1, frames = measuring ? 30 : 2;
+    // Mean milliseconds per frame of one kind of card: blade, surface page, or backlit page.
     const auto measure = [&](float page, float travel, float transmitted, float bound) {
         double total = 0;
         for (int frame = 0; frame < warmup + frames; ++frame) {
-            glBeginQuery(GL_TIME_ELAPSED, query);
-            Draw(page, travel, transmitted, bound, cards);
-            glEndQuery(GL_TIME_ELAPSED);
-            GLuint64 nanoseconds = 0;
-            glGetQueryObjectui64v(query, GL_QUERY_RESULT, &nanoseconds);
+            glFinish();
+            const auto start = std::chrono::steady_clock::now();
+            Draw(page, travel, transmitted, bound, cards, false);
+            glFinish();
+            const std::chrono::duration<double, std::milli> taken =
+                std::chrono::steady_clock::now() - start;
             if (frame >= warmup)
-                total += static_cast<double>(nanoseconds) * 1e-6;
+                total += taken.count();
         }
         return total / frames;
     };
     const double blade = measure(0, -1, 0, 0);
     const double page = measure(1, -1, 0, 1);
     const double backlit = measure(1, 1, .8f, 1);
-    glDeleteQueries(1, &query);
+    ASSERT_FALSE(HasFailure());
     std::printf("COVER_PATCH_COST cards=%d blade_ms=%.4f page_ms=%.4f backlit_ms=%.4f "
                 "page_over_blade=%.3f backlit_over_blade=%.3f\n",
                 static_cast<int>(cards),
