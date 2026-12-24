@@ -17683,12 +17683,26 @@ TEST(RenderSmokeTest, MoonlitGroveLiftsOpenSkyAndKeepsTheHorizonLevel) {
         const double sky = skyMean(lit);
         EXPECT_GE(sky, 63);
         EXPECT_LE(sky, 75);
-        // Moonlight is deepest at the horizon (#2640). The readback is bottom-up: from the
-        // last sky row down, it must stay level so no bright band shows along the skyline.
-        const double skyline = rowLuma(lit, height - rows);
-        EXPECT_GT(skyline, rowLuma(dark, height - rows) + 30);
-        for (int row = 0; row < height - rows; ++row)
-            EXPECT_NEAR(rowLuma(lit, row), skyline, 2) << "row " << row;
+        // Moonlight is deepest at the horizon (#2640) and constant below it. The moonless
+        // floor under it brightens slowly down to a view height of -0.35 (nightSkyFloor), so
+        // judge what the moon adds against that slope. The readback is bottom-up: from the
+        // last sky row down, no bright band and no visible row edge may appear.
+        const int last = height - rows;
+        const double skyline = rowLuma(lit, last);
+        const double floor = rowLuma(dark, last);
+        EXPECT_GT(skyline, floor + 30);
+        double rise = 0, floorRise = 0, step = 0;
+        for (int row = 0; row < last; ++row) {
+            const double luma = rowLuma(lit, row);
+            const double slope = rowLuma(dark, row) - floor;
+            EXPECT_NEAR(luma - skyline, slope, 2) << "row " << row;
+            rise = std::max(rise, luma - skyline);
+            floorRise = std::max(floorRise, slope);
+            step = std::max(step, std::abs(luma - rowLuma(lit, row + 1)));
+        }
+        EXPECT_LE(step, 1); // One display level.
+        std::cout << "below horizon at " << time << ": rise " << rise << ", moonless rise "
+                  << floorRise << ", largest row step " << step << '\n';
         const auto glow = MeasureHorizonGlow(lit, width, height, horizon);
         ASSERT_TRUE(glow.judged);
         EXPECT_LE(glow.excess_luma, kHorizonGlowMaxExcessLuma);
