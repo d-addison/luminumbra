@@ -839,17 +839,20 @@ add_custom_command(OUTPUT ${kit_material_files}
 add_custom_target(kit_material_fixture DEPENDS ${kit_material_files})
 
 # Share the exact table parser and bounded strike solver across device-free consumers.
-add_library(acoustic_material_test_support OBJECT
+# Static, so that a target using the audio manager links them through it.
+add_library(acoustic_material_test_support STATIC
     ../src/luminumbra_client/audio/AcousticMaterialTable.cpp)
 target_include_directories(acoustic_material_test_support PRIVATE ../include ../src)
 target_link_libraries(acoustic_material_test_support PRIVATE nlohmann_json)
 luminumbra_configure_first_party_target(acoustic_material_test_support)
 
-add_library(thunder_propagation_test_support OBJECT
+add_library(thunder_propagation_test_support STATIC
     ../src/luminumbra_client/audio/ThunderPropagation.cpp)
 target_include_directories(thunder_propagation_test_support PRIVATE
     ../include ../src ../src/luminumbra_common ../src/luminumbra_client)
-target_link_libraries(thunder_propagation_test_support PRIVATE luminumbra_common glm::glm)
+target_link_libraries(thunder_propagation_test_support
+    PUBLIC acoustic_material_test_support
+    PRIVATE luminumbra_common glm::glm)
 luminumbra_configure_first_party_target(thunder_propagation_test_support)
 
 # Bounded acoustic occlusion and transmission compiles once for every test target
@@ -875,10 +878,9 @@ target_include_directories(audio_manager_test_support PUBLIC
     ../src/luminumbra_client
     ../src/luminumbra_common
     ../include)
-target_link_libraries(audio_manager_test_support PRIVATE
-    acoustic_material_test_support
-    thunder_propagation_test_support)
 target_link_libraries(audio_manager_test_support PUBLIC
+    thunder_propagation_test_support
+    acoustic_material_test_support
     luminumbra_reverb
     acoustic_occlusion_test_support
     luminumbra_common
@@ -1442,7 +1444,8 @@ add_executable(octa_impostor_test
 )
 
 target_include_directories(octa_impostor_test PRIVATE
-../src
+    ../src
+    ../include
 )
 
 target_link_libraries(octa_impostor_test PRIVATE
