@@ -315,7 +315,8 @@ class UploadBudgetWiring(unittest.TestCase):
                         draw.index("if (live < 0.02f)"))
         update = compact(body(read(RENDERING / "passes/WaterfallPass.cpp"),
                               "void WaterfallPass::update_liveness("))
-        self.assertIn("Rendering::LiveWaterFactorAt(world, m_sheet_sites[i])", update)
+        self.assertIn("const auto& site = m_sheet_sites[i];", update)
+        self.assertIn("m_live_factors[i] = Rendering::LiveWaterFactorAt(world, site) *", update)
         self.assertLess(draw.index("continue;"), draw.index("graphics().draw_waterfalls(draw)"))
 
     def test_waterfall_spray_reuses_prepared_site_liveness_before_particle_motion(self):
@@ -2565,7 +2566,13 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertTrue(arguments[6].endswith("DiagnosticCapturePolicy::Complete"))
         self.assertEqual(arguments[7], "sky_publication")
         self.assertEqual(arguments[3], "settling_benchmark_uploads || "
-                         "settling_capture_uploads ? 0.0f : deltaTime")
+                         "settling_capture_uploads ? 0.0f : effect_step")
+        # The step is the frame time; only a falling-weather timelapse fixes it.
+        self.assertEqual(re.findall(r"effect_step = ([^;]*);", source),
+                         ["deltaTime", "settled_one ? 1.0f / 20.0f : 0.0f"])
+        self.assertLess(source.index("float effect_step = deltaTime;"),
+                        source.index("falling = g_app.capture.timelapse_falling; !falling.empty()"))
+        self.assertLess(source.index("!falling.empty()"), source.index("effect_step = settled_one"))
         self.assertEqual(arguments[5], "settling_benchmark_uploads || "
                          "settling_capture_uploads "
                          "? Luminumbra::Rendering::UploadPresentation::Settled "

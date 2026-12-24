@@ -16,13 +16,13 @@ bool Searchable(const Vec3& feet) {
     return std::abs(feet.x) <= kLimit && std::abs(feet.z) <= kLimit && std::isfinite(feet.y);
 }
 
-// Calls visit(site, ground) for every site of the pool in [min, max) that passes `near`.
+// Calls visit(site, ground) for every site of the pool in [min, max) that passes `is_near`.
 // The same site rules as stamping: dry ground and a structure that fits.
 template<class Near, class Visit>
 void ForEachStanding(const Systems::SHIELD_WorldSystem& world,
                      const World::StructureTemplatePool& pool,
                      std::array<int, 4> area,
-                     Near near,
+                     Near is_near,
                      Visit visit) {
     // Cells are chosen by their centres, so one spacing of padding reaches every site.
     for (auto site : World::SitesInArea(pool,
@@ -32,7 +32,7 @@ void ForEachStanding(const Systems::SHIELD_WorldSystem& world,
                                         area[2] + pool.spacing,
                                         area[3] + pool.spacing)) {
         if (site.origin.x < area[0] || site.origin.z < area[1] || site.origin.x >= area[2] ||
-            site.origin.z >= area[3] || !near(site))
+            site.origin.z >= area[3] || !is_near(site))
             continue;
         const float ground = world.GetTerrainHeightAt(static_cast<float>(site.origin.x),
                                                       static_cast<float>(site.origin.z));

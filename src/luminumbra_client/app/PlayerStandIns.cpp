@@ -53,7 +53,7 @@ struct Part {
     glm::vec3 high;
     Joint joint;
 };
-const std::array<Part, 9> kParts{{{{-.19f, .9f, -.11f}, {.19f, 1.52f, .11f}, kChest},
+const auto kParts = std::to_array<Part>({{{-.19f, .9f, -.11f}, {.19f, 1.52f, .11f}, kChest},
                                   {{-.09f, 1.56f, -.1f}, {.09f, kHeight, .1f}, kHead},
                                   // The face, so that one sees where a player looks.
                                   {{-.03f, 1.64f, .1f}, {.03f, 1.7f, .14f}, kHead},
@@ -62,7 +62,7 @@ const std::array<Part, 9> kParts{{{{-.19f, .9f, -.11f}, {.19f, 1.52f, .11f}, kCh
                                   {{.03f, .08f, -.07f}, {.17f, .92f, .07f}, kLegA},
                                   {{-.17f, .08f, -.07f}, {-.03f, .92f, .07f}, kLegB},
                                   {{.04f, 0, -.09f}, {.16f, .08f, .17f}, kLegA},
-                                  {{-.16f, 0, -.09f}, {-.04f, .08f, .17f}, kLegB}}};
+                                  {{-.16f, 0, -.09f}, {-.04f, .08f, .17f}, kLegB}});
 
 void AddBox(const Part& part,
             std::vector<anim::SkinnedVertexData>& vertices,

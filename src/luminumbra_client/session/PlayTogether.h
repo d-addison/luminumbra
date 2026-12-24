@@ -4,9 +4,9 @@
 // network list or a typed address. It owns the hosted world and the player's visit, and says
 // what the page shows. The host's own player joins like everybody else. It draws nothing.
 
+#include "HostedSave.h"
 #include "SessionCredentials.h"
 #include "SessionVisit.h"
-#include "WorldCopy.h"
 
 #include "luminumbra_common/net/ServerBrowser.h"
 #include "luminumbra_common/net/SessionWorldQuery.h"

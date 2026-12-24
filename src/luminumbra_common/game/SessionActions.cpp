@@ -118,9 +118,9 @@ struct Actor {
     Result EditGround(bool fill) const {
         // Ground must not grow into anybody.
         const auto touched = [&](const World::PlayerAvatar& avatar) {
-            Vec3 near = avatar.position;
-            near.y = std::clamp(aim.y, near.y, near.y + kBodyHeight);
-            return glm::distance(near, aim) < kSessionDigRadius + kBodyRadius;
+            Vec3 nearest = avatar.position;
+            nearest.y = std::clamp(aim.y, nearest.y, nearest.y + kBodyHeight);
+            return glm::distance(nearest, aim) < kSessionDigRadius + kBodyRadius;
         };
         if (fill && std::ranges::any_of(avatars, touched))
             return Result::Occupied;
@@ -239,9 +239,9 @@ struct Actor {
         const World::SessionRoster::Entry* target = nullptr;
         float best = kStrikeRadius;
         for (const auto& entry : roster.entries()) {
-            Vec3 near = avatars[entry.avatar].position;
-            near.y = std::clamp(aim.y, near.y, near.y + kBodyHeight);
-            const float distance = glm::distance(near, aim);
+            Vec3 nearest = avatars[entry.avatar].position;
+            nearest.y = std::clamp(aim.y, nearest.y, nearest.y + kBodyHeight);
+            const float distance = glm::distance(nearest, aim);
             if (entry.player == self.player || entry.suspended || distance >= best)
                 continue;
             best = distance;

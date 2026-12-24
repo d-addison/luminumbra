@@ -389,7 +389,7 @@ protected:
     }
 
     void SurfaceGrain() const {
-        constexpr std::array<float, 9> identity3{1, 0, 0, 0, 1, 0, 0, 0, 1};
+        constexpr auto identity3 = std::to_array<float>({1, 0, 0, 0, 1, 0, 0, 0, 1});
         const auto wall = Tile(0, 1, 0, 0);
         // Close-up grain: tilts the normal, varies roughness, and shifts with the
         // view only where it has depth. A negative layer leaves every output alone.
@@ -1097,7 +1097,7 @@ TEST_F(ShaderScene, MaterialLinearReferenceAndOcclusionBlend) {
     ASSERT_EQ(linked, GL_TRUE) << log.data();
     glUseProgram(program);
     constexpr std::array<float, 16> identity4{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-    constexpr std::array<float, 9> identity3{1, 0, 0, 0, 1, 0, 0, 0, 1};
+    constexpr auto identity3 = std::to_array<float>({1, 0, 0, 0, 1, 0, 0, 0, 1});
     for (const auto* name : {"u_model", "u_view", "u_projection"}) {
         glUniformMatrix4fv(Uniform(name), 1, GL_FALSE, identity4.data());
     }

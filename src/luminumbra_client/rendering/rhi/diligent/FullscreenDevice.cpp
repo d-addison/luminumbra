@@ -754,7 +754,7 @@ void FullscreenDevice::name_program(ProgramHandle program) {
 // While a diagnostic capture is attached to the target, every draw to it also writes the
 // identity plane or, if its program knows no identities, leaves that plane alone.
 void FullscreenDevice::add_identities(const Program& program, Step& step) {
-    constexpr std::size_t location = 6; // That of the output in diagnostic_ids.glsl.
+    constexpr std::size_t location = 6; // That of the shaders' gDiagnosticIds output.
     auto* capture = GBufferDiagnosticCapture::Current();
     const auto first = step.state.first_output;
     if (!capture || !capture->attached_target() || first > location || step.layer >= 0 ||

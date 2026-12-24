@@ -5,12 +5,12 @@
 #include "../support/OptionalValue.h"
 #include "../support/SessionBodyWorld.h"
 
+#include "luminumbra_client/session/HostedSave.h"
 #include "luminumbra_client/session/PlayTogether.h"
 #include "luminumbra_client/session/SessionCredentials.h"
 #include "luminumbra_client/session/SessionVisit.h"
 #include "luminumbra_client/session/VisitActions.h"
 #include "luminumbra_client/session/VisitScreen.h"
-#include "luminumbra_client/session/WorldCopy.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/net/LockstepSession.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"

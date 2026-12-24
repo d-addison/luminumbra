@@ -22,7 +22,7 @@ struct WorldType {
 
 [[nodiscard]] inline std::vector<WorldType>
 FindWorldTypes(const std::filesystem::path& preset_folder) {
-    constexpr std::array<std::pair<const char*, const char*>, 9> known = {{
+    constexpr auto known = std::to_array<std::pair<const char*, const char*>>({
         {"default", "Hills"},
         {"archipelago", "Lake"},
         {"mountains", "Mountains"},
@@ -32,7 +32,7 @@ FindWorldTypes(const std::filesystem::path& preset_folder) {
         {"caverns", "Caverns"},
         {"cave_dense", "Dense caverns"},
         {"mountains_band_limited", "Smooth mountains"},
-    }};
+    });
     std::vector<WorldType> found;
     std::error_code error;
     for (std::filesystem::directory_iterator it(preset_folder, error), end; !error && it != end;
