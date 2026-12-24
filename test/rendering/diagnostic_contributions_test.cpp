@@ -417,8 +417,8 @@ TEST_F(DiagnosticContributionsGl, PresetApplicationSchedulesOnlyTheLowerCascadeT
         ASSERT_TRUE(ResolveGraphics(settings, {}, resolved, error)) << error;
         RenderPipeline pipeline;
         ASSERT_TRUE(pipeline.apply_graphics(resolved));
-        const auto& pass = TerrainCullingTestPeer::InitShadow(pipeline, LUMINUMBRA_SOURCE_ROOT, 8);
-        auto schedule = pass.cascade_schedule();
+        auto schedule = TerrainCullingTestPeer::InitShadow(pipeline, LUMINUMBRA_SOURCE_ROOT, 8)
+                            .cascade_schedule();
         const auto expected = preset == GraphicsPreset::Low ? Intervals{1, 2, 4, 4}
                               : preset == GraphicsPreset::Medium
                                   ? Intervals{1, 1, 2, 2}
