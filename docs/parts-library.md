@@ -271,6 +271,11 @@ The last LOD must have at most 800 triangles, or the pack is refused. An entry i
 a `luminumbra.emission.v1` profile without `masks` or `hum`. It turns the part's one
 emissive texture into an authored light.
 
+**Shadows.** On presets with tree shadows, kit rocks and plants within 40 m cast sun shadows
+in the two near cascades, with the LOD the camera sees. They share the tree limit of 1,024
+instances and 256 groups per cascade, and trees choose first. Alpha-mask materials cast
+their cutout. Glass casts no solid shadow.
+
 Prepare the compiled LODs before the pack is archived and pinned:
 
 ```sh

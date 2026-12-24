@@ -2,6 +2,7 @@
 
 #include "../../AttributedGl.h"
 #include "../../GBuffer.h"
+#include "../../StaticCasters.h"
 #include "../../passes/PassUniformLocations.h"
 #include "../../passes/StaticDrawPass.h"
 #include "../Program.h"
@@ -214,24 +215,27 @@ struct Residency {
 };
 struct MeshObject : Residency {
     GLuint vao = 0, vbo = 0, ebo = 0, wear_vbo = 0, wind_vbo = 0;
+    GLuint caster_vao = 0; // Built when the mesh first casts a shadow.
     bool has_wear = false;
     GLsizei count = 0;
     std::shared_ptr<const StaticMesh> source;
     ~MeshObject() {
         if (vao)
             glDeleteVertexArrays(1, &vao);
+        if (caster_vao)
+            glDeleteVertexArrays(1, &caster_vao);
         if (vbo)
             glDeleteBuffers(1, &vbo);
         if (ebo)
             glDeleteBuffers(1, &ebo);
         if (wear_vbo)
             glDeleteBuffers(1, &wear_vbo);
+        if (wind_vbo)
+            glDeleteBuffers(1, &wind_vbo);
     }
 };
 struct PooledTexture : Residency {
     TextureDemand demand;
-        if (wind_vbo)
-            glDeleteBuffers(1, &wind_vbo);
     unsigned first = 0;
 };
 
@@ -336,12 +340,12 @@ void validate_mesh(const StaticMesh& mesh) {
             "Unsupported static mesh extent");
     Require(mesh.wear.empty() || mesh.wear.size() == mesh.vertices.size(),
             "Static wear channel must match the vertex count");
+    Require(mesh.wind.empty() || mesh.wind.size() == mesh.vertices.size(),
+            "Static wind channel must match the vertex count");
     for (const auto& v : mesh.vertices) {
         for (const auto x : v.position)
             Value(x);
         for (const auto x : v.normal)
-    Require(mesh.wind.empty() || mesh.wind.size() == mesh.vertices.size(),
-            "Static wind channel must match the vertex count");
             Value(x);
         for (const auto x : v.uv)
             Value(x);
@@ -498,10 +502,6 @@ void upload_mesh(MeshObject& result) {
         glVertexAttribPointer(3, 4, GL_UNSIGNED_BYTE, GL_TRUE, 4, nullptr);
         result.has_wear = true;
     }
-    Require(glGetError() == GL_NO_ERROR, "Static mesh GPU allocation/upload failed");
-}
-
-void upload_texture(TextureObject& result) {
     if (!mesh->wind.empty()) {
         glGenBuffers(1, &result.wind_vbo);
         glBindBuffer(GL_ARRAY_BUFFER, result.wind_vbo);
@@ -513,6 +513,10 @@ void upload_texture(TextureObject& result) {
         glEnableVertexAttribArray(4);
         glVertexAttribPointer(4, 4, GL_UNSIGNED_BYTE, GL_TRUE, 4, nullptr);
     }
+    Require(glGetError() == GL_NO_ERROR, "Static mesh GPU allocation/upload failed");
+}
+
+void upload_texture(TextureObject& result) {
     const auto& texture = result.source;
     glGenTextures(1, &result.name);
     glBindTexture(GL_TEXTURE_2D, result.name);
@@ -580,6 +584,16 @@ glm::vec4 finish_layer(const StaticFinish& f) {
     throw std::invalid_argument("Unknown static finish");
 }
 
+struct InstanceBuffer {
+    GLuint name = 0;
+    InstanceBuffer() = default;
+    InstanceBuffer(const InstanceBuffer&) = delete;
+    InstanceBuffer& operator=(const InstanceBuffer&) = delete;
+    ~InstanceBuffer() {
+        if (name)
+            glDeleteBuffers(1, &name);
+    }
+};
 struct Prepared {
     glm::vec4 finish{};
     MeshObject* mesh;
@@ -587,6 +601,20 @@ struct Prepared {
     LibraryObject* library = nullptr;
 };
 
+glm::mat3 uv_transform(const StaticTextureBinding& binding) {
+    const float cosine = std::cos(Value(binding.rotation)),
+                sine = std::sin(Value(binding.rotation));
+    const float x = Value(binding.scale[0]), y = Value(binding.scale[1]);
+    return {cosine * x,
+            sine * x,
+            0,
+            -sine * y,
+            cosine * y,
+            0,
+            Value(binding.offset[0]),
+            Value(binding.offset[1]),
+            1};
+}
 void glass_parameters(ProgramHandle program, const StaticMaterial& material) {
     if (!material.glass.has_value()) {
         set_uniform(program, "u_glass", glm::vec4(0));
@@ -662,6 +690,7 @@ void submit(const auto& batch,
                     story.FractureWeight(),
                     story.flags / 255.f,
                     Value(draw.story_origin_y));
+        set_uniform(program, "u_hasWind", prepared.mesh->wind_vbo != 0);
         set_uniform(program, "u_hasWearBake", prepared.mesh->has_wear ? 1 : 0);
         const auto& wear = material.wear;
         // Library tiles can use world-space tint without a baked wear channel.
@@ -690,7 +719,6 @@ void submit(const auto& batch,
             set_uniform(
                 program, "u_wearLayerAlbedo", glm::vec3(glm::make_vec3(wear.layer_albedo.data())));
             set_uniform(
-        set_uniform(program, "u_hasWind", prepared.mesh->wind_vbo != 0);
                 program, "u_wearGrimeColor", glm::vec3(glm::make_vec3(wear.grime_color.data())));
         }
     }
@@ -703,19 +731,7 @@ void submit(const auto& batch,
         glActiveTexture(GL_TEXTURE0 + unit);
         glBindTexture(GL_TEXTURE_2D, prepared.bindings[i].texture->name);
         glBindSampler(unit, prepared.bindings[i].sampler->name);
-        const float cosine = std::cos(Value(binding.rotation)),
-                    sine = std::sin(Value(binding.rotation));
-        const float x = Value(binding.scale[0]), y = Value(binding.scale[1]);
-        const glm::mat3 uv(cosine * x,
-                           sine * x,
-                           0,
-                           -sine * y,
-                           cosine * y,
-                           0,
-                           Value(binding.offset[0]),
-                           Value(binding.offset[1]),
-                           1);
-        set_uniform(program, uv_names[i], uv);
+        set_uniform(program, uv_names[i], uv_transform(binding));
     }
     glFrontFace(draw.reverse_front_face ? GL_CW : GL_CCW);
     if (material.double_sided)
@@ -741,6 +757,7 @@ struct StaticResources::Storage {
     std::map<std::string_view, TextureObject> textures;
     std::map<std::string_view, LibraryObject> libraries;
     std::map<SamplerKey, SamplerObject> samplers;
+    InstanceBuffer caster_instances;
     // Prepared pointers refer to stable map nodes, never to caller storage.
     // Compare snapshot ownership, since revisions can repeat across scenes.
     std::weak_ptr<const StaticDrawSnapshot> generation;
@@ -1079,6 +1096,11 @@ bool Gl::draw_static(const StaticBatch& batch) {
                     1.0f / static_cast<float>(view.description().height));
         set_uniform(program, "u_jitter_ndc", temporal->jitter.x, temporal->jitter.y);
     }
+    const auto wind =
+        batch.caller && batch.caller->wind ? *batch.caller->wind : StaticWind{.strength = 0.0f};
+    set_uniform(program, "u_time", wind.time);
+    set_uniform(program, "u_prevTime", wind.previous_time);
+    set_uniform(program, "u_windStrength", wind.strength);
     set_uniform(program, "u_normalView", glm::mat3(glm::make_mat4(view.view().data())));
     const auto specular_aa = batch.caller ? batch.caller->specular_aa : SpecularAntialiasing{};
     set_uniform(program, "u_mipDebug", batch.caller && batch.caller->texture_pool.debug);
@@ -1104,11 +1126,6 @@ bool Gl::draw_static(const StaticBatch& batch) {
         if (cull && !visible(batch.view, bounds)) {
             ++batch.stats.culled;
             continue;
-    const auto wind =
-        batch.caller && batch.caller->wind ? *batch.caller->wind : StaticWind{.strength = 0.0f};
-    set_uniform(program, "u_time", wind.time);
-    set_uniform(program, "u_prevTime", wind.previous_time);
-    set_uniform(program, "u_windStrength", wind.strength);
         }
         const auto* library = storage.prepared[i].library;
         if (library && library != bound) {
@@ -1134,6 +1151,101 @@ bool Gl::draw_static(const StaticBatch& batch) {
                              batch.snapshot,
                              storage.blended.size(),
                              storage.blended_indices};
+    return true;
+}
+
+namespace {
+// The shadow-caster layout of shadow_map.vert over the buffers of a resident mesh.
+void create_caster_layout(MeshObject& mesh, GLuint instances) {
+    glCreateVertexArrays(1, &mesh.caster_vao);
+    const auto vao = mesh.caster_vao;
+    Gl::label_gl_object(GL_VERTEX_ARRAY, mesh.caster_vao, "static_draw_pass.caster_vao");
+    const auto attribute =
+        [vao](GLuint index, GLuint binding, GLint size, GLenum type, GLuint offset) {
+            glEnableVertexArrayAttrib(vao, index);
+            glVertexArrayAttribFormat(vao, index, size, type, type != GL_FLOAT, offset);
+            glVertexArrayAttribBinding(vao, index, binding);
+        };
+    glVertexArrayElementBuffer(vao, mesh.ebo);
+    glVertexArrayVertexBuffer(vao, 0, mesh.vbo, 0, sizeof(StaticVertex));
+    attribute(0, 0, 3, GL_FLOAT, offsetof(StaticVertex, position));
+    attribute(2, 0, 2, GL_FLOAT, offsetof(StaticVertex, uv));
+    glVertexArrayVertexBuffer(vao, 1, instances, 0, sizeof(glm::mat4));
+    glVertexArrayBindingDivisor(vao, 1, 1);
+    for (GLuint column = 0; column < 4; ++column)
+        attribute(3 + column, 1, 4, GL_FLOAT, column * static_cast<GLuint>(sizeof(glm::vec4)));
+    if (mesh.wind_vbo) {
+        glVertexArrayVertexBuffer(vao, 2, mesh.wind_vbo, 0, 4);
+        attribute(8, 2, 4, GL_UNSIGNED_BYTE, 0);
+    }
+}
+} // namespace
+
+bool Gl::draw_static_casters(const StaticCasterBatch& batch) {
+    auto& storage = *batch.resources.storage_;
+    const auto& group = batch.group;
+    const auto name = program_name(batch.program);
+    GLint active = 0;
+    glGetIntegerv(GL_CURRENT_PROGRAM, &active);
+    if (!name || static_cast<GLuint>(active) != name || !group.mesh || !group.material ||
+        group.models.empty() || group.material->alpha_mode == StaticAlphaMode::Blend)
+        return false;
+    const auto found = storage.meshes.find(group.mesh->identity);
+    if (found == storage.meshes.end() || !found->second.vao)
+        return false;
+    auto& mesh = found->second;
+    const auto& material = *group.material;
+    int alpha_test = 0;
+    if (material.alpha_mode == StaticAlphaMode::Mask && !material.library &&
+        material.textures[0].texture) {
+        const auto& binding = material.textures[0];
+        const auto texture = storage.textures.find(binding.texture->identity);
+        const auto& sampler = binding.sampler;
+        const auto filter = storage.samplers.find(
+            SamplerKey{sampler.wrap_s, sampler.wrap_t, sampler.min_filter, sampler.mag_filter});
+        if (texture == storage.textures.end() || !texture->second.name ||
+            filter == storage.samplers.end() || !filter->second.name)
+            return false;
+        alpha_test = 4;
+        glBindTextureUnit(4, texture->second.name);
+        glBindSampler(4, filter->second.name);
+        set_uniform(batch.program, "u_cutoutUv", uv_transform(binding));
+        set_uniform(batch.program, "u_cutoutAlpha", Value(material.base_color[3]));
+        set_uniform(batch.program, "u_cutoutCutoff", Value(material.alpha_cutoff));
+    }
+    auto& instances = storage.caster_instances.name;
+    if (!instances) {
+        glCreateBuffers(1, &instances);
+        Gl::label_gl_object(GL_BUFFER, instances, "static_draw_pass.caster_vbo");
+    }
+    if (!mesh.caster_vao)
+        create_caster_layout(mesh, instances);
+    // A fresh store per draw; an earlier draw may still read the previous one.
+    glNamedBufferData(instances,
+                      static_cast<GLsizeiptr>(group.models.size() * sizeof(glm::mat4)),
+                      group.models.data(),
+                      GL_STREAM_DRAW);
+    set_uniform(batch.program, "u_alphaTest", alpha_test);
+    set_uniform(batch.program, "u_albedoLayer", -1);
+    set_uniform(batch.program, "u_windStrength", mesh.wind_vbo ? batch.wind : 0.0f);
+    set_uniform(batch.program, "u_hasWind", mesh.wind_vbo ? 1 : 0);
+    // Casters render back faces. A mirrored placement winds the other way.
+    if (material.double_sided || group.reversed)
+        glDisable(GL_CULL_FACE);
+    else
+        glEnable(GL_CULL_FACE);
+    glCullFace(GL_FRONT);
+    glBindVertexArray(mesh.caster_vao);
+    AttributedGl::Submit(glDrawElementsInstanced,
+                         GLenum{GL_TRIANGLES},
+                         mesh.count,
+                         GLenum{GL_UNSIGNED_INT},
+                         nullptr,
+                         static_cast<GLsizei>(group.models.size()));
+    if (alpha_test == 4) {
+        glBindSampler(4, 0);
+        glBindTextureUnit(4, 0);
+    }
     return true;
 }
 

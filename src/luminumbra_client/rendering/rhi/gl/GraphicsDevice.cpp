@@ -621,6 +621,9 @@ private:
     bool draw_static(const StaticBatch& batch) override {
         return Gl::draw_static(batch);
     }
+    bool draw_static_casters(const StaticCasterBatch& batch) override {
+        return Gl::draw_static_casters(batch);
+    }
     FoliageResult draw_foliage(const FoliageDraw& command) override {
         return valid_extent(command.extent) ? Gl::draw_foliage(command) : FoliageResult{};
     }

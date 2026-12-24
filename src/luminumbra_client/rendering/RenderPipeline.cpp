@@ -3873,9 +3873,13 @@ void RenderPipeline::execute_stage_shadow(const Camera& camera) {
             m_frame_prepared.registry) {
             m_gbuffer_pass->prepare_shadow_casters(
                 shadow_ctx, *m_frame_prepared.registry, tree_impostor_enabled());
+            m_gbuffer_pass->prepare_authored_casters(
+                shadow_ctx.frozen_replay ? nullptr : m_authored_draws.get(), camera.Position);
         }
-        m_shadow_pass->set_tree_caster_frame(
-            camera.Position, m_wall_clock_time, !m_gbuffer_pass->shadow_caster_positions().empty());
+        m_shadow_pass->set_tree_caster_frame(camera.Position,
+                                             m_wall_clock_time,
+                                             !m_gbuffer_pass->shadow_caster_positions().empty() ||
+                                                 m_gbuffer_pass->has_authored_casters());
         ShadowPassInput shadow_input;
         if (!m_far_world_paired && m_frame_prepared.registry &&
             m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Terrain) &&

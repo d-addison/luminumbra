@@ -266,4 +266,10 @@ StaticDrawStats StaticDrawPass::Render(const RenderView& view,
     stats.glass_detail.submitted_triangles = stats.glass.indices / 3;
     return stats;
 }
+bool StaticDrawPass::DrawCasters(Rhi::ProgramHandle program, const StaticCasterGroup& group) {
+    const Rhi::StaticCasterBatch batch{
+        m_impl->resources, program, group, group.mesh->wind.empty() ? 0.0f : StaticWind{}.strength};
+    return Rhi::current_device().graphics().draw_static_casters(batch);
+}
+
 } // namespace Luminumbra::Rendering

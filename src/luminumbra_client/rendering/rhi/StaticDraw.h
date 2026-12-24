@@ -12,6 +12,7 @@ struct StaticCallerState;
 struct StaticDraw;
 struct StaticDrawSnapshot;
 struct StaticDrawStats;
+struct StaticCasterGroup;
 
 namespace Rhi {
 
@@ -19,10 +20,12 @@ namespace Rhi {
 HistoryClass history_class(const StaticDraw& draw);
 
 struct StaticBatch;
+struct StaticCasterBatch;
 struct StaticGlass;
 
 namespace Gl {
 bool draw_static(const StaticBatch&);
+bool draw_static_casters(const StaticCasterBatch&);
 bool valid_static_glass(const StaticGlass&);
 void draw_static_glass(const StaticGlass&, ProgramHandle);
 } // namespace Gl
@@ -38,6 +41,7 @@ public:
 
 private:
     friend bool Gl::draw_static(const StaticBatch&);
+    friend bool Gl::draw_static_casters(const StaticCasterBatch&);
     friend bool Gl::valid_static_glass(const StaticGlass&);
     friend void Gl::draw_static_glass(const StaticGlass&, ProgramHandle);
     struct Storage;
@@ -90,6 +94,20 @@ struct StaticBatch {
     const std::shared_ptr<const StaticDrawSnapshot>& snapshot;
     StaticIdentity write_identity;
     StaticDrawStats& stats;
+};
+
+// One instanced sun-shadow draw. It uses only what the last static batch left resident and
+// never uploads a mesh or texture, so a new part casts from the frame after it first draws.
+// The program is the active shadow-caster program.
+struct StaticCasterBatch {
+    HistoryClass history_class() const {
+        return wind > 0.0f ? HistoryClass::Foliage : HistoryClass::Rigid;
+    }
+
+    StaticResources& resources;
+    ProgramHandle program;
+    const StaticCasterGroup& group;
+    float wind; // Applies to meshes that carry wind weights.
 };
 
 } // namespace Rhi

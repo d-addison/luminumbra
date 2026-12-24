@@ -400,6 +400,20 @@ void GBufferPass::prepare_shadow_casters(const RenderContext& ctx,
     release_anchor_chunks();
 }
 
+void GBufferPass::prepare_authored_casters(const StaticDrawSnapshot* snapshot,
+                                           const glm::vec3& camera) {
+    m_authoredCasters.clear();
+    constexpr auto instances = kTreeCasterInstanceBudget / kTreeCasterCascades;
+    if (!snapshot || !m_authored_pass || m_shadowCasterPositions.size() >= instances ||
+        m_shadowCasterGroups.size() >= kTreeCasterGroupBudget)
+        return;
+    m_authoredCasters = SelectStaticCasters(*snapshot,
+                                            camera,
+                                            {kTreeCasterMaxDistance,
+                                             instances - m_shadowCasterPositions.size(),
+                                             kTreeCasterGroupBudget - m_shadowCasterGroups.size()});
+}
+
 void GBufferPass::draw_shadow_casters(Shader& caster, const ShadowCasterView& view) {
     m_shadowCasterWork = {};
     if (view.cascade < 0 || view.cascade >= kTreeCasterCascades || !caster.IsValid())
@@ -426,6 +440,14 @@ void GBufferPass::draw_shadow_casters(Shader& caster, const ShadowCasterView& vi
                 view.detail->submit(
                     batch.residentLevel, batch.mesh->indexCount / 3u, batch.mats.size());
         }
+    }
+    for (const auto& group : m_authoredCasters) {
+        if (!m_authored_pass || !m_authored_pass->DrawCasters(caster.handle(), group))
+            continue;
+        m_shadowCasterWork.submitted_instances += group.models.size();
+        if (view.detail)
+            view.detail->submit(
+                group.lod_level, group.mesh->indices.size() / 3u, group.models.size());
     }
     // ShadowPass restores its known caller enable state after this callback.
     Rhi::finish_casters();
@@ -1278,6 +1300,7 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
             authored_caller.texture_pool = input.texture_pool;
             authored_caller.replay = ctx.frozen_replay;
             authored_caller.temporal = input.authored_temporal;
+            authored_caller.wind = StaticWind{ctx.time_seconds, ctx.prev_time};
             authored_caller.frustum_cull = input.authored_frustum_cull;
             const auto authored_stats = m_authored_pass->Render(
                 *input.authored_view, input.authored_draws, m_gbuffer, false, &authored_caller);
@@ -1300,7 +1323,6 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
     if (DebugViewPass::geometry_requested() &&
         DebugViewPass::replay_mode(DebugViewPass::geometry_view()) && !diagnostic_capture &&
         !ctx.frozen_replay) {
-            authored_caller.wind = StaticWind{ctx.time_seconds, ctx.prev_time};
         // One opt-in replay of participating deferred draws, no clear, no production writes.
         // Keep the normal draw statistics; diagnostics never count as scene geometry.
         const double production_static_cpu_ms = m_last_static_prop_cpu_ms;
