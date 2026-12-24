@@ -7,6 +7,9 @@
 - Refuse scheduled-weather recording and lockstep workloads that LREC1 versions 7/8 cannot reconstruct, and reject non-default workload options during scheduled playback (issue #1152).
 - Prewarm the luminance meter program and reduction buffer during world entry so enabling metered exposure later avoids a shader compile hitch (issue #1416).
 - Stream plain-JSON terrain snapshot samples into native arrays while preserving fallback decoding and complete-load validation.
+- Make `--net-host` listen only on the address given by `--host`. The default `127.0.0.1` now
+  accepts only the same computer; hosting for other computers needs `--host 0.0.0.0` or one
+  of the server's addresses. This also applies to `--udp` and `--steam` hosts (issue #83).
 - Add opt-in LAN server discovery (`--lan-announce`, `--lan-discover`), registration with
   a separate directory service on Linux and Windows, and a server browser API for client
   screens. Rows show the world name (`--world-name`), human and bot counts, and whether new

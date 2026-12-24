@@ -10,7 +10,10 @@ not forward their packets. Listing servers on the internet is not supported.
 
 ## Run a server
 
-Discovery works with the TCP host: `--net-host --server-mode`.
+Discovery works with the TCP host: `--net-host --server-mode`. The host accepts only this
+computer by default. Add `--host 0.0.0.0` for every interface, or `--host <ipv4>` for one.
+Without it, the server refuses to start with `--lan-announce` or a directory on another
+computer, unless `--discovery-interface 127.0.0.1` keeps the announcements on this one.
 
 | Flag | Effect |
 | --- | --- |

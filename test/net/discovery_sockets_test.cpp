@@ -75,6 +75,7 @@ DiscoveryHostConfig LoopbackHost(std::uint16_t port, std::uint16_t lan_port) {
     config.name = "Harbour";
     config.world = "Cove";
     config.listener = {kIpv4Loopback, port};
+    config.interface_address = kIpv4Loopback;
     config.announce_lan = true;
     config.lan_port = lan_port;
     return config;
@@ -311,6 +312,21 @@ TEST(DiscoveryHost, StaysSilentUntilEnabled) {
     EXPECT_FALSE(host.Active());
 }
 
+TEST(DiscoveryHost, NeverTellsOtherComputersAboutALoopbackServer) {
+    DiscoveryHost host;
+    auto config = LoopbackHost(FreeUdpPort(), FreeUdpPort());
+    config.interface_address = kIpv4Any;
+    EXPECT_NE(host.Start(config, kStart).find("only on this computer"), std::string::npos);
+    EXPECT_FALSE(host.Active());
+
+    config = LoopbackHost(FreeUdpPort(), FreeUdpPort());
+    config.directory = ParseIpv4Endpoint("192.168.77.1:27840");
+    config.directory_token = Token();
+    config.allow_plaintext_token = true;
+    EXPECT_NE(host.Start(config, kStart).find("only on this computer"), std::string::npos);
+    EXPECT_FALSE(host.Active());
+}
+
 TEST(DiscoveryHost, RefusesUnsafeConfigurationsWithoutEchoingTheToken) {
     DiscoveryHost host;
     const auto refused = [&](DiscoveryHostConfig config) {
@@ -334,6 +350,7 @@ TEST(DiscoveryHost, RefusesUnsafeConfigurationsWithoutEchoingTheToken) {
     EXPECT_TRUE(refused(config));
     config = valid;
     config.listener.address = kIpv4Any;
+    config.interface_address = kIpv4Any;
     EXPECT_TRUE(refused(config));
     config = valid;
     config.listener.address = ParseIpv4Endpoint("8.8.8.8:1")->address;

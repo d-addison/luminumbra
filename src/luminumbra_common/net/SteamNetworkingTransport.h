@@ -50,6 +50,8 @@ public:
     // Host: listen on `port` (all interfaces). Accept happens asynchronously via
     // the connection-status callback; poll IsPeerConnected after RunCallbacks.
     bool Listen(std::uint16_t port);
+    // The same on one local address; "0.0.0.0" is all interfaces.
+    bool Listen(std::uint16_t port, const std::string& address);
     // Client: connect to host:port. Connection completes asynchronously; poll
     // IsPeerConnected after RunCallbacks.
     bool Connect(const std::string& host, std::uint16_t port);

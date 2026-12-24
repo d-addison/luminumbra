@@ -326,12 +326,36 @@ class ServerDiscovery(unittest.TestCase):
                     # 32 random bytes in hex, whichever credential they come from.
                     self.assertNotRegex(line, r"[0-9A-Fa-f]{64}")
 
+    def test_a_host_listens_only_on_the_requested_address(self):
+        """127.0.0.2 is this computer too, but only a listener on every interface accepts it."""
+        def accepts(port, address):
+            try:
+                with socket.create_connection((address, port), timeout=5):
+                    return True
+            except OSError:
+                return False
+
+        for mode, listening in ((("--server-mode",), "listening on TCP"), ((), "ONE TCP port")):
+            for flags, everywhere in (((), False), (("--host", LOOPBACK), False),
+                                      (("--host", "0.0.0.0"), True)):
+                with self.subTest(mode=mode, flags=flags):
+                    port = free_port()
+                    host = self.server("--net-host", *mode, "--seed", "424242", "--ticks", "100000",
+                                       "--clients", "1", "--port", str(port), *flags)
+                    self.wait_for("the listener", lambda: listening in self.text(host), 180)
+                    self.assertEqual(accepts(port, "127.0.0.2"), everywhere)
+                    self.assertTrue(accepts(port, LOOPBACK))
+                    self.stop(host)
+
     def test_unsafe_settings_are_refused(self):
         token = self.root / "token"
         token.write_text("a" * 64, encoding="ascii")
         token.chmod(0o600)
         file = ("--directory-token-file", str(token), "--discovery-interface", LOOPBACK)
         for flags, reason in (
+                (("--lan-announce",), "only on this computer"),
+                (("--directory", "192.168.77.1:27840", "--directory-plaintext", *file),
+                 "only on this computer"),
                 (("--directory", "192.168.77.1:27840", *file), "unencrypted"),
                 (("--directory", "8.8.8.8:27840", "--directory-plaintext", *file),
                  "on the local network"),

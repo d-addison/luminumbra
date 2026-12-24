@@ -53,6 +53,17 @@ class ServerDiscoveryWiring(unittest.TestCase):
             "reason", "flags.announce_lan ? :", "flags.directory.empty() ? : flags.directory",
             "options.discovery.lan_port", "row.server.endpoint", "seen.empty() ? : seen"})
 
+    def test_every_host_mode_listens_on_the_requested_address(self):
+        for name, call in (("RuntimeTcpSlot", r"m_listener\.Listen\(options\.port, backlog, "),
+                           ("NetTcp", r"listener\.Listen\(\s*options\.port,[^;{]*?\+ 1,\s*"),
+                           ("Gns", r"transport->Listen\(client_port, "),
+                           ("Steam", r"transport\.Listen\(options\.port, ")):
+            with self.subTest(name):
+                source = read(f"luminumbra_server/modes/{name}.cpp")
+                self.assertRegex(source, call + r"options\.host\)")
+        self.assertIn('std::string host = "127.0.0.1";',
+                      read("luminumbra_server/ServerCliOptions.h"))
+
     def test_joiner_looks_for_a_server_only_when_asked(self):
         server = read("luminumbra_server/main_server.cpp")
         self.assertRegex(server, r"options\.discovery\.find_lan_server\s*&&\s*!FindLanServer\("

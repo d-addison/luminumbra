@@ -122,6 +122,8 @@ struct ServerCliOptions {
     // listens; --net-join connects. Same replication stack as --replicate, off-loopback.
     bool net_host = false;
     bool net_join = false;
+    // The IPv4 address to listen on or join. A host accepts only this computer until
+    // --host names one of its network addresses, or 0.0.0.0 for every interface.
     std::string host = "127.0.0.1";
     std::uint16_t port = 27015;
     // Multi-client accept: host accepts client ids 1..clients. Each joiner passes

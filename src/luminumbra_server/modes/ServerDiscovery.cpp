@@ -117,8 +117,7 @@ bool StartServerDiscovery(const ServerCliOptions& options,
     config.announce_lan = flags.announce_lan;
     config.lan_port = flags.lan_port;
     config.allow_plaintext_token = flags.directory_plaintext;
-    // The default host value listens on every interface.
-    if (options.host != "127.0.0.1" && options.host != "0.0.0.0") {
+    if (options.host != "0.0.0.0") {
         const auto address = ParseIpv4Address(options.host);
         if (!address)
             return refuse("--host must be an IPv4 address");

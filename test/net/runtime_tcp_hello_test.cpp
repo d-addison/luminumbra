@@ -476,6 +476,25 @@ TEST_F(RuntimeTcpHostTest, DuplicateAndReservedIdsCannotReplaceLiveClient) {
     ASSERT_TRUE(Mirrored(client));
 }
 
+// 127.0.0.2 reaches this computer too, but only a listener on every interface accepts it.
+TEST(RuntimeTcpEndpointTest, OnlyAnExplicitAddressAcceptsMoreThanLoopback) {
+    const auto accepts = [](const ServerCliOptions& options, const char* address) {
+        RuntimeTcpHost host;
+        EXPECT_TRUE(host.Listen(options, 1));
+        TcpTransport peer;
+        return peer.Connect(address, host.port(), 1000);
+    };
+    ServerCliOptions options;
+    options.port = 0;
+    EXPECT_TRUE(accepts(options, "127.0.0.1"));
+    EXPECT_FALSE(accepts(options, "127.0.0.2"));
+    options.host = "127.0.0.1";
+    EXPECT_FALSE(accepts(options, "127.0.0.2"));
+    options.host = "0.0.0.0";
+    EXPECT_TRUE(accepts(options, "127.0.0.1"));
+    EXPECT_TRUE(accepts(options, "127.0.0.2"));
+}
+
 TEST(RuntimeTcpEndpointTest, InvalidBindAddressCannotBeAdvertised) {
     Luminumbra::TestSupport::ScopedTempFile discovery{"tcp-", ".json"};
     ServerCliOptions options;
