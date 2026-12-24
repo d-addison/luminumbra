@@ -148,11 +148,32 @@ release until fixed and locked down with a deterministic regression test.
     can forge them, and Hello admission still decides every join.
 - **Session links (`SessionLink.cpp`, `SessionProof.cpp`):**
   - Every session frame after the opening is encrypted and authenticated with keys made for that
-    connection. A frame that is changed, shortened, repeated or out of order ends the link.
+    connection. On a link that keeps its order, as TCP does, a frame that is changed, shortened,
+    repeated or out of order ends the link. On one that does not, a repeated, very old or plain
+    frame is dropped, a lost one goes unnoticed by the link, and a changed one ends it.
   - A player's proof or signature covers the connection, the challenge, the whole request and the
     world, so neither a recording nor a relay can take the player's place.
-  - The host is not authenticated. A false host can pose as another one to a new player, and
-    somebody on the way can still cut a connection.
+  - The host is not authenticated. A false host can pose as another one to a new player and then
+    sees all that this player does there. A returning player notices, because the false host cannot
+    prove that it knows the credential. Somebody on the way can cut or delay a connection, and sees
+    the addresses, the times and the sizes of the frames.
+  - **Limits before admission (`SessionJoin.cpp`):** no frame of a player may be larger than about
+    6 KiB, and a larger one is refused before anything is allocated for it. One address gets four
+    waiting connections and four places. A connection has five seconds to encrypt its link, and the
+    oldest idle one gives way to a new one. This stops one careless or hostile computer. It
+    does not stop somebody with many addresses, who can still fill the waiting connections and
+    every free place, because a host lets in anybody who has the same version and content. Players
+    behind one shared address share its limits, and somebody there can use them up.
+  - **Credentials** belong to whoever has them. The host accepts a new one only after the player
+    answered on the same connection, and that ends the older ones. Loading an older save brings back
+    the credentials of that time. The save itself holds none, only the salts they are made from.
+  - **Key files (`PrivateKeyFile.cpp`):** `session_host.key` makes every credential of its host, and
+    `player.key` is the player on every host. They are made for their user alone, whole or not at
+    all, and links are refused. Other programs of the same user can still read them, and they are
+    not encrypted on the disk. A file system without permissions, such as FAT, cannot close them.
+  - **Linking players:** a player shows one public identity per seed and preset, before it knows
+    whether it can trust the host. Two hosts of worlds with the same seed and preset can find out
+    that they had the same visitor. Hosts of different worlds cannot, except by the address.
 
 ## Mod Loader and Asset Kit Threat Model
 

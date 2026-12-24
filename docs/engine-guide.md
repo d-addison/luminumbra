@@ -677,14 +677,15 @@ neutral input. To return, the client starts with `SessionResume` from `resume()`
 an X25519 key for this connection alone. BLAKE2b turns the shared secret and both opening frames
 into one key per direction, and XChaCha20-Poly1305 seals each frame with its number. A changed,
 shortened, repeated or missing frame closes the link. A transport that loses or reorders frames
-says so in `KeepsFrameOrder`, and then a repeated frame is only dropped. Nothing about a player
+says so in `KeepsFrameOrder`, and then a repeated or plain frame is only dropped. Nothing about a player
 crosses an unsealed link, and there is no unencrypted way to join.
 
 Every accepted join brings a new credential, which ends the one before it as soon as the player
 answers. To return, the player answers the host's random challenge with an HMAC-SHA-256 proof,
 and the host proves itself the same way. A player that lost its credential, for example because
 the game was closed, signs the challenge with the key in `multiplayer/players/player.key` under
-its save root. The key never leaves that file, and each world sees another public half of it.
+its save root. The key never leaves that file. Each world sees another public half of it, made
+from its seed and preset. Hosts of the same seed and preset therefore see the same player.
 Proofs and signatures also cover this one encrypted connection and the seed and preset of the
 world, so a host cannot pass them on to another host. Keep credentials and keys out of logs.
 
@@ -695,7 +696,9 @@ refuse a TCP peer outside the local network unless `allow_public_plaintext` is s
 Players also return after the host restarts. Every save of a hosted world holds, as
 `session_players` in `world_info.json`, who owns its avatars and what they carry. It does not
 hold credentials: the host makes each one from a random salt in the record and its own secret,
-`session_host.key` in the save root. Keep that file private. A returning player's place is kept
+`session_host.key` in the save root. Keep that file private: with it and the save, anybody can
+take a player's place. Both key files are made for the current user alone, and a link in their
+place is refused. A returning player's place is kept
 for `restart_reserve_ticks` (30 minutes at 30 Hz) from the start of the host.
 
 - A damaged record or key stops the host with an error that names it, and nothing is changed.
