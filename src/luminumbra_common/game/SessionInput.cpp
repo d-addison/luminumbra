@@ -22,9 +22,14 @@ bool Fits(const body::BodyIntentV1& command,
         body::EncodedIntentSize(command) > profile.limits.command_bytes)
         return false;
     return std::ranges::all_of(command.edges, [&](const body::BodyEdge& edge) {
-        // Session worlds have no seats, and only bodies of this session can be a target.
+        // Session worlds have no seats. Only bodies of this session and items can be a
+        // target. An item that is already gone is refused by the hands, not here, so a
+        // late command still moves its body.
+        const bool item = edge.target && edge.target->kind == body::BodyKind::Other &&
+                          edge.target->valid() && edge.verb_namespace == body::verbs::kHandling &&
+                          (edge.verb == body::verbs::kGrab || edge.verb == body::verbs::kThrow);
         return profile.verbs.Supports(edge) && !edge.seat &&
-               (!edge.target || roster.Find(*edge.target) != nullptr);
+               (!edge.target || item || roster.Find(*edge.target) != nullptr);
     });
 }
 } // namespace

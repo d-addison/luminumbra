@@ -131,7 +131,7 @@ bool ReadSigned(const Json& object, const char* key, std::int64_t& value) {
 std::size_t GroundObjectStore::ReservedBytes(GroundObject object) {
     object.active_age = std::numeric_limits<std::uint32_t>::max();
     object.y_mm = -GroundObjectStore::kMaxVerticalMm + 1;
-    object.flags = GroundObject::kSettled;
+    object.flags |= GroundObject::kSettled;
     // ObjectText has ten punctuation bytes; JSON has 104 (keys, quotes, braces,
     // colons and separators). Reserve the per-object array comma as well.
     return ObjectText(object).size() + 95;
@@ -152,7 +152,8 @@ bool GroundObjectStore::valid(const GroundObject& object) {
     if (object.id == 0 || object.id >= ActiveRegionLedger::kPersistentIdLimit || object.type == 0) {
         return false;
     }
-    if ((object.flags & static_cast<std::uint16_t>(~GroundObject::kSettled)) != 0) {
+    if ((object.flags &
+         static_cast<std::uint16_t>(~(GroundObject::kSettled | GroundObject::kHeld))) != 0) {
         return false;
     }
     if (object.x_mm <= -kMax || object.x_mm >= kMax) {

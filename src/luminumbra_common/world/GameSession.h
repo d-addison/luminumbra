@@ -19,6 +19,7 @@
 #include "../core/SystemConfig.h"
 #include "../fields/FieldPageState.h"
 #include "../fields/SimulatedTraceField.h"
+#include "../game/LiveCombat.h"
 #include "../game/KitItemPlacement.h" // pinned kit part -> game item join for ground placement
 #include "../mods/PackageIdentity.h"
 #include "../persistence/SaveWorkCounts.h"
@@ -1112,6 +1113,13 @@ public:
     [[nodiscard]] const std::vector<body::HeldContinuation>& BodyCustody() const {
         return m_bodyCustody;
     }
+    // What hands and strikes did in the newest body step. Empty after a tick without one.
+    [[nodiscard]] const luminumbra::game::CombatReport& BodyCombat() const {
+        return m_bodyCombat;
+    }
+    // Gives a new body the item its player held in the save. Call it before the body
+    // joins. False leaves the state unchanged.
+    bool RestoreHeldItem(const luminumbra::game::BipedPolicy& policy, body::BodyState& state);
     [[nodiscard]] body::BodyRegistry& BodyRoster() {
         return m_bodyRoster;
     }
@@ -1505,6 +1513,17 @@ private:
     body::BodyStepResult m_lastBodyStep;
     BodyHostTrace m_bodyTrace;
     BodyTickHooks m_bodyTickHooks;
+    luminumbra::game::CombatReport m_bodyCombat;
+    [[nodiscard]] std::vector<luminumbra::game::CombatTarget> CombatTargets() const;
+    // The creatures must outlive the result.
+    [[nodiscard]] luminumbra::game::CombatWorld
+    CombatScene(const std::vector<luminumbra::game::CombatTarget>& creatures) const;
+    void ApplyCombat(const luminumbra::game::CombatReport& report);
+    void PutDown(GroundObject object,
+                 const body::SweepPose& from,
+                 std::array<std::int32_t, 3> velocity_mm_s);
+    void DropHeldItems(const body::BodyKey& owner);
+    [[nodiscard]] GroundObjectStore GroundObjectsToSave() const;
     void HoldUnsteppedBipeds(std::uint64_t tick);
     bool PrepareLegacySimulationCollisions(std::uint64_t tick);
     bool PrepareBodyRosterView(std::uint64_t tick);
