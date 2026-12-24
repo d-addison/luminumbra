@@ -1,0 +1,100 @@
+{
+  "schema": "luminumbra.variation_set.v1",
+  "kit_id": "atlas",
+  "sets": [
+    {
+      "id": "small_stones",
+      "pool": [
+        {"part": "rock_0", "weight": 1},
+        {"part": "rock_1", "weight": 1},
+        {"part": "rock_2", "weight": 1},
+        {"part": "rock_3", "weight": 1},
+        {"part": "rock_4", "weight": 1},
+        {"part": "rock_5", "weight": 1},
+        {"part": "rock_6", "weight": 1},
+        {"part": "rock_7", "weight": 1}
+      ],
+      "tint_ramp": [[1, 1, 1], [1, 1, 1]],
+      "wear_range": [0, 0],
+      "scale_range": [0.14, 0.4],
+      "season_ramp": [1, 1, 1, 1]
+    },
+    {
+      "id": "low_shrubs",
+      "pool": [
+        {"part": "bush_0", "weight": 1},
+        {"part": "bush_1", "weight": 1},
+        {"part": "bush_2", "weight": 1},
+        {"part": "bush_3", "weight": 1},
+        {"part": "bush_4", "weight": 1},
+        {"part": "bush_5", "weight": 1}
+      ],
+      "tint_ramp": [[1, 1, 1], [1, 1, 1]],
+      "wear_range": [0, 0],
+      "scale_range": [0.4, 0.85],
+      "season_ramp": [1, 1, 1, 1]
+    },
+    {
+      "id": "ring_stones",
+      "pool": [
+        {"part": "rock_0", "weight": 1},
+        {"part": "rock_1", "weight": 1},
+        {"part": "rock_2", "weight": 1},
+        {"part": "rock_3", "weight": 1},
+        {"part": "rock_4", "weight": 1},
+        {"part": "rock_5", "weight": 1},
+        {"part": "rock_6", "weight": 1},
+        {"part": "rock_7", "weight": 1}
+      ],
+      "tint_ramp": [[1, 1, 1], [1, 1, 1]],
+      "wear_range": [0, 0],
+      "scale_range": [0.26, 0.36],
+      "season_ramp": [1, 1, 1, 1]
+    },
+    {
+      "id": "shoulder_stones",
+      "pool": [
+        {"part": "rock_0", "weight": 1},
+        {"part": "rock_1", "weight": 1},
+        {"part": "rock_2", "weight": 1},
+        {"part": "rock_3", "weight": 1},
+        {"part": "rock_4", "weight": 1},
+        {"part": "rock_5", "weight": 1},
+        {"part": "rock_6", "weight": 1},
+        {"part": "rock_7", "weight": 1}
+      ],
+      "tint_ramp": [[1, 1, 1], [1, 1, 1]],
+      "wear_range": [0, 0],
+      "scale_range": [0.4, 0.55],
+      "season_ramp": [1, 1, 1, 1]
+    },
+    {
+      "id": "wild_scenes",
+      "pool": [
+        {"part": "stone_ring", "weight": 1},
+        {"part": "thicket", "weight": 2},
+        {"part": "stone_heap", "weight": 2}
+      ],
+      "tint_ramp": [[1, 1, 1], [1, 1, 1]],
+      "wear_range": [0, 0],
+      "scale_range": [1, 1],
+      "season_ramp": [1, 1, 1, 1]
+    },
+    {
+      "id": "place_scenes",
+      "pool": [{"part": "fallen_stones", "weight": 2}, {"part": "overgrown", "weight": 1}],
+      "tint_ramp": [[1, 1, 1], [1, 1, 1]],
+      "wear_range": [0, 0],
+      "scale_range": [1, 1],
+      "season_ramp": [1, 1, 1, 1]
+    }
+  ],
+  "bindings": {
+    "vignette_slots": {
+      "pebble": "small_stones",
+      "shrub": "low_shrubs",
+      "ring": "ring_stones",
+      "shoulder": "shoulder_stones"
+    }
+  }
+}

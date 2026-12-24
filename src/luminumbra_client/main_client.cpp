@@ -7572,6 +7572,7 @@ int main(int argc, char* argv[]) {
                                                                  g_procgen.rockTops,
                                                                  g_procgen.bushTops,
                                                                  {anchor.x, anchor.z},
+                                                                 root_dir / "data/common",
                                                                  g_app.kits.CollisionShapes());
                         if (world_scatter)
                             world_scatter->replace(std::move(scatter));

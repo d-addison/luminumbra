@@ -11,7 +11,8 @@ namespace Luminumbra::Client {
 
 namespace {
 
-constexpr std::array kLayers{ScatterLayer::Tree, ScatterLayer::Rock, ScatterLayer::Bush};
+constexpr std::array kLayers{
+    ScatterLayer::Tree, ScatterLayer::Rock, ScatterLayer::Bush, ScatterLayer::Dressing};
 
 bool Finished(const JobHandle& handle) {
     return !handle.counter || handle.counter->load(std::memory_order_acquire) <= 0;

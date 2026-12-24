@@ -21,6 +21,11 @@ inline constexpr float kPlaceReachMargin = 8.0f;
 inline constexpr float kPlaceReachBelow = 6.0f;
 inline constexpr float kPlaceReachAbove = 24.0f;
 
+// Structures that really stand in [min, max) metres, with tick zero. Pure and thread-safe
+// like the other world reads, so every peer of a world gets the same places.
+[[nodiscard]] std::vector<DiscoveredPlace>
+PlacesInArea(const Systems::SHIELD_WorldSystem& world, int min_x, int min_z, int max_x, int max_z);
+
 // Structures that really stand within reach of `feet`, with tick zero.
 [[nodiscard]] std::vector<DiscoveredPlace> PlacesReached(const Systems::SHIELD_WorldSystem& world,
                                                          const Vec3& feet);

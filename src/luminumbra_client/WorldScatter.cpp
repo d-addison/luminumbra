@@ -78,6 +78,8 @@ const ScatterLayerRule& ScatterRule(ScatterLayer layer) {
         {10, 80, 1150.0f},
         {World::kRockSitesPerAxis, World::kRockSitesPerAxis * World::kRockSitesPerAxis, 900.0f},
         {16, 200, 850.0f},
+        // Too small to matter further out. The site lattice belongs to the ecotope rules.
+        {0, 240, 160.0f},
     }};
     return kRules.at(static_cast<std::size_t>(layer));
 }
@@ -276,12 +278,26 @@ std::vector<ScatterPlacement> WorldScatter::rocks(ScatterCell cell) const {
     return out;
 }
 
+std::vector<ScatterPlacement> WorldScatter::dressing(ScatterCell cell) const {
+    if (!m_params.dressing)
+        return {};
+    auto out = m_params.dressing(cell, m_queries);
+    const std::uint64_t key = ScatterKey(m_params.seed, cell.x, cell.z, 0x100ull + 3);
+    std::uint64_t index = 0;
+    std::erase_if(out, [&](const ScatterPlacement& placement) {
+        return !landmark_allows(placement, ScatterMix(key ^ ScatterMix(index++)));
+    });
+    return out;
+}
+
 std::vector<ScatterPlacement> WorldScatter::cell(ScatterCell cell) const {
     std::vector<ScatterPlacement> out;
     if (m_layer_parts.at(static_cast<std::size_t>(cell.layer)).empty())
         return out;
     if (cell.layer == ScatterLayer::Rock)
         return rocks(cell);
+    if (cell.layer == ScatterLayer::Dressing)
+        return dressing(cell);
     const auto scope = m_queries.read_scope ? m_queries.read_scope() : nullptr;
     const auto& rule = ScatterRule(cell.layer);
     const float pitch = kScatterCellSize / static_cast<float>(rule.sites_per_axis);

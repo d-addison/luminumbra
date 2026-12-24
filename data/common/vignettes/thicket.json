@@ -1,0 +1,27 @@
+{
+  "schema": "luminumbra.vignette.v1",
+  "kit_id": "atlas",
+  "id": "thicket",
+  "slots": [
+    {
+      "id": "shrubs",
+      "pool": "shrub",
+      "class": "cosmetic",
+      "support": "ground",
+      "position": [0, 0, 0],
+      "position_jitter": [2.6, 0, 2.6],
+      "yaw_jitter": 180,
+      "count": [4, 7]
+    },
+    {
+      "id": "stones",
+      "pool": "pebble",
+      "class": "cosmetic",
+      "support": "ground",
+      "position": [1.5, 0, -1],
+      "position_jitter": [2, 0, 2],
+      "yaw_jitter": 180,
+      "count": [1, 3]
+    }
+  ]
+}
