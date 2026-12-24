@@ -189,6 +189,9 @@ ServerCliOptions ParseOptions(int argc, char* argv[]) {
         } else if (std::strcmp(arg, "--lockstep-delay-input") == 0) {
             if (const char* v = next_value(i))
                 options.lockstep_delay_input = std::strtoull(v, nullptr, 10);
+        } else if (std::strcmp(arg, "--lockstep-drops") == 0) {
+            if (const char* v = next_value(i))
+                options.lockstep_drops = std::strtoull(v, nullptr, 10);
         } else if (std::strcmp(arg, "--lockstep-corrupt-tick") == 0) {
             if (const char* v = next_value(i))
                 options.lockstep_corrupt_tick = std::strtoull(v, nullptr, 10);
@@ -346,6 +349,15 @@ ServerCliOptions ParseOptions(int argc, char* argv[]) {
             }
         } else if (std::strcmp(arg, "--server-mode") == 0) {
             options.server_mode = true;
+        } else if (std::strcmp(arg, "--session") == 0) {
+            options.session = true;
+        } else if (std::strcmp(arg, "--session-until-empty") == 0) {
+            options.session_until_empty = true;
+        } else if (std::strcmp(arg, "--session-drops") == 0) {
+            if (const char* v = next_value(i))
+                options.session_drops = std::max(0, std::atoi(v));
+        } else if (std::strcmp(arg, "--allow-public-plaintext") == 0) {
+            options.allow_public_plaintext = true;
         } else if (std::strcmp(arg, "--net-soak") == 0) {
             options.net_soak = true;
         } else if (std::strcmp(arg, "--net-soak-client") == 0) {
@@ -388,6 +400,10 @@ ServerCliOptions ParseOptions(int argc, char* argv[]) {
         options.parse_error = true;
     }
     if (const std::string refusal = options.RegionalCadencePassRefusal(); !refusal.empty()) {
+        LUMINUMBRA_CORE_ERROR("{}", refusal);
+        options.parse_error = true;
+    }
+    if (const std::string refusal = options.SessionRefusal(); !refusal.empty()) {
         LUMINUMBRA_CORE_ERROR("{}", refusal);
         options.parse_error = true;
     }
@@ -462,13 +478,16 @@ int main(int argc, char* argv[]) {
             "--artifact <path>]] "
             "[--heavy [--heavy-resim <n>]] [--edited-terrain --artifact <path>] "
             "[--record <path>] [--replay <path>] [--mutate-replay-fixture <path>] "
-            "[--lockstep-loopback [--lockstep-delay-input <n>] [--lockstep-corrupt-tick <t>] "
+            "[--lockstep-loopback [--lockstep-delay-input <n>] [--lockstep-drops <n>] "
+            "[--lockstep-corrupt-tick <t>] "
             "[--lockstep-dump <path>]] "
             "[--root <path>] [--preset <name>] [--systems-config <path>] [--preset-json <path>] "
             "[--seed <seed>] [--world-id <id>] [--ticks <n>] [--radius <chunks>] "
             "[--collision-radius <chunks>] [--autosave-ticks <n>] [--parked-bytes-limit <bytes>] "
             "[--clients <n>] "
-            "[--player-id <id>] [--server-mode] [--lan-announce] [--lan-discover] "
+            "[--player-id <id>] [--server-mode] [--session [--session-drops <n>] "
+            "[--session-until-empty] [--allow-public-plaintext]] "
+            "[--lan-announce] [--lan-discover] "
             "[--server-name <name>] [--world-name <name>] [--discovery-interface <ipv4>] "
             "[--discovery-port <port>] "
             "[--directory <ipv4:port> --directory-token-file <path> [--directory-plaintext]] "
@@ -563,6 +582,9 @@ int main(int argc, char* argv[]) {
     }
     if (options.net_soak_client) {
         return RunNetSoakClient(options);
+    }
+    if (options.session) {
+        return options.net_host ? RunSessionHost(options) : RunSessionJoin(options);
     }
     if (options.net_host) {
         if (options.udp) {

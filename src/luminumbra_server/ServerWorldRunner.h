@@ -13,11 +13,14 @@
 // HeadlessServerTick gate asserts that equality.
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -30,6 +33,7 @@
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/core/SystemConfig.h"
 #include "luminumbra_common/net/ReplicationEndpoint.h"
+#include "luminumbra_common/net/SessionJoin.h"
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/world/ActiveRegionLedger.h"
@@ -204,6 +208,15 @@ struct ServerWorldRunnerConfig {
     // override; empty restores persisted settings, or defaults when no ledger exists.
     std::optional<Luminumbra::world::RegionSchedulerConfig> region_scheduler;
     std::optional<ServerBodyPlan> body_plan;
+    // Hosts a session that players can join while the world runs. The roster of a saved
+    // world is cut to avatar_count: guests of an earlier host process have no membership.
+    // Needs active regions. Unset, no session class is created.
+    std::optional<Net::SessionJoinLimits> session_host;
+    // Boot only prepares an isolated world that RestoreSession replaces with the host's.
+    bool joins_session = false;
+    // Runs before any tick or restore, so that game state travels with a checkpoint. The
+    // host and every joining process need the same modules. False refuses the boot.
+    std::function<bool(world::GameSession&)> register_modules;
 };
 
 // Exclusive host-thread totals. Simulation and streaming contain narrower
@@ -329,6 +342,38 @@ public:
     // authoritative; generation only fills gaps), then synchronous
     // spawn-anchor streaming with collision ready around the spawn point.
     bool Boot();
+
+    // The rest up to the replay header needs session_host or joins_session.
+    // Equal for worlds that can share a session.
+    [[nodiscard]] std::uint64_t SessionFingerprint() const {
+        return m_sessionFingerprint;
+    }
+    // Host: a connection that wants to join. False when it must be closed.
+    [[nodiscard]] bool AddPlayer(std::shared_ptr<Net::ILockstepTransport> link);
+    [[nodiscard]] Net::SessionJoinStatus SessionStatus() const;
+    // Host: sizes and times of the newest checkpoint.
+    struct SessionCheckpointTrace {
+        std::uint64_t tick = 0;
+        std::size_t chunks = 0;
+        std::size_t captured_bytes = 0;
+        std::size_t transfer_bytes = 0;
+        std::chrono::microseconds elapsed{};
+        std::string error;
+    };
+    [[nodiscard]] SessionCheckpointTrace SessionCheckpointReport() const;
+    // Host: called with the hash of every tick that joined worlds verify. Set it after Boot.
+    std::function<void(std::uint64_t tick, std::uint64_t hash)> on_session_hash;
+    // Joining side: the input of its player for one tick.
+    [[nodiscard]] static std::vector<std::uint8_t> EncodeSessionMove(float x, float z);
+    // Joining side: continues the host's world from its checkpoint. After false the runner
+    // is of no more use. scratch_parent must exist.
+    [[nodiscard]] bool RestoreSession(std::string_view checkpoint,
+                                      const std::filesystem::path& scratch_parent,
+                                      const std::stop_token& stop = {});
+    // Joining side: one host tick. Fills hash on verify. False when the world cannot follow.
+    [[nodiscard]] bool ApplySessionTick(const Net::SessionTickRecord& record,
+                                        bool verify,
+                                        std::optional<std::uint64_t>& hash);
     // Fresh-boot recordings only. Requires tick zero and owner continuations for
     // unscheduled worlds; throws invalid_argument on a precondition violation.
     [[nodiscard]] Replay::ReplayHeader CaptureReplayHeader() const;
@@ -526,6 +571,19 @@ private:
     void CollectAutosave(ServerTickReport& report, bool wait);
     void ServiceAutosave(ServerTickReport& report, std::uint64_t tick);
     [[nodiscard]] ServerStageWork MeasureStageWork(std::uint64_t tick) const;
+    bool RefuseSessionConfig();
+    bool PrepareSession();
+    bool OpenHostSession();
+    // Ends hosting before m_session goes.
+    void StopHostSession();
+    [[nodiscard]] bool HostsSession() const;
+    void MoveSessionPlayer(std::uint32_t player_id, float move_x, float move_z);
+    Commands::Result SubmitSessionCommand(std::string_view line,
+                                          Commands::Permission permission,
+                                          Commands::EntryPoint entry);
+    // Applies what players did before the step. Safe to repeat until the tick completes.
+    bool OpenSessionTick();
+    void CloseSessionTick();
     bool PrepareBodyPlan();
     bool SpawnBody(const World::PlayerAvatar& avatar);
     const ServerAvatarOwner* ClientOwner(std::uint32_t client_id) const;
@@ -544,7 +602,14 @@ private:
     Vec3 m_ownerAnchor{};
     std::vector<Vec3> m_streamingAnchors;
     Luminumbra::JobSystem m_jobSystem;
+    // Set only for session_host and joins_session. It outlives m_session, which writes to the
+    // players and reads cold data from the scratch directory of the restored world.
+    struct SessionParts;
+    std::shared_ptr<SessionParts> m_parts;
     std::unique_ptr<world::GameSession> m_session;
+    const Net::SessionTickRecord* m_sessionRecord = nullptr;
+    bool m_sessionRecordApplied = false;
+    std::uint64_t m_sessionFingerprint = 0;
     // Selected once at boot from fixed seam candidates; never follows presentation.
     std::optional<Vec3> m_simulationSmokeAnchor;
     std::vector<World::PlayerAvatar> m_avatars; // Deterministic player avatars.

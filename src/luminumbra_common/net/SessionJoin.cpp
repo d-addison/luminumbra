@@ -1,0 +1,896 @@
+#include "SessionJoin.h"
+
+#include "../core/IntegerPrimitives.h"
+#include "SessionProof.h"
+
+#include <algorithm>
+#include <stdexcept>
+#include <utility>
+
+namespace Luminumbra::Net {
+namespace {
+constexpr std::size_t kLiveCheckpoints = 2;
+constexpr std::uint32_t kEarlyPieces = 16;
+
+std::uint64_t Digest(const std::string& bytes) {
+    return Core::Fnv1a64(bytes.data(), bytes.size(), Core::kFnv1a64StandardBasis);
+}
+
+template<typename Visitor>
+bool Drain(ILockstepTransport& link, const Visitor& visit) {
+    FrameReceiveBudget budget;
+    SessionFrame frame;
+    FrameDelivery delivery{};
+    while (true) {
+        const auto result = link.TryReceiveFrameWithDeliveryBounded(frame, delivery, budget);
+        if (result == FrameReceiveResult::Yield)
+            return true;
+        if (result == FrameReceiveResult::Empty)
+            return link.IsPeerConnected();
+        if (!visit(frame))
+            return true;
+    }
+}
+} // namespace
+
+SessionJoinHost::SessionJoinHost(const SessionJoinHostConfig& config, SessionJoinHostHooks hooks)
+    : m_config(config)
+    , m_hooks(std::move(hooks))
+    , m_completed(config.completed_tick)
+    , m_nextPlayer(config.first_player) {
+    const auto& limits = m_config.limits;
+    if (!m_hooks.checkpoint || !m_hooks.spawn || config.first_player == 0 || limits.players == 0 ||
+        limits.players > kMaxSessionPlayers || config.host_players > limits.players ||
+        limits.checkpoint_bytes > kMaxJoinCheckpointBytes || limits.piece_bytes == 0 ||
+        limits.piece_bytes > kMaxJoinPieceBytes || limits.piece_window == 0 ||
+        limits.tick_window == 0 || limits.history_ticks == 0 || limits.resend_ticks == 0 ||
+        limits.attempts == 0)
+        throw std::invalid_argument("Invalid session join limits");
+}
+
+bool SessionJoinHost::AddConnection(std::shared_ptr<ILockstepTransport> link) {
+    if (!link || m_connections.size() >= m_config.limits.connections)
+        return false;
+    if (link->IsPublicPlaintext() && !m_config.limits.allow_public_plaintext)
+        Refuse(std::move(link), SessionJoinRefusal::Unprotected);
+    else
+        m_connections.push_back({std::move(link), m_completed, std::nullopt, {}});
+    return true;
+}
+
+// TCP loses unsent and unread bytes at once when a socket closes, so the peer closes first.
+void SessionJoinHost::Refuse(std::shared_ptr<ILockstepTransport> link, SessionJoinRefusal reason) {
+    m_lastRefusal = reason;
+    const bool sent = link->IsPeerConnected() && link->SendFrame(EncodeSessionJoinRefuse(reason));
+    if (sent && m_closing.size() < m_config.limits.connections)
+        m_closing.push_back({std::move(link), m_completed, std::nullopt, {}});
+    else
+        link->Close();
+}
+
+void SessionJoinHost::Detach(Member& member, SessionJoinRefusal reason) {
+    if (member.link)
+        Refuse(std::exchange(member.link, {}), reason);
+    member.source = {};
+    member.input_tick.reset();
+}
+
+void SessionJoinHost::Drop(Member& member, SessionJoinRefusal reason) {
+    Detach(member, reason);
+    member.departing = true;
+}
+
+void SessionJoinHost::Lose(Member& member, SessionJoinRefusal reason) {
+    if (!member.in_world || m_config.limits.reserve_ticks == 0)
+        return Drop(member, reason);
+    Detach(member, reason);
+    // A failed return does not start the reserved time again.
+    if (std::exchange(member.driven, false)) {
+        member.suspending = true;
+        member.lost = m_completed;
+    }
+}
+
+void SessionJoinHost::Remove(std::uint64_t player, SessionJoinRefusal reason) {
+    if (const auto found = m_members.find(player); found != m_members.end())
+        Drop(found->second, reason);
+    Sweep();
+}
+
+// A member without an avatar leaves nothing behind. The others stay until their event.
+void SessionJoinHost::Sweep() {
+    std::erase_if(m_members, [](const auto& entry) {
+        return entry.second.departing && !entry.second.in_world;
+    });
+}
+
+void SessionJoinHost::Poll() {
+    std::erase_if(m_closing, [&](const Connection& connection) {
+        const bool open = Drain(*connection.link, [](const SessionFrame&) { return true; });
+        if (open && m_completed - connection.since < m_config.limits.close_ticks)
+            return false;
+        connection.link->Close();
+        return true;
+    });
+    auto waiting = std::exchange(m_connections, {});
+    for (auto& connection : waiting) {
+        bool taken = false;
+        auto& link = *connection.link;
+        const bool open = Drain(link, [&](const SessionFrame& frame) {
+            taken = !Challenge(connection, frame);
+            return !taken;
+        });
+        if (taken)
+            continue;
+        if (!open)
+            link.Close();
+        else if (m_completed - connection.since >= m_config.limits.stall_ticks)
+            Refuse(connection.link, SessionJoinRefusal::Timeout);
+        else
+            m_connections.push_back(std::move(connection));
+    }
+    for (auto& [player, member] : m_members) {
+        (void)player;
+        if (member.link)
+            Receive(member);
+    }
+    Sweep();
+}
+
+// One frame of a connection that has no player yet.
+bool SessionJoinHost::Challenge(Connection& connection, const SessionFrame& frame) {
+    const auto refuse = [&](SessionJoinRefusal reason) {
+        Refuse(connection.link, reason);
+        return false;
+    };
+    if (connection.request && PeekSessionJoinTag(frame) == SessionJoinTag::Proof) {
+        SessionProof proof;
+        if (!DecodeSessionProof(frame, proof))
+            return refuse(SessionJoinRefusal::Protocol);
+        Readmit(connection, proof);
+        return false;
+    }
+    SessionJoinRequest request;
+    if (!DecodeSessionJoinRequest(frame, request))
+        return refuse(SessionJoinRefusal::Protocol);
+    if (request.version != kSessionJoinVersion)
+        return refuse(SessionJoinRefusal::Version);
+    if (request.fingerprint != m_config.fingerprint)
+        return refuse(SessionJoinRefusal::Incompatible);
+    if (request.player == 0) {
+        Admit(connection);
+        return false;
+    }
+    // The player repeats its request until it sees the challenge. Unknown players get one too.
+    if (!connection.request) {
+        connection.request = request;
+        connection.nonce = MakeSessionSecret();
+    }
+    (void)connection.link->SendFrame(EncodeSessionChallenge(connection.nonce));
+    return true;
+}
+
+void SessionJoinHost::Admit(Connection& connection) {
+    const auto& limits = m_config.limits;
+    const auto& link = connection.link;
+    if (m_config.host_players + m_members.size() >= limits.players)
+        return Refuse(link, SessionJoinRefusal::Full);
+    if (Joining() >= limits.joining)
+        return Refuse(link, SessionJoinRefusal::Busy);
+    Member member;
+    member.credential = MakeSessionSecret();
+    Attach(member, connection);
+    m_members.emplace(m_nextPlayer++, std::move(member));
+}
+
+void SessionJoinHost::Attach(Member& member, Connection& connection) {
+    member.link = std::move(connection.link);
+    member.started = member.heard = m_completed;
+    member.phase = Phase::AwaitCheckpoint;
+    member.attempt = 0;
+    member.verified = 0;
+}
+
+void SessionJoinHost::Readmit(Connection& connection, const SessionProof& proof) {
+    const auto request = *connection.request;
+    const auto found = m_members.find(request.player);
+    const bool known = found != m_members.end() && !found->second.departing;
+    // An unknown player costs the same work and gets the same answer.
+    const auto credential = known ? found->second.credential : SessionCredential{};
+    const bool same = SameProof(
+        proof, ProveSession(credential, SessionProofSide::Player, request, connection.nonce));
+    if (!same || !known)
+        return Refuse(connection.link, SessionJoinRefusal::Credential);
+    auto& member = found->second;
+    const bool counted = member.link && !member.driven;
+    if (Joining() - (counted ? 1u : 0u) >= m_config.limits.joining)
+        return Refuse(connection.link, SessionJoinRefusal::Busy);
+    // The host can still have the old connection when its player already lost it.
+    if (member.driven)
+        Lose(member, SessionJoinRefusal::Closed);
+    else
+        Detach(member, SessionJoinRefusal::Closed);
+    // Without reserved time the old avatar is gone, and so is the right to return.
+    if (member.departing)
+        return Refuse(connection.link, SessionJoinRefusal::Credential);
+    member.proof = ProveSession(credential, SessionProofSide::Host, request, connection.nonce);
+    Attach(member, connection);
+    const auto* history = Find(request.completed_tick);
+    const bool differs = request.completed_hash != 0 && history && history->hash &&
+                         *history->hash != request.completed_hash;
+    // A tick without a hash is fine: the replayed records are verified before the Resume.
+    if (member.in_world && request.completed_tick != 0 && !differs &&
+        Covered(request.completed_tick))
+        StartReplay(request.player, member, request.completed_tick);
+}
+
+std::size_t SessionJoinHost::Joining() const {
+    return static_cast<std::size_t>(std::ranges::count_if(
+        m_members, [](const auto& entry) { return entry.second.link && !entry.second.driven; }));
+}
+
+void SessionJoinHost::Receive(Member& member) {
+    auto why = SessionJoinRefusal::None;
+    const bool open =
+        Drain(*member.link, [&](const SessionFrame& frame) { return Handle(member, frame, why); });
+    if (why != SessionJoinRefusal::None)
+        Lose(member, why);
+    else if (!open)
+        Lose(member, SessionJoinRefusal::Closed);
+}
+
+// False stops reading from this peer. why then says whether it stays.
+bool SessionJoinHost::Handle(Member& member, const SessionFrame& frame, SessionJoinRefusal& why) {
+    const auto invalid = [&] {
+        why = SessionJoinRefusal::Protocol;
+        return false;
+    };
+    const auto tag = PeekSessionJoinTag(frame);
+    if (!tag)
+        return invalid();
+    switch (*tag) {
+        case SessionJoinTag::Request: {
+            // The client repeats its request until it sees the answer.
+            SessionJoinRequest request;
+            if (!DecodeSessionJoinRequest(frame, request))
+                return invalid();
+            member.heard = m_completed;
+            return true;
+        }
+        case SessionJoinTag::Proof: {
+            // An answer to a repeated challenge. The first one already counted.
+            SessionProof proof;
+            return DecodeSessionProof(frame, proof) || invalid();
+        }
+        case SessionJoinTag::PieceAck: {
+            SessionPieceAck ack;
+            if (!DecodeSessionPieceAck(frame, ack))
+                return invalid();
+            if (ack.attempt != member.attempt || member.phase == Phase::AwaitCheckpoint)
+                return true;
+            if (ack.next > member.piece_sent)
+                return invalid();
+            member.heard = m_completed;
+            if (ack.next > member.piece_acked) {
+                member.piece_acked = ack.next;
+                member.piece_next = std::max(member.piece_next, ack.next);
+                member.progress = m_completed;
+            }
+            if (member.phase == Phase::Transfer && member.piece_acked == member.pieces) {
+                member.phase = Phase::Stream;
+                member.source = {};
+            }
+            return true;
+        }
+        case SessionJoinTag::TickAck: {
+            SessionTickAck ack;
+            if (!DecodeSessionTickAck(frame, ack))
+                return invalid();
+            if (ack.attempt != member.attempt || member.phase == Phase::AwaitCheckpoint)
+                return true;
+            // A joiner that applies ticks has every piece, even if it never said so.
+            if (member.phase == Phase::Transfer && member.piece_sent == member.pieces) {
+                member.phase = Phase::Stream;
+                member.source = {};
+            }
+            if (member.phase != Phase::Stream || ack.tick < member.accept.base_tick ||
+                ack.tick > member.tick_sent)
+                return invalid();
+            member.heard = m_completed;
+            if (ack.tick > member.tick_acked) {
+                member.tick_acked = ack.tick;
+                member.tick_next = std::max(member.tick_next, ack.tick + 1);
+                member.progress = m_completed;
+            }
+            const auto* history = Find(ack.tick);
+            if (!ack.hash || !history || !history->hash)
+                return true;
+            if (*history->hash != *ack.hash) {
+                // The player's own world was wrong. A checkpoint can still replace it.
+                if (member.accept.checkpoint_bytes == 0 && !member.driven) {
+                    member.phase = Phase::AwaitCheckpoint;
+                    return true;
+                }
+                why = SessionJoinRefusal::Diverged;
+                return false;
+            }
+            member.verified = std::max(member.verified, ack.tick);
+            return true;
+        }
+        case SessionJoinTag::Input: {
+            SessionInputMsg input;
+            if (!DecodeSessionInput(frame, input))
+                return invalid();
+            if (!member.driven || input.epoch != member.epoch ||
+                input.sequence <= member.sequence) {
+                ++m_ignoredInputs;
+                return true;
+            }
+            member.sequence = input.sequence;
+            member.input = std::move(input.bytes);
+            member.input_tick = m_completed;
+            return true;
+        }
+        case SessionJoinTag::Leave:
+            if (!DecodeSessionLeave(frame))
+                return invalid();
+            Drop(member, SessionJoinRefusal::Closed);
+            return false;
+        case SessionJoinTag::Accept:
+        case SessionJoinTag::Refuse:
+        case SessionJoinTag::Piece:
+        case SessionJoinTag::Tick:
+        case SessionJoinTag::Challenge:
+            break;
+    }
+    return invalid();
+}
+
+const SessionTickRecord& SessionJoinHost::BeginTick(std::span<const SessionInput> local) {
+    if (m_open)
+        throw std::logic_error("Session tick is already open");
+    m_record = {};
+    m_record.tick = m_completed + 1;
+    const auto valid = [&](const SessionInput& input) {
+        return input.player != 0 && input.player < m_config.first_player &&
+               input.bytes.size() <= kMaxSessionInputBytes;
+    };
+    if (local.size() > m_config.host_players || !std::ranges::all_of(local, valid))
+        throw std::invalid_argument("Invalid host player input");
+    m_record.inputs.assign(local.begin(), local.end());
+    std::ranges::sort(m_record.inputs, {}, &SessionInput::player);
+    if (std::ranges::adjacent_find(m_record.inputs, {}, &SessionInput::player) !=
+        m_record.inputs.end())
+        throw std::invalid_argument("Duplicate host player input");
+    m_open = true;
+
+    const auto& limits = m_config.limits;
+    // Members are ordered by player id, and each one gets at most one event per tick.
+    for (auto& [player, member] : m_members) {
+        if (member.departing) {
+            m_record.events.push_back({SessionEventKind::Depart, player, member.epoch, {}});
+            member.in_world = member.driven = false;
+            continue;
+        }
+        if (member.suspending) {
+            m_record.events.push_back({SessionEventKind::Suspend, player, member.epoch, {}});
+            member.suspending = false;
+            member.suspended = true;
+            continue;
+        }
+        if (member.suspended && !member.link && m_completed - member.lost >= limits.reserve_ticks) {
+            m_record.events.push_back({SessionEventKind::Depart, player, member.epoch, {}});
+            member.in_world = false;
+            member.departing = true;
+            continue;
+        }
+        if (member.driven) {
+            if (member.input_tick && m_completed - *member.input_tick < limits.input_hold_ticks)
+                m_record.inputs.push_back({player, member.input});
+            continue;
+        }
+        if (!member.link || member.phase != Phase::Stream || member.verified == 0 ||
+            m_completed - member.verified > limits.activation_lag)
+            continue;
+        std::vector<std::uint8_t> spawn;
+        if (!member.suspended && !m_hooks.spawn(player, spawn))
+            continue;
+        if (spawn.size() > kMaxSpawnBytes)
+            throw std::logic_error("Session spawn data is too long");
+        const auto kind = std::exchange(member.suspended, false) ? SessionEventKind::Resume
+                                                                 : SessionEventKind::Activate;
+        member.in_world = member.driven = true;
+        member.sequence = 0;
+        member.input_tick.reset();
+        m_record.events.push_back({kind, player, ++member.epoch, std::move(spawn)});
+    }
+    Sweep();
+    return m_record;
+}
+
+void SessionJoinHost::EndTick(std::optional<std::uint64_t> hash) {
+    if (!m_open)
+        throw std::logic_error("Session tick is not open");
+    m_open = false;
+    m_completed = m_record.tick;
+    auto frame = EncodeSessionTick({hash.has_value(), m_record});
+    if (frame.empty())
+        throw std::logic_error("Session tick record broke its own limits");
+    m_historyBytes += frame.size();
+    m_history.push_back({m_completed, hash, std::move(frame)});
+    const auto& limits = m_config.limits;
+    while (m_history.size() > 1 &&
+           (m_history.size() > limits.history_ticks || m_historyBytes > limits.history_bytes)) {
+        m_historyBytes -= m_history.front().frame.size();
+        m_history.pop_front();
+    }
+    ServeCheckpoints();
+    for (auto& [player, member] : m_members) {
+        (void)player;
+        if (!member.link)
+            continue;
+        if (m_completed - member.heard >= limits.stall_ticks &&
+            member.phase != Phase::AwaitCheckpoint)
+            Lose(member, SessionJoinRefusal::Timeout);
+        else if (!member.driven && m_completed - member.started >= limits.join_ticks)
+            Lose(member, SessionJoinRefusal::Timeout);
+        else
+            Pump(member);
+    }
+    Sweep();
+}
+
+// True when the records after that tick can still be streamed.
+bool SessionJoinHost::Covered(std::uint64_t completed) const {
+    return completed == m_completed || (completed < m_completed && !m_history.empty() &&
+                                        completed + 1 >= m_history.front().tick);
+}
+
+const SessionJoinHost::History* SessionJoinHost::Find(std::uint64_t tick) const {
+    if (m_history.empty() || tick < m_history.front().tick || tick > m_history.back().tick)
+        return nullptr;
+    return &m_history[static_cast<std::size_t>(tick - m_history.front().tick)];
+}
+
+void SessionJoinHost::ServeCheckpoints() {
+    std::erase_if(m_checkpoints, [](const auto& held) { return held.bytes.expired(); });
+    const auto waits = [](const auto& entry) {
+        return entry.second.link && entry.second.phase == Phase::AwaitCheckpoint;
+    };
+    if (std::ranges::none_of(m_members, waits))
+        return;
+    JoinCheckpoint source;
+    if (!m_checkpoints.empty()) {
+        const auto& held = m_checkpoints.back();
+        if (m_completed - held.tick <= m_config.limits.history_ticks / 2 && Covered(held.tick))
+            source = {held.tick, held.bytes.lock()};
+    }
+    if (!source.bytes) {
+        // Slow transfers can keep old checkpoints alive. Do not add a third.
+        if (m_checkpoints.size() >= kLiveCheckpoints)
+            return;
+        const auto work = m_hooks.checkpoint(source);
+        if (work == JoinWork::Pending)
+            return;
+        if (work == JoinWork::Failed || !source.bytes || source.bytes->empty() ||
+            source.bytes->size() > m_config.limits.checkpoint_bytes || source.tick > m_completed) {
+            for (auto& entry : m_members) {
+                if (waits(entry))
+                    Lose(entry.second, SessionJoinRefusal::CheckpointUnavailable);
+            }
+            return;
+        }
+        // Work that outlived its request can be too old. Ask again at the next tick.
+        if (!Covered(source.tick))
+            return;
+        m_checkpoints.push_back({source.tick, source.bytes});
+    }
+    for (auto& entry : m_members) {
+        if (waits(entry))
+            StartTransfer(entry.first, entry.second, source);
+    }
+}
+
+SessionJoinAccept SessionJoinHost::Answer(std::uint64_t player, const Member& member) const {
+    SessionJoinAccept accept{.attempt = member.attempt, .player = player};
+    accept.returning = member.proof.has_value();
+    if (member.proof)
+        accept.proof = *member.proof;
+    else
+        accept.credential = member.credential;
+    return accept;
+}
+
+void SessionJoinHost::StartTransfer(std::uint64_t player,
+                                    Member& member,
+                                    const JoinCheckpoint& source) {
+    const auto piece = m_config.limits.piece_bytes;
+    ++member.attempt;
+    member.source = source;
+    member.pieces = static_cast<std::uint32_t>((source.bytes->size() + piece - 1) / piece);
+    member.piece_next = member.piece_sent = member.piece_acked = 0;
+    member.accept = Answer(player, member);
+    member.accept.base_tick = source.tick;
+    member.accept.checkpoint_bytes = static_cast<std::uint32_t>(source.bytes->size());
+    member.accept.piece_bytes = static_cast<std::uint32_t>(piece);
+    member.accept.checkpoint_digest = Digest(*source.bytes);
+    member.accept_sent = false;
+    member.tick_next = source.tick + 1;
+    member.tick_sent = member.tick_acked = source.tick;
+    member.verified = 0;
+    member.heard = member.progress = m_completed;
+    member.phase = Phase::Transfer;
+}
+
+// The player has its own world at that tick and only needs the records since then.
+void SessionJoinHost::StartReplay(std::uint64_t player, Member& member, std::uint64_t completed) {
+    member.pieces = member.piece_next = member.piece_sent = member.piece_acked = 0;
+    ++member.attempt;
+    member.accept = Answer(player, member);
+    member.accept.base_tick = completed;
+    member.accept_sent = false;
+    member.tick_next = completed + 1;
+    member.tick_sent = member.tick_acked = completed;
+    member.progress = m_completed;
+    member.phase = Phase::Stream;
+}
+
+void SessionJoinHost::Restart(Member& member) {
+    if (member.driven || member.attempt >= m_config.limits.attempts)
+        return Lose(member, SessionJoinRefusal::HistoryExpired);
+    member.source = {};
+    member.phase = Phase::AwaitCheckpoint;
+}
+
+void SessionJoinHost::Pump(Member& member) {
+    if (member.phase == Phase::AwaitCheckpoint)
+        return;
+    const auto& limits = m_config.limits;
+    if (!Covered(member.tick_acked))
+        return Restart(member);
+    auto& link = *member.link;
+    const bool transfer = member.phase == Phase::Transfer;
+    const bool outstanding = transfer ? member.piece_next > member.piece_acked
+                                      : member.tick_next > member.tick_acked + 1;
+    if ((outstanding || member.accept_sent) &&
+        m_completed - member.progress >= limits.resend_ticks) {
+        member.piece_next = member.piece_acked;
+        member.tick_next = member.tick_acked + 1;
+        member.progress = m_completed;
+        // The answer itself may be what got lost.
+        if (member.piece_acked == 0 && member.tick_acked == member.accept.base_tick)
+            member.accept_sent = false;
+    }
+    // A refused send keeps its place and goes out at a later tick.
+    if (!member.accept_sent) {
+        if (!link.SendFrame(EncodeSessionJoinAccept(member.accept)))
+            return;
+        member.accept_sent = true;
+    }
+    if (transfer) {
+        const auto& bytes = *member.source.bytes;
+        const std::span<const std::uint8_t> all(reinterpret_cast<const std::uint8_t*>(bytes.data()),
+                                                bytes.size());
+        while (member.piece_next < member.pieces &&
+               member.piece_next - member.piece_acked < limits.piece_window) {
+            const auto offset = std::size_t{member.piece_next} * limits.piece_bytes;
+            const auto piece =
+                all.subspan(offset, std::min(limits.piece_bytes, all.size() - offset));
+            if (!link.SendFrame(EncodeSessionJoinPiece(member.attempt, member.piece_next, piece)))
+                return;
+            member.piece_sent = std::max(member.piece_sent, ++member.piece_next);
+        }
+        return;
+    }
+    while (member.tick_next <= m_completed &&
+           member.tick_next - member.tick_acked <= limits.tick_window) {
+        const auto* history = Find(member.tick_next);
+        if (!history || !link.SendFrame(history->frame))
+            return;
+        member.tick_sent = std::max(member.tick_sent, member.tick_next++);
+    }
+}
+
+SessionJoinStatus SessionJoinHost::status() const {
+    SessionJoinStatus result;
+    result.connections = m_connections.size();
+    result.joining = Joining();
+    result.in_world = static_cast<std::size_t>(
+        std::ranges::count_if(m_members, [](const auto& entry) { return entry.second.in_world; }));
+    result.suspended =
+        static_cast<std::size_t>(std::ranges::count_if(m_members, [](const auto& entry) {
+            return entry.second.in_world && !entry.second.driven;
+        }));
+    result.history_ticks = m_history.size();
+    result.history_bytes = m_historyBytes;
+    result.checkpoints = static_cast<std::size_t>(std::ranges::count_if(
+        m_checkpoints, [](const auto& held) { return !held.bytes.expired(); }));
+    result.ignored_inputs = m_ignoredInputs;
+    result.last_refusal = m_lastRefusal;
+    return result;
+}
+
+SessionJoinClient::SessionJoinClient(std::shared_ptr<ILockstepTransport> link,
+                                     const SessionJoinClientConfig& config,
+                                     SessionJoinClientHooks hooks)
+    : m_link(std::move(link))
+    , m_config(config)
+    , m_hooks(std::move(hooks)) {
+    if (!m_link || !m_hooks.restore || !m_hooks.apply || config.ticks_per_poll == 0 ||
+        config.buffered_ticks == 0 || config.resend_polls == 0)
+        throw std::invalid_argument("Invalid session join client");
+    m_request.fingerprint = config.fingerprint;
+    if (config.resume) {
+        m_request.player = config.resume->player;
+        m_request.nonce = MakeSessionSecret();
+        m_credential = config.resume->credential;
+        m_request.completed_tick = m_completed = config.resume->completed_tick;
+        m_request.completed_hash = config.resume->completed_hash;
+        m_hasWorld = m_completed != 0;
+    }
+    if (m_link->IsPublicPlaintext() && !config.allow_public_plaintext)
+        Fail(SessionJoinRefusal::Unprotected);
+}
+
+std::optional<SessionResume> SessionJoinClient::resume() const {
+    if (m_request.player == 0 || m_left)
+        return std::nullopt;
+    SessionResume result{m_request.player, m_credential, 0, 0};
+    if (m_hasWorld) {
+        result.completed_tick = m_completed;
+        if (m_verified && m_verified->tick == m_completed)
+            result.completed_hash = *m_verified->hash;
+        else if (m_request.completed_tick == m_completed)
+            result.completed_hash = m_request.completed_hash;
+    }
+    return result;
+}
+
+void SessionJoinClient::BindPrediction(std::weak_ptr<BodyPrediction> prediction) {
+    m_prediction = std::move(prediction);
+    UpdatePrediction();
+}
+
+void SessionJoinClient::SetEpoch(std::uint32_t epoch) {
+    if (epoch == m_epoch)
+        return;
+    m_epoch = epoch;
+    UpdatePrediction();
+}
+
+void SessionJoinClient::UpdatePrediction() {
+    const auto prediction = m_prediction.lock();
+    if (!prediction)
+        return;
+    if (m_epoch == 0)
+        prediction->Suspend(PredictionStatus::Discontinuity);
+    else
+        prediction->BeginSession(m_epoch);
+}
+
+void SessionJoinClient::Fail(SessionJoinRefusal reason) {
+    if (m_phase == SessionJoinPhase::Failed)
+        return;
+    m_phase = SessionJoinPhase::Failed;
+    m_refusal = reason;
+    m_staged = {};
+    m_early.clear();
+    m_ticks.clear();
+    SetEpoch(0);
+    m_link->Close();
+}
+
+void SessionJoinClient::Leave() {
+    m_left = true;
+    if (m_phase == SessionJoinPhase::Failed || m_phase == SessionJoinPhase::Leaving)
+        return;
+    m_phase = SessionJoinPhase::Leaving;
+    SetEpoch(0);
+    m_staged = {};
+    m_early.clear();
+    m_ticks.clear();
+    m_heard = m_polls;
+    (void)m_link->SendFrame(EncodeSessionLeave());
+}
+
+void SessionJoinClient::Poll() {
+    if (m_phase == SessionJoinPhase::Failed)
+        return;
+    if (m_phase == SessionJoinPhase::Requesting && m_polls % m_config.resend_polls == 0)
+        (void)m_link->SendFrame(EncodeSessionJoinRequest(m_request));
+    ++m_polls;
+    if (m_phase == SessionJoinPhase::Leaving) {
+        bool answered = false;
+        const bool open = Drain(*m_link, [&](const SessionFrame& frame) {
+            answered = PeekSessionJoinTag(frame) == SessionJoinTag::Refuse;
+            return !answered;
+        });
+        if (answered || !open || m_polls - m_heard >= m_config.stall_polls)
+            return Fail(SessionJoinRefusal::Closed);
+        if ((m_polls - m_heard) % m_config.resend_polls == 0)
+            (void)m_link->SendFrame(EncodeSessionLeave());
+        return;
+    }
+    const bool open = Drain(*m_link, [&](const SessionFrame& frame) {
+        m_heard = m_polls;
+        Handle(frame);
+        return m_phase != SessionJoinPhase::Failed;
+    });
+    if (m_phase == SessionJoinPhase::Failed)
+        return;
+    if (!open)
+        return Fail(SessionJoinRefusal::Closed);
+    if (m_polls - m_heard >= m_config.stall_polls)
+        return Fail(SessionJoinRefusal::Timeout);
+    if (m_phase == SessionJoinPhase::Restoring) {
+        const auto work = m_hooks.restore(m_accept.base_tick, m_staged);
+        if (work == JoinWork::Failed)
+            return Fail(SessionJoinRefusal::Incompatible);
+        if (work == JoinWork::Ready) {
+            m_staged = {};
+            m_completed = m_accept.base_tick;
+            m_hasWorld = true;
+            m_phase = SessionJoinPhase::CatchingUp;
+        }
+    }
+    if (m_phase == SessionJoinPhase::CatchingUp || m_phase == SessionJoinPhase::Active)
+        Apply();
+    if (m_phase != SessionJoinPhase::Failed)
+        Acknowledge();
+}
+
+void SessionJoinClient::Handle(const SessionFrame& frame) {
+    const auto tag = PeekSessionJoinTag(frame);
+    if (tag == SessionJoinTag::Refuse) {
+        SessionJoinRefusal reason{};
+        return Fail(DecodeSessionJoinRefuse(frame, reason) ? reason : SessionJoinRefusal::Protocol);
+    }
+    if (tag == SessionJoinTag::Challenge) {
+        SessionNonce nonce;
+        // Only a return is ever asked, and only one question belongs to a connection.
+        if (!DecodeSessionChallenge(frame, nonce) || !m_config.resume ||
+            (m_challenge && *m_challenge != nonce))
+            return Fail(SessionJoinRefusal::Protocol);
+        m_challenge = nonce;
+        if (m_phase == SessionJoinPhase::Requesting)
+            (void)m_link->SendFrame(EncodeSessionProof(
+                ProveSession(m_credential, SessionProofSide::Player, m_request, nonce)));
+        return;
+    }
+    if (tag == SessionJoinTag::Accept) {
+        SessionJoinAccept accept;
+        if (!DecodeSessionJoinAccept(frame, accept))
+            return Fail(SessionJoinRefusal::Protocol);
+        return OnAccept(accept);
+    }
+    if (tag == SessionJoinTag::Piece) {
+        SessionJoinPiece piece;
+        if (!DecodeSessionJoinPiece(frame, piece))
+            return Fail(SessionJoinRefusal::Protocol);
+        return OnPiece(std::move(piece));
+    }
+    if (tag == SessionJoinTag::Tick) {
+        SessionTickFrame tick;
+        if (!DecodeSessionTick(frame, tick))
+            return Fail(SessionJoinRefusal::Protocol);
+        const auto completed =
+            m_phase == SessionJoinPhase::CatchingUp || m_phase == SessionJoinPhase::Active
+                ? m_completed
+                : m_accept.base_tick;
+        // Records are the same in every attempt. The host sends again what is not kept.
+        if (m_accept.attempt != 0 && tick.record.tick > completed &&
+            tick.record.tick - completed <= m_config.buffered_ticks)
+            m_ticks.try_emplace(tick.record.tick, std::move(tick));
+        return;
+    }
+    Fail(SessionJoinRefusal::Protocol);
+}
+
+void SessionJoinClient::OnAccept(const SessionJoinAccept& accept) {
+    if (accept.attempt <= m_accept.attempt)
+        return;
+    // Only the first answer can continue the world that the request named.
+    const bool replay = accept.checkpoint_bytes == 0;
+    if ((replay && (m_accept.attempt != 0 || !m_hasWorld || accept.base_tick != m_completed)) ||
+        accept.checkpoint_bytes > m_config.checkpoint_bytes ||
+        (m_request.player != 0 && m_request.player != accept.player) ||
+        accept.returning != m_config.resume.has_value())
+        return Fail(SessionJoinRefusal::Protocol);
+    // Somebody else may answer at the host's address.
+    if (accept.returning &&
+        (!m_challenge ||
+         !SameProof(accept.proof,
+                    ProveSession(m_credential, SessionProofSide::Host, m_request, *m_challenge))))
+        return Fail(SessionJoinRefusal::Credential);
+    m_accept = accept;
+    m_request.player = accept.player;
+    if (!accept.returning)
+        m_credential = accept.credential;
+    m_staged = {};
+    m_early.clear();
+    m_nextPiece = 0;
+    m_ticks.clear();
+    m_verified.reset();
+    SetEpoch(0);
+    m_phase = replay ? SessionJoinPhase::CatchingUp : SessionJoinPhase::Transferring;
+}
+
+// Keeps a few pieces that arrive early. Memory grows only with bytes that arrived.
+void SessionJoinClient::OnPiece(SessionJoinPiece&& piece) {
+    if (m_phase != SessionJoinPhase::Transferring || piece.attempt != m_accept.attempt ||
+        piece.index < m_nextPiece || piece.index - m_nextPiece > kEarlyPieces)
+        return;
+    const auto offset = std::uint64_t{piece.index} * m_accept.piece_bytes;
+    if (offset >= m_accept.checkpoint_bytes ||
+        piece.bytes.size() !=
+            std::min<std::uint64_t>(m_accept.piece_bytes, m_accept.checkpoint_bytes - offset))
+        return Fail(SessionJoinRefusal::Protocol);
+    m_early.try_emplace(piece.index, std::move(piece.bytes));
+    for (auto next = m_early.begin(); next != m_early.end() && next->first == m_nextPiece;
+         next = m_early.erase(next)) {
+        m_staged.append(next->second.begin(), next->second.end());
+        ++m_nextPiece;
+    }
+    if (m_staged.size() == m_accept.checkpoint_bytes)
+        FinishTransfer();
+}
+
+void SessionJoinClient::FinishTransfer() {
+    if (Digest(m_staged) != m_accept.checkpoint_digest)
+        return Fail(SessionJoinRefusal::Protocol);
+    m_phase = SessionJoinPhase::Restoring;
+}
+
+void SessionJoinClient::Apply() {
+    for (std::size_t count = 0; count < m_config.ticks_per_poll; ++count) {
+        const auto next = m_ticks.find(m_completed + 1);
+        if (next == m_ticks.end())
+            return;
+        const auto frame = std::move(next->second);
+        m_ticks.erase(next);
+        std::optional<std::uint64_t> hash;
+        if (!m_hooks.apply(frame.record, frame.verify, hash) || (frame.verify && !hash)) {
+            // The world is between two ticks. A return needs a checkpoint.
+            m_hasWorld = false;
+            return Fail(SessionJoinRefusal::Diverged);
+        }
+        m_completed = frame.record.tick;
+        if (frame.verify)
+            m_verified = SessionTickAck{m_accept.attempt, m_completed, hash};
+        for (const auto& event : frame.record.events) {
+            if (event.player != m_request.player)
+                continue;
+            const bool active =
+                event.kind == SessionEventKind::Activate || event.kind == SessionEventKind::Resume;
+            m_phase = active ? SessionJoinPhase::Active : SessionJoinPhase::CatchingUp;
+            SetEpoch(active ? event.epoch : 0);
+            m_sequence = 0;
+        }
+    }
+}
+
+// Repeats the newest state every time, so a lost acknowledgement needs no timer, and a
+// long restore still shows the host that the player is there.
+void SessionJoinClient::Acknowledge() {
+    if (m_accept.attempt == 0)
+        return;
+    if (m_phase == SessionJoinPhase::Transferring || m_phase == SessionJoinPhase::Restoring) {
+        (void)m_link->SendFrame(EncodeSessionPieceAck({m_accept.attempt, m_nextPiece}));
+        return;
+    }
+    if (m_verified)
+        (void)m_link->SendFrame(EncodeSessionTickAck(*m_verified));
+    if (!m_verified || m_verified->tick != m_completed)
+        (void)m_link->SendFrame(
+            EncodeSessionTickAck({m_accept.attempt, m_completed, std::nullopt}));
+}
+
+bool SessionJoinClient::SendInput(std::span<const std::uint8_t> bytes) {
+    if (m_phase != SessionJoinPhase::Active || bytes.size() > kMaxSessionInputBytes)
+        return false;
+    return m_link->SendFrame(
+        EncodeSessionInput({m_epoch, ++m_sequence, {bytes.begin(), bytes.end()}}),
+        FrameDelivery::Unreliable);
+}
+
+} // namespace Luminumbra::Net

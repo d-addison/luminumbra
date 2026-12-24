@@ -407,6 +407,22 @@ void BodyPrediction::Suspend(PredictionStatus reason) {
     m_last.status = reason;
 }
 
+bool BodyPrediction::BeginSession(std::uint32_t session_epoch) {
+    if (session_epoch <= owner().session_epoch)
+        return false;
+    Suspend(PredictionStatus::Discontinuity);
+    // An earlier suspension kept its inputs for replay. They belong to the old epoch.
+    m_history.clear();
+    m_terminal.clear();
+    m_presented.clear();
+    auto& ledger = m_group.Find(m_owner)->ledger;
+    auto state = ledger.state();
+    state.session_epoch = session_epoch;
+    ledger =
+        body::IntentLedger(std::move(state), m_profile ? m_profile->verbs : body::VerbSupport{});
+    return true;
+}
+
 BodyCorrectionResult BodyPrediction::Reconcile(std::uint64_t server_tick,
                                                std::span<const std::uint8_t> canonical,
                                                bool full) {

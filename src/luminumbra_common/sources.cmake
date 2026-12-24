@@ -114,11 +114,15 @@ set(COMMON_ENGINE_SOURCES
     # Net
     # delay-based lockstep transport (engine-generic; LoopbackTransport
     # for gates/tests, _WIN32-guarded TcpTransport for loopback+LAN).
+    ${CMAKE_CURRENT_LIST_DIR}/net/LockstepResume.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/LockstepSession.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/ProtocolNegotiation.cpp
     #  authoritative-server state-replication wire protocol.
     ${CMAKE_CURRENT_LIST_DIR}/net/ReplicationProtocol.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/ReplicationAdmission.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/net/SessionJoinProtocol.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/net/SessionProof.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/net/SessionJoin.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/BodyCommands.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/BodyPrediction.cpp
     ${CMAKE_CURRENT_LIST_DIR}/replay/BodyTickRecord.cpp
@@ -249,6 +253,7 @@ set(COMMON_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/persistence/SessionAuthority.cpp
     ${CMAKE_CURRENT_LIST_DIR}/replay/SessionReplay.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/RuntimeCheckpoint.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/SessionWorld.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/GameSession.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/GameSessionPhysics.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/CreatureRegions.cpp

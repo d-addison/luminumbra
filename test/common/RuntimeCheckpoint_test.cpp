@@ -8,6 +8,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -16,6 +17,8 @@
 #include <stdexcept>
 #include <stop_token>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -358,5 +361,259 @@ TEST_F(RuntimeCheckpointTest, RejectsIncompatibleTruncatedAndResealedDivergence)
     EXPECT_NE(report.error.find("authority verification"), std::string::npos);
     EXPECT_EQ(Hash(*host), hash);
     EXPECT_EQ(host->GetSimulationTickCount(), 0u);
+}
+
+// A game rule outside the engine. It feeds the energy field from its own counter.
+struct TideModule {
+    std::uint64_t ticks = 0;
+    std::size_t padding = 0;
+    bool refuse = false;
+
+    static Luminumbra::world::SessionModule Make(TideModule& tide) {
+        Luminumbra::world::SessionTask task;
+        task.id = "tide.step";
+        task.phase = "Creatures";
+        task.state = &tide;
+        task.run = [](void* state, const Luminumbra::world::SessionTaskContext& context) {
+            auto& self = *static_cast<TideModule*>(state);
+            ++self.ticks;
+            (void)context.session.GetEnergyFieldState()->QueueRegionalDeposit(
+                context.tick * 16 + 1, 201, -101, 1, static_cast<int>(self.ticks % 7 + 1) * 100);
+        };
+        Luminumbra::world::SessionModule module;
+        module.tasks.push_back(std::move(task));
+        module.checkpoint = Luminumbra::world::SessionModuleState{
+            .version = 3,
+            .max_bytes = 32,
+            .state = &tide,
+            .capture =
+                [](const void* state, std::string& bytes) {
+                    const auto& self = *static_cast<const TideModule*>(state);
+                    bytes = std::to_string(self.ticks) + std::string(self.padding, ' ');
+                    return !self.refuse;
+                },
+            .restore =
+                [](void* state, std::string_view bytes) {
+                    auto& self = *static_cast<TideModule*>(state);
+                    if (self.refuse || bytes.empty() || bytes.size() > 19 ||
+                        bytes.find_first_not_of("0123456789") != std::string_view::npos)
+                        return false;
+                    self.ticks = std::stoull(std::string(bytes));
+                    return true;
+                }};
+        return module;
+    }
+};
+
+TEST_F(RuntimeCheckpointTest, ModuleStateContinuesAndIncompatibleModulesRefuse) {
+    using Luminumbra::world::SessionModuleResult;
+    TideModule live;
+    auto host = Fresh();
+    host->SetReplicatedSimulationAnchors({});
+    ASSERT_EQ(host->RegisterModule("tide", TideModule::Make(live)), SessionModuleResult::Ok);
+    for (int i = 0; i < 3; ++i)
+        ASSERT_NO_FATAL_FAILURE(Advance(*host));
+    ASSERT_EQ(live.ticks, 3u);
+    RuntimeCheckpointReport report;
+    const auto frozen = RuntimeCheckpoint::Capture(*host, report);
+    ASSERT_TRUE(frozen) << report.error;
+    std::string bytes;
+    ASSERT_TRUE(frozen->Encode(bytes, report)) << report.error;
+
+    TideModule resumed;
+    auto candidate = Fresh();
+    ASSERT_EQ(candidate->RegisterModule("tide", TideModule::Make(resumed)),
+              SessionModuleResult::Ok);
+    const auto world = RuntimeCheckpoint::Restore(bytes, std::move(candidate), root.path(), report);
+    ASSERT_TRUE(world) << report.error;
+    EXPECT_EQ(resumed.ticks, 3u);
+    std::string changed = Hash(*host);
+    for (int i = 0; i < 6; ++i) {
+        ASSERT_NO_FATAL_FAILURE(Advance(*host));
+        ASSERT_NO_FATAL_FAILURE(Advance(world->session()));
+        ASSERT_EQ(Hash(*host), Hash(world->session())) << "step " << i;
+    }
+    EXPECT_NE(Hash(*host), changed);
+    EXPECT_EQ(resumed.ticks, live.ticks);
+
+    const auto refused = [&](const std::string& input, const auto& configure) {
+        TideModule other;
+        auto receiver = Fresh();
+        configure(*receiver, other);
+        const auto result =
+            RuntimeCheckpoint::Restore(input, std::move(receiver), root.path(), report);
+        EXPECT_FALSE(result);
+        return report.error;
+    };
+    EXPECT_NE(refused(bytes, [](GameSession&, TideModule&) {}).find("roster"), std::string::npos);
+    EXPECT_NE(refused(bytes,
+                      [](GameSession& session, TideModule& other) {
+                          auto module = TideModule::Make(other);
+                          module.checkpoint->version = 4;
+                          ASSERT_EQ(session.RegisterModule("tide", module),
+                                    SessionModuleResult::Ok);
+                      })
+                  .find("Incompatible checkpoint module"),
+              std::string::npos);
+    EXPECT_NE(refused(bytes,
+                      [](GameSession& session, TideModule& other) {
+                          auto module = TideModule::Make(other);
+                          module.tasks.front().phase = "Agents";
+                          ASSERT_EQ(session.RegisterModule("tide", module),
+                                    SessionModuleResult::Ok);
+                      })
+                  .find("Incompatible checkpoint module"),
+              std::string::npos);
+    EXPECT_NE(refused(bytes,
+                      [](GameSession& session, TideModule& other) {
+                          other.refuse = true;
+                          ASSERT_EQ(session.RegisterModule("tide", TideModule::Make(other)),
+                                    SessionModuleResult::Ok);
+                      })
+                  .find("module restore refused"),
+              std::string::npos);
+    const auto same = [](GameSession& session, TideModule& other) {
+        ASSERT_EQ(session.RegisterModule("tide", TideModule::Make(other)), SessionModuleResult::Ok);
+    };
+    // The module record is last: one byte of state, then the eight byte seal.
+    auto corrupt = bytes;
+    corrupt.at(corrupt.size() - 9) = 'x';
+    ResealCheckpoint(corrupt);
+    EXPECT_NE(refused(corrupt, same).find("module restore refused"), std::string::npos);
+    auto oversized = bytes;
+    oversized.at(oversized.size() - 12) = 1;
+    ResealCheckpoint(oversized);
+    EXPECT_NE(refused(oversized, same).find("limit"), std::string::npos);
+    auto trailing = bytes;
+    trailing.insert(trailing.size() - 8, 1, '\0');
+    ResealCheckpoint(trailing);
+    EXPECT_NE(refused(trailing, same).find("Trailing"), std::string::npos);
+}
+
+TEST_F(RuntimeCheckpointTest, ModuleCodecIsBoundedAndUncapturedStateIsReported) {
+    using Luminumbra::world::SessionModuleResult;
+    using Luminumbra::world::SessionModuleState;
+    TideModule tide;
+    auto host = Fresh();
+    host->SetReplicatedSimulationAnchors({});
+    for (const auto& spoil :
+         {+[](SessionModuleState& codec) { codec.version = 0; },
+          +[](SessionModuleState& codec) { codec.max_bytes = 0; },
+          +[](SessionModuleState& codec) { codec.max_bytes = SessionModuleState::kMaxBytes + 1; },
+          +[](SessionModuleState& codec) { codec.capture = nullptr; },
+          +[](SessionModuleState& codec) {
+              codec.restore = nullptr;
+          }}) {
+        auto module = TideModule::Make(tide);
+        spoil(*module.checkpoint);
+        EXPECT_EQ(host->RegisterModule("tide", module), SessionModuleResult::InvalidModule);
+    }
+    ASSERT_EQ(host->RegisterModule("tide", TideModule::Make(tide)), SessionModuleResult::Ok);
+    Luminumbra::Commands::Definition command;
+    command.name = "aside.note";
+    command.description = "Keep a private note";
+    command.authority = Luminumbra::Commands::Authority::Authoritative;
+    command.execute = [](void*, const Luminumbra::Commands::Invocation&) {
+        return Luminumbra::Commands::Result{};
+    };
+    ASSERT_EQ(host->RegisterModule("aside", {{}, {command}}), SessionModuleResult::Ok);
+    RuntimeCheckpointReport report;
+    ASSERT_TRUE(RuntimeCheckpoint::Capture(*host, report)) << report.error;
+    EXPECT_NE(std::ranges::find(report.not_captured, "module aside"), report.not_captured.end());
+    EXPECT_EQ(std::ranges::find(report.not_captured, "module tide"), report.not_captured.end());
+    tide.padding = 32;
+    EXPECT_FALSE(RuntimeCheckpoint::Capture(*host, report));
+    EXPECT_NE(report.error.find("tide"), std::string::npos);
+    tide.padding = 0;
+    tide.refuse = true;
+    EXPECT_FALSE(RuntimeCheckpoint::Capture(*host, report));
+    EXPECT_EQ(host->GetSimulationTickCount(), 0u);
+}
+
+TEST_F(RuntimeCheckpointTest, ReleasedAvatarSlotsCompactBeforeCapture) {
+    auto host = Fresh();
+    host->SetReplicatedSimulationAnchors({});
+    auto& physics = *host->GetPhysicsSystem();
+    std::vector<Luminumbra::World::PlayerAvatar> roster;
+    const auto join = [&](float x) {
+        Luminumbra::World::PlayerAvatar avatar;
+        avatar.position = {x, 60, 4};
+        avatar.player_id =
+            static_cast<std::uint32_t>(physics.create_avatar_character(avatar.position));
+        const auto at = std::min<std::size_t>(avatar.player_id, roster.size());
+        roster.insert(roster.begin() + static_cast<std::ptrdiff_t>(at), avatar);
+    };
+    const auto step = [](GameSession& session,
+                         std::vector<Luminumbra::World::PlayerAvatar>& avatars) {
+        // The tick steps the avatars itself; the roster then follows their bodies.
+        Advance(session);
+        const auto& bodies = *session.GetPhysicsSystem();
+        for (std::size_t i = 0; i < avatars.size(); ++i) {
+            avatars[i].position = bodies.get_avatar_position(i);
+            avatars[i].velocity = bodies.get_avatar_velocity(i);
+        }
+    };
+    join(2);
+    join(6);
+    join(10);
+    host->ConfigureOwnerContinuation(roster, 3, false, false);
+    ASSERT_NO_FATAL_FAILURE(step(*host, roster));
+    physics.remove_avatar_character(1);
+    roster.erase(roster.begin() + 1);
+    host->ConfigureOwnerContinuation(roster, 2, false, false);
+    RuntimeCheckpointReport report;
+    EXPECT_FALSE(RuntimeCheckpoint::Capture(*host, report));
+    ASSERT_EQ(physics.compact_avatar_characters(), (std::vector<std::size_t>{0, 2}));
+    ASSERT_EQ(physics.avatar_character_slot_count(), 2u);
+    roster[1].player_id = 1;
+    EXPECT_FLOAT_EQ(physics.get_avatar_position(1).x, 10.0f);
+    join(14);
+    ASSERT_EQ(roster.back().player_id, 2u);
+    host->ConfigureOwnerContinuation(roster, 3, false, false);
+    ASSERT_NO_FATAL_FAILURE(step(*host, roster));
+
+    const auto frozen = RuntimeCheckpoint::Capture(*host, report);
+    ASSERT_TRUE(frozen) << report.error;
+    std::string bytes;
+    ASSERT_TRUE(frozen->Encode(bytes, report)) << report.error;
+    const auto world = RuntimeCheckpoint::Restore(bytes, Fresh(), root.path(), report);
+    ASSERT_TRUE(world) << report.error;
+    ASSERT_EQ(world->avatars().size(), 3u);
+    for (int i = 0; i < 4; ++i) {
+        physics.set_avatar_wish_velocity(1, {1.5f, -0.5f});
+        world->session().GetPhysicsSystem()->set_avatar_wish_velocity(1, {1.5f, -0.5f});
+        ASSERT_NO_FATAL_FAILURE(step(*host, roster));
+        ASSERT_NO_FATAL_FAILURE(step(world->session(), world->avatars()));
+        std::string left, right;
+        ASSERT_TRUE(host->CaptureOwnerContinuation(left));
+        ASSERT_TRUE(world->session().CaptureOwnerContinuation(right));
+        EXPECT_EQ(P::StableChecksum(left), P::StableChecksum(right)) << "step " << i;
+        EXPECT_EQ(Hash(*host), Hash(world->session())) << "step " << i;
+    }
+}
+
+// Prints the size and time of a larger wet world. Only sizes are asserted: the elapsed
+// time belongs to the machine.
+TEST_F(RuntimeCheckpointTest, SixtyFourWetChunksStayBounded) {
+    auto host = Fresh();
+    host->SetReplicatedSimulationAnchors({});
+    for (std::size_t i = 0; i < 64; ++i)
+        ASSERT_TRUE(host->GetWorldSystem()->adopt_streamed_chunk(Support::SchedulerChunk(i, 32)));
+    RuntimeCheckpointReport report;
+    const auto frozen = RuntimeCheckpoint::Capture(*host, report);
+    ASSERT_TRUE(frozen) << report.error;
+    Trace("capture", report);
+    EXPECT_EQ(report.chunks, 64u);
+    const auto captured = report.captured_bytes;
+    std::string bytes;
+    ASSERT_TRUE(frozen->Encode(bytes, report)) << report.error;
+    Trace("encode", report);
+    EXPECT_LE(bytes.size(), RuntimeCheckpointLimits::kMaxBytes);
+    const auto world = RuntimeCheckpoint::Restore(bytes, Fresh(), root.path(), report);
+    ASSERT_TRUE(world) << report.error;
+    Trace("restore", report);
+    EXPECT_EQ(Hash(world->session()), Hash(*host));
+    EXPECT_FALSE(RuntimeCheckpoint::Capture(*host, report, {.bytes = captured - 1}));
+    EXPECT_FALSE(RuntimeCheckpoint::Capture(*host, report, {.chunks = 63}));
 }
 } // namespace

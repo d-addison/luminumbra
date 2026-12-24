@@ -1,0 +1,196 @@
+#pragma once
+
+// Wire frames for joining and rejoining a running session. Engine-generic: the checkpoint
+// and the per-player inputs are opaque bytes. Every decoder refuses truncated, oversized,
+// trailing and out-of-range input before it allocates from a received length.
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <vector>
+
+namespace Luminumbra::Net {
+
+// Changes whenever a join frame or its meaning changes.
+inline constexpr std::uint16_t kSessionJoinVersion = 2;
+inline constexpr std::size_t kMaxSessionPlayers = 64;
+inline constexpr std::size_t kMaxJoinPieceBytes = 64u * 1024u;
+inline constexpr std::size_t kMaxJoinCheckpointBytes = 128u * 1024u * 1024u;
+inline constexpr std::size_t kMaxSpawnBytes = 64;
+inline constexpr std::size_t kMaxSessionInputBytes = 256;
+inline constexpr std::size_t kMaxTickRecordBytes = 32u * 1024u;
+static_assert(kMaxSessionPlayers * (14 + kMaxSpawnBytes + 10 + kMaxSessionInputBytes) + 16 <=
+              kMaxTickRecordBytes);
+
+// Tags 0x01-0x08 and 0x10-0x17 belong to the replication protocol.
+enum class SessionJoinTag : std::uint8_t {
+    Request = 0x20,
+    Accept = 0x21,
+    Refuse = 0x22,
+    Piece = 0x23,
+    PieceAck = 0x24,
+    Tick = 0x25,
+    TickAck = 0x26,
+    Input = 0x27,
+    Leave = 0x28,
+    Challenge = 0x29,
+    Proof = 0x2A,
+};
+
+enum class SessionJoinRefusal : std::uint8_t {
+    None = 0,
+    Version,
+    Incompatible,
+    Full,
+    // Too many other joins are running. A later attempt can succeed.
+    Busy,
+    // An unknown player and a wrong credential give the same answer.
+    Credential,
+    CheckpointUnavailable,
+    HistoryExpired,
+    Timeout,
+    Diverged,
+    Protocol,
+    Closed,
+    // The link has no encryption and reaches beyond the local network.
+    Unprotected,
+};
+[[nodiscard]] const char* DescribeSessionJoinRefusal(SessionJoinRefusal refusal);
+
+// Shows that a player owns its place in the session. Keep it out of logs. It crosses the
+// link once, in the answer to a first join. A return only proves it (see SessionProof.h).
+using SessionCredential = std::array<std::uint8_t, 32>;
+// Random bytes that are new for every connection.
+using SessionNonce = std::array<std::uint8_t, 32>;
+using SessionProof = std::array<std::uint8_t, 32>;
+
+struct SessionJoinRequest {
+    std::uint16_t version = kSessionJoinVersion;
+    // Covers the build, content and configuration that the checkpoint depends on.
+    std::uint64_t fingerprint = 0;
+    // Zero for a first join. The rest only applies to a reconnect.
+    // The host answers it with a Challenge, and the player that with a Proof.
+    std::uint64_t player = 0;
+    SessionNonce nonce{};
+    // Last tick the player's own world completed, and its hash. Zero if there is none.
+    std::uint64_t completed_tick = 0;
+    std::uint64_t completed_hash = 0;
+};
+
+struct SessionJoinAccept {
+    // Grows with every restarted transfer. Frames of an older attempt are ignored.
+    std::uint32_t attempt = 0;
+    std::uint64_t player = 0;
+    // A return carries the host's proof instead of the credential.
+    bool returning = false;
+    SessionCredential credential{};
+    SessionProof proof{};
+    // Tick records start at base_tick + 1.
+    std::uint64_t base_tick = 0;
+    // Zero bytes: the player continues its own world from base_tick.
+    std::uint32_t checkpoint_bytes = 0;
+    std::uint32_t piece_bytes = 0;
+    std::uint64_t checkpoint_digest = 0;
+};
+
+struct SessionJoinPiece {
+    std::uint32_t attempt = 0;
+    std::uint32_t index = 0;
+    std::vector<std::uint8_t> bytes;
+};
+
+struct SessionPieceAck {
+    std::uint32_t attempt = 0;
+    // Every piece before this index has arrived.
+    std::uint32_t next = 0;
+};
+
+enum class SessionEventKind : std::uint8_t {
+    // Create the player's avatar from the spawn bytes.
+    Activate = 1,
+    // Keep the avatar in the world with neutral input.
+    Suspend = 2,
+    // Give the retained avatar back to its player.
+    Resume = 3,
+    // Remove the avatar.
+    Depart = 4,
+};
+
+struct SessionEvent {
+    SessionEventKind kind = SessionEventKind::Activate;
+    std::uint64_t player = 0;
+    // Counts activations and resumptions. Inputs name the epoch they belong to.
+    std::uint32_t epoch = 0;
+    std::vector<std::uint8_t> spawn;
+};
+
+struct SessionInput {
+    std::uint64_t player = 0;
+    std::vector<std::uint8_t> bytes;
+};
+
+// Everything from outside the simulation that decides one tick. A player without an entry
+// in inputs has neutral input. Every world applies the same records in the same order.
+struct SessionTickRecord {
+    std::uint64_t tick = 0;
+    std::vector<SessionEvent> events;
+    std::vector<SessionInput> inputs;
+};
+
+struct SessionTickFrame {
+    // The receiver reports the authority hash after this tick.
+    bool verify = false;
+    SessionTickRecord record;
+};
+
+struct SessionTickAck {
+    std::uint32_t attempt = 0;
+    std::uint64_t tick = 0;
+    std::optional<std::uint64_t> hash;
+};
+
+struct SessionInputMsg {
+    std::uint32_t epoch = 0;
+    std::uint32_t sequence = 0;
+    std::vector<std::uint8_t> bytes;
+};
+
+using SessionFrame = std::vector<std::uint8_t>;
+
+[[nodiscard]] std::optional<SessionJoinTag> PeekSessionJoinTag(std::span<const std::uint8_t> frame);
+
+[[nodiscard]] SessionFrame EncodeSessionJoinRequest(const SessionJoinRequest& message);
+[[nodiscard]] SessionFrame EncodeSessionJoinAccept(const SessionJoinAccept& message);
+[[nodiscard]] SessionFrame EncodeSessionJoinRefuse(SessionJoinRefusal refusal);
+[[nodiscard]] SessionFrame EncodeSessionJoinPiece(std::uint32_t attempt,
+                                                  std::uint32_t index,
+                                                  std::span<const std::uint8_t> bytes);
+[[nodiscard]] SessionFrame EncodeSessionPieceAck(const SessionPieceAck& message);
+// Empty when the record breaks a limit above.
+[[nodiscard]] SessionFrame EncodeSessionTick(const SessionTickFrame& message);
+[[nodiscard]] SessionFrame EncodeSessionTickAck(const SessionTickAck& message);
+[[nodiscard]] SessionFrame EncodeSessionInput(const SessionInputMsg& message);
+[[nodiscard]] SessionFrame EncodeSessionLeave();
+[[nodiscard]] SessionFrame EncodeSessionChallenge(const SessionNonce& nonce);
+[[nodiscard]] SessionFrame EncodeSessionProof(const SessionProof& proof);
+
+// The output is only meaningful when the decoder returns true.
+[[nodiscard]] bool DecodeSessionJoinRequest(std::span<const std::uint8_t> frame,
+                                            SessionJoinRequest& out);
+[[nodiscard]] bool DecodeSessionJoinAccept(std::span<const std::uint8_t> frame,
+                                           SessionJoinAccept& out);
+[[nodiscard]] bool DecodeSessionJoinRefuse(std::span<const std::uint8_t> frame,
+                                           SessionJoinRefusal& out);
+[[nodiscard]] bool DecodeSessionJoinPiece(std::span<const std::uint8_t> frame,
+                                          SessionJoinPiece& out);
+[[nodiscard]] bool DecodeSessionPieceAck(std::span<const std::uint8_t> frame, SessionPieceAck& out);
+[[nodiscard]] bool DecodeSessionTick(std::span<const std::uint8_t> frame, SessionTickFrame& out);
+[[nodiscard]] bool DecodeSessionTickAck(std::span<const std::uint8_t> frame, SessionTickAck& out);
+[[nodiscard]] bool DecodeSessionInput(std::span<const std::uint8_t> frame, SessionInputMsg& out);
+[[nodiscard]] bool DecodeSessionLeave(std::span<const std::uint8_t> frame);
+[[nodiscard]] bool DecodeSessionChallenge(std::span<const std::uint8_t> frame, SessionNonce& out);
+[[nodiscard]] bool DecodeSessionProof(std::span<const std::uint8_t> frame, SessionProof& out);
+
+} // namespace Luminumbra::Net

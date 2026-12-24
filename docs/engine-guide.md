@@ -425,6 +425,9 @@ task must not keep the reference. Tasks must be deterministic.
 and while another module still orders its tasks around this owner. Keep the module
 loaded after a refusal. Without modules, the schedule and its hashes stay unchanged.
 
+A module with tasks must also set `SessionModule::checkpoint`, or a session that
+uses it refuses runtime checkpoints. See [Runtime checkpoints](#runtime-checkpoints).
+
 `GetSimulationScheduleTraceHash` covers the order of all tasks.
 `GetEcologyScheduleTraceHash` and `GetCropScheduleTraceHash` cover the passes inside
 the ecology stages and the crop stage.
@@ -441,6 +444,106 @@ Simulation changes must not depend on unordered container iteration, wall-clock
 completion, render state, or device-specific results. If a new subsystem owns
 authoritative state, it also needs deterministic ordering, persistence behavior,
 a named diagnostic hash, and run/replay coverage.
+
+#### Runtime checkpoints {#runtime-checkpoints}
+
+`world::RuntimeCheckpoint` copies a running world with active regions so that another
+session can continue it. `Capture` runs on the simulation thread between two ticks and
+changes nothing. `Encode` can run on a worker while the host continues. `Restore`
+builds a separate session and returns it only when its physics owners and authority
+hash equal the captured ones. Byte, chunk and time limits apply to `Capture`. The
+input to `Restore` is untrusted: its version, sizes, order and digest are checked.
+
+| Runtime state | Handling |
+|---|---|
+| Tick, seed, preset, content, configuration, schedule revisions | Captured or compared |
+| Terrain, edits, water, water cursor, rest levels, cold chunks | Captured |
+| Region ledger, identity allocator | Captured |
+| Plants, creatures, containers, ground objects, destructibles | Captured |
+| Field pages (soil, irrigation, scent, weather), energy, traces | Captured |
+| Delayed events and deposits | Captured |
+| Physics bodies, avatars, player, body allocator | Captured |
+| Random streams | Derived from the seed, identity and tick. No generator state exists |
+| Module state behind `SessionModule::checkpoint` | Captured |
+| Module tasks without a codec, queued commands, a partial tick, flying debris | `Capture` refuses |
+| Retired avatar slots | `Capture` refuses. Call `PhysicsSystem::compact_avatar_characters` first |
+| Regions disabled | `Capture` refuses |
+| Script state, state of modules with commands only | Not captured. Listed in `not_captured` |
+| Event subscribers, command history, schedule trace hashes, telemetry, rendering | Not captured. The new session starts its own |
+
+A module codec has a version, a maximum size and two callbacks. The receiving session
+must register the same modules with the same tasks and codec versions before `Restore`.
+
+#### Joining and rejoining a running session {#session-join}
+
+`Net::SessionJoinHost` admits a first-time player while the host keeps ticking.
+`Net::SessionJoinClient` is the other end. Each fixed tick the host calls `Poll`,
+`BeginTick`, steps its world with the returned `SessionTickRecord`, then calls `EndTick`.
+
+1. The client sends a request. The host refuses another protocol version, another
+   fingerprint, or a full session before it makes a checkpoint.
+2. `RuntimeCheckpointSource` captures at a tick boundary and encodes on a worker. Joiners
+   that wait at the same time share one checkpoint.
+3. The client restores the checkpoint in a separate world and applies the tick records
+   since then. It reports the authority hash on the ticks that the host marks.
+4. When the joiner is close behind with a matching hash, and the `spawn` hook says that
+   collision is ready, one tick record activates the avatar. `World::SessionRoster` applies
+   that record in every world, so the avatar appears everywhere at the same tick.
+
+An interrupted, refused or timed-out join leaves no avatar. `SessionJoinLimits` bounds the
+players, open connections, simultaneous joins, checkpoint size, pieces in flight, kept
+history and time.
+
+A player that is lost after its activation keeps its avatar and its place for
+`reserve_ticks` (five minutes at 30 Hz). One tick record suspends the avatar, which then has
+neutral input. To return, the client starts with `SessionResume` from `resume()`:
+
+- The credential proves who the player is. An unknown player and a wrong credential get the
+  same refusal. A return replaces a connection that the host still believes in.
+- When the host still has the missed tick records, the player continues its own world.
+  Otherwise, or when its hash differs, it gets a new checkpoint.
+- After a matching hash, one tick record resumes the same avatar with a new epoch. The host
+  drops input from an older epoch. A `BodyPrediction` given to `BindPrediction` discards its
+  local predictions whenever the epoch changes.
+
+`Leave` and `Remove` end the membership at once, and so does the end of the reserved time.
+
+The host sends the credential once, when it accepts a new player. To return, the player
+answers the host's random challenge with an HMAC-SHA-256 proof, and the host proves itself
+the same way, so a return never sends the credential. Keep it out of logs. `TcpTransport`
+has no encryption. Someone who can read the link sees the world and the first delivery of the
+credential, and someone who can change the traffic can take over an admitted connection.
+Therefore both ends refuse a TCP peer outside the local network unless
+`allow_public_plaintext` is set.
+
+The host keeps memberships in memory only. After it restarts, an old credential is refused,
+guests' avatars in its saved world are removed, and the players join again as new players. The
+same holds for a player lost before its activation.
+
+`Server::ServerWorldRunner` hosts when `ServerWorldRunnerConfig::session_host` is set, and
+`Server::SessionGuest` joins. `FindSessionSpawn` admits an avatar only where the streamed chunk
+has collision. Without those settings, no join class is constructed. In `luminumbra_server_app`:
+
+- `--net-host --session --clients <n>` hosts a world over TCP.
+- `--net-join --session --host <address>` joins it as a headless client.
+- `--allow-public-plaintext` lifts the restriction to the local network.
+- `--artifact` writes the hashes, and on the host also the size and time of each checkpoint.
+
+The graphical client cannot host or join a session yet.
+
+#### Reconnecting lockstep peers {#lockstep-reconnect}
+
+`LockstepSession` connects two established peers and does not use the join protocol. With
+`LockstepConfig::reconnect` set on both sides, a lost link suspends the session: `PumpTick`
+returns `Suspended` and no tick runs. Call `Reconnect` on both sides with a new link. Each side
+proves the key made from two tickets that were exchanged after Hello, then sends the inputs and
+hashes that the other side missed.
+
+Both worlds must still be in memory. The session ends as disconnected when the peer said
+goodbye or when the kept input history no longer covers the gap. A suspended session has no
+time limit of its own: call `Disconnect` to give up. The tickets cross the link once, so this
+option has no effect on an unencrypted link outside the local network. Replication and replay
+do not use it. `--lockstep-loopback --lockstep-drops <n>` exercises it.
 
 ### World generation and streaming
 

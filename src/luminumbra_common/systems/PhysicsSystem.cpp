@@ -2968,6 +2968,29 @@ void PhysicsSystem::remove_avatar_character(std::size_t index) {
     }
 }
 
+std::vector<std::size_t> PhysicsSystem::compact_avatar_characters() {
+    std::vector<std::size_t> order;
+    std::vector<AvatarState> compacted;
+    order.reserve(m_live_avatar_count);
+    compacted.reserve(m_live_avatar_count);
+    for (auto index = m_avatar_head; index != kNoAvatar; index = m_avatars[index].next) {
+        order.push_back(index);
+    }
+    for (std::size_t i = 0; i < order.size(); ++i) {
+        auto& avatar = compacted.emplace_back(std::move(m_avatars[order[i]]));
+        avatar.previous = i == 0 ? kNoAvatar : i - 1;
+        avatar.next = i + 1 == order.size() ? kNoAvatar : i + 1;
+    }
+    m_avatars = std::move(compacted);
+    m_free_avatar_slots.clear();
+    m_avatar_head = order.empty() ? kNoAvatar : 0;
+    m_avatar_tail = order.empty() ? kNoAvatar : order.size() - 1;
+    if (m_simulation_collisions) {
+        m_simulation_collisions->ready = false;
+    }
+    return order;
+}
+
 void PhysicsSystem::set_avatar_frozen(std::size_t index, bool frozen, const glm::vec3& position) {
     if (index >= m_avatars.size() || !m_avatars[index].character) {
         return;

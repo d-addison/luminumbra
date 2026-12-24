@@ -198,6 +198,7 @@ int RunLockstepLoopback(const ServerCliOptions& options,
         c.protocol.rock_kit = host_runner->Session()->RockKitDigest();
         return c;
     }();
+    host_cfg.reconnect = options.lockstep_drops > 0;
     auto peer_cfg = host_cfg;
     peer_cfg.local_client_id = 1;
     peer_cfg.peer_client_id = 0;
@@ -263,6 +264,13 @@ int RunLockstepLoopback(const ServerCliOptions& options,
     const int max_pumps = static_cast<int>(budget) * 50 + 100000;
     int pumps = 0;
     bool diverged = false;
+    std::uint64_t reconnects = 0;
+    // The ticks after which the link is lost, spread evenly over the run.
+    const auto next_drop = [&] {
+        return reconnects < options.lockstep_drops
+                   ? budget * (reconnects + 1) / (options.lockstep_drops + 1)
+                   : std::numeric_limits<std::uint64_t>::max();
+    };
     for (; pumps < max_pumps; ++pumps) {
         // Prepare both peers before either PumpTick schedules or consumes input.
         // A retry leaves both input sets and agreed ticks available for replay.
@@ -326,6 +334,21 @@ int RunLockstepLoopback(const ServerCliOptions& options,
             diverged = true;
             break;
         }
+        if (host.Status().agreed_tick >= next_drop()) {
+            host_transport->Close();
+            peer_transport->Close();
+        }
+        if (host.Status().suspended && peer.Status().suspended) {
+            std::tie(host_transport, peer_transport) = Luminumbra::Net::MakeLoopbackPair();
+            if (!host.Reconnect(host_transport.get()) || !peer.Reconnect(peer_transport.get())) {
+                LUMINUMBRA_CORE_ERROR("lockstep: reconnect refused: {} {}",
+                                      host.Status().reconnect_error,
+                                      peer.Status().reconnect_error);
+                return 1;
+            }
+            ++reconnects;
+            continue;
+        }
         if (hr.outcome == Luminumbra::Net::TickOutcome::Finished &&
             pr.outcome == Luminumbra::Net::TickOutcome::Finished) {
             break;
@@ -365,7 +388,8 @@ int RunLockstepLoopback(const ServerCliOptions& options,
                  !emitted_dump.empty() && fs::exists(emitted_dump);
     } else {
         passed = !desynced && host_status.agreed_tick == budget &&
-                 peer_status.agreed_tick == budget && host_hash == peer_hash && !host_hash.empty();
+                 peer_status.agreed_tick == budget && host_hash == peer_hash &&
+                 !host_hash.empty() && reconnects == options.lockstep_drops;
     }
 
     nlohmann::json artifact{
@@ -378,6 +402,7 @@ int RunLockstepLoopback(const ServerCliOptions& options,
         {"hash_cadence_ticks", 30},
         {"delay_input_ticks", options.lockstep_delay_input},
         {"corrupt_tick", options.lockstep_corrupt_tick},
+        {"reconnects", reconnects},
         {"expect_desync", expect_desync},
         {"desynced", desynced},
         {"desync_tick", desync_tick},

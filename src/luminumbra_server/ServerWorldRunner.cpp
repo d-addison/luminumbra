@@ -280,7 +280,10 @@ ServerWorldRunner::ServerWorldRunner(ServerWorldRunnerConfig config)
 ServerWorldRunner::ServerWorldRunner(ServerWorldRunnerConfig config,
                                      const world::OwnerContinuationOptions& options)
     : m_config(std::move(config))
-    , m_continuationOptions(options) {}
+    , m_continuationOptions(options) {
+    if (m_config.session_host || m_config.joins_session)
+        m_continuationOptions.owner_continuation = true;
+}
 
 ServerWorldRunner::~ServerWorldRunner() {
     Shutdown();
@@ -305,6 +308,8 @@ bool ServerWorldRunner::Boot() {
     if (m_booted) {
         return true;
     }
+    if (RefuseSessionConfig())
+        return false;
 #if defined(LUMINUMBRA_PACKAGED_RUNTIME)
     const auto save_root = luminumbra::core::SystemConfig::DefaultUserSaveRoot();
     if (save_root.empty()) {
@@ -344,13 +349,17 @@ bool ServerWorldRunner::Boot() {
                     runner.m_avatars.clear();
                     runner.m_spawnedAvatarCount = 0;
                 }
+                runner.StopHostSession();
                 runner.m_session.reset();
                 runner.m_jobSystem.shutdown();
             }
         }
     } boot_rollback{*this};
     m_session = std::make_unique<world::GameSession>(m_continuationOptions);
-    if (m_continuationOptions.owner_continuation) {
+    // A saved host world can hold more avatars than the host has. They leave after the load.
+    // A joining world takes whatever avatars its checkpoint holds.
+    if (m_continuationOptions.owner_continuation && !m_config.joins_session &&
+        (!m_config.session_host || m_config.world_id.empty())) {
         m_session->ConfigureOwnerContinuation(m_avatars,
                                               static_cast<std::uint32_t>(m_config.avatar_count),
                                               m_config.moving_anchor,
@@ -403,11 +412,19 @@ bool ServerWorldRunner::Boot() {
         m_bootError = "Invalid weather schedule";
         return false;
     }
+    if ((m_config.session_host || m_config.joins_session) && !m_session->ActiveRegionsEnabled()) {
+        m_bootError = "A joinable session needs active regions";
+        return false;
+    }
     // A headless host has no client asset manifest; simulation assets alone are
     // validated and every voxel field uses the authoritative CPU generator.
 
     bool world_ready = false;
-    if (m_config.body_plan) {
+    if (m_config.joins_session) {
+        m_config.autosave_interval_ticks = 0;
+        world_ready =
+            m_session->CreateTransientWorld(m_config.world_name, m_config.seed, m_config.preset);
+    } else if (m_config.body_plan) {
         if (!PrepareBodyPlan()) {
             m_bootError = "Invalid transient body plan or roster";
             return false;
@@ -434,6 +451,15 @@ bool ServerWorldRunner::Boot() {
         m_session.reset();
         m_jobSystem.shutdown();
         return false;
+    }
+
+    if (!PrepareSession())
+        return false;
+    if (m_config.joins_session) {
+        m_session->GetWorldSystem()->debug_set_streaming_radius_cap(
+            m_config.test_streaming_radius_cap);
+        boot_rollback.armed = false;
+        return true;
     }
 
     // Contract: LoadWorldState BEFORE generation. Saved chunks are adopted
@@ -726,10 +752,12 @@ bool ServerWorldRunner::Boot() {
         std::vector<Vec3> simulation_anchors;
         simulation_anchors.reserve(Systems::PhysicsSystem::kMaxRestoredAvatars);
         m_session->SetReplicatedSimulationAnchors(std::move(simulation_anchors));
-        m_session->ConfigureOwnerContinuation(m_avatars,
-                                              static_cast<std::uint32_t>(m_config.avatar_count),
-                                              m_config.moving_anchor,
-                                              m_config.water_smoke);
+        m_session->ConfigureOwnerContinuation(
+            m_avatars,
+            static_cast<std::uint32_t>(m_config.session_host ? m_avatars.size()
+                                                             : m_config.avatar_count),
+            m_config.moving_anchor,
+            m_config.water_smoke);
         if (!m_avatars.empty()) {
             m_ownerAnchor = m_avatars.front().position;
         }
@@ -765,6 +793,8 @@ bool ServerWorldRunner::Boot() {
             return false;
         }
     }
+    if (m_config.session_host && !OpenHostSession())
+        return false;
     boot_rollback.armed = false;
     m_booted = true;
     return true;
@@ -1184,8 +1214,12 @@ bool ServerWorldRunner::BroadcastBodies() {
 }
 
 void ServerWorldRunner::SetAvatarMove(std::uint32_t player_id, float move_x, float move_z) {
-    if (!m_session || m_config.body_plan)
+    if (!m_session || m_config.body_plan || m_config.joins_session)
         return;
+    if (HostsSession()) {
+        MoveSessionPlayer(player_id, move_x, move_z);
+        return;
+    }
     auto* physics = m_session->GetPhysicsSystem();
     if (!physics)
         return;
@@ -1201,6 +1235,10 @@ Commands::Result ServerWorldRunner::SubmitCommand(std::string_view line,
     if (!m_booted || !m_session) {
         return {Commands::Status::Unavailable, "Server world is not booted"};
     }
+    if (m_config.joins_session)
+        return {Commands::Status::Denied, "Only the host of a session can run commands"};
+    if (HostsSession())
+        return SubmitSessionCommand(line, permission, entry);
     return m_session->SubmitCommand(line, {entry, Commands::Authority::Authoritative, permission});
 }
 
@@ -1317,6 +1355,12 @@ ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count,
             region_fault.has_value()) {
             report.region_fault = true;
             report.region_fault_message = region_fault.value().message;
+            break;
+        }
+        // The players of a session act before anything reads the avatars for this tick.
+        if (!OpenSessionTick()) {
+            report.region_fault = true;
+            report.region_fault_message = "Session tick refused";
             break;
         }
         LUMIN_PROFILE_ZONE_N("server_tick"); // no-op unless LUMINUMBRA_ENABLE_TRACY
@@ -1578,6 +1622,7 @@ ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count,
         // sync_water_authority visits only queued changes, never the resident chunk set.
         const auto sync_start = std::chrono::steady_clock::now();
         world_system->sync_water_authority();
+        CloseSessionTick();
         timing.AddStreaming(streaming_budget.UpdateMs(),
                             world_system->dbg_stream_timings().water,
                             _wait_ms,
@@ -2003,8 +2048,11 @@ ServerWorldRunner::Shutdown(world::WorldStateSaveReport* shutdown_save_report) {
 
     m_replication = {};
     m_snapshotTick = 0;
+    const bool has_jobs = m_booted || (m_config.joins_session && m_session);
+    StopHostSession();
     m_session.reset();
-    if (m_booted) {
+    m_parts.reset();
+    if (has_jobs) {
         m_jobSystem.shutdown();
     }
     m_booted = false;

@@ -1008,6 +1008,11 @@
     ],
     [
       "luminumbra_server_app",
+      "src/luminumbra_server/ServerWorldSession.cpp",
+      "src/luminumbra_common/game/SessionWorld.h"
+    ],
+    [
+      "luminumbra_server_app",
       "src/luminumbra_server/main_server.cpp",
       "src/luminumbra_common/world/GameSession.h"
     ],
