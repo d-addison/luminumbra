@@ -17,7 +17,7 @@ namespace body = luminumbra::body;
 bool Fits(const body::BodyIntentV1& command,
           const body::BodyProfile& profile,
           const body::BodyRegistry& roster) {
-    if (command.edges.size() > profile.limits.edges_per_command ||
+    if (command.command_sequence == 0 || command.edges.size() > profile.limits.edges_per_command ||
         body::EncodedIntentSize(command) > profile.limits.command_bytes)
         return false;
     return std::ranges::all_of(command.edges, [&](const body::BodyEdge& edge) {
@@ -103,9 +103,16 @@ SessionInputResult AdmitSessionInput(GameSession& session,
             if (command.command_sequence > newest)
                 command.tick = tick;
         }
-        switch (ledger.Admit(command).status) {
+        if (command.tick >= tick &&
+            command.command_sequence <= ledger.state().ledger.last_command_sequence) {
+            ++result.refused;
+            continue;
+        }
+        const auto admitted = ledger.Admit(command);
+        switch (admitted.status) {
             case body::AdmitStatus::Accepted:
-                ++result.accepted;
+                // A late repeat without a new edge changes nothing.
+                ++(admitted.late && admitted.receipts.empty() ? result.repeated : result.accepted);
                 break;
             case body::AdmitStatus::Duplicate:
             case body::AdmitStatus::ConflictingDuplicate:

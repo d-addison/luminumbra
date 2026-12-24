@@ -205,6 +205,12 @@ TEST_F(SessionBodiesTest, LateCommandsMoveToTheNextTickOnce) {
     ASSERT_TRUE(Advance(Next()));
     ASSERT_TRUE(Advance(Next()));
     EXPECT_NE(State(66).position_mm, start);
+    // An old number cannot come back as a new command.
+    std::vector<body::BodyIntentV1> stale;
+    ASSERT_TRUE(DecodeSessionIntents(late, stale));
+    stale[0].tick = Next().tick;
+    EXPECT_EQ(AdmitSessionInput(*session, key, Next().tick, EncodeSessionIntents(stale)).refused,
+              1u);
     // Nothing new arrives, so the body comes to rest.
     for (int i = 0; i < 60; ++i)
         ASSERT_TRUE(Advance(Next({}, {{66, late}})));
