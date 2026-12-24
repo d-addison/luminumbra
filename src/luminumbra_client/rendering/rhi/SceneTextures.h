@@ -216,6 +216,7 @@ private:
     u32 m_groundPatch = 0;
     u32 m_materialLUT = 0;
     u32 m_skinnedTextureArray = 0;
+    u32 m_skinned_sets = 0; // Set with the array, on either backend.
     u32 m_staticModelTextureArray = 0;
     u32 m_staticModelNormalArray = 0;
     u32 m_staticModelSurfaceArray = 0;

@@ -303,7 +303,13 @@ TEST_F(RhiVulkanSceneTexture, LoadsSkinnedSetsAndKeepsWhatCannotBeReplaced) {
         expect_same_image(gl_name(both->gl.skinned_textures), both->vulkan.skinned_textures, 2);
     };
     EXPECT_EQ(textures->skinned_albedo_layer(), -1);
-    on_both([](auto& images) { images.init_skinned_texture_array(); });
+    // The texture budget counts one set for each animal model, on either backend.
+    on_both([](auto& images) {
+        images.init_skinned_texture_array(3);
+        EXPECT_EQ(images.skinned_set_count(), 3u);
+        images.init_skinned_texture_array();
+        EXPECT_EQ(images.skinned_set_count(), 1u);
+    });
     ASSERT_NO_FATAL_FAILURE(same());
     on_both([&](auto& images) {
         int albedo = -1, normal = -1;
