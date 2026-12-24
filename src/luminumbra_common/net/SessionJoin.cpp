@@ -282,7 +282,7 @@ bool SessionJoinHost::Handle(Member& member, const SessionFrame& frame, SessionJ
                 member.piece_acked = ack.next;
                 member.piece_probe = false;
                 member.piece_next = std::max(member.piece_next, ack.next);
-                member.progress = m_completed;
+                member.progress = member.advanced = m_completed;
             }
             if (member.phase == Phase::Transfer && member.piece_acked == member.pieces) {
                 member.phase = Phase::Stream;
@@ -305,10 +305,12 @@ bool SessionJoinHost::Handle(Member& member, const SessionFrame& frame, SessionJ
                 ack.tick > member.tick_sent)
                 return invalid();
             member.heard = m_completed;
+            if (!std::exchange(member.restored, true))
+                member.advanced = m_completed;
             if (ack.tick > member.tick_acked) {
                 member.tick_acked = ack.tick;
                 member.tick_next = std::max(member.tick_next, ack.tick + 1);
-                member.progress = m_completed;
+                member.progress = member.advanced = m_completed;
             }
             const auto* history = Find(ack.tick);
             if (!ack.hash || !history || !history->hash)
@@ -437,8 +439,7 @@ void SessionJoinHost::EndTick(std::optional<std::uint64_t> hash) {
         (void)player;
         if (!member.link)
             continue;
-        if (m_completed - member.heard >= limits.stall_ticks &&
-            member.phase != Phase::AwaitCheckpoint)
+        if (Stalled(member))
             Lose(member, SessionJoinRefusal::Timeout);
         else if (!member.driven && m_completed - member.started >= limits.join_ticks)
             Lose(member, SessionJoinRefusal::Timeout);
@@ -446,6 +447,18 @@ void SessionJoinHost::EndTick(std::optional<std::uint64_t> hash) {
             Pump(member);
     }
     Sweep();
+}
+
+// True for a player that says nothing, or only repeats what it already has.
+bool SessionJoinHost::Stalled(const Member& member) const {
+    if (member.phase == Phase::AwaitCheckpoint)
+        return false;
+    const auto limit = m_config.limits.stall_ticks;
+    if (m_completed - member.heard >= limit)
+        return true;
+    // Having every piece, a player shows no progress until its restore ends. join_ticks limits it.
+    const bool restoring = member.phase == Phase::Stream && !member.restored;
+    return !restoring && m_completed - member.advanced >= limit;
 }
 
 // True when the records after that tick can still be streamed.
@@ -527,7 +540,8 @@ void SessionJoinHost::StartTransfer(std::uint64_t player,
     member.tick_next = source.tick + 1;
     member.tick_sent = member.tick_acked = source.tick;
     member.verified = 0;
-    member.heard = member.progress = m_completed;
+    member.heard = member.progress = member.advanced = m_completed;
+    member.restored = false;
     member.phase = Phase::Transfer;
 }
 
@@ -541,7 +555,8 @@ void SessionJoinHost::StartReplay(std::uint64_t player, Member& member, std::uin
     member.accept_sent = false;
     member.tick_next = completed + 1;
     member.tick_sent = member.tick_acked = completed;
-    member.progress = m_completed;
+    member.progress = member.advanced = m_completed;
+    member.restored = true;
     member.phase = Phase::Stream;
 }
 

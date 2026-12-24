@@ -155,7 +155,11 @@ private:
         std::uint32_t attempt = 0;
         std::uint64_t started = 0;
         std::uint64_t heard = 0;
+        // The last progress or resend, and the last progress alone.
         std::uint64_t progress = 0;
+        std::uint64_t advanced = 0;
+        // It has a world to apply ticks to.
+        bool restored = false;
         bool accept_sent = false;
         JoinCheckpoint source;
         SessionJoinAccept accept;
@@ -210,6 +214,7 @@ private:
     void Pump(Member& member);
     void Sweep();
     [[nodiscard]] bool Covered(std::uint64_t completed) const;
+    [[nodiscard]] bool Stalled(const Member& member) const;
     [[nodiscard]] const History* Find(std::uint64_t tick) const;
     [[nodiscard]] std::size_t Joining() const;
 

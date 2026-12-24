@@ -557,6 +557,61 @@ TEST_F(SessionJoinTest, AJoinLostBeforeItsAvatarStartsAgain) {
     }
 }
 
+TEST_F(SessionJoinTest, AcknowledgingWithoutProgressIsAStall) {
+    Start();
+    spawn_ready = false;
+    using Phase = SessionJoinPhase;
+    for (const auto stage : {Phase::Transferring, Phase::CatchingUp}) {
+        SCOPED_TRACE(static_cast<int>(stage));
+        auto& client = Join();
+        ASSERT_NO_FATAL_FAILURE(Until([&] { return client.join->phase() == stage; }));
+        client.frozen = true;
+        LinkEnd raw(client.link, 1);
+        for (std::uint64_t i = 0; i < config.limits.stall_ticks + 10; ++i) {
+            (void)raw.SendFrame(stage == Phase::Transferring
+                                    ? EncodeSessionPieceAck({1, 0})
+                                    : EncodeSessionTickAck({1, client.world.tick, std::nullopt}));
+            ASSERT_NO_FATAL_FAILURE(Step());
+        }
+        EXPECT_EQ(host->status().joining, 0u);
+        EXPECT_EQ(host->status().last_refusal, SessionJoinRefusal::Timeout);
+        ExpectNoTrace();
+    }
+}
+
+TEST_F(SessionJoinTest, ASlowJoinThatMakesProgressIsNotStopped) {
+    for (const std::size_t window : {8, 1}) {
+        SCOPED_TRACE(window);
+        config.limits.piece_window = window;
+        world = {};
+        world.padding = 10000;
+        world.avatars[1] = {};
+        encoding.reset();
+        Start();
+        auto& client = Join();
+        const auto began = world.tick;
+        // Long enough between two polls for the host to fall back to single pieces.
+        client.frozen = true;
+        while (client.join->phase() == SessionJoinPhase::Requesting ||
+               client.join->phase() == SessionJoinPhase::Transferring) {
+            ASSERT_FALSE(HasFailure());
+            ASSERT_LT(world.tick - began, config.limits.join_ticks);
+            client.join->Poll();
+            ASSERT_NO_FATAL_FAILURE(Steps(60));
+        }
+        EXPECT_GT(world.tick - began, config.limits.stall_ticks);
+        // A restore says nothing about its progress, so only the whole join is limited.
+        client.restore_delay = static_cast<int>(config.limits.stall_ticks) * 2;
+        client.frozen = false;
+        ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(client) || Failed(client); }));
+        ASSERT_TRUE(Active(client)) << static_cast<int>(client.join->refusal());
+        ExpectSame(client);
+        client.join->Leave();
+        ASSERT_NO_FATAL_FAILURE(Steps(5));
+        clients.clear();
+    }
+}
+
 TEST_F(SessionJoinTest, FailedAndTooSlowJoinsAreRefused) {
     checkpoint_fails = true;
     Start();
