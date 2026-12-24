@@ -1785,6 +1785,18 @@ foreach(target IN ITEMS acoustic_paths_test acoustic_spatializer_test)
     luminumbra_configure_first_party_target(${target})
 endforeach()
 
+# The same walk with generated noise: width in every place, and the way through a cave mouth.
+add_executable(soundscape_space_test audio/soundscape_space_test.cpp)
+luminumbra_deploy_steam_audio(soundscape_space_test)
+target_compile_definitions(soundscape_space_test PRIVATE
+    LUMINUMBRA_TEST_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+    LUMINUMBRA_ACOUSTIC_MATERIALS="${CMAKE_SOURCE_DIR}/data/audio/acoustic_materials.json"
+    LUMINUMBRA_TEST_HRTF="${LUMINUMBRA_STEAM_AUDIO_ROOT}/hrtf/sadie_ii_d1_48k.sofa")
+target_link_libraries(soundscape_space_test PRIVATE
+    gtest_main world_sounds_test_support acoustic_environment_test_support
+    acoustic_space_test_support acoustic_material_test_support)
+luminumbra_configure_first_party_target(soundscape_space_test)
+
 # A scripted walk through the shipped recordings, as a file to listen to. A tool, not a test.
 add_executable(soundscape_render EXCLUDE_FROM_ALL audio/soundscape_render.cpp)
 luminumbra_deploy_steam_audio(soundscape_render)
@@ -4561,6 +4573,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     audio_output_test
     acoustic_paths_test
     acoustic_spatializer_test
+    soundscape_space_test
     hrtf_spatializer_test
     frame_audio_state_test
     prop_feedback_test
