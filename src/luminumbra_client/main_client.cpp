@@ -2914,6 +2914,9 @@ int main(int argc, char* argv[]) {
         gameSession->SetRootPath(root_path_str);
         gameSession->SetSaveRootPath(path_options.save_root);
         gameSession->ApplySystemConfig(g_systemConfig);
+        // Captures and benchmarks keep the marks of their own frames.
+        gameSession->SetSimulatedTracesEnabled(!scenario_config.active() && !benchmark_v4 &&
+                                               g_app.capture.timelapse_frames == 0);
         // g_systemConfig already holds the game's configuration layer.
         game_package.config.clear();
         if (std::string package_error;
@@ -8121,18 +8124,12 @@ int main(int argc, char* argv[]) {
                                                           !gameSession->GetTraceField().empty();
                         trace_events.bind_simulated(
                             use_simulated_traces ? &gameSession->GetTraceField() : nullptr);
+                        // The simulation records the tracks of a shared field in its own ticks.
                         std::optional<Luminumbra::Vec3> feet;
                         if (g_localPlayer && g_localPlayer->Walking() && g_localPlayer->Grounded())
                             feet = g_localPlayer->Host().GetPosition();
-                        if (use_simulated_traces && !gameSession.visiting() &&
-                            gameSession->SimulatedTracesEnabled() && feet.has_value()) {
-                            const std::array<std::pair<std::uint64_t, Luminumbra::Vec3>, 1>
-                                local_mover{{{1u, *feet}}};
-                            gameSession->ObserveSimulatedTraces(local_mover);
-                        } else {
-                            trace_events.observe<Luminumbra::Components::CreatureComponent>(
-                                gameSession->GetRegistry(), tick, feet);
-                        }
+                        trace_events.observe<Luminumbra::Components::CreatureComponent>(
+                            gameSession->GetRegistry(), tick, feet);
                         trace_events.mirror.publish(tick);
                         renderPipeline.UpdateGroundTraces(trace_events.mirror);
                     }

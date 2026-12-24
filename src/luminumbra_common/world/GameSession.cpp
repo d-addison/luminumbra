@@ -116,6 +116,7 @@
 #include "../systems/WeatherSystem.h"
 #include "../systems/WindFieldSystem.h"
 #include "TerrainPresetLoader.h"
+#include "TraceWalkers.h"
 #include "WorldStreamingState.h"
 #include "entt/entity/entity.hpp"
 #include "nlohmann/json.hpp" // For parsing JSON
@@ -153,6 +154,7 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -8867,7 +8869,11 @@ bool GameSession::RecordTraceSpill(Vec3 at, Vec3 travel_dir, TraceActorKind acto
 }
 
 void GameSession::ObserveSimulatedTraces(std::span<const std::pair<std::uint64_t, Vec3>> movers) {
-    const std::uint64_t tick = GetSimulationTickCount();
+    ObserveTraceEvents(GetSimulationTickCount(), movers);
+}
+
+void GameSession::ObserveTraceEvents(std::uint64_t tick,
+                                     std::span<const std::pair<std::uint64_t, Vec3>> movers) {
     for (const auto& [mover_id, position] : movers) {
         const auto prior = m_traceMoverPrevious.find(mover_id);
         if (prior != m_traceMoverPrevious.end()) {
@@ -8881,7 +8887,10 @@ void GameSession::ObserveSimulatedTraces(std::span<const std::pair<std::uint64_t
         m_traceMoverPrevious[mover_id] = position;
     }
 
-    std::map<std::uint64_t, std::uint8_t> current_fires;
+    // Marks of one tick are sorted, so that the order of the registry cannot show in the field.
+    using Mark = std::tuple<float, float, float, std::uint64_t>;
+    std::vector<Mark> marks;
+    std::map<std::uint64_t, std::uint8_t> current_fires; // only what burns now
     const auto fires =
         m_registry
             .view<const Components::TransformComponent, const Components::CombustibleComponent>();
@@ -8889,18 +8898,29 @@ void GameSession::ObserveSimulatedTraces(std::span<const std::pair<std::uint64_t
         const auto key = static_cast<std::uint64_t>(entt::to_integral(entity));
         const auto& fuel = fires.get<const Components::CombustibleComponent>(entity);
         const auto state = fuel.state();
-        current_fires.emplace(key, static_cast<std::uint8_t>(state));
-        const auto prior = m_traceFireStates.find(key);
-        if (prior != m_traceFireStates.end() && prior->second == static_cast<std::uint8_t>(state)) {
+        const bool burning = state == Components::BurnState::Burning;
+        const bool was_burning = m_traceFireStates.contains(key);
+        if (burning) {
+            current_fires.emplace(key, static_cast<std::uint8_t>(state));
+        }
+        if (burning == was_burning) {
             continue;
         }
         const Vec3 pos = fires.get<const Components::TransformComponent>(entity).position;
-        if (state == Components::BurnState::Burning) {
-            m_traceField.stamp_burn(pos, tick, fuel.burn_ticks_remaining);
-        } else if (state == Components::BurnState::Burnt && prior != m_traceFireStates.end()) {
-            m_traceField.stamp_burn(pos, tick, 0);
+        if (burning) {
+            marks.emplace_back(pos.x, pos.z, pos.y, fuel.burn_ticks_remaining);
+        } else if (state == Components::BurnState::Burnt) {
+            marks.emplace_back(pos.x, pos.z, pos.y, 0);
         }
     }
+    // The longest burn of a cell comes last and decides when the ground grows back.
+    std::sort(marks.begin(), marks.end(), [](const Mark& a, const Mark& b) {
+        return std::tuple(std::get<3>(a), a) < std::tuple(std::get<3>(b), b);
+    });
+    for (const auto& [x, z, y, duration] : marks) {
+        m_traceField.stamp_burn(Vec3{x, y, z}, tick, duration);
+    }
+    marks.clear();
     m_traceFireStates = std::move(current_fires);
 
     std::set<std::uint64_t> caught_now;
@@ -8915,8 +8935,12 @@ void GameSession::ObserveSimulatedTraces(std::span<const std::pair<std::uint64_t
         caught_now.insert(key);
         if (!m_traceCaughtEntities.contains(key)) {
             const Vec3 pos = creatures.get<const Components::TransformComponent>(entity).position;
-            m_traceField.stamp_spill(pos, tick, Vec3{0.0f}, TraceActorKind::Blood);
+            marks.emplace_back(pos.x, pos.z, pos.y, 0);
         }
+    }
+    std::sort(marks.begin(), marks.end());
+    for (const auto& [x, z, y, unused] : marks) {
+        m_traceField.stamp_spill(Vec3{x, y, z}, tick, Vec3{0.0f}, TraceActorKind::Blood);
     }
     m_traceCaughtEntities = std::move(caught_now);
 }
@@ -8926,7 +8950,8 @@ void GameSession::AdvanceSimulatedTraces(std::uint64_t tick) {
         (void)m_traceField.advance(tick);
     }
     if (m_simulatedTracesEnabled) {
-        ObserveSimulatedTraces({});
+        TraceWalkers::Record(m_traceField, m_bodyRoster, m_registry, tick);
+        ObserveTraceEvents(tick, {});
     }
 }
 

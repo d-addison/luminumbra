@@ -146,7 +146,7 @@ SimulatedTraceCell* SimulatedTraceField::prepare_cell_for_stamp(TraceCellKey key
                                                                 std::int32_t height_mm) {
     auto it = m_cells.find(key);
     if (it == m_cells.end()) {
-        if (m_cells.size() >= kMaxCells) {
+        if (m_cells.size() >= kMaxCells && !evict_oldest()) {
             return nullptr;
         }
         auto [inserted, ok] = m_cells.emplace(key, SimulatedTraceCell{.height_mm = height_mm});
@@ -180,7 +180,7 @@ bool SimulatedTraceField::seed_road(glm::vec3 at, std::uint64_t tick) {
     }
     if (!cell->same_state(before) || cell->revision == 0) {
         cell->revision = next_revision(cell->revision);
-        ++m_generation;
+        touched(key);
     }
     return true;
 }
@@ -206,7 +206,10 @@ bool SimulatedTraceField::stamp_step(glm::vec3 at,
     const std::uint8_t next_wear =
         static_cast<std::uint8_t>(std::min<unsigned>(kMaxPathWear, current_wear + 1u));
     cell->flags = static_cast<std::uint8_t>((cell->flags & ~kPathWearMask) | next_wear);
-    cell->actor = actor == TraceActorKind::None ? TraceActorKind::Player : actor;
+    // A road stays a road, however many walk on it.
+    if (cell->actor != TraceActorKind::Road) {
+        cell->actor = actor == TraceActorKind::None ? TraceActorKind::Player : actor;
+    }
     std::int16_t dx_milli = 0;
     std::int16_t dz_milli = 0;
     quantize_direction(travel_dir, dx_milli, dz_milli);
@@ -217,7 +220,7 @@ bool SimulatedTraceField::stamp_step(glm::vec3 at,
     cell->last_stamp_tick = tick;
     if (!cell->same_state(before) || cell->revision == 0) {
         cell->revision = next_revision(cell->revision);
-        ++m_generation;
+        touched(key);
     }
     return true;
 }
@@ -245,7 +248,7 @@ bool SimulatedTraceField::stamp_burn(glm::vec3 at,
     cell->last_stamp_tick = tick;
     if (!cell->same_state(before) || cell->revision == 0) {
         cell->revision = next_revision(cell->revision);
-        ++m_generation;
+        touched(key);
     }
     return true;
 }
@@ -268,7 +271,9 @@ bool SimulatedTraceField::stamp_spill(glm::vec3 at,
     }
     const SimulatedTraceCell before = *cell;
     cell->flags = static_cast<std::uint8_t>(cell->flags | kSpillBit);
-    cell->actor = actor == TraceActorKind::None ? TraceActorKind::Blood : actor;
+    if (cell->actor != TraceActorKind::Road) {
+        cell->actor = actor == TraceActorKind::None ? TraceActorKind::Blood : actor;
+    }
     std::int16_t dx_milli = 0;
     std::int16_t dz_milli = 0;
     quantize_direction(travel_dir, dx_milli, dz_milli);
@@ -279,7 +284,7 @@ bool SimulatedTraceField::stamp_spill(glm::vec3 at,
     cell->last_stamp_tick = tick;
     if (!cell->same_state(before) || cell->revision == 0) {
         cell->revision = next_revision(cell->revision);
-        ++m_generation;
+        touched(key);
     }
     return true;
 }
@@ -298,7 +303,7 @@ bool SimulatedTraceField::upsert_cell(TraceCellKey key, const SimulatedTraceCell
             stored.revision = 1u;
         }
         m_cells.emplace(key, stored);
-        ++m_generation;
+        touched(key);
         return true;
     }
     SimulatedTraceCell stored = cell;
@@ -308,7 +313,7 @@ bool SimulatedTraceField::upsert_cell(TraceCellKey key, const SimulatedTraceCell
     }
     if (it->second != stored) {
         it->second = stored;
-        ++m_generation;
+        touched(key);
     }
     return true;
 }
@@ -319,33 +324,102 @@ bool SimulatedTraceField::erase_cell(TraceCellKey key) {
         return false;
     }
     m_cells.erase(it);
+    touched(key);
+    return true;
+}
+
+std::uint64_t SimulatedTraceField::fade_tick(const SimulatedTraceCell& cell) noexcept {
+    constexpr auto kNever = std::numeric_limits<std::uint64_t>::max();
+    const unsigned fading =
+        cell.actor == TraceActorKind::Road ? kSpillBit : kPathWearMask | kSpillBit;
+    if ((cell.flags & fading) == 0) {
+        return kNever;
+    }
+    const auto due = SaturatingAdd(cell.last_stamp_tick, kDefaultTrackMaxAgeTicks);
+    const auto late = due % kFadeStepTicks;
+    return late == 0 ? due : SaturatingAdd(due, kFadeStepTicks - late);
+}
+
+std::uint64_t SimulatedTraceField::next_change(const SimulatedTraceCell& cell) noexcept {
+    const auto fade = fade_tick(cell);
+    return (cell.flags & kScorchBit) != 0 ? std::min(fade, cell.burn_expiry_tick) : fade;
+}
+
+void SimulatedTraceField::touched(TraceCellKey key) {
     ++m_generation;
+    m_changes.push_back(key);
+    if (m_changes.size() > kMaxChangeLog) {
+        m_changes.pop_front();
+    }
+    if (const auto* cell = find_cell(key)) {
+        m_next_change = std::min(m_next_change, next_change(*cell));
+    }
+}
+
+std::optional<std::vector<TraceCellKey>>
+SimulatedTraceField::changes_since(std::uint64_t generation) const {
+    if (generation > m_generation || m_generation - generation > m_changes.size()) {
+        return std::nullopt;
+    }
+    const auto count = static_cast<std::ptrdiff_t>(m_generation - generation);
+    return std::vector<TraceCellKey>(m_changes.end() - count, m_changes.end());
+}
+
+bool SimulatedTraceField::evict_oldest() {
+    std::vector<std::pair<std::uint64_t, TraceCellKey>> old;
+    for (const auto& [key, cell] : m_cells) {
+        if (cell.actor != TraceActorKind::Road && (cell.flags & kScorchBit) == 0) {
+            old.emplace_back(cell.last_stamp_tick, key);
+        }
+    }
+    if (old.empty()) {
+        return false;
+    }
+    const auto count = std::min(old.size(), kEvictionBatch);
+    std::nth_element(
+        old.begin(), old.begin() + static_cast<std::ptrdiff_t>(count - 1), old.end());
+    old.resize(count);
+    std::sort(old.begin(), old.end());
+    for (const auto& entry : old) {
+        erase_cell(entry.second);
+    }
     return true;
 }
 
 std::size_t SimulatedTraceField::advance(std::uint64_t current_tick) {
-    if (m_cells.empty()) {
+    if (m_cells.empty() || current_tick < m_next_change) {
         return 0;
     }
-    std::size_t expired = 0;
+    std::size_t changed = 0;
+    std::uint64_t next = std::numeric_limits<std::uint64_t>::max();
     for (auto it = m_cells.begin(); it != m_cells.end();) {
+        const TraceCellKey key = it->first;
         SimulatedTraceCell& cell = it->second;
+        const auto before = cell.flags;
         if ((cell.flags & kScorchBit) != 0 && cell.burn_expiry_tick <= current_tick) {
             cell.flags = static_cast<std::uint8_t>(cell.flags & ~kScorchBit);
             cell.burn_expiry_tick = 0;
-            ++expired;
+        }
+        if (fade_tick(cell) <= current_tick) {
+            const unsigned kept =
+                cell.actor == TraceActorKind::Road ? kScorchBit | kPathWearMask : kScorchBit;
+            cell.flags = static_cast<std::uint8_t>(cell.flags & kept);
+        }
+        if (cell.flags != before) {
+            ++changed;
             if (cell.flags == 0) {
                 it = m_cells.erase(it);
+                touched(key);
                 continue;
             }
             cell.revision = next_revision(cell.revision);
+            touched(key);
         }
+        next = std::min(next, next_change(cell));
         ++it;
     }
-    if (expired > 0) {
-        ++m_generation;
-    }
-    return expired;
+    m_next_change = next;
+    return changed;
 }
 
 void SimulatedTraceField::clear() {
@@ -353,6 +427,7 @@ void SimulatedTraceField::clear() {
         return;
     }
     m_cells.clear();
+    m_changes.clear();
     ++m_generation;
 }
 

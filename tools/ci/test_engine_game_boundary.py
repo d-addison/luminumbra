@@ -63,6 +63,7 @@ GAME_PATTERNS = (
     "src/luminumbra_common/world/GameSessionPhysics.*",
     "src/luminumbra_common/world/PlayerAvatar.*",
     "src/luminumbra_common/world/SessionSpecies.*",
+    "src/luminumbra_common/world/TraceWalkers.*",
     "src/luminumbra_client/WorldDressing.*",
     "src/luminumbra_client/app/LocalBodySession.*",
     *("src/luminumbra_client/app/" + name + "*" for name in (
