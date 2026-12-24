@@ -12,6 +12,34 @@ constexpr std::array kDefinitions{
     InspectorMetricDefinition{"duration", "Duration", "CPU completed work", "ms", 2},
     InspectorMetricDefinition{"memory", "Memory", "Device accounting", "bytes", 0}};
 
+TEST(InspectorRegistry, OwnerQuotaAndUnloadLeaveOtherModulesIntact) {
+    InspectorRegistry registry;
+    EXPECT_FALSE(registry.RegisterForModule("", "invalid", "Panel", kDefinitions));
+    EXPECT_FALSE(registry.RegisterForModule("bad id", "invalid", "Panel", kDefinitions));
+    const auto host = registry.Register("host", "Panel", kDefinitions);
+    ASSERT_TRUE(host);
+    std::string owner = "example";
+    for (std::size_t i = 0; i < kInspectorModuleQuota; ++i)
+        ASSERT_TRUE(registry.RegisterForModule(owner, std::to_string(i), "Panel", kDefinitions));
+    owner.clear();
+    EXPECT_FALSE(registry.RegisterForModule("example", "overflow", "Panel", kDefinitions));
+    const auto peer = registry.RegisterForModule("peer", "overflow", "Panel", kDefinitions);
+    ASSERT_TRUE(peer);
+    const auto old = registry.Find("0");
+    ASSERT_TRUE(old);
+    const auto copy = registry.Read(*old, 0);
+    ASSERT_TRUE(copy);
+    EXPECT_EQ(registry.UnregisterModule(""), 0u);
+    EXPECT_EQ(registry.UnregisterModule("example"), kInspectorModuleQuota);
+    EXPECT_EQ(registry.UnregisterModule("example"), 0u);
+    EXPECT_TRUE(registry.Read(*host, 0));
+    EXPECT_TRUE(registry.Read(*peer, 0));
+    EXPECT_TRUE(registry.RegisterForModule("example", "0", "New", kDefinitions));
+    EXPECT_FALSE(registry.Read(*old, 0));
+    EXPECT_STREQ(copy->module.data(), "example");
+    EXPECT_STREQ(copy->title.data(), "Panel");
+}
+
 TEST(InspectorRegistry, PendingUnsupportedAndZeroAreDistinct) {
     InspectorRegistry registry;
     const auto handle = registry.Register("panel", "Panel", kDefinitions);

@@ -49,6 +49,16 @@ inline int benchmark_frame_count(int argc, char* argv[]) {
 }
 
 inline constexpr std::size_t kLegacyPassCount = 11;
+struct GpuTimingFrame {
+    bool supported = false;
+    std::uint64_t observed = 0;
+    std::optional<std::uint64_t> producer;
+    std::array<bool, kLegacyPassCount> pending{};
+    // The producer frame did not record this pass, so its absence is not a lost sample.
+    std::array<bool, kLegacyPassCount> skipped{};
+    std::array<std::optional<double>, kLegacyPassCount> milliseconds{};
+};
+
 // Skybox includes both cloud sub-stages; only the first 19 intervals are disjoint.
 inline constexpr std::size_t kSummedPassCount = 19;
 inline constexpr std::size_t kPassCount = 21;

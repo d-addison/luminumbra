@@ -105,6 +105,7 @@ containing spaces. There is no scripting language or arbitrary simulation setter
 | `time scale <value>`, `time slower/faster/reset` | Explicit runtime time control |
 | `settings save`, `settings defaults developer` | Retry saving or reset developer preferences only |
 | `log clear`, `log level <level>` | Clear or filter the console display |
+| `capture bundle [mode]` | Queue a local snapshot of the next ordinary play frame |
 
 With `render.taau` enabled, hero props and trees switching to or from impostors
 share pixel coverage between two levels for up to seven frames. Shadows use a
@@ -139,6 +140,51 @@ The session log ring keeps the newest 2,048 records within a 512 KiB message
 budget. Each record holds severity, timestamp, sequence, a truncation flag and
 up to 8 KiB of text. Filtering affects only the display. Clearing releases
 message storage and preserves the sequence, eviction and truncation counters.
+
+### Local inspection captures
+
+Run `capture bundle` during ordinary play. The console reports the result and local
+directory under `captures/` beside the user settings. A queued request covers one frame.
+The default mode, `public`, includes engine version and revision, rendering configuration,
+camera lens, GL adapter identity, metric samples and log metadata. Log messages, camera
+pose and module state stay out of this bundle. Nothing is uploaded.
+
+Use `capture bundle private` for log text, camera pose and module contributions.
+Use `capture bundle private-renderdoc` to also capture GPU resources. Both modes
+can include sensitive data. The client brackets rendering only when the RenderDoc
+in-app API is already present and idle. A missing SDK or missing new capture leaves
+RenderDoc unavailable in the manifest. An SDK file can exceed the storage limit
+during recording. The client rejects oversized bundles after the SDK closes its file.
+
+The published limit is 256 MiB per directory including `manifest.json`. The manifest
+lists byte counts and SHA-256 digests for `metrics.json`, `logs.json` and any
+`modules.json` or `frame.rdc`. Use `LocalCapture::Verify` to check the files against
+the local manifest. This checks accidental corruption and missing or extra files.
+It provides no authentication against someone rewriting both manifest and artifacts.
+
+The GPU panel shows completed timestamp pairs from the rendering context. Age counts
+rendered frames. A pending, invalid or stale
+pass withholds the sum. A pass the frame did not record shows unavailable and is left out. CPU
+counters without a producer frame show unknown age. NVML benchmark data requires
+one NVIDIA board matching the GL renderer and successful power and clock reads.
+
+### Module lifecycle
+
+On the host thread, use `console.Inspectors().RegisterForModule` and
+`console.Widgets().RegisterForModule` with the host-assigned module ID. Register
+widgets before console initialization seals the bindings. IDs use up to 80 ASCII
+letters, digits, underscores, dots, hyphens or colons. Each module can own two of
+eight inspector panels and eight of 64 widgets. Each panel holds up to eight metrics.
+Publish completed samples on the owner thread. Draw from the value returned by
+`Read` using the same frame clock as the producer.
+
+Use `console.PublishCaptureContext(module, text)` to replace a private snapshot
+with up to 64 KiB of UTF-8 text per module for up to eight modules. The console
+copies the text immediately. In the module shutdown hook call
+`console.UnloadModule(module)` between frames before releasing callback state.
+A refusal during drawing means the host must keep the module alive and retry
+after the draw. Unload invalidates handles, closes visible widgets, removes their
+bindings and clears private context. Copied snapshots remain readable.
 
 ### Command hosts
 

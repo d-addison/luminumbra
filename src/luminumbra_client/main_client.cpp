@@ -73,6 +73,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "debug/DebugCamera.h" // deterministic feature locator (--debug-goto cave|doline)
 #include "debug/DeveloperConsole.h"
 #include "debug/DeveloperLogAttachment.h"
+#include "debug/LocalCapture.h"
 #include "debug/WorldGenViewer.h"
 #include "debug/widgets/DeveloperWidgetUi.h"
 #include "debug/widgets/PassiveDeveloperWidgets.h"
@@ -4183,13 +4184,23 @@ int main(int argc, char* argv[]) {
     double observedFrameSeconds = 0.0;
     // Explicit registrations and current-service callbacks; no player/world pointers retained.
     namespace Developer = Luminumbra::Client::Debug;
-    luminumbra::core::InspectorRegistry inspectors;
+    auto& inspectors = developerConsole.Inspectors();
+    const Developer::GpuInspector gpuInspector(inspectors);
+    std::optional<Developer::BundleMode> pendingBundle;
+    std::optional<Developer::GpuInspection> gpuInspection;
+    std::optional<luminumbra::core::InspectorPanelSnapshot> hudInspection;
     const auto perfHudInspector = Developer::RegisterPerfHudInspector(inspectors);
     std::uint64_t inspectorFrame = 0;
     std::vector<std::string> developerShaderReloads;
     Developer::DeveloperHost developerHost;
     const auto overlayPath = luminumbra::core::SystemConfig::DefaultUserOverlayPath();
     if (Luminumbra::Filesystem::IsAbsolutePath(overlayPath)) {
+        developerHost.queue_bundle = [&](Developer::BundleMode mode) {
+            if (pendingBundle)
+                return Developer::CommandResult{false, "Capture already queued"};
+            pendingBundle = mode;
+            return Developer::CommandResult{true, "Local capture queued for next frame"};
+        };
         const auto historyPath = overlayPath.parent_path() / "console-history.txt";
         developerHost.load_history = [historyPath](std::string& bytes) {
             const Luminumbra::Persistence::SavedInputFile file(historyPath);
@@ -4353,24 +4364,27 @@ int main(int argc, char* argv[]) {
                                           }};
     widgetServices["render.environment"] = authoring.Environment(worldAvailable);
     widgetServices["system.config"] = authoring.Systems();
-    widgetServices["perf.hud"] = {
-        {}, [&](Developer::DeveloperFrameAdapter&) {
-            Developer::PerfHudSample sample;
-            sample.frame_seconds = observedFrameSeconds;
-            sample.observed_frame = inspectorFrame;
-            if (g_uiManager)
-                sample.ui_submit_ms = g_uiManager->GetLastUiFrameMs();
-            if (gameStateManager.GetCurrentState() == GameState::IN_GAME)
-                sample.terrain_draws = renderPipeline.get_last_render_pass_stats().terrain_draws;
-            if (perfHudInspector &&
-                Developer::PublishPerfHudInspector(inspectors, *perfHudInspector, sample)) {
-                Developer::DrawPerfHudContents(inspectors.Read(*perfHudInspector, inspectorFrame));
-            } else {
-                Developer::DrawPerfHudContents(std::nullopt);
-            }
-        }};
+    const auto observeHud = [&](bool rendered) {
+        Developer::PerfHudSample sample;
+        sample.frame_seconds = observedFrameSeconds;
+        sample.observed_frame = inspectorFrame;
+        if (g_uiManager)
+            sample.ui_submit_ms = g_uiManager->GetLastUiFrameMs();
+        if (rendered)
+            sample.terrain_draws = renderPipeline.get_last_render_pass_stats().terrain_draws;
+        if (perfHudInspector &&
+            Developer::PublishPerfHudInspector(inspectors, *perfHudInspector, sample))
+            hudInspection = inspectors.Read(*perfHudInspector, inspectorFrame);
+    };
+    widgetServices["perf.hud"] = {{}, [&](Developer::DeveloperFrameAdapter&) {
+                                      Developer::DrawPerfHudContents(hudInspection);
+                                  }};
     widgetServices["perf.gpu"] = {worldAvailable, [&](Developer::DeveloperFrameAdapter&) {
-                                      DrawGpuProfilerContents(renderPipeline, g_uiManager.get());
+                                      if (gpuInspection)
+                                          DrawGpuProfilerContents(
+                                              renderPipeline, g_uiManager.get(), *gpuInspection);
+                                      else
+                                          ImGui::TextUnformatted("GPU frame unavailable");
                                   }};
     widgetServices["render.shaders"] = {worldAvailable, [&](Developer::DeveloperFrameAdapter&) {
                                             DrawShaderContents(
@@ -4791,6 +4805,8 @@ int main(int argc, char* argv[]) {
                                                    Luminumbra::BenchmarkPose::kPosZ);
     // Ten appended GPU intervals; the final two are included in Skybox.
     std::array<double, Measurement::kPassCount - Measurement::kLegacyPassCount> gpu_stage_totals{};
+    std::array<bool, Measurement::kLegacyPassCount> missing_gpu_samples{};
+    std::optional<int> last_nvml_sample;
     std::unique_ptr<Measurement::SampleRing> measured_samples;
     std::unique_ptr<Luminumbra::Rendering::BenchmarkGpuQueries> benchmark_queries;
     std::uint64_t traversal_ticks = 0;
@@ -5581,6 +5597,9 @@ int main(int argc, char* argv[]) {
         if (inspectorFrame != std::numeric_limits<std::uint64_t>::max()) {
             ++inspectorFrame;
         }
+        gpuInspection.reset();
+        hudInspection.reset();
+        bool inspectedRender = false;
         const double observedFrame = glfwGetTime();
         observedFrameSeconds = observedFrame - previousObservedFrame;
         previousObservedFrame = observedFrame;
@@ -7581,6 +7600,19 @@ int main(int argc, char* argv[]) {
                     renderPipeline.set_diagnostic_capture_armed(
                         !g_rb_active ||
                         g_app.benchmark.measuredFrames == g_app.capture.render_benchmark_frames);
+                    Developer::LocalCapture bundle;
+                    bool recording = false;
+                    if (pendingBundle) {
+                        const auto stamp =
+                            std::chrono::system_clock::now().time_since_epoch().count();
+                        const auto directory = overlayPath.parent_path() / "captures" /
+                                               ("frame-" + std::to_string(stamp));
+                        recording = bundle.Begin(directory, *pendingBundle);
+                        pendingBundle.reset();
+                        if (!recording)
+                            developerConsole.Log()->Push(Developer::LogSeverity::Error,
+                                                         "Capture directory unavailable");
+                    }
                     renderPipeline.render_frame(
                         gameSession->GetRegistry(),
                         *gameSession->GetWorldSystem(),
@@ -7594,6 +7626,36 @@ int main(int argc, char* argv[]) {
                         sky_publication);
                     resource_scope.reset();
                     finish_budget_frame(scene_budget_begin);
+                    const auto* preparedCamera = renderPipeline.capture_camera();
+                    inspectedRender = preparedCamera != nullptr;
+                    if (recording ||
+                        (inspectedRender && developerConsole.Widgets().Visible("perf.gpu"))) {
+                        const auto& timing = renderPipeline.get_last_render_pass_stats().gpu_timing;
+                        gpuInspection = gpuInspector.Observe(timing, timing.observed);
+                    }
+                    if (recording) {
+                        observeHud(inspectedRender);
+                        Developer::CaptureObservation observation;
+                        observation.version = luminumbra::core::GetEngineVersionString();
+                        observation.revision = luminumbra::core::GetEngineGitSha();
+                        observation.vendor = gl_renderer.vendor;
+                        observation.renderer = gl_renderer.renderer;
+                        observation.software = gl_renderer.software;
+                        observation.render_scale = renderPipeline.render_scale();
+                        observation.wireframe = g_app.overlay.wireframe_mode;
+                        observation.hud = hudInspection;
+                        observation.gpu = *gpuInspection;
+                        auto& camera = observation.camera;
+                        camera.width = static_cast<int>(renderPipeline.screen_width());
+                        camera.height = static_cast<int>(renderPipeline.screen_height());
+                        if (!preparedCamera || !Luminumbra::Rendering::SetCaptureManifestCamera(
+                                                   camera, *preparedCamera))
+                            camera.width = 0;
+                        const auto result = bundle.Finish(observation, developerConsole);
+                        developerConsole.Log()->Push(result.success ? Developer::LogSeverity::Info
+                                                                    : Developer::LogSeverity::Error,
+                                                     result.message);
+                    }
                     if (scenario_config.temporal_audit) {
                         // Fixed-site observation visits at most 25x25 columns;
                         // never scan the resident world store per temporal step.
@@ -8087,6 +8149,11 @@ int main(int argc, char* argv[]) {
         //  render the RmlUi overlay in-game too (HUD / photo-mode / pause), over the scene and
         // under the ImGui debug layer. Menus still render via the else-branch above; this path
         // shows whatever in-game document is loaded (hud.rml on entry).
+        if (pendingBundle) {
+            pendingBundle.reset();
+            developerConsole.Log()->Push(Developer::LogSeverity::Error,
+                                         "Capture frame unavailable");
+        }
         const double ui_phases_before = Attribution::phase_total_ms();
         const auto _rb_ui_t0 = std::chrono::steady_clock::now(); //
         {
@@ -8097,6 +8164,8 @@ int main(int argc, char* argv[]) {
 
             if (g_app.overlay.imgui_enabled) {
                 if (DeveloperUiAllowed(g_app)) {
+                    if (developerConsole.Widgets().Visible("perf.hud"))
+                        observeHud(inspectedRender);
                     Developer::DeveloperFrameAdapter developerFrame;
                     developerFrame.draw = [&](const Developer::WidgetDef& def,
                                               const Developer::DrawFn& contents) {
@@ -8616,10 +8685,12 @@ int main(int argc, char* argv[]) {
 
             if (!g_rb_nvml_tried) {
                 g_rb_nvml_tried = true;
-                g_rb_nvml_ok = g_rb_nvml.init();
+                g_rb_nvml_ok = g_rb_nvml.init(gl_renderer.vendor, gl_renderer.renderer);
             }
-            double gpu_power_w = 0.0, gpu_clock_mhz = 0.0;
-            const bool nv = g_rb_nvml_ok && g_rb_nvml.sample(gpu_power_w, gpu_clock_mhz);
+            double gpu_power_w = std::numeric_limits<double>::quiet_NaN();
+            double gpu_clock_mhz = std::numeric_limits<double>::quiet_NaN();
+            const bool nv = g_rb_nvml_ok && g_rb_nvml.sample(gpu_power_w, gpu_clock_mhz) &&
+                            std::isfinite(gpu_power_w) && std::isfinite(gpu_clock_mhz);
 
             // At most the requested warmup and measured frames plus one final
             // capture observation (8192 total); retries never grow this array.
@@ -8751,6 +8822,11 @@ int main(int argc, char* argv[]) {
                     renderPipeline.far_world_diagnostic(),
                     renderPipeline.far_world_renderer().AdmissionStatus() ==
                         Luminumbra::Rendering::FarHandoffAdmissionStatus::Pending);
+                // Legacy stats retain the last value on a missed poll. Do not present
+                // a rolling value as a completed average for the measured window.
+                for (std::size_t pass = 0; pass < missing_gpu_samples.size(); ++pass)
+                    if (!s.gpu_timing.milliseconds[pass] && !s.gpu_timing.skipped[pass])
+                        missing_gpu_samples[pass] = true;
                 rb_shadow += s.shadow_gpu_ms;
                 rb_gbuffer += s.gbuffer_gpu_ms;
                 rb_ssao += s.ssao_gpu_ms;
@@ -8802,6 +8878,7 @@ int main(int argc, char* argv[]) {
                 if (nv) {
                     rb_power += gpu_power_w;
                     rb_clock += gpu_clock_mhz;
+                    last_nvml_sample = rb_count;
                     ++rb_nv_count;
                     rb_nv_ever = true;
                 }
@@ -8995,6 +9072,14 @@ int main(int argc, char* argv[]) {
                 j["ssao_quality"] = renderPipeline.get_ssao_quality();
                 j["gpu_timers_supported"] = s.gpu_timers_supported;
                 j["nvml_supported"] = rb_nv_ever;
+                j["nvml"] = {{"source", "NVML paired board power and graphics clock"},
+                             {"adapter_correlation",
+                              g_rb_nvml_ok ? "single_board_name_match" : "unavailable"},
+                             {"availability", rb_nv_ever ? "available" : "unavailable"},
+                             {"sample_count", rb_nv_count},
+                             {"age_frames",
+                              last_nvml_sample ? nlohmann::json(rb_count - 1 - *last_nvml_sample)
+                                               : nlohmann::json(nullptr)}};
                 // Per-pass GPU timer averages (kept for back-compat with the
                 // RenderBudget per-pass budgets).
                 j["avg_ms"] = {{"shadow", rb_shadow / n},
@@ -9020,8 +9105,10 @@ int main(int argc, char* argv[]) {
                             {"present_ms", rb_present / n},
                             {"frame_wall_ms", wall},
                             {"gpu_pass_sum_ms", gpu_sum},
-                            {"gpu_power_w", rb_nv_ever ? rb_power / np : 0.0},
-                            {"gpu_clock_mhz", rb_nv_ever ? rb_clock / np : 0.0},
+                            {"gpu_power_w",
+                             rb_nv_ever ? nlohmann::json(rb_power / np) : nlohmann::json(nullptr)},
+                            {"gpu_clock_mhz",
+                             rb_nv_ever ? nlohmann::json(rb_clock / np) : nlohmann::json(nullptr)},
                             // CPU submit broken down by phase (localizes the bound).
                             {"cpu_prepare_ms", rb_cpu_prep / n},
                             {"cpu_shadow_ms", rb_cpu_shadow / n},
@@ -9037,7 +9124,22 @@ int main(int argc, char* argv[]) {
                             {"scatter_build_ms", rb_scatter / n}};
                 // Heuristic bound attribution for the log line: CPU-bound if the
                 // CPU submit dominates the GPU pass-timer sum.
-                j["bound"] = (cpu > gpu_sum * 1.1) ? "cpu" : "gpu_or_present";
+                if (!s.gpu_timers_supported || gpu_sum <= 0) {
+                    for (auto& value : j["avg_ms"])
+                        value = nullptr;
+                    j["avg"]["gpu_pass_sum_ms"] = nullptr;
+                } else {
+                    for (std::size_t pass = 0; pass < missing_gpu_samples.size(); ++pass) {
+                        if (!missing_gpu_samples[pass])
+                            continue;
+                        const std::string_view name = Measurement::kPassNames[pass];
+                        j["avg_ms"][Measurement::kPassNames[pass]] = nullptr;
+                        if (name == "ssao" || name == "ssao_blur")
+                            j["avg_ms"]["ssao_total"] = nullptr;
+                        j["avg_ms"]["total"] = nullptr;
+                        j["avg"]["gpu_pass_sum_ms"] = nullptr;
+                    }
+                }
                 Measurement::add_far_world_reporting(j, *measured_samples);
                 auto binding_report = renderPipeline.far_ladder_binding_report();
                 if (far_ladder_diagnostics && !binding_report.enabled) {
@@ -9199,6 +9301,14 @@ int main(int argc, char* argv[]) {
                                   {"elapsed_ms", result->elapsed_ms},
                                   {"settling_passes", reload_settling_passes}};
                 }
+                const auto& passSum = j.at("avg").at("gpu_pass_sum_ms");
+                j["bound"] = !passSum.is_number()                ? "unavailable"
+                             : cpu > passSum.get<double>() * 1.1 ? "cpu"
+                                                                 : "gpu_or_present";
+                const auto metricText = [&](const char* key) {
+                    const auto& metric = j.at("avg").at(key);
+                    return metric.is_number() ? metric.dump() : std::string("unavailable");
+                };
                 std::error_code _rb_ec;
                 const std::filesystem::path rb_path(g_app.capture.render_benchmark_path);
                 if (!Measurement::write_render_benchmark(rb_path, j, benchmark_v3)) {
@@ -9208,17 +9318,17 @@ int main(int argc, char* argv[]) {
                 }
                 LUMINUMBRA_CORE_INFO("Render benchmark: {} frames -> {} | wall {:.3f} ms ({:.0f} "
                                      "fps) | cpu_submit {:.3f} ms | "
-                                     "present {:.3f} ms | gpu_pass_sum {:.3f} ms | power {:.0f} W "
-                                     "| clock {:.0f} MHz | bound={}",
+                                     "present {:.3f} ms | gpu_pass_sum {} ms | power {} W "
+                                     "| clock {} MHz | bound={}",
                                      rb_count,
                                      g_app.capture.render_benchmark_path,
                                      wall,
                                      wall > 0.0 ? 1000.0 / wall : 0.0,
                                      cpu,
                                      rb_present / n,
-                                     gpu_sum,
-                                     rb_nv_ever ? rb_power / np : 0.0,
-                                     rb_nv_ever ? rb_clock / np : 0.0,
+                                     metricText("gpu_pass_sum_ms"),
+                                     metricText("gpu_power_w"),
+                                     metricText("gpu_clock_mhz"),
                                      j["bound"].get<std::string>());
                 LUMINUMBRA_CORE_INFO(
                     "  CPU submit breakdown: far_session {:.3f} | prepare {:.3f} | "

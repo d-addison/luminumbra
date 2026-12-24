@@ -80,6 +80,7 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/debug/DeveloperWidgetRegistry.cpp
     ${CMAKE_CURRENT_LIST_DIR}/debug/DeveloperCommandRegistry.cpp
     ${CMAKE_CURRENT_LIST_DIR}/debug/DeveloperConsole.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/debug/LocalCapture.cpp
     ${CMAKE_CURRENT_LIST_DIR}/debug/DeveloperConsoleUi.cpp
     ${CMAKE_CURRENT_LIST_DIR}/debug/DeveloperLogSink.cpp
     ${CMAKE_CURRENT_LIST_DIR}/debug/DeveloperLogAttachment.cpp
