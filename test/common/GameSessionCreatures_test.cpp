@@ -5,6 +5,7 @@
 #include "components/InstinctComponents.h"
 #include "core/JobSystem.h"
 #include "foliage/SpeciesRegistry.h"
+#include "simulation/RegionObservation.h"
 #include "systems/PhysicsSystem.h"
 #include "systems/RegionalFoliage.h"
 
@@ -434,6 +435,13 @@ TEST(GameSessionCreatures, FounderTravelsAcrossCheckpointAndReturnsToCoarseWithS
             ASSERT_NO_FATAL_FAILURE(Tick(*branch));
             EXPECT_EQ(branch->GetActiveRegionLedger().next_persistent_id(), cursor);
         }
+        // Only the restored branch is watched, so the comparisons below also show that
+        // the region panel leaves a populated world untouched.
+        const auto panel = Luminumbra::simulation::ObserveRegions(restored.GetActiveRegionLedger(),
+                                                                  restored.GetRegionSchedule(),
+                                                                  restored.GetFieldPages());
+        EXPECT_EQ(panel.tick, restored.GetActiveRegionLedger().tick());
+        EXPECT_FALSE(panel.rows.empty());
         EXPECT_EQ(A::ComputeEcologySubHash(registry), A::ComputeEcologySubHash(copy));
         EXPECT_EQ(game.GetActiveRegionLedger().canonical_bytes(),
                   restored.GetActiveRegionLedger().canonical_bytes());
