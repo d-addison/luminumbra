@@ -344,6 +344,64 @@ TEST_F(RhiVulkanDrawRange, MatchesRangesStripsAndDepthAlone) {
     expect_drawn(draw);
 }
 
+// The shader asks for large points. OpenGL is never told to listen, so each covers one pixel.
+TEST_F(RhiVulkanDrawRange, MatchesPoints) {
+    const auto path = testing::TempDir() + "draw_points.vert";
+    std::ofstream(path) << R"(#version 450 core
+layout(location = 0) in vec3 position;
+uniform vec2 u_move;
+out vec3 v_color;
+void main() {
+    v_color = vec3(1, .5, .25);
+    gl_PointSize = 7.0;
+    // The centre of a pixel, so that no driver has to round.
+    vec2 pixel = floor((position.xy + u_move + 1.0) * vec2(16, 12)) + .5;
+    gl_Position = vec4(pixel / vec2(16, 12) - 1.0, position.z, 1);
+})";
+    const auto fragment = testing::TempDir() + "draw_range.frag";
+    Shader points(path.c_str(), fragment.c_str());
+    ASSERT_TRUE(points.IsValid()) << points.Diagnostic();
+    ASSERT_TRUE(points.ValidateLayout({.pass_name = "draw_points"}));
+    auto draw = command();
+    draw.program = points.handle();
+    draw.raster.topology = Rhi::Topology::Points;
+    using Range = decltype(draw.range);
+    for (const Range range : {Range(Rhi::ArrayRange{4, 1, 4}), Range(Rhi::IndexedRange{3})}) {
+        draw.range = range;
+        expect_drawn(draw);
+        const auto colors = bytes(0);
+        std::size_t marked = 0;
+        for (std::size_t i = 0; i < colors.size(); i += 4)
+            marked += colors[i] > .9f;
+        EXPECT_EQ(marked, std::holds_alternative<Rhi::ArrayRange>(range) ? 4u : 3u);
+    }
+}
+
+TEST_F(RhiVulkanDrawRange, MatchesDrawsToTheWindow) {
+    glfwSetWindowSize(glfwGetCurrentContext(), wide, high);
+    auto draw = command();
+    draw.target = {{}, {wide, high}};
+    draw.target.destination = Rhi::SceneDestination::Window;
+    draw.target.colors = std::span(two).first(1);
+    {
+        const Rhi::DeviceScope scope(*draws);
+        EXPECT_FALSE(draws->graphics().draw_scene(draw)) << "there is no window yet";
+    }
+    open_window(wide, high);
+    for (const auto blend : {Rhi::SceneBlend::Disabled, Rhi::SceneBlend::SourceAlpha}) {
+        clear_windows({.1f, .3f, .2f, 1});
+        draw.raster.blend = blend;
+        lockstep([&] { EXPECT_TRUE(Rhi::current_device().graphics().draw_scene(draw)); });
+    }
+    expect_accepted = false;
+    draw.target.framebuffer = target;
+    lockstep([&] { EXPECT_FALSE(Rhi::current_device().graphics().draw_scene(draw)); });
+    draw.target.framebuffer = {};
+    draw.target.colors = two;
+    lockstep([&] { EXPECT_FALSE(Rhi::current_device().graphics().draw_scene(draw)); });
+    expect_accepted = true;
+}
+
 TEST_F(RhiVulkanDrawRange, MatchesIndirectDraws) {
     const std::array indexed{
         Rhi::IndexedRange{3}, Rhi::IndexedRange{3, 1, 3}, Rhi::IndexedRange{6, 1, 6}};

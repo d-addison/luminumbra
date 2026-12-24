@@ -98,7 +98,7 @@ protected:
         submitted = {};
         const Rhi::WaterfallDraw command{.resources = registry,
                                          .target = scene,
-                                         .window = false,
+                                         .window = to_window,
                                          .extent = {drawn_width, high},
                                          .program = pass.shader()->handle(),
                                          .bindings = bindings,
@@ -131,6 +131,7 @@ protected:
     std::array<GLuint, 2> images{};
     GLuint frame = 0;
     Rhi::TargetHandle scene;
+    bool to_window = false;
     std::array<unsigned char, sites> submitted{};
 };
 
@@ -156,6 +157,21 @@ TEST_F(RhiVulkanWaterfall, SkipsTheSitesThatAreDry) {
     EXPECT_EQ(submitted, (std::array<unsigned char, sites>{0, 0, 1}));
     EXPECT_TRUE(run({}));
     EXPECT_EQ(submitted, (std::array<unsigned char, sites>{}));
+}
+
+TEST_F(RhiVulkanWaterfall, FallsStraightIntoTheWindow) {
+    glfwSetWindowSize(glfwGetCurrentContext(), wide, high);
+    const std::array all{sheet(0), sheet(1), sheet(2)};
+    expect_accepted = false;
+    to_window = true; // While it still names an image.
+    EXPECT_FALSE(run(all));
+    expect_accepted = true;
+    scene = {};
+    open_window(wide, high);
+    clear_windows({0, 0, 0, 1});
+    image_tolerance = 1.5f / 255;
+    EXPECT_TRUE(run(all));
+    EXPECT_EQ(submitted, (std::array<unsigned char, sites>{1, 1, 1}));
 }
 
 TEST_F(RhiVulkanWaterfall, RefusesAWrongOrderSiteOrSize) {

@@ -142,8 +142,6 @@ bool FullscreenDevice::scene_target(const SceneDraw& draw, Step& step) {
     const bool stage = target.destination == SceneDestination::InheritedStage;
     if (target.diagnostic_ids || GBufferDiagnosticCapture::Current())
         return refuse("diagnostic captures are only available on OpenGL");
-    if (target.destination == SceneDestination::Window)
-        return refuse("there is no Vulkan window yet");
     if (static_cast<unsigned>(target.destination) >
             static_cast<unsigned>(SceneDestination::InheritedStage) ||
         (!stage && target.first_color) || target.first_color >= max_outputs ||
@@ -155,7 +153,15 @@ bool FullscreenDevice::scene_target(const SceneDraw& draw, Step& step) {
         return refuse("the target of the draw is not valid");
     std::array<ITexture*, max_outputs> colors{};
     ITexture* depth = nullptr;
-    if (target.framebuffer && target.framebuffer == draw.resources.fbo("gbuffer_fbo")) {
+    if (target.destination == SceneDestination::Window) {
+        if (target.framebuffer || target.colors.size() != 1)
+            return refuse("the outputs of a window draw are not valid");
+        if (!window_.color)
+            return refuse("there is no Vulkan window");
+        if (deep)
+            return refuse("the window has no depth image");
+        colors[0] = window_.color;
+    } else if (target.framebuffer && target.framebuffer == draw.resources.fbo("gbuffer_fbo")) {
         constexpr std::array keys{"gbuffer_position",
                                   "gbuffer_normal",
                                   "gbuffer_albedo",
@@ -220,7 +226,8 @@ bool FullscreenDevice::plan_scene(const SceneDraw& draw, Program& program, Steps
             state.topology = PRIMITIVE_TOPOLOGY_LINE_LIST;
             break;
         case Topology::Points:
-            return refuse("points need a size that only OpenGL sets");
+            state.topology = PRIMITIVE_TOPOLOGY_POINT_LIST;
+            break;
         default:
             return refuse("the topology is not known");
     }

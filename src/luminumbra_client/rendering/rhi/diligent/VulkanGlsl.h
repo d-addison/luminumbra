@@ -102,7 +102,8 @@ struct VulkanProgram {
 //  - samplers, buffers, images, varyings and a lone fragment output get explicit
 //    numbers, and structures used by a uniform move in front of the block;
 //  - #ifdef and #ifndef on names the source defines itself are resolved first;
-//  - the vertex stage flips Y, so texture rows and gl_FragCoord match OpenGL.
+//  - the vertex stage flips Y, so texture rows and gl_FragCoord match OpenGL;
+//  - points are one pixel wide, as they are without GL_PROGRAM_POINT_SIZE.
 // Depth is left alone: the client already clips to zero-to-one on OpenGL.
 // Anything else Vulkan would reject or treat differently is refused, with the
 // reason in `error`. Nothing is guessed.

@@ -122,6 +122,17 @@ protected:
         ASSERT_TRUE(window_);
         draws->bind_window(*window_);
     }
+    // Both windows. The OpenGL one also has a depth buffer, which then hides nothing.
+    void clear_windows(const std::array<float, 4>& color) {
+        glClearNamedFramebufferfv(0, GL_COLOR, 0, color.data());
+        glDepthMask(GL_TRUE);
+        const float far_away = 0;
+        glClearNamedFramebufferfv(0, GL_DEPTH, 0, &far_away);
+        auto* view = window_->GetDefaultView(Diligent::TEXTURE_VIEW_RENDER_TARGET);
+        constexpr auto transition = Diligent::RESOURCE_STATE_TRANSITION_MODE_TRANSITION;
+        vulkan->context().SetRenderTargets(1, &view, nullptr, transition);
+        vulkan->context().ClearRenderTarget(view, color.data(), transition);
+    }
 
     // For the terrain callback of a pass. The stream talks to OpenGL directly, so it is
     // called here once for each device.
@@ -501,6 +512,8 @@ private:
         expect_outcome(same, accepted);
         EXPECT_TRUE(std::ranges::equal(submitted, command.submitted));
         compare_image(color, image_tolerance, label + " color");
+        if (command.window && accepted && same)
+            compare_window(label);
         return accepted;
     }
 
@@ -901,6 +914,14 @@ private:
             mirror_image(sampled.texture, "Lockstep scene input");
         if (command.geometry)
             mirror_runtime_mesh(command.geometry);
+        if (command.target.destination == Rhi::SceneDestination::Window) {
+            const auto [accepted, same] =
+                on_both([&](auto& encoder) { return encoder.draw_scene(command); });
+            expect_outcome(same, accepted);
+            if (accepted && same)
+                compare_window(label);
+            return accepted;
+        }
         const auto& target = command.target.framebuffer;
         const auto written = target == command.resources.fbo("gbuffer_fbo")
                                  ? mirror_scene_images(command.resources)

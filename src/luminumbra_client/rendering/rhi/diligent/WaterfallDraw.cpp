@@ -24,9 +24,12 @@ bool FullscreenDevice::plan_waterfalls(const WaterfallDraw& draw, Program& progr
             return refuse("the waterfall sheets are out of order");
         next = sheet.index + 1;
     }
-    const auto* target = images_.find(draw.target);
-    if (draw.window || !target || !target->color)
-        return refuse("the waterfall target is not registered");
+    if (draw.window && draw.target)
+        return refuse("waterfalls cannot go to the window and an image");
+    const auto* target = output(draw.target, draw.window);
+    if (!target || !target->color)
+        return refuse(draw.window ? "there is no Vulkan window"
+                                  : "the waterfall target is not registered");
     const auto& size = target->color->GetDesc();
     if (size.Width != draw.extent.width || size.Height != draw.extent.height)
         return refuse("the waterfall target has another size");

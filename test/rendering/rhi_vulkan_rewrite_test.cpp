@@ -137,6 +137,31 @@ TEST(VulkanGlslRewrite, FlipsOnlyTheVertexStage) {
     EXPECT_EQ(program->fragment.find("gl_Position"), std::string::npos);
 }
 
+TEST(VulkanGlslRewrite, KeepsPointsOnePixelWide) {
+    const auto listed = [](const std::string& outputs) {
+        return "#version 450 core\nlayout(location = 0) in vec3 aPos;\nout gl_PerVertex {" +
+               outputs +
+               "};\nout vec2 TexCoords;\nvoid main() {\n    TexCoords = aPos.xy;\n"
+               "    gl_Position = vec4(aPos, 1.0);\n}\n";
+    };
+    const auto count = [](const std::string& text, std::string_view word) {
+        std::size_t found = 0;
+        for (auto at = text.find(word); at != std::string::npos; at = text.find(word, at + 1))
+            ++found;
+        return found;
+    };
+    std::string error;
+    for (const std::string source : {std::string(vertex),
+                                     listed(" vec4 gl_Position; "),
+                                     listed(" vec4 gl_Position; float gl_PointSize; ")}) {
+        const auto program = to_vulkan(source, fragment(""), error);
+        ASSERT_TRUE(program) << error;
+        EXPECT_EQ(count(program->vertex, "gl_PointSize = 1.0;"), 1u) << program->vertex;
+        EXPECT_EQ(count(program->vertex, "float gl_PointSize;"), source == vertex ? 0u : 1u)
+            << program->vertex;
+    }
+}
+
 TEST(VulkanGlslRewrite, CarriesTheClipDistanceToTheFragmentStage) {
     const auto clipped = [](const std::string& size, const std::string& use) {
         return "#version 450 core\nlayout(location = 0) in vec3 aPos;\nout gl_PerVertex {\n"

@@ -736,6 +736,17 @@ void carry_clip_distance(Stage& stage) {
     }
 }
 
+// A shader that lists the built-in outputs it uses hides the others, so emit() could not set this.
+void keep_point_size(Stage& stage) {
+    const auto tokens = tokenize(stage.masked, 0, stage.masked.size());
+    const auto block = std::ranges::find(tokens, std::string_view("gl_PerVertex"), &Token::text);
+    if (block == tokens.end() || block + 1 == tokens.end() || block[1].text != "{")
+        return;
+    const auto end = std::find_if(block, tokens.end(), [](auto& t) { return t.text == "}"; });
+    if (std::none_of(block, end, [](auto& t) { return t.text == "gl_PointSize"; }))
+        stage.edits.push_back({block[1].begin + 1, block[1].begin + 1, " float gl_PointSize;"});
+}
+
 Stage scan(Kind kind, std::string_view source) {
     Stage stage;
     stage.kind = kind;
@@ -743,6 +754,8 @@ Stage scan(Kind kind, std::string_view source) {
     stage.masked = mask_comments(source);
     resolve_conditions(stage);
     const std::string_view text = stage.masked;
+    if (kind == Kind::Vertex)
+        keep_point_size(stage);
     for (const auto& token : tokenize(text, 0, text.size())) {
         const auto rename = [&](std::string_view name) {
             stage.edits.push_back(
@@ -1042,9 +1055,11 @@ std::string emit(const VulkanProgram& program, const Members& members, Stage& st
     text.insert(stage.header_end, declarations);
     if (stage.unpacks_half)
         text.insert(stage.header_end, unpack_half_source);
+    // Vulkan takes the size of a point from here and has no default. The client never lets
+    // OpenGL read it, so there a point is one pixel whatever the shader writes.
     if (stage.kind == Kind::Vertex)
         text += "\nvoid main() {\n    " + std::string(stage_main) +
-                "();\n    gl_Position.y = -gl_Position.y;\n}\n";
+                "();\n    gl_Position.y = -gl_Position.y;\n    gl_PointSize = 1.0;\n}\n";
     return text;
 }
 } // namespace
