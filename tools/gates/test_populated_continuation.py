@@ -122,6 +122,7 @@ class FoundedPopulation(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "root"
             shutil.copytree(ROOT / "data/common", root / "data/common")
+            shutil.copytree(ROOT / "worlds/atlas/presets", root / "worlds/atlas/presets")
             policy = root / "data/common/sim/distant_policy.json"
             policy.parent.mkdir(exist_ok=True)
             shutil.copyfile(ROOT / "test/fixtures/regional_population/distant_policy.json", policy)
