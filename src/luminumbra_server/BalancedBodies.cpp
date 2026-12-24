@@ -47,7 +47,7 @@ bool UseBalancedBodies(ServerWorldRunnerConfig& config) {
 bool UseDurableBodies(ServerWorldRunnerConfig& config) {
     if (config.avatar_count == 0)
         return true;
-    if (!UseBalancedBodies(config))
+    if (!UseBalancedBodies(config) || !config.body_plan)
         return false;
     config.body_plan->durable_world = true;
     return true;

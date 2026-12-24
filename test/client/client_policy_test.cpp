@@ -232,11 +232,11 @@ TEST(TimelapseVista, AnExplicitStartTimeHoldsWithAZeroStep) {
 
 TEST(TimelapseVista, SnowCoverIsPinnedOnlyWhenRequested) {
     EXPECT_FALSE(TV::SettledSnow(false, 100));
-    EXPECT_FLOAT_EQ(TV::SettledSnow(true, 100).value(), 1.0f);
-    EXPECT_FLOAT_EQ(TV::SettledSnow(true, 40).value(), 0.4f);
-    EXPECT_FLOAT_EQ(TV::SettledSnow(true, 0).value(), 0.0f);
-    EXPECT_FLOAT_EQ(TV::SettledSnow(true, 900).value(), 1.0f);
-    EXPECT_FLOAT_EQ(TV::SettledSnow(true, -5).value(), 0.0f);
+    EXPECT_FLOAT_EQ(TV::SettledSnow(true, 100).value_or(-1.0f), 1.0f);
+    EXPECT_FLOAT_EQ(TV::SettledSnow(true, 40).value_or(-1.0f), 0.4f);
+    EXPECT_FLOAT_EQ(TV::SettledSnow(true, 0).value_or(-1.0f), 0.0f);
+    EXPECT_FLOAT_EQ(TV::SettledSnow(true, 900).value_or(-1.0f), 1.0f);
+    EXPECT_FLOAT_EQ(TV::SettledSnow(true, -5).value_or(-1.0f), 0.0f);
 }
 
 TEST(TimelapseVista, PanParsesFiniteValuesAndClampsToTwoDegrees) {

@@ -203,12 +203,12 @@ struct Joiner {
     int restores = 0;
 
     void Start(std::shared_ptr<ILockstepTransport> link,
-               std::function<std::unique_ptr<GameSession>()> fresh,
+               const std::function<std::unique_ptr<GameSession>()>& fresh,
                const std::filesystem::path& scratch,
                std::optional<SessionResume> resume = std::nullopt) {
         SessionJoinClientConfig config;
         config.fingerprint = kFingerprint;
-        config.resume = std::move(resume);
+        config.resume = resume;
         join = std::make_unique<SessionJoinClient>(
             std::move(link),
             config,
@@ -320,7 +320,7 @@ TEST_F(SessionJoinWorldTest, ReturningPlayerGetsItsAvatarBack) {
             std::make_shared<Support::LinkEnd>(link, 1),
             [this, roster = &joiner->roster] { return Fresh(*roster); },
             root.path(),
-            std::move(resume));
+            resume);
         ASSERT_TRUE(host.join->AddConnection(std::make_shared<Support::LinkEnd>(link, 0)));
     };
     const auto steps = [&](int count, const auto& done) {
@@ -350,7 +350,8 @@ TEST_F(SessionJoinWorldTest, ReturningPlayerGetsItsAvatarBack) {
         ASSERT_NE(host.roster.Find(2), nullptr);
         EXPECT_TRUE(host.roster.Find(2)->suspended);
         auto resume = joiner->join->resume();
-        ASSERT_TRUE(resume);
+        if (!resume)
+            FAIL() << "the lost player kept no place to return to";
         auto next = std::make_unique<Joiner>();
         if (keeps_world) {
             std::string players;
@@ -358,7 +359,7 @@ TEST_F(SessionJoinWorldTest, ReturningPlayerGetsItsAvatarBack) {
             ASSERT_TRUE(next->roster.Restore(players));
             // The old world refers to the old roster, so only its owner moves.
             next->world = std::move(joiner->world);
-            next->previous = std::move(joiner);
+            next->previous = std::exchange(joiner, nullptr);
         } else {
             resume->completed_tick = resume->completed_hash = 0;
         }
