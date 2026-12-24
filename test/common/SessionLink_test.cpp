@@ -352,8 +352,8 @@ TEST(SessionLinkTest, AFrameOverTheLimitEndsTheLink) {
         ASSERT_TRUE(pair.player->SendFrame(Input(1)));
         pair.Later();
         EXPECT_EQ(pair.Read(*pair.host), Frames{Input(1)});
-        ASSERT_TRUE(pair.player->SendFrame(
-            EncodeSessionJoinPiece(1, 0, std::vector<std::uint8_t>(exact))));
+        ASSERT_TRUE(
+            pair.player->SendFrame(EncodeSessionJoinPiece(1, 0, std::vector<std::uint8_t>(exact))));
         pair.Later();
         EXPECT_TRUE(pair.Read(*pair.host).empty());
         EXPECT_FALSE(pair.host->IsPeerConnected());

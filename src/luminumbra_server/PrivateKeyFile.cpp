@@ -110,13 +110,8 @@ bool WriteDraft(const fs::path& draft, std::span<const std::uint8_t> bytes) {
     if (!owner.get())
         return false;
     SECURITY_ATTRIBUTES security{sizeof(security), owner.get(), FALSE};
-    const NativeFileOwner out(::CreateFileW(draft.c_str(),
-                                            GENERIC_WRITE,
-                                            0,
-                                            &security,
-                                            CREATE_NEW,
-                                            FILE_ATTRIBUTE_NORMAL,
-                                            nullptr));
+    const NativeFileOwner out(::CreateFileW(
+        draft.c_str(), GENERIC_WRITE, 0, &security, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
     DWORD written = 0;
     return out.get() != INVALID_HANDLE_VALUE &&
            ::WriteFile(
@@ -155,8 +150,7 @@ PrivateFileCreate Publish(const fs::path& draft, const fs::path& file) {
 #if defined(__linux__)
     // Some file systems have no second names.
     if (!done && errno != EEXIST)
-        done = ::renameat2(
-                   AT_FDCWD, draft.c_str(), AT_FDCWD, file.c_str(), RENAME_NOREPLACE) == 0;
+        done = ::renameat2(AT_FDCWD, draft.c_str(), AT_FDCWD, file.c_str(), RENAME_NOREPLACE) == 0;
 #endif
     if (!done)
         return errno == EEXIST ? PrivateFileCreate::Exists : PrivateFileCreate::Failed;
@@ -198,11 +192,10 @@ PrivateFileRead ReadPrivateFile(const fs::path& file, std::span<std::uint8_t> by
         size = count;
 #else
     // O_NONBLOCK, or a pipe in this place would stop the game.
-    const NativeFileOwner in(
-        ::open(file.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+    const NativeFileOwner in(::open(file.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
     if (in.get() < 0)
         return errno == ENOENT ? PrivateFileRead::Missing : PrivateFileRead::Unusable;
-    struct stat info{};
+    struct stat info {};
     if (::fstat(in.get(), &info) != 0 || !S_ISREG(info.st_mode))
         return PrivateFileRead::Unusable;
     if ((info.st_mode & 077) != 0)

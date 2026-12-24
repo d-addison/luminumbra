@@ -96,7 +96,8 @@ bool SessionCipher::Seal(std::span<const std::uint8_t> frame, SessionFrame& seal
 }
 
 bool SessionCipher::Open(std::span<const std::uint8_t> sealed, SessionFrame& frame) {
-    if (sealed.size() < kSessionSealBytes || sealed.size() > kMaxFramePayloadBytes || sealed[0] != kSealedTag)
+    if (sealed.size() < kSessionSealBytes || sealed.size() > kMaxFramePayloadBytes ||
+        sealed[0] != kSealedTag)
         return false;
     std::uint64_t number = 0;
     for (std::size_t i = 0; i < sizeof(number); ++i)

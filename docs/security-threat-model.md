@@ -154,8 +154,8 @@ release until fixed and locked down with a deterministic regression test.
   - A player's proof or signature covers the connection, the challenge, the whole request and the
     world, so neither a recording nor a relay can take the player's place.
   - The host is not authenticated. A false host can pose as another one to a new player and then
-    sees all that this player does there. A returning player notices, because the false host cannot
-    prove that it knows the credential. Somebody on the way can cut or delay a connection, and sees
+    sees all that this player does there. A player that reconnects during its visit notices, because
+    the false host cannot prove that it knows the credential. Somebody on the way can cut or delay a connection, and sees
     the addresses, the times and the sizes of the frames.
   - **Limits before admission (`SessionJoin.cpp`):** no frame of a player may be larger than about
     6 KiB, and a larger one is refused before anything is allocated for it. One address gets four

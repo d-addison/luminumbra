@@ -26,8 +26,9 @@ TEST(SessionProofTest, TheProvenMessageHasThisLayout) {
                                      .nonce = Filled(8),
                                      .completed_tick = 70,
                                      .completed_hash = 71};
-    const SessionProofContext context{
-        .link = Filled(1), .nonce = Filled(2), .world = {.seed = 0x0102030405060708u, .preset = "isles"}};
+    const SessionProofContext context{.link = Filled(1),
+                                      .nonce = Filled(2),
+                                      .world = {.seed = 0x0102030405060708u, .preset = "isles"}};
     for (const auto side : {SessionProofSide::Player, SessionProofSide::Host}) {
         constexpr std::string_view kLabel = "luminumbra session return";
         std::vector<std::uint8_t> message(kLabel.begin(), kLabel.end());

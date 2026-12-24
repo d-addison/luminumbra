@@ -477,7 +477,9 @@ bool SessionJoinHost::HasJoiningSlot(const std::string& address) {
     const auto limit = m_config.limits.joining;
     if (Joining() < limit)
         return true;
-    const auto joins = [](const Member& member) { return member.link && !member.driven; };
+    const auto joins = [](const Member& member) {
+        return member.link && !member.driven;
+    };
     const auto from = [&](const std::string& other) {
         return std::ranges::count_if(m_members, [&](const auto& entry) {
             return joins(entry.second) && entry.second.address == other;

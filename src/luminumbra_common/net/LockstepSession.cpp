@@ -600,8 +600,7 @@ bool TcpTransport::PumpRecv() {
         CompactReceiveBuffer();
         // Read beyond the current frame, bounded even for a maximum-size payload.
         // Stop pumping once the front frame is complete; drain buffered frames first.
-        const std::size_t want =
-            std::min(sizeof(buf), 4 + FrameLimit() - m_recv_buffer.size());
+        const std::size_t want = std::min(sizeof(buf), 4 + FrameLimit() - m_recv_buffer.size());
         const int n = ::recv(static_cast<SOCKET>(m_socket), buf, static_cast<int>(want), 0);
         if (n > 0) {
             if (m_recv_buffer.size() + static_cast<std::size_t>(n) > m_recv_buffer.capacity())
@@ -909,8 +908,7 @@ bool TcpTransport::PumpRecv() {
         if (ReceiveBytesNeeded() == 0)
             return m_socket >= 0;
         CompactReceiveBuffer();
-        const std::size_t want =
-            std::min(sizeof(buf), 4 + FrameLimit() - m_recv_buffer.size());
+        const std::size_t want = std::min(sizeof(buf), 4 + FrameLimit() - m_recv_buffer.size());
         const ssize_t n = ::recv(static_cast<int>(m_socket), buf, want, 0);
         if (n > 0) {
             if (m_recv_buffer.size() + static_cast<std::size_t>(n) > m_recv_buffer.capacity())
