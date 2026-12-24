@@ -3966,6 +3966,48 @@ bool PhysicsSystem::player_has_space_to_stand() const {
 
 // ===  INTEGRATION ===
 
+namespace {
+
+// Static bodies except the capsules that stand in for frozen avatars.
+class WorldBodyFilter final : public JPH::BodyFilter {
+public:
+    explicit WorldBodyFilter(const JPH::Shape* avatar)
+        : m_avatar(avatar) {}
+    bool ShouldCollideLocked(const JPH::Body& body) const override {
+        return body.IsStatic() && body.GetShape() != m_avatar;
+    }
+
+private:
+    const JPH::Shape* m_avatar;
+};
+
+} // namespace
+
+bool PhysicsSystem::world_blocks(const glm::vec3& from, const glm::vec3& to) const {
+    if (!m_jolt_system || from == to)
+        return false;
+    const JPH::RRayCast ray(JPH::Vec3(from.x, from.y, from.z),
+                            JPH::Vec3(to.x - from.x, to.y - from.y, to.z - from.z));
+    JPH::RayCastResult hit;
+    return m_jolt_system->GetNarrowPhaseQuery().CastRay(ray,
+                                                        hit,
+                                                        BroadPhaseLayerFilterAll(),
+                                                        ObjectLayerFilterAll(),
+                                                        WorldBodyFilter(m_avatar_shape.GetPtr()));
+}
+
+std::uint32_t PhysicsSystem::sky_open_milli(const glm::vec3& at) const {
+    constexpr float kUp = 32.0f;
+    constexpr float kOut = 18.5f; // 30 degrees at that height
+    std::uint32_t open = world_blocks(at, at + glm::vec3(0.0f, kUp, 0.0f)) ? 0 : 400;
+    for (const auto& lean : {glm::vec3(kOut, kUp, 0.0f),
+                             glm::vec3(-kOut, kUp, 0.0f),
+                             glm::vec3(0.0f, kUp, kOut),
+                             glm::vec3(0.0f, kUp, -kOut)})
+        open += world_blocks(at, at + lean) ? 0 : 150;
+    return open;
+}
+
 PhysicsSystem::AudioRaycastResult PhysicsSystem::audio_raycast(const glm::vec3& from,
                                                                const glm::vec3& to) const {
     AudioRaycastResult result;

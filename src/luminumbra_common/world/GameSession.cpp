@@ -6418,6 +6418,29 @@ bool GameSession::AddBodyParticipant(body::BodyEntry entry,
     return true;
 }
 
+bool GameSession::SetBodyCondition(const body::BodyKey& key, const body::BodyCondition& condition) {
+    const auto it = std::ranges::find(m_bodyParticipants, key, &BodyParticipant::key);
+    if (it == m_bodyParticipants.end())
+        return false;
+    it->condition = condition;
+    return true;
+}
+
+float GameSession::BodyWaterDepth(const body::BodyKey& key) const {
+    const auto* medium = BodyMediumView();
+    const auto motion = BodyParticipantMotion(key);
+    const auto owner = std::ranges::find(m_bodyViewOwners, key);
+    if (!medium || !motion || owner == m_bodyViewOwners.end())
+        return 0.0f;
+    const auto token = static_cast<body::OwnerToken>(owner - m_bodyViewOwners.begin());
+    const auto samples = std::span(medium->samples).first(medium->count);
+    const auto sample = std::ranges::find(samples, token, &body::MediumSample::token);
+    // An absent sample still carries the surface height that the provider assumes.
+    if (sample == samples.end() || sample->water.status == body::FieldStatus::Unavailable)
+        return 0.0f;
+    return std::max(0.0f, sample->water.level - motion->position.y);
+}
+
 bool GameSession::ComposeBiped(const body::BodyKey& key,
                                std::shared_ptr<const luminumbra::game::BipedPolicy> policy) {
     const auto it = std::ranges::find(m_bodyParticipants, key, &BodyParticipant::key);
@@ -6749,9 +6772,11 @@ void GameSession::StepReadyBodies(std::uint64_t tick,
             return false;
         }
         const auto token = std::ranges::find(m_bodyViewOwners, key) - m_bodyViewOwners.begin();
+        auto load = participant->load;
+        load.condition = participant->condition;
         if (m_bipeds->Add(*m_bodyRoster.Find(key),
                           participant->biped,
-                          participant->load,
+                          load,
                           medium ? *medium : kNoMedium,
                           lease,
                           static_cast<body::OwnerToken>(token),

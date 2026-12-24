@@ -48,6 +48,14 @@ body#hud_layout { background-color: transparent; decorator: none; }
 .hud-actions button { flex: 1; padding: 0 8dp; margin-right: 8dp; }
 .hud-actions button:last-child { margin-right: 0; }
 .hud-help { color: $muted; font-size: 0.875rem; margin-top: 8dp; }
+.hud-use {
+    position: absolute; box-sizing: border-box; bottom: 96dp; left: 50%;
+    width: 260dp; padding: 8dp 14dp; text-align: center;
+    background-color: $papereb; border: 1dp $rule; border-top-color: $accent;
+}
+.hud-use strong { color: $accent; }
+.hud-use-reason { color: $muted; font-size: 0.9375rem; }
+.hud-use-bar { height: 4dp; margin-top: 6dp; background-color: $accent; }
 @media (theme: B) {
     .hud-texture, .hud-corner, .hud-farming {
         border-radius: 12dp; box-shadow: $accent44 0 0 16dp;

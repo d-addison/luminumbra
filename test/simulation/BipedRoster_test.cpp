@@ -192,6 +192,41 @@ TEST(BipedRoster, ServerRunsGaitAndJumpForPlayerAndNpc) {
     EXPECT_LT(state(kPlayer).stamina, stamina);
 }
 
+// The server registers the needs module, and its slowdown reaches the composed body.
+TEST(BipedRoster, AColdHungryPlayerWalksSlowerButStillWalks) {
+    const auto policy = Policy();
+    ASSERT_NE(policy, nullptr);
+    const auto walk = [&](const char* needs) {
+        using namespace Luminumbra::Commands;
+        Luminumbra::TestSupport::HeadlessRoot root;
+        Runner runner(Config(root.root_string(), policy));
+        EXPECT_TRUE(runner.Boot()) << runner.GetBootError();
+        auto& session = *runner.Session();
+        EXPECT_EQ(runner.RunFixedTicks(90).ticks_executed, 90u);
+        const auto set = session.SubmitCommand(
+            needs, {EntryPoint::Shortcut, Authority::Authoritative, Permission::Modify});
+        EXPECT_EQ(set.status, Status::Queued) << set.message;
+        // The command runs in the first of these ticks and applies before that body step.
+        int peak = 0;
+        for (int i = 0; i < 20; ++i) {
+            auto* entry = session.BodyRoster().Find(kPlayer);
+            auto command = Command(*entry);
+            command.axes[static_cast<std::size_t>(body::BodyAxis::Forward)] = body::kAxisMax;
+            command.pace = 65535;
+            EXPECT_EQ(entry->ledger.Admit(command).status, body::AdmitStatus::Accepted);
+            EXPECT_EQ(runner.RunFixedTicks(1).ticks_executed, 1u);
+            const auto& velocity = session.BodyRoster().Find(kPlayer)->ledger.state().velocity_mm_s;
+            peak = std::max(peak, std::abs(velocity[2]));
+        }
+        return peak;
+    };
+    const int fine = walk("needs.set 91 1 0 1");
+    const int worst = walk("needs.set 91 0 0 0");
+    EXPECT_GT(fine, 1800);
+    EXPECT_LT(worst, fine * 9 / 10);
+    EXPECT_GT(worst, fine * 7 / 10);
+}
+
 TEST(BipedRoster, AMissedTickHoldsTheBodyAndLeavesItSteppable) {
     Luminumbra::TestSupport::HeadlessRoot root;
     const auto policy = Policy();

@@ -167,7 +167,11 @@ inline bool RegisterGameScreens(UI::ScreenRegistry& registry) {
         "main_menu.rml",
         std::move(settings_elements),
         SettingsParameters());
-    add("hud.rml", "Heads-up display", "", "", {"farming_panel", "farm_inv", "farm_crop"});
+    add("hud.rml",
+        "Heads-up display",
+        "",
+        "",
+        {"farming_panel", "farm_inv", "farm_crop", "use_prompt"});
     add("hud_layout.rml", "Edit display", "hud_scale", "settings.rml");
     // Elements of the in-game display: name, default place and expected size in dp. A new
     // element needs only an entry here and its markup in hud.rml. Mark a warning the player
@@ -176,6 +180,7 @@ inline bool RegisterGameScreens(UI::ScreenRegistry& registry) {
              {"perf.hud", "Performance", {-1, -1, 10, 10}, {330, 190}},
              {"version", "Version", {1, -1, 28, 24}, {120, 48}},
              {"farming_panel", "Farming", {1, -1, 28, 92}, {352, 170}},
+             {"use_prompt", "Use prompt", {0, 1, 0, 96}, {260, 70}},
              {"texture_pool_meter", "Texture memory", {-1, -1, 28, 24}, {340, 50}}}) {
         if (!registry.Hud().Register(std::move(element)))
             registered = false;

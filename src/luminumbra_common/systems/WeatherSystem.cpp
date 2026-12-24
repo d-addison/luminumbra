@@ -1373,6 +1373,28 @@ float WeatherSystem::PrecipitationAt(const Vec3& world_pos) const {
     return total > 1.0f ? 1.0f : total;
 }
 
+WeatherSystem::Rain WeatherSystem::RainAt(const Vec3& world_pos) const {
+    WeatherSample base = m_scheduledSample;
+    if (!m_schedule && HasRegionalBackend()) {
+        base = SampleRegional(world_pos);
+    } else if (!m_schedule) {
+        base = {};
+        int lx = 0;
+        int lz = 0;
+        bool in_region = false;
+        LocalCell(world_pos, lx, lz, in_region);
+        if (in_region) {
+            base.category = static_cast<WeatherCategory>(m_category.at(lx, lz));
+            base.precip_intensity = m_precip.at(lx, lz);
+        }
+    }
+    if (base.category == WeatherCategory::Snow)
+        return {};
+    const float sustained = (std::min)(1.0f, base.precip_intensity);
+    const float storms = m_schedule ? 0.0f : StormPrecipAt(world_pos);
+    return {sustained, (std::min)(1.0f, sustained + storms)};
+}
+
 WeatherSample WeatherSystem::SampleAt(const Vec3& world_pos) const {
     if (m_schedule) {
         auto sample = m_scheduledSample;

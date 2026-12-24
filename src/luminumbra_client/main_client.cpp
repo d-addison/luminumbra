@@ -130,8 +130,10 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "luminumbra_common/systems/WaterSystem.h"
 #include "luminumbra_common/systems/WeatherSystem.h"
 #include "luminumbra_common/systems/WindFieldSystem.h"
+#include "luminumbra_common/world/BodyNeeds.h"
 #include "luminumbra_common/world/FarLodStore.h"
 #include "luminumbra_common/world/GameSession.h"
+#include "luminumbra_common/world/Hearths.h"
 #include "luminumbra_common/world/KnobLayer.h" //  semantic-knob layer + startup invariant
 #include "luminumbra_common/world/RockSites.h"
 #include "luminumbra_common/world/ScriptPackages.h"
@@ -1303,9 +1305,11 @@ struct PlayerVerbs {
     Luminumbra::Client::IAudioManager* audio;
     Luminumbra::world::GameSession& session;
 
+    [[nodiscard]] bool Down(int key) const {
+        return router.GameplayKeyAllowed(key) && glfwGetKey(window, key) == GLFW_PRESS;
+    }
     [[nodiscard]] bool Pressed(Luminumbra::Client::InputAction action, bool& previous) const {
-        const int key = player.key(action);
-        const bool now = router.GameplayKeyAllowed(key) && glfwGetKey(window, key) == GLFW_PRESS;
+        const bool now = Down(player.key(action));
         const bool fired = now && !previous;
         previous = now;
         return fired;
@@ -1366,9 +1370,65 @@ static void PlantAtAim(const PlayerVerbs& verbs, const Luminumbra::Vec3& aim) {
     LUMINUMBRA_CORE_INFO("Farm: planted {} ({} seeds left)", tmpl.id, hud.game->farming.seeds);
 }
 
-// Plant / water / fertilize / harvest (F/G/H/J) the plant nearest the player's aim point,
+// For trying a fire: a stand-in hearth on the ground two metres ahead of the player.
+static Luminumbra::Client::Debug::CommandResult
+PlaceHearthAhead(Luminumbra::world::GameSession& session,
+                 const Luminumbra::Systems::SHIELD_WorldSystem& world,
+                 const glm::vec3& feet,
+                 const Luminumbra::Rendering::Camera& camera,
+                 float sky_open) {
+    glm::vec3 ahead(camera.Front.x, 0.0f, camera.Front.z);
+    ahead = glm::length(ahead) > 0.01f ? glm::normalize(ahead) : glm::vec3(0.0f, 0.0f, -1.0f);
+    glm::vec3 at = feet + 2.0f * ahead;
+    const auto ground = world.LoadedSurfaceHeightAt(static_cast<int>(std::lround(at.x)),
+                                                    static_cast<int>(std::lround(at.z)));
+    // Under a roof the surface is overhead, so stay at the player's height there.
+    if (ground && std::abs(*ground - feet.y) < 1.5f)
+        at.y = *ground;
+    const auto result =
+        session.SubmitCommand(Luminumbra::Client::App::HearthPlaceCommand(at, sky_open),
+                              {Luminumbra::Commands::EntryPoint::Console,
+                               Luminumbra::Commands::Authority::Authoritative});
+    const bool accepted = result.status == Luminumbra::Commands::Status::Queued ||
+                          result.status == Luminumbra::Commands::Status::Ok;
+    return {accepted, result.message, result.status};
+}
+
+// Use the hearth in reach, and write the prompt for it. Returns whether one is in reach.
+static bool HandleHearthVerbs(const PlayerVerbs& verbs, double now) {
+    using IA = Luminumbra::Client::InputAction;
+    namespace App = Luminumbra::Client::App;
+    auto& game = *verbs.app.hud.game;
+    const int use_key = verbs.player.key(IA::Interact);
+    const int other_key = verbs.player.key(IA::InteractOther);
+    const bool use = verbs.Down(use_key);
+    const bool other = verbs.Down(other_key);
+    const auto* hearth = game.hearths
+                             ? App::HearthInReach(game.hearths->All(), verbs.player.GetPosition())
+                             : nullptr;
+    if (!hearth) {
+        game.hearthUse.Leave(use, other);
+        return false;
+    }
+    const auto offer = App::OfferAt(*hearth);
+    if (const auto action = game.hearthUse.Update(offer, use, other, now)) {
+        const auto result =
+            verbs.session.SubmitCommand(App::HearthCommand(offer.id, *action),
+                                        {Luminumbra::Commands::EntryPoint::Shortcut,
+                                         Luminumbra::Commands::Authority::Authoritative});
+        if (result.status != Luminumbra::Commands::Status::Queued &&
+            result.status != Luminumbra::Commands::Status::Ok)
+            LUMINUMBRA_CORE_WARN("Hearth: {}", result.message);
+    }
+    game.usePrompt = App::HearthPrompt(
+        offer, KeyDisplayLabel(use_key), KeyDisplayLabel(other_key), game.hearthUse.Progress());
+    return true;
+}
+
+// Plant / water / fertilize / harvest (K/G/H/J) the plant nearest the player's aim point,
 // via the deterministic FarmingSystem verbs (FarmingController).
-static void HandleFarmingVerbs(const PlayerVerbs& verbs, ProcgenPlantState& g_procgen) {
+static void
+HandleFarmingVerbs(const PlayerVerbs& verbs, ProcgenPlantState& g_procgen, bool at_hearth) {
     using IA = Luminumbra::Client::InputAction;
     CycleFarmSpecies(verbs);
     const auto& camera = verbs.camera;
@@ -1381,7 +1441,10 @@ static void HandleFarmingVerbs(const PlayerVerbs& verbs, ProcgenPlantState& g_pr
     auto& registry = verbs.session.GetRegistry();
     auto& farming = verbs.app.hud.game->farming;
     auto& held = verbs.app.interactions;
-    if (verbs.Pressed(IA::FarmPlant, held.farmPlant))
+    // Settings saved before the use key existed may still plant with it. The hearth wins.
+    const bool plant_key_is_busy =
+        at_hearth && verbs.player.key(IA::FarmPlant) == verbs.player.key(IA::Interact);
+    if (verbs.Pressed(IA::FarmPlant, held.farmPlant) && !plant_key_is_busy)
         PlantAtAim(verbs, aim);
     // Tend the nearest plant; if there's no SIM plant in reach but a wild scatter tree is,
     // PROMOTE it to a sim plant first (unification: one continuum).
@@ -1489,7 +1552,7 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
     UpdateFarmSpecies(g_app, root_dir, frame_seconds);
     const PlayerVerbs verbs{
         g_app, window, inputRouter, *player, *g_camera, audioManager, *gameSession};
-    HandleFarmingVerbs(verbs, g_procgen);
+    HandleFarmingVerbs(verbs, g_procgen, HandleHearthVerbs(verbs, frame_seconds));
     if (gameSession->GetWorldSystem())
         HandleTerraformVerbs(verbs);
 }
@@ -2542,6 +2605,14 @@ int main(int argc, char* argv[]) {
     Luminumbra::JobSystem jobSystem;
     // The session calls into the packages until it ends, so they are destroyed after it.
     Luminumbra::world::ScriptPackages script_packages;
+    Luminumbra::world::Hearths hearths;
+    Luminumbra::world::BodyNeedsModule body_needs(hearths);
+    g_app.hud.game->hearths = &hearths;
+    if (!g_app.components.Register(
+            {.component = std::string(Luminumbra::world::Hearths::kComponent),
+             .state = &g_app.hearthLooks,
+             .lights = &Luminumbra::Client::App::HearthLooks::Lights}))
+        LUMINUMBRA_CORE_ERROR("The hearths have no light: another adapter already draws them");
     std::unique_ptr<Luminumbra::world::GameSession> gameSession;
     // The local player, one per entered world. It borrows the session, so it ends first.
     std::unique_ptr<LocalBodySession> g_localPlayer;
@@ -2714,6 +2785,8 @@ int main(int argc, char* argv[]) {
         game_package.config.clear();
         if (std::string package_error;
             !gameSession->SetGamePackage(game_package, package_error) ||
+            !hearths.Register(*gameSession, package_error) ||
+            !body_needs.Register(*gameSession, package_error) ||
             !Luminumbra::world::LoadScriptPackages(
                 *gameSession, path_options.packages, script_packages, package_error)) {
             return refuse_verdict_run(package_error);
@@ -4344,6 +4417,14 @@ int main(int argc, char* argv[]) {
             if (!g_localPlayer->Host().ToggleNoclip())
                 return Developer::CommandResult{
                     false, "There is no room to stand here. Move to open space and try again."};
+        } else if (name == "player hearth") {
+            const auto* world = gameSession ? gameSession->GetWorldSystem() : nullptr;
+            if (gameStateManager.GetCurrentState() != GameState::IN_GAME || !g_localPlayer ||
+                !world || !g_camera)
+                return Developer::CommandResult{false, "Requires a current player"};
+            const float sky_open = args.empty() ? 1.0f : std::get<float>(args[0]);
+            return PlaceHearthAhead(
+                *gameSession, *world, g_localPlayer->Host().GetPosition(), *g_camera, sky_open);
         } else if (name == "render wireframe")
             g_app.overlay.wireframe_mode = std::get<bool>(args[0]);
         else if (name == "render wireframe-toggle")
@@ -6230,13 +6311,17 @@ int main(int argc, char* argv[]) {
                          scenario_config,
                          g_localPlayer ? g_localPlayer->TakeSounds()
                                        : Luminumbra::Client::BodySoundUpdate{});
-        if (currentState == GameState::IN_GAME && gameSession)
+        if (currentState == GameState::IN_GAME && gameSession) {
+            g_app.hearthLooks.Update(hearths.All(),
+                                     gameSession->GetSimulationTickCount(),
+                                     g_camera->Position,
+                                     g_systemConfig.user().reduced_motion);
             g_app.components.Present(gameSession->RegisteredComponents(),
                                      std::as_const(*gameSession).GetRegistry(),
                                      renderPipeline.light_submissions(),
                                      audioManager.get(),
                                      !g_app.hud.paused && scenario_config.audio_playback_enabled());
-        else
+        } else
             g_app.components.Silence(audioManager.get());
 
         // The frame that leaves the world stops refreshing the ants, so stop drawing them.
@@ -7634,6 +7719,7 @@ int main(int argc, char* argv[]) {
                                              rb_scatter_ms,
                                              rb_foliage_ms);
                     }
+                    g_app.hearthLooks.OfferEffects(g_app.effectAnchors);
                     // Ambient atmosphere particles: a soft drift of pollen/dust motes
                     // around the player. Spawned once; its origin follows the camera
                     // each frame so the motes are always present as you explore.
@@ -7768,6 +7854,10 @@ int main(int argc, char* argv[]) {
                                                *audioManager,
                                                g_camera->Position,
                                                observedFrame);
+                        // Hearths share the cave's place in the frame, not its audio.
+                        const bool caveInFrame = cave != nullptr;
+                        g_app.hearthDraws.Frame(hearths.All(), g_camera->Position);
+                        cave = g_app.hearthDraws.AddTo(std::move(cave));
                         const bool shown = kitBrowser.Submit(
                             renderPipeline,
                             *g_camera,
@@ -7775,7 +7865,7 @@ int main(int argc, char* argv[]) {
                             AppendCaveDraws(g_app.kits.Draws(renderPipeline.lod_view(*g_camera),
                                                              g_camera->Position),
                                             cave));
-                        caves.drawn = shown && cave;
+                        caves.drawn = shown && caveInFrame;
                     } catch (const std::exception& error) {
                         LUMINUMBRA_CORE_ERROR("Kit preview failed: {}", error.what());
                         exit_code = 2;

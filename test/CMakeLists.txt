@@ -644,6 +644,7 @@ add_executable(common_tests
     common/WorldStreamingState_test.cpp
     persistence/synthetic_save_fixture_test.cpp
     sim/fire_spread_test.cpp
+    sim/fuel_bed_test.cpp
     sim/soil_nutrient_test.cpp
     sim/soil_fire_disease_ordering_test.cpp
     sim/pollination_test.cpp
@@ -3867,6 +3868,33 @@ target_compile_definitions(module_components_test PRIVATE
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 luminumbra_configure_first_party_target(module_components_test)
 
+add_executable(hearths_test common/Hearths_test.cpp)
+target_include_directories(hearths_test PRIVATE ../src)
+target_link_libraries(hearths_test PRIVATE gtest_main luminumbra_common)
+target_compile_definitions(hearths_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+luminumbra_configure_first_party_target(hearths_test)
+
+add_executable(body_needs_test common/BodyNeeds_test.cpp)
+target_include_directories(body_needs_test PRIVATE ../src ../src/luminumbra_common ../include)
+target_link_libraries(body_needs_test PRIVATE gtest_main luminumbra_common)
+target_compile_definitions(body_needs_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+luminumbra_configure_first_party_target(body_needs_test)
+
+add_executable(hearth_use_test
+    client/hearth_use_test.cpp
+    ../src/luminumbra_client/app/HearthUse.cpp)
+target_include_directories(hearth_use_test PRIVATE ../src ../src/luminumbra_client)
+target_link_libraries(hearth_use_test PRIVATE gtest_main glfw luminumbra_common)
+luminumbra_configure_first_party_target(hearth_use_test)
+
+add_executable(hearth_look_test client/hearth_look_test.cpp)
+target_include_directories(hearth_look_test PRIVATE ../src ../src/luminumbra_client)
+target_compile_definitions(hearth_look_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_link_libraries(hearth_look_test PRIVATE gtest_main luminumbra_client)
+luminumbra_configure_first_party_target(hearth_look_test)
+
 add_executable(declared_component_test common/DeclaredComponent_test.cpp)
 target_include_directories(declared_component_test PRIVATE ../src)
 target_link_libraries(declared_component_test PRIVATE gtest_main luminumbra_common)
@@ -4247,6 +4275,10 @@ set(LUMINUMBRA_GTEST_TARGETS
     simulated_trace_field_test
     explored_area_record_test
     module_components_test
+    hearths_test
+    body_needs_test
+    hearth_use_test
+    hearth_look_test
     declared_component_test
     bounded_script_test
     script_module_test
