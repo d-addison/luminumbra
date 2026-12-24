@@ -20,7 +20,10 @@
                 <span class="hud-farming-inv" id="farm_inv">5 seeds - 0 harvested</span>
             </div>
             <div class="hud-farming-crop" id="farm_crop">no crop in reach</div>
-            <div class="hud-farming-hint"><strong>F</strong> plant · <strong>V</strong> species · <strong>G</strong> water · <strong>H</strong> fertilize · <strong>J</strong> harvest</div>
+            <div class="hud-farming-hint"><strong>K</strong> plant · <strong>V</strong> species · <strong>G</strong> water · <strong>H</strong> fertilize · <strong>J</strong> harvest</div>
         </div>
+
+        <!-- What the use keys do to the thing in reach, low in the center. Filled by the client. -->
+        <div class="hud-use hidden" id="use_prompt"></div>
     </body>
 </rml>

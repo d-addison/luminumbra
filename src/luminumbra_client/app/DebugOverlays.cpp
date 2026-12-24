@@ -185,6 +185,22 @@ void UpdateFarmHud(ClientAppContext& app,
     }
 }
 
+// Shows the prompt that play wrote this frame, or hides it.
+void UpdateUsePrompt(ClientAppContext& app, Luminumbra::Client::Rml_UIManager* uiManager) {
+    auto& game = *app.hud.game;
+    std::string prompt = std::exchange(game.usePrompt, {});
+    if (app.hud.freeCamera.active())
+        prompt.clear();
+    auto* element = uiManager ? uiManager->HostedElement("use_prompt") : nullptr;
+    // A reloaded page starts hidden, whatever was shown before.
+    if (element &&
+        (prompt != game.usePromptShown || element->IsClassSet("hidden") != prompt.empty())) {
+        element->SetClass("hidden", prompt.empty());
+        element->SetInnerRML(prompt);
+        game.usePromptShown = std::move(prompt);
+    }
+}
+
 void SaveFreeCameraScreenshot(ClientAppContext& app,
                               GLFWwindow* window,
                               const std::string& root_path_str,
@@ -222,6 +238,7 @@ void UpdateGameplayHud(ClientAppContext& app,
     if (currentState != GameState::IN_GAME || scenario_config.active() || app.hud.paused)
         return;
     UpdateFarmHud(app, camera, uiManager, gameSession);
+    UpdateUsePrompt(app, uiManager);
     SaveFreeCameraScreenshot(app, window, root_path_str, audioManager);
 }
 

@@ -12,6 +12,14 @@ body#hud { background-color: transparent; decorator: none; }
 .hud-farming-label { margin-right: 12dp; text-transform: uppercase; }
 .hud-farming-crop { margin: 8dp 0; }
 .hud-farming-hint { color: $muted; font-size: 0.9375rem; }
+.hud-use {
+    position: absolute; box-sizing: border-box; bottom: 96dp; left: 50%;
+    width: 260dp; margin-left: -130dp; padding: 8dp 14dp; text-align: center;
+    background-color: $papereb; border: 1dp $rule; border-top-color: $accent;
+}
+.hud-use strong { color: $accent; }
+.hud-use-reason { color: $muted; font-size: 0.9375rem; }
+.hud-use-bar { height: 4dp; margin-top: 6dp; background-color: $accent; }
 @media (theme: B) {
     .hud-texture, .hud-corner, .hud-farming {
         border-radius: 12dp; box-shadow: $accent44 0 0 16dp;

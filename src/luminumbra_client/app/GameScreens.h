@@ -159,7 +159,11 @@ inline bool RegisterGameScreens(UI::ScreenRegistry& registry) {
         "main_menu.rml",
         std::move(settings_elements),
         SettingsParameters());
-    add("hud.rml", "Heads-up display", "", "", {"farming_panel", "farm_inv", "farm_crop"});
+    add("hud.rml",
+        "Heads-up display",
+        "",
+        "",
+        {"farming_panel", "farm_inv", "farm_crop", "use_prompt"});
     add("window.rml", "Content window", "", "main_menu.rml");
     return registered;
 }

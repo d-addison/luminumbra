@@ -1304,9 +1304,11 @@ struct PlayerVerbs {
     Luminumbra::Client::IAudioManager* audio;
     Luminumbra::world::GameSession& session;
 
+    [[nodiscard]] bool Down(int key) const {
+        return router.GameplayKeyAllowed(key) && glfwGetKey(window, key) == GLFW_PRESS;
+    }
     [[nodiscard]] bool Pressed(Luminumbra::Client::InputAction action, bool& previous) const {
-        const int key = player.key(action);
-        const bool now = router.GameplayKeyAllowed(key) && glfwGetKey(window, key) == GLFW_PRESS;
+        const bool now = Down(player.key(action));
         const bool fired = now && !previous;
         previous = now;
         return fired;
@@ -1367,9 +1369,41 @@ static void PlantAtAim(const PlayerVerbs& verbs, const Luminumbra::Vec3& aim) {
     LUMINUMBRA_CORE_INFO("Farm: planted {} ({} seeds left)", tmpl.id, hud.game->farming.seeds);
 }
 
-// Plant / water / fertilize / harvest (F/G/H/J) the plant nearest the player's aim point,
+// Use the hearth in reach, and write the prompt for it. Returns whether one is in reach.
+static bool HandleHearthVerbs(const PlayerVerbs& verbs, double now) {
+    using IA = Luminumbra::Client::InputAction;
+    namespace App = Luminumbra::Client::App;
+    auto& game = *verbs.app.hud.game;
+    const int use_key = verbs.player.key(IA::Interact);
+    const int other_key = verbs.player.key(IA::InteractOther);
+    const bool use = verbs.Down(use_key);
+    const bool other = verbs.Down(other_key);
+    const auto* hearth = game.hearths
+                             ? App::HearthInReach(game.hearths->All(), verbs.player.GetPosition())
+                             : nullptr;
+    if (!hearth) {
+        game.hearthUse.Leave(use, other);
+        return false;
+    }
+    const auto offer = App::OfferAt(*hearth);
+    if (const auto action = game.hearthUse.Update(offer, use, other, now)) {
+        const auto result =
+            verbs.session.SubmitCommand(App::HearthCommand(offer.id, *action),
+                                        {Luminumbra::Commands::EntryPoint::Shortcut,
+                                         Luminumbra::Commands::Authority::Authoritative});
+        if (result.status != Luminumbra::Commands::Status::Queued &&
+            result.status != Luminumbra::Commands::Status::Ok)
+            LUMINUMBRA_CORE_WARN("Hearth: {}", result.message);
+    }
+    game.usePrompt = App::HearthPrompt(
+        offer, KeyDisplayLabel(use_key), KeyDisplayLabel(other_key), game.hearthUse.Progress());
+    return true;
+}
+
+// Plant / water / fertilize / harvest (K/G/H/J) the plant nearest the player's aim point,
 // via the deterministic FarmingSystem verbs (FarmingController).
-static void HandleFarmingVerbs(const PlayerVerbs& verbs, ProcgenPlantState& g_procgen) {
+static void
+HandleFarmingVerbs(const PlayerVerbs& verbs, ProcgenPlantState& g_procgen, bool at_hearth) {
     using IA = Luminumbra::Client::InputAction;
     CycleFarmSpecies(verbs);
     const auto& camera = verbs.camera;
@@ -1382,7 +1416,10 @@ static void HandleFarmingVerbs(const PlayerVerbs& verbs, ProcgenPlantState& g_pr
     auto& registry = verbs.session.GetRegistry();
     auto& farming = verbs.app.hud.game->farming;
     auto& held = verbs.app.interactions;
-    if (verbs.Pressed(IA::FarmPlant, held.farmPlant))
+    // Settings saved before the use key existed may still plant with it. The hearth wins.
+    const bool plant_key_is_busy =
+        at_hearth && verbs.player.key(IA::FarmPlant) == verbs.player.key(IA::Interact);
+    if (verbs.Pressed(IA::FarmPlant, held.farmPlant) && !plant_key_is_busy)
         PlantAtAim(verbs, aim);
     // Tend the nearest plant; if there's no SIM plant in reach but a wild scatter tree is,
     // PROMOTE it to a sim plant first (unification: one continuum).
@@ -1490,7 +1527,7 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
     UpdateFarmSpecies(g_app, root_dir, frame_seconds);
     const PlayerVerbs verbs{
         g_app, window, inputRouter, *player, *g_camera, audioManager, *gameSession};
-    HandleFarmingVerbs(verbs, g_procgen);
+    HandleFarmingVerbs(verbs, g_procgen, HandleHearthVerbs(verbs, frame_seconds));
     if (gameSession->GetWorldSystem())
         HandleTerraformVerbs(verbs);
 }
@@ -2544,6 +2581,7 @@ int main(int argc, char* argv[]) {
     // The session calls into the packages until it ends, so they are destroyed after it.
     Luminumbra::world::ScriptPackages script_packages;
     Luminumbra::world::Hearths hearths;
+    g_app.hud.game->hearths = &hearths;
     std::unique_ptr<Luminumbra::world::GameSession> gameSession;
     // The local player, one per entered world. It borrows the session, so it ends first.
     std::unique_ptr<LocalBodySession> g_localPlayer;
