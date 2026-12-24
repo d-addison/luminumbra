@@ -209,6 +209,10 @@ public:
     void SetLoadWorldCallback(LoadWorldCallback callback) {
         m_actions.Set(GameUi::kLoadWorld, std::move(callback));
     }
+    void SetServerBrowser(ServerBrowserAccess browser, ServerBrowserIdentity identity) {
+        m_actions.Set(GameUi::kServerBrowser, std::move(browser));
+        m_actions.Set(GameUi::kServerIdentity, std::move(identity));
+    }
     void SetSavedWorldList(SavedWorldList callback) {
         m_actions.Set(GameUi::kListWorlds, std::move(callback));
     }

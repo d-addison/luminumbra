@@ -44,6 +44,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "app/RenderWorkload.h"
 #include "app/RuntimeRoot.h"
 #include "app/RuntimeStateRecorder.h"
+#include "app/ServerBrowserIdentity.h"
 #include "app/SessionExit.h"
 #include "app/StrikePresentation.h"
 #include "app/TraceEvents.h"
@@ -2475,6 +2476,7 @@ int main(int argc, char* argv[]) {
     GameStateManager gameStateManager;
     Luminumbra::JobSystem jobSystem;
     std::unique_ptr<Luminumbra::world::GameSession> gameSession;
+    Luminumbra::Net::ServerBrowser serverBrowser;
     std::unique_ptr<Luminumbra::Client::EnvironmentalAudioSystem> envAudio;
     InputCallbackBindings inputCallbackBindings;
     // UI hot reload: watches data/ui and reloads the active document on.rml/.rcss edits
@@ -3671,6 +3673,9 @@ int main(int argc, char* argv[]) {
                                                  .params = params,
                                                  .id = {}});
             });
+        g_uiManager->SetServerBrowser(
+            [&]() -> Luminumbra::Net::ServerBrowser& { return serverBrowser; },
+            [&] { return Luminumbra::Client::ClientDiscoveryIdentity(*gameSession); });
         g_uiManager->SetLoadWorldCallback([&](const std::string& id) {
             const Luminumbra::Client::Attribution::PhaseScope callback_phase(
                 Luminumbra::Client::Attribution::Phase::WorldLoadCallback);
@@ -5870,6 +5875,8 @@ int main(int argc, char* argv[]) {
         if (scenario_runner) {
             scenario_runner->onLoopTop();
         }
+
+        serverBrowser.Poll(Luminumbra::Net::DiscoveryNowMs());
 
         const auto _rb_poll_t0 = std::chrono::steady_clock::now(); // always-on (runtime telemetry)
         const double poll_phases_before = Attribution::phase_total_ms();

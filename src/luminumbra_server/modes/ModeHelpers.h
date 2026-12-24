@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "luminumbra_common/net/ReplicationAdmission.h"
+#include "luminumbra_common/net/ServerDiscovery.h"
 
 // Optional transports establish the connection separately (30 s). Admission time
 // is local 30 Hz steady-clock time, never callback, replication or simulation ticks.
@@ -68,6 +69,8 @@ public:
     std::vector<RuntimeTcpClientSlot>& slots() {
         return m_slots;
     }
+    // What Poll would do with the next player. Discovery publishes this.
+    [[nodiscard]] Luminumbra::Net::ServerPopulation Population() const;
 
     // Pump replication first so a FIN and a reconnect in one tick release the old id first.
     std::uint32_t Prune(Luminumbra::Net::ReplicationServer& server,

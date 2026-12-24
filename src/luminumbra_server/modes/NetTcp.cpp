@@ -24,20 +24,22 @@ int RunNetHost(const ServerCliOptions& options) {
     // during boot lands in the listen backlog (its Hello buffered on the socket) and is accepted
     // once the world is ready -- the client's short connect-retry must not race the slow boot.
     Luminumbra::Net::TcpListener listener;
-    if (!listener.Listen(options.port, /*backlog=*/static_cast<int>(expected_clients) + 1)) {
-        LUMINUMBRA_CORE_ERROR("net-host: could not open the listen socket on port {}",
-                              options.port);
+    if (!listener.Listen(
+            options.port, /*backlog=*/static_cast<int>(expected_clients) + 1, options.host)) {
+        LUMINUMBRA_CORE_ERROR(
+            "net-host: could not open the listen socket on {}:{}", options.host, options.port);
         return 1;
     }
 
     LUMINUMBRA_CORE_INFO("Net HOST: preset={} seed={} avatars={} ticks={} clients={} -- accepting "
-                         "{} client(s) on ONE TCP port {}",
+                         "{} client(s) on ONE TCP port {}:{}",
                          options.preset,
                          options.seed,
                          config.avatar_count,
                          options.ticks,
                          expected_clients,
                          expected_clients,
+                         options.host,
                          listener.port());
 
     Luminumbra::Server::ServerWorldRunner runner(std::move(config));

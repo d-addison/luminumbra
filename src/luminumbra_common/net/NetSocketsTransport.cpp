@@ -60,12 +60,20 @@ NetSocketsTransport::~NetSocketsTransport() {
 }
 
 bool NetSocketsTransport::Listen(std::uint16_t port) {
+    return Listen(port, "0.0.0.0");
+}
+
+bool NetSocketsTransport::Listen(std::uint16_t port, const std::string& address) {
     if (!m_backend.ready || m_closed || m_peer_closed)
         return false;
-    m_is_host = true;
     SteamNetworkingIPAddr addr;
-    addr.Clear();
-    addr.m_port = port; // any interface, given port
+    addr.Clear(); // any interface
+    if (address != "0.0.0.0" && !addr.ParseString(address.c_str())) {
+        LUMINUMBRA_CORE_ERROR("{}: bad listen address '{}'", m_name, address);
+        return false;
+    }
+    m_is_host = true;
+    addr.m_port = port;
     m_listen = SteamNetworkingSockets()->CreateListenSocketIP(addr, 0, nullptr);
     return m_listen != k_HSteamListenSocket_Invalid;
 }

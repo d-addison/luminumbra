@@ -1,0 +1,377 @@
+"""Run the real server, joiner and directory as separate processes on the loopback interface."""
+
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+LOOPBACK = "127.0.0.1"
+CHALLENGE = (b"LUP1\t" + b"0123456789abcdef" * 2 + b"\t").ljust(512)
+
+
+def free_port():
+    # The server uses one number for TCP and UDP.
+    while True:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tcp:
+            tcp.bind((LOOPBACK, 0))
+            port = tcp.getsockname()[1]
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+                try:
+                    udp.bind((LOOPBACK, port))
+                    return port
+                except OSError:
+                    continue
+
+
+def advertisement(beacon):
+    """Split one beacon into its public fields. An unexpected field count is an error."""
+    _, endpoint, name, world, players, capacity, bots, admission, *identity = (
+        beacon.removesuffix("\n").split("\t"))
+    assert len(identity) == 6, beacon
+    return {"endpoint": endpoint, "name": name, "world": world, "players": int(players),
+            "capacity": int(capacity), "bots": int(bots), "admission": admission,
+            "identity": identity}
+
+
+def ping(port, timeout=1.0):
+    """Return the advertisement that the server's tick thread answers with, or None."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+        udp.settimeout(timeout)
+        try:
+            udp.sendto(CHALLENGE, (LOOPBACK, port))
+            reply = udp.recv(2048)
+        except OSError:
+            return None
+    marker, _, beacon = reply.decode("utf-8").split("\t", 2)
+    return advertisement(beacon) if marker == "LUR1" else None
+
+
+class ServerDiscovery(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        for relative in ("data/common", "worlds/atlas/presets"):
+            shutil.copytree(ROOT / relative, self.root / relative)
+        self.lan_port = free_port()
+        self.logs = 0
+
+    def start(self, command):
+        self.logs += 1
+        path = self.root / f"process-{self.logs}.log"
+        with path.open("wb") as log:
+            process = subprocess.Popen(command, cwd=self.root, stdout=log, stderr=subprocess.STDOUT,
+                                       env=dict(os.environ, LUMINUMBRA_JOB_WORKERS="1"))
+        process.log = path
+        self.addCleanup(self.stop, process)
+        return process
+
+    def stop(self, process):
+        if process.poll() is None:
+            process.kill()
+        process.wait(timeout=30)
+
+    def text(self, process):
+        return process.log.read_text(encoding="utf-8", errors="replace")
+
+    def wait_for(self, reason, condition, timeout=60):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            value = condition()
+            if value:
+                return value
+            time.sleep(0.05)
+        self.fail(f"timed out waiting for {reason}")
+
+    def server(self, *flags):
+        return self.start([
+            SERVER, "--root", str(self.root), "--no-audio", "--preset", "default", "--radius", "1",
+            "--collision-radius", "1", *flags])
+
+    def host(self, port, *flags):
+        return self.server("--net-host", "--server-mode", "--seed", "424242", "--ticks", "100000",
+                           "--clients", "1", "--port", str(port), *flags)
+
+    def join(self, seed, ticks):
+        return self.server("--net-join", "--lan-discover", "--discovery-port", str(self.lan_port),
+                           "--seed", str(seed), "--ticks", str(ticks))
+
+    def announce(self):
+        return ("--lan-announce", "--discovery-interface", LOOPBACK,
+                "--discovery-port", str(self.lan_port), "--server-name", "Harbour",
+                "--world-name", "Quiet Cove")
+
+    def wait_until_up(self, host, port):
+        def ready():
+            self.assertIsNone(host.poll(), self.text(host))
+            return ping(port, 0.25)
+        return self.wait_for("the server's probe reply", ready, 180)
+
+    def wait_for_join(self, host):
+        self.wait_for("the player", lambda: "client 1 joined" in self.text(host))
+
+    def directory(self, *ports):
+        """Start a directory that knows these servers. Return it, its port and their tokens."""
+        tokens = {port: f"{port:064x}" for port in ports}
+        keys = self.root / "directory.keys"
+        keys.write_text("".join(f"{LOOPBACK}:{port} {token}\n" for port, token in tokens.items()),
+                        encoding="ascii", newline="\n")
+        port = free_port()
+        process = self.start([DIRECTORY, str(keys), "--listen", f"{LOOPBACK}:{port}"])
+        self.wait_for("the directory", lambda: "listening" in self.text(process))
+        return process, port, tokens
+
+    def registration(self, directory_port, token):
+        path = self.root / "server.token"
+        path.write_text(token + "\n", encoding="ascii")
+        path.chmod(0o600)
+        return ("--directory", f"{LOOPBACK}:{directory_port}", "--directory-token-file", str(path))
+
+    def ask(self, port, line):
+        with socket.create_connection((LOOPBACK, port), timeout=5) as client:
+            client.sendall(line.encode("utf-8"))
+            reply = b""
+            while chunk := client.recv(4096):
+                reply += chunk
+        return reply.decode("utf-8")
+
+    def listing(self, port, identity):
+        """Return endpoint -> (probe, compatibility, room)."""
+        reply = self.ask(port, "\t".join(["LIST", "32", "-", "all", *identity]) + "\n")
+        header, *rows = reply.splitlines()
+        self.assertEqual(header, "OK\t-")
+        return {row.split("\t")[4]: tuple(row.split("\t")[:3]) for row in rows}
+
+    def test_join_finds_an_announced_server_and_reports_refused_ones(self):
+        port = free_port()
+        host = self.host(port, *self.announce())
+        seen = self.wait_until_up(host, port)
+        self.assertEqual((seen["name"], seen["world"]), ("Harbour", "Quiet Cove"))
+        self.assertEqual((seen["players"], seen["capacity"], seen["bots"], seen["admission"]),
+                         (0, 1, 0, "N"))
+        other = self.join(seed=7, ticks=1)
+        self.assertNotEqual(other.wait(timeout=60), 0)
+        self.assertIn(f"{LOOPBACK}:{port}=incompatible", self.text(other))
+
+        # This player stays and takes the only slot.
+        first = self.join(seed=424242, ticks=1000000)
+        self.wait_for_join(host)
+        self.assertIn(f"found {LOOPBACK}:{port}", self.text(first))
+        second = self.join(seed=424242, ticks=1)
+        self.assertNotEqual(second.wait(timeout=60), 0)
+        self.assertIn(f"{LOOPBACK}:{port}=full", self.text(second))
+        self.stop(first)
+        self.wait_for("the free slot", lambda: (ping(port) or {}).get("players") == 0)
+
+        self.stop(host)
+        last = self.join(seed=424242, ticks=1)
+        self.assertNotEqual(last.wait(timeout=60), 0)
+        self.assertIn("seen: none", self.text(last))
+
+    def test_nothing_is_sent_or_opened_without_a_flag(self):
+        port = free_port()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as lan:
+            lan.bind(("", self.lan_port))
+            host = self.host(port, "--discovery-port", str(self.lan_port))
+            self.wait_for("the listener", lambda: "listening on TCP" in self.text(host), 180)
+            self.server("--net-join", "--host", LOOPBACK, "--port", str(port), "--seed", "424242",
+                        "--ticks", "1000000")
+            self.wait_for_join(host)
+            lan.settimeout(5)
+            with self.assertRaises(TimeoutError):
+                lan.recv(2048)
+        self.assertIsNone(host.poll(), self.text(host))
+        self.assertIsNone(ping(port))
+
+    def test_directory_reports_every_state_and_expires_a_dead_server(self):
+        port, silent = free_port(), free_port()
+        directory, directory_port, tokens = self.directory(port, silent)
+        host = self.host(port, *self.announce(), *self.registration(directory_port, tokens[port]))
+        identity = self.wait_until_up(host, port)["identity"]
+        endpoint, quiet = f"{LOOPBACK}:{port}", f"{LOOPBACK}:{silent}"
+
+        def state(server):
+            return self.listing(directory_port, identity).get(server)
+
+        self.wait_for("a reachable listing",
+                      lambda: state(endpoint) == ("reachable", "compatible", "open"))
+        other_world = [identity[0], "7", *identity[2:]]
+        self.assertEqual(self.listing(directory_port, other_world)[endpoint],
+                         ("reachable", "incompatible", "open"))
+
+        # A provisioned server that registers but never answers is listed as unreachable.
+        beacon = "\t".join(["LUM2", quiet, "Silent", "Cove", "2", "2", "0", "N",
+                            *identity]) + "\n"
+        self.assertEqual(self.ask(directory_port, f"REGISTER\t{'0' * 64}\t{beacon}"),
+                         "UNAUTHORIZED\n")
+        self.assertEqual(self.ask(directory_port, f"REGISTER\t{tokens[silent]}\t{beacon}"), "OK\n")
+        self.wait_for("the silent server",
+                      lambda: state(quiet) == ("unreachable", "compatible", "full"), 20)
+
+        self.join(seed=424242, ticks=1000000)
+        self.wait_for("the full listing",
+                      lambda: state(endpoint) == ("reachable", "compatible", "full"))
+        for process in (host, directory):
+            self.assertNotIn(tokens[port], self.text(process))
+
+        self.stop(host)
+        self.wait_for("the dead server",
+                      lambda: (state(endpoint) or [""])[0] == "unreachable", 25)
+        self.wait_for("its expiry", lambda: state(endpoint) is None, 40)
+
+    def test_a_hung_or_lost_directory_never_stalls_the_host(self):
+        port = free_port()
+        held = []
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as hung:
+            hung.bind((LOOPBACK, 0))
+            hung.listen(8)
+
+            def hold():
+                try:
+                    while True:
+                        held.append(hung.accept()[0])
+                except OSError:
+                    pass
+
+            threading.Thread(target=hold, daemon=True).start()
+            host = self.host(port, *self.announce(),
+                             *self.registration(hung.getsockname()[1], "a" * 64))
+            self.wait_until_up(host, port)
+            # The tick thread answers probes, so a blocked tick shows up as a late reply.
+            slowest, deadline = 0.0, time.monotonic() + 15
+            while time.monotonic() < deadline:
+                began = time.monotonic()
+                self.assertIsNotNone(ping(port, 2.5), "the tick thread stopped answering")
+                slowest = max(slowest, time.monotonic() - began)
+                time.sleep(0.15)
+            self.assertGreaterEqual(len(held), 2, "the host never tried its directory")
+            self.assertLess(slowest, 1.5)
+            if os.name == "posix":
+                # Closing alone would leave the accepting thread blocked.
+                hung.shutdown(socket.SHUT_RDWR)
+        for connection in held:
+            connection.close()
+        # Local discovery and joining work with no directory at all.
+        self.join(seed=424242, ticks=1)
+        self.wait_for_join(host)
+        self.assertIsNone(host.poll(), self.text(host))
+
+    def test_no_packet_or_log_line_carries_a_credential(self):
+        """Every byte sent for discovery with a joined player is accounted for by a public field."""
+        port, token = free_port(), "b" * 64
+        with (socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as lan,
+              socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener):
+            lan.bind((LOOPBACK, self.lan_port))
+            lan.settimeout(10)
+            listener.bind((LOOPBACK, 0))
+            listener.listen(8)
+            listener.settimeout(20)
+            host = self.host(port, *self.announce(),
+                             *self.registration(listener.getsockname()[1], token))
+            self.wait_until_up(host, port)
+            player = self.server("--net-join", "--host", LOOPBACK, "--port", str(port), "--seed",
+                                 "424242", "--ticks", "1000000")
+            self.wait_for_join(host)
+
+            def occupied():
+                reply = ping(port)
+                return reply if reply and reply["players"] == 1 else None
+
+            shown = self.wait_for("the player count", occupied)
+            expected = "\t".join(["LUM2", f"{LOOPBACK}:{port}", "Harbour", "Quiet Cove", "1", "1",
+                                  "0", "N", *shown["identity"]]) + "\n"
+
+            def is_current(packet):
+                # Packets from before the join differ only in the player count.
+                before = expected.replace("Quiet Cove\t1\t", "Quiet Cove\t0\t")
+                self.assertIn(packet, (expected, before))
+                return packet == expected
+
+            self.wait_for("a beacon with the player",
+                          lambda: is_current(lan.recv(2048).decode("utf-8")), 30)
+
+            def publication():
+                request = b""
+                try:
+                    client, _ = listener.accept()
+                    with client:
+                        client.settimeout(5)
+                        while not request.endswith(b"\n"):
+                            chunk = client.recv(4096)
+                            if not chunk:
+                                return False
+                            request += chunk
+                        client.sendall(b"OK\n")
+                except OSError:
+                    # The host gave up on an attempt that waited in the queue.
+                    return False
+                action, sent, beacon = request.decode("utf-8").split("\t", 2)
+                self.assertIn(action, ("REGISTER", "HEARTBEAT"))
+                self.assertEqual(sent, token)
+                return is_current(beacon)
+
+            self.wait_for("a registration with the player", publication, 60)
+        for process in (host, player):
+            self.assertNotIn(token, self.text(process))
+            for line in self.text(process).splitlines():
+                if "discovery" in line:
+                    # 32 random bytes in hex, whichever credential they come from.
+                    self.assertNotRegex(line, r"[0-9A-Fa-f]{64}")
+
+    def test_a_host_listens_only_on_the_requested_address(self):
+        """127.0.0.2 is this computer too, but only a listener on every interface accepts it."""
+        def accepts(port, address):
+            try:
+                with socket.create_connection((address, port), timeout=5):
+                    return True
+            except OSError:
+                return False
+
+        for mode, listening in ((("--server-mode",), "listening on TCP"), ((), "ONE TCP port")):
+            for flags, everywhere in (((), False), (("--host", LOOPBACK), False),
+                                      (("--host", "0.0.0.0"), True)):
+                with self.subTest(mode=mode, flags=flags):
+                    port = free_port()
+                    host = self.server("--net-host", *mode, "--seed", "424242", "--ticks", "100000",
+                                       "--clients", "1", "--port", str(port), *flags)
+                    self.wait_for("the listener", lambda: listening in self.text(host), 180)
+                    self.assertEqual(accepts(port, "127.0.0.2"), everywhere)
+                    self.assertTrue(accepts(port, LOOPBACK))
+                    self.stop(host)
+
+    def test_unsafe_settings_are_refused(self):
+        token = self.root / "token"
+        token.write_text("a" * 64, encoding="ascii")
+        token.chmod(0o600)
+        file = ("--directory-token-file", str(token), "--discovery-interface", LOOPBACK)
+        for flags, reason in (
+                (("--lan-announce",), "only on this computer"),
+                (("--directory", "192.168.77.1:27840", "--directory-plaintext", *file),
+                 "only on this computer"),
+                (("--directory", "192.168.77.1:27840", *file), "unencrypted"),
+                (("--directory", "8.8.8.8:27840", "--directory-plaintext", *file),
+                 "on the local network"),
+                (("--directory", f"{LOOPBACK}:27840"), "used together"),
+                (("--world-name", "w" * 41), "1 to 40 bytes"),
+                (("--world-name", "a\tb"), "1 to 40 bytes")):
+            with self.subTest(reason):
+                process = self.host(free_port(), *flags)
+                self.assertNotEqual(process.wait(timeout=180), 0)
+                self.assertIn(reason, self.text(process))
+        keys = self.root / "public.keys"
+        keys.write_text(f"8.8.8.8:4000 {'a' * 64}\n", encoding="ascii")
+        self.assertEqual(self.start([DIRECTORY, str(keys)]).wait(timeout=10), 2)
+
+
+if __name__ == "__main__":
+    SERVER, DIRECTORY = (str(Path(argument).resolve()) for argument in sys.argv[1:3])
+    del sys.argv[1:3]
+    unittest.main()

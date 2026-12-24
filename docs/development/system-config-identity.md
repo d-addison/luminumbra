@@ -296,8 +296,9 @@ replication client. TCP joiners send Hello before user commands. TCP lockstep an
 enforce both identities before simulation starts.
 
 Runtime and soak hosts keep one TCP listener open across joins and departures.
-All players use the logged address and port. The default advertisement uses loopback.
-For remote players, set `--host` to the server's LAN IPv4 address. With `--port 0`
+All players use the logged address and port. The default `--host 127.0.0.1` accepts
+players on the same computer only. For remote players, set `--host` to the server's LAN
+IPv4 address, or to `0.0.0.0` for every interface. With `--port 0`
 the OS chooses the port.
 With `--artifact <path>` the host publishes a live JSON record containing
 `endpoint.host`, `endpoint.port` and `endpoint.transport`. Discovery clients can pass

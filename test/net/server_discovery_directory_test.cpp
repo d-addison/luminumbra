@@ -1,3 +1,4 @@
+#include "net/DirectoryExchange.h"
 #include "net/DirectoryService.h"
 #include "net/LockstepSession.h"
 #include "net/ServerDiscovery.h"
@@ -31,7 +32,8 @@ ServerAdvertisement Host(std::size_t index = 0) {
             "Harbour",
             1,
             4,
-            PublicIdentity(LocalHello())};
+            PublicIdentity(LocalHello()),
+            "Cove"};
 }
 
 std::string Token(std::size_t index = 0) {
@@ -118,11 +120,78 @@ TEST(ServerDiscoveryDirectory, RejectsMalformedFramingUtf8AndFieldOverflow) {
     EXPECT_TRUE(EncodeBeacon(server).empty());
 }
 
+TEST(ServerDiscoveryDirectory, WorldPopulationAndAdmissionAreStrict) {
+    auto server = Host();
+    server.world = "Caf\xc3\xa9 Cove";
+    server.players = 3;
+    server.bots = 2;
+    server.admission = ServerAdmission::ReturningOnly;
+    const auto beacon = EncodeBeacon(server);
+    const auto decoded = DecodeBeacon(beacon);
+    ASSERT_TRUE(decoded);
+    EXPECT_EQ(*decoded, server);
+    EXPECT_EQ(decoded->Humans(), 1);
+
+    const std::string fields = "\t3\t4\t2\tR\t";
+    ASSERT_NE(beacon.find(fields), std::string::npos);
+    const auto with = [&](std::string_view changed) {
+        auto packet = beacon;
+        return packet.replace(packet.find(fields), fields.size(), changed);
+    };
+    EXPECT_TRUE(DecodeBeacon(with("\t3\t4\t3\tN\t")));
+    for (const auto* bad : {"\t3\t4\t4\tR\t",
+                            "\t3\t4\t65536\tR\t",
+                            "\t3\t4\t-1\tR\t",
+                            "\t3\t4\t02\tR\t",
+                            "\t3\t4\t\tR\t",
+                            "\t3\t4\t2\t\t",
+                            "\t3\t4\t2\tr\t",
+                            "\t3\t4\t2\tX\t",
+                            "\t3\t4\t2\tRR\t",
+                            "\t3\t4\t2\t",
+                            "\t3\t4\tR\t",
+                            "\t3\t4\t"})
+        EXPECT_FALSE(DecodeBeacon(with(bad))) << bad;
+    // The format without these fields is refused, not guessed at.
+    auto previous = beacon;
+    previous.replace(0, 4, "LUM1");
+    EXPECT_FALSE(DecodeBeacon(previous));
+
+    const std::string world = "\t" + server.world + "\t";
+    for (const auto& bad : {std::string(),
+                            std::string("a\tb"),
+                            std::string("a\nb"),
+                            std::string("a\0b", 3),
+                            std::string("\x1b[2J"),
+                            std::string("\x7f"),
+                            std::string("\xc2\x85"),
+                            std::string("\xe2\x80\xae"),
+                            std::string("\xc3"),
+                            std::string(" Cove"),
+                            std::string("Cove "),
+                            std::string(kMaxWorldNameBytes + 1, 'w')}) {
+        auto packet = beacon;
+        packet.replace(packet.find(world), world.size(), "\t" + bad + "\t");
+        EXPECT_FALSE(DecodeBeacon(packet)) << bad;
+        auto invalid = server;
+        invalid.world = bad;
+        EXPECT_TRUE(EncodeBeacon(invalid).empty()) << bad;
+    }
+    auto invalid = server;
+    invalid.bots = 4;
+    EXPECT_TRUE(EncodeBeacon(invalid).empty());
+    invalid = server;
+    invalid.admission = static_cast<ServerAdmission>(7);
+    EXPECT_TRUE(EncodeBeacon(invalid).empty());
+}
+
 TEST(ServerDiscoveryDirectory, MaximumPublicFieldsFitAllEnvelopes) {
     auto server = Host();
     server.endpoint = "223.255.255.254:65535";
     server.name.assign(64, 'N');
-    server.players = server.max_players = 65535;
+    server.world.assign(kMaxWorldNameBytes, 'W');
+    server.players = server.max_players = server.bots = 65535;
+    server.admission = ServerAdmission::ReturningOnly;
     server.identity.protocol_version = 65535;
     server.identity.seed = (std::numeric_limits<std::uint64_t>::max)();
     server.identity.tick_rate_hz = 65535;
@@ -132,6 +201,10 @@ TEST(ServerDiscoveryDirectory, MaximumPublicFieldsFitAllEnvelopes) {
     const auto beacon = EncodeBeacon(server);
     ASSERT_LE(beacon.size(), kMaxBeaconBytes);
     EXPECT_EQ(DecodeBeacon(beacon), server);
+    // Every row of a full page can be this long.
+    const auto row = std::string("unreachable\tincompatible\tfull\t").size() + beacon.size();
+    EXPECT_LE(std::string("OK\t\n").size() + server.endpoint.size() + kDirectoryPageLimit * row,
+              kDirectoryReplyBytes);
     const auto request = EncodeDirectoryPublication(DirectoryAction::Heartbeat, server, Token());
     ASSERT_FALSE(request.empty());
     EXPECT_LE(request.size(), kDirectoryRequestBytes);
@@ -331,7 +404,7 @@ TEST(ServerDiscoveryDirectory, WireResponsesOnlyExposePublicFields) {
     const auto beacon = EncodeBeacon(server);
     const auto identity =
         std::to_string(kLockstepProtocolVersion) + "\t42\t30\tisland\tconfig\tcontent\n";
-    EXPECT_EQ(beacon, "LUM1\t192.0.2.7:4000\tHarbour\t1\t4\t" + identity);
+    EXPECT_EQ(beacon, "LUM2\t192.0.2.7:4000\tHarbour\tCove\t1\t4\t0\tN\t" + identity);
     const auto registration = EncodeDirectoryPublication(DirectoryAction::Register, server, token);
     EXPECT_EQ(registration, "REGISTER\t" + token + "\t" + beacon);
     EXPECT_EQ(service.HandleRequest(registration, 0), "OK\n");
