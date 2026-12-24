@@ -1,4 +1,5 @@
 #version 450 core
+#include "leaf_light.glsl"
 #include "lod_fade.glsl"
 #include "prop_variation.glsl"
 #include "specular_aa.glsl"
@@ -108,6 +109,8 @@ layout(binding = 6) uniform sampler2DArray u_staticSurface;
 uniform int u_staticSurfaceLayer = -1;
 // LMS4 material, alpha test, base texture and emission mask respectively.
 uniform int u_kitFlags = 0;
+// Kit tree page: transmitted tint and share. Zero for every other draw.
+uniform vec4 u_leafLight = vec4(1.0, 1.0, 1.0, 0.0);
 uniform vec4 u_kitBaseFactor;
 uniform vec4 u_kitEmission; // linear RGB and independent HDR intensity
 uniform float u_kitCutoff;
@@ -781,6 +784,7 @@ void main()
     // Only authored tangent-space normal maps widen roughness for specular AA.
     bool normalMapped = false;
     float normalLength = 1.0;
+    float leafShare = 0.0;
     if (proceduralLeaf || u_leafSurface == 1) {
         // The same leaf reflectance at every mesh LOD avoids a bright green
         // distance band. Keep ground textures and their normal maps off leaves.
@@ -816,6 +820,7 @@ void main()
             if (u_kitEmission.a > 0.0) gAuthoredSurface = vec4(emission, 1.0);
         } else if (u_alphaTest == 3 && baseColor.a < 0.5) discard;
         albedo = baseColor.rgb * u_albedo_tint;
+        leafShare = u_leafLight.a * fs_in.FarRelativeWorldPos.x * baseColor.a;
         if (u_staticSurfaceLayer >= 0) {
 #ifdef LUMIN_DIAG_SURFACE
             diagnosticRecordMip(diagnosticUvMips.z);
@@ -946,6 +951,7 @@ void main()
     vec2 encoded_normal = encode_octahedral(viewN);
     float material_id_normalized = float(fs_in.MaterialID) / 255.0;
     gNormalMaterial = vec4(encoded_normal * 0.5 + 0.5, 0.0, material_id_normalized);
+    writeLeafLight(u_leafLight.rgb, leafShare, gNormalMaterial, gAuthoredSurface);
 
     // A cutout leaf is one flat card about 4 cm wide. Neither its normal map nor the
     // derivatives inside its triangle see the other leaves sharing a distant pixel, so

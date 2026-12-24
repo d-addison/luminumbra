@@ -433,6 +433,11 @@ bool ValidateKitWind(const cgltf_data& data, KitWind& wind) {
     return true;
 }
 
+// --leaf-light: keep COLOR_0 alpha, the share of light a leaf passes, in the normal's length.
+// A length of 1 + alpha needs no new vertex stream; the renderer normalizes before lighting.
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
+static bool g_leaf_light = false;
+
 bool AppendStaticPrimitive(const cgltf_primitive& primitive,
                            const StaticInstance& instance,
                            size_t primitiveIndex,
@@ -468,6 +473,7 @@ bool AppendStaticPrimitive(const cgltf_primitive& primitive,
     if (glassUv >= 0)
         wantedUv = glassUv;
     const cgltf_accessor* weights = nullptr;
+    const cgltf_accessor* light = nullptr;
     const cgltf_accessor *position = nullptr, *normal = nullptr, *uv = nullptr;
     for (size_t i = 0; i < primitive.attributes_count; ++i) {
         const auto& attr = primitive.attributes[i];
@@ -476,6 +482,8 @@ bool AppendStaticPrimitive(const cgltf_primitive& primitive,
         if (!wind.authored && wind.response && std::string_view(attr.name) == "COLOR_0" &&
             IsWindTuple(*attr.data))
             weights = attr.data;
+        if (g_leaf_light && std::string_view(attr.name) == "COLOR_0" && IsWindTuple(*attr.data))
+            light = attr.data;
         if (attr.type == cgltf_attribute_type_position)
             position = attr.data;
         if (attr.type == cgltf_attribute_type_normal)
@@ -496,6 +504,9 @@ bool AppendStaticPrimitive(const cgltf_primitive& primitive,
         uv->type != cgltf_type_vec2 || position->count == 0 || normal->count != position->count ||
         uv->count != position->count || (weights && weights->count != position->count))
         return fail("mesh.attributes", "Attribute types and vertex counts must agree.");
+    if (g_leaf_light && (!light || light->count != position->count))
+        return fail("attribute.leaf_light",
+                    "--leaf-light needs COLOR_0 as one normalized UBYTE VEC4 per vertex.");
     if (index->count == 0 || index->count % 3 != 0)
         return fail("mesh.indices", "Triangle index count must be a nonzero multiple of three.");
     const size_t offset = vertices.size();
@@ -527,6 +538,14 @@ bool AppendStaticPrimitive(const cgltf_primitive& primitive,
             return fail(
                 "mesh.nonfinite",
                 "Export finite attributes and nonzero normals within representable bounds.");
+        if (light) {
+            const auto alpha =
+                (cgltf_buffer_view_data(light->buffer_view) + light->offset + i * light->stride)[3];
+            const double scale =
+                (1 + alpha / 255.0) / std::hypot(vertex.norm[0], vertex.norm[1], vertex.norm[2]);
+            for (float& lane : vertex.norm)
+                lane = static_cast<float>(lane * scale);
+        }
         vertices.push_back(vertex);
     }
     for (size_t i = 0; i < index->count; i += 3) {
@@ -3044,6 +3063,7 @@ int main(int argc, char* argv[]) {
     g_max_tris = 0;
     g_bake_wear = false;
     g_wind = false;
+    g_leaf_light = false;
     if (argc == 6 && std::string_view(argv[3]) == "--kit-manifest") {
         const Luminumbra::Kit::MeshCompiler compile = [](const std::string& input,
                                                          const std::string& output,
@@ -3082,6 +3102,8 @@ int main(int argc, char* argv[]) {
             << "  --primitive N: for.lmesh output, export ONLY global primitive N (per-part split"
                " of a multi-material asset) using that part's own UV set"
             << std::endl;
+        std::cerr << "  --leaf-light: for canopy leaves, keep COLOR_0 alpha as the light a leaf "
+                     "passes\n";
         std::cerr << "  target_size: for.ltex output, resize the source to N x N before mipping "
                      "(0 / omitted = native)"
                   << std::endl;
@@ -3244,6 +3266,8 @@ int main(int argc, char* argv[]) {
             g_bake_wear = true;
         } else if (arg == "--wind") {
             g_wind = true;
+        } else if (arg == "--leaf-light") {
+            g_leaf_light = true;
         } else {
             std::cerr << "Error: unrecognized argument '" << arg << "'" << std::endl;
             return 1;
@@ -3255,6 +3279,10 @@ int main(int argc, char* argv[]) {
     }
     if (texture_mode && !kit) {
         std::cerr << "Error: --texture-mode needs --kit" << std::endl;
+        return 1;
+    }
+    if (g_leaf_light && (kit || g_bake_wear || !output_path.ends_with(".lmesh"))) {
+        std::cerr << "Error: --leaf-light is for the .lmesh leaves of a canopy tree" << std::endl;
         return 1;
     }
     if (kit && emit_lods) {

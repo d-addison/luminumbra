@@ -523,6 +523,7 @@ private:
     void count_glass(const InstanceBatchCached& batch);
     std::unordered_map<std::uint64_t, InstanceBatchCached> m_visibleGroups;
     struct ShadowCasterMaterial {
+        Rhi::TextureHandle albedo;
         int alpha_test = 0;
         int albedo_layer = -1;
         bool two_sided = false;

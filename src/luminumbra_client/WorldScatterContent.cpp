@@ -32,11 +32,14 @@ std::shared_ptr<const WorldScatter> MakeWorldScatter(const Systems::SHIELD_World
                                                      const Rendering::RenderPipeline& pipeline,
                                                      std::span<const float> rock_tops,
                                                      std::span<const float> bush_tops,
-                                                     glm::vec2 spawn_anchor) {
+                                                     glm::vec2 spawn_anchor,
+                                                     const World::RockShapes& solid_rocks) {
     ScatterParams params;
     params.seed = static_cast<std::uint64_t>(world.get_seed());
     params.biome_names = ScatterBiomeNames(world);
     params.spawn_anchor = spawn_anchor;
+    params.solid_rocks = solid_rocks;
+    params.rock_rules = World::WorldRockRules(world, solid_rocks);
     if (const auto* foliage = pipeline.foliage())
         params.landmarks = foliage->landmark_volumes();
 

@@ -366,7 +366,7 @@ TEST(DiagnosticAttribution, DefaultShaderTextIsUnchangedWithoutTheVariant) {
     // The default path projects both poses into unjittered render pixels.
     // Distant cutout leaves are roughened.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/g_buffer.frag"))),
-              0x9e37f727f99099f0ull);
+              0xdac22ec2136a6349ull);
     // Foliage separates diffuse sky attenuation from direct cloud shadows and emits sway
     // in render pixels.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/foliage.frag"))),
@@ -374,7 +374,7 @@ TEST(DiagnosticAttribution, DefaultShaderTextIsUnchangedWithoutTheVariant) {
     EXPECT_EQ(SourceHash(Read("res/shaders/skinned_mesh.vert")), 0x7e4c569dd296b74full);
     EXPECT_EQ(SourceHash(Read("res/shaders/shadow_map.vert")), 0x4d547f89a90cfd03ull);
     // Instanced leaves sample the seasonal ramp at the world-space root and carry story inputs.
-    EXPECT_EQ(SourceHash(Read("res/shaders/instanced_mesh.vert")), 0xf0a40727eb65ae41ull);
+    EXPECT_EQ(SourceHash(Read("res/shaders/instanced_mesh.vert")), 0x3b803453d4b8a9fdull);
     Contains(Body(TargetSources(), "void CreateGBufferTargets("), "Rhi::create_gbuffer(");
     const auto adapter = Read(kGBufferAdapter);
     const auto create = Body(adapter, "void create_gbuffer(");

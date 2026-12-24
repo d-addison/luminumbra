@@ -195,6 +195,7 @@ int RunLockstepLoopback(const ServerCliOptions& options,
         c.peer_client_id = 1;
         c.system_config_identity = host_runner->Session()->SystemConfigIdentity();
         c.preset_content_hash = host_runner->Session()->PresetContentHash();
+        c.protocol.rock_kit = host_runner->Session()->RockKitDigest();
         return c;
     }();
     auto peer_cfg = host_cfg;

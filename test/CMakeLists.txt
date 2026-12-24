@@ -755,6 +755,7 @@ add_executable(game_assets_test
     tools/game_assets_test.cpp
     ../src/luminumbra_client/app/GameAssets.cpp
     ../src/luminumbra_common/core/FilesystemPath.cpp
+    ../src/luminumbra_common/core/InstalledPacks.cpp
 )
 target_include_directories(game_assets_test PRIVATE ../src)
 target_link_libraries(game_assets_test PRIVATE gtest_main nlohmann_json)
@@ -861,6 +862,7 @@ luminumbra_configure_first_party_target(headless_audio_harness_test)
 # Link the client library: Mesh now uploads through the RHI scene geometry.
 add_executable(world_content_kit_test
     rendering/canopy_test.cpp
+    rendering/canopy_surface_test.cpp
     rendering/generated_trees_test.cpp
     client/world_content_kit_test.cpp
     audio/part_audio_test.cpp

@@ -25,6 +25,9 @@ using RockShapes = std::shared_ptr<const std::vector<::luminumbra::body::RockSha
 // std::invalid_argument or std::runtime_error when a pack does not match its contract.
 [[nodiscard]] RockShapes LoadRockShapes(std::span<const std::filesystem::path> packs);
 
+// Identifies a set of shapes, in order. 0 without shapes, and never 0 with some.
+[[nodiscard]] std::uint64_t RockShapesDigest(const RockShapes& shapes);
+
 // Which kit rock, if any, stands on a scattered terrain point. Drawing and collision both
 // use this. One point in four gets a kit rock.
 struct RockChoice {

@@ -76,6 +76,19 @@ AtlasInputs atlas_inputs(RenderResourceRegistry& registry, const TreeBakeMateria
             borrow("atlas.surface", materials.surface)};
 }
 
+AtlasInputs
+atlas_page(RenderResourceRegistry& registry, std::size_t part, const std::array<u32, 3>& names) {
+    if (!names[0] && !names[1] && !names[2])
+        return {};
+    const auto borrow = [&](const char* map, u32 name) {
+        return Gl::Resources::import_texture(registry,
+                                             "atlas.page" + std::to_string(part) + "." + map,
+                                             name,
+                                             ViewDimension::Array2D);
+    };
+    return {borrow("albedo", names[0]), borrow("normal", names[1]), borrow("surface", names[2])};
+}
+
 struct BakedAtlas::Colors {
     GLuint albedo = 0, normal = 0;
     int side = 0;
@@ -225,12 +238,19 @@ uniform mat4 uMVP;
 out vec2 vUV;
 out vec3 vNorm;
 out vec3 vPos;
-void main() { vUV = aUV; vNorm = aNorm; vPos = aPos; gl_Position = uMVP * vec4(aPos, 1.0); }
+out float vShare;
+void main() {
+    vUV = aUV; vNorm = aNorm; vPos = aPos; gl_Position = uMVP * vec4(aPos, 1.0);
+    vShare = clamp(length(aNorm) - 1.0, 0.0, 1.0);
+}
 )GLSL";
     const char* kFrag = R"GLSL(#version 450 core
 in vec2 vUV;
 in vec3 vNorm;
 in vec3 vPos;
+in float vShare;
+uniform int uLeafLight;
+uniform float uTransmitted;
 uniform sampler2DArray uTex;
 uniform sampler2DArray uNormals;
 uniform sampler2DArray uSurface;
@@ -266,7 +286,8 @@ void main() {
     // Both atlases have zero outside the silhouette. Coverage in albedo alpha
     // lets the runtime undo the black contribution after bilinear filtering.
     oAlbedo = vec4(color.rgb, 1.0);
-    oNormal = vec4(encodeNormal(normal), surface.g, surface.r);
+    float lane = uLeafLight == 1 ? uTransmitted * vShare * color.a : surface.g;
+    oNormal = vec4(encodeNormal(normal), lane, surface.r);
 }
 )GLSL";
     auto compile = [&](GLenum type, const char* src) -> GLuint {
@@ -331,7 +352,7 @@ struct Materials {
     GLuint albedo, normal, surface;
 };
 
-bool resolve(const AtlasBake& command, Materials& materials) {
+bool resolve(const AtlasBake& command, std::array<Materials, 3>& materials) {
     const int grid = command.grid;
     const int tile = command.tile;
     if (grid <= 0 || grid > kImpostorMaxGrid || tile <= 0 || tile > kImpostorMaxAtlasSide / grid ||
@@ -342,9 +363,6 @@ bool resolve(const AtlasBake& command, Materials& materials) {
     const auto texture = [&](TextureHandle handle) {
         return Gl::Resources::sampled_name(command.resources, handle, ViewDimension::Array2D);
     };
-    materials = {texture(command.inputs.albedo),
-                 texture(command.inputs.normal),
-                 texture(command.inputs.surface)};
     const auto layers = [](GLuint name, bool color) {
         if (!name || !glIsTexture(name))
             return 0;
@@ -353,17 +371,25 @@ bool resolve(const AtlasBake& command, Materials& materials) {
         if (target != GL_TEXTURE_2D_ARRAY)
             return 0;
         glGetTextureLevelParameteriv(name, 0, GL_TEXTURE_INTERNAL_FORMAT, &format);
-        if (format != GL_RGBA8 && !(color && format == GL_SRGB8_ALPHA8))
+        if (format != GL_RGBA8 && format != GL_COMPRESSED_RGBA_BPTC_UNORM &&
+            !(color &&
+              (format == GL_SRGB8_ALPHA8 || format == GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM)))
             return 0;
         glGetTextureLevelParameteriv(name, 0, GL_TEXTURE_DEPTH, &depth);
         return depth;
     };
-    const int albedo = layers(materials.albedo, true);
-    const int normal = layers(materials.normal, false);
-    const int surface = layers(materials.surface, false);
-    for (const auto& part : command.parts) {
+    for (std::size_t i = 0; i < command.parts.size(); ++i) {
+        const auto& part = command.parts[i];
+        const auto& maps =
+            part.maps.albedo || part.maps.normal || part.maps.surface ? part.maps : command.inputs;
+        materials[i] = {texture(maps.albedo), texture(maps.normal), texture(maps.surface)};
+        const int albedo = layers(materials[i].albedo, true);
+        const int normal = layers(materials[i].normal, false);
+        const int surface = layers(materials[i].surface, false);
         constexpr auto limit = std::numeric_limits<GLsizei>::max();
         std::size_t bytes = 0;
+        if (part.absent)
+            continue;
         if (part.layer < 0 || part.layer >= albedo || part.layer >= surface ||
             part.normal_layer < 0 || part.normal_layer >= normal || part.vertices.empty() ||
             part.vertices.size() > limit || part.indices.empty() || part.indices.size() > limit ||
@@ -373,7 +399,7 @@ bool resolve(const AtlasBake& command, Materials& materials) {
                                 [&](u32 index) { return index >= part.vertices.size(); }))
             return false;
     }
-    return true;
+    return !std::ranges::all_of(command.parts, &AtlasPart::absent);
 }
 
 struct BakeTarget {
@@ -447,7 +473,7 @@ bool BakedAtlas::read_normal_rgb(std::span<u8> pixels, bool include_alpha) const
 }
 
 BakedAtlas Gl::bake_atlas(const AtlasBake& command, std::string& error) {
-    Materials materials{};
+    std::array<Materials, 3> materials{};
     if (!resolve(command, materials)) {
         error = "invalid impostor atlas input";
         return {};
@@ -458,6 +484,8 @@ BakedAtlas Gl::bake_atlas(const AtlasBake& command, std::string& error) {
     std::array<GLuint, 3> vaos{};
     for (std::size_t i = 0; i < meshes.size(); ++i) {
         const auto& part = command.parts[i];
+        if (part.absent)
+            continue;
         meshes[i] = SceneGeometry::upload(part.vertices, part.indices);
         vaos[i] = Resources::mesh_names(meshes[i].handle()).vao;
         if (!vaos[i]) {
@@ -492,14 +520,11 @@ BakedAtlas Gl::bake_atlas(const AtlasBake& command, std::string& error) {
     const GLint locAlpha = glGetUniformLocation(prog, "uAlphaTest");
     const GLint locDoubleSided = glGetUniformLocation(prog, "uDoubleSided");
     glUniform1i(glGetUniformLocation(prog, "uSurface"), 2);
-    glActiveTexture(GL_TEXTURE2);
-    glBindTexture(GL_TEXTURE_2D_ARRAY, materials.surface);
     glUniform1i(glGetUniformLocation(prog, "uTex"), 0);
     glUniform1i(glGetUniformLocation(prog, "uNormals"), 1);
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D_ARRAY, materials.normal);
+    glUniform1i(glGetUniformLocation(prog, "uLeafLight"), command.leaf_light ? 1 : 0);
+    const GLint locTransmitted = glGetUniformLocation(prog, "uTransmitted");
     glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D_ARRAY, materials.albedo);
     glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
     glClearDepth(0.0);
     glDepthFunc(GL_GREATER);
@@ -527,10 +552,17 @@ BakedAtlas Gl::bake_atlas(const AtlasBake& command, std::string& error) {
             glUniformMatrix4fv(locMVP, 1, GL_FALSE, &mvp[0][0]);
             for (std::size_t index = 0; index < command.parts.size(); ++index) {
                 const auto& lp = command.parts[index];
+                if (lp.absent)
+                    continue;
                 glUniform1i(locLayer, lp.layer);
                 glUniform1i(locAlpha, lp.alpha_test ? 1 : 0);
                 glUniform1i(locDoubleSided, lp.double_sided ? 1 : 0);
                 glUniform1i(locNormal, lp.normal_layer);
+                glUniform1f(locTransmitted, lp.transmitted_light);
+                const auto& maps = materials[index];
+                glBindTextureUnit(0, maps.albedo);
+                glBindTextureUnit(1, maps.normal);
+                glBindTextureUnit(2, maps.surface);
                 glBindVertexArray(vaos[index]);
                 AttributedGl::Submit(glDrawElements,
                                      static_cast<GLenum>(GL_TRIANGLES),

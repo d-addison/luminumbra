@@ -2,7 +2,9 @@
 #include "luminumbra_common/authoring/PrefabDigest.h"
 
 #include <gtest/gtest.h>
+#include <memory>
 #include <nlohmann/json.hpp>
+#include <vector>
 
 namespace CanopyTest {
 namespace {
@@ -67,6 +69,55 @@ TEST(Canopy, RefusesCompiledTriangleOverrunsAndPartialFaces) {
     auto tree = Load();
     tree.triangles[3] = 4;
     Refuses("impostor triangles", [&] { tree.CheckLevels(); });
+}
+
+// The kit joined its branches to the trunk, so it lists two meshes per level.
+TEST(Canopy, BranchesMayBeJoinedToTheTrunk) {
+    auto document = nlohmann::json::parse(Read(root / "test/fixtures/world_content/canopy.json"));
+    document["roles"].erase("branches");
+    for (int i = 0; i < 3; ++i) {
+        std::string meshes;
+        for (const char* stem : {"stem_", "crown_"})
+            meshes += Read(directory / (stem + std::to_string(i) + ".lmesh")).substr(28);
+        auto& level = document["levels"][static_cast<std::size_t>(i)];
+        level["mesh_sha256"] = Luminumbra::Authoring::Detail::Sha256(
+            {reinterpret_cast<const std::uint8_t*>(meshes.data()), meshes.size()});
+        level["triangles"] = level["triangles"].get<int>() * 3 / 4; // One of the four boxes.
+    }
+    const auto text = document.dump();
+    const auto tree = Load(text,
+                           Luminumbra::Authoring::Detail::Sha256(
+                               {reinterpret_cast<const std::uint8_t*>(text.data()), text.size()}));
+    EXPECT_TRUE(tree.has(0));
+    EXPECT_FALSE(tree.has(1));
+    EXPECT_TRUE(tree.has(2));
+    EXPECT_EQ(tree.draws(), 7u);
+    EXPECT_EQ(Load().draws(), 10u);
+
+    auto partial = tree;
+    partial.meshes[1][1] = Load().meshes[1][1];
+    Refuses("partial branches", [&] { partial.CheckLevels(); });
+}
+
+TEST(Canopy, TheWholeForestSharesOneDrawLimit) {
+    auto joined = Load();
+    for (auto& level : joined.meshes)
+        level[1] = {};
+    const auto one = std::make_shared<const Canopy>(joined);
+    std::vector<std::shared_ptr<const Canopy>> forest(3, one);
+    EXPECT_NO_THROW(Canopy::CheckForest(forest)); // 21
+    forest.push_back(one);
+    Refuses("forest needs 28 draws, more than the limit of 24",
+            [&] { Canopy::CheckForest(forest); });
+
+    // Levels that switch together never draw at the same time.
+    auto shared = Load();
+    shared.deviation[2] = shared.deviation[1];
+    EXPECT_EQ(shared.draws(), 7u);
+    forest.assign(3, std::make_shared<const Canopy>(shared));
+    EXPECT_NO_THROW(Canopy::CheckForest(forest));
+    forest.assign(3, std::make_shared<const Canopy>(Load()));
+    Refuses("30 draws", [&] { Canopy::CheckForest(forest); });
 }
 
 TEST(Canopy, RejectsRootDriftAndExcessSway) {

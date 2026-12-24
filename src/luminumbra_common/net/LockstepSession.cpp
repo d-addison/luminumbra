@@ -281,6 +281,7 @@ std::vector<std::uint8_t> EncodeHello(const HelloMsg& m) {
     PutU16(p, m.protocol.patch);
     PutU16(p, m.protocol.replication_protocol_version);
     PutU64(p, m.protocol.mod_set_identity);
+    PutU64(p, m.protocol.rock_kit);
     return Frame(MessageType::Hello, p);
 }
 
@@ -368,7 +369,7 @@ bool DecodeHello(const std::vector<std::uint8_t>& frame, HelloMsg& out) {
            c.GetU64(out.retained_byte_limit) && c.GetU64(out.retained_message_limit) &&
            c.GetU16(out.protocol.major) && c.GetU16(out.protocol.minor) &&
            c.GetU16(out.protocol.patch) && c.GetU16(out.protocol.replication_protocol_version) &&
-           c.GetU64(out.protocol.mod_set_identity);
+           c.GetU64(out.protocol.mod_set_identity) && c.GetU64(out.protocol.rock_kit);
 }
 
 bool DecodeInput(const std::vector<std::uint8_t>& frame, InputMsg& out) {

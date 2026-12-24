@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <set>
 #include <stdexcept>
 
@@ -35,6 +36,17 @@ TEST(GeneratedTrees, EveryRunGrowsTheSameTrees) {
                 EXPECT_TRUE(SameBytes(a.wind, b.wind));
             }
     }
+}
+
+TEST(GeneratedTrees, WholeSetFitsTheForestDrawBudget) {
+    std::vector<std::shared_ptr<const Canopy>> forest;
+    std::size_t draws = 0;
+    for (const auto& tree : Trees()) {
+        forest.push_back(std::make_shared<const Canopy>(tree));
+        draws += tree.draws();
+    }
+    EXPECT_GT(draws, Trees().size()); // near meshes as well as far pictures
+    EXPECT_NO_THROW(Canopy::CheckForest(forest));
 }
 
 TEST(GeneratedTrees, ForestHasSeveralDistinctShapes) {

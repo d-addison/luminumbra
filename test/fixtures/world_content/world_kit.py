@@ -7,8 +7,10 @@ config/game-asset-packs.json pins game-assets/kits/fixture/1.0.0 file by file.
 from pathlib import Path
 import math
 import shutil
+import struct
 import subprocess
 import sys
+import zlib
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(ROOT / "tools/assets"), str(ROOT / "tools/blender"),
@@ -273,6 +275,38 @@ def tree(directory, build, processor):
     return digest((directory / "canopy.json").read_bytes())
 
 
+def surface(directory, build, processor):
+    """One small page of plain colours per mesh."""
+    directory.mkdir()
+    pages = []
+    for index, material in enumerate(("bark_0", "branches_0", "leaves_0")):
+        page = {"material": material}
+        for name, kind, pixel in (("base_color", "color", (90 + 40 * index, 120, 60, 255)),
+                                  ("normal", "normal", (128, 128, 255, 255)),
+                                  ("orm", "orm", (255, 180, 0, 255))):
+            image = build / f"{material}_{name}.png"
+            image.write_bytes(png(16, pixel))
+            path = directory / f"{material}_{name}.ktx2"
+            subprocess.run([processor, "--encode-ktx2", kind, image, path],
+                           check=True, stdout=subprocess.DEVNULL)
+            page[name] = {"path": path.name, "sha256": digest(path.read_bytes())}
+        pages.append(page)
+    (directory / "surface.json").write_bytes(
+        canonical({"schema": "canopy_surface.v1", "pages": pages}))
+    return digest((directory / "surface.json").read_bytes())
+
+
+def png(side, pixel):
+    def chunk(kind, data):
+        return (struct.pack(">I", len(data)) + kind + data
+                + struct.pack(">I", zlib.crc32(kind + data)))
+
+    rows = (b"\0" + bytes(pixel) * side) * side
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", side, side, 8, 6, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows, 9)) + chunk(b"IEND", b""))
+
+
 def stage(root, processor):
     shutil.rmtree(root, ignore_errors=True)
     build, pack = root / "build", root / INSTALL
@@ -292,11 +326,13 @@ def stage(root, processor):
     browser.prepare(pack / "library", pack / "installed", pack / "cache", processor,
                     (seed, matlib_pin), world=True)
     pinned = tree(pack / "trees/oak", build / "canopy", processor)
+    surfaced = surface(pack / "trees/surface", build, processor)
     (pack / "kit.json").write_bytes(canonical({
         "schema": "luminumbra.world_kit.v1",
         "cover": {"bundle": "plants-v1"},
         "canopy": {"bundle": "plants-v1", "anchor": "fixture_oak",
-                   "trees": [{"directory": "trees/oak", "sha256": pinned}]},
+                   "trees": [{"directory": "trees/oak", "sha256": pinned}],
+                   "surface": {"directory": "trees/surface", "sha256": surfaced}},
         "rocks": {"bundle": "rocks-v1", "parts": [part["id"] for part in rock_manifest["parts"]],
                   "glow": [glow]},
         "structures": {"bundle": "structures-v1", "pieces": pieces}}))

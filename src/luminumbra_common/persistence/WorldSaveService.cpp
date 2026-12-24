@@ -4519,6 +4519,8 @@ std::string CheckMetadataValue(const nlohmann::json& metadata,
     if (const auto revision_error = world::ValidateTerrainMesherRevisionMetadata(metadata);
         !revision_error.empty())
         return revision_error;
+    if (const auto kit_error = world::ValidateRockKitMetadata(metadata); !kit_error.empty())
+        return kit_error;
     if (metadata.contains("simulationTick") || metadata.contains("calendar") ||
         metadata.contains("renderCalendar")) {
         world::WorldClock clock;
@@ -4565,7 +4567,10 @@ std::string CheckMetadataVersionInput(const nlohmann::json& metadata) {
     }
     if (auto seed_error = world::ValidateWorldSeedMetadata(metadata); !seed_error.empty())
         return seed_error;
-    return world::ValidateTerrainMesherRevisionMetadata(metadata);
+    if (auto revision_error = world::ValidateTerrainMesherRevisionMetadata(metadata);
+        !revision_error.empty())
+        return revision_error;
+    return world::ValidateRockKitMetadata(metadata);
 }
 
 std::string CheckMetadataFile(const std::filesystem::path& save_dir,

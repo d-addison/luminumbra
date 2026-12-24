@@ -129,6 +129,9 @@ TEST(WorldKits, TheInstalledPackSuppliesCoverTreesAndRocks) {
     ASSERT_EQ(content.trees->variants.size(), 1u);
     EXPECT_EQ(content.trees->anchor, "fixture_oak");
     EXPECT_TRUE(content.trees->variants[0].sound.soundId.empty());
+    ASSERT_EQ(content.trees->pages.size(), 3u);
+    EXPECT_EQ(content.trees->pages[0].material, "bark_0");
+    EXPECT_EQ(content.trees->pages[2].side, 16u);
     EXPECT_EQ(content.rocks.size(), 6u);
     for (const auto& rock : content.rocks) {
         EXPECT_LE(rock->levels.back().triangles, Rendering::kMaxTrianglesPerVisibleInstance);

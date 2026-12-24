@@ -1,5 +1,7 @@
 #include "ModeHelpers.h"
 #include "luminumbra_common/ai/DistantPolicy.h"
+#include "luminumbra_common/core/Log.h"
+#include "luminumbra_common/world/RockSites.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -64,6 +66,14 @@ Luminumbra::Net::HelloMsg RuntimeHelloFrom(const ServerCliOptions& options) {
     hello.seed = std::strtoull(options.seed.c_str(), nullptr, 10);
     hello.preset = options.preset;
     hello.client_id = LocalNetworkPlayerId(options);
+    try {
+        hello.protocol.rock_kit =
+            Luminumbra::World::RockShapesDigest(Luminumbra::World::InstalledRockShapes(root));
+    } catch (const std::exception& e) {
+        // Shared admission refuses the empty preset identity.
+        LUMINUMBRA_CORE_ERROR("Content pack refused: {}", e.what());
+        return hello;
+    }
     Luminumbra::world::GameSession session;
     session.ApplySystemConfig(options.systems_config_override
                                   ? *options.systems_config_override
