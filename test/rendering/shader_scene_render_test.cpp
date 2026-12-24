@@ -1110,6 +1110,43 @@ TEST_F(ShaderScene, MaterialLinearReferenceAndOcclusionBlend) {
     glUniform4f(Uniform("u_groundContact"), 0, 0, 28, 0);
     EXPECT_EQ(tile(0, 1, 0, 0), wall);
     glDeleteTextures(1, &soil);
+    // Close-up grain: tilts the normal, varies roughness, and shifts with the
+    // view only where it has depth. A negative layer leaves every output alone.
+    const auto smooth = readTarget(GL_COLOR_ATTACHMENT1);
+    GLuint grain = 0;
+    glGenTextures(1, &grain);
+    std::array<float, 64> relief{};
+    for (std::size_t at = 0; at < relief.size(); at += 4) {
+        relief[at] = 1; // leans along U
+        relief[at + 1] = .5f;
+        relief[at + 2] = static_cast<float>(at / 4 % 4) / 3; // roughness ramp along U
+        relief[at + 3] = 0;                                  // the deepest level
+    }
+    glActiveTexture(GL_TEXTURE15);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, grain);
+    glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA32F, 4, 4, 1, 0, GL_RGBA, GL_FLOAT, relief.data());
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glActiveTexture(GL_TEXTURE0);
+    glUniform4f(Uniform("u_grainDetail"), 0, .5f, .5f, .2f);
+    glUniform4f(Uniform("u_grainRelief"), 0, 0, 0, 0);
+    EXPECT_EQ(tile(0, 1, 0, 0), wall) << "faded grain is off";
+    glUniform4f(Uniform("u_grainRelief"), 0, 0, 0, 1);
+    const auto grained = tile(0, 1, 0, 0);
+    EXPECT_GT(std::abs(grained[3] - wall[3]), .005f);
+    EXPECT_EQ(grained[0], wall[0]) << "grain must not repaint the material";
+    EXPECT_GT(readTarget(GL_COLOR_ATTACHMENT1)[0], smooth[0] + .05f);
+    // Turn the view so the eye sees the wall at a slant rather than edge on.
+    constexpr float c = .70710678f;
+    constexpr std::array<float, 9> slant{c, 0, -c, 0, 1, 0, c, 0, c};
+    glUniformMatrix3fv(Uniform("u_normalView"), 1, GL_FALSE, slant.data());
+    const auto flat = tile(0, 1, 0, 0);
+    glUniform4f(Uniform("u_grainRelief"), 0, .1f, 8, 1);
+    EXPECT_NE(tile(0, 1, 0, 0)[3], flat[3]) << "deep grain shifts with the view";
+    glUniformMatrix3fv(Uniform("u_normalView"), 1, GL_FALSE, identity3.data());
+    glUniform4f(Uniform("u_grainDetail"), -1, 0, 0, 0);
+    EXPECT_EQ(tile(0, 1, 0, 0), wall);
+    EXPECT_EQ(readTarget(GL_COLOR_ATTACHMENT1), smooth);
+    glDeleteTextures(1, &grain);
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
     ASSERT_FALSE(HasFatalFailure());
     ResetTargets();

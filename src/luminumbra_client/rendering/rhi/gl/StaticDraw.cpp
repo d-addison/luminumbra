@@ -5,6 +5,7 @@
 #include "../../passes/PassUniformLocations.h"
 #include "../../passes/StaticDrawPass.h"
 #include "../../static_scene/StaticFinishLod.h"
+#include "../../static_scene/StaticGrain.h"
 #include "../Program.h"
 #include "../RasterState.h"
 #include "KitTexture.h"
@@ -125,7 +126,7 @@ bool valid_program(GLuint program, bool diagnostic) {
            matches("u_propStory", GL_FLOAT_VEC3) && matches("u_propMarks", GL_FLOAT_VEC4);
 }
 
-constexpr GLuint base_unit = 5, data_unit = 6;
+constexpr GLuint base_unit = 5, data_unit = 6, grain_unit = 15;
 struct GlState {
     GLint program{}, vao{}, front_face{}, active{}, array_buffer{};
     GLboolean blend{}, framebuffer_srgb{};
@@ -134,7 +135,7 @@ struct GlState {
     Gl::TextureUnpack unpack;
     std::array<GLint, 6> textures{};
     std::array<GLint, data_unit + 1> samplers{};
-    GLint library_base{}, library_data{};
+    GLint library_base{}, library_data{}, grain{}, grain_sampler{};
     explicit GlState(const StaticCallerState* known_caller) {
         if (known_caller) {
             raster = RasterState::QueryWithKnownDepth(known_caller->depth);
@@ -158,6 +159,8 @@ struct GlState {
         framebuffer_srgb = glIsEnabled(GL_FRAMEBUFFER_SRGB);
         glGetIntegeri_v(GL_TEXTURE_BINDING_2D_ARRAY, base_unit, &library_base);
         glGetIntegeri_v(GL_TEXTURE_BINDING_2D_ARRAY, data_unit, &library_data);
+        glGetIntegeri_v(GL_TEXTURE_BINDING_2D_ARRAY, grain_unit, &grain);
+        glGetIntegeri_v(GL_SAMPLER_BINDING, grain_unit, &grain_sampler);
         for (GLuint i = 0; i < samplers.size(); ++i)
             glGetIntegeri_v(GL_SAMPLER_BINDING, i, &samplers[i]);
         for (GLuint i = 0; i < textures.size(); ++i) {
@@ -166,6 +169,9 @@ struct GlState {
         }
     }
     ~GlState() {
+        glActiveTexture(GL_TEXTURE0 + grain_unit);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, static_cast<GLuint>(grain));
+        glBindSampler(grain_unit, static_cast<GLuint>(grain_sampler));
         glActiveTexture(GL_TEXTURE0 + base_unit);
         glBindTexture(GL_TEXTURE_2D_ARRAY, static_cast<GLuint>(library_base));
         glActiveTexture(GL_TEXTURE0 + data_unit);
@@ -205,6 +211,7 @@ struct MeshObject : Residency {
     GLuint vao = 0, vbo = 0, ebo = 0, wear_vbo = 0;
     bool has_wear = false;
     GLsizei count = 0;
+    float metres_per_uv = 0;
     std::shared_ptr<const StaticMesh> source;
     ~MeshObject() {
         if (vao)
@@ -556,6 +563,7 @@ glm::vec4 finish_layer(const StaticFinish& f) {
 
 struct Prepared {
     glm::vec4 finish{};
+    SurfaceStateModel::Grain grain = SurfaceStateModel::Grain::None;
     MeshObject* mesh;
     std::array<Binding, kStaticTextureCount> bindings{};
     LibraryObject* library = nullptr;
@@ -576,6 +584,51 @@ void glass_parameters(ProgramHandle program, const StaticMaterial& material) {
     set_uniform(
         program, "u_attenuation", glm::vec3(glm::make_vec3(volume.attenuation_color.data())));
     set_uniform(program, "u_roughnessFactor", Value(material.roughness));
+}
+
+// The four close-up relief tiles, one array layer each.
+GLuint make_grain_tiles() {
+    using namespace SurfaceStateModel;
+    GLuint name = 0;
+    glCreateTextures(GL_TEXTURE_2D_ARRAY, 1, &name);
+    Require(name != 0, "Grain tile allocation failed");
+    Gl::label_gl_object(GL_TEXTURE, name, "props.grain");
+    glTextureStorage3D(name,
+                       std::bit_width(static_cast<unsigned>(kGrainSide)),
+                       GL_RGBA8,
+                       kGrainSide,
+                       kGrainSide,
+                       static_cast<GLsizei>(kGrains.size()));
+    for (std::size_t layer = 0; layer < kGrains.size(); ++layer) {
+        const auto texels = GrainTile(static_cast<Grain>(layer));
+        glTextureSubImage3D(name,
+                            0,
+                            0,
+                            0,
+                            static_cast<GLint>(layer),
+                            kGrainSide,
+                            kGrainSide,
+                            1,
+                            GL_RGBA,
+                            GL_UNSIGNED_BYTE,
+                            texels.data());
+    }
+    glGenerateTextureMipmap(name);
+    glTextureParameteri(name, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glTextureParameteri(name, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTextureParameteri(name, GL_TEXTURE_WRAP_S, GL_REPEAT);
+    glTextureParameteri(name, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    return name;
+}
+
+void upload_grain(ProgramHandle program, const SurfaceStateModel::DetailParameters& grain) {
+    set_uniform(
+        program,
+        "u_grainDetail",
+        glm::vec4(grain.layer, grain.repeats_per_metre, grain.normal_scale, grain.roughness_scale));
+    set_uniform(program,
+                "u_grainRelief",
+                glm::vec4(grain.mip_bias, grain.height_uv, grain.steps, grain.fade));
 }
 
 void submit(const auto& batch,
@@ -721,6 +774,14 @@ void submit(const auto& batch,
 
 struct StaticResources::Storage {
     TextureObject white;
+    GLuint grain_tiles = 0; // Made for the first close-up cloth, wood, hide or stone draw.
+    Storage() = default;
+    Storage(const Storage&) = delete;
+    Storage& operator=(const Storage&) = delete;
+    ~Storage() {
+        if (grain_tiles)
+            glDeleteTextures(1, &grain_tiles);
+    }
     std::vector<TextureDemand*> requests;
     TextureResidency residency;
     std::map<std::string_view, MeshObject> meshes;
@@ -768,6 +829,7 @@ struct StaticResources::Storage {
         auto& result = meshes.try_emplace(mesh->identity).first->second;
         if (!result.source) {
             validate_mesh(*mesh);
+            result.metres_per_uv = MetresPerUv(*mesh);
             result.source = mesh;
         } else {
             const auto& old = *result.source;
@@ -919,6 +981,7 @@ struct StaticResources::Storage {
             auto& item = prepared.emplace_back();
             item.finish = finish_layer(draw.material->finish);
             item.mesh = mesh_for(draw.mesh);
+            item.grain = SurfaceStateModel::GrainFor(draw.material_id);
             if (draw.material->library) {
                 item.library = library_for(*draw.material);
                 continue;
@@ -1073,6 +1136,7 @@ bool Gl::draw_static(const StaticBatch& batch) {
 
     // Both arrays stay bound across ordinary draws and changes of material index.
     const LibraryObject* bound = nullptr;
+    bool grain_bound = false;
     for (size_t i = 0; i < draws.size(); ++i) {
         if (draws[i].material->alpha_mode == StaticAlphaMode::Blend)
             continue;
@@ -1086,6 +1150,18 @@ bool Gl::draw_static(const StaticBatch& batch) {
             glBindSampler(data_unit, 0);
             bound = library;
         }
+        const auto grain = SelectStaticGrain(draws[i],
+                                             storage.prepared[i].grain,
+                                             storage.prepared[i].mesh->metres_per_uv,
+                                             view.eye());
+        if (grain.layer >= 0 && !grain_bound) {
+            if (!storage.grain_tiles)
+                storage.grain_tiles = make_grain_tiles();
+            glBindTextureUnit(grain_unit, storage.grain_tiles);
+            glBindSampler(grain_unit, 0);
+            grain_bound = true;
+        }
+        upload_grain(program, grain);
         submit(batch,
                draws[i],
                storage.prepared[i],

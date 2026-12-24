@@ -17,13 +17,8 @@ struct StaticFinishLod {
 
 // Evaluate per submission, even for a cached snapshot. Distance to the nearest
 // point keeps a large ruin detailed when the camera is close to just one wall.
-[[nodiscard]] inline StaticFinishLod SelectStaticFinish(const StaticDraw& draw,
-                                                        const std::array<float, 3>& eye) {
-    if (!draw.material)
-        return {};
-    const auto kind = draw.material->finish.kind;
-    if (kind != StaticFinishKind::Brushed && kind != StaticFinishKind::Pearl)
-        return {kind, 1};
+[[nodiscard]] inline SurfaceStateModel::SurfaceView SurfaceViewOf(const StaticDraw& draw,
+                                                                  const std::array<float, 3>& eye) {
     const auto& bounds = draw.world_bounds;
     double squared = 0;
     for (std::size_t axis = 0; axis < eye.size(); ++axis) {
@@ -31,10 +26,18 @@ struct StaticFinishLod {
             {0.0, bounds.minimum.at(axis) - eye.at(axis), eye.at(axis) - bounds.maximum.at(axis)});
         squared += delta * delta;
     }
-    using namespace SurfaceStateModel;
-    const SurfaceView view{
-        static_cast<float>(std::sqrt(squared)), draw.lod_level, draw.merged_proxy};
-    const float scale = Fade(view, kFinishEnd);
+    return {static_cast<float>(std::sqrt(squared)), draw.lod_level, draw.merged_proxy};
+}
+
+[[nodiscard]] inline StaticFinishLod SelectStaticFinish(const StaticDraw& draw,
+                                                        const std::array<float, 3>& eye) {
+    if (!draw.material)
+        return {};
+    const auto kind = draw.material->finish.kind;
+    if (kind != StaticFinishKind::Brushed && kind != StaticFinishKind::Pearl)
+        return {kind, 1};
+    const float scale =
+        SurfaceStateModel::Fade(SurfaceViewOf(draw, eye), SurfaceStateModel::kFinishEnd);
     if (scale > 0)
         return {kind, scale};
     // Both base models keep authored roughness, metalness and F0.

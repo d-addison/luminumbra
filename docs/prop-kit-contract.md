@@ -1818,6 +1818,14 @@ Fade with a smooth cubic between the distance limits. Static submissions
 measure to the nearest point of the world bounds. They scale the existing
 brushed and pearl strengths and select polished and glossy respectively at
 the cutoff, on merged proxies or from LOD2. The base roughness, metalness
-and dielectric F0 remain available. The additional grain and metallic film
-interfaces are reference contracts. The shipping shader programs retain
-their existing bindings and exclusive finish tags.
+and dielectric F0 remain available.
+
+`static_asset.frag` samples grain on unit 15 as `u_grain`. The engine generates
+the four tiles in `rendering/kit/GrainTiles.h`, so kits ship none. The words of
+the material ID choose the tile: `wood`, `stone`, `cloth`, `leather` and close
+relatives such as `oak` or `linen`. Other IDs take no grain.
+`rendering/static_scene/StaticGrain.h` measures metres per UV unit from the
+mesh, so grain keeps its real size on any chart. A mesh without UVs takes none.
+
+The metallic film interface is a reference contract. The shipping shader
+programs retain their exclusive finish tags.

@@ -6842,6 +6842,16 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         shader = read(ROOT / "res/shaders/g_buffer.frag")
         self.assertRegex(shader, r"if \(u_alphaTest == 0 &&\s+propContact\(")
 
+    def test_grain_is_set_on_every_solid_static_draw(self):
+        source = read(ROOT / "src/luminumbra_client/rendering/rhi/gl/StaticDraw.cpp")
+        solid = source[source.index("const LibraryObject* bound = nullptr;"):]
+        solid = solid[:solid.index("++batch.stats.draws;")]
+        # Unconditional, so one draw's grain never carries over to the next.
+        self.assertRegex(solid, r"\n        upload_grain\(program, grain\);\n        submit\(batch,")
+        self.assertLess(solid.index("glBindTextureUnit(grain_unit"), solid.index("upload_grain("))
+        restore = block(source, "~GlState()")
+        self.assertIn("GL_TEXTURE0 + grain_unit", restore)
+
     def test_live_prop_fire_reaches_cached_instances(self):
         source = read(ROOT / "src/luminumbra_client/rendering/passes/GBufferPass.cpp")
         refresh = block(source, "void GBufferPass::refresh_prop_fire(")

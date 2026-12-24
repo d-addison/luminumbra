@@ -142,22 +142,35 @@ void main() {
     // Derive tangent orientation from the compiler-selected RAW UVs. Texture
     // offset/rotation/scale only controls sampling, never the surface tangent basis.
     float texelLength = 1.0;
-    if (u_hasNormal != 0) {
-        vec3 tangentNormal = (sharedTile ? libraryMap(u_matlibData, 2 * entry)
-                                         : texture(u_normalMap, sampleUv(2)).xyz) * 2.0 - 1.0;
-        // BC5 kit normals store XY only, so their rebuilt Z is unit length and
-        // only the screen-space term of specular AA widens them.
-        if (!sharedTile && u_hasNormal == 2)
-            tangentNormal.z = sqrt(max(0.0, 1.0 - dot(tangentNormal.xy, tangentNormal.xy)));
-        // Mip-filtered normals shorten where texels disagree (Toksvig).
-        texelLength = length(tangentNormal);
-        tangentNormal.xy *= u_normalScale;
+    float baseRoughness = mr.g * u_roughnessFactor;
+    bool grained = u_grainDetail.x >= 0.0 && u_grainRelief.w > 0.0;
+    if (u_hasNormal != 0 || grained) {
+        vec3 tangentNormal = vec3(0.0, 0.0, 1.0);
+        if (u_hasNormal != 0) {
+            tangentNormal = (sharedTile ? libraryMap(u_matlibData, 2 * entry)
+                                        : texture(u_normalMap, sampleUv(2)).xyz) * 2.0 - 1.0;
+            // BC5 kit normals store XY only, so their rebuilt Z is unit length and
+            // only the screen-space term of specular AA widens them.
+            if (!sharedTile && u_hasNormal == 2)
+                tangentNormal.z = sqrt(max(0.0, 1.0 - dot(tangentNormal.xy, tangentNormal.xy)));
+            // Mip-filtered normals shorten where texels disagree (Toksvig).
+            texelLength = length(tangentNormal);
+            tangentNormal.xy *= u_normalScale;
+        }
         vec3 dp1 = dFdx(worldPosition), dp2 = dFdy(worldPosition);
         vec2 duv1 = dFdx(rawUv), duv2 = dFdy(rawUv);
         vec3 p2 = cross(dp2, normal), p1 = cross(normal, dp1);
         vec3 tangent = p2 * duv1.x + p1 * duv2.x;
         vec3 bitangent = p2 * duv1.y + p1 * duv2.y;
         float extent = max(dot(tangent, tangent), dot(bitangent, bitangent));
+        if (grained) {
+            vec3 toEye = transpose(u_normalView) * -normalize(viewPosition);
+            float across = max(dot(tangent, tangent), 1e-24), along = max(dot(bitangent, bitangent), 1e-24);
+            vec3 tangentView = vec3(dot(toEye, tangent) * inversesqrt(across),
+                                    dot(toEye, bitangent) * inversesqrt(along), dot(toEye, normal));
+            applyGrain(u_grain, u_grainDetail, u_grainRelief, rawUv, tangentView, tangentNormal,
+                       baseRoughness);
+        }
         if (extent > 1e-12) {
             float scale = inversesqrt(extent);
             vec3 mapped = tangent * tangentNormal.x * scale
@@ -168,8 +181,8 @@ void main() {
     if (u_doubleSided != 0 && !gl_FrontFacing) normal = -normal;
     // Specular AA: widen roughness by the normal variance inside the pixel.
     // Derivatives run before the alpha-mask discard so the quad stays complete.
-    float roughness = filteredRoughness(mr.g * u_roughnessFactor, normal, texelLength,
-                                        u_hasNormal != 0);
+    float roughness = filteredRoughness(baseRoughness, normal, texelLength,
+                                        u_hasNormal != 0 || grained);
     vec3 worldDx = dFdx(worldPosition), worldDy = dFdy(worldPosition);
     gPosition = viewPosition;
     gNormalMaterial = vec4(octahedral(normalize(u_normalView * normal)) * .5 + .5, 0.0, 0.0);
