@@ -24,6 +24,10 @@ struct EngineConfig {
     int seed = 0;
     // The host generates every chunk column within this distance of the origin, at most 8.
     int chunk_radius = 1;
+    // Optional game package. game_config has the systems.json shape and changes only what it
+    // names. The folder is below content_root and is part of the preset identity.
+    std::filesystem::path game_config;
+    std::string structures_folder = "common/structures";
 };
 
 struct EngineState {
@@ -32,6 +36,7 @@ struct EngineState {
     std::uint64_t terrain_hash = 0;
     std::string wind_hash;
     std::string weather_hash;
+    std::string config_hash; // simulation settings, including the game package
 };
 
 // Runs terrain, wind, weather and physics without a game, a window or a save. Content that

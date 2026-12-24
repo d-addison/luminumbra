@@ -2117,7 +2117,8 @@ GameSession::WorldPreparationOptions GameSession::CaptureWorldPreparationOptions
             .container_tables = m_containerTables,
             .rock_fields = m_rockFieldSource,
             .rock_kit_required = m_rockKitRequired,
-            .fractures = m_destruction.fracture_library()};
+            .fractures = m_destruction.fracture_library(),
+            .content_roots = m_contentRoots};
 }
 
 std::vector<IVec3> GameSession::TakeInitialChunkLoadList() {
@@ -2150,6 +2151,7 @@ bool GameSession::AdoptPreparedWorld(const std::shared_ptr<WorldPreparation>& pr
     const auto& options = prepared->options;
     if (options.root_path != m_rootPath || options.configured_save_root != GetSaveRootPath() ||
         options.required_assets != m_requiredClientAssets ||
+        options.content_roots != m_contentRoots ||
         options.fractures != m_destruction.fracture_library() ||
         options.active_regions != m_activeRegionsEnabled ||
         options.regional_water != RegionalWaterEnabled() ||
@@ -2951,6 +2953,22 @@ void GameSession::ApplySystemConfig(const luminumbra::core::SystemConfig& config
     SetReproductionTuning(luminumbra::ai::ResolveReproductionTuning(config));
     SetCircadianAmplitude(luminumbra::ai::ResolveCircadianAmplitude(config));
     SetPlantMutationRate(luminumbra::ai::ResolvePlantMutationRate(config));
+}
+
+bool GameSession::SetGamePackage(const GamePackage& package, std::string& error) {
+    if (m_worldSystem) {
+        error = "A game package must be registered before a world is open.";
+        return false;
+    }
+    if (!package.config.empty()) {
+        auto config = m_appliedSystemConfig;
+        if (!config.ApplyGamePackage(package.config, error))
+            return false;
+        ApplySystemConfig(config);
+    }
+    m_contentRoots = package.content_roots;
+    error.clear();
+    return true;
 }
 
 void GameSession::SetReproductionTuning(const luminumbra::ai::ReproductionTuning& tuning) {
@@ -4206,11 +4224,12 @@ WorldConfigValidationResult
 GameSession::ValidateWorldConfig(const std::string& root_path,
                                  const std::string& worldType,
                                  const std::vector<std::filesystem::path>& required_assets,
-                                 const std::stop_token& stop) {
+                                 const std::stop_token& stop,
+                                 const WorldgenContentRoots& content_roots) {
     auto result = ValidateWorldConfigInputs(root_path, worldType, required_assets);
     if (result.ok) {
-        const TerrainPresetLoadResult preset =
-            LoadTerrainPreset(result.preset_path, RuntimeRoot(root_path) / "data", stop);
+        const TerrainPresetLoadResult preset = LoadTerrainPreset(
+            result.preset_path, RuntimeRoot(root_path) / "data", content_roots, stop);
         if (!preset.ok) {
             for (const std::string& error : preset.errors) {
                 AddValidationError(result, error);
@@ -4372,7 +4391,8 @@ GameSession::PrepareWorldCreation(const WorldPreparationOptions& options,
                                                          RuntimeRoot(options.root_path) / "data",
                                                          options.active_regions,
                                                          prepared->policy,
-                                                         stop);
+                                                         stop,
+                                                         options.content_roots);
     if (!preset.ok) {
         prepared->error = preset.errors.empty() ? "Invalid world preset." : preset.errors.front();
         for (const std::string& error : preset.errors) {
@@ -4665,7 +4685,8 @@ GameSession::PrepareWorldLoad(const WorldPreparationOptions& options,
                                                          RuntimeRoot(options.root_path) / "data",
                                                          options.active_regions,
                                                          prepared->policy,
-                                                         stop);
+                                                         stop,
+                                                         options.content_roots);
     if (!preset.ok) {
         prepared->error = preset.errors.empty() ? "Invalid world preset." : preset.errors.front();
         for (const std::string& error : preset.errors) {

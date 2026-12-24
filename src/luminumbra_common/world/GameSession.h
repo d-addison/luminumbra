@@ -168,6 +168,13 @@ struct PersistenceStatus {
 
 namespace body = ::luminumbra::body;
 
+// What a game adds to the engine's defaults for one session. An empty package is the
+// composed layout with no extra configuration.
+struct GamePackage {
+    std::filesystem::path config; // empty: no configuration layer
+    WorldgenContentRoots content_roots;
+};
+
 class GameSession : public Systems::RegionalFieldSource {
 public:
     // Test overrides for individual authority consumers. Production selects the
@@ -300,6 +307,7 @@ public:
         RockFieldSource rock_fields{};
         bool rock_kit_required = false;
         Destruction::FractureLibrary fractures{};
+        WorldgenContentRoots content_roots{};
     };
     struct WorldPreparation;
     WorldPreparationOptions CaptureWorldPreparationOptions() const;
@@ -439,7 +447,8 @@ public:
     ValidateWorldConfig(const std::string& root_path,
                         const std::string& worldType,
                         const std::vector<std::filesystem::path>& required_assets = {},
-                        const std::stop_token& stop = {});
+                        const std::stop_token& stop = {},
+                        const WorldgenContentRoots& content_roots = {});
 
     // Registers the caller's required runtime assets (relative to the root
     // path) checked by CreateWorld/LoadWorld validation. The client populates
@@ -605,6 +614,13 @@ public:
     // catch). Defaults to the compiled constants -> byte-identical until a caller overrides it from
     // SystemConfig sim.ecology (ai::ResolveEcologyTuning). Set once after construction.
     void ApplySystemConfig(const luminumbra::core::SystemConfig& config);
+    // Register the game before opening a world. Its configuration layer goes over the last
+    // ApplySystemConfig value, so call that first. A bad file, or a call while a world is
+    // open, is refused and changes nothing.
+    [[nodiscard]] bool SetGamePackage(const GamePackage& package, std::string& error);
+    [[nodiscard]] const WorldgenContentRoots& ContentRoots() const {
+        return m_contentRoots;
+    }
     // The configuration most recently given to ApplySystemConfig (Defaults before any call).
     // Peers that must agree on the effective simulation configuration forward this value.
     [[nodiscard]] const luminumbra::core::SystemConfig& AppliedSystemConfig() const {
@@ -1552,6 +1568,7 @@ private:
     bool m_restoredWorldSnapshot = false;
     std::optional<std::vector<IVec3>> m_preparedInitialChunks;
     std::vector<std::filesystem::path> m_requiredClientAssets;
+    WorldgenContentRoots m_contentRoots;
 
     // Convert string seed to numeric seed
     static uint32_t StringToSeed(const std::string& seedStr);

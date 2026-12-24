@@ -104,6 +104,7 @@ struct TerrainPresetExtras {
 struct WorldgenContentRoots {
     std::string structures = "common/structures";
     std::string species = "common/creatures/species"; // empty: the game has no species
+    bool operator==(const WorldgenContentRoots&) const = default;
 };
 
 struct TerrainPresetLoadResult {

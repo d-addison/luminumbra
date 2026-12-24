@@ -1408,6 +1408,12 @@ shape, limited to `sim` and `render`, and changes only what it names. Unknown
 names, wrong types and unreadable files are refused with the config unchanged.
 Player settings stay in their own layer.
 
+Hosts take the same choices as fields. `EngineConfig` and `SessionPaths` have
+an optional `game_config` file and a `structures_folder`. `SessionPaths` also
+has a `species_folder`, because only a game session can run species. Inside the engine, call `GameSession::SetGamePackage` after
+`ApplySystemConfig` and before a world is open. Leave them alone to run
+without a game. `EngineState::config_hash` shows the resolved settings.
+
 `LoadTerrainPreset` and `LoadTerrainPresetFromJson` accept
 `WorldgenContentRoots`, the folders below the data root that hold the game's
 structures and species. The folder names are part of the preset identity, so a
