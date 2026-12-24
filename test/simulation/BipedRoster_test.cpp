@@ -16,6 +16,8 @@
 #include <cstdlib>
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace {
 namespace body = luminumbra::body;
@@ -186,5 +188,49 @@ TEST(BipedRoster, ServerRunsGaitAndJumpForPlayerAndNpc) {
     EXPECT_GT(state(kPlayer).velocity_mm_s[1], 4000);
     EXPECT_EQ(state(kPlayer).support.kind, body::SupportKind::None);
     EXPECT_LT(state(kPlayer).stamina, stamina);
+}
+
+TEST(BipedRoster, AMissedTickHoldsTheBodyAndLeavesItSteppable) {
+    Luminumbra::TestSupport::HeadlessRoot root;
+    const auto policy = Policy();
+    ASSERT_NE(policy, nullptr);
+    Runner runner(Config(root.root_string(), policy));
+    ASSERT_TRUE(runner.Boot()) << runner.GetBootError();
+    auto& session = *runner.Session();
+    ASSERT_EQ(runner.RunFixedTicks(30).ticks_executed, 30u);
+    const auto* entry = session.BodyRoster().Find(kPlayer);
+    const auto before = entry->ledger.state();
+    ASSERT_EQ(session.BodyTrace().view_unavailable, 0u);
+
+    // The reserved view is not frozen yet, so this gather replaces it and
+    // nobody can step in that tick.
+    std::vector<std::uint64_t> ticks;
+    bool spoil = true;
+    session.SetBodyTickHooks(
+        {[&](std::uint64_t tick) {
+             ticks.push_back(tick);
+             if (!std::exchange(spoil, false))
+                 return;
+             body::CandidateSet scene;
+             body::WorkBudget work;
+             (void)session.GatherBodyScene(body::PathBoxOf(before, policy->stances.sets[0], 500),
+                                           scene,
+                                           work,
+                                           runner.Avatars().front().position);
+         },
+         [&](std::uint64_t tick) {
+             EXPECT_EQ(session.BodyRoster().Find(kPlayer)->ledger.state().tick, tick);
+         }});
+    ASSERT_EQ(runner.RunFixedTicks(1).ticks_executed, 1u);
+    EXPECT_EQ(session.BodyTrace().view_unavailable, 1u);
+    EXPECT_EQ(entry->ledger.state().tick, before.tick + 1);
+    EXPECT_EQ(entry->ledger.state().position_mm, before.position_mm);
+
+    const auto published = session.BodyTrace().published_steps;
+    ASSERT_EQ(runner.RunFixedTicks(1).ticks_executed, 1u);
+    EXPECT_EQ(session.BodyTrace().published_steps, published + 1);
+    EXPECT_EQ(entry->ledger.state().tick, before.tick + 2);
+    EXPECT_EQ(ticks, (std::vector<std::uint64_t>{before.tick + 1, before.tick + 2}));
+    session.SetBodyTickHooks({});
 }
 } // namespace

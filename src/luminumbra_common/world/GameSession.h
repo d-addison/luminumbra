@@ -39,6 +39,7 @@
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <functional>
 #include <optional>
 #include <set>
 #include <span>
@@ -955,6 +956,22 @@ public:
     // body has a policy, so no key can ever gain a second motion writer.
     bool ComposeBiped(const body::BodyKey& key,
                       std::shared_ptr<const luminumbra::game::BipedPolicy> policy);
+    // Presentation and input callbacks of a local host, run on the tick thread
+    // around each roster step. `before` may admit the tick's intent. `after`
+    // reads the settled states and may gather cover from the tick's own view.
+    // Neither may add or remove bodies.
+    struct BodyTickHooks {
+        std::function<void(std::uint64_t)> before;
+        std::function<void(std::uint64_t)> after;
+    };
+    void SetBodyTickHooks(BodyTickHooks hooks);
+    // Collision near `box` for a caller outside the roster step. The live tick
+    // view answers first; with `anchor` set an uncovered box reserves its own
+    // view there. The next tick reserves again. False leaves `out` faulted.
+    bool GatherBodyScene(const body::PathBox& box,
+                         body::CandidateSet& out,
+                         body::WorkBudget& budget,
+                         const std::optional<Vec3>& anchor = std::nullopt);
     // Queues a rigid-update impulse produced during `produced_tick`; it applies at
     // the next step, once.
     bool QueueBodyImpulse(const body::BodyKey& key,
@@ -1309,12 +1326,16 @@ private:
     std::vector<body::BodyKey> m_bodyViewOwners;             // key order of the live reservation
     body::BodyStepResult m_lastBodyStep;
     BodyHostTrace m_bodyTrace;
+    BodyTickHooks m_bodyTickHooks;
+    void HoldUnsteppedBipeds(std::uint64_t tick);
     bool PrepareLegacySimulationCollisions(std::uint64_t tick);
     bool PrepareBodyRosterView(std::uint64_t tick);
     // Steps every creature avatar that no shared body owns. A session without
     // physics has none.
     void StepCreaturePhysicsAvatars(const luminumbra::ai::CreatureTickAdmission* admission);
     void StepBodyRoster(std::uint64_t tick, const luminumbra::ai::CreatureTickAdmission* admission);
+    void StepReadyBodies(std::uint64_t tick,
+                         const luminumbra::ai::CreatureTickAdmission* admission);
     [[nodiscard]] const BodyParticipant* FindBodyParticipant(const body::BodyKey& key) const;
     RegionInputRejections m_regionInputRejections;
     void LatchRegionFault(std::uint64_t tick, const std::string& message);

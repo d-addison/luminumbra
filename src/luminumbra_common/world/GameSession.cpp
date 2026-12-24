@@ -6207,11 +6207,72 @@ void GameSession::StepCreaturePhysicsAvatars(
     }
 }
 
+void GameSession::SetBodyTickHooks(BodyTickHooks hooks) {
+    m_bodyTickHooks = std::move(hooks);
+}
+
+bool GameSession::GatherBodyScene(const body::PathBox& box,
+                                  body::CandidateSet& out,
+                                  body::WorkBudget& budget,
+                                  const std::optional<Vec3>& anchor) {
+    out.count = 0;
+    out.fault = body::SweepFault::UnknownGeometry;
+    if (!m_physicsSystem) {
+        return false;
+    }
+    body::GatherBox gather;
+    gather.min = MillimetresToMetres(box.min_mm);
+    gather.max = MillimetresToMetres(box.max_mm);
+    if (m_bodyView && m_physicsSystem->collision_lease_valid(m_bodyView->lease) &&
+        Systems::gather_sweep_candidates(
+            *m_physicsSystem, m_bodyView->lease, gather, out, budget) == body::SweepFault::None) {
+        return true;
+    }
+    if (!anchor) {
+        return false;
+    }
+    // Tick zero never belongs to a roster step, so this view cannot be reused as one.
+    const body::OwnerRequest owner{0, *anchor};
+    m_bodyViewOwners.clear();
+    out.count = 0;
+    out.fault = body::SweepFault::UnknownGeometry;
+    return ReserveBodyView(0, {&owner, 1}).ok() && FreezeBodyView() == body::Refusal::None &&
+           Systems::gather_sweep_candidates(
+               *m_physicsSystem, m_bodyView->lease, gather, out, budget) == body::SweepFault::None;
+}
+
+// A composed biped that did not step this tick keeps its place, consumes its
+// input and stays steppable. Without this one unreadable tick would leave its
+// ledger behind the session clock for good.
+void GameSession::HoldUnsteppedBipeds(std::uint64_t tick) {
+    for (const auto& participant : m_bodyParticipants) {
+        auto* entry = participant.biped ? m_bodyRoster.Find(participant.key) : nullptr;
+        if (!entry || entry->ledger.next_tick() != tick) {
+            continue;
+        }
+        auto held = entry->ledger.Resolve(
+            [](const body::LegalityQuery&) { return body::LegalityVerdict::Wait(); });
+        (void)entry->ledger.Commit(std::move(held));
+    }
+}
+
 void GameSession::StepBodyRoster(std::uint64_t tick,
                                  const luminumbra::ai::CreatureTickAdmission* admission) {
     if (m_bodyRoster.empty()) {
         return;
     }
+    if (m_bodyTickHooks.before) {
+        m_bodyTickHooks.before(tick);
+    }
+    StepReadyBodies(tick, admission);
+    HoldUnsteppedBipeds(tick);
+    if (m_bodyTickHooks.after) {
+        m_bodyTickHooks.after(tick);
+    }
+}
+
+void GameSession::StepReadyBodies(std::uint64_t tick,
+                                  const luminumbra::ai::CreatureTickAdmission* admission) {
     ++m_bodyTrace.dispatches;
     const auto dt = m_simulationClock.fixed_dt();
     // The read point: the rigid step has run, so the explicit solids freeze now.
