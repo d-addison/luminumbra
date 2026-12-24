@@ -1906,6 +1906,11 @@ public:
                                   const std::filesystem::path& normal_path,
                                   int& albedo_layer_out,
                                   int& normal_layer_out);
+    using SkinnedTextureFiles = Rhi::SceneTextures::SkinnedTextureFiles;
+    // Loads one pair per model: set i fills layers 2i and 2i + 1, which
+    // SkinnedMeshComponent::textureSet selects. Returns false if any file did not
+    // load; its layer keeps the flat fallback.
+    bool load_skinned_texture_sets(const std::vector<SkinnedTextureFiles>& sets);
 
     // Keep the qualified name used by the mesh and impostor hosts.
     using StaticModelTex = Luminumbra::Rendering::StaticModelTex;

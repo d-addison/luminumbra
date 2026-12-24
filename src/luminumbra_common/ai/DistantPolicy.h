@@ -75,7 +75,7 @@ public:
     TryAdd(DistantPopulation& counts, std::uint16_t species, std::int32_t x, std::int32_t z) const;
 
     // Absent keeps manual admission. An explicit empty list requests notifications only.
-    static constexpr std::uint32_t kMaxFounders = 8;
+    static constexpr std::uint32_t kMaxFounders = 32;
     using FounderList = std::vector<std::uint16_t>;
     [[nodiscard]] const std::optional<FounderList>& Founders() const {
         return m_founders;

@@ -303,9 +303,9 @@ struct WorldDressingPending {
     const void* world = nullptr; // identity guard: consume only for the world computed
     Luminumbra::Client::WorldDressingResult result;
     std::size_t wildlife_done = 0;
-    int creatures_spawned = 0; // Kind::Creature consumed (the legacy wlSpawned log)
-    bool synchronous = false;  // capture/scenario: consume everything on one frame
-    bool wildlife_ok = false;  // interactive play + roster + rig loaded (gates spawn/colony/log)
+    int creatures_spawned = 0;              // Kind::Creature consumed (the legacy wlSpawned log)
+    bool synchronous = false;               // capture/scenario: consume everything on one frame
+    bool wildlife = false;                  // interactive play + roster (gates spawn/colony/log)
     glm::vec3 sun_toward{0.0f, 1.0f, 0.0f}; // dispatch-time sun (palette build + phototropism)
     // render.creature_spawn values resolved at dispatch (consume-side; no RNG involved).
     float pred_speed = 4.0f, prey_speed = 2.6f, init_hunger = 0.2f;
@@ -410,7 +410,7 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
         // WaterHoles in the computation. The EnTT emplaces + physics
         // avatar creation here are main-thread-only — that is why the
         // consume (not the computation) stays on this thread.
-        if (pend.wildlife_ok) {
+        if (pend.wildlife) {
             auto* phys = gameSession->GetPhysicsSystem();
             std::size_t budget = kCreatureBudget;
             while (pend.wildlife_done < pend.result.wildlife.size() && budget-- > 0) {
@@ -502,7 +502,7 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
         // matching the old inline block's single-frame bring-up).
         const bool dressing_complete = pend.wildlife_done == pend.result.wildlife.size();
         if (dressing_complete) {
-            if (pend.wildlife_ok) {
+            if (pend.wildlife) {
                 if (!g_app.worldDressing.regionalWildlife) {
                     LUMINUMBRA_CORE_INFO("Living world: spawned {} skinned, species-varied ambient "
                                          "creatures around spawn",
@@ -2995,15 +2995,15 @@ int main(int argc, char* argv[]) {
                 skinned_albedo_layer,
                 skinned_normal_layer);
         } else if (!scenario_config.active()) {
-            const auto& wildlife = Luminumbra::Client::kWildlifeModels.front();
-            int albedo_layer = -1;
-            int normal_layer = -1;
-            if (!renderPipeline.load_skinned_texture_set(root_dir / wildlife.albedo,
-                                                         root_dir / wildlife.normal,
-                                                         albedo_layer,
-                                                         normal_layer))
-                LUMINUMBRA_CORE_ERROR("Animals will be untextured: cannot load {}",
-                                      wildlife.albedo);
+            // Table problems are reported when the library loads the same file.
+            Luminumbra::Client::WildlifeTable table;
+            std::vector<std::string> errors;
+            Luminumbra::Client::ReadWildlifeTable(root_dir, table, errors);
+            std::vector<Luminumbra::Rendering::RenderPipeline::SkinnedTextureFiles> sets;
+            for (const auto& model : table.models)
+                sets.push_back({root_dir / model.albedo, root_dir / model.normal});
+            if (!renderPipeline.load_skinned_texture_sets(sets))
+                LUMINUMBRA_CORE_ERROR("Some animals will be untextured");
         }
         return 0;
     };
@@ -6891,8 +6891,11 @@ int main(int argc, char* argv[]) {
                         // world_hash is the server's and is unaffected. Skipped in
                         // capture/scenario modes (they own their own creature handling).
                         const bool legacy_interactive_play =
-                            !scenario_config.active() && !g_app.capture.timelapse_creatures &&
-                            (g_app.capture.timelapse_frames == 0 || g_app.capture.timelapse_living);
+                            Luminumbra::Client::WantsAmbientWildlife(
+                                {.scenario = scenario_config.active(),
+                                 .timelapse_creatures = g_app.capture.timelapse_creatures,
+                                 .timelapse_frames = g_app.capture.timelapse_frames,
+                                 .timelapse_living = g_app.capture.timelapse_living});
                         const bool interactive_play =
                             g_app.capture.feature_policy
                                 .Apply(CaptureGameplayFeatures{.ambient_animals =
@@ -6903,21 +6906,29 @@ int main(int argc, char* argv[]) {
                         pending->world = ws;
                         pending->sun_toward = sunToward;
                         pending->synchronous = CompleteWorldDressing(g_app, scenario_config);
-                        // One-time skinned rig load (file IO — never the slow part). The
-                        // wildlife placements are only computed when the rig is usable.
-                        if (interactive_play && g_app.hud.creatureSpecies.size() > 0) {
-                            pending->wildlife_ok = Luminumbra::Client::LoadWildlifeRig(
-                                root_dir,
-                                Luminumbra::Client::kWildlifeModels.front(),
-                                g_app.worldDressing.wildlife);
+                        pending->wildlife =
+                            interactive_play && g_app.hud.creatureSpecies.size() > 0;
+                        g_app.worldDressing.ambientWildlife = pending->wildlife;
+                        // One-time model load (file IO — never the slow part). Failure costs
+                        // the drawing, never the animals themselves.
+                        if (pending->wildlife && g_app.worldDressing.wildlife.empty()) {
+                            // Living animals point into the library: load it only once.
+                            auto& library = g_app.worldDressing.wildlife;
+                            std::vector<std::string> errors;
+                            const bool loaded = Luminumbra::Client::LoadWildlife(
+                                root_dir, g_app.hud.creatureSpecies, library, errors);
+                            for (const auto& error : errors)
+                                LUMINUMBRA_CORE_ERROR("Animal models: {}", error);
+                            if (!loaded)
+                                LUMINUMBRA_CORE_ERROR("Animals will not be drawn");
                         }
                         Luminumbra::Client::WorldDressingParams dparams;
                         dparams.anchor_x = anchor.x;
                         dparams.anchor_z = anchor.z;
                         g_app.worldDressing.regionalWildlife =
-                            pending->wildlife_ok && UsesRegionalWildlife(*gameSession);
+                            pending->wildlife && UsesRegionalWildlife(*gameSession);
                         dparams.compute_wildlife =
-                            pending->wildlife_ok && !g_app.worldDressing.regionalWildlife;
+                            pending->wildlife && !g_app.worldDressing.regionalWildlife;
                         {
                             // Full control: ambient spawn count/speeds from systems.json
                             // render.creature_spawn (client-only; compiled defaults when
@@ -7352,8 +7363,7 @@ int main(int argc, char* argv[]) {
                     //  re-bake the creature markers from the live (just-ticked) positions
                     // so the ecology timelapse shows them actually moving each frame.
                     // Animals of normal play; empty in scenarios, which own their creatures.
-                    const bool ambient_wildlife =
-                        !g_app.worldDressing.wildlife.skeleton.joints.empty();
+                    const bool ambient_wildlife = g_app.worldDressing.ambientWildlife;
                     if (g_app.capture.timelapse_creatures || ambient_wildlife) {
                         // Newborn offspring start bodyless; give them avatar bodies so they
                         // collide with the terrain (no more walking through mountains).
@@ -7375,8 +7385,11 @@ int main(int argc, char* argv[]) {
                                 g_app.worldDressing.wildlife,
                                 g_app.worldDressing.wildlifeCursor);
                         }
-                        Luminumbra::Client::UpdateWildlifePresentation(wreg,
-                                                                       static_cast<float>(wdt));
+                        Luminumbra::Client::UpdateWildlifePresentation(
+                            wreg,
+                            static_cast<float>(wdt),
+                            g_camera->Position,
+                            &g_app.worldDressing.wildlifeContacts);
                         g_app.foragers.antTime += wdt;
                         Luminumbra::Client::UpdateAntMarkers(renderPipeline.small_fauna(),
                                                              *gameSession,

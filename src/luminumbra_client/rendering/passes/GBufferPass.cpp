@@ -299,6 +299,14 @@ glm::vec4 DrawMorphWeights(const Mesh& mesh,
     }
     return result;
 }
+
+// The camera and the shadow of one actor must agree on where it stands.
+glm::mat4 SkinnedModel(const Components::TransformComponent& transform,
+                       const Components::SkinnedMeshComponent& mesh) {
+    glm::mat4 model = glm::translate(glm::mat4(1.0f), transform.position);
+    model *= glm::mat4_cast(transform.rotation) * mesh.drawOffset;
+    return glm::scale(model, transform.scale);
+}
 } // namespace
 
 bool GBufferPass::aiming_down_sights() const {
@@ -3238,6 +3246,90 @@ void GBufferPass::draw_shadow_casters(const glm::mat4& light_space) {
                                                                 ranges});
 }
 
+void GBufferPass::prepare_creature_casters(const RenderContext& ctx,
+                                           entt::registry& registry,
+                                           bool enabled) {
+    namespace anim = luminumbra::animation;
+    m_creatureCasters.clear();
+    if (!enabled || !ctx.camera || ctx.frozen_replay || !m_palette.handle() || !m_bodyShader ||
+        !m_bodyShader->IsValid()) {
+        return;
+    }
+    const auto view = registry.view<const Components::TransformComponent,
+                                    const Components::SkinnedMeshComponent,
+                                    const anim::AnimationPlayerComponent>();
+    for (const auto entity : view) {
+        // A selected body already casts from its own frame.
+        if (m_bodyFrame && entity == m_bodyOwner) {
+            continue;
+        }
+        const auto& transform = view.get<const Components::TransformComponent>(entity);
+        const float distance = glm::distance(ctx.camera->Position, transform.position);
+        if (!(distance <= kTreeCasterMaxDistance)) {
+            continue;
+        }
+        const auto& info = view.get<const Components::SkinnedMeshComponent>(entity);
+        const auto& player = view.get<const anim::AnimationPlayerComponent>(entity);
+        const auto found = m_skinnedMeshCache.find(info.meshPath);
+        const Mesh* mesh = found != m_skinnedMeshCache.end() ? found->second.get() : nullptr;
+        // The caster upload never grows the shared palette buffer.
+        if (!mesh || !mesh->jointCount ||
+            player.palette.size() != static_cast<std::size_t>(mesh->jointCount) * 16 ||
+            player.palette.size() * sizeof(float) > m_palette.capacity_bytes()) {
+            continue;
+        }
+        m_creatureCasters.push_back({.mesh = mesh,
+                                     .level = anim::SelectSkinLod(distance, mesh->skinLods.size()),
+                                     .model = SkinnedModel(transform, info),
+                                     .morph = DrawMorphWeights(*mesh, &player),
+                                     .palette = player.palette,
+                                     .distance = distance});
+    }
+    if (m_creatureCasters.size() > kCreatureCasterBudget) {
+        const auto end =
+            m_creatureCasters.begin() + static_cast<std::ptrdiff_t>(kCreatureCasterBudget);
+        std::ranges::nth_element(m_creatureCasters, end, {}, &CreatureCaster::distance);
+        m_creatureCasters.erase(end, m_creatureCasters.end());
+    }
+}
+
+std::size_t GBufferPass::draw_creature_casters(const glm::mat4& light_space,
+                                               const glm::vec4 (&planes)[6]) {
+    std::size_t submitted = 0;
+    if (m_creatureCasters.empty() || !m_bodyShader) {
+        return submitted;
+    }
+    m_bodyShader->use();
+    for (const auto& creature : m_creatureCasters) {
+        if (InstanceSphereCulled(
+                TransformInstanceSphere(creature.model, creature.mesh->boundingSphere, 1.5f),
+                planes)) {
+            continue;
+        }
+        BodyDrawPlan plan;
+        plan.palette = creature.palette;
+        plan.ranges.front() = {0, creature.mesh->indexCount};
+        const auto* mesh = SkinDrawMesh(creature.mesh, creature.level, plan, m_reducedPalette);
+        if (!mesh) {
+            continue;
+        }
+        const std::array ranges{Rhi::IndexRange{0, mesh->indexCount}};
+        m_bodyShader->setVec4("u_morphWeights", creature.morph);
+        if (Rhi::current_device().graphics().draw_skinned_caster({m_bodyShader->handle(),
+                                                                  mesh->geometry(),
+                                                                  m_palette.handle(),
+                                                                  mesh->indexCount,
+                                                                  mesh->jointCount,
+                                                                  plan.palette,
+                                                                  light_space,
+                                                                  creature.model,
+                                                                  ranges})) {
+            ++submitted;
+        }
+    }
+    return submitted;
+}
+
 void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
                                                const GBufferPassInput& input,
                                                const Rhi::GBufferBegin& stage,
@@ -3316,6 +3408,7 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
 
     int lastMask = LodFade::steps;
     auto& reduced = m_reducedPalette;
+    std::int32_t texture_set = 0; // each set holds an albedo and a normal layer
     for (auto entity : view) {
         auto const& transform = view.get<const Components::TransformComponent>(entity);
         auto const& mesh_info = view.get<const Components::SkinnedMeshComponent>(entity);
@@ -3336,12 +3429,7 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
             basePlan.ranges.front() = {0, base->indexCount};
         }
 
-        glm::mat4 model = glm::translate(glm::mat4(1.0f), transform.position);
-        model *= glm::mat4_cast(transform.rotation) * mesh_info.drawOffset;
-        model = glm::scale(model, transform.scale);
-        if (body) {
-            model = m_bodyFrame->model;
-        }
+        const glm::mat4 model = body ? m_bodyFrame->model : SkinnedModel(transform, mesh_info);
         // Bind-pose bounds share the draw's complete model transform, with
         // the existing animation-sway padding applied to the world radius.
         if (!body &&
@@ -3402,6 +3490,14 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
             const auto morph = DrawMorphWeights(*mesh, &player);
             const auto skeleton = reinterpret_cast<std::uintptr_t>(player.skeleton);
             shader->setVec4("u_morphWeights", morph);
+            if (stage.samples.skin && mesh_info.textureSet != texture_set) {
+                texture_set = mesh_info.textureSet;
+                const auto layer = [&](int first) { // a negative layer means none is loaded
+                    return first < 0 ? first : first + 2 * texture_set;
+                };
+                shader->setInt("u_skinnedAlbedoLayer", layer(ctx.skinned_albedo_layer));
+                shader->setInt("u_skinnedNormalLayer", layer(ctx.skinned_normal_layer));
+            }
             if (!encoder.draw_skinned({pipeline,
                                        mesh->geometry(),
                                        m_palette.handle(),

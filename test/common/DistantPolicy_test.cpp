@@ -1,4 +1,5 @@
 #include "../support/SystemConfigVariants.h"
+#include "ai/CreatureSpeciesRegistry.h"
 #include "ai/DistantPolicy.h"
 #include "components/CreatureComponents.h"
 #include "world/TerrainPresetLoader.h"
@@ -6,7 +7,10 @@
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
+#include <filesystem>
 #include <fstream>
+#include <memory>
 
 namespace {
 using luminumbra::ai::DistantPolicy;
@@ -224,5 +228,39 @@ TEST(DistantPolicyTest, RegionalResolutionRejectsLenientSpeciesFallbackAndBadOpt
     EXPECT_FALSE(resolve(true).ok);
     ASSERT_TRUE(resolve(false).ok);
     EXPECT_EQ(policy, nullptr);
+}
+
+// The shipped file is what gives a new world its persistent animals.
+TEST(DistantPolicyTest, ShippedPopulationCoversEverySpeciesAndBiome) {
+    const auto root = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT);
+    std::ifstream file(root / "worlds/atlas/presets/default.json");
+    std::shared_ptr<const DistantPolicy> policy;
+    const auto preset =
+        DistantPolicy::LoadSessionPreset(Json::parse(file), root / "data", true, policy);
+    ASSERT_TRUE(preset.ok) << (preset.errors.empty() ? "" : preset.errors.front());
+    ASSERT_TRUE(policy && policy->Authored());
+    ASSERT_TRUE(policy->Founders());
+    const auto& world = *preset.params.worldgen_dependencies;
+    const auto& founders = *policy->Founders();
+
+    std::size_t kinds = 0;
+    for (const auto& entry :
+         std::filesystem::directory_iterator(root / "data/common/creatures/species")) {
+        const auto name = entry.path().stem().string();
+        EXPECT_NE(std::ranges::find(founders, CreatureSpeciesId16(name.c_str())), founders.end())
+            << name;
+        ++kinds;
+    }
+    EXPECT_EQ(kinds, world.species_table->size());
+
+    ASSERT_GT(world.biome_table.size(), 0u);
+    for (std::size_t i = 0; i < world.biome_table.size(); ++i) {
+        const auto& biome = world.biome_table.name_for(static_cast<std::uint8_t>(i));
+        const auto animals = std::ranges::count_if(
+            founders, [&](auto id) { return world.species_table->Find(id)->lives_in(biome); });
+        // Calm: a few animals in each 512 m region, never none and never a crowd.
+        EXPECT_GE(animals, 3) << biome;
+        EXPECT_LE(animals, 16) << biome;
+    }
 }
 } // namespace

@@ -29,8 +29,13 @@ class PopulatedContinuation(unittest.TestCase):
         cls.validator = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.validator)
         with tempfile.TemporaryDirectory() as temp:
+            # The fixed pair needs a world without the shipped founders.
+            root = Path(temp) / "root"
+            shutil.copytree(ROOT / "data/common", root / "data/common",
+                            ignore=shutil.ignore_patterns("distant_policy.json"))
+            shutil.copytree(ROOT / "worlds/atlas/presets", root / "worlds/atlas/presets")
             artifact = Path(temp) / "evidence.json"
-            subprocess.run([SERVER, "--root", str(ROOT), "--populated-continuation",
+            subprocess.run([SERVER, "--root", str(root), "--populated-continuation",
                             "--ticks", str(TICKS), "--artifact", str(artifact)],
                            cwd=temp, check=True)
             cls.valid = json.loads(artifact.read_text(encoding="utf-8"))

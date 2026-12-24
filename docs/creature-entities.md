@@ -72,11 +72,17 @@ the creature snapshot schema stay unchanged.
 ## Regional wildlife activation
 
 To populate wildlife from game data, add `"founders": ["grovestrider", "grovestrider"]`
-inside the example's `population` object. The optional list contains up to eight
+inside the example's `population` object. The optional list contains up to 32
 allowlisted names in spawn order. Repeats request multiple animals. The list must
 fit the limits of an empty world. An empty list enables notifications alone.
 Omitting the key preserves manual admission, existing policy bytes and legacy
 client dressing. Changing the list changes the population part of content identity.
+
+The shipped `data/common/sim/distant_policy.json` founds all ten species. Each
+512 m region offers 21 slots and habitat leaves 4 to 13 of them, so animals stay
+sparse. Coarse aging and breeding are off. A world binds the policy, the founder
+list and the species files when it is created or first opened with them. It
+refuses to open after any of them changes, so treat them as frozen per release.
 
 On each fixed tick, the scheduler selects up to eight Active regions in signed
 X then Z order. A visit, edit or pin qualifies a region. Weather and energy

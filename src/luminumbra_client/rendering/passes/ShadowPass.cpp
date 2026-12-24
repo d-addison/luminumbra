@@ -123,6 +123,10 @@ ShadowPass::execute(const RenderContext& ctx,
     }
     m_had_held = held;
     m_had_body = has_body;
+    // Animals move every frame but cast only near the camera, so the far layers keep
+    // their reuse. A layer they leave has no saved key and renders once without them.
+    const bool creatures = input.creature_casters && !ctx.frozen_replay &&
+                           input.creature_casters->has_creature_casters();
     const bool consecutive = m_last_frame && input.frame_index == *m_last_frame + 1;
     if (!consecutive || m_schedule.refresh_pending())
         for (auto& layer : m_layers)
@@ -144,8 +148,9 @@ ShadowPass::execute(const RenderContext& ctx,
         m_shadow_shader->IsValid();
     for (std::size_t layer = 0; layer < m_layers.size(); ++layer) {
         auto& saved = m_layers[layer];
-        if (!cacheable || (m_tree_casters_enabled && m_has_trees && m_tree_caster_draw &&
-                           layer < static_cast<std::size_t>(kTreeCasterCascades))) {
+        const bool trees = m_tree_casters_enabled && m_has_trees && m_tree_caster_draw;
+        if (!cacheable ||
+            ((trees || creatures) && layer < static_cast<std::size_t>(kTreeCasterCascades))) {
             saved.reset();
             continue;
         }
@@ -197,6 +202,11 @@ ShadowPass::execute(const RenderContext& ctx,
         // adapter binds no program between this callback and the next cascade.
         if (has_body) {
             body_casters->draw_shadow_casters(light_space_matrices[static_cast<std::size_t>(i)]);
+            m_shadow_shader->use();
+        }
+        if (creatures && i < kTreeCasterCascades) {
+            input.creature_casters->draw_creature_casters(
+                light_space_matrices[static_cast<std::size_t>(i)], cascade_planes);
             m_shadow_shader->use();
         }
     };

@@ -65,6 +65,9 @@ struct SkinnedMeshComponent {
     // client turn or lay down the drawn mesh without touching the simulated transform.
     // RENDER-only, never hashed.
     Mat4 drawOffset{1.0f};
+    // Which loaded albedo/normal pair of the skinned texture array to sample.
+    // RENDER-only, never hashed.
+    std::int32_t textureSet = 0;
 };
 
 //  marks an entity for network REPLICATION to clients. The authoritative

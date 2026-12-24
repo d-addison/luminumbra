@@ -27,10 +27,18 @@ def body(source, signature):
 class FrameAudioOwnershipContract(unittest.TestCase):
     def test_footstep_uses_live_wetness_at_the_support_and_one_voice(self):
         frame = body(read(APP / "FrameAudio.cpp"), "void UpdatePlayerFootsteps(")
-        self.assertIn("fws->SurfaceVertexMaterial(fp.x, fp.z, fth)", frame)
-        self.assertIn("fws->IsUnderwater(contact)", frame)
-        self.assertIn("FrameAudioState::FootstepEvent(support,", frame)
+        self.assertIn("StepOn(*gameSession->GetWorldSystem(), fp)", frame)
         self.assertEqual(frame.count("audioManager->PlayOneShot("), 1)
+        step = body(read(APP / "FrameAudio.cpp"), "SurfaceStep StepOn(")
+        self.assertIn("world.SurfaceVertexMaterial(at.x, at.z, height)", step)
+        self.assertIn("world.IsUnderwater(contact)", step)
+        self.assertIn("FrameAudioState::FootstepEvent(support,", step)
+
+    def test_creature_feet_become_events_that_are_not_played_yet(self):
+        # Their sounds wait for approval; the distance-timed steps still play.
+        frame = body(read(APP / "FrameAudio.cpp"), "void UpdateLivingWorldAudio(")
+        self.assertEqual(frame.count("dressing.wildlifeFootfalls = HeardFootfalls("), 1)
+        self.assertEqual(frame.count("wildlifeFootfalls"), 1)
 
     def test_plant_visual_changes_never_request_contact_voices(self):
         # Only the patch sampled at the listener owns a rustle. A band change

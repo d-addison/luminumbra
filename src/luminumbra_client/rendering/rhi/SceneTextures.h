@@ -56,12 +56,20 @@ public:
 
     void init_terrain_textures(const std::filesystem::path& root, unsigned first_mip);
     void init_material_lut(const MaterialTextureLut& materials);
-    void init_skinned_texture_array();
+    // Growing respecifies the same texture name, so handles held elsewhere stay valid.
+    void init_skinned_texture_array(int set_count = 1);
     void init_static_model_texture_array();
     bool load_skinned_texture_set(const std::filesystem::path& albedo_path,
                                   const std::filesystem::path& normal_path,
                                   int& albedo_layer_out,
                                   int& normal_layer_out);
+
+    struct SkinnedTextureFiles {
+        std::filesystem::path albedo;
+        std::filesystem::path normal;
+    };
+    // Set i fills layers 2i and 2i + 1. False if any file did not load.
+    bool load_skinned_texture_sets(const std::vector<SkinnedTextureFiles>& sets);
 
     bool load_static_model_texture_set(const std::filesystem::path& albedo_path,
                                        const std::filesystem::path& normal_path,
@@ -124,6 +132,7 @@ public:
 
 private:
     static constexpr int kSkinnedTextureResolution = 256;
+    static bool upload_skinned_texture(const std::filesystem::path& path, int layer);
     static constexpr int kStaticModelTextureLayers = 4;
     static constexpr float kEmissiveLutScale = 8.0f;
 

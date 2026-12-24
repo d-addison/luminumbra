@@ -571,7 +571,7 @@ bool RenderPipeline::startup(u32 screen_width,
         init_sky_lut();
 
         m_gbuffer_pass->init_instanced_static_mesh(m_root_path);
-        m_gbuffer_pass->init_skinned_mesh(m_root_path);
+        m_gbuffer_pass->init_skinned_mesh(m_root_path, true);
         if (!m_render_registry.reserve_palette_history(m_palette_history_cap)) {
             LUMINUMBRA_CORE_ERROR("Could not reserve skinned palette history");
             cleanup_gpu_resources();
@@ -1949,6 +1949,7 @@ void RenderPipeline::enumerate_shaders(
     visit("water", m_water_pass->shader().get());
     visit("instanced_static_mesh", m_gbuffer_pass->instanced_static_mesh_shader().get());
     visit("skinned_mesh", m_gbuffer_pass->skinned_mesh_shader().get());
+    visit("skinned_caster", m_gbuffer_pass->skinned_caster_shader().get());
     visit("instanced_static_mesh_ladder",
           m_gbuffer_pass->instanced_static_mesh_shader(FarWorldMode::Ladder).get());
     visit("skinned_mesh_ladder", m_gbuffer_pass->skinned_mesh_shader(FarWorldMode::Ladder).get());
@@ -3688,6 +3689,15 @@ void RenderPipeline::execute_stage_shadow(const Camera& camera) {
             shadow_input.static_model_tex = [this](const std::string& path) {
                 return static_model_tex(path);
             };
+        }
+        if (m_frame_prepared.registry) {
+            // The preset gate and range match the tree casters.
+            m_gbuffer_pass->prepare_creature_casters(
+                shadow_ctx,
+                *m_frame_prepared.registry,
+                m_shadow_pass->tree_casters_enabled() &&
+                    m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Skinned));
+            shadow_input.creature_casters = m_gbuffer_pass.get();
         }
         shadow_input.light_space_matrices = get_light_space_matrices(camera);
         shadow_input.submit_terrain = make_terrain_submitter();
@@ -5873,6 +5883,10 @@ bool RenderPipeline::load_skinned_texture_set(const std::filesystem::path& albed
                                               int& normal_layer_out) {
     return m_scene_textures.load_skinned_texture_set(
         albedo_path, normal_path, albedo_layer_out, normal_layer_out);
+}
+
+bool RenderPipeline::load_skinned_texture_sets(const std::vector<SkinnedTextureFiles>& sets) {
+    return m_scene_textures.load_skinned_texture_sets(sets);
 }
 
 void RenderPipeline::register_static_model_textures() {
