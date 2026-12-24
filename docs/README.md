@@ -33,6 +33,7 @@ can jump directly to the relevant architecture contract, authoring workflow, or 
 | [Pristine Far Pages](@ref far-pristine-pages) | Count-bounded cave depth extensions and pristine terrain pages |
 | [Far Authority Overlay](far-authority-overlay.md) | `FSV1` byte layout, limits, and refusal table for edit-baked far bricks |
 | [Far-range audit](far-range-audit.md) | What limits views beyond 16 km, and a proposed order of work |
+| [DirectStorage comparison](directstorage-comparison.md) | Unmeasured paper study of streaming I/O changes |
 | [Terrain Resolution Options](development/terrain-resolution-options.md) | Band-limited presets and half-metre authoritative grid comparison |
 
 ---

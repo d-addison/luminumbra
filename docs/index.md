@@ -37,6 +37,7 @@ publication order remains a deterministic function of simulation inputs.
 - [Pristine terrain pages and the 16 km ladder](@ref far-pristine-pages) — count-bounded cave depth extensions.
 - [Far authority overlay](far-authority-overlay.md) — `FSV1` byte layout, limits, and refusal table for edit-baked far bricks.
 - [Far-range audit](far-range-audit.md) — limits beyond 16 km and a proposed order of work.
+- [DirectStorage comparison](directstorage-comparison.md) — unmeasured paper study of streaming I/O.
 
 ### Rendering, Authoring & Verification
 - [Rendering backend proposal](@ref rendering-backend-proposal) — production API comparison and staged OpenGL migration parity gates.
