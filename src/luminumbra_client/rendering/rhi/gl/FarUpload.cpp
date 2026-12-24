@@ -108,7 +108,7 @@ bool FarVolumeGlDriver::CreatePool() noexcept {
                               GL_FALSE,
                               static_cast<GLuint>(offsetof(FarTileVertex, position)));
     glVertexArrayAttribFormat(
-        created->vao, 1, 2, GL_BYTE, GL_TRUE, static_cast<GLuint>(offsetof(FarTileVertex, normal)));
+        created->vao, 1, 4, GL_BYTE, GL_TRUE, static_cast<GLuint>(kFarTileNormalAttributeOffset));
     glVertexArrayAttribIFormat(created->vao,
                                2,
                                1,
@@ -231,7 +231,7 @@ void FarVolumeGlDriver::SetAttribute(FarVolumeVertexAttribute attribute,
         glVertexAttribPointer(
             location, 4, GL_UNSIGNED_SHORT, GL_FALSE, static_cast<GLsizei>(stride), pointer);
     else
-        glVertexAttribPointer(location, 2, GL_BYTE, GL_TRUE, static_cast<GLsizei>(stride), pointer);
+        glVertexAttribPointer(location, 4, GL_BYTE, GL_TRUE, static_cast<GLsizei>(stride), pointer);
 }
 void FarVolumeGlDriver::EnableAttribute(FarVolumeVertexAttribute attribute) noexcept {
     glEnableVertexAttribArray(static_cast<GLuint>(attribute));

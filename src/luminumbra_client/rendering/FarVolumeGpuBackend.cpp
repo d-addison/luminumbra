@@ -216,7 +216,7 @@ std::unique_ptr<FarVolumeGpuAllocation> UploadFarVolumeGpu(const FarVolumeRender
                                                        FarVolumeVertexAttribute::Normal,
                                                        FarVolumeVertexAttribute::Material};
     constexpr std::size_t offsets[] = {offsetof(FarTileVertex, position),
-                                       offsetof(FarTileVertex, normal),
+                                       kFarTileNormalAttributeOffset,
                                        offsetof(FarTileVertex, material)};
     for (std::size_t i = 0; i < 3; ++i) {
         driver.SetAttribute(attributes[i], std::int32_t(sizeof(FarTileVertex)), offsets[i]);
