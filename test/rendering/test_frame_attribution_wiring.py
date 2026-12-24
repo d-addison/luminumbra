@@ -7999,7 +7999,7 @@ class DiagnosticScenarioCaptureWiring(unittest.TestCase):
         self.assertLess(config.index("if (diagnostics.enabled && !temporal_audit)"),
                         config.index("options.diagnostics = diagnostics;"))
         self.assertLess(config.index("options.diagnostics = diagnostics;"),
-                        config.index("for (const char* flag :"))
+                        config.index("for (const auto& [flag, path, absolute] :"))
 
 
 class PassCallerStateContract(unittest.TestCase):

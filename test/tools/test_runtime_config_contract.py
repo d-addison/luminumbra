@@ -855,7 +855,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         # runtime defaults are not a substitute for the client's effective settings.
         self.assertLess(begin.index(self.FORWARDING),
                         begin.index("m_impl->host_session->CreateWorld("))
-        folders = "SetGamePackage({.content_roots=client_session->ContentRoots()},"
+        folders = "SetGamePackage({.config={},.content_roots=client_session->ContentRoots()},"
         self.assertEqual(begin.count(folders), 1)
         self.assertLess(begin.index(self.FORWARDING), begin.index(folders))
         self.assertLess(begin.index(folders), begin.index("m_impl->host_session->CreateWorld("))
