@@ -165,8 +165,9 @@ TEST(AcousticPaths, WalkingPastACornerHasNoJump) {
         const AcousticPathSource sources[]{{{13.5f, 2.5f, z}, 0.3f}};
         solver.Solve(*grid, {}, kListener, sources, {&path, 1});
         const float level = Level(path);
-        if (previous != -1.0f)
+        if (previous != -1.0f) {
             EXPECT_LT(std::abs(level - previous), 6.0f) << z;
+        }
         previous = level;
     }
 }

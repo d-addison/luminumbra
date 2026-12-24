@@ -218,13 +218,31 @@ TEST(AcousticSpatializer, OutputFollowsInputLevelSoDistanceStaysWithTheMixer) {
     double previous = std::numeric_limits<double>::infinity();
     for (const float distance : {1.0f, 2.0f, 4.0f, 8.0f, 16.0f}) {
         Rig& rig = OpenAir(true);
+        // Below 1 kHz, where these distances of air take nothing away.
         Noise noise;
-        const double level = Energy(rig.Render(Around(30.0f, distance), 30, [&] { return noise() / distance; }));
+        float low = 0.0f;
+        const double level = Energy(rig.Render(
+            Around(30.0f, distance), 30, [&] { return (low += (noise() - low) * 0.1f) / distance; }));
         EXPECT_LT(level, previous);
-        if (std::isfinite(previous))
+        if (std::isfinite(previous)) {
             EXPECT_NEAR(Decibels(previous / level), 6.02f, 0.3f) << distance;
+        }
         previous = level;
     }
+}
+
+TEST(AcousticSpatializer, AirMufflesFarSounds) {
+    const auto level = [](float hz, float distance) {
+        Rig& rig = OpenAir(false);
+        rig.Render(Around(0.0f, distance), 60, [] { return 0.0f; }); // Past the glide.
+        int n = 0;
+        return Decibels(Energy(rig.Render(Around(0.0f, distance), 30, [&] {
+            return 0.25f * std::sin(2.0f * std::numbers::pi_v<float> * hz * static_cast<float>(n++) / 48'000.0f);
+        })));
+    };
+    EXPECT_NEAR(level(4'000.0f, 100.0f) - level(4'000.0f, 2.0f), -3.3f, 0.7f);
+    EXPECT_LT(level(8'000.0f, 100.0f) - level(8'000.0f, 2.0f), -6.0f);
+    EXPECT_NEAR(level(250.0f, 100.0f) - level(250.0f, 2.0f), 0.0f, 0.3f);
 }
 
 TEST(AcousticSpatializer, OpeningAndClosingAPassageChangesTheLevel) {
@@ -363,8 +381,9 @@ TEST(AcousticSpatializer, BadInputNeverReachesTheMix) {
             source, 1, [&] { return b < 5 && ++n % 7 == 0 ? (n % 2 ? kNan : HUGE_VALF) : noise(); }, b == 9 ? kNan : 1.0f);
         for (std::size_t i = 0; i < kFrames; ++i)
             ASSERT_TRUE(std::isfinite(out.left[i]) && std::isfinite(out.right[i])) << b;
-        if (b > 30)
+        if (b > 30) {
             EXPECT_GT(Energy(out), 0.0);
+        }
     }
 }
 

@@ -36,6 +36,15 @@ float LowPassCoefficient(float hz) {
     return 1.0f - std::exp(-2.0f * std::numbers::pi_v<float> * hz / static_cast<float>(kMixSampleRate));
 }
 
+// Lowers a path's cutoff for the air along it: 33 dB per km at 4 kHz, the ISO 9613-1
+// value for mild, humid weather, on the same two equal filters.
+float CutoffThroughAir(float hz, float metres) {
+    const float loss = std::pow(10.0f, 0.033f * std::min(metres, 2'000.0f) / 20.0f) - 1.0f;
+    const float path = hz < kOpenLowPassHz ? 4'000.0f / hz : 0.0f;
+    const float total = path * path + loss;
+    return total > 0.04f ? 4'000.0f / std::sqrt(total) : kOpenLowPassHz;
+}
+
 bool IsFinite(const glm::vec3& v) {
     return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
 }
@@ -383,7 +392,10 @@ void AcousticSpatializer::RenderVoice(const SpatialVoice& voice,
     const float gain = path ? path->gain : 1.0f;
     const float send = (path ? path->reverb_send : 1.0f) *
                        (std::isfinite(voice.reverb_send) ? std::max(voice.reverb_send, 0.0f) : 0.0f);
-    const float low_pass = LowPassCoefficient(path ? path->low_pass_hz : kOpenLowPassHz);
+    const float route =
+        std::max(path ? path->path_m : 0.0f, glm::length(voice.position - impl.listener.position));
+    const float low_pass =
+        LowPassCoefficient(CutoffThroughAir(path ? path->low_pass_hz : kOpenLowPassHz, route));
     const float glide = state.started ? Approach(0.05f) : 1.0f;
     const Voice before = state;
     state.gain += (gain - state.gain) * glide;
