@@ -15,6 +15,7 @@
 #include "luminumbra_client/rendering/rhi/SceneDraw.h"
 #include "luminumbra_client/rendering/rhi/ShadowDraw.h"
 #include "luminumbra_client/rendering/rhi/TerrainPool.h"
+#include "luminumbra_client/rendering/rhi/UiBackend.h"
 #include "luminumbra_client/rendering/rhi/WaterDraw.h"
 #include "luminumbra_client/rendering/rhi/WaterfallDraw.h"
 #include "luminumbra_client/rendering/rhi/gl/FrameBuffers.h"
@@ -105,6 +106,21 @@ protected:
     }
     std::size_t terrain_draws() const {
         return terrain_draws_;
+    }
+    std::size_t ui_draws() const {
+        return ui_draws_;
+    }
+    std::size_t window_draws() const {
+        return window_draws_;
+    }
+
+    // Stands in for a window of the size of the OpenGL one. Without it, whatever the UI
+    // sends to the window only goes to OpenGL.
+    void open_window(unsigned width, unsigned height) {
+        window_ = vulkan->create_target(
+            "Lockstep window", width, height, Diligent::TEX_FORMAT_RGBA8_UNORM);
+        ASSERT_TRUE(window_);
+        draws->bind_window(*window_);
     }
 
     // For the terrain callback of a pass. The stream talks to OpenGL directly, so it is
@@ -538,10 +554,160 @@ private:
             mirror_image(mask, "Lockstep mask");
     }
 
-    // Not compared here. They still run, so a pass that mixes commands works.
-    bool draw_ui(const Rhi::UiDraw& command) override {
-        return on_opengl([&](auto& encoder) { return encoder.draw_ui(command); });
+    // The UI makes its own objects. OpenGL has them already when this hears of them.
+    class UiObjects final : public Rhi::UiBackend {
+    public:
+        explicit UiObjects(VulkanLockstep& owner)
+            : owner_(owner) {}
+        bool add_ui_program(Rhi::ProgramHandle program,
+                            std::string_view vertex,
+                            std::string_view fragment,
+                            std::string& error) override {
+            const bool added = vulkan().add_ui_program(program, vertex, fragment, error);
+            EXPECT_TRUE(added) << error;
+            return added;
+        }
+        void set_ui_parameter(Rhi::ProgramHandle program,
+                              std::string_view name,
+                              std::span<const float> values) override {
+            vulkan().set_ui_parameter(program, name, values);
+        }
+        void
+        set_ui_parameter(Rhi::ProgramHandle program, std::string_view name, int value) override {
+            vulkan().set_ui_parameter(program, name, value);
+        }
+        bool create_ui_mesh(Rhi::GeometryHandle mesh,
+                            std::span<const std::byte> vertices,
+                            std::span<const int> indices) override {
+            return made(vulkan().create_ui_mesh(mesh, vertices, indices));
+        }
+        bool create_ui_texture(Rhi::TextureHandle texture,
+                               std::span<const unsigned char> pixels,
+                               int width,
+                               int height) override {
+            return made(vulkan().create_ui_texture(texture, pixels, width, height));
+        }
+        bool create_ui_layer(const Layer& layer) override {
+            owner_.layers_.emplace_back(layer.target, layer.image);
+            return made(vulkan().create_ui_layer(layer));
+        }
+        void release_ui(Rhi::GeometryHandle mesh) override {
+            vulkan().release_ui(mesh);
+        }
+        void release_ui(Rhi::TextureHandle texture) override {
+            vulkan().release_ui(texture);
+        }
+        void release_ui(Rhi::DepthHandle stencil) override {
+            vulkan().release_ui(stencil);
+        }
+        void release_ui(Rhi::TargetHandle target) override {
+            std::erase_if(owner_.layers_, [&](const auto& layer) { return layer.first == target; });
+            vulkan().release_ui(target);
+        }
+
+    private:
+        Rhi::UiBackend& vulkan() {
+            return *static_cast<Rhi::Device&>(*owner_.draws).ui();
+        }
+        bool made(bool success) {
+            EXPECT_TRUE(success) << owner_.draws->last_refusal();
+            return success;
+        }
+        VulkanLockstep& owner_;
+    };
+    Rhi::UiBackend* ui() override {
+        return &ui_objects_;
     }
+
+    bool draw_ui(const Rhi::UiDraw& command) override {
+        const auto accepted = ui_command(
+            "UI draw ", command, [&](auto& encoder) { return encoder.draw_ui(command); });
+        ui_draws_ += accepted;
+        window_draws_ += accepted && command.window && window_;
+        return accepted;
+    }
+    bool clear_ui(const Rhi::UiClear& command) override {
+        return ui_command(
+            "UI clear ", command, [&](auto& encoder) { return encoder.clear_ui(command); });
+    }
+    template<class Command, class Run>
+    bool ui_command(const char* what, const Command& command, const Run& run) {
+        if (command.window && !window_)
+            return on_opengl(run);
+        const auto label = what + std::to_string(compared_);
+        SCOPED_TRACE(label);
+        const auto [accepted, same] = on_both(run);
+        expect_outcome(same, accepted);
+        if (accepted && same) {
+            if (command.window)
+                compare_window(label);
+            else
+                compare_ui_image(command.resources, layer_image(command.target), label);
+        }
+        return accepted;
+    }
+    bool copy_ui(const Rhi::UiCopy& command) override {
+        const auto label = "UI copy " + std::to_string(compared_);
+        SCOPED_TRACE(label);
+        const auto [accepted, same] =
+            on_both([&](auto& encoder) { return encoder.copy_ui(command); });
+        expect_outcome(same, accepted);
+        if (accepted && same)
+            compare_ui_image(command.resources,
+                             command.texture ? command.texture : layer_image(command.destination),
+                             label);
+        return accepted;
+    }
+    Rhi::TextureHandle layer_image(Rhi::TargetHandle target) const {
+        const auto known = std::ranges::find(
+            layers_, target, &std::pair<Rhi::TargetHandle, Rhi::TextureHandle>::first);
+        return known == layers_.end() ? Rhi::TextureHandle{} : known->second;
+    }
+    // A layer with several samples has no image. Its resolved copy is compared instead.
+    void compare_ui_image(const RenderResourceRegistry& resources,
+                          Rhi::TextureHandle image,
+                          const std::string& what) {
+        if (!image)
+            return;
+        const auto name = Resources::name(resources, image);
+        const auto from = shape(name);
+        ASSERT_TRUE(from.format) << what;
+        const auto& layout = from.format->layout;
+        auto* copy = draws->texture(image);
+        ASSERT_NE(copy, nullptr) << what;
+        expect_same(channels(vulkan->read(*copy, layout.texel()), layout),
+                    channels(gl_bytes(name, from), layout),
+                    image_tolerance,
+                    what.c_str());
+    }
+    // OpenGL windows may have no alpha, so it is left out.
+    void compare_window(const std::string& what) {
+        const auto& size = window_->GetDesc();
+        std::vector<std::byte> expected(std::size_t{size.Width} * size.Height * 4);
+        GLint reading = 0;
+        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &reading);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+        glReadPixels(0,
+                     0,
+                     static_cast<GLsizei>(size.Width),
+                     static_cast<GLsizei>(size.Height),
+                     GL_RGBA,
+                     GL_UNSIGNED_BYTE,
+                     expected.data());
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(reading));
+        const auto floats = [](std::span<const std::byte> bytes) {
+            std::vector<float> values;
+            for (std::size_t i = 0; i < bytes.size(); ++i)
+                values.push_back(i % 4 == 3 ? 0.f : std::to_integer<int>(bytes[i]) / 255.f);
+            return values;
+        };
+        expect_same(floats(vulkan->read(*window_, 4)),
+                    floats(expected),
+                    image_tolerance,
+                    (what + " window").c_str());
+    }
+
+    // Not compared here. They still run, so a pass that mixes commands works.
     bool present(const Rhi::Blit& command) override {
         return on_opengl([&](auto& encoder) { return encoder.present(command); });
     }
@@ -872,7 +1038,10 @@ private:
     bool in_shadow_ = false;
     std::size_t casters_ = 0, shadow_casters_ = 0;
     std::size_t skinned_ = 0, instanced_ = 0, impostors_ = 0, scene_draws_ = 0, terrain_draws_ = 0,
-                static_scenes_ = 0, decal_draws_ = 0;
+                static_scenes_ = 0, decal_draws_ = 0, ui_draws_ = 0, window_draws_ = 0;
+    UiObjects ui_objects_{*this};
+    std::vector<std::pair<Rhi::TargetHandle, Rhi::TextureHandle>> layers_;
+    Diligent::RefCntAutoPtr<Diligent::ITexture> window_;
     std::optional<Rhi::GBufferProgram> terrain_program_; // Good while its pass runs.
 };
 } // namespace VulkanTest

@@ -279,6 +279,13 @@ void ImageStore::bind(TargetHandle handle, std::span<ITexture* const> colors, IT
     store(targets_, std::move(target));
 }
 
+void ImageStore::erase(TextureHandle handle) {
+    std::erase_if(images_, [&](const Image& known) { return known.handle == handle; });
+}
+void ImageStore::erase(TargetHandle handle) {
+    std::erase_if(targets_, [&](const Target& known) { return known.handle == handle; });
+}
+
 ITextureView* ImageStore::empty(ViewDimension dimension) {
     std::size_t index = 0;
     Diligent::TextureDesc desc;

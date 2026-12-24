@@ -2,6 +2,7 @@
 
 #include "../GraphicsDevice.h"
 #include "../Program.h"
+#include "../UiBackend.h"
 #include "ComputeStore.h"
 #include "DeviceVk.h"
 #include "ImageStore.h"
@@ -9,6 +10,7 @@
 
 #include "BlendState.h"
 #include "Buffer.h"
+#include "DeviceContext.h"
 #include "InputLayout.h"
 #include "PipelineState.h"
 
@@ -59,12 +61,15 @@ struct VertexLayout {
 // so each one is first tied to the Vulkan object that stands for it. A handle names
 // one generation, so a reloaded program or recreated image must be tied again.
 //
-// Every fullscreen state is implemented except those that need a window. So are
-// compute, water, waterfalls, particles, plants, glass, the terrain, props, animated
-// bodies and distant trees of the scene, static scenes, shadows, draws that a pass
-// describes in full, such as ground decals, box decals, and the atlas of distant trees.
-// Anything else is refused before a command is recorded, and last_refusal() says why.
-class FullscreenDevice final : public Device, private CommandEncoder, private UniformReceiver {
+// Every fullscreen state is implemented. So are the UI, compute, water, waterfalls, particles,
+// plants, glass, the terrain, props, animated bodies and distant trees of the scene, static scenes,
+// shadows, draws that a pass describes in full, such as ground decals, box decals, and the atlas of
+// distant trees. Anything else is refused before a command is recorded, and last_refusal() says
+// why.
+class FullscreenDevice final : public Device,
+                               private CommandEncoder,
+                               private UniformReceiver,
+                               private UiBackend {
 public:
     explicit FullscreenDevice(DeviceVk& device);
 
@@ -90,6 +95,8 @@ public:
                      TextureHandle depth = {});
     // The same for a target the resolve pass fills through its named outputs.
     void bind_empty_target(TargetHandle handle);
+    // Stands for the window. Like every image here, its first row is the lowest one.
+    void bind_window(Diligent::ITexture& texture);
     // A depth image that a pass names on its own.
     bool bind_depth(DepthHandle handle, TextureHandle depth);
     // Four corners as a strip: position in three floats, then two for UV.
@@ -138,6 +145,9 @@ public:
     UniformReceiver* uniforms() override {
         return this;
     }
+    UiBackend* ui() override {
+        return this;
+    }
     const std::string& last_refusal() const {
         return refusal_;
     }
@@ -184,6 +194,9 @@ private:
         bool depth_write = false;
         int depth_bias = 0; // For the slope and the constant alike.
         Cull cull = Cull::None;
+        UiState::Stencil stencil = UiState::Stencil::Off;
+        bool scissored = false;
+        std::uint32_t samples = 1;
         VertexLayout layout; // Without slots the program makes its own vertices.
         // Undefined leaves the choice between triangles and a strip to the layout.
         Diligent::PRIMITIVE_TOPOLOGY topology = Diligent::PRIMITIVE_TOPOLOGY_UNDEFINED;
@@ -225,6 +238,11 @@ private:
         int layer = -1; // Of array images. Otherwise the whole image is attached.
         Extent extent{};
         std::uint32_t left = 0, bottom = 0; // Where the extent starts.
+        // The UI may place its viewport anywhere, even partly outside the target.
+        std::optional<Diligent::Viewport> viewport;
+        std::optional<Diligent::Rect> scissor;
+        std::uint32_t stencil_reference = 0;
+        float blend_factor = 1;
         std::vector<Diligent::IBuffer*> vertices;
         Diligent::IBuffer* indices = nullptr;
         std::uint32_t count = 0, first = 0, instances = 1;
@@ -254,6 +272,7 @@ private:
         // A copy has these and no pipeline. Its extent is the copied region.
         Diligent::ITexture* source = nullptr;
         Diligent::ITexture* destination = nullptr;
+        bool resolves = false; // Averages the samples of the source.
     };
     // One slot for each frame in flight. A slot is always written whole.
     struct ParticleRing {
@@ -332,6 +351,10 @@ private:
     // Draws the whole of a mesh, which the caller may then shorten.
     static void use(const Geometry& geometry, Step& step);
     bool link(Program& program, std::string& error);
+    // A program of this device that covers the target with one triangle.
+    bool make_internal(Program& program, std::string_view fragment, const char* what);
+    // The window, or a target by its handle. Null if there is none.
+    const ImageStore::Target* output(TargetHandle handle, bool window) const;
     void
     set_uniform(ProgramHandle program, std::string_view name, const UniformWrite& value) override;
     // For the programs of this device, which no pass has a handle for.
@@ -424,8 +447,41 @@ private:
                      Steps& steps);
     void record(const Steps& steps);
 
+    bool add_ui_program(ProgramHandle program,
+                        std::string_view vertex,
+                        std::string_view fragment,
+                        std::string& error) override;
+    void set_ui_parameter(ProgramHandle program,
+                          std::string_view name,
+                          std::span<const float> values) override;
+    void set_ui_parameter(ProgramHandle program, std::string_view name, int value) override;
+    bool create_ui_mesh(GeometryHandle mesh,
+                        std::span<const std::byte> vertices,
+                        std::span<const int> indices) override;
+    bool create_ui_texture(TextureHandle handle,
+                           std::span<const unsigned char> pixels,
+                           int width,
+                           int height) override;
+    bool create_ui_layer(const Layer& layer) override;
+    void release_ui(GeometryHandle mesh) override;
+    void release_ui(TextureHandle image) override;
+    void release_ui(DepthHandle stencil) override;
+    void release_ui(TargetHandle target) override;
+    void clear_image(Diligent::ITexture& image);
+    bool ui_step(TargetHandle handle, bool window, const UiState& state, Step& step);
+    static void limit(const UiState::Area& area, Step& step);
+    static bool empty_scissor(const Step& step) {
+        return step.scissor && !step.scissor->IsValid();
+    }
+    static bool same_extent(const Diligent::ITexture& one, const Diligent::ITexture& other) {
+        return one.GetDesc().Width == other.GetDesc().Width &&
+               one.GetDesc().Height == other.GetDesc().Height;
+    }
+
     bool draw(const Draw& draw) override;
     bool draw_ui(const UiDraw&) override;
+    bool clear_ui(const UiClear&) override;
+    bool copy_ui(const UiCopy&) override;
     bool dispatch(const ComputeDispatch&) override;
     bool present(const Blit&) override;
     bool copy_depth(const Blit&, bool) override;
@@ -465,8 +521,11 @@ private:
     Ref<Diligent::IBuffer> default_attributes_, zeros_; // Built on first use.
     std::vector<std::byte> palette_history_;
     std::optional<ShadowLayerTarget> shadow_;
-    std::optional<TerrainState> terrain_; // Set while a pass may draw terrain.
-    Program scaled_copy_, atlas_;         // Built on first use.
+    std::optional<TerrainState> terrain_;             // Set while a pass may draw terrain.
+    Program scaled_copy_, atlas_, ui_fill_, ui_copy_; // Built on first use.
+    ImageStore::Target window_;
+    Ref<Diligent::ITexture> resolved_; // One UI layer after its samples were averaged.
+    std::string ui_error_;             // Of a parameter set since the last UI draw.
     std::string parameter_error_;
     std::string refusal_;
     std::uint64_t draws_ = 0;

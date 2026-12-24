@@ -114,10 +114,6 @@ void write(std::vector<std::byte>& block, const UniformField& field, const Unifo
         value);
 }
 
-bool same_size(const ITexture& one, const ITexture& other) {
-    return one.GetDesc().Width == other.GetDesc().Width &&
-           one.GetDesc().Height == other.GetDesc().Height;
-}
 bool covers(const ITexture& texture, Extent extent) {
     const auto& desc = texture.GetDesc();
     return extent.width && extent.height && extent.width <= desc.Width &&
@@ -146,7 +142,9 @@ bool FullscreenDevice::add_program(ProgramHandle handle,
     auto source = to_vulkan(vertex, fragment, error);
     if (!source)
         return false;
-    Program program{handle, std::move(*source)};
+    Program program;
+    program.handle = handle;
+    program.source = std::move(*source);
     if (!link(program, error))
         return false;
     store(programs_, std::move(program));
@@ -189,6 +187,18 @@ bool FullscreenDevice::link(Program& program, std::string& error) {
     return true;
 }
 
+bool FullscreenDevice::make_internal(Program& program,
+                                     std::string_view fragment,
+                                     const char* what) {
+    if (program.fragment)
+        return true;
+    std::string error;
+    auto source = to_vulkan(scaled_vertex, fragment, error);
+    if (source)
+        program.source = std::move(*source);
+    return (source && link(program, error)) || refuse(std::string(what) + ": " + error);
+}
+
 bool FullscreenDevice::create_texture(TextureHandle handle,
                                       const Rendering::TextureDesc& desc,
                                       std::uint32_t levels) {
@@ -227,6 +237,13 @@ bool FullscreenDevice::bind_target(TargetHandle handle,
         return false;
     images_.bind(handle, outputs, furthest);
     return true;
+}
+
+void FullscreenDevice::bind_window(ITexture& texture) {
+    window_.color = Ref<ITexture>(&texture);
+}
+const ImageStore::Target* FullscreenDevice::output(TargetHandle handle, bool window) const {
+    return window ? &window_ : images_.find(handle);
 }
 
 void FullscreenDevice::bind_empty_target(TargetHandle handle) {
@@ -368,6 +385,19 @@ IPipelineState* FullscreenDevice::pipeline(Program& program, const State& key) {
         : key.depth_test == DepthTest::Always  ? COMPARISON_FUNC_ALWAYS
         : key.depth_test == DepthTest::Greater ? COMPARISON_FUNC_GREATER
                                                : COMPARISON_FUNC_GREATER_EQUAL;
+    if (key.stencil != UiState::Stencil::Off) {
+        auto& stencil = graphics.DepthStencilDesc;
+        stencil.StencilEnable = True;
+        stencil.FrontFace.StencilFunc =
+            key.stencil == UiState::Stencil::Equal ? COMPARISON_FUNC_EQUAL : COMPARISON_FUNC_ALWAYS;
+        stencil.FrontFace.StencilPassOp =
+            key.stencil == UiState::Stencil::Replace    ? STENCIL_OP_REPLACE
+            : key.stencil == UiState::Stencil::Increase ? STENCIL_OP_INCR_SAT
+                                                        : STENCIL_OP_KEEP;
+        stencil.BackFace = stencil.FrontFace;
+    }
+    graphics.RasterizerDesc.ScissorEnable = key.scissored;
+    graphics.SmplDesc.Count = static_cast<Uint8>(key.samples);
     graphics.DSVFormat = key.depth_format;
     graphics.NumRenderTargets = static_cast<Uint8>(key.first_output);
     for (const auto format : key.formats)
@@ -604,18 +634,20 @@ bool FullscreenDevice::prepare(Program& program, const Views& views, Step step, 
         if (!(desc.BindFlags & BIND_RENDER_TARGET))
             return refuse("the target cannot be drawn to");
         // Attachments of one pass must share an extent on Vulkan.
-        if (!same_size(*output, *any))
+        if (!same_extent(*output, *any))
             return refuse("the outputs of the draw differ in size");
         step.state.formats[count++] = desc.Format;
+        step.state.samples = desc.SampleCount;
     }
     if (!any || !covers(*any, {step.left + step.extent.width, step.bottom + step.extent.height}))
         return refuse("the draw extent does not fit the target");
     if (step.depth) {
         if (!(step.depth->GetDesc().BindFlags & BIND_DEPTH_STENCIL) ||
-            !same_size(*step.depth, *any))
+            !same_extent(*step.depth, *any))
             return refuse("the depth image does not match the target");
         step.state.depth_format = step.depth->GetDesc().Format;
     }
+    step.state.scissored = step.scissor.has_value();
     if ((step.layer >= 0 && !make_layer_views(step)) || !fill_attributes(program, step))
         return false;
     step.pipeline = pipeline(program, step.state);
@@ -692,14 +724,8 @@ bool FullscreenDevice::copy_image(ITexture* from,
         steps.push_back(std::move(step));
         return true;
     }
-    if (!scaled_copy_.fragment) {
-        std::string error;
-        auto source = to_vulkan(scaled_vertex, scaled_fragment, error);
-        if (source)
-            scaled_copy_.source = std::move(*source);
-        if (!source || !link(scaled_copy_, error))
-            return refuse("the scaled copy: " + error);
-    }
+    if (!make_internal(scaled_copy_, scaled_fragment, "the scaled copy"))
+        return false;
     const glm::vec2 source_size(from_extent.width, from_extent.height);
     assign(scaled_copy_, "u_scale", source_size / glm::vec2(to_extent.width, to_extent.height));
     assign(scaled_copy_, "u_extent", source_size);
@@ -725,7 +751,7 @@ bool FullscreenDevice::copy_depth_image(ITexture* from, ITexture* to, Extent ext
     if (!from || !to || from == to)
         return refuse("the depth images of the copy are not registered");
     const auto& desc = from->GetDesc();
-    if (desc.Format != to->GetDesc().Format || !same_size(*from, *to) ||
+    if (desc.Format != to->GetDesc().Format || !same_extent(*from, *to) ||
         desc.Width != extent.width || desc.Height != extent.height)
         return refuse("the depth images of the copy differ");
     Step step;
@@ -755,7 +781,8 @@ bool FullscreenDevice::plan(const Draw& draw,
                plan_resolve(draw, program, *resolve, std::move(views), step, steps);
 
     if (!target.color)
-        return refuse("the target has no color image");
+        return refuse(&target == &window_ ? "there is no Vulkan window"
+                                          : "the target has no color image");
     step.outputs[0] = target.color;
     const auto* overlay = std::get_if<Overlay>(&draw.state);
     const auto* blend = std::get_if<Blend>(&draw.state);
@@ -771,9 +798,7 @@ bool FullscreenDevice::plan(const Draw& draw,
                                   BLEND_FACTOR_ONE};
     } else if (std::holds_alternative<ClearColor>(draw.state)) {
         step.clears[0] = opaque_black;
-    } else if (const auto* presentation = std::get_if<Presentation>(&draw.state)) {
-        if (presentation->window)
-            return refuse("there is no Vulkan window yet");
+    } else if (std::holds_alternative<Presentation>(draw.state)) {
         step.clears[0] = opaque_black;
     } else if (overlay) {
         // Weather and lightning replace the color and keep the stored alpha.
@@ -893,7 +918,8 @@ bool FullscreenDevice::set_parameters(Program& program, const ParameterWriter& w
 
 bool FullscreenDevice::draw(const Draw& draw) {
     // Decide everything first. Nothing below the last refusal may fail quietly.
-    const auto* target = images_.find(draw.target);
+    const auto* shown = std::get_if<Presentation>(&draw.state);
+    const auto* target = output(draw.target, shown && shown->window);
     if (!target)
         return refuse("the target is not registered");
     auto* program = lookup(programs_, draw.program);
@@ -931,6 +957,12 @@ void FullscreenDevice::record(const Steps& steps) {
     for (const auto& step : steps) {
         // Move inputs out of their attachment layout before the render pass begins.
         context.SetRenderTargets(0, nullptr, nullptr, keep);
+        if (step.resolves) {
+            ResolveTextureSubresourceAttribs resolve;
+            resolve.SrcTextureTransitionMode = resolve.DstTextureTransitionMode = transition;
+            context.ResolveTextureSubresource(step.source, step.destination, resolve);
+            continue;
+        }
         if (step.source) {
             CopyTextureAttribs copy(step.source, transition, step.destination, transition);
             const Box region(0, step.extent.width, 0, step.extent.height);
@@ -975,7 +1007,17 @@ void FullscreenDevice::record(const Steps& steps) {
                                 0.0f,
                                 step.furthest_depth);
         const auto& size = any_attachment(step)->GetDesc();
-        context.SetViewports(1, &viewport, size.Width, size.Height);
+        context.SetViewports(
+            1, step.viewport ? &*step.viewport : &viewport, size.Width, size.Height);
+        if (step.scissor)
+            context.SetScissorRects(1, &*step.scissor, size.Width, size.Height);
+        if (step.state.stencil != UiState::Stencil::Off)
+            context.SetStencilRef(step.stencil_reference);
+        if (step.state.blending[0].source == BLEND_FACTOR_BLEND_FACTOR) {
+            const auto factor = step.blend_factor;
+            const float factors[] = {factor, factor, factor, factor};
+            context.SetBlendFactors(factors);
+        }
         if (!step.vertices.empty())
             context.SetVertexBuffers(0,
                                      static_cast<Uint32>(step.vertices.size()),
@@ -1029,10 +1071,8 @@ void FullscreenDevice::record(const Steps& steps) {
 }
 
 bool FullscreenDevice::present(const Blit& blit) {
-    if (blit.window)
-        return refuse("there is no Vulkan window yet");
     const auto* source = images_.find(blit.source);
-    const auto* destination = images_.find(blit.destination);
+    const auto* destination = output(blit.destination, blit.window);
     Steps steps;
     if (!copy_image(source ? source->color.RawPtr() : nullptr,
                     blit.from,
@@ -1079,12 +1119,6 @@ bool FullscreenDevice::copy_color(const RenderResourceRegistry&,
     return true;
 }
 
-namespace {
-constexpr const char* unavailable = "this operation is not implemented on Vulkan";
-}
-bool FullscreenDevice::draw_ui(const UiDraw&) {
-    return refuse(unavailable);
-}
 bool FullscreenDevice::dispatch(const ComputeDispatch& command) {
     std::string reason;
     if (!compute_.dispatch(command, reason))

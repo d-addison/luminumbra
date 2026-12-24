@@ -2270,6 +2270,7 @@ if(LUMINUMBRA_ENABLE_DILIGENT)
         rendering/rhi_vulkan_decal_test.cpp
         rendering/rhi_vulkan_glass_test.cpp
         rendering/rhi_vulkan_waterfall_test.cpp
+        rendering/rhi_vulkan_ui_test.cpp
         rendering/synthetic_mesh_fixture.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/ComputeStore.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/DeviceVk.cpp
@@ -2288,6 +2289,7 @@ if(LUMINUMBRA_ENABLE_DILIGENT)
         ../src/luminumbra_client/rendering/rhi/diligent/AtlasBake.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/FoliageDraw.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/WaterDraw.cpp
+        ../src/luminumbra_client/rendering/rhi/diligent/UiDraw.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/WaterfallDraw.cpp
     )
     target_compile_definitions(rhi_vulkan_pass_test PRIVATE

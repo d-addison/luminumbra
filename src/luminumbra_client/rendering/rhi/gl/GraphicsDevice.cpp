@@ -15,6 +15,7 @@
 #include "../WaterfallDraw.h"
 #include "Compute.h"
 #include "Resources.h"
+#include "UiCommands.h"
 
 #include <array>
 #include <glad/glad.h>
@@ -717,6 +718,12 @@ private:
         glBindVertexArray(0);
         glBindTexture(GL_TEXTURE_2D, 0);
         return true;
+    }
+    bool clear_ui(const UiClear& command) override {
+        return Gl::clear_ui(command);
+    }
+    bool copy_ui(const UiCopy& command) override {
+        return Gl::copy_ui(command);
     }
     bool present(const Blit& b) override {
         if (!bind_blit(b))

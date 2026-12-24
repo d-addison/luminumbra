@@ -28,16 +28,62 @@
 
 #include "../Ui.h"
 #include "../GraphicsDevice.h"
+#include "../UiBackend.h"
 #include "FrameBuffers.h"
 #include "LegacyLabels.h"
 #include "Resources.h"
+#include "UiCommands.h"
 #include <RmlUi/Core/Log.h>
 #include <array>
 #include <cstdlib>
 #include <limits>
 #include <unordered_map>
 
-namespace Luminumbra::Rendering::Rhi::Ui {
+namespace Luminumbra::Rendering::Rhi {
+
+// The canvas has already bound the output and set the state.
+bool Gl::clear_ui(const UiClear& command) {
+    if (command.part == UiClear::Part::Stencil) {
+        glClear(GL_STENCIL_BUFFER_BIT);
+        return true;
+    }
+    if (command.part == UiClear::Part::OpaqueBlack)
+        glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    return true;
+}
+
+bool Gl::copy_ui(const UiCopy& command) {
+    const auto input = Resources::name(command.resources, command.source);
+    if (command.texture) {
+        const auto image = Resources::name(command.resources, command.texture);
+        if (!input || !image || command.destination)
+            return false;
+        glBindTexture(GL_TEXTURE_2D, image);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, input);
+        glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, command.to.right, command.to.top);
+        return true;
+    }
+    const auto output = Resources::name(command.resources, command.destination);
+    if (!input || !output || input == output)
+        return false;
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, input);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, output);
+    const auto &from = command.from, &to = command.to;
+    glBlitFramebuffer(from.left,
+                      from.bottom,
+                      from.right,
+                      from.top,
+                      to.left,
+                      to.bottom,
+                      to.right,
+                      to.top,
+                      GL_COLOR_BUFFER_BIT,
+                      command.linear ? GL_LINEAR : GL_NEAREST);
+    return true;
+}
+
+namespace Ui {
 namespace {
 using Gl::Resources;
 
@@ -277,6 +323,21 @@ struct Canvas::Storage {
     TargetHandle output;
     bool window = false;
     int clip_reference = 0;
+    // What OpenGL is set to, for the other backends.
+    UiState state;
+    bool blending = false, stencil_enabled = false;
+    UiState::Blend blend = UiState::Blend::Premultiplied;
+    UiState::Stencil stencil = UiState::Stencil::Any;
+    UiState current() const {
+        auto result = state;
+        result.blend = blending ? blend : UiState::Blend::Off;
+        result.stencil = stencil_enabled ? stencil : UiState::Stencil::Off;
+        result.reference = clip_reference;
+        return result;
+    }
+    void clear(UiClear::Part part) const {
+        (void)current_device().graphics().clear_ui({resources, output, window, part, current()});
+    }
     struct GLStateBackup {
         bool enable_cull_face;
         bool enable_blend;
@@ -368,9 +429,12 @@ Canvas::Token Canvas::compile(std::span<const std::byte> vertices, std::span<con
     CheckGLError("CompileGeometry");
 
     const auto token = next_token();
+    const auto handle = Resources::track<ResourceKind::Geometry>(storage->resources, vao);
+    if (auto* backend = current_device().ui())
+        (void)backend->create_ui_mesh(handle, vertices, indices);
     storage->geometries.emplace(
         token,
-        Geometry{Resources::track<ResourceKind::Geometry>(storage->resources, vao),
+        Geometry{handle,
                  Gl::frame_buffers().insert_buffer(vbo, vertices.size_bytes()),
                  Gl::frame_buffers().insert_buffer(ibo, indices.size_bytes()),
                  static_cast<int>(indices.size())});
@@ -386,6 +450,8 @@ void Canvas::release_geometry(Token token) {
     if (const auto* mesh = geometry(token)) {
         auto& registry = storage->resources;
         const auto vao = Resources::name(registry, mesh->handle);
+        if (auto* backend = current_device().ui())
+            backend->release_ui(mesh->handle);
         if (registry.release(mesh->handle))
             glDeleteVertexArrays(1, &vao);
         Gl::release_buffer(mesh->vertices);
@@ -403,8 +469,10 @@ Canvas::Token Canvas::create_texture(std::span<const unsigned char> pixels, int 
     if (!image)
         return {};
     const auto token = next_token();
-    storage->textures.emplace(token,
-                              Resources::track<ResourceKind::Texture>(storage->resources, image));
+    const auto handle = Resources::track<ResourceKind::Texture>(storage->resources, image);
+    if (auto* backend = current_device().ui())
+        (void)backend->create_ui_texture(handle, pixels, width, height);
+    storage->textures.emplace(token, handle);
     return token;
 }
 
@@ -417,6 +485,8 @@ void Canvas::release_texture(Token token) {
     const auto handle = texture(token);
     auto& registry = storage->resources;
     const auto name = Resources::name(registry, handle);
+    if (auto* backend = current_device().ui(); backend && handle)
+        backend->release_ui(handle);
     if (registry.release(handle))
         glDeleteTextures(1, &name);
     storage->textures.erase(token);
@@ -449,7 +519,8 @@ void Canvas::draw(ProgramHandle program,
                          storage->window,
                          image,
                          mask,
-                         keep_image};
+                         keep_image,
+                         storage->current()};
     if (current_device().graphics().draw_ui(command))
         CheckGLError("RenderCompiledGeometry");
 }
@@ -496,7 +567,11 @@ void Canvas::begin(int viewport_width, int viewport_height) {
     glGetIntegerv(GL_STENCIL_BACK_PASS_DEPTH_PASS, &glstate_backup.stencil_back.pass_depth_pass);
 
     // Setup expected GL state.
-    glViewport(0, 0, viewport_width, viewport_height);
+    storage->state = {};
+    storage->blending = storage->stencil_enabled = true;
+    storage->blend = UiState::Blend::Premultiplied;
+    storage->stencil = UiState::Stencil::Any;
+    viewport(0, 0, viewport_width, viewport_height);
 
     glClearStencil(0);
     glClearColor(0, 0, 0, 0);
@@ -604,23 +679,25 @@ void Canvas::end() {
 }
 
 void Canvas::viewport(int x, int y, int width, int height) {
+    storage->state.viewport = {x, y, width, height};
     glViewport(x, y, width, height);
 }
 void Canvas::clear(bool opaque) {
-    if (opaque)
-        glClearColor(0, 0, 0, 1);
-    glClear(GL_COLOR_BUFFER_BIT);
+    storage->clear(opaque ? UiClear::Part::OpaqueBlack : UiClear::Part::Transparent);
 }
 void Canvas::scissor(bool enabled) {
+    storage->state.scissored = enabled;
     if (enabled)
         glEnable(GL_SCISSOR_TEST);
     else
         glDisable(GL_SCISSOR_TEST);
 }
 void Canvas::scissor(int x, int y, int width, int height) {
+    storage->state.scissor = {x, y, width, height};
     glScissor(x, y, width, height);
 }
 void Canvas::clip(bool enabled) {
+    storage->stencil_enabled = enabled;
     if (enabled)
         glEnable(GL_STENCIL_TEST);
     else
@@ -631,29 +708,36 @@ void Canvas::begin_clip(Clip operation) {
     if (operation == Clip::Intersect) {
         ++reference;
     } else {
-        glClear(GL_STENCIL_BUFFER_BIT);
+        storage->clear(UiClear::Part::Stencil);
         reference = operation == Clip::Set ? 1 : 0;
     }
+    storage->stencil =
+        operation == Clip::Intersect ? UiState::Stencil::Increase : UiState::Stencil::Replace;
     glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
     glStencilFunc(GL_ALWAYS, 1, ~0u);
     glStencilOp(GL_KEEP, GL_KEEP, operation == Clip::Intersect ? GL_INCR : GL_REPLACE);
 }
 void Canvas::end_clip() {
+    storage->stencil = UiState::Stencil::Equal;
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
     glStencilFunc(GL_EQUAL, storage->clip_reference, ~0u);
 }
 void Canvas::blend(bool enabled) {
+    storage->blending = enabled;
     if (enabled)
         glEnable(GL_BLEND);
     else
         glDisable(GL_BLEND);
 }
 void Canvas::opacity(float factor) {
+    storage->blend = UiState::Blend::Factor;
+    storage->state.factor = factor;
     glBlendFunc(GL_CONSTANT_COLOR, GL_ZERO);
     glBlendColor(factor, factor, factor, factor);
 }
 void Canvas::premultiplied() {
+    storage->blend = UiState::Blend::Premultiplied;
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 }
 
@@ -674,6 +758,13 @@ bool Canvas::create_target(
               shared ? shared
                      : Resources::track<ResourceKind::DepthAttachment>(registry,
                                                                        fb.depth_stencil_buffer)};
+    if (auto* backend = current_device().ui())
+        (void)backend->create_ui_layer({target.framebuffer,
+                                        target.image,
+                                        stencil ? target.depth_stencil_buffer : DepthHandle{},
+                                        width,
+                                        height,
+                                        samples});
     return true;
 }
 
@@ -683,6 +774,13 @@ void Canvas::destroy_target(Target& target) {
     auto it = storage->targets.find(name);
     if (it == storage->targets.end())
         return;
+    if (auto* backend = current_device().ui()) {
+        backend->release_ui(target.framebuffer);
+        if (target.image)
+            backend->release_ui(target.image);
+        if (it->second.owns_depth_stencil_buffer && target.depth_stencil_buffer)
+            backend->release_ui(target.depth_stencil_buffer);
+    }
     (void)registry.release(target.framebuffer);
     (void)registry.release(target.image);
     if (it->second.owns_depth_stencil_buffer)
@@ -715,34 +813,33 @@ bool Canvas::resolve(const Target& source, const Target& destination) {
 }
 bool Canvas::blit(
     const Target& source, const Target& destination, Rect from, Rect to, Sampling sampling) {
-    const auto input = Resources::name(storage->resources, source.framebuffer);
-    const auto output = Resources::name(storage->resources, destination.framebuffer);
-    if (!input || !output || input == output)
+    const UiCopy command{storage->resources,
+                         source.framebuffer,
+                         destination.framebuffer,
+                         {},
+                         {from.left, from.bottom, from.right, from.top},
+                         {to.left, to.bottom, to.right, to.top},
+                         sampling == Sampling::Linear,
+                         storage->current()};
+    if (!current_device().graphics().copy_ui(command))
         return false;
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, input);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, output);
     storage->output = destination.framebuffer;
     storage->window = false;
-    glBlitFramebuffer(from.left,
-                      from.bottom,
-                      from.right,
-                      from.top,
-                      to.left,
-                      to.bottom,
-                      to.right,
-                      to.top,
-                      GL_COLOR_BUFFER_BIT,
-                      sampling == Sampling::Linear ? GL_LINEAR : GL_NEAREST);
     return true;
 }
 void Canvas::copy_to_texture(const Target& source, TextureHandle texture, int width, int height) {
-    const auto target = Resources::name(storage->resources, source.framebuffer);
-    const auto image = Resources::name(storage->resources, texture);
-    if (!target || !image || texture == source.image)
+    if (!texture || texture == source.image)
         return;
-    glBindTexture(GL_TEXTURE_2D, image);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, target);
-    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
+    const UiCopy::Edges region{0, 0, width, height};
+    (void)current_device().graphics().copy_ui({storage->resources,
+                                               source.framebuffer,
+                                               {},
+                                               texture,
+                                               region,
+                                               region,
+                                               false,
+                                               storage->current()});
 }
 
-} // namespace Luminumbra::Rendering::Rhi::Ui
+} // namespace Ui
+} // namespace Luminumbra::Rendering::Rhi

@@ -14,6 +14,7 @@ namespace Luminumbra::Rendering {
 class RenderResourceRegistry;
 
 namespace Rhi {
+class UiBackend;
 class UniformReceiver;
 
 struct Capabilities {
@@ -155,6 +156,32 @@ struct Draw {
     }
 };
 
+// How the canvas draws. OpenGL already has all of it set.
+struct UiState {
+    struct Area {
+        int left = 0, bottom = 0, width = 0, height = 0;
+    };
+    enum class Blend {
+        Off,
+        Premultiplied,
+        Factor // Scales the image by the factor and drops what is there.
+    };
+    enum class Stencil {
+        Off,
+        Any,     // Draws everywhere.
+        Equal,   // Draws where the stencil holds the reference.
+        Replace, // Sets the stencil to one, and draws no color.
+        Increase // Adds one to the stencil, and draws no color.
+    };
+    Area viewport;
+    bool scissored = false;
+    Area scissor;
+    Blend blend = Blend::Off;
+    float factor = 1;
+    Stencil stencil = Stencil::Off;
+    int reference = 0;
+};
+
 // Indexed, premultiplied UI in an active layer or the explicit window.
 // The UI pass selects its program and sets loose parameters before submission.
 struct UiDraw {
@@ -169,6 +196,36 @@ struct UiDraw {
     TextureHandle image;
     TextureHandle mask;
     bool keep_image = false;
+    UiState state{};
+};
+
+// Clears one part of a layer or of the window. The scissor limits it.
+struct UiClear {
+    const RenderResourceRegistry& resources;
+    TargetHandle target;
+    bool window;
+    enum class Part {
+        Transparent,
+        OpaqueBlack,
+        Stencil
+    } part;
+    UiState state{};
+};
+
+// Copies the color of a layer. Edges that are the wrong way round flip the image.
+struct UiCopy {
+    struct Edges {
+        int left, bottom, right, top;
+    };
+    const RenderResourceRegistry& resources;
+    TargetHandle source;
+    // One of the two. The scissor limits a copy to a layer. A copy to a texture keeps the
+    // size and starts at the lower left corner of both.
+    TargetHandle destination;
+    TextureHandle texture;
+    Edges from, to;
+    bool linear = false;
+    UiState state{};
 };
 
 struct Blit {
@@ -208,6 +265,8 @@ public:
     // Rejection leaves the current command stream and state untouched.
     [[nodiscard]] virtual bool draw(const Draw& draw) = 0;
     [[nodiscard]] virtual bool draw_ui(const UiDraw& draw) = 0;
+    [[nodiscard]] virtual bool clear_ui(const UiClear& clear) = 0;
+    [[nodiscard]] virtual bool copy_ui(const UiCopy& copy) = 0;
     [[nodiscard]] bool draw_fullscreen(const Draw& command) {
         return draw(command);
     }
@@ -247,6 +306,10 @@ public:
     virtual CommandEncoder& graphics() = 0;
     // Where set_uniform goes while this device is in use. Null means OpenGL.
     virtual UniformReceiver* uniforms() {
+        return nullptr;
+    }
+    // Null means OpenGL here too.
+    virtual UiBackend* ui() {
         return nullptr;
     }
 };

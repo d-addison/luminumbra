@@ -250,6 +250,7 @@ _CONFIGURATION_ONLY_SOURCES = frozenset({
     "src/luminumbra_client/rendering/rhi/diligent/FoliageDraw.cpp",
     "src/luminumbra_client/rendering/rhi/diligent/WaterDraw.cpp",
     "src/luminumbra_client/rendering/rhi/diligent/WaterfallDraw.cpp",
+    "src/luminumbra_client/rendering/rhi/diligent/UiDraw.cpp",
     "test/core/profiler_enabled_compile.cpp",
     "test/rendering/dual_backend_diligent.cpp",
     "test/rendering/rhi_device_bringup_test.cpp",
@@ -269,6 +270,7 @@ _CONFIGURATION_ONLY_SOURCES = frozenset({
     "test/rendering/rhi_vulkan_decal_test.cpp",
     "test/rendering/rhi_vulkan_glass_test.cpp",
     "test/rendering/rhi_vulkan_waterfall_test.cpp",
+    "test/rendering/rhi_vulkan_ui_test.cpp",
     "test/static_scene/static_scene_test.cpp",
     "tools/persistence/powerloss_shim.c",
 })

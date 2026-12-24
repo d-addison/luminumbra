@@ -80,6 +80,9 @@ public:
     bool upload(TextureHandle handle, std::span<const std::byte> pixels, std::uint32_t level = 0);
     void bind(TextureHandle handle, Diligent::ITexture& texture, Filter filter, Wrap wrap);
     void bind(TargetHandle handle, Diligent::ITexture* color, Diligent::ITexture* depth);
+    // Forgets the handle. Commands already recorded keep the image alive.
+    void erase(TextureHandle handle);
+    void erase(TargetHandle handle);
     // Every color image, in the order of the outputs.
     void bind(TargetHandle handle,
               std::span<Diligent::ITexture* const> colors,

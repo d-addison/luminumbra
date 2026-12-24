@@ -236,7 +236,8 @@ class DrawHistoryInventory(unittest.TestCase):
         # Include future encoder methods even if their names do not start with draw.
         encoder = device.split("class CommandEncoder {", 1)[1].split("};", 1)[0]
         methods = re.findall(r"\[\[nodiscard\]\]\s+(?:virtual\s+)?\w+\s+(\w+)\s*\(", encoder)
-        non_draw = {"dispatch", "present", "copy_depth", "copy_color", "begin_gbuffer", "bind_gbuffer"}
+        non_draw = {"dispatch", "present", "copy_depth", "copy_color", "begin_gbuffer",
+                    "bind_gbuffer", "clear_ui", "copy_ui"}
         commands = dict(re.findall(r"\b(\w+)\s*\(const (\w+)&", encoder))
         self.assertIn("draw", methods)
         for method in set(methods) - non_draw:
