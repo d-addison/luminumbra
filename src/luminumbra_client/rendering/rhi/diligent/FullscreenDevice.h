@@ -465,7 +465,7 @@ private:
     bool plan_resolve(const Draw& draw,
                       Program& program,
                       const Resolve& state,
-                      Views views,
+                      const Views& views,
                       const Step& base,
                       Steps& steps);
     bool plan_caustics(const CausticsDraw& draw, Steps& steps);

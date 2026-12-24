@@ -959,7 +959,7 @@ bool FullscreenDevice::plan(const Draw& draw,
 bool FullscreenDevice::plan_resolve(const Draw& draw,
                                     Program& program,
                                     const Resolve& state,
-                                    Views views,
+                                    const Views& views,
                                     const Step& base,
                                     Steps& steps) {
     auto* output = texture(state.output);

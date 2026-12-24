@@ -208,7 +208,7 @@ void main() {
         program = std::make_unique<Shader>(file("draw_range.vert", vertex).c_str(),
                                            file("draw_range.frag", fragment).c_str());
         ASSERT_TRUE(program->IsValid()) << program->Diagnostic();
-        ASSERT_TRUE(program->ValidateLayout({.pass_name = "draw_range"})); // Samples nothing.
+        ASSERT_TRUE(program->ValidateLayout({"draw_range", {}, {}, {}})); // Samples nothing.
         // Two triangles as a strip, then two more a little nearer.
         std::vector<Vertex> corners;
         for (const float z : {.4f, .7f})
@@ -361,7 +361,7 @@ void main() {
     const auto fragment = testing::TempDir() + "draw_range.frag";
     Shader points(path.c_str(), fragment.c_str());
     ASSERT_TRUE(points.IsValid()) << points.Diagnostic();
-    ASSERT_TRUE(points.ValidateLayout({.pass_name = "draw_points"}));
+    ASSERT_TRUE(points.ValidateLayout({"draw_points", {}, {}, {}}));
     auto draw = command();
     draw.program = points.handle();
     draw.raster.topology = Rhi::Topology::Points;
