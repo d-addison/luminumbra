@@ -66,6 +66,7 @@ inline constexpr auto kEarlyScanValueOptions = std::to_array<std::string_view>({
     "--min-renderable-chunks",
     "--mutate-replay-fixture",
     "--npcs",
+    "--packages",
     "--parked-bytes-limit",
     "--perf-profile",
     "--persistence-phase",
