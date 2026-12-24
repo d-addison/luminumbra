@@ -99,6 +99,7 @@ struct CaveLive::Work {
     IVec3 origin{};
     std::shared_ptr<FitJob> fit;
     bool published = false;
+    std::uint64_t publishedTerrain = 0, publishedCollision = 0;
     // Windows that gave nothing, and windows to leave alone for a while.
     std::set<std::tuple<int, int, int>> empty;
     std::map<std::tuple<int, int, int>, std::uint64_t> held;
@@ -106,7 +107,11 @@ struct CaveLive::Work {
 
 CaveLive::CaveLive(Windows source)
     : windows(std::move(source)) {}
+CaveLive::CaveLive()
+    : CaveLive(CaveMouthWindows) {}
 CaveLive::~CaveLive() = default;
+CaveLive::CaveLive(CaveLive&&) noexcept = default;
+CaveLive& CaveLive::operator=(CaveLive&&) noexcept = default;
 
 void CaveLive::Reset() {
     work.reset(); // Running jobs own their payloads.
@@ -152,9 +157,11 @@ void CaveLive::Tick(JobSystem& jobs,
 
     if (w.published) {
         if (!presentation.fitted) {
-            // Retired by the presentation. An edit explains it; otherwise wait.
+            // Retired by the presentation. An edit since publication explains it, whichever
+            // frame saw it; anything else would only repeat, so wait.
             w.published = false;
-            if (!edited && world.terrain_edit_revision() == w.terrainEdit)
+            if (w.publishedTerrain == world.terrain_edit_revision() &&
+                w.publishedCollision == world.collision_edit_revision())
                 w.held[Key(w.origin)] = w.ticks + kRetryTicks;
         } else if (Away(w.origin, eye) > kDropMetres) {
             presentation.fitted.reset();
@@ -253,6 +260,8 @@ void CaveLive::Tick(JobSystem& jobs,
             } else if (World::CaveRouteCurrent(*fit->route, world)) {
                 presentation.fitted = fit->result;
                 w.published = true;
+                w.publishedTerrain = world.terrain_edit_revision();
+                w.publishedCollision = world.collision_edit_revision();
                 w.stage = Work::Stage::Idle;
             } else {
                 w.stage = Work::Stage::Idle;

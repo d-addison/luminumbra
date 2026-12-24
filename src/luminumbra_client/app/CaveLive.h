@@ -33,8 +33,11 @@ class CaveLive {
 public:
     using Windows = std::function<std::vector<IVec3>(const Systems::SHIELD_WorldSystem&, Vec3)>;
 
-    explicit CaveLive(Windows windows = CaveMouthWindows);
+    CaveLive();
+    explicit CaveLive(Windows windows);
     ~CaveLive();
+    CaveLive(CaveLive&&) noexcept;
+    CaveLive& operator=(CaveLive&&) noexcept;
     CaveLive(const CaveLive&) = delete;
     CaveLive& operator=(const CaveLive&) = delete;
 

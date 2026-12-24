@@ -328,7 +328,9 @@ TEST_F(AtlasCaveDressing, LiveSurveyPublishesDropsAndRefitsDressing) {
     EXPECT_FALSE(shown.fitted);
     ASSERT_TRUE(published());
 
+    // The client's order: the next frame ticks before it sees the stale opening.
     ASSERT_GT(world->EditTerrainVoxel(anchor, 1.f, false, nullptr), 0);
+    live.Tick(surveys.jobs, *world, anchor, shown, nullptr);
     EXPECT_FALSE(shown.Frame(world.get(), quiet, anchor, 0));
     ASSERT_FALSE(shown.fitted);
     EXPECT_TRUE(published()) << "no new fit after digging";
