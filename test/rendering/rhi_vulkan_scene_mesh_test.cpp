@@ -183,6 +183,7 @@ TEST_F(RhiVulkanSceneMesh, DrawsPropsWithTheirOwnImages) {
         auto base = std::make_shared<StaticTexture>();
         base->identity = key;
         base->mips = {{1, 1, std::move(rgba)}};
+        base->encoding = StaticEncoding::Srgb;
         payload.maps.base.texture = payload.maps.emission.texture = std::move(base);
         auto mesh = MeshLoader::Adopt(payload);
         ASSERT_TRUE(mesh);

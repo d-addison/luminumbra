@@ -114,12 +114,13 @@ TEST_F(RhiVulkanDiagnostic, NamesTheOwnerOfEachScenePixel) {
 // stay empty.
 TEST_F(RhiVulkanDiagnostic, NamesTheParticlesInFrontOfTheScene) {
     using Rhi::StorageFormat;
+    ASSERT_NO_FATAL_FAILURE(open_scene());
     const auto color = image<std::array<u16, 4>>("color", StorageFormat::RGBA16F, {{}}, wide, high);
     context.motion_vectors =
-        image<std::array<u16, 2>>("motion_vectors", StorageFormat::RG16F, {{}}, wide, high);
+        image<std::array<u16, 2>>("forward_motion", StorageFormat::RG16F, {{}}, wide, high);
     // Nothing lies in front of the particles.
     context.fullscreen.sampled_depth =
-        image<float>("gbuffer_depth", StorageFormat::R32F, {0.f}, wide, high);
+        image<float>("nearest_depth", StorageFormat::R32F, {0.f}, wide, high);
     context.fullscreen.scene.target =
         Rhi::PassResources::current()->create_target({{&color, 1}, {}, {}});
     ASSERT_TRUE(context.fullscreen.scene.target);
@@ -133,14 +134,14 @@ TEST_F(RhiVulkanDiagnostic, NamesTheParticlesInFrontOfTheScene) {
         camera.GetProjectionMatrix(float(wide), float(high)) * camera.GetViewMatrix();
     context.prev_view_proj_valid = true;
 
-    ParticlePass pass;
-    pass.init_shader(LUMINUMBRA_SOURCE_ROOT);
-    pass.init_buffers();
-    ASSERT_NE(pass.add_emitter(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) /
-                                   "data/common/particles/fixture_sparkle.json",
-                               {0, 0, 0}),
+    ParticlePass particles;
+    particles.init_shader(LUMINUMBRA_SOURCE_ROOT);
+    particles.init_buffers();
+    ASSERT_NE(particles.add_emitter(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) /
+                                        "data/common/particles/fixture_sparkle.json",
+                                    {0, 0, 0}),
               ParticlePass::kInvalidEmitter);
-    pass.update(1);
+    particles.update(1);
 
     Rhi::DiagnosticTargets deferred, forward;
     ASSERT_TRUE(deferred.ensure(true, extent));
@@ -149,7 +150,8 @@ TEST_F(RhiVulkanDiagnostic, NamesTheParticlesInFrontOfTheScene) {
     DiagnosticDrawTable table;
     {
         GBufferDiagnosticCapture capture(deferred, table, &forward);
-        EXPECT_GT(pass.execute(context, camera, ParticlePass::CallerState{}), 20u);
+        draw_scene(); // Without it there is nothing to stand in front of.
+        EXPECT_GT(particles.execute(context, camera, ParticlePass::CallerState{}), 20u);
         EXPECT_FALSE(capture.refused());
         EXPECT_FALSE(capture.attachment_failed());
     }
@@ -169,13 +171,14 @@ TEST_F(RhiVulkanDiagnostic, NamesTheParticlesInFrontOfTheScene) {
     };
     const auto captured = texels();
     ASSERT_TRUE(Rhi::PassResources::current()->clear(color, 0));
-    EXPECT_GT(pass.execute(context, camera, ParticlePass::CallerState{}), 20u);
+    EXPECT_GT(particles.execute(context, camera, ParticlePass::CallerState{}), 20u);
     EXPECT_EQ(texels(), captured);
 
     EXPECT_TRUE(forward.reset());
     EXPECT_TRUE(deferred.reset());
-    pass.destroy_buffers();
-    pass.reset_shader();
+    particles.destroy_buffers();
+    particles.reset_shader();
     Rhi::PassResources::current()->release(context.fullscreen.scene.target);
+    close_scene();
 }
 } // namespace

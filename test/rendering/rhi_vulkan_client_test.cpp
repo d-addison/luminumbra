@@ -226,6 +226,7 @@ TEST_F(RhiVulkanClientDraw, CapturesRegionsOfImages) {
         desc.width = 3;
         desc.height = 2;
         desc.format = format;
+        desc.min_filter = desc.mag_filter = Rhi::SamplerFilter::Nearest;
         return images.create_texture(name, desc);
     };
     const auto bytes = make("bytes", Rhi::StorageFormat::RGBA8Unorm);
@@ -337,11 +338,15 @@ TEST_F(RhiVulkanClientWindow, LosesTheDeviceOnRequest) {
     ASSERT_TRUE(backend) << error;
     ASSERT_TRUE(host.attach(std::move(backend)));
     host.set_swap_interval(0);
-    EXPECT_TRUE(host.present());
+    const auto show = [&] {
+        host.begin_frame();
+        return host.present();
+    };
+    EXPECT_TRUE(show());
     EXPECT_TRUE(Rhi::current_device().loss().empty());
-    static_cast<void>(host.present());
+    static_cast<void>(show());
     EXPECT_FALSE(Rhi::current_device().loss().empty());
-    EXPECT_FALSE(host.present());
+    EXPECT_FALSE(show());
 }
 
 // Run only as the new process of the test below.

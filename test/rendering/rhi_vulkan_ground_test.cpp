@@ -190,7 +190,7 @@ TEST_F(RhiVulkanGround, RefusesChunksOnALostDevice) {
 TEST_F(RhiVulkanGround, CastsTheSameShadowsWithoutOpenGl) {
     constexpr unsigned side = 32;
     glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
-    glDisable(GL_CULL_FACE);
+    glEnable(GL_CULL_FACE); // As in the client, which other devices take for granted.
     const auto cast = [&](auto&& read) {
         RenderResourceRegistry own;
         ShadowPass pass;
@@ -198,8 +198,9 @@ TEST_F(RhiVulkanGround, CastsTheSameShadowsWithoutOpenGl) {
         pass.init_shader(LUMINUMBRA_SOURCE_ROOT);
         ASSERT_TRUE(pass.init_shadow_map(own)) << draws->last_refusal();
         TerrainChunks ground;
-        ASSERT_NO_FATAL_FAILURE(ground.add({-.4f, 0, .2f}, .4f, 3));
-        ASSERT_NO_FATAL_FAILURE(ground.add({.4f, .2f, -.5f}, .3f, 9));
+        // They face away from the light, because only such ground casts.
+        ASSERT_NO_FATAL_FAILURE(ground.add_wall({-.4f, 0, .2f}, {-.4f, 0, .1f}, {0, .4f, .05f}));
+        ASSERT_NO_FATAL_FAILURE(ground.add_wall({.4f, .2f, -.5f}, {-.3f, 0, .1f}, {0, .3f, 0}));
         ShadowPassInput input;
         for (int i = 0; i < ShadowMap::CASCADE_COUNT; ++i)
             input.light_space_matrices.push_back(

@@ -136,14 +136,25 @@ protected:
 
     // For the terrain callback of a pass. The stream talks to OpenGL directly, so it is
     // called here once for each device. A stream that leaves out hidden chunks keeps
-    // images of its device, so Vulkan then needs one of its own.
+    // images of its device, so Vulkan then needs one of its own. The last argument has the
+    // triangles counted, and hears when each device is done.
     void submit_terrain(Rhi::TerrainPool& pool,
                         Rhi::TerrainStream& stream,
                         const Rhi::TerrainStream::Submission& submission,
-                        Rhi::TerrainStream* on_vulkan = nullptr) {
+                        Rhi::TerrainStream* on_vulkan = nullptr,
+                        const std::function<void(bool vulkan)>& submitted = {}) {
         const auto submit = [&](auto&) {
             const bool second = on_vulkan && &Rhi::current_device() == draws.get();
-            (second ? *on_vulkan : stream).submit(pool, submission);
+            auto& used = second ? *on_vulkan : stream;
+            if (submitted) {
+                {
+                    const Rhi::TerrainStream::PrimitiveScope counting(used);
+                    used.submit(pool, submission);
+                }
+                submitted(second);
+            } else {
+                used.submit(pool, submission);
+            }
             return true;
         };
         if (&Rhi::current_device() == draws.get()) {

@@ -415,14 +415,11 @@ TEST_F(RhiVulkanGBuffer, CountsTheTrianglesOfTerrain) {
         }
         std::vector<std::string> on_opengl, on_vulkan;
         input.submit_terrain_chunks = [&](const glm::vec4(&)[6]) {
-            const bool vk = &Rhi::current_device() == draws.get();
-            {
-                const Rhi::TerrainStream::PrimitiveScope counting(vk ? vulkan_stream : opengl);
-                submit_terrain(ground.pool, opengl, ground.submission(), &vulkan_stream);
-            }
-            auto& kept = vk ? on_vulkan : on_opengl;
-            for (auto& line : lines.take())
-                kept.push_back(std::move(line));
+            submit_terrain(ground.pool, opengl, ground.submission(), &vulkan_stream, [&](bool vk) {
+                auto& kept = vk ? on_vulkan : on_opengl;
+                for (auto& line : lines.take())
+                    kept.push_back(std::move(line));
+            });
             return TerrainSubmitStats{};
         };
         for (int i = 0; i < 8; ++i) {
