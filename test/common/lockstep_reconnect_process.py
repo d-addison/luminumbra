@@ -44,7 +44,9 @@ def main():
         if trace != (guest_home / "trace.txt").read_text(encoding="utf-8"):
             raise RuntimeError("The two processes disagree")
         lines = trace.splitlines()
-        if len(lines) != 21 or lines[-1] != "links 6":
+        # One hash of the start and one every 30 ticks up to tick 600.
+        ticks = [line.split()[0] for line in lines[:-1]]
+        if ticks != [str(tick) for tick in range(0, 601, 30)] or lines[-1] != "links 6":
             raise RuntimeError(f"Unexpected trace: {lines[-1:]}, {len(lines)} lines")
         print(f"matched {len(lines) - 1} checkpoints over 6 links")
 
