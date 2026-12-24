@@ -221,6 +221,7 @@ bool GameSession::RestoreHeldItem(const luminumbra::game::BipedPolicy& policy,
                                   body::BodyState& state) {
     if (m_continuationOptions.body_plan || !policy.arms)
         return false;
+    const auto& arms = *policy.arms;
     const auto& objects = m_groundObjects.objects();
     const auto marked = std::ranges::find_if(
         objects, [](const auto& entry) { return (entry.second.flags & GroundObject::kHeld) != 0; });
@@ -239,8 +240,9 @@ bool GameSession::RestoreHeldItem(const luminumbra::game::BipedPolicy& policy,
     if (!object)
         return false;
     state = std::move(next);
-    m_bodyCustody.push_back({luminumbra::game::HeldItem(*policy.arms, *object, state.key), object});
-    m_bodyCustody.back().retained->flags = 0;
+    auto kept = *object;
+    kept.flags = 0;
+    m_bodyCustody.push_back({luminumbra::game::HeldItem(arms, kept, state.key), kept});
     return true;
 }
 

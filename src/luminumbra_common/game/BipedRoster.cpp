@@ -219,9 +219,9 @@ bool BipedRoster::Add(body::BodyEntry& entry,
         return false;
     auto& actions = seat.actions.emplace(body::GroundActions{
         {*seat.policy->profile, seat.policy->stances, {load, {}}}, entry, seat.set, work});
-    const bool arms = seat.policy->arms.has_value();
+    const auto& arms = seat.policy->arms;
     if (arms)
-        seat.fighter = m_combat.Join(*seat.policy->profile, *seat.policy->arms, entry, actions);
+        seat.fighter = m_combat.Join(*seat.policy->profile, *arms, entry, actions);
     if ((arms && !seat.fighter) ||
         actions.Prepare(medium, lease, token) != body::SweepFault::None) {
         if (seat.fighter)
