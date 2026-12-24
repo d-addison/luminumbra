@@ -247,7 +247,8 @@ TEST(DistantPolicyTest, ShippedPopulationCoversEverySpeciesAndBiome) {
     for (const auto& entry :
          std::filesystem::directory_iterator(root / "data/common/creatures/species")) {
         const auto name = entry.path().stem().string();
-        EXPECT_NE(std::ranges::find(founders, CreatureSpeciesId16(name)), founders.end()) << name;
+        EXPECT_NE(std::ranges::find(founders, CreatureSpeciesId16(name.c_str())), founders.end())
+            << name;
         ++kinds;
     }
     EXPECT_EQ(kinds, world.species_table->size());

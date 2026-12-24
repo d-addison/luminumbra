@@ -15,6 +15,7 @@
 #include "app/FarmSpeciesCache.h"
 #include "app/FrameAudioState.h"
 #include "app/PhotoEnvironment.h"
+#include "app/WildlifeContacts.h"
 #include "app/WildlifeLibrary.h"
 
 #include "../../../include/luminumbra/core/Types.h"
@@ -338,7 +339,7 @@ struct WorldDressingState {
     // Animals come from the session's founder list instead of the ambient ring.
     bool regionalWildlife = false;
     std::size_t wildlifeCursor = 0;
-    std::vector<WildlifeContact> wildlifeContacts; // feet that landed in the last frame
+    std::vector<WildlifeContact> wildlifeContacts;   // feet that landed in the last frame
     std::vector<WildlifeFootfall> wildlifeFootfalls; // the audible ones, ready to play
     bool dispatched = false;
 };
