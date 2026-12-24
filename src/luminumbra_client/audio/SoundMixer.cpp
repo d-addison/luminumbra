@@ -1089,6 +1089,10 @@ void SoundMixer::SetHeadphones(bool headphones) {
     m_impl->headphones = headphones;
 }
 
+bool SoundMixer::HasHeadphoneMode() const noexcept {
+    return m_impl->spatializer->HasHeadphoneMode();
+}
+
 void SoundMixer::Update(float dt_s) {
     Impl& impl = *m_impl;
     const float dt = std::isfinite(dt_s) ? std::max(dt_s, 0.0f) : 0.0f;

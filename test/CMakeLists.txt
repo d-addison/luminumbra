@@ -866,7 +866,14 @@ luminumbra_configure_first_party_target(acoustic_occlusion_test_support)
 # Share the production graph across the device-free audio tests.
 add_library(audio_manager_test_support OBJECT
     ../src/luminumbra_client/audio/MiniaudioManager.cpp
-    ../src/luminumbra_client/audio/AudioSpatialCluster.cpp)
+    ../src/luminumbra_client/audio/AudioSpatialCluster.cpp
+    ../src/luminumbra_client/audio/AudioDeviceRecovery.cpp
+    ../src/luminumbra_client/audio/AudioOutput.cpp
+    ../src/luminumbra_client/audio/MiniaudioOutputDevice.cpp
+    ../src/luminumbra_client/audio/SoundClips.cpp
+    ../src/luminumbra_client/audio/SoundEvents.cpp
+    ../src/luminumbra_client/audio/SoundFileDecoder.cpp
+    ../src/luminumbra_client/audio/SoundMixer.cpp)
 target_include_directories(audio_manager_test_support PUBLIC
     ../src
     ../src/luminumbra_client
@@ -1626,6 +1633,19 @@ target_compile_definitions(sound_engine_test PRIVATE
 target_include_directories(sound_engine_test PRIVATE ../include ../src ../src/luminumbra_client)
 target_link_libraries(sound_engine_test PRIVATE gtest_main glm::glm nlohmann_json)
 luminumbra_configure_first_party_target(sound_engine_test)
+
+# Output device worker and file decoding; scripted devices and miniaudio's null
+# backend only, never sound hardware.
+add_executable(audio_output_test
+    audio/audio_output_test.cpp
+    ../src/luminumbra_client/audio/AudioDeviceRecovery.cpp
+    ../src/luminumbra_client/audio/AudioOutput.cpp
+    ../src/luminumbra_client/audio/MiniaudioOutputDevice.cpp
+    ../src/luminumbra_client/audio/SoundFileDecoder.cpp
+)
+target_include_directories(audio_output_test PRIVATE ../include ../src ../src/luminumbra_client)
+target_link_libraries(audio_output_test PRIVATE gtest_main glm::glm miniaudio nlohmann_json)
+luminumbra_configure_first_party_target(audio_output_test)
 
 # Deterministic offline/real-time HRTF binaural spatializer (CPU-only, GL-free, no audio device).
 add_executable(hrtf_spatializer_test

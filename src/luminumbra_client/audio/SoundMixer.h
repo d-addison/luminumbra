@@ -137,6 +137,7 @@ public:
     void SetBusGain(MixBus bus, float gain);
     void SetPreset(SoundPreset preset);
     void SetHeadphones(bool headphones);
+    [[nodiscard]] bool HasHeadphoneMode() const noexcept;
 
     // Once per game update, after the calls above.
     void Update(float dt_s);

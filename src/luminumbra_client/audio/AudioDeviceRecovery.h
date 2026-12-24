@@ -31,9 +31,9 @@ struct SavedAudioSettings {
 
 struct BackendOperationResult {
     bool ok = false;
-    std::string device_id;
+    std::string device_id{};
     std::uint32_t sample_rate = 0;
-    std::string refusal_reason;
+    std::string refusal_reason{};
 };
 
 struct BackendActiveSnapshot {

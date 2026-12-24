@@ -98,6 +98,12 @@ public:
     virtual void EndBlock(StereoMix mix) noexcept {
         (void)mix;
     }
+
+    // True when SpatialBlock::headphones changes the output. Settings offer the
+    // headphone choice only then.
+    [[nodiscard]] virtual bool HasHeadphoneMode() const noexcept {
+        return false;
+    }
 };
 
 // Equal-power left/right panning. No HRTF, occlusion or reverb.

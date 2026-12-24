@@ -23,6 +23,9 @@ namespace Luminumbra::Client {
 namespace App {
 struct PartSound;
 }
+namespace Audio {
+class SoundMixer;
+}
 
 // Pure presentation gain: stronger is louder; each additional 600 m attenuates
 // the cue. Negative distance is treated as zero; unknown inputs are silent.
@@ -72,6 +75,26 @@ public:
     // Backend availability, independent of saved volume levels. This does not
     // assert that a particular sound is audible or that an output device works.
     virtual bool IsPlaybackEnabled() const = 0;
+    // Why nothing can be heard right now, for the settings screen. Empty while an
+    // output device is playing. Changes as devices come and go.
+    virtual std::string OutputUnavailableReason() const {
+        return IsPlaybackEnabled() ? "" : "Audio playback disabled or unavailable";
+    }
+
+    // The data-driven sound engine (docs/audio-sound-engine.md), or null when
+    // playback is off. Valid until Shutdown; control thread only.
+    virtual Audio::SoundMixer* Sounds() {
+        return nullptr;
+    }
+    // "natural", "clear" or "night"; false for any other name.
+    virtual bool SetSoundPreset(const std::string&) {
+        return false;
+    }
+    virtual void SetHeadphones(bool) {}
+    // False while headphone output would sound the same as loudspeakers.
+    virtual bool HasHeadphoneMode() const {
+        return false;
+    }
 
     virtual void PlayPropVoices(std::span<const PropVoice>) {}
     virtual void ClearPropVoices() {}
