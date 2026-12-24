@@ -47,7 +47,8 @@ TEST(AcousticGrid, RaycastFindsWallAndNormal) {
     CarveRooms(world);
     const auto grid = Build(world, kListener);
     const auto hit = grid->Raycast(kListener, {1.0f, 0.0f, 0.0f}, 50.0f);
-    ASSERT_TRUE(hit);
+    if (!hit)
+        FAIL();
     EXPECT_NEAR(hit->distance, 3.5f, 1e-3f);
     EXPECT_EQ(hit->normal, glm::vec3(-1.0f, 0.0f, 0.0f));
     EXPECT_FALSE(grid->Raycast(kListener, {1.0f, 0.0f, 0.0f}, 3.0f));

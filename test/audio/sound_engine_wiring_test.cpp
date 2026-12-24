@@ -60,7 +60,7 @@ protected:
 
     static Audio::SoundRequest Request(const Audio::SoundMixer& sounds, const char* name) {
         Audio::SoundRequest request;
-        request.event = sounds.Library().Find(name).value();
+        request.event = sounds.Library().Find(name).value_or(UINT32_MAX);
         return request;
     }
     // Level of the last tenth of `seconds`, while `each` runs once per block.

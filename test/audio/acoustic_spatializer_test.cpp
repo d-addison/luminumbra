@@ -26,12 +26,22 @@
 // These definitions also replace the ones Steam Audio's shared library imports, which
 // the linker's --wrap cannot do.
 namespace {
-thread_local bool g_probing = false;
-std::atomic<int> g_allocations{0};
-std::atomic<int> g_locks{0};
+// Constant initialization: malloc uses these before any constructor has run.
+bool& Probing() {
+    static constinit thread_local bool probing = false;
+    return probing;
+}
+std::atomic<int>& Allocations() {
+    static constinit std::atomic<int> count{0};
+    return count;
+}
+std::atomic<int>& Locks() {
+    static constinit std::atomic<int> count{0};
+    return count;
+}
 void CountAllocation() {
-    if (g_probing)
-        g_allocations.fetch_add(1);
+    if (Probing())
+        Allocations().fetch_add(1);
 }
 template<typename Function>
 Function Next(const char* name) {
@@ -78,14 +88,14 @@ void free(void* pointer) {
 }
 int pthread_mutex_lock(pthread_mutex_t* mutex) {
     static const auto next = Next<int (*)(pthread_mutex_t*)>("pthread_mutex_lock");
-    if (g_probing)
-        g_locks.fetch_add(1);
+    if (Probing())
+        Locks().fetch_add(1);
     return next(mutex);
 }
 int pthread_mutex_trylock(pthread_mutex_t* mutex) {
     static const auto next = Next<int (*)(pthread_mutex_t*)>("pthread_mutex_trylock");
-    if (g_probing)
-        g_locks.fetch_add(1);
+    if (Probing())
+        Locks().fetch_add(1);
     return next(mutex);
 }
 }
@@ -495,7 +505,7 @@ TEST(AcousticSpatializer, AudioThreadNeitherAllocatesNorLocks) {
         Block right{};
         const auto start = std::chrono::steady_clock::now();
 #ifdef LUMINUMBRA_AUDIO_PROBE
-        g_probing = true;
+        Probing() = true;
 #endif
         rig.spatializer.BeginBlock(rig.block);
         for (std::size_t slot = 0; slot < kMaxRenderedVoices; ++slot) {
@@ -517,7 +527,7 @@ TEST(AcousticSpatializer, AudioThreadNeitherAllocatesNorLocks) {
         }
         rig.spatializer.EndBlock({left, right});
 #ifdef LUMINUMBRA_AUDIO_PROBE
-        g_probing = false;
+        Probing() = false;
 #endif
         const std::chrono::duration<double, std::micro> took =
             std::chrono::steady_clock::now() - start;
@@ -529,18 +539,18 @@ TEST(AcousticSpatializer, AudioThreadNeitherAllocatesNorLocks) {
               << " us, p99 " << spent[5'940] << " us, max " << spent.back() << " us\n";
     EXPECT_TRUE(finite);
 #ifdef LUMINUMBRA_AUDIO_PROBE
-    EXPECT_EQ(g_allocations.exchange(0), 0);
-    EXPECT_EQ(g_locks.exchange(0), 0);
+    EXPECT_EQ(Allocations().exchange(0), 0);
+    EXPECT_EQ(Locks().exchange(0), 0);
     // The probe itself must be able to fail.
-    g_probing = true;
+    Probing() = true;
     void* volatile block = std::malloc(16);
     std::free(block);
     pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_lock(&mutex);
     pthread_mutex_unlock(&mutex);
-    g_probing = false;
-    EXPECT_EQ(g_allocations.exchange(0), 2);
-    EXPECT_EQ(g_locks.exchange(0), 1);
+    Probing() = false;
+    EXPECT_EQ(Allocations().exchange(0), 2);
+    EXPECT_EQ(Locks().exchange(0), 1);
 #endif
 }
 

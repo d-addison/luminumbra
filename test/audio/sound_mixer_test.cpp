@@ -64,7 +64,7 @@ std::unique_ptr<SoundMixer> Mixer(Json events) {
 }
 
 std::uint32_t Id(const SoundMixer& mixer, std::string_view name) {
-    return mixer.Library().Find(name).value();
+    return mixer.Library().Find(name).value_or(UINT32_MAX);
 }
 SoundRequest At(const SoundMixer& mixer, std::string_view name, glm::vec3 position = {}) {
     SoundRequest request;

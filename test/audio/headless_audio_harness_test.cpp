@@ -278,9 +278,10 @@ TEST_F(HeadlessAudioTest, ImpulseBypassIsTransparentAndRoomProducesDelayedFeedba
             }
             if (pass == 2) {
                 for (const float sample : block)
-                    energy[index] += static_cast<double>(sample) * sample;
+                    energy[static_cast<std::size_t>(index)] += static_cast<double>(sample) * sample;
                 if (index == 0) {
-                    const auto peak = std::ranges::max_element(direct) - direct.begin();
+                    const auto peak =
+                        static_cast<std::size_t>(std::ranges::max_element(direct) - direct.begin());
                     EXPECT_NEAR(block[peak], 0.25f * direct[peak], 1e-6f);
                 }
                 continue;
@@ -288,7 +289,7 @@ TEST_F(HeadlessAudioTest, ImpulseBypassIsTransparentAndRoomProducesDelayedFeedba
             ASSERT_EQ(block, index == 0 ? direct : Block{}) << "block " << index;
         }
         if (pass == 2) {
-            for (int index = 5; index < 20; ++index)
+            for (std::size_t index = 5; index < 20; ++index)
                 EXPECT_GT(energy[index], 0.0) << "block " << index;
             const auto window = [&] {
                 double sum = 0.0;

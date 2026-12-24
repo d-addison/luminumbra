@@ -47,7 +47,8 @@ Luminumbra::Materials::PhysicalMaterialRegistry ShippedMaterials() {
 TEST(SoundEvents, RoleSuppliesLevelBusAndPriority) {
     const auto library = SoundLibrary::Parse(Document({{"footstep_stone", Footstep()}}).dump());
     const auto index = library.Find("footstep_stone");
-    ASSERT_TRUE(index);
+    if (!index)
+        FAIL();
     const SoundEvent& event = library.Events()[*index];
     const RoleMix& mix = DefaultRoleMix(SoundRole::Footstep);
     EXPECT_EQ(mix.name, "footstep");
@@ -121,7 +122,10 @@ TEST(SoundEvents, AnEventCanWaitForItsRecording) {
         Document({{"thump", {{"role", "impact"}, {"no_recording", true}}}, {"step", Footstep()}})
             .dump());
     EXPECT_EQ(library.AwaitingRecordings(), std::vector<std::string>{"thump"});
-    const auto& thump = library.Events()[library.Find("thump").value()];
+    const auto index = library.Find("thump");
+    if (!index)
+        FAIL();
+    const auto& thump = library.Events()[*index];
     EXPECT_TRUE(thump.layers.empty());
     EXPECT_FALSE(thump.Loops());
 
@@ -140,7 +144,8 @@ TEST(SoundEvents, AWaitingMaterialEventIsNotReplacedByItsFallback) {
             .dump());
     const auto materials = ShippedMaterials();
     const auto request = library.Resolve(materials.Find("wood_dry")->footstep);
-    ASSERT_TRUE(request);
+    if (!request)
+        FAIL();
     EXPECT_EQ(library.Events()[request->event].name, "footstep_wood");
 }
 
@@ -160,14 +165,16 @@ TEST(SoundEvents, MaterialBindingUsesItsEventThenItsFallback) {
     const auto fallback_only =
         SoundLibrary::Parse(Document({{binding.fallback.event, Footstep()}}).dump());
     const auto fallback = fallback_only.Resolve(binding);
-    ASSERT_TRUE(fallback);
+    if (!fallback)
+        FAIL();
     EXPECT_FLOAT_EQ(fallback->gain_db, binding.fallback.gainDb);
     EXPECT_FLOAT_EQ(fallback->pitch, binding.fallback.pitchRatio);
 
     const auto both = SoundLibrary::Parse(
         Document({{binding.event, Footstep()}, {binding.fallback.event, Footstep()}}).dump());
     const auto own = both.Resolve(binding);
-    ASSERT_TRUE(own);
+    if (!own)
+        FAIL();
     EXPECT_EQ(both.Events()[own->event].name, binding.event);
     EXPECT_FLOAT_EQ(own->gain_db, 0.0f);
     EXPECT_FLOAT_EQ(own->pitch, 1.0f);

@@ -61,7 +61,8 @@ struct MiniaudioOutputDevice::State {
         ma_device_info* found = nullptr;
         ma_uint32 count = 0;
         if (!OpenContext() ||
-            ma_context_get_devices(&context, &found, &count, nullptr, nullptr) != MA_SUCCESS)
+            ma_context_get_devices(&context, &found, &count, nullptr, nullptr) != MA_SUCCESS ||
+            !found)
             return nullptr;
         const ma_device_info* fallback = nullptr;
         for (ma_uint32 i = 0; i < count; ++i) {

@@ -247,8 +247,10 @@ TEST(KitBrowser, PlacedPropLandsOnceInItsKitMaterial) {
         return true;
     });
     Load(browser);
-    const auto material =
-        browser.Kits().at("salvage-v1").manifest.parts.at("tin_cup").prop.value().materialId;
+    const auto& prop = browser.Kits().at("salvage-v1").manifest.parts.at("tin_cup").prop;
+    if (!prop)
+        FAIL();
+    const auto material = prop->materialId;
     ASSERT_FALSE(material.empty());
     browser.Select("salvage-v1", "tin_cup");
     browser.Frame(glm::dmat4(1), 0, false);

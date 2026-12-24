@@ -64,19 +64,19 @@ RemoteBodyUpdate RemoteBodySounds::Observe(std::span<const body::BodyState> stat
     }
     std::erase_if(m_bodies, [](const auto& entry) { return entry.second.quiet_s > kSilentAfterS; });
 
-    std::vector<std::pair<float, Key>> near;
+    std::vector<std::pair<float, Key>> closest;
     for (const auto& [key, known] : m_bodies)
         if (const float distance = DistanceTo(known.latest, listener); distance <= kRangeM)
-            near.emplace_back(distance, key);
-    std::sort(near.begin(), near.end());
-    if (near.size() > kMaxBodies)
-        near.resize(kMaxBodies);
+            closest.emplace_back(distance, key);
+    std::sort(closest.begin(), closest.end());
+    if (closest.size() > kMaxBodies)
+        closest.resize(kMaxBodies);
 
     RemoteBodyUpdate out;
     // A rejected sound fades wherever the body is now.
     for (const auto& [key, update] : events)
         out.events.fade.insert(out.events.fade.end(), update.fade.begin(), update.fade.end());
-    for (const auto& [distance, key] : near) {
+    for (const auto& [distance, key] : closest) {
         out.present.push_back(m_bodies.at(key).latest);
         if (const auto update = events.find(key); update != events.end())
             out.events.play.insert(
