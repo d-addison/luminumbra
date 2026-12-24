@@ -3,6 +3,7 @@
 #include "../support/AllocationScope.h"
 #include "app/FrameAudioState.h"
 #include "app/WorldContentKit.h"
+#include "audio/EnvironmentalAudioSystem.h"
 #include "audio/MiniaudioManager.h"
 #include "audio/NullAudioManager.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
@@ -262,6 +263,77 @@ TEST_F(PartAudio, WetnessAtFixedRoughness) {
     EXPECT_GT(wet, 0);
     EXPECT_LT(wet, dry);
     EXPECT_EQ(material->at("roughness"), roughness);
+}
+
+TEST_F(PartAudio, AcousticRoomDrivesTheSameAmbientStageAsDiffuseControls) {
+    const auto render = [&] {
+        EXPECT_NE(manager.PlayPart(*foliage, 1, 0, {}, 0), 0u);
+        for (int i = 0; i < 25; ++i)
+            Mix();
+        return Mix();
+    };
+    Client::Audio::AcousticReverbParameters room;
+    room.wet = 1.0f;
+    room.dry = 0.0f;
+    room.decay = 1.5f;
+    room.rt60_bands = {2.5f, 1.5f, 0.5f};
+    room.pre_delay_ms = 20.0f;
+    room.hf_damping = 0.4f;
+    manager.SetGlobalReverb(room);
+    const auto estimated = render();
+    ASSERT_GT(Energy(estimated, 0), 0.0f);
+
+    // Estimated bands already include the absorption that hf_damping summarizes.
+    Client::Audio::DiffuseReverbParams direct{
+        .wet = 1.0f, .dry = 0.0f, .size = 0.8f, .rt60 = room.rt60_bands};
+    ASSERT_NO_FATAL_FAILURE(StartMixer());
+    manager.SetGlobalReverb(direct);
+    EXPECT_EQ(render(), estimated);
+
+    // Authored damping is a separate control on top of the authored bands.
+    ASSERT_NO_FATAL_FAILURE(StartMixer());
+    room.from_override = true;
+    manager.SetGlobalReverb(room);
+    const auto authored = render();
+    EXPECT_NE(authored, estimated);
+    ASSERT_NO_FATAL_FAILURE(StartMixer());
+    direct.damping = 0.4f;
+    manager.SetGlobalReverb(direct);
+    EXPECT_EQ(render(), authored);
+    room.from_override = false;
+
+    ASSERT_NO_FATAL_FAILURE(StartMixer());
+    room.rt60_bands.fill(room.decay);
+    manager.SetGlobalReverb(room);
+    EXPECT_NE(render(), estimated);
+}
+
+TEST_F(PartAudio, WeatherPreservesRoomBandsUntilBiomeFallback) {
+    EnvironmentalAudioSystem environment(&manager);
+    Client::Audio::AcousticReverbOverride room;
+    room.label = "stone";
+    room.decay = 1.5f;
+    room.rt60_bands = Materials::BandValues{2.0f, 1.5f, 1.0f};
+    room.hf_damping = 0.4f;
+    environment.SetBiomeReverbOverride(room);
+    const auto base = environment.UpdateAcousticEnvironment({}, 0.1f);
+    ASSERT_TRUE(base.from_override);
+    const auto& applied = manager.CurrentReverbParameters();
+    for (const float rain : {1.0f, 0.5f, 0.0f}) {
+        environment.UpdateAtmosphere({}, rain, 0.0f);
+        EXPECT_EQ(applied.override_label, room.label);
+        EXPECT_FLOAT_EQ(applied.hf_damping, 0.4f);
+        EXPECT_FLOAT_EQ(applied.decay, environment.CurrentAtmosphere().reverb_decay);
+        for (std::size_t i = 0; i < base.rt60_bands.size(); ++i) {
+            EXPECT_FLOAT_EQ(applied.rt60_bands[i],
+                            base.rt60_bands[i] + rain * kAtmosphereReverbDecayBoost);
+        }
+    }
+    // Matching broadband controls still require a switch away from the override.
+    environment.ApplyBiomeReverb(room.label, room.wet, room.dry, room.decay);
+    EXPECT_FALSE(applied.from_override);
+    EXPECT_TRUE(applied.override_label.empty());
+    EXPECT_EQ(applied.rt60_bands, (Materials::BandValues{1.5f, 1.5f, 1.5f}));
 }
 
 TEST_F(PartAudio, FoliageFollowsBiomeReverb) {

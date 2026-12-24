@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <limits>
 #include <numeric>
+#include <span>
 #include <stdexcept>
 #include <vector>
 
@@ -308,6 +309,9 @@ public:
     }
     std::size_t size() const {
         return m_cursor;
+    }
+    std::span<const std::size_t> indices() const {
+        return m_ids;
     }
 
 private:

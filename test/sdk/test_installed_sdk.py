@@ -26,12 +26,15 @@ PUBLIC_HEADERS = {
     "include/luminumbra/abi/luminumbra_abi.h": "include/luminumbra/abi/luminumbra_abi.h",
     "include/luminumbra/abi/body_feature.h": "include/luminumbra/abi/body_feature.h",
     "include/luminumbra/body/Feature.h": "include/luminumbra/body/Feature.h",
+    "include/luminumbra/modules/AuthorityContributor.h": "src/luminumbra_common/core/AuthorityContributor.h",
+    "include/luminumbra/modules/ConfigRegistry.h": "src/luminumbra_common/core/ConfigRegistry.h",
     "include/luminumbra/modules/ModuleRegistry.h": "src/luminumbra_common/core/ModuleRegistry.h",
     "include/luminumbra/modules/PhaseScheduler.h": "src/luminumbra_common/core/PhaseScheduler.h",
 }
 CORE = "src/luminumbra_common/core/"
 ARCHIVES = {
-    "luminumbra_runtime": ("LifecycleGraph", "ModuleRegistry", "PhaseScheduler"),
+    "luminumbra_runtime": ("AuthorityContributor", "ConfigRegistry", "LifecycleGraph",
+                            "ModuleRegistry", "PhaseScheduler"),
     "luminumbra_simulation_clock": ("SimulationClock",),
     "luminumbra_commands": ("CommandRegistry",),
     "luminumbra_fields": ("FieldService",),
@@ -59,6 +62,7 @@ def runtime_inputs(archives):
     if not archives:
         return ()
     return (*runtime_headers(archives).values(), CORE + "LifecycleGraph.h",
+            CORE + "CanonicalStateHash.h", CORE + "IntegerPrimitives.h",
             *(CORE + name + ".cpp" for target in archives for name in ARCHIVES[target]))
 
 

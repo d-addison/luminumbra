@@ -3,6 +3,7 @@
 
 #include "WorldScatter.h"
 #include "WorldScatterStreamer.h"
+#include "core/TimelapseVista.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "rendering/LandmarkVolumes.h"
@@ -403,13 +404,37 @@ TEST(WorldScatter, NoTreeStandsInTheSpawnClearing) {
         const WorldScatter all(params, SyntheticQueries());
         auto expected = All(all, ScatterLayer::Tree, 3);
         removed += std::erase_if(expected, [&](const auto& p) {
-            return std::hypot(p.position.x - anchor.x, p.position.z - anchor.y) < 16.0f;
+            const float dz = p.position.z - anchor.y;
+            const float from_strip = dz - std::clamp(dz, 0.0f, 20.0f);
+            return std::hypot(p.position.x - anchor.x, from_strip) < 16.0f;
         });
         EXPECT_EQ(Of(All(cleared, ScatterLayer::Tree, 3)), Of(expected));
         for (const auto layer : {ScatterLayer::Rock, ScatterLayer::Bush})
             EXPECT_EQ(Of(All(cleared, layer, 3)), Of(All(all, layer, 3)));
     }
     EXPECT_GT(removed, 0u);
+}
+
+// The release capture looks over the grove from behind spawn. A tree beside that
+// camera hid the sky and failed the night checks of the first v0.3.3 candidate.
+TEST(WorldScatter, NoTreeStandsBesideTheGroveCamera) {
+    std::size_t near_camera_before = 0;
+    for (int i = 0; i < 16; ++i) {
+        auto params = SyntheticParams();
+        params.spawn_anchor.x = 8.0f + 16.0f * static_cast<float>(i);
+        const auto camera = Luminumbra::TimelapseVista::GroveFraming(
+                                glm::vec3(params.spawn_anchor.x, 0.0f, params.spawn_anchor.y))
+                                .position;
+        const auto near_camera = [&](const auto& tree) {
+            return std::hypot(tree.position.x - camera.x, tree.position.z - camera.z) < 16.0f;
+        };
+        const auto cleared = All(WorldScatter(params, SyntheticQueries()), ScatterLayer::Tree, 3);
+        EXPECT_TRUE(std::ranges::none_of(cleared, near_camera));
+        params.spawn_clear_overlook_m = 0.0f;
+        const auto round = All(WorldScatter(params, SyntheticQueries()), ScatterLayer::Tree, 3);
+        near_camera_before += static_cast<std::size_t>(std::ranges::count_if(round, near_camera));
+    }
+    EXPECT_GT(near_camera_before, 0u);
 }
 
 TEST(WorldScatter, LandmarkProtectionFiltersFinalScaleAndMovesNothingElse) {

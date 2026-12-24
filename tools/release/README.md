@@ -104,6 +104,14 @@ The requirements follow SPDX 2.3
 
 ## Publication gate record
 
+**Before 1.0.0 the full Windows release run is not required** (owner decision,
+2026-12-23). A `0.x` candidate or final whose tagged tree has neither a gate record nor
+native verdicts is cut on the other checks alone: the tag commit is on `main`, release
+notes are committed, and every required CI check passed. The release workflow still
+builds and packages Windows on a hosted runner. If a `0.x` tag has either file, both are
+validated in full. From `1.0.0`, candidates included, everything below is mandatory.
+A `0.x` promotion does not start `release-records.yml`; a manual dispatch still can.
+
 The release sequence starts with six pre-publication gates plus the
 [server determinism gate](../../docs/v1-release-candidate-process.md) for
 `1.x` candidates and finals. The remaining steps are draft release

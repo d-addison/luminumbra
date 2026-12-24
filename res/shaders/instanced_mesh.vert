@@ -7,6 +7,8 @@ layout (location = 2) in vec2 aUV; // Mesh UV for the static-model texture lane.
 
 // Instanced model matrix (each mat4 is 4 vec4s)
 layout (location = 3) in mat4 aInstanceMatrix;
+layout (location = 12) in mat4 aPreviousMatrix;
+uniform bool u_hasPreviousModel;
 layout (location = 8) in vec4 aWind; // normalized trunk, branch, flutter, phase
 // Per-instance albedo TINT (vast-forest: genetic green/brown variation per tree). White for
 // instances that don't carry one, so the multiply is a no-op for non-tinted static meshes.
@@ -77,11 +79,10 @@ void main()
     // World-space position for triplanar sampling + wind.
     vec4 worldPos = aInstanceMatrix * vec4(aPos, 1.0);
 
-    // Both clocks start at the same rest position. Only meshes without
-    // authored weights fall back to the height-based procedural sway.
-    vec3 undisplaced = vec3(worldPos);
-    worldPos = vec4(windSway(undisplaced, u_time), 1.0);
-    vs_out.PrevWorldPos = windSway(undisplaced, u_prevTime);
+    mat4 previous = u_hasPreviousModel ? aPreviousMatrix : aInstanceMatrix;
+    vec3 previousRest = vec3(previous * vec4(aPos, 1.0));
+    worldPos = vec4(windSway(worldPos.xyz, u_time), 1.0);
+    vs_out.PrevWorldPos = windSway(previousRest, u_prevTime);
 
     vs_out.WorldPos = vec3(worldPos);
     mat3 normalMatrix = transpose(inverse(mat3(aInstanceMatrix)));

@@ -491,58 +491,101 @@ struct FarWorldAuthorityProducer::Impl {
     std::shared_ptr<FarWorldAuthorityState> state;
     std::shared_ptr<FarWorldAuthorityChanges> changes;
     Save::AuthorityWindowReader reader;
-    // One pool-owned window in flight. The I/O task never touches the
-    // producer, live index, source image, clocks or assembly cursors.
-    struct ReadJob {
+    // The worker only borrows the fenced reader. Its pool-owned staging
+    // never aliases live data, the producer's clocks or assembly cursors.
+    struct ReadBatch {
         enum class State {
             Queued,
             Running,
+            Stopping,
+            Discarding,
             Done,
             Cancelled
         };
         std::atomic<State> state{State::Queued};
         const Save::AuthorityWindowReader* reader = nullptr;
-        Save::AuthorityWindow window{};
+        std::array<Save::AuthorityWindow, kReadBatchWindows> windows{};
+        std::array<Save::AuthorityWindowResult, kReadBatchWindows> results{};
         Save::AuthorityReadLimits limits{};
-        Save::AuthorityWindowResult result;
         std::uint64_t serial = 0;
+        std::size_t count = 0, completed = 0, consumed = 0;
+
+        void ReadWindows() {
+            while (completed < count) {
+                auto& result = results[completed];
+                result = reader->read(windows[completed], limits);
+                ++completed;
+                if (state.load() != State::Running ||
+                    result.membership == Save::AuthorityMembership::Unavailable)
+                    break;
+                // The admitted reader caps both receipts, including envelope
+                // verification. Never give a second window the same allowance.
+                limits.compressed_total_bytes -= result.compressed_bytes;
+                limits.decoded_total_bytes -= result.decoded_bytes;
+                if (!limits.compressed_total_bytes || !limits.decoded_total_bytes)
+                    break;
+            }
+        }
 
         static void Run(void* data) noexcept {
-            auto& job = *static_cast<ReadJob*>(data);
-            if (job.state.load() != State::Queued)
+            auto& batch = *static_cast<ReadBatch*>(data);
+            if (batch.state.load() != State::Queued)
                 return;
             try {
-                // An outer save can already own publication when it fences
-                // source reads. Stay cancellable while waiting for that lock.
-                // The reader's nested acquisition is reentrant on this worker.
+                // A save may already own publication when fencing. Stay
+                // cancellable until ownership, then hold it for the batch.
                 const Persistence::detail::SnapshotReadOwnership ownership;
                 auto expected = State::Queued;
-                if (!job.state.compare_exchange_strong(expected, State::Running))
+                if (!batch.state.compare_exchange_strong(expected, State::Running))
                     return;
-                job.result = job.reader->read(job.window, job.limits);
+                batch.ReadWindows();
             } catch (...) {
-                job.result.membership = Save::AuthorityMembership::Unavailable;
+                // The failing slot is unavailable. Publish the successful
+                // prefix first so a refusal has the same ordered receipts.
+                if (batch.completed < batch.count) {
+                    batch.results[batch.completed].membership =
+                        Save::AuthorityMembership::Unavailable;
+                    ++batch.completed;
+                }
             }
-            job.state.store(State::Done, std::memory_order_release);
-            job.state.notify_all();
+            auto running = State::Running;
+            if (!batch.state.compare_exchange_strong(running, State::Done)) {
+                // A cancelled capture may never pump again. Drop all staged
+                // payloads here, before signalling the reader fence. A pause
+                // instead keeps the prefix so it can resume without rereading.
+                if (running == State::Discarding)
+                    batch.results = {};
+                batch.state.store(State::Done, std::memory_order_release);
+            }
+            batch.state.notify_all();
+        }
+
+        bool Ready(bool wait) const {
+            auto current = state.load(std::memory_order_acquire);
+            while (wait && current != State::Done && current != State::Cancelled) {
+                state.wait(current);
+                current = state.load(std::memory_order_acquire);
+            }
+            return current == State::Done;
         }
     };
-    std::shared_ptr<ReadJob> read_job;
-    // Never wait in a frame pump. Only explicit save/swap fences, reader
-    // replacement and retirement must drain an already running file read.
+    std::shared_ptr<ReadBatch> read_batch;
+    // A pause retains a completed prefix. Cancellation retires its serial,
+    // and a running read keeps the reader fenced until it leaves the worker.
     void FenceRead(bool wait) {
-        if (!read_job)
+        if (!read_batch)
             return;
-        using State = ReadJob::State;
+        using State = ReadBatch::State;
         auto expected = State::Queued;
-        if (read_job->state.compare_exchange_strong(expected, State::Cancelled)) {
-            read_job.reset();
+        if (read_batch->state.compare_exchange_strong(expected, State::Cancelled)) {
+            read_batch.reset();
             return;
         }
-        if (wait)
-            read_job->state.wait(State::Running);
-        if (!active && read_job->state.load() == State::Done)
-            read_job.reset();
+        expected = State::Running;
+        read_batch->state.compare_exchange_strong(expected,
+                                                  active ? State::Stopping : State::Discarding);
+        if (read_batch->Ready(wait) && !active)
+            read_batch.reset();
     }
     CaptureLimits capture_limits{};
     std::array<Save::AuthorityWindow, kSlots> capture_windows{};
@@ -588,7 +631,12 @@ struct FarWorldAuthorityProducer::Impl {
     std::weak_ptr<CoverageColumns> columns;
     std::uint64_t serial = 0;
     std::uint32_t age = 0;
-    Error Assemble(IoExecutor* io, bool& waiting);
+    bool TryRead(IoExecutor* io,
+                 PumpMode mode,
+                 std::uint64_t budget,
+                 Save::AuthorityReadLimits limits,
+                 Save::AuthorityWindowResult& output);
+    Error Assemble(IoExecutor* io, PumpMode mode, std::uint64_t budget, bool& waiting);
     Error error = Error::None;
     // Diagnostic storage is included in the admitted Impl allocation.
     std::array<char, 256> read_error{};
@@ -818,7 +866,7 @@ bool FarWorldAuthorityProducer::admit_saved_source(const std::filesystem::path& 
         impl_->set_read_error(error);
         return false;
     }
-    const bool partial = impl_->active && (impl_->progress.reads != 0 || impl_->read_job);
+    const bool partial = impl_->active && (impl_->progress.reads != 0 || impl_->read_batch);
     impl_->source_ready = true;
     if (impl_->requested) {
         cancel_capture();
@@ -903,7 +951,54 @@ FarWorldAuthorityProducer::capture_boundary_reason() const {
     return state.pending_reason();
 }
 
+bool FarWorldAuthorityProducer::Impl::TryRead(IoExecutor* io,
+                                              PumpMode mode,
+                                              std::uint64_t budget,
+                                              Save::AuthorityReadLimits limits,
+                                              Save::AuthorityWindowResult& output) {
+    const bool loading = mode == PumpMode::Loading;
+    if (read_batch) {
+        if (!read_batch->Ready(loading))
+            return false;
+        if (read_batch->serial != active->serial)
+            read_batch.reset();
+    }
+    const auto first = assembly->tile;
+    if (!read_batch) {
+        if (!io) {
+            output = reader.read(active->windows[first], limits);
+            return true;
+        }
+        auto batch = std::allocate_shared<ReadBatch>(
+            FarVolumePoolAllocator<ReadBatch>(state->limits.memory));
+        batch->reader = &reader;
+        batch->limits = limits;
+        batch->serial = active->serial;
+        const auto available = std::min(kReadBatchWindows, active->window_count - first);
+        batch->count = static_cast<std::size_t>(std::min<std::uint64_t>(budget, available));
+        std::copy_n(active->windows.data() + first, batch->count, batch->windows.begin());
+        using Priority = IoExecutor::Priority;
+        const auto priority = loading   ? Priority::Blocking
+                              : serving ? Priority::Refresh
+                                        : Priority::Coverage;
+        if (!io->try_dispatch(ReadBatch::Run, batch, "far-source-windows", priority))
+            return false;
+        read_batch = std::move(batch);
+        ++progress.io_batches;
+        // Live submission always yields, even if the worker has already won
+        // the race. Loading may consume this batch on the same owner call.
+        if (!loading || !read_batch->Ready(true))
+            return false;
+    }
+    output = std::move(read_batch->results[read_batch->consumed++]);
+    if (read_batch->consumed == read_batch->completed)
+        read_batch.reset();
+    return true;
+}
+
 FarWorldAuthorityProducer::Error FarWorldAuthorityProducer::Impl::Assemble(IoExecutor* io,
+                                                                           PumpMode mode,
+                                                                           std::uint64_t budget,
                                                                            bool& waiting) {
     auto& pending = *assembly;
     auto& result = active->committed;
@@ -922,28 +1017,11 @@ FarWorldAuthorityProducer::Error FarWorldAuthorityProducer::Impl::Assemble(IoExe
                 return Error::CommittedReadRefused;
             }
             const auto& window = active->windows[pending.tile];
-            if (read_job &&
-                read_job->state.load(std::memory_order_acquire) != ReadJob::State::Done) {
+            Save::AuthorityWindowResult read;
+            if (!TryRead(io, mode, budget, limits, read)) {
                 waiting = true;
                 break;
             }
-            if (read_job && read_job->serial != active->serial)
-                read_job.reset(); // Cancelled transaction, never consume its result.
-            if (io && !read_job) {
-                auto job = std::allocate_shared<ReadJob>(
-                    FarVolumePoolAllocator<ReadJob>(state->limits.memory));
-                job->reader = &reader;
-                job->window = window;
-                job->limits = limits;
-                job->serial = active->serial;
-                // Backpressure retries next frame under the same deadlines.
-                if (io->try_dispatch(ReadJob::Run, job, "far-source-window"))
-                    read_job = std::move(job);
-                waiting = true;
-                break;
-            }
-            auto read = read_job ? std::move(read_job->result) : reader.read(window, limits);
-            read_job.reset();
             progress.last_window = window;
             progress.last_columns = static_cast<std::uint64_t>(std::int64_t(window.max_chunk_x) -
                                                                window.min_chunk_x + 1) *
@@ -1050,16 +1128,22 @@ FarWorldAuthorityProducer::Error FarWorldAuthorityProducer::Impl::Assemble(IoExe
 void FarWorldAuthorityProducer::pump_capture() {
     // Compatibility owner: one call per prepared frame, with copy and reads on
     // separate boundaries. The controller supplies its explicit per-frame budget.
-    (void)pump_capture(std::numeric_limits<std::uint64_t>::max(), true, nullptr, {}, {});
+    (void)pump_capture(
+        std::numeric_limits<std::uint64_t>::max(), PumpMode::DeferReads, nullptr, {}, {});
 }
 std::uint64_t FarWorldAuthorityProducer::pump_capture(std::uint64_t budget,
                                                       IoExecutor* io,
                                                       const FarFrozenCaptureDeadline& frame_slice,
                                                       const BeforeCopy& before_copy) {
-    return pump_capture(budget, false, io, frame_slice, before_copy);
+    return pump_capture(budget, PumpMode::Poll, io, frame_slice, before_copy);
+}
+std::uint64_t FarWorldAuthorityProducer::pump_loading_capture(std::uint64_t budget,
+                                                              IoExecutor& io,
+                                                              const BeforeCopy& before_copy) {
+    return pump_capture(budget, PumpMode::Loading, &io, {}, before_copy);
 }
 std::uint64_t FarWorldAuthorityProducer::pump_capture(std::uint64_t budget,
-                                                      bool defer_reads,
+                                                      PumpMode mode,
                                                       IoExecutor* io,
                                                       const FarFrozenCaptureDeadline& frame_slice,
                                                       const BeforeCopy& before_copy) {
@@ -1150,7 +1234,7 @@ std::uint64_t FarWorldAuthorityProducer::pump_capture(std::uint64_t budget,
             impl_->age = 1;
             impl_->error = Error::None;
             impl_->read_error_size = 0;
-            if (defer_reads) {
+            if (mode == PumpMode::DeferReads) {
                 return work;
             }
         }
@@ -1161,7 +1245,7 @@ std::uint64_t FarWorldAuthorityProducer::pump_capture(std::uint64_t budget,
                 break;
             }
             bool waiting = false;
-            const auto error = impl_->Assemble(io, waiting);
+            const auto error = impl_->Assemble(io, mode, budget - work, waiting);
             if (waiting)
                 break;
             ++work;
@@ -1237,7 +1321,7 @@ bool FarWorldAuthorityProducer::refresh_saved_source(const std::filesystem::path
         error = "Source reads are paused.";
         return false;
     }
-    const bool partial = impl_->active && (impl_->progress.reads != 0 || impl_->read_job);
+    const bool partial = impl_->active && (impl_->progress.reads != 0 || impl_->read_batch);
     invalidate_source();
     const bool admitted = admit_saved_source(root, impl_->capture_limits.read, error);
     if (admitted && partial) {

@@ -114,6 +114,9 @@ struct ScatterParams {
     // inside a crown. Zero turns it off.
     glm::vec2 spawn_anchor{0.0f};
     float spawn_clear_radius_m = 16.0f;
+    // The clearing stretches this far toward +Z, so the raised view over the spawn
+    // grove (TimelapseVista::GroveFraming) does not stand inside a crown either.
+    float spawn_clear_overlook_m = 20.0f;
     std::shared_ptr<const Rendering::LandmarkVolumes> landmarks{};
 };
 

@@ -106,6 +106,44 @@ struct SunLight {
     vec3 color;
 };
 uniform SunLight u_sun;
+
+// Mirrors the direct-mapped FarWorldTerrainCoverage::SunTiles prefix.
+layout(std430, binding = 6) readonly buffer FarSun {
+    vec4 farOrigins[320];
+    uint farHeights[81920];
+    float farVisibility[81920];
+};
+uniform int u_farSunEnabled = 0;
+
+float farSunVisibility(vec3 position) {
+    vec3 ray = normalize(position - u_viewPos);
+    float result = 1.0;
+    bool found = false;
+    // During handoff multiple tiers can cover an XZ column. Prefer the finest
+    // matching surface, but any ceiling vetoes shadowing across all tiers.
+    for (int tier = 0; tier < 5; ++tier) {
+        float edge = float(512 << tier);
+        // Both position backends include a half-sample view-ray depth bias.
+        vec3 p = position - ray * (edge / 256.0);
+        ivec2 key = ivec2(floor(p.xz / edge));
+        int slot = tier * 64 + (key.x & 7) + 8 * (key.y & 7);
+        vec4 tile = farOrigins[slot];
+        if (tile.w != edge || any(notEqual(tile.xz, vec2(key) * edge))) continue;
+        vec2 local = (p.xz - tile.xz) * (16.0 / edge);
+        ivec2 xy = ivec2(floor(local));
+        if (any(lessThan(xy, ivec2(0))) || any(greaterThanEqual(xy, ivec2(16)))) return 1.0;
+        int cell = xy.y * 16 + xy.x;
+        uint bounds = farHeights[slot * 256 + cell];
+        if (bounds == 65534u) return 1.0;
+        if (bounds == 65535u || found) continue;
+        vec2 heights = tile.y + vec2(bounds & 65535u, bounds >> 16) * (edge / 8192.0);
+        if (p.y < heights.x - 1.0 || p.y > heights.y + 1.0) continue;
+        result = farVisibility[slot * 256 + cell];
+        found = true;
+    }
+    return result;
+}
+
 // Moon ray travel direction from m_moonLightDir, shared with the night cascades.
 uniform vec3 u_moonDir;
 //  rendering: lunar illumination [0,1] -> the "two night modes". 1 = full
@@ -876,6 +914,10 @@ void main() {
     // The input is the ray-travel direction; the BRDF needs surface-to-light.
     vec3 L_sun = normalize(-u_sun.direction);
     float shadow = (isFarSurface || u_staticStudio != 0) ? 1.0 : CalculateShadow(FragPos, Normal, L_sun, abs(viewPos.z));
+    if (isFarSurface && u_farWorldLadder != 0 && u_farSunEnabled != 0 &&
+        u_staticStudio == 0 && MaterialID != 200u && abs(viewPos.z) > u_cascadeSplits.w) {
+        shadow = farSunVisibility(FragPos);
+    }
     // Convert the authored sun COLOR into surface IRRADIANCE (x PI) so the
     // diffuse 1/PI division round-trips albedo faithfully (exposure-audit root
     // fix; see SUN_IRRADIANCE_SCALE above).

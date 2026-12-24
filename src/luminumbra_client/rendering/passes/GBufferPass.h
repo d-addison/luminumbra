@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../LodFade.h"
+#include "../RenderHistory.h"
 #include "../StaticPropRegions.h"
 #include "../UploadBudget.h"
 #include "../rhi/GBufferDraw.h"
@@ -329,7 +330,9 @@ private:
     std::unordered_map<entt::entity, SkinHistory> m_skinFades;
     std::uint64_t m_lodFrame = 0;
     std::vector<ImpostorBatch> m_impostorBatches{1};
+    const entt::registry* m_motionOwner = nullptr;
     Rhi::JointPalette m_palette;
+    std::vector<float> m_reducedPalette;
     entt::entity m_bodyOwner = entt::null;
     std::shared_ptr<const BodyViewFrame> m_bodyFrame;
     BodyPass m_bodyPass{};
@@ -346,7 +349,19 @@ private:
     // so the visible set is identical) + append into the reused per-group buffers.
     // This flat array
     // is also the upload-once source 's GPU compute cull will consume.
+    // Only a cache rebuild can change a rigid model. Keep the submitted model
+    // across any number of intervening rebuilds, including shadow preparation.
+    struct RigidMotion {
+        HistoryKey submitted{};
+        HistoryKey changed_after{};
+        glm::mat4 previous{1};
+
+        bool moved(const std::optional<HistoryKey>& frame, const glm::mat4& model) const {
+            return frame == changed_after && model != previous;
+        }
+    };
     struct CachedStaticProp {
+        RigidMotion motion;
         entt::entity entity = entt::null;
         glm::mat4 model;    // precomputed translate * rotate * scale
         glm::vec3 position; // transform.position (distance + sphere center)
@@ -387,6 +402,7 @@ private:
     std::vector<CachedStaticProp> m_staticPropCache;
     std::vector<std::size_t> m_staticPropFreeSlots;
     std::unordered_map<entt::entity, std::size_t> m_staticPropSlots;
+    std::vector<glm::mat4> m_previousModels;
     std::vector<HeldItemDraw> m_heldMain;
     std::vector<HeldItemDraw> m_heldShadows;
     HeldItemStats m_heldStats;
@@ -458,6 +474,8 @@ private:
         int fade = 0;
         bool held = false;
     };
+    void collect_previous_models(const InstanceBatchCached& batch,
+                                 const std::optional<HistoryKey>& prior);
     void count_glass(const InstanceBatchCached& batch);
     std::unordered_map<std::uint64_t, InstanceBatchCached> m_visibleGroups;
     struct ShadowCasterMaterial {

@@ -18,6 +18,14 @@ public:
     static constexpr std::size_t kWorkerCount = 2;
     // At most 64 queued payloads plus two executing payloads are retained.
     static constexpr std::size_t kQueueCapacity = 64;
+    // One shared capacity. Prefer waiting owners, then first coverage, then
+    // refreshes with a serving image. Bound bypasses of the oldest queued task.
+    enum class Priority {
+        Blocking,
+        Coverage,
+        Refresh
+    };
+    static constexpr std::size_t kMaxBypasses = 4;
 
     ~IoExecutor();
     void startup(std::uint64_t throttle_seed = 0);
@@ -26,8 +34,10 @@ public:
     // The caller keeps operation's storage alive until its task finishes.
     bool dispatch(void (*task)(void*), std::shared_ptr<void> payload, std::string_view operation);
     // Nonblocking admission, also refusing when the fixed queue is full.
-    bool
-    try_dispatch(void (*task)(void*), std::shared_ptr<void> payload, std::string_view operation);
+    bool try_dispatch(void (*task)(void*),
+                      std::shared_ptr<void> payload,
+                      std::string_view operation,
+                      Priority priority = Priority::Blocking);
     bool is_current_worker() const noexcept;
 
 private:
@@ -35,15 +45,18 @@ private:
         void (*execute)(void*) = nullptr;
         std::shared_ptr<void> payload;
         std::string_view operation;
+        Priority priority = Priority::Blocking;
     };
 
     bool admit(Task task, bool wait_for_space);
+    Task take_next();
     void worker_loop();
 
     std::array<std::thread, kWorkerCount> m_workers;
     std::array<Task, kQueueCapacity> m_queue;
     std::size_t m_head = 0;
     std::size_t m_size = 0;
+    std::size_t m_bypasses = 0;
     std::uint64_t m_throttle_seed = 0;
     std::uint64_t m_pop_counter = 0;
     std::mutex m_mutex;

@@ -6,6 +6,7 @@
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/components/CropLifecycleComponents.h"
 #include "luminumbra_common/core/JobSystem.h"
+#include "luminumbra_common/core/PhaseScheduler.h"
 #include "luminumbra_common/core/WaterSeedInputs.h"
 #include "luminumbra_common/persistence/SavedInputFile.h"
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
@@ -1877,6 +1878,10 @@ TEST(RegionalWaterSession, StagedSourceDeathPrecedesCurrentTickWater) {
     ASSERT_FALSE(session.GetRegionSchedulerFault());
     EXPECT_EQ(session.GetFoliageRegistryPublications(), 1u);
     EXPECT_FALSE(registry.valid(plant));
+    ExecutionTrace passes;
+    for (const auto* pass : {"crops.collect", "crops.ripen", "crops.germinate", "crops.remove"})
+        passes.record("pass", "ecology.crops", pass);
+    EXPECT_EQ(session.GetCropScheduleTraceHash(), passes.hash());
     EXPECT_FALSE(session.GetWaterSystem()->regional_work().visits.empty());
     EXPECT_EQ(session.GetWaterSystem()->regional_work().source_mm, 0);
 }

@@ -1856,6 +1856,36 @@ def main_first_parent_history(root: Path) -> set[str]:
     return set(history)
 
 
+def native_evidence_required(version: str) -> bool:
+    """Whether a version needs the full Windows release run (owner decision, 2026-12-23).
+
+    Releases before 1.0.0 ship on CI alone. From 1.0.0, candidates included, the gate
+    record, the native verdicts and their provenance are mandatory again.
+    """
+    parse_release_version(version)
+    return int(version.split(".", 1)[0]) >= 1
+
+
+def native_evidence_waived(root: Path, version: str, commit: str) -> bool:
+    """A pre-1.0 commit with neither a record nor verdicts. Partial evidence is never waived."""
+    if native_evidence_required(version):
+        return False
+    return not git(root, "ls-tree", "-z", commit, "--", f"docs/release-gates/v{version}.json",
+                   f"docs/release-gates/verdicts/v{version}")
+
+
+def validate_tag_commit(root: Path, commit: str) -> set[str]:
+    """Require the checkout to be the tag commit, on main; return main's history."""
+    require(SHA.fullmatch(commit) is not None, "tag commit must be a full 40-hex SHA")
+    commit = commit.lower()
+    # Use a brace-free peel: MSYS2 runtimes brace-expand argv ("HEAD^{commit}" -> "HEAD^commit").
+    require(git(root, "rev-parse", "--verify", "HEAD^0").decode().strip() == commit,
+            "checkout does not match tag commit")
+    history = main_first_parent_history(root)
+    require(commit in history, "tag commit must lie on main first-parent history")
+    return history
+
+
 def git_record_bytes(root: Path, commit: str, version: str) -> bytes:
     """Return the exact bytes of the gate record committed at commit."""
     record_path = f"docs/release-gates/v{version}.json"
@@ -1898,13 +1928,8 @@ def validate_committed_notes(root: Path, version: str, commit: str) -> None:
 def validate_git_record(root: Path, version: str, commit: str) -> str:
     """Validate the committed gate record and return its qualified commit."""
     parse_release_version(version)
-    require(SHA.fullmatch(commit) is not None, "tag commit must be a full 40-hex SHA")
+    history = validate_tag_commit(root, commit)
     commit = commit.lower()
-    # Use a brace-free peel: MSYS2 runtimes brace-expand argv ("HEAD^{commit}" -> "HEAD^commit").
-    require(git(root, "rev-parse", "--verify", "HEAD^0").decode().strip() == commit,
-            "checkout does not match tag commit")
-    history = main_first_parent_history(root)
-    require(commit in history, "tag commit must lie on main first-parent history")
     record_path = f"docs/release-gates/v{version}.json"
     record = parse_json(git_record_bytes(root, commit, version), RECORD_LIMIT)
     qualified = validate_record(record, version)
@@ -2057,13 +2082,18 @@ def main(argv: list[str] | None = None, runner: object | None = None) -> int:
         require(args.rules != "-", "rules must be a file; stdin is reserved for check runs")
         require(args.branch != "-", "branch must be a file; stdin is reserved for check runs")
         require(args.statuses != "-", "statuses must be a file; stdin is reserved for check runs")
-        qualified = validate_git_record(args.repo_root, args.version, args.tag_commit)
+        validate_tag_commit(args.repo_root, args.tag_commit)
         validate_committed_notes(args.repo_root, args.version, args.tag_commit)
-        verdict_files = read_verdict_directory(args.verdicts)
-        validate_verdict_files(verdict_files, args.version, (qualified, args.tag_commit), require_smoke=True)
-        # Verify provenance for the very bytes just validated; never re-read the directory.
-        validate_native_provenance(args.repo_root, args.version, args.tag_commit.lower(), qualified,
-                                   verdict_files, args.repository, runner)
+        if native_evidence_waived(args.repo_root, args.version, args.tag_commit.lower()):
+            print(f"release gates: v{args.version} has no Windows release run; not required before 1.0.0",
+                  file=sys.stderr)
+        else:
+            qualified = validate_git_record(args.repo_root, args.version, args.tag_commit)
+            verdict_files = read_verdict_directory(args.verdicts)
+            validate_verdict_files(verdict_files, args.version, (qualified, args.tag_commit), require_smoke=True)
+            # Verify provenance for the very bytes just validated; never re-read the directory.
+            validate_native_provenance(args.repo_root, args.version, args.tag_commit.lower(), qualified,
+                                       verdict_files, args.repository, runner)
         contexts = required_contexts(parse_rules_pages(read_bytes(args.rules, RULES_LIMIT),
                                                      args.repository, args.repository_id),
                                      classic_required_contexts(read_json(args.branch, RULES_LIMIT)))

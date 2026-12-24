@@ -244,7 +244,8 @@ bool WorldScatter::place_tree(Site& site, ScatterPlacement& out) const {
     }
     if (!choose_part(ScatterLayer::Tree, biome, part_roll, out.part))
         return false;
-    const glm::vec2 from_spawn = glm::vec2(x, z) - m_params.spawn_anchor;
+    glm::vec2 from_spawn = glm::vec2(x, z) - m_params.spawn_anchor;
+    from_spawn.y -= std::clamp(from_spawn.y, 0.0f, std::max(m_params.spawn_clear_overlook_m, 0.0f));
     const float clear = m_params.spawn_clear_radius_m;
     if (glm::dot(from_spawn, from_spawn) < clear * clear)
         return false;

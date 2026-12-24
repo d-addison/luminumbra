@@ -547,37 +547,51 @@ No synchronous world scan. Derived routes and cosmetic sockets are disposable.
 Any change to SDF, collision or persistent resources follows the appropriate
 generation, mesher or authority path, with old saves preserved.
 
-### Controller prerequisite for the entrance survey {#atlas-cave-collision-prerequisite}
+### Entrance survey and producer handoff {#atlas-cave-collision-prerequisite}
 
-The current controller receives one Jolt heightfield elevation per XZ
-sample through `SHIELD_WorldSystem::sample_simulation_collision` and
-`src/luminumbra_common/systems/PhysicsSystem.cpp`. The overlay in
-`src/luminumbra_common/world/TerrainCollision.h` keeps the upper surface.
-A cave floor with a solid roof above it has no separate collision surface.
-Do not advertise a route or emit passage sockets from air clearance alone.
+The [layered controller](@ref terrain-layer-contacts) now uses
+`World::BuildTerrainLayers` for the full-resolution SDF crossings. The
+historical single-heightfield probe found no support under a roof.
+`CaveCollision.RoofedFloorProbe` repeats the original six windows and
+requires collision support for every dry candidate. In order of seeds
+424242, 8675309 and 1337 the expected counts are 0, 102 and 15 for
+Caverns and 0, 23 and 10 for Cave Dense. An isolated contact says nothing
+about access from outside.
 
-A support probe used the largest surface break within 768 m of the origin
-for each shipped preset and seed. Each 32 m cube began 16 m west and south
-of the integer opening centre and 28 m below its floored terrain height.
-At integer XZ positions the probe stepped down by 0.5 m, requiring solid
-roof, seven consecutive air samples, dry feet and head, then a solid floor.
-The standing capsule is 2.6 m tall. The table counts candidate floor samples
-and those with collision within one 0.7 m step of the lowest air sample.
+Use one `World::CaveRouteSurvey` per scheduling clock. At the frozen
+collision barrier call `schedule` with the signed lower corner of a 32 m
+window. The survey copies the intersecting columns, immutable layer handles,
+solid descriptors and resident water grids. It admits one job per step and
+keeps at most one in flight. Poll `ready` and call `take` with the current
+world and view. Missing coverage refuses admission. Changes to the terrain,
+solids or water invalidate pending evidence. Resurvey after edits or a change
+to local water. Render LOD has no vote in collision selection.
 
-| Preset | Seed | Dry roofed samples | Supported |
-|---|---:|---:|---:|
-| Caverns | 424242 | 0 | 0 |
-| Caverns | 8675309 | 102 | 0 |
-| Caverns | 1337 | 15 | 0 |
-| Cave Dense | 424242 | 0 | 0 |
-| Cave Dense | 8675309 | 23 | 0 |
-| Cave Dense | 1337 | 10 | 0 |
+Each exterior start lies on the outer half-metre ring. The worker searches
+from the rim to a floor under a downward-facing rock facet. It checks the
+standing capsule with 10 cm of extra height on each leg in both directions.
+Rejected contacts and edges are removed before searching again. The survey
+counts horizontal travel conservatively, requiring at least 10 m each way.
+A scenic result carries no route, dry exit or sockets.
 
-These bounded checks establish a missing prerequisite for a controller
-sweep. They cannot establish route length or rule out other natural
-openings. Scope multilayer collision, deterministic controller contacts,
-edit invalidation, restoration and the authority revision together before
-promoting an underground route. Preserve the generated cave field.
+Keep `CaveRouteManifest` inside Lum. The first node is the dry exit and
+each edge connects successive nodes in both directions. Send the producer
+only `CaveSocketManifest` (`luminumbra.cave_sockets.v1`). Join on the opaque
+opening key. All positions are metres relative to the window corner, with
+world axis directions. Floor sockets use right-handed frames with local Y
+along the support normal. Each free capsule stands vertically at its base
+point. Keep the same capsule clear along the entire piecewise linear base
+path, including vertical step segments. Recheck fitted parts against the
+current route before placement.
+
+The `AtlasCaveRoute` tests in `surface_query_test` pin the straight tunnel
+and replay the exported envelope in both directions. Each preset and seed
+case searches up to 192 windows in distance order from the surface-break
+catalogue, then repeats the first passing graph with reversed columns and
+coarse and full render residency. Record the window, preset hash, collision
+hash, graph digest and distance from GoogleTest properties. A missing route
+fails the seed gate. Keep any proposed carving change in a separate terrain
+revision.
 
 ## 7. Fauna
 
