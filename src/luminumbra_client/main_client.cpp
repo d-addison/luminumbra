@@ -5429,6 +5429,9 @@ int main(int argc, char* argv[]) {
         if (g_loading_visualizer) {
             g_loading_visualizer->EndVisualization();
         }
+        // A visit has no save, so every place there is new to the visitor.
+        g_app.placeNotice.enter(gameSession.visiting() ? Luminumbra::world::DiscoveredPlaces{}
+                                                       : gameSession->GetDiscoveredPlaces());
         if (gameSession.visiting()) {
             follow_visiting_player();
         } else {
@@ -7597,6 +7600,15 @@ int main(int argc, char* argv[]) {
                             {focus.x, focus.z},
                             CompleteWorldDressing(g_app, scenario_config) &&
                                 (g_app.capture.render_benchmark_path.empty() || scatter_starts));
+                    }
+                    if (ws && g_localPlayer && g_uiManager && !scenario_config.active() &&
+                        !benchmark_v4) {
+                        if (const auto found = g_app.placeNotice.update(
+                                *ws, g_localPlayer->Host().GetPosition(), deltaTime)) {
+                            g_uiManager->ShowMessage(*found);
+                            audioManager->PlayOneShot2D(PlaceNotice::kSound,
+                                                        Luminumbra::Client::BusId::Events);
+                        }
                     }
                     ConsumeWorldDressing(g_app,
                                          ws,

@@ -35,6 +35,7 @@ set(CLIENT_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/app/AuthoringTools.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/WeatherPreview.h
     ${CMAKE_CURRENT_LIST_DIR}/app/PlaceMotes.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/PlaceNotice.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/HearthDraws.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/HearthLook.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/HearthUse.cpp
