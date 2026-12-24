@@ -70,6 +70,16 @@ set_target_properties(luminumbra_engine_host PROPERTIES EXPORT_NAME EngineHost
     DEFINE_SYMBOL LUMINUMBRA_ENGINE_HOST_BUILD)
 target_compile_features(luminumbra_engine_host PUBLIC cxx_std_20)
 target_link_libraries(luminumbra_engine_host PRIVATE luminumbra_engine)
+# The shared hosts (this one and the game's session host) hold these static libraries.
+foreach(dependency IN ITEMS Jolt Luau.VM Luau.Compiler Luau.Common Luau.Ast Luau.Bytecode
+                            spdlog lz4_static FastNoise TracyClient)
+    if(TARGET ${dependency})
+        get_target_property(kind ${dependency} TYPE)
+        if(kind STREQUAL "STATIC_LIBRARY")
+            set_property(TARGET ${dependency} PROPERTY POSITION_INDEPENDENT_CODE ON)
+        endif()
+    endif()
+endforeach()
 target_include_directories(luminumbra_engine_host PRIVATE "${CMAKE_SOURCE_DIR}/src")
 target_include_directories(luminumbra_engine_host PUBLIC
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>" "$<INSTALL_INTERFACE:include>")

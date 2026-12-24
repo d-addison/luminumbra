@@ -112,6 +112,26 @@ class EngineOnlyBuild(unittest.TestCase):
         return subprocess.run(["cmake", "--build", str(self.build), *arguments],
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
+    @unittest.skipUnless(sys.platform == "linux", "ELF shared libraries only")
+    def test_shared_host_dependencies_are_position_independent(self):
+        # The shared host fails to link if any static library in it was built without -fPIC.
+        statements = re.split(r"\n(?=build )", (self.build / "build.ninja").read_text(encoding="utf-8"))
+        host = [part for part in statements if re.match(r"build \S*libluminumbra_engine_host\.so\S*: CXX_SHARED_LIBRARY", part)]
+        self.assertEqual(len(host), 1)
+        archives = set(re.findall(r"\S+\.a\b", host[0]))
+        self.assertTrue(archives)
+        flags = {part.split(":", 1)[0][len("build "):].strip(): part for part in statements
+                 if re.match(r"build \S+\.o:", part)}
+        checked = 0
+        for part in statements:
+            output = part.split(":", 1)[0][len("build "):].strip()
+            if output not in archives:
+                continue
+            for item in re.findall(r"\S+\.o\b", part.split("\n", 1)[0].split(":", 1)[1]):
+                self.assertIn("-fPIC", flags[item], f"{output}: {item}")
+                checked += 1
+        self.assertTrue(checked)
+
     def test_tree_has_no_game(self):
         self.assertFalse([path for path in self.files if BOUNDARY["game_owned"](path)])
         for absent in ("src/luminumbra_client/main_client.cpp", "src/luminumbra_server/main_server.cpp",
