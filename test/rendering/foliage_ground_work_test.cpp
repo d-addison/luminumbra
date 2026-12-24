@@ -51,6 +51,42 @@ FoliageGroundRequest Request(std::uint64_t key = 1) {
             {{1, std::move(payload), {}}}};
 }
 
+// Grass used to grow on the river bed and stand out of the middle of the water.
+TEST(FoliageGroundWork, NoGroundCoverStandsInARiver) {
+    const auto cover = std::make_unique<GroundCover>();
+    cover->cards.resize(1);
+    cover->rows[0].keys.push_back({0, 1, 1.f, 1.f});
+    cover->rows[0].total = 1;
+    FoliageScatterInput column;
+    column.extent_m = static_cast<float>(CHUNK_SIZE_X);
+    column.density = 1;
+    const auto grown = [&] {
+        std::pair<int, int> count{};
+        const FoliagePlacement placement(column, cover.get(), 1.0f, nullptr);
+        for (std::uint32_t i = 0; i < placement.count; ++i) {
+            const auto card = placement.sample(
+                column, i, [](float, float) { return FoliageGroundSample{20, 0, .7f, true}; });
+            if (card.w > 0)
+                ++(card.x < column.extent_m * .5f ? count.first : count.second);
+        }
+        return count;
+    };
+    const auto dry = grown();
+    ASSERT_GT(dry.first, 10);
+    ASSERT_GT(dry.second, 10);
+
+    // One metre of water over the left half.
+    column.sample_water([&](float x, float) { return x <= column.extent_m * .5f ? 1.f : 0.f; });
+    const auto wet = grown();
+    EXPECT_EQ(wet.first, 0);
+    EXPECT_GT(wet.second, dry.second / 2);
+
+    // A column without water keeps its old signature and every card.
+    column.sample_water([](float, float) { return 0.f; });
+    EXPECT_FALSE(column.water);
+    EXPECT_EQ(grown(), dry);
+}
+
 std::vector<glm::vec4> Synchronous(const FoliageGroundRequest& request) {
     std::vector<FoliageGroundMesh> queries;
     for (const auto& mesh : request.meshes)

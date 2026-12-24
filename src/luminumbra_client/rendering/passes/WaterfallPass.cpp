@@ -89,11 +89,15 @@ void WaterfallPass::update_liveness(const Systems::SHIELD_WorldSystem& world,
     Falls::Frame frame;
     if (m_geometry_built) {
         update_sheet_heights(world);
-        for (std::size_t i = 0; i < m_sheet_sites.size(); ++i)
-            m_live_factors[i] = Rendering::LiveWaterFactorAt(world, m_sheet_sites[i]) *
-                                VisibleFallFactor(m_sheet_sites[i].drop_height,
-                                                  m_vertices[i * kFloatsPerSite + 1],
-                                                  m_vertices[i * kFloatsPerSite + 7]);
+        for (std::size_t i = 0; i < m_sheet_sites.size(); ++i) {
+            const auto& site = m_sheet_sites[i];
+            const float top_y = m_vertices[i * kFloatsPerSite + 1];
+            const float foot_y = m_vertices[i * kFloatsPerSite + 7];
+            m_live_factors[i] = Rendering::LiveWaterFactorAt(world, site) *
+                                VisibleFallFactor(site.drop_height, top_y, foot_y);
+            if (site.drop_height > 0.0f && !LiveWaterCellAt(world, site.crest))
+                m_live_factors[i] *= DistantFallFactor(top_y, foot_y);
+        }
         frame = Falls::Select(m_sheet_sites, m_live_factors, camera);
         for (std::size_t i = 0; i < frame.count; ++i) {
             auto& spray = frame.selected[i];
@@ -109,6 +113,10 @@ float WaterfallPass::VisibleFallFactor(float site_drop, float top_y, float foot_
     if (site_drop <= 0.0f)
         return 1.0f; // no surveyed drop to compare with
     return glm::smoothstep(0.2f, 0.6f, (top_y - foot_y) / site_drop);
+}
+
+float WaterfallPass::DistantFallFactor(float top_y, float foot_y) {
+    return glm::smoothstep(7.0f, 12.0f, top_y - foot_y);
 }
 
 float WaterfallPass::SprayDistanceFactor(float metres) {

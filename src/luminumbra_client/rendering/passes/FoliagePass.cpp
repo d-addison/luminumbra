@@ -145,6 +145,8 @@ uint64_t scatter_signature(const FoliagePass::ChunkScatter& chunk) {
     if (chunk.climate) {
         mix(chunk.climate->signature);
     }
+    if (chunk.water)
+        mix(chunk.water->signature);
     if (!chunk.density_corners) {
         return hash;
     }
