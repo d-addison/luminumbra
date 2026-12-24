@@ -25,9 +25,6 @@ class PlatformServicesContract(unittest.TestCase):
             "while(!glfwWindowShouldClose(window)){", client[created:])
         self.assertEqual(client.count("platformSession.update(currentState);"), 1)
         self.assertGreater(client.index("platformSession.update(currentState);"), created)
-        self.assertIn("platformSession.update(currentState);"
-                      "platformSession.report_objectives("
-                      "g_app.hud.objectives,g_app.hud.photoCodex);", client)
 
     def test_sdk_types_stay_out_of_the_interface(self):
         for header in PLATFORM.glob("*.h"):

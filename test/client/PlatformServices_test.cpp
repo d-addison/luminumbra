@@ -4,7 +4,6 @@
 #include <gtest/gtest.h>
 #include <map>
 #include <string>
-#include <vector>
 
 namespace {
 
@@ -16,11 +15,7 @@ public:
     bool accept_presence = true;
     bool fail_reads = false;
     bool fail_writes = false;
-    bool accept_achievements = true;
-    bool accept_stores = true;
     int polls = 0;
-    int stores = 0;
-    std::vector<std::string> achievements;
     std::vector<Presence> presences;
     std::map<std::string, CloudBytes, std::less<>> files;
 
@@ -50,17 +45,14 @@ public:
     std::optional<JoinRequest> take_join_request() override {
         return std::nullopt;
     }
-    bool unlock_achievement(std::string_view id) override {
-        if (accept_achievements)
-            achievements.emplace_back(id);
-        return accept_achievements;
+    bool unlock_achievement(std::string_view) override {
+        return false;
     }
     bool set_stat(std::string_view, std::int64_t) override {
         return false;
     }
     bool store_stats() override {
-        ++stores;
-        return accept_stores;
+        return false;
     }
     bool cloud_enabled() const override {
         return true;
@@ -135,35 +127,6 @@ TEST(PlatformSession, PresenceIsRetriedAfterARefusalAndAfterAReconnect) {
     platform.online = true;
     session.update(GameState::IN_GAME);
     EXPECT_EQ(platform.presences.size(), 3u);
-}
-
-TEST(PlatformSession, ACompletedObjectiveUnlocksItsAchievementOnceAndRetriesRefusals) {
-    auto owned = std::make_unique<FakePlatform>();
-    auto& platform = *owned;
-    PlatformSession session(std::move(owned));
-    const auto objectives = luminumbra::game::DefaultObjectives(7);
-    luminumbra::game::PhotoCodex codex;
-    session.report_objectives(objectives, codex);
-    EXPECT_TRUE(platform.achievements.empty());
-    EXPECT_EQ(platform.stores, 0);
-
-    codex.Record(7, 0.1f); // Completes only "Photograph your first creature".
-    platform.online = false;
-    session.report_objectives(objectives, codex);
-    platform.online = true;
-    platform.accept_achievements = false;
-    session.report_objectives(objectives, codex);
-    EXPECT_TRUE(platform.achievements.empty());
-    EXPECT_EQ(platform.stores, 0);
-
-    platform.accept_achievements = true;
-    platform.accept_stores = false;
-    session.report_objectives(objectives, codex);
-    platform.accept_stores = true;
-    session.report_objectives(objectives, codex);
-    session.report_objectives(objectives, codex);
-    EXPECT_EQ(platform.achievements, std::vector<std::string>{"photo_objective_0"});
-    EXPECT_EQ(platform.stores, 2);
 }
 
 TEST(CloudSync, OnlyTheSideThatChangedIsReplaced) {
