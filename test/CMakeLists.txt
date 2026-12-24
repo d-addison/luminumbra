@@ -2346,8 +2346,7 @@ target_link_libraries(rhi_vulkan_rewrite_test PRIVATE luminumbra_rhi_vulkan_rule
 
 # Device-creation coverage for RhiDeviceBringupGpu. This target and
 # rhi_pilot_flip_test link Diligent (GL + Vk static engines). GLFW backs a headless GL
-# context; Device.cpp + RhiBackend.cpp are compiled directly (Diligent stays out of
-# luminumbra_client). Guarded by LUMINUMBRA_ENABLE_DILIGENT so a Diligent-less
+# context; Device.cpp + RhiBackend.cpp are compiled directly. Guarded by LUMINUMBRA_ENABLE_DILIGENT so a Diligent-less
 # configure still builds the rest of the suite.
 if(LUMINUMBRA_ENABLE_DILIGENT)
     add_executable(rhi_device_bringup_test
@@ -2452,6 +2451,7 @@ if(LUMINUMBRA_ENABLE_DILIGENT)
         rendering/rhi_vulkan_atmosphere_test.cpp
         rendering/rhi_vulkan_ground_test.cpp
         rendering/rhi_vulkan_ui_test.cpp
+        rendering/rhi_vulkan_client_test.cpp
         rendering/synthetic_mesh_fixture.cpp
     )
     target_compile_definitions(rhi_vulkan_pass_test PRIVATE

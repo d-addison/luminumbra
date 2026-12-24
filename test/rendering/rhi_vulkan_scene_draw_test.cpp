@@ -384,7 +384,7 @@ TEST_F(RhiVulkanDrawRange, MatchesDrawsToTheWindow) {
     draw.target = {{}, {wide, high}};
     draw.target.destination = Rhi::SceneDestination::Window;
     draw.target.colors = std::span(two).first(1);
-    draw.raster.depth = Rhi::DepthTest::Disabled; // The Vulkan window has no depth image.
+    draw.raster.depth = Rhi::DepthTest::Disabled; // This Vulkan window has no depth image yet.
     {
         const Rhi::DeviceScope scope(*draws);
         EXPECT_FALSE(draws->graphics().draw_scene(draw)) << "there is no window yet";
@@ -393,6 +393,16 @@ TEST_F(RhiVulkanDrawRange, MatchesDrawsToTheWindow) {
     for (const auto blend : {Rhi::SceneBlend::Disabled, Rhi::SceneBlend::SourceAlpha}) {
         clear_windows({.1f, .3f, .2f, 1});
         draw.raster.blend = blend;
+        lockstep([&] { EXPECT_TRUE(Rhi::current_device().graphics().draw_scene(draw)); });
+    }
+    // The second draw meets the depth that the first one left.
+    open_window(wide, high, true);
+    clear_windows({.1f, .3f, .2f, 1});
+    draw.raster.blend = Rhi::SceneBlend::Additive;
+    draw.raster.depth_write = true;
+    for (const auto depth :
+         {Rhi::DepthTest::Greater, Rhi::DepthTest::Greater, Rhi::DepthTest::GreaterEqual}) {
+        draw.raster.depth = depth;
         lockstep([&] { EXPECT_TRUE(Rhi::current_device().graphics().draw_scene(draw)); });
     }
     expect_accepted = false;

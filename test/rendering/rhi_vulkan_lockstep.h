@@ -119,22 +119,19 @@ protected:
 
     // Stands in for a window of the size of the OpenGL one. Without it, whatever the UI
     // sends to the window only goes to OpenGL.
-    void open_window(unsigned width, unsigned height) {
+    void open_window(unsigned width, unsigned height, bool with_depth = false) {
         window_ = vulkan->create_target(
             "Lockstep window", width, height, Diligent::TEX_FORMAT_RGBA8_UNORM);
         ASSERT_TRUE(window_);
-        draws->bind_window(*window_);
+        ASSERT_TRUE(draws->bind_window(*window_, with_depth));
     }
-    // Both windows. The OpenGL one also has a depth buffer, which then hides nothing.
+    // Both windows. The OpenGL one always has a depth buffer, which hides nothing yet.
     void clear_windows(const std::array<float, 4>& color) {
         glClearNamedFramebufferfv(0, GL_COLOR, 0, color.data());
         glDepthMask(GL_TRUE);
         const float far_away = 0;
         glClearNamedFramebufferfv(0, GL_DEPTH, 0, &far_away);
-        auto* view = window_->GetDefaultView(Diligent::TEXTURE_VIEW_RENDER_TARGET);
-        constexpr auto transition = Diligent::RESOURCE_STATE_TRANSITION_MODE_TRANSITION;
-        vulkan->context().SetRenderTargets(1, &view, nullptr, transition);
-        vulkan->context().ClearRenderTarget(view, color.data(), transition);
+        draws->clear_window(color);
     }
 
     // For the terrain callback of a pass. The stream talks to OpenGL directly, so it is

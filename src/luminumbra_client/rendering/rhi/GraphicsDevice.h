@@ -388,7 +388,8 @@ public:
 };
 
 // The render thread owns the current context. No selection or device creation
-// happens here. The headless Diligent probe remains a separate test target.
+// happens here. A client that runs Vulkan has a DeviceScope
+// open for as long as its window.
 Device& current_device();
 
 // Sends this process's draws to another device until the scope ends. A client without
