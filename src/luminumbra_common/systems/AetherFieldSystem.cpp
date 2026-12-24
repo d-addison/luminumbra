@@ -1,6 +1,5 @@
 #include "AetherFieldSystem.h"
 
-
 #include <cmath>
 #include <cstdint>
 #include <iomanip>

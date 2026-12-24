@@ -51,8 +51,7 @@ struct InstinctLocomotionTickStats {
 // LocomotionProfile, compute the seek/arrival wish velocity toward the current
 // action's target and store it in LocomotionIntentComponent (created if absent).
 // On arrival the current action index is advanced so the plan can progress.
-InstinctLocomotionTickStats
-RunInstinctLocomotionOnTick(entt::registry& registry,
-                            const TickAdmission* admission = nullptr);
+InstinctLocomotionTickStats RunInstinctLocomotionOnTick(entt::registry& registry,
+                                                        const TickAdmission* admission = nullptr);
 
 } // namespace luminumbra::ai

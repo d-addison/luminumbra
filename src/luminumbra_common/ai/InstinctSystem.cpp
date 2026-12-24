@@ -7,11 +7,11 @@
 
 #include "../components/CoreComponents.h"
 #include "../components/InstinctComponents.h"
-#include "TickAdmission.h"
 #include "InstinctPlanner.h"
 #include "PerceptionSubstrate.h"
 #include "PerceptionSystem.h"
 #include "StimulusChannels.h"
+#include "TickAdmission.h"
 
 namespace luminumbra::ai {
 namespace {

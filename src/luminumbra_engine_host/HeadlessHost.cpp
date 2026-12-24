@@ -87,13 +87,14 @@ int Run(const char* data_root, const char* preset_path, std::uint64_t ticks) {
         std::fprintf(stderr, "engine host: generated %zu of %zu chunks\n", chunks, expected);
         return 3;
     }
-    std::printf("engine-only ok preset=%s chunks=%zu ticks=%llu terrain=%016llx wind=%s weather=%s\n",
-                preset.preset_content_hash.c_str(),
-                chunks,
-                static_cast<unsigned long long>(ticks),
-                static_cast<unsigned long long>(terrain),
-                wind_hash.c_str(),
-                weather_hash.c_str());
+    std::printf(
+        "engine-only ok preset=%s chunks=%zu ticks=%llu terrain=%016llx wind=%s weather=%s\n",
+        preset.preset_content_hash.c_str(),
+        chunks,
+        static_cast<unsigned long long>(ticks),
+        static_cast<unsigned long long>(terrain),
+        wind_hash.c_str(),
+        weather_hash.c_str());
     return 0;
 }
 

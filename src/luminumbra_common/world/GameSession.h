@@ -718,7 +718,8 @@ public:
     [[nodiscard]] std::string ComputeAetherStateSubHash() const;
 
     // Pure regional projections shared by concrete systems and reference samplers.
-    [[nodiscard]] Vec2 SampleRegionalWind(const Vec3& position, Systems::WindLayer layer) const override;
+    [[nodiscard]] Vec2 SampleRegionalWind(const Vec3& position,
+                                          Systems::WindLayer layer) const override;
     [[nodiscard]] Systems::WeatherSample SampleRegionalWeather(const Vec3& position) const override;
     [[nodiscard]] float SampleRegionalAether(const Vec3& position) const override;
     // Fixed per-system diagnostics use the same canonical bytes as the bound samplers.

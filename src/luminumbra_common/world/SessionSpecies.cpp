@@ -14,8 +14,7 @@ SessionSpeciesLoad LoadSessionSpecies(const std::filesystem::path* directory,
     SessionSpeciesLoad load;
     auto species = std::make_shared<luminumbra::ai::CreatureSpeciesRegistry>();
     if (directory)
-        species->LoadFromDirectory(
-            *directory, load.messages, read_file, &load.failed, read_status);
+        species->LoadFromDirectory(*directory, load.messages, read_file, &load.failed, read_status);
     load.table = std::move(species);
     return load;
 }

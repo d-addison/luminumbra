@@ -233,8 +233,8 @@ bool ResolveDependencyManifest(TerrainPresetLoadResult& preset,
         const bool has_species = dependency_exists(species_dir);
         if (has_species)
             state("common/creatures/species", "species-directory-present");
-        auto species = World::LoadSessionSpecies(
-            has_species ? &species_dir : nullptr, read_file, read_status);
+        auto species =
+            World::LoadSessionSpecies(has_species ? &species_dir : nullptr, read_file, read_status);
         if (species.failed) {
             errors.push_back("failed to read session species dependencies");
             for (const auto& message : species.messages)

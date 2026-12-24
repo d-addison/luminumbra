@@ -1,7 +1,7 @@
 #include "InstinctLocomotionSystem.h"
 #include "BodyWish.h"
-#include "TickAdmission.h"
 #include "PerceptionSystem.h"
+#include "TickAdmission.h"
 
 #include <algorithm>
 #include <array>

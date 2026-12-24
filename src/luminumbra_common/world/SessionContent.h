@@ -28,9 +28,8 @@ struct SessionSpeciesLoad {
 // Parses the species directory through the caller's manifest reader, so the session
 // keeps the exact bytes its identity was built from. A null directory means the data
 // root has none, which is a valid world without species.
-[[nodiscard]] SessionSpeciesLoad
-LoadSessionSpecies(const std::filesystem::path* directory,
-                   const WorldgenFileReader& read_file,
-                   const WorldgenFileStatusReader& read_status);
+[[nodiscard]] SessionSpeciesLoad LoadSessionSpecies(const std::filesystem::path* directory,
+                                                    const WorldgenFileReader& read_file,
+                                                    const WorldgenFileStatusReader& read_status);
 
 } // namespace Luminumbra::World

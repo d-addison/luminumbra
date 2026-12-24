@@ -20,11 +20,11 @@
 
 #include "../ecs/EntitySnapshot.h" //  plant entity snapshot persistence
 #include "../fields/EnergyFieldState.h"
-#include "SessionAuthority.h"
 #include "SaveTransaction.h"
 #include "SavedInputFile.h"
 #include "SavedInputLimits.h"
 #include "SavedJsonAdmission.h"
+#include "SessionAuthority.h"
 #include "WorldPersistenceRoundtrip.h"
 #include "core/CaptureContentPaths.h"
 #include "core/FilesystemPath.h"
@@ -10761,9 +10761,8 @@ std::string LoadSavedCreatureRoster(const SavedInputFile& input,
                                     const std::stop_token& stop,
                                     SessionRoster& roster) {
     std::string bytes, error;
-    if (!input.read(bytes, SessionRoster::MaxBytes(), stop) ||
-        !roster.Load(bytes, error) || roster.empty() ||
-        !roster.Validate(ledger, ground, plants, error))
+    if (!input.read(bytes, SessionRoster::MaxBytes(), stop) || !roster.Load(bytes, error) ||
+        roster.empty() || !roster.Validate(ledger, ground, plants, error))
         return error.empty() ? "Corrupt creature authority: missing or invalid roster." : error;
     if (!roster.OwnersPopulated(ledger))
         return "Corrupt creature authority: unpopulated owner.";
@@ -11216,8 +11215,7 @@ bool WorldSaveService::load_world_impl(WorldStreamingState& state,
                         ground, save_dir, ledger.next_persistent_id(), &errors, stop))
                     return reject("");
                 std::string plant_error;
-                if (!ValidateSessionPlants(
-                        plants, ledger, ground, plant_error))
+                if (!ValidateSessionPlants(plants, ledger, ground, plant_error))
                     return reject(plant_error);
                 const std::string identity_error =
                     LoadSavedRosterAndContainers(creature_input,

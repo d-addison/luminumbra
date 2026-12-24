@@ -1,6 +1,5 @@
 #include "WindFieldSystem.h"
 
-
 #include <algorithm>
 #include <cmath>
 #include <cstdint>

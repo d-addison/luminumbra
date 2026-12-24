@@ -1,7 +1,6 @@
 #include "WeatherSystem.h"
 
 #include "../world/WorldClock.h"
-#include "../world/WorldClock.h"
 
 #include <algorithm>
 #include <array>
