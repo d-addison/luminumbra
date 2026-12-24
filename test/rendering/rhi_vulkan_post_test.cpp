@@ -73,8 +73,8 @@ protected:
         context.fullscreen.sampled_depth = gbuffer.depth();
         context.internal_width = wide;
         context.internal_height = high;
-        context.screen_width = window.x;
-        context.screen_height = window.y;
+        context.screen_width = static_cast<Luminumbra::u32>(window.x);
+        context.screen_height = static_cast<Luminumbra::u32>(window.y);
     }
     void TearDown() override {
         pass.destroy(registry);

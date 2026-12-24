@@ -1,6 +1,5 @@
 // The buffers that passes keep and fill themselves, made and drawn without any OpenGL.
 #include "../support/UniqueTempPath.h"
-#include "luminumbra_client/core/IsolationConfig.h"
 #include "luminumbra_client/rendering/SkyAtmosphereLut.h"
 #include "luminumbra_client/rendering/passes/DecalBoxPass.h"
 #include "luminumbra_client/rendering/passes/FoliagePass.h"
@@ -126,10 +125,8 @@ TEST_F(RhiVulkanStreams, DrawsTheSmallSkyFromTheTablesOfTheAtmosphere) {
     auto clouds = Rhi::FrameStages::create_cloud(*registry, {wide / 2, high}, 2);
     ASSERT_TRUE(clouds.target && clouds.color);
 
-    Luminumbra::Client::ScenarioHarness::IsolationConfig isolation;
     WeatherRenderState weather;
     std::size_t domes = 0;
-    context.isolation = &isolation;
     context.weather_state = &weather;
     context.skybox_draw_counter = &domes;
     context.moon_illumination = 1;
@@ -321,9 +318,9 @@ TEST_F(RhiVulkanStreams, DrawsAuthoredModels) {
     card.key = {"instance", "node", 0};
     card.mesh = mesh;
     card.material = material;
-    for (const std::size_t i : {0, 5, 10, 15})
+    for (const std::size_t i : {0u, 5u, 10u, 15u})
         card.model[i] = 1;
-    for (const std::size_t i : {0, 4, 8})
+    for (const std::size_t i : {0u, 4u, 8u})
         card.normal[i] = 1;
     card.model[12] = -2;
     card.model[14] = -4;
