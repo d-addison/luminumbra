@@ -500,6 +500,11 @@ class WaterPreparationContract(unittest.TestCase):
         self.assertNotIn("sampler", shader)
         self.assertEqual(re.findall(r"uniform \w+ (\w+)", shader), ["u_time", "u_resolution"])
 
+    def test_far_worker_carries_inland_water_with_the_sea(self):
+        worker = source("src/luminumbra_client/rendering/FarLodSystem.cpp")
+        self.assertIn("BuildFarLodWaterSheet(tile, result.water_mesh); "
+                      "AppendFarLodInlandWater(*world, tile, result.water_mesh);", worker)
+
     def test_registered_native_work_counters_and_equivalence_cover_the_contract(self):
         native = source("test/rendering/render_smoke_test.cpp")
         for name in ("WaterPreparationConsumerTruthTableAndDrawLimits",

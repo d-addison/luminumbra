@@ -1009,7 +1009,8 @@ public:
     // XZ-adjacent columns' water sources, so neighbouring chunks derive
     // bit-identical corner heights along their shared edge. Cells whose column
     // is absent, incomplete or of a different resolution stay NaN and are
-    // ignored by the mesher, which then keeps the owner-only corner.
+    // ignored by the mesher, which then keeps the owner-only corner. A column
+    // presented without a grid supplies the border of its worldgen seed.
     void capture_water_mesh_ring(const Chunk& owner,
                                  int resolution,
                                  std::vector<float>& ring_level,
@@ -1824,12 +1825,16 @@ private:
         // Exact level/depth bits for at most 4*32-4 perimeter cells. Render-only;
         // retaining the last usable border also detects loss to a dry stack.
         std::array<u64, 124> cells{};
+        // Index in `cells` of a perimeter cell.
+        std::size_t slot(int x, int z) const;
         bool operator==(const WaterMeshBorder&) const = default;
     };
     static WaterMeshBorder capture_water_mesh_border(const Chunk& source);
     // Owner-thread cache, including const presentation capture. One entry per
     // resident column observed with a usable source; erased on loss or reset.
     mutable std::unordered_map<u64, WaterMeshBorder> m_water_mesh_borders;
+    // Worldgen seed borders of columns presented before they own a simulation grid.
+    std::unordered_map<u64, WaterMeshBorder> m_generated_water_borders;
     World::ActivationResidencyIndex m_activation_index;
     bool m_activation_plan_valid = false;
     int m_activation_plan_radius = -1;

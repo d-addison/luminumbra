@@ -6354,6 +6354,7 @@ TEST(RenderSmokeTest, WaterCausticsRetainPatternInNormalizedTarget) {
 }
 
 TEST(RenderSmokeTest, DistantWaterStillUsesOpaqueTerrainDepthAndRejectsDryGround) {
+    using Luminumbra::Rendering::WaterPass;
     HiddenGlContext context;
     if (!context.ready())
         GTEST_SKIP() << context.error();
@@ -6462,6 +6463,54 @@ TEST(RenderSmokeTest, DistantWaterStillUsesOpaqueTerrainDepthAndRejectsDryGround
     const auto rim = pond(.45f, {.45f, .12f, .30f}, .9f);
     RecordProperty("bank_pink", std::to_string(std::min(rim.r, rim.b) - rim.g));
     EXPECT_LE(std::min(rim.r, rim.b) - rim.g, .015f) << "pink bank bleeds through the shallows";
+    // Surf stays in the last centimetres. Over a dark shelving bank 20 cm down, a
+    // foam patch would lift its pixels far above the clear water beside them.
+    const auto foam_contrast = [&](float depth) {
+        probe.texture(0, {glm::vec4(.05f, .05f, .05f, 1)});
+        const auto clip = projection * view * glm::vec4(0, -depth, 0, 1);
+        probe.texture(1, {glm::vec4(clip.z / clip.w)});
+        float low = 1e9f, high = -1e9f;
+        for (int step = 0; step < 12; ++step) {
+            glUniform1f(glGetUniformLocation(program, "u_time"), static_cast<float>(step) * .7f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            for (const auto& pixel : probe.draw()) {
+                const float value = pixel.g * pixel.a + .05f * (1.f - pixel.a);
+                low = std::min(low, value);
+                high = std::max(high, value);
+            }
+        }
+        glUniform1f(glGetUniformLocation(program, "u_time"), 0.f);
+        return high - low;
+    };
+    const float rim_foam = foam_contrast(.05f), bank_foam = foam_contrast(.2f);
+    RecordProperty("rim_foam", std::to_string(rim_foam));
+    RecordProperty("bank_foam", std::to_string(bank_foam));
+    EXPECT_GT(rim_foam, .05f) << "the waterline lost its foam";
+    EXPECT_LT(bank_foam, .03f) << "foam blobs cover the shelving bank";
+    // The sun at five degrees: its intensity is still near full, its light is not.
+    const auto sunset = [&](const glm::vec3& sun, float up, const glm::vec3& ambient, float power) {
+        const glm::vec3 travel(std::sqrt(1.f - up * up), -up, 0);
+        const auto light = WaterPass::incident_light(sun, travel, ambient);
+        const auto sky = WaterPass::approximate_sky_reflection_color(power, light, ambient);
+        glUniform3fv(glGetUniformLocation(program, "u_incident_light"), 1, &light[0]);
+        glUniform3fv(glGetUniformLocation(program, "u_sky_color"), 1, &sky[0]);
+        glUniform3f(glGetUniformLocation(program, "u_sun_direction"), travel.x, travel.y, 0);
+        probe.texture(0, {glm::vec4(.05f, .05f, .05f, 1)});
+        const auto pixel = bed(-3.f);
+        return glm::dot(glm::vec3(pixel), glm::vec3(.2126f, .7152f, .0722f));
+    };
+    const float noon = sunset({1, .95f, .85f}, 1.f, {.38f, .45f, .62f}, 1.f);
+    const float dusk = sunset({.55f, .33f, .14f}, .094f, {.15f, .18f, .24f}, .87f);
+    RecordProperty("noon_water", std::to_string(noon));
+    RecordProperty("dusk_water", std::to_string(dusk));
+    EXPECT_LT(dusk, noon * .55f) << "the river stays at noon brightness while the land darkens";
+    EXPECT_GT(dusk, noon * .08f);
+    EXPECT_EQ(WaterPass::incident_light({1, .95f, .85f}, {0, -1, 0}, {.38f, .45f, .62f}),
+              glm::vec3(1.f));
+    const glm::vec3 full(1);
+    glUniform3fv(glGetUniformLocation(program, "u_incident_light"), 1, &full[0]);
+    glUniform3f(glGetUniformLocation(program, "u_sun_direction"), 0, -1, 0);
+    glUniform3f(glGetUniformLocation(program, "u_sky_color"), .4f, .6f, .9f);
     // A film on dry ground must fade out, not paint a pale slab up to its cell edge.
     const float open = bed(-1.f).a;
     glVertexAttrib3f(1, .5f, 1, 0);

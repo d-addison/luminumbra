@@ -5146,6 +5146,24 @@ bool SHIELD_WorldSystem::PrepareInitialWaterPresentationNear(const Vec3& world_p
         }
         first = last;
     }
+    // Columns without a grid are presented from their worldgen seed. Publish every seed
+    // border before the first mesh, so both sides of a chunk edge read the same cells.
+    for (std::size_t index = 0; index < count; ++index) {
+        const auto coords = chunks[index]->get_coords();
+        if (index != 0 && chunks[index - 1]->get_coords().x == coords.x &&
+            chunks[index - 1]->get_coords().z == coords.z) {
+            continue;
+        }
+        const auto key = horizontal_chunk_key(coords.x, coords.z);
+        if (m_generated_water_borders.contains(key) ||
+            column_water_mesh_source(*chunks[index]).has_water_sim.load()) {
+            continue;
+        }
+        Chunk seed(coords);
+        m_water_system->InitializeGeneratedWater(seed);
+        m_generated_water_borders.emplace(key, capture_water_mesh_border(seed));
+        refresh_column_water_mesh_border(*chunks[index]);
+    }
     for (std::size_t index = 0; index < count; ++index) {
         auto* chunk = chunks[index];
         if (chunk->water_mesh_generated.load()) {
@@ -7008,6 +7026,14 @@ SHIELD_WorldSystem::capture_water_mesh_border(const Chunk& source) {
     return border;
 }
 
+std::size_t SHIELD_WorldSystem::WaterMeshBorder::slot(int x, int z) const {
+    // The order in which capture_water_mesh_border visits the perimeter.
+    if (z == 0 || z == resolution - 1) {
+        return static_cast<std::size_t>(2 * x + (z == 0 ? 0 : 1));
+    }
+    return static_cast<std::size_t>(2 * resolution + 2 * (z - 1) + (x == 0 ? 0 : 1));
+}
+
 void SHIELD_WorldSystem::capture_water_mesh_ring(const Chunk& owner,
                                                  int resolution,
                                                  std::vector<float>& ring_level,
@@ -7033,16 +7059,22 @@ void SHIELD_WorldSystem::capture_water_mesh_ring(const Chunk& owner,
                 continue;
             }
             const Chunk* source = SelectColumnWaterSource(column->second);
+            const auto generated = source == nullptr ? m_generated_water_borders.find(key)
+                                                     : m_generated_water_borders.end();
+            const bool seeded = generated != m_generated_water_borders.end();
             // Only a same-resolution neighbour shares cell boundaries with this grid.
-            if (source == nullptr ||
-                source->current_water_resolution.load(std::memory_order_acquire) != resolution) {
+            if (source == nullptr ? !seeded || generated->second.resolution != resolution
+                                  : source->current_water_resolution.load(
+                                        std::memory_order_acquire) != resolution) {
                 continue;
             }
             // A direct presentation can be the first consumer after initialization.
             // A zero-resolution entry records its presence without acknowledging
             // the first wake owed to other consumers that still hold an absent ring.
-            m_water_mesh_borders.try_emplace(key);
-            const bool have_depth = source->water_depth_mm.size() == cells;
+            if (source != nullptr) {
+                m_water_mesh_borders.try_emplace(key);
+            }
+            const bool have_depth = source != nullptr && source->water_depth_mm.size() == cells;
             // Ring cell (rx, rz) in [-1, resolution]. The neighbour's cell is the
             // one across the shared border: the last along a negative step, the
             // first along a positive step.
@@ -7059,6 +7091,14 @@ void SHIELD_WorldSystem::capture_water_mesh_ring(const Chunk& owner,
                         static_cast<std::size_t>(source_x);
                     const auto ring_index =
                         World::MarchingCubes::WaterRingIndex(resolution, rx, rz);
+                    if (source == nullptr) {
+                        const auto cell =
+                            generated->second.cells[generated->second.slot(source_x, source_z)];
+                        ring_level[ring_index] = std::bit_cast<float>(static_cast<u32>(cell));
+                        ring_depth_mm[ring_index] =
+                            std::bit_cast<std::int32_t>(static_cast<u32>(cell >> 32u));
+                        continue;
+                    }
                     ring_level[ring_index] = source->water_level_data[source_index];
                     // A neighbour without a depth grid has no wet/dry evidence;
                     // treat its finite cells as standing water like the mesher does.
@@ -7140,10 +7180,16 @@ void SHIELD_WorldSystem::refresh_column_water_mesh_border(const Chunk& chunk) {
     const Chunk* border_source = column == m_activation_index.columns().end()
                                      ? nullptr
                                      : SelectColumnWaterSource(column->second);
+    // A real grid, or the loss of the column, retires the border of its worldgen seed.
+    if (border_source != nullptr || column == m_activation_index.columns().end()) {
+        m_generated_water_borders.erase(key);
+    }
+    const auto generated = m_generated_water_borders.find(key);
     const auto previous = m_water_mesh_borders.find(key);
     bool border_changed = false;
-    if (border_source != nullptr) {
-        const auto border = capture_water_mesh_border(*border_source);
+    if (border_source != nullptr || generated != m_generated_water_borders.end()) {
+        const auto border = border_source != nullptr ? capture_water_mesh_border(*border_source)
+                                                     : generated->second;
         border_changed = previous == m_water_mesh_borders.end() || previous->second != border;
         if (border_changed) {
             m_water_mesh_borders.insert_or_assign(key, border);
@@ -8664,6 +8710,7 @@ void SHIELD_WorldSystem::clear_world(PhysicsSystem* physics_system) {
     m_unadmitted_meshing_candidates = 0;
     m_activation_index.clear();
     m_water_mesh_borders.clear();
+    m_generated_water_borders.clear();
     m_activation_plan_valid = false;
     m_activation_has_run = false;
     m_last_eviction_radius = -1;

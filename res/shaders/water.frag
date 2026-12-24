@@ -40,6 +40,8 @@ uniform vec3 u_deep_color;
 uniform float u_water_depth_scaler;
 uniform float u_reflection_power;
 uniform vec3 u_sky_color; // approximate sky reflection color (time-of-day driven)
+// Sun and sky light reaching the level surface, relative to clear noon (0..1).
+uniform vec3 u_incident_light = vec3(1.0);
 
 bool has_opaque_depth(float depth)
 {
@@ -172,7 +174,9 @@ void main()
     float daylight = clamp(max(sky_light, sun_height), 0.0, 1.0);
     // Never fully zero so the lake does not become a pure-black hole; a faint
     // floor keeps a hint of ambient/moon sheen on the surface.
-    float light_scale = mix(0.06, 1.0, daylight);
+    // The daylight term saturates while the sun is still low, which left the water at
+    // noon brightness after the land had darkened. The measured light bounds it.
+    vec3 light_scale = min(vec3(mix(0.06, 1.0, daylight)), u_incident_light);
 
     // --- 2. Surface Normals & Flow ---
     vec4 flow_data = texture(u_flow_map, fs_in.world_pos.xz * 0.05);
@@ -370,7 +374,9 @@ void main()
     // procedurally: a depth-bounded shoreline band, animated
     // rolling shoreward (u_time + flow), and hashed sparkle so it reads as
     // broken foam rather than a solid stripe.
-    float shoreline_band = 1.0 - smoothstep(0.02, 0.35, water_depth);
+    float shoreline_band = 1.0 - smoothstep(0.02, 0.12, water_depth);
+    // The band is the last few centimetres of depth. A wider one covers whole cells
+    // of a shelving river bank and turns them into white blobs.
     float foam_phase = water_depth * 8.0 - u_time * 1.6 + (flow_vector.x + flow_vector.y) * 4.0;
     float foam_wave = 0.5 + 0.5 * sin(foam_phase);
     // Smooth animated noise (was a blocky floor-cell hash -> hard pixel grid).

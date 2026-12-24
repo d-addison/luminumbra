@@ -313,6 +313,53 @@ TEST(FarLodWorker, ZeroAuthorityMatchesPristinePath) {
     EXPECT_EQ(HashMesh(outcome.mesh), HashMesh(pristine_mesh));
 }
 
+TEST(FarLodWorker, RiversKeepTheirWaterBeyondTheLiveChunks) {
+    TerrainGenParams params = FlatParams();
+    params.rivers_enabled = true;
+    params.lakes_enabled = false;
+    params.height_offset = 80.0f;
+    SHIELD_WorldSystem world(nullptr, nullptr, params, 1337);
+
+    std::size_t river_samples = 0;
+    for (int rx = -2; rx < 2; ++rx) {
+        const FarLodTile tile = BuildPristineFarLodTile(world, FarLodTier::F1, rx, 0, 1);
+        const auto hash = ComputeFarLodTileHash(tile);
+        FarLodRegionMesh sheet;
+        Luminumbra::Rendering::AppendFarLodInlandWater(world, tile, sheet);
+        EXPECT_EQ(ComputeFarLodTileHash(tile), hash);
+
+        // Every sample the generated river covers by a visible depth has a water
+        // vertex above the bed and below the live surface.
+        std::set<std::pair<int, int>> covered;
+        for (const auto& vertex : sheet.vertices) {
+            EXPECT_EQ(vertex.material_id, FarLodSystem::kFarWaterMaterialId);
+            EXPECT_GT(vertex.normal.y, 0.5f);
+            covered.insert(
+                {static_cast<int>(vertex.position.x), static_cast<int>(vertex.position.z)});
+        }
+        for (std::size_t i = 0; i + 2 < sheet.indices.size(); i += 3) {
+            const auto& p0 = sheet.vertices[sheet.indices[i]].position;
+            const auto& p1 = sheet.vertices[sheet.indices[i + 1]].position;
+            const auto& p2 = sheet.vertices[sheet.indices[i + 2]].position;
+            ASSERT_GT(glm::cross(p1 - p0, p2 - p0).y, 0.0f) << "back-face culled";
+        }
+        const int step = Luminumbra::World::FarLodSampleStepMeters(tile.tier);
+        for (u32 z = 0; z < tile.samples_per_side; ++z)
+            for (u32 x = 0; x < tile.samples_per_side; ++x) {
+                const int lx = static_cast<int>(x) * step, lz = static_cast<int>(z) * step;
+                const float bed = Luminumbra::World::DequantizeFarLodHeight(
+                    tile.height_q[z * tile.samples_per_side + x]);
+                const float level =
+                    world.WaterLevelAt(static_cast<float>(rx * 512 + lx), static_cast<float>(lz));
+                if (level <= Luminumbra::SEA_LEVEL + 1.0f || level < bed + 1.0f)
+                    continue;
+                ++river_samples;
+                EXPECT_TRUE(covered.contains({lx, lz})) << rx << ": " << lx << ", " << lz;
+            }
+    }
+    EXPECT_GT(river_samples, 100u) << "the fixture needs a river above sea level";
+}
+
 TEST(FarLodWorker, AuthoritativeCaptureBuildsPersistsAndStales) {
     const TerrainGenParams params = FlatParams();
     SHIELD_WorldSystem world(nullptr, nullptr, params, 1337);
