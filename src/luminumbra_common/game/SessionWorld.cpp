@@ -6,6 +6,7 @@
 #include "../systems/PhysicsSystem.h"
 #include "../systems/SHIELD_WorldSystem.h"
 #include "../world/Chunk.h"
+#include "../world/TerrainSpawn.h"
 
 #include <algorithm>
 #include <array>
@@ -203,6 +204,12 @@ bool FindSessionSpawn(GameSession& session,
         const auto chunk = world->find_streamed_chunk(
             Systems::SHIELD_WorldSystem::world_to_chunk_coords(avatar.position));
         if (!chunk || chunk->get_state() != ChunkState::Ready || !chunk->has_collision.load())
+            continue;
+        // Both the standing place and the drop onto it must be free of kit rocks.
+        const auto blocked = [&](float above) {
+            return World::RockBlocks(*world, avatar.position + Vec3(0.0f, above, 0.0f), 0.6f);
+        };
+        if (blocked(0.0f) || blocked(kClearance))
             continue;
         avatar.position.y += kClearance;
         const bool taken = std::ranges::any_of(avatars, [&](const World::PlayerAvatar& other) {

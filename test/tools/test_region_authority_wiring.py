@@ -2650,6 +2650,9 @@ class SimulationHostWiring(unittest.TestCase):
         avatar = server.index("DeterministicAvatarSpawnOffset(")
         clear = server.index("GroundClearOfRocks(", avatar)
         self.assertLess(clear, server.index("avatar.position = Vec3(ax, ay, az)", avatar))
+        joiner = function(text("luminumbra_common/game/SessionWorld.cpp"), "bool FindSessionSpawn(")
+        self.assertIn("if (blocked(0.0f) || blocked(kClearance)) continue;", joiner)
+        self.assertLess(joiner.index("RockBlocks("), joiner.index("EncodeAvatarSpawn("))
         player = text("luminumbra_client/player/PlayerController.cpp")
         # The first body, restored feet, and the return from free flight.
         self.assertEqual(player.count("m_position = m_physicsSystem->feet_clear_of_rocks("), 2)
@@ -2658,6 +2661,8 @@ class SimulationHostWiring(unittest.TestCase):
         for name, value in (
             ("luminumbra_server/modes/ModeHelpers.cpp", "RockShapesDigest("),
             ("luminumbra_server/modes/Lockstep.cpp", "RockKitDigest()"),
+            ("luminumbra_common/game/SessionWorld.cpp", "RockKitDigest()"),
+            ("luminumbra_server/SessionGuest.cpp", "RockKitDigest()"),
             ("luminumbra_client/core/scenarios/NetworkedSessionDriver.cpp", "RockKitDigest()"),
         ):
             source = (ROOT / "src" / name).read_text(encoding="utf-8")
