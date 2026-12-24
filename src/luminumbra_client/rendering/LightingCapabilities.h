@@ -42,7 +42,13 @@ enum class LightingRefusalCode : std::uint8_t {
     MissingRayExecution,
     InsufficientVramForRt,
     InsufficientVramForHighTier,
-    MissingComputeSupport
+    MissingComputeSupport,
+    MissingDenoiser,
+    MissingDlssRr,
+    MissingNrd,
+    NoRaySignals,
+    InvalidValue,
+    OutOfRange
 };
 
 [[nodiscard]] std::string_view GpuVendorName(GpuVendor vendor) noexcept;
@@ -104,6 +110,7 @@ struct LightingTierPlan {
     // Non-RT lighting features active according to the resolved tier.
     RtEffectStatus cascaded_shadows{};
     RtEffectStatus screen_space_ao{};
+    RtEffectStatus local_shadows{};
     RtEffectStatus screen_space_reflections{};
     RtEffectStatus volumetric_lighting{};
 

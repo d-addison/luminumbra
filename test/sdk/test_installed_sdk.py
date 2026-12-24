@@ -28,6 +28,8 @@ PUBLIC_HEADERS = {
     "include/luminumbra/body/Feature.h": "include/luminumbra/body/Feature.h",
     "include/luminumbra/modules/AuthorityContributor.h": "src/luminumbra_common/core/AuthorityContributor.h",
     "include/luminumbra/modules/ConfigRegistry.h": "src/luminumbra_common/core/ConfigRegistry.h",
+    "include/luminumbra/rendering/LightAndEffectSubmissionQueue.h":
+        "include/luminumbra/rendering/LightAndEffectSubmissionQueue.h",
     "include/luminumbra/modules/ModuleRegistry.h": "src/luminumbra_common/core/ModuleRegistry.h",
     "include/luminumbra/modules/PhaseScheduler.h": "src/luminumbra_common/core/PhaseScheduler.h",
 }

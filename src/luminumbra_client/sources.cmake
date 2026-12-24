@@ -309,7 +309,9 @@ endif()
 list(APPEND CLIENT_INTERNAL_SOURCES ${CMAKE_CURRENT_LIST_DIR}/rendering/TemporalAudit.cpp)
 
 # GL-free hardware capability and lighting tier model.
-list(APPEND CLIENT_INTERNAL_SOURCES ${CMAKE_CURRENT_LIST_DIR}/rendering/LightingCapabilities.cpp)
+list(APPEND CLIENT_INTERNAL_SOURCES
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/LightingCapabilities.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/LightingSettings.cpp)
 
 # Complete executable source set for legacy consumers that include this file
 # directly.

@@ -1118,12 +1118,24 @@ target_link_libraries(sky_deck_metrics_test PRIVATE gtest_main)
 luminumbra_configure_first_party_target(sky_deck_metrics_test)
 
 # GL-free hardware capability and lighting tier resolution contracts.
-add_executable(lighting_capabilities_test
-    rendering/lighting_capabilities_test.cpp
-    ../src/luminumbra_client/rendering/LightingCapabilities.cpp)
-target_include_directories(lighting_capabilities_test PRIVATE ../src ../src/luminumbra_client)
-target_link_libraries(lighting_capabilities_test PRIVATE gtest_main)
+add_library(lighting_settings_test_support STATIC
+    ../src/luminumbra_client/rendering/LightingCapabilities.cpp
+    ../src/luminumbra_client/rendering/LightingSettings.cpp)
+target_include_directories(lighting_settings_test_support PUBLIC ../src ../src/luminumbra_client)
+target_link_libraries(lighting_settings_test_support PUBLIC Luminumbra::ModuleContracts)
+luminumbra_configure_first_party_target(lighting_settings_test_support)
+
+add_executable(lighting_capabilities_test rendering/lighting_capabilities_test.cpp)
+target_link_libraries(lighting_capabilities_test PRIVATE gtest_main lighting_settings_test_support)
 luminumbra_configure_first_party_target(lighting_capabilities_test)
+
+add_executable(lighting_settings_test rendering/lighting_settings_test.cpp)
+target_link_libraries(lighting_settings_test PRIVATE gtest_main lighting_settings_test_support)
+luminumbra_configure_first_party_target(lighting_settings_test)
+
+add_executable(light_and_effect_submission_test rendering/light_and_effect_submission_test.cpp)
+target_link_libraries(light_and_effect_submission_test PRIVATE gtest_main Luminumbra::ModuleContracts)
+luminumbra_configure_first_party_target(light_and_effect_submission_test)
 
 add_executable(sky_band_metrics_test rendering/sky_band_metrics_test.cpp)
 target_include_directories(sky_band_metrics_test PRIVATE ../src)
@@ -3885,6 +3897,8 @@ set(LUMINUMBRA_GTEST_TARGETS
     rendering_defaults_test
     look_model_test
     lighting_capabilities_test
+    lighting_settings_test
+    light_and_effect_submission_test
     raster_reflections_test
     motion_history_test
     render_history_ownership_test
