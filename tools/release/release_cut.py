@@ -30,6 +30,20 @@ WINDOWS_WORKFLOW = "398983695"
 WINDOWS_PATH = ".github/workflows/windows-daily.yml"
 VERSION = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-dev|-rc\.([1-9]\d*))?")
 SHA = re.compile(r"[0-9a-fA-F]{40}")
+# Workflows whose runs on main's head say nothing about main's code, keyed by exact path
+# with the triggers that qualify. Their runs neither block a cut nor satisfy a required
+# check. Everything else that reports on main's head counts.
+RELEASE_CUT_PATH = ".github/workflows/release-cut.yml"
+RELEASE_PATH = ".github/workflows/release.yml"
+NON_EVIDENCE_WORKFLOWS = {
+    # The deciding run itself is in progress, and an earlier failed cut must stay repairable.
+    RELEASE_CUT_PATH: frozenset({"schedule", "workflow_dispatch"}),
+    # Repository-wide cleanup and issue bookkeeping; both report on main only because
+    # GitHub runs these triggers from the default branch.
+    ".github/workflows/cache-cleanup.yml": frozenset({"workflow_run"}),
+    ".github/workflows/devel-issue-sync.yml": frozenset({"schedule", "workflow_dispatch"}),
+}
+RELEASE_TAG = re.compile(r"v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-rc\.[1-9]\d*)?")
 MILESTONE = re.compile(r"^v?(\d+\.\d+\.\d+)(?=$|\s|[:—–-])")
 
 
@@ -94,6 +108,8 @@ def decide(version_text, branch, head_sha, milestones, gates, tags, *,
     (a pull request that sets VERSION to X.Y.Z, once that RC's release is
     published and its gates still pass at the head), unless same-core devel
     changes are absent from main: those require re-promotion as rc.N+1 first.
+    CUT-RC, CUT-FINAL and FINALIZE also need the "main-checks" result (main_ready) at
+    every version, 0.x included; a missing result refuses.
     A later devel core does not block finalization. main at X.Y.Z yields
     CUT-FINAL. The pull request actions need main_version_text (empty text means
     main has no VERSION file yet), the remote branch names, the head branches of
@@ -104,7 +120,8 @@ def decide(version_text, branch, head_sha, milestones, gates, tags, *,
     Two resumptions repair a run that failed after its first irreversible step.
     RESUME-CUT: the release tag already exists at the qualified main head but its
     release is not published (dispatch failed after the tag push, or publication
-    never finished); the tag is not touched again. RESUME-PR: the exact release
+    never finished); the tag is not touched again, and main-checks is reported but does
+    not block, because refusing would leave a public tag without its release. RESUME-PR: the exact release
     branch exists, with no pull request of any state, and resumable_branches names
     it as matching (its tip contains this head and carries the version); only the
     pull request is created.
@@ -262,18 +279,30 @@ def resume_build(releases, tag, run_status, run_conclusion):
     raise ValueError("Unknown release run status; refusing to resume.")
 
 
-def _resume_cut(tag, head_sha, releases):
+def _resume_cut(tag, head_sha, releases, checks_refusal=None):
     """Return RESUME-CUT when the tag exists at the qualified head with no published release.
 
     The caller has already checked that the tag's commit is the head and that the
     gates pass for it. A missing or draft release means dispatch or publication did
     not finish; a published release, or an unreadable release list, resumes nothing.
+    The tag is already public, so main's optional checks cannot undo the cut:
+    checks_refusal is only added to the reason.
     """
     if release_state(releases, tag) in (None, "published"):
         return None
     return Decision("RESUME-CUT", tag, head_sha,
                     f"{tag} exists at the qualified head but its release is not published; "
-                    "resuming the release build and publication without retagging.")
+                    "resuming the release build and publication without retagging."
+                    + (f" Not blocking an existing tag: {checks_refusal}" if checks_refusal else ""))
+
+
+def _main_checks_refusal(gates):
+    """Return why main's own check runs refuse a new tag or finalization, or None."""
+    if gates["results"].get("main-checks") == "pass":
+        return None
+    reason = gates.get("main-checks-reason")
+    reason = " ".join(reason.split()) if isinstance(reason, str) else ""
+    return f"Main checks are not ready: {reason or 'no main-checks result was captured.'}"
 
 
 def _bump_devel(core, head_sha, entries, branches, open_prs, resumable):
@@ -391,22 +420,30 @@ def _decide(version_text, branch, head_sha, milestones, gates, tags,
             return _noop(f"Required gate {name} is missing or not pass.")
     if branch == "devel":
         return _promote(core, head_sha, tags, main_version_text, branches, open_prs, devel_in_main, resumable)
+    checks_refusal = _main_checks_refusal(gates)
     if kind == "final":
         if final_tag in tags:
-            return _resume_cut(final_tag, head_sha, releases) or _noop(f"VERSION {core} is already released as {final_tag}.")
+            return (_resume_cut(final_tag, head_sha, releases, checks_refusal)
+                    or _noop(f"VERSION {core} is already released as {final_tag}."))
+        if checks_refusal:
+            return _noop(checks_refusal)
         return Decision("CUT-FINAL", final_tag, head_sha,
                         "Milestone is empty and every required gate passed for main.")
     if rc_tag in tags:
         if tags[rc_tag].lower() != head_sha:
             return _noop(f"{rc_tag} already exists at another commit.")
-        resumed = _resume_cut(rc_tag, head_sha, releases)
+        resumed = _resume_cut(rc_tag, head_sha, releases, checks_refusal)
         if resumed:
             return resumed
         refusal = _milestone_refusal(entries, core)
         if refusal:
             return refusal
+        if checks_refusal:
+            return _noop(checks_refusal)
         return _finalize(
             core, rc_tag, head_sha, releases, branches, open_prs, devel_in_main, devel_version_text, resumable)
+    if checks_refusal:
+        return _noop(checks_refusal)
     reason = (
         "Weekly RC cadence active and every required gate passed for main."
         if allow_open_for_weekly
@@ -422,27 +459,31 @@ def _windows_time(value):
 
 
 def _windows_pages(api, endpoint, field):
-    pages = api(endpoint)
     # GitHub limits filtered workflow searches to 1000 runs. Refuse truncation;
     # jobs/artifacts use the same explicit bound, across every returned page.
-    if not isinstance(pages, list) or not 1 <= len(pages) <= 10:
-        raise ValueError("Incomplete Windows API pages")
+    return _api_rows(api(endpoint), field, "Windows")
+
+
+def _api_rows(pages, field, source, limit=1000):
+    """Return every row of captured API pages, refusing truncated or changing captures."""
+    if not isinstance(pages, list) or not 1 <= len(pages) <= limit // 100:
+        raise ValueError(f"Incomplete {source} API pages")
     rows = []
     total = None
     for page in pages:
         if (not isinstance(page, dict) or type(page.get("total_count")) is not int
-                or not 0 <= page["total_count"] <= 1000
+                or not 0 <= page["total_count"] <= limit
                 or not isinstance(page.get(field), list) or len(page[field]) > 100):
-            raise ValueError("Malformed Windows API page")
+            raise ValueError(f"Malformed {source} API page")
         if total is not None and total != page["total_count"]:
-            raise ValueError("Windows API changed during pagination")
+            raise ValueError(f"{source} API changed during pagination")
         total = page["total_count"]
         rows.extend(page[field])
     if len(rows) != total or any(not isinstance(row, dict) for row in rows):
-        raise ValueError("Partial Windows API response")
+        raise ValueError(f"Partial {source} API response")
     ids = [row.get("id") for row in rows]
     if any(type(identity) is not int or identity <= 0 for identity in ids) or len(set(ids)) != len(ids):
-        raise ValueError("Invalid or duplicate Windows API identity")
+        raise ValueError(f"Invalid or duplicate {source} API identity")
     return rows
 
 
@@ -728,8 +769,8 @@ def pull_request_only_contexts(workflows_dir) -> frozenset:
     return frozenset(contexts)
 
 
-def devel_ready(check_runs, status, rules, branch=None, pull_request_only=()) -> str | None:
-    """Return None when the devel head may be promoted, otherwise the reason it may not.
+def devel_ready(check_runs, status, rules, branch=None, pull_request_only=(), *, name="devel") -> str | None:
+    """Return None when the named branch head is ready, otherwise the reason it is not.
 
     Every required context must have succeeded: a required check that was skipped,
     neutral, missing or still running is not ready. Any other latest check run only
@@ -744,16 +785,16 @@ def devel_ready(check_runs, status, rules, branch=None, pull_request_only=()) ->
     """
     contexts = required_contexts(rules, branch)
     if contexts is None:
-        return "Required status checks could not be read for devel."
+        return f"Required status checks could not be read for {name}."
     if not contexts:
-        return "No required status-check contexts could be read for devel."
+        return f"No required status-check contexts could be read for {name}."
     if not isinstance(check_runs, list) or not check_runs or not all(isinstance(run, dict) for run in check_runs):
-        return "No check runs were found for the devel head."
+        return f"No check runs were found for the {name} head."
     if not isinstance(status, dict):
-        return "Commit status could not be read for the devel head."
+        return f"Commit status could not be read for the {name} head."
     statuses = status.get("statuses", [])
     if not isinstance(statuses, list) or not all(isinstance(entry, dict) for entry in statuses):
-        return "Commit status could not be read for the devel head."
+        return f"Commit status could not be read for the {name} head."
     if status.get("total_count") != 0 and status.get("state") != "success":
         return f"Commit status is {status.get('state')!r}, not success."
     for run in check_runs:
@@ -778,6 +819,76 @@ def devel_ready(check_runs, status, rules, branch=None, pull_request_only=()) ->
         # from another App is present, not absent, and cannot satisfy it.
         elif context not in pull_request_only or any(run.get("name") == context for run in check_runs):
             return f"Required check {context} did not succeed."
+    return None
+
+
+def _is_non_evidence(run):
+    """Is this workflow run release machinery or housekeeping rather than evidence about main?"""
+    path, event, ref = run["path"], run["event"], run.get("head_branch")
+    if path == RELEASE_PATH:
+        # A release build runs at its tag. Its outcome is judged by the published release,
+        # which finalization requires; an earlier failed build may have been repaired.
+        return event in ("push", "workflow_dispatch") and isinstance(ref, str) and bool(RELEASE_TAG.fullmatch(ref))
+    return ref == "main" and event in NON_EVIDENCE_WORKFLOWS.get(path, ())
+
+
+def main_ready(check_pages, status, rules, branch, run_pages, head) -> str | None:
+    """Return None when main's head may be tagged or finalized, otherwise the reason it may not.
+
+    This is devel_ready on main's check runs, with three differences. A check run is
+    identified by its workflow run (check suite ID), never by its name, and runs of
+    NON_EVIDENCE_WORKFLOWS and tag builds of release.yml are left out. main's head stays
+    the same for days, so a failed check of a scheduled workflow is superseded by a newer
+    success of the same check in the same scheduled workflow; nothing else clears it but a
+    re-run. A counted workflow run that is unfinished refuses even when all its current
+    check runs are done, because jobs waiting on others have no check run yet.
+    No pull-request-only context is exempt: every check main requires must succeed.
+    """
+    try:
+        if not isinstance(head, str) or not SHA.fullmatch(head):
+            raise ValueError("Invalid main head")
+        head = head.lower()
+        checks = _api_rows(check_pages, "check_runs", "check-run", 10000)
+        runs = _api_rows(run_pages, "workflow_runs", "workflow-run")
+        if any(row.get("head_sha") != head for row in checks + runs):
+            raise ValueError("Captured runs belong to another commit")
+        suites = {}
+        for run in runs:
+            suite = run.get("check_suite_id")
+            if (type(suite) is not int or suite in suites
+                    or any(not isinstance(run.get(field), str) for field in ("path", "event", "status"))):
+                raise ValueError("Malformed workflow run")
+            suites[suite] = run
+    except ValueError as error:
+        return f"Check runs could not be read for the main head: {error}."
+    if not isinstance(branch, dict) or not isinstance(branch.get("protection"), dict):
+        return "Branch protection could not be read for main."
+
+    def workflow_run(check):
+        suite = check.get("check_suite")
+        identity = suite.get("id") if isinstance(suite, dict) else None
+        # A check run of no known workflow run (another App, or a race) always counts.
+        return suites.get(identity) if type(identity) is int else None
+
+    def scheduled(check):
+        run = workflow_run(check)
+        return (run["path"], check.get("name")) if run and run["event"] == "schedule" else None
+
+    counted = [check for check in checks if not (run := workflow_run(check)) or not _is_non_evidence(run)]
+    successes = {}
+    for check in counted:
+        if scheduled(check) and check.get("status") == "completed" and check.get("conclusion") == "success":
+            successes[scheduled(check)] = max(check["id"], successes.get(scheduled(check), 0))
+    latest = [check for check in counted
+              if check.get("status") != "completed" or check["id"] >= successes.get(scheduled(check), 0)]
+    # Report a failure ahead of an unfinished check: waiting will not clear it.
+    latest.sort(key=lambda check: check.get("status") != "completed")
+    reason = devel_ready(latest, status, rules, branch, name="main")
+    if reason:
+        return reason
+    for run in runs:
+        if run["status"] != "completed" and not _is_non_evidence(run):
+            return f"Workflow run {run.get('name')} ({run['path']}) has not completed."
     return None
 
 
@@ -948,6 +1059,9 @@ def main(argv=None):
         ready_parser.add_argument("--" + argument, required=True)
     ready_parser.add_argument("--branch")
     ready_parser.add_argument("--workflows")
+    main_parser = commands.add_parser("main-ready")
+    for argument in ("head", "check-runs", "workflow-runs", "status", "rules", "branch"):
+        main_parser.add_argument("--" + argument, required=True)
     drift_parser = commands.add_parser("workflow-drift")
     for argument in ("main-file", "devel-file"):
         drift_parser.add_argument("--" + argument, required=True)
@@ -1001,12 +1115,15 @@ def main(argv=None):
         except (OSError, ValueError) as error:
             print(str(error), file=sys.stderr)
             return 1
-    if args.command == "devel-ready":
+    if args.command in ("devel-ready", "main-ready"):
         try:
-            reason = devel_ready(json.loads(_read_text(args.check_runs)), json.loads(_read_text(args.status)),
-                                 json.loads(_read_text(args.rules)),
-                                 json.loads(_read_text(args.branch)) if args.branch else None,
-                                 pull_request_only_contexts(args.workflows) if args.workflows else ())
+            checks, status, rules = (json.loads(_read_text(path)) for path in (args.check_runs, args.status, args.rules))
+            branch = json.loads(_read_text(args.branch)) if args.branch else None
+            if args.command == "main-ready":
+                reason = main_ready(checks, status, rules, branch, json.loads(_read_text(args.workflow_runs)), args.head)
+            else:
+                reason = devel_ready(checks, status, rules, branch,
+                                     pull_request_only_contexts(args.workflows) if args.workflows else ())
         except (OSError, ValueError, RecursionError) as exc:
             reason = "input unreadable: " + " ".join(str(exc).splitlines())
         if reason:
