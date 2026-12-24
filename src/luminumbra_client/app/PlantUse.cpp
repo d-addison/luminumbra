@@ -39,12 +39,16 @@ std::optional<PlantOffer> PlantUse::OfferAt(const entt::registry& registry,
         const auto* growth = registry.try_get<const Components::PlantGrowthComponent>(plant);
         return PlantOffer{.ripe = growth && growth->stage >= kMature};
     }
-    const auto seed = static_cast<std::int64_t>(world.get_seed());
-    if (m_world != &world || m_seed != seed || glm::distance(m_aim, aim) > kLookAgainMetres) {
+    const auto generation = static_cast<std::uint64_t>(world.water_seed_terrain_generation());
+    const bool moved_on = m_world != &world || m_generation != generation;
+    if (moved_on) {
         m_world = &world;
-        m_seed = seed;
+        m_generation = generation;
+        m_clearing = Farm::WildTreeClearing(world);
+    }
+    if (moved_on || !(glm::distance(m_aim, aim) <= kLookAgainMetres)) {
         m_aim = aim;
-        m_tree = Farm::WildTreeInReach(world, aim);
+        m_tree = Farm::WildTreeInReach(world, m_clearing, aim);
     }
     // A wild tree is grown when it is first used.
     return m_tree ? std::optional(PlantOffer{.ripe = true}) : std::nullopt;
@@ -83,6 +87,13 @@ float PlantUse::Progress() const {
     if (!m_pressing || m_held < kPlantTapSeconds)
         return 0.0f;
     return static_cast<float>((std::min)(1.0, m_held / kPlantFeedSeconds));
+}
+
+entt::entity PlantToTend(entt::registry& registry,
+                         const Systems::SHIELD_WorldSystem& world,
+                         const Vec3& aim,
+                         std::uint64_t tick) {
+    return luminumbra::foliage::TendedPlantAt(registry, world, aim, tick);
 }
 
 std::string PlantPrompt(const PlantOffer& offer, std::string_view use_key, float progress) {

@@ -7,7 +7,6 @@
 #include "luminumbra_common/core/IntegerPrimitives.h"
 #include "luminumbra_common/foliage/SpeciesRegistry.h"
 #include "luminumbra_common/systems/PlantProcgen.h"
-#include "luminumbra_common/systems/WildTrees.h"
 #include "rendering/Mesh.h"
 #include "rendering/TreeLod.h"
 

@@ -258,4 +258,10 @@ private:
     std::vector<SpeciesTemplate> m_species;
 };
 
+// The species id of a plant that stands for a scenery tree. The scenery draws it.
+[[nodiscard]] inline std::uint16_t WildTreeSpecies() {
+    static const std::uint16_t id = SpeciesId16("wild_tree");
+    return id;
+}
+
 } // namespace luminumbra::foliage

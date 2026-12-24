@@ -10,7 +10,6 @@
 #include "PlantGrowthSystem.h"
 #include "SHIELD_WorldSystem.h"
 
-#include <cmath>
 #include <limits>
 #include <optional>
 
@@ -19,12 +18,10 @@ namespace {
 namespace World = ::Luminumbra::World;
 
 std::optional<World::PlantSite> TreeAt(const ::Luminumbra::Systems::SHIELD_WorldSystem& world,
+                                       glm::vec2 clearing,
                                        const ::Luminumbra::Vec3& at) {
-    if (!std::isfinite(at.x) || !std::isfinite(at.z))
-        return std::nullopt;
-    const auto spawn = World::TerrainSpawn(world);
     World::PlantSiteRules rules;
-    rules.spawn = {spawn.x, spawn.z};
+    rules.spawn = clearing;
     return World::NearestWildTree(static_cast<std::uint64_t>(world.get_seed()),
                                   World::ScatterBiomeNames(world),
                                   rules,
@@ -50,14 +47,15 @@ entt::entity PlantOf(const entt::registry& registry, const World::PlantSite& tre
 }
 } // namespace
 
-std::uint16_t WildTreeSpecies() {
-    static const std::uint16_t id = SpeciesId16("wild_tree");
-    return id;
+glm::vec2 WildTreeClearing(const ::Luminumbra::Systems::SHIELD_WorldSystem& world) {
+    const auto spawn = World::TerrainSpawn(world);
+    return {spawn.x, spawn.z};
 }
 
 bool WildTreeInReach(const ::Luminumbra::Systems::SHIELD_WorldSystem& world,
+                     glm::vec2 clearing,
                      const ::Luminumbra::Vec3& at) {
-    return TreeAt(world, at).has_value();
+    return TreeAt(world, clearing, at).has_value();
 }
 
 entt::entity TendedPlantAt(entt::registry& registry,
@@ -67,7 +65,7 @@ entt::entity TendedPlantAt(entt::registry& registry,
     const auto near = FarmingController::NearestPlant(registry, at, kPlantReachMetres);
     if (near != entt::null || !FarmingActionsAllowed(registry))
         return near;
-    const auto tree = TreeAt(world, at);
+    const auto tree = TreeAt(world, WildTreeClearing(world), at);
     if (!tree)
         return entt::null;
     if (const auto plant = PlantOf(registry, *tree); plant != entt::null)

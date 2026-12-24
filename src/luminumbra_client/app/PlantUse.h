@@ -55,10 +55,17 @@ private:
     double m_last = 0.0;
 
     const Systems::SHIELD_WorldSystem* m_world = nullptr;
-    std::int64_t m_seed = 0;
+    std::uint64_t m_generation = 0;
+    glm::vec2 m_clearing{0.0f};
     Vec3 m_aim{0.0f};
     bool m_tree = false;
 };
+
+// The plant that a verb at `aim` tends. A wild tree joins the simulation here. Null without one.
+[[nodiscard]] entt::entity PlantToTend(entt::registry& registry,
+                                       const Systems::SHIELD_WorldSystem& world,
+                                       const Vec3& aim,
+                                       std::uint64_t tick);
 
 // Inner RML of the prompt.
 [[nodiscard]] std::string

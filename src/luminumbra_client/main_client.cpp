@@ -131,7 +131,6 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/systems/WaterSystem.h"
 #include "luminumbra_common/systems/WeatherSystem.h"
-#include "luminumbra_common/systems/WildTrees.h"
 #include "luminumbra_common/systems/WindFieldSystem.h"
 #include "luminumbra_common/world/BodyNeeds.h"
 #include "luminumbra_common/world/FarLodStore.h"
@@ -1507,8 +1506,7 @@ HandleFarmingVerbs(const PlayerVerbs& verbs, ProcgenPlantState& g_procgen, bool 
             LUMINUMBRA_CORE_INFO("Farm: promoted a wild plant to a tended crop");
             return e;
         }
-        return world ? luminumbra::foliage::TendedPlantAt(
-                           registry, *world, aim, verbs.session.GetSimulationTickCount())
+        return world ? PlantToTend(registry, *world, aim, verbs.session.GetSimulationTickCount())
                      : e;
     };
     const auto asked = [&](IA key, bool& previous, PlantVerb verb) {
