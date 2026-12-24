@@ -16,7 +16,6 @@
 #include "luminumbra_common/game/CodexView.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/GameSession.h"
-#include "player/PlayerController.h"
 #include "rendering/Camera.h"
 #include "rendering/ExposureModel.h"
 #include "rendering/FarWorldBudgetDisplay.h"
@@ -616,42 +615,12 @@ void UpdatePhotoCapture(ClientAppContext& app,
 
 } // namespace
 
-bool PlayerOverlayInput::photo_mode_active() const {
-    return m_commands ? m_commands->PhotoActive() : m_legacy && m_legacy->photo_mode_active();
-}
-
-PlayerHudCommands PlayerOverlayInput::TakeHud() const {
-    if (m_commands)
-        return m_commands->TakeHud();
-    PlayerHudCommands commands;
-    if (m_legacy) {
-        commands.codex = m_legacy->consume_codex_toggle();
-        if (photo_mode_active()) {
-            commands.shutter = m_legacy->consume_shutter_request();
-            commands.aperture = m_legacy->consume_aperture_nudge();
-            commands.focus = m_legacy->consume_focus_nudge();
-            commands.shutter_speed = m_legacy->consume_shutter_speed_nudge();
-            commands.iso = m_legacy->consume_iso_nudge();
-        }
-    }
-    return commands;
-}
-
-PhotoEnvironmentCommands PlayerOverlayInput::TakeEnvironment() const {
-    if (m_commands)
-        return m_commands->TakeEnvironment();
-    if (m_legacy)
-        return {m_legacy->consume_tod_nudge(), m_legacy->consume_weather_cycle()};
-    return {};
-}
-
 void UpdatePhotoEnvironment(ClientAppContext& app,
-                            PlayerOverlayInput input,
+                            PlayerCommands* player,
                             Luminumbra::Rendering::RenderPipeline& renderPipeline,
                             bool capture_pinned) {
     auto& photo = app.hud.photoEnvironment;
-    const auto* playerController = input.get();
-    const bool photo_active = playerController && playerController->photo_mode_active();
+    const bool photo_active = player && player->PhotoActive();
     app.hud.photoExposure.ReleaseIfInactive(renderPipeline, photo_active);
     if (!photo_active || capture_pinned) {
         photo = {};
@@ -660,7 +629,7 @@ void UpdatePhotoEnvironment(ClientAppContext& app,
             photo.time_active = true;
             photo.time_of_day = renderPipeline.get_time_of_day();
         }
-        const auto commands = playerController->TakeEnvironment();
+        const auto commands = player->TakeEnvironment();
         photo.time_of_day += commands.day;
         photo.time_of_day -= std::floor(photo.time_of_day);
         if (const int cycle = commands.weather; cycle != 0) {
@@ -692,18 +661,17 @@ void UpdatePhotoModeAndHud(ClientAppContext& app,
                            GameState currentState,
                            GLFWwindow* window,
                            const std::string& root_path_str,
-                           PlayerOverlayInput input,
+                           PlayerCommands* player,
                            Luminumbra::Rendering::Camera* camera,
                            Luminumbra::Client::Rml_UIManager* uiManager,
                            Luminumbra::Client::IAudioManager* audioManager,
                            Luminumbra::world::GameSession* gameSession,
                            Luminumbra::Rendering::RenderPipeline& renderPipeline,
                            const ScenarioHarness::RuntimeScenarioConfig& scenario_config) {
-    const auto* playerController = input.get();
-    if (playerController && currentState == GameState::IN_GAME && !scenario_config.active() &&
+    if (player && currentState == GameState::IN_GAME && !scenario_config.active() &&
         !app.hud.paused) {
-        app.hud.photoMode.active = playerController->photo_mode_active();
-        const auto commands = playerController->TakeHud();
+        app.hud.photoMode.active = player->PhotoActive();
+        const auto commands = player->TakeHud();
         UpdateCodexObjectivesFarmHud(app, commands, camera, uiManager, audioManager, gameSession);
         UpdatePhotoCapture(app,
                            window,

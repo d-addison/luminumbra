@@ -111,6 +111,10 @@ public:
     [[nodiscard]] bool Open() const {
         return m_focused && m_gate.gameplay_allowed;
     }
+    // Look that the next seal will carry. Presentation adds it to the committed view.
+    [[nodiscard]] BodyLookAccumulator::Delta PendingLook() const {
+        return m_look.Peek();
+    }
     [[nodiscard]] std::size_t PaceLevel() const {
         return m_paceLevel;
     }

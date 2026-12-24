@@ -278,6 +278,8 @@ BuildBodyView(const BodyViewInput& in, const CandidateSet& cover, WorkBudget& bu
                                   -kPitchMax,
                                   kPitchMax);
     }
+    frame->yaw += in.look_yaw;
+    frame->pitch = std::clamp(frame->pitch + in.look_pitch, -kPitchMax, kPitchMax);
     if (!PoseHead(in, aim, cover, budget, *frame))
         return {};
     frame->camera_mm = frame->eye_mm;

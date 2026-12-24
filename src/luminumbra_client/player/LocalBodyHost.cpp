@@ -97,6 +97,8 @@ void LocalBodyHost::ApplyGamepadFrame(const Input::GamepadFrame& frame, double s
     allowed.held &= ~m_blockedPad;
     allowed.pressed &= ~m_blockedPad;
     m_pad = BodySampleFromGamepad(allowed);
+    allowed.look_x *= static_cast<float>(LookScale());
+    allowed.look_y *= static_cast<float>(LookScale());
     for (std::size_t i = 0; i < kInputActionCount; ++i) {
         if (allowed.pressed.test(i))
             ApplyInputEvent(static_cast<InputAction>(i), GLFW_PRESS);
@@ -106,7 +108,8 @@ void LocalBodyHost::ApplyGamepadFrame(const Input::GamepadFrame& frame, double s
     if (!m_detached)
         m_capture.OnGamepadFrame(allowed, seconds);
     else if (CanFly())
-        m_look.AddStick(frame.look_x, frame.look_y, m_config.stick_degrees_per_second, seconds);
+        m_look.AddStick(
+            allowed.look_x, allowed.look_y, m_config.stick_degrees_per_second, seconds);
 }
 
 void LocalBodyHost::OnMouseButton(int button, int event) {
@@ -114,7 +117,15 @@ void LocalBodyHost::OnMouseButton(int button, int event) {
         m_capture.OnMouseButton(button, event);
 }
 
+double LocalBodyHost::LookScale() const {
+    const double base = m_config.mouse_degrees_per_pixel;
+    const double scale = base > 0 ? m_camera.MouseSensitivity / base : 1.0;
+    return std::isfinite(scale) && scale >= 0 ? scale : 1.0;
+}
+
 void LocalBodyHost::OnLook(double dx, double dy) {
+    dx *= LookScale();
+    dy *= LookScale();
     if (!m_detached)
         m_capture.OnLook(dx, dy);
     else if (CanFly())
@@ -173,6 +184,22 @@ bool LocalBodyHost::Dispatch(std::uint64_t tick, const Submit& local) {
     return true;
 }
 
+void LocalBodyHost::Resync(const body::BodyState& state) {
+    if (state.key != m_next.key)
+        return;
+    m_sealed.reset();
+    m_next = {state.session_epoch,
+              state.key,
+              state.control_epoch,
+              state.tick + 1,
+              state.ledger.last_command_sequence + 1};
+    Observe(state);
+}
+
+BodyLookAccumulator::Delta LocalBodyHost::PendingLook() const {
+    return m_detached ? BodyLookAccumulator::Delta{} : m_capture.PendingLook();
+}
+
 void LocalBodyHost::PumpPrediction() {
     if (m_prediction)
         m_prediction->Pump();
@@ -191,9 +218,18 @@ std::shared_ptr<const Rendering::BodyViewFrame> LocalBodyHost::Present(
     Observe(input.state);
     if (m_prediction)
         input.root_correction = Metres(m_prediction->RenderPosition()) - m_feet;
+    const auto look = PendingLook();
+    input.look_yaw = look.yaw;
+    input.look_pitch = look.pitch;
     auto frame = Rendering::BuildBodyView(input, cover, budget);
-    if (frame && !m_detached)
+    if (frame && !m_detached) {
+        const float yaw = m_camera.Yaw;
+        const float pitch = m_camera.Pitch;
         frame->Apply(m_camera);
+        // Photo tools aim the camera themselves. The body only carries it.
+        if (m_commands.PhotoActive())
+            m_camera.SetBodyFrame(m_camera.Position, 90.0f - yaw, pitch, 0);
+    }
     return frame;
 }
 
@@ -215,7 +251,7 @@ bool LocalBodyHost::ReturnToFeet() {
     body::CandidateSet scene;
     body::WorkBudget work;
     if (!m_access.gather(pose, scene, work) || scene.fault != body::SweepFault::None ||
-        !scene.count || scene.count > body::kSweepCandidateBudget)
+        scene.count > body::kSweepCandidateBudget)
         return false;
     body::FinalizeCandidates(scene);
     body::SweepFault fault{};
@@ -229,13 +265,17 @@ bool LocalBodyHost::ReturnToFeet() {
 }
 
 bool LocalBodyHost::ToggleNoclip() {
-    if (m_sealed || !m_capture.Open() || !m_access.permitted || !m_access.permitted())
+    // The console calls this while it owns input, so the gate does not decide.
+    if (m_sealed || !m_access.permitted || !m_access.permitted())
         return false;
     if (m_detached && !ReturnToFeet())
         return false;
     // Withdraw unsealed actions and emit Up for published holds exactly once.
-    m_capture.OnFocus(false);
-    m_capture.OnFocus(true);
+    // A closed gate has already done both.
+    if (m_capture.Open()) {
+        m_capture.OnFocus(false);
+        m_capture.OnFocus(true);
+    }
     ReleaseControls();
     m_detached = !m_detached;
     return true;
@@ -282,6 +322,13 @@ void LocalBodyHost::UpdateNoclip(float seconds) {
 
 void LocalBodyHost::ProfileDriveNoclip(float seconds, const glm::vec3& wish) {
     if (CanFly() && seconds > 0 && std::isfinite(seconds))
+        m_camera.Position += wish * (5.0f * m_multiplier * seconds);
+}
+
+void LocalBodyHost::ProfileFly(float seconds, const glm::vec3& wish) {
+    if (!m_access.permitted || !m_access.permitted() || (!m_detached && !ToggleNoclip()))
+        return;
+    if (seconds > 0 && std::isfinite(seconds))
         m_camera.Position += wish * (5.0f * m_multiplier * seconds);
 }
 

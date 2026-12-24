@@ -1,0 +1,233 @@
+// The local player on the real session: one body in the roster, commands sealed inside the
+// tick, and a camera and sounds that only read the committed states.
+//
+// Red: the player moves outside the session tick, leaves a second writer or a stale hook
+// behind, steps in a scenario, or a sound consumer changes a tick. Green: the same input
+// gives the same world with and without a listener.
+
+#include "../support/GameSessionTestWorld.h"
+#include "app/LocalBodySession.h"
+#include "luminumbra_common/core/SystemConfig.h"
+#include "luminumbra_common/systems/PhysicsSystem.h"
+#include "player/SaveAnchor.h"
+#include "rendering/Camera.h"
+
+#include <GLFW/glfw3.h>
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <memory>
+#include <vector>
+
+namespace {
+namespace body = luminumbra::body;
+namespace client = Luminumbra::Client;
+using client::InputAction;
+using client::App::LocalBodySession;
+using Luminumbra::Rendering::Camera;
+
+constexpr body::BodyKey kPlayer{body::BodyKind::Avatar, 1, 1};
+
+class PlayedWorld {
+public:
+    explicit PlayedWorld(LocalBodySession::Mode mode = LocalBodySession::Mode::Live) {
+        jobs_.startup(1);
+        session_ = std::make_unique<Luminumbra::world::GameSession>();
+        session_->SetRootPath(root_.root_string());
+        session_->SetJobSystem(&jobs_);
+        EXPECT_TRUE(session_->CreateTransientWorld("Local body", "1337", "default"));
+        const auto spawn = session_->GetMetadata().spawnPoint;
+        EXPECT_TRUE(session_->GetWorldSystem()->EnsureSurfaceReadyNear(
+            spawn, session_->GetPhysicsSystem(), 1, 1));
+        const glm::vec3 ground(
+            spawn.x, session_->GetWorldSystem()->GetTerrainHeightAt(spawn.x, spawn.z), spawn.z);
+        camera_ = std::make_unique<Camera>(
+            client::Player::SavedSpawnAnchorForFeet(ground + glm::vec3(0, 0.5f, 0)));
+        std::string error;
+        player_ = LocalBodySession::Create(*session_, *camera_, std::nullopt, mode, error);
+        EXPECT_NE(player_, nullptr) << error;
+        if (player_) {
+            player_->Host().ApplyKeyBindings(config_);
+            player_->Host().OnGate({.gameplay_allowed = true, .revision = 1});
+        }
+    }
+    PlayedWorld(const PlayedWorld&) = delete;
+    PlayedWorld& operator=(const PlayedWorld&) = delete;
+    ~PlayedWorld() {
+        player_.reset();
+        session_.reset();
+    }
+
+    void Tick(int count = 1) {
+        for (int i = 0; i < count; ++i) {
+            ASSERT_TRUE(
+                session_->PrepareSimulationCollisions(std::numeric_limits<std::uint64_t>::max()));
+            ASSERT_EQ(session_->TickSimulation(session_->GetSimulationClock().fixed_dt()), 1u);
+        }
+    }
+    void Key(InputAction action, bool down) {
+        player_->Host().ProcessKeyInput(player_->Host().key(action),
+                                        down ? GLFW_PRESS : GLFW_RELEASE);
+    }
+    Luminumbra::world::GameSession& session() {
+        return *session_;
+    }
+    std::unique_ptr<LocalBodySession>& player() {
+        return player_;
+    }
+    Camera& camera() {
+        return *camera_;
+    }
+    const body::BodyState& state() {
+        return session_->BodyRoster().Find(kPlayer)->ledger.state();
+    }
+
+private:
+    Luminumbra::TestSupport::HeadlessRoot root_;
+    Luminumbra::JobSystem jobs_;
+    luminumbra::core::SystemConfig config_;
+    std::unique_ptr<Luminumbra::world::GameSession> session_;
+    std::unique_ptr<Camera> camera_;
+    std::unique_ptr<LocalBodySession> player_;
+};
+
+TEST(BodyHostCutover, Production) {
+    PlayedWorld world;
+    ASSERT_NE(world.player(), nullptr);
+    ASSERT_EQ(world.session().BodyRoster().size(), 1u);
+    world.Tick(60);
+    ASSERT_EQ(world.session().BodyTrace().biped_waits, 0u);
+    ASSERT_TRUE(world.player()->Grounded());
+    EXPECT_TRUE(world.player()->Walking());
+
+    const auto start = world.state().position_mm;
+    world.Key(InputAction::MoveForward, true);
+    // Input waits for the tick. Nothing moves between ticks.
+    EXPECT_EQ(world.state().position_mm, start);
+    world.Tick(30);
+    world.Key(InputAction::MoveForward, false);
+    const auto& moved = world.state().position_mm;
+    const auto dx = moved[0] - start[0];
+    const auto dz = moved[2] - start[2];
+    // One second of the Balanced walk, less its ramp.
+    EXPECT_GT(dx * dx + dz * dz, 2000LL * 2000LL);
+    EXPECT_LT(dx * dx + dz * dz, 3700LL * 3700LL);
+
+    world.Tick(30);
+    world.player()->Present(1.0f / 60.0f);
+    const auto feet = world.player()->Host().GetPosition();
+    EXPECT_NEAR(world.camera().Position.y - feet.y, 1.7f, 0.05f);
+    EXPECT_NEAR(world.camera().Position.x, feet.x, 0.15f);
+    EXPECT_NEAR(world.camera().Position.z, feet.z, 0.15f);
+    EXPECT_EQ(world.player()->Host().SavedSpawnAnchor(),
+              client::Player::SavedSpawnAnchorForFeet(feet));
+
+    world.player().reset();
+    EXPECT_TRUE(world.session().BodyRoster().empty());
+    world.Tick();
+}
+
+TEST(BodyHostCutover, Callers) {
+    PlayedWorld world;
+    ASSERT_NE(world.player(), nullptr);
+    world.Tick(60);
+    auto& host = world.player()->Host();
+
+    // Crouch lowers the eye and nothing else.
+    world.player()->Present(1.0f);
+    const float standing = world.camera().Position.y;
+    world.Key(InputAction::Crouch, true);
+    world.Key(InputAction::Crouch, false);
+    world.Tick(15);
+    world.player()->Present(1.0f);
+    EXPECT_LT(world.camera().Position.y, standing - 0.3f);
+    world.Key(InputAction::Crouch, true);
+    world.Key(InputAction::Crouch, false);
+    world.Tick(15);
+
+    // Photo mode keeps the aim of the photo tools.
+    world.Key(InputAction::TogglePhotoMode, true);
+    ASSERT_TRUE(world.player()->Commands().PhotoActive());
+    world.camera().Yaw = 12.0f;
+    world.camera().Pitch = 34.0f;
+    world.player()->Present(1.0f / 60.0f);
+    EXPECT_NEAR(world.camera().Yaw, 12.0f, 1e-3f);
+    EXPECT_NEAR(world.camera().Pitch, 34.0f, 1e-3f);
+    world.Key(InputAction::TogglePhotoMode, true);
+
+    // A detached camera leaves the body where it stands and keeps it stepping.
+    ASSERT_TRUE(host.ToggleNoclip());
+    EXPECT_FALSE(world.player()->Walking());
+    const auto stood = world.state();
+    world.camera().Position += glm::vec3(2.0f, 1.0f, 0.0f);
+    const auto flown = world.camera().Position;
+    world.Tick(5);
+    world.player()->Present(1.0f / 60.0f);
+    EXPECT_EQ(world.camera().Position, flown);
+    EXPECT_EQ(world.state().tick, stood.tick + 5);
+    EXPECT_EQ(world.state().position_mm[0], stood.position_mm[0]);
+
+    // Landing puts the same body under the camera with its command cursor intact.
+    ASSERT_TRUE(host.ToggleNoclip());
+    EXPECT_TRUE(world.player()->Walking());
+    ASSERT_EQ(world.session().BodyRoster().size(), 1u);
+    EXPECT_NEAR(static_cast<double>(world.state().position_mm[0]) / 1000.0, flown.x, 0.002);
+    const auto landed = world.state().tick;
+    (void)world.player()->TakeSounds();
+    world.Tick(40);
+    EXPECT_EQ(world.state().tick, landed + 40);
+    EXPECT_EQ(world.session().BodyTrace().biped_waits, 0u);
+    EXPECT_TRUE(world.player()->Grounded());
+}
+
+// A scenario drives its own camera. Its player must not add a body to the measured world.
+TEST(BodyHostCutover, ParkedPlayerStaysOutOfTheSimulation) {
+    PlayedWorld parked(LocalBodySession::Mode::Parked);
+    PlayedWorld bare(LocalBodySession::Mode::Parked);
+    ASSERT_NE(parked.player(), nullptr);
+    bare.player().reset();
+    EXPECT_TRUE(parked.session().BodyRoster().empty());
+    const auto camera = parked.camera().Position;
+    parked.Tick(5);
+    bare.Tick(5);
+    parked.player()->Present(1.0f);
+    EXPECT_EQ(parked.camera().Position, camera);
+    EXPECT_EQ(Luminumbra::TestSupport::SessionWorldHash(parked.session()),
+              Luminumbra::TestSupport::SessionWorldHash(bare.session()));
+}
+
+// Audio only reads. The listener takes every sound, the other player has no audio at all.
+TEST(BodySounds, ListeningNeverChangesTheWorld) {
+    PlayedWorld heard;
+    PlayedWorld silent;
+    ASSERT_NE(heard.player(), nullptr);
+    ASSERT_NE(silent.player(), nullptr);
+    std::vector<body::BodySoundEvent> played;
+    for (int tick = 0; tick < 150; ++tick) {
+        for (auto* world : {&heard, &silent}) {
+            if (tick == 60)
+                world->Key(InputAction::MoveForward, true);
+            if (tick == 100 || tick == 101)
+                world->Key(InputAction::Jump, tick == 100);
+            if (tick == 120)
+                world->Key(InputAction::MoveForward, false);
+            world->Tick();
+        }
+        const auto sounds = heard.player()->TakeSounds();
+        played.insert(played.end(), sounds.play.begin(), sounds.play.end());
+        ASSERT_EQ(heard.state(), silent.state()) << "tick " << tick;
+    }
+    EXPECT_EQ(Luminumbra::TestSupport::SessionWorldHash(heard.session()),
+              Luminumbra::TestSupport::SessionWorldHash(silent.session()));
+    const auto count = [&](body::BodySoundKind kind) {
+        return std::ranges::count_if(played, [&](const auto& e) { return e.id.kind == kind; });
+    };
+    EXPECT_GE(count(body::BodySoundKind::Footstep), 2);
+    EXPECT_EQ(count(body::BodySoundKind::Jump), 1);
+    EXPECT_GE(count(body::BodySoundKind::Land), 1);
+    for (std::size_t i = 1; i < played.size(); ++i)
+        for (std::size_t j = 0; j < i; ++j)
+            EXPECT_FALSE(played[i].id == played[j].id);
+}
+
+} // namespace

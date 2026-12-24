@@ -1119,8 +1119,8 @@ class SimulationCollisionWiring(unittest.TestCase):
         prepare = body.index("PrepareSimulationCollisions(")
         self.assertLess(prepare, body.index(step))
         if name is None:
-            self.assertLess(prepare, body.index("g_playerController->Update("))
-            self.assertIn("break;", body[prepare:body.index("g_playerController->Update(")])
+            self.assertLess(prepare, body.index("host.ApplyGamepadFrame("))
+            self.assertIn("break;", body[prepare:body.index("host.ApplyGamepadFrame(")])
         elif "ServerWorldRunner" in name:
             self.assertLess(prepare, body.index("physics_system->update_avatars("))
             self.assertIn("break;", body[prepare:body.index(step)])
@@ -2359,7 +2359,7 @@ class SimulationHostWiring(unittest.TestCase):
         self.assertRegex(play, r"if \(benchmark_v4 && g_camera && "
                               r"!gameSession->SimulationHostIntegrationEnabled\(\)\) "
                               r"gameSession->SetLocalPlayerSimulationPosition\(g_camera->Position, true\)")
-        self.assertIn("g_playerController->GetPosition()", play)
+        self.assertIn("g_localPlayer->Host().GetPosition()", play)
 
     def assert_smoke(self, session, server, native):
         diagnostic = function(session, "int GameSession::SimulationSmokeWetRegionSeamPairs(")

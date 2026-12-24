@@ -8,6 +8,7 @@ namespace Luminumbra::Client {
 
 // All three operations belong to the session owner. The gather must cover
 // the whole standing shape at the requested feet, including other bodies.
+// It returns true only when all of it is known, so an empty scene is open air.
 // A refused relocation leaves the settled body untouched.
 struct NoclipAccess {
     std::function<bool()> permitted;
@@ -20,6 +21,7 @@ struct NoclipAccess {
 };
 
 // One local control grant. No frame step and no ownership of world physics.
+// The live camera sensitivity scales look, so the user setting applies at once.
 // The camera, prediction host (when present) and session callbacks outlive it.
 class LocalBodyHost {
 public:
@@ -52,6 +54,9 @@ public:
     // A refused submission retains its sealed bytes. A successful one advances
     // the cursor once even if the host later retries collision preparation.
     [[nodiscard]] bool Dispatch(std::uint64_t tick, const Submit& local = {});
+    // Continues from another committed state of the same grant, after a tick
+    // ran without this host or its command was refused. Held controls stay.
+    void Resync(const luminumbra::body::BodyState& state);
     void PumpPrediction();
     [[nodiscard]] std::optional<ImpactCue>
     ReceiveImpact(BodyFeedback disposition, const luminumbra::body::BodyImpact& impact);
@@ -60,6 +65,8 @@ public:
             const luminumbra::body::CandidateSet& cover,
             luminumbra::body::WorkBudget& budget);
 
+    // Look captured but not committed yet, in view units.
+    [[nodiscard]] BodyLookAccumulator::Delta PendingLook() const;
     [[nodiscard]] bool Detached() const {
         return m_detached;
     }
@@ -69,6 +76,8 @@ public:
     [[nodiscard]] bool ToggleNoclip();
     void UpdateNoclip(float seconds);
     void ProfileDriveNoclip(float seconds, const glm::vec3& wish);
+    // Profile flights have no input owner, so they skip the gameplay gate.
+    void ProfileFly(float seconds, const glm::vec3& wish);
     [[nodiscard]] float SpeedMultiplier() const {
         return m_multiplier;
     }
@@ -78,6 +87,7 @@ public:
 
 private:
     void ReleaseControls();
+    [[nodiscard]] double LookScale() const;
     void ApplyInputEvent(InputAction action, int event);
     void Observe(const luminumbra::body::BodyState& state);
     [[nodiscard]] bool ReturnToFeet();

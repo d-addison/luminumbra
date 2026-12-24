@@ -3735,7 +3735,7 @@ class SkyLutContinuity(unittest.TestCase):
                       "g_app.capture.profile_fly_seconds != 0.0", "!g_app.capture.debug_goto.empty()",
                       "!g_app.capture.render_benchmark_screenshot.empty()",
                       "path_options.diagnostics.enabled", "g_app.hud.photoMode.active",
-                      "g_playerController && g_playerController->photo_mode_active()")
+                      "g_localPlayer && g_localPlayer->Host().Commands().PhotoActive()")
         assert_each_mode_guard(self, capture, capture_guards)
         photo_guard = main.split("const bool photo_capture_pinned =", 1)[1].split(";", 1)[0]
         assert_each_mode_guard(self, photo_guard,

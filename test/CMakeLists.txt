@@ -2387,6 +2387,13 @@ target_compile_definitions(world_entry_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CM
 target_link_libraries(world_entry_test PRIVATE gtest_main luminumbra_common luminumbra_save_fixture_support)
 luminumbra_configure_first_party_target(world_entry_test)
 
+# The local player on a real session. No window or GL context is opened.
+add_executable(local_body_session_test client/LocalBodySession_test.cpp)
+target_include_directories(local_body_session_test PRIVATE ../src ../src/luminumbra_client)
+target_compile_definitions(local_body_session_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_link_libraries(local_body_session_test PRIVATE gtest_main luminumbra_client luminumbra_save_fixture_support)
+luminumbra_configure_first_party_target(local_body_session_test)
+
 # Scan lifecycle is CPU-only: no renderer, window or real world.
 add_executable(background_world_scan_state_test
     client/background_world_scan_state_test.cpp
@@ -3954,6 +3961,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     ui_page_load_test
     worldgen_preview_test
     world_entry_test
+    local_body_session_test
     background_world_scan_state_test
     created_world_artifacts_test
     initial_world_loading_perf_test

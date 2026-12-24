@@ -70,7 +70,7 @@ class FrameAudioOwnershipContract(unittest.TestCase):
         self.assertRegex(source, r"UpdateFrameAudio\(g_app,\s*g_app.audio,")
         release = body(source, "auto release_player_controller =")
         self.assertLess(release.index("g_app.audio.Reset(audioManager.get());"),
-                        release.index("if (g_playerController)"))
+                        release.index("if (g_localPlayer)"))
         replacement = body(source, "auto finish_world_replacement =")
         self.assertIn("gameSession->WorldRevision() != entry_world_revision", replacement)
         self.assertIn("release_player_controller();", replacement)

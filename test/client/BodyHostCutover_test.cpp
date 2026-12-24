@@ -4,7 +4,6 @@
 #include "luminumbra_common/core/SystemConfig.h"
 #include "luminumbra_common/net/NetworkSim.h"
 #include "player/LocalBodyHost.h"
-#include "player/PlayerController.h"
 #include "player/SaveAnchor.h"
 #include "rendering/Camera.h"
 #include "ui/Rml_UIManager.h"
@@ -43,15 +42,13 @@ protected:
         glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
         window = glfwCreateWindow(64, 64, "local body", nullptr, nullptr);
         ASSERT_NE(window, nullptr);
-        // Keep the legacy owner and comparison sink installed as tripwires.
-        legacy = std::make_unique<client::PlayerController>(window, camera.get(), nullptr);
+        // Keep the comparison sink installed as a tripwire.
         bindings.app = &app;
         bindings.router = &router;
         bindings.in_world = true;
         bindings.systemConfig = &config;
         bindings.windowState = &windowState;
         bindings.camera = &camera;
-        bindings.playerController = &legacy;
         bindings.uiManager = &ui;
         bindings.bodyCapture = &comparison;
         bindings.localBody = &host;
@@ -64,7 +61,6 @@ protected:
     }
 
     void TearDown() override {
-        legacy.reset();
         if (window)
             glfwDestroyWindow(window);
         glfwTerminate();
@@ -100,10 +96,9 @@ protected:
     }
 
     void CheckPhoto() {
-        PlayerOverlayInput overlay(host.Commands());
+        auto& overlay = host.Commands();
         Tap(GLFW_KEY_P);
-        ASSERT_TRUE(overlay.photo_mode_active());
-        EXPECT_FALSE(legacy->photo_mode_active());
+        ASSERT_TRUE(overlay.PhotoActive());
         Tap(GLFW_KEY_ENTER);
         Tap(GLFW_KEY_L);
         app.hud.paused = true;
@@ -248,7 +243,6 @@ protected:
     WindowState windowState;
     std::unique_ptr<Camera> camera =
         std::make_unique<Camera>(client::Player::SavedSpawnAnchorForFeet({0, 0, 0}));
-    std::unique_ptr<client::PlayerController> legacy;
     std::unique_ptr<client::RmlUiManager> ui;
     InputCallbackBindings bindings;
     client::BodyCapture comparison;
@@ -339,20 +333,68 @@ TEST_F(BodyHostCutover, LocalViewAndAnchor) {
     EXPECT_EQ(host.Present(input, {}, budget), nullptr);
 }
 
-TEST_F(BodyHostCutover, LocalLegacyDelegate) {
+// Outside a world there is no player. Keys still reach the comparison sink and nothing else.
+TEST_F(BodyHostCutover, LocalAbsentPlayerTakesNoCommands) {
     bindings.localBody = nullptr;
-    PlayerOverlayInput overlay(legacy.get());
     Tap(GLFW_KEY_P);
     Tap(GLFW_KEY_ENTER);
-    Tap(GLFW_KEY_EQUAL);
-    Tap(GLFW_KEY_K);
-    EXPECT_TRUE(overlay.photo_mode_active());
-    EXPECT_FLOAT_EQ(overlay.TakeEnvironment().day, -0.02f);
-    const auto commands = overlay.TakeHud();
-    EXPECT_TRUE(commands.shutter);
-    EXPECT_FLOAT_EQ(commands.focus, 0.25f);
-    EXPECT_FALSE(legacy->consume_shutter_request());
+    Tap(GLFW_KEY_ESCAPE);
+    EXPECT_FALSE(app.hud.paused);
     EXPECT_FALSE(host.Commands().PhotoActive());
+    Tap(GLFW_KEY_SPACE);
+    EXPECT_GT(comparison.QueuedEdges(), 0u);
+    EXPECT_TRUE(Dispatch(1).edges.empty());
+}
+
+// `player noclip` runs while the console owns the input, so a closed gate must not refuse it.
+// Flying itself waits for the gate.
+TEST_F(BodyHostCutover, LocalConsoleNoclipIgnoresTheClosedGate) {
+    permitted = true;
+    app.hud.paused = true;
+    RefreshInputOwnership(window);
+    ASSERT_FALSE(host.GameplayAllowed());
+    ASSERT_TRUE(host.ToggleNoclip());
+    EXPECT_TRUE(host.Detached());
+    const auto anchor = host.SavedSpawnAnchor();
+    host.ProfileDriveNoclip(1, {1, 0, 0});
+    EXPECT_EQ(host.SavedSpawnAnchor(), anchor);
+    app.hud.paused = false;
+    RefreshInputOwnership(window);
+    host.ProfileDriveNoclip(0.25f, {1, 0, 0});
+    EXPECT_EQ(host.SavedSpawnAnchor(), anchor + glm::vec3(5, 0, 0));
+}
+
+// Profile flights run with no input owner and detach on their own.
+TEST_F(BodyHostCutover, LocalProfileFlightNeedsNoGate) {
+    permitted = true;
+    app.hud.paused = true;
+    RefreshInputOwnership(window);
+    const auto anchor = host.SavedSpawnAnchor();
+    host.ProfileFly(0.25f, {1, 0, 0});
+    EXPECT_TRUE(host.Detached());
+    EXPECT_EQ(host.SavedSpawnAnchor(), anchor + glm::vec3(5, 0, 0));
+}
+
+TEST_F(BodyHostCutover, LocalLookFollowsTheSensitivitySetting) {
+    camera->MouseSensitivity *= 2.0f;
+    host.OnLook(10, 0);
+    EXPECT_EQ(host.PendingLook().yaw, -512);
+    // Peeking does not consume the motion.
+    EXPECT_EQ(host.PendingLook().yaw, -512);
+    EXPECT_EQ(Dispatch(1).look_yaw, -512);
+    EXPECT_EQ(host.PendingLook().yaw, 0);
+}
+
+TEST_F(BodyHostCutover, LocalResyncContinuesFromTheCommittedTick) {
+    auto state = Player();
+    state.tick = 9;
+    state.ledger.last_command_sequence = 4;
+    host.Resync(state);
+    const auto command = Dispatch(10);
+    EXPECT_EQ(command.command_sequence, 5u);
+    ++state.key.generation;
+    host.Resync(state);
+    EXPECT_EQ(Dispatch(11).key, Player().key);
 }
 
 TEST_F(BodyHostCutover, LocalPrediction) {
