@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -188,6 +189,31 @@ TEST(WorldKits, CoverUsesEveryKitVariantAndPlantsStandOnTheirCards) {
         EXPECT_EQ(again[i].yaw, sites[i].yaw);
     }
     EXPECT_TRUE(KitPlantSites(placement, samples, {}).empty());
+}
+
+TEST(WorldKits, PlantsSwayWithAuthoredWeightsOrByHeight) {
+    const auto weights = [](const std::string& part) {
+        const auto& model = *Content().plants.at(part);
+        std::array<int, 2> range{255, 0}; // The trunk weight at the root and at the tip.
+        for (const auto& level : model.levels)
+            for (const auto& draw : level.draws->draws) {
+                EXPECT_EQ(draw.mesh->wind.size(), draw.mesh->vertices.size()) << part;
+                for (const auto& wind : draw.mesh->wind) {
+                    range[0] = std::min<int>(range[0], wind[0]);
+                    range[1] = std::max<int>(range[1], wind[0]);
+                }
+            }
+        return range;
+    };
+    // The fixture authors a full trunk weight at the tip of fern, and none for fern_c.
+    EXPECT_EQ(weights("fern"), (std::array{0, 255}));
+    const auto derived = weights("fern_c");
+    EXPECT_EQ(derived[0], 0);
+    EXPECT_NEAR(derived[1], 255 * 0.6 * 0.04 / 0.06, 3); // 4% of 0.6 m.
+    // Rocks never get weights of their own.
+    for (const auto& rock : Content().rocks)
+        for (const auto& draw : rock->levels.front().draws->draws)
+            EXPECT_TRUE(draw.mesh->wind.empty());
 }
 
 TEST(WorldKits, RocksReplaceAStableShareOfTheScatter) {

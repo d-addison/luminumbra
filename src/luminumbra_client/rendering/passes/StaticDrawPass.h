@@ -48,6 +48,7 @@ struct StaticCallerState {
     bool replay = false;
     std::optional<StaticTemporalView> temporal{};
     bool frustum_cull = false; // World placements skip off-screen draws. Inspection draws all.
+    std::optional<StaticWind> wind;
 };
 
 // Production material-aware static geometry stage. Draws into the existing

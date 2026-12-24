@@ -1300,6 +1300,7 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
     if (DebugViewPass::geometry_requested() &&
         DebugViewPass::replay_mode(DebugViewPass::geometry_view()) && !diagnostic_capture &&
         !ctx.frozen_replay) {
+            authored_caller.wind = StaticWind{ctx.time_seconds, ctx.prev_time};
         // One opt-in replay of participating deferred draws, no clear, no production writes.
         // Keep the normal draw statistics; diagnostics never count as scene geometry.
         const double production_static_cpu_ms = m_last_static_prop_cpu_ms;

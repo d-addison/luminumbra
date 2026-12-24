@@ -16,6 +16,7 @@ layout (location = 6) out uvec4 gDiagnosticIds;
 uniform uvec4 u_diagnosticIds;
 #endif
 in vec3 worldPosition;
+in vec3 previousWorldPosition;
 in vec3 worldNormal;
 in vec3 viewPosition;
 in vec2 rawUv;
@@ -209,7 +210,7 @@ void main() {
     gMotionVector = vec2(0.0);
     if (u_temporal) {
         vec2 current = gl_FragCoord.xy * u_inv_screen_size * 2.0 - 1.0 - u_jitter_ndc;
-        vec4 previous = u_prev_view_proj * vec4(worldPosition, 1.0);
+        vec4 previous = u_prev_view_proj * vec4(previousWorldPosition, 1.0);
         if (previous.w > 1e-5) gMotionVector = current - previous.xy / previous.w;
     }
     gAuthoredSurface = vec4(sharedTile ? vec3(0.0) : texture(u_emissive, sampleUv(4)).rgb * u_emissiveFactor,

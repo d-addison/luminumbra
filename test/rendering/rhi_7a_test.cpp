@@ -1,6 +1,7 @@
 #include "../performance/shieldrt_gl_harness.h"
 #include "core/IsolationConfig.h"
 #include "rendering/Camera.h"
+#include "rendering/FoliageSway.h"
 #include "rendering/RenderResourceRegistry.h"
 #include "rendering/Shader.h"
 #include "rendering/StaticTemporalView.h"
@@ -383,5 +384,65 @@ TEST(RhiMigration, StaticDrawsReportCameraMotionAndSkipHiddenPlacements) {
     EXPECT_EQ(some.model_detail.lod_histogram[0], 2u) << "one count for each visible placement";
     DestroyGBufferTargets(target, registry);
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(RhiMigration, StaticWindSwaysLikeCanopiesAndReportsItsMotion) {
+    luminumbra_shieldrt::HiddenGlContext context("authored-wind");
+    ASSERT_TRUE(context.ready()) << context.error();
+    const auto view = Panels::view(32);
+    auto snapshot = std::make_shared<StaticDrawSnapshot>(*Panels::panels());
+    // The right panel sways. The other panels carry no weights and stand still.
+    const auto right = snapshot->draws[2].model;
+    auto mesh = std::make_shared<StaticMesh>(*snapshot->draws[2].mesh);
+    mesh->identity += "/wind";
+    mesh->wind.assign(mesh->vertices.size(), {255, 128, 255, 64});
+    snapshot->draws[2].mesh = mesh;
+
+    RenderResourceRegistry registry;
+    GBuffer target;
+    CreateGBufferTargets(target, registry, 64, 32, true);
+    glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
+    glViewport(0, 0, 64, 32);
+    StaticDrawPass::CallerState caller{};
+    caller.draw_framebuffer = target.fbo_id;
+    const auto projection = glm::make_mat4(view.projection().data());
+    caller.temporal = StaticTemporalView{projection, projection, {}};
+    const auto motion = [&](int column) {
+        glBindFramebuffer(GL_FRAMEBUFFER, target.fbo_id);
+        glDepthMask(GL_TRUE);
+        glClearDepth(0);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        StaticDrawPass pass(LUMINUMBRA_SOURCE_ROOT);
+        EXPECT_EQ(pass.Render(view, snapshot, target, false, &caller).draws,
+                  snapshot->draws.size());
+        std::vector<glm::vec2> pixels(64u * 32u);
+        glGetTextureImage(target.motion_vector_texture,
+                          0,
+                          GL_RG,
+                          GL_FLOAT,
+                          static_cast<GLsizei>(pixels.size() * sizeof(glm::vec2)),
+                          pixels.data());
+        return pixels[16 * 64 + column];
+    };
+    EXPECT_EQ(motion(48), glm::vec2(0)) << "no wind clock";
+
+    caller.wind = StaticWind{1.0f, 0.4f, 1.0f};
+    const TreeWindParams weights{.instance_origin_xz = {right[12], right[14]},
+                                 .wind_weights = {1, 128 / 255.0f, 1, 64 / 255.0f},
+                                 .wind_strength = 1,
+                                 .has_wind = true};
+    const auto sway = [&](float time) {
+        return EvaluateTreeWindSway({}, weights, time).x;
+    };
+    const float expected = projection[0][0] * (sway(1.0f) - sway(0.4f));
+    ASSERT_GT(std::abs(expected), 1e-3f);
+    EXPECT_NEAR(motion(48).x, expected, 1e-4f);
+    EXPECT_EQ(motion(16), glm::vec2(0));
+
+    mesh->wind.pop_back();
+    mesh->identity += "/short";
+    EXPECT_THROW(motion(48), std::exception);
+    DestroyGBufferTargets(target, registry);
 }
 } // namespace

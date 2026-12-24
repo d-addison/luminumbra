@@ -253,7 +253,11 @@ because the biome, density and slope rules select its anchors by id. A missing a
 its generated plant. The cards show every species variant. Near the camera, a share of the
 cards also gets the part's real mesh. That needs a last LOD of at most 800 triangles, the
 average budget of `ModelDetail.h`. A part without one stays on cards and logs a notice.
-`_WIND` may be absent, and near meshes do not sway even when it is present.
+
+Near meshes sway in the same wind as grass and trees. A part with `_WIND` (trunk, branch,
+flutter and phase, as in a canopy) uses its own weights. Without it, the engine derives them
+from height: the root stands still and the top moves most. Give a stiff plant such as a cactus
+an all-zero `_WIND`. A part with a glass slot stands still.
 
 **Canopy.** One tree, or three to five variants of one species. `anchor` names the species
 group in the bundle. The generated tree species keep their placement rules. The sound fields

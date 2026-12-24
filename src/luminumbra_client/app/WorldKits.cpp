@@ -106,13 +106,15 @@ void AddGlow(const WorldContentKit& kit,
 WorldKitContent::Model LoadModel(const KitBrowser& browser,
                                  const std::string& key,
                                  const std::string& id,
-                                 const Json* glow = nullptr) {
+                                 const Json* glow = nullptr,
+                                 bool plant = false) {
     const auto& kit = browser.Kits().at(key).manifest;
     const auto& part = kit.parts.at(id);
     std::vector<std::shared_ptr<const Rendering::StaticDrawSnapshot>> levels;
     std::vector<float> deviation;
     for (std::size_t level = 0; level < part.lodGlbs.size(); ++level) {
-        levels.push_back(browser.LoadLod(key, id, level));
+        auto draws = browser.LoadLod(key, id, level);
+        levels.push_back(plant ? Rendering::WithPlantWind(std::move(draws)) : std::move(draws));
         const auto error =
             level < part.maxDeviationM.size() ? part.maxDeviationM[level] : std::nullopt;
         deviation.push_back(static_cast<float>(error.value_or(0)));
@@ -167,7 +169,7 @@ void LoadCover(const KitBrowser& browser,
     for (const auto& id : parts) {
         auto reason = UnsupportedLod(kit, kit.manifest.parts.at(id));
         if (reason.empty()) {
-            auto model = LoadModel(browser, key, id);
+            auto model = LoadModel(browser, key, id, nullptr, true);
             reason = OverBudget(*model);
             if (reason.empty()) {
                 result.plants.emplace(id, std::move(model));

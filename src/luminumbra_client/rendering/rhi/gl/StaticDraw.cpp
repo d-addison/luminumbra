@@ -213,7 +213,7 @@ struct Residency {
     Residency& operator=(const Residency&) = delete;
 };
 struct MeshObject : Residency {
-    GLuint vao = 0, vbo = 0, ebo = 0, wear_vbo = 0;
+    GLuint vao = 0, vbo = 0, ebo = 0, wear_vbo = 0, wind_vbo = 0;
     bool has_wear = false;
     GLsizei count = 0;
     std::shared_ptr<const StaticMesh> source;
@@ -230,6 +230,8 @@ struct MeshObject : Residency {
 };
 struct PooledTexture : Residency {
     TextureDemand demand;
+        if (wind_vbo)
+            glDeleteBuffers(1, &wind_vbo);
     unsigned first = 0;
 };
 
@@ -338,6 +340,8 @@ void validate_mesh(const StaticMesh& mesh) {
         for (const auto x : v.position)
             Value(x);
         for (const auto x : v.normal)
+    Require(mesh.wind.empty() || mesh.wind.size() == mesh.vertices.size(),
+            "Static wind channel must match the vertex count");
             Value(x);
         for (const auto x : v.uv)
             Value(x);
@@ -498,6 +502,17 @@ void upload_mesh(MeshObject& result) {
 }
 
 void upload_texture(TextureObject& result) {
+    if (!mesh->wind.empty()) {
+        glGenBuffers(1, &result.wind_vbo);
+        glBindBuffer(GL_ARRAY_BUFFER, result.wind_vbo);
+        Gl::label_gl_object(GL_BUFFER, result.wind_vbo, "static_draw_pass.result.wind_vbo");
+        glBufferData(GL_ARRAY_BUFFER,
+                     static_cast<GLsizeiptr>(mesh->wind.size() * 4),
+                     mesh->wind.data(),
+                     GL_STATIC_DRAW);
+        glEnableVertexAttribArray(4);
+        glVertexAttribPointer(4, 4, GL_UNSIGNED_BYTE, GL_TRUE, 4, nullptr);
+    }
     const auto& texture = result.source;
     glGenTextures(1, &result.name);
     glBindTexture(GL_TEXTURE_2D, result.name);
@@ -675,6 +690,7 @@ void submit(const auto& batch,
             set_uniform(
                 program, "u_wearLayerAlbedo", glm::vec3(glm::make_vec3(wear.layer_albedo.data())));
             set_uniform(
+        set_uniform(program, "u_hasWind", prepared.mesh->wind_vbo != 0);
                 program, "u_wearGrimeColor", glm::vec3(glm::make_vec3(wear.grime_color.data())));
         }
     }
@@ -1077,9 +1093,22 @@ bool Gl::draw_static(const StaticBatch& batch) {
     for (size_t i = 0; i < draws.size(); ++i) {
         if (draws[i].material->alpha_mode == StaticAlphaMode::Blend)
             continue;
-        if (cull && !visible(batch.view, draws[i].world_bounds)) {
+        auto bounds = draws[i].world_bounds;
+        if (storage.prepared[i].mesh->wind_vbo) {
+            // The largest sway of windSway() in static_asset.vert, rounded up.
+            for (const std::size_t axis : {0, 2}) {
+                bounds.minimum[axis] -= 0.1;
+                bounds.maximum[axis] += 0.1;
+            }
+        }
+        if (cull && !visible(batch.view, bounds)) {
             ++batch.stats.culled;
             continue;
+    const auto wind =
+        batch.caller && batch.caller->wind ? *batch.caller->wind : StaticWind{.strength = 0.0f};
+    set_uniform(program, "u_time", wind.time);
+    set_uniform(program, "u_prevTime", wind.previous_time);
+    set_uniform(program, "u_windStrength", wind.strength);
         }
         const auto* library = storage.prepared[i].library;
         if (library && library != bound) {
