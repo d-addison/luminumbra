@@ -41,8 +41,7 @@ struct ComponentCodec {
     // Must outlive the registration.
     void* state = nullptr;
     // Writes one record per entity that has the component, in any order. Equal state must
-    // give equal bytes. The engine removes a creature from the registry while its region
-    // sleeps, so keep a value that must survive that in the module's own state, by identity.
+    // give equal bytes. A creature stays in the registry while its region sleeps.
     bool (*encode)(const void*, const entt::registry&, std::vector<ComponentRecord>&) = nullptr;
     // Checks untrusted records, sorted by entity, before anything is restored. Can run on
     // another thread, so it gets no state. Say why in the string on refusal.
@@ -57,6 +56,10 @@ struct ComponentCodec {
     bool (*validate_with_state)(const void*,
                                 std::span<const ComponentRecord>,
                                 std::string&) = nullptr;
+    // For values kept outside the registry, by identity: drops the value of an entity that is
+    // gone for good. Called on the simulation thread for every such entity, with or without a
+    // value, while the entity is being destroyed. It must not touch the entity registry.
+    void (*forget)(void*, std::uint64_t entity) noexcept = nullptr;
     bool operator==(const ComponentCodec&) const = default;
 };
 
@@ -118,6 +121,8 @@ public:
     void Restore(entt::registry& entities,
                  std::span<const ComponentBlock> blocks,
                  ComponentScope scope = ComponentScope::All) const noexcept;
+    // Tells every codec that asked that this identity is gone for good.
+    void Forget(std::uint64_t entity) const noexcept;
 
 private:
     [[nodiscard]] const ComponentCodec* Find(std::string_view id) const noexcept;

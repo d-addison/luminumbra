@@ -55,9 +55,8 @@ end
 return M
 ```
 
-This is the runtime only. Scripts cannot read or change the simulation yet, and nothing
-loads them from a package. In the first version, scripts will not be able to create or
-destroy entities.
+`ScriptModule` runs a package's scripts in a session, as described in
+[Tasks and commands](#script-tasks). Nothing loads scripts from a package file yet.
 
 ### Limits
 
@@ -82,6 +81,21 @@ differ between peers, so stop the session. Before the first call, the host runs 
 reference script and compares its counts with fixed numbers. If you update Luau, a changed
 count shows up there. Changing those numbers changes when scripts reach their limits, so
 treat it as a change to the simulation rules.
+
+The byte count is the sum of the sizes that Luau asks for, not of the memory pages behind
+them. The fixed numbers come from a Linux build with GCC, and 64-bit GCC, Clang and MSVC
+builds should all reach them:
+
+- Luau checks the size of its values, table nodes, strings, tables and userdata at compile
+  time, and expects the same x64 sizes from all three compilers. Call frames, closures and
+  upvalues have no such check, but they hold only pointers, 32-bit integers and bytes.
+- None of these structures holds a `long` or a member that exists only in debug builds.
+- String hashes have no seed. Addresses are hashed only for keys that scripts cannot use.
+- Luau's switch and computed-goto loops both report every instruction.
+
+A 32-bit or big-endian build, `LUA_VECTOR_SIZE=4` and Luau's `HARDMEMTESTS` or
+`HARDSTACKTESTS` options would change the counts. If a build reports other counts, find the
+cause. Do not give a platform its own numbers.
 
 Messages have the form `name:line: reason`. They are for people and logs. Do not hash them.
 
@@ -109,3 +123,63 @@ These functions are available:
 `tostring` refuses tables and functions, and `string.byte` returns one byte. To add to a
 list, write `list[#list + 1] = value`. There is no `pcall`, `coroutine`, metatable, module
 loader, file, clock, random or debug access.
+
+### Tasks and commands {#script-tasks}
+
+A `ScriptPackage` holds [declared components](engine-guide.md#declared-components) and scripts. Register the
+module that `ScriptModule` makes from it like any other session module:
+
+```cpp
+auto scripts = Luminumbra::world::ScriptModule::Create(std::move(package), error);
+session.RegisterModule(scripts->id(), scripts->Module());
+```
+
+Each script can have one task, which runs once per tick in the phase it names, and any
+number of commands. A task function gets the tick. A command function gets the tick and
+then its arguments, which are whole numbers. If it returns a string, that is the command's
+message.
+
+```lua
+local M = {}
+
+function M.burn(tick)
+    for _, fire in ipairs(world.entities("camp.fire")) do
+        local fuel = world.get("camp.fire", fire, "fuel")
+        world.set("camp.fire", fire, "fuel", math.max(fuel - 1, 0))
+    end
+end
+
+function M.light(tick, entity)
+    if not world.add("camp.fire", entity) then error("nothing to light") end
+end
+
+return M
+```
+
+| Function | Result |
+| --- | --- |
+| `world.entities` `(component)` | a list of the entities that have the component, ascending; each one also counts as a step |
+| `world.exists` `(entity)` | whether the entity is in the world |
+| `world.add` `(component, entity)` | gives the entity the default values; false if it is gone or already has them |
+| `world.remove` `(component, entity)` | false if the entity does not have the component |
+| `world.get` `(component, entity, field)` | the value, or nil if the entity does not have the component |
+| `world.set` `(component, entity, field, value)` | nothing |
+
+An entity is its stable identity, a whole number. Boolean fields hold booleans, and all
+other fields hold whole numbers. A fixed-point field holds its count of `1/scale`. Unknown
+names, values out of range and a full component are script errors.
+
+A script reads its own changes at once, but they reach the simulation only when the call
+succeeds. After an error or a reached limit, everything the call changed is dropped.
+
+- If a task fails, the session logs it and counts it. After 5 failures in a row the script
+  is disabled: its task no longer runs and its commands are unavailable. One success resets
+  the count. Counts are saved, hashed and replicated as the required component
+  `<package>.script-failures`, so all peers disable a script at the same tick.
+- If a command fails, it reports the script's message. This does not count, because a
+  player could otherwise disable a script with bad arguments.
+- After a host fault, the session stops, and `GetRegionSchedulerFault` names the package and
+  the script. This does not count as a failure either, because other peers do not share it.
+
+Scripts cannot create or destroy entities. They can find only the entities that have one of
+their own components or that a command names. They keep no values outside components.

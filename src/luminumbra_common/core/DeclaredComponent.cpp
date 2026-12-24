@@ -263,7 +263,12 @@ ComponentCodec DeclaredComponent::Codec() {
     codec.encode = &DeclaredComponent::Encode;
     codec.decode = &DeclaredComponent::Decode;
     codec.validate_with_state = &DeclaredComponent::Validate;
+    codec.forget = &DeclaredComponent::Forget;
     return codec;
+}
+
+void DeclaredComponent::Forget(void* state, std::uint64_t entity) noexcept {
+    static_cast<DeclaredComponent*>(state)->m_rows.erase(entity);
 }
 
 // Each field is its distance from the minimum, little-endian, in the fewest bytes that hold

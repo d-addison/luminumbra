@@ -2229,6 +2229,10 @@ struct GameSession::SimulationSchedule {
     };
     std::vector<RegisteredModule> session_modules;
     ComponentRegistry components;
+    // Values that a module keeps by identity must not outlive their entity.
+    void ForgetEntity(entt::registry& registry, entt::entity entity) noexcept {
+        components.Forget(registry.get<Components::SimulationIdentityComponent>(entity).id);
+    }
     // A start or stop hook runs. Set while the graph and the registry may differ.
     bool changing_modules = false;
 
@@ -2797,6 +2801,19 @@ GameSession::GameSession()
 
 // The public test-only opt-in constructor is deliberately NOT defined in src/
 // (see GameSession.h); its only definition is the test seam source.
+std::vector<std::uint64_t> LivingEntities(const GameSession& session) {
+    std::vector<std::uint64_t> entities;
+    for (const auto& [entity, identity] :
+         session.GetRegistry().view<const Components::SimulationIdentityComponent>().each()) {
+        entities.push_back(identity.id);
+    }
+    for (const auto& [id, object] : session.GetGroundObjects().objects()) {
+        entities.push_back(id);
+    }
+    std::ranges::sort(entities);
+    return entities;
+}
+
 GameSession::GameSession(const AuthorityProfileOptions& authority_profile,
                          AuthorityProfileTag /*tag*/)
     : m_authorityProfile(authority_profile)
@@ -2823,6 +2840,8 @@ GameSession::GameSession(const AuthorityProfileOptions& authority_profile,
     m_scriptState = std::make_unique<Luminumbra::scripting::LuaState>();
     m_registry.on_destroy<Luminumbra::Components::CreaturePhysicsComponent>()
         .connect<&RemoveCreatureAvatar>(*this);
+    m_registry.on_destroy<Components::SimulationIdentityComponent>()
+        .connect<&SimulationSchedule::ForgetEntity>(*m_simulationSchedule);
 }
 
 GameSession::GameSession(const OwnerContinuationOptions& options)
@@ -2843,6 +2862,9 @@ GameSession::~GameSession() {
         SimulationSchedule::ModuleChange change(*m_simulationSchedule);
         m_simulationSchedule->modules.shutdown();
     }
+    // A stopped module can already have released its component values.
+    m_registry.on_destroy<Components::SimulationIdentityComponent>()
+        .disconnect<&SimulationSchedule::ForgetEntity>(*m_simulationSchedule);
     m_registry.ctx().erase<luminumbra::foliage::FarmingReplayGate>();
     DisableFarWorldAuthorityProducer();
     m_regionalEnergyStep.reset();
@@ -4195,6 +4217,9 @@ std::uint32_t GameSession::TickSimulation(double frame_dt,
             });
             if (m_regionFault)
                 return i + 1;
+        } catch (const SessionFault& error) {
+            LatchRegionFault(current_tick, error.what());
+            return i + 1;
         } catch (const std::exception& error) {
             if (!m_activeRegionsEnabled)
                 throw;
@@ -7108,8 +7133,11 @@ void GameSession::AdvanceGroundObjects(std::uint64_t tick) {
     for (const auto& [key, processed] : due) {
         const GroundObjectStore::AgeResult result = m_groundObjects.age_region(key, settle);
         m_regionCompletedWork.push_back(RegionWork{key, 0, processed, 0, 0});
-        for (const GroundObject& object : result.despawned)
+        for (const GroundObject& object : result.despawned) {
+            // Ground objects have an identity but no registry entity.
+            m_simulationSchedule->components.Forget(object.id);
             m_simulationEventBus.publish(tick, "ground.despawned", GroundEventPayload(object));
+        }
     }
 }
 

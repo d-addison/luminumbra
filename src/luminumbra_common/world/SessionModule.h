@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <entt/entity/fwd.hpp>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -16,6 +17,19 @@
 namespace Luminumbra::world {
 
 class GameSession;
+
+// The stable identities of everything in the session's world now, ascending: plants,
+// creatures and ground objects. Simulation thread only.
+[[nodiscard]] std::vector<std::uint64_t> LivingEntities(const GameSession& session);
+
+// Thrown by a module task or a queued command when the host cannot go on, for example
+// because it is out of memory. The session stops for good and reports the message through
+// GetRegionSchedulerFault, with and without active regions. Do not throw it for an error
+// that every peer sees in the same way.
+class SessionFault : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
 
 struct SessionTaskContext {
     GameSession& session;

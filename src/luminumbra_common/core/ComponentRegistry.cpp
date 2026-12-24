@@ -203,6 +203,13 @@ void ComponentRegistry::Restore(entt::registry& entities,
     }
 }
 
+void ComponentRegistry::Forget(std::uint64_t entity) const noexcept {
+    for (const auto& codec : m_codecs) {
+        if (codec.forget)
+            codec.forget(codec.state, entity);
+    }
+}
+
 std::string EncodeComponentBlocks(std::span<const ComponentBlock> blocks) {
     const auto count = std::ranges::count_if(
         blocks, [](const ComponentBlock& block) { return !block.records.empty(); });

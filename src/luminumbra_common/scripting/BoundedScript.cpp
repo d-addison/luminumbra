@@ -17,6 +17,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <new>
 #include <vector>
 
 namespace Luminumbra::scripting {
@@ -153,6 +154,8 @@ struct Meter {
     Stop stop = Stop::None;
     bool counting = false;
     bool host_out_of_memory = false;
+    bool world_failed = false;
+    BoundedScriptWorld* world = nullptr;
 
     void Halt(Stop reason) noexcept {
         if (stop == Stop::None) {
@@ -255,6 +258,26 @@ std::string_view String(lua_State* state, int index) {
     std::size_t size = 0;
     const char* data = lua_tolstring(state, index, &size);
     return {data, size};
+}
+
+std::int64_t ExactInteger(lua_State* state, int index) {
+    const double value = Number(state, index);
+    if (!(std::fabs(value) < kMaxExactInteger) || value != std::floor(value)) {
+        Fail(state, "a whole number is expected");
+    }
+    return static_cast<std::int64_t>(value);
+}
+
+// For functions that use C++ memory. Luau would report a failed allocation there as an
+// error of the script.
+template<lua_CFunction Function>
+int Guarded(lua_State* state) {
+    try {
+        return Function(state);
+    } catch (const std::bad_alloc&) {
+        MeterOf(state).host_out_of_memory = true;
+        throw;
+    }
 }
 
 int KeyGuard(lua_State* state) {
@@ -527,6 +550,100 @@ int StringSub(lua_State* state) {
     return 1;
 }
 
+std::uint64_t Entity(lua_State* state, int index) {
+    const std::int64_t value = ExactInteger(state, index);
+    if (value < 1) {
+        Fail(state, "an entity is a whole number of 1 or more");
+    }
+    return static_cast<std::uint64_t>(value);
+}
+
+template<typename Request>
+void AskWorld(lua_State* state, const Request& request) {
+    Meter& meter = MeterOf(state);
+    BoundedScriptWorld::Refusal refusal = nullptr;
+    try {
+        refusal = request(*meter.world);
+    } catch (const std::exception&) {
+        meter.world_failed = true;
+        refusal = "the script host failed";
+    }
+    if (refusal != nullptr) {
+        Fail(state, refusal);
+    }
+}
+
+int WorldExists(lua_State* state) {
+    const auto entity = Entity(state, 1);
+    bool exists = false;
+    AskWorld(state, [&](BoundedScriptWorld& world) { return world.Exists(entity, exists); });
+    lua_pushboolean(state, exists);
+    return 1;
+}
+
+int WorldEntities(lua_State* state) {
+    const auto component = String(state, 1);
+    std::vector<std::uint64_t> entities;
+    AskWorld(state, [&](BoundedScriptWorld& world) { return world.Entities(component, entities); });
+    MeterOf(state).steps += entities.size();
+    lua_createtable(state, static_cast<int>(entities.size()), 0);
+    int position = 0;
+    for (const std::uint64_t entity : entities) {
+        const auto number = static_cast<double>(entity);
+        if (number >= kMaxExactInteger) {
+            return Fail(state, "an entity is outside the exact number range");
+        }
+        lua_pushnumber(state, number);
+        lua_rawseti(state, -2, ++position);
+    }
+    return 1;
+}
+
+template<BoundedScriptWorld::Refusal (BoundedScriptWorld::*Function)(
+    std::string_view, std::uint64_t, bool&)>
+int WorldChange(lua_State* state) {
+    const auto component = String(state, 1);
+    const auto entity = Entity(state, 2);
+    bool changed = false;
+    AskWorld(state, [&](BoundedScriptWorld& world) {
+        return (world.*Function)(component, entity, changed);
+    });
+    lua_pushboolean(state, changed);
+    return 1;
+}
+
+int WorldGet(lua_State* state) {
+    const auto component = String(state, 1);
+    const auto entity = Entity(state, 2);
+    const auto field = String(state, 3);
+    std::optional<BoundedScriptWorld::Value> value;
+    AskWorld(state,
+             [&](BoundedScriptWorld& world) { return world.Get(component, entity, field, value); });
+    if (!value) {
+        lua_pushnil(state);
+    } else if (const bool* flag = std::get_if<bool>(&*value)) {
+        lua_pushboolean(state, *flag);
+    } else if (const auto* number = std::get_if<std::int64_t>(&*value)) {
+        lua_pushnumber(state, static_cast<double>(*number));
+    }
+    return 1;
+}
+
+int WorldSet(lua_State* state) {
+    const auto component = String(state, 1);
+    const auto entity = Entity(state, 2);
+    const auto field = String(state, 3);
+    BoundedScriptWorld::Value value;
+    if (lua_isboolean(state, 4)) {
+        value = lua_toboolean(state, 4) != 0;
+    } else {
+        value = ExactInteger(state, 4);
+    }
+    AskWorld(state,
+             [&](BoundedScriptWorld& world) { return world.Set(component, entity, field, value); });
+    return 0;
+}
+
 struct Binding {
     std::string_view name;
     lua_CFunction function;
@@ -541,7 +658,7 @@ constexpr std::array kBindings{
     Binding{"assert", Assert},
     Binding{"error", Error},
     Binding{"ipairs", Ipairs},
-    Binding{"pairs", Pairs},
+    Binding{"pairs", Guarded<Pairs>},
     Binding{"select", Select},
     Binding{"tostring", ToString},
     Binding{"type", Type},
@@ -561,24 +678,36 @@ constexpr std::array kBindings{
     Binding{"math.sqrt", Unary<ScriptMath::Sqrt>},
     Binding{"math.tan", Unary<ScriptMath::Tan>},
     Binding{"string.byte", StringByte},
-    Binding{"string.char", StringChar},
+    Binding{"string.char", Guarded<StringChar>},
     Binding{"string.len", StringLen},
-    Binding{"string.rep", StringRep},
-    Binding{"string.reverse", StringReverse},
+    Binding{"string.rep", Guarded<StringRep>},
+    Binding{"string.reverse", Guarded<StringReverse>},
     Binding{"string.sub", StringSub},
 };
 
-constexpr auto kBindingNames = [] {
-    std::array<std::string_view, kBindings.size()> names{};
-    for (std::size_t index = 0; index < names.size(); ++index) {
-        names[index] = kBindings[index].name;
+constexpr std::array kWorldBindings{
+    Binding{"world.add", WorldChange<&BoundedScriptWorld::Add>},
+    Binding{"world.entities", Guarded<WorldEntities>},
+    Binding{"world.exists", WorldExists},
+    Binding{"world.get", WorldGet},
+    Binding{"world.remove", WorldChange<&BoundedScriptWorld::Remove>},
+    Binding{"world.set", WorldSet},
+};
+
+template<std::size_t Count>
+constexpr std::array<std::string_view, Count> NamesOf(const std::array<Binding, Count>& bindings) {
+    std::array<std::string_view, Count> names{};
+    for (std::size_t index = 0; index < Count; ++index) {
+        names[index] = bindings[index].name;
     }
     return names;
-}();
+}
+constexpr auto kBindingNames = NamesOf(kBindings);
+constexpr auto kWorldBindingNames = NamesOf(kWorldBindings);
 
-void InstallTable(lua_State* state, std::string_view table) {
+void InstallTable(lua_State* state, std::string_view table, std::span<const Binding> bindings) {
     lua_newtable(state);
-    for (const Binding& binding : kBindings) {
+    for (const Binding& binding : bindings) {
         const auto dot = binding.name.find('.');
         if (dot != std::string_view::npos && binding.name.substr(0, dot) == table) {
             // The names are literals, so the rest of one ends with a null character.
@@ -599,11 +728,15 @@ int InstallBindings(lua_State* state) {
     }
     lua_pushcfunction(state, KeyGuard, "table key");
     lua_setglobal(state, kKeyGuard);
-    InstallTable(state, "math");
+    InstallTable(state, "math", kBindings);
     lua_setglobal(state, "math");
-    InstallTable(state, "string");
+    InstallTable(state, "string", kBindings);
     lua_pushvalue(state, -1);
     lua_setglobal(state, "string");
+    if (MeterOf(state).world != nullptr) {
+        InstallTable(state, "world", kWorldBindings);
+        lua_setglobal(state, "world");
+    }
     // Lets a script write text:sub(1, 2).
     lua_pushliteral(state, "");
     lua_newtable(state);
@@ -677,9 +810,11 @@ BoundedScriptResult Execute(const std::string& name,
                             const std::string& bytecode,
                             const std::string& function,
                             std::span<const std::int64_t> arguments,
-                            const BoundedScriptLimits& limits) {
+                            const BoundedScriptLimits& limits,
+                            BoundedScriptWorld* world) {
     Meter meter;
     meter.limits = limits;
+    meter.world = world;
     const std::unique_ptr<lua_State, decltype(&lua_close)> owner(lua_newstate(Allocate, &meter),
                                                                  lua_close);
     lua_State* state = owner.get();
@@ -718,6 +853,8 @@ BoundedScriptResult Execute(const std::string& name,
     // The meter decides first. Work after the last instruction can also pass a limit.
     if (meter.host_out_of_memory) {
         fail(BoundedScriptStatus::HostFault, name + ": out of memory");
+    } else if (meter.world_failed) {
+        fail(BoundedScriptStatus::HostFault, name + ": the script host failed");
     } else if (meter.stop == Stop::Memory) {
         fail(BoundedScriptStatus::MemoryExceeded, At(name, line, "allocation limit exceeded"));
     } else if (meter.stop == Stop::LongString) {
@@ -776,7 +913,8 @@ CompileSource(std::string_view name, std::string_view source, std::string& error
     return std::nullopt;
 }
 
-// Allocation sizes come from the VM's own structures. This script uses each kind once. If a
+// Allocation sizes come from the VM's own structures. docs/scripting.md says why 64-bit
+// builds should agree on them. This script uses each kind once. If a
 // compiler lays them out differently, or a Luau update changes them, scripts must not run:
 // peers would reach the limit at different points.
 constexpr std::string_view kReferenceSource = R"(
@@ -803,7 +941,8 @@ std::string CheckCounting() {
     if (!bytecode) {
         return error;
     }
-    const auto result = Execute("reference", *bytecode, "run", {&kReferenceArgument, 1}, {});
+    const auto result =
+        Execute("reference", *bytecode, "run", {&kReferenceArgument, 1}, {}, nullptr);
     if (result.status != BoundedScriptStatus::Succeeded) {
         return result.message;
     }
@@ -839,6 +978,20 @@ BoundedScriptProgram::Compile(std::string_view name, std::string_view source, st
 BoundedScriptResult BoundedScriptProgram::Run(const std::string& function,
                                               std::span<const std::int64_t> arguments,
                                               const BoundedScriptLimits& limits) const {
+    return RunIn(function, arguments, limits, nullptr);
+}
+
+BoundedScriptResult BoundedScriptProgram::Run(const std::string& function,
+                                              std::span<const std::int64_t> arguments,
+                                              const BoundedScriptLimits& limits,
+                                              BoundedScriptWorld& world) const {
+    return RunIn(function, arguments, limits, &world);
+}
+
+BoundedScriptResult BoundedScriptProgram::RunIn(const std::string& function,
+                                                std::span<const std::int64_t> arguments,
+                                                const BoundedScriptLimits& limits,
+                                                BoundedScriptWorld* world) const {
     if (limits.steps == 0 || limits.allocation_bytes < kMinBoundedScriptAllocationBytes ||
         limits.allocation_bytes > kMaxBoundedScriptAllocationBytes) {
         return Refused(BoundedScriptStatus::HostFault, m_name + ": the limits are out of range");
@@ -857,7 +1010,7 @@ BoundedScriptResult BoundedScriptProgram::Run(const std::string& function,
         if (!counting_fault.empty()) {
             return Refused(BoundedScriptStatus::HostFault, m_name + ": " + counting_fault);
         }
-        return Execute(m_name, m_bytecode, function, arguments, limits);
+        return Execute(m_name, m_bytecode, function, arguments, limits, world);
     } catch (const std::exception& failure) {
         return Refused(BoundedScriptStatus::HostFault,
                        m_name + ": the script host failed: " + failure.what());
@@ -866,6 +1019,10 @@ BoundedScriptResult BoundedScriptProgram::Run(const std::string& function,
 
 std::span<const std::string_view> BoundedScriptProgram::Bindings() noexcept {
     return kBindingNames;
+}
+
+std::span<const std::string_view> BoundedScriptProgram::WorldBindings() noexcept {
+    return kWorldBindingNames;
 }
 
 } // namespace Luminumbra::scripting
