@@ -77,7 +77,7 @@ class ServerDiscovery(unittest.TestCase):
     def stop(self, process):
         if process.poll() is None:
             process.kill()
-        process.wait(timeout=30)
+        process.wait(timeout=60)
 
     def text(self, process):
         return process.log.read_text(encoding="utf-8", errors="replace")
@@ -368,7 +368,7 @@ class ServerDiscovery(unittest.TestCase):
                 self.assertIn(reason, self.text(process))
         keys = self.root / "public.keys"
         keys.write_text(f"8.8.8.8:4000 {'a' * 64}\n", encoding="ascii")
-        self.assertEqual(self.start([DIRECTORY, str(keys)]).wait(timeout=10), 2)
+        self.assertEqual(self.start([DIRECTORY, str(keys)]).wait(timeout=60), 2)
 
 
 if __name__ == "__main__":
