@@ -52,7 +52,7 @@ or cutting scheduled releases, and runs post-publication download checks. Full d
 
 ### 1. Configure, Build, and Test
 
-Luminumbra uses **CMake presets** (`debug`, `release`, `debug-asan`) and **Ninja**.
+Luminumbra uses **CMake presets** (`debug`, `dev`, `release`, `debug-asan`) and **Ninja**.
 First configure fetches pinned dependencies, so Git and network access are required
 on a fresh checkout (see [Dependency source](docs/dependency-source.md) for offline staging).
 

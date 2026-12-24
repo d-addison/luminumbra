@@ -932,7 +932,7 @@ void GBufferPass::init_geometry_shader(const std::filesystem::path& root_path) {
         std::make_unique<Shader>((root_path / "res/shaders/g_buffer.vert").string().c_str(),
                                  (root_path / "res/shaders/g_buffer.frag").string().c_str());
     std::vector<std::string> ladder_defines{"LUMINUMBRA_FAR_WORLD_LADDER 1"};
-    if (!PerformanceLevers().Enabled(PerfLever::FarUniformDraws) &&
+    if (PerformanceLevers().Enabled(PerfLever::FarMultiDraw) &&
         PerformanceLevers().Enabled(PerfLever::FarFlatRecords))
         ladder_defines.emplace_back("LUMIN_FAR_FLAT_RECORDS 1");
     m_geometry_ladder_shader =
@@ -1426,11 +1426,9 @@ void GBufferPass::geometry_pass_chunks(const RenderContext& ctx,
     stats.terrain_draws += ts.draws;
     stats.terrain_indices += ts.indices;
 
-    // Far-LOD region meshes AFTER the live chunks: same geometry
-    // shader/material LUT (VoxelVertex layout is identical), region-AABB
-    // frustum culling, depth-biased so overlapping live terrain wins. Far
-    // draws stay inside the gbuffer GPU timer window; they are excluded from
-    // the shadow cascades (ShadowPass never sees them).
+    // Far terrain follows live chunks inside the G-buffer timer. The ladder
+    // program decodes packed tile vertices and biases them behind live terrain.
+    // Production shadow cascades exclude far terrain.
     // Scope resets the shared program after refusal, draw errors or exceptions.
     // Live terrain can switch programs. Rebind the selected capture variant once
     // so assigning each ladder identity requires no current-program query.
@@ -1451,9 +1449,9 @@ void GBufferPass::geometry_pass_chunks(const RenderContext& ctx,
             }
             return true;
         });
-    // Keep per-tile uniforms until the ladder traversal demonstrates an MDI win.
-    prepare_far.allow_records = !capture &&
-                                !PerformanceLevers().Enabled(PerfLever::FarUniformDraws) &&
+    // Terrain and water share the ladder program. Capture consumes an identity
+    // per tile, so it must keep the immediate uniform path.
+    prepare_far.allow_records = !capture && PerformanceLevers().Enabled(PerfLever::FarMultiDraw) &&
                                 uniforms.SupportsRecords();
     FarTileVisibility visibility{projection, glm::mat3(view)};
     if (input.session_visibility && ctx.far_world_ladder && !capture &&
@@ -2899,6 +2897,7 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
             const auto parameters = [&](Rhi::ProgramHandle) {
                 impostor_program->setInt("u_lodFade", atlas.fade);
                 impostor_program->setMat4("u_proj", static_proj);
+                SetSpecularAntialiasing(*impostor_program, m_specular_aa);
                 UploadImpostorParameters(*impostor_program,
                                          ctx,
                                          input,

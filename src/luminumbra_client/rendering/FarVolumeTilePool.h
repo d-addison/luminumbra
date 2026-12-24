@@ -1,5 +1,7 @@
 #pragma once
 
+#include "FarVolumeGpuBackend.h"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -83,29 +85,7 @@ public:
         });
         if (record == live_.end())
             return false;
-        auto next = std::lower_bound(
-            free_.begin(), free_.end(), range.offset, [](const auto& entry, std::uint64_t offset) {
-                return entry.offset < offset;
-            });
-        if ((next != free_.end() && range.offset + rounded > next->offset) ||
-            (next != free_.begin() && (next - 1)->offset + (next - 1)->bytes > range.offset))
-            return false;
-        if (next != free_.begin() && (next - 1)->offset + (next - 1)->bytes == range.offset) {
-            auto previous = next - 1;
-            previous->bytes += rounded;
-            if (next != free_.end() && previous->offset + previous->bytes == next->offset) {
-                previous->bytes += next->bytes;
-                free_.erase(next);
-            }
-        } else if (next != free_.end() && range.offset + rounded == next->offset) {
-            next->offset = range.offset;
-            next->bytes += rounded;
-        } else {
-            free_.insert(next, {range.offset, rounded});
-        }
-        *record = live_.back();
-        live_.pop_back();
-        used_ -= rounded;
+        ReleaseAt(static_cast<std::size_t>(record - live_.begin()));
         return true;
     }
 
@@ -129,6 +109,34 @@ public:
     }
 
 private:
+    friend class FarTilePoolAllocator;
+
+    // A live record already passed rounding and capacity checks at allocation.
+    void ReleaseAt(std::size_t index) noexcept {
+        const auto range = live_[index];
+        const auto rounded = Rounded(range.bytes);
+        auto next = std::lower_bound(
+            free_.begin(), free_.end(), range.offset, [](const auto& entry, std::uint64_t offset) {
+                return entry.offset < offset;
+            });
+        if (next != free_.begin() && (next - 1)->offset + (next - 1)->bytes == range.offset) {
+            auto previous = next - 1;
+            previous->bytes += rounded;
+            if (next != free_.end() && previous->offset + previous->bytes == next->offset) {
+                previous->bytes += next->bytes;
+                free_.erase(next);
+            }
+        } else if (next != free_.end() && range.offset + rounded == next->offset) {
+            next->offset = range.offset;
+            next->bytes += rounded;
+        } else {
+            free_.insert(next, {range.offset, rounded});
+        }
+        live_[index] = live_.back();
+        live_.pop_back();
+        used_ -= rounded;
+    }
+
     std::uint64_t Rounded(std::uint64_t bytes) const noexcept {
         if (!bytes || !granule_)
             return 0;
@@ -143,6 +151,113 @@ private:
     const std::uint64_t granule_;
     const std::size_t max_live_;
     const std::thread::id owner_;
+};
+
+// Both stores append and swap-remove in lockstep. A failed second allocation
+// rolls back the last vertex range before either offset escapes to the caller.
+class FarTilePoolAllocator {
+public:
+    FarTilePoolAllocator(std::uint64_t vertex_bytes,
+                         std::uint64_t index_bytes,
+                         std::uint64_t alignment,
+                         std::size_t max_tiles)
+        : vertices_(vertex_bytes, FarTilePoolGranule(sizeof(FarTileVertex), alignment), max_tiles)
+        , indices_(index_bytes, FarTilePoolGranule(sizeof(std::uint32_t), alignment), max_tiles) {}
+
+    bool Allocate(std::uint64_t vertex_bytes,
+                  std::uint64_t index_bytes,
+                  FarVolumePoolSlot& slot) noexcept {
+        FarTileRange vertices, indices;
+        if (!index_bytes || index_bytes % sizeof(std::uint32_t) != 0 ||
+            vertex_bytes % sizeof(FarTileVertex) != 0 ||
+            !vertices_.Allocate(vertex_bytes, vertices))
+            return false;
+        const auto base = vertices.offset / sizeof(FarTileVertex);
+        if (base > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()) ||
+            !indices_.Allocate(index_bytes, indices)) {
+            vertices_.ReleaseAt(vertices_.live_count() - 1);
+            return false;
+        }
+        slot = {.vertex_offset = vertices.offset,
+                .vertex_bytes = vertex_bytes,
+                .index_offset = indices.offset,
+                .index_bytes = index_bytes,
+                .base_vertex = static_cast<std::int32_t>(base)};
+        return true;
+    }
+
+    bool Release(const FarVolumePoolSlot& slot) noexcept {
+        if (std::this_thread::get_id() != vertices_.owner_ || !Valid(slot, 1))
+            return false;
+        // Reject a partial release, including two valid ranges from different tiles.
+        for (std::size_t i = 0; i < vertices_.live_count(); ++i) {
+            const auto vertex = vertices_.live_[i];
+            if (vertex.offset != slot.vertex_offset || vertex.bytes != slot.vertex_bytes)
+                continue;
+            const auto index = indices_.live_[i];
+            if (index.offset != slot.index_offset || index.bytes != slot.index_bytes)
+                return false;
+            vertices_.ReleaseAt(i);
+            indices_.ReleaseAt(i);
+            return true;
+        }
+        return false;
+    }
+
+    // The allocation owns its ranges throughout submission. Check bounds in
+    // constant time here and reserve the live-list search for retirement.
+    bool Valid(const FarVolumePoolSlot& slot, std::int32_t count) const noexcept {
+        return slot.valid() && count > 0 && slot.base_vertex >= 0 &&
+               static_cast<std::uint64_t>(count) <= slot.index_bytes / sizeof(std::uint32_t) &&
+               slot.vertex_bytes % sizeof(FarTileVertex) == 0 &&
+               slot.index_bytes % sizeof(std::uint32_t) == 0 &&
+               Fits(vertices_, slot.vertex_offset, slot.vertex_bytes) &&
+               Fits(indices_, slot.index_offset, slot.index_bytes) &&
+               static_cast<std::uint64_t>(slot.base_vertex) ==
+                   slot.vertex_offset / sizeof(FarTileVertex);
+    }
+
+    const FarTileRangeAllocator& vertices() const noexcept {
+        return vertices_;
+    }
+    const FarTileRangeAllocator& indices() const noexcept {
+        return indices_;
+    }
+
+    // OpenGL DrawElementsIndirectCommand uses element offsets, while the
+    // fragment shader's vertex SSBO uses 32-bit words.
+    struct DrawElementsIndirectCommand {
+        std::uint32_t count = 0, instance_count = 1, first_index = 0;
+        std::int32_t base_vertex = 0;
+        std::uint32_t base_instance = 0;
+        bool operator==(const DrawElementsIndirectCommand&) const = default;
+    };
+    static_assert(sizeof(DrawElementsIndirectCommand) == 20);
+
+    bool BuildCommand(const FarVolumePoolSlot& slot,
+                      std::int32_t count,
+                      std::uint32_t record,
+                      DrawElementsIndirectCommand& out) const noexcept {
+        constexpr auto limit = std::numeric_limits<std::uint32_t>::max();
+        const auto first = slot.index_offset / sizeof(std::uint32_t);
+        if (!Valid(slot, count) || record >= kFarDrawRecordCapacity || first > limit ||
+            slot.vertex_offset / sizeof(std::uint32_t) > limit)
+            return false;
+        out = {.count = static_cast<std::uint32_t>(count),
+               .instance_count = 1,
+               .first_index = static_cast<std::uint32_t>(first),
+               .base_vertex = slot.base_vertex,
+               .base_instance = record};
+        return true;
+    }
+
+private:
+    static bool
+    Fits(const FarTileRangeAllocator& store, std::uint64_t offset, std::uint64_t bytes) noexcept {
+        return offset <= store.capacity_ && bytes <= store.capacity_ - offset && store.granule_ &&
+               offset % store.granule_ == 0;
+    }
+    FarTileRangeAllocator vertices_, indices_;
 };
 
 } // namespace Luminumbra::Rendering

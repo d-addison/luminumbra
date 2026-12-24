@@ -191,7 +191,6 @@ void ExpectFresh(const FrameAudioState& audio) {
     EXPECT_FLOAT_EQ(audio.feedTimer, 0.0f);
     EXPECT_FLOAT_EQ(audio.colonyTimer, 0.0f);
     EXPECT_FLOAT_EQ(audio.thunderTimer, 0.0f);
-    EXPECT_FALSE(audio.rainOn);
     EXPECT_FALSE(audio.waterOn);
     EXPECT_FALSE(audio.waterfallRoarOn);
     EXPECT_EQ(audio.waterfallRoarPosition, glm::vec3(0.0f));
@@ -238,17 +237,14 @@ TEST(FrameAudioState, WorldReplacementDoesNotInheritReusedEntityStrideOrTimers) 
 
 TEST(FrameAudioState, ResetStopsOnlyOwnedLoopsAndIsIdempotentWithOrWithoutBackend) {
     // All flag combinations include no loops, individual loops and all loops.
-    for (unsigned flags = 0; flags < 8; ++flags) {
+    for (unsigned flags = 0; flags < 4; ++flags) {
         for (const bool backend : {false, true}) {
             FrameAudioState audio;
             RecordingAudio manager;
-            audio.rainOn = (flags & 1u) != 0;
-            audio.waterOn = (flags & 2u) != 0;
-            audio.waterfallRoarOn = (flags & 4u) != 0;
+            audio.waterOn = (flags & 1u) != 0;
+            audio.waterfallRoarOn = (flags & 2u) != 0;
             audio.waterfallRoarPosition = glm::vec3(12.0f);
             std::vector<std::string> expected;
-            if (backend && audio.rainOn)
-                expected.emplace_back("ambient_rain");
             if (backend && audio.waterOn)
                 expected.emplace_back("ambient_stream");
             if (backend && audio.waterfallRoarOn)

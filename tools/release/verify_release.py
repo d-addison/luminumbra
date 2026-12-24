@@ -278,6 +278,17 @@ def cmd_git_blob(operation: str, blob: str) -> List[str]:
     return ["git", "--no-replace-objects", "cat-file", operation, blob]
 
 
+def native_evidence_waived(args: argparse.Namespace, runner: Runner, source_root: Path, version: str) -> bool:
+    """The validator's pre-1.0 waiver, read from the immutable tagged tree."""
+    if gates.native_evidence_required(version):
+        return False
+    rc, entries, err = runner.run_bytes(
+        ["git", "ls-tree", "-z", args.expected_commit, "--", f"docs/release-gates/v{version}.json",
+         f"docs/release-gates/verdicts/v{version}"], cwd=source_root)
+    gates.require(rc == 0, f"cannot read tagged tree (exit {rc}): {err.strip()[:200]}")
+    return not entries
+
+
 def tagged_record_bytes(args: argparse.Namespace, runner: Runner, source_root: Path,
                         version: str) -> bytes:
     """Read a regular, size-bounded record from the immutable tagged tree."""
@@ -825,18 +836,21 @@ def run_checks(args: argparse.Namespace, runner: Runner) -> Tuple[List[Check], D
 
     # Native engine verdicts: at least one, and every one must pass for this release.
     try:
-        record = tagged_record_bytes(args, runner, source_root, version)
-        accepted = (expected, qualified_commit(args, record, version))
-        with gates.open_verdict_directory(args.verdicts) as supplied:
-            tagged = tagged_verdict_files(args, runner, source_root, version)
-            require_matching_verdicts(supplied, tagged)
-            supplied.verify_unchanged()
-        names = gates.validate_verdict_files(tagged, version, accepted)
-        # Content is not provenance: the record and every verdict need a verified attestation
-        # from this repository's records workflow, the same check the publication gate runs.
-        gates.verify_native_provenance(record, version, tagged, expected, accepted[1], repo, runner)
-        add_check(checks, "native-verdicts", True,
-                  f"{len(names)} passing, attested verdict file(s): {', '.join(names)}")
+        if native_evidence_waived(args, runner, source_root, version):
+            add_check(checks, "native-verdicts", True, "no Windows release run; not required before 1.0.0")
+        else:
+            record = tagged_record_bytes(args, runner, source_root, version)
+            accepted = (expected, qualified_commit(args, record, version))
+            with gates.open_verdict_directory(args.verdicts) as supplied:
+                tagged = tagged_verdict_files(args, runner, source_root, version)
+                require_matching_verdicts(supplied, tagged)
+                supplied.verify_unchanged()
+            names = gates.validate_verdict_files(tagged, version, accepted)
+            # Content is not provenance: the record and every verdict need a verified attestation
+            # from this repository's records workflow, the same check the publication gate runs.
+            gates.verify_native_provenance(record, version, tagged, expected, accepted[1], repo, runner)
+            add_check(checks, "native-verdicts", True,
+                      f"{len(names)} passing, attested verdict file(s): {', '.join(names)}")
     except gates.GateError as exc:
         add_check(checks, "native-verdicts", False, str(exc))
 

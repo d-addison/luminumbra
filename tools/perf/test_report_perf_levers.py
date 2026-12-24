@@ -62,10 +62,11 @@ class LadderTest(unittest.TestCase):
         work = {"cli:--far-ladder-diagnostics": "true"}
         if off:
             work["env:LUMIN_PERF_LEVERS_OFF"] = off
-        mdi = "far_uniform_draws" in off
+        mdi = "far_mdi" not in off.split(",")
+        reference = mdi and "far_flat_records" in off.split(",")
         row = dict(frame=400, gpu_frame=400, far_mdi_commands=int(mdi),
                    far_mdi_indices=6*int(mdi), gpu_timer_unavailable={},
-                   passes={name: dict(issued=True, ms=2 if "far_flat_records" in off else 1)
+                   passes={name: dict(issued=True, ms=2 if reference else 1)
                            for name in tool.LADDER_PASSES})
         row.update({key: 1 for key in tool.LADDER_CLOCKS})
         row.update(cpu_submit_ms=4, present_ms=5, frame_wall_ms=9, gpu_frame_ms=8,
@@ -117,15 +118,17 @@ class LadderTest(unittest.TestCase):
         self.assertEqual(singles, {"far_copy_wait", "far_pool_split", "far_flat_records",
                                    "far_visibility", "shadow_reuse", "ladder_sky_skip",
                                    "cloud_reuse", "ssao_fast_filter", "gpu_timer_poll",
-                                   "far_uniform_draws", "far_unmapped_geometry"})
+                                   "far_mdi", "far_unmapped_geometry"})
         result = tool.ladder_summary((self.arm(off) for off in order), ticks=1)
         self.assertEqual(result["gl_renderer"], HARDWARE)
         self.assertEqual(result["levers"]["mdi/flat"]["gbuffer"]["delta"], 1)
+        self.assertEqual(result["levers"]["uniform/flat"]["gbuffer"]["delta"], 0)
         self.assertEqual(result["levers"]["mdi/flat"]["matched_frames"], [1, 1])
         self.assertEqual(result["runs"][0]["present_ms"]["p95"], 5)
         self.assertEqual(result["runs"][0]["meshing_frames"], 1)
         self.assertEqual(result["runs"][0]["tiers"][5]["indices"], 6)
-        for failure in ("order", "missing", "timing", "camera", "declaration", "mdi", "tier"):
+        for failure in ("order", "missing", "timing", "camera", "declaration", "mdi",
+                        "uniform", "tier"):
             with self.subTest(failure=failure):
                 arms = [self.arm(off) for off in order]
                 if failure == "order":
@@ -141,8 +144,11 @@ class LadderTest(unittest.TestCase):
                 if failure == "declaration":
                     arms[1]["debug_overrides"]["active"].clear()
                 if failure == "mdi":
-                    arms[order.index("far_uniform_draws")]["frame_samples"][0].update(
+                    arms[0]["frame_samples"][0].update(
                         far_mdi_commands=0, far_mdi_indices=0)
+                if failure == "uniform":
+                    arms[order.index("far_mdi")]["frame_samples"][0].update(
+                        far_mdi_commands=1, far_mdi_indices=6)
                 with self.assertRaises(ValueError):
                     tool.ladder_summary(arms, ticks=1)
 

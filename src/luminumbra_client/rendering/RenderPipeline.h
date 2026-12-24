@@ -683,7 +683,11 @@ public:
     // Passes the frame graph skipped last frame because no live pass read their output.
     // Render-only observability; never hashed.
     const std::vector<std::string>& frame_pruned_passes() const {
-        return m_frame_pruned_passes;
+        return m_frame_plan.pruned;
+    }
+    // Live execution order, idle slots and pruned producers for the last dispatch.
+    const Rendering::RenderGraphPlan& frame_graph_plan() const {
+        return m_frame_plan;
     }
     RuntimeRenderStats get_runtime_render_stats() const;
     // Read-only logical allocation inventory for diagnostics and reconciliation.
@@ -693,7 +697,7 @@ public:
     RenderResourceRegistryStats get_resource_registry_stats() const;
     // Pooled vs permanent render targets and the pooled-bytes high-water mark, from the
     // transient target plan (a few targets are considered; see refresh_transient_target_plan).
-    // Render-only observability; never hashed. Zero until the first glass stage runs.
+    // Planned live storage, excluding dormant allocations retained by the GL owners.
     const Rendering::TransientPoolStats& transient_target_stats() const {
         return m_transient_pool.stats();
     }
@@ -1520,7 +1524,7 @@ private:
     bool weather_overlay_will_run() const;
     // Derives which same-shape targets take turns on one backing texture from the frame graph's
     // declared reads/writes and schedule, and records the pooled/permanent diagnostic. Replans
-    // after each target reallocation (the resize generation); otherwise a no-op.
+    // when the live order, external reads or resize generation change.
     void refresh_transient_target_plan();
     void execute_stage_opaque_snapshot(const Camera& camera);
     void execute_stage_water(const Camera& camera);
@@ -1692,7 +1696,7 @@ private:
     // Render-target reallocation counter. Bumped once per
     // real on_resize so the resize-stress gate can assert targets were rebuilt.
     u64 m_resize_generation = 0;
-    // The transient target plan for the current extent. Valid for one resize generation.
+    // The transient target plan for the current extent and live schedule.
     Rendering::TransientTargetPlan m_transient_plan;
     Rendering::TransientPoolTracker m_transient_pool;
     bool m_transient_plan_valid = false;
@@ -1929,8 +1933,9 @@ private:
     RenderPassFrameStats m_last_render_pass_stats;
     RenderPassMetadataCache m_render_pass_metadata;
     std::vector<std::string> m_frame_stage_trace; //  ( ): last frame's dispatch order
-    // Dead passes the frame graph skipped last frame.
-    std::vector<std::string> m_frame_pruned_passes;
+    Rendering::RenderGraphPlan m_frame_plan;
+    bool m_frame_deferred_only = false;
+    RenderContext m_frame_god_rays_ctx;
 
     // the prepared per-frame state dispatch_stages reads (see prepare_frame).
     FramePrepared m_frame_prepared;
