@@ -420,9 +420,14 @@ TEST_F(SimulationContentAdmission, DisabledRegionsPreserveHelloAndReplayIdentity
     EXPECT_NE(ReadReplayModeFile(options.record_path).find(pinned), std::string::npos);
 
     const auto recorded = replay::ReadReplay(options.record_path);
-    ASSERT_TRUE(recorded.has_value() && recorded->header.authority_boot.has_value());
+    if (!recorded.has_value()) {
+        FAIL() << "the recording cannot be read";
+    }
     EXPECT_TRUE(ReplayRunnerConfigFrom(options, recorded->header).has_value());
     auto legacy_player = recorded->header;
+    if (!legacy_player.authority_boot.has_value()) {
+        FAIL() << "the recording has no boot descriptor";
+    }
     legacy_player.system_config_identity = "c2fa782446b278e3";
     legacy_player.authority_boot->system_config_identity = "c2fa782446b278e3";
     legacy_player.authority_boot->authority_rules_revision = 20;

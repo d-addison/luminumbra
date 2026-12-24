@@ -56,12 +56,13 @@ private:
 };
 
 // Registers all packages in load order, or none. `error` names the package that was refused.
-[[nodiscard]] bool
-RegisterScriptPackages(GameSession& session, const ScriptPackages& packages, std::string& error);
+[[nodiscard]] bool RegisterScriptPackages(SessionModuleHost& session,
+                                          const ScriptPackages& packages,
+                                          std::string& error);
 
 // What every host does with its `--packages` folder: loads it and registers the packages.
 // `packages` must hold none that are registered, and must outlive the session.
-[[nodiscard]] bool LoadScriptPackages(GameSession& session,
+[[nodiscard]] bool LoadScriptPackages(SessionModuleHost& session,
                                       const std::filesystem::path& root,
                                       ScriptPackages& packages,
                                       std::string& error);

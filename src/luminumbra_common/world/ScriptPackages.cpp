@@ -1,5 +1,4 @@
 #include "ScriptPackages.h"
-#include "GameSession.h"
 
 #include "../core/ComponentRegistry.h"
 #include "../core/StrictJson.h"
@@ -369,7 +368,7 @@ std::size_t ScriptPackages::max_saved_bytes() const noexcept {
     return bytes;
 }
 
-bool RegisterScriptPackages(GameSession& session,
+bool RegisterScriptPackages(SessionModuleHost& session,
                             const ScriptPackages& packages,
                             std::string& error) {
     error.clear();
@@ -403,7 +402,7 @@ bool RegisterScriptPackages(GameSession& session,
     return true;
 }
 
-bool LoadScriptPackages(GameSession& session,
+bool LoadScriptPackages(SessionModuleHost& session,
                         const fs::path& root,
                         ScriptPackages& packages,
                         std::string& error) {

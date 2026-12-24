@@ -145,4 +145,19 @@ enum class SessionModuleResult {
     DuplicateComponent,
 };
 
+// What a session offers to code that loads modules into it.
+class SessionModuleHost {
+public:
+    [[nodiscard]] virtual SessionModuleResult RegisterModule(std::string_view owner,
+                                                             SessionModule module) = 0;
+    [[nodiscard]] virtual SessionModuleResult UnregisterModule(std::string_view owner) = 0;
+    [[nodiscard]] virtual const ComponentRegistry& RegisteredComponents() const = 0;
+
+protected:
+    SessionModuleHost() = default;
+    SessionModuleHost(const SessionModuleHost&) = default;
+    SessionModuleHost& operator=(const SessionModuleHost&) = default;
+    ~SessionModuleHost() = default;
+};
+
 } // namespace Luminumbra::world

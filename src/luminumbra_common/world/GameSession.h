@@ -176,7 +176,7 @@ struct GamePackage {
     WorldgenContentRoots content_roots;
 };
 
-class GameSession : public Systems::RegionalFieldSource {
+class GameSession : public Systems::RegionalFieldSource, public SessionModuleHost {
 public:
     // Test overrides for individual authority consumers. Production selects the
     // negotiated regional profile; these overrides are never shipping settings.
@@ -1153,15 +1153,16 @@ public:
     // Host thread, outside a tick. One owner registers its tasks and commands together;
     // any refusal leaves the session unchanged. Registration lasts for the session, across
     // world changes. A session without modules keeps its exact schedule and state.
-    [[nodiscard]] SessionModuleResult RegisterModule(std::string_view owner, SessionModule module);
+    [[nodiscard]] SessionModuleResult RegisterModule(std::string_view owner,
+                                                     SessionModule module) override;
     // Removes every callback of the owner. A refusal means the module must stay loaded.
     // Its queued commands finish as Unavailable. An unknown owner succeeds.
-    [[nodiscard]] SessionModuleResult UnregisterModule(std::string_view owner);
+    [[nodiscard]] SessionModuleResult UnregisterModule(std::string_view owner) override;
     // Every module with a content digest, in registration order. Session hellos and join
     // requests carry the list, and refuse a peer that has another one.
     [[nodiscard]] std::vector<luminumbra::mods::PackageIdentity> PackageIdentities() const;
     // Every module's components, for replication. Valid until the next module change.
-    [[nodiscard]] const ComponentRegistry& RegisteredComponents() const;
+    [[nodiscard]] const ComponentRegistry& RegisteredComponents() const override;
     // Validates now and executes at the start of the next fixed tick, before regional
     // activation. The host supplies the grant. A session that mirrors another
     // authority must not accept commands here.
