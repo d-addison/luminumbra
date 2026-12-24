@@ -268,6 +268,7 @@ set(COMMON_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/game/SessionWorld.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/GameSession.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/GameSessionPhysics.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/Hearths.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/ScriptModule.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/ScriptPackages.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/CreatureRegions.cpp

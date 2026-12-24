@@ -40,6 +40,7 @@
 #include "luminumbra_common/world/ActiveRegionLedger.h"
 #include "luminumbra_common/world/AuthorityBootDescriptor.h"
 #include "luminumbra_common/world/GameSession.h"
+#include "luminumbra_common/world/Hearths.h"
 #include "luminumbra_common/world/PlayerAvatar.h"
 #include "luminumbra_common/world/ScriptPackages.h"
 
@@ -635,8 +636,9 @@ private:
     // players and reads cold data from the scratch directory of the restored world.
     struct SessionParts;
     std::shared_ptr<SessionParts> m_parts;
-    // m_session calls into the packages until it is destroyed.
+    // m_session calls into the packages and hearths until it is destroyed.
     world::ScriptPackages m_packages;
+    world::Hearths m_hearths;
     std::unique_ptr<world::GameSession> m_session;
     const Net::SessionTickRecord* m_sessionRecord = nullptr;
     bool m_sessionRecordApplied = false;

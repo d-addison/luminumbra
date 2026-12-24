@@ -84,9 +84,37 @@ same result as single ticks. It jumps between events, so its cost does not
 depend on the elapsed time. Split a catch-up window where the weather changes.
 Each reported change has the tick within the call and a running ordinal.
 
-The bed is not registered in sessions, saved, hashed or replicated yet.
 `Valid` accepts every state the rules can produce, for use after decoding.
 Run the `FuelBed` tests in `common_tests`.
+
+### Hearths
+
+`world/Hearths.h` places fuel beds in a session. It is a session module, and
+the client, the server and the networked host all register it. Each hearth is
+one record of the required component `engine.hearth`: its position, the open
+sky above it, its bed and a covered pile of up to eight logs. The record is
+saved, hashed, checkpointed and replicated. A world without a hearth keeps the
+bytes and hash it had before.
+
+The component version is the revision of the whole feature. Raise it when the
+record, a rule or a `FuelBedTuning` value changes. Another version then refuses
+a world that holds a hearth instead of continuing it differently.
+
+Hearths burn once per tick under the regional rain and the ground wind above
+them. Ticks that were skipped pass under the weather each hearth last had, and
+only the newest tick uses the new sample. The host decides how open the sky is;
+the engine does not measure roofs.
+
+| Command | Effect |
+| --- | --- |
+| `hearth.place x y z [sky_open] [logs]` | Adds a hearth, open to the sky and with six logs unless given |
+| `hearth.add id`, `hearth.take id` | Moves a log between the pile and the bed |
+| `hearth.light id`, `hearth.put_out id` | Lights the fire or puts it out |
+| `hearth.remove id` | Removes the hearth and its wood |
+
+Commands run at the next tick in order, so the second player to reach for the
+last log is refused. Session commands do not name the player, so the simulation
+does not check who stands beside the hearth. Run `hearths_test`.
 
 ## Presentation
 

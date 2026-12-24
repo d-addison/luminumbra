@@ -17,6 +17,7 @@
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/GameSession.h"
+#include "luminumbra_common/world/Hearths.h"
 #include "luminumbra_common/world/ScriptPackages.h"
 #include "luminumbra_common/world/SurfaceWorkBudget.h"
 #include "luminumbra_common/world/WorldStreamingState.h"
@@ -209,6 +210,7 @@ struct NetworkedSessionDriver::Impl {
     Luminumbra::JobSystem host_job_system;
     // The host runs its own copy of the client's packages. The session ends before them.
     Luminumbra::world::ScriptPackages host_packages;
+    Luminumbra::world::Hearths host_hearths;
     std::unique_ptr<Luminumbra::world::GameSession> host_session;
 
     std::unique_ptr<Luminumbra::Net::LoopbackTransport> host_transport;
@@ -280,6 +282,7 @@ bool NetworkedSessionDriver::Begin(Luminumbra::world::GameSession* client_sessio
     // That configuration already holds the game's layer; only the content folders remain.
     if (!m_impl->host_session->SetGamePackage(
             {.config = {}, .content_roots = client_session->ContentRoots()}, m_failure_reason) ||
+        !m_impl->host_hearths.Register(*m_impl->host_session, m_failure_reason) ||
         !Luminumbra::world::LoadScriptPackages(
             *m_impl->host_session, config.packages_path, m_impl->host_packages, m_failure_reason))
         return false;

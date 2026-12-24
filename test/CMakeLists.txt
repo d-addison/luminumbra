@@ -3862,6 +3862,13 @@ target_compile_definitions(module_components_test PRIVATE
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 luminumbra_configure_first_party_target(module_components_test)
 
+add_executable(hearths_test common/Hearths_test.cpp)
+target_include_directories(hearths_test PRIVATE ../src)
+target_link_libraries(hearths_test PRIVATE gtest_main luminumbra_common)
+target_compile_definitions(hearths_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+luminumbra_configure_first_party_target(hearths_test)
+
 add_executable(declared_component_test common/DeclaredComponent_test.cpp)
 target_include_directories(declared_component_test PRIVATE ../src)
 target_link_libraries(declared_component_test PRIVATE gtest_main luminumbra_common)
@@ -4242,6 +4249,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     simulated_trace_field_test
     explored_area_record_test
     module_components_test
+    hearths_test
     declared_component_test
     bounded_script_test
     script_module_test
