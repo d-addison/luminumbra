@@ -11,6 +11,7 @@
 
 #include <RmlUi/Core.h>
 #include <RmlUi/Core/Elements/ElementFormControl.h>
+#include <RmlUi/Core/Elements/ElementFormControlSelect.h>
 
 #include "app/AuthoringTools.h"
 #include "core/PresentationClock.h"
@@ -2576,6 +2577,71 @@ TEST(UiSmokeTest, GraphicsControlsUseOneBridgeAndShowSessionValuesAndFailures) {
     EXPECT_FALSE(menu->GetElementById("notification")->IsClassSet("hidden"));
     EXPECT_EQ(menu->GetElementById("notification_text")->GetInnerRML(),
               "Settings could not be saved. Reopen settings for details.");
+    ui.Shutdown();
+}
+
+TEST(UiSmokeTest, GraphicsRowsExplainWhatThisMachineCannotDo) {
+    using namespace Luminumbra::Client;
+    using namespace luminumbra::core;
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    Rml_UIManager ui(SourceRoot().string() + "/");
+    ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
+    ui.Init(context.window(), nullptr);
+    ASSERT_NE(ui.GetContext(), nullptr);
+    AdapterCapabilities adapter;
+    adapter.gl = adapter.compute = adapter.temporal_aa = adapter.fsr = true;
+    GraphicsSettingsState state({}, {});
+    const auto apply = [&] {
+        ResolvedGraphics resolved;
+        std::string error;
+        EXPECT_TRUE(state.ResolveForApply(adapter, 45.0f, 1.0f, resolved, error, {})) << error;
+        state.ConfirmCapabilities();
+        state.Applied(true, 0.0);
+    };
+    apply();
+    bool measuring = true;
+    SettingsBridge bridge;
+    bridge.GetGraphics = [&] {
+        return state.Display();
+    };
+    bridge.EditGraphics = [&](const GraphicsEdit& edit) {
+        if (state.Stage(edit))
+            apply();
+    };
+    bridge.FramePacingOverridden = [&] {
+        return measuring;
+    };
+    ui.SetSettingsBridge(std::move(bridge));
+    auto* settings = LoadDocumentAndFind(ui, "settings.rml", "settings");
+    ASSERT_NE(settings, nullptr);
+    for (const char* key : {"backend", "ray_tracing", "hdr", "latency"}) {
+        const std::string id = std::string("graphics_") + key;
+        ASSERT_NE(settings->GetElementById(id), nullptr) << key;
+        EXPECT_TRUE(settings->GetElementById(id)->HasAttribute("disabled")) << key;
+        EXPECT_NE(settings->GetElementById(id + "_session")->GetInnerRML().find("navailable"),
+                  std::string::npos)
+            << key;
+    }
+    auto* upscaler =
+        dynamic_cast<Rml::ElementFormControlSelect*>(settings->GetElementById("graphics_upscaler"));
+    ASSERT_NE(upscaler, nullptr);
+    EXPECT_FALSE(upscaler->HasAttribute("disabled"));
+    ASSERT_EQ(upscaler->GetNumOptions(), 3);
+    EXPECT_FALSE(upscaler->GetOption(1)->HasAttribute("disabled"));
+    EXPECT_TRUE(upscaler->GetOption(2)->HasAttribute("disabled"));
+    auto* temporal =
+        dynamic_cast<Rml::ElementFormControl*>(settings->GetElementById("graphics_temporal_aa"));
+    ASSERT_NE(temporal, nullptr);
+    EXPECT_EQ(temporal->GetValue(), "on");
+    temporal->SetValue("off");
+    temporal->DispatchEvent(Rml::EventId::Change, {});
+    ui.Update();
+    EXPECT_FALSE(state.Display().effective.values.taau);
+    ClickAndUpdate(ui, settings->GetElementById("settings_defaults"));
+    EXPECT_TRUE(state.Display().effective.values.taau);
+    EXPECT_TRUE(settings->GetElementById("setting_vsync")->HasAttribute("disabled"));
+    EXPECT_TRUE(settings->GetElementById("setting_frame_cap")->HasAttribute("disabled"));
     ui.Shutdown();
 }
 

@@ -3996,6 +3996,11 @@ int main(int argc, char* argv[]) {
             auto display = graphics_state.Display();
             display.effective.frame_pacing = {.vsync = g_systemConfig.user().vsync,
                                               .frame_cap = g_systemConfig.user().frame_cap};
+            // The renderer turns froxels off when their compute programs cannot run.
+            if (renderPipeline.volumetric_quality() < display.effective.values.volumetric_quality) {
+                display.effective.values.volumetric_quality = renderPipeline.volumetric_quality();
+                display.rows["volumetric_quality"].reason = "Unavailable on this graphics driver.";
+            }
             const auto& recovery = g_systemConfig.settings_load_report().recovery_reason;
             if (!recovery.empty())
                 display.status += " | Settings recovery: " + recovery + "; original file preserved";
@@ -4101,6 +4106,10 @@ int main(int argc, char* argv[]) {
         };
         sb.SetVSync = [&](bool v) {
             g_systemConfig.user().vsync = v;
+        };
+        sb.FramePacingOverridden = [&] {
+            return pacing_overrides.benchmark_active || pacing_overrides.scenario_active ||
+                   pacing_overrides.profiling_active;
         };
         sb.GetFrameCap = [&] {
             return g_systemConfig.user().frame_cap;

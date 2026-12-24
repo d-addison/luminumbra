@@ -196,6 +196,28 @@ class GraphicsUiContract(unittest.TestCase):
         positions = [main.index(fragment) for fragment in ordered]
         self.assertEqual(positions, sorted(positions))
 
+    def test_every_graphics_row_has_a_setting_and_a_place_for_its_reason(self):
+        document = ET.parse(ROOT / "data/ui/settings.rml").getroot()
+        ids = {element.get("id") for element in document.iter()}
+        screens = (ROOT / "src/luminumbra_client/app/GameScreens.h").read_text(encoding="utf-8")
+        keys = {element.get("data-key") for element in document.iter() if element.get("data-key")}
+        self.assertLessEqual({"backend", "upscaler", "ray_tracing", "hdr", "latency",
+                              "temporal_aa"}, keys)
+        for key in keys:
+            self.assertIn(f"graphics_{key}_session", ids)
+            self.assertIn(f'"graphics_{key}"', screens)
+
+    def test_host_reports_runtime_limits_and_applies_temporal_aa(self):
+        main = compact_cpp(ROOT / "src/luminumbra_client/main_client.cpp")
+        bridge = main.split("sb.GetGraphics=[&]{", 1)[1].split("sb.EditGraphics=", 1)[0]
+        self.assertIn("if(renderPipeline.volumetric_quality()<"
+                      "display.effective.values.volumetric_quality)", bridge)
+        self.assertIn('display.rows["volumetric_quality"].reason=', bridge)
+        self.assertIn("sb.FramePacingOverridden=[&]{return", main)
+        apply = main.split("constautoapply_pending_graphics=[&]{", 1)[1].split("};", 1)[0]
+        self.assertIn("renderPipeline.set_taau_enabled(resolved_graphics.values.taau);", main)
+        self.assertIn("ResolveForApply(graphics_capabilities(),", apply)
+
 
 if __name__ == "__main__":
     unittest.main()
