@@ -715,31 +715,38 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 22296,
+      "bytes": 22846,
       "license": "MIT",
       "path": "data/ui/game_theme.rcss",
-      "sha256": "478aeb3b133cc387dd9144b4b583d7220e9830adacb99abef7eacca2160a0a50",
+      "sha256": "3585fe3869f3410a71a23d4aa427c774baf071196abca72df832872be6310fd1",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 1473,
+      "bytes": 1609,
       "license": "MIT",
       "path": "data/ui/hud.rml",
-      "sha256": "1eb0c9d4a0552d436fbebd705d42c83a726f6adec5c6709eff90de9d26dbea9b",
+      "sha256": "67d1f34027bd1e927c054e5cb831ffad9e73d1e46412b2ed1c1bc39089057c21",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 1528,
+      "bytes": 1848,
+      "license": "MIT",
+      "path": "data/ui/hud_layout.rml",
+      "sha256": "fdfe81d2474dcc4f4560e2083e130134097fd70fdb299c6489298912ab525cd9",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
+      "bytes": 1724,
       "license": "MIT",
       "path": "data/ui/main_menu.rml",
-      "sha256": "4198335058997de0cb2c58d16afaa966632261f9922a0398d9326475f51436f7",
+      "sha256": "8079bc0a85bd92d14812737c0043f65dcdd02853fbea3be4358592ff12c052dc",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 1614,
+      "bytes": 3674,
       "license": "MIT",
       "path": "data/ui/pages.rcss",
-      "sha256": "d48dbd2c230e760e006fdde690df66bc9063393bd15b7c6de410e0200dabf7af",
+      "sha256": "bf661f94a2dce6f0466f5ba1aca9452a7ea16a282a07b6e8689fd333560ea7f1",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -750,10 +757,17 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 29511,
+      "bytes": 10819,
+      "license": "MIT",
+      "path": "data/ui/play_together.rml",
+      "sha256": "50956f1317565f2be281f78aab6ddb51aa602bfa351e3f2dc0a8ec554e4bbcaf",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
+      "bytes": 29628,
       "license": "MIT",
       "path": "data/ui/settings.rml",
-      "sha256": "8fd6d5cb3ebdb0f5e6532f4f3321ea92d517f24b80d86b5c3188f833384fccbc",
+      "sha256": "4b4f2b855689a794d641f85daa53bb5e9b66057654838ce667c17a913ea47097",
       "source": "Luminumbra first-party runtime data"
     },
     {
