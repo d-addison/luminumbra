@@ -1700,22 +1700,27 @@ target_link_libraries(sound_engine_test PRIVATE
     gtest_main sound_engine_test_support physical_material_test_support)
 luminumbra_configure_first_party_target(sound_engine_test)
 
-# What the world asks the sound engine for, with generated signals.
-add_executable(world_sounds_test
-    audio/world_sounds_test.cpp
-    audio/body_action_sounds_test.cpp
-    audio/weather_timeline_test.cpp
-    audio/wild_sounds_test.cpp
+# What the world asks the sound engine for.
+add_library(world_sounds_test_support STATIC
     ../src/luminumbra_client/audio/WorldSounds.cpp
     ../src/luminumbra_client/audio/WildSounds.cpp
     ../src/luminumbra_client/audio/PropIslandSounds.cpp
     ../src/luminumbra_client/audio/BodyActionSounds.cpp)
+target_include_directories(world_sounds_test_support PUBLIC
+    ../include ../src ../src/luminumbra_client ../src/luminumbra_common)
+target_link_libraries(world_sounds_test_support PUBLIC
+    sound_engine_test_support luminumbra_common)
+luminumbra_configure_first_party_target(world_sounds_test_support)
+
+# Tested with generated signals.
+add_executable(world_sounds_test
+    audio/world_sounds_test.cpp
+    audio/body_action_sounds_test.cpp
+    audio/weather_timeline_test.cpp
+    audio/wild_sounds_test.cpp)
 target_compile_definitions(world_sounds_test PRIVATE
     LUMINUMBRA_TEST_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
-target_include_directories(world_sounds_test PRIVATE
-    ../include ../src ../src/luminumbra_client ../src/luminumbra_common)
-target_link_libraries(world_sounds_test PRIVATE
-    gtest_main sound_engine_test_support luminumbra_common)
+target_link_libraries(world_sounds_test PRIVATE gtest_main world_sounds_test_support)
 luminumbra_configure_first_party_target(world_sounds_test)
 
 # Output device worker and file decoding; scripted devices and miniaudio's null
@@ -1752,6 +1757,14 @@ foreach(target IN ITEMS acoustic_paths_test acoustic_spatializer_test)
         gtest_main acoustic_space_test_support acoustic_material_test_support)
     luminumbra_configure_first_party_target(${target})
 endforeach()
+
+# A scripted walk through the shipped recordings, as a file to listen to. A tool, not a test.
+add_executable(soundscape_render EXCLUDE_FROM_ALL audio/soundscape_render.cpp)
+luminumbra_deploy_steam_audio(soundscape_render)
+target_link_libraries(soundscape_render PRIVATE
+    world_sounds_test_support acoustic_environment_test_support
+    acoustic_space_test_support acoustic_material_test_support)
+luminumbra_configure_first_party_target(soundscape_render)
 
 # Client-side world placement without GL: the ambient wildlife, the scatter cells
 # and their streamer.
