@@ -1612,7 +1612,10 @@ add_executable(sound_engine_test
     audio/spatializer_test.cpp
     audio/sound_events_test.cpp
     audio/master_chain_test.cpp
+    audio/sound_mixer_test.cpp
+    support/AllocationScope.cpp
     ../src/luminumbra_client/audio/SoundEvents.cpp
+    ../src/luminumbra_client/audio/SoundMixer.cpp
     ../src/luminumbra_client/audio/SoundClips.cpp
     ../src/luminumbra_common/authoring/PrefabDigest.cpp
     ../src/luminumbra_common/materials/PhysicalMaterial.cpp

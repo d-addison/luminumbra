@@ -1,0 +1,491 @@
+#include "audio/LoudnessMeter.h"
+#include "audio/MasterChain.h"
+#include "audio/OfflineSoundRender.h"
+#include "audio/SoundMixer.h"
+#include "audio/SoundSynth.h"
+
+#include "../support/AllocationScope.h"
+
+#include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
+
+#include <atomic>
+#include <cmath>
+#include <map>
+#include <numbers>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace Luminumbra::Client::Audio;
+using Json = nlohmann::json;
+
+namespace {
+
+// Test recordings. "tone_<hz>": 1 s sine. "bed_<hz>": 4 s sine with whole cycles.
+bool Decode(const std::string& path, SoundClip& clip) {
+    const auto split = path.find('_');
+    if (split == std::string::npos)
+        return false;
+    const double hz = std::stod(path.substr(split + 1));
+    const bool bed = path.starts_with("bed");
+    clip.samples.resize(bed ? 192'000 : 48'000);
+    for (std::size_t i = 0; i < clip.samples.size(); ++i)
+        clip.samples[i] = static_cast<float>(
+            0.3 * std::sin(2.0 * std::numbers::pi * hz * static_cast<double>(i) / 48'000.0));
+    return true;
+}
+
+Json OneShot(const char* role, std::vector<std::string> clips) {
+    return {{"role", role}, {"layers", {{{"clips", std::move(clips)}}}}};
+}
+Json Bed(const char* role, const char* clip) {
+    return {{"role", role},
+            {"spatial", false},
+            {"fade_in_s", 0.5},
+            {"fade_out_s", 0.5},
+            {"layers", {{{"clips", {clip}}, {"loop", true}}}}};
+}
+
+std::unique_ptr<SoundMixer> Mixer(Json events, auto configure) {
+    SoundMixerConfig config;
+    config.library = SoundLibrary::Parse(
+        Json{{"schema", "luminumbra.sound_events.v1"}, {"events", std::move(events)}}.dump());
+    config.decoder = Decode;
+    config.telemetry = true;
+    configure(config);
+    auto mixer = std::make_unique<SoundMixer>(std::move(config));
+    mixer->Clips().Wait();
+    return mixer;
+}
+std::unique_ptr<SoundMixer> Mixer(Json events) {
+    return Mixer(std::move(events), [](SoundMixerConfig&) {});
+}
+
+std::uint32_t Id(const SoundMixer& mixer, std::string_view name) {
+    return mixer.Library().Find(name).value();
+}
+SoundRequest At(const SoundMixer& mixer, std::string_view name, glm::vec3 position = {}) {
+    SoundRequest request;
+    request.event = Id(mixer, name);
+    request.state.position = position;
+    return request;
+}
+
+std::size_t RenderedCount(const SoundMixer& mixer) {
+    return static_cast<std::size_t>(std::ranges::count_if(
+        mixer.Rendered(), [](const auto& info) { return static_cast<bool>(info.handle); }));
+}
+std::map<std::string, std::size_t> RenderedByEvent(const SoundMixer& mixer) {
+    std::map<std::string, std::size_t> counts;
+    for (const auto& info : mixer.Rendered())
+        if (info.handle)
+            ++counts[mixer.Library().Events()[info.event].name];
+    return counts;
+}
+
+double Rms(std::span<const float> audio) {
+    double sum = 0.0;
+    for (const float s : audio)
+        sum += static_cast<double>(s) * s;
+    return std::sqrt(sum / static_cast<double>(std::max<std::size_t>(audio.size(), 1)));
+}
+std::span<const float> Between(const std::vector<float>& audio, double from, double to) {
+    const auto at = [](double s) {
+        return static_cast<std::size_t>(s * 48'000.0) * 2;
+    };
+    return std::span(audio).subspan(at(from), at(to) - at(from));
+}
+// Largest second difference: a click stands far above a smooth tone.
+float Roughness(std::span<const float> audio) {
+    float worst = 0.0f;
+    for (std::size_t i = 4; i < audio.size(); i += 2)
+        worst = std::max(worst, std::abs(audio[i] - 2.0f * audio[i - 2] + audio[i - 4]));
+    return worst;
+}
+
+} // namespace
+
+TEST(SoundMixer, RecordingPlaysAtItsRoleLevelWhateverItsOwnLevel) {
+    auto mixer =
+        Mixer({{"hit", OneShot("impact", {"tone_1000"})}, {"wind", Bed("wind", "bed_500")}});
+    const auto hit = RenderOffline(*mixer, 1.2, [&](double t) {
+        if (t == 0.0) {
+            EXPECT_TRUE(mixer->Play(At(*mixer, "hit")));
+        }
+    });
+    const auto blocks = WindowLoudness(hit, 2, 19'200, 4'800);
+    EXPECT_NEAR(
+        *std::ranges::max_element(blocks), DefaultRoleMix(SoundRole::Impact).level_lufs, 0.2);
+
+    const auto wind =
+        RenderOffline(*mixer, 6.0, [&](double) { mixer->Sustain(1, At(*mixer, "wind")); });
+    EXPECT_NEAR(IntegratedLoudness(Between(wind, 2.0, 6.0), 2),
+                DefaultRoleMix(SoundRole::Wind).level_lufs,
+                0.5); // The loop crossfade lifts a pure tone a little; noise it does not.
+}
+
+TEST(SoundMixer, SameCallsGiveTheSameSamplesForAnyCallbackSize) {
+    const auto render = [](std::size_t frames) {
+        Json event = OneShot("impact", {"tone_300", "tone_400", "tone_500"});
+        event["layers"][0]["pitch_jitter"] = 2.0;
+        auto mixer = Mixer({{"hit", event}});
+        for (int i = 0; i < 3; ++i)
+            mixer->Play(At(*mixer, "hit", {static_cast<float>(i), 0, 0}));
+        mixer->Update(0.0f);
+        std::vector<float> out(48'000, 0.0f);
+        for (std::size_t i = 0; i < out.size(); i += frames * 2)
+            mixer->MixInto(std::span(out).subspan(i, std::min(frames * 2, out.size() - i)));
+        return out;
+    };
+    const auto reference = render(480);
+    EXPECT_GT(Rms(reference), 0.001);
+    EXPECT_EQ(render(480), reference);
+    EXPECT_EQ(render(137), reference);
+    EXPECT_EQ(render(1'024), reference);
+}
+
+TEST(SoundMixer, OverBudgetTheLowestPriorityLosesItsPlace) {
+    Json quiet = OneShot("debris", {"tone_200"});
+    Json loud = OneShot("impact", {"tone_900"});
+    quiet["max_instances"] = loud["max_instances"] = 256;
+    auto mixer = Mixer({{"debris", quiet}, {"impact", loud}},
+                       [](SoundMixerConfig& config) { config.bus_caps.fill(256); });
+    for (int i = 0; i < 60; ++i)
+        ASSERT_TRUE(mixer->Play(At(*mixer, "debris")));
+    mixer->Update(0.01f);
+    EXPECT_EQ(RenderedByEvent(*mixer)["debris"], 60u);
+    for (int i = 0; i < 40; ++i)
+        ASSERT_TRUE(mixer->Play(At(*mixer, "impact")));
+    mixer->Update(0.01f);
+    auto counts = RenderedByEvent(*mixer);
+    EXPECT_EQ(counts["impact"], 40u);
+    EXPECT_EQ(counts["debris"], kMaxRenderedVoices - 40u);
+    EXPECT_EQ(mixer->Counters().displaced, 60u - (kMaxRenderedVoices - 40u));
+}
+
+TEST(SoundMixer, EachBusKeepsToItsCap) {
+    Json torch = Bed("fire", "bed_300");
+    torch["max_instances"] = 256;
+    Json hit = OneShot("impact", {"tone_900"});
+    hit["max_instances"] = 256;
+    auto mixer = Mixer({{"torch", torch}, {"hit", hit}});
+    for (std::uint64_t i = 0; i < 60; ++i) {
+        mixer->Sustain(i + 1, At(*mixer, "torch"));
+        mixer->Play(At(*mixer, "hit"));
+    }
+    mixer->Update(0.01f);
+    auto counts = RenderedByEvent(*mixer);
+    EXPECT_EQ(counts["torch"], 24u);
+    EXPECT_EQ(counts["hit"], 32u);
+}
+
+TEST(SoundMixer, NearestOfAThousandSourcesAreHeard) {
+    Json torch = Bed("fire", "bed_300");
+    torch["spatial"] = true;
+    torch["max_instances"] = 256;
+    torch["max_distance_m"] = 5'000.0;
+    Json events = Json::object();
+    for (int e = 0; e < 5; ++e)
+        events["torch_" + std::to_string(e)] = torch;
+    auto mixer = Mixer(events, [](SoundMixerConfig& config) { config.bus_caps.fill(64); });
+    for (std::uint64_t i = 0; i < 1'100; ++i)
+        mixer->Sustain(i + 1,
+                       At(*mixer,
+                          "torch_" + std::to_string(i % 5),
+                          {static_cast<float>((i * 7) % 1'100) * 0.05f + 1.0f, 0, 0}));
+    EXPECT_EQ(mixer->PlayingCount(), kMaxSoundSources);
+    mixer->Update(0.6f);
+    EXPECT_EQ(RenderedCount(*mixer), kMaxRenderedVoices);
+    float quietest = 0.0f;
+    for (const auto& info : mixer->Rendered())
+        quietest = std::min(quietest, info.audibility_lufs);
+    // The 64th nearest is about 4.2 m away.
+    EXPECT_GT(quietest, DefaultRoleMix(SoundRole::Fire).level_lufs - 45.0f);
+    const auto out = RenderOffline(*mixer, 0.1);
+    EXPECT_GT(Rms(out), 0.0);
+}
+
+TEST(SoundMixer, RecordingsDoNotRepeatWhileOthersAreFresh) {
+    auto mixer = Mixer(
+        {{"step",
+          OneShot("footstep", {"tone_1", "tone_2", "tone_3", "tone_4", "tone_5", "tone_6"})}});
+    std::vector<std::uint32_t> order;
+    std::map<std::uint32_t, int> uses;
+    for (int i = 0; i < 600; ++i) {
+        const SoundHandle handle = mixer->Play(At(*mixer, "step"));
+        mixer->Update(0.01f);
+        for (const auto& info : mixer->Rendered()) {
+            if (info.handle == handle) {
+                order.push_back(info.clip);
+                ++uses[info.clip];
+            }
+        }
+        mixer->Stop(handle, 0.001f);
+        mixer->Update(0.01f);
+        mixer->Update(0.01f);
+    }
+    ASSERT_EQ(order.size(), 600u);
+    for (std::size_t i = 0; i < order.size(); ++i)
+        for (std::size_t back = 1; back <= 3 && back <= i; ++back)
+            ASSERT_NE(order[i], order[i - back]) << i;
+    for (const auto& [clip, count] : uses)
+        EXPECT_NEAR(count, 100, 35) << clip;
+}
+
+TEST(SoundMixer, OneWorldEventSoundsOnceAndARejectedOneFades) {
+    auto mixer = Mixer({{"hit", OneShot("impact", {"tone_1000"})}});
+    SoundRequest predicted = At(*mixer, "hit");
+    predicted.event_id = 77;
+    const SoundHandle handle = mixer->Play(predicted);
+    EXPECT_TRUE(handle);
+    EXPECT_FALSE(mixer->Play(predicted)); // The server confirms it.
+    EXPECT_EQ(mixer->Counters().duplicate, 1u);
+    EXPECT_EQ(mixer->PlayingCount(), 1u);
+
+    const auto audio = RenderOffline(*mixer, 0.6, [&](double t) {
+        if (std::abs(t - 0.2) < 1e-9)
+            mixer->Reject(77);
+    });
+    EXPECT_GT(Rms(Between(audio, 0.05, 0.2)), 0.01);
+    EXPECT_LT(Rms(Between(audio, 0.4, 0.6)), 1e-5);
+    EXPECT_FALSE(mixer->IsPlaying(handle));
+    EXPECT_FALSE(mixer->Play(predicted));
+
+    // Rejected before it was ever heard: the late request stays silent too.
+    mixer->Reject(78);
+    predicted.event_id = 78;
+    EXPECT_FALSE(mixer->Play(predicted));
+    mixer->ForgetEventIds();
+    EXPECT_TRUE(mixer->Play(predicted));
+}
+
+TEST(SoundMixer, SustainedSoundFollowsTheWorldWithoutClicks) {
+    Json wind = Bed("wind", "bed_200");
+    wind["start_above"] = 0.2;
+    wind["stop_below"] = 0.1;
+    auto mixer = Mixer({{"wind", wind}});
+    SoundHandle first;
+    std::set<std::uint64_t> handles;
+    const auto audio = RenderOffline(*mixer, 8.0, [&](double t) {
+        SoundRequest request = At(*mixer, "wind");
+        // Calm, wind, a lull that ends while the sound is still fading, wind, nothing.
+        request.state.parameters[0] = t < 1.0 ? 0.15f : t < 3.0 ? 1.0f : t < 3.3 ? 0.0f : 1.0f;
+        if (t < 6.0) {
+            const SoundHandle handle = mixer->Sustain(9, request);
+            if (handle)
+                handles.insert(handle.value);
+        }
+    });
+    EXPECT_EQ(handles.size(), 1u); // One voice, never a second on top.
+    EXPECT_LT(Rms(Between(audio, 0.0, 1.0)), 1e-6);
+    EXPECT_GT(Rms(Between(audio, 2.0, 3.0)), 0.005);
+    EXPECT_GT(Rms(Between(audio, 5.0, 6.0)), 0.005);
+    EXPECT_LT(Rms(Between(audio, 7.2, 8.0)), 1e-5);
+    EXPECT_EQ(mixer->PlayingCount(), 0u);
+    EXPECT_LT(Roughness(audio), 1.5f * Roughness(Between(audio, 2.0, 3.0)));
+}
+
+TEST(SoundMixer, AnotherEventUnderTheSameKeyCrossfades) {
+    auto mixer = Mixer({{"rain", Bed("rain", "bed_200")}, {"storm", Bed("rain", "bed_250")}});
+    const auto audio = RenderOffline(
+        *mixer, 6.0, [&](double t) { mixer->Sustain(4, At(*mixer, t < 3.0 ? "rain" : "storm")); });
+    EXPECT_EQ(mixer->PlayingCount(), 1u);
+    const double steady = Rms(Between(audio, 2.0, 3.0));
+    for (double t = 2.8; t < 3.8; t += 0.05)
+        EXPECT_GT(Rms(Between(audio, t, t + 0.05)), 0.25 * steady) << t;
+    EXPECT_LT(Roughness(audio), 2.0f * Roughness(Between(audio, 2.0, 3.0)));
+}
+
+TEST(SoundMixer, TeleportEndsTheOldPlaceButNotMusic) {
+    Json torch = Bed("fire", "bed_300");
+    torch["spatial"] = true;
+    auto mixer = Mixer({{"torch", torch}, {"song", Bed("music", "bed_400")}});
+    const SoundHandle old_torch = mixer->Sustain(1, At(*mixer, "torch"));
+    const SoundHandle song = mixer->Sustain(2, At(*mixer, "song"));
+    (void)RenderOffline(*mixer, 1.0, [&](double) {
+        mixer->Sustain(1, At(*mixer, "torch"));
+        mixer->Sustain(2, At(*mixer, "song"));
+    });
+    mixer->ResetWorld();
+    EXPECT_FALSE(mixer->IsPlaying(old_torch));
+    EXPECT_TRUE(mixer->IsPlaying(song));
+    const SoundHandle new_torch = mixer->Sustain(1, At(*mixer, "torch", {500, 0, 0}));
+    EXPECT_NE(new_torch, old_torch);
+    mixer->Update(0.2f);
+    mixer->Update(0.2f);
+    EXPECT_EQ(mixer->PlayingCount(), 2u);
+}
+
+TEST(SoundMixer, LongLoopHasNoSeam) {
+    Json hum = Bed("room_air", "bed_200.25"); // Does not fit whole cycles.
+    hum["layers"][0]["loop_crossfade_s"] = 0.5;
+    auto mixer = Mixer({{"hum", hum}});
+    const auto audio =
+        RenderOffline(*mixer, 12.0, [&](double) { mixer->Sustain(1, At(*mixer, "hum")); });
+    const auto steady = Between(audio, 1.0, 12.0);
+    EXPECT_LT(Roughness(steady), 1.6f * 0.3f); // Sanity bound on the raw clip.
+    float loudest = 0.0f;
+    for (const float s : steady)
+        loudest = std::max(loudest, std::abs(s));
+    const double w = 2.0 * std::numbers::pi * 200.25 / 48'000.0;
+    EXPECT_LT(Roughness(steady), 1.5 * loudest * w * w);
+}
+
+TEST(SoundMixer, UnheardSoundKeepsItsPlaceInTime) {
+    auto mixer = Mixer({{"hit", OneShot("impact", {"tone_1000"})}});
+    const auto audio = RenderOffline(*mixer, 1.5, [&](double t) {
+        if (t == 0.0)
+            mixer->Play(At(*mixer, "hit"));
+        mixer->SetBusGain(MixBus::Sfx, t > 0.2 && t < 0.6 ? 0.0f : 1.0f);
+    });
+    EXPECT_LT(Rms(Between(audio, 0.3, 0.55)), 1e-6);
+    EXPECT_GT(Rms(Between(audio, 0.7, 0.9)), 0.01);
+    EXPECT_LT(Rms(Between(audio, 1.05, 1.5)), 1e-5); // Ends when it would have ended.
+}
+
+TEST(SoundMixer, WetnessAndWearShapeTheSound) {
+    Json step = Json::parse(R"({"role": "footstep", "layers": [
+        {"clips": ["tone_4000"], "wear": {"lowpass_hz": [[0, 20000], [1, 500]]}},
+        {"clips": ["tone_700"], "wetness": {"gain_db": [[0.1, -90], [1, 0]]}}]})");
+    auto mixer = Mixer({{"step", step}});
+    const auto play = [&](float wetness, float wear) {
+        SoundRequest request = At(*mixer, "step");
+        request.state.parameters = {1.0f, wetness, wear};
+        mixer->Play(request);
+        mixer->Update(0.0f);
+        const std::size_t layers = RenderedCount(*mixer);
+        const double level = Rms(RenderOffline(*mixer, 0.5));
+        mixer->ResetWorld(0.01f);
+        (void)RenderOffline(*mixer, 0.1);
+        return std::pair{layers, level};
+    };
+    const auto dry = play(0.0f, 0.0f);
+    const auto wet = play(1.0f, 0.0f);
+    const auto worn = play(0.0f, 1.0f);
+    EXPECT_EQ(dry.first, 1u);
+    EXPECT_EQ(wet.first, 2u);
+    EXPECT_GT(wet.second, dry.second * 1.2);
+    EXPECT_LT(worn.second, dry.second * 0.3);
+}
+
+TEST(SoundMixer, DuckStepsTheBedsBackSlowlyAndReturns) {
+    Json thunder = Bed("thunder", "bed_60");
+    thunder["duck_beds_db"] = -3.0;
+    auto mixer = Mixer({{"thunder", thunder}, {"wind", Bed("wind", "bed_500")}});
+    float before = 0.0f, fastest = 0.0f, lowest = 0.0f;
+    (void)RenderOffline(*mixer, 10.0, [&](double t) {
+        fastest = std::max(fastest, std::abs(mixer->DuckDb() - before) / 0.01f);
+        before = mixer->DuckDb();
+        lowest = std::min(lowest, before);
+        mixer->Sustain(1, At(*mixer, "wind"));
+        if (t > 1.0 && t < 5.0)
+            mixer->Sustain(2, At(*mixer, "thunder"));
+    });
+    EXPECT_NEAR(lowest, -3.0f, 0.01f);
+    EXPECT_NEAR(mixer->DuckDb(), 0.0f, 0.01f);
+    EXPECT_LE(fastest, 1.51f);
+}
+
+TEST(SoundMixer, ClippingMixStaysUnderTheCeiling) {
+    Json hit = OneShot("impact", {"tone_80", "tone_120", "tone_3000"});
+    hit["max_instances"] = 64;
+    hit["level_lufs"] = -14;
+    for (std::size_t p = 0; p < kSoundPresetCount; ++p) {
+        auto mixer = Mixer({{"hit", hit}});
+        const auto preset = static_cast<SoundPreset>(p);
+        mixer->SetPreset(preset);
+        float lowest = 1.0f;
+        const auto audio = RenderOffline(*mixer, 3.0, [&](double) {
+            mixer->Play(At(*mixer, "hit"));
+            lowest = std::min(lowest, mixer->LimiterGain());
+        });
+        TruePeakFilter left, right;
+        float peak = 0.0f;
+        for (std::size_t i = 0; i < audio.size(); i += 2)
+            peak = std::max({peak, left.Process(audio[i]), right.Process(audio[i + 1])});
+        EXPECT_LE(GainToDb(peak), PresetMix(preset).true_peak_db + 0.1f) << PresetMix(preset).name;
+        EXPECT_LT(lowest, 0.7f) << "the fixture must need limiting";
+    }
+}
+
+TEST(SoundMixer, MasterZeroIsSilentAndOtherAudioPassesThrough) {
+    auto mixer = Mixer({{"wind", Bed("wind", "bed_500")}});
+    mixer->SetMasterGain(0.0f);
+    const auto audio =
+        RenderOffline(*mixer, 2.0, [&](double) { mixer->Sustain(1, At(*mixer, "wind")); });
+    EXPECT_LT(Rms(Between(audio, 0.5, 2.0)), 1e-9);
+
+    std::vector<float> other(9'600, 0.25f);
+    mixer->MixInto(other);
+    EXPECT_NEAR(other.back(), 0.25f, 1e-6f);
+}
+
+TEST(SoundMixer, BadInputIsRefusedAndABrokenEffectCannotSilenceTheMix) {
+    struct Broken final : IBusEffect {
+        int blocks = 0;
+        void Process(StereoMix mix) noexcept override {
+            if (++blocks == 3)
+                mix.left[7] = std::nanf("");
+        }
+    };
+    auto mixer =
+        Mixer({{"hit", OneShot("impact", {"tone_1000"})}, {"gone", OneShot("impact", {"missing"})}},
+              [](SoundMixerConfig& config) {
+                  config.bus_effects[static_cast<std::size_t>(MixBus::Sfx)] =
+                      std::make_unique<Broken>();
+              });
+    EXPECT_FALSE(mixer->Play(At(*mixer, "hit", {std::nanf(""), 0, 0})));
+    EXPECT_FALSE(mixer->Play({.event = 99}));
+    EXPECT_FALSE(mixer->Play(At(*mixer, "gone")));
+    EXPECT_EQ(mixer->Counters().not_loaded, 1u);
+    EXPECT_FALSE(mixer->Sustain(1, At(*mixer, "hit"))); // A one-shot cannot be held.
+    mixer->Play(At(*mixer, "hit"));
+    const auto audio = RenderOffline(*mixer, 0.8);
+    for (const float s : audio)
+        ASSERT_TRUE(std::isfinite(s));
+    EXPECT_GT(Rms(Between(audio, 0.3, 0.8)), 0.01);
+}
+
+TEST(SoundMixer, AudioThreadNeverAllocatesWhileTheGameKeepsChangingEverything) {
+    Json synth = Json::parse(R"({"role": "rain_drops", "layers": [
+        {"synth": {"kind": "drops", "low_hz": 800, "high_hz": 5000, "rate_hz": 60}},
+        {"synth": {"kind": "noise", "low_hz": 300, "high_hz": 6000, "gust_depth": 0.5}}]})");
+    Json knock = Json::parse(R"({"role": "impact", "layers": [
+        {"synth": {"kind": "impact", "noise": 0.5, "modes": [{"hz": 240, "decay_s": 0.2}]}}]})");
+    Json hit = OneShot("impact", {"tone_500", "tone_900"});
+    hit["max_instances"] = knock["max_instances"] = 200;
+    auto mixer =
+        Mixer({{"rain", synth}, {"knock", knock}, {"hit", hit}, {"wind", Bed("wind", "bed_90")}});
+    std::atomic<bool> stop{false};
+    std::atomic<std::size_t> allocations{1};
+    std::atomic<bool> finite{true};
+    std::thread audio([&] {
+        std::vector<float> out(960);
+        const Luminumbra::TestSupport::AllocationScope scope;
+        while (!stop.load()) {
+            std::ranges::fill(out, 0.0f);
+            mixer->MixInto(out);
+            for (const float s : out)
+                if (!std::isfinite(s))
+                    finite = false;
+        }
+        allocations = scope.calls();
+    });
+    SoundRandom random(5);
+    for (int i = 0; i < 3'000; ++i) {
+        mixer->Play(At(*mixer, i % 2 ? "hit" : "knock", {random.Between(-20, 20), 0, 3}));
+        if (i % 500 < 300)
+            mixer->Sustain(1, At(*mixer, "rain", {2, 0, 0}));
+        mixer->Sustain(2, At(*mixer, "wind"));
+        if (i % 700 == 0)
+            mixer->ResetWorld();
+        mixer->SetPreset(static_cast<SoundPreset>(i / 100 % 3));
+        mixer->Update(0.016f);
+    }
+    stop = true;
+    audio.join();
+    EXPECT_EQ(allocations.load(), 0u);
+    EXPECT_TRUE(finite.load());
+}
