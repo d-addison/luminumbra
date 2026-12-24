@@ -266,8 +266,19 @@ TEST_F(SessionWorldRunnerTest, APredictionFollowsTheBodyOfItsPlayer) {
         std::move(group),
         SessionBodyKey(guest->player()),
         plan.policy_epoch,
-        [](std::uint64_t tick) {
-            return std::optional<BodyPredictionProxy>({.revision = {tick, tick, tick}});
+        [this, &plan](std::uint64_t tick) -> std::optional<BodyPredictionProxy> {
+            // The ground around the body, from the guest's own world.
+            const auto& state = guest->body()->ledger.state();
+            const auto scene = std::make_unique<luminumbra::body::CandidateSet>();
+            luminumbra::body::WorkBudget work;
+            const Luminumbra::Vec3 feet{static_cast<float>(state.position_mm[0]) / 1000.0f,
+                                        static_cast<float>(state.position_mm[1]) / 1000.0f,
+                                        static_cast<float>(state.position_mm[2]) / 1000.0f};
+            if (!guest->world()->Session()->GatherBodyScene(
+                    luminumbra::body::PathBoxOf(state, plan.standing, 750), *scene, work, feet))
+                return std::nullopt;
+            const auto found = scene->view();
+            return BodyPredictionProxy{{tick, tick, tick}, {found.begin(), found.end()}};
         },
         plan.profile);
     guest->BindPrediction(prediction);
