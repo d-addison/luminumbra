@@ -1,13 +1,16 @@
+#include "luminumbra_client/app/BushFoliage.h"
 #include "luminumbra_client/rendering/GeneratedTrees.h"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <memory>
 #include <set>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 using namespace Luminumbra::Rendering;
@@ -235,5 +238,204 @@ TEST(GeneratedTreeTextures, LeafCutoutKeepsItsCoverageInTheMips) {
     for (int level = 1; level <= 5; ++level)
         EXPECT_NEAR(coverage(leaf, level), full, .05) << level;
     EXPECT_DOUBLE_EQ(coverage(GenerateTreeTexture("trunk_bark"), 0), 1.);
+}
+
+struct Look {
+    double area = 0;  // covered pixels
+    double edge = 0;  // outline pixels
+    double light = 0; // mean brightness of the covered pixels, linear
+    double flat = 0;  // share of the area in the largest patch of one shade
+    std::vector<glm::vec3> image;
+};
+
+constexpr int kLookSide = 200;
+
+// A small software view of a mesh with the leaf texture, lit by one sun and the sky.
+Look View(const MeshPayload& mesh,
+          const GeneratedTreeTexture& leaves,
+          const glm::vec3& sun,
+          float turn) {
+    constexpr float scale = 100; // pixels per metre
+    const glm::vec3 toward(std::sin(turn) * .97f, .24f, std::cos(turn) * .97f);
+    const glm::vec3 right = glm::normalize(glm::cross(glm::vec3(0, 1, 0), toward));
+    const glm::vec3 up = glm::cross(toward, right);
+    Look look;
+    look.image.assign(kLookSide * kLookSide, glm::vec3(-1));
+    std::vector<float> depth(look.image.size(), -1e9f);
+    const auto screen = [&](const glm::vec3& p) {
+        return glm::vec2(glm::dot(p, right), glm::dot(p, up)) * scale +
+               glm::vec2(kLookSide * .5f, kLookSide * .3f);
+    };
+    for (std::size_t i = 0; i + 2 < mesh.indices.size(); i += 3) {
+        const std::array v{&mesh.vertices[mesh.indices[i]],
+                           &mesh.vertices[mesh.indices[i + 1]],
+                           &mesh.vertices[mesh.indices[i + 2]]};
+        const glm::vec2 a = screen(v[0]->pos), b = screen(v[1]->pos), c = screen(v[2]->pos);
+        const float twice = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+        if (std::abs(twice) < 1e-4f)
+            continue;
+        const auto lo = glm::max(glm::floor(glm::min(a, glm::min(b, c))), glm::vec2(0));
+        const auto hi = glm::min(glm::ceil(glm::max(a, glm::max(b, c))), glm::vec2(kLookSide - 1));
+        for (int y = static_cast<int>(lo.y); y <= static_cast<int>(hi.y); ++y)
+            for (int x = static_cast<int>(lo.x); x <= static_cast<int>(hi.x); ++x) {
+                const glm::vec2 p(x + .5f, y + .5f);
+                const float wb = ((p.x - a.x) * (c.y - a.y) - (p.y - a.y) * (c.x - a.x)) / twice;
+                const float wc = ((b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)) / twice;
+                const float wa = 1 - wb - wc;
+                if (wa < 0 || wb < 0 || wc < 0)
+                    continue;
+                const auto at = static_cast<std::size_t>(y * kLookSide + x);
+                const auto world = v[0]->pos * wa + v[1]->pos * wb + v[2]->pos * wc;
+                const float near = glm::dot(world, toward);
+                if (near <= depth[at])
+                    continue;
+                const auto uv = v[0]->uv * wa + v[1]->uv * wb + v[2]->uv * wc;
+                const auto texel = [](float t) {
+                    return std::clamp(static_cast<int>(t * GeneratedTreeTexture::side),
+                                      0,
+                                      GeneratedTreeTexture::side - 1);
+                };
+                const auto* rgba =
+                    &leaves.albedo[static_cast<std::size_t>(
+                                       texel(uv.y) * GeneratedTreeTexture::side + texel(uv.x)) *
+                                   4];
+                if (rgba[3] < 128)
+                    continue;
+                depth[at] = near;
+                auto normal = glm::normalize(v[0]->norm * wa + v[1]->norm * wb + v[2]->norm * wc);
+                if (glm::dot(glm::cross(v[1]->pos - v[0]->pos, v[2]->pos - v[0]->pos), toward) < 0)
+                    normal = -normal; // Two-sided, as g_buffer.frag does it.
+                const float shade =
+                    .8f * std::max(0.f, glm::dot(normal, sun)) + .2f * (.5f + .5f * normal.y);
+                glm::vec3 color;
+                for (int k = 0; k < 3; ++k)
+                    color[k] = std::pow(rgba[k] / 255.f, 2.2f) * shade;
+                look.image[at] = color;
+            }
+    }
+
+    const auto covered = [&](int x, int y) {
+        return x >= 0 && y >= 0 && x < kLookSide && y < kLookSide &&
+               look.image[static_cast<std::size_t>(y * kLookSide + x)].x >= 0;
+    };
+    std::vector<char> seen(look.image.size(), 0);
+    std::size_t largest = 0;
+    for (int y = 0; y < kLookSide; ++y)
+        for (int x = 0; x < kLookSide; ++x) {
+            if (!covered(x, y))
+                continue;
+            const auto at = static_cast<std::size_t>(y * kLookSide + x);
+            ++look.area;
+            look.light += look.image[at].y;
+            look.edge += !covered(x - 1, y) || !covered(x + 1, y) || !covered(x, y - 1) ||
+                         !covered(x, y + 1);
+            if (seen[at])
+                continue;
+            seen[at] = 1;
+            std::vector<glm::ivec2> open{{x, y}};
+            std::size_t patch = 0;
+            while (!open.empty()) {
+                const auto q = open.back();
+                open.pop_back();
+                ++patch;
+                const float shade = look.image[static_cast<std::size_t>(q.y * kLookSide + q.x)].y;
+                for (const auto step : {glm::ivec2(1, 0), {-1, 0}, {0, 1}, {0, -1}}) {
+                    const auto n = q + step;
+                    if (!covered(n.x, n.y))
+                        continue;
+                    const auto to = static_cast<std::size_t>(n.y * kLookSide + n.x);
+                    if (seen[to] || std::abs(look.image[to].y - shade) > .004f * shade)
+                        continue;
+                    seen[to] = 1;
+                    open.push_back(n);
+                }
+            }
+            largest = std::max(largest, patch);
+        }
+    if (look.area > 0) {
+        look.light /= look.area;
+        look.flat = static_cast<double>(largest) / look.area;
+    }
+    return look;
+}
+
+using Bush = std::array<MeshPayload, kBushMeshLevels>;
+
+const std::vector<Bush>& Bushes() {
+    static const auto bushes = [] {
+        std::vector<Bush> all;
+        for (int p = 0; p < Luminumbra::Client::App::kBushPaletteSize; ++p) {
+            const auto shape = Luminumbra::Client::App::BuildBushShape(p);
+            all.push_back(GenerateBush(shape.lobes, shape.lo, shape.hi, static_cast<unsigned>(p)));
+        }
+        return all;
+    }();
+    return bushes;
+}
+
+const std::array kSuns{glm::normalize(glm::vec3(.2f, 1, .15f)),     // noon
+                       glm::normalize(glm::vec3(-.95f, .3f, .1f))}; // dusk
+
+TEST(GeneratedBushes, KeepTheScatteredBoxAndASmallMesh) {
+    // Tops of the bushes as scattered since v0.3.3. WorldScatter keeps landmarks clear by them.
+    constexpr std::array tops{
+        .826488435f, .813474119f, .718862653f, .683747411f, .796448946f, .729719877f};
+    ASSERT_EQ(Bushes().size(), tops.size());
+    for (std::size_t p = 0; p < Bushes().size(); ++p) {
+        const auto shape = Luminumbra::Client::App::BuildBushShape(static_cast<int>(p));
+        EXPECT_FLOAT_EQ(shape.hi.y, tops[p]) << p;
+        std::size_t finer = 145 * 3;
+        for (const auto& mesh : Bushes()[p]) {
+            EXPECT_LT(mesh.indices.size(), finer);
+            finer = mesh.indices.size();
+            float top = -1e9f, bottom = 1e9f;
+            for (const auto& v : mesh.vertices) {
+                EXPECT_TRUE(std::isfinite(v.pos.x + v.pos.y + v.pos.z));
+                EXPECT_NEAR(glm::length(v.norm), 1, 1e-4f);
+                EXPECT_GE(v.pos.x, shape.lo.x - 1e-4f);
+                EXPECT_LE(v.pos.x, shape.hi.x + 1e-4f);
+                EXPECT_GE(v.pos.z, shape.lo.z - 1e-4f);
+                EXPECT_LE(v.pos.z, shape.hi.z + 1e-4f);
+                top = std::max(top, v.pos.y);
+                bottom = std::min(bottom, v.pos.y);
+            }
+            EXPECT_NEAR(top, shape.hi.y, 1e-4f);
+            EXPECT_LE(bottom, 1e-4f) << "the leaves float above the soil";
+        }
+    }
+}
+
+// The old bush was a dozen plates per lobe, each one shade from edge to edge.
+TEST(GeneratedBushes, HaveALeafyOutlineAndNoFlatPlates) {
+    const auto leaves = GenerateTreeTexture("leaf_spray");
+    for (std::size_t p = 0; p < Bushes().size(); ++p)
+        for (const auto& sun : kSuns)
+            for (const float turn : {0.f, 1.3f, 2.9f, 4.4f}) {
+                const auto look = View(Bushes()[p][0], leaves, sun, turn);
+                EXPECT_GT(look.area, 3500) << p;
+                // Outline length against that of a disc with the same area.
+                EXPECT_GT(look.edge / std::sqrt(4 * 3.14159 * look.area), 2.0) << p;
+                EXPECT_LT(look.flat, .05) << p;
+            }
+}
+
+// Far bushes were smooth hulls in another shade; the switch showed as a change of light.
+TEST(GeneratedBushes, FarMeshesKeepTheSizeAndLightOfTheNearOne) {
+    const auto leaves = GenerateTreeTexture("leaf_spray");
+    for (std::size_t p = 0; p < Bushes().size(); ++p)
+        for (const auto& sun : kSuns) {
+            std::array<double, kBushMeshLevels> area{}, light{};
+            for (std::size_t level = 0; level < kBushMeshLevels; ++level)
+                for (int step = 0; step < 8; ++step) {
+                    const auto look = View(Bushes()[p][level], leaves, sun, step * .785f);
+                    area[level] += look.area;
+                    light[level] += look.light * look.area;
+                }
+            for (std::size_t level = 1; level < kBushMeshLevels; ++level) {
+                EXPECT_NEAR(area[level] / area[0], 1, .25) << p << " level " << level;
+                EXPECT_NEAR((light[level] / area[level]) / (light[0] / area[0]), 1, .15)
+                    << p << " level " << level;
+            }
+        }
 }
 } // namespace

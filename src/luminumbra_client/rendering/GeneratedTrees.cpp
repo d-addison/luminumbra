@@ -700,8 +700,9 @@ GeneratedTreeTexture Pack(const Layer& source) {
 
 // Sprays per mesh level. A coarser level keeps the first sprays of the finer one and enlarges
 // them, so the leaf area, and with it the colour and light of a far bush, stays the same.
-constexpr std::array<std::size_t, kBushMeshLevels> kBushSprays{48, 20, 8};
-constexpr float kBushSpray = .46f;
+constexpr std::array<std::size_t, kBushMeshLevels> kBushSprays{72, 28, 10};
+constexpr float kBushSpray = .54f;
+constexpr std::size_t kMoundShare = 2; // Sprays on the dome for each round of the lobes.
 
 } // namespace
 
@@ -716,22 +717,33 @@ std::array<MeshPayload, kBushMeshLevels> GenerateBush(std::span<const BushLobe> 
     for (const auto& lobe : lobes)
         heart += lobe.center / static_cast<float>(lobes.size());
     heart.y = lo.y; // Leaves turn away from the foot of the bush, so the sides see the sun.
+    // The lobes alone leave gaps between them. A low dome over the whole box joins them.
+    const BushLobe mound{{(lo.x + hi.x) * .5f, std::max(lo.y, 0.f), (lo.z + hi.z) * .5f},
+                         glm::vec3(.5f, .85f, .5f) * (hi - lo)};
 
     auto rng = Rng::seeded(kBushStream, seed);
     std::vector<Spray> sprays;
     sprays.reserve(kBushSprays[0]);
     for (std::size_t i = 0; i < kBushSprays[0]; ++i) {
-        const auto& lobe = lobes[i % lobes.size()];
+        const std::size_t turnOf = i % (lobes.size() + kMoundShare);
+        const bool onMound = turnOf >= lobes.size();
+        const auto& lobe = onMound ? mound : lobes[turnOf];
         // Every prefix of this sequence covers the whole dome evenly.
         const float turn = static_cast<float>(i) * kGoldenAngle + rng.next_range(-.3f, .3f);
         const float part = (static_cast<float>(i) + .5f) * .618034f;
-        const float rise = -.25f + 1.2f * (part - std::floor(part));
+        const float low = onMound ? .05f : -.25f;
+        const float rise = low + (.95f - low) * (part - std::floor(part));
         const float flat = dm::Sqrt(std::max(0.f, 1 - rise * rise));
         const glm::vec3 out(dm::Cos(turn) * flat, rise, dm::Sin(turn) * flat);
-        const auto base = lobe.center + out * lobe.scale * rng.next_range(.35f, .75f);
-        const float lift = rng.next_range(.1f, .7f);
-        const float lean = rng.next_range(-.5f, .5f);
-        const auto y = glm::normalize(out + kUp * lift + Level(out) * lean);
+        // Each spray lies up the side of the bush with its face outwards, like a shingle, so
+        // the leaves close over the middle and few of them show a dark back.
+        const auto across = glm::normalize(glm::cross(kUp, Level(out)));
+        const auto uphill = glm::cross(out, across);
+        const float splay = rng.next_range(-.35f, .2f);
+        const float lean = rng.next_range(-.8f, .8f);
+        const auto y = glm::normalize(uphill + across * lean + out * splay);
+        const auto base =
+            lobe.center + out * lobe.scale * rng.next_range(.5f, .85f) - y * (kBushSpray * .5f);
         sprays.push_back(MakeSpray(base, y, heart, kBushSpray, {}, rng));
     }
 
