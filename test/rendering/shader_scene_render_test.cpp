@@ -2000,9 +2000,9 @@ void main() {
            "float localSnowCover(float cover, vec3 position, float up) { return cover * up; }\n" +
                decoder.substr(declarations, reader - declarations) +
                Helper(Source("res/shaders/leaf_light.glsl"), "void writeLeafLight(") +
-               Helper(decoder, "vec3 decode_octahedral(") + Helper(decoder, "void readFinish(") +
-               Helper(decoder, "void settleSnow(") + Helper(decoder, "vec3 fresnelSchlick(") +
-               Helper(decoder, "float scatterCosine(") +
+               Helper(decoder, "vec2 octWrap(") + Helper(decoder, "vec3 decode_octahedral(") +
+               Helper(decoder, "void readFinish(") + Helper(decoder, "void settleSnow(") +
+               Helper(decoder, "vec3 fresnelSchlick(") + Helper(decoder, "float scatterCosine(") +
                Helper(decoder, "vec3 subsurfaceDiffuse(") + R"GLSL(
 void main() {
     vec4 normalMaterial = vec4(0.5), authored = vec4(0.0);
