@@ -529,6 +529,23 @@ TEST_F(SessionJoinTest, APlayerThatGaveUpWaitingFindsItsPlaceFree) {
     ExpectSame(again);
 }
 
+TEST_F(SessionJoinTest, AConnectionThatClosedBeforeTheHostLookedTakesNoPlace) {
+    config.limits.players = 2;
+    Start();
+    // A starting host reads nothing yet. The player gives up and dials again, twice.
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        auto& gone = Join();
+        gone.join->Poll();
+        Break(gone);
+    }
+    auto& again = Join();
+    again.join->Poll();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(again) || Failed(again); }));
+    EXPECT_TRUE(Active(again)) << DescribeSessionJoinRefusal(again.join->refusal());
+    EXPECT_EQ(world.avatars.size(), 2u);
+    ExpectSame(again);
+}
+
 TEST_F(SessionJoinTest, OnlyTheOwnerGetsAHeldPlace) {
     config.limits.players = 2;
     checkpoint_delay = 20;
