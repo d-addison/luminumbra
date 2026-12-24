@@ -2273,6 +2273,12 @@ void ScenarioRunnerImpl::captureFarLodHorizon(std::chrono::steady_clock::time_po
 }
 
 void ScenarioRunnerImpl::captureSkinnedMeshVisual(std::chrono::steady_clock::time_point now) {
+    if (scenario_config.skinned_mesh_visual_smoke() && scenario_config.body_views &&
+        scenario_ready) {
+        const auto played = std::chrono::duration<double>(now - scenario_play_started_at).count();
+        captureBodyViews(played / std::max(1, scenario_config.timed_run_seconds));
+        return;
+    }
     if (scenario_config.skinned_mesh_visual_smoke() && scenario_ready &&
         !skinned_mesh_analysis_written && skinned_mesh_visual_target.spawned) {
         // capture A at 50% progress, capture B at

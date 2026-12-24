@@ -3149,6 +3149,7 @@ add_executable(input_capture_one_shot_test
     client/BodyAimView_test.cpp
     client/BodyHostCutover_test.cpp
     client/BodyFeelMatrix_test.cpp
+    rendering/BodyCapture_test.cpp
 )
 target_include_directories(input_capture_one_shot_test PRIVATE
 ../src
@@ -3156,6 +3157,7 @@ target_include_directories(input_capture_one_shot_test PRIVATE
 )
 target_link_libraries(input_capture_one_shot_test PRIVATE
     gtest_main
+    luminumbra_client_qa
     luminumbra_client
 )
 
@@ -5636,6 +5638,9 @@ set_tests_properties(BodyHostCutover.Writers PROPERTIES TIMEOUT 30)
 add_test(NAME BodyAQualification.Evidence COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_body_a_evidence.py)
 set_tests_properties(BodyAQualification.Evidence PROPERTIES TIMEOUT 30)
+add_test(NAME BodyAQualification.CaptureIndex COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/tools/qualify/test_body_views.py)
+set_tests_properties(BodyAQualification.CaptureIndex PROPERTIES TIMEOUT 30)
 add_test(NAME BlenderProbeContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/blender/authoring/probes/test_probes.py)
 set_tests_properties(BlenderProbeContract PROPERTIES TIMEOUT 60)

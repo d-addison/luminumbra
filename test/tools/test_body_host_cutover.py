@@ -23,13 +23,15 @@ CALL = re.compile(r"(?:->|\.)\s*(" + "|".join(WRITERS) + r")\s*\(")
 SESSION = "luminumbra_common/world/GameSession.cpp"
 SERVER = "luminumbra_server/ServerWorldRunner.cpp"
 STEP = re.compile(r"\bStepBodies\s*\(\s*(?!BodyRegistry\s*&)")
-# One authority step, one prediction replay, and transactions on scratch copies.
+# One authority step, one prediction replay, transactions on scratch copies, and
+# the QA capture stage, which steps a private registry no session can see.
 STEPPERS = {
     SESSION: 1,
     "luminumbra_common/net/BodyPrediction.cpp": 1,
     "luminumbra_common/game/BodyCustody.cpp": 1,
     "luminumbra_common/body/ProfileEpoch.cpp": 1,
     "luminumbra_server/modes/Replicate.cpp": 1,
+    "luminumbra_client/core/scenarios/BodyViewStage.cpp": 1,
 }
 HOST_WRITERS = {
     (SESSION, "set_avatar_wish_velocity"): 1,
