@@ -7,6 +7,7 @@
 #include "core/Log.h"
 
 #include <algorithm>
+#include <cmath>
 #include <glad/glad.h>
 #include <limits>
 
@@ -408,6 +409,59 @@ void clear_array_level(int level, u32 format) {
                  GL_RGBA,
                  GL_UNSIGNED_BYTE,
                  nullptr);
+}
+
+std::vector<glm::vec4> bound_array_means(int level, int layers) {
+    GLint side = 0, depth = 0;
+    glGetTexLevelParameteriv(GL_TEXTURE_2D_ARRAY, level, GL_TEXTURE_WIDTH, &side);
+    glGetTexLevelParameteriv(GL_TEXTURE_2D_ARRAY, level, GL_TEXTURE_DEPTH, &depth);
+    if (side != 1 || layers <= 0 || depth != layers)
+        return {};
+    std::vector<unsigned char> bytes(static_cast<std::size_t>(layers) * 4);
+    glGetTexImage(GL_TEXTURE_2D_ARRAY, level, GL_RGBA, GL_UNSIGNED_BYTE, bytes.data());
+    // The read returns stored sRGB values, while shaders see them decoded.
+    const auto linear = [](unsigned char byte) {
+        const float value = static_cast<float>(byte) / 255.0f;
+        return value <= 0.04045f ? value / 12.92f : std::pow((value + 0.055f) / 1.055f, 2.4f);
+    };
+    std::vector<glm::vec4> means;
+    means.reserve(static_cast<std::size_t>(layers));
+    for (std::size_t at = 0; at < bytes.size(); at += 4)
+        means.emplace_back(linear(bytes[at]), linear(bytes[at + 1]), linear(bytes[at + 2]), 1.0f);
+    return means;
+}
+
+GroundPatchTexture::~GroundPatchTexture() {
+    reset();
+}
+
+void GroundPatchTexture::reset() {
+    if (name_ != 0)
+        glDeleteTextures(1, &name_);
+    name_ = 0;
+}
+
+bool GroundPatchTexture::upload(std::span<const glm::vec4> texels, int side) {
+    if (side <= 0 || texels.size() != static_cast<std::size_t>(side) * side)
+        return false;
+    if (name_ == 0) {
+        glCreateTextures(GL_TEXTURE_2D, 1, &name_);
+        if (name_ == 0)
+            return false;
+        label_gl_object(GL_TEXTURE, name_, "props.ground_patch");
+        glTextureStorage2D(name_, 1, GL_RGBA32F, side, side);
+        glTextureParameteri(name_, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTextureParameteri(name_, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTextureParameteri(name_, GL_TEXTURE_WRAP_S, GL_REPEAT);
+        glTextureParameteri(name_, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    }
+    glTextureSubImage2D(name_, 0, 0, 0, side, side, GL_RGBA, GL_FLOAT, texels.data());
+    return true;
+}
+
+void GroundPatchTexture::bind() const {
+    glBindTextureUnit(unit, name_);
+    glBindSampler(unit, 0);
 }
 
 float query_max_texture_anisotropy(float cap) {

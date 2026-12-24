@@ -18,6 +18,7 @@
 #include "FrameBufferObject.h" // FrameBufferObject (extracted)
 #include "GBuffer.h"           // GBuffer (extracted)
 #include "GraphicsRuntimeConfig.h"
+#include "GroundPatch.h"
 #include "ImpostorCoverage.h"
 #include "Landmarks.h"
 #include "Mesh.h"
@@ -1777,6 +1778,12 @@ private:
     WeatherRenderState m_weather_state;
     SurfaceWeatherFrame m_surfaceWeather;
     void prepare_surface_weather(const Camera& camera);
+    // Soil colour and height around the viewer for the foot of grounded props.
+    GroundPatch m_ground_patch;
+    const Systems::SHIELD_WorldSystem* m_ground_patch_world = nullptr;
+    Rhi::Gl::GroundPatchTexture m_ground_patch_texture;
+    std::vector<glm::vec4> m_terrain_layer_means;
+    void prepare_ground_contact(const Camera& camera);
     void load_surface_profiles();
     // render-only cloud layer state + the wind-advection scroll
     // phase. Live scroll integrates negative wind velocity; captures replace it

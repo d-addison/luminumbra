@@ -146,3 +146,42 @@ vec3 propFire(vec3 position, vec2 fire, inout vec3 albedo, inout float roughness
     float heat = fire.y * charred * pocket * (0.04 + 0.96 * exp(-14.0 * gap));
     return 3.0 * heat * mix(vec3(1.0, 0.11, 0.012), vec3(1.0, 0.36, 0.07), heat);
 }
+
+// Mean ground colour (linear rgb) and height (a), one texel per metre, wrapping.
+layout(binding = 14) uniform sampler2D u_groundPatch;
+// Viewer XZ, fade radius, skirt height in metres. A zero skirt is off.
+uniform vec4 u_groundContact = vec4(0.0);
+
+// Soil climbs the foot of a grounded prop in a ragged skirt, so walls, rocks
+// and ruins stand in the ground instead of on it. Matches Contact() in
+// SurfaceStateModel.h. Returns the weight; the normal is in world space.
+float propContact(vec3 position, float faceUp, inout vec3 albedo, inout float roughness,
+                  inout float metallic, inout vec3 normal) {
+    if (u_groundContact.w <= 0.0) return 0.0;
+    float size = float(textureSize(u_groundPatch, 0).x);
+    vec2 uv = position.xz / size;
+    vec4 ground = textureLod(u_groundPatch, uv, 0.0);
+    float height = position.y - ground.a;
+    // Cellars and caves lie under the surface; its soil does not reach them.
+    if (height >= u_groundContact.w || height <= -2.5) return 0.0;
+    float cellar = smoothstep(-2.5, -1.5, height);
+    float radial = 1.0 - smoothstep(0.75, 1.0,
+                                    distance(position.xz, u_groundContact.xy) / u_groundContact.z);
+    vec2 texel = vec2(1.0 / size, 0.0);
+    vec3 up = normalize(vec3(
+        textureLod(u_groundPatch, uv - texel.xy, 0.0).a - textureLod(u_groundPatch, uv + texel.xy, 0.0).a,
+        2.0,
+        textureLod(u_groundPatch, uv - texel.yx, 0.0).a - textureLod(u_groundPatch, uv + texel.yx, 0.0).a));
+    float ragged = 0.65 * propNoise(position * 5.3) + 0.35 * propNoise(position * 17.0);
+    float band = u_groundContact.w * mix(0.35, 1.0, smoothstep(0.2, 0.8, ragged));
+    float skirt = smoothstep(0.0, 1.0, 1.0 - max(height, 0.0) / band) * up.y * cellar * radial;
+    // Floors and steps are walked clean. Soil gathers against what stands up.
+    skirt *= 1.0 - 0.85 * smoothstep(0.5, 0.9, faceUp);
+    if (skirt <= 0.0) return 0.0;
+    vec3 soil = ground.rgb * mix(0.72, 1.12, propNoise(position * 31.0));
+    albedo = mix(albedo, soil, skirt);
+    roughness = mix(roughness, 0.92, skirt);
+    metallic *= 1.0 - skirt;
+    normal = normalize(mix(normal, up, skirt * smoothstep(0.0, 1.0, dot(normal, up))));
+    return skirt;
+}

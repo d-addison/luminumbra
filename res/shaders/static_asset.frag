@@ -193,6 +193,9 @@ void main() {
     albedo *= 1.0 - u_propState.z;
     roughness += (1.0 - roughness) * u_propState.w;
     vec3 ember = propFire(worldPosition, u_propState.xy, albedo, roughness, metallic);
+    if (propContact(worldPosition, side * normalize(worldNormal).y, albedo, roughness, metallic,
+                    normal) > 0.0)
+        gNormalMaterial.xy = octahedral(normalize(u_normalView * normal)) * .5 + .5;
     gAlbedoRoughness = vec4(albedo, roughness);
     gMetallicAO = vec2(metallic, ao);
     applySurfaceWeather(gAlbedoRoughness, worldPosition,

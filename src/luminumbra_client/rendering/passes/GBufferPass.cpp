@@ -5,6 +5,7 @@
 #include "../FarWorldReplay.h"
 #include "../GBufferTargets.h"
 #include "../KitLods.h"
+#include "../GroundPatch.h"
 #include "../SurfaceWeatherFrame.h"
 #include "../rhi/DrawResources.h"
 #include "../rhi/GBufferDraw.h"
@@ -2128,6 +2129,7 @@ void UploadStaticFrameUniforms(Shader* shader,
                          : 0.0f);
     shader->setMat3("u_normalViewMatrix", glm::mat3(static_view));
     UploadSurfaceWeather(*shader, ctx.surface_weather, "matte_dielectric");
+    UploadGroundContact(*shader, ctx.surface_weather, kInstancedContactBand);
     shader->setFloat("u_seasonPhase", ctx.season_phase);
     shader->setInt("u_skinnedAlbedoLayer", -1);
     shader->setInt("u_skinnedNormalLayer", -1);

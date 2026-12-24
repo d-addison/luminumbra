@@ -364,7 +364,7 @@ TEST(DiagnosticAttribution, DefaultShaderTextIsUnchangedWithoutTheVariant) {
     // The default path projects both poses into unjittered render pixels.
     // Distant cutout leaves are roughened.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/g_buffer.frag"))),
-              0x9b5f188670dbc6a7ull);
+              0xf90bbd20039251adull);
     // Foliage separates diffuse sky attenuation from direct cloud shadows and emits sway
     // in render pixels.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/foliage.frag"))),
@@ -3471,7 +3471,7 @@ TEST(DiagnosticAttribution, AuthoredSurfacesAttributeImmutableMeshesAtTheOrigina
     // Includes specular AA roughness widening, finish glow bloom threshold, authored variation
     // uniform, story state, baked wear path, the brushed finish isotropic fallback at UV poles and
     // settled snow.
-    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(fragment)), 0xce07ee70fe0d4446ull);
+    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(fragment)), 0x20d0a5957b6a6d3full);
     Contains(fragment,
              "#ifdef LUMIN_DIAG_IDS\nlayout (location = 6) out uvec4 gDiagnosticIds;\n"
              "uniform uvec4 u_diagnosticIds;\n#endif");

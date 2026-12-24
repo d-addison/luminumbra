@@ -970,7 +970,13 @@ void main()
     vec3 ember = propFire(fs_in.WorldPos, fs_in.PropFire, albedo, roughness, metallic);
     if (ember.r > 0.0) gAuthoredSurface = vec4(gAuthoredSurface.rgb + ember, max(gAuthoredSurface.a, 1.0));
     if (lodMasked()) discard;
-    gAlbedoRoughness = vec4(albedo * fs_in.Tint, roughness);
+    albedo *= fs_in.Tint;
+    // Leaf cards keep their own colour; trunks, rocks and walls take on the soil.
+    if (u_alphaTest == 0 &&
+        propContact(fs_in.WorldPos, propSide * normalize(fs_in.WorldNormal).y, albedo, roughness,
+                    metallic, worldN) > 0.0)
+        gNormalMaterial.xy = encode_octahedral(normalize(u_normalViewMatrix * worldN)) * 0.5 + 0.5;
+    gAlbedoRoughness = vec4(albedo, roughness);
     if (fs_in.MaterialID != 200u) {
         vec4 weights = fs_in.GroundWeights + vec4(fs_in.DeepslateWeight, 0.0, 0.0, 0.0);
         float side = (proceduralLeaf || u_staticDoubleSided == 1) && !gl_FrontFacing ? -1.0 : 1.0;

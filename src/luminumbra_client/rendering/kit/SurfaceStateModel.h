@@ -108,13 +108,18 @@ struct ContactWeights {
     float normal = 0;
 };
 
+// Cellars and caves lie under the terrain surface. Its soil stays outside.
+inline constexpr float kContactCellar = 2.5f;
+
 [[nodiscard]] inline ContactWeights Contact(const ContactSample& sample) {
     if (!sample.grounded || !std::isfinite(sample.height_above_ground) ||
         !std::isfinite(sample.blend_band) || sample.blend_band <= 0 ||
         sample.height_above_ground >= sample.blend_band)
         return {};
     const float height = std::max(0.f, sample.height_above_ground);
-    const float skirt = Smooth(1.f - height / sample.blend_band) * Unit(sample.terrain_up);
+    const float outside = Smooth(sample.height_above_ground + kContactCellar);
+    const float skirt =
+        Smooth(1.f - height / sample.blend_band) * Unit(sample.terrain_up) * outside;
     return {skirt, skirt * Smooth(sample.normal_agreement)};
 }
 

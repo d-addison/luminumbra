@@ -1310,6 +1310,7 @@ add_executable(prop_feedback_test
     audio/prop_fire_feedback_test.cpp
     rendering/prop_surface_test.cpp
     rendering/surface_state_model_test.cpp
+    rendering/ground_patch_test.cpp
     ../src/luminumbra_client/audio/PropAudioDrive.cpp
     ../src/luminumbra_common/world/WorldClock.cpp
     ../src/luminumbra_common/world/ActiveRegionLedger.cpp)

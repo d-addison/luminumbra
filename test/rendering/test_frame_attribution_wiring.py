@@ -6824,7 +6824,23 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         self.assertEqual(fingerprint(without_guard(self.lighting, "LUMIN_DIAG_CONTRIBUTIONS")),
                          0x5275941418c4d8e0)
         self.assertEqual(fingerprint(without_guard(self.fragment, "LUMIN_DIAG_SURFACE")),
-                         0x0be6299a8db36d72)
+                         0x073658dadcd45140)
+
+    def test_ground_contact_runs_on_solid_props_only(self):
+        pipeline = read(ROOT / "src/luminumbra_client/rendering/RenderPipeline.cpp")
+        stage = block(pipeline, "void RenderPipeline::execute_stage_gbuffer(")
+        self.assertLess(stage.index("prepare_ground_contact(camera);"), stage.index("make_gbuffer_context("))
+        prepare = block(pipeline, "void RenderPipeline::prepare_ground_contact(")
+        self.assertIn("!m_far_world_paired &&", prepare)
+        self.assertLess(prepare.index("m_ground_patch_texture.bind();"), prepare.rindex("contact = {"))
+        passes = ROOT / "src/luminumbra_client/rendering/passes"
+        instanced = block(read(passes / "GBufferPass.cpp"), "void UploadStaticFrameUniforms(")
+        self.assertIn("UploadGroundContact(*shader, ctx.surface_weather, kInstancedContactBand);", instanced)
+        self.assertEqual(read(passes / "GBufferPass.cpp").count("UploadGroundContact("), 1,
+                         "terrain and creatures must not take on a soil skirt")
+        self.assertIn("UploadGroundContact(", read(passes / "StaticDrawPass.cpp"))
+        shader = read(ROOT / "res/shaders/g_buffer.frag")
+        self.assertRegex(shader, r"if \(u_alphaTest == 0 &&\s+propContact\(")
 
     def test_live_prop_fire_reaches_cached_instances(self):
         source = read(ROOT / "src/luminumbra_client/rendering/passes/GBufferPass.cpp")

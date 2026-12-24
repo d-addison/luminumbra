@@ -123,6 +123,8 @@ TEST(SurfaceContact, SmoothEndpointsAndNoLeakageAboveTheSkirt) {
     const auto slope = Contact({true, 0, .2f, .6f, .5f});
     EXPECT_FLOAT_EQ(slope.material, .6f);
     EXPECT_FLOAT_EQ(slope.normal, .3f);
+    EXPECT_FLOAT_EQ(skirt(-2).material, .5f);
+    EXPECT_EQ(skirt(-kContactCellar).material, 0) << "soil must not reach a cellar";
 }
 
 TEST(SurfaceDetail, GrainLayersFadeAndParallaxIsBoundedAtLodZero) {

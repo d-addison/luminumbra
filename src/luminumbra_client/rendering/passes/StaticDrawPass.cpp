@@ -3,6 +3,7 @@
 #include "../GBufferTargets.h"
 #include "../PassShaderLayouts.h"
 #include "../Shader.h"
+#include "../GroundPatch.h"
 #include "../SurfaceWeatherFrame.h"
 #include "../kit/SurfaceStateModel.h"
 #include "../rhi/DebugGroups.h"
@@ -211,6 +212,11 @@ StaticDrawStats StaticDrawPass::Render(const RenderView& view,
             shader.setFloat("u_surfaceCold", SurfaceStateModel::FreezingFromSnow(snow));
             first_draw = false;
         }
+        const auto& bounds = draw.world_bounds;
+        UploadGroundContact(
+            shader,
+            surface,
+            ContactBand(static_cast<float>(bounds.maximum[1] - bounds.minimum[1])));
         if (surface)
             shader.setVec4("u_surfaceResponse",
                            surface->Profile(draw.material_id, draw.material->metallic > 0.5));

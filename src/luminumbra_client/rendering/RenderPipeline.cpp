@@ -45,6 +45,7 @@
 #include "luminumbra_common/persistence/CreatedWorldArtifacts.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/Chunk.h"
+#include "luminumbra_common/world/MarchingCubes.h"
 #include "luminumbra_common/world/NearTerrainMeshSnapshot.h"
 #include "passes/AerialPass.h"
 #include "passes/DebugViewPass.h" // render-only G-buffer debug visualizer (default-OFF)
@@ -3955,6 +3956,37 @@ void RenderPipeline::load_surface_profiles() {
                              frame.Profile("soil"));
 }
 
+void RenderPipeline::prepare_ground_contact(const Camera& camera) {
+    auto& contact = m_surfaceWeather.contact;
+    contact = glm::vec4(0);
+    const auto* world = m_frame_prepared.world_system;
+    if (m_terrain_layer_means.empty() || !world)
+        return;
+    if (m_ground_patch_world != world) {
+        m_ground_patch.Invalidate();
+        m_ground_patch_world = world;
+    }
+    // A paired replay must see exactly the ground of the frame it repeats.
+    const bool changed =
+        !m_far_world_paired &&
+        m_ground_patch.Follow({camera.Position.x, camera.Position.z}, [&](float x, float z) {
+            const float height = world->GetTerrainHeightAt(x, z);
+            const auto id = static_cast<std::size_t>(
+                World::MarchingCubes::TerrainSurfaceMaterialAt(*world, x, z, height));
+            const auto& lut = m_material_texture_lut;
+            const int layer = id < lut.texture_layer.size() ? lut.texture_layer[id] : -1;
+            if (layer < 0 || static_cast<std::size_t>(layer) >= m_terrain_layer_means.size())
+                return glm::vec4(0, 0, 0, GroundPatch::unknown);
+            const glm::vec3 mean(m_terrain_layer_means[static_cast<std::size_t>(layer)]);
+            return glm::vec4(mean * lut.albedo_scale[id] * lut.albedo_tint[id], height);
+        });
+    if ((changed || !m_ground_patch_texture) &&
+        !m_ground_patch_texture.upload(m_ground_patch.Texels(), GroundPatch::side))
+        return;
+    m_ground_patch_texture.bind();
+    contact = {camera.Position.x, camera.Position.z, GroundPatch::reach, 1.0f};
+}
+
 void RenderPipeline::prepare_surface_weather(const Camera& camera) {
     const auto weather =
         ResolveWeatherOverlayState(m_weather_state, m_weather_type, m_weather_intensity);
@@ -3997,6 +4029,7 @@ void RenderPipeline::prepare_surface_weather(const Camera& camera) {
 
 void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
     prepare_surface_weather(camera);
+    prepare_ground_contact(camera);
     entt::registry& registry = *m_frame_prepared.registry;
     glm::vec4 frustum_planes[6];
     std::memcpy(frustum_planes, m_frame_prepared.frustum_planes, sizeof(frustum_planes));
@@ -5786,6 +5819,7 @@ void RenderPipeline::cleanup_gpu_resources() {
     m_sky_lut.destroy(); //  release scattering LUT textures
     m_gbuffer_pass->destroy_instanced_static_mesh();
     m_gbuffer_pass->destroy_skinned_mesh();
+    m_ground_patch_texture.reset();
     if (m_terrainTextureArray) {
         glDeleteTextures(1, &m_terrainTextureArray);
         m_terrainTextureArray = 0;
@@ -6718,6 +6752,9 @@ void RenderPipeline::init_terrain_textures() {
         glTexParameterf(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_ANISOTROPY, terrain_anisotropy);
     }
     glGenerateMipmap(GL_TEXTURE_2D_ARRAY); // build full mip chain from level 0
+    m_terrain_layer_means =
+        Rhi::Gl::bound_array_means(std::countr_zero(static_cast<unsigned>(res)), layer_count);
+    m_ground_patch.Invalidate();
 
     // --- Normal-map array (linear RGBA8, tangent space) ---
     if (!m_terrainNormalArray)
@@ -7128,6 +7165,7 @@ void RenderPipeline::load_material_texture_lut() {
     // (documented design). Defaults (untextured/flat, tiling 4) are kept for any
     // material that omits the columns or for a missing file.
     m_material_texture_lut = MaterialTextureLut{};
+    m_ground_patch.Invalidate();
     const std::filesystem::path path = m_root_path / "data/common/materials.json";
     Filesystem::ContentInput in(path);
     if (!in) {

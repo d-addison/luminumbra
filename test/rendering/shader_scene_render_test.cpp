@@ -1073,6 +1073,43 @@ TEST_F(ShaderScene, MaterialLinearReferenceAndOcclusionBlend) {
     EXPECT_EQ(tile(1, 0, 0, 1), sheltered) << "no frost forms under a roof";
     glUniform1f(Uniform("u_surfaceCold"), 0);
     glUniform4f(Uniform("u_surfaceRoof"), 0, 0, 0, 0);
+    // Ground contact: soil climbs a wall at the terrain line and nowhere else.
+    GLuint soil = 0;
+    glGenTextures(1, &soil);
+    const auto ground = [&](float height) {
+        std::array<float, 64> texels{};
+        for (std::size_t at = 0; at < texels.size(); at += 4) {
+            texels[at] = .30f;
+            texels[at + 1] = .02f;
+            texels[at + 2] = .01f;
+            texels[at + 3] = height;
+        }
+        glActiveTexture(GL_TEXTURE14);
+        glBindTexture(GL_TEXTURE_2D, soil);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, 4, 4, 0, GL_RGBA, GL_FLOAT, texels.data());
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glActiveTexture(GL_TEXTURE0);
+    };
+    ground(.5f);
+    const auto wall = tile(0, 1, 0, 0);
+    glUniform4f(Uniform("u_groundContact"), 0, 0, 28, .2f);
+    const auto footed = tile(0, 1, 0, 0);
+    EXPECT_NEAR(footed[3], .92f, 1e-3f);
+    EXPECT_GT(footed[0], .2f);
+    EXPECT_LT(footed[0], .34f);
+    EXPECT_LT(footed[1], .03f);
+    const auto floor = tile(1, 1, 0, 0);
+    EXPECT_NEAR(floor[1], dry[1] + (footed[1] - dry[1]) * .15f, .01f) << "floors are walked clean";
+    ground(-3);
+    EXPECT_EQ(tile(0, 1, 0, 0), wall) << "no soil above the skirt";
+    ground(6);
+    EXPECT_EQ(tile(0, 1, 0, 0), wall) << "no soil in a cellar";
+    ground(.5f);
+    glUniform4f(Uniform("u_groundContact"), 100, 0, 28, .2f);
+    EXPECT_EQ(tile(0, 1, 0, 0), wall) << "the patch fades out with distance";
+    glUniform4f(Uniform("u_groundContact"), 0, 0, 28, 0);
+    EXPECT_EQ(tile(0, 1, 0, 0), wall);
+    glDeleteTextures(1, &soil);
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
     ASSERT_FALSE(HasFatalFailure());
     ResetTargets();

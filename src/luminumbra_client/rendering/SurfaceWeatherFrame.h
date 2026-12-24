@@ -20,6 +20,7 @@ struct SurfaceWeatherFrame {
     glm::vec3 grid{0};
     glm::mat4 film{0}, pores{0}, dust{0}, moss{0};
     LocalPrecipitation local;
+    glm::vec4 contact{0};    // ground patch: viewer XZ, fade radius, 1 when bound
     float snow_cover = 0.0f; // settled snow on open, level surfaces, 0 to 1
 
     [[nodiscard]] glm::vec4 Profile(std::string_view id, bool metallic = false) const {
@@ -57,6 +58,14 @@ inline void UploadLocalPrecipitation(const Shader& shader, const SurfaceWeatherF
         shader.setMat4("u_surfaceHeights", frame->local.heights);
         shader.setMat4("u_surfaceCatchment", frame->local.catchment);
     }
+}
+
+// Skirt height in metres for the props drawn next. Zero turns contact off.
+inline void
+UploadGroundContact(const Shader& shader, const SurfaceWeatherFrame* frame, float band) {
+    const bool ready = frame && frame->contact.w > 0;
+    shader.setVec4("u_groundContact",
+                   ready ? glm::vec4(glm::vec3(frame->contact), band) : glm::vec4(0));
 }
 
 inline void UploadSurfaceWeather(const Shader& shader,
