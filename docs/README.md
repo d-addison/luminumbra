@@ -43,6 +43,7 @@ can jump directly to the relevant architecture contract, authoring workflow, or 
 | [Visual Catalog](visual-catalog.md) | Maintained visual scenario groups ([Baselines](visual-baselines.md) · [Regression guide](visual-regression.md)) |
 | [Shader-Ball Look-Dev](@ref shaderball-lookdev) | Finish class calibration under pinned lighting rigs |
 | [GPU Capture Recipe](gpu-capture-recipe.md) | Named passes, RenderDoc / Nsight Graphics captures, and CPU-side PIX timing |
+| [Vulkan Hardware Run](gpu-hardware-run.md) | Recording a run for one GPU vendor |
 | [World Anomaly Sweep](development/world-anomaly-sweep.md) | Headless seam, prop, and roof anomaly checks |
 
 ---
