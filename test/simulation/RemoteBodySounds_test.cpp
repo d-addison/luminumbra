@@ -112,3 +112,20 @@ TEST(RemoteBodySounds, ABodyWithoutNewStatesGoesQuiet) {
     EXPECT_TRUE(sounds.Observe({}, {}, 0.3f).present.empty());
     EXPECT_TRUE(sounds.Observe({}, {}, 0.3f).events.play.empty());
 }
+
+TEST(RemoteBodySounds, EveryTickOfEveryOtherPlayerIsCollected) {
+    BodyRegistry roster;
+    for (std::uint64_t id = 1; id <= 3; ++id)
+        ASSERT_TRUE(roster.Add(BodyEntry(Walk(id, 1).front(), {})));
+    const BodyKey own{BodyKind::Avatar, 2, 1};
+    std::vector<BodyState> states;
+    Luminumbra::Client::HearOtherPlayers(roster, own, states);
+    Luminumbra::Client::HearOtherPlayers(roster, own, states);
+    ASSERT_EQ(states.size(), 4u) << "two ticks in one frame";
+    for (const auto& state : states)
+        EXPECT_NE(state.key, own);
+
+    for (int tick = 0; tick < 5'000; ++tick)
+        Luminumbra::Client::HearOtherPlayers(roster, own, states);
+    EXPECT_LE(states.size(), 1'100u) << "a long catch-up does not pile up";
+}

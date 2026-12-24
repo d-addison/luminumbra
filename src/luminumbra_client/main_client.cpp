@@ -33,6 +33,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "app/GraphicsSessionOverrides.h"
 #include "app/GraphicsStartup.h"
 #include "app/HangWatchdog.h"
+#include "app/HearthSounds.h"
 #include "app/InputCallbacks.h"
 #include "app/KitBrowserPanel.h"
 #include "app/KitGroundDraws.h"
@@ -143,6 +144,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "nlohmann/json.hpp"
 #include "platform/PlatformSession.h"
 #include "player/BindingRules.h"
+#include "player/RemoteBodySounds.h"
 #include "rendering/Camera.h"
 #include "rendering/CaptureManifestLive.h"
 #include "rendering/CaptureVerdict.h"
@@ -1576,6 +1578,14 @@ static const char* VisitActionSound(const PlayerVerbs& verbs,
             return "farm_fertilize";
         case Kind::Harvest:
             return "farm_harvest";
+        case Kind::PickUp:
+            return "item_pick_up";
+        case Kind::Throw:
+            return "item_throw";
+        case Kind::Equip:
+            return "item_equip";
+        case Kind::Strike:
+            return "melee_hit";
         default:
             return nullptr;
     }
@@ -1620,7 +1630,12 @@ static void HandleVisitVerbs(const PlayerVerbs& verbs,
     while (const auto answer = visit.TakeAnswer()) {
         if (!answer->text.empty() && ui)
             ui->ShowMessage(answer->text);
-        if (answer->result != Luminumbra::world::SessionActionResult::Done)
+        using Result = Luminumbra::world::SessionActionResult;
+        // A blow that meets nobody is still a swing.
+        if (answer->kind == Kind::Strike &&
+            (answer->result == Result::Done || answer->result == Result::NothingThere))
+            verbs.Play("melee_swing_light", glm::vec3(verbs.camera.Position));
+        if (answer->result != Result::Done)
             continue;
         if (const auto* sound = VisitActionSound(verbs, *answer))
             verbs.Play(sound, answer->at);
@@ -5986,6 +6001,14 @@ int main(int argc, char* argv[]) {
         own_farming = std::exchange(g_app.hud.game->farming, {});
         together->TakeBody();
         gameSession.Visit(*together->world());
+        // Every tick, because several can arrive in one frame and none may be missed.
+        gameSession->SetBodyTickHooks(
+            {.before = {}, .after = [&, visited = together->world()](std::uint64_t) {
+                 const auto* own = together->body()->Body();
+                 if (gameSession.visiting() && own)
+                     Luminumbra::Client::HearOtherPlayers(
+                         visited->BodyRoster(), own->ledger.state().key, g_app.audio.remoteBodies);
+             }});
         finish_world_entry(true);
         entry_water_prepared = true; // The host's water arrived with the world.
         SetGameState(window, gameStateManager, GameState::WORLD_LOADING);
@@ -6632,6 +6655,9 @@ int main(int argc, char* argv[]) {
                      .contact = Luminumbra::Client::Audio::SurfaceContact::Impact,
                      .state = {.position = glm::vec3(landing.position)}});
         }
+
+        if (currentState == GameState::IN_GAME)
+            g_app.audio.world.fires = Luminumbra::Client::App::HearthFires(hearths.All());
 
         // Frame audio — 3D listener, player footsteps, and the living-world
         // rain/creature-call region (app/FrameAudio.cpp).

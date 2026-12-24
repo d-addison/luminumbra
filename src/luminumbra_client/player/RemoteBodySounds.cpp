@@ -85,4 +85,18 @@ RemoteBodyUpdate RemoteBodySounds::Observe(std::span<const body::BodyState> stat
     return out;
 }
 
+void HearOtherPlayers(const body::BodyRegistry& roster,
+                      const body::BodyKey& own,
+                      std::vector<body::BodyState>& states) {
+    // A player who catches up runs many ticks in one frame. That past is not heard.
+    constexpr std::size_t kMostStates = 1024;
+    if (states.size() >= kMostStates)
+        states.clear();
+    for (const auto& entry : roster.entries()) {
+        const auto& state = entry.ledger.state();
+        if (state.key.kind == body::BodyKind::Avatar && state.key != own)
+            states.push_back(state);
+    }
+}
+
 } // namespace Luminumbra::Client

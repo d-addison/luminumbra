@@ -2,6 +2,7 @@
 
 #include "BodySounds.h"
 
+#include "luminumbra_common/body/BodyRegistry.h"
 #include "luminumbra_common/body/BodyState.h"
 
 #include <glm/vec3.hpp>
@@ -44,5 +45,10 @@ private:
     using Key = std::pair<std::uint8_t, std::pair<std::uint64_t, std::uint32_t>>;
     std::map<Key, Body> m_bodies;
 };
+
+// Adds the states that a tick committed for every player but `own`. Call it after each tick.
+void HearOtherPlayers(const luminumbra::body::BodyRegistry& roster,
+                      const luminumbra::body::BodyKey& own,
+                      std::vector<luminumbra::body::BodyState>& states);
 
 } // namespace Luminumbra::Client

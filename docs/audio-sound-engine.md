@@ -39,7 +39,7 @@ start at once.
 `sound_events.json` names every one of them. An event with `no_recording` plays nothing,
 not even the older recording or a generated sound, and the log says so once. Nothing in the
 library fits these yet: `creature_colony`, `creature_drink`, `creature_unknown_call`,
-`water_rush`, footsteps on glass, crystal and ceramic, and scrapes of glass and ceramic.
+footsteps on glass, crystal and ceramic, and scrapes of glass and ceramic.
 
 | Source | Events | Follows |
 |---|---|---|
@@ -63,6 +63,9 @@ library fits these yet: `creature_colony`, `creature_drink`, `creature_unknown_c
 | Farming, raising ground | `farm_plant`, `farm_water`, `farm_fertilize`, `farm_harvest`, `terraform_place`, `water_rush` | Each action |
 | Placed kit prop | The `impact` event of the kit's `material_id` | The moment it comes to rest on the ground |
 | Fire | `fire_burn`, `fire_embers`, `fire_catch`, `fire_collapse`, `fire_douse`, `fire_smoulder` | Heat, fuel, embers, moisture, rain |
+| Hearth | The fire events | `HearthFires` reads every hearth of the world each frame |
+| Other players | The player's own events | `HearOtherPlayers` collects their body states after each tick of a visited world |
+| Pick up, throw, equip, strike with other players | `item_pick_up`, `item_throw`, `item_equip`, `melee_swing_light`, `melee_hit` | The host's answer to the player's own request. Other players' actions are not heard |
 
 The names of player cues come from `BodySoundEvents.h`, with `_` in place of `.`. Surface
 events come from `data/common/physical_materials.json`. A surface without a material there
@@ -74,12 +77,10 @@ Nothing asks for these yet, because the running game does not produce the event:
 | Sound | Waits for |
 |---|---|
 | Props that hit, scrape, roll or break | `PropIsland` contacts from live props (#2550). `PropAudio::Queue` is ready for them |
-| Pick up, put down, throw, land | `CustodySounds`, given `CustodyReport`; the game does not run `StepCustody` |
-| Melee swing, hit, block | `SwingSounds` and `ImpactSounds`; `StepMelee` is a test fixture |
-| Equip | `EquipSound`, given an equip event. None is defined |
-| Other players | `RemoteBodySounds`, given their `BodyState` on the client in `FrameAudioState::remoteBodies` |
+| Pick up, put down, throw, land from body custody | `CustodySounds`, given `CustodyReport`; the game does not run `StepCustody` |
+| Weapon swing, hit, block, parry | `SwingSounds` and `ImpactSounds`; `StepMelee` is a test fixture |
+| Equip, unequip on the body | `EquipSound`, given an equip event. None is defined |
 | Steps on a kit floor | The material under the foot. Today the terrain below is used |
-| More fires | `WorldSoundState::fires`, filled by the system that owns them |
 | Wingbeats of a flying species | A flight state. No shipped species has the `flight` profile |
 
 ## Event file

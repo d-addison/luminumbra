@@ -1,6 +1,7 @@
 // How a hearth's fire looks: what each state shows, how it fades, and its flicker.
 #include "luminumbra_client/app/HearthDraws.h"
 #include "luminumbra_client/app/HearthLook.h"
+#include "luminumbra_client/app/HearthSounds.h"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -286,6 +287,32 @@ TEST(HearthDrawsTest, TheWorldIsCopiedOnlyWhenSomethingChanged) {
     ASSERT_TRUE(hearths.Add(1).ok());
     draws.Frame(hearths.All(), glm::vec3(0.0f));
     EXPECT_NE(draws.AddTo(world), both);
+}
+
+TEST(HearthSoundsTest, TheSoundFollowsTheBed) {
+    using Luminumbra::Client::Audio::FirePhase;
+    const auto heard = [](const Hearth& hearth) {
+        const auto fires = HearthFires(std::span(&hearth, 1));
+        EXPECT_EQ(fires.size(), 1u);
+        return fires.front();
+    };
+    Hearth hearth = Lit(2, {2.0f, 1.0f, 3.0f});
+    auto fire = heard(hearth);
+    EXPECT_EQ(fire.key, 1u);
+    EXPECT_EQ(fire.position, glm::vec3(2.0f, 1.0f, 3.0f));
+    EXPECT_EQ(fire.phase, FirePhase::Burning);
+    EXPECT_GT(fire.fuel, 0.0f);
+    EXPECT_GT(fire.heat, 0.0f);
+
+    Hearth stamped = hearth;
+    ASSERT_TRUE(Hearths::Apply(stamped, HearthAction::PutOut).ok());
+    EXPECT_EQ(heard(stamped).phase, FirePhase::Unburnt) << "put out, not burnt down";
+
+    for (int i = 0; i < 10'000 && heard(hearth).phase == FirePhase::Burning; ++i)
+        Pass(hearth, 0, 600);
+    fire = heard(hearth);
+    EXPECT_EQ(fire.phase, FirePhase::Burnt);
+    EXPECT_GT(fire.embers, 0.0f);
 }
 
 } // namespace

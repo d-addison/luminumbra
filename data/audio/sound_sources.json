@@ -8221,6 +8221,58 @@
    "edit": "river over stones",
    "sha256": "284c4d6baeaac51f1f9b8db48efc5d9afce75c45749dfe5891e43a45a37c765b"
   },
+  "game-assets/sounds/1.0.0/clips/water/rush_01.flac": {
+   "sources": [
+    "370870"
+   ],
+   "cuts": [
+    [
+     2.0,
+     4.6
+    ]
+   ],
+   "edit": "creek water let in, then running off",
+   "sha256": "9e597def69e16c61f386a26c3898ae009fc80ca08fdc87ea8266231c16cdd7fa"
+  },
+  "game-assets/sounds/1.0.0/clips/water/rush_02.flac": {
+   "sources": [
+    "370870"
+   ],
+   "cuts": [
+    [
+     8.5,
+     11.1
+    ]
+   ],
+   "edit": "creek water let in, then running off",
+   "sha256": "fc35d379a05289fe7a61129fd6580220f6f6a578e3215eaf9f3c0097d3bcfc9f"
+  },
+  "game-assets/sounds/1.0.0/clips/water/rush_03.flac": {
+   "sources": [
+    "370870"
+   ],
+   "cuts": [
+    [
+     15.0,
+     17.6
+    ]
+   ],
+   "edit": "creek water let in, then running off",
+   "sha256": "bd645c07f6534a9041dc4220015b3146c14a24850f293aed66f706af15a9bb15"
+  },
+  "game-assets/sounds/1.0.0/clips/water/rush_04.flac": {
+   "sources": [
+    "370870"
+   ],
+   "cuts": [
+    [
+     21.5,
+     24.1
+    ]
+   ],
+   "edit": "creek water let in, then running off",
+   "sha256": "686ad64f14f15ba1d3f17097a56df93d1b5424b2dd6a1099af9ab5983718f852"
+  },
   "game-assets/sounds/1.0.0/clips/water/splash_01.flac": {
    "sources": [
     "434978"
