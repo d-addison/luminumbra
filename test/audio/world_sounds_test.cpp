@@ -486,9 +486,15 @@ TEST(WorldSounds, CoverMovesWeatherFromOpenToSheltered) {
     EXPECT_EQ(Find(open, "rain_sheltered"), nullptr);
     EXPECT_EQ(Find(open, "air_enclosed"), nullptr);
 
-    const auto half = SurroundingSounds({.position = kAt, .openness = 0.5f}, storm, {}, {});
+    const auto half = SurroundingSounds({.position = kAt, .openness = 0.4f}, storm, {}, {});
     EXPECT_NEAR(TogetherDb(half, "rain_open"), -3.01f, 0.01f);
     EXPECT_NEAR(Find(half, "rain_sheltered")->state.gain_db, -3.01f, 0.01f);
+    EXPECT_EQ(Find(half, "air_enclosed"), nullptr);
+    // What the acoustic probe measures on an open plain: nothing of a cave in it.
+    const auto plain = SurroundingSounds({.position = kAt, .openness = 0.825f}, storm, {}, {});
+    EXPECT_NEAR(TogetherDb(plain, "wind_open"), 0.0f, 0.01f);
+    EXPECT_EQ(Find(plain, "wind_sheltered"), nullptr);
+    EXPECT_EQ(Find(plain, "air_enclosed"), nullptr);
     const auto cave = SurroundingSounds({.position = kAt, .openness = 0.0f}, storm, {}, {});
     EXPECT_EQ(Find(cave, "wind_open"), nullptr);
     EXPECT_NE(Find(cave, "wind_sheltered"), nullptr);
@@ -794,6 +800,21 @@ TEST(ShippedSounds, EveryRecordingNamesItsSource) {
             EXPECT_FALSE(source.at("author").get<std::string>().empty()) << path;
         }
     }
+}
+
+// One bad field makes the loader refuse the whole file, and the world goes silent.
+TEST(SoundLibrary, TheShippedFileIsNotRefused) {
+    std::ifstream file(LUMINUMBRA_TEST_SOURCE_DIR "/data/audio/sound_events.json");
+    const std::string text(std::istreambuf_iterator<char>(file), {});
+    SoundLibrary shipped;
+    try {
+        shipped = SoundLibrary::Parse(text);
+    } catch (const std::exception& error) {
+        FAIL() << error.what();
+    }
+    EXPECT_FALSE(shipped.Events().empty());
+    for (const SoundEvent& event : shipped.Events())
+        EXPECT_EQ(event.layers.empty(), event.awaits_recording) << event.name;
 }
 
 TEST(SoundClip, PackingKeepsTheSound) {

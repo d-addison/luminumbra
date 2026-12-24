@@ -2598,7 +2598,7 @@
     ]
    ],
    "edit": "water drops on a hot plate",
-   "sha256": "2164303d20d20eb4021f9352aca0f012e67ff40c8ddfc12f6123b8a9a00877af"
+   "sha256": "17dedf447b50b15421ac32745a999a5e86ac23041371f2311481bdced51d6615"
   },
   "game-assets/sounds/1.0.0/clips/fire/douse_02.flac": {
    "sources": [
@@ -2611,7 +2611,7 @@
     ]
    ],
    "edit": "water drops on a hot plate",
-   "sha256": "2c487373f883c7b73b0cf75203010d06d2ab437bc51a899778fae4b3ad7edae3"
+   "sha256": "3c0d2ff3339d4f049636696adf30bef0931f122635e052da2d12d3e39ac2020c"
   },
   "game-assets/sounds/1.0.0/clips/fire/douse_03.flac": {
    "sources": [
@@ -2624,7 +2624,7 @@
     ]
    ],
    "edit": "water drops on a hot plate",
-   "sha256": "5a2b3ecf7ddf0b6ce8d5215d56c73e96883c90c6ba5d2c41c5404503869b0434"
+   "sha256": "26a1c7a94f51f195e71d4a9f32c90ffcaafb0818674e99d473131a43031b21cc"
   },
   "game-assets/sounds/1.0.0/clips/fire/douse_04.flac": {
    "sources": [
@@ -2637,7 +2637,7 @@
     ]
    ],
    "edit": "water drops on a hot plate",
-   "sha256": "42e43341c0554dd744b6649bcb5b730e8e788aecd229d663db287fc2f31bccf4"
+   "sha256": "963c9acac39c2fb8de031483714b7bef308bdd2901d7ff56d067acb8ab5eaced"
   },
   "game-assets/sounds/1.0.0/clips/fire/douse_05.flac": {
    "sources": [
@@ -2650,7 +2650,7 @@
     ]
    ],
    "edit": "water drops on a hot plate",
-   "sha256": "a72741599ee23631cff1bef58f212398096477015386d815cea3dc2a512afff3"
+   "sha256": "b17e92210406a9a269a51a642283100fa06b7d50ebfe6189d3ce25d54e047d67"
   },
   "game-assets/sounds/1.0.0/clips/fire/douse_06.flac": {
    "sources": [
@@ -2663,7 +2663,7 @@
     ]
    ],
    "edit": "water drops on a hot plate",
-   "sha256": "f192db96da9241f21bc4533ee0f88fd21bfcc410364ccba9999ed81ce46a126b"
+   "sha256": "01c72913bb16eb708277e63a5a533d57078a463af2b4ea3061076ae7a4827aa7"
   },
   "game-assets/sounds/1.0.0/clips/fire/ember_01.mp3": {
    "sources": [
@@ -2707,7 +2707,7 @@
     ]
    ],
    "edit": "small ticks of a low fire",
-   "sha256": "6df7d1f9695ce8408d8e67513569cb5239581c1ba8314f6e1fbac0ee442a2224"
+   "sha256": "caf60f73d60c7b3873c8c042290af3b7f8215ccfac471258f3d2ccb791ae93d7"
   },
   "game-assets/sounds/1.0.0/clips/fire/flame_01.mp3": {
    "sources": [
@@ -2751,7 +2751,7 @@
     ]
    ],
    "edit": "low flame",
-   "sha256": "6a72728bfd71f03289c2528e50b1409f661962c85f0d2c0d2b1d4d4d3da38d2e"
+   "sha256": "0b59620acb71d211a30dfa1e6af49cf8425a35cf402ce803873769cf1391da06"
   },
   "game-assets/sounds/1.0.0/clips/fire/hearth_01.mp3": {
    "sources": [
@@ -2789,8 +2789,8 @@
      132.48
     ]
    ],
-   "edit": "fireplace crackling",
-   "sha256": "920fa17719ea0a69a2617d457666a8080e9e067b5d456d9d634e7ad4c4ff8a9b"
+   "edit": "fireplace crackling, pops softened",
+   "sha256": "17b0ef6f8df4ee0648b6dfb213b551f276a5f61d2e9cd67fb167b2ba2f89043e"
   },
   "game-assets/sounds/1.0.0/clips/fire/hearth_02.mp3": {
    "sources": [
@@ -2828,8 +2828,8 @@
      35.96
     ]
    ],
-   "edit": "fireplace crackling",
-   "sha256": "260caf111df95ae91759beed06232699c9f0a6ed685f231b74a3262922e3c3ec"
+   "edit": "fireplace crackling, pops softened",
+   "sha256": "e27f593d357d7caf2f2acd116c02df22c7ab6d306865e1db250f9a2b301a0b99"
   },
   "game-assets/sounds/1.0.0/clips/hits/ceramic_01.flac": {
    "sources": [
@@ -6475,7 +6475,7 @@
     ]
    ],
    "edit": "one step in shallow water",
-   "sha256": "a0eacb67184435c43e1ef510849681fa593392c9a6d77edfd7b7727098170a4a"
+   "sha256": "e2e800c9a6842d5e5824ec05bd6382ab2931dbe9246c68b1c99f2235bcc950ef"
   },
   "game-assets/sounds/1.0.0/clips/steps/puddle_02.flac": {
    "sources": [
@@ -6488,7 +6488,7 @@
     ]
    ],
    "edit": "one step in shallow water",
-   "sha256": "2e39488a7dcadc56e14b69912ce22b7198f3e8698ade4734883a9a4117b6b8b0"
+   "sha256": "e43aa3f19e75228a652238b972953cf639dff62ad1bed45de18b6cade620a66a"
   },
   "game-assets/sounds/1.0.0/clips/steps/puddle_03.flac": {
    "sources": [
@@ -6501,7 +6501,7 @@
     ]
    ],
    "edit": "one step in shallow water",
-   "sha256": "e16dab45295ed1b327ea96d6fda04c1b5ad64db6a2f4c25e425b7e6ce055d05c"
+   "sha256": "7e8fe5dec51643df9699326eeefa651505745dbd753ecfc2468d98d7858f0105"
   },
   "game-assets/sounds/1.0.0/clips/steps/puddle_04.flac": {
    "sources": [
@@ -6514,7 +6514,7 @@
     ]
    ],
    "edit": "one step in shallow water",
-   "sha256": "7a6e083ff9ff055a5f334538f50588a94e552ef6bf0efceb3bef1aabc131ef5c"
+   "sha256": "13f4a8fed0404e2d3fc46f0e495e9fd983f8b10f4cd26194ab6764497c7546eb"
   },
   "game-assets/sounds/1.0.0/clips/steps/puddle_05.flac": {
    "sources": [
@@ -6527,7 +6527,7 @@
     ]
    ],
    "edit": "one step in shallow water",
-   "sha256": "f3e5ecafc3fdc8e1638975c71405bd41b83f2c42eda8d33ae8d8fa9da8632d96"
+   "sha256": "df22e844c1adab7bb4f0a8bbaf2d1196f736b84899cb6d228cde65f691e3c51f"
   },
   "game-assets/sounds/1.0.0/clips/steps/puddle_06.flac": {
    "sources": [
@@ -6540,7 +6540,7 @@
     ]
    ],
    "edit": "one step in shallow water",
-   "sha256": "8665cbf0a5f6f5a85435ea8f214165b72c3cbce3707e699316499a040655c640"
+   "sha256": "7cf502a56fd4dd93043dbfd5dab95d4cf55812488aad4459517328b0d23d6180"
   },
   "game-assets/sounds/1.0.0/clips/steps/puddle_07.flac": {
    "sources": [
@@ -6553,7 +6553,7 @@
     ]
    ],
    "edit": "one step in shallow water",
-   "sha256": "ee923887a3c8948e5499aa077edeced0effe42b9449c33a9ab2beb2191d01b3e"
+   "sha256": "23f707739a53522dd72dba6580fd75bc2b7cb4ce4482eb6e50e90fc153af109a"
   },
   "game-assets/sounds/1.0.0/clips/steps/puddle_08.flac": {
    "sources": [
@@ -6566,7 +6566,7 @@
     ]
    ],
    "edit": "one step in shallow water",
-   "sha256": "147754490ecbf513814343f5dc17485f56008cdcc93fbe4cddd7f387467988cf"
+   "sha256": "0b603ab9985055e23707817d3c4054940d7581bf63da765b4868fec99a54665e"
   },
   "game-assets/sounds/1.0.0/clips/steps/puddle_09.flac": {
    "sources": [
@@ -6579,7 +6579,7 @@
     ]
    ],
    "edit": "one step in shallow water",
-   "sha256": "646d5d97ec7a2aff1c498447dbcaccf8c06443af614f1ff0b4bb9d2fb3cbc723"
+   "sha256": "6b072e7ed7840ffcb4a01b2ed9b97056570467d56bf722231952d30e1a9c1aa0"
   },
   "game-assets/sounds/1.0.0/clips/steps/puddle_10.flac": {
    "sources": [
@@ -6592,7 +6592,7 @@
     ]
    ],
    "edit": "one step in shallow water",
-   "sha256": "50ead80cc02385bd639aa4d3c725e1cda1d80741ca226b665ce6dda5791dbbe6"
+   "sha256": "2ea651b437fd256d41e77d7f4c726f468a3f1cf2d2be72899dfa29e6b9f5ffd0"
   },
   "game-assets/sounds/1.0.0/clips/steps/puddle_11.flac": {
    "sources": [
@@ -6605,7 +6605,7 @@
     ]
    ],
    "edit": "one step in shallow water",
-   "sha256": "db0eca6b28aec42f9a35f43a4ffb5381e8af68528bc943431dc9c2dde4c91646"
+   "sha256": "5b15c6526780a128efcc5363c55307e8a22ad5aed31137b1f98a257e2718e263"
   },
   "game-assets/sounds/1.0.0/clips/steps/puddle_12.flac": {
    "sources": [
@@ -6618,7 +6618,7 @@
     ]
    ],
    "edit": "one step in shallow water",
-   "sha256": "3ef36d4c0feaf9551d76cb473ae106b234f7dce62dd7b27cbd000a061892c926"
+   "sha256": "4e9a4f1dfc2ff07f6f7c3eea9ba47ebea586de854e2ca6bf87db6bd930c611f8"
   },
   "game-assets/sounds/1.0.0/clips/steps/puddle_13.flac": {
    "sources": [
@@ -6631,7 +6631,7 @@
     ]
    ],
    "edit": "one step in shallow water",
-   "sha256": "1ad26a4444dfd35a71c509e10e7b8957944465c5ad26d4a51aa9a256557e2477"
+   "sha256": "7f134f15c0cd1f391fefd634afbceb91793f551ff0ee66bf8ff97e1ae133e512"
   },
   "game-assets/sounds/1.0.0/clips/steps/puddle_14.flac": {
    "sources": [
@@ -6644,7 +6644,7 @@
     ]
    ],
    "edit": "one step in shallow water",
-   "sha256": "620c3ff06d83bc6951cb5ecf6a0189202f064c006c3084fa0efc74588d84e5ff"
+   "sha256": "af9ce5f76883553b5978d092df57db3f206e8d76e3a0e25bc35ba4621fd5dc25"
   },
   "game-assets/sounds/1.0.0/clips/steps/puddle_15.flac": {
    "sources": [
@@ -6657,7 +6657,7 @@
     ]
    ],
    "edit": "one step in shallow water",
-   "sha256": "6a559a55e95da15457fba37c2743f768056e62f71ea90fdbb8efa5867f78fec5"
+   "sha256": "03b07b0840ceb81f363e11218a9140f821c61702f487431f0e2cee29a0544d9d"
   },
   "game-assets/sounds/1.0.0/clips/steps/puddle_16.flac": {
    "sources": [
@@ -6670,7 +6670,7 @@
     ]
    ],
    "edit": "one step in shallow water",
-   "sha256": "7b7dbf0aaf8167403e5b62c78eff0787338397ab0f06a0d7ef86a539cdd0b35d"
+   "sha256": "5fa29427a489f2c3d66b0b061a1103feb32ab05c42e22f2684e83aa2c1e21cb4"
   },
   "game-assets/sounds/1.0.0/clips/steps/sand_01.flac": {
    "sources": [
@@ -8448,7 +8448,7 @@
     ]
    ],
    "edit": "low air of a cave",
-   "sha256": "0dd61bea965a7f0ace1e2e00252c3c241f9c528681692686168c10615275619d"
+   "sha256": "1c0ea03393796650285e972f045c8f103e90f0f9c9ae964fcfbdb8d271b61a41"
   },
   "game-assets/sounds/1.0.0/clips/weather/gust_01.mp3": {
    "sources": [
@@ -8502,7 +8502,7 @@
     ]
    ],
    "edit": "gusty wind",
-   "sha256": "e26af631220fb12177f86fccaf71d9ee2b0d1b8c0902243675deb4f56740d806"
+   "sha256": "df7897577d1333fea2951fbcbf6a73df338471eb9f610b47eab78401de426334"
   },
   "game-assets/sounds/1.0.0/clips/weather/heavy_01.mp3": {
    "sources": [
@@ -8963,7 +8963,7 @@
     ]
    ],
    "edit": "wind in tall trees",
-   "sha256": "967cbddefab4eb1382597b922b3fa9bbd1d56472ff72f10ede85f1c85539a885"
+   "sha256": "51b08b18e807b052900ad19bad14d8ca4bb32721e82d32a21e96ba8979707324"
   },
   "game-assets/sounds/1.0.0/clips/weather/wind_02.mp3": {
    "sources": [
@@ -9037,7 +9037,7 @@
     ]
    ],
    "edit": "wind in tall trees",
-   "sha256": "2a1869832c1508aad59b9a872aeae4df70581820c26b326b1b6449a08f4d53cd"
+   "sha256": "9fe3773bd33958faf4186501193a9e86c97c9812f3b369d3eb0f07f0c0a0e229"
   }
  }
 }

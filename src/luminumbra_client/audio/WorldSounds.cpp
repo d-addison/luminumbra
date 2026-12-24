@@ -61,6 +61,11 @@ constexpr std::size_t kRainPlaces = 4;
 constexpr float kRainRoundM = 8.0f;
 constexpr float kRainAboveM = 3.0f;
 constexpr float kQuietestShare = 0.003f;
+// Level ground hides half of all directions, so an open plain measures about 0.82. From
+// here up a place counts as fully open.
+constexpr float kOpenGround = 0.8f;
+// The low air of a cave belongs to closed spaces, not to the foot of a cliff.
+constexpr float kEnclosedBelow = 0.4f;
 constexpr float kSmoulderHeat = 0.05f;
 
 std::uint64_t BodyId(std::uint64_t salt, const body::BodySoundId& id) {
@@ -386,7 +391,7 @@ std::vector<WorldSound> SurroundingSounds(const ListenerPlace& place,
         out.push_back(Lasting(Named("air_underwater", place.position, 1.0f, 1.0f), kAir));
         return out;
     }
-    const float open = Unit(place.openness);
+    const float open = Unit(place.openness / kOpenGround);
     const float speed = glm::length(weather.wind_mps);
     const float wind = Unit(speed / kFullWindMps);
     const float rain = weather.snow ? 0.0f : Unit(weather.precipitation);
@@ -430,8 +435,8 @@ std::vector<WorldSound> SurroundingSounds(const ListenerPlace& place,
     if (shore)
         out.push_back(Lasting(Named("shore_water", *shore, wind, 1.0f), kShore));
     // The event's start_above and stop_below decide when a place counts as enclosed.
-    if (open < 1.0f)
-        out.push_back(Lasting(Named("air_enclosed", place.position, 1.0f - open), kAir));
+    if (const float enclosed = 1.0f - Unit(place.openness / kEnclosedBelow); enclosed > 0.0f)
+        out.push_back(Lasting(Named("air_enclosed", place.position, enclosed), kAir));
     return out;
 }
 
