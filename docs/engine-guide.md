@@ -645,6 +645,12 @@ An interrupted, refused or timed-out join leaves no avatar. `SessionJoinLimits` 
 players, open connections, simultaneous joins, checkpoint size, pieces in flight, kept
 history and time.
 
+One network address gets at most four waiting connections and four places. An unencrypted
+connection is closed after five seconds. When there is no room for a new connection, the
+oldest one that has waited for a second gives way, unencrypted ones first. When two players of
+one address hold the joining slots, the later one gives way to a player from another address.
+A player that already has an avatar never does.
+
 The host also forgets the credential of such a join. When it refuses that credential,
 `SessionJoinClient::forgotten()` is true and `resume()` is empty, so the next connection
 joins as a new player. A player that has had its avatar keeps its credential instead, and

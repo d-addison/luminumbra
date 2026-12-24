@@ -176,6 +176,8 @@ protected:
     // The secret of the installation that the next players come from.
     std::optional<SessionCredential> player_identity;
     std::vector<luminumbra::mods::PackageIdentity> player_packages;
+    // Where the next players connect from.
+    std::string player_address;
     std::optional<std::pair<int, JoinCheckpoint>> encoding;
     // Every event the host published, to look for duplicates.
     std::vector<SessionEvent> events;
@@ -249,6 +251,7 @@ protected:
         auto& client = *clients.emplace_back(std::make_unique<Client>());
         client.link = std::make_shared<LinkState>();
         client.link->faults = faults;
+        client.link->address = player_address;
         SessionJoinClientConfig settings;
         settings.fingerprint = fingerprint;
         settings.rock_kit = player_rock_kit;
@@ -440,6 +443,122 @@ TEST_F(SessionJoinTest, LimitsConcurrentTransfersAndOpenConnections) {
     ASSERT_NO_FATAL_FAILURE(Steps(160));
     EXPECT_FALSE(extra->open[0]);
     EXPECT_EQ(host->status().connections, 0u);
+}
+
+TEST_F(SessionJoinTest, OneAddressCannotHoldEveryConnection) {
+    config.limits.connections = 3;
+    config.limits.connections_per_address = 2;
+    Start();
+    std::vector<std::shared_ptr<LinkState>> silent;
+    const auto dial = [&](const char* address) {
+        silent.push_back(std::make_shared<LinkState>());
+        silent.back()->address = address;
+        return host->AddConnection(std::make_shared<LinkEnd>(silent.back(), 0));
+    };
+    EXPECT_TRUE(dial("10.0.0.1"));
+    EXPECT_TRUE(dial("10.0.0.1"));
+    EXPECT_FALSE(dial("10.0.0.1"));
+    EXPECT_TRUE(dial("10.0.0.2"));
+    EXPECT_FALSE(dial("10.0.0.3")) << "the others have only just come";
+
+    // They had their time, so a newer connection takes the place of the oldest.
+    ASSERT_NO_FATAL_FAILURE(Steps(30));
+    EXPECT_TRUE(dial("10.0.0.1"));
+    EXPECT_FALSE(silent[0]->open[0]);
+    EXPECT_TRUE(silent[1]->open[0]);
+    player_address = "10.0.0.3";
+    auto& client = Join();
+    EXPECT_FALSE(silent[1]->open[0]);
+    EXPECT_TRUE(silent[3]->open[0]);
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(client); }));
+}
+
+TEST_F(SessionJoinTest, AConnectionThatDoesNotEncryptIsClosedSoon) {
+    config.limits.unsealed_ticks = 20;
+    Start();
+    auto silent = std::make_shared<LinkState>();
+    auto slow = std::make_shared<LinkState>();
+    EXPECT_TRUE(host->AddConnection(std::make_shared<LinkEnd>(silent, 0)));
+    const auto peer = Dial(slow);
+    ASSERT_NO_FATAL_FAILURE(Steps(18));
+    EXPECT_TRUE(silent->open[0]);
+    ASSERT_NO_FATAL_FAILURE(Steps(4));
+    EXPECT_FALSE(silent->open[0]);
+    EXPECT_TRUE(slow->open[0]);
+    EXPECT_EQ(host->status().last_refusal, SessionJoinRefusal::Timeout);
+}
+
+TEST_F(SessionJoinTest, OneAddressCannotHoldEveryPlace) {
+    config.limits.players_per_address = 2;
+    Start();
+    player_address = "10.0.0.1";
+    auto& first = Join();
+    auto& second = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(first) && Active(second); }));
+    auto& third = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Failed(third); }));
+    EXPECT_EQ(third.join->refusal(), SessionJoinRefusal::Full);
+    // It keeps nobody else out, and its own players still return.
+    player_address = "10.0.0.2";
+    auto& other = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(other); }));
+    Break(first);
+    player_address = "10.0.0.1";
+    auto& again = Return(first);
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(again); }));
+    EXPECT_EQ(again.player(), first.player());
+
+    second.join->Leave();
+    ASSERT_NO_FATAL_FAILURE(Steps(5));
+    auto& late = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(late); }));
+}
+
+TEST_F(SessionJoinTest, JoinersOfOneAddressDoNotKeepOthersWaiting) {
+    config.limits.players = 6;
+    config.limits.joining = 2;
+    spawn_ready = false;
+    Start();
+    player_address = "10.0.0.1";
+    auto& first = Join();
+    auto& second = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return host->status().joining == 2; }));
+    player_address = "10.0.0.2";
+    auto& other = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Failed(second); }));
+    EXPECT_EQ(second.join->refusal(), SessionJoinRefusal::Busy);
+    EXPECT_EQ(host->status().joining, 2u);
+    // Now each address has one, so nobody has to give way.
+    player_address = "10.0.0.3";
+    auto& late = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Failed(late); }));
+    EXPECT_EQ(late.join->refusal(), SessionJoinRefusal::Busy);
+    spawn_ready = true;
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(first) && Active(other); }));
+}
+
+TEST_F(SessionJoinTest, OneCredentialUsedTwiceAtOnceGivesOneAvatar) {
+    Start();
+    auto& client = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(client); }));
+    ASSERT_NO_FATAL_FAILURE(Steps(5));
+    const auto resume = ResumeOf(client);
+    Break(client);
+    auto& one = Return(client, resume);
+    auto& two = Return(client, resume);
+    Meet({&one, &two});
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(one) || Active(two); }));
+    ASSERT_NO_FATAL_FAILURE(Steps(60));
+    EXPECT_NE(Active(one), Active(two));
+    EXPECT_NE(Failed(one), Failed(two));
+    EXPECT_EQ(host->status().in_world, 1u);
+    EXPECT_EQ(Count(SessionEventKind::Activate, client.player()), 1);
+    EXPECT_EQ(Count(SessionEventKind::Resume, client.player()), 1);
+    // The one that got in has a newer credential, and that ended this one.
+    auto& late = Return(client, resume);
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Failed(late); }));
+    EXPECT_EQ(late.join->refusal(), SessionJoinRefusal::Credential);
+    EXPECT_NE(Active(one), Active(two));
 }
 
 TEST_F(SessionJoinTest, AnotherRockKitIsNamedAsTheCause) {

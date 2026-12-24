@@ -69,6 +69,12 @@ struct SessionJoinLimits {
     // Accepts links outside the local network without protection of their own. The session is
     // encrypted, but nothing shows the player who the host is.
     bool allow_public_plaintext = false;
+    // The longest wait for a connection that has not encrypted its link, if below stall_ticks.
+    std::uint64_t unsealed_ticks = 150;
+    // From one network address. The players of one home can share an address, and all players on
+    // the computer of the host do. Links that cannot tell their address are not counted.
+    std::size_t connections_per_address = 4;
+    std::size_t players_per_address = 4;
 };
 
 struct JoinCheckpoint {
@@ -166,7 +172,8 @@ public:
     SessionJoinHost& operator=(const SessionJoinHost&) = delete;
 
     // Encrypts the link; see SessionLink.h.
-    // False when too many connections wait already. The caller closes the transport.
+    // False when too many connections wait already, in all or from this address, and none of them
+    // has had the time to join. The caller closes the transport.
     [[nodiscard]] bool AddConnection(std::shared_ptr<ILockstepTransport> link);
     void Poll();
     // The record for the next tick. local holds the inputs of the host's own players.
@@ -192,6 +199,7 @@ private:
         // Set until the player has answered the challenge.
         std::optional<SessionJoinRequest> request;
         SessionNonce nonce{};
+        std::string address;
     };
     enum class Phase {
         AwaitCheckpoint,
@@ -200,6 +208,8 @@ private:
     };
     struct Member {
         std::shared_ptr<SessionLink> link;
+        // Where the player last came from. Empty when unknown, and after a restart.
+        std::string address;
         // Its credentials are made from the salt and counted. A new one ends the older ones when
         // the player answers to the frame that brought it.
         SessionCredential salt{};
@@ -268,6 +278,10 @@ private:
                  const SessionProofContext& context);
     [[nodiscard]] SessionJoinAccept Answer(std::uint64_t player, const Member& member) const;
     void Attach(Member& member, Connection& connection);
+    // Closes the waiting connection that did the least with its time, if one had enough of it.
+    [[nodiscard]] bool Evict(const std::string* address);
+    // Makes room for a joiner from this address. Several joiners from another one give way.
+    [[nodiscard]] bool HasJoiningSlot(const std::string& address);
     void Receive(Member& member);
     [[nodiscard]] bool Handle(Member& member, const SessionFrame& frame, SessionJoinRefusal& why);
     void Refuse(std::shared_ptr<SessionLink> link,

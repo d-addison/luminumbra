@@ -13,6 +13,8 @@
 namespace Luminumbra::Net {
 namespace {
 constexpr std::size_t kLiveCheckpoints = 2;
+// A waiting connection gives way to a newer one after this. An honest one is done by then.
+constexpr std::uint64_t kSafeWaitTicks = 30;
 // Nothing that a player sends is larger, before it is admitted or after: a request is the largest
 // frame, and an input adds only its numbers to its bytes.
 constexpr std::size_t kLargestPlayerFrame =
@@ -55,7 +57,8 @@ SessionJoinHost::SessionJoinHost(const SessionJoinHostConfig& config, SessionJoi
         limits.piece_bytes > kMaxJoinPieceBytes || limits.piece_window == 0 ||
         limits.piece_window > kMaxJoinPieceWindow ||
         limits.piece_window * limits.piece_bytes > kMaxJoinWindowBytes || limits.tick_window == 0 ||
-        limits.history_ticks == 0 || limits.resend_ticks == 0 || limits.attempts == 0)
+        limits.history_ticks == 0 || limits.resend_ticks == 0 || limits.attempts == 0 ||
+        limits.connections_per_address == 0 || limits.players_per_address == 0)
         throw std::invalid_argument("Invalid session join limits");
     RestoreMembers();
     // Without a lasting secret the places end with this host.
@@ -137,15 +140,42 @@ SessionCredential SessionJoinHost::MakeCredential(std::uint64_t player,
 }
 
 bool SessionJoinHost::AddConnection(std::shared_ptr<ILockstepTransport> link) {
-    if (!link || m_connections.size() >= m_config.limits.connections)
+    if (!link)
+        return false;
+    const auto& limits = m_config.limits;
+    auto address = link->PeerAddress();
+    if (!address.empty() &&
+        std::cmp_greater_equal(std::ranges::count(m_connections, address, &Connection::address),
+                               limits.connections_per_address) &&
+        !Evict(&address))
+        return false;
+    if (m_connections.size() >= limits.connections && !Evict(nullptr))
         return false;
     link->LimitReceiveFrames(kLargestPlayerFrame);
-    const bool open = link->IsPublicPlaintext() && !m_config.limits.allow_public_plaintext;
+    const bool open = link->IsPublicPlaintext() && !limits.allow_public_plaintext;
     auto sealed = std::make_shared<SessionLink>(std::move(link), SessionProofSide::Host);
     if (open)
         Refuse(std::move(sealed), SessionJoinRefusal::Unprotected);
     else
-        m_connections.push_back({std::move(sealed), m_completed, std::nullopt, {}});
+        m_connections.push_back(
+            {std::move(sealed), m_completed, std::nullopt, {}, std::move(address)});
+    return true;
+}
+
+bool SessionJoinHost::Evict(const std::string* address) {
+    auto worst = m_connections.end();
+    for (auto it = m_connections.begin(); it != m_connections.end(); ++it) {
+        if (m_completed - it->since < kSafeWaitTicks || (address && it->address != *address))
+            continue;
+        // They are in the order in which they came.
+        if (worst == m_connections.end() || (worst->link->sealed() && !it->link->sealed()))
+            worst = it;
+    }
+    if (worst == m_connections.end())
+        return false;
+    worst->link->Close();
+    m_lastRefusal = SessionJoinRefusal::Busy;
+    m_connections.erase(worst);
     return true;
 }
 
@@ -160,7 +190,7 @@ void SessionJoinHost::Refuse(std::shared_ptr<SessionLink> link,
 void SessionJoinHost::Finish(std::shared_ptr<SessionLink> link, const SessionFrame& frame) {
     const bool sent = link->IsPeerConnected() && link->SendFrame(frame);
     if (sent && m_closing.size() < m_config.limits.connections)
-        m_closing.push_back({std::move(link), m_completed, std::nullopt, {}});
+        m_closing.push_back({std::move(link), m_completed, std::nullopt, {}, {}});
     else
         link->Close();
 }
@@ -226,12 +256,17 @@ void SessionJoinHost::Poll() {
         });
         if (taken)
             continue;
-        if (!open)
+        const auto waited = m_completed - connection.since;
+        if (!open) {
             link.Close();
-        else if (m_completed - connection.since >= m_config.limits.stall_ticks)
+        } else if (!link.sealed() && waited >= m_config.limits.unsealed_ticks) {
+            m_lastRefusal = SessionJoinRefusal::Timeout;
+            link.Close();
+        } else if (waited >= m_config.limits.stall_ticks) {
             Refuse(connection.link, SessionJoinRefusal::Timeout);
-        else
+        } else {
             m_connections.push_back(std::move(connection));
+        }
     }
 }
 
@@ -330,7 +365,7 @@ bool SessionJoinHost::Recognise(Connection& connection, SessionIdentity& identit
         identity = {};
         return false;
     }
-    if (Joining() >= m_config.limits.joining) {
+    if (!HasJoiningSlot(connection.address)) {
         Refuse(connection.link, SessionJoinRefusal::Busy);
         return true;
     }
@@ -358,7 +393,12 @@ void SessionJoinHost::Admit(Connection& connection, SessionIdentity identity) {
     }
     if (!HasFreePlace())
         return Refuse(link, SessionJoinRefusal::Full);
-    if (Joining() >= limits.joining)
+    const auto here = std::ranges::count_if(m_members, [&](const auto& entry) {
+        return !connection.address.empty() && entry.second.address == connection.address;
+    });
+    if (std::cmp_greater_equal(here, limits.players_per_address))
+        return Refuse(link, SessionJoinRefusal::Full);
+    if (!HasJoiningSlot(connection.address))
         return Refuse(link, SessionJoinRefusal::Busy);
     const auto salt = TryMakeSessionSecret();
     if (!salt)
@@ -374,6 +414,7 @@ void SessionJoinHost::Admit(Connection& connection, SessionIdentity identity) {
 
 void SessionJoinHost::Attach(Member& member, Connection& connection) {
     member.link = std::move(connection.link);
+    member.address = std::move(connection.address);
     member.started = member.heard = m_completed;
     member.phase = Phase::AwaitCheckpoint;
     member.attempt = 0;
@@ -399,7 +440,7 @@ void SessionJoinHost::Readmit(Connection& connection,
         return Refuse(connection.link, SessionJoinRefusal::Credential);
     auto& member = found->second;
     const bool counted = member.link && !member.driven;
-    if (Joining() - (counted ? 1u : 0u) >= m_config.limits.joining)
+    if (!counted && !HasJoiningSlot(connection.address))
         return Refuse(connection.link, SessionJoinRefusal::Busy);
     // The host can still have the old connection when its player already lost it.
     if (member.driven)
@@ -424,6 +465,33 @@ void SessionJoinHost::Readmit(Connection& connection,
 std::size_t SessionJoinHost::Joining() const {
     return static_cast<std::size_t>(std::ranges::count_if(
         m_members, [](const auto& entry) { return entry.second.link && !entry.second.driven; }));
+}
+
+bool SessionJoinHost::HasJoiningSlot(const std::string& address) {
+    const auto limit = m_config.limits.joining;
+    if (Joining() < limit)
+        return true;
+    const auto joins = [](const Member& member) { return member.link && !member.driven; };
+    const auto from = [&](const std::string& other) {
+        return std::ranges::count_if(m_members, [&](const auto& entry) {
+            return joins(entry.second) && entry.second.address == other;
+        });
+    };
+    if (address.empty() || from(address) != 0)
+        return false;
+    Member* latest = nullptr;
+    // A player that returns to its avatar has proven itself and stays.
+    for (auto& [player, member] : m_members) {
+        (void)player;
+        if (joins(member) && !member.in_world && !member.address.empty() &&
+            from(member.address) > 1 && (!latest || member.started >= latest->started))
+            latest = &member;
+    }
+    if (!latest)
+        return false;
+    Drop(*latest, SessionJoinRefusal::Busy);
+    Sweep();
+    return Joining() < limit;
 }
 
 void SessionJoinHost::Receive(Member& member) {
