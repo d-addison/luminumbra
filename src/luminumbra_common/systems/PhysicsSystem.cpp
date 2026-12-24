@@ -1463,7 +1463,7 @@ void AppendRocks(body::PreparedCollisionView& view) {
         float distance = 0.0f;
         body::SolidDescriptor solid;
     };
-    std::vector<Near> near;
+    std::vector<Near> nearest;
     for (std::size_t c = 0; c < view.column_count; ++c) {
         const auto& column = view.columns[c];
         if (!column.rocks)
@@ -1500,15 +1500,15 @@ void AppendRocks(body::PreparedCollisionView& view) {
                             glm::distance(view.owners[o].anchor, entry.solid.center) - reach);
                 }
                 if (entry.distance <= kRockViewReach)
-                    near.push_back(entry);
+                    nearest.push_back(entry);
             }
         }
     }
-    std::ranges::sort(near, [](const Near& left, const Near& right) {
+    std::ranges::sort(nearest, [](const Near& left, const Near& right) {
         return left.distance != right.distance ? left.distance < right.distance
                                                : left.solid.key < right.solid.key;
     });
-    for (const auto& entry : near) {
+    for (const auto& entry : nearest) {
         if (view.solid_count >= view.solids.size())
             break;
         view.solids[view.solid_count++] = entry.solid;
