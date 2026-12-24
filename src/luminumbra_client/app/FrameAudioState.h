@@ -121,6 +121,8 @@ struct FrameAudioState {
 
     // Stop owned loops before forgetting their flags. Null audio needs only the state reset.
     void Reset(Luminumbra::Client::IAudioManager* audioManager = nullptr) {
+        // A new world can reuse the old address and revision counts.
+        caves.fitted.reset();
         if (audioManager) {
             UpdateBiomeBeds(*audioManager, {}, {});
             hum.update(*audioManager, {}, false);

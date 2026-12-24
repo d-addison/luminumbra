@@ -7556,8 +7556,10 @@ int main(int argc, char* argv[]) {
                     resource_scope.reset();
                     finish_budget_frame(scene_budget_begin);
                     if (updateCaveAudio) {
+                        // No draws after submit: retired, or refused by the renderer.
+                        // Keeping a refused fit would restart its beds every frame.
                         if (!kitBrowser.HasCaveDraws())
-                            g_app.audio.caves.Silence(*audioManager);
+                            g_app.audio.caves.Retire(*audioManager);
                         // The ordinary listener update precedes simulation edits. Reconcile
                         // the selected hum with the newly submitted sites before the next tick.
                         g_app.audio.hum.update(*audioManager,

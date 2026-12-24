@@ -3,6 +3,7 @@
 #include "../rendering/RouteReadability.h"
 #include "../support/UniqueTempPath.h"
 #include "app/CaveDressing.h"
+#include "app/FrameAudioState.h"
 #include "audio/AcousticEnvironmentEstimator.h"
 #include "audio/PropAudio.h"
 #include "persistence/WorldSaveService.h"
@@ -261,6 +262,21 @@ TEST_F(AtlasCaveDressing, RoofEditRetiresBothBedsHumAndLightAndRejectsStaleCompl
     EXPECT_TRUE(mixer.hum.empty());
     EXPECT_FALSE(presentation.fitted);
     presentation.fitted = pending;
+    EXPECT_FALSE(Frame());
+    EXPECT_EQ(mixer.starts, 2u);
+}
+
+TEST_F(AtlasCaveDressing, WorldResetAndRefusedDrawsDropTheOpening) {
+    Fit();
+    Luminumbra::Client::App::FrameAudioState state;
+    state.caves.fitted = presentation.fitted;
+    state.Reset();
+    EXPECT_FALSE(state.caves.fitted);
+
+    ASSERT_TRUE(Frame());
+    presentation.Retire(mixer);
+    EXPECT_FALSE(presentation.fitted);
+    EXPECT_TRUE(mixer.live.empty());
     EXPECT_FALSE(Frame());
     EXPECT_EQ(mixer.starts, 2u);
 }

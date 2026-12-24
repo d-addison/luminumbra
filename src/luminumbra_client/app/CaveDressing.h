@@ -59,6 +59,14 @@ struct CavePresentation {
         playing = {};
     }
 
+    // Drops the opening until a fresh fit arrives: its world was replaced or
+    // the renderer refused its draws.
+    template<class Audio>
+    void Retire(Audio& audio) {
+        fitted.reset();
+        Silence(audio);
+    }
+
     template<class Audio>
     CaveDraws Frame(const Systems::SHIELD_WorldSystem* world,
                     Audio& audio,
