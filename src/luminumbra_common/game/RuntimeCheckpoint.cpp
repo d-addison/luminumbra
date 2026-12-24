@@ -381,6 +381,8 @@ struct RuntimeCheckpoint::FrozenRuntime {
     std::vector<ChunkID> residents;
     std::map<ChunkID, std::vector<float>> rest_levels;
     std::vector<std::pair<ModuleSlot, std::string>> modules;
+    // Unset without registered components, which adds no bytes to the transfer.
+    std::optional<std::string> components;
     std::vector<IVec3> cold;
     fs::path directory;
     bool indexed = false;
@@ -421,6 +423,8 @@ std::string RuntimeCheckpoint::Configuration(const GameSession& session) {
     // Only a world with kit rocks adds a value, so every other fingerprint stays the same.
     if (const auto rocks = session.RockKitDigest(); rocks != 0)
         config.number(rocks, 8);
+    if (const auto components = session.RegisteredComponents().Schema(); !components.empty())
+        config.field(components);
     config.number(session.m_authorityProfile.elapsed_consumers, 1);
     config.number(std::bit_cast<std::uint64_t>(session.GetSimulationClock().tick_rate_hz()));
     return config.finish();
@@ -611,6 +615,14 @@ RuntimeCheckpoint::Capture(GameSession& host, RuntimeCheckpointReport& report, L
             charge(bytes.size());
             state.modules.emplace_back(std::move(slot), std::move(bytes));
         }
+        if (const auto& components = host.RegisteredComponents(); !components.empty()) {
+            std::string error;
+            RequireCheckpoint(
+                components.Encode(
+                    host.m_registry, ComponentScope::All, state.components.emplace(), error),
+                "Checkpoint component capture refused: " + error);
+            charge(state.components->size());
+        }
         state.captured_bytes = report.captured_bytes;
         return checkpoint;
     } catch (const std::exception& error) {
@@ -723,6 +735,8 @@ bool RuntimeCheckpoint::Encode(std::string& output,
             writer.field(slot.schedule);
             writer.field(value);
         }
+        if (state.components)
+            writer.field(*state.components);
         auto bytes = writer.finish(true);
         check();
         report.authority_hash = hash;
@@ -963,6 +977,21 @@ RuntimeCheckpoint::Restore(std::string_view bytes,
             RequireCheckpoint(codec.restore(codec.state, value) &&
                                   codec.capture(codec.state, checked) && checked == value,
                               "Checkpoint module restore refused: " + slot.owner);
+        }
+        if (const auto& components = receiver.RegisteredComponents(); !components.empty()) {
+            const auto value = input.field(ComponentRegistry::kMaxBytes);
+            report.captured_bytes += value.size();
+            std::vector<ComponentBlock> blocks;
+            std::string error;
+            RequireCheckpoint(DecodeComponentBlocks(value, blocks, error) &&
+                                  components.Admit(blocks, error),
+                              "Checkpoint components refused: " + error);
+            components.Restore(receiver.m_registry, blocks);
+            std::string checked;
+            RequireCheckpoint(
+                components.Encode(receiver.m_registry, ComponentScope::All, checked, error) &&
+                    checked == value,
+                "Checkpoint component restore refused: " + error);
         }
         input.end();
         receiver.m_replicatedSimulationAnchors = std::move(anchors);

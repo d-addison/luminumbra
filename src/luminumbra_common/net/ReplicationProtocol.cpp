@@ -1,5 +1,7 @@
 #include "ReplicationProtocol.h"
 
+#include "ComponentReplication.h"
+
 #include <algorithm>
 #include <iterator>
 #include <limits>
@@ -816,16 +818,18 @@ std::vector<std::uint8_t> EncodeTraceFrame(ReplMessageType type,
     return frame;
 }
 
-std::vector<std::uint8_t> EncodeDestructionFrame(const std::vector<std::uint8_t>& packet,
-                                                 std::size_t offset,
-                                                 std::size_t limit) {
-    if (offset >= packet.size() || limit <= kDestructionHeaderBytes ||
-        packet.size() > kMaxDestructionPacketBytes)
+namespace {
+std::vector<std::uint8_t> EncodeSlice(ReplMessageType type,
+                                      std::size_t max_packet,
+                                      const std::vector<std::uint8_t>& packet,
+                                      std::size_t offset,
+                                      std::size_t limit) {
+    if (offset >= packet.size() || limit <= kSliceHeaderBytes || packet.size() > max_packet)
         return {};
-    const auto count = std::min(limit - kDestructionHeaderBytes, packet.size() - offset);
+    const auto count = std::min(limit - kSliceHeaderBytes, packet.size() - offset);
     std::vector<std::uint8_t> frame;
-    frame.reserve(kDestructionHeaderBytes + count);
-    PutHeader(frame, ReplMessageType::Destruction);
+    frame.reserve(kSliceHeaderBytes + count);
+    PutHeader(frame, type);
     PutU8(frame,
           static_cast<std::uint8_t>((offset == 0 ? 1 : 0) |
                                     (offset + count == packet.size() ? 2 : 0)));
@@ -833,16 +837,17 @@ std::vector<std::uint8_t> EncodeDestructionFrame(const std::vector<std::uint8_t>
     return SealFrame(std::move(frame));
 }
 
-bool DecodeDestructionFrame(const std::vector<std::uint8_t>& frame,
-                            std::vector<std::uint8_t>& partial,
-                            std::vector<std::uint8_t>& packet) {
+bool DecodeSlice(ReplMessageType type,
+                 std::size_t max_packet,
+                 const std::vector<std::uint8_t>& frame,
+                 std::vector<std::uint8_t>& partial,
+                 std::vector<std::uint8_t>& packet) {
     Cursor cursor(frame);
     std::uint8_t flags = 0;
-    if (!OpenFrame(frame, ReplMessageType::Destruction, cursor) || !cursor.GetU8(flags) ||
-        flags > 3 || !cursor.RemainingBytes() ||
-        cursor.RemainingBytes() > kMaxDestructionPacketBytes)
+    if (!OpenFrame(frame, type, cursor) || !cursor.GetU8(flags) || flags > 3 ||
+        !cursor.RemainingBytes() || cursor.RemainingBytes() > max_packet)
         return false;
-    const auto begin = frame.begin() + kDestructionHeaderBytes;
+    const auto begin = frame.begin() + kSliceHeaderBytes;
     if (flags == 3) {
         packet.assign(begin, frame.end());
         return true;
@@ -851,7 +856,7 @@ bool DecodeDestructionFrame(const std::vector<std::uint8_t>& frame,
         partial.clear();
     else if (partial.empty())
         return false;
-    if (partial.size() + cursor.RemainingBytes() > kMaxDestructionPacketBytes) {
+    if (partial.size() + cursor.RemainingBytes() > max_packet) {
         partial.clear();
         return false;
     }
@@ -861,6 +866,36 @@ bool DecodeDestructionFrame(const std::vector<std::uint8_t>& frame,
     packet.swap(partial);
     partial.clear();
     return true;
+}
+
+} // namespace
+
+std::vector<std::uint8_t> EncodeDestructionFrame(const std::vector<std::uint8_t>& packet,
+                                                 std::size_t offset,
+                                                 std::size_t limit) {
+    return EncodeSlice(
+        ReplMessageType::Destruction, kMaxDestructionPacketBytes, packet, offset, limit);
+}
+
+bool DecodeDestructionFrame(const std::vector<std::uint8_t>& frame,
+                            std::vector<std::uint8_t>& partial,
+                            std::vector<std::uint8_t>& packet) {
+    return DecodeSlice(
+        ReplMessageType::Destruction, kMaxDestructionPacketBytes, frame, partial, packet);
+}
+
+std::vector<std::uint8_t> EncodeComponentFrame(const std::vector<std::uint8_t>& packet,
+                                               std::size_t offset,
+                                               std::size_t limit) {
+    return EncodeSlice(
+        ReplMessageType::Components, kMaxComponentPacketBytes, packet, offset, limit);
+}
+
+bool DecodeComponentFrame(const std::vector<std::uint8_t>& frame,
+                          std::vector<std::uint8_t>& partial,
+                          std::vector<std::uint8_t>& packet) {
+    return DecodeSlice(
+        ReplMessageType::Components, kMaxComponentPacketBytes, frame, partial, packet);
 }
 
 bool PeekReplMessageType(const std::vector<std::uint8_t>& frame, ReplMessageType& out_type) {

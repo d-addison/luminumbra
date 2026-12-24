@@ -308,6 +308,7 @@ public:
         bool rock_kit_required = false;
         Destruction::FractureLibrary fractures{};
         WorldgenContentRoots content_roots{};
+        ComponentRegistry components{};
     };
     struct WorldPreparation;
     WorldPreparationOptions CaptureWorldPreparationOptions() const;
@@ -1146,6 +1147,8 @@ public:
     // Removes every callback of the owner. A refusal means the module must stay loaded.
     // Its queued commands finish as Unavailable. An unknown owner succeeds.
     [[nodiscard]] SessionModuleResult UnregisterModule(std::string_view owner);
+    // Every module's components, for replication. Valid until the next module change.
+    [[nodiscard]] const ComponentRegistry& RegisteredComponents() const;
     // Validates now and executes at the start of the next fixed tick, before regional
     // activation. The host supplies the grant. A session that mirrors another
     // authority must not accept commands here.

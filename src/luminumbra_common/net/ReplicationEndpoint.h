@@ -39,7 +39,8 @@
 #include "../containers/ContainerReplication.h"
 #include "../fields/TraceFieldReplication.h"
 #include "../persistence/DestructionPersistence.h"
-#include "BodyCommands.h"     // body command envelope, inbox, sender
+#include "BodyCommands.h" // body command envelope, inbox, sender
+#include "ComponentReplication.h"
 #include "LockstepSession.h"  // ILockstepTransport
 #include "ReplicationDelta.h" // MakeSnapshotDelta / ApplySnapshotDelta
 #include "ReplicationProtocol.h"
@@ -190,6 +191,16 @@ public:
                                      const TraceInterestFactory& interest_for = {});
     [[nodiscard]] const world::TraceAckedRevisions* TraceAcked(std::uint32_t client_id) const;
 
+    // Sends each client at most one reliable frame, within `budget` bytes, towards the
+    // current required module components. A client that joins late gets all of them.
+    // Returns the number of frames sent; without registered components that is none.
+    // `error` says why the state could not be encoded, and then nothing is sent.
+    std::size_t BroadcastComponents(std::uint64_t server_tick,
+                                    const ComponentRegistry& components,
+                                    const entt::registry& registry,
+                                    std::string& error,
+                                    std::size_t budget = kDefaultComponentBudgetBytes);
+
     // ---- Body command traffic (opt-in; fresh tags only; see BodyCommands.h) ----
     // Registers a connected client as a body client once its transport completed the
     // positive body handshake. Body frames from any other client are dropped. False
@@ -301,6 +312,7 @@ private:
         Containers::AckedRevisions container_acked;
         // Trace cell revisions this client has acked (bounded by kMaxAckedTraceCells).
         world::TraceAckedRevisions trace_acked;
+        ComponentSender components;
         Persistence::ReplicationCursor destruction_cursor;
         std::vector<std::uint8_t> destruction_pending;
         std::size_t destruction_offset = 0;
@@ -344,6 +356,7 @@ private:
     static void FlushBody(ClientLink& link);
     static bool CloseClientTransport(ClientLink& link, FrameReceiveBudget& work);
     std::optional<std::uint32_t> m_last_inbound_client;
+    std::shared_ptr<const ComponentState> m_component_state;
     std::map<std::uint32_t, ClientLink> m_clients; // ordered -> deterministic broadcast order
     // Intentional bandwidth default: previously false; SetDeltaCompression(false)
     // restores full snapshots.
@@ -461,6 +474,11 @@ public:
         return m_trace_mirror;
     }
 
+    // Module components from the server. Give it this peer's registry before the first pump.
+    [[nodiscard]] ComponentReceiver& components() {
+        return m_components;
+    }
+
 private:
     void DrainInbound(FrameReceiveBudget& work);
     void ApplyDestructionFrame(const std::vector<std::uint8_t>& frame);
@@ -479,6 +497,7 @@ private:
     // Applied but not yet acknowledged to the server (merged, later wins).
     Containers::AckedRevisions m_container_ack_changed;
     std::set<std::uint64_t> m_container_ack_removed;
+    ComponentReceiver m_components;
     world::SimulatedTraceField m_trace_mirror;
     std::uint64_t m_trace_last_tick = 0;
     world::TraceAckedRevisions m_trace_ack_changed;

@@ -127,6 +127,8 @@ struct AuthorityRuntimeHashes {
     // Additional canonical state. Contributors must outlive the capture. The legacy
     // clock is already represented in ecology and must not be registered here.
     AuthorityContributorRegistry contributors{};
+    // Canonical bytes of the required registered components; empty when there are none.
+    std::string components{};
 };
 
 // Each legacy consumer selects its own quantity from the same immutable observation.

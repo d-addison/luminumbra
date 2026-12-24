@@ -756,6 +756,45 @@ std::size_t ReplicationServer::BroadcastTraceDeltas(std::uint64_t server_tick,
     return sent;
 }
 
+std::size_t ReplicationServer::BroadcastComponents(std::uint64_t server_tick,
+                                                   const ComponentRegistry& components,
+                                                   const entt::registry& registry,
+                                                   std::string& error,
+                                                   std::size_t budget) {
+    if (m_clients.empty())
+        return 0;
+    auto schema = components.Schema(ComponentScope::Required);
+    if (schema.empty() && !m_component_state)
+        return 0;
+    std::string bytes;
+    if (!components.Encode(registry, ComponentScope::Required, bytes, error))
+        return 0;
+    if (!m_component_state || m_component_state->schema != schema ||
+        m_component_state->bytes != bytes) {
+        auto state = std::make_shared<ComponentState>();
+        if (!DecodeComponentBlocks(bytes, state->blocks, error))
+            return 0;
+        state->schema = std::move(schema);
+        state->bytes = std::move(bytes);
+        m_component_state = std::move(state);
+    }
+    std::size_t sent = 0;
+    for (auto& [client_id, link] : m_clients) {
+        (void)client_id;
+        if (!link.transport || link.close_pending || link.closed)
+            continue;
+        link.components.Update(server_tick, m_component_state);
+        const auto frame = link.components.Frame(
+            std::min({budget, kMaxFramePayloadBytes, link.transport->MaxFramePayloadBytes()}));
+        // A refused frame stays at the front for the next broadcast.
+        if (frame.empty() || !link.transport->SendFrame(frame, FrameDelivery::Reliable))
+            continue;
+        link.components.FrameSent(frame.size());
+        ++sent;
+    }
+    return sent;
+}
+
 const world::TraceAckedRevisions* ReplicationServer::TraceAcked(std::uint32_t client_id) const {
     const auto it = m_clients.find(client_id);
     return it == m_clients.end() ? nullptr : &it->second.trace_acked;
@@ -1116,6 +1155,10 @@ void ReplicationClient::DrainInbound(FrameReceiveBudget& work) {
             if (delivery == FrameDelivery::Reliable &&
                 frame.size() <= m_transport->MaxReceiveFramePayloadBytes())
                 ApplyDestructionFrame(frame);
+        } else if (type == ReplMessageType::Components) {
+            if (delivery == FrameDelivery::Reliable &&
+                frame.size() <= m_transport->MaxReceiveFramePayloadBytes())
+                m_components.Receive(frame);
         } else if (type == ReplMessageType::ContainerDelta) {
             if (frame.size() <=
                 std::min(kMaxFramePayloadBytes, m_transport->MaxReceiveFramePayloadBytes()))
