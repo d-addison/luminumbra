@@ -79,6 +79,8 @@ public:
 
     // New keyboard bindings. Releases every keyboard-held action once.
     void Rebind(const KeyMap& keys);
+    // The same for the mouse buttons and the hold-or-toggle choices.
+    void Rebind(const KeyMap& keys, const BodyMouseMap& mouse, const BodyActionSet& toggle);
 
     // Payload the host supplies for targeted verbs.
     void SetTarget(std::optional<luminumbra::body::BodyKey> target,
@@ -147,7 +149,8 @@ private:
     std::optional<luminumbra::body::BodyKey> m_target;
     std::optional<std::uint32_t> m_seat;
 
-    std::vector<int> m_downKeys;    // keys pressed while open and not yet released
+    std::vector<int> m_downKeys; // keys pressed while open and not yet released
+    BodyMouseMap m_mouse = DefaultMouseButtons();
     std::vector<int> m_downButtons; // mouse buttons, likewise
     BodyActionSet m_padHeld;
     float m_stickX = 0.0f;

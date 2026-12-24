@@ -41,6 +41,16 @@ void BodyCapture::Rebind(const KeyMap& keys) {
     Neutralize(Scope::Keyboard, false);
 }
 
+void BodyCapture::Rebind(const KeyMap& keys,
+                         const BodyMouseMap& mouse,
+                         const BodyActionSet& toggle) {
+    // A button still down belongs to the old binding, so it needs a fresh press.
+    m_downButtons.clear();
+    m_mouse = mouse;
+    m_config.toggle = toggle;
+    Rebind(keys);
+}
+
 void BodyCapture::SetTarget(std::optional<body::BodyKey> target,
                             std::optional<std::uint32_t> seat) {
     m_target = target;
@@ -58,9 +68,9 @@ BodyActionSet BodyCapture::KeyboardHeld() const {
 
 BodyActionSet BodyCapture::MouseHeld() const {
     BodyActionSet held;
-    for (const auto& binding : kBodyMouseDefaults) {
-        if (Contains(m_downButtons, binding.button))
-            held.set(static_cast<std::size_t>(binding.action));
+    for (std::size_t i = 0; i < kInputActionCount; ++i) {
+        if (HasBodyMeaning(static_cast<InputAction>(i)) && Contains(m_downButtons, m_mouse[i]))
+            held.set(i);
     }
     return held;
 }
@@ -103,9 +113,9 @@ void BodyCapture::OnMouseButton(int button, int action) {
     if (action != GLFW_PRESS || !Open() || Contains(m_downButtons, button))
         return;
     BodyActionSet pressed;
-    for (const auto& binding : kBodyMouseDefaults) {
-        if (binding.button == button)
-            pressed.set(static_cast<std::size_t>(binding.action));
+    for (std::size_t i = 0; i < kInputActionCount; ++i) {
+        if (m_mouse[i] == button && HasBodyMeaning(static_cast<InputAction>(i)))
+            pressed.set(i);
     }
     if (pressed.none())
         return;

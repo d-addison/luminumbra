@@ -11,6 +11,7 @@
 #include "player/BindingRules.h"
 #include "player/LocalBodyHost.h"
 #include "rendering/Camera.h"
+#include "ui/ControlRows.h"
 
 #include <GLFW/glfw3.h>
 #include <gtest/gtest.h>
@@ -129,8 +130,10 @@ TEST(SettingsBindings, DefaultsDoNotConflictAndEveryListedActionHasARow) {
     std::ifstream file(std::string(LUMINUMBRA_UI_DIR) + "/settings.rml");
     ASSERT_TRUE(file.good());
     const std::string page{std::istreambuf_iterator<char>(file), {}};
+    EXPECT_NE(page.find("id=\"keybind_rows\""), std::string::npos);
+    const std::string rows = Luminumbra::Client::UI::ControlRowsRml();
     for (const auto& def : kInputActionDefs) {
-        const bool row = page.find("id=\"kb_" + std::string(def.name) + "\"") != std::string::npos;
+        const bool row = rows.find("id=\"kb_" + std::string(def.name) + "\"") != std::string::npos;
         EXPECT_EQ(row, ListedInSettings(def.action)) << def.name;
     }
 }

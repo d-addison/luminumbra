@@ -17,13 +17,14 @@ than the source: check the release notes for the version you run.
 ## Play
 
 Choose **New World** in the main menu, name it and pick a world type (Hills,
-Lake, Mountains or Forest, plus any presets you saved). Play is single-player:
+Lake, Mountains, Forest, Plains, Towering peaks, Caverns, Dense caverns or Smooth
+mountains, plus any presets you saved). Play is single-player:
 the client has no way to host or join a game. **Planned:** multiplayer in the
 client.
 
 ## Controls
 
-Default keyboard bindings. The settings screen lists and rebinds them.
+The main default keyboard bindings:
 
 | Keys | Action |
 |---|---|
@@ -31,18 +32,25 @@ Default keyboard bindings. The settings screen lists and rebinds them.
 | Space / Left Ctrl | Jump / crouch |
 | Left Shift | Sprint |
 | R / T | Dig / fill terrain |
-| F G H J | Plant / water / fertilize / harvest |
+| F / L | Use what is in reach / its other use, such as putting a fire out |
+| Q / E | Lean left / right |
+| K G H J | Plant / water / fertilize / harvest |
 | V | Cycle the species to plant |
 | P | Free camera on or off |
 | Enter | Save a screenshot while the free camera is on |
 | Esc | Back or pause |
 | F11 or Alt+Enter | Window / fullscreen |
 
-Gamepads are supported and their buttons can be rebound.
+The settings screen lists every action with its keyboard key, mouse button and
+controller button, and rebinds each of them. A key or button another action already
+holds is refused, and the screen names that action. Delete removes a mouse or
+controller button.
 
 The free camera detaches the view and hides the HUD. The world keeps running.
 
-Settings include text scale, contrast and motion controls.
+Settings include text scale, contrast, motion, language, colours for colour vision
+deficiency, inverted look, and for each held action such as aim or sprint whether one
+press keeps it on. Every choice applies at once and is saved.
 
 ## Saves and settings
 

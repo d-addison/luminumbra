@@ -715,10 +715,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 22846,
+      "bytes": 23216,
       "license": "MIT",
       "path": "data/ui/game_theme.rcss",
-      "sha256": "3585fe3869f3410a71a23d4aa427c774baf071196abca72df832872be6310fd1",
+      "sha256": "cd60a7d90369056b6b7cb13d22f862d187d5c5bc5772954f62292e8b2c8c9f1b",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -764,10 +764,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 29628,
+      "bytes": 24120,
       "license": "MIT",
       "path": "data/ui/settings.rml",
-      "sha256": "4b4f2b855689a794d641f85daa53bb5e9b66057654838ce667c17a913ea47097",
+      "sha256": "bd621881030a979bb3ae5eb537de272ae737eec15dc53116336009c7bd2cd0a1",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -785,10 +785,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 26692,
+      "bytes": 26888,
       "license": "MIT",
       "path": "data/ui/world_creation.rml",
-      "sha256": "f755c2718c8e8ac9084159253e4d3e9fd1afe3bc22844bc799399a61c988fc0a",
+      "sha256": "e31ebfbc05207d37233f932ee858e9c36ce406107829d86f31d0cc94d7e1008b",
       "source": "Luminumbra first-party runtime data"
     },
     {

@@ -2,15 +2,23 @@
 
 // Which actions the settings screen offers, and which of them may share a key.
 
+#include "BodyBindings.h"
 #include "InputActions.h"
 
 #include <string>
 
 namespace Luminumbra::Client {
 
-// The body actions have no connected controller, and noclip is a developer console command.
+// Every action is listed, so an action added to InputActions.h gets its row without more
+// work. Noclip is a developer console command and has no binding of its own.
 [[nodiscard]] constexpr bool ListedInSettings(InputAction action) {
-    return action < InputAction::LeanLeft && action != InputAction::ToggleNoclip;
+    return action != InputAction::ToggleNoclip && action != InputAction::Count;
+}
+
+// Free camera and its screenshot are read from the keyboard and controller only.
+[[nodiscard]] constexpr bool AcceptsMouseButton(InputAction action) {
+    return ListedInSettings(action) && action != InputAction::ToggleFreeCamera &&
+           action != InputAction::Screenshot;
 }
 
 [[nodiscard]] constexpr bool MayShareKey(InputAction a, InputAction b) {
@@ -24,8 +32,38 @@ namespace Luminumbra::Client {
            pair(InputAction::Crouch, InputAction::NoclipDown);
 }
 
-// "FarmCycleSpecies" -> "farm cycle species".
+// Mouse and controller buttons are fewer than keys. An action that works only in noclip or
+// the free camera may also share a button with a body action, which works in neither.
+[[nodiscard]] constexpr bool WorksDetachedOnly(InputAction action) {
+    return action == InputAction::NoclipUp || action == InputAction::NoclipDown ||
+           action == InputAction::Screenshot;
+}
+[[nodiscard]] inline bool MayShareButton(InputAction a, InputAction b) {
+    return MayShareKey(a, b) ||
+           (WorksDetachedOnly(a) && !WorksDetachedOnly(b) && HasBodyMeaning(b)) ||
+           (WorksDetachedOnly(b) && !WorksDetachedOnly(a) && HasBodyMeaning(a));
+}
+
+// "FarmCycleSpecies" -> "farm cycle species". A few names need more than their words.
 [[nodiscard]] inline std::string ActionLabel(InputAction action) {
+    switch (action) {
+        case InputAction::NoclipUp:
+            return "fly up (noclip)";
+        case InputAction::NoclipDown:
+            return "fly down (noclip)";
+        case InputAction::TerrainDig:
+            return "dig terrain";
+        case InputAction::TerrainFill:
+            return "fill terrain";
+        case InputAction::Interact:
+            return "use (things in reach)";
+        case InputAction::InteractOther:
+            return "other use (put the fire out)";
+        case InputAction::Use:
+            return "use held item";
+        default:
+            break;
+    }
     std::string label;
     for (const char* c = kInputActionDefs[static_cast<std::size_t>(action)].name; *c; ++c) {
         const bool upper = *c >= 'A' && *c <= 'Z';
