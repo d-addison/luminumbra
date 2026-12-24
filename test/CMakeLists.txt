@@ -2758,6 +2758,7 @@ endif()
 # (hidden GL window), loads every shipped data/ui/*.rml and asserts a populated body.
 add_executable(ui_page_load_test
     ui/ui_page_load_test.cpp
+    ui/player_choices_screen_test.cpp
     ui/shell_test.cpp
 ../src/luminumbra_client/ui/core/UIComponent.cpp
 ../src/luminumbra_client/ui/core/UIStateManager.cpp
@@ -3625,6 +3626,7 @@ luminumbra_configure_first_party_target(component_presentation_test)
 # hidden no-API window (no GL context) and the shared client library.
 add_executable(input_capture_one_shot_test
     client/input_capture_one_shot_test.cpp
+    client/player_choices_test.cpp
     client/free_camera_test.cpp
     client/BodyDeviceParity_test.cpp
     client/BodyPredictionHost_test.cpp

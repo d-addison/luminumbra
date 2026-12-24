@@ -220,7 +220,7 @@ TEST(HearthUseTest, UseOwnsItsKeysByDefault) {
         EXPECT_TRUE(Luminumbra::Client::ListedInSettings(action));
         EXPECT_EQ(Luminumbra::Client::FindBindingConflict(action, def(action).default_key, key_of),
                   nullptr);
-        for (const auto& body : kInputActionDefs) { // body keys are never checked for conflicts
+        for (const auto& body : kInputActionDefs) { // no body action shares these keys
             EXPECT_TRUE(body.action == action || body.default_key != def(action).default_key)
                 << body.name;
         }
