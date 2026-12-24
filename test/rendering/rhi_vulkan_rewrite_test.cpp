@@ -280,6 +280,26 @@ TEST(VulkanGlslRewrite, GivesBlocksAndMatricesTheirOwnNumbers) {
     EXPECT_NE(program->vertex.find("rows[gl_InstanceIndex]"), std::string::npos);
 }
 
+// Some Vulkan compilers take unpackHalf2x16(packHalf2x16(x)) for x, which loses the rounding.
+TEST(VulkanGlslRewrite, SpellsOutHowHalvesAreUnpacked) {
+    std::string error;
+    const auto plain = to_vulkan(vertex, fragment(""), error);
+    ASSERT_TRUE(plain) << error;
+    EXPECT_EQ(plain->fragment.find("lumin_unpack_half"), std::string::npos);
+    const auto program = to_vulkan(
+        vertex,
+        fragment("float rounded(float x) { return unpackHalf2x16(packHalf2x16(vec2(x))).x; }\n"),
+        error);
+    ASSERT_TRUE(program) << error;
+    const auto& text = program->fragment;
+    EXPECT_EQ(text.find("unpackHalf2x16"), std::string::npos) << text;
+    const auto helper = text.find("vec2 lumin_unpack_half(uint pair)");
+    const auto use = text.find("return lumin_unpack_half(packHalf2x16(vec2(x))).x;");
+    ASSERT_NE(helper, std::string::npos) << text;
+    ASSERT_NE(use, std::string::npos) << text;
+    EXPECT_LT(helper, use);
+}
+
 TEST(VulkanGlslRewrite, CountsTheLocationsOfEveryVertexInput) {
     std::string error;
     const auto program =

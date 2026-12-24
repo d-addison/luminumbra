@@ -186,7 +186,7 @@ TEST_F(VulkanParity, TemporalResolveMatchesOverSeveralFrames) {
                                 colors.data());
         };
         struct Frame {
-            std::vector<float> history, depth, scene;
+            std::vector<float> history, depth, scene, rejected;
         };
         std::vector<Frame> expected;
         for (int frame = 0; frame < frames; ++frame) {
@@ -195,7 +195,9 @@ TEST_F(VulkanParity, TemporalResolveMatchesOverSeveralFrames) {
             pass.execute(ctx);
             ASSERT_TRUE(pass.history_valid()) << frame;
             expected.push_back(
-                {gl_values(history[bank]), gl_values(depth[bank]), gl_values(scene)});
+                {gl_values(history[bank]), gl_values(depth[bank]), gl_values(scene), {}});
+            if (masked)
+                expected.back().rejected = gl_values(ctx.transparency.disocclusion);
         }
         expect_detail(expected.back().history, .1f, "history");
         // Blending must have happened, or the later frames would prove nothing.
@@ -215,6 +217,11 @@ TEST_F(VulkanParity, TemporalResolveMatchesOverSeveralFrames) {
                 vulkan_values(history[bank]), want.history, .004f, (label + "_history").c_str());
             expect_same(vulkan_values(depth[bank]), want.depth, .0001f, (label + "_depth").c_str());
             expect_same(vulkan_values(scene), want.scene, .004f, (label + "_scene").c_str());
+            if (masked)
+                expect_same(vulkan_values(ctx.transparency.disocclusion),
+                            want.rejected,
+                            0,
+                            (label + "_rejected").c_str());
         }
         glDeleteFramebuffers(1, &scene_target);
     }

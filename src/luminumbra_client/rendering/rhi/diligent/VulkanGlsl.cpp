@@ -191,6 +191,7 @@ struct Stage {
     std::vector<Edit> edits;
     bool has_main = false;
     bool counts_instances = false;
+    bool unpacks_half = false;
 };
 
 template<class T>
@@ -676,6 +677,20 @@ void resolve_conditions(Stage& stage) {
         refuse("unbalanced braces or preprocessor conditions");
 }
 
+// Vulkan compilers may drop unpackHalf2x16(packHalf2x16(x)) and keep x, though shaders use the
+// pair to round. This does the same work in steps that no compiler takes for the inverse.
+constexpr std::string_view unpack_half = "lumin_unpack_half";
+constexpr std::string_view unpack_half_source = R"(vec2 lumin_unpack_half(uint pair) {
+    uvec2 bits = uvec2(pair & 0xFFFFu, pair >> 16);
+    uvec2 exponent = (bits >> 10) & 31u, fraction = bits & 1023u;
+    uvec2 wide = mix(exponent + 112u, uvec2(255u), equal(exponent, uvec2(31u)));
+    vec2 size = mix(uintBitsToFloat((wide << 23) | (fraction << 13)),
+                    vec2(fraction) / 16777216.0,
+                    equal(exponent, uvec2(0u)));
+    return mix(size, -size, notEqual(bits & 0x8000u, uvec2(0u)));
+}
+)";
+
 // Diligent never switches on the Vulkan feature behind gl_ClipDistance. So the vertex stage
 // hands the distance on, and link_clipping() makes the fragment stage drop what is behind it.
 void carry_clip_distance(Stage& stage) {
@@ -705,14 +720,18 @@ Stage scan(Kind kind, std::string_view source) {
     resolve_conditions(stage);
     const std::string_view text = stage.masked;
     for (const auto& token : tokenize(text, 0, text.size())) {
-        const auto rename = [&](const char* name) {
-            stage.edits.push_back({token.begin, token.begin + token.text.size(), name});
+        const auto rename = [&](std::string_view name) {
+            stage.edits.push_back(
+                {token.begin, token.begin + token.text.size(), std::string(name)});
         };
         if (token.text == "gl_InstanceID") {
             stage.counts_instances = true;
             rename("gl_InstanceIndex");
         } else if (token.text == "gl_VertexID") {
             rename("gl_VertexIndex");
+        } else if (token.text == "unpackHalf2x16") {
+            stage.unpacks_half = true;
+            rename(unpack_half);
         }
     }
     carry_clip_distance(stage);
@@ -997,6 +1016,8 @@ std::string emit(const VulkanProgram& program, const Members& members, Stage& st
     for (const auto& edit : stage.edits)
         text.replace(edit.begin, edit.end - edit.begin, edit.text);
     text.insert(stage.header_end, declarations);
+    if (stage.unpacks_half)
+        text.insert(stage.header_end, unpack_half_source);
     if (stage.kind == Kind::Vertex)
         text += "\nvoid main() {\n    " + std::string(stage_main) +
                 "();\n    gl_Position.y = -gl_Position.y;\n}\n";

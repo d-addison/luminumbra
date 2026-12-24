@@ -170,6 +170,52 @@ TEST_F(RhiVulkanPass, TransparencyMasksGatherCoverage) {
     EXPECT_TRUE(vulkan->messages().empty()) << joined(vulkan->messages());
 }
 
+// The masked temporal resolve compares a stored depth with one it rounds again. If a compiler
+// drops the rounding, no history ever matches.
+TEST_F(RhiVulkanPass, KeepsRoundingToHalfPrecision) {
+    constexpr char vertex[] = "#version 450 core\n"
+                              "layout (location = 0) in vec3 aPos;\n"
+                              "void main() { gl_Position = vec4(aPos, 1.0); }\n";
+    constexpr char fragment[] =
+        "#version 450 core\n"
+        "layout (location = 0) out vec4 color;\n"
+        "void main() {\n"
+        "    float third = floor(gl_FragCoord.x) / 3.0;\n"
+        "    float rounded = unpackHalf2x16(packHalf2x16(vec2(third, 0.0))).x;\n"
+        // Every half but NaN, shared out over the pixels, must also come back as it was.
+        "    uint pixel = uint(gl_FragCoord.x) + 16u * uint(gl_FragCoord.y);\n"
+        "    float same = 1.0;\n"
+        "    for (uint bits = pixel; bits < 65536u; bits += 128u) {\n"
+        "        uint pair = bits | ((65535u - bits) << 16);\n"
+        "        bool nan = (bits & 0x7FFFu) > 0x7C00u || (~bits & 0x7FFFu) > 0x7C00u;\n"
+        "        if (!nan && packHalf2x16(unpackHalf2x16(pair)) != pair)\n"
+        "            same = 0.0;\n"
+        "    }\n"
+        "    color = vec4(rounded == third ? 1.0 : 0.0, same, 0.0, 1.0);\n"
+        "}\n";
+    Rhi::ResourceTable programs;
+    const auto program = programs.insert<Rhi::ResourceKind::Program>(1);
+    std::string error;
+    ASSERT_TRUE(draws->add_program(program, vertex, fragment, error)) << error;
+    const auto scene = output("scene");
+    ASSERT_TRUE(draws->graphics().draw_fullscreen({.program = program,
+                                                   .resources = registry,
+                                                   .target = scene,
+                                                   .width = width,
+                                                   .height = height,
+                                                   .geometry = quad,
+                                                   .state = Rhi::ClearColor{.set_viewport = true},
+                                                   .binding_exit = Rhi::BindingExit::Unbind,
+                                                   .textures = {}}))
+        << draws->last_refusal();
+    const auto color = vulkan_pixels(*drawn);
+    for (std::size_t i = 0; i < std::size_t{width} * height; ++i) {
+        EXPECT_EQ(color[i * 4], i % width % 3 == 0 ? 255 : 0) << i;
+        EXPECT_EQ(color[i * 4 + 1], 255) << i;
+    }
+    EXPECT_TRUE(vulkan->messages().empty()) << joined(vulkan->messages());
+}
+
 TEST_F(RhiVulkanPass, RefusesUnsupportedDrawsBeforeRecording) {
     GodRaysPass rays;
     rays.init_shader(LUMINUMBRA_SOURCE_ROOT);
