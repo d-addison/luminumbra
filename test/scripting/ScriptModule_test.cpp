@@ -371,10 +371,9 @@ TEST_F(ScriptModuleTest, AHostFaultStopsTheSessionInEveryKindOfWorld) {
             RefuseLongString() = false;
             EXPECT_EQ(ticked, 1u);
             const auto& fault = session.GetRegionSchedulerFault();
-            ASSERT_TRUE(fault.has_value());
-            EXPECT_NE(fault->message.find("Package 'camp', script 'burn'"), std::string::npos)
-                << fault->message;
-            EXPECT_NE(fault->message.find("out of memory"), std::string::npos) << fault->message;
+            const std::string message = fault ? fault->message : "no fault";
+            EXPECT_NE(message.find("Package 'camp', script 'burn'"), std::string::npos) << message;
+            EXPECT_NE(message.find("out of memory"), std::string::npos) << message;
             EXPECT_EQ(module->Failures("burn"), 0u) << "Peers do not share this failure";
             EXPECT_EQ(fire.rows(), before);
             EXPECT_EQ(Tick(session), 0u);
