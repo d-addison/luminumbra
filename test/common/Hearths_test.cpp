@@ -274,6 +274,60 @@ TEST(HearthsTest, HeavyRainNeedsAnOpenSky) {
     }
 }
 
+// Regional weather with a storm cell right above the origin.
+Luminumbra::Systems::WeatherSystem
+Sky(Luminumbra::Systems::WeatherCategory category, float sustained, float storm) {
+    namespace S = Luminumbra::Systems;
+    S::WeatherSystem weather(7);
+    weather.BindRegionalBackend(
+        [=](const Luminumbra::Vec3&) {
+            return S::WeatherSample{.category = category, .precip_intensity = sustained};
+        },
+        [] { return std::string(); });
+    S::StormCell cell;
+    cell.intensity = storm;
+    cell.lifetime_ticks = 240;
+    weather.PutRegionalStorm(cell);
+    return weather;
+}
+
+TEST(HearthsTest, OnlySustainedRainIsHeavy) {
+    using Luminumbra::Systems::WeatherCategory;
+    using Luminumbra::world::HearthRain;
+    const std::uint32_t heavy = Hearths::Rules().Tuning().heavy_rain_milli;
+    const auto rain = [](WeatherCategory category, float sustained, float storm) {
+        return HearthRain(Sky(category, sustained, storm), {});
+    };
+    EXPECT_EQ(rain(WeatherCategory::Rain, 0.6f, 0.0f), 600u);
+    EXPECT_EQ(rain(WeatherCategory::Rain, 0.6f, 0.3f), 900u) << "A storm adds to heavy rain";
+    EXPECT_EQ(rain(WeatherCategory::Rain, 0.6f, 1.0f), 1000u);
+    EXPECT_EQ(rain(WeatherCategory::Rain, 0.2f, 0.1f), 300u) << "and to light rain";
+    EXPECT_EQ(rain(WeatherCategory::Rain, 0.2f, 1.0f), heavy - 1);
+    EXPECT_EQ(rain(WeatherCategory::Clear, 0.0f, 1.0f), heavy - 1);
+    EXPECT_EQ(rain(WeatherCategory::Snow, 1.0f, 1.0f), 0u);
+
+    // Storm after storm for ten minutes against the same minutes of steady heavy rain.
+    for (const bool steady : {false, true}) {
+        Hearths hearths;
+        ASSERT_TRUE(hearths.Place({}, 1000, 4).ok());
+        for (int i = 0; i < 4; ++i)
+            ASSERT_TRUE(hearths.Add(1).ok());
+        ASSERT_TRUE(hearths.Light(1).ok());
+        const HearthWeatherSpan weather{.rain_milli =
+                                            steady ? rain(WeatherCategory::Rain, 0.6f, 0.0f)
+                                                   : rain(WeatherCategory::Rain, 0.2f, 1.0f)};
+        std::uint64_t tick = 0;
+        Pass(hearths, tick, weather, kMinute);
+        EXPECT_EQ(StateOf(hearths), FuelBedState::Burning);
+        Pass(hearths, tick, weather, kMinute / 2);
+        EXPECT_EQ(StateOf(hearths), steady ? FuelBedState::Wet : FuelBedState::Burning);
+        if (!steady) {
+            Pass(hearths, tick, weather, 9 * kMinute);
+            EXPECT_EQ(StateOf(hearths), FuelBedState::Burning);
+        }
+    }
+}
+
 TEST(HearthsTest, EveryStateSurvivesItsRecord) {
     for (const auto state : kStates) {
         SCOPED_TRACE(static_cast<int>(state));
@@ -431,8 +485,11 @@ protected:
     void SetUp() override {
         m_jobs.startup(1);
     }
-    std::unique_ptr<GameSession>
-    Session(Hearths* hearths, bool persistent = true, std::uint16_t rain = 0) {
+    std::unique_ptr<GameSession> Session(Hearths* hearths,
+                                         bool persistent = true,
+                                         std::uint16_t rain = 0,
+                                         Luminumbra::Systems::WeatherCategory category =
+                                             Luminumbra::Systems::WeatherCategory::Rain) {
         auto session = std::make_unique<GameSession>(
             Luminumbra::world::OwnerContinuationOptions{.owner_continuation = !persistent});
         session->SetRootPath(m_root.root_string());
@@ -444,8 +501,7 @@ protected:
             throw std::runtime_error(error);
         if (rain != 0) {
             Luminumbra::Systems::WeatherSchedule schedule;
-            schedule.phases = {
-                {.category = Luminumbra::Systems::WeatherCategory::Rain, .precipitation = rain}};
+            schedule.phases = {{.category = category, .precipitation = rain}};
             if (!session->SetWeatherSchedule(schedule))
                 throw std::runtime_error("The weather was refused");
         }
@@ -525,6 +581,22 @@ TEST_F(HearthSessionTest, RainReachesOnlyAnOpenHearth) {
     EXPECT_EQ(hearths.Find(1)->weather.rain_milli, 1000u);
     EXPECT_GT(hearths.Find(1)->bed.slots[0].log.moisture, 0u);
     EXPECT_EQ(hearths.Find(2)->bed.slots[0].log.moisture, 0u);
+}
+
+TEST_F(HearthSessionTest, ScheduledRainPutsAFireOutInTheWindowAndSnowDoesNot) {
+    using Luminumbra::Systems::WeatherCategory;
+    for (const auto category : {WeatherCategory::Rain, WeatherCategory::Snow}) {
+        Hearths hearths;
+        auto session = Session(&hearths, false, 39321, category); // 0.6
+        for (const auto* line : {"hearth.place 0 0 0", "hearth.add 1", "hearth.light 1"})
+            Command(*session, line);
+        Tick(*session, 60 * 30);
+        EXPECT_EQ(StateOf(hearths), FuelBedState::Burning);
+        Tick(*session, 30 * 30);
+        const bool snow = category == WeatherCategory::Snow;
+        EXPECT_EQ(StateOf(hearths), snow ? FuelBedState::Burning : FuelBedState::Wet);
+        EXPECT_EQ(hearths.Find(1)->weather.rain_milli, snow ? 0u : 600u);
+    }
 }
 
 TEST_F(HearthSessionTest, SavesHoldEveryStateAndNewWorldsHaveNoFire) {

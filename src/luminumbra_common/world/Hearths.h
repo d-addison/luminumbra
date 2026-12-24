@@ -24,6 +24,10 @@
 #include <string_view>
 #include <vector>
 
+namespace Luminumbra::Systems {
+class WeatherSystem;
+}
+
 namespace Luminumbra::world {
 
 inline constexpr std::size_t kWoodpileLogs = 8;
@@ -40,6 +44,10 @@ struct Hearth {
     [[nodiscard]] glm::vec3 Position() const;
     [[nodiscard]] std::size_t PileLogs() const;
 };
+
+// The rain a fire feels, 0..1000. Only sustained rain can be heavy enough to put a fire out.
+// Storm cells add to it, but over lighter rain their sum stays just below that.
+[[nodiscard]] std::uint32_t HearthRain(const Systems::WeatherSystem& weather, const glm::vec3& at);
 
 // Weather that held for a number of ticks.
 struct HearthWeatherSpan {
@@ -87,7 +95,7 @@ public:
     static constexpr std::string_view kComponent = "engine.hearth";
     // The scoped revision of everything a hearth does. Raise it when the record or any rule
     // or tuning number changes, so that saves and peers with a fire refuse the other build.
-    static constexpr std::uint32_t kComponentVersion = 1;
+    static constexpr std::uint32_t kComponentVersion = 2;
 
     // Reserves all storage, so restoring never allocates.
     Hearths();

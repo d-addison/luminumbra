@@ -100,8 +100,10 @@ The component version is the revision of the whole feature. Raise it when the
 record, a rule or a `FuelBedTuning` value changes. Another version then refuses
 a world that holds a hearth instead of continuing it differently.
 
-Hearths burn once per tick under the regional rain and the ground wind above
-them. Ticks that were skipped pass under the weather each hearth last had, and
+Hearths burn once per tick under the rain and the ground wind above them.
+Whether the rain is heavy depends on sustained rain alone: the regional front
+or a weather schedule. Storm cells last seconds, so they add to the rain but
+cannot make light rain heavy. Snow does not count. Ticks that were skipped pass under the weather each hearth last had, and
 only the newest tick uses the new sample. The host decides how open the sky is;
 the engine does not measure roofs.
 

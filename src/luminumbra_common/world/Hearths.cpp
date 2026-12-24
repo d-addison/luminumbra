@@ -112,19 +112,15 @@ const char* Decode(const ComponentRecord& record, Hearth& hearth) {
 
 HearthWeatherSpan SampleWeather(const GameSession& session, const glm::vec3& at) {
     const Vec3 position(at.x, at.y, at.z);
-    float rain = 0.0f;
+    const auto* weather = session.GetWeatherSystem();
+    const std::uint32_t rain = weather ? HearthRain(*weather, at) : 0;
     Vec2 wind(0.0f);
-    if (const auto* weather = session.GetWeatherSystem()) {
-        // Snow does not wet the wood, as it does not wet the ground.
-        if (weather->CategoryAt(position) != Systems::WeatherCategory::Snow)
-            rain = weather->PrecipitationAt(position);
-    }
     if (session.ActiveRegionsEnabled())
         wind = session.SampleRegionalWind(position, Systems::WindLayer::Ground);
     else if (const auto* field = session.GetWindFieldSystem())
         wind = field->SampleWind(position, Systems::WindLayer::Ground);
-    const auto fixed = sim::QuantizeFuelBedEnvironment(rain, 1.0f, glm::vec2(wind.x, wind.y));
-    return {fixed.rain_milli, fixed.wind_cm_s, 1};
+    const auto fixed = sim::QuantizeFuelBedEnvironment(0.0f, 1.0f, glm::vec2(wind.x, wind.y));
+    return {rain, fixed.wind_cm_s, 1};
 }
 
 using Action = HearthResult (Hearths::*)(std::uint32_t);
@@ -207,6 +203,16 @@ HearthResult FromBed(const sim::FuelBedResult& result, std::uint32_t id) {
 }
 
 } // namespace
+
+std::uint32_t HearthRain(const Systems::WeatherSystem& weather, const glm::vec3& at) {
+    const auto rain = weather.RainAt(Vec3(at.x, at.y, at.z));
+    const auto milli = [](float value) {
+        return sim::QuantizeFuelBedEnvironment(value, 0.0f, glm::vec2(0.0f)).rain_milli;
+    };
+    const std::uint32_t heavy = Hearths::Rules().Tuning().heavy_rain_milli;
+    const std::uint32_t total = milli(rain.total);
+    return milli(rain.sustained) >= heavy ? total : (std::min)(total, heavy - 1);
+}
 
 glm::vec3 Hearth::Position() const {
     return glm::vec3(static_cast<float>(position_mm[0]),
