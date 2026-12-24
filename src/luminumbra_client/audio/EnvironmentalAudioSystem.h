@@ -237,6 +237,7 @@ private:
     void UpdateDayNightBeds(const glm::vec3& listenerPosition, float dt);
     [[nodiscard]] const Materials::PhysicalMaterialRegistry* ActiveMaterialRegistry() const;
     void ApplyReverbParameters(const Audio::AcousticReverbParameters& params);
+    void PublishReverb();
     AudioEnvironment CreateEnvironmentProfile(AudioEnvironmentType type);
 
     MiniaudioManager* m_audioManager;
@@ -264,6 +265,7 @@ private:
     std::optional<Materials::PhysicalMaterialRegistry> m_loadedMaterialRegistry;
     const Materials::PhysicalMaterialRegistry* m_externalMaterialRegistry = nullptr;
     Audio::AcousticReverbParameters m_acousticReverb{};
+    bool m_useAcousticReverb = false;
 
     // day/night bed crossfade state + the two configured bed events.
     DayNightState m_dayNight;

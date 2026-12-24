@@ -202,8 +202,8 @@ def repository_edges(tree):
 SDK = runpy.run_path(str(ROOT / "test/sdk/test_installed_sdk.py"))
 HOSTS = "test/sdk/runtime_hosts/"
 SYSTEM_HEADERS = frozenset("""
-    algorithm array charconv cmath cstddef cstdint deque functional iostream iterator limits
-    map optional set span sstream stdexcept type_traits
+    algorithm array bit charconv cmath cstddef cstdint deque functional iomanip iostream iterator limits
+    locale map optional set span sstream stdexcept type_traits
     stdbool.h stdint.h string string_view unordered_map unordered_set utility variant vector
 """.split())
 CONTENT_PATH = re.compile(r'["\'](?:[^"\'\n]*/)?(?:assets|config|content|data|game-assets|parts-library|res|worlds)/|'
@@ -275,6 +275,10 @@ class EngineGameBoundary(unittest.TestCase):
                 (SDK["CORE"] + "ModuleRegistry.h", '#ifdef _WIN32\n#include "../game/PhotoMode.h"\n#endif',
                  "forbidden SDK include"),
                 (SDK["CORE"] + "LifecycleGraph.h", '#include "ConfigSchema.json"', "forbidden SDK include"),
+                (SDK["CORE"] + "ConfigRegistry.h", '#include "SystemConfigRegistry.gen.h"',
+                 "forbidden SDK include"),
+                (SDK["CORE"] + "AuthorityContributor.h", '#include <nlohmann/json_fwd.hpp>',
+                 "forbidden SDK include"),
                 ("tools/sdk/CMakeLists.txt", "target_link_libraries(luminumbra_runtime PRIVATE luminumbra_common)",
                  "unexpected SDK sources or links"),
                 (HOSTS + "CMakeLists.txt", "target_link_libraries(headless PRIVATE game)", "unexpected SDK sources or links"),

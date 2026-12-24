@@ -2,7 +2,8 @@
 #include "../../luminumbra_common/systems/PhysicsSystem.h"
 #include "AudioSpatialCluster.h"
 #include "app/WorldContentKit.h"
-#include "audio/EnvironmentalAudioModel.h" // pure reverb-proxy param mapping
+#include "audio/DiffuseReverb.h"
+#include "audio/EnvironmentalAudioModel.h"
 #include "audio/PropAudio.h"
 #include "core/Log.h"
 #include "luminumbra_common/core/CaptureContentPaths.h"
@@ -138,10 +139,10 @@ ma_result InitSoundFromFile(ma_engine* engine,
     return result;
 }
 
-template<class Node>
+template<ma_uint32 Flags = MA_NODE_FLAG_PASSTHROUGH, class Node>
 bool InitStereoNode(ma_engine* engine, Node& node) {
     static_assert(std::is_standard_layout_v<Node> && offsetof(Node, node) == 0);
-    static const ma_node_vtable table{Node::Process, nullptr, 1, 1, MA_NODE_FLAG_PASSTHROUGH};
+    static const ma_node_vtable table{Node::Process, nullptr, 1, 1, Flags};
     auto config = ma_node_config_init();
     const ma_uint32 channels = 2;
     config.vtable = &table;
@@ -449,48 +450,36 @@ void MiniaudioManager::ReapAmbientBeds() {
     }
 }
 
-// miniaudio's delay node scales the delay input and output. It has no
-// separate dry path. Keep the direct signal audible from the first frame,
-// including when the biome asks for zero reflections.
+// Only the callback header needs to be pointer-interconvertible with ma_node_base.
 struct MiniaudioManager::ReverbNode {
-    ma_node_base node{};
-    const ma_allocation_callbacks* hooks = nullptr;
-    static constexpr auto kFrames =
-        static_cast<std::size_t>(AudioModel::kReverbProxyDelayMs * kSampleRate / 1000);
-    std::array<std::array<float, 2>, kFrames> history{};
-    std::size_t cursor = 0;
-    std::atomic<float> wet{}, dry{}, feedback{};
-    // A weather change must not step the gain of the entire ambient bus.
-    AudioModel::SampleRamp<kPeriodFrames> wetMix, dryMix{1.f}, echoGain;
+    struct Callback {
+        ma_node_base node{};
+        Audio::DiffuseReverb* stage = nullptr;
 
-    void Set(AudioModel::ReverbProxyParams params) {
-        wet.store(params.wet, std::memory_order_relaxed);
-        dry.store(params.dry, std::memory_order_relaxed);
-        feedback.store(params.feedback, std::memory_order_relaxed);
-    }
-
-    static void
-    Process(ma_node* node, const float**, ma_uint32*, float** output, ma_uint32* frames) {
-        auto& room = *static_cast<ReverbNode*>(node);
-        room.wetMix.Set(room.wet.load(std::memory_order_relaxed));
-        room.dryMix.Set(room.dry.load(std::memory_order_relaxed));
-        room.echoGain.Set(room.feedback.load(std::memory_order_relaxed));
-        auto* samples = output[0];
-        for (ma_uint32 i = 0; i < *frames; ++i, samples += 2) {
-            const AudioModel::ReverbProxyParams params{
-                room.wetMix.Next(), room.dryMix.Next(), room.echoGain.Next()};
-            auto& echo = room.history[room.cursor];
-            for (std::size_t channel = 0; channel < 2; ++channel) {
-                samples[channel] =
-                    AudioModel::StepReverbProxySample(samples[channel], echo[channel], params);
-            }
-            room.cursor = (room.cursor + 1) % kFrames;
+        static void Process(ma_node* node,
+                            const float** input,
+                            ma_uint32* available,
+                            float** output,
+                            ma_uint32* frames) {
+            auto& callback = *static_cast<Callback*>(node);
+            const auto consumed = std::min(*available, *frames);
+            const std::size_t samples = 2u * static_cast<std::size_t>(*frames);
+            const std::size_t copied = 2u * static_cast<std::size_t>(consumed);
+            if (copied != 0)
+                std::copy_n(input[0], copied, output[0]);
+            std::fill(output[0] + copied, output[0] + samples, 0.0f);
+            *available = consumed;
+            callback.stage->process({output[0], samples});
         }
-    }
+    };
+
+    Audio::DiffuseReverb stage{kSampleRate, {.bypass = true}};
+    Callback callback{{}, &stage};
+    const ma_allocation_callbacks* hooks = nullptr;
 
     ~ReverbNode() {
         if (hooks)
-            ma_node_uninit(&node, hooks);
+            ma_node_uninit(&callback.node, hooks);
     }
 };
 
@@ -550,6 +539,20 @@ bool MiniaudioManager::Init(EngineInitializer initialize_engine) {
     init_group(m_ambientGroup, m_sfxGroup.get(), "ambient");
     init_group(m_eventsGroup, m_sfxGroup.get(), "events");
     init_group(m_uiGroup, m_sfxGroup.get(), "ui");
+    // Prepare all room storage on the control thread before starting voices.
+    // Keep user gain and ducking upstream of the response.
+    if (m_ambientGroup) {
+        auto room = std::make_unique<ReverbNode>();
+        if (InitStereoNode<MA_NODE_FLAG_CONTINUOUS_PROCESSING>(m_engine.get(), room->callback)) {
+            room->hooks = &m_engine->allocationCallbacks;
+            ma_node* downstream = m_sfxGroup ? static_cast<ma_node*>(m_sfxGroup.get())
+                                             : ma_engine_get_endpoint(m_engine.get());
+            auto* node = &room->callback.node;
+            if (ma_node_attach_output_bus(node, 0, downstream, 0) == MA_SUCCESS &&
+                ma_node_attach_output_bus(m_ambientGroup.get(), 0, node, 0) == MA_SUCCESS)
+                m_reverbNode = std::move(room);
+        }
+    }
 
     m_ducker.Reset();
     m_hasLastUpdateTime = false;
@@ -803,7 +806,7 @@ void MiniaudioManager::Shutdown() {
         uninit_group(m_eventsGroup);
         uninit_group(m_uiGroup);
         uninit_group(m_sfxGroup);
-        // the reverb-proxy delay node dies AFTER the groups (its only
+        // the diffuse reverb node dies AFTER the groups (its only
         // input was the ambient group, already detached above), BEFORE the engine.
         m_reverbNode.reset();
         m_ducker.Reset();
@@ -1323,33 +1326,41 @@ void MiniaudioManager::UpdateAudioOcclusion(AudioEventHandle handle, float occlu
 }
 
 void MiniaudioManager::SetGlobalReverb(float wet, float dry, float decay) {
-    m_reverbParameters.wet = std::clamp(wet, 0.0f, 1.0f);
-    m_reverbParameters.dry = std::clamp(dry, 0.0f, 1.0f);
-    m_reverbParameters.decay = std::max(0.0f, decay);
-    if (!m_engine || !m_ambientGroup)
-        return;
-    const auto params = AudioModel::ReverbProxyFromParams(wet, dry, decay);
-    if (m_reverbNode) {
-        m_reverbNode->Set(params);
-        return;
-    }
+    decay = std::max(0.0f, decay);
+    SetGlobalReverb(
+        Audio::DiffuseReverbParams{.wet = wet, .dry = dry, .rt60 = {decay, decay, decay}});
+}
 
-    auto room = std::make_unique<ReverbNode>();
-    if (!InitStereoNode(m_engine.get(), *room))
-        return;
-    room->hooks = &m_engine->allocationCallbacks;
-    room->Set(params);
-    // Keep user gain and ducking upstream of the room response.
-    ma_node* downstream = m_sfxGroup ? static_cast<ma_node*>(m_sfxGroup.get())
-                                     : ma_engine_get_endpoint(m_engine.get());
-    if (ma_node_attach_output_bus(&room->node, 0, downstream, 0) == MA_SUCCESS &&
-        ma_node_attach_output_bus(m_ambientGroup.get(), 0, &room->node, 0) == MA_SUCCESS)
-        m_reverbNode = std::move(room);
+void MiniaudioManager::SetGlobalReverb(const Audio::DiffuseReverbParams& params) {
+    m_reverbParameters = {};
+    m_reverbParameters.wet = params.bypass ? 0.0f : std::clamp(params.wet, 0.0f, 1.0f);
+    m_reverbParameters.dry = params.bypass ? 1.0f : std::clamp(params.dry, 0.0f, 1.0f);
+    m_reverbParameters.rt60_bands = params.rt60;
+    m_reverbParameters.decay =
+        0.25f * params.rt60[0] + 0.50f * params.rt60[1] + 0.25f * params.rt60[2];
+    m_reverbParameters.pre_delay_ms = 25.0f * std::clamp(params.size, 0.0f, 1.0f);
+    m_reverbParameters.hf_damping = std::clamp(params.damping, 0.0f, 1.0f);
+    if (m_reverbNode)
+        m_reverbNode->stage.set_parameters(params);
 }
 
 void MiniaudioManager::SetGlobalReverb(const Audio::AcousticReverbParameters& params) {
     m_reverbParameters = params;
-    SetGlobalReverb(params.wet, params.dry, params.decay);
+    m_reverbParameters.wet = std::clamp(params.wet, 0.0f, 1.0f);
+    m_reverbParameters.dry = std::clamp(params.dry, 0.0f, 1.0f);
+    m_reverbParameters.decay = std::max(0.0f, params.decay);
+    // Keep the full estimate on the control thread. The DSP crossfades between
+    // immediate and 25 ms taps and accepts only the numeric room controls.
+    // An estimated room already includes high-frequency absorption in its bands,
+    // so only authored damping may shorten the high band further.
+    if (m_reverbNode) {
+        m_reverbNode->stage.set_parameters(
+            {.wet = m_reverbParameters.wet,
+             .dry = m_reverbParameters.dry,
+             .size = params.pre_delay_ms / 25.0f,
+             .damping = params.from_override ? params.hf_damping : 0.0f,
+             .rt60 = params.rt60_bands});
+    }
 }
 
 void MiniaudioManager::PlayAmbientLoop(const AudioEventID& eventID,

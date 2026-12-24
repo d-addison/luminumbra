@@ -1220,7 +1220,7 @@ target_link_libraries(host PRIVATE Luminumbra::Runtime Luminumbra::SimulationClo
 | --- | --- |
 | `Luminumbra::ABI` | C plugin procedure tables and the inline C++ body feature helper |
 | `Luminumbra::ModuleContracts` | C++20 declarations under `luminumbra/modules/` |
-| `Luminumbra::Runtime` | `ModuleRegistry`, `PhaseScheduler`, execution traces and the inline behavior helpers |
+| `Luminumbra::Runtime` | Module lifecycle, phase scheduling, execution traces, configuration and authority registration, and the inline behavior helpers |
 | `Luminumbra::SimulationClock` | Fixed ticks and the ordered queue in `luminumbra/core/OrderedEventBus.h` |
 | `Luminumbra::Commands` | Typed local and tick-queued commands via `luminumbra/core/CommandRegistry.h` |
 | `Luminumbra::Fields` | Optional integer grids in `luminumbra/core/FieldService.h` |
@@ -1248,6 +1248,36 @@ headless and X11 hosts and uses `xvfb-run` for window creation and pixel readbac
 Use `--surface` for the display-free check with commands and fields omitted.
 Both checks relocate the SDK, delete the producer, build the selected hosts
 and remove the installation before running each executable twice.
+
+### Register configuration and authority
+
+Link `Luminumbra::Runtime` and include `luminumbra/modules/ConfigRegistry.h`
+and `luminumbra/modules/AuthorityContributor.h`. The host owns the schema,
+resolved values, metadata format and required module identities.
+
+Register keys with `Luminumbra::ConfigRegistry::RegisterKey` before their
+parameters. Key positions range from 0 through 31 and parameter positions
+from 0 through 63 across all owners. Each parameter names its owner by key
+position. A collision returns false and retains the earlier registration.
+Pass a `ConfigRegistry::ParamRange` to `RegisterParam` to declare inclusive
+bounds and a unit. A value outside the bounds or NaN is refused, never clamped.
+`FindParamRange` returns the declaration. Ranges and units stay out of the
+canonical bytes and the hash.
+`SerializeCanonical()` emits enabled hashed keys in position order, with
+each key's parameters in position order. `ComputeSubHash()` returns an empty
+string when no such keys are enabled. In the composed game,
+`SystemConfig::CreateConfigRegistry()` supplies a snapshot with the generated
+positions already occupied. Extending it leaves the session identity unchanged.
+
+Use `Luminumbra::AuthorityContributorRegistry<Metadata>` with a host-owned
+staging type. Register canonical state with `Register` or bind a metadata
+adapter to its versioned module ID with `RegisterMetadata`. Keep contributors
+alive through capture. Start the module graph before calling `WriteMetadata`
+or `RestoreMetadata` with the format's required IDs. Both validate the whole
+set before invoking adapters. Restore prepares every adapter before committing
+any changes. The game retains its JSON projection and clock hash slot through
+the persistence adapter. Additional composite state belongs in
+`AuthorityRuntimeHashes::contributors`.
 
 ### Host a headless game session {#sdk-session-host}
 

@@ -4294,7 +4294,13 @@ void RenderPipeline::execute_stage_lighting(const Camera& camera) {
     begin_gpu_pass_timer(GpuTimerPass::Lighting);
     // G-buffer establishes depth testing; plant/decal stages retain or restore it,
     // SSAO only changes bindings, and diagnostic replay restores its entry state.
-    const LightingPass::CallerState caller{.depth_test_enabled = true};
+    LightingPass::CallerState caller{.depth_test_enabled = true};
+    if (m_frame_lighting_ctx.far_world_ladder && !m_far_world_paired) {
+        caller.terrain = &m_far_world->TerrainCoverage();
+        // Use the clock-derived geometric sun. The atmosphere LUT can still be
+        // displaying a previous frame while the next sky view is in flight.
+        caller.sun_travel = ComputeSunGeometry(m_timeOfDay, m_seasonSunDeclination).direction;
+    }
     const bool sky_replaces_color = m_cloud_quality > 0 && m_halfres_cloud.fbo &&
                                     m_cloud_composite_shader && m_cloud_composite_shader->IsValid();
     m_lighting_pass->execute(m_frame_lighting_ctx, caller, sky_replaces_color);
@@ -5196,8 +5202,16 @@ bool RenderPipeline::apply_graphics(const luminumbra::core::ResolvedGraphics& re
     const auto previous = graphics_runtime_config();
     if (!resize_graphics_targets(config.render_scale, static_cast<u32>(config.shadow_resolution)))
         return false;
-    m_shadow_pass->set_cascade_update_intervals(
-        resolved.values.shadow_cascade_update_interval_frames);
+    // Preserve historical selections and any explicit non-default interval table.
+    auto intervals = resolved.values.shadow_cascade_update_interval_frames;
+    if (resolved.preset_revision == luminumbra::core::kGraphicsPresetRevision &&
+        intervals == ShadowCascadeSchedule::kEveryFrame) {
+        if (resolved.base_preset == luminumbra::core::GraphicsPreset::Low)
+            intervals = {1, 2, 4, 4};
+        else if (resolved.base_preset == luminumbra::core::GraphicsPreset::Medium)
+            intervals = {1, 1, 2, 2};
+    }
+    m_shadow_pass->set_cascade_update_intervals(intervals);
     m_shadow_pass->set_tree_casters_enabled(TreeCastersForPreset(resolved.base_preset));
     m_sky_lut.discard_pending_readback();
     m_foliage_pass->set_enabled(config.grass_enabled);

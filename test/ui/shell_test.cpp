@@ -3,11 +3,13 @@
 #include "core/SystemConfig.h"
 #include "debug/PresetParameters.h"
 #include "ui/core/Parameter.h"
+#include "ui/core/ScreenRegistry.h"
 #include "ui/core/ScreenStack.h"
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
 #include <set>
+#include <string_view>
 
 using namespace Luminumbra::Client;
 namespace {
@@ -56,13 +58,84 @@ void CheckSchema(const std::vector<UI::Parameter>& schema) {
     }
 }
 
+LumStrView ScreenText(std::string_view value) {
+    return {value.data(), value.size()};
+}
+
+TEST(Shell, MountedScreenAbiCopiesDataAndRejectsInvalidRegistrations) {
+    UI::ScreenRegistry screens("assets");
+    EXPECT_TRUE(screens.Widgets().List().empty());
+    EXPECT_TRUE(screens.DocumentPath("main_menu.rml").empty());
+    EXPECT_FALSE(screens.RegisterMount("../tools", "panels"));
+    EXPECT_FALSE(screens.RegisterMount("tools", "../panels"));
+    ASSERT_TRUE(screens.RegisterMount("tools", "panels"));
+    EXPECT_FALSE(screens.RegisterMount("tools", "alternate"));
+    const auto registrar = screens.Registrar();
+    ASSERT_NE(registrar.register_screen, nullptr);
+    EXPECT_EQ(registrar.register_screen(nullptr, nullptr), LUM_STATUS_ERROR);
+    std::string name = "inspector";
+    std::string field = "search";
+    const LumStrView element = ScreenText(field);
+    LumUiScreenDesc desc{};
+    desc.id = ScreenText(name);
+    desc.document = ScreenText("debug/details.rml");
+    desc.mount = ScreenText("tools");
+    desc.first_focus = element;
+    desc.back = ScreenText("home");
+    desc.title = ScreenText("Inspect");
+    desc.element_count = 1;
+    desc.elements = &element;
+    const auto add = [&] {
+        return registrar.register_screen(registrar.host, &desc);
+    };
+    EXPECT_EQ(add(), LUM_STATUS_ERROR);
+    desc.struct_size = sizeof(desc);
+    desc.elements = nullptr;
+    EXPECT_EQ(add(), LUM_STATUS_ERROR);
+    desc.elements = &element;
+    desc.title = {nullptr, 10};
+    EXPECT_EQ(add(), LUM_STATUS_ERROR);
+    desc.title = ScreenText("Inspect");
+    desc.mount = ScreenText("unknown");
+    EXPECT_EQ(add(), LUM_STATUS_ERROR);
+    desc.mount = ScreenText("tools");
+    for (const auto* bad :
+         {"", "a.rcss", "/a.rml", "C:/a.rml", "../a.rml", "a/../b.rml", R"(a\b.rml)", "a//b.rml"}) {
+        desc.document = ScreenText(bad);
+        EXPECT_EQ(add(), LUM_STATUS_ERROR) << bad;
+    }
+    EXPECT_TRUE(screens.Widgets().List().empty());
+    desc.document = ScreenText("debug/details.rml");
+    ASSERT_EQ(add(), LUM_STATUS_OK);
+    EXPECT_EQ(add(), LUM_STATUS_ERROR);
+    name.front() = 'X';
+    field.front() = 'X';
+    const auto* registered = screens.Widgets().Find("inspector");
+    ASSERT_NE(registered, nullptr);
+    EXPECT_EQ(registered->title, "Inspect");
+    EXPECT_EQ(registered->first_focus, "search");
+    EXPECT_EQ(registered->elements, std::vector<std::string>{"search"});
+    EXPECT_EQ(registered->back, "home");
+    const auto url = screens.DocumentPath("inspector");
+    EXPECT_EQ(screens.ResolveFile(url), std::filesystem::path("assets/panels/debug/details.rml"));
+    EXPECT_TRUE(screens.ResolveFile("ui-mounts/tools/../a.rml").empty());
+    EXPECT_TRUE(screens.ResolveFile("ui-mounts/missing/a.rml").empty());
+    screens.Shutdown();
+    EXPECT_TRUE(screens.Widgets().List().empty());
+    EXPECT_TRUE(screens.ResolveFile(url).empty());
+    EXPECT_TRUE(screens.DocumentPath("inspector").empty());
+    EXPECT_TRUE(screens.RegisterMount("tools", "other"));
+}
+
 TEST(Shell, SettingsSchemaAndRoutes) {
-    Debug::DeveloperBindings bindings;
-    Debug::DeveloperWidgetRegistry registry(bindings);
-    App::RegisterGameScreens(registry);
+    UI::ScreenRegistry documents("assets");
+    ASSERT_TRUE(App::RegisterGameScreens(documents));
+    auto& registry = documents.Widgets();
     ASSERT_EQ(registry.List().size(), 10u);
     for (const auto& def : registry.List()) {
         ASSERT_EQ(registry.Find(def.id), &def);
+        EXPECT_EQ(documents.ResolveFile(documents.DocumentPath(def.id)),
+                  std::filesystem::path("assets/data/ui") / def.id);
         EXPECT_FALSE(def.category.empty());
         EXPECT_FALSE(def.description.empty());
         EXPECT_FALSE(def.icon.empty());

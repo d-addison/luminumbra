@@ -11,6 +11,7 @@
 //   * the delay-line reverb PROXY mapping is stable (feedback strictly < 1).
 #include <gtest/gtest.h>
 
+#include "LegacyReverbProxy.h"
 #include "luminumbra_client/audio/EnvironmentalAudioModel.h"
 
 #include <cmath>

@@ -4,13 +4,39 @@
 #include <luminumbra/core/CommandRegistry.h>
 #include <luminumbra/core/FieldService.h>
 #include <luminumbra/core/OrderedEventBus.h>
+#include <luminumbra/modules/AuthorityContributor.h>
+#include <luminumbra/modules/ConfigRegistry.h>
 
 #include <string>
+#include <string_view>
 
 namespace {
 namespace Commands = Luminumbra::Commands;
 
 namespace core = luminumbra::core;
+
+class MachineSnapshot final : public Luminumbra::IAuthorityStateContributor {
+public:
+    std::string_view contributor_id() const noexcept override {
+        return "machine";
+    }
+    std::string_view canonical_state() const noexcept override {
+        return "A";
+    }
+};
+
+bool RegisterMachine() {
+    Luminumbra::ConfigRegistry config;
+    const MachineSnapshot snapshot;
+    Luminumbra::AuthorityContributorRegistry<> contributors;
+    return config.RegisterKey(
+               {3, "machine", Luminumbra::ConfigRegistry::Residency::Hashed, true}) &&
+           config.RegisterParam({2, 3, "charge", 1.0f}) &&
+           config.SerializeCanonical() == "config:v1:machine:en=1;charge=1;" &&
+           contributors.Register(snapshot) && !contributors.Register(snapshot) &&
+           snapshot.ComputeHash() == "af63fc4c860222ec" &&
+           contributors.SerializeCanonicalState().ends_with("A");
+}
 
 struct Machine {
     float charge = 1;
@@ -111,7 +137,7 @@ struct Console {
 } // namespace
 
 int main() {
-    if (!RunMachine())
+    if (!RegisterMachine() || !RunMachine())
         return 7;
     Console console;
     Commands::Definition read;

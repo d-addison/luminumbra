@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include <nlohmann/json_fwd.hpp>
 
@@ -34,6 +35,7 @@ struct WorldClockAuthority {
         ModuleRegistry modules;
         AuthorityContributorRegistry contributors;
         Register(*adapter, modules, contributors);
+        Start(modules);
         return contributors.RestoreMetadata(modules, kRequiredModules, metadata, error);
     }
     static void WriteMetadata(const world::WorldClock& clock, nlohmann::json& metadata) {
@@ -42,6 +44,7 @@ struct WorldClockAuthority {
         ModuleRegistry modules;
         AuthorityContributorRegistry contributors;
         Register(*adapter, modules, contributors);
+        Start(modules);
         if (!contributors.WriteMetadata(modules, kRequiredModules, metadata)) {
             throw std::invalid_argument("required world clock module unavailable");
         }
@@ -52,23 +55,34 @@ struct WorldClockAuthority {
         ModuleRegistry modules;
         AuthorityContributorRegistry contributors;
         Register(*adapter, modules, contributors);
+        Start(modules);
         return std::string(
             contributors.LegacyCanonicalState(modules, kRequiredModules, kContributorId));
     }
 
-private:
+    // Compose with other modules before the host starts its graph. The caller owns
+    // the snapshot adapter and must retain it until the operation completes.
     static void Register(IAuthorityMetadataContributor& adapter,
                          ModuleRegistry& modules,
-                         AuthorityContributorRegistry& contributors) {
-        if (modules.register_module({.id = std::string(kModuleId),
+                         AuthorityContributorRegistry& destination) {
+        auto contributors = destination;
+        if (adapter.contributor_id() != kContributorId ||
+            !contributors.RegisterMetadata(adapter, kModuleId) ||
+            modules.register_module({.id = std::string(kModuleId),
                                      .provides = {},
                                      .requires_services = {},
                                      .startup = nullptr,
                                      .shutdown = nullptr,
-                                     .context = nullptr}) != ModuleResult::Ok ||
-            !contributors.RegisterMetadata(adapter, kModuleId) ||
-            modules.startup() != ModuleResult::Ok) {
+                                     .context = nullptr}) != ModuleResult::Ok) {
             throw std::invalid_argument("world clock authority registration failed");
+        }
+        destination = std::move(contributors);
+    }
+
+private:
+    static void Start(ModuleRegistry& modules) {
+        if (modules.startup() != ModuleResult::Ok) {
+            throw std::invalid_argument("world clock authority startup failed");
         }
     }
 };
