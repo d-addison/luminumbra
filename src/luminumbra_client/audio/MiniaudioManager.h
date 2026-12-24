@@ -3,6 +3,7 @@
 #include "audio/AcousticEnvironmentEstimator.h"
 #include "audio/AcousticOcclusion.h"
 #include "audio/AudioAcceptance.h"
+#include "audio/DiffuseReverb.h"
 #include "audio/IAudioManager.h"
 #include "audio/MixerModel.h"
 #include <array>
@@ -209,6 +210,7 @@ public:
     void SetWindParameters(const glm::vec3& direction, float strength);
     void UpdateAudioOcclusion(AudioEventHandle handle, float occlusion_factor);
     void SetGlobalReverb(float wet, float dry, float decay);
+    void SetGlobalReverb(const Audio::DiffuseReverbParams& params);
     void SetGlobalReverb(const Audio::AcousticReverbParameters& params);
     [[nodiscard]] const Audio::AcousticReverbParameters& CurrentReverbParameters() const {
         return m_reverbParameters;
@@ -223,6 +225,18 @@ public:
                                      AudioEventHandle handle,
                                      const glm::vec3& position,
                                      float scale) override;
+
+    // Non-positional beds share the ambient bus, independently of spatial loops with
+    // the same bank key. Zero fades out. Release forces a fresh start after silence
+    // even when the next world requests the same key before the fade finishes.
+    void SetAmbientBedTarget(const AudioEventID& event, float gain);
+    void ReleaseAmbientBed(const AudioEventID& event);
+    [[nodiscard]] std::size_t AmbientBedCount() const {
+        return m_ambientBeds.size();
+    }
+    [[nodiscard]] std::uint64_t PlaybackRevision() const {
+        return m_playbackRevision;
+    }
 
     // Spatial Audio Clustering Integration
     void SetPhysicsSystem(::Luminumbra::Systems::PhysicsSystem* physics_system);
@@ -372,6 +386,7 @@ private:
     std::unique_ptr<ma_sound_group> m_ambientGroup;
     std::unique_ptr<ma_sound_group> m_eventsGroup;
     std::unique_ptr<ma_sound_group> m_uiGroup;
+    float m_masterVolume = 1.0f;
     float m_sfxVolume = 1.0f;     // user.audio_sfx
     float m_ambientVolume = 1.0f; // authored ambient-bus gain (pre-duck)
     float m_eventsVolume = 1.0f;
@@ -394,12 +409,17 @@ private:
     AudioEnvironment m_currentEnvironment{};
     std::unordered_map<AudioEventID, AudioEventHandle> m_ambientSounds;
 
+    struct AmbientBedVoice;
+    std::unique_ptr<AmbientBedVoice> StartAmbientBed(const AudioEventID& event, float gain);
+    void ReapAmbientBeds();
+    std::unordered_map<AudioEventID, std::unique_ptr<AmbientBedVoice>> m_ambientBeds;
+    std::uint64_t m_playbackRevision = 0;
+
     // Wind system
-    std::unique_ptr<ma_sound> m_windSound;
     glm::vec3 m_windDirection = {1.0f, 0.0f, 0.0f};
     float m_windStrength = 0.0f;
 
-    // Reverb/Echo effects (would need custom implementation)
+    // Echo and ambient reverb
     ma_delay m_echoDelay;
     bool m_echoInitialized = false;
 

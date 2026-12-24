@@ -95,6 +95,18 @@ struct GBufferPassInput {
     bool capture_instance_counts = false; // synchronous diagnostic capture only
     float tree_impostor_radius = 0.0f;
     glm::vec3 tree_impostor_center{0.0f};
+
+    // Standalone hosts complete a frame in execute. The pipeline commits
+    // alongside the camera, and diagnostic redispatches only read history.
+    enum class MotionPublication {
+        Immediate,
+        FrameEnd,
+        Replay
+    };
+    MotionPublication motion = MotionPublication::Immediate;
+    bool replay_motion() const {
+        return motion == MotionPublication::Replay;
+    }
 };
 
 // Returned by GBufferPass::execute so the call site applies the EXACT current

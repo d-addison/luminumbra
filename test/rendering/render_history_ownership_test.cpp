@@ -951,7 +951,12 @@ TEST(RenderHistoryOwnership, ExplicitResetClearsHistoryAndRejectsStaleWritesAcro
         history.reset(reason);
         EXPECT_EQ(history.last_reset(), reason);
         for (const auto resource : kAllResources) {
-            EXPECT_FALSE(history.read(resource).has_value());
+            if (reason == rendering::HistoryReset::Resize &&
+                resource == rendering::HistoryResource::Exposure) {
+                EXPECT_EQ(history.read(resource), valid_key);
+            } else {
+                EXPECT_FALSE(history.read(resource).has_value());
+            }
         }
         EXPECT_EQ(history.next_write().generation, valid_key.generation + 1);
         EXPECT_EQ(history.next_write().rendered_frame, stale_in_flight.rendered_frame);

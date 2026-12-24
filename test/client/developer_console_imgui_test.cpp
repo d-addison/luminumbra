@@ -383,6 +383,33 @@ TEST_F(UiFixture, HiddenInventoryTracksAvailabilityOnlyAfterAnExplicitRefresh) {
     EXPECT_EQ(draws["player.state"], 0);
 }
 
+TEST_F(UiFixture, TabCompletesAnArgumentWithoutExecutingUntilEnter) {
+    ScopedImGuiContext context;
+    console.SetOpen(true);
+    console.Draw(frame);
+    context.NextFrame();
+    console.Draw(frame);
+    auto& io = ImGui::GetIO();
+    io.AddInputCharactersUTF8("render wireframe tr");
+    context.NextFrame();
+    console.Draw(frame);
+    io.AddKeyEvent(ImGuiKey_Tab, true);
+    context.NextFrame();
+    console.Draw(frame);
+    io.AddKeyEvent(ImGuiKey_Tab, false);
+    context.NextFrame();
+    console.Draw(frame);
+    EXPECT_EQ(effects, 0);
+    EXPECT_TRUE(console.History().Entries().empty());
+    io.AddKeyEvent(ImGuiKey_Enter, true);
+    context.NextFrame();
+    console.Draw(frame);
+    io.AddKeyEvent(ImGuiKey_Enter, false);
+    EXPECT_EQ(effects, 1);
+    ASSERT_EQ(console.History().Entries().size(), 1u);
+    EXPECT_EQ(console.History().Entries().front(), "render wireframe true");
+}
+
 TEST_F(UiFixture, TypedConsoleToggleClosesShellAndPersistsClosedLayout) {
     ScopedImGuiContext context;
     console.SetOpen(true);

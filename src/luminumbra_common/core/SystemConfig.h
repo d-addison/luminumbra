@@ -24,6 +24,7 @@
 
 #include <glm/glm.hpp>
 
+#include "ConfigRegistry.h"
 #include "DeveloperBindingSetting.h"
 #include "DeveloperPanelLayout.h"
 #include "GraphicsPresets.h"
@@ -216,6 +217,10 @@ public:
     // Returns the explicitly-configured value if the JSON named it, else `fallback`.
     [[nodiscard]] float param(SysParam id, float fallback) const;
     [[nodiscard]] glm::vec3 param3(SysParam id, glm::vec3 fallback) const;
+
+    // The generated game schema occupies its original slots, including excluded ones.
+    // Callers can register additional resolved values on the returned snapshot.
+    [[nodiscard]] Luminumbra::ConfigRegistry CreateConfigRegistry() const;
 
     // Additive sim-only sub-hash. Empty "" when all sim flags are disabled; deterministic and
     // order-independent (canonical SysKey/SysParam enum order) otherwise. render.*/user.* excluded.
