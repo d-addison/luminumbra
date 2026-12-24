@@ -515,9 +515,11 @@ with production inputs before enabling a replacement.
   share it. More pages for one mesh are refused, because each would add draws.
 - Images are square KTX2 files with a full mip chain. The side is a power of two from 4 to
   2048. Textures repeat, so UVs may leave the range 0 to 1.
-- Encode all three as Basis (`asset_processor --encode-ktx2`), normals too. The engine turns
-  them into BC7: a 2048 page takes about 17 MB of video memory. A GPU without BC7, or a normal
-  map stored as BC5, needs uncompressed images, up to 67 MB for each page.
+- `asset_processor --encode-ktx2 color` and `--encode-ktx2 orm` write BC7, which the engine
+  uses as it is. Encode the normal map as Basis UASTC with a linear transfer function, which
+  the engine turns into BC7. A 2048 page then takes about 17 MB of video memory. A BC5 normal
+  map, as from `--encode-ktx2 normal`, works but is unpacked to 22 MB, 34 MB for the page. A
+  GPU without BC7 needs 67 MB for each page.
 - The alpha of `base_color` is the cutout. `alpha_test` and `double_sided` are optional, and
   default to true for leaves and false for wood.
 - `transmitted_light` (0 to 1, default 0) is the share of light that crosses a leaf, and
