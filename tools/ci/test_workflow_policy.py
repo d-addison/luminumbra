@@ -2869,7 +2869,8 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             "linux": "0cf7f9e75081d325c877a573d087aecde4a1630dd65bdbaae9639ef4c015c015",
             "anomaly-sweep": "775f8df9f9311f6108024ae43f8f2e0d51901dec6c6f8d4b6ef3a21d316652fe",
             # Runs in the pinned image and follows the base-loaded native route.
-            "gns-compile-probe": "27fce8d9b38e1011959d97514081cf63e51f035de8fccf1d147a9672cfe528a8",
+            # #85 adds the shared socket tests and a two-process GNS loopback run.
+            "gns-compile-probe": "70c718980a2bb7b644cc5ad2ffff0f72e88a95e15cfbd5d53be64a1fb6b289d8",
             "diligent-rhi": "3e95e478549b608579ad0ada53b38d7eebe12eeff24a145d84201e7e54897d0a",
             "linux-result": "54406ca920e7abcac46da370da16433f9ae942b2f14bacad5c906058871ed632",
             "lint": "1c3f16ca83af19751ae8361feefabf8d1dd33650744f4d16e70c7cbade291a29",

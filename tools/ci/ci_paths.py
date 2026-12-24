@@ -97,6 +97,7 @@ PYTHON_TESTS = (
     "tools/ci/test_ci_image.py",
     "tools/ci/test_devel_health.py",
     "tools/ci/test_devel_issue_sync.py",
+    "tools/ci/test_gns_loopback.py",
     "tools/ci/test_checklist_xref.py",
     "tools/ci/test_self_hosted_admission.py",
     "tools/ci/test_self_hosted_listener.py",
