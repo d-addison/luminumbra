@@ -3491,6 +3491,7 @@ class UploadBudgetWiring(unittest.TestCase):
     def test_parity_captures_refuse_frame_errors_before_allocations_can_consume_them(self):
         adapter = read(RENDERING / "rhi/gl/ParityTargets.cpp")
         self.assertEqual(compact(body(adapter, "bool ParityTargets::clean(")),
+                         "if (without_opengl()) return current_device().loss().empty(); "
                          "return glGetError() == GL_NO_ERROR;")
         allocation = body(adapter, "TargetHandle ParityTargets::create_rgba(")
         self.assertLess(allocation.index("!clean()"), allocation.index("resources_.create_texture("))
