@@ -26,7 +26,7 @@ std::size_t BrickIndex(const glm::ivec3& local) {
 // Visits the cells a segment crosses, in order. Visit returns false to stop.
 // Arguments: cell, distance where the segment enters it, axis crossed (-1 for the
 // first cell), distance where it leaves.
-template <typename Visit>
+template<typename Visit>
 void Walk(const AcousticGrid& grid,
           const glm::vec3& from,
           const glm::vec3& direction,
@@ -80,24 +80,27 @@ glm::ivec3 AcousticGrid::LocalCell(const glm::vec3& world) const {
     return glm::ivec3(glm::floor(world - glm::vec3(origin)));
 }
 
-std::optional<AcousticHit> AcousticGrid::Raycast(const glm::vec3& from,
-                                                 const glm::vec3& direction,
-                                                 float max_distance) const {
+std::optional<AcousticHit>
+AcousticGrid::Raycast(const glm::vec3& from, const glm::vec3& direction, float max_distance) const {
     std::optional<AcousticHit> hit;
     bool buried = true;
-    Walk(*this, from, direction, max_distance, [&](const glm::ivec3& cell, float at, int axis, float) {
-        const std::uint8_t material = At(cell);
-        if (material == 0) {
-            buried = false;
-            return true;
-        }
-        if (buried)
-            return true;
-        AcousticHit found{at, glm::vec3(0.0f), material};
-        found.normal[axis] = direction[axis] > 0.0f ? -1.0f : 1.0f;
-        hit = found;
-        return false;
-    });
+    Walk(*this,
+         from,
+         direction,
+         max_distance,
+         [&](const glm::ivec3& cell, float at, int axis, float) {
+             const std::uint8_t material = At(cell);
+             if (material == 0) {
+                 buried = false;
+                 return true;
+             }
+             if (buried)
+                 return true;
+             AcousticHit found{at, glm::vec3(0.0f), material};
+             found.normal[axis] = direction[axis] > 0.0f ? -1.0f : 1.0f;
+             hit = found;
+             return false;
+         });
     return hit;
 }
 
@@ -159,9 +162,14 @@ std::shared_ptr<const AcousticGrid> AcousticGridBuilder::Update(const glm::vec3&
         glm::any(glm::greaterThan(glm::abs(listener), glm::vec3(1.0e6f))))
         return nullptr;
     const glm::ivec3 cell = glm::ivec3(glm::floor(listener));
-    const glm::ivec3 here(FloorDiv(cell.x, kSide), FloorDiv(cell.y, kSide), FloorDiv(cell.z, kSide));
+    const glm::ivec3 here(
+        FloorDiv(cell.x, kSide), FloorDiv(cell.y, kSide), FloorDiv(cell.z, kSide));
 
     bool changed = false;
+    if (const std::uint64_t world = terrain.World(); world != world_) {
+        world_ = world;
+        placed_ = false;
+    }
     // Move only once the listener is a quarter brick past the edge, so standing on a
     // chunk border does not rebuild the grid on every step.
     const glm::vec3 middle = (glm::vec3(centre_) + 0.5f) * static_cast<float>(kSide);
@@ -199,9 +207,10 @@ std::shared_ptr<const AcousticGrid> AcousticGridBuilder::Update(const glm::vec3&
             (glm::vec3(slot.brick) + 0.5f) * static_cast<float>(kSide) - listener;
         stale[count++] = {glm::dot(offset, offset), i, *revision};
     }
-    std::sort(stale.begin(), stale.begin() + static_cast<std::ptrdiff_t>(count), [](auto& a, auto& b) {
-        return a.distance != b.distance ? a.distance < b.distance : a.slot < b.slot;
-    });
+    std::sort(
+        stale.begin(), stale.begin() + static_cast<std::ptrdiff_t>(count), [](auto& a, auto& b) {
+            return a.distance != b.distance ? a.distance < b.distance : a.slot < b.slot;
+        });
     for (std::size_t i = 0; i < std::min(count, max_fills); ++i) {
         Slot& slot = slots_[stale[i].slot];
         auto brick = std::make_shared<AcousticBrick>();
@@ -241,7 +250,8 @@ bool AcousticCellsFromDensity(std::span<const float> density,
                 float sum = 0.0f;
                 std::uint8_t authored = 0;
                 for (int corner = 0; corner < 8; ++corner) {
-                    const int cx = x + (corner & 1), cy = y + (corner >> 1 & 1), cz = z + (corner >> 2);
+                    const int cx = x + (corner & 1), cy = y + (corner >> 1 & 1),
+                              cz = z + (corner >> 2);
                     const auto at = static_cast<std::size_t>(cx + lattice * (cy + lattice * cz));
                     sum += std::clamp(density[at], -1.0f, 1.0f);
                     if (!materials.empty() && density[at] < 0.0f && authored == 0)

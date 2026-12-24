@@ -43,6 +43,9 @@ public:
     // simpler reverb. `head_filters` tells which one is running.
     [[nodiscard]] bool Prepare() override;
     [[nodiscard]] bool head_filters() const;
+    [[nodiscard]] bool HasHeadphoneMode() const noexcept override {
+        return head_filters();
+    }
 
     void UpdateScene(const ListenerPose& listener,
                      std::span<const SpatialSceneSource> sources) override;

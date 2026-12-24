@@ -330,8 +330,8 @@ void AcousticSpatializer::UpdateScene(const ListenerPose& listener,
             impl.grid = std::move(next);
 
     PathRequest paths{impl.grid, listener.position, {}};
-    const auto near = sources.first(std::min(sources.size(), AcousticPathSolver::kMaxSources));
-    paths.sources.assign(near.begin(), near.end());
+    const auto heard = sources.first(std::min(sources.size(), AcousticPathSolver::kMaxSources));
+    paths.sources.assign(heard.begin(), heard.end());
     if (impl.config.threaded)
         impl.path_worker.Post(std::move(paths));
     else

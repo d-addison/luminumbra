@@ -48,8 +48,8 @@ public:
     std::uint64_t revision = 0;
 
     [[nodiscard]] static constexpr bool Contains(const glm::ivec3& local) {
-        return local.x >= 0 && local.y >= 0 && local.z >= 0 && local.x < kSide &&
-               local.y < kSide && local.z < kSide;
+        return local.x >= 0 && local.y >= 0 && local.z >= 0 && local.x < kSide && local.y < kSide &&
+               local.z < kSide;
     }
     [[nodiscard]] static constexpr std::size_t CellIndex(const glm::ivec3& local) {
         return static_cast<std::size_t>(local.x + kSide * (local.y + kSide * local.z));
@@ -77,6 +77,10 @@ public:
 class IAcousticTerrain {
 public:
     virtual ~IAcousticTerrain() = default;
+    // Changes when the terrain belongs to another world. The grid then forgets every brick.
+    [[nodiscard]] virtual std::uint64_t World() const {
+        return 0;
+    }
     // Changes whenever the brick's cells may have changed. Empty: not loaded.
     [[nodiscard]] virtual std::optional<std::uint64_t> Revision(const glm::ivec3& brick) = 0;
     // False leaves the previous cells in place, to be tried again.
@@ -108,6 +112,7 @@ private:
     std::array<Slot, AcousticGrid::kBricks> slots_{};
     glm::ivec3 centre_{0};
     bool placed_ = false;
+    std::uint64_t world_ = 0;
     std::uint64_t revision_ = 0;
     std::size_t last_fills_ = 0;
 };

@@ -1,8 +1,10 @@
 #include "AcousticPaths.h"
+#include "AcousticWorldLink.h"
 #include "acoustic_test_world.h"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <iostream>
@@ -183,7 +185,8 @@ TEST(AcousticPaths, WorkIsBoundedInTheWorstTerrain) {
     AcousticPathSolver solver;
     const auto start = std::chrono::steady_clock::now();
     EXPECT_EQ(solver.Solve(*grid, {}, kListener, sources, paths), AcousticPathSolver::kMaxSources);
-    const std::chrono::duration<double, std::milli> spent = std::chrono::steady_clock::now() - start;
+    const std::chrono::duration<double, std::milli> spent =
+        std::chrono::steady_clock::now() - start;
     std::cout << "[ measured ] worst-case path update " << spent.count() << " ms, "
               << solver.last_work().visits << " cells\n";
     EXPECT_LE(solver.last_work().visits, AcousticPathSolver::kMaxVisits + 1);
@@ -197,8 +200,11 @@ TEST(AcousticPaths, BadPositionsStayFinite) {
     const auto grid = Build(world, kListener);
     constexpr float kNan = std::numeric_limits<float>::quiet_NaN();
     constexpr float kHuge = std::numeric_limits<float>::infinity();
-    const AcousticPathSource sources[]{
-        {{kNan, 0, 0}, 0.3f}, {{kHuge, 0, 0}, 0.3f}, {{1e9f, 0, 0}, 0.3f}, {kListener, 0.0f}, {{9.0f, 2.5f, 5.5f}, 0.0f}};
+    const AcousticPathSource sources[]{{{kNan, 0, 0}, 0.3f},
+                                       {{kHuge, 0, 0}, 0.3f},
+                                       {{1e9f, 0, 0}, 0.3f},
+                                       {kListener, 0.0f},
+                                       {{9.0f, 2.5f, 5.5f}, 0.0f}};
     std::array<AcousticPath, 5> paths;
     AcousticPathSolver solver;
     solver.Solve(*grid, {}, kListener, sources, paths);
@@ -224,6 +230,56 @@ TEST(AcousticPaths, MaterialsAndSpaceSetTheDecay) {
     EXPECT_EQ(cave.openness, 0.0f);
     EXPECT_GT(cave.rt60[1], 3.0f * burrow.rt60[1]);
     EXPECT_GT(cavern.rt60[1], 1.5f * cave.rt60[1]);
+}
+
+TEST(AcousticWorldLink, NewWorldReplacesTheOldWalls) {
+    const auto link = std::make_shared<AcousticWorldLink>();
+    const auto terrain = AcousticWorldLink::Terrain(link);
+    AcousticGridBuilder builder;
+    const auto settle = [&] {
+        std::shared_ptr<const AcousticGrid> grid;
+        while (auto next = builder.Update(kListener, *terrain, AcousticGrid::kBricks))
+            grid = std::move(next);
+        return grid;
+    };
+    const auto bricks = [](const AcousticGrid& grid) {
+        return std::ranges::count_if(grid.bricks,
+                                     [](const auto& brick) { return brick != nullptr; });
+    };
+
+    auto first = std::make_shared<int>(1);
+    link->Attach(first, std::make_unique<BlockWorld>());
+    EXPECT_TRUE(link->AttachedTo(first));
+    auto grid = settle();
+    ASSERT_NE(grid, nullptr);
+    EXPECT_EQ(bricks(*grid), static_cast<std::ptrdiff_t>(AcousticGrid::kBricks));
+
+    // The world is gone before anyone detached it. The link must not read its terrain,
+    // and the walls stay as they were last heard.
+    first.reset();
+    EXPECT_EQ(terrain->Revision({0, 0, 0}), std::nullopt);
+    EXPECT_EQ(settle(), nullptr);
+
+    // Nothing of it is heard in the next world, even where that has not loaded.
+    link->Detach();
+    grid = settle();
+    ASSERT_NE(grid, nullptr);
+    EXPECT_EQ(bricks(*grid), 0);
+    link->Detach();
+    EXPECT_EQ(settle(), nullptr);
+
+    // The same revisions in another world are other walls.
+    const auto second = std::make_shared<int>(2);
+    link->Attach(second, std::make_unique<BlockWorld>(std::uint8_t{2}));
+    grid = settle();
+    ASSERT_NE(grid, nullptr);
+    const auto third = std::make_shared<int>(3);
+    EXPECT_FALSE(link->AttachedTo(third));
+    link->Attach(third, std::make_unique<BlockWorld>(std::uint8_t{3}));
+    grid = settle();
+    ASSERT_NE(grid, nullptr);
+    ASSERT_NE(grid->bricks[0], nullptr);
+    EXPECT_EQ(grid->bricks[0]->cells[0], 3);
 }
 
 } // namespace

@@ -50,6 +50,9 @@ void UpdateListenerEnvironment(GameState currentState,
         auto* physics = gameSession ? gameSession->GetPhysicsSystem() : nullptr;
         if (auto* mam = dynamic_cast<Luminumbra::Client::MiniaudioManager*>(audioManager)) {
             mam->SetPhysicsSystem(physics);
+            mam->SetAcousticWorld(
+                gameSession ? gameSession->WatchWorldSystem()
+                            : std::weak_ptr<const Luminumbra::Systems::SHIELD_WorldSystem>{});
         }
         // feed the sun elevation (sin; the sun vector points AWAY from
         // the sun — same convention as the dawn/dusk cues below) + tick the

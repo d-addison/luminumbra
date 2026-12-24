@@ -9,6 +9,7 @@ sound on, off or missing.
 | Events | `audio/SoundEvents.h` | Reads and checks the data file |
 | Mixer | `audio/SoundMixer.h` | Chooses, places, mixes and limits sounds |
 | Placement | `audio/Spatializer.h` | Turns one sound at a position into left and right |
+| Terrain | `audio/AcousticSpatializer.h` | Walls, reverb and head filters |
 | Synthesis | `audio/SoundSynth.h` | Generated wind, impacts and drops |
 | Loudness | `audio/LoudnessMeter.h` | Measures loudness (BS.1770) and true peak |
 | Output | `audio/AudioOutput.h` | Opens the sound device and reopens it after a loss |
@@ -119,8 +120,13 @@ thread does not allocate, lock or open files.
 
 `ISpatializer` is the seam for headphone sound, walls and reverb. The mixer applies
 distance level and Doppler. The spatializer applies everything the air and the
-surroundings do, including the loss of high notes over distance. `PanSpatializer` is the
-default and the fallback.
+surroundings do, including the loss of high notes over distance.
+
+The game uses `AcousticSpatializer`: terrain between the sound and the listener, traced
+reverb, and measured head filters on headphones when Steam Audio and its filter file are
+beside the program. `UseTerrainAcoustics` in `AudioManagerFactory.h` connects it.
+`AcousticWorldLink` lets it follow the player from world to world and stops reading a world
+that has ended. Without a readable `acoustic_materials.json`, `PanSpatializer` takes over.
 
 Distance lowers the reverb send together with the sound, so the mixer raises the send by
 `1 / distance gain`, at most 4 times.

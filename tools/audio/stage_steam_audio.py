@@ -87,8 +87,7 @@ def stage(root, archives, output, platform, allow_fetch=False):
                 for name, item in files.items():
                     target = work / name
                     target.parent.mkdir(parents=True, exist_ok=True)
-                    with archive.open(item["member"]) as source, target.open("wb") as out:
-                        shutil.copyfileobj(source, out)
+                    target.write_bytes(archive.read(item["member"]))
                     if sha256(target) != item["sha256"]:
                         raise StageError(f"{name} does not match its recorded sha256")
             for notice in entry["notices"]:

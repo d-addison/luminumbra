@@ -25,7 +25,8 @@ class AudioSpatialCluster;
 }
 namespace Luminumbra::Systems {
 class PhysicsSystem;
-}
+class SHIELD_WorldSystem;
+} // namespace Luminumbra::Systems
 
 namespace Luminumbra::Client {
 
@@ -127,9 +128,22 @@ public:
     static void RenderOutput(void* manager, float* output, ma_uint32 frames);
 
     using SpatializerFactory = std::function<std::unique_ptr<Audio::ISpatializer>()>;
+    using WorldFollower =
+        std::function<void(const std::weak_ptr<const ::Luminumbra::Systems::SHIELD_WorldSystem>&)>;
     // Call before Init. Each opened engine gets a new one; without it, sounds are panned.
-    void UseSpatializer(SpatializerFactory factory) {
+    // `follow_world` hears which world the player is in, and an empty one when it ends.
+    void UseSpatializer(SpatializerFactory factory, WorldFollower follow_world = {}) {
         m_makeSpatializer = std::move(factory);
+        m_followWorld = std::move(follow_world);
+    }
+    [[nodiscard]] bool FollowsWorld() const {
+        return static_cast<bool>(m_followWorld);
+    }
+    // Every in-game frame, like SetPhysicsSystem. DetachPhysicsSystem ends it.
+    void
+    SetAcousticWorld(const std::weak_ptr<const ::Luminumbra::Systems::SHIELD_WorldSystem>& world) {
+        if (m_followWorld)
+            m_followWorld(world);
     }
     void Update() override;
     void Shutdown() override;
@@ -276,6 +290,7 @@ public:
     // World-replacement boundary: unbind so Update() cannot touch a freed PhysicsSystem.
     void DetachPhysicsSystem() override {
         SetPhysicsSystem(nullptr);
+        SetAcousticWorld({});
         ClearThunder();
         if (m_sounds) {
             m_sounds->ResetWorld();
@@ -398,6 +413,7 @@ private:
     // Pulls the engine. Null when the engine owns its device or has none.
     std::unique_ptr<Audio::AudioOutput> m_output;
     SpatializerFactory m_makeSpatializer;
+    WorldFollower m_followWorld;
     Audio::SoundPreset m_soundPreset = Audio::SoundPreset::Natural;
     bool m_headphones = false;
     std::unordered_map<AudioEventID, AudioEventDefinition> m_eventDefinitions;

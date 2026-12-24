@@ -1,6 +1,7 @@
 // The sound engine as the game creates it: MiniaudioManager owns the mixer, loads
 // data/audio/sound_events.json, and passes on volumes, world changes and device state.
 // Every test here fails when its connection is removed.
+#include "audio/AudioManagerFactory.h"
 #include "audio/HeadlessAudioHarness.h"
 #include "audio/SoundMixer.h"
 
@@ -34,6 +35,8 @@ protected:
         events << R"({"schema": "luminumbra.sound_events.v1", "events": {
             "wind": {"role": "wind", "layers": [
                 {"synth": {"kind": "noise", "low_hz": 100, "high_hz": 2000}}]},
+            "far_hiss": {"role": "wind", "min_distance_m": 300, "max_distance_m": 900, "layers": [
+                {"synth": {"kind": "noise", "low_hz": 8000, "high_hz": 16000}}]},
             "click": {"role": "interface", "layers": [
                 {"synth": {"kind": "noise", "low_hz": 100, "high_hz": 2000}}]}}})";
         events.close();
@@ -156,4 +159,37 @@ TEST_F(SoundEngineWiring, BrokenEventFileLeavesTheRestOfTheSoundWorking) {
     ASSERT_NE(harness.Manager().Sounds(), nullptr);
     EXPECT_FALSE(harness.Manager().Sounds()->Library().Find("wind"));
     EXPECT_TRUE(harness.Shutdown());
+}
+
+// The game's factory adds the acoustic spatializer: air dulls what is far away, which
+// the panner does not do.
+TEST_F(SoundEngineWiring, GameSoundsGoThroughTheAcousticSpatializer) {
+    std::filesystem::copy_file(LUMINUMBRA_ACOUSTIC_MATERIALS,
+                               root_dir / "data/audio/acoustic_materials.json");
+    const auto level = [&](bool terrain) {
+        HeadlessAudioHarness harness(root);
+        if (terrain)
+            UseTerrainAcoustics(harness.Manager(), root);
+        EXPECT_EQ(harness.Manager().FollowsWorld(), terrain);
+        EXPECT_TRUE(harness.LoadWithMaster("bank.json"));
+        auto* sounds = harness.Manager().Sounds();
+        auto hiss = Request(*sounds, "far_hiss");
+        hiss.state.position = {0.0f, 0.0f, -300.0f};
+        const double heard = Level(harness, 3.0, [&] { sounds->Sustain(1, hiss); });
+        harness.Manager().DetachPhysicsSystem(); // Leaving a world is safe with none attached.
+        EXPECT_TRUE(harness.Shutdown());
+        return heard;
+    };
+    const double panned = level(false);
+    EXPECT_GT(panned, 0.01);
+    EXPECT_LT(level(true), panned * 0.7);
+
+    // An unreadable table leaves the panner.
+    std::ofstream(root_dir / "data/audio/acoustic_materials.json") << "{}";
+    EXPECT_NEAR(level(true) / panned, 1.0, 0.1);
+
+    const auto game = CreateAudioManager(root);
+    const auto* manager = dynamic_cast<const MiniaudioManager*>(game.get());
+    ASSERT_NE(manager, nullptr);
+    EXPECT_TRUE(manager->FollowsWorld());
 }

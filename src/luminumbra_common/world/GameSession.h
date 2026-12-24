@@ -484,6 +484,10 @@ public:
     Systems::SHIELD_WorldSystem* GetWorldSystem() {
         return m_worldSystem.get();
     }
+    // For readers that outlive a world: empties itself when this world is replaced.
+    [[nodiscard]] std::weak_ptr<const Systems::SHIELD_WorldSystem> WatchWorldSystem() const {
+        return m_worldSystem;
+    }
     Systems::WaterSystem* GetWaterSystem() {
         return m_waterSystem.get();
     }

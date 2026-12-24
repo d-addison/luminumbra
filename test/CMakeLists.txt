@@ -895,8 +895,20 @@ luminumbra_configure_first_party_target(audio_manager_test_support)
 add_executable(headless_audio_harness_test
     audio/headless_audio_harness_test.cpp
     audio/sound_engine_wiring_test.cpp
-    ../src/luminumbra_client/audio/HeadlessAudioHarness.cpp)
-target_link_libraries(headless_audio_harness_test PRIVATE gtest_main audio_manager_test_support)
+    ../src/luminumbra_client/audio/HeadlessAudioHarness.cpp
+    ../src/luminumbra_client/audio/AudioManagerFactory.cpp
+    ../src/luminumbra_client/audio/AcousticGrid.cpp
+    ../src/luminumbra_client/audio/AcousticPaths.cpp
+    ../src/luminumbra_client/audio/AcousticSpatializer.cpp
+    ../src/luminumbra_client/audio/AcousticTerrain.cpp
+    ../src/luminumbra_client/audio/SteamAudioBackend.cpp)
+target_link_libraries(headless_audio_harness_test PRIVATE
+    gtest_main audio_manager_test_support acoustic_material_test_support
+    thunder_propagation_test_support
+    luminumbra_steam_audio ${CMAKE_DL_LIBS})
+luminumbra_deploy_steam_audio(headless_audio_harness_test)
+target_compile_definitions(headless_audio_harness_test PRIVATE
+    LUMINUMBRA_ACOUSTIC_MATERIALS="${CMAKE_SOURCE_DIR}/data/audio/acoustic_materials.json")
 luminumbra_configure_first_party_target(headless_audio_harness_test)
 
 # Link the client library: Mesh now uploads through the RHI scene geometry.
