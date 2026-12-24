@@ -421,6 +421,48 @@ void FullscreenDevice::set_uniform(ProgramHandle handle,
         parameter_error_ = "parameter '" + std::string(name) + "' has the wrong type";
 }
 
+std::vector<UniformRead> FullscreenDevice::read_uniforms(ProgramHandle handle) const {
+    std::vector<UniformRead> result;
+    const auto program = std::ranges::find(programs_, handle, &Program::handle);
+    if (!handle || program == programs_.end())
+        return result;
+    for (const auto& field : program->source.uniforms) {
+        if (field.count)
+            continue;
+        const auto read = [&]<class T>(T value) {
+            std::memcpy(&value, program->values.data() + field.offset, sizeof(value));
+            return value;
+        };
+        // Array elements aside, these types lie in the block as they do in memory.
+        switch (field.type) {
+            case UniformType::Float:
+                result.push_back({field.name, read(0.f)});
+                break;
+            case UniformType::Vec2:
+                result.push_back({field.name, read(glm::vec2(0))});
+                break;
+            case UniformType::Vec3:
+                result.push_back({field.name, read(glm::vec3(0))});
+                break;
+            case UniformType::Vec4:
+                result.push_back({field.name, read(glm::vec4(0))});
+                break;
+            case UniformType::Mat4:
+                result.push_back({field.name, read(glm::mat4(0))});
+                break;
+            case UniformType::Int:
+                result.push_back({field.name, read(0)});
+                break;
+            case UniformType::Bool:
+                result.push_back({field.name, read(0u) != 0});
+                break;
+            default:
+                break;
+        }
+    }
+    return result;
+}
+
 void FullscreenDevice::assign(Program& program, std::string_view name, const UniformWrite& value) {
     if (const auto field = program.source.locate(name); field && accepts(*field, value))
         write(program.values, *field, value);

@@ -466,6 +466,7 @@ private:
     const ImageStore::Target* output(TargetHandle handle, bool window) const;
     void
     set_uniform(ProgramHandle program, std::string_view name, const UniformWrite& value) override;
+    std::vector<UniformRead> read_uniforms(ProgramHandle program) const override;
     // For the programs of this device, which no pass has a handle for.
     static void assign(Program& program, std::string_view name, const UniformWrite& value);
     Diligent::IPipelineState* pipeline(Program& program, const State& key);
