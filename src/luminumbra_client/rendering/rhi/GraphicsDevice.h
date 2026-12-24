@@ -354,8 +354,10 @@ public:
         return nullptr;
     }
     // Gives the stream what leaves out hidden terrain. OpenGL has its own. False means that
-    // the device cannot, and the stream then draws everything.
-    [[nodiscard]] virtual bool prepare_occlusion(TerrainStream&, const std::filesystem::path&) {
+    // the device cannot, and the stream then draws everything. A stream that need not be
+    // culled gets it only to count triangles for LUMIN_HIZ_STATS.
+    [[nodiscard]] virtual bool
+    prepare_occlusion(TerrainStream&, const std::filesystem::path&, bool /*enabled*/) {
         return false;
     }
     // Fills in what stores and draws distant land. OpenGL has its own and leaves it empty.

@@ -364,6 +364,7 @@ set(CLIENT_RHI_VULKAN_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/StaticDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/TerrainDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/TerrainOcclusion.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/TriangleCounts.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/UiDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/VulkanClient.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/WaterDraw.cpp

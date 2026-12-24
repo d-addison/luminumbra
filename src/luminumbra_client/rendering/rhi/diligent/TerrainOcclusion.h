@@ -3,9 +3,11 @@
 #include "../TerrainCulling.h"
 #include "../gl/ResourceTable.h"
 #include "FullscreenDevice.h"
+#include "TriangleCounts.h"
 
 #include <array>
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -35,9 +37,11 @@ public:
     void seed() override;
     void bind_far() override;
     void release_far() override;
-    // Primitive counts are an OpenGL diagnostic.
-    bool begin_primitives() override {
-        return false;
+    // Without it nothing is counted.
+    void count_triangles();
+    bool begin_primitives() override;
+    void end_primitives() override {
+        triangles_->end();
     }
 
     // The commands left of a list of distant tiles, if this frame has a pyramid of the camera.
@@ -76,6 +80,7 @@ private:
     std::size_t layer_ = camera;
     bool enabled_ = false, fresh_ = false;
     std::vector<TerrainCandidate> chunks_;
+    std::optional<TriangleCounts> triangles_;
 };
 
 } // namespace Luminumbra::Rendering::Rhi::DiligentBackend

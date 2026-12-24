@@ -180,7 +180,12 @@ public:
         return terrain_ ? terrain_->step.layer : -1;
     }
     bool counts_commands() const;
-    bool prepare_occlusion(TerrainStream& stream, const std::filesystem::path& root) override;
+    bool prepare_occlusion(TerrainStream& stream,
+                           const std::filesystem::path& root,
+                           bool enabled) override;
+    DeviceVk& vulkan() {
+        return device_;
+    }
     // Set only while the ladder of the distant land is submitted.
     TerrainOcclusionVk* far_culler = nullptr;
 

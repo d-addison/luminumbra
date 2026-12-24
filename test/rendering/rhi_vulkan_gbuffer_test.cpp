@@ -13,10 +13,15 @@
 #include "luminumbra_client/rendering/passes/GBufferPass.h"
 #include "luminumbra_common/animation/AnimationRuntime.h"
 #include "luminumbra_common/components/CoreComponents.h"
+#include "luminumbra_common/core/Log.h"
 #include "pass_resource_probe.h"
 #include "synthetic_mesh_fixture.h"
 
 #include <glm/gtc/matrix_transform.hpp>
+#include <spdlog/sinks/base_sink.h>
+
+#include <cstdlib>
+#include <mutex>
 
 namespace VulkanTest {
 namespace {
@@ -362,6 +367,83 @@ TEST_F(RhiVulkanGBuffer, LeavesOutTerrainBehindAWall) {
     EXPECT_EQ(culling.left(*vulkan), behind);
     next();
     EXPECT_EQ(culling.hidden(*vulkan, chunks), 0u);
+}
+
+// The lines of LUMIN_HIZ_STATS.
+class TriangleLines {
+public:
+    TriangleLines() {
+        setenv("LUMIN_HIZ_STATS", "1", 1);
+        Log::GetDispatcherSink()->Attach(sink_);
+    }
+    ~TriangleLines() {
+        Log::GetDispatcherSink()->Detach(sink_);
+        unsetenv("LUMIN_HIZ_STATS");
+    }
+    TriangleLines(const TriangleLines&) = delete;
+    TriangleLines& operator=(const TriangleLines&) = delete;
+    std::vector<std::string> take() {
+        return std::exchange(sink_->lines, {});
+    }
+
+private:
+    struct Sink final : spdlog::sinks::base_sink<std::mutex> {
+        std::vector<std::string> lines;
+        void sink_it_(const spdlog::details::log_msg& message) override {
+            const std::string_view text(message.payload.data(), message.payload.size());
+            if (text.starts_with("Hi-Z enabled="))
+                lines.emplace_back(text);
+        }
+        void flush_() override {}
+    };
+    const std::shared_ptr<Sink> sink_ = std::make_shared<Sink>();
+};
+
+TEST_F(RhiVulkanGBuffer, CountsTheTrianglesOfTerrain) {
+    TerrainChunks ground;
+    ASSERT_NO_FATAL_FAILURE(ground.add_wall({-1.5f, 0, -3}, {1.5f, 0, 0}, {0, 1.5f, 0}));
+    ASSERT_NO_FATAL_FAILURE(ground.add({-1.5f, 0, -6}, .15f, 17)); // Behind the wall.
+    for (const bool culled : {false, true}) {
+        SCOPED_TRACE(culled);
+        TriangleLines lines;
+        Rhi::TerrainStream opengl, vulkan_stream;
+        EXPECT_EQ(opengl.prewarm_occlusion(LUMINUMBRA_SOURCE_ROOT, culled), culled);
+        {
+            const Rhi::DeviceScope scope(*draws);
+            EXPECT_EQ(vulkan_stream.prewarm_occlusion(LUMINUMBRA_SOURCE_ROOT, culled), culled);
+        }
+        std::vector<std::string> on_opengl, on_vulkan;
+        input.submit_terrain_chunks = [&](const glm::vec4(&)[6]) {
+            const bool vk = &Rhi::current_device() == draws.get();
+            {
+                const Rhi::TerrainStream::PrimitiveScope counting(vk ? vulkan_stream : opengl);
+                submit_terrain(ground.pool, opengl, ground.submission(), &vulkan_stream);
+            }
+            auto& kept = vk ? on_vulkan : on_opengl;
+            for (auto& line : lines.take())
+                kept.push_back(std::move(line));
+            return TerrainSubmitStats{};
+        };
+        for (int i = 0; i < 8; ++i) {
+            const Rhi::TerrainStream::OcclusionView view{.resources = &registry,
+                                                         .depth = registry.texture("gbuffer_depth"),
+                                                         .width = wide,
+                                                         .height = high,
+                                                         .frame = context.frame_index + 1,
+                                                         .eye = camera.Position,
+                                                         .forward = camera.Front,
+                                                         .projection = context.gbuffer_projection,
+                                                         .view = camera.GetViewMatrix()};
+            opengl.begin_occlusion(view);
+            vulkan_stream.begin_occlusion(view);
+            frame();
+            gl_values(registry.texture("gbuffer_depth"));
+        }
+        ASSERT_EQ(on_opengl.size(), 4u) << "each count is read when its slot comes round";
+        EXPECT_EQ(on_vulkan, on_opengl);
+        EXPECT_TRUE(on_opengl.back().ends_with(culled ? "triangles=2" : "triangles=4"))
+            << on_opengl.back();
+    }
 }
 
 TEST_F(RhiVulkanGBuffer, MatchesManyPropsDrawnFromTheCullingResult) {

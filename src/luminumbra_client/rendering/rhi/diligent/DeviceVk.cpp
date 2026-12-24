@@ -188,6 +188,8 @@ DeviceVk::Creation DeviceVk::create(const DeviceRequest& request) {
         info.Features.GeometryShaders = DEVICE_FEATURE_STATE_OPTIONAL;
         // Only for the evidence of where plants put their vertices.
         info.Features.VertexPipelineUAVWritesAndAtomics = DEVICE_FEATURE_STATE_OPTIONAL;
+        // Only for LUMIN_HIZ_STATS.
+        info.Features.PipelineStatisticsQueries = DEVICE_FEATURE_STATE_OPTIONAL;
         info.IgnoreDebugMessageCount = static_cast<Uint32>(unused_value_advice.size());
         info.ppIgnoreDebugMessageNames = unused_value_advice.data();
         info.Features.TimestampQueries = snapshot.adapter.timestamps

@@ -81,6 +81,9 @@ public:
     bool compact(TerrainCullStep step);
     void issue(u32 first, u32 capacity, u32 bucket) const;
     bool begin_primitives() override;
+    void end_primitives() override {
+        glEndQuery(GL_PRIMITIVES_GENERATED);
+    }
     bool submit_far(std::size_t count) noexcept;
 
     static thread_local TerrainOcclusion* ladder;
@@ -486,7 +489,7 @@ bool TerrainStream::prewarm_occlusion(const std::filesystem::path& root, bool en
     if (m_occlusion)
         return m_occlusion->available();
     if (current_device().capabilities().backend != Backend::Gl)
-        return enabled && current_device().prepare_occlusion(*this, root);
+        return current_device().prepare_occlusion(*this, root, enabled);
     const bool diagnostics = Core::ReadEnvironment("LUMIN_HIZ_STATS") == "1";
     if (!enabled && !diagnostics)
         return false;
@@ -503,11 +506,13 @@ bool TerrainStream::prewarm_occlusion(const std::filesystem::path& root, bool en
 }
 
 TerrainStream::PrimitiveScope::PrimitiveScope(TerrainStream& stream)
-    : m_active(stream.m_occlusion && stream.m_occlusion->begin_primitives()) {}
+    : m_counting(stream.m_occlusion && stream.m_occlusion->begin_primitives()
+                     ? stream.m_occlusion.get()
+                     : nullptr) {}
 
 TerrainStream::PrimitiveScope::~PrimitiveScope() {
-    if (m_active)
-        glEndQuery(GL_PRIMITIVES_GENERATED);
+    if (m_counting)
+        m_counting->end_primitives();
 }
 
 void TerrainStream::begin_occlusion(const OcclusionView& view) {

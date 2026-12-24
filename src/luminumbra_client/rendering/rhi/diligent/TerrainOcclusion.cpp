@@ -1,5 +1,7 @@
 #include "TerrainOcclusion.h"
+#include "DeviceVk.h"
 #include "core/Log.h"
+#include "luminumbra_common/core/Environment.h"
 
 #include <algorithm>
 #include <bit>
@@ -64,7 +66,7 @@ void TerrainOcclusionVk::reset() {
 
 void TerrainOcclusionVk::begin(const TerrainStream::OcclusionView& view) {
     fresh_ = false;
-    enabled_ = available() && view.resources && view.depth && view.width && view.height &&
+    enabled_ = view.resources && view.depth && view.width && view.height &&
                (view.cascades.empty() || view.cascades.size() == camera);
     if (!enabled_) {
         reset();
@@ -80,7 +82,7 @@ void TerrainOcclusionVk::begin(const TerrainStream::OcclusionView& view) {
 }
 
 bool TerrainOcclusionVk::select_layer() {
-    if (!enabled_)
+    if (!enabled_ || !available())
         return false;
     if (view_.cascades.empty())
         return true;
@@ -234,6 +236,14 @@ void TerrainOcclusionVk::seed() {
         build();
 }
 
+void TerrainOcclusionVk::count_triangles() {
+    triangles_.emplace(device_.vulkan().device(), device_.vulkan().context());
+}
+bool TerrainOcclusionVk::begin_primitives() {
+    return triangles_ && enabled_ &&
+           triangles_->begin(available(), !view_.cascades.empty(), view_.frame);
+}
+
 void TerrainOcclusionVk::bind_far() {
     device_.far_culler = fresh_ ? this : nullptr;
 }
@@ -256,11 +266,18 @@ Diligent::IBuffer* TerrainOcclusionVk::counts() const {
     return found ? found->buffer.RawPtr() : nullptr;
 }
 
-bool FullscreenDevice::prepare_occlusion(TerrainStream& stream, const std::filesystem::path& root) {
-    auto culling = std::make_unique<TerrainOcclusionVk>(*this);
-    if (!culling->prepare(root))
+bool FullscreenDevice::prepare_occlusion(TerrainStream& stream,
+                                         const std::filesystem::path& root,
+                                         bool enabled) {
+    const bool counting = Core::ReadEnvironment("LUMIN_HIZ_STATS") == "1";
+    if (!enabled && !counting)
         return false;
-    stream.adopt_occlusion(std::move(culling));
-    return true;
+    auto culling = std::make_unique<TerrainOcclusionVk>(*this);
+    const bool ready = enabled && culling->prepare(root);
+    if (counting)
+        culling->count_triangles();
+    if (ready || counting)
+        stream.adopt_occlusion(std::move(culling));
+    return ready;
 }
 } // namespace Luminumbra::Rendering::Rhi::DiligentBackend

@@ -218,6 +218,7 @@ public:
         virtual void bind_far() = 0;
         virtual void release_far() = 0;
         virtual bool begin_primitives() = 0;
+        virtual void end_primitives() = 0; // Only after a begin that returned true.
     };
     bool prewarm_occlusion(const std::filesystem::path& root, bool enabled = true);
     // From a device that brings its own. The device must outlive the stream.
@@ -235,7 +236,7 @@ public:
         PrimitiveScope& operator=(const PrimitiveScope&) = delete;
 
     private:
-        bool m_active;
+        Occlusion* m_counting;
     };
 
     // Only the synchronous ladder submission may borrow the camera pyramid.
