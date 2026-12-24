@@ -4802,8 +4802,8 @@ script.write_text('changed input', encoding='utf-8')
     def test_existing_exclusions_have_audited_categories_and_only_one_override(self) -> None:
         inventory = MODULE.load_matrix(MODULE.DEFAULT_ROOT / "tools/ci/acceptance_requirements.json")
         exclusions = inventory["exclusions"]
-        self.assertEqual(len(exclusions), 37)
-        self.assertEqual(len(MODULE.AUDITED_EXCLUSIONS), 37)
+        self.assertEqual(len(exclusions), 35)
+        self.assertEqual(len(MODULE.AUDITED_EXCLUSIONS), 35)
         self.assertEqual({e["id"] for e in exclusions},
                          {binding[0] for binding in MODULE.AUDITED_EXCLUSIONS})
         self.assertTrue(all(e["category"] in MODULE.EXCLUSION_CATEGORIES for e in exclusions))
@@ -4855,7 +4855,7 @@ script.write_text('changed input', encoding='utf-8')
         matrix = repository_matrix(root)
         requirements = {e["id"] for e in inventory["requirements"]}
         exclusions = {e["id"] for e in inventory["exclusions"]}
-        for identity in ("dw.policy.036", "dw.policy.039", "ar.history.020"):
+        for identity in ("dw.policy.036", "dw.policy.037", "dw.policy.038", "dw.policy.039", "ar.history.020"):
             with self.subTest(identity=identity):
                 self.assertIn(identity, requirements)
                 self.assertNotIn(identity, exclusions)

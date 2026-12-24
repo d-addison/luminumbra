@@ -331,17 +331,20 @@ simulation-only residency class is not part of this contract and would be a
 separate decision.
 
 Active regions persist admitted creatures and select Full or coarse simulation
-from the scheduler state and anchor distance. Game data can enable
-[regional wildlife activation](creature-entities.md).
-With `sim.active_regions` off, wind, weather and aether remain spawn-anchored.
-C1's enabled path persists
-`ambientFieldAnchor` beside the clock and uses it for both live ambient updates
-and reconstruction, so saving a new player respawn point preserves surviving
-storms. These fixed grids do not follow the player; C4 replaces them with the
-world-anchored pages above. Scent, soil and irrigation remain spawn-anchored.
-C1 also preserves an empty energy layer's non-aligned legacy cadence in an
-EFS1 header-only record; once C4 stores cadence in the ledger, the all-zero
-record omission in the table applies without losing that phase.
+from the scheduler state and anchor distance. Game data can enable [regional
+wildlife activation](creature-entities.md). Scent, soil and irrigation are
+spawn-anchored with `sim.active_regions` off and are stored in region-owned
+world cells with it on. With `sim.active_regions` off, an empty energy layer's
+non-aligned legacy cadence is preserved in an EFS1 header-only record; loading
+that record with active regions on moves the cadence into the ledger's energy
+ages; once C4 stores cadence in the ledger, the all-zero record omission in the
+table applies without losing that phase.
+
+Current behaviour: With `sim.active_regions` off, wind, weather and aether
+remain spawn-anchored. C1's enabled path persists `ambientFieldAnchor` beside
+the clock and uses it for both live ambient updates and reconstruction, so
+saving a new player respawn point preserves surviving storms. These fixed grids
+do not follow the player; C4 replaces them with the world-anchored pages above.
 
 ## Simulation clock and calendar
 

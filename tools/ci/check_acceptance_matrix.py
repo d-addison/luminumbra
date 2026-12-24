@@ -74,6 +74,7 @@ REVIEWED_EXCLUSION_OVERRIDES = {
 # hide obligations. Unique exact-text relocations retain the audit and its context
 # checks; new exclusions require a reviewed change to this table.
 # Restored requirements: dw.policy.036 / .039 (C4 behavior and omission rules),
+# dw.policy.037 / .038 (field anchoring and energy cadence now depend on active regions),
 # ar.history.020 (historical evidence must retain its provenance).
 # dw.intro.006 now maps the regional continuation qualification plan; the
 # superseded navigation sentence is covered by the updated dw.intro.005 quote.
@@ -107,15 +108,11 @@ AUDITED_EXCLUSIONS = frozenset({
      'current-behaviour', '63df65c87941e51dd537a5019c6d8bb9465ef255a6b72e6d9b1fa25c05a0ff39'),
     # Explicit Current behaviour: shipped systems and legacy cadence, not C4 duties.
     ('dw.policy.033', 'docs/distant-world.md#per-system-distant-policy',
-     'current-behaviour', '9e353e05c508ef37e59954ca963443e5d98106cde1ee99e8b4ab995309070e3f'),
+     'current-behaviour', 'f41c9557275b090d92c28bafc6a208e40da4858c0c312633d73e29db6b5b8a83'),
     ('dw.policy.034', 'docs/distant-world.md#per-system-distant-policy',
      'current-behaviour', '794123672747d0730701bb32379773e6dc24558368d53ebc8a575d13137106e5'),
     ('dw.policy.035', 'docs/distant-world.md#per-system-distant-policy',
      'current-behaviour', 'ba95962c50d32ccfb4df8ad58f6885abe89b759850bceb95912ad61d237ba486'),
-    ('dw.policy.037', 'docs/distant-world.md#per-system-distant-policy',
-     'current-behaviour', 'ccf3278a7425699d76ca30c6349c1cf07c1a6dca1670288993e899606f54b7a9'),
-    ('dw.policy.038', 'docs/distant-world.md#per-system-distant-policy',
-     'current-behaviour', '9dcea40b87f68a9706b1b16728321c16fc5b11fee3ae5c2f6e9100863526c083'),
     # Explicit Current behaviour: existing measurement gaps.
     ('dw.perf.018', 'docs/distant-world.md#performance-measurement-contract',
      'current-behaviour', 'cb8065e134442e599b949ec44f8413f32b66648c28c900d6fa8842df2bb9812a'),

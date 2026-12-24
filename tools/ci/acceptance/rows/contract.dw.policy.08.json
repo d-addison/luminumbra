@@ -1,0 +1,18 @@
+{
+  "id": "contract.dw.policy.08",
+  "source": "docs/distant-world.md#per-system-distant-policy",
+  "statement": "Acceptance obligations: scent, soil and irrigation anchoring with active regions off and on; the legacy energy cadence record and its move into ledger ages.",
+  "status": "planned",
+  "requirements": [
+    "dw.policy.037",
+    "dw.policy.038",
+    "dw.policy.042"
+  ],
+  "evidence": [
+    {
+      "kind": "ctest",
+      "ref": "DwPolicyContract.Requirements08",
+      "planned": "Named future oracle for spawn-anchored and region-owned scent, soil and irrigation, the header-only energy cadence record, and its migration into ledger energy ages. Not a landed test; no native execution or artifact qualification is supplied by this row.; owner: ds"
+    }
+  ]
+}

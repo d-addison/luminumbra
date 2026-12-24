@@ -1027,6 +1027,24 @@
       "text": "Game data can enable [regional wildlife activation](creature-entities.md)."
     },
     {
+      "id": "dw.policy.037",
+      "source": "docs/distant-world.md#per-system-distant-policy",
+      "quote": "Scent, soil and irrigation are spawn-anchored with `sim.active_regions` off and are stored in region-owned world cells with it on.",
+      "text": "Scent, soil and irrigation are spawn-anchored with `sim.active_regions` off and are stored in region-owned world cells with it on."
+    },
+    {
+      "id": "dw.policy.038",
+      "source": "docs/distant-world.md#per-system-distant-policy",
+      "quote": "With `sim.active_regions` off, an empty energy layer's non-aligned legacy cadence is preserved in an EFS1 header-only record;",
+      "text": "With `sim.active_regions` off, an empty energy layer's non-aligned legacy cadence is preserved in an EFS1 header-only record;"
+    },
+    {
+      "id": "dw.policy.042",
+      "source": "docs/distant-world.md#per-system-distant-policy",
+      "quote": "loading that record with active regions on moves the cadence into the ledger's energy ages;",
+      "text": "loading that record with active regions on moves the cadence into the ledger's energy ages;"
+    },
+    {
       "id": "dw.calendar.001",
       "source": "docs/distant-world.md#simulation-clock-and-calendar",
       "quote": "One persisted absolute tick base continues across save and load.",
@@ -5561,8 +5579,8 @@
     {
       "id": "dw.policy.033",
       "source": "docs/distant-world.md#per-system-distant-policy",
-      "quote": "With `sim.active_regions` off, wind, weather and aether remain spawn-anchored.",
-      "text": "With `sim.active_regions` off, wind, weather and aether remain spawn-anchored.",
+      "quote": "Current behaviour: With `sim.active_regions` off, wind, weather and aether remain spawn-anchored.",
+      "text": "Current behaviour: With `sim.active_regions` off, wind, weather and aether remain spawn-anchored.",
       "reason": "Descriptive Current behaviour paragraph contrasts shipped behaviour with the accepted future contract; it is not an acceptance requirement.",
       "category": "current-behaviour"
     },
@@ -5579,22 +5597,6 @@
       "source": "docs/distant-world.md#per-system-distant-policy",
       "quote": "These fixed grids do not follow the player;",
       "text": "These fixed grids do not follow the player;",
-      "reason": "Descriptive Current behaviour paragraph contrasts shipped behaviour with the accepted future contract; it is not an acceptance requirement.",
-      "category": "current-behaviour"
-    },
-    {
-      "id": "dw.policy.037",
-      "source": "docs/distant-world.md#per-system-distant-policy",
-      "quote": "Scent, soil and irrigation remain spawn-anchored.",
-      "text": "Scent, soil and irrigation remain spawn-anchored.",
-      "reason": "Descriptive Current behaviour paragraph contrasts shipped behaviour with the accepted future contract; it is not an acceptance requirement.",
-      "category": "current-behaviour"
-    },
-    {
-      "id": "dw.policy.038",
-      "source": "docs/distant-world.md#per-system-distant-policy",
-      "quote": "C1 also preserves an empty energy layer's non-aligned legacy cadence in an EFS1 header-only record;",
-      "text": "C1 also preserves an empty energy layer's non-aligned legacy cadence in an EFS1 header-only record;",
       "reason": "Descriptive Current behaviour paragraph contrasts shipped behaviour with the accepted future contract; it is not an acceptance requirement.",
       "category": "current-behaviour"
     },
