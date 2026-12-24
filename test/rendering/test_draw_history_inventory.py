@@ -81,6 +81,7 @@ PRODUCERS = {
     "passes/PlantProcgenPass.cpp": [("draw_scene", "PlantDraw")],
     "passes/PostPass.h": [("draw_fullscreen", "Presentation")],
     "passes/ShadowPass.cpp": [("draw_shadow_casters", "SkinnedCasterDraw"),
+                              ("draw_creature_casters", "SkinnedCasterDraw"),
                               ("draw_held_casters", "CasterDraw"),
                               ("draw_shadow", "ShadowDraw")],
     "passes/SkyboxPass.cpp": [("draw", "Dome"), ("draw_fullscreen", "Overlay"),
