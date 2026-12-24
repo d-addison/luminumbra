@@ -1667,6 +1667,18 @@ private:
         float project(float generated, std::size_t index) const;
     };
     mutable std::unordered_map<u64, CollisionColumn> m_collision_columns;
+    // Decoded saved terrain for ground objects, oldest first. A clean saved chunk keeps no
+    // ground_edit, and without this each falling object would read its file on every tick.
+    // Null means that the record holds water only.
+    struct SavedGround {
+        ChunkID id = 0;
+        std::shared_ptr<const world::SimulationTerrain> terrain;
+    };
+    static constexpr std::size_t kSavedGroundLimit = 64;
+    mutable std::vector<SavedGround> m_saved_ground;
+    // False when the saved terrain is missing or unusable.
+    bool saved_ground(const IVec3& coords,
+                      std::shared_ptr<const world::SimulationTerrain>& out) const;
     void update_collision_slab(const IVec3& coords,
                                const std::shared_ptr<Chunk>& source,
                                std::span<const bool> changed = {}) const;
