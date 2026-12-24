@@ -29,12 +29,9 @@ using luminumbra::foliage::FarmingController;
 constexpr float kEyeHeight = 1.7f;
 constexpr float kPlantRadius = 3.0f; // as for the player of a world of its own
 constexpr float kItemRadius = 1.0f;
-constexpr float kStrikeRadius = 1.0f;
 constexpr float kBodyHeight = 1.8f;
 constexpr float kBodyRadius = 0.5f;
-constexpr std::int32_t kStrikePush = 2500; // mm/s
 constexpr std::uint64_t kActionTicks = 6;
-constexpr std::uint64_t kStrikeTicks = 15;
 constexpr std::uint16_t kMaxCount = 999;
 
 template<std::unsigned_integral T, typename Output>
@@ -235,33 +232,6 @@ struct Actor {
         return Result::Done;
     }
 
-    Result Strike() const {
-        const World::SessionRoster::Entry* target = nullptr;
-        float best = kStrikeRadius;
-        for (const auto& entry : roster.entries()) {
-            Vec3 near = avatars[entry.avatar].position;
-            near.y = std::clamp(aim.y, near.y, near.y + kBodyHeight);
-            const float distance = glm::distance(near, aim);
-            if (entry.player == self.player || entry.suspended || distance >= best)
-                continue;
-            best = distance;
-            target = &entry;
-        }
-        if (!target)
-            return Result::NothingThere;
-        const Vec3 away = avatars[target->avatar].position - avatars[self.avatar].position;
-        const float length = std::sqrt(away.x * away.x + away.z * away.z);
-        if (length < 0.01f)
-            return Result::NothingThere;
-        const auto push = [&](float part) {
-            return static_cast<std::int32_t>(
-                std::lround(part / length * static_cast<float>(kStrikePush)));
-        };
-        return session.QueueBodyImpulse(target->body, {push(away.x), 0, push(away.z)}, tick)
-                   ? Result::Done
-                   : Result::Unavailable;
-    }
-
     Result Run() const {
         const Vec3 eye = avatars[self.avatar].position + Vec3(0.0f, kEyeHeight, 0.0f);
         if (!(glm::distance(eye, aim) <= SessionActionReach(action.kind)))
@@ -283,7 +253,7 @@ struct Actor {
             case Kind::Equip:
                 return Equip();
             case Kind::Strike:
-                return Strike();
+                break; // a swing is body input, see game/LiveCombat.h
         }
         return Result::Unsupported;
     }
@@ -330,7 +300,7 @@ void SessionActions::Apply(GameSession& session,
         return;
     }
     // A refused action takes its time too, so asking again and again cannot load the host.
-    state.ready_tick = tick + (action.kind == Kind::Strike ? kStrikeTicks : kActionTicks);
+    state.ready_tick = tick + kActionTicks;
     const Vec3 aim(static_cast<float>(action.aim_mm[0]) * 0.001f,
                    static_cast<float>(action.aim_mm[1]) * 0.001f,
                    static_cast<float>(action.aim_mm[2]) * 0.001f);

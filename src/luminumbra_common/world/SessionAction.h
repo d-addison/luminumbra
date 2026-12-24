@@ -24,9 +24,9 @@ enum class SessionActionKind : std::uint8_t {
     Fertilize = 5,
     Harvest = 6,
     PickUp = 7,
-    Throw = 8, // the carried item in the hand lands at the aim
-    Equip = 9, // subject: the place of the carried item, from 0
-    Strike = 10,
+    Throw = 8,   // the carried item in the hand lands at the aim
+    Equip = 9,   // subject: the place of the carried item, from 0
+    Strike = 10, // no longer does anything: a swing is body input
 };
 
 struct SessionAction {

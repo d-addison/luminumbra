@@ -12,6 +12,7 @@
 #include "game/BipedRoster.h"
 #include "luminumbra_common/animation/RigCompanion.h"
 #include "luminumbra_common/body/BodyContinuation.h"
+#include "luminumbra_common/body/MeleeClock.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/core/SystemConfig.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
@@ -24,6 +25,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -39,15 +41,27 @@ using Luminumbra::Rendering::Camera;
 
 constexpr body::BodyKey kPlayer{body::BodyKind::Avatar, 1, 1};
 
+// Items need a world with regions, which every normal world has.
+struct Regions {
+    bool enabled = false;
+    std::filesystem::path load{}; // a saved state to continue
+};
+
 class PlayedWorld {
 public:
     explicit PlayedWorld(LocalBodySession::Mode mode = LocalBodySession::Mode::Live,
-                         float height = 0.5f) {
+                         float height = 0.5f,
+                         const Regions& regions = {}) {
         jobs_.startup(1);
         session_ = std::make_unique<Luminumbra::world::GameSession>();
         session_->SetRootPath(root_.root_string());
         session_->SetJobSystem(&jobs_);
+        if (regions.enabled)
+            session_->SetActiveRegionsEnabled(true);
         EXPECT_TRUE(session_->CreateTransientWorld("Local body", "1337", "default"));
+        if (!regions.load.empty()) {
+            EXPECT_TRUE(session_->LoadWorldStateFrom(regions.load));
+        }
         const auto spawn = session_->GetMetadata().spawnPoint;
         EXPECT_TRUE(session_->GetWorldSystem()->EnsureSurfaceReadyNear(
             spawn, session_->GetPhysicsSystem(), 1, 1));
@@ -89,6 +103,9 @@ public:
     }
     Camera& camera() {
         return *camera_;
+    }
+    std::filesystem::path root() const {
+        return root_.path();
     }
     const body::BodyState& state() {
         return session_->BodyRoster().Find(kPlayer)->ledger.state();
@@ -137,6 +154,70 @@ TEST(BodyHostCutover, Production) {
     world.player().reset();
     EXPECT_TRUE(world.session().BodyRoster().empty());
     world.Tick();
+}
+
+// The whole way from the keys to the ground and back, in a world of one's own.
+TEST(LocalBodyHands, TheGrabKeyTakesTheItemInSightAndTheSaveKeepsItInTheHand) {
+    PlayedWorld world(LocalBodySession::Mode::Live, 0.5f, {.enabled = true});
+    ASSERT_NE(world.player(), nullptr);
+    world.Tick(30);
+    world.player()->Present(1.0f / 60.0f);
+    const auto at = world.camera().Position + world.camera().Front * 1.0f;
+    const auto id = world.session().SpawnGroundObject(7, at, 0, 0);
+    ASSERT_NE(id, 0u);
+    const auto press = [](PlayedWorld& in, InputAction action) {
+        in.Key(action, true);
+        in.Tick(3);
+        in.Key(action, false);
+        in.Tick(3);
+    };
+    world.Tick();
+    press(world, InputAction::Grab);
+    ASSERT_EQ(world.session().BodyCustody().size(), 1u);
+    EXPECT_EQ(world.session().GetGroundObjects().find(id), nullptr);
+    EXPECT_TRUE(world.player()->Host().HoldsItem());
+
+    const auto save = world.root() / "held-item";
+    ASSERT_TRUE(world.session().SaveWorldStateTo(save));
+    EXPECT_EQ(world.session().BodyCustody().size(), 1u) << "saving takes nothing away";
+    {
+        PlayedWorld again(LocalBodySession::Mode::Live, 0.5f, {.enabled = true, .load = save});
+        ASSERT_NE(again.player(), nullptr);
+        again.Tick(3);
+        ASSERT_EQ(again.session().BodyCustody().size(), 1u);
+        EXPECT_EQ(again.session().GetGroundObjects().find(id), nullptr);
+        EXPECT_TRUE(again.player()->Host().HoldsItem());
+        press(again, InputAction::Grab);
+        EXPECT_TRUE(again.session().BodyCustody().empty());
+        EXPECT_NE(again.session().GetGroundObjects().find(id), nullptr);
+    }
+
+    press(world, InputAction::Grab);
+    EXPECT_TRUE(world.session().BodyCustody().empty());
+    EXPECT_NE(world.session().GetGroundObjects().find(id), nullptr);
+}
+
+TEST(LocalBodyHands, TheMeleeAndGuardKeysMoveTheArms) {
+    PlayedWorld world;
+    ASSERT_NE(world.player(), nullptr);
+    world.Tick(30);
+    const auto melee = [&] {
+        body::MeleeState state;
+        EXPECT_TRUE(body::ReadMelee(world.player()->Profile(), world.state(), state));
+        return state;
+    };
+    world.Key(InputAction::Melee, true);
+    world.Tick(3);
+    world.Key(InputAction::Melee, false);
+    EXPECT_NE(melee().phase, body::MeleePhase::Ready);
+    world.Tick(60);
+    EXPECT_EQ(melee().phase, body::MeleePhase::Ready);
+    world.Key(InputAction::Guard, true);
+    world.Tick(5);
+    EXPECT_NE(melee().guard, 0u);
+    world.Key(InputAction::Guard, false);
+    world.Tick(15);
+    EXPECT_EQ(melee().guard, 0u);
 }
 
 // Stands for a host: the body moves in the session, the commands only get written down.

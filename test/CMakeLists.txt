@@ -732,6 +732,7 @@ add_executable(runtime_join_test
     ${_authority_profile_test_seam}
     common/LockstepReconnect_test.cpp
     common/RuntimeCheckpoint_test.cpp
+    common/LiveCombat_test.cpp
     common/SessionActions_test.cpp
     common/SessionBodies_test.cpp
     common/SessionJoinProtocol_test.cpp
@@ -3633,6 +3634,7 @@ add_executable(input_capture_one_shot_test
     client/BodyAimView_test.cpp
     client/BodyHostCutover_test.cpp
     client/BodyFeelMatrix_test.cpp
+    client/BodyHandsInput_test.cpp
     rendering/BodyCapture_test.cpp
 )
 target_include_directories(input_capture_one_shot_test PRIVATE

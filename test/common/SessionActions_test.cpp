@@ -248,21 +248,20 @@ TEST_F(SessionActionsTest, APlayerThatLeavesPutsItsItemsDown) {
     ASSERT_NE(session->GetGroundObjects().find(id), nullptr);
 }
 
-TEST_F(SessionActionsTest, AStrikePushesTheOtherPlayerOnly) {
-    const auto body = [&](std::uint64_t player) {
+// A swing is body input, see test/common/LiveCombat_test.cpp. The old request must not push too.
+TEST_F(SessionActionsTest, TheOldStrikeDoesNothing) {
+    const auto body = [&] {
         return session->BodyRoster()
-            .Find(Luminumbra::World::SessionBodyKey(player))
+            .Find(Luminumbra::World::SessionBodyKey(2))
             ->ledger.state()
             .position_mm;
     };
-    const auto self = body(1);
-    const auto other = body(2);
-    ASSERT_EQ(Do(1, Kind::Strike, avatars[1].position + Vec3(0.0f, 1.0f, 0.0f)), Result::Done);
+    const auto before = body();
+    ASSERT_EQ(Do(1, Kind::Strike, avatars[1].position + Vec3(0.0f, 1.0f, 0.0f)),
+              Result::Unsupported);
     for (int i = 0; i < 10; ++i)
         ASSERT_TRUE(Tick());
-    EXPECT_GT(body(2)[0], other[0] + 50);
-    EXPECT_LE(std::abs(body(1)[0] - self[0]), 20);
-    EXPECT_EQ(Do(1, Kind::Strike, Ground(98.0f, 100.0f)), Result::NothingThere);
+    EXPECT_LE(std::abs(body()[0] - before[0]), 20);
 }
 
 TEST_F(SessionActionsTest, ADamagedActionDoesNothingAndNeverFailsATick) {

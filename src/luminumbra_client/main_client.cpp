@@ -32,6 +32,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "app/GameScreens.h"
 #include "app/GraphicsSessionOverrides.h"
 #include "app/GraphicsStartup.h"
+#include "app/HandsPresentation.h"
 #include "app/HangWatchdog.h"
 #include "app/InputCallbacks.h"
 #include "app/KitBrowserPanel.h"
@@ -1612,10 +1613,16 @@ static void HandleVisitVerbs(const PlayerVerbs& verbs,
     ask(IA::FarmHarvest, held.farmHarvest, Kind::Harvest);
     ask(IA::TerrainDig, held.terraformDig, Kind::Dig);
     ask(IA::TerrainFill, held.terraformFill, Kind::Fill);
-    ask(IA::Grab, held.visitPickUp, Kind::PickUp);
-    ask(IA::Throw, held.visitThrow, Kind::Throw);
-    ask(IA::Reload, held.visitEquip, Kind::Equip);
-    ask(IA::Melee, held.visitStrike, Kind::Strike);
+    // Taking, throwing and hitting are the body's own, as in a world of its own. These two are
+    // for items that a player already carried in a save from before that.
+    const auto* carried = visit.hands();
+    const auto carries = [](const auto& item) {
+        return item.has_value();
+    };
+    if (carried && !verbs.player.HoldsItem() && std::ranges::any_of(carried->items, carries)) {
+        ask(IA::Throw, held.visitThrow, Kind::Throw);
+        ask(IA::Reload, held.visitEquip, Kind::Equip);
+    }
 
     while (const auto answer = visit.TakeAnswer()) {
         if (!answer->text.empty() && ui)
@@ -4701,6 +4708,7 @@ int main(int argc, char* argv[]) {
     // Place spawns the game item whose render reference names the pinned part, through the
     // ground object path, with the same rules as any other ground spawn.
     KitGroundDraws kitGround;
+    Luminumbra::Client::App::HandsPresentation hands;
     std::uint64_t placedGroundId = 0;
     const auto placeKitItem = luminumbra::game::PlaceKitItems(
         [&] { return luminumbra::game::KitItemJoin::Load(root_dir); },
@@ -6607,6 +6615,16 @@ int main(int argc, char* argv[]) {
                 g_app.audio.hum.update(*audioManager, {}, false);
                 g_app.audio.caves.drawn = false;
             }
+            if (currentState == GameState::IN_GAME && gameSession && g_localPlayer) {
+                const auto own = g_localPlayer->Walking()
+                                     ? std::optional(g_localPlayer->State().key)
+                                     : std::nullopt;
+                for (auto& sound : hands.Update(
+                         *gameSession, g_localPlayer->Profile(), own, *g_camera, kitGround))
+                    g_app.audio.world.handed.push_back(std::move(sound));
+            } else if (!gameSession) {
+                hands.Forget();
+            }
             kitBrowser.BeginFrame(
                 renderPipeline,
                 currentState == GameState::IN_GAME && DeveloperUiAllowed(g_app) &&
@@ -6909,7 +6927,8 @@ int main(int argc, char* argv[]) {
                         gameSession->BodyRoster(),
                         own ? std::optional(own->ledger.state().key) : std::nullopt,
                         deltaTime,
-                        static_cast<float>(gameSession->GetSimulationClock().fixed_dt()));
+                        static_cast<float>(gameSession->GetSimulationClock().fixed_dt()),
+                        g_localPlayer ? &g_localPlayer->Profile() : nullptr);
                     if (g_app.worldDressing.visitedWildlife) {
                         UpdateVisitedWildlife(g_app.worldDressing.visited,
                                               gameSession.scene(),

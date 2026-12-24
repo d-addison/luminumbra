@@ -85,8 +85,10 @@ TEST(GroundObjectStoreTest, ValidRejectsBadFields) {
     EXPECT_FALSE(GroundObjectStore::valid(object));
 
     object = MakeObject(1);
-    object.flags = 2;
+    object.flags = 4;
     EXPECT_FALSE(GroundObjectStore::valid(object));
+    object.flags = GroundObject::kHeld;
+    EXPECT_TRUE(GroundObjectStore::valid(object));
     object.flags = 1;
     EXPECT_TRUE(GroundObjectStore::valid(object));
 
