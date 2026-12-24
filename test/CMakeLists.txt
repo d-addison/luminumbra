@@ -691,6 +691,17 @@ target_link_libraries(common_tests PRIVATE
     server_smoke_artifact_test_support
 )
 
+# The shipping server world, compiled once for every test that boots one.
+add_library(server_world_test_support STATIC
+    ../src/luminumbra_server/BalancedBodies.cpp
+    ../src/luminumbra_server/ServerWorldRunner.cpp
+    ../src/luminumbra_server/ServerWorldSession.cpp
+    ../src/luminumbra_server/TerrainEditRoster.cpp
+)
+target_include_directories(server_world_test_support PRIVATE ../src ../src/luminumbra_common)
+target_link_libraries(server_world_test_support PUBLIC luminumbra_common)
+luminumbra_configure_first_party_target(server_world_test_support)
+
 # Runtime checkpoints, joins and reconnects, up to two shipping server runners.
 add_executable(runtime_join_test
     ${_authority_profile_test_seam}
@@ -700,15 +711,13 @@ add_executable(runtime_join_test
     common/SessionJoin_test.cpp
     common/SessionJoinWorld_test.cpp
     common/SessionWorldRunner_test.cpp
-    ../src/luminumbra_server/ServerWorldRunner.cpp
-    ../src/luminumbra_server/ServerWorldSession.cpp
     ../src/luminumbra_server/SessionGuest.cpp
-    ../src/luminumbra_server/TerrainEditRoster.cpp
 )
 target_include_directories(runtime_join_test PRIVATE ../src ../src/luminumbra_common)
 target_compile_definitions(runtime_join_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 target_link_libraries(runtime_join_test PRIVATE
     gtest_main
+    server_world_test_support
     luminumbra_common
     luminumbra_save_fixture_support
     server_smoke_artifact_test_support
@@ -2775,9 +2784,6 @@ target_link_libraries(ecology_tick_perf_test PRIVATE
 
 add_executable(runtime_world_visual_validation_test
     performance/runtime_world_visual_validation_test.cpp
-    ../src/luminumbra_server/BalancedBodies.cpp
-    ../src/luminumbra_server/ServerWorldRunner.cpp
-    ../src/luminumbra_server/ServerWorldSession.cpp
     ../src/luminumbra_server/modes/ModeHelpers.cpp
     ../src/luminumbra_server/modes/Replay.cpp
 )
@@ -2793,6 +2799,7 @@ target_include_directories(runtime_world_visual_validation_test PRIVATE
 
 target_link_libraries(runtime_world_visual_validation_test PRIVATE
     gtest_main
+    server_world_test_support
     luminumbra_common
     luminumbra_client_qa
     glfw
@@ -3130,10 +3137,6 @@ add_executable(world_open_refusal_test
     persistence/saved_world_catalog_responsiveness_test.cpp
     persistence/host_scheduler_fault_test.cpp
     persistence/verified_snapshot_region_test.cpp
-    ../src/luminumbra_server/BalancedBodies.cpp
-    ../src/luminumbra_server/ServerWorldRunner.cpp
-    ../src/luminumbra_server/ServerWorldSession.cpp
-    ../src/luminumbra_server/TerrainEditRoster.cpp
     ../src/luminumbra_server/modes/ModeHelpers.cpp
     ../src/luminumbra_server/modes/Replay.cpp
     ../src/luminumbra_server/modes/Heavy.cpp
@@ -3143,7 +3146,7 @@ add_executable(world_open_refusal_test
 )
 target_include_directories(world_open_refusal_test PRIVATE ../src ../src/luminumbra_common ../src/luminumbra_client)
 target_compile_definitions(world_open_refusal_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
-target_link_libraries(world_open_refusal_test PRIVATE gtest_main luminumbra_common luminumbra_save_fixture_support server_smoke_artifact_test_support)
+target_link_libraries(world_open_refusal_test PRIVATE gtest_main server_world_test_support luminumbra_common luminumbra_save_fixture_support server_smoke_artifact_test_support)
 
 # Surface admission exercises both shipping launch parsers without a device.
 add_executable(runtime_surface_options_test
