@@ -131,6 +131,7 @@ protected:
         ui = std::make_unique<Luminumbra::Client::RmlUiManager>(SourceRoot().string() + "/");
         ui->Init(context.window(), nullptr);
         ASSERT_NE(ui->GetContext(), nullptr);
+        ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui->Documents()));
         bindings.app = &app;
         bindings.router = &router;
         bindings.in_world = true;
@@ -150,6 +151,11 @@ protected:
             if (ui->GetContext())
                 ui->Shutdown();
         }
+    }
+
+    // The shipped HUD has no text field, so the tests put their own block in it.
+    Rml::Element* AddHudBlock() {
+        return hud->AppendChild(hud->CreateElement("div"));
     }
 
     bool SampleDrop(int action) {
@@ -183,9 +189,9 @@ TEST_F(HudKeyboardTest, DefaultFocusAllowsOneSeedDropPerPressAndTypingBlocksDrop
     EXPECT_FALSE(SampleDrop(GLFW_RELEASE));
 
     // Keep the same in-world document so only the focused control can take the key.
-    auto* hint = hud->GetElementById("tutorial_hint");
-    ASSERT_NE(hint, nullptr);
-    hint->SetInnerRML(R"(<input type="text" id="chat"/>)");
+    auto* block = AddHudBlock();
+    ASSERT_NE(block, nullptr);
+    block->SetInnerRML(R"(<input type="text" id="chat"/>)");
     ui->Update();
     auto* field = hud->GetElementById("chat");
     ASSERT_NE(field, nullptr);
@@ -204,9 +210,9 @@ TEST_F(HudKeyboardTest, DefaultFocusAllowsOneSeedDropPerPressAndTypingBlocksDrop
 }
 
 TEST_F(HudKeyboardTest, NearestEditableDeclarationControlsKeyboardCapture) {
-    auto* hint = hud->GetElementById("tutorial_hint");
-    ASSERT_NE(hint, nullptr);
-    hint->SetInnerRML(R"(<div contenteditable="true"><span id="line">Text</span></div>)");
+    auto* block = AddHudBlock();
+    ASSERT_NE(block, nullptr);
+    block->SetInnerRML(R"(<div contenteditable="true"><span id="line">Text</span></div>)");
     ui->Update();
     auto* line = hud->GetElementById("line");
     ASSERT_NE(line, nullptr);
