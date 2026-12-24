@@ -1606,6 +1606,15 @@ add_executable(audio_device_recovery_test
 target_include_directories(audio_device_recovery_test PRIVATE ../src ../src/luminumbra_client)
 target_link_libraries(audio_device_recovery_test PRIVATE gtest_main nlohmann_json)
 luminumbra_configure_first_party_target(audio_device_recovery_test)
+
+# Sound engine core rendered offline (CPU-only, GL-free, no audio device).
+add_executable(sound_engine_test
+    audio/spatializer_test.cpp
+)
+target_include_directories(sound_engine_test PRIVATE ../include ../src ../src/luminumbra_client)
+target_link_libraries(sound_engine_test PRIVATE gtest_main glm::glm nlohmann_json)
+luminumbra_configure_first_party_target(sound_engine_test)
+
 # Deterministic offline/real-time HRTF binaural spatializer (CPU-only, GL-free, no audio device).
 add_executable(hrtf_spatializer_test
     audio/hrtf_spatializer_test.cpp
@@ -4214,6 +4223,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     effect_budgets_quotas_test
     acoustic_material_table_test
     audio_device_recovery_test
+    sound_engine_test
     hrtf_spatializer_test
     frame_audio_state_test
     prop_feedback_test
@@ -4416,6 +4426,7 @@ foreach(_lum_gtest_target ${LUMINUMBRA_GTEST_TARGETS})
             PROPERTIES LABELS "audio" TIMEOUT 30
             TEST_LIST ${_lum_gtest_target}_TESTS)
     elseif(_lum_gtest_target STREQUAL voice_mix_policy_test OR
+           _lum_gtest_target STREQUAL sound_engine_test OR
            _lum_gtest_target STREQUAL thunder_propagation_test)
         gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
             TEST_LIST ${_lum_gtest_target}_TESTS
