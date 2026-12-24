@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <numbers>
+#include <optional>
 
 #include <glm/common.hpp>
 #include <glm/geometric.hpp>
@@ -56,6 +57,28 @@ float CutoffFor(float ratio) {
 }
 
 } // namespace
+
+AcousticSurfaces MakeAcousticSurfaces(const AcousticMaterialTable& table) {
+    // Smooth-sample values from the table become rough natural ground: sound meets
+    // cracks and ledges that a one-metre cell leaves out, about three bounces' worth.
+    constexpr float kRoughness = 3.0f;
+    const auto rough = [](float value) {
+        return 1.0f - std::pow(1.0f - std::clamp(value, 0.0f, 1.0f), kRoughness);
+    };
+    const auto convert = [&](const AcousticMaterial& material) {
+        AcousticSurface surface;
+        surface.absorption = {
+            rough(material.absorption.low), rough(material.absorption.mid), rough(material.absorption.high)};
+        surface.transmission = {
+            material.transmission.low, material.transmission.mid, material.transmission.high};
+        surface.scattering = rough(material.scattering.mid);
+        return surface;
+    };
+    const AcousticSurface stone = convert(table.Require("stone"));
+    const AcousticSurface soil = convert(table.Require("soil"));
+    // Air, stone, soil, grass, sand, deepslate, lumin crystal, water.
+    return {stone, stone, soil, soil, soil, stone, stone, convert(table.Require("water"))};
+}
 
 AcousticPathSolver::AcousticPathSolver()
     : cost_(AcousticGrid::kCells, kUnvisited)
@@ -237,9 +260,9 @@ std::size_t AcousticPathSolver::Solve(const AcousticGrid& grid,
     return count;
 }
 
-AcousticEnclosure AcousticPathSolver::Enclosure(const AcousticGrid& grid,
-                                                const AcousticSurfaces& surfaces,
-                                                const glm::vec3& listener) {
+AcousticEnclosure MeasureEnclosure(const AcousticGrid& grid,
+                                   const AcousticSurfaces& surfaces,
+                                   const glm::vec3& listener) {
     AcousticEnclosure room;
     if (!std::isfinite(listener.x + listener.y + listener.z))
         return room;
@@ -256,7 +279,6 @@ AcousticEnclosure AcousticPathSolver::Enclosure(const AcousticGrid& grid,
         for (std::size_t band = 0; band < 3; ++band)
             absorbed[band] += surface.absorption[band];
     }
-    work_.rays += kEnclosureRays;
     room.openness = 1.0f - static_cast<float>(hits) / kEnclosureRays;
     if (hits == 0)
         return room;
@@ -267,7 +289,7 @@ AcousticEnclosure AcousticPathSolver::Enclosure(const AcousticGrid& grid,
         const float mean = std::clamp(
             (absorbed[band] + static_cast<float>(kEnclosureRays - hits)) / kEnclosureRays, 0.005f, 0.99f);
         const float loss = -std::log(1.0f - mean);
-        room.rt60[band] = std::clamp(0.0403f * room.mean_free_path / loss, 0.1f, 6.0f);
+        room.rt60[band] = 0.0403f * room.mean_free_path / loss;
     }
     return room;
 }

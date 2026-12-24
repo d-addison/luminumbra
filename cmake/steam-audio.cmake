@@ -1,7 +1,7 @@
 # Optional Steam Audio 4.8.1 release binary and SADIE II filters (#2433).
 #
-# Off by default: with no root the client builds without it and keeps the pan-only
-# spatializer. Prepare a root with tools/audio/stage_steam_audio.py. Configuring
+# Off by default: with no root the client builds without it, pans and uses a simple
+# reverb. Prepare a root with tools/audio/stage_steam_audio.py. Configuring
 # never downloads. Both Windows toolchains use Valve's phonon.dll through its C API;
 # a MinGW-compiled copy risks misaligned AVX spills (GCC bug 54412).
 set(LUMINUMBRA_STEAM_AUDIO_ROOT "" CACHE PATH "Directory written by tools/audio/stage_steam_audio.py")
@@ -13,7 +13,7 @@ set(LUMINUMBRA_STEAM_AUDIO_RECORD "${CMAKE_CURRENT_LIST_DIR}/../vendor/audio-dep
 function(luminumbra_configure_steam_audio)
     add_library(luminumbra_steam_audio INTERFACE)
     if(NOT LUMINUMBRA_STEAM_AUDIO_ROOT)
-        message(STATUS "Steam Audio: not configured, pan-only spatializer")
+        message(STATUS "Steam Audio: not configured, sounds are panned with a simple reverb")
         return()
     endif()
 

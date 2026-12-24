@@ -4,6 +4,7 @@
 // straight, around corners, or through the ground. Worker thread only.
 
 #include "AcousticGrid.h"
+#include "AcousticMaterialTable.h"
 
 #include <array>
 #include <cstddef>
@@ -25,6 +26,8 @@ struct AcousticSurface {
 // Indexed by MaterialType id; entry 0 (air) is unused.
 using AcousticSurfaces = std::array<AcousticSurface, AcousticGrid::kMaterials>;
 
+[[nodiscard]] AcousticSurfaces MakeAcousticSurfaces(const AcousticMaterialTable& table);
+
 inline constexpr float kOpenLowPassHz = 20'000.0f;
 
 struct AcousticPath {
@@ -42,18 +45,22 @@ struct AcousticPathSource {
     float radius_m = 0.0f;
 };
 
-// The space around the listener, for the simple reverb used without the library.
+// The space around the listener, estimated from 128 rays.
 struct AcousticEnclosure {
     float openness = 1.0f;       // [0, 1] share of directions that meet no surface.
     float mean_free_path = 0.0f; // Metres.
     std::array<float, 3> rt60{0.0f, 0.0f, 0.0f};
 };
 
+inline constexpr int kEnclosureRays = 128;
+[[nodiscard]] AcousticEnclosure MeasureEnclosure(const AcousticGrid& grid,
+                                                 const AcousticSurfaces& surfaces,
+                                                 const glm::vec3& listener);
+
 class AcousticPathSolver {
 public:
     static constexpr std::size_t kMaxSources = 96;
     static constexpr int kSightRays = 9;
-    static constexpr int kEnclosureRays = 128;
     // Cells one search may settle, whatever the terrain looks like.
     static constexpr std::size_t kMaxVisits = 120'000;
     static constexpr float kMaxPath = 60.0f;
@@ -71,10 +78,6 @@ public:
                       const glm::vec3& listener,
                       std::span<const AcousticPathSource> sources,
                       std::span<AcousticPath> out);
-
-    [[nodiscard]] AcousticEnclosure Enclosure(const AcousticGrid& grid,
-                                              const AcousticSurfaces& surfaces,
-                                              const glm::vec3& listener);
 
     [[nodiscard]] const Work& last_work() const {
         return work_;

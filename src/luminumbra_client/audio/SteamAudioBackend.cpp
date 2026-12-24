@@ -7,6 +7,8 @@
 #include <atomic>
 #include <cmath>
 #include <fstream>
+#include <limits>
+#include <utility>
 #include <vector>
 
 #include <glm/common.hpp>
@@ -72,10 +74,6 @@ void IPLCALL AnyHit(const IPLRay* ray, float nearest, float farthest, IPLuint8* 
 } // namespace
 
 struct SteamAudioBackend::State {
-    struct Voice {
-        IPLBinauralEffect effect = nullptr;
-    };
-
     IPLContext context = nullptr;
     IPLHRTF voice_hrtf = nullptr;
     IPLScene scene = nullptr;
@@ -84,7 +82,7 @@ struct SteamAudioBackend::State {
     IPLReflectionEffect reflection = nullptr;
     IPLAmbisonicsDecodeEffect binaural_decode = nullptr;
     IPLAmbisonicsDecodeEffect speaker_decode = nullptr;
-    std::array<Voice, kMaxRenderedVoices> voices{};
+    std::array<IPLBinauralEffect, kMaxRenderedVoices> voices{};
     TraceScene trace{};
     SteamAudioConfig config{};
     int channels = 0;
@@ -99,8 +97,8 @@ struct SteamAudioBackend::State {
     std::atomic<IPLReflectionEffectIR> response{nullptr};
 
     ~State() {
-        for (Voice& voice : voices)
-            iplBinauralEffectRelease(&voice.effect);
+        for (IPLBinauralEffect& voice : voices)
+            iplBinauralEffectRelease(&voice);
         iplAmbisonicsDecodeEffectRelease(&speaker_decode);
         iplAmbisonicsDecodeEffectRelease(&binaural_decode);
         iplReflectionEffectRelease(&reflection);
@@ -151,8 +149,8 @@ bool SteamAudioBackend::State::Create(const SteamAudioConfig& wanted) {
         return false;
 
     IPLBinauralEffectSettings binaural{voice_hrtf};
-    for (Voice& voice : voices)
-        if (iplBinauralEffectCreate(context, &audio, &binaural, &voice.effect) != IPL_STATUS_SUCCESS)
+    for (IPLBinauralEffect& voice : voices)
+        if (iplBinauralEffectCreate(context, &audio, &binaural, &voice) != IPL_STATUS_SUCCESS)
             return false;
 
     IPLSceneSettings scene_settings{};
@@ -233,11 +231,11 @@ float SteamAudioBackend::State::FrontLevel() {
     params.hrtf = voice_hrtf;
     float energy = 0.0f;
     // The filter fades in over the first block, so measure the settled second one.
-    iplBinauralEffectApply(voices[0].effect, &params, &in_buffer, &out_buffer);
-    iplBinauralEffectApply(voices[0].effect, &params, &in_buffer, &out_buffer);
+    iplBinauralEffectApply(voices[0], &params, &in_buffer, &out_buffer);
+    iplBinauralEffectApply(voices[0], &params, &in_buffer, &out_buffer);
     for (std::size_t i = 0; i < kMixBlockFrames; ++i)
         energy += left[i] * left[i] + right[i] * right[i];
-    iplBinauralEffectReset(voices[0].effect);
+    iplBinauralEffectReset(voices[0]);
     return std::sqrt(energy);
 }
 
@@ -258,7 +256,7 @@ std::unique_ptr<SteamAudioBackend> SteamAudioBackend::Create(const SteamAudioCon
 
 void SteamAudioBackend::ResetVoice(std::size_t slot) noexcept {
     if (slot < kMaxRenderedVoices)
-        iplBinauralEffectReset(state_->voices[slot].effect);
+        iplBinauralEffectReset(state_->voices[slot]);
 }
 
 void SteamAudioBackend::RenderVoice(std::size_t slot,
@@ -275,11 +273,11 @@ void SteamAudioBackend::RenderVoice(std::size_t slot,
     params.interpolation = IPL_HRTFINTERPOLATION_BILINEAR;
     params.spatialBlend = spatial;
     params.hrtf = state_->voice_hrtf;
-    iplBinauralEffectApply(state_->voices[slot].effect, &params, &in_buffer, &out_buffer);
+    iplBinauralEffectApply(state_->voices[slot], &params, &in_buffer, &out_buffer);
     if (!Finite(out.left) || !Finite(out.right)) {
         std::ranges::fill(out.left, 0.0f);
         std::ranges::fill(out.right, 0.0f);
-        iplBinauralEffectReset(state_->voices[slot].effect);
+        iplBinauralEffectReset(state_->voices[slot]);
         return;
     }
     for (std::size_t i = 0; i < kMixBlockFrames; ++i) {
@@ -289,11 +287,11 @@ void SteamAudioBackend::RenderVoice(std::size_t slot,
 }
 
 bool SteamAudioBackend::RenderVoiceTail(std::size_t slot, StereoMix out) noexcept {
-    if (iplBinauralEffectGetTailSize(state_->voices[slot].effect) <= 0)
+    if (iplBinauralEffectGetTailSize(state_->voices[slot]) <= 0)
         return false;
     std::array<float*, 2> out_channels{out.left.data(), out.right.data()};
     IPLAudioBuffer out_buffer{2, kFrames, out_channels.data()};
-    iplBinauralEffectGetTail(state_->voices[slot].effect, &out_buffer);
+    iplBinauralEffectGetTail(state_->voices[slot], &out_buffer);
     if (!Finite(out.left) || !Finite(out.right))
         return false;
     for (std::size_t i = 0; i < kMixBlockFrames; ++i) {
@@ -369,17 +367,25 @@ void SteamAudioBackend::Trace(const AcousticGrid& grid,
                               const AcousticSurfaces& surfaces,
                               const glm::vec3& listener) {
     State& state = *state_;
-    state.trace.grid = &grid;
-    for (std::size_t id = 0; id < surfaces.size(); ++id) {
-        IPLMaterial& material = state.trace.materials[id];
-        std::ranges::copy(surfaces[id].absorption, material.absorption);
-        std::ranges::copy(surfaces[id].transmission, material.transmission);
-        material.scattering = surfaces[id].scattering;
-    }
     // Trace from open air: a head pushed into a wall would hear nothing.
     glm::vec3 origin = listener;
     if (const auto cell = grid.OpenCellNear(listener); cell && grid.At(grid.LocalCell(listener)) != 0)
         origin = glm::vec3(grid.origin + *cell) + 0.5f;
+
+    // A decay longer than the response would end with an audible cut. Where the
+    // space would ring longer, absorb more, so 45 dB are gone by the end.
+    const float longest = state.config.duration_s * 60.0f / 45.0f;
+    const AcousticEnclosure room = MeasureEnclosure(grid, surfaces, origin);
+    state.trace.grid = &grid;
+    for (std::size_t id = 0; id < surfaces.size(); ++id) {
+        IPLMaterial& material = state.trace.materials[id];
+        for (std::size_t band = 0; band < 3; ++band)
+            material.absorption[band] =
+                1.0f - std::pow(1.0f - std::clamp(surfaces[id].absorption[band], 0.005f, 0.99f),
+                                std::max(room.rt60[band] / longest, 1.0f));
+        std::ranges::copy(surfaces[id].transmission, material.transmission);
+        material.scattering = surfaces[id].scattering;
+    }
 
     IPLSimulationInputs inputs{};
     inputs.flags = IPL_SIMULATIONFLAGS_REFLECTIONS;

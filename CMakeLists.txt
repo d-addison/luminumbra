@@ -276,6 +276,8 @@ include(cmake/diligent.cmake)
 # INTERFACE target (empty + no fetch when LUMINUMBRA_ENABLE_TRACY=OFF, the default),
 # so gate/release builds are byte-identical. Must precede the target subdirectories.
 include(cmake/tracy.cmake)
+include(cmake/steam-audio.cmake)
+luminumbra_configure_steam_audio()
 include(cmake/pix.cmake)
 
 # 1. Add the tools subdirectory so the asset_processor target is created.

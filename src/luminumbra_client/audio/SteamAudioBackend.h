@@ -19,11 +19,11 @@ namespace Luminumbra::Client::Audio {
 struct SteamAudioConfig {
     std::filesystem::path hrtf; // SOFA file; must be the 48 kHz SADIE II set.
     // Traced reverb. The IR is replaced as a whole after each trace.
-    int order = 2;
-    float duration_s = 2.0f;
+    int order = 3;
+    float duration_s = 2.5f;
     int rays = 2048;
-    int bounces = 64;
-    int diffuse_samples = 512;
+    int bounces = 256;
+    int diffuse_samples = 1024;
 };
 
 class SteamAudioBackend {

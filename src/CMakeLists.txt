@@ -74,6 +74,7 @@ target_link_libraries(luminumbra_client PUBLIC
     PRIVATE
     luminumbra_rhi_startup
     luminumbra_reverb
+    luminumbra_steam_audio
     kit_texture
     lod_deviation
 )
@@ -167,6 +168,7 @@ target_link_libraries(luminumbra_client_qa_app PRIVATE
 
 # Link OpenGL (both client executables)
 foreach(CLIENT_EXE_TARGET IN ITEMS luminumbra_client_app luminumbra_client_qa_app)
+    luminumbra_deploy_steam_audio(${CLIENT_EXE_TARGET})
     if(WIN32)
         target_link_libraries(${CLIENT_EXE_TARGET} PRIVATE opengl32 DbgHelp Psapi)
     elseif(APPLE)
