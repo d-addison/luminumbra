@@ -2842,7 +2842,8 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             "anomaly-sweep": "775f8df9f9311f6108024ae43f8f2e0d51901dec6c6f8d4b6ef3a21d316652fe",
             # Runs in the pinned image and follows the base-loaded native route.
             "gns-compile-probe": "27fce8d9b38e1011959d97514081cf63e51f035de8fccf1d147a9672cfe528a8",
-            "diligent-rhi": "3e95e478549b608579ad0ada53b38d7eebe12eeff24a145d84201e7e54897d0a",
+            # Adds the headless Vulkan device and pass parity suites.
+            "diligent-rhi": "6ce9a7e880fdd2bcb4b8e65d2e17f6454555a38799938d8cd07cb22d219b5d84",
             "linux-result": "54406ca920e7abcac46da370da16433f9ae942b2f14bacad5c906058871ed632",
             "lint": "1c3f16ca83af19751ae8361feefabf8d1dd33650744f4d16e70c7cbade291a29",
             # Runs in the pinned image and follows the base-loaded native route (8 shards).

@@ -18,6 +18,7 @@
 #include <array>
 #include <glad/glad.h>
 #include <limits>
+#include <utility>
 
 namespace Luminumbra::Rendering {
 Rhi::FullscreenInputs RenderContext::fullscreen_inputs() const {
@@ -761,9 +762,16 @@ private:
         return true;
     }
 };
+// Null means OpenGL. Render thread only, like the device itself.
+Device* scoped_device = nullptr;
 } // namespace
 Device& current_device() {
     static GlDevice device;
-    return device;
+    return scoped_device ? *scoped_device : device;
+}
+DeviceScope::DeviceScope(Device& device)
+    : previous_(std::exchange(scoped_device, &device)) {}
+DeviceScope::~DeviceScope() {
+    scoped_device = previous_;
 }
 } // namespace Luminumbra::Rendering::Rhi

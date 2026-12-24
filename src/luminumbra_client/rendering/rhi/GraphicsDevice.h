@@ -118,6 +118,10 @@ public:
             write_(data_, program);
     }
 
+    explicit operator bool() const {
+        return write_ != nullptr;
+    }
+
 private:
     const void* data_ = nullptr;
     void (*write_)(const void*, ProgramHandle) = nullptr;
@@ -238,6 +242,19 @@ public:
 // The render thread owns the current context. No selection or device creation
 // happens here. The headless Diligent probe remains a separate test target.
 Device& current_device();
+
+// Sends this process's draws to another device until the scope ends. Parity tests
+// use it to run one pass on both backends. The client never creates one.
+class DeviceScope {
+public:
+    explicit DeviceScope(Device& device);
+    ~DeviceScope();
+    DeviceScope(const DeviceScope&) = delete;
+    DeviceScope& operator=(const DeviceScope&) = delete;
+
+private:
+    Device* previous_;
+};
 
 } // namespace Rhi
 } // namespace Luminumbra::Rendering

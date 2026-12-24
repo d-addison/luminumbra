@@ -615,7 +615,26 @@ Each row below includes the preceding GL checks while GL is changing. Rows with
 multiple passes or subsystems are repeated **once per named pass or subsystem**,
 each with a separate diff and active fixture. Paths are relative to client
 rendering unless qualified. Dependencies denote prerequisites, independent
-repetitions can land separately. Rows 1–6 and 9 are implemented.
+repetitions can land separately. Rows 1–9 are implemented. Row 10 has raw calls left
+in the files that `tools/ci/raw_gl_baseline.txt` lists. Row 11 has its tooling but no
+migrated shader family.
+
+Parts of rows 12–14 exist behind `LUMINUMBRA_ENABLE_DILIGENT`, in
+`src/luminumbra_client/rendering/rhi/diligent/`. Only tests use them, and OpenGL stays
+the only backend the client can run:
+
+- Row 12: `DeviceProbe` judges adapters and `DeviceVk` creates one headless device with
+  one graphics queue. Both report what is live, and why anything was refused. A clean
+  run with the Khronos validation layer is still needed.
+- Row 13: `GpuTimestamps` and `DebugScope` provide queries and markers. `FullscreenDevice`
+  runs the additive, alpha and cleared fullscreen draws of the unchanged passes.
+  `CaptureHooks` and the capture recipe are not connected.
+- Row 14: only what those fullscreen draws need, and the pilot's `InstanceDraw`.
+- `VulkanGlsl` rewrites the OpenGL sources in memory, so parity can be proven before
+  row 11. Row 11's compiled families replace it.
+
+`rhi_vulkan_pass_test` compares god rays, aerial haze and the occlusion blur between both
+backends. Its result on a software driver does not stand in for a hardware run.
 
 | Step | Needs | Owner backend choice first | Files and work | Additional detector and acceptance |
 |---|---|---|---|---|

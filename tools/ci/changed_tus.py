@@ -233,11 +233,13 @@ _PCH_SEARCH_CACHE: dict[tuple, tuple[dict, Path | None, int]] = {}
 _CONFIGURATION_ONLY_SOURCES = frozenset({
     "src/luminumbra_client/rendering/rhi/Device.cpp",
     "src/luminumbra_client/rendering/rhi/diligent/DeviceVk.cpp",
+    "src/luminumbra_client/rendering/rhi/diligent/FullscreenDevice.cpp",
     "src/luminumbra_client/rendering/rhi/diligent/GpuTimestamps.cpp",
     "test/core/profiler_enabled_compile.cpp",
     "test/rendering/dual_backend_diligent.cpp",
     "test/rendering/rhi_device_bringup_test.cpp",
     "test/rendering/rhi_vulkan_device_test.cpp",
+    "test/rendering/rhi_vulkan_pass_test.cpp",
     "test/static_scene/static_scene_test.cpp",
     "tools/persistence/powerloss_shim.c",
 })

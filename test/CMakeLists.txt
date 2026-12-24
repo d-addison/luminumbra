@@ -2160,12 +2160,14 @@ if(LUMINUMBRA_ENABLE_DILIGENT)
         target_link_libraries(rhi_pilot_flip_test PRIVATE OpenGL::GL)
     endif()
 
-    # The headless Vulkan device and its timestamps. The backend sources
-    # stay out of luminumbra_client until the
+    # The headless Vulkan device, and production passes compared between OpenGL
+    # and Vulkan. The backend sources stay out of luminumbra_client until the
     # client can select them.
     add_executable(rhi_vulkan_pass_test
         rendering/rhi_vulkan_device_test.cpp
+        rendering/rhi_vulkan_pass_test.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/DeviceVk.cpp
+        ../src/luminumbra_client/rendering/rhi/diligent/FullscreenDevice.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/GpuTimestamps.cpp
     )
     target_compile_definitions(rhi_vulkan_pass_test PRIVATE
