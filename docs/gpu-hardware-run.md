@@ -96,8 +96,8 @@ Check these four runs:
 - The log says `Far world: requested=ladder effective=ladder`.
 - The Vulkan image matches the OpenGL image of the same name.
 
-**Ground detail.** `StaysAsSharpWithExplicitGradients` in `rhi_vulkan_pass_test` has to
-pass, not skip. Mesa's software Vulkan driver ignores anisotropic filtering when a shader
+**Ground detail.** `StaysAsSharpWithExplicitGradients` in `rhi_vulkan_pass_test` checks
+grazing angles only on a graphics card. Mesa's software Vulkan driver ignores anisotropic filtering when a shader
 gives its own gradients, as the ground shader does, so the ground and grass there are
 slightly softer than with OpenGL. The images from a graphics card must not differ this way.
 

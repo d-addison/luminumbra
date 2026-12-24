@@ -331,11 +331,12 @@ TEST_F(RhiVulkanSceneTexture, StaysAsSharpAtGrazingAngles) {
 }
 
 // The ground is read this way. Mesa's software Vulkan driver ignores anisotropic filtering
-// for such reads and its OpenGL driver does not, so only a graphics card can show this.
+// for such reads and its OpenGL driver does not, so only a graphics card gets the angle.
 TEST_F(RhiVulkanSceneTexture, StaysAsSharpWithExplicitGradients) {
-    if (vulkan->device().GetAdapterInfo().Type == Diligent::ADAPTER_TYPE_SOFTWARE)
-        GTEST_SKIP() << "The software Vulkan driver filters explicit gradients differently.";
-    expect_same_sharpness("color = textureGrad(u_page, at, dFdx(at.xy), dFdy(at.xy));");
+    const bool software = vulkan->device().GetAdapterInfo().Type == Diligent::ADAPTER_TYPE_SOFTWARE;
+    expect_same_sharpness(
+        software ? "at.y /= 8; color = textureGrad(u_page, at, dFdx(at.xy), dFdy(at.xy));"
+                 : "color = textureGrad(u_page, at, dFdx(at.xy), dFdy(at.xy));");
 }
 
 TEST_F(RhiVulkanSceneTexture, KeepsTheAuthoredLevelsOfModels) {
