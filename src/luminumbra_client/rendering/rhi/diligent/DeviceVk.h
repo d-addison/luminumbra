@@ -59,10 +59,12 @@ public:
                                                               std::uint32_t height,
                                                               Diligent::TEXTURE_FORMAT format);
     // Tightly packed rows of one level, first texture row first, and every depth
-    // slice of a volume. Reads only the first layer of an array. Waits for the GPU,
-    // so it is for tests and captures only. Empty on failure.
-    std::vector<std::byte>
-    read(Diligent::ITexture& texture, std::size_t texel_bytes, std::uint32_t level = 0);
+    // slice of a volume. Reads one layer of an array. Waits for the GPU, so it is for
+    // tests and captures only. Empty on failure.
+    std::vector<std::byte> read(Diligent::ITexture& texture,
+                                std::size_t texel_bytes,
+                                std::uint32_t level = 0,
+                                std::uint32_t layer = 0);
     // The whole buffer, under the same conditions.
     std::vector<std::byte> read(Diligent::IBuffer& buffer);
     // Submits recorded work and waits for it.

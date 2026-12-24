@@ -283,5 +283,19 @@ void SubmitDiagnosticTerrainBucket(GBufferDiagnosticCapture*& capture,
                                    u32 bucket,
                                    TerrainIdentityWriter write_identity);
 
+// The chunks of one submission that lie in the same block of the pool.
+struct TerrainBucket {
+    GeometryHandle geometry;
+    std::span<const TerrainStream::Command> commands;
+};
+// Draws with the program, images and target that the current pass chose for its terrain.
+// OpenGL submits from the stream itself and does not use this.
+struct TerrainDraw {
+    static constexpr HistoryClass history_class = HistoryClass::Rigid;
+
+    std::span<const TerrainBucket> buckets;
+    std::span<const Vec4> origins;
+};
+
 } // namespace Rendering::Rhi
 } // namespace Luminumbra

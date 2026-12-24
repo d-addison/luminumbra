@@ -14,6 +14,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -57,7 +58,7 @@ struct VertexLayout {
 //
 // Every fullscreen state is implemented except those that need a window. So are
 // compute, water, waterfalls, particles, glass, except glass from a static scene,
-// the props, animated bodies and distant trees of the scene, and
+// the terrain, props, animated bodies and distant trees of the scene, shadows, and
 // draws that a pass describes in full, such as plants and ground decals.
 // Anything else is refused before a command is recorded, and last_refusal() says why.
 class FullscreenDevice final : public Device, private CommandEncoder, private UniformReceiver {
@@ -273,8 +274,21 @@ private:
         TargetHandle handle;
         Ref<Diligent::ITexture> accum, reveal;
     };
+    // Where shadow casters draw while the callbacks of a shadow draw run.
+    struct ShadowLayerTarget {
+        Diligent::ITexture* depth = nullptr;
+        int layer = 0;
+        Extent extent{};
+        bool cull = false; // What the caller of the shadow draw had.
+    };
     using Views = std::vector<Ref<Diligent::ITextureView>>;
     using Steps = std::vector<Step>;
+    struct TerrainState {
+        ProgramHandle program;
+        Step step;
+        Views views;
+        std::vector<Ref<Diligent::ITexture>> images; // Keeps those of the step alive.
+    };
 
     static constexpr std::uint32_t quad_vertices = 4;
     static constexpr std::uint32_t dome_vertices = 36;
@@ -353,6 +367,17 @@ private:
     bool plan_indirect(const InstanceDraw& draw, Step step, Steps& steps, Program&, const Views&);
     bool plan_skinned(const SkinnedDraw& draw, Program& program, Steps& steps);
     bool plan_impostors(const ImpostorDraw& draw, Program& program, Steps& steps);
+    static glm::mat4 light_space(const glm::mat4& matrix);
+    static bool has_parameter(const Program* program, std::string_view name, UniformType type);
+    bool check_shadow(const ShadowDraw& draw);
+    bool draw_shadow_depth(const ShadowDraw& draw);
+    bool plan_shadow_tint(const ShadowDraw& draw, Program* program, Steps& steps);
+    void keep_terrain(ProgramHandle program, Step step, Views views);
+    bool plan_terrain(const TerrainDraw& draw, Program& program, Steps& steps);
+    // A step that draws depth alone into the current layer of the shadow.
+    bool caster_step(const Geometry* mesh, std::uint32_t indices, Step& step);
+    bool plan_casters(const CasterDraw& draw, Program& program, Steps& steps);
+    bool plan_skinned_caster(const SkinnedCasterDraw& draw, Program& program, Steps& steps);
     // The first output, or the depth image of a draw without outputs.
     static Diligent::ITexture* any_attachment(const Step& step) {
         return step.outputs[0] ? step.outputs[0] : step.depth;
@@ -390,6 +415,7 @@ private:
     bool draw_instances(const InstanceDraw&) override;
     bool draw_casters(const CasterDraw&) override;
     bool draw_impostors(const ImpostorDraw&) override;
+    bool draw_terrain(const TerrainDraw&) override;
     bool draw_glass(const GlassAccum&) override;
     bool resolve_glass(const GlassResolve&) override;
 
@@ -404,7 +430,9 @@ private:
     std::vector<GlassImages> glass_;
     Ref<Diligent::IBuffer> default_attributes_, zeros_; // Built on first use.
     std::vector<std::byte> palette_history_;
-    Program scaled_copy_; // Built on first use.
+    std::optional<ShadowLayerTarget> shadow_;
+    std::optional<TerrainState> terrain_; // Set while a pass may draw terrain.
+    Program scaled_copy_;                 // Built on first use.
     std::string parameter_error_;
     std::string refusal_;
     std::uint64_t draws_ = 0;

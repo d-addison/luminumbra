@@ -11,6 +11,7 @@
 #include "../../passes/PassUniformLocations.h"
 #include "../../passes/StaticDrawPass.h"
 #include "../DrawResources.h"
+#include "../GraphicsDevice.h"
 #include "../Program.h"
 #include "../SceneDraw.h"
 #include "Compute.h"
@@ -1000,12 +1001,24 @@ void finish_instances(bool cull) {
     set_cull(cull);
 }
 
+// Other devices keep no state between draws.
+static bool on_opengl() {
+    return current_device().capabilities().backend == Backend::Gl;
+}
+
 // ShadowDraw has already selected the layer, matrix and depth policy.
 bool bind_casters(ProgramHandle program,
                   BufferHandle streams,
                   float time,
                   const RenderResourceRegistry* resources,
                   TextureHandle image) {
+    if (!on_opengl()) {
+        // Every caster names its program and images again, and there is no unit to fill.
+        if (!program || !streams || (image && !(resources && resources->valid(image))))
+            return false;
+        set_uniform(program, "u_time", time);
+        return true;
+    }
     const auto* storage = instance_streams().find(streams);
     if (!storage || !active_program(program))
         return false;
@@ -1045,6 +1058,8 @@ bool Gl::draw_casters(const CasterDraw& draw) {
     return true;
 }
 void finish_casters() {
+    if (!on_opengl())
+        return;
     glBindVertexArray(0);
     glEnable(GL_CULL_FACE);
 }

@@ -2263,6 +2263,7 @@ if(LUMINUMBRA_ENABLE_DILIGENT)
         rendering/rhi_vulkan_water_test.cpp
         rendering/rhi_vulkan_gbuffer_test.cpp
         rendering/rhi_vulkan_scene_draw_test.cpp
+        rendering/rhi_vulkan_shadow_test.cpp
         rendering/rhi_vulkan_glass_test.cpp
         rendering/rhi_vulkan_waterfall_test.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/ComputeStore.cpp
@@ -2273,6 +2274,8 @@ if(LUMINUMBRA_ENABLE_DILIGENT)
         ../src/luminumbra_client/rendering/rhi/diligent/GpuTimestamps.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/GBufferDraw.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/SceneDraw.cpp
+        ../src/luminumbra_client/rendering/rhi/diligent/ShadowDraw.cpp
+        ../src/luminumbra_client/rendering/rhi/diligent/TerrainDraw.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/GlassDraw.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/ParticleDraw.cpp
         ../src/luminumbra_client/rendering/rhi/diligent/WaterDraw.cpp

@@ -202,7 +202,15 @@ protected:
         EXPECT_TRUE(image);
         if (!image || !from.format)
             return {};
-        return channels(vulkan->read(*image, from.format->layout.texel()), from.format->layout);
+        const auto texel = from.format->layout.texel();
+        std::vector<std::byte> bytes;
+        const auto& desc = image->GetDesc();
+        const auto layers = desc.Type == Diligent::RESOURCE_DIM_TEX_2D_ARRAY ? desc.ArraySize : 1u;
+        for (std::uint32_t layer = 0; layer < layers; ++layer) {
+            const auto part = vulkan->read(*image, texel, 0, layer);
+            bytes.insert(bytes.end(), part.begin(), part.end());
+        }
+        return channels(bytes, from.format->layout);
     }
 
     // Runs the pass with the Vulkan device current.

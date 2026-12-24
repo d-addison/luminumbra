@@ -10,6 +10,8 @@
 #include "luminumbra_client/rendering/rhi/GlassDraw.h"
 #include "luminumbra_client/rendering/rhi/ParticleDraw.h"
 #include "luminumbra_client/rendering/rhi/SceneDraw.h"
+#include "luminumbra_client/rendering/rhi/ShadowDraw.h"
+#include "luminumbra_client/rendering/rhi/TerrainPool.h"
 #include "luminumbra_client/rendering/rhi/WaterDraw.h"
 #include "luminumbra_client/rendering/rhi/WaterfallDraw.h"
 #include "luminumbra_client/rendering/rhi/gl/FrameBuffers.h"
@@ -81,8 +83,53 @@ protected:
     std::size_t impostors() const {
         return impostors_;
     }
+    std::size_t shadow_casters() const {
+        return shadow_casters_;
+    }
     std::size_t scene_draws() const {
         return scene_draws_;
+    }
+    std::size_t terrain_draws() const {
+        return terrain_draws_;
+    }
+
+    // For the terrain callback of a pass. The stream talks to OpenGL directly, so it is
+    // called here once for each device.
+    void submit_terrain(Rhi::TerrainPool& pool,
+                        Rhi::TerrainStream& stream,
+                        const Rhi::TerrainStream::Submission& submission) {
+        const auto submit = [&](auto&) {
+            stream.submit(pool, submission);
+            return true;
+        };
+        if (&Rhi::current_device() == draws.get()) {
+            stream.submit(pool, submission);
+            return;
+        }
+        begin_command();
+        for (const auto& block : pool.blocks())
+            if (block.geometry)
+                mirror_mesh(block.geometry,
+                            Resources::terrain_names(pool, block.geometry).vao,
+                            false,
+                            false,
+                            block.vertex_high_water,
+                            block.index_high_water);
+        ++terrain_draws_;
+        if (in_shadow_) { // The shadow draw around it compares the images.
+            stream.submit(pool, submission);
+            return;
+        }
+        ASSERT_TRUE(terrain_program_) << "no pass is drawing terrain";
+        const auto label = "terrain " + std::to_string(compared_);
+        SCOPED_TRACE(label);
+        const auto written = mirror_gbuffer(*terrain_program_);
+        {
+            // The images above may be new ones.
+            const Rhi::DeviceScope scope(*draws);
+            ASSERT_TRUE(draws->graphics().bind_gbuffer(*terrain_program_));
+        }
+        compare_gbuffer(written, label, submit);
     }
 
 private:
@@ -494,8 +541,37 @@ private:
         return on_opengl(
             [&](auto& encoder) { return encoder.copy_color(resources, from, to, extent); });
     }
+    // The callbacks draw through the current device. They first run on OpenGL, where
+    // this device stays in between to copy what each caster uses, and then on Vulkan.
     bool draw_shadow(const Rhi::ShadowDraw& command) override {
-        return on_opengl([&](auto& encoder) { return encoder.draw_shadow(command); });
+        begin_command();
+        const auto label = "shadow " + std::to_string(compared_);
+        SCOPED_TRACE(label);
+        EXPECT_TRUE(mirror_program(command.terrain));
+        for (const auto program : {command.caster, command.tint}) {
+            if (program) {
+                EXPECT_TRUE(mirror_program(program));
+            }
+        }
+        if (command.quad)
+            mirror_mesh(command.quad);
+        const std::array images{command.targets.depth, command.targets.tint};
+        for (const auto image : images)
+            mirror_image(image, "Lockstep shadow");
+        in_shadow_ = true;
+        const bool accepted = opengl_->graphics().draw_shadow(command);
+        in_shadow_ = false;
+        const auto casters = std::exchange(casters_, {});
+        const Rhi::DeviceScope scope(*draws);
+        const bool same = draws->graphics().draw_shadow(command);
+        ++compared_;
+        expect_outcome(same, accepted);
+        shadow_casters_ += casters;
+        if (accepted && same) {
+            compare_image(images[0], image_tolerance, label + " depth");
+            compare_image(images[1], image_tolerance, label + " tint");
+        }
+        return accepted;
     }
     bool draw_static(const Rhi::StaticBatch& command) override {
         return on_opengl([&](auto& encoder) { return encoder.draw_static(command); });
@@ -587,6 +663,9 @@ private:
         const auto [accepted, same] =
             on_both([&](auto& encoder) { return encoder.bind_gbuffer(command); });
         expect_outcome(same, accepted);
+        terrain_program_.reset();
+        if (accepted && command.producer == Rhi::GBufferProducer::Terrain)
+            terrain_program_.emplace(command);
         return accepted;
     }
     bool draw_skinned(const Rhi::SkinnedDraw& command) override {
@@ -629,16 +708,41 @@ private:
     }
 
     bool draw_skinned_caster(const Rhi::SkinnedCasterDraw& command) override {
-        return on_opengl([&](auto& encoder) { return encoder.draw_skinned_caster(command); });
+        return draw_caster(command.program, command.geometry, {}, [&](auto& encoder) {
+            return encoder.draw_skinned_caster(command);
+        });
     }
     bool draw_casters(const Rhi::CasterDraw& command) override {
-        return on_opengl([&](auto& encoder) { return encoder.draw_casters(command); });
+        return draw_caster(command.program,
+                           command.batch.geometry,
+                           command.albedo,
+                           [&](auto& encoder) { return encoder.draw_casters(command); });
+    }
+    // Only the shadow draw around it can compare the outcome.
+    template<class Run>
+    bool draw_caster(Rhi::ProgramHandle program,
+                     Rhi::GeometryHandle geometry,
+                     Rhi::TextureHandle albedo,
+                     const Run& run) {
+        EXPECT_TRUE(in_shadow_) << "a caster outside a shadow draw";
+        if (program) {
+            EXPECT_TRUE(mirror_program(program));
+        }
+        if (geometry)
+            mirror_runtime_mesh(geometry);
+        mirror_image(albedo, "Lockstep caster image");
+        const bool accepted = on_opengl(run);
+        casters_ += accepted;
+        return accepted;
     }
 
     Rhi::Device* opengl_ = nullptr;
     std::map<std::string, std::string> compute_sources_;
     std::vector<Rhi::ProgramHandle> programs_;
     std::size_t compared_ = 0;
-    std::size_t skinned_ = 0, instanced_ = 0, impostors_ = 0, scene_draws_ = 0;
+    bool in_shadow_ = false;
+    std::size_t casters_ = 0, shadow_casters_ = 0;
+    std::size_t skinned_ = 0, instanced_ = 0, impostors_ = 0, scene_draws_ = 0, terrain_draws_ = 0;
+    std::optional<Rhi::GBufferProgram> terrain_program_; // Good while its pass runs.
 };
 } // namespace VulkanTest

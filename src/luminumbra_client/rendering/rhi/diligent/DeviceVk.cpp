@@ -245,12 +245,14 @@ RefCntAutoPtr<ITexture> DeviceVk::create_target(const char* name,
     return texture;
 }
 
-std::vector<std::byte>
-DeviceVk::read(ITexture& texture, std::size_t texel_bytes, std::uint32_t level) {
+std::vector<std::byte> DeviceVk::read(ITexture& texture,
+                                      std::size_t texel_bytes,
+                                      std::uint32_t level,
+                                      std::uint32_t layer) {
     auto desc = texture.GetDesc();
-    if (level >= desc.MipLevels)
-        return {};
     const bool volume = desc.Type == RESOURCE_DIM_TEX_3D;
+    if (level >= desc.MipLevels || layer >= (volume ? 1u : desc.ArraySize))
+        return {};
     desc.Name = "Readback";
     desc.Type = volume ? RESOURCE_DIM_TEX_3D : RESOURCE_DIM_TEX_2D;
     desc.Width = std::max(desc.Width >> level, 1u);
@@ -276,6 +278,7 @@ DeviceVk::read(ITexture& texture, std::size_t texel_bytes, std::uint32_t level) 
     CopyTextureAttribs copy;
     copy.pSrcTexture = &texture;
     copy.SrcMipLevel = level;
+    copy.SrcSlice = layer;
     copy.pDstTexture = staging;
     copy.SrcTextureTransitionMode = RESOURCE_STATE_TRANSITION_MODE_TRANSITION;
     copy.DstTextureTransitionMode = RESOURCE_STATE_TRANSITION_MODE_TRANSITION;

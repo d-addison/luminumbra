@@ -193,6 +193,7 @@ struct SkinnedCasterDraw;
 struct InstanceDraw;
 struct CasterDraw;
 struct ImpostorDraw;
+struct TerrainDraw;
 struct GlassAccum;
 struct GlassResolve;
 struct AtlasBake;
@@ -229,6 +230,9 @@ public:
     [[nodiscard]] virtual bool draw_instances(const InstanceDraw&) = 0;
     [[nodiscard]] virtual bool draw_casters(const CasterDraw&) = 0;
     [[nodiscard]] virtual bool draw_impostors(const ImpostorDraw&) = 0;
+    [[nodiscard]] virtual bool draw_terrain(const TerrainDraw&) {
+        return false;
+    }
     [[nodiscard]] virtual bool draw_glass(const GlassAccum& draw) = 0;
     [[nodiscard]] virtual bool resolve_glass(const GlassResolve& draw) = 0;
 };

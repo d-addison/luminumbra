@@ -1,4 +1,4 @@
-#include "rhi_vulkan_lockstep.h"
+#include "rhi_vulkan_terrain.h"
 
 #include "../support/UniqueTempPath.h"
 #include "luminumbra_client/core/IsolationConfig.h"
@@ -243,6 +243,29 @@ TEST_F(RhiVulkanGBuffer, MatchesActorsWithTheirPreviousPose) {
     frame();
     EXPECT_EQ(skinned(), 4u);
     EXPECT_TRUE(moved()); // Only the bones have moved.
+}
+
+TEST_F(RhiVulkanGBuffer, MatchesTerrainBesideAProp) {
+    TerrainChunks ground;
+    ASSERT_NO_FATAL_FAILURE(ground.add({-3, 0, -5}, 1.5f, 3));
+    ASSERT_NO_FATAL_FAILURE(ground.add({1, .5f, -4}, .8f, 9));
+    ASSERT_NO_FATAL_FAILURE(ground.add({3, -.5f, -7}, 2, 17));
+    unsigned submitted = 0;
+    input.submit_terrain_chunks = [&](const glm::vec4(&)[6]) {
+        ++submitted;
+        submit_terrain(ground.pool, ground.stream, ground.submission());
+        return TerrainSubmitStats{};
+    };
+    pass.register_cached_mesh("procgen://card", card(1));
+    prop("procgen://card", {0, 0, -4.5f}, 17);
+    frame();
+    const auto first = gl_values(registry.texture("gbuffer_depth"));
+    // Two chunks trade places, so each must find its own origin.
+    std::swap(ground.origins[0], ground.origins[2]);
+    frame();
+    EXPECT_NE(gl_values(registry.texture("gbuffer_depth")), first);
+    EXPECT_EQ(submitted, 2u);
+    EXPECT_EQ(terrain_draws(), 2u);
 }
 
 TEST_F(RhiVulkanGBuffer, MatchesManyPropsDrawnFromTheCullingResult) {

@@ -1,0 +1,81 @@
+#include "../TerrainPool.h"
+#include "FullscreenDevice.h"
+
+#include <cstddef>
+
+namespace Luminumbra::Rendering::Rhi::DiligentBackend {
+namespace {
+using namespace Diligent;
+
+constexpr std::uint32_t origin_location = 3;
+
+bool inside(const TerrainStream::Command& chunk, std::uint32_t indices, std::uint32_t vertices) {
+    return chunk.count && chunk.instanceCount == 1 && chunk.baseVertex < vertices &&
+           std::uint64_t{chunk.firstIndex} + chunk.count <= indices;
+}
+} // namespace
+
+// The callback of the pass only knows chunks. What they are drawn with is kept here, with
+// its images, from the moment the pass chose it.
+void FullscreenDevice::keep_terrain(ProgramHandle program, Step step, Views views) {
+    TerrainState state{program, std::move(step), std::move(views), {}};
+    for (auto* image : state.step.outputs)
+        state.images.emplace_back(image);
+    state.images.emplace_back(state.step.depth);
+    terrain_ = std::move(state);
+}
+
+bool FullscreenDevice::plan_terrain(const TerrainDraw& draw, Program& program, Steps& steps) {
+    if (draw.origins.empty() || draw.buckets.empty())
+        return refuse("there is no terrain to draw");
+    auto origins = terrain_->step;
+    auto* places = own(origins, std::as_bytes(draw.origins), BIND_VERTEX_BUFFER, "Terrain origins");
+    if (!places)
+        return refuse("the places of the terrain could not be uploaded");
+    for (const auto& bucket : draw.buckets) {
+        if (bucket.commands.empty())
+            continue;
+        const auto* mesh = lookup(geometry_, bucket.geometry);
+        if (!mesh || !mesh->indices)
+            return refuse("a block of the terrain is not registered");
+        auto step = origins;
+        use(*mesh, step);
+        auto& layout = step.state.layout;
+        const auto slot = static_cast<std::uint32_t>(layout.slots.size());
+        layout.slots.push_back({sizeof(glm::vec4), true});
+        std::erase_if(layout.attributes, [](const VertexLayout::Attribute& known) {
+            return known.location == origin_location;
+        });
+        layout.attributes.push_back({origin_location, slot, 3, VT_FLOAT32, false, 0});
+        step.vertices.push_back(places);
+        step.fill_attributes = true; // Terrain has no texture coordinates or wind.
+        for (const auto& chunk : bucket.commands)
+            if (!inside(chunk, mesh->count, mesh->vertex_count) ||
+                chunk.baseInstance >= draw.origins.size())
+                return refuse("a chunk lies outside its block");
+        // Blocks are large, so all their chunks go in one step.
+        step.indirect.commands =
+            own(step, std::as_bytes(bucket.commands), BIND_INDIRECT_DRAW_ARGS, "Terrain commands");
+        if (!step.indirect.commands)
+            return refuse("the terrain commands could not be uploaded");
+        const auto& limits = device_.device().GetAdapterInfo().DrawCommand;
+        if (!(limits.CapFlags & DRAW_COMMAND_CAP_FLAG_DRAW_INDIRECT) ||
+            !(limits.CapFlags & DRAW_COMMAND_CAP_FLAG_DRAW_INDIRECT_FIRST_INSTANCE) ||
+            bucket.commands.size() > limits.MaxDrawIndirectCount)
+            return refuse("the graphics card cannot take this many indirect draws");
+        step.indirect.capacity = static_cast<std::uint32_t>(bucket.commands.size());
+        if (!prepare(program, terrain_->views, std::move(step), steps))
+            return false;
+    }
+    return true;
+}
+
+bool FullscreenDevice::draw_terrain(const TerrainDraw& draw) {
+    if (!terrain_)
+        return refuse("no pass is drawing terrain");
+    auto* program = lookup(programs_, terrain_->program);
+    if (!program)
+        return refuse("the terrain program is not registered");
+    return run(*program, [&](Steps& steps) { return plan_terrain(draw, *program, steps); });
+}
+} // namespace Luminumbra::Rendering::Rhi::DiligentBackend

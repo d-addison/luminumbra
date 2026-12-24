@@ -1081,9 +1081,6 @@ bool FullscreenDevice::dispatch(const ComputeDispatch& command) {
     ++draws_;
     return true;
 }
-bool FullscreenDevice::draw_shadow(const ShadowDraw&) {
-    return refuse(unavailable);
-}
 bool FullscreenDevice::draw_static(const StaticBatch&) {
     return refuse(unavailable);
 }
@@ -1095,11 +1092,5 @@ BakedAtlas FullscreenDevice::bake_atlas(const AtlasBake&, std::string& error) {
     refuse(unavailable);
     error = unavailable;
     return {};
-}
-bool FullscreenDevice::draw_skinned_caster(const SkinnedCasterDraw&) {
-    return refuse(unavailable);
-}
-bool FullscreenDevice::draw_casters(const CasterDraw&) {
-    return refuse(unavailable);
 }
 } // namespace Luminumbra::Rendering::Rhi::DiligentBackend

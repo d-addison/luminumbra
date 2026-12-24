@@ -40,7 +40,7 @@ NON_DRAW = {"depth_blit_to_lighting", "opaque_snapshot", "god_rays_opaque_snapsh
 
 # Fixed tags live on the actual command, draw state or direct renderer.
 FIXED = {
-    "rigid": "Submission Command DiagnosticTerrainDraw StaticBatch",
+    "rigid": "Submission Command DiagnosticTerrainDraw StaticBatch TerrainDraw",
     "skinned": "SkinnedDraw SkinnedCasterDraw",
     "foliage": "ImpostorDraw FoliageDraw PlantDraw",
     "water": "WaterDraw WaterDrawItem WaterMotionDraw WaterfallDraw CausticsDraw",
@@ -93,6 +93,7 @@ PRODUCERS = {
                                           ("DrawIndexedIndirect", "InstanceDraw SceneDraw"),
                                           ("DrawIndexed", "WaterDraw"), ("Draw", "Draw")],
     "rhi/diligent/InstanceDraw.h": [("DrawIndexedIndirect", "InstanceDraw")],
+    "rhi/gl/TerrainPool.cpp": [("draw_terrain", "TerrainDraw")],
     "rhi/gl/Ui.cpp": [("draw_ui", "UiDraw")],
 }
 

@@ -2,6 +2,7 @@
 #include "../../AttributedGl.h"
 #include "../../FarWorldReplay.h"
 #include "../../UploadBudget.h"
+#include "../GraphicsDevice.h"
 #include "LegacyLabels.h"
 #include "Resources.h"
 #include "luminumbra_common/world/Chunk.h"
@@ -930,6 +931,19 @@ void TerrainStream::submit(TerrainPool& pool, const Submission& submission) {
     }
     if (!running)
         return;
+    if (current_device().capabilities().backend != Backend::Gl) {
+        std::array<TerrainBucket, TerrainPool::kMaxBlocks> buckets{};
+        std::size_t first = 0;
+        for (std::size_t b = 0; b < block_count; ++b) {
+            buckets[b] = {pool.m_blocks[b].geometry,
+                          submission.commands.subspan(first, per_block_count[b])};
+            first += per_block_count[b];
+        }
+        if (!current_device().graphics().draw_terrain(
+                {std::span(buckets).first(block_count), submission.origins}))
+            throw std::runtime_error("The graphics device refused the terrain");
+        return;
+    }
 
     auto& frame = m_storage->frames[m_ring.cursor()];
     if (submission.frozen && (frame.command_capacity < running || frame.indirect_buffer == 0 ||

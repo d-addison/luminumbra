@@ -6,6 +6,7 @@
 #include "../../passes/StaticDrawPass.h"
 #include "../SceneDraw.h"
 #include "FullscreenDevice.h"
+#include "luminumbra_common/animation/SkinnedMeshFormat.h"
 #include "rendering/TreeAtlas.h"
 
 #include "TextureView.h"
@@ -28,6 +29,12 @@ bool is_array(const ImageStore::Image* image) {
 bool holds_layer(const ImageStore::Image* image, int layer) {
     return layer < 0 ||
            (is_array(image) && static_cast<Uint32>(layer) < image->texture->GetDesc().ArraySize);
+}
+
+bool has_wind(const VertexLayout& layout) {
+    return std::ranges::find(layout.attributes,
+                             wind_location,
+                             &VertexLayout::Attribute::location) != layout.attributes.end();
 }
 
 bool inside(std::span<const IndexRange> ranges, u32 indices) {
@@ -136,6 +143,7 @@ bool FullscreenDevice::gbuffer_views(const GBufferProgram& command,
 
 bool FullscreenDevice::begin_gbuffer(const GBufferBegin& command) {
     Step step;
+    terrain_.reset();
     if (!gbuffer_step(command, step))
         return false;
     step.clears.fill(nothing);
@@ -146,9 +154,10 @@ bool FullscreenDevice::begin_gbuffer(const GBufferBegin& command) {
     return true;
 }
 
-// Each draw names its program and images again, so nothing is remembered here. The
-// checks are made now because the pass acts on the answer.
+// Each draw names its program and images again, except terrain. The checks are made now
+// because the pass acts on the answer.
 bool FullscreenDevice::bind_gbuffer(const GBufferProgram& command) {
+    terrain_.reset();
     const auto* program = lookup(programs_, command.program);
     if (!program)
         return refuse("the scene program is not registered");
@@ -156,6 +165,10 @@ bool FullscreenDevice::bind_gbuffer(const GBufferProgram& command) {
     Views views;
     if (!gbuffer_step(command.stage, step) || !gbuffer_views(command, *program, views))
         return false;
+    if (command.producer == GBufferProducer::Terrain) {
+        step.state.cull = Cull::Back;
+        keep_terrain(command.program, std::move(step), std::move(views));
+    }
     refusal_.clear();
     return true;
 }
@@ -200,11 +213,7 @@ bool FullscreenDevice::plan_instances(const InstanceDraw& draw, Program& program
     if (model)
         set("u_staticMetallicFactor", model->metallicFactor);
     set("u_windStrength", draw.wind);
-    const bool has_wind =
-        std::ranges::find(mesh->layout.attributes,
-                          wind_location,
-                          &VertexLayout::Attribute::location) != mesh->layout.attributes.end();
-    set("u_hasWind", int{has_wind});
+    set("u_hasWind", int{has_wind(mesh->layout)});
     set("u_forceFlat", int{draw.flat});
     set("u_leafSurface", int{draw.leaf_surface});
     const auto& material = draw.compiled_material;
@@ -429,5 +438,98 @@ bool FullscreenDevice::draw_impostors(const ImpostorDraw& draw) {
     if (!program)
         return refuse("the program of the distant trees is not registered");
     return run(*program, [&](Steps& steps) { return plan_impostors(draw, *program, steps); });
+}
+
+bool FullscreenDevice::caster_step(const Geometry* mesh, std::uint32_t indices, Step& step) {
+    if (!shadow_)
+        return refuse("a caster can only be drawn inside a shadow draw");
+    if (!mesh || !mesh->indices || !indices || mesh->count != indices)
+        return refuse("the mesh of the caster is not registered");
+    use(*mesh, step);
+    step.depth = shadow_->depth;
+    step.layer = shadow_->layer;
+    step.extent = shadow_->extent;
+    step.state.depth_test = DepthTest::Less;
+    step.state.depth_write = true;
+    step.fill_attributes = true; // Many meshes have no wind and no morph targets.
+    return true;
+}
+
+bool FullscreenDevice::plan_casters(const CasterDraw& draw, Program& program, Steps& steps) {
+    const auto& batch = draw.batch;
+    const auto* mesh = lookup(geometry_, batch.geometry);
+    const auto* albedo = images_.find(draw.albedo);
+    if (!batch.streams || batch.matrices.empty() || batch.matrices.size() > kStaticInstanceCapacity)
+        return refuse("the casters are not valid");
+    if ((draw.albedo && !is_array(albedo)) || !holds_layer(albedo, draw.albedo_layer))
+        return refuse("a layer of the caster images does not exist");
+    Step step;
+    Views views;
+    if (!caster_step(mesh, batch.indices, step) || !empty_views(program, views))
+        return false;
+    if (albedo)
+        give(program, views, "u_staticTextures", albedo->view);
+    set_uniform(program.handle, "u_alphaTest", draw.alpha_test);
+    set_uniform(program.handle, "u_albedoLayer", draw.albedo_layer);
+    set_uniform(program.handle, "u_windStrength", draw.wind);
+    set_uniform(program.handle, "u_hasWind", int{has_wind(mesh->layout)});
+    // Only the far side casts, which keeps the lit side free of its own shadow.
+    step.state.cull = draw.two_sided ? Cull::None : Cull::Front;
+    const auto slot = static_cast<std::uint32_t>(step.state.layout.slots.size());
+    step.state.layout.slots.push_back({sizeof(Mat4), true});
+    add_columns(step.state.layout, 3, slot);
+    step.vertices.push_back(
+        own(step, std::as_bytes(batch.matrices), BIND_VERTEX_BUFFER, "Caster instances"));
+    if (!step.vertices.back())
+        return refuse("the casters could not be uploaded");
+    step.instances = static_cast<std::uint32_t>(batch.matrices.size());
+    return prepare(program, views, std::move(step), steps);
+}
+
+bool FullscreenDevice::draw_casters(const CasterDraw& draw) {
+    auto* program = lookup(programs_, draw.program);
+    if (!program)
+        return refuse("the caster program is not registered");
+    return run(*program, [&](Steps& steps) { return plan_casters(draw, *program, steps); });
+}
+
+bool FullscreenDevice::plan_skinned_caster(const SkinnedCasterDraw& draw,
+                                           Program& program,
+                                           Steps& steps) {
+    if (!draw.palette || !draw.joints ||
+        draw.joints > luminumbra::animation::kMaxJointsPerSkeleton ||
+        draw.matrices.size() != std::size_t{draw.joints} * 16 || !inside(draw.ranges, draw.indices))
+        return refuse("the joint matrices do not match the skeleton");
+    Step step;
+    Views views;
+    if (!caster_step(lookup(geometry_, draw.geometry), draw.indices, step) ||
+        !empty_views(program, views))
+        return false;
+    set_uniform(program.handle, "u_lightSpaceMatrix", light_space(draw.light_space));
+    set_uniform(program.handle, "u_model", draw.model);
+    set_uniform(program.handle, "u_alphaTest", 0);
+    step.state.cull = shadow_->cull ? Cull::Front : Cull::None;
+    step.storage.emplace_back(
+        0, own(step, std::as_bytes(draw.matrices), BIND_SHADER_RESOURCE, "Caster joints"));
+    if (!step.storage.back().second)
+        return refuse("the joint matrices could not be uploaded");
+    const IndexRange whole{0, draw.indices};
+    for (const auto& range : draw.ranges.empty() ? std::span(&whole, 1) : draw.ranges) {
+        if (!range.count)
+            continue;
+        auto part = step;
+        part.first = range.first;
+        part.count = range.count;
+        if (!prepare(program, views, std::move(part), steps))
+            return false;
+    }
+    return true;
+}
+
+bool FullscreenDevice::draw_skinned_caster(const SkinnedCasterDraw& draw) {
+    auto* program = lookup(programs_, draw.program);
+    if (!program)
+        return refuse("the caster program is not registered");
+    return run(*program, [&](Steps& steps) { return plan_skinned_caster(draw, *program, steps); });
 }
 } // namespace Luminumbra::Rendering::Rhi::DiligentBackend
