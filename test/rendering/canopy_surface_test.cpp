@@ -30,7 +30,7 @@ protected:
         // The importer stores the light a leaf passes as extra length of its normal.
         for (auto& vertex : trees.front().meshes[0][2].vertices)
             vertex.norm *= 1.5f;
-        surface = {{"schema", "canopy_surface.v1"},
+        surface = {{"schema", "canopy_kit_surface.v1"},
                    {"pages", {page("trunk"), page("branches"), page("leaves_0")}}};
     }
     ~CanopySurface() override {
@@ -99,6 +99,12 @@ TEST_F(CanopySurface, ReadsLightOfAnyValueInRange) {
         EXPECT_FLOAT_EQ(leaves.transmittedLight, share);
         EXPECT_EQ(leaves.transmittedTint, glm::vec3(.25f, 1, 0));
     }
+}
+
+// Kit builds write their receipt under the shorter name.
+TEST_F(CanopySurface, RefusesABuildReceipt) {
+    surface["schema"] = "canopy_surface.v1";
+    refuses("unsupported tree surface schema", surface);
 }
 
 TEST_F(CanopySurface, RefusesLightOutsideItsRange) {

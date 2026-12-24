@@ -30,7 +30,7 @@ struct CanopyPage {
     glm::vec3 transmittedTint{1};
 };
 
-// Reads a surface.json (canopy_surface.v1) and its images. All variants share the pages.
+// Reads a surface.json (canopy_kit_surface.v1) and its images. All variants share the pages.
 // Throws, naming the page, when a value, an image or a role does not fit the trees.
 std::vector<CanopyPage> LoadCanopySurface(std::string_view document,
                                           std::string_view expectedSha256,

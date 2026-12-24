@@ -88,7 +88,7 @@ std::vector<CanopyPage> LoadCanopySurface(std::string_view document,
             "tree surface does not match its sha256");
     const auto root = Authoring::KitJson::Parse(document);
     Authoring::KitJson::Fields(root, {"schema", "pages"});
-    Require(root.at("schema") == "canopy_surface.v1", "unsupported tree surface schema");
+    Require(root.at("schema") == "canopy_kit_surface.v1", "unsupported tree surface schema");
     const auto& list = root.at("pages");
     Require(list.is_array() && !list.empty(), "a tree surface needs pages");
 
