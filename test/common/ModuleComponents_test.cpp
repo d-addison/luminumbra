@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <initializer_list>
+#include <limits>
 #include <map>
 #include <memory>
 #include <span>
@@ -142,6 +143,31 @@ struct Heat {
     std::uint64_t id = 0;
     std::uint8_t degrees = 0;
 };
+
+TEST(ComponentRegistryTest, StatedSizesShareOneLimit) {
+    Values values;
+    ComponentRegistry registry;
+    auto first = Codec(values, "camp.first");
+    first.max_record_bytes = ComponentRegistry::kMaxBytes / 2;
+    auto second = Codec(values, "camp.second");
+    second.max_record_bytes =
+        ComponentRegistry::kMaxBytes / 2 - 2 * ComponentRegistry::kEnvelopeBytes;
+    ASSERT_EQ(registry.Add(std::vector{first}), ComponentResult::Ok);
+    auto over = second;
+    ++over.max_record_bytes;
+    EXPECT_EQ(registry.Add(std::vector{over}), ComponentResult::LimitExceeded);
+    over.max_record_bytes = std::numeric_limits<std::size_t>::max();
+    EXPECT_EQ(registry.Add(std::vector{over}), ComponentResult::LimitExceeded);
+    EXPECT_EQ(registry.Schema(), "camp.first@1 required\n");
+    ASSERT_EQ(registry.Add(std::vector{second}), ComponentResult::Ok);
+    EXPECT_EQ(registry.max_saved_bytes(), ComponentRegistry::kMaxBytes);
+    EXPECT_EQ(registry.FirstUnsized(), nullptr);
+
+    // Without a stated size a component still registers, as before.
+    ASSERT_EQ(registry.Add(std::vector{Codec(values, "camp.third")}), ComponentResult::Ok);
+    ASSERT_NE(registry.FirstUnsized(), nullptr);
+    EXPECT_EQ(registry.FirstUnsized()->id, "camp.third");
+}
 
 TEST(ComponentRegistryTest, LiveEntityComponentsRoundTrip) {
     ComponentCodec codec;

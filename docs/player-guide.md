@@ -56,6 +56,9 @@ Packaged builds keep worlds and settings in your user directories:
 The client accepts `--save-root <absolute path>` to keep worlds elsewhere. A
 source build keeps worlds under the runtime root by default.
 
+`--packages <folder>` loads [script packages](scripting.md#script-packages). To join a server
+that has packages, start the client with the same ones.
+
 The game autosaves periodically and saves when you leave through the menu. Back
 up a world by copying its folder while the game is closed.
 

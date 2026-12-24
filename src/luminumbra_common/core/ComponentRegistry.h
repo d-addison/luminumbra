@@ -60,6 +60,11 @@ struct ComponentCodec {
     // gone for good. Called on the simulation thread for every such entity, with or without a
     // value, while the entity is being destroyed. It must not touch the entity registry.
     void (*forget)(void*, std::uint64_t entity) noexcept = nullptr;
+    // The most that all its records together can need: the bytes of each, and
+    // kRecordOverheadBytes for each. The codec must keep to it. Zero means not stated, which
+    // a session with script packages refuses, because it could not promise that it can save.
+    std::size_t max_record_bytes = 0;
+    static constexpr std::size_t kRecordOverheadBytes = 12;
     bool operator==(const ComponentCodec&) const = default;
 };
 
@@ -88,9 +93,13 @@ enum class ComponentScope {
 class ComponentRegistry {
 public:
     static constexpr std::size_t kMaxComponents = 256;
+    // For the encoded values of all components together.
     static constexpr std::size_t kMaxBytes = 8u * 1024u * 1024u;
+    // At least what a save adds around the records of one component.
+    static constexpr std::size_t kEnvelopeBytes = 256;
 
-    // All or nothing: a refused codec leaves the registry as it was.
+    // All or nothing: a refused codec leaves the registry as it was. LimitExceeded if the
+    // stated sizes of all components together go over kMaxBytes.
     [[nodiscard]] ComponentResult Add(std::span<const ComponentCodec> codecs);
     void Remove(std::string_view id);
     // Whether a copy of this registry still holds the codec. A save or a world preparation
@@ -103,6 +112,10 @@ public:
     [[nodiscard]] const std::vector<ComponentCodec>& codecs() const noexcept {
         return m_codecs;
     }
+    // The most that a save can need for the components that state max_record_bytes.
+    [[nodiscard]] std::size_t max_saved_bytes() const noexcept;
+    // The first component that does not state it, or nullptr.
+    [[nodiscard]] const ComponentCodec* FirstUnsized() const noexcept;
     // Sorted "id@version" and whether it is required, for peers that must agree before
     // they exchange bytes. Empty when nothing in the scope is registered.
     [[nodiscard]] std::string Schema(ComponentScope scope = ComponentScope::All) const;

@@ -1,4 +1,5 @@
 #include "ScriptPackages.h"
+#include "GameSession.h"
 
 #include "../core/ComponentRegistry.h"
 #include "../core/StrictJson.h"
@@ -198,18 +199,61 @@ std::array<std::uint8_t, 32> HashBytes(std::string_view hex) {
     return bytes;
 }
 
-std::string TooLarge(const ScriptModule& module, std::size_t total) {
-    return "package '" + module.id() + "' goes over the save limit: the components of all " +
-           "packages can need " + std::to_string(total) + " bytes, and a save holds at most " +
-           std::to_string(ComponentRegistry::kMaxBytes) +
-           ". Lower max_entities or remove a package.";
+// Empty if a save can always hold the components of the host and of all packages together.
+std::string SavedSizeRefusal(std::span<const std::unique_ptr<ScriptModule>> modules,
+                             std::size_t host_bytes) {
+    std::size_t total = host_bytes;
+    const ScriptModule* over = nullptr;
+    for (const auto& module : modules) {
+        total += module->max_saved_bytes();
+        if (over == nullptr && total > ComponentRegistry::kMaxBytes) {
+            over = module.get();
+        }
+    }
+    if (over == nullptr) {
+        return {};
+    }
+    std::string text = "package '" + over->id() + "' goes over the save limit: the components of ";
+    text += host_bytes == 0 ? "all packages" : "all packages and the host";
+    text += " can need " + std::to_string(total) + " bytes, and a save holds at most " +
+            std::to_string(ComponentRegistry::kMaxBytes) + ". ";
+    if (host_bytes != 0) {
+        text += "The host's own components need " + std::to_string(host_bytes) + " of them. ";
+    }
+    return text + "Lower max_entities or remove a package.";
+}
+
+std::string RegistrationRefusal(SessionModuleResult result) {
+    using Result = SessionModuleResult;
+    switch (result) {
+        case Result::Busy:
+            return "cannot load while the session is busy";
+        case Result::DuplicateModule:
+            return "has the id of a module that is already loaded";
+        case Result::InvalidTask:
+        case Result::DuplicateTask:
+            return "has a task that is not valid or already exists";
+        case Result::UnknownPhase:
+            return "has a task in a phase that does not exist";
+        case Result::MissingDependency:
+        case Result::LaterPhaseDependency:
+        case Result::Cycle:
+            return "has a task with an 'after' or 'before' that cannot be met";
+        case Result::InvalidCommand:
+            return "has a command that is not valid or already exists";
+        case Result::InvalidComponent:
+        case Result::DuplicateComponent:
+            return "has a component that is not valid or already exists";
+        case Result::LimitExceeded:
+            return "goes over a limit of the session";
+        default:
+            return "cannot be registered (result " + std::to_string(static_cast<int>(result)) + ")";
+    }
 }
 
 // In load order. Returns the reason for a refusal.
-std::string CheckTogether(std::span<const std::unique_ptr<ScriptModule>> modules,
-                          std::size_t total) {
+std::string CheckTogether(std::span<const std::unique_ptr<ScriptModule>> modules) {
     std::map<std::string, std::string, std::less<>> owners;
-    std::size_t running = 0;
     for (const auto& module : modules) {
         for (const std::string& component : module->component_ids()) {
             const auto [owner, added] = owners.emplace(component, module->id());
@@ -218,12 +262,8 @@ std::string CheckTogether(std::span<const std::unique_ptr<ScriptModule>> modules
                        "', which package '" + owner->second + "' already declares";
             }
         }
-        running += module->max_saved_bytes();
-        if (running > ComponentRegistry::kMaxBytes) {
-            return TooLarge(*module, total);
-        }
     }
-    return {};
+    return SavedSizeRefusal(modules, 0);
 }
 
 } // namespace
@@ -278,7 +318,7 @@ std::optional<ScriptPackages> ScriptPackages::Admit(std::vector<ScriptPackageSou
     for (const std::size_t index : solution.order) {
         result.m_modules.push_back(std::move(modules[index]));
     }
-    error = CheckTogether(result.m_modules, result.max_saved_bytes());
+    error = CheckTogether(result.m_modules);
     if (!error.empty()) {
         return std::nullopt;
     }
@@ -327,6 +367,53 @@ std::size_t ScriptPackages::max_saved_bytes() const noexcept {
         bytes += module->max_saved_bytes();
     }
     return bytes;
+}
+
+bool RegisterScriptPackages(GameSession& session,
+                            const ScriptPackages& packages,
+                            std::string& error) {
+    error.clear();
+    const auto modules = packages.modules();
+    if (modules.empty()) {
+        return true;
+    }
+    const ComponentRegistry& host = session.RegisteredComponents();
+    if (const ComponentCodec* unsized = host.FirstUnsized()) {
+        error = "package '" + modules.front()->id() + "' cannot load: the host's component '" +
+                unsized->id +
+                "' does not state max_record_bytes, so nothing can check the save limit";
+        return false;
+    }
+    error = SavedSizeRefusal(modules, host.max_saved_bytes());
+    if (!error.empty()) {
+        return false;
+    }
+    for (std::size_t index = 0; index < modules.size(); ++index) {
+        ScriptModule& module = *modules[index];
+        const auto result = session.RegisterModule(module.id(), module.Module());
+        if (result == SessionModuleResult::Ok) {
+            continue;
+        }
+        error = "package '" + module.id() + "' " + RegistrationRefusal(result);
+        while (index-- > 0) {
+            (void)session.UnregisterModule(modules[index]->id());
+        }
+        return false;
+    }
+    return true;
+}
+
+bool LoadScriptPackages(GameSession& session,
+                        const fs::path& root,
+                        ScriptPackages& packages,
+                        std::string& error) {
+    auto loaded = ScriptPackages::Load(root, error);
+    if (!loaded || !RegisterScriptPackages(session, *loaded, error)) {
+        error = "Script packages refused: " + error;
+        return false;
+    }
+    packages = std::move(*loaded);
+    return true;
 }
 
 } // namespace Luminumbra::world

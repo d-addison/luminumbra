@@ -109,6 +109,8 @@ struct SessionModule {
     // Entity components to carry in saves, checkpoints and replication. Register before a
     // world opens: a save that holds a required component refuses to open without it, and a
     // world cannot be saved over such a save after its module has left.
+    // LimitExceeded if the sizes that they and all registered components state go over
+    // ComponentRegistry::kMaxBytes. With a script package, every component must state one.
     std::vector<ComponentCodec> components = {};
     // Set this if every peer needs the same content, as for a package that players install.
     // It covers that content, and joins compare it. Zero for a module that the build fixes.

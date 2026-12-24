@@ -195,6 +195,7 @@ ComponentCodec DeclaredComponent::Codec() {
     codec.decode = &DeclaredComponent::Decode;
     codec.validate_with_state = &DeclaredComponent::Validate;
     codec.forget = &DeclaredComponent::Forget;
+    codec.max_record_bytes = m_declaration.max_encoded_bytes();
     return codec;
 }
 

@@ -2630,6 +2630,13 @@ SessionModuleResult GameSession::RegisterModule(std::string_view owner, SessionM
         case ComponentResult::LimitExceeded:
             return Result::LimitExceeded;
     }
+    const bool packages =
+        module.content_digest != 0 || std::ranges::any_of(candidate, [](const auto& registered) {
+            return registered.content_digest != 0;
+        });
+    if (packages && components.FirstUnsized() != nullptr) {
+        return Result::InvalidComponent;
+    }
     std::vector<std::string> component_ids;
     for (const auto& codec : module.components)
         component_ids.push_back(codec.id);

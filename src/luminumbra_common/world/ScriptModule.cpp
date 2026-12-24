@@ -15,8 +15,9 @@ namespace Luminumbra::world {
 namespace {
 
 constexpr std::string_view kFailureComponent = ".script-failures";
-// The count, and an identity and a size around it.
-constexpr std::size_t kFailureRecordBytes = 4 + 12;
+constexpr std::size_t kSourceDigestBytes = 64;
+// The script's source digest and the count, and an identity and a size around them.
+constexpr std::size_t kFailureRecordBytes = kSourceDigestBytes + 4 + 12;
 
 bool ValidName(std::string_view name) {
     return !name.empty() && name.size() <= Commands::Registry::MaxModuleName &&
@@ -173,6 +174,23 @@ std::uint32_t DecodeCount(std::string_view bytes) noexcept {
         shift += 8;
     }
     return count;
+}
+
+struct SavedFailure {
+    std::string_view source_digest;
+    std::uint32_t count = 0;
+};
+
+std::optional<SavedFailure> DecodeFailure(std::string_view bytes) noexcept {
+    if (bytes.size() != kSourceDigestBytes + 4) {
+        return std::nullopt;
+    }
+    const std::string_view digest = bytes.substr(0, kSourceDigestBytes);
+    const bool valid = std::ranges::all_of(digest, [](char value) {
+        return (value >= '0' && value <= '9') || (value >= 'a' && value <= 'f');
+    });
+    return valid ? std::optional(SavedFailure{digest, DecodeCount(bytes.substr(digest.size()))})
+                 : std::nullopt;
 }
 
 } // namespace
@@ -424,9 +442,10 @@ Commands::Result ScriptModule::RunCommand(void* state, const Commands::Invocatio
 }
 
 // One record for each script with failures. The record's entity is the script's position in
-// id order, from 1, so no failures mean no bytes and an unchanged world hash.
+// id order, from 1, so no failures mean no bytes and an unchanged world hash. It holds the
+// digest of the source that failed, so that a corrected script starts again from zero.
 ComponentCodec ScriptModule::FailureCodec() {
-    std::string rules = EncodeCount(kFailureLimit);
+    std::string rules = "source-digest\n" + EncodeCount(kFailureLimit);
     for (const Script& script : m_scripts) {
         rules += script.content.id;
         rules += '\n';
@@ -439,6 +458,7 @@ ComponentCodec ScriptModule::FailureCodec() {
     codec.encode = &ScriptModule::EncodeFailures;
     codec.validate_with_state = &ScriptModule::ValidateFailures;
     codec.decode = &ScriptModule::DecodeFailures;
+    codec.max_record_bytes = m_scripts.size() * kFailureRecordBytes;
     return codec;
 }
 
@@ -449,7 +469,8 @@ bool ScriptModule::EncodeFailures(const void* state,
     for (const Script& script : static_cast<const ScriptModule*>(state)->m_scripts) {
         ++position;
         if (script.failures != 0) {
-            out.push_back({position, EncodeCount(script.failures)});
+            out.push_back(
+                {position, script.content.program.source_digest() + EncodeCount(script.failures)});
         }
     }
     return true;
@@ -462,8 +483,8 @@ bool ScriptModule::ValidateFailures(const void* state,
     for (const ComponentRecord& record : records) {
         const bool known = record.entity >= 1 && record.entity <= scripts.size() &&
                            scripts[record.entity - 1].content.task.has_value();
-        const std::uint32_t count = record.bytes.size() == 4 ? DecodeCount(record.bytes) : 0;
-        if (!known || count == 0 || count > kFailureLimit) {
+        const auto failure = DecodeFailure(record.bytes);
+        if (!known || !failure || failure->count == 0 || failure->count > kFailureLimit) {
             reason = "a script failure count is not valid";
             return false;
         }
@@ -479,7 +500,11 @@ void ScriptModule::DecodeFailures(void* state,
         script.failures = 0;
     }
     for (const ComponentRecord& record : records) {
-        scripts[record.entity - 1].failures = DecodeCount(record.bytes);
+        Script& script = scripts[record.entity - 1];
+        const auto failure = DecodeFailure(record.bytes);
+        if (failure && failure->source_digest == script.content.program.source_digest()) {
+            script.failures = failure->count;
+        }
     }
 }
 

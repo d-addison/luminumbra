@@ -10,6 +10,7 @@
 #include <entt/entt.hpp>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -346,6 +347,61 @@ TEST_F(ScriptModuleTest, FailureCountsAreHashedAndSurviveSavesAndCheckpoints) {
     const auto world = RuntimeCheckpoint::Restore(bytes, Session(*received), m_root.path(), report);
     ASSERT_TRUE(world) << report.error;
     EXPECT_TRUE(received->Disabled("burn"));
+}
+
+TEST_F(ScriptModuleTest, AChangedSourceStartsWithoutTheSavedFailures) {
+    const auto save = m_root.path() / "scripts";
+    {
+        const auto broken = Module(Package("missing"));
+        const auto session = Session(*broken, true);
+        while (!broken->Disabled("burn")) {
+            ASSERT_EQ(Tick(*session), 1u);
+        }
+        ASSERT_TRUE(session->SaveWorldStateTo(save, nullptr, true));
+    }
+    // Only the source counts, so another function name in the same source changes nothing.
+    const auto same = Module();
+    {
+        const auto session = Session(*same, true);
+        ASSERT_TRUE(session->LoadWorldStateFrom(save)) << session->GetWorldOpenError();
+        EXPECT_TRUE(same->Disabled("burn"));
+        ASSERT_EQ(Tick(*session), 1u);
+        EXPECT_TRUE(same->Disabled("burn"));
+    }
+
+    auto package = Package("missing");
+    package.scripts.front().program = Compiled(std::string(kBurn) + "\n-- changed\n");
+    const auto changed = Module(std::move(package));
+    const auto session = Session(*changed, true);
+    ASSERT_EQ(Tick(*session), 1u);
+    ASSERT_EQ(changed->Failures("burn"), 1u);
+    ASSERT_TRUE(session->LoadWorldStateFrom(save)) << session->GetWorldOpenError();
+    EXPECT_EQ(changed->Failures("burn"), 0u);
+    EXPECT_FALSE(changed->Disabled("burn"));
+    // The script runs again, and counts from zero.
+    ASSERT_EQ(Tick(*session), 1u);
+    EXPECT_EQ(changed->Failures("burn"), 1u);
+}
+
+TEST_F(ScriptModuleTest, ADamagedFailureRecordIsRefused) {
+    const auto module = Module(Package("missing"));
+    const auto session = Session(*module);
+    ASSERT_EQ(Tick(*session), 1u);
+    entt::registry none;
+    const auto& components = session->RegisteredComponents();
+    std::string bytes, error;
+    ASSERT_TRUE(components.Encode(none, Luminumbra::ComponentScope::Required, bytes, error))
+        << error;
+    std::vector<Luminumbra::ComponentBlock> blocks;
+    ASSERT_TRUE(Luminumbra::DecodeComponentBlocks(bytes, blocks, error)) << error;
+    const auto failures = std::ranges::find_if(blocks, [](const auto& block) {
+        return block.id == "camp.script-failures" && !block.records.empty();
+    });
+    ASSERT_NE(failures, blocks.end());
+    auto unchanged = blocks;
+    EXPECT_TRUE(components.Admit(unchanged, error)) << error;
+    failures->records.front().bytes.front() = 'G';
+    EXPECT_FALSE(components.Admit(blocks, error));
 }
 
 TEST_F(ScriptModuleTest, AHostFaultStopsTheSessionInEveryKindOfWorld) {

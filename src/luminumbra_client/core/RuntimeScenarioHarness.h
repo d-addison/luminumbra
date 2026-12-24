@@ -1442,6 +1442,8 @@ public:
         std::uint64_t budget_ticks = 90;
         std::uint64_t hash_cadence_ticks = 30;
         std::string root_path;
+        // The packages that the client session runs. Empty means none.
+        std::filesystem::path packages_path;
         std::optional<std::string> preset_json_override;
         int surface_radius = 12;
         int collision_radius = 4;

@@ -334,6 +334,7 @@ asynchronous streaming arrival order and arbitrary intermediate floats.
 | Active regions disabled | `kNonRegionalAuthorityRulesRevision = 21` |
 | World hash revision | `1`, corresponding to `luminumbra.persistence.world_hash.v1` and `fnv1a_64_stable_json` |
 | Complete ordinary replay with boot descriptor | `LREC1` version `5` |
+| Replay of a session with script packages | `LREC1` version `11`, which holds one of the versions `3` to `10` |
 
 The world hash is a 16-digit lowercase hexadecimal checksum. Its canonical
 input preserves chunk order, the water cursor when present, and the ordered

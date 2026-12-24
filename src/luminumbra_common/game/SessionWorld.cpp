@@ -17,33 +17,6 @@
 namespace Luminumbra::world {
 namespace {
 
-std::string RegistrationRefusal(SessionModuleResult result) {
-    using Result = SessionModuleResult;
-    switch (result) {
-        case Result::Busy:
-            return "cannot load while the session is busy";
-        case Result::DuplicateModule:
-            return "has the id of a module that is already loaded";
-        case Result::InvalidTask:
-        case Result::DuplicateTask:
-            return "has a task that is not valid or already exists";
-        case Result::UnknownPhase:
-            return "has a task in a phase that does not exist";
-        case Result::MissingDependency:
-        case Result::LaterPhaseDependency:
-        case Result::Cycle:
-            return "has a task with an 'after' or 'before' that cannot be met";
-        case Result::InvalidCommand:
-            return "has a command that is not valid or already exists";
-        case Result::InvalidComponent:
-        case Result::DuplicateComponent:
-            return "has a component that is not valid or already exists";
-        case Result::LimitExceeded:
-            return "goes over a limit of the session";
-        default:
-            return "cannot be registered (result " + std::to_string(static_cast<int>(result)) + ")";
-    }
-}
 enum class InputKind : std::uint8_t {
     Move = 1,
     Command = 2,
@@ -125,26 +98,6 @@ std::vector<std::uint8_t> EncodeSessionCommand(std::string_view line,
                                     static_cast<std::uint8_t>(entry)};
     bytes.insert(bytes.end(), line.begin(), line.end());
     return bytes;
-}
-
-bool RegisterScriptPackages(GameSession& session,
-                            const ScriptPackages& packages,
-                            std::string& error) {
-    const auto modules = packages.modules();
-    for (std::size_t index = 0; index < modules.size(); ++index) {
-        ScriptModule& module = *modules[index];
-        const auto result = session.RegisterModule(module.id(), module.Module());
-        if (result == SessionModuleResult::Ok) {
-            continue;
-        }
-        error = "package '" + module.id() + "' " + RegistrationRefusal(result);
-        while (index-- > 0) {
-            (void)session.UnregisterModule(modules[index]->id());
-        }
-        return false;
-    }
-    error.clear();
-    return true;
 }
 
 bool SessionPlayers::Register(GameSession& session) {
