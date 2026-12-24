@@ -4189,6 +4189,9 @@ int main(int argc, char* argv[]) {
             RefreshInputSettings(window);
             g_systemConfig.user().ui_scale = inputSettings.ui_scale;
         };
+        sb.hud = &g_systemConfig.user().hud;
+        // The performance overlay keeps its one existing on/off switch.
+        g_uiManager->Documents().Hud().BindVisibility("perf.hud", sb.GetPerfHud, sb.SetPerfHud);
         sb.GetAudioMaster = [&] {
             return g_systemConfig.user().audio_master;
         };
@@ -8365,8 +8368,25 @@ int main(int argc, char* argv[]) {
                     Developer::DeveloperFrameAdapter developerFrame;
                     developerFrame.draw = [&](const Developer::WidgetDef& def,
                                               const Developer::DrawFn& contents) {
-                        Developer::DrawDeveloperWidget(
-                            developerConsole.Widgets(), developerFrame, def, contents);
+                        const auto place =
+                            g_uiManager ? g_uiManager->HudOverlay(def.id, ImGui::GetFontSize())
+                                        : std::nullopt;
+                        if (place && !place->visible)
+                            return;
+                        Developer::OverlayPlacement overlay;
+                        if (place)
+                            overlay = {place->x,
+                                       place->y,
+                                       place->display_scale * place->scale,
+                                       place->opacity};
+                        Developer::DrawDeveloperWidget(developerConsole.Widgets(),
+                                                       developerFrame,
+                                                       def,
+                                                       contents,
+                                                       place ? &overlay : nullptr);
+                        if (place)
+                            g_uiManager->MeasureHudOverlay(
+                                def.id, *place, overlay.width, overlay.height);
                     };
                     developerConsole.Draw(developerFrame);
                 } else if (capture_region_panel && currentState == GameState::IN_GAME &&

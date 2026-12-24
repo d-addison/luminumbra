@@ -50,6 +50,7 @@
                             <label>Performance HUD</label>
                             <button class="toggle on" id="perf_hud_toggle"><span class="toggle-knob"></span></button>
                         </div>
+                        <button id="edit_display_btn" class="btn" data-screen="hud_layout.rml">Edit display</button>
                         <button id="developer_help_btn" class="btn">Show resolved shortcuts</button>
                         <pre id="developer_help" class="hidden" style="white-space: pre-wrap; max-height: 160dp; overflow: auto;"></pre>
                         <!-- window mode stepper (drives hidden #setting_window_mode) -->

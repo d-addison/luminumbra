@@ -411,14 +411,9 @@ void RmlUiManager::Update() {
             m_lastWidth = width;
             m_lastHeight = height;
         }
-        const Input::UiInputSettings settings{
-            .ui_scale = m_settingsBridge.GetUiScale ? m_settingsBridge.GetUiScale() : 1.0f};
-        const float density = settings.Density(width, height);
-        if (m_density != density) {
-            m_density = density;
-            m_context->SetDensityIndependentPixelRatio(m_density);
-        }
+        UpdateDensity(width, height);
         ProcessDocumentLoadRequest();
+        UpdateDensity(width, height); // The in-game display has its own size.
         PollWorldScan();
         if (m_settingsBridge.TexturePoolText) {
             for (int i = 0; i < m_context->GetNumDocuments(); ++i) {
@@ -439,6 +434,8 @@ void RmlUiManager::Update() {
             m_notificationUntil = 0;
         }
         m_context->Update();
+        if (UpdateHudLayout())
+            m_context->Update();
     }
 }
 
@@ -510,6 +507,8 @@ void RmlUiManager::ReplaceScreen(const std::string& path) {
 }
 
 bool RmlUiManager::Back() {
+    if (std::exchange(m_hudGrabbed, false))
+        return true; // Put the picked-up element down first.
     auto next = m_stack;
     const auto* screen = m_documents.Widgets().Find(m_activeDocument);
     if (!next.Pop()) {
@@ -517,7 +516,8 @@ bool RmlUiManager::Back() {
             return false;
         next.Replace(screen->back);
     }
-    if (m_activeDocument == "settings.rml" && m_settingsBridge.Save)
+    if ((m_activeDocument == "settings.rml" || m_activeDocument == UI::kHudLayoutDocument) &&
+        m_settingsBridge.Save)
         m_settingsSaveFailed = !m_settingsBridge.Save();
     QueueScreen(std::move(next));
     return true;
@@ -606,6 +606,7 @@ void RmlUiManager::LoadDocument(const std::string& rml_path, bool reload) {
 
     m_activeDocument = rml_path;
     m_activeBodyId = document->GetId();
+    m_hudStyles.clear();
     m_selectedWorldId.clear();
     ApplyBackdropClass(document);
     if (auto* version = document->GetElementById("version_label"))
@@ -827,6 +828,7 @@ void RmlUiManager::BindEventListeners(Rml::ElementDocument* document) {
 
     // settings.rml: populate widgets from current settings, then wire live change + Apply.
     BindSettingsListeners(document);
+    BindHudEditor(document);
 
     if (document->GetId() == "world_selection" || document->GetId() == "world_creation")
         BindWorldListeners(document);
@@ -1502,6 +1504,8 @@ UI::ParameterAccess RmlUiManager::SettingsAccess() {
             return static_cast<double>(b.GetMouseSensitivity());
         if (id == "setting_ui_scale" && b.GetUiScale)
             return static_cast<double>(b.GetUiScale());
+        if (id == "setting_hud_scale")
+            return static_cast<double>(HudState().scale);
         if (id == "setting_theme_id")
             return CurrentTheme().id;
         if (id == "setting_reduced_motion" && b.GetReducedMotion)
@@ -1543,6 +1547,8 @@ UI::ParameterAccess RmlUiManager::SettingsAccess() {
             b.SetMouseSensitivity(static_cast<float>(std::get<double>(next)));
         if (id == "setting_ui_scale" && b.SetUiScale)
             b.SetUiScale(static_cast<float>(std::get<double>(next)));
+        if (id == "setting_hud_scale")
+            HudState().scale = static_cast<float>(std::get<double>(next));
         if (id == "setting_theme_id") {
             const auto& theme = std::get<std::string>(next);
             if (CurrentTheme().id != theme && SetThemeId(theme) && b.SetThemeId)
@@ -2187,6 +2193,8 @@ void RmlUiManager::KeyCallback(GLFWwindow*, int key, int, int action, int mods) 
             ui.m_actions.Dispatch(GameUi::kPause, "resume");
         return;
     }
+    if (ui.HudEditorKey(key, action))
+        return;
     if (action != GLFW_RELEASE) {
         auto* focused = ui.m_context->GetFocusElement();
         if (key == GLFW_KEY_ENTER && focused && !ui.HasTextInputFocus() &&

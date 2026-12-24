@@ -494,6 +494,65 @@ TEST_F(DeveloperPersistence, SaveFailureRetainsPreferencesAndSupportsRetry) {
                      .user()
                      .developer.PerfHudVisible());
 }
+TEST_F(DeveloperPersistence, HudLayoutSurvivesASaveAndOldSettingsUseDefaults) {
+    using luminumbra::core::HudAnchor;
+    using luminumbra::core::HudSettings;
+    const auto path = (directory / "hud.json").string();
+    auto cfg = SystemConfig::Defaults();
+    EXPECT_EQ(cfg.user().hud, HudSettings{});
+    ASSERT_TRUE(cfg.SaveUserOverlay(path));
+    EXPECT_EQ(SystemConfig::LoadFromFile(path).user().hud, HudSettings{});
+
+    auto& hud = cfg.user().hud;
+    hud.scale = 1.25f;
+    hud.elements["version"] = {HudAnchor{1, 0, 12.5f, -40.0f}, 1.5f, 0.5f, false};
+    hud.elements["added.later"].opacity = 0.75f;
+    ASSERT_TRUE(cfg.SaveUserOverlay(path));
+    EXPECT_EQ(SystemConfig::LoadFromFile(path).user().hud, hud);
+
+    std::ofstream(path) << R"({"user":{"ui_scale":1.5}})";
+    const auto old = SystemConfig::LoadFromFile(path);
+    EXPECT_EQ(old.user().hud, HudSettings{});
+    EXPECT_FLOAT_EQ(old.user().ui_scale, 1.5f);
+}
+
+TEST_F(DeveloperPersistence, DamagedHudRecordsKeepTheirDefaultsAndSpareTheRest) {
+    using luminumbra::core::HudAnchor;
+    using luminumbra::core::HudSettings;
+    const auto path = (directory / "hud.json").string();
+    const auto load = [&](const std::string& hud) {
+        std::ofstream(path) << R"({"user":{"ui_scale":1.5,"hud":)" << hud << "}}";
+        const auto cfg = SystemConfig::LoadFromFile(path);
+        EXPECT_FLOAT_EQ(cfg.user().ui_scale, 1.5f) << hud;
+        return cfg.user().hud;
+    };
+    for (const auto* damaged : {"null", "[]", "7", R"({"scale":"big","elements":[1]})"})
+        EXPECT_EQ(load(damaged), HudSettings{}) << damaged;
+
+    const auto hud = load(R"({"scale":99,"elements":{
+        "bad":4,
+        "side":{"anchor":{"horizontal":5,"vertical":0,"x":1,"y":1},"scale":-3,"opacity":0},
+        "half":{"anchor":{"horizontal":1},"visible":"no","scale":1.5},
+        "good":{"anchor":{"horizontal":0,"vertical":1,"x":-5,"y":99999},"visible":false}}})");
+    EXPECT_FLOAT_EQ(hud.scale, HudSettings::kMaxScale);
+    EXPECT_FALSE(hud.elements.contains("bad"));
+    ASSERT_TRUE(hud.elements.contains("side"));
+    EXPECT_FALSE(hud.elements.at("side").anchor);
+    EXPECT_FLOAT_EQ(hud.elements.at("side").scale, HudSettings::kMinScale);
+    EXPECT_FLOAT_EQ(hud.elements.at("side").opacity, HudSettings::kMinOpacity);
+    ASSERT_TRUE(hud.elements.contains("half"));
+    EXPECT_FALSE(hud.elements.at("half").anchor);
+    EXPECT_TRUE(hud.elements.at("half").visible);
+    EXPECT_FLOAT_EQ(hud.elements.at("half").scale, 1.5f);
+    ASSERT_TRUE(hud.elements.contains("good"));
+    EXPECT_EQ(hud.elements.at("good").anchor, (HudAnchor{0, 1, -5, HudSettings::kOffsetLimit}));
+    EXPECT_FALSE(hud.elements.at("good").visible);
+
+    std::string many = R"({"elements":{)";
+    for (std::size_t i = 0; i < HudSettings::kRecordLimit + 20; ++i)
+        many += (i ? "," : "") + ("\"e" + std::to_string(i)) + "\":{\"scale\":1.5}";
+    EXPECT_EQ(load(many + "}}").elements.size(), HudSettings::kRecordLimit);
+}
 } // namespace
 
 TEST_F(DeveloperPersistence, DockSideAndAccessibilitySurviveProfileRoundTrip) {

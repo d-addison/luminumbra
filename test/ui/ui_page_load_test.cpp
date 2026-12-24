@@ -290,6 +290,7 @@ TEST(UiPageLoadTest, EveryShippedDocumentLoadsWithAPopulatedBody) {
         {"world_creation.rml", "world_creation", false},
         {"world_selection.rml", "world_selection", false},
         {"hud.rml", "hud", true},
+        {"hud_layout.rml", "hud_layout", false},
         {"pause.rml", "pause", true},
         {"window.rml", "window", false},
     };

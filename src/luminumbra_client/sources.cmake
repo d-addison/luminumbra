@@ -246,6 +246,7 @@ set(CLIENT_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/ui/CollectUiLayout.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ui/UiLayout.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ui/RmlInterfaces.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ui/RmlHudLayout.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ui/Rml_UIManager.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ui/components/common/Button.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ui/components/common/Input.cpp

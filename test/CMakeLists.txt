@@ -2537,6 +2537,12 @@ target_include_directories(accessibility_localization_test PRIVATE ../src/luminu
 target_link_libraries(accessibility_localization_test PRIVATE gtest_main nlohmann_json::nlohmann_json)
 luminumbra_configure_first_party_target(accessibility_localization_test)
 
+# In-game display layout rules: default places, limits, moves and reset (no GL or RmlUi linkage).
+add_executable(hud_layout_test ui/hud_layout_test.cpp)
+target_include_directories(hud_layout_test PRIVATE ../src ../src/luminumbra_client)
+target_link_libraries(hud_layout_test PRIVATE gtest_main)
+luminumbra_configure_first_party_target(hud_layout_test)
+
 add_executable(ui_smoke_test
     ui/ui_smoke_test.cpp
     ui/graphics_preset_startup_test.cpp
@@ -4322,6 +4328,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     audio_loudness_spectral_regression_test
     sample_field_effect_test
     accessibility_localization_test
+    hud_layout_test
     ecotope_graph_test
     effect_budgets_quotas_test
     acoustic_material_table_test

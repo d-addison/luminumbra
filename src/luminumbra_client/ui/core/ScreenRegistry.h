@@ -2,6 +2,7 @@
 
 #include "core/FilesystemPath.h"
 #include "debug/DeveloperWidgetRegistry.h"
+#include "ui/HudLayout.h"
 #include "ui/core/ScreenRegistration.h"
 
 #include <algorithm>
@@ -30,6 +31,15 @@ public:
 
     const Debug::DeveloperWidgetRegistry& Widgets() const {
         return m_widgets;
+    }
+
+    // Elements of the in-game display, declared by the game.
+    HudElements& Hud() {
+        return m_hud;
+    }
+
+    const HudElements& Hud() const {
+        return m_hud;
     }
 
     bool RegisterMount(std::string name, std::filesystem::path root) {
@@ -110,6 +120,7 @@ public:
 
     void Shutdown() {
         m_widgets.Shutdown();
+        m_hud.Clear();
         m_mounts.clear();
     }
 
@@ -152,6 +163,7 @@ private:
 
     std::filesystem::path m_assetRoot;
     std::map<std::string, std::filesystem::path, std::less<>> m_mounts;
+    HudElements m_hud;
     Debug::DeveloperBindings m_bindings;
     Debug::DeveloperWidgetRegistry m_widgets{m_bindings};
 };

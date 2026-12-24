@@ -29,6 +29,7 @@
 #include "DeveloperBindingSetting.h"
 #include "DeveloperPanelLayout.h"
 #include "GraphicsPresets.h"
+#include "HudSettings.h"
 #include "SystemConfigRegistry.gen.h" // X-macro registry GENERATED from ConfigSchema.json
 
 namespace luminumbra::core {
@@ -70,6 +71,7 @@ struct DeveloperSettings {
 // overlay (%APPDATA%/Luminumbra/settings.json).
 struct UserSettings {
     DeveloperSettings developer;
+    HudSettings hud;
     // video
     std::string resolution;                 // "" = 1280x720; else windowed "WxH"
     std::string window_mode = "borderless"; // windowed | borderless | fullscreen
