@@ -232,9 +232,11 @@ TEST(WorldKits, RocksReplaceAStableShareOfTheScatter) {
         WorldKits kits;
         kits.Adopt(Content());
         std::vector<int> replaced;
-        for (int i = 0; i < 4000; ++i)
-            if (kits.PlaceRock({i * 1.5f, 10, i * -0.75f}))
+        for (int i = 0; i < 4000; ++i) {
+            const auto step = static_cast<float>(i);
+            if (kits.PlaceRock({step * 1.5f, 10, step * -0.75f}))
                 replaced.push_back(i);
+        }
         return replaced;
     };
     const auto first = run();
@@ -343,7 +345,9 @@ TEST(WorldKits, StructurePartsStandAroundTheirStoneUntilItIsDug) {
                     // No turn and no scale, so the part covers the stamped voxels.
                     EXPECT_NEAR(draw.model[0], 1, 1e-9);
                     for (int axis = 0; axis < 3; ++axis)
-                        EXPECT_NEAR(draw.model[12 + axis], cairn->origin[axis], 1e-5);
+                        EXPECT_NEAR(draw.model[static_cast<std::size_t>(12 + axis)],
+                                    cairn->origin[axis],
+                                    1e-5);
                 }
         return count;
     };

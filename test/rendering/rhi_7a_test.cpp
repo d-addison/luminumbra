@@ -550,7 +550,7 @@ TEST(RhiMigration, StaticWindSwaysLikeCanopiesAndReportsItsMotion) {
                           GL_FLOAT,
                           static_cast<GLsizei>(pixels.size() * sizeof(glm::vec2)),
                           pixels.data());
-        return pixels[16 * 64 + column];
+        return pixels[static_cast<std::size_t>(16 * 64 + column)];
     };
     EXPECT_EQ(motion(48), glm::vec2(0)) << "no wind clock";
 

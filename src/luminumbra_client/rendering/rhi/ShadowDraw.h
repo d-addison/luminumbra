@@ -69,13 +69,13 @@ struct ShadowDraw {
     ShadowTargets targets;
     u32 resolution;
     RasterState caller;
-    ProgramHandle terrain, caster, tint;
+    ProgramHandle terrain{}, caster{}, tint{};
     ShadowParameters& parameters;
     std::span<const glm::mat4> matrices;
     std::array<ShadowLayer, ShadowMap::CASCADE_COUNT> layers;
     ShadowSubmit submit_terrain, submit_caster;
-    GeometryHandle quad;
-    std::span<const GlassPaneItem> panes;
+    GeometryHandle quad{};
+    std::span<const GlassPaneItem> panes{};
 };
 
 } // namespace Rhi

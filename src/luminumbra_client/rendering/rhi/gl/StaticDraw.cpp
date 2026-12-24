@@ -1208,7 +1208,7 @@ bool Gl::draw_static(const StaticBatch& batch) {
         auto bounds = draws[i].world_bounds;
         if (storage.prepared[i].mesh->wind_vbo) {
             // The largest sway of windSway() in static_asset.vert, rounded up.
-            for (const std::size_t axis : {0, 2}) {
+            for (const std::size_t axis : {0U, 2U}) {
                 bounds.minimum[axis] -= 0.1;
                 bounds.maximum[axis] += 0.1;
             }
