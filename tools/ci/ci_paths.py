@@ -117,6 +117,7 @@ PYTHON_TESTS = (
 
     "tools/ci/test_terrain_shader_contract.py",
     "tools/ci/test_terrain_winding_contract.py",
+    "tools/ci/test_vertex_format_contract.py",
     "tools/ci/test_water_mesh_contract.py",
     "tools/ci/test_storm_lighting.py",
     "tools/ci/test_shader_hash_contract.py",
