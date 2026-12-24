@@ -63,7 +63,7 @@ void LocalBodyHost::ApplyInputEvent(InputAction action, int event) {
 void LocalBodyHost::ProcessKeyInput(int code, int event) {
     const bool detached = m_detached;
     for (std::size_t i = 0; i < m_keys.size(); ++i) {
-        if (code != m_keys[i])
+        if (code == GLFW_KEY_UNKNOWN || code != m_keys[i])
             continue;
         if (event == GLFW_RELEASE) {
             m_keysDown.reset(i);

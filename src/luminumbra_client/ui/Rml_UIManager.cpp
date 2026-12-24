@@ -1708,6 +1708,10 @@ void RmlUiManager::PopulateSettingsForm(Rml::ElementDocument* document) {
             }
         }
     }
+    if (b.GetKeybindStatus) {
+        if (auto* status = document->GetElementById("keybind_status"))
+            status->SetInnerRML(Rml::StringUtilities::EncodeRml(b.GetKeybindStatus()));
+    }
     m_syncing = false;
 }
 
@@ -2099,6 +2103,11 @@ void RmlUiManager::RefreshDeveloperSettings() {
                     chip->SetInnerRML(
                         Rml::StringUtilities::EncodeRml(m_settingsBridge.GetKeybind(action)));
             }
+        }
+        if (auto* status = document->GetElementById("keybind_status")) {
+            if (m_settingsBridge.GetKeybindStatus)
+                status->SetInnerRML(
+                    Rml::StringUtilities::EncodeRml(m_settingsBridge.GetKeybindStatus()));
         }
         if (auto* toggle = document->GetElementById("perf_hud_toggle")) {
             const bool visible = !m_settingsBridge.GetPerfHud || m_settingsBridge.GetPerfHud();

@@ -274,10 +274,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 5683,
+      "bytes": 5666,
       "license": "MIT",
       "path": "data/common/systems.json",
-      "sha256": "003630eed5e6b8f646b86143fdbeadae093fb69cab3f193bfe4da947c49e0eac",
+      "sha256": "1975d2300af3cf8e713f1613d88f09d8176c41ecd7ecaab3b1b1284547bdf84c",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -1100,10 +1100,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 22469,
+      "bytes": 22614,
       "license": "MIT",
       "path": "data/ui/game_theme.rcss",
-      "sha256": "35e9f4a177ba9a326850accca047197d8bf518f91dbef45f15d2ce26d60f6593",
+      "sha256": "e261c1b4c40f451a99d73afd3d6d02413e956b85bec31ef3f99d02fd24430e0f",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -1142,10 +1142,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 19164,
+      "bytes": 26055,
       "license": "MIT",
       "path": "data/ui/settings.rml",
-      "sha256": "202426f1c3a74ea2e119d59254879537841fb70581109eb0afaea8cb41d59fba",
+      "sha256": "bf8059510119ce39779a51a244cc11ab44be018c6ce0956d2d26a10663d6ba9c",
       "source": "Luminumbra first-party runtime data"
     },
     {

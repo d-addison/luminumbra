@@ -1,5 +1,6 @@
 #pragma once
 #include "debug/DeveloperWidgetRegistry.h"
+#include "player/BindingRules.h"
 
 namespace Luminumbra::Client::App {
 inline UI::Parameter Choice(std::string id,
@@ -122,29 +123,28 @@ inline void RegisterGameScreens(Debug::DeveloperWidgetRegistry& registry) {
     add("world_selection.rml", "Saved worlds", "new_world_btn", "main_menu.rml");
     add("world_creation.rml", "Create world", "world_name", "main_menu.rml");
     add("pause.rml", "Pause", "resume_btn", "");
+    std::vector<std::string> settings_elements{"perf_hud_toggle",
+                                               "open_developer_console",
+                                               "developer_help_btn",
+                                               "window_mode_prev",
+                                               "window_mode_next",
+                                               "vsync_toggle",
+                                               "graphics_reset",
+                                               "graphics_detect",
+                                               "graphics_retry_save",
+                                               "settings_defaults",
+                                               "settings_revert",
+                                               "apply_settings_btn",
+                                               "back_btn"};
+    for (const auto& def : kInputActionDefs) {
+        if (ListedInSettings(def.action))
+            settings_elements.push_back(std::string("kb_") + def.name);
+    }
     add("settings.rml",
         "Settings",
         "tab_display",
         "main_menu.rml",
-        {"perf_hud_toggle",
-         "open_developer_console",
-         "developer_help_btn",
-         "window_mode_prev",
-         "window_mode_next",
-         "vsync_toggle",
-         "graphics_reset",
-         "graphics_detect",
-         "graphics_retry_save",
-         "settings_defaults",
-         "settings_revert",
-         "apply_settings_btn",
-         "back_btn",
-         "kb_TogglePhotoMode",
-         "kb_Shutter",
-         "kb_MoveForward",
-         "kb_MoveBack",
-         "kb_Jump",
-         "kb_Sprint"},
+        std::move(settings_elements),
         SettingsParameters());
     add("gallery.rml", "Photo gallery", "back_btn", "main_menu.rml");
     add("hud.rml",
