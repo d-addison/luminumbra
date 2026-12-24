@@ -15,8 +15,9 @@ target_include_directories(program_binary_cache_test_support PRIVATE ../src)
 add_library(gl_debug_groups_test_support STATIC
     ../src/luminumbra_client/rendering/rhi/gl/DebugGroups.cpp
 )
-target_include_directories(gl_debug_groups_test_support PRIVATE ../src ../src/luminumbra_client)
-target_link_libraries(gl_debug_groups_test_support PRIVATE glad)
+target_include_directories(gl_debug_groups_test_support PRIVATE
+    ../include ../src ../src/luminumbra_client)
+target_link_libraries(gl_debug_groups_test_support PRIVATE glad glm::glm entt)
 luminumbra_configure_first_party_target(gl_debug_groups_test_support)
 
 add_library(far_volume_tile_test_support STATIC
@@ -310,8 +311,8 @@ add_executable(hardware_info_test
     ../src/luminumbra_client/core/HardwareInfo.cpp
     ../src/luminumbra_client/rendering/rhi/gl/AdapterIdentity.cpp
     ../src/luminumbra_common/core/GraphicsPresetClassifier.cpp)
-target_include_directories(hardware_info_test PRIVATE support/hardware_info ../src)
-target_link_libraries(hardware_info_test PRIVATE gtest_main)
+target_include_directories(hardware_info_test PRIVATE support/hardware_info ../include ../src)
+target_link_libraries(hardware_info_test PRIVATE gtest_main glm::glm entt)
 luminumbra_configure_first_party_target(hardware_info_test)
 
 # Client decisions that need neither a window nor a GL context.
