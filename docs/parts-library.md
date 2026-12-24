@@ -339,6 +339,21 @@ engine uses its own stalagmites, stalactites, rubble and glowing growth.
   route is left out at that mount.
 - Cave sounds are not part of this format yet.
 
+**Props.** `props` names the prop parts that lie loose in the world, at most 64 over all packs.
+Without it the engine places its own crate, barrel and pot.
+
+```json
+"props": {"bundle": "props-v1", "parts": ["crate_small", "clay_pot"]}
+```
+
+- A prop is a body of its `prop.proxies`, `mass_g` and `material_id`. Hulls become their
+  bounding boxes. All proxies of a prop have the one material.
+- Players carry up to 25 kg and drag up to 140 kg. Heavier props can only be knocked.
+- A prop with a `fracture` breaks into its pieces, at most 8, which share exactly its mass.
+  Without one it never breaks.
+- The world seed places props in new worlds only. Untouched ones are not saved. Moved ones
+  are, and joining players receive them. The host and every client need the same kits.
+
 **Shadows.** On presets with tree shadows, kit rocks and plants within 40 m cast sun shadows
 in the two near cascades, with the LOD the camera sees. They share the tree limit of 1,024
 instances and 256 groups per cascade, and trees choose first. Alpha-mask materials cast

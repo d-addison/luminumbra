@@ -7,6 +7,7 @@
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/BiomeTable.h"
 #include "luminumbra_common/world/Chunk.h"
+#include "luminumbra_common/world/PropKinds.h"
 #include "luminumbra_common/world/StructurePlacement.h"
 #include "rendering/GroundCover.h"
 #include "rendering/ModelDetail.h"
@@ -499,6 +500,35 @@ TEST_F(WorldKitRefusal, AKitCaveSetIsLoadedCompleteOrRefused) {
     geode["glow"] = original.at("rocks").at("glow").at(0);
     EXPECT_EQ(caves(geode), "");
     EXPECT_NE(Load(root).caves->parts.front().light, nullptr);
+}
+
+TEST_F(WorldKitRefusal, AKitNamesItsLooseProps) {
+    const auto original = ReadJson(pack / "kit.json");
+    const auto props = [&](const Json& role) {
+        return RefuseKit([&](Json& kit) {
+            kit = original;
+            kit["props"] = role;
+        });
+    };
+    EXPECT_EQ(props({{"bundle", "rocks-v1"}, {"parts", Json::array({"boulder"})}}), "");
+    EXPECT_TRUE(Load(root).props.contains("boulder")) << "its model";
+    // The simulation reads the same role for the body.
+    fs::create_directories(root / "data/common");
+    fs::copy_file(kSource / "data/common/physical_materials.json",
+                  root / "data/common/physical_materials.json",
+                  fs::copy_options::overwrite_existing);
+    const auto kinds = World::InstalledPropKinds(root);
+    ASSERT_TRUE(kinds);
+    ASSERT_EQ(kinds->kinds.size(), 1u) << "instead of the engine's own";
+    EXPECT_EQ(kinds->kinds[0].part, "boulder");
+    EXPECT_EQ(kinds->kinds[0].whole.mass_g, 900u);
+    EXPECT_NE(kinds->digest, 0u);
+
+    Has(props({{"bundle", "rocks-v1"}, {"parts", Json::array({"boulder", "boulder"})}}),
+        "named twice");
+    Has(props({{"bundle", "rocks-v1"}, {"parts", Json::array()}}), "invalid loose prop list");
+    EXPECT_NE(props({{"bundle", "rocks-v1"}, {"parts", Json::array({"cliff"})}}), "");
+    EXPECT_NE(props({{"bundle", "other-v1"}, {"parts", Json::array({"boulder"})}}), "");
 }
 
 TEST_F(WorldKitRefusal, AMismatchedKitSaysWhatIsWrong) {

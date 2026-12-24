@@ -4073,6 +4073,12 @@ target_compile_definitions(hearth_look_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CM
 target_link_libraries(hearth_look_test PRIVATE gtest_main luminumbra_client)
 luminumbra_configure_first_party_target(hearth_look_test)
 
+add_executable(loose_prop_test client/loose_prop_test.cpp)
+target_include_directories(loose_prop_test PRIVATE ../src ../src/luminumbra_client)
+target_compile_definitions(loose_prop_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_link_libraries(loose_prop_test PRIVATE gtest_main luminumbra_client)
+luminumbra_configure_first_party_target(loose_prop_test)
+
 add_executable(declared_component_test common/DeclaredComponent_test.cpp)
 target_include_directories(declared_component_test PRIVATE ../src)
 target_link_libraries(declared_component_test PRIVATE gtest_main luminumbra_common)
@@ -4458,6 +4464,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     body_needs_test
     hearth_use_test
     hearth_look_test
+    loose_prop_test
     declared_component_test
     bounded_script_test
     script_module_test
