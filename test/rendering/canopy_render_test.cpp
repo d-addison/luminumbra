@@ -6,6 +6,7 @@
 #include "luminumbra_common/components/CoreComponents.h"
 #include "rendering/Camera.h"
 #include "rendering/FarLodSystem.h"
+#include "rendering/GeneratedTrees.h"
 #include "rendering/ImpostorBake.h"
 #include "rendering/LocalPrecipitation.h"
 #include "rendering/Mesh.h"
@@ -296,6 +297,33 @@ TEST_F(CanopyRender, FloorTierRepeatsEveryMipAndMatchesReferenceViews) {
 
 TEST_F(CanopyRender, UpperTierRepeatsEveryMipAndMatchesReferenceViews) {
     CheckTierBake(false);
+}
+
+// The shipped forest with no asset pack: startup qualifies every mesh level of every tree
+// against its own full-detail views, using the real generated bark and leaf textures.
+TEST_F(CanopyRender, GeneratedTreesQualifyWithTheirOwnTexturesAndNoPack) {
+    auto trees = GenerateTrees();
+    const auto count = trees.size();
+    auto pipeline = std::make_unique<RenderPipeline>();
+    pipeline->set_canopy_variants(std::move(trees));
+    ASSERT_NO_THROW(ASSERT_TRUE(pipeline->startup(32, 24, root)));
+    ASSERT_TRUE(pipeline->tree_impostor_enabled());
+    std::set<int> layers;
+    for (std::size_t role = 0; role < Canopy::roles.size(); ++role) {
+        const auto* texture = pipeline->static_model_tex(Canopy::Key(role));
+        ASSERT_NE(texture, nullptr) << Canopy::Key(role);
+        EXPECT_GE(texture->albedoLayer, 0);
+        EXPECT_EQ(texture->alphaTest, role == 2);
+        layers.insert(texture->albedoLayer);
+    }
+    EXPECT_EQ(layers.size(), Canopy::roles.size());
+    const auto& bakes = TextureFileTestPeer::Bakes(*pipeline);
+    ASSERT_EQ(bakes.size(), count);
+    for (std::size_t i = 0; i < count; ++i) {
+        EXPECT_TRUE(bakes[i]->coverage.usable()) << bakes[i]->error;
+        for (std::size_t j = 0; j < i; ++j)
+            EXPECT_NE(bakes[i]->albedo.mips.front().rgba8, bakes[j]->albedo.mips.front().rgba8);
+    }
 }
 
 void CheckTierResidency(bool smallGpu) {

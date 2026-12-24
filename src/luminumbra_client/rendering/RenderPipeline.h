@@ -2072,6 +2072,7 @@ private:
     u32 m_staticModelNormalArray = 0;
     u32 m_staticModelSurfaceArray = 0;
     static constexpr int kStaticModelTextureResolution = 512;
+    static constexpr int kStaticModelTextureMips = 10; // down to 1x1
     static constexpr int kStaticModelTextureLayers = 4;
     int m_staticModelNextLayer = 0; // next free layer in each array
     std::unordered_map<std::string, StaticModelTex> m_staticModelTextures; // meshPath -> layers
@@ -2085,6 +2086,12 @@ public:
     void set_canopy_variants(const Client::App::WorldContentKit& kit,
                              const std::string& anchor,
                              std::vector<Canopy> trees);
+    // The same replacement for trees that no kit describes, such as GenerateTrees().
+    void set_canopy_variants(std::vector<Canopy> trees);
+    // The tree that a single-atlas diagnostic shows; null before any tree is set.
+    const Canopy* canopy() const {
+        return m_canopies.empty() ? nullptr : m_canopies.front().get();
+    }
     float tree_height_bound() const;
     CanopySource canopy_source(const glm::vec3& camera) const;
     bool tree_impostor_enabled() const {
@@ -2129,7 +2136,10 @@ private:
                                        const std::filesystem::path& surface_path,
                                        int& albedo_layer_out,
                                        int& normal_layer_out);
-    // Loads the tree-part textures and populates m_staticModelTextures (data-driven
+    // Uploads three complete 512x512 RGBA mip chains (albedo, normal, surface) into the next
+    // free layer and returns it, or -1 when the arrays are full.
+    int upload_static_model_layer(const std::array<const unsigned char*, 3>& chains);
+    // Loads or generates the tree-part textures and populates m_staticModelTextures (data-driven
     // from data/models/trees/tree_textures.json; silently no-ops if absent).
     void register_static_model_textures();
 
@@ -2149,27 +2159,8 @@ public:
         return m_staticModelSurfaceArray;
     }
     const StaticModelTex* static_model_tex(const std::string& mesh_path) const {
-        auto it = m_staticModelTextures.find(mesh_path);
-        if (it != m_staticModelTextures.end())
-            return &it->second;
-        // VAST-FOREST: the procedural tree palette (procgen://tree_N_{leaf,bark}[.lodN])
-        // has no JSON entry, so its leaf/bark submeshes fell through to the world
-        // triplanar GRASS texture with NO alpha cutout -> flat green solid blobs.
-        // Reuse the baked tree-part textures by part suffix: leaves -> the alpha-tested
-        // leaf plate (cutout foliage cards), bark -> the branch plate. Render-only.
-        if (mesh_path.rfind("procgen://tree", 0) == 0) {
-            const char* baked = nullptr;
-            if (mesh_path.find("_leaf") != std::string::npos)
-                baked = "data/models/trees/tree_small_02_leaves.lmesh";
-            else if (mesh_path.find("_bark") != std::string::npos)
-                baked = "data/models/trees/tree_small_02_branches.lmesh";
-            if (baked) {
-                auto b = m_staticModelTextures.find(baked);
-                if (b != m_staticModelTextures.end())
-                    return &b->second;
-            }
-        }
-        return nullptr;
+        const auto it = m_staticModelTextures.find(mesh_path);
+        return it == m_staticModelTextures.end() ? nullptr : &it->second;
     }
 
 private:
