@@ -19,6 +19,9 @@ inline constexpr std::uint16_t kSessionJoinVersion = 3;
 inline constexpr std::uint16_t kSessionDiscoveryProtocol = 0x100 + kSessionJoinVersion;
 inline constexpr std::size_t kMaxSessionPlayers = 64;
 inline constexpr std::size_t kMaxJoinPieceBytes = 64u * 1024u;
+// Checkpoint pieces a host may have in flight to one player, and a player may hold early.
+inline constexpr std::size_t kMaxJoinPieceWindow = 64;
+inline constexpr std::size_t kMaxJoinWindowBytes = 1024u * 1024u;
 inline constexpr std::size_t kMaxJoinCheckpointBytes = 128u * 1024u * 1024u;
 inline constexpr std::size_t kMaxSpawnBytes = 64;
 inline constexpr std::size_t kMaxSessionInputBytes = 256;

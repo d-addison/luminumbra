@@ -9,6 +9,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -119,6 +120,8 @@ struct Client {
     int restore_delay = 0;
     bool corrupt = false;
     std::uint8_t input = 0;
+    // The process hangs with an open connection.
+    bool frozen = false;
 
     SessionJoinClientHooks Hooks() {
         return {.restore =
@@ -171,6 +174,8 @@ protected:
         config.rock_kit = kRockKit;
         config.limits.players = 4;
         config.limits.piece_bytes = 1000;
+        // Several windows per checkpoint, so tests can stop in the middle of a transfer.
+        config.limits.piece_window = 8;
         config.limits.stall_ticks = 120;
         config.limits.join_ticks = 1500;
         world.padding = 40000;
@@ -246,6 +251,8 @@ protected:
         hashes[world.tick] = world.Hash();
         for (auto& client : clients) {
             client->link->Advance();
+            if (client->frozen)
+                continue;
             client->join->Poll();
             if (client->input)
                 (void)client->join->SendInput(std::vector<std::uint8_t>{client->input});
@@ -461,6 +468,57 @@ TEST_F(SessionJoinTest, InterruptedJoinsLeaveNothingBehind) {
     ExpectSame(client);
 }
 
+TEST_F(SessionJoinTest, APlayerThatGaveUpWaitingFindsItsPlaceFree) {
+    config.limits.players = 2;
+    checkpoint_delay = 20;
+    Start();
+    auto& impatient = Join();
+    Steps(3);
+    ASSERT_EQ(impatient.join->phase(), SessionJoinPhase::Requesting);
+    ASSERT_FALSE(host->status().accepting_new);
+
+    // The host sees the closed link and the new request in the same Poll.
+    Break(impatient);
+    auto& again = Join();
+    again.join->Poll();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(again); }));
+    EXPECT_EQ(world.avatars.size(), 2u);
+    ExpectSame(again);
+}
+
+TEST_F(SessionJoinTest, OnlyTheOwnerGetsAHeldPlace) {
+    config.limits.players = 2;
+    checkpoint_delay = 20;
+    Start();
+    // While the first player is connected its place is taken, even before it has a world.
+    auto& owner = Join();
+    ASSERT_NO_FATAL_FAILURE(Steps(3));
+    ASSERT_EQ(owner.join->phase(), SessionJoinPhase::Requesting);
+    auto& newcomer = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Failed(newcomer); }));
+    EXPECT_EQ(newcomer.join->refusal(), SessionJoinRefusal::Full);
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(owner); }));
+
+    // The host sees the lost link, a new player and a false claim in the same Poll.
+    auto forged = *owner.join->resume();
+    forged.credential[0] ^= 1;
+    Break(owner);
+    auto& other = Join();
+    auto& thief = Return(owner, forged);
+    other.join->Poll();
+    thief.join->Poll();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Failed(other) && Failed(thief); }));
+    EXPECT_EQ(other.join->refusal(), SessionJoinRefusal::Full);
+    EXPECT_EQ(thief.join->refusal(), SessionJoinRefusal::Credential);
+    EXPECT_EQ(Count(SessionEventKind::Depart, 2), 0);
+    EXPECT_EQ(world.avatars.size(), 2u);
+
+    auto& back = Return(owner);
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(back); }));
+    EXPECT_EQ(back.player(), owner.player());
+    ExpectOneAvatar(2, 1);
+}
+
 TEST_F(SessionJoinTest, FailedAndTooSlowJoinsAreRefused) {
     checkpoint_fails = true;
     Start();
@@ -503,6 +561,55 @@ TEST_F(SessionJoinTest, ExpiredHistoryRestartsFromANewerCheckpoint) {
     EXPECT_EQ(slow.join->refusal(), SessionJoinRefusal::HistoryExpired);
     EXPECT_EQ(world.avatars.size(), 2u);
     EXPECT_EQ(host->status().checkpoints, 0u);
+}
+
+TEST_F(SessionJoinTest, AFullSizeWorldArrivesWellInsideTheTickHistory) {
+    config.limits = {.players = 4};
+    world.padding = 80u * 1024u * 1024u;
+    Start();
+    auto& client = Join({.latency = 1});
+    const auto began = world.tick;
+    // The link keeps every frame, so forget the ones that are done with.
+    Until([&] {
+        client.link->sent[0].clear();
+        return client.join->phase() == SessionJoinPhase::Restoring || Active(client);
+    });
+    EXPECT_LT(world.tick - began, config.limits.history_ticks / 2);
+    Until([&] { return Active(client); });
+    EXPECT_EQ(checkpoints, 1);
+    EXPECT_EQ(client.restores, 1);
+}
+
+TEST_F(SessionJoinTest, AStalledTransferCannotFillTheSendQueue) {
+    Start();
+    world.padding = 400000;
+    auto& client = Join();
+    Until([&] { return client.join->phase() == SessionJoinPhase::Transferring; });
+    client.frozen = true;
+    client.link->sent[0].clear();
+    Steps(static_cast<int>(config.limits.stall_ticks) + 5);
+    const auto pieces = std::ranges::count_if(client.link->sent[0], [&](const auto& frame) {
+        return frame.size() >= config.limits.piece_bytes;
+    });
+    const auto resends = config.limits.stall_ticks / config.limits.resend_ticks + 1;
+    EXPECT_GT(pieces, 1);
+    EXPECT_LE(static_cast<std::size_t>(pieces), config.limits.piece_window + resends);
+
+    // The same count at the shipped sizes stays below the mark where a send waits.
+    const SessionJoinLimits shipped;
+    EXPECT_LT((shipped.piece_window + shipped.stall_ticks / shipped.resend_ticks + 1) *
+                  (shipped.piece_bytes + 64),
+              OutboundByteQueue::kDefaultHighWaterBytes);
+}
+
+TEST_F(SessionJoinTest, TheTransferWindowIsBounded) {
+    config.limits.piece_window = kMaxJoinPieceWindow + 1;
+    EXPECT_THROW(Start(), std::invalid_argument);
+    config.limits.piece_window = 17;
+    config.limits.piece_bytes = kMaxJoinPieceBytes;
+    EXPECT_THROW(Start(), std::invalid_argument);
+    config.limits.piece_window = 16;
+    EXPECT_NO_THROW(Start());
 }
 
 TEST_F(SessionJoinTest, HistoryBytesAreBounded) {

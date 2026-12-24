@@ -10,7 +10,6 @@
 namespace Luminumbra::Net {
 namespace {
 constexpr std::size_t kLiveCheckpoints = 2;
-constexpr std::uint32_t kEarlyPieces = 16;
 
 std::uint64_t Digest(const std::string& bytes) {
     return Core::Fnv1a64(bytes.data(), bytes.size(), Core::kFnv1a64StandardBasis);
@@ -43,8 +42,9 @@ SessionJoinHost::SessionJoinHost(const SessionJoinHostConfig& config, SessionJoi
         limits.players > kMaxSessionPlayers || config.host_players > limits.players ||
         limits.checkpoint_bytes > kMaxJoinCheckpointBytes || limits.piece_bytes == 0 ||
         limits.piece_bytes > kMaxJoinPieceBytes || limits.piece_window == 0 ||
-        limits.tick_window == 0 || limits.history_ticks == 0 || limits.resend_ticks == 0 ||
-        limits.attempts == 0)
+        limits.piece_window > kMaxJoinPieceWindow ||
+        limits.piece_window * limits.piece_bytes > kMaxJoinWindowBytes || limits.tick_window == 0 ||
+        limits.history_ticks == 0 || limits.resend_ticks == 0 || limits.attempts == 0)
         throw std::invalid_argument("Invalid session join limits");
 }
 
@@ -112,6 +112,13 @@ void SessionJoinHost::Poll() {
         connection.link->Close();
         return true;
     });
+    // Closed members first, so that a player that gave up and joins again finds its place free.
+    for (auto& [player, member] : m_members) {
+        (void)player;
+        if (member.link)
+            Receive(member);
+    }
+    Sweep();
     auto waiting = std::exchange(m_connections, {});
     for (auto& connection : waiting) {
         bool taken = false;
@@ -129,12 +136,6 @@ void SessionJoinHost::Poll() {
         else
             m_connections.push_back(std::move(connection));
     }
-    for (auto& [player, member] : m_members) {
-        (void)player;
-        if (member.link)
-            Receive(member);
-    }
-    Sweep();
 }
 
 // One frame of a connection that has no player yet.
@@ -279,6 +280,7 @@ bool SessionJoinHost::Handle(Member& member, const SessionFrame& frame, SessionJ
             member.heard = m_completed;
             if (ack.next > member.piece_acked) {
                 member.piece_acked = ack.next;
+                member.piece_probe = false;
                 member.piece_next = std::max(member.piece_next, ack.next);
                 member.progress = m_completed;
             }
@@ -515,6 +517,7 @@ void SessionJoinHost::StartTransfer(std::uint64_t player,
     member.source = source;
     member.pieces = static_cast<std::uint32_t>((source.bytes->size() + piece - 1) / piece);
     member.piece_next = member.piece_sent = member.piece_acked = 0;
+    member.piece_probe = false;
     member.accept = Answer(player, member);
     member.accept.base_tick = source.tick;
     member.accept.checkpoint_bytes = static_cast<std::uint32_t>(source.bytes->size());
@@ -531,6 +534,7 @@ void SessionJoinHost::StartTransfer(std::uint64_t player,
 // The player has its own world at that tick and only needs the records since then.
 void SessionJoinHost::StartReplay(std::uint64_t player, Member& member, std::uint64_t completed) {
     member.pieces = member.piece_next = member.piece_sent = member.piece_acked = 0;
+    member.piece_probe = false;
     ++member.attempt;
     member.accept = Answer(player, member);
     member.accept.base_tick = completed;
@@ -561,6 +565,9 @@ void SessionJoinHost::Pump(Member& member) {
     if ((outstanding || member.accept_sent) &&
         m_completed - member.progress >= limits.resend_ticks) {
         member.piece_next = member.piece_acked;
+        // A whole window each time would fill the send queue of a player that stopped reading,
+        // and a full queue makes the host's tick wait.
+        member.piece_probe = true;
         member.tick_next = member.tick_acked + 1;
         member.progress = m_completed;
         // The answer itself may be what got lost.
@@ -577,8 +584,9 @@ void SessionJoinHost::Pump(Member& member) {
         const auto& bytes = *member.source.bytes;
         const std::span<const std::uint8_t> all(reinterpret_cast<const std::uint8_t*>(bytes.data()),
                                                 bytes.size());
+        const std::size_t window = member.piece_probe ? 1 : limits.piece_window;
         while (member.piece_next < member.pieces &&
-               member.piece_next - member.piece_acked < limits.piece_window) {
+               member.piece_next - member.piece_acked < window) {
             const auto offset = std::size_t{member.piece_next} * limits.piece_bytes;
             const auto piece =
                 all.subspan(offset, std::min(limits.piece_bytes, all.size() - offset));
@@ -826,7 +834,10 @@ void SessionJoinClient::OnAccept(const SessionJoinAccept& accept) {
 // Keeps a few pieces that arrive early. Memory grows only with bytes that arrived.
 void SessionJoinClient::OnPiece(SessionJoinPiece&& piece) {
     if (m_phase != SessionJoinPhase::Transferring || piece.attempt != m_accept.attempt ||
-        piece.index < m_nextPiece || piece.index - m_nextPiece > kEarlyPieces)
+        piece.index < m_nextPiece)
+        return;
+    const std::size_t early = piece.index - m_nextPiece;
+    if (early >= kMaxJoinPieceWindow || (early + 1) * m_accept.piece_bytes > kMaxJoinWindowBytes)
         return;
     const auto offset = std::uint64_t{piece.index} * m_accept.piece_bytes;
     if (offset >= m_accept.checkpoint_bytes ||

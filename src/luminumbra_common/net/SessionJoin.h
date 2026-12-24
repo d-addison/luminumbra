@@ -37,7 +37,12 @@ struct SessionJoinLimits {
     std::size_t connections = 8;
     std::size_t checkpoint_bytes = kMaxJoinCheckpointBytes;
     std::size_t piece_bytes = 16u * 1024u;
-    std::size_t piece_window = 8;
+    // Pieces in flight. A host serves a link once per tick, so this sets the transfer rate.
+    // With 8 pieces an 80 MiB world used up all of the tick records below.
+    // One joining player costs the host at most kMaxJoinWindowBytes (1 MiB) in flight plus
+    // the resent pieces, beside the checkpoint that all joiners share. A player holds at
+    // most 1 MiB of early pieces beside the bytes it has already put in order.
+    std::size_t piece_window = 64;
     // Tick records kept for players that are behind.
     std::size_t history_ticks = 900;
     std::size_t history_bytes = 8u * 1024u * 1024u;
@@ -158,6 +163,8 @@ private:
         std::uint32_t piece_next = 0;
         std::uint32_t piece_sent = 0;
         std::uint32_t piece_acked = 0;
+        // Nothing arrived for a while. Only one piece goes out until the player answers.
+        bool piece_probe = false;
         std::uint64_t tick_next = 0;
         std::uint64_t tick_sent = 0;
         std::uint64_t tick_acked = 0;
