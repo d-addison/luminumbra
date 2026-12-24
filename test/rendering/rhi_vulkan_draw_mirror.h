@@ -230,6 +230,21 @@ protected:
         return result;
     }
 
+    // A handle for an attachment, which often has none that a test can reach.
+    Rhi::TextureHandle attachment(GLuint framebuffer_name, GLenum point) {
+        GLint type = 0, found = 0;
+        glGetNamedFramebufferAttachmentParameteriv(
+            framebuffer_name, point, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &type);
+        if (type == GL_NONE)
+            return {};
+        glGetNamedFramebufferAttachmentParameteriv(
+            framebuffer_name, point, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &found);
+        auto name = static_cast<GLuint>(found);
+        if (type == GL_RENDERBUFFER)
+            name = readable(name);
+        return tracked(name);
+    }
+
 private:
     static Diligent::VALUE_TYPE value_type(GLint type) {
         switch (type) {
@@ -245,20 +260,6 @@ private:
         }
     }
 
-    // A handle for an attachment, which often has none that a test can reach.
-    Rhi::TextureHandle attachment(GLuint framebuffer_name, GLenum point) {
-        GLint type = 0, found = 0;
-        glGetNamedFramebufferAttachmentParameteriv(
-            framebuffer_name, point, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &type);
-        if (type == GL_NONE)
-            return {};
-        glGetNamedFramebufferAttachmentParameteriv(
-            framebuffer_name, point, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &found);
-        auto name = static_cast<GLuint>(found);
-        if (type == GL_RENDERBUFFER)
-            name = readable(name);
-        return tracked(name);
-    }
     Rhi::TextureHandle tracked(GLuint name) {
         if (!name)
             return {};

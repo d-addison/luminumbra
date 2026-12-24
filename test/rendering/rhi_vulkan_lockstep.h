@@ -735,19 +735,49 @@ private:
                     (what + " window").c_str());
     }
 
-    // Not compared here. They still run, so a pass that mixes commands works.
     bool present(const Rhi::Blit& command) override {
-        return on_opengl([&](auto& encoder) { return encoder.present(command); });
+        const auto run = [&](auto& encoder) {
+            return encoder.present(command);
+        };
+        if (command.window) // It has tests of its own.
+            return on_opengl(run);
+        begin_command();
+        mirror_target(command.source);
+        const auto shown = mirror_target(command.destination);
+        return compare_copy(run, [&] { return shown; }, "present");
     }
     bool copy_depth(const Rhi::Blit& command, bool copied) override {
-        return on_opengl([&](auto& encoder) { return encoder.copy_depth(command, copied); });
+        begin_command();
+        mirror_target(command.source);
+        mirror_target(command.destination);
+        return compare_copy([&](auto& encoder) { return encoder.copy_depth(command, copied); },
+                            [&] { // Again afterwards, as this may be a copy for reading.
+                                return attachment(Resources::name(registry, command.destination),
+                                                  GL_DEPTH_ATTACHMENT);
+                            },
+                            "depth copy");
     }
     bool copy_color(const RenderResourceRegistry& resources,
                     Rhi::TargetHandle from,
                     Rhi::TextureHandle to,
                     Rhi::Extent extent) override {
-        return on_opengl(
-            [&](auto& encoder) { return encoder.copy_color(resources, from, to, extent); });
+        begin_command();
+        mirror_target(from);
+        mirror_image(to, "Lockstep copy");
+        return compare_copy(
+            [&](auto& encoder) { return encoder.copy_color(resources, from, to, extent); },
+            [&] { return to; },
+            "color copy");
+    }
+    template<class Run, class Written>
+    bool compare_copy(const Run& run, const Written& written, const char* what) {
+        const auto label = what + (' ' + std::to_string(compared_));
+        SCOPED_TRACE(label);
+        const auto [accepted, same] = on_both(run);
+        expect_outcome(same, accepted);
+        if (accepted && same)
+            compare_image(written(), image_tolerance, label);
+        return accepted;
     }
     // The callbacks draw through the current device. They first run on OpenGL, where
     // this device stays in between to copy what each caster uses, and then on Vulkan.
