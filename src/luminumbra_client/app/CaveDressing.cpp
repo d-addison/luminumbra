@@ -147,7 +147,8 @@ CaveBed Sounds(const Json& row,
     const auto& sound = *it->second;
     constexpr std::array layers{Layer::Drip, Layer::Impact};
     Require(sound.kit_id == kit && sound.part_id == part && sound.material_id == material &&
-                sound.sound_id == row.at("sound_id") && sound.Covers(layers, assets.soundRevision),
+                row.at("sound_id").get<std::string>() == sound.sound_id &&
+                sound.Covers(layers, assets.soundRevision),
             "cave sound binding");
     CaveBed bed;
     for (std::size_t i = 0; i < layers.size(); ++i) {
