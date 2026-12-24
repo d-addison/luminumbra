@@ -2,7 +2,7 @@
 
 // Block terrain for the sound tests: solid everywhere except the carved boxes.
 
-#include "AcousticGrid.h"
+#include "audio/AcousticGrid.h"
 
 #include <map>
 #include <tuple>
