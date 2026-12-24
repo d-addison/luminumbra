@@ -6054,7 +6054,7 @@ int main(int argc, char* argv[]) {
         Luminumbra::Client::VisitClient::SwitchedOn()) {
         Luminumbra::Client::VisitClientConfig config;
         config.root_path = root_path_str;
-        config.packages_path = path_options.packages;
+        config.packages_path = path_options.packages.string();
         config.own_directory = gameSession->GetSaveRootPath();
         config.directory = config.own_directory / "multiplayer";
         config.before_release = release_visited_world;
