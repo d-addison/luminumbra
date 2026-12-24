@@ -6463,30 +6463,37 @@ TEST(RenderSmokeTest, DistantWaterStillUsesOpaqueTerrainDepthAndRejectsDryGround
     const auto rim = pond(.45f, {.45f, .12f, .30f}, .9f);
     RecordProperty("bank_pink", std::to_string(std::min(rim.r, rim.b) - rim.g));
     EXPECT_LE(std::min(rim.r, rim.b) - rim.g, .015f) << "pink bank bleeds through the shallows";
-    // Surf stays in the last centimetres. Over a dark shelving bank 20 cm down, a
-    // foam patch would lift its pixels far above the clear water beside them.
-    const auto foam_contrast = [&](float depth) {
-        probe.texture(0, {glm::vec4(.05f, .05f, .05f, 1)});
+    // Surf stays in the last centimetres. Foam has a colour of its own, so with a black
+    // bed, water, sky and sun it is the only thing left to see.
+    const std::array<const char*, 4> tints{
+        "u_sun_color", "u_sky_color", "u_shallow_color", "u_deep_color"};
+    std::array<glm::vec3, 4> tint_values{};
+    for (std::size_t i = 0; i < tints.size(); ++i) {
+        const GLint at = glGetUniformLocation(program, tints[i]);
+        glGetUniformfv(program, at, &tint_values[i][0]);
+        glUniform3f(at, 0, 0, 0);
+    }
+    const auto foam = [&](float depth) {
+        probe.texture(0, {glm::vec4(0, 0, 0, 1)});
         const auto clip = projection * view * glm::vec4(0, -depth, 0, 1);
         probe.texture(1, {glm::vec4(clip.z / clip.w)});
-        float low = 1e9f, high = -1e9f;
+        float brightest = 0;
         for (int step = 0; step < 12; ++step) {
             glUniform1f(glGetUniformLocation(program, "u_time"), static_cast<float>(step) * .7f);
             glClear(GL_COLOR_BUFFER_BIT);
-            for (const auto& pixel : probe.draw()) {
-                const float value = pixel.g * pixel.a + .05f * (1.f - pixel.a);
-                low = std::min(low, value);
-                high = std::max(high, value);
-            }
+            for (const auto& pixel : probe.draw())
+                brightest = std::max(brightest, pixel.g * pixel.a);
         }
         glUniform1f(glGetUniformLocation(program, "u_time"), 0.f);
-        return high - low;
+        return brightest;
     };
-    const float rim_foam = foam_contrast(.05f), bank_foam = foam_contrast(.2f);
+    const float rim_foam = foam(.05f), bank_foam = foam(.2f);
+    for (std::size_t i = 0; i < tints.size(); ++i)
+        glUniform3fv(glGetUniformLocation(program, tints[i]), 1, &tint_values[i][0]);
     RecordProperty("rim_foam", std::to_string(rim_foam));
     RecordProperty("bank_foam", std::to_string(bank_foam));
     EXPECT_GT(rim_foam, .05f) << "the waterline lost its foam";
-    EXPECT_LT(bank_foam, .03f) << "foam blobs cover the shelving bank";
+    EXPECT_LT(bank_foam, .01f) << "foam blobs cover the shelving bank";
     // The sun at five degrees: its intensity is still near full, its light is not.
     const auto sunset = [&](const glm::vec3& sun, float up, const glm::vec3& ambient, float power) {
         const glm::vec3 travel(std::sqrt(1.f - up * up), -up, 0);
