@@ -230,6 +230,8 @@ class Session:
             run_qualification.seed_preset(directory, preset)
         environment = run_qualification.isolated_environment(directory)
         environment.update(LUMIN_RHI=backend, LUMIN_GL_DEBUG="1", **dict(extra))
+        if backend == "vulkan":  # Prove the shaders that ship, not ones compiled in play.
+            environment["LUMIN_VULKAN_MODULES"] = "require"
         return environment
 
     def common(self, directory, size):

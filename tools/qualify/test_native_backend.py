@@ -134,6 +134,7 @@ class FakeClient:
             Path(argv[-1].partition("xml:")[2]).write_text(f"<testsuites>{cases}</testsuites>")
             return 0
         wanted = environment["LUMIN_RHI"]
+        assert (environment.get("LUMIN_VULKAN_MODULES") == "require") == (wanted == "vulkan")
         if "LUMIN_RHI_LOSE_AFTER" in environment:
             log.write_text(REPORT + backend.LOSS + "\n")
             return self.loss_exit
