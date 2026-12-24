@@ -17,6 +17,7 @@
     "biomes": {"table": "", "relief_enabled": false},
     "features": {
       "caves_enabled": false,
+      "cave_frequency": 0.02,
       "rivers_enabled": false,
       "lakes_enabled": false,
       "cliffs_enabled": false,
