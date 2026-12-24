@@ -48,6 +48,8 @@ enum class ReplMessageType : std::uint8_t {
     // fields/TraceFieldReplication). They never change Snapshot or Ack encodings.
     TraceDelta = 0x07, // server -> client: trace cells changed/removed since the client's acks
     TraceAck = 0x08,   // client -> server: trace cell revisions the client now holds
+    // Module components (net/ComponentReplication.h). Never sent without registered ones.
+    Components = 0x09, // server -> client, reliable: slices of component deltas
 
     // Body protocol tags. They are fresh: none shares a byte with a lockstep message
     // (0x01..0x04) or a replication message (0x01..0x06), so the legacy
@@ -189,7 +191,8 @@ std::vector<std::uint8_t> EncodeTraceFrame(ReplMessageType type,
 
 // A large rubble record can span several reliable frames. The last byte of the
 // header distinguishes a complete packet from an ordered series of slices.
-inline constexpr std::size_t kDestructionHeaderBytes = 6;
+inline constexpr std::size_t kSliceHeaderBytes = 6;
+inline constexpr std::size_t kDestructionHeaderBytes = kSliceHeaderBytes;
 inline constexpr std::size_t kMaxDestructionPacketBytes = 4096;
 std::vector<std::uint8_t> EncodeDestructionFrame(const std::vector<std::uint8_t>& packet,
                                                  std::size_t offset,
@@ -197,6 +200,13 @@ std::vector<std::uint8_t> EncodeDestructionFrame(const std::vector<std::uint8_t>
 bool DecodeDestructionFrame(const std::vector<std::uint8_t>& frame,
                             std::vector<std::uint8_t>& partial,
                             std::vector<std::uint8_t>& packet);
+// The same slices for a component packet, up to kMaxComponentPacketBytes.
+std::vector<std::uint8_t> EncodeComponentFrame(const std::vector<std::uint8_t>& packet,
+                                               std::size_t offset,
+                                               std::size_t limit);
+bool DecodeComponentFrame(const std::vector<std::uint8_t>& frame,
+                          std::vector<std::uint8_t>& partial,
+                          std::vector<std::uint8_t>& packet);
 
 // --- Decode: false on a short/garbled frame (truncation-robust). ---
 bool PeekReplMessageType(const std::vector<std::uint8_t>& frame, ReplMessageType& out_type);

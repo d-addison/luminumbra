@@ -13,6 +13,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <fstream>
 #include <map>
 #include <stdexcept>
@@ -846,20 +847,29 @@ TEST(PlayerBodyContinuation, FullWorld) {
     const auto rev = restored.WorldRevision();
     const auto* physics = restored.GetPhysicsSystem();
     auto metadata = nlohmann::json::parse(ReadClockTestFile(dir / "world_info.json"));
-    auto envelope = nlohmann::json::parse(metadata.at("owner_continuation").get<std::string>());
-    envelope["version"] = 99;
-    metadata["owner_continuation"] = envelope.dump();
-    ASSERT_TRUE(Luminumbra::Test::WriteIndexedSingleton(dir, "world_info.json", metadata.dump()));
-    const auto damaged = Files(dir);
-    EXPECT_FALSE(restored.LoadWorld(id));
-    EXPECT_FALSE(restored.LoadWorldStateFrom(dir));
-    const auto prepared =
-        GameSession::PrepareWorldLoad(restored.CaptureWorldPreparationOptions(), id);
-    EXPECT_FALSE(restored.AdoptPreparedWorld(prepared));
-    EXPECT_EQ(restored.WorldRevision(), rev);
-    EXPECT_EQ(restored.GetPhysicsSystem(), physics);
-    EXPECT_EQ(HashRegistry(restored.BodyRoster()), original);
-    EXPECT_EQ(Files(dir), damaged);
-    EXPECT_FALSE(P::journal_pending(dir));
+    const auto saved = nlohmann::json::parse(metadata.at("owner_continuation").get<std::string>());
+    // A save without its local player is a headless one: this session must not
+    // open it and lose the player.
+    const std::array<std::pair<const char*, nlohmann::json>, 2> damage{
+        {{"version", 99}, {"player", nullptr}}};
+    for (const auto& [field, value] : damage) {
+        SCOPED_TRACE(field);
+        auto envelope = saved;
+        envelope[field] = value;
+        metadata["owner_continuation"] = envelope.dump();
+        ASSERT_TRUE(
+            Luminumbra::Test::WriteIndexedSingleton(dir, "world_info.json", metadata.dump()));
+        const auto damaged = Files(dir);
+        EXPECT_FALSE(restored.LoadWorld(id));
+        EXPECT_FALSE(restored.LoadWorldStateFrom(dir));
+        const auto prepared =
+            GameSession::PrepareWorldLoad(restored.CaptureWorldPreparationOptions(), id);
+        EXPECT_FALSE(restored.AdoptPreparedWorld(prepared));
+        EXPECT_EQ(restored.WorldRevision(), rev);
+        EXPECT_EQ(restored.GetPhysicsSystem(), physics);
+        EXPECT_EQ(HashRegistry(restored.BodyRoster()), original);
+        EXPECT_EQ(Files(dir), damaged);
+        EXPECT_FALSE(P::journal_pending(dir));
+    }
 }
 } // namespace

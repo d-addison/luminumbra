@@ -1,5 +1,6 @@
 # tools/CMakeLists.txt
 
+if(NOT LUMINUMBRA_ENGINE_ONLY)
 # Only the composed build has the private simulation implementation.
 add_subdirectory(sdk/session)
 
@@ -13,6 +14,7 @@ luminumbra_configure_first_party_target(luminumbra_active_regions_dump)
 luminumbra_pin_fp_determinism(luminumbra_active_regions_dump)
 if(MINGW)
     target_link_options(luminumbra_active_regions_dump PRIVATE -municode)
+endif()
 endif()
 
 option(LUMINUMBRA_BUILD_TOOLS "Build optional command-line content tools" OFF)
@@ -134,6 +136,7 @@ target_include_directories(asset_processor SYSTEM PRIVATE
 # is not held to the project's -Werror warning policy.
 target_link_libraries(asset_processor PRIVATE kit_lod kit_finish luminumbra_matlib meshoptimizer stb_headers nlohmann_json::nlohmann_json)
 
+if(NOT LUMINUMBRA_ENGINE_ONLY)
 # CPU-only station discovery uses the common query surface without a server lifecycle.
 add_executable(luminumbra_station_discovery station_discovery.cpp HydroDomain.cpp)
 target_link_libraries(luminumbra_station_discovery PRIVATE luminumbra_common)
@@ -177,6 +180,7 @@ if(NOT LUMINUMBRA_STATION_ENGINE_REVISION)
 endif()
 target_compile_definitions(luminumbra_station_discovery PRIVATE
     LUMINUMBRA_STATION_ENGINE_REVISION="${LUMINUMBRA_STATION_ENGINE_REVISION}")
+endif()
 
 option(LUMINUMBRA_ENABLE_PREFAB_RUNTIME "Build the optional compiled prefab ECS runtime and inspector" OFF)
 option(LUMINUMBRA_ENABLE_STATIC_PREVIEW "Build the neutral production static renderer and installed capture host" OFF)

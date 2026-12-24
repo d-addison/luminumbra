@@ -5,6 +5,7 @@
 #include "ui/core/Parameter.h"
 #include "ui/core/ScreenRegistry.h"
 #include "ui/core/ScreenStack.h"
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
@@ -44,6 +45,9 @@ void CheckSchema(const std::vector<UI::Parameter>& schema) {
             if (!p.choices.empty()) {
                 EXPECT_FALSE(p.Parse("invalid choice"));
             }
+            // A setting with one supported choice has nothing to change to.
+            if (p.choices.size() == 1)
+                continue;
         }
         UI::Edits edits;
         ASSERT_TRUE(edits.Set(p, value, replacement));
@@ -131,7 +135,18 @@ TEST(Shell, SettingsSchemaAndRoutes) {
     UI::ScreenRegistry documents("assets");
     ASSERT_TRUE(App::RegisterGameScreens(documents));
     auto& registry = documents.Widgets();
-    ASSERT_EQ(registry.List().size(), 10u);
+    std::vector<std::string> ids;
+    for (const auto& def : registry.List())
+        ids.push_back(def.id);
+    std::ranges::sort(ids);
+    ASSERT_EQ(ids,
+              (std::vector<std::string>{"hud.rml",
+                                        "main_menu.rml",
+                                        "pause.rml",
+                                        "settings.rml",
+                                        "window.rml",
+                                        "world_creation.rml",
+                                        "world_selection.rml"}));
     for (const auto& def : registry.List()) {
         ASSERT_EQ(registry.Find(def.id), &def);
         EXPECT_EQ(documents.ResolveFile(documents.DocumentPath(def.id)),

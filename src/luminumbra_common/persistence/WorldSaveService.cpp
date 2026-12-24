@@ -1,5 +1,6 @@
 #include "WorldSaveService.h"
 #include "AuthorityContributor.h"
+#include "ComponentMember.h"
 #include "CreatedWorldArtifacts.h"
 #include "ExploredAreaPersistence.h"
 #include "PublicationFilesystem.h"
@@ -4268,6 +4269,7 @@ WorldPersistenceInventory ReadWorldPersistenceInventory(const std::filesystem::p
             entry_path == save_dir / Luminumbra::Containers::kContainerStatePath ||
             entry_path == save_dir / Luminumbra::Persistence::kTraceFieldStatePath ||
             entry_path == save_dir / Luminumbra::Persistence::kExploredAreaPath ||
+            entry_path == save_dir / Luminumbra::Persistence::kComponentStatePath ||
             entry_path == save_dir / SimulationPendingState::kMember ||
             entry_path == WorldSaveService::ground_objects_path(save_dir) ||
             entry_path == WorldSaveService::field_pages_path(save_dir) ||
@@ -5036,6 +5038,7 @@ std::string VerifySnapshotIndex(const std::filesystem::path& save_dir,
                                               Luminumbra::Containers::kContainerStatePath,
                                               Luminumbra::Persistence::kTraceFieldStatePath,
                                               Luminumbra::Persistence::kExploredAreaPath,
+                                              Luminumbra::Persistence::kComponentStatePath,
                                               "chunks/region/field-pages.fpg",
                                               "chunks/region/active-regions.arl"};
     std::set<std::string> listed;
@@ -6865,10 +6868,11 @@ std::string ComposeCompositeWorldHash(const std::string& chunk,
     const RuntimeContributor destruction("destruction", runtime.destruction);
     const RuntimeContributor trace_fields(TraceFieldAuthorityContributor::kId,
                                           runtime.trace_fields);
+    const RuntimeContributor components("components", runtime.components);
     // Extend a copy so the borrowed runtime views never escape this capture.
     auto contributors = runtime.contributors;
     if (!contributors.Register(containers) || !contributors.Register(destruction) ||
-        !contributors.Register(trace_fields)) {
+        !contributors.Register(trace_fields) || !contributors.Register(components)) {
         throw std::logic_error("authority contributor registration refused");
     }
     return ComposeWorldHash(chunk,
@@ -8701,6 +8705,8 @@ bool WorldSaveService::member_digest_cancellable(const std::filesystem::path& sa
             maximum = Luminumbra::Persistence::kMaxTraceFieldBytes;
         else if (relative == Luminumbra::Persistence::kExploredAreaPath)
             maximum = Luminumbra::Persistence::kMaxExploredAreaBytes;
+        else if (relative == Luminumbra::Persistence::kComponentStatePath)
+            maximum = ComponentRegistry::kMaxBytes;
         else if (relative == "chunks/region/ground-objects.json")
             maximum = world::GroundObjectStore::kMaxFileBytes;
         else if (relative == world::FieldPageState::kRelativePath)
@@ -8795,6 +8801,17 @@ bool WorldSaveService::member_digest_cancellable(const std::filesystem::path& sa
             if (!Luminumbra::Persistence::DecodeExploredAreas(
                     member_bytes, WorldSaveService::kTerrainGenerationRevision, explored, error))
                 return false;
+        } else if (relative == Luminumbra::Persistence::kComponentStatePath) {
+            // Framing only: the session decides whether it knows these components.
+            std::vector<ComponentBlock> components;
+            if (member_bytes.empty()) {
+                error = "Corrupt component state: empty member";
+                return false;
+            }
+            if (!DecodeComponentBlocks(member_bytes, components, error)) {
+                error = "Corrupt component state: " + error;
+                return false;
+            }
         } else if (relative == "chunks/region/ground-objects.json") {
             world::GroundObjectStore objects;
             const std::uint64_t no_id_limit = std::numeric_limits<std::uint64_t>::max();

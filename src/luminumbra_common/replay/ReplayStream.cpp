@@ -536,7 +536,8 @@ bool HeaderEncodingValid(const ReplayHeader& header) {
     // legacy version stamping while refusing schedule payload downgrades.
     if (!ValidBootHeader(header) || scheduled != !header.weather_schedule.empty() ||
         scheduled !=
-            header.system_config_identity.starts_with(Systems::WeatherSchedule::kIdentityPrefix)) {
+            header.system_config_identity.starts_with(Systems::WeatherSchedule::kIdentityPrefix) ||
+        !luminumbra::mods::ValidPackageIdentities(header.packages)) {
         return false;
     }
     if (!scheduled) {
@@ -555,6 +556,12 @@ std::size_t HeaderStringBudget(const ReplayHeader& header) {
     }
     if (WeatherVersion(header.version)) {
         remaining -= 4;
+    }
+    if (!header.packages.empty()) {
+        remaining -= sizeof(header.version) + 4;
+        for (const auto& package : header.packages) {
+            remaining -= 4 + package.id.size() + sizeof(package.digest);
+        }
     }
     return remaining;
 }
@@ -589,6 +596,9 @@ bool HeaderWithinBudget(const ReplayHeader& header) {
 //   [26..33] preset_hash u64
 //   [34..37] surface_radius u32
 //   [38..41] collision_radius u32
+//   Version 11 inserts here: inner version u16 (3 to 10), package count u32, and for each
+//   package its id as a length-prefixed string and its digest u64. What follows is as in the
+//   inner version.
 //   then length-prefixed strings: seed_string, preset, start_world_hash,
 //   engine_version, system_config_identity, preset_content_hash (v3).
 //   Versions 5/6 append u32 descriptor byte length + AUBD descriptor bytes.
@@ -615,13 +625,21 @@ AcquireReplayPublication(const fs::path& destination) {
 void AppendHeader(std::vector<std::uint8_t>& out, const ReplayHeader& h) {
     out.insert(out.end(), kLrec1Magic, kLrec1Magic + sizeof(kLrec1Magic));
     PutU8(out, 0); // reserved
-    PutU16(out, h.version);
+    PutU16(out, h.packages.empty() ? h.version : kLrec1PackagesVersion);
     PutU16(out, h.tick_rate_hz);
     PutU64(out, 0); // tick_count backpatch slot -- finalized in Finalize
     PutU64(out, h.seed);
     PutU64(out, h.preset_hash);
     PutU32(out, h.surface_radius);
     PutU32(out, h.collision_radius);
+    if (!h.packages.empty()) {
+        PutU16(out, h.version);
+        PutU32(out, static_cast<std::uint32_t>(h.packages.size()));
+        for (const auto& package : h.packages) {
+            PutString(out, package.id);
+            PutU64(out, package.digest);
+        }
+    }
     PutString(out, h.seed_string);
     PutString(out, h.preset);
     PutString(out, h.start_world_hash);
@@ -642,6 +660,28 @@ void AppendHeader(std::vector<std::uint8_t>& out, const ReplayHeader& h) {
 }
 
 template<typename Reader>
+bool ParsePackages(Reader& c, ReplayHeader& h, std::string& error) {
+    using luminumbra::mods::PackageIdentity;
+    error = "invalid package list in LREC1 header";
+    std::uint32_t count = 0;
+    if (!c.GetU16(h.version) || !c.GetU32(count) || count == 0 ||
+        count > PackageIdentity::kMaxCount) {
+        return false;
+    }
+    if (!SupportedVersion(h.version)) {
+        error = "unsupported LREC1 version";
+        return false;
+    }
+    h.packages.resize(count);
+    for (auto& package : h.packages) {
+        if (!c.GetField(package.id, PackageIdentity::kMaxIdBytes) || !c.GetU64(package.digest)) {
+            return false;
+        }
+    }
+    return luminumbra::mods::ValidPackageIdentities(h.packages);
+}
+
+template<typename Reader>
 bool ParseHeader(Reader& c, ReplayHeader& h, std::uint64_t& header_tick_count, std::string& error) {
     error = "invalid or truncated LREC1 header";
     char magic[sizeof(kLrec1Magic)] = {0};
@@ -657,11 +697,12 @@ bool ParseHeader(Reader& c, ReplayHeader& h, std::uint64_t& header_tick_count, s
     // Refuse a version mismatch LOUDLY (the header's binding contract): a future/unknown LREC1
     // version would have a different record layout, so parsing it under today's assumptions
     // would silently mis-decode into garbage. Reject instead (Factorio breaks silently; we don't).
-    if (!SupportedVersion(h.version)) {
+    const bool packages = h.version == kLrec1PackagesVersion;
+    if (!packages && !SupportedVersion(h.version)) {
         error = "unsupported LREC1 version";
         return false;
     }
-    if ((HasBootDescriptor(h.version) || WeatherVersion(h.version)) && reserved != 0) {
+    if ((packages || HasBootDescriptor(h.version) || WeatherVersion(h.version)) && reserved != 0) {
         error = "nonzero LREC1 reserved byte";
         return false;
     }
@@ -679,6 +720,9 @@ bool ParseHeader(Reader& c, ReplayHeader& h, std::uint64_t& header_tick_count, s
         return false;
     if (!World::SurfaceRadiiSupported(h.surface_radius, h.collision_radius))
         return false;
+    if (packages && !ParsePackages(c, h, error))
+        return false;
+    error = "invalid or truncated LREC1 header";
     if (!c.GetString(h.seed_string))
         return false;
     if (!c.GetString(h.preset))

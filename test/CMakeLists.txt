@@ -1521,6 +1521,7 @@ target_link_libraries(octa_impostor_test PRIVATE
     gtest_main
     glm
     nlohmann_json
+    entt
 )
 
 # the mixer/ducking envelope math. The header under test
@@ -3519,6 +3520,24 @@ target_link_libraries(client_policy_test PRIVATE
     luminumbra_common
 )
 
+add_executable(component_presentation_test
+    client/component_presentation_test.cpp
+    ../src/luminumbra_client/app/ComponentPresentation.cpp
+)
+target_include_directories(component_presentation_test PRIVATE
+    ../src
+    ../src/luminumbra_client
+)
+target_link_libraries(component_presentation_test PRIVATE
+    gtest_main
+    glm::glm
+    luminumbra_common
+    Luminumbra::ModuleContracts
+)
+target_compile_definitions(component_presentation_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+luminumbra_configure_first_party_target(component_presentation_test)
+
 # Real key callback + ownership router + developer console + LocalBodyHost: a one-shot
 # Jump/Crouch queued before a capture opens must never replay after it closes. Uses a
 # hidden no-API window (no GL context) and the shared client library.
@@ -3548,8 +3567,14 @@ target_link_libraries(input_capture_one_shot_test PRIVATE
 # (constructor only; Init() never opens a device).
 add_executable(audio_physics_binding_test
     audio/audio_physics_binding_test.cpp
-    # FrameAudioState owns the cave voices, so its Reset() needs them.
+    # FrameAudioState owns the cave voices, so its Reset() needs them, and they need
+    # the cave content, its part sounds and its scene placement.
+    ../src/luminumbra_client/app/CaveContent.cpp
+    ../src/luminumbra_client/app/CaveDressing.cpp
     ../src/luminumbra_client/app/CaveLive.cpp
+    ../src/luminumbra_client/audio/PropAudio.cpp
+    ../src/luminumbra_client/rendering/static_scene/StaticScene.cpp
+    ../src/luminumbra_common/authoring/PrefabScene.cpp
 )
 target_include_directories(audio_physics_binding_test PRIVATE
 ../src
@@ -3887,6 +3912,14 @@ target_link_libraries(sdk_services_test PRIVATE
 luminumbra_configure_first_party_target(sdk_services_test)
 luminumbra_pin_fp_determinism(sdk_services_test)
 
+# Mode selection without a world: the test supplies every mode function itself.
+add_executable(server_modes_test server/ServerModes_test.cpp
+    ../src/luminumbra_server/modes/ServerModes.cpp
+    ../src/luminumbra_server/modes/SessionModes.cpp)
+target_include_directories(server_modes_test PRIVATE ../src)
+target_link_libraries(server_modes_test PRIVATE gtest_main luminumbra_common)
+luminumbra_configure_first_party_target(server_modes_test)
+
 add_executable(authority_contributor_test common/AuthorityContributor_test.cpp)
 target_include_directories(authority_contributor_test PRIVATE ../src)
 target_link_libraries(authority_contributor_test PRIVATE gtest_main luminumbra_common)
@@ -3922,6 +3955,36 @@ target_link_libraries(explored_area_record_test PRIVATE gtest_main luminumbra_co
 target_compile_definitions(explored_area_record_test PRIVATE
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 luminumbra_configure_first_party_target(explored_area_record_test)
+
+add_executable(module_components_test common/ModuleComponents_test.cpp)
+target_include_directories(module_components_test PRIVATE ../src)
+target_link_libraries(module_components_test PRIVATE gtest_main luminumbra_common)
+target_compile_definitions(module_components_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+luminumbra_configure_first_party_target(module_components_test)
+
+add_executable(declared_component_test common/DeclaredComponent_test.cpp)
+target_include_directories(declared_component_test PRIVATE ../src)
+target_link_libraries(declared_component_test PRIVATE gtest_main luminumbra_common)
+target_compile_definitions(declared_component_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+luminumbra_configure_first_party_target(declared_component_test)
+
+add_executable(bounded_script_test scripting/BoundedScript_test.cpp)
+target_include_directories(bounded_script_test PRIVATE ../src)
+target_link_libraries(bounded_script_test PRIVATE gtest_main luminumbra_common)
+target_compile_definitions(bounded_script_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+luminumbra_configure_first_party_target(bounded_script_test)
+
+add_executable(script_module_test
+    scripting/ScriptModule_test.cpp
+    scripting/ScriptPackages_test.cpp)
+target_include_directories(script_module_test PRIVATE ../src)
+target_link_libraries(script_module_test PRIVATE gtest_main luminumbra_common)
+target_compile_definitions(script_module_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+luminumbra_configure_first_party_target(script_module_test)
 
 add_executable(world_persistence_roundtrip_gate_test
     persistence/world_persistence_roundtrip_gate_test.cpp
@@ -4273,11 +4336,16 @@ set(LUMINUMBRA_GTEST_TARGETS
     mod_dependency_solver_test
     native_plugin_loader_test
     authority_contributor_test
+    server_modes_test
     sdk_services_test
     container_test
     game_session_container_persistence_test
     simulated_trace_field_test
     explored_area_record_test
+    module_components_test
+    declared_component_test
+    bounded_script_test
+    script_module_test
     prop_foundations_test
     upload_budget_test
     jolt_startup_test
@@ -4430,6 +4498,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     audio_propagation_metrics_test
     audio_prune_guard_test
     client_policy_test
+    component_presentation_test
     gamepad_input_test
     gamepad_player_controller_test
     engine_version_scan_test
@@ -5713,7 +5782,10 @@ if(_vc_python)
     set_tests_properties(StaticPreviewCaptureContract PROPERTIES LABELS "authoring;tools" TIMEOUT 90)
     add_test(NAME VisualCritiqueFlags
         COMMAND "${_vc_python}" ${CMAKE_SOURCE_DIR}/tools/test_visual_critique.py)
-    set_tests_properties(VisualCritiqueFlags PROPERTIES LABELS "visual;critique" TIMEOUT 120)
+    # About 140 small frames churn numpy buffers just above glibc's mmap threshold.
+    # Keeping freed memory in the heap removes the page faults, half the CPU time.
+    set_tests_properties(VisualCritiqueFlags PROPERTIES LABELS "visual;critique" TIMEOUT 120
+        ENVIRONMENT "MALLOC_MMAP_THRESHOLD_=1073741824;MALLOC_TRIM_THRESHOLD_=4294967296")
     add_test(NAME FrameDefectDetectors
         COMMAND "${_vc_python}" ${CMAKE_SOURCE_DIR}/tools/test_frame_defects.py)
     set_tests_properties(FrameDefectDetectors PROPERTIES LABELS "visual;critique" TIMEOUT 180)
@@ -5769,6 +5841,9 @@ foreach(_cand ${_vc_candidates})
     endif()
 endforeach()
 if(_vl_python)
+    add_test(NAME GroundTextureGenerator
+        COMMAND "${_vl_python}" -I -B ${CMAKE_SOURCE_DIR}/tools/assets/test_ground_textures.py)
+    set_tests_properties(GroundTextureGenerator PROPERTIES LABELS "tools" TIMEOUT 300)
     add_test(NAME CaptureRepetition
         COMMAND "${_vl_python}" -I -B ${CMAKE_SOURCE_DIR}/tools/test_capture_repetition.py)
     set_tests_properties(CaptureRepetition PROPERTIES LABELS "visual;critique" TIMEOUT 60)
@@ -6148,6 +6223,12 @@ set_tests_properties(OfflineKitParity PROPERTIES LABELS "ci;tools")
 
 add_test(NAME EngineGameBoundarySourceContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_engine_game_boundary.py)
+# Configures the engine from a copy of the tree without the game. Compiling it is a separate run.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_GENERATOR STREQUAL "Ninja")
+    add_test(NAME EngineOnlyConfigure COMMAND "${Python3_EXECUTABLE}" -I -B
+        ${CMAKE_SOURCE_DIR}/tools/ci/test_engine_only_build.py --build-dir "${CMAKE_BINARY_DIR}")
+    set_tests_properties(EngineOnlyConfigure PROPERTIES TIMEOUT 600)
+endif()
 add_test(NAME ReplaySourceContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_replay_source_contract.py)
 add_test(NAME RenderRunnerEvidencePython COMMAND "${Python3_EXECUTABLE}" ${CMAKE_SOURCE_DIR}/tools/perf/test_render_runner_evidence.py)

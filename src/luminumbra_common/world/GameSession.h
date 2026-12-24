@@ -19,6 +19,7 @@
 #include "../fields/FieldPageState.h"
 #include "../fields/SimulatedTraceField.h"
 #include "../game/KitItemPlacement.h" // pinned kit part -> game item join for ground placement
+#include "../mods/PackageIdentity.h"
 #include "../persistence/SaveWorkCounts.h"
 #include "../simulation/SimBudgetTelemetry.h"
 #include "../simulation/SimulationEventBus.h"
@@ -168,7 +169,14 @@ struct PersistenceStatus {
 
 namespace body = ::luminumbra::body;
 
-class GameSession : public Systems::RegionalFieldSource {
+// What a game adds to the engine's defaults for one session. An empty package is the
+// composed layout with no extra configuration.
+struct GamePackage {
+    std::filesystem::path config; // empty: no configuration layer
+    WorldgenContentRoots content_roots;
+};
+
+class GameSession : public Systems::RegionalFieldSource, public SessionModuleHost {
 public:
     // Test overrides for individual authority consumers. Production selects the
     // negotiated regional profile; these overrides are never shipping settings.
@@ -300,6 +308,8 @@ public:
         RockFieldSource rock_fields{};
         bool rock_kit_required = false;
         Destruction::FractureLibrary fractures{};
+        WorldgenContentRoots content_roots{};
+        ComponentRegistry components{};
     };
     struct WorldPreparation;
     WorldPreparationOptions CaptureWorldPreparationOptions() const;
@@ -439,7 +449,8 @@ public:
     ValidateWorldConfig(const std::string& root_path,
                         const std::string& worldType,
                         const std::vector<std::filesystem::path>& required_assets = {},
-                        const std::stop_token& stop = {});
+                        const std::stop_token& stop = {},
+                        const WorldgenContentRoots& content_roots = {});
 
     // Registers the caller's required runtime assets (relative to the root
     // path) checked by CreateWorld/LoadWorld validation. The client populates
@@ -609,6 +620,22 @@ public:
     // catch). Defaults to the compiled constants -> byte-identical until a caller overrides it from
     // SystemConfig sim.ecology (ai::ResolveEcologyTuning). Set once after construction.
     void ApplySystemConfig(const luminumbra::core::SystemConfig& config);
+    // Register the game before opening a world. Its configuration layer goes over the last
+    // ApplySystemConfig value, so call that first. A bad file, or a call while a world is
+    // open, is refused and changes nothing.
+    [[nodiscard]] bool SetGamePackage(const GamePackage& package, std::string& error);
+    // The composed game: data/common/game/systems.json and the game's content folders below a
+    // runtime root. A root without that file has no configuration layer.
+    [[nodiscard]] static GamePackage ComposedPackage(const std::filesystem::path& runtime_root);
+    // Configure the session as the composed game, before its world opens: the runtime defaults,
+    // then the game's layer. An explicit `systems` snapshot is already complete and replaces
+    // both. Returns false with an error when the game's file is refused.
+    [[nodiscard]] bool RegisterComposedGame(const std::filesystem::path& runtime_root,
+                                            const luminumbra::core::SystemConfig* systems,
+                                            std::string& error);
+    [[nodiscard]] const WorldgenContentRoots& ContentRoots() const {
+        return m_contentRoots;
+    }
     // The configuration most recently given to ApplySystemConfig (Defaults before any call).
     // Peers that must agree on the effective simulation configuration forward this value.
     [[nodiscard]] const luminumbra::core::SystemConfig& AppliedSystemConfig() const {
@@ -1130,10 +1157,16 @@ public:
     // Host thread, outside a tick. One owner registers its tasks and commands together;
     // any refusal leaves the session unchanged. Registration lasts for the session, across
     // world changes. A session without modules keeps its exact schedule and state.
-    [[nodiscard]] SessionModuleResult RegisterModule(std::string_view owner, SessionModule module);
+    [[nodiscard]] SessionModuleResult RegisterModule(std::string_view owner,
+                                                     SessionModule module) override;
     // Removes every callback of the owner. A refusal means the module must stay loaded.
     // Its queued commands finish as Unavailable. An unknown owner succeeds.
-    [[nodiscard]] SessionModuleResult UnregisterModule(std::string_view owner);
+    [[nodiscard]] SessionModuleResult UnregisterModule(std::string_view owner) override;
+    // Every module with a content digest, in registration order. Session hellos and join
+    // requests carry the list, and refuse a peer that has another one.
+    [[nodiscard]] std::vector<luminumbra::mods::PackageIdentity> PackageIdentities() const;
+    // Every module's components, for replication. Valid until the next module change.
+    [[nodiscard]] const ComponentRegistry& RegisteredComponents() const override;
     // Validates now and executes at the start of the next fixed tick, before regional
     // activation. The host supplies the grant. A session that mirrors another
     // authority must not accept commands here.
@@ -1556,6 +1589,7 @@ private:
     bool m_restoredWorldSnapshot = false;
     std::optional<std::vector<IVec3>> m_preparedInitialChunks;
     std::vector<std::filesystem::path> m_requiredClientAssets;
+    WorldgenContentRoots m_contentRoots;
 
     // Convert string seed to numeric seed
     static uint32_t StringToSeed(const std::string& seedStr);

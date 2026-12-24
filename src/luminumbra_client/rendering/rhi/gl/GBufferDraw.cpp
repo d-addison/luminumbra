@@ -901,7 +901,7 @@ bool Gl::draw_instances(const InstanceDraw& draw) {
         glBindTextureUnit(5, image(page[1]));
         glBindTextureUnit(6, image(page[2]));
     }
-    const auto light = own ? texture->leafLight : glm::vec4(1, 1, 1, 0);
+    const auto light = texture ? texture->leafLight : glm::vec4(1, 1, 1, 0);
     glUniform4f(loc.leaf_light, light.x, light.y, light.z, light.w);
     glUniform1i(loc.albedo, texture ? texture->albedoLayer : -1);
     glUniform1i(loc.normal, texture ? texture->normalLayer : -1);

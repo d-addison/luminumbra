@@ -158,6 +158,7 @@ ReplayHeader CaptureReplayHeader(const world::GameSession& session,
         workload.bodies = *bodies;
     }
     header.version = workload.bodies ? kLrec1BodyVersion : kLrec1BootVersion;
+    header.packages = session.PackageIdentities();
     header.seed_string = session.GetMetadata().seed;
     header.seed = kResolvedSeedTag | session.GetMetadata().resolvedSeed;
     header.preset = session.GetMetadata().worldType;

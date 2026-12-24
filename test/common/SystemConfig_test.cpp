@@ -116,6 +116,117 @@ TEST_F(RuntimeSystemConfig, OverlayReplacementFailurePreservesBytesAndRetryOverw
     EXPECT_FLOAT_EQ(SystemConfig::LoadFromFile(path).user().fov, 110.0f);
 }
 
+TEST_F(RuntimeSystemConfig, GamePackageChangesOnlyWhatItNames) {
+    Write(Runtime() / "data/common/systems.json",
+          R"({"sim":{"erosion":{"enabled":false},
+                     "plant_growth":{"enabled":true,"params":{"mutation_rate":0.25}}},
+              "user":{"video":{"fov":80}}})");
+    auto config = SystemConfig::LoadFromRuntimeRoot(Runtime());
+    const auto engine_hash = config.ComputeConfigSubHash();
+    const auto package = Directory() / "game.json";
+    std::string error = "stale";
+
+    Write(package, R"({"_comment":"nothing named","sim":{"_note":1}})");
+    ASSERT_TRUE(config.ApplyGamePackage(package, error)) << error;
+    EXPECT_TRUE(error.empty());
+    EXPECT_EQ(config.ComputeConfigSubHash(), engine_hash);
+
+    Write(package, R"({"sim":{"plant_growth":{"enabled":false}}})");
+    ASSERT_TRUE(config.ApplyGamePackage(package, error)) << error;
+    EXPECT_FALSE(config.enabled(SysKey::SimPlantGrowth));
+    EXPECT_FALSE(config.enabled(SysKey::SimErosion));
+    EXPECT_FLOAT_EQ(config.param(luminumbra::core::SysParam::PlantMutationRate, 0.0f), 0.25f);
+    EXPECT_FLOAT_EQ(config.user().fov, 80.0f);
+    EXPECT_NE(config.ComputeConfigSubHash(), engine_hash);
+}
+
+TEST_F(RuntimeSystemConfig, SessionRegistersTheGamePackageAsOneStep) {
+    const auto package = Directory() / "game.json";
+    std::string error;
+    Luminumbra::world::GameSession session;
+    const auto before = session.AppliedSystemConfig().ComputeConfigSubHash();
+    ASSERT_TRUE(session.SetGamePackage({}, error)) << error;
+    EXPECT_EQ(session.AppliedSystemConfig().ComputeConfigSubHash(), before);
+    EXPECT_EQ(session.ContentRoots(), Luminumbra::world::WorldgenContentRoots{});
+
+    const Luminumbra::world::WorldgenContentRoots roots{.structures = "mygame/buildings",
+                                                        .species = "mygame/animals"};
+    Write(package, R"({"sim":{"no_such_system":{"enabled":true}}})");
+    EXPECT_FALSE(session.SetGamePackage({.config = package, .content_roots = roots}, error));
+    EXPECT_FALSE(error.empty());
+    EXPECT_EQ(session.AppliedSystemConfig().ComputeConfigSubHash(), before);
+    EXPECT_EQ(session.ContentRoots(), Luminumbra::world::WorldgenContentRoots{});
+
+    Write(package, R"({"sim":{"plant_growth":{"params":{"mutation_rate":0.25}}}})");
+    ASSERT_TRUE(session.SetGamePackage({.config = package, .content_roots = roots}, error))
+        << error;
+    EXPECT_NE(session.AppliedSystemConfig().ComputeConfigSubHash(), before);
+    EXPECT_EQ(session.ContentRoots(), roots);
+    EXPECT_EQ(session.CaptureWorldPreparationOptions().content_roots, roots);
+}
+
+TEST_F(RuntimeSystemConfig, ComposedGameLayerReachesTheSessionAndOptOutsStayEffective) {
+    const auto game = Runtime() / "data/common/game/systems.json";
+    std::string error;
+    Luminumbra::world::GameSession engine_only;
+    ASSERT_TRUE(engine_only.RegisterComposedGame(Runtime(), nullptr, error)) << error;
+    const auto engine_identity = engine_only.SystemConfigIdentity();
+    EXPECT_EQ(engine_identity, Luminumbra::world::GameSession{}.SystemConfigIdentity());
+
+    std::filesystem::create_directories(game.parent_path());
+    Write(game, R"({"sim":{"thirst":{"params":{"seek_threshold":0.5}}}})");
+    Luminumbra::world::GameSession composed;
+    ASSERT_TRUE(composed.RegisterComposedGame(Runtime(), nullptr, error)) << error;
+    EXPECT_NE(composed.SystemConfigIdentity(), engine_identity);
+    EXPECT_FLOAT_EQ(composed.AppliedSystemConfig().param(SysParam::ThirstSeekThreshold, 0.0f),
+                    0.5f);
+
+    // An explicit configuration is complete: the game's layer does not go over it.
+    const auto defaults = SystemConfig::Defaults();
+    Luminumbra::world::GameSession explicit_config;
+    ASSERT_TRUE(explicit_config.RegisterComposedGame(Runtime(), &defaults, error)) << error;
+    EXPECT_EQ(explicit_config.SystemConfigIdentity(), engine_identity);
+
+    // Turning the system off in the engine's file still selects the compiled tuning.
+    Write(Runtime() / "data/common/systems.json", R"({"sim":{"thirst":{"enabled":false}}})");
+    Luminumbra::world::GameSession opted_out;
+    ASSERT_TRUE(opted_out.RegisterComposedGame(Runtime(), nullptr, error)) << error;
+    EXPECT_EQ(opted_out.SystemConfigIdentity(), engine_identity);
+
+    Write(game, R"({"sim":{"no_such_system":{}}})");
+    Luminumbra::world::GameSession refused;
+    EXPECT_FALSE(refused.RegisterComposedGame(Runtime(), nullptr, error));
+    EXPECT_FALSE(error.empty());
+}
+
+TEST_F(RuntimeSystemConfig, InvalidGamePackageIsRefusedWithoutChanges) {
+    auto config = SystemConfig::Defaults();
+    const auto before = config.ComputeConfigSubHash();
+    const auto package = Directory() / "game.json";
+    std::string error;
+    EXPECT_FALSE(config.ApplyGamePackage(Directory() / "absent.json", error));
+    EXPECT_FALSE(error.empty());
+    for (const char* text : {
+             "",
+             "[]",
+             R"({"user":{"video":{"fov":60}}})",
+             R"({"sim":[]})",
+             R"({"sim":{"erosion":{"enabled":false},"no_such_system":{"enabled":true}}})",
+             R"({"sim":{"erosion":{"enabled":false},"plant_growth":{"enabled":1}}})",
+             R"({"sim":{"erosion":{"enabled":false},"plant_growth":{"params":{"typo":1}}}})",
+             R"({"sim":{"erosion":{"enabled":false},
+                        "plant_growth":{"params":{"mutation_rate":"high"}}}})",
+         }) {
+        SCOPED_TRACE(text);
+        Write(package, text);
+        error.clear();
+        EXPECT_FALSE(config.ApplyGamePackage(package, error));
+        EXPECT_FALSE(error.empty());
+        EXPECT_EQ(config.ComputeConfigSubHash(), before);
+        EXPECT_TRUE(config.enabled(SysKey::SimErosion));
+    }
+}
+
 TEST_F(RuntimeSystemConfig, DefaultsAndUserOverlayComeFromRuntimeRoot) {
     Write(Runtime() / "data/common/systems.json",
           R"({"sim":{"plant_growth":{"enabled":false}},"user":{"video":{"fov":80}}})");
@@ -261,6 +372,76 @@ TEST(SystemConfig, SimulationIdentityPinsShippingDefaults) {
     EXPECT_NE(ConfigIdentity(SystemConfig::Defaults()), "bf3da613768a50cb");
     // Nor the revision-18 identity from before large-coordinate storm drift.
     EXPECT_NE(ConfigIdentity(SystemConfig::Defaults()), "c77b015c7d1db61a");
+}
+
+// The document as it was before the game's rules moved to their own file, with the values
+// spelled out. The composed root must still resolve to exactly this configuration.
+constexpr const char* kUnsplitGameRules = R"({
+  "sim": {
+    "plant_growth": {"enabled": true, "params": {"mutation_rate": 0.05}},
+    "ecology": {"enabled": true, "params": {
+      "energy_drain_per_second": 0.006, "energy_rest_recover": 0.080,
+      "energy_sleep_recover": 0.160, "hunger_growth_per_second": 0.02,
+      "hunger_graze_sate": 0.5, "stamina_rest_recover": 0.3, "stamina_move_drain": 0.10,
+      "herd_weight": 0.8, "alignment_weight": 0.5, "catch_radius": 2.2, "catch_satiation": 0.8,
+      "flock_neighbor_radius": 12.0, "flock_separation_radius": 3.0,
+      "flock_cohesion_weight": 0.6, "flock_separation_weight": 1.4}},
+    "wildlife_foliage": {"enabled": true, "params": {
+      "graze_radius": 3.0, "graze_per_creature": 0.05, "regrow_per_tick": 0.01,
+      "feed_per_graze": 0.02}},
+    "thirst": {"enabled": true, "params": {
+      "rise_rate_per_second": 0.04, "drink_rate_per_second": 0.5, "seek_threshold": 0.3}},
+    "scavenging": {"enabled": true, "params": {
+      "hunger_threshold": 0.3, "feed_radius": 1.5, "feed_rate_per_tick": 0.05}},
+    "reproduction": {"enabled": true, "params": {
+      "maturity_ticks": 90, "cooldown_ticks": 300, "healthy_stamina": 0.5,
+      "mate_seek_radius": 45.0, "courtship_radius": 2.6, "courtship_ticks": 90,
+      "spawn_radius": 1.2}},
+    "foraging": {"enabled": true, "params": {
+      "deposit": 1.0, "trail_weight": 8.0, "goal_weight": 1.0}}
+  },
+  "render": {
+    "moonlight": {"enabled": true, "params": {"color": [0.6, 0.7, 1.0]}},
+    "circadian": {"enabled": true, "params": {"amplitude": 1.0}},
+    "creature_spawn": {"enabled": true, "params": {
+      "herd_count": 12, "predator_speed": 4.0, "prey_speed": 2.6, "initial_hunger": 0.2}},
+    "foraging_colony": {"enabled": true, "params": {"ant_count": 24, "food_amount": 1000000}},
+    "far_world_ladder": {"enabled": true, "params": {"cave_field": 0}}
+  }
+})";
+
+TEST(SystemConfig, SplitGameFileKeepsTheEffectiveConfigurationAndIdentity) {
+    const auto root = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path();
+    ASSERT_TRUE(std::filesystem::exists(root / "data/common/game/systems.json"));
+    Luminumbra::world::GameSession session;
+    std::string error;
+    ASSERT_TRUE(session.RegisterComposedGame(root, nullptr, error)) << error;
+    const auto& composed = session.AppliedSystemConfig();
+    const auto before = SystemConfig::FromJsonString(kUnsplitGameRules);
+    for (unsigned key = 0; key < static_cast<unsigned>(SysKey::Count); ++key)
+        EXPECT_EQ(composed.enabled(static_cast<SysKey>(key)),
+                  before.enabled(static_cast<SysKey>(key)))
+            << key;
+    // Two different fallbacks: a value that only one side states cannot pass by accident.
+    for (const float fallback : {-7.0f, -11.0f}) {
+#define CHECK_PARAM(ENUM, OWNER, NAME, VEC, DEFAULT, X, Y, Z)                                      \
+    if (!(VEC)) {                                                                                  \
+        EXPECT_EQ(composed.param(SysParam::ENUM, fallback),                                        \
+                  before.param(SysParam::ENUM, fallback))                                          \
+            << (NAME);                                                                             \
+    }
+        LUMIN_CONFIG_PARAM_TABLE(CHECK_PARAM)
+#undef CHECK_PARAM
+        const glm::vec3 color(fallback);
+        EXPECT_EQ(composed.param3(SysParam::MoonlightColor, color),
+                  before.param3(SysParam::MoonlightColor, color));
+    }
+    EXPECT_EQ(composed.ComputeConfigSubHash(), before.ComputeConfigSubHash());
+    Luminumbra::world::GameSession unsplit;
+    unsplit.ApplySystemConfig(before);
+    EXPECT_EQ(session.SystemConfigIdentity(), unsplit.SystemConfigIdentity());
+    EXPECT_EQ(session.SystemConfigIdentity(), "e036440a9367a6d2");
+    EXPECT_EQ(session.ContentRoots(), Luminumbra::world::WorldgenContentRoots{});
 }
 
 TEST(SystemConfig, RegionalCadenceAuthorityIdentity) {
@@ -1182,7 +1363,21 @@ TEST(SystemConfig, PackagedFlagsAgreeWithCompiledDefaults) {
                       "data/common/systems.json";
     ASSERT_TRUE(std::filesystem::exists(path));
     std::ifstream file(path);
-    const auto document = nlohmann::json::parse(file);
+    auto document = nlohmann::json::parse(file);
+    // The game's file names the remaining systems. It only tunes them, so its flags stay on.
+    std::ifstream game_file(path.parent_path() / "game/systems.json");
+    // Named, because items() does not keep a temporary document alive.
+    const auto game_document = nlohmann::json::parse(game_file);
+    for (const auto& [section, entries] : game_document.items()) {
+        if (!entries.is_object())
+            continue;
+        for (const auto& [name, entry] : entries.items()) {
+            if (!entry.is_object())
+                continue;
+            EXPECT_FALSE(document.at(section).contains(name)) << name;
+            document[section][name] = {{"enabled", entry.value("enabled", true)}};
+        }
+    }
 #define CHECK_PACKAGED_FLAG(name, section, json_section, json_name, residency)                     \
     EXPECT_EQ(document.at(json_section).at(json_name).at("enabled").get<bool>(),                   \
               SystemConfig::Defaults().enabled(SysKey::name))                                      \

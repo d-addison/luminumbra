@@ -142,10 +142,12 @@ Json RunBranch(const ServerCliOptions& options, JobSystem& jobs, bool reload) {
         game.SetJobSystem(&jobs);
         game.SetRockFieldSource(World::WorldRockFields(World::InstalledRockShapes(options.root)));
         game.SetRockKitRequired(true);
-        game.ApplySystemConfig(
-            options.systems_config_override
-                ? *options.systems_config_override
-                : luminumbra::core::SystemConfig::LoadFromRuntimeRoot(options.root));
+        std::string error;
+        if (!game.RegisterComposedGame(
+                options.root,
+                options.systems_config_override ? &*options.systems_config_override : nullptr,
+                error))
+            throw std::runtime_error(error);
         if (!game.ActiveRegionsEnabled())
             throw std::runtime_error("Populated continuation requires active regions");
     };

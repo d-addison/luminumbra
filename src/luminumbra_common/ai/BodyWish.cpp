@@ -1,8 +1,8 @@
+#include "BodyWish.h"
 #include "../body/BodyCodec.h"
 #include "../body/BodyNavigation.h"
 #include "../body/BodyStep.h"
 #include "../components/SimulationIdentityComponent.h"
-#include "BodyWish.h"
 
 #include <entt/entity/registry.hpp>
 

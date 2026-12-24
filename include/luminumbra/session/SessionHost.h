@@ -20,6 +20,11 @@ namespace luminumbra::session {
 struct SessionPaths {
     std::filesystem::path content_root;
     std::filesystem::path save_root;
+    // Optional game package. game_config has the systems.json shape and changes only what it
+    // names. The folders are below content_root/data and are part of a world's identity.
+    std::filesystem::path game_config;
+    std::string structures_folder = "common/structures";
+    std::string species_folder = "common/creatures/species";
 };
 
 struct NewWorld {

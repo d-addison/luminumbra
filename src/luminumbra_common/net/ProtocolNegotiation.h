@@ -1,9 +1,11 @@
 #pragma once
 
+#include "../mods/PackageIdentity.h"
 #include "ReplicationProtocol.h"
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace Luminumbra::Net {
 
@@ -23,6 +25,8 @@ struct SessionProtocol {
     std::uint64_t mod_set_identity = 0;
     // World::RockShapesDigest of the installed kit rocks, which block bodies. 0 without any.
     std::uint64_t rock_kit = 0;
+    // world::GameSession::PackageIdentities. Empty without any.
+    std::vector<luminumbra::mods::PackageIdentity> packages = {};
 
     // The network freeze follows the engine version, as the save freeze does: it is off
     // for every 0.x build and on from 1.0.0.
@@ -40,7 +44,8 @@ struct SessionProtocol {
     return (!a.frozen() && !b.frozen()) || (a.major == b.major && a.minor == b.minor);
 }
 
-// This build's version, live replication version, the empty mod set and no rock kit.
+// This build's version, live replication version, the empty mod set, no rock kit and no
+// packages.
 [[nodiscard]] SessionProtocol CurrentSessionProtocol();
 
 struct ProtocolVerdict {
@@ -48,8 +53,8 @@ struct ProtocolVerdict {
     std::string reason; // Player-facing refusal text; empty when accepted.
 };
 
-// Replication version, mod set and rock kit must always match. Once either side is frozen the
-// engine major and minor must match too, while patch versions interoperate.
+// Replication version, packages, mod set and rock kit must always match. Once either side is frozen
+// the engine major and minor must match too, while patch versions interoperate.
 [[nodiscard]] ProtocolVerdict NegotiateSessionProtocol(const SessionProtocol& local,
                                                        const SessionProtocol& peer);
 

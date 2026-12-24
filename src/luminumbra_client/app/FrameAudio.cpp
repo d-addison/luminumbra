@@ -1,6 +1,7 @@
 #include "app/FrameAudio.h"
 #include "app/WildlifeContacts.h"
 
+#include "app/FarmSpeciesCache.h"
 #include "audio/AudioPropagationSystem.h"   // ComputeWaterfallRoar (static)
 #include "audio/EnvironmentalAudioSystem.h" // day/night beds + biome/weather reverb
 #include "audio/IAudioManager.h"
@@ -415,11 +416,13 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
                 HeardFootfalls(std::exchange(dressing.wildlifeContacts, {}),
                                pc,
                                [](const glm::vec3&) { return std::string(kSurfaceSound); });
-            const auto animals = audio.world.animals.Frame(
-                AnimalsHeard(
-                    gameSession->GetRegistry(), app.hud.creatureSpecies, dressing.wildlife, pc),
-                pc,
-                deltaTime);
+            const auto animals =
+                audio.world.animals.Frame(AnimalsHeard(gameSession->GetRegistry(),
+                                                       app.hud.game->creatureSpecies,
+                                                       dressing.wildlife,
+                                                       pc),
+                                          pc,
+                                          deltaTime);
             for (const auto& at : animals.steps)
                 dressing.wildlifeFootfalls.push_back({std::string(kSurfaceSound), at});
             for (const auto& footfall : dressing.wildlifeFootfalls) {

@@ -26,6 +26,11 @@ public:
         m_frame.insert(m_frame.end(), value.begin(), value.end());
     }
 
+    void text(std::string_view value) {
+        for (const char c : value)
+            put(static_cast<std::uint8_t>(c));
+    }
+
     SessionFrame finish() {
         const auto size = static_cast<std::uint32_t>(m_frame.size() - kHeader);
         for (std::size_t i = 0; i < 4; ++i)
@@ -68,6 +73,11 @@ public:
 
     std::vector<std::uint8_t> field(std::size_t size, std::size_t maximum) {
         require(size <= maximum);
+        const auto source = take(size);
+        return {source.begin(), source.end()};
+    }
+
+    std::string text(std::size_t size) {
         const auto source = take(size);
         return {source.begin(), source.end()};
     }
@@ -157,6 +167,8 @@ const char* DescribeSessionJoinRefusal(SessionJoinRefusal refusal) {
             return "the connection has no encryption and leaves the local network";
         case SessionJoinRefusal::RockKit:
             return "the rock content pack does not match the session";
+        case SessionJoinRefusal::Package:
+            return "the packages do not match the session";
     }
     return "unknown refusal";
 }
@@ -173,6 +185,12 @@ SessionFrame EncodeSessionJoinRequest(const SessionJoinRequest& message) {
     out.put(message.version);
     out.put(message.fingerprint);
     out.put(message.rock_kit);
+    out.put(static_cast<std::uint8_t>(message.packages.size()));
+    for (const auto& package : message.packages) {
+        out.put(static_cast<std::uint8_t>(package.id.size()));
+        out.text(package.id);
+        out.put(package.digest);
+    }
     out.put(message.player);
     out.bytes(message.nonce);
     out.put(message.completed_tick);
@@ -188,6 +206,15 @@ bool DecodeSessionJoinRequest(Bytes frame, SessionJoinRequest& out) {
         return true;
     out.fingerprint = in.get<std::uint64_t>();
     out.rock_kit = in.get<std::uint64_t>();
+    const auto packages = in.get<std::uint8_t>();
+    in.require(packages <= luminumbra::mods::PackageIdentity::kMaxCount);
+    out.packages.clear();
+    for (std::size_t i = 0; in.ok() && i < packages; ++i) {
+        auto& package = out.packages.emplace_back();
+        package.id = in.text(in.get<std::uint8_t>());
+        package.digest = in.get<std::uint64_t>();
+    }
+    in.require(luminumbra::mods::ValidPackageIdentities(out.packages));
     out.player = in.get<std::uint64_t>();
     in.secret(out.nonce);
     out.completed_tick = in.get<std::uint64_t>();
@@ -223,18 +250,32 @@ bool DecodeSessionJoinAccept(Bytes frame, SessionJoinAccept& out) {
     return in.end() && ValidAccept(out);
 }
 
-SessionFrame EncodeSessionJoinRefuse(SessionJoinRefusal refusal) {
+SessionFrame EncodeSessionJoinRefuse(SessionJoinRefusal refusal, std::string_view detail) {
     Writer out(SessionJoinTag::Refuse);
     out.put(static_cast<std::uint8_t>(refusal));
+    if (refusal == SessionJoinRefusal::Package)
+        out.text(detail);
     return out.finish();
 }
 
 bool DecodeSessionJoinRefuse(Bytes frame, SessionJoinRefusal& out) {
+    std::string detail;
+    return DecodeSessionJoinRefuseDetail(frame, out, detail);
+}
+
+bool DecodeSessionJoinRefuseDetail(Bytes frame, SessionJoinRefusal& out, std::string& detail) {
     Reader in(frame, SessionJoinTag::Refuse);
     const auto value = in.get<std::uint8_t>();
     out = static_cast<SessionJoinRefusal>(value);
+    detail.clear();
+    if (out == SessionJoinRefusal::Package) {
+        in.require(in.remaining() != 0 && in.remaining() <= kMaxRefusalDetailBytes);
+        if (in.ok())
+            detail = in.text(in.remaining());
+        in.require(std::ranges::all_of(detail, [](char c) { return c >= ' ' && c <= '~'; }));
+    }
     return in.end() && value != 0 &&
-           value <= static_cast<std::uint8_t>(SessionJoinRefusal::RockKit);
+           value <= static_cast<std::uint8_t>(SessionJoinRefusal::Package);
 }
 
 SessionFrame EncodeSessionJoinPiece(std::uint32_t attempt, std::uint32_t index, Bytes bytes) {

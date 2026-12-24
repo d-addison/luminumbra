@@ -24,9 +24,9 @@ and content schemas may evolve between minor releases.
 
 | Track | Version | Highlights & Reference |
 |---|---|---|
-| **Latest release** | `v0.3.2` | Performance overhaul, far-world streaming & persistence hardening ([Release notes](docs/release-notes-v0.3.2.md)) |
-| **In preparation** | `v0.3.3` | Distant creatures, active-region authority (`authorityRulesRevision: 24`), far-world binding |
-| **Upcoming** | `v0.3.4` -> `v1.0.0` | Distant-world hardening, engine/SDK separation, multiplayer, environmental audio, motion history, lighting, and 1.0 stability ([Roadmap](docs/roadmap.md) · [Dependency graph](docs/roadmap-generated.md)) |
+| **Latest release** | `v0.3.3` | Far-world binding, generated trees, rendering and simulation work ([Release notes](docs/release-notes-v0.3.3.md)) |
+| **In preparation** | `v0.4.0` | Kits, creatures and generated ground in the world, engine/game separation |
+| **Upcoming** | `v0.5.0`, `v1.0.0` | Multiplayer, the sound engine and the new renderer, then performance and 1.0 stability ([Roadmap](docs/roadmap.md) · [Dependency graph](docs/roadmap-generated.md)) |
 
 Release verification validates ruleset and classic branch-protection gates (offline via `--branch`),
 stages signed artifacts into a draft release for owner evidence review before manually publishing

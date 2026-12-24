@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Luminumbra script package",
+  "description": "The scripts.json file of a package. The engine also checks file sizes, duplicate keys, unique script ids and argument names, that each min is at most its max, that every named file, function and phase exists, and the save limit.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "components", "scripts"],
+  "properties": {
+    "schema": {"const": "luminumbra.script_package.v1"},
+    "components": {"type": "array", "maxItems": 256, "items": {"$ref": "#/$defs/path"}},
+    "scripts": {"type": "array", "maxItems": 256, "items": {"$ref": "#/$defs/script"}},
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "steps": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+        "allocation_bytes": {"type": "integer", "minimum": 65536, "maximum": 67108864}
+      }
+    }
+  },
+  "$defs": {
+    "path": {
+      "description": "Relative to the package folder.",
+      "type": "string",
+      "maxLength": 256,
+      "pattern": "^[A-Za-z0-9_-]([A-Za-z0-9_.-]*[A-Za-z0-9_-])?(/[A-Za-z0-9_-]([A-Za-z0-9_.-]*[A-Za-z0-9_-])?)*$"
+    },
+    "script": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "source"],
+      "properties": {
+        "id": {"type": "string", "maxLength": 80, "pattern": "^[a-z0-9_.:-]+$"},
+        "source": {"$ref": "#/$defs/path"},
+        "task": {"$ref": "#/$defs/task"},
+        "commands": {"type": "array", "maxItems": 256, "items": {"$ref": "#/$defs/command"}}
+      }
+    },
+    "function": {"type": "string", "minLength": 1},
+    "names": {"type": "array", "maxItems": 256, "items": {"type": "string"}},
+    "task": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["phase", "function"],
+      "properties": {
+        "phase": {"type": "string", "minLength": 1},
+        "function": {"$ref": "#/$defs/function"},
+        "after": {"$ref": "#/$defs/names"},
+        "before": {"$ref": "#/$defs/names"}
+      }
+    },
+    "command": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "description", "function"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9_-]+(\\.[A-Za-z0-9_-]+)+$"
+        },
+        "description": {"type": "string"},
+        "function": {"$ref": "#/$defs/function"},
+        "arguments": {"type": "array", "maxItems": 15, "items": {"$ref": "#/$defs/argument"}}
+      }
+    },
+    "bound": {"type": "integer", "minimum": -9007199254740991, "maximum": 9007199254740991},
+    "argument": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "min", "max"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9_-]+(\\.[A-Za-z0-9_-]+)*$"
+        },
+        "min": {"$ref": "#/$defs/bound"},
+        "max": {"$ref": "#/$defs/bound"}
+      }
+    }
+  }
+}

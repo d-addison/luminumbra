@@ -4,6 +4,7 @@
 #include "../support/GameSessionTestWorld.h"
 #include "../support/SessionJoinLink.h"
 
+#include "luminumbra_common/ai/DistantPolicy.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_server/SessionGuest.h"
 
@@ -11,6 +12,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
@@ -61,6 +63,14 @@ protected:
     Trace host_trace;
     Trace guest_trace;
 
+    // The fixture's root holds only world generation data. Add the rest of what ships,
+    // with its founder list.
+    void ShipFounders() const {
+        namespace fs = std::filesystem;
+        fs::copy(fs::path(LUMINUMBRA_SOURCE_ROOT) / "data/common",
+                 root.path() / "data/common",
+                 fs::copy_options::recursive | fs::copy_options::overwrite_existing);
+    }
     ServerWorldRunnerConfig Config() const {
         ServerWorldRunnerConfig config;
         config.root_path = root.root_string();
@@ -185,6 +195,44 @@ TEST_F(SessionWorldRunnerTest, AGuestFollowsAStreamedWorldThatIsEditedAndReturns
     guest->Leave();
     ASSERT_NO_FATAL_FAILURE(Steps(20));
     EXPECT_EQ(host->Avatars().size(), 1u);
+}
+
+// Founders appear on the host's first tick, so the joining world must still be empty when
+// their checkpoint arrives.
+TEST_F(SessionWorldRunnerTest, AGuestJoinsAWorldWithTheShippedFounders) {
+    ShipFounders();
+    auto config = Config();
+    config.avatar_count = 1;
+    ASSERT_NO_FATAL_FAILURE(Host(config));
+    ASSERT_NO_FATAL_FAILURE(Steps(5));
+    ASSERT_GT(host->CreatureCount(), 0u);
+    ASSERT_NO_FATAL_FAILURE(Connect());
+    ASSERT_NO_FATAL_FAILURE(UntilActive());
+    ASSERT_NO_FATAL_FAILURE(Steps(80));
+    // One hash every ten ticks.
+    ExpectSameTraces(8);
+}
+
+// The smoke watches water across a region seam. Founders must not move an unattended
+// host to its spawn point instead, and the fixed animals beside them need identities.
+TEST_F(SessionWorldRunnerTest, AnUnattendedSmokeKeepsItsWaterSeamBesideFounders) {
+    ShipFounders();
+    auto config = Config();
+    config.simulation_smoke = true;
+    config.ecology_roster = true;
+    config.planted_roster = true;
+    host = std::make_unique<ServerWorldRunner>(std::move(config));
+    ASSERT_TRUE(host->Boot()) << host->GetBootError();
+    ASSERT_NE(host->Session()->GetDistantPolicy(), nullptr);
+    ASSERT_TRUE(host->Session()->GetDistantPolicy()->Founders().has_value());
+    const auto seam = host->SimulationSmokeAnchor();
+    ASSERT_TRUE(seam.has_value());
+    const auto report = host->RunFixedTicks(30);
+    EXPECT_FALSE(report.region_fault) << report.region_fault_message;
+    EXPECT_EQ(report.ticks_executed, 30u);
+    if (seam) {
+        EXPECT_GT(host->Session()->SimulationSmokeWetRegionSeamPairs(*seam), 0);
+    }
 }
 
 // A new host process knows no memberships. The avatars that its saved world still holds

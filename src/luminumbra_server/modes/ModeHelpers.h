@@ -11,6 +11,9 @@ Luminumbra::Server::ServerWorldRunnerConfig RunnerConfigFrom(const ServerCliOpti
 std::string ScheduledWorkloadRefusal(const ServerCliOptions& options);
 std::string ScheduledWorkloadRefusal(const ServerCliOptions& options,
                                      const Luminumbra::Replay::ReplayHeader& header);
+// Empty if --packages has the packages of the recording. Otherwise names the one that differs.
+std::string ReplayPackageRefusal(const ServerCliOptions& options,
+                                 const Luminumbra::Replay::ReplayHeader& header);
 // Refuses invalid or unmatched identities before playback can create a world.
 std::optional<Luminumbra::Server::ServerWorldRunnerConfig>
 ReplayRunnerConfigFrom(const ServerCliOptions& options,

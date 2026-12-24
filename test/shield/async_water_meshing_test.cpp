@@ -20,7 +20,9 @@
 #include <cstdint>
 #include <future>
 #include <limits>
+#include <map>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <string_view>
 #include <unordered_set>
@@ -439,6 +441,62 @@ TEST(WaterMesh, ThinFilmFadesTowardItsRimWhileOpenWaterStaysUnmarked) {
     EXPECT_EQ(film_range(2000, 3), glm::vec2(0.0f));
 }
 
+TEST(WaterMesh, RiverBankFadesOutUnderTheGroundInsteadOfEndingAtACellEdge) {
+    constexpr int resolution = 8;
+    constexpr float level = 20.0f;
+    // A channel four cells wide with a stepped bank and one pit beside it.
+    const auto mesh = [&](bool rivers) {
+        auto params = Luminumbra::Test::SyntheticTerrainParams();
+        params.rivers_enabled = rivers;
+        SHIELD_WorldSystem world(nullptr, nullptr, params, 424242);
+        WaterSystem water(nullptr, &world);
+        Chunk chunk(IVec3(0, 1, 0));
+        chunk.current_water_resolution.store(resolution);
+        chunk.has_water_sim.store(true);
+        chunk.water_depth_mm.assign(64, 0);
+        chunk.water_level_data.assign(64, level + 0.4f);
+        for (int z = 0; z < resolution; ++z)
+            for (int x = 2 + z / 4; x < 6; ++x) {
+                const auto cell = static_cast<std::size_t>(z * resolution + x);
+                chunk.water_depth_mm[cell] = 900;
+                chunk.water_level_data[cell] = level;
+            }
+        chunk.water_level_data[3 * resolution + 6] = level - 4.0f;
+        World::MarchingCubes::GenerateWaterMesh(water, world, chunk);
+        return std::vector<Luminumbra::VoxelVertex>(chunk.water_mesh_vertices);
+    };
+    EXPECT_EQ(mesh(false).size(), 28u * 4u) << "still ponds keep one quad per wet cell";
+
+    const auto river = mesh(true);
+    // 28 wet cells and one bank cell on each side of every row, except over the pit,
+    // plus the inner cell beside the step at row 4.
+    std::map<std::pair<int, int>, std::pair<int, float>> corners; // quads, film
+    float pit_quads = 0;
+    for (std::size_t i = 0; i < river.size(); i += 4) {
+        Vec3 centre(0.0f);
+        for (std::size_t n = 0; n < 4; ++n) {
+            const auto& v = river[i + n];
+            EXPECT_NEAR(v.position.y + 16.0f, level, 1e-4f) << "the bank bent the surface";
+            centre += v.position * 0.25f;
+            auto& corner = corners[{static_cast<int>(std::lround(v.position.x / 2.0f)),
+                                    static_cast<int>(std::lround(v.position.z / 2.0f))}];
+            ++corner.first;
+            corner.second = v.normal.x;
+        }
+        pit_quads += centre.x > 12.0f && centre.x < 14.0f && centre.z > 6.0f && centre.z < 8.0f;
+    }
+    EXPECT_EQ(pit_quads, 0) << "water hangs over a pit";
+    int rim = 0;
+    for (const auto& [at, corner] : corners) {
+        const auto [x, z] = at;
+        // Interior corners on the open boundary, away from the pit.
+        if (z == 0 || z == resolution || corner.first == 4 || (x >= 6 && z >= 3 && z <= 4))
+            continue;
+        ++rim;
+        EXPECT_FLOAT_EQ(corner.second, 1.0f) << "opaque rim at " << x << ", " << z;
+    }
+    EXPECT_GE(rim, 10);
+}
 TEST(WaterMesh, WetNeighboursBeyondTheWeldStepAreNotBlendedIntoCorners) {
     auto params = Luminumbra::Test::SyntheticTerrainParams();
     params.base_amplitude = 0.0f;
@@ -2215,6 +2273,94 @@ TEST(AsyncWaterMeshing, InitialWaterPresentationBandHasMatchingBorderCornersOnFi
     EXPECT_EQ(world.renderable_view_work().allocations, settled.allocations);
     EXPECT_EQ(world.renderable_view_work().chunk_visits, settled.chunk_visits);
     EXPECT_EQ(world.water_column_mesh_work().owner_visits, visits);
+}
+
+// A generated river falls along its course, so two columns presented without simulation
+// grids hold different levels. Each side used to ignore the other, which left the bed
+// visible through a slot as tall as the fall along every chunk edge.
+TEST(AsyncWaterMeshing, RiverPresentedWithoutGridsStaysClosedAcrossChunkEdges) {
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.caves_enabled = false;
+    params.rivers_enabled = true;
+    SHIELD_WorldSystem world(nullptr, nullptr, params, 1337);
+    WaterSystem water(nullptr, &world);
+    water.SetBootPaused(true);
+    world.SetWaterSystem(&water);
+    const int resolution = water.sim_resolution();
+    // The first pair of columns, in scan order, that a sloping river crosses.
+    const auto seed_column = [&](int x, int z) {
+        auto seed = std::make_unique<Chunk>(IVec3(x, 0, z));
+        water.InitializeGeneratedWater(*seed);
+        return seed;
+    };
+    int fall = 0;
+    IVec3 west(0);
+    for (int z = -40; z < 40 && fall == 0; z += 2) {
+        auto left = seed_column(-40, z);
+        for (int x = -39; x < 40 && fall == 0; ++x) {
+            auto right = seed_column(x, z);
+            for (int row = 0; row < resolution; ++row) {
+                const auto a = static_cast<std::size_t>((row + 1) * resolution - 1);
+                const auto b = static_cast<std::size_t>(row * resolution);
+                const float step = std::abs(left->water_level_data[a] - right->water_level_data[b]);
+                if (left->water_depth_mm[a] > 300 && right->water_depth_mm[b] > 300 &&
+                    step > 0.02f && step < 0.5f) {
+                    ++fall;
+                }
+            }
+            west = IVec3(x - 1, 0, z);
+            left = std::move(right);
+        }
+    }
+    ASSERT_GT(fall, 0) << "the generated river must fall across a chunk edge";
+
+    std::array<std::vector<std::shared_ptr<Chunk>>, 2> columns;
+    for (int side = 0; side < 2; ++side) {
+        for (int y = -8; y <= 16; ++y) {
+            auto layer = std::make_shared<Chunk>(IVec3(west.x + side, y, west.z));
+            layer->current_lod.store(0);
+            layer->set_state(ChunkState::Ready);
+            ASSERT_TRUE(world.adopt_streamed_chunk(layer));
+            columns[static_cast<std::size_t>(side)].push_back(layer);
+        }
+    }
+    const auto center = [&](int side) {
+        const float x = static_cast<float>((west.x + side) * CHUNK_SIZE_X) + 8.0f;
+        const float z = static_cast<float>(west.z * CHUNK_SIZE_Z) + 8.0f;
+        return Vec3(x, world.GetTerrainHeightAt(x, z), z);
+    };
+    // The second band arrives later and re-captures the mesh already presented beside it.
+    ASSERT_TRUE(world.PrepareInitialWaterPresentationNear(center(0), 0, false));
+    ASSERT_TRUE(world.PrepareInitialWaterPresentationNear(center(1), 0, false));
+    ASSERT_TRUE(world.PrepareInitialWaterPresentationNear(center(0), 0, false));
+
+    const auto border = [&](int side) {
+        std::map<int, std::set<float>> heights;
+        for (const auto& layer : columns[static_cast<std::size_t>(side)]) {
+            EXPECT_FALSE(layer->has_water_sim.load());
+            const float edge = side == 0 ? static_cast<float>(CHUNK_SIZE_X) : 0.0f;
+            for (const auto& vertex : layer->water_mesh_vertices) {
+                if (vertex.position.x == edge) {
+                    heights[static_cast<int>(std::lround(vertex.position.z * 16.0f))].insert(
+                        vertex.position.y +
+                        static_cast<float>(layer->get_coords().y * CHUNK_SIZE_Y));
+                }
+            }
+        }
+        return heights;
+    };
+    const auto left = border(0);
+    const auto right = border(1);
+    int shared = 0;
+    for (const auto& [z, heights] : left) {
+        const auto match = right.find(z);
+        if (match != right.end()) {
+            ++shared;
+            EXPECT_NEAR(*heights.begin(), *match->second.begin(), 1e-3f) << "z " << z;
+            EXPECT_NEAR(*heights.rbegin(), *match->second.rbegin(), 1e-3f) << "z " << z;
+        }
+    }
+    EXPECT_GE(shared, 2);
 }
 
 TEST(AsyncWaterMeshing, LateNeighbourInitializationRewakesAndRepresentsTheAdjacentOwner) {

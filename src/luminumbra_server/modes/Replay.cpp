@@ -377,6 +377,10 @@ int RunReplay(const ServerCliOptions& options) {
         LUMINUMBRA_CORE_ERROR("replay: {}", refusal);
         return 1;
     }
+    if (const auto refusal = ReplayPackageRefusal(options, header); !refusal.empty()) {
+        LUMINUMBRA_CORE_ERROR("replay: {}", refusal);
+        return 1;
+    }
     Luminumbra::Replay::ConfigurationRefusal refusal{};
     // The shared runner resolver owns the frozen v1 world fields. Its exact
     // comparison still applies after independent admission of the v2 extension.

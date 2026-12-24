@@ -285,6 +285,8 @@ TEST(CreatureTextures, EachModelSamplesItsOwnPair) {
     glTextureSubImage3D(
         scene.skin, 0, 0, 0, 2, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, expected.data());
     scene.ctx.skinned_albedo_layer = 0;
+    scene.resize(1);
+    scene.select(FarWorldMode::Legacy);
     scene.entities.get<Components::SkinnedMeshComponent>(scene.visible).textureSet = 1;
     scene.frame("second_pair", false, false, false, -1);
 }

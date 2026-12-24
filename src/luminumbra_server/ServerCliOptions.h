@@ -17,6 +17,8 @@ struct WeatherSchedule;
 
 struct ServerCliOptions {
     std::string root;
+    // A folder of script packages. Empty means none.
+    std::string packages_path;
     std::string systems_config_path;
     std::string preset_json_path;
     std::optional<luminumbra::core::SystemConfig> systems_config_override;

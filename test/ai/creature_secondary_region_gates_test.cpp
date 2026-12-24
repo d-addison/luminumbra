@@ -1,3 +1,4 @@
+#include "../support/FounderFreeRoot.h"
 #include "../support/UniqueTempPath.h"
 #include "luminumbra_common/ai/ForagingSystem.h"
 #include "luminumbra_common/ai/LifespanSystem.h"
@@ -325,7 +326,9 @@ TEST(CreatureSecondaryRegionGates, SessionForagingAndEmitterSourcesResumeWithThe
     jobs.startup(1);
     const Luminumbra::TestSupport::ScopedTempFile temporary("secondary_regions_", ".json");
     W::GameSession session;
-    session.SetRootPath(std::string(LUMINUMBRA_SOURCE_ROOT) + '/');
+    // This gate places its own animal and plant.
+    const Luminumbra::TestSupport::FounderFreeRoot root(LUMINUMBRA_SOURCE_ROOT);
+    session.SetRootPath(root.String());
     session.SetSaveRootPath(temporary.Path().parent_path());
     session.SetJobSystem(&jobs);
     session.SetActiveRegionsEnabled(true);

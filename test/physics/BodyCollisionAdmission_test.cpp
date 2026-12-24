@@ -1025,8 +1025,10 @@ using Luminumbra::World::RockShapes;
 RockShapes TestRocks() {
     body::RockShape shape;
     shape.part = "slab";
-    shape.solids.push_back(
-        {.kind = body::RockSolid::Kind::Box, .center = {0, 1, 0}, .half_extents = {1, 1, 0.5f}});
+    shape.solids.push_back({.kind = body::RockSolid::Kind::Box,
+                            .center = {0, 1, 0},
+                            .half_extents = {1, 1, 0.5f},
+                            .points = {}});
     shape.bottom = 0;
     shape.height = 2;
     return std::make_shared<const std::vector<body::RockShape>>(std::vector{shape});
@@ -1143,6 +1145,7 @@ TEST(KitRocks, WalkingIntoAScatteredRockIsBlockedInBothHosts) {
 
     // A rock with its approach inside one column.
     std::optional<glm::vec3> rock;
+    body::RockPose pose;
     glm::ivec2 home{0};
     {
         const auto world = FlatWorld(false);
@@ -1158,13 +1161,27 @@ TEST(KitRocks, WalkingIntoAScatteredRockIsBlockedInBothHosts) {
                                      at.y,
                                      at.z + static_cast<float>(z) * kChunk};
                     home = {x, z};
+                    pose = column->poses.front();
                 }
             }
         }
     }
     ASSERT_TRUE(rock);
 
-    // Walks 9 m along +X from 4 m before the rock and returns how far past its centre.
+    // Walks 7 m along +X from 4 m before the rock. A capsule may slide round a slab that stands
+    // at an angle, so the rock blocks when the walker's axis never gets inside its footprint.
+    struct Walk {
+        float past = 0;       // end, relative to the rock's centre
+        float outside = 1e9f; // least distance from the axis to the footprint, negative inside
+    };
+    const auto clearance = [&](const glm::vec3& at) {
+        const auto& half = shapes->front().solids.front().half_extents;
+        const glm::dvec2 offset{at.x - rock->x, at.z - rock->z};
+        const double c = std::cos(pose.yaw), s = std::sin(pose.yaw);
+        const double along = std::abs(c * offset.x - s * offset.y) - half.x * pose.scale;
+        const double across = std::abs(s * offset.x + c * offset.y) - half.z * pose.scale;
+        return static_cast<float>(std::max(along, across));
+    };
     const auto walk = [&](bool durable, bool avatar, bool rocks) {
         Rig rig(durable);
         if (rocks)
@@ -1183,29 +1200,46 @@ TEST(KitRocks, WalkingIntoAScatteredRockIsBlockedInBothHosts) {
                 throw std::runtime_error("no chunk collision");
         }
         const glm::vec3 start{rock->x - 4, ground + 0.05f, rock->z};
+        // A durable host prepares its collisions before every tick, and again after an owner joins.
+        const auto prepare = [&](std::uint64_t tick) {
+            if (!rig.physics.prepare_simulation_collisions(std::span(&start, 1), tick))
+                throw std::runtime_error("no simulation collisions");
+        };
+        prepare(1);
         constexpr float kStep = 1.0f / 30.0f;
-        glm::vec3 end;
+        Walk result;
+        const auto note = [&](const glm::vec3& at) {
+            result.past = at.x - rock->x;
+            result.outside = std::min(result.outside, clearance(at));
+        };
         if (avatar) {
             const auto index = rig.physics.create_avatar_character(start);
             if (index == PhysicsSystem::kInvalidAvatar)
                 throw std::runtime_error("no avatar");
             rig.physics.set_avatar_wish_velocity(index, {3, 0});
-            for (int i = 0; i < 70; ++i)
+            for (int i = 0; i < 70; ++i) {
+                prepare(static_cast<std::uint64_t>(i) + 2);
                 rig.physics.update_avatars(kStep);
-            end = rig.physics.get_avatar_position(index);
+                note(rig.physics.get_avatar_position(index));
+            }
         } else {
             if (!rig.physics.create_player_controller(start))
                 throw std::runtime_error("no player");
-            for (int i = 0; i < 70; ++i)
+            for (int i = 0; i < 70; ++i) {
                 rig.physics.update_player({3, 0, 0}, false, 0, kStep);
-            end = rig.physics.get_player_position();
+                note(rig.physics.get_player_position());
+            }
         }
-        return end.x - rock->x;
+        return result;
     };
     for (const auto& [durable, avatar] : {std::pair{false, false}, {false, true}, {true, true}}) {
         SCOPED_TRACE(testing::Message() << "durable " << durable << ", avatar " << avatar);
-        EXPECT_GT(walk(durable, avatar, false), 1.0f);
-        EXPECT_LT(walk(durable, avatar, true), 0.0f);
+        const auto open = walk(durable, avatar, false);
+        EXPECT_GT(open.past, 1.0f);
+        EXPECT_LT(open.outside, -0.3f);
+        const auto blocked = walk(durable, avatar, true);
+        EXPECT_GT(blocked.outside, 0.25f);
+        EXPECT_LT(blocked.past, open.past - 0.5f);
     }
 }
 
@@ -1266,8 +1300,12 @@ TEST(KitRocks, GameSolidsComeFirstAndKeysStaySorted) {
 TEST(KitRocks, EveryProxyShapeBecomesASolid) {
     using Kind = body::RockSolid::Kind;
     const std::vector<body::RockSolid> solids{
-        {.kind = Kind::Sphere, .center = {0, 1, 0}, .radius = 1},
-        {.kind = Kind::Capsule, .center = {0, 1.5f, 0}, .radius = 0.5f, .half_height = 1},
+        {.kind = Kind::Sphere, .center = {0, 1, 0}, .radius = 1, .points = {}},
+        {.kind = Kind::Capsule,
+         .center = {0, 1.5f, 0},
+         .radius = 0.5f,
+         .half_height = 1,
+         .points = {}},
         {.kind = Kind::Hull, .points = {{-1, 0, -1}, {1, 0, -1}, {0, 0, 1}, {0, 2, 0}}},
         // Flat: Jolt refuses the hull, so its bounding box stands in.
         {.kind = Kind::Hull, .points = {{-1, 1, -1}, {1, 1, -1}, {1, 1, 1}, {-1, 1, 1}}}};
@@ -1284,7 +1322,10 @@ TEST(KitRocks, EveryProxyShapeBecomesASolid) {
         column.rocks = rocks;
         const auto shape = PhysicsSystem::build_terrain_shape(column);
         ASSERT_FALSE(shape.HasError());
-        EXPECT_NEAR(shape.Get()->GetLocalBounds().mMax.GetY(), tops[i], 0.06f);
+        // Jolt's local bounds are relative to the center of mass.
+        const auto& solid = *shape.Get();
+        EXPECT_NEAR(
+            solid.GetCenterOfMass().GetY() + solid.GetLocalBounds().mMax.GetY(), tops[i], 0.06f);
         const auto box = body::BoxOf(solids[i]);
         EXPECT_NEAR(box.center.y + box.half_extents.y, tops[i], 1e-5f);
     }

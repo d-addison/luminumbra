@@ -90,6 +90,18 @@ struct LeverTimestamps {
     static void destroy(const std::uint32_t*, std::size_t) {}
 };
 
+TEST(RuntimePathOptions, PackagesTakeTheServersValues) {
+    EXPECT_TRUE(ParsePaths({"client"}).packages.empty());
+    EXPECT_EQ(ParsePaths({"client", "--packages", "mods/packages"}).packages, "mods/packages");
+    EXPECT_EQ(ParsePaths({"client", "--packages=mods"}).packages, "mods");
+    EXPECT_THROW(ParsePaths({"client", "--packages"}), std::invalid_argument);
+    EXPECT_THROW(ParsePaths({"client", "--packages="}), std::invalid_argument);
+    EXPECT_THROW(ParsePaths({"client", "--packages", "a", "--packages", "b"}),
+                 std::invalid_argument);
+    // The other folders still have to be absolute.
+    EXPECT_THROW(ParsePaths({"client", "--save-root", "saves"}), std::invalid_argument);
+}
+
 TEST(PerfLeverTiming, RecordsTheGlAdapterAndSoftwareClassification) {
     using Luminumbra::Client::ScenarioHarness::PerfLeverTimingHeader;
     luminumbra::core::GraphicsHardwareInputs inputs;

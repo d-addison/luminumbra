@@ -234,7 +234,9 @@ std::string DistantPolicy::CanonicalBytes() const {
     return Document().dump();
 }
 
-DistantPolicy DistantPolicy::Resolve(const Json* document, const Snapshot& inventory) {
+DistantPolicy DistantPolicy::Resolve(const Json* document,
+                                     const Snapshot& inventory,
+                                     const std::string& species_root) {
     DistantPolicy candidate;
     const auto species = SpeciesIndex(inventory);
     if (!document)
@@ -290,8 +292,8 @@ DistantPolicy DistantPolicy::Resolve(const Json* document, const Snapshot& inven
     }
     Json manifest = Json::array();
     for (const auto& row : inventory.manifest)
-        if (!row.empty() && (row.front() == "common/creatures/species" ||
-                             row.front().starts_with("common/creatures/species/")))
+        if (!row.empty() && !species_root.empty() &&
+            (row.front() == species_root || row.front().starts_with(species_root + "/")))
             manifest.push_back(row);
     auto canonical = candidate.Document();
     const auto population = canonical.at("population").dump();
@@ -323,11 +325,22 @@ DistantPolicy::LoadSessionPreset(const Json& source,
                                  bool active_regions,
                                  std::shared_ptr<const DistantPolicy>& policy,
                                  const std::stop_token& stop) {
+    return LoadSessionPreset(source, data_root, active_regions, policy, stop, {});
+}
+
+Luminumbra::world::TerrainPresetLoadResult
+DistantPolicy::LoadSessionPreset(const Json& source,
+                                 const fs::path& data_root,
+                                 bool active_regions,
+                                 std::shared_ptr<const DistantPolicy>& policy,
+                                 const std::stop_token& stop,
+                                 const Luminumbra::world::WorldgenContentRoots& roots) {
     using namespace Luminumbra;
     if (!active_regions) {
         policy.reset();
         return world::LoadTerrainPresetFromJson(source,
                                                 data_root,
+                                                roots,
                                                 "<memory>",
                                                 World::ReadWorldgenSymlinkStatus,
                                                 World::ReadWorldgenFile,
@@ -335,7 +348,12 @@ DistantPolicy::LoadSessionPreset(const Json& source,
     }
 
     const auto common = data_root / "common";
-    const auto species_dir = common / "creatures/species";
+    // The loader reports normalized folders; a trailing separator names the same one.
+    auto species_folder = Filesystem::LexicallyNormalPath(Filesystem::PathFromUtf8(roots.species));
+    if (!species_folder.empty() && !species_folder.has_filename())
+        species_folder = species_folder.parent_path();
+    const auto species_root = Filesystem::GenericUtf8PathString(species_folder);
+    const auto species_dir = data_root / species_folder;
     const auto& inputs = Filesystem::capture_content_paths();
     std::size_t remaining = kMaxInventoryBytes;
     std::size_t count = 0;
@@ -350,7 +368,7 @@ DistantPolicy::LoadSessionPreset(const Json& source,
         return true;
     };
     auto preset = world::LoadTerrainPresetFromJson(
-        source, data_root, "<memory>", World::ReadWorldgenSymlinkStatus, read, stop);
+        source, data_root, roots, "<memory>", World::ReadWorldgenSymlinkStatus, read, stop);
     if (!preset.ok)
         return preset;
     try {
@@ -365,11 +383,11 @@ DistantPolicy::LoadSessionPreset(const Json& source,
             std::string bytes;
             Require(inputs.read_file(path, bytes, kMaxDocumentBytes), "Unreadable distant policy");
             const auto document = StrictDocument(bytes);
-            *candidate = Resolve(&document, inventory);
+            *candidate = Resolve(&document, inventory, species_root);
             preset.preset_content_hash += kTag;
             preset.preset_content_hash += candidate->Identity();
         } else {
-            *candidate = Resolve(nullptr, inventory);
+            *candidate = Resolve(nullptr, inventory, species_root);
         }
         policy = std::move(candidate);
     } catch (const std::exception& failure) {

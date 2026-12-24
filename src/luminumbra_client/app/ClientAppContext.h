@@ -11,8 +11,8 @@
 // byte for byte, and none of the member types logs from a destructor (the
 // teardown contract that moved the UI hot-reload watcher into main() scope).
 
+#include "app/ComponentPresentation.h"
 #include "app/DeveloperUiPolicy.h"
-#include "app/FarmSpeciesCache.h"
 #include "app/FrameAudioState.h"
 #include "app/GaitRig.h"
 #include "app/PlaceMotes.h"
@@ -22,10 +22,8 @@
 
 #include "../../../include/luminumbra/core/Types.h"
 #include "core/HardwareInfo.h"
-#include "luminumbra_common/ai/CreatureSpeciesRegistry.h"
 #include "luminumbra_common/animation/AnimationRuntime.h"
 #include "luminumbra_common/core/JobSystem.h"
-#include "luminumbra_common/systems/FarmingSystem.h"
 #include "player/FreeCamera.h"
 #include "rendering/EffectAnchors.h"
 #include "rendering/EffectHost.h"
@@ -55,6 +53,8 @@ namespace Luminumbra::Client::App {
 using Rendering::CaptureFeaturePolicy;
 using Rendering::CaptureGameplayFeatures;
 
+struct HudGameState; // app/FarmSpeciesCache.h
+
 struct TimelapseDrainState {
     bool init = false;
     Luminumbra::Vec3 P{0.0f, 0.0f, 0.0f};
@@ -79,11 +79,9 @@ inline constexpr int kFrameScanWatchdogFrames = 4000;
 struct HudState {
     // Detached view with the HUD hidden. The HUD is not drawn while it is active.
     FreeCamera freeCamera;
-    // Data-driven creature species metadata, loaded once from
-    // data/common/creatures/species after the runtime root is known. Interactive
-    // spawning and creature audio resolve species against it. Never hashed.
-    luminumbra::ai::CreatureSpeciesRegistry creatureSpecies;
-    std::string farmHudSig;
+    // Creature and farming HUD state. The composed game owns it and sets this before
+    // the first frame; it stays null in a context built without a game.
+    HudGameState* game = nullptr;
     // Document generation last observed by the cached HUD signatures.
     std::uint64_t hudDocumentGeneration = 0;
     // Settings menu — frees the cursor so the ImGui panel is clickable. While
@@ -92,15 +90,6 @@ struct HudState {
     bool paused = false; //  in-game pause overlay active
     int rebindCaptureAction = -1;
     std::string rebindStatus; // why the last rebind was refused; empty otherwise
-    //  player farming state. The controller holds the seed/harvest inventory;
-    // the species registry is loaded once for player seeding. Interactive-only
-    // (never touched by gates).
-    luminumbra::foliage::FarmingController farming;
-    FarmSpeciesCache farmSpecies;
-    // Player-selected species to plant (index into farmSpecies.all;
-    // FarmCycleSpecies cycles it). So FarmPlant isn't hard-coded to wheat — the player picks
-    // oak/wheat/etc. from the data-driven registry.
-    int farmSelectedSpecies = 0;
 };
 
 // Developer runtime rendering effects and watcher state. Widget visibility
@@ -155,6 +144,7 @@ struct CaptureModes {
     int timelapse_rain_mm = 18; // rain rate (mm/tick) for the rain demo
     TimelapseDrainState drain_state;
     float timelapse_tod = 0.0f; // starting time-of-day (0 = noon/brightest; drifts by daystep)
+    bool timelapse_tod_explicit = false; // --timelapse-tod was given; hold it with a zero daystep
     std::filesystem::path timelapse_dir;
     bool timelapse_grow = false; // grow the procgen plants sapling->tree over the capture
     bool timelapse_simgrow =
@@ -442,6 +432,8 @@ struct ClientAppContext {
     LoadingState loading;
     MouseLookState input;
     FrameAudioState audio;
+    // Lights and sounds of module components. A host registers them beside the module.
+    ComponentPresenter components;
     ForagerRenderState foragers;
     ProfileFlyState profileFly;
     WorldDressingState worldDressing;

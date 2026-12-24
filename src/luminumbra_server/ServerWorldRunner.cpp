@@ -249,10 +249,12 @@ ServerWorldRunner::DescribeReplayBoot(const ServerWorldRunnerConfig& config) {
         throw std::invalid_argument("Replay boot description requires a nonempty seed");
     }
     world::GameSession session;
-    session.ApplySystemConfig(
-        config.systems_config_override
-            ? *config.systems_config_override
-            : luminumbra::core::SystemConfig::LoadFromRuntimeRoot(config.root_path));
+    std::string package_error;
+    if (!session.RegisterComposedGame(
+            config.root_path,
+            config.systems_config_override ? &*config.systems_config_override : nullptr,
+            package_error))
+        throw std::invalid_argument(package_error);
     session.SetFiniteHydrologyEnabled(config.finite_hydrology);
     if (config.region_scheduler) {
         session.SetRegionSchedulerConfig(*config.region_scheduler);
@@ -390,17 +392,19 @@ bool ServerWorldRunner::Boot() {
     if (m_config.region_scheduler)
         m_session->SetRegionSchedulerConfig(*m_config.region_scheduler);
     // host==peer: the headless host must run the SAME water-sim resolution the
-    // client derives from data/common/systems.json — sim.water_high_res is baked into
+    // client derives from the same root — sim.water_high_res is baked into
     // the hashed mm grids, so a mismatched host could never agree with its peers.
     // Missing runtime defaults use compiled defaults, independently of the launch directory.
-    {
-        const auto sys_cfg =
-            m_config.systems_config_override
-                ? *m_config.systems_config_override
-                : luminumbra::core::SystemConfig::LoadFromRuntimeRoot(m_config.root_path);
-        m_session->ApplySystemConfig(sys_cfg);
-        m_session->SetParkedBytesLimit(static_cast<std::size_t>(m_config.parked_bytes_limit));
+    if (!m_session->RegisterComposedGame(
+            m_config.root_path,
+            m_config.systems_config_override ? &*m_config.systems_config_override : nullptr,
+            m_bootError)) {
+        LUMINUMBRA_CORE_ERROR("ServerWorldRunner: {}", m_bootError);
+        return false;
     }
+    if (!LoadPackages())
+        return false;
+    m_session->SetParkedBytesLimit(static_cast<std::size_t>(m_config.parked_bytes_limit));
     m_session->SetFiniteHydrologyEnabled(m_config.finite_hydrology);
     if (m_config.regional_cadence_workload && !m_session->SimulationHostIntegrationEnabled()) {
         m_bootError = "Regional workload requires the runtime regional authority profile";
@@ -427,18 +431,17 @@ bool ServerWorldRunner::Boot() {
     // validated and every voxel field uses the authoritative CPU generator.
 
     bool world_ready = false;
+    if (m_config.body_plan && !PrepareBodyPlan()) {
+        m_bootError = "Invalid body plan or roster";
+        return false;
+    }
+    const bool transient = m_config.body_plan && !m_config.body_plan->durable_world;
     if (m_config.joins_session) {
+        // The checkpoint fills this world, so it stays empty and never opens a save.
         m_config.autosave_interval_ticks = 0;
         world_ready =
             m_session->CreateTransientWorld(m_config.world_name, m_config.seed, m_config.preset);
-    } else if (m_config.body_plan) {
-        if (!PrepareBodyPlan()) {
-            m_bootError = "Invalid body plan or roster";
-            return false;
-        }
-    }
-    const bool transient = m_config.body_plan && !m_config.body_plan->durable_world;
-    if (transient) {
+    } else if (transient) {
         m_config.autosave_interval_ticks = 0;
         world_ready = m_session->CreateTransientWorld(
             m_config.world_name,
@@ -664,10 +667,14 @@ bool ServerWorldRunner::Boot() {
     // Only region-owned creatures enter the snapshot. Admit them in spawn order before
     // the first tick and leave the restored roster (including any deaths) authoritative.
     const auto* policy = m_session->GetDistantPolicy();
-    const bool regional_snapshot = m_session->ActiveRegionsEnabled() &&
-                                   (m_config.heavy_snapshot || (policy && policy->Founders()));
-    if (m_config.ecology_roster && (!regional_snapshot || m_config.world_id.empty())) {
-        if (!SpawnEcologyRoster(*m_session, spawn_anchor, regional_snapshot)) {
+    const bool regional_snapshot = m_session->ActiveRegionsEnabled() && m_config.heavy_snapshot;
+    // Founders put region-owned creatures in every world, so the roster beside them
+    // needs identities too. They do not change where an unattended host simulates.
+    const bool regional_roster =
+        m_session->ActiveRegionsEnabled() &&
+        (m_config.heavy_snapshot || (policy && policy->Founders().has_value()));
+    if (m_config.ecology_roster && (!regional_roster || m_config.world_id.empty())) {
+        if (!SpawnEcologyRoster(*m_session, spawn_anchor, regional_roster)) {
             m_bootError = "Regional creature roster admission refused";
             LUMINUMBRA_CORE_ERROR("ServerWorldRunner: {}", m_bootError);
             return false;
@@ -771,8 +778,8 @@ bool ServerWorldRunner::Boot() {
         m_session->SetReplicatedSimulationAnchors(std::move(simulation_anchors));
         m_session->ConfigureOwnerContinuation(
             m_avatars,
-            static_cast<std::uint32_t>(m_config.session_host ? m_avatars.size()
-                                                             : m_config.avatar_count),
+            m_config.session_host ? static_cast<std::uint32_t>(m_avatars.size())
+                                  : static_cast<std::uint32_t>(m_config.avatar_count),
             m_config.moving_anchor,
             m_config.water_smoke);
         if (!m_avatars.empty()) {
@@ -850,6 +857,8 @@ bool ServerWorldRunner::PrepareBodyPlan() {
 // The session needs the saved group before it opens the world. Player K owns the
 // body key at index K, whatever order the plan listed its owners in.
 bool ServerWorldRunner::BindExactBodies() {
+    if (!m_config.body_plan)
+        return false;
     auto& plan = *m_config.body_plan;
     if (!plan.durable_world || !plan.biped || m_continuationOptions.body_plan ||
         !plan.spawn.geometry.empty())
@@ -870,6 +879,8 @@ bool ServerWorldRunner::BindExactBodies() {
 }
 
 bool ServerWorldRunner::ResumeBodies() {
+    if (!m_config.body_plan)
+        return false;
     const auto& plan = *m_config.body_plan;
     if (m_avatars.size() != plan.owners.size() ||
         m_session->BodyRoster().size() != plan.owners.size()) {
@@ -988,6 +999,8 @@ bool ServerMovementSender::Setup(Net::ReplicationClient& client) {
 bool ServerMovementSender::SendTick(Net::ReplicationClient& client,
                                     const Net::UsercmdMsg& move,
                                     std::uint64_t tick) {
+    if (!m_first)
+        return false;
     auto command = *m_first;
     const auto offset = tick - 1;
     if (offset >= UINT32_MAX - command.command_sequence || offset > UINT64_MAX - command.tick)
@@ -1596,6 +1609,18 @@ ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count,
             m_continuationOptions.owner_continuation ? m_ownerStreamTick
             : m_session->ActiveRegionsEnabled()      ? m_session->GetSimulationTickCount()
                                                      : report.ticks_executed;
+        // Peers that simulate the world themselves get components from their checkpoint. These
+        // clients only see what the server sends.
+        std::string component_error;
+        m_replication.BroadcastComponents(simulation_tick,
+                                          m_session->RegisteredComponents(),
+                                          m_session->GetRegistry(),
+                                          component_error);
+        if (!component_error.empty()) {
+            report.region_fault = true;
+            report.region_fault_message = "Component replication failed: " + component_error;
+            break;
+        }
 
         // Supply the simulation tick to the activation queue so dispatched
         // batches receive deterministic due ticks.
@@ -1969,6 +1994,22 @@ Persistence::WorldStreamingStateSubHashes ServerWorldRunner::ComputeWorldSubHash
         throw Persistence::AuthorityCaptureRefused(result.status);
     }
     return result.capture->sub;
+}
+
+std::string ServerWorldRunner::ComputeSavedEntitiesHash() {
+    if (!m_booted || !m_session) {
+        throw Persistence::AuthorityCaptureRefused(
+            Persistence::AuthorityCaptureStatus::MissingCursor);
+    }
+    const auto result = m_session->CaptureAuthorityHashes(
+        World::BuildSessionEntityProjection(
+            m_avatars, m_session->BodyRoster(), {}, Replay::BodyBootOf(*m_session)),
+        Persistence::AuthorityCaptureParts::SubHashes,
+        Persistence::AuthoritySubHashMask::Entities);
+    if (!result.capture) {
+        throw Persistence::AuthorityCaptureRefused(result.status);
+    }
+    return result.capture->sub.entities;
 }
 
 void ServerWorldRunner::ComputeWorldHashAndSubHashes(

@@ -9,6 +9,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -119,6 +120,8 @@ struct Client {
     int restore_delay = 0;
     bool corrupt = false;
     std::uint8_t input = 0;
+    // The process hangs with an open connection.
+    bool frozen = false;
 
     SessionJoinClientHooks Hooks() {
         return {.restore =
@@ -161,6 +164,7 @@ protected:
     bool spawn_ready = true;
     std::uint64_t verify_every = 3;
     std::uint64_t player_rock_kit = kRockKit;
+    std::vector<luminumbra::mods::PackageIdentity> player_packages;
     std::optional<std::pair<int, JoinCheckpoint>> encoding;
     // Every event the host published, to look for duplicates.
     std::vector<SessionEvent> events;
@@ -171,6 +175,8 @@ protected:
         config.rock_kit = kRockKit;
         config.limits.players = 4;
         config.limits.piece_bytes = 1000;
+        // Several windows per checkpoint, so tests can stop in the middle of a transfer.
+        config.limits.piece_window = 8;
         config.limits.stall_ticks = 120;
         config.limits.join_ticks = 1500;
         world.padding = 40000;
@@ -209,12 +215,19 @@ protected:
                    std::optional<SessionResume> resume,
                    LinkFaults faults = {},
                    std::uint64_t fingerprint = kFingerprint) {
-        auto& client = Join(faults, fingerprint, std::move(resume));
+        auto& client = Join(faults, fingerprint, resume);
         client.world = old.world;
         return client;
     }
     Client& Return(const Client& old, LinkFaults faults = {}) {
         return Return(old, old.join->resume(), faults);
+    }
+    static SessionResume ResumeOf(const Client& client) {
+        const auto resume = client.join->resume();
+        if (resume)
+            return *resume;
+        ADD_FAILURE() << "The player has nothing to return with";
+        return {};
     }
     static void Break(Client& client) {
         client.link->open[1] = false;
@@ -228,7 +241,8 @@ protected:
         SessionJoinClientConfig settings;
         settings.fingerprint = fingerprint;
         settings.rock_kit = player_rock_kit;
-        settings.resume = std::move(resume);
+        settings.packages = player_packages;
+        settings.resume = resume;
         client.join = std::make_unique<SessionJoinClient>(
             std::make_shared<LinkEnd>(client.link, 1), settings, client.Hooks());
         EXPECT_TRUE(host->AddConnection(std::make_shared<LinkEnd>(client.link, 0)));
@@ -246,6 +260,8 @@ protected:
         hashes[world.tick] = world.Hash();
         for (auto& client : clients) {
             client->link->Advance();
+            if (client->frozen)
+                continue;
             client->join->Poll();
             if (client->input)
                 (void)client->join->SendInput(std::vector<std::uint8_t>{client->input});
@@ -407,6 +423,40 @@ TEST_F(SessionJoinTest, AnotherRockKitIsNamedAsTheCause) {
     EXPECT_TRUE(Active(client));
 }
 
+TEST_F(SessionJoinTest, AnotherPackageIsNamedAsTheCause) {
+    config.packages = {{"test.fire", 1}, {"test.water", 2}};
+    player_packages = config.packages;
+    Start();
+    auto& client = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(client); }));
+    using Packages = std::vector<luminumbra::mods::PackageIdentity>;
+    const std::pair<Packages, std::string> cases[] = {
+        {{{"test.fire", 1}, {"test.water", 3}},
+         "Package 'test.water' is different on the two sides."},
+        {{{"test.fire", 1}}, "The other side has package 'test.water', this side does not."},
+        {{{"test.fire", 1}, {"test.water", 2}, {"test.wind", 4}},
+         "This side has package 'test.wind', the other side does not."},
+        {{{"test.water", 2}, {"test.fire", 1}},
+         "Package 'test.water' loads in another order on the other side."},
+    };
+    for (const auto& [packages, detail] : cases) {
+        player_packages = packages;
+        // Other packages can change the fingerprint too. The answer still names the package.
+        const Client* const refused[] = {
+            &Join(),
+            &Join({}, kFingerprint + 1),
+            &Return(client, client.join->resume(), {}, kFingerprint + 1),
+        };
+        // The host lets only a few connections wait, so each case ends before the next.
+        ASSERT_NO_FATAL_FAILURE(Steps(10));
+        for (const auto* attempt : refused) {
+            EXPECT_EQ(attempt->join->refusal(), SessionJoinRefusal::Package);
+            EXPECT_EQ(attempt->join->refusal_detail(), detail);
+        }
+    }
+    EXPECT_TRUE(Active(client));
+}
+
 TEST_F(SessionJoinTest, IncompatiblePeersAreRefusedBeforeACheckpoint) {
     Start();
     auto& other = Join({}, kFingerprint + 1);
@@ -461,6 +511,150 @@ TEST_F(SessionJoinTest, InterruptedJoinsLeaveNothingBehind) {
     ExpectSame(client);
 }
 
+TEST_F(SessionJoinTest, APlayerThatGaveUpWaitingFindsItsPlaceFree) {
+    config.limits.players = 2;
+    checkpoint_delay = 20;
+    Start();
+    auto& impatient = Join();
+    Steps(3);
+    ASSERT_EQ(impatient.join->phase(), SessionJoinPhase::Requesting);
+    ASSERT_FALSE(host->status().accepting_new);
+
+    // The host sees the closed link and the new request in the same Poll.
+    Break(impatient);
+    auto& again = Join();
+    again.join->Poll();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(again); }));
+    EXPECT_EQ(world.avatars.size(), 2u);
+    ExpectSame(again);
+}
+
+TEST_F(SessionJoinTest, OnlyTheOwnerGetsAHeldPlace) {
+    config.limits.players = 2;
+    checkpoint_delay = 20;
+    Start();
+    // While the first player is connected its place is taken, even before it has a world.
+    auto& owner = Join();
+    ASSERT_NO_FATAL_FAILURE(Steps(3));
+    ASSERT_EQ(owner.join->phase(), SessionJoinPhase::Requesting);
+    auto& newcomer = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Failed(newcomer); }));
+    EXPECT_EQ(newcomer.join->refusal(), SessionJoinRefusal::Full);
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(owner); }));
+
+    // The host sees the lost link, a new player and a false claim in the same Poll.
+    auto forged = ResumeOf(owner);
+    forged.credential[0] ^= 1;
+    forged.entered = false;
+    Break(owner);
+    auto& other = Join();
+    auto& thief = Return(owner, forged);
+    other.join->Poll();
+    thief.join->Poll();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Failed(other) && Failed(thief); }));
+    EXPECT_EQ(other.join->refusal(), SessionJoinRefusal::Full);
+    EXPECT_EQ(thief.join->refusal(), SessionJoinRefusal::Credential);
+    // All that a false claim leaves is an ordinary join, and the session is full.
+    auto& retry = Return(thief);
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Failed(retry); }));
+    EXPECT_EQ(retry.join->refusal(), SessionJoinRefusal::Full);
+    EXPECT_EQ(Count(SessionEventKind::Depart, 2), 0);
+    EXPECT_EQ(world.avatars.size(), 2u);
+
+    auto& back = Return(owner);
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(back); }));
+    EXPECT_EQ(back.player(), owner.player());
+    ExpectOneAvatar(2, 1);
+}
+
+TEST_F(SessionJoinTest, AJoinLostBeforeItsAvatarStartsAgain) {
+    config.limits.players = 2;
+    Start();
+    using Phase = SessionJoinPhase;
+    for (const auto stage : {Phase::Transferring, Phase::CatchingUp}) {
+        SCOPED_TRACE(static_cast<int>(stage));
+        spawn_ready = false;
+        auto& client = Join({.latency = 1});
+        ASSERT_NO_FATAL_FAILURE(Until([&] { return client.join->phase() == stage; }));
+        const auto lost = client.player();
+        ASSERT_NE(lost, 0u);
+        Break(client);
+        ASSERT_NO_FATAL_FAILURE(Steps(5));
+        ExpectNoTrace();
+
+        // The host kept nothing, so the old credential is worth nothing.
+        auto& back = Return(client);
+        ASSERT_NO_FATAL_FAILURE(Until([&] { return Failed(back); }));
+        EXPECT_EQ(back.join->refusal(), SessionJoinRefusal::Credential);
+        spawn_ready = true;
+        auto& again = Return(back);
+        ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(again) || Failed(again); }));
+        ASSERT_TRUE(Active(again)) << static_cast<int>(again.join->refusal());
+        EXPECT_NE(again.player(), lost);
+        EXPECT_EQ(world.avatars.size(), 2u);
+        ExpectSame(again);
+        again.join->Leave();
+        ASSERT_NO_FATAL_FAILURE(Steps(5));
+        events.clear();
+        ExpectNoTrace();
+    }
+}
+
+TEST_F(SessionJoinTest, AcknowledgingWithoutProgressIsAStall) {
+    Start();
+    spawn_ready = false;
+    using Phase = SessionJoinPhase;
+    for (const auto stage : {Phase::Transferring, Phase::CatchingUp}) {
+        SCOPED_TRACE(static_cast<int>(stage));
+        auto& client = Join();
+        ASSERT_NO_FATAL_FAILURE(Until([&] { return client.join->phase() == stage; }));
+        client.frozen = true;
+        LinkEnd raw(client.link, 1);
+        for (std::uint64_t i = 0; i < config.limits.stall_ticks + 10; ++i) {
+            (void)raw.SendFrame(stage == Phase::Transferring
+                                    ? EncodeSessionPieceAck({1, 0})
+                                    : EncodeSessionTickAck({1, client.world.tick, std::nullopt}));
+            ASSERT_NO_FATAL_FAILURE(Step());
+        }
+        EXPECT_EQ(host->status().joining, 0u);
+        EXPECT_EQ(host->status().last_refusal, SessionJoinRefusal::Timeout);
+        ExpectNoTrace();
+    }
+}
+
+TEST_F(SessionJoinTest, ASlowJoinThatMakesProgressIsNotStopped) {
+    for (const std::size_t window : {8u, 1u}) {
+        SCOPED_TRACE(window);
+        config.limits.piece_window = window;
+        world = {};
+        world.padding = 10000;
+        world.avatars[1] = {};
+        encoding.reset();
+        Start();
+        auto& client = Join();
+        const auto began = world.tick;
+        // Long enough between two polls for the host to fall back to single pieces.
+        client.frozen = true;
+        while (client.join->phase() == SessionJoinPhase::Requesting ||
+               client.join->phase() == SessionJoinPhase::Transferring) {
+            ASSERT_FALSE(HasFailure());
+            ASSERT_LT(world.tick - began, config.limits.join_ticks);
+            client.join->Poll();
+            ASSERT_NO_FATAL_FAILURE(Steps(60));
+        }
+        EXPECT_GT(world.tick - began, config.limits.stall_ticks);
+        // A restore says nothing about its progress, so only the whole join is limited.
+        client.restore_delay = static_cast<int>(config.limits.stall_ticks) * 2;
+        client.frozen = false;
+        ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(client) || Failed(client); }));
+        ASSERT_TRUE(Active(client)) << static_cast<int>(client.join->refusal());
+        ExpectSame(client);
+        client.join->Leave();
+        ASSERT_NO_FATAL_FAILURE(Steps(5));
+        clients.clear();
+    }
+}
+
 TEST_F(SessionJoinTest, FailedAndTooSlowJoinsAreRefused) {
     checkpoint_fails = true;
     Start();
@@ -505,6 +699,55 @@ TEST_F(SessionJoinTest, ExpiredHistoryRestartsFromANewerCheckpoint) {
     EXPECT_EQ(host->status().checkpoints, 0u);
 }
 
+TEST_F(SessionJoinTest, AFullSizeWorldArrivesWellInsideTheTickHistory) {
+    config.limits = {.players = 4};
+    world.padding = 80u * 1024u * 1024u;
+    Start();
+    auto& client = Join({.latency = 1});
+    const auto began = world.tick;
+    // The link keeps every frame, so forget the ones that are done with.
+    Until([&] {
+        client.link->sent[0].clear();
+        return client.join->phase() == SessionJoinPhase::Restoring || Active(client);
+    });
+    EXPECT_LT(world.tick - began, config.limits.history_ticks / 2);
+    Until([&] { return Active(client); });
+    EXPECT_EQ(checkpoints, 1);
+    EXPECT_EQ(client.restores, 1);
+}
+
+TEST_F(SessionJoinTest, AStalledTransferCannotFillTheSendQueue) {
+    Start();
+    world.padding = 400000;
+    auto& client = Join();
+    Until([&] { return client.join->phase() == SessionJoinPhase::Transferring; });
+    client.frozen = true;
+    client.link->sent[0].clear();
+    Steps(static_cast<int>(config.limits.stall_ticks) + 5);
+    const auto pieces = std::ranges::count_if(client.link->sent[0], [&](const auto& frame) {
+        return frame.size() >= config.limits.piece_bytes;
+    });
+    const auto resends = config.limits.stall_ticks / config.limits.resend_ticks + 1;
+    EXPECT_GT(pieces, 1);
+    EXPECT_LE(static_cast<std::size_t>(pieces), config.limits.piece_window + resends);
+
+    // The same count at the shipped sizes stays below the mark where a send waits.
+    const SessionJoinLimits shipped;
+    EXPECT_LT((shipped.piece_window + shipped.stall_ticks / shipped.resend_ticks + 1) *
+                  (shipped.piece_bytes + 64),
+              OutboundByteQueue::kDefaultHighWaterBytes);
+}
+
+TEST_F(SessionJoinTest, TheTransferWindowIsBounded) {
+    config.limits.piece_window = kMaxJoinPieceWindow + 1;
+    EXPECT_THROW(Start(), std::invalid_argument);
+    config.limits.piece_window = 17;
+    config.limits.piece_bytes = kMaxJoinPieceBytes;
+    EXPECT_THROW(Start(), std::invalid_argument);
+    config.limits.piece_window = 16;
+    EXPECT_NO_THROW(Start());
+}
+
 TEST_F(SessionJoinTest, HistoryBytesAreBounded) {
     config.limits.history_bytes = 2000;
     Start();
@@ -542,7 +785,7 @@ TEST_F(SessionJoinTest, ReturningPlayerReplaysTheRecordsItMissed) {
     client->input = 5;
     ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(*client); }));
     ASSERT_NO_FATAL_FAILURE(Steps(20));
-    const auto secret = client->join->resume()->credential;
+    const auto secret = ResumeOf(*client).credential;
     for (int round = 1; round <= 5; ++round) {
         SCOPED_TRACE(round);
         Break(*client);
@@ -564,7 +807,7 @@ TEST_F(SessionJoinTest, ReturningPlayerReplaysTheRecordsItMissed) {
         EXPECT_NE(world.avatars.at(2).place, place);
         ExpectOneAvatar(2, round);
         ExpectSame(*client);
-        EXPECT_EQ(client->join->resume()->credential, secret);
+        EXPECT_EQ(ResumeOf(*client).credential, secret);
     }
     EXPECT_EQ(checkpoints, 1);
     EXPECT_EQ(host->status().suspended, 0u);
@@ -620,9 +863,9 @@ TEST_F(SessionJoinTest, ReturningPlayerWithoutUsableHistoryGetsACheckpoint) {
     // A process that lost its world only has its credential.
     Break(expired);
     ASSERT_NO_FATAL_FAILURE(Steps(5));
-    auto resume = expired.join->resume();
-    ASSERT_TRUE(resume);
-    resume->completed_tick = resume->completed_hash = 0;
+    auto resume = ResumeOf(expired);
+    ASSERT_NE(resume.player, 0u);
+    resume.completed_tick = resume.completed_hash = 0;
     auto& empty = Return(expired, resume);
     ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(empty); }));
     EXPECT_EQ(empty.restores, 1);
@@ -630,7 +873,7 @@ TEST_F(SessionJoinTest, ReturningPlayerWithoutUsableHistoryGetsACheckpoint) {
     // A tick that the host has not reached is not believed.
     Break(empty);
     ASSERT_NO_FATAL_FAILURE(Steps(5));
-    resume->completed_tick = world.tick + 1000;
+    resume.completed_tick = world.tick + 1000;
     auto& ahead = Return(empty, resume);
     ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(ahead); }));
     EXPECT_EQ(ahead.restores, 1);
@@ -651,12 +894,12 @@ TEST_F(SessionJoinTest, ReturningPlayerWithAnotherWorldGetsACheckpoint) {
         auto& client = Join();
         ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(client); }));
         ASSERT_NO_FATAL_FAILURE(
-            Until([&] { return (client.join->resume()->completed_hash != 0) == hashed; }));
+            Until([&] { return (ResumeOf(client).completed_hash != 0) == hashed; }));
         Break(client);
         ++client.world.mixed;
-        auto resume = client.join->resume();
+        auto resume = ResumeOf(client);
         if (hashed)
-            resume->completed_hash = client.world.Hash();
+            resume.completed_hash = client.world.Hash();
         auto& back = Return(client, resume);
         ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(back); }));
         EXPECT_EQ(back.restores, 1);
@@ -690,7 +933,7 @@ TEST_F(SessionJoinTest, WrongCredentialsAndConfigurationsCannotReturn) {
     Start();
     auto& client = Join();
     ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(client); }));
-    const auto good = *client.join->resume();
+    const auto good = ResumeOf(client);
     auto wrong = good, unknown = good, blank = good;
     wrong.credential[31] ^= 1;
     unknown.player = 77;
@@ -722,7 +965,7 @@ TEST_F(SessionJoinTest, AReturnProvesTheCredentialWithoutSendingIt) {
     Start();
     auto& client = Join();
     ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(client); }));
-    const auto resume = *client.join->resume();
+    const auto resume = ResumeOf(client);
     const auto& secret = resume.credential;
     const auto carries = [&](const Client& on) {
         for (const auto& side : on.link->sent)
@@ -738,7 +981,7 @@ TEST_F(SessionJoinTest, AReturnProvesTheCredentialWithoutSendingIt) {
     ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(back); }));
     ASSERT_NO_FATAL_FAILURE(Steps(20));
     EXPECT_FALSE(carries(back));
-    EXPECT_EQ(back.join->resume()->credential, secret);
+    EXPECT_EQ(ResumeOf(back).credential, secret);
 
     // The recorded return is of no use on another connection.
     auto copied = std::make_shared<LinkState>();
@@ -779,7 +1022,7 @@ TEST_F(SessionJoinTest, AReturnChecksTheHostToo) {
     ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(client); }));
     Break(client);
     ASSERT_NO_FATAL_FAILURE(Steps(5));
-    const auto resume = *client.join->resume();
+    const auto resume = ResumeOf(client);
     for (const bool returning : {true, false}) {
         SCOPED_TRACE(returning);
         Client victim;
@@ -917,6 +1160,8 @@ TEST_F(SessionJoinTest, InterruptedReturnsKeepTheAvatarUntilTheTimeIsOver) {
     auto& late = Return(client, resume);
     ASSERT_NO_FATAL_FAILURE(Until([&] { return Failed(late); }));
     EXPECT_EQ(late.join->refusal(), SessionJoinRefusal::Credential);
+    // It had an avatar, so it does not quietly come back as somebody else.
+    EXPECT_TRUE(late.join->resume().has_value());
 }
 
 TEST_F(SessionJoinTest, OnlyALostPlayerIsKept) {
