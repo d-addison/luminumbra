@@ -29,6 +29,7 @@
 #include <cmath>
 #include <cstdint>
 #include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -653,6 +654,136 @@ TEST(ParticleMotionGl, FixedStepFramesRepeatPixelForPixelForAWorldSeed) {
     // The hosted effect is visible, not only submitted.
     EXPECT_NE(first.pixels, RunFixedStepFrames(77u, false).pixels);
     EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
+}
+
+// D3D12 fetches an attribute only from a 32-bit boundary and has no three-component
+// 8-bit or 16-bit format. A layered driver converts the whole buffer for each draw
+// when any enabled attribute breaks either rule (issue 2935).
+TEST(ParticleLayout, EveryAttributeIsFetchedWithoutDriverConversion) {
+    luminumbra_shieldrt::HiddenGlContext context("particle-layout");
+    ASSERT_TRUE(context.ready()) << context.error();
+    ParticlePass pass;
+    pass.init_buffers();
+    ASSERT_NE(pass.vao(), 0u);
+    glBindVertexArray(pass.vao());
+    GLint limit = 0;
+    GLint checked = 0;
+    glGetIntegerv(GL_MAX_VERTEX_ATTRIBS, &limit);
+    for (GLuint i = 0; i < static_cast<GLuint>(limit); ++i) {
+        const auto get = [i](GLenum name) {
+            GLint value = 0;
+            glGetVertexAttribiv(i, name, &value);
+            return value;
+        };
+        if (get(GL_VERTEX_ATTRIB_ARRAY_ENABLED) == 0) {
+            continue;
+        }
+        SCOPED_TRACE(i);
+        ++checked;
+        const auto slot = static_cast<GLuint>(get(GL_VERTEX_ATTRIB_BINDING));
+        GLint64 start = 0;
+        GLint stride = 0;
+        glGetInteger64i_v(GL_VERTEX_BINDING_OFFSET, slot, &start);
+        glGetIntegeri_v(GL_VERTEX_BINDING_STRIDE, slot, &stride);
+        EXPECT_EQ((start + get(GL_VERTEX_ATTRIB_RELATIVE_OFFSET)) % 4, 0);
+        EXPECT_EQ(stride % 4, 0);
+        const auto type = static_cast<GLenum>(get(GL_VERTEX_ATTRIB_ARRAY_TYPE));
+        const bool words = type == GL_FLOAT || type == GL_INT || type == GL_UNSIGNED_INT;
+        EXPECT_TRUE(words || get(GL_VERTEX_ATTRIB_ARRAY_SIZE) != 3);
+    }
+    EXPECT_EQ(checked, 5); // position, size, colour, packed word, history
+    glBindVertexArray(0);
+    pass.destroy_buffers();
+}
+
+// The shipped unpacking against the fixed-function conversion it replaced.
+TEST(ParticleLayout, PackedWordDecodesLikeSeparateAttributes) {
+    luminumbra_shieldrt::HiddenGlContext context("particle-unpack");
+    ASSERT_TRUE(context.ready()) << context.error();
+    std::ostringstream text;
+    text << std::ifstream(LUMINUMBRA_SOURCE_ROOT "/res/shaders/magical_particles.vert").rdbuf();
+    const std::string shipped = text.str();
+    const auto begin = shipped.find("void unpackTail(");
+    ASSERT_NE(begin, std::string::npos);
+    const std::string unpack = shipped.substr(begin, shipped.find("\n}\n", begin) + 3 - begin);
+    const std::string source = "#version 450 core\n"
+                               "layout (location = 0) in uint word;\n"
+                               "layout (location = 1) in uint layer;\n"
+                               "layout (location = 2) in float rotation;\n"
+                               "layout (location = 3) in float streak;\n"
+                               "layout (location = 4) in int code;\n"
+                               "out vec4 delta;\n" +
+                               unpack + R"GLSL(
+void main() {
+    uint l; int c; float s;
+    unpackTail(word, l, c, s);
+    delta = vec4(l == layer ? 0.0 : 1.0, c == code ? 0.0 : 1.0,
+                 abs(s - streak), abs(max(float(c) / 127.0, -1.0) - rotation));
+}
+)GLSL";
+    const GLuint shader = glCreateShader(GL_VERTEX_SHADER);
+    const char* const code = source.c_str();
+    glShaderSource(shader, 1, &code, nullptr);
+    glCompileShader(shader);
+    const GLuint program = glCreateProgram();
+    glAttachShader(program, shader);
+    const char* const varying = "delta";
+    glTransformFeedbackVaryings(program, 1, &varying, GL_INTERLEAVED_ATTRIBS);
+    glLinkProgram(program);
+    GLint linked = 0;
+    glGetProgramiv(program, GL_LINK_STATUS, &linked);
+    ASSERT_NE(linked, 0) << source;
+
+    std::vector<Rhi::ParticleInstance> records(256);
+    for (std::size_t i = 0; i < records.size(); ++i) {
+        records[i].atlas_layer = static_cast<std::uint16_t>(i * 257u);
+        records[i].rotation = static_cast<std::int8_t>(static_cast<int>(i) - 128);
+        records[i].streak = static_cast<std::uint8_t>(255u - i);
+    }
+    std::vector<glm::vec4> deltas(records.size(), glm::vec4(9.0f));
+    GLuint vao = 0;
+    std::array<GLuint, 2> buffers{};
+    glCreateVertexArrays(1, &vao);
+    glCreateBuffers(2, buffers.data());
+    glNamedBufferStorage(buffers[0],
+                         static_cast<GLsizeiptr>(records.size() * sizeof(records[0])),
+                         records.data(),
+                         0);
+    glNamedBufferStorage(
+        buffers[1], static_cast<GLsizeiptr>(deltas.size() * sizeof(deltas[0])), deltas.data(), 0);
+    glVertexArrayVertexBuffer(vao, 0, buffers[0], 0, sizeof(records[0]));
+    glVertexArrayAttribIFormat(vao, 0, 1, GL_UNSIGNED_INT, 20);
+    glVertexArrayAttribIFormat(vao, 1, 1, GL_UNSIGNED_SHORT, 20);
+    glVertexArrayAttribFormat(vao, 2, 1, GL_BYTE, GL_TRUE, 22);
+    glVertexArrayAttribFormat(vao, 3, 1, GL_UNSIGNED_BYTE, GL_TRUE, 23);
+    glVertexArrayAttribIFormat(vao, 4, 1, GL_BYTE, 22);
+    for (GLuint i = 0; i < 5; ++i) {
+        glVertexArrayAttribBinding(vao, i, 0);
+        glEnableVertexArrayAttrib(vao, i);
+    }
+    glBindVertexArray(vao);
+    glUseProgram(program);
+    glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, buffers[1]);
+    glEnable(GL_RASTERIZER_DISCARD);
+    glBeginTransformFeedback(GL_POINTS);
+    glDrawArrays(GL_POINTS, 0, static_cast<GLsizei>(records.size()));
+    glEndTransformFeedback();
+    glDisable(GL_RASTERIZER_DISCARD);
+    glGetNamedBufferSubData(
+        buffers[1], 0, static_cast<GLsizeiptr>(deltas.size() * sizeof(deltas[0])), deltas.data());
+    for (std::size_t i = 0; i < deltas.size(); ++i) {
+        EXPECT_EQ(deltas[i].x, 0.0f) << i;
+        EXPECT_EQ(deltas[i].y, 0.0f) << i;
+        EXPECT_LE(deltas[i].z, 1.0e-6f) << i;
+        EXPECT_LE(deltas[i].w, 1.0e-6f) << i;
+    }
+    EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
+    glUseProgram(0);
+    glBindVertexArray(0);
+    glDeleteBuffers(2, buffers.data());
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(program);
+    glDeleteShader(shader);
 }
 
 } // namespace

@@ -207,24 +207,16 @@ void ParticleBuffers::init() {
     glEnableVertexAttribArray(2);
     glVertexAttribFormat(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, offsetof(InstanceRecord, color));
     glVertexAttribBinding(2, 0);
-    // location 3: atlas layer (uint16 -> int attrib)
+    // location 3: atlas layer, rotation and streak as one 32-bit word. D3D12 cannot
+    // fetch the trailing bytes directly, and a layered driver would convert the
+    // whole buffer for each draw. The shader unpacks the word; rotation code -128
+    // tags radial ambient dust, ordinary rotation uses [-127, 127].
+    static_assert(offsetof(InstanceRecord, atlas_layer) == 20 &&
+                  offsetof(InstanceRecord, rotation) == 22 &&
+                  offsetof(InstanceRecord, streak) == 23);
     glEnableVertexAttribArray(3);
-    glVertexAttribIFormat(3, 1, GL_UNSIGNED_SHORT, offsetof(InstanceRecord, atlas_layer));
+    glVertexAttribIFormat(3, 1, GL_UNSIGNED_INT, offsetof(InstanceRecord, atlas_layer));
     glVertexAttribBinding(3, 0);
-    // location 4: rotation (snorm8 -> [-1,1], decoded to radians as angle*pi)
-    glEnableVertexAttribArray(4);
-    glVertexAttribFormat(4, 1, GL_BYTE, GL_TRUE, offsetof(InstanceRecord, rotation));
-    glVertexAttribBinding(4, 0);
-    // location 5: streak aspect (unorm8 -> [0,1], decoded as v*kMaxStreakAspect)
-    glEnableVertexAttribArray(5);
-    glVertexAttribFormat(5, 1, GL_UNSIGNED_BYTE, GL_TRUE, offsetof(InstanceRecord, streak));
-    glVertexAttribBinding(5, 0);
-
-    // The unused snorm8 code -128 tags radial ambient dust. Ordinary rotation
-    // uses [-127, 127], so every non-dust record keeps its original bytes.
-    glEnableVertexAttribArray(6);
-    glVertexAttribIFormat(6, 1, GL_BYTE, offsetof(InstanceRecord, rotation));
-    glVertexAttribBinding(6, 0);
     glBindVertexBuffer(0, buffers[0], 0, sizeof(InstanceRecord));
 
     // Binding 1 carries per-instance previous world position and history validity.
