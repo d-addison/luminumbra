@@ -329,11 +329,11 @@ TEST_F(RhiVulkanLighting, ShowsTheSameDebugViews) {
         EXPECT_GE(pictures.size(), 10u) << "the views must not all show the same picture";
 
         const Rhi::DeviceScope scope(*draws);
-        // Not available yet: the hatch must be drawn and the status must say so.
+        // No scene was drawn for this view: the hatch must be drawn and the status explains it.
         controls.view = DebugViewPass::ActualMip;
         vulkan_view.execute(context);
         EXPECT_EQ(draws->last_refusal(), "");
-        EXPECT_NE(controls.status.find("OpenGL only"), std::string::npos) << controls.status;
+        EXPECT_NE(controls.status.find("hatch=unavailable"), std::string::npos) << controls.status;
         vulkan_view.destroy_buffers();
         vulkan_view.reset_shader();
     }

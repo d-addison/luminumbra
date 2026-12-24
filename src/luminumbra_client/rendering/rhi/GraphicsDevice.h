@@ -66,6 +66,7 @@ struct Presentation {
     static constexpr HistoryClass history_class = HistoryClass::Other;
 
     bool window;
+    bool over = false; // Blends by alpha over what is there, which keeps its own alpha.
 };
 struct ClearColor {
     static constexpr HistoryClass history_class = HistoryClass::Other;

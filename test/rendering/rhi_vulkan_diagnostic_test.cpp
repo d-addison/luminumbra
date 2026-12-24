@@ -37,7 +37,7 @@ protected:
     }
 
     // A square in front of the camera.
-    void prop(const char* key, float x, unsigned material) {
+    void prop(const char* key, float x, unsigned material, float z = -4) {
         pass.register_cached_mesh(key,
                                   MeshLoader::CreateFromArrays({{{-1, -1, 0}, {0, 0, 1}, {0, 0}},
                                                                 {{1, -1, 0}, {0, 0, 1}, {1, 0}},
@@ -45,7 +45,7 @@ protected:
                                                                 {{-1, 1, 0}, {0, 0, 1}, {0, 1}}},
                                                                {0, 1, 2, 0, 2, 3}));
         const auto entity = entities.create();
-        entities.emplace<Components::TransformComponent>(entity).position = {x, 0, -4};
+        entities.emplace<Components::TransformComponent>(entity).position = {x, 0, z};
         auto& mesh = entities.emplace<Components::StaticMeshComponent>(entity);
         mesh.meshPath = key;
         mesh.materialId = material;
@@ -318,6 +318,130 @@ TEST_F(RhiVulkanDiagnostic, ShowsWhoDrewEachPixel) {
     }
     controls = {};
     Rhi::PassResources::current()->release(context.presentation);
+    close_scene();
+}
+// The views that need a seventh output of the scene's shaders, and the two that draw the
+// scene a second time.
+TEST_F(RhiVulkanDiagnostic, ShowsSurfacesEdgesAndOverdraw) {
+    using Pass = DebugViewPass;
+    ASSERT_NO_FATAL_FAILURE(open_scene());
+    prop("procgen://near", -3, 17);
+    prop("procgen://behind", -3.75f, 18, -5); // The same middle column, and smaller.
+    prop("procgen://alone", 3, 18);
+    auto* images = Rhi::PassResources::current();
+    const auto& gbuffer = pass.gbuffer();
+    context.gbuffer_position = gbuffer.images[0];
+    context.gbuffer_normal = gbuffer.images[1];
+    context.gbuffer_albedo = gbuffer.images[2];
+    context.fullscreen.sampled_depth = gbuffer.depth();
+    const auto shown =
+        image("debug_view", Rhi::StorageFormat::RGBA8Unorm, std::vector{Texel{}}, wide, high);
+    context.presentation = images->create_target({{&shown, 1}, {}, {}});
+    ASSERT_TRUE(context.presentation);
+    context.offscreen_active = true;
+    context.offscreen_w = wide;
+    context.offscreen_h = high;
+
+    auto& controls = Pass::controls();
+    controls = {};
+    {
+        Pass view;
+        view.init_shader(LUMINUMBRA_SOURCE_ROOT);
+        view.init_buffers();
+        const auto read = [&](Rhi::TextureHandle source) {
+            std::vector<Texel> texels(std::size_t{wide} * high);
+            EXPECT_TRUE(images->read(source, 0, std::as_writable_bytes(std::span(texels))));
+            return texels;
+        };
+        const Texel before{40, 80, 120, 255};
+        const auto picture = [&](int mode) {
+            const std::vector texels(std::size_t{wide} * high, before);
+            EXPECT_TRUE(images->write(shown, 0, 0, std::as_bytes(std::span(texels))));
+            controls.enabled = mode != Pass::None;
+            controls.view = mode;
+            view.set_mode(mode);
+            {
+                auto frame = view.begin_frame(context);
+                EXPECT_FALSE(frame) << "these views name no owners";
+                draw_scene();
+            }
+            view.execute(context);
+            EXPECT_EQ(draws->last_refusal(), "");
+            return read(shown);
+        };
+        const auto at = [](const std::vector<Texel>& texels, int column, int row) {
+            return texels[std::size_t(row) * wide + std::size_t(column)];
+        };
+        const auto hatched = [](const Texel& texel) {
+            return texel == Texel{255, 0, 255, 255} || texel == Texel{38, 0, 38, 255};
+        };
+        constexpr int row = high / 2, both = 20, single = 43, single_top = 19;
+
+        (void)picture(Pass::None);
+        const auto normal = read(context.gbuffer_normal);
+        const auto albedo = read(context.gbuffer_albedo);
+
+        for (int mode = Pass::ActualMip; mode <= Pass::RawFinite; ++mode) {
+            SCOPED_TRACE("view " + std::to_string(mode));
+            const auto texels = picture(mode);
+            EXPECT_TRUE(hatched(texels[0])) << "nothing was drawn there";
+            EXPECT_NE(controls.status.find("detail blur excluded"), std::string::npos);
+            if (mode == Pass::RawFinite) {
+                EXPECT_FALSE(hatched(at(texels, both, row)));
+                EXPECT_FALSE(hatched(at(texels, single, row)));
+            }
+        }
+
+        // One fragment is blue, and each further one moves a fourteenth towards yellow.
+        auto texels = picture(Pass::Overdraw);
+        const auto expect_near = [&](const Texel& actual, const Texel& expected) {
+            for (std::size_t channel = 0; channel < 4; ++channel)
+                EXPECT_NEAR(actual[channel], expected[channel], 1) << channel;
+        };
+        expect_near(texels[0], {0, 0, 0, 255});
+        expect_near(at(texels, single, row), {0, 0, 255, 255});
+        expect_near(at(texels, both, row), {18, 18, 238, 255});
+        const auto count = [&](int column) {
+            controls.x = column;
+            controls.y = high - 1 - row;
+            Pass::request_inspection(controls);
+            (void)picture(Pass::Overdraw);
+            return controls.result;
+        };
+        EXPECT_EQ(count(0), "Overdraw count 0; depth test OFF");
+        EXPECT_EQ(count(single), "Overdraw count 1; depth test OFF");
+        EXPECT_EQ(count(both), "Overdraw count 2; depth test OFF");
+        EXPECT_NE(count(wide).find("unavailable"), std::string::npos) << controls.result;
+        // The answer stays until the next question.
+        (void)picture(Pass::Overdraw);
+        EXPECT_NE(controls.result.find("unavailable"), std::string::npos);
+
+        // Lines lie over the picture, which stays as it was everywhere else.
+        texels = picture(Pass::Wireframe);
+        EXPECT_FALSE(controls.result.starts_with("Overdraw"));
+        const Texel line{17, 229, 61, 255};
+        unsigned lines = 0;
+        for (int y = 0; y < high; ++y)
+            for (int x = 0; x < wide; ++x) {
+                const auto texel = at(texels, x, y);
+                if (texel == before)
+                    continue;
+                ++lines;
+                expect_near(texel, line);
+                EXPECT_TRUE(y >= 11 && y <= 20 && ((x >= 15 && x <= 24) || (x >= 39 && x <= 48)))
+                    << x << ", " << y;
+            }
+        EXPECT_GE(lines, 40u) << "two squares of eight pixels, four edges and a diagonal each";
+        EXPECT_EQ(at(texels, single - 1, single_top - 1), before) << "inside a triangle";
+
+        // Drawing the scene a second time must leave the images of the scene alone.
+        EXPECT_EQ(read(context.gbuffer_normal), normal);
+        EXPECT_EQ(read(context.gbuffer_albedo), albedo);
+        view.destroy_buffers();
+        view.reset_shader();
+    }
+    controls = {};
+    images->release(context.presentation);
     close_scene();
 }
 } // namespace

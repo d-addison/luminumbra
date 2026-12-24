@@ -267,6 +267,7 @@ private:
         std::uint32_t first_output = 0; // Outputs of the shader before this one are dropped.
         DepthTest depth_test = DepthTest::None;
         bool depth_write = false;
+        bool lines = false; // Only the edges of the triangles.
         int depth_bias = 0;
         float slope_bias = 0;
         Cull cull = Cull::None;
@@ -482,7 +483,9 @@ private:
     give(const Program& program, Views& views, std::string_view name, Diligent::ITextureView* view);
     // Checks the attachments, then makes the pipeline and bindings.
     bool prepare(Program& program, const Views& views, Step step, Steps& steps);
+    std::optional<std::size_t> diagnostic_output(TargetHandle handle, const Step& step) const;
     void add_identities(const Program& program, Step& step);
+    void add_surface(const Program& program, Step& step);
     // A plain copy if size and format allow it, else a draw that scales.
     bool copy_image(Diligent::ITexture* from,
                     Extent from_extent,

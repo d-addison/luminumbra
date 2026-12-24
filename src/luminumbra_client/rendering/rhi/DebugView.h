@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -72,6 +73,16 @@ public:
     static void unsupported_surface();
     static bool replaying();
     static void replay_depth_policy();
+    // What a draw to the target must add while a surface scope is open, on a device where
+    // each draw names its own outputs. The plane is the seventh output of the shaders.
+    struct SurfaceOutput {
+        TargetHandle target;
+        TextureHandle plane;
+        bool writes = false;   // Otherwise this program leaves the plane alone.
+        bool replay = false;   // Nothing but the plane may change.
+        bool overdraw = false; // Counts every fragment. Any other replay draws lines.
+    };
+    static std::optional<SurfaceOutput> surface_output(ProgramHandle program);
 
     struct InspectorPixel {
         DiagnosticId id{};
