@@ -908,7 +908,7 @@ bool Gl::draw_instances(const InstanceDraw& draw) {
     glUniform1i(loc.alpha, draw.alpha_test);
     glUniform1i(loc.normals_bound, texture != nullptr);
     glUniform1i(loc.surface, texture ? texture->surfaceLayer : -1);
-    glUniform1i(loc.two_sided, texture && texture->doubleSided);
+    glUniform1i(loc.two_sided, texture && texture->doubleSided && texture->flipBackNormals);
     if (texture)
         glUniform1f(loc.metallic, texture->metallicFactor);
     glUniform1f(loc.wind, draw.wind);

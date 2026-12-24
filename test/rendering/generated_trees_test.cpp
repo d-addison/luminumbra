@@ -7,9 +7,12 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <set>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace {
@@ -302,9 +305,9 @@ Look View(const MeshPayload& mesh,
                 if (rgba[3] < 128)
                     continue;
                 depth[at] = near;
-                auto normal = glm::normalize(v[0]->norm * wa + v[1]->norm * wb + v[2]->norm * wc);
-                if (glm::dot(glm::cross(v[1]->pos - v[0]->pos, v[2]->pos - v[0]->pos), toward) < 0)
-                    normal = -normal; // Two-sided, as g_buffer.frag does it.
+                // Both sides show the same normal: share_leaf_texture() keeps it unturned.
+                const auto normal =
+                    glm::normalize(v[0]->norm * wa + v[1]->norm * wb + v[2]->norm * wc);
                 const float shade =
                     .8f * std::max(0.f, glm::dot(normal, sun)) + .2f * (.5f + .5f * normal.y);
                 glm::vec3 color;
@@ -403,6 +406,63 @@ TEST(GeneratedBushes, KeepTheScatteredBoxAndASmallMesh) {
             EXPECT_LE(bottom, 1e-4f) << "the leaves float above the soil";
         }
     }
+}
+
+// Sprays that all sat on one spiral left a ragged mat with open sides.
+TEST(GeneratedBushes, HaveARoundedBodyThatIsClosedOnEverySide) {
+    for (std::size_t p = 0; p < Bushes().size(); ++p)
+        for (std::size_t level = 0; level < kBushMeshLevels; ++level) {
+            const auto& mesh = Bushes()[p][level];
+            glm::vec3 lo(1e9f), hi(-1e9f);
+            for (const auto& v : mesh.vertices) {
+                lo = glm::min(lo, v.pos);
+                hi = glm::max(hi, v.pos);
+            }
+            const auto size = hi - lo, middle = (lo + hi) * .5f;
+            EXPECT_LT(std::max(size.x, size.z), 2.f * size.y)
+                << p << " level " << level << ": a mat, not a shrub";
+
+            // Share of the leaves in each sixth of the turn, in the lower and the upper half.
+            std::array<float, 12> sector{};
+            float all = 0;
+            for (std::size_t i = 0; i < mesh.indices.size(); i += 3) {
+                const auto a = mesh.vertices[mesh.indices[i]].pos;
+                const auto b = mesh.vertices[mesh.indices[i + 1]].pos;
+                const auto c = mesh.vertices[mesh.indices[i + 2]].pos;
+                const float area = glm::length(glm::cross(b - a, c - a));
+                const auto at = ((a + b + c) / 3.f - middle) / size;
+                const float turn = std::atan2(at.z, at.x) / 6.2831854f + .5f;
+                sector[std::min(5, static_cast<int>(turn * 6)) + (at.y > 0 ? 6 : 0)] += area;
+                all += area;
+            }
+            const float least = *std::min_element(sector.begin(), sector.end()) / all;
+            EXPECT_GT(least, level == 0 ? .03f : .008f) << p << " level " << level << ": open side";
+        }
+}
+
+// The normals belong to the round body: from any side, leaves face up and outwards.
+TEST(GeneratedBushes, KeepEveryLeafInTheLight) {
+    const auto leaves = GenerateTreeTexture("leaf_spray");
+    for (std::size_t p = 0; p < Bushes().size(); ++p)
+        for (const auto& mesh : Bushes()[p])
+            for (const float turn : {0.f, 1.6f, 3.2f, 4.8f}) {
+                const auto look = View(mesh, leaves, kSuns[0], turn);
+                int dark = 0;
+                for (const auto& pixel : look.image)
+                    dark += pixel.x >= 0 && pixel.y < .1f * look.light;
+                EXPECT_LT(dark, .02 * look.area) << p << " turned " << turn;
+            }
+    const auto source = [](const char* name) {
+        std::ifstream in(std::string(LUMINUMBRA_SOURCE_ROOT) + "/src/luminumbra_client/rendering/" +
+                         name);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    EXPECT_NE(source("RenderPipeline.cpp").find("shared.flipBackNormals = false;"),
+              std::string::npos)
+        << "the back of a bush leaf turns its normal into the ground and goes black";
+    EXPECT_NE(
+        source("rhi/gl/GBufferDraw.cpp").find("texture->doubleSided && texture->flipBackNormals"),
+        std::string::npos);
 }
 
 // The old bush was a dozen plates per lobe, each one shade from edge to edge.

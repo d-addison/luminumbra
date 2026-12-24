@@ -6108,7 +6108,8 @@ bool RenderPipeline::share_leaf_texture(const std::string& mesh_path) {
     const auto* leaves = static_model_tex(kLeafSprayKey);
     if (!leaves)
         return false;
-    const StaticModelTex shared = *leaves; // Inserting may move the source.
+    StaticModelTex shared = *leaves; // Inserting may move the source.
+    shared.flipBackNormals = false;
     m_staticModelTextures.insert_or_assign(mesh_path, shared);
     return true;
 }
