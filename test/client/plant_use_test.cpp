@@ -99,4 +99,35 @@ TEST_F(PlantUseTest, AWildTreeIsOfferedAndUsedInARealWorld) {
     EXPECT_FALSE(after->ripe) << "now it needs care again";
 }
 
+// A session saves where the player stood as the spawn point. The trees must not follow.
+TEST_F(PlantUseTest, AMovedSpawnPointNeitherMovesNorHidesTrees) {
+    const Luminumbra::TestSupport::HeadlessRoot root;
+    Luminumbra::JobSystem jobs;
+    jobs.startup(1);
+    Luminumbra::world::GameSession session;
+    session.SetRootPath(root.root_string());
+    session.SetJobSystem(&jobs);
+    ASSERT_TRUE(session.CreateTransientWorld("Moved spawn", "1337", "default"));
+    const auto& world = *session.GetWorldSystem();
+    const auto trees = [&] {
+        std::vector<Luminumbra::Vec3> out;
+        for (int cz = 0; cz < 3; ++cz)
+            for (int cx = 0; cx < 3; ++cx)
+                for (const auto& tree :
+                     Luminumbra::World::StandingTrees(static_cast<std::uint64_t>(world.get_seed()),
+                                                      Luminumbra::World::ScatterBiomeNames(world),
+                                                      Luminumbra::World::WorldPlantRules(world),
+                                                      Luminumbra::World::ScatterWorldQueries(world),
+                                                      cx,
+                                                      cz))
+                    out.push_back(tree.position);
+        return out;
+    };
+    const auto before = trees();
+    ASSERT_FALSE(before.empty());
+    session.SetSpawnPoint(before.front());
+    EXPECT_EQ(trees(), before);
+    EXPECT_TRUE(use.OfferAt(session.GetRegistry(), world, before.front()).has_value());
+}
+
 } // namespace
