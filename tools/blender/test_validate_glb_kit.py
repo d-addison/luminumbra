@@ -305,14 +305,14 @@ class EmissionTests(unittest.TestCase):
 
     def test_every_reader_knows_the_same_grains(self) -> None:
         root = Path(__file__).resolve().parents[2]
-        header = (root / "src/luminumbra_common/authoring/MaterialGrain.h").read_text()
+        header = (root / "src/luminumbra_common/authoring/MaterialGrain.h").read_text(encoding="utf-8")
         names = re.search(r"kGrainNames\{([^}]*)\}", header).group(1)
         native = tuple(name.strip().strip('"') for name in names.split(","))
         self.assertEqual(native, kit_finish.GRAINS)
         sys.path.insert(0, str(root / "tools/blender/authoring/service"))
         from luminumbra_author import formats
         self.assertEqual((formats.GRAIN_KEY, formats.GRAINS), (kit_finish.GRAIN_KEY, kit_finish.GRAINS))
-        row = json.loads((root / "docs/schemas/matlib.v1.schema.json").read_text())["$defs"]["material"]
+        row = json.loads((root / "docs/schemas/matlib.v1.schema.json").read_text(encoding="utf-8"))["$defs"]["material"]
         self.assertEqual(tuple(row["properties"]["grain"]["enum"]), kit_finish.GRAINS)
 
     def test_intensity_needs_something_to_scale(self) -> None:

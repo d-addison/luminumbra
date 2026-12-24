@@ -85,6 +85,9 @@ def findings(source, filename="<source>"):
         else:
             continue
         if method == "open":
+            # Only a network open, such as urllib's opener, takes a timeout.
+            if any(keyword.arg == "timeout" for keyword in call.keywords):
+                continue
             mode = argument(call, "mode", offset, ast.Constant("r"))
             if isinstance(mode, ast.Constant) and isinstance(mode.value, str) and "b" in mode.value:
                 continue
