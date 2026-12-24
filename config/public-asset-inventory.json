@@ -1411,14 +1411,14 @@
       "bytes": 509,
       "license": "MIT",
       "path": "test/fixtures/active-regions/devel-off-plant-edit/v2/snapshot.json",
-      "sha256": "97c208859c37a7b8d96f5a69cdd921e866cd2faa78c75b8b8965617501b02271",
+      "sha256": "f69c7749d63c3f793ea24957c49d1daa1e9fcb0fd4f8a4b917f6a81657d0e896",
       "source": "Luminumbra test fixtures"
     },
     {
       "bytes": 184,
       "license": "MIT",
       "path": "test/fixtures/active-regions/devel-off-plant-edit/v2/world-manifest.json",
-      "sha256": "8f56e13d35b7e597958a905d2097f0a183948ff8b031a3f06638e3449ad32781",
+      "sha256": "78bee894c3bd95ae4f5ebc4c8d8f7539a53975cde15470deb64040ec813b2f99",
       "source": "Luminumbra test fixtures"
     },
     {
@@ -1446,14 +1446,14 @@
       "bytes": 509,
       "license": "MIT",
       "path": "test/fixtures/active-regions/devel-off/v2/snapshot.json",
-      "sha256": "9274a209afbf79787ee9e1b3884b0f52d0ea1cdc7163eae5dceb83a10ae106b6",
+      "sha256": "6f8ca06a493b20105373118fae606cf1a17b6e69f52d022be73e26e7139003bf",
       "source": "Luminumbra test fixtures"
     },
     {
       "bytes": 184,
       "license": "MIT",
       "path": "test/fixtures/active-regions/devel-off/v2/world-manifest.json",
-      "sha256": "8f56e13d35b7e597958a905d2097f0a183948ff8b031a3f06638e3449ad32781",
+      "sha256": "78bee894c3bd95ae4f5ebc4c8d8f7539a53975cde15470deb64040ec813b2f99",
       "source": "Luminumbra test fixtures"
     },
     {
@@ -1600,7 +1600,7 @@
       "bytes": 4563,
       "license": "MIT",
       "path": "test/fixtures/extraction/regional.json",
-      "sha256": "f16477f7858ca0e68cf1fb1070c381d364ee840192248a9cffcace96c77ce2bf",
+      "sha256": "6873692216b1c71d8ec89ed26dfe2e98caeeef955fe38cd7ae7e89f715c7a1cb",
       "source": "Luminumbra test fixtures"
     },
     {
@@ -1670,7 +1670,7 @@
       "bytes": 302,
       "license": "MIT",
       "path": "test/fixtures/saves/revision6-hills/world_info.json",
-      "sha256": "99cc4516039b12f121f376a4ee8a724fa790a46566dceb8c91485254c440e2ed",
+      "sha256": "ad83f79033966ddbb340b940c5e92c282199d9168ccf132726c05c0a90bb85c7",
       "source": "Luminumbra test fixtures"
     },
     {
