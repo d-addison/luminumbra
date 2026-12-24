@@ -509,8 +509,9 @@ TEST_F(SessionJoinWorldTest, JoinsOverTcp) {
         joiner.join->Leave();
         while (joiner.join->phase() != SessionJoinPhase::Failed &&
                std::chrono::steady_clock::now() < deadline) {
-            if (hosts)
+            if (hosts) {
                 ASSERT_NO_FATAL_FAILURE(host.Step());
+            }
             joiner.Step();
             std::this_thread::sleep_for(5ms);
         }
