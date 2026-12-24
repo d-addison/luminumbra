@@ -7,6 +7,7 @@
 #include "../GroundPatch.h"
 #include "../KitLods.h"
 #include "../SurfaceWeatherFrame.h"
+#include "../kit/CreatureCoat.h"
 #include "../rhi/DrawResources.h"
 #include "../rhi/GBufferDraw.h"
 #include "../rhi/ReadPixels.h"
@@ -21,7 +22,7 @@
 
 #include "../FarLodSystem.h"
 #include "../FarWorldRenderer.h"
-#include "../PassShaderLayouts.h"      // enumerable ExpectedLayout registry
+#include "../PassShaderLayouts.h" // enumerable ExpectedLayout registry
 #include "../PropFireState.h"
 #include "../RenderResourceRegistry.h" // /: registry-owned G-buffer
 #include "../TerrainAnchor.h"
@@ -3182,6 +3183,12 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
             const auto morph = DrawMorphWeights(*mesh, &player);
             const auto skeleton = reinterpret_cast<std::uintptr_t>(player.skeleton);
             shader->setVec4("u_morphWeights", morph);
+            const SurfaceStateModel::SurfaceView coat_view{
+                glm::distance(camera.Position, glm::vec3(model[3])), static_cast<unsigned>(level)};
+            // Every draw sets the coat, so bare skin never keeps the last one.
+            shader->setVec4("u_coat",
+                            SurfaceStateModel::CoatUniform(
+                                {mesh_info.coatStrength, mesh_info.coatLay}, model, coat_view));
             if (!encoder.draw_skinned({pipeline,
                                        mesh->geometry(),
                                        m_palette.handle(),

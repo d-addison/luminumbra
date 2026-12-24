@@ -61,6 +61,10 @@ struct SkinnedMeshComponent {
     float tintR = 1.0f;
     float tintG = 1.0f;
     float tintB = 1.0f;
+    // Fur or feathers: highlight stretch, and how far they lie down the body.
+    // Zero is bare skin. RENDER-only, never hashed.
+    float coatStrength = 0.0f;
+    float coatLay = 0.0f;
 };
 
 //  marks an entity for network REPLICATION to clients. The authoritative

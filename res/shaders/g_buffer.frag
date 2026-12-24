@@ -122,6 +122,8 @@ uniform int u_skinnedNormalLayer = -1;
 // renders exactly as authored; only multiplies the skinned albedo sample below, so no
 // other (terrain/static) path is affected.
 uniform vec3 u_albedo_tint = vec3(1.0);
+// Fur or feathers on a creature: world direction they lie along, and strength.
+uniform vec4 u_coat = vec4(0.0);
 uniform int u_alphaTest = 0; // 0 opaque, 1 texture-luma cutout, 2 procedural leaf silhouette, 3 authored alpha cutoff.
 
 // macro ROCK-on-steep-faces overlay is a TERRAIN-only macro-variation
@@ -976,6 +978,19 @@ void main()
         propContact(fs_in.WorldPos, propSide * normalize(fs_in.WorldNormal).y, albedo, roughness,
                     metallic, worldN) > 0.0)
         gNormalMaterial.xy = encode_octahedral(normalize(u_normalViewMatrix * worldN)) * 0.5 + 0.5;
+    if (u_coat.w > 0.0) {
+        // Kit finish 9: octahedral axis across the hairs plus strength. Subsurface
+        // and this kind use even tags, so all eight strength bits stay exact.
+        vec3 coatNormal = normalize(worldN);
+        vec3 lie = u_coat.xyz - coatNormal * dot(coatNormal, u_coat.xyz);
+        float strength = u_coat.w * smoothstep(0.05, 0.35, length(lie));
+        uint bits = uint(round(clamp(strength, 0.0, 1.0) * 255.0));
+        if (bits > 0u) {
+            vec3 across = normalize(cross(coatNormal, lie));
+            gNormalMaterial.ba = encode_octahedral(normalize(u_normalViewMatrix * across)) * 0.5 + 0.5;
+            gAuthoredSurface.a = float(2560u + 2u * bits);
+        }
+    }
     gAlbedoRoughness = vec4(albedo, roughness);
     if (fs_in.MaterialID != 200u) {
         vec4 weights = fs_in.GroundWeights + vec4(fs_in.DeepslateWeight, 0.0, 0.0, 0.0);

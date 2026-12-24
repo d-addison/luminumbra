@@ -143,13 +143,13 @@
     "res/shaders/far_world_position.glsl": "23354aa38ddde84232b8249fc61c40a3783a0b463d58f3b635d5d96ddee13902",
     "res/shaders/foliage.frag": "f43e505feebe6cfbd54ecb4f468aa65c37f01abbcd8655af45ee79f160c4a803",
     "res/shaders/foliage.vert": "2a991cedaddcf8f646e5336618ee93648cae06db9d7261cfb699f1a10b14b2c0",
-    "res/shaders/g_buffer.frag": "28c2397b31853c7fb75059d370245253b97a5e8b5a76092c914cb5d2a6a7f2a8",
+    "res/shaders/g_buffer.frag": "d6dee5cf89a38873e6575ea7f6d754c001810c63780b2f09377600674e045838",
     "res/shaders/g_buffer.vert": "b35f6573bc7680a89dc5becdced931e22ef0a90f85e8e2a0461e273511dfde53",
     "res/shaders/gbuffer_finish.glsl": "41d7ba2986452160e8294aa4136b42f2f4a7000a5b169ebb323d5caf46d32607",
     "res/shaders/grass_compact_prefix.comp": "efcb77ed4b0f514887b79883345b16e7485dbbb9317ce607db3344413b5a1203",
     "res/shaders/grass_scatter.comp": "a920ac3e87e7677098b67dab6beb81626319e16ab1f5bb9c352ac814e0b6ae52",
     "res/shaders/instanced_mesh.vert": "5b7f0ecdb38c04ef8545d4fda0224b892f45c16243b203fc23486836fd302b4e",
-    "res/shaders/lighting_pass.frag": "fed2f98d7d64edfe74ce8022062d43fea2b87bc83f2d3a9640c19b5d5af9db93",
+    "res/shaders/lighting_pass.frag": "65c42afe6083f239552275005497fa8fbf89d508f8a2f5096c6418baa439dafa",
     "res/shaders/lod_fade.glsl": "06d5aaf3ef79bfc28b854ea42e6953fc4b63ca3abec6d7d1ec21ad20538cef59",
     "res/shaders/magical_particles.frag": "61f548c6383520ddbdc8de4c8ba7191291f57251aa94b105aa2ebeb8515292b2",
     "res/shaders/plant_procgen.frag": "211c6f972430d4276696dd666627d5eaca97c42ce75f70a073c347294c0831da",
@@ -168,7 +168,7 @@
     "res/shaders/tree_impostor.vert": "f012df31c9d2a8483453eee8dbb1f932cb72253a712ce00f5e64a2fffa793e04",
     "src/luminumbra_client/rendering/Camera.h": "344243b893587f9dbf5a471d21ddb9c7e8cbf78cd32b633b35dcfca423837403",
     "src/luminumbra_client/rendering/SkyAtmosphereLut.ipp": "6e623681547a049f25e56a57c6e36f5bb9aaa14579e7538405b6ff17619f53e6",
-    "test/rendering/shader_scene_render_test.cpp": "e5fbc9e6196cfbed81139b0c1e3911d6ae895197848ced5520b032a192f92e19"
+    "test/rendering/shader_scene_render_test.cpp": "76ca80cbf8fca21e8be8cf7d6b29b52dc46f7471641241e17b9a3a7e283f1ece"
   },
   "reference_capture": {
     "material": {

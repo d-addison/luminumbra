@@ -1827,5 +1827,11 @@ relatives such as `oak` or `linen`. Other IDs take no grain.
 `rendering/static_scene/StaticGrain.h` measures metres per UV unit from the
 mesh, so grain keeps its real size on any chart. A mesh without UVs takes none.
 
+Creatures wear a coat chosen by the words of their species ID in
+`rendering/kit/CreatureCoat.h`: feathers for birds, fur for most mammals, none
+for skinks and unknown IDs. `g_buffer.frag` writes finish 9 with the axis across
+the hairs, and the lighting pass stretches the highlight along that axis with
+the same distribution and distance fade. It never changes the simulation.
+
 The metallic film interface is a reference contract. The shipping shader
 programs retain their exclusive finish tags.

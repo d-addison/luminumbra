@@ -26,6 +26,7 @@
 #include "luminumbra_common/world/WorldStreamingState.h"
 #include "rendering/Camera.h"
 #include "rendering/LightningBolt.h"
+#include "rendering/kit/CreatureCoat.h"
 #include "rendering/passes/FoliagePass.h"
 #include "rendering/passes/ParticlePass.h"
 // lockstep transport seam (engine-generic; ILockstepTransport +
@@ -312,6 +313,9 @@ SkinnedMeshVisualTarget SpawnSkinnedMeshVisualEntity(Luminumbra::world::GameSess
             mesh_component.tintR = sp.base_color[0];
             mesh_component.tintG = sp.base_color[1];
             mesh_component.tintB = sp.base_color[2];
+            const auto coat = Luminumbra::Rendering::SurfaceStateModel::CoatFor(sp.id);
+            mesh_component.coatStrength = coat.strength;
+            mesh_component.coatLay = coat.lay;
         }
         auto& player = registry.emplace<anim::AnimationPlayerComponent>(entity);
         player.skeleton = use_skeleton;

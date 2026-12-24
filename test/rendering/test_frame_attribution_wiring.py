@@ -6822,9 +6822,9 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
             return value
 
         self.assertEqual(fingerprint(without_guard(self.lighting, "LUMIN_DIAG_CONTRIBUTIONS")),
-                         0x5275941418c4d8e0)
+                         0xec21743915125f0d)
         self.assertEqual(fingerprint(without_guard(self.fragment, "LUMIN_DIAG_SURFACE")),
-                         0x073658dadcd45140)
+                         0x65895f7493be0de3)
 
     def test_ground_contact_runs_on_solid_props_only(self):
         pipeline = read(ROOT / "src/luminumbra_client/rendering/RenderPipeline.cpp")
@@ -6851,6 +6851,22 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         self.assertLess(solid.index("glBindTextureUnit(grain_unit"), solid.index("upload_grain("))
         restore = block(source, "~GlState()")
         self.assertIn("GL_TEXTURE0 + grain_unit", restore)
+
+    def test_creature_coat_is_set_on_every_skinned_draw(self):
+        client = ROOT / "src/luminumbra_client"
+        skinned = block(read(client / "rendering/passes/GBufferPass.cpp"),
+                        "void GBufferPass::geometry_pass_skinned_meshes(")
+        # Unconditional, so one creature's coat never carries over to the next.
+        self.assertRegex(skinned, r"\n            shader->setVec4\(\s*\"u_coat\",")
+        self.assertLess(skinned.index('"u_coat"'), skinned.index("encoder.draw_skinned("))
+        for path in ("main_client.cpp", "core/scenarios/CreatureSliceSmoke.cpp",
+                     "core/scenarios/SkinnedMeshVisualSmoke.cpp"):
+            source = read(client / path)
+            self.assertEqual(source.count("tintB ="), source.count("coatStrength = coat.strength;"), path)
+        # A coat must not cost the creature its settled snow or change its occlusion.
+        lighting = read(ROOT / "res/shaders/lighting_pass.frag")
+        self.assertIn("if ((!authored || finish.kind == COATED) && u_snowCover", lighting)
+        self.assertIn("if (authored && finish.kind != COATED) ao *=", lighting)
 
     def test_live_prop_fire_reaches_cached_instances(self):
         source = read(ROOT / "src/luminumbra_client/rendering/passes/GBufferPass.cpp")

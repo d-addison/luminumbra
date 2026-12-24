@@ -496,7 +496,7 @@ vec3 TriPlanar(vec3 worldPos, vec3 normal, sampler2DArray texArray, float layer,
 }
 
 // StaticFinishKind. Legacy draws never reinterpret normal.ba or authored RGB.
-const int COAT = 2, PEARL = 3, SHEEN = 4, THIN = 5, BRUSHED = 7, SUBSURFACE = 8;
+const int COAT = 2, PEARL = 3, SHEEN = 4, THIN = 5, BRUSHED = 7, SUBSURFACE = 8, COATED = 9;
 struct KitFinish {
     int kind;
     float f0;
@@ -506,7 +506,7 @@ KitFinish finish = KitFinish(0, .04, vec4(0.0));
 
 void readFinish(float tag, vec2 packedBytes, vec3 normal) {
     uint code = uint(round(tag));
-    // Subsurface occupies even binary16 tags 2048..2558.
+    // Subsurface and creature coats occupy even binary16 tags 2048..3070.
     if (code >= 2048u) code = 2048u + ((code - 2048u) >> 1);
     finish.kind = int(code >> 8);
     uvec2 bytes = uvec2(round(packedBytes * 255.0));
@@ -527,6 +527,11 @@ void readFinish(float tag, vec2 packedBytes, vec3 normal) {
         vec3 axis = mat3(u_inverseView) * decode_octahedral(packedBytes);
         finish.layer.xyz = normalize(axis - normal * dot(normal, axis));
         finish.layer.w = float(bits & 255u) / 255.0;
+    } else if (finish.kind == COATED) {
+        vec3 axis = mat3(u_inverseView) * decode_octahedral(packedBytes);
+        finish.layer.xyz = normalize(axis - normal * dot(normal, axis));
+        finish.layer.w = float(bits & 255u) / 255.0;
+        finish.f0 = .04;
     }
 }
 
@@ -553,6 +558,20 @@ float brushGGX(vec3 N, vec3 H, float nh, float alpha) {
     vec3 h = vec3(dot(H,T) / at, dot(H,cross(N,T)) / alpha, nh);
     float d = max(dot(h,h), 1e-6);
     return 1.0 / (PI * at * alpha * d * d);
+}
+
+// Hairs and barbs scatter light in a cone around their length, so the highlight
+// runs across them. Widening one axis and tightening the other keeps the energy.
+// Mirrors Anisotropy and Distribution in SurfaceDetail.h.
+float coatGGX(vec3 N, vec3 H, float nh, float alpha) {
+    float roughness = sqrt(alpha);
+    float wide = min(1.0, roughness * (1.0 + finish.layer.w));
+    float narrow = roughness * (roughness / wide);
+    vec3 T = finish.layer.xyz;
+    float at = max(.001, wide * wide), ab = max(.001, narrow * narrow);
+    vec3 h = vec3(dot(H,T) / at, dot(H,cross(N,T)) / ab, nh);
+    float d = max(1.0, dot(h,h));
+    return 1.0 / (PI * at * ab * d * d);
 }
 
 float sheenCoverage(float nv) {
@@ -596,7 +615,8 @@ vec3 finishLight(vec3 L, vec3 V, vec3 N, vec3 F0, vec3 albedo, float metallic,
     vec3 H = normalize(V+L);
     float nh = clamp(dot(N,H),0.0,1.0);
     float hv = clamp(dot(H,V),0.0,1.0);
-    float D = finish.kind == BRUSHED ? brushGGX(N,H,nh,sqrt(a2)) : smoothGGX(nh,a2);
+    float D = finish.kind == BRUSHED ? brushGGX(N,H,nh,sqrt(a2))
+            : finish.kind == COATED ? coatGGX(N,H,nh,sqrt(a2)) : smoothGGX(nh,a2);
     float denom = max(4.0 * nv * nl, .0001);
     vec3 F = fresnelSchlick(hv, finish.kind == PEARL ? filmReflectance(F0,hv) : F0);
     vec3 specular = D * GeometrySmith(nv,nl,k) * F / denom;
@@ -865,7 +885,7 @@ void main() {
     bool isFarSurface = matData.g < 0.0;
     float materialAO = isFarSurface ? -matData.g - 1.0 : matData.g;
     float ao = u_staticStudio != 0 ? 1.0 : texture(u_ssao, TexCoords).r;
-    if (authored) ao *= clamp(materialAO, 0.0, 1.0);
+    if (authored && finish.kind != COATED) ao *= clamp(materialAO, 0.0, 1.0);
 
     // Transform to world space
     vec3 FragPos = vec3(u_inverseView * vec4(viewPos, 1.0));
@@ -881,7 +901,7 @@ void main() {
     // albedo, fully rough) by the render-only cover scalar, BEFORE F0/roughness
     // derive from them. u_snowCover == 0 (the default) touches nothing:
     // byte-identical. The far-water sheet (200) keeps its authored look.
-    if (!authored && u_snowCover > 0.001 && MaterialID != 200u) {
+    if ((!authored || finish.kind == COATED) && u_snowCover > 0.001 && MaterialID != 200u) {
         float snowAmt = localSnowCover(u_snowCover, FragPos, Normal.y);
         Albedo = mix(Albedo, vec3(0.88, 0.91, 0.96), snowAmt);
         Roughness = mix(Roughness, 0.95, snowAmt);

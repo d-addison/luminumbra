@@ -160,6 +160,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "rendering/UploadBudget.h"
 #include "rendering/WeatherRenderBridge.h" // Live weather bridge.
 #include "rendering/WorldLoadingVisualizer.h"
+#include "rendering/kit/CreatureCoat.h"
 #include "rendering/passes/DebugViewPass.h"
 #include "rendering/passes/ParticlePass.h" //  EmitterDescriptor + accessor type
 #include "rendering/passes/PassGlHelpers.h"
@@ -513,6 +514,9 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
                 sm.tintR = sp.base_color[0];
                 sm.tintG = sp.base_color[1];
                 sm.tintB = sp.base_color[2];
+                const auto coat = Luminumbra::Rendering::SurfaceStateModel::CoatFor(sp.id);
+                sm.coatStrength = coat.strength;
+                sm.coatLay = coat.lay;
                 auto& cr = reg.emplace<Luminumbra::Components::CreatureComponent>(e);
                 cr.species_id = sp.species_id();
                 cr.is_predator = sp.predator;

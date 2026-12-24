@@ -8,6 +8,7 @@
 #include "luminumbra_client/rendering/LocalPrecipitation.h"
 #include "luminumbra_client/rendering/SunLightModel.h"
 #include "luminumbra_client/rendering/TimeOfDayModel.h"
+#include "luminumbra_client/rendering/kit/CreatureCoat.h"
 #include "luminumbra_common/systems/SurfaceWeather.h"
 
 #include <algorithm>
@@ -55,6 +56,7 @@ protected:
     void PostEdge();
     void SharpenChroma();
     void ComputeReadback();
+    void CreatureCoatHighlight();
     void PrefixScan(const std::vector<std::uint32_t>& counts,
                     GLuint cap,
                     std::vector<std::uint32_t>& actual,
@@ -1373,6 +1375,34 @@ TEST_F(ShaderScene, TerrainMaterialTransition) {
     ASSERT_EQ(glGetError(), GL_NO_ERROR);
     ASSERT_FALSE(HasFailure());
     Save("terrain-blend", pixels);
+    // Creature coat: the hair direction and strength reach the finish lane, and
+    // bare skin writes exactly what it did before.
+    const auto lane = [](GLenum attachment) {
+        std::array<float, 4> value{};
+        glReadBuffer(attachment);
+        glReadPixels(Size / 2, Size / 2, 1, 1, GL_RGBA, GL_FLOAT, value.data());
+        return value;
+    };
+    const auto bareNormal = lane(GL_COLOR_ATTACHMENT1);
+    const auto bareSurface = lane(GL_COLOR_ATTACHMENT5);
+    EXPECT_EQ(bareSurface[3], 0);
+    glUniform4f(Uniform("u_coat"), 0, -.6f, -.8f, .8f);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    const auto coatNormal = lane(GL_COLOR_ATTACHMENT1);
+    EXPECT_EQ(lane(GL_COLOR_ATTACHMENT5)[3], 2560 + 2 * 204);
+    EXPECT_EQ(coatNormal[0], bareNormal[0]);
+    EXPECT_EQ(coatNormal[1], bareNormal[1]);
+    // The axis across the hairs is world X here, which encodes to an edge centre.
+    EXPECT_NEAR(std::abs(coatNormal[2] - .5f), .5f, 1e-5f);
+    EXPECT_NEAR(coatNormal[3], .5f, 1e-5f);
+    glUniform4f(Uniform("u_coat"), 0, 0, -1, .8f);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    EXPECT_EQ(lane(GL_COLOR_ATTACHMENT5), bareSurface) << "hair end-on has no direction";
+    glUniform4f(Uniform("u_coat"), 0, 0, 0, 0);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    EXPECT_EQ(lane(GL_COLOR_ATTACHMENT1), bareNormal);
+    EXPECT_EQ(lane(GL_COLOR_ATTACHMENT5), bareSurface);
+    glReadBuffer(GL_COLOR_ATTACHMENT2);
     // Use the production terrain blend with the same dry reflectance on
     // adjacent faces. Only the orientation and water history change.
     glActiveTexture(GL_TEXTURE0);
@@ -1501,6 +1531,47 @@ TEST_F(ShaderScene, TerrainMaterialTransition) {
     ASSERT_FALSE(HasFatalFailure());
     ResetTargets();
     ComputeReadback();
+    ASSERT_FALSE(HasFatalFailure());
+    ResetTargets();
+    CreatureCoatHighlight();
+}
+
+// The lighting pass must read the lane the G-buffer writes, then stretch the
+// highlight across the hairs exactly as the reference distribution does.
+void ShaderScene::CreatureCoatHighlight() {
+    const auto lighting = Expand(Source("res/shaders/lighting_pass.frag"));
+    const auto declarations = lighting.find("const int COAT =");
+    const auto reader = lighting.find("void readFinish(");
+    ASSERT_NE(declarations, std::string::npos);
+    ASSERT_NE(reader, std::string::npos);
+    Kernel("#version 450 core\nvoid main() { gl_Position = vec4(gl_VertexID == 1 ? 3 : -1, "
+           "gl_VertexID == 2 ? 3 : -1, 0, 1); }",
+           "#version 450 core\nout vec3 color;\nconst float PI = 3.14159265359;\n"
+           "const mat4 u_inverseView = mat4(1);\n" +
+               Helper(lighting, "vec2 octWrap(") + Helper(lighting, "vec3 decode_octahedral(") +
+               lighting.substr(declarations, reader - declarations) +
+               Helper(lighting, "void readFinish(") + Helper(lighting, "float coatGGX(") + R"GLSL(
+void main() {
+    vec3 N = vec3(0, 0, 1);
+    readFinish(2968.0, vec2(1, .5), N);
+    vec3 across = vec3(.6, 0, .8), along = vec3(0, .6, .8);
+    color = vec3(coatGGX(N, across, .8, .25), coatGGX(N, along, .8, .25),
+                 float(finish.kind) + finish.layer.w * .5);
+}
+)GLSL",
+           1,
+           GL_RGB32F);
+    ASSERT_FALSE(HasFatalFailure());
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    std::array<float, 3> color{};
+    glReadPixels(Size / 2, Size / 2, 1, 1, GL_RGB, GL_FLOAT, color.data());
+    using namespace Luminumbra::Rendering::SurfaceStateModel;
+    const auto axes = Anisotropy({}, .5f, .8f);
+    EXPECT_NEAR(color[0], Distribution(axes, .6f, 0, .8f), .01f);
+    EXPECT_NEAR(color[1], Distribution(axes, 0, .6f, .8f), .01f);
+    EXPECT_GT(color[0], 4 * color[1]);
+    EXPECT_NEAR(color[2], 9.4f, 1e-4f);
+    ASSERT_EQ(glGetError(), GL_NO_ERROR);
 }
 
 void ShaderScene::ShrubLeafReflectanceCutoutAndScaledNormals() {
