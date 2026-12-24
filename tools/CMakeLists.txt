@@ -2327,6 +2327,11 @@ set(CMAKE_CXX_LINKER_LAUNCHER [==[@CMAKE_CXX_LINKER_LAUNCHER@]==] CACHE STRING "
         COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_self_hosted_listener.py")
     set_tests_properties(SelfHostedListenerContract
         PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME SelfHostedBridgeContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_self_hosted_bridge.py")
+    set_tests_properties(SelfHostedBridgeContract
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
     # Disjoint policy partitions preserve every unittest case and the 30s deadline.
     # Direct Python invocation and unittest discovery still execute the full suite.
     # Partition 9 reserves two slots for its bounded route-grid overlap.
