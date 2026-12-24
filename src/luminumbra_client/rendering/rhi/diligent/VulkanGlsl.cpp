@@ -143,6 +143,7 @@ struct Structure {
     std::vector<std::pair<const TypeInfo*, std::string>> members;
     std::string unsupported; // Matters only if a uniform has this type.
     bool used = false;
+    std::uint32_t slots = 0; // Locations as an interface variable, 0 if it cannot be one.
 };
 struct Varying {
     std::string type; // The whole member list for a block.
@@ -337,6 +338,42 @@ Layout parse_layout(std::span<const Token>& tokens) {
     return layout;
 }
 
+// Locations that one member takes: a matrix takes one for each column, and a
+// structure as many as its members.
+std::uint32_t location_slots(const Stage& stage, std::span<const Token> member) {
+    if (member.size() != 2 &&
+        !(member.size() == 5 && member[2].text == "[" && member[4].text == "]"))
+        refuse("only plain interface variables are supported");
+    const auto type = member[0].text;
+    if (type.starts_with("d"))
+        refuse("interface variable '" + std::string(member[1].text) + "' has a double type");
+    std::uint32_t slots = 1;
+    if (type.starts_with("mat"))
+        slots = type.starts_with("mat2") ? 2 : type.starts_with("mat3") ? 3 : 4;
+    const auto structure = std::ranges::find(stage.structures, type, &Structure::name);
+    if (structure != stage.structures.end()) {
+        slots = structure->slots;
+        if (!slots)
+            refuse("structure '" + structure->name + "' cannot pass between stages");
+    }
+    return member.size() == 5 ? slots * parse_count(stage, member[3].text) : slots;
+}
+
+std::uint32_t structure_slots(const Stage& stage, std::span<const Token> body) {
+    std::uint32_t slots = 0;
+    try {
+        while (!body.empty()) {
+            const auto end = std::ranges::find(body, std::string_view(";"), &Token::text);
+            const auto length = static_cast<std::size_t>(end - body.begin());
+            slots += location_slots(stage, body.first(length));
+            body = body.subspan(std::min(length + 1, body.size()));
+        }
+    } catch (const Refused&) {
+        return 0; // Matters only if the structure passes between stages.
+    }
+    return slots;
+}
+
 void parse_structure(Stage& stage,
                      std::span<const Token> tokens,
                      std::size_t begin,
@@ -354,6 +391,7 @@ void parse_structure(Stage& stage,
         structure.members.emplace_back(type, std::string(body[1].text));
         body = body.subspan(3);
     }
+    structure.slots = structure_slots(stage, tokens.subspan(3, tokens.size() - 4));
     stage.structures.push_back(std::move(structure));
 }
 
@@ -457,20 +495,6 @@ void parse_uniform(Stage& stage,
 
 bool interpolation(std::string_view text) {
     return text == "flat" || text == "smooth" || text == "noperspective" || text == "centroid";
-}
-
-// Locations that one member takes: a matrix takes one for each column.
-std::uint32_t location_slots(const Stage& stage, std::span<const Token> member) {
-    if (member.size() != 2 &&
-        !(member.size() == 5 && member[2].text == "[" && member[4].text == "]"))
-        refuse("only plain interface variables are supported");
-    const auto type = member[0].text;
-    if (type.starts_with("d"))
-        refuse("interface variable '" + std::string(member[1].text) + "' has a double type");
-    std::uint32_t slots = 1;
-    if (type.starts_with("mat"))
-        slots = type.starts_with("mat2") ? 2 : type.starts_with("mat3") ? 3 : 4;
-    return member.size() == 5 ? slots * parse_count(stage, member[3].text) : slots;
 }
 
 void parse_varying(Stage& stage,

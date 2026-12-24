@@ -161,6 +161,35 @@ TEST(VulkanGlslRewrite, CarriesTheClipDistanceToTheFragmentStage) {
     EXPECT_FALSE(to_vulkan(clipped("1", "gl_ClipDistance[i]"), fragment(""), error));
 }
 
+TEST(VulkanGlslRewrite, CountsTheLocationsOfAStructure) {
+    const auto passing = [](const std::string& member) {
+        const std::string record =
+            "struct Record {\n    vec3 origin; int flag;\n    vec2 spans[4];\n    " + member +
+            ";\n};\n";
+        return std::pair{"#version 450 core\nlayout(location = 0) in vec3 aPos;\n" + record +
+                             "flat out Record record;\nout vec2 TexCoords;\nvoid main() {\n"
+                             "    record.origin = aPos;\n    TexCoords = aPos.xy;\n"
+                             "    gl_Position = vec4(aPos, 1.0);\n}\n",
+                         fragment(record + "flat in Record record;")};
+    };
+    std::string error;
+    const auto [vertex_stage, fragment_stage] = passing("mat3 turn");
+    const auto program = to_vulkan(vertex_stage, fragment_stage, error);
+    ASSERT_TRUE(program) << error;
+    EXPECT_NE(program->vertex.find("layout(location = 0) flat out Record record;"),
+              std::string::npos)
+        << program->vertex;
+    // Two members, four spans and three columns come first.
+    EXPECT_NE(program->vertex.find("layout(location = 9) out vec2 TexCoords;"), std::string::npos)
+        << program->vertex;
+    EXPECT_NE(program->fragment.find("layout(location = 9) in vec2 TexCoords;"), std::string::npos)
+        << program->fragment;
+
+    const auto [wide_vertex, wide_fragment] = passing("double wide");
+    EXPECT_FALSE(to_vulkan(wide_vertex, wide_fragment, error));
+    EXPECT_NE(error.find("Record"), std::string::npos) << error;
+}
+
 TEST(VulkanGlslRewrite, RefusesWhatItCannotCarryOverExactly) {
     EXPECT_NE(refusal("uniform mat2 u_turn;").find("mat2"), std::string::npos);
     refusal("uniform float a, b = 2.0;");

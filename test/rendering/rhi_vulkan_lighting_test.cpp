@@ -212,6 +212,7 @@ TEST_F(RhiVulkanLighting, MatchesByNight) {
     context.sun.color = {0, 0, 0};
     context.moon_light_dir = glm::normalize(glm::vec3(3, 8, 4));
     context.moon_illumination = .8f;
+    context.moon_radiance = {.4f, .5f, .7f};
     (void)light(false);
 }
 

@@ -474,11 +474,13 @@ TEST_F(RhiVulkanFar, MatchesRegions) {
                 const auto program = terrain_program();
                 auto identity = [](Rhi::ProgramHandle) {
                 };
-                const Rhi::FarRegionDraw command{HistoryClass::Rigid, Rhi::ParameterWriter(identity)};
+                const Rhi::FarRegionDraw command{HistoryClass::Rigid,
+                                                 Rhi::ParameterWriter(identity)};
                 const Rhi::FarRegionPass regions(program, clip);
                 for (const glm::vec3 place :
                      {glm::vec3(-300, 0, -300), glm::vec3(-264, 14, -340)}) {
                     const auto model = glm::translate(glm::mat4(1), place);
+                    Rhi::set_uniform(program, "u_useInstanceOrigin", 0);
                     Rhi::set_uniform(program, "model", model);
                     Rhi::set_uniform(
                         program,
