@@ -1425,6 +1425,14 @@ target_include_directories(soundscape_test PRIVATE ../include ../src)
 target_link_libraries(soundscape_test PRIVATE gtest_main glm::glm entt nlohmann_json asset_import_test_support soundscape_test_support)
 luminumbra_configure_first_party_target(soundscape_test)
 
+add_executable(creature_pose_parity_test common/CreaturePoseParity_test.cpp)
+target_include_directories(creature_pose_parity_test PRIVATE ../include ../src)
+target_compile_definitions(creature_pose_parity_test PRIVATE
+    CREATURE_POSE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(creature_pose_parity_test PRIVATE
+    gtest_main luminumbra_common nlohmann_json)
+luminumbra_configure_first_party_target(creature_pose_parity_test)
+
 add_executable(diffuse_reverb_test audio/diffuse_reverb_test.cpp)
 target_include_directories(diffuse_reverb_test PRIVATE ../src)
 target_compile_definitions(diffuse_reverb_test PRIVATE
@@ -4044,6 +4052,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     # (CPU-only, GL-free, no audio device).
     environmental_audio_model_test
     diffuse_reverb_test
+    creature_pose_parity_test
     soundscape_test
     audio_loudness_spectral_regression_test
     sample_field_effect_test

@@ -25,10 +25,13 @@ import validate_glb  # noqa: E402
 
 GAIT_SCHEMA = "luminumbra.creature_visual.v1"
 REVIEW_SCHEMA = "luminumbra.creature_motion_review.v1"
+POSE_SCHEMA = "luminumbra.creature_pose_reference.v1"
+ROOT = Path(__file__).resolve().parents[2]
 TABLE = "data/common/creatures/presentation.json"
 MODELS = "data/models/creatures"
-# Near, mid and far (#2257). The importer's fourth level may not exceed the far limit.
-TRIANGLE_LIMITS = (12_000, 6_000, 2_000, 2_000)
+# Triangle limits per LOD are the importer's (validate_glb, mirrored by the runtime's SkinLod.h).
+MATERIALS = "data/common/physical_materials.json"
+BANKS = "data/audio"
 SAMPLE_RATE = 120.0
 STRIDES = 2
 STANCE_TOLERANCE_M = 0.02
@@ -75,6 +78,24 @@ def transform(m, p):
     return [m[i] * p[0] + m[4 + i] * p[1] + m[8 + i] * p[2] + m[12 + i] for i in range(3)]
 
 
+def unit(q):
+    length = math.sqrt(sum(x * x for x in q)) or 1.0
+    return [x / length for x in q]
+
+
+def slerp(a, b, u):
+    """Shortest-arc spherical interpolation, as the runtime plays LINEAR rotation keys."""
+    a, b = unit(a), unit(b)
+    dot = sum(x * y for x, y in zip(a, b))
+    if dot < 0:
+        b, dot = [-x for x in b], -dot
+    if dot > 0.9995:
+        return unit([x + (y - x) * u for x, y in zip(a, b)])
+    theta = math.acos(dot)
+    left, right = math.sin((1 - u) * theta), math.sin(u * theta)
+    return unit([(left * x + right * y) / math.sin(theta) for x, y in zip(a, b)])
+
+
 def sample_channel(times, values, mode, path, t):
     cubic = mode == "CUBICSPLINE"
     value = (lambda i: values[3 * i + 1]) if cubic else (lambda i: values[i])
@@ -94,9 +115,8 @@ def sample_channel(times, values, mode, path, t):
                       + (-2 * u3 + 3 * u2) * b[k] + (u3 - u2) * span * in_tangent[k]
                       for k in range(len(a))]
         else:
-            if path == "rotation" and sum(x * y for x, y in zip(a, b)) < 0:
-                b = [-x for x in b]
-            result = [a[k] + (b[k] - a[k]) * u for k in range(len(a))]
+            result = (slerp(a, b, u) if path == "rotation"
+                      else [a[k] + (b[k] - a[k]) * u for k in range(len(a))])
     if path == "rotation":
         length = math.sqrt(sum(x * x for x in result)) or 1.0
         result = [x / length for x in result]
@@ -235,9 +255,6 @@ def check_structure(path: Path, errors: Errors):
         errors.add("skeleton.missing", "the model has no skin")
     if checker.body_role not in ("creature", "mob"):
         errors.add("lod.role", "asset.extras.body_role must be 'creature' or 'mob'")
-    for level, (count, limit) in enumerate(zip(checker.body_triangles, TRIANGLE_LIMITS)):
-        if count > limit:
-            errors.add("lod.triangles", f"LOD{level} has {count} triangles, limit {limit}")
     materials = document.get("materials", [])
     used = {primitive.get("material") for mesh in document.get("meshes", [])
             for primitive in mesh.get("primitives", [])}
@@ -369,6 +386,43 @@ def check_feet(model, clip, speed, feet, bind, scale, proportions, errors: Error
                                         f"but declares a duty factor of {declared:.2f}")
 
 
+def handled_sounds(root: Path) -> set[str]:
+    """Events that a shipped sound bank can play."""
+    names = set()
+    for bank in sorted((root / BANKS).glob("*.bank.json")):
+        events = json.loads(bank.read_text(encoding="utf-8-sig")).get("events", {})
+        names.update(name for name, event in events.items() if event.get("files"))
+    return names
+
+
+def silent_surfaces(root: Path, sounds: set[str]) -> list[str]:
+    """Physical materials whose footstep response no bank can play."""
+    path = root / MATERIALS
+    if not path.is_file():
+        return ["<no material registry>"]
+    return [material["id"] for material in
+            json.loads(path.read_text(encoding="utf-8"))["materials"]
+            if material["audio"]["footstep"]["fallback"]["event"] not in sounds]
+
+
+def check_bindings(gait: dict, root: Path, errors: Errors, who: str):
+    """Every contact event needs a bank sound or the surfaces' footstep response."""
+    sounds = handled_sounds(root)
+    for name, foot in gait["feet"].items():
+        if not foot.get("events"):
+            continue
+        sound = foot.get("sound", gait.get("contact_sound"))
+        if not isinstance(sound, str) or not sound:
+            errors.add("contact.unhandled", f"{who} {name}: no 'contact_sound' handles its events")
+        elif sound == "surface":
+            silent = silent_surfaces(root, sounds)
+            if silent:
+                errors.add("contact.unhandled", f"{who} {name}: no footstep sound for "
+                                                f"surfaces {', '.join(silent)}")
+        elif sound not in sounds:
+            errors.add("contact.unhandled", f"{who} {name}: no sound bank plays '{sound}'")
+
+
 def check_species(model: Model, name: str, gait: dict, row: dict | None, errors: Errors):
     who = f"species '{name}'"
     row = row or {}
@@ -456,7 +510,7 @@ def read_json(path: Path, schema: str, rule: str, errors: Errors):
     return value
 
 
-def check_delivery(folder: Path, table: dict | None = None) -> list[str]:
+def check_delivery(folder: Path, table: dict | None = None, root: Path = ROOT) -> list[str]:
     """Every problem with one delivery folder; an empty list admits it."""
     errors = Errors()
     name = folder.name
@@ -490,7 +544,48 @@ def check_delivery(folder: Path, table: dict | None = None) -> list[str]:
                 errors.add("gait.species", f"species '{key}' must be an object")
                 continue
             check_species(model, key, entry, rows.get(key), errors)
+            feet = entry.get("feet")
+            if isinstance(feet, dict) and all(isinstance(foot, dict) for foot in feet.values()):
+                check_bindings({**entry, "feet": feet}, root, errors, f"species '{key}'")
     return errors
+
+
+def pose_reference(source: Path) -> dict:
+    """This gate's joint matrices at sampled times, for the runtime parity test."""
+    errors = Errors()
+    loaded = load_source(source, errors)
+    if loaded is None:
+        raise SystemExit("\n".join(errors))
+    checker = validate_glb.Validator(source, *loaded)
+    checker.validate()
+    model = Model(checker)
+
+    def rounded(values):
+        return [round(v, 6) for v in values]
+
+    half = math.sqrt(0.5)
+    probe = {"from": [0.0, 0.0, 0.0, 1.0], "to": [0.0, 0.0, half, half], "u": 0.25}
+    clips = {}
+    for name, (_, duration) in sorted(model.clips.items()):
+        # Thirteenths avoid key times and midpoints, where nlerp and slerp agree.
+        clips[name] = [{"time": round(duration * k / 13, 6),
+                        "palette": [rounded(m) for m in
+                                    model.palette(name, round(duration * k / 13, 6), {})]}
+                       for k in range(14)]
+    return {"schema": POSE_SCHEMA,
+            "joints": [model.nodes[n].get("name") for n in model.joints],
+            "slerp_probe": {**probe, "rotation":
+                            rounded(slerp(probe["from"], probe["to"], probe["u"]))},
+            "clips": clips}
+
+
+def placeholders(root: Path) -> list[str]:
+    """Stand-ins still carried unchanged; the gate admits them by content without checking them."""
+    base = root / MODELS
+    return [name for name, pinned in sorted(PLACEHOLDERS.items())
+            if (base / name / f"{name}.gltf").is_file() and
+            not (base / name / f"{name}.glb").exists() and
+            digest(base / name / f"{name}.gltf") == pinned]
 
 
 def check_repository(root: Path) -> list[str]:
@@ -507,13 +602,8 @@ def check_repository(root: Path) -> list[str]:
                 errors.add("table.path", f"model '{name}' {key} must be a file of "
                                          f"{MODELS}/{name}/, where this gate looks")
         names.add(name)
-    for name in sorted(names):
-        source = base / name / f"{name}.gltf"
-        if (name in PLACEHOLDERS and source.is_file() and
-                not (base / name / f"{name}.glb").exists() and
-                digest(source) == PLACEHOLDERS[name]):
-            continue
-        errors.extend(f"{name}: {line}" for line in check_delivery(base / name, table))
+    for name in sorted(names - set(placeholders(root))):
+        errors.extend(f"{name}: {line}" for line in check_delivery(base / name, table, root))
     return errors
 
 
@@ -522,9 +612,17 @@ def main(argv: list[str] | None = None) -> int:
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--repository", type=Path, help="check every creature model in a tree")
     group.add_argument("--delivery", type=Path, help="check one delivery folder")
+    group.add_argument("--pose-reference", type=Path, metavar="SOURCE",
+                       help="print a model's sampled joint matrices for the runtime parity test")
     parser.add_argument("--table", type=Path, help="presentation table to use with --delivery")
     args = parser.parse_args(argv)
+    if args.pose_reference:
+        print(json.dumps(pose_reference(args.pose_reference), separators=(",", ":")))
+        return 0
     if args.repository:
+        for name in placeholders(args.repository):
+            print(f"PLACEHOLDER: {MODELS}/{name} is a stand-in admitted by content hash only. "
+                  f"It has NOT passed the creature gate and is not a finished model.")
         errors = check_repository(args.repository)
     else:
         table = json.loads(args.table.read_text(encoding="utf-8")) if args.table else None

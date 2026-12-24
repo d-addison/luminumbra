@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -132,7 +134,7 @@ def gait():
     return {"schema": gate.GAIT_SCHEMA, "species": {"testling": {
         "source": "synthetic fixture", "profile": "ground", "speed_mps": SPEED,
         "speed_range_mps": [0.8, 1.2], "cadence_hz": [0.9, 1.1], "duty_factor": [0.55, 0.65],
-        "height_m": [0.4, 0.7],
+        "height_m": [0.4, 0.7], "contact_sound": "creature_grovestrider_footstep",
         "feet": {name: {"stance": [[offset, round((offset + DUTY) % 1.0, 4)]], "events": [offset]}
                  for name, (_, _, offset) in FEET.items()}}}}
 
@@ -182,10 +184,19 @@ class CreatureGateTest(unittest.TestCase):
         self.refused(self.deliver(model=document(extra_joints=124)), "skin.joint_limit")
 
     def test_triangle_limits(self):
-        for level in range(4):
+        limits = {0: 35000, 1: 21000, 2: 12250, 3: 5600}
+        self.assertEqual(self.deliver(model=document(triangles=limits)), [])
+        for level, rule in ((0, "skin.lod.triangles"), (1, "skin.lod.triangles"),
+                            (2, "skin.lod.triangles"), (3, "skin.lod.chain")):
             with self.subTest(level=level):
-                model = document(triangles={n: cap + (n == level) for n, cap in enumerate(gate.TRIANGLE_LIMITS)})
-                self.refused(self.deliver(model=model), "lod.triangles")
+                over = {**limits, level: limits[level] + 1}
+                self.refused(self.deliver(model=document(triangles=over)), rule)
+
+    def test_importer_and_runtime_share_the_creature_limits(self):
+        runtime = (ROOT / "src/luminumbra_common/animation/SkinLod.h").read_text(encoding="utf-8")
+        self.assertIn("role < 4 ? 50000 : 35000", runtime)
+        self.assertIn("role < 4 ? 8000 : 5600", runtime)
+        self.assertIn("{100, 60, 35, 20}", runtime)
 
     def test_missing_lod_material_and_clip(self):
         model = document()
@@ -261,6 +272,10 @@ class CreatureGateTest(unittest.TestCase):
         original = ROOT / gate.MODELS / "grovestrider" / "grovestrider.gltf"
         shutil.copy(original, source)
         self.deliver()
+        # The tree being checked supplies its own sound banks.
+        self.refused([line.split(": ", 1)[1] for line in gate.check_repository(self.root)],
+                     "contact.unhandled")
+        shutil.copytree(ROOT / gate.BANKS, self.root / gate.BANKS)
         self.assertEqual(gate.check_repository(self.root), [])
         source.write_bytes(original.read_bytes().replace(b"leg_fl", b"leg_xx"))
         self.assertTrue(any(line.startswith("grovestrider: ")
@@ -272,6 +287,39 @@ class CreatureGateTest(unittest.TestCase):
             "mesh": "data/models/other.lmesh"}}, "species": {}}))
         self.refused([line.split(": ", 1)[-1] if line.startswith("elsewhere") else line
                       for line in gate.check_repository(self.root)], "table.path")
+
+
+    def test_contact_event_nothing_handles(self):
+        self.refused(self.deliver(spec=self.species(contact_sound=None)), "contact.unhandled")
+        self.refused(self.deliver(spec=self.species(contact_sound="no_such_event")),
+                     "contact.unhandled")
+
+    def test_surface_response_handles_contacts(self):
+        self.assertEqual(self.deliver(spec=self.species(contact_sound="surface")), [])
+
+    def test_placeholder_is_announced(self):
+        run = subprocess.run(
+            [sys.executable, "-I", "-B", gate.__file__, "--repository", str(ROOT)],
+            capture_output=True, text=True, check=True)
+        self.assertIn("PLACEHOLDER: data/models/creatures/grovestrider", run.stdout)
+
+    def test_linear_rotation_is_slerp(self):
+        half = math.sqrt(0.5)
+        sampled = gate.slerp([0, 0, 0, 1], [0, 0, half, half], 0.25)
+        self.assertAlmostEqual(sampled[2], math.sin(math.radians(11.25)), places=9)
+
+    def test_committed_pose_reference_is_current(self):
+        committed = json.loads((ROOT / "test/fixtures/creatures/grovestrider_pose.json")
+                               .read_text(encoding="utf-8"))
+        fresh = gate.pose_reference(
+            ROOT / gate.MODELS / "grovestrider" / "grovestrider.gltf")
+        self.assertEqual(committed["joints"], fresh["joints"])
+        self.assertEqual(committed["clips"].keys(), fresh["clips"].keys())
+        for name, samples in fresh["clips"].items():
+            for old, new in zip(committed["clips"][name], samples, strict=True):
+                for a, b in zip(old["palette"], new["palette"], strict=True):
+                    for x, y in zip(a, b, strict=True):
+                        self.assertAlmostEqual(x, y, delta=2e-6)
 
 
 if __name__ == "__main__":

@@ -245,8 +245,9 @@ that the table draws with this model, using its scale, joint proportions and
 - one skin of at most 128 joints counting ancestors, exported as translation,
   rotation and scale, facing +Z with +Y up, in metres
 - `asset.extras.body_role` `creature` or `mob` and authored levels
-  `mesh.extras.body_lod` 0 to 3, with at most 12,000, 6,000, 2,000 and 2,000
-  triangles
+  `mesh.extras.body_lod` 0 to 3, with at most 35,000, 21,000, 12,250 and 7,000
+  triangles; a level 3 over 5,600 also needs a level 4 of at most 5,600 (the
+  importer's limits)
 - at most four influences per vertex, with weight sums within 0.0001 of one
 - one opaque or masked material with base colour and normal textures
 - looping clips named `idle` and `walk`, without root travel
@@ -259,6 +260,7 @@ that the table draws with this model, using its scale, joint proportions and
   "species": {
     "dusk_heron": {
       "source": "citation for the measurements below",
+      "contact_sound": "creature_grovestrider_footstep",
       "profile": "ground",
       "speed_mps": 1.0,
       "speed_range_mps": [0.8, 1.2],
@@ -277,7 +279,13 @@ that the table draws with this model, using its scale, joint proportions and
 Cadence counts strides per foot per second. `stance` windows and `events` are
 phases of the `walk` clip from 0 to 1, with one event where each window starts.
 `feet` names the joint that carries each foot's sole. `height_m` bounds the
-drawn height of the bind pose. A flyer uses `"profile": "flight"` with
+drawn height of the bind pose.
+
+Every contact event must be handled. `contact_sound` (or a foot's own `sound`)
+names an event with files in a `data/audio/*.bank.json` bank, or is `surface`,
+which uses the footstep response of the material stood on. `surface` needs every
+material in `data/common/physical_materials.json` to have a footstep fallback
+that a bank can play. The runtime does not yet play creature contact events. A flyer uses `"profile": "flight"` with
 `beats_per_cycle` in place of `duty_factor` and `feet`; its `walk` clip is the
 wingbeat.
 
