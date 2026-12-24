@@ -506,6 +506,60 @@ TEST_P(TerrainEditCollision, LoadedSurfaceHeightFollowsEditsWithoutReadingSaves)
     EXPECT_EQ(reads, 1u);
 }
 
+TEST(LoadedSurfaceHeight, IsEmptyOverGeneratedOpeningsUntilTheyAreFilled) {
+    TerrainGenParams params = Luminumbra::Test::SyntheticTerrainParams();
+    params.surface_sampling_revision = Luminumbra::Systems::kClimateTerrainRevision;
+    params.surface_breaks_enabled = true;
+    params.surface_break_density = 1.0f;
+    SHIELD_WorldSystem world(nullptr, nullptr, params, 4242);
+    int shafts = 0;
+    int funnels = 0;
+    for (int cell = 0; cell < 24; ++cell) {
+        const auto opening = world.SurfaceBreakInCell(cell, 0);
+        ASSERT_TRUE(opening.found);
+        ++(opening.shaft ? shafts : funnels);
+        const int cx = static_cast<int>(std::lround(opening.x));
+        const int cz = static_cast<int>(std::lround(opening.z));
+        EXPECT_FALSE(world.LoadedSurfaceHeightAt(cx, cz)) << cell;
+        int grounded = 0;
+        const int reach = static_cast<int>(opening.radius) + 4;
+        for (int dx = -reach; dx <= reach; ++dx) {
+            const auto x = static_cast<float>(cx + dx);
+            const auto z = static_cast<float>(cz);
+            const float height = world.GetTerrainHeightAt(x, z);
+            const bool open = world.get_density_at({x, height - 0.5f, z}) >= 0.0f;
+            const auto loaded = world.LoadedSurfaceHeightAt(cx + dx, cz);
+            EXPECT_EQ(loaded.has_value(), !open) << cell << ' ' << dx;
+            if (loaded) {
+                EXPECT_EQ(*loaded, height);
+                ++grounded;
+            }
+        }
+        EXPECT_GT(grounded, 0) << "ground beside the mouth keeps its height";
+    }
+    EXPECT_GT(shafts, 0);
+    EXPECT_GT(funnels, 0);
+
+    // A player fills the mouth: the loaded ground carries effects again.
+    const auto opening = world.SurfaceBreakInCell(0, 0);
+    const int x = static_cast<int>(std::lround(opening.x));
+    const int z = static_cast<int>(std::lround(opening.z));
+    const auto layer = [](float value) {
+        return static_cast<int>(std::floor(value / 16.0f));
+    };
+    const int y = layer(world.GetTerrainHeightAt(opening.x, opening.z)) + 1;
+    const auto floor_y = static_cast<float>(y * 16 + 8);
+    auto fill = MakeFlatFloorChunk({layer(static_cast<float>(x)), y, layer(static_cast<float>(z))},
+                                   floor_y);
+    fill->sdf_data.resize(17 * 17 * 17);
+    for (std::size_t i = 0; i < fill->sdf_data.size(); ++i)
+        fill->sdf_data[i] = static_cast<float>(i / 17 % 17) - 8.5f;
+    fill->mark_sdf_loaded_or_edited();
+    ASSERT_TRUE(world.adopt_streamed_chunk(fill));
+    ASSERT_TRUE(world.LoadedSurfaceHeightAt(x, z));
+    EXPECT_FLOAT_EQ(*world.LoadedSurfaceHeightAt(x, z), floor_y + 0.5f);
+}
+
 TEST_P(TerrainEditCollision, ColdInventoryAllocatesProjectionSamplesOnlyWhenQueried) {
     // Use a fresh world so resident fixture data cannot hide cold allocations.
     auto cold = std::make_unique<SHIELD_WorldSystem>(nullptr, nullptr, world->get_params(), 4242);

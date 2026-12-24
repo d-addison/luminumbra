@@ -635,7 +635,8 @@ public:
     std::optional<ResidentWater> ResidentWaterAt(float world_x, float world_z) const;
     // Owner-thread presentation query: highest solid terrain at a whole-metre
     // corner, including edits. Reads memory only; empty while the column has
-    // saved edits that are not loaded or an incomplete lattice.
+    // saved edits that are not loaded or an incomplete lattice, and over the
+    // mouth of a generated cave, sinkhole or cenote (collision still covers it).
     std::optional<float> LoadedSurfaceHeightAt(i32 world_x, i32 world_z) const;
     // Owner-thread, read-only volume query for presentation. Uses resident water
     // beds/depths (including edits and rainfall), with worldgen fallback before
