@@ -706,11 +706,40 @@ constexpr float kBushSpray = .50f;
 // as it is tall, and leaves spread over all of it lie on the ground like a mat.
 constexpr float kBushWidth = .72f;
 
+// One rounded mass of leaves. A bush is a few of them grown together, so its outline has
+// shoulders and dents, not the clipped dome of a hedge.
+struct BushMass {
+    glm::vec3 center, radius;
+};
+
+// How far the leaves reach from the heart in one direction, and the mass that ends there.
+std::pair<float, std::size_t>
+BushReach(std::span<const BushMass> masses, const glm::vec3& heart, const glm::vec3& way) {
+    std::pair<float, std::size_t> best{0.f, 0};
+    for (std::size_t i = 0; i < masses.size(); ++i) {
+        const auto d = way / masses[i].radius;
+        const auto o = (heart - masses[i].center) / masses[i].radius;
+        const float a = glm::dot(d, d), b = glm::dot(o, d);
+        const float root = b * b - a * (glm::dot(o, o) - 1);
+        if (root <= 0)
+            continue;
+        const float reach = (dm::Sqrt(root) - b) / a;
+        if (reach > best.first)
+            best = {reach, i};
+    }
+    return best;
+}
+
 // One spray on the body of a bush. It climbs the side with its face outwards. The normals are
-// those of the round body, so the whole bush takes the sun as one volume.
-Spray BushSpray(const glm::vec3& middle, const glm::vec3& out, const glm::vec3& heart, Rng& rng) {
+// those of its rounded mass: the crown takes the sun, and the skirt and the dents stay deeper.
+Spray BushSpray(const glm::vec3& middle,
+                const glm::vec3& out,
+                const glm::vec3& heart,
+                float height,
+                bool loose,
+                Rng& rng) {
     const auto across = glm::normalize(glm::cross(kUp, Level(out)));
-    const float splay = rng.next_range(-.10f, .34f);
+    const float splay = loose ? rng.next_range(.5f, .9f) : rng.next_range(-.10f, .34f);
     const float lean = rng.next_range(-.7f, .7f);
     const auto y = glm::normalize(glm::cross(out, across) + across * lean + out * splay);
     const auto facing = glm::normalize(out - y * glm::dot(out, y));
@@ -724,8 +753,8 @@ Spray BushSpray(const glm::vec3& middle, const glm::vec3& out, const glm::vec3& 
     for (std::size_t k = 0; k < corner.size(); ++k) {
         const auto& c = corner[k];
         spray.position[k] = middle + (y * c.y + x * c.x + facing * c.z) * size;
-        spray.normal[k] =
-            glm::normalize(glm::normalize(spray.position[k] - heart) + facing * .4f + kUp * .5f);
+        spray.normal[k] = glm::normalize(glm::normalize(spray.position[k] - heart) + facing * .35f +
+                                         kUp * glm::mix(.27f, .46f, height));
     }
     return spray;
 }
@@ -739,14 +768,30 @@ std::array<MeshPayload, kBushMeshLevels> GenerateBush(std::span<const BushLobe> 
     std::array<MeshPayload, kBushMeshLevels> levels;
     if (lobes.empty())
         return levels;
-    // One raised, rounded body that stands on the soil. The lobes only swell its sides.
+    // One raised body that stands on the soil. The lobes only swell its sides.
+    auto rng = Rng::seeded(kBushStream, seed);
     const float floor = std::min(lo.y, 0.f);
     const float tall = hi.y - std::max(lo.y, 0.f);
-    const glm::vec3 half(
-        .5f * kBushWidth * (hi.x - lo.x), .62f * tall, .5f * kBushWidth * (hi.z - lo.z));
+    const float wide = .5f * kBushWidth * rng.next_range(.86f, 1.f);
+    const float deep = .5f * kBushWidth * rng.next_range(.86f, 1.f);
+    const glm::vec3 half(wide * (hi.x - lo.x), .62f * tall, deep * (hi.z - lo.z));
     const glm::vec3 heart((lo.x + hi.x) * .5f, hi.y - half.y, (lo.z + hi.z) * .5f);
 
-    auto rng = Rng::seeded(kBushStream, seed);
+    // A core that closes every side, and smaller masses around it at uneven heights.
+    std::vector<BushMass> masses{{heart - glm::vec3(0, half.y * .10f, 0), half * .70f}};
+    const std::size_t shoulders = 3 + seed % 3;
+    const float first = rng.next_range(0.f, 6.2831853f);
+    for (std::size_t i = 0; i < shoulders; ++i) {
+        const float turn = first + (static_cast<float>(i) + rng.next_range(-.25f, .25f)) *
+                                       6.2831853f / static_cast<float>(shoulders);
+        const float size = rng.next_range(.44f, .60f);
+        const float rise = i == 0 ? .42f : rng.next_range(-.42f, .20f);
+        const float away = i == 0 ? .22f : .98f - size;
+        masses.push_back(
+            {heart + half * glm::vec3(dm::Cos(turn) * away, rise, dm::Sin(turn) * away),
+             half * glm::vec3(size, size * rng.next_range(.95f, 1.2f), size)});
+    }
+
     std::vector<Spray> sprays;
     sprays.reserve(kBushSprays[0]);
     for (std::size_t i = 0; i < kBushSprays[0]; ++i) {
@@ -765,10 +810,18 @@ std::array<MeshPayload, kBushMeshLevels> GenerateBush(std::span<const BushLobe> 
             if (reach > 1e-6f)
                 swell = std::max(swell, glm::dot(round, to) / dm::Sqrt(reach));
         }
-        const float depth = rng.next_range(.64f, .90f) + .14f * swell;
-        sprays.push_back(BushSpray(heart + round * half * depth,
-                                   glm::normalize(round / half),
-                                   heart - glm::vec3(0, half.y * .5f, 0),
+        // Some sprays stand clear of the body and break its edge.
+        const bool loose = i % 6 == 3;
+        const auto way = round * half;
+        const auto [reach, mass] = BushReach(masses, heart, way);
+        const float depth = loose ? rng.next_range(1.06f, 1.22f) : rng.next_range(.86f, .98f);
+        const auto middle = heart + way * (reach * depth + .06f * swell);
+        const auto& body = masses[mass];
+        sprays.push_back(BushSpray(middle,
+                                   glm::normalize((middle - body.center) / body.radius / half),
+                                   body.center - glm::vec3(0, body.radius.y * .6f, 0),
+                                   glm::clamp((middle.y - floor) / (hi.y - floor), 0.f, 1.f),
+                                   loose,
                                    rng));
     }
 

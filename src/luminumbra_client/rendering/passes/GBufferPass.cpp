@@ -1894,7 +1894,8 @@ void GBufferPass::build_static_prop_cache(entt::registry& registry,
         auto endsWith = [&](const char* suf, std::size_t n) {
             return bp.size() >= n && bp.compare(bp.size() - n, n, suf) == 0;
         };
-        if (endsWith("_leaf", 5)) {
+        // Bushes wear the tree leaves' texture, so they need the trees' colours as well.
+        if (endsWith("_leaf", 5) || bp.starts_with("procgen://bush_")) {
             const float h = hash01(transform.position, 0.0f);
             const float b = 0.70f + 0.30f * hash01(transform.position, 11.3f);
             tint =

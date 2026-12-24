@@ -432,12 +432,75 @@ TEST(GeneratedBushes, HaveARoundedBodyThatIsClosedOnEverySide) {
                 const float area = glm::length(glm::cross(b - a, c - a));
                 const auto at = ((a + b + c) / 3.f - middle) / size;
                 const float turn = std::atan2(at.z, at.x) / 6.2831854f + .5f;
-                sector[std::min(5, static_cast<int>(turn * 6)) + (at.y > 0 ? 6 : 0)] += area;
+                sector[std::min<std::size_t>(5, static_cast<std::size_t>(turn * 6)) +
+                       (at.y > 0 ? 6u : 0u)] += area;
                 all += area;
             }
             const float least = *std::min_element(sector.begin(), sector.end()) / all;
             EXPECT_GT(least, level == 0 ? .03f : .008f) << p << " level " << level << ": open side";
         }
+}
+
+// A dome fills its own hull like a clipped hedge. Shoulders, dents and loose sprays do not.
+TEST(GeneratedBushes, HaveAnUnevenOutlineAndTheColoursOfTheTrees) {
+    const auto turns = [](glm::vec2 a, glm::vec2 b, glm::vec2 c) {
+        return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+    };
+    for (std::size_t p = 0; p < Bushes().size(); ++p) {
+        const auto& mesh = Bushes()[p][0];
+        float filled = 0;
+        for (int view = 0; view < 8; ++view) {
+            const float angle = static_cast<float>(view) * .3927f;
+            std::vector<glm::vec2> points;
+            glm::vec2 lo(1e9f), hi(-1e9f);
+            for (const auto& v : mesh.vertices) {
+                points.push_back({v.pos.x * std::cos(angle) + v.pos.z * std::sin(angle), v.pos.y});
+                lo = glm::min(lo, points.back());
+                hi = glm::max(hi, points.back());
+            }
+            constexpr int cells = 120;
+            const auto cell = (hi - lo) / static_cast<float>(cells);
+            int covered = 0;
+            for (int at = 0; at < cells * cells; ++at) {
+                const auto q = lo + cell * glm::vec2(at % cells + .5f, at / cells + .5f);
+                for (std::size_t i = 0; i < mesh.indices.size(); i += 3) {
+                    const auto a = points[mesh.indices[i]], b = points[mesh.indices[i + 1]],
+                               c = points[mesh.indices[i + 2]];
+                    const float e = turns(a, b, q), f = turns(b, c, q), g = turns(c, a, q);
+                    if ((e >= 0 && f >= 0 && g >= 0) || (e <= 0 && f <= 0 && g <= 0)) {
+                        ++covered;
+                        break;
+                    }
+                }
+            }
+            std::sort(points.begin(), points.end(), [](glm::vec2 a, glm::vec2 b) {
+                return a.x < b.x || (a.x == b.x && a.y < b.y);
+            });
+            std::vector<glm::vec2> hull;
+            for (int side = 0; side < 2; ++side) {
+                const auto start = hull.size();
+                for (const auto& q : points) {
+                    while (hull.size() >= start + 2 &&
+                           turns(hull[hull.size() - 2], hull.back(), q) <= 0)
+                        hull.pop_back();
+                    hull.push_back(q);
+                }
+                hull.pop_back();
+                std::reverse(points.begin(), points.end());
+            }
+            float area = 0;
+            for (std::size_t i = 0; i < hull.size(); ++i)
+                area += .5f * turns({0, 0}, hull[i], hull[(i + 1) % hull.size()]);
+            filled += static_cast<float>(covered) * cell.x * cell.y / area / 8;
+        }
+        EXPECT_LT(filled, .89f) << p << ": as smooth as a clipped ball";
+    }
+    // Without the tint of the tree leaves the same texture is lime green on a bush.
+    std::ifstream in(std::string(LUMINUMBRA_SOURCE_ROOT) +
+                     "/src/luminumbra_client/rendering/passes/GBufferPass.cpp");
+    const std::string pass(std::istreambuf_iterator<char>(in), {});
+    EXPECT_NE(pass.find("endsWith(\"_leaf\", 5) || bp.starts_with(\"procgen://bush_\")"),
+              std::string::npos);
 }
 
 // The normals belong to the round body: from any side, leaves face up and outwards.
