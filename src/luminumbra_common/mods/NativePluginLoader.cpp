@@ -528,6 +528,38 @@ struct NativePluginLoader::State {
 NativePluginLoader::NativePluginLoader() = default;
 NativePluginLoader::~NativePluginLoader() = default;
 
+NativePluginResult
+NativePluginLoader::load_signed_package(const std::filesystem::path& package_root,
+                                        std::string_view library,
+                                        std::span<const SignerPublicKey> trusted_keys,
+                                        bool trust_granted,
+                                        const LumHostApi& host,
+                                        const NativePluginPolicy& policy) {
+    if (!trust_granted) {
+        return NativePluginResult::Untrusted;
+    }
+    if (m_state) {
+        return NativePluginResult::AlreadyLoaded;
+    }
+    const auto package = VerifyPackage(package_root, trusted_keys);
+    if (package.state != SignatureState::Trusted) {
+        return NativePluginResult::SignatureRefused;
+    }
+    const auto file = std::find_if(package.files.begin(),
+                                   package.files.end(),
+                                   [library](const auto& entry) { return entry.path == library; });
+    if (file == package.files.end()) {
+        return NativePluginResult::FileRefused;
+    }
+    // load() maps exactly the bytes that match this signed digest, so replacing the
+    // library after the check above is refused as well.
+    return load(package_root / Filesystem::PathFromUtf8(library),
+                file->sha256,
+                trust_granted,
+                host,
+                policy);
+}
+
 NativePluginResult NativePluginLoader::load(const std::filesystem::path& path,
                                             std::string_view expected_sha256,
                                             bool trust_granted,

@@ -106,6 +106,7 @@ set(COMMON_SOURCES
     # Mods
     ${CMAKE_CURRENT_LIST_DIR}/mods/ModManifest.cpp
     ${CMAKE_CURRENT_LIST_DIR}/mods/ModDependencySolver.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/mods/ModSignature.cpp
     ${CMAKE_CURRENT_LIST_DIR}/mods/PropMods.cpp
 
     # Net

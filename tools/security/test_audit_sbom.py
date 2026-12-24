@@ -32,6 +32,7 @@ COPIED_FILES = (
     "vendor/basisu/LICENSES/Zstandard.txt",
     "vendor/basisu/basisu-v1_60-source.json",
     "vendor/cgltf/cgltf.h",
+    "vendor/monocypher/monocypher.c",
     "vendor/fastnoise/LICENSE",
     "vendor/fastnoise/CMakeLists.txt",
     "vendor/renderdoc/renderdoc_app.h",
