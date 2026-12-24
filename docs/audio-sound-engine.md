@@ -57,8 +57,8 @@ engine has an event, the older recording for it stays silent, so nothing plays t
 
 The names of player cues come from `BodySoundEvents.h`, with `_` in place of `.`. Surface
 events come from `data/common/physical_materials.json`. A surface without a material there
-makes no engine sound and is logged once as `Sound left out`. Grass, deepslate and lumin
-crystal have none yet.
+makes no engine sound and is logged once as `Sound left out`. Every
+terrain surface has one; the values for grass, deepslate and lumin crystal are estimates.
 
 ## Event file
 

@@ -164,7 +164,7 @@ TEST(WorldSounds, EveryBodyEventAsksForAValidEventName) {
         EXPECT_TRUE(library.Find(name)) << name;
 }
 
-TEST(WorldSounds, GroundMaterialsPlayDryAndWetOrAreReported) {
+TEST(WorldSounds, GroundMaterialsPlayDryAndWetAndAnUnknownOneIsReported) {
     std::set<std::string> steps;
     for (const auto& material : Materials().Materials())
         steps.insert(material.footstep.event);
@@ -190,12 +190,17 @@ TEST(WorldSounds, GroundMaterialsPlayDryAndWetOrAreReported) {
             EXPECT_EQ(mixer.Counters().started, started + 1) << id;
             EXPECT_TRUE(Heard(mixer, 60).contains(Materials().Find(id)->footstep.event)) << id;
         }
-    // These terrain surfaces have no entry in physical_materials.json yet.
-    // Shorten this list when they get one; never add to it.
-    const std::set<std::string> known_gaps{"deepslate", "grass", "lumin_crystal"};
-    EXPECT_EQ(silent, known_gaps);
-    EXPECT_EQ(gaps.UnknownMaterials(), known_gaps);
-    EXPECT_EQ(gaps.TakeNew().size(), known_gaps.size()); // Once each, not per step.
+    EXPECT_EQ(silent, std::set<std::string>{});
+    // A surface without an entry is silent and named once, not replaced.
+    for (int step = 0; step < 2; ++step)
+        EXPECT_FALSE(SendWorldSound(&mixer,
+                                    &Materials(),
+                                    BodyEventSounds(Event(body::BodySoundKind::Footstep),
+                                                    {"no_such_surface", 0.0f},
+                                                    kAt)[0],
+                                    gaps));
+    EXPECT_EQ(gaps.UnknownMaterials(), std::set<std::string>{"no_such_surface"});
+    EXPECT_EQ(gaps.TakeNew().size(), 1u);
     EXPECT_TRUE(gaps.TakeNew().empty());
     EXPECT_TRUE(GroundMaterialId(MaterialType::Air).empty());
 }

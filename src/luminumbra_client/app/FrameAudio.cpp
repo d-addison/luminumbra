@@ -6,7 +6,6 @@
 #include "audio/IAudioManager.h"
 #include "audio/WorldSounds.h"
 #include "core/Log.h"
-#include "game/WildlifePresentation.h"
 #include "luminumbra_common/body/BodySoundEvents.h"
 #include "luminumbra_common/components/CombustionComponents.h"
 #include "luminumbra_common/components/CoreComponents.h"
