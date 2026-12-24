@@ -48,16 +48,23 @@ SmokeRunResult RunSmokeOnce(const ServerCliOptions& options, const char* run_lab
     if (session->SimulationHostIntegrationEnabled() && runner.Avatars().empty() &&
         !options.regional_cadence_workload) {
         const auto& anchor = runner.SimulationSmokeAnchor();
-        if (!anchor || result.ticks.ticks_executed == 0 ||
-            session->SimulationSmokeWetRegionSeamPairs(*anchor) == 0) {
+        // A run that already stopped keeps its own reason.
+        if (!result.ticks.region_fault &&
+            (!anchor || result.ticks.ticks_executed == 0 ||
+             session->SimulationSmokeWetRegionSeamPairs(*anchor) == 0)) {
             result.ticks.region_fault = true;
             result.ticks.region_fault_message =
                 "Simulation smoke produced no wet region seam pairs";
         }
     }
     if (result.ticks.region_fault || result.ticks.ticks_executed != options.ticks) {
-        LUMINUMBRA_CORE_ERROR(
-            "Smoke {}: incomplete run at tick {}", run_label, result.ticks.ticks_executed);
+        LUMINUMBRA_CORE_ERROR("Smoke {}: incomplete run at tick {} of {}: {}",
+                              run_label,
+                              result.ticks.ticks_executed,
+                              options.ticks,
+                              result.ticks.region_fault_message.empty()
+                                  ? "tick preparation was refused until its retries ran out"
+                                  : result.ticks.region_fault_message);
         const fs::path incomplete_save_dir = runner.Session()->GetWorldSaveDir();
         runner.Shutdown(&result.shutdown_save);
         if (!incomplete_save_dir.empty()) {

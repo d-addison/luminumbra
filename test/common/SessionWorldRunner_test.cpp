@@ -213,6 +213,28 @@ TEST_F(SessionWorldRunnerTest, AGuestJoinsAWorldWithTheShippedFounders) {
     ExpectSameTraces(8);
 }
 
+// The smoke watches water across a region seam. Founders must not move an unattended
+// host to its spawn point instead, and the fixed animals beside them need identities.
+TEST_F(SessionWorldRunnerTest, AnUnattendedSmokeKeepsItsWaterSeamBesideFounders) {
+    ShipFounders();
+    auto config = Config();
+    config.simulation_smoke = true;
+    config.ecology_roster = true;
+    config.planted_roster = true;
+    host = std::make_unique<ServerWorldRunner>(std::move(config));
+    ASSERT_TRUE(host->Boot()) << host->GetBootError();
+    ASSERT_NE(host->Session()->GetDistantPolicy(), nullptr);
+    ASSERT_TRUE(host->Session()->GetDistantPolicy()->Founders().has_value());
+    const auto seam = host->SimulationSmokeAnchor();
+    ASSERT_TRUE(seam.has_value());
+    const auto report = host->RunFixedTicks(30);
+    EXPECT_FALSE(report.region_fault) << report.region_fault_message;
+    EXPECT_EQ(report.ticks_executed, 30u);
+    if (seam) {
+        EXPECT_GT(host->Session()->SimulationSmokeWetRegionSeamPairs(*seam), 0);
+    }
+}
+
 // A new host process knows no memberships. The avatars that its saved world still holds
 // leave, and the old credential is refused.
 TEST_F(SessionWorldRunnerTest, ARestartedHostStartsWithoutTheOldGuests) {
