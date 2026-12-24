@@ -11,6 +11,7 @@ namespace body = luminumbra::body;
 namespace {
 // Each input repeats earlier commands, so that one lost input does not lose an edge.
 constexpr std::size_t kRepeatedCommands = 3;
+constexpr std::size_t kWaitingLooks = 256;
 } // namespace
 
 SessionGuest::SessionGuest(ServerWorldRunnerConfig world, std::filesystem::path scratch_parent)
@@ -158,6 +159,8 @@ body::IntentCapture* SessionGuest::Input() {
         entry->ledger.state().session_epoch != epoch()) {
         m_input.reset();
         m_wish.reset();
+        m_look = {};
+        m_looks.clear();
         return nullptr;
     }
     const auto& state = entry->ledger.state();
@@ -173,6 +176,8 @@ body::IntentCapture* SessionGuest::Input() {
         m_inputControl = state.control_epoch;
         m_inputTick = 0;
         m_sent.clear();
+        m_look = {};
+        m_looks.clear();
     }
     return &*m_input;
 }
@@ -189,7 +194,24 @@ bool SessionGuest::Act(const body::PollInput& poll) {
     if (!input)
         return false;
     m_wish.reset();
-    return input->Capture(poll).refused.empty();
+    return Capture(*input, poll);
+}
+
+bool SessionGuest::Capture(body::IntentCapture& input, const body::PollInput& poll) {
+    m_look.yaw += poll.look_yaw;
+    m_look.pitch += poll.look_pitch;
+    return input.Capture(poll).refused.empty();
+}
+
+SessionGuest::Look SessionGuest::unapplied_look() const {
+    auto sum = m_look;
+    const auto* entry = body();
+    for (const auto& sent : m_looks)
+        if (entry && sent.sequence > entry->ledger.state().ledger.last_command_sequence) {
+            sum.yaw += sent.look.yaw;
+            sum.pitch += sent.look.pitch;
+        }
+    return sum;
 }
 
 // One command per tick of the world, for the tick after it. The host is already further, and
@@ -220,14 +242,23 @@ void SessionGuest::SendInput() {
         }
     }
     if (m_wish)
-        (void)input->Capture(
-            ServerWorldRunner::SessionWalk(ledger.state(), (*m_wish)[0], (*m_wish)[1]));
+        (void)Capture(*input,
+                      ServerWorldRunner::SessionWalk(ledger.state(), (*m_wish)[0], (*m_wish)[1]));
     const auto sealed = input->Seal(tick + 1, 1);
     if (sealed.commands.size() != 1)
         return;
     if (m_sent.size() == kRepeatedCommands)
         m_sent.erase(m_sent.begin());
     m_sent.push_back(sealed.commands.front());
+    const auto& command = m_sent.back();
+    m_look.yaw -= command.look_yaw;
+    m_look.pitch -= command.look_pitch;
+    std::erase_if(m_looks, [&ledger](const SentLook& sent) {
+        return sent.sequence <= ledger.state().ledger.last_command_sequence;
+    });
+    // A host that never applies them would let this grow.
+    if (m_looks.size() < kWaitingLooks && (command.look_yaw || command.look_pitch))
+        m_looks.push_back({command.command_sequence, {command.look_yaw, command.look_pitch}});
     (void)m_join->SendInput(ServerWorldRunner::EncodeSessionInput(m_sent));
     if (prediction)
         (void)prediction->RecordInput(m_sent.back());

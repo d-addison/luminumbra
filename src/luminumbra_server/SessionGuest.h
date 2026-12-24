@@ -47,6 +47,13 @@ public:
     // Look and edges count once. False while the player is not active, or when the body does
     // not take one of the edges.
     bool Act(const luminumbra::body::PollInput& poll);
+    struct Look {
+        std::int32_t yaw = 0;
+        std::int32_t pitch = 0;
+    };
+    // The look of Act, in 1/256 degree, that body() has not turned by yet. A view adds it so
+    // that turning does not wait for the host.
+    [[nodiscard]] Look unapplied_look() const;
     // The player's body as of completed_tick(). Null while the player has none.
     [[nodiscard]] const luminumbra::body::BodyEntry* body() const;
     // Kept over reconnects. Net::SessionJoinClient resets it with every new epoch. Poll
@@ -122,6 +129,7 @@ private:
     // Input for the epochs that the body has now. Null while the player is not active.
     [[nodiscard]] luminumbra::body::IntentCapture* Input();
     void SendInput();
+    bool Capture(luminumbra::body::IntentCapture& input, const luminumbra::body::PollInput& poll);
 
     ServerWorldRunnerConfig m_config;
     std::filesystem::path m_scratch;
@@ -137,6 +145,13 @@ private:
     std::uint64_t m_inputTick = 0;
     std::optional<std::array<float, 2>> m_wish;
     std::vector<luminumbra::body::BodyIntentV1> m_sent;
+    // Captured but not sealed, and sealed but not in the body's state yet.
+    Look m_look;
+    struct SentLook {
+        std::uint32_t sequence;
+        Look look;
+    };
+    std::vector<SentLook> m_looks;
     std::string m_error;
     std::uint32_t m_restores = 0;
 };

@@ -356,6 +356,48 @@ TEST_F(SessionWorldRunnerTest, APredictionFollowsTheBodyOfItsPlayer) {
     ExpectSameTraces(5);
 }
 
+TEST_F(SessionWorldRunnerTest, AViewCanTurnBeforeTheHostDoes) {
+    ASSERT_NO_FATAL_FAILURE(Host(Config()));
+    ASSERT_NO_FATAL_FAILURE(Connect());
+    ASSERT_NO_FATAL_FAILURE(UntilActive());
+    // Without Steps, which walks and so turns the body itself.
+    const auto step = [this] {
+        const auto report = host->RunFixedTicks(1);
+        ASSERT_FALSE(report.region_fault) << report.region_fault_message;
+        link->Advance();
+        guest->Poll();
+    };
+    luminumbra::body::PollInput still;
+    const auto settled = [this] {
+        const auto look = guest->unapplied_look();
+        return look.yaw == 0 && look.pitch == 0;
+    };
+    ASSERT_TRUE(guest->Act(still));
+    for (int i = 0; i < 60; ++i)
+        ASSERT_NO_FATAL_FAILURE(step());
+    ASSERT_TRUE(settled());
+    const auto before = guest->body()->ledger.state();
+
+    auto turn = still;
+    turn.look_yaw = 700;
+    turn.look_pitch = -300;
+    ASSERT_TRUE(guest->Act(turn));
+    EXPECT_EQ(guest->unapplied_look().yaw, 700);
+    ASSERT_TRUE(guest->Act(still));
+    int waited = 0;
+    for (; waited < 60 && !settled(); ++waited) {
+        // The body and what it still has to turn by always add up to what the player did.
+        const auto look = guest->unapplied_look();
+        const auto& state = guest->body()->ledger.state();
+        EXPECT_EQ((state.yaw + look.yaw - before.yaw - 700) % (360 * 256), 0);
+        EXPECT_EQ(state.pitch + look.pitch, before.pitch - 300);
+        ASSERT_NO_FATAL_FAILURE(step());
+    }
+    EXPECT_GT(waited, 0);
+    EXPECT_TRUE(settled());
+    EXPECT_EQ(guest->body()->ledger.state().pitch, before.pitch - 300);
+}
+
 TEST_F(SessionWorldRunnerTest, AHostNeedsNoPlayerOfItsOwn) {
     auto config = Config();
     config.avatar_count = 0;
