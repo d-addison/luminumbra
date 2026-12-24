@@ -223,6 +223,41 @@ TEST(LocalPlayerCollision, LowerSphereSupportsWalkingOnFortyFiveDegreeSlope) {
     physics.shutdown();
 }
 
+// The game puts a creature back to its saved state before each step. A creature whose body
+// was just made again, as after a reload, must take exactly the same path.
+TEST(CreatureAvatar, ReloadedCreatureFollowsTheGroundLikeAKeptOne) {
+    for (const float grade : {0.0f, 0.3f, -0.3f, 0.7f}) {
+        SCOPED_TRACE(grade);
+        PhysicsSystem physics;
+        physics.startup();
+        auto ramp = MakeRamp(grade);
+        ASSERT_TRUE(physics.add_chunk_collision(*ramp));
+        glm::vec3 position{8.0f, 8.5f, 8.25f};
+        glm::vec3 velocity{0.0f};
+        bool grounded = false;
+        const auto kept = physics.create_creature_avatar(position, velocity, grounded);
+        int walked = 0;
+        for (int tick = 0; tick < 90; ++tick) {
+            SCOPED_TRACE(tick);
+            const glm::vec2 wish{tick < 30 ? 0.0f : -2.0f, tick < 30 ? 0.0f : 0.5f};
+            physics.reset_creature_avatar(kept, position, velocity, grounded);
+            const auto loaded = physics.create_creature_avatar(position, velocity, grounded);
+            physics.step_creature_avatar(kept, wish, 1.0f / 30.0f);
+            physics.step_creature_avatar(loaded, wish, 1.0f / 30.0f);
+            ASSERT_EQ(physics.get_avatar_position(kept), physics.get_avatar_position(loaded));
+            ASSERT_EQ(physics.get_avatar_velocity(kept), physics.get_avatar_velocity(loaded));
+            ASSERT_EQ(physics.is_avatar_grounded(kept), physics.is_avatar_grounded(loaded));
+            physics.remove_avatar_character(loaded);
+            position = physics.get_avatar_position(kept);
+            velocity = physics.get_avatar_velocity(kept);
+            grounded = physics.is_avatar_grounded(kept);
+            walked += tick >= 30 && grounded;
+        }
+        EXPECT_GT(walked, 50);
+        physics.shutdown();
+    }
+}
+
 namespace {
 class WalkingCapsule : public testing::TestWithParam<int> {
 protected:
