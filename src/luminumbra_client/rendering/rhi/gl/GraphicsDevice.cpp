@@ -778,19 +778,22 @@ private:
     }
 };
 // Null means OpenGL. Render thread only, like the device itself.
-Device* scoped_device = nullptr;
+Device*& scoped_device() {
+    static Device* device = nullptr;
+    return device;
+}
 } // namespace
 Device& current_device() {
     static GlDevice device;
-    return scoped_device ? *scoped_device : device;
+    return scoped_device() ? *scoped_device() : device;
 }
 DeviceScope::DeviceScope(Device& device)
-    : previous_(std::exchange(scoped_device, &device)) {
+    : previous_(std::exchange(scoped_device(), &device)) {
     exchange_uniform_receiver(device.uniforms());
     PassResources::use(device.resources());
 }
 DeviceScope::~DeviceScope() {
-    scoped_device = previous_;
+    scoped_device() = previous_;
     exchange_uniform_receiver(previous_ ? previous_->uniforms() : nullptr);
     PassResources::use(previous_ ? previous_->resources() : nullptr);
 }

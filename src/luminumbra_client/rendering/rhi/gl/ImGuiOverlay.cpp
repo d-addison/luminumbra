@@ -47,26 +47,29 @@ struct Vertex {
 static_assert(sizeof(Vertex) == UiBackend::vertex_bytes);
 static_assert(IM_COL32_R_SHIFT == 0 && IM_COL32_A_SHIFT == 24); // Red comes first in memory.
 
-ImGuiOverlay* overlay = nullptr;
+ImGuiOverlay*& overlay() {
+    static ImGuiOverlay* current = nullptr;
+    return current;
+}
 
 } // namespace
 
 ImGuiOverlay* ImGuiOverlay::current() {
-    return overlay;
+    return overlay();
 }
 
 bool ImGuiOverlay::start() {
-    if (overlay || !current_device().ui() || !ImGui::GetCurrentContext())
+    if (overlay() || !current_device().ui() || !ImGui::GetCurrentContext())
         return false;
-    overlay = new ImGuiOverlay;
-    if (overlay->program_)
+    overlay() = new ImGuiOverlay;
+    if (overlay()->program_)
         return true;
     stop();
     return false;
 }
 
 void ImGuiOverlay::stop() {
-    delete std::exchange(overlay, nullptr);
+    delete std::exchange(overlay(), nullptr);
 }
 
 ImGuiOverlay::ImGuiOverlay()

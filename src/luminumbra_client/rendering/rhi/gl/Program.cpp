@@ -435,19 +435,22 @@ Program Program::graphics(const GraphicsProgramDesc& desc, std::string& diagnost
 }
 
 namespace {
-UniformReceiver* receiver = nullptr;
+UniformReceiver*& receiver() {
+    static UniformReceiver* current = nullptr;
+    return current;
+}
 bool forward(ProgramHandle program, std::string_view name, const UniformWrite& value) {
-    if (receiver)
-        receiver->set_uniform(program, name, value);
-    return receiver != nullptr;
+    if (receiver())
+        receiver()->set_uniform(program, name, value);
+    return receiver() != nullptr;
 }
 } // namespace
 
 UniformReceiver* exchange_uniform_receiver(UniformReceiver* next) {
-    return std::exchange(receiver, next);
+    return std::exchange(receiver(), next);
 }
 bool has_uniform_receiver() {
-    return receiver != nullptr;
+    return receiver() != nullptr;
 }
 
 void set_uniform(ProgramHandle program, std::string_view name, const glm::ivec3& value) {
