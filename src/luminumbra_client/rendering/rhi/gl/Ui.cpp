@@ -321,7 +321,7 @@ struct Canvas::Storage {
     std::unordered_map<Token, TextureHandle> textures;
     std::unordered_map<GLuint, FramebufferData> targets;
     TargetHandle output;
-    bool window = false;
+    bool window = true; // Until a layer is bound.
     int clip_reference = 0;
     // What OpenGL is set to, for the other backends.
     UiState state;
