@@ -728,7 +728,7 @@ class ContainmentLinkClosureTests(unittest.TestCase):
         self.assertNotIn('std::ifstream', buffered)
         self.assertNotIn('std::filesystem::file_size', buffered)
         # The only pathname-only guards discover names. Their byte consumers
-        # are covered above (gallery images go through RmlFileInterface).
+        # are covered above.
         guards = set()
         for directory in ('src', 'test'):
             for path in (ROOT / directory).rglob('*'):
@@ -737,7 +737,6 @@ class ContainmentLinkClosureTests(unittest.TestCase):
         self.assertEqual(guards, {
             'src/luminumbra_common/foliage/SpeciesRegistry.h',
             'src/luminumbra_common/ai/CreatureSpeciesRegistry.h',
-            'src/luminumbra_client/ui/Rml_UIManager.cpp',
         })
         native = (ROOT / 'test/rendering/render_configuration_test.cpp').read_text(encoding='utf-8')
         self.assertIn('verified_loader_bytes(content);', native)
