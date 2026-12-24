@@ -2930,7 +2930,8 @@ int main(int argc, char* argv[]) {
         if (auto& trees = g_app.kits.Content().trees)
             renderPipeline.set_canopy_variants(
                 trees->kit, trees->anchor, std::move(trees->variants));
-        renderPipeline.set_world_static_draws(g_app.kits.HasDraws());
+        // Always: caves are dressed from the engine's own parts when no kit is installed.
+        renderPipeline.set_world_static_draws(true);
         if (!game_asset_startup_error.empty())
             LUMINUMBRA_CORE_WARN("{}", game_asset_startup_error);
         // Share the existing startup refusal/teardown path; no world exists yet.

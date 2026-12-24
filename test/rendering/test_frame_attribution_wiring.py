@@ -1730,6 +1730,14 @@ class ProgramCreationCoverage(unittest.TestCase):
         self.assertLess(startup.index("prewarm_lazy_programs();"), startup.index("init_sky_lut();"))
         self.assertLess(startup.index("init_sky_lut();"), startup.index("m_started = true;"))
 
+    def test_caves_keep_the_static_draw_program_without_a_kit(self):
+        # The engine's own cave parts draw with no kit installed, so the program must be built
+        # at startup, not at first sight of a cave, and must survive a scene with no draws.
+        main = compact(read(ROOT / "src/luminumbra_client/main_client.cpp"))
+        self.assertIn("g_app.audio.caveLive.Tick(", main)
+        self.assertIn("renderPipeline.set_world_static_draws(true);", main)
+        self.assertNotIn("set_world_static_draws(g_app.kits", main)
+
     def test_authored_static_draws_are_fed_only_by_the_kit_browser_and_prewarmed_world_kits(self):
         # Two feeds exist. World kits prewarm StaticDrawPass at startup and keep it. The
         # developer kit browser builds it lazily: a visible console panel under
@@ -1779,7 +1787,7 @@ class ProgramCreationCoverage(unittest.TestCase):
         self.assertEqual(main.count(
             "g_app.kits.UpdatePlants(*foliage, chunk_scatter, g_camera->Position);"), 1)
         self.assertEqual(main.count("= g_app.kits.Cover();"), 1)
-        world = "renderPipeline.set_world_static_draws(g_app.kits.HasDraws());"
+        world = "renderPipeline.set_world_static_draws(true);"
         self.assertEqual(main.count(world), 1)
         self.assertLess(main.index("g_app.kits.Load(root_dir, &InstalledKitPacks)"), main.index(world))
         self.assertLess(main.index(world), main.index("!renderPipeline.startup("))
