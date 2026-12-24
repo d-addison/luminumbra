@@ -122,8 +122,8 @@ target_include_directories(luminumbra_common SYSTEM PUBLIC
 )
 
 target_link_libraries(luminumbra_common PUBLIC
-    luminumbra_discovery
     luminumbra_profiler
+    luminumbra_discovery
     entt
     Jolt
     nlohmann_json
