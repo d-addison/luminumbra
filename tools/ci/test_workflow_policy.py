@@ -3357,7 +3357,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         linux = jobs(self.workflows["ci.yml"])["linux"]
         timeout = value(linux, "timeout-minutes", 4)
         self.assertEqual(timeout,
-                         "${{ github.event_name == 'pull_request' && github.base_ref == 'main' && 120 || 60 }}")
+                         "${{ (github.ref_name == 'main' || github.base_ref == 'main') && 120 || 60 }}")
         for event, base, shard in product(
                 ("pull_request", "push", "workflow_dispatch", "schedule"),
                 ("main", "devel", "", "release/v0.3.2-rc.3"), (0, 1, 2)):
@@ -3517,7 +3517,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         matrix = "${{ github.event_name == 'workflow_dispatch' && inputs.qualification_capture && fromJSON('[0]') || fromJSON('[1,2]') }}"
         for job_id, profile, title, runner, limit, floor in (
                 ("linux", "gcc", "Linux / GCC", "ubuntu-24.04",
-                 "${{ github.event_name == 'pull_request' && github.base_ref == 'main' && 120 || 60 }}", "2340"),
+                 "${{ (github.ref_name == 'main' || github.base_ref == 'main') && 120 || 60 }}", "2340"),
                 ("windows-msvc", "msvc", "Windows / MSVC", "${{ fromJSON(inputs.runner) }}", "90", "2320"),
                 ("windows-ucrt64", "ucrt64", "Windows / MSYS2 UCRT64", "${{ fromJSON(inputs.runner) }}", "360", "2320")):
             with self.subTest(job=job_id):
