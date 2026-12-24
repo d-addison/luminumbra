@@ -13,10 +13,10 @@ ROOT = Path(__file__).resolve().parents[2]
 CONTENT = ROOT / "src/luminumbra_engine_host/content"
 
 
-def main(host):
+def main(host, content=CONTENT):
     with tempfile.TemporaryDirectory(prefix="engine-headless-") as directory:
         data = Path(directory) / "data"
-        shutil.copytree(CONTENT, data)
+        shutil.copytree(content, data)
 
         def line(result):  # log lines carry timestamps
             assert result.returncode == 0, result.stderr
@@ -40,6 +40,7 @@ def main(host):
         (species / "deer.json").write_text("{}", encoding="utf-8")
         refused = run("60")
         assert refused.returncode == 2 and "cannot load creature species" in refused.stderr, refused.stderr
+        return first
 
 
 if __name__ == "__main__":

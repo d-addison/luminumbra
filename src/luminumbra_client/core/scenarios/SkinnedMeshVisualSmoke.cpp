@@ -38,7 +38,6 @@
 // the AudioPropagationSystem ambience bed and emits the AtmosphereAudio artifact.
 // Client-side dressing only -- no world_hash, no visual-gate dependency.
 #include "audio/AudioPropagationSystem.h"
-#include "audio/EnvironmentalAudioSystem.h"
 #include <algorithm>
 #include <array>
 #include <cmath>

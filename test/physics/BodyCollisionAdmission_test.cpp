@@ -1272,6 +1272,7 @@ TEST(KitRocks, EveryProxyShapeBecomesASolid) {
         // Flat: Jolt refuses the hull, so its bounding box stands in.
         {.kind = Kind::Hull, .points = {{-1, 1, -1}, {1, 1, -1}, {1, 1, 1}, {-1, 1, 1}}}};
     const std::array<float, 4> tops{2, 3, 2, 1};
+    const auto jolt = Luminumbra::Systems::acquire_jolt_runtime_lease();
     for (std::size_t i = 0; i < solids.size(); ++i) {
         SCOPED_TRACE(i);
         body::ViewColumn column;

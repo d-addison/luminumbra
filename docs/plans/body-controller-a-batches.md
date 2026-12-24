@@ -735,6 +735,19 @@ sign-off. No timing verdicts or comparative profiling.
   shadow, continuity and no extra limbs. B owns flight, seats and physical
   get-ups. Generated-only must pass without a producer download.
 
+  `--body-views` draws all twelve views from generated meshes and writes
+  `body-views/captures.json`, or exits 2 if any view is missing:
+
+  ```text
+  luminumbra_client_qa_app --scenario skinned_mesh_visual_smoke --body-views --auto-create-world --auto-enter-world --timed-run 60 --no-audio --no-ui --no-menu-backdrop --hidden-window --resolution 1280x720 --runtime-artifact-dir <fresh-output>
+  python3 tools/qualify/body_views.py <fresh-output> --commit <sha> --producer <name>
+  ```
+
+  The second command writes PNG files and evidence views with an empty review.
+  ADS and carry are poses held by the stage, because the shipped profile has no
+  aim or carry module yet. Traversal shows a 300 mm step for the same reason,
+  and the swim view draws no water surface.
+
 ## Revision decisions {#body-a-revisions}
 
 | Landing | Compatibility action |

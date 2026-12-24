@@ -1,3 +1,4 @@
+#include "../BalancedBodies.h"
 #include "ModeHelpers.h"
 #include "Modes.h"
 #include "luminumbra_common/systems/WeatherEventSystem.h"
@@ -7,6 +8,8 @@ namespace fs = std::filesystem;
 int RunServer(const ServerCliOptions& options) {
     Luminumbra::Server::ServerWorldRunnerConfig runner_config = RunnerConfigFrom(options);
     runner_config.autosave_default_when_unset = !options.autosave_ticks_explicit;
+    if (!Luminumbra::Server::UseDurableBodies(runner_config))
+        return 1;
     Luminumbra::Server::ServerWorldRunner runner(runner_config);
     if (!runner.Boot()) {
         return 1;

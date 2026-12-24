@@ -53,7 +53,6 @@
 #include "luminumbra_common/network/NetworkLoopbackAuthority.h"
 #include "luminumbra_common/replay/ReplayStream.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
-#include "luminumbra_common/world/PlayerAvatar.h"
 #include "luminumbra_common/world/StreamingBounds.h"
 #include "luminumbra_common/world/SurfaceWorkBudget.h"
 
@@ -61,7 +60,6 @@
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/systems/WeatherSystem.h"
 #include "luminumbra_common/systems/WindFieldSystem.h"
-#include "luminumbra_common/world/GameSession.h"
 #include "luminumbra_common/world/TerrainPresetLoader.h"
 #include <cmath>
 #include <entt/entt.hpp>
@@ -584,6 +582,8 @@ int main(int argc, char* argv[]) {
         return RunNetSoakClient(options);
     }
     if (options.session) {
+        if (options.discovery.find_lan_server && !FindLanServer(options))
+            return 1;
         return options.net_host ? RunSessionHost(options) : RunSessionJoin(options);
     }
     if (options.net_host) {

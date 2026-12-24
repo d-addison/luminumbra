@@ -950,9 +950,15 @@ TEST(DiagnosticBundleWiring, BenchmarkArmsOnlyTheUnmeasuredCaptureFrame) {
     const std::regex startup(
         R"(renderPipeline.set_capture_diagnostics\(path_options.diagnostics\);\s*renderPipeline.set_diagnostic_capture_armed\(g_app.capture.render_benchmark_path.empty\(\)\);)");
     const std::regex capture_frame(
-        R"(renderPipeline.set_diagnostic_capture_armed\(\s*!g_rb_active \|\|\s*g_app.benchmark.measuredFrames == g_app.capture.render_benchmark_frames\);\s*renderPipeline.render_frame\()");
+        R"(renderPipeline.set_diagnostic_capture_armed\(\s*!g_rb_active \|\|\s*g_app.benchmark.measuredFrames == g_app.capture.render_benchmark_frames\);)");
     EXPECT_TRUE(std::regex_search(main, startup));
-    EXPECT_TRUE(std::regex_search(main, capture_frame));
+    std::smatch armed;
+    ASSERT_TRUE(std::regex_search(main, armed, capture_frame));
+    // The capture frame is drawn next, and nothing changes the arming in between.
+    const auto after = static_cast<std::size_t>(armed.position() + armed.length());
+    const auto draw = main.find("renderPipeline.render_frame(", after);
+    ASSERT_NE(draw, std::string::npos);
+    EXPECT_GT(main.find("set_diagnostic_capture_armed(", after), draw);
     EXPECT_NE(pipeline.find("m_capture_diagnostics.enabled && m_diagnostic_capture_armed &&"),
               std::string::npos);
 }

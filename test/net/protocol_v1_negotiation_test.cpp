@@ -25,7 +25,7 @@ constexpr const char* kMinorRefusal = "Engine version mismatch (local 1.0.0, pee
 // The bytes a released 1.0.258 build sends. Changing them needs a new lockstep version,
 // which 1.x builds do not allow.
 const Bytes kGoldenHello{
-    0x01, 99,   0,    0,    0,                      // Hello tag and payload length
+    0x01, 107,  0,    0,    0,                      // Hello tag and payload length
     'L',  'S',  'T',  'P',  '1',                    // magic
     5,    0,                                        // lockstep version
     42,   0,    0,    0,    0,    0,    0,    0,    // seed
@@ -42,11 +42,12 @@ const Bytes kGoldenHello{
     1,    0,    0,    0,    0x02, 0x01,             // engine 1.0.258
     1,    0,                                        // replication version
     0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01, // ordered mod set
+    0,    0,    0,    0,    0,    0,    0,    0,    // rock kit, none installed
 };
 
-// A genuine version 4 frame: the same fields, ending before the 16-byte block.
+// A genuine version 4 frame: the same fields, ending before the 24-byte block.
 Bytes VersionFourHello() {
-    Bytes bytes(kGoldenHello.begin(), kGoldenHello.end() - 16);
+    Bytes bytes(kGoldenHello.begin(), kGoldenHello.end() - 24);
     bytes[1] = 83;
     bytes[10] = 4;
     return bytes;
@@ -261,9 +262,9 @@ TEST(ProtocolV1Negotiation, VersionFourHelloIsRefusedByVersionOnEveryPath) {
 }
 
 TEST(ProtocolV1Negotiation, TruncatedVersionFiveHelloIsMalformedOnEveryPath) {
-    for (std::size_t cut = 1; cut <= 16; ++cut) {
+    for (std::size_t cut = 1; cut <= 24; ++cut) {
         Bytes bytes(kGoldenHello.begin(), kGoldenHello.end() - static_cast<std::ptrdiff_t>(cut));
-        bytes[1] = static_cast<std::uint8_t>(99 - cut);
+        bytes[1] = static_cast<std::uint8_t>(107 - cut);
         EXPECT_TRUE(UnsupportedHelloVersion(bytes).empty()) << cut;
 
         auto [host_wire, peer_wire] = MakeLoopbackPair();

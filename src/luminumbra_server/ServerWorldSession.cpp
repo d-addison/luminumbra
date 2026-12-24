@@ -114,6 +114,18 @@ Net::SessionJoinStatus ServerWorldRunner::SessionStatus() const {
     return HostsSession() ? m_parts->host->status() : Net::SessionJoinStatus{};
 }
 
+Net::ServerPopulation ServerWorldRunner::SessionPopulation() const {
+    if (!HostsSession())
+        return {};
+    const auto status = SessionStatus();
+    const auto own = static_cast<std::uint32_t>(m_spawnedAvatarCount);
+    return {.players = own + static_cast<std::uint32_t>(status.in_world - status.suspended),
+            .max_players = static_cast<std::uint32_t>(m_config.session_host->players),
+            .bots = own,
+            .admission = status.accepting_new ? Net::ServerAdmission::AcceptingNew
+                                              : Net::ServerAdmission::ReturningOnly};
+}
+
 ServerWorldRunner::SessionCheckpointTrace ServerWorldRunner::SessionCheckpointReport() const {
     if (!HostsSession())
         return {};

@@ -111,7 +111,7 @@ TEST(SaveAnchor, StandingSaveRoundTripsFeet) {
 
 TEST(SaveAnchor, CrouchedSaveDoesNotLowerReloadedFeet) {
     const glm::vec3 feet(12.0f, 17.152279f, 8.0f);
-    // The live camera while crouched sits at feet + 0.9 * crouch height (PlayerController).
+    // The live camera while crouched sits at feet + 0.9 * crouch height.
     const glm::vec3 crouched_camera =
         feet + glm::vec3(0.0f, kCrouch * kCrouchingEyeHeightFactor, 0.0f);
     // Old behaviour: the save recorded the crouched camera; reload subtracted the standing eye.

@@ -33,6 +33,7 @@
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/core/SystemConfig.h"
 #include "luminumbra_common/net/ReplicationEndpoint.h"
+#include "luminumbra_common/net/ServerDiscovery.h"
 #include "luminumbra_common/net/SessionJoin.h"
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
@@ -40,6 +41,10 @@
 #include "luminumbra_common/world/AuthorityBootDescriptor.h"
 #include "luminumbra_common/world/GameSession.h"
 #include "luminumbra_common/world/PlayerAvatar.h"
+
+namespace luminumbra::game {
+struct BipedPolicy;
+} // namespace luminumbra::game
 
 namespace Luminumbra::Replay {
 struct ReplayHeader;
@@ -86,24 +91,35 @@ struct ServerAvatarOwner {
     luminumbra::body::BodyKey key;
 };
 
-// Explicit transient hosts only. The CLI keeps the v1 path until cutover.
+// The modes fill it with UseBalancedBodies.
 struct ServerBodyPlan {
     luminumbra::body::ContinuationPlan spawn;
     std::vector<ServerAvatarOwner> owners;
+    // Null keeps the default motion used by the isolated transport fixtures.
+    std::shared_ptr<const luminumbra::game::BipedPolicy> biped{};
+    // A network host keeps no world and no saved body. A durable host creates or
+    // loads its world as usual. Without exact owner saves it places its avatars
+    // again at each boot. With them it saves and restores every body exactly.
+    bool durable_world = false;
 };
 
 // Shared by the synthetic joiners. A body setup supplies the sealed command
 // address and the first due tick, including after a late join.
 class ServerMovementSender {
 public:
-    bool Send(Net::ReplicationClient& client, const Net::UsercmdMsg& move);
+    // `move.tick` counts from the first snapshot after setup. A body client also
+    // sends the same move for the next `lead` - 1 ticks, so a host that does not
+    // wait for its peers still has a command when each tick is due.
+    bool Send(Net::ReplicationClient& client, const Net::UsercmdMsg& move, std::uint8_t lead = 1);
 
     [[nodiscard]] std::optional<float> ControlledX(const Net::ReplicationClient& client) const;
 
 private:
+    bool Setup(Net::ReplicationClient& client);
+    bool SendTick(Net::ReplicationClient& client, const Net::UsercmdMsg& move, std::uint64_t tick);
+
     Net::BodyIdTable::Ident m_control;
     std::optional<luminumbra::body::BodyIntentV1> m_first;
-    std::uint64_t m_start = 0;
     std::uint64_t m_sent = 0;
 };
 
@@ -351,6 +367,8 @@ public:
     // Host: a connection that wants to join. False when it must be closed.
     [[nodiscard]] bool AddPlayer(std::shared_ptr<Net::ILockstepTransport> link);
     [[nodiscard]] Net::SessionJoinStatus SessionStatus() const;
+    // What a server list shows of a hosted session. The host's own avatars count as bots.
+    [[nodiscard]] Net::ServerPopulation SessionPopulation() const;
     // Host: sizes and times of the newest checkpoint.
     struct SessionCheckpointTrace {
         std::uint64_t tick = 0;
@@ -585,6 +603,8 @@ private:
     bool OpenSessionTick();
     void CloseSessionTick();
     bool PrepareBodyPlan();
+    bool BindExactBodies();
+    bool ResumeBodies();
     bool SpawnBody(const World::PlayerAvatar& avatar);
     const ServerAvatarOwner* ClientOwner(std::uint32_t client_id) const;
     bool CommitBodies(std::uint64_t tick, ServerTickTiming& timing);

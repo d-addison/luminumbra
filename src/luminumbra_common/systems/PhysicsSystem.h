@@ -189,6 +189,10 @@ public:
     body::PrepareOutcome prepare_collision_view(std::span<const body::OwnerRequest> owners,
                                                 std::span<const body::OwnerGroupSpan> groups,
                                                 std::uint64_t tick);
+    // The same sampled view for a check between ticks. It creates, moves and
+    // removes no body on any host, so an exact save keeps its BodyID sequence.
+    body::PrepareOutcome sample_collision_view(std::span<const body::OwnerRequest> owners,
+                                               std::uint64_t tick);
     // True while the lease names the live view: no edit, failed preparation,
     // reset, restore or newer generation has intervened.
     bool collision_lease_valid(const body::CollisionLease& lease) const;
@@ -486,6 +490,10 @@ private:
     // Body collision view state; engine values only, never Jolt bodies.
     struct BodyViewState;
     std::unique_ptr<BodyViewState> m_body_view;
+    body::PrepareOutcome prepare_view(std::span<const body::OwnerRequest> owners,
+                                      std::span<const body::OwnerGroupSpan> groups,
+                                      std::uint64_t tick,
+                                      bool publish_terrain);
     void invalidate_collision_view();
     bool can_admit_simulation_owner(const glm::vec3& position, bool replacing_player) const;
     std::uint32_t non_simulation_body_count() const;

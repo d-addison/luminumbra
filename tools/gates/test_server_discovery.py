@@ -176,6 +176,31 @@ class ServerDiscovery(unittest.TestCase):
         self.assertNotEqual(last.wait(timeout=60), 0)
         self.assertIn("seen: none", self.text(last))
 
+    def test_session_host_keeps_a_lost_players_place(self):
+        port = free_port()
+        host = self.server("--net-host", "--session", "--seed", "424242", "--ticks", "100000",
+                           "--avatars", "1", "--clients", "1", "--port", str(port),
+                           *self.announce())
+        empty = self.wait_until_up(host, port)
+        self.assertEqual((empty["players"], empty["capacity"], empty["bots"], empty["admission"]),
+                         (1, 2, 1, "N"))
+        # A player of the other host mode does not pick it.
+        other = self.join(seed=424242, ticks=1)
+        self.assertNotEqual(other.wait(timeout=180), 0)
+        self.assertIn(f"{LOOPBACK}:{port}=incompatible", self.text(other))
+
+        player = self.server("--net-join", "--session", "--lan-discover", "--discovery-port",
+                             str(self.lan_port), "--seed", "424242", "--ticks", "1000000")
+
+        def population(players, admission):
+            self.assertIsNone(host.poll(), self.text(host))
+            shown = ping(port, 0.25)
+            return shown and (shown["players"], shown["admission"]) == (players, admission)
+
+        self.wait_for("the player", lambda: population(2, "R"), 180)
+        self.stop(player)
+        self.wait_for("the kept place", lambda: population(1, "R"))
+
     def test_nothing_is_sent_or_opened_without_a_flag(self):
         port = free_port()
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as lan:

@@ -55,11 +55,11 @@ controls whether saved meshes can be reused.
 In v0.3.3, idle scheduling history depends on simulation ownership independently
 of which chunks the renderer has streamed. Fixed-tick regional water and this
 eviction policy follow `sim.active_regions` in production. Saves in both region modes use
-`SimulationIdentityValues::kAuthorityRulesRevision`. Peers and replays use revision 25 with
+`SimulationIdentityValues::kAuthorityRulesRevision`. Peers and replays use revision 26 with
 active regions and `kNonRegionalAuthorityRulesRevision` 21 otherwise.
 
 Every present metadata file and region manifest must carry
-`authorityRulesRevision` 25. Missing and older markers require a new world.
+`authorityRulesRevision` 26. Missing and older markers require a new world.
 Malformed and future values also fail admission before chunk decoding or
 replacement. No migration is available. The snapshot index, LMR1 payloads,
 water debt and scheduler cursor encodings stay unchanged.
@@ -161,7 +161,7 @@ atomic replacement primitive as region containers. Its ARL1
 byte layout, allocation limits, checksum, absent/corrupt/future refusal rules,
 activation inputs, scheduler ordering, ecology projection and replay companion
 are specified in [Active-region ledger and scheduler](active-regions.md).
-Under [authority rules revision 25](@ref simulation-authority-compatibility),
+Under [authority rules revision 26](@ref simulation-authority-compatibility),
 the default scheduler retains edited regions through streaming eviction and
 runs regional water once per simulation tick. Profiling is deferred to
 v0.8.0 (issue #610).
@@ -480,8 +480,8 @@ must register the same modules with the same tasks and codec versions before `Re
 `Net::SessionJoinClient` is the other end. Each fixed tick the host calls `Poll`,
 `BeginTick`, steps its world with the returned `SessionTickRecord`, then calls `EndTick`.
 
-1. The client sends a request. The host refuses another protocol version, another
-   fingerprint, or a full session before it makes a checkpoint.
+1. The client sends a request. The host refuses another protocol version, another rock
+   content pack, another fingerprint, or a full session before it makes a checkpoint.
 2. `RuntimeCheckpointSource` captures at a tick boundary and encodes on a worker. Joiners
    that wait at the same time share one checkpoint.
 3. The client restores the checkpoint in a separate world and applies the tick records
@@ -1207,8 +1207,8 @@ readings. A generic joystick may lack either mapping. Each backend keeps one
 primary pad until disconnect. A reconnect, even between polls, starts a new
 connection. `GamepadInput` applies dead zones, rebinding and the keyboard
 gameplay gate. Held controls on a new pad or across UI capture stay suppressed
-until released or centred. Only the resulting `GamepadFrame` enters the
-existing `PlayerController` command path.
+until released or centred. Only the resulting `GamepadFrame` enters
+`LocalBodyHost`, which builds the body command for the next tick.
 
 ### Developer console
 
@@ -1388,12 +1388,12 @@ the persistence adapter. Additional composite state belongs in
 
 ### Host a headless game session {#sdk-session-host}
 
-The full engine build adds `Luminumbra::SessionHost` to the SDK. From a configured
+The full engine build adds `Luminumbra::SessionHost` and [EngineHost](@ref sdk-engine-host) to the SDK. From a configured
 Release engine build, install the shared library, public header and default
 simulation content together.
 
 ```sh
-cmake --build build --config Release --target luminumbra_session_host --parallel 1
+cmake --build build --config Release --target luminumbra_session_host luminumbra_engine_host --parallel 1
 cmake --install build --config Release --prefix "$PWD/build/prefix" --component SDK
 ```
 
@@ -1436,6 +1436,30 @@ world and persistence services. It leaves rendering, player input and networking
 to the game. Use it on one thread and save explicitly. Failed operations throw.
 The independent project in `test/sdk/session_consumer/` exercises reload,
 continuation and corrupt save refusal against a relocated installation.
+
+### Host the engine without a game {#sdk-engine-host}
+
+`Luminumbra::EngineHost` runs terrain, wind, weather and physics with no game
+rules, window or save. Install it as for `SessionHost`. The package sets
+`Luminumbra_ENGINE_ROOT` to a content root with one plain preset.
+
+```cpp
+#include <luminumbra/engine/EngineHost.h>
+
+std::string WindAfterOneSecond(const std::filesystem::path& content_root) {
+    luminumbra::engine::EngineConfig config;
+    config.content_root = content_root;
+    config.preset = content_root / "presets/plain.json";
+    luminumbra::engine::EngineHost host(config);
+    while (host.tick_count() < 60) host.tick();
+    return host.state().wind_hash;
+}
+```
+
+The host refuses content that needs game rules, such as species. It throws
+`std::invalid_argument` for refused input. `InstalledSdkEngine` builds
+`src/luminumbra_engine_host/HeadlessHost.cpp` from a relocated package and
+compares its output with the program built in the engine tree.
 
 ### Register simulation services {#sdk-simulation-services}
 

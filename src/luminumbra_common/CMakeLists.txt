@@ -50,10 +50,44 @@ target_link_libraries(luminumbra_common PRIVATE
 # program, used or not, so a leaked game reference is an undefined symbol at link time.
 add_executable(luminumbra_engine_headless
     "${CMAKE_SOURCE_DIR}/src/luminumbra_engine_host/HeadlessHost.cpp"
+    "${CMAKE_SOURCE_DIR}/src/luminumbra_engine_host/EngineHost.cpp"
     ${COMMON_ENGINE_ONLY_SOURCES}
     $<TARGET_OBJECTS:luminumbra_monocypher>)
 target_include_directories(luminumbra_engine_headless PRIVATE "${CMAKE_SOURCE_DIR}/src")
 target_link_libraries(luminumbra_engine_headless PRIVATE luminumbra_engine)
+target_compile_definitions(luminumbra_engine_headless PRIVATE LUMINUMBRA_ENGINE_HOST_BUILD)
+
+# The same host as an SDK component. Its dependencies stay inside the shared library, so
+# a consumer needs only the package and one header.
+add_library(luminumbra_engine_host SHARED
+    "${CMAKE_SOURCE_DIR}/src/luminumbra_engine_host/EngineHost.cpp"
+    ${COMMON_ENGINE_ONLY_SOURCES}
+    $<TARGET_OBJECTS:luminumbra_monocypher>)
+add_library(Luminumbra::EngineHost ALIAS luminumbra_engine_host)
+set_target_properties(luminumbra_engine_host PROPERTIES EXPORT_NAME EngineHost
+    DEFINE_SYMBOL LUMINUMBRA_ENGINE_HOST_BUILD)
+target_compile_features(luminumbra_engine_host PUBLIC cxx_std_20)
+target_link_libraries(luminumbra_engine_host PRIVATE luminumbra_engine)
+target_include_directories(luminumbra_engine_host PRIVATE "${CMAKE_SOURCE_DIR}/src")
+target_include_directories(luminumbra_engine_host PUBLIC
+    "$<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>" "$<INSTALL_INTERFACE:include>")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # Engine objects link directly, so --exclude-libs cannot hide them.
+    set(_engine_exports "${CMAKE_SOURCE_DIR}/src/luminumbra_engine_host/exports.map")
+    target_link_options(luminumbra_engine_host PRIVATE "LINKER:--version-script=${_engine_exports}")
+    set_property(TARGET luminumbra_engine_host APPEND PROPERTY LINK_DEPENDS "${_engine_exports}")
+endif()
+set(_engine_header "include/luminumbra/engine/EngineHost.h")
+configure_file("${CMAKE_SOURCE_DIR}/${_engine_header}" "${CMAKE_CURRENT_BINARY_DIR}/${_engine_header}"
+    COPYONLY)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/${_engine_header}" DESTINATION include/luminumbra/engine
+    COMPONENT SDK)
+install(TARGETS luminumbra_engine_host EXPORT LuminumbraTargets
+    LIBRARY DESTINATION lib COMPONENT SDK
+    RUNTIME DESTINATION bin COMPONENT SDK
+    ARCHIVE DESTINATION lib COMPONENT SDK)
+install(DIRECTORY "${CMAKE_SOURCE_DIR}/src/luminumbra_engine_host/content/"
+    DESTINATION share/luminumbra/engine COMPONENT SDK)
 
 # config-schema drift gate (compile/CI). SystemConfig.h/.cpp GENERATE the
 # SysKey/SysParam enums + kKeys/kParams registries by expanding the X-macro tables in

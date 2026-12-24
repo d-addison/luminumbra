@@ -16,6 +16,7 @@
 #include <fstream>
 #include <map>
 #include <stdexcept>
+#include <utility>
 
 namespace {
 namespace P = Luminumbra::Persistence;
@@ -407,6 +408,33 @@ BodyStepResult GroundStep(const ContinuationPlan& plan, BodyRegistry& roster, Su
     auto step = StepBodies(roster, tick, hooks);
     entry.legality = {};
     return step;
+}
+
+// A dedicated host reads the ground only after its world has loaded, so the
+// scene rules run there and must stay as strict as for a sealed fixture.
+TEST(PlayerBodyContinuation, HostScene) {
+    auto plan = Plan(Course::Ground);
+    const auto geometry = std::exchange(plan->geometry, {});
+    const auto open = ContinuationModuleDigest(*plan);
+    plan->host_checks_scene = true;
+    EXPECT_NE(ContinuationModuleDigest(*plan), open);
+    plan->geometry = geometry;
+    auto state = Standing(*plan);
+    state.modules.insert(state.modules.begin(), {5, 1, std::vector<std::uint8_t>(kGroundBytes)});
+    plan->geometry.clear();
+    const auto check = [&](const BodyState& saved, std::span<const SweepCandidate> scene) {
+        BodyRegistry roster;
+        Check(roster.Add(Entry(*plan, saved)), "roster");
+        std::string error;
+        return CheckBodyScene(*plan, roster, saved.key, scene, error) ? std::string("ok") : error;
+    };
+    EXPECT_EQ(check(state, geometry), "ok");
+    EXPECT_EQ(check(state, {}), "Missing body support.");
+    auto wall = geometry;
+    wall.push_back(aim_fixture::Box(2, {0, 900, 0}, {200, 200, 200}));
+    EXPECT_EQ(check(state, wall), kBlockedClearance);
+    state.support.support_id ^= 1;
+    EXPECT_EQ(check(state, geometry), "Missing body support.");
 }
 
 TEST(PlayerBodyContinuation, SoloOwner) {

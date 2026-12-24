@@ -81,6 +81,7 @@ struct SessionJoinHostHooks {
 
 struct SessionJoinHostConfig {
     std::uint64_t fingerprint = 0;
+    std::uint64_t rock_kit = 0;
     // Players below this id belong to the host. Joining players get ids from here on.
     std::uint64_t first_player = 2;
     std::size_t host_players = 1;
@@ -95,6 +96,8 @@ struct SessionJoinStatus {
     std::size_t in_world = 0;
     // Those among them that wait for their player to return.
     std::size_t suspended = 0;
+    // False when every place is taken or kept for a player who may return.
+    bool accepting_new = false;
     std::size_t history_ticks = 0;
     std::size_t history_bytes = 0;
     // Distinct checkpoints still held for a transfer.
@@ -194,6 +197,7 @@ private:
     void Detach(Member& member, SessionJoinRefusal reason);
     void StartReplay(std::uint64_t player, Member& member, std::uint64_t completed);
     void ServeCheckpoints();
+    [[nodiscard]] bool HasFreePlace() const;
     void StartTransfer(std::uint64_t player, Member& member, const JoinCheckpoint& source);
     void Restart(Member& member);
     void Pump(Member& member);
@@ -245,6 +249,7 @@ struct SessionResume {
 
 struct SessionJoinClientConfig {
     std::uint64_t fingerprint = 0;
+    std::uint64_t rock_kit = 0;
     // Set for a return. apply then continues the player's own world when the host still has
     // the records it missed. Otherwise restore replaces that world.
     std::optional<SessionResume> resume;

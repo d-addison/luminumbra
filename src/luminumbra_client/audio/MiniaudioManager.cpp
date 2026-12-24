@@ -7,6 +7,7 @@
 #include "audio/MiniaudioOutputDevice.h"
 #include "audio/PropAudio.h"
 #include "audio/SoundFileDecoder.h"
+#include "audio/SampleRamp.h"
 #include "audio/ThunderPropagation.h"
 #include "core/Log.h"
 #include "luminumbra_common/core/CaptureContentPaths.h"

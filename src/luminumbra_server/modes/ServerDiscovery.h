@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ModeHelpers.h"
+#include "RuntimeTcpHost.h"
 #include "luminumbra_common/net/DiscoveryHost.h"
 
 // Opens discovery for a listening host. With no discovery flag this does nothing.

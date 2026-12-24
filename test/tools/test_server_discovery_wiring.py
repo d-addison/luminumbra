@@ -31,6 +31,16 @@ class ServerDiscoveryWiring(unittest.TestCase):
         self.assertLess(loop, poll)
         self.assertLess(poll, body.index("runner.RunFixedTicks(1)"))
 
+    def test_session_host_announces_its_reserved_places(self):
+        body = read("luminumbra_server/modes/NetSession.cpp")
+        body = body[body.index("int RunSessionHost("):body.index("int RunSessionJoin(")]
+        start = body.index("StartServerDiscovery(")
+        loop = body.index("while (ticks < options.ticks)")
+        poll = body.index("PollServerDiscovery(discovery, runner.SessionPopulation(), hello)")
+        self.assertLess(start, loop)
+        self.assertLess(loop, poll)
+        self.assertLess(poll, body.index("runner.RunFixedTicks(1)"))
+
     def test_reconnect_credentials_stay_out_of_discovery(self):
         library = [f"luminumbra_common/net/{name}{suffix}" for suffix in (".h", ".cpp")
                    for name in ("ServerDiscovery", "DirectoryService", "DirectoryExchange",

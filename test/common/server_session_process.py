@@ -57,7 +57,7 @@ def sessions(server, scratch):
             if process.poll() is None:
                 process.kill()
                 process.wait()
-    return [json.loads(path.read_text()) for path in traces]
+    return [json.loads(path.read_text(encoding="utf-8")) for path in traces]
 
 
 def check_sessions(host, *guests):
@@ -89,7 +89,7 @@ def lockstep(server, scratch):
     subprocess.run([server, "--root", str(root), "--no-audio", "--seed", "1337",
                     "--lockstep-loopback", "--lockstep-drops", str(DROPS), "--ticks", "120",
                     "--artifact", str(artifact)], cwd=root, check=True, timeout=LIMIT)
-    result = json.loads(artifact.read_text())
+    result = json.loads(artifact.read_text(encoding="utf-8"))
     require(result["reconnects"] == DROPS and result["end_hashes_equal"], f"Lockstep: {result}")
 
 

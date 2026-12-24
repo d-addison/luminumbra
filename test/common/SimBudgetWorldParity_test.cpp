@@ -154,6 +154,8 @@ protected:
         fs::copy(fs::path(LUMINUMBRA_SOURCE_ROOT) / "data/common",
                  root / "data/common",
                  fs::copy_options::recursive);
+        // The counted roster is the eight fixed creatures, without the shipped founders.
+        ASSERT_TRUE(fs::remove(root / "data/common/sim/distant_policy.json"));
         const fs::path systems_path = root / "data/common/systems.json";
         nlohmann::json systems;
         {

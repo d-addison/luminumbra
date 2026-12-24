@@ -5,6 +5,7 @@
 #include "JsonArtifact.h"
 #include "ModeHelpers.h"
 #include "Modes.h"
+#include "ServerDiscovery.h"
 
 #include "luminumbra_common/net/LockstepSession.h"
 
@@ -75,6 +76,8 @@ int RunSessionHost(const ServerCliOptions& options) {
                                                static_cast<std::size_t>(options.clients));
     limits.allow_public_plaintext = options.allow_public_plaintext;
     config.session_host = limits;
+    if (!options.discovery.world_name.empty())
+        config.world_name = options.discovery.world_name;
 
     // Listens before the boot, so that early players wait in the backlog.
     Net::TcpListener listener;
@@ -88,6 +91,17 @@ int RunSessionHost(const ServerCliOptions& options) {
         return 1;
     }
     LUMINUMBRA_CORE_INFO("session host: port {}, {} place(s)", listener.port(), limits.players);
+    Net::DiscoveryHost discovery;
+    const auto& world = runner.Session()->GetMetadata();
+    if (!StartServerDiscovery(options, world.name, listener.port(), discovery))
+        return 1;
+    Net::HelloMsg hello;
+    if (discovery.Active()) {
+        hello = RuntimeHelloFrom(options);
+        // A saved world keeps its own seed and preset.
+        hello.seed = std::strtoull(world.seed.c_str(), nullptr, 10);
+        hello.preset = world.worldType;
+    }
 
     Trace trace;
     runner.on_session_hash = [&](std::uint64_t tick, std::uint64_t hash) {
@@ -106,6 +120,11 @@ int RunSessionHost(const ServerCliOptions& options) {
             std::shared_ptr<Net::ILockstepTransport> link = std::move(accepted);
             if (!runner.AddPlayer(link))
                 link->Close();
+        }
+        if (discovery.Active()) {
+            hello.system_config_identity = runner.Session()->SystemConfigIdentity();
+            hello.preset_content_hash = runner.Session()->PresetContentHash();
+            PollServerDiscovery(discovery, runner.SessionPopulation(), hello);
         }
         const auto began = Clock::now();
         last = runner.RunFixedTicks(1);
