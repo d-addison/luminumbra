@@ -5,6 +5,8 @@
 #include "luminumbra_common/core/DeclaredComponent.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/game/RuntimeCheckpoint.h"
+#include "luminumbra_common/net/ComponentReplication.h"
+#include "luminumbra_common/net/ReplicationEndpoint.h"
 #include "luminumbra_common/world/GameSession.h"
 #include "luminumbra_common/world/SessionModule.h"
 
@@ -300,6 +302,54 @@ TEST(DeclaredComponentTest, ACodecHasExactlyOneValidator) {
     codecs[0].validate = nullptr;
     codecs[0].validate_with_state = nullptr;
     EXPECT_EQ(registry.Add(codecs), ComponentResult::Invalid);
+}
+
+TEST(DeclaredComponentReplicationTest, ClientsReceiveValuesAndRefuseAnotherDeclaration) {
+    namespace N = Luminumbra::Net;
+    DeclaredComponent fire(Declared(kFire));
+    DeclaredComponent received(Declared(kFire));
+    DeclaredComponent hotter(Declared(Fire("\"max\": 1000", "\"max\": 1001")));
+    const auto server_registry = Registry(fire);
+    const auto client_registry = Registry(received);
+
+    N::ReplicationServer server;
+    auto link = N::MakeLoopbackPair();
+    auto other_link = N::MakeLoopbackPair();
+    server.AddClient(1, link.first.get());
+    N::ReplicationClient client(1, link.second.get());
+    client.components().SetRegistry(client_registry);
+
+    const entt::registry entities;
+    std::uint64_t tick = 0;
+    const auto send = [&] {
+        std::string error;
+        EXPECT_GT(server.BroadcastComponents(++tick, server_registry, entities, error), 0u);
+        EXPECT_TRUE(error.empty()) << error;
+        client.PumpInbound();
+        EXPECT_TRUE(client.components().error().empty()) << client.components().error();
+        entt::registry local;
+        client_registry.Restore(
+            local, client.components().blocks(), Luminumbra::ComponentScope::Required);
+    };
+    ASSERT_TRUE(fire.Add(7));
+    ASSERT_TRUE(fire.Add(8));
+    ASSERT_TRUE(fire.Set(7, 1, -40));
+    send();
+    EXPECT_EQ(received.rows(), fire.rows());
+    ASSERT_TRUE(fire.Remove(8));
+    ASSERT_TRUE(fire.Set(7, 2, 60000));
+    send();
+    EXPECT_EQ(received.rows(), fire.rows());
+
+    // Every value would fit this range, but they were made under other rules.
+    server.AddClient(2, other_link.first.get());
+    N::ReplicationClient other(2, other_link.second.get());
+    other.components().SetRegistry(Registry(hotter));
+    std::string error;
+    (void)server.BroadcastComponents(++tick, server_registry, entities, error);
+    other.PumpInbound();
+    EXPECT_FALSE(other.components().error().empty());
+    EXPECT_TRUE(other.components().blocks().empty());
 }
 
 class DeclaredComponentSessionTest : public ::testing::Test {
