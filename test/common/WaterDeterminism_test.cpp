@@ -1774,8 +1774,9 @@ constexpr std::size_t kLegacyBootWaterChunks = 354;
 // The snapshot bytes include the derived water render mesh. Re-pinned when river steps up to
 // 3 m were welded into one sheet, and again when surveyed waterfalls graded their river
 // cascades, and again when the render-only shoreline rounding moved wet-edge corner
-// vertices, and again when the mesher began to mark thin water at each corner: each time the mesh moved, while the water and chunk authority hashes below (the
-// simulated state) are unchanged.
+// vertices, and again when the mesher began to mark thin water at each corner: each time the
+// mesh moved, while the water and chunk authority hashes below (the simulated state) are
+// unchanged.
 constexpr std::uint64_t kLegacyBootSnapshotFnv1a64 = 8206366652758835075ULL;
 constexpr const char* kLegacyBootWaterHash = "dd29a803c5bb7e55|waterSimCursor:v1:aef6cab640fe21d6";
 constexpr const char* kLegacyBootChunkHash = "9a79a5f4741baa35";
