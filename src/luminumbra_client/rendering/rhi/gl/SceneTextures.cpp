@@ -691,7 +691,14 @@ bool SceneTextures::load_ltex_cpu_image(const std::filesystem::path& path, LtexC
     return true;
 }
 
-std::size_t SceneTextures::pinned_bytes(bool include_models, unsigned first_mip) {
+u32 SceneTextures::skinned_set_count() const {
+    GLint layers = 0;
+    if (m_skinnedTextureArray)
+        glGetTextureLevelParameteriv(m_skinnedTextureArray, 0, GL_TEXTURE_DEPTH, &layers);
+    return std::max(static_cast<u32>(layers) / 2u, 1u);
+}
+
+std::size_t SceneTextures::pinned_bytes(bool include_models, unsigned first_mip, u32 skinned_sets) {
     // All pinned arrays use four bytes per texel, including the sRGB arrays.
     const auto bytes = [](u32 side, u32 layers) {
         return RenderResourceRegistry::texture_allocation_bytes(
@@ -701,7 +708,7 @@ std::size_t SceneTextures::pinned_bytes(bool include_models, unsigned first_mip)
     const auto models =
         include_models ? 3 * bytes(kStaticModelTextureResolution, kStaticModelTextureLayers) : 0;
     return 3 * bytes(terrain, static_cast<u32>(kTerrainLayers.size())) + models +
-           bytes(kSkinnedTextureResolution, 2) + 256 * 4 * 4;
+           bytes(kSkinnedTextureResolution, 2 * skinned_sets) + 256 * 4 * 4;
 }
 
 std::size_t SceneTextures::static_model_texture_bytes() const {
