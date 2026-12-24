@@ -233,6 +233,7 @@ bool SessionPlayers::Change(GameSession& session,
 bool SessionPlayers::Apply(GameSession& session,
                            std::vector<World::PlayerAvatar>& avatars,
                            const Net::SessionTickRecord& record) {
+    m_actions.Begin();
     if (record.tick != session.GetSimulationTickCount() + 1 ||
         (!record.events.empty() && !Change(session, avatars, record)))
         return false;
@@ -268,6 +269,7 @@ bool SessionPlayers::Apply(GameSession& session,
         }
         (void)AdmitSessionInput(session, entry->body, record.tick, bytes);
     }
+    m_actions.Step(session, record.tick);
     return true;
 }
 

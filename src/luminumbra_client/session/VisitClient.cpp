@@ -55,6 +55,8 @@ VisitClient::VisitClient(VisitClientConfig config,
     m_state->play.visit().before_release = std::move(config.before_release);
     if (std::string error; !others.Prepare(m_state->figures.path, error))
         LUMINUMBRA_CORE_WARN("Other players stay invisible: {}", error);
+    if (std::string error; !items.Prepare(m_state->figures.path, error))
+        LUMINUMBRA_CORE_WARN("Items stay invisible: {}", error);
 }
 VisitClient::~VisitClient() = default;
 
@@ -120,6 +122,34 @@ std::optional<VisitClient::Answer> VisitClient::TakeAnswer() {
                   answer->result,
                   answer->aim,
                   VisitActionText(answer->kind, answer->result, *carried)};
+}
+
+std::vector<world::SessionDeed> VisitClient::TakeDeeds() {
+    auto* const guest = m_state->play.visit().guest();
+    auto* const session = world();
+    if (!guest || !session)
+        return {};
+    auto deeds = guest->TakeDeeds();
+    using Kind = world::SessionActionKind;
+    for (const auto& deed : deeds)
+        if (!deed.landed)
+            others.Gesture(World::SessionBodyKey(deed.player),
+                           deed.kind == Kind::Throw || deed.kind == Kind::Strike);
+    return deeds;
+}
+
+void VisitClient::ShowItems(entt::registry& scene, const Vec3& eye, float seconds) {
+    auto* const runner = m_state->play.visit().world();
+    if (!runner || !runner->Session())
+        return;
+    const auto& session = *runner->Session();
+    items.Update(scene,
+                 session.GetGroundObjects(),
+                 runner->SessionThrown(),
+                 session.GetSimulationTickCount(),
+                 eye,
+                 seconds,
+                 static_cast<float>(session.GetSimulationClock().fixed_dt()));
 }
 
 const world::SessionHands* VisitClient::hands() const {

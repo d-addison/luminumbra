@@ -24,7 +24,7 @@ enum class SessionActionKind : std::uint8_t {
     Fertilize = 5,
     Harvest = 6,
     PickUp = 7,
-    Throw = 8, // the carried item in the hand lands at the aim
+    Throw = 8, // the carried item in the hand flies towards the aim
     Equip = 9, // subject: the place of the carried item, from 0
     Strike = 10,
 };
@@ -69,6 +69,29 @@ inline constexpr float kSessionStrikeReach = 3.5f;
 [[nodiscard]] std::array<std::uint8_t, kSessionActionBytes>
 EncodeSessionAction(const SessionAction& action);
 [[nodiscard]] bool DecodeSessionAction(std::span<const std::uint8_t> bytes, SessionAction& action);
+
+// Something that a player did to the world, for the eyes and ears of everybody near. Every
+// world of a session decides the actions itself, so this never travels.
+struct SessionDeed {
+    std::uint64_t tick = 0;
+    std::uint64_t player = 0;
+    SessionActionKind kind{};
+    bool landed = false; // an earlier throw came down
+    std::array<std::int32_t, 3> at_mm{};
+    std::uint32_t subject = 0; // that of the action
+    std::uint64_t item = 0;    // the ground object, or 0
+    std::uint32_t item_type = 0;
+    bool operator==(const SessionDeed&) const = default;
+};
+
+// An item that a player has thrown and that has not come down yet.
+struct ThrownItem {
+    GroundObject item; // its position is the middle of the item
+    std::uint64_t player = 0;
+    std::array<std::int32_t, 3> velocity_mm_s{};
+    std::uint16_t ticks = 0; // in the air
+    bool operator==(const ThrownItem&) const = default;
+};
 
 // What a player carries, and how its last action ended.
 struct SessionHands {

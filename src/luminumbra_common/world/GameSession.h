@@ -1164,6 +1164,21 @@ public:
     // Puts a taken object back at its new position under its own id. It may lie down where a
     // new one of its type could not be placed.
     bool ReturnGroundObject(GroundObject object);
+    // As above, but the object rests where it is, for example on a rock, until the ground
+    // near it changes.
+    bool RestGroundObject(GroundObject object);
+    // Where a small ball that moves by `delta_mm` ends or first touches something that does
+    // not move by itself. Call it between ticks. Bodies do not stop it. Empty when the scene
+    // there is not readable. Changes no simulation state.
+    struct BallSweep {
+        std::array<std::int64_t, 3> position_mm{};
+        bool touched = false;
+        bool terrain = false;    // the ground, not a rock or another solid
+        std::int32_t up_q15 = 0; // of the touched face, 32767 for level ground
+    };
+    [[nodiscard]] std::optional<BallSweep> SweepBall(const std::array<std::int64_t, 3>& from_mm,
+                                                     const std::array<std::int32_t, 3>& delta_mm,
+                                                     std::int64_t radius_mm);
 
     // Fold only when enabled, inside the existing ecology hash slot.
     [[nodiscard]] std::string FoldClockIntoEcologyHash(const std::string& ecology_hash) const;
@@ -1521,6 +1536,7 @@ private:
     void SettleWaterAuthority(bool deferred);
     void RunRegionScheduler(std::uint64_t current_tick);
     std::optional<std::int64_t> GroundHeightMm(const GroundObject& object);
+    bool PutGroundObject(GroundObject object);
     void AdvanceGroundObjects(std::uint64_t tick);
     // Stage existing field authority; publish only after the tick's consumers and work succeed.
     [[nodiscard]] std::optional<FieldPageState> PrepareScheduledFieldPages(std::uint64_t tick);

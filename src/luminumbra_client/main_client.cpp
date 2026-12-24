@@ -137,6 +137,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "luminumbra_common/world/GameSession.h"
 #include "luminumbra_common/world/Hearths.h"
 #include "luminumbra_common/world/KnobLayer.h" //  semantic-knob layer + startup invariant
+#include "luminumbra_common/world/PlayerAvatar.h"
 #include "luminumbra_common/world/RockSites.h"
 #include "luminumbra_common/world/ScriptPackages.h"
 #include "luminumbra_common/world/TerrainPresetLoader.h"
@@ -1304,6 +1305,18 @@ ObserveWorldPresentation(const Luminumbra::Systems::SHIELD_WorldSystem& world,
 // action per key press. Scenario and gate runs never reach these, so their determinism is
 // unaffected.
 namespace VerbEvent = Luminumbra::Client::Audio::VerbEvent;
+static void PlayEvent(Luminumbra::Client::IAudioManager& audio,
+                      Luminumbra::Client::Audio::SoundGaps& gaps,
+                      const char* event,
+                      const glm::vec3& at) {
+    Luminumbra::Client::Audio::WorldSound sound{.event = event, .material = {}};
+    sound.state.position = at;
+    // False when the sound engine has nothing for it, so the older recording plays instead.
+    if (!Luminumbra::Client::Audio::SendWorldSound(
+            audio.Sounds(), audio.PhysicalMaterials(), sound, gaps))
+        audio.PlayOneShot(event, at);
+}
+
 struct PlayerVerbs {
     ClientAppContext& app;
     GLFWwindow* window;
@@ -1329,8 +1342,8 @@ struct PlayerVerbs {
             audio->Sounds(), audio->PhysicalMaterials(), sound, app.audio.world.gaps);
     }
     void Play(const char* event, const glm::vec3& at) const {
-        if (audio && !Send({.event = event, .material = {}}, at))
-            audio->PlayOneShot(event, at);
+        if (audio)
+            PlayEvent(*audio, app.audio.world.gaps, event, at);
     }
     void Strike(std::string_view material, const char* recording, const glm::vec3& at) const {
         if (audio && !Send({.event = {},
@@ -1557,14 +1570,15 @@ static void HandleTerraformVerbs(const PlayerVerbs& verbs) {
                          aim.z);
 }
 
-static const char* VisitActionSound(const PlayerVerbs& verbs,
-                                    const Luminumbra::Client::VisitClient::Answer& answer) {
+static const char* VisitActionSound(Luminumbra::world::GameSession& session,
+                                    Luminumbra::world::SessionActionKind kind,
+                                    const glm::vec3& at) {
     using Kind = Luminumbra::world::SessionActionKind;
-    switch (answer.kind) {
+    switch (kind) {
         case Kind::Dig: {
-            auto* world = verbs.session.GetWorldSystem();
-            const float height = world->GetTerrainHeightAt(answer.at.x, answer.at.z);
-            return DigSound(world->SurfaceVertexMaterial(answer.at.x, answer.at.z, height));
+            auto* world = session.GetWorldSystem();
+            const float height = world->GetTerrainHeightAt(at.x, at.z);
+            return DigSound(world->SurfaceVertexMaterial(at.x, at.z, height));
         }
         case Kind::Fill:
             return "terraform_place";
@@ -1576,8 +1590,39 @@ static const char* VisitActionSound(const PlayerVerbs& verbs,
             return "farm_fertilize";
         case Kind::Harvest:
             return "farm_harvest";
+        case Kind::PickUp:
+            return "item_pick_up";
+        case Kind::Throw:
+            return "item_throw";
+        case Kind::Equip:
+            return "item_equip";
+        case Kind::Strike:
+            return "melee_hit";
         default:
             return nullptr;
+    }
+}
+
+// What the other players do is heard where they do it, also while this player is in a menu.
+static void HearVisitDeeds(Luminumbra::Client::VisitClient& visit,
+                           Luminumbra::world::GameSession& session,
+                           Luminumbra::Client::IAudioManager* audio,
+                           Luminumbra::Client::Audio::SoundGaps& gaps) {
+    using Kind = Luminumbra::world::SessionActionKind;
+    for (const auto& deed : visit.TakeDeeds()) {
+        glm::vec3 at(deed.at_mm[0], deed.at_mm[1], deed.at_mm[2]);
+        at *= 0.001f;
+        const char* const event =
+            deed.landed ? "item_put_down" : VisitActionSound(session, deed.kind, at);
+        if (!deed.landed && (deed.kind == Kind::Throw || deed.kind == Kind::Equip))
+            if (const auto* body =
+                    session.BodyRoster().Find(Luminumbra::World::SessionBodyKey(deed.player)))
+                at = glm::vec3(body->ledger.state().position_mm[0],
+                               body->ledger.state().position_mm[1] + 1200,
+                               body->ledger.state().position_mm[2]) *
+                     0.001f;
+        if (audio && event)
+            PlayEvent(*audio, gaps, event, at);
     }
 }
 
@@ -1622,7 +1667,7 @@ static void HandleVisitVerbs(const PlayerVerbs& verbs,
             ui->ShowMessage(answer->text);
         if (answer->result != Luminumbra::world::SessionActionResult::Done)
             continue;
-        if (const auto* sound = VisitActionSound(verbs, *answer))
+        if (const auto* sound = VisitActionSound(verbs.session, answer->kind, answer->at))
             verbs.Play(sound, answer->at);
     }
     if (const auto* hands = visit.hands()) {
@@ -5966,6 +6011,7 @@ int main(int argc, char* argv[]) {
         release_player_controller();
         together->DropBody();
         together->others.Forget();
+        together->items.Forget();
         trace_events = {};
         renderPipeline.UpdateGroundTraces(trace_events.mirror);
         gameSession.EndVisit();
@@ -6910,6 +6956,9 @@ int main(int argc, char* argv[]) {
                         own ? std::optional(own->ledger.state().key) : std::nullopt,
                         deltaTime,
                         static_cast<float>(gameSession->GetSimulationClock().fixed_dt()));
+                    together->ShowItems(gameSession.scene(), g_camera->Position, deltaTime);
+                    HearVisitDeeds(
+                        *together, *gameSession, audioManager.get(), g_app.audio.world.gaps);
                     if (g_app.worldDressing.visitedWildlife) {
                         UpdateVisitedWildlife(g_app.worldDressing.visited,
                                               gameSession.scene(),

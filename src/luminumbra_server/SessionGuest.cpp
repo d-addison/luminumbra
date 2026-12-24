@@ -16,11 +16,14 @@ namespace {
 constexpr std::size_t kRepeatedCommands = 3;
 constexpr std::size_t kWaitingLooks = 256;
 constexpr std::size_t kWaitingActions = 4;
+constexpr std::size_t kWaitingDeeds = 256;
+constexpr std::uint64_t kRecentTicks = 30;
 } // namespace
 
 struct SessionGuest::Requests {
     std::deque<world::SessionAction> actions;
     std::deque<Answer> answers;
+    std::vector<world::SessionDeed> deeds; // oldest first
     std::uint32_t sequence = 0;
 };
 
@@ -83,6 +86,7 @@ bool SessionGuest::Connect(std::shared_ptr<Net::ILockstepTransport> link,
                            std::optional<std::uint64_t>& hash) {
                         if (!m_world || !m_world->ApplySessionTick(record, verify, hash))
                             return false;
+                        KeepDeeds();
                         if (hash && on_hash)
                             on_hash(record.tick, *hash);
                         return true;
@@ -330,6 +334,24 @@ void SessionGuest::SettleActions() {
                                                 static_cast<float>(action.aim_mm[2]) * 0.001f)});
         m_requests->actions.pop_front();
     }
+}
+
+void SessionGuest::KeepDeeds() {
+    const auto news = m_world->SessionDeeds();
+    auto& deeds = m_requests->deeds;
+    deeds.insert(deeds.end(), news.begin(), news.end());
+    if (deeds.size() > kWaitingDeeds)
+        deeds.erase(deeds.begin(), deeds.end() - static_cast<std::ptrdiff_t>(kWaitingDeeds));
+}
+
+std::vector<world::SessionDeed> SessionGuest::TakeDeeds() {
+    auto deeds = std::exchange(m_requests->deeds, {});
+    // A world that catches up runs through its past, which nobody needs to hear.
+    const auto now = m_world ? m_world->TickCount() : 0;
+    std::erase_if(deeds, [&](const world::SessionDeed& deed) {
+        return (deed.player == player() && !deed.landed) || deed.tick + kRecentTicks < now;
+    });
+    return deeds;
 }
 
 std::optional<SessionGuest::Answer> SessionGuest::TakeAnswer() {

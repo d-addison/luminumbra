@@ -305,6 +305,18 @@ const world::SessionHands* ServerWorldRunner::SessionActionState(std::uint64_t p
     return m_parts ? m_parts->players.actions().Find(player) : nullptr;
 }
 
+std::span<const world::SessionDeed> ServerWorldRunner::SessionDeeds() const {
+    if (!m_parts)
+        return {};
+    return m_parts->players.actions().deeds();
+}
+
+std::span<const world::ThrownItem> ServerWorldRunner::SessionThrown() const {
+    if (!m_parts)
+        return {};
+    return m_parts->players.actions().thrown();
+}
+
 bool ServerWorldRunner::RestoreSession(std::string_view checkpoint,
                                        const std::filesystem::path& scratch_parent,
                                        const std::stop_token& stop) {

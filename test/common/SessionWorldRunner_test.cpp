@@ -255,6 +255,49 @@ TEST_F(SessionWorldRunnerTest, AGuestFollowsAStreamedWorldThatIsEditedAndReturns
     EXPECT_EQ(host->Avatars().size(), 1u);
 }
 
+TEST_F(SessionWorldRunnerTest, EveryOtherPlayerLearnsWhatAGuestDoes) {
+    using Kind = Luminumbra::world::SessionActionKind;
+    ShipFounders();
+    auto config = Config();
+    config.avatar_count = 1;
+    ASSERT_NO_FATAL_FAILURE(Host(std::move(config)));
+    ASSERT_NO_FATAL_FAILURE(Connect());
+    ASSERT_NO_FATAL_FAILURE(UntilActive());
+    SessionGuest watcher(Config(), root.path());
+    ASSERT_TRUE(watcher.Prepare()) << watcher.error();
+    const auto other_link = std::make_shared<Support::LinkState>();
+    ASSERT_TRUE(watcher.Connect(std::make_shared<Support::LinkEnd>(other_link, 1)));
+    ASSERT_TRUE(host->AddPlayer(std::make_shared<Support::LinkEnd>(other_link, 0)));
+    const auto watch = [&](const std::function<bool()>& done) {
+        ASSERT_NO_FATAL_FAILURE(Steps(4000, [&] {
+            other_link->Advance();
+            watcher.Poll();
+            return done();
+        }));
+    };
+    ASSERT_NO_FATAL_FAILURE(watch([&] { return watcher.phase() == SessionJoinPhase::Active; }));
+    (void)watcher.TakeDeeds();
+
+    const auto& self = host->Avatars()[1].position;
+    const Luminumbra::Vec3 aim(
+        self.x,
+        host->Session()->GetWorldSystem()->GetTerrainHeightAt(self.x, self.z + 3.0f),
+        self.z + 3.0f);
+    ASSERT_TRUE(guest->Do(Kind::Dig, aim, 0));
+    std::vector<Luminumbra::world::SessionDeed> seen;
+    ASSERT_NO_FATAL_FAILURE(watch([&] {
+        EXPECT_TRUE(guest->TakeDeeds().empty()) << "its own deed is answered, not reported";
+        for (const auto& deed : watcher.TakeDeeds())
+            seen.push_back(deed);
+        return !seen.empty();
+    }));
+    ASSERT_EQ(seen.size(), 1u);
+    EXPECT_EQ(seen[0].kind, Kind::Dig);
+    EXPECT_EQ(seen[0].player, guest->player());
+    EXPECT_NEAR(seen[0].at_mm[2] / 1000.0, aim.z, 0.01);
+    EXPECT_TRUE(watcher.TakeDeeds().empty()) << "news is told once";
+}
+
 TEST_F(SessionWorldRunnerTest, WhatAGuestDoesHappensInBothWorldsAndIsAnswered) {
     using Kind = Luminumbra::world::SessionActionKind;
     using Result = Luminumbra::world::SessionActionResult;

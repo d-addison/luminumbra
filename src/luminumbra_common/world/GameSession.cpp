@@ -7231,6 +7231,15 @@ std::optional<GroundObject> GameSession::TakeGroundObject(std::uint64_t id) {
 
 bool GameSession::ReturnGroundObject(GroundObject object) {
     object.flags = 0;
+    return PutGroundObject(object);
+}
+
+bool GameSession::RestGroundObject(GroundObject object) {
+    object.flags = GroundObject::kSettled;
+    return PutGroundObject(object);
+}
+
+bool GameSession::PutGroundObject(GroundObject object) {
     if (!m_activeRegionsEnabled || !m_worldSystem || m_regionFault.has_value() ||
         m_simulationEventBus.next_sequence() == std::numeric_limits<std::uint64_t>::max() ||
         !GroundObjectStore::valid(object))

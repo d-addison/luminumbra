@@ -6,6 +6,7 @@
 
 #include "VisitScreen.h"
 
+#include "app/ItemStandIns.h"
 #include "app/PlayerStandIns.h"
 #include "luminumbra_common/world/SessionAction.h"
 
@@ -16,6 +17,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace Luminumbra {
 namespace Client {
@@ -93,6 +95,10 @@ public:
         std::string text; // for the player, or empty
     };
     [[nodiscard]] std::optional<Answer> TakeAnswer();
+    // What the other players did, once, and where throws came down. Their figures move an arm.
+    [[nodiscard]] std::vector<world::SessionDeed> TakeDeeds();
+    // Draws the items near the eye. Once per frame, after the ticks.
+    void ShowItems(entt::registry& scene, const Vec3& eye, float seconds);
     // What the player carries. Null before its first action.
     [[nodiscard]] const world::SessionHands* hands() const;
 
@@ -104,6 +110,7 @@ public:
 
     VisitScreen screen = VisitScreen::None;
     App::PlayerStandIns others;
+    App::ItemStandIns items;
 
 private:
     struct State;
