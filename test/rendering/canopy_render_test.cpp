@@ -581,6 +581,36 @@ TEST_F(CanopyRender, NearGrazingLeavesRetainGapsAcrossRows) {
     EXPECT_LT(production, streakLimit);
 }
 
+TEST_F(CanopyRender, BoundTreesNeverReadMeshFiles) {
+    // A capture refuses to run once anything is sought outside its inventoried content, and
+    // tree keys name no content directory.
+    Stand stand;
+    stand.init();
+    // Variants after the first carry their own keys; the stand is wide enough to plant them all.
+    std::vector<std::shared_ptr<const Canopy>> trees{stand.tree};
+    for (const auto* part : {"oak_b", "oak_c"}) {
+        auto tree = std::make_shared<Canopy>(*stand.tree);
+        tree->part = part;
+        trees.push_back(tree);
+    }
+    stand.pass.bind_canopies(trees);
+    for (int x = -5; x <= 5; ++x)
+        for (int z = -5; z <= 5; ++z)
+            stand.plant({static_cast<float>(x), 0, static_cast<float>(z)});
+    const auto before = MeshLoader::file_read_count();
+    const auto prepared =
+        stand.pass.prepare_meshes(stand.entities, root, UploadPresentation::Settled);
+    EXPECT_GT(prepared.inventory_visits, 0u);
+    EXPECT_EQ(prepared.pending, 0u);
+    EXPECT_EQ(MeshLoader::file_read_count(), before);
+    // Drawing first asks for the variants' own keys; the next preparation would read them.
+    Camera camera({0, 2, 6}, {0, 1, 0}, -90, 0);
+    const auto near = stand.draw(camera);
+    EXPECT_EQ(near.draws, trees.size() * 3);
+    stand.pass.prepare_meshes(stand.entities, root, UploadPresentation::Settled);
+    EXPECT_EQ(MeshLoader::file_read_count(), before);
+}
+
 TEST_F(CanopyRender, SpeciesVariantsBatchEachMeshChainAndAtlasSeparately) {
     Stand stand;
     stand.init();
