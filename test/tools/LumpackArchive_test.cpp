@@ -416,7 +416,8 @@ TEST_F(LumpackArchiveTest, PackRefusesWhatAReaderWouldRefuse) {
         const auto before = Names();
         const auto result = Invoke({"pack", package, archive});
         EXPECT_EQ(result.status, 1);
-        EXPECT_EQ(result.document.at("diagnostics").at(0).at("code"), code) << result.document;
+        EXPECT_EQ(result.document.at("diagnostics").at(0).at("code").get<std::string>(), code)
+            << result.document;
         EXPECT_EQ(Names(), before);
     };
 #if !defined(_WIN32)
