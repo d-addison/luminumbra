@@ -249,6 +249,189 @@ protected:
         }
         return linkedProgram;
     }
+    /// Draws one surface tile and reads its colour and roughness.
+    std::array<float, 4>
+    Tile(float up, float retention, float film, float pores, float dust = 0, float moss = 0) const {
+        glVertexAttrib3f(1, 0, up, up == 0 ? 1.0f : 0.0f);
+        glUniform4f(glGetUniformLocation(program, "u_surfaceHistory"), film, pores, dust, moss);
+        glUniform4f(
+            glGetUniformLocation(program, "u_surfaceResponse"), retention, .4f, -.2f, .004f);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        std::array<float, 4> result{};
+        glReadPixels(64, 64, 1, 1, GL_RGBA, GL_FLOAT, result.data());
+        return result;
+    }
+
+    static std::array<float, 4> ReadTarget(GLenum buffer) {
+        glReadBuffer(buffer);
+        std::array<float, 4> result{};
+        glReadPixels(64, 64, 1, 1, GL_RGBA, GL_FLOAT, result.data());
+        glReadBuffer(GL_COLOR_ATTACHMENT2);
+        return result;
+    }
+
+    void SnowFireAndFrost(const std::array<float, 4>& dry) const {
+        // #2750: snow settles on open, level props only, and hides bare metal and finish.
+        const auto bareSide = Tile(0, 1, 0, 0);
+        glUniform1f(Uniform("u_snowCover"), 1);
+        EXPECT_EQ(Tile(1, 1, 0, 0), dry) << "a roof keeps props bare";
+        glUniform4f(Uniform("u_surfaceRoof"), 0, 0, 0, 0);
+        EXPECT_EQ(Tile(0, 1, 0, 0), bareSide) << "walls stay bare";
+        const auto metal = ReadTarget(GL_COLOR_ATTACHMENT3)[0];
+        EXPECT_GT(metal, 0.0f);
+        const auto snowy = Tile(1, 1, 0, 0);
+        EXPECT_NEAR(snowy[0], .88f, 1e-3f);
+        EXPECT_NEAR(snowy[2], .96f, 1e-3f);
+        EXPECT_NEAR(snowy[3], .95f, 1e-3f);
+        EXPECT_NEAR(ReadTarget(GL_COLOR_ATTACHMENT3)[0], 0.0f, 1e-3f);
+        glUniform1f(Uniform("u_snowCover"), .25f);
+        const auto dusting = Tile(1, 1, 0, 0);
+        EXPECT_GT(dusting[0], dry[0]);
+        EXPECT_LT(dusting[0], snowy[0]);
+        glUniform1f(Uniform("u_snowCover"), 0);
+        EXPECT_EQ(Tile(1, 1, 0, 0), dry);
+        // Fire: char alone darkens and mattes, embers emit, and zero is untouched.
+        const auto unlit = ReadTarget(GL_COLOR_ATTACHMENT5);
+        glUniform4f(Uniform("u_propState"), 1, 0, 0, 0);
+        const auto charred = Tile(1, 1, 0, 0);
+        EXPECT_LT(charred[0], .17f);
+        EXPECT_NEAR(charred[3], .95f, 1e-3f);
+        EXPECT_EQ(ReadTarget(GL_COLOR_ATTACHMENT5), unlit) << "cold char must not glow";
+        glUniform4f(Uniform("u_propState"), 1, 1, 0, 0);
+        Tile(1, 1, 0, 0);
+        const auto glowing = ReadTarget(GL_COLOR_ATTACHMENT5);
+        EXPECT_GT(glowing[0], unlit[0] + .1f);
+        EXPECT_GT(glowing[0] - unlit[0], glowing[2] - unlit[2]) << "embers are red to orange";
+        glUniform4f(Uniform("u_propState"), 0, 0, .2f, .5f);
+        const auto grimy = Tile(1, 1, 0, 0);
+        EXPECT_NEAR(grimy[0], dry[0] * .8f, 1e-3f);
+        EXPECT_NEAR(grimy[3], dry[3] + (1 - dry[3]) * .5f, 1e-3f);
+        glUniform4f(Uniform("u_propState"), 0, 0, 0, 0);
+        EXPECT_EQ(Tile(1, 1, 0, 0), dry);
+        // Frozen water: ice is smooth, frost is pale; both need cold and open sky.
+        glUniform1f(Uniform("u_surfaceCold"), 1);
+        EXPECT_EQ(Tile(1, 1, 0, 0), dry) << "a dry prop has nothing to freeze";
+        const auto ice = Tile(1, 0, 1, 0);
+        EXPECT_LT(ice[3], .2f);
+        const auto frost = Tile(1, 0, 0, 1);
+        EXPECT_GT(frost[2], dry[2] + .1f);
+        EXPECT_GT(frost[3], ice[3]);
+        glUniform4f(Uniform("u_surfaceRoof"), -1, -1, 2, 1);
+        glUniform1f(Uniform("u_surfaceCold"), 0);
+        const auto sheltered = Tile(1, 0, 0, 1);
+        glUniform1f(Uniform("u_surfaceCold"), 1);
+        EXPECT_EQ(Tile(1, 0, 0, 1), sheltered) << "no frost forms under a roof";
+        glUniform1f(Uniform("u_surfaceCold"), 0);
+        glUniform4f(Uniform("u_surfaceRoof"), 0, 0, 0, 0);
+    }
+
+    void GroundContact(const std::array<float, 4>& dry) const {
+        // Ground contact: soil climbs a wall at the terrain line and nowhere else.
+        GLuint soil = 0;
+        glGenTextures(1, &soil);
+        const auto ground = [&](float height) {
+            std::array<float, 64> texels{};
+            for (std::size_t at = 0; at < texels.size(); at += 4) {
+                texels[at] = .30f;
+                texels[at + 1] = .02f;
+                texels[at + 2] = .01f;
+                texels[at + 3] = height;
+            }
+            glActiveTexture(GL_TEXTURE14);
+            glBindTexture(GL_TEXTURE_2D, soil);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, 4, 4, 0, GL_RGBA, GL_FLOAT, texels.data());
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glActiveTexture(GL_TEXTURE0);
+        };
+        ground(.5f);
+        const auto wall = Tile(0, 1, 0, 0);
+        glUniform4f(Uniform("u_groundContact"), 0, 0, 28, .2f);
+        const auto footed = Tile(0, 1, 0, 0);
+        EXPECT_NEAR(footed[3], .92f, 1e-3f);
+        EXPECT_GT(footed[0], .2f);
+        EXPECT_LT(footed[0], .34f);
+        EXPECT_LT(footed[1], .03f);
+        const auto floor = Tile(1, 1, 0, 0);
+        EXPECT_NEAR(floor[1], dry[1] + (footed[1] - dry[1]) * .15f, .01f)
+            << "floors are walked clean";
+        // Each spot takes the soil and the terrain line under it, one metre apart.
+        // The patch repeats every four metres here, so x = 0.5 reads column 0 and
+        // x = -0.5 reads column 3.
+        const auto spots = [&](const std::array<float, 4>& west, const std::array<float, 4>& east) {
+            std::array<float, 64> texels{};
+            for (std::size_t at = 0; at < 16; ++at)
+                std::ranges::copy(at % 4 < 2 ? east : west, texels.begin() + at * 4);
+            glActiveTexture(GL_TEXTURE14);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 4, 4, GL_RGBA, GL_FLOAT, texels.data());
+            glActiveTexture(GL_TEXTURE0);
+            Tile(0, 1, 0, 0);
+            std::array<std::array<float, 4>, 2> seen{};
+            glReadPixels(32, 64, 1, 1, GL_RGBA, GL_FLOAT, seen[0].data());
+            glReadPixels(96, 64, 1, 1, GL_RGBA, GL_FLOAT, seen[1].data());
+            return seen;
+        };
+        const auto soils = spots({.02f, .30f, .01f, .5f}, {.30f, .02f, .01f, .5f});
+        EXPECT_GT(soils[0][1], soils[0][0] * 5) << "the green soil under the west side";
+        EXPECT_GT(soils[1][0], soils[1][1] * 5) << "the red soil under the east side";
+        const auto step = spots({.30f, .02f, .01f, -3}, {.30f, .02f, .01f, .5f});
+        EXPECT_EQ(step[0], wall) << "the ground falls away under the west side";
+        EXPECT_GT(step[1][0], wall[0] + .02f);
+        ground(-3);
+        EXPECT_EQ(Tile(0, 1, 0, 0), wall) << "no soil above the skirt";
+        ground(6);
+        EXPECT_EQ(Tile(0, 1, 0, 0), wall) << "no soil in a cellar";
+        ground(.5f);
+        glUniform4f(Uniform("u_groundContact"), 100, 0, 28, .2f);
+        EXPECT_EQ(Tile(0, 1, 0, 0), wall) << "the patch fades out with distance";
+        glUniform4f(Uniform("u_groundContact"), 0, 0, 28, 0);
+        EXPECT_EQ(Tile(0, 1, 0, 0), wall);
+        glDeleteTextures(1, &soil);
+    }
+
+    void SurfaceGrain() const {
+        constexpr std::array<float, 9> identity3{1, 0, 0, 0, 1, 0, 0, 0, 1};
+        const auto wall = Tile(0, 1, 0, 0);
+        // Close-up grain: tilts the normal, varies roughness, and shifts with the
+        // view only where it has depth. A negative layer leaves every output alone.
+        const auto smooth = ReadTarget(GL_COLOR_ATTACHMENT1);
+        GLuint grain = 0;
+        glGenTextures(1, &grain);
+        std::array<float, 64> relief{};
+        for (std::size_t at = 0; at < relief.size(); at += 4) {
+            relief[at] = 1; // leans along U
+            relief[at + 1] = .5f;
+            relief[at + 2] = static_cast<float>(at / 4 % 4) / 3; // roughness ramp along U
+            relief[at + 3] = 0;                                  // the deepest level
+        }
+        glActiveTexture(GL_TEXTURE15);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, grain);
+        glTexImage3D(
+            GL_TEXTURE_2D_ARRAY, 0, GL_RGBA32F, 4, 4, 1, 0, GL_RGBA, GL_FLOAT, relief.data());
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glActiveTexture(GL_TEXTURE0);
+        glUniform4f(Uniform("u_grainDetail"), 0, .5f, .5f, .2f);
+        glUniform4f(Uniform("u_grainRelief"), 0, 0, 0, 0);
+        EXPECT_EQ(Tile(0, 1, 0, 0), wall) << "faded grain is off";
+        glUniform4f(Uniform("u_grainRelief"), 0, 0, 0, 1);
+        const auto grained = Tile(0, 1, 0, 0);
+        EXPECT_GT(std::abs(grained[3] - wall[3]), .005f);
+        EXPECT_EQ(grained[0], wall[0]) << "grain must not repaint the material";
+        EXPECT_GT(ReadTarget(GL_COLOR_ATTACHMENT1)[0], smooth[0] + .05f);
+        // Turn the view so the eye is in front of the wall, at a slant. The other
+        // way round it is behind the wall, where there is no parallax to see.
+        constexpr float c = .70710678f;
+        constexpr auto slant = std::to_array<float>({c, 0, c, 0, 1, 0, -c, 0, c});
+        glUniformMatrix3fv(Uniform("u_normalView"), 1, GL_FALSE, slant.data());
+        const auto flat = Tile(0, 1, 0, 0);
+        glUniform4f(Uniform("u_grainRelief"), 0, .1f, 8, 1);
+        EXPECT_NE(Tile(0, 1, 0, 0)[3], flat[3]) << "deep grain shifts with the view";
+        glUniformMatrix3fv(Uniform("u_normalView"), 1, GL_FALSE, identity3.data());
+        glUniform4f(Uniform("u_grainDetail"), -1, 0, 0, 0);
+        EXPECT_EQ(Tile(0, 1, 0, 0), wall);
+        EXPECT_EQ(ReadTarget(GL_COLOR_ATTACHMENT1), smooth);
+        glDeleteTextures(1, &grain);
+    }
+
     GLint Uniform(const char* name) const {
         const GLint location = glGetUniformLocation(program, name);
         EXPECT_GE(location, 0) << name;
@@ -1016,14 +1199,7 @@ TEST_F(ShaderScene, MaterialLinearReferenceAndOcclusionBlend) {
     glDisableVertexAttribArray(1);
     const auto tile =
         [&](float up, float retention, float film, float pores, float dust = 0, float moss = 0) {
-            glVertexAttrib3f(1, 0, up, up == 0 ? 1.0f : 0.0f);
-            glUniform4f(glGetUniformLocation(program, "u_surfaceHistory"), film, pores, dust, moss);
-            glUniform4f(
-                glGetUniformLocation(program, "u_surfaceResponse"), retention, .4f, -.2f, .004f);
-            glDrawArrays(GL_TRIANGLES, 0, 3);
-            std::array<float, 4> result{};
-            glReadPixels(64, 64, 1, 1, GL_RGBA, GL_FLOAT, result.data());
-            return result;
+            return Tile(up, retention, film, pores, dust, moss);
         };
     glUniform1f(Uniform("u_occlusionStrength"), 0);
     glUniform1f(Uniform("u_roughnessFactor"), 1);
@@ -1091,162 +1267,9 @@ TEST_F(ShaderScene, MaterialLinearReferenceAndOcclusionBlend) {
     constexpr auto roof = std::to_array<float>({5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5});
     glUniformMatrix4fv(glGetUniformLocation(program, "u_surfaceHeights"), 1, GL_FALSE, roof.data());
     EXPECT_EQ(tile(1, 1, 1, 1), dry);
-    // #2750: snow settles on open, level props only, and hides bare metal and finish.
-    const auto readTarget = [&](GLenum buffer) {
-        glReadBuffer(buffer);
-        std::array<float, 4> result{};
-        glReadPixels(64, 64, 1, 1, GL_RGBA, GL_FLOAT, result.data());
-        glReadBuffer(GL_COLOR_ATTACHMENT2);
-        return result;
-    };
-    const auto bareSide = tile(0, 1, 0, 0);
-    glUniform1f(Uniform("u_snowCover"), 1);
-    EXPECT_EQ(tile(1, 1, 0, 0), dry) << "a roof keeps props bare";
-    glUniform4f(Uniform("u_surfaceRoof"), 0, 0, 0, 0);
-    EXPECT_EQ(tile(0, 1, 0, 0), bareSide) << "walls stay bare";
-    const auto metal = readTarget(GL_COLOR_ATTACHMENT3)[0];
-    EXPECT_GT(metal, 0.0f);
-    const auto snowy = tile(1, 1, 0, 0);
-    EXPECT_NEAR(snowy[0], .88f, 1e-3f);
-    EXPECT_NEAR(snowy[2], .96f, 1e-3f);
-    EXPECT_NEAR(snowy[3], .95f, 1e-3f);
-    EXPECT_NEAR(readTarget(GL_COLOR_ATTACHMENT3)[0], 0.0f, 1e-3f);
-    glUniform1f(Uniform("u_snowCover"), .25f);
-    const auto dusting = tile(1, 1, 0, 0);
-    EXPECT_GT(dusting[0], dry[0]);
-    EXPECT_LT(dusting[0], snowy[0]);
-    glUniform1f(Uniform("u_snowCover"), 0);
-    EXPECT_EQ(tile(1, 1, 0, 0), dry);
-    // Fire: char alone darkens and mattes, embers emit, and zero is untouched.
-    const auto unlit = readTarget(GL_COLOR_ATTACHMENT5);
-    glUniform4f(Uniform("u_propState"), 1, 0, 0, 0);
-    const auto charred = tile(1, 1, 0, 0);
-    EXPECT_LT(charred[0], .17f);
-    EXPECT_NEAR(charred[3], .95f, 1e-3f);
-    EXPECT_EQ(readTarget(GL_COLOR_ATTACHMENT5), unlit) << "cold char must not glow";
-    glUniform4f(Uniform("u_propState"), 1, 1, 0, 0);
-    tile(1, 1, 0, 0);
-    const auto glowing = readTarget(GL_COLOR_ATTACHMENT5);
-    EXPECT_GT(glowing[0], unlit[0] + .1f);
-    EXPECT_GT(glowing[0] - unlit[0], glowing[2] - unlit[2]) << "embers are red to orange";
-    glUniform4f(Uniform("u_propState"), 0, 0, .2f, .5f);
-    const auto grimy = tile(1, 1, 0, 0);
-    EXPECT_NEAR(grimy[0], dry[0] * .8f, 1e-3f);
-    EXPECT_NEAR(grimy[3], dry[3] + (1 - dry[3]) * .5f, 1e-3f);
-    glUniform4f(Uniform("u_propState"), 0, 0, 0, 0);
-    EXPECT_EQ(tile(1, 1, 0, 0), dry);
-    // Frozen water: ice is smooth, frost is pale; both need cold and open sky.
-    glUniform1f(Uniform("u_surfaceCold"), 1);
-    EXPECT_EQ(tile(1, 1, 0, 0), dry) << "a dry prop has nothing to freeze";
-    const auto ice = tile(1, 0, 1, 0);
-    EXPECT_LT(ice[3], .2f);
-    const auto frost = tile(1, 0, 0, 1);
-    EXPECT_GT(frost[2], dry[2] + .1f);
-    EXPECT_GT(frost[3], ice[3]);
-    glUniform4f(Uniform("u_surfaceRoof"), -1, -1, 2, 1);
-    glUniform1f(Uniform("u_surfaceCold"), 0);
-    const auto sheltered = tile(1, 0, 0, 1);
-    glUniform1f(Uniform("u_surfaceCold"), 1);
-    EXPECT_EQ(tile(1, 0, 0, 1), sheltered) << "no frost forms under a roof";
-    glUniform1f(Uniform("u_surfaceCold"), 0);
-    glUniform4f(Uniform("u_surfaceRoof"), 0, 0, 0, 0);
-    // Ground contact: soil climbs a wall at the terrain line and nowhere else.
-    GLuint soil = 0;
-    glGenTextures(1, &soil);
-    const auto ground = [&](float height) {
-        std::array<float, 64> texels{};
-        for (std::size_t at = 0; at < texels.size(); at += 4) {
-            texels[at] = .30f;
-            texels[at + 1] = .02f;
-            texels[at + 2] = .01f;
-            texels[at + 3] = height;
-        }
-        glActiveTexture(GL_TEXTURE14);
-        glBindTexture(GL_TEXTURE_2D, soil);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, 4, 4, 0, GL_RGBA, GL_FLOAT, texels.data());
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glActiveTexture(GL_TEXTURE0);
-    };
-    ground(.5f);
-    const auto wall = tile(0, 1, 0, 0);
-    glUniform4f(Uniform("u_groundContact"), 0, 0, 28, .2f);
-    const auto footed = tile(0, 1, 0, 0);
-    EXPECT_NEAR(footed[3], .92f, 1e-3f);
-    EXPECT_GT(footed[0], .2f);
-    EXPECT_LT(footed[0], .34f);
-    EXPECT_LT(footed[1], .03f);
-    const auto floor = tile(1, 1, 0, 0);
-    EXPECT_NEAR(floor[1], dry[1] + (footed[1] - dry[1]) * .15f, .01f) << "floors are walked clean";
-    // Each spot takes the soil and the terrain line under it, one metre apart.
-    // The patch repeats every four metres here, so x = 0.5 reads column 0 and
-    // x = -0.5 reads column 3.
-    const auto spots = [&](const std::array<float, 4>& west, const std::array<float, 4>& east) {
-        std::array<float, 64> texels{};
-        for (std::size_t at = 0; at < 16; ++at)
-            std::ranges::copy(at % 4 < 2 ? east : west, texels.begin() + at * 4);
-        glActiveTexture(GL_TEXTURE14);
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 4, 4, GL_RGBA, GL_FLOAT, texels.data());
-        glActiveTexture(GL_TEXTURE0);
-        tile(0, 1, 0, 0);
-        std::array<std::array<float, 4>, 2> seen{};
-        glReadPixels(32, 64, 1, 1, GL_RGBA, GL_FLOAT, seen[0].data());
-        glReadPixels(96, 64, 1, 1, GL_RGBA, GL_FLOAT, seen[1].data());
-        return seen;
-    };
-    const auto soils = spots({.02f, .30f, .01f, .5f}, {.30f, .02f, .01f, .5f});
-    EXPECT_GT(soils[0][1], soils[0][0] * 5) << "the green soil under the west side";
-    EXPECT_GT(soils[1][0], soils[1][1] * 5) << "the red soil under the east side";
-    const auto step = spots({.30f, .02f, .01f, -3}, {.30f, .02f, .01f, .5f});
-    EXPECT_EQ(step[0], wall) << "the ground falls away under the west side";
-    EXPECT_GT(step[1][0], wall[0] + .02f);
-    ground(-3);
-    EXPECT_EQ(tile(0, 1, 0, 0), wall) << "no soil above the skirt";
-    ground(6);
-    EXPECT_EQ(tile(0, 1, 0, 0), wall) << "no soil in a cellar";
-    ground(.5f);
-    glUniform4f(Uniform("u_groundContact"), 100, 0, 28, .2f);
-    EXPECT_EQ(tile(0, 1, 0, 0), wall) << "the patch fades out with distance";
-    glUniform4f(Uniform("u_groundContact"), 0, 0, 28, 0);
-    EXPECT_EQ(tile(0, 1, 0, 0), wall);
-    glDeleteTextures(1, &soil);
-    // Close-up grain: tilts the normal, varies roughness, and shifts with the
-    // view only where it has depth. A negative layer leaves every output alone.
-    const auto smooth = readTarget(GL_COLOR_ATTACHMENT1);
-    GLuint grain = 0;
-    glGenTextures(1, &grain);
-    std::array<float, 64> relief{};
-    for (std::size_t at = 0; at < relief.size(); at += 4) {
-        relief[at] = 1; // leans along U
-        relief[at + 1] = .5f;
-        relief[at + 2] = static_cast<float>(at / 4 % 4) / 3; // roughness ramp along U
-        relief[at + 3] = 0;                                  // the deepest level
-    }
-    glActiveTexture(GL_TEXTURE15);
-    glBindTexture(GL_TEXTURE_2D_ARRAY, grain);
-    glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA32F, 4, 4, 1, 0, GL_RGBA, GL_FLOAT, relief.data());
-    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glActiveTexture(GL_TEXTURE0);
-    glUniform4f(Uniform("u_grainDetail"), 0, .5f, .5f, .2f);
-    glUniform4f(Uniform("u_grainRelief"), 0, 0, 0, 0);
-    EXPECT_EQ(tile(0, 1, 0, 0), wall) << "faded grain is off";
-    glUniform4f(Uniform("u_grainRelief"), 0, 0, 0, 1);
-    const auto grained = tile(0, 1, 0, 0);
-    EXPECT_GT(std::abs(grained[3] - wall[3]), .005f);
-    EXPECT_EQ(grained[0], wall[0]) << "grain must not repaint the material";
-    EXPECT_GT(readTarget(GL_COLOR_ATTACHMENT1)[0], smooth[0] + .05f);
-    // Turn the view so the eye is in front of the wall, at a slant. The other
-    // way round it is behind the wall, where there is no parallax to see.
-    constexpr float c = .70710678f;
-    constexpr auto slant = std::to_array<float>({c, 0, c, 0, 1, 0, -c, 0, c});
-    glUniformMatrix3fv(Uniform("u_normalView"), 1, GL_FALSE, slant.data());
-    const auto flat = tile(0, 1, 0, 0);
-    glUniform4f(Uniform("u_grainRelief"), 0, .1f, 8, 1);
-    EXPECT_NE(tile(0, 1, 0, 0)[3], flat[3]) << "deep grain shifts with the view";
-    glUniformMatrix3fv(Uniform("u_normalView"), 1, GL_FALSE, identity3.data());
-    glUniform4f(Uniform("u_grainDetail"), -1, 0, 0, 0);
-    EXPECT_EQ(tile(0, 1, 0, 0), wall);
-    EXPECT_EQ(readTarget(GL_COLOR_ATTACHMENT1), smooth);
-    glDeleteTextures(1, &grain);
+    SnowFireAndFrost(dry);
+    GroundContact(dry);
+    SurfaceGrain();
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
     ASSERT_FALSE(HasFatalFailure());
     ResetTargets();
