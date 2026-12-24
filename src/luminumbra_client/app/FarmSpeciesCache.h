@@ -2,6 +2,7 @@
 
 #include "HearthDraws.h"
 #include "HearthLook.h"
+#include "HearthSounds.h"
 #include "HearthUse.h"
 #include "luminumbra_common/ai/CreatureSpeciesRegistry.h"
 #include "luminumbra_common/foliage/SpeciesRegistry.h"

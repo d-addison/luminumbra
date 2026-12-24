@@ -33,7 +33,6 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "app/GraphicsSessionOverrides.h"
 #include "app/GraphicsStartup.h"
 #include "app/HangWatchdog.h"
-#include "app/HearthSounds.h"
 #include "app/InputCallbacks.h"
 #include "app/KitBrowserPanel.h"
 #include "app/KitGroundDraws.h"
@@ -6647,7 +6646,8 @@ int main(int argc, char* argv[]) {
         }
 
         if (currentState == GameState::IN_GAME)
-            g_app.audio.world.fires = Luminumbra::Client::App::HearthFires(hearths.All());
+            g_app.audio.world.fires =
+                Luminumbra::Client::App::HearthFires(gameSession->PlacedHearths());
 
         // Frame audio — 3D listener, player footsteps, and the living-world
         // rain/creature-call region (app/FrameAudio.cpp).
