@@ -1,3 +1,4 @@
+#include "luminumbra_client/player/BodySounds.h"
 #include "luminumbra_common/animation/RigCompanion.h"
 #include "luminumbra_common/body/BodyCodec.h"
 #include "luminumbra_common/body/GroundActions.h"
@@ -887,5 +888,87 @@ TEST(TraversalMediumTimeline, RestoreAndOrdering) {
     RecordProperty("profile", a.profile->authority_sha256);
     RecordProperty("rig", a.profile->rig_authority);
     RecordProperty("publication", std::to_string(first));
+}
+
+// Sounds come from the real pipeline, with no audio device anywhere.
+TEST(BodySounds, PipelineStepsFollowContactsAndNeverChangeTheBody) {
+    using Luminumbra::Client::BodySoundTimeline;
+    const auto run = [](bool audio, std::vector<BodySoundEvent>& heard, bool jump) {
+        Timeline t(Sprint(0));
+        t.stances.stride_um = 2'400'000;
+        BodySoundTimeline sounds;
+        if (audio)
+            (void)sounds.Observe({&t.state(), 1});
+        auto hash = kSeed;
+        for (std::uint32_t i = 0; i < 120; ++i) {
+            // A 5 m/s launch stands in for the jump module of the traversal rig.
+            if (jump && i == 60) {
+                auto state = t.state();
+                state.support = {};
+                state.velocity_mm_s[1] = 5000;
+                auto* entry = t.registry.Find(kPlayer);
+                entry->ledger = IntentLedger(state, t.profile->verbs);
+                if (audio) {
+                    sounds.Clear();
+                    (void)sounds.Observe({&state, 1});
+                }
+            }
+            const auto result = t.step(Forward());
+            detail::fold(hash, HashPublications(result.published));
+            if (audio) {
+                auto update = sounds.Observe({&t.state(), 1});
+                heard.insert(heard.end(), update.play.begin(), update.play.end());
+                EXPECT_TRUE(update.fade.empty());
+            }
+        }
+        return std::pair{hash, t.state().position_mm[2]};
+    };
+    std::vector<BodySoundEvent> heard, none;
+    const auto on = run(true, heard, false);
+    const auto off = run(false, none, false);
+    EXPECT_EQ(on, off);
+    EXPECT_TRUE(none.empty());
+    // Two contacts for each 2.4 m stride, alternating feet.
+    ASSERT_EQ(heard.size(), static_cast<std::size_t>(on.second / 1200));
+    for (std::size_t i = 0; i < heard.size(); ++i) {
+        EXPECT_EQ(heard[i].id.kind, BodySoundKind::Footstep);
+        EXPECT_EQ(heard[i].id.detail, i % 2 == 0 ? 1 : 0);
+    }
+
+    heard.clear();
+    const auto jumped = run(true, heard, true);
+    EXPECT_EQ(jumped, run(false, none, true));
+    EXPECT_EQ(std::count_if(heard.begin(),
+                            heard.end(),
+                            [](const auto& e) { return e.id.kind == BodySoundKind::Land; }),
+              1);
+    // The 5 m/s arc leaves the ground for about 30 ticks and stays silent.
+    std::uint64_t land = 0;
+    for (const auto& event : heard)
+        if (event.id.kind == BodySoundKind::Land)
+            land = event.id.tick;
+    for (const auto& event : heard)
+        EXPECT_FALSE(event.id.tick > 61 && event.id.tick < land) << event.id.tick;
+}
+
+TEST(BodySounds, PipelineSlideStartsAndEndsOnce) {
+    Timeline t;
+    t.stances.stride_um = 2'400'000;
+    Luminumbra::Client::BodySoundTimeline sounds;
+    (void)sounds.Observe({&t.state(), 1});
+    std::vector<BodySoundEvent> heard;
+    for (int i = 0; i < 90; ++i) {
+        t.step(i == 0 ? Press(GroundVerb::Slide) : BodyIntentV1{});
+        auto update = sounds.Observe({&t.state(), 1});
+        heard.insert(heard.end(), update.play.begin(), update.play.end());
+    }
+    const auto count = [&](BodySoundKind kind) {
+        return std::count_if(heard.begin(), heard.end(), [&](const auto& e) {
+            return e.id.kind == kind && e.action == BodySoundAction::Slide;
+        });
+    };
+    EXPECT_EQ(count(BodySoundKind::ActionStart), 1);
+    EXPECT_EQ(count(BodySoundKind::ActionEnd), 1);
+    EXPECT_EQ(count(BodySoundKind::Footstep), 0);
 }
 } // namespace
