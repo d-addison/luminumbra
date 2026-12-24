@@ -34,6 +34,21 @@ from test_fixture_hash import (
 
 
 PRESETS = capture.PRESETS
+# The largest work per tick each preset does in the shipping capture; other stages do none.
+SHIPPING_COMMON = {"aether": 4096, "crops": 6, "events": 8, "grazing": 6, "plants": 6,
+                 "pollination": 6, "scent": 65536, "server_physics": 1, "server_water": 352,
+                 "soil": 65536, "wind_weather": 8192}
+SHIPPING_WORK = {
+    "default": {**SHIPPING_COMMON, "alarm": 12, "circadian": 13, "creatures": 72, "decay": 70,
+                "lifespan": 13, "migration": 13, "packs": 1, "server_streaming": 320,
+                "territory": 13},
+    "mountains": {**SHIPPING_COMMON, "alarm": 4, "circadian": 6, "creatures": 79, "decay": 77,
+                  "lifespan": 6, "migration": 6, "packs": 2, "server_streaming": 320,
+                  "territory": 6},
+    "archipelago": {**SHIPPING_COMMON, "alarm": 1, "circadian": 1, "creatures": 24, "decay": 22,
+                    "lifespan": 1, "migration": 1, "territory": 1},
+}
+SHIPPING_TOTAL = {"default": 144264, "mountains": 144243, "archipelago": 143788}
 HASH = "0123456789abcdef"
 FIXTURE_HASH = HASH * 4
 ZERO_HASH = "0" * 64
@@ -884,16 +899,16 @@ class SimBudgetGateTests(unittest.TestCase):
         self.assertIsNone(data["identity"]["revision"])
         self.assertIsNone(data["identity"]["fixture_hash"])
         self.assertEqual(set(data["presets"]), set(PRESETS))
-        idle = {"animation", "instinct", "perception", "locomotion", "energy",
-                "irrigation", "disease", "fire", "circadian", "events", "server_streaming"}
         for preset in PRESETS:
             entry = data["presets"][preset]
             self.assertEqual(set(entry["stages"]), set(capture.STAGES))
-            self.assertEqual(entry["total"]["max_work_per_tick"], 221289)
+            self.assertEqual(entry["total"]["max_work_per_tick"],
+                             sim_budget_io.headroom(SHIPPING_TOTAL[preset], 3, 2))
             self.assertEqual({name for name, stage in entry["stages"].items()
                               if stage["expect_inactive"]}, {"wind", "weather"})
             self.assertEqual({name for name, stage in entry["stages"].items()
-                              if stage["max_work_per_tick"] == 0}, idle | {"wind", "weather"})
+                              if stage["max_work_per_tick"] == 0},
+                             set(capture.STAGES) - set(SHIPPING_WORK[preset]))
             for name, stage in entry["stages"].items():
                 self.assertIs(type(stage["max_work_per_tick"]), int, f"{preset}/{name}")
                 self.assertGreaterEqual(stage["max_work_per_tick"], 0)
@@ -901,11 +916,6 @@ class SimBudgetGateTests(unittest.TestCase):
     def test_committed_limits_pass_complete_and_reject_each_stage_regression(self) -> None:
         budgets = check_sim_budgets.load_budgets(capture_baseline())
         # Synthetic traces exercise the pinned combined path, including sampled idle stages.
-        measured = {"server_physics": 1, "scent": 65536, "creatures": 11,
-                    "wind_weather": 8192, "aether": 4096, "soil": 65536,
-                    "plants": 6, "pollination": 6, "crops": 6, "grazing": 6,
-                    "lifespan": 8, "alarm": 6, "decay": 6, "territory": 6,
-                    "packs": 2, "migration": 6, "server_water": 4096}
         ticks = budgets["identity"]["ticks"]
         # Capture evidence keeps its own valid hash even though the baseline leaves it unpinned.
         directory = self.capture_dir("shipping", ticks=ticks)
@@ -914,7 +924,7 @@ class SimBudgetGateTests(unittest.TestCase):
             for stage in artifact["sim_budget"]["stages"]:
                 name = stage["name"]
                 inactive = name in {"wind", "weather"}
-                work = measured.get(name, 0)
+                work = SHIPPING_WORK[preset].get(name, 0)
                 stage.update(samples=0 if inactive else ticks,
                              work_total=work * ticks,
                              work_trace=[] if inactive else [

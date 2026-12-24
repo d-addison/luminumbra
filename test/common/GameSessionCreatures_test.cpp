@@ -435,7 +435,7 @@ TEST(GameSessionCreatures, FounderTravelsAcrossCheckpointAndReturnsToCoarseWithS
     ASSERT_EQ(copy.view<C::CreatureRegionComponent>().size(), 1u);
     const auto other = *copy.view<C::CreatureRegionComponent>().begin();
     ASSERT_EQ(A::ComputeEcologySubHash(registry), A::ComputeEcologySubHash(copy));
-    const auto step = [&](std::vector<Vec3> anchors) {
+    const auto step = [&](const std::vector<Vec3>& anchors) {
         for (auto* branch : {&game, &restored}) {
             branch->SetReplicatedSimulationAnchors(anchors);
             ASSERT_NO_FATAL_FAILURE(Tick(*branch));

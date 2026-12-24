@@ -344,10 +344,11 @@ void LoadCaves(const KitBrowser& browser, const Json& role, WorldKitContent& res
                     : name == "wall"  ? World::CaveRole::Wall
                                       : World::CaveRole::Floor;
         const auto part = kit.manifest.parts.find(cave.part);
-        const auto* prop =
-            part != kit.manifest.parts.end() && part->second.prop ? &*part->second.prop : nullptr;
-        Require(prop && !part->second.lodGlbs.empty() && seen.insert(cave.part).second,
-                "cave part " + cave.part + " is not a listed-once prop part");
+        const auto unlisted = "cave part " + cave.part + " is not a listed-once prop part";
+        Require(part != kit.manifest.parts.end(), unlisted);
+        const auto& propOf = part->second.prop;
+        const auto* prop = propOf ? &*propOf : nullptr;
+        Require(prop && !part->second.lodGlbs.empty() && seen.insert(cave.part).second, unlisted);
         Require(std::ranges::find(prop->sockets, cave.attachment, &KitSocket::name) !=
                     prop->sockets.end(),
                 "cave part " + cave.part + " has no socket " + cave.attachment);

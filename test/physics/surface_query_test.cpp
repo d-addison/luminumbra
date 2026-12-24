@@ -473,7 +473,9 @@ TEST_P(TerrainEditCollision, LoadedSurfaceHeightFollowsEditsWithoutReadingSaves)
         ASSERT_TRUE(source.sample_simulation_collision(0, 0, heights));
         for (int z = 0; z < 16; ++z)
             for (int x = 0; x < 16; ++x)
-                EXPECT_EQ(source.LoadedSurfaceHeightAt(x, z), heights[z * 17 + x]) << x << ' ' << z;
+                EXPECT_EQ(source.LoadedSurfaceHeightAt(x, z),
+                          heights[static_cast<std::size_t>(z * 17 + x)])
+                    << x << ' ' << z;
     };
     EXPECT_EQ(world->LoadedSurfaceHeightAt(8, 8), world->GetTerrainHeightAt(8, 8));
     ASSERT_GT(world->EditTerrainVoxel({8, 8, 8}, 4, false, &physics), 0);
@@ -510,7 +512,9 @@ TEST_P(TerrainEditCollision, LoadedSurfaceHeightFollowsEditsWithoutReadingSaves)
 TEST(LoadedSurfaceHeight, IsEmptyWhereAKitRockStands) {
     SHIELD_WorldSystem world(nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 4242);
     luminumbra::body::RockShape shape;
-    shape.solids.push_back({.center = {0.5f, 0.5f, 0.0f}, .half_extents = {2.0f, 0.5f, 0.3f}});
+    auto& solid = shape.solids.emplace_back();
+    solid.center = {0.5f, 0.5f, 0.0f};
+    solid.half_extents = {2.0f, 0.5f, 0.3f};
     shape.height = 1.0f;
     const auto shapes =
         std::make_shared<const std::vector<luminumbra::body::RockShape>>(1, std::move(shape));
