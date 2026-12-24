@@ -284,8 +284,9 @@ bool Encloses(const Rendering::KitModel& model, const World::StructurePiece& pie
         glm::dvec3 to(std::numeric_limits<double>::lowest());
         for (const auto& draw : level.draws->draws)
             for (int axis = 0; axis < 3; ++axis) {
-                from[axis] = std::min<double>(from[axis], draw.world_bounds.minimum[axis]);
-                to[axis] = std::max<double>(to[axis], draw.world_bounds.maximum[axis]);
+                const auto i = static_cast<std::size_t>(axis);
+                from[axis] = std::min<double>(from[axis], draw.world_bounds.minimum[i]);
+                to[axis] = std::max<double>(to[axis], draw.world_bounds.maximum[i]);
             }
         if (from.x > low.x + kTolerance || from.z > low.z + kTolerance ||
             to.x < high.x - kTolerance || to.y < high.y - kTolerance || to.z < high.z - kTolerance)

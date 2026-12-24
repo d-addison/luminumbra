@@ -8664,7 +8664,8 @@ std::vector<RuntimeCheckpoint::ModuleSlot>
 RuntimeCheckpoint::Modules(const GameSession& session, std::vector<std::string>& not_captured) {
     std::vector<ModuleSlot> slots;
     for (const auto& module : session.m_simulationSchedule->session_modules) {
-        if (!module.checkpoint) {
+        const auto& checkpoint = module.checkpoint;
+        if (!checkpoint) {
             not_captured.push_back("module " + module.owner);
             continue;
         }
@@ -8684,7 +8685,7 @@ RuntimeCheckpoint::Modules(const GameSession& session, std::vector<std::string>&
                     text(edge);
             }
         }
-        slots.push_back({module.owner, *module.checkpoint, Persistence::StableChecksum(schedule)});
+        slots.push_back({module.owner, *checkpoint, Persistence::StableChecksum(schedule)});
     }
     std::ranges::sort(slots, {}, &ModuleSlot::owner);
     if (session.m_scriptState)
@@ -11025,12 +11026,13 @@ bool GameSession::StageBodyOwners(Systems::PhysicsSystem& physics,
                                   bool joining) {
     error = "Invalid biped owner group.";
     const std::size_t local = plan.player.valid() ? 1 : 0;
-    if (record.player.has_value() != (local != 0) || record.avatars.size() != plan.avatars.size() ||
+    const auto& player = record.player;
+    if (player.has_value() != (local != 0) || record.avatars.size() != plan.avatars.size() ||
         record.avatars.size() + local > body::kViewOwnerBudget)
         return false;
     Systems::PhysicsSystem::OwnerContinuation owners(physics);
     std::vector<body::BodyContinuation> group(record.avatars.size() + local);
-    if (local && !owners.restore_player_owner(record.player->state, group.front()))
+    if (player && !owners.restore_player_owner(player->state, group.front()))
         return false;
     for (std::size_t i = 0; i < record.avatars.size(); ++i)
         if (!owners.restore_avatar_owner(record.avatars[i].physics, group[i + local]))
