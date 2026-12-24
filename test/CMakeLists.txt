@@ -2455,6 +2455,7 @@ if(LUMINUMBRA_ENABLE_DILIGENT)
         rendering/synthetic_mesh_fixture.cpp
         rendering/rhi_vulkan_diagnostic_test.cpp
         rendering/rhi_vulkan_scene_mesh_test.cpp
+        rendering/rhi_vulkan_streams_test.cpp
     )
     target_compile_definitions(rhi_vulkan_pass_test PRIVATE
         LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"

@@ -160,9 +160,9 @@ public:
     bool write_particles(GeometryHandle handle,
                          std::size_t ring,
                          std::span<const ParticleInstance> instances,
-                         std::span<const ParticleMotionHistory> history);
+                         std::span<const ParticleMotionHistory> history) override;
     // The plants that the CPU placed. A compute pass can place them instead.
-    bool write_foliage(GeometryHandle handle, std::span<const FoliageInstance> blades);
+    bool write_foliage(GeometryHandle handle, std::span<const FoliageInstance> blades) override;
 
     // The sources of a plant program that is tied already. Its draws can then report where
     // they put their vertices. False if they cannot, and the plants are drawn without that.

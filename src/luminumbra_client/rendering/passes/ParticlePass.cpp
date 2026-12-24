@@ -1081,6 +1081,7 @@ void ParticlePass::update(float dt) {
 
     m_frame_instance_count = written;
     append_effect_instances(dst, history_dst);
+    m_buffers.publish(m_ring_cursor, m_frame_instance_count);
     report_new_refusals();
 }
 

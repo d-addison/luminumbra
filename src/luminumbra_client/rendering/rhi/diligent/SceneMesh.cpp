@@ -123,7 +123,12 @@ void FullscreenDevice::drop_mesh(GeometryHandle handle) {
                 handles_.retire(image);
                 images_.erase(image);
             }
-    std::erase_if(geometry_, [&](const Geometry& known) { return known.handle == handle; });
+    const auto same = [&](const auto& known) {
+        return known.handle == handle;
+    };
+    std::erase_if(geometry_, same);
+    std::erase_if(particles_, same);
+    std::erase_if(foliage_, same);
 }
 
 void FullscreenDevice::drop_commands(BufferHandle handle) {

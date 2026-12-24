@@ -5,6 +5,7 @@
 #include "../../StaticCasters.h"
 #include "../../passes/PassUniformLocations.h"
 #include "../../passes/StaticDrawPass.h"
+#include "../PassResources.h"
 #include "../Program.h"
 #include "../RasterState.h"
 #include "KitTexture.h"
@@ -464,6 +465,12 @@ struct StaticResources::Storage : GlStore {
 
 StaticResources::StaticResources(ProgramHandle program)
     : storage_(std::make_shared<Storage>()) {
+    if (without_opengl()) {
+        // The device keeps the objects of a scene itself, under the name of this storage.
+        if (!program)
+            throw std::runtime_error("Static material shader failed to compile/link");
+        return;
+    }
     const auto name = Gl::program_name(program);
     if (!name)
         throw std::runtime_error("Static material shader failed to compile/link");

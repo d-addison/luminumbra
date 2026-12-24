@@ -346,6 +346,9 @@ struct PoseLocations {
     GLint enabled, model, morph;
 };
 
+constexpr std::size_t palette_bytes = 256 * sizeof(Mat4);
+
+// Without a name when there is no OpenGL.
 struct PaletteStorage {
     mutable PassParameterCache<ProgramHandle, PoseLocations> locations;
     GLuint name = 0;
@@ -444,13 +447,21 @@ u32 JointPalette::inventory_name() const {
 
 u64 JointPalette::capacity_bytes() const {
     const auto* storage = palettes().find(handle_);
+    if (storage && !storage->name)
+        return palette_bytes;
     return storage ? static_cast<u64>(buffer_size(storage->name)) : 0;
 }
 
 void JointPalette::create() {
     // Reserve the LMS2 skeleton limit up front. Publish only complete storage.
-    constexpr GLsizeiptr bytes = 256 * sizeof(Mat4);
+    constexpr GLsizeiptr bytes = palette_bytes;
     auto storage = std::make_unique<PaletteStorage>();
+    if (without_opengl()) {
+        // Each draw brings its own joints there, so only the handle counts.
+        reset();
+        handle_ = palettes().insert(1, std::move(storage));
+        return;
+    }
     glGenBuffers(1, &storage->name);
     const auto name = storage->name;
     if (!name)
@@ -610,14 +621,15 @@ struct IndirectStreams {
 };
 
 struct InstanceStorage {
-    DrawCount counted = resolve_draw_count();
+    DrawCount counted = without_opengl() ? DrawCount{} : resolve_draw_count();
     GLuint matrices = 0, surfaces = 0, quads = 0, vao = 0;
     mutable PassParameterCache<ProgramHandle, BatchLocations> locations;
     ~InstanceStorage() {
         if (vao)
             glDeleteVertexArrays(1, &vao);
         const GLuint buffers[]{matrices, surfaces, quads};
-        glDeleteBuffers(3, buffers);
+        if (matrices)
+            glDeleteBuffers(3, buffers);
     }
 };
 
@@ -790,6 +802,12 @@ u32 InstanceStreams::inventory_name() const {
 
 void InstanceStreams::create() {
     auto storage = std::make_unique<InstanceStorage>();
+    if (without_opengl()) {
+        // Each draw brings its own rows there, so only the handle counts.
+        reset();
+        handle_ = instance_streams().insert(1, std::move(storage));
+        return;
+    }
     const auto allocate = [](GLuint& name, std::size_t stride, const char* label) {
         glGenBuffers(1, &name);
         if (!name)

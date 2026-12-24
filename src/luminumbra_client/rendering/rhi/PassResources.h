@@ -25,7 +25,10 @@ struct TextureDesc;
 namespace Luminumbra::Rendering::Rhi {
 
 struct ArrayRange;
+struct FoliageInstance;
 struct IndexedRange;
+struct ParticleInstance;
+struct ParticleMotionHistory;
 struct PixelRead;
 
 // The images that a target draws to, in the order of the outputs.
@@ -126,6 +129,14 @@ public:
                        std::span<const VoxelVertex> vertices,
                        std::uint32_t first_index,
                        std::span<const std::uint32_t> indices) = 0;
+    // Billboards or blades of grass that a pass writes anew each time. Empty until then.
+    virtual GeometryHandle create_stream() = 0;
+    // One ring slot of the billboards. Both spans are equally long.
+    virtual bool write(GeometryHandle stream,
+                       std::size_t ring,
+                       std::span<const ParticleInstance> instances,
+                       std::span<const ParticleMotionHistory> history) = 0;
+    virtual bool write(GeometryHandle stream, std::span<const FoliageInstance> blades) = 0;
     // The whole first level of an image with 16-bit float channels. The texels have the
     // channels of the format that the pass asked for, even if the device stores more.
     virtual bool write(TextureHandle image, std::span<const float> texels) = 0;

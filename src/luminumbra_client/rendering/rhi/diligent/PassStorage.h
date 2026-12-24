@@ -42,6 +42,11 @@ public:
                              std::span<const VoxelVertex> vertices,
                              std::uint32_t first_index,
                              std::span<const std::uint32_t> indices) = 0;
+    virtual bool write_particles(GeometryHandle handle,
+                                 std::size_t ring,
+                                 std::span<const ParticleInstance> instances,
+                                 std::span<const ParticleMotionHistory> history) = 0;
+    virtual bool write_foliage(GeometryHandle handle, std::span<const FoliageInstance> blades) = 0;
     virtual bool reserve_palette_history(std::size_t bytes) = 0;
     virtual bool write_palette_history(std::size_t offset, std::span<const std::byte> data) = 0;
     // Null before a window is bound.
@@ -85,6 +90,12 @@ public:
                std::span<const VoxelVertex> vertices,
                std::uint32_t first_index,
                std::span<const std::uint32_t> indices) override;
+    GeometryHandle create_stream() override;
+    bool write(GeometryHandle stream,
+               std::size_t ring,
+               std::span<const ParticleInstance> instances,
+               std::span<const ParticleMotionHistory> history) override;
+    bool write(GeometryHandle stream, std::span<const FoliageInstance> blades) override;
     bool write(TextureHandle image, std::span<const float> texels) override;
     TextureHandle create_layers(const LayeredImage& desc, const char* label) override;
     bool write(TextureHandle image,

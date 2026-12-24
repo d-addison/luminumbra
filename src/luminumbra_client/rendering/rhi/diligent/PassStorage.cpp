@@ -1,6 +1,8 @@
 #include "PassStorage.h"
 
 #include "../../RenderResourceRegistry.h"
+#include "../FoliageDraw.h"
+#include "../ParticleDraw.h"
 #include "../SceneDraw.h"
 
 #include "GraphicsAccessories.hpp"
@@ -251,6 +253,22 @@ bool PassStorage::write(GeometryHandle ground,
                         std::span<const std::uint32_t> indices) {
     return made(ground) && device_.loss().empty() &&
            raster_.fill_ground(ground, first_vertex, vertices, first_index, indices);
+}
+
+GeometryHandle PassStorage::create_stream() {
+    return device_.loss().empty() ? handles_.insert<ResourceKind::Geometry>(1) : GeometryHandle{};
+}
+
+bool PassStorage::write(GeometryHandle stream,
+                        std::size_t ring,
+                        std::span<const ParticleInstance> instances,
+                        std::span<const ParticleMotionHistory> history) {
+    return made(stream) && device_.loss().empty() &&
+           raster_.write_particles(stream, ring, instances, history);
+}
+
+bool PassStorage::write(GeometryHandle stream, std::span<const FoliageInstance> blades) {
+    return made(stream) && device_.loss().empty() && raster_.write_foliage(stream, blades);
 }
 
 bool PassStorage::write(TextureHandle image, std::span<const float> texels) {
