@@ -100,7 +100,7 @@ The look is the base layer. Exposure stops add to it. Contrast, shadow tint and
 fill multiply it. The static studio stays neutral whatever is set.
 
 Try a look in the client with `--look-model FILE`, a document in the
-[look model schema](schemas/look-model.v1.schema.json). `--look-biome NAME` and
+schema `docs/schemas/look-model.v1.schema.json`. `--look-biome NAME` and
 `--look-scene NAME` hold one layer for the whole run. Without them the look
 follows the player. It mixes both biomes near a border, then eases to the new
 look with a 1.5 second time constant. The scene layer is `underwater` or
