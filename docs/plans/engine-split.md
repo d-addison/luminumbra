@@ -39,14 +39,18 @@ include that goes from an engine file to a game file, per CMake target. There we
 8. **Client engine part.** `luminumbra_client_engine` holds the renderer, audio, input
    and UI, and links the engine only. `luminumbra_client` adds the 17 files that present
    the game or read a game session.
+9. **Renderer start without a game.** `luminumbra_engine_graphical` opens a window and
+   draws plain terrain. It links the engine and `luminumbra_client_engine` only, and reads
+   its own content, the shaders and two material files. `EngineOnlyGraphicalHost` runs it
+   under Xvfb and compares the frame before and after the terrain arrives.
 
-The graphical host in `test/sdk/runtime_hosts` uses the installed runtime SDK only,
-which does not contain the renderer.
+The renderer is not in the installed SDK yet. The graphical host in
+`test/sdk/runtime_hosts` uses the installed runtime SDK only.
 
 ## Next
 
-1. **Renderer start without a game.** Open a window and draw plain terrain from a program
-   that links only `luminumbra_client_engine`.
+1. **Client loop.** `main_client.cpp`, `ClientAppContext.h` and the QA scenarios still
+   hold a game session, creatures and farming directly. They keep baseline rows.
 2. **Session server modes.** `ServerWorldRunner` is a concrete game class: it builds the
    creature and plant rosters itself, and the engine has no interface for it. The modes
    that use it stay game code until the engine gets a session runner interface.

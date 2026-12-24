@@ -412,6 +412,18 @@ add_test(NAME EngineOnlyHeadlessHost
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/test/sdk/test_engine_headless.py"
             "$<TARGET_FILE:luminumbra_engine_headless>")
 set_tests_properties(EngineOnlyHeadlessHost PROPERTIES TIMEOUT 300)
+if(UNIX AND NOT APPLE)
+    find_program(ENGINE_GRAPHICAL_XVFB_RUN xvfb-run)
+    if(ENGINE_GRAPHICAL_XVFB_RUN)
+        add_test(NAME EngineOnlyGraphicalHost
+            COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/test/sdk/test_engine_graphical.py"
+                    "$<TARGET_FILE:luminumbra_engine_graphical>" "${ENGINE_GRAPHICAL_XVFB_RUN}")
+        set_tests_properties(EngineOnlyGraphicalHost PROPERTIES TIMEOUT 300
+            LABELS "rendering;software-gl"
+            ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1;GALLIUM_DRIVER=llvmpipe;LUMINUMBRA_SHADER_CACHE=0"
+            RESOURCE_LOCK luminumbra_gl_context)
+    endif()
+endif()
 
 add_test(NAME ServerDiscoveryProcesses
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/gates/test_server_discovery.py"

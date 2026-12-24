@@ -99,6 +99,17 @@ target_link_libraries(luminumbra_client PUBLIC
     luminumbra_common
 )
 
+# The renderer without a game. Linking the object libraries places every engine object in
+# this program, used or not, so a leaked game reference is an undefined symbol at link time.
+add_executable(luminumbra_engine_graphical
+    luminumbra_engine_host/GraphicalHost.cpp
+    luminumbra_common/persistence/EngineOnlyAuthority.cpp
+    luminumbra_common/world/EngineOnlySession.cpp
+    ${CLIENT_ENGINE_OBJECTS}
+    $<TARGET_OBJECTS:luminumbra_monocypher>
+)
+target_link_libraries(luminumbra_engine_graphical PRIVATE luminumbra_client_engine luminumbra_engine)
+
 # --- Client QA Library (RuntimeScenarioHarness) ---
 # The QA scenario harness (the gate/scenario driver behind
 # `luminumbra_client_qa_app --scenario <name>`) lives in its own static library
