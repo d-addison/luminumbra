@@ -1,5 +1,6 @@
 #include "../support/GameSessionTestWorld.h"
 #include "../support/SystemConfigVariants.h"
+#include "ai/CreatureBodyCodec.h"
 #include "ai/CreaturePersistence.h"
 #include "ai/ThirstSystem.h"
 #include "components/AlarmComponents.h"
@@ -360,9 +361,21 @@ void ControllerJourney(unsigned workers, std::vector<std::string>& hashes) {
     ASSERT_NO_FATAL_FAILURE(Tick(game));
     hashes.push_back(A::ComputeEcologySubHash(r));
     EXPECT_EQ(A::ComputeEcologySubHash(restored.GetRegistry()), hashes.back());
-    const auto before = A::ComputeEcologySubHash(r);
+    const auto awake = A::ComputeEcologySubHash(r);
     game.SetReplicatedSimulationAnchors({});
     world.State(origin, RegionState::Frozen);
+    ASSERT_NO_FATAL_FAILURE(Tick(game));
+    // A frozen region suspends the bodies in it. Nothing else about them changes.
+    for (const auto other : r.view<A::CreatureBodyComponent>()) {
+        auto& tier = r.get<A::CreatureBodyComponent>(other).tier;
+        EXPECT_EQ(tier, A::CreatureBodyTier::Suspended);
+        tier = r.get<C::CreatureCoarseComponent>(other).tier == CreatureTier::Full
+                   ? A::CreatureBodyTier::Full
+                   : A::CreatureBodyTier::Coarse;
+    }
+    EXPECT_EQ(A::ComputeEcologySubHash(r), awake);
+    ASSERT_NO_FATAL_FAILURE(Tick(game));
+    const auto before = A::ComputeEcologySubHash(r);
     ASSERT_NO_FATAL_FAILURE(Tick(game));
     EXPECT_EQ(A::ComputeEcologySubHash(r), before);
     EXPECT_TRUE(r.view<C::CreaturePhysicsComponent>().empty());
@@ -723,12 +736,24 @@ TEST(GameSessionCreatures, AShippedNewWorldHasPersistentAnimals) {
         ASSERT_NO_FATAL_FAILURE(Tick(game));
     const auto animals = game.GetRegistry().view<C::CreatureRegionComponent>().size();
     EXPECT_GT(animals, 16u);
+    const auto bodies = [](GameSession& session) {
+        return session.GetRegistry().view<A::CreatureBodyComponent>().size();
+    };
+    EXPECT_EQ(bodies(game), animals);
 
+    const auto exported = root.path() / "exported";
+    ASSERT_TRUE(game.SaveWorldStateTo(exported));
+    std::ifstream file(exported / A::kCreaturePath);
+    const std::string saved{std::istreambuf_iterator<char>(file), {}};
+    EXPECT_NE(saved.find(A::kCreatureBodySchema), std::string::npos);
     ASSERT_TRUE(game.SaveWorldState());
     GameSession restored;
     configure(restored);
     ASSERT_TRUE(restored.LoadWorld(game.GetMetadata().worldId)) << restored.GetWorldOpenError();
     EXPECT_EQ(restored.GetRegistry().view<C::CreatureRegionComponent>().size(), animals);
+    EXPECT_EQ(bodies(restored), animals);
+    EXPECT_EQ(A::ComputeEcologySubHash(restored.GetRegistry()),
+              A::ComputeEcologySubHash(game.GetRegistry()));
 }
 
 TEST(GameSessionCreatures, AThirstyAnimalDrinksFromTheGeneratedWater) {

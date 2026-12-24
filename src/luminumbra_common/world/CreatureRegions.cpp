@@ -1,5 +1,6 @@
 #include "GameSession.h"
 
+#include "ai/CreatureBodyMirror.h"
 #include "ai/CreaturePersistence.h"
 #include "ai/CreatureSquare.h"
 #include "ai/DecompositionSystem.h"
@@ -120,6 +121,7 @@ void GameSession::PopulateActiveRegions() {
                 // Use the promotion radius on first entry. The current owner stamp
                 // prevents a founder consuming a cadence before its first full tick.
                 EnterCoarseSimulation(created.back());
+                luminumbra::ai::MirrorCreatureBody(m_registry, created.back(), true);
             }
             ledger.commit_activation(key, next, [&] {
                 m_simulationEventBus.publish(tick, topic, std::move(*payload), -1);
@@ -247,6 +249,16 @@ void GameSession::SyncCreatureRegions() {
         m_activeRegionLedger.replace_population(m_creatureOwners, m_nextCreatureOwners);
         m_creatureOwners.swap(m_nextCreatureOwners);
     }
+    // Owners, tiers and region states are settled, so saves and hashes see one state.
+    const auto& records = m_activeRegionLedger.records();
+    for (const auto entity : m_registry.view<C::CreatureComponent, C::CreatureRegionComponent>()) {
+        const auto& owner = m_registry.get<C::CreatureRegionComponent>(entity);
+        const auto record = records.find({owner.owner_x, owner.owner_z});
+        luminumbra::ai::MirrorCreatureBody(m_registry,
+                                           entity,
+                                           record != records.end() &&
+                                               record->second.state != RegionState::Frozen);
+    }
 }
 
 namespace {
@@ -304,6 +316,24 @@ void RestoreFull(entt::registry& registry,
                 if (saved.name == need.name)
                     need.pressure = pressure(saved.pressure_ppm);
     }
+}
+
+double NearestPlayer(std::span<const Vec3> anchors, const Vec3& position) {
+    double nearest = std::numeric_limits<double>::max();
+    for (const auto& anchor : anchors) {
+        if (!ActiveRegionLedger::valid_anchor(anchor))
+            continue;
+        const double dx = static_cast<double>(position.x) - anchor.x;
+        const double dz = static_cast<double>(position.z) - anchor.z;
+        nearest = std::min(nearest, dx * dx + dz * dz);
+    }
+    return std::sqrt(nearest);
+}
+
+// Players take their owners first.
+std::size_t FreeOwners(std::span<const Vec3> anchors) {
+    constexpr auto kOwners = Systems::PhysicsSystem::kSimulationOwnerBudget;
+    return kOwners - std::min(kOwners, anchors.size());
 }
 
 Vec3 Velocity(const C::CreatureLocomotionStateComponent& state) {
@@ -414,6 +444,24 @@ std::set<entt::entity> GameSession::CrowdedOutCreatures(std::span<const Vec3> an
 void GameSession::AdvanceCreatureRegions() {
     const auto anchors = SimulationAnchors();
     const auto crowded = CrowdedOutCreatures(anchors);
+    std::vector<luminumbra::ai::CreatureOwnerCandidate> nearby;
+    for (const auto entity : m_registry.view<C::CreatureComponent, C::CreatureRegionComponent>()) {
+        const auto& owner = m_registry.get<C::CreatureRegionComponent>(entity);
+        const auto& position = m_registry.get<C::TransformComponent>(entity).position;
+        const auto species = m_registry.get<C::CreatureComponent>(entity).species_id;
+        if (m_activeRegionLedger.records().at({owner.owner_x, owner.owner_z}).state ==
+                RegionState::Active &&
+            !crowded.contains(entity) &&
+            InRange(anchors,
+                    position,
+                    m_registry.get<C::CreatureCoarseComponent>(entity),
+                    m_distantPolicy->Find(species)->promote_distance_m))
+            nearby.push_back({entity, NearestPlayer(anchors, position)});
+    }
+    // An animal that finds no free owner stays distant and asks again on the next tick.
+    const auto planned =
+        luminumbra::ai::PlanCreatureOwners(m_registry, nearby, FreeOwners(anchors));
+    const std::set<entt::entity> owners(planned.begin(), planned.end());
     for (const auto entity : m_registry.view<C::CreatureComponent, C::CreatureRegionComponent>()) {
         const auto& owner = m_registry.get<C::CreatureRegionComponent>(entity);
         const auto& record = m_activeRegionLedger.records().at({owner.owner_x, owner.owner_z});
@@ -422,11 +470,7 @@ void GameSession::AdvanceCreatureRegions() {
         if (record.state == RegionState::Frozen)
             continue;
         auto& state = m_registry.get<C::CreatureCoarseComponent>(entity);
-        const auto& position = m_registry.get<C::TransformComponent>(entity).position;
-        const auto species = m_registry.get<C::CreatureComponent>(entity).species_id;
-        const bool full =
-            record.state == RegionState::Active && !crowded.contains(entity) &&
-            InRange(anchors, position, state, m_distantPolicy->Find(species)->promote_distance_m);
+        const bool full = owners.contains(entity);
         if (full && state.tier == C::CreatureTier::Coarse) {
             RestoreFull(m_registry, entity, state);
             state.tier = C::CreatureTier::Full;
@@ -440,7 +484,7 @@ void GameSession::AdvanceCreatureRegions() {
 // Terrain preparation precedes scheduling. Reserve collision coverage from
 // durable intent, including the first tick after restore, never a runtime slot.
 std::vector<Vec3> GameSession::CreatureCollisionCandidates() const {
-    std::vector<entt::entity> candidates;
+    std::vector<luminumbra::ai::CreatureOwnerCandidate> nearby;
     if (!m_distantPolicy)
         return {};
     const auto anchors = SimulationAnchors();
@@ -453,12 +497,14 @@ std::vector<Vec3> GameSession::CreatureCollisionCandidates() const {
             continue;
         const auto* rules =
             m_distantPolicy->Find(m_registry.get<C::CreatureComponent>(entity).species_id);
+        const auto& position = m_registry.get<C::TransformComponent>(entity).position;
         if (rules && InRange(anchors,
-                             m_registry.get<C::TransformComponent>(entity).position,
+                             position,
                              m_registry.get<C::CreatureCoarseComponent>(entity),
                              rules->promote_distance_m))
-            candidates.push_back(entity);
+            nearby.push_back({entity, NearestPlayer(anchors, position)});
     }
+    auto candidates = luminumbra::ai::PlanCreatureOwners(m_registry, nearby, FreeOwners(anchors));
     luminumbra::ai::OrderCreatureParticipants(m_registry, candidates, true);
     std::vector<Vec3> positions;
     for (auto entity : candidates) {

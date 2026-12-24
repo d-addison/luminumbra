@@ -8780,7 +8780,8 @@ bool GameSession::PrepareCreatureSave(const Ecs::EntityRegistrySnapshot& plants,
     try {
         SyncCreatureRegionsWhen(m_activeRegionsEnabled);
         if (m_activeRegionsEnabled && !m_creatureOwners.empty()) {
-            const auto snapshot = luminumbra::ai::BuildCreatureSnapshot(m_registry);
+            const auto snapshot =
+                luminumbra::ai::BuildCreatureSnapshot(m_registry, {.bodies = true});
             std::string error;
             if (!AdmitSessionCreatures(
                     snapshot, m_distantPolicy.get(), &m_activeRegionLedger, error) ||
@@ -8819,9 +8820,10 @@ bool GameSession::PrepareContainerSave(const Ecs::EntityRegistrySnapshot& plants
         }
         if (m_activeRegionsEnabled) {
             // The save must not publish identities its own load would refuse.
-            const auto creatures = m_creatureOwners.empty()
-                                       ? luminumbra::ai::CreatureSnapshot{}
-                                       : luminumbra::ai::BuildCreatureSnapshot(m_registry);
+            const auto creatures =
+                m_creatureOwners.empty()
+                    ? luminumbra::ai::CreatureSnapshot{}
+                    : luminumbra::ai::BuildCreatureSnapshot(m_registry, {.bodies = true});
             const std::string refusal = Persistence::ValidateContainerIdentities(
                 snapshot, m_activeRegionLedger, m_groundObjects, plants, creatures);
             if (!refusal.empty()) {

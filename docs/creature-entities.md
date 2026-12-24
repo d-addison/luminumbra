@@ -345,9 +345,16 @@ including the final newline. The legacy runtime roster retains its v2 hash.
 
 ## Body continuation {#creature-body}
 
-A creature can carry the common body state: position in millimetres, velocity,
-gait, resources, queued actions and support. This path is switched off. No
-session adds the component, and saves without it keep the v1 schema and bytes.
+Every physics-controlled persistent creature carries the common body state:
+position in millimetres, velocity, gait, resources, queued actions and support.
+It gets one when it is founded, born or admitted. Creatures from a v1 save get
+one when the world opens, and the next save is v2. Own worlds, hosted worlds,
+checkpoints for visitors and saves all carry it.
+
+`ai/CreatureBodyMirror.h` keeps the body equal to whatever moves the animal: the
+physics avatar in full simulation, the coarse step at a distance. The body does
+not move by itself yet, because the common body step has no creature profiles
+(#2391). So yaw stays zero and a grounded body has a placeholder support.
 
 A document with at least one `Body` member uses
 `luminumbra.creature_entities.v2`. Load and build refuse such a document unless
@@ -375,7 +382,16 @@ Every check runs before the destination registry changes:
 ## Body tier transfer {#creature-body-tiers}
 
 `ai/CreatureTierTransfer.h` holds the rules that move a body between full,
-coarse and suspended simulation. No session calls them yet.
+coarse and suspended simulation. The session uses them like this:
+
+- The species' `promote_distance_m` and the wildlife bounds select the animals
+  that are near enough. The plan then ranks them for the owners that players
+  leave free. An animal without an owner stays coarse and asks again next tick.
+- The saved tier is Full, Coarse or Suspended. A frozen region suspends its
+  bodies. Their last simulated tick stays where it was.
+
+The body pool, the 48 m and 64 m distances, and the certified routes below wait
+for the common body step.
 
 | Tier | Owner | Time |
 | --- | --- | --- |

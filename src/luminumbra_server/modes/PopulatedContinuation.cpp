@@ -47,7 +47,7 @@ bool Founded(const GameSession& game) {
 
 Json Capture(GameSession& game) {
     const auto& registry = game.GetRegistry();
-    const auto snapshot = ai::BuildCreatureSnapshot(registry);
+    const auto snapshot = ai::BuildCreatureSnapshot(registry, {.bodies = true});
     Json state{{"tick", game.GetWorldClock().tick()},
                {"next_id", game.GetActiveRegionLedger().next_persistent_id()},
                {"ecology", ai::ComputeEcologySubHash(registry)},
