@@ -19,6 +19,7 @@ namespace {
 using namespace luminumbra::body;
 using Luminumbra::Client::BodySoundTimeline;
 using Luminumbra::Client::BodySoundUpdate;
+using Luminumbra::Client::StrikesSurface;
 
 BodyState Ground(std::uint64_t tick = 1) {
     BodyState state;
@@ -192,6 +193,22 @@ TEST(BodySoundEvents, EveryGaitStanceMediumAndActionHasACue) {
         state.modules[0].bytes[0] = static_cast<std::uint8_t>(action);
         EXPECT_NE(SoundAction(state), BodySoundAction::Unknown) << int(action);
     }
+}
+
+TEST(BodySoundTimeline, OnlyFeetAndLandingsStrikeTheSurface) {
+    for (std::uint8_t i = 0; i < static_cast<std::uint8_t>(BodySoundKind::Count); ++i) {
+        BodySoundEvent event;
+        event.id.kind = static_cast<BodySoundKind>(i);
+        EXPECT_EQ(StrikesSurface(event), i == 0 || event.id.kind == BodySoundKind::Land) << +i;
+    }
+    // Steps follow the gait phase: 61 ticks at 3276 of 65536 pass six half strides.
+    BodySoundTimeline timeline;
+    std::ptrdiff_t steps = 0;
+    for (const auto& state : Walk(62)) {
+        const auto heard = timeline.Observe({&state, 1});
+        steps += std::count_if(heard.play.begin(), heard.play.end(), StrikesSurface);
+    }
+    EXPECT_EQ(steps, 6);
 }
 
 TEST(BodySoundTimeline, ReplayAndRedeliveryPlayNothingTwice) {

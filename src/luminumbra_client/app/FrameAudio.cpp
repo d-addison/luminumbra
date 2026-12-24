@@ -14,6 +14,7 @@
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/systems/WeatherSystem.h"
 #include "luminumbra_common/world/GameSession.h"
+#include "player/BodySounds.h"
 #include "rendering/Camera.h"
 #include "rendering/Canopy.h"
 #include "rendering/LiquidBody.h"
@@ -74,36 +75,39 @@ void UpdateListenerEnvironment(GameState currentState,
     }
 }
 
-// Material-keyed player footsteps.
+// Material-keyed player footsteps. The body controller decides when a foot or the whole
+// body strikes the ground; this only names the surface under that contact. Live play only,
+// never in scenario captures.
 void UpdatePlayerFootsteps(ClientAppContext& app,
                            FrameAudioState& audio,
                            GameState currentState,
-                           float deltaTime,
                            Luminumbra::Client::IAudioManager* audioManager,
-                           Luminumbra::Rendering::Camera* camera,
                            Luminumbra::world::GameSession* gameSession,
-                           const ScenarioHarness::RuntimeScenarioConfig& scenario_config) {
-    // Player FOOTSTEPS (interactive audio): when the player walks, play a footstep keyed to the
-    // surface material under them (stone vs grass/soil/etc.), at a distance-based cadence so it
-    // tracks speed. Render/audio-only; live play only (never in scenario captures, so
-    // determinism and the visual gates are untouched). Stride length / speed gates are tunable
-    // by ear.
-    if (currentState == GameState::IN_GAME && audioManager && camera && !app.hud.paused &&
-        !scenario_config.active() && gameSession && gameSession->GetWorldSystem()) {
-        const glm::vec3 fp = camera->Position;
-        if (audio.PlayerFootstep(fp, deltaTime)) {
-            auto* fws = gameSession->GetWorldSystem();
-            const float fth = fws->GetTerrainHeightAt(fp.x, fp.z);
-            const auto support = fws->SurfaceVertexMaterial(fp.x, fp.z, fth);
-            // Shallow films wet the support even inside the camera's surface margin.
-            const auto live = fws->ResidentWaterAt(fp.x, fp.z);
-            const float bed = live ? static_cast<float>(live->bed_mm) / 1000.0f : fth;
-            const glm::vec3 contact(fp.x, bed, fp.z);
-            const bool wet = fp.y >= bed && (live ? live->wet() : fws->IsUnderwater(contact));
-            const char* fev = FrameAudioState::FootstepEvent(support, wet);
-            audioManager->PlayOneShot(fev, contact);
-            audio.traversalCue = .35f;
-        }
+                           const ScenarioHarness::RuntimeScenarioConfig& scenario_config,
+                           const BodySoundUpdate& player) {
+    if (currentState != GameState::IN_GAME || !audioManager || app.hud.paused ||
+        scenario_config.active() || !gameSession || !gameSession->GetWorldSystem())
+        return;
+    auto* fws = gameSession->GetWorldSystem();
+    for (const auto& event : player.play) {
+        if (!StrikesSurface(event))
+            continue;
+        const auto& mm = event.position_mm;
+        const glm::vec3 fp(static_cast<float>(static_cast<double>(mm[0]) / 1000.0),
+                           static_cast<float>(static_cast<double>(mm[1]) / 1000.0),
+                           static_cast<float>(static_cast<double>(mm[2]) / 1000.0));
+        const float fth = fws->GetTerrainHeightAt(fp.x, fp.z);
+        const auto support = fws->SurfaceVertexMaterial(fp.x, fp.z, fth);
+        // Shallow films wet the support even inside the camera's surface margin.
+        const auto live = fws->ResidentWaterAt(fp.x, fp.z);
+        const float bed = live ? static_cast<float>(live->bed_mm) / 1000.0f : fth;
+        const glm::vec3 contact(fp.x, bed, fp.z);
+        // Feet may rest a little under the coarse bed. Well below it is a cave.
+        const bool wet =
+            fp.y >= bed - 1.0f && (live ? live->wet() : fws->IsUnderwater(contact));
+        const char* fev = FrameAudioState::FootstepEvent(support, wet);
+        audioManager->PlayOneShot(fev, fp);
+        audio.traversalCue = .35f;
     }
 }
 
@@ -487,7 +491,8 @@ void UpdateFrameAudio(ClientAppContext& app,
                       luminumbra::core::SystemConfig& systemConfig,
                       Luminumbra::world::GameSession* gameSession,
                       Luminumbra::Rendering::RenderPipeline& renderPipeline,
-                      const ScenarioHarness::RuntimeScenarioConfig& scenario_config) {
+                      const ScenarioHarness::RuntimeScenarioConfig& scenario_config,
+                      const BodySoundUpdate& player) {
     UpdateListenerEnvironment(
         currentState, deltaTime, audioManager, envAudio, camera, gameSession, renderPipeline);
     // Drain even when muted. Re-enabling playback must not replay a stale hit.
@@ -496,7 +501,7 @@ void UpdateFrameAudio(ClientAppContext& app,
                           ? audioManager
                           : nullptr);
     UpdatePlayerFootsteps(
-        app, audio, currentState, deltaTime, audioManager, camera, gameSession, scenario_config);
+        app, audio, currentState, audioManager, gameSession, scenario_config, player);
     UpdateLivingWorldAudio(app,
                            audio,
                            currentState,

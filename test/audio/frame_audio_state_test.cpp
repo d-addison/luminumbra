@@ -171,9 +171,6 @@ void ExpectFresh(const FrameAudioState& audio) {
     EXPECT_DOUBLE_EQ(audio.soundscape.seconds, 0.);
     EXPECT_TRUE(audio.pendingThunder.empty());
     EXPECT_TRUE(audio.stride.empty());
-    EXPECT_FALSE(audio.footInitialized);
-    EXPECT_EQ(audio.footLastPos, glm::vec3(0.0f));
-    EXPECT_FLOAT_EQ(audio.footDist, 0.0f);
     EXPECT_FLOAT_EQ(audio.envTimer, 0.0f);
     EXPECT_FLOAT_EQ(audio.callTimer, 0.0f);
     EXPECT_FLOAT_EQ(audio.sleepTimer, 0.0f);
@@ -195,8 +192,6 @@ TEST(FrameAudioState, WorldReplacementDoesNotInheritReusedEntityStrideOrTimers) 
         audio.BeginCreatureFrame();
         EXPECT_FALSE(audio.CreatureFootfall(oldKey, {0.0f, 0.0f}, 1.7f));
         EXPECT_FALSE(audio.CreatureFootfall(oldKey, {1.5f, 0.0f}, 1.7f));
-        EXPECT_FALSE(audio.PlayerFootstep({0.0f, 0.0f, 0.0f}, 0.5f));
-        EXPECT_FALSE(audio.PlayerFootstep({1.5f, 0.0f, 0.0f}, 0.5f));
         audio.AdvanceTimers(0.49f);
         audio.soundscape.seconds = 2.5;
         audio.soundscape.attempt = 4;
@@ -213,7 +208,6 @@ TEST(FrameAudioState, WorldReplacementDoesNotInheritReusedEntityStrideOrTimers) 
     ASSERT_EQ(newKey, oldKey);
     // Old history would play a footfall immediately (1.5 + 0.5 >= 1.7).
     EXPECT_FALSE(audio.CreatureFootfall(newKey, {2.0f, 0.0f}, 1.7f));
-    EXPECT_FALSE(audio.PlayerFootstep({2.0f, 0.0f, 0.0f}, 0.5f));
     audio.AdvanceTimers(0.02f);
     EXPECT_FLOAT_EQ(audio.envTimer, 0.02f);
     EXPECT_FLOAT_EQ(audio.callTimer, 0.02f);
@@ -248,21 +242,11 @@ TEST(FrameAudioState, ResetStopsOnlyOwnedLoopsAndIsIdempotentWithOrWithoutBacken
     }
 }
 
-TEST(FrameAudioState, PlayerCadenceRetainsSpeedGatesAndFirstEligibleFrameAnchoring) {
-    FrameAudioState audio;
-    EXPECT_FALSE(audio.PlayerFootstep({100.0f, 0.0f, 0.0f}, 0.5f));
-    EXPECT_FALSE(audio.PlayerFootstep({101.0f, 20.0f, 0.0f}, 0.5f));
-    EXPECT_TRUE(audio.PlayerFootstep({102.0f, 0.0f, 0.0f}, 0.5f));
-    EXPECT_FLOAT_EQ(audio.footDist, 0.0f);
-    EXPECT_FALSE(audio.PlayerFootstep({103.0f, 0.0f, 0.0f}, 0.5f));
-    EXPECT_FALSE(audio.PlayerFootstep({103.0f, 0.0f, 0.0f}, 0.5f));
-    EXPECT_FLOAT_EQ(audio.footDist, 0.0f);
-    EXPECT_FALSE(audio.PlayerFootstep({200.0f, 0.0f, 0.0f}, 0.5f));
-    EXPECT_FALSE(audio.PlayerFootstep({201.0f, 0.0f, 0.0f}, 0.0f));
-    EXPECT_FALSE(audio.PlayerFootstep({202.0f, 0.0f, 0.0f}, -1.0f));
-    EXPECT_FLOAT_EQ(audio.footDist, 0.0f);
-    EXPECT_FALSE(audio.PlayerFootstep({203.0f, 0.0f, 0.0f}, 0.5f));
-    EXPECT_TRUE(audio.PlayerFootstep({204.0f, 0.0f, 0.0f}, 0.5f));
+TEST(FrameAudioState, FootstepNamesTheSurfaceAndWaterWins) {
+    using Luminumbra::MaterialType;
+    EXPECT_STREQ(FrameAudioState::FootstepEvent(MaterialType::Stone, false), "footstep_stone");
+    EXPECT_STREQ(FrameAudioState::FootstepEvent(MaterialType::Sand, false), "footstep_sand");
+    EXPECT_STREQ(FrameAudioState::FootstepEvent(MaterialType::Stone, true), "footstep_water");
 }
 
 TEST(FrameAudioState, CreatureGaitsRetainRemainderTeleportAndClearThreshold) {

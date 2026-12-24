@@ -119,4 +119,9 @@ BodySoundUpdate BodySoundTimeline::Reconcile(std::uint64_t first) {
     return update;
 }
 
+bool StrikesSurface(const luminumbra::body::BodySoundEvent& event) {
+    using luminumbra::body::BodySoundKind;
+    return event.id.kind == BodySoundKind::Footstep || event.id.kind == BodySoundKind::Land;
+}
+
 } // namespace Luminumbra::Client

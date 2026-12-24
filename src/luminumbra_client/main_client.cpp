@@ -6076,7 +6076,8 @@ int main(int argc, char* argv[]) {
                          g_systemConfig,
                          gameSession.get(),
                          renderPipeline,
-                         scenario_config);
+                         scenario_config,
+                         g_localPlayer ? g_localPlayer->TakeSounds() : BodySoundUpdate{});
 
         // mirror each forager's authoritative grid cell -> a world transform so the
         // colony has live positions, and a 10 s delivery-count heartbeat proving the double-bridge

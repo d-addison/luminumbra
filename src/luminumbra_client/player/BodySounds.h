@@ -33,4 +33,7 @@ private:
     std::vector<Heard> heard_;
 };
 
+// Whether a foot or the whole body struck a surface, so the surface material names the sound.
+[[nodiscard]] bool StrikesSurface(const luminumbra::body::BodySoundEvent& event);
+
 } // namespace Luminumbra::Client
