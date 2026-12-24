@@ -26,10 +26,11 @@ public:
     GpuTimestamps(Diligent::IRenderDevice& device, Diligent::IDeviceContext& context);
 
     bool supported() const;
-    // Diligent does not expose the real width. Vulkan promises at least 36 valid
-    // bits wherever timestamps are supported, so report that lower bound.
+    // The width of the nanoseconds given out here, not of the device's own counter.
+    // Diligent hides that one. If it wraps inside a pass, the pair runs backwards and
+    // the timer reports no value for that one frame.
     unsigned counter_bits() const {
-        return supported() ? 36u : 0u;
+        return supported() ? 64u : 0u;
     }
     // Writes zero for a query that could not be made.
     void create(Query* queries, int count);

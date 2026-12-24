@@ -4,10 +4,12 @@
 #include "EngineFactoryVk.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstring>
 #include <exception>
 #include <mutex>
+#include <string_view>
 #include <utility>
 
 namespace Luminumbra::Rendering::Rhi::DiligentBackend {
@@ -32,12 +34,26 @@ std::vector<std::string> logged() {
 
 DebugMessageCallbackType previous_callback = nullptr;
 
+// Diligent notes this once while it turns validation on. It speaks of the installed layer's
+// age and not of anything we asked Vulkan to do. The layer still runs.
+bool layer_age(std::string_view message) {
+    return message.starts_with("Layer 'VK_LAYER_KHRONOS_validation' version (") &&
+           message.find("is less than the header version") != std::string_view::npos;
+}
+
+// Performance advice about a shader output that no attachment takes, and about a vertex
+// input that no shader reads. Vulkan defines both: the value is dropped, as OpenGL drops it.
+// One program serves targets and meshes of different shapes on purpose. Everything else the
+// layer says stays visible.
+constexpr std::array<const char*, 2> unused_value_advice{"Undefined-Value-ShaderOutputNotConsumed",
+                                                         "WARNING-Shader-OutputNotConsumed"};
+
 void DILIGENT_CALL_TYPE record_message(DEBUG_MESSAGE_SEVERITY severity,
                                        const Char* message,
                                        const Char* function,
                                        const Char* file,
                                        int line) {
-    if (severity != DEBUG_MESSAGE_SEVERITY_INFO && message) {
+    if (severity != DEBUG_MESSAGE_SEVERITY_INFO && message && !layer_age(message)) {
         auto& log = message_log();
         const std::lock_guard lock(log.mutex);
         log.lines.emplace_back(message);
@@ -168,6 +184,10 @@ DeviceVk::Creation DeviceVk::create(const DeviceRequest& request) {
         info.EnableValidation = request.validation;
         info.Features.ComputeShaders = DEVICE_FEATURE_STATE_ENABLED;
         info.Features.IndependentBlend = DEVICE_FEATURE_STATE_ENABLED;
+        // Fragment shaders that read gl_PrimitiveID need it.
+        info.Features.GeometryShaders = DEVICE_FEATURE_STATE_OPTIONAL;
+        info.IgnoreDebugMessageCount = static_cast<Uint32>(unused_value_advice.size());
+        info.ppIgnoreDebugMessageNames = unused_value_advice.data();
         info.Features.TimestampQueries = snapshot.adapter.timestamps
                                              ? DEVICE_FEATURE_STATE_OPTIONAL
                                              : DEVICE_FEATURE_STATE_DISABLED;
