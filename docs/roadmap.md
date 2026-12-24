@@ -6,15 +6,19 @@ and which checks applied.
 
 ## Current state
 
-**v0.3.2 is released.** The performance overhaul followed v0.3.0 directly.
+**v0.3.3 is released.** Its [release notes](release-notes-v0.3.3.md) list the
+changes, compatibility limits and known gaps.
+
+v0.3.2, the performance overhaul, followed v0.3.0 directly.
 v0.3.1 was never released. Its planned work was folded into v0.3.2.
-The [release notes](release-notes-v0.3.2.md) describe the packages, SBOMs,
+The [v0.3.2 release notes](release-notes-v0.3.2.md) describe the packages, SBOMs,
 attestations, reused qualification runs and owner exemptions. The
 six gates in `docs/release-gates/v0.3.2.json` identify the qualified revision.
 They do not certify the expanded distant-world contract.
 
-**v0.3.3 is the current milestone.** It covers distant creatures and far-world
-binding. v0.3.4 qualifies that work on one candidate. The
+**v0.4.0 is the current milestone.** Three releases remain in this plan: v0.4.0,
+v0.5.0 and v1.0.0. They carry the work of the former v0.3.4 to v0.9.0
+milestones. The
 [implementation and acceptance map](distant-world-implementation-status.md)
 pairs each capability with source and regression evidence.
 
@@ -80,22 +84,20 @@ commitments remain assigned.
 |---|---|---|
 | [v0.3.0 — Acceptance and release](https://github.com/d-addison/luminumbra/milestone/1) | Published as a signed source-only release with the native gate waiver recorded above. | [Separate content, save and visual acceptance](https://github.com/d-addison/luminumbra-game/milestone/1) |
 | [v0.3.2 — Performance overhaul](https://github.com/d-addison/luminumbra/milestone/10) | Released. See the [release notes](release-notes-v0.3.2.md) for scope and exemptions. | The release smoke runs used the game asset pack. |
-| [v0.3.3 — Distant creatures and far-world binding](https://github.com/d-addison/luminumbra/milestone/11) | Current. Integrate persistent wildlife, Ladder in ordinary sessions, edits across all tiers, the edited-world tour and reviewed streaming limits. | Authored population and activation policy, populated worlds and edit workloads. |
-| [v0.3.4 — Distant-world verification and hardening](https://github.com/d-addison/luminumbra/milestone/12) | Qualify one candidate across all coverage, timing, budget and determinism checks. Resolve failures without weakening gates. | Matching content identities, composed scenes and visual evidence. |
-| [v0.3.5 — Engine/SDK foundations and separation](https://github.com/d-addison/luminumbra/milestone/2) | Installed SDK, independent consumer, game-free hosts, lifecycle and state registration, optional field and behavior modules, UI services and dependency checks. | [Populated compatibility fixtures, mechanics and content extraction, standalone launchers and script composition](https://github.com/d-addison/luminumbra-game/milestone/2) |
-| [v0.4.0 — Continuing-world multiplayer](https://github.com/d-addison/luminumbra/milestone/3) | Verify default regional continuation at 30 Hz (#320), checkpoints, catch-up, first joins, identity-preserving reconnect, two-peer lockstep reconnect, physical avatars, discovery and live transport. | [Host, join and reconnect flows, browser, physical avatars, network AI clients and composed previews](https://github.com/d-addison/luminumbra-game/milestone/3) |
-| [v0.5.0 — Environmental audio](https://github.com/d-addison/luminumbra/milestone/4) | Diffuse RT60 DSP, weather-loop lifecycle, thunder propagation and device-independent decoding/graph acceptance. | [Soundscape/event integration, authored acoustic tuning and audible packaged acceptance.](https://github.com/d-addison/luminumbra-game/milestone/4) |
-| [v0.6.0 — Dynamic motion history](https://github.com/d-addison/luminumbra/milestone/5) | Previous rendered transforms/bones, history validity, depth disocclusion and reset/resource/performance qualification. | [Animated avatar/wildlife fixtures and real gameplay/world-transition history acceptance.](https://github.com/d-addison/luminumbra-game/milestone/5) |
-| [v0.7.0 — Rendering foundation — provisional](https://github.com/d-addison/luminumbra/milestone/6) | Production backend, capability settings, native Windows/Linux/Proton hardware coverage and views beyond the five-tier ladder. The 16 km campaign belongs to v0.3.4. | [Composed scene/UI parity, terrain/material/weather/water/long-view acceptance and scalable settings.](https://github.com/d-addison/luminumbra-game/milestone/6) |
-| [v0.8.0 — Reconstruction and latency — provisional](https://github.com/d-addison/luminumbra/milestone/7) | Qualified reconstruction, dynamic resolution, latency and prerequisite-gated optional frame generation. | [Effective player settings and representative visual/input workloads.](https://github.com/d-addison/luminumbra-game/milestone/7) |
-| [v0.9.0 — Lighting and effects — provisional](https://github.com/d-addison/luminumbra/milestone/8) | Improved raster lighting, optional hybrid RT/denoising and reusable field-effect interfaces. | [Game lighting integration and proposed aether visuals, provisionally placed pending architecture review.](https://github.com/d-addison/luminumbra-game/milestone/8) |
+| [v0.3.3 — Distant creatures and far-world binding](https://github.com/d-addison/luminumbra/milestone/11) | Released. See the [release notes](release-notes-v0.3.3.md). | Pinned asset packs. |
+| [v0.3.4 — Distant-world verification and hardening](https://github.com/d-addison/luminumbra/milestone/12) | No separate release. Its open work moved to the milestones below. | Moved with it. |
+| [v0.3.5 — Engine/SDK foundations and separation](https://github.com/d-addison/luminumbra/milestone/2) | No separate release. Its open work moved to the milestones below. | Moved with it. |
+| [v0.4.0 — The world is real](https://github.com/d-addison/luminumbra/milestone/3) | Kits, creatures and generated ground in the world, player controller, and separation of the engine from the game. | [Content, mechanics and launchers on the game side](https://github.com/d-addison/luminumbra-game/milestone/3) |
+| [v0.5.0 — Play together, hear it, see far](https://github.com/d-addison/luminumbra/milestone/4) | Multiplayer sessions, the sound engine, the production rendering backend and longer view distance. | [Host and join flows, sound content and the first campfire](https://github.com/d-addison/luminumbra-game/milestone/4) |
+| [v1.0.0 — Fast, beautiful, stable](https://github.com/d-addison/luminumbra/milestone/14) | Performance and timing evidence, the full Windows qualification run, and frozen save, network and mod formats. | [Final content and release acceptance](https://github.com/d-addison/luminumbra-game/milestone/12) |
 
 Full installed SDK delivery and game extraction in Foundations depend on
 independently verified v0.3 publication **and** the agreed architecture and
 implementation approval. Accepted ownership/authoring direction is recorded
 in [Engine/game ownership](engine-game-boundary.md). Roadmap population does not
 waive that implementation gate. The optional [authoring tools](compiled-prefab-runtime.md)
-may be refreshed and qualified separately. v0.7–v0.9 remain provisional.
+may be refreshed and qualified separately. The v0.6 to v0.9 milestones are
+closed. Their open work moved to v0.4.0, v0.5.0 and v1.0.0.
 
 The foundation precedes substantial v0.4 work and does not renumber or reduce its
 commitments. Keep authoritative first-time joins, continuing reconnect, strict
@@ -112,7 +114,7 @@ Implementation follows owner review and publication of v0.3.3. Milestone 16
 (A) covers the shared intent core, biped movement, handling and prediction.
 Milestone 17 (B) extends it to creature bodies, possession, mounts and active
 ragdoll. Both gate correctness and native visuals. Timing and comparative
-A/B evidence belong to milestone 7 (v0.8.0).
+A/B evidence belong to v1.0.0.
 
 ### Prop kit v2
 
@@ -120,7 +122,7 @@ Milestone 18 covers props, moving pieces, materials and acoustics. The
 [engine contracts](plans/prop-kit-v2.md) and [implementation waves](plans/prop-kit-v2-tasks.md)
 start with offline producer admission. One working village must pass the
 combined proof before the full catalogue rolls out. Native timing belongs
-to v0.8.0.
+to v1.0.0.
 
 ## Limits and acceptance still tracked
 
@@ -139,6 +141,9 @@ own evidence. See the [audio release policy](audio-release-policy.md) and
 startup and compatibility requirements.
 
 ## Work-package index
+
+The sections below keep the original version numbers. Work listed under v0.3.4 to
+v0.9.0 now ships in v0.4.0, v0.5.0 or v1.0.0, as shown by each issue's milestone.
 
 Each issue records owner, recovery state, remaining changes, dependencies,
 acceptance and evidence required for closure. Capability and game-integration

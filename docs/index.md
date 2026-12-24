@@ -80,5 +80,5 @@ build/debug/bin/luminumbra_client_app --no-audio
 build/debug/bin/luminumbra_server_app --smoke --root . --preset default --seed 1337 --ticks 90 --autosave-ticks 30
 ```
 
-Luminumbra builds its engine and applications together from one tree (`v0.3.2` released,
-`v0.3.3` in preparation); a stable installed third-party SDK/ABI is planned for later milestones.
+Luminumbra builds its engine and applications together from one tree (`v0.3.3` released,
+`v0.4.0` in preparation); a stable installed third-party SDK/ABI is planned for later milestones.

@@ -92,5 +92,5 @@ can jump directly to the relevant architecture contract, authoring workflow, or 
 | [Code Naming Standard](development/naming.md) | Type, file, and identifier conventions |
 | [Windows Daily Runner](windows-daily-runner.md) | Self-hosted MSVC/MSYS2 proof workflow and prerequisites |
 | [CI Qualification Capture](ci-qualification-capture.md) | Binary-bound qualification evidence and artifacts |
-| [Release Notes](release-notes-v0.3.2.md) | `v0.3.2` release summary ([v0.3.0 archive](release-notes-v0.3.0.md)) |
+| [Release Notes](release-notes-v0.3.3.md) | `v0.3.3` release summary ([v0.3.2](release-notes-v0.3.2.md), [v0.3.0](release-notes-v0.3.0.md)) |
 | Release Tooling (`tools/release/README.md`) | Automated release cuts, signing, SBOMs, and publication gate verification |
