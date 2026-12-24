@@ -590,7 +590,8 @@ void ParticlePass::set_precipitation(const std::filesystem::path& particle_data_
 
 void ParticlePass::follow_rain_ground(const glm::vec3& camera_position,
                                       const ImpactSurface::Sampler& sample) {
-    const auto rain = std::ranges::find(m_active_emitters, m_precip_emitters[0], &ActiveEmitter::id);
+    const auto rain =
+        std::ranges::find(m_active_emitters, m_precip_emitters[0], &ActiveEmitter::id);
     if (rain == m_active_emitters.end() || rain->spawn_scale <= 0.0f) {
         return;
     }
