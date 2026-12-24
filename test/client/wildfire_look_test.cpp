@@ -3,6 +3,7 @@
 #include "luminumbra_common/components/CombustionComponents.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/components/PlantComponents.h"
+#include "luminumbra_common/components/SimulationIdentityComponent.h"
 
 #include <entt/entt.hpp>
 #include <gtest/gtest.h>
