@@ -789,9 +789,9 @@ jobs:
           python3 tools/ci/check_ctest_junit.py build/release/ctest-pilot.junit.xml --minimum-tests 2
           env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 LIBGL_ALWAYS_SOFTWARE=1 \
             xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" ctest --preset release --no-tests=error \
-              -R '^RhiVulkan(Device|Pass)\.' --parallel 1 --timeout 180 \
+              -R '^RhiVulkan[A-Za-z]+\.' --parallel 1 --timeout 180 \
               --output-on-failure --output-junit ctest-vulkan.junit.xml
-          python3 tools/ci/check_ctest_junit.py build/release/ctest-vulkan.junit.xml --minimum-tests 10
+          python3 tools/ci/check_ctest_junit.py build/release/ctest-vulkan.junit.xml --minimum-tests 13
       - name: Upload Diligent test evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

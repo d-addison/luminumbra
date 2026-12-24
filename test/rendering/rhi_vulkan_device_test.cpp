@@ -4,7 +4,6 @@
 
 #include <gtest/gtest.h>
 
-#include <algorithm>
 #include <array>
 #include <chrono>
 #include <string>
@@ -20,7 +19,8 @@ TEST(RhiVulkanDevice, ReportsTheLiveDeviceAndStaysQuiet) {
     auto made = Vk::DeviceVk::create();
     ASSERT_TRUE(made.device) << joined(made.snapshot);
     const auto& snapshot = made.device->snapshot();
-    RecordProperty("adapter", snapshot.adapter.name);
+    RecordProperty("capability_report", joined(snapshot));
+    VulkanTest::expect_wanted_adapter(snapshot.adapter);
     EXPECT_EQ(snapshot.requested, Rhi::Backend::Vulkan);
     EXPECT_EQ(snapshot.effective, Rhi::Backend::Vulkan);
     EXPECT_EQ(snapshot.failure, Vk::DeviceFailure::None);
@@ -48,16 +48,21 @@ TEST(RhiVulkanDevice, ReportsTheLiveDeviceAndStaysQuiet) {
     EXPECT_TRUE(made.device->messages().empty()) << joined(made.device->messages());
 }
 
-TEST(RhiVulkanDevice, ReportsValidationOnlyWhenTheLayerIsLoaded) {
-    auto made = Vk::DeviceVk::create({.validation = true});
+TEST(RhiVulkanDevice, RunsUnderTheValidationLayerAndCatchesMistakes) {
+    auto made = VulkanTest::validated();
     ASSERT_TRUE(made.device) << joined(made.snapshot);
-    const auto& snapshot = made.device->snapshot();
-    const bool refused = std::ranges::any_of(
-        snapshot.refusals, [](const auto& refusal) { return refusal.feature == "validation"; });
-    EXPECT_NE(snapshot.validation, refused);
-    RecordProperty("validation_layer", snapshot.validation ? "loaded" : "absent");
-    if (snapshot.validation)
-        EXPECT_TRUE(made.device->messages().empty()) << joined(made.device->messages());
+    EXPECT_TRUE(made.device->messages().empty()) << joined(made.device->messages());
+    // A wrong claimed layout makes this clear invalid, so silence would mean that
+    // the layer is not really watching.
+    auto target = made.device->create_target("mistake", 4, 2, Diligent::TEX_FORMAT_RGBA8_UNORM);
+    ASSERT_TRUE(target);
+    target->SetState(Diligent::RESOURCE_STATE_RENDER_TARGET);
+    auto* view = target->GetDefaultView(Diligent::TEXTURE_VIEW_RENDER_TARGET);
+    constexpr auto none = Diligent::RESOURCE_STATE_TRANSITION_MODE_NONE;
+    made.device->context().SetRenderTargets(1, &view, nullptr, none);
+    made.device->context().ClearRenderTarget(view, nullptr, none);
+    made.device->finish();
+    EXPECT_FALSE(made.device->messages().empty());
 }
 
 TEST(RhiVulkanDevice, RefusesUnsuitableHardwareAndRecovers) {
@@ -100,7 +105,7 @@ TEST(RhiVulkanDevice, ConvertsTicksWithoutOverflow) {
 }
 
 TEST(RhiVulkanDevice, TimestampsArriveInOrder) {
-    auto made = Vk::DeviceVk::create();
+    auto made = VulkanTest::validated();
     ASSERT_TRUE(made.device) << joined(made.snapshot);
     auto& device = *made.device;
     Vk::GpuTimestamps timer(device.device(), device.context());

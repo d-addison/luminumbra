@@ -50,6 +50,8 @@ public:
 
     // Warnings and errors from Diligent and the validation layer since creation.
     std::vector<std::string> messages() const;
+    // The same log, readable after the device is gone and until the next one.
+    static std::vector<std::string> recorded();
 
     Diligent::RefCntAutoPtr<Diligent::ITexture> create_target(const char* name,
                                                               std::uint32_t width,

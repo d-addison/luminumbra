@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cstdint>
 #include <cstring>
 #include <string>
 
@@ -174,5 +175,50 @@ TEST(VulkanDeviceProbe, PrefersUsableHardwareOverSoftware) {
     EXPECT_EQ(choose_adapter(adapters), 0u);
     adapters[0].compute = false;
     EXPECT_FALSE(choose_adapter(adapters));
+}
+
+TEST(VulkanDeviceProbe, CallsHardwareUntestedUntilARunIsRecorded) {
+    auto adapter = capable(AdapterKind::Discrete);
+    for (const auto& row : vendor_runs()) {
+        adapter.vendor_id = row.vendor_id;
+        EXPECT_EQ(hardware_status(adapter),
+                  row.run.empty() ? "untested" : "recorded run: " + std::string(row.run));
+    }
+    // Nobody can run these two yet, so a filled row would be a false claim.
+    for (const std::uint32_t vendor : {0x1002u, 0x8086u}) {
+        adapter.vendor_id = vendor;
+        EXPECT_EQ(hardware_status(adapter), "untested") << vendor_name(vendor);
+    }
+    adapter.vendor_id = 0x1234;
+    EXPECT_EQ(hardware_status(adapter), "untested");
+    EXPECT_EQ(vendor_name(0x1234), "vendor 0x1234");
+
+    constexpr VendorRun runs[] = {{0x1234, "Example", "2026-12-23, driver 1"}};
+    EXPECT_EQ(hardware_status(adapter, runs), "recorded run: 2026-12-23, driver 1");
+    // A software driver may carry any vendor id and still proves nothing.
+    adapter.kind = AdapterKind::Software;
+    EXPECT_EQ(hardware_status(adapter, runs), "software driver");
+}
+
+TEST(VulkanDeviceProbe, ReportSaysWhatIsLiveAndNeverClaimsAnUntestedVendorPassed) {
+    CapabilitySnapshot snapshot;
+    snapshot.failure = DeviceFailure::NoDriver;
+    EXPECT_NE(capability_report(snapshot).find("effective: none"), std::string::npos);
+
+    snapshot.failure = DeviceFailure::None;
+    snapshot.effective = Luminumbra::Rendering::Rhi::Backend::Vulkan;
+    snapshot.adapter = capable(AdapterKind::Discrete);
+    snapshot.adapter.name = "Radeon";
+    snapshot.adapter.vendor_id = 0x1002;
+    snapshot.refusals = {{"validation", "layer missing"}};
+    const auto report = capability_report(snapshot);
+    for (const char* line : {"effective: vulkan",
+                             "vendor: AMD (0x1002)",
+                             "hardware status: untested",
+                             "validation layer: not loaded",
+                             "refused validation: layer missing"})
+        EXPECT_NE(report.find(line), std::string::npos) << line << " in\n" << report;
+    for (const char* claim : {"passed", "qualified"})
+        EXPECT_EQ(report.find(claim), std::string::npos) << report;
 }
 } // namespace

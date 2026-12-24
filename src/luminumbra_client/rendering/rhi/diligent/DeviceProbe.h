@@ -7,6 +7,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 // What an adapter offers and whether it can run the engine. No Diligent type
@@ -77,5 +78,23 @@ std::vector<Refusal> missing_options(const AdapterFacts& adapter);
 // Best usable adapter: discrete, then integrated, then unknown, then software.
 // Ties keep driver order. Empty when none is usable.
 std::optional<std::size_t> choose_adapter(std::span<const AdapterFacts> adapters);
+
+// One row of VendorRuns.inc. An empty run means that nobody has recorded one.
+struct VendorRun {
+    std::uint32_t vendor_id;
+    std::string_view name;
+    std::string_view run;
+};
+std::span<const VendorRun> vendor_runs();
+std::string vendor_name(std::uint32_t vendor_id);
+
+// "software driver", "untested", or "recorded run: " and its evidence. Running here
+// and now is no evidence, so a live device of an unlisted vendor is still untested.
+std::string hardware_status(const AdapterFacts& adapter,
+                            std::span<const VendorRun> runs = vendor_runs());
+
+// Plain lines for logs and test failures: what was asked, what is live, on which
+// adapter, its hardware status, and everything that was refused.
+std::string capability_report(const CapabilitySnapshot& snapshot);
 
 } // namespace Luminumbra::Rendering::Rhi::DiligentBackend

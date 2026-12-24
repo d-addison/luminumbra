@@ -111,13 +111,16 @@ compile(IRenderDevice& device, SHADER_TYPE type, const std::string& source, std:
 
 FullscreenDevice::FullscreenDevice(DeviceVk& device)
     : device_(device) {
-    for (const auto filter : {Filter::Nearest, Filter::Linear}) {
+    for (std::size_t i = 0; i < samplers_.size(); ++i) {
         SamplerDesc desc;
         desc.Name = "Fullscreen input";
         desc.MinFilter = desc.MagFilter = desc.MipFilter =
-            filter == Filter::Linear ? FILTER_TYPE_LINEAR : FILTER_TYPE_POINT;
-        desc.AddressU = desc.AddressV = desc.AddressW = TEXTURE_ADDRESS_CLAMP;
-        device_.device().CreateSampler(desc, &samplers_[static_cast<std::size_t>(filter)]);
+            i / 2 == static_cast<std::size_t>(Filter::Linear) ? FILTER_TYPE_LINEAR
+                                                              : FILTER_TYPE_POINT;
+        desc.AddressU = desc.AddressV = desc.AddressW =
+            i % 2 == static_cast<std::size_t>(Wrap::Repeat) ? TEXTURE_ADDRESS_WRAP
+                                                            : TEXTURE_ADDRESS_CLAMP;
+        device_.device().CreateSampler(desc, &samplers_[i]);
     }
 }
 
@@ -165,7 +168,10 @@ bool FullscreenDevice::add_program(ProgramHandle handle,
     return true;
 }
 
-void FullscreenDevice::bind_texture(TextureHandle handle, ITexture& texture, Filter filter) {
+void FullscreenDevice::bind_texture(TextureHandle handle,
+                                    ITexture& texture,
+                                    Filter filter,
+                                    Wrap wrap) {
     // A view of its own, because the sampler belongs to the view.
     TextureViewDesc desc;
     desc.Name = "Fullscreen input";
@@ -173,7 +179,8 @@ void FullscreenDevice::bind_texture(TextureHandle handle, ITexture& texture, Fil
     Image image{handle, Ref<ITexture>(&texture), {}};
     texture.CreateView(desc, &image.view);
     if (image.view)
-        image.view->SetSampler(samplers_[static_cast<std::size_t>(filter)]);
+        image.view->SetSampler(
+            samplers_[static_cast<std::size_t>(filter) * 2 + static_cast<std::size_t>(wrap)]);
     store(images_, std::move(image));
 }
 

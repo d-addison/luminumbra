@@ -1,7 +1,11 @@
 #pragma once
 
-#include "rendering/rhi/diligent/DeviceProbe.h"
+#include "rendering/rhi/diligent/DeviceVk.h"
 
+#include <gtest/gtest.h>
+
+#include <cstdlib>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -16,9 +20,40 @@ inline std::string joined(const std::vector<std::string>& lines) {
 
 inline std::string
 joined(const Luminumbra::Rendering::Rhi::DiligentBackend::CapabilitySnapshot& snapshot) {
-    std::string text = Luminumbra::Rendering::Rhi::DiligentBackend::failure_name(snapshot.failure);
-    for (const auto& refusal : snapshot.refusals)
-        text += "\n" + refusal.feature + ": " + refusal.reason;
-    return text;
+    return Luminumbra::Rendering::Rhi::DiligentBackend::capability_report(snapshot);
+}
+
+// A recorded hardware run sets LUMINUMBRA_VULKAN_VENDOR to a PCI vendor id, such as
+// 0x10DE. The tests then fail on any other adapter and on every software driver.
+inline void
+expect_wanted_adapter(const Luminumbra::Rendering::Rhi::DiligentBackend::AdapterFacts& adapter) {
+    const char* wanted = std::getenv("LUMINUMBRA_VULKAN_VENDOR");
+    if (!wanted || !*wanted)
+        return;
+    EXPECT_EQ(adapter.vendor_id, std::strtoul(wanted, nullptr, 0)) << adapter.name;
+    EXPECT_NE(adapter.kind, Luminumbra::Rendering::Rhi::DiligentBackend::AdapterKind::Software)
+        << adapter.name;
+}
+
+// Every rendering test runs under the Khronos validation layer. A host without
+// the layer fails here instead of passing with nothing checked.
+inline Luminumbra::Rendering::Rhi::DiligentBackend::DeviceVk::Creation validated() {
+    auto made = Luminumbra::Rendering::Rhi::DiligentBackend::DeviceVk::create({.validation = true});
+    if (made.device) {
+        EXPECT_TRUE(made.snapshot.validation) << joined(made.snapshot);
+        expect_wanted_adapter(made.snapshot.adapter);
+    }
+    return made;
+}
+
+// Destroys the device first, so mistakes made during release count too.
+inline void
+expect_clean(std::unique_ptr<Luminumbra::Rendering::Rhi::DiligentBackend::DeviceVk>& device) {
+    if (!device)
+        return;
+    device->finish();
+    device.reset();
+    const auto messages = Luminumbra::Rendering::Rhi::DiligentBackend::DeviceVk::recorded();
+    EXPECT_TRUE(messages.empty()) << joined(messages);
 }
 } // namespace VulkanTest

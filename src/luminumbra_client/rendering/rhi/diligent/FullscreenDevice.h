@@ -21,6 +21,12 @@ enum class Filter {
     Linear
 };
 
+// What a read outside the image returns. Repeat is the OpenGL default.
+enum class Wrap {
+    Clamp,
+    Repeat
+};
+
 // Runs whole fullscreen passes, unchanged, on a Vulkan device. It takes the same
 // Draw the OpenGL encoder takes. The handles still come from the caller's registry,
 // so each one is first tied to the Vulkan object that stands for it. A handle names
@@ -37,8 +43,10 @@ public:
                      std::string_view vertex,
                      std::string_view fragment,
                      std::string& error);
-    // Images are sampled with clamped edges.
-    void bind_texture(TextureHandle handle, Diligent::ITexture& texture, Filter filter);
+    void bind_texture(TextureHandle handle,
+                      Diligent::ITexture& texture,
+                      Filter filter,
+                      Wrap wrap = Wrap::Clamp);
     void bind_target(TargetHandle handle, Diligent::ITexture& texture);
     // Four corners as a strip: position in three floats, then two for UV.
     bool bind_quad(GeometryHandle handle, std::span<const float, 20> vertices);
@@ -120,8 +128,8 @@ private:
     std::vector<Image> images_;
     std::vector<Target> targets_;
     std::vector<Quad> quads_;
-    std::array<Ref<Diligent::ISampler>, 2> samplers_;
-    std::array<Ref<Diligent::ITexture>, 3> empty_; // By dimension: 2D, 3D, 2D array.
+    std::array<Ref<Diligent::ISampler>, 4> samplers_; // By filter, then wrap.
+    std::array<Ref<Diligent::ITexture>, 3> empty_;    // By dimension: 2D, 3D, 2D array.
     std::string refusal_;
     std::uint64_t draws_ = 0;
 };

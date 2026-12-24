@@ -13,6 +13,7 @@ ninja-build
 pkg-config
 python3-numpy
 python3-pil
+vulkan-validationlayers
 wayland-protocols
 xauth
 xorg-dev

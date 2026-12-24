@@ -224,6 +224,10 @@ std::vector<std::string> DeviceVk::messages() const {
     return logged();
 }
 
+std::vector<std::string> DeviceVk::recorded() {
+    return logged();
+}
+
 RefCntAutoPtr<ITexture> DeviceVk::create_target(const char* name,
                                                 std::uint32_t width,
                                                 std::uint32_t height,

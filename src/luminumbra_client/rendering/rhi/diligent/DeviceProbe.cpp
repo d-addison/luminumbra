@@ -1,5 +1,9 @@
 #include "DeviceProbe.h"
 
+#include <algorithm>
+#include <array>
+#include <cstdio>
+
 namespace Luminumbra::Rendering::Rhi::DiligentBackend {
 namespace {
 int rank(AdapterKind kind) {
@@ -24,6 +28,34 @@ void require_limit(std::vector<Refusal>& refusals,
         refusals.push_back({feature,
                             "adapter supports " + std::to_string(actual) + ", engine needs " +
                                 std::to_string(required)});
+}
+
+constexpr auto recorded_runs = std::to_array<VendorRun>({
+#include "VendorRuns.inc"
+});
+
+std::string hex(std::uint32_t value) {
+    std::array<char, 16> text{};
+    std::snprintf(text.data(), text.size(), "0x%04X", static_cast<unsigned>(value));
+    return text.data();
+}
+
+const char* backend_name(Backend backend) {
+    return backend == Backend::Vulkan ? "vulkan" : "gl";
+}
+
+const char* kind_name(AdapterKind kind) {
+    switch (kind) {
+        case AdapterKind::Unknown:
+            break;
+        case AdapterKind::Software:
+            return "software";
+        case AdapterKind::Integrated:
+            return "integrated";
+        case AdapterKind::Discrete:
+            return "discrete";
+    }
+    return "unknown";
 }
 } // namespace
 
@@ -74,5 +106,42 @@ std::optional<std::size_t> choose_adapter(std::span<const AdapterFacts> adapters
             (!best || rank(adapters[i].kind) > rank(adapters[*best].kind)))
             best = i;
     return best;
+}
+
+std::span<const VendorRun> vendor_runs() {
+    return recorded_runs;
+}
+
+std::string vendor_name(std::uint32_t vendor_id) {
+    const auto found = std::ranges::find(recorded_runs, vendor_id, &VendorRun::vendor_id);
+    return found != recorded_runs.end() ? std::string(found->name) : "vendor " + hex(vendor_id);
+}
+
+std::string hardware_status(const AdapterFacts& adapter, std::span<const VendorRun> runs) {
+    if (adapter.kind == AdapterKind::Software)
+        return "software driver";
+    const auto found = std::ranges::find(runs, adapter.vendor_id, &VendorRun::vendor_id);
+    if (found == runs.end() || found->run.empty())
+        return "untested";
+    return "recorded run: " + std::string(found->run);
+}
+
+std::string capability_report(const CapabilitySnapshot& snapshot) {
+    const auto& adapter = snapshot.adapter;
+    std::string text =
+        "requested: " + std::string(backend_name(snapshot.requested)) +
+        "\neffective: " + (snapshot.effective ? backend_name(*snapshot.effective) : "none") +
+        "\nfailure: " + failure_name(snapshot.failure);
+    if (!adapter.name.empty())
+        text += "\nadapter: " + adapter.name + "\nvendor: " + vendor_name(adapter.vendor_id) +
+                " (" + hex(adapter.vendor_id) + ")\nkind: " + kind_name(adapter.kind) +
+                "\nhardware status: " + hardware_status(adapter);
+    if (snapshot.effective)
+        text += "\nAPI: " + std::to_string(snapshot.api_major) + "." +
+                std::to_string(snapshot.api_minor) +
+                "\nvalidation layer: " + (snapshot.validation ? "loaded" : "not loaded");
+    for (const auto& refusal : snapshot.refusals)
+        text += "\nrefused " + refusal.feature + ": " + refusal.reason;
+    return text;
 }
 } // namespace Luminumbra::Rendering::Rhi::DiligentBackend
