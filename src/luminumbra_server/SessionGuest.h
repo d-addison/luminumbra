@@ -82,7 +82,7 @@ public:
 
 private:
     struct Restore {
-        std::uint64_t tick = 0;
+        std::uint64_t tick;
         std::stop_source stop;
         // Null when the checkpoint was refused.
         std::future<std::unique_ptr<ServerWorldRunner>> world;
