@@ -3702,7 +3702,10 @@ int main(int argc, char* argv[]) {
             });
         g_uiManager->SetServerBrowser(
             [&]() -> Luminumbra::Net::ServerBrowser& { return serverBrowser; },
-            [&] { return Luminumbra::Client::ClientDiscoveryIdentity(*gameSession); });
+            [&] {
+                return Luminumbra::Client::ClientDiscoveryIdentity(
+                    gameSession->SystemConfigIdentity(Luminumbra::world::WorldCalendar{}));
+            });
         g_uiManager->SetLoadWorldCallback([&](const std::string& id) {
             const Luminumbra::Client::Attribution::PhaseScope callback_phase(
                 Luminumbra::Client::Attribution::Phase::WorldLoadCallback);
