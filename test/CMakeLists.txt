@@ -1063,6 +1063,9 @@ add_test(NAME MotionThresholdRatchet COMMAND "${Python3_EXECUTABLE}" -I -B
 add_test(NAME TransparencyMotionPlan COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_CURRENT_SOURCE_DIR}/rendering/test_transparency_motion_plan.py")
 set_tests_properties(TransparencyMotionPlan PROPERTIES TIMEOUT 30)
+add_test(NAME WildlifeNormalPlayWiring COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/rendering/test_wildlife_normal_play_wiring.py")
+set_tests_properties(WildlifeNormalPlayWiring PROPERTIES LABELS "rendering;tools" TIMEOUT 30)
 add_test(NAME FoliageMotionWiring COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_CURRENT_SOURCE_DIR}/rendering/test_foliage_motion_wiring.py")
 set_tests_properties(FoliageMotionWiring PROPERTIES LABELS "rendering;tools" TIMEOUT 30)

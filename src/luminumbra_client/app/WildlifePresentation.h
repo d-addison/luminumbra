@@ -33,6 +33,20 @@ class GameSession;
 
 namespace Luminumbra::Client {
 
+// Whether this run fills the world with animals and ants. Normal play always does:
+// it is no scenario and takes no timelapse. Scenarios and the creature timelapse
+// place their own animals.
+struct WildlifeRun {
+    bool scenario = false;
+    bool timelapse_creatures = false;
+    int timelapse_frames = 0;
+    bool timelapse_living = false; // a timelapse that asks for the living world
+};
+constexpr bool WantsAmbientWildlife(const WildlifeRun& run) {
+    return !run.scenario && !run.timelapse_creatures &&
+           (run.timelapse_frames == 0 || run.timelapse_living);
+}
+
 // Loads the models of every registered species. See WildlifeLibrary::Load.
 bool LoadWildlife(const std::filesystem::path& root,
                   const luminumbra::ai::CreatureSpeciesRegistry& species,

@@ -169,6 +169,14 @@ TEST(WildlifeTableText, NamesEveryProblem) {
     EXPECT_NE(Joined(errors).find("not valid JSON"), std::string::npos);
 }
 
+TEST(WildlifeNormalPlay, IsPopulatedWithoutAnyTimelapse) {
+    EXPECT_TRUE(WantsAmbientWildlife({}));
+    EXPECT_TRUE(WantsAmbientWildlife({.timelapse_frames = 8, .timelapse_living = true}));
+    EXPECT_FALSE(WantsAmbientWildlife({.timelapse_frames = 8}));
+    EXPECT_FALSE(WantsAmbientWildlife({.scenario = true}));
+    EXPECT_FALSE(WantsAmbientWildlife({.timelapse_creatures = true}));
+}
+
 TEST_F(WildlifePresentation, AMissingEntryIsNamedAndStillDrawn) {
     auto text = nlohmann::json::parse(TableText());
     text["species"].erase("tide_grazer");

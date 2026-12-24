@@ -6827,8 +6827,11 @@ int main(int argc, char* argv[]) {
                         // world_hash is the server's and is unaffected. Skipped in
                         // capture/scenario modes (they own their own creature handling).
                         const bool legacy_interactive_play =
-                            !scenario_config.active() && !g_app.capture.timelapse_creatures &&
-                            (g_app.capture.timelapse_frames == 0 || g_app.capture.timelapse_living);
+                            Luminumbra::Client::WantsAmbientWildlife(
+                                {.scenario = scenario_config.active(),
+                                 .timelapse_creatures = g_app.capture.timelapse_creatures,
+                                 .timelapse_frames = g_app.capture.timelapse_frames,
+                                 .timelapse_living = g_app.capture.timelapse_living});
                         const bool interactive_play =
                             g_app.capture.feature_policy
                                 .Apply(CaptureGameplayFeatures{.ambient_animals =
