@@ -180,7 +180,7 @@ protected:
 };
 
 TEST_F(RhiVulkanLighting, MatchesByDayWithEveryKindOfLight) {
-    context.sun.direction = glm::normalize(glm::vec3(3, 8, 4));
+    context.sun.direction = glm::normalize(glm::vec3(-3, -8, -4));
     context.sun.color = {3, 2.8f, 2.4f};
     context.sky_ambient_color = {.2f, .3f, .5f};
     const auto plain = light(false);
@@ -208,9 +208,9 @@ TEST_F(RhiVulkanLighting, MatchesByDayWithEveryKindOfLight) {
 }
 
 TEST_F(RhiVulkanLighting, MatchesByNight) {
-    context.sun.direction = glm::normalize(glm::vec3(-3, -8, -4));
+    context.sun.direction = glm::normalize(glm::vec3(3, 8, 4));
     context.sun.color = {0, 0, 0};
-    context.moon_light_dir = glm::normalize(glm::vec3(3, 8, 4));
+    context.moon_light_dir = glm::normalize(glm::vec3(-3, -8, -4));
     context.moon_illumination = .8f;
     context.moon_radiance = {.4f, .5f, .7f};
     (void)light(false);
@@ -218,7 +218,7 @@ TEST_F(RhiVulkanLighting, MatchesByNight) {
 
 // The pass copies the depth of the scene and leaves the sky for the pass after it.
 TEST_F(RhiVulkanLighting, MatchesWhenTheSkyFollows) {
-    context.sun.direction = glm::normalize(glm::vec3(3, 8, 4));
+    context.sun.direction = glm::normalize(glm::vec3(-3, -8, -4));
     context.sky_ambient_color = {.2f, .3f, .5f};
     (void)light(true);
     compare_image(
@@ -228,7 +228,7 @@ TEST_F(RhiVulkanLighting, MatchesWhenTheSkyFollows) {
 }
 
 TEST_F(RhiVulkanLighting, MatchesASnapshotAndLightning) {
-    context.sun.direction = glm::normalize(glm::vec3(3, 8, 4));
+    context.sun.direction = glm::normalize(glm::vec3(-3, -8, -4));
     context.sky_ambient_color = {.2f, .3f, .5f};
     const auto before = light(false);
     lockstep([&] { pass.copy_lighting_color_to_opaque_texture(context); });

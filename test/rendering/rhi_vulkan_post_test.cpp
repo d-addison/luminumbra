@@ -166,11 +166,16 @@ TEST_F(RhiVulkanPost, MatchesWeatherOverTheScene) {
 
     struct Sky {
         const char* name;
+        WeatherType type;
         float rain, snow, fog, storm;
     };
-    for (const auto& [name, rain, snow, fog, storm] :
-         {Sky{"rain", .8f, 0, 0, .5f}, Sky{"snow", 0, .9f, 0, 0}, Sky{"fog", 0, 0, .7f, 0}}) {
+    for (const auto& [name, type, rain, snow, fog, storm] :
+         {Sky{"rain", WeatherType::Rain, .8f, 0, 0, .5f},
+          Sky{"snow", WeatherType::Snow, 0, .9f, 0, 0},
+          Sky{"fog", WeatherType::Fog, 0, 0, .7f, 0}}) {
         SCOPED_TRACE(name);
+        context.weather_type = type;
+        context.weather_intensity = 1;
         weather.rain_intensity = rain;
         weather.snow_intensity = snow;
         weather.fog_density = fog;

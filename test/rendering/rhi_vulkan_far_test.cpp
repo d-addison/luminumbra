@@ -339,16 +339,17 @@ protected:
         } while (!std::ranges::all_of(wanted, settled));
     }
 
-    // One frame. An owned cell leaves a hole for near land.
-    FarWorldSubmitStats frame(bool with_records, bool owned_cell = false) {
+    // One frame. Owned cells leave a hole for near land.
+    FarWorldSubmitStats frame(bool with_records, bool owned_cells = false) {
         FarWorldSubmitStats drawn;
         input.submit_ladder = [&](const FarWorldPrepareDraw& given) {
             auto prepare = given;
             prepare.allow_records = given.allow_records && with_records;
             land->BeginLiveOwnership(context.frame_index);
-            if (owned_cell) {
+            // Chunks around the point that the camera looks at.
+            for (int cell = 0; owned_cells && cell < 9 * 9 * 10; ++cell) {
                 FarWorldLiveUpload upload;
-                upload.cell = {-16, 0, -16, 0};
+                upload.cell = {cell % 9 - 20, cell / 81 - 3, cell / 9 % 9 - 20, 0};
                 upload.snapshot_version = upload.uploaded_version = 7;
                 upload.uploaded_indices = 3;
                 upload.valid_allocation = true;
@@ -395,7 +396,7 @@ TEST_F(RhiVulkanFar, MatchesALadderDrawnFromOneList) {
     EXPECT_EQ(gl_values(registry.texture("gbuffer_depth")), whole);
     frame(true, true);
     EXPECT_EQ(drivers->lists, 3u);
-    EXPECT_NE(gl_values(registry.texture("gbuffer_depth")), whole) << "near land owns a cell";
+    EXPECT_NE(gl_values(registry.texture("gbuffer_depth")), whole) << "near land owns some cells";
 }
 
 TEST_F(RhiVulkanFar, MatchesALadderDrawnTileByTile) {
