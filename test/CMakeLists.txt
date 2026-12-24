@@ -379,6 +379,11 @@ add_test(NAME PopulatedContinuationContract
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/gates/test_populated_continuation.py"
             "$<TARGET_FILE:luminumbra_server_app>")
 
+add_test(NAME ServerDiscoveryProcesses
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/gates/test_server_discovery.py"
+            "$<TARGET_FILE:luminumbra_server_app>" "$<TARGET_FILE:luminumbra_directory>" -v)
+set_tests_properties(ServerDiscoveryProcesses PROPERTIES TIMEOUT 900)
+
 add_test(NAME EditedTerrainContract
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/gates/test_edited_terrain.py"
             "$<TARGET_FILE:luminumbra_server_app>" -v)

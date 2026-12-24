@@ -553,8 +553,8 @@ TEST(DirectoryRegistration, HeartbeatsAndSurvivesDirectoryLoss) {
         return host.Stats().directory_accepted == 2;
     }));
     ASSERT_EQ(directory->publications.size(), 2u);
-    EXPECT_TRUE(directory->publications[0].starts_with("REGISTER	" + Token()));
-    EXPECT_TRUE(directory->publications[1].starts_with("HEARTBEAT	" + Token()));
+    EXPECT_TRUE(directory->publications[0].starts_with("REGISTER\t" + Token()));
+    EXPECT_TRUE(directory->publications[1].starts_with("HEARTBEAT\t" + Token()));
     now += kDirectoryRefreshMs;
     ASSERT_TRUE(Eventually([&] {
         now += 1;

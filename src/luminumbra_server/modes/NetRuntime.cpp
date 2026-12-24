@@ -1,6 +1,7 @@
 #include "JsonArtifact.h"
 #include "ModeHelpers.h"
 #include "Modes.h"
+#include "ServerDiscovery.h"
 
 namespace fs = std::filesystem;
 
@@ -51,6 +52,10 @@ int RunNetHostServerMode(const ServerCliOptions& options) {
 
     server.SetAoiChunkRadius(/*chunk_radius=*/3, /*chunk_size_mm=*/Luminumbra::CHUNK_SIZE_X * 1000);
 
+    Luminumbra::Net::DiscoveryHost discovery;
+    if (!StartServerDiscovery(options, host.port(), discovery))
+        return 1;
+
     std::uint64_t executed = 0;
     // Refusals share the requested tick budget; permanent pressure reaches the stall path.
     const std::uint64_t max_preparation_retries = options.ticks;
@@ -75,6 +80,7 @@ int RunNetHostServerMode(const ServerCliOptions& options) {
                                  host.port(),
                                  executed);
         }
+        PollServerDiscovery(discovery, slots, expected_hello);
         for (const auto& slot : slots) {
             if (slot.transport && !runner.SetAvatarMove(slot.client_id))
                 return 1;

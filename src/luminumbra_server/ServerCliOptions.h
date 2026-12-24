@@ -1,5 +1,6 @@
 #pragma once
 
+#include "DiscoveryOptions.h"
 #include "RegionalCadenceWorkload.h"
 #include "luminumbra_common/core/SystemConfig.h"
 #include "luminumbra_common/simulation/SimBudgetProfile.h"
@@ -130,6 +131,7 @@ struct ServerCliOptions {
     // Dedicated server runtime mode: --net-host --server-mode starts ticking
     // immediately, accepts late TCP clients, and keeps running after clients leave.
     bool server_mode = false;
+    DiscoveryOptions discovery;
     //   (-C1): MULTIPROCESS soak harness over real TCP.
     //   --net-soak          authoritative server: accepts up to --clients TCP peers
     //                       (one shared port), ticks at 30 Hz for --ticks, RE-ARMS the
