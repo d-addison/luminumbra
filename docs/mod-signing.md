@@ -1,7 +1,8 @@
 # Mod package signatures
 
-A mod author can sign an unpacked mod package. The signature shows that no file has
-changed since signing, and which key signed it. It does not show that the mod is safe.
+A mod author can sign a mod package, as a folder or as an `.lmpak` archive. The
+signature shows that no file has changed since signing, and which key signed it. It does
+not show that the mod is safe.
 
 ## Sign and check a package
 
@@ -32,8 +33,21 @@ expect a signed mod, use `verify` with its public key.
 The native column describes `NativePluginLoader::load_signed_package`. It checks the
 package, takes the library's SHA-256 from the signed file list, and loads only bytes
 that match it. No key is built into the engine. The caller supplies the trusted keys
-and the user's answer for this mod. The game client does not load mods yet, so it has
-no trust prompt. The older `load` call takes a SHA-256 pin and checks no signature.
+and the user's answer for this mod. An archive follows the same path: the library is
+copied from it to a private temporary file, checked again and removed after use. The game
+client does not load mods yet, so it has no trust prompt.
+
+### The older `load` call checks no signature
+
+`NativePluginLoader::load` takes a library path and a SHA-256 pin from its caller. It
+checks the pin and the user's trust, but **no signature**. Whoever supplies the pin decides
+what runs. Its callers in this repository are:
+
+- `load_signed_package`, which shares its loading code and takes the pin from the signed list
+- the tests in `test/mods/NativePluginLoader_test.cpp`
+
+No engine, client, server or tool code calls either function. New code that loads mods
+must use `load_signed_package`.
 
 ## Format
 
@@ -50,5 +64,5 @@ There is one file line for each file except `mod.signature.json`, sorted by the 
 of the path. Paths are relative and use `/`. Empty folders are not signed. Links and
 files over 256 MiB cannot be signed.
 
-There is no single-file mod archive format yet. An archive needs no second signature,
-as long as its reader checks the unpacked files in this way.
+A [`.lmpak` archive](mod-archive.md) contains `mod.signature.json` like any other file.
+Packing or unpacking a signed package keeps its signature valid.
