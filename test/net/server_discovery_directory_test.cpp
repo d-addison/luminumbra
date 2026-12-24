@@ -1,6 +1,7 @@
 #include "net/DirectoryExchange.h"
 #include "net/DirectoryService.h"
 #include "net/LockstepSession.h"
+#include "net/ProtocolNegotiation.h"
 #include "net/ServerDiscovery.h"
 
 #include <gtest/gtest.h>
@@ -198,6 +199,8 @@ TEST(ServerDiscoveryDirectory, MaximumPublicFieldsFitAllEnvelopes) {
     server.identity.preset.assign(64, 'P');
     server.identity.system_config_identity.assign(64, 'S');
     server.identity.preset_content_hash.assign(128, 'C');
+    server.identity.protocol = {
+        65535, 65535, 65535, 65535, (std::numeric_limits<std::uint64_t>::max)()};
     const auto beacon = EncodeBeacon(server);
     ASSERT_LE(beacon.size(), kMaxBeaconBytes);
     EXPECT_EQ(DecodeBeacon(beacon), server);
@@ -265,6 +268,54 @@ TEST(ServerDiscoveryDirectory, LeaseOwnerAloneCanRegisterAndRenew) {
               DirectoryResult::Unauthorized);
     EXPECT_EQ(service.Publish(DirectoryAction::Register, server, Token(), expiry),
               DirectoryResult::Accepted);
+}
+
+TEST(ServerDiscoveryDirectory, CompatibilityFollowsTheSessionNegotiationRule) {
+    const auto identity = [](std::uint16_t major, std::uint16_t minor, std::uint16_t patch) {
+        auto result = PublicIdentity(LocalHello());
+        result.protocol.major = major;
+        result.protocol.minor = minor;
+        result.protocol.patch = patch;
+        return result;
+    };
+    const std::array versions{identity(0, 4, 0),
+                              identity(0, 5, 1),
+                              identity(1, 0, 0),
+                              identity(1, 0, 7),
+                              identity(1, 1, 0),
+                              identity(2, 0, 0)};
+    for (const auto& local : versions) {
+        for (const auto& peer : versions) {
+            // Both the browser and the directory must agree with admission.
+            const bool admitted = NegotiateSessionProtocol(local.protocol, peer.protocol).accepted;
+            EXPECT_EQ(CompareDiscoveryIdentity(local, peer) == ServerMismatch::None, admitted);
+            EXPECT_EQ(CompatibleListing(local, peer, ProbeStatus::Reachable), admitted);
+        }
+    }
+    EXPECT_EQ(CompareDiscoveryIdentity(identity(1, 0, 0), identity(1, 0, 7)), ServerMismatch::None);
+    EXPECT_EQ(CompareDiscoveryIdentity(identity(1, 0, 0), identity(1, 1, 0)),
+              ServerMismatch::Protocol);
+    EXPECT_FALSE(CompatibleListing(identity(1, 0, 0), identity(1, 0, 7), ProbeStatus::Mismatch));
+
+    auto other = identity(1, 0, 0);
+    ++other.protocol.replication_protocol_version;
+    EXPECT_EQ(CompareDiscoveryIdentity(identity(1, 0, 0), other), ServerMismatch::Protocol);
+    other = identity(1, 0, 0);
+    ++other.protocol.mod_set_identity;
+    EXPECT_EQ(CompareDiscoveryIdentity(identity(1, 0, 0), other), ServerMismatch::Mods);
+
+    // The versions survive the wire, and a malformed engine version is refused.
+    auto server = Host();
+    server.identity = identity(1, 2, 3);
+    auto beacon = EncodeBeacon(server);
+    EXPECT_EQ(DecodeBeacon(beacon), server);
+    const auto version = beacon.find("\t1.2.3\t");
+    ASSERT_NE(version, std::string::npos);
+    for (const auto* bad : {"1.2", "1.2.", "1.2.3.4", "1.02.3", "-1.2.3", "65536.2.3"}) {
+        auto changed = beacon;
+        changed.replace(version + 1, 5, bad);
+        EXPECT_FALSE(DecodeBeacon(changed)) << bad;
+    }
 }
 
 TEST(ServerDiscoveryDirectory, StableCursorFiltersIdentityAndKeepsFullHostsVisible) {
@@ -402,8 +453,12 @@ TEST(ServerDiscoveryDirectory, WireResponsesOnlyExposePublicFields) {
     const auto token = Token();
     ASSERT_TRUE(service.Provision(server.endpoint, token));
     const auto beacon = EncodeBeacon(server);
+    const auto protocol = CurrentSessionProtocol();
     const auto identity =
-        std::to_string(kLockstepProtocolVersion) + "\t42\t30\tisland\tconfig\tcontent\n";
+        std::to_string(kLockstepProtocolVersion) + '\t' + std::to_string(protocol.major) + '.' +
+        std::to_string(protocol.minor) + '.' + std::to_string(protocol.patch) + '\t' +
+        std::to_string(protocol.replication_protocol_version) + '\t' +
+        std::to_string(protocol.mod_set_identity) + "\t42\t30\tisland\tconfig\tcontent\n";
     EXPECT_EQ(beacon, "LUM2\t192.0.2.7:4000\tHarbour\tCove\t1\t4\t0\tN\t" + identity);
     const auto registration = EncodeDirectoryPublication(DirectoryAction::Register, server, token);
     EXPECT_EQ(registration, "REGISTER\t" + token + "\t" + beacon);

@@ -12,7 +12,7 @@
 
 namespace Luminumbra::Net {
 
-inline constexpr std::size_t kMaxBeaconBytes = 448;
+inline constexpr std::size_t kMaxBeaconBytes = 496;
 inline constexpr std::size_t kMaxServerNameBytes = 64;
 inline constexpr std::size_t kMaxWorldNameBytes = 40;
 inline constexpr std::size_t kMaxLanHosts = 128;
@@ -20,7 +20,8 @@ inline constexpr std::uint64_t kLanLifetimeMs = 6000;
 inline constexpr std::uint64_t kBeaconIntervalMs = 2000;
 inline constexpr std::uint16_t kLanDiscoveryPort = 27841;
 
-// Only the public fields used by HelloMatches. Admission still checks the live Hello.
+// Only the public fields that decide admission, which still checks the live Hello. Use
+// CompareDiscoveryIdentity for compatibility: equality also compares the patch version.
 struct DiscoveryIdentity {
     std::uint16_t protocol_version = kLockstepProtocolVersion;
     std::uint64_t seed = 0;
@@ -28,11 +29,27 @@ struct DiscoveryIdentity {
     std::string preset;
     std::string system_config_identity;
     std::string preset_content_hash;
+    // Engine version, replication version and mod set.
+    SessionProtocol protocol = {};
 
     bool operator==(const DiscoveryIdentity&) const = default;
 };
 
 [[nodiscard]] DiscoveryIdentity PublicIdentity(const HelloMsg& hello);
+
+// The first difference that admission would refuse. World covers seed, preset and content,
+// which a client can still match by loading the advertised world.
+enum class ServerMismatch {
+    None,
+    Protocol, // Lockstep, replication or engine version.
+    Mods,
+    TickRate,
+    Configuration,
+    World
+};
+
+[[nodiscard]] ServerMismatch CompareDiscoveryIdentity(const DiscoveryIdentity& local,
+                                                      const DiscoveryIdentity& server);
 
 // A server can have room and still admit only the players it already knows.
 enum class ServerAdmission {

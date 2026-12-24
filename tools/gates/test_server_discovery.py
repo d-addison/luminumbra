@@ -14,7 +14,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 LOOPBACK = "127.0.0.1"
-CHALLENGE = (b"LUP1\t" + b"0123456789abcdef" * 2 + b"\t").ljust(512)
+CHALLENGE = (b"LUP1\t" + b"0123456789abcdef" * 2 + b"\t").ljust(560)
 
 
 def free_port():
@@ -35,7 +35,7 @@ def advertisement(beacon):
     """Split one beacon into its public fields. An unexpected field count is an error."""
     _, endpoint, name, world, players, capacity, bots, admission, *identity = (
         beacon.removesuffix("\n").split("\t"))
-    assert len(identity) == 6, beacon
+    assert len(identity) == 9, beacon
     return {"endpoint": endpoint, "name": name, "world": world, "players": int(players),
             "capacity": int(capacity), "bots": int(bots), "admission": admission,
             "identity": identity}
@@ -203,7 +203,7 @@ class ServerDiscovery(unittest.TestCase):
 
         self.wait_for("a reachable listing",
                       lambda: state(endpoint) == ("reachable", "compatible", "open"))
-        other_world = [identity[0], "7", *identity[2:]]
+        other_world = [*identity[:4], "7", *identity[5:]]
         self.assertEqual(self.listing(directory_port, other_world)[endpoint],
                          ("reachable", "incompatible", "open"))
 

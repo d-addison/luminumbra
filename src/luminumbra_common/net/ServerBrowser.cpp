@@ -26,17 +26,6 @@ bool Within(const std::optional<std::uint64_t>& time, std::uint64_t now_ms, std:
 
 } // namespace
 
-ServerMismatch CompareDiscoveryIdentity(const DiscoveryIdentity& local,
-                                        const DiscoveryIdentity& server) {
-    if (local.protocol_version != server.protocol_version)
-        return ServerMismatch::Protocol;
-    if (local.tick_rate_hz != server.tick_rate_hz)
-        return ServerMismatch::TickRate;
-    if (local.system_config_identity != server.system_config_identity)
-        return ServerMismatch::Configuration;
-    return local == server ? ServerMismatch::None : ServerMismatch::World;
-}
-
 bool ServerBrowser::Start(ServerBrowserConfig config) {
     Stop();
     if (config.directory && (!IsLocalNetworkAddress(config.directory->address) ||

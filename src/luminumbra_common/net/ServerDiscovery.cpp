@@ -53,18 +53,47 @@ DiscoveryIdentity PublicIdentity(const HelloMsg& hello) {
             hello.tick_rate_hz,
             hello.preset,
             hello.system_config_identity,
-            hello.preset_content_hash};
+            hello.preset_content_hash,
+            hello.protocol};
+}
+
+ServerMismatch CompareDiscoveryIdentity(const DiscoveryIdentity& local,
+                                        const DiscoveryIdentity& server) {
+    if (local.protocol_version != server.protocol_version ||
+        local.protocol.replication_protocol_version !=
+            server.protocol.replication_protocol_version ||
+        !EngineVersionsInteroperate(local.protocol, server.protocol))
+        return ServerMismatch::Protocol;
+    if (local.protocol.mod_set_identity != server.protocol.mod_set_identity)
+        return ServerMismatch::Mods;
+    if (local.tick_rate_hz != server.tick_rate_hz)
+        return ServerMismatch::TickRate;
+    if (local.system_config_identity != server.system_config_identity)
+        return ServerMismatch::Configuration;
+    return local.seed == server.seed && local.preset == server.preset &&
+                   local.preset_content_hash == server.preset_content_hash
+               ? ServerMismatch::None
+               : ServerMismatch::World;
 }
 
 namespace DiscoveryWire {
 bool ValidIdentity(const DiscoveryIdentity& identity) {
-    return identity.protocol_version != 0 && identity.tick_rate_hz != 0 &&
-           ValidLabel(identity.preset, 64) && ValidLabel(identity.system_config_identity, 64) &&
+    return identity.protocol_version != 0 && identity.protocol.replication_protocol_version != 0 &&
+           identity.tick_rate_hz != 0 && ValidLabel(identity.preset, 64) &&
+           ValidLabel(identity.system_config_identity, 64) &&
            ValidLabel(identity.preset_content_hash, 128);
 }
 
 bool ReadIdentity(std::string_view input, DiscoveryIdentity& identity) {
-    if (!Number(Take(input), identity.protocol_version) || !Number(Take(input), identity.seed) ||
+    auto& protocol = identity.protocol;
+    if (!Number(Take(input), identity.protocol_version))
+        return false;
+    // An absent dot is an empty number, so all three parts are required.
+    auto version = Take(input);
+    if (!Number(Take(version, '.'), protocol.major) ||
+        !Number(Take(version, '.'), protocol.minor) || !Number(version, protocol.patch) ||
+        !Number(Take(input), protocol.replication_protocol_version) ||
+        !Number(Take(input), protocol.mod_set_identity) || !Number(Take(input), identity.seed) ||
         !Number(Take(input), identity.tick_rate_hz))
         return false;
     identity.preset = Take(input);
@@ -74,7 +103,11 @@ bool ReadIdentity(std::string_view input, DiscoveryIdentity& identity) {
 }
 
 std::string WriteIdentity(const DiscoveryIdentity& identity) {
-    return std::to_string(identity.protocol_version) + '\t' + std::to_string(identity.seed) + '\t' +
+    const auto& protocol = identity.protocol;
+    return std::to_string(identity.protocol_version) + '\t' + std::to_string(protocol.major) + '.' +
+           std::to_string(protocol.minor) + '.' + std::to_string(protocol.patch) + '\t' +
+           std::to_string(protocol.replication_protocol_version) + '\t' +
+           std::to_string(protocol.mod_set_identity) + '\t' + std::to_string(identity.seed) + '\t' +
            std::to_string(identity.tick_rate_hz) + '\t' + identity.preset + '\t' +
            identity.system_config_identity + '\t' + identity.preset_content_hash;
 }

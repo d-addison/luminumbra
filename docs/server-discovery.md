@@ -29,7 +29,7 @@ computer, unless `--discovery-interface 127.0.0.1` keeps the announcements on th
 With either feature on, the server also answers reachability probes on the UDP port
 with the same number as its TCP port. Allow that UDP port, the TCP port and UDP 27841
 through the firewall. It answers any local address, up to 8 probes a second from each and 64
-in total. A reply is never larger than the 512-byte probe. A probe reply does not prove
+in total. A reply is never larger than the 560-byte probe. A probe reply does not prove
 that TCP admission will succeed.
 
 `--net-join --lan-discover` joins the first compatible LAN server with room that accepts
@@ -66,11 +66,11 @@ endpoints and drops a row six seconds after its last valid beacon. It limits the
 it reads from each source and in total.
 
 Fields below use one TAB separator and a single final LF per message. A beacon is at
-most 448 bytes. The identity occupies the final six fields.
+most 496 bytes. The identity occupies the final nine fields.
 
 ```text
 LUM2  IPv4:port  name  world  players  maximum  bots  admission  identity
-identity = protocol  seed  tickHz  preset  configuration  content
+identity = protocol  engine  replication  mods  seed  tickHz  preset  configuration  content
 ```
 
 Use canonical unsigned decimal with no leading zeros. The seed is 64 bits. Protocol,
@@ -79,7 +79,8 @@ through maximum and include bots. Admission is `N` for accepting new players or 
 returning players only. A server name takes 1–64 UTF-8 bytes and a world name 1–40, without control characters, leading or
 trailing ASCII spaces, line separators or bidi overrides. Preset and configuration
 take 1–64 bytes each and content takes 1–128. These labels allow ASCII letters,
-digits and `_.-:`. All fields are public, including the seed. Keep credentials,
+digits and `_.-:`. `engine` is the engine version as `major.minor.patch` and `mods` is the 64-bit
+mod-set identity. All fields are public, including the seed. Keep credentials,
 reconnect data and private labels out of advertisements.
 
 ## Run the directory
@@ -105,14 +106,14 @@ reconnect data and private labels out of advertisements.
 4. To replace a token, edit the file and restart. A restart clears the list, and servers
    register again within about ten seconds.
 
-The directory probes each listed server every ten seconds over UDP. A 512-byte challenge
+The directory probes each listed server every ten seconds over UDP. A 560-byte challenge
 contains `LUP1`, a fresh 32-digit hex nonce and space padding, separated by TABs. The reply
 contains `LUR1`, the nonce and the beacon. Only the expected source and outstanding nonce
 count. After three seconds without a reply the server is listed as unreachable.
 
 ## Directory protocol and failure handling
 
-Send one line per TCP connection, at most 544 bytes. Read the reply through EOF.
+Send one line per TCP connection, at most 592 bytes. Read the reply through EOF.
 The directory allows 64 connections with a three-second total deadline. Each address
 other than loopback may hold 8 connections and send 16 requests a second. It accepts up to 512 provisioned endpoints and 256 live leases. Each fixed second allows
 256 requests globally, including malformed lines, with separate caps of 128
@@ -135,7 +136,8 @@ A successful query starts with `OK` and the next exclusive endpoint cursor, or `
 at the end. Rows follow in lexical endpoint order, each with probe status
 (`unknown`, `reachable`, `unreachable` or `mismatch`), `compatible` or `incompatible`,
 `open` or `full`, and the beacon. Compatibility requires equal identity fields and
-no probe mismatch. Pages reflect current leases and may change between requests.
+no probe mismatch, but the engine version follows the join rule: any two 0.x versions
+match, and from 1.0.0 only the major and minor versions must be equal. Pages reflect current leases and may change between requests.
 
 The server publishes every ten seconds through nonblocking sockets on its tick thread.
 After a failure or a three-second timeout the next attempt registers again. A directory

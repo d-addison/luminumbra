@@ -12,7 +12,7 @@
 namespace Luminumbra::Net {
 
 // A full page of 32 rows fits with room to spare.
-inline constexpr std::size_t kDirectoryReplyBytes = 16384;
+inline constexpr std::size_t kDirectoryReplyBytes = 17408;
 
 // One nonblocking request to a directory on the local network. Poll never waits, so the owner
 // can run it from a simulation or render loop. The whole exchange ends within the timeout.

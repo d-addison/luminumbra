@@ -248,7 +248,8 @@ DirectoryPage DirectoryService::Query(const DirectoryQuery& query, std::uint64_t
 bool CompatibleListing(const DiscoveryIdentity& local,
                        const DiscoveryIdentity& server,
                        ProbeStatus probe) {
-    return server == local && probe != ProbeStatus::Mismatch;
+    return CompareDiscoveryIdentity(local, server) == ServerMismatch::None &&
+           probe != ProbeStatus::Mismatch;
 }
 
 std::string EncodeDiscoveryProbe(std::string_view nonce) {
@@ -261,9 +262,8 @@ std::string EncodeDiscoveryProbe(std::string_view nonce) {
     return challenge;
 }
 
-std::optional<ServerAdvertisement> DecodeDiscoveryProbeReply(std::string_view reply,
-                                                             std::string_view nonce,
-                                                             std::string_view source) {
+std::optional<ServerAdvertisement>
+DecodeDiscoveryProbeReply(std::string_view reply, std::string_view nonce, std::string_view source) {
     using DiscoveryWire::Take;
     if (reply.size() > kDiscoveryProbeBytes || Take(reply) != "LUR1" || nonce.empty() ||
         Take(reply) != nonce)

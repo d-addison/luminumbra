@@ -33,16 +33,6 @@ enum class ServerPresence {
     Unreachable
 };
 
-// The first difference that admission would refuse. World covers seed, preset and content,
-// which a client can still match by loading the advertised world.
-enum class ServerMismatch {
-    None,
-    Protocol,
-    TickRate,
-    Configuration,
-    World
-};
-
 enum class DirectoryStatus {
     Off,
     Loading,
@@ -139,8 +129,5 @@ private:
     std::optional<std::uint64_t> m_view_ms;
     bool m_refresh = false;
 };
-
-[[nodiscard]] ServerMismatch CompareDiscoveryIdentity(const DiscoveryIdentity& local,
-                                                      const DiscoveryIdentity& server);
 
 } // namespace Luminumbra::Net

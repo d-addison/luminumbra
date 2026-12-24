@@ -379,7 +379,7 @@ TEST(DiscoveryHost, ProbeRepliesAreBoundedAndIgnoreMalformedChallenges) {
     for (const auto& bad : {std::string("LUP1"),
                             challenge.substr(1),
                             challenge + "x",
-                            std::string(512, 'x'),
+                            std::string(kDiscoveryProbeBytes, 'x'),
                             std::string(1400, 'x')})
         ASSERT_TRUE(client.SendTo(bad, target));
     std::this_thread::sleep_for(std::chrono::milliseconds(20));

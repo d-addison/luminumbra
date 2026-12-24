@@ -31,6 +31,13 @@ struct SessionProtocol {
     friend bool operator==(const SessionProtocol&, const SessionProtocol&) = default;
 };
 
+// The engine-version part of the rule, shared by admission and server discovery: any two
+// 0.x builds may try, and from 1.0.0 the major and minor versions must be the same.
+[[nodiscard]] constexpr bool EngineVersionsInteroperate(const SessionProtocol& a,
+                                                        const SessionProtocol& b) {
+    return (!a.frozen() && !b.frozen()) || (a.major == b.major && a.minor == b.minor);
+}
+
 // This build's version, live replication version and the empty mod set.
 [[nodiscard]] SessionProtocol CurrentSessionProtocol();
 

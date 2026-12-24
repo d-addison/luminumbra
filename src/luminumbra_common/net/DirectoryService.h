@@ -15,8 +15,8 @@ namespace Luminumbra::Net {
 
 inline constexpr std::size_t kDirectoryCapacity = 256;
 inline constexpr std::size_t kDirectoryPageLimit = 32;
-inline constexpr std::size_t kDirectoryRequestBytes = 544;
-inline constexpr std::size_t kDiscoveryProbeBytes = 512;
+inline constexpr std::size_t kDirectoryRequestBytes = 592;
+inline constexpr std::size_t kDiscoveryProbeBytes = 560;
 inline constexpr std::uint64_t kDirectoryLifetimeMs = 30000;
 inline constexpr std::uint64_t kDirectoryRefreshMs = 10000;
 inline constexpr std::uint64_t kDiscoveryTimeoutMs = 3000;
@@ -96,8 +96,8 @@ struct DirectoryPage {
 // The nonce is 32 lowercase hex digits. Invalid input encodes as empty.
 [[nodiscard]] std::string EncodeDiscoveryProbe(std::string_view nonce);
 // Accepts only the outstanding nonce and an advertisement for the replying endpoint.
-[[nodiscard]] std::optional<ServerAdvertisement> DecodeDiscoveryProbeReply(
-    std::string_view reply, std::string_view nonce, std::string_view source);
+[[nodiscard]] std::optional<ServerAdvertisement>
+DecodeDiscoveryProbeReply(std::string_view reply, std::string_view nonce, std::string_view source);
 
 // A challenge is padded to avoid reflecting more UDP bytes than the sender supplied.
 [[nodiscard]] std::string AnswerDiscoveryProbe(std::string_view challenge,
