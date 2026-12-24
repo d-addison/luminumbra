@@ -5,6 +5,7 @@
 #include "app/WildlifePresentation.h"
 #include "luminumbra_common/ai/CreatureReproductionSystem.h"
 #include "luminumbra_common/ai/CreatureSpeciesRegistry.h"
+#include "luminumbra_common/animation/SkinLod.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/components/CreatureComponents.h"
 #include "luminumbra_common/components/DecayComponents.h"
@@ -215,7 +216,7 @@ TEST_F(WildlifePresentation, EverySpeciesStandsOnTheGroundWithItsOwnBuild) {
         luminumbra::animation::SkinnedMeshAsset mesh;
         ASSERT_TRUE(luminumbra::animation::LoadSkinnedMeshAsset(
             (SourceRoot() / model.mesh).string(), mesh));
-        EXPECT_LE(mesh.indices.size() / 3, kWildlifeTriangleBudget) << model.id;
+        EXPECT_LE(mesh.indices.size() / 3, luminumbra::animation::SkinTriangleCap("creature")) << model.id;
     }
 
     // Height, length and leg share of the drawn animal, from a joint-tracked corner.

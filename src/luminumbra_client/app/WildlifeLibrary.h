@@ -19,8 +19,6 @@
 namespace Luminumbra::Client {
 
 inline constexpr const char* kWildlifeTablePath = "data/common/creatures/presentation.json";
-// The most triangles one animal may draw at full detail.
-inline constexpr std::size_t kWildlifeTriangleBudget = 35'000;
 
 // Paths are relative to the runtime root.
 struct WildlifeModel {

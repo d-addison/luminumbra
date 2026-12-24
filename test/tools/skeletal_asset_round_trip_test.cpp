@@ -784,8 +784,14 @@ TEST(SkeletalAssetRoundTrip, CommittedWildlifeModelsMatchTheirSource) {
         const TempDirectory temp;
         const std::filesystem::path mesh = model.at("mesh").get<std::string>();
         auto source = root / mesh;
-        source.replace_extension(".gltf");
+        source.replace_extension(".glb");
+        auto text_source = source;
+        text_source.replace_extension(".gltf");
         SCOPED_TRACE(source.string());
+        ASSERT_NE(std::filesystem::exists(source), std::filesystem::exists(text_source))
+            << "a model needs exactly one source, .glb or .gltf";
+        if (!std::filesystem::exists(source))
+            source = text_source;
         ASSERT_TRUE(
             process_gltf_checked(source.string(), (temp.path() / mesh.filename()).string()));
         for (const char* key : {"mesh", "idle_clip", "walk_clip"}) {
