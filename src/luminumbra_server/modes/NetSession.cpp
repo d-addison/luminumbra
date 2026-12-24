@@ -78,8 +78,8 @@ int RunSessionHost(const ServerCliOptions& options) {
 
     // Listens before the boot, so that early players wait in the backlog.
     Net::TcpListener listener;
-    if (!listener.Listen(options.port, static_cast<int>(limits.connections))) {
-        LUMINUMBRA_CORE_ERROR("session host: cannot listen on port {}", options.port);
+    if (!listener.Listen(options.port, static_cast<int>(limits.connections), options.host)) {
+        LUMINUMBRA_CORE_ERROR("session host: cannot listen on {}:{}", options.host, options.port);
         return 1;
     }
     ServerWorldRunner runner(std::move(config));
