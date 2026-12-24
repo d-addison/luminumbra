@@ -8238,7 +8238,7 @@ struct SavePayloadRemovals {
 
 bool AdmitSavePayloadRemovals(const fs::path& directory, const SavePayloadRemovals& removals) {
     // Eight optional payloads; no world or directory traversal is added here.
-    const std::array<std::pair<bool, fs::path>, 8> members{{
+    const auto members = std::to_array<std::pair<bool, fs::path>>({
         {removals.creatures, directory / luminumbra::ai::kCreaturePath},
         {removals.containers, directory / Containers::kContainerStatePath},
         {removals.trace_fields, directory / Persistence::kTraceFieldStatePath},
@@ -8247,7 +8247,7 @@ bool AdmitSavePayloadRemovals(const fs::path& directory, const SavePayloadRemova
         {removals.field_pages, Persistence::WorldSaveService::field_pages_path(directory)},
         {removals.energy, directory / "aether_state.efs"},
         {removals.ground_objects, Persistence::WorldSaveService::ground_objects_path(directory)},
-    }};
+    });
     for (const auto& [removing, path] : members) {
         if (removing && !AdmitSavePayloadRemoval(path)) {
             LUMINUMBRA_CORE_ERROR("World state save refused: cannot prepare payload removal: {}",

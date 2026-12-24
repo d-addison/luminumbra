@@ -1339,7 +1339,8 @@ static void CycleFarmSpecies(const PlayerVerbs& verbs) {
                        verbs.app.interactions.farmCycleSpecies) ||
         species.empty())
         return;
-    hud.game->farmSelectedSpecies = (hud.game->farmSelectedSpecies + 1) % static_cast<int>(species.size());
+    hud.game->farmSelectedSpecies =
+        (hud.game->farmSelectedSpecies + 1) % static_cast<int>(species.size());
     if (verbs.audio)
         verbs.audio->PlayOneShot2D("ui_button_click");
     LUMINUMBRA_CORE_INFO("Farm: selected species '{}'",
@@ -7059,7 +7060,8 @@ int main(int argc, char* argv[]) {
                             const luminumbra::ai::CreatureSpecies* sp_sel =
                                 g_app.hud.game->creatureSpecies.SelectForBiome(biome, pick);
                             if (!sp_sel)
-                                return static_cast<int>(pick % g_app.hud.game->creatureSpecies.size());
+                                return static_cast<int>(pick %
+                                                        g_app.hud.game->creatureSpecies.size());
                             return static_cast<int>(sp_sel -
                                                     g_app.hud.game->creatureSpecies.all().data());
                         };

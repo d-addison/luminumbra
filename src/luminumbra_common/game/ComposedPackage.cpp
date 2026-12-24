@@ -1,10 +1,10 @@
-#include "luminumbra_common/world/GameSession.h"
+#include "world/GameSession.h"
 
 #include <filesystem>
 #include <string>
 #include <system_error>
 
-#include "luminumbra_common/core/SystemConfig.h"
+#include "core/SystemConfig.h"
 
 namespace Luminumbra::world {
 
