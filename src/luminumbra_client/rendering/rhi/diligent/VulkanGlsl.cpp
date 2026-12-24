@@ -16,6 +16,7 @@
 namespace Luminumbra::Rendering::Rhi::DiligentBackend {
 namespace {
 constexpr const char* stage_main = "lumin_stage_main";
+constexpr char clip_distance[] = "lumin_clip_distance";
 
 struct Refused : std::runtime_error {
     using std::runtime_error::runtime_error;
@@ -130,11 +131,11 @@ std::string mask_comments(std::string_view source) {
 }
 
 struct Uniform {
-    const TypeInfo* type; // Null for a structure.
+    const TypeInfo* type = nullptr; // Null for a structure.
     std::string name;
     std::uint32_t count = 0;
-    std::vector<std::byte> initial; // Empty when the source gives none.
-    std::string structure;
+    std::vector<std::byte> initial{}; // Empty when the source gives none.
+    std::string structure{};
 };
 struct Structure {
     std::string name;
@@ -173,10 +174,12 @@ enum class Kind {
     Compute
 };
 struct Stage {
-    Kind kind;
+    Kind kind{};
     std::string source;
     std::string masked;
     std::size_t header_end = 0; // After the last #version or #extension line.
+    std::size_t main_name = 0;
+    bool clips = false;
     std::map<std::string, std::string, std::less<>> macros;
     std::vector<Structure> structures;
     std::vector<Uniform> uniforms;
@@ -229,7 +232,8 @@ std::vector<std::byte> parse_initializer(const TypeInfo& type, std::span<const T
     }
     if (type.size != type.components * 4)
         unsupported();
-    if (type.type >= UniformType::IVec2)
+    const bool matrix = type.type == UniformType::Mat4;
+    if (!matrix && type.type >= UniformType::IVec2)
         unsupported();
     if (type.components > 1) {
         if (tokens.size() < 4 || tokens[0].text != type.name || tokens[1].text != "(" ||
@@ -256,6 +260,13 @@ std::vector<std::byte> parse_initializer(const TypeInfo& type, std::span<const T
         }
         if (i < tokens.size() && (tokens[i].text != "," || ++i == tokens.size()))
             unsupported();
+    }
+    if (matrix && values.size() == 1) {
+        // One number fills the diagonal.
+        const auto diagonal = values.front();
+        values.assign(type.components, 0.0f);
+        for (std::size_t i = 0; i < values.size(); i += 5)
+            values[i] = diagonal;
     }
     if (values.size() == 1)
         values.resize(type.components, values.front());
@@ -420,10 +431,24 @@ void parse_uniform(Stage& stage,
             refuse("uniform '" + name + "' has no elements");
         tokens = tokens.subspan(3);
     }
+    // More names of the same type. A default or an array among them is refused below.
+    while (type && !uniform.count && tokens.size() >= 2 && tokens[0].text == ",") {
+        stage.uniforms.push_back(std::exchange(uniform, {type, std::string(tokens[1].text)}));
+        tokens = tokens.subspan(2);
+    }
     if (!tokens.empty()) {
-        if (tokens[0].text != "=" || uniform.count || !type)
-            refuse("uniform '" + name + "' shares its declaration or has an array default");
-        uniform.initial = parse_initializer(*type, tokens.subspan(1));
+        if (tokens[0].text != "=" || uniform.count || !type || uniform.name != name)
+            refuse("uniform '" + name + "' has an array default or an unclear declaration");
+        // A macro may stand for the whole value.
+        auto value = tokens.subspan(1);
+        std::vector<Token> expanded;
+        if (value.size() == 1) {
+            if (const auto macro = stage.macros.find(value[0].text); macro != stage.macros.end()) {
+                expanded = tokenize(macro->second, 0, macro->second.size());
+                value = expanded;
+            }
+        }
+        uniform.initial = parse_initializer(*type, value);
     }
     stage.uniforms.push_back(std::move(uniform));
     replace(stage, begin, end, "");
@@ -547,6 +572,10 @@ bool opens_block(std::string_view text, std::size_t begin, std::size_t brace) {
     });
 }
 
+void rename_main(Stage& stage) {
+    stage.edits.push_back({stage.main_name, stage.main_name + 4, stage_main});
+}
+
 void note_function(Stage& stage, std::size_t begin, std::size_t brace) {
     const auto tokens = tokenize(stage.masked, begin, brace);
     if (tokens.size() < 3 || tokens[0].text != "void" || tokens[1].text != "main" ||
@@ -555,8 +584,9 @@ void note_function(Stage& stage, std::size_t begin, std::size_t brace) {
     if (stage.has_main)
         refuse("main is defined more than once");
     stage.has_main = true;
+    stage.main_name = tokens[1].begin;
     if (stage.kind == Kind::Vertex)
-        stage.edits.push_back({tokens[1].begin, tokens[1].begin + 4, stage_main});
+        rename_main(stage);
 }
 
 // Last character of the directive that starts at `begin`, continuations included.
@@ -630,7 +660,13 @@ void resolve_conditions(Stage& stage) {
             else if (name == "undef")
                 stage.macros.erase(macro);
             else
-                stage.macros[macro] = tokens.size() == 3 ? std::string(tokens[2].text) : "";
+                // The whole replacement text. A macro with parameters is never expanded.
+                stage.macros[macro] =
+                    tokens.size() > 2
+                        ? whole.substr(tokens[2].begin,
+                                       tokens.back().begin + tokens.back().text.size() -
+                                           tokens[2].begin)
+                        : "";
         }
         if (drop)
             blank(line, end);
@@ -640,8 +676,32 @@ void resolve_conditions(Stage& stage) {
         refuse("unbalanced braces or preprocessor conditions");
 }
 
+// Diligent never switches on the Vulkan feature behind gl_ClipDistance. So the vertex stage
+// hands the distance on, and link_clipping() makes the fragment stage drop what is behind it.
+void carry_clip_distance(Stage& stage) {
+    const auto tokens = tokenize(stage.masked, 0, stage.masked.size());
+    for (std::size_t i = 1; i < tokens.size(); ++i) {
+        if (tokens[i].text != "gl_ClipDistance")
+            continue;
+        if (stage.kind != Kind::Vertex || i + 4 >= tokens.size() || tokens[i + 1].text != "[" ||
+            tokens[i + 3].text != "]")
+            refuse("this use of gl_ClipDistance is not supported");
+        const auto number = tokens[i + 2].text;
+        if (tokens[i - 1].text == "float" && number == "1" && tokens[i + 4].text == ";")
+            stage.edits.push_back({tokens[i - 1].begin, tokens[i + 4].begin + 1, ""});
+        else if (number == "0")
+            stage.edits.push_back({tokens[i].begin, tokens[i + 3].begin + 1, clip_distance});
+        else
+            refuse("only one clip distance is supported");
+        stage.clips = true;
+    }
+}
+
 Stage scan(Kind kind, std::string_view source) {
-    Stage stage{kind, std::string(source), mask_comments(source)};
+    Stage stage;
+    stage.kind = kind;
+    stage.source = source;
+    stage.masked = mask_comments(source);
     resolve_conditions(stage);
     const std::string_view text = stage.masked;
     for (const auto& token : tokenize(text, 0, text.size())) {
@@ -655,6 +715,7 @@ Stage scan(Kind kind, std::string_view source) {
             rename("gl_VertexIndex");
         }
     }
+    carry_clip_distance(stage);
     std::size_t begin = 0;
     int depth = 0, conditions = 0;
     bool line_start = true, block = false;
@@ -861,13 +922,38 @@ void link_varyings(Stage& vertex, Stage& fragment) {
         if (!input.location)
             number(fragment, input, *source->location);
     }
-    // OpenGL picks numbers for unlabelled outputs at link time. Only a lone one is certain.
+    // OpenGL numbers unlabelled outputs at link time. Only a lone one is certain to get zero,
+    // and only if no other output has taken it.
     for (const auto& output : fragment.outputs)
         if (!output.location) {
-            if (fragment.outputs.size() != 1)
+            if (std::ranges::count(
+                    fragment.outputs,
+                    false,
+                    [](const Varying& other) { return other.location.has_value(); }) != 1 ||
+                std::ranges::find(fragment.outputs, std::optional(0u), &Varying::location) !=
+                    fragment.outputs.end())
                 refuse("fragment output '" + output.name + "' has no location");
             number(fragment, output, 0);
         }
+}
+
+// The distance is linear over a triangle, so both ways cut along the same line. The test
+// comes last because a discarded pixel must not disturb the derivatives of its neighbors.
+void link_clipping(VulkanProgram& program, Stage& vertex, Stage& fragment) {
+    if (!vertex.clips)
+        return;
+    std::uint32_t location = 0;
+    for (const auto& output : vertex.outputs)
+        location = std::max(location, *output.location + output.slots);
+    const auto declare = [&](std::string& text, const Stage& stage, const char* storage) {
+        text.insert(stage.header_end,
+                    "layout(location = " + std::to_string(location) + ") " + storage + " float " +
+                        clip_distance + ";\n");
+    };
+    declare(program.vertex, vertex, "out");
+    declare(program.fragment, fragment, "in");
+    program.fragment += "\nvoid main() {\n    " + std::string(stage_main) + "();\n    if (" +
+                        clip_distance + " < 0.0)\n        discard;\n}\n";
 }
 
 std::string declare_block(const Members& members, const Stage& stage) {
@@ -967,8 +1053,11 @@ to_vulkan(std::string_view vertex, std::string_view fragment, std::string& error
         link_varyings(first, second);
         for (const auto& input : first.inputs)
             program.inputs.push_back({input.name, input.type, *input.location, input.slots});
+        if (first.clips)
+            rename_main(second);
         program.vertex = emit(program, members, first);
         program.fragment = emit(program, members, second);
+        link_clipping(program, first, second);
         error.clear();
         return program;
     } catch (const Refused& refused) {

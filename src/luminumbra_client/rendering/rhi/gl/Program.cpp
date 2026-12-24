@@ -412,6 +412,24 @@ bool forward(ProgramHandle program, std::string_view name, const UniformWrite& v
 UniformReceiver* exchange_uniform_receiver(UniformReceiver* next) {
     return std::exchange(receiver, next);
 }
+bool has_uniform_receiver() {
+    return receiver != nullptr;
+}
+
+void set_uniform(ProgramHandle program, std::string_view name, const glm::ivec3& value) {
+    if (forward(program, name, value))
+        return;
+    if (auto* linked = registry().find(program))
+        glUniform3iv(linked->getUniformLocation(name), 1, &value.x);
+}
+void set_uniform(ProgramHandle program, std::string_view name, std::span<const glm::vec2> values) {
+    if (forward(program, name, values))
+        return;
+    if (auto* linked = registry().find(program); linked && !values.empty())
+        glUniform2fv(linked->getUniformLocation(name),
+                     static_cast<GLsizei>(values.size()),
+                     &values.front().x);
+}
 
 void set_uniform(ProgramHandle program, std::string_view name, std::span<const Vec3> values) {
     if (forward(program, name, values))

@@ -65,6 +65,10 @@ bool accepts(const UniformField& field, const UniformWrite& value) {
         [&]<class T>(const T& given) {
             if constexpr (std::is_same_v<T, std::span<const Vec3>>)
                 return type == UniformType::Vec3 && given.size() <= std::max(field.count, 1u);
+            else if constexpr (std::is_same_v<T, std::span<const glm::vec2>>)
+                return type == UniformType::Vec2 && given.size() <= std::max(field.count, 1u);
+            else if constexpr (std::is_same_v<T, glm::ivec3>)
+                return type == UniformType::IVec3;
             else if constexpr (std::is_same_v<T, int>)
                 return type == UniformType::Int || type == UniformType::Bool;
             else if constexpr (std::is_same_v<T, float>)
@@ -89,14 +93,17 @@ bool accepts(const UniformField& field, const UniformWrite& value) {
 template<class Columns>
 void write_columns(std::byte* destination, const Columns& columns, std::size_t count) {
     for (std::size_t i = 0; i < count; ++i)
-        std::memcpy(destination + i * 16, &columns[static_cast<int>(i)], sizeof(Vec3));
+        std::memcpy(destination + i * 16,
+                    &columns[static_cast<int>(i)],
+                    sizeof(columns[static_cast<int>(i)]));
 }
 
 void write(std::vector<std::byte>& block, const UniformField& field, const UniformWrite& value) {
     auto* destination = block.data() + field.offset;
     std::visit(
         [&]<class T>(const T& given) {
-            if constexpr (std::is_same_v<T, std::span<const Vec3>>) {
+            if constexpr (std::is_same_v<T, std::span<const Vec3>> ||
+                          std::is_same_v<T, std::span<const glm::vec2>>) {
                 write_columns(destination, given.data(), given.size());
             } else if constexpr (std::is_same_v<T, glm::mat3>) {
                 write_columns(destination, given, 3);
@@ -164,6 +171,12 @@ bool FullscreenDevice::link(Program& program, std::string& error) {
         return false;
     }
     auto& device = device_.device();
+    // Vulkan ties this input to the geometry shader feature.
+    if (program.source.fragment.find("gl_PrimitiveID") != std::string::npos &&
+        device.GetDeviceInfo().Features.GeometryShaders != DEVICE_FEATURE_STATE_ENABLED) {
+        error = "the program numbers its triangles, and this device cannot";
+        return false;
+    }
     program.vertex =
         compile_glsl(device, SHADER_TYPE_VERTEX, "Fullscreen vertex", program.source.vertex, error);
     if (program.vertex)
@@ -342,6 +355,8 @@ void FullscreenDevice::set_uniform(ProgramHandle handle,
         return;
     if (const auto* span = std::get_if<std::span<const Vec3>>(&value); span && span->empty())
         return;
+    if (const auto* span = std::get_if<std::span<const glm::vec2>>(&value); span && span->empty())
+        return;
     // OpenGL ignores a name the program does not have, and a sampler's unit number
     // means nothing here. A wrong type is a bug.
     const auto field = program->source.locate(name);
@@ -377,7 +392,7 @@ IPipelineState* FullscreenDevice::pipeline(Program& program, const State& key) {
     // measures the winding with that row on top, so it sees the other one.
     graphics.RasterizerDesc.FrontCounterClockwise = key.cull == Cull::BackMirrored;
     graphics.RasterizerDesc.DepthBias = key.depth_bias;
-    graphics.RasterizerDesc.SlopeScaledDepthBias = static_cast<float>(key.depth_bias);
+    graphics.RasterizerDesc.SlopeScaledDepthBias = key.slope_bias;
     graphics.DepthStencilDesc.DepthEnable = key.depth_test != DepthTest::None;
     graphics.DepthStencilDesc.DepthWriteEnable = key.depth_write;
     graphics.DepthStencilDesc.DepthFunc =
@@ -677,7 +692,11 @@ bool FullscreenDevice::prepare(Program& program, const Views& views, Step step, 
     for (const auto& block : program.source.buffers) {
         const auto given = std::ranges::find(
             step.storage, block.gl_binding, [](const auto& e) { return e.first; });
+        const auto range =
+            std::ranges::find(step.ranges, block.gl_binding, [](const auto& e) { return e.first; });
         auto* buffer = given == step.storage.end() ? nullptr : given->second;
+        if (range != step.ranges.end())
+            buffer = range->second->GetBuffer();
         if (block.uniform && !buffer)
             return refuse("uniform block '" + block.name + "' is missing");
         if (!buffer) {
@@ -689,7 +708,9 @@ bool FullscreenDevice::prepare(Program& program, const Views& views, Step step, 
             buffer = zeros_;
         }
         IDeviceObject* view = buffer;
-        if (buffer && !block.uniform)
+        if (range != step.ranges.end())
+            view = range->second;
+        else if (buffer && !block.uniform)
             view = buffer->GetDefaultView(BUFFER_VIEW_SHADER_RESOURCE);
         if (!view)
             return refuse("storage block '" + block.name + "' cannot be read");

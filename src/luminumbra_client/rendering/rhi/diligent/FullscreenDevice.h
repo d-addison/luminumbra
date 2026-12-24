@@ -192,7 +192,8 @@ private:
         std::uint32_t first_output = 0; // Outputs of the shader before this one are dropped.
         DepthTest depth_test = DepthTest::None;
         bool depth_write = false;
-        int depth_bias = 0; // For the slope and the constant alike.
+        int depth_bias = 0;
+        float slope_bias = 0;
         Cull cull = Cull::None;
         UiState::Stencil stencil = UiState::Stencil::Off;
         bool scissored = false;
@@ -258,6 +259,8 @@ private:
         // What the storage blocks of the program read, by OpenGL binding. A block that
         // is left out reads zeros.
         std::vector<std::pair<std::uint32_t, Diligent::IBuffer*>> storage;
+        // Parts of buffers, which count before the whole ones.
+        std::vector<std::pair<std::uint32_t, Ref<Diligent::IBufferView>>> ranges;
         // OpenGL gives (0, 0, 0, 1) to an attribute that a mesh lacks. A pass that relies
         // on it says so. Elsewhere a missing attribute is a mistake.
         bool fill_attributes = false;
@@ -444,6 +447,7 @@ private:
     bool atlas_steps(const AtlasBake& bake,
                      Diligent::ITexture* albedo,
                      Diligent::ITexture* normal,
+                     Diligent::ITexture* depth,
                      Steps& steps);
     void record(const Steps& steps);
 

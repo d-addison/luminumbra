@@ -81,7 +81,9 @@ using UniformWrite = std::variant<int,
                                   glm::mat2,
                                   glm::mat3,
                                   glm::mat4,
-                                  std::span<const Vec3>>;
+                                  std::span<const Vec3>,
+                                  glm::ivec3,
+                                  std::span<const glm::vec2>>;
 class UniformReceiver {
 public:
     virtual void set_uniform(ProgramHandle, std::string_view name, const UniformWrite&) = 0;
@@ -92,6 +94,7 @@ protected:
 // Sends every set_uniform below to the receiver. Null means OpenGL. Render thread
 // only. Returns the receiver that was in use.
 UniformReceiver* exchange_uniform_receiver(UniformReceiver* receiver);
+bool has_uniform_receiver();
 
 // Transitional loose parameters until the per-program block migration.
 void set_uniform(ProgramHandle program, std::string_view name, bool value);
@@ -102,6 +105,8 @@ void set_uniform(ProgramHandle program, std::string_view name, float x, float y)
 void set_uniform(ProgramHandle program, std::string_view name, const glm::vec3& value);
 void set_uniform(ProgramHandle program, std::string_view name, float x, float y, float z);
 void set_uniform(ProgramHandle program, std::string_view name, const glm::vec4& value);
+void set_uniform(ProgramHandle program, std::string_view name, const glm::ivec3& value);
+void set_uniform(ProgramHandle program, std::string_view name, std::span<const glm::vec2> values);
 void set_uniform(ProgramHandle program, std::string_view name, float x, float y, float z, float w);
 void set_uniform(ProgramHandle program, std::string_view name, const glm::mat2& mat);
 void set_uniform(ProgramHandle program, std::string_view name, const glm::mat3& mat);

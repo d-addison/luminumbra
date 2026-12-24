@@ -86,6 +86,26 @@ TEST(VulkanGlslRewrite, LiftsUniformsWithDefaultsIntoOneAlignedBlock) {
     EXPECT_EQ(program->fragment.find("uniform float"), std::string::npos);
 }
 
+TEST(VulkanGlslRewrite, SplitsSharedDeclarationsAndFillsMatrixDiagonals) {
+    std::string error;
+    const auto program = to_vulkan(vertex,
+                                   fragment("uniform mat4 u_first, u_second, u_third;\n"
+                                            "uniform mat4 u_clip = mat4(2.0);\n"
+                                            "#define MOONLIGHT vec3(0.5, 0.75, 1.0)\n"
+                                            "uniform vec3 u_moon = MOONLIGHT;\n"
+                                            "layout(location = 1) out float Reactive;"),
+                                   error);
+    ASSERT_TRUE(program) << error;
+    EXPECT_EQ(program->uniform("u_second")->offset, program->uniform("u_first")->offset + 64u);
+    EXPECT_EQ(program->uniform("u_third")->offset, program->uniform("u_first")->offset + 128u);
+    for (std::size_t i = 0; i < 16; ++i)
+        EXPECT_FLOAT_EQ(value<float>(*program, "u_clip", i), i % 5 ? 0.0f : 2.0f) << i;
+    EXPECT_FLOAT_EQ(value<float>(*program, "u_moon", 1), 0.75f); // A macro may be the default.
+    // The only unnumbered output takes the free first place.
+    EXPECT_NE(program->fragment.find("layout(location = 0) out vec4 FragColor;"), std::string::npos)
+        << program->fragment;
+}
+
 TEST(VulkanGlslRewrite, NumbersSamplersVaryingsAndTheLoneOutput) {
     std::string error;
     const auto program = to_vulkan(vertex,
@@ -117,9 +137,36 @@ TEST(VulkanGlslRewrite, FlipsOnlyTheVertexStage) {
     EXPECT_EQ(program->fragment.find("gl_Position"), std::string::npos);
 }
 
+TEST(VulkanGlslRewrite, CarriesTheClipDistanceToTheFragmentStage) {
+    const auto clipped = [](const std::string& size, const std::string& use) {
+        return "#version 450 core\nlayout(location = 0) in vec3 aPos;\nout gl_PerVertex {\n"
+               "    vec4 gl_Position;\n    float gl_ClipDistance[" +
+               size + "];\n};\nout vec2 TexCoords;\nvoid main() {\n    TexCoords = aPos.xy;\n" +
+               "    " + use + " = aPos.z;\n    gl_Position = vec4(aPos, 1.0);\n}\n";
+    };
+    std::string error;
+    const auto program =
+        to_vulkan(clipped("1", "gl_ClipDistance[0]"), fragment("uniform float u_x;"), error);
+    ASSERT_TRUE(program) << error;
+    EXPECT_EQ(program->vertex.find("gl_ClipDistance"), std::string::npos) << program->vertex;
+    for (const std::string text :
+         {"layout(location = 1) out float lumin_clip_distance;", "lumin_clip_distance = aPos.z;"})
+        EXPECT_NE(program->vertex.find(text), std::string::npos) << text << program->vertex;
+    for (const std::string text : {"layout(location = 1) in float lumin_clip_distance;",
+                                   "void lumin_stage_main() {",
+                                   "if (lumin_clip_distance < 0.0)\n        discard;"})
+        EXPECT_NE(program->fragment.find(text), std::string::npos) << text << program->fragment;
+
+    EXPECT_FALSE(to_vulkan(clipped("2", "gl_ClipDistance[1]"), fragment(""), error));
+    EXPECT_FALSE(to_vulkan(clipped("1", "gl_ClipDistance[i]"), fragment(""), error));
+}
+
 TEST(VulkanGlslRewrite, RefusesWhatItCannotCarryOverExactly) {
     EXPECT_NE(refusal("uniform mat2 u_turn;").find("mat2"), std::string::npos);
-    refusal("uniform float a, b;");
+    refusal("uniform float a, b = 2.0;");
+    refusal("uniform float a[2], b;");
+    refusal("uniform sampler2D a, b;");
+    refusal("uniform mat3 u_turn = mat3(1.0);"); // Its columns are padded.
     refusal("uniform sampler2D u_maps[4];");
     refusal("uniform sampler2DShadow u_shadow;");
     refusal("const float x = 1.0;\nuniform float u_value = x;");
@@ -138,6 +185,7 @@ TEST(VulkanGlslRewrite, RefusesWhatItCannotCarryOverExactly) {
     refusal("in vec3 Missing;");
     refusal("in vec4 TexCoord;");
     refusal("out vec4 Second;"); // Two outputs, neither numbered.
+    refusal("layout(location = 0) out vec4 First;");
     std::string error;
     EXPECT_FALSE(
         to_vulkan("#version 450 core\nin vec3 aPos;\nvoid main() {}", fragment(""), error));
@@ -237,7 +285,8 @@ TEST(VulkanGlslRewrite, CountsTheLocationsOfEveryVertexInput) {
     const auto program =
         to_vulkan("#version 450 core\nlayout(location = 0) in vec3 aPos;\n"
                   "layout(location = 3) in mat4 aModel;\nlayout(location = 7) in uvec4 aBones;\n"
-                  "void main() { gl_Position = aModel * vec4(aPos + vec3(aBones.xyz), 1.0); }\n",
+                  "out vec2 TexCoords;\nvoid main() { TexCoords = aPos.xy;\n"
+                  "gl_Position = aModel * vec4(aPos + vec3(aBones.xyz), 1.0); }\n",
                   fragment("uniform sampler2D u_scene;"),
                   error);
     ASSERT_TRUE(program) << error;
