@@ -469,7 +469,7 @@ TEST(RhiMigration, StaticCastersDrawResidentPanelsIntoTheNearCascades) {
         drawn = 0;
         ++input.frame_index;
         shadow.execute_external({}, input);
-        glGetTextureImage(shadow.shadow_map().depth_texture_array,
+        glGetTextureImage(RenderProbe::Name(shadow.shadow_map(), shadow.shadow_map().targets.depth),
                           0,
                           GL_DEPTH_COMPONENT,
                           GL_FLOAT,
@@ -495,11 +495,11 @@ TEST(RhiMigration, StaticCastersDrawResidentPanelsIntoTheNearCascades) {
     EXPECT_EQ(drawn, 3u * kTreeCasterCascades);
     for (int cascade = 0; cascade < ShadowMap::CASCADE_COUNT; ++cascade) {
         SCOPED_TRACE(cascade);
-        const bool near = cascade < kTreeCasterCascades;
-        EXPECT_EQ(casts(cascade, 12), near) << "mirrored panel";
-        EXPECT_EQ(casts(cascade, 7), near) << "the solid half of the cutout";
+        const bool reached = cascade < kTreeCasterCascades;
+        EXPECT_EQ(casts(cascade, 12), reached) << "mirrored panel";
+        EXPECT_EQ(casts(cascade, 7), reached) << "the solid half of the cutout";
         EXPECT_FALSE(casts(cascade, 9)) << "the clear half of the cutout";
-        EXPECT_EQ(casts(cascade, 4), near) << "two-sided panel";
+        EXPECT_EQ(casts(cascade, 4), reached) << "two-sided panel";
         EXPECT_FALSE(casts(cascade, 0)) << "open ground";
     }
     // The swaying panel draws last, with the strength of the visible mesh.
@@ -531,11 +531,11 @@ TEST(RhiMigration, StaticWindSwaysLikeCanopiesAndReportsItsMotion) {
     glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
     glViewport(0, 0, 64, 32);
     StaticDrawPass::CallerState caller{};
-    caller.draw_framebuffer = target.fbo_id;
+    caller.draw_framebuffer = RenderProbe::Framebuffer(target);
     const auto projection = glm::make_mat4(view.projection().data());
     caller.temporal = StaticTemporalView{projection, projection, {}};
     const auto motion = [&](int column) {
-        glBindFramebuffer(GL_FRAMEBUFFER, target.fbo_id);
+        glBindFramebuffer(GL_FRAMEBUFFER, RenderProbe::Framebuffer(target));
         glDepthMask(GL_TRUE);
         glClearDepth(0);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);

@@ -296,7 +296,7 @@ TEST(WorldKits, RocksBlockWhereTheyAreDrawn) {
     ASSERT_TRUE(draws);
     std::map<std::string, Rendering::StaticMatrix4> drawn;
     for (const auto& draw : draws->draws)
-        drawn.emplace(draw.key.instance_id, draw.world);
+        drawn.emplace(draw.key.instance_id, draw.model);
     ASSERT_EQ(drawn.size(), column->poses.size());
     for (const auto& pose : column->poses) {
         const auto& world = drawn.at("world:rock:" + std::to_string(pose.id));
@@ -310,7 +310,7 @@ TEST(WorldKits, RocksBlockWhereTheyAreDrawn) {
 
 TEST(WorldKits, StructurePartsStandAroundTheirStoneUntilItIsDug) {
     ASSERT_EQ(Content().structures.size(), 4u);
-    auto params = Test::SyntheticTerrainParams();
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
     params.base_frequency = .01f;
     params.base_amplitude = 4;
     params.height_offset = 40;
@@ -340,9 +340,9 @@ TEST(WorldKits, StructurePartsStandAroundTheirStoneUntilItIsDug) {
                 if (draw.key.instance_id == id) {
                     ++count;
                     // No turn and no scale, so the part covers the stamped voxels.
-                    EXPECT_NEAR(draw.world[0], 1, 1e-9);
+                    EXPECT_NEAR(draw.model[0], 1, 1e-9);
                     for (int axis = 0; axis < 3; ++axis)
-                        EXPECT_NEAR(draw.world[12 + axis], cairn->origin[axis], 1e-5);
+                        EXPECT_NEAR(draw.model[12 + axis], cairn->origin[axis], 1e-5);
                 }
         return count;
     };
