@@ -258,6 +258,9 @@ void check_fields(RenderResourceRegistry& registry,
     ctx.screen_width = ctx.screen_height = 1;
     ctx.camera = &camera;
     ctx.lighting_draws = &draws;
+    // The pass refuses a world view without its cascades.
+    const std::vector<glm::mat4> cascades(ShadowMap::CASCADE_COUNT, glm::mat4(1));
+    ctx.light_space_matrices = &cascades;
     ctx.sun.direction = {0, -1, 0};
     ctx.moon_light_dir = {0, 1, 0};
     ctx.aether_material_modulation = 0;
@@ -372,10 +375,12 @@ TEST(RhiMigration, ArraysFallbackAndFields) {
     ASSERT_NO_FATAL_FAILURE(check_lut(textures, capture));
     EXPECT_EQ(textures.texture_count(), 8u);
     const auto pinned = registry.tracked_texture_bytes();
-    EXPECT_EQ(pinned, Rhi::SceneTextures::pinned_bytes(true, 1));
+    const auto skins = textures.skinned_set_count();
+    EXPECT_EQ(skins, 2u); // check_arrays leaves two animal models loaded.
+    EXPECT_EQ(pinned, Rhi::SceneTextures::pinned_bytes(true, 1, skins));
     EXPECT_EQ(pinned - textures.static_model_texture_bytes(),
-              Rhi::SceneTextures::pinned_bytes(false, 1));
-    EXPECT_LT(pinned, Rhi::SceneTextures::pinned_bytes(true, 0));
+              Rhi::SceneTextures::pinned_bytes(false, 1, skins));
+    EXPECT_LT(pinned, Rhi::SceneTextures::pinned_bytes(true, 0, skins));
     {
         // A kit tree page is an array of its own that a refused kit gives back.
         std::array<StaticTexture, 3> maps;

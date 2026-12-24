@@ -64,11 +64,16 @@ struct DeferredScene {
         glTextureSubImage2D(lut, 0, 0, 0, 1, 4, GL_RGBA, GL_UNSIGNED_BYTE, rows.data());
         glTextureParameteri(lut, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         glTextureParameteri(lut, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        ctx.material_lut = RenderProbe::Texture(ctx, "material_lut", lut);
         constexpr std::array<Color, 2> maps{{{61, 177, 99, 255}, {128, 128, 255, 255}}};
         glCreateTextures(GL_TEXTURE_2D_ARRAY, 1, &layers);
         glTextureStorage3D(layers, 1, GL_RGBA8, 1, 1, 2);
         glTextureSubImage3D(layers, 0, 0, 0, 0, 1, 1, 2, GL_RGBA, GL_UNSIGNED_BYTE, maps.data());
+        import_samples();
+    }
+    // A registry reset retires every borrowed handle, as a world swap does. The client imports
+    // its textures again for each frame.
+    void import_samples() {
+        ctx.material_lut = RenderProbe::Texture(ctx, "material_lut", lut);
         ctx.terrain_textures = ctx.terrain_normals =
             RenderProbe::Array(resources, "terrain", layers);
     }

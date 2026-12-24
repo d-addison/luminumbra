@@ -5111,11 +5111,12 @@ bool RenderPipeline::apply_graphics(const luminumbra::core::ResolvedGraphics& re
     pool.small_gpu = m_texture_pool.small_gpu;
     // Reserve space for the three model arrays and skins alongside terrain.
     // Only reload on crossing the threshold, never during per-frame sampling.
-    const auto full = Rhi::SceneTextures::pinned_bytes(m_staticModelContentEnabled, 0) +
+    const auto skins = m_scene_textures.skinned_set_count();
+    const auto full = Rhi::SceneTextures::pinned_bytes(m_staticModelContentEnabled, 0, skins) +
                       m_scene_textures.model_page_bytes();
     const unsigned first = full >= pool.budget * 9 / 10 ? 1u : 0u;
     if (m_started && (m_treeImpostorsEnabled || m_treeAtlasPlan.first)) {
-        pool.pinned = Rhi::SceneTextures::pinned_bytes(m_staticModelContentEnabled, first) +
+        pool.pinned = Rhi::SceneTextures::pinned_bytes(m_staticModelContentEnabled, first, skins) +
                       m_scene_textures.model_page_bytes();
         try {
             refresh_tree_atlases(pool, config.shared_tree_impostors);
