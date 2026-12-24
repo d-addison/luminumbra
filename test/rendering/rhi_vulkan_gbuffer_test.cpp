@@ -221,8 +221,8 @@ TEST_F(RhiVulkanGBuffer, KeepsTheNormalsOfBushesSeenFromBehind) {
     StaticModelTex leaf;
     leaf.albedoLayer = 0;
     leaf.doubleSided = true;
-    input.static_model_texture_array =
-        RenderProbe::Array(registry, "model_texture", array({{190, 50, 17, 255}}));
+    input.static_model_texture_array = RenderProbe::Array(
+        registry, "model_texture", array({{190, 50, 17, 255}, {130, 82, 51, 255}}));
     input.static_model_tex = [&](const std::string& key) -> const StaticModelTex* {
         return key == "procgen://leaf" ? &leaf : nullptr;
     };
