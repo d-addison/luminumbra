@@ -112,6 +112,7 @@ set(COMMON_SOURCES
     # delay-based lockstep transport (engine-generic; LoopbackTransport
     # for gates/tests, _WIN32-guarded TcpTransport for loopback+LAN).
     ${CMAKE_CURRENT_LIST_DIR}/net/LockstepSession.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/net/ProtocolNegotiation.cpp
     #  authoritative-server state-replication wire protocol.
     ${CMAKE_CURRENT_LIST_DIR}/net/ReplicationProtocol.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/ReplicationAdmission.cpp
@@ -233,6 +234,13 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/world/WorldAnomalySweep.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/WorldStreamingState.cpp
 )
+
+# The numeric project version comes from VERSION, without build metadata.
+set_property(SOURCE "${CMAKE_CURRENT_LIST_DIR}/net/ProtocolNegotiation.cpp"
+    APPEND PROPERTY COMPILE_DEFINITIONS
+    "LUMINUMBRA_NET_MAJOR=${PROJECT_VERSION_MAJOR}"
+    "LUMINUMBRA_NET_MINOR=${PROJECT_VERSION_MINOR}"
+    "LUMINUMBRA_NET_PATCH=${PROJECT_VERSION_PATCH}")
 
 # Animation pose determinism is covered by the target-wide floating-point
 # contract in the root build. Keeping the policy at target scope also prevents

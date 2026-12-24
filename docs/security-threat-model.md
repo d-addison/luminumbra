@@ -114,7 +114,7 @@ release until fixed and locked down with a deterministic regression test.
     padding; positions and angles are quantized to integer millimetres and
     milli-radians.
 - **Admission and handshake timeout (`ReplicationAdmission.cpp`, `LockstepSession.cpp`):**
-  - Hello v4 binds effective simulation configuration and `PresetContentHash()`;
+  - Hello v5 binds effective simulation configuration and `PresetContentHash()`;
     mismatched horizons, cadences, budgets, or presets fail before tick
     admission.
   - Runtime and soak TCP slots release peers that fail to complete a matching
