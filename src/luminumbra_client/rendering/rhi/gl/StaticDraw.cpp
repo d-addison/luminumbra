@@ -10,6 +10,7 @@
 #include "KitTexture.h"
 #include "LegacyLabels.h"
 #include "LegacyResources.h"
+#include "Resources.h"
 #include "authoring/GlassOptics.h"
 
 #include <algorithm>
@@ -40,11 +41,10 @@ void Require(bool condition, const char* message) {
         throw std::invalid_argument(message);
 }
 
-// The G-buffer still lends native attachments until its own migration.
 // Reject a retired, incomplete or misdirected target before any state changes.
 bool valid_target(const StaticBatch& batch, bool diagnostic) {
     const auto& target = batch.target;
-    const auto fbo = target.fbo_id;
+    const auto fbo = Gl::Resources::name(target.owner, target.target);
     if (!fbo || !glIsFramebuffer(fbo) ||
         glCheckNamedFramebufferStatus(fbo, GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE ||
         (batch.caller && batch.caller->draw_framebuffer != fbo))
@@ -77,17 +77,20 @@ bool valid_target(const StaticBatch& batch, bool diagnostic) {
                  property(GL_COLOR_ATTACHMENT6, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME),
                  GL_RGBA32UI))
         return false;
+    const auto image = [&](TextureHandle handle) {
+        return Gl::Resources::name(target.owner, handle);
+    };
     // Only these same-format pairs could alias each other. All sampled
     // textures are private to this pass and never exported as targets.
-    return target.normal_texture != target.albedo_texture &&
-           target.material_texture != target.motion_vector_texture &&
-           matches(GL_COLOR_ATTACHMENT0, target.position_texture, GL_RGB32F) &&
-           matches(GL_COLOR_ATTACHMENT1, target.normal_texture, GL_RGBA8) &&
-           matches(GL_COLOR_ATTACHMENT2, target.albedo_texture, GL_RGBA8) &&
-           matches(GL_COLOR_ATTACHMENT3, target.material_texture, GL_RG16F) &&
-           matches(GL_COLOR_ATTACHMENT4, target.motion_vector_texture, GL_RG16F) &&
-           matches(GL_COLOR_ATTACHMENT5, target.authored_texture, GL_RGBA16F) &&
-           matches(GL_DEPTH_ATTACHMENT, target.depth_texture, GL_DEPTH_COMPONENT32F);
+    return image(target.normal()) != image(target.albedo()) &&
+           image(target.material()) != image(target.motion()) &&
+           matches(GL_COLOR_ATTACHMENT0, image(target.position()), GL_RGB32F) &&
+           matches(GL_COLOR_ATTACHMENT1, image(target.normal()), GL_RGBA8) &&
+           matches(GL_COLOR_ATTACHMENT2, image(target.albedo()), GL_RGBA8) &&
+           matches(GL_COLOR_ATTACHMENT3, image(target.material()), GL_RG16F) &&
+           matches(GL_COLOR_ATTACHMENT4, image(target.motion()), GL_RG16F) &&
+           matches(GL_COLOR_ATTACHMENT5, image(target.authored()), GL_RGBA16F) &&
+           matches(GL_DEPTH_ATTACHMENT, image(target.depth()), GL_DEPTH_COMPONENT32F);
 }
 
 constexpr std::array<const char*, 5> sampler_names{
@@ -1070,7 +1073,8 @@ bool Gl::draw_static(const StaticBatch& batch) {
             next.textures += 2;
         }
     }
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, batch.target.fbo_id);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER,
+                      Gl::Resources::name(batch.target.owner, batch.target.target));
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_GREATER);
     glDepthMask(GL_TRUE);

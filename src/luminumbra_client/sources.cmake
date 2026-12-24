@@ -2,6 +2,22 @@
 # Paths are anchored to this file so the list is safe to include from any
 # CMakeLists.txt in the tree.
 
+# The client and standalone tests share the same GL-free implementation.
+if(NOT TARGET luminumbra_look_model)
+    add_library(luminumbra_look_model OBJECT ${CMAKE_CURRENT_LIST_DIR}/rendering/LookModel.cpp)
+    target_include_directories(luminumbra_look_model PUBLIC ${CMAKE_CURRENT_LIST_DIR}/..)
+    target_link_libraries(luminumbra_look_model PUBLIC nlohmann_json::nlohmann_json)
+    luminumbra_configure_first_party_target(luminumbra_look_model)
+endif()
+
+if(NOT TARGET luminumbra_hybrid_rt_gi)
+    add_library(luminumbra_hybrid_rt_gi OBJECT ${CMAKE_CURRENT_LIST_DIR}/rendering/HybridRtGi.cpp)
+    target_include_directories(luminumbra_hybrid_rt_gi PUBLIC ${CMAKE_CURRENT_LIST_DIR})
+    target_link_libraries(luminumbra_hybrid_rt_gi PUBLIC glm::glm nlohmann_json::nlohmann_json)
+    luminumbra_configure_first_party_target(luminumbra_hybrid_rt_gi)
+    luminumbra_pin_fp_determinism(luminumbra_hybrid_rt_gi)
+endif()
+
 set(CLIENT_INTERNAL_SOURCES
     # App (pre-main() helpers + frame-loop regions peeled out of main_client.cpp)
     ${CMAKE_CURRENT_LIST_DIR}/app/FrameAttribution.cpp
@@ -33,6 +49,7 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/app/PlantVisuals.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/RuntimeRoot.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/RuntimeStateRecorder.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/WildlifePresentation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/WindowModeControls.cpp
 
     # Core
@@ -51,6 +68,7 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/audio/EnvironmentalAudioSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/HrtfSpatializer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/Soundscape.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/ThunderPropagation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/MiniaudioManager.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/PropAudio.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/PropAudioDrive.cpp
@@ -63,6 +81,7 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/debug/DeveloperWidgetRegistry.cpp
     ${CMAKE_CURRENT_LIST_DIR}/debug/DeveloperCommandRegistry.cpp
     ${CMAKE_CURRENT_LIST_DIR}/debug/DeveloperConsole.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/debug/LocalCapture.cpp
     ${CMAKE_CURRENT_LIST_DIR}/debug/DeveloperConsoleUi.cpp
     ${CMAKE_CURRENT_LIST_DIR}/debug/DeveloperLogSink.cpp
     ${CMAKE_CURRENT_LIST_DIR}/debug/DeveloperLogAttachment.cpp
@@ -86,10 +105,14 @@ set(CLIENT_INTERNAL_SOURCES
 
     # Rendering
     ${CMAKE_CURRENT_LIST_DIR}/rendering/ClusteredLights.cpp
+    $<TARGET_OBJECTS:luminumbra_look_model>
+    $<TARGET_OBJECTS:luminumbra_hybrid_rt_gi>
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/GpuFrameArena.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/Timestamps.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/GpuFrameArena.h
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/AsyncReadbackRing.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/GpuProfiling.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/GpuProfiling.h
     ${CMAKE_CURRENT_LIST_DIR}/rendering/CaptureHooks.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/DiagnosticCapture.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/CaptureManifest.cpp
@@ -123,6 +146,7 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DebugOutput.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DebugGroups.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/Canopy.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/GeneratedTrees.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/ImpostorBake.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/PixelIo.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/SceneSurvey.cpp
@@ -150,6 +174,7 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DecalDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/LoadingDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ImGuiBackend.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/WindowHost.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/InspectorImage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/PreviewImage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/Compute.cpp
@@ -160,13 +185,15 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/CoverageCapture.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DebugView.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ParityTargets.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/FrameStages.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/SceneStorage.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/SceneTextures.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DiagnosticStorage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DiagnosticTargets.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/WaterDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/ParticleDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/WaterfallDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/WaterfallDetect.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/rendering/RasterReflections.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/RenderSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/Shader.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/Program.cpp
@@ -211,9 +238,11 @@ set(CLIENT_INTERNAL_SOURCES
     # World (client-side)
     ${CMAKE_CURRENT_LIST_DIR}/world/WorldgenOverride.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/WorldgenPreview.cpp
-    # world-dressing placement computation (extracted from main_client's
-    # first-IN_GAME-frame scatter/wildlife bring-up; runs on a background job).
+    # ambient-wildlife placement, and the streamed tree/rock/bush scatter
     ${CMAKE_CURRENT_LIST_DIR}/WorldDressing.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/WorldScatter.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/WorldScatterContent.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/WorldScatterStreamer.cpp
 
     # UI
     ${CMAKE_CURRENT_LIST_DIR}/ui/CollectUiLayout.cpp
@@ -273,6 +302,11 @@ set(CLIENT_QA_SOURCES
 # Third-party implementation sources are owned by their dependency targets.
 set(CLIENT_VENDOR_SOURCES)
 
+# Graphics-independent attempt coordinator shared with the backend tests.
+set(CLIENT_RHI_STARTUP_SOURCES
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/Startup.cpp
+)
+
 # Shared client main body.
 set(CLIENT_APP_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/main_client.cpp
@@ -301,13 +335,29 @@ endif()
 # GL-free temporal plan admission (shared by both client source sets).
 list(APPEND CLIENT_INTERNAL_SOURCES ${CMAKE_CURRENT_LIST_DIR}/rendering/TemporalAudit.cpp)
 
-# GL-free hardware capability and lighting tier model.
-list(APPEND CLIENT_INTERNAL_SOURCES ${CMAKE_CURRENT_LIST_DIR}/rendering/LightingCapabilities.cpp)
+# Share the GL-free lighting implementation with the standalone rendering tests.
+if(NOT TARGET luminumbra_hybrid_lighting)
+    add_library(luminumbra_hybrid_lighting OBJECT
+        ${CMAKE_CURRENT_LIST_DIR}/rendering/LightingCapabilities.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/rendering/DlssRayReconstruction.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/AccelerationStructure.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/rendering/HybridRtShadows.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/rendering/RasterReflections.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/rendering/HybridRtReflections.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/rendering/NrdDenoiser.cpp)
+    target_include_directories(luminumbra_hybrid_lighting PUBLIC
+        ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_LIST_DIR}/.. ${CMAKE_SOURCE_DIR}/include)
+    target_link_libraries(luminumbra_hybrid_lighting PUBLIC glm::glm entt)
+    luminumbra_configure_first_party_target(luminumbra_hybrid_lighting)
+    luminumbra_pin_fp_determinism(luminumbra_hybrid_lighting)
+endif()
+list(APPEND CLIENT_INTERNAL_SOURCES $<TARGET_OBJECTS:luminumbra_hybrid_lighting>)
 
 # Complete executable source set for legacy consumers that include this file
 # directly.
 set(CLIENT_SOURCES
     ${CLIENT_INTERNAL_SOURCES}
+    ${CLIENT_RHI_STARTUP_SOURCES}
     ${CLIENT_QA_SOURCES}
     ${CLIENT_VENDOR_SOURCES}
     ${CLIENT_APP_SOURCES}

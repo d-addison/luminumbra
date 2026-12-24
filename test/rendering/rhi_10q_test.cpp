@@ -1,4 +1,5 @@
 #include "core/RuntimeScenarioHarness.h"
+#include "pass_resource_probe.h"
 #include "rendering/GBufferTargets.h"
 #include "rendering/rhi/ReadPixels.h"
 #include "rhi_8_fixture.h"
@@ -28,8 +29,8 @@ TEST(RhiMigration, QaCaptureRegions) {
     RenderResourceRegistry resources;
     GBuffer gb;
     CreateGBufferTargets(gb, resources, width, height);
-    ASSERT_NE(gb.fbo_id, 0u);
-    glBindFramebuffer(GL_FRAMEBUFFER, gb.fbo_id);
+    ASSERT_NE(RenderProbe::Framebuffer(gb), 0u);
+    glBindFramebuffer(GL_FRAMEBUFFER, RenderProbe::Framebuffer(gb));
     glClearDepth(1.0);
     glClearColor(1, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -48,7 +49,7 @@ TEST(RhiMigration, QaCaptureRegions) {
     glPixelStorei(GL_PACK_ALIGNMENT, 3);
     EXPECT_TRUE(Rhi::capture_error());
     EXPECT_FALSE(Rhi::capture_error());
-    scene.draw(gb.fbo_id, width, height, *scene.shader);
+    scene.draw(RenderProbe::Framebuffer(gb), width, height, *scene.shader);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     std::vector<float> depth(width * height);
     glReadPixels(0, 0, width, height, GL_DEPTH_COMPONENT, GL_FLOAT, depth.data());
@@ -83,7 +84,7 @@ TEST(RhiMigration, QaCaptureRegions) {
     glReadPixels(0, 0, width, height, GL_RGB, GL_UNSIGNED_BYTE, back.data());
     ASSERT_NE(front, back);
     glReadBuffer(GL_FRONT);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, gb.fbo_id);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, RenderProbe::Framebuffer(gb));
     GLuint pack = 0;
     glCreateBuffers(1, &pack);
     glBindBuffer(GL_PIXEL_PACK_BUFFER, pack);
@@ -178,7 +179,8 @@ TEST(RhiMigration, QaCaptureRegions) {
     EXPECT_EQ(DiagnosticScene::state(GL_PACK_ALIGNMENT), 8);
     EXPECT_EQ(DiagnosticScene::state(GL_PACK_ROW_LENGTH), 23);
     EXPECT_EQ(DiagnosticScene::state(GL_PACK_SKIP_ROWS), 2);
-    EXPECT_EQ(DiagnosticScene::state(GL_READ_FRAMEBUFFER_BINDING), static_cast<GLint>(gb.fbo_id));
+    EXPECT_EQ(DiagnosticScene::state(GL_READ_FRAMEBUFFER_BINDING),
+              static_cast<GLint>(RenderProbe::Framebuffer(gb)));
     EXPECT_EQ(DiagnosticScene::state(GL_READ_BUFFER), GL_COLOR_ATTACHMENT1);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
     EXPECT_EQ(DiagnosticScene::state(GL_READ_BUFFER), GL_FRONT);

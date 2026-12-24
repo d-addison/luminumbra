@@ -29,6 +29,10 @@ namespace luminumbra::core {
 class SystemConfig;
 }
 
+namespace Luminumbra::Client::Debug {
+struct GpuInspection;
+}
+
 namespace Luminumbra::Client::App {
 
 // Borrowed for one overlay call. The pointer conversion keeps the legacy
@@ -85,6 +89,9 @@ void DrawCreatureNameplates(ClientAppContext& app,
 
 // Registered widget contents; visibility/window ownership belongs to the registry.
 void DrawFarmDiagnosticsContents(ClientAppContext& app);
+void DrawGpuProfilerContents(Luminumbra::Rendering::RenderPipeline& renderPipeline,
+                             Luminumbra::Client::RmlUiManager* uiManager,
+                             const Debug::GpuInspection& inspection);
 void DrawGpuProfilerContents(Luminumbra::Rendering::RenderPipeline& renderPipeline,
                              Luminumbra::Client::RmlUiManager* uiManager);
 

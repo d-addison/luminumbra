@@ -184,10 +184,10 @@ nlohmann::json RenderPipeline::terrain_peak_diagnostics(const glm::vec3& target)
             if (snapshot.coords != IVec3(cell.x, cell.y, cell.z)) {
                 continue;
             }
-            const auto found = m_chunk_render_data.find(snapshot.id);
-            presented = found != m_chunk_render_data.end() &&
-                        m_chunk_geometry_pool.valid_allocation(found->second.pool_handle,
-                                                               found->second.element_count) &&
+            const auto found = m_scene.chunks.find(snapshot.id);
+            presented = found != m_scene.chunks.end() &&
+                        m_scene.pool.valid_allocation(found->second.pool_handle,
+                                                      found->second.element_count) &&
                         found->second.element_count != 0;
             const bool current = presented && found->second.mesh_version == snapshot.mesh_version;
             point["live_upload_present"] = presented;
@@ -391,18 +391,17 @@ nlohmann::json RenderPipeline::terrain_coverage_diagnostics(bool include_live_ch
     for (const auto& chunk : snapshots) {
         if (rows.size() == limit)
             break;
-        const auto found = m_chunk_render_data.find(chunk.id);
-        const bool allocated =
-            found != m_chunk_render_data.end() &&
-            found->second.pool_handle != ChunkRenderData::kInvalidPoolHandle &&
-            m_chunk_geometry_pool.allocation(found->second.pool_handle).live &&
-            m_chunk_geometry_pool.allocation(found->second.pool_handle).index_count ==
-                found->second.element_count;
+        const auto found = m_scene.chunks.find(chunk.id);
+        const bool allocated = found != m_scene.chunks.end() &&
+                               found->second.pool_handle != ChunkRenderData::kInvalidPoolHandle &&
+                               m_scene.pool.allocation(found->second.pool_handle).live &&
+                               m_scene.pool.allocation(found->second.pool_handle).index_count ==
+                                   found->second.element_count;
         const FarWorldLiveUpload upload{
             {chunk.coords.x, chunk.coords.y, chunk.coords.z, 0},
             chunk.mesh_version,
-            found != m_chunk_render_data.end() ? found->second.mesh_version : 0,
-            found != m_chunk_render_data.end() ? found->second.element_count : 0,
+            found != m_scene.chunks.end() ? found->second.mesh_version : 0,
+            found != m_scene.chunks.end() ? found->second.element_count : 0,
             allocated};
         const bool uploaded = IsFarWorldLiveUploadCurrent(upload);
         const bool visible = m_terrain_coverage_visible.count(chunk.id) != 0;
@@ -419,7 +418,7 @@ nlohmann::json RenderPipeline::terrain_coverage_diagnostics(bool include_live_ch
                          upload.uploaded_indices != 0}};
         if (chunk.source_chunk)
             row["source_lod_observed_at_capture"] = chunk.source_chunk->current_lod.load();
-        if (found != m_chunk_render_data.end()) {
+        if (found != m_scene.chunks.end()) {
             row["uploaded_mesh_version"] = found->second.mesh_version;
             row["uploaded_indices"] = found->second.element_count;
         }
@@ -496,15 +495,9 @@ bool RenderPipeline::capture_terrain_coverage(const std::filesystem::path& out_d
 
     // These are source attachments, not independent additive lighting AOVs.
     // Fog is replayed separately; canopy visibility has no standalone target.
-    // Lighting's context contains its reads, not scene outputs or aerial LUTs.
-    // Wrap the frame owners here without changing ordinary lighting dispatch.
     auto context = m_frame_lighting_ctx;
-    context.lit_scene_color =
-        adopt_texture(m_lighting_pass ? m_lighting_pass->lighting_fbo().color_texture : 0);
-    context.opaque_scene =
-        adopt_texture(m_lighting_pass ? m_lighting_pass->lighting_fbo().opaque_color_texture : 0);
-    context.sky_view_lut = adopt_texture(m_sky_lut.sky_view_texture());
-    context.transmittance_lut = adopt_texture(m_sky_lut.transmittance_texture());
+    context.sky_view = m_render_registry.texture("sky_view_lut");
+    context.transmittance = m_render_registry.texture("transmittance_lut");
     Json sources = Json::object();
     const auto integrated =
         m_froxel_pass ? m_froxel_pass->integrated_texture() : Rhi::TextureHandle{};

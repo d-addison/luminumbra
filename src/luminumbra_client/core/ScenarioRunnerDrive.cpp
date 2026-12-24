@@ -44,6 +44,7 @@ namespace Luminumbra::Client::ScenarioHarness {
 
 ScenarioRunnerImpl::ScenarioRunnerImpl(const ScenarioFrameContext& context)
     : window(context.window)
+    , window_host(context.window_host)
     , root_dir(context.root_dir)
     , root_path_str(context.root_path_str)
     , scenario_config(context.scenario_config)

@@ -121,21 +121,19 @@ DecalDraw::prepare(const RenderContext& ctx,
     if (!(traces ? traces_active_ : active_) || !storage_ || !storage_->triangle.handle() ||
         !Gl::program_name(program))
         return {};
-    auto& registry = storage_->resources;
-    const auto target = Gl::Resources::inherited_target(registry, ctx.registry);
-    if (!target)
+    if (!ctx.registry)
         return {};
-    // The stage is still built with legacy aliases. Never re-import a stale
-    // pipeline texture as an independent direct-host image after a resize.
-    if (ctx.registry &&
-        (Gl::Resources::texture_name(*ctx.registry, "gbuffer_position") !=
-             ctx.gbuffer_position.id ||
-         Gl::Resources::texture_name(*ctx.registry, "gbuffer_depth") != ctx.gbuffer_depth.id))
+    auto& registry = *ctx.registry;
+    const bool direct = !ctx.gbuffer_fbo;
+    const auto target = Gl::Resources::inherited_target(registry, direct ? nullptr : ctx.registry);
+    if (!target || (!direct && ctx.gbuffer_fbo != target))
         return {};
     const auto inputs = draw_inputs(ctx, registry);
     const auto depth = inputs.shared.sampled_depth;
-    const bool direct = !ctx.registry;
-    const auto field = traces ? storage_->traces : storage_->scent;
+    const auto field = Gl::Resources::import_texture(
+        registry,
+        traces ? "decal.traces" : "decal.scent",
+        Gl::Resources::name(storage_->resources, traces ? storage_->traces : storage_->scent));
     if (!registry.valid(inputs.position) || !registry.valid(field) ||
         (depth ? !registry.valid(depth) : (!direct || ctx.far_world_ladder)))
         return {};

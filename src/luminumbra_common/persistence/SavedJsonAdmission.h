@@ -275,7 +275,8 @@ inline bool ReadSavedJson(const std::filesystem::path& path,
                           bool& missing,
                           bool metadata_input = true,
                           SavedJsonFailure* failure = nullptr,
-                          const std::stop_token& stop = {}) {
+                          const std::stop_token& stop = {},
+                          std::string* source_bytes = nullptr) {
     if (failure)
         *failure = SavedJsonFailure::None;
     missing = false;
@@ -325,6 +326,8 @@ inline bool ReadSavedJson(const std::filesystem::path& path,
         if (const auto* document = scope->find(bytes, metadata_input)) {
             if (cancelled())
                 return false;
+            if (source_bytes)
+                *source_bytes = std::move(bytes);
             value = *document;
             return true;
         }
@@ -345,6 +348,8 @@ inline bool ReadSavedJson(const std::filesystem::path& path,
         return false;
     if (scope)
         scope->remember(bytes, metadata_input, candidate);
+    if (source_bytes)
+        *source_bytes = std::move(bytes);
     value = std::move(candidate);
     return true;
 }

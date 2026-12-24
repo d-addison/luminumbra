@@ -88,6 +88,8 @@ PYTHON_TESTS = (
     "tools/ci/test_check_shader_refs.py",
     "tools/ci/test_asan_shards.py",
     "tools/ci/test_ctest_shards.py",
+    "tools/ci/test_windows_split.py",
+    "tools/ci/test_windows_handoff.py",
     "tools/ci/test_ctest_headroom.py",
     "tools/ci/test_job_headroom.py",
     "tools/ci/test_workflow_policy.py",
@@ -215,6 +217,7 @@ PYTHON_TESTS = (
     "tools/release/test_v1_milestone_gate.py",
     "tools/release/test_cross_platform_determinism.py",
     "tools/assets/test_acquire.py",
+    "tools/assets/test_check_provenance.py",
     "tools/assets/test_validate_prop_container.py",
     "tools/audio/test_bank_validate.py",
     "tools/audio/test_loudness_spectral_reference.py",
@@ -314,6 +317,7 @@ PYTHON_MODULES = {
     "tools/release/v1_milestone_gate.py",
     "tools/release/cross_platform_determinism.py",
     "tools/assets/acquire.py",
+    "tools/assets/check_provenance.py",
     "tools/assets/validate_prop_container.py",
     "tools/audio/bank_validate.py", "tools/audio/validate_acoustic_materials.py",
     "tools/audio/loudness_spectral_reference.py",
@@ -433,7 +437,7 @@ CI_ENTRYPOINTS = (
     | {
         "tools/gates/check-temporal-capture.py",
         "tools/gates/check-diagnostic-capture.py",
-        "tools/assets/acquire.py", "tools/blender/authoring/probes/run.py",
+        "tools/assets/acquire.py", "tools/assets/check_provenance.py", "tools/blender/authoring/probes/run.py",
         "tools/ui/check_l10n_a11y.py",
         "tools/assets/test_kit_lod_visual.py",
         "tools/gates/shader-scenes.py",
@@ -712,7 +716,7 @@ def classify_shader_scenes(root: Path, event: str, base: str, head: str) -> bool
 NATIVE_CONTRACT_DIRECTORY = "tools/qualify/"
 NATIVE_CONTRACT_NAMES = (
     "plan", "process", "manifest", "lab", "recovery", "repeats", "server", "matrix",
-    "soak", "regions", "fields", "cadence", "ladder", "night", "sweep", "end_to_end",
+    "soak", "regions", "fields", "cadence", "ladder", "night", "sweep", "end_to_end", "evidence",
 )
 NATIVE_CONTRACT_TESTS = tuple(f"{NATIVE_CONTRACT_DIRECTORY}test_native_{name}.py"
                               for name in NATIVE_CONTRACT_NAMES)

@@ -1,3 +1,4 @@
+#include "pass_resource_probe.h"
 #include "rendering/DiagnosticCapture.h"
 #include "rendering/FrameHealth.h"
 #include "rendering/FrameScan.h"
@@ -41,7 +42,7 @@ TEST(RhiMigration, ScaledReadbackPacking) {
         const auto w = pipeline.internal_width(), h = pipeline.internal_height();
         ASSERT_EQ(w < width && h < height, scaled);
         ASSERT_NE(gb.owner, nullptr);
-        scene.draw(gb.fbo_id, w, h, *scene.shader);
+        scene.draw(RenderProbe::Framebuffer(gb), w, h, *scene.shader);
         scene.draw(0, width, height, *scene.shader);
         const auto scan = ScanFrame(pipeline, width, height, {});
         ASSERT_TRUE(scan.ok);

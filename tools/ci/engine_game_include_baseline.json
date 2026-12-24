@@ -248,11 +248,6 @@
     ],
     [
       "luminumbra_client",
-      "src/luminumbra_client/WorldDressing.cpp",
-      "src/luminumbra_common/systems/PlantGrowthSystem.h"
-    ],
-    [
-      "luminumbra_client",
       "src/luminumbra_client/app/CaveFlourishes.cpp",
       "src/luminumbra_client/app/CaveFlourishes.h"
     ],
@@ -424,6 +419,41 @@
     [
       "luminumbra_client",
       "src/luminumbra_client/app/RuntimeStateRecorder.cpp",
+      "src/luminumbra_common/world/GameSession.h"
+    ],
+    [
+      "luminumbra_client",
+      "src/luminumbra_client/app/WildlifePresentation.cpp",
+      "src/luminumbra_common/ai/CreatureReproductionSystem.h"
+    ],
+    [
+      "luminumbra_client",
+      "src/luminumbra_client/app/WildlifePresentation.cpp",
+      "src/luminumbra_common/ai/CreatureSpeciesRegistry.h"
+    ],
+    [
+      "luminumbra_client",
+      "src/luminumbra_client/app/WildlifePresentation.cpp",
+      "src/luminumbra_common/ai/DecompositionSystem.h"
+    ],
+    [
+      "luminumbra_client",
+      "src/luminumbra_client/app/WildlifePresentation.cpp",
+      "src/luminumbra_common/components/CreatureComponents.h"
+    ],
+    [
+      "luminumbra_client",
+      "src/luminumbra_client/app/WildlifePresentation.cpp",
+      "src/luminumbra_common/components/DecayComponents.h"
+    ],
+    [
+      "luminumbra_client",
+      "src/luminumbra_client/app/WildlifePresentation.cpp",
+      "src/luminumbra_common/components/ForagingComponents.h"
+    ],
+    [
+      "luminumbra_client",
+      "src/luminumbra_client/app/WildlifePresentation.cpp",
       "src/luminumbra_common/world/GameSession.h"
     ],
     [

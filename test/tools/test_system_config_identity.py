@@ -412,7 +412,7 @@ class SystemConfigIdentityTest(unittest.TestCase):
     def test_presentation_does_not_change_identity(self):
         changed = copy.deepcopy(SHIPPED)
         changed["render"]["moonlight"]["enabled"] = False
-        changed["render"]["moonlight"]["params"]["strength"] = 0.75
+        changed["render"]["moonlight"]["params"]["color"] = [0.1, 0.2, 0.3]
         changed["user"] = {"video": {"fov": 90}}
         self.assertEqual(identity(changed), identity(SHIPPED))
 

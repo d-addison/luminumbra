@@ -1,6 +1,7 @@
 #include "../performance/shieldrt_gl_harness.h"
 #include "core/IsolationConfig.h"
 #include "luminumbra_common/components/CoreComponents.h"
+#include "pass_resource_probe.h"
 #include "rendering/Camera.h"
 #include "rendering/FarLodSystem.h"
 #include "rendering/FoliageSway.h"
@@ -207,10 +208,10 @@ struct FoliageMotionRig {
     }
 
     void resize(int screen_w, int screen_h, int render_w, int render_h) {
-        if (gbuffer.gbuffer().fbo_id) {
+        if (RenderProbe::Framebuffer(gbuffer.gbuffer())) {
             gbuffer.destroy_gbuffer(registry);
         }
-        if (lighting.lighting_fbo().fbo_id) {
+        if (RenderProbe::Framebuffer(lighting.lighting_fbo())) {
             lighting.destroy_lighting_fbo(registry);
         }
         screen_size = {screen_w, screen_h};
@@ -233,7 +234,7 @@ struct FoliageMotionRig {
                                     float sway_amplitude,
                                     float sway_speed,
                                     bool sway_motion_enabled) {
-        const auto lit_fbo = lighting.lighting_fbo().fbo_id;
+        const auto lit_fbo = RenderProbe::Framebuffer(lighting.lighting_fbo());
         glBindFramebuffer(GL_FRAMEBUFFER, lit_fbo);
         glViewport(0, 0, render_size.x, render_size.y);
         glClearColor(0.0625f, 0.0625f, 0.0625f, 1.0f);
@@ -241,8 +242,11 @@ struct FoliageMotionRig {
         glDepthMask(GL_TRUE);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         constexpr std::array<float, 2> zero_motion{0.0f, 0.0f};
-        glClearTexImage(
-            gbuffer.gbuffer().motion_vector_texture, 0, GL_RG, GL_FLOAT, zero_motion.data());
+        glClearTexImage(RenderProbe::Name(gbuffer.gbuffer(), gbuffer.gbuffer().motion()),
+                        0,
+                        GL_RG,
+                        GL_FLOAT,
+                        zero_motion.data());
 
         const std::array<Rhi::FoliageInstance, 1> span{blade};
         const std::size_t uploaded = buffers.upload(span);
@@ -291,7 +295,7 @@ struct FoliageMotionRig {
             0, 0, render_size.x, render_size.y, GL_DEPTH_COMPONENT, GL_FLOAT, out.depth_bl.data());
 
         std::vector<std::uint16_t> raw_motion(pixel_count * 2);
-        glGetTextureImage(gbuffer.gbuffer().motion_vector_texture,
+        glGetTextureImage(RenderProbe::Name(gbuffer.gbuffer(), gbuffer.gbuffer().motion()),
                           0,
                           GL_RG,
                           GL_HALF_FLOAT,
@@ -841,10 +845,11 @@ TEST(FoliageMotionGl, RhiFoliageDrawRejectsInvalidMotionAttachmentsBeforeBinding
     draw.inputs.motion_vectors = rig.registry.texture("gbuffer_motion");
     EXPECT_EQ(encoder.draw_foliage(draw).draws, 1u);
     GLint attachment1_type = GL_NONE;
-    glGetNamedFramebufferAttachmentParameteriv(rig.lighting.lighting_fbo().fbo_id,
-                                               GL_COLOR_ATTACHMENT1,
-                                               GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE,
-                                               &attachment1_type);
+    glGetNamedFramebufferAttachmentParameteriv(
+        RenderProbe::Framebuffer(rig.lighting.lighting_fbo()),
+        GL_COLOR_ATTACHMENT1,
+        GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE,
+        &attachment1_type);
     EXPECT_EQ(attachment1_type, GL_NONE);
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 
@@ -869,7 +874,7 @@ TEST(FoliageMotionGl, InstancedTreeSwayMatchesReferenceUnderJitterAndHalfScale) 
     constexpr int kRenderW = 32;
     constexpr int kRenderH = 24;
     gbuffer.init_gbuffer(registry, kRenderW, kRenderH);
-    ASSERT_NE(gbuffer.gbuffer().fbo_id, 0u);
+    ASSERT_NE(RenderProbe::Framebuffer(gbuffer.gbuffer()), 0u);
 
     // Create a flat quad with uniform authored trunk weight (255 -> 1.0) so all vertices
     // share identical wind displacement.
@@ -943,8 +948,9 @@ TEST(FoliageMotionGl, InstancedTreeSwayMatchesReferenceUnderJitterAndHalfScale) 
     ctx.taau_jitter_ndc = jitter_ndc;
     ctx.prev_view_proj = unjit_vp;
     ctx.set_gbuffer_depth_contract(true, unjit_proj, jitter_ndc);
-    ctx.material_lut = {lut};
-    ctx.terrain_textures = ctx.terrain_normals = {array_tex};
+    ctx.material_lut = RenderProbe::Texture(ctx, "material_lut", lut);
+    ctx.terrain_textures = RenderProbe::Array(*ctx.registry, "terrain_textures", array_tex);
+    ctx.terrain_normals = ctx.terrain_textures;
 
     GBufferPassInput input;
     input.root_path = LUMINUMBRA_SOURCE_ROOT;
@@ -970,7 +976,7 @@ TEST(FoliageMotionGl, InstancedTreeSwayMatchesReferenceUnderJitterAndHalfScale) 
         EXPECT_EQ(stats.invalid_program_refusals, 0u);
         const std::size_t pixel_count = static_cast<std::size_t>(kRenderW * kRenderH);
         std::vector<float> depth(pixel_count);
-        glGetTextureImage(gbuffer.gbuffer().depth_texture,
+        glGetTextureImage(RenderProbe::DepthImage(gbuffer.gbuffer()),
                           0,
                           GL_DEPTH_COMPONENT,
                           GL_FLOAT,
@@ -980,7 +986,7 @@ TEST(FoliageMotionGl, InstancedTreeSwayMatchesReferenceUnderJitterAndHalfScale) 
             static_cast<std::size_t>((kRenderH / 2) * kRenderW + (kRenderW / 2));
         EXPECT_GT(depth[center], 0.0f);
         std::vector<std::uint16_t> motion(pixel_count * 2);
-        glGetTextureImage(gbuffer.gbuffer().motion_vector_texture,
+        glGetTextureImage(RenderProbe::Name(gbuffer.gbuffer(), gbuffer.gbuffer().motion()),
                           0,
                           GL_RG,
                           GL_HALF_FLOAT,

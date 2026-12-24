@@ -46,9 +46,13 @@ enum class InputAction : int {
     FarmWater,     // water the nearest plant (boost growth)
     FarmFertilize, // fertilize the nearest plant (stronger boost + stress recovery)
     FarmHarvest,   // harvest the nearest mature plant
-    // Body controls (body-controller plan, input parity). These are appended so every
-    // earlier index and user.controls name keeps its meaning. BodyBindings.h maps each one
-    // to a body axis, held bit or manual verb; the legacy controller ignores them.
+    // World verbs: dig or fill the terrain at the aim point, and choose what to plant.
+    TerrainDig,
+    TerrainFill,
+    FarmCycleSpecies,
+    // Body controls (body-controller plan, input parity). They stay last: the settings screen
+    // lists only the actions before them. Saved bindings use names, not indices. BodyBindings.h
+    // maps each one to a body axis, held bit or manual verb; the legacy controller ignores them.
     LeanLeft,       // lean axis, negative
     LeanRight,      // lean axis, positive
     BankLeft,       // bank (roll) axis, negative
@@ -92,7 +96,8 @@ inline constexpr std::array<InputActionDef, kInputActionCount> kInputActionDefs 
     {InputAction::Sprint, "Sprint", GLFW_KEY_LEFT_SHIFT},
     {InputAction::NoclipUp, "NoclipUp", GLFW_KEY_SPACE},
     {InputAction::NoclipDown, "NoclipDown", GLFW_KEY_LEFT_CONTROL},
-    {InputAction::ToggleNoclip, "ToggleNoclip", GLFW_KEY_V},
+    // No default key: the developer console's "player noclip" command toggles noclip.
+    {InputAction::ToggleNoclip, "ToggleNoclip", GLFW_KEY_UNKNOWN},
     {InputAction::TogglePhotoMode, "TogglePhotoMode", GLFW_KEY_P},
     {InputAction::Shutter, "Shutter", GLFW_KEY_ENTER},
     {InputAction::LensApertureUp, "LensApertureUp", GLFW_KEY_RIGHT_BRACKET},
@@ -111,6 +116,9 @@ inline constexpr std::array<InputActionDef, kInputActionCount> kInputActionDefs 
     {InputAction::FarmWater, "FarmWater", GLFW_KEY_G},
     {InputAction::FarmFertilize, "FarmFertilize", GLFW_KEY_H},
     {InputAction::FarmHarvest, "FarmHarvest", GLFW_KEY_J},
+    {InputAction::TerrainDig, "TerrainDig", GLFW_KEY_R},
+    {InputAction::TerrainFill, "TerrainFill", GLFW_KEY_T},
+    {InputAction::FarmCycleSpecies, "FarmCycleSpecies", GLFW_KEY_V},
     // Body control defaults avoid the world interaction keys (R, T, V) and the reserved
     // window/navigation keys (Tab, Backspace, Delete, arrows, Home/End, PgUp/PgDn, F11).
     {InputAction::LeanLeft, "LeanLeft", GLFW_KEY_Q},

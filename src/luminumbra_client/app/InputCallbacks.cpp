@@ -5,6 +5,7 @@
 #include "app/DeveloperKeyDispatch.h"
 #include "app/GameplayBindingCapture.h"
 #include "app/InputCallbacks.h"
+#include "player/BindingRules.h"
 
 #include "core/Log.h"
 #include "core/RuntimeScenarioConfig.h" // window-mode helpers
@@ -449,9 +450,18 @@ void key_callback(GLFWwindow* window, int key, int scancode, int action, int mod
                     }
                 }
             }
-            if (conflict)
+            const auto* other = Luminumbra::Client::FindBindingConflict(
+                Luminumbra::Client::kInputActionDefs[actionIndex].action,
+                captured->key,
+                [&](const auto& def) { return systemConfig.keybind(def.name, def.default_key); });
+            if (conflict) {
+                app.hud.rebindStatus = "Not changed: a developer shortcut uses that key.";
                 LUMINUMBRA_CORE_WARN("Gameplay binding conflicts with a developer action");
-            else {
+            } else if (other) {
+                app.hud.rebindStatus = "Not changed: that key is already used by " +
+                                       Luminumbra::Client::ActionLabel(other->action) + ".";
+                LUMINUMBRA_CORE_WARN("{}", app.hud.rebindStatus);
+            } else {
                 systemConfig.user().keybinds[name] = captured->key;
                 RebindPlayer(bindings, systemConfig);
                 if (console)

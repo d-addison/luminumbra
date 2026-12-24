@@ -1,4 +1,6 @@
 #include "foliage_rebuild_fixture.h"
+#include "pass_resource_probe.h"
+#include "rhi_program_probe.h"
 
 #include "../fixtures/TerrainFixtureParams.h"
 #include "../support/UniqueTempPath.h"
@@ -206,8 +208,10 @@ protected:
         glDrawBuffer(GL_NONE);
         glReadBuffer(GL_NONE);
         RenderContext ctx;
+        Luminumbra::Rendering::RenderResourceRegistry fixture_resources;
+        ctx.registry = &fixture_resources;
         ctx.screen_width = ctx.screen_height = 32;
-        ctx.lit_scene = {fbo, true};
+        ctx.fullscreen.scene.target = RenderProbe::Target(ctx, fbo);
         glEnable(GL_RASTERIZER_DISCARD);
         GLuint submitted = 0;
         glGenQueries(1, &submitted);
@@ -887,7 +891,8 @@ TEST_F(GroundCoverTest, OneInstancedDrawHoldsRootsWithinOneMillimeterUnderWind) 
         glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, buffer);
         glBindVertexArray(pass.vao());
         pass.shader()->use();
-        const auto amplitude = glGetUniformLocation(pass.shader()->Id(), "u_swayAmplitude");
+        const auto amplitude =
+            glGetUniformLocation(RenderProbe::Program(pass.shader()->handle()), "u_swayAmplitude");
         const auto feedback = [&](float wind) {
             Feedback data{};
             glUniform1f(amplitude, wind);

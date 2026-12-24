@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "../authoring/GeneratedBodyRigs.h"
+#include "luminumbra_client/app/WildlifeAssets.h"
 #include "luminumbra_common/animation/AnimationRuntime.h"
 #include "luminumbra_common/animation/RigCompanion.h"
 #include "luminumbra_common/animation/SkinnedMeshFormat.h"
@@ -772,6 +773,27 @@ std::vector<float> BindPalette(const SkinnedMeshAsset& mesh) {
 }
 
 } // namespace
+
+// Packages install the committed files, so they must be what the tracked glTF compiles to.
+TEST(SkeletalAssetRoundTrip, CommittedWildlifeModelsMatchTheirSource) {
+    const std::filesystem::path root = LUMINUMBRA_SOURCE_ROOT;
+    for (const auto& model : Luminumbra::Client::kWildlifeModels) {
+        const TempDirectory temp;
+        const std::filesystem::path mesh = model.mesh;
+        auto source = root / mesh;
+        source.replace_extension(".gltf");
+        SCOPED_TRACE(source.string());
+        ASSERT_TRUE(
+            process_gltf_checked(source.string(), (temp.path() / mesh.filename()).string()));
+        for (const std::filesystem::path committed :
+             {model.mesh, model.idle_clip, model.walk_clip}) {
+            const auto bytes = ReadAllBytes(root / committed);
+            ASSERT_FALSE(bytes.empty()) << committed;
+            EXPECT_EQ(bytes, ReadAllBytes(temp.path() / committed.filename()))
+                << committed << " is stale: recompile it with asset_processor";
+        }
+    }
+}
 
 TEST(SkeletalSceneImport, NormalizesJointOrderAndRemapsInfluencesAndInverseBinds) {
     const TempDirectory temp;

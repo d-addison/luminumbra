@@ -5,6 +5,7 @@ namespace Luminumbra::Rendering::Rhi {
 // Install optional driver diagnostics on the device thread. Capture markers
 // and labels remain independent of diagnostic logging.
 bool install_debug_output();
+void uninstall_debug_output();
 bool debug_output_installed();
 
 struct DebugCounters {

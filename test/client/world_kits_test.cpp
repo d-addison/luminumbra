@@ -1,3 +1,4 @@
+#include "app/GameAssets.h"
 #include "app/WorldKits.h"
 
 #include "../fixtures/TerrainFixtureParams.h"
@@ -91,7 +92,7 @@ TEST(WorldKits, AMissingPackIsNormalAndLeavesEverythingGenerated) {
     const auto root = TestSupport::CreateUniqueTempDirectory("luminumbra-world-kits-");
     EXPECT_TRUE(InstalledKitPacks(root).empty());
     WorldKits kits;
-    EXPECT_EQ(kits.Load(root), "");
+    EXPECT_EQ(kits.Load(root, &InstalledKitPacks), "");
     EXPECT_FALSE(kits.HasDraws());
     EXPECT_EQ(kits.Cover(), nullptr);
     EXPECT_FALSE(kits.Content().trees);
@@ -447,7 +448,7 @@ TEST_F(WorldKitRefusal, ADamagedMissingOrUnlistedFileNamesTheRepair) {
     Has(damaged, "acquire.py --pack kit-fixture --repair");
     // World entry reports the same text and keeps the generated content.
     WorldKits kits;
-    EXPECT_EQ(kits.Load(root), damaged);
+    EXPECT_EQ(kits.Load(root, &InstalledKitPacks), damaged);
     EXPECT_FALSE(kits.HasDraws());
     EXPECT_EQ(kits.Cover(), nullptr);
 

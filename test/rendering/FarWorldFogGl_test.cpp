@@ -17,7 +17,9 @@
 #include "luminumbra_client/rendering/passes/PlantProcgenPass.h"
 #include "luminumbra_client/rendering/passes/SkyboxPass.h"
 #include "luminumbra_common/core/IntegerPrimitives.h"
+#include "pass_resource_probe.h"
 #include "rendering/Shader.h"
+#include "rhi_program_probe.h"
 
 #include <gtest/gtest.h>
 
@@ -765,7 +767,7 @@ TEST_F(FarWorldFogGl, PostSkipsTheCinematicGradeOnlyForClearedSkyDepth) {
     post->setInt("u_bloom", 0);
     post->setInt("u_lookLut", 1);
     post->setInt("u_sceneDepth", 2);
-    DisplayProbe::setGrade(post->Id(), grade);
+    DisplayProbe::setGrade(RenderProbe::Program(post->handle()), grade);
 
     // Fixed display samples for this HDR swatch at the shipped defaults. The
     // expected values stay independent of the shader under test.
@@ -794,13 +796,13 @@ TEST_F(FarWorldFogGl, PostGradesRainAndAdditiveParticlesButLeavesAdjacentSkyAlon
     const auto depth = Texture(GL_TEXTURE_2D, GL_DEPTH_COMPONENT32F, GL_DEPTH_COMPONENT, nullptr);
     glClearTexImage(depth, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
     constexpr float clearDepth = 0;
-    glClearNamedFramebufferfv(scene.fbo_id, GL_DEPTH, 0, &clearDepth);
+    glClearNamedFramebufferfv(RenderProbe::Framebuffer(scene), GL_DEPTH, 0, &clearDepth);
     const std::vector<PointLight> lights;
     RenderContext ctx;
     ctx.registry = &registry;
     ctx.screen_width = ctx.screen_height = extent;
-    ctx.lit_scene = adopt_fbo(scene.fbo_id);
-    ctx.gbuffer_depth = {depth};
+    ctx.fullscreen.scene = scene.scene;
+    ctx.fullscreen.sampled_depth = RenderProbe::Texture(ctx, "gbuffer_depth", depth);
     ctx.point_lights = &lights;
     ctx.sun.direction = {0, -1, 0};
     ctx.sun.intensity = 0;
@@ -819,14 +821,15 @@ TEST_F(FarWorldFogGl, PostGradesRainAndAdditiveParticlesButLeavesAdjacentSkyAlon
     grade.exposure = 1.12f;
     PostPass::Grade neutral{};
     neutral.exposure = grade.exposure;
-    DisplayProbe::setGrade(post->Id(), grade);
+    DisplayProbe::setGrade(RenderProbe::Program(post->handle()), grade);
 
     // The odd extent puts the billboard centre on a texel. Its narrow footprint
     // leaves the next column untouched in both blend modes.
     const glm::vec4 sky(.03f, .035f, .07f, 1);
     for (bool rain : {true, false}) {
         SCOPED_TRACE(rain ? "rain" : "additive");
-        glClearTexImage(scene.color_texture, 0, GL_RGBA, GL_FLOAT, glm::value_ptr(sky));
+        glClearTexImage(
+            RenderProbe::Name(scene, scene.scene.color), 0, GL_RGBA, GL_FLOAT, glm::value_ptr(sky));
         Luminumbra::TestSupport::ScopedTempFile emitter("sky-particle-", ".json");
         std::ofstream(emitter.Path())
             << R"({"spawn_rate":4,"lifetime":2,"size_curve":[0.35],"color_a_curve":[0.5],)"
@@ -851,7 +854,7 @@ TEST_F(FarWorldFogGl, PostGradesRainAndAdditiveParticlesButLeavesAdjacentSkyAlon
         glBindVertexArray(vao);
         glDisable(GL_DEPTH_TEST);
         post->use();
-        glBindTextureUnit(0, scene.color_texture);
+        glBindTextureUnit(0, RenderProbe::Name(scene, scene.scene.color));
         glBindTextureUnit(2, depth);
         const auto covered = Draw();
         glm::vec4 adjacent;
@@ -896,11 +899,13 @@ void FarWorldFogGl::CheckTwilightGround(bool vista) {
     sky.init_shader(LUMINUMBRA_SOURCE_ROOT);
     ASSERT_NE(sky.shader(), nullptr);
     ASSERT_TRUE(sky.shader()->IsValid());
-    sky.init_geometry();
+    Luminumbra::Rendering::RenderResourceRegistry fixture_resources;
+    sky.init_geometry(&fixture_resources);
     Luminumbra::Client::ScenarioHarness::IsolationConfig isolation;
     WeatherRenderState weather;
     std::size_t draws = 0;
     RenderContext ctx;
+    ctx.registry = &fixture_resources;
     ctx.screen_width = static_cast<unsigned>(width);
     ctx.screen_height = static_cast<unsigned>(height);
     ctx.moon_illumination = 1;
@@ -988,8 +993,9 @@ void FarWorldFogGl::CheckTwilightGround(bool vista) {
             glActiveTexture(GL_TEXTURE0);
             ASSERT_TRUE(lut.refresh_sky_view(-sun.direction));
             ctx.sky_lut_ready = true;
-            ctx.sky_view_lut.id = lut.sky_view_texture();
-            ctx.transmittance_lut.id = lut.transmittance_texture();
+            ctx.sky_view = RenderProbe::Texture(ctx, "sky_view_lut", lut.sky_view_texture());
+            ctx.transmittance =
+                RenderProbe::Texture(ctx, "transmittance_lut", lut.transmittance_texture());
         }
         glBindFramebuffer(GL_FRAMEBUFFER, dome);
         glViewport(0, 0, width / 2, height / 2);
@@ -1045,7 +1051,7 @@ void FarWorldFogGl::CheckTwilightGround(bool vista) {
             glViewport(0, 0, width, height);
             post->use();
             post->setInt("u_lookLut", 1);
-            DisplayProbe::setGrade(post->Id(), grade);
+            DisplayProbe::setGrade(RenderProbe::Program(post->handle()), grade);
             post->setInt("u_sceneDepth", depth_unit);
             post->setInt("u_skyDomeUngraded", 1);
             glBindTextureUnit(0, output);

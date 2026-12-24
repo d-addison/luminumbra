@@ -154,7 +154,7 @@ luminumbra_pin_fp_determinism(world_anomaly_checks)
 add_executable(luminumbra_world_anomaly_sweep
     world_anomaly_sweep.cpp
     HydroDomain.cpp
-    ../src/luminumbra_client/WorldDressing.cpp
+    ../src/luminumbra_client/WorldScatter.cpp
 )
 target_include_directories(luminumbra_world_anomaly_sweep PRIVATE
     ../src ../src/luminumbra_client)

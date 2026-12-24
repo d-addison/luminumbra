@@ -2695,9 +2695,11 @@ class SessionUsabilitySourceContract(unittest.TestCase):
 
     def test_saved_input_budgets_precede_allocations_and_publication(self):
         source = read_source("src/luminumbra_common/persistence/WorldSaveService.cpp")
-        region = source.split("bool ReadRegionFile(", 1)[1].split("bool AdmitRegionWrite(", 1)[0]
-        self.assertLess(region.index("RegionFileLengthAllowed(file_size)"), region.index("std::string manifest("))
-        self.assertLess(region.index("ReadU16(control + 4)"), region.index("std::string manifest("))
+        opened = source.split("bool ReadRegionFile(", 1)[1].split("bool AdmitRegionWrite(", 1)[0]
+        self.assertLess(opened.index("RegionFileLengthAllowed(file_size)"), opened.index("ReadRegionData("))
+        region = source.split("std::string ReadRegionData(", 1)[1].split("bool ReadRegionFile(", 1)[0]
+        self.assertLess(region.index("ReadU16(control + gate.prefix_size())"),
+                        region.index("std::string manifest("))
         for budget in ("kRegionRecordBytes", "kRegionCompressedBytes", "kRegionReadWorkBytes",
                        "kRegionCompressedAggregateBytes"):
             self.assertLess(region.index(budget), region.index("payload.resize("))

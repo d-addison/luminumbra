@@ -369,14 +369,13 @@ struct DebugView::SurfaceState {
     void attach(const RenderContext& ctx, const GBuffer& gbuffer) {
         ready = false;
         supported = false;
-        if (attached || !gbuffer.fbo_id || !glIsFramebuffer(gbuffer.fbo_id) ||
-            (gbuffer.owner &&
-             Gl::Resources::name(*gbuffer.owner, gbuffer.target) != gbuffer.fbo_id)) {
+        const auto target = Gl::Resources::name(gbuffer.owner, gbuffer.target);
+        if (attached || !target || !glIsFramebuffer(target)) {
             return;
         }
         GLint bound = 0;
         glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &bound);
-        if (static_cast<GLuint>(bound) != gbuffer.fbo_id) {
+        if (static_cast<GLuint>(bound) != target) {
             return;
         }
         glGetIntegerv(GL_MAX_DRAW_BUFFERS, &buffer_count);
@@ -408,7 +407,7 @@ struct DebugView::SurfaceState {
         glGetBooleani_v(GL_COLOR_WRITEMASK, 6, mask.data());
         blend = glIsEnabledi(GL_BLEND, 6);
         glClearTexImage(texture, 0, GL_RGBA, GL_FLOAT, nullptr);
-        framebuffer = gbuffer.fbo_id;
+        framebuffer = target;
         attached = true;
         glFramebufferTexture2D(
             GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT6, GL_TEXTURE_2D, texture, 0);
@@ -855,7 +854,9 @@ bool DebugView::retain_images(const RenderContext& ctx) {
         return false;
     }
     const std::array<GLuint, 3> sources = {
-        ctx.gbuffer_normal.id, ctx.gbuffer_albedo.id, ctx.gbuffer_depth.id};
+        Gl::Resources::name(ctx.registry, ctx.gbuffer_normal),
+        Gl::Resources::name(ctx.registry, ctx.gbuffer_albedo),
+        Gl::Resources::name(ctx.registry, ctx.fullscreen.sampled_depth)};
     const std::array<GLenum, 3> formats = {GL_RGBA8, GL_RGBA8, GL_DEPTH_COMPONENT32F};
     InspectorBindings bindings;
     glActiveTexture(GL_TEXTURE0);
@@ -1099,6 +1100,16 @@ void DebugView::execute(const RenderContext& ctx, int view) {
     // Default-OFF guard: None (0) is a true no-op so the normal render is untouched.
     if (view == None)
         return;
+    for (const auto image : {ctx.gbuffer_position,
+                             ctx.gbuffer_normal,
+                             ctx.gbuffer_albedo,
+                             ctx.fullscreen.sampled_depth,
+                             ctx.gbuffer_material,
+                             ctx.motion_vectors,
+                             ctx.authored_surface}) {
+        if (image && !Gl::Resources::name(ctx.registry, image))
+            return;
+    }
     const bool contribution_view =
         (controls().enabled || controls().wireframe) &&
         (Pass::contribution_mode(view) || DiagnosticContributions::surface_mode(view) ||
@@ -1246,16 +1257,23 @@ void DebugView::bind_sources(const RenderContext& ctx, Shader& shader, int view)
     const bool snapshot = m_snapshot && &shader == m_snapshot->shader.get();
     const bool retained = snapshot && m_snapshot->images_ready;
     glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, retained ? 0 : ctx.gbuffer_position.id);
+    glBindTexture(GL_TEXTURE_2D,
+                  retained ? 0 : Gl::Resources::name(ctx.registry, ctx.gbuffer_position));
     shader.setInt("gPosition", 0);
     glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D, retained ? m_snapshot->images[0] : ctx.gbuffer_normal.id);
+    glBindTexture(GL_TEXTURE_2D,
+                  retained ? m_snapshot->images[0]
+                           : Gl::Resources::name(ctx.registry, ctx.gbuffer_normal));
     shader.setInt("gNormalMaterial", 1);
     glActiveTexture(GL_TEXTURE2);
-    glBindTexture(GL_TEXTURE_2D, retained ? m_snapshot->images[1] : ctx.gbuffer_albedo.id);
+    glBindTexture(GL_TEXTURE_2D,
+                  retained ? m_snapshot->images[1]
+                           : Gl::Resources::name(ctx.registry, ctx.gbuffer_albedo));
     shader.setInt("gAlbedo", 2);
     glActiveTexture(GL_TEXTURE3);
-    glBindTexture(GL_TEXTURE_2D, retained ? m_snapshot->images[2] : ctx.gbuffer_depth.id);
+    glBindTexture(GL_TEXTURE_2D,
+                  retained ? m_snapshot->images[2]
+                           : Gl::Resources::name(ctx.registry, ctx.fullscreen.sampled_depth));
     shader.setInt("gDepth", 3);
 
     // The frozen inspection program must read its own retained attachments and identity
@@ -1279,15 +1297,18 @@ void DebugView::bind_sources(const RenderContext& ctx, Shader& shader, int view)
                            m_surface->extent.height == ctx.internal_h();
         shader.setInt("u_contributionReady", ready ? 1 : 0);
         if (view == RawFinite) {
-            shader.setInt("u_rawMaterialReady", ctx.gbuffer_material.id != 0 ? 1 : 0);
-            shader.setInt("u_rawMotionReady", ctx.motion_vectors.id != 0 ? 1 : 0);
-            shader.setInt("u_rawAuthoredReady", ctx.authored_surface.id != 0 ? 1 : 0);
+            shader.setInt("u_rawMaterialReady",
+                          Gl::Resources::name(ctx.registry, ctx.gbuffer_material) != 0 ? 1 : 0);
+            shader.setInt("u_rawMotionReady",
+                          Gl::Resources::name(ctx.registry, ctx.motion_vectors) != 0 ? 1 : 0);
+            shader.setInt("u_rawAuthoredReady",
+                          Gl::Resources::name(ctx.registry, ctx.authored_surface) != 0 ? 1 : 0);
             glActiveTexture(GL_TEXTURE7);
-            glBindTexture(GL_TEXTURE_2D, ctx.gbuffer_material.id);
+            glBindTexture(GL_TEXTURE_2D, Gl::Resources::name(ctx.registry, ctx.gbuffer_material));
             glActiveTexture(GL_TEXTURE8);
-            glBindTexture(GL_TEXTURE_2D, ctx.motion_vectors.id);
+            glBindTexture(GL_TEXTURE_2D, Gl::Resources::name(ctx.registry, ctx.motion_vectors));
             glActiveTexture(GL_TEXTURE9);
-            glBindTexture(GL_TEXTURE_2D, ctx.authored_surface.id);
+            glBindTexture(GL_TEXTURE_2D, Gl::Resources::name(ctx.registry, ctx.authored_surface));
         }
         glActiveTexture(GL_TEXTURE6);
         glBindTexture(GL_TEXTURE_2D, ready ? m_surface->texture : 0);

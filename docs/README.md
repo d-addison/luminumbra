@@ -56,7 +56,7 @@ can jump directly to the relevant architecture contract, authoring workflow, or 
 | [Installed Static Preview](static-preview.md) | Neutral production renderer, materials, camera, and capture API |
 | [Persistent Viewport Host](persistent-viewport.md) | Authenticated complete-state viewport updates and Blender integration |
 | [Authoring Recipes](authoring-recipes.md) | Reviewed Blender ID repairs and authoring workflows |
-| [Game Assets](game-assets.md) | Acquiring the separately versioned tree pack, offline staging, and repair |
+| [Game Assets](game-assets.md) | Acquiring the versioned asset packs, provenance records, offline staging, and repair |
 | [Lua Scripting](scripting.md) | Supported scripting API surface and sandbox boundaries |
 | [Static Mesh & Texture Import](static-mesh-import.md) | Mesh conversion ([Texture import](texture-import.md) · [Static morphs](static-morph-assets.md)) |
 
@@ -70,6 +70,7 @@ can jump directly to the relevant architecture contract, authoring workflow, or 
 | [Destruction](@ref destructible-props) | Fracture sets, sidecars, and structural breakup |
 | [Surface Weather](@ref surface-weather) | Wetness, snow, and weather surface state |
 | [Deterministic Work Budgets](deterministic-work-budgets.md) | Bounded per-tick work and payload profiles ([Telemetry](sim-budget-telemetry.md)) |
+| [LAN Discovery and Public Directory](@ref server-discovery) | Beacon limits, host leases and standalone directory deployment |
 | [Audio Release Policy](audio-release-policy.md) | Shipping audio defaults, `--no-audio` capture contract, and device behavior |
 | [Developer Console](developer-console.md) | Commands, bindings, and diagnostics ([UI & Input Services](@ref ui-input-services)) |
 | [Recovery & Durability](recovery-durability-qualification.md) | Crash recovery, save verification, and regional admission contracts |

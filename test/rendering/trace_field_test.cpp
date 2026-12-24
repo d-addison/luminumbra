@@ -2,6 +2,7 @@
 #include "luminumbra_client/app/TraceEvents.h"
 #include "luminumbra_common/components/CreatureComponents.h"
 #include "luminumbra_common/fields/SimulatedTraceField.h"
+#include "pass_resource_probe.h"
 #include "rendering/passes/GroundDecalPass.h"
 #include "rhi_7nl_gbuffer.h"
 
@@ -103,7 +104,7 @@ TEST_F(FoliageRebuildTest, TraceDecalScorchesUntilExpiryAndPreservesOtherChannel
     Luminumbra::TestSupport::MigrationCapture output(luminumbra_shieldrt::GlString(GL_RENDERER),
                                                      luminumbra_shieldrt::GlString(GL_VERSION));
     Luminumbra::TestSupport::MigrationGBuffer scene(output, false);
-    ASSERT_NE(scene.target.fbo_id, 0u);
+    ASSERT_NE(RenderProbe::Framebuffer(scene.target), 0u);
     scene.camera.Position = glm::vec3(0);
     GroundDecalPass decals;
     decals.init_shader(LUMINUMBRA_SOURCE_ROOT);
@@ -126,7 +127,7 @@ TEST_F(FoliageRebuildTest, TraceDecalScorchesUntilExpiryAndPreservesOtherChannel
         events.mirror.publish(tick);
         decals.update_traces(events.mirror);
         scene.reset(true, false);
-        glTextureSubImage2D(scene.target.position_texture,
+        glTextureSubImage2D(RenderProbe::Name(scene.target, scene.target.position()),
                             0,
                             0,
                             0,
@@ -168,7 +169,7 @@ TEST_F(FoliageRebuildTest, SimulatedTraceFieldDrivesRenderMirrorAndDecalsWithFal
     Luminumbra::TestSupport::MigrationCapture output(luminumbra_shieldrt::GlString(GL_RENDERER),
                                                      luminumbra_shieldrt::GlString(GL_VERSION));
     Luminumbra::TestSupport::MigrationGBuffer scene(output, false);
-    ASSERT_NE(scene.target.fbo_id, 0u);
+    ASSERT_NE(RenderProbe::Framebuffer(scene.target), 0u);
     scene.camera.Position = glm::vec3(0);
     GroundDecalPass decals;
     decals.init_shader(LUMINUMBRA_SOURCE_ROOT);
@@ -186,7 +187,7 @@ TEST_F(FoliageRebuildTest, SimulatedTraceFieldDrivesRenderMirrorAndDecalsWithFal
         events.mirror.publish(tick);
         decals.update_traces(events.mirror);
         scene.reset(true, false);
-        glTextureSubImage2D(scene.target.position_texture,
+        glTextureSubImage2D(RenderProbe::Name(scene.target, scene.target.position()),
                             0,
                             0,
                             0,

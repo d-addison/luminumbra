@@ -633,12 +633,18 @@ def check_zones():
             "Frame pacing must precede both the scoped profile zone and work timers")
     # Every presentation path, including capture and scenario paths, must keep
     # its wait zone when live settings update the swap interval.
+    host = ROOT / "src/luminumbra_client/rendering/rhi/gl/WindowHost.cpp"
     for source in (ROOT / "src/luminumbra_client").rglob("*.cpp"):
         text = source.read_text(encoding="utf-8")
-        for call in re.finditer(r"\bglfwSwapBuffers\(window\)", text):
-            require(text[:call.start()].rstrip().endswith(
-                'LUMIN_PROFILE_WAIT("Client present wait",'),
-                f"Missing presentation wait zone: {source.relative_to(ROOT)}")
+        if source != host:
+            require(not re.search(r"\bglfwSwapBuffers\s*\(", text),
+                    f"Presentation bypasses WindowHost: {source.relative_to(ROOT)}")
+    text = host.read_text(encoding="utf-8")
+    require(text.count("glfwSwapBuffers(") == 1 and
+            "glfwSwapBuffers(m_window);" in function_body(text, "void WindowHost::swap_buffers(")
+            and 'LUMIN_PROFILE_WAIT("Client present wait", swap_buffers());'
+            in function_body(text, "bool WindowHost::present("),
+            "Missing presentation wait zone")
     jobs = read("src/luminumbra_common/core/JobSystem.cpp")
     for name in ("Worker job execution", "Job queue delay (ms)", "Job queue lock wait",
                  "Job completion lock wait", "Job condition wait", "Worker condition wait"):

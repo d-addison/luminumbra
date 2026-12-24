@@ -111,8 +111,8 @@ class TerrainShaderContract(unittest.TestCase):
         self.assertIn("location, 3, GL_UNSIGNED_SHORT, GL_FALSE", backend)
         self.assertIn("location, 2, GL_BYTE, GL_TRUE", backend)
         self.assertIn("offsetof(FarTileVertex, material)", backend)
-        pipeline = source("src/luminumbra_client/rendering/RenderPipeline.cpp")
-        self.assertIn("payload.indices.size(), checked_sizes, sizeof(VoxelVertex)", pipeline)
+        storage = source("src/luminumbra_client/rendering/rhi/gl/SceneStorage.cpp")
+        self.assertIn("payload.indices.size(), checked_sizes, sizeof(VoxelVertex)", storage)
 
     def test_refined_coverage_decodes_sixths_without_changing_flat_ids_or_plain_vertices(self):
         vertex = source("res/shaders/g_buffer.vert")

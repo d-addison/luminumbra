@@ -1,5 +1,6 @@
 #include "../performance/shieldrt_gl_harness.h"
 #include "core/IsolationConfig.h"
+#include "pass_resource_probe.h"
 #include "rendering/Camera.h"
 #include "rendering/FoliageSway.h"
 #include "rendering/RenderResourceRegistry.h"
@@ -133,7 +134,7 @@ struct Scene {
     }
 
     void resize(const RenderView& view) {
-        if (pass.gbuffer().fbo_id)
+        if (RenderProbe::Framebuffer(pass.gbuffer()))
             pass.destroy_gbuffer(resources);
         ctx.screen_width = view.description().width;
         ctx.screen_height = view.description().height;
@@ -172,8 +173,13 @@ struct Scene {
         EXPECT_EQ(Rhi::debug_group_depth(), 0);
         ASSERT_EQ(diagnostic.complete(), !isolated);
         ASSERT_TRUE(diagnostic.snapshot_ready());
-        Panels::read_panels(
-            capture, label, ctx.screen_height, pass.gbuffer().fbo_id, targets, table, isolated);
+        Panels::read_panels(capture,
+                            label,
+                            ctx.screen_height,
+                            RenderProbe::Framebuffer(pass.gbuffer()),
+                            targets,
+                            table,
+                            isolated);
     }
 };
 
@@ -300,7 +306,7 @@ TEST(RhiMigration, StaticRejectsPartialBatch) {
         restored();
         trace.events.clear();
         auto wrong = target;
-        wrong.normal_texture = target.albedo_texture;
+        wrong.images[1] = target.albedo();
         EXPECT_THROW(pass.Render(view, snapshot, wrong), std::invalid_argument);
         EXPECT_TRUE(trace.events.empty());
         restored();
@@ -343,7 +349,7 @@ TEST(RhiMigration, StaticDrawsReportCameraMotionAndSkipHiddenPlacements) {
     glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
     glViewport(0, 0, 64, 32);
     const auto motion = [&](const StaticDrawPass::CallerState* caller, StaticDrawStats& stats) {
-        glBindFramebuffer(GL_FRAMEBUFFER, target.fbo_id);
+        glBindFramebuffer(GL_FRAMEBUFFER, RenderProbe::Framebuffer(target));
         glDepthMask(GL_TRUE);
         glClearDepth(0);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -351,7 +357,7 @@ TEST(RhiMigration, StaticDrawsReportCameraMotionAndSkipHiddenPlacements) {
         StaticDrawPass pass(LUMINUMBRA_SOURCE_ROOT);
         stats = pass.Render(view, snapshot, target, false, caller);
         std::vector<glm::vec2> pixels(64u * 32u);
-        glGetTextureImage(target.motion_vector_texture,
+        glGetTextureImage(RenderProbe::Name(target, target.motion()),
                           0,
                           GL_RG,
                           GL_FLOAT,
@@ -362,7 +368,7 @@ TEST(RhiMigration, StaticDrawsReportCameraMotionAndSkipHiddenPlacements) {
 
     StaticDrawStats all, some;
     StaticDrawPass::CallerState caller{};
-    caller.draw_framebuffer = target.fbo_id;
+    caller.draw_framebuffer = RenderProbe::Framebuffer(target);
     EXPECT_EQ(motion(&caller, all), glm::vec2(0));
     EXPECT_EQ(all.draws, 5u);
     EXPECT_EQ(all.culled, 0u);

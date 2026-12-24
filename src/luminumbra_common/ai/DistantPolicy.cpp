@@ -213,6 +213,12 @@ Json DistantPolicy::Document() const {
                    {{"max_creatures", m_limits.max_creatures},
                     {"max_per_species", m_limits.max_per_species},
                     {"max_per_region", m_limits.max_per_region}}}};
+    if (m_founders) {
+        auto& founders = document["population"]["founders"];
+        founders = Json::array();
+        for (const auto species : *m_founders)
+            founders.push_back(m_entries.at(species).name);
+    }
     // Preserve the canonical bytes of policies without plant overrides.
     for (const auto& [id, entry] : m_plants) {
         (void)id;
@@ -260,11 +266,25 @@ DistantPolicy DistantPolicy::Resolve(const Json* document, const Snapshot& inven
             }
         }
         const auto& limits = document->at("population");
-        Keys(limits, {"max_creatures", "max_per_species", "max_per_region"});
+        Keys(limits, {"max_creatures", "max_per_species", "max_per_region", "founders"});
         const auto total = Integer(limits.at("max_creatures"), kMaxCreatures, 1);
         candidate.m_limits = {total,
                               Integer(limits.at("max_per_species"), total, 1),
                               Integer(limits.at("max_per_region"), total, 1)};
+        if (limits.contains("founders")) {
+            const auto& names = limits.at("founders");
+            Require(names.is_array() && names.size() <= kMaxFounders,
+                    "Invalid regional founder list");
+            auto& founders = candidate.m_founders.emplace();
+            DistantPopulation empty_region;
+            for (const auto& name : names) {
+                const auto found = species.find(name.get<std::string>());
+                Require(found != species.end() &&
+                            candidate.TryAdd(empty_region, found->second, 0, 0),
+                        "Unknown, excluded or over-limit regional founder");
+                founders.push_back(found->second);
+            }
+        }
         candidate.m_authored = true;
     }
     Json manifest = Json::array();

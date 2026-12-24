@@ -3810,6 +3810,7 @@ std::uint32_t GameSession::TickSimulation(double frame_dt,
             if (m_regionFault)
                 return i + 1;
             if (m_activeRegionsEnabled) {
+                PopulateActiveRegions();
                 schedule.Run(schedule.ground,
                              [&](std::string_view) { AdvanceGroundObjects(current_tick); });
                 if (m_regionFault)
@@ -4676,6 +4677,8 @@ void GameSession::RunRegionScheduler(std::uint64_t current_tick) {
                 ActiveRegionLedger::valid_anchor(m_replicatedSimulationAnchors->front())) {
                 m_activeRegionLedger.set_local_anchor(m_replicatedSimulationAnchors->front());
             }
+            m_activeRegionLedger.collect_activations(m_distantPolicy &&
+                                                     m_distantPolicy->Founders().has_value());
             m_regionSchedule = m_activeRegionLedger.schedule(
                 m_worldClock,
                 anchors,
@@ -9897,15 +9900,12 @@ void GameSession::AdoptWorldStateFrom(const fs::path& save_dir, LoadedWorldState
 
     if (!saved.ledger && !m_activeRegionLedger.reserve_persistent_ids(saved.plants.next_id))
         throw std::logic_error("Admitted plant cursor could not be restored");
-    // Release both outgoing rosters before resolving any incoming ID. A role
-    // change across snapshots must not appear to collide with a stale owner.
-    const auto old_plants = m_registry.view<Components::PlantTag>();
-    std::vector<entt::entity> stale(old_plants.begin(), old_plants.end());
-    m_registry.destroy(stale.begin(), stale.end());
+    // Release outgoing creature IDs before replacing plants. An ID may have
+    // changed roles across snapshots.
     if (m_activeRegionsEnabled) {
         const auto old =
             m_registry.view<Components::CreatureComponent, Components::CreatureRegionComponent>();
-        stale.assign(old.begin(), old.end());
+        std::vector<entt::entity> stale(old.begin(), old.end());
         m_registry.destroy(stale.begin(), stale.end());
     }
     if (!luminumbra::foliage::ApplyPlantEntitySnapshot(m_registry, saved.plants))

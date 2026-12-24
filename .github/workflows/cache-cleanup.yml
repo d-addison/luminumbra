@@ -4,7 +4,7 @@ on:
   # These pushes trigger repository-wide cleanup. Completion-only cleanup avoids pending
   # push runs being replaced by completions in GitHub's concurrency queue.
   workflow_run:
-    workflows: [CI, AddressSanitizer, Performance observations, Daily Windows]
+    workflows: [CI, AddressSanitizer, Performance observations]
     types: [completed]
 
 permissions:

@@ -1,4 +1,6 @@
 #include "foliage_rebuild_fixture.h"
+#include "pass_resource_probe.h"
+#include "rhi_program_probe.h"
 
 #include "../support/DeterministicWorkBudget.h"
 #include "../support/UniqueTempPath.h"
@@ -2089,9 +2091,11 @@ protected:
         reference.setVec3("u_moonDir", context.moon_light_dir);
         reference.setVec3("u_moonRadiance", context.moon_radiance);
         reference.setFloat("u_moonIllum", context.moon_illumination);
-        EXPECT_EQ(glGetUniformLocation(pass.shader()->Id(), "u_exposure"), -1);
+        const auto pass_program = RenderProbe::Program(pass.shader()->handle());
+        const auto reference_program = RenderProbe::Program(reference.handle());
+        EXPECT_EQ(glGetUniformLocation(pass_program, "u_exposure"), -1);
         for (const char* name : {"u_moonRadiance", "u_moonIllum"}) {
-            ASSERT_GE(glGetUniformLocation(pass.shader()->Id(), name), 0) << name;
+            ASSERT_GE(glGetUniformLocation(pass_program, name), 0) << name;
         }
         const auto& cloud = context.cloud_state;
         reference.setInt("u_cloudShadowEnabled", cloud.enabled && cloud.shadow_enabled ? 1 : 0);
@@ -2128,13 +2132,13 @@ protected:
                                  "u_cloudShadowStrength",
                                  "u_cloudSunDir"}) {
             SCOPED_TRACE(name);
-            const auto actual = glGetUniformLocation(pass.shader()->Id(), name);
-            const auto expected = glGetUniformLocation(reference.Id(), name);
+            const auto actual = glGetUniformLocation(pass_program, name);
+            const auto expected = glGetUniformLocation(reference_program, name);
             ASSERT_EQ(actual >= 0, expected >= 0);
             if (actual >= 0 && expected >= 0) {
                 std::array<float, 16> actual_values{}, expected_values{};
-                glGetUniformfv(pass.shader()->Id(), actual, actual_values.data());
-                glGetUniformfv(reference.Id(), expected, expected_values.data());
+                glGetUniformfv(pass_program, actual, actual_values.data());
+                glGetUniformfv(reference_program, expected, expected_values.data());
                 EXPECT_EQ(actual_values, expected_values);
             }
         }
@@ -2180,8 +2184,10 @@ protected:
         ASSERT_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER),
                   static_cast<GLenum>(GL_FRAMEBUFFER_COMPLETE));
         Luminumbra::Rendering::RenderContext context;
+        Luminumbra::Rendering::RenderResourceRegistry fixture_resources;
+        context.registry = &fixture_resources;
         context.screen_width = context.screen_height = 64;
-        context.lit_scene = Luminumbra::Rendering::FboHandle{target.framebuffer()};
+        context.fullscreen.scene.target = RenderProbe::Target(context, target.framebuffer());
         const Luminumbra::Rendering::Camera camera(kCamera);
         const auto chunks = Chunks(1);
         RebuildAttributed(pass, chunks, 1);
@@ -2247,8 +2253,10 @@ TEST_F(FoliagePaletteReloadTest, DrawUniformCacheSurvivesReloadResetAndInvalidSh
         ASSERT_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER),
                   static_cast<GLenum>(GL_FRAMEBUFFER_COMPLETE));
         Luminumbra::Rendering::RenderContext context;
+        Luminumbra::Rendering::RenderResourceRegistry fixture_resources;
+        context.registry = &fixture_resources;
         context.screen_width = context.screen_height = 64;
-        context.lit_scene = Luminumbra::Rendering::FboHandle{target.framebuffer()};
+        context.fullscreen.scene.target = RenderProbe::Target(context, target.framebuffer());
         context.sun.direction = {0.1f, -0.8f, 0.2f};
         context.sun.color = {0.3f, 0.4f, 0.5f};
         context.sun.intensity = 0.7f;
@@ -2299,7 +2307,7 @@ TEST_F(FoliagePaletteReloadTest, DrawUniformCacheSurvivesReloadResetAndInvalidSh
                 EXPECT_EQ(calls.uniform_queries(), draw == 1 ? 41u : 0u);
             }
             ExpectUniformsMatchNamedSetters(pass, context, camera);
-            const auto program = pass.shader()->Id();
+            const auto program = RenderProbe::Program(pass.shader()->handle());
             const auto location = glGetUniformLocation(program, "u_seasonRamps[0]");
             ASSERT_GE(location, 0);
             std::array<GLuint, 3> uploaded{};
@@ -2341,8 +2349,10 @@ TEST_F(FoliageRebuildTest, GpuDrawsSurviveChurnBeforeFirstSnapshotAndAfterEmptyS
     ASSERT_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER),
               static_cast<GLenum>(GL_FRAMEBUFFER_COMPLETE));
     Luminumbra::Rendering::RenderContext context;
+    Luminumbra::Rendering::RenderResourceRegistry fixture_resources;
+    context.registry = &fixture_resources;
     context.screen_width = context.screen_height = 64;
-    context.lit_scene = Luminumbra::Rendering::FboHandle{target.framebuffer()};
+    context.fullscreen.scene.target = RenderProbe::Target(context, target.framebuffer());
     const Luminumbra::Rendering::Camera camera(kCamera);
     auto chunks = Chunks(1);
     // Retire each result, then invalidate it before adoption. CPU counts remain

@@ -1,17 +1,40 @@
 # Daily Windows runner
 
 `windows-daily.yml` runs the full MSVC and MSYS2 UCRT64 builds, Python contracts,
-two CTest shards per toolchain and their inventory aggregates on the user's
-Windows machine. Its one daily cron is 10:17 UTC (05:17 US Eastern standard time,
+CTest shards and their inventory aggregates. UCRT64 runs entirely on the user's
+Windows machine; MSVC is split with hosted runners, as described below. Its one daily cron is 10:17 UTC (05:17 US Eastern standard time,
 06:17 daylight time). GitHub schedules load the workflow file from the default branch, where this
 workflow must also be present. Each scheduled self-hosted build resolves `devel`
-once and tests that immutable SHA throughout its jobs. An independent hosted
-`windows-2025` MSVC lane also resolves `devel`, configures and compiles the full
-Release build, including test targets, without running CTest. Its job summary
-records the MSVC tools version, compiler file version and tested commit. Manual
-and labeled pull request runs use the same candidate selection as the self-hosted
-lanes; all actions remain pinned to full commit SHAs.
+once and tests that immutable SHA throughout its jobs, hosted ones included. The
+hosted compile summaries record the MSVC tools version, compiler file version and
+tested commit. All actions remain pinned to full commit SHAs.
 Normal CI retains its cheap hosted Windows runner, asset and Python checks.
+
+## MSVC test split
+
+| Job | Runner | Work |
+| --- | --- | --- |
+| `Hosted MSVC compile shard 1-4/4` | `windows-2025` | Compile the whole build once and upload its programs |
+| `Hosted MSVC tests shard 3-5` | `windows-2025` | Restore those programs and run every test that is not pinned |
+| `MSVC compiler cache` | self-hosted | Compile the pinned programs' objects into ccache |
+| `MSVC shard 1-2` | self-hosted | Build the pinned programs and run the pinned tests |
+
+`tools/ci/windows_split.py` pins GL tests (`RESOURCE_LOCK luminumbra_gl_context`),
+`RUN_SERIAL` tests, the debugger tests and a reviewed list of tests with a
+wall-time bound, together with everything related to them. The `Windows / MSVC`
+aggregate refuses a test that ran in no shard, in two shards or in the wrong lane.
+
+When it reports a new pinned test, add its program to `PINNED_TARGETS`. A new test
+that asserts on measured time belongs in `TIMING_TESTS`, unless it is `RUN_SERIAL`.
+
+`tools/ci/windows_handoff.py` passes the compile output on. It refuses a missing
+part, another revision or an altered file. Hosted builds use no compiler cache:
+the repository's 10 GB Actions cache is full, and one build needs about 2.5 GB.
+
+A full qualification capture does not use the split: one self-hosted job still
+builds and tests everything.
+
+## Runner setup
 
 The repository runner needs labels `[self-hosted, windows, x64, lum-windows]`.
 Install Git for Windows with Bash and cygpath, PowerShell >= 7.4, CMake/CTest >= 3.21,
@@ -74,5 +97,5 @@ compile at the exact candidate commit. Main release cuts require that exact host
 proof too; dispatch the daily workflow at the main candidate when collecting its
 release qualification. Evidence uses the actual tested SHA in artifact names,
 current run attempts and green jobs on the expected runners. Missing, failed,
-stale, partial or unreadable evidence refuses promotion or cutting. Only the
-existing self-hosted lanes run native tests; the hosted lane only compiles.
+stale, partial or unreadable evidence refuses promotion or cutting. The hosted
+compile proof does not wait for any test job.

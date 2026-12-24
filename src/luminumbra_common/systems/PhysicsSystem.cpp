@@ -3959,6 +3959,7 @@ PhysicsSystem::AudioRaycastResult PhysicsSystem::audio_raycast(const glm::vec3& 
                 normal = -normal;
             }
             result.surface_normal = {normal.GetX(), normal.GetY(), normal.GetZ()};
+            result.dynamic_body = !body.IsStatic();
             terrain_hit = body.GetShape()->GetSubType() == JPH::EShapeSubType::HeightField ||
                           body.GetShape()->GetSubType() == JPH::EShapeSubType::Mesh;
         }
@@ -3969,6 +3970,7 @@ PhysicsSystem::AudioRaycastResult PhysicsSystem::audio_raycast(const glm::vec3& 
             // height, so no shaped-height recompute is needed.
             const MaterialType material = m_world_system->SurfaceVertexMaterial(
                 result.hit_point.x, result.hit_point.z, result.hit_point.y);
+            result.acoustic_surface = material;
             result.material_type = static_cast<int>(material);
             result.material_absorption = get_material_audio_absorption(result.material_type);
         } else if (m_world_system) {
@@ -3983,9 +3985,11 @@ PhysicsSystem::AudioRaycastResult PhysicsSystem::audio_raycast(const glm::vec3& 
                 result.material_type = 0; // Stone
                 result.material_absorption = 0.15f;
             } else if (result.hit_point.y < 50.0f) {
+                result.acoustic_surface = MaterialType::Soil;
                 result.material_type = 1; // Dirt
                 result.material_absorption = 0.25f;
             } else {
+                result.acoustic_surface = MaterialType::Grass;
                 result.material_type = 2; // Grass/vegetation
                 result.material_absorption = 0.4f;
             }
