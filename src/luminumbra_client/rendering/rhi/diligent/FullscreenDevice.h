@@ -23,6 +23,7 @@
 namespace Luminumbra::Rendering::Rhi {
 struct ArrayRange;
 struct CausticsDraw;
+struct FoliageInstance;
 struct IndexedRange;
 struct IndirectRange;
 struct ParticleInstance;
@@ -57,9 +58,9 @@ struct VertexLayout {
 // one generation, so a reloaded program or recreated image must be tied again.
 //
 // Every fullscreen state is implemented except those that need a window. So are
-// compute, water, waterfalls, particles, glass, except glass from a static scene,
+// compute, water, waterfalls, particles, plants, glass, except glass from a static scene,
 // the terrain, props, animated bodies and distant trees of the scene, shadows, and
-// draws that a pass describes in full, such as plants and ground decals.
+// draws that a pass describes in full, such as ground decals.
 // Anything else is refused before a command is recorded, and last_refusal() says why.
 class FullscreenDevice final : public Device, private CommandEncoder, private UniformReceiver {
 public:
@@ -116,6 +117,8 @@ public:
                          std::size_t ring,
                          std::span<const ParticleInstance> instances,
                          std::span<const ParticleMotionHistory> history);
+    // The plants that the CPU placed. A compute pass can place them instead.
+    bool write_foliage(GeometryHandle handle, std::span<const FoliageInstance> blades);
 
     // Null if the handle was never tied.
     Diligent::ITexture* texture(TextureHandle handle) const;
@@ -256,6 +259,11 @@ private:
         GeometryHandle handle;
         std::vector<ParticleRing> rings;
     };
+    struct Foliage {
+        GeometryHandle handle;
+        Ref<Diligent::IBuffer> blades;
+        std::uint32_t count = 0;
+    };
     // Commands that were checked against one geometry when they were made.
     struct Commands {
         BufferHandle handle;
@@ -356,6 +364,9 @@ private:
                           Steps& steps);
     bool plan_waterfalls(const WaterfallDraw& draw, Program& program, Steps& steps);
     bool plan_particles(const ParticleDraw& draw, Program& program, Steps& steps);
+    bool set_ramps(Program& program, std::span<const u32> packed);
+    bool plan_blades(const FoliageDraw& draw, Step& step);
+    bool plan_foliage(const FoliageDraw& draw, Program& program, Steps& steps);
     const GlassImages* glass_images(TargetHandle handle, Extent extent);
     bool plan_glass(const GlassAccum& draw, Program& program, Steps& steps);
     bool plan_glass_meshes(
@@ -425,6 +436,7 @@ private:
     std::vector<Program> programs_;
     std::vector<Geometry> geometry_;
     std::vector<Particles> particles_;
+    std::vector<Foliage> foliage_;
     std::vector<Commands> commands_;
     std::vector<Depth> depths_;
     std::vector<GlassImages> glass_;

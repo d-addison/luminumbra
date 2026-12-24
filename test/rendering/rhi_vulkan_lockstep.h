@@ -71,6 +71,9 @@ protected:
     // The vertex buffers behind a particle handle: instances, then history.
     std::function<std::array<GLuint, 2>(std::size_t ring)> particle_buffers;
 
+    // The plants last uploaded behind a foliage handle. Unused if a compute pass made them.
+    std::vector<Rhi::FoliageInstance> blades;
+
     std::size_t compared() const {
         return compared_;
     }
@@ -577,7 +580,24 @@ private:
         return on_opengl([&](auto& encoder) { return encoder.draw_static(command); });
     }
     Rhi::FoliageResult draw_foliage(const Rhi::FoliageDraw& command) override {
-        return on_opengl([&](auto& encoder) { return encoder.draw_foliage(command); });
+        begin_command();
+        const auto label = "foliage " + std::to_string(compared_);
+        SCOPED_TRACE(label);
+        EXPECT_TRUE(mirror_program(command.program));
+        const auto written = mirror_outputs(command.resources, command.inputs.scene.target);
+        const auto motion = command.inputs.motion_vectors;
+        mirror_image(motion, "Lockstep motion");
+        if (!command.indirect) {
+            EXPECT_TRUE(draws->write_foliage(command.geometry, blades));
+        }
+        const auto [expected, actual] =
+            on_both([&](auto& encoder) { return encoder.draw_foliage(command); });
+        expect_outcome(actual.draws != 0, expected.draws != 0);
+        for (std::size_t i = 0; i < written.size(); ++i)
+            compare_image(written[i], image_tolerance, label + " image " + std::to_string(i));
+        if (motion)
+            compare_image(motion, image_tolerance, label + " motion");
+        return expected;
     }
     bool draw_scene(const Rhi::SceneDraw& command) override {
         begin_command();

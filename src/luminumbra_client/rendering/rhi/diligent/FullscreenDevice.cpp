@@ -1084,10 +1084,6 @@ bool FullscreenDevice::dispatch(const ComputeDispatch& command) {
 bool FullscreenDevice::draw_static(const StaticBatch&) {
     return refuse(unavailable);
 }
-FoliageResult FullscreenDevice::draw_foliage(const FoliageDraw&) {
-    refuse(unavailable);
-    return {};
-}
 BakedAtlas FullscreenDevice::bake_atlas(const AtlasBake&, std::string& error) {
     refuse(unavailable);
     error = unavailable;

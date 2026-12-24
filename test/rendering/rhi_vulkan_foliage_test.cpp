@@ -1,0 +1,265 @@
+#include "rhi_vulkan_lockstep.h"
+
+#include "luminumbra_client/rendering/Camera.h"
+#include "luminumbra_client/rendering/SurfaceWeatherFrame.h"
+#include "luminumbra_client/rendering/passes/FoliagePass.h"
+#include "luminumbra_client/rendering/passes/LuminanceMeterPass.h"
+#include "pass_resource_probe.h"
+
+#include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/packing.hpp>
+
+namespace VulkanTest {
+namespace {
+
+// The shipped plant program over a scene whose left quarter hides every plant.
+class RhiVulkanFoliage : public VulkanLockstep {
+protected:
+    static constexpr unsigned wide = 48, high = 32;
+
+    void SetUp() override {
+        ASSERT_NO_FATAL_FAILURE(VulkanLockstep::SetUp());
+        glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
+        image_tolerance = 4e-3f;
+        const auto allocate = [&](GLenum format) {
+            GLuint name = 0;
+            glCreateTextures(GL_TEXTURE_2D, 1, &name);
+            names.push_back(name);
+            glTextureStorage2D(name, 1, format, wide, high);
+            glTextureParameteri(name, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTextureParameteri(name, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            return name;
+        };
+        color = allocate(GL_RGBA16F);
+        motion = allocate(GL_RG16F);
+        depth = allocate(GL_DEPTH_COMPONENT32F);
+        glCreateFramebuffers(1, &frame);
+        glNamedFramebufferTexture(frame, GL_COLOR_ATTACHMENT0, color, 0);
+        glNamedFramebufferTexture(frame, GL_DEPTH_ATTACHMENT, depth, 0);
+        context.registry = &registry;
+        scene.target = RenderProbe::Target(context, frame);
+        color_image = RenderProbe::Texture(context, "plant color", color);
+        motion_image = RenderProbe::Texture(context, "plant motion", motion);
+        const std::array background{.1f, .15f, .2f, .5f};
+        const std::array still{0.f, 0.f};
+        const float far_away = 0, near_by = .9f;
+        glClearTexImage(color, 0, GL_RGBA, GL_FLOAT, background.data());
+        glClearTexImage(motion, 0, GL_RG, GL_FLOAT, still.data());
+        glClearTexImage(depth, 0, GL_DEPTH_COMPONENT, GL_FLOAT, &far_away);
+        glClearTexSubImage(
+            depth, 0, 0, 0, 0, wide / 4, high, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &near_by);
+
+        pass.init_shader(LUMINUMBRA_SOURCE_ROOT);
+        ASSERT_TRUE(pass.shader() && pass.shader()->IsValid());
+        buffers.init();
+        sun.direction = {0, -1, 0};
+        sun.color = glm::vec3(1);
+        sun.intensity = 1;
+        view = camera.GetViewMatrix();
+        projection = ReversedZPerspective(
+            glm::radians(60.f), float(wide) / float(high), camera.GetNearPlane(), 200.f);
+        // The camera moved a little since the last frame.
+        previous = glm::translate(glm::mat4(1), glm::vec3(.05f, .02f, 0)) * projection * view;
+        projection[2][0] += jitter.x;
+        projection[2][1] += jitter.y;
+    }
+    void TearDown() override {
+        buffers.reset();
+        pass.reset_shader();
+        glDeleteFramebuffers(1, &frame);
+        VulkanLockstep::TearDown();
+    }
+
+    // Three rows of blades with their own size, tint, wind, phase and turn.
+    void plant() {
+        blades.clear();
+        for (int row = 0; row < 3; ++row)
+            for (int i = 0; i < 7; ++i) {
+                Rhi::FoliageInstance blade{};
+                blade.pos[0] = float(i) - 3;
+                blade.pos[2] = -2.f * float(row);
+                blade.size[0] = .15f + .02f * float(i);
+                blade.size[1] = .8f + .2f * float(row);
+                blade.color[0] = static_cast<Luminumbra::u8>(40 + 25 * i);
+                blade.color[1] = static_cast<Luminumbra::u8>(200 - 40 * row);
+                blade.color[2] = 60;
+                blade.color[3] = i % 3 ? 255 : 0;
+                blade.sway[0] = 1.5f;
+                blade.sway[1] = -.5f;
+                blade.phase = glm::packHalf1x16(.7f * float(i));
+                blade.facing = glm::packHalf1x16(.4f * float(i) + .1f);
+                blade.rampIndex = float(i % 3);
+                blades.push_back(blade);
+            }
+        ASSERT_EQ(buffers.upload(blades), blades.size());
+    }
+
+    Rhi::FoliageDraw command() {
+        return {.resources = registry,
+                .inputs = {scene,
+                           sun,
+                           {.25f, .3f, .35f},
+                           {.3f, -.9f, 0},
+                           {.05f, .05f, .1f},
+                           .5f,
+                           clouds,
+                           motion_image},
+                .extent = {wide, high},
+                .program = pass.shader()->handle(),
+                .geometry = buffers.handle(),
+                .view = view,
+                .projection = projection,
+                .camera = camera.Position,
+                .time = 1.25f,
+                .sway_amplitude = .6f,
+                .sway_speed = 2,
+                .fade_start = 4,
+                .fade_end = 24,
+                .cull_enabled = true,
+                .instance_limit = blades.size(),
+                .prev_view_proj = previous,
+                .jitter_ndc = jitter,
+                .prev_time = 1.2f};
+    }
+    std::size_t run(const Rhi::FoliageDraw& draw) {
+        Rhi::FoliageResult result;
+        lockstep([&] { result = Rhi::current_device().graphics().draw_foliage(draw); });
+        return result.draws;
+    }
+
+    FoliagePass pass;
+    Rhi::FoliageBuffers buffers;
+    RenderContext context;
+    Rhi::LitScene scene;
+    DirectionalLight sun{};
+    CloudRenderState clouds{};
+    Camera camera{{0, 1.2f, 4}, {0, 1, 0}, -90, 0};
+    glm::mat4 view{1}, projection{1}, previous{1};
+    const glm::vec2 jitter{.01f, -.015f};
+    GLuint color = 0, motion = 0, depth = 0, frame = 0;
+    Rhi::TextureHandle color_image, motion_image;
+};
+
+TEST_F(RhiVulkanFoliage, MatchesPlantsThatSwayWithTheirMotion) {
+    plant();
+    const auto bare = gl_values(color_image);
+    const auto still = gl_values(motion_image);
+    EXPECT_EQ(run(command()), 1u);
+    EXPECT_NE(gl_values(color_image), bare);
+    EXPECT_NE(gl_values(motion_image), still);
+}
+
+TEST_F(RhiVulkanFoliage, MatchesWithoutAMotionImage) {
+    plant();
+    auto draw = command();
+    draw.inputs.motion_vectors = {};
+    draw.sway_motion_enabled = false;
+    EXPECT_EQ(run(draw), 1u);
+}
+
+TEST_F(RhiVulkanFoliage, MatchesSeasonsCloudsAndWetPlants) {
+    plant();
+    const auto bare = gl_values(color_image);
+    EXPECT_EQ(run(command()), 1u);
+    const auto plain = gl_values(color_image);
+    EXPECT_NE(plain, bare);
+
+    // Two palettes, so an array packed too tightly would tint the second one wrongly.
+    const std::array<Luminumbra::u32, 6> ramps{
+        0x40404040u, 0x20406080u, 0x10203040u, 0x80604020u, 0x40404040u, 0x60402010u};
+    clouds.enabled = clouds.shadow_enabled = true;
+    clouds.coverage_amount = .8f;
+    clouds.shadow_strength = .7f;
+    SurfaceWeatherFrame weather;
+    weather.profiles["fibre"] = {.8f, .6f, .4f, .2f};
+    weather.history = {.7f, .5f, .3f, .2f};
+    weather.grid = {-8, -8, .25f};
+    weather.film = weather.pores = glm::mat4(.6f);
+    weather.dust = weather.moss = glm::mat4(.3f);
+    auto draw = command();
+    draw.packed_ramps = ramps;
+    draw.season_phase = .4f;
+    draw.surface_weather = &weather;
+    EXPECT_EQ(run(draw), 1u);
+    EXPECT_NE(gl_values(color_image), plain);
+}
+
+// A compute pass places the plants and writes the draw, as the real scatter does.
+TEST_F(RhiVulkanFoliage, MatchesPlantsPlacedOnTheGraphicsCard) {
+    constexpr const char* source = R"(#version 450 core
+layout(local_size_x = 1) in;
+layout(std430, binding = 2) buffer Blades { uint data[]; };
+layout(std430, binding = 3) buffer Command { uint args[]; };
+void main() {
+    for (int i = 0; i < 5; ++i) {
+        int at = i * 10;
+        data[at] = floatBitsToUint(float(i) - 2.0);
+        data[at + 1] = floatBitsToUint(0.0);
+        data[at + 2] = floatBitsToUint(-1.0);
+        data[at + 3] = floatBitsToUint(0.3);
+        data[at + 4] = floatBitsToUint(1.5);
+        data[at + 5] = 0xff20c040u;
+        data[at + 6] = floatBitsToUint(1.0);
+        data[at + 7] = floatBitsToUint(0.5);
+        data[at + 8] = packHalf2x16(vec2(0.5, 0.3 * float(i)));
+        data[at + 9] = floatBitsToUint(0.0);
+    }
+    args[0] = 5u; args[1] = 12u; args[2] = 5u; args[3] = 0u; args[4] = 0u;
+}
+)";
+    using enum Rhi::NextUse;
+    using Rhi::Access;
+    const auto program = create_compute_program(source);
+    ASSERT_TRUE(program);
+    glObjectLabel(GL_PROGRAM, Rhi::Gl::program_name(program.handle()), -1, "test.plants");
+    ASSERT_TRUE(
+        Rhi::prepare_compute(program.handle(),
+                             {.name = "plants",
+                              .buffers = {{2, Access::Write, 5 * sizeof(Rhi::FoliageInstance)},
+                                          {3, Access::Write, 5 * sizeof(GLuint)}}}));
+    compute_text("test.plants", source);
+    Rhi::StorageBuffer placed, indirect;
+    ASSERT_TRUE(placed.allocate(Rhi::FoliageBuffers::capacity * sizeof(Rhi::FoliageInstance),
+                                "test.placed",
+                                Rhi::BufferUsage::Vertex));
+    ASSERT_TRUE(
+        indirect.allocate(5 * sizeof(GLuint), "test.plant_command", Rhi::BufferUsage::Indirect));
+    const auto place = [&](Rhi::NextUse blades_next) {
+        const std::array<Rhi::BufferView, 2> bound{
+            {{placed.handle(), blades_next}, {indirect.handle(), Indirect | CopySource}}};
+        lockstep([&] {
+            EXPECT_TRUE(Rhi::current_device().graphics().dispatch(
+                {.program = program.handle(), .x = 1, .buffers = bound}));
+        });
+    };
+    auto draw = command();
+    draw.instance_limit = Rhi::FoliageBuffers::capacity;
+    draw.indirect = Rhi::FoliageIndirect{placed.handle(), indirect.handle(), sizeof(GLuint)};
+    // Made for another use, so neither device may draw from it.
+    place(Storage);
+    expect_accepted = false;
+    EXPECT_EQ(run(draw), 0u);
+    expect_accepted = true;
+    place(Storage | CopySource | Vertex);
+    const auto bare = gl_values(color_image);
+    EXPECT_EQ(run(draw), 1u);
+    EXPECT_NE(gl_values(color_image), bare);
+}
+
+TEST_F(RhiVulkanFoliage, RefusesWhatOpenGLRefuses) {
+    plant();
+    expect_accepted = false;
+    auto too_many = command();
+    ++too_many.instance_limit;
+    EXPECT_EQ(run(too_many), 0u);
+    auto other_size = command();
+    ++other_size.extent.width;
+    EXPECT_EQ(run(other_size), 0u);
+    const std::array<Luminumbra::u32, 4> odd{};
+    auto broken_ramp = command();
+    broken_ramp.packed_ramps = odd;
+    EXPECT_EQ(run(broken_ramp), 0u);
+}
+
+} // namespace
+} // namespace VulkanTest
