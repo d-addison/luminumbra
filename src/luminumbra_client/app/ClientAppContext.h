@@ -25,6 +25,7 @@
 #include "luminumbra_common/game/Objectives.h"
 #include "luminumbra_common/game/PhotoMode.h"
 #include "luminumbra_common/systems/FarmingSystem.h"
+#include "rendering/EffectHost.h"
 #include "rendering/LightningBolt.h"
 #include "rendering/LiveStrikeTracker.h"
 #include "rendering/ScentFieldRenderMirror.h"
@@ -198,6 +199,9 @@ struct CaptureModes {
     // render/streaming paths instead of the gate-mode paths a scenario
     // normally forces.
     bool play_paths = false;
+    // --effect-heat-shimmer or scene-config "heat_shimmer": warm haze over sunlit
+    // ground. Off until the owner approves the look.
+    bool heat_shimmer = false;
     // --profile-fly <seconds> drives the player FORWARD at a constant noclip
     // speed in NORMAL-PLAY mode (no scenario, no gate-mode). 0 = off.
     double profile_fly_seconds = 0.0;
@@ -435,6 +439,7 @@ struct ClientAppContext {
     ProfileFlyState profileFly;
     WorldDressingState worldDressing;
     LiveWeatherState weather;
+    Luminumbra::Rendering::EffectHost effects;
     FoliageRenderState foliage;
     InteractionEdgeState interactions;
     SceneCaptureState sceneCapture;

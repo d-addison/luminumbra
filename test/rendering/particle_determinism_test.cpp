@@ -8,6 +8,7 @@
 
 #include "../support/UniqueTempPath.h"
 #include "luminumbra_common/core/IntegerPrimitives.h"
+#include "rendering/EffectHost.h"
 #include "rendering/passes/ParticlePass.h"
 
 #include <glad/glad.h>
@@ -921,6 +922,30 @@ ParticlePass::EffectInstance TestEffectInstance(float x) {
     instance.record.size = 0.5f;
     instance.record.color[3] = 255u;
     return instance;
+}
+
+TEST_F(ParticleLiveTest, EffectHostInstancesReachTheDrawAndStopWithTheEffect) {
+    Luminumbra::Rendering::EffectHost host;
+    Luminumbra::Rendering::EffectHostFrame frame;
+    frame.world_seed = 9u;
+    frame.ground_warmth = 1.0f;
+    const auto flat = [](float, float) {
+        return 10.0f;
+    };
+
+    frame.heat_shimmer = true;
+    host.update(pass, frame, flat);
+    pass.update(1.0f / 30.0f);
+    ASSERT_GT(host.stats().instances, 0u);
+    EXPECT_EQ(pass.frame_instance_count(), host.stats().instances);
+    EXPECT_GE(Mapping().records[0].pos[1], 10.0f);
+    EXPECT_EQ(Mapping().records[0].rotation, -128);
+    EXPECT_EQ(pass.quota_telemetry().of(ParticleCategory::Effect).live, host.stats().instances);
+
+    frame.heat_shimmer = false;
+    host.update(pass, frame, flat);
+    pass.update(1.0f / 30.0f);
+    EXPECT_EQ(pass.frame_instance_count(), 0u);
 }
 
 } // namespace

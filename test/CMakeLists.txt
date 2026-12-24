@@ -1103,6 +1103,9 @@ set_tests_properties(FoliageMotionWiring PROPERTIES LABELS "rendering;tools" TIM
 add_test(NAME ParticleMotionWiring COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_CURRENT_SOURCE_DIR}/rendering/test_particle_motion_wiring.py")
 set_tests_properties(ParticleMotionWiring PROPERTIES LABELS "rendering;tools" TIMEOUT 30)
+add_test(NAME EffectHostWiring COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/rendering/test_effect_host_wiring.py")
+set_tests_properties(EffectHostWiring PROPERTIES LABELS "rendering;tools" TIMEOUT 30)
 
 # Render-owned history isolation proof against simulation, replay, and lockstep hashes.
 add_executable(render_history_ownership_test
@@ -2237,6 +2240,7 @@ endif()
 #  GL-free particle determinism unit tests (emitter descriptor surface).
 add_executable(particle_determinism_test
     rendering/particle_determinism_test.cpp
+    rendering/effect_host_test.cpp
     rendering/waterfall_adoption_test.cpp
     rendering/WaterfallSurvey_test.cpp
 )
