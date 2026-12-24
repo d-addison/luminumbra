@@ -1,6 +1,8 @@
 #include "BalancedBodies.h"
 
 #include "ServerWorldRunner.h"
+#include "luminumbra_common/animation/RigCompanion.h"
+#include "luminumbra_common/core/Log.h"
 #include "luminumbra_common/game/BipedRoster.h"
 
 #include <string>
