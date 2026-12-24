@@ -902,6 +902,13 @@ luminumbra_configure_first_party_target(decal_stamps_test)
 add_test(NAME DecalStamps COMMAND decal_stamps_test)
 add_test(NAME BlenderExportParityPython COMMAND "${Python3_EXECUTABLE}" -B
     ${CMAKE_SOURCE_DIR}/tools/blender/test_check_export_parity.py)
+# Delivered creature models (#2257): the gate on the tracked tree, then the gate's own refusals.
+add_test(NAME CreatureModelAdmission COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/assets/validate_creature.py" --repository "${CMAKE_SOURCE_DIR}")
+add_test(NAME CreatureModelGate COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/assets/test_validate_creature.py")
+set_tests_properties(CreatureModelAdmission CreatureModelGate PROPERTIES
+    LABELS "tools" TIMEOUT 120)
 add_test(NAME WorldContentKitDetail COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/assets/test_asset_kit.py" --checker "$<TARGET_FILE:world_content_kit_test>")
 add_test(NAME WorldContentKitLodGeneration COMMAND "${Python3_EXECUTABLE}" -I -B
