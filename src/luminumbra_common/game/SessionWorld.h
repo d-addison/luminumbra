@@ -9,6 +9,7 @@
 #include "../world/GameSession.h"
 #include "../world/PlayerAvatar.h"
 #include "RuntimeCheckpoint.h"
+#include "SessionInput.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -19,6 +20,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace Luminumbra::world {
@@ -27,8 +29,12 @@ namespace Luminumbra::world {
 // which has no avatar. Players that join get ids after it, so none can send a command.
 inline constexpr std::uint64_t kSessionCommandPlayer = Net::kMaxSessionPlayers + 1;
 
-// Player input as the tick records carry it.
-[[nodiscard]] std::vector<std::uint8_t> EncodeSessionMove(float x, float z);
+// Walking speed of a wish of length 1, in m/s.
+inline constexpr float kSessionWalkSpeed = 4.0f;
+// Turns a wish in -1..1 into axes for this body. Anything not finite means no movement.
+[[nodiscard]] luminumbra::body::PollInput
+SessionWalkInput(const luminumbra::body::BodyState& state, float x, float z);
+
 // Empty when the line is too long for one input.
 [[nodiscard]] std::vector<std::uint8_t> EncodeSessionCommand(std::string_view line,
                                                              Commands::Permission permission,
@@ -37,14 +43,20 @@ inline constexpr std::uint64_t kSessionCommandPlayer = Net::kMaxSessionPlayers +
 // The players of one world. Lives longer than the session it is registered in.
 class SessionPlayers {
 public:
-    // Before the session starts to tick or receives a checkpoint.
-    [[nodiscard]] bool Register(GameSession& session);
+    // Before the session starts to tick or receives a checkpoint. Every player gets a body
+    // with this policy, which must be the one that the session's body plan was built from.
+    [[nodiscard]] bool Register(GameSession& session,
+                                std::shared_ptr<const luminumbra::game::BipedPolicy> policy);
     // Names the host's own avatars and removes every later one. A saved world can still hold
     // avatars of guests, whose memberships ended with the host that saved it.
     [[nodiscard]] bool
     AdoptHost(GameSession& session, std::vector<World::PlayerAvatar>& avatars, std::size_t own);
-    // Applies everything in the record except the step itself. avatars stays bound to the
-    // session, so its address must not change.
+    // Checks the restored bodies against the restored roster and gives them their modules.
+    // Once, after a checkpoint and before the first tick.
+    [[nodiscard]] bool BindRestored(GameSession& session, std::string& error);
+    // Applies everything in the record except the step itself. Players and bodies change
+    // together or not at all. avatars stays bound to the session, so its address must not
+    // change.
     [[nodiscard]] bool Apply(GameSession& session,
                              std::vector<World::PlayerAvatar>& avatars,
                              const Net::SessionTickRecord& record);
@@ -56,15 +68,23 @@ public:
     }
 
 private:
+    [[nodiscard]] bool Change(GameSession& session,
+                              std::vector<World::PlayerAvatar>& avatars,
+                              const Net::SessionTickRecord& record);
+
     World::SessionRoster m_roster;
+    std::shared_ptr<const luminumbra::game::BipedPolicy> m_policy;
 };
 
 // Chooses a place for a new player near the first avatar, or near the world spawn, whose
-// terrain is streamed and has collision. False while there is none. Changes nothing: work that
-// only the host does to its world would make it differ from the joined ones.
+// terrain is streamed and has collision, and where every world will admit a body. `taken`
+// holds places that were promised for the same tick. `anchor` is the standing eye. False while
+// there is no place. Changes nothing: work that only the host does to its world would make it
+// differ from the joined ones.
 [[nodiscard]] bool FindSessionSpawn(GameSession& session,
                                     std::span<const World::PlayerAvatar> avatars,
-                                    std::vector<std::uint8_t>& spawn);
+                                    std::span<const Vec3> taken,
+                                    Vec3& anchor);
 
 // The host side of one world. Per fixed tick: Open, step the world, Close.
 class WorldSessionHost {
@@ -112,7 +132,9 @@ private:
     std::uint64_t m_fingerprint;
     RuntimeCheckpointSource m_source;
     Net::SessionJoinHost m_join;
-    std::vector<Net::SessionInput> m_moves;
+    // By own avatar. Sealed again for every tick, because the axes depend on the body.
+    std::vector<std::pair<std::size_t, glm::vec2>> m_moves;
+    std::vector<Vec3> m_taken;
     std::deque<std::vector<std::uint8_t>> m_commands;
     bool m_open = false;
     bool m_applied = false;

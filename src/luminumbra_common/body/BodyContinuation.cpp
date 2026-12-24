@@ -575,8 +575,11 @@ bool RestoreContinuations(const ContinuationPlan& plan,
                           bool joining) {
     // A headless host has avatars and no local player.
     const std::size_t local = plan.player.valid() ? 1 : 0;
-    if (!plan.profile || plan.profile->plan != RigPlan::Biped || records.empty() ||
-        records.size() != plan.avatars.size() + local || records.size() > kViewOwnerBudget) {
+    // A session host has no body at all until its first player comes.
+    const bool may_be_empty = local == 0 && plan.host_checks_scene;
+    if (!plan.profile || plan.profile->plan != RigPlan::Biped ||
+        (records.empty() && !may_be_empty) || records.size() != plan.avatars.size() + local ||
+        records.size() > kViewOwnerBudget) {
         error = "Incomplete biped roster.";
         return false;
     }

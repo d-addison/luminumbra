@@ -4459,7 +4459,7 @@ bool GameSession::LoadWorld(const std::string& worldId) {
     DrainAutosave();
     if (FoliageStep::LoadPending(*this) || !IsSimulationTickBoundary())
         return false;
-    return AdoptPreparedWorld(PrepareWorldLoad(CaptureWorldPreparationOptions(), worldId));
+    return AdoptWorldLoad(PrepareWorldLoad(CaptureWorldPreparationOptions(), worldId));
 }
 
 bool GameSession::LoadWorldFrom(const std::string& worldId, const fs::path& save_root) {
@@ -4468,7 +4468,18 @@ bool GameSession::LoadWorldFrom(const std::string& worldId, const fs::path& save
         return false;
     auto options = CaptureWorldPreparationOptions();
     options.save_root = save_root;
-    return AdoptPreparedWorld(PrepareWorldLoad(options, worldId));
+    return AdoptWorldLoad(PrepareWorldLoad(options, worldId));
+}
+
+bool GameSession::AdoptWorldLoad(const std::shared_ptr<WorldPreparation>& prepared) {
+    auto& plan = m_continuationOptions.body_plan;
+    if (!prepared || !prepared->ready || !plan || !plan->takes_saved_avatars)
+        return AdoptPreparedWorld(prepared);
+    const auto previous = std::exchange(plan, prepared->options.body_plan);
+    if (AdoptPreparedWorld(prepared))
+        return true;
+    plan = previous;
+    return false;
 }
 
 std::shared_ptr<GameSession::WorldPreparation>
@@ -4571,6 +4582,12 @@ GameSession::PrepareWorldLoad(const WorldPreparationOptions& options,
     state_options.owner_preset_identity = preset.preset_content_hash.substr(0, 16);
     if (options.body_plan)
         state_options.saved_preset_checksum = Persistence::StableChecksum(saved.preset_json);
+    if (options.body_plan && options.body_plan->takes_saved_avatars) {
+        if (!ReadSavedBodyPlan(
+                worldPath, *options.body_plan, state_options.body_plan, prepared->error))
+            return prepared;
+        prepared->options.body_plan = state_options.body_plan;
+    }
     if (options.active_regions) {
         TerrainGenParams params = preset.params;
         ClampTerrainParams(params);
@@ -6352,6 +6369,14 @@ bool GameSession::AdmitBodySpawn(body::ContinuationPlan plan,
                                  Vec3 anchor,
                                  body::RestoredBodies& out,
                                  std::string& error) {
+    return AdmitBodySpawnAt(std::move(plan), anchor, false, out, error);
+}
+
+bool GameSession::AdmitBodySpawnAt(body::ContinuationPlan plan,
+                                   Vec3 anchor,
+                                   bool sampled,
+                                   body::RestoredBodies& out,
+                                   std::string& error) {
     const auto tick = GetSimulationTickCount();
     if (!plan.geometry.empty()) {
         return body::AdmitSpawn(plan, anchor, tick, out, error);
@@ -6380,7 +6405,8 @@ bool GameSession::AdmitBodySpawn(body::ContinuationPlan plan,
     box.max_mm[1] += kLiftSteps * kLiftStepMm;
     body::CandidateSet scene;
     body::WorkBudget work;
-    if (!GatherBodyScene(box, scene, work, feet)) {
+    if (sampled ? !SampleBodyScene(box, feet, scene, work)
+                : !GatherBodyScene(box, scene, work, feet)) {
         error = "The ground at the body spawn is not readable.";
         return false;
     }
@@ -6398,37 +6424,43 @@ bool GameSession::AdmitBodySpawn(body::ContinuationPlan plan,
     return false;
 }
 
+bool GameSession::SampleBodyScene(const body::PathBox& box,
+                                  const Vec3& anchor,
+                                  body::CandidateSet& scene,
+                                  body::WorkBudget& work) {
+    if (!m_bodyView) {
+        m_bodyView = std::make_unique<BodyViewSession>();
+    }
+    const body::OwnerRequest owner{0, anchor};
+    const std::uint64_t probe = (std::uint64_t{1} << 63) | ++m_bodyProbe;
+    body::GatherBox gather;
+    gather.min = MillimetresToMetres(box.min_mm);
+    gather.max = MillimetresToMetres(box.max_mm);
+    m_bodyView->medium.valid = false;
+    m_bodyView->lease = {};
+    m_bodyViewOwners.clear();
+    const auto sampled = m_physicsSystem
+                             ? m_physicsSystem->sample_collision_view({&owner, 1}, probe)
+                             : body::PrepareOutcome{body::Refusal::MissingProvider, {}};
+    m_bodyView->lease = sampled.lease;
+    return sampled.ok() && FreezeBodyView() == body::Refusal::None &&
+           Systems::gather_sweep_candidates(
+               *m_physicsSystem, m_bodyView->lease, gather, scene, work) == body::SweepFault::None;
+}
+
 bool GameSession::CheckRestoredBodies(std::string& error) {
     const auto& plan = m_continuationOptions.body_plan;
     if (!plan || !plan->host_checks_scene) {
         return true;
     }
     constexpr std::int64_t kCheckMarginMm = 100;
-    if (!m_bodyView) {
-        m_bodyView = std::make_unique<BodyViewSession>();
-    }
     for (const auto index : m_bodyRoster.SortedIndices()) {
         const auto& entry = m_bodyRoster.entries()[index];
         const auto& state = entry.ledger.state();
         const auto box = body::PathBoxOf(state, entry.shapes, kCheckMarginMm);
-        const body::OwnerRequest owner{0, MillimetresToMetres(state.position_mm)};
-        const std::uint64_t probe = (std::uint64_t{1} << 63) | ++m_bodyProbe;
         body::CandidateSet scene;
         body::WorkBudget work;
-        body::GatherBox gather;
-        gather.min = MillimetresToMetres(box.min_mm);
-        gather.max = MillimetresToMetres(box.max_mm);
-        m_bodyView->medium.valid = false;
-        m_bodyView->lease = {};
-        m_bodyViewOwners.clear();
-        const auto sampled = m_physicsSystem
-                                 ? m_physicsSystem->sample_collision_view({&owner, 1}, probe)
-                                 : body::PrepareOutcome{body::Refusal::MissingProvider, {}};
-        m_bodyView->lease = sampled.lease;
-        if (!sampled.ok() || FreezeBodyView() != body::Refusal::None ||
-            Systems::gather_sweep_candidates(
-                *m_physicsSystem, m_bodyView->lease, gather, scene, work) !=
-                body::SweepFault::None) {
+        if (!SampleBodyScene(box, MillimetresToMetres(state.position_mm), scene, work)) {
             error = "The ground at a saved body is not readable.";
             return false;
         }
@@ -9383,7 +9415,9 @@ bool CompatibleControllerGroup(const GameSession::WorldPreparationOptions& optio
         return false;
     if (!options.body_plan)
         return !descriptor.biped;
-    return descriptor.biped && options.body_plan->player.valid() == saved.player.has_value() &&
+    // An empty group has no controller. A session host saves one while nobody is in it.
+    return (descriptor.biped || !first) &&
+           options.body_plan->player.valid() == saved.player.has_value() &&
            options.body_plan->avatars.size() == saved.avatars.size();
 }
 

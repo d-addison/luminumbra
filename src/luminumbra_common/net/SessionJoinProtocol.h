@@ -14,7 +14,7 @@
 namespace Luminumbra::Net {
 
 // Changes whenever a join frame or its meaning changes.
-inline constexpr std::uint16_t kSessionJoinVersion = 3;
+inline constexpr std::uint16_t kSessionJoinVersion = 4;
 // Announced instead of a lockstep version, so only players of this protocol pick the host.
 inline constexpr std::uint16_t kSessionDiscoveryProtocol = 0x100 + kSessionJoinVersion;
 inline constexpr std::size_t kMaxSessionPlayers = 64;

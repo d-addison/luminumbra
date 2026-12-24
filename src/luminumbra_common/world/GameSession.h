@@ -12,6 +12,7 @@
 #include "../ai/ThirstSystem.h"          // ai::ThirstTuning
 #include "../ai/WildlifeFoliageSystem.h" // ai::WildlifeFoliageTuning (full-control)
 #include "../body/BodyContinuation.h"
+#include "../body/BodyOwners.h"
 #include "../body/BodyStep.h"
 #include "../body/MediumView.h"
 #include "../core/SimulationClock.h"
@@ -1030,6 +1031,23 @@ public:
                         Vec3 anchor,
                         body::RestoredBodies& out,
                         std::string& error);
+    // Whether a new body could stand at `anchor` now, free of the ground and of every other
+    // body. It creates no collision, so only one host of a session may ask.
+    bool ProbeBodySpawn(const Vec3& anchor, std::string& error);
+    // Adds, removes and resets bodies of a headless plan between two ticks, and replaces the
+    // plan's avatar order. Everything changes or nothing does. The outcome depends only on the
+    // world and on `change`, so all hosts of a joined session agree. The caller renews its
+    // avatars and ConfigureOwnerContinuation afterwards.
+    bool ChangeBodyOwners(const body::BodyOwnerChange& change,
+                          const std::shared_ptr<const luminumbra::game::BipedPolicy>& policy,
+                          std::string& error);
+    // Names the bodies of a captured owner state in the plan of this session, before that state
+    // is adopted. For a headless plan. False leaves the plan as it is.
+    bool BindSavedBodies(const std::string& owner_continuation, std::string& error);
+    // The current plan. ChangeBodyOwners and BindSavedBodies replace it.
+    [[nodiscard]] const std::shared_ptr<const body::ContinuationPlan>& BodyPlan() const {
+        return m_continuationOptions.body_plan;
+    }
     // Checks bodies from an exact save against the restored world. Call it once
     // before the first tick when the plan says `host_checks_scene`. It changes no
     // simulation state. False names the reason, and the caller must not step.
@@ -1280,6 +1298,13 @@ private:
                            const luminumbra::fields::EnergyFieldState* current_energy = nullptr);
     bool AdoptCreatedWorld(WorldPreparation& prepared,
                            Persistence::CreatedWorldArtifacts* artifacts);
+    // Adopts a load, with the saved avatars when the plan takes them from the save.
+    bool AdoptWorldLoad(const std::shared_ptr<WorldPreparation>& prepared);
+    // Leaves `out` alone when the save has no owners. Refusals name the reason in `prepared`.
+    static bool ReadSavedBodyPlan(const std::filesystem::path& save_directory,
+                                  const body::ContinuationPlan& plan,
+                                  std::shared_ptr<const body::ContinuationPlan>& out,
+                                  std::string& error);
     bool AdoptLoadedWorld(WorldPreparation& prepared);
     void InstallRockField();
     [[nodiscard]] Vec3 SpawnClearOfRocks(const Vec3& spawn) const;
@@ -1379,6 +1404,21 @@ private:
     struct BodyViewSession;
     std::unique_ptr<BodyViewSession> m_bodyView;
     std::uint64_t m_bodyProbe = 0; // views reserved outside the roster step
+    // Reads the ground around `anchor` without creating collision on any host.
+    bool SampleBodyScene(const body::PathBox& box,
+                         const Vec3& anchor,
+                         body::CandidateSet& scene,
+                         body::WorkBudget& work);
+    bool AdmitBodySpawnAt(body::ContinuationPlan plan,
+                          Vec3 anchor,
+                          bool sampled,
+                          body::RestoredBodies& out,
+                          std::string& error);
+    // One new body for `roster`, which it must not touch.
+    bool AdmitPeerSpawn(const body::BodyRegistry& roster,
+                        const body::BodyOwnerChange::Added& spawn,
+                        body::RestoredBodies& out,
+                        std::string& error);
     body::BodyRegistry m_bodyRoster;
     std::vector<body::HeldContinuation> m_bodyCustody;
     static bool StageBodyOwners(Systems::PhysicsSystem& physics,

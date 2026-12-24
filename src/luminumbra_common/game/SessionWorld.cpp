@@ -1,12 +1,15 @@
 #include "SessionWorld.h"
 
+#include "../ai/BodyWish.h"
 #include "../core/IntegerPrimitives.h"
+#include "../core/Log.h"
 #include "../persistence/WorldPersistenceRoundtrip.h"
 #include "../persistence/WorldSaveService.h"
 #include "../systems/PhysicsSystem.h"
 #include "../systems/SHIELD_WorldSystem.h"
 #include "../world/Chunk.h"
 #include "../world/TerrainSpawn.h"
+#include "BipedRoster.h"
 
 #include <algorithm>
 #include <array>
@@ -16,30 +19,7 @@
 
 namespace Luminumbra::world {
 namespace {
-enum class InputKind : std::uint8_t {
-    Move = 1,
-    Command = 2,
-};
-constexpr std::size_t kMoveBytes = 5;
 constexpr std::size_t kCommandHeader = 3;
-// A gentle walk, as in ServerWorldRunner::SetAvatarMove.
-constexpr float kWalkSpeed = 4.0f;
-constexpr float kMoveScale = 32767.0f;
-
-// Input comes from other players. Anything malformed means no movement, in every world.
-glm::vec2 DecodeMove(std::span<const std::uint8_t> bytes) {
-    if (bytes.size() != kMoveBytes || bytes[0] != static_cast<std::uint8_t>(InputKind::Move))
-        return glm::vec2(0.0f);
-    const auto axis = [&](std::size_t at) {
-        const auto bits = static_cast<std::uint16_t>(bytes[at] | (bytes[at + 1] << 8));
-        return static_cast<float>(static_cast<std::int16_t>(bits)) / kMoveScale;
-    };
-    glm::vec2 move(axis(1), axis(3));
-    const float length = std::sqrt(move.x * move.x + move.y * move.y);
-    if (length > 1.0f)
-        move /= length;
-    return move * kWalkSpeed;
-}
 
 SessionModule RosterModule(World::SessionRoster& roster) {
     SessionModule module;
@@ -74,16 +54,19 @@ Net::SessionJoinHostConfig HostConfig(const GameSession& session,
 }
 } // namespace
 
-std::vector<std::uint8_t> EncodeSessionMove(float x, float z) {
-    std::vector<std::uint8_t> bytes{static_cast<std::uint8_t>(InputKind::Move)};
-    for (const float value : {x, z}) {
-        const float clamped = std::isfinite(value) ? std::clamp(value, -1.0f, 1.0f) : 0.0f;
-        const auto bits = static_cast<std::uint16_t>(
-            static_cast<std::int16_t>(std::lround(clamped * kMoveScale)));
-        bytes.push_back(static_cast<std::uint8_t>(bits & 0xFFu));
-        bytes.push_back(static_cast<std::uint8_t>(bits >> 8));
-    }
-    return bytes;
+luminumbra::body::PollInput
+SessionWalkInput(const luminumbra::body::BodyState& state, float x, float z) {
+    luminumbra::body::PollInput poll;
+    if (!std::isfinite(x) || !std::isfinite(z))
+        return poll;
+    glm::vec2 wish(std::clamp(x, -1.0f, 1.0f), std::clamp(z, -1.0f, 1.0f));
+    const float length = std::sqrt(wish.x * wish.x + wish.y * wish.y);
+    if (length > 1.0f)
+        wish /= length;
+    wish *= kSessionWalkSpeed;
+    if (!luminumbra::ai::WalkInput(state, wish.x, wish.y, poll))
+        poll = {};
+    return poll;
 }
 
 std::vector<std::uint8_t> EncodeSessionCommand(std::string_view line,
@@ -91,33 +74,89 @@ std::vector<std::uint8_t> EncodeSessionCommand(std::string_view line,
                                                Commands::EntryPoint entry) {
     if (line.empty() || line.size() > Net::kMaxSessionInputBytes - kCommandHeader)
         return {};
-    std::vector<std::uint8_t> bytes{static_cast<std::uint8_t>(InputKind::Command),
+    std::vector<std::uint8_t> bytes{static_cast<std::uint8_t>(SessionInputKind::Command),
                                     static_cast<std::uint8_t>(permission),
                                     static_cast<std::uint8_t>(entry)};
     bytes.insert(bytes.end(), line.begin(), line.end());
     return bytes;
 }
 
-bool SessionPlayers::Register(GameSession& session) {
+bool SessionPlayers::Register(GameSession& session,
+                              std::shared_ptr<const luminumbra::game::BipedPolicy> policy) {
+    const auto& plan = session.BodyPlan();
+    if (!policy || !policy->profile || !plan || !plan->profile ||
+        plan->profile->authority_sha256 != policy->profile->authority_sha256)
+        return false;
+    m_policy = std::move(policy);
     return session.RegisterModule("players", RosterModule(m_roster)) == SessionModuleResult::Ok;
 }
 
 bool SessionPlayers::AdoptHost(GameSession& session,
                                std::vector<World::PlayerAvatar>& avatars,
                                std::size_t own) {
+    const auto plan = session.BodyPlan();
     if (!m_roster.entries().empty() || avatars.size() < own ||
-        avatars.size() > Net::kMaxSessionPlayers)
+        avatars.size() > Net::kMaxSessionPlayers || !plan || plan->avatars.size() != avatars.size())
         return false;
     Net::SessionTickRecord record;
     record.tick = session.GetSimulationTickCount() + 1;
     for (std::size_t i = 0; i < avatars.size(); ++i) {
-        if (!m_roster.Adopt(i + 1, static_cast<std::uint32_t>(i)))
+        // A later avatar only needs a name until it departs below.
+        if (!m_roster.Adopt(i + 1, static_cast<std::uint32_t>(i), plan->avatars[i]) ||
+            (i < own && plan->avatars[i] != World::SessionBodyKey(i + 1)))
             return false;
         if (i >= own)
             record.events.push_back({Net::SessionEventKind::Depart, i + 1, 0, {}});
     }
-    if (!m_roster.Apply(record, avatars, *session.GetPhysicsSystem()))
+    if (!record.events.empty())
+        return Change(session, avatars, record);
+    session.ConfigureOwnerContinuation(
+        avatars, static_cast<std::uint32_t>(avatars.size()), false, false);
+    return true;
+}
+
+bool SessionPlayers::BindRestored(GameSession& session, std::string& error) {
+    const auto plan = session.BodyPlan();
+    const auto& entries = m_roster.entries();
+    if (!plan || plan->avatars.size() != entries.size() ||
+        session.BodyRoster().size() != entries.size() ||
+        !std::ranges::all_of(entries, [&](const auto& entry) {
+            const auto* body = session.BodyRoster().Find(entry.body);
+            return plan->avatars[entry.avatar] == entry.body && body &&
+                   (entry.epoch == 0 || body->ledger.state().session_epoch == entry.epoch);
+        })) {
+        error = "The restored bodies do not belong to the restored players.";
         return false;
+    }
+    for (const auto& entry : entries) {
+        if (!session.ComposeBiped(entry.body, m_policy)) {
+            error = "A restored body does not fit its policy.";
+            return false;
+        }
+    }
+    return entries.empty() || session.CheckRestoredBodies(error);
+}
+
+bool SessionPlayers::Change(GameSession& session,
+                            std::vector<World::PlayerAvatar>& avatars,
+                            const Net::SessionTickRecord& record) {
+    luminumbra::body::BodyOwnerChange change;
+    World::SessionRoster next;
+    std::string error;
+    if (avatars.size() != m_roster.entries().size() || !m_roster.Plan(record, change, next))
+        return false;
+    std::vector<World::PlayerAvatar> projected;
+    projected.reserve(change.order.size());
+    if (!session.ChangeBodyOwners(change, m_policy, error)) {
+        LUMINUMBRA_CORE_ERROR("Session players refused at tick {}: {}", record.tick, error);
+        return false;
+    }
+    for (const auto& key : change.order)
+        projected.push_back(
+            World::ProjectBodyAvatar(static_cast<std::uint32_t>(projected.size()),
+                                     session.BodyRoster().Find(key)->ledger.state()));
+    avatars = std::move(projected);
+    m_roster = std::move(next);
     session.ConfigureOwnerContinuation(
         avatars, static_cast<std::uint32_t>(avatars.size()), false, false);
     return true;
@@ -126,19 +165,13 @@ bool SessionPlayers::AdoptHost(GameSession& session,
 bool SessionPlayers::Apply(GameSession& session,
                            std::vector<World::PlayerAvatar>& avatars,
                            const Net::SessionTickRecord& record) {
-    auto& physics = *session.GetPhysicsSystem();
     if (record.tick != session.GetSimulationTickCount() + 1 ||
-        !m_roster.Apply(record, avatars, physics))
+        (!record.events.empty() && !Change(session, avatars, record)))
         return false;
-    if (!record.events.empty())
-        session.ConfigureOwnerContinuation(
-            avatars, static_cast<std::uint32_t>(avatars.size()), false, false);
-    for (const auto& entry : m_roster.entries())
-        physics.set_avatar_wish_velocity(entry.avatar, glm::vec2(0.0f));
     for (const auto& input : record.inputs) {
         if (input.player == kSessionCommandPlayer) {
             if (input.bytes.size() <= kCommandHeader ||
-                input.bytes[0] != static_cast<std::uint8_t>(InputKind::Command) ||
+                input.bytes[0] != static_cast<std::uint8_t>(SessionInputKind::Command) ||
                 input.bytes[1] > static_cast<std::uint8_t>(Commands::Permission::Modify) ||
                 input.bytes[2] > static_cast<std::uint8_t>(Commands::EntryPoint::Headless))
                 return false;
@@ -153,7 +186,9 @@ bool SessionPlayers::Apply(GameSession& session,
         const auto* entry = m_roster.Find(input.player);
         if (!entry || entry->suspended)
             return false;
-        physics.set_avatar_wish_velocity(entry->avatar, DecodeMove(input.bytes));
+        // Refused commands are refused in every world, and the body then follows the rules
+        // for missing input.
+        (void)AdmitSessionInput(session, entry->body, record.tick, input.bytes);
     }
     return true;
 }
@@ -172,20 +207,24 @@ std::optional<std::uint64_t> SessionPlayers::Hash(GameSession& session) const {
 
 bool FindSessionSpawn(GameSession& session,
                       std::span<const World::PlayerAvatar> avatars,
-                      std::vector<std::uint8_t>& spawn) {
+                      std::span<const Vec3> taken,
+                      Vec3& anchor) {
     constexpr std::uint32_t kPlaces = 8;
     constexpr int kSide = CHUNK_SIZE_X + 1;
     constexpr float kClearance = 1.5f;
+    constexpr float kStandingEye = 1.8f * 0.95f;
+    constexpr float kLift = 0.05f;
     static_assert(CHUNK_SIZE_X == CHUNK_SIZE_Z);
     const auto* world = session.GetWorldSystem();
-    if (!world || avatars.size() >= Systems::PhysicsSystem::kSimulationOwnerBudget)
+    if (!world || avatars.size() + taken.size() >= Systems::PhysicsSystem::kSimulationOwnerBudget)
         return false;
+    std::string refused;
     const Vec3 centre =
         avatars.empty() ? session.GetMetadata().spawnPoint : avatars.front().position;
     std::array<float, static_cast<std::size_t>(kSide) * kSide> heights{};
     for (std::uint32_t place = 1; place <= kPlaces; ++place) {
         const Vec3 offset = World::DeterministicAvatarSpawnOffset(
-            static_cast<std::uint32_t>(avatars.size()) + place);
+            static_cast<std::uint32_t>(avatars.size() + taken.size()) + place);
         World::PlayerAvatar avatar;
         avatar.position = {centre.x + offset.x, centre.y, centre.z + offset.z};
         const auto column = Systems::SHIELD_WorldSystem::world_to_chunk_coords(avatar.position);
@@ -205,21 +244,24 @@ bool FindSessionSpawn(GameSession& session,
             Systems::SHIELD_WorldSystem::world_to_chunk_coords(avatar.position));
         if (!chunk || chunk->get_state() != ChunkState::Ready || !chunk->has_collision.load())
             continue;
-        // Both the standing place and the drop onto it must be free of kit rocks.
+        // Feet and head must be free of kit rocks.
         const auto blocked = [&](float above) {
             return World::RockBlocks(*world, avatar.position + Vec3(0.0f, above, 0.0f), 0.6f);
         };
         if (blocked(0.0f) || blocked(kClearance))
             continue;
-        avatar.position.y += kClearance;
-        const bool taken = std::ranges::any_of(avatars, [&](const World::PlayerAvatar& other) {
-            const float dx = other.position.x - avatar.position.x;
-            const float dz = other.position.z - avatar.position.z;
+        const auto near = [&](const Vec3& other) {
+            const float dx = other.x - avatar.position.x;
+            const float dz = other.z - avatar.position.z;
             return dx * dx + dz * dz < 1.0f;
-        });
-        if (taken)
+        };
+        if (std::ranges::any_of(avatars, near, &World::PlayerAvatar::position) ||
+            std::ranges::any_of(taken, near))
             continue;
-        spawn = World::EncodeAvatarSpawn(avatar);
+        const Vec3 eye = avatar.position + Vec3(0.0f, kLift + kStandingEye, 0.0f);
+        if (!session.ProbeBodySpawn(eye, refused))
+            continue;
+        anchor = eye;
         return true;
     }
     return false;
@@ -237,18 +279,24 @@ WorldSessionHost::WorldSessionHost(GameSession& session,
     , m_join(HostConfig(session, m_fingerprint, avatars.size(), limits),
              {.checkpoint = [this](Net::JoinCheckpoint& out) { return m_source.Poll(out); },
               .spawn =
-                  [this](std::uint64_t, std::vector<std::uint8_t>& spawn) {
-                      return FindSessionSpawn(m_session, m_avatars, spawn);
+                  [this](std::uint64_t player, std::vector<std::uint8_t>& bytes) {
+                      World::SessionSpawn spawn{.body = World::SessionBodyKey(player)};
+                      if (!FindSessionSpawn(m_session, m_avatars, m_taken, spawn.anchor))
+                          return false;
+                      m_taken.push_back(spawn.anchor);
+                      bytes = World::EncodeSessionSpawn(spawn);
+                      return true;
                   }}) {}
 
 void WorldSessionHost::Move(std::size_t avatar, float x, float z) {
     if (!m_players.roster().Find(avatar + 1))
         return;
-    const auto player = static_cast<std::uint64_t>(avatar) + 1;
-    auto found = std::ranges::find(m_moves, player, &Net::SessionInput::player);
+    const auto found =
+        std::ranges::find(m_moves, avatar, &std::pair<std::size_t, glm::vec2>::first);
     if (found == m_moves.end())
-        found = m_moves.insert(found, {.player = player, .bytes = {}});
-    found->bytes = EncodeSessionMove(x, z);
+        m_moves.emplace_back(avatar, glm::vec2(x, z));
+    else
+        found->second = glm::vec2(x, z);
 }
 
 Commands::Result WorldSessionHost::Submit(std::string_view line,
@@ -267,7 +315,20 @@ bool WorldSessionHost::Open() {
     if (m_open)
         return m_applied;
     m_join.Poll();
-    auto inputs = m_moves;
+    m_taken.clear();
+    std::vector<Net::SessionInput> inputs;
+    const auto& plan = m_session.BodyPlan();
+    for (const auto& [avatar, wish] : m_moves) {
+        const auto player = static_cast<std::uint64_t>(avatar) + 1;
+        const auto* body = m_session.BodyRoster().Find(m_players.roster().Find(player)->body);
+        luminumbra::body::BodyIntentV1 command;
+        if (body &&
+            luminumbra::ai::SealLocalInput(*plan->profile,
+                                           body->ledger.state(),
+                                           SessionWalkInput(body->ledger.state(), wish.x, wish.y),
+                                           command) == luminumbra::ai::WishStatus::Ready)
+            inputs.push_back({.player = player, .bytes = EncodeSessionIntents({&command, 1})});
+    }
     if (!m_commands.empty()) {
         inputs.push_back({.player = kSessionCommandPlayer, .bytes = std::move(m_commands.front())});
         m_commands.pop_front();

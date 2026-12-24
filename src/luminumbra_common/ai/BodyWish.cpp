@@ -1,8 +1,8 @@
+#include "BodyWish.h"
 #include "../body/BodyCodec.h"
 #include "../body/BodyNavigation.h"
 #include "../body/BodyStep.h"
 #include "../components/SimulationIdentityComponent.h"
-#include "BodyWish.h"
 
 #include <entt/entity/registry.hpp>
 
@@ -115,6 +115,17 @@ WishStatus Seal(const body::BodyProfile& profile,
 }
 
 } // namespace
+
+bool WalkInput(const body::BodyState& state, float wish_x, float wish_z, body::PollInput& poll) {
+    return ApplyWish(wish_x, wish_z, state, poll);
+}
+
+WishStatus SealLocalInput(const body::BodyProfile& profile,
+                          const body::BodyState& state,
+                          const body::PollInput& poll,
+                          body::BodyIntentV1& out) {
+    return Seal(profile, state, poll, out);
+}
 
 body::BodyKey BodyDecisionKey(const entt::registry& registry, entt::entity e) {
     if (const auto* owner = registry.try_get<BodyWishSource>(e))

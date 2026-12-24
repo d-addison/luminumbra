@@ -949,6 +949,10 @@ RuntimeCheckpoint::Restore(std::string_view bytes,
         result->m_session = std::move(candidate);
         auto& receiver = *result->m_session;
         receiver.m_metadata.spawnPoint = spawn;
+        std::string refused;
+        // The host's players decide which bodies there are, not this world's own plan.
+        if (receiver.BodyPlan() && !receiver.BindSavedBodies(owners, refused))
+            throw std::runtime_error("Checkpoint bodies refused: " + refused);
         const auto prepared = GameSession::PrepareWorldState(
             receiver.CaptureWorldPreparationOptions(), result->m_directory, stop);
         if (!receiver.AdoptPreparedWorld(prepared))
