@@ -6,7 +6,7 @@
         <link type="text/css" href="pages.rcss" />
     </head>
     <body id="hud">
-        <div class="hud-corner">
+        <div class="hud-corner" id="version">
             <span class="hud-version">v<span id="version_label"></span></span>
         </div>
         <div id="texture_pool_meter" class="hud-texture texture-overlay hidden"></div>

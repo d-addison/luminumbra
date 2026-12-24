@@ -103,6 +103,7 @@ set(LUMINUMBRA_RUNTIME_DATA_MANIFEST
     "ui/base.rcss"
     "ui/game_theme.rcss"
     "ui/hud.rml"
+    "ui/hud_layout.rml"
     "ui/main_menu.rml"
     "ui/pages.rcss"
     "ui/pause.rml"

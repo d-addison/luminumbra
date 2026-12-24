@@ -34,6 +34,8 @@ struct AudioControlState;
 struct SettingsBridge {
     // Optional game settings indexed by the registered field id.
     std::map<std::string, UI::ParameterAccess> fields;
+    // Saved in-game display layout, owned by the host. Null keeps changes for this run only.
+    luminumbra::core::HudSettings* hud = nullptr;
     std::function<void()> ResetControls;
     // Graphics requests are queued by the host and applied together on the render thread.
     std::function<GraphicsSettingsDisplay()> GetGraphics;
@@ -226,6 +228,11 @@ public:
         SetSavedWorldList([scan = std::move(callback)](const std::stop_token&) { return scan(); });
     }
     void ShowMessage(const std::string& message);
+    // Place of a registered element that the host draws itself. text_px is its smallest text at
+    // 100% size. Empty when the element is not registered.
+    std::optional<UI::HudBox> HudOverlay(const std::string& id, float text_px);
+    // Reports the drawn size of that element, so that it stays on screen and draws true to size.
+    void MeasureHudOverlay(const std::string& id, const UI::HudBox& box, float width, float height);
     void SetSettingsBridge(SettingsBridge bridge) {
         m_settingsBridge = std::move(bridge);
         if (m_context && m_settingsBridge.GetThemeId)
@@ -323,6 +330,27 @@ private:
     std::optional<UI::ScreenStack> m_pendingStack;
     std::map<std::string, UI::Value> m_checkpoint;
     bool m_syncing = false;
+    luminumbra::core::HudSettings& HudState();
+    void UpdateDensity(int width, int height);
+    UI::HudView HudViewport(const std::string& id) const;
+    UI::HudSize HudElementSize(const UI::HudElement& element) const;
+    UI::HudBox HudBoxOf(const UI::HudElement& element);
+    // Returns true when the document needs another layout pass before it is drawn.
+    bool UpdateHudLayout();
+    bool PlaceHudElement(Rml::Element* target, const UI::HudBox& box, bool sized);
+    void BindHudEditor(Rml::ElementDocument* document);
+    void RefreshHudEditor(Rml::ElementDocument* document);
+    void MoveHudElement(const std::string& id, float x, float y);
+    bool HudEditorKey(int key, int action);
+    luminumbra::core::HudSettings m_hudDefaults;
+    std::map<std::string, UI::HudSize> m_hudSizes; // Measured, in dp at 100% size.
+    std::map<std::string, float> m_hudOverlayText;
+    std::map<std::string, std::string> m_hudStyles; // Last applied style of the open document.
+    std::string m_hudSelected;
+    std::pair<float, float> m_hudDragOffset{};
+    bool m_hudGrabbed = false;
+    bool m_hudDragging = false;
+    float m_interfaceDensity = 0.0f; // Density before the in-game display's own size.
     void QueueScreen(UI::ScreenStack next);
     void Checkpoint();
     void GenerateSettings(Rml::ElementDocument* document);

@@ -123,6 +123,13 @@ void DrawDeveloperWidget(DeveloperWidgetRegistry& widgets,
                          DeveloperFrameAdapter& frame,
                          const WidgetDef& def,
                          const DrawFn& contents) {
+    DrawDeveloperWidget(widgets, frame, def, contents, nullptr);
+}
+void DrawDeveloperWidget(DeveloperWidgetRegistry& widgets,
+                         DeveloperFrameAdapter& frame,
+                         const WidgetDef& def,
+                         const DrawFn& contents,
+                         OverlayPlacement* overlay) {
     if (def.id == "world.creature_labels") {
         contents(frame); // Foreground labels have no window or input ownership.
         return;
@@ -135,9 +142,12 @@ void DrawDeveloperWidget(DeveloperWidgetRegistry& widgets,
         flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
                 ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoInputs |
                 ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoMove;
-        ImGui::SetNextWindowPos(ImVec2(10.0f, def.id == "perf.hud" ? 10.0f : 60.0f),
+        ImGui::SetNextWindowPos(overlay ? ImVec2(overlay->x, overlay->y)
+                                        : ImVec2(10.0f, def.id == "perf.hud" ? 10.0f : 60.0f),
                                 ImGuiCond_Always);
-        ImGui::SetNextWindowBgAlpha(0.95f);
+        ImGui::SetNextWindowBgAlpha(0.95f * (overlay ? overlay->opacity : 1.0f));
+        if (overlay)
+            ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * overlay->opacity);
     } else {
         PrepareDeveloperPanel(widgets.Layout(def.id),
                               def.id == "world.generation" ? 550.0f : 480.0f,
@@ -202,11 +212,20 @@ void DrawDeveloperWidget(DeveloperWidgetRegistry& widgets,
                 DrawParameters(def.parameters, def.access, widgets.History(def.id), filter.data());
             }
         }
+        if (passive && overlay)
+            ImGui::SetWindowFontScale(overlay->scale);
         if (contents)
             contents(frame);
+        if (passive && overlay) {
+            const auto size = ImGui::GetWindowSize();
+            overlay->width = size.x;
+            overlay->height = size.y;
+        }
     }
     auto layout = passive ? std::nullopt : CaptureDeveloperPanel(visible);
     ImGui::End();
+    if (passive && overlay)
+        ImGui::PopStyleVar();
     if (!visible)
         widgets.SetVisible(def.id, false);
     if (layout) {

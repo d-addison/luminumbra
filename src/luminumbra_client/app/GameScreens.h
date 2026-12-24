@@ -95,7 +95,15 @@ inline std::vector<UI::Parameter> SettingsParameters() {
            2.5,
            0.05,
            "x",
-           "Scale the interface and HUD"},
+           "Scale menus and the in-game display together"},
+          {"setting_hud_scale",
+           "In-game display size",
+           1.0,
+           0.5,
+           2.0,
+           0.05,
+           "x",
+           "Size the in-game display without changing menus"},
           {"setting_text_scale",
            "Text size",
            1.0,
@@ -160,6 +168,18 @@ inline bool RegisterGameScreens(UI::ScreenRegistry& registry) {
         std::move(settings_elements),
         SettingsParameters());
     add("hud.rml", "Heads-up display", "", "", {"farming_panel", "farm_inv", "farm_crop"});
+    add("hud_layout.rml", "Edit display", "hud_scale", "settings.rml");
+    // Elements of the in-game display: name, default place and expected size in dp. A new
+    // element needs only an entry here and its markup in hud.rml. Mark a warning the player
+    // must see `.essential = true`: it can be moved and resized but never hidden.
+    for (auto& element : std::vector<UI::HudElement>{
+             {"perf.hud", "Performance", {-1, -1, 10, 10}, {330, 190}},
+             {"version", "Version", {1, -1, 28, 24}, {120, 48}},
+             {"farming_panel", "Farming", {1, -1, 28, 92}, {352, 170}},
+             {"texture_pool_meter", "Texture memory", {-1, -1, 28, 24}, {340, 50}}}) {
+        if (!registry.Hud().Register(std::move(element)))
+            registered = false;
+    }
     add("window.rml", "Content window", "", "main_menu.rml");
     return registered;
 }
