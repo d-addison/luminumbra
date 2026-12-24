@@ -19,6 +19,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace Luminumbra::Net {
@@ -41,9 +42,10 @@ public:
     SessionCipher(const SessionCipher& other) = default;
     SessionCipher& operator=(const SessionCipher& other) = default;
 
-    void Seal(std::span<const std::uint8_t> frame, SessionFrame& sealed);
+    // False once every number has been used. The link must end then.
+    [[nodiscard]] bool Seal(std::span<const std::uint8_t> frame, SessionFrame& sealed);
     // False for a frame that was changed, cut short, or already opened. On an ordered link also
-    // for one that is not the next.
+    // for one that is not the next. Checks the number and the size before it makes room.
     [[nodiscard]] bool Open(std::span<const std::uint8_t> sealed, SessionFrame& frame);
     // The same at both ends of this connection and nowhere else. Not a secret.
     [[nodiscard]] const SessionBinding& binding() const {
@@ -51,6 +53,7 @@ public:
     }
 
 private:
+    friend struct SessionCipherTestPeer;
     SessionCipher() = default;
     // How late a frame may come on a link without an order.
     static constexpr std::uint64_t kWindow = 1024;
@@ -88,7 +91,8 @@ public:
     [[nodiscard]] std::size_t MaxFramePayloadBytes() const override;
     [[nodiscard]] std::size_t MaxReceiveFramePayloadBytes() const override;
     // Before the link is sealed, a host sees frames that are no Hello of this version, and a
-    // player sees a refusal. A frame that breaks the rules closes the link.
+    // player sees a refusal. A frame that breaks the rules closes the link. Without a frame order
+    // a late one cannot be told from a false one, so a sealed link drops it instead.
     bool TryReceiveFrame(std::vector<std::uint8_t>& out) override;
     bool TryReceiveFrameWithDelivery(std::vector<std::uint8_t>& out,
                                      FrameDelivery& delivery) override;
@@ -100,8 +104,12 @@ public:
     void Close() override;
     // Of the link below. Encryption alone does not show who the host is.
     [[nodiscard]] bool IsPublicPlaintext() const override;
+    // Of the frames as they cross the link below, sealed or not.
+    void LimitReceiveFrames(std::size_t payload_bytes) override;
+    [[nodiscard]] std::string PeerAddress() const override;
 
 private:
+    friend struct SessionCipherTestPeer;
     enum class Taken {
         Frame,
         Nothing,
@@ -116,6 +124,7 @@ private:
     SessionProofSide m_side;
     bool m_ordered;
     bool m_closed = false;
+    std::size_t m_receive_limit = kMaxFramePayloadBytes;
     // The peer has sealed a frame, so it needs no more help to start.
     bool m_heard = false;
     SessionLinkKey m_secret{};

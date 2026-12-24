@@ -76,7 +76,10 @@ SessionCipher::~SessionCipher() {
     WipeSecret(m_receive);
 }
 
-void SessionCipher::Seal(std::span<const std::uint8_t> frame, SessionFrame& sealed) {
+bool SessionCipher::Seal(std::span<const std::uint8_t> frame, SessionFrame& sealed) {
+    // A number that comes twice under one key would give both frames away.
+    if (m_sent == std::numeric_limits<std::uint64_t>::max())
+        return false;
     const auto nonce = NonceOf(m_sent++);
     sealed.resize(kSessionSealBytes + frame.size());
     sealed[0] = kSealedTag;
@@ -89,10 +92,11 @@ void SessionCipher::Seal(std::span<const std::uint8_t> frame, SessionFrame& seal
                      kMacAt,
                      frame.data(),
                      frame.size());
+    return true;
 }
 
 bool SessionCipher::Open(std::span<const std::uint8_t> sealed, SessionFrame& frame) {
-    if (sealed.size() < kSessionSealBytes || sealed[0] != kSealedTag)
+    if (sealed.size() < kSessionSealBytes || sealed.size() > kMaxFramePayloadBytes || sealed[0] != kSealedTag)
         return false;
     std::uint64_t number = 0;
     for (std::size_t i = 0; i < sizeof(number); ++i)
@@ -162,7 +166,10 @@ bool SessionLink::SendFrame(const std::vector<std::uint8_t>& frame, FrameDeliver
         return MayBePlain(frame) && m_link->SendFrame(frame);
     if (frame.size() > MaxFramePayloadBytes() || !Flush())
         return false;
-    m_cipher->Seal(frame, m_waiting);
+    if (!m_cipher->Seal(frame, m_waiting)) {
+        Close();
+        return false;
+    }
     return Flush() || m_link->IsPeerConnected();
 }
 
@@ -182,7 +189,9 @@ SessionLink::Taken SessionLink::TakePlain(SessionFrame& out) {
         const bool copy = m_received == m_peer && !(m_ordered && m_heard);
         if (copy && m_side == SessionProofSide::Host && !m_heard)
             (void)m_link->SendFrame(m_own);
-        return copy ? Taken::Nothing : Taken::Broken;
+        // Anybody on the way can put such a frame in. Without an order it is only dropped, like a
+        // false sealed one.
+        return copy || !m_ordered ? Taken::Nothing : Taken::Broken;
     }
     if (m_side == SessionProofSide::Host) {
         SessionHello hello;
@@ -214,6 +223,8 @@ SessionLink::Taken SessionLink::TakePlain(SessionFrame& out) {
 }
 
 SessionLink::Taken SessionLink::Take(SessionFrame& out) {
+    if (m_received.size() > m_receive_limit)
+        return Taken::Broken;
     if (m_received.empty() || m_received[0] != kSealedTag)
         return TakePlain(out);
     if (!m_cipher)
@@ -274,6 +285,15 @@ void SessionLink::Close() {
 
 bool SessionLink::IsPublicPlaintext() const {
     return m_link->IsPublicPlaintext();
+}
+
+void SessionLink::LimitReceiveFrames(std::size_t payload_bytes) {
+    m_receive_limit = payload_bytes;
+    m_link->LimitReceiveFrames(payload_bytes);
+}
+
+std::string SessionLink::PeerAddress() const {
+    return m_link->PeerAddress();
 }
 
 } // namespace Luminumbra::Net

@@ -11,6 +11,10 @@
 namespace Luminumbra::Net {
 namespace {
 constexpr std::size_t kLiveCheckpoints = 2;
+// Nothing that a player sends is larger, before it is admitted or after: a request is the largest
+// frame, and an input adds only its numbers to its bytes.
+constexpr std::size_t kLargestPlayerFrame =
+    std::max(kMaxSessionJoinRequestBytes, kMaxSessionInputBytes + 64) + kSessionSealBytes;
 
 std::uint64_t Digest(const std::string& bytes) {
     return Core::Fnv1a64(bytes.data(), bytes.size(), Core::kFnv1a64StandardBasis);
@@ -131,6 +135,7 @@ SessionCredential SessionJoinHost::MakeCredential(std::uint64_t player,
 bool SessionJoinHost::AddConnection(std::shared_ptr<ILockstepTransport> link) {
     if (!link || m_connections.size() >= m_config.limits.connections)
         return false;
+    link->LimitReceiveFrames(kLargestPlayerFrame);
     const bool open = link->IsPublicPlaintext() && !m_config.limits.allow_public_plaintext;
     auto sealed = std::make_shared<SessionLink>(std::move(link), SessionProofSide::Host);
     if (open)

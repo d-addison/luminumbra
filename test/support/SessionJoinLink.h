@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -34,6 +36,8 @@ struct LinkState {
     // Accepts frames and loses all of them, as a dead route does.
     bool silent = false;
     bool public_plaintext = false;
+    // Where the player is, as the host sees it.
+    std::string address;
     // Everything each side sent, as somebody on the network path would see it.
     std::vector<std::vector<std::uint8_t>> sent[2];
 
@@ -87,6 +91,13 @@ public:
     [[nodiscard]] bool IsPublicPlaintext() const override {
         return m_state->public_plaintext;
     }
+    void LimitReceiveFrames(std::size_t payload_bytes) override {
+        frame_limit = payload_bytes;
+    }
+    [[nodiscard]] std::string PeerAddress() const override {
+        return m_side == 0 ? m_state->address : std::string{};
+    }
+    std::optional<std::size_t> frame_limit;
 
 private:
     std::shared_ptr<LinkState> m_state;

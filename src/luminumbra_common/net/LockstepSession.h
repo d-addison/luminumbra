@@ -289,6 +289,18 @@ public:
     [[nodiscard]] virtual bool IsPublicPlaintext() const {
         return false;
     }
+
+    // From now on a longer frame from the peer closes this end, before any room is made for it.
+    // Wrappers forward it. A transport that bounds its frames in another way can ignore it.
+    virtual void LimitReceiveFrames(std::size_t payload_bytes) {
+        (void)payload_bytes;
+    }
+
+    // The network address of the peer without its port, so that one address cannot take every
+    // connection. Empty when it is unknown. Wrappers forward it.
+    [[nodiscard]] virtual std::string PeerAddress() const {
+        return {};
+    }
 };
 
 // --- Single-listen-socket connection acceptor ( dedicated-server shape) --------
@@ -435,6 +447,8 @@ public:
     [[nodiscard]] bool IsPeerConnected() const override;
     void Close() override;
     [[nodiscard]] bool IsPublicPlaintext() const override;
+    void LimitReceiveFrames(std::size_t payload_bytes) override;
+    [[nodiscard]] std::string PeerAddress() const override;
     // Loopback, private and link-local IPv4 addresses, in host byte order.
     [[nodiscard]] static bool IsLocalAddress(std::uint32_t address);
 
@@ -447,6 +461,11 @@ private:
     std::intptr_t m_socket = -1; // SOCKET (winsock) / fd; -1 = none
     bool m_peer_closed = false;
     std::size_t m_first_frame_limit = kMaxFramePayloadBytes;
+    // For every frame, until the transport closes.
+    std::size_t m_frame_limit = kMaxFramePayloadBytes;
+    [[nodiscard]] std::size_t FrameLimit() const {
+        return m_first_frame_limit < m_frame_limit ? m_first_frame_limit : m_frame_limit;
+    }
     std::vector<std::uint8_t> m_recv_buffer; // accumulates partial frames and bounded read-ahead
     std::size_t m_recv_offset = 0;           // first unread byte; consuming a frame moves no bytes
     OutboundByteQueue m_send_q;              // bounded outbound queue; no busy-spin

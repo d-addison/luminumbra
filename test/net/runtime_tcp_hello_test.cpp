@@ -525,6 +525,34 @@ TEST(RuntimeTcpEndpointTest, FirstFrameLimitRejectsOversizedPayloadBeforeDeliver
     EXPECT_TRUE(received.empty());
 }
 
+// Red: the small limit ended with the first frame, so a stranger could announce 64 MiB next.
+TEST(RuntimeTcpEndpointTest, AFrameLimitOutlivesTheFirstFrame) {
+    Luminumbra::Net::TcpListener listener;
+    ASSERT_TRUE(listener.Listen(0, /*backlog=*/1, "127.0.0.1"));
+    TcpTransport peer;
+    ASSERT_TRUE(peer.Connect("127.0.0.1", listener.port(), 1000));
+    std::unique_ptr<TcpTransport> accepted;
+    ASSERT_TRUE(WaitUntil([&]() {
+        accepted = listener.AcceptOne(64);
+        return accepted != nullptr;
+    }));
+    EXPECT_EQ(accepted->PeerAddress(), "127.0.0.1");
+    EXPECT_EQ(TcpTransport{}.PeerAddress(), "");
+    accepted->LimitReceiveFrames(100);
+    ASSERT_TRUE(peer.SendFrame(std::vector<std::uint8_t>(64, 1)));
+    ASSERT_TRUE(peer.SendFrame(std::vector<std::uint8_t>(100, 2)));
+    ASSERT_TRUE(peer.SendFrame(std::vector<std::uint8_t>(101, 3)));
+    std::vector<std::uint8_t> received;
+    for (const std::size_t size : {64u, 100u}) {
+        ASSERT_TRUE(WaitUntil([&]() { return accepted->TryReceiveFrame(received); }));
+        EXPECT_EQ(received.size(), size);
+    }
+    ASSERT_TRUE(WaitUntil([&]() {
+        EXPECT_FALSE(accepted->TryReceiveFrame(received));
+        return !accepted->IsPeerConnected();
+    }));
+}
+
 Luminumbra::Net::BodyWireIdentity BodyRules() {
     const luminumbra::body::FeatureCaps caps;
     const luminumbra::body::VerbSupport support;
