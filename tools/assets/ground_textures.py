@@ -7,6 +7,8 @@ step, so the materials read as the same world where they meet.
 
     ground_textures.py OUT_DIR                     every candidate at 1024
     ground_textures.py OUT_DIR --look gravel_a --edge 512
+    ground_textures.py OUT_DIR --pack build/dev/bin/asset_processor
+                                                   the shipped looks, packed into data/textures/ground
 
 Maps per look: albedo (sRGB), normal, roughness, height and occlusion (linear).
 
@@ -18,6 +20,7 @@ To add a material: write a function that returns a Surface, then list it in LOOK
 import argparse
 import hashlib
 import json
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -513,7 +516,7 @@ def sand_c(t):
 @dataclass
 class Look:
     build: object
-    layer: str          # directory under data/textures/terrain
+    layer: str          # directory under data/textures/ground
     metres: float       # world repeat, as in data/common/materials.json
     mean: tuple         # target mean linear albedo
     cavity: float       # how much occlusion is painted into albedo (terrain has no AO map)
@@ -539,6 +542,12 @@ LOOKS = {
     "sand_b": Look(sand_b, "sand", 2.5, SAND, .5, "calm beach sand with small shell and stone bits"),
     "sand_c": Look(sand_c, "sand", 2.5, SAND, .5, "wide, broken ripples"),
 }
+
+# The looks the game loads, one per terrain layer. src/luminumbra_client/rendering/TerrainLayers.h
+# names the packed files; data/common/materials.json carries their measured mean albedo.
+SHIPPED = ("rock_a", "soil_a", "grass_b", "sand_a", "gravel_a")
+PACKED = {"albedo": "--srgb", "normal": "--normal-map", "roughness": "--linear"}
+GROUND = Path(__file__).resolve().parents[2] / "data/textures/ground"
 
 
 def occlusion(tile, height):
@@ -592,7 +601,13 @@ def main():
     parser.add_argument("directory", type=Path)
     parser.add_argument("--look", action="append", choices=sorted(LOOKS))
     parser.add_argument("--edge", type=int, default=1024)
+    parser.add_argument("--pack", type=Path, metavar="ASSET_PROCESSOR",
+                        help="generate the shipped looks at 1024 and pack them for the game")
     args = parser.parse_args()
+    if args.pack:
+        if args.look or args.edge != 1024:
+            parser.error("--pack always writes the shipped looks at 1024")
+        args.look = SHIPPED
     args.directory.mkdir(parents=True, exist_ok=True)
     for name in args.look or LOOKS:
         digests = {}
@@ -600,6 +615,12 @@ def main():
             Image.fromarray(pixels).save(args.directory / f"{name}_{role}.png")
             digests[role] = hashlib.sha256(pixels.tobytes()).hexdigest()[:16]
         print(json.dumps({"look": name, "edge": args.edge, "sha256_16": digests}), flush=True)
+        if args.pack:
+            layer = LOOKS[name].layer
+            (GROUND / layer).mkdir(parents=True, exist_ok=True)
+            for role, kind in PACKED.items():
+                subprocess.run([args.pack, args.directory / f"{name}_{role}.png",
+                                GROUND / layer / f"{layer}_{role}_1024.ltex", kind], check=True)
 
 
 if __name__ == "__main__":

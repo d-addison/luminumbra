@@ -45,6 +45,7 @@
 #include "luminumbra_client/rendering/SkyBandMetrics.h"
 #include "luminumbra_client/rendering/SkyDeckMetrics.h"
 #include "luminumbra_client/rendering/SkyTwilightModel.h"
+#include "luminumbra_client/rendering/TerrainLayers.h"
 #include "luminumbra_client/rendering/TimeOfDayModel.h"
 #include "luminumbra_client/rendering/TreeLod.h"
 #include "luminumbra_client/rendering/WeatherRenderBridge.h"
@@ -1355,7 +1356,7 @@ void SetMat3Identity(GLuint program, const char* name) {
 // ---  calibration-plate gate helpers ---
 //
 // Minimal.ltex ( format) CPU loader for the gate. Loads the committed
-// 256x256 terrain plates into texture-array layers. Header layout mirrors
+// 1024x1024 terrain plates into texture-array layers. Header layout mirrors
 // asset_processor::WriteLtex / SceneTextures::load_ltex_cpu_image.
 struct GateLtexImage {
     uint32_t width = 0;
@@ -1403,12 +1404,12 @@ bool LoadGateLtex(const fs::path& path, GateLtexImage& out) {
     return static_cast<bool>(in);
 }
 
-// Uploads a set of.ltex plates into a GL_TEXTURE_2D_ARRAY (256x256xN). Returns
+// Uploads a set of.ltex plates into a GL_TEXTURE_2D_ARRAY (1024x1024xN). Returns
 // the GL texture id (0 on failure). internal_srgb selects sRGB vs linear.
 GLuint UploadGateTextureArray(const std::vector<fs::path>& plates, bool internal_srgb) {
-    constexpr int kRes = 256;
-    // 256 -> 1 is 9 mip levels.
-    constexpr int kMipLevels = 9;
+    constexpr int kRes = Luminumbra::Rendering::kTerrainTextureResolution;
+    // 1024 -> 1 is 11 mip levels.
+    constexpr int kMipLevels = 11;
     GLuint tex = 0;
     glGenTextures(1, &tex);
     glBindTexture(GL_TEXTURE_2D_ARRAY, tex);
@@ -2435,22 +2436,12 @@ TEST(RenderSmokeTest, CalibrationPlateCloseRangeMaterialGate) {
     GLuint lighting_program = LinkProgram(lighting_spec);
     ASSERT_NE(lighting_program, 0u);
 
-    // --- Terrain texture + normal arrays from the committed 256 plates ---
-    const fs::path tex_root = SourceRoot() / "data/textures/terrain";
-    const std::vector<fs::path> albedo_plates = {
-        tex_root / "rock/stone_albedo_256.ltex",
-        tex_root / "soil/soil_albedo_256.ltex",
-        tex_root / "grass/grass_albedo_256.ltex",
-        tex_root / "sand/sand_albedo_256.ltex",
-        tex_root / "deepslate/deepslate_albedo_256.ltex",
-    };
-    const std::vector<fs::path> normal_plates = {
-        tex_root / "rock/stone_normal_256.ltex",
-        tex_root / "soil/soil_normal_256.ltex",
-        tex_root / "grass/grass_normal_256.ltex",
-        tex_root / "sand/sand_normal_256.ltex",
-        tex_root / "deepslate/deepslate_normal_256.ltex",
-    };
+    // --- Terrain texture + normal arrays from the plates the game loads ---
+    std::vector<fs::path> albedo_plates, normal_plates;
+    for (const auto& layer : Luminumbra::Rendering::kTerrainLayers) {
+        albedo_plates.push_back(SourceRoot() / layer.albedo);
+        normal_plates.push_back(SourceRoot() / layer.normal);
+    }
     GLuint albedo_array = UploadGateTextureArray(albedo_plates, /*srgb=*/true);
     GLuint normal_array = UploadGateTextureArray(normal_plates, /*srgb=*/false);
     ASSERT_NE(albedo_array, 0u) << "failed to load terrain albedo.ltex plates";

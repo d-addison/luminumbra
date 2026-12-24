@@ -1,5 +1,8 @@
 """The generated ground tiles must wrap, repeat exactly, keep the calibrated mean and light correctly."""
+import json
 from pathlib import Path
+import re
+import struct
 import sys
 import unittest
 
@@ -11,11 +14,34 @@ import ground_preview
 import ground_textures as ground
 
 EDGE = 128
+ROOT = HERE.parents[1]
+
+
+def packed_mips(path):
+    """Every mip of a packed RGBA8 plate, largest first."""
+    data = path.read_bytes()
+    if data[:4] != b"LTEX":
+        raise ValueError(f"{path} is not a packed texture")
+    width, height = struct.unpack_from("<II", data, 8)
+    mips, offset = [], 17
+    while offset < len(data):
+        mips.append(np.frombuffer(data, np.uint8, width * height * 4, offset).reshape(height, width, 4))
+        offset += width * height * 4
+        width, height = max(width // 2, 1), max(height // 2, 1)
+    return mips
+
+
+def curl(normal, green=1):
+    """A normal map made from one height has no curl. A backwards green axis gives it plenty."""
+    n = normal[..., :3].astype(np.float32) / 127.5 - 1
+    z = np.maximum(n[..., 2], .1)
+    a, b = n[..., 0] / z, green * n[..., 1] / z
+    return np.abs((np.roll(a, -1, 0) - np.roll(a, 1, 0)) - (np.roll(b, -1, 1) - np.roll(b, 1, 1))).mean()
 
 
 def wrap_sigma(pixels):
     """How far the step across each wrap stands out from the steps inside the tile."""
-    y = pixels.astype(np.float32).reshape(EDGE, EDGE, -1).mean(-1)
+    y = pixels.astype(np.float32).reshape(*pixels.shape[:2], -1).mean(-1)
     out = []
     for axis in (0, 1):
         inside = np.abs(np.diff(y, axis=axis)).mean(1 - axis)
@@ -79,6 +105,37 @@ class GroundTextures(unittest.TestCase):
                 with self.subTest(look=name, channel=channel):
                     rise = np.roll(h, -1, axis) - np.roll(h, 1, axis)
                     self.assertLess(np.corrcoef(n[..., channel].ravel(), rise.ravel())[0, 1], -.4)
+
+    def test_the_game_loads_the_shipped_looks(self):
+        header = (ROOT / "src/luminumbra_client/rendering/TerrainLayers.h").read_text(encoding="utf-8")
+        loaded = re.findall(r'"(data/textures/[^"]+)"', header)
+        packed = [f"data/textures/ground/{layer}/{layer}_{role}_1024.ltex"
+                  for layer in (ground.LOOKS[look].layer for look in ground.SHIPPED) for role in ground.PACKED]
+        self.assertEqual(loaded, packed)
+
+    def test_packed_plates_match_their_look(self):
+        rows = json.loads((ROOT / "data/common/materials.json").read_text(encoding="utf-8"))["materials"]
+        for name in ground.SHIPPED:
+            layer = ground.LOOKS[name].layer
+            plates = {role: packed_mips(ground.GROUND / layer / f"{layer}_{role}_1024.ltex")
+                      for role in ground.PACKED}
+            with self.subTest(look=name):
+                for role, mips in plates.items():
+                    self.assertEqual([m.shape[0] for m in mips], [1024 >> i for i in range(11)], role)
+                    self.assertLess(wrap_sigma(mips[0][..., :3]), 5, role)
+                albedo = plates["albedo"]
+                row = next(r for r in rows if r["id"] == ground_preview.LAYERS[layer])
+                np.testing.assert_allclose(ground.linear(albedo[0][..., :3]).mean((0, 1)), row["base_color"], atol=.001)
+                # Reduced to 32, the plate must be the same picture as its look generated at a small size.
+                small = albedo[5][..., :3].astype(np.float32).mean(-1)
+                match = {}
+                for k, maps in self.looks.items():
+                    coarse = maps["albedo"].astype(np.float32).mean(-1).reshape(32, 4, 32, 4).mean((1, 3))
+                    match[k] = np.corrcoef(small.ravel(), coarse.ravel())[0, 1]
+                self.assertEqual(max(match, key=match.get), name)
+                self.assertGreater(match[name], .4, match)
+                normal = plates["normal"][0]
+                self.assertLess(curl(normal), .5 * curl(normal, green=-1))
 
 
 if __name__ == "__main__":

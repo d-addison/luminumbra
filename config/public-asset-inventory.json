@@ -29,10 +29,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 5427,
+      "bytes": 5550,
       "license": "MIT",
       "path": "data/common/albedo_calibration_reference.json",
-      "sha256": "9bf03a8ee6198227d204620bb05efcf0bd50f08eaf0495e845ea1e2f2488d1b3",
+      "sha256": "f7c62a9067e8e49d4477faacbd31dbe389f7f8659c5926fc03cf4b69ccf454e0",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -176,10 +176,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 3729,
+      "bytes": 3690,
       "license": "MIT",
       "path": "data/common/materials.json",
-      "sha256": "c72cc83fb8c352e283b9bdfbcd8ce2d7367dc7edf418fe54b612f8a05eb51ec6",
+      "sha256": "4b0bd6994599a563ddd3a5795c458452f80084ca83123ac0ae80b50d6e5d0f7f",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -496,6 +496,111 @@
       "path": "data/textures/creatures/grovestrider/grovestrider_normal_256.ltex",
       "sha256": "2905897865277c93777ae6cba4176f74ed94df04a65ba4d2b1f3119d10f6cadf",
       "source": "Luminumbra first-party runtime data"
+    },
+    {
+      "bytes": 5592421,
+      "license": "MIT",
+      "path": "data/textures/ground/deepslate/deepslate_albedo_1024.ltex",
+      "sha256": "367562b99e72ed8c1e115a0cf75db2a68085cde31e7312e481d1894864ff7672",
+      "source": "Luminumbra tools/assets/ground_textures.py"
+    },
+    {
+      "bytes": 5592421,
+      "license": "MIT",
+      "path": "data/textures/ground/deepslate/deepslate_normal_1024.ltex",
+      "sha256": "c1976e8463fd570a4ba0b9d9138e80fcdbc4278961ff927dbac5a97a85cad05b",
+      "source": "Luminumbra tools/assets/ground_textures.py"
+    },
+    {
+      "bytes": 5592421,
+      "license": "MIT",
+      "path": "data/textures/ground/deepslate/deepslate_roughness_1024.ltex",
+      "sha256": "4ae627f888db695632c245df186ae558071c231e0ab0394c445c12be7838ce63",
+      "source": "Luminumbra tools/assets/ground_textures.py"
+    },
+    {
+      "bytes": 5592421,
+      "license": "MIT",
+      "path": "data/textures/ground/grass/grass_albedo_1024.ltex",
+      "sha256": "cda2dfc9b71ed6aaa1c60071086b2a9654e1eec3867997d4348a53a77149c947",
+      "source": "Luminumbra tools/assets/ground_textures.py"
+    },
+    {
+      "bytes": 5592421,
+      "license": "MIT",
+      "path": "data/textures/ground/grass/grass_normal_1024.ltex",
+      "sha256": "daf469347cc652ef916b8db57529af98949f479fba54b14731757a0ed892a8c1",
+      "source": "Luminumbra tools/assets/ground_textures.py"
+    },
+    {
+      "bytes": 5592421,
+      "license": "MIT",
+      "path": "data/textures/ground/grass/grass_roughness_1024.ltex",
+      "sha256": "20ff86732e3084acf50249fd16912f1ef0ad11190e2dd059764b3c7246e7c5f7",
+      "source": "Luminumbra tools/assets/ground_textures.py"
+    },
+    {
+      "bytes": 5592421,
+      "license": "MIT",
+      "path": "data/textures/ground/rock/rock_albedo_1024.ltex",
+      "sha256": "d764be0a56430696e2ecec016d6c70a1aa5c058494ae926192430dc98e8f362e",
+      "source": "Luminumbra tools/assets/ground_textures.py"
+    },
+    {
+      "bytes": 5592421,
+      "license": "MIT",
+      "path": "data/textures/ground/rock/rock_normal_1024.ltex",
+      "sha256": "03cc77bcbcc5bc892127ff6fe3fd8984d41fdb196a9834e940960f3b3758b18a",
+      "source": "Luminumbra tools/assets/ground_textures.py"
+    },
+    {
+      "bytes": 5592421,
+      "license": "MIT",
+      "path": "data/textures/ground/rock/rock_roughness_1024.ltex",
+      "sha256": "81b85d8035fd5fcc3823058e655d5c755ba78eb22042b3a9c212f35e8a16b4cc",
+      "source": "Luminumbra tools/assets/ground_textures.py"
+    },
+    {
+      "bytes": 5592421,
+      "license": "MIT",
+      "path": "data/textures/ground/sand/sand_albedo_1024.ltex",
+      "sha256": "43bb683ba9bb47e48b302453e00f540f4161da8a5da19646e1215d8d521ccc36",
+      "source": "Luminumbra tools/assets/ground_textures.py"
+    },
+    {
+      "bytes": 5592421,
+      "license": "MIT",
+      "path": "data/textures/ground/sand/sand_normal_1024.ltex",
+      "sha256": "8a70dc155e3fb99015636b8fe9be957a509a20bef7bf9682a72b0e466e89ae6f",
+      "source": "Luminumbra tools/assets/ground_textures.py"
+    },
+    {
+      "bytes": 5592421,
+      "license": "MIT",
+      "path": "data/textures/ground/sand/sand_roughness_1024.ltex",
+      "sha256": "52499990cee33d67dd8cd2fef7a7a305f0eecf9840f6246d0913c798750bc3da",
+      "source": "Luminumbra tools/assets/ground_textures.py"
+    },
+    {
+      "bytes": 5592421,
+      "license": "MIT",
+      "path": "data/textures/ground/soil/soil_albedo_1024.ltex",
+      "sha256": "0f153528f22334052eae97ce29b195dd064bdee805149872168a3408e5543305",
+      "source": "Luminumbra tools/assets/ground_textures.py"
+    },
+    {
+      "bytes": 5592421,
+      "license": "MIT",
+      "path": "data/textures/ground/soil/soil_normal_1024.ltex",
+      "sha256": "73484df53879fc2da6742f2b4a16c0270f70f3488010460b148610bad1b8b116",
+      "source": "Luminumbra tools/assets/ground_textures.py"
+    },
+    {
+      "bytes": 5592421,
+      "license": "MIT",
+      "path": "data/textures/ground/soil/soil_roughness_1024.ltex",
+      "sha256": "6b3817614ee00123d3f5a641b2f6833ba4b3e7f76e7636d07434f29173ce0cdb",
+      "source": "Luminumbra tools/assets/ground_textures.py"
     },
     {
       "bytes": 2006696,
@@ -2003,10 +2108,10 @@
       "source": "Luminumbra test fixtures"
     },
     {
-      "bytes": 1212,
+      "bytes": 1211,
       "license": "MIT",
       "path": "test/fixtures/world_content/terrain_layers.json",
-      "sha256": "2eadb373952e9cd3565045cec8fd2bed8bb4390f98e10fc7a077698ef2fc3ac3",
+      "sha256": "2822fb3c8a84b43ece40d0dc315952509c694541d14cbd9aa77e65ce14673d0c",
       "source": "Luminumbra test fixtures"
     },
     {

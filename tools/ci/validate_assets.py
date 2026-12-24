@@ -14,6 +14,7 @@ from pathlib import Path
 
 ROOTS = ("data/", "docs/assets/", "test/fixtures/", "test/rendering/shader_scenes/references/", "worlds/")
 RULES = (
+    ("data/textures/ground/", "MIT", "Luminumbra tools/assets/ground_textures.py"),
     ("data/fonts/Lora/", "OFL-1.1", "Lora"),
     ("data/textures/terrain/soil/", "CC0-1.0", "ambientCG Ground048"),
     ("data/textures/terrain/grass/", "CC0-1.0", "ambientCG Grass003"),
