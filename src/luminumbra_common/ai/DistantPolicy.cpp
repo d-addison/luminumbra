@@ -320,8 +320,8 @@ bool DistantPolicy::Parse(std::string_view bytes,
 }
 
 Luminumbra::world::TerrainPresetLoadResult
-DistantPolicy::LoadSessionPreset(const Json& source,
-                                 const fs::path& data_root,
+DistantPolicy::LoadSessionPreset(const nlohmann::json& source,
+                                 const std::filesystem::path& data_root,
                                  bool active_regions,
                                  std::shared_ptr<const DistantPolicy>& policy,
                                  const std::stop_token& stop) {
@@ -329,8 +329,8 @@ DistantPolicy::LoadSessionPreset(const Json& source,
 }
 
 Luminumbra::world::TerrainPresetLoadResult
-DistantPolicy::LoadSessionPreset(const Json& source,
-                                 const fs::path& data_root,
+DistantPolicy::LoadSessionPreset(const nlohmann::json& source,
+                                 const std::filesystem::path& data_root,
                                  bool active_regions,
                                  std::shared_ptr<const DistantPolicy>& policy,
                                  const std::stop_token& stop,

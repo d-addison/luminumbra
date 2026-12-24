@@ -1,4 +1,5 @@
 #include "CreaturePersistence.h"
+#include "CreatureBehaviours.h"
 #include "CreatureReproductionSystem.h"
 
 #include "InstinctPlanner.h"
@@ -1519,6 +1520,7 @@ void InstallFounderCreature(entt::registry& registry,
     auto& creature = registry.emplace<C::CreatureComponent>(entity);
     creature.species_id = founder.species;
     creature.is_predator = founder.predator;
+    InstallCreatureBehaviours(registry, entity, founder.predator, founder.nocturnal);
     registry.emplace<C::CreatureGenomeComponent>(entity).female = founder.female;
     registry.emplace<C::MortalComponent>(entity);
     registry.emplace<C::DecayComponent>(entity);

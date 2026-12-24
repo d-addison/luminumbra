@@ -39,7 +39,10 @@ Locations Observe(const entt::registry& registry) {
 
 bool Founded(const GameSession& game) {
     const auto* policy = game.GetDistantPolicy();
-    return policy && policy->Founders() && !policy->Founders()->empty();
+    if (!policy)
+        return false;
+    const auto& founders = policy->Founders();
+    return founders && !founders->empty();
 }
 
 Json Capture(GameSession& game) {

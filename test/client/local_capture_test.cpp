@@ -112,7 +112,8 @@ TEST_F(CaptureBundle, ExplicitPrivateContextIsCopiedAndUnloadedWithModule) {
         luminumbra::core::InspectorMetricDefinition{"count", "Count", "Snapshot", "items", 1}};
     const auto handle =
         console.Inspectors().RegisterForModule("game", "panel", "Panel", definitions);
-    ASSERT_TRUE(handle);
+    if (!handle)
+        FAIL() << "The panel was not registered.";
     WidgetDef widget;
     widget.id = "panel";
     widget.default_visible = true;
@@ -240,12 +241,13 @@ TEST(GpuInspectionMetrics, PendingInvalidAndStaleNeverContributeToTotal) {
     timing.producer = 4;
     timing.milliseconds.fill(0.25);
     const auto fresh = inspector.Observe(timing, 6);
-    ASSERT_TRUE(fresh.total_ms);
-    EXPECT_EQ(*fresh.total_ms, 2.75);
+    EXPECT_EQ(fresh.total_ms, 2.75);
     EXPECT_EQ(fresh.ssao_total_ms, 0.5);
     const auto stale = inspector.Observe(timing, 7);
-    ASSERT_TRUE(stale.panels.front());
-    const auto& sample = stale.panels.front()->metrics.front();
+    const auto& stale_panel = stale.panels.front();
+    if (!stale_panel)
+        FAIL() << "The stale panel is missing.";
+    const auto& sample = stale_panel->metrics.front();
     EXPECT_EQ(sample.age_frames, 3u);
     EXPECT_EQ(sample.availability, MetricAvailability::Stale);
     EXPECT_FALSE(sample.value);
@@ -253,23 +255,28 @@ TEST(GpuInspectionMetrics, PendingInvalidAndStaleNeverContributeToTotal) {
     EXPECT_FALSE(stale.ssao_total_ms);
     timing.pending.front() = true;
     const auto pending = inspector.Observe(timing, 6);
-    ASSERT_TRUE(pending.panels.front());
-    EXPECT_EQ(pending.panels.front()->metrics.front().availability, MetricAvailability::Pending);
+    const auto& pending_panel = pending.panels.front();
+    if (!pending_panel)
+        FAIL() << "The pending panel is missing.";
+    EXPECT_EQ(pending_panel->metrics.front().availability, MetricAvailability::Pending);
     EXPECT_FALSE(pending.total_ms);
     timing.pending.front() = false;
     timing.milliseconds.back() = 0;
     EXPECT_FALSE(inspector.Observe(timing, 6).total_ms);
     timing.milliseconds.back().reset();
     EXPECT_FALSE(inspector.Observe(timing, 6).total_ms);
-    ASSERT_TRUE(fresh.panels.front());
-    EXPECT_EQ(fresh.panels.front()->metrics.front().value, 0.25);
+    const auto& fresh_panel = fresh.panels.front();
+    if (!fresh_panel)
+        FAIL() << "The fresh panel is missing.";
+    EXPECT_EQ(fresh_panel->metrics.front().value, 0.25);
     // A pass the frame never recorded stays unavailable without withholding the sum.
     timing.skipped.back() = true;
     const auto skipped = inspector.Observe(timing, 6);
-    ASSERT_TRUE(skipped.total_ms);
-    EXPECT_EQ(*skipped.total_ms, 2.5);
-    ASSERT_TRUE(skipped.panels.back());
-    const auto& absent = skipped.panels.back()->metrics[skipped.panels.back()->metric_count - 1];
+    EXPECT_EQ(skipped.total_ms, 2.5);
+    const auto& skipped_panel = skipped.panels.back();
+    if (!skipped_panel)
+        FAIL() << "The skipped panel is missing.";
+    const auto& absent = skipped_panel->metrics[skipped_panel->metric_count - 1];
     EXPECT_EQ(absent.availability, MetricAvailability::Unavailable);
     EXPECT_FALSE(absent.value);
     timing.skipped.fill(true);
@@ -298,17 +305,19 @@ TEST(InspectionAuthority, OffOpenAndRecordingMatchAtEachSimulationBoundary) {
         world.Configure(session);
         ActiveRegionAcceptanceWorld::AdoptAuthority(session);
         DeveloperConsole console;
-        std::optional<luminumbra::core::InspectorPanelHandle> panel;
+        luminumbra::core::InspectorPanelHandle panel;
         int draws = 0;
         if (mode) {
-            panel = RegisterPerfHudInspector(console.Inspectors());
-            ASSERT_TRUE(panel);
+            const auto registered = RegisterPerfHudInspector(console.Inspectors());
+            if (!registered)
+                FAIL() << "The performance panel was not registered.";
+            panel = *registered;
             WidgetDef widget;
             widget.id = "perf.hud";
             widget.default_visible = true;
             widget.draw = [&](DeveloperFrameAdapter&) {
                 const auto copy =
-                    console.Inspectors().Read(*panel, static_cast<std::uint64_t>(draws + 1));
+                    console.Inspectors().Read(panel, static_cast<std::uint64_t>(draws + 1));
                 ASSERT_TRUE(copy);
                 EXPECT_EQ(copy->metrics.front().age_frames, 0u);
                 ++draws;
@@ -326,12 +335,12 @@ TEST(InspectionAuthority, OffOpenAndRecordingMatchAtEachSimulationBoundary) {
             EXPECT_NE(before, initial);
             if (mode) {
                 ASSERT_TRUE(
-                    PublishPerfHudInspector(console.Inspectors(), *panel, {0.02, {}, {}, tick}));
+                    PublishPerfHudInspector(console.Inspectors(), panel, {0.02, {}, {}, tick}));
                 DeveloperFrameAdapter adapter;
                 console.Widgets().DrawVisible(adapter, Presentation::ConsolePanel);
                 if (mode == 2) {
                     auto frame = Frame();
-                    frame.hud = console.Inspectors().Read(*panel, tick);
+                    frame.hud = console.Inspectors().Read(panel, tick);
                     ASSERT_TRUE(console.PublishCaptureContext(
                         "game", std::to_string(session.GetSimulationTickCount())));
                     LocalCapture capture;

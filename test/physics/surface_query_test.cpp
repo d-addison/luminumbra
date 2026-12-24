@@ -478,10 +478,10 @@ TEST_P(TerrainEditCollision, LoadedSurfaceHeightFollowsEditsWithoutReadingSaves)
     EXPECT_EQ(world->LoadedSurfaceHeightAt(8, 8), world->GetTerrainHeightAt(8, 8));
     ASSERT_GT(world->EditTerrainVoxel({8, 8, 8}, 4, false, &physics), 0);
     ASSERT_TRUE(world->LoadedSurfaceHeightAt(8, 8));
-    EXPECT_LT(*world->LoadedSurfaceHeightAt(8, 8), 5);
+    EXPECT_LT(world->LoadedSurfaceHeightAt(8, 8).value_or(1.0e9f), 5);
     expect_collision_heights(*world);
     ASSERT_GT(world->EditTerrainVoxel({8, 8, 8}, 6, true, &physics), 0);
-    EXPECT_GT(*world->LoadedSurfaceHeightAt(8, 8), 11);
+    EXPECT_GT(world->LoadedSurfaceHeightAt(8, 8).value_or(-1.0e9f), 11);
     expect_collision_heights(*world);
 
     // Saved edits that nothing has loaded yet: no answer, and no disk read.
@@ -520,7 +520,10 @@ TEST(LoadedSurfaceHeight, IsEmptyWhereAKitRockStands) {
         point.z += 0.25f;
     ASSERT_LT(point.z, 16.0f);
     point.y = world.GetTerrainHeightAt(point.x, point.z);
-    const auto rock = *Luminumbra::World::ChooseRock(point, *shapes);
+    const auto chosen = Luminumbra::World::ChooseRock(point, *shapes);
+    if (!chosen)
+        FAIL() << "No rock stands at this point.";
+    const auto rock = *chosen;
 
     const auto check = [&](bool with_rock) {
         int covered = 0;
@@ -611,8 +614,7 @@ TEST(LoadedSurfaceHeight, IsEmptyOverGeneratedOpeningsUntilTheyAreFilled) {
         fill->sdf_data[i] = static_cast<float>(i / 17 % 17) - 8.5f;
     fill->mark_sdf_loaded_or_edited();
     ASSERT_TRUE(world.adopt_streamed_chunk(fill));
-    ASSERT_TRUE(world.LoadedSurfaceHeightAt(x, z));
-    EXPECT_FLOAT_EQ(*world.LoadedSurfaceHeightAt(x, z), floor_y + 0.5f);
+    EXPECT_FLOAT_EQ(world.LoadedSurfaceHeightAt(x, z).value_or(-1.0e9f), floor_y + 0.5f);
 }
 
 TEST_P(TerrainEditCollision, ColdInventoryAllocatesProjectionSamplesOnlyWhenQueried) {

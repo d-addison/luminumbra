@@ -2,7 +2,13 @@
 #include "../support/SystemConfigVariants.h"
 #include "ai/CreaturePersistence.h"
 #include "ai/ThirstSystem.h"
+#include "components/AlarmComponents.h"
+#include "components/CircadianComponents.h"
 #include "components/InstinctComponents.h"
+#include "components/MigratoryComponents.h"
+#include "components/PackHunterComponents.h"
+#include "components/ScavengerComponent.h"
+#include "components/TerritoryComponents.h"
 #include "core/JobSystem.h"
 #include "foliage/SpeciesRegistry.h"
 #include "simulation/RegionObservation.h"
@@ -530,6 +536,32 @@ TEST(GameSessionCreatures, ActivationBudgetSurvivesReloadAndIgnoresPinOrderAndWo
     ASSERT_NO_FATAL_FAILURE(PopulateInOrder(1, false, one));
     ASSERT_NO_FATAL_FAILURE(PopulateInOrder(2, true, two));
     EXPECT_EQ(one, two);
+}
+
+TEST(GameSessionCreatures, FoundersGetTheBehavioursOfTheirSpecies) {
+    CreatureWorld world;
+    world.founders = Json::array({"deer"});
+    world.limit = 1;
+    ASSERT_NO_FATAL_FAILURE(world.Start(32));
+    auto& registry = world.game.GetRegistry();
+    world.game.PinActiveRegion(origin, true);
+    ASSERT_NO_FATAL_FAILURE(Tick(world.game));
+    const auto owners = registry.view<C::CreatureRegionComponent>();
+    ASSERT_EQ(owners.size(), 1u);
+    const auto entity = *owners.begin();
+    const bool has_prey_behaviours = registry.all_of<C::AlarmComponent,
+                                                     C::CircadianComponent,
+                                                     C::MigratoryComponent,
+                                                     C::TerritoryComponent>(entity);
+    ASSERT_TRUE(has_prey_behaviours);
+    const bool has_predator_behaviours =
+        registry.any_of<C::PackHunterComponent, C::ScavengerComponent>(entity);
+    EXPECT_FALSE(has_predator_behaviours);
+    const auto& home = registry.get<C::TerritoryComponent>(entity);
+    const auto& position = registry.get<C::TransformComponent>(entity).position;
+    EXPECT_EQ(home.established, 1u);
+    EXPECT_EQ(home.home_x, position.x);
+    EXPECT_EQ(home.home_z, position.z);
 }
 
 TEST(GameSessionCreatures, RefusedActivationDoesNotConsumeIdsOrLeaveFounders) {

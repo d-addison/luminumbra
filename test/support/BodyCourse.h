@@ -215,7 +215,7 @@ struct Course {
     BodyRegistry registry;
 
     Course(std::shared_ptr<const BipedPolicy> compiled,
-           BodyState spawn,
+           const BodyState& spawn,
            Obstacles geometry,
            bool reverse = false)
         : policy(std::move(compiled))

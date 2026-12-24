@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -12,6 +13,7 @@
 #include <numbers>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -139,12 +141,26 @@ TEST_F(HeadlessAudioTest, WeatherLoopCyclesLeaveNoVoiceBehind) {
         ASSERT_NO_FATAL_FAILURE(settle());
         EXPECT_EQ(manager.AmbientBedCount(), 0u);
     };
+    // miniaudio frees a finished sound on its own thread, so a count taken right after a
+    // stop can still hold it. Wait until the count has been still for a while.
+    const auto settled = [&] {
+        auto last = harness.Resources();
+        int still = 0;
+        for (int i = 0; i < 1000 && still < 20; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            const auto now = harness.Resources();
+            still = now.allocations == last.allocations ? still + 1 : 0;
+            last = now;
+        }
+        return last;
+    };
     ASSERT_NO_FATAL_FAILURE(storm());
-    const auto after_first = harness.Resources();
-    for (int cycle = 0; cycle < 3; ++cycle) {
+    const auto after_first = settled();
+    // Enough storms that one lost allocation in each stands far above a late free.
+    for (int cycle = 0; cycle < 8; ++cycle) {
         ASSERT_NO_FATAL_FAILURE(storm());
     }
-    const auto after_more = harness.Resources();
+    const auto after_more = settled();
     EXPECT_EQ(after_more.voices, after_first.voices);
     EXPECT_EQ(after_more.nodes, after_first.nodes);
     EXPECT_EQ(after_more.files, after_first.files);

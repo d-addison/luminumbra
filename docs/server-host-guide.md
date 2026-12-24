@@ -14,7 +14,7 @@ server**:
 | Option | Default | Meaning |
 |---|---|---|
 | `--root <path>` | found from the executable | Directory holding `data/`, `res/` and `worlds/` |
-| `--packages <folder>` | — | [Script packages](scripting.md#script-packages) to load. Every player needs the same ones |
+| `--packages <folder>` | — | [Script packages](scripting.md) to load. Every player needs the same ones |
 | `--preset <name>` | `default` | World preset from `worlds/atlas/presets` |
 | `--seed <n>` | `424242` | World seed |
 | `--ticks <n>` | `90` | Simulation ticks to run before exiting |

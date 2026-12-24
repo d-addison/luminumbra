@@ -201,10 +201,10 @@ std::string SaveFormatRegistry::DecodeManifest(std::string_view bytes,
 
 bool SaveFormatRegistry::RegisterMigration(std::uint16_t from_minor,
                                            std::uint16_t to_minor,
-                                           Migration fn) {
+                                           const Migration& fn) {
     if (!fn || to_minor != from_minor + 1 || to_minor > gate_.version.minor)
         return false;
-    return steps_.try_emplace(from_minor, std::move(fn)).second;
+    return steps_.try_emplace(from_minor, fn).second;
 }
 
 std::string SaveFormatRegistry::Validate(SaveArtifact kind, std::string_view bytes) const {

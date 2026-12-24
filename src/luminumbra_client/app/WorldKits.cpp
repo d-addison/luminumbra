@@ -344,11 +344,12 @@ void LoadCaves(const KitBrowser& browser, const Json& role, WorldKitContent& res
                     : name == "wall"  ? World::CaveRole::Wall
                                       : World::CaveRole::Floor;
         const auto part = kit.manifest.parts.find(cave.part);
-        Require(part != kit.manifest.parts.end() && part->second.prop &&
-                    !part->second.lodGlbs.empty() && seen.insert(cave.part).second,
+        const auto* prop =
+            part != kit.manifest.parts.end() && part->second.prop ? &*part->second.prop : nullptr;
+        Require(prop && !part->second.lodGlbs.empty() && seen.insert(cave.part).second,
                 "cave part " + cave.part + " is not a listed-once prop part");
-        Require(std::ranges::find(part->second.prop->sockets, cave.attachment, &KitSocket::name) !=
-                    part->second.prop->sockets.end(),
+        Require(std::ranges::find(prop->sockets, cave.attachment, &KitSocket::name) !=
+                    prop->sockets.end(),
                 "cave part " + cave.part + " has no socket " + cave.attachment);
         const auto unsupported = UnsupportedLod(kit, part->second);
         Require(unsupported.empty(), "cave part " + cave.part + " cannot be shown: " + unsupported);

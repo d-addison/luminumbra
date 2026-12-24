@@ -190,6 +190,16 @@ bool SessionJoinHost::HasFreePlace() const {
 void SessionJoinHost::Admit(Connection& connection) {
     const auto& limits = m_config.limits;
     const auto& link = connection.link;
+    // A starting host finds old connections of players that gave up waiting and dialled again.
+    // They may have just taken places in this Poll, so drop closed members before refusing.
+    if (!HasFreePlace() || Joining() >= limits.joining) {
+        for (auto& [player, member] : m_members) {
+            (void)player;
+            if (member.link)
+                Receive(member);
+        }
+        Sweep();
+    }
     if (!HasFreePlace())
         return Refuse(link, SessionJoinRefusal::Full);
     if (Joining() >= limits.joining)
