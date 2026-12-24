@@ -1128,6 +1128,7 @@ RuntimeCheckpoint::Restore(std::string_view bytes,
                               !stop.stop_requested(),
                           "Checkpoint authority verification failed");
         report.authority_hash = hash;
+        receiver.m_restoredFrom = result->m_directory;
         return result;
     } catch (const std::exception& error) {
         report.error = error.what();

@@ -79,6 +79,21 @@ class PlayTogetherWiring(unittest.TestCase):
         self.in_order(verbs, "HandleVisitVerbs(", "return;", "HandleFarmingVerbs(")
         self.assertRegex(self.main, r"if \(!gameSession\.visiting\(\)\) SpawnDebugGlassPanes\(")
 
+    def test_a_visited_world_looks_like_an_own_one(self):
+        # Animals and cave lights go to the client's scene, never to the visited world.
+        self.assertIn("UpdateVisitedWildlife(g_app.worldDressing.visited, gameSession.scene(), "
+                      "gameSession->GetRegistry(),", self.main)
+        self.assertIn("UpdateCaveFlourishes( g_app, jobSystem, *gameSession, "
+                      "gameSession.scene(), g_camera.get());", self.main)
+        caves = self.main[:self.main.index("UpdateCaveFlourishes(")]
+        self.assertNotIn("visiting()", caves[caves.rindex("if (currentState"):])
+        self.assertIn("pending->wildlife = interactive_play &&", self.main)
+        self.assertIn("const bool interactive_play = normal_play && !gameSession.visiting();",
+                      self.main)
+        # The far terrain reads the session that is shown.
+        far = between(self.main, "active.get(); return session &&", "FenceFarWorldAuthorityReads")
+        self.assertNotIn("own()", far)
+
     def test_quitting_a_visit_does_not_save_it(self):
         visit = between(self.main, 'act == "quit" && gameSession.visiting()',
                         'else if (act == "quit")')

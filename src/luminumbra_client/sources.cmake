@@ -274,6 +274,7 @@ set(CLIENT_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/app/ProcgenPalettes.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/RuntimeStateRecorder.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/EnvironmentalAudioSystem.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/VisitedWildlife.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/WildlifePresentation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/session/SessionCredentials.cpp
     ${CMAKE_CURRENT_LIST_DIR}/session/SessionVisit.cpp

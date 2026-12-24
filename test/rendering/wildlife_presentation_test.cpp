@@ -218,6 +218,55 @@ TEST_F(WildlifePresentation, TheTableDecidesTheCoatWhateverTheSpeciesIsCalled) {
     EXPECT_EQ(WildlifeCoat(root.Path(), "unknown").strength, 0.0f);
 }
 
+// `registry` is the visited world here. Its animals are drawn from copies in `scene`.
+TEST_F(WildlifePresentation, AVisitedWorldKeepsItsAnimalsAndShowsCopies) {
+    entt::registry scene;
+    VisitedAnimals visited;
+    const auto animal = AddCreature();
+    const auto draw = [&] {
+        UpdateVisitedWildlife(visited, scene, registry, &species, library, kFrame, Vec3(0.0f));
+    };
+    draw();
+    ASSERT_EQ(visited.copies.size(), 1u);
+    auto shown = scene.view<C::SkinnedMeshComponent, C::TransformComponent>();
+    ASSERT_NE(shown.begin(), shown.end());
+    const auto copy = *shown.begin();
+    EXPECT_EQ(scene.get<C::TransformComponent>(copy).position, Vec3(4.0f, 2.0f, 6.0f));
+
+    registry.get<C::TransformComponent>(animal).position = Vec3(5.0f, 2.0f, 6.0f);
+    draw();
+    EXPECT_EQ(scene.get<C::TransformComponent>(copy).position, Vec3(5.0f, 2.0f, 6.0f));
+
+    registry.emplace<C::CreatureCoarseComponent>(animal).tier = C::CreatureTier::Coarse;
+    draw();
+    EXPECT_FALSE(scene.all_of<C::SkinnedMeshComponent>(copy)) << "too far away to be drawn";
+    registry.remove<C::CreatureCoarseComponent>(animal);
+    draw();
+    EXPECT_TRUE(scene.all_of<C::SkinnedMeshComponent>(copy));
+
+    // The world got nothing from being drawn.
+    EXPECT_TRUE(registry.view<C::SkinnedMeshComponent>().empty());
+    EXPECT_TRUE(registry.view<AnimationPlayerComponent>().empty());
+    EXPECT_TRUE(registry.view<C::CreatureRegionComponent>().empty());
+    EXPECT_EQ(registry.view<C::CreatureComponent>().size(), 1u);
+
+    registry.destroy(animal);
+    draw();
+    EXPECT_EQ(visited.copies.size(), 0u);
+    EXPECT_FALSE(scene.valid(copy));
+}
+
+TEST_F(WildlifePresentation, AVisitedWorldWithoutSpeciesOrModelsShowsNoAnimals) {
+    entt::registry scene;
+    VisitedAnimals visited;
+    AddCreature();
+    UpdateVisitedWildlife(visited, scene, registry, nullptr, library, kFrame, Vec3(0.0f));
+    UpdateVisitedWildlife(
+        visited, scene, registry, &species, WildlifeLibrary{}, kFrame, Vec3(0.0f));
+    EXPECT_EQ(visited.copies.size(), 0u);
+    EXPECT_TRUE(scene.view<C::CreatureComponent>().empty());
+}
+
 TEST_F(WildlifePresentation, AMissingModelFileLeavesTheLibraryEmpty) {
     auto text = nlohmann::json::parse(TableText());
     text["models"]["grovestrider"]["walk_clip"] = "data/models/creatures/missing.lanim";

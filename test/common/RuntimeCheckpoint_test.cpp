@@ -5,7 +5,9 @@
 #include "luminumbra_common/fields/EnergyFieldState.h"
 #include "luminumbra_common/game/RuntimeCheckpoint.h"
 #include "luminumbra_common/net/ServerDiscovery.h"
+#include "luminumbra_common/persistence/WorldSaveService.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
+#include "luminumbra_common/world/FarWorldAuthorityProducer.h"
 
 #include <gtest/gtest.h>
 
@@ -26,6 +28,7 @@
 namespace {
 namespace P = Luminumbra::Persistence;
 namespace Support = Luminumbra::TestSupport;
+namespace World = Luminumbra::World;
 using Luminumbra::Vec3;
 using Luminumbra::world::GameSession;
 using Luminumbra::world::OwnerContinuationOptions;
@@ -170,6 +173,42 @@ protected:
         ASSERT_NO_FATAL_FAILURE(Continue(session, hashes));
     }
 };
+
+TEST_F(RuntimeCheckpointTest, ARestoredWorldShowsItsFarTerrainWithoutChangingIt) {
+    const World::FarWorldAuthorityConfig config{
+        {512, 1048576, 64, std::make_shared<World::FarVolumeMemoryPool>(64u * 1024u * 1024u)},
+        {{64, 128, 256, 256, 4194304, 16777216, 4194304, 16777216, 131072},
+         4,
+         {[](const void*) noexcept -> std::uint64_t { return 0; }, nullptr, 1}}};
+    std::string error;
+    auto host = Fresh();
+    host->SetReplicatedSimulationAnchors({});
+    ASSERT_NO_FATAL_FAILURE(Advance(*host));
+    // A temporary world has no saved terrain that the capture could read.
+    EXPECT_FALSE(host->EnableFarWorldAuthorityProducer(config, error));
+
+    RuntimeCheckpointReport report;
+    const auto frozen = RuntimeCheckpoint::Capture(*host, report);
+    ASSERT_TRUE(frozen) << report.error;
+    std::string bytes;
+    ASSERT_TRUE(frozen->Encode(bytes, report)) << report.error;
+    auto world = RuntimeCheckpoint::Restore(bytes, Fresh(), root.path(), report);
+    ASSERT_TRUE(world) << report.error;
+    auto& visited = world->session();
+    ASSERT_TRUE(visited.EnableFarWorldAuthorityProducer(config, error)) << error;
+    auto* producer = visited.GetFarWorldAuthorityProducer();
+    ASSERT_NE(producer, nullptr);
+    const std::array<P::WorldSaveService::AuthorityWindow, 1> windows{{{0, 0, 0, 0}}};
+    ASSERT_TRUE(producer->request_capture(windows));
+    for (int tick = 0; tick < 10; ++tick) {
+        ASSERT_NO_FATAL_FAILURE(Advance(*host));
+        ASSERT_NO_FATAL_FAILURE(Advance(visited));
+        visited.PumpFarWorldAuthorityCapture();
+        EXPECT_EQ(Hash(visited), Hash(*host)) << "tick " << tick;
+    }
+    EXPECT_TRUE(producer->capture_status().latest_ready)
+        << static_cast<int>(producer->capture_status().error);
+}
 
 TEST_F(RuntimeCheckpointTest, PopulatedWetContinuation) {
     std::string bytes, expected, actual;

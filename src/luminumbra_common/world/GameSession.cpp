@@ -4570,6 +4570,7 @@ bool GameSession::AdoptCreatedWorld(WorldPreparation& prepared,
     m_metadata = std::move(metadata);
     m_numericSeed = m_metadata.resolvedSeed;
     m_transientWorld = transient;
+    m_restoredFrom.clear();
     m_physicsSystem = std::make_unique<Systems::PhysicsSystem>();
     m_physicsSystem->startup();
 
@@ -7793,7 +7794,8 @@ StartOuterSave(const fs::path& save_dir, std::uint64_t tick, const std::optional
 bool GameSession::EnableFarWorldAuthorityProducer(const World::FarWorldAuthorityConfig& config,
                                                   std::string& error) {
     error.clear();
-    if (!m_worldUsable || !m_worldSystem || m_transientWorld || !IsSimulationTickBoundary()) {
+    if (!m_worldUsable || !m_worldSystem || FarWorldSourceDirectory().empty() ||
+        !IsSimulationTickBoundary()) {
         error = "Source capture requires a saved world at an owner boundary.";
         return false;
     }
@@ -7827,7 +7829,8 @@ bool GameSession::EnableFarWorldAuthorityProducer(const World::FarWorldAuthority
         m_worldSystem->quiesce_streaming_jobs_for_save();
         bool admitted = false;
         RunWorkerBoundary(m_jobSystem, "far-source-admit", [&] {
-            admitted = candidate->admit_saved_source(GetWorldSaveDir(), config.capture.read, error);
+            admitted = candidate->admit_saved_source(
+                FarWorldSourceDirectory(), config.capture.read, error);
         });
         if (!admitted) {
             return false;
@@ -7887,8 +7890,8 @@ bool GameSession::PumpFarWorldAuthorityCapture(bool prepare_only, bool* stream_w
         bool refreshed = false;
         try {
             RunWorkerBoundary(m_jobSystem, "far-source-refresh", [&] {
-                refreshed =
-                    m_farWorldAuthorityProducer->refresh_saved_source(GetWorldSaveDir(), error);
+                refreshed = m_farWorldAuthorityProducer->refresh_saved_source(
+                    FarWorldSourceDirectory(), error);
             });
         } catch (const std::exception& failure) {
             LUMINUMBRA_CORE_ERROR("Source refresh refused: {}", failure.what());

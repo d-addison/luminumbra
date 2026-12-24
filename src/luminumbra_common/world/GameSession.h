@@ -346,9 +346,9 @@ public:
         return m_worldRevision;
     }
 
-    // Explicit owner-thread opt-in for bounded source capture. No play path
-    // enables this service. Attachment refuses unpublished streaming work;
-    // successful world replacement retires the binding.
+    // Explicit owner-thread opt-in for bounded source capture. A transient world
+    // needs the directory of the checkpoint that it was restored from. Attachment refuses
+    // unpublished streaming work; successful world replacement retires the binding.
     bool EnableFarWorldAuthorityProducer(const World::FarWorldAuthorityConfig& config,
                                          std::string& error);
     World::FarWorldAuthorityProducer* GetFarWorldAuthorityProducer();
@@ -1283,6 +1283,11 @@ private:
     std::shared_ptr<World::FarWorldAuthorityProducer> m_farWorldAuthorityProducer;
     std::uint64_t m_farWorldBindingEpoch = 0;
     bool m_farWorldSourceNeedsRefresh = false;
+    // The world's own save, or the scratch directory that a restored copy was read from.
+    [[nodiscard]] std::filesystem::path FarWorldSourceDirectory() const {
+        return m_transientWorld ? m_restoredFrom : GetWorldSaveDir();
+    }
+    std::filesystem::path m_restoredFrom;
     luminumbra::simulation::SimBudgetTelemetry m_simBudgetTelemetry;
     Systems::DestructionSystem m_destruction;
     entt::registry m_registry;

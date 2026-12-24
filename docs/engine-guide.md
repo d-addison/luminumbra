@@ -721,6 +721,30 @@ are not resolved.
   world, so it changes no hash. Sounds wait for the host. Digging,
   filling, planting and tending work as at home. The Grab, Throw, Reload and Melee bindings
   pick up, throw, choose a carried item and strike. When the host refuses an action, the player reads why.
+- A visited world looks like one of your own. The animals are the host's: every guest simulates
+  the same ones, and `UpdateVisitedWildlife` draws copies of them in the client's scene. Caves are lit
+  there too. The far terrain reads the checkpoint that the guest started from, plus the chunks
+  that are loaded now. Not shown yet: scent trails, and props that only the client places.
+
+##### Hosting simulates the world twice {#hosting-simulates-twice}
+
+A hosting client is a guest of the host inside its own process, so the world exists twice: about
+twice the memory for the loaded world, and twice the time for each tick. This is deliberate for
+now, because the host then treats every player alike. To simulate it once:
+
+1. The client shows the host's own `GameSession`. The host ticks on its own thread, so each reader
+   on the frame thread (meshes, collisions, far terrain, animals, sounds) needs a committed
+   snapshot, or the tick has to move to the frame thread at a point where nothing reads.
+2. The hosting player gets a place in `SessionPlayers` without a link. Its commands enter the same
+   sealed tick input, so checks for reach, ownership and rate stay the same.
+3. Everything that `SessionGuest` gives the view needs a source on the host: the roster, the
+   forecast, refused actions and the received ticks.
+4. Pausing, leaving and saving act on the one world. Today the visit can be dropped alone.
+5. The per-tick hash comparison with the own guest goes away. It finds differences between host and
+   guest early, so a test or a debug mode has to replace it.
+
+Proof needed: equal hashes of the host with and without the direct view, a remote guest that stays
+equal to it, and measured tick time and memory before and after.
 
 #### Reconnecting lockstep peers {#lockstep-reconnect}
 

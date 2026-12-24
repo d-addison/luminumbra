@@ -2926,8 +2926,8 @@ int main(int argc, char* argv[]) {
         // systems.json defaults to Ladder; enabled:false explicitly requests Legacy.
         renderPipeline.set_far_world_mode(Luminumbra::Rendering::RequestedFarWorldMode(
             g_systemConfig.enabled(luminumbra::core::SysKey::RenderFarWorldLadder)));
-        // The producer serves the client's own session. A visited world draws the plain
-        // horizon, because the capture would add work to a session that a host decides.
+        // The producer serves the shown session, also a visited one: capturing reads the world
+        // and may wait for its jobs, but changes nothing that the host decides.
         if (g_systemConfig.enabled(luminumbra::core::SysKey::RenderFarWorldLadder)) {
             const Luminumbra::Rendering::RenderPipeline::FarSessionHost far_session_host{
                 .context = &gameSession,
@@ -2935,8 +2935,8 @@ int main(int argc, char* argv[]) {
                     [](void* context, const Luminumbra::Systems::SHIELD_WorldSystem& world) {
                         const auto& active =
                             *static_cast<Luminumbra::Client::ActiveSession*>(context);
-                        auto* session = active.own();
-                        return !active.visiting() && session->GetWorldSystem() == &world &&
+                        auto* session = active.get();
+                        return session && session->GetWorldSystem() == &world &&
                                session->IsSimulationTickBoundary();
                     },
                 .attach =
@@ -2945,8 +2945,7 @@ int main(int argc, char* argv[]) {
                        std::string& error,
                        std::shared_ptr<Luminumbra::World::FarWorldAuthorityProducer>& producer,
                        std::shared_ptr<const Luminumbra::Systems::SHIELD_WorldSystem>& world) {
-                        auto& session =
-                            *static_cast<Luminumbra::Client::ActiveSession*>(context)->own();
+                        auto& session = **static_cast<Luminumbra::Client::ActiveSession*>(context);
                         if (!session.EnableFarWorldAuthorityProducer(config, error))
                             return false;
                         const auto binding = session.AcquireFarWorldCaptureBinding();
@@ -2956,15 +2955,13 @@ int main(int argc, char* argv[]) {
                     },
                 .prepare =
                     [](void* context, bool& stream_wait_requested) {
-                        return static_cast<Luminumbra::Client::ActiveSession*>(context)
-                            ->own()
+                        return (*static_cast<Luminumbra::Client::ActiveSession*>(context))
                             ->PumpFarWorldAuthorityCapture(
                                 /*prepare_only=*/true, &stream_wait_requested);
                     },
                 .fence =
                     [](void* context, bool paused) {
-                        static_cast<Luminumbra::Client::ActiveSession*>(context)
-                            ->own()
+                        (*static_cast<Luminumbra::Client::ActiveSession*>(context))
                             ->FenceFarWorldAuthorityReads(paused);
                     },
                 .benchmark_warmup =
@@ -6469,6 +6466,15 @@ int main(int argc, char* argv[]) {
         if (currentState != GameState::IN_GAME)
             renderPipeline.small_fauna()->set_enabled(false);
 
+        // One-time world-entry flourishes: the background doline/cave scan,
+        // --debug-goto framing, and the lumin-crystal consume
+        // (app/CaveFlourishes.cpp).
+        if (currentState == GameState::IN_GAME && !g_app.hud.paused && !scenario_config.active() &&
+            gameSession) {
+            UpdateCaveFlourishes(
+                g_app, jobSystem, *gameSession, gameSession.scene(), g_camera.get());
+        }
+
         // mirror each forager's authoritative grid cell -> a world transform so the
         // colony has live positions, and a 10 s delivery-count heartbeat proving the double-bridge
         // actually forages in the live world (deliveries accrue => ants are completing trips).
@@ -6476,11 +6482,6 @@ int main(int argc, char* argv[]) {
             gameSession && !gameSession.visiting()) {
             auto& freg = gameSession->GetRegistry();
             auto* fws = gameSession->GetWorldSystem();
-            // One-time world-entry flourishes: the background doline/cave scan,
-            // --debug-goto framing, and the lumin-crystal consume
-            // (app/CaveFlourishes.cpp).
-            UpdateCaveFlourishes(g_app, jobSystem, *gameSession, g_camera.get());
-
             auto fgview = freg.view<Luminumbra::Components::ForagerComponent,
                                     Luminumbra::Components::TransformComponent>();
             std::uint32_t totalDeliveries = 0;
@@ -6709,6 +6710,16 @@ int main(int argc, char* argv[]) {
                         own ? std::optional(own->ledger.state().key) : std::nullopt,
                         deltaTime,
                         static_cast<float>(gameSession->GetSimulationClock().fixed_dt()));
+                    if (g_app.worldDressing.visitedWildlife) {
+                        UpdateVisitedWildlife(g_app.worldDressing.visited,
+                                              gameSession.scene(),
+                                              gameSession->GetRegistry(),
+                                              gameSession->GetSpeciesTable(),
+                                              g_app.worldDressing.wildlife,
+                                              deltaTime,
+                                              g_camera->Position,
+                                              &g_app.worldDressing.wildlifeContacts);
+                    }
                     break;
                 }
                 // Prepare before the local character driver as well as the rigid-body
@@ -7243,23 +7254,28 @@ int main(int argc, char* argv[]) {
                                  .timelapse_creatures = g_app.capture.timelapse_creatures,
                                  .timelapse_frames = g_app.capture.timelapse_frames,
                                  .timelapse_living = g_app.capture.timelapse_living});
-                        const bool interactive_play =
-                            !gameSession.visiting() &&
+                        const bool normal_play =
                             g_app.capture.feature_policy
                                 .Apply(CaptureGameplayFeatures{.ambient_animals =
                                                                    legacy_interactive_play},
                                        scenario_config.no_ui)
                                 .ambient_animals;
+                        const bool interactive_play = normal_play && !gameSession.visiting();
                         auto pending = std::make_shared<WorldDressingPending>();
                         pending->world = ws;
                         pending->sun_toward = sunToward;
                         pending->synchronous = CompleteWorldDressing(g_app, scenario_config);
                         pending->wildlife =
                             interactive_play && g_app.hud.game->creatureSpecies.size() > 0;
+                        // A visited world has its own animals. They are only drawn.
+                        g_app.worldDressing.visitedWildlife =
+                            normal_play && gameSession.visiting() &&
+                            g_app.hud.game->creatureSpecies.size() > 0;
                         g_app.worldDressing.ambientWildlife = pending->wildlife;
                         // One-time model load (file IO — never the slow part). Failure costs
                         // the drawing, never the animals themselves.
-                        if (pending->wildlife && g_app.worldDressing.wildlife.empty()) {
+                        if ((pending->wildlife || g_app.worldDressing.visitedWildlife) &&
+                            g_app.worldDressing.wildlife.empty()) {
                             // Living animals point into the library: load it only once.
                             auto& library = g_app.worldDressing.wildlife;
                             std::vector<std::string> errors;
