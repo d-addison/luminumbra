@@ -450,6 +450,11 @@ public:
     // have their own sub-hashes in the composite world hash.
     Persistence::WorldStreamingStateSubHashes ComputeWorldSubHashes();
 
+    // The entities sub-hash of the state that a save carries. It leaves out the contacts of
+    // the last body step: they are a result of that tick, the next tick does not read them,
+    // and a world that was just loaded has none.
+    std::string ComputeSavedEntitiesHash();
+
     //  replay checkpoint capture: computes the top-level world_hash AND
     // the per-system sub-hashes from a SINGLE quiesce + chunk snapshot (instead
     // of two independent snapshots via ComputeWorldHash + ComputeWorldSubHashes).
