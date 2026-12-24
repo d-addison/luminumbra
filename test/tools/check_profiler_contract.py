@@ -20,6 +20,13 @@ def require(condition, message):
         raise AssertionError(message)
 
 
+def links_profiler_publicly(cmake):
+    # Only names between PUBLIC and the next scope keyword are public links.
+    code = re.sub(r"#[^\n]*", "", cmake)
+    return re.search(r"target_link_libraries\(luminumbra_engine PUBLIC\s"
+                     r"(?:(?!\b(?:PRIVATE|INTERFACE)\b)[^()])*\bluminumbra_profiler\b", code) is not None
+
+
 def check_configuration():
     cmake = read("cmake/tracy.cmake")
     code = re.sub(r"(?m)#.*$", "", cmake)
@@ -56,8 +63,16 @@ def check_configuration():
     require(any(p["name"] == "profile" and p["configurePreset"] == "profile"
                 for p in presets["buildPresets"]), "Missing profile build preset")
     common = read("src/luminumbra_common/CMakeLists.txt")
-    require(re.search(r"target_link_libraries\(luminumbra_engine PUBLIC\s[^()]*\bluminumbra_profiler\b", common),
+    require(links_profiler_publicly(common),
             "Common worker code and public headers must share the profile definition")
+    # The check must notice a removed, private or commented-out link.
+    link = re.compile(r"(target_link_libraries\(luminumbra_engine PUBLIC\s[^()]*?)\bluminumbra_profiler\b")
+    for name, replacement in (("removed", r"\1"), ("private", r"\1PRIVATE luminumbra_profiler PUBLIC"),
+                              ("interface", r"\1INTERFACE luminumbra_profiler PUBLIC"),
+                              ("commented", r"\1# luminumbra_profiler")):
+        changed, count = link.subn(replacement, common, count=1)
+        require(count == 1 and not links_profiler_publicly(changed),
+                f"Profiler link check must refuse a {name} link")
 
 
 def check_pix_markers():
