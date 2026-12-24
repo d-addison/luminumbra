@@ -2373,6 +2373,9 @@ bool LockstepSession::PumpResume() {
     auto& resume = *m_resume;
     if (!resume.link)
         return false;
+    if (!resume.key)
+        return RefuseResume("this session has no key");
+    const auto& key = *resume.key;
     // A refused send on an open link is tried again with the next call.
     if (!resume.request_sent)
         resume.request_sent = resume.link->SendFrame(EncodeLockstepResumeRequest(resume.mine));
@@ -2392,14 +2395,14 @@ bool LockstepSession::PumpResume() {
         }
         SessionProof proof;
         if (!DecodeLockstepResumeProof(frame, proof) ||
-            !SameProof(proof, ProveLockstepResume(*resume.key, *resume.peer, resume.mine)))
+            !SameProof(proof, ProveLockstepResume(key, *resume.peer, resume.mine)))
             return RefuseResume("the peer does not know the key of this session");
         resume.peer_proven = true;
     }
     if (resume.request_sent && resume.peer && !resume.proof_sent)
         resume.proof_sent = resume.link->SendFrame(
-            EncodeLockstepResumeProof(ProveLockstepResume(*resume.key, resume.mine, *resume.peer)));
-    if (!resume.peer_proven || !resume.proof_sent) {
+            EncodeLockstepResumeProof(ProveLockstepResume(key, resume.mine, *resume.peer)));
+    if (!resume.peer || !resume.peer_proven || !resume.proof_sent) {
         // Checked after the receive, so a last answer on a closed link still counts.
         return resume.link->IsPeerConnected() ? false
                                               : RefuseResume("the new link closed too early");

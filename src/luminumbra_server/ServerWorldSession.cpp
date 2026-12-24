@@ -62,6 +62,10 @@ bool ServerWorldRunner::PrepareSession() {
 }
 
 bool ServerWorldRunner::OpenHostSession() {
+    if (!m_config.session_host) {
+        m_bootError = "This server is not configured to host a session";
+        return false;
+    }
     const auto own = static_cast<std::size_t>(m_config.avatar_count);
     const auto saved = m_avatars.size();
     if (!m_parts->players.AdoptHost(*m_session, m_avatars, own)) {
@@ -115,7 +119,7 @@ Net::SessionJoinStatus ServerWorldRunner::SessionStatus() const {
 }
 
 Net::ServerPopulation ServerWorldRunner::SessionPopulation() const {
-    if (!HostsSession())
+    if (!HostsSession() || !m_config.session_host)
         return {};
     const auto status = SessionStatus();
     const auto own = static_cast<std::uint32_t>(m_spawnedAvatarCount);

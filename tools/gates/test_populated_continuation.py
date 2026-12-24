@@ -117,8 +117,9 @@ class FoundedPopulation(unittest.TestCase):
     """Run the same producer with an authored founder list instead of its fixed roster."""
 
     def test_founders_travel_and_change_tier_across_reload(self):
-        # Two host stays of 900 ticks. The reload falls inside the first one.
-        ticks = 1200
+        # The host stays 900 ticks, leaves for 900 and comes back. Animals near it
+        # demote when it leaves, are saved while away and promote on its return.
+        ticks = 2100
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "root"
             shutil.copytree(ROOT / "data/common", root / "data/common")

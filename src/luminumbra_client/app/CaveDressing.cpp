@@ -190,9 +190,11 @@ Cluster Bind(const World::CaveRoute& route,
              const std::string& instance) {
     const auto part = kitjson::Id(row, "part");
     const auto item = kit.parts.find(part);
-    Require(item != kit.parts.end() && item->second.prop && !item->second.lodGlbs.empty(),
-            "missing cave prop");
-    const auto& prop = *item->second.prop;
+    Require(item != kit.parts.end() && !item->second.lodGlbs.empty(), "missing cave prop");
+    const auto& found = item->second.prop;
+    if (!found)
+        throw std::invalid_argument("missing cave prop");
+    const auto& prop = *found;
     const auto socket =
         std::ranges::find(prop.sockets, kitjson::Id(row, "attachment"), &KitSocket::name);
     Require(socket != prop.sockets.end(), "missing cave attachment");
@@ -264,7 +266,6 @@ std::shared_ptr<const CaveDressing> FitCaveDressing(std::shared_ptr<const World:
     std::map<std::string, const Json*> ordered;
     std::set<std::pair<std::size_t, World::CaveRole>> used;
     auto result = std::make_shared<CaveDressing>();
-    result->route = route;
     for (const auto& row : rows) {
         kitjson::FieldsOptional(
             row,
@@ -286,6 +287,7 @@ std::shared_ptr<const CaveDressing> FitCaveDressing(std::shared_ptr<const World:
         if (result->clusters.size() < kVisibleCaveClusters)
             result->clusters.push_back(std::move(cluster));
     }
+    result->route = std::move(route);
     return result;
 } catch (const Json::exception& e) {
     throw std::invalid_argument(e.what());

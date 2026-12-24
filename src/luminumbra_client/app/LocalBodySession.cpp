@@ -210,7 +210,7 @@ void LocalBodySession::AfterTick(std::uint64_t) {
     if (!entry)
         return;
     const auto& state = entry->ledger.state();
-    m_previous = state.tick == m_current.tick + 1 ? std::move(m_current) : state;
+    m_previous = state.tick == m_current.tick + 1 ? m_current : state;
     m_current = state;
     auto heard = m_timeline.Observe({&m_current, 1});
     m_sounds.play.insert(m_sounds.play.end(), heard.play.begin(), heard.play.end());

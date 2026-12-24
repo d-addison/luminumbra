@@ -2166,7 +2166,8 @@ TEST(RenderSmokeTest, RenderHealthGateEmitsAnalysisArtifact) {
         header.find("RenderResourceRegistryStats") != std::string::npos &&
         header.find("get_resource_registry_stats") != std::string::npos &&
         source.find("empty_after_shutdown") != std::string::npos &&
-        source.find("using Rhi::Gl::label_gl_object;") != std::string::npos;
+        ReadSourceFile(SourceRoot() / "src/luminumbra_client/rendering/passes/PassGlHelpers.h")
+                .find("using Rhi::Gl::label_gl_object;") != std::string::npos;
     const auto textures =
         ReadSourceFile(SourceRoot() / "src/luminumbra_client/rendering/rhi/gl/SceneTextures.cpp");
     const bool terrain_materials_present =

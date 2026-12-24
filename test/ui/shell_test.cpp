@@ -45,6 +45,9 @@ void CheckSchema(const std::vector<UI::Parameter>& schema) {
             if (!p.choices.empty()) {
                 EXPECT_FALSE(p.Parse("invalid choice"));
             }
+            // A setting with one supported choice has nothing to change to.
+            if (p.choices.size() == 1)
+                continue;
         }
         UI::Edits edits;
         ASSERT_TRUE(edits.Set(p, value, replacement));

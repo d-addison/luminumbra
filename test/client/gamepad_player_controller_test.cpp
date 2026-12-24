@@ -257,10 +257,24 @@ TEST_F(GamepadPlayerController, CapturedInputNeverReachesThePlayerOrReplaysAfter
     EXPECT_EQ(player->GetPosition(), start);
     EXPECT_EQ(planted, 0u);
 
+    // The detached camera never plants, so repeat the capture with the body in control.
+    player->ApplyGamepadFrame(Pressed(InputAction::ToggleNoclip), 0.016);
+    ASSERT_FALSE(player->Detached());
     backend.state.axes[static_cast<std::size_t>(GamepadAxis::LeftY)] = 0.0f;
-    backend.state.buttons.reset(static_cast<std::size_t>(GamepadButton::A));
+    const auto a = static_cast<std::size_t>(GamepadButton::A);
+    backend.state.buttons.reset(a);
     step(0.1f);
-    backend.state.buttons.set(static_cast<std::size_t>(GamepadButton::A));
+    router.SetOwnership(capture);
+    backend.state.buttons.set(a);
+    step(0.1f);
+    EXPECT_EQ(planted, 0u);
+    router.SetOwnership(world);
+    step(0.1f);
+    EXPECT_EQ(planted, 0u);
+
+    backend.state.buttons.reset(a);
+    step(0.1f);
+    backend.state.buttons.set(a);
     step(0.1f);
     EXPECT_EQ(planted, 1u);
 }

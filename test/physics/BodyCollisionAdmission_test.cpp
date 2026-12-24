@@ -1316,7 +1316,10 @@ TEST(KitRocks, EveryProxyShapeBecomesASolid) {
         column.rocks = rocks;
         const auto shape = PhysicsSystem::build_terrain_shape(column);
         ASSERT_FALSE(shape.HasError());
-        EXPECT_NEAR(shape.Get()->GetLocalBounds().mMax.GetY(), tops[i], 0.06f);
+        // Jolt's local bounds are relative to the center of mass.
+        const auto& solid = *shape.Get();
+        EXPECT_NEAR(
+            solid.GetCenterOfMass().GetY() + solid.GetLocalBounds().mMax.GetY(), tops[i], 0.06f);
         const auto box = body::BoxOf(solids[i]);
         EXPECT_NEAR(box.center.y + box.half_extents.y, tops[i], 1e-5f);
     }
