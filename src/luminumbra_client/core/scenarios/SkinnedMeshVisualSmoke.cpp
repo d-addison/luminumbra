@@ -281,7 +281,7 @@ SkinnedMeshVisualTarget SpawnSkinnedMeshVisualEntity(Luminumbra::world::GameSess
     luminumbra::ai::CreatureSpeciesRegistry row_species;
     {
         std::vector<std::string> _sp_errs;
-        row_species.LoadFromDirectory(root_dir / "data" / "common" / "creatures" / "species",
+        row_species.LoadFromDirectory(root_dir / "data" / game_session->ContentRoots().species,
                                       _sp_errs);
     }
     for (int i = 0; i < n; ++i) {

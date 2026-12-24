@@ -100,6 +100,7 @@ class PackageTests(unittest.TestCase):
     # Content the game package is taking over. Runtime discovery must not depend on it,
     # or the content could never leave the engine tree.
     GAME_OWNED_PREFIXES = ("data/audio/", "data/common/foliage/", "data/common/creatures/",
+                           "data/common/game/",
                            "data/common/structures/", "data/models/", "data/textures/",
                            "data/ui/")
 

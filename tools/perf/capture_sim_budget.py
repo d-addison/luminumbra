@@ -95,11 +95,16 @@ def validate_work_items(work: Any, ticks: int) -> None:
 
 
 def shipping_simulation_gates() -> tuple[str, ...]:
-    """Use the shipping systems document, ignoring its explanatory comment entries."""
-    path = resolve_reference(Path(__file__).resolve().parents[2] / "data/common", "systems.json")
+    """Use the engine's and the game's shipping documents, ignoring comment entries."""
+    common = Path(__file__).resolve().parents[2] / "data/common"
+    path = resolve_reference(common, "systems.json")
     systems = json.loads(read_text(path.parent, path, encoding="utf-8-sig"))
-    return tuple(sorted(name for name, gate in systems["sim"].items()
-                        if isinstance(gate, dict) and "enabled" in gate))
+    path = resolve_reference(common, "game/systems.json")
+    game = json.loads(read_text(path.parent, path, encoding="utf-8-sig"))
+    # The game's file only tunes: a gate it names is on unless the engine's file turns it off.
+    return tuple(sorted({name for name, gate in systems["sim"].items()
+                         if isinstance(gate, dict) and "enabled" in gate} |
+                        {name for name, gate in game["sim"].items() if isinstance(gate, dict)}))
 
 
 def validate_smoke_identity(data: dict[str, Any], preset: str, seed: str, ticks: int) -> None:

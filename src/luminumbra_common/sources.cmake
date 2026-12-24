@@ -251,6 +251,7 @@ set(COMMON_ENGINE_SOURCES
 # Game policy compiled into luminumbra_common on top of the engine.
 set(COMMON_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/ai/CreaturePersistence.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/ComposedPackage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/ItemCatalogue.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/BodyItemProfile.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/BipedRoster.cpp

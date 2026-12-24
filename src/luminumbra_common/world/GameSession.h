@@ -619,6 +619,15 @@ public:
     // ApplySystemConfig value, so call that first. A bad file, or a call while a world is
     // open, is refused and changes nothing.
     [[nodiscard]] bool SetGamePackage(const GamePackage& package, std::string& error);
+    // The composed game: data/common/game/systems.json and the game's content folders below a
+    // runtime root. A root without that file has no configuration layer.
+    [[nodiscard]] static GamePackage ComposedPackage(const std::filesystem::path& runtime_root);
+    // Configure the session as the composed game, before its world opens: the runtime defaults,
+    // then the game's layer. An explicit `systems` snapshot is already complete and replaces
+    // both. Returns false with an error when the game's file is refused.
+    [[nodiscard]] bool RegisterComposedGame(const std::filesystem::path& runtime_root,
+                                            const luminumbra::core::SystemConfig* systems,
+                                            std::string& error);
     [[nodiscard]] const WorldgenContentRoots& ContentRoots() const {
         return m_contentRoots;
     }

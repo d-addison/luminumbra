@@ -469,7 +469,10 @@ class PathGateTests(unittest.TestCase):
             result = unittest.TestResult()
             suite.run(result)
         self.assertEqual(result.errors + result.failures, [])
-        self.assertEqual(reads.call_count, 1)
+        # One read each for the engine's document and the game's.
+        self.assertEqual([Path(call.args[1]).relative_to(ROOT).as_posix()
+                          for call in reads.call_args_list],
+                         ["data/common/systems.json", "data/common/game/systems.json"])
 
     def test_neutrality_partitions_cover_the_original_case_matrix(self):
         sys.path.insert(0, str(ROOT / "tools/perf"))

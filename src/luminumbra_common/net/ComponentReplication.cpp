@@ -137,8 +137,18 @@ void ComponentSender::FrameSent(std::size_t frame_bytes) {
 
 void ComponentReceiver::Receive(const std::vector<std::uint8_t>& frame) {
     std::vector<std::uint8_t> packet;
-    if (!m_error.empty() || !DecodeComponentFrame(frame, m_partial, packet))
+    if (!m_error.empty())
         return;
+    const auto held = m_partial.size();
+    if (!DecodeComponentFrame(frame, m_partial, packet)) {
+        // Every slice before the last adds bytes. Delivery is reliable, so a slice that
+        // does not fit will never be repaired.
+        if (m_partial.size() <= held) {
+            m_partial = {};
+            m_error = "Component replication refused: malformed or oversized slice";
+        }
+        return;
+    }
     std::string error;
     if (!Apply(packet, error))
         m_error = "Component replication refused: " + error;

@@ -352,7 +352,7 @@ CreatureSliceScene SpawnCreatureSliceScene(Luminumbra::world::GameSession* game_
         {
             luminumbra::ai::CreatureSpeciesRegistry _sp_reg;
             std::vector<std::string> _sp_errs;
-            _sp_reg.LoadFromDirectory(root_dir / "data" / "common" / "creatures" / "species",
+            _sp_reg.LoadFromDirectory(root_dir / "data" / game_session->ContentRoots().species,
                                       _sp_errs);
             if (const auto* sp = _sp_reg.FindByName(scene.archetype_name)) {
                 mesh_component.tintR = sp->base_color[0];

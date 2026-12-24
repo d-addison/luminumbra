@@ -2447,6 +2447,15 @@ int main(int argc, char* argv[]) {
         // Retain player settings and their load report, including Recovery save protection.
         g_systemConfig.ReplaceSystemsFrom(*scenario_config.systems_config_override);
     }
+    // The game's layer goes over the runtime defaults. An explicit configuration is complete.
+    auto game_package = Luminumbra::world::GameSession::ComposedPackage(root_dir);
+    if (scenario_config.systems_config_override)
+        game_package.config.clear();
+    if (std::string package_error;
+        !game_package.config.empty() &&
+        !g_systemConfig.ApplyGamePackage(game_package.config, package_error)) {
+        return refuse_verdict_run(package_error);
+    }
 
     // The window is always created windowed, then ApplyWindowMode moves it to the chosen mode.
     auto startup_window_mode = scenario_config.window_mode;
@@ -2696,6 +2705,11 @@ int main(int argc, char* argv[]) {
         gameSession->SetRootPath(root_path_str);
         gameSession->SetSaveRootPath(path_options.save_root);
         gameSession->ApplySystemConfig(g_systemConfig);
+        // g_systemConfig already holds the game's configuration layer.
+        game_package.config.clear();
+        if (std::string package_error; !gameSession->SetGamePackage(game_package, package_error)) {
+            return refuse_verdict_run(package_error);
+        }
         if (scenario_config.temporal_audit &&
             scenario_config.temporal_audit->plan.request.span ==
                 Luminumbra::Rendering::TemporalAuditSpan::WeatherCycle) {
@@ -2715,7 +2729,7 @@ int main(int argc, char* argv[]) {
         {
             std::vector<std::string> species_errors;
             const std::filesystem::path species_dir =
-                std::filesystem::path(root_path_str) / "data" / "common" / "creatures" / "species";
+                std::filesystem::path(root_path_str) / "data" / gameSession->ContentRoots().species;
             const std::size_t loaded =
                 g_app.hud.game->creatureSpecies.LoadFromDirectory(species_dir, species_errors);
             LUMINUMBRA_CORE_INFO(
