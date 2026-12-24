@@ -6,7 +6,10 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
 #include <string>
+#include <string_view>
+#include <utility>
 
 // Pure rules of the Vulkan backend. Needs no GPU, driver or Diligent build.
 namespace {
@@ -115,7 +118,7 @@ TEST(VulkanGlslRewrite, FlipsOnlyTheVertexStage) {
 }
 
 TEST(VulkanGlslRewrite, RefusesWhatItCannotCarryOverExactly) {
-    EXPECT_NE(refusal("uniform mat3 u_normal;").find("mat3"), std::string::npos);
+    EXPECT_NE(refusal("uniform mat2 u_turn;").find("mat2"), std::string::npos);
     refusal("uniform float a, b;");
     refusal("uniform sampler2D u_maps[4];");
     refusal("uniform sampler2DShadow u_shadow;");
@@ -123,9 +126,14 @@ TEST(VulkanGlslRewrite, RefusesWhatItCannotCarryOverExactly) {
     refusal("uniform float u_shared = 3.0;"); // The vertex stage says 2.0.
     refusal("uniform int u_shared;");
     refusal("layout(location = 3) uniform float u_value;");
-    refusal("layout(std140, binding = 2) uniform Block { vec4 value; };");
-    refusal("layout(std430, binding = 2) buffer Block { vec4 value[]; };");
-    refusal("#ifdef FEATURE\nuniform float u_value;\n#endif");
+    refusal("layout(std140) uniform Block { vec4 value; };");
+    refusal("layout(std430) buffer Block { vec4 value[]; };");
+    refusal("layout(binding = 2) buffer Block { vec4 value[]; };");
+    refusal("struct Inner { float x[2]; };\nuniform Inner u_inner;");
+    refusal("uniform float u_many[COUNT];");
+    refusal("#if FEATURE > 1\nuniform float u_value;\n#endif");
+    // Only the driver knows which extensions it has.
+    refusal("#ifdef GL_ARB_bindless_texture\nuniform float u_value;\n#endif");
     refusal("#include \"other.glsl\"");
     refusal("in vec3 Missing;");
     refusal("in vec4 TexCoord;");
@@ -134,6 +142,181 @@ TEST(VulkanGlslRewrite, RefusesWhatItCannotCarryOverExactly) {
     EXPECT_FALSE(
         to_vulkan("#version 450 core\nin vec3 aPos;\nvoid main() {}", fragment(""), error));
     EXPECT_FALSE(to_vulkan("#version 450 core\n", fragment(""), error));
+}
+
+TEST(VulkanGlslRewrite, ResolvesConditionsTheSourceDecidesItself) {
+    std::string error;
+    const auto program = to_vulkan(vertex,
+                                   fragment("#define COUNT 3\n#define ON\n"
+                                            "#ifdef ON\nuniform float u_on[COUNT];\n"
+                                            "#else\nuniform float u_off;\n#endif\n"
+                                            "#ifndef ON\n#undef COUNT\nuniform int u_never;\n"
+                                            "#endif\nuniform ivec2 u_last;"),
+                                   error);
+    ASSERT_TRUE(program) << error;
+    EXPECT_EQ(program->uniform("u_off"), nullptr);
+    EXPECT_EQ(program->uniform("u_never"), nullptr);
+    ASSERT_NE(program->uniform("u_on"), nullptr);
+    EXPECT_EQ(program->uniform("u_on")->count, 3u);
+    EXPECT_NE(program->uniform("u_last"), nullptr);
+    EXPECT_EQ(program->fragment.find("#ifdef"), std::string::npos) << program->fragment;
+}
+
+TEST(VulkanGlslRewrite, LaysOutStructuresAndMatricesAsStd140) {
+    std::string error;
+    const auto program = to_vulkan(vertex,
+                                   fragment("struct Light { vec3 position; float radius; "
+                                            "vec3 color; };\n"
+                                            "uniform mat3 u_turn;\n"
+                                            "uniform Light u_sun;\n"
+                                            "uniform Light u_lights[2];"),
+                                   error);
+    ASSERT_TRUE(program) << error;
+    // u_shared takes the first four bytes.
+    EXPECT_EQ(program->uniform("u_turn")->offset, 16u);
+    EXPECT_EQ(program->uniform("u_sun.position")->offset, 64u);
+    EXPECT_EQ(program->uniform("u_sun.radius")->offset, 76u);
+    EXPECT_EQ(program->uniform("u_sun.color")->offset, 80u);
+    EXPECT_EQ(program->uniform("u_lights[0].position")->offset, 96u);
+    EXPECT_EQ(program->uniform("u_lights[1].color")->offset, 144u);
+    EXPECT_EQ(program->defaults.size(), 160u);
+    // The block uses the structure, so the structure has to come first.
+    const auto structure = program->fragment.find("struct Light");
+    ASSERT_NE(structure, std::string::npos);
+    EXPECT_LT(structure, program->fragment.find(VulkanProgram::block_name));
+    EXPECT_EQ(program->fragment.find("struct Light", structure + 1), std::string::npos);
+}
+
+TEST(VulkanGlslRewrite, FindsOneElementOfAnArray) {
+    std::string error;
+    const auto program = to_vulkan(vertex, fragment("uniform vec3 u_points[4];"), error);
+    ASSERT_TRUE(program) << error;
+    const auto start = program->uniform("u_points")->offset;
+    const auto third = program->locate("u_points[2]");
+    ASSERT_TRUE(third);
+    EXPECT_EQ(third->offset, start + 32u);
+    EXPECT_EQ(third->count, 2u);
+    for (const char* name : {"u_points[4]", "u_points[x]", "u_points[]", "u_other[0]"})
+        EXPECT_FALSE(program->locate(name)) << name;
+}
+
+TEST(VulkanGlslRewrite, GivesBlocksAndMatricesTheirOwnNumbers) {
+    std::string error;
+    const auto program = to_vulkan(
+        "#version 450 core\nlayout(location = 0) in mat4 aModel;\n"
+        "layout(std430, binding = 5) readonly buffer Rows { vec4 rows[]; };\n"
+        "out VS_OUT {\n    flat int id;\n    mat3 basis;\n} vs_out;\nout vec2 TexCoords;\n"
+        "void main() { gl_Position = aModel[0] + rows[gl_InstanceID]; }\n",
+        fragment("uniform sampler2D u_scene;\n"
+                 "layout(std140, binding = 5) uniform Frame { vec4 value; };\n"
+                 "in VS_OUT { flat int id; mat3 basis; } fs_in;"),
+        error);
+    ASSERT_TRUE(program) << error;
+    ASSERT_EQ(program->buffers.size(), 2u);
+    EXPECT_EQ(program->buffers[0].name, "Rows");
+    EXPECT_TRUE(program->buffers[0].read_only);
+    EXPECT_FALSE(program->buffers[0].uniform);
+    EXPECT_TRUE(program->buffers[1].uniform);
+    EXPECT_EQ(program->buffers[0].gl_binding, program->buffers[1].gl_binding);
+    EXPECT_EQ(program->buffers[0].binding, 2u); // After the block and the sampler.
+    EXPECT_EQ(program->buffers[1].binding, 3u);
+    EXPECT_NE(program->vertex.find("layout(std430, binding = 2) readonly buffer Rows"),
+              std::string::npos)
+        << program->vertex;
+    // One integer and three matrix columns fill locations 0 to 3.
+    EXPECT_NE(program->vertex.find("layout(location = 4) out vec2 TexCoords"), std::string::npos)
+        << program->vertex;
+    EXPECT_NE(program->fragment.find("layout(location = 0) in VS_OUT"), std::string::npos)
+        << program->fragment;
+    EXPECT_TRUE(program->counts_instances);
+    EXPECT_NE(program->vertex.find("rows[gl_InstanceIndex]"), std::string::npos);
+}
+
+TEST(VulkanGlslRewrite, RewritesComputeInterfaces) {
+    std::string error;
+    const auto program =
+        to_vulkan_compute("#version 450 core\nlayout(local_size_x = 8) in;\n"
+                          "uniform sampler2D u_src;\nuniform ivec2 u_size;\n"
+                          "layout(r32f, binding = 0) uniform writeonly image2D u_dst;\n"
+                          "layout(std430, binding = 0) buffer Sums { uint sums[]; };\n"
+                          "void main() { imageStore(u_dst, ivec2(0), vec4(0)); }\n",
+                          error);
+    ASSERT_TRUE(program) << error;
+    EXPECT_TRUE(program->vertex.empty());
+    ASSERT_EQ(program->images.size(), 1u);
+    ASSERT_EQ(program->buffers.size(), 1u);
+    EXPECT_EQ(program->buffers[0].binding, 2u);
+    EXPECT_EQ(program->images[0].binding, 3u);
+    for (const char* text : {"layout(local_size_x = 8) in;",
+                             "layout(r32f, binding = 3) uniform writeonly image2D u_dst;",
+                             "layout(std430, binding = 2) buffer Sums"})
+        EXPECT_NE(program->compute.find(text), std::string::npos) << text << program->compute;
+    EXPECT_FALSE(to_vulkan_compute("#version 450 core\nuniform image2D u_dst;\n"
+                                   "void main() {}\n",
+                                   error));
+}
+
+std::string shader(const std::string& name) {
+    std::ifstream file(std::string(LUMINUMBRA_SOURCE_ROOT "/res/shaders/") + name);
+    EXPECT_TRUE(file) << name;
+    std::string text;
+    for (std::string line; std::getline(file, line);) {
+        constexpr std::string_view include = "#include \"";
+        text += line.starts_with(include)
+                    ? shader(line.substr(include.size(),
+                                         line.find('"', include.size()) - include.size()))
+                    : line + "\n";
+    }
+    return text;
+}
+
+// The shipped shaders, so an edit that Vulkan cannot take fails here and not on
+// a player's machine. A program that starts to work must move to the first list.
+TEST(VulkanGlslRewrite, AcceptsTheShippedPrograms) {
+    constexpr std::pair<const char*, const char*> programs[] = {
+        {"ssao.vert", "ssao.frag"},
+        {"ssao.vert", "ssao_gtao.frag"},
+        {"ssao.vert", "ssao_blur.frag"},
+        {"ssao.vert", "ssao_bilateral_upsample.frag"},
+        {"ssao.vert", "god_rays.frag"},
+        {"ssao.vert", "volumetric_lighting.frag"},
+        {"ssao.vert", "cloud_composite.frag"},
+        {"ssao.vert", "weather_system.frag"},
+        {"ssao.vert", "taau_resolve.frag"},
+        {"ssao.vert", "post.frag"},
+        {"fullscreen_tri.vert", "debug_view.frag"},
+        {"fullscreen_tri.vert", "scent_decal.frag"},
+        {"skybox.vert", "skybox.frag"},
+        {"lighting_pass.vert", "lighting_pass.frag"},
+        {"lightning_overlay.vert", "lightning_overlay.frag"},
+        {"decal_box.vert", "decal_box.frag"},
+        {"g_buffer.vert", "g_buffer.frag"},
+        {"instanced_mesh.vert", "g_buffer.frag"},
+        {"skinned_mesh.vert", "g_buffer.frag"},
+        {"static_asset.vert", "static_asset.frag"},
+        {"tree_impostor.vert", "tree_impostor.frag"},
+        {"foliage.vert", "foliage.frag"},
+        {"plant_procgen.vert", "plant_procgen.frag"},
+        {"shadow_map.vert", "shadow_map.frag"},
+        {"shadow_tint.vert", "shadow_tint.frag"},
+        {"water.vert", "water.frag"},
+        {"water_motion.vert", "water_motion.frag"},
+        {"glass_oit.vert", "glass_oit.frag"},
+        {"rml.vert", "rml.frag"},
+    };
+    std::string error;
+    for (const auto& [first, second] : programs)
+        EXPECT_TRUE(to_vulkan(shader(first), shader(second), error))
+            << first << " + " << second << ": " << error;
+    for (const char* name : {"luminance_reduce.comp",
+                             "hiz_pyramid.comp",
+                             "froxel_inject.comp",
+                             "froxel_integrate.comp",
+                             "instance_cull.comp",
+                             "grass_scatter.comp",
+                             "grass_compact_prefix.comp",
+                             "plant_scale.comp"})
+        EXPECT_TRUE(to_vulkan_compute(shader(name), error)) << name << ": " << error;
 }
 
 AdapterFacts capable(AdapterKind kind) {

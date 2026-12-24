@@ -2168,6 +2168,9 @@ target_include_directories(rhi_vulkan_rules PUBLIC
 )
 target_link_libraries(rhi_vulkan_rules PUBLIC entt glm)
 add_executable(rhi_vulkan_rewrite_test rendering/rhi_vulkan_rewrite_test.cpp)
+target_compile_definitions(rhi_vulkan_rewrite_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
+)
 target_link_libraries(rhi_vulkan_rewrite_test PRIVATE rhi_vulkan_rules gtest_main)
 
 # Device-creation coverage for RhiDeviceBringupGpu. This target and
