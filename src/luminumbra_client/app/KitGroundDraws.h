@@ -3,21 +3,37 @@
 #include "app/KitBrowser.h"
 #include "world/GroundObjectStore.h"
 
+#include <string>
 #include <utility>
+#include <vector>
 
 namespace Luminumbra::Client::App {
 
-// Session-local visuals only. The ground store owns settlement and lifetime.
+// A placed part that came to rest on the ground, for its impact sound.
+struct KitLanding {
+    std::uint64_t id = 0;
+    std::string material; // Physical material ID; empty when the part names none.
+    glm::dvec3 position{};
+};
+
+// Session-local presentation only. The ground store owns settlement and lifetime.
 class KitGroundDraws {
 public:
+    // Each landing once.
+    [[nodiscard]] std::vector<KitLanding> TakeLandings() {
+        return std::exchange(landings, {});
+    }
+
     void Track(std::uint64_t id, const KitPlacement& request) {
-        parts.insert_or_assign(id, Part{request.draws, request.position, request.position});
+        parts.insert_or_assign(
+            id, Part{request.draws, request.position, request.position, request.material});
         snapshot.reset();
     }
 
     std::shared_ptr<const Rendering::StaticDrawSnapshot>
     Snapshot(const world::GroundObjectStore* ground) {
         if (!ground) {
+            landings.clear();
             parts.clear();
             snapshot.reset();
             return {};
@@ -34,6 +50,8 @@ public:
                 it->second.position = position;
                 snapshot.reset();
             }
+            if (object->settled() && std::exchange(it->second.falling, false))
+                landings.push_back({it->first, it->second.material, position});
             ++it;
         }
         if (parts.empty())
@@ -67,7 +85,10 @@ private:
     struct Part {
         std::shared_ptr<const Rendering::StaticDrawSnapshot> draws;
         glm::dvec3 pivot, position;
+        std::string material;
+        bool falling = true; // A placed part starts off the ground.
     };
+    std::vector<KitLanding> landings;
     std::map<std::uint64_t, Part> parts;
     std::shared_ptr<const Rendering::StaticDrawSnapshot> snapshot;
     std::uint64_t revision = 0;

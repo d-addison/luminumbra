@@ -55,6 +55,7 @@ struct KitPlacement {
     glm::dvec3 position{};
     // World-space part at the requested pivot, without inspection rotation or debug colours.
     std::shared_ptr<const Rendering::StaticDrawSnapshot> draws{};
+    std::string material{}; // The prop's physical material ID. Empty for parts that are not props.
 };
 
 struct KitPreview {

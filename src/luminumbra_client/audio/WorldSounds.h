@@ -274,6 +274,8 @@ struct WorldSoundState {
     WeatherHeard weather;
     std::optional<TreeHeard> tree;
     std::optional<glm::vec3> shore;
+    // Handed in by other parts of the client before the frame's audio. Dropped if it is silent.
+    std::vector<WorldSound> handed;
 };
 
 } // namespace Luminumbra::Client::Audio

@@ -1308,9 +1308,22 @@ struct PlayerVerbs {
         previous = now;
         return fired;
     }
+    // False when the sound engine has nothing for it, so the older recording plays instead.
+    bool Send(Luminumbra::Client::Audio::WorldSound sound, const glm::vec3& at) const {
+        sound.state.position = at;
+        return Luminumbra::Client::Audio::SendWorldSound(
+            audio->Sounds(), audio->PhysicalMaterials(), sound, app.audio.world.gaps);
+    }
     void Play(const char* event, const glm::vec3& at) const {
-        if (audio)
+        if (audio && !Send({.event = event, .material = {}}, at))
             audio->PlayOneShot(event, at);
+    }
+    void Strike(std::string_view material, const char* recording, const glm::vec3& at) const {
+        if (audio && !Send({.event = {},
+                            .material = std::string(material),
+                            .contact = Luminumbra::Client::Audio::SurfaceContact::Impact},
+                           at))
+            audio->PlayOneShot(recording, at);
     }
 };
 
@@ -1449,9 +1462,11 @@ static void HandleTerraformVerbs(const PlayerVerbs& verbs) {
     const int n = world->EditTerrainVoxel(
         Luminumbra::Vec3(aim.x, aim.y, aim.z), kRadius, fill, verbs.session.GetPhysicsSystem());
     const float height = world->GetTerrainHeightAt(aim.x, aim.z);
-    verbs.Play(fill ? "terraform_place"
-                    : DigSound(world->SurfaceVertexMaterial(aim.x, aim.z, height)),
-               aim);
+    const auto ground = world->SurfaceVertexMaterial(aim.x, aim.z, height);
+    if (fill)
+        verbs.Play("terraform_place", aim);
+    else
+        verbs.Strike(Luminumbra::Client::Audio::GroundMaterialId(ground), DigSound(ground), aim);
     // Water re-routes when the edit borders standing water (a dig DRAINS, a fill DAMS) ->
     // a one-shot rush so the coupling is heard, not just seen.
     const auto wet = [&](const auto& offset) {
@@ -6217,6 +6232,16 @@ int main(int argc, char* argv[]) {
         }
         if (currentState == GameState::MAIN_MENU)
             renderPipeline.set_authored_static_draws({});
+
+        for (auto& landing : kitGround.TakeLandings()) {
+            // A part that names no material has no impact sound to pick.
+            if (!landing.material.empty())
+                g_app.audio.world.handed.push_back(
+                    {.event = {},
+                     .material = std::move(landing.material),
+                     .contact = Luminumbra::Client::Audio::SurfaceContact::Impact,
+                     .state = {.position = glm::vec3(landing.position)}});
+        }
 
         // Frame audio — 3D listener, player footsteps, and the living-world
         // rain/creature-call region (app/FrameAudio.cpp).

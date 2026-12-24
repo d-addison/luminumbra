@@ -64,6 +64,11 @@ class FrameAudioOwnershipContract(unittest.TestCase):
                       body(source, "void UpdatePlayerFootsteps("))
         self.assertIn("if (!Send(audio, *audioManager, sound) && !recorded.empty())",
                       body(source, "void UpdateLivingWorldAudio("))
+        client = read(ROOT / "src/luminumbra_client/main_client.cpp")
+        verbs = body(client, "struct PlayerVerbs {")
+        self.assertEqual(verbs.count("PlayOneShot("), 2)
+        self.assertEqual(verbs.count("if (audio && !Send("), 2)
+        self.assertIn("audio.world.handed", body(source, "void UpdateFrameAudio("))
         # An unknown surface has no stand-in.
         surface = body(read(APP / "FrameAudioState.h"), "const char* FootstepEvent(")
         self.assertNotIn("default:", surface)

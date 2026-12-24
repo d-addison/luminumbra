@@ -495,6 +495,12 @@ void UpdateFrameAudio(ClientAppContext& app,
                               scenario_config.audio_playback_enabled()
                           ? audioManager
                           : nullptr);
+    const auto handed = std::exchange(audio.world.handed, {});
+    if (audioManager && currentState == GameState::IN_GAME && !app.hud.paused &&
+        scenario_config.audio_playback_enabled()) {
+        for (const auto& sound : handed)
+            Send(audio, *audioManager, sound);
+    }
     // Even while paused: a sound the server took back must not carry on.
     if (auto* sounds = audioManager ? audioManager->Sounds() : nullptr) {
         for (const auto& id : player.fade)

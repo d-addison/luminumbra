@@ -238,6 +238,47 @@ TEST(KitBrowser, CosmeticStorySurvivesLodChangesAndClearsWithSelection) {
     EXPECT_EQ(story(false), Props::StoryPlacement{});
 }
 
+TEST(KitBrowser, PlacedPropLandsOnceInItsKitMaterial) {
+    Client::App::KitGroundDraws placed;
+    Client::App::KitPlacement request;
+    KitBrowser browser([&](const Client::App::KitPlacement& given) {
+        request = given;
+        placed.Track(1, given);
+        return true;
+    });
+    Load(browser);
+    const auto material =
+        browser.Kits().at("salvage-v1").manifest.parts.at("tin_cup").prop.value().materialId;
+    ASSERT_FALSE(material.empty());
+    browser.Select("salvage-v1", "tin_cup");
+    browser.Frame(glm::dmat4(1), 0, false);
+    ASSERT_TRUE(browser.Place());
+
+    world::GroundObjectStore falling, rested;
+    ASSERT_TRUE(falling.insert({.id = 1, .type = 7, .y_mm = 1000}));
+    ASSERT_TRUE(rested.insert({.id = 1, .type = 7, .flags = world::GroundObject::kSettled}));
+    (void)placed.Snapshot(&falling);
+    EXPECT_TRUE(placed.TakeLandings().empty());
+    // The client takes a snapshot more than once in a frame.
+    (void)placed.Snapshot(&rested);
+    (void)placed.Snapshot(&rested);
+    const auto landings = placed.TakeLandings();
+    ASSERT_EQ(landings.size(), 1u);
+    EXPECT_EQ(landings[0].material, material);
+    EXPECT_EQ(landings[0].position, glm::dvec3(0));
+    (void)placed.Snapshot(&rested);
+    EXPECT_TRUE(placed.TakeLandings().empty());
+
+    // It can settle before the first snapshot. Leaving the world drops what nobody took.
+    placed.Track(1, request);
+    (void)placed.Snapshot(&rested);
+    EXPECT_EQ(placed.TakeLandings().size(), 1u);
+    placed.Track(1, request);
+    (void)placed.Snapshot(&rested);
+    (void)placed.Snapshot(nullptr);
+    EXPECT_TRUE(placed.TakeLandings().empty());
+}
+
 TEST(KitBrowser, ForcedLodChangesGeometryWithoutStaleSelection) {
     KitBrowser browser;
     Load(browser);

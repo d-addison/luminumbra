@@ -53,12 +53,26 @@ engine has an event, the older recording for it stays silent, so nothing plays t
 | Leaves, shore | `leaves_wind`, `shore_water` | Nearest tree and bank |
 | Place | `air_enclosed`, `air_underwater` | Openness, water above the ear |
 | Thunder | `thunder_near`, `thunder_far` | Each strike, after its travel time, also when lightning is not drawn |
+| Digging | The ground's `impact` event | Each cut the player makes |
+| Farming, raising ground | `farm_plant`, `farm_water`, `farm_fertilize`, `farm_harvest`, `terraform_place`, `water_rush` | Each action |
+| Placed kit prop | The `impact` event of the kit's `material_id` | The moment it comes to rest on the ground |
 | Fire | `fire_burn`, `fire_embers`, `fire_catch`, `fire_collapse`, `fire_douse` | Fuel, embers, rain |
 
 The names of player cues come from `BodySoundEvents.h`, with `_` in place of `.`. Surface
 events come from `data/common/physical_materials.json`. A surface without a material there
 makes no engine sound and is logged once as `Sound left out`. Every
 terrain surface has one; the values for grass, deepslate and lumin crystal are estimates.
+
+Nothing asks for these yet, because the running game does not produce the event:
+
+| Sound | Waits for |
+|---|---|
+| Props that hit, scrape, roll or break | `PropIsland` contacts from live props (#2550). `PropAudio::Queue` is ready for them |
+| Pick up, drop, throw | `CustodyReport::transfers`; the game does not run `StepCustody` |
+| Equip, gear rattle | An equip event. None is defined; worn load is only a number |
+| Melee swing and hit | `MeleeReport`; `StepMelee` is a test fixture |
+| Other players | Their `BodyState` on the client, from `BodyReplicationIn` |
+| Wingbeats of a flying species | A flight state. No shipped species has the `flight` profile |
 
 ## Event file
 
