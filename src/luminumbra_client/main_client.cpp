@@ -384,6 +384,19 @@ static bool UsesRegionalWildlife(const Luminumbra::world::GameSession& session) 
     return session.ActiveRegionsEnabled() && policy && policy->Founders();
 }
 
+// Size and food of the ant colony, from systems.json render.foraging_colony.
+static Luminumbra::Client::AntColonySize
+ConfiguredAntColony(const luminumbra::core::SystemConfig& config) {
+    using luminumbra::core::SysParam;
+    if (!config.enabled(luminumbra::core::SysKey::RenderForagingColony))
+        return {};
+    const auto whole = [&config](SysParam key, float standard) {
+        return static_cast<int>(config.param(key, standard));
+    };
+    return {.ants = std::max(0, whole(SysParam::ColonyAntCount, 24.0f)),
+            .food = whole(SysParam::ColonyFoodAmount, 1000000.0f)};
+}
+
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 static void ConsumeWorldDressing(ClientAppContext& g_app,
                                  Luminumbra::Systems::SHIELD_WorldSystem* ws,
@@ -524,58 +537,13 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
                 // gives each ant a world transform, and BuildAntMesh draws them
                 // walking the trail. Client-only: no re-pin.
                 {
-                    const auto& csp = gameSession->GetMetadata().spawnPoint;
-                    // Clamp every colony cell to the scent grid [0, cells): if the
-                    // spawn anchor maps near a grid edge, an unclamped nest/food
-                    // offset would land off-grid and the per-frame mirror would
-                    // sample terrain at a far-OOB world coordinate (crash). Keep a
-                    // margin so the nest and both food sources stay reachable
-                    // inside the field.
-                    const int cells = gameSession->ScentFieldCells();
-                    const auto clampCell = [cells](int c) {
-                        return c < 0 ? 0 : (c >= cells ? cells - 1 : c);
-                    };
-                    const int nestCx = clampCell(gameSession->ScentWorldToCellX(csp.x));
-                    const int nestCz = clampCell(gameSession->ScentWorldToCellZ(csp.z) + 6);
-                    // Full control: colony size + food from systems.json
-                    // render.foraging_colony.
-                    const bool colCfg =
-                        g_systemConfig.enabled(luminumbra::core::SysKey::RenderForagingColony);
-                    const int antCount =
-                        colCfg ? std::max(0,
-                                          static_cast<int>(g_systemConfig.param(
-                                              luminumbra::core::SysParam::ColonyAntCount, 24.0f)))
-                               : 24;
-                    const std::int32_t foodAmount =
-                        colCfg ? static_cast<std::int32_t>(g_systemConfig.param(
-                                     luminumbra::core::SysParam::ColonyFoodAmount, 1000000.0f))
-                               : 1000000;
-                    auto placeFood = [&](int cx, int cz) {
-                        const auto fe = reg.create();
-                        auto& fs = reg.emplace<Luminumbra::Components::FoodSourceComponent>(fe);
-                        fs.cell_x = clampCell(cx);
-                        fs.cell_z = clampCell(cz);
-                        fs.amount = foodAmount;
-                    };
-                    placeFood(nestCx + 14, nestCz);    // far food (long path)
-                    placeFood(nestCx - 9, nestCz + 4); // near food (short path)
-                    for (int ai = 0; ai < antCount; ++ai) {
-                        const auto ae = reg.create();
-                        auto& fg = reg.emplace<Luminumbra::Components::ForagerComponent>(ae);
-                        fg.cell_x = nestCx;
-                        fg.cell_z = nestCz;
-                        fg.home_x = nestCx;
-                        fg.home_z = nestCz;
-                        auto& tf = reg.emplace<Luminumbra::Components::TransformComponent>(ae);
-                        tf.position = Luminumbra::Vec3(gameSession->ScentCellToWorldX(nestCx),
-                                                       csp.y,
-                                                       gameSession->ScentCellToWorldZ(nestCz));
-                        tf.scale = Luminumbra::Vec3(0.18f, 0.18f, 0.18f);
-                    }
-                    LUMINUMBRA_CORE_INFO("Forager colony: nest cell ({},{}) + 2 food + {} ants",
-                                         nestCx,
-                                         nestCz,
-                                         antCount);
+                    const auto size = ConfiguredAntColony(g_systemConfig);
+                    Luminumbra::Client::SpawnAntColony(
+                        reg,
+                        Luminumbra::Client::AntGroundOf(*gameSession),
+                        gameSession->GetMetadata().spawnPoint,
+                        size);
+                    LUMINUMBRA_CORE_INFO("Forager colony: {} ants near the spawn", size.ants);
                 }
             }
 
@@ -1342,8 +1310,8 @@ struct PlayerVerbs {
             audio->Sounds(), audio->PhysicalMaterials(), sound, app.audio.world.gaps);
     }
     void Play(const char* event, const glm::vec3& at) const {
-        if (audio)
-            PlayEvent(*audio, app.audio.world.gaps, event, at);
+        if (audio && !Send({.event = event, .material = {}}, at))
+            audio->PlayOneShot(event, at);
     }
     void Strike(std::string_view material, const char* recording, const glm::vec3& at) const {
         if (audio && !Send({.event = {},
@@ -6014,6 +5982,9 @@ int main(int argc, char* argv[]) {
         together->items.Forget();
         trace_events = {};
         renderPipeline.UpdateGroundTraces(trace_events.mirror);
+        g_app.hud.game->visitedAnts.Leave();
+        g_app.foragers = {};
+        renderPipeline.UpdateScentDecals(g_app.foragers.scentMirror);
         gameSession.EndVisit();
         if (together->screen == Luminumbra::Client::VisitScreen::World) {
             together->screen = Luminumbra::Client::VisitScreen::Waiting;
@@ -6031,6 +6002,7 @@ int main(int argc, char* argv[]) {
             world->clear_world(gameSession->GetPhysicsSystem());
         own_farming = std::exchange(g_app.hud.game->farming, {});
         together->TakeBody();
+        g_app.foragers = {};
         gameSession.Visit(*together->world());
         finish_world_entry(true);
         entry_water_prepared = true; // The host's water arrived with the world.
@@ -6725,55 +6697,61 @@ int main(int argc, char* argv[]) {
         // colony has live positions, and a 10 s delivery-count heartbeat proving the double-bridge
         // actually forages in the live world (deliveries accrue => ants are completing trips).
         if (currentState == GameState::IN_GAME && !g_app.hud.paused && !scenario_config.active() &&
-            gameSession && !gameSession.visiting()) {
-            auto& freg = gameSession->GetRegistry();
-            auto* fws = gameSession->GetWorldSystem();
-            auto fgview = freg.view<Luminumbra::Components::ForagerComponent,
-                                    Luminumbra::Components::TransformComponent>();
-            std::uint32_t totalDeliveries = 0;
-            int antCount = 0;
-            const int fgCells = gameSession->ScentFieldCells();
-            // Perf: foragers live on discrete integer scent-grid cells, and terrain
-            // height at a cell is a fixed (deterministic) function of the world. Cache height by
-            // cell so the expensive GetTerrainHeightAt (full domain-warp Perlin) runs once per
-            // cell, not once per ant per frame. Cleared if it grows (a new world re-keys the
-            // cells).
-            if (g_app.foragers.cellHeight.size() > 8192)
-                g_app.foragers.cellHeight.clear();
-            for (auto e : fgview) {
-                const auto& fg = fgview.get<Luminumbra::Components::ForagerComponent>(e);
-                auto& tf = fgview.get<Luminumbra::Components::TransformComponent>(e);
-                totalDeliveries += fg.deliveries;
-                ++antCount;
-                // Belt-and-suspenders with the ForagingSystem clamp: never map an off-grid cell to
-                // world space (a far-OOB GetTerrainHeightAt is a crash/garbage). Skip if somehow
-                // OOB.
-                if (fg.cell_x < 0 || fg.cell_x >= fgCells || fg.cell_z < 0 || fg.cell_z >= fgCells)
-                    continue;
-                const float wx = gameSession->ScentCellToWorldX(fg.cell_x);
-                const float wz = gameSession->ScentCellToWorldZ(fg.cell_z);
-                tf.position.x = wx;
-                tf.position.z = wz;
-                if (fws) {
-                    const std::uint32_t cellKey = (static_cast<std::uint32_t>(fg.cell_x) << 16) |
-                                                  static_cast<std::uint32_t>(fg.cell_z & 0xFFFF);
-                    auto it = g_app.foragers.cellHeight.find(cellKey);
-                    if (it == g_app.foragers.cellHeight.end())
-                        it = g_app.foragers.cellHeight
-                                 .emplace(cellKey, fws->GetTerrainHeightAt(wx, wz))
-                                 .first;
-                    tf.position.y = it->second + 0.15f;
+            gameSession) {
+            // Nothing may write to a visited world, and its ants are the client's own.
+            const auto& visited_ants = g_app.hud.game->visitedAnts;
+            if (!gameSession.visiting()) {
+                auto& freg = gameSession->GetRegistry();
+                auto* fws = gameSession->GetWorldSystem();
+                auto fgview = freg.view<Luminumbra::Components::ForagerComponent,
+                                        Luminumbra::Components::TransformComponent>();
+                std::uint32_t totalDeliveries = 0;
+                int antCount = 0;
+                const int fgCells = gameSession->ScentFieldCells();
+                // Perf: foragers live on discrete integer scent-grid cells, and terrain
+                // height at a cell is a fixed (deterministic) function of the world. Cache height
+                // by cell so the expensive GetTerrainHeightAt (full domain-warp Perlin) runs once
+                // per cell, not once per ant per frame. Cleared if it grows (a new world re-keys
+                // the cells).
+                if (g_app.foragers.cellHeight.size() > 8192)
+                    g_app.foragers.cellHeight.clear();
+                for (auto e : fgview) {
+                    const auto& fg = fgview.get<Luminumbra::Components::ForagerComponent>(e);
+                    auto& tf = fgview.get<Luminumbra::Components::TransformComponent>(e);
+                    totalDeliveries += fg.deliveries;
+                    ++antCount;
+                    // Belt-and-suspenders with the ForagingSystem clamp: never map an off-grid cell
+                    // to world space (a far-OOB GetTerrainHeightAt is a crash/garbage). Skip if
+                    // somehow OOB.
+                    if (fg.cell_x < 0 || fg.cell_x >= fgCells || fg.cell_z < 0 ||
+                        fg.cell_z >= fgCells)
+                        continue;
+                    const float wx = gameSession->ScentCellToWorldX(fg.cell_x);
+                    const float wz = gameSession->ScentCellToWorldZ(fg.cell_z);
+                    tf.position.x = wx;
+                    tf.position.z = wz;
+                    if (fws) {
+                        const std::uint32_t cellKey =
+                            (static_cast<std::uint32_t>(fg.cell_x) << 16) |
+                            static_cast<std::uint32_t>(fg.cell_z & 0xFFFF);
+                        auto it = g_app.foragers.cellHeight.find(cellKey);
+                        if (it == g_app.foragers.cellHeight.end())
+                            it = g_app.foragers.cellHeight
+                                     .emplace(cellKey, fws->GetTerrainHeightAt(wx, wz))
+                                     .first;
+                        tf.position.y = it->second + 0.15f;
+                    }
                 }
-            }
-            if (antCount > 0) {
-                g_app.foragers.forageLog += static_cast<float>(deltaTime);
-                if (g_app.foragers.forageLog >= 10.0f) {
-                    g_app.foragers.forageLog = 0.0f;
-                    if (totalDeliveries != g_app.foragers.lastDeliveries) {
-                        LUMINUMBRA_CORE_INFO(
-                            "Forager colony: {} total deliveries (double-bridge foraging live)",
-                            totalDeliveries);
-                        g_app.foragers.lastDeliveries = totalDeliveries;
+                if (antCount > 0) {
+                    g_app.foragers.forageLog += static_cast<float>(deltaTime);
+                    if (g_app.foragers.forageLog >= 10.0f) {
+                        g_app.foragers.forageLog = 0.0f;
+                        if (totalDeliveries != g_app.foragers.lastDeliveries) {
+                            LUMINUMBRA_CORE_INFO(
+                                "Forager colony: {} total deliveries (double-bridge foraging live)",
+                                totalDeliveries);
+                            g_app.foragers.lastDeliveries = totalDeliveries;
+                        }
                     }
                 }
             }
@@ -6789,39 +6767,17 @@ int main(int argc, char* argv[]) {
                 g_app.foragers.scentDecalInitialized = true;
             }
             if (g_app.foragers.scentDecal) {
-                const auto* sf = gameSession->GetScentField();
-                const int n = gameSession->ScentFieldCells();
-                if (sf && n > 0) {
-                    if (g_app.foragers.scentMirror.cells != n)
-                        g_app.foragers.scentMirror.resize(n);
-                    bool any = false;
-                    float maxScent = 0.0f;
-                    for (int z = 0; z < n; ++z) {
-                        for (int x = 0; x < n; ++x) {
-                            const std::size_t i =
-                                (static_cast<std::size_t>(z) * static_cast<std::size_t>(n) +
-                                 static_cast<std::size_t>(x)) *
-                                2;
-                            const float food = static_cast<float>(sf->Sample(2, x, z));
-                            const float home = static_cast<float>(sf->Sample(3, x, z));
-                            g_app.foragers.scentMirror.rg[i + 0] = food;
-                            g_app.foragers.scentMirror.rg[i + 1] = home;
-                            if (food > 0.0f || home > 0.0f)
-                                any = true;
-                            if (food > maxScent)
-                                maxScent = food;
-                            if (home > maxScent)
-                                maxScent = home;
-                        }
-                    }
+                const auto* field =
+                    visited_ants.settled() ? &visited_ants.field() : gameSession->GetScentField();
+                if (field) {
+                    const float strongest = Luminumbra::Client::ShowScentTrails(
+                        g_app.foragers.scentMirror,
+                        *field,
+                        visited_ants.settled() ? visited_ants.ground()
+                                               : Luminumbra::Client::AntGroundOf(*gameSession));
                     // Calibration diagnostic: the decal shader's u_scentScale wants ~1/peak.
                     if ((g_app.foragers.scentLog++ % 15) == 0)
-                        LUMINUMBRA_CORE_INFO("Scent decal: peak trail value = {:.4f}", maxScent);
-                    g_app.foragers.scentMirror.cell_size = gameSession->ScentCellSize();
-                    g_app.foragers.scentMirror.origin_x = gameSession->ScentCellToWorldX(0);
-                    g_app.foragers.scentMirror.origin_z = gameSession->ScentCellToWorldZ(0);
-                    g_app.foragers.scentMirror.any_scent = any;
-                    g_app.foragers.scentMirror.valid = true;
+                        LUMINUMBRA_CORE_INFO("Scent decal: peak trail value = {:.4f}", strongest);
                 } else {
                     g_app.foragers.scentMirror.valid = false;
                 }
@@ -8054,8 +8010,27 @@ int main(int argc, char* argv[]) {
                             g_camera->Position,
                             &g_app.worldDressing.wildlifeContacts);
                         g_app.foragers.antTime += wdt;
+                        Luminumbra::Client::UpdateAntMarkers(
+                            renderPipeline.small_fauna(),
+                            *gameSession,
+                            wreg,
+                            Luminumbra::Client::AntGroundOf(*gameSession),
+                            g_app.foragers.cellHeight,
+                            g_app.foragers.antTime,
+                            g_camera->Position);
+                    }
+                    if (gameSession.visiting() && g_app.worldDressing.visitedWildlife) {
+                        auto& ants = g_app.hud.game->visitedAnts;
+                        ants.Follow(gameSession->GetSimulationTickCount(),
+                                    gameSession->GetMetadata().spawnPoint,
+                                    g_camera->Position,
+                                    ConfiguredAntColony(g_systemConfig),
+                                    luminumbra::ai::ResolveForagingTuning(g_systemConfig));
+                        g_app.foragers.antTime += g_app.hud.paused ? 0.0 : deltaTime;
                         Luminumbra::Client::UpdateAntMarkers(renderPipeline.small_fauna(),
                                                              *gameSession,
+                                                             ants.registry(),
+                                                             ants.ground(),
                                                              g_app.foragers.cellHeight,
                                                              g_app.foragers.antTime,
                                                              g_camera->Position);

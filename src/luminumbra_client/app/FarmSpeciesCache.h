@@ -1,6 +1,7 @@
 #pragma once
 
 #include "HearthUse.h"
+#include "game/AntColony.h"
 #include "luminumbra_common/ai/CreatureSpeciesRegistry.h"
 #include "luminumbra_common/foliage/SpeciesRegistry.h"
 #include "luminumbra_common/systems/FarmingSystem.h"
@@ -85,6 +86,8 @@ struct HudGameState {
     // prompt is written once per frame of play and shown once, so it clears itself.
     const world::Hearths* hearths = nullptr;
     HearthUse hearthUse;
+    // Settled only in a visited world, whose simulation has no ants.
+    VisitedAnts visitedAnts;
     std::string usePrompt;
     std::string usePromptShown;
 };
