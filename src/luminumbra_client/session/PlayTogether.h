@@ -106,6 +106,9 @@ public:
     [[nodiscard]] std::filesystem::path WorldsDirectory() const {
         return m_config.directory;
     }
+    [[nodiscard]] std::filesystem::path RuntimeDirectory() const {
+        return m_config.world.root_path;
+    }
 
 private:
     bool Ready();

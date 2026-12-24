@@ -1,0 +1,114 @@
+<rml>
+    <head>
+        <title>Play Together - Luminumbra</title>
+        <link type="text/css" href="base.rcss" />
+        <link type="text/css" href="game_theme.rcss" />
+    </head>
+    <body id="play_together">
+        <img class="grain" src="film-grain"/>
+        <img class="motes" src="film-motes"/>
+        <div class="library">
+            <div class="eyebrow">Local network</div>
+            <h1>Play together</h1>
+            <div id="together_status" class="hidden">
+                <p id="together_activity" class="hidden"></p>
+                <div id="together_progress" class="progress-container hidden"><div id="together_progress_bar" class="progress-bar"></div></div>
+                <p id="together_notice" class="hidden"></p>
+                <button id="together_as_new" class="hidden" data-ui-action="together.as_new">Join as a new player</button>
+            </div>
+            <div id="together_choices" class="list-container">
+                <h2>Join a world</h2>
+                <p id="together_servers_note" class="text-secondary"></p>
+                <div id="together_server_0" class="together-row hidden">
+                    <div class="together-text"><p id="together_server_0_name"></p><p id="together_server_0_detail" class="text-secondary"></p></div>
+                    <button id="together_server_0_go" data-ui-action="together.join" data-value="0">Join</button>
+                </div>
+                <div id="together_server_1" class="together-row hidden">
+                    <div class="together-text"><p id="together_server_1_name"></p><p id="together_server_1_detail" class="text-secondary"></p></div>
+                    <button id="together_server_1_go" data-ui-action="together.join" data-value="1">Join</button>
+                </div>
+                <div id="together_server_2" class="together-row hidden">
+                    <div class="together-text"><p id="together_server_2_name"></p><p id="together_server_2_detail" class="text-secondary"></p></div>
+                    <button id="together_server_2_go" data-ui-action="together.join" data-value="2">Join</button>
+                </div>
+                <div id="together_server_3" class="together-row hidden">
+                    <div class="together-text"><p id="together_server_3_name"></p><p id="together_server_3_detail" class="text-secondary"></p></div>
+                    <button id="together_server_3_go" data-ui-action="together.join" data-value="3">Join</button>
+                </div>
+                <div id="together_server_4" class="together-row hidden">
+                    <div class="together-text"><p id="together_server_4_name"></p><p id="together_server_4_detail" class="text-secondary"></p></div>
+                    <button id="together_server_4_go" data-ui-action="together.join" data-value="4">Join</button>
+                </div>
+                <div id="together_server_5" class="together-row hidden">
+                    <div class="together-text"><p id="together_server_5_name"></p><p id="together_server_5_detail" class="text-secondary"></p></div>
+                    <button id="together_server_5_go" data-ui-action="together.join" data-value="5">Join</button>
+                </div>
+                <div id="together_server_6" class="together-row hidden">
+                    <div class="together-text"><p id="together_server_6_name"></p><p id="together_server_6_detail" class="text-secondary"></p></div>
+                    <button id="together_server_6_go" data-ui-action="together.join" data-value="6">Join</button>
+                </div>
+                <div id="together_server_7" class="together-row hidden">
+                    <div class="together-text"><p id="together_server_7_name"></p><p id="together_server_7_detail" class="text-secondary"></p></div>
+                    <button id="together_server_7_go" data-ui-action="together.join" data-value="7">Join</button>
+                </div>
+                <div class="form-group">
+                    <label for="together_address">Address</label>
+                    <input type="text" id="together_address" class="form-control" maxlength="21" value=""/>
+                    <button id="together_join_address" data-ui-action="together.join_address">Join address</button>
+                </div>
+                <h2>Host a world</h2>
+                <div class="form-group">
+                    <label for="together_name">World name</label>
+                    <input type="text" id="together_name" class="form-control" maxlength="40" value="Our world"/>
+                </div>
+                <div class="form-group">
+                    <label for="together_seed">Seed</label>
+                    <input type="text" id="together_seed" class="form-control" maxlength="64" value=""/>
+                </div>
+                <div class="form-group">
+                    <label for="together_preset">Landscape</label>
+                    <select id="together_preset" class="form-control">
+                        <option value="default" selected>Hills</option>
+                        <option value="archipelago">Lake</option>
+                        <option value="mountains">Mountains</option>
+                        <option value="temperate_forest">Forest</option>
+                    </select>
+                    <button id="together_host" class="primary" data-ui-action="together.host">Host new world</button>
+                </div>
+                <p id="together_hosted_note" class="text-secondary"></p>
+                <div id="together_hosted_0" class="together-row hidden">
+                    <div class="together-text"><p id="together_hosted_0_name"></p><p id="together_hosted_0_detail" class="text-secondary"></p></div>
+                    <button id="together_hosted_0_go" data-ui-action="together.host_saved" data-value="0">Host</button>
+                </div>
+                <div id="together_hosted_1" class="together-row hidden">
+                    <div class="together-text"><p id="together_hosted_1_name"></p><p id="together_hosted_1_detail" class="text-secondary"></p></div>
+                    <button id="together_hosted_1_go" data-ui-action="together.host_saved" data-value="1">Host</button>
+                </div>
+                <div id="together_hosted_2" class="together-row hidden">
+                    <div class="together-text"><p id="together_hosted_2_name"></p><p id="together_hosted_2_detail" class="text-secondary"></p></div>
+                    <button id="together_hosted_2_go" data-ui-action="together.host_saved" data-value="2">Host</button>
+                </div>
+                <div id="together_hosted_3" class="together-row hidden">
+                    <div class="together-text"><p id="together_hosted_3_name"></p><p id="together_hosted_3_detail" class="text-secondary"></p></div>
+                    <button id="together_hosted_3_go" data-ui-action="together.host_saved" data-value="3">Host</button>
+                </div>
+                <div id="together_hosted_4" class="together-row hidden">
+                    <div class="together-text"><p id="together_hosted_4_name"></p><p id="together_hosted_4_detail" class="text-secondary"></p></div>
+                    <button id="together_hosted_4_go" data-ui-action="together.host_saved" data-value="4">Host</button>
+                </div>
+                <div id="together_hosted_5" class="together-row hidden">
+                    <div class="together-text"><p id="together_hosted_5_name"></p><p id="together_hosted_5_detail" class="text-secondary"></p></div>
+                    <button id="together_hosted_5_go" data-ui-action="together.host_saved" data-value="5">Host</button>
+                </div>
+            </div>
+            <div class="actions">
+                <button id="back_btn">Back</button>
+                <button id="together_refresh" data-ui-action="together.refresh">Refresh</button>
+                <button id="together_cancel" class="hidden" data-ui-action="together.cancel">Cancel</button>
+            </div>
+        </div>
+        <div id="notification" class="notification hidden">
+            <span id="notification_text"></span>
+        </div>
+    </body>
+</rml>

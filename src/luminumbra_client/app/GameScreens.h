@@ -132,9 +132,10 @@ inline bool RegisterGameScreens(UI::ScreenRegistry& registry) {
         if (!registry.RegisterScreen(std::move(screen), "game", path))
             registered = false;
     };
-    add("main_menu.rml", "Main menu", "new_world_btn", "");
+    add("main_menu.rml", "Main menu", "new_world_btn", "", {"play_together_btn"});
     add("world_selection.rml", "Saved worlds", "new_world_btn", "main_menu.rml");
     add("world_creation.rml", "Create world", "world_name", "main_menu.rml");
+    add("play_together.rml", "Play together", "back_btn", "main_menu.rml", {"together_status"});
     add("pause.rml", "Pause", "resume_btn", "");
     std::vector<std::string> settings_elements{"perf_hud_toggle",
                                                "open_developer_console",

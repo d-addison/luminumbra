@@ -143,6 +143,7 @@ TEST(Shell, SettingsSchemaAndRoutes) {
               (std::vector<std::string>{"hud.rml",
                                         "main_menu.rml",
                                         "pause.rml",
+                                        "play_together.rml",
                                         "settings.rml",
                                         "window.rml",
                                         "world_creation.rml",
