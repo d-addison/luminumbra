@@ -146,10 +146,15 @@ glm::vec3 DecodeNormal(glm::vec4 packed) {
     return glm::normalize(n);
 }
 
-bool Continuous(const Surface& a, const Surface& b) {
-    return glm::all(glm::lessThanEqual(glm::abs(a.color - b.color), glm::vec4(2.0f / 255.0f))) &&
-           glm::dot(DecodeNormal(a.normal_material), DecodeNormal(b.normal_material)) >= 0.99f &&
-           a.normal_material.a == b.normal_material.a;
+testing::AssertionResult Continuous(const Surface& a, const Surface& b) {
+    const auto step = glm::abs(a.color - b.color);
+    const float color = std::max({step.r, step.g, step.b, step.a});
+    const float normal = glm::dot(DecodeNormal(a.normal_material), DecodeNormal(b.normal_material));
+    const bool same =
+        color <= 2.0f / 255.0f && normal >= 0.99f && a.normal_material.a == b.normal_material.a;
+    return (same ? testing::AssertionSuccess() : testing::AssertionFailure())
+           << "largest color step " << color * 255 << "/255, normal dot " << normal << ", material "
+           << a.normal_material.a * 255 << " and " << b.normal_material.a * 255;
 }
 
 class AtlasLayerReadback : public FoliageTest::FoliageRebuildTest {
@@ -263,7 +268,8 @@ protected:
         shader.setVec3("u_farWorldOrigin", origin + shift, 0, 0);
         glVertexAttrib3f(3, origin, 0, 0);
         if (far)
-            glVertexAttrib3f(1, 0, cliff ? 1 : 0, 0);
+            // As fetched from a far tile: position bytes in XY, the octahedral normal in ZW.
+            glVertexAttrib4f(1, 0.5f, -0.5f, 0, cliff ? 1 : 0);
         else
             glVertexAttrib3f(1, 0, cliff ? 0 : 1, cliff ? 1 : 0);
         glVertexAttribI1ui(2, material);
