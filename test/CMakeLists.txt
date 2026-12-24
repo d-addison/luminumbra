@@ -720,6 +720,7 @@ add_library(server_world_test_support STATIC
     ../src/luminumbra_server/BalancedBodies.cpp
     ../src/luminumbra_server/ServerWorldRunner.cpp
     ../src/luminumbra_server/HostSecret.cpp
+    ../src/luminumbra_server/PrivateKeyFile.cpp
     ../src/luminumbra_server/ServerWorldSession.cpp
     ../src/luminumbra_server/TerrainEditRoster.cpp
 )
@@ -732,6 +733,7 @@ add_executable(runtime_join_test
     ${_authority_profile_test_seam}
     common/LockstepReconnect_test.cpp
     common/RuntimeCheckpoint_test.cpp
+    common/PrivateKeyFile_test.cpp
     common/SessionActions_test.cpp
     common/SessionBodies_test.cpp
     common/SessionJoinProtocol_test.cpp
