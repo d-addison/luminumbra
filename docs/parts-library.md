@@ -210,6 +210,95 @@ temporary validation buffers, metadata, driver allocations and draws retained
 by the host after placement. The `KitBrowserModel` test exercises the
 seventeenth request, byte boundaries and reload with identical pins.
 
+## Kits in the playable world {#parts-world-kits}
+
+A kit reaches the normal game as an installed asset pack. The client reads no other
+location for it. At startup it lists the packs of `config/game-asset-packs.json` whose
+`install_dir` is `game-assets/kits/<name>/<version>` and checks every file against its pin.
+
+- A pack that is not installed is skipped. Generated plants, trees and rocks stay.
+- A damaged pack, an unlisted file or content that does not match refuses world entry. The
+  message names the pack and the fault, or the repair command.
+- The world hash, saves and the simulation never see a kit. Kit rocks have no collision,
+  like the generated dressing rocks they replace.
+
+A pack holds:
+
+| Path | Content |
+|---|---|
+| `kit.json` | What the pack places. See below. |
+| `library/` | `pins.json`, `bundles.json` and the fetched bundles, as in the parts library. |
+| `installed/`, `cache/` | Compiled LODs from `prepare_kit_browser.py --world`. |
+| Tree directories | One `canopy.json` with its meshes for each tree. See @ref parts-canopy. |
+
+```json
+{
+  "schema": "luminumbra.world_kit.v1",
+  "cover": {"bundle": "atlas-v2"},
+  "canopy": {"bundle": "atlas-v2", "anchor": "raincomb",
+             "trees": [{"directory": "trees/raincomb", "sha256": "<canopy.json sha256>"}]},
+  "rocks": {"bundle": "rocks-v1", "parts": ["boulder", "geode"], "glow": []}
+}
+```
+
+Every role is optional, but a pack must name at least one. An unknown role is refused, so
+that content for a later engine cannot vanish silently. Ruins and cairns will add roles here
+together with their placement rules.
+
+**Caves.** `caves` names the prop parts that may dress a surveyed opening. Without it the
+engine uses its own stalagmites, stalactites, rubble and glowing growth.
+
+```json
+"caves": {"bundle": "caves-v1", "parts": [
+  {"part": "drip_stone", "role": "floor", "attachment": "root"},
+  {"part": "lumin_cluster", "role": "wall", "attachment": "root", "glow": {
+     "schema": "luminumbra.emission.v1", "material_version": 1, "kit_id": "<bundle kit_id>",
+     "part": "lumin_cluster", "material": "LuminCrystal", "linear_rgb": [0.2, 0.8, 0.6],
+     "intensity": 3, "radius_m": 4, "aether_response": 1, "pulse_amplitude": 0.05,
+     "pulse_hz": 0.2}}
+]}
+```
+
+- `role` is `floor`, `ceiling` or `wall`. Each part is listed once, at most 64 parts.
+- `attachment` names a prop socket. Its origin lands on the surveyed surface and its Y axis
+  points away from the rock, so the part grows along +Y.
+- Each part is a prop with a complete LOD chain within the visible triangle budget.
+- A part that emits light needs `glow`, one glowing material in each level with an sRGB
+  emissive texture, `material_id` `glass` and no `soil` slot. Do not give `masks` or `hum`.
+- Keep parts small (about 0.8 m tall, 0.5 m wide). A part that would narrow the walking
+  route is left out at that mount.
+- Cave sounds are not part of this format yet.
+
+**Cover.** The bundle must have the `kit_id` that `data/common/atlas_content.json` names,
+because the biome, density and slope rules select its anchors by id. A missing anchor keeps
+its generated plant. The cards show every species variant. Near the camera, a share of the
+cards also gets the part's real mesh. That needs a last LOD of at most 800 triangles, the
+average budget of `ModelDetail.h`. A part without one stays on cards and logs a notice.
+`_WIND` may be absent, and near meshes do not sway even when it is present.
+
+**Canopy.** One tree, or three to five variants of one species. `anchor` names the species
+group in the bundle. The generated tree species keep their placement rules. The sound fields
+are optional: leave out both for a silent tree. Kit trees wear the engine's bark and leaf
+textures, so render `views.alpha` with the engine's leaf cutout. Startup compares the two. A
+mismatch keeps the engine's trees and blocks world entry with the part, level and view.
+
+**Rocks.** Prop parts that replace one in four generated dressing rocks. They keep glass,
+emission, subsurface and other finish classes, material library slots, LODs and variation.
+The last LOD must have at most 800 triangles, or the pack is refused. An entry in `glow` is
+a `luminumbra.emission.v1` profile without `masks` or `hum`. It turns the part's one
+emissive texture into an authored light.
+
+Prepare the compiled LODs before the pack is archived and pinned:
+
+```sh
+python3 -B tools/assets/prepare_kit_browser.py --world --library <pack>/library \
+  --installed <pack>/installed --cache <pack>/cache --processor <asset_processor>
+```
+
+Each GLB takes about five files in the pack, and `acquire.py` accepts 256 files per pack.
+`test/fixtures/world_content/world_kit.py` builds a complete small pack from code, and
+`WorldKits` in CTest loads and places it.
+
 ## Fetch and test
 
 From the checkout with a configured release tree, run
@@ -321,6 +410,10 @@ A binding covers one species and replaces geometry under the existing trunk,
 branches and leaves placement and material keys. The default tree pack stays
 active until a replacement is supplied.
 
+Sound is optional. A document with neither `sound_part` nor `sound_id` is a
+silent tree and needs no sound table. A document with one of the two, or with
+a binding that does not match the kit's sound table, is refused.
+
 For each delivery the producer supplies the following inputs.
 
 - Provide leaf-preserving GLBs for each role at levels 0 through 2 with
@@ -348,8 +441,8 @@ For each delivery the producer supplies the following inputs.
 - Optionally set `atlas.max_distance_m` to a positive distance in metres
   (default 3000). Use the same value for every variant of the species. The
   shorter of this distance and the hardware tier limit applies to the quad.
-- Supply a tree rustle recording, its bank event and the matching pinned
-  part sound binding. One site keeps the same loop through all four levels.
+- Optionally supply a tree rustle recording, its bank event and the matching
+  pinned part sound binding. Omit both sound members for a silent tree. One site keeps the same loop through all four levels.
 
 The pinned Atlas kit supplies a fern rustle binding and two generic test
 meshes. The canopy fixture borrows the binding, synthesizes PCM and builds

@@ -25,6 +25,10 @@ uniform int u_matlibEntry; // One-based. Zero selects the original 2D samplers.
 uniform vec2 u_matlibStrip;
 uniform sampler2D u_baseColor;
 uniform bool u_mipDebug = false;
+uniform bool u_temporal = false;
+uniform mat4 u_prev_view_proj;
+uniform vec2 u_inv_screen_size;
+uniform vec2 u_jitter_ndc; // Raster offset removed from the current position.
 uniform float u_firstMip;
 uniform sampler2D u_metallicRoughness;
 uniform sampler2D u_normalMap;
@@ -200,8 +204,14 @@ void main() {
         float t = clamp(floor(max(mip, 0.0) + u_firstMip) / 8.0, 0.0, 1.0);
         gAlbedoRoughness.rgb = vec3(t, 1.0 - abs(2.0 * t - 1.0), 1.0 - t);
     }
-    // The first static profile has no temporal history; its caller refuses TAAU.
+    // World draws stand still, so only the camera moves them. Hosts without a
+    // temporal resolve keep the zero vector.
     gMotionVector = vec2(0.0);
+    if (u_temporal) {
+        vec2 current = gl_FragCoord.xy * u_inv_screen_size * 2.0 - 1.0 - u_jitter_ndc;
+        vec4 previous = u_prev_view_proj * vec4(worldPosition, 1.0);
+        if (previous.w > 1e-5) gMotionVector = current - previous.xy / previous.w;
+    }
     gAuthoredSurface = vec4(sharedTile ? vec3(0.0) : texture(u_emissive, sampleUv(4)).rgb * u_emissiveFactor,
                             authoredTag(SurfaceFinish(0u, 0u)) + u_glowResponse);
     // A finish tag replaces the glow response lane; finish materials keep the authored factor.

@@ -63,6 +63,16 @@ class FrameAudioOwnershipContract(unittest.TestCase):
             self.assertIn(f"audio.{timer}Timer", source)
         self.assertIn("audio.sunUp", source)
 
+    def test_the_client_surveys_and_publishes_cave_dressing(self):
+        source = read(ROOT / "src/luminumbra_client/main_client.cpp")
+        tick = source.index("g_app.audio.caveLive.Tick(")
+        frame = source.index("cave = caves.Frame(", tick)
+        submit = source.index("kitBrowser.Submit(", frame)
+        self.assertIn("AppendCaveDraws(g_app.kits.Draws(", source[submit:submit + 600])
+        self.assertIn("cave));", source[submit:submit + 600])
+        state = read(APP / "FrameAudioState.h")
+        self.assertIn("caveLive.Reset();", state)
+
     def test_world_lifecycle_and_sole_frame_caller_share_owner(self):
         source = read(ROOT / "src/luminumbra_client/main_client.cpp")
         self.assertRegex(source, r"auto gameSession = std::make_unique<Luminumbra::world::GameSession>\(\);"

@@ -12,12 +12,21 @@ bool LoadWorldFoliage(FoliagePass& pass,
                       const std::filesystem::path& data_root,
                       const Systems::SHIELD_WorldSystem& world,
                       std::optional<glm::vec2> spawn) {
+    return LoadWorldFoliage(pass, data_root, world, spawn, nullptr);
+}
+
+bool LoadWorldFoliage(FoliagePass& pass,
+                      const std::filesystem::path& data_root,
+                      const Systems::SHIELD_WorldSystem& world,
+                      std::optional<glm::vec2> spawn,
+                      const Client::App::WorldContentKit* kit) {
     const auto directory = Client::ResolveFoliageDirectory(data_root.parent_path());
+    // The standalone palette of a world without biomes has no parts for a kit to supply.
     return pass.load_scatter_set(directory / "scatter_set.json",
                                  world.biomes_enabled() ? &world.biome_table() : nullptr,
                                  world.get_seed(),
                                  spawn,
-                                 nullptr,
+                                 world.biomes_enabled() ? kit : nullptr,
                                  nullptr,
                                  data_root / "common/atlas_content.json");
 }

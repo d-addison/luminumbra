@@ -27,6 +27,7 @@ float Number(const Json& value) {
 }
 
 std::string Id(const Json& value) {
+    Require(value.is_string(), "expected text");
     const auto name = value.get<std::string>();
     Require(!name.empty() && name.size() <= 64 && name[0] >= 'a' && name[0] <= 'z' &&
                 name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") ==
@@ -60,7 +61,10 @@ Canopy Canopy::Compile(std::string_view document,
                 Require(objects.back().insert(v.get<std::string>()).second, "duplicate key");
             return true;
         });
-    Require(document.find('\0') == std::string_view::npos && data.size() == 11 &&
+    // A tree without a rustle leaves out both sound members. One of them alone is malformed.
+    const bool audible = data.contains("sound_part");
+    Require(audible == data.contains("sound_id"), "sound binding");
+    Require(document.find('\0') == std::string_view::npos && data.size() == (audible ? 11u : 9u) &&
                 data.at("schema") == "luminumbra.canopy.v1" && data.at("kit_id") == kit.kitId,
             "schema or kit");
     for (const auto* version : {"material_version", "acoustic_version"})
@@ -77,13 +81,17 @@ Canopy Canopy::Compile(std::string_view document,
         sound.lodCount = kTreeLodCount;
         return sound;
     };
-    tree.sound = donor(Id(data.at("sound_part")));
-    Require(tree.sound.soundId == Id(data.at("sound_id")), "sound binding");
+    if (audible) {
+        tree.sound = donor(Id(data.at("sound_part")));
+        Require(tree.sound.soundId == Id(data.at("sound_id")), "sound binding");
+    }
     const auto& pools = kit.variations.canopy;
     if (const auto found = pools.find(tree.part); found != pools.end()) {
         tree.variation = found->second;
-        for (const auto& member : tree.variation->pool)
-            tree.variationSounds.push_back(donor(member.part));
+        for (const auto& member : tree.variation->pool) {
+            Require(kit.parts.contains(member.part), "unknown variation part");
+            tree.variationSounds.push_back(audible ? donor(member.part) : Client::App::PartSound{});
+        }
     }
     const auto& atlas = data.at("atlas");
     const bool capped = atlas.contains("max_distance_m");

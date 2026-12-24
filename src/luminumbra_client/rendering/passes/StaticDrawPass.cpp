@@ -199,7 +199,18 @@ StaticDrawStats StaticDrawPass::Render(const RenderView& view,
     std::string mesh_key;
     const auto* surface = caller ? caller->surface_weather : nullptr;
     bool first_draw = true;
+    const bool culls = caller && caller->frustum_cull;
+    ModelDetailStats visible;
+    const StaticDraw* last_visible = nullptr;
     const auto write_deferred = [&](const StaticDraw& draw) {
+        // A culled snapshot counts only submitted placements, whose draws are contiguous.
+        if (culls && (!last_visible || last_visible->key.instance_id != draw.key.instance_id)) {
+            if (draw.merged_proxy)
+                ++visible.merged_proxies;
+            else
+                ++visible.lod_histogram[draw.lod_level];
+            last_visible = &draw;
+        }
         // The batch binds its program before this per-draw callback.
         if (first_draw) {
             UploadSurfaceWeather(shader, surface, "matte_dielectric");
@@ -248,7 +259,7 @@ StaticDrawStats StaticDrawPass::Render(const RenderView& view,
             }
         }
     }
-    stats.model_detail = impl.opaque;
+    stats.model_detail = culls ? visible : impl.opaque;
     stats.model_detail.submitted_triangles = stats.indices / 3;
     stats.glass_detail = impl.blended;
     stats.glass_detail.submitted_triangles = stats.glass.indices / 3;

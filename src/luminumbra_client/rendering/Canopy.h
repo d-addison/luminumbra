@@ -28,7 +28,7 @@ struct Canopy {
 
     std::string part;
     std::string digest;
-    Client::App::PartSound sound;
+    Client::App::PartSound sound; // Empty for a silent tree.
     std::shared_ptr<const Client::App::VariationSet> variation;
     std::vector<Client::App::PartSound> variationSounds;
     TreeLodConfig lod;
@@ -69,7 +69,8 @@ struct Canopy {
     CanopySource source(
         std::uint64_t site, glm::vec3 position, float distance, bool atlas, float scale = 1) const {
         const auto& donor = variation ? variationSounds.at(variation->selectIndex(site)) : sound;
-        return {&donor, site, position, static_cast<std::size_t>(select(distance, scale, atlas))};
+        const auto* rustle = donor.soundId.empty() ? nullptr : &donor;
+        return {rustle, site, position, static_cast<std::size_t>(select(distance, scale, atlas))};
     }
 };
 } // namespace Luminumbra::Rendering

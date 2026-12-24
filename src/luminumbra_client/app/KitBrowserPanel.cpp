@@ -1,12 +1,14 @@
 #include "app/KitBrowserPanel.h"
 
 #include "core/Environment.h"
+#include "core/Log.h"
 #include "rendering/Camera.h"
 #include "rendering/RenderPipeline.h"
 
 #include <cinttypes>
 #include <cmath>
 #include <imgui.h>
+#include <utility>
 
 namespace Luminumbra::Client::App {
 namespace {
@@ -205,7 +207,7 @@ void KitBrowserPanel::BeginFrame(
     }
     if (!visible && !capture && browser.Active())
         Stop();
-    if (!browser.Active() && !placed && !caves) {
+    if (!browser.Active() && !placed) {
         Restore(renderer);
     }
     if (sceneCapture && !capture) {
@@ -219,17 +221,26 @@ void KitBrowserPanel::BeginFrame(
     }
 }
 
-void KitBrowserPanel::Submit(Rendering::RenderPipeline& renderer,
+bool KitBrowserPanel::Submit(Rendering::RenderPipeline& renderer,
                              const Rendering::Camera& camera,
-                             std::shared_ptr<const Rendering::StaticDrawSnapshot> current) {
+                             std::shared_ptr<const Rendering::StaticDrawSnapshot> current,
+                             std::shared_ptr<const Rendering::StaticDrawSnapshot> world) {
     ground.Import(std::move(current));
-    if (!browser.Active() && !ground.HasParts() && !caves) {
-        Restore(renderer);
-        return;
+    const auto width = renderer.screen_width();
+    const auto height = renderer.screen_height();
+    if (world && (width > 4096 || height > 4096)) {
+        if (!std::exchange(oversized, true))
+            LUMINUMBRA_CORE_WARN("World kit parts are hidden: the viewport exceeds 4096 per axis.");
+        world.reset();
     }
+    if (!browser.Active() && !ground.HasParts()) {
+        Restore(renderer);
+        const bool shown = world != nullptr;
+        renderer.set_authored_static_draws(std::move(world));
+        return shown;
+    }
+    const bool shown = world != nullptr;
     try {
-        const auto width = renderer.screen_width();
-        const auto height = renderer.screen_height();
         if (width == 0 || height == 0 || width > 4096 || height > 4096)
             throw std::invalid_argument("Static preview requires a viewport up to 4096 per axis.");
         const glm::dmat4 view = camera.GetViewMatrix();
@@ -243,12 +254,10 @@ void KitBrowserPanel::Submit(Rendering::RenderPipeline& renderer,
                 combined->draws.end(), frame.draws->draws.begin(), frame.draws->draws.end());
             draws = std::move(combined);
         }
-        if (caves && draws) {
-            auto combined = std::make_shared<Rendering::StaticDrawSnapshot>(*draws);
-            combined->draws.insert(combined->draws.end(), caves->draws.begin(), caves->draws.end());
+        if (world) {
+            auto combined = std::make_shared<Rendering::StaticDrawSnapshot>(*world);
+            combined->draws.insert(combined->draws.end(), draws->draws.begin(), draws->draws.end());
             draws = std::move(combined);
-        } else if (caves) {
-            draws = caves;
         }
         if (draws->draws.size() > 65536)
             throw std::invalid_argument("Kit draws exceed the static draw budget.");
@@ -271,11 +280,12 @@ void KitBrowserPanel::Submit(Rendering::RenderPipeline& renderer,
                            view);
     } catch (const std::exception& error) {
         Stop();
-        caves.reset();
         Restore(renderer);
         if (capture)
             throw;
         message = error.what();
+        return false;
     }
+    return shown;
 }
 } // namespace Luminumbra::Client::App

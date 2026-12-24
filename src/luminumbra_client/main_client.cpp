@@ -436,6 +436,10 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
                 tf.position = r.position; // settled into ground
                 tf.scale = r.scale;
                 tf.rotation = r.rotation;
+                // A kit rock takes over the drawing only. The entity stays, so entity ids do
+                // not depend on the installed content.
+                if (g_app.kits.PlaceRock(r.position + glm::vec3(0, .35f * r.scale.x, 0)))
+                    continue;
                 auto& sm = reg.emplace<Luminumbra::Components::StaticMeshComponent>(e);
                 sm.meshPath = "procgen://rock_" + std::to_string(r.palette_index);
                 sm.materialId = 1u; // Stone -> stone triplanar texture
@@ -1222,12 +1226,17 @@ static void UpdateFoliageScatter(ClientAppContext& g_app,
         if (fol_ws != nullptr && g_camera) {
             if (!g_app.foliage.loaded) {
                 const bool grass_enabled = foliage->enabled();
-                Luminumbra::Rendering::LoadWorldFoliage(
-                    *foliage,
-                    root_dir / "data",
-                    *fol_ws,
-                    glm::vec2(gameSession->GetMetadata().spawnPoint.x,
-                              gameSession->GetMetadata().spawnPoint.z));
+                const glm::vec2 spawn(gameSession->GetMetadata().spawnPoint.x,
+                                      gameSession->GetMetadata().spawnPoint.z);
+                const auto* kit = g_app.kits.Cover();
+                if (!Luminumbra::Rendering::LoadWorldFoliage(
+                        *foliage, root_dir / "data", *fol_ws, spawn, kit) &&
+                    kit) {
+                    LUMINUMBRA_CORE_ERROR("The ground cover kit does not fit this world's cover "
+                                          "rules. Using generated plants.");
+                    Luminumbra::Rendering::LoadWorldFoliage(
+                        *foliage, root_dir / "data", *fol_ws, spawn);
+                }
                 foliage->set_enabled(grass_enabled);
                 g_app.foliage.loaded = true;
             }
@@ -1334,6 +1343,7 @@ static void UpdateFoliageScatter(ClientAppContext& g_app,
                 g_camera->Position,
                 complete ? Luminumbra::Rendering::FoliagePass::Preparation::Complete
                          : Luminumbra::Rendering::FoliagePass::Preparation::Deferred);
+            g_app.kits.UpdatePlants(*foliage, chunk_scatter, g_camera->Position);
             rb_foliage_ms = std::chrono::duration<double, std::milli>(
                                 std::chrono::steady_clock::now() - _rb_fol_t0)
                                 .count(); //
@@ -3118,12 +3128,18 @@ int main(int argc, char* argv[]) {
         ssao_quality = 0; // Keep the existing malformed-value fallback.
         Luminumbra::Core::ParseNumber(*sq, ssao_quality);
     }
-    const std::string game_asset_startup_error = VerifyGameAssets(root_dir);
+    std::string game_asset_startup_error = VerifyGameAssets(root_dir);
     // Mesh keys, canopy roles and the impostor atlas follow the pinned tree pack version.
     Luminumbra::Rendering::SetTreeImpostorAtlasName(TreePackId(root_dir));
+    renderPipeline.enable_static_model_content(game_asset_startup_error.empty());
+    // A damaged kit blocks world entry with its message, like a damaged required pack.
+    if (const auto refusal = g_app.kits.Load(root_dir); game_asset_startup_error.empty())
+        game_asset_startup_error = refusal;
+    if (auto& trees = g_app.kits.Content().trees)
+        renderPipeline.set_canopy_variants(trees->kit, trees->anchor, std::move(trees->variants));
+    renderPipeline.set_world_static_draws(g_app.kits.HasDraws());
     if (!game_asset_startup_error.empty())
         LUMINUMBRA_CORE_WARN("{}", game_asset_startup_error);
-    renderPipeline.enable_static_model_content(game_asset_startup_error.empty());
     // Share the existing startup refusal/teardown path; no world exists yet.
     graphics_ready = graphics_ready && temporal_weather_ready;
     if (!graphics_ready || !renderPipeline.startup(static_cast<Luminumbra::u32>(framebufferWidth),
@@ -3143,6 +3159,13 @@ int main(int argc, char* argv[]) {
         return !temporal_weather_ready || Luminumbra::Filesystem::capture_content_paths().refused()
                    ? 2
                    : -1;
+    }
+    // Only startup can compare a kit tree with its reference views. A mismatch blocks world
+    // entry with its message, like any other damaged kit.
+    if (const auto& refusal = renderPipeline.canopy_refusal(); !refusal.empty()) {
+        LUMINUMBRA_CORE_ERROR("World kit: {}", refusal);
+        if (game_asset_startup_error.empty())
+            game_asset_startup_error = "Invalid world kit: " + refusal;
     }
     if (gpu_pass_timing_enabled) {
         const nlohmann::json report = {{"schema", "luminumbra.gpu_pass_timing.v1"},
@@ -3347,6 +3370,8 @@ int main(int argc, char* argv[]) {
         g_procgen.live.load(FoliageDirectory(root_dir) / "scatter_set.json");
         g_app.worldDressing = {};
         g_app.foragers = {};
+        g_app.kits.ResetWorld();
+        renderPipeline.set_authored_static_draws({});
         trace_events = {};
         renderPipeline.UpdateGroundTraces(trace_events.mirror);
         const auto& world_type = gameSession->GetMetadata().worldType;
@@ -6035,10 +6060,10 @@ int main(int argc, char* argv[]) {
                                                             : gameStateManager.GetCurrentState();
 
         try {
-            if (currentState != GameState::IN_GAME && kitBrowser.HasCaveDraws()) {
+            if (currentState != GameState::IN_GAME && g_app.audio.caves.drawn) {
                 g_app.audio.caves.Silence(*audioManager);
                 g_app.audio.hum.update(*audioManager, {}, false);
-                kitBrowser.SetCaveDraws({});
+                g_app.audio.caves.drawn = false;
             }
             kitBrowser.BeginFrame(
                 renderPipeline,
@@ -6053,6 +6078,8 @@ int main(int argc, char* argv[]) {
             exit_code = 2;
             break;
         }
+        if (currentState == GameState::MAIN_MENU)
+            renderPipeline.set_authored_static_draws({});
 
         // Frame audio — 3D listener, player footsteps, and the living-world
         // rain/creature-call region (app/FrameAudio.cpp).
@@ -7520,19 +7547,30 @@ int main(int argc, char* argv[]) {
                          .benchmark = !g_app.capture.render_benchmark_path.empty(),
                          .headless = hidden_window || g_windowState.mode == WindowMode::Headless,
                          .test_harness = sky_test_harness});
-                    const bool updateCaveAudio =
-                        g_app.audio.caves.fitted || kitBrowser.HasCaveDraws();
+                    auto& caves = g_app.audio.caves;
+                    const auto& worldSystem = *gameSession->GetWorldSystem();
+                    g_app.audio.caveLive.Tick(jobSystem,
+                                              worldSystem,
+                                              g_camera->Position,
+                                              caves,
+                                              g_app.kits.Content().caves);
+                    const bool updateCaveAudio = caves.fitted || caves.drawn;
                     try {
                         // Simulation may settle or remove a member after BeginFrame.
+                        CaveDraws cave;
                         if (updateCaveAudio)
-                            kitBrowser.SetCaveDraws(
-                                g_app.audio.caves.Frame(gameSession->GetWorldSystem(),
-                                                        *audioManager,
-                                                        g_camera->Position,
-                                                        observedFrame));
-                        kitBrowser.Submit(renderPipeline,
-                                          *g_camera,
-                                          kitGround.Snapshot(&gameSession->GetGroundObjects()));
+                            cave = caves.Frame(gameSession->GetWorldSystem(),
+                                               *audioManager,
+                                               g_camera->Position,
+                                               observedFrame);
+                        const bool shown = kitBrowser.Submit(
+                            renderPipeline,
+                            *g_camera,
+                            kitGround.Snapshot(&gameSession->GetGroundObjects()),
+                            AppendCaveDraws(g_app.kits.Draws(renderPipeline.lod_view(*g_camera),
+                                                             g_camera->Position),
+                                            cave));
+                        caves.drawn = shown && cave;
                     } catch (const std::exception& error) {
                         LUMINUMBRA_CORE_ERROR("Kit preview failed: {}", error.what());
                         exit_code = 2;
@@ -7558,7 +7596,7 @@ int main(int argc, char* argv[]) {
                     if (updateCaveAudio) {
                         // No draws after submit: retired, or refused by the renderer.
                         // Keeping a refused fit would restart its beds every frame.
-                        if (!kitBrowser.HasCaveDraws())
+                        if (!g_app.audio.caves.drawn)
                             g_app.audio.caves.Retire(*audioManager);
                         // The ordinary listener update precedes simulation edits. Reconcile
                         // the selected hum with the newly submitted sites before the next tick.

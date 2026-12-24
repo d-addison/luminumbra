@@ -124,6 +124,18 @@ bool valid_program(GLuint program, bool diagnostic) {
            matches("u_propStory", GL_FLOAT_VEC3) && matches("u_propMarks", GL_FLOAT_VEC4);
 }
 
+bool visible(const RenderView& view, const StaticBounds& bounds) {
+    for (const auto& plane : view.frustum_planes()) {
+        double distance = plane[3];
+        for (unsigned axis = 0; axis < 3; ++axis)
+            distance +=
+                plane[axis] * (plane[axis] < 0 ? bounds.minimum[axis] : bounds.maximum[axis]);
+        if (distance < 0)
+            return false;
+    }
+    return true;
+}
+
 constexpr GLuint base_unit = 5, data_unit = 6;
 struct GlState {
     GLint program{}, vao{}, front_face{}, active{}, array_buffer{};
@@ -863,20 +875,9 @@ struct StaticResources::Storage {
         // all consumers before reducing any immutable resource.
         for (std::size_t i = 0; i < prepared.size(); ++i) {
             const auto& draw = batch.snapshot->draws[i];
-            const auto& bounds = draw.world_bounds;
-            bool visible = true;
-            for (const auto& plane : batch.view.frustum_planes()) {
-                double distance = plane[3];
-                for (unsigned axis = 0; axis < 3; ++axis)
-                    distance += plane[axis] *
-                                (plane[axis] < 0 ? bounds.minimum[axis] : bounds.maximum[axis]);
-                if (distance < 0) {
-                    visible = false;
-                    break;
-                }
-            }
+            const bool in_view = visible(batch.view, draw.world_bounds);
             const auto touch = [&](PooledTexture& entry) {
-                entry.demand.visible |= visible;
+                entry.demand.visible |= in_view;
                 entry.demand.hero_held |= draw.hero_held;
             };
             const auto& item = prepared[i];
@@ -1048,7 +1049,20 @@ bool Gl::draw_static(const StaticBatch& batch) {
     const auto& view = batch.view;
     bind_program(program);
     set_uniform(program, "u_view", glm::make_mat4(view.view().data()));
-    set_uniform(program, "u_projection", glm::make_mat4(view.projection().data()));
+    const auto* temporal =
+        batch.caller && batch.caller->temporal ? &*batch.caller->temporal : nullptr;
+    set_uniform(program,
+                "u_projection",
+                temporal ? temporal->projection : glm::make_mat4(view.projection().data()));
+    set_uniform(program, "u_temporal", temporal != nullptr);
+    if (temporal) {
+        set_uniform(program, "u_prev_view_proj", temporal->previous_view_projection);
+        set_uniform(program,
+                    "u_inv_screen_size",
+                    1.0f / static_cast<float>(view.description().width),
+                    1.0f / static_cast<float>(view.description().height));
+        set_uniform(program, "u_jitter_ndc", temporal->jitter.x, temporal->jitter.y);
+    }
     set_uniform(program, "u_normalView", glm::mat3(glm::make_mat4(view.view().data())));
     const auto specular_aa = batch.caller ? batch.caller->specular_aa : SpecularAntialiasing{};
     set_uniform(program, "u_mipDebug", batch.caller && batch.caller->texture_pool.debug);
@@ -1059,9 +1073,14 @@ bool Gl::draw_static(const StaticBatch& batch) {
 
     // Both arrays stay bound across ordinary draws and changes of material index.
     const LibraryObject* bound = nullptr;
+    const bool cull = batch.caller && batch.caller->frustum_cull;
     for (size_t i = 0; i < draws.size(); ++i) {
         if (draws[i].material->alpha_mode == StaticAlphaMode::Blend)
             continue;
+        if (cull && !visible(batch.view, draws[i].world_bounds)) {
+            ++batch.stats.culled;
+            continue;
+        }
         const auto* library = storage.prepared[i].library;
         if (library && library != bound) {
             glActiveTexture(GL_TEXTURE0 + base_unit);

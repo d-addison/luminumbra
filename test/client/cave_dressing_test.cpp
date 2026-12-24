@@ -2,7 +2,9 @@
 #include "../rendering/AtlasGlowFixture.h"
 #include "../rendering/RouteReadability.h"
 #include "../support/UniqueTempPath.h"
+#include "app/CaveContent.h"
 #include "app/CaveDressing.h"
+#include "app/CaveLive.h"
 #include "app/FrameAudioState.h"
 #include "audio/AcousticEnvironmentEstimator.h"
 #include "audio/PropAudio.h"
@@ -12,10 +14,12 @@
 #include <glm/gtc/type_ptr.hpp>
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <set>
+#include <thread>
 
 namespace {
 namespace app = Luminumbra::Client::App;
@@ -279,6 +283,59 @@ TEST_F(AtlasCaveDressing, WorldResetAndRefusedDrawsDropTheOpening) {
     EXPECT_TRUE(mixer.live.empty());
     EXPECT_FALSE(Frame());
     EXPECT_EQ(mixer.starts, 2u);
+}
+
+TEST_F(AtlasCaveDressing, EngineSetDressesTheRouteRepeatablyWithDistanceLevels) {
+    const auto set = app::MakeEngineCaveSet();
+    const auto draw = [&](Vec3 eye) {
+        app::CavePresentation other;
+        other.fitted = app::PlanCaveDressing(route, *set);
+        Mixer quiet;
+        return other.Frame(world.get(), quiet, eye, 0);
+    };
+    const auto first = draw(anchor);
+    const auto second = draw(anchor);
+    const auto far = draw(anchor + Vec3(200, 0, 0));
+    ASSERT_TRUE(first && second && far);
+    ASSERT_EQ(first->draws.size(), second->draws.size());
+    ASSERT_EQ(first->draws.size(), far->draws.size());
+    bool fine = false;
+    for (std::size_t i = 0; i < first->draws.size(); ++i) {
+        EXPECT_EQ(first->draws[i].key, second->draws[i].key);
+        EXPECT_EQ(first->draws[i].model, second->draws[i].model);
+        EXPECT_EQ(first->draws[i].mesh, second->draws[i].mesh);
+        fine = fine || first->draws[i].mesh->identity.ends_with("_lod0");
+        EXPECT_TRUE(far->draws[i].mesh->identity.ends_with("_lod2"));
+    }
+    EXPECT_TRUE(fine);
+}
+
+TEST_F(AtlasCaveDressing, LiveSurveyPublishesDropsAndRefitsDressing) {
+    app::CaveLive live([&](const auto&, Vec3) { return std::vector<Luminumbra::IVec3>{origin}; });
+    app::CavePresentation shown;
+    Mixer quiet;
+    const auto published = [&] {
+        for (int i = 0; i < 5000 && !shown.fitted; ++i) {
+            live.Tick(surveys.jobs, *world, anchor, shown, nullptr);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return shown.fitted != nullptr;
+    };
+    ASSERT_TRUE(published());
+    ASSERT_TRUE(shown.Frame(world.get(), quiet, anchor, 0));
+
+    live.Tick(surveys.jobs, *world, anchor + Vec3(500, 0, 0), shown, nullptr);
+    EXPECT_FALSE(shown.fitted);
+    ASSERT_TRUE(published());
+
+    ASSERT_GT(world->EditTerrainVoxel(anchor, 1.f, false, nullptr), 0);
+    EXPECT_FALSE(shown.Frame(world.get(), quiet, anchor, 0));
+    ASSERT_FALSE(shown.fitted);
+    EXPECT_TRUE(published()) << "no new fit after digging";
+
+    live.Reset();
+    shown.fitted.reset();
+    EXPECT_TRUE(published());
 }
 
 TEST_F(AtlasCaveDressing, CapStableAcrossManifestOrderAndFloodRetiresEverything) {

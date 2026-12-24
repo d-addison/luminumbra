@@ -1,0 +1,108 @@
+#pragma once
+
+#include "app/GameAssets.h"
+#include "app/WorldContentKit.h"
+#include "rendering/Canopy.h"
+#include "rendering/FoliageGroundWork.h"
+#include "rendering/WorldKitDraws.h"
+
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace Luminumbra::Rendering {
+class FoliagePass;
+}
+
+namespace Luminumbra::Client::App {
+
+struct CaveSet;
+
+// Everything the installed kit packs contribute to a world, checked and in memory.
+struct WorldKitContent {
+    using Model = std::shared_ptr<const Rendering::KitModel>;
+    struct Trees {
+        WorldContentKit kit;
+        std::string anchor;
+        std::vector<Rendering::Canopy> variants; // One, or three to five.
+    };
+
+    std::optional<WorldContentKit> cover;
+    std::map<std::string, Model> plants; // Part id to its model. Cards cover the rest.
+    std::optional<Trees> trees;
+    std::vector<Model> rocks;
+    std::shared_ptr<const CaveSet> caves; // Null: the engine's own cave parts.
+    std::vector<std::string> notices;     // Accepted content the engine cannot fully show.
+};
+
+// Reads kit.json (luminumbra.world_kit.v1) and the bundles it names from every pack.
+// Throws std::runtime_error naming the pack when anything is damaged or does not match.
+// `data` is data/common. An empty list gives empty content.
+[[nodiscard]] WorldKitContent LoadWorldKits(std::span<const InstalledPack> packs,
+                                            const std::filesystem::path& data);
+
+// Kit placement for one client. Render state only: no entity, save or simulation access.
+class WorldKits {
+public:
+    // Loads the installed packs once at startup. Returns the refusal, or an empty string.
+    std::string Load(const std::filesystem::path& root);
+    void Adopt(WorldKitContent next);
+    WorldKitContent& Content() {
+        return content;
+    }
+    const WorldContentKit* Cover() const {
+        return content.cover ? &*content.cover : nullptr;
+    }
+
+    bool HasDraws() const {
+        return !content.plants.empty() || !content.rocks.empty();
+    }
+
+    // Forget the placements of the previous world.
+    void ResetWorld();
+
+    // The seam to whatever scatters rocks. `surface` is the terrain point below the rock.
+    // Returns false when this rock stays procedural; the caller then adds its own mesh.
+    // Asking again for a placed rock returns true and adds nothing.
+    bool PlaceRock(const glm::vec3& surface);
+    // For a scatter that unloads cells. Takes the same point; unknown points are ignored.
+    void RemoveRock(const glm::vec3& surface);
+
+    // Near-camera meshes for a share of the ground cover the pass already placed.
+    void UpdatePlants(const Rendering::FoliagePass& pass,
+                      std::span<const Rendering::FoliageScatterInput> columns,
+                      const glm::vec3& eye);
+
+    // Null when nothing is in reach.
+    std::shared_ptr<const Rendering::StaticDrawSnapshot> Draws(const Rendering::LodView& view,
+                                                               const glm::vec3& eye);
+    const Rendering::KitDrawStats& Stats() const {
+        return draws.Stats();
+    }
+
+private:
+    struct PlantColumn {
+        Rendering::FoliageGroundVersion version;
+        std::vector<Rendering::KitSite> sites;
+    };
+
+    WorldKitContent content;
+    Rendering::WorldKitDraws draws;
+    std::map<std::uint64_t, Rendering::KitSite> rocks;
+    std::map<std::pair<int, int>, PlantColumn> plants;
+    bool rocksChanged = false;
+};
+
+// One in kPlantStride placement candidates near the camera becomes a mesh.
+inline constexpr std::uint32_t kPlantStride = 640;
+
+[[nodiscard]] std::vector<Rendering::KitSite>
+KitPlantSites(const Rendering::FoliagePlacement& placement,
+              std::span<const glm::vec4> samples,
+              const std::map<std::string, WorldKitContent::Model>& models);
+
+} // namespace Luminumbra::Client::App

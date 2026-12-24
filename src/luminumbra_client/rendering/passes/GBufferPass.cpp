@@ -15,6 +15,7 @@
 #include "StaticDrawPass.h"
 #include "core/Profiler.h"
 #include "rendering/PerfLeverEnvironment.h"
+#include <luminumbra/rendering/RenderView.h>
 #include <luminumbra/rendering/StaticScene.h>
 #include <stdexcept>
 
@@ -965,6 +966,12 @@ void GBufferPass::prewarm_instance_culling(const std::filesystem::path& root) {
     m_indirect->pass.prewarm(root);
 }
 
+void GBufferPass::prewarm_world_draws(const std::filesystem::path& root) {
+    m_keep_authored_pass = true;
+    if (!m_authored_pass)
+        m_authored_pass = std::make_unique<StaticDrawPass>(root);
+}
+
 void GBufferPass::init_instanced_static_mesh(const std::filesystem::path& root_path) {
     std::string instanced_vert_path = (root_path / "res/shaders/instanced_mesh.vert").string();
     std::string gbuffer_frag_path = (root_path / "res/shaders/g_buffer.frag").string();
@@ -1170,16 +1177,20 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
     const bool authored = input.authored_draws && !input.authored_draws->draws.empty();
     if (authored) {
         if (!input.authored_view || input.authored_temporal_enabled ||
-            ctx.internal_w() != ctx.screen_width || ctx.internal_h() != ctx.screen_height)
+            input.authored_view->description().width != ctx.internal_w() ||
+            input.authored_view->description().height != ctx.internal_h())
             throw std::invalid_argument(
-                "Authored static draws require exact view, scale 1 and TAAU disabled");
+                "Authored static draws require a view of the exact render extent, and a "
+                "temporal caller must supply its history camera");
         if (ctx.frozen_replay && (!m_authored_pass || !m_gbuffer.authored_texture))
             throw std::logic_error("Replay cannot allocate authored resources");
         if (!m_authored_pass)
             m_authored_pass = std::make_unique<StaticDrawPass>(input.root_path);
     } else if (!ctx.frozen_replay) {
         // Closing the kit browser must release the last snapshot and its GPU resources.
-        m_authored_pass.reset();
+        // World kits keep theirs: a placement can come back into reach on any frame.
+        if (!m_keep_authored_pass)
+            m_authored_pass.reset();
         m_texture_residency = {};
     }
     // Instanced LMS4 draws use the same linear HDR plane as prefab draws
@@ -1266,11 +1277,14 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
             authored_caller.specular_aa = m_specular_aa;
             authored_caller.texture_pool = input.texture_pool;
             authored_caller.replay = ctx.frozen_replay;
+            authored_caller.temporal = input.authored_temporal;
+            authored_caller.frustum_cull = input.authored_frustum_cull;
             const auto authored_stats = m_authored_pass->Render(
                 *input.authored_view, input.authored_draws, m_gbuffer, false, &authored_caller);
             m_static_glass = authored_stats.glass;
             m_texture_residency = authored_stats.residency;
             stats.authored_draws += authored_stats.draws;
+            stats.authored_culled += authored_stats.culled;
             stats.authored_indices += authored_stats.indices;
             stats.model_detail.merge(authored_stats.model_detail);
             m_glassDetail.merge(authored_stats.glass_detail);

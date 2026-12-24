@@ -6,6 +6,7 @@
 #include "luminumbra_common/body/BodySweep.h"
 #include "rendering/AtlasEmission.h"
 #include "rendering/TerrainAnchor.h"
+#include "rendering/TreeLod.h"
 
 #include <glm/gtc/type_ptr.hpp>
 
@@ -309,7 +310,10 @@ CaveDraws CavePresentation::Snapshot(const Systems::SHIELD_WorldSystem* world,
     for (const auto& cluster : fitted->clusters) {
         if (Rendering::TerrainRemovesAnchor(*world, cluster.anchor))
             continue;
-        const auto level = std::min(lod, cluster.levels.size() - 1);
+        const float distance = glm::distance(eye, cluster.anchor);
+        const auto level = std::min(
+            std::max(lod, static_cast<std::size_t>(Rendering::SelectStaticPropLod(distance))),
+            cluster.levels.size() - 1);
         const auto& source = cluster.levels[level]->draws;
         std::shared_ptr<const Rendering::StaticMaterial> material;
         if (cluster.light)
@@ -320,7 +324,6 @@ CaveDraws CavePresentation::Snapshot(const Systems::SHIELD_WorldSystem* world,
             if (material)
                 placed.material = material;
         }
-        const float distance = glm::distance(eye, cluster.anchor);
         if (!cluster.bed.events.front().empty() && distance < nearest) {
             nearest = distance;
             bed = cluster.bed;

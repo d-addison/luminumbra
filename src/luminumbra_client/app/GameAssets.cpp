@@ -95,9 +95,10 @@ nlohmann::json ReadManifest(const std::filesystem::path& root) {
 
 std::set<std::string> VerifyFiles(const nlohmann::json& pack,
                                   const std::filesystem::path& directory,
-                                  std::size_t minimum) {
+                                  std::size_t minimum,
+                                  std::size_t maximum = 32) {
     const auto& files = pack.at("files");
-    if (!files.is_array() || files.size() < minimum || files.size() > 32)
+    if (!files.is_array() || files.size() < minimum || files.size() > maximum)
         throw std::runtime_error("Game asset manifest has an invalid required-file count");
     std::set<std::string> verified;
     for (const auto& item : files) {
@@ -113,8 +114,9 @@ std::set<std::string> VerifyFiles(const nlohmann::json& pack,
     return verified;
 }
 
-// Major 1 only: MAJOR.MINOR.PATCH with plain decimal parts and no leading zeros.
-bool SupportedPackVersion(const std::string& version) {
+// Major 1 only, unless the pack carries its own schema: MAJOR.MINOR.PATCH with plain decimal parts
+// and no leading zeros.
+bool SupportedPackVersion(const std::string& version, bool any_major) {
     std::size_t parts = 0;
     std::size_t begin = 0;
     for (;;) {
@@ -122,7 +124,7 @@ bool SupportedPackVersion(const std::string& version) {
         const auto part = version.substr(begin, end == std::string::npos ? end : end - begin);
         if (part.empty() || part.size() > 4 ||
             part.find_first_not_of("0123456789") != std::string::npos ||
-            (part.size() > 1 && part[0] == '0') || (parts == 0 && part != "1"))
+            (part.size() > 1 && part[0] == '0') || (!any_major && parts == 0 && part != "1"))
             return false;
         ++parts;
         if (end == std::string::npos)
@@ -136,12 +138,13 @@ bool SupportedPackVersion(const std::string& version) {
 const nlohmann::json& PinnedPack(const nlohmann::json& manifest,
                                  const char* pack_id,
                                  const char* name,
-                                 std::string& install_dir) {
+                                 std::string& install_dir,
+                                 bool any_major = false) {
     const auto& pack = manifest.at("packs").at(pack_id);
     const auto version = pack.at("version").get<std::string>();
     install_dir = std::string("game-assets/") + name + "/" + version;
     if (manifest.at("schema") != "luminumbra.game.asset-packs.v1" ||
-        !SupportedPackVersion(version) || pack.at("install_dir") != install_dir)
+        !SupportedPackVersion(version, any_major) || pack.at("install_dir") != install_dir)
         throw std::runtime_error(std::string("Unsupported ") + name + " pack version");
     return pack;
 }
@@ -259,6 +262,45 @@ std::string VerifyGameAssets(const std::filesystem::path& root) {
                ". Run python3 tools/assets/acquire.py --repair from the game folder, then restart "
                "the client.";
     }
+}
+
+std::vector<InstalledPack> InstalledKitPacks(const std::filesystem::path& root) {
+    // The same limit as tools/assets/acquire.py.
+    constexpr std::size_t kMaxKitFiles = 256;
+    constexpr std::string_view kKitRoot = "game-assets/kits/";
+    if (!std::filesystem::exists(CheckedPath(root, "game-assets/kits")))
+        return {};
+    std::vector<InstalledPack> result;
+    const auto manifest = ReadManifest(root);
+    for (const auto& [id, pack] : manifest.at("packs").items()) {
+        const auto location = pack.at("install_dir").get<std::string>();
+        if (!location.starts_with(kKitRoot))
+            continue;
+        try {
+            const auto rest = location.substr(kKitRoot.size());
+            const auto name = "kits/" + rest.substr(0, rest.find('/'));
+            std::string pinned;
+            // kit.json declares the format, so a kit release may use any major version.
+            PinnedPack(manifest, id.c_str(), name.c_str(), pinned, true);
+            const auto directory = CheckedPath(root, pinned);
+            if (!std::filesystem::exists(directory))
+                continue;
+            const auto verified = VerifyFiles(pack, directory, 1, kMaxKitFiles);
+            for (const auto& entry : std::filesystem::recursive_directory_iterator(directory)) {
+                if (entry.is_directory() && !entry.is_symlink())
+                    continue;
+                const auto file = entry.path().lexically_relative(directory).generic_string();
+                if (!verified.contains(file))
+                    throw std::runtime_error("Unexpected file in the pack: " + file);
+            }
+            result.push_back({id, directory});
+        } catch (const std::exception& error) {
+            throw std::runtime_error("Invalid kit pack " + id + ". " + error.what() +
+                                     ". Run python3 tools/assets/acquire.py --pack " + id +
+                                     " --repair and restart.");
+        }
+    }
+    return result;
 }
 
 std::string TreePackId(const std::filesystem::path& root) {
