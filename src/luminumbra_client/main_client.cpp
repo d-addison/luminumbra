@@ -6922,7 +6922,19 @@ int main(int argc, char* argv[]) {
                         else
                             world_scatter =
                                 std::make_unique<Luminumbra::Client::WorldScatterStreamer>(
-                                    jobSystem, gameSession->GetRegistry(), std::move(scatter));
+                                    jobSystem,
+                                    gameSession->GetRegistry(),
+                                    std::move(scatter),
+                                    // An installed kit takes over a share of the rocks.
+                                    Luminumbra::Client::ScatterRockStandIns{
+                                        .place =
+                                            [&kits = g_app.kits](const glm::vec3& surface) {
+                                                return kits.PlaceRock(surface);
+                                            },
+                                        .remove =
+                                            [&kits = g_app.kits](const glm::vec3& surface) {
+                                                kits.RemoveRock(surface);
+                                            }});
                     }
                     if (world_scatter) {
                         const auto focus =

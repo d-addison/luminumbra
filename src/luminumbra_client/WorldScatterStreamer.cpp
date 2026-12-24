@@ -32,10 +32,12 @@ std::size_t LayerEntities(const WorldScatter& scatter, ScatterLayer layer) {
 
 WorldScatterStreamer::WorldScatterStreamer(JobSystem& jobs,
                                            entt::registry& registry,
-                                           std::shared_ptr<const WorldScatter> scatter)
+                                           std::shared_ptr<const WorldScatter> scatter,
+                                           ScatterRockStandIns rocks)
     : m_jobs(jobs)
     , m_registry(registry)
-    , m_scatter(std::move(scatter)) {
+    , m_scatter(std::move(scatter))
+    , m_rocks(std::move(rocks)) {
     for (const auto layer : kLayers)
         m_pool_size += LayerEntities(*m_scatter, layer);
     m_free.resize(m_pool_size);
@@ -74,7 +76,7 @@ void WorldScatterStreamer::retire_far_cells(glm::vec2 focus) {
         }
         if (!Finished(unit.job))
             m_abandoned.push_back(unit.job);
-        if (unit.entities.empty()) {
+        if (unit.empty()) {
             it = m_units.erase(it);
             continue;
         }
@@ -146,7 +148,12 @@ std::size_t WorldScatterStreamer::unload(std::size_t budget) {
             m_free.push_back(entity);
             ++changed;
         }
-        it = unit.entities.empty() ? m_units.erase(it) : std::next(it);
+        while (!unit.stand_ins.empty() && changed < budget) {
+            m_rocks.remove(unit.stand_ins.back());
+            unit.stand_ins.pop_back();
+            ++changed;
+        }
+        it = unit.empty() ? m_units.erase(it) : std::next(it);
     }
     return changed;
 }
@@ -163,6 +170,17 @@ std::size_t WorldScatterStreamer::load(std::size_t budget) {
         auto& unit = m_units.at(cell);
         while (unit.next < unit.placements->size()) {
             const auto& placement = (*unit.placements)[unit.next];
+            if (changed >= budget)
+                return changed;
+            if (cell.layer == ScatterLayer::Rock && m_rocks.place) {
+                const auto surface = placement.position + glm::vec3(0, placement.settle, 0);
+                if (m_rocks.place(surface)) {
+                    unit.stand_ins.push_back(surface);
+                    ++changed;
+                    ++unit.next;
+                    continue;
+                }
+            }
             const auto& meshes = m_scatter->parts()[placement.part].meshes;
             // A part never loads by halves; what does not fit waits for the next frame.
             if (meshes.size() > budget - changed || meshes.size() > m_free.size())

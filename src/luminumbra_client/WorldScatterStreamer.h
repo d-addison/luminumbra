@@ -15,6 +15,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <vector>
@@ -23,6 +24,15 @@
 #include <glm/glm.hpp>
 
 namespace Luminumbra::Client {
+
+// Lets other content draw some rocks in place of the generated ones. Leave both empty for none.
+struct ScatterRockStandIns {
+    // Gets the ground point under a rock when its cell loads. True takes the rock over, and
+    // the streamer then draws nothing there. The same point must get the same answer.
+    std::function<bool(const glm::vec3& surface)> place;
+    // Gets the same point, bit for bit, when the cell of a taken rock unloads.
+    std::function<void(const glm::vec3& surface)> remove;
+};
 
 class WorldScatterStreamer {
 public:
@@ -47,10 +57,11 @@ public:
     };
 
     // The world and registry behind `scatter` must outlive this object's jobs. The
-    // destructor waits for them and does not touch the registry.
+    // destructor waits for them and touches neither the registry nor the stand-ins.
     WorldScatterStreamer(JobSystem& jobs,
                          entt::registry& registry,
-                         std::shared_ptr<const WorldScatter> scatter);
+                         std::shared_ptr<const WorldScatter> scatter,
+                         ScatterRockStandIns rocks = {});
     ~WorldScatterStreamer();
     WorldScatterStreamer(const WorldScatterStreamer&) = delete;
     WorldScatterStreamer& operator=(const WorldScatterStreamer&) = delete;
@@ -83,6 +94,11 @@ private:
         std::shared_ptr<std::vector<ScatterPlacement>> placements;
         std::size_t next = 0; // first placement not loaded yet
         std::vector<entt::entity> entities;
+        std::vector<glm::vec3> stand_ins; // ground points of the rocks other content draws
+
+        bool empty() const {
+            return entities.empty() && stand_ins.empty();
+        }
     };
 
     void retire_far_cells(glm::vec2 focus);
@@ -94,6 +110,7 @@ private:
     JobSystem& m_jobs;
     entt::registry& m_registry;
     std::shared_ptr<const WorldScatter> m_scatter;
+    ScatterRockStandIns m_rocks;
     std::map<ScatterCell, Unit> m_units;
     std::vector<JobHandle> m_abandoned; // jobs whose cell went out of reach
     std::vector<entt::entity> m_free;

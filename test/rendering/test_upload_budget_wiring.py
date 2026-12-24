@@ -2178,6 +2178,17 @@ class UploadBudgetWiring(unittest.TestCase):
             wait = body(source, "void " + backend + "::WaitForAcceptedCacheWrites()")
             self.assertEqual(compact(re.sub(r"//[^\n]*", "", wait)), check)
 
+    def test_scatter_rocks_and_kit_rocks_share_one_place_and_remove_point(self):
+        main = compact(self.main)
+        self.assertEqual(main.count("kits.PlaceRock(surface)"), 1)
+        self.assertEqual(main.count("kits.RemoveRock(surface)"), 1)
+        built = main[main.index("std::make_unique<Luminumbra::Client::WorldScatterStreamer>("):]
+        built = built[:built.index("}});")]
+        self.assertRegex(built, r"\.place = \[&kits = g_app\.kits\]\(const glm::vec3& surface\) "
+                                r"\{ return kits\.PlaceRock\(surface\); \}")
+        self.assertRegex(built, r"\.remove = \[&kits = g_app\.kits\]\(const glm::vec3& surface\) "
+                                r"\{ kits\.RemoveRock\(surface\); $")
+
     def test_fallible_world_open_waits_without_discarding_until_revision_changes(self):
         wait = compact(body(self.main, "auto wait_for_world_entry_readers ="))
         self.assertEqual(wait, "renderPipeline.wait_for_world_readers(); "

@@ -14,12 +14,16 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <set>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -552,6 +556,90 @@ protected:
     Luminumbra::JobSystem jobs;
     std::shared_ptr<const WorldScatter> scatter;
 };
+
+// Takes every third rock, like a kit that replaces a share of them, and keeps the live ones.
+struct RockTaker {
+    using Point = std::array<std::uint32_t, 3>;
+    std::set<Point> live;
+    std::size_t unknown_removals = 0;
+
+    static Point Bits(const glm::vec3& p) {
+        return {std::bit_cast<std::uint32_t>(p.x),
+                std::bit_cast<std::uint32_t>(p.y),
+                std::bit_cast<std::uint32_t>(p.z)};
+    }
+    static bool Takes(const glm::vec3& p) {
+        return std::bit_cast<std::uint32_t>(p.x) % 3 == 0;
+    }
+    ScatterRockStandIns hooks() {
+        return {.place =
+                    [this](const glm::vec3& p) {
+                        if (!Takes(p))
+                            return false;
+                        live.insert(Bits(p));
+                        return true;
+                    },
+                .remove =
+                    [this](const glm::vec3& p) {
+                        unknown_removals += 1 - live.erase(Bits(p));
+                    }};
+    }
+};
+
+TEST_F(WorldScatterStreaming, TakenRocksAreDrawnOnceAndGivenBackAtTheSamePoint) {
+    // What must stand around a focus: the taken ground points, and the meshes of the rest.
+    const auto expect = [&](const WorldScatter& content, glm::vec2 focus) {
+        std::pair<std::set<RockTaker::Point>, Drawn> out;
+        for (const auto layer : kLayers) {
+            for (const auto& cell : ScatterCellsInReach(layer, focus, ScatterRule(layer).reach_m)) {
+                for (const auto& p : content.cell(cell)) {
+                    const auto ground = p.position + glm::vec3(0, p.settle, 0);
+                    if (layer == ScatterLayer::Rock && RockTaker::Takes(ground)) {
+                        out.first.insert(RockTaker::Bits(ground));
+                        continue;
+                    }
+                    for (const auto& mesh : content.parts()[p.part].meshes)
+                        out.second.emplace(mesh.key,
+                                           mesh.material,
+                                           p.position.x,
+                                           p.position.y,
+                                           p.position.z,
+                                           p.scale.x);
+                }
+            }
+        }
+        return out;
+    };
+    for (const bool complete : {true, false}) {
+        SCOPED_TRACE(complete);
+        entt::registry registry;
+        RockTaker taker;
+        WorldScatterStreamer streamer(jobs, registry, scatter, taker.hooks());
+        const auto go = [&](glm::vec2 focus) {
+            if (complete)
+                streamer.update(focus, true);
+            else
+                ASSERT_TRUE(Settle(streamer, focus));
+        };
+        const glm::vec2 home{310.0f, -95.0f};
+        // Far enough that no cell stays; the way back asks for the same rocks again.
+        for (const auto focus : {home, home + glm::vec2(5000, 0), home}) {
+            ASSERT_NO_FATAL_FAILURE(go(focus));
+            const auto [taken, drawn] = expect(*scatter, focus);
+            ASSERT_FALSE(taken.empty());
+            EXPECT_EQ(taker.live, taken);
+            EXPECT_EQ(Snapshot(registry), drawn);
+            EXPECT_EQ(taker.unknown_removals, 0u);
+        }
+        // New terrain gives every taken rock back before anything loads again.
+        const auto next = std::make_shared<const WorldScatter>(SyntheticParams(), FlatQueries());
+        streamer.replace(next);
+        EXPECT_TRUE(taker.live.empty());
+        EXPECT_EQ(taker.unknown_removals, 0u);
+        ASSERT_NO_FATAL_FAILURE(go(home));
+        EXPECT_EQ(taker.live, expect(*next, home).first);
+    }
+}
 
 TEST_F(WorldScatterStreaming, CompleteFillsTheFirstFrameAndMatchesTheCells) {
     entt::registry registry;
