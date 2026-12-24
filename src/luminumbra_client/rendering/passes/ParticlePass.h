@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../FallFrame.h"
+#include "../ImpactSurface.h"
 #include "../ParticleQuota.h"
 #include "../RenderContext.h"
 #include "../RenderFrameTypes.h"
@@ -278,6 +279,11 @@ public:
                            float rain_intensity,
                            float snow_intensity);
 
+    // While live weather rains, keeps the splash template registered and follows
+    // the ground and water around the camera, so drops land and splash there
+    // instead of at the authored impact plane. Call after set_precipitation.
+    void follow_rain_ground(const glm::vec3& camera_position, const ImpactSurface::Sampler& sample);
+
     // registers a SPLASH emitter (a zero-spawn-rate burst template)
     // that impact_splash particles trigger when they reach the impact plane. The
     // emitter's spawn_rate is forced to 0 so it produces nothing on its own --
@@ -440,6 +446,9 @@ private:
     std::size_t m_ambient_emitter_index = kMaxEmitters;
     std::array<uint32_t, 2> m_precip_emitters{kInvalidEmitter, kInvalidEmitter};
     std::array<bool, 2> m_precip_load_attempted{};
+    std::filesystem::path m_precip_root;
+    bool m_splash_load_attempted = false;
+    ImpactSurface m_rain_ground;
 
     // per-frame wind velocity (render-only) + splash template index.
     glm::vec3 m_wind_velocity{0.0f};

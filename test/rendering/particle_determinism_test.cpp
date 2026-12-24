@@ -9,6 +9,7 @@
 #include "../support/UniqueTempPath.h"
 #include "luminumbra_common/core/IntegerPrimitives.h"
 #include "rendering/EffectHost.h"
+#include "rendering/ImpactSurface.h"
 #include "rendering/passes/ParticlePass.h"
 
 #include <glad/glad.h>
@@ -21,6 +22,7 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <string>
 
 namespace {
@@ -949,6 +951,88 @@ TEST_F(ParticleLiveTest, EffectHostInstancesReachTheDrawAndStopWithTheEffect) {
 }
 
 } // namespace
+
+TEST_F(ParticleLiveTest, LiveRainSplashesOnTheGroundItReaches) {
+    constexpr uint32_t kSplashType = 3u;
+    const glm::vec3 camera(5.0f, 48.0f, -3.0f);
+    float raised = 0.0f;
+    const auto slope = [&](float x) {
+        return 40.0f + raised + 0.25f * x;
+    };
+    const auto rain = [&](bool followed) {
+        for (int frame = 0; frame < 90; ++frame) {
+            pass.set_precipitation(particle_root, camera, 1.0f, 0.0f);
+            if (followed) {
+                pass.follow_rain_ground(
+                    camera, [&](int x, int) { return slope(static_cast<float>(x)); });
+            }
+            pass.update(1.0f / 60.0f);
+        }
+    };
+    const auto splashes = [&] {
+        pass.rebuild_emitter_descriptors(1u, 1u);
+        std::vector<ParticlePass::LiveParticleState> found;
+        for (const auto& particle : pass.live_particle_states()) {
+            if (pass.emitter_descriptors().at(particle.emitter_index).type == kSplashType) {
+                found.push_back(particle);
+            }
+        }
+        EXPECT_EQ(found.size(), pass.quota_telemetry().of(ParticleCategory::Contact).live);
+        return found;
+    };
+
+    rain(false);
+    EXPECT_TRUE(splashes().empty());
+    for (const float height : {0.0f, 3.0f}) { // Then the ground is filled in by 3 m.
+        raised = height;
+        rain(true);
+        const auto found = splashes();
+        ASSERT_GT(found.size(), 100u);
+        for (const auto& splash : found) {
+            // Crowns stay within a hand of the surface for their short life.
+            EXPECT_NEAR(splash.pos.y, slope(splash.pos.x), 1.0f);
+        }
+    }
+
+    // Clearing the pass, as a world change does, registers the splash afresh.
+    pass.clear_emitters();
+    rain(true);
+    EXPECT_GT(splashes().size(), 100u);
+
+    // Snow, and rain over unknown ground, never splash.
+    pass.clear_emitters();
+    for (int frame = 0; frame < 90; ++frame) {
+        pass.set_precipitation(particle_root, camera, 1.0f, 0.0f);
+        pass.follow_rain_ground(
+            camera, [](int, int) { return std::numeric_limits<float>::quiet_NaN(); });
+        pass.update(1.0f / 60.0f);
+    }
+    EXPECT_TRUE(splashes().empty());
+}
+
+TEST(ImpactSurface, FillsWithinItsBudgetAndForgetsWhatTheCameraLeft) {
+    Luminumbra::Rendering::ImpactSurface surface;
+    std::size_t samples = 0;
+    const auto plane = [&](int x, int z) {
+        ++samples;
+        return static_cast<float>(x) + 2.0f * static_cast<float>(z);
+    };
+    EXPECT_TRUE(std::isnan(surface.height(0.0f, 0.0f)));
+    constexpr std::size_t kUpdates = surface.kSide * surface.kSide / surface.kSamplesPerUpdate;
+    for (std::size_t i = 0; i < kUpdates; ++i) {
+        samples = 0;
+        surface.follow(glm::vec3(-7.0f, 0.0f, 9.0f), plane);
+        EXPECT_EQ(samples, surface.kSamplesPerUpdate);
+    }
+    EXPECT_NEAR(surface.height(-20.3f, 21.7f), 23.1f, 1.0e-4f);
+    EXPECT_TRUE(std::isnan(surface.height(200.0f, 9.0f)));
+    // One slot per cell: the far window evicts the old one instead of aliasing it.
+    for (std::size_t i = 0; i < kUpdates; ++i) {
+        surface.follow(glm::vec3(505.0f, 0.0f, 9.0f), plane);
+    }
+    EXPECT_NEAR(surface.height(500.5f, 9.0f), 518.5f, 1.0e-3f);
+    EXPECT_TRUE(std::isnan(surface.height(-7.0f, 9.0f)));
+}
 
 TEST_F(ParticleLiveTest, FloodedCategoriesStopAtTheirReserveWithAReason) {
     const FloodContent flood;

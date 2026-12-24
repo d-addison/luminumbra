@@ -36,6 +36,17 @@ class EffectHostWiring(unittest.TestCase):
         self.assertIn("particles.set_world_seed(frame.world_seed);", host)
         self.assertIn("particles.set_effect_instances(prepare(frame, ground));", host)
 
+    def test_rain_and_shimmer_read_the_edited_ground(self):
+        adapter = code(CLIENT / "app/EffectFrame.cpp")
+        self.assertIn("world.LoadedSurfaceHeightAt(", adapter)
+        self.assertIn("world.ResidentWaterAt(x, z)", adapter)
+        self.assertNotIn("GetTerrainHeightAt", adapter)
+        self.assertIn("particles->follow_rain_ground(camera,", adapter)
+        # The splash template belongs to the pass, not only to previews and scenarios.
+        follow = code(CLIENT / "rendering/passes/ParticlePass.cpp").split(
+            "void ParticlePass::follow_rain_ground(", 1)[1].split("\n}", 1)[0]
+        self.assertIn('add_splash_emitter(m_precip_root / "precip_splash.json")', follow)
+
     def test_the_effect_is_off_by_default_and_can_be_requested(self):
         self.assertIn("bool heat_shimmer = false;", code(CLIENT / "app/ClientAppContext.h"))
         frame = code(CLIENT / "main_client.cpp")
