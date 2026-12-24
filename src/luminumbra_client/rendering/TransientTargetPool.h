@@ -11,8 +11,8 @@
 // LIFETIME. A target is live from the first scheduled pass that touches it to the last one, both
 // ends inclusive. Two targets may share a slot only when one's last pass is strictly before the
 // other's first pass, so a pass that reads one target while writing the other never aliases them.
-// The lifetime is derived over the whole static schedule, not one frame's pruned plan, so a pass
-// that is pruned or idle in some frame never lets two targets collide in another.
+// A change in live schedule, external reads or descriptor generation requires a new plan
+// before offering a donor to a pass.
 //
 // NEVER POOLED. A target that is declared as history (TAAU history, froxel reprojection), a target
 // whose first scheduled access is a read (its contents come from the previous frame), and a target
@@ -70,33 +70,28 @@ struct TransientLifetime {
     }
 };
 
-// Lifetimes of `resources` over `order`, a schedule previously returned by graph.schedule().
+// Indices are relative to the supplied order, including when it is the compact live schedule.
 inline std::vector<TransientLifetime>
 DeriveTransientLifetimes(const RenderGraph& graph,
                          const std::vector<std::string>& order,
-                         const std::vector<std::string>& resources) {
+                         const std::vector<std::string>& resources,
+                         const std::vector<std::string>& external_outputs = {}) {
     auto listed = [](const std::vector<std::string>& list, const std::string& name) {
         return std::find(list.begin(), list.end(), name) != list.end();
     };
     std::vector<TransientLifetime> lifetimes;
     lifetimes.reserve(resources.size());
-    for (const std::string& resource : resources) {
-        TransientLifetime lifetime;
-        lifetime.resource = resource;
-        for (std::size_t k = 0; k < order.size(); ++k) {
-            const RenderGraphNode* node = nullptr;
-            for (const RenderGraphNode& candidate : graph.nodes()) {
-                if (candidate.name == order[k]) {
-                    node = &candidate;
-                    break;
-                }
-            }
-            if (node == nullptr)
-                continue;
+    for (const auto& resource : resources)
+        lifetimes.push_back({.resource = resource});
+    for (std::size_t k = 0; k < order.size(); ++k) {
+        const auto* node = graph.find_node(order[k]);
+        if (!node)
+            continue;
+        for (auto& lifetime : lifetimes) {
+            const auto& resource = lifetime.resource;
             const bool reads =
                 listed(node->reads, resource) || listed(node->latest_writer_reads, resource);
-            const bool writes = listed(node->writes, resource);
-            if (!reads && !writes)
+            if (!reads && !listed(node->writes, resource))
                 continue;
             if (!lifetime.touched()) {
                 lifetime.first = static_cast<int>(k);
@@ -104,7 +99,12 @@ DeriveTransientLifetimes(const RenderGraph& graph,
             }
             lifetime.last = static_cast<int>(k);
         }
-        lifetimes.push_back(std::move(lifetime));
+    }
+    for (auto& lifetime : lifetimes) {
+        if (lifetime.touched() &&
+            (graph.is_output(lifetime.resource) || listed(external_outputs, lifetime.resource))) {
+            lifetime.last = static_cast<int>(order.size() - 1);
+        }
     }
     return lifetimes;
 }
@@ -130,6 +130,8 @@ struct TransientPoolStats {
     std::size_t physical_bytes = 0;
     bool refused = false;
     std::size_t high_water_physical_bytes = 0;
+    std::size_t peak_allocations = 0;       // physical objects, including unshared targets
+    std::size_t peak_unaliased_targets = 0; // same workload without reuse
 };
 
 struct TransientTargetPlan {
@@ -185,6 +187,8 @@ struct TransientTargetPlan {
         result.saved_bytes = result.declared_bytes - result.physical_bytes;
         result.high_water_pooled_bytes = result.pooled_bytes;
         result.high_water_physical_bytes = result.physical_bytes;
+        result.peak_allocations = result.physical_objects;
+        result.peak_unaliased_targets = result.declared_targets;
         return result;
     }
 
@@ -204,14 +208,16 @@ struct TransientTargetPlan {
 
 // Assign backing slots. Eligible targets are taken in order of first use; each joins the first slot
 // of equal shape whose latest member ends strictly before it begins, or opens a new slot.
-inline TransientTargetPlan PlanTransientTargets(const RenderGraph& graph,
-                                                const std::vector<std::string>& order,
-                                                const std::vector<TransientTargetDesc>& targets) {
+inline TransientTargetPlan
+PlanTransientTargets(const RenderGraph& graph,
+                     const std::vector<std::string>& order,
+                     const std::vector<TransientTargetDesc>& targets,
+                     const std::vector<std::string>& external_outputs = {}) {
     std::vector<std::string> names;
     names.reserve(targets.size());
     for (const TransientTargetDesc& target : targets)
         names.push_back(target.resource);
-    const std::vector<TransientLifetime> lifetimes = DeriveTransientLifetimes(graph, order, names);
+    const auto lifetimes = DeriveTransientLifetimes(graph, order, names, external_outputs);
 
     TransientTargetPlan plan;
     std::vector<std::size_t> eligible;
@@ -232,7 +238,8 @@ inline TransientTargetPlan PlanTransientTargets(const RenderGraph& graph,
         const TransientLifetime& lifetime = lifetimes[i];
         TransientSlot* home = nullptr;
         for (TransientSlot& slot : plan.slots) {
-            if (slot.shape == targets[i].shape && slot.last < lifetime.first) {
+            if (slot.shape == targets[i].shape && slot.bytes == targets[i].bytes &&
+                slot.last < lifetime.first) {
                 home = &slot;
                 break;
             }
@@ -256,12 +263,13 @@ inline std::vector<std::string>
 VerifyTransientTargetPlan(const RenderGraph& graph,
                           const std::vector<std::string>& order,
                           const std::vector<TransientTargetDesc>& targets,
-                          const TransientTargetPlan& plan) {
+                          const TransientTargetPlan& plan,
+                          const std::vector<std::string>& external_outputs = {}) {
     std::vector<std::string> names;
     for (const auto& target : targets) {
         names.push_back(target.resource);
     }
-    const auto lifetimes = DeriveTransientLifetimes(graph, order, names);
+    const auto lifetimes = DeriveTransientLifetimes(graph, order, names, external_outputs);
     std::vector<std::string> violations;
     const auto index_of = [&](const std::string& name) {
         return static_cast<std::size_t>(std::find(names.begin(), names.end(), name) -
@@ -289,7 +297,7 @@ VerifyTransientTargetPlan(const RenderGraph& graph,
             }
             const auto& target = targets[index];
             const auto& lifetime = lifetimes[index];
-            if (target.shape != slot.shape) {
+            if (target.shape != slot.shape || target.bytes != slot.bytes) {
                 violations.push_back("slot shape mismatch for '" + name + "'");
             }
             if (target.history) {
@@ -341,21 +349,50 @@ RefuseUnsafeTransientPlan(const std::vector<TransientTargetDesc>& targets,
 inline TransientTargetPlan
 PlanTransientTargetsChecked(const RenderGraph& graph,
                             const std::vector<std::string>& order,
-                            const std::vector<TransientTargetDesc>& targets) {
-    TransientTargetPlan plan = PlanTransientTargets(graph, order, targets);
-    const auto violations = VerifyTransientTargetPlan(graph, order, targets, plan);
-    return violations.empty() ? plan : RefuseUnsafeTransientPlan(targets, violations);
+                            const std::vector<TransientTargetDesc>& targets,
+                            const std::vector<std::string>& external_outputs = {}) {
+    auto plan = PlanTransientTargets(graph, order, targets, external_outputs);
+    const auto violations =
+        VerifyTransientTargetPlan(graph, order, targets, plan, external_outputs);
+    if (!violations.empty())
+        return RefuseUnsafeTransientPlan(targets, violations);
+    return plan;
 }
 
-// Keeps the high-water mark of pooled bytes across replans (a resize replans at the new extent).
+// Only charge the frame for descriptors used by retained passes. The static planner also serves
+// allocation inventories, where an untouched object must instead be counted as permanent.
+inline TransientTargetPlan
+PlanFrameTransientTargets(const RenderGraph& graph,
+                          const RenderGraphPlan& frame,
+                          const std::vector<TransientTargetDesc>& targets) {
+    if (!frame.unknown_inputs.empty())
+        return RefuseUnsafeTransientPlan(targets, frame.unknown_inputs);
+
+    std::vector<std::string> names;
+    for (const auto& target : targets)
+        names.push_back(target.resource);
+    const auto spans = DeriveTransientLifetimes(graph, frame.live, names, frame.external_outputs);
+    std::vector<TransientTargetDesc> active;
+    active.reserve(targets.size());
+    for (std::size_t i = 0; i < targets.size(); ++i) {
+        if (spans[i].touched())
+            active.push_back(targets[i]);
+    }
+    return PlanTransientTargetsChecked(graph, frame.live, active, frame.external_outputs);
+}
+
+// Keeps the high-water marks across schedule changes and resizes.
 class TransientPoolTracker {
 public:
     void record(const TransientTargetPlan& plan) {
-        m_stats = plan.stats();
-        m_high_water = std::max(m_high_water, m_stats.pooled_bytes);
-        m_stats.high_water_pooled_bytes = m_high_water;
-        m_high_water_physical = std::max(m_high_water_physical, m_stats.physical_bytes);
-        m_stats.high_water_physical_bytes = m_high_water_physical;
+        auto next = plan.stats();
+        next.high_water_pooled_bytes = std::max(m_stats.high_water_pooled_bytes, next.pooled_bytes);
+        next.high_water_physical_bytes =
+            std::max(m_stats.high_water_physical_bytes, next.physical_bytes);
+        next.peak_allocations = std::max(m_stats.peak_allocations, next.physical_objects);
+        next.peak_unaliased_targets =
+            std::max(m_stats.peak_unaliased_targets, next.declared_targets);
+        m_stats = next;
     }
     const TransientPoolStats& stats() const {
         return m_stats;
@@ -363,8 +400,6 @@ public:
 
 private:
     TransientPoolStats m_stats;
-    std::size_t m_high_water = 0;
-    std::size_t m_high_water_physical = 0;
 };
 
 } // namespace Luminumbra::Rendering

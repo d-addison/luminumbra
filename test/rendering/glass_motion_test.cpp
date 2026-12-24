@@ -97,6 +97,7 @@ protected:
         ctx.screen_height = height;
         ctx.registry = &registry;
         ctx.camera = &camera;
+        ctx.prev_view_proj = glm::mat4(1.0f);
         ctx.fullscreen = Resources::fullscreen_inputs(registry, arrays[1]);
         ctx.motion_vectors = RenderProbe::Texture(ctx, "motion_vectors", motion);
         panes.front().opacity = 0.5f;
@@ -145,8 +146,8 @@ protected:
                 const auto j = bottom_up(i);
                 luma[j] = static_cast<float>(pixel.luma) / 255;
                 z[j] = static_cast<float>(pixel.depth) / 255;
-                vectors[j * 2] = -2 * pixel.motion.x / width;
-                vectors[j * 2 + 1] = 2 * pixel.motion.y / height;
+                vectors[j * 2] = pixel.motion.x;
+                vectors[j * 2 + 1] = pixel.motion.y;
             }
             glTextureSubImage2D(color, 0, 0, 0, width, height, GL_RED, GL_FLOAT, luma.data());
             glTextureSubImage2D(
@@ -186,7 +187,7 @@ protected:
                     ASSERT_EQ(composition[j], covered ? 128 : 0) << i;
                     ASSERT_EQ(reactive[j], composition[j]) << i;
                     ASSERT_NEAR(retained[j], z[j], 0.0005f);
-                    const auto dx = -vectors[j * 2] * width / 2;
+                    const auto dx = vectors[j * 2];
                     ASSERT_NEAR(dx, pixel.motion.x, pixel.motion.x == 0 ? 0 : 0.0625f);
                     ASSERT_EQ(vectors[j * 2 + 1], 0);
                     const auto prior =
@@ -272,7 +273,12 @@ TEST_F(GlassMotion, StableWeightAndRejectionAtOpaqueDepthEdges) {
     EXPECT_NEAR(sample(0.5f, 0.4f, 0, 255), (0.5f + pane) / 2, 0.001f);
     EXPECT_NEAR(sample(0.4f, 0.4f, 0, 0), current + 0.05f * 127 / 510, 0.001f);
     EXPECT_NEAR(sample(0.38f, 0.2f, 0, 255), current - 0.01f, 0.001f);
-    EXPECT_NEAR(sample(0.4f, 0.2f, -2, 255), current, 0.001f);
+    EXPECT_NEAR(sample(0.4f, 0.2f, static_cast<float>(width), 255), current, 0.001f);
+    // A camera change halves the raw depth without breaking correspondence.
+    // Both the signed coverage metadata and the depth bank must reproject.
+    ctx.prev_view_proj[2][2] = 2.0f;
+    EXPECT_NEAR(sample(0.3f, 0.1f, 0, 0), current - 0.05f + 0.05f * 127 / 510, 0.001f);
+    ctx.prev_view_proj = glm::mat4(1.0f);
     temporal.invalidate_history(HistoryReset::Teleport);
     EXPECT_NEAR(sample(0.5f, 0.2f, 0, 255), (0.5f + pane) / 2, 0.001f);
 

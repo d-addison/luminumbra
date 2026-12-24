@@ -1660,13 +1660,13 @@ class ParsingTests(unittest.TestCase):
             with self.subTest(body=body):
                 self.assertEqual(sync.closing_issues(body), expected)
 
-    def test_cap_is_first_twenty_unique_references_in_body_order(self):
-        for count in (0, 19, 20, 21, 25):
+    def test_cap_is_first_hundred_unique_references_in_body_order(self):
+        for count in (0, 99, 100, 101, 105):
             body = " ".join(f"fixes #{number} closes #{number}" for number in range(1, count + 1))
-            if count > 20:
+            if count > 100:
                 with self.assertRaises(sync.TooManyIssues) as raised:
                     sync.closing_issues(body)
-                self.assertEqual(raised.exception.issues, list(range(1, 21)))
+                self.assertEqual(raised.exception.issues, list(range(1, 101)))
             else:
                 self.assertEqual(sync.closing_issues(body), list(range(1, count + 1)))
 
@@ -2266,21 +2266,36 @@ class SyncTests(unittest.TestCase):
 
     def test_cap_bounds_requests_even_with_many_ignored_and_duplicate_references(self):
         body = "`closes #99` fixes other/repository#98 " * 100
-        body += " ".join(f"fixes #{number} closes #{number}" for number in range(1, 26))
-        api = FakeApi({number: issue(number) for number in range(1, 21)}, pulls={LOOKUP: [pull(body)]})
+        body += " ".join(f"fixes #{number} closes #{number}" for number in range(1, 106))
+        api = FakeApi({number: issue(number) for number in range(1, 101)}, pulls={LOOKUP: [pull(body)]})
         result, api, messages = self.run_sync(api)
-        # Naming more than twenty issues fails the run after reconciling the first twenty.
+        # Naming more than a hundred issues fails the run after reconciling the first hundred.
         self.assertEqual(result, 1)
-        self.assertEqual(len(api.calls), 122)
+        self.assertEqual(len(api.calls), 603)
         self.assertEqual([path for method, path, _ in api.calls if method == "GET"],
-                         [LOOKUP, ISSUE_LIST] + [path for number in range(1, 21)
+                         [LOOKUP, ISSUE_LIST, ISSUE_LIST.replace("&page=1", "&page=2")]
+                         + [path for number in range(1, 101)
                                                   for path in (f"/issues/{number}",
                                                                f"/issues/{number}/comments?per_page=100&page=1",
                                                                f"/issues/{number}/events?per_page=100&page=1",
                                                                f"/issues/{number}/events?per_page=100&page=1")])
         self.assertEqual({number for number, item in api.issues.items() if item["state"] == "closed"},
-                         set(range(1, 21)))
-        self.assertIn("more than 20 closing issues", messages[0])
+                         set(range(1, 101)))
+        self.assertIn("more than 100 closing issues", messages[0])
+
+    def test_batch_landing_closes_every_named_issue(self):
+        # Integration batch #2905 named 36 issues; a cap of 20 left 16 open and
+        # failed every run, including later merges that named no issue at all.
+        numbers = range(1, 37)
+        batch = pull(" ".join(f"closes #{number}" for number in numbers))
+        unreferenced = {**pull("No issue is named here."), "number": 71}
+        api = FakeApi({number: issue(number) for number in numbers},
+                      pulls={LOOKUP: [batch, unreferenced]})
+        result, api, messages = self.run_sync(api)
+        self.assertEqual(result, 0, messages)
+        self.assertEqual({number for number, item in api.issues.items() if item["state"] == "closed"},
+                         set(numbers))
+        self.assertIn("No closing issue references.", messages)
 
     def test_each_request_failure_fails_batch_but_other_issues_continue(self):
         class FailingRequest(FakeApi):

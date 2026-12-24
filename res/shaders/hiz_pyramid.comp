@@ -21,6 +21,11 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 // Level 0: the scene depth texture. Later levels: the pyramid itself at
 // u_src_level, which is never the level being written.
 layout(binding = 0) uniform sampler2D u_src;
+#ifdef HIZ_CASCADES
+// Positive copy values select layer + 1. Convert conventional shadow depth
+// once so every subsequent level and test uses the same farthest minimum.
+layout(binding = 1) uniform sampler2DArray u_cascades;
+#endif
 layout(r32f, binding = 0) uniform writeonly image2D u_dst;
 
 uniform int u_src_level;
@@ -35,7 +40,11 @@ void main() {
     }
     float farthest;
     if (u_copy != 0) {
+#ifdef HIZ_CASCADES
+        farthest = 1.0 - texelFetch(u_cascades, ivec3(dst, u_copy - 1), 0).r;
+#else
         farthest = texelFetch(u_src, dst, 0).r;
+#endif
     } else {
         const ivec2 first = dst * 2;
         const ivec2 last = ivec2(dst.x + 1 == u_dst_size.x ? u_src_size.x - 1 : first.x + 1,

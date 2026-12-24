@@ -1,4 +1,5 @@
 #pragma once
+#include "AuthorityContributor.h"
 #include "FarOverlaySave.h"
 #include "SaveFormatRegistry.h"
 #include "SaveWorkCounts.h"
@@ -116,6 +117,9 @@ struct AuthorityRuntimeHashes {
     // legacy composite hashes byte-identical.
     std::string trace_fields;
     std::string destruction{};
+    // Additional canonical state. Contributors must outlive the capture. The legacy
+    // clock is already represented in ecology and must not be registered here.
+    AuthorityContributorRegistry contributors{};
 };
 
 // Each legacy consumer selects its own quantity from the same immutable observation.
@@ -864,6 +868,8 @@ public:
     // Calling-thread cumulative work. Take differences within one save worker boundary;
     // parallel encoders contribute their plain per-record counts after joining.
     [[nodiscard]] static SaveWorkCounts work_counts();
+    // Process-local fence for deferred cold reads across a continuing session.
+    [[nodiscard]] static std::uint64_t publication_revision() noexcept;
     // Number of region lod-0 fingerprints hashed (not reused from identical bytes) since
     // process start.
     static std::uint64_t region_fingerprint_count_for_testing();

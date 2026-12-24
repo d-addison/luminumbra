@@ -140,10 +140,19 @@ public:
     // No ledger snapshot or allocation is needed to sample the history counters.
     HistoryStorage history_storage() const;
     bool reserve_palette_history(u32 instance_cap);
-    void clear_palette_history() {
-        m_palette_slots.clear();
+    void clear_palette_history(HistoryReset reason = HistoryReset::DeviceReset) {
+        m_palette_slots.clear(reason);
     }
-    bool store_palette(u32 entity, std::span<const float> matrices);
+    void begin_motion() {
+        m_palette_slots.begin();
+    }
+    bool publish_motion() {
+        return m_palette_slots.publish();
+    }
+    const PaletteHistorySlots& motion_history() const {
+        return m_palette_slots;
+    }
+    bool store_palette(u32 entity, std::span<const float> matrices, const PalettePose& pose = {});
     std::span<const PaletteHistorySlots::Slot> palette_slots() const {
         return m_palette_slots.slots();
     }

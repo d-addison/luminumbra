@@ -1,5 +1,12 @@
 cmake_minimum_required(VERSION 3.21)
 
+# The driver always starts with an empty tree. Only staged DLLs change between builds.
+set(CMAKE_SUPPRESS_REGENERATION ON)
+if(CMAKE_GENERATOR STREQUAL "Ninja Multi-Config")
+    set(CMAKE_CONFIGURATION_TYPES "Debug;Release" CACHE STRING "" FORCE)
+    set(CMAKE_CROSS_CONFIGS all)
+endif()
+
 # Initialize the platform directory before installing the outer compiler's
 # identity, ABI, features and tools. Enabling CXX then uses CMake's configured
 # compiler path, avoiding repeated compiler and binutils discovery. Language
@@ -7,11 +14,16 @@ cmake_minimum_required(VERSION 3.21)
 project(NetworkingRuntimeFixture LANGUAGES NONE)
 function(reuse_outer_compiler)
     # Inspect in a function scope so enable_language loads the installed file.
+    set(_requested_compiler "${CMAKE_CXX_COMPILER}")
+    set(CMAKE_CXX_COMPILER "")
     include("${NETWORK_TEST_COMPILER_INFO}" OPTIONAL RESULT_VARIABLE _compiler_info)
     if(NOT _compiler_info OR NOT CMAKE_CXX_COMPILER OR NOT CMAKE_CXX_COMPILER_ID
        OR NOT CMAKE_CXX_COMPILER_LOADED OR NOT CMAKE_CXX_COMPILER_ID_RUN OR NOT CMAKE_CXX_COMPILER_WORKS
        OR NOT CMAKE_CXX_ABI_COMPILED)
         message(FATAL_ERROR "Outer CXX compiler information is incomplete")
+    endif()
+    if(_requested_compiler AND NOT CMAKE_CXX_COMPILER STREQUAL _requested_compiler)
+        message(FATAL_ERROR "Outer CXX compiler information belongs to a different compiler")
     endif()
     configure_file("${NETWORK_TEST_COMPILER_INFO}"
         "${CMAKE_PLATFORM_INFO_DIR}/CMakeCXXCompiler.cmake" COPYONLY)

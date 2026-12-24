@@ -311,9 +311,8 @@ struct FoliageMotionRig {
                 const std::size_t td_idx =
                     static_cast<std::size_t>(y_td) * static_cast<std::size_t>(render_size.x) +
                     static_cast<std::size_t>(x);
-                const glm::vec2 ndc(glm::unpackHalf1x16(raw_motion[bl_idx * 2]),
-                                    glm::unpackHalf1x16(raw_motion[bl_idx * 2 + 1]));
-                out.motion_px[td_idx] = NdcMotionToContractPixels(ndc, render_size);
+                out.motion_px[td_idx] = {glm::unpackHalf1x16(raw_motion[bl_idx * 2]),
+                                         glm::unpackHalf1x16(raw_motion[bl_idx * 2 + 1])};
             }
         }
         EXPECT_EQ(glGetError(), GL_NO_ERROR);
@@ -543,7 +542,9 @@ TEST(FoliageMotionGl, FoliageFixtureGhostingPassesAndBreachesWhenSwayDisabled) {
                 auto& px = tf.pixels[td_idx];
                 const float gpu_depth = enabled_rb.depth_bl[bl_idx];
                 if (gpu_depth > 0.0f) {
-                    px.luma = 176;
+                    // Depth rejection hides silhouette errors. Stripes inside the blade share
+                    // its depth, so only a correct vector carries them without ghosting.
+                    px.luma = x % 4 < 2 ? 176 : 80;
                     px.depth = 128;
                     if (frame > 0) {
                         float depth_err = 0.0f;
@@ -579,9 +580,13 @@ TEST(FoliageMotionGl, FoliageFixtureGhostingPassesAndBreachesWhenSwayDisabled) {
             for (int y_td = 0; y_td < rig.render_size.y; ++y_td) {
                 for (int x = 0; x < rig.render_size.x; ++x) {
                     auto& px = tf.pixels[tf.index({x, y_td})];
-                    const glm::ivec2 prev = glm::ivec2(x, y_td) + glm::ivec2(glm::round(px.motion));
+                    const glm::ivec2 prev = tf.previous_pixel({x, y_td});
                     px.disoccluded =
                         !last.contains(prev) || last.pixels[last.index(prev)].depth != px.depth;
+                    if (px.depth > 0 && !px.disoccluded) {
+                        // The stripes are fixed to the blade and move with it.
+                        px.luma = last.pixels[last.index(prev)].luma;
+                    }
                 }
             }
         }
@@ -987,9 +992,8 @@ TEST(FoliageMotionGl, InstancedTreeSwayMatchesReferenceUnderJitterAndHalfScale) 
                           GL_HALF_FLOAT,
                           static_cast<GLsizei>(motion.size() * sizeof(std::uint16_t)),
                           motion.data());
-        const glm::vec2 ndc(glm::unpackHalf1x16(motion[center * 2]),
-                            glm::unpackHalf1x16(motion[center * 2 + 1]));
-        return NdcMotionToContractPixels(ndc, {kRenderW, kRenderH});
+        return glm::vec2(glm::unpackHalf1x16(motion[center * 2]),
+                         glm::unpackHalf1x16(motion[center * 2 + 1]));
     };
 
     const glm::vec2 gpu_enabled = render_center_motion(1.0f, 0.0f);

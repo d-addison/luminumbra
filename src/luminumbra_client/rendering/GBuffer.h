@@ -26,6 +26,8 @@ struct GBuffer {
     Rhi::TextureHandle material() const {
         return images[3];
     }
+    // RG16F at render resolution. Previous minus current in right/down pixels,
+    // evaluated without projection jitter for TAAU.
     Rhi::TextureHandle motion() const {
         return images[4];
     }

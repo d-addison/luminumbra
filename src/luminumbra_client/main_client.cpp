@@ -24,6 +24,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "app/FrameAttribution.h"
 #include "app/FrameAudio.h"
 #include "app/GameAssets.h"
+#include "app/GameScreens.h"
 #include "app/GraphicsSessionOverrides.h"
 #include "app/GraphicsStartup.h"
 #include "app/HangWatchdog.h"
@@ -107,6 +108,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "luminumbra_common/game/PhotoMode.h" // photo-capture feature: photo-mode capture loop (read-only observer)
 #include "luminumbra_common/network/NetworkLoopbackAuthority.h"
 #include "luminumbra_common/persistence/CreatedWorldArtifacts.h"
+#include "luminumbra_common/persistence/SavedInputFile.h"
 #include "luminumbra_common/persistence/SavedJsonAdmission.h"
 #include "luminumbra_common/persistence/SavedWorldCatalog.h"
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
@@ -2778,6 +2780,8 @@ int main(int argc, char* argv[]) {
     if (!scenario_config.no_ui) {
         factory.start_ui = [&] {
             g_uiManager = std::make_unique<Luminumbra::Client::Rml_UIManager>(root_path_str);
+            if (!RegisterGameScreens(g_uiManager->Documents()))
+                throw std::runtime_error("Could not register game UI");
             g_uiManager->Init(window, audioManager.get());
             if (!g_uiManager->GetContext())
                 return false;
@@ -3310,6 +3314,7 @@ int main(int argc, char* argv[]) {
     // common boundary for menu exits, world replacements and failed-entry drains.
     auto release_player_controller = [&]() {
         g_app.audio.Reset(audioManager.get());
+        envAudio->ResetAtmosphere();
         renderPipeline.set_biome_atmosphere({});
         if (g_playerController) {
             ReleasePhotoModeAndHud(g_app, renderPipeline);
@@ -3420,6 +3425,7 @@ int main(int argc, char* argv[]) {
         g_app.weather = {};
         // Thunder and the flash from the previous world must not carry over.
         g_app.audio.Reset(audioManager.get());
+        envAudio->ResetAtmosphere();
         renderPipeline.set_lightning_state({});
         g_app.interactions = {};
         g_app.foliage.loaded = false;
@@ -4132,32 +4138,34 @@ int main(int argc, char* argv[]) {
         };
         g_uiManager->SetSettingsBridge(std::move(sb));
         // Pause document actions and keyboard/controller Back share the same transition.
-        g_uiManager->SetPauseActionCallback([&](const std::string& act) {
-            if (act == "resume") {
-                SetGamePaused(window, false);
-            } else if (act == "quit") {
-                if (!session_persistence_allowed())
-                    return;
-                if (g_camera)
-                    gameSession->SetSpawnPoint(g_playerController
-                                                   ? g_playerController->SavedSpawnAnchor()
-                                                   : g_camera->Position);
-                // Complete accepted cache writes without dismantling the live world.
-                renderPipeline.wait_for_accepted_far_tile_writes();
-                if (!gameSession->SaveWorld()) {
+        g_uiManager->Actions().Register(
+            Luminumbra::Client::GameUi::kPause, [&](const std::string& act) {
+                if (act == "resume") {
+                    SetGamePaused(window, false);
+                } else if (act == "quit") {
+                    if (!session_persistence_allowed())
+                        return;
+                    if (g_camera)
+                        gameSession->SetSpawnPoint(g_playerController
+                                                       ? g_playerController->SavedSpawnAnchor()
+                                                       : g_camera->Position);
+                    // Complete accepted cache writes without dismantling the live world.
+                    renderPipeline.wait_for_accepted_far_tile_writes();
+                    if (!gameSession->SaveWorld()) {
+                        if (g_uiManager)
+                            g_uiManager->ShowMessage(
+                                "Could not save this world. Check available disk "
+                                "space and permissions before leaving.");
+                        return;
+                    }
+                    prepare_world_entry();
+                    release_player_controller();
+                    SetGamePaused(window, false);
+                    SetGameState(window, gameStateManager, GameState::MAIN_MENU);
                     if (g_uiManager)
-                        g_uiManager->ShowMessage("Could not save this world. Check available disk "
-                                                 "space and permissions before leaving.");
-                    return;
+                        g_uiManager->RequestLoadDocument("main_menu.rml");
                 }
-                prepare_world_entry();
-                release_player_controller();
-                SetGamePaused(window, false);
-                SetGameState(window, gameStateManager, GameState::MAIN_MENU);
-                if (g_uiManager)
-                    g_uiManager->RequestLoadDocument("main_menu.rml");
-            }
-        });
+            });
     }
 
     const bool worldgenGraphAtBoot = HasCommandLineFlag(argc, argv, "--worldgen-graph");
@@ -4169,6 +4177,18 @@ int main(int argc, char* argv[]) {
     std::uint64_t inspectorFrame = 0;
     std::vector<std::string> developerShaderReloads;
     Developer::DeveloperHost developerHost;
+    const auto overlayPath = luminumbra::core::SystemConfig::DefaultUserOverlayPath();
+    if (Luminumbra::Filesystem::IsAbsolutePath(overlayPath)) {
+        const auto historyPath = overlayPath.parent_path() / "console-history.txt";
+        developerHost.load_history = [historyPath](std::string& bytes) {
+            const Luminumbra::Persistence::SavedInputFile file(historyPath);
+            return file.missing() || file.read(bytes, Developer::DeveloperHistory::kFileLimit);
+        };
+        developerHost.save_history = [historyPath](const std::string& bytes) {
+            return Luminumbra::Persistence::WorldSaveService::write_file_durably(historyPath,
+                                                                                 bytes);
+        };
+    }
     developerHost.renderer_available = [&] {
         const bool available = gameStateManager.GetCurrentState() == GameState::IN_GAME &&
                                g_app.capture.timelapse_frames == 0;
@@ -4254,6 +4274,26 @@ int main(int argc, char* argv[]) {
                     "\n";
         return help + "Loading presentation follows world loading; Escape pauses; F11 fullscreen; "
                       "Alt+Enter window mode.\n";
+    };
+    developerHost.session_commands = [&]() -> const Luminumbra::Commands::Registry* {
+        return gameSession ? &gameSession->GetSimulationCommands() : nullptr;
+    };
+    developerHost.submit_session = [&](const std::string& line) -> Luminumbra::Commands::Result {
+        namespace Commands = Luminumbra::Commands;
+        if (!gameSession)
+            return {Commands::Status::Unavailable, "Requires a loaded world"};
+        // A lockstep client mirrors the server. A local change would fork its world.
+        if (scenario_config.networked_session_smoke()) {
+            std::vector<std::string> tokens;
+            const auto parsed = Commands::Registry::Tokenize(line, tokens);
+            if (parsed.status != Commands::Status::Ok || tokens.empty())
+                return parsed;
+            if (gameSession->GetSimulationCommands().Help(tokens.front(), false).empty())
+                return {Commands::Status::UnknownCommand, "Unknown command: " + tokens.front()};
+            return {Commands::Status::Denied, "The server owns simulation commands"};
+        }
+        return gameSession->SubmitCommand(
+            line, {Commands::EntryPoint::Console, Commands::Authority::Authoritative});
     };
     DeveloperWidgetServices widgetServices;
     const auto worldAvailable = [&] {
@@ -4636,6 +4676,7 @@ int main(int argc, char* argv[]) {
                              runtime_boot_output.string());
         prepare_world_entry();
         g_app.audio.Reset(audioManager.get());
+        envAudio->ResetAtmosphere();
         if (auto* world_system = gameSession->GetWorldSystem()) {
             world_system->clear_world(nullptr);
         }
@@ -4960,17 +5001,11 @@ int main(int argc, char* argv[]) {
         audioManager->StopMusic();
         audioManager->PlayOneShot2D("ui_world_loaded",
                                     Luminumbra::Client::BusId::Ui); // Play a sound on completion
-        // Start the constant ambient soundscape (zen atmosphere): a gentle
-        // forest-rustle bed + soft birdsong, centred at spawn with a huge radius so it
-        // stays audible as the player roams (the listener follows the player each
-        // frame). Volumes in the bank.
+        // Day/night and weather beds follow the listener in EnvironmentalAudioSystem.
         {
             const auto& sp = gameSession->GetMetadata().spawnPoint;
             const glm::vec3 ambPos(sp.x, sp.y, sp.z);
             audioManager->PlayAmbientLoop("ambient_forest", ambPos, 1.0e6f);
-            // the birdsong bed is now OWNED by EnvironmentalAudioSystem
-            // (day-gated + crossfaded with the night bed) — no 24/7 birds.
-            audioManager->PlayAmbientLoop("ambient_wind", ambPos, 1.0e6f);
         }
         // Under the ambient bed, a soft in-game music bed picked by the time of day
         // (day = exploration, night = dusk). The dawn/dusk detector swaps it at the
@@ -5884,6 +5919,12 @@ int main(int argc, char* argv[]) {
             continue;
         }
 
+        // The framebuffer extent may be unchanged across a mode switch.
+        if (g_windowState.mode_changed) {
+            renderPipeline.on_window_mode_change();
+            g_windowState.mode_changed = false;
+        }
+
         // Debounced framebuffer resize: coalesce a burst
         // of drag events into one RenderPipeline::on_resize once the size has
         // settled. RmlUi (Update/Render) and ImGui (GLFW backend NewFrame)
@@ -6599,6 +6640,7 @@ int main(int argc, char* argv[]) {
                                 }
                             }
                         } // Paused captures still render and stream without simulation steps.
+                        developerConsole.ReportSessionResults(gameSession->TakeCommandResults());
                         Luminumbra::Client::PollSessionFault(
                             *gameSession, [&] { glfwSetWindowShouldClose(window, GLFW_TRUE); });
                         Luminumbra::Client::SaveSessionWhenDue(gameSession.get(),

@@ -25,10 +25,19 @@ def headers(tree):
     paths = {path: path for path in tree.paths if path.startswith("include/")
              and PurePosixPath(path).suffix.lower() in {".h", ".hpp", ".hh", ".hxx", ".inl", ".ipp"}}
     # Runtime and module headers are copied out of the common source directory.
-    for items, destination in re.findall(
-            r"foreach\(header IN ITEMS ([^)]+)\)\s*configure_file\([^)]*?"
-            r'/luminumbra/(modules|core)/\$\{header\}', tree.read(SDK)):
-        for name in items.split():
+    sdk = tree.read(SDK)
+    for kind, items, destination in re.findall(
+            r"foreach\(header IN (ITEMS|LISTS) ([^)]+)\)\s*configure_file\([^)]*?"
+            r'/luminumbra/(modules|core)/\$\{header\}', sdk):
+        names = items.split()
+        if kind == "LISTS":
+            # Optional services append to the list; the default install carries all of them.
+            names = [name for variable in names for values in re.findall(
+                rf"(?:\bset\(|\blist\(APPEND )\s*{re.escape(variable)}\s+([^)]+)\)", sdk)
+                for name in values.split()]
+            if not names:
+                raise ValueError(f"{SDK}: no headers in {items}")
+        for name in names:
             paths[f"include/luminumbra/{destination}/{name}"] = "src/luminumbra_common/core/" + name
     if ABI_HEADER not in paths:
         raise ValueError(f"missing {ABI_HEADER}")

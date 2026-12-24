@@ -13,7 +13,7 @@ enum class PerfLever : std::size_t {
     WaterCausticsSkip,
     OpaqueCopyPrune,
     SkyLutAsyncReadback,
-    FarUniformDraws,
+    FarMultiDraw,
     FarUnmappedGeometry,
     FarCommandReuse,
     FarWaitPrune,
@@ -39,7 +39,7 @@ public:
                 "water_caustics_skip",
                 "opaque_copy_prune",
                 "sky_lut_async_readback",
-                "far_uniform_draws",
+                "far_mdi",
                 "far_unmapped_geometry",
                 "far_command_reuse",
                 "far_wait_prune",
@@ -73,14 +73,19 @@ public:
             return result;
         }
         std::array<bool, Count> parsed{};
+        bool force_records = false;
         std::size_t start = 0;
         while (start <= value->size()) {
             const auto end = value->find(',', start);
             const auto length = end == std::string::npos ? value->size() - start : end - start;
             const std::string_view token(value->data() + start, length);
             const auto ids = Ids();
+            // The legacy token requested indirect draws. Treat the two names as
+            // one switch for duplicate detection, then retain the new default.
+            const bool legacy = token == "far_uniform_draws";
+            const auto id = legacy ? std::string_view{"far_mdi"} : token;
             std::size_t index = 0;
-            while (index < ids.size() && ids[index] != token) {
+            while (index < ids.size() && ids[index] != id) {
                 ++index;
             }
             if (index == ids.size() || parsed[index]) {
@@ -88,12 +93,15 @@ public:
                                  std::string(token) + "'";
                 return result;
             }
+            force_records = force_records || legacy;
             parsed[index] = true;
             if (end == std::string::npos) {
                 break;
             }
             start = end + 1;
         }
+        if (force_records)
+            parsed[static_cast<std::size_t>(PerfLever::FarMultiDraw)] = false;
         result.m_off = parsed;
         return result;
     }

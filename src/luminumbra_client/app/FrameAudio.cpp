@@ -64,6 +64,9 @@ void UpdateListenerEnvironment(GameState currentState,
         audioManager->DetachPhysicsSystem();
         if (envAudio) {
             envAudio->SetPhysicsSystem(nullptr);
+            if (envAudio->CurrentAtmosphere().applied) {
+                envAudio->ResetAtmosphere();
+            }
         }
     }
 }
@@ -101,6 +104,43 @@ void UpdatePlayerFootsteps(ClientAppContext& app,
     }
 }
 
+// Read one local sample for the beds and the fallback thunder timer. An invalidated
+// listener gets a fresh sample even between the regular environment ticks.
+float UpdateListenerWeather(EnvironmentalAudioSystem& environment,
+                            const Systems::SHIELD_WorldSystem* world,
+                            const Systems::WeatherSystem* weather,
+                            const glm::vec3& listener,
+                            bool poll,
+                            bool has_physics) {
+    if (!weather && environment.CurrentAtmosphere().applied)
+        environment.ResetAtmosphere();
+    if (!poll && (!weather || environment.CurrentAtmosphere().applied))
+        return 0.f;
+    if (world) {
+        const auto& base = world->BiomeReverbAt(listener.x, listener.z);
+        if (base.override_estimate) {
+            environment.SetBiomeReverbOverride(Luminumbra::Client::Audio::AcousticReverbOverride{
+                .label = base.preset,
+                .wet = base.wet,
+                .dry = base.dry,
+                .decay = base.decay,
+            });
+        } else {
+            environment.SetBiomeReverbOverride(std::nullopt);
+        }
+        if (!has_physics)
+            environment.ApplyBiomeReverb(base.preset, base.wet, base.dry, base.decay);
+    }
+    if (!weather)
+        return 0.f;
+    const auto biome =
+        world ? world->BiomeAtmosphereAt(listener.x, listener.z) : World::BiomeAtmosphere{};
+    const auto local = Rendering::WeatherBridge::LocalSample(weather->SampleAt(listener), biome);
+    environment.UpdateAtmosphere(
+        {local.wind.x, 0.f, local.wind.y}, local.precip_intensity, local.storm_intensity);
+    return local.precip_intensity;
+}
+
 // Living-world ambience: rain/stream/waterfall/wind beds, creature
 // calls/sleep/feeding/colony/locomotion, and the dawn/dusk cues.
 void UpdateLivingWorldAudio(ClientAppContext& app,
@@ -114,25 +154,34 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
                             Luminumbra::world::GameSession* gameSession,
                             Luminumbra::Rendering::RenderPipeline& renderPipeline,
                             const ScenarioHarness::RuntimeScenarioConfig& scenario_config) {
-    // LIVING-WORLD AUDIO: weather-reactive RAIN + occasional CREATURE CALLS. Periodic in live
-    // play; render/audio-only (reads sim state, never mutates -> determinism + gates
-    // untouched).
     if (currentState == GameState::IN_GAME && audioManager && camera && !app.hud.paused &&
-        !scenario_config.active() && gameSession) {
+        gameSession) {
+        const glm::vec3 pc = camera->Position;
+        const auto* world = gameSession->GetWorldSystem();
+        const auto* rain = gameSession->GetWeatherSystem();
+        // Scripted weather drives the same loops. Keep incidental cues live-play only.
+        const bool scripted = scenario_config.active();
+        if (scripted)
+            audio.envTimer += deltaTime;
+        else
+            audio.AdvanceTimers(deltaTime);
+        const bool poll = audio.envTimer >= 0.5f;
+        const float precip = UpdateListenerWeather(
+            *envAudio, world, rain, pc, poll, gameSession->GetPhysicsSystem() != nullptr);
+        if (scripted) {
+            if (poll)
+                audio.envTimer = 0.f;
+            return;
+        }
         audio.hum.update(
             *audioManager, renderPipeline.prepared_landmarks(), audio.traversalCue > 0);
         audio.traversalCue = std::max(0.f, audio.traversalCue - deltaTime);
-        audio.AdvanceTimers(deltaTime);
-        const glm::vec3 pc = camera->Position;
-        const auto* world = gameSession->GetWorldSystem();
-        World::BiomeAtmosphere biome;
         if (world) {
             envAudio->UpdateSoundscape(audio.soundscape, *world, pc, deltaTime);
             const auto& table = world->biome_table();
             if (table.has_environment()) {
                 const auto blend = world->BiomeBlendAt(pc.x, pc.z);
                 audio.UpdateBiomeBeds(*audioManager, pc, table.ambient_mix(blend));
-                biome = table.atmosphere(blend);
             }
         }
         // The nearest live baked sheet drives the roar, using the last
@@ -169,7 +218,6 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
             const auto* foliage = renderPipeline.foliage();
             const auto rustle =
                 foliage ? foliage->rustle_source() : Rendering::FoliagePass::RustleSource{};
-            const auto* rain = gameSession->GetWeatherSystem();
             const float wetness =
                 rain && rustle.sound ? rain->PrecipitationAt(Luminumbra::Vec3(
                                            rustle.position.x, rustle.position.y, rustle.position.z))
@@ -180,20 +228,7 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
                 rain && tree.sound ? rain->PrecipitationAt(tree.position) : 0.f;
             audio.UpdateCanopy(
                 *audioManager, tree.sound, tree.site, tree.level, tree.position, treeWetness);
-            // Rain: tie ambient_rain to the live weather precipitation at the player
-            // (hysteresis so it doesn't flutter at a storm-cell edge). Same field the foliage
-            // growth reads.
-            const auto smp = rain ? Rendering::WeatherBridge::LocalSample(rain->SampleAt(pc), biome)
-                                  : Systems::WeatherSample{};
             if (rain) {
-                const float precip = smp.precip_intensity;
-                if (!audio.rainOn && precip > 0.18f) {
-                    audioManager->PlayAmbientLoop("ambient_rain", pc, 1.0e6f);
-                    audio.rainOn = true;
-                } else if (audio.rainOn && precip < 0.08f) {
-                    audioManager->StopAmbientLoop("ambient_rain");
-                    audio.rainOn = false;
-                }
                 // Live strikes are dispatched when the flash is presented. Keep the periodic
                 // ambience fallback for worlds without the live weather bridge.
                 if (!systemConfig.enabled(luminumbra::core::SysKey::RenderLiveWeather)) {
@@ -222,38 +257,6 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
                     audioManager->StopAmbientLoop("ambient_stream");
                     audio.waterOn = false;
                 }
-            }
-            if (rain) {
-                const float windMag = std::sqrt(smp.wind.x * smp.wind.x + smp.wind.y * smp.wind.y);
-                const float swell = 0.5f + std::min(windMag / 6.0f, 1.0f) * 1.1f;
-                audioManager->SetAmbientVolume("ambient_wind", swell);
-            }
-            // Authored biome reverb overrides win over the acoustic environment
-            // estimator; non-override biomes let the live probe estimator drive
-            // reverb when physics is bound (falling back to biome defaults when
-            // no physics world exists). Weather reverb shift layers on top.
-            if (world) {
-                const auto& br = world->BiomeReverbAt(pc.x, pc.z);
-                if (br.override_estimate) {
-                    envAudio->SetBiomeReverbOverride(
-                        Luminumbra::Client::Audio::AcousticReverbOverride{
-                            .label = br.preset,
-                            .wet = br.wet,
-                            .dry = br.dry,
-                            .decay = br.decay,
-                        });
-                } else {
-                    envAudio->SetBiomeReverbOverride(std::nullopt);
-                }
-                if (!gameSession->GetPhysicsSystem()) {
-                    envAudio->ApplyBiomeReverb(br.preset, br.wet, br.dry, br.decay);
-                }
-            }
-            if (rain) {
-                // WeatherSample.wind is a Vec2 in the world XZ plane:.y -> z.
-                envAudio->UpdateAtmosphere(glm::vec3(smp.wind.x, 0.0f, smp.wind.y),
-                                           smp.precip_intensity,
-                                           smp.storm_intensity);
             }
         }
         // Occasional call from the nearest LIVE creature (<50 m) so the world has voices.

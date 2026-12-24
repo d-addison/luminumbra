@@ -3864,7 +3864,7 @@ TEST(PassContext, TaauReplayStorageIsLazyReusableAndMatchesNormalResolveAfterRes
         }
         for (bool valid : {false, true}) {
             const auto frozen = pass.history_state();
-            ASSERT_EQ(frozen.valid, valid);
+            ASSERT_EQ(frozen.valid(), valid);
             pass.execute(ctx);
             const auto after_normal = pass.history_state();
             const auto expected_lighting = ReadTarget(cleanup.target);
@@ -4297,6 +4297,7 @@ TEST(PassContext, ShippingTemporalResolveBuildsHistoryJittersAndResets) {
     pipeline.render_frame(registry, world, camera, 1.0f / 30.0f);
     EXPECT_NE(pipeline.taau_jitter_ndc(), first_jitter);
     pipeline.on_resize(80, 64);
+    EXPECT_EQ(pipeline.history_state(HistoryResource::Depth).last_reset, HistoryReset::Resize);
     EXPECT_FALSE(pipeline.taau_history_valid());
     EXPECT_FALSE(pipeline.render_far_world_off_pair(camera));
     pipeline.render_frame(registry, world, camera, 1.0f / 30.0f);
@@ -4335,6 +4336,33 @@ TEST(PassContext, ShippingTemporalResolveBuildsHistoryJittersAndResets) {
         ASSERT_TRUE(pipeline.apply_graphics(resolved));
         EXPECT_TRUE(pipeline.taau_history_valid()); // Unchanged application preserves history.
     }
+    const auto exposure = pipeline.history_state(HistoryResource::Exposure);
+    pipeline.on_window_mode_change();
+    EXPECT_FALSE(pipeline.taau_history_valid());
+    EXPECT_FALSE(pipeline.history_state(HistoryResource::Motion).key);
+    EXPECT_EQ(pipeline.history_state(HistoryResource::Exposure).key, exposure.key);
+    EXPECT_EQ(pipeline.history_state(HistoryResource::Exposure).last_reset, exposure.last_reset);
+    for (auto resource : {HistoryResource::Ao, HistoryResource::Volumetrics}) {
+        EXPECT_FALSE(pipeline.history_state(resource).key);
+        EXPECT_EQ(pipeline.history_state(resource).last_reset, HistoryReset::WindowModeChange);
+    }
+    EXPECT_EQ(pipeline.history_state(HistoryResource::Color).last_reset,
+              HistoryReset::WindowModeChange);
+    pipeline.render_frame(registry, world, camera, 1.0f / 30.0f);
+    camera.Position.x += 32.0f;
+    pipeline.render_frame(registry, world, camera, 1.0f / 30.0f);
+    EXPECT_EQ(pipeline.history_state(HistoryResource::Depth).last_reset, HistoryReset::Teleport);
+    camera.Front = -camera.Front;
+    pipeline.render_frame(registry, world, camera, 1.0f / 30.0f);
+    EXPECT_EQ(pipeline.history_state(HistoryResource::Color).last_reset, HistoryReset::CameraCut);
+    pipeline.set_render_scale(0.5f);
+    EXPECT_EQ(pipeline.history_state(HistoryResource::Depth).last_reset,
+              HistoryReset::RenderScaleChange);
+    pipeline.prepare_world_swap();
+    EXPECT_EQ(pipeline.history_state(HistoryResource::Depth).last_reset, HistoryReset::WorldSwap);
+    EXPECT_EQ(pipeline.history_state(HistoryResource::Exposure).last_reset,
+              HistoryReset::WorldSwap);
+    EXPECT_FALSE(pipeline.taau_history_valid());
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 
@@ -6720,8 +6748,8 @@ struct HistoryStorageExtent {
     Luminumbra::u32 render_width, render_height, redefinitions;
 };
 
-std::array<GLuint, 4> HistoryResourceIds(const Luminumbra::Rendering::RenderPipeline& pipeline) {
-    std::array<GLuint, 4> ids{};
+std::array<GLuint, 6> HistoryResourceIds(const Luminumbra::Rendering::RenderPipeline& pipeline) {
+    std::array<GLuint, 6> ids{};
     for (const auto& record : pipeline.allocation_ledger()) {
         if (record.name == "gbuffer_motion") {
             ids[0] = record.gl_id;
@@ -6731,6 +6759,10 @@ std::array<GLuint, 4> HistoryResourceIds(const Luminumbra::Rendering::RenderPipe
             ids[2] = record.gl_id;
         } else if (record.name == "palette_history") {
             ids[3] = record.gl_id;
+        } else if (record.name == "taau_depth_0") {
+            ids[4] = record.gl_id;
+        } else if (record.name == "taau_depth_1") {
+            ids[5] = record.gl_id;
         }
     }
     return ids;
@@ -6740,7 +6772,7 @@ void VerifyHistoryStorageExtent(Luminumbra::Rendering::RenderPipeline& pipeline,
                                 entt::registry& entities,
                                 Luminumbra::Systems::SHIELD_WorldSystem& world,
                                 Luminumbra::Rendering::Camera& camera,
-                                const std::array<GLuint, 4>& original,
+                                const std::array<GLuint, 6>& original,
                                 Luminumbra::u32 cap,
                                 const HistoryStorageExtent& size) {
     using namespace Luminumbra::Rendering;
@@ -6764,12 +6796,12 @@ void VerifyHistoryStorageExtent(Luminumbra::Rendering::RenderPipeline& pipeline,
         return;
     }
     const auto live = pipeline.history_storage();
-    EXPECT_EQ(live.targets, 3u);
+    EXPECT_EQ(live.targets, 5u);
     EXPECT_EQ(live.allocations, before.allocations + size.redefinitions);
     EXPECT_EQ(live.texture_bytes, bound->texture_bytes);
     EXPECT_EQ(live.palette_bytes, bound->palette_bytes);
     EXPECT_TRUE(live.within(*bound));
-    for (auto image : {original[0], original[1], original[2]}) {
+    for (auto image : {original[0], original[1], original[2], original[4], original[5]}) {
         const bool motion = image == original[0];
         GLint width = 0, height = 0, format = 0;
         glGetTextureLevelParameteriv(image, 0, GL_TEXTURE_WIDTH, &width);
@@ -6777,12 +6809,13 @@ void VerifyHistoryStorageExtent(Luminumbra::Rendering::RenderPipeline& pipeline,
         glGetTextureLevelParameteriv(image, 0, GL_TEXTURE_INTERNAL_FORMAT, &format);
         EXPECT_EQ(width, static_cast<GLint>(motion ? size.render_width : size.width));
         EXPECT_EQ(height, static_cast<GLint>(motion ? size.render_height : size.height));
-        EXPECT_EQ(format, motion ? GL_RG16F : GL_RGBA16F);
+        const bool depth = image == original[4] || image == original[5];
+        EXPECT_EQ(format, motion ? GL_RG16F : depth ? GL_R32F : GL_RGBA16F);
     }
     if (cap) {
         GLint64 bytes = 0;
         glGetNamedBufferParameteri64v(original[3], GL_BUFFER_SIZE, &bytes);
-        EXPECT_EQ(bytes, static_cast<GLint64>(cap * 16384u));
+        EXPECT_EQ(bytes, static_cast<GLint64>(cap * 32768u));
     }
     for (int frame = 0; frame < 4; ++frame) {
         pipeline.on_resize(size.width, size.height);
@@ -6813,10 +6846,10 @@ TEST(HistoryStorageGl, PipelineReusesTargetsAndStaysFlatAcrossResolvedFrames) {
         {64, 48, 1.0f, 64, 48, 0},
         {64, 48, 0.5f, 32, 24, 1},
         {64, 48, 0.501f, 32, 24, 0},
-        {65, 49, 0.501f, 33, 25, 3},
+        {65, 49, 0.501f, 33, 25, 5},
         {65, 49, 0.75f, 49, 37, 1},
-        {80, 60, 0.75f, 60, 45, 3},
-        {64, 48, 1.0f, 64, 48, 4},
+        {80, 60, 0.75f, 60, 45, 5},
+        {64, 48, 1.0f, 64, 48, 6},
     });
     for (const auto cap : {0u, 3u}) {
         SCOPED_TRACE(cap);
@@ -6833,7 +6866,10 @@ TEST(HistoryStorageGl, PipelineReusesTargetsAndStaysFlatAcrossResolvedFrames) {
         ASSERT_NE(original[2], 0u);
         ASSERT_NE(original[1], original[2]);
         ASSERT_EQ(original[3] != 0, cap != 0);
-        EXPECT_EQ(pipeline.history_storage().allocations, cap ? 4u : 3u);
+        ASSERT_NE(original[4], 0u);
+        ASSERT_NE(original[5], 0u);
+        ASSERT_NE(original[4], original[5]);
+        EXPECT_EQ(pipeline.history_storage().allocations, cap ? 6u : 5u);
         for (const auto& size : sizes) {
             VerifyHistoryStorageExtent(pipeline, entities, world, camera, original, cap, size);
         }
@@ -6863,18 +6899,22 @@ TEST(HistoryStorageGl, PaletteWritesStopAtCapAndTransientAllocationsRemainObserv
     ASSERT_TRUE(registry.create_texture("second", image));
     image.format = Rhi::StorageFormat::RG16F;
     ASSERT_TRUE(registry.create_texture("velocity", image));
+    image.internal_format = GL_R32F;
+    image.format = GL_RED;
+    ASSERT_TRUE(registry.create_texture("first_depth", image));
+    ASSERT_TRUE(registry.create_texture("second_depth", image));
     const auto bound = HistoryStorageBound(8, 6, 1.0f, 2);
     ASSERT_TRUE(bound);
     if (!bound) {
         return;
     }
     const auto baseline = registry.history_storage();
-    ASSERT_EQ(baseline.allocations, 4u);
+    ASSERT_EQ(baseline.allocations, 6u);
     ASSERT_TRUE(baseline.within(*bound));
     ASSERT_EQ(registry.allocated_bytes(), bound->bytes());
     std::array<float, 256 * 16> pose{};
     for (unsigned frame = 1; frame <= 8; ++frame) {
-        registry.clear_palette_history();
+        registry.begin_motion();
         ASSERT_TRUE(registry.reserve_palette_history(2));
         EXPECT_FALSE(registry.reserve_palette_history(3));
         pose.back() = static_cast<float>(frame);
@@ -6882,14 +6922,19 @@ TEST(HistoryStorageGl, PaletteWritesStopAtCapAndTransientAllocationsRemainObserv
         pose.back() += 10;
         ASSERT_TRUE(registry.store_palette(13, pose));
         EXPECT_FALSE(registry.store_palette(14, pose));
+        ASSERT_TRUE(registry.publish_motion());
         ASSERT_EQ(registry.palette_slots().size(), 2u);
         EXPECT_EQ(registry.palette_slots().back().entity, 13u);
         EXPECT_EQ(registry.history_storage(), baseline);
     }
     float last = 0;
     glGetNamedBufferSubData(buffer, 16384 - 4, sizeof(last), &last);
-    EXPECT_EQ(last, 8.0f);
+    EXPECT_EQ(last, 7.0f);
     glGetNamedBufferSubData(buffer, 32768 - 4, sizeof(last), &last);
+    EXPECT_EQ(last, 17.0f);
+    glGetNamedBufferSubData(buffer, 49152 - 4, sizeof(last), &last);
+    EXPECT_EQ(last, 8.0f);
+    glGetNamedBufferSubData(buffer, 65536 - 4, sizeof(last), &last);
     EXPECT_EQ(last, 18.0f);
 
     // Inject a real extra allocation, then free it before the frame-end sample.

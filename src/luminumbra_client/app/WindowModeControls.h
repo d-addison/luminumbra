@@ -28,6 +28,8 @@ struct WindowState {
     // and the runtime mode toggles are suppressed (scenario/capture runs).
     bool capture_pinned = false;
 
+    // A mode switch may keep the same framebuffer size.
+    bool mode_changed = false;
     // Debounced framebuffer resize (driven by the GLFW framebuffer-size cb).
     bool resize_pending = false;
     int pending_width = 0;

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../RenderContext.h"
+#include "rendering/RenderContext.h"
 
 #include <filesystem>
 #include <memory>
@@ -18,6 +18,7 @@ public:
 
     void init_shader(const std::filesystem::path& root_path);
     void reset_shader();
+    bool can_execute(const RenderContext& ctx) const;
     void execute(const RenderContext& ctx);
 
     const std::unique_ptr<Shader>& shader() const {

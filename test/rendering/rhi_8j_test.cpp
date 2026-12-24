@@ -303,7 +303,9 @@ void paired_frame(MigrationCapture& capture,
         // 35 * .7f lands on a half pixel. Both orders must round as at startup.
         EXPECT_EQ(pipeline.internal_height(), 25u);
         EXPECT_FALSE(pipeline.render_far_world_off_pair(camera));
-        // Give the motion attachment a nonzero signal as well.
+        // The size change drops the previous view, so its first frame has no motion.
+        // Publish one, then move to give the motion attachment a nonzero signal as well.
+        frame();
         camera.Position.x += 2.f;
         frame();
     }

@@ -30,6 +30,7 @@
 #include <thread>
 #include <vector>
 
+#include "app/GameScreens.h"
 #include "app/InputCallbacks.h"
 #include "app/UiInputRouter.h"
 #include "luminumbra_common/game/ItemDrop.h"
@@ -266,6 +267,7 @@ TEST(UiPageLoadTest, EveryShippedDocumentLoadsWithAPopulatedBody) {
 
     const fs::path source_root = SourceRoot();
     Luminumbra::Client::Rml_UIManager ui((source_root.string() + "/"));
+    ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
     ui.Init(context.window(), nullptr);
     ASSERT_NE(ui.GetContext(), nullptr);
 
@@ -329,6 +331,7 @@ TEST(UiPageLoadTest, SavedWorldSelectionUsesRealIdsAndReportsRefusals) {
         GTEST_SKIP() << context.error();
     }
     Luminumbra::Client::Rml_UIManager ui(SourceRoot().string() + "/");
+    ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
     ui.Init(context.window(), nullptr);
     Luminumbra::Persistence::SavedWorldCatalog catalog;
     std::string loaded;
@@ -410,6 +413,7 @@ TEST(UiPageLoadTest, PendingWorldValidationAllowsNavigationAndCannotPublishAfter
     }
     std::promise<std::thread::id> started;
     Luminumbra::Client::Rml_UIManager ui(SourceRoot().string() + "/");
+    ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
     ui.Init(context.window(), nullptr);
     int loads = 0;
     ui.SetLoadWorldCallback([&](const std::string&) { ++loads; });
@@ -461,12 +465,43 @@ TEST(UiPageLoadTest, PendingWorldValidationAllowsNavigationAndCannotPublishAfter
     ui.Shutdown();
 }
 
+TEST(UiPageLoadTest, ShutdownDrainsAndReleasesMountedScreenProviders) {
+    using namespace Luminumbra::Client;
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    RmlUiManager ui(SourceRoot().string());
+    ASSERT_TRUE(App::RegisterGameScreens(ui.Documents()));
+    ui.Init(context.window(), nullptr);
+    ASSERT_NE(ui.GetContext(), nullptr);
+    auto provider = std::make_shared<std::promise<void>>();
+    auto started = provider->get_future();
+    const std::weak_ptr<std::promise<void>> lifetime = provider;
+    ASSERT_TRUE(ui.Actions().Register(
+        GameUi::kListWorlds, [signal = std::move(provider)](std::stop_token stop) {
+            std::mutex mutex;
+            std::condition_variable_any wake;
+            std::unique_lock lock(mutex);
+            signal->set_value();
+            wake.wait_for(lock, stop, std::chrono::seconds(5), [] { return false; });
+            return Luminumbra::Persistence::SavedWorldCatalog{};
+        }));
+    ui.RequestLoadDocument("world_selection.rml");
+    ui.Update();
+    EXPECT_EQ(started.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    EXPECT_FALSE(lifetime.expired());
+    ui.Shutdown();
+    EXPECT_TRUE(lifetime.expired());
+    EXPECT_FALSE(ui.Actions().Find(GameUi::kListWorlds));
+    EXPECT_TRUE(ui.Screens().List().empty());
+}
+
 TEST(UiPageLoadTest, CreationCanScrollToItsActionAtSmallWindowSizes) {
     HiddenGlContext context;
     if (!context.ready()) {
         GTEST_SKIP() << context.error();
     }
     Luminumbra::Client::Rml_UIManager ui(SourceRoot().string() + "/");
+    ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
     ui.Init(context.window(), nullptr);
     ui.RequestLoadDocument("world_creation.rml");
     ui.Update();
@@ -497,6 +532,7 @@ TEST(UiPageLoadTest, NestedBackAndEscapeRestorePauseFocus) {
         GTEST_SKIP() << context.error();
     }
     Luminumbra::Client::Rml_UIManager ui(SourceRoot().string() + "/");
+    ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
     ui.Init(context.window(), nullptr);
     for (const auto& [button, page] :
          {std::pair{"settings_btn", "settings"}, std::pair{"gallery_btn", "gallery"}}) {
@@ -528,6 +564,7 @@ TEST(UiPageLoadTest, DefaultsRevertAndApplyAdvanceCheckpoint) {
         GTEST_SKIP() << context.error();
     }
     Luminumbra::Client::Rml_UIManager ui(SourceRoot().string() + "/");
+    ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
     ui.Init(context.window(), nullptr);
     float fov = 83;
     bool save = false;
@@ -569,6 +606,7 @@ TEST(UiPageLoadTest, EveryControlAndHostedElementRegistered) {
         GTEST_SKIP() << context.error();
     }
     Luminumbra::Client::Rml_UIManager ui(SourceRoot().string() + "/");
+    ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
     ui.Init(context.window(), nullptr);
     for (const std::string id : {"settings", "hud"}) {
         ui.RequestLoadDocument(id + ".rml");

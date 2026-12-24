@@ -8,13 +8,13 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
-#include <iomanip>
 #include <ios>
 #include <istream>
 #include <limits>
 #include <map>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -28,7 +28,6 @@
 #include "core/GraphicsPresets.h"
 #include "core/Log.h"
 #include "nlohmann/json.hpp"
-#include "persistence/WorldPersistenceRoundtrip.h" // Luminumbra::Persistence::StableChecksum
 #include "persistence/WorldSaveService.h"
 
 #if defined(_WIN32)
@@ -745,38 +744,37 @@ glm::vec3 SystemConfig::param3(SysParam id, glm::vec3 fallback) const {
     return fallback;
 }
 
-std::string SystemConfig::ComputeConfigSubHash() const {
-    std::ostringstream bytes;
-    bytes << "config:v1:" << std::setprecision(17);
-    bool any = false;
-
-    for (const auto& key_meta : kKeys) {
-        if (key_meta.section != Section::Sim)
-            continue; // render.* never hashed
-        if (!enabled(key_meta.key))
-            continue; // only enabled sim systems affect state
-        any = true;
-        bytes << key_meta.json_name << ":en=1;";
-        // Emit every owned param's RESOLVED value (set value or compiled default), in
-        // SysParam enum order, so identical configs hash identically regardless of JSON order.
-        for (const auto& pm : kParams) {
-            if (pm.owner != key_meta.key)
-                continue;
-            const std::size_t pi = static_cast<std::size_t>(pm.id);
-            const bool set = (m_param_set >> static_cast<unsigned>(pm.id)) & 1u;
-            if (pm.is_vec3) {
-                const glm::vec3 v = set ? m_params[pi] : pm.default_vec3;
-                bytes << pm.json_name << '=' << v.x << ',' << v.y << ',' << v.z << ';';
-            } else {
-                const float v = set ? m_params[pi].x : pm.default_scalar;
-                bytes << pm.json_name << '=' << v << ';';
-            }
+Luminumbra::ConfigRegistry SystemConfig::CreateConfigRegistry() const {
+    using Registry = Luminumbra::ConfigRegistry;
+    static_assert(static_cast<std::size_t>(SysKey::Count) <= Registry::kMaxKeys);
+    static_assert(static_cast<std::size_t>(SysParam::Count) <= Registry::kMaxParams);
+    Registry registry;
+    for (const auto& key : kKeys) {
+        const auto residency = key.section == Section::Sim ? Registry::Residency::Hashed
+                                                           : Registry::Residency::Excluded;
+        if (!registry.RegisterKey(
+                {static_cast<std::size_t>(key.key), key.json_name, residency, enabled(key.key)})) {
+            throw std::logic_error("invalid generated config key");
         }
     }
+    for (const auto& pm : kParams) {
+        Registry::Param resolved{static_cast<std::size_t>(pm.id),
+                                 static_cast<std::size_t>(pm.owner),
+                                 pm.json_name,
+                                 param(pm.id, pm.default_scalar)};
+        if (pm.is_vec3) {
+            const auto v = param3(pm.id, pm.default_vec3);
+            resolved.value = Registry::Vector{v.x, v.y, v.z};
+        }
+        if (!registry.RegisterParam(resolved)) {
+            throw std::logic_error("invalid generated config parameter");
+        }
+    }
+    return registry;
+}
 
-    if (!any)
-        return {}; // all sim defaults -> byte-identical baseline
-    return Luminumbra::Persistence::StableChecksum(bytes.str());
+std::string SystemConfig::ComputeConfigSubHash() const {
+    return CreateConfigRegistry().ComputeSubHash();
 }
 
 SimulationIdentityValues::SimulationIdentityValues() {

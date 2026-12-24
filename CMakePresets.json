@@ -25,7 +25,8 @@
       "inherits": "base",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
-        "LUMINUMBRA_ENABLE_ASAN": "OFF"
+        "LUMINUMBRA_ENABLE_ASAN": "OFF",
+        "LUMINUMBRA_PREFER_MOLD": "ON"
       }
     },
     {
@@ -34,7 +35,8 @@
       "description": "Debug build with AddressSanitizer enabled for first-party targets.",
       "inherits": "debug",
       "cacheVariables": {
-        "LUMINUMBRA_ENABLE_ASAN": "ON"
+        "LUMINUMBRA_ENABLE_ASAN": "ON",
+        "LUMINUMBRA_PREFER_MOLD": "OFF"
       }
     },
     {
@@ -43,7 +45,8 @@
       "description": "Debug build enabling LUMINUMBRA_SIM_O0_PARITY for the Test-SimOptLevelParity world_hash invariance gate. The GCC-only alternate GameSession.cpp compile option is defined in src/luminumbra_common/CMakeLists.txt.",
       "inherits": "debug",
       "cacheVariables": {
-        "LUMINUMBRA_SIM_O0_PARITY": "ON"
+        "LUMINUMBRA_SIM_O0_PARITY": "ON",
+        "LUMINUMBRA_PREFER_MOLD": "OFF"
       }
     },
     {
@@ -54,6 +57,17 @@
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
         "LUMINUMBRA_ENABLE_ASAN": "OFF"
+      }
+    },
+    {
+      "name": "dev",
+      "displayName": "Local optimized development",
+      "description": "Release without Jolt LTO or precompiled headers, linked with mold when available. Not for packages, qualification or determinism captures.",
+      "inherits": "release",
+      "cacheVariables": {
+        "CMAKE_DISABLE_PRECOMPILE_HEADERS": "ON",
+        "INTERPROCEDURAL_OPTIMIZATION": "OFF",
+        "LUMINUMBRA_PREFER_MOLD": "ON"
       }
     },
     {
@@ -84,7 +98,8 @@
       "inherits": "debug",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
-        "LUMINUMBRA_ENABLE_COVERAGE": "ON"
+        "LUMINUMBRA_ENABLE_COVERAGE": "ON",
+        "LUMINUMBRA_PREFER_MOLD": "OFF"
       }
     }
   ],
@@ -115,6 +130,11 @@
       "name": "release",
       "inherits": "base",
       "configurePreset": "release"
+    },
+    {
+      "name": "dev",
+      "inherits": "base",
+      "configurePreset": "dev"
     },
     {
       "name": "perf",
@@ -152,6 +172,16 @@
       "configurePreset": "release",
       "output": {
         "outputOnFailure": true
+      }
+    },
+    {
+      "name": "dev",
+      "configurePreset": "dev",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "jobs": 4
       }
     },
     {

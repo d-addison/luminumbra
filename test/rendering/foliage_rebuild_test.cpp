@@ -2279,7 +2279,7 @@ TEST_F(FoliagePaletteReloadTest, DrawUniformCacheSurvivesReloadResetAndInvalidSh
             ASSERT_TRUE(pass.shader()->IsValid());
             // Includes the season clock, card palette, local precipitation field and motion-vector
             // uniforms.
-            EXPECT_EQ(calls.uniform_queries(), 40u);
+            EXPECT_EQ(calls.uniform_queries(), 41u);
         }
         for (int draw = 0; draw < 4; ++draw) {
             SCOPED_TRACE(draw);
@@ -2304,7 +2304,7 @@ TEST_F(FoliagePaletteReloadTest, DrawUniformCacheSurvivesReloadResetAndInvalidSh
                 const RebuildGlCalls calls;
                 pass.execute(context, camera);
                 EXPECT_EQ(pass.last_draw_calls(), 1u);
-                EXPECT_EQ(calls.uniform_queries(), draw == 1 ? 40u : 0u);
+                EXPECT_EQ(calls.uniform_queries(), draw == 1 ? 41u : 0u);
             }
             ExpectUniformsMatchNamedSetters(pass, context, camera);
             const auto program = RenderProbe::Program(pass.shader()->handle());

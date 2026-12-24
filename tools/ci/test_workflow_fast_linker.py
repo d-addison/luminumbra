@@ -12,8 +12,9 @@ over Jolt even for tests that GNU ld links in 0.3 s), 46.6 s with GNU ld and no
 Jolt LTO, and 19.6 s with mold and no Jolt LTO. Both lanes therefore pass
 -DINTERPROCEDURAL_OPTIMIZATION=OFF together with -fuse-ld=mold, and install mold
 from their package list; without mold, CMake's compiler check fails the
-configure, so a lane cannot silently fall back to GNU ld. Local builds, presets
-and the Linux GCC qualification builder keep Jolt LTO and the default linker.
+configure, so a lane cannot silently fall back to GNU ld. The shared presets and
+the Linux GCC qualification builder keep Jolt LTO and the default linker; only
+the local `dev` and `debug` presets opt out (test_local_build_defaults.py).
 """
 
 from __future__ import annotations
@@ -100,13 +101,17 @@ class FastLinkerTests(unittest.TestCase):
                 f"linux: 'Configure' does not pass {NO_JOLT_LTO}",
                 f"diligent-rhi: 'Configure with Diligent RHI' does not pass {NO_JOLT_LTO}"])
 
-    def test_local_builds_and_qualification_keep_jolt_lto_and_the_default_linker(self):
+    def test_shared_presets_and_qualification_keep_jolt_lto_and_the_default_linker(self):
         presets = json.loads((ROOT / "CMakePresets.json").read_text(encoding="utf-8"))
         for preset in presets["configurePresets"]:
+            if preset["name"] == "dev":  # local only; pinned by test_local_build_defaults.py
+                continue
             for name, value in preset.get("cacheVariables", {}).items():
                 for text in ("-fuse-ld", "INTERPROCEDURAL_OPTIMIZATION"):
                     self.assertNotIn(text, f"{name}={value}", preset["name"])
-        for path in [ROOT / "CMakeLists.txt", *sorted((ROOT / "cmake").glob("*.cmake")),
+        # fast_local_link.cmake does nothing unless a local preset enables it.
+        modules = [path for path in sorted((ROOT / "cmake").glob("*.cmake")) if path.name != "fast_local_link.cmake"]
+        for path in [ROOT / "CMakeLists.txt", *modules,
                      ROOT / ".github" / "workflows" / "linux-gcc-qualification-build.yml"]:
             text = path.read_text(encoding="utf-8")
             self.assertNotIn("-fuse-ld", text, path.name)

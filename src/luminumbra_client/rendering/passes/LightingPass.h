@@ -9,6 +9,7 @@
 
 namespace Luminumbra::Rendering {
 
+class FarWorldTerrainCoverage;
 class Shader;
 class RenderResourceRegistry;
 
@@ -25,8 +26,21 @@ class LightingPass {
 public:
     struct CallerState {
         bool depth_test_enabled = false;
+        const FarWorldTerrainCoverage* terrain = nullptr;
+        glm::vec3 sun_travel{0.0f};
         static CallerState QueryExternal();
     };
+    struct FarSunStats {
+        u32 dispatches = 0;
+        u32 columns = 0;
+        u32 max_probes = 0;
+        u32 uploaded_bytes = 0;
+    };
+    // Prepare and bind the visibility field for the immediately following draw.
+    bool prepare_far_sun(const FarWorldTerrainCoverage& terrain, glm::vec3 sun_travel);
+    const FarSunStats& far_sun_stats() const noexcept {
+        return m_far_sun_stats;
+    }
     LightingPass();
     ~LightingPass();
 
@@ -103,6 +117,9 @@ public:
     }
 
 private:
+    struct FarSunResources;
+    std::unique_ptr<FarSunResources> m_far_sun;
+    FarSunStats m_far_sun_stats;
     struct UniformNames;
     std::unique_ptr<UniformNames> m_uniform_names;
     FrameBufferObject m_lighting_fbo;

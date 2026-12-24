@@ -237,15 +237,21 @@ bool resolve(const Draw& draw, ResolvedDraw& r) {
         r.copy_to = Resources::name(registry, state->copy_to);
         if (!r.output || !r.copy_to || r.copy_to == r.target || !valid_extent(state->copy_extent))
             return false;
+        if (state->depth_history) {
+            r.second_color =
+                Resources::sampled_name(registry, state->depth_history, ViewDimension::Image2D);
+            if (!r.second_color || r.second_color == r.output)
+                return false;
+        }
         if (state->disocclusion) {
             r.disocclusion =
                 Resources::sampled_name(registry, state->disocclusion, ViewDimension::Image2D);
-            if (!r.disocclusion || draw.textures.size() != 7 ||
+            if (!r.disocclusion || draw.textures.size() != 8 ||
                 draw.textures.back().name != "u_disocclusion" ||
                 draw.textures.back().texture != state->disocclusion)
                 return false;
             const TransparencyMasks masks{
-                draw.textures[4].texture, draw.textures[5].texture, state->disocclusion};
+                draw.textures[5].texture, draw.textures[6].texture, state->disocclusion};
             if (!Gl::MaskOutputs::valid(registry, masks, state->copy_extent))
                 return false;
             for (const auto& binding : draw.textures.first(draw.textures.size() - 1))
@@ -253,7 +259,7 @@ bool resolve(const Draw& draw, ResolvedDraw& r) {
                     return false;
         }
         for (const auto& b : r.textures)
-            if (r.output == b.image)
+            if (r.output == b.image || (r.second_color && r.second_color == b.image))
                 return false;
     }
     if (const auto* state = std::get_if<Deferred>(&draw.state)) {
@@ -406,8 +412,20 @@ void encode(const Draw& draw, const ResolvedDraw& r, Resolve state) {
         set_uniform(draw.program, "u_resolveMode", 0);
     }
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, r.output, 0);
+    if (r.second_color) {
+        glFramebufferTexture2D(
+            GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, r.second_color, 0);
+        constexpr auto outputs =
+            std::to_array<GLenum>({GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1});
+        glDrawBuffers(static_cast<GLsizei>(outputs.size()), outputs.data());
+    }
     viewport({draw.width, draw.height});
     submit(draw, r, draw.program);
+    if (r.second_color) {
+        // The feedback copy and the private alpha pass must leave depth intact.
+        glDrawBuffer(GL_COLOR_ATTACHMENT0);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, 0, 0);
+    }
     glBindFramebuffer(GL_READ_FRAMEBUFFER, r.target);
     glReadBuffer(GL_COLOR_ATTACHMENT0);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, r.copy_to);

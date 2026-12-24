@@ -202,6 +202,14 @@ std::vector<TreePlacement> ComputeTreePlacements(const WorldDressingParams& para
                 !KeepScatter(
                     *params.landmarks, t.position, params.tree_height_m, t.eff_scale, 0, rng))
                 continue;
+            const float ax = x - params.anchor_x;
+            const float dz_anchor = zc - params.anchor_z;
+            const float az =
+                dz_anchor -
+                std::clamp(dz_anchor, 0.0f, std::max(params.spawn_clear_overlook_m, 0.0f));
+            const float clear = params.spawn_clear_radius_m;
+            if (ax * ax + az * az < clear * clear)
+                continue;
             out.push_back(t);
         }
     }

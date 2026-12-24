@@ -106,8 +106,11 @@ class FoliageMotionWiring(unittest.TestCase):
         self.assertIn("UploadStaticFrameUniforms(", static_meshes)
         upload_uniforms = gbuffer_pass.split("void UploadStaticFrameUniforms(", 1)[1]
         upload_uniforms = upload_uniforms.split("void GBufferPass::geometry_pass_static_meshes(", 1)[0]
-        self.assertIn("1.0f / (float)ctx.internal_w(), 1.0f / (float)ctx.internal_h()",
-                      upload_uniforms)
+        self.assertIn("UploadMotionCamera(*shader, ctx);", upload_uniforms)
+        camera = gbuffer_pass.split("void UploadMotionCamera(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("glm::vec2(1.0f) / glm::vec2(ctx.internal_w(), ctx.internal_h())", camera)
+        self.assertIn('glGetUniformLocation(program, "u_renderSize")', impl)
+        self.assertIn("glUniform2f(m_draw_uniforms.render_size,", impl)
 
     def test_foliage_shader_hashes_match_committed_oracles(self):
         manifest = json.loads(read_text(ROOT / "test/rendering/shader_scenes/scenes.json"))

@@ -328,7 +328,7 @@ TEST(PerfLeverSwitches, DefaultsAndClosedIds) {
                                                            "water_caustics_skip",
                                                            "opaque_copy_prune",
                                                            "sky_lut_async_readback",
-                                                           "far_uniform_draws",
+                                                           "far_mdi",
                                                            "far_unmapped_geometry",
                                                            "far_command_reuse",
                                                            "far_wait_prune",
@@ -389,13 +389,26 @@ TEST(PerfLeverSwitches, SingleAndCombinedOffSwitches) {
     EXPECT_FALSE(combined.Enabled(PerfLever::SkyLutAsyncReadback));
     const auto all = PerfLeverSwitches::Parse(
         "static_prop_spatial,water_caustics_skip,opaque_copy_prune,sky_lut_async_readback,"
-        "far_uniform_draws,far_unmapped_geometry,far_command_reuse,far_wait_prune,"
+        "far_mdi,far_unmapped_geometry,far_command_reuse,far_wait_prune,"
         "far_copy_wait,far_flat_records,far_pool_split,far_visibility,"
         "shadow_reuse,ladder_sky_skip,cloud_reuse,ssao_fast_filter,gpu_timer_poll");
     EXPECT_TRUE(all.Error().empty());
     for (std::size_t index = 0; index < ids.size(); ++index) {
         EXPECT_FALSE(all.Enabled(static_cast<PerfLever>(index)));
     }
+}
+
+TEST(PerfLeverSwitches, LegacyIndirectRequestKeepsBatchedSubmission) {
+    using Luminumbra::Rendering::PerfLever;
+    using Luminumbra::Rendering::PerfLeverSwitches;
+    const auto switches = PerfLeverSwitches::Parse("far_uniform_draws,far_flat_records");
+    EXPECT_TRUE(switches.Error().empty());
+    EXPECT_TRUE(switches.Enabled(PerfLever::FarMultiDraw));
+    EXPECT_FALSE(switches.Enabled(PerfLever::FarFlatRecords));
+    for (const auto* tokens : {"far_mdi,far_uniform_draws",
+                               "far_uniform_draws,far_mdi",
+                               "far_uniform_draws,far_uniform_draws"})
+        EXPECT_FALSE(PerfLeverSwitches::Parse(tokens).Error().empty());
 }
 
 TEST(PerfLeverSwitches, InvalidInputNeverPublishesPartialSwitches) {

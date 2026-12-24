@@ -105,8 +105,9 @@ std::optional<glm::dvec2> Wrapper(const json& contract,
                                   glm::dvec2 uv,
                                   glm::dvec2 vector_px,
                                   glm::dvec2 size) {
-    if (!history.read(HistoryResource::Color) || contract.at("units") != "pixels" ||
-        contract.at("direction") != "previous_minus_current" ||
+    const auto color = history.read(HistoryResource::Color);
+    if (!color || color != history.read(HistoryResource::Depth) ||
+        contract.at("units") != "pixels" || contract.at("direction") != "previous_minus_current" ||
         contract.at("jitter").at("in_vectors") != false ||
         contract.at("depth").at("reversed_z") != true) {
         return std::nullopt;
@@ -128,6 +129,8 @@ TEST(MotionVectors, ReconstructionWrapperConsumesSchemaAndRejectsInvalidHistory)
     HistoryWrites writes;
     writes.set(static_cast<std::size_t>(HistoryResource::Color));
     ASSERT_TRUE(history.publish(history.next_write(), writes));
+    EXPECT_FALSE(sample());
+    ASSERT_TRUE(history.publish(history.next_write(), ResolveWrites()));
     EXPECT_EQ(sample(), glm::dvec2(0.375, 0.6875));
     EXPECT_FALSE(Wrapper(contract, history, {0, 0}, {-4, 3}, {32, 16}));
     history.reset(HistoryReset::Resize);

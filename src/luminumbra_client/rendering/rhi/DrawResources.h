@@ -43,6 +43,7 @@ TransparencyMasks prepare_transparency_masks(RenderResourceRegistry&, Extent, bo
 enum class ColorFormat {
     R8Unorm,
     R16,
+    R32,
     RG16,
     RGB16,
     RGBA16

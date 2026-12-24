@@ -1909,6 +1909,21 @@ TEST(CelestialBodyModel, SunMoonSeamBitExactAgainstPrimitives) {
     }
 }
 
+TEST(RenderGraph, MotionWritersFollowForwardPassOrderAndPruning) {
+    auto graph = Luminumbra::Rendering::BuildLuminumbraFrameGraph();
+    constexpr auto motion = "gbuffer.motion_vectors";
+    EXPECT_EQ(graph.latest_writer_of(motion, "glass_oit_accum"), "water");
+    EXPECT_EQ(graph.latest_writer_of(motion, "taau_resolve"), "foliage");
+    EXPECT_EQ(graph.latest_writer_of(motion, "debug_view"), "particles");
+
+    graph.prune("foliage");
+    EXPECT_EQ(graph.latest_writer_of(motion, "taau_resolve"), "water");
+    graph.prune("water");
+    EXPECT_EQ(graph.latest_writer_of(motion, "glass_oit_accum"), "gbuffer");
+    EXPECT_EQ(graph.latest_writer_of(motion, "taau_resolve"), "gbuffer");
+    EXPECT_TRUE(graph.validate().empty());
+}
+
 // Ray-source colors are captured after transparent resolve and before grass, independently
 // of weather. Grass alpha-occludes the rays before the separate weather snapshot/grade.
 TEST(RenderGraph, GodRaysReadLatestOpaqueSnapshotUnderBothBranches) {
@@ -2718,7 +2733,7 @@ TEST(TransientTargetPool, PipelineAndGlassPassHonorTheBorrowContract) {
               std::string::npos);
     EXPECT_NE(pipeline.find("set_borrowed_reveal_target("), std::string::npos);
     EXPECT_NE(glass.find("m_reveal_tex && !m_reveal_borrowed"), std::string::npos);
-    EXPECT_NE(pipeline.find("PlanTransientTargetsChecked(kGraph, kOrder, targets)"),
+    EXPECT_NE(pipeline.find("PlanFrameTransientTargets(schedule.graph, m_frame_plan, targets)"),
               std::string::npos);
     EXPECT_NE(pipeline.find("m_transient_plan.violations"), std::string::npos);
     EXPECT_NE(pipeline.find("LUMINUMBRA_CORE_ERROR(\"Transient render targets refused:"),
@@ -2728,7 +2743,8 @@ TEST(TransientTargetPool, PipelineAndGlassPassHonorTheBorrowContract) {
               std::string::npos);
     EXPECT_NE(pipeline.find("bool RenderPipeline::weather_overlay_will_run() const"),
               std::string::npos);
-    EXPECT_NE(pipeline.find("plan.runs(\"weather_opaque_snapshot\")"), std::string::npos);
+    EXPECT_NE(pipeline.find("plan = &m_frame_plan;"), std::string::npos);
+    EXPECT_NE(pipeline.find("!plan->runs(node)"), std::string::npos);
     EXPECT_NE(glass.find("glIsTexture(offered)"), std::string::npos);
     EXPECT_NE(glass.find("glGetTextureLevelParameteriv("), std::string::npos);
     EXPECT_NE(glass.find("glGetTextureParameteriv("), std::string::npos);

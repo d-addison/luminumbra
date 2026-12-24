@@ -51,6 +51,7 @@ in VS_OUT {
     vec4  prevClip;
 } fs_in;
 
+uniform vec2  u_renderSize;
 uniform vec3  u_sunDirection;  // direction the sunlight travels
 uniform vec3  u_sunColor;      // CPU-side: already scaled by sun intensity/transmittance
 uniform float u_sunIntensity;  // [0,1] sun-up factor (0 at night)
@@ -288,7 +289,7 @@ void main() {
     FragColor = vec4(color, alpha);
     vec2 currNdc = fs_in.currClip.w > 1e-5 ? fs_in.currClip.xy / fs_in.currClip.w : vec2(0.0);
     gMotionVector = (fs_in.currClip.w > 1e-5 && fs_in.prevClip.w > 1e-5)
-        ? (currNdc - fs_in.prevClip.xy / fs_in.prevClip.w)
+        ? (fs_in.prevClip.xy / fs_in.prevClip.w - currNdc) * vec2(0.5, -0.5) * u_renderSize
         : vec2(0.0);
 #ifdef LUMIN_DIAG_IDS
     gDiagnosticIds = u_diagnosticIds;
