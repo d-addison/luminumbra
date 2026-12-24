@@ -193,7 +193,7 @@ class PackagingPolicyContract(unittest.TestCase):
 
     def test_runtime_paths(self):
         self.check_paths(self.config, self.cache, self.session)
-        for target in ("luminumbra_client_main", "luminumbra_server_app"):
+        for target in ("luminumbra_client_main", "luminumbra_server_app", "luminumbra_session_world"):
             self.assertIn(f"target_compile_definitions({target} PRIVATE LUMINUMBRA_PACKAGED_RUNTIME)",
                           self.cmake)
         client = read("src/luminumbra_client/main_client.cpp")

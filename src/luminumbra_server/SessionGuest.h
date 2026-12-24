@@ -34,7 +34,8 @@ public:
     // it before opening the link: the host does not wait that long for a silent connection.
     [[nodiscard]] bool Prepare();
     // The first join, or a return after the earlier link closed. False when this process
-    // cannot build the world at all, or the limits refuse the link.
+    // cannot build the world at all, or the limits refuse the link. config.resume names a
+    // player that an earlier process kept. Only the first Connect uses it.
     [[nodiscard]] bool Connect(std::shared_ptr<Net::ILockstepTransport> link,
                                Net::SessionJoinClientConfig config = {});
     // Advances the join or the world. Call it more often than the host ticks.
@@ -78,6 +79,18 @@ public:
     [[nodiscard]] std::uint64_t completed_tick() const {
         return m_join ? m_join->completed_tick() : 0;
     }
+    // What a later process needs to return as the same player. Its credential is a secret.
+    // Empty until the host has accepted the player, after Leave, and when forgotten().
+    [[nodiscard]] std::optional<Net::SessionResume> resume() const {
+        return m_join ? m_join->resume() : std::nullopt;
+    }
+    // Bytes of the checkpoint so far, and in all. Zero bytes in all without a transfer.
+    [[nodiscard]] std::size_t transferred_bytes() const {
+        return m_join ? m_join->staged_bytes() : 0;
+    }
+    [[nodiscard]] std::size_t transfer_bytes() const {
+        return m_join ? m_join->checkpoint_bytes() : 0;
+    }
     // Null until the first checkpoint is restored.
     [[nodiscard]] ServerWorldRunner* world() const {
         return m_world.get();
@@ -91,6 +104,9 @@ public:
     }
     // Called after every verified tick.
     std::function<void(std::uint64_t tick, std::uint64_t hash)> on_hash;
+    // Called inside Poll just before a new checkpoint destroys world(). Drop every reference
+    // to it, and wait for the jobs that read it.
+    std::function<void()> before_replace;
 
 private:
     struct Restore {

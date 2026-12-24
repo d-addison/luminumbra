@@ -89,7 +89,17 @@ if(LUMINUMBRA_ENABLE_GAMEINPUT)
     target_link_libraries(luminumbra_client_engine PRIVATE luminumbra_gameinput)
 endif()
 
+include("${CMAKE_CURRENT_LIST_DIR}/luminumbra_server/sources.cmake")
+
 if(NOT LUMINUMBRA_ENGINE_ONLY)
+# A world that several players share. It has no graphics, like everything in luminumbra_server.
+add_library(luminumbra_session_world STATIC
+    ${SESSION_WORLD_SOURCES}
+)
+target_include_directories(luminumbra_session_world PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(luminumbra_session_world PUBLIC luminumbra_common)
+luminumbra_configure_first_party_target(luminumbra_session_world)
+
 # The composed client: the engine objects above plus the game's presentation.
 add_library(luminumbra_client STATIC
     ${CLIENT_GAME_SOURCES}
@@ -97,6 +107,7 @@ add_library(luminumbra_client STATIC
 )
 target_link_libraries(luminumbra_client PUBLIC
     luminumbra_client_engine
+    luminumbra_session_world
     luminumbra_common
 )
 endif()
@@ -137,8 +148,6 @@ endif()
 # Simulation authority only: links luminumbra_common and NOTHING client-side
 # (no OpenGL, GLFW, miniaudio, imgui, RmlUi). The ServerHeadlessHygiene ctest
 # and the HeadlessServerTick validator mode enforce the include boundary.
-include("${CMAKE_CURRENT_LIST_DIR}/luminumbra_server/sources.cmake")
-
 # The server modes that start no game session. This target links the engine only;
 # the boundary check refuses a game include, source or link here.
 add_library(luminumbra_server_engine OBJECT
@@ -160,6 +169,7 @@ target_include_directories(luminumbra_server_app PRIVATE
 
 target_link_libraries(luminumbra_server_app PRIVATE
     luminumbra_server_engine
+    luminumbra_session_world
     luminumbra_common
     # Tracy seam: empty INTERFACE when LUMINUMBRA_ENABLE_TRACY=OFF (default) -> zero
     # effect, byte-identical --smoke. Carries the define + TracyClient when ON.

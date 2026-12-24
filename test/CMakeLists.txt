@@ -724,7 +724,9 @@ add_executable(runtime_join_test
     common/SessionJoin_test.cpp
     common/SessionJoinWorld_test.cpp
     common/SessionWorldRunner_test.cpp
+    common/SessionHost_test.cpp
     ../src/luminumbra_server/SessionGuest.cpp
+    ../src/luminumbra_server/SessionHost.cpp
 )
 target_include_directories(runtime_join_test PRIVATE ../src ../src/luminumbra_common)
 target_compile_definitions(runtime_join_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")

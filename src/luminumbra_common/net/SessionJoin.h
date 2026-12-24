@@ -343,6 +343,11 @@ public:
     [[nodiscard]] std::size_t staged_bytes() const {
         return m_staged.size();
     }
+    // Size of the checkpoint that the host sends. Zero before the answer, and for a return
+    // that continues the player's own world.
+    [[nodiscard]] std::size_t checkpoint_bytes() const {
+        return m_accept.checkpoint_bytes;
+    }
 
 private:
     void Handle(const SessionFrame& frame);

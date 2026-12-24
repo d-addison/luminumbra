@@ -127,6 +127,8 @@ private:
 struct ServerWorldRunnerConfig {
     // Runtime root with trailing separator (GameSession concatenates paths).
     std::string root_path;
+    // Holds worlds/saves. Empty means the default of the build.
+    std::filesystem::path save_root;
     // A folder of script packages. Empty means none.
     std::string packages_path;
     std::optional<luminumbra::core::SystemConfig> systems_config_override;

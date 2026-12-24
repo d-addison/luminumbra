@@ -49,7 +49,8 @@ bool SessionGuest::Prepare() {
 bool SessionGuest::Connect(std::shared_ptr<Net::ILockstepTransport> link,
                            Net::SessionJoinClientConfig config) {
     CancelRestore();
-    config.resume = m_join ? m_join->resume() : std::nullopt;
+    if (m_join)
+        config.resume = m_join->resume();
     if (!Prepare())
         return false;
     auto& runner = m_world ? *m_world : *m_candidate;
@@ -132,6 +133,8 @@ Net::JoinWork SessionGuest::Advance(std::uint64_t tick, const std::string& bytes
     m_restore.reset();
     if (!world || world->TickCount() != tick)
         return Net::JoinWork::Failed;
+    if (m_world && before_replace)
+        before_replace();
     m_world = std::move(world);
     ++m_restores;
     return Net::JoinWork::Ready;

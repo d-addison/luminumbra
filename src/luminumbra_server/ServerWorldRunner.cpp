@@ -317,7 +317,7 @@ bool ServerWorldRunner::Boot() {
         return false;
 #if defined(LUMINUMBRA_PACKAGED_RUNTIME)
     const auto save_root = luminumbra::core::SystemConfig::DefaultUserSaveRoot();
-    if (save_root.empty()) {
+    if (save_root.empty() && m_config.save_root.empty()) {
         m_bootError = "No absolute user data directory for server worlds.";
         LUMINUMBRA_CORE_ERROR("{}", m_bootError);
         return false;
@@ -380,6 +380,8 @@ bool ServerWorldRunner::Boot() {
 #if defined(LUMINUMBRA_PACKAGED_RUNTIME)
     m_session->SetSaveRootPath(save_root);
 #endif
+    if (!m_config.save_root.empty())
+        m_session->SetSaveRootPath(m_config.save_root);
     try {
         m_session->SetRockFieldSource(
             World::WorldRockFields(World::InstalledRockShapes(m_config.root_path)));

@@ -2919,9 +2919,12 @@ class SessionUsabilitySourceContract(unittest.TestCase):
                       prepare)
         self.assertLess(prepare.index("ReadPreparedWorldState("),
                         prepare.index("prepared->ready = true;"))
+        load = self.function(source, "AdoptWorldLoad")
+        self.assertIn("AdoptPreparedWorld(prepared)", load)
+        self.assertNotIn("m_worldUsable", load)
         for name in ("LoadWorld", "LoadWorldFrom"):
             body = self.function(source, name)
-            self.assertIn("AdoptPreparedWorld(PrepareWorldLoad(", body)
+            self.assertIn("AdoptWorldLoad(PrepareWorldLoad(", body)
             self.assertNotIn("m_saveRootPath =", body)
             self.assertNotIn("clear_world(", body)
             self.assertIn("!IsSimulationTickBoundary()", body)
