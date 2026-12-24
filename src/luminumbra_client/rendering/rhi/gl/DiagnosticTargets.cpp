@@ -209,9 +209,11 @@ Shader* GBufferDiagnosticCapture::variant(Shader* shader,
     auto diagnostic = std::make_unique<Shader>(
         shader->VertexPath().c_str(), shader->FragmentPath().c_str(), feedback_varyings, defines);
     const bool device = static_cast<bool>(state_->target);
-    const auto program = device ? 0u : Rhi::Gl::program_name(diagnostic->handle());
-    const GLint identity = program ? glGetUniformLocation(program, "u_diagnosticIds") : -1;
-    if (device ? !diagnostic->IsValid() : (!program || (!zero_ids && identity < 0))) {
+    const auto name = device ? 0u : Rhi::Gl::program_name(diagnostic->handle());
+    const bool program = device ? diagnostic->IsValid() : name != 0;
+    // Only OpenGL writes the identity by its location.
+    const GLint identity = device ? 0 : name ? glGetUniformLocation(name, "u_diagnosticIds") : -1;
+    if (!program || (!zero_ids && identity < 0)) {
         abort();
         unsupported("diagnostic_shader_variant_unavailable",
                     0,
