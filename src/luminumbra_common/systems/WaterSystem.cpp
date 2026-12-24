@@ -1458,18 +1458,16 @@ void WaterSystem::inject_water_sources(entt::registry& registry, bool determinis
                 continue;
             }
 
-            IVec3 local_pos = IVec3(transform.position) -
-                              (chunk_coords * IVec3(CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z));
-            int sim_x = (local_pos.x * resolution) / CHUNK_SIZE_X;
-            int sim_z = (local_pos.z * resolution) / CHUNK_SIZE_Z;
-            if (deterministic_authority) {
-                const float local_x =
-                    transform.position.x - static_cast<float>(chunk_coords.x * CHUNK_SIZE_X);
-                const float local_z =
-                    transform.position.z - static_cast<float>(chunk_coords.z * CHUNK_SIZE_Z);
-                sim_x = static_cast<int>(local_x * static_cast<float>(resolution) / CHUNK_SIZE_X);
-                sim_z = static_cast<int>(local_z * static_cast<float>(resolution) / CHUNK_SIZE_Z);
-            }
+            // Floor before subtracting the integer origin, as the regional planner does.
+            // Truncating first moves negative fractional positions one cell too far.
+            const int sim_x =
+                static_cast<int>(std::floor(static_cast<double>(transform.position.x) * resolution /
+                                            CHUNK_SIZE_X)) -
+                chunk_coords.x * resolution;
+            const int sim_z =
+                static_cast<int>(std::floor(static_cast<double>(transform.position.z) * resolution /
+                                            CHUNK_SIZE_Z)) -
+                chunk_coords.z * resolution;
             int index = std::clamp(sim_z, 0, resolution - 1) * resolution +
                         std::clamp(sim_x, 0, resolution - 1);
             float cell_area = (static_cast<float>(CHUNK_SIZE_X) / static_cast<float>(resolution)) *

@@ -303,7 +303,7 @@ asynchronous streaming arrival order and arbitrary intermediate floats.
 | Identity | Pin |
 | --- | --- |
 | Active regions enabled | `kAuthorityRulesRevision = 25` |
-| Active regions disabled | `kNonRegionalAuthorityRulesRevision = 20` |
+| Active regions disabled | `kNonRegionalAuthorityRulesRevision = 21` |
 | World hash revision | `1`, corresponding to `luminumbra.persistence.world_hash.v1` and `fnv1a_64_stable_json` |
 | Complete ordinary replay with boot descriptor | `LREC1` version `5` |
 
