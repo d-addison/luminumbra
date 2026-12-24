@@ -22,7 +22,7 @@ namespace Luminumbra::Mods {
 namespace {
 namespace fs = std::filesystem;
 
-constexpr std::array<std::uint8_t, 8> kMagic{'L', 'M', 'P', 'A', 'K', '\r', '\n', 0x1a};
+constexpr auto kMagic = std::to_array<std::uint8_t>({'L', 'M', 'P', 'A', 'K', '\r', '\n', 0x1a});
 constexpr std::uint32_t kVersion = 1;
 constexpr std::size_t kChecksumBytes = 32;
 static_assert(ModArchive::kMaxFileBytes == kMaxSignedFileBytes);

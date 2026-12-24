@@ -532,7 +532,7 @@ TEST(SampleFieldEffect, GenericFieldToEffectEngineFilesStayFreeOfGameSpecificTok
     FAIL() << "LUMINUMBRA_SOURCE_ROOT must be defined for source hygiene checks";
 #else
     const std::filesystem::path root(LUMINUMBRA_SOURCE_ROOT);
-    constexpr std::array<const char*, 12> kEngineFiles = {
+    constexpr auto kEngineFiles = std::to_array<const char*>({
         "src/luminumbra_client/rendering/EffectBudget.h",
         "src/luminumbra_client/rendering/EffectHost.cpp",
         "src/luminumbra_client/rendering/EffectHost.h",
@@ -545,7 +545,7 @@ TEST(SampleFieldEffect, GenericFieldToEffectEngineFilesStayFreeOfGameSpecificTok
         "src/luminumbra_common/fields/ScalarFieldDiffusion.h",
         "src/luminumbra_common/fields/ScalarFieldDiffusion.cpp",
         "src/luminumbra_common/fields/FieldGrid.h",
-    };
+    });
 
     const std::string forbidden = "aether";
     for (const char* relative_path : kEngineFiles) {

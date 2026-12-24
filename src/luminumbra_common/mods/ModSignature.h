@@ -16,7 +16,7 @@ inline constexpr std::string_view kSignatureFileName = "mod.signature.json";
 // Files are hashed from one owned buffer. Larger files cannot be signed.
 inline constexpr std::uint64_t kMaxSignedFileBytes = 256U * 1024U * 1024U;
 
-using SigningKey = std::array<std::uint8_t, 32>;      // Ed25519 private seed (RFC 8032)
+using SigningKey = std::array<std::uint8_t, 32>;      // Ed25519 secret seed (RFC 8032)
 using SignerPublicKey = std::array<std::uint8_t, 32>; // Ed25519 public key
 
 enum class SignatureState {
