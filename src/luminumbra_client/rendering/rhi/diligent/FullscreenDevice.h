@@ -469,6 +469,8 @@ private:
     void
     set_uniform(ProgramHandle program, std::string_view name, const UniformWrite& value) override;
     std::vector<UniformRead> read_uniforms(ProgramHandle program) const override;
+    std::vector<UniformValues> save_uniforms() const override;
+    void restore_uniforms(std::span<const UniformValues> saved) noexcept override;
     // For the programs of this device, which no pass has a handle for.
     static void assign(Program& program, std::string_view name, const UniformWrite& value);
     Diligent::IPipelineState* pipeline(Program& program, const State& key);

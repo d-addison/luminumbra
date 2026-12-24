@@ -422,6 +422,22 @@ void FullscreenDevice::set_uniform(ProgramHandle handle,
         parameter_error_ = "parameter '" + std::string(name) + "' has the wrong type";
 }
 
+std::vector<UniformValues> FullscreenDevice::save_uniforms() const {
+    std::vector<UniformValues> result;
+    for (const auto& program : programs_)
+        if (program.handle && !program.values.empty())
+            result.push_back({program.handle, program.values});
+    return result;
+}
+
+void FullscreenDevice::restore_uniforms(std::span<const UniformValues> saved) noexcept {
+    for (const auto& [handle, values] : saved) {
+        auto* program = lookup(programs_, handle);
+        if (program && program->values.size() == values.size())
+            std::ranges::copy(values, program->values.begin());
+    }
+}
+
 std::vector<UniformRead> FullscreenDevice::read_uniforms(ProgramHandle handle) const {
     std::vector<UniformRead> result;
     const auto program = std::ranges::find(programs_, handle, &Program::handle);

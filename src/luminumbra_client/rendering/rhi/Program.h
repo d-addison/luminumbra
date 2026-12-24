@@ -91,6 +91,11 @@ struct UniformRead {
     std::string name;
     std::variant<float, glm::vec2, glm::vec3, glm::vec4, int, bool, glm::mat4> value;
 };
+// Every loose parameter of one program, in the form its backend keeps.
+struct UniformValues {
+    ProgramHandle program;
+    std::vector<std::byte> values;
+};
 class UniformReceiver {
 public:
     virtual void set_uniform(ProgramHandle, std::string_view name, const UniformWrite&) = 0;
@@ -99,6 +104,12 @@ public:
     virtual std::vector<UniformRead> read_uniforms(ProgramHandle) const {
         return {};
     }
+    // The parameters of all programs, so that a replay can put them back. A program that
+    // was reloaded or released in between keeps what it has.
+    virtual std::vector<UniformValues> save_uniforms() const {
+        return {};
+    }
+    virtual void restore_uniforms(std::span<const UniformValues>) noexcept {}
 
 protected:
     ~UniformReceiver() = default;
