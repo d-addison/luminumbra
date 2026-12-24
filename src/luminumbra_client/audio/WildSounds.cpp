@@ -14,6 +14,8 @@ constexpr std::uint64_t kDripSalt = 0x64;
 // Birds and insects are heard from a field around the listener and not from one animal.
 constexpr float kFieldM = 25.0f;
 constexpr float kTreetopM = 6.0f;
+constexpr float kOverheadPart = 0.6f; // Of the field's reach, 50 degrees up.
+constexpr float kOverheadUpM = 18.0f;
 constexpr std::size_t kFieldPlaces = 5;
 // Wind that silences birds and insects.
 constexpr float kTooWindyMps = 14.0f;
@@ -47,10 +49,15 @@ std::vector<WorldSound> WildlifeSounds(const WildPlace& place) {
         if (strength < kFaintest)
             return;
         for (std::size_t side = 0; side < kFieldPlaces; ++side) {
-            const glm::vec3 at =
-                place.listener +
-                OnCircle(side, kFieldPlaces, kFieldTurn * static_cast<float>(key), kFieldM) +
-                glm::vec3(0.0f, up, 0.0f);
+            // Some call from the trees overhead. With all of them level around the head, the
+            // ears would hear a hollow, opposed band near one kilohertz.
+            const bool above = side % 2 == 1;
+            const glm::vec3 at = place.listener +
+                                 OnCircle(side,
+                                          kFieldPlaces,
+                                          kFieldTurn * static_cast<float>(key),
+                                          above ? kOverheadPart * kFieldM : kFieldM) +
+                                 glm::vec3(0.0f, above ? kOverheadUpM : up, 0.0f);
             auto sound = Covered(Named(event, at, strength, rain), cover);
             sound.state.gain_db = -10.0f * std::log10(static_cast<float>(kFieldPlaces));
             out.push_back(Lasting(std::move(sound), Id(kWildSalt, key, side)));

@@ -644,23 +644,30 @@ TEST(WorldSounds, FireFollowsTheBurningObject) {
     EXPECT_TRUE(frame().empty());
     log.phase = FirePhase::Burning;
     auto sounds = frame();
-    ASSERT_EQ(sounds.size(), 2u);
+    // Two halves, left and right of the fire.
+    const auto middle = [](const WorldSound& left, const WorldSound& right) {
+        return 0.5f * (left.state.position + right.state.position);
+    };
+    ASSERT_EQ(sounds.size(), 3u);
     EXPECT_EQ(sounds[0].event, "fire_catch");
     EXPECT_EQ(sounds[1].event, "fire_burn");
-    EXPECT_EQ(sounds[1].state.position, kAt);
+    EXPECT_EQ(sounds[2].event, "fire_burn");
+    EXPECT_NE(sounds[1].sustain, sounds[2].sustain);
+    EXPECT_LT(glm::distance(middle(sounds[1], sounds[2]), kAt), 1e-3f);
+    EXPECT_GT(glm::distance(sounds[1].state.position, sounds[2].state.position), 0.5f);
     const auto key = sounds[1].sustain;
     log.fuel = 0.4f;
     log.position.x += 1.0f; // Carried.
     sounds = frame(0.9f);
-    ASSERT_EQ(sounds.size(), 1u); // It catches once.
+    ASSERT_EQ(sounds.size(), 2u); // It catches once.
     EXPECT_FLOAT_EQ(Intensity(sounds[0]), 0.4f);
     EXPECT_FLOAT_EQ(Wetness(sounds[0]), 0.9f);
-    EXPECT_EQ(sounds[0].state.position, log.position);
+    EXPECT_LT(glm::distance(middle(sounds[0], sounds[1]), log.position), 1e-3f);
 
     log.phase = FirePhase::Burnt;
     log.embers = 0.5f;
     sounds = frame();
-    ASSERT_EQ(sounds.size(), 2u);
+    ASSERT_EQ(sounds.size(), 3u);
     EXPECT_EQ(sounds[0].event, "fire_collapse");
     EXPECT_EQ(sounds[1].event, "fire_embers");
     EXPECT_EQ(sounds[1].sustain, key); // So the engine crossfades.
@@ -719,7 +726,7 @@ TEST(WorldSounds, HeatShapesAFireAndSmouldersBeforeItCatches) {
         return fire.Frame({&log, 1}, glm::vec3(0.0f), 0.0f);
     };
     auto sounds = frame();
-    ASSERT_EQ(sounds.size(), 1u);
+    ASSERT_EQ(sounds.size(), 2u);
     EXPECT_EQ(sounds[0].event, "fire_smoulder");
     EXPECT_FLOAT_EQ(Intensity(sounds[0]), 0.3f);
     log.phase = FirePhase::Burning;
@@ -743,7 +750,7 @@ TEST(WorldSounds, OnlyTheNearestFiresSound) {
     std::reverse(fires.begin(), fires.end());
     FireSounds fire;
     const auto sounds = fire.Frame(fires, glm::vec3(0.0f), 0.0f);
-    ASSERT_EQ(sounds.size(), FireSounds::kMaxFires);
+    ASSERT_EQ(sounds.size(), 2 * FireSounds::kMaxFires);
     for (const auto& sound : sounds)
         EXPECT_LT(sound.state.position.x, 2.0f * static_cast<float>(FireSounds::kMaxFires));
 }

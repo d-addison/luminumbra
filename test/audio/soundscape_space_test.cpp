@@ -12,6 +12,7 @@
 #include <iterator>
 #include <memory>
 #include <numbers>
+#include <numeric>
 #include <random>
 
 #if defined(LUMINUMBRA_HAS_STEAM_AUDIO)
@@ -39,7 +40,7 @@ bool Noise(const std::string& path, SoundClip& clip) {
                        path.find("fire/pop") != std::string::npos;
     clip.samples.resize(burst ? 4'800u : 480'000u);
     for (std::size_t i = 0; i < clip.samples.size(); ++i)
-        clip.samples[i] = normal(random) * (burst ? std::exp(static_cast<float>(i) / -800.0f) : 1);
+        clip.samples[i] = normal(random) * (burst ? std::exp(static_cast<float>(i) / -100.0f) : 1);
     return true;
 }
 
@@ -115,13 +116,15 @@ struct Scene {
     glm::vec3 at;
     float wind, rain, sun;
     bool fire = false;
+    glm::vec3 facing{1, 0, 0};
 };
 
 std::vector<float> Stand(const Scene& scene, double seconds) {
     auto mixer = Mixer();
     WalkScript script;
-    script.walker = [&](float) {
-        return scene.at;
+    // Two steps up to the place, which turns the head that way.
+    script.walker = [&](float t) {
+        return scene.at - scene.facing * std::max(0.0f, 1.5f - t);
     };
     script.wind = [&](float) {
         return scene.wind;
@@ -157,10 +160,11 @@ std::vector<float> Stand(const Scene& scene, double seconds) {
 // 3 kHz, and -0.09 and 0.22 above, in every ten seconds. The first soundscape reached 1.0 in the
 // cave, 0.95 at the fire and -0.56 in the woods.
 TEST(SoundscapeSpace, EveryPlaceSoundsAllAroundTheListener) {
-    for (const Scene& scene : {Scene{"rain in the open", {70, 0, 1}, 5, 0.8f, 0.3f},
-                               Scene{"wind in the woods", {56, 0, 2}, 6.5f, 0, 0.35f},
-                               Scene{"the cave in rain", {113, 0, 0}, 8, 0.85f, 0.2f},
-                               Scene{"the fire at night", {86, 0, 6}, 1.2f, 0, -0.4f, true}}) {
+    for (const Scene& scene :
+         {Scene{"rain in the open", {70, 0, 1}, 5, 0.8f, 0.3f},
+          Scene{"wind in the woods", {56, 0, 2}, 6.5f, 0, 0.35f},
+          Scene{"the cave in rain", {113, 0, 0}, 8, 0.85f, 0.2f},
+          Scene{"the fire at night", {86, 0, 6}, 1.2f, 0, -0.4f, true, {-0.7f, 0, 0.7f}}}) {
         const auto heard = Stand(scene, 14.0);
         const float low = Correlation(heard, kBands[0], 6.0);
         const float middle = Correlation(heard, kBands[1], 6.0);
@@ -174,14 +178,20 @@ TEST(SoundscapeSpace, EveryPlaceSoundsAllAroundTheListener) {
     }
 }
 
-// Walking pace through the cave mouth and back out, in steady rain and wind.
+// Walking pace through the cave mouth and back out, in steady rain and wind. The walker stands
+// at the same place, facing the same way, before and after.
 TEST(SoundscapeSpace, RainAndWindChangeSteadilyThroughACaveMouth) {
-    static constexpr float kPace = 1.2f, kIn = 24.0f, kTurn = 30.0f;
+    static constexpr float kPace = 1.2f, kStand = 9.0f, kIn = 24.0f, kRest = 6.0f;
     auto mixer = Mixer();
     WalkScript script;
     script.walker = [](float t) {
-        const float along = t < kIn ? t : t < kTurn ? kIn : kIn + kTurn - t;
-        return glm::vec3(84.0f + kPace * std::min(along, kIn), 0.0f, 0.0f);
+        static constexpr std::array kWay{
+            Point{kStand, 0.0f},
+            Point{kStand + kIn, kIn},
+            Point{kStand + kIn + kRest, kIn},
+            Point{kStand + 2 * kIn + kRest + 1.0f, -1.0f}, // A step too far, then back.
+            Point{kStand + 2 * kIn + kRest + 2.0f, 0.0f}};
+        return glm::vec3(84.0f + kPace * Along(kWay, t), 0.0f, 0.0f);
     };
     script.wind = [](float) {
         return 8.0f;
@@ -195,7 +205,7 @@ TEST(SoundscapeSpace, RainAndWindChangeSteadilyThroughACaveMouth) {
     script.only_surroundings = true;
     Walk walk(*mixer, Materials(), script);
     const auto heard =
-        RenderOffline(*mixer, 54.0, [&](double t) { walk.Frame(static_cast<float>(t), kFrameS); });
+        RenderOffline(*mixer, 74.0, [&](double t) { walk.Frame(static_cast<float>(t), kFrameS); });
 
     constexpr double kFirstS = 5.0; // The beds have faded in.
     constexpr double kHopS = 0.25;
@@ -226,8 +236,92 @@ TEST(SoundscapeSpace, RainAndWindChangeSteadilyThroughACaveMouth) {
         }
         std::cout << band.low << " Hz: " << fastest << " dB/s at " << when << " s\n";
         EXPECT_LT(fastest, 6.0) << band.low << " Hz at " << when << " s";
-        EXPECT_NEAR(level.back(), level.front(), 1.5) << band.low << " Hz after coming back";
+        const auto mean = [](auto from, auto to) {
+            return std::accumulate(from, to, 0.0) / static_cast<double>(to - from);
+        };
+        EXPECT_NEAR(
+            mean(level.end() - 14, level.end()), mean(level.begin(), level.begin() + 14), 1.5)
+            << band.low << " Hz after coming back";
     }
+}
+
+// One snap of wood in the cave's chamber, heard from some way off.
+std::vector<float> SnapFrom(float distance) {
+    auto mixer = Mixer();
+    const glm::vec3 ear(108.0f, kEyeM, 0.5f);
+    SoundGaps gaps;
+    bool sent = false;
+    return RenderOffline(*mixer, 4.0, [&](double t) {
+        mixer->SetListener({.position = ear, .forward = {1, 0, 0}});
+        if (sent || t < 2.0) // The room has been traced by then.
+            return;
+        sent = true;
+        WorldSound snap;
+        snap.event = "fire_pop";
+        snap.state.position = ear + glm::vec3(distance, 0.0f, 0.0f);
+        snap.state.parameters[0] = 1.0f;
+        snap.event_id = 77;
+        SendWorldSound(mixer.get(), &Materials(), snap, gaps);
+    });
+}
+
+double Power(const std::vector<float>& mono, std::size_t from, std::size_t to) {
+    double power = 1e-14;
+    for (std::size_t i = from; i < std::min(to, mono.size()); ++i)
+        power += static_cast<double>(mono[i]) * mono[i];
+    return power;
+}
+
+TEST(SoundscapeSpace, FarSoundsAreQuieterDullerAndMoreOfTheRoom) {
+    struct Heard {
+        double level_db, highs_db, direct_db;
+    };
+    const auto measure = [](float distance) {
+        const auto heard = SnapFrom(distance);
+        const auto body = Band(heard, 0, 300, 2'000);
+        const auto highs = Band(heard, 0, 6'000, 12'000);
+        std::size_t start = 0;
+        while (start < body.size() && std::abs(body[start]) < 1e-4f)
+            ++start;
+        constexpr std::size_t kDirect = 720; // 15 ms: the snap itself.
+        const double direct = Power(body, start, start + kDirect);
+        const double late = Power(body, start + kDirect, body.size());
+        const double bright = Power(highs, start, start + kDirect);
+        const Heard out{10 * std::log10(direct),
+                        10 * std::log10(bright / direct),
+                        10 * std::log10(direct / late)};
+        std::cout << distance << " m: level " << out.level_db << " highs " << out.highs_db
+                  << " direct to late " << out.direct_db << '\n';
+        return out;
+    };
+    const Heard close = measure(2.0f), away = measure(14.0f);
+    EXPECT_LT(away.level_db, close.level_db - 6.0);
+    EXPECT_LT(away.highs_db, close.highs_db - 0.5);
+    EXPECT_LT(away.direct_db, close.direct_db - 3.0);
+}
+
+// A fire south of the listener stays there when the head turns round.
+TEST(SoundscapeSpace, ASoundKeepsItsPlaceWhenTheHeadTurns) {
+    const auto right_over_left = [](float facing) {
+        auto mixer = Mixer();
+        const glm::vec3 ear(84.0f, kEyeM, 4.0f);
+        const FireSource fire{
+            .key = 9, .position = kFire, .phase = FirePhase::Burning, .fuel = 0.5f, .heat = 0.7f};
+        FireSounds fires;
+        SoundGaps gaps;
+        const auto heard = RenderOffline(*mixer, 4.0, [&](double) {
+            mixer->SetListener({.position = ear, .forward = {facing, 0, 0}});
+            for (const auto& sound : fires.Frame({&fire, 1}, ear, 0.0f, 0.0f))
+                SendWorldSound(mixer.get(), &Materials(), sound, gaps);
+        });
+        const auto left = Band(heard, 0, 1'000, 6'000), right = Band(heard, 1, 1'000, 6'000);
+        const std::size_t from = 96'000;
+        return 10 * std::log10(Power(right, from, right.size()) / Power(left, from, left.size()));
+    };
+    const double east = right_over_left(1.0f), west = right_over_left(-1.0f);
+    std::cout << "right over left: " << east << " dB facing east, " << west << " dB facing west\n";
+    EXPECT_GT(east, 3.0);
+    EXPECT_LT(west, -3.0);
 }
 
 } // namespace Luminumbra::Client::Audio::Soundscape

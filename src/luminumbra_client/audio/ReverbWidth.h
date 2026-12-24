@@ -19,19 +19,22 @@ public:
         for (std::size_t i = 0; i < left.size(); ++i) {
             const float middle = 0.5f * (left[i] + right[i]);
             const float side = 0.5f * (left[i] - right[i]);
-            low_ += (middle - low_) * kLowPart;
-            const float high = middle - low_;
-            float spread = high;
-            for (Allpass& stage : stages_)
-                spread = stage.Process(spread);
-            // Two unrelated signals of half the power each: one shared, one opposed.
-            const float shared = low_ + kHalfPower * high;
-            const float opposed = kHalfPower * spread + side;
+            low_middle_ += (middle - low_middle_) * kLowPart;
+            low_side_ += (side - low_side_) * kLowPart;
+            const float high_middle = middle - low_middle_;
+            const float high_side = side - low_side_;
+            // What both ears shared and what set them apart, each split into two unrelated
+            // halves: one the same in both ears, one opposed. Whatever came in, the ears
+            // then differ by as much as they agree.
+            const float shared =
+                low_middle_ + kHalfPower * (high_middle + Spread(side_stages_, high_side));
+            const float opposed =
+                low_side_ + kHalfPower * (Spread(middle_stages_, high_middle) + high_side);
             left[i] = shared + opposed;
             right[i] = shared - opposed;
         }
-        if (low_ < 1e-20f && low_ > -1e-20f)
-            low_ = 0.0f;
+        Settle(low_middle_);
+        Settle(low_side_);
     }
 
 private:
@@ -53,12 +56,27 @@ private:
             return held - kFeedback * next;
         }
     };
+    using Stages = std::array<Allpass, 4>;
+    static float Spread(Stages& stages, float x) noexcept {
+        for (Allpass& stage : stages)
+            x = stage.Process(x);
+        return x;
+    }
+    static void Settle(float& state) noexcept {
+        if (state < 1e-20f && state > -1e-20f)
+            state = 0.0f;
+    }
     // Primes, so the stages do not ring together.
-    std::array<Allpass, 4> stages_{Allpass{.length = 149},
-                                   Allpass{.length = 331},
-                                   Allpass{.length = 677},
-                                   Allpass{.length = 1'103}};
-    float low_ = 0.0f;
+    Stages middle_stages_{Allpass{.length = 149},
+                          Allpass{.length = 331},
+                          Allpass{.length = 677},
+                          Allpass{.length = 1'103}};
+    Stages side_stages_{Allpass{.length = 173},
+                        Allpass{.length = 379},
+                        Allpass{.length = 613},
+                        Allpass{.length = 997}};
+    float low_middle_ = 0.0f;
+    float low_side_ = 0.0f;
 };
 
 } // namespace Luminumbra::Client::Audio

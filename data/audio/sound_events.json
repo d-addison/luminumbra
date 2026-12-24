@@ -20,7 +20,7 @@
           "loop_crossfade_s": 3
         }
       ],
-      "level_lufs": -35
+      "level_lufs": -34
     },
     "air_underwater": {
       "role": "room_air",
@@ -30,7 +30,7 @@
       "min_distance_m": 12,
       "max_instances": 1,
       "reverb_send": 0.0,
-      "level_lufs": -29,
+      "level_lufs": -28,
       "layers": [
         {
           "clips": [
@@ -69,7 +69,7 @@
           }
         }
       ],
-      "level_lufs": -27.5
+      "level_lufs": -26.5
     },
     "body_air_rush": {
       "role": "wind",
@@ -92,7 +92,7 @@
           }
         }
       ],
-      "level_lufs": -27
+      "level_lufs": -26
     },
     "body_breath": {
       "role": "voice",
@@ -100,7 +100,7 @@
       "fade_in_s": 0.8,
       "fade_out_s": 1.0,
       "max_instances": 3,
-      "level_lufs": -34.5,
+      "level_lufs": -33.5,
       "layers": [
         {
           "clips": [
@@ -144,7 +144,7 @@
           }
         }
       ],
-      "level_lufs": -22
+      "level_lufs": -21
     },
     "cave_drip": {
       "role": "drip",
@@ -174,14 +174,14 @@
           }
         }
       ],
-      "level_lufs": -36.5
+      "level_lufs": -35.5
     },
     "climb_end": {
       "role": "strain",
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -37,
+      "level_lufs": -36,
       "layers": [
         {
           "clips": [
@@ -218,7 +218,7 @@
       "fade_in_s": 0.1,
       "fade_out_s": 0.2,
       "max_instances": 4,
-      "level_lufs": -36,
+      "level_lufs": -35,
       "layers": [
         {
           "clips": [
@@ -238,7 +238,7 @@
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -35,
+      "level_lufs": -34,
       "layers": [
         {
           "clips": [
@@ -315,7 +315,7 @@
           "pitch_jitter": 0.9
         }
       ],
-      "level_lufs": -25.5
+      "level_lufs": -24.5
     },
     "creature_colony": {
       "role": "creature",
@@ -352,7 +352,7 @@
           "pitch_jitter": 0.9
         }
       ],
-      "level_lufs": -25.5
+      "level_lufs": -24.5
     },
     "creature_ember_skink_call": {
       "role": "creature",
@@ -379,14 +379,14 @@
           "pitch_jitter": 0.9
         }
       ],
-      "level_lufs": -25.5
+      "level_lufs": -24.5
     },
     "creature_feed": {
       "role": "creature",
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.3,
-      "level_lufs": -32,
+      "level_lufs": -31,
       "layers": [
         {
           "clips": [
@@ -437,7 +437,7 @@
           "pitch_jitter": 0.9
         }
       ],
-      "level_lufs": -25.5
+      "level_lufs": -24.5
     },
     "creature_gloomstalker_call": {
       "role": "creature",
@@ -458,7 +458,7 @@
           "pitch_jitter": 0.9
         }
       ],
-      "level_lufs": -25.5
+      "level_lufs": -24.5
     },
     "creature_grovestrider_call": {
       "role": "creature",
@@ -481,7 +481,7 @@
           "pitch_jitter": 0.9
         }
       ],
-      "level_lufs": -25.5
+      "level_lufs": -24.5
     },
     "creature_lumen_moth_call": {
       "role": "creature",
@@ -489,7 +489,7 @@
       "max_distance_m": 120,
       "max_instances": 3,
       "min_interval_s": 0.5,
-      "level_lufs": -38,
+      "level_lufs": -37,
       "layers": [
         {
           "clips": [
@@ -537,7 +537,7 @@
           "pitch_jitter": 0.9
         }
       ],
-      "level_lufs": -25.5
+      "level_lufs": -24.5
     },
     "creature_ridgeback_stalker_call": {
       "role": "creature",
@@ -559,14 +559,14 @@
           "pitch_jitter": 0.9
         }
       ],
-      "level_lufs": -25.5
+      "level_lufs": -24.5
     },
     "creature_sleep": {
       "role": "creature",
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.3,
-      "level_lufs": -36,
+      "level_lufs": -35,
       "layers": [
         {
           "clips": [
@@ -605,7 +605,7 @@
           "pitch_jitter": 0.9
         }
       ],
-      "level_lufs": -25.5
+      "level_lufs": -24.5
     },
     "creature_unknown_call": {
       "role": "creature",
@@ -620,7 +620,7 @@
       "max_distance_m": 35,
       "max_instances": 4,
       "min_interval_s": 0.03,
-      "level_lufs": -32,
+      "level_lufs": -31,
       "layers": [
         {
           "clips": [
@@ -644,7 +644,7 @@
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -37,
+      "level_lufs": -36,
       "layers": [
         {
           "clips": [
@@ -680,7 +680,7 @@
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -35,
+      "level_lufs": -34,
       "layers": [
         {
           "clips": [
@@ -735,7 +735,7 @@
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -37,
+      "level_lufs": -36,
       "layers": [
         {
           "clips": [
@@ -771,7 +771,7 @@
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -35,
+      "level_lufs": -34,
       "layers": [
         {
           "clips": [
@@ -826,7 +826,7 @@
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -37,
+      "level_lufs": -36,
       "layers": [
         {
           "clips": [
@@ -862,7 +862,7 @@
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -35,
+      "level_lufs": -34,
       "layers": [
         {
           "clips": [
@@ -917,7 +917,7 @@
       "max_distance_m": 45,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -29.5,
+      "level_lufs": -28.5,
       "layers": [
         {
           "clips": [
@@ -950,7 +950,7 @@
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -29.5,
+      "level_lufs": -28.5,
       "layers": [
         {
           "clips": [
@@ -980,7 +980,7 @@
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -29.5,
+      "level_lufs": -28.5,
       "layers": [
         {
           "clips": [
@@ -1010,7 +1010,7 @@
       "max_distance_m": 45,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -35.5,
+      "level_lufs": -34.5,
       "layers": [
         {
           "clips": [
@@ -1038,8 +1038,9 @@
       "radius_m": 0.3,
       "fade_in_s": 0.8,
       "fade_out_s": 1.5,
-      "max_instances": 6,
-      "level_lufs": -23.5,
+      "max_instances": 12,
+      "reverb_send": 1.0,
+      "level_lufs": -22.5,
       "layers": [
         {
           "clips": [
@@ -1060,7 +1061,7 @@
       "max_distance_m": 60,
       "max_instances": 3,
       "min_interval_s": 0.2,
-      "level_lufs": -21.5,
+      "level_lufs": -20.5,
       "layers": [
         {
           "clips": [
@@ -1083,7 +1084,7 @@
       "max_distance_m": 60,
       "max_instances": 3,
       "min_interval_s": 0.2,
-      "level_lufs": -21.5,
+      "level_lufs": -20.5,
       "layers": [
         {
           "clips": [
@@ -1123,7 +1124,7 @@
       "min_distance_m": 1.5,
       "max_distance_m": 30,
       "max_instances": 6,
-      "level_lufs": -19.5,
+      "level_lufs": -20.5,
       "layers": [
         {
           "clips": [
@@ -1180,7 +1181,7 @@
       "max_distance_m": 60,
       "max_instances": 3,
       "min_interval_s": 0.2,
-      "level_lufs": -18.5,
+      "level_lufs": -17.5,
       "layers": [
         {
           "clips": [
@@ -1203,8 +1204,8 @@
       "radius_m": 0.3,
       "fade_in_s": 0.8,
       "fade_out_s": 1.5,
-      "max_instances": 6,
-      "level_lufs": -32.5,
+      "max_instances": 12,
+      "level_lufs": -31.5,
       "layers": [
         {
           "clips": [
@@ -1225,7 +1226,7 @@
       "min_distance_m": 1.5,
       "max_distance_m": 30,
       "max_instances": 2,
-      "level_lufs": -18.5,
+      "level_lufs": -19.5,
       "layers": [
         {
           "clips": [
@@ -1259,8 +1260,8 @@
       "radius_m": 0.3,
       "fade_in_s": 0.8,
       "fade_out_s": 1.5,
-      "max_instances": 6,
-      "level_lufs": -34.5,
+      "max_instances": 12,
+      "level_lufs": -33.5,
       "layers": [
         {
           "clips": [
@@ -1425,7 +1426,7 @@
           }
         }
       ],
-      "level_lufs": -26.0
+      "level_lufs": -25.0
     },
     "footstep_hard_organic": {
       "role": "footstep",
@@ -1509,7 +1510,7 @@
           }
         }
       ],
-      "level_lufs": -26.0
+      "level_lufs": -25.0
     },
     "footstep_metal": {
       "role": "footstep",
@@ -1589,7 +1590,7 @@
           }
         }
       ],
-      "level_lufs": -26.0
+      "level_lufs": -25.0
     },
     "footstep_sand": {
       "role": "footstep",
@@ -1612,7 +1613,7 @@
           }
         }
       ],
-      "level_lufs": -26.0
+      "level_lufs": -25.0
     },
     "footstep_soft_organic": {
       "role": "footstep",
@@ -1687,7 +1688,7 @@
           }
         }
       ],
-      "level_lufs": -26.0
+      "level_lufs": -25.0
     },
     "footstep_soil": {
       "role": "footstep",
@@ -1755,7 +1756,7 @@
           }
         }
       ],
-      "level_lufs": -26.0
+      "level_lufs": -25.0
     },
     "footstep_stone": {
       "role": "footstep",
@@ -1828,7 +1829,7 @@
           }
         }
       ],
-      "level_lufs": -26.0
+      "level_lufs": -25.0
     },
     "footstep_wood": {
       "role": "footstep",
@@ -1912,7 +1913,7 @@
           }
         }
       ],
-      "level_lufs": -26.0
+      "level_lufs": -25.0
     },
     "frogs_night": {
       "role": "insects",
@@ -1922,7 +1923,7 @@
       "fade_in_s": 4.0,
       "fade_out_s": 5.0,
       "max_instances": 1,
-      "level_lufs": -29,
+      "level_lufs": -28,
       "layers": [
         {
           "clips": [
@@ -1983,7 +1984,7 @@
           }
         }
       ],
-      "level_lufs": -22
+      "level_lufs": -21
     },
     "impact_earth": {
       "role": "impact",
@@ -2010,7 +2011,7 @@
           }
         }
       ],
-      "level_lufs": -22
+      "level_lufs": -21
     },
     "impact_glass": {
       "role": "impact",
@@ -2038,7 +2039,7 @@
           }
         }
       ],
-      "level_lufs": -22
+      "level_lufs": -21
     },
     "impact_hard_organic": {
       "role": "impact",
@@ -2082,7 +2083,7 @@
           }
         }
       ],
-      "level_lufs": -22
+      "level_lufs": -21
     },
     "impact_metal": {
       "role": "impact",
@@ -2110,7 +2111,7 @@
           }
         }
       ],
-      "level_lufs": -22
+      "level_lufs": -21
     },
     "impact_soft_organic": {
       "role": "impact",
@@ -2144,7 +2145,7 @@
           }
         }
       ],
-      "level_lufs": -22
+      "level_lufs": -21
     },
     "impact_stone": {
       "role": "impact",
@@ -2188,7 +2189,7 @@
           }
         }
       ],
-      "level_lufs": -22
+      "level_lufs": -21
     },
     "impact_wood": {
       "role": "impact",
@@ -2232,7 +2233,7 @@
           }
         }
       ],
-      "level_lufs": -22
+      "level_lufs": -21
     },
     "insects_night": {
       "role": "insects",
@@ -2243,7 +2244,7 @@
       "max_instances": 5,
       "reverb_send": 0.0,
       "surrounds": true,
-      "level_lufs": -38,
+      "level_lufs": -37,
       "layers": [
         {
           "clips": [
@@ -2268,7 +2269,7 @@
       "max_distance_m": 25,
       "max_instances": 3,
       "min_interval_s": 0.05,
-      "level_lufs": -35,
+      "level_lufs": -34,
       "layers": [
         {
           "clips": [
@@ -2323,7 +2324,7 @@
       "max_distance_m": 25,
       "max_instances": 3,
       "min_interval_s": 0.05,
-      "level_lufs": -35,
+      "level_lufs": -34,
       "layers": [
         {
           "clips": [
@@ -2378,7 +2379,7 @@
       "max_distance_m": 25,
       "max_instances": 3,
       "min_interval_s": 0.05,
-      "level_lufs": -37,
+      "level_lufs": -36,
       "layers": [
         {
           "clips": [
@@ -2414,7 +2415,7 @@
       "max_distance_m": 25,
       "max_instances": 3,
       "min_interval_s": 0.05,
-      "level_lufs": -34,
+      "level_lufs": -33,
       "layers": [
         {
           "clips": [
@@ -2464,7 +2465,7 @@
       "max_distance_m": 25,
       "max_instances": 3,
       "min_interval_s": 0.05,
-      "level_lufs": -37,
+      "level_lufs": -36,
       "layers": [
         {
           "clips": [
@@ -2500,7 +2501,7 @@
       "max_distance_m": 45,
       "max_instances": 4,
       "min_interval_s": 0.05,
-      "level_lufs": -38,
+      "level_lufs": -37,
       "layers": [
         {
           "clips": [
@@ -2536,7 +2537,7 @@
       "max_distance_m": 45,
       "max_instances": 4,
       "min_interval_s": 0.05,
-      "level_lufs": -26.5,
+      "level_lufs": -25.5,
       "layers": [
         {
           "clips": [
@@ -2584,7 +2585,7 @@
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -37,
+      "level_lufs": -36,
       "layers": [
         {
           "clips": [
@@ -2621,7 +2622,7 @@
       "fade_in_s": 0.1,
       "fade_out_s": 0.2,
       "max_instances": 4,
-      "level_lufs": -36,
+      "level_lufs": -35,
       "layers": [
         {
           "clips": [
@@ -2641,7 +2642,7 @@
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -35,
+      "level_lufs": -34,
       "layers": [
         {
           "clips": [
@@ -2696,7 +2697,7 @@
       "max_distance_m": 45,
       "max_instances": 4,
       "min_interval_s": 0.05,
-      "level_lufs": -24,
+      "level_lufs": -23,
       "layers": [
         {
           "clips": [
@@ -2754,7 +2755,7 @@
       "max_distance_m": 45,
       "max_instances": 4,
       "min_interval_s": 0.05,
-      "level_lufs": -34,
+      "level_lufs": -33,
       "layers": [
         {
           "clips": [
@@ -2812,7 +2813,7 @@
       "max_distance_m": 45,
       "max_instances": 4,
       "min_interval_s": 0.05,
-      "level_lufs": -26.5,
+      "level_lufs": -25.5,
       "layers": [
         {
           "clips": [
@@ -2889,14 +2890,14 @@
           }
         }
       ],
-      "level_lufs": -33.5
+      "level_lufs": -32.5
     },
     "mantle_end": {
       "role": "strain",
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -37,
+      "level_lufs": -36,
       "layers": [
         {
           "clips": [
@@ -2932,7 +2933,7 @@
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -35,
+      "level_lufs": -34,
       "layers": [
         {
           "clips": [
@@ -3030,7 +3031,7 @@
           "pitch_jitter": 1.0
         }
       ],
-      "level_lufs": -22
+      "level_lufs": -21
     },
     "melee_guard_break": {
       "role": "impact",
@@ -3080,7 +3081,7 @@
           "pitch_jitter": 1.0
         }
       ],
-      "level_lufs": -22
+      "level_lufs": -21
     },
     "melee_hit": {
       "role": "impact",
@@ -3133,7 +3134,7 @@
           "pitch_jitter": 1.0
         }
       ],
-      "level_lufs": -22
+      "level_lufs": -21
     },
     "melee_parry": {
       "role": "impact",
@@ -3174,7 +3175,7 @@
           "pitch_jitter": 1.0
         }
       ],
-      "level_lufs": -22
+      "level_lufs": -21
     },
     "melee_parry_perfect": {
       "role": "impact",
@@ -3215,14 +3216,14 @@
           "pitch_jitter": 1.0
         }
       ],
-      "level_lufs": -22
+      "level_lufs": -21
     },
     "melee_swing_heavy": {
       "role": "strain",
       "max_distance_m": 30,
       "max_instances": 4,
       "min_interval_s": 0.05,
-      "level_lufs": -27,
+      "level_lufs": -26,
       "layers": [
         {
           "clips": [
@@ -3248,7 +3249,7 @@
       "max_distance_m": 30,
       "max_instances": 4,
       "min_interval_s": 0.05,
-      "level_lufs": -30,
+      "level_lufs": -29,
       "layers": [
         {
           "clips": [
@@ -3309,7 +3310,7 @@
           }
         }
       ],
-      "level_lufs": -22.5
+      "level_lufs": -21.5
     },
     "scrape_ceramic": {
       "role": "strain",
@@ -3325,7 +3326,7 @@
       "fade_in_s": 0.05,
       "fade_out_s": 0.15,
       "max_instances": 3,
-      "level_lufs": -29,
+      "level_lufs": -28,
       "layers": [
         {
           "clips": [
@@ -3355,7 +3356,7 @@
       "fade_in_s": 0.05,
       "fade_out_s": 0.15,
       "max_instances": 3,
-      "level_lufs": -29,
+      "level_lufs": -28,
       "layers": [
         {
           "clips": [
@@ -3376,7 +3377,7 @@
       "fade_in_s": 0.05,
       "fade_out_s": 0.15,
       "max_instances": 3,
-      "level_lufs": -29,
+      "level_lufs": -28,
       "layers": [
         {
           "clips": [
@@ -3398,7 +3399,7 @@
       "fade_in_s": 0.05,
       "fade_out_s": 0.15,
       "max_instances": 3,
-      "level_lufs": -31,
+      "level_lufs": -30,
       "layers": [
         {
           "clips": [
@@ -3419,7 +3420,7 @@
       "fade_in_s": 0.05,
       "fade_out_s": 0.15,
       "max_instances": 3,
-      "level_lufs": -29,
+      "level_lufs": -28,
       "layers": [
         {
           "clips": [
@@ -3441,7 +3442,7 @@
       "fade_in_s": 0.05,
       "fade_out_s": 0.15,
       "max_instances": 3,
-      "level_lufs": -29,
+      "level_lufs": -28,
       "layers": [
         {
           "clips": [
@@ -3465,7 +3466,7 @@
       "fade_in_s": 1.5,
       "fade_out_s": 2.0,
       "max_instances": 2,
-      "level_lufs": -29.5,
+      "level_lufs": -28.5,
       "layers": [
         {
           "clips": [
@@ -3494,7 +3495,7 @@
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -37,
+      "level_lufs": -36,
       "layers": [
         {
           "clips": [
@@ -3530,7 +3531,7 @@
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -35,
+      "level_lufs": -34,
       "layers": [
         {
           "clips": [
@@ -3585,7 +3586,7 @@
       "max_distance_m": 15,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -37,
+      "level_lufs": -36,
       "layers": [
         {
           "clips": [
@@ -3621,7 +3622,7 @@
       "max_distance_m": 15,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -37,
+      "level_lufs": -36,
       "layers": [
         {
           "clips": [
@@ -3657,7 +3658,7 @@
       "max_distance_m": 15,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -37,
+      "level_lufs": -36,
       "layers": [
         {
           "clips": [
@@ -3693,7 +3694,7 @@
       "max_distance_m": 30,
       "max_instances": 8,
       "min_interval_s": 0.02,
-      "level_lufs": -38.5,
+      "level_lufs": -37.5,
       "layers": [
         {
           "clips": [
@@ -3729,7 +3730,7 @@
       "max_distance_m": 30,
       "max_instances": 8,
       "min_interval_s": 0.02,
-      "level_lufs": -44.5,
+      "level_lufs": -43.5,
       "layers": [
         {
           "clips": [
@@ -3765,7 +3766,7 @@
       "max_distance_m": 30,
       "max_instances": 8,
       "min_interval_s": 0.02,
-      "level_lufs": -44.5,
+      "level_lufs": -43.5,
       "layers": [
         {
           "clips": [
@@ -3801,7 +3802,7 @@
       "max_distance_m": 30,
       "max_instances": 8,
       "min_interval_s": 0.02,
-      "level_lufs": -39.5,
+      "level_lufs": -38.5,
       "layers": [
         {
           "clips": [
@@ -3837,7 +3838,7 @@
       "max_distance_m": 45,
       "max_instances": 4,
       "min_interval_s": 0.05,
-      "level_lufs": -29.5,
+      "level_lufs": -28.5,
       "layers": [
         {
           "clips": [
@@ -3867,7 +3868,7 @@
       "max_distance_m": 45,
       "max_instances": 4,
       "min_interval_s": 0.05,
-      "level_lufs": -30.5,
+      "level_lufs": -29.5,
       "layers": [
         {
           "clips": [
@@ -3897,7 +3898,7 @@
       "max_distance_m": 45,
       "max_instances": 4,
       "min_interval_s": 0.05,
-      "level_lufs": -26.5,
+      "level_lufs": -25.5,
       "layers": [
         {
           "clips": [
@@ -3945,7 +3946,7 @@
       "max_distance_m": 30,
       "max_instances": 8,
       "min_interval_s": 0.02,
-      "level_lufs": -44.5,
+      "level_lufs": -43.5,
       "layers": [
         {
           "clips": [
@@ -3981,7 +3982,7 @@
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -37,
+      "level_lufs": -36,
       "layers": [
         {
           "clips": [
@@ -4017,7 +4018,7 @@
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -35,
+      "level_lufs": -34,
       "layers": [
         {
           "clips": [
@@ -4072,7 +4073,7 @@
       "max_distance_m": 45,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -29.5,
+      "level_lufs": -28.5,
       "layers": [
         {
           "clips": [
@@ -4120,7 +4121,7 @@
           "pitch_jitter": 1.4
         }
       ],
-      "level_lufs": -22.5
+      "level_lufs": -21.5
     },
     "thunder_near": {
       "role": "thunder",
@@ -4153,14 +4154,14 @@
           "delay_s": [0.4, 0.8]
         }
       ],
-      "level_lufs": -22.5
+      "level_lufs": -21.5
     },
     "vault_end": {
       "role": "strain",
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -37,
+      "level_lufs": -36,
       "layers": [
         {
           "clips": [
@@ -4196,7 +4197,7 @@
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -35,
+      "level_lufs": -34,
       "layers": [
         {
           "clips": [
@@ -4251,7 +4252,7 @@
       "max_distance_m": 45,
       "max_instances": 4,
       "min_interval_s": 0.05,
-      "level_lufs": -30.5,
+      "level_lufs": -29.5,
       "layers": [
         {
           "clips": [
@@ -4278,7 +4279,7 @@
       "max_distance_m": 45,
       "max_instances": 4,
       "min_interval_s": 0.05,
-      "level_lufs": -30.5,
+      "level_lufs": -29.5,
       "layers": [
         {
           "clips": [
@@ -4305,7 +4306,7 @@
       "max_distance_m": 45,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -31.5,
+      "level_lufs": -30.5,
       "layers": [
         {
           "clips": [
@@ -4325,7 +4326,7 @@
       "max_distance_m": 45,
       "max_instances": 4,
       "min_interval_s": 0.05,
-      "level_lufs": -30.5,
+      "level_lufs": -29.5,
       "layers": [
         {
           "clips": [
@@ -4352,7 +4353,7 @@
       "max_distance_m": 45,
       "max_instances": 4,
       "min_interval_s": 0.4,
-      "level_lufs": -23.5,
+      "level_lufs": -22.5,
       "layers": [
         {
           "clips": [
@@ -4387,7 +4388,7 @@
       "max_distance_m": 45,
       "max_instances": 4,
       "min_interval_s": 0.05,
-      "level_lufs": -26.5,
+      "level_lufs": -25.5,
       "layers": [
         {
           "clips": [
@@ -4473,7 +4474,7 @@
           }
         }
       ],
-      "level_lufs": -27
+      "level_lufs": -26
     }
   }
 }

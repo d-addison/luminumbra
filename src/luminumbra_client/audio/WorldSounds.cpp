@@ -76,6 +76,7 @@ constexpr float kLongestPauseS = 6.0f;
 constexpr float kTogetherOdds = 0.35f; // That the next snap follows at once.
 constexpr float kPopOdds = 0.12f;
 constexpr float kFireWideM = 0.8f;
+constexpr float kFireHalfM = 0.9f;
 
 std::uint64_t BodyId(std::uint64_t salt, const body::BodySoundId& id) {
     return Id(salt, BodyKeyId(salt, id.key), id.session_epoch, id.tick, id.kind, id.detail);
@@ -549,10 +550,21 @@ std::vector<WorldSound> FireSounds::Frame(std::span<const FireSource> sources,
             event = "fire_embers";
             strength = source->embers;
         }
+        // A fire is as wide as it burns: two unrelated halves, left and right as seen.
+        const glm::vec3 to = source->position - listener;
+        const float flat = std::hypot(to.x, to.z);
+        const glm::vec3 across =
+            flat > 0.1f ? glm::vec3(-to.z, 0.0f, to.x) / flat : glm::vec3(0.0f);
+        const float reach = std::min(kFireHalfM, 0.5f * flat);
         // Damp fuel hisses: the event decides how wetness sounds.
-        out.push_back(Lasting(
-            Named(event, source->position, strength, std::max(source->moisture, precipitation)),
-            Id(kFireSalt, source->key)));
+        for (const std::uint64_t half : {0u, 1u}) {
+            out.push_back(Lasting(Named(event,
+                                        source->position + across * (half == 0 ? reach : -reach),
+                                        strength,
+                                        std::max(source->moisture, precipitation)),
+                                  Id(kFireSalt, source->key, half)));
+            out.back().state.gain_db = kHalfDb;
+        }
     }
     Crackle(lit, dt, out);
     return out;
