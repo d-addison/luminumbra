@@ -218,7 +218,7 @@ TEST_F(RhiVulkanGBuffer, MatchesModelTexturesWithHolesAndBothSides) {
 TEST_F(RhiVulkanGBuffer, MatchesKitPagesAndLeavesThatPassLight) {
     // A page has its own three maps, so the shared arrays and other layers must not show through.
     const Texel shared{255, 0, 255, 255};
-    const auto page = [&](std::string name, Texel color, Texel normal, Texel surface) {
+    const auto page = [&](const std::string& name, Texel color, Texel normal, Texel surface) {
         StaticModelTex tex;
         tex.albedoLayer = tex.normalLayer = tex.surfaceLayer = 0;
         tex.maps = {

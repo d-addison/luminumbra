@@ -54,6 +54,14 @@ protected:
         context.sun.color = glm::vec3(1);
         context.sun.intensity = 1;
     }
+    // Nothing but the depth of the scene, as at the start of a frame.
+    void empty_lit() {
+        EXPECT_TRUE(Rhi::PassResources::current()->clear(lit, 0));
+        const Rhi::Extent extent{wide, high};
+        EXPECT_TRUE(Rhi::current_device().graphics().copy_depth(
+            {*registry, pass.gbuffer().target, target, extent, extent}, false))
+            << draws->last_refusal();
+    }
     // How many texels of the left and of the right half hold something.
     template<class T>
     Sides covered(Rhi::TextureHandle from) {
@@ -87,7 +95,7 @@ TEST_F(RhiVulkanStreams, DrawsTheParticlesOfEachFrame) {
         std::ranges::fill(spark.record.color, std::uint8_t{255});
         particles.set_effect_instances({&spark, 1});
         particles.update(.016f);
-        EXPECT_TRUE(Rhi::PassResources::current()->clear(lit, 0));
+        empty_lit();
         return particles.execute(context, camera, {.cull_enabled = 1});
     };
     // Each frame fills the other half of the buffer. The third fills the first half again.
@@ -133,7 +141,7 @@ TEST_F(RhiVulkanStreams, DrawsThePlantsThatTheProcessorPlaced) {
             .instance_limit = 1};
         // Without the plants of the frame before, whose depth would hide the new ones.
         draw_scene();
-        EXPECT_TRUE(Rhi::PassResources::current()->clear(lit, 0));
+        empty_lit();
         return Rhi::current_device().graphics().draw_foliage(draw).draws;
     };
     for (const float x : {-4.f, 4.f}) {
@@ -157,40 +165,57 @@ TEST_F(RhiVulkanStreams, DrawsThePlantsThatTheProcessorPlaced) {
     plants.reset_shader();
 }
 
-TEST_F(RhiVulkanStreams, DrawsThePlantsThatAComputeProgramPlaced) {
+TEST_F(RhiVulkanStreams, ComputePlacesThePlantsThatTheProcessorPlaces) {
+    camera.Position.y = 11; // One metre above ground that is well clear of the water.
     ASSERT_NO_FATAL_FAILURE(open_lit());
-    FoliagePass plants;
-    plants.init_shader(LUMINUMBRA_SOURCE_ROOT);
-    plants.init_buffers();
-    plants.init_compute(LUMINUMBRA_SOURCE_ROOT);
-    ASSERT_TRUE(plants.gpu_scatter_active()) << draws->last_refusal();
-    ASSERT_TRUE(plants.load_scatter_set(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) /
-                                        "data/common/foliage/scatter_set.json"));
-    plants.set_enabled(true);
-    for (const float x : {-36.f, 4.f}) {
-        SCOPED_TRACE(x);
+    std::array<std::vector<Half>, 2> pictures;
+    for (const bool compute : {false, true}) {
+        SCOPED_TRACE(compute ? "compute" : "processor");
+        FoliagePass plants;
+        plants.init_shader(LUMINUMBRA_SOURCE_ROOT);
+        plants.init_buffers();
+        if (compute)
+            plants.init_compute(LUMINUMBRA_SOURCE_ROOT);
+        ASSERT_EQ(plants.gpu_scatter_active(), compute) << draws->last_refusal();
+        ASSERT_TRUE(plants.load_scatter_set(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) /
+                                            "data/common/foliage/scatter_set.json"));
+        plants.set_enabled(true);
+        plants.set_density_scale(1.6f);
+        plants.set_fade_distances(100, 200);
         FoliagePass::ChunkScatter chunk;
-        chunk.chunk_xz = {x < 0 ? -1 : 1, 0};
-        chunk.origin = {x, 0, -36};
+        chunk.chunk_xz = {-1, -1};
+        chunk.origin = {-32, 0, -32};
         chunk.density = 1;
         chunk.biome_id = 1;
         plants.rebuild_instances(
             {chunk},
-            +[](void*, float, float) { return FoliagePass::SurfaceSample{-2, 0, 1, true}; },
+            +[](void*, float, float) { return FoliagePass::SurfaceSample{10, 0, 1, true}; },
             nullptr,
             camera.Position,
             FoliagePass::Preparation::Complete);
-        EXPECT_TRUE(Rhi::PassResources::current()->clear(lit, 0));
-        // The number of plants stays unknown until a readback, so this returns zero.
+        // Without the plants of the turn before, whose depth would hide the new ones.
+        draw_scene();
+        empty_lit();
+        // Compute knows the number of plants after a readback, so ask for the draws instead.
         plants.execute(context, camera, {.cull_enabled = 1});
-        ASSERT_EQ(plants.last_draw_calls(), 1u) << draws->last_refusal();
+        EXPECT_EQ(plants.last_draw_calls(), 1u) << draws->last_refusal();
         const auto [left, right] = covered<Half>(lit);
-        EXPECT_GT(x < 0 ? left : right, 20u);
-        EXPECT_EQ(x < 0 ? right : left, 0u);
+        EXPECT_GT(left, 20u) << plants.instances().size() << " plants";
+        EXPECT_LT(right, left); // Only a blade beside the middle may lean across it.
+        auto& picture = pictures[compute];
+        picture.resize(std::size_t{wide} * high);
+        EXPECT_TRUE(Rhi::PassResources::current()->read(
+            lit, 0, std::as_writable_bytes(std::span(picture))));
+        plants.destroy_compute();
+        plants.destroy_buffers();
+        plants.reset_shader();
     }
-    plants.destroy_compute();
-    plants.destroy_buffers();
-    plants.reset_shader();
+    // The compute program shades and packs each plant again, so allow for its rounding.
+    std::size_t other = 0;
+    for (std::size_t i = 0; i < pictures[0].size(); ++i)
+        for (std::size_t channel = 0; channel < 4; ++channel)
+            other += std::abs(pictures[0][i][channel] - pictures[1][i][channel]) > 16;
+    EXPECT_EQ(other, 0u);
 }
 
 TEST_F(RhiVulkanStreams, DrawsActorsInTheirPose) {
@@ -310,7 +335,7 @@ TEST_F(RhiVulkanStreams, DrawsWaterfallsAndMovesOneSite) {
         Rhi::set_uniform(program, "u_scene_light", glm::vec3(1));
     };
     const auto show = [&] {
-        EXPECT_TRUE(Rhi::PassResources::current()->clear(lit, 0));
+        empty_lit();
         EXPECT_TRUE(Rhi::current_device().graphics().draw_waterfalls(
             {.resources = *registry,
              .target = target,

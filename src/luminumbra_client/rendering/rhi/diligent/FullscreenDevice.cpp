@@ -941,7 +941,7 @@ bool FullscreenDevice::plan(const Draw& draw,
     step.extent = {draw.width, draw.height};
     if (const auto* resolve = std::get_if<Resolve>(&draw.state))
         return resolve_masks(draw.transparency, step.extent, false, step) &&
-               plan_resolve(draw, program, *resolve, std::move(views), step, steps);
+               plan_resolve(draw, program, *resolve, views, step, steps);
 
     if (!target.color)
         return refuse(&target == &window_ ? "there is no Vulkan window"

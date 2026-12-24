@@ -151,9 +151,9 @@ TEST(VulkanGlslRewrite, KeepsPointsOnePixelWide) {
         return found;
     };
     std::string error;
-    for (const std::string source : {std::string(vertex),
-                                     listed(" vec4 gl_Position; "),
-                                     listed(" vec4 gl_Position; float gl_PointSize; ")}) {
+    for (const std::string& source : {std::string(vertex),
+                                      listed(" vec4 gl_Position; "),
+                                      listed(" vec4 gl_Position; float gl_PointSize; ")}) {
         const auto program = to_vulkan(source, fragment(""), error);
         ASSERT_TRUE(program) << error;
         EXPECT_EQ(count(program->vertex, "gl_PointSize = 1.0;"), 1u) << program->vertex;
