@@ -145,12 +145,20 @@ std::array<double, N> Values(const nlohmann::json& value) {
 StaticFinish DecodeFinish(const nlohmann::json& value) {
     StaticFinish result;
     const auto& kind = value.at("class");
+    const auto film = [&] {
+        result.iridescence = value.at("iridescenceFactor").get<double>();
+        result.film_ior = value.at("iridescenceIor").get<double>();
+        result.thickness_nm = value.at("iridescenceThicknessMaximum").get<double>();
+    };
     if (kind == "polished_metal") {
         result.kind = StaticFinishKind::Polished;
     } else if (kind == "brushed_metal") {
         result.kind = StaticFinishKind::Brushed;
         result.anisotropy = value.at("anisotropyStrength").get<double>();
         result.rotation = value.at("anisotropyRotation").get<double>();
+    } else if (kind == "iridescent_metal") {
+        result.kind = StaticFinishKind::Pearl;
+        film();
     } else {
         const double ior = value.at("ior").get<double>();
         const double amplitude = (ior - 1) / (ior + 1);
@@ -167,9 +175,7 @@ StaticFinish DecodeFinish(const nlohmann::json& value) {
             result.sheen_roughness = value.at("sheenRoughnessFactor").get<double>();
         } else if (kind == "pearlescent") {
             result.kind = StaticFinishKind::Pearl;
-            result.iridescence = value.at("iridescenceFactor").get<double>();
-            result.film_ior = value.at("iridescenceIor").get<double>();
-            result.thickness_nm = value.at("iridescenceThicknessMaximum").get<double>();
+            film();
         } else {
             result.transmission = value.at("diffuseTransmissionFactor").get<double>();
             if (kind == "subsurface") {
@@ -466,8 +472,12 @@ void StaticScene::Replace(const std::string& instance_id,
     Require(Authoring::Detail::Identifier(instance_id) && prefab != nullptr,
             "Invalid static scene instance");
     auto instances = m_impl->state->instances;
-    instances[instance_id] = {
-        std::move(prefab), Matrix(placement), {}, appearance.Sample(), appearance.story, appearance.surface};
+    instances[instance_id] = {std::move(prefab),
+                              Matrix(placement),
+                              {},
+                              appearance.Sample(),
+                              appearance.story,
+                              appearance.surface};
     m_impl->Commit(std::move(instances));
 }
 void StaticScene::UpdateLocalMatrices(std::span<const StaticLocalMatrixUpdate> updates,

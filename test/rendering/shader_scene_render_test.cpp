@@ -57,6 +57,7 @@ protected:
     void SharpenChroma();
     void ComputeReadback();
     void CreatureCoatHighlight();
+    void MetalFilmReflectance();
     void PrefixScan(const std::vector<std::uint32_t>& counts,
                     GLuint cap,
                     std::vector<std::uint32_t>& actual,
@@ -1534,6 +1535,57 @@ TEST_F(ShaderScene, TerrainMaterialTransition) {
     ASSERT_FALSE(HasFatalFailure());
     ResetTargets();
     CreatureCoatHighlight();
+    ASSERT_FALSE(HasFatalFailure());
+    ResetTargets();
+    MetalFilmReflectance();
+}
+
+// Filmed metal follows the reference conductor interface, and a dielectric film
+// keeps the pearl response it has always had.
+void ShaderScene::MetalFilmReflectance() {
+    const auto lighting = Expand(Source("res/shaders/lighting_pass.frag"));
+    const auto declarations = lighting.find("const int COAT =");
+    const auto reader = lighting.find("void readFinish(");
+    ASSERT_NE(declarations, std::string::npos);
+    ASSERT_NE(reader, std::string::npos);
+    Kernel("#version 450 core\nvoid main() { gl_Position = vec4(gl_VertexID == 1 ? 3 : -1, "
+           "gl_VertexID == 2 ? 3 : -1, 0, 1); }",
+           "#version 450 core\nout vec3 color;\nconst float PI = 3.14159265359;\n"
+           "uniform float metal;\nuniform float cosine;\n" +
+               lighting.substr(declarations, reader - declarations) +
+               Helper(lighting, "vec3 filmReflectance(") +
+               "void main() { finish.layer = vec4(.8, 1.4, 420, 0);\n"
+               "color = filmReflectance(vec3(.5), cosine, metal); }",
+           1,
+           GL_RGB32F);
+    ASSERT_FALSE(HasFatalFailure());
+    using namespace Luminumbra::Rendering::SurfaceStateModel;
+    for (const float cosine : {1.f, .7f, .3f}) {
+        std::array<float, 3> color{};
+        glUniform1f(Uniform("cosine"), cosine);
+        glUniform1f(Uniform("metal"), 1);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glReadPixels(Size / 2, Size / 2, 1, 1, GL_RGB, GL_FLOAT, color.data());
+        MetalFilm film;
+        film.metallic = 1;
+        film.strength = .8f;
+        film.ior = 1.4f;
+        film.thickness_nm = 420;
+        const auto tint = Iridescence({}, film, cosine);
+        for (std::size_t i = 0; i < 3; ++i) {
+            EXPECT_NEAR(color[i], .5f * tint[i], 2e-3f);
+            EXPECT_LE(color[i], .5f) << "a metal film must not add light";
+        }
+        glUniform1f(Uniform("metal"), 0);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glReadPixels(Size / 2, Size / 2, 1, 1, GL_RGB, GL_FLOAT, color.data());
+        const float path = 840 * std::sqrt(1.4f * 1.4f - 1 + cosine * cosine);
+        constexpr std::array<float, 3> wavelengths{650, 530, 460};
+        for (std::size_t i = 0; i < 3; ++i)
+            EXPECT_NEAR(
+                color[i], .5f * (1 + .68f * std::cos(6.2831853f * path / wavelengths[i])), 2e-3f);
+    }
+    ASSERT_EQ(glGetError(), GL_NO_ERROR);
 }
 
 // The lighting pass must read the lane the G-buffer writes, then stretch the

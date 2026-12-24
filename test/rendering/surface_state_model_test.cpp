@@ -259,6 +259,7 @@ TEST(SurfaceDetail, StaticFinishUsesNearestBoundsAndRetainsOtherLayers) {
     EXPECT_EQ(SelectStaticFinish(draw, {-35, 1, 1}).layer_scale, .5f);
     EXPECT_EQ(SelectStaticFinish(draw, {140, 1, 1}).kind, Kind::Polished);
     material->finish.kind = Kind::Pearl;
+    material->metallic = 0; // Kits admit pearl as a dielectric only.
     draw.lod_level = 1;
     EXPECT_EQ(SelectStaticFinish(draw, {}).kind, Kind::Pearl);
     draw.lod_level = 2;
@@ -266,6 +267,8 @@ TEST(SurfaceDetail, StaticFinishUsesNearestBoundsAndRetainsOtherLayers) {
     draw.lod_level = 0;
     draw.merged_proxy = true;
     EXPECT_EQ(SelectStaticFinish(draw, {}).kind, Kind::Glossy);
+    material->metallic = 1;
+    EXPECT_EQ(SelectStaticFinish(draw, {}).kind, Kind::Polished) << "filmed metal stays metal";
     material->finish.kind = Kind::Coat;
     EXPECT_EQ(SelectStaticFinish(draw, {}).kind, Kind::Coat);
     EXPECT_EQ(SelectStaticFinish(draw, {}).layer_scale, 1);

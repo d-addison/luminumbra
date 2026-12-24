@@ -137,6 +137,12 @@
       "metallic_min": 1, "metallic_max": 1,
       "roughness_median_min": 0.15, "roughness_median_max": 0.65, "roughness_p5_min": 0.10,
       "luminance_min": 0.35
+    },
+    "iridescent_metal": {
+      "layers": ["film"],
+      "metallic_min": 1, "metallic_max": 1,
+      "roughness_median_min": 0.05, "roughness_median_max": 0.55, "roughness_p5_min": 0.05,
+      "luminance_min": 0.35
     }
   }
 }

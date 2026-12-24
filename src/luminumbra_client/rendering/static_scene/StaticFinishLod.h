@@ -41,9 +41,8 @@ struct StaticFinishLod {
     if (scale > 0)
         return {kind, scale};
     // Both base models keep authored roughness, metalness and F0.
-    return {kind == StaticFinishKind::Brushed ? StaticFinishKind::Polished
-                                              : StaticFinishKind::Glossy,
-            0};
+    const bool metal = kind == StaticFinishKind::Brushed || draw.material->metallic > .5;
+    return {metal ? StaticFinishKind::Polished : StaticFinishKind::Glossy, 0};
 }
 
 } // namespace Luminumbra::Rendering

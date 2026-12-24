@@ -26,6 +26,7 @@ EXPECTED_CASES = frozenset({
         "ClearcoatAddsSeparateLobeOverRoughBase",
         "EyeKeepsDarkPupilOutsideCornealGlint",
         "PearlFilmChangesHighlightHue",
+        "MetalFilmTintsWithoutAddingLight",
         "SheenTintsTheGrazingFibreLobe",
         "ThinSheetTransfersDiffuseEnergyToBacklight",
         "PolishedConductorRetainsSharpReflection",

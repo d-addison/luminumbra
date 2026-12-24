@@ -537,11 +537,16 @@ void readFinish(float tag, vec2 packedBytes, vec3 normal) {
 
 // Approximate the round trip through a single film at three wavelengths.
 // Snell's law shortens the optical path as the angle increases.
-vec3 filmReflectance(vec3 base, float cosine) {
+// Metal keeps its own colour between the interference dips and never gains energy
+// (Iridescence in SurfaceDetail.h). A dielectric film brightens and dims.
+vec3 filmReflectance(vec3 base, float cosine, float metallic) {
     float n = finish.layer.y;
     float path = 2.0 * finish.layer.z * sqrt(n * n - 1.0 + cosine * cosine);
     vec3 phase = (2.0 * PI * path) / vec3(650.0, 530.0, 460.0);
-    return base * (1.0 + .85 * finish.layer.x * cos(phase));
+    vec3 cycles = fract(path / vec3(650.0, 530.0, 460.0));
+    vec3 dips = smoothstep(0.0, 1.0, 2.0 * min(cycles, 1.0 - cycles));
+    return base * mix(1.0 + .85 * finish.layer.x * cos(phase),
+                      1.0 - .85 * finish.layer.x * dips, metallic);
 }
 
 // The legacy denominator floor clips smooth reflections. For admitted finishes
@@ -618,7 +623,7 @@ vec3 finishLight(vec3 L, vec3 V, vec3 N, vec3 F0, vec3 albedo, float metallic,
     float D = finish.kind == BRUSHED ? brushGGX(N,H,nh,sqrt(a2))
             : finish.kind == COATED ? coatGGX(N,H,nh,sqrt(a2)) : smoothGGX(nh,a2);
     float denom = max(4.0 * nv * nl, .0001);
-    vec3 F = fresnelSchlick(hv, finish.kind == PEARL ? filmReflectance(F0,hv) : F0);
+    vec3 F = fresnelSchlick(hv, finish.kind == PEARL ? filmReflectance(F0,hv,metallic) : F0);
     vec3 specular = D * GeometrySmith(nv,nl,k) * F / denom;
     vec3 diffuse = (1.0 - F) * (1.0 - metallic) * albedo / PI;
     if (finish.kind == COAT) {
@@ -1207,7 +1212,7 @@ void main() {
     }
     if (u_studioReflections != 0)
         incident += Metallic * studioRadiance(reflection, width);
-    vec3 baseF0 = finish.kind == PEARL ? filmReflectance(F0,NdotV_amb) : F0;
+    vec3 baseF0 = finish.kind == PEARL ? filmReflectance(F0,NdotV_amb,Metallic) : F0;
     vec3 ambientSpecular = environmentBrdf(NdotV_amb,baseF0,width) * incident;
     if (finish.kind != 0) {
         if (finish.kind == COAT) {

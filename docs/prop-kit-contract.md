@@ -652,6 +652,7 @@ in `data/common/physical_materials.json`. A class never assigns a terrain ID.
 | `subsurface` for wax, skin, fleshy petals and fruit | 0 | 0.20–0.95 / 0.10 | 0.005–0.90 | S, optional volume and diffuse transmission. Wrapped diffuse and tinted backlight |
 | `polished_metal` for buffed bare conductors | 1 | 0.05–0.35 / 0.05 | 0.35–1 | No reflection extensions. Base RGB is the normal-incidence reflection colour, no diffuse lobe |
 | `brushed_metal` for directional tool marks | 1 | 0.15–0.65 / 0.10 | 0.35–1 | Optional anisotropy. Stretch the direct GGX highlight along the rotated UV tangent, use average roughness for sky light |
+| `iridescent_metal` for tempered, anodised or oil-filmed metal | 1 | 0.05–0.55 / 0.05 | 0.35–1 | Optional iridescence. Interference dips tint the metal colour and shift with angle |
 
 Extension names in the table omit the `KHR_materials_` prefix. S permits
 optional [specular](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_specular)
@@ -760,6 +761,7 @@ for supported node connections.
 | `subsurface` | Balm wax, M 0, R 0.55. Omit volume for the warm wax preset. For a lilac portrait use R 0.65, thickness 0.006 m, attenuation distance 0.012 m and tint [0.75, 0.4, 1]. Check exported factors, since the renderer uses no Blender skin nodes |
 | `polished_metal` | Buffed metal, M 1, R 0.05–0.35, Y ≥ 0.35. Use the conductor reflection colour for Base Color |
 | `brushed_metal` | Satin metal, M 1, R 0.15–0.65, Y ≥ 0.35. Align UV +U with the highlight stretch. Use the preset or set Anisotropic 0.10–1 and verify the exported rotation in radians |
+| `iridescent_metal` | Tempered or anodised metal, M 1, R 0.05–0.55, Y ≥ 0.35. Export a constant iridescence layer with factor 0.10–1, IOR 1.2–1.8 and maximum thickness 100–800 nm |
 
 The four tideback materials can use their existing roughness maps with just
 the class declarations, subject to the measured limits. The legacy default
@@ -1816,7 +1818,7 @@ or absent film gives white. Keep the base diffuse budget and emission separate.
 
 Fade with a smooth cubic between the distance limits. Static submissions
 measure to the nearest point of the world bounds. They scale the existing
-brushed and pearl strengths and select polished and glossy respectively at
+brushed and pearl strengths and select polished (metal) or glossy at
 the cutoff, on merged proxies or from LOD2. The base roughness, metalness
 and dielectric F0 remain available.
 
@@ -1833,5 +1835,6 @@ for skinks and unknown IDs. `g_buffer.frag` writes finish 9 with the axis across
 the hairs, and the lighting pass stretches the highlight along that axis with
 the same distribution and distance fade. It never changes the simulation.
 
-The metallic film interface is a reference contract. The shipping shader
-programs retain their exclusive finish tags.
+Metallic film ships as the `iridescent_metal` class. It uses the pearl finish
+tag with metalness 1, and the lighting pass switches to the conductor formula by
+metalness. Beyond the cutoff it becomes polished metal, not glossy dielectric.
