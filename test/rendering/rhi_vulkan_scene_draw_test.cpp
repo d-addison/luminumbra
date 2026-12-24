@@ -218,7 +218,7 @@ void main() {
                                   glm::vec2(.4f, .8f)})
                 corners.push_back(
                     {{at.x + z / 2, at.y - z / 4, z}, {0, 0, z}, {at.x / 2 + .5f, at.y / 2 + .5f}});
-        constexpr std::array<std::uint32_t, 12> indices{0, 1, 2, 2, 1, 3, 0, 2, 1, 1, 2, 3};
+        constexpr auto indices = std::to_array<std::uint32_t>({0, 1, 2, 2, 1, 3, 0, 2, 1, 1, 2, 3});
         mesh = Rhi::SceneGeometry::upload(corners, indices);
         ASSERT_TRUE(mesh.handle());
 

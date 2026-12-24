@@ -4463,6 +4463,9 @@ set(LUMINUMBRA_MANUAL_GTESTS_worldgen_preview_test
     "WorldgenPreviewTest.DISABLED_MenuPlate")
 set(LUMINUMBRA_MANUAL_GTESTS_ui_smoke_test
     "Ui/ThemeCReview.DISABLED_Capture/*:UiSmokeTest.DISABLED_ThemeMockups")
+# The process that BackendRestart.StartsTheSameProgramOnOpenGl starts.
+set(LUMINUMBRA_MANUAL_GTESTS_rhi_vulkan_pass_test
+    "BackendRestart.DISABLED_IsTheNewProcess")
 if(CMAKE_VERSION VERSION_LESS 3.22)
     message(STATUS "CMake ${CMAKE_VERSION} cannot filter discovery; manual capture "
                    "cases register as disabled CTest entries")

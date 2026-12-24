@@ -81,8 +81,24 @@ protected:
 
     void glass(std::vector<GlassPaneItem> items) {
         if (!pane_array) {
-            constexpr std::array<float, 18> corners{
-                -.5f, -.5f, 0, .5f, -.5f, 0, .5f, .5f, 0, -.5f, -.5f, 0, .5f, .5f, 0, -.5f, .5f, 0};
+            constexpr auto corners = std::to_array<float>({-.5f,
+                                                           -.5f,
+                                                           0,
+                                                           .5f,
+                                                           -.5f,
+                                                           0,
+                                                           .5f,
+                                                           .5f,
+                                                           0,
+                                                           -.5f,
+                                                           -.5f,
+                                                           0,
+                                                           .5f,
+                                                           .5f,
+                                                           0,
+                                                           -.5f,
+                                                           .5f,
+                                                           0});
             glCreateVertexArrays(1, &pane_array);
             glCreateBuffers(1, &pane_buffer);
             glNamedBufferData(pane_buffer, sizeof(corners), corners.data(), GL_STATIC_DRAW);

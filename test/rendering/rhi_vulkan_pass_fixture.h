@@ -29,8 +29,8 @@ inline constexpr int width = 16;
 inline constexpr int height = 8;
 inline constexpr std::size_t bytes = width * height * 4;
 using Pixels = std::array<unsigned char, bytes>;
-inline constexpr std::array<float, 20> corners{-1, -1, 0, 0, 0, 1, -1, 0, 1, 0,
-                                               -1, 1,  0, 0, 1, 1, 1,  0, 1, 1};
+inline constexpr auto corners =
+    std::to_array<float>({-1, -1, 0, 0, 0, 1, -1, 0, 1, 0, -1, 1, 0, 0, 1, 1, 1, 0, 1, 1});
 
 // Different in every corner, so a flipped or shifted image cannot pass.
 inline Pixels pattern(unsigned seed) {

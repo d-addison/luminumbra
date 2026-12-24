@@ -240,7 +240,7 @@ TEST_F(RhiVulkanRegistry, KeepsJointMatricesWithinTheirStorage) {
     ASSERT_TRUE(own.reserve_palette_history(2));
     EXPECT_TRUE(own.reserve_palette_history(2));
     EXPECT_FALSE(own.reserve_palette_history(3)) << "the size is fixed";
-    const std::array<float, 16> joint{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    const auto joint = std::to_array<float>({1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1});
     own.begin_motion();
     EXPECT_TRUE(own.store_palette(1, joint));
 
