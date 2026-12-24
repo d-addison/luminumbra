@@ -132,6 +132,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "luminumbra_common/world/KnobLayer.h" //  semantic-knob layer + startup invariant
 #include "luminumbra_common/world/TerrainPresetLoader.h"
 #include "nlohmann/json.hpp"
+#include "platform/PlatformSession.h"
 #include "player/BindingRules.h"
 #include "player/PlayerController.h"
 #include "rendering/Camera.h"
@@ -5604,6 +5605,11 @@ int main(int argc, char* argv[]) {
             glfwSetWindowShouldClose(window, true);
         }
     }
+    // Automated runs never contact a store platform.
+    Luminumbra::Client::Platform::PlatformSession platformSession(
+        scenario_config.active() || g_app.capture.automated()
+            ? std::make_unique<Luminumbra::Client::Platform::NullPlatformServices>()
+            : Luminumbra::Client::Platform::CreatePlatformServices());
     while (!glfwWindowShouldClose(window)) {
         // Cover event polling, scenario driving and nested sweep renders. Scope
         // exit restores live input on completion, early exit and exceptions.
@@ -6128,6 +6134,7 @@ int main(int argc, char* argv[]) {
         // simulation starts on the following frame, never with a loading delta.
         GameState currentState = entry_activated_this_frame ? GameState::WORLD_LOADING
                                                             : gameStateManager.GetCurrentState();
+        platformSession.update(currentState);
 
         try {
             kitBrowser.BeginFrame(

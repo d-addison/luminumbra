@@ -58,6 +58,7 @@ PYTHON_TESTS = (
     "test/tools/test_runtime_config_contract.py",
     "test/tools/test_inline_texture_qualification.py",
     "test/tools/test_graphics_ui_contract.py",
+    "test/tools/test_platform_services_contract.py",
     "test/tools/test_frame_pacing_contract.py",
     "test/tools/test_win32_macro_identifiers.py",
     "test/tools/test_fixture_shebangs.py",
