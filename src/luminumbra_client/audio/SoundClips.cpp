@@ -8,6 +8,19 @@
 
 namespace Luminumbra::Client::Audio {
 
+void SoundClip::Pack() {
+    float loudest = 0.0f;
+    for (const float sample : samples)
+        loudest = std::max(loudest, std::abs(sample));
+    if (loudest < 1e-20f)
+        return;
+    step = loudest / 32'767.0f;
+    packed.reserve(samples.size());
+    for (const float sample : samples)
+        packed.push_back(static_cast<std::int16_t>(std::lround(sample / step)));
+    std::vector<float>().swap(samples); // Frees the memory; assigning would keep it.
+}
+
 SoundClipStore::SoundClipStore(std::vector<std::string> paths, SoundClipDecoder decoder)
     : m_entries(std::make_unique<Entry[]>(paths.size()))
     , m_count(paths.size())
@@ -41,6 +54,7 @@ void SoundClipStore::DecodeAll(const std::atomic<bool>& stop) {
             clip.peak_lufs = static_cast<float>(*std::ranges::max_element(momentary));
             clip.mean_lufs = static_cast<float>(
                 WindowLoudness(clip.samples, clip.channels, clip.Frames(), clip.Frames()).front());
+            clip.Pack();
             entry.clip = std::move(clip);
         }
         entry.state.store(ok ? State::Ready : State::Failed, std::memory_order_release);

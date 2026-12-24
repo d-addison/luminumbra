@@ -384,29 +384,57 @@ TEST(AcousticSpatializer, MovingAndSwitchingOutputDoesNotClick) {
     EXPECT_LT(moving, 3.0f * still);
 }
 
+constexpr float kNan = std::numeric_limits<float>::quiet_NaN();
+
+glm::vec3 BadForward(int block) {
+    if (block == 5)
+        return glm::vec3(0.0f);
+    return block == 6 ? glm::vec3(kNan) : glm::vec3(0, 0, -1);
+}
+
+glm::vec3 BadSource(int block, const glm::vec3& listener) {
+    if (block == 7)
+        return glm::vec3(kNan);
+    return block == 8 ? listener : glm::vec3(8.5f, 2.5f, 8.5f);
+}
+
+// Every seventh sample of the first five blocks is not a number or infinite.
+struct BadNoise {
+    float operator()() {
+        const float good = noise();
+        if (block >= 5 || ++count % 7 != 0)
+            return good;
+        return count % 2 ? kNan : HUGE_VALF;
+    }
+    Noise noise;
+    int block = 0;
+    int count = 0;
+};
+
+bool Finite(const Stereo& audio) {
+    const auto finite = [](float sample) {
+        return std::isfinite(sample);
+    };
+    return std::ranges::all_of(audio.left, finite) && std::ranges::all_of(audio.right, finite);
+}
+
 TEST(AcousticSpatializer, BadInputNeverReachesTheMix) {
     BlockWorld world;
     world.Set({{0, 1, 0}, {14, 7, 14}});
     Rig rig(&world);
     rig.block.listener.position = {6.5f, 2.5f, 6.5f};
     rig.Settle({8.5f, 2.5f, 8.5f});
-    constexpr float kNan = std::numeric_limits<float>::quiet_NaN();
-    Noise noise;
+    BadNoise noise;
     for (int b = 0; b < 40; ++b) {
-        rig.block.listener.forward = b == 5   ? glm::vec3(0.0f)
-                                     : b == 6 ? glm::vec3(kNan)
-                                              : glm::vec3(0, 0, -1);
-        const glm::vec3 source = b == 7   ? glm::vec3(kNan)
-                                 : b == 8 ? rig.block.listener.position
-                                          : glm::vec3(8.5f, 2.5f, 8.5f);
-        int n = 0;
+        noise.block = b;
+        noise.count = 0;
+        rig.block.listener.forward = BadForward(b);
         const Stereo out = rig.Render(
-            source,
+            BadSource(b, rig.block.listener.position),
             1,
-            [&] { return b < 5 && ++n % 7 == 0 ? (n % 2 ? kNan : HUGE_VALF) : noise(); },
+            [&] { return noise(); },
             b == 9 ? kNan : 1.0f);
-        for (std::size_t i = 0; i < kFrames; ++i)
-            ASSERT_TRUE(std::isfinite(out.left[i]) && std::isfinite(out.right[i])) << b;
+        ASSERT_TRUE(Finite(out)) << b;
         if (b > 30) {
             EXPECT_GT(Energy(out), 0.0);
         }
@@ -480,6 +508,28 @@ TEST(AcousticSpatializer, WorkersDeliverWhileTheAudioThreadRenders) {
     EXPECT_GE(rig.spatializer.stats().solves, 10u);
 }
 
+void RenderCrowd(Rig& rig, int b, const Block& in, StereoMix out) {
+    rig.spatializer.BeginBlock(rig.block);
+    for (std::size_t slot = 0; slot < kMaxRenderedVoices; ++slot) {
+        if ((static_cast<std::size_t>(b) / 50 + slot) % 40 == 0) {
+            if (b % 50 == 0)
+                rig.spatializer.StartVoice(slot);
+            continue; // Stopped voices ring out.
+        }
+        const float angle = static_cast<float>(b) * 0.01f + static_cast<float>(slot);
+        rig.spatializer.RenderVoice(
+            {slot + 1,
+             slot,
+             rig.block.listener.position +
+                 glm::vec3(4.0f * std::sin(angle), 1.0f, 4.0f * std::cos(angle)),
+             0.3f,
+             1.0f},
+            in,
+            out);
+    }
+    rig.spatializer.EndBlock(out);
+}
+
 // Sixty seconds of 64 moving voices, with new reverb arriving meanwhile.
 TEST(AcousticSpatializer, AudioThreadNeitherAllocatesNorLocks) {
     BlockWorld world;
@@ -507,25 +557,7 @@ TEST(AcousticSpatializer, AudioThreadNeitherAllocatesNorLocks) {
 #ifdef LUMINUMBRA_AUDIO_PROBE
         Probing() = true;
 #endif
-        rig.spatializer.BeginBlock(rig.block);
-        for (std::size_t slot = 0; slot < kMaxRenderedVoices; ++slot) {
-            if ((static_cast<std::size_t>(b) / 50 + slot) % 40 == 0) {
-                if (b % 50 == 0)
-                    rig.spatializer.StartVoice(slot);
-                continue; // Stopped voices ring out.
-            }
-            const float angle = t + static_cast<float>(slot);
-            rig.spatializer.RenderVoice(
-                {slot + 1,
-                 slot,
-                 rig.block.listener.position +
-                     glm::vec3(4.0f * std::sin(angle), 1.0f, 4.0f * std::cos(angle)),
-                 0.3f,
-                 1.0f},
-                in,
-                {left, right});
-        }
-        rig.spatializer.EndBlock({left, right});
+        RenderCrowd(rig, b, in, {left, right});
 #ifdef LUMINUMBRA_AUDIO_PROBE
         Probing() = false;
 #endif

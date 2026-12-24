@@ -1705,7 +1705,10 @@ add_executable(world_sounds_test
     audio/world_sounds_test.cpp
     audio/body_action_sounds_test.cpp
     audio/weather_timeline_test.cpp
+    audio/wild_sounds_test.cpp
     ../src/luminumbra_client/audio/WorldSounds.cpp
+    ../src/luminumbra_client/audio/WildSounds.cpp
+    ../src/luminumbra_client/audio/PropIslandSounds.cpp
     ../src/luminumbra_client/audio/BodyActionSounds.cpp)
 target_compile_definitions(world_sounds_test PRIVATE
     LUMINUMBRA_TEST_SOURCE_DIR="${CMAKE_SOURCE_DIR}")

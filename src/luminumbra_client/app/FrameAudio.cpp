@@ -243,6 +243,23 @@ void UpdateListenerWeather(EnvironmentalAudioSystem& environment,
         {local.wind.x, 0.f, local.wind.y}, local.precip_intensity, local.storm_intensity);
 }
 
+// The listener is in a cave when this far below the ground's surface.
+constexpr float kCaveDepthM = 2.0f;
+
+// Birds, insects, frogs and dripping rock around the listener.
+void SendWildSounds(FrameAudioState& audio,
+                    IAudioManager& manager,
+                    Audio::WildPlace place,
+                    float dt) {
+    if (audio.world.tree)
+        place.tree = audio.world.tree->position;
+    place.shore = audio.world.shore;
+    for (const auto& sound : Audio::WildlifeSounds(place))
+        Send(audio, manager, sound);
+    for (const auto& sound : audio.drips.Frame(place, dt))
+        Send(audio, manager, sound);
+}
+
 // Objects near the listener that can burn, in their state of this frame.
 // `fires` holds those other systems reported.
 std::vector<Audio::FireSource> FiresNear(const entt::registry& registry,
@@ -340,15 +357,25 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
                               audio.world.weather);
         const auto& surroundings = envAudio->CurrentAcousticEstimate();
         const float openness = surroundings.openness;
-        for (const auto& sound : Audio::SurroundingSounds(
-                 {.position = pc,
-                  .openness = openness,
-                  .underwater = world && world->IsUnderwater(Vec3(pc.x, pc.y, pc.z)),
-                  .opening = surroundings.open_direction},
-                 audio.world.weather,
-                 audio.world.tree,
-                 audio.world.shore))
+        const bool underwater = world && world->IsUnderwater(Vec3(pc.x, pc.y, pc.z));
+        for (const auto& sound : Audio::SurroundingSounds({.position = pc,
+                                                           .openness = openness,
+                                                           .underwater = underwater,
+                                                           .opening = surroundings.open_direction},
+                                                          audio.world.weather,
+                                                          audio.world.tree,
+                                                          audio.world.shore))
             Send(audio, *audioManager, sound);
+        SendWildSounds(
+            audio,
+            *audioManager,
+            {.listener = pc,
+             .openness = openness,
+             .underwater = underwater,
+             .underground = world && pc.y + kCaveDepthM < world->GetTerrainHeightAt(pc.x, pc.z),
+             .sun_height = -renderPipeline.sun_direction().y,
+             .weather = audio.world.weather},
+            deltaTime);
         if (scripted) {
             if (poll)
                 audio.envTimer = 0.f;

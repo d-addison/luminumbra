@@ -612,6 +612,10 @@ std::unique_ptr<Audio::SoundMixer> MiniaudioManager::MakeSoundMixer() {
         const std::string text((std::istreambuf_iterator<char>(file)), {});
         try {
             config.library = Audio::SoundLibrary::Parse(text);
+            const auto& clips = config.library.ClipPaths();
+            if (!clips.empty() && !Filesystem::ContentInput(m_rootPath + clips.front()).is_open())
+                LUMINUMBRA_CORE_WARN("The sound pack is missing, so the world is silent. Run "
+                                     "tools/assets/acquire.py.");
         } catch (const std::exception& error) {
             LUMINUMBRA_CORE_ERROR("{}: {}", path, error.what());
         }

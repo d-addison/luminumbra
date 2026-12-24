@@ -6,6 +6,7 @@
 #include "audio/PropAudio.h"
 #include "audio/Soundscape.h"
 #include "audio/ThunderPropagation.h"
+#include "audio/WildSounds.h"
 #include "audio/WorldSounds.h"
 #include "luminumbra/core/Types.h"
 #include "luminumbra_common/systems/AmbientContinuation.h"
@@ -80,6 +81,7 @@ struct FrameAudioState {
     CaveLive caveLive;
     float traversalCue = 0;
     Audio::WorldSoundState world;
+    Audio::CaveDrips drips;
     // Committed states of other players' bodies that arrived since the last frame, without
     // the local one. Networking fills it; the frame's audio reads and clears it.
     std::vector<luminumbra::body::BodyState> remoteBodies;

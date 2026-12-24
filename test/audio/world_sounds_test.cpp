@@ -3,6 +3,8 @@
 // Red: a contact names the wrong surface, plays twice, an unknown surface passes
 // unnoticed, or a sound outlives the state it came from.
 
+#include "audio/SoundClips.h"
+#include "audio/WildSounds.h"
 #include "audio/WorldSounds.h"
 #include "luminumbra_common/animation/ActionPose.h"
 #include "luminumbra_common/body/BodySoundEvents.h"
@@ -11,6 +13,7 @@
 #include "luminumbra_common/materials/PhysicalMaterial.h"
 
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <array>
@@ -461,18 +464,30 @@ TEST(WorldSounds, ANestIsHeardWhenFoodArrives) {
     EXPECT_EQ(frame().size(), 1u);
 }
 
+// Several sources may carry one event: their power together, in dB.
+float TogetherDb(const std::vector<WorldSound>& sounds, std::string_view event) {
+    float power = 0.0f;
+    for (const auto& sound : sounds)
+        if (sound.event == event)
+            power += std::pow(10.0f, sound.state.gain_db / 10.0f);
+    return 10.0f * std::log10(power);
+}
+
 TEST(WorldSounds, CoverMovesWeatherFromOpenToSheltered) {
     const WeatherHeard storm{.wind_mps = {10.0f, 0.0f}, .precipitation = 0.8f};
     const auto open = SurroundingSounds({.position = kAt}, storm, {}, {});
     ASSERT_NE(Find(open, "wind_open"), nullptr);
     EXPECT_FLOAT_EQ(Intensity(*Find(open, "wind_open")), 0.5f);
+    // The first and strongest source of the wind is where it blows from.
     EXPECT_EQ(Find(open, "wind_open")->state.position, kAt - glm::vec3(10.0f, 0.0f, 0.0f));
+    EXPECT_NEAR(TogetherDb(open, "wind_open"), 0.0f, 0.01f);
+    EXPECT_NEAR(TogetherDb(open, "rain_open"), 0.0f, 0.01f);
     EXPECT_FLOAT_EQ(Intensity(*Find(open, "rain_open")), 0.8f);
     EXPECT_EQ(Find(open, "rain_sheltered"), nullptr);
     EXPECT_EQ(Find(open, "air_enclosed"), nullptr);
 
     const auto half = SurroundingSounds({.position = kAt, .openness = 0.5f}, storm, {}, {});
-    EXPECT_NEAR(Find(half, "rain_open")->state.gain_db, -3.01f, 0.01f);
+    EXPECT_NEAR(TogetherDb(half, "rain_open"), -3.01f, 0.01f);
     EXPECT_NEAR(Find(half, "rain_sheltered")->state.gain_db, -3.01f, 0.01f);
     const auto cave = SurroundingSounds({.position = kAt, .openness = 0.0f}, storm, {}, {});
     EXPECT_EQ(Find(cave, "wind_open"), nullptr);
@@ -494,7 +509,27 @@ TEST(WorldSounds, ShelteredWeatherComesThroughTheOpening) {
         EXPECT_GT(Find(cave, event)->state.position.z, kAt.z + 1.0f) << event;
         EXPECT_FLOAT_EQ(Find(cave, event)->state.position.x, kAt.x) << event;
     }
-    EXPECT_EQ(Find(cave, "rain_open")->state.position, kAt);
+}
+
+TEST(WorldSounds, OpenWeatherSurroundsTheListener) {
+    const auto open = SurroundingSounds(
+        {.position = kAt}, {.wind_mps = {10.0f, 0.0f}, .precipitation = 0.8f}, {}, {});
+    std::map<std::string, std::vector<glm::vec3>> places;
+    std::set<std::uint64_t> keys;
+    for (const auto& sound : open) {
+        places[sound.event].push_back(sound.state.position - kAt);
+        EXPECT_TRUE(keys.insert(sound.sustain).second) << sound.event;
+    }
+    ASSERT_EQ(places["wind_open"].size(), 3u);
+    ASSERT_EQ(places["rain_open"].size(), 4u);
+    glm::vec3 middle(0.0f);
+    for (const auto& at : places["rain_open"])
+        middle += 0.25f * at;
+    EXPECT_NEAR(middle.x, 0.0f, 1e-4f);
+    EXPECT_NEAR(middle.z, 0.0f, 1e-4f);
+    EXPECT_GT(middle.y, 0.0f);
+    // Both sides of the wind, not twice the same one.
+    EXPECT_LT(places["wind_open"][1].z * places["wind_open"][2].z, 0.0f);
 }
 
 TEST(WorldSounds, LeavesAndShoreSoundFromWhereTheyAre) {
@@ -670,6 +705,11 @@ TEST(WorldSounds, TheShippedFileNamesExactlyWhatTheGameAsksFor) {
     add(SurroundingSounds({.openness = 0.5f}, storm, TreeHeard{}, glm::vec3(1.0f)));
     add(SurroundingSounds({.underwater = true}, storm, {}, {}));
     add({ThunderSound({.distance_m = 100.0f}), ThunderSound({.distance_m = 9'000.0f})});
+    for (const float sun : {-0.5f, 0.05f})
+        add(WildlifeSounds({.sun_height = sun, .tree = kAt, .shore = kAt}));
+    CaveDrips drips;
+    for (int i = 0; i < 100; ++i)
+        add(drips.Frame({.openness = 0.0f, .underground = true}, 0.5f));
 
     FireSounds fire;
     FireSource log{.key = 1, .position = kAt, .fuel = 1.0f, .heat = 0.5f};
@@ -733,4 +773,46 @@ TEST(WorldSounds, TheShippedFileNamesExactlyWhatTheGameAsksFor) {
     for (const auto& event : shipped.Events())
         named.insert(event.name);
     EXPECT_EQ(asked, named);
+}
+// Every recording the game plays is listed with its author, licence and hash.
+TEST(ShippedSounds, EveryRecordingNamesItsSource) {
+    std::ifstream file(LUMINUMBRA_TEST_SOURCE_DIR "/data/audio/sound_events.json");
+    const auto shipped = SoundLibrary::Parse(std::string(std::istreambuf_iterator<char>(file), {}));
+    std::ifstream listed(LUMINUMBRA_TEST_SOURCE_DIR "/data/audio/sound_sources.json");
+    const auto json = nlohmann::json::parse(listed);
+    EXPECT_FALSE(shipped.ClipPaths().empty());
+    EXPECT_EQ(json.at("clips").size(), shipped.ClipPaths().size());
+    for (const std::string& path : shipped.ClipPaths()) {
+        const auto clip = json.at("clips").find(path);
+        ASSERT_NE(clip, json.at("clips").end()) << path;
+        EXPECT_EQ(clip->at("sha256").get<std::string>().size(), 64u) << path;
+        EXPECT_FALSE(clip->at("sources").empty()) << path;
+        for (const auto& id : clip->at("sources")) {
+            const auto& source = json.at("sources").at(id.get<std::string>());
+            const auto licence = source.at("licence").get<std::string>();
+            EXPECT_TRUE(licence == "CC0-1.0" || licence.starts_with("Public domain")) << path;
+            EXPECT_FALSE(source.at("author").get<std::string>().empty()) << path;
+        }
+    }
+}
+
+TEST(SoundClip, PackingKeepsTheSound) {
+    SoundClip clip;
+    clip.channels = 2;
+    for (int i = 0; i < 2'000; ++i)
+        clip.samples.push_back(0.02f * std::sin(static_cast<float>(i) * 0.05f));
+    const std::vector<float> before = clip.samples;
+    clip.Pack();
+    EXPECT_TRUE(clip.samples.empty());
+    ASSERT_EQ(clip.Frames(), 1'000u);
+    for (std::size_t i = 0; i < before.size(); ++i)
+        ASSERT_NEAR(clip.Sample(i), before[i], 0.02f / 32'000.0f) << i;
+}
+
+TEST(SoundClip, PackingSilenceStaysSilent) {
+    SoundClip clip;
+    clip.samples.assign(480, 0.0f);
+    clip.Pack();
+    ASSERT_EQ(clip.Frames(), 480u);
+    EXPECT_EQ(clip.Sample(100), 0.0f);
 }

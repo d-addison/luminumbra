@@ -187,8 +187,7 @@ private:
             frame = (frame + frames) % frames;
         if (frame < 0 || frame >= frames)
             return 0.0f;
-        return m_now.clip
-            ->samples[static_cast<std::size_t>(frame) * m_now.clip->channels + channel];
+        return m_now.clip->Sample(static_cast<std::size_t>(frame) * m_now.clip->channels + channel);
     }
 
     // Cubic interpolation between frames.

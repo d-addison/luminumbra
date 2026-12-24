@@ -1,0 +1,8991 @@
+{
+ "schema": "luminumbra.sound_clip_sources.v1",
+ "summary": "Where every clip comes from: source recording, the stretch that was used, and what was done to it.",
+ "sources": {
+  "117884": {
+   "author": "G.Lamont",
+   "title": "Bushes Rustling.WAV",
+   "url": "https://freesound.org/s/117884/",
+   "licence": "CC0-1.0",
+   "sha256": "d475a4d31ebd1c59e0807110c7da1c6dec3b717ad762f9a61bb7a1d3a19fa1a8"
+  },
+  "134095": {
+   "author": "felix.blume",
+   "title": "Forest, the tree are creaking and cracking in the patagonian wind (Argentina)",
+   "url": "https://freesound.org/s/134095/",
+   "licence": "CC0-1.0",
+   "sha256": "996bc9e53ee24f9dbb52c8ae5b8823391fca19b9d8af84263537c513efe405d8"
+  },
+  "151206": {
+   "author": "OwlStorm",
+   "title": "Female Breathing heavily",
+   "url": "https://freesound.org/s/151206/",
+   "licence": "CC0-1.0",
+   "sha256": "47dea4a6be7187eecb1ce4b1e3958654b36fe00b024e9843b9c60a9943395aa5"
+  },
+  "165527": {
+   "author": "inchadney",
+   "title": "Robin alarm call.wav",
+   "url": "https://freesound.org/s/165527/",
+   "licence": "CC0-1.0",
+   "sha256": "95361efb4937d3ab941df6ab13c08c2466de020ffd33b910ab15f85699219bcc"
+  },
+  "188204": {
+   "author": "SpliceSound",
+   "title": "Wooden chair, slide scrape on wood floor.wav",
+   "url": "https://freesound.org/s/188204/",
+   "licence": "CC0-1.0",
+   "sha256": "8165df94ad136873643b87817399487a9098c240255a6507b2f8ab7cf2648335"
+  },
+  "206030": {
+   "author": "Yuval",
+   "title": "footsteps grass.wav",
+   "url": "https://freesound.org/s/206030/",
+   "licence": "CC0-1.0",
+   "sha256": "cbc056181740effaa7a46811b3051863383672de81082be7da4d59f8a949aaee"
+  },
+  "213912": {
+   "author": "jakobhandersen",
+   "title": "DropBagOnWoodenFloor.wav",
+   "url": "https://freesound.org/s/213912/",
+   "licence": "CC0-1.0",
+   "sha256": "29d50117fb8bd5e2f1e4338a3d447ab60803dc94e928bdcfa213ae75cd494ec5"
+  },
+  "218305": {
+   "author": "SpliceSound",
+   "title": "01-20 Footsteps, sneakers on dry leaves.wav",
+   "url": "https://freesound.org/s/218305/",
+   "licence": "CC0-1.0",
+   "sha256": "fa0523bd9a9d4c387f6c98d747e464105263593929592edbc4b96b3eea361cd2"
+  },
+  "231317": {
+   "author": "jonccox",
+   "title": "Footsteps-Mud&Grass",
+   "url": "https://freesound.org/s/231317/",
+   "licence": "CC0-1.0",
+   "sha256": "24fa079674def184b283c939162c120614575afb8fa74920d4dbc7da0c99e824"
+  },
+  "260130": {
+   "author": "SpliceSound",
+   "title": "Hand digging dirt, leaves crunch.wav",
+   "url": "https://freesound.org/s/260130/",
+   "licence": "CC0-1.0",
+   "sha256": "fcf39cef9379dead2941a846268156ceb24b1cfca73b97e8358db73a3bb41158"
+  },
+  "264760": {
+   "author": "kessir",
+   "title": "Ceramic jug, bowl and bottle clank",
+   "url": "https://freesound.org/s/264760/",
+   "licence": "CC0-1.0",
+   "sha256": "aa927630cadbcec47bd6454e6222b525305408861cf3db63f51f42a69cf0924a"
+  },
+  "266346": {
+   "author": "Ephisus",
+   "title": "body falls.wav",
+   "url": "https://freesound.org/s/266346/",
+   "licence": "CC0-1.0",
+   "sha256": "d872b87b03ef6d2e7446dce3700c7277a7263fb479e5115454de3dea97415723"
+  },
+  "268055": {
+   "author": "jobel0092",
+   "title": "two large cobblestone blocks",
+   "url": "https://freesound.org/s/268055/",
+   "licence": "CC0-1.0",
+   "sha256": "124f8d351dfc8e21e007c05e351345b60e6d3b540ee238cc3cdf124392518478"
+  },
+  "269343": {
+   "author": "wshintani",
+   "title": "waterdrop.wav",
+   "url": "https://freesound.org/s/269343/",
+   "licence": "CC0-1.0",
+   "sha256": "aa630b6add563367828a59dae578aed8c0057c70046e24255de6d187b01cc58e"
+  },
+  "273373": {
+   "author": "sturmankin",
+   "title": "wood_17a_boots_walk.wav",
+   "url": "https://freesound.org/s/273373/",
+   "licence": "CC0-1.0",
+   "sha256": "2466ad2d80e7a59c1548d3ca9e06760cb276cc6c49697e0b1dad3a694dd34329"
+  },
+  "274439": {
+   "author": "KiddoFish86",
+   "title": "Raven_Caw.wav",
+   "url": "https://freesound.org/s/274439/",
+   "licence": "CC0-1.0",
+   "sha256": "ae06a45649e5ae97c204d75cb53238df70365afd440135bd8c8b13d8acfeedf6"
+  },
+  "278868": {
+   "author": "Sandermotions",
+   "title": "Nature sounds frog 1.WAV",
+   "url": "https://freesound.org/s/278868/",
+   "licence": "CC0-1.0",
+   "sha256": "ba998ac0ce8f2197967db20baa367d6a4c971856cb70f50fa4a0be0c829c3448"
+  },
+  "280219": {
+   "author": "yurkobb",
+   "title": "jump-into-water.flac",
+   "url": "https://freesound.org/s/280219/",
+   "licence": "CC0-1.0",
+   "sha256": "182ee01ba7a751d1d56244a21a7289d4c343ea0857584664878f8c8fea4baeba"
+  },
+  "323628": {
+   "author": "Tito%20Lahaye",
+   "title": "Ranas I.wav",
+   "url": "https://freesound.org/s/323628/",
+   "licence": "CC0-1.0",
+   "sha256": "49ee8b30abd71510a1094b98d96cda102acdf7f691561bd28dd1d827b16e518a"
+  },
+  "326460": {
+   "author": "miekyj",
+   "title": "creaking floor OWI.wav",
+   "url": "https://freesound.org/s/326460/",
+   "licence": "CC0-1.0",
+   "sha256": "32975bf2c2a77014147d3313989922b2a72e28c43ec42a60f56f2906db472ccd"
+  },
+  "327939": {
+   "author": "MattTallari",
+   "title": "tappingGlass.wav",
+   "url": "https://freesound.org/s/327939/",
+   "licence": "CC0-1.0",
+   "sha256": "f64a3c271970da4281cf27d3daac48e7a145353be0eb7273be63063acbc03593"
+  },
+  "334519": {
+   "author": "cybergrrl",
+   "title": "boots on wet path.wav",
+   "url": "https://freesound.org/s/334519/",
+   "licence": "CC0-1.0",
+   "sha256": "ba2799c1a394cf4f89382f5a7d28f44936b4f4e73eabd10f6d1599119760de40"
+  },
+  "33940": {
+   "author": "scarbelly25",
+   "title": "Rocks hit.wav",
+   "url": "https://freesound.org/s/33940/",
+   "licence": "CC0-1.0",
+   "sha256": "dc6718ceeeabc9660e1bf273037025647e6724a0c4ca684991cd58af7828b0fb"
+  },
+  "349863": {
+   "author": "jtnewlin13",
+   "title": "Leather Jacket Wooshes",
+   "url": "https://freesound.org/s/349863/",
+   "licence": "CC0-1.0",
+   "sha256": "dccd58793817b45b4058e4d9b7a101e4a9312d5337eafdcd3b22474aebf4a810"
+  },
+  "353907": {
+   "author": "dr19",
+   "title": "Shovel_dirt.wav",
+   "url": "https://freesound.org/s/353907/",
+   "licence": "CC0-1.0",
+   "sha256": "f859fa6849044723ba0e840efe697494243024dab4444caca988a12245085ee7"
+  },
+  "370870": {
+   "author": "cognito%20perceptu",
+   "title": "water in creek burbling.wav",
+   "url": "https://freesound.org/s/370870/",
+   "licence": "CC0-1.0",
+   "sha256": "59908ab1f807cbac1365c5b008381c3bccbffe49433c9296be8c06f7a2b35989"
+  },
+  "377016": {
+   "author": "Mrthenoronha",
+   "title": "Dragging Furniture.wav",
+   "url": "https://freesound.org/s/377016/",
+   "licence": "CC0-1.0",
+   "sha256": "3f493acf2a3e42824ad4af503e4fb931ebd358ef5bb7fee5a919e79e20432773"
+  },
+  "384240": {
+   "author": "felix.blume",
+   "title": "Light wind through the foliage at dusk (Gran Sabana, Venezuela)",
+   "url": "https://freesound.org/s/384240/",
+   "licence": "CC0-1.0",
+   "sha256": "08c70f6d3619585d5d325274dff7eab35a28dedc7ea91f6b018177f2f49a33e1"
+  },
+  "393560": {
+   "author": "Kinoton",
+   "title": "Heavy Rain, Distant Thunder",
+   "url": "https://freesound.org/s/393560/",
+   "licence": "CC0-1.0",
+   "sha256": "acdf204ee93cc858827052d0797056a3ad4434323f2c58d040e001c95b555428"
+  },
+  "402826": {
+   "author": "feeshy",
+   "title": "Pond Ambience: Frogs and Insects",
+   "url": "https://freesound.org/s/402826/",
+   "licence": "CC0-1.0",
+   "sha256": "9f74bb3e7a0e53b2acf325e5bdcad873c22720d586372060d9ac8c181b275158"
+  },
+  "406338": {
+   "author": "Slowmote",
+   "title": "cattle eating grass",
+   "url": "https://freesound.org/s/406338/",
+   "licence": "CC0-1.0",
+   "sha256": "158c65be757aa2902e33196d82f6c5e675ed5838a52a234a1adc30a871f71f39"
+  },
+  "427389": {
+   "author": "zembacraftworks",
+   "title": "Glass Tap",
+   "url": "https://freesound.org/s/427389/",
+   "licence": "CC0-1.0",
+   "sha256": "9f45dec5b7f0700edc1560cec05e0ba8611233107789debbe15671ef11d37d51"
+  },
+  "434978": {
+   "author": "felix.blume",
+   "title": "Water Splash",
+   "url": "https://freesound.org/s/434978/",
+   "licence": "CC0-1.0",
+   "sha256": "19c40f520da3fcabc27dde948952f5d4c0678b2b986c56f182b8c4384c5a3039"
+  },
+  "435832": {
+   "author": "Sonicquinn",
+   "title": "Steam-Crackle_Water-Drips-On-Hotplate_Mono_48000.wav",
+   "url": "https://freesound.org/s/435832/",
+   "licence": "CC0-1.0",
+   "sha256": "952d57a5be3609b68463a201e281a277a39db3b394ba080a2341ec197c14591f"
+  },
+  "437060": {
+   "author": "SamuelGremaud",
+   "title": "RIVER AND STONES",
+   "url": "https://freesound.org/s/437060/",
+   "licence": "CC0-1.0",
+   "sha256": "e83c25c0d993755a2fbfb87b764e895a3b2974159c6351b23abb7625791ff888"
+  },
+  "438259": {
+   "author": "craigsmith",
+   "title": "G21-05-Wing Flutter.wav",
+   "url": "https://freesound.org/s/438259/",
+   "licence": "CC0-1.0",
+   "sha256": "8efff6e596b1fc6fb74b7ee6688aa3276b4361955a89c60b157f627878d97629"
+  },
+  "463666": {
+   "author": "alec_mackay",
+   "title": "footsteps boots metal 2.wav",
+   "url": "https://freesound.org/s/463666/",
+   "licence": "CC0-1.0",
+   "sha256": "63a3d6448885724788d38061562284f0a070a36b36e7322aa950185be6d2aba4"
+  },
+  "479792": {
+   "author": "craigsmith",
+   "title": "R23-49-Horse Breathing.wav",
+   "url": "https://freesound.org/s/479792/",
+   "licence": "CC0-1.0",
+   "sha256": "7c8331d714e2d0adece6b669d6240d4d32b018647210ee1f5bf1e6a3bf0e53eb"
+  },
+  "481075": {
+   "author": "khenshom",
+   "title": "Foley - Cotton clothes rustling - Fabric movement sound.wav",
+   "url": "https://freesound.org/s/481075/",
+   "licence": "CC0-1.0",
+   "sha256": "89d259b33b510ab0d430e9457aea9c532e0c1180de81b140f36aa61a6023abeb"
+  },
+  "482167": {
+   "author": "Tim_Verberne",
+   "title": "Underwater Ambience.wav",
+   "url": "https://freesound.org/s/482167/",
+   "licence": "CC0-1.0",
+   "sha256": "05042be769341240ca448241ef00f79f7cccdf48b3836f61b785f10f5e4c6bfa"
+  },
+  "483905": {
+   "author": "StuartRoland",
+   "title": "Sandhill Cranes Calling",
+   "url": "https://freesound.org/s/483905/",
+   "licence": "CC0-1.0",
+   "sha256": "478104575317d5d49ee81c0d920de2ab6e0950e023d5ac7358cd7383840006e9"
+  },
+  "503672": {
+   "author": "RavenWolfProds",
+   "title": "Shovel in dirt",
+   "url": "https://freesound.org/s/503672/",
+   "licence": "CC0-1.0",
+   "sha256": "a34e29d16c2b7cc01af4d070c9c23961d88417e39e67d81a8e505baf39ac5ea8"
+  },
+  "508110": {
+   "author": "ahriik",
+   "title": "fire ambience, flames, crackles, pops, burning",
+   "url": "https://freesound.org/s/508110/",
+   "licence": "CC0-1.0",
+   "sha256": "6c529b073e3ef41185f2a6c7c932826f0e7800a6f7172f2b29a19eeba6f8806c"
+  },
+  "512334": {
+   "author": "felix.blume",
+   "title": "Light rain in a field of bananas trees",
+   "url": "https://freesound.org/s/512334/",
+   "licence": "CC0-1.0",
+   "sha256": "7c454488b54054ca6d9a46b81491424040dbcac29559748f1c5fdc2ea2b2656f"
+  },
+  "521590": {
+   "author": "Fission9",
+   "title": "Hiking Boot Footsteps on Stone",
+   "url": "https://freesound.org/s/521590/",
+   "licence": "CC0-1.0",
+   "sha256": "bd2adefeab4e0c8db6465cbb6028a736dd366a211db741a11aeacdb6a7405915"
+  },
+  "523400": {
+   "author": "cyoung510",
+   "title": "rain-with-thunder.wav",
+   "url": "https://freesound.org/s/523400/",
+   "licence": "CC0-1.0",
+   "sha256": "1fda946440b1e56ae8891c267770efb8e32c046165f0c6ee9b2e2cf056b854a3"
+  },
+  "524524": {
+   "author": "vero.marengere",
+   "title": "Water Splash in Lake 05.wav",
+   "url": "https://freesound.org/s/524524/",
+   "licence": "CC0-1.0",
+   "sha256": "ba1ad2e78992e5efb8e21aa37f4af792aecad0cc2079197c18258543bb837338"
+  },
+  "531571": {
+   "author": "patchytherat",
+   "title": "squishy footsteps to walking in a puddle.wav",
+   "url": "https://freesound.org/s/531571/",
+   "licence": "CC0-1.0",
+   "sha256": "c6f891cdad6406b5ac2288216659732c7782ef8b63de42b562ee8cd2c272f8d3"
+  },
+  "543685": {
+   "author": "Nox_Sound",
+   "title": "Footsteps_Wood_Walk_Mono.wav",
+   "url": "https://freesound.org/s/543685/",
+   "licence": "CC0-1.0",
+   "sha256": "15e1b537e97391d1bb81f8988ce168ac1ecb26174ee8a5a2a95ed9ad66322dd3"
+  },
+  "545562": {
+   "author": "rsellick",
+   "title": "kettlebell concrete drag metal rock stone earth.wav",
+   "url": "https://freesound.org/s/545562/",
+   "licence": "CC0-1.0",
+   "sha256": "48b8aee976537c1b9e04e46960c228040277f2d7583d4db4da998617de4cde7b"
+  },
+  "547414": {
+   "author": "Ian_G",
+   "title": "wood hit",
+   "url": "https://freesound.org/s/547414/",
+   "licence": "CC0-1.0",
+   "sha256": "c66825b20f1bada2dd35c94e7dc09de4377522a9b986b6481f059a41bfc74494"
+  },
+  "548384": {
+   "author": "Nox_Sound",
+   "title": "Footsteps_Mountain_Boots_Mud_Mono.wav",
+   "url": "https://freesound.org/s/548384/",
+   "licence": "CC0-1.0",
+   "sha256": "3689bd78a28d59c5a38121dc2d6a85c2c68ad48e9a05a26afed9152d829c22e7"
+  },
+  "553863": {
+   "author": "bruno.auzet",
+   "title": "deep water footsteps.wav",
+   "url": "https://freesound.org/s/553863/",
+   "licence": "CC0-1.0",
+   "sha256": "a997e8b6ee22b66cc567ef85e8883df7d97dcd848dc10c2a2baa015dceb178b4"
+  },
+  "573080": {
+   "author": "squashy555",
+   "title": "Dawn Chorus Birdsong",
+   "url": "https://freesound.org/s/573080/",
+   "licence": "CC0-1.0",
+   "sha256": "0e9babfbb018fb4d7e60fe54a48cb9d4ec926f245f0c4e111d2cee288629600d"
+  },
+  "584942": {
+   "author": "Weak_Hero",
+   "title": "Knock_wood_10_times",
+   "url": "https://freesound.org/s/584942/",
+   "licence": "CC0-1.0",
+   "sha256": "ce67012a08a134a5e2138c7d53cf5358e3bfdb03d57b6fb3a1a80bbe9f1b06ed"
+  },
+  "60010": {
+   "author": "qubodup",
+   "title": "Multi-Swing Bamboo Staff Weapon Attack",
+   "url": "https://freesound.org/s/60010/",
+   "licence": "CC0-1.0",
+   "sha256": "0c02c49146094d3fc977a87128aecfaaea76e97daea3655421194374b1cc3848"
+  },
+  "610269": {
+   "author": "leffrank",
+   "title": "ceramic on ceramic.wav",
+   "url": "https://freesound.org/s/610269/",
+   "licence": "CC0-1.0",
+   "sha256": "b2dd05c3a315af15cec8c83cb6746e507a5e42f0b04fe1a47f2842abd9b64596"
+  },
+  "622061": {
+   "author": "RavenWolfProds",
+   "title": "Barking Squirrel in the City",
+   "url": "https://freesound.org/s/622061/",
+   "licence": "CC0-1.0",
+   "sha256": "8a5e1ea256f47f203db1be59a7d32fd86fcfaeb58c8e6c48091387e64def7bfe"
+  },
+  "647220": {
+   "author": "kentnelson64",
+   "title": "Torch Swooshes.WAV",
+   "url": "https://freesound.org/s/647220/",
+   "licence": "CC0-1.0",
+   "sha256": "a185ed7b6359212a324a837b2553e23bbf58977817a23c4137902e0f610b7296"
+  },
+  "669095": {
+   "author": "vestibule-door",
+   "title": "metal catwalk footsteps.wav",
+   "url": "https://freesound.org/s/669095/",
+   "licence": "CC0-1.0",
+   "sha256": "9c846a9e1c2349cc456239a6e696a4a9e9105f18f70521338d6f03d6651368e4"
+  },
+  "679772": {
+   "author": "ominouswhoosh",
+   "title": "Knocking on Wood",
+   "url": "https://freesound.org/s/679772/",
+   "licence": "CC0-1.0",
+   "sha256": "2764e8cf73231225f05983889e6bb3bd3911dc959354bf5c879d509e63a3823c"
+  },
+  "687242": {
+   "author": "DanJFilms",
+   "title": "Multiple Pipe Banging Metal Hit Sound Effects",
+   "url": "https://freesound.org/s/687242/",
+   "licence": "CC0-1.0",
+   "sha256": "33de5add87ea456e45e0bc35abf680ba8e81bc1869a8c923834319f8aa1b1c39"
+  },
+  "703519": {
+   "author": "_StudentofSound_",
+   "title": "rocks on rocks.WAV",
+   "url": "https://freesound.org/s/703519/",
+   "licence": "CC0-1.0",
+   "sha256": "95470b2f5e012ff165bdf96c5326a8036ca39bf4cd67ca2214fc5362e8c8ec0f"
+  },
+  "714976": {
+   "author": "felix.blume",
+   "title": "Wind in the bushes with muffled gust of wind and plane passing far",
+   "url": "https://freesound.org/s/714976/",
+   "licence": "CC0-1.0",
+   "sha256": "9d2d0257c8fade683010614e202b1640a4f407d9f5b13d350da669e14f7e129c"
+  },
+  "732161": {
+   "author": "LewisEmmott5",
+   "title": "Clothing Movement",
+   "url": "https://freesound.org/s/732161/",
+   "licence": "CC0-1.0",
+   "sha256": "fd68b57e72c5a767e869a4071ce3dbf5ce5b3b1a2bef0af5485e6971a294181c"
+  },
+  "737204": {
+   "author": "Sadiquecat",
+   "title": "Black bird 1",
+   "url": "https://freesound.org/s/737204/",
+   "licence": "CC0-1.0",
+   "sha256": "becb052efebb46d86b9a72b6c832a7024bd35fb5857d1cf379df8ff955c9c9d3"
+  },
+  "738784": {
+   "author": "CheatinSloth",
+   "title": "Heavy Stone Scraping, Being Dragged",
+   "url": "https://freesound.org/s/738784/",
+   "licence": "CC0-1.0",
+   "sha256": "6bdc7606e16196763729d1908de7311c047c0493c8652f6e430616609b0cf5c7"
+  },
+  "74925": {
+   "author": "epsilon24",
+   "title": "Steps sand.wav",
+   "url": "https://freesound.org/s/74925/",
+   "licence": "CC0-1.0",
+   "sha256": "d47ddfa35ccab82595f5e457c672b217b522a4456e8123eb74c2e6c0909da3ec"
+  },
+  "770085": {
+   "author": "Vrymaa",
+   "title": "Footsteps Rock - Wet boots, walk & run",
+   "url": "https://freesound.org/s/770085/",
+   "licence": "CC0-1.0",
+   "sha256": "618103ef2fb0cf3938354467ae18b3d1400f0b0124d5d5f67db3b37bf441c6b6"
+  },
+  "770097": {
+   "author": "Vrymaa",
+   "title": "Footsteps Mud - Walk & run",
+   "url": "https://freesound.org/s/770097/",
+   "licence": "CC0-1.0",
+   "sha256": "5fdfc8c60d4836db2dae197437901f599b27246c9be63a245a486f5fb6170370"
+  },
+  "788342": {
+   "author": "xkeril",
+   "title": "Clothes movements (walking foley)",
+   "url": "https://freesound.org/s/788342/",
+   "licence": "CC0-1.0",
+   "sha256": "811ddb1768c5839b08c8f780ccc9fd30ca42302b1492854455de55ba6d2bb5df"
+  },
+  "79391": {
+   "author": "j1987",
+   "title": "wood_hit.wav",
+   "url": "https://freesound.org/s/79391/",
+   "licence": "CC0-1.0",
+   "sha256": "6101fe2d608a860a2de544255a51b255f871fe48aa023df7a34fd526d6b47ae6"
+  },
+  "800660": {
+   "author": "Sadiquecat",
+   "title": "Inside fireplace (Crackling)",
+   "url": "https://freesound.org/s/800660/",
+   "licence": "CC0-1.0",
+   "sha256": "a39f13a9fbfdbba8c065e9562bc60adf6794df5b766f50ac0cc7ffba683bd397"
+  },
+  "832436": {
+   "author": "felix.blume",
+   "title": "Fox screaming during the night",
+   "url": "https://freesound.org/s/832436/",
+   "licence": "CC0-1.0",
+   "sha256": "a5e9a336dc8529c98304cc4e238da233fa1cea863d760d54f1fbbfd7b8b9e7bf"
+  },
+  "yell-ElkBugle1.mp3": {
+   "author": "NPS/Neal Herbert",
+   "title": "yell-ElkBugle1.mp3",
+   "url": "https://www.nps.gov/yell/learn/photosmultimedia/sounds-elk.htm",
+   "licence": "Public domain (US National Park Service)",
+   "sha256": "0c6b38fe14ea75dd7411acff841a2a9798237f2cbdf6c11b5c308a0ed16f54b1"
+  },
+  "yell-ElkBugle2.mp3": {
+   "author": "NPS/Neal Herbert",
+   "title": "yell-ElkBugle2.mp3",
+   "url": "https://www.nps.gov/yell/learn/photosmultimedia/sounds-elk.htm",
+   "licence": "Public domain (US National Park Service)",
+   "sha256": "b70a938551994e0a8017c0fdfa4750f43ec78d4d250b37cbf695e4c855f13ccc"
+  },
+  "yell-YELLElkBullandCows20151018T012.mp3": {
+   "author": "NPS/Jennifer Jerrett",
+   "title": "yell-YELLElkBullandCows20151018T012.mp3",
+   "url": "https://www.nps.gov/yell/learn/photosmultimedia/sounds-elk.htm",
+   "licence": "Public domain (US National Park Service)",
+   "sha256": "05fa93caaeb980e94ddcf8a93bf88a6845ad7aa7ef15ceca9ebe4563e90cec92"
+  },
+  "yell-YELLElkChorus150922T04ms01.mp3": {
+   "author": "NPS/Jennifer Jerrett",
+   "title": "yell-YELLElkChorus150922T04ms01.mp3",
+   "url": "https://www.nps.gov/yell/learn/photosmultimedia/sounds-elk.htm",
+   "licence": "Public domain (US National Park Service)",
+   "sha256": "81319b4a5f04fde20d11f4ad54a13b512443e1ea6e6fd0d34af127b649b2b7d1"
+  },
+  "yell-YELLMJ23ElkCalf20051116.mp3": {
+   "author": "NPS",
+   "title": "yell-YELLMJ23ElkCalf20051116.mp3",
+   "url": "https://www.nps.gov/yell/learn/photosmultimedia/sounds-elk.htm",
+   "licence": "Public domain (US National Park Service)",
+   "sha256": "93bcc684288556978fc1eaa3425df584ba5177175f9bf0d7ef0ef260ab36663f"
+  }
+ },
+ "clips": {
+  "game-assets/sounds/1.0.0/clips/body/breath_01.flac": {
+   "sources": [
+    "151206"
+   ],
+   "cuts": [
+    [
+     0.05,
+     6.1
+    ]
+   ],
+   "edit": "heavy breathing, slightly lowered",
+   "sha256": "c7c7cc08a7befa2ecac508be24a6ac683162a804ca1ca8e2f2eee1653e353776"
+  },
+  "game-assets/sounds/1.0.0/clips/body/cloth_01.flac": {
+   "sources": [
+    "481075"
+   ],
+   "cuts": [
+    [
+     0.65,
+     1.27
+    ]
+   ],
+   "edit": "cotton clothes moving",
+   "sha256": "ef272ec5b8e85751140bb33eed091e6de7fa2c6d92bcd3ffe51ab13f91d1e965"
+  },
+  "game-assets/sounds/1.0.0/clips/body/cloth_02.flac": {
+   "sources": [
+    "481075"
+   ],
+   "cuts": [
+    [
+     3.275,
+     3.895
+    ]
+   ],
+   "edit": "cotton clothes moving",
+   "sha256": "dd41384e1b1804ef38a7ff1a56942e838441cbaa7f71144128322edf2b7068e0"
+  },
+  "game-assets/sounds/1.0.0/clips/body/cloth_03.flac": {
+   "sources": [
+    "481075"
+   ],
+   "cuts": [
+    [
+     6.825,
+     7.445
+    ]
+   ],
+   "edit": "cotton clothes moving",
+   "sha256": "221fb02b0dae61d26f7a0ec1b0e96f8487ed915b097743073f6489a0e241214d"
+  },
+  "game-assets/sounds/1.0.0/clips/body/cloth_04.flac": {
+   "sources": [
+    "481075"
+   ],
+   "cuts": [
+    [
+     11.805,
+     12.425
+    ]
+   ],
+   "edit": "cotton clothes moving",
+   "sha256": "6ca02fcc97c4f5add988e33f4b49ee7c962b07e260a2953431cd9ba742a4a725"
+  },
+  "game-assets/sounds/1.0.0/clips/body/cloth_05.flac": {
+   "sources": [
+    "481075"
+   ],
+   "cuts": [
+    [
+     14.445,
+     15.065
+    ]
+   ],
+   "edit": "cotton clothes moving",
+   "sha256": "a68436a8dada1c735f16869053314e7a4ebfe343f56cf0161c96ed94c484675e"
+  },
+  "game-assets/sounds/1.0.0/clips/body/cloth_06.flac": {
+   "sources": [
+    "481075"
+   ],
+   "cuts": [
+    [
+     17.52,
+     18.14
+    ]
+   ],
+   "edit": "cotton clothes moving",
+   "sha256": "57687ec0b561408164beeeea5e3171048e77034875cc61d7b096f25c3e817141"
+  },
+  "game-assets/sounds/1.0.0/clips/body/cloth_07.flac": {
+   "sources": [
+    "481075"
+   ],
+   "cuts": [
+    [
+     20.725,
+     21.345
+    ]
+   ],
+   "edit": "cotton clothes moving",
+   "sha256": "79fbef712278451221f82d684b77c1f136292ba02ec190430c75dca7899b9aaf"
+  },
+  "game-assets/sounds/1.0.0/clips/body/cloth_08.flac": {
+   "sources": [
+    "481075"
+   ],
+   "cuts": [
+    [
+     23.295,
+     23.915
+    ]
+   ],
+   "edit": "cotton clothes moving",
+   "sha256": "88c1a58c10726ca19fdebac74f498858e768e13ed6b9cba1d0a8403bdf481351"
+  },
+  "game-assets/sounds/1.0.0/clips/body/cloth_09.flac": {
+   "sources": [
+    "481075"
+   ],
+   "cuts": [
+    [
+     26.415,
+     27.035
+    ]
+   ],
+   "edit": "cotton clothes moving",
+   "sha256": "4de7dcc01c5fb0642bc43d4449ca0a893edb466a6d8402a57598fc19ae2c4b01"
+  },
+  "game-assets/sounds/1.0.0/clips/body/cloth_10.flac": {
+   "sources": [
+    "481075"
+   ],
+   "cuts": [
+    [
+     30.42,
+     31.04
+    ]
+   ],
+   "edit": "cotton clothes moving",
+   "sha256": "13cde75052c28335705f3d0e71bccd9c704d9479c5b2315d558a6e922392a21c"
+  },
+  "game-assets/sounds/1.0.0/clips/body/cloth_11.flac": {
+   "sources": [
+    "481075"
+   ],
+   "cuts": [
+    [
+     33.775,
+     34.395
+    ]
+   ],
+   "edit": "cotton clothes moving",
+   "sha256": "4c22055e7ac89e7e3fe4fe045ce8e75f0a876c49a6413b9a38f67268b12badde"
+  },
+  "game-assets/sounds/1.0.0/clips/body/cloth_12.flac": {
+   "sources": [
+    "481075"
+   ],
+   "cuts": [
+    [
+     36.8,
+     37.42
+    ]
+   ],
+   "edit": "cotton clothes moving",
+   "sha256": "d250b508cf905d8865d474eb30e1c902faad99dccface55da96554a64f6ec467"
+  },
+  "game-assets/sounds/1.0.0/clips/body/cloth_13.flac": {
+   "sources": [
+    "788342"
+   ],
+   "cuts": [
+    [
+     0.73,
+     1.3
+    ]
+   ],
+   "edit": "clothes while walking",
+   "sha256": "4ce25b432cfe74aa24e36c77b0b102b968a8295f18e9b82fbb02035dd079a71a"
+  },
+  "game-assets/sounds/1.0.0/clips/body/cloth_14.flac": {
+   "sources": [
+    "788342"
+   ],
+   "cuts": [
+    [
+     6.265,
+     6.835
+    ]
+   ],
+   "edit": "clothes while walking",
+   "sha256": "ef616929f00eafaf1c626f31e7088271008ab599c3d87edf8f00aa17d9fb7e17"
+  },
+  "game-assets/sounds/1.0.0/clips/body/cloth_15.flac": {
+   "sources": [
+    "788342"
+   ],
+   "cuts": [
+    [
+     12.04,
+     12.61
+    ]
+   ],
+   "edit": "clothes while walking",
+   "sha256": "60cd94533ff416ab0d7bb54a3ce740707b62c7c578ab66d54d914cb0d806121e"
+  },
+  "game-assets/sounds/1.0.0/clips/body/cloth_16.flac": {
+   "sources": [
+    "788342"
+   ],
+   "cuts": [
+    [
+     17.795,
+     18.365
+    ]
+   ],
+   "edit": "clothes while walking",
+   "sha256": "7bdf78b744313a63f74b39a614589dd02a43dc416399936cca17c1e61d7f44bc"
+  },
+  "game-assets/sounds/1.0.0/clips/body/cloth_17.flac": {
+   "sources": [
+    "788342"
+   ],
+   "cuts": [
+    [
+     24.325,
+     24.895
+    ]
+   ],
+   "edit": "clothes while walking",
+   "sha256": "280525409425b9d9dd17702d84711d1771cf74b539ba8e4120427acf2e27d78f"
+  },
+  "game-assets/sounds/1.0.0/clips/body/cloth_18.flac": {
+   "sources": [
+    "788342"
+   ],
+   "cuts": [
+    [
+     33.405,
+     33.975
+    ]
+   ],
+   "edit": "clothes while walking",
+   "sha256": "64a57f65314b516da75aefaece750eabcae0310142253afef172a48a5b898c4c"
+  },
+  "game-assets/sounds/1.0.0/clips/body/cloth_19.flac": {
+   "sources": [
+    "788342"
+   ],
+   "cuts": [
+    [
+     40.265,
+     40.835
+    ]
+   ],
+   "edit": "clothes while walking",
+   "sha256": "2bfafb4e3c60073ee927f32ab83a24dbec0aa95964812656cdec0f53cad52d4e"
+  },
+  "game-assets/sounds/1.0.0/clips/body/cloth_20.flac": {
+   "sources": [
+    "788342"
+   ],
+   "cuts": [
+    [
+     47.075,
+     47.645
+    ]
+   ],
+   "edit": "clothes while walking",
+   "sha256": "ed420043f8734f68915cd97b59e3d186aa5a9fe249a7af0ad89c3cdcdc0cda3b"
+  },
+  "game-assets/sounds/1.0.0/clips/body/leather_01.flac": {
+   "sources": [
+    "349863"
+   ],
+   "cuts": [
+    [
+     0.215,
+     0.885
+    ]
+   ],
+   "edit": "leather jacket moving",
+   "sha256": "dabfee8ec2963efa2ff65762098e53e3e912f4779348c860e74bfbdba5321cfb"
+  },
+  "game-assets/sounds/1.0.0/clips/body/leather_02.flac": {
+   "sources": [
+    "349863"
+   ],
+   "cuts": [
+    [
+     2.185,
+     2.855
+    ]
+   ],
+   "edit": "leather jacket moving",
+   "sha256": "1b76cff0195d8d5b33e6603636142a9d2700cb267009c2f581edd020920048e0"
+  },
+  "game-assets/sounds/1.0.0/clips/body/leather_03.flac": {
+   "sources": [
+    "349863"
+   ],
+   "cuts": [
+    [
+     4.185,
+     4.855
+    ]
+   ],
+   "edit": "leather jacket moving",
+   "sha256": "c0a220fd85638ccd8f085fb55b9b9023606d9d8bd37fa33a8e851a6f9d431c49"
+  },
+  "game-assets/sounds/1.0.0/clips/body/leather_04.flac": {
+   "sources": [
+    "349863"
+   ],
+   "cuts": [
+    [
+     6.775,
+     7.445
+    ]
+   ],
+   "edit": "leather jacket moving",
+   "sha256": "c2aeeb08f3ecff55f4321a08a94ccb6de195a280e85259567a86ab5e1b29f377"
+  },
+  "game-assets/sounds/1.0.0/clips/body/leather_05.flac": {
+   "sources": [
+    "349863"
+   ],
+   "cuts": [
+    [
+     8.23,
+     8.9
+    ]
+   ],
+   "edit": "leather jacket moving",
+   "sha256": "b87ecba7ca7484250858bcbe891492032b1966837e1358e2156d66f27abf715e"
+  },
+  "game-assets/sounds/1.0.0/clips/body/leather_06.flac": {
+   "sources": [
+    "349863"
+   ],
+   "cuts": [
+    [
+     8.7,
+     9.37
+    ]
+   ],
+   "edit": "leather jacket moving",
+   "sha256": "39e4add4ca1fa06c72a6d1a1773e6c33510fc91ce0d0e6a4b99e5c1b8bd11a59"
+  },
+  "game-assets/sounds/1.0.0/clips/body/leather_07.flac": {
+   "sources": [
+    "349863"
+   ],
+   "cuts": [
+    [
+     10.005,
+     10.675
+    ]
+   ],
+   "edit": "leather jacket moving",
+   "sha256": "211a9ab37cf15b10f38fc459c3173cebd6c798ad8f3f90d31101afd1d29b3f63"
+  },
+  "game-assets/sounds/1.0.0/clips/body/leather_08.flac": {
+   "sources": [
+    "349863"
+   ],
+   "cuts": [
+    [
+     11.705,
+     12.375
+    ]
+   ],
+   "edit": "leather jacket moving",
+   "sha256": "71490bb29fd08380e3d4019efbf77626a47c01cf3ad6c55baaccd2e5a49d9efd"
+  },
+  "game-assets/sounds/1.0.0/clips/body/leather_09.flac": {
+   "sources": [
+    "349863"
+   ],
+   "cuts": [
+    [
+     13.72,
+     14.39
+    ]
+   ],
+   "edit": "leather jacket moving",
+   "sha256": "3e61418ab642425e3b14b21d40fb39ceaeca16dec4a40b7533bf636b04a17ba7"
+  },
+  "game-assets/sounds/1.0.0/clips/body/leather_10.flac": {
+   "sources": [
+    "349863"
+   ],
+   "cuts": [
+    [
+     15.345,
+     16.015
+    ]
+   ],
+   "edit": "leather jacket moving",
+   "sha256": "20fb2cb65e1889de1141a26ceace9267601bc66bd55cb4aa832595c2c673c5b3"
+  },
+  "game-assets/sounds/1.0.0/clips/body/leather_11.flac": {
+   "sources": [
+    "349863"
+   ],
+   "cuts": [
+    [
+     16.74,
+     17.41
+    ]
+   ],
+   "edit": "leather jacket moving",
+   "sha256": "3f5873ae16f88c6bd5a11e92ecda457d59dd2f4e7522a6151a6c726126309918"
+  },
+  "game-assets/sounds/1.0.0/clips/body/leather_12.flac": {
+   "sources": [
+    "349863"
+   ],
+   "cuts": [
+    [
+     21.265,
+     21.935
+    ]
+   ],
+   "edit": "leather jacket moving",
+   "sha256": "24ef0d6f1b93da2e91844fc7df2b55198da81c62bd5508620101b4716bb85929"
+  },
+  "game-assets/sounds/1.0.0/clips/body/move_01.mp3": {
+   "sources": [
+    "481075",
+    "732161"
+   ],
+   "cuts": [
+    [
+     "481075",
+     7.67,
+     8.99
+    ],
+    [
+     "481075",
+     0.33,
+     1.63
+    ],
+    [
+     "481075",
+     2.69,
+     4.34
+    ],
+    [
+     "481075",
+     29.6,
+     31.21
+    ],
+    [
+     "481075",
+     25.74,
+     26.69
+    ],
+    [
+     "732161",
+     11.68,
+     12.73
+    ],
+    [
+     "481075",
+     30.49,
+     32.33
+    ],
+    [
+     "481075",
+     22.76,
+     24.18
+    ],
+    [
+     "481075",
+     5.88,
+     6.72
+    ],
+    [
+     "732161",
+     11.64,
+     13.03
+    ],
+    [
+     "732161",
+     6.3,
+     7.16
+    ],
+    [
+     "481075",
+     16.31,
+     17.93
+    ],
+    [
+     "481075",
+     36.37,
+     38.0
+    ],
+    [
+     "481075",
+     0.58,
+     2.07
+    ]
+   ],
+   "edit": "clothes moving",
+   "sha256": "4cd695087eb1e037dfec0b9bc011b74c151475a56247fea4c26553508d7bdaf3"
+  },
+  "game-assets/sounds/1.0.0/clips/body/whoosh_01.flac": {
+   "sources": [
+    "60010"
+   ],
+   "cuts": [
+    [
+     0.455,
+     0.875
+    ]
+   ],
+   "edit": "bamboo staff swung, noise removed",
+   "sha256": "afc35ef32ce94b1c11b0cef78a9529d41ad3d6aba7099ed52f2733c91621237d"
+  },
+  "game-assets/sounds/1.0.0/clips/body/whoosh_02.flac": {
+   "sources": [
+    "60010"
+   ],
+   "cuts": [
+    [
+     1.14,
+     1.56
+    ]
+   ],
+   "edit": "bamboo staff swung, noise removed",
+   "sha256": "d1cfd8bf2957807606c0282a9b078a606ee45b379abcc2213a98785020b38b28"
+  },
+  "game-assets/sounds/1.0.0/clips/body/whoosh_03.flac": {
+   "sources": [
+    "60010"
+   ],
+   "cuts": [
+    [
+     1.91,
+     2.33
+    ]
+   ],
+   "edit": "bamboo staff swung, noise removed",
+   "sha256": "777e228b07c9482ee02d1aba3333a6b285711bbc7acf92120504f54afc0450e9"
+  },
+  "game-assets/sounds/1.0.0/clips/body/whoosh_04.flac": {
+   "sources": [
+    "60010"
+   ],
+   "cuts": [
+    [
+     2.305,
+     2.725
+    ]
+   ],
+   "edit": "bamboo staff swung, noise removed",
+   "sha256": "56c3e57d551ce5879eb67a887ba885b63c6897be665004287de2699201cde2db"
+  },
+  "game-assets/sounds/1.0.0/clips/body/whoosh_05.flac": {
+   "sources": [
+    "60010"
+   ],
+   "cuts": [
+    [
+     2.88,
+     3.3
+    ]
+   ],
+   "edit": "bamboo staff swung, noise removed",
+   "sha256": "c6d84a6738c462a20acf2fded4ba04f9ab3911599c49b76b22486c3b4322c942"
+  },
+  "game-assets/sounds/1.0.0/clips/body/whoosh_06.flac": {
+   "sources": [
+    "60010"
+   ],
+   "cuts": [
+    [
+     3.475,
+     3.895
+    ]
+   ],
+   "edit": "bamboo staff swung, noise removed",
+   "sha256": "e92f8fe292611ee60e0bf9d43d6401a6638c086926f9e9c0611a55845ede5f99"
+  },
+  "game-assets/sounds/1.0.0/clips/body/whoosh_07.flac": {
+   "sources": [
+    "60010"
+   ],
+   "cuts": [
+    [
+     3.905,
+     4.325
+    ]
+   ],
+   "edit": "bamboo staff swung, noise removed",
+   "sha256": "7531a3e04c977fa8b176cd7bef40e083d71926a25187898681408f804486d426"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/chew_01.flac": {
+   "sources": [
+    "406338"
+   ],
+   "cuts": [
+    [
+     0.945,
+     1.695
+    ]
+   ],
+   "edit": "cattle tearing grass",
+   "sha256": "6eaa2b041e67ed165c74a996a2bd80632db138968288f1b19904f350052cb611"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/chew_02.flac": {
+   "sources": [
+    "406338"
+   ],
+   "cuts": [
+    [
+     2.785,
+     3.535
+    ]
+   ],
+   "edit": "cattle tearing grass",
+   "sha256": "72bb42bb8b79bc78d98d14c97e14f8b1765ae0778fc40e295d72b0e33caf96c6"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/chew_03.flac": {
+   "sources": [
+    "406338"
+   ],
+   "cuts": [
+    [
+     7.1,
+     7.85
+    ]
+   ],
+   "edit": "cattle tearing grass",
+   "sha256": "f08190f272738ebe0dcdec9ed03293dc49532dbf435a77916b6347e722cd06b7"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/chew_04.flac": {
+   "sources": [
+    "406338"
+   ],
+   "cuts": [
+    [
+     8.275,
+     9.025
+    ]
+   ],
+   "edit": "cattle tearing grass",
+   "sha256": "34c4ce96753f7868ea9b3ccfaa394c9dae338bb927ccd84a1162e0dd6081b117"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/chew_05.flac": {
+   "sources": [
+    "406338"
+   ],
+   "cuts": [
+    [
+     11.905,
+     12.655
+    ]
+   ],
+   "edit": "cattle tearing grass",
+   "sha256": "076d7766fe6f06df79e082110fe0ce131b55c6f850debaaf17c4ae728841a8d1"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/chew_06.flac": {
+   "sources": [
+    "406338"
+   ],
+   "cuts": [
+    [
+     14.91,
+     15.66
+    ]
+   ],
+   "edit": "cattle tearing grass",
+   "sha256": "1fe389de03e0b7e9f74bd32dfab22cf2d64af819ceb14ac450af6d024512abca"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/chew_07.flac": {
+   "sources": [
+    "406338"
+   ],
+   "cuts": [
+    [
+     16.465,
+     17.215
+    ]
+   ],
+   "edit": "cattle tearing grass",
+   "sha256": "cf7dee42054f5beaea18a0253658bbb9d43ec40e354ea7b7d1058562f72c2a60"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/chew_08.flac": {
+   "sources": [
+    "406338"
+   ],
+   "cuts": [
+    [
+     20.17,
+     20.92
+    ]
+   ],
+   "edit": "cattle tearing grass",
+   "sha256": "3fc209c6f91b816a115f09e3a4f96358dc827cdfba38204ed3af4651fea8dc80"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/chew_09.flac": {
+   "sources": [
+    "406338"
+   ],
+   "cuts": [
+    [
+     21.72,
+     22.47
+    ]
+   ],
+   "edit": "cattle tearing grass",
+   "sha256": "49abe04fad905b526d17c303f2819b70d8fd8cc480334c82d9113dd62cc3bffe"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/chew_10.flac": {
+   "sources": [
+    "406338"
+   ],
+   "cuts": [
+    [
+     22.965,
+     23.715
+    ]
+   ],
+   "edit": "cattle tearing grass",
+   "sha256": "df54bc9b70b19cff5a174ee02823f1a5bd6e7124e2d6bf71ed1bb5bd5048ad78"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/chew_11.flac": {
+   "sources": [
+    "406338"
+   ],
+   "cuts": [
+    [
+     25.335,
+     26.085
+    ]
+   ],
+   "edit": "cattle tearing grass",
+   "sha256": "250d376cba7cb91f9979b8f9c83b2b083964836ffac1094f93ec31c1761fb5c6"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/chew_12.flac": {
+   "sources": [
+    "406338"
+   ],
+   "cuts": [
+    [
+     30.285,
+     31.035
+    ]
+   ],
+   "edit": "cattle tearing grass",
+   "sha256": "a6c9ddf1b1ba4def177b04adc3ca5713dae1fa23620669a694e2b7bc9a5ce0dd"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/chew_13.flac": {
+   "sources": [
+    "406338"
+   ],
+   "cuts": [
+    [
+     33.71,
+     34.46
+    ]
+   ],
+   "edit": "cattle tearing grass",
+   "sha256": "178eccd30aa39fea297b686e1d0fe99e0063c8839c844489f1847c8585973b8e"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/chew_14.flac": {
+   "sources": [
+    "406338"
+   ],
+   "cuts": [
+    [
+     36.675,
+     37.425
+    ]
+   ],
+   "edit": "cattle tearing grass",
+   "sha256": "0b1f8199d6d7738e559873ac182cddada51b015c58184b86ced4d773fc8e5b80"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/corvid_01.flac": {
+   "sources": [
+    "274439"
+   ],
+   "cuts": [
+    [
+     2.102,
+     2.678
+    ]
+   ],
+   "edit": "raven call lowered",
+   "sha256": "513105c89086c89d755a86417e8c9f65080309a8243bab5ad8d5581b42963f8d"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/corvid_02.flac": {
+   "sources": [
+    "274439"
+   ],
+   "cuts": [
+    [
+     7.007,
+     7.583
+    ]
+   ],
+   "edit": "raven call lowered",
+   "sha256": "35f5a8befb515ea7686de8e6ac1862c48db123ab9eef54d6de57c992339233ce"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/corvid_03.flac": {
+   "sources": [
+    "274439"
+   ],
+   "cuts": [
+    [
+     16.232,
+     16.808
+    ]
+   ],
+   "edit": "raven call lowered",
+   "sha256": "c4b0865c4a5d3c9d189fc8b44838ca45c3b692409b4cc605427ea6179f88d0f1"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/corvid_04.flac": {
+   "sources": [
+    "274439"
+   ],
+   "cuts": [
+    [
+     26.527,
+     27.103
+    ]
+   ],
+   "edit": "raven call lowered",
+   "sha256": "145251eddd32843e1665d39ffd8741cbfa5c558921689e24a02cdb748b2b0c95"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/corvid_05.flac": {
+   "sources": [
+    "274439"
+   ],
+   "cuts": [
+    [
+     32.577,
+     33.153
+    ]
+   ],
+   "edit": "raven call lowered",
+   "sha256": "30e9e0897cd096350fca677759f46653fdaff16fa82790507dec6b6b3462d374"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/corvid_06.flac": {
+   "sources": [
+    "274439"
+   ],
+   "cuts": [
+    [
+     39.862,
+     40.438
+    ]
+   ],
+   "edit": "raven call lowered",
+   "sha256": "7af82f37948ac720fd623b75c75d374d503b00c375862d6d26e9f1dc5ef1c174"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/corvid_07.flac": {
+   "sources": [
+    "274439"
+   ],
+   "cuts": [
+    [
+     48.937,
+     49.513
+    ]
+   ],
+   "edit": "raven call lowered",
+   "sha256": "4d7b08029b1ddd576777be2cf3265db689dae8f03361b9060bc4e635b3506b53"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/corvid_08.flac": {
+   "sources": [
+    "274439"
+   ],
+   "cuts": [
+    [
+     57.687,
+     58.263
+    ]
+   ],
+   "edit": "raven call lowered",
+   "sha256": "4ba7fa480c1f2a6703c8e4b6c68ee09a873dca859a08fe3771d2995323dcbbcb"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/corvid_09.flac": {
+   "sources": [
+    "274439"
+   ],
+   "cuts": [
+    [
+     64.272,
+     64.848
+    ]
+   ],
+   "edit": "raven call lowered",
+   "sha256": "5b9cf6a062b66645d7f84a8284970cd697234a574071598aaa42c9ff6d4218b8"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/corvid_10.flac": {
+   "sources": [
+    "274439"
+   ],
+   "cuts": [
+    [
+     71.432,
+     72.008
+    ]
+   ],
+   "edit": "raven call lowered",
+   "sha256": "22fd20aaa30374bc30300d3d55193a06acf19368c0c443c0b4bf9ae629ea92d3"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/corvid_11.flac": {
+   "sources": [
+    "274439"
+   ],
+   "cuts": [
+    [
+     76.972,
+     77.548
+    ]
+   ],
+   "edit": "raven call lowered",
+   "sha256": "120d4a281c9aaaec581c5228e725a16112cafba1106e0e1e131994e3ce617c33"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/corvid_12.flac": {
+   "sources": [
+    "274439"
+   ],
+   "cuts": [
+    [
+     88.067,
+     88.643
+    ]
+   ],
+   "edit": "raven call lowered",
+   "sha256": "78e791768934e326caa89ed2938f83456c606b5cfe92157709010ea4169fc9b1"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/finch_01.flac": {
+   "sources": [
+    "737204"
+   ],
+   "cuts": [
+    [
+     4.9,
+     5.6
+    ]
+   ],
+   "edit": "blackbird call, raised",
+   "sha256": "9de7b29971baba19c61ff73c17553dca8b462cd2e868a4e79e8d5580ac915e1d"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/finch_02.flac": {
+   "sources": [
+    "737204"
+   ],
+   "cuts": [
+    [
+     8.2,
+     9.1
+    ]
+   ],
+   "edit": "blackbird call, raised",
+   "sha256": "8c9cd62645706a50a1f079595b27854e69471fe0a9c163213851aee753424ff1"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/finch_03.flac": {
+   "sources": [
+    "737204"
+   ],
+   "cuts": [
+    [
+     10.2,
+     11.2
+    ]
+   ],
+   "edit": "blackbird call, raised",
+   "sha256": "054e464311a8e95bfdb09ac67a59c9026caa49a423f81a47485b5cf42a8c4526"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/finch_04.flac": {
+   "sources": [
+    "737204"
+   ],
+   "cuts": [
+    [
+     11.3,
+     12.3
+    ]
+   ],
+   "edit": "blackbird call, raised",
+   "sha256": "9779d0ea4b20de8bb30f4911e13c05d77e0a82e06de357bb8159ee4ed76e81f3"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/finch_05.flac": {
+   "sources": [
+    "737204"
+   ],
+   "cuts": [
+    [
+     12.7,
+     13.2
+    ]
+   ],
+   "edit": "blackbird call, raised",
+   "sha256": "482f9682c3e25ecfb3c6542ea331a0f2f405bedbe8c83fd91d58d38900c8c3be"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/finch_06.flac": {
+   "sources": [
+    "737204"
+   ],
+   "cuts": [
+    [
+     14.0,
+     14.5
+    ]
+   ],
+   "edit": "blackbird call, raised",
+   "sha256": "7303b5b0aeaf790e14e188e4dd6a2382642683f1b254d1a72ac9763d0e203246"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/finch_07.flac": {
+   "sources": [
+    "165527"
+   ],
+   "cuts": [
+    [
+     4.6,
+     5.0
+    ]
+   ],
+   "edit": "robin call, raised",
+   "sha256": "2df656a3c53289aff0f2319c46449889dde583de9bfc8a0012acc7f6fec684a9"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/finch_08.flac": {
+   "sources": [
+    "165527"
+   ],
+   "cuts": [
+    [
+     9.9,
+     10.6
+    ]
+   ],
+   "edit": "robin call, raised",
+   "sha256": "4c2879b735f00008499bbb5fe15303e14d46918aa503fdbd5814bedffef1606f"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/finch_09.flac": {
+   "sources": [
+    "165527"
+   ],
+   "cuts": [
+    [
+     16.7,
+     17.2
+    ]
+   ],
+   "edit": "robin call, raised",
+   "sha256": "b9ac103c10a0dbd3f68b2373cced568c1dc3ef56aa627844b705330d6948e34a"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/finch_10.flac": {
+   "sources": [
+    "165527"
+   ],
+   "cuts": [
+    [
+     33.3,
+     34.0
+    ]
+   ],
+   "edit": "robin call, raised",
+   "sha256": "6f86217aa8756789e3b1341466ccf554f92c1af01e6bcbdd2dcb2819c700e637"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/finch_11.flac": {
+   "sources": [
+    "165527"
+   ],
+   "cuts": [
+    [
+     48.8,
+     49.9
+    ]
+   ],
+   "edit": "robin call, raised",
+   "sha256": "c7365be88c76a0f7660fd085e12799d5d6e7e90995271160a2c0cc6c5509233d"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/flutter_01.flac": {
+   "sources": [
+    "438259"
+   ],
+   "cuts": [
+    [
+     8.9,
+     9.6
+    ]
+   ],
+   "edit": "wing flutter",
+   "sha256": "71ea6106064e097e9bd281f2e4773e9d22d2cc916ad12dcc6707de5d66e6613d"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/flutter_02.flac": {
+   "sources": [
+    "438259"
+   ],
+   "cuts": [
+    [
+     10.1,
+     10.9
+    ]
+   ],
+   "edit": "wing flutter",
+   "sha256": "598f45fb2e506267a4a172f7344d12a1b93b599a5b8334be94d41060229db6f4"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/flutter_03.flac": {
+   "sources": [
+    "438259"
+   ],
+   "cuts": [
+    [
+     11.2,
+     12.0
+    ]
+   ],
+   "edit": "wing flutter",
+   "sha256": "eb92dd494a0aa789a8fcb1c86ffa1e6905ceb695e0c40431c179341c047d5857"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/flutter_04.flac": {
+   "sources": [
+    "438259"
+   ],
+   "cuts": [
+    [
+     13.9,
+     14.7
+    ]
+   ],
+   "edit": "wing flutter",
+   "sha256": "1981e5515a3ddc06b50abb56bd33c61b773cfb12c34ffccd8ab8a8be43cb63ba"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/flutter_05.flac": {
+   "sources": [
+    "438259"
+   ],
+   "cuts": [
+    [
+     15.7,
+     16.5
+    ]
+   ],
+   "edit": "wing flutter",
+   "sha256": "fa21fc1d6d4d01ceb8ddd9bb0c5e39dc02fac4ba9cb25b65a284861876af3033"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/flutter_06.flac": {
+   "sources": [
+    "438259"
+   ],
+   "cuts": [
+    [
+     17.5,
+     18.2
+    ]
+   ],
+   "edit": "wing flutter",
+   "sha256": "271758a6b8433f4b42c6bd419fe96a5b77d988c0e88a780148d6bd85de5a78ea"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/flutter_07.flac": {
+   "sources": [
+    "438259"
+   ],
+   "cuts": [
+    [
+     18.3,
+     19.1
+    ]
+   ],
+   "edit": "wing flutter",
+   "sha256": "76c9078ecbcf10f3652a8dbbf6212b408af1cb499c665af5f924bdadb24dbe8d"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/flutter_08.flac": {
+   "sources": [
+    "438259"
+   ],
+   "cuts": [
+    [
+     19.1,
+     19.9
+    ]
+   ],
+   "edit": "wing flutter",
+   "sha256": "f2fc639a9d5bb7685d9ec361553bf46338aa1819a73d1106648af87632f1853d"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/gloom_01.flac": {
+   "sources": [
+    "yell-YELLElkChorus150922T04ms01.mp3"
+   ],
+   "cuts": [
+    [
+     1.5,
+     4.7
+    ]
+   ],
+   "edit": "elk bugle, slowed to less than half",
+   "sha256": "41314439d53ba26982725d7050befd2385acf43a71abaf10045616f11c765002"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/gloom_02.flac": {
+   "sources": [
+    "yell-YELLElkChorus150922T04ms01.mp3"
+   ],
+   "cuts": [
+    [
+     14.1,
+     17.5
+    ]
+   ],
+   "edit": "elk bugle, slowed to less than half",
+   "sha256": "af24992da7e0cd9eee42bc6c865bbe6f320f28018a543ec953ea1a9becbccba1"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/gloom_03.flac": {
+   "sources": [
+    "yell-YELLElkChorus150922T04ms01.mp3"
+   ],
+   "cuts": [
+    [
+     72.8,
+     76.1
+    ]
+   ],
+   "edit": "elk bugle, slowed to less than half",
+   "sha256": "1c5909ef9032d4225b89b46dca60b4569026dbcde782db2452e88b4ad8288e52"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/gloom_04.flac": {
+   "sources": [
+    "yell-YELLElkChorus150922T04ms01.mp3"
+   ],
+   "cuts": [
+    [
+     87.8,
+     90.2
+    ]
+   ],
+   "edit": "elk bugle, slowed to less than half",
+   "sha256": "1f9ea3e226ceaff14201de04a9ad228fbe85ce09467533d742d80e722464f889"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/grazer_01.flac": {
+   "sources": [
+    "yell-YELLMJ23ElkCalf20051116.mp3"
+   ],
+   "cuts": [
+    [
+     0.2,
+     2.1
+    ]
+   ],
+   "edit": "elk calf call, slowed",
+   "sha256": "0fc1de10feaf3641b41091f7466a2879edf9291457728b9edb61a0ceb6ca9e43"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/grazer_02.flac": {
+   "sources": [
+    "yell-YELLMJ23ElkCalf20051116.mp3"
+   ],
+   "cuts": [
+    [
+     3.5,
+     5.6
+    ]
+   ],
+   "edit": "elk calf call, slowed",
+   "sha256": "ec7baa6869f913ecbd117b72037a3862b473d58ce7235b2c0253027a93177c57"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/grazer_03.flac": {
+   "sources": [
+    "yell-YELLMJ23ElkCalf20051116.mp3"
+   ],
+   "cuts": [
+    [
+     6.8,
+     8.9
+    ]
+   ],
+   "edit": "elk calf call, slowed",
+   "sha256": "02a4dfacca3f20aa95ec41eedea4f54525738f6b08b31177164657c8a9353f7e"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/grovestrider_01.flac": {
+   "sources": [
+    "yell-ElkBugle1.mp3"
+   ],
+   "cuts": [
+    [
+     2.9,
+     5.8
+    ]
+   ],
+   "edit": "elk bugle, slowed",
+   "sha256": "4a94e4e0f81abe812c361992dcd84a416635b47a7cc842964e077a205e0dd13c"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/grovestrider_02.flac": {
+   "sources": [
+    "yell-ElkBugle1.mp3"
+   ],
+   "cuts": [
+    [
+     6.3,
+     8.7
+    ]
+   ],
+   "edit": "elk bugle, slowed",
+   "sha256": "115314f174e00edf1d54b9039b8093e84a8800461c12cf61a8780ae88020034b"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/grovestrider_03.flac": {
+   "sources": [
+    "yell-ElkBugle2.mp3"
+   ],
+   "cuts": [
+    [
+     2.0,
+     5.1
+    ]
+   ],
+   "edit": "elk bugle, slowed",
+   "sha256": "706d303b762a6f45a5ec4b9c47c9e3f816d9d16736db01e9fd79d33e8e18cf69"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/grovestrider_04.flac": {
+   "sources": [
+    "yell-ElkBugle2.mp3"
+   ],
+   "cuts": [
+    [
+     12.7,
+     16.3
+    ]
+   ],
+   "edit": "elk bugle, slowed",
+   "sha256": "5801a1c8540e78aefb6b317fe271dae3f3c6a338fef4b66347763cbda089dddc"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/grovestrider_05.flac": {
+   "sources": [
+    "yell-YELLElkBullandCows20151018T012.mp3"
+   ],
+   "cuts": [
+    [
+     3.2,
+     7.1
+    ]
+   ],
+   "edit": "elk bugle, slowed",
+   "sha256": "3d1b32c10c615ffad93a90f672ebccef26572023aaff26f049b2f551fb6e41bd"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/grovestrider_06.flac": {
+   "sources": [
+    "yell-YELLElkBullandCows20151018T012.mp3"
+   ],
+   "cuts": [
+    [
+     92.9,
+     96.4
+    ]
+   ],
+   "edit": "elk bugle, slowed",
+   "sha256": "cec55d112f4ca2f43b2308427ba129f11b3152592f7c85f024afa7edec1c214c"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/heron_01.flac": {
+   "sources": [
+    "483905"
+   ],
+   "cuts": [
+    [
+     0.451,
+     1.171
+    ]
+   ],
+   "edit": "crane call slowed to a larger bird",
+   "sha256": "1bbe24b7de09ed43a50d65f67ed53845cd0bb5185e599f9dd9870d0a8b190c7f"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/heron_02.flac": {
+   "sources": [
+    "483905"
+   ],
+   "cuts": [
+    [
+     2.056,
+     2.776
+    ]
+   ],
+   "edit": "crane call slowed to a larger bird",
+   "sha256": "a142b506560890377e88178e2dc783fd0fdd2f5b94370ccbc4e6d65c50341a1a"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/heron_03.flac": {
+   "sources": [
+    "483905"
+   ],
+   "cuts": [
+    [
+     3.421,
+     4.141
+    ]
+   ],
+   "edit": "crane call slowed to a larger bird",
+   "sha256": "c155148cdbb9b189f8ebbb0dd08a28281203378720671d0abbbf154ccee03d1b"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/heron_04.flac": {
+   "sources": [
+    "483905"
+   ],
+   "cuts": [
+    [
+     5.691,
+     6.411
+    ]
+   ],
+   "edit": "crane call slowed to a larger bird",
+   "sha256": "47705ec0ba8fbf9c63b63568a5edb08d2e582bc7213bd7a3d33681d57c2f0591"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/heron_05.flac": {
+   "sources": [
+    "483905"
+   ],
+   "cuts": [
+    [
+     7.611,
+     8.331
+    ]
+   ],
+   "edit": "crane call slowed to a larger bird",
+   "sha256": "3b8a83e5e9b7a77ebf3d2cdc20f9b80d559750bd9be96470304cb32a8c031bb0"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/heron_06.flac": {
+   "sources": [
+    "483905"
+   ],
+   "cuts": [
+    [
+     9.601,
+     10.321
+    ]
+   ],
+   "edit": "crane call slowed to a larger bird",
+   "sha256": "e8fc185aa29eee138f22f12b103615d303e6bb004967d9cfffbcd2685e9b049a"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/lurker_01.flac": {
+   "sources": [
+    "278868"
+   ],
+   "cuts": [
+    [
+     0.0,
+     0.265
+    ]
+   ],
+   "edit": "frog slowed to a large body",
+   "sha256": "79a3a66695e5dc42ca3670ddfbf02983b32c17af5adf34ecd5d9525c6f7af59e"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/lurker_02.flac": {
+   "sources": [
+    "278868"
+   ],
+   "cuts": [
+    [
+     5.185,
+     5.485
+    ]
+   ],
+   "edit": "frog slowed to a large body",
+   "sha256": "1d3922d21ef6ff9fbd2fb4ab1653934492430debab7d1200923ed6b61b2c18aa"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/lurker_03.flac": {
+   "sources": [
+    "278868"
+   ],
+   "cuts": [
+    [
+     10.285,
+     10.585
+    ]
+   ],
+   "edit": "frog slowed to a large body",
+   "sha256": "81497d2c89a507decfb31ab06a42c55036ade250a3e027f2d57bd557073d1a59"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/lurker_04.flac": {
+   "sources": [
+    "278868"
+   ],
+   "cuts": [
+    [
+     13.205,
+     13.505
+    ]
+   ],
+   "edit": "frog slowed to a large body",
+   "sha256": "baa7798d8e82322d9edfab209b01bb5e3a05053d7b831187097817e0af55d786"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/lurker_05.flac": {
+   "sources": [
+    "278868"
+   ],
+   "cuts": [
+    [
+     17.365,
+     17.665
+    ]
+   ],
+   "edit": "frog slowed to a large body",
+   "sha256": "0848a60767c81264bccb8a45490768d048d1b1e073ad7b350006cb66cffd05b8"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/lurker_06.flac": {
+   "sources": [
+    "278868"
+   ],
+   "cuts": [
+    [
+     39.235,
+     39.535
+    ]
+   ],
+   "edit": "frog slowed to a large body",
+   "sha256": "3f322f67225d6c82d39d90a1433c812d9b10f03bef80ae43e3bec9085d9dc3de"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/lurker_07.flac": {
+   "sources": [
+    "323628"
+   ],
+   "cuts": [
+    [
+     1.141,
+     1.322
+    ]
+   ],
+   "edit": "frog slowed to a large body, noise removed",
+   "sha256": "f7baa25e6a03b2258025f86f55bd860321a6a3975f8e88da927b5837a3a388be"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/lurker_08.flac": {
+   "sources": [
+    "323628"
+   ],
+   "cuts": [
+    [
+     5.036,
+     5.217
+    ]
+   ],
+   "edit": "frog slowed to a large body, noise removed",
+   "sha256": "7c267372c982b1528a022033d4ec55f1555378d45496e0e462348697203deec8"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/lurker_09.flac": {
+   "sources": [
+    "323628"
+   ],
+   "cuts": [
+    [
+     8.816,
+     8.997
+    ]
+   ],
+   "edit": "frog slowed to a large body, noise removed",
+   "sha256": "e6b32cad83e0be392c7e03919f5bc47b8402d88fd3006e31dd57c8ff90deefe4"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/lurker_10.flac": {
+   "sources": [
+    "323628"
+   ],
+   "cuts": [
+    [
+     13.581,
+     13.762
+    ]
+   ],
+   "edit": "frog slowed to a large body, noise removed",
+   "sha256": "b2517b8f18ea8de39a88df04822321935aeaeb084da35f1207404bb9863dfce6"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/lurker_11.flac": {
+   "sources": [
+    "323628"
+   ],
+   "cuts": [
+    [
+     15.941,
+     16.122
+    ]
+   ],
+   "edit": "frog slowed to a large body, noise removed",
+   "sha256": "f92009bda25ae5522d2565f25a911d78d904a1d7e68c494afd3ee5ae0a3e08e5"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/lurker_12.flac": {
+   "sources": [
+    "323628"
+   ],
+   "cuts": [
+    [
+     20.131,
+     20.312
+    ]
+   ],
+   "edit": "frog slowed to a large body, noise removed",
+   "sha256": "d537e955a567a4e0bc55d8fcfcb2ba1b8d912a484ed01bbda177a5f499fca433"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/lurker_13.flac": {
+   "sources": [
+    "323628"
+   ],
+   "cuts": [
+    [
+     23.866,
+     24.047
+    ]
+   ],
+   "edit": "frog slowed to a large body, noise removed",
+   "sha256": "9ee8567a75b36afd35f58f76ae5d4fc6ac01cb4da0e14ffbe0b1ed56882de2d5"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/lurker_14.flac": {
+   "sources": [
+    "323628"
+   ],
+   "cuts": [
+    [
+     28.496,
+     28.677
+    ]
+   ],
+   "edit": "frog slowed to a large body, noise removed",
+   "sha256": "909c75ea3916a688b52b1d4865fc197edb46ba5172a946463850804e40b15c24"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/skink_01.flac": {
+   "sources": [
+    "622061"
+   ],
+   "cuts": [
+    [
+     0.443,
+     0.848
+    ]
+   ],
+   "edit": "squirrel bark raised to a small throat",
+   "sha256": "07e226679b4dba242b131f5e968663ce82a13775cad9d217544574a95bcde5a5"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/skink_02.flac": {
+   "sources": [
+    "622061"
+   ],
+   "cuts": [
+    [
+     19.758,
+     20.162
+    ]
+   ],
+   "edit": "squirrel bark raised to a small throat",
+   "sha256": "be8caaee17e4fe4b0be43d6289a681d683e350f9906f67bf943e87c64f63921e"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/skink_03.flac": {
+   "sources": [
+    "622061"
+   ],
+   "cuts": [
+    [
+     36.657,
+     37.062
+    ]
+   ],
+   "edit": "squirrel bark raised to a small throat",
+   "sha256": "374a973312230ee81a66013eb5a5aea393be204d3ff306b34176d00cbec86ad9"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/skink_04.flac": {
+   "sources": [
+    "622061"
+   ],
+   "cuts": [
+    [
+     52.797,
+     53.203
+    ]
+   ],
+   "edit": "squirrel bark raised to a small throat",
+   "sha256": "2b514dce295e851382aa5f916051e044d6c5c2dc24d5237db5a4ed3720548326"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/skink_05.flac": {
+   "sources": [
+    "622061"
+   ],
+   "cuts": [
+    [
+     65.718,
+     66.123
+    ]
+   ],
+   "edit": "squirrel bark raised to a small throat",
+   "sha256": "634535b8737f7ce746f12e13201290b6b55ff04a9a74c47a8949fefbb8acb2f9"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/skink_06.flac": {
+   "sources": [
+    "622061"
+   ],
+   "cuts": [
+    [
+     76.588,
+     76.993
+    ]
+   ],
+   "edit": "squirrel bark raised to a small throat",
+   "sha256": "2126e49f90539264964236e53671f0de7fa14f4909889c3e11c0abc509f57e13"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/skink_07.flac": {
+   "sources": [
+    "622061"
+   ],
+   "cuts": [
+    [
+     87.582,
+     87.988
+    ]
+   ],
+   "edit": "squirrel bark raised to a small throat",
+   "sha256": "24284492b25975432ed02d99d4aef251c8698e73fe3b501a6dde1bf716a4217a"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/skink_08.flac": {
+   "sources": [
+    "622061"
+   ],
+   "cuts": [
+    [
+     99.657,
+     100.062
+    ]
+   ],
+   "edit": "squirrel bark raised to a small throat",
+   "sha256": "697b36975607dec59ba4db532b5790b9508f8b564fbf3ca7d41bd7600d374ff0"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/skink_09.flac": {
+   "sources": [
+    "622061"
+   ],
+   "cuts": [
+    [
+     110.683,
+     111.088
+    ]
+   ],
+   "edit": "squirrel bark raised to a small throat",
+   "sha256": "36f20be06fa23de6294d133fdc12b64ec5ebfd7728dc9ba07da21c3ff296c2e7"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/skink_10.flac": {
+   "sources": [
+    "622061"
+   ],
+   "cuts": [
+    [
+     121.978,
+     122.383
+    ]
+   ],
+   "edit": "squirrel bark raised to a small throat",
+   "sha256": "c472e3a4f45a9ea5f02a3a0141635ca2d8fef6bd290e6abcb0e68c7f9a6ce628"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/snort_01.flac": {
+   "sources": [
+    "479792"
+   ],
+   "cuts": [
+    [
+     0.46,
+     1.51
+    ]
+   ],
+   "edit": "horse breath slowed",
+   "sha256": "4277b66963c0878e824bd4c2b86c7ed1e2a0c8c5a1761b7ca77242e2b057fc64"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/snort_02.flac": {
+   "sources": [
+    "479792"
+   ],
+   "cuts": [
+    [
+     2.865,
+     3.915
+    ]
+   ],
+   "edit": "horse breath slowed",
+   "sha256": "1a2847a03a7d354c4ef6b65f1bade37844e6381e81b4856f341cb93ec8a2493f"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/snort_03.flac": {
+   "sources": [
+    "479792"
+   ],
+   "cuts": [
+    [
+     6.145,
+     7.195
+    ]
+   ],
+   "edit": "horse breath slowed",
+   "sha256": "497515515a56e0e2913d95dcaddff041610f1077a869037482544e34dcd21d2a"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/snort_04.flac": {
+   "sources": [
+    "479792"
+   ],
+   "cuts": [
+    [
+     9.58,
+     10.63
+    ]
+   ],
+   "edit": "horse breath slowed",
+   "sha256": "8cf58adf7062a6cbc15a59921e2df4db823d6ec18db4d188cd24135ae2d04d65"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/snort_05.flac": {
+   "sources": [
+    "479792"
+   ],
+   "cuts": [
+    [
+     11.26,
+     12.31
+    ]
+   ],
+   "edit": "horse breath slowed",
+   "sha256": "9be3121482d3bb72da9311a10c7e27bc6c100efd1bca525a6e8dd8f434091aa1"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/snort_06.flac": {
+   "sources": [
+    "479792"
+   ],
+   "cuts": [
+    [
+     14.295,
+     15.345
+    ]
+   ],
+   "edit": "horse breath slowed",
+   "sha256": "ab05d5f961db2c0872a09be3baec7f2e5bc2c3bbff1836fd14d2e4c9d289b4e7"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/snort_07.flac": {
+   "sources": [
+    "479792"
+   ],
+   "cuts": [
+    [
+     17.74,
+     18.79
+    ]
+   ],
+   "edit": "horse breath slowed",
+   "sha256": "81c3a494da5fa77280d2bfd8c8260e952ef7bb3a2116ca55a5b84b377d126caf"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/snort_08.flac": {
+   "sources": [
+    "479792"
+   ],
+   "cuts": [
+    [
+     19.06,
+     20.11
+    ]
+   ],
+   "edit": "horse breath slowed",
+   "sha256": "3202de256dc71a82c8f65cc3c1fd061bc18c742a4527d4b9a349a1ecd816f2ab"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/snort_09.flac": {
+   "sources": [
+    "479792"
+   ],
+   "cuts": [
+    [
+     24.03,
+     25.08
+    ]
+   ],
+   "edit": "horse breath slowed",
+   "sha256": "e58197dde3abb64022b56dd4b717d2eb57a443fbe9b97f28a7005cb5121b0678"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/snort_10.flac": {
+   "sources": [
+    "479792"
+   ],
+   "cuts": [
+    [
+     28.455,
+     29.505
+    ]
+   ],
+   "edit": "horse breath slowed",
+   "sha256": "55ea455f7cb4552f60750b1c15464bb4eb347de354128b99870617b67f6f4aca"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/stalker_01.flac": {
+   "sources": [
+    "832436"
+   ],
+   "cuts": [
+    [
+     1.0,
+     2.2
+    ]
+   ],
+   "edit": "fox scream, slowed",
+   "sha256": "4ca45b3243c583bd5d210ef6a4c5cd47c36c3e566836940356bce872961b6c1f"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/stalker_02.flac": {
+   "sources": [
+    "832436"
+   ],
+   "cuts": [
+    [
+     3.6,
+     4.5
+    ]
+   ],
+   "edit": "fox scream, slowed",
+   "sha256": "2cc726839e167ec3b86c537a8f1ede77a8eee2f3e781c7337bff5308c1e2918b"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/stalker_03.flac": {
+   "sources": [
+    "832436"
+   ],
+   "cuts": [
+    [
+     9.5,
+     10.2
+    ]
+   ],
+   "edit": "fox scream, slowed",
+   "sha256": "e7851cc9874fa06a50fcbff2821c8572939c0b9d4f950da12dbcd8ed917a46d3"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/stalker_04.flac": {
+   "sources": [
+    "832436"
+   ],
+   "cuts": [
+    [
+     24.1,
+     24.7
+    ]
+   ],
+   "edit": "fox scream, slowed",
+   "sha256": "5bc4c059651179ecca8646daeb7abbff66680291864c8cd0c2137c3fbb8d1cfa"
+  },
+  "game-assets/sounds/1.0.0/clips/creatures/stalker_05.flac": {
+   "sources": [
+    "832436"
+   ],
+   "cuts": [
+    [
+     30.4,
+     31.1
+    ]
+   ],
+   "edit": "fox scream, slowed",
+   "sha256": "35e6b00ed4cbcc5b4fe9a07698c89afdb33e812197cce05aa86c5d78fd111356"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/catch_01.flac": {
+   "sources": [
+    "647220"
+   ],
+   "cuts": [
+    [
+     2.18,
+     3.08
+    ]
+   ],
+   "edit": "flame swept through air",
+   "sha256": "5d68af2c9d6e93cbb8b64ef4a031401cb1f8699bdcc1230674bd14da5524e06e"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/catch_02.flac": {
+   "sources": [
+    "647220"
+   ],
+   "cuts": [
+    [
+     3.54,
+     4.44
+    ]
+   ],
+   "edit": "flame swept through air",
+   "sha256": "816331ca11b43190de14e8d4a60622d9914e3cbc85432475a02c418dcabf5a96"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/catch_03.flac": {
+   "sources": [
+    "647220"
+   ],
+   "cuts": [
+    [
+     16.59,
+     17.49
+    ]
+   ],
+   "edit": "flame swept through air",
+   "sha256": "66ad2eca04ef02e4f448efd1fead23944a63aad5c13d1c29b04ff4ec7fecac09"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/catch_04.flac": {
+   "sources": [
+    "647220"
+   ],
+   "cuts": [
+    [
+     49.96,
+     50.86
+    ]
+   ],
+   "edit": "flame swept through air",
+   "sha256": "6c9cd9571b7937802d799fff7a1b073a7c06ecbb034c4485740cf48db08a0225"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/catch_05.flac": {
+   "sources": [
+    "647220"
+   ],
+   "cuts": [
+    [
+     52.01,
+     52.91
+    ]
+   ],
+   "edit": "flame swept through air",
+   "sha256": "be49c94657f9840cc9db986780821c9f97fdde46dd5507f0eab888e40d55e038"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/catch_06.flac": {
+   "sources": [
+    "647220"
+   ],
+   "cuts": [
+    [
+     62.1,
+     63.0
+    ]
+   ],
+   "edit": "flame swept through air",
+   "sha256": "3e7ff86f8e1c4a3395523e4eacc09059800a1841dd6a4fc350b892f0ce19d027"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/catch_07.flac": {
+   "sources": [
+    "647220"
+   ],
+   "cuts": [
+    [
+     101.33,
+     102.23
+    ]
+   ],
+   "edit": "flame swept through air",
+   "sha256": "a2de3354f00d1042fa153a054d29875dfe01e4d78639fd5935f79f4b0c2fb8a9"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/douse_01.flac": {
+   "sources": [
+    "435832"
+   ],
+   "cuts": [
+    [
+     0.0,
+     1.845
+    ]
+   ],
+   "edit": "water drops on a hot plate",
+   "sha256": "2164303d20d20eb4021f9352aca0f012e67ff40c8ddfc12f6123b8a9a00877af"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/douse_02.flac": {
+   "sources": [
+    "435832"
+   ],
+   "cuts": [
+    [
+     47.8,
+     49.65
+    ]
+   ],
+   "edit": "water drops on a hot plate",
+   "sha256": "2c487373f883c7b73b0cf75203010d06d2ab437bc51a899778fae4b3ad7edae3"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/douse_03.flac": {
+   "sources": [
+    "435832"
+   ],
+   "cuts": [
+    [
+     87.77,
+     89.62
+    ]
+   ],
+   "edit": "water drops on a hot plate",
+   "sha256": "5a2b3ecf7ddf0b6ce8d5215d56c73e96883c90c6ba5d2c41c5404503869b0434"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/douse_04.flac": {
+   "sources": [
+    "435832"
+   ],
+   "cuts": [
+    [
+     133.89,
+     135.74
+    ]
+   ],
+   "edit": "water drops on a hot plate",
+   "sha256": "42e43341c0554dd744b6649bcb5b730e8e788aecd229d663db287fc2f31bccf4"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/douse_05.flac": {
+   "sources": [
+    "435832"
+   ],
+   "cuts": [
+    [
+     175.735,
+     177.585
+    ]
+   ],
+   "edit": "water drops on a hot plate",
+   "sha256": "a72741599ee23631cff1bef58f212398096477015386d815cea3dc2a512afff3"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/douse_06.flac": {
+   "sources": [
+    "435832"
+   ],
+   "cuts": [
+    [
+     229.695,
+     231.545
+    ]
+   ],
+   "edit": "water drops on a hot plate",
+   "sha256": "f192db96da9241f21bc4533ee0f88fd21bfcc410364ccba9999ed81ce46a126b"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/ember_01.mp3": {
+   "sources": [
+    "508110"
+   ],
+   "cuts": [
+    [
+     "508110",
+     8.65,
+     15.47
+    ],
+    [
+     "508110",
+     16.45,
+     21.88
+    ],
+    [
+     "508110",
+     9.96,
+     14.59
+    ],
+    [
+     "508110",
+     6.41,
+     12.28
+    ],
+    [
+     "508110",
+     15.25,
+     23.13
+    ],
+    [
+     "508110",
+     7.46,
+     12.88
+    ],
+    [
+     "508110",
+     12.72,
+     19.89
+    ]
+   ],
+   "edit": "small ticks of a low fire",
+   "sha256": "6df7d1f9695ce8408d8e67513569cb5239581c1ba8314f6e1fbac0ee442a2224"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/flame_01.mp3": {
+   "sources": [
+    "508110"
+   ],
+   "cuts": [
+    [
+     "508110",
+     7.17,
+     15.2
+    ],
+    [
+     "508110",
+     1.47,
+     7.02
+    ],
+    [
+     "508110",
+     7.56,
+     11.78
+    ],
+    [
+     "508110",
+     20.83,
+     24.81
+    ],
+    [
+     "508110",
+     3.37,
+     8.55
+    ],
+    [
+     "508110",
+     13.01,
+     19.83
+    ],
+    [
+     "508110",
+     18.19,
+     24.71
+    ]
+   ],
+   "edit": "low flame",
+   "sha256": "6a72728bfd71f03289c2528e50b1409f661962c85f0d2c0d2b1d4d4d3da38d2e"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/hearth_01.mp3": {
+   "sources": [
+    "800660"
+   ],
+   "cuts": [
+    [
+     "800660",
+     128.13,
+     137.79
+    ],
+    [
+     "800660",
+     122.18,
+     129.13
+    ],
+    [
+     "800660",
+     31.95,
+     38.33
+    ],
+    [
+     "800660",
+     109.9,
+     120.44
+    ],
+    [
+     "800660",
+     121.76,
+     128.27
+    ],
+    [
+     "800660",
+     125.44,
+     132.48
+    ]
+   ],
+   "edit": "fireplace crackling",
+   "sha256": "920fa17719ea0a69a2617d457666a8080e9e067b5d456d9d634e7ad4c4ff8a9b"
+  },
+  "game-assets/sounds/1.0.0/clips/fire/hearth_02.mp3": {
+   "sources": [
+    "800660"
+   ],
+   "cuts": [
+    [
+     "800660",
+     67.09,
+     78.2
+    ],
+    [
+     "800660",
+     135.15,
+     141.9
+    ],
+    [
+     "800660",
+     57.04,
+     63.75
+    ],
+    [
+     "800660",
+     115.32,
+     125.39
+    ],
+    [
+     "800660",
+     90.03,
+     98.58
+    ],
+    [
+     "800660",
+     26.21,
+     35.96
+    ]
+   ],
+   "edit": "fireplace crackling",
+   "sha256": "260caf111df95ae91759beed06232699c9f0a6ed685f231b74a3262922e3c3ec"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/ceramic_01.flac": {
+   "sources": [
+    "610269"
+   ],
+   "cuts": [
+    [
+     1.875,
+     2.585
+    ]
+   ],
+   "edit": "ceramic on ceramic",
+   "sha256": "9effbba50f3833b7850514ca034ab4e01460f27e3f79828478ea2d0f78085594"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/ceramic_02.flac": {
+   "sources": [
+    "610269"
+   ],
+   "cuts": [
+    [
+     4.205,
+     4.915
+    ]
+   ],
+   "edit": "ceramic on ceramic",
+   "sha256": "20bb8dd2e1b32e2c64ac67ae6235088e082bd9f169f52a13d9c2ce24b7152fe9"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/ceramic_03.flac": {
+   "sources": [
+    "610269"
+   ],
+   "cuts": [
+    [
+     6.52,
+     7.23
+    ]
+   ],
+   "edit": "ceramic on ceramic",
+   "sha256": "d1f55ba9cead7807405836d068df3e6b11692a5f87dd7542a2b8454d7d276bc7"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/ceramic_04.flac": {
+   "sources": [
+    "610269"
+   ],
+   "cuts": [
+    [
+     9.095,
+     9.805
+    ]
+   ],
+   "edit": "ceramic on ceramic",
+   "sha256": "a7e2841acee6b80963725ddf52d8035b69689da3c5d79b77654250fa48386d83"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/ceramic_05.flac": {
+   "sources": [
+    "610269"
+   ],
+   "cuts": [
+    [
+     10.74,
+     11.45
+    ]
+   ],
+   "edit": "ceramic on ceramic",
+   "sha256": "c2fd7d5a9dbad1cd5d463f0d37c76dba925b0a7d8761cfc022871fb919778f44"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/ceramic_06.flac": {
+   "sources": [
+    "610269"
+   ],
+   "cuts": [
+    [
+     12.09,
+     12.8
+    ]
+   ],
+   "edit": "ceramic on ceramic",
+   "sha256": "86df59b2577a7f466b2b407c21dc7964ff78d295bd086e18e8f13af2e4fe3bef"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/ceramic_07.flac": {
+   "sources": [
+    "610269"
+   ],
+   "cuts": [
+    [
+     13.415,
+     14.125
+    ]
+   ],
+   "edit": "ceramic on ceramic",
+   "sha256": "3c2ab93f381861f768654647f8676314d61687978d74049cc429fa61224c62a6"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/ceramic_08.flac": {
+   "sources": [
+    "610269"
+   ],
+   "cuts": [
+    [
+     14.885,
+     15.595
+    ]
+   ],
+   "edit": "ceramic on ceramic",
+   "sha256": "b9b26a6a33d9d8ea31f53451843b2205c878d87972e51903f6597c8eb75d6cf1"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/ceramic_09.flac": {
+   "sources": [
+    "610269"
+   ],
+   "cuts": [
+    [
+     16.935,
+     17.645
+    ]
+   ],
+   "edit": "ceramic on ceramic",
+   "sha256": "c5773bef67e490c5765b85a9cfe768499c243a439400a82e3b0ac0683a2e1eee"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/ceramic_10.flac": {
+   "sources": [
+    "610269"
+   ],
+   "cuts": [
+    [
+     18.91,
+     19.62
+    ]
+   ],
+   "edit": "ceramic on ceramic",
+   "sha256": "2fc7ced35b4bca97a3e4b2900fec208f92107bb239030e1b318c5fc2fb291f2a"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/ceramic_11.flac": {
+   "sources": [
+    "610269"
+   ],
+   "cuts": [
+    [
+     20.135,
+     20.845
+    ]
+   ],
+   "edit": "ceramic on ceramic",
+   "sha256": "a158f5f901be38d70a19b3d2983ee21bb14b618ae6fda57a6f055c7b893d2a02"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/ceramic_12.flac": {
+   "sources": [
+    "610269"
+   ],
+   "cuts": [
+    [
+     21.015,
+     21.725
+    ]
+   ],
+   "edit": "ceramic on ceramic",
+   "sha256": "f4d8c0e1169acc3393cc4d7ab463dbbe1c4438fc37a907a324ec7d35b05d9b03"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/ceramic_13.flac": {
+   "sources": [
+    "610269"
+   ],
+   "cuts": [
+    [
+     23.295,
+     24.005
+    ]
+   ],
+   "edit": "ceramic on ceramic",
+   "sha256": "8859d9f9823f2bf542b35ec46aa050bc7d5e093d8a3b6e34e47d15f677672ef3"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/ceramic_14.flac": {
+   "sources": [
+    "264760"
+   ],
+   "cuts": [
+    [
+     0.875,
+     1.485
+    ]
+   ],
+   "edit": "jug and bowl",
+   "sha256": "371bb7e4dac42266c934cef45753c4c6bc30441d6a87b2618f27613e362bcea0"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/ceramic_15.flac": {
+   "sources": [
+    "264760"
+   ],
+   "cuts": [
+    [
+     3.76,
+     4.37
+    ]
+   ],
+   "edit": "jug and bowl",
+   "sha256": "fd71c9fa3484fbe6a2071be468fbdb42a028edb32a36e84e8de062edc339c772"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/ceramic_16.flac": {
+   "sources": [
+    "264760"
+   ],
+   "cuts": [
+    [
+     5.705,
+     6.315
+    ]
+   ],
+   "edit": "jug and bowl",
+   "sha256": "1b50702d9e7a59a186f66a80cf63fddf7a47e2fbb070aea72561da12c1dddfd2"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/ceramic_17.flac": {
+   "sources": [
+    "264760"
+   ],
+   "cuts": [
+    [
+     8.89,
+     9.5
+    ]
+   ],
+   "edit": "jug and bowl",
+   "sha256": "2cc606298bc7c6d6f85c73d45cbec3a2fe230e2f8c77bd113920c8d58bf10011"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/ceramic_18.flac": {
+   "sources": [
+    "264760"
+   ],
+   "cuts": [
+    [
+     12.58,
+     13.19
+    ]
+   ],
+   "edit": "jug and bowl",
+   "sha256": "75b65f5564ea676bd622ba1ffb904397b5eaca8877f94bb3364dafbcf6498c75"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/ceramic_19.flac": {
+   "sources": [
+    "264760"
+   ],
+   "cuts": [
+    [
+     19.155,
+     19.765
+    ]
+   ],
+   "edit": "jug and bowl",
+   "sha256": "7a9ce44f7be6e10422c506289697ad4829339a6d68943ec62c9687364c77d4f5"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/ceramic_20.flac": {
+   "sources": [
+    "264760"
+   ],
+   "cuts": [
+    [
+     23.01,
+     23.62
+    ]
+   ],
+   "edit": "jug and bowl",
+   "sha256": "40515198a19e6544d3ad0795f98bbe66046bf93dbeb79b554055cf95d8df3bda"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/ceramic_21.flac": {
+   "sources": [
+    "264760"
+   ],
+   "cuts": [
+    [
+     28.165,
+     28.775
+    ]
+   ],
+   "edit": "jug and bowl",
+   "sha256": "763bcf2752b42675dfdf1ea23441a55eb6a099429659d2d7c0f36ca97eeda703"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/ceramic_22.flac": {
+   "sources": [
+    "264760"
+   ],
+   "cuts": [
+    [
+     30.94,
+     31.55
+    ]
+   ],
+   "edit": "jug and bowl",
+   "sha256": "2886c4a68063bbb6b1054109eedbc678ab98835d40f89c800145d722335d31c8"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/ceramic_23.flac": {
+   "sources": [
+    "264760"
+   ],
+   "cuts": [
+    [
+     38.225,
+     38.835
+    ]
+   ],
+   "edit": "jug and bowl",
+   "sha256": "f44be4fb1484f1a2bed886b4e06a14b9f58764d85285ae009017c5152be48684"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/ceramic_24.flac": {
+   "sources": [
+    "264760"
+   ],
+   "cuts": [
+    [
+     46.225,
+     46.835
+    ]
+   ],
+   "edit": "jug and bowl",
+   "sha256": "69ac5aa42ff5ec3495340644015127ab13fb6bfd60c22df4752875605620b014"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/ceramic_25.flac": {
+   "sources": [
+    "264760"
+   ],
+   "cuts": [
+    [
+     52.475,
+     53.085
+    ]
+   ],
+   "edit": "jug and bowl",
+   "sha256": "2c758cd16a2f1da5f3a00c9ce76d179c390d0a2fc4ad351074b8c09055a34a82"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/click_01.flac": {
+   "sources": [
+    "326460"
+   ],
+   "cuts": [
+    [
+     1.369,
+     1.423
+    ]
+   ],
+   "edit": "contact click of a wooden floor",
+   "sha256": "d70f3ac4e6df39574a6cdb80c21d5e63434133cbd5bdea52a932bde91056b211"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/click_02.flac": {
+   "sources": [
+    "326460"
+   ],
+   "cuts": [
+    [
+     1.549,
+     1.603
+    ]
+   ],
+   "edit": "contact click of a wooden floor",
+   "sha256": "aeb864d4d8b9da4a867b68b985814475d99889a495e9773d0a07173532ed8dad"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/click_03.flac": {
+   "sources": [
+    "326460"
+   ],
+   "cuts": [
+    [
+     1.789,
+     1.843
+    ]
+   ],
+   "edit": "contact click of a wooden floor",
+   "sha256": "d1580371d31d454a98b33b7be52c70381816a9874932d685feaa5c5e001f0619"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/click_04.flac": {
+   "sources": [
+    "326460"
+   ],
+   "cuts": [
+    [
+     1.969,
+     2.023
+    ]
+   ],
+   "edit": "contact click of a wooden floor",
+   "sha256": "f53e41633eacf1510ea164aa3cc842af46f1240296338031e05765b6ab0cd56f"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/click_05.flac": {
+   "sources": [
+    "326460"
+   ],
+   "cuts": [
+    [
+     2.799,
+     2.853
+    ]
+   ],
+   "edit": "contact click of a wooden floor",
+   "sha256": "64673bb3136b10c2e1ffe9ff74885b304a353d3db377aad378e93b3aeec86ac1"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/click_06.flac": {
+   "sources": [
+    "326460"
+   ],
+   "cuts": [
+    [
+     3.019,
+     3.073
+    ]
+   ],
+   "edit": "contact click of a wooden floor",
+   "sha256": "765c412752021f4ac412a7f023ac6dbafed916be1ebbfce088821fbead5b3ea7"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/dig_01.flac": {
+   "sources": [
+    "503672"
+   ],
+   "cuts": [
+    [
+     0.05,
+     0.7
+    ]
+   ],
+   "edit": "shovel in dirt",
+   "sha256": "0adc883568a399544c21b5ec430c3ff9006f9c0ce8eaa27da43ac89e577ee39d"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/dig_02.flac": {
+   "sources": [
+    "503672"
+   ],
+   "cuts": [
+    [
+     1.485,
+     2.135
+    ]
+   ],
+   "edit": "shovel in dirt",
+   "sha256": "3f2cd504950fb95c8cef0c89ee79c504ea34f12368f093d004d4c4a610952a44"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/dig_03.flac": {
+   "sources": [
+    "503672"
+   ],
+   "cuts": [
+    [
+     2.84,
+     3.49
+    ]
+   ],
+   "edit": "shovel in dirt",
+   "sha256": "89dd9f980294736b0abf50e7f43ccfcd92abda9436ebb2b906e4525affe5c711"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/dig_04.flac": {
+   "sources": [
+    "503672"
+   ],
+   "cuts": [
+    [
+     4.015,
+     4.665
+    ]
+   ],
+   "edit": "shovel in dirt",
+   "sha256": "5af4e374ede0a4aa91a6d1accfe904ff91222aa8872285a0544c56ae2c6580d1"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/dig_05.flac": {
+   "sources": [
+    "503672"
+   ],
+   "cuts": [
+    [
+     4.645,
+     5.295
+    ]
+   ],
+   "edit": "shovel in dirt",
+   "sha256": "e1491ddd9108c9360589fc6f37c06422cfe789bb8eb71021175ba1a542a8f098"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/dig_06.flac": {
+   "sources": [
+    "503672"
+   ],
+   "cuts": [
+    [
+     5.22,
+     5.87
+    ]
+   ],
+   "edit": "shovel in dirt",
+   "sha256": "8b2b6a4e317f723e5b311138c4ac9d0ffb0e80b896cc8a4157e24142c14a2fb4"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/dig_07.flac": {
+   "sources": [
+    "503672"
+   ],
+   "cuts": [
+    [
+     6.3,
+     6.95
+    ]
+   ],
+   "edit": "shovel in dirt",
+   "sha256": "ec9efd7809531f4c0169dd2ac444a5283d45d0beabc8123d3006fe8a39c0c396"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/dig_08.flac": {
+   "sources": [
+    "503672"
+   ],
+   "cuts": [
+    [
+     7.41,
+     8.06
+    ]
+   ],
+   "edit": "shovel in dirt",
+   "sha256": "8ba4b0a0bdc5427b29630ebc47c7ebfb6d50a839775e4d0542da7b0ad6f4ba5a"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/dig_09.flac": {
+   "sources": [
+    "503672"
+   ],
+   "cuts": [
+    [
+     7.93,
+     8.58
+    ]
+   ],
+   "edit": "shovel in dirt",
+   "sha256": "6474184f8cc28ba420daaf2892dd7cd9dd614b735bc106edc83d1518351f6820"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/dig_10.flac": {
+   "sources": [
+    "503672"
+   ],
+   "cuts": [
+    [
+     9.435,
+     10.085
+    ]
+   ],
+   "edit": "shovel in dirt",
+   "sha256": "b165fb8ee0366c95e329d56df84bae28aea02eacc408f474728785a5b38699a6"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/dig_11.flac": {
+   "sources": [
+    "353907"
+   ],
+   "cuts": [
+    [
+     0.285,
+     0.935
+    ]
+   ],
+   "edit": "shovel in dirt",
+   "sha256": "5af2b546578d2b2487d58243dc63a2718896e8739d86e42c82714539390c4283"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/dig_12.flac": {
+   "sources": [
+    "353907"
+   ],
+   "cuts": [
+    [
+     1.605,
+     2.255
+    ]
+   ],
+   "edit": "shovel in dirt",
+   "sha256": "409211266189c9aa4fbf69635f75f67d9f3e9c9f27a0877ae52aae40a850fb55"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/dig_13.flac": {
+   "sources": [
+    "353907"
+   ],
+   "cuts": [
+    [
+     3.225,
+     3.875
+    ]
+   ],
+   "edit": "shovel in dirt",
+   "sha256": "d0f355da92f93849afdcf4f1c7cdc113ddaaa44ef7820faea907efb3f02cfaae"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/dig_14.flac": {
+   "sources": [
+    "353907"
+   ],
+   "cuts": [
+    [
+     3.615,
+     4.265
+    ]
+   ],
+   "edit": "shovel in dirt",
+   "sha256": "67734fd377b8168369dfc697ce7014b3ae8263b7be5c46d536acde9e611f637b"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/dig_15.flac": {
+   "sources": [
+    "353907"
+   ],
+   "cuts": [
+    [
+     4.97,
+     5.62
+    ]
+   ],
+   "edit": "shovel in dirt",
+   "sha256": "aefd3db326debf811148d9b17a661da83bbe6507d691f556d645db54cec6153e"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/dig_16.flac": {
+   "sources": [
+    "353907"
+   ],
+   "cuts": [
+    [
+     5.595,
+     6.245
+    ]
+   ],
+   "edit": "shovel in dirt",
+   "sha256": "c132fcbeea913438a76200cf56a4b0e5cf0b9289f65035ed6cec587e739377fc"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/dig_17.flac": {
+   "sources": [
+    "353907"
+   ],
+   "cuts": [
+    [
+     7.36,
+     8.01
+    ]
+   ],
+   "edit": "shovel in dirt",
+   "sha256": "6517929525ba1dae2e62dbeab3edcb9a514f48f9783912e2e1e7f7a7e43f62af"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/earth_01.flac": {
+   "sources": [
+    "548384"
+   ],
+   "cuts": [
+    [
+     10.89,
+     11.41
+    ]
+   ],
+   "edit": "body weight landing in soft ground",
+   "sha256": "d07876000f196be095e0d3e1afe57f37f62ec1e2bfeaeafc96087eb139d33a8e"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/earth_02.flac": {
+   "sources": [
+    "548384"
+   ],
+   "cuts": [
+    [
+     12.1,
+     12.62
+    ]
+   ],
+   "edit": "body weight landing in soft ground",
+   "sha256": "72f6ec4dc178c159dcba8d83096f6e2090925c1b3429566278bbfccad6686886"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/earth_03.flac": {
+   "sources": [
+    "548384"
+   ],
+   "cuts": [
+    [
+     13.08,
+     13.6
+    ]
+   ],
+   "edit": "body weight landing in soft ground",
+   "sha256": "76cad1506d806f428bda7d6f1cbbf11c89d7fec7a0b052f331f6a039ffb4c254"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/earth_04.flac": {
+   "sources": [
+    "231317"
+   ],
+   "cuts": [
+    [
+     0.386,
+     0.73
+    ]
+   ],
+   "edit": "heavy step in earth, slowed",
+   "sha256": "f448fff67cc954d9d57846c7ce77d3b8c3d55e588b097665dcc7f30d1b092ceb"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/earth_05.flac": {
+   "sources": [
+    "231317"
+   ],
+   "cuts": [
+    [
+     1.036,
+     1.38
+    ]
+   ],
+   "edit": "heavy step in earth, slowed",
+   "sha256": "95281d46f1e946f2604cebe5291bf82dbf4aa8adfd1895cba96cac505d589807"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/earth_06.flac": {
+   "sources": [
+    "231317"
+   ],
+   "cuts": [
+    [
+     4.686,
+     5.03
+    ]
+   ],
+   "edit": "heavy step in earth, slowed",
+   "sha256": "19b1d1affb37d7343f9ba89fcd88ed261e90a5fb8538f766f0a68e36d4917920"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/earth_07.flac": {
+   "sources": [
+    "231317"
+   ],
+   "cuts": [
+    [
+     8.296,
+     8.64
+    ]
+   ],
+   "edit": "heavy step in earth, slowed",
+   "sha256": "92f302a7ed3129fe4862fc32988b6c8c345eb660ccd43390f0c92d2b8c00ffc4"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/earth_08.flac": {
+   "sources": [
+    "231317"
+   ],
+   "cuts": [
+    [
+     11.986,
+     12.33
+    ]
+   ],
+   "edit": "heavy step in earth, slowed",
+   "sha256": "6b315850a9235990dbae33fa25bbb663b6f4910f914fb2aa9ed8385389986bab"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/glass_01.flac": {
+   "sources": [
+    "327939"
+   ],
+   "cuts": [
+    [
+     1.16,
+     1.87
+    ]
+   ],
+   "edit": "tap on glass",
+   "sha256": "c55d12baee45f8ed5571b79399bdbafdd3c86a36d5495ebf429177b4f1679a03"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/glass_02.flac": {
+   "sources": [
+    "327939"
+   ],
+   "cuts": [
+    [
+     2.735,
+     3.445
+    ]
+   ],
+   "edit": "tap on glass",
+   "sha256": "a15fa0b7cf69fbc7aa4c5542a647f9a81e32e78f500df596dd0ffb2bb0350ba3"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/glass_03.flac": {
+   "sources": [
+    "327939"
+   ],
+   "cuts": [
+    [
+     4.23,
+     4.94
+    ]
+   ],
+   "edit": "tap on glass",
+   "sha256": "baff28e33dd5c4778698e2ae6b0446900d057f8486763d8b68ee6a99697579fa"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/glass_04.flac": {
+   "sources": [
+    "327939"
+   ],
+   "cuts": [
+    [
+     5.785,
+     6.495
+    ]
+   ],
+   "edit": "tap on glass",
+   "sha256": "63a4b975a3323c7c15c5f0c5ecde6ca4884a3c20495c1c46cf203f59c9c0b4b8"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/glass_05.flac": {
+   "sources": [
+    "327939"
+   ],
+   "cuts": [
+    [
+     7.325,
+     8.035
+    ]
+   ],
+   "edit": "tap on glass",
+   "sha256": "a1f9dba8476d6ac384df113470da8b343907872cfddc393d3bfa320ceafb8cae"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/glass_06.flac": {
+   "sources": [
+    "327939"
+   ],
+   "cuts": [
+    [
+     9.165,
+     9.875
+    ]
+   ],
+   "edit": "tap on glass",
+   "sha256": "df04de2a987ea70ac0618c3f1008e7644060848ef469e9943874568a2b6058da"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/glass_07.flac": {
+   "sources": [
+    "327939"
+   ],
+   "cuts": [
+    [
+     10.765,
+     11.475
+    ]
+   ],
+   "edit": "tap on glass",
+   "sha256": "179dec461d5395699d0e34a5af7d90559410095c7b89f2065d1235f09fa1aec4"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/glass_08.flac": {
+   "sources": [
+    "327939"
+   ],
+   "cuts": [
+    [
+     12.485,
+     13.195
+    ]
+   ],
+   "edit": "tap on glass",
+   "sha256": "ff98a77b2910f3d801e40bc240202e815ea5c2d61a76a87196162a70a2e8a019"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/glass_09.flac": {
+   "sources": [
+    "427389"
+   ],
+   "cuts": [
+    [
+     0.085,
+     0.395
+    ]
+   ],
+   "edit": "tap on glass",
+   "sha256": "71b4446434aa745cc3b2b96b915036473f8c5f081b23083bbb7d64b52fbbebd5"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/metal_01.flac": {
+   "sources": [
+    "687242"
+   ],
+   "cuts": [
+    [
+     0.715,
+     2.025
+    ]
+   ],
+   "edit": "metal pipe hit",
+   "sha256": "4a4d6128f4fca1230ea887291b63d09d5a86e89b66f15d237e7a7819578d3dc5"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/metal_02.flac": {
+   "sources": [
+    "687242"
+   ],
+   "cuts": [
+    [
+     3.21,
+     4.52
+    ]
+   ],
+   "edit": "metal pipe hit",
+   "sha256": "268a1b8bf9bc3bf6f4166e3975f15351859e15130ec04831ee452def5fa85158"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/metal_03.flac": {
+   "sources": [
+    "687242"
+   ],
+   "cuts": [
+    [
+     5.105,
+     6.415
+    ]
+   ],
+   "edit": "metal pipe hit",
+   "sha256": "56fa5dfea14195357fd1cdf90f5ca0aab2c3ac8ccc774df956a1b63383f1861f"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/metal_04.flac": {
+   "sources": [
+    "687242"
+   ],
+   "cuts": [
+    [
+     6.845,
+     8.155
+    ]
+   ],
+   "edit": "metal pipe hit",
+   "sha256": "f8116b4547535cc957ac99b53fc433694df2bbc24f257f5639209cf73be068d5"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/metal_05.flac": {
+   "sources": [
+    "687242"
+   ],
+   "cuts": [
+    [
+     8.99,
+     10.3
+    ]
+   ],
+   "edit": "metal pipe hit",
+   "sha256": "b0d394cdc53633029759a03520121bdf7a6953616b4cd4135307c61d4c66ba99"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/metal_06.flac": {
+   "sources": [
+    "687242"
+   ],
+   "cuts": [
+    [
+     10.605,
+     11.915
+    ]
+   ],
+   "edit": "metal pipe hit",
+   "sha256": "efb0919b527d06d063521afda4eecb25c02c2abfb03ab137f772d33a12a4b7bd"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/metal_07.flac": {
+   "sources": [
+    "687242"
+   ],
+   "cuts": [
+    [
+     13.115,
+     14.425
+    ]
+   ],
+   "edit": "metal pipe hit",
+   "sha256": "8c0589393e017f46b2aff21e8078c1598e91b545c766170cb3323659a406b0bf"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/metal_08.flac": {
+   "sources": [
+    "687242"
+   ],
+   "cuts": [
+    [
+     14.93,
+     16.24
+    ]
+   ],
+   "edit": "metal pipe hit",
+   "sha256": "ed0cfb8bf096c9835fe416b7acdc44debec1b3f0a5eaa8538c11b6be72af1894"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/metal_09.flac": {
+   "sources": [
+    "687242"
+   ],
+   "cuts": [
+    [
+     16.875,
+     18.185
+    ]
+   ],
+   "edit": "metal pipe hit",
+   "sha256": "e567ce1770abb3e12be1716b195ab958735df1ae0aa174434d71ee8e6758e454"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/soft_01.flac": {
+   "sources": [
+    "266346"
+   ],
+   "cuts": [
+    [
+     0.365,
+     0.885
+    ]
+   ],
+   "edit": "a body falls on soft ground",
+   "sha256": "cf3347d5d8c221af5845dbb010b0b0c2c2c0055540573eaa5904aa9d977ccf9c"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/soft_02.flac": {
+   "sources": [
+    "266346"
+   ],
+   "cuts": [
+    [
+     3.99,
+     4.51
+    ]
+   ],
+   "edit": "a body falls on soft ground",
+   "sha256": "542ed65f0bbbe9fcfe761063269d0386ace86a0622b8754e5c72638118644c3c"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/soft_03.flac": {
+   "sources": [
+    "266346"
+   ],
+   "cuts": [
+    [
+     7.32,
+     7.84
+    ]
+   ],
+   "edit": "a body falls on soft ground",
+   "sha256": "e1e5f810c8eb08c752d2940ee99ca14ea0108627d0da42ff7b8ba1a15c7cca34"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/soft_04.flac": {
+   "sources": [
+    "266346"
+   ],
+   "cuts": [
+    [
+     10.52,
+     11.04
+    ]
+   ],
+   "edit": "a body falls on soft ground",
+   "sha256": "2c95dbef58a788f2b6e62aeb642fa2945b04332cdd9af3119bc0252ec73d92f0"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/soft_05.flac": {
+   "sources": [
+    "266346"
+   ],
+   "cuts": [
+    [
+     15.23,
+     15.75
+    ]
+   ],
+   "edit": "a body falls on soft ground",
+   "sha256": "2965baf6b9373050c434e294610d2e709a31ae834db95ab0244e28c45a5a8fec"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/soft_06.flac": {
+   "sources": [
+    "266346"
+   ],
+   "cuts": [
+    [
+     21.075,
+     21.595
+    ]
+   ],
+   "edit": "a body falls on soft ground",
+   "sha256": "e01aff6421a62eb30ff14137577ac793013286bee40f56809351f881e47c37e8"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/soft_07.flac": {
+   "sources": [
+    "266346"
+   ],
+   "cuts": [
+    [
+     23.775,
+     24.295
+    ]
+   ],
+   "edit": "a body falls on soft ground",
+   "sha256": "5880725c7c3203e9f79eed8d086ef52e1ec88410353c48cd9bd54ac5e8a6cb30"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/soft_08.flac": {
+   "sources": [
+    "266346"
+   ],
+   "cuts": [
+    [
+     26.405,
+     26.925
+    ]
+   ],
+   "edit": "a body falls on soft ground",
+   "sha256": "cf7241574141633445d350a886c8b8246204be328ff2495315e065f348d1d3ab"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/soft_09.flac": {
+   "sources": [
+    "266346"
+   ],
+   "cuts": [
+    [
+     27.745,
+     28.265
+    ]
+   ],
+   "edit": "a body falls on soft ground",
+   "sha256": "91efb5fc1f48d25213f7453ff21126dd3113e0a00eabc53cb2631fc5411221f8"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/soft_10.flac": {
+   "sources": [
+    "266346"
+   ],
+   "cuts": [
+    [
+     32.175,
+     32.695
+    ]
+   ],
+   "edit": "a body falls on soft ground",
+   "sha256": "7202a28434339b834353094ddc00f9065a81b2bd8644115f2f334d66189dfbe7"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/soft_11.flac": {
+   "sources": [
+    "213912"
+   ],
+   "cuts": [
+    [
+     0.315,
+     0.785
+    ]
+   ],
+   "edit": "a bag dropped",
+   "sha256": "ac3363d584152d5964062a2ea1c513e3ef9a3e64f8dedd19d63a25fb3fd4dfd6"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/soft_12.flac": {
+   "sources": [
+    "213912"
+   ],
+   "cuts": [
+    [
+     4.89,
+     5.36
+    ]
+   ],
+   "edit": "a bag dropped",
+   "sha256": "e68c96ca8cdf58baabb6a27854d06fbfc1baf2b498c811963c7c96889db5296d"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/soft_13.flac": {
+   "sources": [
+    "213912"
+   ],
+   "cuts": [
+    [
+     7.875,
+     8.345
+    ]
+   ],
+   "edit": "a bag dropped",
+   "sha256": "d1934b23cc758be494ea88813802ecd2534c0cfd471611df6f67fbeca66f9a1c"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/soft_14.flac": {
+   "sources": [
+    "213912"
+   ],
+   "cuts": [
+    [
+     12.915,
+     13.385
+    ]
+   ],
+   "edit": "a bag dropped",
+   "sha256": "c3ec1e217f7ac29522c47584755d357bdbc608b2b4f78d9223ece165d8ad2131"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/soft_15.flac": {
+   "sources": [
+    "213912"
+   ],
+   "cuts": [
+    [
+     18.415,
+     18.885
+    ]
+   ],
+   "edit": "a bag dropped",
+   "sha256": "b75f387db2c41c2a30aecaea81decdb8854b5ad18f8648ef1457b1b40487f13f"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/stone_01.flac": {
+   "sources": [
+    "703519"
+   ],
+   "cuts": [
+    [
+     0.865,
+     1.325
+    ]
+   ],
+   "edit": "stone on stone",
+   "sha256": "09b75d172813fc57899cc91d35deecf378748e0a2648248a1d3e5069348b8682"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/stone_02.flac": {
+   "sources": [
+    "703519"
+   ],
+   "cuts": [
+    [
+     2.375,
+     2.835
+    ]
+   ],
+   "edit": "stone on stone",
+   "sha256": "a49e38828dcec0c5074caa8175844d01f9aa7e03e3d8aa214c34b40eebb889a4"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/stone_03.flac": {
+   "sources": [
+    "703519"
+   ],
+   "cuts": [
+    [
+     2.88,
+     3.34
+    ]
+   ],
+   "edit": "stone on stone",
+   "sha256": "35f52aed860a7ee6b405906df9315da00bf876611daec46099eca78d38417938"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/stone_04.flac": {
+   "sources": [
+    "703519"
+   ],
+   "cuts": [
+    [
+     3.39,
+     3.85
+    ]
+   ],
+   "edit": "stone on stone",
+   "sha256": "8aa38794664a6a69bd4ca12b2570c501f61a768428b619d9afdb9c699a86f430"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/stone_05.flac": {
+   "sources": [
+    "703519"
+   ],
+   "cuts": [
+    [
+     3.91,
+     4.37
+    ]
+   ],
+   "edit": "stone on stone",
+   "sha256": "b08e3ca441ea085599eb17f6e71a78928a980bc8cac7d61a02c843677881eea2"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/stone_06.flac": {
+   "sources": [
+    "703519"
+   ],
+   "cuts": [
+    [
+     4.38,
+     4.84
+    ]
+   ],
+   "edit": "stone on stone",
+   "sha256": "744c058591af7fae59f42096a359a5da4ec12652a9a3da9aba30dfe6bc8dde57"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/stone_07.flac": {
+   "sources": [
+    "703519"
+   ],
+   "cuts": [
+    [
+     4.885,
+     5.345
+    ]
+   ],
+   "edit": "stone on stone",
+   "sha256": "30c3893d1637acea2cc5d1d89675ddaf0e7917ba7a61a8f7e5a7f7c4a195381d"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/stone_08.flac": {
+   "sources": [
+    "703519"
+   ],
+   "cuts": [
+    [
+     5.375,
+     5.835
+    ]
+   ],
+   "edit": "stone on stone",
+   "sha256": "c849914e5b5d2c91718b91ec29f3e96642c20e7e63f63c3ee2a7b2f886884a7b"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/stone_09.flac": {
+   "sources": [
+    "703519"
+   ],
+   "cuts": [
+    [
+     6.405,
+     6.865
+    ]
+   ],
+   "edit": "stone on stone",
+   "sha256": "37089dbcda0b64d7c03a61df6eec074242f7038d8625e293e3bc4c0fdc848479"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/stone_10.flac": {
+   "sources": [
+    "703519"
+   ],
+   "cuts": [
+    [
+     6.885,
+     7.345
+    ]
+   ],
+   "edit": "stone on stone",
+   "sha256": "9dbd8cee58e4995fea164a8f73d7cec3a760ec0edc8f281915e6afbe5aa87b8c"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/stone_11.flac": {
+   "sources": [
+    "703519"
+   ],
+   "cuts": [
+    [
+     7.37,
+     7.83
+    ]
+   ],
+   "edit": "stone on stone",
+   "sha256": "61c5d1e47cfbbafb59a7639239294463e7834cc71233f5398ed0aeb6fd5ea510"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/stone_12.flac": {
+   "sources": [
+    "703519"
+   ],
+   "cuts": [
+    [
+     7.875,
+     8.335
+    ]
+   ],
+   "edit": "stone on stone",
+   "sha256": "b01a88ec81614a11a5d91a93ab3c303808686926065de0db7475dd28bd50091a"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/stone_13.flac": {
+   "sources": [
+    "703519"
+   ],
+   "cuts": [
+    [
+     8.33,
+     8.79
+    ]
+   ],
+   "edit": "stone on stone",
+   "sha256": "e69a106bcc7de0b304305fea931a34288a0c7e0b7f3b2ad84be7e868c3a87008"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/stone_14.flac": {
+   "sources": [
+    "703519"
+   ],
+   "cuts": [
+    [
+     9.3,
+     9.76
+    ]
+   ],
+   "edit": "stone on stone",
+   "sha256": "9f270760f924e0210475a9f1801d4a222c77fbeb0cab2efd7b259241bda28c97"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/stone_15.flac": {
+   "sources": [
+    "268055"
+   ],
+   "cuts": [
+    [
+     0.235,
+     0.795
+    ]
+   ],
+   "edit": "two stone blocks",
+   "sha256": "2021cb4f75f2a1e0cc49b89d14a1ef7c9e2e378d5b76902360689c1c27f54d5d"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/stone_16.flac": {
+   "sources": [
+    "268055"
+   ],
+   "cuts": [
+    [
+     1.62,
+     2.18
+    ]
+   ],
+   "edit": "two stone blocks",
+   "sha256": "6aeec66fad1b37da42bc1ca200cc20138dadb436ff412829499015a23fe7ccf7"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/stone_17.flac": {
+   "sources": [
+    "268055"
+   ],
+   "cuts": [
+    [
+     2.965,
+     3.525
+    ]
+   ],
+   "edit": "two stone blocks",
+   "sha256": "9aff06bc5b8de02df149f4b4fe0241ade63a7f94f6bfc9c6d6fa3edb4e2c2c29"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/stone_18.flac": {
+   "sources": [
+    "268055"
+   ],
+   "cuts": [
+    [
+     5.425,
+     5.985
+    ]
+   ],
+   "edit": "two stone blocks",
+   "sha256": "9aa048fa8df6ab9d36abe206b6924a6595344e0ef2c235d858efbcc636de2a2d"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/stone_19.flac": {
+   "sources": [
+    "268055"
+   ],
+   "cuts": [
+    [
+     6.875,
+     7.435
+    ]
+   ],
+   "edit": "two stone blocks",
+   "sha256": "b3c99cc04270c07c29398ae3706772b368a3785ef22212912d6674ec14617a51"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/stone_20.flac": {
+   "sources": [
+    "268055"
+   ],
+   "cuts": [
+    [
+     10.145,
+     10.705
+    ]
+   ],
+   "edit": "two stone blocks",
+   "sha256": "d0d8465edabd13c36037f1eb5eb7286832d7a8b83a3340ba98702fc54a9c0c6a"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/stone_21.flac": {
+   "sources": [
+    "268055"
+   ],
+   "cuts": [
+    [
+     11.22,
+     11.78
+    ]
+   ],
+   "edit": "two stone blocks",
+   "sha256": "064861c8ac7c0cea85fd064e374b35e39a72f09f9e5eff0318abc643f22aaff8"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/stone_22.flac": {
+   "sources": [
+    "268055"
+   ],
+   "cuts": [
+    [
+     12.86,
+     13.42
+    ]
+   ],
+   "edit": "two stone blocks",
+   "sha256": "54e9ba1a94935dacf5006480ef1ac6c9323cc8f26795c7bc54deeab379701c47"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/stone_23.flac": {
+   "sources": [
+    "268055"
+   ],
+   "cuts": [
+    [
+     14.55,
+     15.11
+    ]
+   ],
+   "edit": "two stone blocks",
+   "sha256": "c3df852afe9156fbff81b3c46ce2f0ac21e7c28275117696d709afadc8440332"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/stone_24.flac": {
+   "sources": [
+    "268055"
+   ],
+   "cuts": [
+    [
+     17.57,
+     18.13
+    ]
+   ],
+   "edit": "two stone blocks",
+   "sha256": "bafac779cfda1a814af24b7ef2cf4127738b8a6a4a3f8609ee6b96789d854f69"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/stone_25.flac": {
+   "sources": [
+    "33940"
+   ],
+   "cuts": [
+    [
+     0.585,
+     1.095
+    ]
+   ],
+   "edit": "rocks",
+   "sha256": "d5c461ccc681a02be6063e160f3b090d7939f7c93fae8630eba3420f23f6ccce"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/wood_01.flac": {
+   "sources": [
+    "79391"
+   ],
+   "cuts": [
+    [
+     0.096,
+     0.5
+    ]
+   ],
+   "edit": "one hit on wood",
+   "sha256": "62fa4cabce0cdddb3ed7d049d5fae07ed4f0786db50c2b86c7b729e8cef964b9"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/wood_02.flac": {
+   "sources": [
+    "79391"
+   ],
+   "cuts": [
+    [
+     3.006,
+     3.41
+    ]
+   ],
+   "edit": "one hit on wood",
+   "sha256": "e19858ff8bb541704b55c46c146c69b67b2fc6d282a659ad52b59be1c7fb32dc"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/wood_03.flac": {
+   "sources": [
+    "79391"
+   ],
+   "cuts": [
+    [
+     4.686,
+     5.09
+    ]
+   ],
+   "edit": "one hit on wood",
+   "sha256": "b9382d82185131b012dd4e6b532371b433f5f1b544ad82061d732be18da2e7a8"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/wood_04.flac": {
+   "sources": [
+    "547414"
+   ],
+   "cuts": [
+    [
+     0.146,
+     0.55
+    ]
+   ],
+   "edit": "one hit on wood",
+   "sha256": "8d2c157f0dd321fdcda089b034b6d3b4186fede046493f996f3717d7c46aecdb"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/wood_05.flac": {
+   "sources": [
+    "679772"
+   ],
+   "cuts": [
+    [
+     3.206,
+     3.61
+    ]
+   ],
+   "edit": "one hit on a wooden board",
+   "sha256": "9b1eac211ca627b774179cf375de8004727d2f13124c3aa8738d7df6a5d4429c"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/wood_06.flac": {
+   "sources": [
+    "679772"
+   ],
+   "cuts": [
+    [
+     4.926,
+     5.33
+    ]
+   ],
+   "edit": "one hit on a wooden board",
+   "sha256": "f749c471bec54982407a430c96af79908e3f03aa1a04b3ae3af20920cc67e52e"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/wood_07.flac": {
+   "sources": [
+    "584942"
+   ],
+   "cuts": [
+    [
+     0.566,
+     0.87
+    ]
+   ],
+   "edit": "one knock on wood",
+   "sha256": "f2c048965775007266fcbf47bf4d4de0fc0e9cba1fcf8cdc8fb062b223bb38fc"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/wood_08.flac": {
+   "sources": [
+    "584942"
+   ],
+   "cuts": [
+    [
+     4.286,
+     4.59
+    ]
+   ],
+   "edit": "one knock on wood",
+   "sha256": "851c31c25b01acf176b4a4a3790e2b1872d270cb7aea4e90ab2d8e2a6dff5cc4"
+  },
+  "game-assets/sounds/1.0.0/clips/hits/wood_09.flac": {
+   "sources": [
+    "584942"
+   ],
+   "cuts": [
+    [
+     5.026,
+     5.33
+    ]
+   ],
+   "edit": "one knock on wood",
+   "sha256": "98e8b4f90d46d0f2d6ef4a5454f911597d58aa02b2270ed0077ffb7aa626da0c"
+  },
+  "game-assets/sounds/1.0.0/clips/life/dawn_01.mp3": {
+   "sources": [
+    "573080"
+   ],
+   "cuts": [
+    [
+     "573080",
+     81.2,
+     94.76
+    ],
+    [
+     "573080",
+     286.99,
+     298.1
+    ],
+    [
+     "573080",
+     190.29,
+     200.75
+    ],
+    [
+     "573080",
+     333.07,
+     343.87
+    ],
+    [
+     "573080",
+     259.37,
+     273.64
+    ]
+   ],
+   "edit": "birds at dawn",
+   "sha256": "87b37319948ef7485c9e75c42be90b1b8cc35a60c7e042a3e7be70e75bdb3da2"
+  },
+  "game-assets/sounds/1.0.0/clips/life/dawn_02.mp3": {
+   "sources": [
+    "573080"
+   ],
+   "cuts": [
+    [
+     "573080",
+     182.84,
+     193.47
+    ],
+    [
+     "573080",
+     440.59,
+     453.59
+    ],
+    [
+     "573080",
+     335.72,
+     349.87
+    ],
+    [
+     "573080",
+     249.01,
+     261.14
+    ],
+    [
+     "573080",
+     255.3,
+     265.31
+    ]
+   ],
+   "edit": "birds at dawn",
+   "sha256": "cef8093893436c0fc0ababb92f21395631f16e181ebcefb64ff70ef596ada37a"
+  },
+  "game-assets/sounds/1.0.0/clips/life/frogs_01.mp3": {
+   "sources": [
+    "402826"
+   ],
+   "cuts": [
+    [
+     "402826",
+     146.46,
+     155.42
+    ],
+    [
+     "402826",
+     141.21,
+     151.28
+    ],
+    [
+     "402826",
+     108.38,
+     116.65
+    ],
+    [
+     "402826",
+     166.04,
+     174.93
+    ],
+    [
+     "402826",
+     33.7,
+     46.12
+    ],
+    [
+     "402826",
+     44.3,
+     56.81
+    ]
+   ],
+   "edit": "frogs and insects at a pond",
+   "sha256": "f299fbdab68c837149d66075e83cf1385609792667d11edd82e2b244b142667a"
+  },
+  "game-assets/sounds/1.0.0/clips/life/insects_01.mp3": {
+   "sources": [
+    "384240"
+   ],
+   "cuts": [
+    [
+     "384240",
+     95.85,
+     110.73
+    ],
+    [
+     "384240",
+     104.8,
+     120.81
+    ]
+   ],
+   "edit": "grasshoppers and crickets",
+   "sha256": "6705fef34cc56c751dc1f1e069a440c5dddb2c61c9eb8807939018dceb366aba"
+  },
+  "game-assets/sounds/1.0.0/clips/scrapes/earth_01.mp3": {
+   "sources": [
+    "260130"
+   ],
+   "cuts": [
+    [
+     "260130",
+     4.7,
+     5.65
+    ],
+    [
+     "260130",
+     0.19,
+     1.14
+    ],
+    [
+     "260130",
+     3.41,
+     4.12
+    ],
+    [
+     "260130",
+     17.8,
+     18.14
+    ],
+    [
+     "260130",
+     24.31,
+     24.79
+    ],
+    [
+     "260130",
+     7.4,
+     7.88
+    ],
+    [
+     "260130",
+     16.66,
+     17.46
+    ],
+    [
+     "260130",
+     0.63,
+     1.17
+    ],
+    [
+     "260130",
+     24.34,
+     24.82
+    ],
+    [
+     "260130",
+     9.91,
+     10.68
+    ],
+    [
+     "260130",
+     2.66,
+     2.99
+    ],
+    [
+     "260130",
+     18.43,
+     18.78
+    ],
+    [
+     "260130",
+     0.25,
+     1.44
+    ],
+    [
+     "260130",
+     7.41,
+     7.88
+    ],
+    [
+     "260130",
+     12.85,
+     13.19
+    ],
+    [
+     "260130",
+     4.3,
+     5.88
+    ],
+    [
+     "260130",
+     23.08,
+     23.48
+    ],
+    [
+     "260130",
+     4.88,
+     5.69
+    ],
+    [
+     "260130",
+     8.95,
+     9.46
+    ],
+    [
+     "260130",
+     4.36,
+     5.46
+    ],
+    [
+     "260130",
+     0.32,
+     1.15
+    ],
+    [
+     "260130",
+     11.14,
+     11.85
+    ],
+    [
+     "260130",
+     24.32,
+     24.8
+    ],
+    [
+     "260130",
+     0.18,
+     1.75
+    ],
+    [
+     "260130",
+     5.1,
+     5.9
+    ],
+    [
+     "260130",
+     18.95,
+     19.57
+    ]
+   ],
+   "edit": "a hand dragged through dirt and leaves",
+   "sha256": "887665646d835a3168d1579c90c838bb393e9e70faf657a24cddef2543a05b7f"
+  },
+  "game-assets/sounds/1.0.0/clips/scrapes/metal_01.mp3": {
+   "sources": [
+    "545562"
+   ],
+   "cuts": [
+    [
+     "545562",
+     13.97,
+     14.57
+    ],
+    [
+     "545562",
+     10.26,
+     11.59
+    ],
+    [
+     "545562",
+     27.11,
+     28.16
+    ],
+    [
+     "545562",
+     30.29,
+     31.25
+    ],
+    [
+     "545562",
+     13.97,
+     14.58
+    ],
+    [
+     "545562",
+     27.1,
+     28.15
+    ],
+    [
+     "545562",
+     10.31,
+     11.57
+    ],
+    [
+     "545562",
+     30.31,
+     31.27
+    ],
+    [
+     "545562",
+     20.79,
+     21.39
+    ],
+    [
+     "545562",
+     10.26,
+     11.59
+    ],
+    [
+     "545562",
+     30.28,
+     31.25
+    ],
+    [
+     "545562",
+     10.27,
+     11.6
+    ],
+    [
+     "545562",
+     13.98,
+     14.58
+    ],
+    [
+     "545562",
+     27.1,
+     28.15
+    ],
+    [
+     "545562",
+     10.28,
+     11.61
+    ],
+    [
+     "545562",
+     30.31,
+     31.27
+    ],
+    [
+     "545562",
+     13.97,
+     14.57
+    ],
+    [
+     "545562",
+     20.79,
+     21.39
+    ]
+   ],
+   "edit": "metal dragged on stone and concrete",
+   "sha256": "a31a3103cff44a135ec67b0ac7ac6b515be0a91cc8b0e864746f90f8d35cd2c6"
+  },
+  "game-assets/sounds/1.0.0/clips/scrapes/stone_01.mp3": {
+   "sources": [
+    "738784"
+   ],
+   "cuts": [
+    [
+     "738784",
+     8.14,
+     8.98
+    ],
+    [
+     "738784",
+     2.26,
+     2.89
+    ],
+    [
+     "738784",
+     4.29,
+     5.47
+    ],
+    [
+     "738784",
+     22.2,
+     23.33
+    ],
+    [
+     "738784",
+     26.81,
+     27.49
+    ],
+    [
+     "738784",
+     11.28,
+     12.48
+    ],
+    [
+     "738784",
+     16.22,
+     17.34
+    ],
+    [
+     "738784",
+     2.28,
+     2.91
+    ],
+    [
+     "738784",
+     26.84,
+     27.52
+    ],
+    [
+     "738784",
+     11.25,
+     12.44
+    ],
+    [
+     "738784",
+     4.28,
+     5.46
+    ],
+    [
+     "738784",
+     22.18,
+     23.32
+    ],
+    [
+     "738784",
+     2.27,
+     2.9
+    ],
+    [
+     "738784",
+     4.3,
+     5.48
+    ],
+    [
+     "738784",
+     11.29,
+     12.48
+    ],
+    [
+     "738784",
+     16.22,
+     17.34
+    ],
+    [
+     "738784",
+     4.3,
+     5.48
+    ],
+    [
+     "738784",
+     22.21,
+     23.34
+    ]
+   ],
+   "edit": "stone dragged on stone",
+   "sha256": "daf430242af28b893c4b7f19f0c596f9d2a6d825a60f8fcdd2015760899691e8"
+  },
+  "game-assets/sounds/1.0.0/clips/scrapes/wood_01.mp3": {
+   "sources": [
+    "188204",
+    "377016"
+   ],
+   "cuts": [
+    [
+     "377016",
+     18.09,
+     20.15
+    ],
+    [
+     "377016",
+     2.21,
+     4.25
+    ],
+    [
+     "377016",
+     10.65,
+     13.26
+    ],
+    [
+     "188204",
+     16.56,
+     19.09
+    ],
+    [
+     "188204",
+     22.03,
+     23.48
+    ],
+    [
+     "188204",
+     1.17,
+     2.07
+    ],
+    [
+     "188204",
+     16.3,
+     18.52
+    ],
+    [
+     "377016",
+     2.9,
+     4.16
+    ]
+   ],
+   "edit": "wooden furniture dragged",
+   "sha256": "8e9238659ef3745fe48f4248dd999ddf2d3e4b32cd057e968837aa3cd92189bc"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/earth_01.flac": {
+   "sources": [
+    "231317"
+   ],
+   "cuts": [
+    [
+     0.35,
+     0.77
+    ]
+   ],
+   "edit": "one step on soft ground, noise removed",
+   "sha256": "eebe5ebdaf6b141bbe6dcad98b3c5f0464c5837b672dedf94c191a3e33435fd7"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/earth_02.flac": {
+   "sources": [
+    "231317"
+   ],
+   "cuts": [
+    [
+     1.0,
+     1.42
+    ]
+   ],
+   "edit": "one step on soft ground, noise removed",
+   "sha256": "6495b20f4ee4bc74330a5759dd371ea1616945e087b96093eb2842ee85094f4b"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/earth_03.flac": {
+   "sources": [
+    "231317"
+   ],
+   "cuts": [
+    [
+     1.7,
+     2.12
+    ]
+   ],
+   "edit": "one step on soft ground, noise removed",
+   "sha256": "febe59d7f3c8a546f09ed1b70cdf9c76d7309d6f8300bb9703e76941a7caa47b"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/earth_04.flac": {
+   "sources": [
+    "231317"
+   ],
+   "cuts": [
+    [
+     2.45,
+     2.87
+    ]
+   ],
+   "edit": "one step on soft ground, noise removed",
+   "sha256": "1d85eba5c3204c26564ba9f14bdc01f4a7e6f2c187505f37ea55e26fc8277338"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/earth_05.flac": {
+   "sources": [
+    "231317"
+   ],
+   "cuts": [
+    [
+     3.13,
+     3.55
+    ]
+   ],
+   "edit": "one step on soft ground, noise removed",
+   "sha256": "c60312d85095640b2bb0c4de286c25b1e2fc9e72eca0129e6690a0020455ba87"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/earth_06.flac": {
+   "sources": [
+    "231317"
+   ],
+   "cuts": [
+    [
+     3.94,
+     4.36
+    ]
+   ],
+   "edit": "one step on soft ground, noise removed",
+   "sha256": "5eb6f1b1f04d8790220ee333df57fb6b17cbfcefc8f1bc7de1b23f8d9081d90b"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/earth_07.flac": {
+   "sources": [
+    "231317"
+   ],
+   "cuts": [
+    [
+     4.65,
+     5.07
+    ]
+   ],
+   "edit": "one step on soft ground, noise removed",
+   "sha256": "0eaf4fed1e4f0bff07cbb9593b47e8a75c9297d135e231a4d3e465ac3cfddfba"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/earth_08.flac": {
+   "sources": [
+    "231317"
+   ],
+   "cuts": [
+    [
+     6.11,
+     6.53
+    ]
+   ],
+   "edit": "one step on soft ground, noise removed",
+   "sha256": "701154f683e410781b39a0e433bc6346534f0b72813406f666c86cb598937ae5"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/earth_09.flac": {
+   "sources": [
+    "231317"
+   ],
+   "cuts": [
+    [
+     6.82,
+     7.24
+    ]
+   ],
+   "edit": "one step on soft ground, noise removed",
+   "sha256": "ec7e558cd20d2dd253b5ca2ad8e69c5a6f33d106b9ac584ea8f9c2cb29856754"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/earth_10.flac": {
+   "sources": [
+    "231317"
+   ],
+   "cuts": [
+    [
+     7.51,
+     7.93
+    ]
+   ],
+   "edit": "one step on soft ground, noise removed",
+   "sha256": "24ec2a5a7b206c41053602c1e4f8bd0fb7e5cc66747314b50e47b7d92de2cbe4"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/earth_11.flac": {
+   "sources": [
+    "231317"
+   ],
+   "cuts": [
+    [
+     8.26,
+     8.68
+    ]
+   ],
+   "edit": "one step on soft ground, noise removed",
+   "sha256": "b095c0e6f561699c0b76a0722c724c07a81bfa8c76ca765ec43a789ce3e04c17"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/earth_12.flac": {
+   "sources": [
+    "231317"
+   ],
+   "cuts": [
+    [
+     9.01,
+     9.43
+    ]
+   ],
+   "edit": "one step on soft ground, noise removed",
+   "sha256": "453f3a1c77052c75b42b8da69114e4afbf796e639b9c58da9af04aec2b54cd21"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/earth_13.flac": {
+   "sources": [
+    "231317"
+   ],
+   "cuts": [
+    [
+     9.78,
+     10.2
+    ]
+   ],
+   "edit": "one step on soft ground, noise removed",
+   "sha256": "cf7c2e05f821f08df4b233cfab354b97fb0f7b8805c9cd843ae32e7012d2e18a"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/earth_14.flac": {
+   "sources": [
+    "231317"
+   ],
+   "cuts": [
+    [
+     10.46,
+     10.88
+    ]
+   ],
+   "edit": "one step on soft ground, noise removed",
+   "sha256": "bd545e3590056f07ffb303a01bf8cff3ae8bef96645cb2caacad7165981ba4be"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/earth_15.flac": {
+   "sources": [
+    "231317"
+   ],
+   "cuts": [
+    [
+     11.2,
+     11.62
+    ]
+   ],
+   "edit": "one step on soft ground, noise removed",
+   "sha256": "83a154fffddfe7fea02a86524df6cb8047e88447afb7b92666710ec2fedf52f7"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/earth_16.flac": {
+   "sources": [
+    "231317"
+   ],
+   "cuts": [
+    [
+     11.95,
+     12.37
+    ]
+   ],
+   "edit": "one step on soft ground, noise removed",
+   "sha256": "3da8c7ec2f560d061eabdf24d1725da08bdbe3fc586eb3471652630d5cb316e8"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/earth_17.flac": {
+   "sources": [
+    "231317"
+   ],
+   "cuts": [
+    [
+     12.74,
+     13.16
+    ]
+   ],
+   "edit": "one step on soft ground, noise removed",
+   "sha256": "0c6a0aa4032bb8e33283d658d7ee92b46671cd8cf6e86d524dc35505a3c491dd"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/earth_18.flac": {
+   "sources": [
+    "231317"
+   ],
+   "cuts": [
+    [
+     13.49,
+     13.91
+    ]
+   ],
+   "edit": "one step on soft ground, noise removed",
+   "sha256": "0321090d93831a1d3194d38725f4c7a12b8687f15b6279beab608b52832dec7a"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/grass_01.flac": {
+   "sources": [
+    "206030"
+   ],
+   "cuts": [
+    [
+     0.265,
+     0.765
+    ]
+   ],
+   "edit": "one step in grass",
+   "sha256": "c7ca2fb62759960d90ab1e410ebe42ef431c15e5d2f708eae4470da8d8f8e7f8"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/grass_02.flac": {
+   "sources": [
+    "206030"
+   ],
+   "cuts": [
+    [
+     1.77,
+     2.27
+    ]
+   ],
+   "edit": "one step in grass",
+   "sha256": "6302a5d53d20df1b56293d6766cdeb3766bc3c425dea3b346a31b20f9deb494b"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/grass_03.flac": {
+   "sources": [
+    "206030"
+   ],
+   "cuts": [
+    [
+     3.26,
+     3.76
+    ]
+   ],
+   "edit": "one step in grass",
+   "sha256": "23f65bea4f9f121940c7deff5e7dc32175455361efb3afea90d3dccfa4529d93"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/grass_04.flac": {
+   "sources": [
+    "206030"
+   ],
+   "cuts": [
+    [
+     4.82,
+     5.32
+    ]
+   ],
+   "edit": "one step in grass",
+   "sha256": "f34804784d3eb1ec302b472304f8c7a400c6a82da046b1982749e5ab1ef59a2f"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/grass_05.flac": {
+   "sources": [
+    "206030"
+   ],
+   "cuts": [
+    [
+     6.415,
+     6.915
+    ]
+   ],
+   "edit": "one step in grass",
+   "sha256": "a83100396e39263023d017ac80f38fae407c694717b8d2176149a2d18e0717c6"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/grass_06.flac": {
+   "sources": [
+    "206030"
+   ],
+   "cuts": [
+    [
+     7.805,
+     8.305
+    ]
+   ],
+   "edit": "one step in grass",
+   "sha256": "7c623472ac13e08384646975d2e5e854eca449a2b46109ab85f4faf90a126289"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/grass_07.flac": {
+   "sources": [
+    "206030"
+   ],
+   "cuts": [
+    [
+     9.425,
+     9.925
+    ]
+   ],
+   "edit": "one step in grass",
+   "sha256": "8c9eeffb2df83e377a6f8be85053984d8d47df976f99dcd46ab9ca5089982383"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/grass_08.flac": {
+   "sources": [
+    "206030"
+   ],
+   "cuts": [
+    [
+     11.475,
+     11.975
+    ]
+   ],
+   "edit": "one step in grass",
+   "sha256": "517a55170bd2436f8b30294cb9ef4fe172273055e4d26e7dab2dd089bfcac985"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/grass_09.flac": {
+   "sources": [
+    "206030"
+   ],
+   "cuts": [
+    [
+     13.14,
+     13.64
+    ]
+   ],
+   "edit": "one step in grass",
+   "sha256": "6a5f77a2c0cf8b058e2354b1c1d1a2f14cf346a396a50462487971abcafef956"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/grass_10.flac": {
+   "sources": [
+    "206030"
+   ],
+   "cuts": [
+    [
+     14.505,
+     15.005
+    ]
+   ],
+   "edit": "one step in grass",
+   "sha256": "46c2d7e0bcab87649250bdeb00521f6915f403dc0ac179597624c91e63493477"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/grass_11.flac": {
+   "sources": [
+    "206030"
+   ],
+   "cuts": [
+    [
+     16.14,
+     16.64
+    ]
+   ],
+   "edit": "one step in grass",
+   "sha256": "74c612f56c57e0d7ff91cbcfb75ad4723c161977e48634a84106ff784019e83f"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/grass_12.flac": {
+   "sources": [
+    "206030"
+   ],
+   "cuts": [
+    [
+     17.395,
+     17.895
+    ]
+   ],
+   "edit": "one step in grass",
+   "sha256": "8489cbd388551b91212b34e2a8221142752e2678b89838a09073b3c0f5bc157f"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/grass_13.flac": {
+   "sources": [
+    "206030"
+   ],
+   "cuts": [
+    [
+     19.12,
+     19.62
+    ]
+   ],
+   "edit": "one step in grass",
+   "sha256": "32ad10b14bfb73d1e3b846159ab1b27918f7a24b54c5255cc4374c1389bdd5bf"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/grass_14.flac": {
+   "sources": [
+    "206030"
+   ],
+   "cuts": [
+    [
+     20.425,
+     20.925
+    ]
+   ],
+   "edit": "one step in grass",
+   "sha256": "bf436830ed6446bee8e67cac5a322c6b5f3537ecd2d064623c1b038cf098378f"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/grass_15.flac": {
+   "sources": [
+    "206030"
+   ],
+   "cuts": [
+    [
+     22.715,
+     23.215
+    ]
+   ],
+   "edit": "one step in grass",
+   "sha256": "eb5ed9b219b220db3815002f4dff1441535d67eb893cf481fd1a89ce021bac8e"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/grass_16.flac": {
+   "sources": [
+    "206030"
+   ],
+   "cuts": [
+    [
+     24.28,
+     24.78
+    ]
+   ],
+   "edit": "one step in grass",
+   "sha256": "ae062f14f3623eb0725009dfdccc8376e6ffda3762e84d087f56c5a1477fc012"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/grass_17.flac": {
+   "sources": [
+    "206030"
+   ],
+   "cuts": [
+    [
+     25.44,
+     25.94
+    ]
+   ],
+   "edit": "one step in grass",
+   "sha256": "13a6c33e06fca6b4d569e91e3e6e4ecbd0d36d899ea199c500f24e2738d75934"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/grass_18.flac": {
+   "sources": [
+    "206030"
+   ],
+   "cuts": [
+    [
+     27.195,
+     27.695
+    ]
+   ],
+   "edit": "one step in grass",
+   "sha256": "b68aa79eafb9f081012bd10047a2bffb58610d5e94e883d081ea3f20ad368012"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/grass_19.flac": {
+   "sources": [
+    "206030"
+   ],
+   "cuts": [
+    [
+     28.48,
+     28.98
+    ]
+   ],
+   "edit": "one step in grass",
+   "sha256": "16d316599d405e16ff35e1477413624ea5ebfbcaea344590da977485cb29c7bd"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/grass_20.flac": {
+   "sources": [
+    "206030"
+   ],
+   "cuts": [
+    [
+     30.075,
+     30.575
+    ]
+   ],
+   "edit": "one step in grass",
+   "sha256": "3a7b3acea446ec4ef16ef8d312b0d651bd7ff4983a59b771d39c3bfb67284d69"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/grass_21.flac": {
+   "sources": [
+    "206030"
+   ],
+   "cuts": [
+    [
+     31.3,
+     31.8
+    ]
+   ],
+   "edit": "one step in grass",
+   "sha256": "cbfffca51c731831784b434f4d83bd2d85808eab3bbef6af1f274eedffa2ba56"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/grass_22.flac": {
+   "sources": [
+    "206030"
+   ],
+   "cuts": [
+    [
+     33.54,
+     34.04
+    ]
+   ],
+   "edit": "one step in grass",
+   "sha256": "fdf9aa3a3e0d8e16c8bcd093f91834657b92a575021890030edd465a0a168868"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/leaf_01.flac": {
+   "sources": [
+    "218305"
+   ],
+   "cuts": [
+    [
+     1.36,
+     1.88
+    ]
+   ],
+   "edit": "one step on leaf litter",
+   "sha256": "0d105d139e4459bd209d18d1ff1c7d4ce54f68224c719b0004e3f02f9ae7283a"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/leaf_02.flac": {
+   "sources": [
+    "218305"
+   ],
+   "cuts": [
+    [
+     1.98,
+     2.5
+    ]
+   ],
+   "edit": "one step on leaf litter",
+   "sha256": "b237e18587a0d0e79fd38582fe9dc171265a9571b5850db4cde85bd85a7bb557"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/leaf_03.flac": {
+   "sources": [
+    "218305"
+   ],
+   "cuts": [
+    [
+     4.1,
+     4.62
+    ]
+   ],
+   "edit": "one step on leaf litter",
+   "sha256": "eeb822dbcf64b8562febfcee7483eee96bf44387c7695d3ecb47b91bb2228e91"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/leaf_04.flac": {
+   "sources": [
+    "218305"
+   ],
+   "cuts": [
+    [
+     5.27,
+     5.79
+    ]
+   ],
+   "edit": "one step on leaf litter",
+   "sha256": "d83c052e689d8b2a53add43fa4d81546b148e6b4e358fe84dea29a557ee0ef68"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/leaf_05.flac": {
+   "sources": [
+    "218305"
+   ],
+   "cuts": [
+    [
+     6.28,
+     6.8
+    ]
+   ],
+   "edit": "one step on leaf litter",
+   "sha256": "fdc069159251d7398d4c9537c7d2e113bcbb232616bbf98bfd49b4b422956087"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/leaf_06.flac": {
+   "sources": [
+    "218305"
+   ],
+   "cuts": [
+    [
+     7.5,
+     8.02
+    ]
+   ],
+   "edit": "one step on leaf litter",
+   "sha256": "b5f0bfcc1f2714687db66563ebc16232d1ae905f74c147a09c5770afdb59e7df"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/leaf_07.flac": {
+   "sources": [
+    "218305"
+   ],
+   "cuts": [
+    [
+     9.66,
+     10.18
+    ]
+   ],
+   "edit": "one step on leaf litter",
+   "sha256": "6818b286ce8542134dd5de69cdb53d50d11342199a670a03757c32c5229a959c"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/leaf_08.flac": {
+   "sources": [
+    "218305"
+   ],
+   "cuts": [
+    [
+     11.11,
+     11.63
+    ]
+   ],
+   "edit": "one step on leaf litter",
+   "sha256": "7b989dfeb2b29c3e1e673fc7be40cc70f979194e441d95c8bc16054bf9f4c094"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/leaf_09.flac": {
+   "sources": [
+    "218305"
+   ],
+   "cuts": [
+    [
+     14.06,
+     14.58
+    ]
+   ],
+   "edit": "one step on leaf litter",
+   "sha256": "806cfb619120f2183b3caad7914012c5e13b6e953fe28300c1c602a2728262ed"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/leaf_10.flac": {
+   "sources": [
+    "218305"
+   ],
+   "cuts": [
+    [
+     15.92,
+     16.44
+    ]
+   ],
+   "edit": "one step on leaf litter",
+   "sha256": "08a258f8c0248f87739689b78265835b8ae7ca847cb06e90c8632cf5844e85ff"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/leaf_11.flac": {
+   "sources": [
+    "218305"
+   ],
+   "cuts": [
+    [
+     17.32,
+     17.84
+    ]
+   ],
+   "edit": "one step on leaf litter",
+   "sha256": "5f456532b42f4a28cd04d13d511dfb40d9bb38676ae1df7d39837fd4aeac3b54"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/leaf_12.flac": {
+   "sources": [
+    "218305"
+   ],
+   "cuts": [
+    [
+     18.61,
+     19.13
+    ]
+   ],
+   "edit": "one step on leaf litter",
+   "sha256": "b512c6c8c6ca0d81e63d1886dd03c48347c420337a9ba2aa808a925793f68457"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/leaf_13.flac": {
+   "sources": [
+    "218305"
+   ],
+   "cuts": [
+    [
+     19.4,
+     19.92
+    ]
+   ],
+   "edit": "one step on leaf litter",
+   "sha256": "958d897b9d3b4da408f6843f31a72a77f77bc15026add402b378129b53838dbf"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/leaf_14.flac": {
+   "sources": [
+    "218305"
+   ],
+   "cuts": [
+    [
+     19.99,
+     20.51
+    ]
+   ],
+   "edit": "one step on leaf litter",
+   "sha256": "b3da0245c6ab79c8501bb454b1c395064b071abcd5e33adf9ac175a72236b411"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/leaf_15.flac": {
+   "sources": [
+    "218305"
+   ],
+   "cuts": [
+    [
+     21.22,
+     21.74
+    ]
+   ],
+   "edit": "one step on leaf litter",
+   "sha256": "9580ef6282085b8eada992af412275ccfe0924da6c67a82e409f03deb7edcc98"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/leaf_16.flac": {
+   "sources": [
+    "218305"
+   ],
+   "cuts": [
+    [
+     22.9,
+     23.42
+    ]
+   ],
+   "edit": "one step on leaf litter",
+   "sha256": "09353c13bb3d19f45c4a1afb1a6a45218717beebd7da8f2ba5d847119dc4c4a9"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/leaf_17.flac": {
+   "sources": [
+    "218305"
+   ],
+   "cuts": [
+    [
+     25.41,
+     25.93
+    ]
+   ],
+   "edit": "one step on leaf litter",
+   "sha256": "9c66e4991725bccf7d9fb60923b276554310484563352cfbbe4b92eca1278ce6"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/leaf_18.flac": {
+   "sources": [
+    "218305"
+   ],
+   "cuts": [
+    [
+     26.68,
+     27.2
+    ]
+   ],
+   "edit": "one step on leaf litter",
+   "sha256": "bdb56ad06a65ae53231cb8054c3aa4f6311c8bf5e95779391c654f91a916e83e"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/leaf_19.flac": {
+   "sources": [
+    "218305"
+   ],
+   "cuts": [
+    [
+     27.94,
+     28.46
+    ]
+   ],
+   "edit": "one step on leaf litter",
+   "sha256": "b59c438a3abe34ff3bae9190022db780724eac90116d0dbb796dc2db1e0c1632"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/leaf_20.flac": {
+   "sources": [
+    "218305"
+   ],
+   "cuts": [
+    [
+     29.17,
+     29.69
+    ]
+   ],
+   "edit": "one step on leaf litter",
+   "sha256": "7e9583fe44b3c6d833d4d2255177d3e5e50114439ed48a1dc84ebe93cab8ae66"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/leaf_21.flac": {
+   "sources": [
+    "218305"
+   ],
+   "cuts": [
+    [
+     31.56,
+     32.08
+    ]
+   ],
+   "edit": "one step on leaf litter",
+   "sha256": "0a801708ae3d0023d688bb26454e3487101a6ae06c4ff4268b06e9677cf98007"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/leaf_22.flac": {
+   "sources": [
+    "218305"
+   ],
+   "cuts": [
+    [
+     33.81,
+     34.33
+    ]
+   ],
+   "edit": "one step on leaf litter",
+   "sha256": "98ba596e061165ce78917a753697e1b0a5335757c8437153665617a5762c8042"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/leaf_23.flac": {
+   "sources": [
+    "218305"
+   ],
+   "cuts": [
+    [
+     36.17,
+     36.69
+    ]
+   ],
+   "edit": "one step on leaf litter",
+   "sha256": "b1e65adb540c146a60343b7e74f4743b109151c682a8302f0fc443d3abca42fc"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/leaf_24.flac": {
+   "sources": [
+    "218305"
+   ],
+   "cuts": [
+    [
+     38.73,
+     39.25
+    ]
+   ],
+   "edit": "one step on leaf litter",
+   "sha256": "fb58ec65b2da0a6b475e57b6dec0c38edcd0ba32f5b7f1b391bec7c81aaadef8"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/leaf_25.flac": {
+   "sources": [
+    "218305"
+   ],
+   "cuts": [
+    [
+     40.7,
+     41.22
+    ]
+   ],
+   "edit": "one step on leaf litter",
+   "sha256": "fd106194d0f81d48a1a935fd8f99166521496c45a1201f338dfea0009acc2c4b"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/leaf_26.flac": {
+   "sources": [
+    "218305"
+   ],
+   "cuts": [
+    [
+     42.82,
+     43.34
+    ]
+   ],
+   "edit": "one step on leaf litter",
+   "sha256": "b27fad1d6bc32a2891b3afb87ac8b896a512ff56dc55e6bf79f8b080edf9ef46"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/leaf_27.flac": {
+   "sources": [
+    "218305"
+   ],
+   "cuts": [
+    [
+     45.22,
+     45.74
+    ]
+   ],
+   "edit": "one step on leaf litter",
+   "sha256": "ae306073a88482a3854499dfd6223f6d6b49b8048a89f41f1a564fc13847cc49"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/leaf_28.flac": {
+   "sources": [
+    "218305"
+   ],
+   "cuts": [
+    [
+     48.36,
+     48.88
+    ]
+   ],
+   "edit": "one step on leaf litter",
+   "sha256": "2f28dcb9d7fa0cb399e2ed502f4b53b3e1b2d2bd20847792e27a106dd81ba5ab"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/metal_01.flac": {
+   "sources": [
+    "669095"
+   ],
+   "cuts": [
+    [
+     0.395,
+     0.845
+    ]
+   ],
+   "edit": "one step on metal",
+   "sha256": "325276cf0787c8dd2ed6fb6600907cbb5bcf7ebe7b64af5a2e93e372188e086a"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/metal_02.flac": {
+   "sources": [
+    "669095"
+   ],
+   "cuts": [
+    [
+     0.97,
+     1.42
+    ]
+   ],
+   "edit": "one step on metal",
+   "sha256": "8af40e9e91acce164b5fa4c274bfb321f1d4c67914bb3edca5a8ba27c05bb7fb"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/metal_03.flac": {
+   "sources": [
+    "669095"
+   ],
+   "cuts": [
+    [
+     1.485,
+     1.935
+    ]
+   ],
+   "edit": "one step on metal",
+   "sha256": "7b72ac5955bbefb86c728c5b4b5ef39d8d838dc243d4387b08f799711e359092"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/metal_04.flac": {
+   "sources": [
+    "669095"
+   ],
+   "cuts": [
+    [
+     2.015,
+     2.465
+    ]
+   ],
+   "edit": "one step on metal",
+   "sha256": "5317495b3de71e3aed7e00e064974ba4638d42b51c6ce40f1ffd500a5b22b2fe"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/metal_05.flac": {
+   "sources": [
+    "669095"
+   ],
+   "cuts": [
+    [
+     2.575,
+     3.025
+    ]
+   ],
+   "edit": "one step on metal",
+   "sha256": "ad32b69f06003679c46c98687156f607101e96a36ef513e77055b1060ad2f34e"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/metal_06.flac": {
+   "sources": [
+    "669095"
+   ],
+   "cuts": [
+    [
+     3.065,
+     3.515
+    ]
+   ],
+   "edit": "one step on metal",
+   "sha256": "de721124290424dc77e4044434e2b84f8a766082191c0366324c86da45a13629"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/metal_07.flac": {
+   "sources": [
+    "669095"
+   ],
+   "cuts": [
+    [
+     4.02,
+     4.47
+    ]
+   ],
+   "edit": "one step on metal",
+   "sha256": "e8acc5f051b19e0b004930f07a502bd3118062514426c6c75ec77c92c219747b"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/metal_08.flac": {
+   "sources": [
+    "669095"
+   ],
+   "cuts": [
+    [
+     4.595,
+     5.045
+    ]
+   ],
+   "edit": "one step on metal",
+   "sha256": "9c4e6a4a04de7fc86f3f00c8dcb420c0106f14f5d0146e08f7d74cca2545e494"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/metal_09.flac": {
+   "sources": [
+    "669095"
+   ],
+   "cuts": [
+    [
+     5.145,
+     5.595
+    ]
+   ],
+   "edit": "one step on metal",
+   "sha256": "8b1a577b509029631affc542e85a5b69ffb3504b96d8fd1ac5b8bd6d98f109a4"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/metal_10.flac": {
+   "sources": [
+    "669095"
+   ],
+   "cuts": [
+    [
+     5.645,
+     6.095
+    ]
+   ],
+   "edit": "one step on metal",
+   "sha256": "1bd0d3e287386465d99e0d9176d631b01d433c9921405ae99078d7193a9a72fb"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/metal_11.flac": {
+   "sources": [
+    "669095"
+   ],
+   "cuts": [
+    [
+     6.21,
+     6.66
+    ]
+   ],
+   "edit": "one step on metal",
+   "sha256": "8725b0cb043e664ebcddaff83d21046cd20c166cd243ed1430867adef8419f54"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/metal_12.flac": {
+   "sources": [
+    "669095"
+   ],
+   "cuts": [
+    [
+     7.19,
+     7.64
+    ]
+   ],
+   "edit": "one step on metal",
+   "sha256": "1e07453a1b6bda97c2c06effed21abcf8839f8398abfb29203b890e7cc4944ef"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/metal_13.flac": {
+   "sources": [
+    "463666"
+   ],
+   "cuts": [
+    [
+     2.48,
+     2.93
+    ]
+   ],
+   "edit": "one step on metal",
+   "sha256": "071a9c6713f9c453e517692f79ca340225a13236bbbc6f6cc48ce5e8158c2371"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/metal_14.flac": {
+   "sources": [
+    "463666"
+   ],
+   "cuts": [
+    [
+     14.385,
+     14.835
+    ]
+   ],
+   "edit": "one step on metal",
+   "sha256": "e100c04876ed25578318f16cf38d2b172c176016e3cff393beb7a2c3076be6aa"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/metal_15.flac": {
+   "sources": [
+    "463666"
+   ],
+   "cuts": [
+    [
+     24.13,
+     24.58
+    ]
+   ],
+   "edit": "one step on metal",
+   "sha256": "4177ffe804f9c218b48d5ab51e9e821df7a39de335d9ee9d8d0653478ad73ef0"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/metal_16.flac": {
+   "sources": [
+    "463666"
+   ],
+   "cuts": [
+    [
+     36.685,
+     37.135
+    ]
+   ],
+   "edit": "one step on metal",
+   "sha256": "d96fdc4da0286762c86097fc575333b3aed38cb05e5e46415e64acd0a0592038"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/metal_17.flac": {
+   "sources": [
+    "463666"
+   ],
+   "cuts": [
+    [
+     46.89,
+     47.34
+    ]
+   ],
+   "edit": "one step on metal",
+   "sha256": "4a716ebec87f3a77da8fe82c2dcfa4727e5f00f96ba885f94b8baa76a8a61381"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/metal_18.flac": {
+   "sources": [
+    "463666"
+   ],
+   "cuts": [
+    [
+     59.505,
+     59.955
+    ]
+   ],
+   "edit": "one step on metal",
+   "sha256": "2aa7f2b753ffdc2e7f6de432ef02f2c17a6e3c809641c8d7558b3f36e055e6a0"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/metal_19.flac": {
+   "sources": [
+    "463666"
+   ],
+   "cuts": [
+    [
+     67.79,
+     68.24
+    ]
+   ],
+   "edit": "one step on metal",
+   "sha256": "c519a373d01860adf645f9566fb9b020e0a1bd9658112447ba8c2339a42ee2e4"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/metal_20.flac": {
+   "sources": [
+    "463666"
+   ],
+   "cuts": [
+    [
+     75.975,
+     76.425
+    ]
+   ],
+   "edit": "one step on metal",
+   "sha256": "d503ce3a40b0525e1d2ccc8d42a8fa12fe6179c83d0c3e1c34d0d93d12352e1e"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/metal_21.flac": {
+   "sources": [
+    "463666"
+   ],
+   "cuts": [
+    [
+     83.42,
+     83.87
+    ]
+   ],
+   "edit": "one step on metal",
+   "sha256": "b8fb4143042e4f8142dae7b4209fba27acb967eda674cb24f0700233748fe137"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/metal_22.flac": {
+   "sources": [
+    "463666"
+   ],
+   "cuts": [
+    [
+     88.635,
+     89.085
+    ]
+   ],
+   "edit": "one step on metal",
+   "sha256": "1dc2cf94b0bf55c033f17b33e1a78ddc52ec841e04b5d13d01b701a9f17f50f7"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/metal_23.flac": {
+   "sources": [
+    "463666"
+   ],
+   "cuts": [
+    [
+     94.37,
+     94.82
+    ]
+   ],
+   "edit": "one step on metal",
+   "sha256": "3bffa01adf3d3e4b9a0cdf541f8ba45e2e1fef1053cd297f33e974759c279d34"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/metal_24.flac": {
+   "sources": [
+    "463666"
+   ],
+   "cuts": [
+    [
+     99.465,
+     99.915
+    ]
+   ],
+   "edit": "one step on metal",
+   "sha256": "ea58e17a7898820db1359bfb5d8104a42b3460534f69343796e8969db360b0db"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/metal_25.flac": {
+   "sources": [
+    "463666"
+   ],
+   "cuts": [
+    [
+     104.76,
+     105.21
+    ]
+   ],
+   "edit": "one step on metal",
+   "sha256": "abe9732956b16f542dcfd66b3af63b4c454db29bf8b5db66cf6bb656baecb091"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/metal_26.flac": {
+   "sources": [
+    "463666"
+   ],
+   "cuts": [
+    [
+     110.365,
+     110.815
+    ]
+   ],
+   "edit": "one step on metal",
+   "sha256": "bb399fae312af76fc36e47a6da25e1cca9138270b5d35e6701f9191c8e6f1fc2"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/metal_27.flac": {
+   "sources": [
+    "463666"
+   ],
+   "cuts": [
+    [
+     118.23,
+     118.68
+    ]
+   ],
+   "edit": "one step on metal",
+   "sha256": "48fda2b5de407ebed013ecefcdeba3fede34f93bbfff916e9ab450c9b2b3bd4c"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/metal_28.flac": {
+   "sources": [
+    "463666"
+   ],
+   "cuts": [
+    [
+     126.63,
+     127.08
+    ]
+   ],
+   "edit": "one step on metal",
+   "sha256": "33c607c6776fb30c5d64648d27be46f4c5003d6356aca5509a6a7d3fb36107f3"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/mud_01.flac": {
+   "sources": [
+    "548384"
+   ],
+   "cuts": [
+    [
+     0.0,
+     0.43
+    ]
+   ],
+   "edit": "one step in mud",
+   "sha256": "294827e41bf4d3ea083b2b303fb2ce16b006c6a3dfc4549244dfebab6a940657"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/mud_02.flac": {
+   "sources": [
+    "548384"
+   ],
+   "cuts": [
+    [
+     1.01,
+     1.46
+    ]
+   ],
+   "edit": "one step in mud",
+   "sha256": "a17d0664543d7bdc4a3f04362f9f5abc1318a9970f518623be53290532b9273f"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/mud_03.flac": {
+   "sources": [
+    "548384"
+   ],
+   "cuts": [
+    [
+     2.08,
+     2.53
+    ]
+   ],
+   "edit": "one step in mud",
+   "sha256": "35472857686d79b8fcd6a64e37ba630fec2c24dd516bbb027a24f37f16d85397"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/mud_04.flac": {
+   "sources": [
+    "548384"
+   ],
+   "cuts": [
+    [
+     3.18,
+     3.63
+    ]
+   ],
+   "edit": "one step in mud",
+   "sha256": "212b87f58323c1bc731891eb6109a6b0aec8db9cffd95d51172c181b087df296"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/mud_05.flac": {
+   "sources": [
+    "548384"
+   ],
+   "cuts": [
+    [
+     4.2,
+     4.65
+    ]
+   ],
+   "edit": "one step in mud",
+   "sha256": "0a4705188219007d2e34f35f9894c0eef5cdae0caf30cee2079f5e7290ac588f"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/mud_06.flac": {
+   "sources": [
+    "548384"
+   ],
+   "cuts": [
+    [
+     5.81,
+     6.26
+    ]
+   ],
+   "edit": "one step in mud",
+   "sha256": "1b1a02cf32395010d7c198e2ea2bfe284e90c08c1809f6b9c982ef0541b15217"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/mud_07.flac": {
+   "sources": [
+    "548384"
+   ],
+   "cuts": [
+    [
+     6.71,
+     7.16
+    ]
+   ],
+   "edit": "one step in mud",
+   "sha256": "1cc3f3ad8e7931d5a736454b68f99553ca4a5b0f28c342250f86c8984236f87e"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/mud_08.flac": {
+   "sources": [
+    "548384"
+   ],
+   "cuts": [
+    [
+     7.68,
+     8.13
+    ]
+   ],
+   "edit": "one step in mud",
+   "sha256": "7e64b90aac94880b327765beb91db8701a5d211ea67406cb68078aac169ad246"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/mud_09.flac": {
+   "sources": [
+    "548384"
+   ],
+   "cuts": [
+    [
+     8.61,
+     9.06
+    ]
+   ],
+   "edit": "one step in mud",
+   "sha256": "c01586d731f62619bd5dc50706d3f75593c52b87f5454615dc1e2606357920e6"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/mud_10.flac": {
+   "sources": [
+    "548384"
+   ],
+   "cuts": [
+    [
+     9.47,
+     9.92
+    ]
+   ],
+   "edit": "one step in mud",
+   "sha256": "a87b06b843baabbe4477d251dbb4fbb794908c8cbe1446af35a1006696595d90"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/mud_11.flac": {
+   "sources": [
+    "770097"
+   ],
+   "cuts": [
+    [
+     2.79,
+     3.22
+    ]
+   ],
+   "edit": "one step in mud",
+   "sha256": "905e85a5609499a8ffa5a66d515f42bc8903a6760c11a6e748cba3ce1828f111"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/mud_12.flac": {
+   "sources": [
+    "770097"
+   ],
+   "cuts": [
+    [
+     4.59,
+     5.02
+    ]
+   ],
+   "edit": "one step in mud",
+   "sha256": "c6236eb6d4fdb65cc21f5115573ee78c1fe933a2b0ace38502c87eeba030d6c0"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/mud_13.flac": {
+   "sources": [
+    "770097"
+   ],
+   "cuts": [
+    [
+     6.91,
+     7.34
+    ]
+   ],
+   "edit": "one step in mud",
+   "sha256": "876e22f6b7da37f183b687a391addf2a8818fe8616d35c3b613e78e61ae914b2"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/mud_14.flac": {
+   "sources": [
+    "770097"
+   ],
+   "cuts": [
+    [
+     7.6,
+     8.03
+    ]
+   ],
+   "edit": "one step in mud",
+   "sha256": "3599b24ca4ec95d7cdcf59b99bf7057b6fa47418957960fdb02648f17ec99155"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/mud_15.flac": {
+   "sources": [
+    "770097"
+   ],
+   "cuts": [
+    [
+     17.92,
+     18.35
+    ]
+   ],
+   "edit": "one step in mud",
+   "sha256": "cfe8b16b8be0dfdd0f5b4bfdfee6b52f47a5ccfc43f6f289dd2c84f8a42b542b"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/mud_16.flac": {
+   "sources": [
+    "770097"
+   ],
+   "cuts": [
+    [
+     18.53,
+     18.96
+    ]
+   ],
+   "edit": "one step in mud",
+   "sha256": "7d82379b8629198025b8c2ff8a4d6ecc7c56a560db015a95ee8eb047477e7414"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/mud_17.flac": {
+   "sources": [
+    "770097"
+   ],
+   "cuts": [
+    [
+     19.1,
+     19.53
+    ]
+   ],
+   "edit": "one step in mud",
+   "sha256": "8b56c51b9e0d801fc1bfc8071c8c36a0ef44fc7f2629ae37d754d620ea0eb750"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/mud_18.flac": {
+   "sources": [
+    "770097"
+   ],
+   "cuts": [
+    [
+     19.94,
+     20.37
+    ]
+   ],
+   "edit": "one step in mud",
+   "sha256": "8b779c577dfec513abb9b05a8d849e1847dbc274b865c7636489844df06f7c50"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/mud_19.flac": {
+   "sources": [
+    "770097"
+   ],
+   "cuts": [
+    [
+     20.35,
+     20.78
+    ]
+   ],
+   "edit": "one step in mud",
+   "sha256": "550f1856aa94b5fa6a17ad3de5cad8f80f96ed0b170b366ab3d9c5e789a5ea15"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/mud_20.flac": {
+   "sources": [
+    "770097"
+   ],
+   "cuts": [
+    [
+     21.62,
+     22.05
+    ]
+   ],
+   "edit": "one step in mud",
+   "sha256": "86e035f7fdccabe9045f5bc34b9b62e38718924326e591fe1444df823017a666"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/mud_21.flac": {
+   "sources": [
+    "770097"
+   ],
+   "cuts": [
+    [
+     22.33,
+     22.76
+    ]
+   ],
+   "edit": "one step in mud",
+   "sha256": "382d4e7a7eb377fb51e1477785ae3afd19abd3ae3750d6cc5ae71310c489fa6e"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/puddle_01.flac": {
+   "sources": [
+    "531571"
+   ],
+   "cuts": [
+    [
+     1.015,
+     1.525
+    ]
+   ],
+   "edit": "one step in shallow water",
+   "sha256": "a0eacb67184435c43e1ef510849681fa593392c9a6d77edfd7b7727098170a4a"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/puddle_02.flac": {
+   "sources": [
+    "531571"
+   ],
+   "cuts": [
+    [
+     1.615,
+     2.125
+    ]
+   ],
+   "edit": "one step in shallow water",
+   "sha256": "2e39488a7dcadc56e14b69912ce22b7198f3e8698ade4734883a9a4117b6b8b0"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/puddle_03.flac": {
+   "sources": [
+    "531571"
+   ],
+   "cuts": [
+    [
+     2.385,
+     2.895
+    ]
+   ],
+   "edit": "one step in shallow water",
+   "sha256": "e16dab45295ed1b327ea96d6fda04c1b5ad64db6a2f4c25e425b7e6ce055d05c"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/puddle_04.flac": {
+   "sources": [
+    "531571"
+   ],
+   "cuts": [
+    [
+     3.06,
+     3.57
+    ]
+   ],
+   "edit": "one step in shallow water",
+   "sha256": "7a6e083ff9ff055a5f334538f50588a94e552ef6bf0efceb3bef1aabc131ef5c"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/puddle_05.flac": {
+   "sources": [
+    "531571"
+   ],
+   "cuts": [
+    [
+     3.82,
+     4.33
+    ]
+   ],
+   "edit": "one step in shallow water",
+   "sha256": "f3e5ecafc3fdc8e1638975c71405bd41b83f2c42eda8d33ae8d8fa9da8632d96"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/puddle_06.flac": {
+   "sources": [
+    "531571"
+   ],
+   "cuts": [
+    [
+     5.21,
+     5.72
+    ]
+   ],
+   "edit": "one step in shallow water",
+   "sha256": "8665cbf0a5f6f5a85435ea8f214165b72c3cbce3707e699316499a040655c640"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/puddle_07.flac": {
+   "sources": [
+    "531571"
+   ],
+   "cuts": [
+    [
+     5.625,
+     6.135
+    ]
+   ],
+   "edit": "one step in shallow water",
+   "sha256": "ee923887a3c8948e5499aa077edeced0effe42b9449c33a9ab2beb2191d01b3e"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/puddle_08.flac": {
+   "sources": [
+    "531571"
+   ],
+   "cuts": [
+    [
+     6.72,
+     7.23
+    ]
+   ],
+   "edit": "one step in shallow water",
+   "sha256": "147754490ecbf513814343f5dc17485f56008cdcc93fbe4cddd7f387467988cf"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/puddle_09.flac": {
+   "sources": [
+    "531571"
+   ],
+   "cuts": [
+    [
+     7.14,
+     7.65
+    ]
+   ],
+   "edit": "one step in shallow water",
+   "sha256": "646d5d97ec7a2aff1c498447dbcaccf8c06443af614f1ff0b4bb9d2fb3cbc723"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/puddle_10.flac": {
+   "sources": [
+    "531571"
+   ],
+   "cuts": [
+    [
+     7.9,
+     8.41
+    ]
+   ],
+   "edit": "one step in shallow water",
+   "sha256": "50ead80cc02385bd639aa4d3c725e1cda1d80741ca226b665ce6dda5791dbbe6"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/puddle_11.flac": {
+   "sources": [
+    "531571"
+   ],
+   "cuts": [
+    [
+     9.025,
+     9.535
+    ]
+   ],
+   "edit": "one step in shallow water",
+   "sha256": "db0eca6b28aec42f9a35f43a4ffb5381e8af68528bc943431dc9c2dde4c91646"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/puddle_12.flac": {
+   "sources": [
+    "531571"
+   ],
+   "cuts": [
+    [
+     9.655,
+     10.165
+    ]
+   ],
+   "edit": "one step in shallow water",
+   "sha256": "3ef36d4c0feaf9551d76cb473ae106b234f7dce62dd7b27cbd000a061892c926"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/puddle_13.flac": {
+   "sources": [
+    "531571"
+   ],
+   "cuts": [
+    [
+     10.425,
+     10.935
+    ]
+   ],
+   "edit": "one step in shallow water",
+   "sha256": "1ad26a4444dfd35a71c509e10e7b8957944465c5ad26d4a51aa9a256557e2477"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/puddle_14.flac": {
+   "sources": [
+    "531571"
+   ],
+   "cuts": [
+    [
+     11.355,
+     11.865
+    ]
+   ],
+   "edit": "one step in shallow water",
+   "sha256": "620c3ff06d83bc6951cb5ecf6a0189202f064c006c3084fa0efc74588d84e5ff"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/puddle_15.flac": {
+   "sources": [
+    "531571"
+   ],
+   "cuts": [
+    [
+     12.075,
+     12.585
+    ]
+   ],
+   "edit": "one step in shallow water",
+   "sha256": "6a559a55e95da15457fba37c2743f768056e62f71ea90fdbb8efa5867f78fec5"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/puddle_16.flac": {
+   "sources": [
+    "531571"
+   ],
+   "cuts": [
+    [
+     14.85,
+     15.36
+    ]
+   ],
+   "edit": "one step in shallow water",
+   "sha256": "7b7dbf0aaf8167403e5b62c78eff0787338397ab0f06a0d7ef86a539cdd0b35d"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/sand_01.flac": {
+   "sources": [
+    "74925"
+   ],
+   "cuts": [
+    [
+     3.015,
+     3.475
+    ]
+   ],
+   "edit": "one step in sand, noise removed",
+   "sha256": "48a776086e7461fe8ee1410f064cd03e589250e90967a05142d23cd16c91a03c"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/sand_02.flac": {
+   "sources": [
+    "74925"
+   ],
+   "cuts": [
+    [
+     3.705,
+     4.165
+    ]
+   ],
+   "edit": "one step in sand, noise removed",
+   "sha256": "5ea26de9ada1b6df08690b4a39728e94cc5cbfd079486b7a9917b2b73843a0b1"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/sand_03.flac": {
+   "sources": [
+    "74925"
+   ],
+   "cuts": [
+    [
+     4.075,
+     4.535
+    ]
+   ],
+   "edit": "one step in sand, noise removed",
+   "sha256": "05941f136681b12f4f259015c47806499ad2089b67415531c54a9e0a0e273d5a"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/sand_04.flac": {
+   "sources": [
+    "74925"
+   ],
+   "cuts": [
+    [
+     6.405,
+     6.865
+    ]
+   ],
+   "edit": "one step in sand, noise removed",
+   "sha256": "2d722f2661b4eeccfc9c2d83ffa58b4112e894ea32cb1a4857ae8f3fb38dec6c"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/stone_01.flac": {
+   "sources": [
+    "770085"
+   ],
+   "cuts": [
+    [
+     0.46,
+     0.79
+    ]
+   ],
+   "edit": "one step on rock, less thud and more grit",
+   "sha256": "53d1719b8585e9a57f5ca36e48e2686ad58a1bbbd30c6e70646e995a02c44715"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/stone_02.flac": {
+   "sources": [
+    "770085"
+   ],
+   "cuts": [
+    [
+     1.55,
+     1.88
+    ]
+   ],
+   "edit": "one step on rock, less thud and more grit",
+   "sha256": "ccd748fabe036a2cd70b992b9dca738cb21fcaf231a0a8588aaae9bcdb046c84"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/stone_03.flac": {
+   "sources": [
+    "770085"
+   ],
+   "cuts": [
+    [
+     2.66,
+     2.99
+    ]
+   ],
+   "edit": "one step on rock, less thud and more grit",
+   "sha256": "2a2d036649fe5de24e5de020cc8d7ac3a975d6f65e1e514235eb0d7da1691d79"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/stone_04.flac": {
+   "sources": [
+    "770085"
+   ],
+   "cuts": [
+    [
+     3.17,
+     3.5
+    ]
+   ],
+   "edit": "one step on rock, less thud and more grit",
+   "sha256": "8209ba5ea373354431272a8ac4833668807c56e973209b1e7c311a4fb066d3c0"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/stone_05.flac": {
+   "sources": [
+    "770085"
+   ],
+   "cuts": [
+    [
+     3.74,
+     4.07
+    ]
+   ],
+   "edit": "one step on rock, less thud and more grit",
+   "sha256": "14a2b7638b000e3724d6e128289b612bd320ebc0a8f3ece4615734c57ffe4c8d"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/stone_06.flac": {
+   "sources": [
+    "770085"
+   ],
+   "cuts": [
+    [
+     4.28,
+     4.61
+    ]
+   ],
+   "edit": "one step on rock, less thud and more grit",
+   "sha256": "3ffe7e8399a8239a2fa2f7cc74ee352d22773d7bb87ddeb22c92b6e58877562d"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/stone_07.flac": {
+   "sources": [
+    "770085"
+   ],
+   "cuts": [
+    [
+     4.84,
+     5.17
+    ]
+   ],
+   "edit": "one step on rock, less thud and more grit",
+   "sha256": "73848a7ecb3f4dd306dca2c48e5213266509d5e580171a9c34b26acc71b03ee5"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/stone_08.flac": {
+   "sources": [
+    "770085"
+   ],
+   "cuts": [
+    [
+     5.38,
+     5.71
+    ]
+   ],
+   "edit": "one step on rock, less thud and more grit",
+   "sha256": "1420d83ae05b37a63f91ab568928d678ebfede1cf0f57f2296825fe7f98ae628"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/stone_09.flac": {
+   "sources": [
+    "770085"
+   ],
+   "cuts": [
+    [
+     5.93,
+     6.26
+    ]
+   ],
+   "edit": "one step on rock, less thud and more grit",
+   "sha256": "3aec8605075fa2519357b0a894fae529cf64a8db3e02897ad51011da2dcecaeb"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/stone_10.flac": {
+   "sources": [
+    "770085"
+   ],
+   "cuts": [
+    [
+     6.47,
+     6.8
+    ]
+   ],
+   "edit": "one step on rock, less thud and more grit",
+   "sha256": "389f9ed70f6c9a82035460335a9d58f086b5605b74aa9013c4c7788db48a161b"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/stone_11.flac": {
+   "sources": [
+    "770085"
+   ],
+   "cuts": [
+    [
+     7.05,
+     7.38
+    ]
+   ],
+   "edit": "one step on rock, less thud and more grit",
+   "sha256": "4cec6ca55fc7a7b276a2e8ceebae5022772e6b3a71a27d65bf1f62f153c6408a"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/stone_12.flac": {
+   "sources": [
+    "770085"
+   ],
+   "cuts": [
+    [
+     15.57,
+     15.9
+    ]
+   ],
+   "edit": "one step on rock, less thud and more grit",
+   "sha256": "10a2fb1691550555a70fe7ef5bfc8dff455d1a2ed8b272fba48ae14d5cd00b64"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/stone_13.flac": {
+   "sources": [
+    "770085"
+   ],
+   "cuts": [
+    [
+     16.02,
+     16.35
+    ]
+   ],
+   "edit": "one step on rock, less thud and more grit",
+   "sha256": "e9c4de34553534a2a4d69a3bea0caf6570f8eaf892577464f700ee35ba402a05"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/stone_14.flac": {
+   "sources": [
+    "770085"
+   ],
+   "cuts": [
+    [
+     16.45,
+     16.78
+    ]
+   ],
+   "edit": "one step on rock, less thud and more grit",
+   "sha256": "7d996f34ce6bccad2ad023b34179191345836e90f74926c8af9a7bd12965180f"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/stone_15.flac": {
+   "sources": [
+    "770085"
+   ],
+   "cuts": [
+    [
+     17.26,
+     17.59
+    ]
+   ],
+   "edit": "one step on rock, less thud and more grit",
+   "sha256": "a0f8be5728e7023ea3ec008e894ca517ec23d37ae54a6d38f943fccfbf4c3747"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/stone_16.flac": {
+   "sources": [
+    "770085"
+   ],
+   "cuts": [
+    [
+     18.06,
+     18.39
+    ]
+   ],
+   "edit": "one step on rock, less thud and more grit",
+   "sha256": "04e656a7c6f8a7930ed1623f9c77050bca5237bd20fc05ae04eed25542f8f0ac"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/stone_17.flac": {
+   "sources": [
+    "521590"
+   ],
+   "cuts": [
+    [
+     0.08,
+     0.41
+    ]
+   ],
+   "edit": "one step on stone",
+   "sha256": "2080c98c58bc7e08b1e2d31799c901c217889bf5ec0708676c3227e88498f863"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/stone_18.flac": {
+   "sources": [
+    "521590"
+   ],
+   "cuts": [
+    [
+     0.68,
+     1.01
+    ]
+   ],
+   "edit": "one step on stone",
+   "sha256": "fcfb69c8da14177aabae0d5ad8e906656cde35631a627aaf5e413075b9433743"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/stone_19.flac": {
+   "sources": [
+    "521590"
+   ],
+   "cuts": [
+    [
+     1.24,
+     1.57
+    ]
+   ],
+   "edit": "one step on stone",
+   "sha256": "200ebe9d8c7a745491bbc5fd7f916224c6b49a59244f878fc5a2b0e415ed8839"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/stone_20.flac": {
+   "sources": [
+    "521590"
+   ],
+   "cuts": [
+    [
+     1.79,
+     2.12
+    ]
+   ],
+   "edit": "one step on stone",
+   "sha256": "1f857e41fa0436e60eb195b959e1fa5e9c3b7c51111d0e7117127d50c2185910"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/stone_21.flac": {
+   "sources": [
+    "521590"
+   ],
+   "cuts": [
+    [
+     2.38,
+     2.71
+    ]
+   ],
+   "edit": "one step on stone",
+   "sha256": "26d28ec182ca5fba8b498280483d81fbce4ba975e3c1e5a3571c4f06b41b3014"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wade_01.flac": {
+   "sources": [
+    "553863"
+   ],
+   "cuts": [
+    [
+     0.05,
+     0.92
+    ]
+   ],
+   "edit": "one step in deep water",
+   "sha256": "f911834db8e00494927061376a29bd66aa84e9307addbf6c0a397ab414cdc955"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wade_02.flac": {
+   "sources": [
+    "553863"
+   ],
+   "cuts": [
+    [
+     17.54,
+     18.41
+    ]
+   ],
+   "edit": "one step in deep water",
+   "sha256": "7e8d6a59270ea574b90f0c4cab00eba2bb31af63c18b59a697771cbce61cef03"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wade_03.flac": {
+   "sources": [
+    "553863"
+   ],
+   "cuts": [
+    [
+     34.415,
+     35.285
+    ]
+   ],
+   "edit": "one step in deep water",
+   "sha256": "a79e37fcc93aca52307fa23c893272c651b53e79fdb54d6d4f2e0578bee89d8f"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wade_04.flac": {
+   "sources": [
+    "553863"
+   ],
+   "cuts": [
+    [
+     51.75,
+     52.62
+    ]
+   ],
+   "edit": "one step in deep water",
+   "sha256": "9c93a3151676476329412f72df0da9f4fc3516665affbbe66cf046546d655f30"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wade_05.flac": {
+   "sources": [
+    "553863"
+   ],
+   "cuts": [
+    [
+     67.395,
+     68.265
+    ]
+   ],
+   "edit": "one step in deep water",
+   "sha256": "b00805882635ca95eee12ecc2c53afa56f399981d68ac0860db9807658c26137"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wade_06.flac": {
+   "sources": [
+    "553863"
+   ],
+   "cuts": [
+    [
+     83.89,
+     84.76
+    ]
+   ],
+   "edit": "one step in deep water",
+   "sha256": "0637ad238c936ba21f8346927936f162bd840b3e7d9ded1699388500a4b8aebd"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wade_07.flac": {
+   "sources": [
+    "553863"
+   ],
+   "cuts": [
+    [
+     101.23,
+     102.1
+    ]
+   ],
+   "edit": "one step in deep water",
+   "sha256": "c9ddd0658a289316d8f51ca023e96757b5bc0b231f310d4054db0d8bbd53647a"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wade_08.flac": {
+   "sources": [
+    "553863"
+   ],
+   "cuts": [
+    [
+     117.675,
+     118.545
+    ]
+   ],
+   "edit": "one step in deep water",
+   "sha256": "5ff071a0d8eca6665802f3ff817a615bff9a0ae62baa38788c398659cc9ddf09"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wade_09.flac": {
+   "sources": [
+    "553863"
+   ],
+   "cuts": [
+    [
+     136.63,
+     137.5
+    ]
+   ],
+   "edit": "one step in deep water",
+   "sha256": "00a22244cac6bbfeb327183d9e4df211f3970a94c63e926e71c5d567f3dc3d7f"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wade_10.flac": {
+   "sources": [
+    "553863"
+   ],
+   "cuts": [
+    [
+     157.17,
+     158.04
+    ]
+   ],
+   "edit": "one step in deep water",
+   "sha256": "bc87a77484001b7239504965b827d0ac4230368adfd4bccd6f5792df3f4d0e7f"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wade_11.flac": {
+   "sources": [
+    "553863"
+   ],
+   "cuts": [
+    [
+     178.325,
+     179.195
+    ]
+   ],
+   "edit": "one step in deep water",
+   "sha256": "e305d486ad5a66f74afbf73b105213215eedcc478ea0bf63f3658807d8a0f9bb"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wade_12.flac": {
+   "sources": [
+    "553863"
+   ],
+   "cuts": [
+    [
+     200.8,
+     201.67
+    ]
+   ],
+   "edit": "one step in deep water",
+   "sha256": "1827a06bc8ab905752e9eb1e789de65a6adcb706f4635c0d89669ded2cf84505"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wade_13.flac": {
+   "sources": [
+    "553863"
+   ],
+   "cuts": [
+    [
+     220.605,
+     221.475
+    ]
+   ],
+   "edit": "one step in deep water",
+   "sha256": "367a74cde354fcc089b04289bc4906fbf056d651a725616408268a3b857b9ac3"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wade_14.flac": {
+   "sources": [
+    "553863"
+   ],
+   "cuts": [
+    [
+     237.305,
+     238.175
+    ]
+   ],
+   "edit": "one step in deep water",
+   "sha256": "d9d712e7703c5e887f9e9c6a77c51e71ca2e0f2b47d30c63485f3d9f61d97875"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wet_01.flac": {
+   "sources": [
+    "334519"
+   ],
+   "cuts": [
+    [
+     0.44,
+     0.86
+    ]
+   ],
+   "edit": "one step on a wet path",
+   "sha256": "612242f3342c920adaddd6bf82dd890e56575ae24b0d8317baa65d177d6fec73"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wet_02.flac": {
+   "sources": [
+    "334519"
+   ],
+   "cuts": [
+    [
+     1.05,
+     1.47
+    ]
+   ],
+   "edit": "one step on a wet path",
+   "sha256": "531f82d8ac5406fd603997adb31cb570c1e7bd51ecb4051f3e8b93a52d356b8e"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wet_03.flac": {
+   "sources": [
+    "334519"
+   ],
+   "cuts": [
+    [
+     1.74,
+     2.16
+    ]
+   ],
+   "edit": "one step on a wet path",
+   "sha256": "e64545ced0ea51d7291dc1cc002dc4f9ad6fc781a40cd074633cf61013d2bced"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wet_04.flac": {
+   "sources": [
+    "334519"
+   ],
+   "cuts": [
+    [
+     2.18,
+     2.6
+    ]
+   ],
+   "edit": "one step on a wet path",
+   "sha256": "4602e9e12a8a913a029fb92c7d16ccd19614318e9b581036239ed1399493ed25"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wet_05.flac": {
+   "sources": [
+    "334519"
+   ],
+   "cuts": [
+    [
+     2.87,
+     3.29
+    ]
+   ],
+   "edit": "one step on a wet path",
+   "sha256": "efa12505424daf47bbf08edef1e7ec3ed3ebcd92aa485a1d388ccf6b3d64a940"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wet_06.flac": {
+   "sources": [
+    "334519"
+   ],
+   "cuts": [
+    [
+     3.67,
+     4.09
+    ]
+   ],
+   "edit": "one step on a wet path",
+   "sha256": "27cfc8f4ef08cbcef05cfb723d333e581e1960082913ffb7db902eb554b679cb"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wet_07.flac": {
+   "sources": [
+    "334519"
+   ],
+   "cuts": [
+    [
+     6.88,
+     7.3
+    ]
+   ],
+   "edit": "one step on a wet path",
+   "sha256": "b543476265b19503b403ab6ca119d8decf75332d5a9483abe8a53b30f8827580"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wet_08.flac": {
+   "sources": [
+    "334519"
+   ],
+   "cuts": [
+    [
+     7.46,
+     7.88
+    ]
+   ],
+   "edit": "one step on a wet path",
+   "sha256": "378e8f51ef091548a78c286b49d3a5bcbc64ba8630238499b2665621d2f855dd"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wet_09.flac": {
+   "sources": [
+    "334519"
+   ],
+   "cuts": [
+    [
+     8.75,
+     9.17
+    ]
+   ],
+   "edit": "one step on a wet path",
+   "sha256": "8645f03fc7260787b0578c4cb8be0dfd2ae1e4f0e8f43f65e3ac1c06a91d817e"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wet_10.flac": {
+   "sources": [
+    "334519"
+   ],
+   "cuts": [
+    [
+     9.35,
+     9.77
+    ]
+   ],
+   "edit": "one step on a wet path",
+   "sha256": "8ffe87ba2885d91deb889098c34a3773df55d536e8fc647356fd99a105f68166"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wet_11.flac": {
+   "sources": [
+    "334519"
+   ],
+   "cuts": [
+    [
+     10.61,
+     11.03
+    ]
+   ],
+   "edit": "one step on a wet path",
+   "sha256": "be6abd8b34dcb7f50d3bef39adaeb7f22cf3cad6a8e9c1dd2db3781cabb2aea8"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wet_12.flac": {
+   "sources": [
+    "334519"
+   ],
+   "cuts": [
+    [
+     11.24,
+     11.66
+    ]
+   ],
+   "edit": "one step on a wet path",
+   "sha256": "e378803f9c2fc43ba2b2ca8b7ec5ae0e3be3ca7889cd439a2e37fb5a057e1137"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wet_13.flac": {
+   "sources": [
+    "334519"
+   ],
+   "cuts": [
+    [
+     11.89,
+     12.31
+    ]
+   ],
+   "edit": "one step on a wet path",
+   "sha256": "bca363970bba4b39420aec74b3e81aee123bbb1058675f0169644e074bf89b7c"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wet_14.flac": {
+   "sources": [
+    "334519"
+   ],
+   "cuts": [
+    [
+     12.52,
+     12.94
+    ]
+   ],
+   "edit": "one step on a wet path",
+   "sha256": "2f5fccb8bac4b205c40615cc2d83b7c730353a2406116fbea11a3da6916cce68"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wet_15.flac": {
+   "sources": [
+    "334519"
+   ],
+   "cuts": [
+    [
+     13.82,
+     14.24
+    ]
+   ],
+   "edit": "one step on a wet path",
+   "sha256": "984aaf4a0228fc84e39323704229372cfcd858f01555e5b6d73d6e9ccbb26923"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wet_16.flac": {
+   "sources": [
+    "334519"
+   ],
+   "cuts": [
+    [
+     15.67,
+     16.09
+    ]
+   ],
+   "edit": "one step on a wet path",
+   "sha256": "35d566375d4aa25ebc19afc0b3ea23c49cb0298a8049976ea3924e78476945dd"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wet_17.flac": {
+   "sources": [
+    "334519"
+   ],
+   "cuts": [
+    [
+     16.91,
+     17.33
+    ]
+   ],
+   "edit": "one step on a wet path",
+   "sha256": "a0796d65eac5d0a13e4c7b4f6058fa8ce895c81a027d4580b78b99b1de1ada38"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wet_18.flac": {
+   "sources": [
+    "334519"
+   ],
+   "cuts": [
+    [
+     18.08,
+     18.5
+    ]
+   ],
+   "edit": "one step on a wet path",
+   "sha256": "deed608b528d10097194373cd8a53eee7026161b44cb5d0bffffa144dc69ed5f"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wet_19.flac": {
+   "sources": [
+    "334519"
+   ],
+   "cuts": [
+    [
+     18.71,
+     19.13
+    ]
+   ],
+   "edit": "one step on a wet path",
+   "sha256": "a6e553bbf8b54101a96be8394da1933bf3ad40c5b6bdd0041d5ced0edb00fbab"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wet_20.flac": {
+   "sources": [
+    "334519"
+   ],
+   "cuts": [
+    [
+     19.3,
+     19.72
+    ]
+   ],
+   "edit": "one step on a wet path",
+   "sha256": "dab7e2f831249ce9e423372e9aae6335dfa1285769f29065ca72b9aa3892dc85"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wet_21.flac": {
+   "sources": [
+    "334519"
+   ],
+   "cuts": [
+    [
+     20.59,
+     21.01
+    ]
+   ],
+   "edit": "one step on a wet path",
+   "sha256": "3ba4ea8a61966b22d040e34fcf8559fe49bfb7ba5971c5f0501bdd8c9cdac32d"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wet_22.flac": {
+   "sources": [
+    "334519"
+   ],
+   "cuts": [
+    [
+     21.83,
+     22.25
+    ]
+   ],
+   "edit": "one step on a wet path",
+   "sha256": "19c46f2fe1cc16995d74a2c4dd05c01ba371775bb6bc3efbbd848a15304f5a0b"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wet_23.flac": {
+   "sources": [
+    "334519"
+   ],
+   "cuts": [
+    [
+     23.07,
+     23.49
+    ]
+   ],
+   "edit": "one step on a wet path",
+   "sha256": "f5957c3db0b4195ab3af74e3fbccb94f34cf57e0d490fe8d4d0de6556451b961"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wood_01.flac": {
+   "sources": [
+    "273373"
+   ],
+   "cuts": [
+    [
+     1.11,
+     1.48
+    ]
+   ],
+   "edit": "one step on wood",
+   "sha256": "3f8c2dade2c4501d6c91ddc1439632ae384d31260667c1ffd581de94c864e92a"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wood_02.flac": {
+   "sources": [
+    "273373"
+   ],
+   "cuts": [
+    [
+     2.64,
+     3.01
+    ]
+   ],
+   "edit": "one step on wood",
+   "sha256": "fe663ebf394060c1cac4b8af25b4b35ea7ae397287672fbc728efcdaa6ed0977"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wood_03.flac": {
+   "sources": [
+    "273373"
+   ],
+   "cuts": [
+    [
+     4.19,
+     4.56
+    ]
+   ],
+   "edit": "one step on wood",
+   "sha256": "9e39ae7b33003b4abcdf23a38d7d674adc612a39a3883d59d94b9a91b3904848"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wood_04.flac": {
+   "sources": [
+    "273373"
+   ],
+   "cuts": [
+    [
+     5.615,
+     5.985
+    ]
+   ],
+   "edit": "one step on wood",
+   "sha256": "41e41d92301e57959a3ab92d9f90152625d3e1c482a9f9d1a17e5dc70170c328"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wood_05.flac": {
+   "sources": [
+    "273373"
+   ],
+   "cuts": [
+    [
+     7.085,
+     7.455
+    ]
+   ],
+   "edit": "one step on wood",
+   "sha256": "07ffef9fcb84ef24e318f39505ebc5f73c5af91c14b298172fb0d3c575d4e033"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wood_06.flac": {
+   "sources": [
+    "273373"
+   ],
+   "cuts": [
+    [
+     8.665,
+     9.035
+    ]
+   ],
+   "edit": "one step on wood",
+   "sha256": "f80347b3bb88ae05e08e90e2e102e52e6887a8d2a723a27ffd2c67115cdece09"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wood_07.flac": {
+   "sources": [
+    "273373"
+   ],
+   "cuts": [
+    [
+     10.03,
+     10.4
+    ]
+   ],
+   "edit": "one step on wood",
+   "sha256": "5aa20f1c5aba9b63ecb00c07d65376d6401349f8ecbb8a6635669a804b140d3f"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wood_08.flac": {
+   "sources": [
+    "273373"
+   ],
+   "cuts": [
+    [
+     11.6,
+     11.97
+    ]
+   ],
+   "edit": "one step on wood",
+   "sha256": "8c01fdefe65fc843eff715cd344a7fd7c722f53779cef135c029c31f89cbe8e5"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wood_09.flac": {
+   "sources": [
+    "273373"
+   ],
+   "cuts": [
+    [
+     13.095,
+     13.465
+    ]
+   ],
+   "edit": "one step on wood",
+   "sha256": "d9961d0dc362cbe02e0305c9f33f490178ed547fbf41421bdc55ea3ff0613ffa"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wood_10.flac": {
+   "sources": [
+    "273373"
+   ],
+   "cuts": [
+    [
+     14.535,
+     14.905
+    ]
+   ],
+   "edit": "one step on wood",
+   "sha256": "35f0a06766b76585e6ad63d11d52678ca5065bf5d11ddf1aa783e96382dc457b"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wood_11.flac": {
+   "sources": [
+    "273373"
+   ],
+   "cuts": [
+    [
+     16.065,
+     16.435
+    ]
+   ],
+   "edit": "one step on wood",
+   "sha256": "c887e533fe6005f67df033baeabda2d1623a17ed83c61e3793de65b25632fbb1"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wood_12.flac": {
+   "sources": [
+    "273373"
+   ],
+   "cuts": [
+    [
+     17.55,
+     17.92
+    ]
+   ],
+   "edit": "one step on wood",
+   "sha256": "940b3d38a20602fca3ef2ac0b3eae73e2324ab762d906b9c2ca4f1104c762d52"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wood_13.flac": {
+   "sources": [
+    "273373"
+   ],
+   "cuts": [
+    [
+     19.125,
+     19.495
+    ]
+   ],
+   "edit": "one step on wood",
+   "sha256": "c8f2efa2b2db4f76288d8bbe12e9e0959d062c8db4f3a93ef8f972dc5064ef20"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wood_14.flac": {
+   "sources": [
+    "273373"
+   ],
+   "cuts": [
+    [
+     20.71,
+     21.08
+    ]
+   ],
+   "edit": "one step on wood",
+   "sha256": "0dc5aa40581fee0cadc50f48b81da465a24d7780eef3778b55e41d5b7c2ea9d1"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wood_15.flac": {
+   "sources": [
+    "273373"
+   ],
+   "cuts": [
+    [
+     22.195,
+     22.565
+    ]
+   ],
+   "edit": "one step on wood",
+   "sha256": "dfbf62f31d384875c75a805f90781881ba7129fc59f11aa0874223910e5a35bd"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wood_16.flac": {
+   "sources": [
+    "273373"
+   ],
+   "cuts": [
+    [
+     23.765,
+     24.135
+    ]
+   ],
+   "edit": "one step on wood",
+   "sha256": "b0bf7e54150740bd1cc13dfba822667e26733fefe481ef89d129813e60a416ae"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wood_17.flac": {
+   "sources": [
+    "273373"
+   ],
+   "cuts": [
+    [
+     25.34,
+     25.71
+    ]
+   ],
+   "edit": "one step on wood",
+   "sha256": "154903f05a45cf80f46df321f98e2cb41c08f35561e2c169767990f35d18dcb7"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wood_18.flac": {
+   "sources": [
+    "273373"
+   ],
+   "cuts": [
+    [
+     26.765,
+     27.135
+    ]
+   ],
+   "edit": "one step on wood",
+   "sha256": "e14f62c54ab787b8b9b509531009de550a28cd4b3b159be4def824d60cd42856"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wood_19.flac": {
+   "sources": [
+    "273373"
+   ],
+   "cuts": [
+    [
+     28.395,
+     28.765
+    ]
+   ],
+   "edit": "one step on wood",
+   "sha256": "4513cf03bb78519b7e68cc0685b019c779aa0b543a350cba0414a22edb86cee3"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wood_20.flac": {
+   "sources": [
+    "273373"
+   ],
+   "cuts": [
+    [
+     29.985,
+     30.355
+    ]
+   ],
+   "edit": "one step on wood",
+   "sha256": "e57cb48dffbf516069ec18085443e5803314d6c9adf03d3525e7a87f86f90b6a"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wood_21.flac": {
+   "sources": [
+    "543685"
+   ],
+   "cuts": [
+    [
+     0.0,
+     0.355
+    ]
+   ],
+   "edit": "one step on wood",
+   "sha256": "b07c64d25603e39732805203157a68a83b98171d17873fe1d976c2b4b6c91a51"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wood_22.flac": {
+   "sources": [
+    "543685"
+   ],
+   "cuts": [
+    [
+     0.985,
+     1.355
+    ]
+   ],
+   "edit": "one step on wood",
+   "sha256": "76d159b2b9b853e19e7dc28453a90ed5e71961d6ab34398100e89e0d6019734d"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wood_23.flac": {
+   "sources": [
+    "543685"
+   ],
+   "cuts": [
+    [
+     3.27,
+     3.64
+    ]
+   ],
+   "edit": "one step on wood",
+   "sha256": "9c342cfe45a98ce14030aabc603c357b7d7d58ea2cc120236230b7093d199759"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wood_24.flac": {
+   "sources": [
+    "543685"
+   ],
+   "cuts": [
+    [
+     5.275,
+     5.645
+    ]
+   ],
+   "edit": "one step on wood",
+   "sha256": "6a51b2725bb44bb9fcb59767265a56a197b9a4d52e0e0305f5bef98a423352be"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wood_25.flac": {
+   "sources": [
+    "543685"
+   ],
+   "cuts": [
+    [
+     7.825,
+     8.195
+    ]
+   ],
+   "edit": "one step on wood",
+   "sha256": "17178325a0b6826c074b1c6ab76350c10ccafd2f6796d07fb285a56de3482796"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wood_26.flac": {
+   "sources": [
+    "543685"
+   ],
+   "cuts": [
+    [
+     10.405,
+     10.775
+    ]
+   ],
+   "edit": "one step on wood",
+   "sha256": "353bad3922e1fc675d9c9a87b9f18cebd4eec6249f5e49ed0fbfb463a046dcf7"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wood_27.flac": {
+   "sources": [
+    "543685"
+   ],
+   "cuts": [
+    [
+     11.235,
+     11.605
+    ]
+   ],
+   "edit": "one step on wood",
+   "sha256": "50bfc097b46315cd70b86aaafc9f16958e65bfd14867512bb0313656da5378a6"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wood_28.flac": {
+   "sources": [
+    "543685"
+   ],
+   "cuts": [
+    [
+     13.485,
+     13.855
+    ]
+   ],
+   "edit": "one step on wood",
+   "sha256": "309c7ed935c0f65d354ce573c819abddf299c346c1b776403e12bac52cd02243"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wood_29.flac": {
+   "sources": [
+    "543685"
+   ],
+   "cuts": [
+    [
+     15.795,
+     16.165
+    ]
+   ],
+   "edit": "one step on wood",
+   "sha256": "28c76e76d6a2037a670be48d84d4e2873eea33403f35483ce14da31d30c81f48"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wood_30.flac": {
+   "sources": [
+    "543685"
+   ],
+   "cuts": [
+    [
+     18.44,
+     18.81
+    ]
+   ],
+   "edit": "one step on wood",
+   "sha256": "c90575a890043115963dcb92b1fadba1d722421185729315ca4813d1cecb45da"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wood_31.flac": {
+   "sources": [
+    "543685"
+   ],
+   "cuts": [
+    [
+     21.235,
+     21.605
+    ]
+   ],
+   "edit": "one step on wood",
+   "sha256": "a4ab9583047580dda4664fe29a930b8dbd7c722f20a752854a5d8e8c809e54f8"
+  },
+  "game-assets/sounds/1.0.0/clips/steps/wood_32.flac": {
+   "sources": [
+    "543685"
+   ],
+   "cuts": [
+    [
+     23.03,
+     23.4
+    ]
+   ],
+   "edit": "one step on wood",
+   "sha256": "461f097cac4372a31161ba4822d7b9fa6cfe232ed2a141a71b87df34307f915a"
+  },
+  "game-assets/sounds/1.0.0/clips/water/below_01.mp3": {
+   "sources": [
+    "482167"
+   ],
+   "cuts": [
+    [
+     "482167",
+     32.88,
+     41.23
+    ],
+    [
+     "482167",
+     70.99,
+     78.29
+    ],
+    [
+     "482167",
+     73.25,
+     81.15
+    ],
+    [
+     "482167",
+     87.22,
+     99.66
+    ],
+    [
+     "482167",
+     97.27,
+     106.32
+    ],
+    [
+     "482167",
+     9.81,
+     18.92
+    ]
+   ],
+   "edit": "under water",
+   "sha256": "3a318c56ab4ba6e9c1d8104fda88a02cc32df8208c1f589131c2531c4538603d"
+  },
+  "game-assets/sounds/1.0.0/clips/water/brook_01.mp3": {
+   "sources": [
+    "370870"
+   ],
+   "cuts": [
+    [
+     "370870",
+     7.84,
+     15.33
+    ],
+    [
+     "370870",
+     21.8,
+     28.2
+    ],
+    [
+     "370870",
+     8.48,
+     15.69
+    ],
+    [
+     "370870",
+     4.07,
+     9.29
+    ],
+    [
+     "370870",
+     16.69,
+     21.2
+    ],
+    [
+     "370870",
+     21.73,
+     27.19
+    ],
+    [
+     "370870",
+     17.4,
+     23.44
+    ]
+   ],
+   "edit": "creek burbling close by",
+   "sha256": "3e05178fa6813f0572d451cdb6d9580cec3fd6cf7d439de8b2e457c0790e99cf"
+  },
+  "game-assets/sounds/1.0.0/clips/water/drip_01.flac": {
+   "sources": [
+    "269343"
+   ],
+   "cuts": [
+    [
+     0.087,
+     0.44
+    ]
+   ],
+   "edit": "one water drop",
+   "sha256": "7ea5f8d1fea643b62aba51231813afb6b3523deb415638ea26310fad3c55759f"
+  },
+  "game-assets/sounds/1.0.0/clips/water/drip_02.flac": {
+   "sources": [
+    "269343"
+   ],
+   "cuts": [
+    [
+     1.527,
+     1.88
+    ]
+   ],
+   "edit": "one water drop",
+   "sha256": "9264691499666ba9de918a18d5cb50b05447f716656e6116adf9d1794748be3e"
+  },
+  "game-assets/sounds/1.0.0/clips/water/drip_03.flac": {
+   "sources": [
+    "269343"
+   ],
+   "cuts": [
+    [
+     4.277,
+     4.63
+    ]
+   ],
+   "edit": "one water drop",
+   "sha256": "603000cc7859fe52a7b615843143827bf8bcdbcf057ee90399d8a9a0553499b6"
+  },
+  "game-assets/sounds/1.0.0/clips/water/drip_04.flac": {
+   "sources": [
+    "269343"
+   ],
+   "cuts": [
+    [
+     7.137,
+     7.49
+    ]
+   ],
+   "edit": "one water drop",
+   "sha256": "2bbc47879c9c7dba1fef5695c27691e73606899f352e81bad785197f9a5a7ab3"
+  },
+  "game-assets/sounds/1.0.0/clips/water/drip_05.flac": {
+   "sources": [
+    "269343"
+   ],
+   "cuts": [
+    [
+     8.547,
+     8.9
+    ]
+   ],
+   "edit": "one water drop",
+   "sha256": "364dd4fe34566fa4e309a8fc37ea5231b61e28a989f53e12a47a3d8c67964aa4"
+  },
+  "game-assets/sounds/1.0.0/clips/water/drip_06.flac": {
+   "sources": [
+    "269343"
+   ],
+   "cuts": [
+    [
+     11.267,
+     11.62
+    ]
+   ],
+   "edit": "one water drop",
+   "sha256": "1e97fdb798e820aed2f83f96786c46174f49a1adcb78d828da9e7aa11c65f44c"
+  },
+  "game-assets/sounds/1.0.0/clips/water/drip_07.flac": {
+   "sources": [
+    "269343"
+   ],
+   "cuts": [
+    [
+     12.667,
+     13.02
+    ]
+   ],
+   "edit": "one water drop",
+   "sha256": "8b04561e79145832f84e55d5c7de23cb2a0e539353546ad92053684d8a1b68d0"
+  },
+  "game-assets/sounds/1.0.0/clips/water/drip_08.flac": {
+   "sources": [
+    "269343"
+   ],
+   "cuts": [
+    [
+     13.917,
+     14.27
+    ]
+   ],
+   "edit": "one water drop",
+   "sha256": "3d07f3682694550f8ba9aa16fc2dfac9ca404404561d0a93de1988052a9d79e0"
+  },
+  "game-assets/sounds/1.0.0/clips/water/drip_09.flac": {
+   "sources": [
+    "269343"
+   ],
+   "cuts": [
+    [
+     15.157,
+     15.51
+    ]
+   ],
+   "edit": "one water drop",
+   "sha256": "4015f47f0ca9e825769f88ddeed78cf451beca6a3a6b85fcfe96f4475b3e7b1a"
+  },
+  "game-assets/sounds/1.0.0/clips/water/drip_10.flac": {
+   "sources": [
+    "269343"
+   ],
+   "cuts": [
+    [
+     16.317,
+     16.67
+    ]
+   ],
+   "edit": "one water drop",
+   "sha256": "e0ad90457873fa9470c0c5a0f7323b66813d1687338c55ea928dd4a47c8f425f"
+  },
+  "game-assets/sounds/1.0.0/clips/water/drip_11.flac": {
+   "sources": [
+    "269343"
+   ],
+   "cuts": [
+    [
+     17.397,
+     17.75
+    ]
+   ],
+   "edit": "one water drop",
+   "sha256": "f8b04493233de53c6c1a715be93284282f0d84bfcf8e3292da913289e5d91223"
+  },
+  "game-assets/sounds/1.0.0/clips/water/plunge_01.flac": {
+   "sources": [
+    "280219"
+   ],
+   "cuts": [
+    [
+     0.265,
+     2.965
+    ]
+   ],
+   "edit": "a jump into water",
+   "sha256": "115581eac62831cfcba4ea5c27888920bfd8f6150f7c8bcd4e830c75f8890486"
+  },
+  "game-assets/sounds/1.0.0/clips/water/river_01.mp3": {
+   "sources": [
+    "437060"
+   ],
+   "cuts": [
+    [
+     "437060",
+     46.58,
+     54.62
+    ],
+    [
+     "437060",
+     7.16,
+     14.41
+    ],
+    [
+     "437060",
+     4.12,
+     10.66
+    ],
+    [
+     "437060",
+     20.94,
+     28.04
+    ],
+    [
+     "437060",
+     52.25,
+     58.77
+    ],
+    [
+     "437060",
+     27.85,
+     34.07
+    ],
+    [
+     "437060",
+     42.57,
+     52.23
+    ]
+   ],
+   "edit": "river over stones",
+   "sha256": "ca75120d84d709a6056435f48a46d3115e37b931d029980e9fbf2161ef167da8"
+  },
+  "game-assets/sounds/1.0.0/clips/water/river_02.mp3": {
+   "sources": [
+    "437060"
+   ],
+   "cuts": [
+    [
+     "437060",
+     1.6,
+     7.99
+    ],
+    [
+     "437060",
+     49.49,
+     55.63
+    ],
+    [
+     "437060",
+     38.98,
+     46.09
+    ],
+    [
+     "437060",
+     29.42,
+     35.58
+    ],
+    [
+     "437060",
+     9.37,
+     19.2
+    ],
+    [
+     "437060",
+     3.64,
+     11.55
+    ],
+    [
+     "437060",
+     8.42,
+     15.86
+    ]
+   ],
+   "edit": "river over stones",
+   "sha256": "284c4d6baeaac51f1f9b8db48efc5d9afce75c45749dfe5891e43a45a37c765b"
+  },
+  "game-assets/sounds/1.0.0/clips/water/splash_01.flac": {
+   "sources": [
+    "434978"
+   ],
+   "cuts": [
+    [
+     0.15,
+     1.5
+    ]
+   ],
+   "edit": "splash",
+   "sha256": "65810ee089f7e14c014f6f3d3bca7845c10693515feb12d92fcc8f4c28e1f656"
+  },
+  "game-assets/sounds/1.0.0/clips/water/splash_02.flac": {
+   "sources": [
+    "434978"
+   ],
+   "cuts": [
+    [
+     3.29,
+     4.64
+    ]
+   ],
+   "edit": "splash",
+   "sha256": "5031888b75eea7ee75b8b8b5f5c94a7c016342b030aebb2a2c1a18bf9c594467"
+  },
+  "game-assets/sounds/1.0.0/clips/water/splash_03.flac": {
+   "sources": [
+    "524524"
+   ],
+   "cuts": [
+    [
+     0.525,
+     1.575
+    ]
+   ],
+   "edit": "splash in a lake",
+   "sha256": "433c8c40a88954d72087de6744fbab841bfeb2655835323ef30b12cf166c5629"
+  },
+  "game-assets/sounds/1.0.0/clips/water/splash_04.flac": {
+   "sources": [
+    "524524"
+   ],
+   "cuts": [
+    [
+     1.4,
+     2.45
+    ]
+   ],
+   "edit": "splash in a lake",
+   "sha256": "6ad379602caf72163e8a079a0c5e2f45ab438e132e8ad3730d3e67c8e2f58798"
+  },
+  "game-assets/sounds/1.0.0/clips/water/splash_05.flac": {
+   "sources": [
+    "524524"
+   ],
+   "cuts": [
+    [
+     3.57,
+     4.62
+    ]
+   ],
+   "edit": "splash in a lake",
+   "sha256": "152914072ace21d61f869fbb40a2041d9bb1d6b2195461b01564ea376d5fefd4"
+  },
+  "game-assets/sounds/1.0.0/clips/water/splash_06.flac": {
+   "sources": [
+    "524524"
+   ],
+   "cuts": [
+    [
+     4.31,
+     5.36
+    ]
+   ],
+   "edit": "splash in a lake",
+   "sha256": "e005f7c8578c7e883cd57e17e5580c56fd778e7c40985a7098573b836e8a66db"
+  },
+  "game-assets/sounds/1.0.0/clips/water/splash_07.flac": {
+   "sources": [
+    "524524"
+   ],
+   "cuts": [
+    [
+     5.8,
+     6.85
+    ]
+   ],
+   "edit": "splash in a lake",
+   "sha256": "3a61de074f87387f85cf70855e02a23a9cbd8f020e6203974fd297fae08383bd"
+  },
+  "game-assets/sounds/1.0.0/clips/water/splash_08.flac": {
+   "sources": [
+    "524524"
+   ],
+   "cuts": [
+    [
+     7.955,
+     9.005
+    ]
+   ],
+   "edit": "splash in a lake",
+   "sha256": "57834d76169eee8a79b18e9d2dc1b0febe4ab98198aac7a6279fa17166b20b4f"
+  },
+  "game-assets/sounds/1.0.0/clips/water/splash_09.flac": {
+   "sources": [
+    "524524"
+   ],
+   "cuts": [
+    [
+     8.845,
+     9.895
+    ]
+   ],
+   "edit": "splash in a lake",
+   "sha256": "a304864e05bf9978a35d67ab6b4ab9ba812f085d5c773e6c7bce4f54dd7e5ac8"
+  },
+  "game-assets/sounds/1.0.0/clips/water/splash_10.flac": {
+   "sources": [
+    "524524"
+   ],
+   "cuts": [
+    [
+     10.49,
+     11.54
+    ]
+   ],
+   "edit": "splash in a lake",
+   "sha256": "bebbaa92167a14ee52e2aca83846a4be9ff191343552ba1f9b5e86219294a32e"
+  },
+  "game-assets/sounds/1.0.0/clips/water/splash_11.flac": {
+   "sources": [
+    "524524"
+   ],
+   "cuts": [
+    [
+     12.12,
+     13.17
+    ]
+   ],
+   "edit": "splash in a lake",
+   "sha256": "c316821ebf8502c0340420b6a378fccd8dd0eef86842b3bab9b3e568232349d3"
+  },
+  "game-assets/sounds/1.0.0/clips/weather/air_01.mp3": {
+   "sources": [
+    "714976"
+   ],
+   "cuts": [
+    [
+     "714976",
+     171.26,
+     178.24
+    ],
+    [
+     "714976",
+     180.82,
+     186.81
+    ],
+    [
+     "714976",
+     171.59,
+     180.13
+    ],
+    [
+     "714976",
+     109.51,
+     117.56
+    ],
+    [
+     "714976",
+     132.04,
+     139.77
+    ]
+   ],
+   "edit": "low air of a cave",
+   "sha256": "0dd61bea965a7f0ace1e2e00252c3c241f9c528681692686168c10615275619d"
+  },
+  "game-assets/sounds/1.0.0/clips/weather/gust_01.mp3": {
+   "sources": [
+    "714976"
+   ],
+   "cuts": [
+    [
+     "714976",
+     108.57,
+     115.92
+    ],
+    [
+     "714976",
+     203.4,
+     210.67
+    ],
+    [
+     "714976",
+     171.58,
+     176.45
+    ],
+    [
+     "714976",
+     111.88,
+     116.63
+    ],
+    [
+     "714976",
+     182.74,
+     187.5
+    ],
+    [
+     "714976",
+     169.28,
+     175.28
+    ],
+    [
+     "714976",
+     131.75,
+     138.32
+    ],
+    [
+     "714976",
+     114.92,
+     118.82
+    ],
+    [
+     "714976",
+     131.38,
+     139.63
+    ]
+   ],
+   "edit": "gusty wind",
+   "sha256": "e26af631220fb12177f86fccaf71d9ee2b0d1b8c0902243675deb4f56740d806"
+  },
+  "game-assets/sounds/1.0.0/clips/weather/heavy_01.mp3": {
+   "sources": [
+    "393560"
+   ],
+   "cuts": [
+    [
+     "393560",
+     28.21,
+     35.79
+    ],
+    [
+     "393560",
+     245.88,
+     250.77
+    ],
+    [
+     "393560",
+     63.14,
+     71.1
+    ],
+    [
+     "393560",
+     60.3,
+     64.62
+    ],
+    [
+     "393560",
+     252.7,
+     257.02
+    ],
+    [
+     "393560",
+     67.11,
+     74.54
+    ],
+    [
+     "393560",
+     59.31,
+     66.13
+    ],
+    [
+     "393560",
+     254.38,
+     261.72
+    ]
+   ],
+   "edit": "steady rain, single hits softened",
+   "sha256": "e55429468328b87824ffbec5005ca5dfce2d8bba4e8c92d3631cf6d11cedc386"
+  },
+  "game-assets/sounds/1.0.0/clips/weather/heavy_02.mp3": {
+   "sources": [
+    "393560"
+   ],
+   "cuts": [
+    [
+     "393560",
+     260.44,
+     267.94
+    ],
+    [
+     "393560",
+     248.83,
+     253.06
+    ],
+    [
+     "393560",
+     252.25,
+     259.51
+    ],
+    [
+     "393560",
+     257.85,
+     263.15
+    ],
+    [
+     "393560",
+     60.48,
+     66.23
+    ],
+    [
+     "393560",
+     23.66,
+     30.41
+    ],
+    [
+     "393560",
+     256.41,
+     262.24
+    ],
+    [
+     "393560",
+     69.14,
+     75.24
+    ]
+   ],
+   "edit": "steady rain, single hits softened",
+   "sha256": "b25a125bfd6b3995a54edf98e0a90a04cf26340f1c8095f21c70936d11cbacbb"
+  },
+  "game-assets/sounds/1.0.0/clips/weather/leaves_01.mp3": {
+   "sources": [
+    "117884",
+    "384240"
+   ],
+   "cuts": [
+    [
+     "384240",
+     6.18,
+     12.96
+    ],
+    [
+     "384240",
+     15.76,
+     20.99
+    ],
+    [
+     "384240",
+     31.0,
+     37.11
+    ],
+    [
+     "117884",
+     2.86,
+     7.83
+    ],
+    [
+     "384240",
+     125.6,
+     132.01
+    ],
+    [
+     "384240",
+     133.85,
+     139.67
+    ],
+    [
+     "384240",
+     12.96,
+     17.36
+    ],
+    [
+     "117884",
+     6.6,
+     11.08
+    ],
+    [
+     "384240",
+     30.73,
+     35.83
+    ]
+   ],
+   "edit": "leaves moving in light wind",
+   "sha256": "b6317ff8b4fe012cce67a0afda1b07c1df506aad6c20b9a98b81d0449994f81f"
+  },
+  "game-assets/sounds/1.0.0/clips/weather/leaves_02.mp3": {
+   "sources": [
+    "117884",
+    "384240"
+   ],
+   "cuts": [
+    [
+     "117884",
+     20.39,
+     27.41
+    ],
+    [
+     "384240",
+     152.43,
+     159.31
+    ],
+    [
+     "117884",
+     15.72,
+     22.43
+    ],
+    [
+     "384240",
+     128.09,
+     132.28
+    ],
+    [
+     "384240",
+     138.1,
+     145.62
+    ],
+    [
+     "384240",
+     14.43,
+     20.28
+    ],
+    [
+     "384240",
+     36.63,
+     42.79
+    ]
+   ],
+   "edit": "leaves moving in light wind",
+   "sha256": "a2c36f16139fc7446b4fc216f91ffa63af94d689235696aba91fd84e330eac37"
+  },
+  "game-assets/sounds/1.0.0/clips/weather/rain_01.mp3": {
+   "sources": [
+    "512334"
+   ],
+   "cuts": [
+    [
+     "512334",
+     98.77,
+     105.75
+    ],
+    [
+     "512334",
+     28.12,
+     33.91
+    ],
+    [
+     "512334",
+     84.76,
+     91.02
+    ],
+    [
+     "512334",
+     22.71,
+     27.98
+    ],
+    [
+     "512334",
+     100.85,
+     108.01
+    ],
+    [
+     "512334",
+     39.7,
+     44.91
+    ],
+    [
+     "512334",
+     66.95,
+     73.91
+    ],
+    [
+     "512334",
+     61.39,
+     66.62
+    ]
+   ],
+   "edit": "light rain on leaves",
+   "sha256": "446c6b7a188436e2d3f4f0d7407d7ac88aea8d8df67bfc62c574306763282d7f"
+  },
+  "game-assets/sounds/1.0.0/clips/weather/rain_02.mp3": {
+   "sources": [
+    "512334"
+   ],
+   "cuts": [
+    [
+     "512334",
+     89.12,
+     95.54
+    ],
+    [
+     "512334",
+     101.44,
+     107.88
+    ],
+    [
+     "512334",
+     54.28,
+     60.5
+    ],
+    [
+     "512334",
+     66.77,
+     72.03
+    ],
+    [
+     "512334",
+     84.29,
+     90.33
+    ],
+    [
+     "512334",
+     106.08,
+     110.2
+    ],
+    [
+     "512334",
+     67.85,
+     71.83
+    ],
+    [
+     "512334",
+     99.3,
+     104.53
+    ],
+    [
+     "512334",
+     19.16,
+     25.82
+    ]
+   ],
+   "edit": "light rain on leaves",
+   "sha256": "0f2d3c50ca22716c76124fd01350ee1f42ea04edd1b2d815b31b5dbbee16c6a3"
+  },
+  "game-assets/sounds/1.0.0/clips/weather/thunder_far_01.flac": {
+   "sources": [
+    "393560"
+   ],
+   "cuts": [
+    [
+     43.2,
+     53.7
+    ]
+   ],
+   "edit": "one thunder roll",
+   "sha256": "da39e69803edc87b44a9afd7b2ab7d3475bf351819f7fe4d0ef411fd6dc404bb"
+  },
+  "game-assets/sounds/1.0.0/clips/weather/thunder_far_02.flac": {
+   "sources": [
+    "393560"
+   ],
+   "cuts": [
+    [
+     142.6,
+     153.1
+    ]
+   ],
+   "edit": "one thunder roll",
+   "sha256": "17a2a8b38e4caa77d37a155b3e6ee591664f42f65910af16eda6c6cdd8516f6e"
+  },
+  "game-assets/sounds/1.0.0/clips/weather/thunder_far_03.flac": {
+   "sources": [
+    "393560"
+   ],
+   "cuts": [
+    [
+     164.5,
+     175.0
+    ]
+   ],
+   "edit": "one thunder roll",
+   "sha256": "574f9db0665ec44c14b56f66a6f45d438d289048fa68291ffaa4079628814db6"
+  },
+  "game-assets/sounds/1.0.0/clips/weather/thunder_far_04.flac": {
+   "sources": [
+    "393560"
+   ],
+   "cuts": [
+    [
+     269.5,
+     280.0
+    ]
+   ],
+   "edit": "one thunder roll",
+   "sha256": "d10c6a19db14cc7bb0118af460cc40a7d3b8a538a9a1a440348949ef78483386"
+  },
+  "game-assets/sounds/1.0.0/clips/weather/thunder_far_05.flac": {
+   "sources": [
+    "523400"
+   ],
+   "cuts": [
+    [
+     52.6,
+     63.6
+    ]
+   ],
+   "edit": "one thunder roll",
+   "sha256": "562ce073687ebe4b7fc8b99925cd644d0bb6e472376c30b48cd9d4239e1a7141"
+  },
+  "game-assets/sounds/1.0.0/clips/weather/thunder_near_01.flac": {
+   "sources": [
+    "523400"
+   ],
+   "cuts": [
+    [
+     25.3,
+     35.3
+    ]
+   ],
+   "edit": "one thunder roll",
+   "sha256": "c14409ac6d44e66d152fb6caad166ae27afd7d152c9a9b8a9ec38b40bc7038a2"
+  },
+  "game-assets/sounds/1.0.0/clips/weather/thunder_near_02.flac": {
+   "sources": [
+    "523400"
+   ],
+   "cuts": [
+    [
+     94.8,
+     104.8
+    ]
+   ],
+   "edit": "one thunder roll",
+   "sha256": "f4a87199791624ca07c55be01792fb5d951f9188284a72ace40bbd51ed2fe008"
+  },
+  "game-assets/sounds/1.0.0/clips/weather/wind_01.mp3": {
+   "sources": [
+    "134095"
+   ],
+   "cuts": [
+    [
+     "134095",
+     70.37,
+     74.84
+    ],
+    [
+     "134095",
+     26.33,
+     30.98
+    ],
+    [
+     "134095",
+     67.92,
+     73.84
+    ],
+    [
+     "134095",
+     55.35,
+     57.5
+    ],
+    [
+     "134095",
+     67.57,
+     73.42
+    ],
+    [
+     "134095",
+     26.31,
+     30.96
+    ],
+    [
+     "134095",
+     72.2,
+     75.37
+    ],
+    [
+     "134095",
+     65.53,
+     69.22
+    ],
+    [
+     "134095",
+     68.4,
+     73.76
+    ],
+    [
+     "134095",
+     66.25,
+     70.43
+    ],
+    [
+     "134095",
+     68.62,
+     72.19
+    ],
+    [
+     "134095",
+     26.34,
+     30.99
+    ]
+   ],
+   "edit": "wind in tall trees",
+   "sha256": "967cbddefab4eb1382597b922b3fa9bbd1d56472ff72f10ede85f1c85539a885"
+  },
+  "game-assets/sounds/1.0.0/clips/weather/wind_02.mp3": {
+   "sources": [
+    "134095"
+   ],
+   "cuts": [
+    [
+     "134095",
+     26.67,
+     30.5
+    ],
+    [
+     "134095",
+     55.33,
+     57.48
+    ],
+    [
+     "134095",
+     78.7,
+     84.48
+    ],
+    [
+     "134095",
+     81.31,
+     85.37
+    ],
+    [
+     "134095",
+     78.53,
+     82.5
+    ],
+    [
+     "134095",
+     69.01,
+     72.42
+    ],
+    [
+     "134095",
+     27.08,
+     30.32
+    ],
+    [
+     "134095",
+     79.8,
+     84.8
+    ],
+    [
+     "134095",
+     26.32,
+     30.97
+    ],
+    [
+     "134095",
+     70.67,
+     75.56
+    ],
+    [
+     "134095",
+     78.8,
+     82.85
+    ],
+    [
+     "134095",
+     68.88,
+     71.96
+    ],
+    [
+     "134095",
+     79.35,
+     85.1
+    ]
+   ],
+   "edit": "wind in tall trees",
+   "sha256": "2a1869832c1508aad59b9a872aeae4df70581820c26b326b1b6449a08f4d53cd"
+  }
+ }
+}

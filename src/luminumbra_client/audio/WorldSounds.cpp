@@ -23,6 +23,8 @@ enum Bed : std::uint64_t {
     kLeaves,
     kShore,
     kAir,
+    kWindSide,                  // and the next one
+    kRainRound = kWindSide + 2, // and the next two
 };
 
 constexpr std::uint64_t kStrikeSalt = 0x53;
@@ -51,7 +53,14 @@ constexpr float kFullWindMps = 20.0f;
 constexpr float kFarThunderM = 1'500.0f;
 constexpr float kUpwindM = 10.0f;
 constexpr float kOpeningM = 6.0f;
-constexpr float kQuietestShare = 0.01f;
+// Open wind is mostly heard from where it blows, the rest from both sides behind.
+constexpr float kUpwindPart = 0.4f;
+constexpr float kWindSideTurn = 1.92f; // 110 degrees
+// Rain falls all around: this many places on a circle, a little above the ear.
+constexpr std::size_t kRainPlaces = 4;
+constexpr float kRainRoundM = 8.0f;
+constexpr float kRainAboveM = 3.0f;
+constexpr float kQuietestShare = 0.003f;
 constexpr float kSmoulderHeat = 0.05f;
 
 std::uint64_t BodyId(std::uint64_t salt, const body::BodySoundId& id) {
@@ -389,15 +398,31 @@ std::vector<WorldSound> SurroundingSounds(const ListenerPlace& place,
             out.push_back(Lasting(Named(event, at, strength, rain), key));
             out.back().state.gain_db = 10.0f * std::log10(part);
         };
-    glm::vec3 upwind = place.position;
-    if (speed > 1e-3f)
-        upwind -= glm::vec3(weather.wind_mps.x, 0.0f, weather.wind_mps.y) * (kUpwindM / speed);
-    share("wind_open", kWindOpen, open, upwind, wind);
+    const glm::vec2 from =
+        speed > 1e-3f ? weather.wind_mps * (-kUpwindM / speed) : glm::vec2(0.0f, kUpwindM);
+    const auto wind_at = [&](float turn) {
+        const float c = std::cos(turn);
+        const float s = std::sin(turn);
+        return place.position + glm::vec3(c * from.x - s * from.y, 0.0f, s * from.x + c * from.y);
+    };
+    const float side = 0.5f * (1.0f - kUpwindPart);
+    share("wind_open", kWindOpen, open * kUpwindPart, wind_at(0.0f), wind);
+    share("wind_open", kWindSide, open * side, wind_at(kWindSideTurn), wind);
+    share("wind_open", Bed{kWindSide + 1}, open * side, wind_at(-kWindSideTurn), wind);
     // Under cover, weather is outside: it comes through the opening, or from all around
     // where there is none on any one side.
     const glm::vec3 opening = place.position + place.opening * kOpeningM;
     share("wind_sheltered", kWindSheltered, 1.0f - open, opening, wind);
-    share("rain_open", kRainOpen, open, place.position, rain);
+    for (std::size_t i = 0; i < kRainPlaces; ++i) {
+        const float angle = (static_cast<float>(i) + 0.5f) * glm::half_pi<float>();
+        const glm::vec3 round(
+            std::cos(angle) * kRainRoundM, kRainAboveM, std::sin(angle) * kRainRoundM);
+        share("rain_open",
+              i == 0 ? kRainOpen : Bed{kRainRound + i - 1},
+              open / static_cast<float>(kRainPlaces),
+              place.position + round,
+              rain);
+    }
     share("rain_sheltered", kRainSheltered, 1.0f - open, opening, rain);
     if (tree && wind > 0.0f)
         out.push_back(
