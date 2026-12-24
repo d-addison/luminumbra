@@ -2165,7 +2165,7 @@ TEST(RenderSmokeTest, RenderHealthGateEmitsAnalysisArtifact) {
         header.find("RenderResourceRegistryStats") != std::string::npos &&
         header.find("get_resource_registry_stats") != std::string::npos &&
         source.find("empty_after_shutdown") != std::string::npos &&
-        source.find("using PassGl::label_gl_object;") != std::string::npos;
+        source.find("using Rhi::Gl::label_gl_object;") != std::string::npos;
     const auto textures =
         ReadSourceFile(SourceRoot() / "src/luminumbra_client/rendering/rhi/gl/SceneTextures.cpp");
     const bool terrain_materials_present =
@@ -4097,6 +4097,16 @@ TEST(RenderSmokeTest, TaauKeepsHistoryOnSlopesUnderJitterAndRejectsNewSurfaces) 
     glDeleteProgram(program);
 }
 
+// The rotation code reserved for ambient dust.
+constexpr int kAmbientDustRotation = -128;
+
+// The last four InstanceRecord bytes, read by the shader as one word: atlas layer,
+// snorm8 rotation and unorm8 streak.
+void SetParticleTail(GLuint layer, int rotation_code = 0, GLuint streak = 0) {
+    glVertexAttribI1ui(3,
+                       layer | (static_cast<GLuint>(rotation_code) & 0xFFu) << 16 | streak << 24);
+}
+
 TEST(RenderSmokeTest, ReversedDepthSoftParticlesFadeAgainstGeometry) {
     HiddenGlContext context;
     ASSERT_TRUE(context.ready()) << context.error();
@@ -4110,10 +4120,7 @@ TEST(RenderSmokeTest, ReversedDepthSoftParticlesFadeAgainstGeometry) {
     glVertexAttrib3f(0, 0, 0, -30);
     glVertexAttrib1f(1, 60);
     glVertexAttrib4f(2, 1, 1, 1, 1);
-    glVertexAttribI1ui(3, 0);
-    glVertexAttribI1i(6, 0);
-    glVertexAttrib1f(4, 0);
-    glVertexAttrib1f(5, 0);
+    SetParticleTail(0);
     glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
     glUseProgram(program);
     const auto projection =
@@ -4142,7 +4149,7 @@ TEST(RenderSmokeTest, ReversedDepthSoftParticlesFadeAgainstGeometry) {
     EXPECT_FLOAT_EQ(alpha(29), 0.0f);
     EXPECT_NEAR(alpha(0), 1.0f, 0.001f) << "cleared sky must not fade particles";
     // The render-only ambient tag must not glow against sky or survive far away.
-    glVertexAttribI1i(6, -128);
+    SetParticleTail(0, kAmbientDustRotation);
     EXPECT_FLOAT_EQ(alpha(0), 0.0f);
     EXPECT_FLOAT_EQ(alpha(32), 0.0f);
     glVertexAttrib3f(0, 0, 0, -3);
@@ -4161,18 +4168,16 @@ TEST(RenderSmokeTest, ReversedDepthSoftParticlesFadeAgainstGeometry) {
     glVertexAttrib3f(0, 0, 0, -14);
     glVertexAttrib1f(1, 28);
     EXPECT_NEAR(-alpha(32), 0.5f, 0.001f) << "dust fades continuously with camera distance";
-    glVertexAttribI1i(6, 0);
     for (GLuint layer : {0u, 1u, 2u, 3u, 4u, 65535u}) {
-        glVertexAttribI1ui(3, layer);
+        SetParticleTail(layer);
         EXPECT_GT(alpha(0), 0.0f) << "only ambient dust is suppressed over sky: " << layer;
     }
     // Every ordinary rotation code, including both endpoints, keeps authored
     // layer 3 emissive over sky and distant geometry.
-    glVertexAttribI1ui(3, 3);
     glVertexAttrib3f(0, 0, 0, -30);
     glVertexAttrib1f(1, 60);
     for (GLint rotation : {-127, -1, 0, 1, 127}) {
-        glVertexAttribI1i(6, rotation);
+        SetParticleTail(3, rotation);
         EXPECT_NEAR(alpha(0), 1.0f, 0.001f);
         EXPECT_NEAR(alpha(30.75f), 0.5f, 0.001f);
         EXPECT_FLOAT_EQ(alpha(29), 0.0f);
@@ -4182,15 +4187,14 @@ TEST(RenderSmokeTest, ReversedDepthSoftParticlesFadeAgainstGeometry) {
     // Read both axes through the centre of a side-on precipitation billboard.
     // A quarter turn puts its vertical profile on the probe's single scanline.
     glVertexAttrib1f(1, 11.25f); // six pixel radius at 30 m
-    glVertexAttribI1i(6, 0);
     const auto profile = [&](const char* file, float rotation) {
         const auto emitter =
             nlohmann::json::parse(ReadTextFile(SourceRoot() / "data/common/particles" / file));
         const float aspect = emitter.at("streak_aspect").get<float>();
         constexpr float max_aspect = Luminumbra::Rendering::ParticlePass::kMaxStreakAspect;
-        glVertexAttribI1ui(3, emitter.at("atlas_layer").get<GLuint>());
-        glVertexAttrib1f(4, rotation);
-        glVertexAttrib1f(5, std::round(255.0f * aspect / max_aspect) / 255.0f);
+        SetParticleTail(emitter.at("atlas_layer").get<GLuint>(),
+                        static_cast<int>(std::lround(127.0f * rotation)),
+                        static_cast<GLuint>(std::lround(255.0f * aspect / max_aspect)));
         glClear(GL_COLOR_BUFFER_BIT);
         const auto pixels = probe.draw();
         return std::count_if(
@@ -4243,9 +4247,7 @@ TEST(RenderSmokeTest, AmbientDustNeverFormsBrightSpecksOverGround) {
     glBindVertexArray(vao);
     for (GLuint attribute = 0; attribute < 7; ++attribute)
         glDisableVertexAttribArray(attribute);
-    glVertexAttribI1ui(3, 0);
-    glVertexAttrib1f(4, 0);
-    glVertexAttrib1f(5, 0);
+    SetParticleTail(0);
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_CULL_FACE);
     glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
@@ -4281,7 +4283,7 @@ TEST(RenderSmokeTest, AmbientDustNeverFormsBrightSpecksOverGround) {
     };
     // A 3x3 field of the authored mote (peak alpha 0.42, 6 cm) 1.5 to 1.9 m away.
     const auto motes = [] {
-        glVertexAttribI1i(6, -128);
+        SetParticleTail(0, kAmbientDustRotation);
         glVertexAttrib1f(1, 0.06f);
         glVertexAttrib4f(2, 1.0f, 0.98f, 0.88f, 0.42f);
         for (float y : {-0.75f, 0.0f, 0.75f}) {
@@ -4319,7 +4321,7 @@ TEST(RenderSmokeTest, AmbientDustNeverFormsBrightSpecksOverGround) {
     }
     // Other emitters keep their compositing: additive adds, alpha batches cover.
     const auto sparkle = [] {
-        glVertexAttribI1i(6, 0);
+        SetParticleTail(0);
         glVertexAttrib1f(1, 10.0f);
         glVertexAttrib4f(2, 0.5f, 0.4f, 0.3f, 0.5f);
         glVertexAttrib3f(0, 0, 0, -10.0f);
@@ -4404,10 +4406,7 @@ TEST(RenderSmokeTest, AmbientDustWarmsOnlySunlitShafts) {
                      peak("color_g_curve"),
                      peak("color_b_curve"),
                      peak("color_a_curve"));
-    glVertexAttribI1ui(3, 0);
-    glVertexAttrib1f(4, -1);
-    glVertexAttrib1f(5, 0);
-    glVertexAttribI1i(6, -128);
+    SetParticleTail(0, kAmbientDustRotation);
     glEnable(GL_BLEND);
     ParticlePass::apply_blend_state();
     const auto contribution =
@@ -8957,7 +8956,7 @@ TEST(RenderSmokeTest, RenderFrameworkContractsEmitArtifacts) {
     EXPECT_NE(header.find("get_shader_health"), std::string::npos);
     EXPECT_NE(source.find("refresh_render_pass_metadata"), std::string::npos);
     EXPECT_NE(source.find("destroy_lighting_fbo"), std::string::npos);
-    EXPECT_NE(source.find("using PassGl::label_gl_object;"), std::string::npos);
+    EXPECT_NE(source.find("using Rhi::Gl::label_gl_object;"), std::string::npos);
     const auto scene_textures =
         ReadSourceFile(SourceRoot() / "src/luminumbra_client/rendering/rhi/gl/SceneTextures.cpp");
     EXPECT_NE(scene_textures.find("make_terrain_fallback_texture"), std::string::npos);
@@ -12854,19 +12853,20 @@ struct ReloadShaderSources {
     }
     bool EnableFarWorldClipInputs() const {
         // Cache tests need active clipping uniforms in all three programs.
-        // Production static/skinned vertices use constant zero inputs, allowing
-        // the linker to remove ownership/radius uniforms after unconditional
-        // near-sphere discard. Keep those programs' inertness tests unmodified.
+        // Production static/skinned vertices leave these inputs constant or use them for
+        // the leaf share, allowing the linker to remove ownership/radius uniforms after
+        // unconditional near-sphere discard. Keep those programs' inertness tests unmodified.
         for (const char* vertex : {"instanced_mesh.vert", "skinned_mesh.vert"}) {
             const auto path = directory / vertex;
             auto source = ReadTextFile(path);
             for (const char* field : {"FarRelativeWorldPos", "FarTileLocalPos"}) {
-                const std::string assignment = std::string("vs_out.") + field + " = vec3(0.0);";
-                const auto position = source.find(assignment);
-                if (position == std::string::npos)
+                const std::string target = std::string("vs_out.") + field + " = ";
+                const auto begin = source.find(target);
+                const auto end = source.find(';', begin);
+                if (begin == std::string::npos || end == std::string::npos ||
+                    source.find(target, end) != std::string::npos)
                     return false;
-                source.replace(
-                    position, assignment.size(), std::string("vs_out.") + field + " = aPos;");
+                source.replace(begin, end - begin, target + "aPos");
             }
             std::ofstream output(path, std::ios::binary);
             output << source;
@@ -17586,7 +17586,7 @@ TEST(RenderSmokeTest, FullMoonIsCompactAndBrightWhenInFrame) {
     }
 }
 
-TEST(RenderSmokeTest, MoonlitGroveLiftsOpenSkyAndPreservesTheHorizon) {
+TEST(RenderSmokeTest, MoonlitGroveLiftsOpenSkyAndKeepsTheHorizonLevel) {
     HiddenGlContext context;
     ASSERT_TRUE(context.ready()) << context.error();
     ControlledSkyCapture capture;
@@ -17612,6 +17612,13 @@ TEST(RenderSmokeTest, MoonlitGroveLiftsOpenSkyAndPreservesTheHorizon) {
         }
         return sum / (rows * width);
     };
+    const auto rowLuma = [](const std::vector<unsigned char>& pixels, int row) {
+        double sum = 0;
+        for (auto i = static_cast<std::size_t>(row) * width * 3, end = i + width * 3; i < end;
+             i += 3)
+            sum += .2126 * pixels[i] + .7152 * pixels[i + 1] + .0722 * pixels[i + 2];
+        return sum / width;
+    };
     // First and last astronomical-night samples, plus midnight. The moon and
     // its aureole lie outside the field of view, isolating diffuse moonlight.
     for (const float time : {30.f / 96.f, .5f, 66.f / 96.f}) {
@@ -17628,8 +17635,12 @@ TEST(RenderSmokeTest, MoonlitGroveLiftsOpenSkyAndPreservesTheHorizon) {
         const double sky = skyMean(lit);
         EXPECT_GE(sky, 63);
         EXPECT_LE(sky, 75);
-        // The readback is bottom-up. Include the last sky row and all lower rows.
-        EXPECT_TRUE(std::equal(lit.data(), lit.data() + seam + width * 3, dark.data()));
+        // Moonlight is deepest at the horizon (#2640). The readback is bottom-up: from the
+        // last sky row down, it must stay level so no bright band shows along the skyline.
+        const double skyline = rowLuma(lit, height - rows);
+        EXPECT_GT(skyline, rowLuma(dark, height - rows) + 30);
+        for (int row = 0; row < height - rows; ++row)
+            EXPECT_NEAR(rowLuma(lit, row), skyline, 2) << "row " << row;
         const auto glow = MeasureHorizonGlow(lit, width, height, horizon);
         ASSERT_TRUE(glow.judged);
         EXPECT_LE(glow.excess_luma, kHorizonGlowMaxExcessLuma);
