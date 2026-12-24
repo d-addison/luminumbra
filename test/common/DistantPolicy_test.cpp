@@ -76,15 +76,19 @@ TEST(DistantPolicyTest, FoundersAreOptionalBoundedAndPartOfPopulationIdentity) {
     auto& founders = input["population"]["founders"];
     founders = Json::array();
     ASSERT_TRUE(DistantPolicy::Parse(input.dump(), inventory, policy, error)) << error;
-    ASSERT_TRUE(policy.Founders());
-    EXPECT_TRUE(policy.Founders()->empty());
+    const auto& none = policy.Founders();
+    if (!none)
+        FAIL() << "an empty founder list was dropped";
+    EXPECT_TRUE(none->empty());
     EXPECT_NE(policy.Identity(), legacy);
     const auto empty = policy.Identity();
     founders.push_back("deer");
     ASSERT_TRUE(DistantPolicy::Parse(input.dump(), inventory, policy, error)) << error;
-    ASSERT_TRUE(policy.Founders());
-    ASSERT_EQ(policy.Founders()->size(), 1u);
-    EXPECT_EQ(policy.Founders()->front(), CreatureSpeciesId16("deer"));
+    const auto& deer = policy.Founders();
+    if (!deer)
+        FAIL() << "the founder list was dropped";
+    ASSERT_EQ(deer->size(), 1u);
+    EXPECT_EQ(deer->front(), CreatureSpeciesId16("deer"));
     const auto identity = policy.Identity();
     EXPECT_EQ(identity.substr(0, 32), legacy.substr(0, 32));
     EXPECT_NE(identity, empty);
@@ -265,9 +269,11 @@ TEST(DistantPolicyTest, ShippedPopulationCoversEverySpeciesAndBiome) {
         DistantPolicy::LoadSessionPreset(Json::parse(file), root / "data", true, policy);
     ASSERT_TRUE(preset.ok) << (preset.errors.empty() ? "" : preset.errors.front());
     ASSERT_TRUE(policy && policy->Authored());
-    ASSERT_TRUE(policy->Founders());
+    const auto& listed = policy->Founders();
+    if (!listed)
+        FAIL() << "the default preset lists no founders";
     const auto& world = *preset.params.worldgen_dependencies;
-    const auto& founders = *policy->Founders();
+    const auto& founders = *listed;
 
     std::size_t kinds = 0;
     for (const auto& entry :
