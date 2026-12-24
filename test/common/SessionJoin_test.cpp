@@ -363,9 +363,11 @@ TEST_F(SessionJoinTest, SimultaneousJoinsShareACheckpointAndObeyCapacity) {
     ASSERT_NO_FATAL_FAILURE(Steps(30));
     ExpectSame(first);
     ExpectSame(second);
+    EXPECT_FALSE(host->status().accepting_new);
 
     first.join->Leave();
     ASSERT_NO_FATAL_FAILURE(Steps(3));
+    EXPECT_TRUE(host->status().accepting_new);
     auto& later = Join();
     ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(later); }));
 }

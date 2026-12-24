@@ -33,6 +33,7 @@
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/core/SystemConfig.h"
 #include "luminumbra_common/net/ReplicationEndpoint.h"
+#include "luminumbra_common/net/ServerDiscovery.h"
 #include "luminumbra_common/net/SessionJoin.h"
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
@@ -351,6 +352,8 @@ public:
     // Host: a connection that wants to join. False when it must be closed.
     [[nodiscard]] bool AddPlayer(std::shared_ptr<Net::ILockstepTransport> link);
     [[nodiscard]] Net::SessionJoinStatus SessionStatus() const;
+    // What a server list shows of a hosted session. The host's own avatars count as bots.
+    [[nodiscard]] Net::ServerPopulation SessionPopulation() const;
     // Host: sizes and times of the newest checkpoint.
     struct SessionCheckpointTrace {
         std::uint64_t tick = 0;

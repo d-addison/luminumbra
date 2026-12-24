@@ -138,11 +138,12 @@ TEST_F(SessionWorldRunnerTest, AGuestFollowsAStreamedWorldThatIsEditedAndReturns
     config.avatar_count = 1;
     // The host saves while others play. A save must not change its world.
     config.autosave_interval_ticks = 45;
-    ASSERT_NO_FATAL_FAILURE(Host(std::move(config)));
+    ASSERT_NO_FATAL_FAILURE(Host(std::move(config), 2));
     host->SetAvatarMove(0, 0.3f, -0.8f);
     ASSERT_EQ(host->SubmitCommand("test.dig 6", Commands::Permission::Modify).status,
               Commands::Status::Queued);
     ASSERT_NO_FATAL_FAILURE(Steps(30));
+    EXPECT_EQ(host->SessionPopulation().admission, ServerAdmission::AcceptingNew);
     ASSERT_NO_FATAL_FAILURE(Connect());
     ASSERT_NO_FATAL_FAILURE(UntilActive());
     ASSERT_EQ(host->Avatars().size(), 2u);
@@ -165,11 +166,17 @@ TEST_F(SessionWorldRunnerTest, AGuestFollowsAStreamedWorldThatIsEditedAndReturns
         link->open[1] = false;
         ASSERT_NO_FATAL_FAILURE(Steps(20));
         EXPECT_EQ(host->SessionStatus().suspended, 1u);
+        // The place stays taken, so only its player can use it.
+        EXPECT_EQ(host->SessionPopulation().players, 1u);
+        EXPECT_EQ(host->SessionPopulation().admission, ServerAdmission::ReturningOnly);
         EXPECT_EQ(host->Avatars().size(), 2u);
         ASSERT_NO_FATAL_FAILURE(Connect());
         ASSERT_NO_FATAL_FAILURE(UntilActive());
         ASSERT_NO_FATAL_FAILURE(Steps(40));
         EXPECT_EQ(guest->player(), player);
+        EXPECT_EQ(host->SessionPopulation().players, 2u);
+        EXPECT_EQ(host->SessionPopulation().max_players, 2u);
+        EXPECT_EQ(host->SessionPopulation().bots, 1u);
         EXPECT_EQ(guest->epoch(), round + 1);
         EXPECT_EQ(guest->restores(), 1u) << "history is enough";
         EXPECT_EQ(host->Avatars().size(), 2u);

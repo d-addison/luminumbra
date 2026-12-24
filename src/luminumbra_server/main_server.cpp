@@ -584,6 +584,8 @@ int main(int argc, char* argv[]) {
         return RunNetSoakClient(options);
     }
     if (options.session) {
+        if (options.discovery.find_lan_server && !FindLanServer(options))
+            return 1;
         return options.net_host ? RunSessionHost(options) : RunSessionJoin(options);
     }
     if (options.net_host) {

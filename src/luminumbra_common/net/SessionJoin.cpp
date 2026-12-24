@@ -172,10 +172,14 @@ bool SessionJoinHost::Challenge(Connection& connection, const SessionFrame& fram
     return true;
 }
 
+bool SessionJoinHost::HasFreePlace() const {
+    return m_config.host_players + m_members.size() < m_config.limits.players;
+}
+
 void SessionJoinHost::Admit(Connection& connection) {
     const auto& limits = m_config.limits;
     const auto& link = connection.link;
-    if (m_config.host_players + m_members.size() >= limits.players)
+    if (!HasFreePlace())
         return Refuse(link, SessionJoinRefusal::Full);
     if (Joining() >= limits.joining)
         return Refuse(link, SessionJoinRefusal::Busy);
@@ -603,6 +607,7 @@ SessionJoinStatus SessionJoinHost::status() const {
         static_cast<std::size_t>(std::ranges::count_if(m_members, [](const auto& entry) {
             return entry.second.in_world && !entry.second.driven;
         }));
+    result.accepting_new = HasFreePlace();
     result.history_ticks = m_history.size();
     result.history_bytes = m_historyBytes;
     result.checkpoints = static_cast<std::size_t>(std::ranges::count_if(

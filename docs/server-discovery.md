@@ -10,8 +10,9 @@ not forward their packets. Listing servers on the internet is not supported.
 
 ## Run a server
 
-Discovery works with the TCP host: `--net-host --server-mode`. The host accepts only this
-computer by default. Add `--host 0.0.0.0` for every interface, or `--host <ipv4>` for one.
+Discovery works with the TCP hosts: `--net-host --server-mode` and
+[`--net-host --session`](@ref session-join). A host accepts only this computer by default.
+Add `--host 0.0.0.0` for every interface, or `--host <ipv4>` for one.
 Without it, the server refuses to start with `--lan-announce` or a directory on another
 computer, unless `--discovery-interface 127.0.0.1` keeps the announcements on this one.
 
@@ -34,6 +35,11 @@ that TCP admission will succeed.
 
 `--net-join --lan-discover` joins the first compatible LAN server with room that accepts
 new players. It exits with an error after 15 seconds and lists the servers it refused.
+Add `--session` to look for session hosts only; without it they count as incompatible. The
+seed and preset must match the host's.
+
+A session keeps a lost player's place. When every place is taken or kept, its host announces
+that it accepts returning players only, even if fewer players are connected.
 
 ## Client API
 

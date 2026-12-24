@@ -66,6 +66,8 @@ Luminumbra::Net::HelloMsg RuntimeHelloFrom(const ServerCliOptions& options) {
     hello.seed = std::strtoull(options.seed.c_str(), nullptr, 10);
     hello.preset = options.preset;
     hello.client_id = LocalNetworkPlayerId(options);
+    if (options.session)
+        hello.protocol_version = Luminumbra::Net::kSessionDiscoveryProtocol;
     try {
         hello.protocol.rock_kit =
             Luminumbra::World::RockShapesDigest(Luminumbra::World::InstalledRockShapes(root));
