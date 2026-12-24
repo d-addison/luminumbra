@@ -1613,6 +1613,7 @@ add_executable(sound_engine_test
     audio/sound_events_test.cpp
     audio/master_chain_test.cpp
     audio/sound_mixer_test.cpp
+    audio/default_mix_test.cpp
     support/AllocationScope.cpp
     ../src/luminumbra_client/audio/SoundEvents.cpp
     ../src/luminumbra_client/audio/SoundMixer.cpp

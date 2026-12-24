@@ -25,10 +25,12 @@ constexpr float kDuckDownDbPerSecond = 1.5f;
 constexpr float kDuckUpDbPerSecond = 1.2f;
 constexpr float kMaxNormaliseDb = 40.0f;
 
+// Targets are integrated LUFS. The demo the owner accepted measures -25.5, inside the plan's -24
+// +/-2.
 constexpr std::array<SoundPresetMix, kSoundPresetCount> kPresets{{
-    {"natural", {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}, 0.0f, -24.0f, -21.0f, -1.3f},
-    {"clear", {-4.0f, -4.0f, 1.0f, 0.0f, 1.0f, 2.0f}, 0.0f, -24.0f, -21.0f, -1.3f},
-    {"night", {-2.0f, 0.0f, -3.0f, -4.0f, -2.0f, 0.0f}, -6.0f, -31.0f, -28.0f, -6.0f},
+    {"natural", {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}, 0.0f, -25.5f, -21.0f, -1.3f},
+    {"clear", {-4.0f, -4.0f, 1.0f, 0.0f, 1.0f, 2.0f}, 0.0f, -25.5f, -21.0f, -1.3f},
+    {"night", {-2.0f, 0.0f, -3.0f, -4.0f, -2.0f, 0.0f}, -6.0f, -32.5f, -28.0f, -6.0f},
 }};
 
 // Everything the audio thread needs for one layer.
