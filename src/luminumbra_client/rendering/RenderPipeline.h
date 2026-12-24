@@ -540,7 +540,8 @@ public:
     void set_authored_static_draws(std::shared_ptr<const StaticDrawSnapshot> draws) {
         m_authored_draws = std::move(draws);
     }
-    // Set before startup when the world places kits, so the authored program is prewarmed.
+    // Set before startup when the world can draw kits or caves, so the authored program is
+    // prewarmed and kept while the scene has no draws.
     void set_world_static_draws(bool enabled) {
         m_world_static_draws = enabled;
     }
