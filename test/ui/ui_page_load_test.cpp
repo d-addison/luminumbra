@@ -28,6 +28,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "app/GameScreens.h"
@@ -357,7 +358,7 @@ TEST(UiPageLoadTest, ShutdownDrainsAndReleasesMountedScreenProviders) {
             std::condition_variable_any wake;
             std::unique_lock lock(mutex);
             signal->set_value();
-            wake.wait_for(lock, stop, std::chrono::seconds(5), [] { return false; });
+            wake.wait_for(lock, std::move(stop), std::chrono::seconds(5), [] { return false; });
             return Luminumbra::Persistence::SavedWorldCatalog{};
         }));
     ui.RequestLoadDocument("world_selection.rml");
