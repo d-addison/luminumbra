@@ -39,6 +39,7 @@ using Luminumbra::Server::HeavyHashes;
 using Luminumbra::Server::HeavySubsystem;
 using Luminumbra::Server::HeavySubsystemTable;
 using Luminumbra::Server::MeshEqual;
+using Luminumbra::Server::SavedStateEqual;
 using Luminumbra::Server::ScentDifference;
 using Luminumbra::world::FieldPageState;
 using Luminumbra::world::GameSession;
@@ -146,6 +147,27 @@ TEST(HeavyComparison, EveryRowMutatesAndCompares) {
         } else {
             EXPECT_TRUE(AuthoritativeStateEqual(base, mutated));
         }
+    }
+}
+
+TEST(HeavyComparison, SavedStateLeavesOutOnlyTheContactsOfTheLastStep) {
+    HeavyHashes base = MakeBase(true);
+    base.saved_entities = "saved";
+    HeavyHashes contacts = base;
+    contacts.sub.entities += "x";
+    EXPECT_TRUE(SavedStateEqual(base, contacts));
+    EXPECT_FALSE(AuthoritativeStateEqual(base, contacts));
+
+    HeavyHashes body = base;
+    body.saved_entities += "x";
+    EXPECT_FALSE(SavedStateEqual(base, body));
+    for (const auto& row : HeavySubsystemTable()) {
+        if (!row.compared || std::string_view(row.name) == "entities")
+            continue;
+        SCOPED_TRACE(row.name);
+        HeavyHashes mutated = base;
+        row.mutate(mutated);
+        EXPECT_FALSE(SavedStateEqual(base, mutated));
     }
 }
 

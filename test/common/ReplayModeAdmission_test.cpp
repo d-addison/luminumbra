@@ -1485,6 +1485,11 @@ TEST_F(ReplayModeAdmission, HeavyAvatarBodiesRoundTripAndContinue) {
         const auto artifact = Artifact();
         EXPECT_EQ(artifact.at("roundtrip_match"), true);
         EXPECT_EQ(artifact.at("resim_match"), true);
+        const auto saved = artifact.at("original_at_save").at("saved_entities");
+        EXPECT_NE(saved, "");
+        EXPECT_EQ(saved, artifact.at("loaded_at_load").at("saved_entities"));
+        EXPECT_EQ(artifact.at("original_final").at("sub_hashes").at("entities"),
+                  artifact.at("loaded_final").at("sub_hashes").at("entities"));
     }
 }
 

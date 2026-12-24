@@ -18,6 +18,7 @@ using Luminumbra::Server::HeavyHashes;
 using Luminumbra::Server::HeavyOwnerCapture;
 using Luminumbra::Server::HeavyOwnerDifference;
 using Luminumbra::Server::MeshEqual;
+using Luminumbra::Server::SavedStateEqual;
 using Luminumbra::Server::ScentDifference;
 using Luminumbra::Server::TerrainEditRoster;
 
@@ -70,6 +71,7 @@ HeavyHashes CaptureHashes(Luminumbra::Server::ServerWorldRunner& runner) {
         }
     }
     runner.ComputeWorldHashAndSubHashes(h.world_hash, h.sub);
+    h.saved_entities = runner.ComputeSavedEntitiesHash();
     h.scent_hash = runner.Session() ? runner.Session()->ComputeScentSubHash() : std::string();
     return h;
 }
@@ -118,6 +120,7 @@ nlohmann::json HeavyHashJson(const HeavyHashes& h) {
         {"ground_objects", std::move(ground_objects)},
         {"ground_notifications", h.ground_notifications},
         {"scent_grid_values", h.scent_bits.size()},
+        {"saved_entities", h.saved_entities},
         {"sub_hashes",
          {
              {"terrain", h.sub.terrain},
@@ -265,7 +268,7 @@ int RunHeavy(const ServerCliOptions& options,
     const std::string roundtrip_owner_difference = HeavyOwnerDifference(
         profile.owner_continuation, orig_at_save_owners, loaded_at_load_owners);
     const bool roundtrip_ok =
-        AuthoritativeStateEqual(orig_at_save, loaded_at_load) && roundtrip_owner_difference.empty();
+        SavedStateEqual(orig_at_save, loaded_at_load) && roundtrip_owner_difference.empty();
     if (!roundtrip_owner_difference.empty()) {
         LUMINUMBRA_CORE_ERROR("heavy: roundtrip differs in {}", roundtrip_owner_difference);
     }

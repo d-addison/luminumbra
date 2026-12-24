@@ -1971,6 +1971,22 @@ Persistence::WorldStreamingStateSubHashes ServerWorldRunner::ComputeWorldSubHash
     return result.capture->sub;
 }
 
+std::string ServerWorldRunner::ComputeSavedEntitiesHash() {
+    if (!m_booted || !m_session) {
+        throw Persistence::AuthorityCaptureRefused(
+            Persistence::AuthorityCaptureStatus::MissingCursor);
+    }
+    const auto result = m_session->CaptureAuthorityHashes(
+        World::BuildSessionEntityProjection(
+            m_avatars, m_session->BodyRoster(), {}, Replay::BodyBootOf(*m_session)),
+        Persistence::AuthorityCaptureParts::SubHashes,
+        Persistence::AuthoritySubHashMask::Entities);
+    if (!result.capture) {
+        throw Persistence::AuthorityCaptureRefused(result.status);
+    }
+    return result.capture->sub.entities;
+}
+
 void ServerWorldRunner::ComputeWorldHashAndSubHashes(
     std::string& out_world_hash,
     Persistence::WorldStreamingStateSubHashes& out_sub,
