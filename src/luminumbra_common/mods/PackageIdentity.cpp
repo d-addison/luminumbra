@@ -12,6 +12,39 @@ const PackageIdentity* Find(std::span<const PackageIdentity> packages, std::stri
     return found == packages.end() ? nullptr : &*found;
 }
 
+struct Mismatch {
+    enum class Kind : std::uint8_t {
+        None,
+        OnlyFirst,
+        OnlySecond,
+        Different,
+        Order
+    };
+    Kind kind = Kind::None;
+    std::string id = {};
+};
+
+Mismatch FindMismatch(std::span<const PackageIdentity> first,
+                      std::span<const PackageIdentity> second) {
+    using Kind = Mismatch::Kind;
+    for (const auto& package : first) {
+        const auto* other = Find(second, package.id);
+        if (other == nullptr) {
+            return {Kind::OnlyFirst, package.id};
+        }
+        if (other->digest != package.digest) {
+            return {Kind::Different, package.id};
+        }
+    }
+    for (const auto& package : second) {
+        if (Find(first, package.id) == nullptr) {
+            return {Kind::OnlySecond, package.id};
+        }
+    }
+    const auto moved = std::ranges::mismatch(first, second);
+    return moved.in1 == first.end() ? Mismatch{} : Mismatch{Kind::Order, moved.in1->id};
+}
+
 } // namespace
 
 bool ValidPackageId(std::string_view id) {
@@ -33,24 +66,38 @@ bool ValidPackageIdentities(std::span<const PackageIdentity> packages) {
 
 std::string DescribePackageMismatch(std::span<const PackageIdentity> local,
                                     std::span<const PackageIdentity> peer) {
-    for (const auto& package : local) {
-        const auto* other = Find(peer, package.id);
-        if (other == nullptr) {
-            return "This side has package '" + package.id + "', the other side does not.";
-        }
-        if (other->digest != package.digest) {
-            return "Package '" + package.id + "' is different on the two sides.";
-        }
+    const auto [kind, id] = FindMismatch(local, peer);
+    switch (kind) {
+        case Mismatch::Kind::None:
+            break;
+        case Mismatch::Kind::OnlyFirst:
+            return "This side has package '" + id + "', the other side does not.";
+        case Mismatch::Kind::OnlySecond:
+            return "The other side has package '" + id + "', this side does not.";
+        case Mismatch::Kind::Different:
+            return "Package '" + id + "' is different on the two sides.";
+        case Mismatch::Kind::Order:
+            return "Package '" + id + "' loads in another order on the other side.";
     }
-    for (const auto& package : peer) {
-        if (Find(local, package.id) == nullptr) {
-            return "The other side has package '" + package.id + "', this side does not.";
-        }
+    return {};
+}
+
+std::string DescribeRecordedPackageMismatch(std::span<const PackageIdentity> loaded,
+                                            std::span<const PackageIdentity> recorded) {
+    const auto [kind, id] = FindMismatch(loaded, recorded);
+    switch (kind) {
+        case Mismatch::Kind::None:
+            break;
+        case Mismatch::Kind::OnlyFirst:
+            return "Package '" + id + "' is loaded, but the recording was made without it.";
+        case Mismatch::Kind::OnlySecond:
+            return "The recording needs package '" + id + "', which is not loaded.";
+        case Mismatch::Kind::Different:
+            return "Package '" + id + "' is not the version that the recording was made with.";
+        case Mismatch::Kind::Order:
+            return "Package '" + id + "' loads in another order than in the recording.";
     }
-    const auto moved = std::ranges::mismatch(local, peer);
-    return moved.in1 == local.end()
-               ? std::string()
-               : "Package '" + moved.in1->id + "' loads in another order on the other side.";
+    return {};
 }
 
 } // namespace luminumbra::mods

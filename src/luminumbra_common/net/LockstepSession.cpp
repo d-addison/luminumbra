@@ -2213,6 +2213,7 @@ bool LockstepSession::OpenReplayRecorder() {
     header.preset_hash =
         std::strtoull(Luminumbra::Replay::Fnv1a64Hex(m_config.preset).c_str(), nullptr, 16);
     header.engine_version = std::string(luminumbra::core::GetEngineVersionString());
+    header.packages = m_config.protocol.packages;
     if (m_config.replay_header) {
         const auto& captured = *m_config.replay_header;
         if (!ReplayBootMatches(captured, m_config)) {

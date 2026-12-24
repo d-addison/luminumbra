@@ -31,4 +31,9 @@ struct PackageIdentity {
 [[nodiscard]] std::string DescribePackageMismatch(std::span<const PackageIdentity> local,
                                                   std::span<const PackageIdentity> peer);
 
+// The same comparison for the playback of a recording.
+[[nodiscard]] std::string
+DescribeRecordedPackageMismatch(std::span<const PackageIdentity> loaded,
+                                std::span<const PackageIdentity> recorded);
+
 } // namespace luminumbra::mods
