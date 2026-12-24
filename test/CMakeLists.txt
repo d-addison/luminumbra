@@ -3330,6 +3330,8 @@ add_executable(gamepad_player_controller_test client/gamepad_player_controller_t
 target_include_directories(gamepad_player_controller_test PRIVATE
     ../src ../src/luminumbra_client)
 target_link_libraries(gamepad_player_controller_test PRIVATE gtest_main luminumbra_client)
+target_compile_definitions(gamepad_player_controller_test PRIVATE
+    LUMINUMBRA_UI_DIR="${CMAKE_SOURCE_DIR}/data/ui")
 
 # CPU-only ImGui acceptance compiles the pinned core directly, without GL backends
 # or the complete client. The ordinary imgui target also links graphics libraries.

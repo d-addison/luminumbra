@@ -513,7 +513,7 @@ TEST(SystemConfig, SimulationIdentityUsesResolvedValuesAndIgnoresPresentation) {
     const auto baseline = ConfigIdentity(SystemConfig::Defaults());
     const auto explicit_defaults = SystemConfig::FromJsonString(R"({
         "user":{"video":{"fov":90}},
-        "render":{"moonlight":{"enabled":false,"params":{"strength":0.75}}},
+        "render":{"moonlight":{"enabled":false,"params":{"color":[0.1,0.2,0.3]}}},
         "sim":{"ecology":{"params":{"herd_weight":0.8,"energy_drain_per_second":0.006}},
                "plant_growth":{"params":{"mutation_rate":0.05}}}})");
     EXPECT_EQ(ConfigIdentity(explicit_defaults), baseline);
@@ -547,7 +547,7 @@ TEST(SystemConfig, ShippingDefaultsAllOn) {
     EXPECT_TRUE(cfg.enabled(SysKey::RenderMoonlight));
     EXPECT_TRUE(cfg.enabled(SysKey::RenderTreeWind));
     EXPECT_FLOAT_EQ(cfg.param(SysParam::PlantMutationRate, 0.123f), 0.123f);
-    EXPECT_FLOAT_EQ(cfg.param(SysParam::MoonlightStrength, 0.5f), 0.5f);
+    EXPECT_FLOAT_EQ(cfg.param(SysParam::CircadianAmplitude, 0.5f), 0.5f);
 }
 
 TEST(SystemConfig, DefaultsRequestFarWorldLadder) {
@@ -558,7 +558,7 @@ TEST(SystemConfig, DefaultsRequestFarWorldLadder) {
     EXPECT_TRUE(cfg.enabled(SysKey::RenderTreeWind));
     EXPECT_TRUE(cfg.enabled(SysKey::RenderFarWorldLadder));
     EXPECT_FLOAT_EQ(cfg.param(SysParam::PlantMutationRate, 0.123f), 0.123f);
-    EXPECT_FLOAT_EQ(cfg.param(SysParam::MoonlightStrength, 0.5f), 0.5f);
+    EXPECT_FLOAT_EQ(cfg.param(SysParam::CircadianAmplitude, 0.5f), 0.5f);
 }
 
 TEST(SystemConfig, MissingFileIsDefaults) {
@@ -567,7 +567,7 @@ TEST(SystemConfig, MissingFileIsDefaults) {
         EXPECT_TRUE(cfg.enabled(static_cast<SysKey>(key))) << key;
     EXPECT_TRUE(cfg.enabled(SysKey::RenderMoonlight));
     EXPECT_TRUE(cfg.enabled(SysKey::RenderFarWorldLadder));
-    EXPECT_FLOAT_EQ(cfg.param(SysParam::MoonlightStrength, 0.7f), 0.7f);
+    EXPECT_FLOAT_EQ(cfg.param(SysParam::CircadianAmplitude, 0.7f), 0.7f);
 }
 
 TEST(SystemConfig, ExplicitOverrideLoadsHistoricalConfiguration) {
@@ -677,7 +677,8 @@ TEST(SystemConfig, EmptyAndBlankJsonAreDefaults) {
 TEST(SystemConfig, RoundTripNamedValuesAndFallbacks) {
     const std::string json = R"({
       "render": {
-        "moonlight": { "enabled": true, "params": { "strength": 0.42, "color": [0.6, 0.7, 1.0] } }
+        "moonlight": { "enabled": true, "params": { "color": [0.6, 0.7, 1.0] } },
+        "circadian": { "params": { "amplitude": 0.42 } }
       },
       "sim": {
         "plant_growth": { "enabled": false, "params": { "mutation_rate": 0.08 } }
@@ -686,7 +687,7 @@ TEST(SystemConfig, RoundTripNamedValuesAndFallbacks) {
     const SystemConfig cfg = SystemConfig::FromJsonString(json);
     EXPECT_TRUE(cfg.enabled(SysKey::RenderMoonlight));
     EXPECT_FALSE(cfg.enabled(SysKey::SimPlantGrowth));
-    EXPECT_FLOAT_EQ(cfg.param(SysParam::MoonlightStrength, -1.0f), 0.42f);
+    EXPECT_FLOAT_EQ(cfg.param(SysParam::CircadianAmplitude, -1.0f), 0.42f);
     EXPECT_FLOAT_EQ(cfg.param(SysParam::PlantMutationRate, -1.0f), 0.08f);
     const glm::vec3 color = cfg.param3(SysParam::MoonlightColor, glm::vec3(0.0f));
     EXPECT_FLOAT_EQ(color.r, 0.6f);
@@ -727,8 +728,8 @@ TEST(SystemConfig, RenderFlagDoesNotMoveConfigSubHash) {
 #undef CHECK_RENDER_KEY
 #undef CHECK_RENDER_Render
 #undef CHECK_RENDER_Sim
-    on["render"]["moonlight"]["params"]["strength"] = 9.9;
-    off["render"]["moonlight"]["params"]["strength"] = 0.1;
+    on["render"]["moonlight"]["params"]["color"] = {0.9, 0.9, 0.9};
+    off["render"]["moonlight"]["params"]["color"] = {0.1, 0.1, 0.1};
     const auto enabled = SystemConfig::FromJsonString(on.dump());
     const auto disabled = SystemConfig::FromJsonString(off.dump());
     EXPECT_TRUE(enabled.enabled(SysKey::RenderMoonlight));
@@ -1243,11 +1244,11 @@ TEST(SystemConfig, ExplicitNonNumericCaveFieldsRefuseLadderWithoutChangingOtherP
         const auto cfg = SystemConfig::FromJsonString(
             std::string(
                 R"({"render":{"far_world_ladder":{"enabled":true,"params":{"cave_field":)") +
-            value + R"(}},"moonlight":{"params":{"strength":)" + value + "}}}}");
+            value + R"(}},"circadian":{"params":{"amplitude":)" + value + "}}}}");
         const auto requested = ResolveFarWorldCaveField(
             cfg.param(SysParam::FarWorldCaveField, kDefaultFarWorldCaveFieldCode));
         EXPECT_FALSE(requested); // Also selects startup's invalid-code warning.
-        EXPECT_FLOAT_EQ(cfg.param(SysParam::MoonlightStrength, .75f), .75f);
+        EXPECT_FLOAT_EQ(cfg.param(SysParam::CircadianAmplitude, .75f), .75f);
         FarWorldRenderer renderer(RequestedFarWorldMode(cfg.enabled(SysKey::RenderFarWorldLadder)));
         renderer.SetRequestedCavePolicy(requested);
         const auto selection = renderer.Selection(FarWorldPurpose::World);
