@@ -7,6 +7,10 @@
 
 namespace Luminumbra::Client {
 
+namespace UI {
+class ScreenRegistry;
+}
+
 // --- RmlUi System Interface ---
 // Handles time and logging for RmlUi.
 class RmlSystem : public Rml::SystemInterface {
@@ -19,7 +23,7 @@ public:
 // Handles loading files (like .rml, .rcss, fonts) from disk.
 class RmlFileInterface : public Rml::FileInterface {
 public:
-    RmlFileInterface(const std::string& root_path);
+    explicit RmlFileInterface(const UI::ScreenRegistry& screens);
     UI::Theme theme;
     Rml::FileHandle Open(const Rml::String& path) override;
     void Close(Rml::FileHandle file) override;
@@ -28,7 +32,7 @@ public:
     size_t Tell(Rml::FileHandle file) override;
 
 private:
-    std::string m_root;
+    const UI::ScreenRegistry& m_screens;
 };
 
 } // namespace Luminumbra::Client

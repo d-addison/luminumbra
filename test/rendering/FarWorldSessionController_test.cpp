@@ -1393,6 +1393,10 @@ TEST_P(FarBudgetCounts, HeadlessMatrix) {
     ASSERT_NO_FATAL_FAILURE(AdmitBudgetTiles(session, tiles, warmup));
     const auto binding = session.AcquireFarWorldCaptureBinding();
     ASSERT_TRUE(binding.current());
+    const auto progress = binding.producer->capture_progress();
+    EXPECT_EQ(progress.reads, tiles.size());
+    EXPECT_EQ(progress.io_batches,
+              (tiles.size() + Producer::kReadBatchWindows - 1) / Producer::kReadBatchWindows);
     const auto copied = binding.producer->counters().copied_records;
     ASSERT_EQ(copied > 0, !traversal.actions.empty());
     const auto& work = controller.work();

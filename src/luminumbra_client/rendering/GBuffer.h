@@ -15,10 +15,8 @@ struct GBuffer {
     u32 normal_texture = 0;
     u32 albedo_texture = 0;
     u32 material_texture = 0;
-    // RG16F screen-space motion vectors at COLOR_ATTACHMENT4, consumed by TAAU.
-    // The G-buffer reprojects through the previous camera view-projection and
-    // instanced foliage evaluates its previous wind-sway position. Independent
-    // rigid-object transforms and skinned bone poses still lack previous-frame history.
+    // RG16F at render resolution. Previous minus current in right/down
+    // pixels, evaluated without projection jitter for TAAU.
     u32 motion_vector_texture = 0;
     u32 depth_texture = 0;
     // Optional RGB emission + authored-material flag; zero for legacy geometry.

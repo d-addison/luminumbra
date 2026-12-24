@@ -19,6 +19,9 @@ import time
 # cannot exist before the version change reaches main.
 REQUIRED_GATES = ("release-gates", "native-evidence", "windows-hosted")
 PROMOTE_GATES = ("release-gates", "windows-self-hosted", "windows-hosted")
+# Owner decision, 2026-12-23: the full Windows run starts with 1.0.0. Earlier releases
+# need CI alone; release.yml still builds and packages Windows before it can publish.
+PRE_1_0_GATES = ("release-gates",)
 # Three days tolerates two missed daily runs without hiding a multi-week gap.
 WINDOWS_MAX_AGE_DAYS = 3
 # Discover delayed/queued runs too; freshness is measured at job completion.
@@ -312,6 +315,13 @@ def _milestone_refusal(entries, core, *, allow_open_issues=False):
     return None
 
 
+def required_gates(branch, core):
+    """Gate names that must pass for one version core on one branch."""
+    if int(core.split(".", 1)[0]) < 1:
+        return PRE_1_0_GATES
+    return PROMOTE_GATES if branch == "devel" else REQUIRED_GATES
+
+
 def _decide(version_text, branch, head_sha, milestones, gates, tags,
             main_version_text=None, branches=None, open_prs=None,
             devel_in_main=None, releases=None, devel_version_text=None, resumable_branches=None,
@@ -376,7 +386,7 @@ def _decide(version_text, branch, head_sha, milestones, gates, tags,
     results = gates.get("results")
     if branch == "main" and isinstance(results, dict) and results.get("release-gates") == "waiting":
         return _noop(f"waiting for CI on {head_sha}")
-    for name in (PROMOTE_GATES if branch == "devel" else REQUIRED_GATES):
+    for name in required_gates(branch, core):
         if not isinstance(results, dict) or results.get(name) != "pass":
             return _noop(f"Required gate {name} is missing or not pass.")
     if branch == "devel":

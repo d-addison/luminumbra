@@ -451,7 +451,7 @@ class GameplayPhotoRelease(unittest.TestCase):
             return
         owner = compact(block(self.main, "auto release_player_controller ="))
         # Frame-audio and biome-atmosphere resets run first; neither owns photo or exposure state.
-        audio_reset = "g_app.audio.Reset(audioManager.get()); "
+        audio_reset = "g_app.audio.Reset(audioManager.get()); envAudio->ResetAtmosphere(); "
         self.assertTrue(owner.startswith(audio_reset), owner)
         owner = owner[len(audio_reset):]
         biome_reset = "renderPipeline.set_biome_atmosphere({}); "
@@ -1592,6 +1592,8 @@ class ProgramCreationCoverage(unittest.TestCase):
             ("prewarm", 'm_luminance_meter_pass->prewarm('),
         ('rendering/passes/LuminanceMeterPass.cpp', 'LuminanceMeterPass::ensure_reduce_program'):
             ("prewarm", 'm_luminance_meter_pass->prewarm('),
+        ('rendering/rhi/gl/FarDraw.cpp', 'terrain_variant'):
+            ("prewarm", 'm_mdi_stream.prewarm_occlusion('),
         ('rendering/passes/HizPyramidPass.cpp', 'HizPyramidPass::ensure_program'):
             ("prewarm", 'm_gbuffer_pass->prewarm_instance_culling('),
         ('rendering/passes/InstanceCullPass.cpp', 'InstanceCullPass::prepare'):
@@ -4300,7 +4302,11 @@ class CloudRenderingWiring(unittest.TestCase):
         self.assertIn("float domeMask = texelFetch(u_current, texel, 0).a;", main)
         self.assertIn("FragColor = vec4(curr, domeMask)", early)
         self.assertIn("return;", early)
-        self.assertLess(main.index("texture(u_sceneDepth"), main.index("texture(u_history"))
+        depth_write = main.index("HistoryDepth = texelFetch(u_sceneDepth, surface, 0).r;")
+        self.assertLess(depth_write, main.index("if (u_masked != 0)"))
+        self.assertLess(depth_write, main.index(early))
+        self.assertLess(main.index(early), main.index("texelFetch(u_historyDepth"))
+        self.assertLess(main.index("texelFetch(u_historyDepth"), main.index("texture(u_history,"))
         self.assertLess(main.index("texture(u_sceneDepth"), main.index("vec3 mean"))
         pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
         context = compact(block(pipeline, "RenderContext RenderPipeline::make_taau_context()"))
@@ -4309,20 +4315,25 @@ class CloudRenderingWiring(unittest.TestCase):
         stage = block(pipeline, "void RenderPipeline::execute_stage_taau_resolve(")
         self.assertIn("make_taau_context()", stage)
         self.assertIn("m_far_world_paired ? &m_far_world_pair_taau : nullptr", stage)
-        execute = compact(block(read(CLIENT / "rendering/passes/TaauPass.cpp"), "void TaauPass::execute("))
+        self.assertIn("ctx.prev_view_proj = m_prev_view_proj;", context)
+        execute = block(read(CLIENT / "rendering/passes/TaauPass.cpp"), "void TaauPass::execute(")
         self.assertIn("const auto& [scene, depth, quad] = inputs.shared", execute)
-        bindings = block(execute, "std::to_array<Rhi::SampledTexture>")
+        bindings = compact(block(execute, "std::to_array<Rhi::SampledTexture>"))
         self.assertEqual(re.findall(r'\{"(\w+)"', bindings),
                          ["u_current", "u_history", "u_motion", "u_sceneDepth",
-                          "u_reactive", "u_composition", "u_disocclusion"])
+                          "u_historyDepth", "u_reactive", "u_composition", "u_disocclusion"])
         self.assertIn('{"u_sceneDepth", depth}', bindings)
+        self.assertIn('{"u_history", plan.history_valid ? m_images[read] : scene.color}', bindings)
+        self.assertIn('{"u_historyDepth", plan.history_valid ? m_depths[read] : depth}', bindings)
+        self.assertIn('{"u_previousClip", previous_clip}', execute)
+        self.assertIn("frozen ? Rhi::TextureHandle{} : m_depths[write]", execute)
         self.assertIn(".textures = textures", execute)
 
     def test_taau_only_interior_sky_bypasses_accumulation(self):
         main = block(read(ROOT / "res/shaders/taau_resolve.frag"), "void main()")
         self.assertIn("if (skyDepth <= 0.0)", main)
         scan = block(main, "if (skyDepth <= 0.0)")
-        self.assertIn("float skyDepth = texture(u_sceneDepth, TexCoords).r;", main)
+        self.assertIn("float skyDepth = HistoryDepth;", main)
         rows = block(scan, "for (int dy = -1; dy <= 1; ++dy)")
         samples = compact(block(rows, "for (int dx = -1; dx <= 1; ++dx)"))
         self.assertEqual(samples,
@@ -4362,13 +4373,22 @@ class CloudRenderingWiring(unittest.TestCase):
         # Once the bypass falls through, in-bounds edge history must reach both
         # the existing clamp and blend without another unconditional early exit.
         accumulation = main[main.index(early) + len(early) + 1:]
-        offscreen = re.search(r"if \((histUV.x < .*?)\)\s*\{", accumulation).group(1)
+        offscreen = re.search(r"if \((!\(histUV\.x >= .*?)\)\s*\{", accumulation).group(1)
         self.assertFalse(cpp_expression(offscreen, **{"histUV.x": 0.5, "histUV.y": 0.5}))
-        for x, y in ((-0.01, 0.5), (1.0, 0.5), (1.01, 0.5),
-                     (0.5, -0.01), (0.5, 1.0), (0.5, 1.01)):
+        self.assertFalse(cpp_expression(offscreen, **{"histUV.x": 0.0, "histUV.y": 1.0}))
+        for x, y in ((-0.01, 0.5), (1.0, 0.5), (1.01, 0.5), (0.5, -0.01),
+                     (0.5, 0.0), (0.5, 1.01), (math.nan, 0.5), (0.5, math.nan)):
             self.assertTrue(cpp_expression(offscreen, **{"histUV.x": x, "histUV.y": y}))
         offscreen_body = block(accumulation, "if (" + offscreen + ")")
-        self.assertEqual(accumulation.count("return;"), offscreen_body.count("return;"))
+        depth_fetch = accumulation.index("texelFetch(u_historyDepth, previous, 0)")
+        self.assertLess(accumulation.index(offscreen_body), depth_fetch)
+        self.assertIn("u_previousClip * vec4(ndc, HistoryDepth, 1.0)", accumulation)
+        mismatch = block(accumulation, "if ((HistoryDepth > 0.0 && expected <= 0.0)")
+        self.assertIn("abs(stored - expected) <= tolerance", accumulation)
+        self.assertEqual(compact(mismatch), "FragColor = vec4(curr, domeMask); return;")
+        self.assertLess(accumulation.index("abs(stored - expected)"), accumulation.index("texture(u_history,"))
+        self.assertEqual(accumulation.count("return;"),
+                         offscreen_body.count("return;") + mismatch.count("return;"))
         self.assertLess(accumulation.index("hist = clamp(hist, nmin, nmax);"),
                         accumulation.index("vec3 resolved = mix(curr, hist, blend);"))
 
@@ -6799,9 +6819,9 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
             return value
 
         self.assertEqual(fingerprint(without_guard(self.lighting, "LUMIN_DIAG_CONTRIBUTIONS")),
-                         0x47a605b4c7cb8fe1)
+                         0x5275941418c4d8e0)
         self.assertEqual(fingerprint(without_guard(self.fragment, "LUMIN_DIAG_SURFACE")),
-                         0x0f7921ec948dd851)
+                         0x7a966ebb20b6b510)
 
     def test_twilight_mist_density_retains_one_day_envelope(self):
         aerial = read(ROOT / "res/shaders/volumetric_lighting.frag")

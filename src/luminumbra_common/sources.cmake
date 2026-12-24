@@ -133,7 +133,6 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/network/NetworkStateHash.cpp
 
     # Persistence
-    ${CMAKE_CURRENT_LIST_DIR}/persistence/AuthorityContributor.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/PropState.cpp
     ${CMAKE_CURRENT_LIST_DIR}/props/Vignette.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/WorldPersistenceRoundtrip.cpp
@@ -213,6 +212,7 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/world/WorldClock.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/WorldClockAuthorityAdapter.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/AuthorityHashState.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/RuntimeCheckpoint.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/GameSession.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/CreatureRegions.cpp
     #  semantic-knob -> generation_params response table + persisted layer.
@@ -221,6 +221,9 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/world/LayerGraph.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/MarchingCubes.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/TerrainCollision.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/CaveRoute.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/CaveSurvey.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/CaveManifest.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/PhysicsOwnerState.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/PlayerAvatar.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/StructurePlacement.cpp

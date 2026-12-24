@@ -43,7 +43,9 @@ jobs:
       result: ${{ steps.result.outputs.result }}
     env:
       CCACHE_COMPILERCHECK: content
-      CCACHE_MAXSIZE: 4G
+      # Must equal windows-build.yml: both jobs write Luminumbra/ccache-msvc, and
+      # ccache trims the shared directory to the cap of whichever job runs.
+      CCACHE_MAXSIZE: 20G
       CMAKE_C_COMPILER_LAUNCHER: ''
       CMAKE_CXX_COMPILER_LAUNCHER: ''
     steps:

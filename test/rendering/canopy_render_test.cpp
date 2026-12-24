@@ -668,13 +668,13 @@ TEST_F(CanopyRender, OneQuadPerTransformAndCameraHistory) {
                           GL_FLOAT,
                           static_cast<GLsizei>(values.size() * sizeof(float)),
                           values.data());
-        return *std::min_element(values.begin(), values.end());
+        return *std::max_element(values.begin(), values.end());
     };
     stand.ctx.prev_view_proj = glm::mat4(0);
     EXPECT_EQ(motion(), 0);
     stand.ctx.prev_view_proj = glm::translate(glm::mat4(1), glm::vec3(.15f, 0, 0)) *
                                camera.GetProjectionMatrix(side, side) * camera.GetViewMatrix();
-    EXPECT_NEAR(motion(), -.15f, .001f);
+    EXPECT_NEAR(motion(), .075f * side, 1.f / 16.f);
 }
 
 TEST_F(CanopyRender, RetiresQuadAndStreamWithStaticMeshes) {

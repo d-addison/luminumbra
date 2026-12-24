@@ -218,12 +218,14 @@ rosters should not be confused with missing simulation wiring.
 
 ## Packaging
 
-- **Limited runtime SDK.** The [installed SDK](@ref installed-runtime-sdk)
-  provides module lifecycle, phase scheduling, a simulation clock and local
-  commands. The C++ archives require compatible compilers and standard libraries.
-  The plugin boundary uses the C ABI. The graphical sample owns its X11 window.
-  The installed package does not provide the game renderer, world simulation,
-  game modules or authored content.
+- **Standalone runtime scope.** The [installed SDK](@ref installed-runtime-sdk)
+  exports a C++20 static library for module lifecycle and phase scheduling.
+  The simulation clock, local commands and field grids are independently
+  selectable. The archives require compatible compilers and standard libraries.
+  Native plugins use the C ABI. Hosts own their output surface, which can be
+  an in-memory buffer or an X11 window. The standalone package ships no game
+  renderer, world simulation, game modules or authored content. The full
+  engine build adds [SessionHost](@ref sdk-session-host) and its default content.
   Binary releases are dormant by policy — releases are source-only.
 
 The shipped active-region setting selects [regional water continuation](regional-water-continuation.md)

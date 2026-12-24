@@ -1179,6 +1179,15 @@ void ServerWorldRunner::SetAvatarMove(std::uint32_t player_id, float move_x, flo
                                       glm::vec2(move_x, move_z) * kWalkSpeedMs);
 }
 
+Commands::Result ServerWorldRunner::SubmitCommand(std::string_view line,
+                                                  Commands::Permission permission,
+                                                  Commands::EntryPoint entry) {
+    if (!m_booted || !m_session) {
+        return {Commands::Status::Unavailable, "Server world is not booted"};
+    }
+    return m_session->SubmitCommand(line, {entry, Commands::Authority::Authoritative, permission});
+}
+
 ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count,
                                                   std::optional<Vec3> station) {
     ServerTickReport report;
@@ -1375,6 +1384,14 @@ ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count,
             m_session->TickSimulation(fixed_dt, /*defer_water_authority=*/true, &nested);
         report.ticks_executed += advanced;
         timing.AddSimulation(ElapsedMs(simulation_start), nested);
+        for (auto& entry : m_session->TakeCommandResults()) {
+            const auto& outcome = entry.result;
+            if (outcome.status != Commands::Status::Ok) {
+                LUMINUMBRA_CORE_WARN(
+                    "Command {} refused at tick {}: {}", entry.name, outcome.tick, outcome.message);
+            }
+            report.command_results.push_back(std::move(entry));
+        }
         if (m_config.body_plan) {
             if (!CommitBodies(budget_tick, timing)) {
                 report.region_fault = true;

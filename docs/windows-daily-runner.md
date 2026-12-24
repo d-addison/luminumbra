@@ -25,8 +25,12 @@ Mesa3D llvmpipe **26.1.7**, and installs/updates the original MSYS2 UCRT64 packa
 remain rolling, as before. Network access for actions, packages and dependencies
 is needed on the runner. `tools/ci/windows_runner_preflight.py` verifies tools
 and names missing prerequisites before configuration; it never builds anything.
-Checkouts clean the persistent worktree. Separate 1200M ccache directories live
-under the service account's LocalAppData, outside the worktree and job temp.
+Checkouts clean the persistent worktree. Separate ccache directories live under
+the service account's LocalAppData, outside the worktree and job temp: 20G for
+MSVC (one full `/Z7` build is estimated at 2-2.5 GB) and 4G for UCRT64. Native
+smoke shares the MSVC directory, so both workflows must use the same cap. MSVC
+jobs print hits, size and cleanups right after compiling; a rising cleanup count
+means the cap is too small again.
 The aggregate jobs expose the selected CPython interpreter to Bash as `python3`;
 MSVC standalone contracts enter the same x64 developer environment as the build.
 Existing 90/85-minute build and five-minute aggregate limits remain unchanged.

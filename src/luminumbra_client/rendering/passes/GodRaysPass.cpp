@@ -2,8 +2,10 @@
 #include "core/Profiler.h"
 #include "rendering/rhi/GraphicsDevice.h"
 
-#include "../PassShaderLayouts.h"
+#include "rendering/PassShaderLayouts.h"
 #include "rendering/Shader.h"
+
+#include <array>
 
 namespace Luminumbra::Rendering {
 
@@ -26,21 +28,29 @@ void GodRaysPass::reset_shader() {
     m_shader.reset();
 }
 
+bool GodRaysPass::can_execute(const RenderContext& ctx) const {
+    if (!m_shader || !m_shader->IsValid() || !ctx.registry || !(ctx.sun_visible > 0.002f))
+        return false;
+    const auto [scene, depth, quad] = ctx.fullscreen_inputs();
+    return quad && scene.target && depth && scene.opaque;
+}
+
 void GodRaysPass::execute(const RenderContext& ctx) {
     LUMIN_PROFILE_ZONE_N("GL GodRaysPass.execute");
-    // Sample the separate opaque snapshot, never the active color attachment.
-    if (!m_shader || !m_shader->IsValid() || !ctx.registry || !(ctx.sun_visible > 0.002f))
+    // Direct hosts use the same readiness check as the graph's snapshot consumer.
+    if (!can_execute(ctx))
         return;
     const auto [scene, depth, quad] = ctx.fullscreen_inputs();
-    if (!quad || !scene.target || !depth || !scene.opaque)
-        return;
 
-    const Rhi::SampledTexture inputs[] = {{"u_scene", scene.opaque}, {"u_sceneDepth", depth}};
-    const Rhi::Parameter parameters[] = {
+    const auto inputs = std::to_array<Rhi::SampledTexture>({
+        {"u_scene", scene.opaque},
+        {"u_sceneDepth", depth},
+    });
+    const auto parameters = std::to_array<Rhi::Parameter>({
         {"u_sunUV", Vec2(ctx.sun_uv_x, ctx.sun_uv_y)},
         {"u_sunVisible", ctx.sun_visible},
         {"u_strength", 0.85f},
-    };
+    });
     (void)Rhi::current_device().graphics().draw_fullscreen({
         .program = m_shader->handle(),
         .resources = *ctx.registry,
