@@ -401,6 +401,15 @@ public:
     };
 
     AudioRaycastResult audio_raycast(const glm::vec3& from, const glm::vec3& to) const;
+
+    // --- Shelter, for the simulation. Only the static world counts: never a creature, a moving
+    // body or an avatar, frozen or not. Collision that is not loaded does not block. ---
+
+    // Whether the static world lies between two points.
+    [[nodiscard]] bool world_blocks(const glm::vec3& from, const glm::vec3& to) const;
+    // How much of the sky is open above a point, 0..1000. Five fixed rays: one straight up
+    // for 400 and four leaning out by 30 degrees for 150 each.
+    [[nodiscard]] std::uint32_t sky_open_milli(const glm::vec3& at) const;
     float calculate_audio_occlusion(const glm::vec3& source, const glm::vec3& listener) const;
     std::vector<glm::vec3> calculate_audio_reflection_points(const glm::vec3& source,
                                                              const glm::vec3& listener,

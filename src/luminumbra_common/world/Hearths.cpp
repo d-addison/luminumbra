@@ -1,5 +1,6 @@
 #include "Hearths.h"
 
+#include "../systems/PhysicsSystem.h"
 #include "../systems/WeatherSystem.h"
 #include "../systems/WindFieldSystem.h"
 #include "GameSession.h"
@@ -190,10 +191,11 @@ Commands::Definition PlaceCommand(Hearths* hearths) {
                                                    : fallback;
         };
         const auto sky = sim::QuantizeFuelBedEnvironment(0.0f, number(3, 1.0f), glm::vec2(0.0f));
+        const glm::vec3 at{number(0, 0.0f), number(1, 0.0f), number(2, 0.0f)};
+        const auto logs = static_cast<std::size_t>(number(4, 6.0f));
         return Report(own,
-                      own.Place({number(0, 0.0f), number(1, 0.0f), number(2, 0.0f)},
-                                sky.sky_open_milli,
-                                static_cast<std::size_t>(number(4, 6.0f))));
+                      invocation.arguments.size() < 4 ? own.PlaceMeasured(at, logs)
+                                                      : own.Place(at, sky.sky_open_milli, logs));
     };
     return command;
 }
@@ -333,6 +335,13 @@ Hearths::Place(const glm::vec3& position, std::uint32_t sky_open_milli, std::siz
     return {.id = hearth.id};
 }
 
+HearthResult Hearths::PlaceMeasured(const glm::vec3& position, std::size_t logs) {
+    const auto placed = Place(position, 1000, logs);
+    if (placed.ok())
+        m_unmeasured.push_back(placed.id);
+    return placed;
+}
+
 HearthResult Hearths::Remove(std::uint32_t id) {
     if (std::erase_if(m_hearths, [&](const Hearth& hearth) { return hearth.id == id; }) == 0)
         return {HearthRefusal::NoHearth};
@@ -430,6 +439,14 @@ void Hearths::AdvanceTo(std::uint64_t tick, const Sampler& sample) {
     m_tick = tick;
 }
 
+void Hearths::MeasureSky(const std::function<std::uint32_t(const glm::vec3&)>& sky_open_milli) {
+    for (const auto id : m_unmeasured)
+        if (Hearth* hearth = Mutable(id))
+            hearth->weather.sky_open_milli =
+                (std::min)(sky_open_milli(hearth->Position() + glm::vec3(0.0f, 0.5f, 0.0f)), 1000u);
+    m_unmeasured.clear();
+}
+
 ComponentCodec Hearths::Codec() {
     ComponentCodec codec;
     codec.id = kComponent;
@@ -455,6 +472,7 @@ ComponentCodec Hearths::Codec() {
         [](void* state, entt::registry&, std::span<const ComponentRecord> records) noexcept {
             auto& own = *static_cast<Hearths*>(state);
             own.m_hearths.clear();
+            own.m_unmeasured.clear();
             own.m_tick.reset();
             for (const auto& record : records) {
                 Hearth hearth;
@@ -475,9 +493,14 @@ SessionModule Hearths::Module() {
                      .state = this,
                      .run = [](void* state, const SessionTaskContext& context) {
                          const GameSession& session = context.session;
-                         static_cast<Hearths*>(state)->AdvanceTo(
-                             context.tick,
-                             [&](const glm::vec3& at) { return SampleWeather(session, at); });
+                         auto& own = *static_cast<Hearths*>(state);
+                         if (const auto* physics = context.session.GetPhysicsSystem())
+                             own.MeasureSky([physics](const glm::vec3& at) {
+                                 return physics->sky_open_milli(at);
+                             });
+                         own.AdvanceTo(context.tick, [&](const glm::vec3& at) {
+                             return SampleWeather(session, at);
+                         });
                      }}};
     // The component holds all state, and a checkpoint already carries that. This only tells
     // the session that nothing is missing.

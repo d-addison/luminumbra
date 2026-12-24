@@ -119,6 +119,9 @@ public:
     // Takes the lowest free id. `sky_open_milli` is the host's measure of the open sky above
     // the bed, 0..1000. `logs` dry logs start beside it.
     HearthResult Place(const glm::vec3& position, std::uint32_t sky_open_milli, std::size_t logs);
+    // The same, but the end of the running tick measures the sky from the loaded collision.
+    // For a command or a task before "hearths.burn".
+    HearthResult PlaceMeasured(const glm::vec3& position, std::size_t logs);
     HearthResult Remove(std::uint32_t id);
     HearthResult Apply(std::uint32_t id, HearthAction action);
     // The same on a loose hearth, so that a copy answers whether an action is possible.
@@ -150,8 +153,11 @@ public:
 private:
     [[nodiscard]] Hearth* Mutable(std::uint32_t id);
     [[nodiscard]] ComponentCodec Codec();
+    void MeasureSky(const std::function<std::uint32_t(const glm::vec3&)>& sky_open_milli);
 
     std::vector<Hearth> m_hearths;
+    // From PlaceMeasured. Empty between ticks.
+    std::vector<std::uint32_t> m_unmeasured;
     // Not state: a restored world continues at its own tick.
     std::optional<std::uint64_t> m_tick;
 };

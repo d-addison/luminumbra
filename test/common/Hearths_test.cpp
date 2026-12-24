@@ -555,7 +555,7 @@ TEST_F(HearthSessionTest, TwoPlayersCannotTakeTheLastLog) {
 TEST_F(HearthSessionTest, AFireBurnsInTheSessionAndIsHashed) {
     Hearths hearths;
     auto session = Session(&hearths);
-    for (const auto* line : {"hearth.place 0 0 0", "hearth.add 1", "hearth.light 1"})
+    for (const auto* line : {"hearth.place 0 0 0 1", "hearth.add 1", "hearth.light 1"})
         Command(*session, line);
     Tick(*session);
     ASSERT_EQ(StateOf(hearths), FuelBedState::Burning);
@@ -588,7 +588,7 @@ TEST_F(HearthSessionTest, ScheduledRainPutsAFireOutInTheWindowAndSnowDoesNot) {
     for (const auto category : {WeatherCategory::Rain, WeatherCategory::Snow}) {
         Hearths hearths;
         auto session = Session(&hearths, false, 39321, category); // 0.6
-        for (const auto* line : {"hearth.place 0 0 0", "hearth.add 1", "hearth.light 1"})
+        for (const auto* line : {"hearth.place 0 0 0 1", "hearth.add 1", "hearth.light 1"})
             Command(*session, line);
         Tick(*session, 60 * 30);
         EXPECT_EQ(StateOf(hearths), FuelBedState::Burning);
@@ -633,7 +633,7 @@ TEST_F(HearthSessionTest, AWorldWithoutAHearthKeepsItsHash) {
 TEST_F(HearthSessionTest, ACheckpointContinuesTheFire) {
     Hearths hearths, received;
     auto host = Session(&hearths, false);
-    for (const auto* line : {"hearth.place 0 0 0", "hearth.add 1", "hearth.light 1"})
+    for (const auto* line : {"hearth.place 0 0 0 1", "hearth.add 1", "hearth.light 1"})
         Command(*host, line);
     Tick(*host, 3);
     RuntimeCheckpointReport report;
