@@ -219,8 +219,9 @@ location for it. At startup it lists the packs of `config/game-asset-packs.json`
 - A pack that is not installed is skipped. Generated plants, trees and rocks stay.
 - A damaged pack, an unlisted file or content that does not match refuses world entry. The
   message names the pack and the fault, or the repair command.
-- The world hash, saves and the simulation never see a kit. Kit rocks have no collision,
-  like the generated dressing rocks they replace.
+- Plants and trees are drawings: the simulation never sees them. Kit rocks also block bodies
+  and rays, so the host and every client need the same packs. Saves and world generation do
+  not change. The collision hash changes only in columns with a kit rock.
 
 A pack holds at most 1024 files and 512 MiB, packed and unpacked. No file is larger than
 64 MiB. The pins of all packs share one 1 MiB file, about 250 bytes for each packed file.
@@ -270,6 +271,13 @@ emission, subsurface and other finish classes, material library slots, LODs and 
 The last LOD must have at most 800 triangles, or the pack is refused. An entry in `glow` is
 a `luminumbra.emission.v1` profile without `masks` or `hum`. It turns the part's one
 emissive texture into an authored light.
+
+A rock blocks with its `prop.proxies`, turned and scaled with the model. Make them cover the
+stone that is above ground. The rock stands on its lowest proxy, sunk by 8 percent of the
+height of all proxies. Rigid bodies and rays use the exact proxies, with a hull rounded by at
+most 5 cm. Characters use boxes: a box stays as it is, a sphere or capsule becomes a box of
+equal ground area and height, and a hull becomes its bounding box. Build a slanted rock from
+several small boxes. Around each character the nearest 64 solids count, game solids first.
 
 **Shadows.** On presets with tree shadows, kit rocks and plants within 40 m cast sun shadows
 in the two near cascades, with the LOD the camera sees. They share the tree limit of 1,024

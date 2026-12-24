@@ -2,6 +2,7 @@
 
 #include "app/GameAssets.h"
 #include "app/WorldContentKit.h"
+#include "luminumbra_common/world/RockField.h"
 #include "rendering/Canopy.h"
 #include "rendering/FoliageGroundWork.h"
 #include "rendering/WorldKitDraws.h"
@@ -33,6 +34,7 @@ struct WorldKitContent {
     std::map<std::string, Model> plants; // Part id to its model. Cards cover the rest.
     std::optional<Trees> trees;
     std::vector<Model> rocks;
+    World::RockShapes rockShapes;     // Collision of `rocks`, in the same order.
     std::vector<std::string> notices; // Accepted content the engine cannot fully show.
 };
 
@@ -65,7 +67,13 @@ public:
     // The seam to whatever scatters rocks. `surface` is the terrain point below the rock.
     // Returns false when this rock stays procedural; the caller then adds its own mesh.
     // Asking again for a placed rock returns true and adds nothing.
+    // `World::RockField` built from CollisionShapes() blocks where this draws, as long as
+    // its sites return exactly the same points.
     bool PlaceRock(const glm::vec3& surface);
+    // Null when no pack supplies rocks.
+    [[nodiscard]] const World::RockShapes& CollisionShapes() const {
+        return content.rockShapes;
+    }
     // For a scatter that unloads cells. Takes the same point; unknown points are ignored.
     void RemoveRock(const glm::vec3& surface);
 

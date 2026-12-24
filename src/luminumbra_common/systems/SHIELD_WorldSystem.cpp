@@ -9653,6 +9653,7 @@ bool SHIELD_WorldSystem::refresh_chunk_collisions_batch(PhysicsSystem& physics_s
             }
             item.column.x = cc.x;
             item.column.z = cc.z;
+            item.column.rocks = collision_rocks(cc.x, cc.z);
             if (!sample_simulation_collision(
                     cc.x, cc.z, item.column.heights, chunk.heightmap_data, nullptr)) {
                 item.layers_ok = false;

@@ -9,9 +9,11 @@
 #include <nlohmann/json.hpp>
 
 #include <array>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <set>
 
 namespace {
@@ -261,6 +263,41 @@ TEST(WorldKits, RocksReplaceAStableShareOfTheScatter) {
     EXPECT_NE(kits.Draws(kView, {0, 12, 0}), nullptr);
     kits.ResetWorld();
     EXPECT_EQ(kits.Draws(kView, {0, 12, 0}), nullptr);
+}
+
+TEST(WorldKits, RocksBlockWhereTheyAreDrawn) {
+    const auto& shapes = Content().rockShapes;
+    ASSERT_TRUE(shapes);
+    ASSERT_EQ(shapes->size(), Content().rocks.size());
+    // The proxy that the fixture writes for every rock.
+    const auto& solid = shapes->front().solids.at(0);
+    EXPECT_EQ(solid.center, glm::vec3(0, .5f, 0));
+    EXPECT_EQ(solid.half_extents, glm::vec3(.4f, .5f, .4f));
+
+    std::vector<glm::vec3> points;
+    for (int i = 0; i < 16; ++i)
+        points.push_back({static_cast<float>(i), 10, 3});
+    const World::RockField field(shapes, [&](int, int) { return points; });
+    const auto column = field.column(0, 0);
+    ASSERT_TRUE(column);
+    WorldKits kits;
+    kits.Adopt(Content());
+    for (const auto& point : points)
+        kits.PlaceRock(point);
+    const auto draws = kits.Draws(kView, {0, 12, 0});
+    ASSERT_TRUE(draws);
+    std::map<std::string, Rendering::StaticMatrix4> drawn;
+    for (const auto& draw : draws->draws)
+        drawn.emplace(draw.key.instance_id, draw.world);
+    ASSERT_EQ(drawn.size(), column->poses.size());
+    for (const auto& pose : column->poses) {
+        const auto& world = drawn.at("world:rock:" + std::to_string(pose.id));
+        EXPECT_NEAR(world[0], std::cos(pose.yaw) * pose.scale, 1e-5);
+        EXPECT_NEAR(world[8], std::sin(pose.yaw) * pose.scale, 1e-5);
+        EXPECT_NEAR(world[12], pose.origin.x, 1e-5);
+        EXPECT_NEAR(world[13], pose.origin.y, 1e-5);
+        EXPECT_NEAR(world[14], pose.origin.z, 1e-5);
+    }
 }
 
 TEST(WorldKitDraws, SitesRestOnTheGroundAndLoseDetailWithDistance) {

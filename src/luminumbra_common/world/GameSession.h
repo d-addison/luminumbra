@@ -37,6 +37,7 @@
 #include <ctime>
 #include <deque>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -57,6 +58,7 @@ struct PlayerAvatar;
 struct PlayerAvatarOwnerState;
 struct PhysicsOwnerState;
 struct FarWorldAuthorityConfig;
+class RockField;
 } // namespace Luminumbra::World
 
 namespace Luminumbra::Ecs {
@@ -249,6 +251,8 @@ public:
     // Runtime content and subsequent persistence retain this session's configured roots.
     bool LoadWorldFrom(const std::string& worldId, const std::filesystem::path& save_root);
 
+    using RockFieldSource = std::function<std::shared_ptr<const World::RockField>(
+        const Systems::SHIELD_WorldSystem& world)>;
     // Copy on the owner thread, then prepare without reading any live session.
     // The opaque result owns all admitted input; cancellation never adopts it.
     struct WorldPreparationOptions {
@@ -282,6 +286,7 @@ public:
         bool owner_water_smoke = false;
         // Definition and item tables the container member is validated against.
         std::shared_ptr<const Containers::ContainerTables> container_tables;
+        RockFieldSource rock_fields{};
         Destruction::FractureLibrary fractures{};
     };
     struct WorldPreparation;
@@ -728,6 +733,14 @@ public:
     // null before either (callers must null-check).
     [[nodiscard]] const luminumbra::ai::CreatureSpeciesRegistry* GetSpeciesTable() const {
         return m_speciesTable.get();
+    }
+
+    // Collision for the kit rocks that stand in the world. The source gets each new world
+    // and returns its field, or null for none. Host and clients must install the same
+    // source and kit before the world opens. A saved-world check may call it off the main
+    // thread, for a world that nothing else uses.
+    void SetRockFieldSource(RockFieldSource source) {
+        m_rockFieldSource = std::move(source);
     }
 
     // Container definition and item tables. A save that carries container state refuses to load
@@ -1432,6 +1445,7 @@ private:
     std::shared_ptr<const luminumbra::ai::CreatureSpeciesRegistry> m_speciesTable;
     std::shared_ptr<const luminumbra::ai::DistantPolicy> m_distantPolicy;
     std::shared_ptr<const Containers::ContainerTables> m_containerTables;
+    RockFieldSource m_rockFieldSource;
     // Living-world substrate fields (lazily created when a participant first opts in, so a world
     // with none stays byte-identical). Anchored at the spawn point with a fixed grid extent.
     std::unique_ptr<luminumbra::foliage::SoilGrid> m_soilGrid;

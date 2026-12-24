@@ -10,7 +10,6 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <iterator>
 #include <numbers>
 #include <set>
@@ -25,8 +24,6 @@ namespace fs = std::filesystem;
 
 constexpr Rendering::KitReach kRockReach{220, 256};
 constexpr Rendering::KitReach kPlantReach{40, 256};
-constexpr std::uint64_t kRockShare = 4; // One rock in four comes from the kit.
-constexpr double kRockSink = 0.08;      // Share of the height below the surface.
 
 std::string Read(const fs::path& path) {
     constexpr std::uintmax_t kMaxBytes = 1u << 20;
@@ -244,14 +241,6 @@ void LoadRocks(const KitBrowser& browser, const Json& role, WorldKitContent& res
     }
 }
 
-// Placement already depends on the world seed, so its position is seed enough. The kit
-// draws from its own stream and never advances the scatter's.
-std::uint64_t RockId(const glm::vec3& surface) {
-    return Rendering::foliage_splitmix64(
-        (static_cast<std::uint64_t>(std::bit_cast<std::uint32_t>(surface.x)) << 32) |
-        std::bit_cast<std::uint32_t>(surface.z));
-}
-
 double Unit(std::uint64_t hash) {
     return static_cast<double>(hash >> 40) / 16777216.0;
 }
@@ -285,6 +274,14 @@ WorldKitContent LoadWorldKits(std::span<const InstalledPack> packs, const fs::pa
         } catch (const std::exception& error) {
             throw std::runtime_error("Kit pack " + pack.id + " was refused: " + error.what());
         }
+    }
+    if (!result.rocks.empty()) {
+        std::vector<fs::path> directories;
+        for (const auto& pack : packs)
+            directories.push_back(pack.directory);
+        result.rockShapes = World::LoadRockShapes(directories);
+        Require(result.rockShapes && result.rockShapes->size() == result.rocks.size(),
+                "the rock collision data does not match the rock models");
     }
     return result;
 }
@@ -320,31 +317,28 @@ void WorldKits::ResetWorld() {
 }
 
 bool WorldKits::PlaceRock(const glm::vec3& surface) {
-    if (content.rocks.empty())
+    if (!content.rockShapes)
         return false;
-    auto hash = RockId(surface);
-    if (hash % kRockShare != 0)
+    const auto choice = World::ChooseRock(surface, *content.rockShapes);
+    if (!choice)
         return false;
-    const auto id = hash;
-    if (rocks.contains(id))
+    if (rocks.contains(choice->id))
         return true; // A cell that streams in again asks for the same rock.
-    const auto next = [&hash] {
-        return hash = Rendering::foliage_splitmix64(hash);
-    };
     Rendering::KitSite site;
-    site.id = id;
-    site.model = content.rocks[next() % content.rocks.size()];
+    site.id = choice->id;
+    site.model = content.rocks[choice->shape];
     site.ground = surface;
-    site.yaw = 2 * std::numbers::pi * Unit(next());
-    site.scale = 0.85 + 0.35 * Unit(next());
-    site.sink = kRockSink * site.model->height * site.scale;
-    rocks.emplace(id, std::move(site));
+    site.yaw = choice->yaw;
+    site.scale = choice->scale;
+    // The site rests on the model's lowest point; the choice places the part origin.
+    site.sink = choice->sink - site.model->bottom * choice->scale;
+    rocks.emplace(choice->id, std::move(site));
     rocksChanged = true;
     return true;
 }
 
 void WorldKits::RemoveRock(const glm::vec3& surface) {
-    if (rocks.erase(RockId(surface)) != 0)
+    if (rocks.erase(World::RockId(surface)) != 0)
         rocksChanged = true;
 }
 
