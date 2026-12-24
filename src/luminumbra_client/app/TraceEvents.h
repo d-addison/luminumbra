@@ -30,8 +30,6 @@ struct TraceEvents {
     }
 
     void seed(const nlohmann::json& ecotope) {
-        if (mirror.simulated_source() != nullptr)
-            return;
         const auto roads = ecotope.find("old_roads");
         if (roads == ecotope.end() || !roads->is_array())
             return;

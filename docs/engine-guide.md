@@ -1506,8 +1506,8 @@ solver also supports amortized grid resizing. See the [water limits](known-limit
 
 ### Ground traces
 
-The client samples grounded walking, combustion transitions and predator catches
-after simulation ticks. Each entry into a one-metre cell increases soil tint and
+The simulation records grounded walking, combustion transitions and predator
+catches of everybody, and every peer draws the same field. Each entry into a one-metre cell increases soil tint and
 reduces grass density and height. Four crossings leave about a quarter of the
 blades at a quarter of their height. Fire suppresses grass and darkens the soil
 until 900 simulation ticks (30 seconds) after burnout. Regrowth restores any
@@ -1516,13 +1516,15 @@ underlying path or blood stain.
 World authors can supply `worlds/atlas/ecotopes/<worldType>.json` with an
 `old_roads` array of world-space ground positions in metres. For example,
 `{"old_roads":[[12,8,-5],[13,8,-5]]}` seeds two fully worn cells. Missing
-inputs leave the ground untouched.
+inputs leave the ground untouched. Each client draws these roads from its own
+files, under the shared tracks. They never fade and never enter the simulation.
 
 The renderer publishes up to 256 changed cells per frame, including seeds and
 expirations. Bursts drain over subsequent frames. A 512 by 512 cache checks
 world tile and ground height before applying each stamp. Distant cells sharing
-a slot evict one another. Traces reset on world entry and never enter simulation
-authority, saves or replication.
+a slot evict one another. Tracks and stains fade after 18,000 ticks (10 minutes).
+The field is part of authority and saves, and holds at most 65,536 cells. Captures
+and scenarios keep a field of their own client, which resets on world entry.
 
 ## Install and embed the runtime {#installed-runtime-sdk}
 
