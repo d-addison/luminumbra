@@ -22,6 +22,7 @@
 #include <glad/glad.h>
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
+#include <glm/gtc/type_ptr.hpp>
 
 #include <algorithm>
 #include <array>
@@ -32,8 +33,10 @@
 #include <exception>
 #include <limits>
 #include <new>
+#include <span>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 
@@ -1373,6 +1376,33 @@ void FarRegionPass::draw(const FarRegionMesh& mesh, u32 count, FarRegionDraw com
                          nullptr);
 }
 
+namespace {
+// A program made for another device has no OpenGL name. Its parameters go to the receiver.
+bool reachable(ProgramHandle program) noexcept {
+    return has_uniform_receiver() || Gl::program_name(program) != 0;
+}
+// OpenGL uses the cached location, so a tile costs no lookup.
+template<class T>
+void send(ProgramHandle handle, std::string_view name, GLint location, const T& value) noexcept {
+    if (has_uniform_receiver()) {
+        set_uniform(handle, name, value);
+        return;
+    }
+    const auto program = Gl::program_name(handle);
+    if constexpr (std::is_same_v<T, int>)
+        glProgramUniform1i(program, location, value);
+    else if constexpr (std::is_same_v<T, float>)
+        glProgramUniform1f(program, location, value);
+    else if constexpr (std::is_same_v<T, glm::vec3>)
+        glProgramUniform3fv(program, location, 1, glm::value_ptr(value));
+    else if constexpr (std::is_same_v<T, glm::ivec3>)
+        glProgramUniform3iv(program, location, 1, glm::value_ptr(value));
+    else
+        glProgramUniform2fv(
+            program, location, static_cast<GLsizei>(value.size()), glm::value_ptr(value.front()));
+}
+} // namespace
+
 void FarParameters::CacheLocations(ProgramHandle handle) noexcept {
     *this = {};
     program_ = handle;
@@ -1398,22 +1428,20 @@ void FarParameters::CacheLocations(ProgramHandle handle) noexcept {
     world_ = glGetUniformLocation(program, "u_farWorldOrigin");
 }
 void FarParameters::Reset() noexcept {
-    const auto program = Gl::program_name(program_);
-    if (!program)
+    if (!reachable(program_))
         return;
-    glProgramUniform1i(program, records_, 0);
+    send(program_, "u_farUseRecords", records_, 0);
     using_records_ = false;
-    glProgramUniform1i(program, ladder_, 0);
-    glProgramUniform1f(program, bias_, 0);
-    glProgramUniform1i(program, count_, 0);
-    glProgramUniform1i(program, arrival_, 0);
-    glProgramUniform1f(program, near_, 0);
-    glProgramUniform1f(program, far_, 0);
+    send(program_, "u_farWorldLadder", ladder_, 0);
+    send(program_, "u_farRayBiasMeters", bias_, 0.0f);
+    send(program_, "u_farLiveCellCount", count_, 0);
+    send(program_, "u_farArrivalEligible", arrival_, 0);
+    send(program_, "u_farClipNearRadius", near_, 0.0f);
+    send(program_, "u_farClipFarRadius", far_, 0.0f);
 }
 void FarParameters::UseInstanceOrigin(bool enabled) noexcept {
-    const auto program = Gl::program_name(program_);
-    if (program)
-        glProgramUniform1i(program, instance_, enabled ? 1 : 0);
+    if (reachable(program_))
+        send(program_, "u_useInstanceOrigin", instance_, enabled ? 1 : 0);
 }
 void FarParameters::Begin() noexcept {
     // One origin-mode transition at the boundary after live MDI, for either
@@ -1423,23 +1451,23 @@ void FarParameters::Begin() noexcept {
     tier_edge_ = 0;
 }
 bool FarParameters::Prepare(const FarWorldDrawCommand& command) noexcept {
-    const auto program = Gl::program_name(program_);
-    if (!program || !std::isfinite(command.view_ray_bias_meters) ||
+    if (!reachable(program_) || !std::isfinite(command.view_ray_bias_meters) ||
         command.view_ray_bias_meters < 0 || command.live_cell_count < 0 ||
         command.live_cell_count > static_cast<std::int32_t>(kFarWorldLiveCellLimit))
         return false;
     if (first_) {
-        glProgramUniform1i(program, ladder_, 1);
-        glProgramUniform1f(program, near_, static_cast<float>(kFarWorldInnerRadiusMeters));
-        glProgramUniform1f(program, far_, 0);
-        glProgramUniform1i(program, count_, command.live_cell_count);
+        send(program_, "u_farWorldLadder", ladder_, 1);
+        send(
+            program_, "u_farClipNearRadius", near_, static_cast<float>(kFarWorldInnerRadiusMeters));
+        send(program_, "u_farClipFarRadius", far_, 0.0f);
+        send(program_, "u_farLiveCellCount", count_, command.live_cell_count);
         first_ = false;
     }
     if (using_records_ != command.use_draw_record) {
-        if (records_ < 0)
+        if (!SupportsRecords())
             return false;
         using_records_ = command.use_draw_record;
-        glProgramUniform1i(program, records_, using_records_ ? 1 : 0);
+        send(program_, "u_farUseRecords", records_, using_records_ ? 1 : 0);
     }
     if (using_records_)
         return true;
@@ -1447,28 +1475,36 @@ bool FarParameters::Prepare(const FarWorldDrawCommand& command) noexcept {
     // tier invariants; every tile still uploads its exact origin/arrival spans.
     if (tier_edge_ != command.tile_edge_meters) {
         tier_edge_ = command.tile_edge_meters;
-        glProgramUniform1f(program, edge_, tier_edge_);
-        glProgramUniform1f(
-            program, outer_, static_cast<float>(command.horizontal_outer_clip_meters));
-        glProgramUniform1f(program, finer_outer_, FarWorldFinerOuterRadius(tier_edge_));
-        glProgramUniform1f(program, bias_, static_cast<float>(command.view_ray_bias_meters));
+        send(program_, "u_farTileEdge", edge_, tier_edge_);
+        send(program_,
+             "u_farOuterRadius",
+             outer_,
+             static_cast<float>(command.horizontal_outer_clip_meters));
+        send(program_, "u_farFinerOuterRadius", finer_outer_, FarWorldFinerOuterRadius(tier_edge_));
+        send(program_,
+             "u_farRayBiasMeters",
+             bias_,
+             static_cast<float>(command.view_ray_bias_meters));
     }
-    glProgramUniform1i(program, arrival_, command.arrival_eligible ? 1 : 0);
-    // Flatten without relying on padding between nested std::array objects.
-    std::array<GLfloat, 8> spans{};
-    for (std::size_t i = 0; i < command.child_local_y_spans.size(); ++i) {
-        spans[2 * i] = command.child_local_y_spans[i][0];
-        spans[2 * i + 1] = command.child_local_y_spans[i][1];
-    }
-    glProgramUniform2fv(program, children_, 4, spans.data());
-    glProgramUniform3iv(program, chunk_, 1, command.origin_chunk.data());
-    glProgramUniform3fv(program, remainder_, 1, command.origin_remainder.data());
-    glProgramUniform3fv(program, relative_, 1, command.relative_origin.data());
-    glProgramUniform3fv(program, world_, 1, command.world_origin.data());
+    send(program_, "u_farArrivalEligible", arrival_, command.arrival_eligible ? 1 : 0);
+    std::array<glm::vec2, 4> spans{};
+    static_assert(std::tuple_size_v<decltype(command.child_local_y_spans)> == 4);
+    for (std::size_t i = 0; i < spans.size(); ++i)
+        spans[i] = {command.child_local_y_spans[i][0], command.child_local_y_spans[i][1]};
+    send(program_, "u_farChildY", children_, std::span<const glm::vec2>(spans));
+    send(program_, "u_farOriginChunk", chunk_, glm::make_vec3(command.origin_chunk.data()));
+    send(program_,
+         "u_farOriginRemainder",
+         remainder_,
+         glm::make_vec3(command.origin_remainder.data()));
+    send(
+        program_, "u_farRelativeOrigin", relative_, glm::make_vec3(command.relative_origin.data()));
+    send(program_, "u_farWorldOrigin", world_, glm::make_vec3(command.world_origin.data()));
     return true;
 }
 bool FarParameters::SupportsRecords() const noexcept {
-    return records_ >= 0 && Gl::program_name(program_);
+    // Every other device keeps the records in a buffer of its own.
+    return Gl::program_name(program_) ? records_ >= 0 : has_uniform_receiver();
 }
 } // namespace Rhi
 } // namespace Luminumbra::Rendering
