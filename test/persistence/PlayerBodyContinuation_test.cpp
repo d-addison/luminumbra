@@ -13,9 +13,11 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <fstream>
 #include <map>
 #include <stdexcept>
+#include <utility>
 
 namespace {
 namespace P = Luminumbra::Persistence;
@@ -407,6 +409,33 @@ BodyStepResult GroundStep(const ContinuationPlan& plan, BodyRegistry& roster, Su
     auto step = StepBodies(roster, tick, hooks);
     entry.legality = {};
     return step;
+}
+
+// A dedicated host reads the ground only after its world has loaded, so the
+// scene rules run there and must stay as strict as for a sealed fixture.
+TEST(PlayerBodyContinuation, HostScene) {
+    auto plan = Plan(Course::Ground);
+    const auto geometry = std::exchange(plan->geometry, {});
+    const auto open = ContinuationModuleDigest(*plan);
+    plan->host_checks_scene = true;
+    EXPECT_NE(ContinuationModuleDigest(*plan), open);
+    plan->geometry = geometry;
+    auto state = Standing(*plan);
+    state.modules.insert(state.modules.begin(), {5, 1, std::vector<std::uint8_t>(kGroundBytes)});
+    plan->geometry.clear();
+    const auto check = [&](const BodyState& saved, std::span<const SweepCandidate> scene) {
+        BodyRegistry roster;
+        Check(roster.Add(Entry(*plan, saved)), "roster");
+        std::string error;
+        return CheckBodyScene(*plan, roster, saved.key, scene, error) ? std::string("ok") : error;
+    };
+    EXPECT_EQ(check(state, geometry), "ok");
+    EXPECT_EQ(check(state, {}), "Missing body support.");
+    auto wall = geometry;
+    wall.push_back(aim_fixture::Box(2, {0, 900, 0}, {200, 200, 200}));
+    EXPECT_EQ(check(state, wall), kBlockedClearance);
+    state.support.support_id ^= 1;
+    EXPECT_EQ(check(state, geometry), "Missing body support.");
 }
 
 TEST(PlayerBodyContinuation, SoloOwner) {
@@ -818,20 +847,29 @@ TEST(PlayerBodyContinuation, FullWorld) {
     const auto rev = restored.WorldRevision();
     const auto* physics = restored.GetPhysicsSystem();
     auto metadata = nlohmann::json::parse(ReadClockTestFile(dir / "world_info.json"));
-    auto envelope = nlohmann::json::parse(metadata.at("owner_continuation").get<std::string>());
-    envelope["version"] = 99;
-    metadata["owner_continuation"] = envelope.dump();
-    ASSERT_TRUE(Luminumbra::Test::WriteIndexedSingleton(dir, "world_info.json", metadata.dump()));
-    const auto damaged = Files(dir);
-    EXPECT_FALSE(restored.LoadWorld(id));
-    EXPECT_FALSE(restored.LoadWorldStateFrom(dir));
-    const auto prepared =
-        GameSession::PrepareWorldLoad(restored.CaptureWorldPreparationOptions(), id);
-    EXPECT_FALSE(restored.AdoptPreparedWorld(prepared));
-    EXPECT_EQ(restored.WorldRevision(), rev);
-    EXPECT_EQ(restored.GetPhysicsSystem(), physics);
-    EXPECT_EQ(HashRegistry(restored.BodyRoster()), original);
-    EXPECT_EQ(Files(dir), damaged);
-    EXPECT_FALSE(P::journal_pending(dir));
+    const auto saved = nlohmann::json::parse(metadata.at("owner_continuation").get<std::string>());
+    // A save without its local player is a headless one: this session must not
+    // open it and lose the player.
+    const std::array<std::pair<const char*, nlohmann::json>, 2> damage{
+        {{"version", 99}, {"player", nullptr}}};
+    for (const auto& [field, value] : damage) {
+        SCOPED_TRACE(field);
+        auto envelope = saved;
+        envelope[field] = value;
+        metadata["owner_continuation"] = envelope.dump();
+        ASSERT_TRUE(
+            Luminumbra::Test::WriteIndexedSingleton(dir, "world_info.json", metadata.dump()));
+        const auto damaged = Files(dir);
+        EXPECT_FALSE(restored.LoadWorld(id));
+        EXPECT_FALSE(restored.LoadWorldStateFrom(dir));
+        const auto prepared =
+            GameSession::PrepareWorldLoad(restored.CaptureWorldPreparationOptions(), id);
+        EXPECT_FALSE(restored.AdoptPreparedWorld(prepared));
+        EXPECT_EQ(restored.WorldRevision(), rev);
+        EXPECT_EQ(restored.GetPhysicsSystem(), physics);
+        EXPECT_EQ(HashRegistry(restored.BodyRoster()), original);
+        EXPECT_EQ(Files(dir), damaged);
+        EXPECT_FALSE(P::journal_pending(dir));
+    }
 }
 } // namespace

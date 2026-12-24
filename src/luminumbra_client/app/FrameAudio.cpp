@@ -1,6 +1,7 @@
 #include "app/FrameAudio.h"
 #include "app/WildlifeContacts.h"
 
+#include "app/FarmSpeciesCache.h"
 #include "audio/AudioPropagationSystem.h"   // ComputeWaterfallRoar (static)
 #include "audio/EnvironmentalAudioSystem.h" // day/night beds + biome/weather reverb
 #include "audio/IAudioManager.h"
@@ -12,6 +13,7 @@
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/systems/WeatherSystem.h"
 #include "luminumbra_common/world/GameSession.h"
+#include "player/BodySounds.h"
 #include "rendering/Camera.h"
 #include "rendering/Canopy.h"
 #include "rendering/LiquidBody.h"
@@ -86,32 +88,34 @@ SurfaceStep StepOn(const Luminumbra::Systems::SHIELD_WorldSystem& world, const g
     const auto live = world.ResidentWaterAt(at.x, at.z);
     const float bed = live ? static_cast<float>(live->bed_mm) / 1000.0f : height;
     const glm::vec3 contact(at.x, bed, at.z);
-    const bool wet = at.y >= bed && (live ? live->wet() : world.IsUnderwater(contact));
+    // Feet may rest a little under the coarse bed. Well below it is a cave.
+    const bool wet = at.y >= bed - 1.0f && (live ? live->wet() : world.IsUnderwater(contact));
     return {FrameAudioState::FootstepEvent(support, wet), contact};
 }
 
-// Material-keyed player footsteps.
+// Material-keyed player footsteps. The body controller decides when a foot or the whole
+// body strikes the ground; this only names the surface under that contact. Live play only,
+// never in scenario captures.
 void UpdatePlayerFootsteps(ClientAppContext& app,
                            FrameAudioState& audio,
                            GameState currentState,
-                           float deltaTime,
                            Luminumbra::Client::IAudioManager* audioManager,
-                           Luminumbra::Rendering::Camera* camera,
                            Luminumbra::world::GameSession* gameSession,
-                           const ScenarioHarness::RuntimeScenarioConfig& scenario_config) {
-    // Player FOOTSTEPS (interactive audio): when the player walks, play a footstep keyed to the
-    // surface material under them (stone vs grass/soil/etc.), at a distance-based cadence so it
-    // tracks speed. Render/audio-only; live play only (never in scenario captures, so
-    // determinism and the visual gates are untouched). Stride length / speed gates are tunable
-    // by ear.
-    if (currentState == GameState::IN_GAME && audioManager && camera && !app.hud.paused &&
-        !scenario_config.active() && gameSession && gameSession->GetWorldSystem()) {
-        const glm::vec3 fp = camera->Position;
-        if (audio.PlayerFootstep(fp, deltaTime)) {
-            const auto step = StepOn(*gameSession->GetWorldSystem(), fp);
-            audioManager->PlayOneShot(step.event, step.contact);
-            audio.traversalCue = .35f;
-        }
+                           const ScenarioHarness::RuntimeScenarioConfig& scenario_config,
+                           const BodySoundUpdate& player) {
+    if (currentState != GameState::IN_GAME || !audioManager || app.hud.paused ||
+        scenario_config.active() || !gameSession || !gameSession->GetWorldSystem())
+        return;
+    for (const auto& event : player.play) {
+        if (!StrikesSurface(event))
+            continue;
+        const auto& mm = event.position_mm;
+        const glm::vec3 fp(static_cast<float>(static_cast<double>(mm[0]) / 1000.0),
+                           static_cast<float>(static_cast<double>(mm[1]) / 1000.0),
+                           static_cast<float>(static_cast<double>(mm[2]) / 1000.0));
+        const auto step = StepOn(*gameSession->GetWorldSystem(), fp);
+        audioManager->PlayOneShot(step.event, fp);
+        audio.traversalCue = .35f;
     }
 }
 
@@ -299,7 +303,7 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
                 // has a call event in the bank; an unspecified/legacy id falls back to
                 // grovestrider.
                 std::string ev = "creature_grovestrider_call";
-                for (const auto& sp : app.hud.creatureSpecies.all()) {
+                for (const auto& sp : app.hud.game->creatureSpecies.all()) {
                     if (sp.species_id() == bestSpecies) {
                         ev = "creature_" + sp.id + "_call";
                         break;
@@ -423,9 +427,9 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
                 std::exchange(dressing.wildlifeContacts, {}),
                 pc,
                 [&](const glm::vec3& at) -> std::string {
-                    const auto* world = gameSession->GetWorldSystem();
-                    return world ? StepOn(*world, at + glm::vec3(0.0f, 0.5f, 0.0f)).event
-                                 : "footstep_soil";
+                    const auto* ground = gameSession->GetWorldSystem();
+                    return ground ? StepOn(*ground, at + glm::vec3(0.0f, 0.5f, 0.0f)).event
+                                  : "footstep_soil";
                 });
             audio.BeginCreatureFrame();
             const auto& reg = gameSession->GetRegistry();
@@ -492,7 +496,8 @@ void UpdateFrameAudio(ClientAppContext& app,
                       luminumbra::core::SystemConfig& systemConfig,
                       Luminumbra::world::GameSession* gameSession,
                       Luminumbra::Rendering::RenderPipeline& renderPipeline,
-                      const ScenarioHarness::RuntimeScenarioConfig& scenario_config) {
+                      const ScenarioHarness::RuntimeScenarioConfig& scenario_config,
+                      const BodySoundUpdate& player) {
     UpdateListenerEnvironment(
         currentState, deltaTime, audioManager, envAudio, camera, gameSession, renderPipeline);
     // Drain even when muted. Re-enabling playback must not replay a stale hit.
@@ -501,7 +506,7 @@ void UpdateFrameAudio(ClientAppContext& app,
                           ? audioManager
                           : nullptr);
     UpdatePlayerFootsteps(
-        app, audio, currentState, deltaTime, audioManager, camera, gameSession, scenario_config);
+        app, audio, currentState, audioManager, gameSession, scenario_config, player);
     UpdateLivingWorldAudio(app,
                            audio,
                            currentState,

@@ -582,6 +582,8 @@ ReplicationServer::BroadcastBodySnapshots(std::uint64_t server_tick,
                                           const std::vector<BodyInterestCandidate>& candidates,
                                           std::int64_t radius_mm) {
     BodyBroadcastStats stats;
+    m_last_broadcast_total_bytes = 0;
+    m_last_broadcast_max_client_bytes = 0;
     for (auto& [id, link] : m_clients) {
         (void)id;
         if (!link.body || !link.body_out || !link.transport || link.closed ||
@@ -604,6 +606,9 @@ ReplicationServer::BroadcastBodySnapshots(std::uint64_t server_tick,
             ++stats.refused;
             continue;
         }
+        m_last_broadcast_total_bytes += frame.size();
+        m_last_broadcast_max_client_bytes =
+            std::max(m_last_broadcast_max_client_bytes, frame.size());
         if (link.transport->SendFrame(frame, FrameDelivery::Unreliable))
             ++stats.sent;
         else
@@ -751,6 +756,45 @@ std::size_t ReplicationServer::BroadcastTraceDeltas(std::uint64_t server_tick,
     return sent;
 }
 
+std::size_t ReplicationServer::BroadcastComponents(std::uint64_t server_tick,
+                                                   const ComponentRegistry& components,
+                                                   const entt::registry& registry,
+                                                   std::string& error,
+                                                   std::size_t budget) {
+    if (m_clients.empty())
+        return 0;
+    auto schema = components.Schema(ComponentScope::Required);
+    if (schema.empty() && !m_component_state)
+        return 0;
+    std::string bytes;
+    if (!components.Encode(registry, ComponentScope::Required, bytes, error))
+        return 0;
+    if (!m_component_state || m_component_state->schema != schema ||
+        m_component_state->bytes != bytes) {
+        auto state = std::make_shared<ComponentState>();
+        if (!DecodeComponentBlocks(bytes, state->blocks, error))
+            return 0;
+        state->schema = std::move(schema);
+        state->bytes = std::move(bytes);
+        m_component_state = std::move(state);
+    }
+    std::size_t sent = 0;
+    for (auto& [client_id, link] : m_clients) {
+        (void)client_id;
+        if (!link.transport || link.close_pending || link.closed)
+            continue;
+        link.components.Update(server_tick, m_component_state);
+        const auto frame = link.components.Frame(
+            std::min({budget, kMaxFramePayloadBytes, link.transport->MaxFramePayloadBytes()}));
+        // A refused frame stays at the front for the next broadcast.
+        if (frame.empty() || !link.transport->SendFrame(frame, FrameDelivery::Reliable))
+            continue;
+        link.components.FrameSent(frame.size());
+        ++sent;
+    }
+    return sent;
+}
+
 const world::TraceAckedRevisions* ReplicationServer::TraceAcked(std::uint32_t client_id) const {
     const auto it = m_clients.find(client_id);
     return it == m_clients.end() ? nullptr : &it->second.trace_acked;
@@ -758,7 +802,11 @@ const world::TraceAckedRevisions* ReplicationServer::TraceAcked(std::uint32_t cl
 
 std::uint32_t ReplicationServer::AckedSnapshotSeq(std::uint32_t client_id) const {
     const auto it = m_clients.find(client_id);
-    return it == m_clients.end() ? 0u : it->second.inbound.acked_snapshot_seq();
+    if (it == m_clients.end())
+        return 0u;
+    const auto& link = it->second;
+    return link.body_out ? link.body_out->newest_acked_snapshot()
+                         : link.inbound.acked_snapshot_seq();
 }
 
 // backpressure + snapshot-aging telemetry. All derived from live
@@ -769,6 +817,12 @@ namespace {
 std::uint32_t SeqAge(std::uint32_t next_snapshot_seq, std::uint32_t acked) {
     const std::uint32_t last_sent = next_snapshot_seq > 0 ? next_snapshot_seq - 1u : 0u;
     return last_sent >= acked ? last_sent - acked : 0u;
+}
+// A body client is served by its own snapshot stream, with its own acknowledgements.
+template<class Link>
+std::uint32_t LinkAge(const Link& link) {
+    return link.body_out ? link.body_out->snapshot_age()
+                         : SeqAge(link.next_snapshot_seq, link.inbound.acked_snapshot_seq());
 }
 // Nearest-rank p95 over an unsorted value set (sorts a copy); 0 for an empty set.
 std::uint32_t Percentile95U32(std::vector<std::uint32_t> v) {
@@ -789,7 +843,7 @@ std::uint32_t ReplicationServer::SnapshotAge(std::uint32_t client_id) const {
     const auto it = m_clients.find(client_id);
     if (it == m_clients.end())
         return 0u;
-    return SeqAge(it->second.next_snapshot_seq, it->second.inbound.acked_snapshot_seq());
+    return LinkAge(it->second);
 }
 
 std::uint32_t ReplicationServer::PeakOutboundQueueDepth(std::uint32_t client_id) const {
@@ -827,7 +881,7 @@ std::uint32_t ReplicationServer::SnapshotAgeP95() const {
     ages.reserve(m_clients.size());
     for (const auto& [id, link] : m_clients) {
         (void)id;
-        ages.push_back(SeqAge(link.next_snapshot_seq, link.inbound.acked_snapshot_seq()));
+        ages.push_back(LinkAge(link));
     }
     return Percentile95U32(std::move(ages));
 }
@@ -1101,6 +1155,10 @@ void ReplicationClient::DrainInbound(FrameReceiveBudget& work) {
             if (delivery == FrameDelivery::Reliable &&
                 frame.size() <= m_transport->MaxReceiveFramePayloadBytes())
                 ApplyDestructionFrame(frame);
+        } else if (type == ReplMessageType::Components) {
+            if (delivery == FrameDelivery::Reliable &&
+                frame.size() <= m_transport->MaxReceiveFramePayloadBytes())
+                m_components.Receive(frame);
         } else if (type == ReplMessageType::ContainerDelta) {
             if (frame.size() <=
                 std::min(kMaxFramePayloadBytes, m_transport->MaxReceiveFramePayloadBytes()))

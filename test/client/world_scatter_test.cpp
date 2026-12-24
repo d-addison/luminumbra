@@ -599,7 +599,7 @@ TEST_F(WorldScatterStreaming, TakenRocksAreDrawnOnceAndGivenBackAtTheSamePoint) 
         for (const auto layer : kLayers) {
             for (const auto& cell : ScatterCellsInReach(layer, focus, ScatterRule(layer).reach_m)) {
                 for (const auto& p : content.cell(cell)) {
-                    const auto ground = p.position + glm::vec3(0, p.settle, 0);
+                    const auto& ground = p.surface;
                     if (layer == ScatterLayer::Rock && RockTaker::Takes(ground)) {
                         out.first.insert(RockTaker::Bits(ground));
                         continue;
@@ -894,7 +894,7 @@ namespace World = Luminumbra::World;
 World::RockShapes KitRocks() {
     std::vector<luminumbra::body::RockShape> shapes(2);
     for (auto& shape : shapes) {
-        shape.solids.push_back({.center = {0, 1, 0}, .half_extents = {1, 1, 1}});
+        shape.solids.push_back({.center = {0, 1, 0}, .half_extents = {1, 1, 1}, .points = {}});
         shape.height = 2;
     }
     return std::make_shared<const std::vector<luminumbra::body::RockShape>>(std::move(shapes));

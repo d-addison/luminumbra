@@ -5111,11 +5111,12 @@ bool RenderPipeline::apply_graphics(const luminumbra::core::ResolvedGraphics& re
     pool.small_gpu = m_texture_pool.small_gpu;
     // Reserve space for the three model arrays and skins alongside terrain.
     // Only reload on crossing the threshold, never during per-frame sampling.
-    const auto full = Rhi::SceneTextures::pinned_bytes(m_staticModelContentEnabled, 0) +
+    const auto skins = m_scene_textures.skinned_set_count();
+    const auto full = Rhi::SceneTextures::pinned_bytes(m_staticModelContentEnabled, 0, skins) +
                       m_scene_textures.model_page_bytes();
     const unsigned first = full >= pool.budget * 9 / 10 ? 1u : 0u;
     if (m_started && (m_treeImpostorsEnabled || m_treeAtlasPlan.first)) {
-        pool.pinned = Rhi::SceneTextures::pinned_bytes(m_staticModelContentEnabled, first) +
+        pool.pinned = Rhi::SceneTextures::pinned_bytes(m_staticModelContentEnabled, first, skins) +
                       m_scene_textures.model_page_bytes();
         try {
             refresh_tree_atlases(pool, config.shared_tree_impostors);
@@ -6033,6 +6034,11 @@ bool RenderPipeline::load_skinned_texture_sets(const std::vector<SkinnedTextureF
     return m_scene_textures.load_skinned_texture_sets(sets);
 }
 
+namespace {
+// The generated leaf sprays under a name that no mesh has, so a kit cannot replace them.
+constexpr const char* kLeafSprayKey = "procgen://leaf_spray";
+} // namespace
+
 void RenderPipeline::register_static_model_textures() {
     // Data-driven: data/models/trees/tree_textures.json maps each part mesh to its
     // albedo/normal/surface .ltex files, or to the name of an engine-generated texture
@@ -6086,12 +6092,25 @@ void RenderPipeline::register_static_model_textures() {
             tex.retentionMask = m.value("retention_mask", false);
             tex.seasonRamp = SeasonRamp::Parse(m);
             m_staticModelTextures[mesh] = tex;
+            if (m.value("generated", std::string{}) == "leaf_spray")
+                m_staticModelTextures[kLeafSprayKey] = tex;
         }
+        // The leaf spray key is a second name for one of the models, not another model.
         LUMINUMBRA_CORE_INFO("Static-model textures registered ({} models).",
-                             m_staticModelTextures.size());
+                             m_staticModelTextures.size() -
+                                 m_staticModelTextures.count(kLeafSprayKey));
     } catch (const std::exception& e) {
         LUMINUMBRA_CORE_WARN("tree_textures.json parse failed: {}", e.what());
     }
+}
+
+bool RenderPipeline::share_leaf_texture(const std::string& mesh_path) {
+    const auto* leaves = static_model_tex(kLeafSprayKey);
+    if (!leaves)
+        return false;
+    const StaticModelTex shared = *leaves; // Inserting may move the source.
+    m_staticModelTextures.insert_or_assign(mesh_path, shared);
+    return true;
 }
 
 void RenderPipeline::load_material_texture_lut() {

@@ -1,3 +1,4 @@
+#include "../BalancedBodies.h"
 #include "ModeHelpers.h"
 #include "Modes.h"
 #include "luminumbra_common/ai/DistantPolicy.h"
@@ -42,6 +43,10 @@ int RunNetHost(const ServerCliOptions& options) {
                          options.host,
                          listener.port());
 
+    if (!Luminumbra::Server::UseBalancedBodies(config)) {
+        LUMINUMBRA_CORE_ERROR("net-host: the body policy was refused");
+        return 1;
+    }
     Luminumbra::Server::ServerWorldRunner runner(std::move(config));
     if (!runner.Boot()) {
         LUMINUMBRA_CORE_ERROR("net-host: session failed to boot");
@@ -50,6 +55,7 @@ int RunNetHost(const ServerCliOptions& options) {
 
     auto& server = runner.Replication();
     std::vector<std::unique_ptr<Luminumbra::Net::TcpTransport>> transports;
+    std::vector<std::unique_ptr<Luminumbra::Net::AdmittedReplicationTransport>> gates;
     std::vector<std::uint32_t> client_ids;
     transports.reserve(expected_clients);
     client_ids.reserve(expected_clients);
@@ -166,8 +172,18 @@ int RunNetHost(const ServerCliOptions& options) {
             return 1;
         }
         const std::uint32_t client_id = hello.client_id;
-        if (!runner.AttachClient(client_id, transport.get()))
+        auto local = expected_hello;
+        local.client_id = 0;
+        auto gate = std::make_unique<Luminumbra::Net::AdmittedReplicationTransport>(
+            *transport,
+            Luminumbra::Net::ReplicationAdmissionRole::Host,
+            std::move(local),
+            client_id);
+        if (!AwaitBodyAdmission(*gate, *runner.BodyIdentity(), [] {}))
             return 1;
+        if (!runner.AttachClient(client_id, gate.get()))
+            return 1;
+        gates.push_back(std::move(gate));
         client_ids.push_back(client_id);
         transports.push_back(std::move(transport));
         LUMINUMBRA_CORE_INFO("net-host: client id {} joined on port {} ({}/{}).",
@@ -215,13 +231,8 @@ int RunNetHost(const ServerCliOptions& options) {
             }
             return 1;
         }
-        if (runner.BodyIdentity()) {
-            if (!runner.BroadcastBodies())
-                return 1;
-        } else {
-            const auto states = Luminumbra::World::BuildAvatarReplStates(runner.Avatars());
-            server.BroadcastSnapshot(executed, states); // reliable over TCP
-        }
+        if (!runner.BroadcastBodies())
+            return 1;
         std::size_t connected_count = 0;
         for (const auto& transport : transports) {
             if (transport->IsPeerConnected()) {
@@ -277,18 +288,24 @@ int RunNetJoin(const ServerCliOptions& options) {
     // Send our Hello FIRST (before any usercmd) so the host reads our declared id and validates
     // the shared world (protocol/seed/preset). Same wire form as the lockstep handshake Hello;
     // the host consumes exactly this one frame pre-AddClient, then the usercmd stream follows.
-    {
-        const auto hello = RuntimeHelloFrom(options);
-        if (!transport.SendFrame(Luminumbra::Net::EncodeHello(hello))) {
-            LUMINUMBRA_CORE_ERROR(
-                "net-join: failed to send Hello to {}:{}", options.host, connect_port);
-            transport.Close();
-            return 1;
-        }
+    const auto hello = RuntimeHelloFrom(options);
+    if (!transport.SendFrame(Luminumbra::Net::EncodeHello(hello))) {
+        LUMINUMBRA_CORE_ERROR(
+            "net-join: failed to send Hello to {}:{}", options.host, connect_port);
+        transport.Close();
+        return 1;
+    }
+    // Then both sides agree on the body rules before any body traffic.
+    Luminumbra::Net::AdmittedReplicationTransport gate(
+        transport, Luminumbra::Net::ReplicationAdmissionRole::Joiner, hello, 0);
+    if (!AwaitBodyAdmission(gate, RuntimeBodyIdentityFrom(options), [] {})) {
+        transport.Close();
+        return 1;
     }
     LUMINUMBRA_CORE_INFO("net-join: player {} connected over TCP.", player_id);
 
-    Luminumbra::Net::ReplicationClient client(player_id, &transport);
+    Luminumbra::Net::ReplicationClient client(player_id, &gate);
+    client.EnableBody();
     Luminumbra::Server::ServerMovementSender movement;
 
     std::uint32_t last_seq = 0;
@@ -301,20 +318,17 @@ int RunNetJoin(const ServerCliOptions& options) {
         cmd.tick = last_seq + 1;
         cmd.player_id = player_id;
         cmd.move_x = 32767; // +1.0
-        if (!movement.Send(client, cmd))
-            return 1;
+        // The host runs free, so keep it supplied up to the agreed lead.
+        const bool sent = movement.Send(client, cmd, gate.admission().body_command_lead());
         client.PumpInbound();
-        if (client.body_enabled()) {
-            last_seq = client.body_replication().snapshot_seq();
-            max_entities = std::max(max_entities, client.body_replication().records().size());
-        } else if (client.has_snapshot()) {
-            last_seq = client.snapshot().snapshot_seq;
-            max_entities = std::max(max_entities, client.snapshot().entities.size());
-        }
+        last_seq = client.body_replication().snapshot_seq();
+        max_entities = std::max(max_entities, client.body_replication().records().size());
         if (last_seq >= options.ticks)
             break;
         if (!transport.IsPeerConnected())
             break;
+        if (!sent)
+            return 1;
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
 

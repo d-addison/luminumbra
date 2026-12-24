@@ -1741,7 +1741,20 @@ void PhysicsSystem::invalidate_collision_view() {
 body::PrepareOutcome
 PhysicsSystem::prepare_collision_view(std::span<const body::OwnerRequest> owners,
                                       std::span<const body::OwnerGroupSpan> groups,
-                                      std::uint64_t tick) try {
+                                      std::uint64_t tick) {
+    return prepare_view(owners, groups, tick, true);
+}
+
+body::PrepareOutcome
+PhysicsSystem::sample_collision_view(std::span<const body::OwnerRequest> owners,
+                                     std::uint64_t tick) {
+    return prepare_view(owners, {}, tick, false);
+}
+
+body::PrepareOutcome PhysicsSystem::prepare_view(std::span<const body::OwnerRequest> owners,
+                                                 std::span<const body::OwnerGroupSpan> groups,
+                                                 std::uint64_t tick,
+                                                 bool publish_terrain) try {
     if (!m_body_view) {
         m_body_view = std::make_unique<BodyViewState>();
     }
@@ -1831,7 +1844,7 @@ PhysicsSystem::prepare_collision_view(std::span<const body::OwnerRequest> owners
     }
     view.column_count = horizon.count;
 
-    if (simulation_collisions_enabled()) {
+    if (publish_terrain && simulation_collisions_enabled()) {
         // Regional hosts also publish the horizon as private terrain bodies. Force
         // a rebuild: the legacy same-tick shortcut knows nothing about owner sets.
         if (m_simulation_collisions) {
@@ -2968,6 +2981,29 @@ void PhysicsSystem::remove_avatar_character(std::size_t index) {
     }
 }
 
+std::vector<std::size_t> PhysicsSystem::compact_avatar_characters() {
+    std::vector<std::size_t> order;
+    std::vector<AvatarState> compacted;
+    order.reserve(m_live_avatar_count);
+    compacted.reserve(m_live_avatar_count);
+    for (auto index = m_avatar_head; index != kNoAvatar; index = m_avatars[index].next) {
+        order.push_back(index);
+    }
+    for (std::size_t i = 0; i < order.size(); ++i) {
+        auto& avatar = compacted.emplace_back(std::move(m_avatars[order[i]]));
+        avatar.previous = i == 0 ? kNoAvatar : i - 1;
+        avatar.next = i + 1 == order.size() ? kNoAvatar : i + 1;
+    }
+    m_avatars = std::move(compacted);
+    m_free_avatar_slots.clear();
+    m_avatar_head = order.empty() ? kNoAvatar : 0;
+    m_avatar_tail = order.empty() ? kNoAvatar : order.size() - 1;
+    if (m_simulation_collisions) {
+        m_simulation_collisions->ready = false;
+    }
+    return order;
+}
+
 void PhysicsSystem::set_avatar_frozen(std::size_t index, bool frozen, const glm::vec3& position) {
     if (index >= m_avatars.size() || !m_avatars[index].character) {
         return;
@@ -3144,6 +3180,13 @@ void PhysicsSystem::step_creature_avatar(std::size_t handle, glm::vec2 wish, flo
           !m_simulation_collisions->horizon.covers(get_avatar_position(handle))))) {
         return;
     }
+    // Following the ground downhill depends on the support found before the step. Find it
+    // from the saved state, so a creature that was just loaded moves like one that was not.
+    avatar.character->RefreshContacts(BroadPhaseLayerFilterAll(),
+                                      ObjectLayerFilterAll(),
+                                      JPH::BodyFilter(),
+                                      JPH::ShapeFilter(),
+                                      *m_temp_allocator);
     step_character(*avatar.character, wish, avatar.grounded, dt);
     avatar.grounded =
         avatar.character->GetGroundState() == JPH::CharacterBase::EGroundState::OnGround;

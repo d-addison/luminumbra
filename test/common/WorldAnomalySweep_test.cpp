@@ -1233,7 +1233,9 @@ TEST(WorldAnomalySweepWorld, Atlas424242HasNoFindings) {
     const auto report = nlohmann::json::parse(output.str());
     EXPECT_EQ(report.at("options").at("sampling_seed"), 1057593446);
     EXPECT_EQ(report.at("prop_anchors"), 20);
-    EXPECT_GE(report.at("props_checked").get<int>(), 900);
+    // The biome scatter puts 15 to 63 props at each of these anchors, 646 in all, and none
+    // reaches the limit of 64. The former uniform dressing had more than 900.
+    EXPECT_GE(report.at("props_checked").get<int>(), 640);
     ASSERT_EQ(report.at("classes").size(), 5U);
     for (const auto& category : report.at("classes")) {
         EXPECT_EQ(category.at("selected"), 4) << category;

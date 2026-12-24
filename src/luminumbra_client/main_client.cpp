@@ -34,6 +34,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "app/InputCallbacks.h"
 #include "app/KitBrowserPanel.h"
 #include "app/KitGroundDraws.h"
+#include "app/LocalBodySession.h"
 #include "app/MenuScreens.h"
 #include "app/ProcgenPalettes.h"
 #include "app/QualificationBake.h"
@@ -133,11 +134,11 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "luminumbra_common/world/GameSession.h"
 #include "luminumbra_common/world/KnobLayer.h" //  semantic-knob layer + startup invariant
 #include "luminumbra_common/world/RockSites.h"
+#include "luminumbra_common/world/ScriptPackages.h"
 #include "luminumbra_common/world/TerrainPresetLoader.h"
 #include "nlohmann/json.hpp"
 #include "platform/PlatformSession.h"
 #include "player/BindingRules.h"
-#include "player/PlayerController.h"
 #include "rendering/Camera.h"
 #include "rendering/CaptureManifestLive.h"
 #include "rendering/CaptureVerdict.h"
@@ -349,8 +350,8 @@ struct AuthoringPreview {
 
 struct ClientRuntimeState {
     std::unique_ptr<Luminumbra::Rendering::Camera> camera;
-    std::unique_ptr<Luminumbra::Client::PlayerController> playerController;
     std::unique_ptr<Luminumbra::Rendering::CaptureVerdict> capture_verdict;
+    Luminumbra::Client::App::HudGameState hudGame;
     ClientAppContext app;
     Luminumbra::Client::CreatureBodyAttachmentCursor creatureBodyAttachmentCursor;
     luminumbra::core::SystemConfig systemConfig;
@@ -424,7 +425,7 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
                     reg.emplace<Luminumbra::Components::WaterHoleComponent>(he).radius = 6.0f;
                     continue;
                 }
-                const auto& roster = g_app.hud.creatureSpecies.all();
+                const auto& roster = g_app.hud.game->creatureSpecies.all();
                 if (c.species_index < 0 ||
                     static_cast<std::size_t>(c.species_index) >= roster.size())
                     continue; // defensive: the roster never changes mid-session
@@ -1290,218 +1291,207 @@ ObserveWorldPresentation(const Luminumbra::Systems::SHIELD_WorldSystem& world,
             .streaming = streaming.quiescent()};
 }
 
-// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+// The player's farming and terrain keys for one frame. Every verb is edge-triggered: one
+// action per key press. Scenario and gate runs never reach these, so their determinism is
+// unaffected.
+struct PlayerVerbs {
+    ClientAppContext& app;
+    GLFWwindow* window;
+    const UiInputRouter& router;
+    const Luminumbra::Client::LocalBodyHost& player;
+    Luminumbra::Rendering::Camera& camera;
+    Luminumbra::Client::IAudioManager* audio;
+    Luminumbra::world::GameSession& session;
+
+    [[nodiscard]] bool Pressed(Luminumbra::Client::InputAction action, bool& previous) const {
+        const int key = player.key(action);
+        const bool now = router.GameplayKeyAllowed(key) && glfwGetKey(window, key) == GLFW_PRESS;
+        const bool fired = now && !previous;
+        previous = now;
+        return fired;
+    }
+    void Play(const char* event, const glm::vec3& at) const {
+        if (audio)
+            audio->PlayOneShot(event, at);
+    }
+};
+
+static void UpdateFarmSpecies(ClientAppContext& g_app,
+                              const std::filesystem::path& root_dir,
+                              double frame_seconds) {
+    if (!g_app.hud.game->farmSpecies.NeedsUpdate(frame_seconds))
+        return;
+    using SpeciesUpdate = Luminumbra::Client::App::FarmSpeciesCache::UpdateResult;
+    const auto species_update =
+        g_app.hud.game->farmSpecies.Update(frame_seconds, FoliageDirectory(root_dir) / "species");
+    if (species_update == SpeciesUpdate::Unchanged)
+        return;
+    for (const auto& error : g_app.hud.game->farmSpecies.diagnostics())
+        LUMINUMBRA_CORE_WARN("Farm species: {}", error);
+    if (species_update == SpeciesUpdate::Recovered)
+        LUMINUMBRA_CORE_INFO("Farm species: directory load recovered");
+}
+
+// FarmCycleSpecies (V) cycles the selected species to plant.
+static void CycleFarmSpecies(const PlayerVerbs& verbs) {
+    auto& hud = verbs.app.hud;
+    const auto& species = hud.game->farmSpecies.all();
+    if (!verbs.Pressed(Luminumbra::Client::InputAction::FarmCycleSpecies,
+                       verbs.app.interactions.farmCycleSpecies) ||
+        species.empty())
+        return;
+    hud.game->farmSelectedSpecies =
+        (hud.game->farmSelectedSpecies + 1) % static_cast<int>(species.size());
+    if (verbs.audio)
+        verbs.audio->PlayOneShot2D("ui_button_click");
+    LUMINUMBRA_CORE_INFO("Farm: selected species '{}'",
+                         species[static_cast<std::size_t>(hud.game->farmSelectedSpecies)].id);
+}
+
+static void PlantAtAim(const PlayerVerbs& verbs, const Luminumbra::Vec3& aim) {
+    auto& hud = verbs.app.hud;
+    const auto& species = hud.game->farmSpecies.all();
+    if (species.empty())
+        return;
+    const std::uint64_t tick = verbs.session.GetSimulationTickCount();
+    const luminumbra::foliage::SpeciesTemplate& tmpl =
+        species[static_cast<std::size_t>(hud.game->farmSelectedSpecies) % species.size()];
+    auto rng = luminumbra::core::DeterministicRng::seeded(
+        luminumbra::foliage::kPlantSeedOffset,
+        static_cast<std::uint64_t>(static_cast<std::int64_t>(aim.x * 8.0f)),
+        static_cast<std::uint64_t>(static_cast<std::int64_t>(aim.z * 8.0f)) ^ tick);
+    if (hud.game->farming.Seed(verbs.session.GetRegistry(), aim, tmpl, rng, tick) == entt::null)
+        return;
+    verbs.Play("farm_plant", glm::vec3(aim.x, aim.y, aim.z));
+    LUMINUMBRA_CORE_INFO("Farm: planted {} ({} seeds left)", tmpl.id, hud.game->farming.seeds);
+}
+
+// Plant / water / fertilize / harvest (F/G/H/J) the plant nearest the player's aim point,
+// via the deterministic FarmingSystem verbs (FarmingController).
+static void HandleFarmingVerbs(const PlayerVerbs& verbs, ProcgenPlantState& g_procgen) {
+    using IA = Luminumbra::Client::InputAction;
+    CycleFarmSpecies(verbs);
+    const auto& camera = verbs.camera;
+    const glm::vec3 ahead = glm::normalize(glm::vec3(camera.Front.x, 0.0f, camera.Front.z));
+    const glm::vec3 aimXZ = glm::vec3(camera.Position) + ahead * 3.0f;
+    const auto* world = verbs.session.GetWorldSystem();
+    const float aimY = world ? world->GetTerrainHeightAt(aimXZ.x, aimXZ.z) : aimXZ.y;
+    const Luminumbra::Vec3 aim(aimXZ.x, aimY, aimXZ.z);
+    const glm::vec3 aimSnd(aim.x, aim.y, aim.z);
+    auto& registry = verbs.session.GetRegistry();
+    auto& farming = verbs.app.hud.game->farming;
+    auto& held = verbs.app.interactions;
+    if (verbs.Pressed(IA::FarmPlant, held.farmPlant))
+        PlantAtAim(verbs, aim);
+    // Tend the nearest plant; if there's no SIM plant in reach but a wild scatter tree is,
+    // PROMOTE it to a sim plant first (unification: one continuum).
+    bool promoted = false;
+    const auto pick = [&]() -> entt::entity {
+        entt::entity e = luminumbra::foliage::FarmingController::NearestPlant(registry, aim, 3.0f);
+        if (e != entt::null)
+            return e;
+        e = PromoteNearestScatter(
+            g_procgen, registry, aim, 3.0f, verbs.session.GetSimulationTickCount());
+        if (e != entt::null) {
+            promoted = true;
+            verbs.Play("farm_plant", aimSnd);
+            LUMINUMBRA_CORE_INFO("Farm: promoted a wild plant to a tended crop");
+        }
+        return e;
+    };
+    if (verbs.Pressed(IA::FarmWater, held.farmWater) && farming.Water(registry, pick()))
+        verbs.Play("farm_water", aimSnd);
+    if (verbs.Pressed(IA::FarmFertilize, held.farmFertilize) && farming.Fertilize(registry, pick()))
+        verbs.Play("farm_fertilize", aimSnd);
+    if (verbs.Pressed(IA::FarmHarvest, held.farmHarvest)) {
+        const auto hr = farming.Harvest(registry, pick());
+        if (hr.harvestable) {
+            verbs.Play("farm_harvest", aimSnd);
+            LUMINUMBRA_CORE_INFO("Farm: harvested yield {:.2f} (+{} seeds, {} total)",
+                                 hr.yield,
+                                 hr.seeds,
+                                 farming.harvests);
+        }
+    }
+    // A promotion suppressed a scatter instance -> rebuild the scatter cache so
+    // the next composite re-bake (RebakeAllPlants) drops the now-promoted dup.
+    if (promoted)
+        BakeProcgenPlants(g_procgen);
+}
+
+// Digging picks its sample from the material we're cutting into.
+static const char* DigSound(Luminumbra::MaterialType material) {
+    switch (material) {
+        case Luminumbra::MaterialType::Stone:
+        case Luminumbra::MaterialType::Deepslate:
+        case Luminumbra::MaterialType::LuminCrystal:
+            return "dig_stone";
+        case Luminumbra::MaterialType::Sand:
+            return "dig_sand";
+        default:
+            return "dig_soil";
+    }
+}
+
+// Carve (R) or raise (T) the voxel terrain at the player's aim point via the
+// deterministic SHIELD_WorldSystem::EditTerrainVoxel: it edits sdf_data, remeshes,
+// rebuilds colliders, and couples the water bed so a dig DRAINS a river/lake and a fill
+// DAMS it.
+static void HandleTerraformVerbs(const PlayerVerbs& verbs) {
+    using IA = Luminumbra::Client::InputAction;
+    auto& held = verbs.app.interactions;
+    const bool dig = verbs.Pressed(IA::TerrainDig, held.terraformDig);
+    const bool fill = verbs.Pressed(IA::TerrainFill, held.terraformFill);
+    auto* world = verbs.session.GetWorldSystem();
+    if (!dig && !fill)
+        return;
+    // Aim where the player looks: a point ~5 m down the camera ray.
+    constexpr float kReach = 5.0f, kRadius = 3.0f;
+    const glm::vec3 aim =
+        glm::vec3(verbs.camera.Position) + glm::normalize(verbs.camera.Front) * kReach;
+    const int n = world->EditTerrainVoxel(
+        Luminumbra::Vec3(aim.x, aim.y, aim.z), kRadius, fill, verbs.session.GetPhysicsSystem());
+    const float height = world->GetTerrainHeightAt(aim.x, aim.z);
+    verbs.Play(fill ? "terraform_place"
+                    : DigSound(world->SurfaceVertexMaterial(aim.x, aim.z, height)),
+               aim);
+    // Water re-routes when the edit borders standing water (a dig DRAINS, a fill DAMS) ->
+    // a one-shot rush so the coupling is heard, not just seen.
+    const auto wet = [&](const auto& offset) {
+        const float x = aim.x + offset[0], z = aim.z + offset[1];
+        return world->WaterLevelAt(x, z) > world->GetTerrainHeightAt(x, z) + 0.4f;
+    };
+    if (std::ranges::any_of(held.waterProbeRing, wet))
+        verbs.Play("water_rush", aim);
+    LUMINUMBRA_CORE_INFO("Terraform: {} {} chunk(s) at ({:.1f},{:.1f},{:.1f})",
+                         fill ? "filled" : "dug",
+                         n,
+                         aim.x,
+                         aim.y,
+                         aim.z);
+}
+
 static void HandlePlayerVerbs(ClientAppContext& g_app,
                               GLFWwindow* window,
                               GameState currentState,
                               const RuntimeScenarioConfig& scenario_config,
                               const std::filesystem::path& root_dir,
-                              Luminumbra::Client::PlayerController* g_playerController,
+                              const Luminumbra::Client::LocalBodyHost* player,
                               Luminumbra::Rendering::Camera* g_camera,
                               Luminumbra::Client::IAudioManager* audioManager,
                               Luminumbra::world::GameSession* gameSession,
                               ProcgenPlantState& g_procgen,
                               const UiInputRouter& inputRouter,
                               double frame_seconds) {
-    if (!inputRouter.GameplayAllowed())
+    if (!inputRouter.GameplayAllowed() || !player || currentState != GameState::IN_GAME ||
+        scenario_config.active() || g_app.hud.paused || !gameSession || !g_camera)
         return;
-    // ---  : player FARMING verbs (F/G/H/J) ---
-    // Plant / water / fertilize / harvest the plant nearest the player's aim point,
-    // via the deterministic FarmingSystem verbs (FarmingController). Edge-triggered
-    // (one action per key press). Interactive-only guard keeps it out of the
-    // scenario/gate runs, so determinism is unaffected (gates never press these
-    // keys).
-    if (g_playerController && currentState == GameState::IN_GAME && !scenario_config.active() &&
-        !g_app.hud.paused && gameSession && g_camera) {
-        if (g_app.hud.farmSpecies.NeedsUpdate(frame_seconds)) {
-            const auto species_update =
-                g_app.hud.farmSpecies.Update(frame_seconds, FoliageDirectory(root_dir) / "species");
-            using SpeciesUpdate = Luminumbra::Client::App::FarmSpeciesCache::UpdateResult;
-            if (species_update != SpeciesUpdate::Unchanged) {
-                for (const auto& error : g_app.hud.farmSpecies.diagnostics())
-                    LUMINUMBRA_CORE_WARN("Farm species: {}", error);
-                if (species_update == SpeciesUpdate::Recovered)
-                    LUMINUMBRA_CORE_INFO("Farm species: directory load recovered");
-            }
-        }
-        // FarmCycleSpecies (V) cycles the selected species to plant.
-        {
-            const int cycle_key =
-                g_playerController->key(Luminumbra::Client::InputAction::FarmCycleSpecies);
-            const bool fv_now = inputRouter.GameplayKeyAllowed(cycle_key) &&
-                                glfwGetKey(window, cycle_key) == GLFW_PRESS;
-            const std::size_t n = g_app.hud.farmSpecies.all().size();
-            if (fv_now && !g_app.interactions.farmCycleSpecies && n > 0) {
-                g_app.hud.farmSelectedSpecies =
-                    (g_app.hud.farmSelectedSpecies + 1) % static_cast<int>(n);
-                if (audioManager)
-                    audioManager->PlayOneShot2D("ui_button_click");
-                LUMINUMBRA_CORE_INFO(
-                    "Farm: selected species '{}'",
-                    g_app.hud.farmSpecies
-                        .all()[static_cast<std::size_t>(g_app.hud.farmSelectedSpecies)]
-                        .id);
-            }
-            g_app.interactions.farmCycleSpecies = fv_now;
-        }
-        auto farmEdge = [&](Luminumbra::Client::InputAction a, bool& prev) {
-            const bool now = inputRouter.GameplayKeyAllowed(g_playerController->key(a)) &&
-                             glfwGetKey(window, g_playerController->key(a)) == GLFW_PRESS;
-            const bool fired = now && !prev;
-            prev = now;
-            return fired;
-        };
-        const glm::vec3 ffwd =
-            glm::normalize(glm::vec3(g_camera->Front.x, 0.0f, g_camera->Front.z));
-        const glm::vec3 aimXZ = glm::vec3(g_camera->Position) + ffwd * 3.0f;
-        const float aimY = gameSession->GetWorldSystem()
-                               ? gameSession->GetWorldSystem()->GetTerrainHeightAt(aimXZ.x, aimXZ.z)
-                               : aimXZ.y;
-        const Luminumbra::Vec3 aim(aimXZ.x, aimY, aimXZ.z);
-        auto& freg = gameSession->GetRegistry();
-        const std::uint64_t ftick = gameSession->GetSimulationTickCount();
-        using IA = Luminumbra::Client::InputAction;
-        if (farmEdge(IA::FarmPlant, g_app.interactions.farmPlant)) {
-            const auto& species = g_app.hud.farmSpecies.all();
-            if (!species.empty()) {
-                const luminumbra::foliage::SpeciesTemplate& tmpl =
-                    species[static_cast<std::size_t>(g_app.hud.farmSelectedSpecies) %
-                            species.size()];
-                auto frng = luminumbra::core::DeterministicRng::seeded(
-                    luminumbra::foliage::kPlantSeedOffset,
-                    static_cast<std::uint64_t>(static_cast<std::int64_t>(aimXZ.x * 8.0f)),
-                    static_cast<std::uint64_t>(static_cast<std::int64_t>(aimXZ.z * 8.0f)) ^ ftick);
-                if (g_app.hud.farming.Seed(freg, aim, tmpl, frng, ftick) != entt::null) {
-                    if (audioManager)
-                        audioManager->PlayOneShot("farm_plant", glm::vec3(aim.x, aim.y, aim.z));
-                    LUMINUMBRA_CORE_INFO(
-                        "Farm: planted {} ({} seeds left)", tmpl.id, g_app.hud.farming.seeds);
-                }
-            }
-        }
-        // Tend the nearest plant; if there's no SIM plant in reach but a wild
-        // scatter tree is, PROMOTE it to a sim plant first (unification: one
-        // continuum).
-        bool promoted = false;
-        const auto fpick = [&]() -> entt::entity {
-            entt::entity e = luminumbra::foliage::FarmingController::NearestPlant(freg, aim, 3.0f);
-            if (e == entt::null) {
-                e = PromoteNearestScatter(g_procgen, freg, aim, 3.0f, ftick);
-                if (e != entt::null) {
-                    promoted = true;
-                    if (audioManager)
-                        audioManager->PlayOneShot("farm_plant", glm::vec3(aim.x, aim.y, aim.z));
-                    LUMINUMBRA_CORE_INFO("Farm: promoted a wild plant to a tended crop");
-                }
-            }
-            return e;
-        };
-        const glm::vec3 aimSnd(aim.x, aim.y, aim.z);
-        if (farmEdge(IA::FarmWater, g_app.interactions.farmWater)) {
-            if (g_app.hud.farming.Water(freg, fpick()) && audioManager)
-                audioManager->PlayOneShot("farm_water", aimSnd);
-        }
-        if (farmEdge(IA::FarmFertilize, g_app.interactions.farmFertilize)) {
-            if (g_app.hud.farming.Fertilize(freg, fpick()) && audioManager)
-                audioManager->PlayOneShot("farm_fertilize", aimSnd);
-        }
-        if (farmEdge(IA::FarmHarvest, g_app.interactions.farmHarvest)) {
-            const auto hr = g_app.hud.farming.Harvest(freg, fpick());
-            if (hr.harvestable) {
-                if (audioManager)
-                    audioManager->PlayOneShot("farm_harvest", aimSnd);
-                LUMINUMBRA_CORE_INFO("Farm: harvested yield {:.2f} (+{} seeds, {} total)",
-                                     hr.yield,
-                                     hr.seeds,
-                                     g_app.hud.farming.harvests);
-            }
-        }
-        // A promotion suppressed a scatter instance -> rebuild the scatter cache so
-        // the next composite re-bake (RebakeAllPlants) drops the now-promoted dup.
-        if (promoted)
-            BakeProcgenPlants(g_procgen);
-    }
-
-    // ---  : player TERRAFORM verbs (R dig / T fill) ---
-    // Carve (R) or raise (T) the voxel terrain at the player's aim point via the
-    // deterministic SHIELD_WorldSystem::EditTerrainVoxel — it edits sdf_data,
-    // remeshes, rebuilds colliders, and couples the water bed so a dig DRAINS a
-    // river/lake and a fill DAMS it. Edge-triggered (one carve per press).
-    // Interactive-only guard keeps it out of scenario/gate runs, so determinism is
-    // unaffected (gates never press R/T).
-    if (g_playerController && currentState == GameState::IN_GAME && !scenario_config.active() &&
-        !g_app.hud.paused && gameSession && g_camera && gameSession->GetWorldSystem()) {
-        using IA = Luminumbra::Client::InputAction;
-        const int dig_key = g_playerController->key(IA::TerrainDig);
-        const int fill_key = g_playerController->key(IA::TerrainFill);
-        const bool dig_now =
-            inputRouter.GameplayKeyAllowed(dig_key) && glfwGetKey(window, dig_key) == GLFW_PRESS;
-        const bool fill_now =
-            inputRouter.GameplayKeyAllowed(fill_key) && glfwGetKey(window, fill_key) == GLFW_PRESS;
-        const bool dig_fired = dig_now && !g_app.interactions.terraformDig;
-        g_app.interactions.terraformDig = dig_now;
-        const bool fill_fired = fill_now && !g_app.interactions.terraformFill;
-        g_app.interactions.terraformFill = fill_now;
-        if (dig_fired || fill_fired) {
-            // Aim where the player looks: a point ~5 m down the camera ray.
-            constexpr float kReach = 5.0f, kRadius = 3.0f;
-            const glm::vec3 aim =
-                glm::vec3(g_camera->Position) + glm::normalize(g_camera->Front) * kReach;
-            const int n = gameSession->GetWorldSystem()->EditTerrainVoxel(
-                Luminumbra::Vec3(aim.x, aim.y, aim.z),
-                kRadius,
-                /*fill=*/fill_fired,
-                gameSession->GetPhysicsSystem());
-            // Everything maps to sound: digging picks its sample from the
-            // material we're cutting into; filling is a single pack-in-place thud.
-            if (audioManager) {
-                if (fill_fired) {
-                    audioManager->PlayOneShot("terraform_place", aim);
-                } else {
-                    const float th =
-                        gameSession->GetWorldSystem()->GetTerrainHeightAt(aim.x, aim.z);
-                    const char* dev = "dig_soil";
-                    switch (
-                        gameSession->GetWorldSystem()->SurfaceVertexMaterial(aim.x, aim.z, th)) {
-                        case Luminumbra::MaterialType::Stone:
-                        case Luminumbra::MaterialType::Deepslate:
-                        case Luminumbra::MaterialType::LuminCrystal:
-                            dev = "dig_stone";
-                            break;
-                        case Luminumbra::MaterialType::Sand:
-                            dev = "dig_sand";
-                            break;
-                        case Luminumbra::MaterialType::Soil:
-                        case Luminumbra::MaterialType::Grass:
-                        default:
-                            dev = "dig_soil";
-                            break;
-                    }
-                    audioManager->PlayOneShot(dev, aim);
-                }
-                // Water re-routes when the edit borders standing water (a dig
-                // DRAINS, a fill DAMS) -> a one-shot rush so the coupling is heard,
-                // not just seen.
-                auto* tws = gameSession->GetWorldSystem();
-                bool bordersWater = false;
-                for (const auto& o : g_app.interactions.waterProbeRing) {
-                    const float wx = aim.x + o[0], wz = aim.z + o[1];
-                    if (tws->WaterLevelAt(wx, wz) > tws->GetTerrainHeightAt(wx, wz) + 0.4f) {
-                        bordersWater = true;
-                        break;
-                    }
-                }
-                if (bordersWater)
-                    audioManager->PlayOneShot("water_rush", aim);
-            }
-            LUMINUMBRA_CORE_INFO("Terraform: {} {} chunk(s) at ({:.1f},{:.1f},{:.1f})",
-                                 fill_fired ? "filled" : "dug",
-                                 n,
-                                 aim.x,
-                                 aim.y,
-                                 aim.z);
-        }
-    }
+    UpdateFarmSpecies(g_app, root_dir, frame_seconds);
+    const PlayerVerbs verbs{
+        g_app, window, inputRouter, *player, *g_camera, audioManager, *gameSession};
+    HandleFarmingVerbs(verbs, g_procgen);
+    if (gameSession->GetWorldSystem())
+        HandleTerraformVerbs(verbs);
 }
 
 // Grandfathered monolith: main() currently scores 1281 against the gate's 250 threshold.
@@ -1549,8 +1539,8 @@ int main(int argc, char* argv[]) {
     const auto benchmark_process_start = std::chrono::steady_clock::now();
     ClientRuntimeState runtime;
     auto& g_camera = runtime.camera;
-    auto& g_playerController = runtime.playerController;
     auto& g_app = runtime.app;
+    g_app.hud.game = &runtime.hudGame;
     auto& g_systemConfig = runtime.systemConfig;
     auto& s_worldDressing = runtime.worldDressing;
     auto& s_worldDressingHandle = runtime.worldDressingHandle;
@@ -1627,6 +1617,7 @@ int main(int argc, char* argv[]) {
         LUMINUMBRA_CORE_ERROR("{}", error.what());
         return 2;
     }
+    scenario_config.packages_path = path_options.packages;
     if (scenario_config.temporal_audit) {
         Luminumbra::Client::presentation_clock().set_capture_tick(0, 60);
     }
@@ -2306,6 +2297,7 @@ int main(int argc, char* argv[]) {
         try {
             if (const auto t0 = ParseCommandLineFloatOption(argc, argv, "--timelapse-tod")) {
                 g_app.capture.timelapse_tod = *t0;
+                g_app.capture.timelapse_tod_explicit = true;
             }
         } catch (const std::invalid_argument& error) {
             LUMINUMBRA_CORE_ERROR("Invalid --timelapse-tod value; refusing capture: {}",
@@ -2458,6 +2450,15 @@ int main(int argc, char* argv[]) {
         // Retain player settings and their load report, including Recovery save protection.
         g_systemConfig.ReplaceSystemsFrom(*scenario_config.systems_config_override);
     }
+    // The game's layer goes over the runtime defaults. An explicit configuration is complete.
+    auto game_package = Luminumbra::world::GameSession::ComposedPackage(root_dir);
+    if (scenario_config.systems_config_override)
+        game_package.config.clear();
+    if (std::string package_error;
+        !game_package.config.empty() &&
+        !g_systemConfig.ApplyGamePackage(game_package.config, package_error)) {
+        return refuse_verdict_run(package_error);
+    }
 
     // The window is always created windowed, then ApplyWindowMode moves it to the chosen mode.
     auto startup_window_mode = scenario_config.window_mode;
@@ -2539,7 +2540,11 @@ int main(int argc, char* argv[]) {
     };
     GameStateManager gameStateManager;
     Luminumbra::JobSystem jobSystem;
+    // The session calls into the packages until it ends, so they are destroyed after it.
+    Luminumbra::world::ScriptPackages script_packages;
     std::unique_ptr<Luminumbra::world::GameSession> gameSession;
+    // The local player, one per entered world. It borrows the session, so it ends first.
+    std::unique_ptr<LocalBodySession> g_localPlayer;
     Luminumbra::Net::ServerBrowser serverBrowser;
     std::unique_ptr<Luminumbra::Client::EnvironmentalAudioSystem> envAudio;
     InputCallbackBindings inputCallbackBindings;
@@ -2705,6 +2710,14 @@ int main(int argc, char* argv[]) {
         gameSession->SetRootPath(root_path_str);
         gameSession->SetSaveRootPath(path_options.save_root);
         gameSession->ApplySystemConfig(g_systemConfig);
+        // g_systemConfig already holds the game's configuration layer.
+        game_package.config.clear();
+        if (std::string package_error;
+            !gameSession->SetGamePackage(game_package, package_error) ||
+            !Luminumbra::world::LoadScriptPackages(
+                *gameSession, path_options.packages, script_packages, package_error)) {
+            return refuse_verdict_run(package_error);
+        }
         if (scenario_config.temporal_audit &&
             scenario_config.temporal_audit->plan.request.span ==
                 Luminumbra::Rendering::TemporalAuditSpan::WeatherCycle) {
@@ -2724,9 +2737,9 @@ int main(int argc, char* argv[]) {
         {
             std::vector<std::string> species_errors;
             const std::filesystem::path species_dir =
-                std::filesystem::path(root_path_str) / "data" / "common" / "creatures" / "species";
+                std::filesystem::path(root_path_str) / "data" / gameSession->ContentRoots().species;
             const std::size_t loaded =
-                g_app.hud.creatureSpecies.LoadFromDirectory(species_dir, species_errors);
+                g_app.hud.game->creatureSpecies.LoadFromDirectory(species_dir, species_errors);
             LUMINUMBRA_CORE_INFO(
                 "Loaded {} creature species from {}", loaded, species_dir.string());
             for (const std::string& e : species_errors)
@@ -3067,7 +3080,6 @@ int main(int argc, char* argv[]) {
         inputCallbackBindings.systemConfig = &g_systemConfig;
         inputCallbackBindings.windowState = &g_windowState;
         inputCallbackBindings.camera = &g_camera;
-        inputCallbackBindings.playerController = &g_playerController;
         inputCallbackBindings.uiManager = &g_uiManager;
         glfwSetWindowUserPointer(window, &inputCallbackBindings);
         RefreshInputSettings(window);
@@ -3368,10 +3380,11 @@ int main(int argc, char* argv[]) {
         look_follower.restart();
         renderPipeline.set_look(look_follower.update({}, 0.0));
         look_follower.restart();
-        if (g_playerController) {
+        if (g_localPlayer) {
             if (g_camera)
                 g_app.hud.freeCamera.Exit(*g_camera);
-            g_playerController.reset();
+            inputCallbackBindings.localBody = nullptr;
+            g_localPlayer.reset();
         }
     };
 
@@ -4067,8 +4080,8 @@ int main(int argc, char* argv[]) {
         sb.ControlsCheckpoint = [&, saved = g_systemConfig.user().keybinds](bool restore) mutable {
             if (restore) {
                 g_systemConfig.user().keybinds = saved;
-                if (g_playerController)
-                    g_playerController->ApplyKeyBindings(g_systemConfig);
+                if (g_localPlayer)
+                    g_localPlayer->Host().ApplyKeyBindings(g_systemConfig);
                 developerConsole.Bindings().Validate();
             } else
                 saved = g_systemConfig.user().keybinds;
@@ -4078,8 +4091,8 @@ int main(int argc, char* argv[]) {
             for (const auto& id : g_uiManager->Screens().Find("settings.rml")->elements)
                 if (id.starts_with("kb_"))
                     keys.erase(id.substr(3));
-            if (g_playerController)
-                g_playerController->ApplyKeyBindings(g_systemConfig);
+            if (g_localPlayer)
+                g_localPlayer->Host().ApplyKeyBindings(g_systemConfig);
             developerConsole.Bindings().Validate();
         };
         sb.GetThemeId = [&] {
@@ -4237,8 +4250,8 @@ int main(int argc, char* argv[]) {
                     if (!session_persistence_allowed())
                         return;
                     if (g_camera)
-                        gameSession->SetSpawnPoint(g_playerController
-                                                       ? g_playerController->SavedSpawnAnchor()
+                        gameSession->SetSpawnPoint(g_localPlayer
+                                                       ? g_localPlayer->Host().SavedSpawnAnchor()
                                                        : g_camera->Position);
                     // Complete accepted cache writes without dismantling the live world.
                     renderPipeline.wait_for_accepted_far_tile_writes();
@@ -4323,9 +4336,11 @@ int main(int argc, char* argv[]) {
         } else if (name == "render debug-cycle")
             Luminumbra::Rendering::DebugViewPass::cycle_mode(g_app.overlay.debug_view_mode);
         else if (name == "player noclip") {
-            if (gameStateManager.GetCurrentState() != GameState::IN_GAME || !g_playerController)
+            if (gameStateManager.GetCurrentState() != GameState::IN_GAME || !g_localPlayer)
                 return Developer::CommandResult{false, "Requires a current player"};
-            g_playerController->ToggleNoclip();
+            if (!g_localPlayer->Host().ToggleNoclip())
+                return Developer::CommandResult{
+                    false, "There is no room to stand here. Move to open space and try again."};
         } else if (name == "render wireframe")
             g_app.overlay.wireframe_mode = std::get<bool>(args[0]);
         else if (name == "render wireframe-toggle")
@@ -4408,7 +4423,7 @@ int main(int argc, char* argv[]) {
     };
     const auto playerAvailable = [&] {
         const bool available =
-            gameStateManager.GetCurrentState() == GameState::IN_GAME && g_playerController;
+            gameStateManager.GetCurrentState() == GameState::IN_GAME && g_localPlayer;
         return Developer::Availability{available, available ? "" : "Requires a current player"};
     };
     AuthoringTools authoring(root_dir, g_systemConfig);
@@ -4540,7 +4555,7 @@ int main(int argc, char* argv[]) {
     BodyTuning bodyTuning;
     widgetServices["player.state"] =
         bodyTuning.Widget(playerAvailable, [&](Developer::DeveloperFrameAdapter&) {
-            g_playerController->DrawDebugContents();
+            g_localPlayer->Host().DrawDebugContents();
         });
     widgetServices["farm.debug"] = {worldAvailable, [&](Developer::DeveloperFrameAdapter&) {
                                         DrawFarmDiagnosticsContents(g_app);
@@ -5125,14 +5140,25 @@ int main(int argc, char* argv[]) {
         if (g_loading_visualizer) {
             g_loading_visualizer->EndVisualization();
         }
-        g_playerController = std::make_unique<Luminumbra::Client::PlayerController>(
-            window,
-            g_camera.get(),
-            gameSession->GetPhysicsSystem(),
+        std::string playerError;
+        g_localPlayer = LocalBodySession::Create(
+            *gameSession,
+            *g_camera,
             gameSession->ActiveRegionsEnabled() && gameSession->GetActiveRegionLedger().tick() > 0
                 ? gameSession->GetActiveRegionLedger().local_anchor()
-                : std::nullopt);
-        g_playerController->ApplyKeyBindings(g_systemConfig); // user.controls.* (rebindable)
+                : std::nullopt,
+            scenario_config.active() || benchmark_v4 ? LocalBodySession::Mode::Parked
+                                                     : LocalBodySession::Mode::Live,
+            playerError);
+        if (g_localPlayer) {
+            auto& host = g_localPlayer->Host();
+            inputCallbackBindings.localBody = &host;
+            host.OnFocus(inputCallbackBindings.window_focused);
+            host.ApplyKeyBindings(g_systemConfig); // user.controls.* (rebindable)
+        } else {
+            LUMINUMBRA_CORE_ERROR("The player could not enter the world: {}", playerError);
+            glfwSetWindowShouldClose(window, GLFW_TRUE);
+        }
         // (camera created + chunk data cleared + upload backlog drained above, before
         // entry)
         SetGameState(window, gameStateManager, GameState::IN_GAME);
@@ -6198,7 +6224,17 @@ int main(int argc, char* argv[]) {
                          g_systemConfig,
                          gameSession.get(),
                          renderPipeline,
-                         scenario_config);
+                         scenario_config,
+                         g_localPlayer ? g_localPlayer->TakeSounds()
+                                       : Luminumbra::Client::BodySoundUpdate{});
+        if (currentState == GameState::IN_GAME && gameSession)
+            g_app.components.Present(gameSession->RegisteredComponents(),
+                                     std::as_const(*gameSession).GetRegistry(),
+                                     renderPipeline.light_submissions(),
+                                     audioManager.get(),
+                                     !g_app.hud.paused && scenario_config.audio_playback_enabled());
+        else
+            g_app.components.Silence(audioManager.get());
 
         // The frame that leaves the world stops refreshing the ants, so stop drawing them.
         if (currentState != GameState::IN_GAME)
@@ -6422,11 +6458,9 @@ int main(int argc, char* argv[]) {
                 // step below. Render camera/streaming inputs never enter this horizon.
                 if (!scenario_config.temporal_audit && advance_frame_simulation &&
                     !scenario_config.networked_session_smoke()) {
-                    if (gameSession->SimulationHostIntegrationEnabled() && g_playerController) {
+                    if (gameSession->SimulationHostIntegrationEnabled() && g_localPlayer) {
                         gameSession->SetLocalPlayerSimulationPosition(
-                            g_playerController->GetPosition(),
-                            g_playerController->GetMovementMode() ==
-                                Luminumbra::Client::MovementMode::Walking);
+                            g_localPlayer->Host().GetPosition(), g_localPlayer->Walking());
                     }
                     if (gameSession->GetPhysicsSystem()) {
                         if (!gameSession->PrepareSimulationCollisions(
@@ -6455,7 +6489,7 @@ int main(int argc, char* argv[]) {
                     deltaTime = static_cast<float>(scenario_config.temporal_presentation_delta);
                 }
                 if (scenario_drive == ScenarioRunner::InGameDrive::kFallThrough &&
-                    g_app.capture.profile_fly_seconds > 0.0 && g_playerController && g_camera &&
+                    g_app.capture.profile_fly_seconds > 0.0 && g_localPlayer && g_camera &&
                     advance_frame_simulation) {
                     // runtime telemetry (--profile-fly): drive the player FORWARD at a constant
                     // noclip speed in normal-play mode so the SLOWFRAME logger captures a
@@ -6480,15 +6514,14 @@ int main(int argc, char* argv[]) {
                     glm::vec3 fwd(g_camera->Front.x, 0.0f, g_camera->Front.z);
                     if (glm::length(fwd) > 1e-4f)
                         fwd = glm::normalize(fwd);
-                    g_playerController->ProfileDriveNoclip(deltaTime, fwd);
+                    g_localPlayer->Host().ProfileFly(deltaTime, fwd);
                     if (elapsed > g_app.capture.profile_fly_seconds) {
                         g_app.profileFly.completed = true;
                         glfwSetWindowShouldClose(window, true);
                     }
                 } else if (scenario_drive == ScenarioRunner::InGameDrive::kFallThrough &&
-                           g_playerController && !benchmark_v4 && advance_frame_simulation) {
-                    g_playerController->SetLiveInputGate(
-                        [&](int key) { return uiInputRouter.GameplayKeyAllowed(key); });
+                           g_localPlayer && !benchmark_v4 && advance_frame_simulation) {
+                    auto& host = g_localPlayer->Host();
                     // A callback or a newly focused widget may have changed
                     // ownership since the poll. Never apply that stale sample.
                     if (padGate.revision != uiInputRouter.Revision() ||
@@ -6506,8 +6539,8 @@ int main(int argc, char* argv[]) {
                     }
                     if (g_camera)
                         g_app.hud.freeCamera.ShowPlayer(*g_camera);
-                    g_playerController->ApplyGamepadFrame(gamepadFrame, deltaTime);
-                    g_playerController->Update(deltaTime); // live input uses current ownership
+                    host.ApplyGamepadFrame(gamepadFrame, deltaTime);
+                    host.UpdateNoclip(deltaTime); // live input uses current ownership
                 }
                 if (g_app.capture.timelapse_moon && g_camera && gameSession) {
                     // Stream above the spawn canopy. Aim after the simulation tick and clock pin.
@@ -6725,11 +6758,9 @@ int main(int argc, char* argv[]) {
                                 !gameSession->SimulationHostIntegrationEnabled())
                                 gameSession->SetLocalPlayerSimulationPosition(g_camera->Position,
                                                                               true);
-                            else if (g_playerController)
+                            else if (g_localPlayer)
                                 gameSession->SetLocalPlayerSimulationPosition(
-                                    g_playerController->GetPosition(),
-                                    g_playerController->GetMovementMode() ==
-                                        Luminumbra::Client::MovementMode::Walking);
+                                    g_localPlayer->Host().GetPosition(), g_localPlayer->Walking());
                         }
                         if (simulate_frame) {
                             if (benchmark_v4) {
@@ -6769,6 +6800,11 @@ int main(int argc, char* argv[]) {
                                 }
                             }
                         } // Paused captures still render and stream without simulation steps.
+                        // The view follows the body committed above. Timelapse cameras are fixed.
+                        if (g_localPlayer && !benchmark_v4 && advance_frame_simulation &&
+                            scenario_drive == ScenarioRunner::InGameDrive::kFallThrough &&
+                            !g_app.capture.timelapse_moon && g_app.capture.timelapse_frames <= 0)
+                            g_localPlayer->Present(deltaTime);
                         developerConsole.ReportSessionResults(gameSession->TakeCommandResults());
                         Luminumbra::Client::PollSessionFault(
                             *gameSession, [&] { glfwSetWindowShouldClose(window, GLFW_TRUE); });
@@ -6778,7 +6814,7 @@ int main(int argc, char* argv[]) {
                                         std::chrono::steady_clock::now() - _rb_sim_t0)
                                         .count();                         //
                         _rb_stream_t0 = std::chrono::steady_clock::now(); //
-                        if (gameSession->GetWorldSystem() && (g_playerController || g_camera)) {
+                        if (gameSession->GetWorldSystem() && (g_localPlayer || g_camera)) {
                             // Anchor world streaming on the CAMERA (not the spawn-bound player)
                             // whenever a fixed, benchmark or scenario camera drives the view.
                             // Otherwise, a --cam-pos far from spawn streams around the player and
@@ -6804,7 +6840,7 @@ int main(int argc, char* argv[]) {
                                    scenario_config.creature_slice_smoke()) &&
                                   scenario_ready)) &&
                                 g_camera;
-                            // PlayerController::Update may have moved g_camera back to
+                            // The body view may have moved g_camera back to
                             // the player this frame; the capture pose is reapplied later
                             // for rendering. Stream that same position now as well.
                             Luminumbra::BenchmarkPose::StreamingInputs streaming_in{};
@@ -6815,9 +6851,9 @@ int main(int argc, char* argv[]) {
                             streaming_in.camera_pos =
                                 g_camera ? g_camera->Position : glm::vec3(0.0f);
                             streaming_in.cam_anchored = cam_anchored;
-                            streaming_in.has_player = g_playerController != nullptr;
-                            streaming_in.player_pos = g_playerController
-                                                          ? g_playerController->GetPosition()
+                            streaming_in.has_player = g_localPlayer != nullptr;
+                            streaming_in.player_pos = g_localPlayer
+                                                          ? g_localPlayer->Host().GetPosition()
                                                           : glm::vec3(0.0f);
                             const Luminumbra::Vec3 streaming_position =
                                 Luminumbra::BenchmarkPose::SelectStreamingPosition(streaming_in);
@@ -6964,7 +7000,7 @@ int main(int argc, char* argv[]) {
                         pending->sun_toward = sunToward;
                         pending->synchronous = CompleteWorldDressing(g_app, scenario_config);
                         pending->wildlife =
-                            interactive_play && g_app.hud.creatureSpecies.size() > 0;
+                            interactive_play && g_app.hud.game->creatureSpecies.size() > 0;
                         g_app.worldDressing.ambientWildlife = pending->wildlife;
                         // One-time model load (file IO — never the slow part). Failure costs
                         // the drawing, never the animals themselves.
@@ -6973,7 +7009,7 @@ int main(int argc, char* argv[]) {
                             auto& library = g_app.worldDressing.wildlife;
                             std::vector<std::string> errors;
                             const bool loaded = Luminumbra::Client::LoadWildlife(
-                                root_dir, g_app.hud.creatureSpecies, library, errors);
+                                root_dir, g_app.hud.game->creatureSpecies, library, errors);
                             for (const auto& error : errors)
                                 LUMINUMBRA_CORE_ERROR("Animal models: {}", error);
                             if (!loaded)
@@ -7029,11 +7065,12 @@ int main(int argc, char* argv[]) {
                             // inhabit the local biome (generalists included); fall back
                             // to the full roster if the biome lists none.
                             const luminumbra::ai::CreatureSpecies* sp_sel =
-                                g_app.hud.creatureSpecies.SelectForBiome(biome, pick);
+                                g_app.hud.game->creatureSpecies.SelectForBiome(biome, pick);
                             if (!sp_sel)
-                                return static_cast<int>(pick % g_app.hud.creatureSpecies.size());
+                                return static_cast<int>(pick %
+                                                        g_app.hud.game->creatureSpecies.size());
                             return static_cast<int>(sp_sel -
-                                                    g_app.hud.creatureSpecies.all().data());
+                                                    g_app.hud.game->creatureSpecies.all().data());
                         };
                         if (pending->synchronous) {
                             pending->result =
@@ -7403,10 +7440,13 @@ int main(int argc, char* argv[]) {
                         authoringPreview.Apply(renderPipeline, authoring.Preview());
                     // Time-lapse day drift: the live clock above rewrites time of day every
                     // frame, so re-apply the capture's drifting value here (frame order,
-                    // like the scene pins). Only the moon camera pins a zero daystep. It runs
-                    // before the scenario pins so a scenario's fixed time of day still wins.
-                    if (g_app.capture.timelapse_frames > 0 &&
-                        (g_app.capture.timelapse_daystep > 0.0f || g_app.capture.timelapse_moon)) {
+                    // like the scene pins). It runs before the scenario pins so a scenario's
+                    // fixed time of day still wins.
+                    if (Luminumbra::TimelapseVista::PinsTimeOfDay(
+                            g_app.capture.timelapse_frames,
+                            g_app.capture.timelapse_daystep,
+                            g_app.capture.timelapse_moon,
+                            g_app.capture.timelapse_tod_explicit)) {
                         renderPipeline.set_time_of_day(g_app.capture.timelapse_tod);
                     }
                     if (g_app.capture.timelapse_moon) {
@@ -7453,7 +7493,7 @@ int main(int argc, char* argv[]) {
                         auto& wreg = gameSession->GetRegistry();
                         const double wdt = g_app.hud.paused ? 0.0 : deltaTime;
                         Luminumbra::Client::DressNewbornWildlife(
-                            wreg, g_app.hud.creatureSpecies, g_app.worldDressing.wildlife);
+                            wreg, g_app.hud.game->creatureSpecies, g_app.worldDressing.wildlife);
                         if (const auto* table = gameSession->GetSpeciesTable();
                             table && g_app.worldDressing.regionalWildlife) {
                             Luminumbra::Client::DressRegionalWildlife(
@@ -7563,12 +7603,8 @@ int main(int argc, char* argv[]) {
                         trace_events.bind_simulated(
                             use_simulated_traces ? &gameSession->GetTraceField() : nullptr);
                         std::optional<Luminumbra::Vec3> feet;
-                        if (g_playerController &&
-                            g_playerController->GetMovementMode() ==
-                                Luminumbra::Client::MovementMode::Walking &&
-                            gameSession->GetPhysicsSystem() &&
-                            gameSession->GetPhysicsSystem()->is_player_grounded())
-                            feet = g_playerController->GetPosition();
+                        if (g_localPlayer && g_localPlayer->Walking() && g_localPlayer->Grounded())
+                            feet = g_localPlayer->Host().GetPosition();
                         if (use_simulated_traces && gameSession->SimulatedTracesEnabled() &&
                             feet.has_value()) {
                             const std::array<std::pair<std::uint64_t, Luminumbra::Vec3>, 1>
@@ -8206,7 +8242,7 @@ int main(int argc, char* argv[]) {
                                       currentState,
                                       scenario_config,
                                       root_dir,
-                                      g_playerController.get(),
+                                      g_localPlayer ? &g_localPlayer->Host() : nullptr,
                                       g_camera.get(),
                                       audioManager.get(),
                                       gameSession.get(),
@@ -8215,7 +8251,7 @@ int main(int argc, char* argv[]) {
                                       observedFrame);
                     // Free camera screenshot + farming HUD (app/DebugOverlays.cpp).
                     // Render-side, read-only observer.
-                    if (g_playerController)
+                    if (g_localPlayer)
                         UpdateGameplayHud(g_app,
                                           currentState,
                                           window,
@@ -9137,9 +9173,9 @@ int main(int argc, char* argv[]) {
                 } else {
                     j["capture_context"]["last_world_streaming_position"] = nullptr;
                 }
-                j["capture_context"]["controller_present"] = g_playerController != nullptr;
-                if (g_playerController) {
-                    const auto position = g_playerController->GetPosition();
+                j["capture_context"]["controller_present"] = g_localPlayer != nullptr;
+                if (g_localPlayer) {
+                    const auto position = g_localPlayer->Host().GetPosition();
                     j["capture_context"]["controller_position"] = {
                         position.x, position.y, position.z};
                 }
@@ -9647,8 +9683,8 @@ int main(int argc, char* argv[]) {
             session_persistence_allowed(),
             [&] {
                 if (!g_app.menu.menu_backdrop_active && g_camera)
-                    gameSession->SetSpawnPoint(g_playerController
-                                                   ? g_playerController->SavedSpawnAnchor()
+                    gameSession->SetSpawnPoint(g_localPlayer
+                                                   ? g_localPlayer->Host().SavedSpawnAnchor()
                                                    : g_camera->Position);
             },
             [&] { mark_shutdown("world_state_saved"); });

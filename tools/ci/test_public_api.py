@@ -12,6 +12,8 @@ import sys
 import unittest
 from unittest.mock import patch
 
+import jsonschema
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_public_api as gate
 import public_api_snapshot as api
@@ -43,6 +45,7 @@ class PublicApiCompatibility(unittest.TestCase):
     def setUpClass(cls):
         tree = ratchet.Tree(api.ROOT)
         paths = {"VERSION", api.SDK, api.BASELINE, api.LUA_SOURCE, api.MOD_SCHEMA,
+                 api.SCRIPT_SCHEMA,
                  *api.headers(tree).values()}
         cls.files = {path: tree.read(path).replace("\r\n", "\n") for path in paths}
 
@@ -166,6 +169,76 @@ class PublicApiCompatibility(unittest.TestCase):
         self.assertEqual("", self.run_gate(0))
         self.tree.files["VERSION"] = "1.5.0"
         self.assertIn("engine major", self.run_gate(1))
+
+    def test_script_package_schema_matches_the_parser(self):
+        world = api.ROOT / "src/luminumbra_common/world"
+        parser = (world / "ScriptPackages.cpp").read_text(encoding="utf-8")
+        module = (world / "ScriptModule.h").read_text(encoding="utf-8")
+        schema = self.old["script_package"]
+        rules = schema["$defs"]
+        self.assertIn(f'kSchema = "{schema["properties"]["schema"]["const"]}"', parser)
+        for function, rule in (("ParsePackage", schema), ("ParseScript", rules["script"]),
+                               ("ParseTask", rules["task"]), ("ParseCommand", rules["command"]),
+                               ("ParseLimits", schema["properties"]["limits"])):
+            with self.subTest(function=function):
+                body = parser[re.search(rf"^\S.* {function}\(", parser, re.M).start():]
+                required, optional = re.search(
+                    r"RequireKeys\(\w+,\s*\{([^}]*)\},\s*\{([^}]*)\}\)", body).groups()
+                required, optional = (set(re.findall(r'"(\w+)"', keys))
+                                      for keys in (required, optional))
+                self.assertEqual(required, set(rule.get("required", [])))
+                self.assertEqual(required | optional, set(rule["properties"]))
+                self.assertIs(rule["additionalProperties"], False)
+        keys = re.search(r'RequireKeys\(argument, \{([^}]*)\}\)', parser)[1]
+        self.assertEqual(set(re.findall(r'"(\w+)"', keys)), set(rules["argument"]["required"]))
+        entries = int(re.search(r"kMaxListEntries = (\d+)", parser)[1])
+        for items in (schema["properties"]["components"], schema["properties"]["scripts"],
+                      rules["script"]["properties"]["commands"], rules["names"]):
+            self.assertEqual(entries, items["maxItems"])
+        self.assertEqual(int(re.search(r"kMaxCommandArguments = (\d+)", module)[1]),
+                         rules["command"]["properties"]["arguments"]["maxItems"])
+
+    def test_script_package_schema_accepts_the_fixtures_and_refuses_seeded_faults(self):
+        validator = jsonschema.Draft202012Validator(self.old["script_package"])
+        fixtures = sorted((api.ROOT / "test/fixtures/script_packages").glob("*/scripts.json"))
+        self.assertEqual(2, len(fixtures))
+        for path in fixtures:
+            validator.validate(json.loads(path.read_text(encoding="utf-8")))
+        valid = json.loads(fixtures[0].read_text(encoding="utf-8"))
+        script = ("scripts", 0)
+        command = (*script, "commands", 0)
+        for path, value in (
+                (("schema",), "luminumbra.script_package.v2"),
+                (("extra",), 1),
+                (("components",), ["../ember.json"]),
+                (("components",), ["/ember.json"]),
+                (("components",), ["components//ember.json"]),
+                (("limits", "allocation_bytes"), 1024),
+                (("limits", "steps"), 0),
+                ((*script, "id"), "Cool"),
+                ((*script, "source"), "scripts/.hidden"),
+                ((*script, "task", "function"), ""),
+                ((*script, "task", "every"), 5),
+                ((*command, "name"), "ember"),
+                ((*command, "arguments", 0, "min"), 1.5),
+                ((*command, "arguments"), [{"name": f"a{i}", "min": 0, "max": 1} for i in range(16)])):
+            with self.subTest(path=path, value=value):
+                changed = deepcopy(valid)
+                target = changed
+                for key in path[:-1]:
+                    target = target[key]
+                target[path[-1]] = value
+                self.assertFalse(validator.is_valid(changed))
+
+    def test_script_package_schema_is_a_published_contract(self):
+        published = self.tree.files[api.SCRIPT_SCHEMA]
+        self.tree.replace(api.SCRIPT_SCHEMA, '"maxItems": 15', '"maxItems": 14')
+        self.assertIn("script_package.$defs.command.properties.arguments.maxItems", self.run_gate(1))
+        self.tree.files[api.SCRIPT_SCHEMA] = published
+        self.assertEqual("", self.run_gate(0))
+        del self.tree.files[api.SCRIPT_SCHEMA]
+        self.tree.paths = self.tree.files.keys()
+        self.assertIn("removed schema", self.run_gate(1))
 
     def test_mod_schema_matches_parser_vocabulary(self):
         schema = self.old["mod"]

@@ -407,6 +407,22 @@ void BodyPrediction::Suspend(PredictionStatus reason) {
     m_last.status = reason;
 }
 
+bool BodyPrediction::BeginSession(std::uint32_t session_epoch) {
+    if (session_epoch <= owner().session_epoch)
+        return false;
+    Suspend(PredictionStatus::Discontinuity);
+    // An earlier suspension kept its inputs for replay. They belong to the old epoch.
+    m_history.clear();
+    m_terminal.clear();
+    m_presented.clear();
+    auto& ledger = m_group.Find(m_owner)->ledger;
+    auto state = ledger.state();
+    state.session_epoch = session_epoch;
+    ledger =
+        body::IntentLedger(std::move(state), m_profile ? m_profile->verbs : body::VerbSupport{});
+    return true;
+}
+
 BodyCorrectionResult BodyPrediction::Reconcile(std::uint64_t server_tick,
                                                std::span<const std::uint8_t> canonical,
                                                bool full) {
@@ -498,6 +514,7 @@ BodyPrediction::Restore(std::uint64_t tick, std::span<const std::uint8_t> bytes,
     const auto& before = predicted.Find(m_owner)->ledger.state();
     for (std::size_t i = 0; i < result.error_mm.size(); ++i)
         result.error_mm[i] = before.position_mm[i] - settled.position_mm[i];
+    m_counts.recent_error_mm[m_counts.comparisons % kPredictionErrorRing] = result.error_mm;
     ++m_counts.comparisons;
     if (revision != saved || serial != relocation)
         return finish(PredictionStatus::MissingProxy);

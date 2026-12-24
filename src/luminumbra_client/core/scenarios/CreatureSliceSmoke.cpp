@@ -17,7 +17,6 @@
 #include "luminumbra_common/ecs/EntitySnapshot.h"
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
-#include "luminumbra_common/systems/CreatureProcgen.h" //  genome -> body-proportion build
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/systems/WeatherSystem.h"
@@ -37,7 +36,6 @@
 // the AudioPropagationSystem ambience bed and emits the AtmosphereAudio artifact.
 // Client-side dressing only -- no world_hash, no visual-gate dependency.
 #include "audio/AudioPropagationSystem.h"
-#include "audio/EnvironmentalAudioSystem.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -354,7 +352,7 @@ CreatureSliceScene SpawnCreatureSliceScene(Luminumbra::world::GameSession* game_
         {
             luminumbra::ai::CreatureSpeciesRegistry _sp_reg;
             std::vector<std::string> _sp_errs;
-            _sp_reg.LoadFromDirectory(root_dir / "data" / "common" / "creatures" / "species",
+            _sp_reg.LoadFromDirectory(root_dir / "data" / game_session->ContentRoots().species,
                                       _sp_errs);
             if (const auto* sp = _sp_reg.FindByName(scene.archetype_name)) {
                 mesh_component.tintR = sp->base_color[0];

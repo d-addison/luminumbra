@@ -21,9 +21,10 @@ struct StartupDisplayRequest {
 
 struct StartupDisplay {
     ScenarioHarness::WindowMode mode = ScenarioHarness::WindowMode::Borderless;
-    // Size of the decorated window, also restored when a player leaves borderless.
-    int width = ScenarioHarness::kCapturePinnedWidth;
-    int height = ScenarioHarness::kCapturePinnedHeight;
+    // Size of the decorated window, also restored when a player leaves borderless. It
+    // must fit an ordinary monitor, so it is not the pinned capture size.
+    int width = 1280;
+    int height = 720;
 };
 
 // Command line first, then the saved player setting, then the built-in default.

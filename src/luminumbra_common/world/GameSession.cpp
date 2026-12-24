@@ -10,6 +10,7 @@
 #include "../core/PhaseScheduler.h"
 #include "../core/Profiler.h"
 #include "../core/SystemConfig.h"
+#include "../game/BipedRoster.h"
 #include "../game/RuntimeCheckpoint.h"
 #include "../persistence/DestructionPersistence.h"
 #include "../persistence/PublicationFilesystem.h"
@@ -78,6 +79,7 @@
 #include "../core/JobSystem.h"
 #include "../core/Log.h"
 #include "../fields/EnergyFieldState.h"
+#include "../persistence/ComponentMember.h"
 #include "../persistence/CreatedWorldArtifacts.h"
 #include "../persistence/ExploredAreaPersistence.h"
 #include "../persistence/PlantPersistence.h"
@@ -643,6 +645,7 @@ struct GameSession::LoadedWorldState {
     Containers::ContainerSnapshot containers;
     SimulatedTraceField trace_field;
     ExploredAreaRecord explored_areas;
+    std::vector<ComponentBlock> components;
     Persistence::DestructionRoster destructibles;
     Destruction::FractureLibrary fractures;
     std::shared_ptr<Persistence::OwnerContinuation> continuation;
@@ -2116,7 +2119,9 @@ GameSession::WorldPreparationOptions GameSession::CaptureWorldPreparationOptions
             .container_tables = m_containerTables,
             .rock_fields = m_rockFieldSource,
             .rock_kit_required = m_rockKitRequired,
-            .fractures = m_destruction.fracture_library()};
+            .fractures = m_destruction.fracture_library(),
+            .content_roots = m_contentRoots,
+            .components = RegisteredComponents()};
 }
 
 std::vector<IVec3> GameSession::TakeInitialChunkLoadList() {
@@ -2149,6 +2154,7 @@ bool GameSession::AdoptPreparedWorld(const std::shared_ptr<WorldPreparation>& pr
     const auto& options = prepared->options;
     if (options.root_path != m_rootPath || options.configured_save_root != GetSaveRootPath() ||
         options.required_assets != m_requiredClientAssets ||
+        options.content_roots != m_contentRoots || options.components != RegisteredComponents() ||
         options.fractures != m_destruction.fracture_library() ||
         options.active_regions != m_activeRegionsEnabled ||
         options.regional_water != RegionalWaterEnabled() ||
@@ -2218,8 +2224,87 @@ struct GameSession::SimulationSchedule {
     struct RegisteredModule {
         std::string owner;
         std::vector<SessionTask> tasks;
+        std::optional<SessionModuleState> checkpoint;
+        std::vector<std::string> components;
+        std::uint64_t content_digest = 0;
     };
     std::vector<RegisteredModule> session_modules;
+    ComponentRegistry components;
+    // Values that a module keeps by identity must not outlive their entity.
+    void ForgetEntity(entt::registry& registry, entt::entity entity) noexcept {
+        components.Forget(registry.get<Components::SimulationIdentityComponent>(entity).id);
+    }
+    // A start or stop hook runs. Set while the graph and the registry may differ.
+    bool changing_modules = false;
+
+    // The registry borrows these hooks until the module stops.
+    struct ModuleHooks {
+        std::string owner;
+        SimulationSchedule* schedule;
+        GameSession* session;
+        void* state;
+        bool (*start)(void*, GameSession&, ModuleRegistry&) noexcept;
+        void (*stop)(void*, GameSession&) noexcept;
+
+        static bool Start(void* context) noexcept {
+            auto& hooks = *static_cast<ModuleHooks*>(context);
+            return !hooks.start ||
+                   hooks.start(hooks.state, *hooks.session, hooks.schedule->modules);
+        }
+        static void Stop(void* context) noexcept {
+            auto& hooks = *static_cast<ModuleHooks*>(context);
+            if (hooks.stop) {
+                hooks.stop(hooks.state, *hooks.session);
+            }
+        }
+    };
+    std::vector<std::unique_ptr<ModuleHooks>> module_hooks;
+
+    class ModuleChange {
+    public:
+        explicit ModuleChange(SimulationSchedule& schedule)
+            : m_schedule(schedule) {
+            schedule.changing_modules = true;
+        }
+        ~ModuleChange() {
+            m_schedule.changing_modules = false;
+        }
+        ModuleChange(const ModuleChange&) = delete;
+        ModuleChange& operator=(const ModuleChange&) = delete;
+
+    private:
+        SimulationSchedule& m_schedule;
+    };
+
+    static SessionModuleResult Refusal(ModuleResult result) {
+        switch (result) {
+            case ModuleResult::Ok:
+                return SessionModuleResult::Ok;
+            case ModuleResult::Busy:
+                return SessionModuleResult::Busy;
+            case ModuleResult::LimitExceeded:
+                return SessionModuleResult::LimitExceeded;
+            case ModuleResult::DuplicateId:
+                return SessionModuleResult::DuplicateModule;
+            case ModuleResult::DuplicateService:
+                return SessionModuleResult::DuplicateService;
+            case ModuleResult::MissingService:
+                return SessionModuleResult::MissingService;
+            case ModuleResult::MissingModule:
+                return SessionModuleResult::MissingModule;
+            case ModuleResult::IncompatibleVersion:
+                return SessionModuleResult::IncompatibleVersion;
+            case ModuleResult::Cycle:
+                return SessionModuleResult::Cycle;
+            case ModuleResult::StartupFailed:
+                return SessionModuleResult::StartFailed;
+            case ModuleResult::InUse:
+                return SessionModuleResult::MissingDependency;
+            case ModuleResult::InvalidIdentifier:
+                break;
+        }
+        return SessionModuleResult::InvalidModule;
+    }
 
     // Borrowed for the current tick. Nested legacy ticks restore the outer values.
     struct TickState {
@@ -2393,32 +2478,39 @@ struct GameSession::SimulationSchedule {
         return scheduler.compile(phases, tasks);
     }
 
-    bool HasModuleTasks() const {
+    bool HasUncapturedModuleTasks() const {
         return std::any_of(session_modules.begin(), session_modules.end(), [](const auto& module) {
-            return !module.tasks.empty();
+            return !module.tasks.empty() && !module.checkpoint;
         });
     }
 
-    const SessionTask* FindModuleTask(std::string_view id) const {
+    struct ModuleTask {
+        const RegisteredModule* module = nullptr;
+        const SessionTask* task = nullptr;
+    };
+    ModuleTask FindModuleTask(std::string_view id) const {
         for (const auto& module : session_modules) {
             for (const auto& task : module.tasks) {
                 if (task.id == id) {
-                    return &task;
+                    return {&module, &task};
                 }
             }
         }
-        return nullptr;
+        return {};
     }
 
     template<typename Visitor>
     void Run(std::size_t phase, const Visitor& visitor) {
         const auto dispatch = [&](std::string_view id) {
-            if (const auto* task = FindModuleTask(id)) {
+            if (const auto [module, task] = FindModuleTask(id); task) {
                 task->run(task->state,
                           {*current.session,
                            *current.registry,
                            current.tick,
-                           current.session->m_simulationClock.fixed_dt()});
+                           current.session->m_simulationClock.fixed_dt(),
+                           module->owner,
+                           current.session->m_numericSeed,
+                           modules});
             } else {
                 visitor(id);
             }
@@ -2499,11 +2591,19 @@ std::uint64_t GameSession::GetCropScheduleTraceHash() const {
 SessionModuleResult GameSession::RegisterModule(std::string_view owner, SessionModule module) {
     using Result = SessionModuleResult;
     auto& schedule = *m_simulationSchedule;
-    if (schedule.current.depth != 0 || m_simulationCommands.InCallback()) {
+    if (schedule.current.depth != 0 || schedule.changing_modules ||
+        m_simulationCommands.InCallback()) {
         return Result::Busy;
     }
     if (owner.size() > Commands::Registry::MaxModuleName || !IsScheduleIdentifier(owner) ||
-        (module.tasks.empty() && module.commands.empty())) {
+        (module.tasks.empty() && module.commands.empty() && module.provides.empty() &&
+         !module.start && !module.stop && !module.checkpoint && module.components.empty())) {
+        return Result::InvalidModule;
+    }
+    if (const auto& codec = module.checkpoint;
+        codec &&
+        (codec->version == 0 || codec->max_bytes == 0 ||
+         codec->max_bytes > SessionModuleState::kMaxBytes || !codec->capture || !codec->restore)) {
         return Result::InvalidModule;
     }
     auto candidate = schedule.session_modules;
@@ -2519,7 +2619,32 @@ SessionModuleResult GameSession::RegisterModule(std::string_view owner, SessionM
             return Result::UnknownPhase;
         }
     }
-    candidate.push_back({std::string(owner), std::move(module.tasks)});
+    auto components = schedule.components;
+    switch (components.Add(module.components)) {
+        case ComponentResult::Ok:
+            break;
+        case ComponentResult::Invalid:
+            return Result::InvalidComponent;
+        case ComponentResult::Duplicate:
+            return Result::DuplicateComponent;
+        case ComponentResult::LimitExceeded:
+            return Result::LimitExceeded;
+    }
+    const bool packages =
+        module.content_digest != 0 || std::ranges::any_of(candidate, [](const auto& registered) {
+            return registered.content_digest != 0;
+        });
+    if (packages && components.FirstUnsized() != nullptr) {
+        return Result::InvalidComponent;
+    }
+    std::vector<std::string> component_ids;
+    for (const auto& codec : module.components)
+        component_ids.push_back(codec.id);
+    candidate.push_back({std::string(owner),
+                         std::move(module.tasks),
+                         module.checkpoint,
+                         std::move(component_ids),
+                         module.content_digest});
     // Commands first: removing them cannot fail, so a refused graph is easy to undo.
     if (!module.commands.empty() &&
         !m_simulationCommands.RegisterForModule(owner, module.commands)) {
@@ -2527,8 +2652,30 @@ SessionModuleResult GameSession::RegisterModule(std::string_view owner, SessionM
     }
     const auto compiled = schedule.Compile(candidate);
     if (compiled == ScheduleResult::Ok) {
-        schedule.session_modules = std::move(candidate);
-        return Result::Ok;
+        // The start hook runs last, so nothing after it can refuse.
+        auto hooks =
+            std::make_unique<SimulationSchedule::ModuleHooks>(SimulationSchedule::ModuleHooks{
+                std::string(owner), &schedule, this, module.state, module.start, module.stop});
+        schedule.module_hooks.reserve(schedule.module_hooks.size() + 1);
+        SimulationSchedule::ModuleChange change(schedule);
+        const auto attached = schedule.modules.attach({std::string(owner),
+                                                       std::move(module.provides),
+                                                       std::move(module.requires_services),
+                                                       &SimulationSchedule::ModuleHooks::Start,
+                                                       &SimulationSchedule::ModuleHooks::Stop,
+                                                       hooks.get(),
+                                                       module.version,
+                                                       std::move(module.requires_modules)});
+        if (attached == ModuleResult::Ok) {
+            schedule.module_hooks.push_back(std::move(hooks));
+            schedule.session_modules = std::move(candidate);
+            schedule.components = std::move(components);
+            return Result::Ok;
+        }
+        // The running graph compiled before, so it compiles again.
+        static_cast<void>(schedule.Compile(schedule.session_modules));
+        m_simulationCommands.UnregisterModule(owner);
+        return SimulationSchedule::Refusal(attached);
     }
     m_simulationCommands.UnregisterModule(owner);
     switch (compiled) {
@@ -2555,7 +2702,8 @@ SessionModuleResult GameSession::RegisterModule(std::string_view owner, SessionM
 
 SessionModuleResult GameSession::UnregisterModule(std::string_view owner) {
     auto& schedule = *m_simulationSchedule;
-    if (schedule.current.depth != 0 || m_simulationCommands.InCallback()) {
+    if (schedule.current.depth != 0 || schedule.changing_modules ||
+        m_simulationCommands.InCallback()) {
         return SessionModuleResult::Busy;
     }
     auto candidate = schedule.session_modules;
@@ -2564,14 +2712,41 @@ SessionModuleResult GameSession::UnregisterModule(std::string_view owner) {
     if (found == candidate.end()) {
         return SessionModuleResult::Ok;
     }
+    const auto component_ids = found->components;
+    // A background save or world preparation can still validate with these codecs.
+    if (std::ranges::any_of(component_ids,
+                            [&](const auto& id) { return schedule.components.InUse(id); }))
+        return SessionModuleResult::Busy;
     candidate.erase(found);
     // Removing tasks can only break an edge that another module declared.
     if (schedule.Compile(candidate) != ScheduleResult::Ok) {
         return SessionModuleResult::MissingDependency;
     }
+    SimulationSchedule::ModuleChange change(schedule);
+    if (const auto detached = schedule.modules.detach(owner); detached != ModuleResult::Ok) {
+        static_cast<void>(schedule.Compile(schedule.session_modules));
+        return SimulationSchedule::Refusal(detached);
+    }
     schedule.session_modules = std::move(candidate);
+    for (const auto& id : component_ids)
+        schedule.components.Remove(id);
     m_simulationCommands.UnregisterModule(owner);
+    // Both sides are strings here; "owner" is JSON elsewhere. json-string-view: exempt
+    std::erase_if(schedule.module_hooks, [&](const auto& hooks) { return hooks->owner == owner; });
     return SessionModuleResult::Ok;
+}
+
+std::vector<luminumbra::mods::PackageIdentity> GameSession::PackageIdentities() const {
+    std::vector<luminumbra::mods::PackageIdentity> packages;
+    for (const auto& module : m_simulationSchedule->session_modules) {
+        if (module.content_digest != 0)
+            packages.push_back({module.owner, module.content_digest});
+    }
+    return packages;
+}
+
+const ComponentRegistry& GameSession::RegisteredComponents() const {
+    return m_simulationSchedule->components;
 }
 
 Commands::Result GameSession::SubmitCommand(std::string_view line, Commands::Context context) {
@@ -2646,6 +2821,19 @@ GameSession::GameSession()
 
 // The public test-only opt-in constructor is deliberately NOT defined in src/
 // (see GameSession.h); its only definition is the test seam source.
+std::vector<std::uint64_t> LivingEntities(const GameSession& session) {
+    std::vector<std::uint64_t> entities;
+    for (const auto& [entity, identity] :
+         session.GetRegistry().view<const Components::SimulationIdentityComponent>().each()) {
+        entities.push_back(identity.id);
+    }
+    for (const auto& [id, object] : session.GetGroundObjects().objects()) {
+        entities.push_back(id);
+    }
+    std::ranges::sort(entities);
+    return entities;
+}
+
 GameSession::GameSession(const AuthorityProfileOptions& authority_profile,
                          AuthorityProfileTag /*tag*/)
     : m_authorityProfile(authority_profile)
@@ -2672,6 +2860,8 @@ GameSession::GameSession(const AuthorityProfileOptions& authority_profile,
     m_scriptState = std::make_unique<Luminumbra::scripting::LuaState>();
     m_registry.on_destroy<Luminumbra::Components::CreaturePhysicsComponent>()
         .connect<&RemoveCreatureAvatar>(*this);
+    m_registry.on_destroy<Components::SimulationIdentityComponent>()
+        .connect<&SimulationSchedule::ForgetEntity>(*m_simulationSchedule);
 }
 
 GameSession::GameSession(const OwnerContinuationOptions& options)
@@ -2687,6 +2877,14 @@ GameSession::GameSession(const OwnerContinuationOptions& options)
 
 GameSession::~GameSession() {
     DrainAutosave();
+    {
+        // Modules may use the world, so their stop hooks run before any of it goes away.
+        SimulationSchedule::ModuleChange change(*m_simulationSchedule);
+        m_simulationSchedule->modules.shutdown();
+    }
+    // A stopped module can already have released its component values.
+    m_registry.on_destroy<Components::SimulationIdentityComponent>()
+        .disconnect<&SimulationSchedule::ForgetEntity>(*m_simulationSchedule);
     m_registry.ctx().erase<luminumbra::foliage::FarmingReplayGate>();
     DisableFarWorldAuthorityProducer();
     m_regionalEnergyStep.reset();
@@ -2829,6 +3027,22 @@ void GameSession::ApplySystemConfig(const luminumbra::core::SystemConfig& config
     SetReproductionTuning(luminumbra::ai::ResolveReproductionTuning(config));
     SetCircadianAmplitude(luminumbra::ai::ResolveCircadianAmplitude(config));
     SetPlantMutationRate(luminumbra::ai::ResolvePlantMutationRate(config));
+}
+
+bool GameSession::SetGamePackage(const GamePackage& package, std::string& error) {
+    if (m_worldSystem) {
+        error = "A game package must be registered before a world is open.";
+        return false;
+    }
+    if (!package.config.empty()) {
+        auto config = m_appliedSystemConfig;
+        if (!config.ApplyGamePackage(package.config, error))
+            return false;
+        ApplySystemConfig(config);
+    }
+    m_contentRoots = package.content_roots;
+    error.clear();
+    return true;
 }
 
 void GameSession::SetReproductionTuning(const luminumbra::ai::ReproductionTuning& tuning) {
@@ -3807,14 +4021,16 @@ std::uint32_t GameSession::TickSimulation(double frame_dt,
         luminumbra::simulation::SimBudgetTelemetry::TickScope budget(m_simBudgetTelemetry,
                                                                      current_tick);
         using RegionStage = luminumbra::simulation::SimRegionStage;
-        if (m_activeRegionsEnabled)
-            m_worldClock.set_tick(current_tick);
 
         try {
             if (m_activeRegionsEnabled)
                 m_regionCompletedWork.clear();
             // Host physics has stepped in both host modes. Everything else sees the commands.
             ApplyQueuedCommands(current_tick);
+            // Only now: a command that edits the world stamps its region with the last completed
+            // tick, as an edit between two ticks does. The scheduler refuses a stamp of this tick.
+            if (m_activeRegionsEnabled)
+                m_worldClock.set_tick(current_tick);
             FoliageStep::Initialize(*this);
             if (m_activeRegionsEnabled) {
                 // From scheduling through publication, saved stamps must
@@ -3826,8 +4042,11 @@ std::uint32_t GameSession::TickSimulation(double frame_dt,
                 if (id == "regions.sync") {
                     SyncCreatureRegionsWhen(m_activeRegionsEnabled);
                 } else if (id == "regions.schedule") {
-                    if (!m_activeRegionsEnabled)
+                    if (!m_activeRegionsEnabled) {
+                        // Still reports zero region work, so every counter has one row per tick.
+                        RunRegionScheduler(current_tick);
                         return;
+                    }
                     m_simBudgetTelemetry.MeasureRegion(
                         RegionStage::RegionSchedule,
                         current_tick,
@@ -4018,6 +4237,9 @@ std::uint32_t GameSession::TickSimulation(double frame_dt,
             });
             if (m_regionFault)
                 return i + 1;
+        } catch (const SessionFault& error) {
+            LatchRegionFault(current_tick, error.what());
+            return i + 1;
         } catch (const std::exception& error) {
             if (!m_activeRegionsEnabled)
                 throw;
@@ -4079,11 +4301,12 @@ WorldConfigValidationResult
 GameSession::ValidateWorldConfig(const std::string& root_path,
                                  const std::string& worldType,
                                  const std::vector<std::filesystem::path>& required_assets,
-                                 const std::stop_token& stop) {
+                                 const std::stop_token& stop,
+                                 const WorldgenContentRoots& content_roots) {
     auto result = ValidateWorldConfigInputs(root_path, worldType, required_assets);
     if (result.ok) {
-        const TerrainPresetLoadResult preset =
-            LoadTerrainPreset(result.preset_path, RuntimeRoot(root_path) / "data", stop);
+        const TerrainPresetLoadResult preset = LoadTerrainPreset(
+            result.preset_path, RuntimeRoot(root_path) / "data", content_roots, stop);
         if (!preset.ok) {
             for (const std::string& error : preset.errors) {
                 AddValidationError(result, error);
@@ -4129,8 +4352,15 @@ bool GameSession::CreateWorld(const std::string& name,
 bool GameSession::CreateTransientWorld(const std::string& name,
                                        const std::string& seed,
                                        const std::string& worldType) {
+    return CreateTransientWorld(name, seed, worldType, nullptr);
+}
+
+bool GameSession::CreateTransientWorld(const std::string& name,
+                                       const std::string& seed,
+                                       const std::string& worldType,
+                                       const std::string* customPresetJson) {
     return CreateWorldInternal(
-        name, seed, worldType, nullptr, true, nullptr, TerrainPresetUse::NewWorld);
+        name, seed, worldType, customPresetJson, true, nullptr, TerrainPresetUse::NewWorld);
 }
 
 std::shared_ptr<GameSession::WorldPreparation>
@@ -4238,7 +4468,8 @@ GameSession::PrepareWorldCreation(const WorldPreparationOptions& options,
                                                          RuntimeRoot(options.root_path) / "data",
                                                          options.active_regions,
                                                          prepared->policy,
-                                                         stop);
+                                                         stop,
+                                                         options.content_roots);
     if (!preset.ok) {
         prepared->error = preset.errors.empty() ? "Invalid world preset." : preset.errors.front();
         for (const std::string& error : preset.errors) {
@@ -4335,6 +4566,8 @@ bool GameSession::AdoptCreatedWorld(WorldPreparation& prepared,
     ClampTerrainParams(params);
 
     ResetWorldSystems();
+    // Modules outlive the world, so their values from the previous one must go.
+    RegisteredComponents().Restore(m_registry, {});
     if (!m_activeRegionsEnabled)
         m_renderCalendar = WorldCalendar{};
     m_presetContentHash = preset.preset_content_hash;
@@ -4531,7 +4764,8 @@ GameSession::PrepareWorldLoad(const WorldPreparationOptions& options,
                                                          RuntimeRoot(options.root_path) / "data",
                                                          options.active_regions,
                                                          prepared->policy,
-                                                         stop);
+                                                         stop,
+                                                         options.content_roots);
     if (!preset.ok) {
         prepared->error = preset.errors.empty() ? "Invalid world preset." : preset.errors.front();
         for (const std::string& error : preset.errors) {
@@ -6168,7 +6402,7 @@ bool GameSession::AddBodyParticipant(body::BodyEntry entry,
     if (!m_bodyRoster.Add(std::move(entry))) {
         return false;
     }
-    m_bodyParticipants.push_back({key, entity, slot, load});
+    m_bodyParticipants.push_back({key, entity, slot, load, {}});
     if (m_transientWorld && entity != entt::null &&
         m_registry.all_of<Comp::CreatureComponent>(entity)) {
         m_registry.emplace<luminumbra::ai::BodyWishSource>(entity, key);
@@ -6181,6 +6415,27 @@ bool GameSession::AddBodyParticipant(body::BodyEntry entry,
         m_registry.all_of<luminumbra::animation::AnimationPlayerComponent>(entity)) {
         m_registry.emplace_or_replace<luminumbra::animation::BodyOwnedPoseTag>(entity);
     }
+    return true;
+}
+
+bool GameSession::ComposeBiped(const body::BodyKey& key,
+                               std::shared_ptr<const luminumbra::game::BipedPolicy> policy) {
+    const auto it = std::ranges::find(m_bodyParticipants, key, &BodyParticipant::key);
+    auto* entry = m_bodyRoster.Find(key);
+    if (it == m_bodyParticipants.end() || !entry || it->biped || !policy || !policy->profile) {
+        return false;
+    }
+    const auto& state = entry->ledger.state();
+    body::BipedMemory motion;
+    body::GroundMemory ground;
+    if (!body::ReadBiped(*policy->profile, state, motion) ||
+        !body::ReadGround(*policy->profile, state, ground)) {
+        return false;
+    }
+    if (!m_bipeds) {
+        m_bipeds = std::make_unique<luminumbra::game::BipedRoster>();
+    }
+    it->biped = std::move(policy);
     return true;
 }
 
@@ -6274,13 +6529,171 @@ void GameSession::StepCreaturePhysicsAvatars(
     }
 }
 
+void GameSession::SetBodyTickHooks(BodyTickHooks hooks) {
+    m_bodyTickHooks = std::move(hooks);
+}
+
+bool GameSession::GatherBodyScene(const body::PathBox& box,
+                                  body::CandidateSet& out,
+                                  body::WorkBudget& budget,
+                                  const std::optional<Vec3>& anchor) {
+    out.count = 0;
+    out.fault = body::SweepFault::UnknownGeometry;
+    if (!m_physicsSystem) {
+        return false;
+    }
+    body::GatherBox gather;
+    gather.min = MillimetresToMetres(box.min_mm);
+    gather.max = MillimetresToMetres(box.max_mm);
+    if (m_bodyView && m_physicsSystem->collision_lease_valid(m_bodyView->lease) &&
+        Systems::gather_sweep_candidates(
+            *m_physicsSystem, m_bodyView->lease, gather, out, budget) == body::SweepFault::None) {
+        return true;
+    }
+    if (!anchor) {
+        return false;
+    }
+    // The top bit never belongs to a roster step, so this view cannot be reused as
+    // one. Each probe has its own number, because one tick has one owner set.
+    const std::uint64_t probe = (std::uint64_t{1} << 63) | ++m_bodyProbe;
+    const body::OwnerRequest owner{0, *anchor};
+    m_bodyViewOwners.clear();
+    out.count = 0;
+    out.fault = body::SweepFault::UnknownGeometry;
+    return ReserveBodyView(probe, {&owner, 1}).ok() && FreezeBodyView() == body::Refusal::None &&
+           Systems::gather_sweep_candidates(
+               *m_physicsSystem, m_bodyView->lease, gather, out, budget) == body::SweepFault::None;
+}
+
+bool GameSession::AdmitBodySpawn(body::ContinuationPlan plan,
+                                 Vec3 anchor,
+                                 body::RestoredBodies& out,
+                                 std::string& error) {
+    const auto tick = GetSimulationTickCount();
+    if (!plan.geometry.empty()) {
+        return body::AdmitSpawn(plan, anchor, tick, out, error);
+    }
+    constexpr std::int64_t kSpawnMarginMm = 100;
+    constexpr int kLiftStepMm = 100;
+    constexpr int kLiftSteps = 20;
+    body::BodyState stand;
+    const Vec3 eye(0.0f, 1.8f * 0.95f, 0.0f);
+    // A body never starts inside a rock. Every host moves it to the same clear ground.
+    Vec3 feet = anchor - eye;
+    if (const Vec3 clear = m_physicsSystem ? m_physicsSystem->feet_clear_of_rocks(feet) : feet;
+        clear != feet) {
+        feet = clear;
+        anchor = clear + eye;
+    }
+    for (int axis = 0; axis < 3; ++axis) {
+        if (!body::MetresToMm(feet[axis],
+                              body::kAnchorLimitMm - 1,
+                              stand.position_mm[static_cast<std::size_t>(axis)])) {
+            error = "Invalid body spawn anchor.";
+            return false;
+        }
+    }
+    auto box = body::PathBoxOf(stand, plan.standing, kSpawnMarginMm);
+    box.max_mm[1] += kLiftSteps * kLiftStepMm;
+    body::CandidateSet scene;
+    body::WorkBudget work;
+    if (!GatherBodyScene(box, scene, work, feet)) {
+        error = "The ground at the body spawn is not readable.";
+        return false;
+    }
+    plan.geometry.assign(scene.view().begin(), scene.view().end());
+    plan.live_scene = true;
+    for (int step = 0; step <= kLiftSteps; ++step) {
+        const Vec3 lift(0.0f, static_cast<float>(step * kLiftStepMm) / 1000.0f, 0.0f);
+        if (body::AdmitSpawn(plan, anchor + lift, tick, out, error)) {
+            return true;
+        }
+        if (error != body::kBlockedClearance) {
+            return false;
+        }
+    }
+    return false;
+}
+
+bool GameSession::CheckRestoredBodies(std::string& error) {
+    const auto& plan = m_continuationOptions.body_plan;
+    if (!plan || !plan->host_checks_scene) {
+        return true;
+    }
+    constexpr std::int64_t kCheckMarginMm = 100;
+    if (!m_bodyView) {
+        m_bodyView = std::make_unique<BodyViewSession>();
+    }
+    for (const auto index : m_bodyRoster.SortedIndices()) {
+        const auto& entry = m_bodyRoster.entries()[index];
+        const auto& state = entry.ledger.state();
+        const auto box = body::PathBoxOf(state, entry.shapes, kCheckMarginMm);
+        const body::OwnerRequest owner{0, MillimetresToMetres(state.position_mm)};
+        const std::uint64_t probe = (std::uint64_t{1} << 63) | ++m_bodyProbe;
+        body::CandidateSet scene;
+        body::WorkBudget work;
+        body::GatherBox gather;
+        gather.min = MillimetresToMetres(box.min_mm);
+        gather.max = MillimetresToMetres(box.max_mm);
+        m_bodyView->medium.valid = false;
+        m_bodyView->lease = {};
+        m_bodyViewOwners.clear();
+        const auto sampled = m_physicsSystem
+                                 ? m_physicsSystem->sample_collision_view({&owner, 1}, probe)
+                                 : body::PrepareOutcome{body::Refusal::MissingProvider, {}};
+        m_bodyView->lease = sampled.lease;
+        if (!sampled.ok() || FreezeBodyView() != body::Refusal::None ||
+            Systems::gather_sweep_candidates(
+                *m_physicsSystem, m_bodyView->lease, gather, scene, work) !=
+                body::SweepFault::None) {
+            error = "The ground at a saved body is not readable.";
+            return false;
+        }
+        if (!body::CheckBodyScene(*plan, m_bodyRoster, state.key, scene.view(), error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// A composed biped that did not step this tick keeps its place, consumes its
+// input and stays steppable. Without this one unreadable tick would leave its
+// ledger behind the session clock for good.
+void GameSession::HoldUnsteppedBipeds(std::uint64_t tick) {
+    for (const auto& participant : m_bodyParticipants) {
+        auto* entry = participant.biped ? m_bodyRoster.Find(participant.key) : nullptr;
+        if (!entry || entry->ledger.next_tick() != tick) {
+            continue;
+        }
+        auto held = entry->ledger.Resolve(
+            [](const body::LegalityQuery&) { return body::LegalityVerdict::Wait(); });
+        (void)entry->ledger.Commit(std::move(held));
+    }
+}
+
 void GameSession::StepBodyRoster(std::uint64_t tick,
                                  const luminumbra::ai::CreatureTickAdmission* admission) {
     if (m_bodyRoster.empty()) {
         return;
     }
+    if (m_bodyTickHooks.before) {
+        m_bodyTickHooks.before(tick);
+    }
+    StepReadyBodies(tick, admission);
+    HoldUnsteppedBipeds(tick);
+    if (m_bodyTickHooks.after) {
+        m_bodyTickHooks.after(tick);
+    }
+}
+
+void GameSession::StepReadyBodies(std::uint64_t tick,
+                                  const luminumbra::ai::CreatureTickAdmission* admission) {
     ++m_bodyTrace.dispatches;
     const auto dt = m_simulationClock.fixed_dt();
+    // A command of this tick can edit the terrain after the view was reserved. The bodies
+    // then step against the ground as it is now.
+    if (m_bodyView && m_physicsSystem && !m_physicsSystem->collision_lease_valid(m_bodyView->lease))
+        (void)PrepareBodyRosterView(tick);
     // The read point: the rigid step has run, so the explicit solids freeze now.
     const body::PreparedCollisionView* view = nullptr;
     if (FreezeBodyView() == body::Refusal::None) {
@@ -6319,6 +6732,35 @@ void GameSession::StepBodyRoster(std::uint64_t tick,
         }
         eligible.push_back(key);
     }
+    const auto gather_box =
+        [&](const body::PathBox& box, body::CandidateSet& set, body::WorkBudget& budget) {
+            body::GatherBox gather;
+            gather.min = MillimetresToMetres(box.min_mm);
+            gather.max = MillimetresToMetres(box.max_mm);
+            return Systems::gather_sweep_candidates(*m_physicsSystem, lease, gather, set, budget);
+        };
+    // Biped owners freeze one complete read each. A body whose terrain or water
+    // is not readable waits at its last state and does not refuse its neighbours.
+    static const body::MediumView kNoMedium{};
+    const auto* medium = BodyMediumView();
+    std::erase_if(eligible, [&](const body::BodyKey& key) {
+        const auto* participant = FindBodyParticipant(key);
+        if (!participant->biped) {
+            return false;
+        }
+        const auto token = std::ranges::find(m_bodyViewOwners, key) - m_bodyViewOwners.begin();
+        if (m_bipeds->Add(*m_bodyRoster.Find(key),
+                          participant->biped,
+                          participant->load,
+                          medium ? *medium : kNoMedium,
+                          lease,
+                          static_cast<body::OwnerToken>(token),
+                          gather_box)) {
+            return false;
+        }
+        ++m_bodyTrace.biped_waits;
+        return true;
+    });
     hooks.eligible = [&](const body::BodyKey& key) {
         return std::find(eligible.begin(), eligible.end(), key) != eligible.end();
     };
@@ -6330,16 +6772,12 @@ void GameSession::StepBodyRoster(std::uint64_t tick,
         if (entry == nullptr) {
             return body::SweepFault::UnknownGeometry;
         }
-        const body::PathBox box = body::PathBoxOf(proposed, entry->shapes, kBodyGatherMarginMm);
-        body::GatherBox gather;
-        gather.min = MillimetresToMetres(box.min_mm);
-        gather.max = MillimetresToMetres(box.max_mm);
+        body::PathBox box = body::PathBoxOf(proposed, entry->shapes, kBodyGatherMarginMm);
         // Include the full up/across/down stair sweep and standing headroom.
-        constexpr float extra =
-            static_cast<float>(body::kLayerStepMm - kBodyGatherMarginMm) / 1000.0f;
-        gather.min.y -= extra;
-        gather.max.y += extra;
-        return Systems::gather_sweep_candidates(*m_physicsSystem, lease, gather, set, budget);
+        constexpr std::int64_t extra = body::kLayerStepMm - kBodyGatherMarginMm;
+        box.min_mm[1] -= extra;
+        box.max_mm[1] += extra;
+        return gather_box(box, set, budget);
     };
     hooks.pose = [&](const body::BodyKey& key,
                      const body::BodyState& state,
@@ -6358,7 +6796,13 @@ void GameSession::StepBodyRoster(std::uint64_t tick,
         return body::DefaultPoseDigest(key, state, boundary);
     };
 
+    if (m_bipeds) {
+        m_bipeds->Bind(hooks);
+    }
     m_lastBodyStep = body::StepBodies(m_bodyRoster, tick, hooks);
+    if (m_bipeds) {
+        m_bipeds->End();
+    }
     switch (m_lastBodyStep.status) {
         case body::StepStatus::Idle:
             ++m_bodyTrace.idle_steps;
@@ -6709,8 +7153,11 @@ void GameSession::AdvanceGroundObjects(std::uint64_t tick) {
     for (const auto& [key, processed] : due) {
         const GroundObjectStore::AgeResult result = m_groundObjects.age_region(key, settle);
         m_regionCompletedWork.push_back(RegionWork{key, 0, processed, 0, 0});
-        for (const GroundObject& object : result.despawned)
+        for (const GroundObject& object : result.despawned) {
+            // Ground objects have an identity but no registry entity.
+            m_simulationSchedule->components.Forget(object.id);
             m_simulationEventBus.publish(tick, "ground.despawned", GroundEventPayload(object));
+        }
     }
 }
 
@@ -7022,6 +7469,10 @@ GameSession::CaptureRuntimeHashes(bool want_composite,
         runtime.trace_fields = Persistence::SerializeTraceField(m_traceField);
         if (!m_registry.view<const Components::DestructibleComponent>().empty())
             runtime.destruction = std::to_string(m_destruction.state_hash(m_registry, 0));
+        std::string error;
+        if (!RegisteredComponents().Encode(
+                m_registry, ComponentScope::Required, runtime.components, error))
+            throw std::runtime_error("Authority capture refused: " + error);
     }
     return runtime;
 }
@@ -7554,7 +8005,7 @@ bool GameSession::SaveMetadata::Capture(const GameSession& session,
     }
     spawn = session.m_metadata.spawnPoint;
     const auto& plan = session.m_continuationOptions.body_plan;
-    write_spawn = plan && !owner_bytes && !session.m_bodyRoster.empty();
+    write_spawn = plan && plan->player.valid() && !owner_bytes && !session.m_bodyRoster.empty();
     if (write_spawn && plan && !plan->noclip) {
         const auto* player = session.m_bodyRoster.Find(plan->player);
         if (!player)
@@ -7830,19 +8281,21 @@ struct SavePayloadRemovals {
     bool containers;
     bool trace_fields;
     bool explored_areas;
+    bool components;
 };
 
 bool AdmitSavePayloadRemovals(const fs::path& directory, const SavePayloadRemovals& removals) {
-    // Seven optional payloads; no world or directory traversal is added here.
-    const std::array<std::pair<bool, fs::path>, 7> members{{
+    // Eight optional payloads; no world or directory traversal is added here.
+    const auto members = std::to_array<std::pair<bool, fs::path>>({
         {removals.creatures, directory / luminumbra::ai::kCreaturePath},
         {removals.containers, directory / Containers::kContainerStatePath},
         {removals.trace_fields, directory / Persistence::kTraceFieldStatePath},
         {removals.explored_areas, directory / Persistence::kExploredAreaPath},
+        {removals.components, directory / Persistence::kComponentStatePath},
         {removals.field_pages, Persistence::WorldSaveService::field_pages_path(directory)},
         {removals.energy, directory / "aether_state.efs"},
         {removals.ground_objects, Persistence::WorldSaveService::ground_objects_path(directory)},
-    }};
+    });
     for (const auto& [removing, path] : members) {
         if (removing && !AdmitSavePayloadRemoval(path)) {
             LUMINUMBRA_CORE_ERROR("World state save refused: cannot prepare payload removal: {}",
@@ -8007,6 +8460,38 @@ bool PublishExploredAreaMember(const fs::path& save_dir,
             save_dir, Persistence::kExploredAreaPath, errors);
     return bytes.empty() || Persistence::WorldSaveService::write_member_bytes(
                                 save_dir, Persistence::kExploredAreaPath, bytes, errors);
+}
+
+bool ProtectComponentMember(const fs::path& save_dir,
+                            bool remove,
+                            const std::string& bytes,
+                            std::vector<std::string>* errors) {
+    if (!remove && bytes.empty())
+        return true;
+    auto* transaction = Persistence::SaveTransaction::active_for(save_dir);
+    return !transaction || transaction->protect({Persistence::kComponentStatePath}, errors);
+}
+
+bool PublishComponentMember(const fs::path& save_dir,
+                            bool remove,
+                            const std::string& bytes,
+                            std::vector<std::string>* errors) {
+    if (remove)
+        return Persistence::WorldSaveService::remove_member(
+            save_dir, Persistence::kComponentStatePath, errors);
+    return bytes.empty() || Persistence::WorldSaveService::write_member_bytes(
+                                save_dir, Persistence::kComponentStatePath, bytes, errors);
+}
+
+// A save must not overwrite or drop required state that this session cannot read.
+bool ComponentsCompatible(const fs::path& save_dir, const ComponentRegistry& registry) {
+    std::vector<ComponentBlock> saved;
+    std::string error;
+    if (Persistence::ReadComponentMember(save_dir, {}, saved, error) &&
+        registry.Admit(saved, error))
+        return true;
+    LUMINUMBRA_CORE_ERROR("World save refused: {}", error);
+    return false;
 }
 
 bool LoadTraceFieldMemberForSession(const fs::path& save_dir,
@@ -8300,8 +8785,8 @@ bool PublishEntityMembers(const std::filesystem::path& save_dir,
 
 } // namespace
 
-// The checkpoint format holds neither queued commands nor state behind module tasks, so
-// a restored session would diverge without them.
+// The checkpoint format holds no queued commands, and module tasks may read state that
+// only their own codec can carry. A restored session would diverge without either.
 bool RuntimeCheckpoint::Boundary(const GameSession& session) {
     return session.m_worldUsable && session.m_worldSystem && session.m_waterSystem &&
            session.m_activeRegionsEnabled && session.RegionalWaterEnabled() &&
@@ -8312,9 +8797,43 @@ bool RuntimeCheckpoint::Boundary(const GameSession& session) {
            session.m_simulationClock.tick_count() == session.m_worldClock.tick() &&
            session.m_worldSystem->pending_publication_chunks() == 0 &&
            session.m_simulationCommands.PendingCount() == 0 &&
-           !session.m_simulationSchedule->HasModuleTasks() &&
+           !session.m_simulationSchedule->HasUncapturedModuleTasks() &&
            !session.m_worldSystem->durable_read_failed() &&
            !GameSession::FoliageStep::PersistencePending(session);
+}
+
+std::vector<RuntimeCheckpoint::ModuleSlot>
+RuntimeCheckpoint::Modules(const GameSession& session, std::vector<std::string>& not_captured) {
+    std::vector<ModuleSlot> slots;
+    for (const auto& module : session.m_simulationSchedule->session_modules) {
+        const auto& checkpoint = module.checkpoint;
+        if (!checkpoint) {
+            not_captured.push_back("module " + module.owner);
+            continue;
+        }
+        const auto& codec = *checkpoint;
+        // Order matters to the simulation, so it is part of what must match. Lengths
+        // keep adjacent names apart.
+        std::string schedule;
+        const auto text = [&](std::string_view value) {
+            schedule += std::to_string(value.size()) + ':';
+            schedule += value;
+        };
+        for (const auto& task : module.tasks) {
+            text(task.id);
+            text(task.phase);
+            for (const auto* edges : {&task.after, &task.before}) {
+                schedule += std::to_string(edges->size()) + ';';
+                for (const auto& edge : *edges)
+                    text(edge);
+            }
+        }
+        slots.push_back({module.owner, codec, Persistence::StableChecksum(schedule)});
+    }
+    std::ranges::sort(slots, {}, &ModuleSlot::owner);
+    if (session.m_scriptState)
+        not_captured.emplace_back("script state");
+    return slots;
 }
 
 std::string RuntimeCheckpoint::CaptureEnergy(const GameSession& session) {
@@ -8347,6 +8866,8 @@ struct GameSession::SaveSnapshot : SaveMetadata {
     std::string container_bytes;
     std::string trace_bytes;
     std::string explored_bytes;
+    std::string component_bytes;
+    ComponentRegistry components;
     std::string pending_bytes;
     ActiveRegionLedger m_activeRegionLedger;
     GroundObjectStore m_groundObjects;
@@ -8391,6 +8912,12 @@ bool GameSession::CaptureSave(SaveSnapshot& snapshot, SaveCompletion& completion
         !snapshot.Capture(*this, snapshot.owner ? &*snapshot.owner : nullptr))
         return false;
     snapshot.explored_bytes = Persistence::SerializeExploredAreas(m_exploredAreas);
+    snapshot.components = RegisteredComponents();
+    if (std::string error; !snapshot.components.Encode(
+            m_registry, ComponentScope::All, snapshot.component_bytes, error)) {
+        LUMINUMBRA_CORE_ERROR("World save refused: {}", error);
+        return false;
+    }
 
     if (m_activeRegionsEnabled) {
         if (!CapturePendingMember(
@@ -8490,7 +9017,8 @@ bool GameSession::SaveSnapshot::Write(WorldStateSaveReport* report,
         Persistence::WorldSaveService::reclaim_file_staging(save_dir / "aether_state.efs");
     if (!ClockConfigurationCompatible(save_dir, m_activeRegionsEnabled) ||
         !Persistence::WorldSaveService::validate_save(save_dir) ||
-        !SavedPresetCompatible(save_dir, m_savedPresetJson))
+        !SavedPresetCompatible(save_dir, m_savedPresetJson) ||
+        !ComponentsCompatible(save_dir, components))
         return false;
 
     const auto* owner_record = owner ? &*owner : nullptr;
@@ -8502,6 +9030,7 @@ bool GameSession::SaveSnapshot::Write(WorldStateSaveReport* report,
     const bool remove_containers = stale(Containers::kContainerStatePath, container_bytes);
     const bool remove_traces = stale(Persistence::kTraceFieldStatePath, trace_bytes);
     const bool remove_explored = stale(Persistence::kExploredAreaPath, explored_bytes);
+    const bool remove_components = stale(Persistence::kComponentStatePath, component_bytes);
     const bool remove_pending = m_activeRegionsEnabled &&
                                 stale(Persistence::SimulationPendingState::kMember, pending_bytes);
     std::error_code target_path_error;
@@ -8567,6 +9096,7 @@ bool GameSession::SaveSnapshot::Write(WorldStateSaveReport* report,
         .containers = remove_containers,
         .trace_fields = remove_traces,
         .explored_areas = remove_explored,
+        .components = remove_components,
     };
     if (!AdmitSavePayloadRemovals(save_dir, removals)) {
         return false;
@@ -8603,7 +9133,8 @@ bool GameSession::SaveSnapshot::Write(WorldStateSaveReport* report,
                               remove_pending,
                               pending_bytes,
                               &errors) ||
-        !ProtectExploredAreaMember(save_dir, remove_explored, explored_bytes, &errors))
+        !ProtectExploredAreaMember(save_dir, remove_explored, explored_bytes, &errors) ||
+        !ProtectComponentMember(save_dir, remove_components, component_bytes, &errors))
         return false;
     bool ok = true;
     if (write_chunks)
@@ -8629,7 +9160,8 @@ bool GameSession::SaveSnapshot::Write(WorldStateSaveReport* report,
                                   remove_traces,
                                   trace_bytes,
                                   &errors) &&
-             PublishExploredAreaMember(save_dir, remove_explored, explored_bytes, &errors);
+             PublishExploredAreaMember(save_dir, remove_explored, explored_bytes, &errors) &&
+             PublishComponentMember(save_dir, remove_components, component_bytes, &errors);
     if (ok && write_fields)
         ok = prepared_fields.publish(save_dir, &errors);
     if (ok && prepared_energy.state.has_value()) {
@@ -9096,6 +9628,9 @@ bool ReadBodySpawn(const GameSession::WorldPreparationOptions& options,
         return false;
     }
     if (!metadata.contains("owner_continuation")) {
+        // A headless host places its own avatars in a world without saved bodies.
+        if (!options.body_plan->player.valid())
+            return true;
         if (!metadata.contains("spawnPoint") ||
             (!resetting_clock && !metadata.contains("presetIdentity"))) {
             error = "Saved-input admission refused: missing body spawn or identity.";
@@ -9117,11 +9652,16 @@ bool ReadBodySpawn(const GameSession::WorldPreparationOptions& options,
 bool CompatibleControllerGroup(const GameSession::WorldPreparationOptions& options,
                                const Persistence::OwnerContinuation& saved) {
     World::ControllerDescriptor descriptor;
-    if (saved.player && !World::DescribeController(saved.player->state, descriptor))
+    // Every saved avatar has the controller kind of the local player.
+    const auto* first = saved.player            ? &saved.player->state
+                        : saved.avatars.empty() ? nullptr
+                                                : &saved.avatars.front().physics;
+    if (first && !World::DescribeController(*first, descriptor))
         return false;
     if (!options.body_plan)
         return !descriptor.biped;
-    return descriptor.biped && options.body_plan->avatars.size() == saved.avatars.size();
+    return descriptor.biped && options.body_plan->player.valid() == saved.player.has_value() &&
+           options.body_plan->avatars.size() == saved.avatars.size();
 }
 
 // Decodes the saved owner continuation from world metadata, if present, and checks that it
@@ -9231,6 +9771,8 @@ bool GameSession::LoadedWorldState::FinishBodyAdmission(const WorldPreparationOp
                                                             error,
                                                             true))
             return false;
+    } else if (!options.body_plan->player.valid()) {
+        body_owners.emplace(); // A headless host adds its avatars after boot.
     } else {
         // Follow the same absolute clock choice as the saved ambient fields.
         auto tick = resetting_clock ? 0 : options.simulation_tick;
@@ -9377,6 +9919,8 @@ bool GameSession::ReadPreparedWorldState(
             error.find("Corrupt container authority:") == 0 ||
             error.find("Corrupt trace field:") == 0 || error.find("Corrupt explored areas:") == 0 ||
             error.find(Persistence::kExploredAreaPath) != std::string::npos ||
+            error.starts_with("Corrupt component state:") ||
+            error.find(Persistence::kComponentStatePath) != std::string::npos ||
             error.find(Persistence::kTraceFieldStatePath) != std::string::npos ||
             error.find(luminumbra::ai::kCreaturePath) != std::string::npos ||
             error.find("Corrupt plant authority:") == 0;
@@ -9578,6 +10122,15 @@ bool GameSession::ReadPreparedWorldState(
             state.explored_areas,
             error)) {
         state.input_refused = !stop.stop_requested();
+        return false;
+    }
+    if (!Persistence::ReadComponentMember(save_dir, stop, state.components, error)) {
+        state.input_refused = !stop.stop_requested();
+        return false;
+    }
+    if (std::string detail; !options.components.Admit(state.components, detail)) {
+        state.input_refused = true;
+        error = "Saved-input admission refused: " + detail;
         return false;
     }
 
@@ -10041,6 +10594,7 @@ void GameSession::AdoptWorldStateFrom(const fs::path& save_dir, LoadedWorldState
             luminumbra::ai::ApplyCreatureSnapshot(m_registry, saved.creatures);
         SyncCreatureRegions();
     }
+    RegisteredComponents().Restore(m_registry, saved.components);
 
     // Restore the farming refusal before input can reach an unfinished window,
     // including the interval between loading and the first simulation update.
@@ -10639,15 +11193,17 @@ bool GameSession::StageBodyOwners(Systems::PhysicsSystem& physics,
                                   std::string& error,
                                   bool joining) {
     error = "Invalid biped owner group.";
-    if (!record.player || record.avatars.size() != plan.avatars.size() ||
-        record.avatars.size() >= body::kViewOwnerBudget)
+    const std::size_t local = plan.player.valid() ? 1 : 0;
+    const auto& player = record.player;
+    if (player.has_value() != (local != 0) || record.avatars.size() != plan.avatars.size() ||
+        record.avatars.size() + local > body::kViewOwnerBudget)
         return false;
     Systems::PhysicsSystem::OwnerContinuation owners(physics);
-    std::vector<body::BodyContinuation> group(record.avatars.size() + 1);
-    if (!owners.restore_player_owner(record.player->state, group.front()))
+    std::vector<body::BodyContinuation> group(record.avatars.size() + local);
+    if (player && !owners.restore_player_owner(player->state, group.front()))
         return false;
     for (std::size_t i = 0; i < record.avatars.size(); ++i)
-        if (!owners.restore_avatar_owner(record.avatars[i].physics, group[i + 1]))
+        if (!owners.restore_avatar_owner(record.avatars[i].physics, group[i + local]))
             return false;
     return body::RestoreContinuations(
         plan, group, record.simulation_tick, identity, ground, scratch, error, joining);
@@ -10693,12 +11249,13 @@ bool GameSession::CaptureOwnerContinuation(std::string& bytes) const {
     record.water_smoke = m_ownerWaterSmoke;
     const auto& plan = m_continuationOptions.body_plan;
     if (plan) {
-        const auto* local = m_bodyRoster.Find(plan->player);
-        if (!m_continuationOptions.owner_continuation || !IsSimulationTickBoundary() || !local ||
-            m_physicsSystem->has_player_controller() ||
-            m_physicsSystem->avatar_character_slot_count() ||
-            plan->avatars.size() >= body::kViewOwnerBudget ||
-            m_bodyRoster.size() != plan->avatars.size() + 1 ||
+        const bool has_player = plan->player.valid();
+        const auto* local = has_player ? m_bodyRoster.Find(plan->player) : nullptr;
+        const std::size_t owners = plan->avatars.size() + (has_player ? 1 : 0);
+        if (!m_continuationOptions.owner_continuation || !IsSimulationTickBoundary() ||
+            (has_player && !local) || m_physicsSystem->has_player_controller() ||
+            m_physicsSystem->avatar_character_slot_count() || owners > body::kViewOwnerBudget ||
+            m_bodyRoster.size() != owners ||
             (m_ownerRosterCount && *m_ownerRosterCount != plan->avatars.size()) ||
             (m_ownerAvatarSources && m_ownerAvatarSources->size() != plan->avatars.size()))
             return false;
@@ -10722,10 +11279,12 @@ bool GameSession::CaptureOwnerContinuation(std::string& bytes) const {
             if (participant.entity != entt::null || participant.slot != body::kNoHostSlot ||
                 !m_bodyRoster.Find(participant.key))
                 return false;
-        record.player.emplace();
-        record.player->anchor = World::ProjectBodyAvatar(0, local->ledger.state()).position;
-        if (!CapturePlayerOwner(record.player->state))
-            return false;
+        if (local) {
+            record.player.emplace();
+            record.player->anchor = World::ProjectBodyAvatar(0, local->ledger.state()).position;
+            if (!CapturePlayerOwner(record.player->state))
+                return false;
+        }
         for (std::size_t i = 0; i < plan->avatars.size(); ++i) {
             const auto* avatar = m_bodyRoster.Find(plan->avatars[i]);
             if (!avatar)

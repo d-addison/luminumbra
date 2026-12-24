@@ -125,6 +125,10 @@ class SimBudgetCaptureTests(unittest.TestCase):
                               "data/common/systems.json").read_text(encoding="utf-8-sig"))
         expected = {name for name, value in systems["sim"].items()
                     if isinstance(value, dict) and "enabled" in value}
+        game = json.loads((Path(__file__).resolve().parents[2] /
+                           "data/common/game/systems.json").read_text(encoding="utf-8"))
+        expected |= {name for name, value in game["sim"].items() if isinstance(value, dict)}
+        self.assertIn("reproduction", expected)
         self.assertEqual(set(capture.shipping_simulation_gates()), expected)
         self.assertEqual(set(artifact()["effective_simulation"]),
                          expected | {"finite_hydrology", "weather_rain"})

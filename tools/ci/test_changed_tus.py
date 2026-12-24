@@ -106,7 +106,7 @@ class DependencyIncludesTests(unittest.TestCase):
 
     def test_common_and_client_vendor_roots_are_system_includes(self):
         for path, target in (("src/luminumbra_common/CMakeLists.txt", "luminumbra_engine"),
-                             ("src/CMakeLists.txt", "luminumbra_client")):
+                             ("src/CMakeLists.txt", "luminumbra_client_engine")):
             with self.subTest(target=target):
                 source = (ROOT / path).read_text(encoding="utf-8")
                 source = re.sub(r"#[^\n]*", "", source)
@@ -1796,9 +1796,8 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         self.assertIsNotNone(routed)
         targets = routed[1].split()
         self.assertIn("asset_processor", targets)
-        self.assertNotIn("luminumbra_client", targets)
-        self.assertNotIn("luminumbra_client_qa", targets)
-        for target in ("luminumbra_client", "luminumbra_client_qa"):
+        for target in ("luminumbra_client", "luminumbra_client_engine", "luminumbra_client_qa"):
+            self.assertNotIn(target, targets)
             self.assertIn(f"luminumbra_enable_coverage({target})", cmake)
             for script in ("CMakeLists.txt", "src/CMakeLists.txt"):
                 self.assertNotRegex((ROOT / script).read_text(encoding="utf-8"),

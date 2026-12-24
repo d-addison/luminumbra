@@ -367,6 +367,7 @@ bool BodyCommandSender::Push(const body::BodyIntentV1& sealed) {
         // Control changed: the old group's commands, edges and consumption are void.
         m_epoch = sealed.control_epoch;
         m_sealed.clear();
+        m_unresolved.clear();
         m_outstanding.clear();
         m_consumed = 0;
     }
@@ -386,9 +387,20 @@ BodyCommandEnvelope BodyCommandSender::Build(std::uint32_t last_applied_state_se
         return envelope;
     envelope.packet_sequence = ++m_packet_sequence;
     envelope.last_applied_state_seq = last_applied_state_seq;
-    const auto first =
-        m_sealed.size() > kBodyEnvelopeCommands ? m_sealed.size() - kBodyEnvelopeCommands : 0;
-    envelope.commands.assign(m_sealed.begin() + static_cast<std::ptrdiff_t>(first), m_sealed.end());
+    // A consumed command goes first (its tick is older than every sealed one). It
+    // may displace the oldest fresh command only in every other packet, so a lost
+    // result never costs the newest input its redundancy.
+    std::size_t fresh = std::min(m_sealed.size(), kBodyEnvelopeCommands);
+    if (fresh < kBodyEnvelopeCommands || envelope.packet_sequence % 2 == 0) {
+        if (const auto* lost = NextUnresolved()) {
+            envelope.commands.push_back(*lost);
+            fresh = std::min(fresh, kBodyEnvelopeCommands - 1);
+        }
+    }
+    const auto first = m_sealed.size() - fresh;
+    envelope.commands.insert(envelope.commands.end(),
+                             m_sealed.begin() + static_cast<std::ptrdiff_t>(first),
+                             m_sealed.end());
     envelope.intended_tick = envelope.commands.back().tick;
     for (const auto edge : m_outstanding) {
         if (envelope.outstanding_edges.size() >= kMaxBodyEnvelopeEdges)
@@ -401,6 +413,12 @@ BodyCommandEnvelope BodyCommandSender::Build(std::uint32_t last_applied_state_se
 void BodyCommandSender::OnConsumed(std::uint64_t tick) {
     m_consumed = std::max(m_consumed, tick);
     // Consumption drops the command, never its edges: only a result retires those.
+    // Every packet that carried the command may have been lost, so one whose edges
+    // still wait for a result stays available for resending.
+    for (const auto& command : m_sealed) {
+        if (command.tick <= m_consumed && AwaitsResult(command))
+            m_unresolved.push_back(command);
+    }
     m_sealed.erase(std::remove_if(m_sealed.begin(),
                                   m_sealed.end(),
                                   [this](const auto& c) { return c.tick <= m_consumed; }),
@@ -412,6 +430,33 @@ void BodyCommandSender::OnResults(const std::vector<body::EdgeReceipt>& receipts
         if (body::IsTerminal(receipt.status))
             m_outstanding.erase(receipt.sequence);
     }
+    std::erase_if(m_unresolved, [this](const auto& c) { return !AwaitsResult(c); });
+}
+
+bool BodyCommandSender::AwaitsResult(const body::BodyIntentV1& command) const {
+    return std::any_of(command.edges.begin(), command.edges.end(), [this](const auto& edge) {
+        return m_outstanding.contains(edge.sequence);
+    });
+}
+
+const body::BodyIntentV1* BodyCommandSender::NextUnresolved() {
+    // A press waits until its buffer window has closed on the server. Resent any
+    // sooner it could start an action whose release was already refused.
+    const auto due = [this](const body::BodyIntentV1& command) {
+        return std::all_of(command.edges.begin(), command.edges.end(), [&](const auto& edge) {
+            const auto* spec = body::FindVerbSpec(edge.verb_namespace, edge.verb);
+            return spec == nullptr || edge.direction == body::EdgeDirection::Up ||
+                   command.tick + spec->window_ticks <= m_consumed;
+        });
+    };
+    for (std::size_t i = 0; i < m_unresolved.size(); ++i) {
+        const std::size_t at = (m_resend_cursor + i) % m_unresolved.size();
+        if (due(m_unresolved[at])) {
+            m_resend_cursor = at + 1;
+            return &m_unresolved[at];
+        }
+    }
+    return nullptr;
 }
 
 // ---- BodyResultReceiver ------------------------------------------------------
@@ -730,6 +775,7 @@ void BodyReplicationOut::OnAck(const BodyAckMsg& ack) {
         }
         if (ack.seq > m_snapshot_acked && m_snapshot_history.contains(ack.seq)) {
             m_snapshot_acked = ack.seq;
+            m_snapshot_newest_acked = std::max(m_snapshot_newest_acked, ack.seq);
             m_snapshot_history.erase(m_snapshot_history.begin(), m_snapshot_history.find(ack.seq));
         }
     }

@@ -39,6 +39,7 @@ using Luminumbra::Server::HeavyHashes;
 using Luminumbra::Server::HeavySubsystem;
 using Luminumbra::Server::HeavySubsystemTable;
 using Luminumbra::Server::MeshEqual;
+using Luminumbra::Server::SavedStateEqual;
 using Luminumbra::Server::ScentDifference;
 using Luminumbra::world::FieldPageState;
 using Luminumbra::world::GameSession;
@@ -79,6 +80,7 @@ const HeavySubsystem* FindRow(std::span<const HeavySubsystem> table, const std::
 void ExpectFieldArityMatchesTable(const HeavyHashes& hashes, std::size_t table_rows) {
     [[maybe_unused]] const auto& [world_hash,
                                   sub,
+                                  saved_entities,
                                   regional,
                                   ecology,
                                   plants,
@@ -99,11 +101,12 @@ void ExpectFieldArityMatchesTable(const HeavyHashes& hashes, std::size_t table_r
                                   aether,
                                   aether_state] = hashes.sub;
     [[maybe_unused]] const auto& [regions, creatures, items, pages] = hashes.regional;
-    constexpr std::size_t kTopLevelFields = 13;
+    constexpr std::size_t kTopLevelFields = 14;
     constexpr std::size_t kRegionalFields = 4;
     constexpr std::size_t kSubFields = 8;
-    // Both sub and regional are containers, with one table row per leaf.
-    EXPECT_EQ(table_rows, kTopLevelFields - 2 + kSubFields + kRegionalFields);
+    // Both sub and regional are containers, with one table row per leaf. saved_entities has no
+    // row: only SavedStateEqual reads it, and its own test covers it.
+    EXPECT_EQ(table_rows, kTopLevelFields - 3 + kSubFields + kRegionalFields);
 }
 
 TEST(HeavyComparison, TableCoversEveryHashField) {
@@ -146,6 +149,27 @@ TEST(HeavyComparison, EveryRowMutatesAndCompares) {
         } else {
             EXPECT_TRUE(AuthoritativeStateEqual(base, mutated));
         }
+    }
+}
+
+TEST(HeavyComparison, SavedStateLeavesOutOnlyTheContactsOfTheLastStep) {
+    HeavyHashes base = MakeBase(true);
+    base.saved_entities = "saved";
+    HeavyHashes contacts = base;
+    contacts.sub.entities += "x";
+    EXPECT_TRUE(SavedStateEqual(base, contacts));
+    EXPECT_FALSE(AuthoritativeStateEqual(base, contacts));
+
+    HeavyHashes body = base;
+    body.saved_entities += "x";
+    EXPECT_FALSE(SavedStateEqual(base, body));
+    for (const auto& row : HeavySubsystemTable()) {
+        if (!row.compared || std::string_view(row.name) == "entities")
+            continue;
+        SCOPED_TRACE(row.name);
+        HeavyHashes mutated = base;
+        row.mutate(mutated);
+        EXPECT_FALSE(SavedStateEqual(base, mutated));
     }
 }
 

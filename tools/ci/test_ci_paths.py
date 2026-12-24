@@ -469,7 +469,10 @@ class PathGateTests(unittest.TestCase):
             result = unittest.TestResult()
             suite.run(result)
         self.assertEqual(result.errors + result.failures, [])
-        self.assertEqual(reads.call_count, 1)
+        # One read each for the engine's document and the game's.
+        self.assertEqual([Path(call.args[1]).relative_to(ROOT).as_posix()
+                          for call in reads.call_args_list],
+                         ["data/common/systems.json", "data/common/game/systems.json"])
 
     def test_neutrality_partitions_cover_the_original_case_matrix(self):
         sys.path.insert(0, str(ROOT / "tools/perf"))
@@ -1191,8 +1194,8 @@ with open(os.environ['GITHUB_OUTPUT'], 'a', encoding="utf-8") as f:
                               ["python3-numpy", "python3-pil", "python3-jsonschema"])
         self.assertIn("run: python3 -B tools/ci/ci_paths.py python-tests --jobs 2\n", lane)
         self.assertNotIn("standalone Python", jobs["linux"])
-        self.assertIn("    timeout-minutes: ${{ github.event_name == 'pull_request' && "
-                      "github.base_ref == 'main' && 120 || 60 }}\n", jobs["linux"])
+        self.assertIn("    timeout-minutes: ${{ (github.ref_name == 'main' || "
+                      "github.base_ref == 'main') && 120 || 60 }}\n", jobs["linux"])
         aggregate = jobs["linux-result"]
         self.assertIn("    needs: [changes, linux, python-contracts, anomaly-sweep]\n", aggregate)
         refusal = aggregate.split("      - name: Reject invalid dependencies\n", 1)[1].split(

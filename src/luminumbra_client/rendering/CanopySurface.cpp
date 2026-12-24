@@ -106,7 +106,9 @@ std::vector<CanopyPage> LoadCanopySurface(std::string_view document,
         page.material = entry.at("material").get<std::string>();
         const auto name = "surface page " + page.material;
         const auto role = Role(page.material);
-        Require(role.has_value(), name + " must be named after trunk, bark, branches or leaves");
+        if (!role)
+            throw std::invalid_argument(name +
+                                        " must be named after trunk, bark, branches or leaves");
         Require(used(*role), name + " has no mesh in these trees");
         page.role = *role;
         ++count[page.role];

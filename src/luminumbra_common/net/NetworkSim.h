@@ -38,6 +38,11 @@ public:
     void Tick() {
         ++m_tick;
     }
+    // Applies to frames sent from now on. Frames already in flight keep the
+    // delivery tick they were given, so a drain cannot hide a late frame.
+    void SetConditions(NetworkConditions cond) {
+        m_cond = cond;
+    }
     [[nodiscard]] std::uint64_t now() const {
         return m_tick;
     }

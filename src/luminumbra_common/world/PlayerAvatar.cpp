@@ -5,11 +5,15 @@
 
 #include "../components/CoreComponents.h"
 #include "../core/DeterministicMath.h"
+#include "../systems/PhysicsSystem.h"
 
 #include <glm/gtc/quaternion.hpp>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <concepts>
+#include <utility>
 
 namespace Luminumbra::World {
 
@@ -211,6 +215,199 @@ std::vector<Net::ReplEntityState> BuildAvatarReplStates(const std::vector<Player
         states.push_back(s);
     }
     return states;
+}
+
+namespace {
+template<std::unsigned_integral T, typename Output>
+void PutScalar(Output& out, T value) {
+    for (std::size_t i = 0; i < sizeof(T); ++i)
+        out.push_back(static_cast<typename Output::value_type>((value >> (8 * i)) & 255u));
+}
+
+template<std::unsigned_integral T, typename Input>
+T GetScalar(const Input& in, std::size_t& at) {
+    std::uint64_t value = 0;
+    for (std::size_t i = 0; i < sizeof(T); ++i)
+        value |= std::uint64_t{static_cast<std::uint8_t>(in[at++])} << (8 * i);
+    return static_cast<T>(value);
+}
+
+constexpr std::size_t kSpawnBytes = 16;
+constexpr std::size_t kEntryBytes = 17;
+static_assert(kSpawnBytes <= Net::kMaxSpawnBytes);
+} // namespace
+
+std::vector<std::uint8_t> EncodeAvatarSpawn(const PlayerAvatar& avatar) {
+    std::vector<std::uint8_t> bytes;
+    for (const float value :
+         {avatar.position.x, avatar.position.y, avatar.position.z, avatar.facing})
+        PutScalar(bytes, std::bit_cast<std::uint32_t>(value));
+    return bytes;
+}
+
+bool DecodeAvatarSpawn(std::span<const std::uint8_t> bytes, PlayerAvatar& avatar) {
+    if (bytes.size() != kSpawnBytes)
+        return false;
+    std::array<float, 4> values{};
+    std::size_t at = 0;
+    for (auto& value : values)
+        value = std::bit_cast<float>(GetScalar<std::uint32_t>(bytes, at));
+    if (!std::ranges::all_of(values, [](float value) { return std::isfinite(value); }))
+        return false;
+    avatar = {};
+    avatar.position = {values[0], values[1], values[2]};
+    avatar.facing = values[3];
+    return true;
+}
+
+const SessionRoster::Entry* SessionRoster::Find(std::uint64_t player) const {
+    const auto found = std::ranges::lower_bound(m_entries, player, {}, &Entry::player);
+    return found != m_entries.end() && found->player == player ? &*found : nullptr;
+}
+
+bool SessionRoster::Adopt(std::uint64_t player, std::uint32_t avatar) {
+    if (player == 0 || Find(player) || m_entries.size() >= Net::kMaxSessionPlayers ||
+        std::ranges::find(m_entries, avatar, &Entry::avatar) != m_entries.end())
+        return false;
+    m_entries.insert(std::ranges::lower_bound(m_entries, player, {}, &Entry::player),
+                     Entry{.player = player, .avatar = avatar});
+    return true;
+}
+
+bool SessionRoster::Apply(const Net::SessionTickRecord& record,
+                          std::vector<PlayerAvatar>& avatars,
+                          Systems::PhysicsSystem& physics) {
+    using Kind = Net::SessionEventKind;
+    if (record.events.empty())
+        return true;
+    if (m_entries.size() != avatars.size() ||
+        physics.avatar_character_slot_count() != avatars.size())
+        return false;
+    for (std::size_t i = 0; i < avatars.size(); ++i) {
+        if (avatars[i].player_id != i ||
+            std::ranges::find(m_entries, avatars[i].player_id, &Entry::avatar) == m_entries.end())
+            return false;
+    }
+    auto entries = m_entries;
+    std::vector<PlayerAvatar> created;
+    std::vector<std::uint32_t> removed;
+    std::uint64_t previous = 0;
+    for (const auto& event : record.events) {
+        if (event.player <= previous)
+            return false;
+        previous = event.player;
+        const auto entry = std::ranges::find(entries, event.player, &Entry::player);
+        const bool known = entry != entries.end();
+        switch (event.kind) {
+            case Kind::Activate: {
+                PlayerAvatar avatar;
+                if (known || event.player == 0 || !DecodeAvatarSpawn(event.spawn, avatar))
+                    return false;
+                created.push_back(avatar);
+                continue;
+            }
+            case Kind::Suspend:
+                if (!known || entry->suspended)
+                    return false;
+                entry->suspended = true;
+                continue;
+            case Kind::Resume:
+                if (!known || !entry->suspended)
+                    return false;
+                entry->suspended = false;
+                entry->epoch = event.epoch;
+                continue;
+            case Kind::Depart:
+                if (!known)
+                    return false;
+                removed.push_back(entry->avatar);
+                entries.erase(entry);
+                continue;
+        }
+        return false;
+    }
+    if (entries.size() + created.size() >
+        std::min(Net::kMaxSessionPlayers, Systems::PhysicsSystem::kSimulationOwnerBudget))
+        return false;
+
+    // Creation is the only step that can still fail. It runs first, on slots after the
+    // existing ones, so a refusal can be taken back.
+    const auto existing = avatars.size();
+    auto next = avatars;
+    for (auto& avatar : created) {
+        const auto slot = physics.create_avatar_character(avatar.position);
+        if (slot != next.size()) {
+            if (slot != Systems::PhysicsSystem::kInvalidAvatar)
+                physics.remove_avatar_character(slot);
+            for (auto undo = next.size(); undo > existing; --undo)
+                physics.remove_avatar_character(undo - 1);
+            (void)physics.compact_avatar_characters();
+            return false;
+        }
+        avatar.player_id = static_cast<std::uint32_t>(slot);
+        next.push_back(avatar);
+    }
+    std::size_t at = 0;
+    for (const auto& event : record.events) {
+        if (event.kind == Kind::Activate)
+            entries.push_back(
+                {.player = event.player, .avatar = created[at++].player_id, .epoch = event.epoch});
+    }
+    std::ranges::sort(entries, {}, &Entry::player);
+    if (!removed.empty()) {
+        for (const auto slot : removed)
+            physics.remove_avatar_character(slot);
+        const auto order = physics.compact_avatar_characters();
+        std::vector<PlayerAvatar> dense;
+        for (std::size_t i = 0; i < order.size(); ++i) {
+            dense.push_back(next[order[i]]);
+            dense.back().player_id = static_cast<std::uint32_t>(i);
+        }
+        for (auto& entry : entries)
+            entry.avatar = static_cast<std::uint32_t>(
+                std::ranges::find(order, std::size_t{entry.avatar}) - order.begin());
+        next = std::move(dense);
+    }
+    avatars = std::move(next);
+    m_entries = std::move(entries);
+    return true;
+}
+
+void SessionRoster::Capture(std::string& bytes) const {
+    bytes.clear();
+    PutScalar(bytes, static_cast<std::uint32_t>(m_entries.size()));
+    for (const auto& entry : m_entries) {
+        PutScalar(bytes, entry.player);
+        PutScalar(bytes, entry.avatar);
+        PutScalar(bytes, entry.epoch);
+        PutScalar(bytes, static_cast<std::uint8_t>(entry.suspended));
+    }
+}
+
+bool SessionRoster::Restore(std::string_view bytes) {
+    std::size_t at = 0;
+    if (bytes.size() < 4)
+        return false;
+    const auto count = GetScalar<std::uint32_t>(bytes, at);
+    if (count > Net::kMaxSessionPlayers || bytes.size() != 4 + count * kEntryBytes)
+        return false;
+    SessionRoster next;
+    std::uint64_t previous = 0;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        Entry entry;
+        entry.player = GetScalar<std::uint64_t>(bytes, at);
+        entry.avatar = GetScalar<std::uint32_t>(bytes, at);
+        entry.epoch = GetScalar<std::uint32_t>(bytes, at);
+        const auto suspended = GetScalar<std::uint8_t>(bytes, at);
+        if (entry.player <= previous || entry.avatar >= count || suspended > 1 ||
+            !next.Adopt(entry.player, entry.avatar))
+            return false;
+        previous = entry.player;
+        next.m_entries.back().epoch = entry.epoch;
+        next.m_entries.back().suspended = suspended != 0;
+    }
+    *this = std::move(next);
+    return true;
 }
 
 } // namespace Luminumbra::World

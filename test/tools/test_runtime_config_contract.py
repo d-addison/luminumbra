@@ -304,6 +304,13 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         cls.runner = compact_cpp((ROOT / "src/luminumbra_server/ServerWorldRunner.cpp").read_text(encoding="utf-8"))
         cls.admission = compact_cpp((ROOT / "src/luminumbra_server/modes/ModeHelpers.cpp").read_text(encoding="utf-8"))
 
+    def test_an_explicit_timelapse_start_time_reaches_the_frame_clock(self):
+        # With a zero day step the frame loop used to drop an explicit start time.
+        self.assertIn("if(Luminumbra::TimelapseVista::PinsTimeOfDay(g_app.capture.timelapse_frames,"
+                      "g_app.capture.timelapse_daystep,g_app.capture.timelapse_moon,"
+                      "g_app.capture.timelapse_tod_explicit)){"
+                      "renderPipeline.set_time_of_day(g_app.capture.timelapse_tod);}", self.client)
+
     def test_capture_float_parse_failures_refuse_before_continuing(self):
         # Pin each strict helper's assignment and adjacent exception boundary.
         for variable, target, flag in (
@@ -319,6 +326,8 @@ class RuntimeConfigSourceContract(unittest.TestCase):
                 assignment = ("g_app.capture.fixed_cam_pos=glm::vec3((*cp)[0],(*cp)[1],(*cp)[2]);"
                               "g_app.capture.fixed_cam=true;" if variable == "cp" else
                               f"g_app.capture.{target}=*{variable};")
+                if variable == "t0":  # an explicit start time also holds with a zero day step
+                    assignment += "g_app.capture.timelapse_tod_explicit=true;"
                 self.assertEqual(cpp_block(body, "if("), "{" + assignment + "}")
                 boundary = self.client[self.client.index(parse) + len("try") + len(body):]
                 self.assertTrue(boundary.startswith("catch(conststd::invalid_argument&error){"))
@@ -793,22 +802,47 @@ class RuntimeConfigSourceContract(unittest.TestCase):
                       "g_systemConfig.ReplaceSystemsFrom(*scenario_config.systems_config_override);}",
                       self.client)
         self.assertNotIn("g_systemConfig=*scenario_config.systems_config_override;", self.client)
+        # The game's layer comes last, except over an explicit configuration.
+        package = ("autogame_package="
+                   "Luminumbra::world::GameSession::ComposedPackage(root_dir);")
+        self.assertLess(self.client.index(override), self.client.index(package))
+        self.assertIn(package + "if(scenario_config.systems_config_override)"
+                      "game_package.config.clear();", self.client)
+        layer = "g_systemConfig.ApplyGamePackage(game_package.config,package_error)"
+        applied = "gameSession->ApplySystemConfig(g_systemConfig);"
+        folders = "gameSession->SetGamePackage(game_package,package_error)"
+        self.assertLess(self.client.index(package), self.client.index(layer))
+        self.assertLess(self.client.index(layer), self.client.index(applied))
+        self.assertLess(self.client.index(applied), self.client.index(folders))
+        self.assertLess(self.client.index(folders),
+                        self.client.index("creatureSpecies.LoadFromDirectory("))
+        self.assertNotIn('"creatures"/"species"', self.client)
 
     def test_server_boot_and_admission_share_root_loader(self):
-        for source, root in ((self.runner, "m_config.root_path"), (self.admission, "root")):
-            self.assertIn("luminumbra::core::SystemConfig::LoadFromRuntimeRoot(" + root + ")",
-                          source)
+        # Boot, replay description, admission and hello all register the game the same way.
+        for source, calls in ((self.runner, ("m_session->RegisterComposedGame(m_config.root_path,",
+                                             "session.RegisterComposedGame(config.root_path,")),
+                              (self.admission, ("!session.RegisterComposedGame(root,",
+                                                "identity_session.RegisterComposedGame(root,"))):
+            for call in calls:
+                self.assertEqual(source.count(call), 1, call)
+            self.assertNotIn("LoadFromRuntimeRoot(", source)
             self.assertNotIn('"data/common/systems.json"', source)
+        package = compact_cpp((ROOT / "src/luminumbra_common/game/ComposedPackage.cpp")
+                              .read_text(encoding="utf-8"))
+        self.assertIn("ApplySystemConfig(systems?*systems:luminumbra::core::"
+                      "SystemConfig::LoadFromRuntimeRoot(runtime_root));"
+                      "returnSetGamePackage(package,error);", package)
+        self.assertIn("if(systems)package.config.clear();", package)
 
     def test_replay_admission_freezes_runtime_defaults_before_identity_matching(self):
         replay = self.admission[self.admission.index("ReplayRunnerConfigFrom("):]
-        load = ("options.systems_config_override?*options.systems_config_override:"
-                "luminumbra::core::SystemConfig::LoadFromRuntimeRoot(root);")
+        load = "identity_session.RegisterComposedGame(root,"
+        freeze = "config.systems_config_override=identity_session.AppliedSystemConfig();"
         self.assertIn(load, replay)
-        self.assertLess(replay.index(load),
-                        replay.index("config.systems_config_override=systems_config;"))
-        self.assertLess(replay.index("config.systems_config_override=systems_config;"),
-                        replay.index("identity_session.ApplySystemConfig(systems_config);"))
+        self.assertLess(replay.index(load), replay.index(freeze))
+        self.assertLess(replay.index(freeze),
+                        replay.index("identity_session.SetFiniteHydrologyEnabled("))
         self.assertNotIn("SystemConfig::LoadFromFile(", replay)
 
     FORWARDING = ("m_impl->host_session->ApplySystemConfig("
@@ -821,6 +855,10 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         # runtime defaults are not a substitute for the client's effective settings.
         self.assertLess(begin.index(self.FORWARDING),
                         begin.index("m_impl->host_session->CreateWorld("))
+        folders = "SetGamePackage({.config={},.content_roots=client_session->ContentRoots()},"
+        self.assertEqual(begin.count(folders), 1)
+        self.assertLess(begin.index(self.FORWARDING), begin.index(folders))
+        self.assertLess(begin.index(folders), begin.index("m_impl->host_session->CreateWorld("))
         self.assertNotIn("LoadFromRuntimeRoot", begin)
         self.assertNotIn("systems_config_override", begin)
         self.assertNotIn('"data/common/systems.json"', begin)
@@ -914,7 +952,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
             "boolGameSession::CreateWorld(", 1)[0]
         self.assertIn("ValidateWorldConfigInputs(root_path,worldType,required_assets)", named)
         self.assertIn("LoadTerrainPreset(result.preset_path,RuntimeRoot(root_path)/"
-                      '"data",stop)', named)
+                      '"data",content_roots,stop)', named)
 
     def test_preset_rename_refuses_occupied_targets_before_publication(self):
         writer = compact_cpp((ROOT / "src/luminumbra_client/world/WorldgenOverride.cpp")

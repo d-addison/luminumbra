@@ -672,7 +672,7 @@ vec3 nightSkyFloor(vec3 viewDir) {
     // azimuth-independent so a low moon cannot light up one side of the horizon.
     // The scattered hue deepens with height. Twilight replaces it as the sun rises.
     float scattering = 1.0 - smoothstep(0.0, 0.72, viewDir.y);
-    vec3 moonlight = mix(vec3(0.041, 0.0535, 0.095), vec3(0.031, 0.048, 0.100),
+    vec3 moonlight = mix(vec3(0.0406, 0.0530, 0.0941), vec3(0.0307, 0.0475, 0.0990),
                          smoothstep(0.0, 0.6, viewDir.y)) * u_moonSkyLight;
     return base * u_nightSkyGain + moonlight * scattering * (1.0 - u_skyTwilight);
 }

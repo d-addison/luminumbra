@@ -1,3 +1,4 @@
+#include "../BalancedBodies.h"
 #include "JsonArtifact.h"
 #include "ModeHelpers.h"
 #include "Modes.h"
@@ -37,12 +38,17 @@ int RunNetHostServerMode(const ServerCliOptions& options) {
                          expected_clients,
                          host.port());
 
+    if (!Luminumbra::Server::UseBalancedBodies(config)) {
+        LUMINUMBRA_CORE_ERROR("net-host: the body policy was refused");
+        return 1;
+    }
     Luminumbra::Server::ServerWorldRunner runner(std::move(config));
     if (!runner.Boot()) {
         LUMINUMBRA_CORE_ERROR("net-host server-mode: session failed to boot");
         return 1;
     }
 
+    host.SetBodyIdentity(*runner.BodyIdentity());
     auto& server = runner.Replication();
     auto expected_hello = RuntimeHelloFrom(options);
     auto& slots = host.slots();
@@ -73,9 +79,13 @@ int RunNetHostServerMode(const ServerCliOptions& options) {
         expected_hello.preset_content_hash = runner.Session()->PresetContentHash();
         server.PumpInbound();
         leave_events += host.Prune(server, executed, stop);
-        for (const auto* slot : host.Poll(expected_hello, executed)) {
-            if (!runner.AttachClient(slot->client_id, slot->transport.get()))
-                return 1;
+        for (auto* slot : host.Poll(expected_hello, executed)) {
+            if (!runner.AttachClient(slot->client_id, slot->link())) {
+                if (slot->transport->IsPeerConnected())
+                    return 1;
+                CloseRuntimeTcpSlot(*slot); // It left while the setup was on its way.
+                continue;
+            }
             ++accept_events;
             LUMINUMBRA_CORE_INFO("net-host: client {} joined on port {} at host tick {}",
                                  slot->client_id,
@@ -107,13 +117,8 @@ int RunNetHostServerMode(const ServerCliOptions& options) {
             return 1;
         }
 
-        if (runner.BodyIdentity()) {
-            if (!runner.BroadcastBodies())
-                return 1;
-        } else {
-            const auto states = Luminumbra::World::BuildAvatarReplStates(runner.Avatars());
-            server.BroadcastSnapshot(executed, states);
-        }
+        if (!runner.BroadcastBodies())
+            return 1;
         next_tick_time += std::chrono::milliseconds(33);
         std::this_thread::sleep_until(next_tick_time);
     }

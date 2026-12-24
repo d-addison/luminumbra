@@ -894,6 +894,8 @@ bool ScenarioRunnerImpl::driveFarLodHorizon() {
 
 bool ScenarioRunnerImpl::driveSkinnedMeshVisual(float deltaTime) {
     if (scenario_config.skinned_mesh_visual_smoke() && scenario_ready && g_camera) {
+        if (scenario_config.body_views)
+            return driveBodyViews();
         // spawn the rigged test mesh once, then hold the
         // fixed framing for both captures.
         if (!skinned_mesh_spawn_attempted) {
@@ -1137,6 +1139,7 @@ bool ScenarioRunnerImpl::driveNetworkedSession() {
             net_cfg.budget_ticks = 90;
             net_cfg.hash_cadence_ticks = 30;
             net_cfg.root_path = root_path_str;
+            net_cfg.packages_path = scenario_config.packages_path;
             net_cfg.preset_json_override = scenario_config.preset_json_override;
             net_cfg.surface_radius = scenario_config.horizon_radius;
             net_cfg.collision_radius = scenario_config.collision_radius;

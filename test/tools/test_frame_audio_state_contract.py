@@ -40,6 +40,19 @@ class FrameAudioOwnershipContract(unittest.TestCase):
         self.assertEqual(frame.count("dressing.wildlifeFootfalls = HeardFootfalls("), 1)
         self.assertEqual(frame.count("wildlifeFootfalls"), 1)
 
+    def test_only_body_contacts_start_a_player_footstep(self):
+        # A distance trigger in presentation steps in the air, on slides and
+        # twice at one contact. The body's contact events are the only source.
+        frame = body(read(APP / "FrameAudio.cpp"), "void UpdatePlayerFootsteps(")
+        self.assertIn("for (const auto& event : player.play)", frame)
+        self.assertIn("if (!StrikesSurface(event))", frame)
+        self.assertNotRegex(frame, r"deltaTime|camera")
+        self.assertNotRegex(read(APP / "FrameAudioState.h"), r"PlayerFootstep|footDist|1\.9f")
+        # Taken every frame, so a paused or muted step never plays later.
+        client = read(ROOT / "src/luminumbra_client/main_client.cpp")
+        self.assertEqual(client.count("g_localPlayer->TakeSounds()"), 1)
+        self.assertRegex(client, r"scenario_config,\s*g_localPlayer \? g_localPlayer->TakeSounds\(\)")
+
     def test_plant_visual_changes_never_request_contact_voices(self):
         # Only the patch sampled at the listener owns a rustle. A band change
         # or a leaf emitted into the plant batch must never request playback.
@@ -63,7 +76,7 @@ class FrameAudioOwnershipContract(unittest.TestCase):
         self.assertIn("FrameAudioState audio;", read(APP / "ClientAppContext.h"))
         for name in ("UpdateFrameAudio", "UpdatePlayerFootsteps", "UpdateLivingWorldAudio"):
             self.assertRegex(source, rf"void {name}\(ClientAppContext& app,\s*FrameAudioState& audio,")
-        for call in ("audio.PlayerFootstep(fp, deltaTime)", "audio.AdvanceTimers(deltaTime)",
+        for call in ("audio.AdvanceTimers(deltaTime)",
                      "audio.BeginCreatureFrame()", "audio.CreatureFootfall(key, cur, kStride)"):
             self.assertIn(call, source)
         self.assertNotIn("app.audio.", source)
@@ -89,7 +102,7 @@ class FrameAudioOwnershipContract(unittest.TestCase):
         self.assertRegex(source, r"UpdateFrameAudio\(g_app,\s*g_app.audio,")
         release = body(source, "auto release_player_controller =")
         self.assertLess(release.index("g_app.audio.Reset(audioManager.get());"),
-                        release.index("if (g_playerController)"))
+                        release.index("if (g_localPlayer)"))
         replacement = body(source, "auto finish_world_replacement =")
         self.assertIn("gameSession->WorldRevision() != entry_world_revision", replacement)
         self.assertIn("release_player_controller();", replacement)

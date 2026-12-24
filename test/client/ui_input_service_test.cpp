@@ -323,7 +323,7 @@ TEST(UiInputService, EffectiveSettingsClampUserValuesAndKeepMonitorAndLayoutScal
     EXPECT_FLOAT_EQ(settings.sensitivity, 0.2f);
     EXPECT_TRUE(settings.invert_y);
     EXPECT_FLOAT_EQ(settings.dpi_x, 2.0f);
-    EXPECT_FLOAT_EQ(settings.Density(2080, 1440), 2.5f);
+    EXPECT_FLOAT_EQ(settings.Density(2080, 1440), 1.25f * 4.0f / 3.0f);
     EXPECT_FLOAT_EQ(settings.Density(3440, 720), 1.25f);
     EXPECT_FLOAT_EQ(settings.FontScale(), 1.375f);
     service.SetSettings({std::numeric_limits<float>::quiet_NaN(), false, 9, 10, -1, 0});
@@ -333,6 +333,16 @@ TEST(UiInputService, EffectiveSettingsClampUserValuesAndKeepMonitorAndLayoutScal
     EXPECT_FLOAT_EQ(settings.FontScale(), 2.5f);
     EXPECT_FLOAT_EQ(settings.dpi_y, 1.0f);
     EXPECT_FLOAT_EQ(settings.dpi_x, 1.0f);
+}
+
+TEST(UiInputService, LargeScreensDoNotEnlargeTheInterfaceInProportion) {
+    const Luminumbra::Client::Input::UiInputSettings settings;
+    EXPECT_FLOAT_EQ(settings.Density(800, 600), 0.875f);
+    EXPECT_FLOAT_EQ(settings.Density(1280, 720), 1.0f);
+    EXPECT_FLOAT_EQ(settings.Density(1920, 1080), 1.0f);
+    EXPECT_FLOAT_EQ(settings.Density(2560, 1440), 4.0f / 3.0f);
+    EXPECT_FLOAT_EQ(settings.Density(3440, 1440), settings.Density(2560, 1440));
+    EXPECT_FLOAT_EQ(settings.Density(3840, 2160), 2.0f);
 }
 
 TEST(UiInputIntegration, CallbackMatrix) {

@@ -134,6 +134,7 @@ struct WaterMotionFixtureHost {
     TaauPass taau;
     GLuint quad_vao = 0;
     GLuint mesh_vao = 0;
+    Rhi::GeometryHandle mesh_geometry;
     std::array<GLuint, 3> buffers{};
     u32 mesh_indices = 0;
     int width = 0;
@@ -169,6 +170,7 @@ struct WaterMotionFixtureHost {
                               reinterpret_cast<const void*>(3 * sizeof(float)));
         glBindVertexArray(0);
         glGenVertexArrays(1, &mesh_vao);
+        mesh_geometry = Rhi::Gl::Resources::import_geometry(resources, "water", mesh_vao);
     }
 
     ~WaterMotionFixtureHost() {
@@ -258,7 +260,7 @@ struct WaterMotionFixtureHost {
 
     WaterPassInput BaseInput() const {
         WaterPassInput input;
-        input.draw_items = {{glm::mat4(1.0f), mesh_vao, mesh_indices}};
+        input.draw_items = {{glm::mat4(1.0f), mesh_geometry, mesh_indices}};
         return input;
     }
 };

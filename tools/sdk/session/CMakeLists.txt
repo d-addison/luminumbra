@@ -1,15 +1,5 @@
 # Embed the common engine in one shared library. Its private archives and their
 # compile requirements must never enter the consumer's link or include paths.
-foreach(dependency IN ITEMS Jolt Luau.VM Luau.Compiler Luau.Common Luau.Ast Luau.Bytecode
-                            spdlog lz4_static FastNoise TracyClient)
-    if(TARGET ${dependency})
-        get_target_property(kind ${dependency} TYPE)
-        if(kind STREQUAL "STATIC_LIBRARY")
-            set_property(TARGET ${dependency} PROPERTY POSITION_INDEPENDENT_CODE ON)
-        endif()
-    endif()
-endforeach()
-
 add_library(luminumbra_session_host SHARED SessionHost.cpp)
 add_library(Luminumbra::SessionHost ALIAS luminumbra_session_host)
 set_target_properties(luminumbra_session_host PROPERTIES EXPORT_NAME SessionHost

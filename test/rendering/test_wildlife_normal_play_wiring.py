@@ -46,7 +46,7 @@ def check_main(source):
     flat = " ".join(source.split())
     for needed in ("const bool ambient_wildlife = g_app.worldDressing.ambientWildlife;",
                    "g_app.worldDressing.ambientWildlife = pending->wildlife;",
-                   "pending->wildlife = interactive_play && g_app.hud.creatureSpecies.size() > 0;",
+                   "pending->wildlife = interactive_play && g_app.hud.game->creatureSpecies.size() > 0;",
                    "pending->wildlife && !g_app.worldDressing.regionalWildlife;",
                    "UpdateAntMarkers(renderPipeline.small_fauna(),"):
         if needed not in flat:
