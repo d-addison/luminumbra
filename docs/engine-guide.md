@@ -1285,12 +1285,12 @@ the persistence adapter. Additional composite state belongs in
 
 ### Host a headless game session {#sdk-session-host}
 
-The full engine build adds `Luminumbra::SessionHost` to the SDK. From a configured
+The full engine build adds `Luminumbra::SessionHost` and [EngineHost](@ref sdk-engine-host) to the SDK. From a configured
 Release engine build, install the shared library, public header and default
 simulation content together.
 
 ```sh
-cmake --build build --config Release --target luminumbra_session_host --parallel 1
+cmake --build build --config Release --target luminumbra_session_host luminumbra_engine_host --parallel 1
 cmake --install build --config Release --prefix "$PWD/build/prefix" --component SDK
 ```
 
@@ -1333,6 +1333,30 @@ world and persistence services. It leaves rendering, player input and networking
 to the game. Use it on one thread and save explicitly. Failed operations throw.
 The independent project in `test/sdk/session_consumer/` exercises reload,
 continuation and corrupt save refusal against a relocated installation.
+
+### Host the engine without a game {#sdk-engine-host}
+
+`Luminumbra::EngineHost` runs terrain, wind, weather and physics with no game
+rules, window or save. Install it as for `SessionHost`. The package sets
+`Luminumbra_ENGINE_ROOT` to a content root with one plain preset.
+
+```cpp
+#include <luminumbra/engine/EngineHost.h>
+
+std::string WindAfterOneSecond(const std::filesystem::path& content_root) {
+    luminumbra::engine::EngineConfig config;
+    config.content_root = content_root;
+    config.preset = content_root / "presets/plain.json";
+    luminumbra::engine::EngineHost host(config);
+    while (host.tick_count() < 60) host.tick();
+    return host.state().wind_hash;
+}
+```
+
+The host refuses content that needs game rules, such as species. It throws
+`std::invalid_argument` for refused input. `InstalledSdkEngine` builds
+`src/luminumbra_engine_host/HeadlessHost.cpp` from a relocated package and
+compares its output with the program built in the engine tree.
 
 ### Register simulation services {#sdk-simulation-services}
 

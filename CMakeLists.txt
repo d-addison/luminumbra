@@ -383,6 +383,7 @@ target_include_directories(luminumbra_engine PUBLIC
 luminumbra_pin_fp_determinism(luminumbra_engine)
 luminumbra_pin_fp_determinism(luminumbra_common)
 luminumbra_pin_fp_determinism(luminumbra_engine_headless)
+luminumbra_pin_fp_determinism(luminumbra_engine_host)
 luminumbra_pin_fp_determinism(luminumbra_server_app)
 
 # --- FINAL DEPENDENCY LINK ---
@@ -435,6 +436,7 @@ foreach(FIRST_PARTY_TARGET IN ITEMS
   asset_processor
   luminumbra_engine
   luminumbra_engine_headless
+  luminumbra_engine_host
   luminumbra_common
   luminumbra_client_main
   luminumbra_client_shipping

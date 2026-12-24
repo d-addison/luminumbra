@@ -1,0 +1,4 @@
+{
+    global: extern "C++" { luminumbra::engine::EngineHost::*; };
+    local: *;
+};
