@@ -2112,6 +2112,7 @@ GameSession::WorldPreparationOptions GameSession::CaptureWorldPreparationOptions
             .owner_water_smoke = m_ownerWaterSmoke,
             .container_tables = m_containerTables,
             .rock_fields = m_rockFieldSource,
+            .rock_kit_required = m_rockKitRequired,
             .fractures = m_destruction.fracture_library()};
 }
 
@@ -4317,8 +4318,7 @@ bool GameSession::AdoptCreatedWorld(WorldPreparation& prepared,
     // Physics borrows the world for procedural audio queries. Teardown detaches
     // this pointer before releasing the world's session services.
     m_physicsSystem->set_world_system(m_worldSystem.get());
-    if (m_rockFieldSource)
-        m_worldSystem->set_rock_field(m_rockFieldSource(*m_worldSystem));
+    InstallRockField();
     LUMINUMBRA_CORE_INFO("World system initialized for seed {}.", world_seed);
 
     // 2. Create the Water System
@@ -4464,6 +4464,11 @@ GameSession::PrepareWorldLoad(const WorldPreparationOptions& options,
     if (prepared->error.empty() && saved.requires_active_regions && !options.active_regions)
         refuse_before_validation(
             "Incompatible configuration: this world requires sim.active_regions.");
+    if (prepared->error.empty() && saved.metadata.rockKit != 0 && options.rock_kit_required &&
+        !options.rock_fields)
+        refuse_before_validation(
+            "This world has kit rocks, but no kit with rocks is installed here. Install the "
+            "content packs of its players with tools/assets/acquire.py.");
     if (!prepared->error.empty()) {
         LUMINUMBRA_CORE_ERROR("World open refused: {}", prepared->error);
         return prepared;
@@ -4554,6 +4559,19 @@ GameSession::PrepareWorldState(const WorldPreparationOptions& options,
     return prepared;
 }
 
+void GameSession::InstallRockField() {
+    if (!m_rockFieldSource)
+        return;
+    m_worldSystem->set_rock_field(m_rockFieldSource(*m_worldSystem));
+    // A world keeps the record of its kit when it is opened without one.
+    if (const auto digest = RockKitDigest(); digest != 0)
+        m_metadata.rockKit = digest;
+}
+
+std::uint64_t GameSession::RockKitDigest() const {
+    return m_worldSystem ? m_worldSystem->rock_field_digest() : 0;
+}
+
 bool GameSession::AdoptLoadedWorld(WorldPreparation& prepared) {
     auto& saved = prepared;
     auto& preset = prepared.preset;
@@ -4582,8 +4600,7 @@ bool GameSession::AdoptLoadedWorld(WorldPreparation& prepared) {
     // Physics borrows the world for procedural audio queries. Teardown detaches
     // this pointer before releasing the world's session services.
     m_physicsSystem->set_world_system(m_worldSystem.get());
-    if (m_rockFieldSource)
-        m_worldSystem->set_rock_field(m_rockFieldSource(*m_worldSystem));
+    InstallRockField();
     m_waterSystem = std::make_unique<Systems::WaterSystem>(m_jobSystem, m_worldSystem.get());
     m_worldSystem->SetWaterSystem(m_waterSystem.get());
     m_worldSystem->SetWaterHydrology(m_finiteHydrologyEnabled, 0, 0);
@@ -7524,7 +7541,8 @@ bool GameSession::SaveMetadata::PrepareWorldMetadataTo(const fs::path& save_dir,
             (!owner_metadata_missing &&
              (!owner_metadata.is_object() || !Persistence::AdmitMetadata(owner_metadata) ||
               !ValidateWorldSeedMetadata(owner_metadata).empty() ||
-              !ValidateTerrainMesherRevisionMetadata(owner_metadata).empty()))) {
+              !ValidateTerrainMesherRevisionMetadata(owner_metadata).empty() ||
+              !ValidateRockKitMetadata(owner_metadata).empty()))) {
             return false;
         }
         if (!owner_metadata_missing && owner_metadata.contains("seed")) {
@@ -7611,6 +7629,8 @@ bool GameSession::SaveMetadata::PrepareWorldMetadataTo(const fs::path& save_dir,
             metadata["terrainMesherRevision"] = revision;
         else
             metadata.erase("terrainMesherRevision");
+        if (m_metadata.rockKit != 0)
+            metadata["rockKit"] = RockKitText(m_metadata.rockKit);
         if (owner_bytes) {
             metadata["owner_continuation"] = *owner_bytes;
         }
@@ -7657,6 +7677,8 @@ bool GameSession::SaveMetadata::PrepareWorldMetadataTo(const fs::path& save_dir,
     }
     if (const auto revision = SavedTerrainMesherRevision(m_metadata); revision != 0)
         metadata_json["terrainMesherRevision"] = revision;
+    if (m_metadata.rockKit != 0)
+        metadata_json["rockKit"] = RockKitText(m_metadata.rockKit);
     if (!m_activeRegionsEnabled && m_renderCalendar)
         metadata_json["renderCalendar"] = WorldClock(0, *m_renderCalendar).calendar_metadata();
     if (m_activeRegionsEnabled) {
@@ -10104,6 +10126,32 @@ std::string ValidateWorldSeedMetadata(const nlohmann::json& metadata) {
         ResolveWorldSeed(metadata.at("seed").get_ref<const std::string&>(), kSeedConversionVersion))
         return "Corrupt world metadata: resolved seed disagrees with seed conversion.";
     return {};
+}
+
+std::string ValidateRockKitMetadata(const nlohmann::json& metadata) {
+    if (!metadata.is_object() || !metadata.contains("rockKit"))
+        return {};
+    const auto& value = metadata.at("rockKit");
+    if (value.is_string()) {
+        const auto& text = value.get_ref<const std::string&>();
+        if (text.size() == 16 && text.find_first_not_of("0123456789abcdef") == std::string::npos &&
+            text.find_first_not_of('0') != std::string::npos)
+            return {};
+    }
+    return "Corrupt world metadata: invalid rock kit.";
+}
+
+std::uint64_t ReadRockKit(const nlohmann::json& metadata) {
+    if (!metadata.is_object() || !metadata.contains("rockKit") ||
+        !ValidateRockKitMetadata(metadata).empty())
+        return 0;
+    return std::stoull(metadata.at("rockKit").get<std::string>(), nullptr, 16);
+}
+
+std::string RockKitText(std::uint64_t digest) {
+    std::ostringstream text;
+    text << std::hex << std::setw(16) << std::setfill('0') << digest;
+    return text.str();
 }
 
 std::string ValidateTerrainMesherRevisionMetadata(const nlohmann::json& metadata) {

@@ -47,6 +47,7 @@
 #include "luminumbra_common/systems/WaterSystem.h" // water-smoke telemetry reads
 #include "luminumbra_common/systems/WeatherSystem.h"
 #include "luminumbra_common/world/Chunk.h"
+#include "luminumbra_common/world/RockSites.h"
 #include "luminumbra_common/world/SurfaceWorkBudget.h"
 
 namespace Luminumbra::Server {
@@ -360,6 +361,15 @@ bool ServerWorldRunner::Boot() {
 #if defined(LUMINUMBRA_PACKAGED_RUNTIME)
     m_session->SetSaveRootPath(save_root);
 #endif
+    try {
+        m_session->SetRockFieldSource(
+            World::WorldRockFields(World::InstalledRockShapes(m_config.root_path)));
+        m_session->SetRockKitRequired(true);
+    } catch (const std::exception& e) {
+        m_bootError = std::string("Content pack refused: ") + e.what();
+        LUMINUMBRA_CORE_ERROR("ServerWorldRunner: {}", m_bootError);
+        return false;
+    }
     if (m_config.region_scheduler)
         m_session->SetRegionSchedulerConfig(*m_config.region_scheduler);
     // host==peer: the headless host must run the SAME water-sim resolution the

@@ -131,6 +131,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "luminumbra_common/world/FarLodStore.h"
 #include "luminumbra_common/world/GameSession.h"
 #include "luminumbra_common/world/KnobLayer.h" //  semantic-knob layer + startup invariant
+#include "luminumbra_common/world/RockSites.h"
 #include "luminumbra_common/world/TerrainPresetLoader.h"
 #include "nlohmann/json.hpp"
 #include "player/BindingRules.h"
@@ -2896,6 +2897,9 @@ int main(int argc, char* argv[]) {
             renderPipeline.set_canopy_variants(
                 trees->kit, trees->anchor, std::move(trees->variants));
         renderPipeline.set_world_static_draws(g_app.kits.HasDraws());
+        // Before any world opens: the drawn kit rocks also block.
+        gameSession->SetRockFieldSource(
+            Luminumbra::World::WorldRockFields(g_app.kits.CollisionShapes()));
         if (!game_asset_startup_error.empty())
             LUMINUMBRA_CORE_WARN("{}", game_asset_startup_error);
         // Share the existing startup refusal/teardown path; no world exists yet.
@@ -6912,11 +6916,13 @@ int main(int argc, char* argv[]) {
                                ws->water_seed_terrain_generation() != world_scatter_generation)) {
                         const auto anchor = gameSession->GetMetadata().spawnPoint;
                         world_scatter_generation = ws->water_seed_terrain_generation();
-                        auto scatter = Luminumbra::Client::MakeWorldScatter(*ws,
-                                                                            renderPipeline,
-                                                                            g_procgen.rockTops,
-                                                                            g_procgen.bushTops,
-                                                                            {anchor.x, anchor.z});
+                        auto scatter =
+                            Luminumbra::Client::MakeWorldScatter(*ws,
+                                                                 renderPipeline,
+                                                                 g_procgen.rockTops,
+                                                                 g_procgen.bushTops,
+                                                                 {anchor.x, anchor.z},
+                                                                 g_app.kits.CollisionShapes());
                         if (world_scatter)
                             world_scatter->replace(std::move(scatter));
                         else

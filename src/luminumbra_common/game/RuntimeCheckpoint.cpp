@@ -414,6 +414,9 @@ std::string RuntimeCheckpoint::Configuration(const GameSession& session) {
                   4);
     config.number(static_cast<std::uint32_t>(session.m_waterSystem->sim_resolution()), 4);
     config.number(session.SimulationHostIntegrationEnabled(), 1);
+    // Only a world with kit rocks adds a value, so every other fingerprint stays the same.
+    if (const auto rocks = session.RockKitDigest(); rocks != 0)
+        config.number(rocks, 8);
     config.number(session.m_authorityProfile.elapsed_consumers, 1);
     config.number(std::bit_cast<std::uint64_t>(session.GetSimulationClock().tick_rate_hz()));
     return config.finish();

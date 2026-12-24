@@ -287,6 +287,7 @@ public:
         // Definition and item tables the container member is validated against.
         std::shared_ptr<const Containers::ContainerTables> container_tables;
         RockFieldSource rock_fields{};
+        bool rock_kit_required = false;
         Destruction::FractureLibrary fractures{};
     };
     struct WorldPreparation;
@@ -742,6 +743,17 @@ public:
     void SetRockFieldSource(RockFieldSource source) {
         m_rockFieldSource = std::move(source);
     }
+    [[nodiscard]] const RockFieldSource& GetRockFieldSource() const {
+        return m_rockFieldSource;
+    }
+    // Refuses to open a save with kit rocks while no source is set. For dedicated servers:
+    // a client may still open its own world, without the rocks.
+    void SetRockKitRequired(bool required) {
+        m_rockKitRequired = required;
+    }
+    // RockField::shapes_digest of the open world, or 0 without kit rocks. Peers compare it
+    // when they join.
+    [[nodiscard]] std::uint64_t RockKitDigest() const;
 
     // Container definition and item tables. A save that carries container state refuses to load
     // without them, and a save validates its containers against them when set. Install before
@@ -1205,6 +1217,7 @@ private:
     bool AdoptCreatedWorld(WorldPreparation& prepared,
                            Persistence::CreatedWorldArtifacts* artifacts);
     bool AdoptLoadedWorld(WorldPreparation& prepared);
+    void InstallRockField();
     void AdoptWorldStateFrom(const std::filesystem::path& save_dir, LoadedWorldState& state);
     WorldClock m_worldClock;
     // Presentation persistence bookkeeping; excluded from disabled simulation hashes.
@@ -1448,6 +1461,7 @@ private:
     std::shared_ptr<const luminumbra::ai::DistantPolicy> m_distantPolicy;
     std::shared_ptr<const Containers::ContainerTables> m_containerTables;
     RockFieldSource m_rockFieldSource;
+    bool m_rockKitRequired = false;
     // Living-world substrate fields (lazily created when a participant first opts in, so a world
     // with none stays byte-identical). Anchored at the spawn point with a fixed grid extent.
     std::unique_ptr<luminumbra::foliage::SoilGrid> m_soilGrid;

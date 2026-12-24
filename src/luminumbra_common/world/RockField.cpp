@@ -177,13 +177,13 @@ std::optional<RockChoice> ChooseRock(const glm::vec3& surface,
     return choice;
 }
 
-RockField::RockField(RockShapes shapes, Sites sites)
-    : m_shapes(std::move(shapes))
-    , m_sites(std::move(sites)) {
-    if (!m_shapes || m_shapes->empty() || !m_sites)
-        throw std::invalid_argument("a rock field needs shapes and sites");
+std::uint64_t RockShapesDigest(const RockShapes& shapes) {
+    if (!shapes || shapes->empty())
+        return 0;
     Digest digest;
-    for (const auto& shape : *m_shapes) {
+    for (const auto& shape : *shapes) {
+        digest.fold(shape.bottom);
+        digest.fold(shape.height);
         digest.fold(shape.solids.size());
         for (const auto& solid : shape.solids) {
             digest.fold(static_cast<std::uint64_t>(solid.kind));
@@ -196,7 +196,16 @@ RockField::RockField(RockShapes shapes, Sites sites)
                 digest.fold(point);
         }
     }
-    m_digest = digest.value();
+    const std::uint64_t value = digest.value();
+    return value != 0 ? value : 1;
+}
+
+RockField::RockField(RockShapes shapes, Sites sites)
+    : m_shapes(std::move(shapes))
+    , m_sites(std::move(sites)) {
+    if (!m_shapes || m_shapes->empty() || !m_sites)
+        throw std::invalid_argument("a rock field needs shapes and sites");
+    m_digest = RockShapesDigest(m_shapes);
 }
 
 body::ColumnRocksPtr RockField::column(int x, int z) const {

@@ -173,7 +173,7 @@ std::size_t WorldScatterStreamer::load(std::size_t budget) {
             if (changed >= budget)
                 return changed;
             if (cell.layer == ScatterLayer::Rock && m_rocks.place) {
-                const auto surface = placement.position + glm::vec3(0, placement.settle, 0);
+                const auto& surface = placement.surface;
                 if (m_rocks.place(surface)) {
                     unit.stand_ins.push_back(surface);
                     ++changed;

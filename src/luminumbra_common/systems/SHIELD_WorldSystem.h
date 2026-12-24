@@ -1310,6 +1310,10 @@ public:
     [[nodiscard]] ::luminumbra::body::ColumnRocksPtr collision_rocks(i32 x, i32 z) const {
         return m_rock_field ? m_rock_field->column(x, z) : nullptr;
     }
+    // 0 without kit rocks.
+    std::uint64_t rock_field_digest() const {
+        return m_rock_field ? m_rock_field->shapes_digest() : 0;
+    }
     // Owner-thread query after collision preparation. A procedural density
     // sample cannot describe a column containing an authoritative lattice.
     bool has_collision_sdf_override(i32 x, i32 z) const {

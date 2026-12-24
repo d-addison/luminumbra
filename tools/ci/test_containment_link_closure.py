@@ -684,7 +684,7 @@ class ContainmentLinkClosureTests(unittest.TestCase):
             'src/luminumbra_client/core/RuntimeScenarioConfig.cpp',
             'src/luminumbra_client/rendering/Shader.cpp',
             'src/luminumbra_client/rendering/Mesh.cpp',
-            'src/luminumbra_client/app/GameAssets.cpp',
+            'src/luminumbra_common/core/InstalledPacks.cpp',
             'src/luminumbra_client/rendering/RenderPipeline.cpp',
             'src/luminumbra_client/rendering/passes/FoliagePass.cpp',
             'src/luminumbra_client/rendering/passes/FroxelPass.cpp',

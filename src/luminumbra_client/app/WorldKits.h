@@ -74,8 +74,8 @@ public:
     // The seam to whatever scatters rocks. `surface` is the terrain point below the rock.
     // Returns false when this rock stays procedural; the caller then adds its own mesh.
     // Asking again for a placed rock returns true and adds nothing.
-    // `World::RockField` built from CollisionShapes() blocks where this draws, as long as
-    // its sites return exactly the same points.
+    // World::WorldRockFields(CollisionShapes()) blocks where this draws. Both take their
+    // points from World::RockSites.
     bool PlaceRock(const glm::vec3& surface);
     // Null when no pack supplies rocks.
     [[nodiscard]] const World::RockShapes& CollisionShapes() const {
