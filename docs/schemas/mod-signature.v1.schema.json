@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Luminumbra mod package signature",
+  "description": "mod.signature.json in the root of a mod package, at most 4096 bytes. The signed message is defined in docs/mod-signing.md.",
+  "type": "object",
+  "required": ["schema", "public_key", "signature"],
+  "additionalProperties": false,
+  "properties": {
+    "schema": {"const": "luminumbra.mod.signature.v1"},
+    "public_key": {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"},
+    "signature": {"type": "string", "pattern": "^[0-9a-fA-F]{128}$"}
+  }
+}

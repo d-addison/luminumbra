@@ -336,6 +336,14 @@ is a pre-publication record entry. Keep the download verification report as
 evidence after publication; do not declare it passed in advance. The verifier
 refuses drafts and requires the published prerelease flag to match the tag.
 
+## Download signatures
+
+`release_signing.py` signs one checksum manifest for all release files, and
+`authenticode.py` signs the two Windows programs. `release.yml` runs both and verifies
+the result before it uploads anything. Without a key they do nothing before 1.0.0 and
+fail from 1.0.0. Setup, rotation and player instructions are in
+[`docs/release-signing.md`](../../docs/release-signing.md).
+
 ## Independent verification
 
 The `Verify published release` workflow (`verify-release.yml`) starts when
