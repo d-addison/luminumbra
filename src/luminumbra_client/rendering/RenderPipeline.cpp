@@ -214,6 +214,10 @@ constexpr const char* kGpuTimerPassNames[] = {
     "foliage_emit",    "cloud_dome",    "cloud_composite",
 };
 
+bool plant_pass_draws(const std::unique_ptr<PlantProcgenPass>& pass) {
+    return pass && pass->enabled() && pass->index_count() > 0;
+}
+
 } // namespace
 
 // --- CONSTRUCTOR / DESTRUCTOR ---
@@ -260,6 +264,7 @@ RenderPipeline::RenderPipeline()
     , m_particle_pass(std::make_unique<ParticlePass>())
     , m_foliage_pass(std::make_unique<FoliagePass>())
     , m_plant_procgen_pass(std::make_unique<PlantProcgenPass>())
+    , m_small_fauna_pass(std::make_unique<PlantProcgenPass>())
     , m_ground_decal_pass(std::make_unique<GroundDecalPass>())
     , m_decal_box_pass(std::make_unique<DecalBoxPass>())
     , m_debug_view_pass(std::make_unique<DebugViewPass>())
@@ -586,8 +591,9 @@ bool RenderPipeline::startup(u32 screen_width,
         m_foliage_pass->init_buffers();  //  persistent-mapped scatter pool
         m_foliage_pass->use_rendered_ground();
         m_plant_procgen_pass->init_buffers(); //  dedicated procgen plant VAO/VBO/EBO
-        m_ground_decal_pass->init_buffers();  // decal VAO + lazy scent texture
-        m_decal_box_pass->init_buffers();     // box-decal VAO, instance UBO, atlas
+        m_small_fauna_pass->init_buffers();
+        m_ground_decal_pass->init_buffers(); // decal VAO + lazy scent texture
+        m_decal_box_pass->init_buffers();    // box-decal VAO, instance UBO, atlas
         if (!m_decal_manifest) {
             // Optional data: a missing or invalid manifest leaves the pass inactive, which
             // issues no GL call (the scene stays byte-identical).
@@ -3264,8 +3270,7 @@ void RenderPipeline::render_frame(entt::registry& registry,
     dispatch_stages(camera, deferred_only_capture);
     if (auto* scope = GBufferDiagnosticCapture::Current();
         diagnostic_frame && scope && !deferred_only_capture) {
-        if ((m_plant_procgen_pass && m_plant_procgen_pass->enabled() &&
-             m_plant_procgen_pass->index_count() > 0) ||
+        if (plant_pass_draws(m_plant_procgen_pass) || plant_pass_draws(m_small_fauna_pass) ||
             (m_ground_decal_pass && m_ground_decal_pass->active()) ||
             (m_decal_box_pass && m_decal_box_pass->active())) {
             scope->unsupported("later_deferred_contributors");
@@ -4174,8 +4179,7 @@ void RenderPipeline::execute_stage_plant_procgen(const Camera& camera) {
         // NOTE : the GBuffer GPU-timer bracket spans gbuffer -> plant_procgen (it
         // opened in execute_stage_gbuffer and closes here) — preserved verbatim.
         record_frame_stage("plant_procgen");
-        if (m_plant_procgen_pass && m_plant_procgen_pass->enabled() &&
-            m_plant_procgen_pass->index_count() > 0) {
+        if (plant_pass_draws(m_plant_procgen_pass) || plant_pass_draws(m_small_fauna_pass)) {
             glBindFramebuffer(GL_FRAMEBUFFER, m_gbuffer_pass->gbuffer().fbo_id);
             const GLenum pp_bufs[] = {GL_COLOR_ATTACHMENT0,
                                       GL_COLOR_ATTACHMENT1,
@@ -4196,6 +4200,7 @@ void RenderPipeline::execute_stage_plant_procgen(const Camera& camera) {
             glDisable(GL_CULL_FACE); // procgen branches/leaves are 2-sided
             RenderContext plant_ctx = make_plant_context();
             m_plant_procgen_pass->execute(plant_ctx, camera);
+            m_small_fauna_pass->execute(plant_ctx, camera);
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
         }
     }
@@ -5369,9 +5374,10 @@ void RenderPipeline::init_shaders() {
     m_foliage_pass->init_shader(m_root_path);  //
     m_foliage_pass->init_compute(m_root_path); //  #4: GPU grass scatter (graceful CPU fallback)
     m_plant_procgen_pass->init_shader(m_root_path); //  procedural plant G-buffer shader
-    m_ground_decal_pass->init_shader(m_root_path);  // pheromone decal shader
-    m_decal_box_pass->init_shader(m_root_path);     // box decal shader
-    m_debug_view_pass->init_shader(m_root_path);    // render-only G-buffer debug shader
+    m_small_fauna_pass->init_shader(m_root_path);
+    m_ground_decal_pass->init_shader(m_root_path); // pheromone decal shader
+    m_decal_box_pass->init_shader(m_root_path);    // box decal shader
+    m_debug_view_pass->init_shader(m_root_path);   // render-only G-buffer debug shader
     m_shadow_pass->init_shader(m_root_path);
     m_ssao_pass->init_shaders(m_root_path);
     m_water_pass->init_shader(m_root_path);
@@ -5773,6 +5779,9 @@ void RenderPipeline::cleanup_gpu_resources() {
     if (m_plant_procgen_pass) {
         m_plant_procgen_pass->destroy_buffers();
     } //
+    if (m_small_fauna_pass) {
+        m_small_fauna_pass->destroy_buffers();
+    }
     if (m_ground_decal_pass) {
         m_ground_decal_pass->destroy_buffers();
     } //
@@ -5845,6 +5854,9 @@ void RenderPipeline::cleanup_gpu_resources() {
     if (m_plant_procgen_pass) {
         m_plant_procgen_pass->reset_shader();
     } //
+    if (m_small_fauna_pass) {
+        m_small_fauna_pass->reset_shader();
+    }
     if (m_ground_decal_pass) {
         m_ground_decal_pass->reset_shader();
     } //

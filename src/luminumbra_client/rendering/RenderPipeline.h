@@ -1267,6 +1267,11 @@ public:
     const PlantProcgenPass* plant_procgen() const {
         return m_plant_procgen_pass.get();
     }
+    // Animals too small to be entities with a mesh, such as ants. A second instance
+    // of the plant pass, because the plant bake owns the first one's buffers.
+    PlantProcgenPass* small_fauna() {
+        return m_small_fauna_pass.get();
+    }
     // push the one-way scent snapshot for the pheromone ground decal.
     // Defined in the.cpp (GroundDecalPass is forward-declared here). Render-only.
     void UpdateScentDecals(const ScentFieldRenderMirror& mirror);
@@ -1841,6 +1846,7 @@ private:
     std::unique_ptr<ParticlePass> m_particle_pass;          //
     std::unique_ptr<FoliagePass> m_foliage_pass;            //
     std::unique_ptr<PlantProcgenPass> m_plant_procgen_pass; //  (flag-gated)
+    std::unique_ptr<PlantProcgenPass> m_small_fauna_pass;
     std::unique_ptr<GroundDecalPass> m_ground_decal_pass; //   pheromone trail (enabled by default)
     std::unique_ptr<DecalBoxPass> m_decal_box_pass;       // instanced box decals (docs/decals.md)
     std::unique_ptr<Materials::DecalManifest>

@@ -46,6 +46,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "app/StrikePresentation.h"
 #include "app/TraceEvents.h"
 #include "app/TraversalSoak.h"
+#include "app/WildlifePresentation.h"
 #include "app/WindowModeControls.h"
 #include "audio/AudioManagerFactory.h"
 #include "audio/AudioPropagationSystem.h"   // ComputeWaterfallRoar (static)
@@ -367,45 +368,6 @@ static bool UsesRegionalWildlife(const Luminumbra::world::GameSession& session) 
     return session.ActiveRegionsEnabled() && policy && policy->Founders();
 }
 
-// Revisit a bounded slice so restored creatures, new arrivals and promotions
-// acquire presentation without creating entities or changing simulation state.
-static void DressRegionalWildlife(ClientAppContext& app, Luminumbra::world::GameSession& session) {
-    namespace C = Luminumbra::Components;
-    using Player = luminumbra::animation::AnimationPlayerComponent;
-    auto& dressing = app.worldDressing;
-    auto& registry = session.GetRegistry();
-    const auto& owners = registry.storage<C::CreatureRegionComponent>();
-    const auto* species = session.GetSpeciesTable();
-    if (!species)
-        return;
-    auto& cursor = dressing.wildlifeCursor;
-    for (std::size_t i = 0; i < owners.size() && i < 64; ++i) {
-        if (cursor >= owners.size())
-            cursor = 0;
-        const auto entity = owners.data()[cursor++];
-        const auto* player = registry.try_get<Player>(entity);
-        if (registry.get<C::CreatureCoarseComponent>(entity).tier != C::CreatureTier::Full) {
-            if (player && player->skeleton == &dressing.wildlifeSkeleton)
-                registry.remove<Player, C::SkinnedMeshComponent>(entity);
-            continue;
-        }
-        if (player || registry.all_of<C::SkinnedMeshComponent>(entity))
-            continue;
-        const auto* entry = species->Find(registry.get<C::CreatureComponent>(entity).species_id);
-        if (!entry)
-            continue;
-        auto& mesh = registry.emplace<C::SkinnedMeshComponent>(entity);
-        mesh.meshPath = "data/models/creatures/grovestrider/grovestrider.lmesh";
-        mesh.materialId = 3u;
-        mesh.tintR = entry->base_color[0];
-        mesh.tintG = entry->base_color[1];
-        mesh.tintB = entry->base_color[2];
-        auto& animation = registry.emplace<Player>(entity);
-        animation.skeleton = &dressing.wildlifeSkeleton;
-        animation.clip = &dressing.wildlifeIdle;
-    }
-}
-
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 static void ConsumeWorldDressing(ClientAppContext& g_app,
                                  Luminumbra::Systems::SHIELD_WorldSystem* ws,
@@ -553,12 +515,8 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
                 tf.position = c.position; // settle onto ground (gy + 1.2)
                 tf.scale = Luminumbra::Vec3(c.build_scale.x, c.build_scale.y, c.build_scale.z);
                 tf.rotation = glm::angleAxis(c.yaw, glm::vec3(0.0f, 1.0f, 0.0f));
-                auto& sm = reg.emplace<Luminumbra::Components::SkinnedMeshComponent>(e);
-                sm.meshPath = "data/models/creatures/grovestrider/grovestrider.lmesh";
-                sm.materialId = 3u;
-                sm.tintR = sp.base_color[0];
-                sm.tintG = sp.base_color[1];
-                sm.tintB = sp.base_color[2];
+                Luminumbra::Client::AttachWildlifeModel(
+                    reg, e, sp, g_app.worldDressing.wildlife, c.anim_phase);
                 auto& cr = reg.emplace<Luminumbra::Components::CreatureComponent>(e);
                 cr.species_id = sp.species_id();
                 cr.is_predator = sp.predator;
@@ -610,11 +568,6 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
                     mort.lifespan_ticks = 108000u + jit; // ~60-80 min @30Hz ambient turnover
                     reg.emplace<Luminumbra::Components::DecayComponent>(e).decay_duration = 900u;
                 }
-                auto& pl = reg.emplace<anim::AnimationPlayerComponent>(e);
-                pl.skeleton = &g_app.worldDressing.wildlifeSkeleton;
-                pl.clip = &g_app.worldDressing.wildlifeIdle;
-                pl.time = c.anim_phase * 2.0; // staggered phase
-                pl.looping = true;
                 if (phys) {
                     const std::size_t idx = phys->create_avatar_character(
                         glm::vec3(c.position.x, c.position.y, c.position.z));
@@ -644,8 +597,8 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
                 // (slot 2c, Deneubourg double-bridge) ticks once ForagerComponents
                 // exist, so the colony self-organises onto the SHORTER nest->food
                 // path. Cells are integers on the scent field; a per-frame mirror
-                // gives each ant a world transform (visible marker render is a
-                // follow-on). Client-only: no re-pin.
+                // gives each ant a world transform, and BuildAntMesh draws them
+                // walking the trail. Client-only: no re-pin.
                 {
                     const auto& csp = gameSession->GetMetadata().spawnPoint;
                     // Clamp every colony cell to the scent grid [0, cells): if the
@@ -3226,6 +3179,13 @@ int main(int argc, char* argv[]) {
                 : (root_dir / scenario_config.skinned_normal_texture),
             skinned_albedo_layer,
             skinned_normal_layer);
+    } else if (!scenario_config.active()) {
+        const auto& wildlife = Luminumbra::Client::kWildlifeModels.front();
+        int albedo_layer = -1;
+        int normal_layer = -1;
+        if (!renderPipeline.load_skinned_texture_set(
+                root_dir / wildlife.albedo, root_dir / wildlife.normal, albedo_layer, normal_layer))
+            LUMINUMBRA_CORE_ERROR("Animals will be untextured: cannot load {}", wildlife.albedo);
     }
     // The GLFW callbacks (app/InputCallbacks.cpp) reach their state through
     // the window user pointer: the app context plus the core singletons that
@@ -6111,6 +6071,10 @@ int main(int argc, char* argv[]) {
                          renderPipeline,
                          scenario_config);
 
+        // The frame that leaves the world stops refreshing the ants, so stop drawing them.
+        if (currentState != GameState::IN_GAME)
+            renderPipeline.small_fauna()->set_enabled(false);
+
         // mirror each forager's authoritative grid cell -> a world transform so the
         // colony has live positions, and a 10 s delivery-count heartbeat proving the double-bridge
         // actually forages in the live world (deliveries accrue => ants are completing trips).
@@ -6853,10 +6817,6 @@ int main(int argc, char* argv[]) {
                 // as before).
                 {
                     auto* ws = gameSession->GetWorldSystem();
-                    // The skinned wildlife rig: AnimationPlayerComponents hold POINTERS
-                    // to these, so they must outlive every spawned creature (statics,
-                    // exactly as before the extraction).
-                    namespace anim = luminumbra::animation;
                     if (!g_app.worldDressing.dispatched && ws) {
                         g_app.worldDressing.dispatched = true;
                         const Luminumbra::Vec3 anchor = gameSession->GetMetadata().spawnPoint;
@@ -6897,19 +6857,10 @@ int main(int argc, char* argv[]) {
                         // One-time skinned rig load (file IO — never the slow part). The
                         // wildlife placements are only computed when the rig is usable.
                         if (interactive_play && g_app.hud.creatureSpecies.size() > 0) {
-                            anim::SkinnedMeshAsset masset;
-                            anim::AnimClipAsset iclip;
-                            const std::filesystem::path gmesh =
-                                root_dir / "data/models/creatures/grovestrider/grovestrider.lmesh";
-                            const std::filesystem::path gidle =
-                                root_dir /
-                                "data/models/creatures/grovestrider/grovestrider.idle.lanim";
-                            if (anim::LoadSkinnedMeshAsset(gmesh.string(), masset) &&
-                                anim::LoadAnimClipAsset(gidle.string(), iclip)) {
-                                g_app.worldDressing.wildlifeSkeleton = anim::BuildSkeleton(masset);
-                                g_app.worldDressing.wildlifeIdle = anim::BuildClip(iclip);
-                                pending->wildlife_ok = true;
-                            }
+                            pending->wildlife_ok = Luminumbra::Client::LoadWildlifeRig(
+                                root_dir,
+                                Luminumbra::Client::kWildlifeModels.front(),
+                                g_app.worldDressing.wildlife);
                         }
                         Luminumbra::Client::WorldDressingParams dparams;
                         dparams.anchor_x = anchor.x;
@@ -7012,8 +6963,6 @@ int main(int argc, char* argv[]) {
                                          g_systemConfig,
                                          s_worldDressing,
                                          s_worldDressingHandle);
-                    if (g_app.worldDressing.regionalWildlife)
-                        DressRegionalWildlife(g_app, *gameSession);
                 }
                 // world_visual_sweep: the synchronous capture matrix runs at
                 // this exact point, before the per-frame render below.
@@ -7331,14 +7280,40 @@ int main(int argc, char* argv[]) {
                     }
                     //  re-bake the creature markers from the live (just-ticked) positions
                     // so the ecology timelapse shows them actually moving each frame.
-                    if (g_app.capture.timelapse_creatures) {
+                    // Animals of normal play; empty in scenarios, which own their creatures.
+                    const bool ambient_wildlife =
+                        !g_app.worldDressing.wildlife.skeleton.joints.empty();
+                    if (g_app.capture.timelapse_creatures || ambient_wildlife) {
                         // Newborn offspring start bodyless; give them avatar bodies so they
-                        // collide with the terrain (no more walking through mountains), then
-                        // bake markers from the physics-resolved positions.
+                        // collide with the terrain (no more walking through mountains).
                         Luminumbra::Client::AttachMissingCreatureBodies(
                             gameSession->GetPhysicsSystem(),
                             gameSession->GetRegistry(),
                             runtime.creatureBodyAttachmentCursor);
+                    }
+                    if (ambient_wildlife) {
+                        auto& wreg = gameSession->GetRegistry();
+                        const double wdt = g_app.hud.paused ? 0.0 : deltaTime;
+                        Luminumbra::Client::DressNewbornWildlife(
+                            wreg, g_app.hud.creatureSpecies, g_app.worldDressing.wildlife);
+                        if (const auto* table = gameSession->GetSpeciesTable();
+                            table && g_app.worldDressing.regionalWildlife) {
+                            Luminumbra::Client::DressRegionalWildlife(
+                                wreg,
+                                *table,
+                                g_app.worldDressing.wildlife,
+                                g_app.worldDressing.wildlifeCursor);
+                        }
+                        Luminumbra::Client::UpdateWildlifePresentation(wreg,
+                                                                       static_cast<float>(wdt));
+                        g_app.foragers.antTime += wdt;
+                        Luminumbra::Client::UpdateAntMarkers(renderPipeline.small_fauna(),
+                                                             *gameSession,
+                                                             g_app.foragers.cellHeight,
+                                                             g_app.foragers.antTime,
+                                                             g_camera->Position);
+                    }
+                    if (g_app.capture.timelapse_creatures) {
                         BakeCreatureMarkers(renderPipeline.plant_procgen(),
                                             gameSession->GetRegistry(),
                                             gameSession.get());
