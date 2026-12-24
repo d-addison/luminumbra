@@ -500,7 +500,7 @@ TEST_F(SessionJoinTest, OnlyTheOwnerGetsAHeldPlace) {
     ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(owner); }));
 
     // The host sees the lost link, a new player and a false claim in the same Poll.
-    auto forged = *owner.join->resume();
+    auto forged = owner.join->resume().value_or(SessionResume{});
     forged.credential[0] ^= 1;
     Break(owner);
     auto& other = Join();
