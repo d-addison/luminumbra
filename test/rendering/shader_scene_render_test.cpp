@@ -51,6 +51,7 @@ protected:
     std::array<GLuint, 9> storage{};
 
     void NormalDecode();
+    void LeafLight();
     void DepthConventions();
     void PostEdge();
     void SharpenChroma();
@@ -1018,6 +1019,8 @@ TEST_F(ShaderScene, MaterialLinearReferenceAndOcclusionBlend) {
     ASSERT_FALSE(HasFatalFailure());
     ResetTargets();
     NormalDecode();
+    ASSERT_FALSE(HasFatalFailure());
+    LeafLight();
 }
 
 TEST_F(ShaderScene, TreeImpostorAtlasCutout) {
@@ -1622,6 +1625,58 @@ void main() {
     ASSERT_EQ(glGetError(), GL_NO_ERROR);
     ASSERT_FALSE(HasFailure());
     Save("normal-decode", pixels);
+}
+
+// A leaf's share travels through the G-buffer to the diffuse light of the lighting pass.
+void ShaderScene::LeafLight() {
+    const auto decoder = Expand(Source("res/shaders/lighting_pass.frag"));
+    Kernel(R"GLSL(#version 450 core
+void main() {
+    gl_Position = vec4((vec2(gl_VertexID % 128, gl_VertexID / 128) + 0.5) / 64.0 - 1.0, 0, 1);
+    gl_PointSize = 1.0;
+}
+)GLSL",
+           "#version 450 core\nout vec3 color;\nuniform mat4 u_inverseView;\n"
+           "uniform vec4 leaf;\nuniform float side;\nconst float PI = 3.14159265359;\n"
+           "const int COAT = 2, PEARL = 3, SHEEN = 4, THIN = 5, BRUSHED = 7, SUBSURFACE = 8;\n"
+           "struct KitFinish { int kind; float f0; vec4 layer; };\n"
+           "KitFinish finish = KitFinish(0, .04, vec4(0.0));\n" +
+               Helper(Source("res/shaders/leaf_light.glsl"), "void writeLeafLight(") +
+               Helper(decoder, "vec3 decode_octahedral(") + Helper(decoder, "void readFinish(") +
+               Helper(decoder, "vec3 fresnelSchlick(") + Helper(decoder, "float scatterCosine(") +
+               Helper(decoder, "vec3 subsurfaceDiffuse(") + R"GLSL(
+void main() {
+    vec4 normalMaterial = vec4(0.5), authored = vec4(0.0);
+    writeLeafLight(leaf.rgb, leaf.a, normalMaterial, authored);
+    if (authored.a >= 2048.0) readFinish(authored.a, normalMaterial.ba, vec3(0, 0, 1));
+    color = finish.kind == SUBSURFACE
+        ? subsurfaceDiffuse(side, 1.0, vec3(finish.f0), vec3(1.0))
+        : vec3(max(side, 0.0) / PI); // Any other surface.
+}
+)GLSL",
+           0,
+           GL_RGB32F);
+    ASSERT_FALSE(HasFatalFailure());
+    const auto light = [this](glm::vec4 leaf, float side) {
+        glUniform4fv(Uniform("leaf"), 1, &leaf[0]);
+        glUniform1f(Uniform("side"), side);
+        glDrawArrays(GL_POINTS, 0, static_cast<GLsizei>(PixelCount));
+        glm::vec3 pixel(-1);
+        glReadPixels(Size / 2, Size / 2, 1, 1, GL_RGB, GL_FLOAT, &pixel[0]);
+        return pixel;
+    };
+    const auto dark = light({1, 1, 1, 0}, -1);
+    const auto some = light({1, 1, 1, .3f}, -1);
+    const auto more = light({1, 1, 1, .8f}, -1);
+    EXPECT_EQ(dark, glm::vec3(0));
+    EXPECT_GT(some.g, .05f);
+    EXPECT_GT(more.g, some.g * 2);
+    EXPECT_LT(light({1, 1, 1, .8f}, 1).g, light({1, 1, 1, .3f}, 1).g);
+    const auto tinted = light({1, .5f, 0, .8f}, -1);
+    EXPECT_NEAR(tinted.r, more.r, 1e-5f);
+    EXPECT_NEAR(tinted.g, more.g * .5f, .01f);
+    EXPECT_EQ(tinted.b, 0.f);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 
 void ShaderScene::DepthConventions() {

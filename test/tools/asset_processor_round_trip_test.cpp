@@ -373,6 +373,43 @@ TEST(AssetProcessorRoundTrip, AppliesMaterialTextureTransformAndItsUvSetOverride
             }));
 }
 
+TEST(AssetProcessorRoundTrip, LeafLightKeepsColorAlphaInTheNormal) {
+    TempDirectory temp;
+    const auto input = temp.path() / "leaves.gltf";
+    const auto output = temp.path() / "leaves.lmesh";
+    WriteTwoPrimitiveGltf(input);
+    // Without the colour the flag has nothing to keep.
+    EXPECT_NE(Import({input.string(), output.string(), "--leaf-light"}), 0);
+
+    // Read the normals (0, 0, 1.0f) as bytes: the alphas are 0, 0 and 63.
+    ASSERT_TRUE(ReplaceGltf(input,
+                            R"("count": 3, "type": "SCALAR"}
+  ],)",
+                            R"("count": 3, "type": "SCALAR"},
+    {"bufferView": 1, "componentType": 5121, "normalized": true, "count": 3, "type": "VEC4"}
+  ],)"));
+    ASSERT_TRUE(ReplaceGltf(
+        input, R"("NORMAL": 1, "TEXCOORD_0")", R"("COLOR_0": 8, "NORMAL": 1, "TEXCOORD_0")"));
+    // One primitive still lacks it.
+    EXPECT_NE(Import({input.string(), output.string(), "--leaf-light"}), 0);
+    ASSERT_TRUE(ReplaceGltf(
+        input, R"("NORMAL": 5, "TEXCOORD_0")", R"("COLOR_0": 8, "NORMAL": 5, "TEXCOORD_0")"));
+
+    ASSERT_EQ(Import({input.string(), output.string(), "--leaf-light"}), 0);
+    std::size_t lit = 0;
+    for (const auto& vertex : ReadLmesh(output).vertices) {
+        EXPECT_EQ(vertex.norm[0], 0.0f);
+        EXPECT_EQ(vertex.norm[1], 0.0f);
+        const bool light = vertex.norm[2] > 1.0f;
+        lit += light;
+        EXPECT_NEAR(vertex.norm[2], light ? 1.0f + 63.0f / 255.0f : 1.0f, 1e-6f);
+    }
+    EXPECT_EQ(lit, 2u);
+    ASSERT_EQ(Import({input.string(), output.string()}), 0);
+    for (const auto& vertex : ReadLmesh(output).vertices)
+        EXPECT_EQ(vertex.norm[2], 1.0f);
+}
+
 TEST(AssetProcessorRoundTrip, CommandReportsMissingInputAndLodWriteFailure) {
     TempDirectory temp;
     const auto input = temp.path() / "source.gltf";

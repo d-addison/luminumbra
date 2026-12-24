@@ -265,9 +265,16 @@ an all-zero `_WIND`. A part with a glass slot stands still.
 
 **Canopy.** One tree, or three to five variants of one species. `anchor` names the species
 group in the bundle. The generated tree species keep their placement rules. The sound fields
-are optional: leave out both for a silent tree. Kit trees wear the engine's bark and leaf
-textures, so render `views.alpha` with the engine's leaf cutout. Startup compares the two. A
+are optional: leave out both for a silent tree. Trees can bring their own textures: add
+`"surface": {"directory": "trees/surface", "sha256": "<surface.json sha256>"}`, see
+@ref parts-canopy-surface. Without it, they wear the engine's bark and leaf textures. Render
+`views.alpha` with the leaf cutout of the texture the tree wears. Startup compares the two. A
 mismatch keeps the engine's trees and blocks world entry with the part, level and view.
+
+All trees that are loaded share a limit of 24 draws. A variant takes one draw for each of its
+meshes at each level, and one for the baked picture. Three variants with bark and leaves take
+3 x (2 x 3 + 1) = 21. With separate branches they would take 30 and be refused. So join the
+branches to the trunk and leave `branches` out of `roles`. The refusal names the number.
 
 **Rocks.** Prop parts that replace one in four generated dressing rocks. They keep glass,
 emission, subsurface and other finish classes, material library slots, LODs and variation.
@@ -481,6 +488,49 @@ renders 16,000 trees from ground, aerial and oblique poses at 256 × 256.
 It compares fragment shader invocations with the existing selector on the
 same assets where pipeline statistics are available. Repeat qualification
 with production inputs before enabling a replacement.
+
+### Tree surfaces {#parts-canopy-surface}
+
+`surface.json` gives the variants of one species their own textures:
+
+```json
+{
+  "schema": "canopy_surface.v1",
+  "pages": [
+    {"material": "bark_0",
+     "base_color": {"path": "bark_color.ktx2", "sha256": "..."},
+     "normal": {"path": "bark_normal.ktx2", "sha256": "..."},
+     "orm": {"path": "bark_orm.ktx2", "sha256": "..."}},
+    {"material": "leaves_0",
+     "base_color": {"path": "leaves_color.ktx2", "sha256": "..."},
+     "normal": {"path": "leaves_normal.ktx2", "sha256": "..."},
+     "orm": {"path": "leaves_orm.ktx2", "sha256": "..."},
+     "transmitted_light": 0.5, "transmitted_tint": [1.0, 0.9, 0.5]}
+  ]
+}
+```
+
+- `material` is the name of the GLB material: `trunk` or `bark`, `branches`, or `leaves`, with
+  an optional number such as `leaves_0`. Each mesh takes exactly one page, and all variants
+  share it. More pages for one mesh are refused, because each would add draws.
+- Images are square KTX2 files with a full mip chain. The side is a power of two from 4 to
+  2048. Textures repeat, so UVs may leave the range 0 to 1.
+- Encode all three as Basis (`asset_processor --encode-ktx2`), normals too. The engine turns
+  them into BC7: a 2048 page takes about 17 MB of video memory. A GPU without BC7, or a normal
+  map stored as BC5, needs uncompressed images, up to 67 MB for each page.
+- The alpha of `base_color` is the cutout. `alpha_test` and `double_sided` are optional, and
+  default to true for leaves and false for wood.
+- `transmitted_light` (0 to 1, default 0) is the share of light that crosses a leaf, and
+  `transmitted_tint` (three values from 0 to 1, default white) its colour. A pixel's share is
+  `transmitted_light` x `COLOR_0` alpha x cutout alpha. That share is lit from the far side in
+  base colour x tint, the rest as usual. Values outside the range are refused.
+- `COLOR_0` must be normalized unsigned bytes with four channels. Process every mesh that
+  passes light with `asset_processor --leaf-light`, which keeps the alpha in the length of the
+  normal. A page that passes light without such meshes is refused.
+
+The far picture is baked from the same pages and keeps the same share. It has one tint and one
+roughness for the leaves and one roughness for the wood. The share and tint have 32 steps. The
+seasons still tint the leaves. A refused surface keeps the engine's trees and textures.
 
 ## Meshopt release candidates {#parts-meshopt}
 
