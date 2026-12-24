@@ -2,8 +2,8 @@
 
 Record the API that actually submitted the frame, the adapter and the driver.
 The shipping client runs OpenGL. The other recipes require a build that submits
-the same scene through that API. The Vulkan backend runs whole passes in tests only,
-so it cannot produce a comparable frame yet. See
+the same scene through that API. A client built with `LUMINUMBRA_ENABLE_DILIGENT` runs
+Vulkan when `LUMIN_RHI=vulkan` is set. Check its log: it says so if it fell back to OpenGL. See
 the rendering backend documentation in `docs/` for backend bring-up status.
 
 Use one capture tool at a time. The ready marker

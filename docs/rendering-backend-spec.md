@@ -620,8 +620,8 @@ repetitions can land separately. Rows 1–10 are implemented: no raw GL call is 
 outside `rhi/gl/`. Row 11 has its tooling but no migrated shader family.
 
 Rows 12–14 exist behind `LUMINUMBRA_ENABLE_DILIGENT`, in
-`src/luminumbra_client/rendering/rhi/diligent/`. Only tests use them, and OpenGL stays
-the only backend the client can run:
+`src/luminumbra_client/rendering/rhi/diligent/`. OpenGL stays the default. With
+`LUMIN_RHI=vulkan` the client runs on Vulkan. If it cannot, it logs why and uses OpenGL:
 
 - Row 12 is implemented. `DeviceProbe` judges adapters and `DeviceVk` creates one
   headless device with one graphics queue. The tests fail on any message from the
@@ -633,9 +633,10 @@ the only backend the client can run:
   commands run on Vulkan. Each family has a test against OpenGL. Terrain and
   far tiles that the depth pyramid hides are culled there too, and `LUMIN_HIZ_STATS` counts
   their triangles. The vertex stage reports where sampled plants put their vertices,
-  where OpenGL uses transform feedback. Still refused: diagnostic captures, and the
-  geometry stage of the particles, which only a test switches on. The window has no depth image,
-  so a scene draw that tests depth cannot go straight into it.
+  where OpenGL uses transform feedback. Diagnostic captures work. The geometry stage of the
+  particles, which only a test switches on, is refused. Still OpenGL only: the debug views,
+  the parity and coverage captures, the far world replay, and reading uniforms back for the
+  benchmark report and the debug panel.
 - Row 15 is partial. `Window` shows an image through a swap chain, follows the size of
   the window and waits while it is minimized. The client reads
   the backend request, and `Startup` already retries once with OpenGL and restores the
