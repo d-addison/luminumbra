@@ -100,7 +100,10 @@ class FrameAudioOwnershipContract(unittest.TestCase):
         # boundary must unbind (Windows RenderWorkloadSaveLoadIntegrated 0xC0000005).
         state = read(APP / "FrameAudioState.h")
         reset = body(state, "void Reset(")
-        self.assertRegex(reset, r"(?s)if \(audioManager\) \{.*audioManager->DetachPhysicsSystem\(\);.*\}\s*\*this",
+        self.assertRegex(
+            reset,
+            r"(?s)if \(audioManager\) \{.*audioManager->DetachPhysicsSystem\(\);.*\}\s*"
+            r"(//[^\n]*\s*)?std::destroy_at\(this\);\s*std::construct_at\(this\);",
                          "Reset must detach physics from the audio manager before clearing state")
         frame = read(APP / "FrameAudio.cpp")
         listener = body(frame, "void UpdateListenerEnvironment(")
