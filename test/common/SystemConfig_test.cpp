@@ -1348,7 +1348,9 @@ TEST(SystemConfig, PackagedFlagsAgreeWithCompiledDefaults) {
     auto document = nlohmann::json::parse(file);
     // The game's file names the remaining systems. It only tunes them, so its flags stay on.
     std::ifstream game_file(path.parent_path() / "game/systems.json");
-    for (const auto& [section, entries] : nlohmann::json::parse(game_file).items()) {
+    // Named, because items() does not keep a temporary document alive.
+    const auto game_document = nlohmann::json::parse(game_file);
+    for (const auto& [section, entries] : game_document.items()) {
         if (!entries.is_object())
             continue;
         for (const auto& [name, entry] : entries.items()) {
