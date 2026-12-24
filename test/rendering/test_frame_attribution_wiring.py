@@ -2520,7 +2520,9 @@ class FrameAttributionWiring(unittest.TestCase):
             self.assertIn(f"Program {member}{{}};", atmosphere)
         backend = read(CLIENT / "rendering/rhi/gl/Atmosphere.cpp")
         self.assertIn("dispatch_lut(const Program& program", backend)
-        self.assertIn("Gl::dispatch({.program = program.handle()", block(backend, "bool dispatch_lut("))
+        dispatch = block(backend, "bool dispatch_lut(")
+        self.assertIn("ComputeDispatch command{.program = program.handle()", dispatch)
+        self.assertIn("Gl::dispatch(command)", dispatch)
         self.assertIn("m_atmosphere.prewarm(kAtmosphereKernels)",
                       block(read(CLIENT / "rendering/SkyAtmosphereLut.ipp"),
                             "void SkyAtmosphereLut::prewarm_gpu_compute("))

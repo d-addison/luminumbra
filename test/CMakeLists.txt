@@ -2461,6 +2461,7 @@ if(LUMINUMBRA_ENABLE_DILIGENT)
         rendering/rhi_vulkan_registry_test.cpp
         rendering/rhi_vulkan_contents_test.cpp
         rendering/rhi_vulkan_scene_texture_test.cpp
+        rendering/rhi_vulkan_atmosphere_test.cpp
         rendering/rhi_vulkan_ground_test.cpp
         rendering/rhi_vulkan_ui_test.cpp
         rendering/synthetic_mesh_fixture.cpp
