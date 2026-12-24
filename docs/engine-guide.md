@@ -425,6 +425,22 @@ task must not keep the reference. Tasks must be deterministic.
 and while another module still orders its tasks around this owner. Keep the module
 loaded after a refusal. Without modules, the schedule and its hashes stay unchanged.
 
+A module can also declare a version, services and requirements. All of them use the
+`ModuleRegistry` that already holds the session's own tasks:
+
+- `requires_modules` names another module and the oldest version that works. The major
+  version must match. `requires_services` names a service that a registered module
+  provides. A missing module, a missing service, an old version or a failed start hook
+  refuses the registration and leaves the session unchanged.
+- The `start` hook runs after everything the module needs. It can `publish` an instance
+  for each service in `provides`. Other modules read it with `find_service<T>`, in their
+  start hook or in a task through `context.modules`.
+- The `stop` hook runs once, on `UnregisterModule` or when the client or server destroys
+  the session. Modules stop in the reverse of their start order, before the session
+  releases the world. A module that others still need cannot leave.
+- `context.Random(stream, entity)` returns a random stream for this world, module, stream
+  name, entity and tick. It needs no saved state, and other modules cannot change it.
+
 `GetSimulationScheduleTraceHash` covers the order of all tasks.
 `GetEcologyScheduleTraceHash` and `GetCropScheduleTraceHash` cover the passes inside
 the ecology stages and the crop stage.

@@ -1,11 +1,14 @@
 #pragma once
 
 #include "../core/CommandRegistry.h"
+#include "../core/DeterministicRng.h"
+#include "../core/ModuleRegistry.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <entt/entity/fwd.hpp>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace Luminumbra::world {
@@ -20,6 +23,19 @@ struct SessionTaskContext {
     entt::registry& registry;
     std::uint64_t tick = 0;
     double fixed_dt = 0.0;
+    // The owner that registered this task.
+    std::string_view module;
+    std::uint64_t world_seed = 0;
+    // For find_service. Declare the service in requires_services.
+    const ModuleRegistry& modules;
+
+    // A stream that depends only on the world seed, module, stream name, entity and tick. It
+    // needs no saved state, and other modules or the task order cannot change its values.
+    [[nodiscard]] luminumbra::core::DeterministicRng Random(std::string_view stream,
+                                                            std::uint64_t entity_id = 0) const {
+        return luminumbra::core::DeterministicRng::for_module(
+            world_seed, module, stream, entity_id, tick);
+    }
 };
 
 // Runs once per fixed tick on the simulation thread. The task must be deterministic, must
@@ -42,6 +58,20 @@ struct SessionTask {
 struct SessionModule {
     std::vector<SessionTask> tasks = {};
     std::vector<Commands::Definition> commands = {};
+    ModuleVersion version = {};
+    // Services this module offers. The start hook may publish an instance for each one.
+    std::vector<std::string> provides = {};
+    std::vector<std::string> requires_services = {};
+    std::vector<ModuleRequirement> requires_modules = {};
+    void* state = nullptr;
+    // Runs once during registration, after everything this module needs has started. Return
+    // false to refuse, after releasing what the hook itself acquired. The session must not
+    // tick or change its modules inside a hook.
+    bool (*start)(void*, GameSession&, ModuleRegistry&) noexcept = nullptr;
+    // Runs once, on unregistration or first thing when a host destroys the session. The
+    // world object still exists then, but a client has already cleared its chunks. Modules
+    // stop in the reverse of the order in which they started.
+    void (*stop)(void*, GameSession&) noexcept = nullptr;
 };
 
 enum class SessionModuleResult {
@@ -53,12 +83,19 @@ enum class SessionModuleResult {
     InvalidTask,
     DuplicateTask,
     UnknownPhase,
-    // Also refuses an unload while another module still orders itself around this one.
+    // Also refuses an unload while another module still orders itself around this one,
+    // requires it or requires one of its services.
     MissingDependency,
     LaterPhaseDependency,
     Cycle,
     LimitExceeded,
     InvalidCommand,
+    // A required module or service is not registered.
+    MissingModule,
+    MissingService,
+    DuplicateService,
+    IncompatibleVersion,
+    StartFailed,
 };
 
 } // namespace Luminumbra::world

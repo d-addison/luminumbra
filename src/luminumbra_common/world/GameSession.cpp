@@ -2219,6 +2219,77 @@ struct GameSession::SimulationSchedule {
         std::vector<SessionTask> tasks;
     };
     std::vector<RegisteredModule> session_modules;
+    // A start or stop hook runs. Set while the graph and the registry may differ.
+    bool changing_modules = false;
+
+    // The registry borrows these hooks until the module stops.
+    struct ModuleHooks {
+        std::string owner;
+        SimulationSchedule* schedule;
+        GameSession* session;
+        void* state;
+        bool (*start)(void*, GameSession&, ModuleRegistry&) noexcept;
+        void (*stop)(void*, GameSession&) noexcept;
+
+        static bool Start(void* context) noexcept {
+            auto& hooks = *static_cast<ModuleHooks*>(context);
+            return !hooks.start ||
+                   hooks.start(hooks.state, *hooks.session, hooks.schedule->modules);
+        }
+        static void Stop(void* context) noexcept {
+            auto& hooks = *static_cast<ModuleHooks*>(context);
+            if (hooks.stop) {
+                hooks.stop(hooks.state, *hooks.session);
+            }
+        }
+    };
+    std::vector<std::unique_ptr<ModuleHooks>> module_hooks;
+
+    class ModuleChange {
+    public:
+        explicit ModuleChange(SimulationSchedule& schedule)
+            : m_schedule(schedule) {
+            schedule.changing_modules = true;
+        }
+        ~ModuleChange() {
+            m_schedule.changing_modules = false;
+        }
+        ModuleChange(const ModuleChange&) = delete;
+        ModuleChange& operator=(const ModuleChange&) = delete;
+
+    private:
+        SimulationSchedule& m_schedule;
+    };
+
+    static SessionModuleResult Refusal(ModuleResult result) {
+        switch (result) {
+            case ModuleResult::Ok:
+                return SessionModuleResult::Ok;
+            case ModuleResult::Busy:
+                return SessionModuleResult::Busy;
+            case ModuleResult::LimitExceeded:
+                return SessionModuleResult::LimitExceeded;
+            case ModuleResult::DuplicateId:
+                return SessionModuleResult::DuplicateModule;
+            case ModuleResult::DuplicateService:
+                return SessionModuleResult::DuplicateService;
+            case ModuleResult::MissingService:
+                return SessionModuleResult::MissingService;
+            case ModuleResult::MissingModule:
+                return SessionModuleResult::MissingModule;
+            case ModuleResult::IncompatibleVersion:
+                return SessionModuleResult::IncompatibleVersion;
+            case ModuleResult::Cycle:
+                return SessionModuleResult::Cycle;
+            case ModuleResult::StartupFailed:
+                return SessionModuleResult::StartFailed;
+            case ModuleResult::InUse:
+                return SessionModuleResult::MissingDependency;
+            case ModuleResult::InvalidIdentifier:
+                break;
+        }
+        return SessionModuleResult::InvalidModule;
+    }
 
     // Borrowed for the current tick. Nested legacy ticks restore the outer values.
     struct TickState {
@@ -2398,26 +2469,33 @@ struct GameSession::SimulationSchedule {
         });
     }
 
-    const SessionTask* FindModuleTask(std::string_view id) const {
+    struct ModuleTask {
+        const RegisteredModule* module = nullptr;
+        const SessionTask* task = nullptr;
+    };
+    ModuleTask FindModuleTask(std::string_view id) const {
         for (const auto& module : session_modules) {
             for (const auto& task : module.tasks) {
                 if (task.id == id) {
-                    return &task;
+                    return {&module, &task};
                 }
             }
         }
-        return nullptr;
+        return {};
     }
 
     template<typename Visitor>
     void Run(std::size_t phase, const Visitor& visitor) {
         const auto dispatch = [&](std::string_view id) {
-            if (const auto* task = FindModuleTask(id)) {
+            if (const auto [module, task] = FindModuleTask(id); task) {
                 task->run(task->state,
                           {*current.session,
                            *current.registry,
                            current.tick,
-                           current.session->m_simulationClock.fixed_dt()});
+                           current.session->m_simulationClock.fixed_dt(),
+                           module->owner,
+                           current.session->m_numericSeed,
+                           modules});
             } else {
                 visitor(id);
             }
@@ -2498,11 +2576,13 @@ std::uint64_t GameSession::GetCropScheduleTraceHash() const {
 SessionModuleResult GameSession::RegisterModule(std::string_view owner, SessionModule module) {
     using Result = SessionModuleResult;
     auto& schedule = *m_simulationSchedule;
-    if (schedule.current.depth != 0 || m_simulationCommands.InCallback()) {
+    if (schedule.current.depth != 0 || schedule.changing_modules ||
+        m_simulationCommands.InCallback()) {
         return Result::Busy;
     }
     if (owner.size() > Commands::Registry::MaxModuleName || !IsScheduleIdentifier(owner) ||
-        (module.tasks.empty() && module.commands.empty())) {
+        (module.tasks.empty() && module.commands.empty() && module.provides.empty() &&
+         !module.start && !module.stop)) {
         return Result::InvalidModule;
     }
     auto candidate = schedule.session_modules;
@@ -2526,8 +2606,29 @@ SessionModuleResult GameSession::RegisterModule(std::string_view owner, SessionM
     }
     const auto compiled = schedule.Compile(candidate);
     if (compiled == ScheduleResult::Ok) {
-        schedule.session_modules = std::move(candidate);
-        return Result::Ok;
+        // The start hook runs last, so nothing after it can refuse.
+        auto hooks =
+            std::make_unique<SimulationSchedule::ModuleHooks>(SimulationSchedule::ModuleHooks{
+                std::string(owner), &schedule, this, module.state, module.start, module.stop});
+        schedule.module_hooks.reserve(schedule.module_hooks.size() + 1);
+        SimulationSchedule::ModuleChange change(schedule);
+        const auto attached = schedule.modules.attach({std::string(owner),
+                                                       std::move(module.provides),
+                                                       std::move(module.requires_services),
+                                                       &SimulationSchedule::ModuleHooks::Start,
+                                                       &SimulationSchedule::ModuleHooks::Stop,
+                                                       hooks.get(),
+                                                       module.version,
+                                                       std::move(module.requires_modules)});
+        if (attached == ModuleResult::Ok) {
+            schedule.module_hooks.push_back(std::move(hooks));
+            schedule.session_modules = std::move(candidate);
+            return Result::Ok;
+        }
+        // The running graph compiled before, so it compiles again.
+        static_cast<void>(schedule.Compile(schedule.session_modules));
+        m_simulationCommands.UnregisterModule(owner);
+        return SimulationSchedule::Refusal(attached);
     }
     m_simulationCommands.UnregisterModule(owner);
     switch (compiled) {
@@ -2554,7 +2655,8 @@ SessionModuleResult GameSession::RegisterModule(std::string_view owner, SessionM
 
 SessionModuleResult GameSession::UnregisterModule(std::string_view owner) {
     auto& schedule = *m_simulationSchedule;
-    if (schedule.current.depth != 0 || m_simulationCommands.InCallback()) {
+    if (schedule.current.depth != 0 || schedule.changing_modules ||
+        m_simulationCommands.InCallback()) {
         return SessionModuleResult::Busy;
     }
     auto candidate = schedule.session_modules;
@@ -2568,8 +2670,14 @@ SessionModuleResult GameSession::UnregisterModule(std::string_view owner) {
     if (schedule.Compile(candidate) != ScheduleResult::Ok) {
         return SessionModuleResult::MissingDependency;
     }
+    SimulationSchedule::ModuleChange change(schedule);
+    if (const auto detached = schedule.modules.detach(owner); detached != ModuleResult::Ok) {
+        static_cast<void>(schedule.Compile(schedule.session_modules));
+        return SimulationSchedule::Refusal(detached);
+    }
     schedule.session_modules = std::move(candidate);
     m_simulationCommands.UnregisterModule(owner);
+    std::erase_if(schedule.module_hooks, [&](const auto& hooks) { return hooks->owner == owner; });
     return SessionModuleResult::Ok;
 }
 
@@ -2686,6 +2794,11 @@ GameSession::GameSession(const OwnerContinuationOptions& options)
 
 GameSession::~GameSession() {
     DrainAutosave();
+    {
+        // Modules may use the world, so their stop hooks run before any of it goes away.
+        SimulationSchedule::ModuleChange change(*m_simulationSchedule);
+        m_simulationSchedule->modules.shutdown();
+    }
     m_registry.ctx().erase<luminumbra::foliage::FarmingReplayGate>();
     DisableFarWorldAuthorityProducer();
     m_regionalEnergyStep.reset();
