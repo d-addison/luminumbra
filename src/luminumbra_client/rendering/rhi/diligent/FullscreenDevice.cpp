@@ -540,11 +540,37 @@ IPipelineState* FullscreenDevice::pipeline(Program& program, const State& key) {
     return program.pipelines.back().state;
 }
 
+// OpenGL refuses a draw whose images are not the declared ones, in order and on their units.
+// Vulkan finds images by name and has no units, so without this a pass that is wrong for
+// OpenGL would look right here.
+static bool as_declared(const ExpectedLayout& layout, std::span<const SampledTexture> textures) {
+    if (textures.size() != layout.samplers.size())
+        return false;
+    std::vector<int> used;
+    for (std::size_t i = 0; i < textures.size(); ++i) {
+        const auto& input = textures[i];
+        const auto& expected = layout.samplers[i];
+        const int unit = input.binding == -1 ? static_cast<int>(i) : input.binding;
+        const auto type = input.dimension == ViewDimension::Volume3D  ? SamplerType::Sampler3D
+                          : input.dimension == ViewDimension::Array2D ? SamplerType::Sampler2DArray
+                                                                      : SamplerType::Sampler2D;
+        if (input.name != expected.name || type != expected.type || unit < 0 ||
+            (expected.unit >= 0 && unit != expected.unit) ||
+            std::ranges::find(used, unit) != used.end())
+            return false;
+        used.push_back(unit);
+    }
+    return true;
+}
+
 bool FullscreenDevice::resolve_inputs(const Program& program,
                                       std::span<const SampledTexture> textures,
                                       Views& views) {
     const auto& declared = program.source.samplers;
     views.assign(declared.size(), {});
+    if (const auto* layout = storage_.declared(program.handle);
+        layout && !as_declared(*layout, textures))
+        return refuse("the sampled images differ from the layout of '" + layout->pass_name + "'");
     for (const auto& input : textures) {
         const auto name = "sampled image '" + std::string(input.name) + "' ";
         const auto* sampler = program.source.sampler(input.name);

@@ -140,6 +140,39 @@ TEST_F(RhiVulkanProgram, DrawsLikeOpenGlAndFollowsReloads) {
         << "the replaced program is still there";
 }
 
+// Vulkan has no texture units, but a pass that gets them wrong must not look right on it.
+TEST_F(RhiVulkanProgram, RefusesTheUnitsThatOpenGlRefuses) {
+    const auto picture = image("picture", pattern(5));
+    const auto target_handle = output("copy");
+    auto& opengl = Rhi::current_device();
+    for (Rhi::Device* device : {&opengl, static_cast<Rhi::Device*>(draws.get())}) {
+        SCOPED_TRACE(device == &opengl ? "OpenGL" : "Vulkan");
+        const Rhi::DeviceScope scope(*device);
+        const auto shader = image_shader();
+        ASSERT_TRUE(shader->ValidateLayout(image_layout()));
+        shader->use();
+        shader->setFloat("u_scale", .5f);
+        const auto draws_with = [&](std::span<const Rhi::SampledTexture> inputs) {
+            return device->graphics().draw_fullscreen({.program = shader->handle(),
+                                                       .resources = registry,
+                                                       .target = target_handle,
+                                                       .width = width,
+                                                       .height = height,
+                                                       .geometry = quad,
+                                                       .state = Rhi::ClearColor{},
+                                                       .binding_exit = Rhi::BindingExit::Unbind,
+                                                       .textures = inputs});
+        };
+        Rhi::SampledTexture input{.name = "u_image", .texture = picture, .binding = 3};
+        EXPECT_TRUE(draws_with({&input, 1}));
+        input.binding = 4;
+        EXPECT_FALSE(draws_with({&input, 1}));
+        input.binding = -1; // The place in the list, which is zero.
+        EXPECT_FALSE(draws_with({&input, 1}));
+        EXPECT_FALSE(draws_with({}));
+    }
+}
+
 TEST_F(RhiVulkanProgram, RefusesWhatTheDeviceCannotDo) {
     const Rhi::DeviceScope scope(*draws);
     write("image.geom", R"(#version 450 core
