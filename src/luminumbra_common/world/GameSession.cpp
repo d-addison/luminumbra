@@ -2051,6 +2051,11 @@ const luminumbra::foliage::SoilGrid* GameSession::GetFoliageSoilGrid() const {
 const luminumbra::foliage::IrrigationGrid* GameSession::GetFoliageIrrigationGrid() const {
     return m_irrigationGrid.get();
 }
+std::int32_t GameSession::GetFoliageMoisture(const Vec3& position) const {
+    if (m_activeRegionsEnabled)
+        return m_fieldPages.irrigation().sample(luminumbra::foliage::FoliageCell(position), 0);
+    return m_irrigationGrid ? FoliageStep::Sample(*this, position, false) : 0;
+}
 
 struct GameSession::RegionalEnergyStep {
     luminumbra::fields::EnergyFieldState::RegionalTick transaction;
@@ -2559,6 +2564,15 @@ struct GameSession::SimulationSchedule {
                 }
                 return foliage_gate.AdmissionFor(entity);
             };
+            if (luminumbra::sim::FireParticipantsIdentified(foliage_registry)) {
+                luminumbra::sim::RunFireSpreadOnTick<true, true>(foliage_registry,
+                                                                 current_tick,
+                                                                 windXZ,
+                                                                 weather_ignitions,
+                                                                 foliage_gate,
+                                                                 admission_for);
+                return;
+            }
             luminumbra::sim::RunFireSpreadOnTick<false, true>(foliage_registry,
                                                               current_tick,
                                                               windXZ,

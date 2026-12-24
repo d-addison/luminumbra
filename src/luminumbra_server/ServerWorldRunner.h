@@ -42,6 +42,7 @@
 #include "luminumbra_common/world/BodyNeeds.h"
 #include "luminumbra_common/world/GameSession.h"
 #include "luminumbra_common/world/Hearths.h"
+#include "luminumbra_common/world/LivingDanger.h"
 #include "luminumbra_common/world/PlayerAvatar.h"
 #include "luminumbra_common/world/ScriptPackages.h"
 
@@ -671,7 +672,8 @@ private:
     // m_session calls into the packages and hearths until it is destroyed.
     world::ScriptPackages m_packages;
     world::Hearths m_hearths;
-    world::BodyNeedsModule m_needs{m_hearths};
+    world::LivingDanger m_danger;
+    world::BodyNeedsModule m_needs{m_hearths, m_danger};
     std::unique_ptr<world::GameSession> m_session;
     const Net::SessionTickRecord* m_sessionRecord = nullptr;
     bool m_sessionRecordApplied = false;

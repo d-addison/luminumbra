@@ -183,10 +183,10 @@ inline CropLifecycleStats RunCropLifecycle(entt::registry& reg,
         auto& lc = view.get<Comp::CropLifecycleComponent>(e);
         auto& g = view.get<Comp::PlantGrowthComponent>(e);
 
-        if (g.stage < kFruiting) {
+        if (g.stage < kFruiting || PlantStandsDead(reg, e)) {
             lc.ripe_ticks = 0;
             continue;
-        } // still growing
+        } // still growing, or dead
         const std::uint32_t ripe_ticks =
             (allocator || remaining != 0) &&
                     lc.ripe_ticks == std::numeric_limits<std::uint32_t>::max()
