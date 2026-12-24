@@ -3618,6 +3618,13 @@ target_compile_definitions(simulated_trace_field_test PRIVATE
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 luminumbra_configure_first_party_target(simulated_trace_field_test)
 
+add_executable(explored_area_record_test common/ExploredAreaRecord_test.cpp)
+target_include_directories(explored_area_record_test PRIVATE ../src)
+target_link_libraries(explored_area_record_test PRIVATE gtest_main luminumbra_common)
+target_compile_definitions(explored_area_record_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+luminumbra_configure_first_party_target(explored_area_record_test)
+
 add_executable(world_persistence_roundtrip_gate_test
     persistence/world_persistence_roundtrip_gate_test.cpp
 )
@@ -3965,6 +3972,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     container_test
     game_session_container_persistence_test
     simulated_trace_field_test
+    explored_area_record_test
     prop_foundations_test
     upload_budget_test
     jolt_startup_test

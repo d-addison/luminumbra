@@ -1349,6 +1349,9 @@ ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count,
         const double physics_ms = ElapsedMs(physics_start);
         timing.physics_ms += physics_ms;
         budget.Record(BudgetStage::ServerPhysics, budget_tick, 1u, physics_ms);
+        // Worlds without regions take no simulation anchors, but their players explore too.
+        for (const auto& avatar : m_avatars)
+            m_session->RecordExploredAreas({&avatar.position, 1});
         if (m_continuationOptions.owner_continuation) {
             m_ownerAnchorVisits = 0;
             m_streamingAnchors.clear();

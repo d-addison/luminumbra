@@ -1159,6 +1159,12 @@
       "text": "| `ground-objects.json` | `<save>/chunks/region/` | no objects | refuse | refuse as future format |"
     },
     {
+      "id": "dw.persistence.063",
+      "source": "docs/distant-world.md#persistence-and-format-contract",
+      "quote": "| `explored-areas.exa` (visited chunk columns and the generator revision that made each, not hashed) | `<save>/chunks/region/` | history unknown | refuse | refuse, including land from a newer generator |",
+      "text": "| `explored-areas.exa` (visited chunk columns and the generator revision that made each, not hashed) | `<save>/chunks/region/` | history unknown | refuse | refuse, including land from a newer generator |"
+    },
+    {
       "id": "dw.persistence.010",
       "source": "docs/distant-world.md#persistence-and-format-contract",
       "quote": "| `far/v<tier>.<tx>.<tz>.lmr` (FSV1 payload, edit-baked bricks with tombstones and generation) | `<save>/far/` | regenerate or rebuild from edited chunk records | refuse | refuse as future format |",

@@ -140,10 +140,9 @@ std::filesystem::path journal_directory(const std::filesystem::path& save_dir);
 // Allow-list for relative member paths: world_info.json, aether_state.efs and
 // chunks/region/{world-manifest.json, plant-entities.json, plant-identities.json,
 // ground-objects.json, creature-entities.json, container-state.ctn, trace-field.trc,
-// field-pages.fpg, active-regions.arl, simulation-pending.spn, r.<int>.<int>.lmr} and
-// canonical far/v<tier>.<tx>.<tz>.lmr overlays.
-// Rejects empty, absolute, drive/UNC, backslash and any ".." component.
-// snapshot.json itself is not a member.
+// explored-areas.exa, field-pages.fpg, active-regions.arl, simulation-pending.spn,
+// r.<int>.<int>.lmr} and canonical far/v<tier>.<tx>.<tz>.lmr overlays. Rejects empty, absolute,
+// drive/UNC, backslash and any ".." component. snapshot.json itself is not a member.
 bool member_path_allowed(std::string_view relative_path);
 
 // Canonical deterministic JSON encoding / strict decoding. decode enforces the schema, sorted

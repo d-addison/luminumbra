@@ -78,6 +78,7 @@
 #include "../core/Log.h"
 #include "../fields/EnergyFieldState.h"
 #include "../persistence/CreatedWorldArtifacts.h"
+#include "../persistence/ExploredAreaPersistence.h"
 #include "../persistence/PlantPersistence.h"
 #include "../persistence/SaveTransaction.h"
 #include "../persistence/SavedEnergyInput.h"
@@ -640,6 +641,7 @@ struct GameSession::LoadedWorldState {
     luminumbra::ai::CreatureSnapshot creatures;
     Containers::ContainerSnapshot containers;
     SimulatedTraceField trace_field;
+    ExploredAreaRecord explored_areas;
     Persistence::DestructionRoster destructibles;
     Destruction::FractureLibrary fractures;
     std::shared_ptr<Persistence::OwnerContinuation> continuation;
@@ -2746,6 +2748,7 @@ void GameSession::ResetWorldSystems() {
     m_groundObjects.clear();
     m_fieldPages.clear();
     m_traceField.clear();
+    m_exploredAreas.clear();
     ClearTraceObserverState();
     m_scentCandidate.reset();
     m_regionalFieldView = nullptr;
@@ -5701,6 +5704,7 @@ void GameSession::SetRegionSchedulerConfig(RegionSchedulerConfig config) {
     m_groundObjects.clear();
     m_fieldPages.clear();
     m_traceField.clear();
+    m_exploredAreas.clear();
     ClearTraceObserverState();
     m_scentCandidate.reset();
     m_regionSchedulerOverride = config;
@@ -5745,7 +5749,13 @@ void GameSession::LatchRegionFault(std::uint64_t tick, const std::string& messag
     RestoreAmbientFieldsAtTick(tick);
     LUMINUMBRA_CORE_ERROR("Region scheduler fault at tick {}: {}", tick, message);
 }
+void GameSession::RecordExploredAreas(std::span<const Vec3> players) {
+    for (const Vec3& player : players)
+        m_exploredAreas.visit(player, Persistence::WorldSaveService::kTerrainGenerationRevision);
+}
 void GameSession::SetLocalPlayerSimulationPosition(const Vec3& feet, bool walking) {
+    // Flying players and worlds without regions explore land too.
+    RecordExploredAreas({&feet, 1});
     if (!m_activeRegionsEnabled || !walking) {
         return;
     }
@@ -5760,6 +5770,7 @@ void GameSession::SetLocalPlayerSimulationPosition(const Vec3& feet, bool walkin
     }
 }
 void GameSession::SetReplicatedSimulationAnchors(std::vector<Vec3> anchors) {
+    RecordExploredAreas(anchors);
     if (m_activeRegionsEnabled)
         m_replicatedSimulationAnchors = std::move(anchors);
 }
@@ -5780,6 +5791,7 @@ bool GameSession::SetHostSimulationAnchors(std::span<const Vec3> anchors) {
         !std::all_of(anchors.begin(), anchors.end(), ActiveRegionLedger::valid_anchor)) {
         return false;
     }
+    RecordExploredAreas(anchors);
     if (!m_replicatedSimulationAnchors) {
         std::vector<Vec3> prepared;
         prepared.reserve(Systems::PhysicsSystem::kSimulationOwnerBudget);
@@ -7738,14 +7750,16 @@ struct SavePayloadRemovals {
     bool creatures;
     bool containers;
     bool trace_fields;
+    bool explored_areas;
 };
 
 bool AdmitSavePayloadRemovals(const fs::path& directory, const SavePayloadRemovals& removals) {
-    // Six optional payloads; no world or directory traversal is added here.
-    const std::array<std::pair<bool, fs::path>, 6> members{{
+    // Seven optional payloads; no world or directory traversal is added here.
+    const std::array<std::pair<bool, fs::path>, 7> members{{
         {removals.creatures, directory / luminumbra::ai::kCreaturePath},
         {removals.containers, directory / Containers::kContainerStatePath},
         {removals.trace_fields, directory / Persistence::kTraceFieldStatePath},
+        {removals.explored_areas, directory / Persistence::kExploredAreaPath},
         {removals.field_pages, Persistence::WorldSaveService::field_pages_path(directory)},
         {removals.energy, directory / "aether_state.efs"},
         {removals.ground_objects, Persistence::WorldSaveService::ground_objects_path(directory)},
@@ -7893,6 +7907,27 @@ bool PublishTraceFieldMember(const fs::path& save_dir,
         return true;
     return Persistence::WorldSaveService::write_member_bytes(
         save_dir, Persistence::kTraceFieldStatePath, bytes, errors);
+}
+
+bool ProtectExploredAreaMember(const fs::path& save_dir,
+                               bool remove,
+                               const std::string& bytes,
+                               std::vector<std::string>* errors) {
+    if (!remove && bytes.empty())
+        return true;
+    auto* transaction = Persistence::SaveTransaction::active_for(save_dir);
+    return !transaction || transaction->protect({Persistence::kExploredAreaPath}, errors);
+}
+
+bool PublishExploredAreaMember(const fs::path& save_dir,
+                               bool remove,
+                               const std::string& bytes,
+                               std::vector<std::string>* errors) {
+    if (remove)
+        return Persistence::WorldSaveService::remove_member(
+            save_dir, Persistence::kExploredAreaPath, errors);
+    return bytes.empty() || Persistence::WorldSaveService::write_member_bytes(
+                                save_dir, Persistence::kExploredAreaPath, bytes, errors);
 }
 
 bool LoadTraceFieldMemberForSession(const fs::path& save_dir,
@@ -8232,6 +8267,7 @@ struct GameSession::SaveSnapshot : SaveMetadata {
     std::string creature_bytes;
     std::string container_bytes;
     std::string trace_bytes;
+    std::string explored_bytes;
     std::string pending_bytes;
     ActiveRegionLedger m_activeRegionLedger;
     GroundObjectStore m_groundObjects;
@@ -8275,6 +8311,7 @@ bool GameSession::CaptureSave(SaveSnapshot& snapshot, SaveCompletion& completion
         !PrepareTraceFieldSave(snapshot.trace_bytes) ||
         !snapshot.Capture(*this, snapshot.owner ? &*snapshot.owner : nullptr))
         return false;
+    snapshot.explored_bytes = Persistence::SerializeExploredAreas(m_exploredAreas);
 
     if (m_activeRegionsEnabled) {
         if (!CapturePendingMember(
@@ -8385,6 +8422,7 @@ bool GameSession::SaveSnapshot::Write(WorldStateSaveReport* report,
         m_activeRegionsEnabled && stale(luminumbra::ai::kCreaturePath, creature_bytes);
     const bool remove_containers = stale(Containers::kContainerStatePath, container_bytes);
     const bool remove_traces = stale(Persistence::kTraceFieldStatePath, trace_bytes);
+    const bool remove_explored = stale(Persistence::kExploredAreaPath, explored_bytes);
     const bool remove_pending = m_activeRegionsEnabled &&
                                 stale(Persistence::SimulationPendingState::kMember, pending_bytes);
     std::error_code target_path_error;
@@ -8449,6 +8487,7 @@ bool GameSession::SaveSnapshot::Write(WorldStateSaveReport* report,
         .creatures = remove_creatures,
         .containers = remove_containers,
         .trace_fields = remove_traces,
+        .explored_areas = remove_explored,
     };
     if (!AdmitSavePayloadRemovals(save_dir, removals)) {
         return false;
@@ -8484,7 +8523,8 @@ bool GameSession::SaveSnapshot::Write(WorldStateSaveReport* report,
                               trace_bytes,
                               remove_pending,
                               pending_bytes,
-                              &errors))
+                              &errors) ||
+        !ProtectExploredAreaMember(save_dir, remove_explored, explored_bytes, &errors))
         return false;
     bool ok = true;
     if (write_chunks)
@@ -8509,7 +8549,8 @@ bool GameSession::SaveSnapshot::Write(WorldStateSaveReport* report,
                                   container_bytes,
                                   remove_traces,
                                   trace_bytes,
-                                  &errors);
+                                  &errors) &&
+             PublishExploredAreaMember(save_dir, remove_explored, explored_bytes, &errors);
     if (ok && write_fields)
         ok = prepared_fields.publish(save_dir, &errors);
     if (ok && prepared_energy.state.has_value()) {
@@ -9255,7 +9296,8 @@ bool GameSession::ReadPreparedWorldState(
             error.starts_with("inconsistent snapshot: aether_state.efs") ||
             error.find("Corrupt creature authority:") == 0 ||
             error.find("Corrupt container authority:") == 0 ||
-            error.find("Corrupt trace field:") == 0 ||
+            error.find("Corrupt trace field:") == 0 || error.find("Corrupt explored areas:") == 0 ||
+            error.find(Persistence::kExploredAreaPath) != std::string::npos ||
             error.find(Persistence::kTraceFieldStatePath) != std::string::npos ||
             error.find(luminumbra::ai::kCreaturePath) != std::string::npos ||
             error.find("Corrupt plant authority:") == 0;
@@ -9448,6 +9490,15 @@ bool GameSession::ReadPreparedWorldState(
         return false;
     if (!LoadTraceFieldMemberForSession(
             save_dir, stop, state.trace_field, state.input_refused, error)) {
+        return false;
+    }
+    if (!Persistence::ReadExploredAreaMember(
+            save_dir,
+            stop,
+            Persistence::WorldSaveService::kTerrainGenerationRevision,
+            state.explored_areas,
+            error)) {
+        state.input_refused = !stop.stop_requested();
         return false;
     }
 
@@ -9741,6 +9792,7 @@ void GameSession::AdoptWorldStateFrom(const fs::path& save_dir, LoadedWorldState
     }
     m_fieldPages = std::move(saved.field_pages);
     m_traceField = std::move(saved.trace_field);
+    m_exploredAreas = std::move(saved.explored_areas);
     ClearTraceObserverState();
     m_renderCalendar = saved.render_calendar;
     const bool replace_weather = m_weatherSchedule || saved.weather_schedule;
