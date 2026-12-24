@@ -232,6 +232,20 @@ TEST(VulkanGlslRewrite, GivesBlocksAndMatricesTheirOwnNumbers) {
     EXPECT_NE(program->vertex.find("rows[gl_InstanceIndex]"), std::string::npos);
 }
 
+TEST(VulkanGlslRewrite, CountsTheLocationsOfEveryVertexInput) {
+    std::string error;
+    const auto program =
+        to_vulkan("#version 450 core\nlayout(location = 0) in vec3 aPos;\n"
+                  "layout(location = 3) in mat4 aModel;\nlayout(location = 7) in uvec4 aBones;\n"
+                  "void main() { gl_Position = aModel * vec4(aPos + vec3(aBones.xyz), 1.0); }\n",
+                  fragment("uniform sampler2D u_scene;"),
+                  error);
+    ASSERT_TRUE(program) << error;
+    ASSERT_EQ(program->inputs.size(), 3u);
+    for (const auto& input : program->inputs)
+        EXPECT_EQ(input.slots, input.name == "aModel" ? 4u : 1u) << input.name;
+}
+
 TEST(VulkanGlslRewrite, RewritesComputeInterfaces) {
     std::string error;
     const auto program =

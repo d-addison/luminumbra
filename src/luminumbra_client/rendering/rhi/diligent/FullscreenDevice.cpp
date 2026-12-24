@@ -3,6 +3,7 @@
 #include "../../RenderResourceRegistry.h"
 #include "../AtlasBake.h"
 #include "../FoliageDraw.h"
+#include "../SceneDraw.h"
 #include "GlslShader.h"
 #include "GpuTimestamps.h"
 
@@ -10,6 +11,7 @@
 #include "TextureView.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 #include <type_traits>
 #include <utility>
@@ -156,8 +158,11 @@ bool FullscreenDevice::link(Program& program, std::string& error) {
         error = "the program samples too many images";
         return false;
     }
-    if (!program.source.buffers.empty() || !program.source.images.empty()) {
-        error = "a fullscreen program cannot use buffers or storage images";
+    const auto readable = [](const BufferField& buffer) {
+        return buffer.read_only && !buffer.uniform;
+    };
+    if (!std::ranges::all_of(program.source.buffers, readable) || !program.source.images.empty()) {
+        error = "a draw can only read its storage buffers, and cannot use storage images";
         return false;
     }
     auto& device = device_.device();
@@ -324,14 +329,16 @@ IPipelineState* FullscreenDevice::pipeline(Program& program, const State& key) {
     auto& graphics = info.GraphicsPipeline;
     graphics.PrimitiveTopology =
         key.layout.strip ? PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP : PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    graphics.RasterizerDesc.CullMode = key.cull == Cull::None ? CULL_MODE_NONE : CULL_MODE_BACK;
+    graphics.RasterizerDesc.CullMode = key.cull == Cull::None    ? CULL_MODE_NONE
+                                       : key.cull == Cull::Front ? CULL_MODE_FRONT
+                                                                 : CULL_MODE_BACK;
     // The first row in memory is the bottom of the picture, as on OpenGL. Vulkan
     // measures the winding with that row on top, so it sees the other one.
     graphics.RasterizerDesc.FrontCounterClockwise = key.cull == Cull::BackMirrored;
     graphics.RasterizerDesc.DepthBias = key.depth_bias;
     graphics.RasterizerDesc.SlopeScaledDepthBias = static_cast<float>(key.depth_bias);
     graphics.DepthStencilDesc.DepthEnable = key.depth_test != DepthTest::None;
-    graphics.DepthStencilDesc.DepthWriteEnable = False;
+    graphics.DepthStencilDesc.DepthWriteEnable = key.depth_write;
     graphics.DepthStencilDesc.DepthFunc = key.depth_test == DepthTest::Less ? COMPARISON_FUNC_LESS
                                           : key.depth_test == DepthTest::Greater
                                               ? COMPARISON_FUNC_GREATER
@@ -356,8 +363,10 @@ IPipelineState* FullscreenDevice::pipeline(Program& program, const State& key) {
     // A mesh may carry more than this program reads.
     std::vector<LayoutElement> elements;
     for (const auto& attribute : key.layout.attributes) {
-        if (std::ranges::find(program.source.inputs, attribute.location, &VertexInput::location) ==
-            program.source.inputs.end())
+        const auto reads = [&](const VertexInput& input) {
+            return attribute.location - input.location < input.slots;
+        };
+        if (std::ranges::none_of(program.source.inputs, reads))
             continue;
         const auto& slot = key.layout.slots[attribute.slot];
         elements.emplace_back(attribute.location,
@@ -465,6 +474,73 @@ bool FullscreenDevice::resolve_masks(const TransparencyMasks& masks,
     return true;
 }
 
+IBuffer* FullscreenDevice::own(Step& step,
+                               std::span<const std::byte> bytes,
+                               BIND_FLAGS use,
+                               const char* label) {
+    BufferDesc desc;
+    desc.Name = label;
+    desc.Size = bytes.size();
+    desc.BindFlags = use;
+    desc.Usage = USAGE_IMMUTABLE;
+    if (use & BIND_SHADER_RESOURCE)
+        desc.Mode = BUFFER_MODE_RAW;
+    const BufferData data(bytes.data(), desc.Size);
+    Ref<IBuffer> buffer;
+    if (!bytes.empty())
+        device_.device().CreateBuffer(desc, &data, &buffer);
+    if (!buffer)
+        return nullptr;
+    step.owned.push_back(buffer);
+    return buffer;
+}
+
+// Adds what OpenGL supplies for each attribute the mesh does not have.
+bool FullscreenDevice::fill_attributes(const Program& program, Step& step) {
+    struct Defaults {
+        float numbers[4]{0, 0, 0, 1};
+        std::uint32_t integers[4]{0, 0, 0, 1};
+    };
+    auto& layout = step.state.layout;
+    const auto slot = static_cast<std::uint32_t>(layout.slots.size());
+    for (const auto& input : program.source.inputs)
+        for (std::uint32_t i = 0; i < input.slots; ++i) {
+            const auto location = input.location + i;
+            if (std::ranges::find(layout.attributes,
+                                  location,
+                                  &VertexLayout::Attribute::location) != layout.attributes.end())
+                continue;
+            if (!step.fill_attributes)
+                return refuse("the geometry has no '" + input.name + "'");
+            const bool integer = input.type.starts_with('u') || input.type.starts_with('i');
+            layout.attributes.push_back(
+                {location,
+                 slot,
+                 4,
+                 integer ? VT_UINT32 : VT_FLOAT32,
+                 false,
+                 static_cast<std::uint32_t>(integer ? offsetof(Defaults, integers) : 0)});
+        }
+    if (layout.attributes.empty() || layout.attributes.back().slot != slot)
+        return true;
+    if (!default_attributes_) {
+        const Defaults defaults;
+        BufferDesc desc;
+        desc.Name = "Missing attributes";
+        desc.Size = sizeof(defaults);
+        desc.BindFlags = BIND_VERTEX_BUFFER;
+        desc.Usage = USAGE_IMMUTABLE;
+        const BufferData data(&defaults, sizeof(defaults));
+        device_.device().CreateBuffer(desc, &data, &default_attributes_);
+        if (!default_attributes_)
+            return refuse("the buffer for missing attributes could not be created");
+    }
+    // Without a stride every vertex reads the same place.
+    layout.slots.push_back({0, false});
+    step.vertices.push_back(default_attributes_);
+    return true;
+}
+
 bool FullscreenDevice::prepare(Program& program, const Views& views, Step step, Steps& steps) {
     std::size_t count = 0;
     for (auto* output : step.outputs) {
@@ -486,11 +562,8 @@ bool FullscreenDevice::prepare(Program& program, const Views& views, Step step, 
             return refuse("the depth image does not match the target");
         step.state.depth_format = step.depth->GetDesc().Format;
     }
-    for (const auto& input : program.source.inputs)
-        if (std::ranges::find(
-                step.state.layout.attributes, input.location, &VertexLayout::Attribute::location) ==
-            step.state.layout.attributes.end())
-            return refuse("the geometry has no '" + input.name + "'");
+    if (!fill_attributes(program, step))
+        return false;
     step.pipeline = pipeline(program, step.state);
     if (!step.pipeline)
         return refuse("the pipeline could not be created");
@@ -514,6 +587,25 @@ bool FullscreenDevice::prepare(Program& program, const Views& views, Step step, 
                 return refuse("sampled image '" + declared[i].name + "' is also being drawn to");
             variable->Set(views[i]);
         }
+    }
+    for (const auto& block : program.source.buffers) {
+        const auto given = std::ranges::find(
+            step.storage, block.gl_binding, [](const auto& e) { return e.first; });
+        auto* buffer = given == step.storage.end() ? nullptr : given->second;
+        if (!buffer) {
+            if (!zeros_) {
+                constexpr std::array<std::byte, 256> nothing{};
+                Step holder;
+                zeros_ = own(holder, nothing, BIND_SHADER_RESOURCE, "Unbound storage");
+            }
+            buffer = zeros_;
+        }
+        auto* view = buffer ? buffer->GetDefaultView(BUFFER_VIEW_SHADER_RESOURCE) : nullptr;
+        if (!view)
+            return refuse("storage block '" + block.name + "' cannot be read");
+        for (const auto stage : {SHADER_TYPE_VERTEX, SHADER_TYPE_PIXEL})
+            if (auto* variable = step.resources->GetVariableByName(stage, block.name.c_str()))
+                variable->Set(view);
     }
     step.uniforms = program.uniforms;
     step.values = program.values;
@@ -798,7 +890,7 @@ void FullscreenDevice::record(const Steps& steps) {
         if (step.uniforms)
             context.UpdateBuffer(
                 step.uniforms, 0, step.values.size(), step.values.data(), transition);
-        std::array<ITextureView*, 3> attachments{};
+        std::array<ITextureView*, max_outputs> attachments{};
         Uint32 count = 0;
         for (auto* output : step.outputs)
             if (output)
@@ -829,7 +921,23 @@ void FullscreenDevice::record(const Steps& steps) {
                                      nullptr,
                                      transition,
                                      SET_VERTEX_BUFFERS_FLAG_RESET);
-        if (step.indices) {
+        if (step.indirect.commands) {
+            context.SetIndexBuffer(step.indices, 0, transition);
+            DrawIndexedIndirectAttribs draw;
+            draw.IndexType = VT_UINT32;
+            draw.pAttribsBuffer = step.indirect.commands;
+            draw.DrawArgsOffset = step.indirect.offset;
+            draw.DrawArgsStride = sizeof(IndexedRange);
+            draw.DrawCount = step.indirect.capacity;
+            draw.Flags = DRAW_FLAG_VERIFY_ALL;
+            draw.AttribsBufferStateTransitionMode = transition;
+            if (step.indirect.counts) {
+                draw.pCounterBuffer = step.indirect.counts;
+                draw.CounterOffset = step.indirect.count_offset;
+                draw.CounterBufferStateTransitionMode = transition;
+            }
+            context.DrawIndexedIndirect(draw);
+        } else if (step.indices) {
             context.SetIndexBuffer(step.indices, 0, transition);
             context.DrawIndexed(DrawIndexedAttribs{
                 step.count, VT_UINT32, DRAW_FLAG_VERIFY_ALL, step.instances, step.first});
@@ -926,25 +1034,10 @@ BakedAtlas FullscreenDevice::bake_atlas(const AtlasBake&, std::string& error) {
     error = unavailable;
     return {};
 }
-bool FullscreenDevice::begin_gbuffer(const GBufferBegin&) {
-    return refuse(unavailable);
-}
-bool FullscreenDevice::bind_gbuffer(const GBufferProgram&) {
-    return refuse(unavailable);
-}
-bool FullscreenDevice::draw_skinned(const SkinnedDraw&) {
-    return refuse(unavailable);
-}
 bool FullscreenDevice::draw_skinned_caster(const SkinnedCasterDraw&) {
     return refuse(unavailable);
 }
-bool FullscreenDevice::draw_instances(const InstanceDraw&) {
-    return refuse(unavailable);
-}
 bool FullscreenDevice::draw_casters(const CasterDraw&) {
-    return refuse(unavailable);
-}
-bool FullscreenDevice::draw_impostors(const ImpostorDraw&) {
     return refuse(unavailable);
 }
 } // namespace Luminumbra::Rendering::Rhi::DiligentBackend

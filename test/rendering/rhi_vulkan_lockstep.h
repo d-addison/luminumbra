@@ -6,6 +6,7 @@
 #include "luminumbra_client/rendering/rhi/AtlasBake.h"
 #include "luminumbra_client/rendering/rhi/Compute.h"
 #include "luminumbra_client/rendering/rhi/FoliageDraw.h"
+#include "luminumbra_client/rendering/rhi/GBufferDraw.h"
 #include "luminumbra_client/rendering/rhi/GlassDraw.h"
 #include "luminumbra_client/rendering/rhi/ParticleDraw.h"
 #include "luminumbra_client/rendering/rhi/WaterDraw.h"
@@ -69,6 +70,15 @@ protected:
 
     std::size_t compared() const {
         return compared_;
+    }
+    std::size_t skinned() const {
+        return skinned_;
+    }
+    std::size_t instanced() const {
+        return instanced_;
+    }
+    std::size_t impostors() const {
+        return impostors_;
     }
 
 private:
@@ -495,31 +505,118 @@ private:
     Rhi::BakedAtlas bake_atlas(const Rhi::AtlasBake& command, std::string& error) override {
         return on_opengl([&](auto& encoder) { return encoder.bake_atlas(command, error); });
     }
+    // The images of the scene, in the order the shaders write them.
+    std::vector<Rhi::TextureHandle> mirror_gbuffer(const Rhi::GBufferBegin& stage) {
+        std::vector<Rhi::TextureHandle> written;
+        for (const auto* key : {"gbuffer_position",
+                                "gbuffer_normal",
+                                "gbuffer_albedo",
+                                "gbuffer_material",
+                                "gbuffer_motion",
+                                "gbuffer_depth",
+                                "gbuffer_authored"}) {
+            const auto image = stage.resources.texture(key);
+            if (!image)
+                continue;
+            mirror_image(image, key);
+            written.push_back(image);
+        }
+        for (const auto image : {stage.samples.material,
+                                 stage.samples.terrain,
+                                 stage.samples.normals,
+                                 stage.samples.skin,
+                                 stage.samples.roughness})
+            mirror_image(image, "Lockstep scene input");
+        return written;
+    }
+    std::vector<Rhi::TextureHandle> mirror_gbuffer(const Rhi::GBufferProgram& pipeline) {
+        EXPECT_TRUE(mirror_program(pipeline.program));
+        for (const auto image :
+             {pipeline.models.albedo, pipeline.models.normal, pipeline.models.surface})
+            mirror_image(image, "Lockstep model input");
+        return mirror_gbuffer(pipeline.stage);
+    }
+    template<class Run>
+    bool compare_gbuffer(const std::vector<Rhi::TextureHandle>& written,
+                         const std::string& label,
+                         const Run& run) {
+        const auto [accepted, same] = on_both(run);
+        expect_outcome(same, accepted);
+        if (accepted && same)
+            for (std::size_t i = 0; i < written.size(); ++i)
+                compare_image(
+                    written[i], image_tolerance, label + " scene image " + std::to_string(i));
+        return accepted;
+    }
+
     bool begin_gbuffer(const Rhi::GBufferBegin& command) override {
-        return on_opengl([&](auto& encoder) { return encoder.begin_gbuffer(command); });
+        begin_command();
+        const auto label = "scene begin " + std::to_string(compared_);
+        SCOPED_TRACE(label);
+        return compare_gbuffer(mirror_gbuffer(command), label, [&](auto& encoder) {
+            return encoder.begin_gbuffer(command);
+        });
     }
     bool bind_gbuffer(const Rhi::GBufferProgram& command) override {
-        return on_opengl([&](auto& encoder) { return encoder.bind_gbuffer(command); });
+        begin_command();
+        const auto label = "scene program " + std::to_string(compared_);
+        SCOPED_TRACE(label);
+        mirror_gbuffer(command);
+        const auto [accepted, same] =
+            on_both([&](auto& encoder) { return encoder.bind_gbuffer(command); });
+        expect_outcome(same, accepted);
+        return accepted;
     }
     bool draw_skinned(const Rhi::SkinnedDraw& command) override {
-        return on_opengl([&](auto& encoder) { return encoder.draw_skinned(command); });
+        begin_command();
+        const auto label = "skinned " + std::to_string(compared_);
+        SCOPED_TRACE(label);
+        const auto written = mirror_gbuffer(command.pipeline);
+        if (command.geometry)
+            mirror_runtime_mesh(command.geometry);
+        if (const auto history = Resources::palette_history(command.pipeline.stage.resources)) {
+            EXPECT_TRUE(draws->bind_palette_history(buffer_bytes(history, 0)));
+        }
+        ++skinned_;
+        return compare_gbuffer(
+            written, label, [&](auto& encoder) { return encoder.draw_skinned(command); });
     }
+    // The buffers of an indirect draw come from the culling pass, which runs on both.
+    bool draw_instances(const Rhi::InstanceDraw& command) override {
+        begin_command();
+        const auto label = "instances " + std::to_string(compared_);
+        SCOPED_TRACE(label);
+        const auto written = mirror_gbuffer(command.pipeline);
+        if (command.batch.geometry)
+            mirror_runtime_mesh(command.batch.geometry);
+        ++instanced_;
+        return compare_gbuffer(
+            written, label, [&](auto& encoder) { return encoder.draw_instances(command); });
+    }
+    bool draw_impostors(const Rhi::ImpostorDraw& command) override {
+        begin_command();
+        const auto label = "impostors " + std::to_string(compared_);
+        SCOPED_TRACE(label);
+        EXPECT_TRUE(mirror_program(command.program));
+        const auto written = mirror_gbuffer(command.stage);
+        mirror_image(command.images.albedo, "Lockstep distant color");
+        mirror_image(command.images.normal, "Lockstep distant normal");
+        ++impostors_;
+        return compare_gbuffer(
+            written, label, [&](auto& encoder) { return encoder.draw_impostors(command); });
+    }
+
     bool draw_skinned_caster(const Rhi::SkinnedCasterDraw& command) override {
         return on_opengl([&](auto& encoder) { return encoder.draw_skinned_caster(command); });
     }
-    bool draw_instances(const Rhi::InstanceDraw& command) override {
-        return on_opengl([&](auto& encoder) { return encoder.draw_instances(command); });
-    }
     bool draw_casters(const Rhi::CasterDraw& command) override {
         return on_opengl([&](auto& encoder) { return encoder.draw_casters(command); });
-    }
-    bool draw_impostors(const Rhi::ImpostorDraw& command) override {
-        return on_opengl([&](auto& encoder) { return encoder.draw_impostors(command); });
     }
 
     Rhi::Device* opengl_ = nullptr;
     std::map<std::string, std::string> compute_sources_;
     std::vector<Rhi::ProgramHandle> programs_;
     std::size_t compared_ = 0;
+    std::size_t skinned_ = 0, instanced_ = 0, impostors_ = 0;
 };
 } // namespace VulkanTest

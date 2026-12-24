@@ -88,10 +88,11 @@ protected:
     void mirror_mesh(Rhi::GeometryHandle handle, bool strip = false) {
         mirror_mesh(handle, Resources::name(registry, handle), strip);
     }
-    // A mesh that owns its buffers, with the images it brings along.
+    // A mesh that owns its buffers, with the images it brings along. OpenGL leaves the
+    // instance streams of the last draw on it, which are not part of the mesh.
     void mirror_runtime_mesh(Rhi::GeometryHandle handle) {
         const auto mesh = Resources::mesh_names(handle);
-        ASSERT_NO_FATAL_FAILURE(mirror_mesh(handle, mesh.vao, false));
+        ASSERT_NO_FATAL_FAILURE(mirror_mesh(handle, mesh.vao, false, false));
         const auto base = tracked(mesh.base), emission = tracked(mesh.emission);
         mirror_image(base, "Lockstep base map");
         mirror_image(emission, "Lockstep emission map");
@@ -105,7 +106,7 @@ protected:
         mirror_image(copy, "Lockstep shared depth");
         ASSERT_TRUE(draws->bind_depth(handle, copy));
     }
-    void mirror_mesh(Rhi::GeometryHandle handle, GLuint name, bool strip) {
+    void mirror_mesh(Rhi::GeometryHandle handle, GLuint name, bool strip, bool instances = true) {
         ASSERT_NE(name, 0u);
         GLint before = 0, elements = 0, limit = 0;
         glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &before);
@@ -124,6 +125,8 @@ protected:
             };
             if (!attribute(GL_VERTEX_ATTRIB_ARRAY_ENABLED))
                 continue;
+            if (!instances && attribute(GL_VERTEX_ATTRIB_ARRAY_DIVISOR))
+                continue;
             const auto binding = static_cast<GLuint>(attribute(GL_VERTEX_ATTRIB_BINDING));
             auto slot =
                 static_cast<std::size_t>(std::ranges::find(bindings, binding) - bindings.begin());
@@ -138,14 +141,12 @@ protected:
                 contents.push_back(buffer_bytes(static_cast<GLuint>(buffer), offset));
                 layout.slots.push_back({static_cast<std::uint32_t>(stride), divisor != 0});
             }
-            const auto type = attribute(GL_VERTEX_ATTRIB_ARRAY_TYPE);
-            EXPECT_EQ(type, GL_FLOAT) << "attribute " << index;
             layout.attributes.push_back(
                 {index,
                  static_cast<std::uint32_t>(slot),
                  static_cast<std::uint32_t>(attribute(GL_VERTEX_ATTRIB_ARRAY_SIZE)),
-                 Diligent::VT_FLOAT32,
-                 false,
+                 value_type(attribute(GL_VERTEX_ATTRIB_ARRAY_TYPE)),
+                 attribute(GL_VERTEX_ATTRIB_ARRAY_NORMALIZED) != 0,
                  static_cast<std::uint32_t>(attribute(GL_VERTEX_ATTRIB_RELATIVE_OFFSET))});
         }
         glBindVertexArray(static_cast<GLuint>(before));
@@ -160,7 +161,15 @@ protected:
     }
 
     void compare_image(Rhi::TextureHandle handle, float tolerance, const std::string& what) {
-        expect_same(vulkan_values(handle), gl_values(handle), tolerance, what.c_str());
+        auto actual = vulkan_values(handle), expected = gl_values(handle);
+        // The fourth value of a three-channel image only exists on Vulkan.
+        GLint internal = 0;
+        glGetTextureLevelParameteriv(gl_name(handle), 0, GL_TEXTURE_INTERNAL_FORMAT, &internal);
+        if (internal == GL_RGB16F || internal == GL_RGB32F || internal == GL_RGB8)
+            for (auto* values : {&actual, &expected})
+                for (std::size_t i = 3; i < values->size(); i += 4)
+                    (*values)[i] = 0;
+        expect_same(actual, expected, tolerance, what.c_str());
     }
 
     static std::vector<std::byte> buffer_bytes(GLuint name, GLint64 offset) {
@@ -174,6 +183,20 @@ protected:
     }
 
 private:
+    static Diligent::VALUE_TYPE value_type(GLint type) {
+        switch (type) {
+            case GL_FLOAT:
+                return Diligent::VT_FLOAT32;
+            case GL_UNSIGNED_BYTE:
+                return Diligent::VT_UINT8;
+            case GL_UNSIGNED_INT:
+                return Diligent::VT_UINT32;
+            default:
+                ADD_FAILURE() << "no mirror for vertex type " << type;
+                return Diligent::VT_FLOAT32;
+        }
+    }
+
     // A handle for an attachment, which often has none that a test can reach.
     Rhi::TextureHandle attachment(GLuint framebuffer_name, GLenum point) {
         GLint type = 0, found = 0;

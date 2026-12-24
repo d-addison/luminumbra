@@ -69,6 +69,7 @@ struct VertexInput {
     std::string name;
     std::string type;
     std::uint32_t location = 0;
+    std::uint32_t slots = 1; // A matrix or an array takes several locations in a row.
 };
 
 struct VulkanProgram {

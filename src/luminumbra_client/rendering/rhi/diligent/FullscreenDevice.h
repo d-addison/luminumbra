@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace Luminumbra::Rendering::Rhi {
@@ -52,7 +53,8 @@ struct VertexLayout {
 // one generation, so a reloaded program or recreated image must be tied again.
 //
 // Every fullscreen state is implemented except those that need a window. So are
-// compute, water, waterfalls, particles and glass, except glass from a static scene.
+// compute, water, waterfalls, particles, glass, except glass from a static scene, and
+// the props, animated bodies and distant trees of the scene.
 // Anything else is refused before a command is recorded, and last_refusal() says why.
 class FullscreenDevice final : public Device, private CommandEncoder, private UniformReceiver {
 public:
@@ -89,6 +91,9 @@ public:
                    std::span<const std::uint32_t> indices = {});
     // The images a mesh brings along. The mesh must be tied first; either may be empty.
     bool bind_mesh_maps(GeometryHandle handle, TextureHandle base, TextureHandle emission);
+    // The joint matrices kept from the frame before, the whole buffer. A skinned draw
+    // finds its own by the offset that the registry remembers.
+    bool bind_palette_history(std::span<const std::byte> matrices);
     // The billboards of one ring slot. Both spans are equally long.
     bool write_particles(GeometryHandle handle,
                          std::size_t ring,
@@ -140,14 +145,18 @@ private:
     enum class Cull {
         None,
         Back,
-        BackMirrored
+        BackMirrored,
+        Front
     };
+    // Six for the scene, one more for its diagnostics.
+    static constexpr std::size_t max_outputs = 7;
     // Fixed state, and the key of a pipeline together with the program.
     struct State {
-        std::array<Diligent::TEXTURE_FORMAT, 3> formats{};
+        std::array<Diligent::TEXTURE_FORMAT, max_outputs> formats{};
         Diligent::TEXTURE_FORMAT depth_format{};
-        std::array<Blending, 3> blending{};
+        std::array<Blending, max_outputs> blending{};
         DepthTest depth_test = DepthTest::None;
+        bool depth_write = false;
         int depth_bias = 0; // For the slope and the constant alike.
         Cull cull = Cull::None;
         VertexLayout layout; // Without slots the program makes its own vertices.
@@ -178,15 +187,30 @@ private:
     // One draw or copy with nothing left to decide. Recording it cannot fail.
     struct Step {
         State state;
-        std::array<Diligent::ITexture*, 3> outputs{};
+        std::array<Diligent::ITexture*, max_outputs> outputs{};
         Diligent::ITexture* depth = nullptr;
-        std::array<const float*, 3> clears{};
+        std::array<const float*, max_outputs> clears{};
         bool clear_depth = false;
         float furthest_depth = 1;
         Extent extent{};
         std::vector<Diligent::IBuffer*> vertices;
         Diligent::IBuffer* indices = nullptr;
         std::uint32_t count = 0, first = 0, instances = 1;
+        // Commands made on the GPU. They replace the three numbers above.
+        struct Indirect {
+            Diligent::IBuffer* commands = nullptr;
+            Diligent::IBuffer* counts = nullptr; // Null draws every command there is room for.
+            std::uint64_t offset = 0, count_offset = 0;
+            std::uint32_t capacity = 0;
+        } indirect;
+        // What the storage blocks of the program read, by OpenGL binding. A block that
+        // is left out reads zeros.
+        std::vector<std::pair<std::uint32_t, Diligent::IBuffer*>> storage;
+        // OpenGL gives (0, 0, 0, 1) to an attribute that a mesh lacks. A pass that relies
+        // on it says so. Elsewhere a missing attribute is a mistake.
+        bool fill_attributes = false;
+        // Data made for this draw alone.
+        std::vector<Ref<Diligent::IBuffer>> owned;
         // Filled in by prepare().
         Diligent::IPipelineState* pipeline = nullptr;
         Ref<Diligent::IShaderResourceBinding> resources;
@@ -221,6 +245,24 @@ private:
     static constexpr std::uint32_t dome_vertices = 36;
 
     bool refuse(std::string reason);
+    // Runs a plan with this device current. If it fails, the program keeps its values.
+    template<class Plan>
+    bool run(Program& program, const Plan& plan) {
+        const auto kept = program.values;
+        parameter_error_.clear();
+        const DeviceScope scope(*this);
+        Steps steps;
+        if (!plan(steps) || (!parameter_error_.empty() && !refuse(parameter_error_))) {
+            program.values = kept;
+            return false;
+        }
+        record(steps);
+        return true;
+    }
+    // Gives the step a buffer of its own. Null if it cannot be made.
+    Diligent::IBuffer*
+    own(Step& step, std::span<const std::byte> bytes, Diligent::BIND_FLAGS use, const char* label);
+    bool fill_attributes(const Program& program, Step& step);
     // Draws the whole of a mesh, which the caller may then shorten.
     static void use(const Geometry& geometry, Step& step);
     bool link(Program& program, std::string& error);
@@ -270,6 +312,12 @@ private:
     bool plan_glass_meshes(
         const GlassAccum& draw, Program& program, const Views& views, Step& next, Steps& steps);
     bool plan_glass_resolve(const GlassResolve& draw, Program& program, Steps& steps);
+    bool gbuffer_step(const GBufferBegin& stage, Step& step);
+    bool gbuffer_views(const GBufferProgram& command, const Program& program, Views& views);
+    bool plan_instances(const InstanceDraw& draw, Program& program, Steps& steps);
+    bool plan_indirect(const InstanceDraw& draw, Step step, Steps& steps, Program&, const Views&);
+    bool plan_skinned(const SkinnedDraw& draw, Program& program, Steps& steps);
+    bool plan_impostors(const ImpostorDraw& draw, Program& program, Steps& steps);
     void record(const Steps& steps);
 
     bool draw(const Draw& draw) override;
@@ -304,6 +352,8 @@ private:
     std::vector<Particles> particles_;
     std::vector<Depth> depths_;
     std::vector<GlassImages> glass_;
+    Ref<Diligent::IBuffer> default_attributes_, zeros_; // Built on first use.
+    std::vector<std::byte> palette_history_;
     Program scaled_copy_; // Built on first use.
     std::string parameter_error_;
     std::string refusal_;
