@@ -2072,11 +2072,17 @@ class SimulationCollisionWiring(unittest.TestCase):
         self.assertEqual(client.count("PhysicsSystem::kInvalidAvatar"), 2)
         self.assertEqual(attachment.count("create_avatar_character("), 1)
         self.assertEqual(attachment.count("PhysicsSystem::kInvalidAvatar"), 1)
-        player = (ROOT / "src/luminumbra_client/player/PlayerController.cpp").read_text(
+        # The body session owns the player. A refused spawn must reach the caller,
+        # and the caller must leave instead of running without a player.
+        self.assertFalse(list((ROOT / "src").rglob("PlayerController.*")))
+        session = (ROOT / "src/luminumbra_client/app/LocalBodySession.cpp").read_text(
             encoding="utf-8")
-        self.assertEqual(player.count("create_player_controller("), 3)
-        self.assertEqual(len(re.findall(r"m_hasInitializedPhysicsPlayer\s*=\s*"
-                                       r"m_physicsSystem->create_player_controller", player)), 3)
+        create = function(session, "LocalBodySession::Create(")
+        self.assertRegex(create, r"if \(!player->Join\([^;]*\)\s*return (nullptr|\{\});")
+        created = client.index("g_localPlayer = LocalBodySession::Create(")
+        refused = client[client.index("} else {", created):][:600]
+        self.assertIn("The player could not enter the world", refused)
+        self.assertIn("glfwSetWindowShouldClose(", refused)
         roster = (ROOT / "src/luminumbra_server/ServerWorldRunner.cpp").read_text(encoding="utf-8")
         boot = function(roster, "bool ServerWorldRunner::Boot(")
         self.assertLess(boot.index("m_config.avatar_count > static_cast<int>(Systems::PhysicsSystem::kSimulationOwnerBudget)"),

@@ -58,7 +58,7 @@ GAME_PATTERNS = (
     "src/luminumbra_common/world/GameSession.*",
     "src/luminumbra_common/world/PlayerAvatar.*",
     "src/luminumbra_client/WorldDressing.*",
-    "src/luminumbra_client/player/PlayerController.*",
+    "src/luminumbra_client/app/LocalBodySession.*",
     *("src/luminumbra_client/app/" + name + "*" for name in (
         "BushFoliage", "CaveFlourishes", "CreatureBodyAttachment", "FarmSpeciesCache",
         "GameAssets", "MenuScreens", "PhotoEnvironment", "ProcgenPalettes")),

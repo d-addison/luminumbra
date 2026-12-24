@@ -75,8 +75,7 @@ def body_of(text, signature):
 def host_errors(files):
     """Return each host writer that is new, missing or has lost its guard."""
     errors = []
-    found = {key: count for key, count in writers(files).items()
-             if not key[0].startswith("luminumbra_client/")}
+    found = dict(writers(files))
     if found != HOST_WRITERS:
         errors.append(f"host writer inventory: {sorted(found.items())}")
     if steppers(files) != STEPPERS:
@@ -118,6 +117,12 @@ class Writers(unittest.TestCase):
         self.assertTrue(self.mutated(
             SESSION, "m_physicsSystem->update(fixed_dt);",
             "m_physicsSystem->update(fixed_dt); m_physicsSystem->update_player(a, b, c, d);"))
+
+    def test_a_client_player_writer_is_found(self):
+        client = "luminumbra_client/app/LocalBodySession.cpp"
+        self.assertIn(client, self.files)
+        self.assertTrue(host_errors({
+            **self.files, client: self.files[client] + "void f() { physics->update_player(a); }"}))
 
     def test_a_missing_admission_guard_is_found(self):
         self.assertTrue(self.mutated(SERVER, "if (!m_session || m_config.body_plan)",

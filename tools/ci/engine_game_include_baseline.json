@@ -339,6 +339,11 @@
     [
       "luminumbra_client",
       "src/luminumbra_client/app/LocalBodySession.cpp",
+      "src/luminumbra_client/app/LocalBodySession.h"
+    ],
+    [
+      "luminumbra_client",
+      "src/luminumbra_client/app/LocalBodySession.cpp",
       "src/luminumbra_common/game/BipedRoster.h"
     ],
     [
@@ -443,11 +448,6 @@
     ],
     [
       "luminumbra_client",
-      "src/luminumbra_client/player/PlayerController.cpp",
-      "src/luminumbra_client/player/PlayerController.h"
-    ],
-    [
-      "luminumbra_client",
       "src/luminumbra_client/rendering/CaptureManifestLive.cpp",
       "src/luminumbra_common/world/GameSession.h"
     ],
@@ -540,6 +540,11 @@
       "luminumbra_client_main",
       "src/luminumbra_client/main_client.cpp",
       "src/luminumbra_client/app/GameAssets.h"
+    ],
+    [
+      "luminumbra_client_main",
+      "src/luminumbra_client/main_client.cpp",
+      "src/luminumbra_client/app/LocalBodySession.h"
     ],
     [
       "luminumbra_client_main",
