@@ -21,6 +21,8 @@ struct BrowserKit {
     WorldContentKit manifest;
     std::string pin; // SHA-256 of the pinned manifest.json member.
     std::map<std::string, BrowserLod> lods;
+    // Part id to fragment id to the compiled piece of its fracture GLB.
+    std::map<std::string, std::map<std::string, BrowserLod>> fragments;
     std::uint64_t glbBytes = 0;
     std::uint64_t textureBytes = 0;
 };
@@ -84,6 +86,10 @@ public:
     // refused, or when the compiled generation does not match the pinned GLB.
     [[nodiscard]] std::shared_ptr<const Rendering::StaticDrawSnapshot>
     LoadLod(const std::string& key, const std::string& part, std::size_t level) const;
+    // One piece of a broken prop, in the frame of its fragment. Null when the cache holds no
+    // piece that can be drawn. Throws like LoadLod.
+    [[nodiscard]] std::shared_ptr<const Rendering::StaticDrawSnapshot> LoadFragment(
+        const std::string& key, const std::string& part, const std::string& fragment) const;
     void Select(const std::string& key,
                 const std::string& part,
                 std::size_t level = 0,

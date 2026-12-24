@@ -223,10 +223,10 @@ const StaticDrawSnapshot* PropDraws::Source(const world::LooseProps& props,
     const auto* shape = kind ? kind->Shape(piece) : nullptr;
     if (!shape)
         return nullptr;
-    if (piece == 0)
-        if (const auto model = models.find(kind->part); model != models.end())
-            return model->second->levels[std::min(at.level, model->second->levels.size() - 1)]
-                .draws.get();
+    const auto model = models.find(piece == 0 ? kind->part : PropPieceModel(kind->part, piece));
+    if (model != models.end())
+        return model->second->levels[std::min(at.level, model->second->levels.size() - 1)]
+            .draws.get();
     const std::pair key{at.kind, static_cast<std::uint64_t>(piece)};
     auto made = m_made.find(key);
     if (made == m_made.end())

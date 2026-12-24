@@ -98,6 +98,16 @@ struct Yard {
             throw std::runtime_error("No such prop");
         return props.CenterOf(*prop);
     }
+    // Blows from right beside it until it is in pieces.
+    void Break(std::uint64_t id) {
+        for (int blow = 0; blow < 60 && props.Find(id); ++blow) {
+            const auto center = Center(id);
+            walkers[0].feet = {center.x, 0, center.z - 1.2};
+            ASSERT_TRUE(props.Strike(walkers[0], center).ok());
+            Tick(60);
+        }
+        ASSERT_FALSE(props.Find(id));
+    }
 };
 
 // --- Hands ---
@@ -147,75 +157,147 @@ TEST(PropUseTest, CommandsNameTheVerbAndTheAim) {
     EXPECT_EQ(PropCommand(PropVerb::Strike, {0, 0, 1}), "prop.strike 0.000 0.000 1.000");
 }
 
-TEST(PropUseTest, ThePromptOffersWhatTheHandsCanDo) {
-    auto heavy = std::make_shared<Luminumbra::World::PropCatalog>(*Kinds());
-    for (auto& kind : heavy->kinds)
-        if (kind.part == "engine_pot")
-            kind.whole.mass_g = 150'000;
-    Yard yard(heavy);
-    const auto crate = yard.Put("engine_crate", 0, 1.5);
-    const auto barrel = yard.Put("engine_barrel", 2, 0);
-    const auto pot = yard.Put("engine_pot", -2, 0);
-    yard.Tick();
-    const auto prompt = [&](std::uint64_t id) {
+class PropPromptTest : public testing::Test {
+protected:
+    static PropKinds WithAHeavyPot() {
+        auto heavy = std::make_shared<Luminumbra::World::PropCatalog>(*Kinds());
+        for (auto& kind : heavy->kinds)
+            if (kind.part == "engine_pot")
+                kind.whole.mass_g = 150'000;
+        return heavy;
+    }
+    Yard yard{WithAHeavyPot()};
+    std::uint64_t crate = yard.Put("engine_crate", 0, 1.5);
+    std::uint64_t barrel = yard.Put("engine_barrel", 2, 0);
+    std::uint64_t pot = yard.Put("engine_pot", -2, 0);
+
+    void SetUp() override {
+        yard.Tick();
+    }
+    std::string LookingAt(std::uint64_t id) const {
         const auto sight = PropInSight(yard.props, kEye, yard.Center(id) - kEye);
         EXPECT_TRUE(sight && sight->id == id);
         return PropPrompt(yard.props, yard.props.HeldBy(1), sight, kKeys);
-    };
-    const auto has = [](const std::string& text, const char* part) {
+    }
+    static bool Has(const std::string& text, const char* part) {
         return text.find(part) != std::string::npos;
-    };
-    EXPECT_TRUE(has(prompt(crate), "<strong>F</strong> pick up the crate"));
-    EXPECT_TRUE(has(prompt(crate), "<strong>O</strong> hit"));
-    EXPECT_TRUE(has(prompt(barrel), "drag the barrel"));
-    EXPECT_TRUE(has(prompt(pot), "Too heavy to move."));
-    EXPECT_FALSE(has(prompt(pot), "<strong>F</strong>"));
-    EXPECT_EQ(PropPrompt(yard.props, std::nullopt, std::nullopt, kKeys), "");
+    }
+};
 
+TEST_F(PropPromptTest, OffersWhatTheHandsCanDo) {
+    EXPECT_TRUE(Has(LookingAt(crate), "<strong>F</strong> pick up the crate"));
+    EXPECT_TRUE(Has(LookingAt(crate), "<strong>O</strong> hit"));
+    EXPECT_TRUE(Has(LookingAt(barrel), "drag the barrel"));
+}
+
+TEST_F(PropPromptTest, SaysWhatIsTooHeavyAndNothingAboutNothing) {
+    EXPECT_TRUE(Has(LookingAt(pot), "Too heavy to move."));
+    EXPECT_FALSE(Has(LookingAt(pot), "<strong>F</strong>"));
+    EXPECT_EQ(PropPrompt(yard.props, std::nullopt, std::nullopt, kKeys), "");
+}
+
+TEST_F(PropPromptTest, OffersToPutAHeldPropDown) {
     ASSERT_TRUE(yard.props.PickUp(yard.walkers[0], yard.Center(crate)).ok());
     const auto held = PropPrompt(yard.props, yard.props.HeldBy(1), std::nullopt, kKeys);
-    EXPECT_TRUE(has(held, "set down the crate"));
-    EXPECT_TRUE(has(held, "<strong>3</strong> throw"));
+    EXPECT_TRUE(Has(held, "set down the crate"));
+    EXPECT_TRUE(Has(held, "<strong>3</strong> throw"));
     EXPECT_FALSE(
-        has(PropPrompt(yard.props, yard.props.HeldBy(1), std::nullopt, {.take = "F"}), "throw"))
+        Has(PropPrompt(yard.props, yard.props.HeldBy(1), std::nullopt, {.take = "F"}), "throw"))
         << "a key that does nothing here";
 }
 
 // --- Drawing ---
 
-TEST(PropDrawsTest, PropsNearTheEyeAreDrawnAndOnlyMovementMakesNewDraws) {
+class PropDrawsTest : public testing::Test {
+protected:
     Yard yard;
-    const auto crate = yard.Put("engine_crate", 0, 1.5);
-    yard.Put("engine_barrel", 5, 5);
-    yard.Put("engine_pot", -5, 5);
-    yard.Tick();
     PropDraws draws;
-    const auto frame = [&](const glm::vec3& eye) {
+    std::uint64_t crate = yard.Put("engine_crate", 0, 1.5);
+
+    void SetUp() override {
+        yard.Put("engine_barrel", 5, 5);
+        yard.Put("engine_pot", -5, 5);
+        yard.Tick();
+    }
+    auto Frame(const glm::vec3& eye = glm::vec3(kEye)) {
         return draws.Frame(yard.props, {}, eye, yard.tick, 1.0);
-    };
-    const auto first = frame(glm::vec3(kEye));
+    }
+};
+
+TEST_F(PropDrawsTest, PropsNearTheEyeAreDrawn) {
+    const auto first = Frame();
     ASSERT_TRUE(first);
     EXPECT_GE(first->draws.size(), 3u);
-    for (const auto& draw : first->draws) {
-        ASSERT_TRUE(draw.mesh);
-        EXPECT_FALSE(draw.mesh->indices.empty());
-    }
+    EXPECT_TRUE(std::ranges::all_of(
+        first->draws, [](const auto& draw) { return draw.mesh && !draw.mesh->indices.empty(); }));
+    EXPECT_FALSE(Frame({500, 0, 0})) << "too far away to be seen";
+    draws.Clear();
+    EXPECT_FALSE(draws.AddTo(nullptr));
+}
+
+TEST_F(PropDrawsTest, OnlyMovementMakesNewDraws) {
+    const auto first = Frame();
+    ASSERT_TRUE(first);
     yard.Tick();
-    EXPECT_EQ(frame(glm::vec3(kEye)), first) << "nothing moved";
+    EXPECT_EQ(Frame(), first) << "nothing moved";
     EXPECT_EQ(draws.AddTo(nullptr), first);
 
     ASSERT_TRUE(yard.props.PickUp(yard.walkers[0], yard.Center(crate)).ok());
     yard.Tick(10);
-    EXPECT_EQ(frame(glm::vec3(kEye)), first) << "the way to the new tick begins at the old one";
-    const auto moved = frame(glm::vec3(kEye));
+    EXPECT_EQ(Frame(), first) << "the way to the new tick begins at the old one";
+}
+
+TEST_F(PropDrawsTest, AMovedPropMakesALaterRevision) {
+    const auto first = Frame();
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(yard.props.PickUp(yard.walkers[0], yard.Center(crate)).ok());
+    yard.Tick(10);
+    Frame();
+    const auto moved = Frame();
     ASSERT_TRUE(moved);
     EXPECT_NE(moved, first);
     EXPECT_GT(moved->revision, first->revision);
     EXPECT_EQ(moved->draws.size(), first->draws.size());
+}
 
-    EXPECT_FALSE(frame({500, 0, 0})) << "too far away to be seen";
-    draws.Clear();
-    EXPECT_FALSE(draws.AddTo(nullptr));
+TEST_F(PropDrawsTest, APieceShowsTheKitsMeshAndABoxWithoutOne) {
+    ASSERT_NO_FATAL_FAILURE(yard.Break(crate));
+    const auto* kind = yard.props.Kinds()->Find(PropKindKey("engine_crate"));
+    ASSERT_TRUE(kind);
+    const auto pieces = kind->pieces.size();
+    ASSERT_GT(pieces, 1u);
+
+    // The kit has a mesh for the first piece only.
+    auto mesh = std::make_shared<Luminumbra::Rendering::StaticMesh>();
+    mesh->identity = "kit/board";
+    mesh->vertices = {{{0, 0, 0}, {0, 0, 1}, {0, 0}},
+                      {{1, 0, 0}, {0, 0, 1}, {1, 0}},
+                      {{0, 1, 0}, {0, 0, 1}, {0, 1}}};
+    mesh->indices = {0, 1, 2};
+    mesh->bounds.maximum = {1, 1, 0};
+    Luminumbra::Rendering::StaticDraw board;
+    board.key.node_id = "board";
+    board.mesh = mesh;
+    board.material = std::make_shared<Luminumbra::Rendering::StaticMaterial>();
+    Luminumbra::Rendering::StaticDrawSnapshot part;
+    part.draws.push_back(board);
+    const auto name = PropPieceModel("engine_crate", 1);
+    const PropDraws::Models models{
+        {name,
+         Luminumbra::Rendering::KitModel::Make(
+             name,
+             {std::make_shared<const Luminumbra::Rendering::StaticDrawSnapshot>(part)},
+             {0.0f})}};
+    const auto frame = draws.Frame(yard.props, models, glm::vec3(kEye), yard.tick, 1.0);
+    ASSERT_TRUE(frame);
+    std::size_t boards = 0, boxes = 0;
+    for (const auto& draw : frame->draws) {
+        boards += draw.mesh->identity == "kit/board";
+        boxes +=
+            draw.mesh->identity.starts_with("prop/made/prop_" + std::to_string(kind->key) + "_");
+    }
+    EXPECT_EQ(boards, 1u);
+    EXPECT_EQ(boxes, pieces - 1);
 }
 
 // --- Sound ---
@@ -285,13 +367,7 @@ TEST_F(PropSoundsTest, ADraggedBarrelScrapesForAsLongAsItMoves) {
 TEST_F(PropSoundsTest, BlowsCrackThenBreak) {
     const auto crate = yard.Put("engine_crate", 0, 1.2);
     yard.Tick();
-    for (int blow = 0; blow < 60 && yard.props.Find(crate); ++blow) {
-        const auto center = yard.Center(crate);
-        yard.walkers[0].feet = {center.x, 0, center.z - 1.2};
-        ASSERT_TRUE(yard.props.Strike(yard.walkers[0], center).ok());
-        yard.Tick(60);
-    }
-    ASSERT_FALSE(yard.props.Find(crate));
+    ASSERT_NO_FATAL_FAILURE(yard.Break(crate));
     sounds.Play(true, handed, queue);
     ASSERT_EQ(queue.Pending().size(), 2u);
     EXPECT_EQ(queue.Pending()[0].layer, PropAudio::Layer::Crack);

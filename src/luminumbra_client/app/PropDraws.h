@@ -1,7 +1,8 @@
 #pragma once
 
-// Draws the loose props near the eye. A part of an installed kit is drawn with its model.
-// The engine's own props, and the pieces of a broken one, are drawn from their shapes.
+// Draws the loose props near the eye. A part of an installed kit, and each of its pieces, is
+// drawn with its model. The engine's own props, and pieces without a model, are drawn from their
+// shapes.
 
 #include "app/WorldKits.h"
 #include "luminumbra_common/world/LooseProps.h"

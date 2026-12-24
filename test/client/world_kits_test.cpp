@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <set>
 
@@ -529,6 +530,42 @@ TEST_F(WorldKitRefusal, AKitNamesItsLooseProps) {
     Has(props({{"bundle", "rocks-v1"}, {"parts", Json::array()}}), "invalid loose prop list");
     EXPECT_NE(props({{"bundle", "rocks-v1"}, {"parts", Json::array({"cliff"})}}), "");
     EXPECT_NE(props({{"bundle", "other-v1"}, {"parts", Json::array({"boulder"})}}), "");
+}
+
+TEST_F(WorldKitRefusal, ABrokenPropShowsTheKitsOwnPieces) {
+    ASSERT_EQ(RefuseKit([](Json& kit) {
+                  kit["props"] = {{"bundle", "props-v1"}, {"parts", Json::array({"slab"})}};
+              }),
+              "");
+    fs::create_directories(root / "data/common");
+    fs::copy_file(kSource / "data/common/physical_materials.json",
+                  root / "data/common/physical_materials.json",
+                  fs::copy_options::overwrite_existing);
+    const auto kinds = World::InstalledPropKinds(root);
+    ASSERT_TRUE(kinds);
+    const auto& pieces = kinds->kinds.at(0).pieces;
+    ASSERT_EQ(pieces.size(), 4u);
+    const auto models = Load(root).props;
+    EXPECT_EQ(models.size(), 1 + pieces.size());
+    for (std::size_t i = 0; i < pieces.size(); ++i) {
+        const auto name = PropPieceModel("slab", i + 1);
+        ASSERT_TRUE(models.contains(name)) << name;
+        // Around the centre of the body that carries it, and as tall.
+        const auto& model = *models.at(name);
+        EXPECT_NEAR(model.bottom, pieces[i].shape.low.y, 0.01) << name;
+        EXPECT_NEAR(model.height, 2 * pieces[i].shape.solids.at(0).half_extent[1], 0.01) << name;
+    }
+
+    // A pack from before pieces were compiled still loads, and its pieces are boxes.
+    const auto index = pack / "cache/index.json";
+    auto compiled = ReadJson(index);
+    for (auto entry = compiled.begin(); entry != compiled.end();)
+        entry = entry.key().ends_with("/fragments") ? compiled.erase(entry) : std::next(entry);
+    WriteJson(index, compiled);
+    Repin("cache/index.json");
+    const auto older = Load(root).props;
+    EXPECT_EQ(older.size(), 1u);
+    EXPECT_TRUE(older.contains("slab"));
 }
 
 TEST_F(WorldKitRefusal, AMismatchedKitSaysWhatIsWrong) {

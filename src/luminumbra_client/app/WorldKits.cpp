@@ -6,6 +6,7 @@
 #include "core/Log.h"
 #include "luminumbra_common/authoring/KitJson.h"
 #include "luminumbra_common/core/FilesystemPath.h"
+#include "luminumbra_common/destruction/FractureSet.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/StructurePlacement.h"
 #include "rendering/AtlasEmission.h"
@@ -395,6 +396,38 @@ void LoadCaves(const KitBrowser& browser, const Json& role, WorldKitContent& res
     result.caves = std::move(caves);
 }
 
+// The models of the pieces that the kit has compiled meshes for. World::LoadPropKinds counts the
+// same fragments in the same order. PropDraws makes a box for a piece without a model.
+void LoadPieces(const KitBrowser& browser,
+                const std::string& key,
+                const std::string& id,
+                const KitPart& part,
+                std::map<std::string, WorldKitContent::Model>& models) {
+    if (!part.prop->fractureSet)
+        return;
+    std::uint64_t piece = 0;
+    for (const auto& fragment : part.prop->fractureSet->fragments) {
+        if (fragment.stage != Destruction::FragmentStageClass::Break)
+            continue;
+        const auto name = PropPieceModel(id, ++piece);
+        const auto draws = browser.LoadFragment(key, id, fragment.id);
+        if (!draws)
+            continue;
+        auto center = Rendering::kStaticIdentity;
+        for (std::size_t axis = 0; axis < 3; ++axis)
+            center[12 + axis] = -fragment.collider_center_mm[axis] / 1000.0;
+        auto model =
+            Rendering::KitModel::Make(name,
+                                      {Rendering::PlaceStaticDraws(*draws, name, center, 0)},
+                                      {0.0f},
+                                      false,
+                                      Rendering::PropVariationRanges{});
+        const auto over = OverBudget(*model);
+        Require(over.empty(), over);
+        models.emplace(name, std::move(model));
+    }
+}
+
 // Their collision, masses and pieces are read by World::LoadPropKinds.
 void LoadProps(const KitBrowser& browser, const Json& role, WorldKitContent& result) {
     Authoring::KitJson::Fields(role, {"bundle", "parts"});
@@ -402,16 +435,22 @@ void LoadProps(const KitBrowser& browser, const Json& role, WorldKitContent& res
     const auto key = role.at("bundle").get<std::string>();
     const auto parts = role.at("parts").get<std::vector<std::string>>();
     Require(!parts.empty() && parts.size() <= 64, "invalid loose prop list");
-    for (const auto& id : parts)
+    for (const auto& id : parts) {
         Require(result.props.emplace(id, PropModel(browser, kit, key, "loose prop", id, nullptr))
                     .second,
                 "loose prop " + id + " is named twice");
+        LoadPieces(browser, key, id, kit.manifest.parts.at(id), result.props);
+    }
 }
 
 double Unit(std::uint64_t hash) {
     return static_cast<double>(hash >> 40) / 16777216.0;
 }
 } // namespace
+
+std::string PropPieceModel(const std::string& part, std::uint64_t piece) {
+    return part + "#" + std::to_string(piece);
+}
 
 WorldKitContent LoadWorldKits(std::span<const InstalledPack> packs, const fs::path& data) {
     WorldKitContent result;
