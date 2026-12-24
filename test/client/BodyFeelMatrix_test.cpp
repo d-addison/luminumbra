@@ -144,6 +144,7 @@ TEST(BodyAQualification, CourseFeelMatrix) {
                 host.ProcessKeyInput(key, GLFW_PRESS);
                 host.ProcessKeyInput(key, GLFW_RELEASE);
                 direct = Press(direct, 1, verbs::kHandling, verbs::kMelee);
+                direct.edges.back().sector = 1; // forward, as the keyed press sends
             }
             std::optional<BodyIntentV1> keyed;
             ASSERT_TRUE(
