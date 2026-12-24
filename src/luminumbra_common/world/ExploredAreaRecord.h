@@ -30,7 +30,8 @@ struct ChunkColumn {
 class ExploredAreaRecord {
 public:
     static constexpr std::int32_t kRegionColumns = 32;
-    // 192 m, the radius of the saved spawn footprint.
+    // How far around a player land counts as visited, 192 m. The only place this is set: a new
+    // value applies to later visits and leaves columns already recorded alone.
     static constexpr std::int32_t kVisitRadiusColumns = 12;
     static constexpr std::size_t kMaxAreas = 65'536;
 
