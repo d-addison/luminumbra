@@ -19,6 +19,9 @@ struct ServerWorldRunnerConfig;
 // as it is and succeeds. False means the policy was refused.
 [[nodiscard]] bool UseDurableBodies(ServerWorldRunnerConfig& config);
 
+// The same for a world that players can join, hosted or joined. It can be empty.
+[[nodiscard]] bool UseSessionBodies(ServerWorldRunnerConfig& config);
+
 // What a host with this plan offers during body admission.
 [[nodiscard]] Net::BodyWireIdentity BodyIdentityFor(const ServerBodyPlan& plan,
                                                     std::uint32_t rules_revision);

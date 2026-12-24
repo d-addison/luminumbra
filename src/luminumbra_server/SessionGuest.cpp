@@ -1,10 +1,17 @@
 #include "SessionGuest.h"
 
+#include "luminumbra_common/net/BodyPrediction.h"
+
 #include <chrono>
 #include <exception>
 #include <utility>
 
 namespace Luminumbra::Server {
+namespace body = luminumbra::body;
+namespace {
+// Each input repeats earlier commands, so that one lost input does not lose an edge.
+constexpr std::size_t kRepeatedCommands = 3;
+} // namespace
 
 SessionGuest::SessionGuest(ServerWorldRunnerConfig world, std::filesystem::path scratch_parent)
     : m_config(std::move(world))
@@ -132,10 +139,94 @@ Net::JoinWork SessionGuest::Advance(std::uint64_t tick, const std::string& bytes
 void SessionGuest::Poll() {
     if (m_join)
         m_join->Poll();
+    SendInput();
+}
+
+const body::BodyEntry* SessionGuest::body() const {
+    if (!m_world || player() == 0)
+        return nullptr;
+    return m_world->SessionBody(player());
+}
+
+body::IntentCapture* SessionGuest::Input() {
+    const auto* entry = body();
+    if (!entry || phase() != Net::SessionJoinPhase::Active ||
+        entry->ledger.state().session_epoch != epoch()) {
+        m_input.reset();
+        m_wish.reset();
+        return nullptr;
+    }
+    const auto& state = entry->ledger.state();
+    if (!m_input || m_inputSession != state.session_epoch ||
+        m_inputControl != state.control_epoch) {
+        m_input.emplace(state.key,
+                        state.session_epoch,
+                        state.control_epoch,
+                        entry->ledger.verb_support(),
+                        state.ledger.receipt_cursor + 1,
+                        state.ledger.last_command_sequence + 1);
+        m_inputSession = state.session_epoch;
+        m_inputControl = state.control_epoch;
+        m_inputTick = 0;
+        m_sent.clear();
+    }
+    return &*m_input;
 }
 
 bool SessionGuest::Move(float x, float z) {
-    return m_join && m_join->SendInput(ServerWorldRunner::EncodeSessionMove(x, z));
+    if (!Input())
+        return false;
+    m_wish = {x, z};
+    return true;
+}
+
+bool SessionGuest::Act(const body::PollInput& poll) {
+    auto* input = Input();
+    if (!input)
+        return false;
+    m_wish.reset();
+    return input->Capture(poll).refused.empty();
+}
+
+// One command per tick of the world, for the tick after it. The host is already further, and
+// moves the command to its own next tick.
+void SessionGuest::SendInput() {
+    auto* input = Input();
+    if (!input)
+        return;
+    const auto tick = m_world->TickCount();
+    if (tick == m_inputTick)
+        return;
+    m_inputTick = tick;
+    const auto& ledger = body()->ledger;
+    input->NoteReceipts(ledger.history());
+    input->Prune(tick);
+
+    const auto prediction = m_prediction.lock();
+    if (prediction) {
+        body::BodyRegistry group;
+        if (group.Add(*body())) {
+            const auto bytes = Net::EncodeBodyCorrection(
+                group, m_world->Session()->BodyPlan()->policy_epoch, {tick, tick, tick});
+            const bool full = prediction->suspended();
+            (void)prediction->Reconcile(tick, bytes, full);
+            // Several ticks can pass between two polls. Then the prediction starts again.
+            if (!full && prediction->suspended())
+                (void)prediction->Reconcile(tick, bytes, true);
+        }
+    }
+    if (m_wish)
+        (void)input->Capture(
+            ServerWorldRunner::SessionWalk(ledger.state(), (*m_wish)[0], (*m_wish)[1]));
+    const auto sealed = input->Seal(tick + 1, 1);
+    if (sealed.commands.size() != 1)
+        return;
+    if (m_sent.size() == kRepeatedCommands)
+        m_sent.erase(m_sent.begin());
+    m_sent.push_back(sealed.commands.front());
+    (void)m_join->SendInput(ServerWorldRunner::EncodeSessionInput(m_sent));
+    if (prediction)
+        (void)prediction->RecordInput(m_sent.back());
 }
 
 void SessionGuest::Leave() {

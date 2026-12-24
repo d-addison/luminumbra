@@ -5,8 +5,10 @@
 // only needs the ticks it missed.
 
 #include "ServerWorldRunner.h"
+#include "luminumbra_common/body/IntentLedger.h"
 #include "luminumbra_common/net/SessionJoin.h"
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -15,6 +17,7 @@
 #include <optional>
 #include <stop_token>
 #include <string>
+#include <vector>
 
 namespace Luminumbra::Server {
 
@@ -36,9 +39,18 @@ public:
                                Net::SessionJoinClientConfig config = {});
     // Advances the join or the world. Call it more often than the host ticks.
     void Poll();
-    // The movement of the player's avatar, in -1..1. False while it is not active.
+    // Walks the player's body in this direction, -1..1, until the next Move or Act. False
+    // while the player is not active. Poll sends one command per tick of the host.
     bool Move(float x, float z);
-    // Kept over reconnects. Net::SessionJoinClient resets it with every new epoch.
+    // Everything else that a body can do. Axes, pace and held verbs last until the next call.
+    // Look and edges count once. False while the player is not active, or when the body does
+    // not take one of the edges.
+    bool Act(const luminumbra::body::PollInput& poll);
+    // The player's body as of completed_tick(). Null while the player has none.
+    [[nodiscard]] const luminumbra::body::BodyEntry* body() const;
+    // Kept over reconnects. Net::SessionJoinClient resets it with every new epoch. Poll
+    // reconciles it with every state of the player's body and records the sent commands.
+    // Its proxy revision for tick t is {t, t, t}, its profile epoch that of the body plan.
     void BindPrediction(std::weak_ptr<Net::BodyPrediction> prediction);
     // Leaves for good. Keep polling until the phase is Failed.
     void Leave();
@@ -83,6 +95,9 @@ private:
 
     [[nodiscard]] Net::JoinWork Advance(std::uint64_t tick, const std::string& bytes);
     void CancelRestore();
+    // Input for the epochs that the body has now. Null while the player is not active.
+    [[nodiscard]] luminumbra::body::IntentCapture* Input();
+    void SendInput();
 
     ServerWorldRunnerConfig m_config;
     std::filesystem::path m_scratch;
@@ -92,6 +107,12 @@ private:
     std::optional<Restore> m_restore;
     std::unique_ptr<Net::SessionJoinClient> m_join;
     std::weak_ptr<Net::BodyPrediction> m_prediction;
+    std::optional<luminumbra::body::IntentCapture> m_input;
+    std::uint32_t m_inputSession = 0;
+    std::uint32_t m_inputControl = 0;
+    std::uint64_t m_inputTick = 0;
+    std::optional<std::array<float, 2>> m_wish;
+    std::vector<luminumbra::body::BodyIntentV1> m_sent;
     std::string m_error;
     std::uint32_t m_restores = 0;
 };

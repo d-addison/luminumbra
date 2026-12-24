@@ -1,5 +1,6 @@
 // The session side of ServerWorldRunner: hosting players, and following a host.
 
+#include "BalancedBodies.h"
 #include "ServerWorldRunner.h"
 
 #include "luminumbra_common/core/Log.h"
@@ -24,11 +25,10 @@ bool ServerWorldRunner::RefuseSessionConfig() {
     if (!m_config.session_host && !m_config.joins_session)
         return false;
     // Everything here is input that a joining process could not reproduce.
-    if ((m_config.session_host && m_config.joins_session) || m_config.body_plan ||
-        m_config.preset_json_override || m_config.moving_anchor || m_config.water_smoke ||
-        m_config.regional_cadence_workload || m_config.heavy_snapshot ||
-        m_config.simulation_smoke) {
-        m_bootError = "A joinable session cannot run a test workload or body plan";
+    if ((m_config.session_host && m_config.joins_session) || m_config.preset_json_override ||
+        m_config.moving_anchor || m_config.water_smoke || m_config.regional_cadence_workload ||
+        m_config.heavy_snapshot || m_config.simulation_smoke) {
+        m_bootError = "A joinable session cannot run a test workload";
         return true;
     }
     if (m_config.joins_session && (m_config.avatar_count != 0 || !m_config.world_id.empty())) {
@@ -39,6 +39,15 @@ bool ServerWorldRunner::RefuseSessionConfig() {
         (m_config.avatar_count < 0 ||
          static_cast<std::size_t>(m_config.avatar_count) > Net::kMaxSessionPlayers)) {
         m_bootError = "Session avatar count exceeds its bound";
+        return true;
+    }
+    // Every player has a body of the common controller, which all worlds step exactly.
+    if (!m_config.body_plan && !UseSessionBodies(m_config)) {
+        m_bootError = "The body policy of the session was refused";
+        return true;
+    }
+    if (!m_config.body_plan->durable_world || !m_config.body_plan->biped) {
+        m_bootError = "A joinable session needs exact bodies of the common controller";
         return true;
     }
     return false;
@@ -52,7 +61,7 @@ bool ServerWorldRunner::PrepareSession() {
     if (!m_config.session_host && !m_config.joins_session)
         return true;
     m_parts = std::make_shared<SessionParts>();
-    if (!m_parts->players.Register(*m_session)) {
+    if (!m_parts->players.Register(*m_session, m_config.body_plan->biped)) {
         m_bootError = "Session player state refused";
         return false;
     }
@@ -68,6 +77,7 @@ bool ServerWorldRunner::OpenHostSession() {
         m_bootError = "The world does not hold the avatars of the session host";
         return false;
     }
+    SyncSessionOwners();
     m_spawnedAvatarCount = own;
     if (saved != own)
         LUMINUMBRA_CORE_INFO("ServerWorldRunner: removed {} avatar(s) of an earlier session.",
@@ -138,13 +148,25 @@ ServerWorldRunner::SessionCheckpointTrace ServerWorldRunner::SessionCheckpointRe
             report.error};
 }
 
-std::vector<std::uint8_t> ServerWorldRunner::EncodeSessionMove(float x, float z) {
-    return world::EncodeSessionMove(x, z);
+void ServerWorldRunner::SyncSessionOwners() {
+    // Guests are no replication clients of this process. Their ids stay out of the range of
+    // the host's own.
+    constexpr std::uint32_t kGuestClient = 0x80000000u;
+    const auto own = static_cast<std::size_t>(m_config.avatar_count);
+    auto& owners = m_config.body_plan->owners;
+    owners.clear();
+    for (const auto& key : m_session->BodyPlan()->avatars) {
+        const auto index = static_cast<std::uint32_t>(owners.size());
+        owners.push_back({index, index < own ? index : kGuestClient | index, key});
+    }
 }
 
 bool ServerWorldRunner::OpenSessionTick() {
-    if (HostsSession())
-        return m_parts->host->Open();
+    if (HostsSession()) {
+        const bool opened = m_parts->host->Open();
+        SyncSessionOwners();
+        return opened;
+    }
     if (!m_config.joins_session)
         return true;
     // A joined world advances only through ApplySessionTick.
@@ -153,12 +175,27 @@ bool ServerWorldRunner::OpenSessionTick() {
     if (m_sessionRecordApplied)
         return true;
     m_sessionRecordApplied = m_parts->players.Apply(*m_session, m_avatars, *m_sessionRecord);
+    SyncSessionOwners();
     return m_sessionRecordApplied;
 }
 
 void ServerWorldRunner::CloseSessionTick() {
     if (HostsSession())
         m_parts->host->Close();
+}
+
+const luminumbra::body::BodyEntry* ServerWorldRunner::SessionBody(std::uint64_t player) const {
+    return m_session ? m_session->BodyRoster().Find(World::SessionBodyKey(player)) : nullptr;
+}
+
+luminumbra::body::PollInput
+ServerWorldRunner::SessionWalk(const luminumbra::body::BodyState& state, float x, float z) {
+    return world::SessionWalkInput(state, x, z);
+}
+
+std::vector<std::uint8_t>
+ServerWorldRunner::EncodeSessionInput(std::span<const luminumbra::body::BodyIntentV1> commands) {
+    return world::EncodeSessionIntents(commands);
 }
 
 bool ServerWorldRunner::RestoreSession(std::string_view checkpoint,
@@ -178,6 +215,7 @@ bool ServerWorldRunner::RestoreSession(std::string_view checkpoint,
     m_session = m_parts->restored->ReleaseSession();
     m_session->ConfigureOwnerContinuation(
         m_avatars, static_cast<std::uint32_t>(m_avatars.size()), false, false);
+    SyncSessionOwners();
     m_streamingAnchors.reserve(Systems::PhysicsSystem::kMaxRestoredAvatars);
     const auto* continuation = m_session->RestoredOwnerContinuation();
     m_booted = true;
@@ -185,6 +223,8 @@ bool ServerWorldRunner::RestoreSession(std::string_view checkpoint,
         m_bootError = "The checkpoint has no owner state";
         return false;
     }
+    if (!m_parts->players.BindRestored(*m_session, m_bootError))
+        return false;
     m_ownerOrigin = continuation->origin;
     m_ownerAnchor = continuation->anchor;
     m_ownerStreamTick = continuation->stream_tick;

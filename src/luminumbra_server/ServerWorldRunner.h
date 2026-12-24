@@ -223,6 +223,8 @@ struct ServerWorldRunnerConfig {
     // takes effect for the fresh world Boot() creates. A loaded ledger must match an explicit
     // override; empty restores persisted settings, or defaults when no ledger exists.
     std::optional<Luminumbra::world::RegionSchedulerConfig> region_scheduler;
+    // Sessions that players can join use the Balanced plan when this is empty, and refuse a
+    // plan without exact bodies of the common controller.
     std::optional<ServerBodyPlan> body_plan;
     // Hosts a session that players can join while the world runs. The roster of a saved
     // world is cut to avatar_count: guests of an earlier host process have no membership.
@@ -381,8 +383,13 @@ public:
     [[nodiscard]] SessionCheckpointTrace SessionCheckpointReport() const;
     // Host: called with the hash of every tick that joined worlds verify. Set it after Boot.
     std::function<void(std::uint64_t tick, std::uint64_t hash)> on_session_hash;
-    // Joining side: the input of its player for one tick.
-    [[nodiscard]] static std::vector<std::uint8_t> EncodeSessionMove(float x, float z);
+    // For the joining side: the body of this player, its walk in -1..1, and the input that
+    // carries its newest commands. Null or empty when there is none.
+    [[nodiscard]] const luminumbra::body::BodyEntry* SessionBody(std::uint64_t player) const;
+    [[nodiscard]] static luminumbra::body::PollInput
+    SessionWalk(const luminumbra::body::BodyState& state, float x, float z);
+    [[nodiscard]] static std::vector<std::uint8_t>
+    EncodeSessionInput(std::span<const luminumbra::body::BodyIntentV1> commands);
     // Joining side: continues the host's world from its checkpoint. After false the runner
     // is of no more use. scratch_parent must exist.
     [[nodiscard]] bool RestoreSession(std::string_view checkpoint,
@@ -592,6 +599,8 @@ private:
     bool RefuseSessionConfig();
     bool PrepareSession();
     bool OpenHostSession();
+    // Names the owner of every body again, after players came or went.
+    void SyncSessionOwners();
     // Ends hosting before m_session goes.
     void StopHostSession();
     [[nodiscard]] bool HostsSession() const;
