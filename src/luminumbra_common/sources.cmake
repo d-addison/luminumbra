@@ -229,7 +229,9 @@ set(COMMON_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/world/FarFrozenObservation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/ActiveRegionLedger.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/GroundObjectStore.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/DrinkingPlaces.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/RegionPopulator.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/WildlifeGround.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/SimulationTerrain.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/WaterShare.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/WaterfallSites.cpp

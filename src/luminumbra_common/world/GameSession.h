@@ -93,6 +93,8 @@ class LuaState;
 namespace luminumbra::ai {
 class ScentField;
 class DistantPolicy;
+struct NearWater;
+using FindWater = std::function<std::optional<NearWater>(float x, float z)>;
 class CreatureSpeciesRegistry; // per-world species definition table
 } // namespace luminumbra::ai
 
@@ -125,6 +127,7 @@ struct WeatherEventState; //  (): the epoch-schedule POD (WeatherEventSystem.h)
 
 namespace Luminumbra::world {
 
+class DrinkingPlaces;
 class RegionConsumerGate;
 
 struct OwnerContinuationOptions {
@@ -1399,16 +1402,24 @@ private:
             SyncCreatureRegions();
     }
     void PopulateActiveRegions();
+    // Finds the generated water of a regional world. Empty in any other world.
+    luminumbra::ai::FindWater GeneratedWaterFinder();
     void EnterCoarseSimulation(entt::entity entity);
     void AdvanceCreatureRegions();
     std::vector<Vec3> CreatureCollisionCandidates() const;
     std::vector<entt::entity>
     PrepareCreatureControllers(const luminumbra::ai::CreatureTickAdmission& admission);
-    using CreatureCounts = std::map<RegionKey, std::size_t>;
+    // Counts of one tick, each taken when an animal first crosses a border of its kind.
+    struct CreatureCounts {
+        std::map<RegionKey, std::size_t> regions;
+        std::optional<luminumbra::ai::DistantPopulation> squares;
+    };
+    std::set<entt::entity> CrowdedOutCreatures(std::span<const Vec3> anchors) const;
+    bool MayRoam(entt::entity entity, const Vec3& from, const Vec3& to, CreatureCounts& counts);
     bool MoveCreature(entt::entity entity, const Vec3& proposed, CreatureCounts& counts);
     void StepCreatureControllers(std::span<const entt::entity> controllers, CreatureCounts& counts);
     // Death test shared with the decomposition stage; defined where the game-owned header lives.
-    bool CreatureIsDead(entt::entity entity);
+    bool CreatureIsDead(entt::entity entity) const;
     // Advances persistent creature regions when any are owned; returns whether they are.
     bool AdvancePersistentCreatureRegions() {
         const bool persistent = m_activeRegionsEnabled && !m_creatureOwners.empty();
@@ -1416,17 +1427,7 @@ private:
             AdvanceCreatureRegions();
         return persistent;
     }
-    void AdvanceCoarseCreatures(luminumbra::ai::CreatureTickAdmission& admission) {
-        luminumbra::ai::StepCoarseCreatures(m_registry,
-                                            admission,
-                                            *m_distantPolicy,
-                                            *m_speciesTable,
-                                            m_reproductionTuning,
-                                            m_activeRegionLedger,
-                                            m_numericSeed,
-                                            m_jobSystem,
-                                            m_regionCompletedWork);
-    }
+    void AdvanceCoarseCreatures(luminumbra::ai::CreatureTickAdmission& admission);
     // Collects controller continuations only while persistent regions are owned.
     std::vector<entt::entity>
     PrepareCreatureControllersWhen(bool persistent,
@@ -1617,6 +1618,7 @@ private:
         luminumbra::core::SimulationClock::kCanonicalTickRateHz, 2u};
     luminumbra::simulation::OrderedEventBus m_simulationEventBus;
     std::shared_ptr<Systems::SHIELD_WorldSystem> m_worldSystem;
+    std::unique_ptr<DrinkingPlaces> m_drinkingPlaces; // derived from the terrain, never saved
     std::unique_ptr<Systems::WaterSystem> m_waterSystem;
     std::unique_ptr<Systems::WindFieldSystem> m_windFieldSystem;
     std::unique_ptr<Systems::WeatherSystem> m_weatherSystem;

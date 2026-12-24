@@ -24,6 +24,7 @@ protected:
     TestSupport::SpeciesIdentityFixture fixture;
     JobSystem jobs;
     GameSession session;
+    unsigned square = 0; // animals allowed in one 64 m square; none authored at zero
 
     void Configure(GameSession& game) {
         game.SetRootPath(fixture.Root().string());
@@ -43,13 +44,20 @@ protected:
                                    {"promote_distance_m", 512u},
                                    {"lifespan_cadences", 120u},
                                    {"reproduce_cadences", 5u}};
-        std::ofstream(path) << nlohmann::json{
-            {"schema", A::DistantPolicy::kSchema},
-            {"creature_species", {{"deer", rules}, {"elk", rules}}},
-            {"population",
-             {{"max_creatures", caps.max_creatures},
-              {"max_per_species", caps.max_per_species},
-              {"max_per_region", caps.max_per_region}}}};
+        nlohmann::json policy{{"schema", A::DistantPolicy::kSchema},
+                              {"creature_species", {{"deer", rules}, {"elk", rules}}},
+                              {"population",
+                               {{"max_creatures", caps.max_creatures},
+                                {"max_per_species", caps.max_per_species},
+                                {"max_per_region", caps.max_per_region}}}};
+        if (square != 0)
+            policy["population"]["bounds"] = {{"player_distance_m", 0},
+                                              {"predator_distance_m", 0},
+                                              {"animals_per_square", square},
+                                              {"predators_per_square", 1},
+                                              {"active_near_player", caps.max_creatures},
+                                              {"generalists", {"deer", "elk"}}};
+        std::ofstream(path) << policy;
         Configure(session);
         ASSERT_TRUE(session.CreateWorld("Coarse", "777", "default")) << session.GetWorldOpenError();
         session.SetReplicatedSimulationAnchors({});
@@ -376,5 +384,58 @@ TEST_F(CreatureCoarse, AuthoredZeroTravelLeavesRequestPending) {
     EXPECT_TRUE(state.travel_pending);
     EXPECT_EQ(registry.get<C::CreatureRegionComponent>(actor).owner_x, 0);
     EXPECT_EQ(registry.get<C::TransformComponent>(actor).position.x, 511.99f);
+}
+
+TEST_F(CreatureCoarse, AFullSquareHoldsBackADistantBirth) {
+    square = 4;
+    ASSERT_NO_FATAL_FAILURE(Start());
+    for (const float x : {10.f, 40.f}) {
+        Spawn(x, true);
+        Spawn(x + 1, false);
+    }
+    auto& registry = session.GetRegistry();
+    const auto cursor = session.GetActiveRegionLedger().next_persistent_id();
+    ASSERT_NO_FATAL_FAILURE(Tick(session));
+    EXPECT_TRUE(registry.view<A::ReproductionBorn>().empty());
+    EXPECT_EQ(session.GetActiveRegionLedger().next_persistent_id(), cursor);
+}
+
+TEST_F(CreatureCoarse, OneFreePlaceInASquareTakesOneOfTwoDistantBirths) {
+    square = 5;
+    ASSERT_NO_FATAL_FAILURE(Start());
+    for (const float x : {10.f, 40.f}) {
+        Spawn(x, true);
+        Spawn(x + 1, false);
+    }
+    ASSERT_NO_FATAL_FAILURE(Tick(session));
+    EXPECT_EQ(session.GetRegistry().view<A::ReproductionBorn>().size(), 1u);
+}
+
+TEST_F(CreatureCoarse, AFullSquareHoldsBackABirthNearAPlayer) {
+    square = 2;
+    ASSERT_NO_FATAL_FAILURE(Start());
+    const auto mother = Spawn(10, true);
+    const auto father = Spawn(11, false);
+    auto& registry = session.GetRegistry();
+    for (const auto entity : {mother, father})
+        registry.get<C::CreatureGenomeComponent>(entity).age_ticks = 100;
+    registry.get<C::CreatureGenomeComponent>(mother).courting_ticks = A::kCourtshipTicks - 1;
+    session.SetReplicatedSimulationAnchors({Vec3{10, 0, 12}});
+    ASSERT_NO_FATAL_FAILURE(Tick(session));
+    EXPECT_TRUE(registry.view<A::ReproductionBorn>().empty());
+}
+
+TEST_F(CreatureCoarse, ADistantAnimalDoesNotTravelIntoAFullSquare) {
+    square = 1;
+    ASSERT_NO_FATAL_FAILURE(Start({8, 8, 8}, 64));
+    const auto traveller = Spawn(10, true);
+    Spawn(70, true);
+    auto& state = session.GetRegistry().get<C::CreatureCoarseComponent>(traveller);
+    state.travel_pending = true;
+    state.destination_x = 1;
+    state.destination_z = 0;
+    ASSERT_NO_FATAL_FAILURE(Tick(session));
+    EXPECT_EQ(state.x_mm, 10000);
+    EXPECT_FALSE(state.travel_pending);
 }
 } // namespace

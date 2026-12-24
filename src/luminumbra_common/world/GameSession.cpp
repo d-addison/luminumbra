@@ -1,4 +1,5 @@
 #include "GameSession.h"
+
 #include "../ai/CreatureBrain.h"
 #include "../ai/CreaturePersistence.h"
 #include "../ai/DistantPolicy.h"
@@ -20,6 +21,7 @@
 #include "ActiveRegionLedger.h"
 #include "AuthorityHashState.h"
 #include "Chunk.h"
+#include "DrinkingPlaces.h"
 #include "FarWorldAuthorityProducer.h"
 #include "MarchingCubes.h"
 #include "StormReloadAccess.h"
@@ -1039,7 +1041,7 @@ std::string FirstErrorOr(const std::vector<std::string>& errors, std::string_vie
 }
 } // namespace
 
-bool GameSession::CreatureIsDead(entt::entity entity) {
+bool GameSession::CreatureIsDead(entt::entity entity) const {
     return luminumbra::ai::DecompIsDead(m_registry, entity);
 }
 
@@ -2895,6 +2897,7 @@ GameSession::~GameSession() {
         m_physicsSystem->set_world_system(nullptr);
     if (m_worldSystem)
         m_worldSystem->release_session_services(Systems::SHIELD_WorldSystem::SessionServicesKey{});
+    m_drinkingPlaces.reset();
     m_worldSystem.reset();
 }
 
@@ -2927,6 +2930,7 @@ void GameSession::ResetWorldSystems() {
     if (m_worldSystem)
         m_worldSystem->release_session_services(Systems::SHIELD_WorldSystem::SessionServicesKey{});
     ++m_worldRevision;
+    m_drinkingPlaces.reset();
     m_worldSystem.reset();
     m_physicsSystem.reset();
     m_waterSystem.reset();
@@ -3419,7 +3423,8 @@ void GameSession::RunCreatureStages(std::uint64_t current_tick,
                 luminumbra::ai::RunThirstOnTick(m_registry,
                                                 static_cast<float>(m_simulationClock.fixed_dt()),
                                                 m_thirstTuning,
-                                                creature_admission);
+                                                creature_admission,
+                                                GeneratedWaterFinder());
                 luminumbra::ai::RunScavengingOnTick(
                     m_registry, current_tick, m_scavengingTuning, creature_admission);
                 luminumbra::ai::BlendCreatureSurvivalWishes(m_registry, creature_admission);

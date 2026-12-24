@@ -1,11 +1,15 @@
 #include "GameSession.h"
 
 #include "ai/CreaturePersistence.h"
+#include "ai/CreatureSquare.h"
+#include "ai/DecompositionSystem.h"
 #include "ai/DistantPolicy.h"
 #include "components/InstinctComponents.h"
 #include "components/SimulationIdentityComponent.h"
 #include "systems/PhysicsSystem.h"
+#include "world/DrinkingPlaces.h"
 #include "world/RegionPopulator.h"
+#include "world/WildlifeGround.h"
 
 #include <algorithm>
 #include <cmath>
@@ -13,6 +17,7 @@
 #include <map>
 #include <set>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 
 namespace Luminumbra::world {
@@ -30,6 +35,16 @@ void Demote(C::CreatureCoarseComponent& coarse, const Vec3& position) {
     coarse.z_mm = Millimetres(position.z);
 }
 } // namespace
+
+luminumbra::ai::FindWater GameSession::GeneratedWaterFinder() {
+    if (!m_activeRegionsEnabled || !m_worldSystem)
+        return {};
+    if (!m_drinkingPlaces)
+        m_drinkingPlaces = std::make_unique<DrinkingPlaces>(*m_worldSystem);
+    return [this](float x, float z) {
+        return m_drinkingPlaces->Nearest(x, z);
+    };
+}
 
 void GameSession::PopulateActiveRegions() {
     if (m_regionSchedule.activations.empty())
@@ -56,15 +71,22 @@ void GameSession::PopulateActiveRegions() {
         const auto species = m_registry.get<C::CreatureComponent>(entity).species_id;
         if (!m_distantPolicy->TryAdd(counts, species, owner.owner_x, owner.owner_z))
             throw std::invalid_argument("Invalid pre-activation creature roster");
+        if (m_distantPolicy->Bounds() && !CreatureIsDead(entity))
+            m_distantPolicy->Arrive(counts,
+                                    luminumbra::ai::CreatureSquare(m_registry, entity),
+                                    m_registry.get<C::CreatureComponent>(entity).is_predator);
     }
     const auto tick = ledger.tick();
     m_regionCompletedWork.reserve(m_regionCompletedWork.size() + activations.size());
     m_creatureOwners.reserve(m_creatureOwners.size() + activations.size());
-    const auto lives_in = [this](std::uint16_t id, const std::string& biome) {
-        const auto* species = m_speciesTable->Find(id);
-        if (!species)
-            throw std::invalid_argument("Missing regional founder species");
-        return species->lives_in(biome);
+    const WildlifeGround ground(*m_worldSystem, *m_speciesTable, *m_distantPolicy);
+    const RegionPopulator::Surroundings around{
+        .players = SimulationAnchors(),
+        .hunts =
+            [this](std::uint16_t id) {
+                const auto* species = m_speciesTable->Find(id);
+                return species && species->predator;
+            },
     };
     auto payload = payloads.begin();
     for (const auto key : activations) {
@@ -72,7 +94,7 @@ void GameSession::PopulateActiveRegions() {
         std::vector<RegionPopulator::Founder> founders;
         if (first) {
             founders = RegionPopulator::Plan(
-                m_numericSeed, key, *m_distantPolicy, lives_in, *m_worldSystem, counts);
+                m_numericSeed, key, *m_distantPolicy, ground, around, *m_worldSystem, counts);
         }
         auto next = ledger.next_persistent_id();
         if (founders.size() > ActiveRegionLedger::kPersistentIdLimit - next)
@@ -295,8 +317,103 @@ void GameSession::EnterCoarseSimulation(entt::entity entity) {
     Demote(state, m_registry.get<C::TransformComponent>(entity).position);
 }
 
+void GameSession::AdvanceCoarseCreatures(luminumbra::ai::CreatureTickAdmission& admission) {
+    luminumbra::ai::CoarseGround may_go;
+    if (m_distantPolicy->Bounds() && m_worldSystem) {
+        may_go = [ground = WildlifeGround(*m_worldSystem, *m_speciesTable, *m_distantPolicy)](
+                     std::uint16_t species,
+                     std::int64_t from_x,
+                     std::int64_t from_z,
+                     std::int64_t to_x,
+                     std::int64_t to_z) {
+            const auto metres = [](std::int64_t mm) {
+                return static_cast<float>(static_cast<double>(mm) / 1000);
+            };
+            const float fx = metres(from_x), fz = metres(from_z);
+            const float tx = metres(to_x), tz = metres(to_z);
+            // Nothing steers a distant animal around water, so it does not walk into it.
+            return ground.MayWander(species, fx, fz, tx, tz) &&
+                   (ground.Dry(tx, tz) || !ground.Dry(fx, fz));
+        };
+    }
+    luminumbra::ai::StepCoarseCreatures(m_registry,
+                                        admission,
+                                        *m_distantPolicy,
+                                        *m_speciesTable,
+                                        m_reproductionTuning,
+                                        m_activeRegionLedger,
+                                        m_numericSeed,
+                                        m_jobSystem,
+                                        m_regionCompletedWork,
+                                        may_go);
+}
+
+// The animals that must stay coarse because the players near them already have as many
+// active animals around them as the policy allows. Those already active keep their place, then
+// the nearest go first. An animal near several players must fit every one of them.
+std::set<entt::entity> GameSession::CrowdedOutCreatures(std::span<const Vec3> anchors) const {
+    std::set<entt::entity> crowded;
+    const auto& bounds = m_distantPolicy->Bounds();
+    if (!bounds)
+        return crowded;
+    struct Candidate {
+        bool waiting;
+        double distance;
+        std::uint64_t id;
+        entt::entity entity;
+        std::vector<std::size_t> players;
+    };
+    constexpr auto kNear = static_cast<double>(luminumbra::ai::WildlifeBounds::kNearPlayerM);
+    std::vector<Candidate> candidates;
+    for (const auto entity : m_registry.view<C::CreatureComponent, C::CreatureRegionComponent>()) {
+        const auto& owner = m_registry.get<C::CreatureRegionComponent>(entity);
+        if (m_activeRegionLedger.records().at({owner.owner_x, owner.owner_z}).state !=
+                RegionState::Active ||
+            CreatureIsDead(entity))
+            continue;
+        const auto& position = m_registry.get<C::TransformComponent>(entity).position;
+        Candidate candidate{m_registry.get<C::CreatureCoarseComponent>(entity).tier ==
+                                C::CreatureTier::Coarse,
+                            kNear * kNear,
+                            owner.persistent_id,
+                            entity,
+                            {}};
+        for (std::size_t i = 0; i < anchors.size(); ++i) {
+            if (!ActiveRegionLedger::valid_anchor(anchors[i]))
+                continue;
+            const double dx = static_cast<double>(position.x) - anchors[i].x;
+            const double dz = static_cast<double>(position.z) - anchors[i].z;
+            const double distance = dx * dx + dz * dz;
+            if (distance > kNear * kNear)
+                continue;
+            candidate.players.push_back(i);
+            candidate.distance = std::min(candidate.distance, distance);
+        }
+        if (!candidate.players.empty())
+            candidates.push_back(std::move(candidate));
+    }
+    std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) {
+        return std::tie(a.waiting, a.distance, a.id) < std::tie(b.waiting, b.distance, b.id);
+    });
+    std::vector<std::uint32_t> active(anchors.size(), 0);
+    for (const auto& candidate : candidates) {
+        const bool fits =
+            std::all_of(candidate.players.begin(), candidate.players.end(), [&](std::size_t i) {
+                return active[i] < bounds->active_near_player;
+            });
+        if (!fits) {
+            crowded.insert(candidate.entity);
+            continue;
+        }
+        for (const auto i : candidate.players)
+            ++active[i];
+    }
+    return crowded;
+}
+
 void GameSession::AdvanceCreatureRegions() {
     const auto anchors = SimulationAnchors();
+    const auto crowded = CrowdedOutCreatures(anchors);
     for (const auto entity : m_registry.view<C::CreatureComponent, C::CreatureRegionComponent>()) {
         const auto& owner = m_registry.get<C::CreatureRegionComponent>(entity);
         const auto& record = m_activeRegionLedger.records().at({owner.owner_x, owner.owner_z});
@@ -308,7 +425,7 @@ void GameSession::AdvanceCreatureRegions() {
         const auto& position = m_registry.get<C::TransformComponent>(entity).position;
         const auto species = m_registry.get<C::CreatureComponent>(entity).species_id;
         const bool full =
-            record.state == RegionState::Active &&
+            record.state == RegionState::Active && !crowded.contains(entity) &&
             InRange(anchors, position, state, m_distantPolicy->Find(species)->promote_distance_m);
         if (full && state.tier == C::CreatureTier::Coarse) {
             RestoreFull(m_registry, entity, state);
@@ -432,6 +549,39 @@ bool OpenPath(const ActiveRegionLedger& ledger,
 }
 } // namespace
 
+// Under wildlife bounds an animal stays in its biomes and out of a full square. Danger and
+// thirst may lead it out of its biomes, never into a full square.
+bool GameSession::MayRoam(entt::entity entity,
+                          const Vec3& from,
+                          const Vec3& to,
+                          CreatureCounts& counts) {
+    if (!m_distantPolicy->Bounds() || CreatureIsDead(entity))
+        return true;
+    const auto& creature = m_registry.get<C::CreatureComponent>(entity);
+    const auto square = luminumbra::ai::SquareOfPosition(to.x, to.z);
+    if (square != luminumbra::ai::SquareOfPosition(from.x, from.z)) {
+        // Taken after coarse transfers and births, like the region counts below.
+        if (!counts.squares) {
+            auto& census = counts.squares.emplace();
+            for (const auto other :
+                 m_registry.view<C::CreatureComponent, C::CreatureRegionComponent>())
+                if (!CreatureIsDead(other))
+                    m_distantPolicy->Arrive(
+                        census,
+                        luminumbra::ai::CreatureSquare(m_registry, other),
+                        m_registry.get<C::CreatureComponent>(other).is_predator);
+        }
+        if (!m_distantPolicy->SquareOpen(*counts.squares, square, creature.is_predator))
+            return false;
+    }
+    using Action = luminumbra::ai::CreatureAction;
+    const auto action = static_cast<Action>(creature.last_action);
+    if (action == Action::Flee || action == Action::Drink)
+        return true;
+    const WildlifeGround ground(*m_worldSystem, *m_speciesTable, *m_distantPolicy);
+    return ground.MayWander(creature.species_id, from.x, from.z, to.x, to.z);
+}
+
 bool GameSession::MoveCreature(entt::entity entity, const Vec3& proposed, CreatureCounts& counts) {
     if (!ActiveRegionLedger::valid_anchor(proposed) || proposed.y < -1048576 ||
         proposed.y >= 1048576)
@@ -440,23 +590,34 @@ bool GameSession::MoveCreature(entt::entity entity, const Vec3& proposed, Creatu
     auto& owner = m_registry.get<C::CreatureRegionComponent>(entity);
     const RegionKey from{owner.owner_x, owner.owner_z};
     const auto target = ActiveRegionLedger::region_at(proposed);
+    if (!MayRoam(entity, position, proposed, counts))
+        return false;
     if (from != target) {
         if (!OpenPath(m_activeRegionLedger, from, target, position, proposed))
             return false;
         // Count after coarse transfers and births. Reserve only on arrival,
         // in the stable participant order of each movement lane.
-        if (counts.empty()) {
+        if (counts.regions.empty()) {
             for (const auto other : m_registry.view<C::CreatureRegionComponent>()) {
                 const auto& record = m_registry.get<C::CreatureRegionComponent>(other);
-                ++counts[{record.owner_x, record.owner_z}];
+                ++counts.regions[{record.owner_x, record.owner_z}];
             }
         }
-        if (counts[target] >= m_distantPolicy->Limits().max_per_region)
+        if (counts.regions[target] >= m_distantPolicy->Limits().max_per_region)
             return false;
-        --counts.at(from);
-        ++counts.at(target);
+        --counts.regions.at(from);
+        ++counts.regions.at(target);
         owner.owner_x = target.x;
         owner.owner_z = target.z;
+    }
+    if (counts.squares) {
+        const auto left = luminumbra::ai::SquareOfPosition(position.x, position.z);
+        const auto entered = luminumbra::ai::SquareOfPosition(proposed.x, proposed.z);
+        if (left != entered && !CreatureIsDead(entity)) {
+            const bool hunts = m_registry.get<C::CreatureComponent>(entity).is_predator;
+            m_distantPolicy->Leave(*counts.squares, left, hunts);
+            m_distantPolicy->Arrive(*counts.squares, entered, hunts);
+        }
     }
     if (position != proposed) {
         position = proposed;

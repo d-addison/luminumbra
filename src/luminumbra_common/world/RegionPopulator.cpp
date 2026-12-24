@@ -1,48 +1,112 @@
 #include "RegionPopulator.h"
 
+#include "../ai/CreatureSquare.h"
 #include "../systems/SHIELD_WorldSystem.h"
+#include "ActiveRegionLedger.h"
 #include "RegionRng.h"
+#include "WildlifeGround.h"
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 
 namespace Luminumbra::world {
+namespace {
+constexpr std::uint64_t kPlacements = 8;
+constexpr double kWindowM = static_cast<double>(luminumbra::ai::WildlifeBounds::kSquareMm) / 1000;
+constexpr double kElbowRoomM = 2.0;
+
+// Checks every 64 m window around the place, not only the grid squares, so founders cannot
+// crowd both sides of a square's edge.
+bool KeepsItsDistance(const luminumbra::ai::WildlifeBounds& bounds,
+                      std::span<const Luminumbra::Vec3> players,
+                      std::span<const RegionPopulator::Founder> placed,
+                      float x,
+                      float z,
+                      bool hunts) {
+    const double reach = hunts ? std::max(bounds.player_distance_m, bounds.predator_distance_m)
+                               : bounds.player_distance_m;
+    for (const auto& player : players) {
+        if (!ActiveRegionLedger::valid_anchor(player))
+            continue;
+        const double dx = static_cast<double>(x) - player.x;
+        const double dz = static_cast<double>(z) - player.z;
+        if (dx * dx + dz * dz < reach * reach)
+            return false;
+    }
+    std::uint32_t animals = 0;
+    std::uint32_t predators = 0;
+    for (const auto& other : placed) {
+        const double dx = std::abs(static_cast<double>(x) - other.position.x);
+        const double dz = std::abs(static_cast<double>(z) - other.position.z);
+        if (dx < kElbowRoomM && dz < kElbowRoomM)
+            return false;
+        if (dx >= kWindowM || dz >= kWindowM)
+            continue;
+        ++animals;
+        predators += other.predator ? 1 : 0;
+    }
+    return animals < bounds.animals_per_square &&
+           (!hunts || predators < bounds.predators_per_square);
+}
+} // namespace
 
 std::vector<RegionPopulator::Founder>
 RegionPopulator::Plan(std::uint64_t seed,
                       RegionKey key,
                       const luminumbra::ai::DistantPolicy& policy,
-                      const Habitat& lives_in,
+                      const WildlifeGround& ground,
+                      const Surroundings& around,
                       const Luminumbra::Systems::SHIELD_WorldSystem& terrain,
                       luminumbra::ai::DistantPopulation& counts) {
     std::vector<Founder> plan;
     const auto& founders = policy.Founders();
     if (!founders)
         return plan;
+    const auto& bounds = policy.Bounds();
     // Tick zero fixes the layout for the lifetime of the world. Each slot consumes
     // three draws even if its species is filtered out or the roster is full.
     const RegionRng rng(seed, key, RegionRngTag::Population, 0);
-    std::uint64_t draw = 0;
-    for (const auto id : *founders) {
-        const auto coordinate = [&](std::int32_t region) {
-            const auto offset = 16 + static_cast<std::int32_t>(rng.draw(draw++) % 480);
-            return static_cast<float>(static_cast<std::int64_t>(region) * 512 + offset);
-        };
-        const float x = coordinate(key.x);
-        const float z = coordinate(key.z);
-        const bool female = (rng.draw(draw++) & 1u) != 0;
-        if (!lives_in(id, terrain.biome_table().name_for(terrain.SurfaceBiomeIdAt(x, z))))
-            continue;
-        // Test generated terrain and water only. Resident water depends on streaming.
-        const float ground = terrain.GetTerrainHeightAt(x, z);
-        if (ground <= terrain.WaterLevelAt(x, z))
-            continue;
-        if (!policy.TryAdd(counts, id, key.x, key.z))
-            continue;
-        const float y = ground + 1.2f;
-        if (!std::isfinite(y) || y < -1048576 || y >= 1048576)
-            throw std::invalid_argument("Invalid regional founder terrain height");
-        plan.push_back({{x, y, z}, id, female});
+    const auto coordinate = [&](std::int32_t region, std::uint64_t draw) {
+        const std::int32_t border = bounds ? kBorderM : 16;
+        const auto width = static_cast<std::uint64_t>(bounds ? 512 - 2 * border : 480);
+        const auto offset = border + static_cast<std::int32_t>(rng.draw(draw) % width);
+        return static_cast<float>(static_cast<std::int64_t>(region) * 512 + offset);
+    };
+    for (std::size_t slot = 0; slot < founders->size(); ++slot) {
+        const auto id = (*founders)[slot];
+        const bool hunts = bounds && around.hunts(id);
+        // A place that is only crowded, too close or impassable is drawn again.
+        // The first place outside the habitat ends the slot, or every region
+        // would hold every species that any corner of it suits.
+        for (std::uint64_t attempt = 0; attempt < (bounds ? kPlacements : 1); ++attempt) {
+            const auto draw =
+                attempt == 0 ? slot * 3
+                             : founders->size() * 3 + (slot * (kPlacements - 1) + attempt - 1) * 2;
+            const float x = coordinate(key.x, draw);
+            const float z = coordinate(key.z, draw + 1);
+            if (!ground.LivesAt(id, x, z)) {
+                if (attempt == 0)
+                    break;
+                continue;
+            }
+            // Test generated terrain and water only. Resident water depends on streaming.
+            if (!ground.Dry(x, z))
+                continue;
+            const auto square = luminumbra::ai::SquareOfPosition(x, z);
+            if (bounds &&
+                (!KeepsItsDistance(*bounds, around.players, plan, x, z, hunts) ||
+                 !policy.SquareOpen(counts, square, hunts) || !ground.HasPassingLane(x, z)))
+                continue;
+            if (!policy.TryAdd(counts, id, key.x, key.z))
+                break;
+            policy.Arrive(counts, square, hunts);
+            const float y = terrain.GetTerrainHeightAt(x, z) + 1.2f;
+            if (!std::isfinite(y) || y < -1048576 || y >= 1048576)
+                throw std::invalid_argument("Invalid regional founder terrain height");
+            plan.push_back({{x, y, z}, id, (rng.draw(slot * 3 + 2) & 1u) != 0, hunts});
+            break;
+        }
     }
     return plan;
 }
