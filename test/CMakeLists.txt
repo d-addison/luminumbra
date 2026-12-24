@@ -731,6 +731,7 @@ luminumbra_configure_first_party_target(server_world_test_support)
 add_executable(runtime_join_test
     ${_authority_profile_test_seam}
     common/LockstepReconnect_test.cpp
+    common/LooseProps_test.cpp
     common/RuntimeCheckpoint_test.cpp
     common/SessionActions_test.cpp
     common/SessionBodies_test.cpp
