@@ -6,11 +6,14 @@
 #include "luminumbra_common/systems/FarmingSystem.h"
 #include "luminumbra_common/systems/WildTrees.h"
 #include "luminumbra_common/world/GameSession.h"
+#include "luminumbra_common/world/PlantSites.h"
+#include "luminumbra_common/world/RockSites.h"
 
 #include <gtest/gtest.h>
 
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace {
 using namespace Luminumbra::Client::App;
