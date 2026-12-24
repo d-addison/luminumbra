@@ -522,11 +522,14 @@ FarWorldSessionController::Phase FarWorldSessionController::Pump(
                    {Producer::Error::None, FarFrozenCaptureError::WorkLimit});
             return phase_;
         }
-        state.source_operations +=
-            state.producer->pump_capture(std::min(remaining, state.limits.operations_per_pump),
-                                         state.frame_slice.now ? state.io : nullptr,
-                                         state.frame_slice,
-                                         before_copy);
+        const auto budget = std::min(remaining, state.limits.operations_per_pump);
+        if (benchmark_warmup && state.limits.live_ticks_per_pump) {
+            state.source_operations +=
+                state.producer->pump_loading_capture(budget, *state.io, before_copy);
+        } else {
+            state.source_operations += state.producer->pump_capture(
+                budget, state.frame_slice.now ? state.io : nullptr, state.frame_slice, before_copy);
+        }
         const auto after = clock.now(clock.context);
         work_.source_copied_bytes += state.producer->counters().copied_bytes - copied;
         const auto progress = state.producer->capture_progress();

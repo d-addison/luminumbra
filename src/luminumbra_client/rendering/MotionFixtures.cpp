@@ -1,9 +1,12 @@
 #include "MotionFixtures.h"
 #include "MotionVectors.h"
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 
 #include <glm/common.hpp>
+#include <glm/vec4.hpp>
 
 namespace Luminumbra::Rendering::Motion {
 namespace {
@@ -159,6 +162,28 @@ Script MakeScript(Fixture fixture) {
     return script;
 }
 
+glm::ivec2 ReferenceFrame::previous_pixel(glm::ivec2 p) const {
+    // Pixel centres lie half a texel inside the top-left-inclusive bounds.
+    return p + glm::ivec2(glm::floor(pixels[index(p)].motion + 0.5f));
+}
+
+bool ReferenceFrame::depth_matches(glm::ivec2 p, int previous_depth) const {
+    const auto current = pixels[index(p)].depth;
+    if (current == 0)
+        return previous_depth == 0;
+    const auto uv = (glm::vec2(p) + 0.5f) / glm::vec2(size);
+    const auto prior = previous_clip * glm::vec4(2.0f * uv.x - 1.0f,
+                                                 1.0f - 2.0f * uv.y,
+                                                 static_cast<float>(current) / 255.0f,
+                                                 1.0f);
+    if (prior.w <= 0.0f)
+        return false;
+    const float expected = prior.z / prior.w;
+    const float stored = static_cast<float>(previous_depth) / 255.0f;
+    return expected > 0.0f && expected <= 1.0f &&
+           std::abs(stored - expected) <= std::max(stored, expected) / 1024.0f;
+}
+
 Reference Rasterize(const Script& script) {
     Reference result;
     for (std::size_t i = 0; i < script.size(); ++i) {
@@ -166,6 +191,7 @@ Reference Rasterize(const Script& script) {
         auto& frame = result[i];
         frame.size = scene.render_size;
         frame.reset = scene.reset;
+        frame.previous_clip = scene.previous_clip;
         frame.pixels.resize(static_cast<std::size_t>(frame.size.x * frame.size.y));
         const bool continuous = i > 0 && !scene.reset;
         const auto jitter = JitterPixels(i);
@@ -181,9 +207,10 @@ Reference Rasterize(const Script& script) {
         for (int y = 0; y < frame.size.y; ++y) {
             for (int x = 0; x < frame.size.x; ++x) {
                 auto& pixel = frame.pixels[frame.index({x, y})];
-                const glm::ivec2 prev = glm::ivec2(x, y) + glm::ivec2(glm::round(pixel.motion));
+                const auto prev = frame.previous_pixel({x, y});
                 pixel.disoccluded =
-                    !last.contains(prev) || last.pixels[last.index(prev)].depth != pixel.depth;
+                    !last.contains(prev) ||
+                    !frame.depth_matches({x, y}, last.pixels[last.index(prev)].depth);
             }
         }
     }

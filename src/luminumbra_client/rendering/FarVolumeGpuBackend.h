@@ -38,6 +38,7 @@ struct FarDrawRecordValues {
     std::array<std::array<float, 2>, 4> child_local_y_spans{};
     std::int32_t arrival_eligible = 0;
     std::array<float, 4> tier_values{};
+    std::optional<FarVolumeRenderBounds> bounds{};
 };
 
 inline FarDrawRecordValues MakeFarDrawRecordValues(const FarWorldDrawCommand& command) noexcept {
@@ -327,10 +328,10 @@ public:
             if (!prepare_(command))
                 return false;
             std::uint32_t index = 0;
-            if (!driver_.AppendFarDrawRecord(allocation.pool_slot(),
-                                             MakeFarDrawRecordValues(command),
-                                             command.index_count,
-                                             index))
+            auto values = MakeFarDrawRecordValues(command);
+            values.bounds = allocation.bounds();
+            if (!driver_.AppendFarDrawRecord(
+                    allocation.pool_slot(), values, command.index_count, index))
                 return false;
             ++count_;
             return true;
