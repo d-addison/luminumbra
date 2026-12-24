@@ -160,6 +160,8 @@ protected:
             ASSERT_TRUE(draws->graphics().bind_gbuffer(*terrain_program_));
         }
         compare_gbuffer(written, label, submit);
+        // The stream does not say whether its draws were accepted.
+        EXPECT_EQ(draws->last_refusal(), "");
     }
 
 private:

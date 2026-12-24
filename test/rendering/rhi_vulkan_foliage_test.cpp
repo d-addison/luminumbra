@@ -40,14 +40,7 @@ protected:
         scene.target = RenderProbe::Target(context, frame);
         color_image = RenderProbe::Texture(context, "plant color", color);
         motion_image = RenderProbe::Texture(context, "plant motion", motion);
-        const std::array background{.1f, .15f, .2f, .5f};
-        const std::array still{0.f, 0.f};
-        const float far_away = 0, near_by = .9f;
-        glClearTexImage(color, 0, GL_RGBA, GL_FLOAT, background.data());
-        glClearTexImage(motion, 0, GL_RG, GL_FLOAT, still.data());
-        glClearTexImage(depth, 0, GL_DEPTH_COMPONENT, GL_FLOAT, &far_away);
-        glClearTexSubImage(
-            depth, 0, 0, 0, 0, wide / 4, high, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &near_by);
+        clear_scene();
 
         pass.init_shader(LUMINUMBRA_SOURCE_ROOT);
         ASSERT_TRUE(pass.shader() && pass.shader()->IsValid());
@@ -68,6 +61,19 @@ protected:
         pass.reset_shader();
         glDeleteFramebuffers(1, &frame);
         VulkanLockstep::TearDown();
+    }
+
+    // Every frame plants into a scene without plants. Drawn over themselves they would pass or
+    // fail the depth test by rounding.
+    void clear_scene() {
+        const std::array background{.1f, .15f, .2f, .5f};
+        const std::array still{0.f, 0.f};
+        const float far_away = 0, near_by = .9f;
+        glClearTexImage(color, 0, GL_RGBA, GL_FLOAT, background.data());
+        glClearTexImage(motion, 0, GL_RG, GL_FLOAT, still.data());
+        glClearTexImage(depth, 0, GL_DEPTH_COMPONENT, GL_FLOAT, &far_away);
+        glClearTexSubImage(
+            depth, 0, 0, 0, 0, wide / 4, high, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &near_by);
     }
 
     // Three rows of blades with their own size, tint, wind, phase and turn.
@@ -186,6 +192,7 @@ TEST_F(RhiVulkanFoliage, MatchesSeasonsCloudsAndWetPlants) {
         }
         if (input >= 2)
             draw.surface_weather = &weather;
+        clear_scene();
         EXPECT_EQ(run(draw), 1u);
         EXPECT_NE(gl_values(color_image), plain);
     }

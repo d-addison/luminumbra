@@ -188,7 +188,7 @@ TEST_F(RhiVulkanShadow, MatchesLeavesWithHolesThatSway) {
     };
     frame();
     const auto whole = covered(0);
-    alpha = 1;
+    alpha = 3; // Cut out by the picture. 1 leaves the card whole.
     frame();
     EXPECT_GT(covered(0), 0u);
     EXPECT_LT(covered(0), whole) << "the holes let light through";
@@ -331,7 +331,10 @@ TEST_F(RhiVulkanShadow, KeepsCastersInsideAShadowDraw) {
     ASSERT_NE(pass.caster_shader(), nullptr);
     ASSERT_TRUE(mirror_program(pass.caster_shader()->handle()));
     const Rhi::DeviceScope scope(*draws);
-    EXPECT_FALSE(plant(trees(*pass.caster_shader(), places)));
+    auto command = trees(*pass.caster_shader(), places);
+    command.albedo = {}; // Nothing else may be wrong with it.
+    command.albedo_layer = -1;
+    EXPECT_FALSE(plant(command));
     EXPECT_NE(draws->last_refusal().find("shadow"), std::string::npos) << draws->last_refusal();
 }
 

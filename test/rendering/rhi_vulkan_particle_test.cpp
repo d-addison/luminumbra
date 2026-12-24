@@ -147,13 +147,18 @@ TEST_F(RhiVulkanParticle, MatchesSunlitDust) {
     glTextureParameteri(shadows, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     const float sunlit = 1;
     glClearTexImage(shadows, 0, GL_DEPTH_COMPONENT, GL_FLOAT, &sunlit);
-    const std::vector<glm::mat4> matrices(4, glm::mat4(1));
+    // Small enough that every mote lies inside the cascades.
+    const std::vector<glm::mat4> matrices(4, glm::scale(glm::mat4(1), glm::vec3(.001f)));
     context.shadow_depth_array = RenderProbe::Array(registry, "shadow_depth_array", shadows);
     context.gbuffer_normal = input("gbuffer_normal", 1, 1, GL_RGBA16F, GL_RGBA, {.5f, 1, .5f, 1});
     context.gbuffer_albedo = input("gbuffer_albedo", 1, 1, GL_RGBA16F, GL_RGBA, {.5f, .4f, .3f, 1});
     context.light_space_matrices = &matrices;
     context.cascade_splits = {4, 16, 64, 512};
-    context.gbuffer_inverse_projection = glm::mat4(1);
+    context.gbuffer_inverse_projection =
+        glm::inverse(ReversedZPerspective(glm::radians(camera.Zoom),
+                                          float(wide) / float(high),
+                                          camera.GetNearPlane(),
+                                          camera.GetFarPlane()));
     const auto before = gl_values(RenderProbe::Texture(context, "particle color", color));
     EXPECT_GT(run(camera), 0u);
     EXPECT_NE(gl_values(RenderProbe::Texture(context, "particle color", color)), before);

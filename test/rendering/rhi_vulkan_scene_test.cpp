@@ -108,9 +108,9 @@ TEST_F(VulkanParity, AmbientOcclusionMatchesAtEveryQuality) {
 TEST_F(VulkanParity, TemporalResolveMatchesOverSeveralFrames) {
     for (const bool masked : {false, true}) {
         SCOPED_TRACE(masked ? "masked" : "plain");
-        // The copy back to the scene picks the nearest texel. At an even ratio every pick is a
-        // tie, which OpenGL leaves to the driver. At two and a half none is.
-        constexpr int in_w = 12, in_h = 6, out_w = 30, out_h = 15;
+        // The resolve and the copy back both pick nearest texels. A pick halfway between two
+        // is a tie, which OpenGL leaves to the driver. At five to three neither way has one.
+        constexpr int in_w = 12, in_h = 6, out_w = 20, out_h = 10;
         RegistryPass owned{registry, {}, {}, {}};
         auto& pass = owned.taau;
         pass.init_shader(LUMINUMBRA_SOURCE_ROOT);
@@ -307,6 +307,9 @@ TEST_F(VulkanParity, SkyDomeMatchesByDayDuskAndNight) {
             };
             reset();
             refresh(color);
+            // The reduced dome leaves the depth test off; the next frame starts with it on.
+            glEnable(GL_DEPTH_TEST);
+            glDepthMask(GL_TRUE);
             sky.execute(ctx, camera, false, caller);
             const auto expected = gl_values(color);
             expect_detail(expected, .02f, "sky");
