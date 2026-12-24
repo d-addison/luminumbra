@@ -89,10 +89,12 @@ PRODUCERS = {
     "passes/TaauPass.cpp": [("draw_fullscreen", "Resolve")],
     "passes/WaterPass.cpp": [("draw_water", "WaterDraw")],
     "passes/WaterfallPass.cpp": [("draw_waterfalls", "WaterfallDraw")],
+    "rhi/diligent/FarDraw.cpp": [("draw_far_tiles", "FarWorldDrawCommand")],
     "rhi/diligent/FullscreenDevice.cpp": [("DrawIndirect", "SceneDraw"),
                                           ("DrawIndexedIndirect", "InstanceDraw SceneDraw"),
                                           ("DrawIndexed", "WaterDraw"), ("Draw", "Draw")],
     "rhi/diligent/InstanceDraw.h": [("DrawIndexedIndirect", "InstanceDraw")],
+    "rhi/gl/FarDraw.cpp": [("draw_region", "FarRegionDraw")],
     "rhi/gl/TerrainPool.cpp": [("draw_terrain", "TerrainDraw")],
     "rhi/gl/Ui.cpp": [("draw_ui", "UiDraw")],
 }
@@ -224,7 +226,9 @@ class DrawHistoryInventory(unittest.TestCase):
         owners = tags.keys() | {"Draw", "InstanceDraw", "CasterDraw", "FarWorldDrawCommand",
                                "SceneDraw", "FarRegionDraw", "StaticDraw",
                                # Owns the OpenGL storage; its commands are tagged DecalBoxes.
-                               "DecalBoxDraw"}
+                               "DecalBoxDraw",
+                               # A region's buffers. FarRegionDraw tags the draw that uses them.
+                               "RegionMesh"}
         for file, code in self.sources.items():
             if file.startswith("rhi/") and file.endswith(".h"):
                 for name in re.findall(r"\b(?:class|struct)\s+(\w*Draw)\s*\{", code):

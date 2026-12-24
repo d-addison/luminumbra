@@ -1375,13 +1375,21 @@ FarRegionPass::~FarRegionPass() {
     set_uniform(program_, "u_farPreviewInnerRadius", 0.0f);
 }
 
+namespace {
+// Another backend records the draw. The identity goes to its parameter receiver.
+void record_region(ProgramHandle program,
+                   const FarRegionMesh& mesh,
+                   u32 count,
+                   const FarRegionDraw& command) {
+    command.identity(program);
+    if (const auto* region = region_mesh(mesh))
+        (void)current_device().graphics().draw_region(*region, count);
+}
+} // namespace
+
 void FarRegionPass::draw(const FarRegionMesh& mesh, u32 count, FarRegionDraw command) const {
-    if (!draws_with_opengl()) {
-        command.identity(program_);
-        if (const auto* region = region_mesh(mesh))
-            (void)current_device().graphics().draw_region(*region, count);
-        return;
-    }
+    if (!draws_with_opengl())
+        return record_region(program_, mesh, count, command);
     bind_far_region(mesh);
     command.identity(program_);
     AttributedGl::Submit(glDrawElements,

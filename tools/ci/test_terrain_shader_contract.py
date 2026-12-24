@@ -278,8 +278,9 @@ class TerrainShaderContract(unittest.TestCase):
         self.assertIn("generation_ != shader_->ProgramGeneration()", uniforms)
         adapter = source("src/luminumbra_client/rendering/rhi/gl/FarDraw.cpp")
         self.assertIn('relative_ = glGetUniformLocation(program, "u_farRelativeOrigin");', adapter)
-        self.assertIn("glProgramUniform3fv(program, relative_, 1, command.relative_origin.data());",
-                      adapter)
+        self.assertIn('send( program_, "u_farRelativeOrigin", relative_, '
+                      "glm::make_vec3(command.relative_origin.data()));", adapter)
+        self.assertIn("glProgramUniform3fv(program, location, 1, glm::value_ptr(value));", adapter)
         self.assertIn("mat4 viewModel = view * model;", source("res/shaders/skinned_mesh.vert"))
         pass_source = source("src/luminumbra_client/rendering/passes/GBufferPass.cpp")
         for view in ("view", "static_view", "skinned_view"):
