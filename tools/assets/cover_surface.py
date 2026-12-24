@@ -73,8 +73,8 @@ def word(data: bytes, at: int) -> int:
     return int.from_bytes(data[at:at + 4], "little")
 
 
-def image(entry: Any, read: Callable[[str], bytes], what: str) -> tuple[int, int]:
-    """Check one KTX2 image. Returns its side and mip count."""
+def image(entry: Any, read: Callable[[str], bytes], what: str) -> tuple[int, int, bytes]:
+    """Check one KTX2 image. Returns its side, mip count and bytes."""
     fields(entry, ("path", "sha256"))
     path, digest = entry["path"], entry["sha256"]
     require(relative_path(path), f"{what} has an invalid path")
@@ -91,7 +91,51 @@ def image(entry: Any, read: Callable[[str], bytes], what: str) -> tuple[int, int
     require(width == height and width & (width - 1) == 0 and MIN_SIDE <= width <= MAX_SIDE,
             f"{what} is {size}; it must be a square power of two from {MIN_SIDE} to {MAX_SIDE} pixels")
     require(levels == width.bit_length(), f"{what} has {levels} of {width.bit_length()} mip levels")
-    return width, levels
+    return width, levels, data
+
+
+RGBA8_FORMATS = (37, 43)  # VK_FORMAT_R8G8B8A8_UNORM and _SRGB.
+MIN_COVERAGE_SIDE = 8     # Below this a mip holds too few texels for the share to mean much.
+COVERAGE_DRIFT = 0.2      # Share of the full-size coverage a mip may gain or lose.
+COVERAGE_SLACK = 0.01     # Of the whole image, for leaves that cover almost nothing.
+
+
+def coverage(data: bytes, width: int, levels: int, cutoff: float) -> list[float] | None:
+    """Share of texels at or above the cut-off alpha in every mip of a plain RGBA8 image.
+
+    None when the bytes cannot be read here: block-compressed or supercompressed images keep
+    their coverage in the encoder, so only plain RGBA8 is measured.
+    """
+    if word(data, 12) not in RGBA8_FORMATS or word(data, 44) != 0:
+        return None
+    limit = round(cutoff * 255)
+    shares: list[float] = []
+    for level in range(levels):
+        side = max(width >> level, 1)
+        entry = 80 + level * 24
+        if entry + 24 > len(data):
+            return None
+        offset = int.from_bytes(data[entry:entry + 8], "little")
+        size = int.from_bytes(data[entry + 8:entry + 16], "little")
+        if size != side * side * 4 or offset + size > len(data):
+            return None
+        alphas = data[offset + 3:offset + size:4]
+        shares.append(sum(1 for a in alphas if a >= limit) / (side * side))
+    return shares
+
+
+def check_coverage(data: bytes, width: int, levels: int, cutoff: float, what: str) -> None:
+    """A cut-out leaf must keep its coverage in the smaller mips, or it thins out with distance."""
+    shares = coverage(data, width, levels, cutoff)
+    if shares is None:
+        return
+    for level, share in enumerate(shares[1:], 1):
+        if (width >> level) < MIN_COVERAGE_SIDE:
+            break
+        allowed = COVERAGE_DRIFT * shares[0] + COVERAGE_SLACK
+        require(abs(share - shares[0]) <= allowed,
+                f"{what} covers {share:.0%} at mip {level} but {shares[0]:.0%} at full size; "
+                "rebuild the mips so the leaf keeps its coverage")
 
 
 def memory_bytes(pages: int, side: int, *, block_compressed: bool = True) -> int:
@@ -156,7 +200,9 @@ def load_cover_surface(document: str, expected_sha256: str, read: Callable[[str]
         require(page["thickness"] == "none" or page["transmitted_light"] > 0,
                 f"{name} has a thickness map but passes no light")
         for kind in MAPS:
-            width, _ = image(entry[kind], read, f"{name} {kind}")
+            width, levels, data = image(entry[kind], read, f"{name} {kind}")
+            if kind == "base_color":
+                check_coverage(data, width, levels, page["alpha_cutoff"], f"{name} base_color")
             require(side in (0, width), f"{name} {kind} is {width} pixels wide; every page of a kit shares "
                                           f"one side ({side})")
             side = width

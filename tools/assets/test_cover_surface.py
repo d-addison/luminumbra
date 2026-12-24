@@ -29,6 +29,28 @@ def ktx2(side: int, levels: int | None = None, *, magic: bytes = cs.KTX2_MAGIC, 
     return bytes(header)
 
 
+def rgba8(side: int, alpha_of_level) -> bytes:
+    """A plain RGBA8 KTX2 whose alpha at each mip level is `alpha_of_level(level)`."""
+    levels = side.bit_length()
+    header = bytearray(80 + 24 * levels)
+    header[:12] = cs.KTX2_MAGIC
+    header[12:16] = (37).to_bytes(4, "little")
+    header[20:24] = side.to_bytes(4, "little")
+    header[24:28] = side.to_bytes(4, "little")
+    header[40:44] = levels.to_bytes(4, "little")
+    body = bytearray()
+    for level in range(levels):
+        edge = max(side >> level, 1)
+        offset = len(header) + len(body)
+        size = edge * edge * 4
+        at = 80 + level * 24
+        header[at:at + 8] = offset.to_bytes(8, "little")
+        header[at + 8:at + 16] = size.to_bytes(8, "little")
+        header[at + 16:at + 24] = size.to_bytes(8, "little")
+        body += bytes([0, 0, 0, alpha_of_level(level)]) * (edge * edge)
+    return bytes(header) + bytes(body)
+
+
 def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -179,6 +201,22 @@ class CoverSurfaceTest(unittest.TestCase):
         folder = Folder(64, ("fern", "moss"))
         folder.document["pages"][1] = folder.page("moss", 128)
         self.refused(folder, "every page of a kit shares one side (64)")
+
+    def test_a_cut_out_that_thins_in_the_smaller_mips_is_refused(self):
+        # Full size is solid; every smaller mip is half transparent, below the 0.5 cut-off.
+        folder = Folder()
+        folder.document["pages"][0]["base_color"] = folder.image(
+            "thin.ktx2", rgba8(64, lambda level: 255 if level == 0 else 100))
+        self.refused(folder, "keeps its coverage")
+
+    def test_a_cut_out_that_keeps_its_coverage_is_valid(self):
+        folder = Folder()
+        folder.document["pages"][0]["base_color"] = folder.image("keeps.ktx2", rgba8(64, lambda level: 255))
+        self.assertEqual(folder.load()["side"], 64)
+
+    def test_a_compressed_image_is_not_measured(self):
+        # The synthetic images above carry no readable format, like a block-compressed file.
+        self.assertIsNone(cs.coverage(ktx2(64), 64, 7, 0.5))
 
     def test_memory_limit(self):
         self.assertEqual(cs.memory_bytes(1, 1024), 3 * 1024 * 1024 * 4 // 3)
