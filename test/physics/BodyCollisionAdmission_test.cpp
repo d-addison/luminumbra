@@ -24,6 +24,7 @@
 #include "luminumbra_common/world/Chunk.h"
 #include "luminumbra_common/world/GameSession.h"
 #include "luminumbra_common/world/RockField.h"
+#include "luminumbra_common/world/RockSites.h"
 
 #include <gtest/gtest.h>
 
@@ -35,6 +36,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -1133,6 +1135,112 @@ TEST(KitRocks, RocksBlockRaysAndBodiesInBothHosts) {
     }
 }
 
+// The same source that the client and the dedicated server give their sessions.
+TEST(KitRocks, WalkingIntoAScatteredRockIsBlockedInBothHosts) {
+    const auto shapes = TestRocks();
+    const auto source = Luminumbra::World::WorldRockFields(shapes);
+    ASSERT_TRUE(source);
+
+    // A rock with its approach inside one column.
+    std::optional<glm::vec3> rock;
+    body::RockPose pose;
+    glm::ivec2 home{0};
+    {
+        const auto world = FlatWorld(false);
+        const auto field = source(*world);
+        for (int z = -32; z < 32 && !rock; ++z) {
+            for (int x = -32; x < 32 && !rock; ++x) {
+                const auto column = field->column(x, z);
+                if (!column || column->poses.size() != 1)
+                    continue;
+                const auto& at = column->poses.front().origin;
+                if (at.x > 5 && at.x < 11 && at.z > 3 && at.z < 13) {
+                    rock = glm::vec3{at.x + static_cast<float>(x) * kChunk,
+                                     at.y,
+                                     at.z + static_cast<float>(z) * kChunk};
+                    home = {x, z};
+                    pose = column->poses.front();
+                }
+            }
+        }
+    }
+    ASSERT_TRUE(rock);
+
+    // Walks 7 m along +X from 4 m before the rock. A capsule may slide round a slab that stands
+    // at an angle, so the rock blocks when the walker's axis never gets inside its footprint.
+    struct Walk {
+        float past = 0;       // end, relative to the rock's centre
+        float outside = 1e9f; // least distance from the axis to the footprint, negative inside
+    };
+    const auto clearance = [&](const glm::vec3& at) {
+        const auto& half = shapes->front().solids.front().half_extents;
+        const glm::dvec2 offset{at.x - rock->x, at.z - rock->z};
+        const double c = std::cos(pose.yaw), s = std::sin(pose.yaw);
+        const double along = std::abs(c * offset.x - s * offset.y) - half.x * pose.scale;
+        const double across = std::abs(s * offset.x + c * offset.y) - half.z * pose.scale;
+        return static_cast<float>(std::max(along, across));
+    };
+    const auto walk = [&](bool durable, bool avatar, bool rocks) {
+        Rig rig(durable);
+        if (rocks)
+            rig.world->set_rock_field(source(*rig.world));
+        const auto ground = rig.world->GetTerrainHeightAt(rock->x, rock->z);
+        if (durable) {
+            const auto owners = OwnersAt({{home.x, home.y}});
+            const auto outcome = rig.physics.prepare_collision_view(owners, {}, 1);
+            if (!outcome.ok() ||
+                rig.physics.freeze_collision_view(outcome.lease) != body::Refusal::None)
+                throw std::runtime_error("collision preparation refused");
+        } else {
+            Chunk chunk(IVec3(home.x, static_cast<int>(std::floor(ground / kChunk)), home.y));
+            rig.world->GenerateChunkData(chunk, 1);
+            if (!rig.physics.add_chunk_collision(chunk))
+                throw std::runtime_error("no chunk collision");
+        }
+        const glm::vec3 start{rock->x - 4, ground + 0.05f, rock->z};
+        // A durable host prepares its collisions before every tick, and again after an owner joins.
+        const auto prepare = [&](std::uint64_t tick) {
+            if (!rig.physics.prepare_simulation_collisions(std::span(&start, 1), tick))
+                throw std::runtime_error("no simulation collisions");
+        };
+        prepare(1);
+        constexpr float kStep = 1.0f / 30.0f;
+        Walk result;
+        const auto note = [&](const glm::vec3& at) {
+            result.past = at.x - rock->x;
+            result.outside = std::min(result.outside, clearance(at));
+        };
+        if (avatar) {
+            const auto index = rig.physics.create_avatar_character(start);
+            if (index == PhysicsSystem::kInvalidAvatar)
+                throw std::runtime_error("no avatar");
+            rig.physics.set_avatar_wish_velocity(index, {3, 0});
+            for (int i = 0; i < 70; ++i) {
+                prepare(static_cast<std::uint64_t>(i) + 2);
+                rig.physics.update_avatars(kStep);
+                note(rig.physics.get_avatar_position(index));
+            }
+        } else {
+            if (!rig.physics.create_player_controller(start))
+                throw std::runtime_error("no player");
+            for (int i = 0; i < 70; ++i) {
+                rig.physics.update_player({3, 0, 0}, false, 0, kStep);
+                note(rig.physics.get_player_position());
+            }
+        }
+        return result;
+    };
+    for (const auto& [durable, avatar] : {std::pair{false, false}, {false, true}, {true, true}}) {
+        SCOPED_TRACE(testing::Message() << "durable " << durable << ", avatar " << avatar);
+        const auto open = walk(durable, avatar, false);
+        EXPECT_GT(open.past, 1.0f);
+        EXPECT_LT(open.outside, -0.3f);
+        const auto blocked = walk(durable, avatar, true);
+        EXPECT_GT(blocked.outside, 0.25f);
+        EXPECT_LT(blocked.past, open.past - 0.5f);
+    }
+}
+
 TEST(KitRocks, HashesChangeOnlyWithARockAndPeersAgree) {
     const auto shapes = TestRocks();
     Rig plain(true), empty(true), left(true), right(true);
@@ -1196,6 +1304,7 @@ TEST(KitRocks, EveryProxyShapeBecomesASolid) {
         // Flat: Jolt refuses the hull, so its bounding box stands in.
         {.kind = Kind::Hull, .points = {{-1, 1, -1}, {1, 1, -1}, {1, 1, 1}, {-1, 1, 1}}}};
     const std::array<float, 4> tops{2, 3, 2, 1};
+    const auto jolt = Luminumbra::Systems::acquire_jolt_runtime_lease();
     for (std::size_t i = 0; i < solids.size(); ++i) {
         SCOPED_TRACE(i);
         body::ViewColumn column;

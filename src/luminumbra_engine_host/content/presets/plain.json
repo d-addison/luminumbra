@@ -1,0 +1,28 @@
+{
+  "name": "Engine plain",
+  "description": "Rolling terrain with every optional feature off: needs no game content.",
+  "schema_rev": 9,
+  "generation_params": {
+    "terrain": {
+      "surface_sampling_revision": 3,
+      "base_frequency": 0.006,
+      "base_amplitude": 14.0,
+      "octaves": 5,
+      "persistence": 0.5,
+      "lacunarity": 2.0,
+      "height_offset": 5.0,
+      "island_mask_enabled": false,
+      "hydro": {"enabled": false}
+    },
+    "biomes": {"table": "", "relief_enabled": false},
+    "features": {
+      "caves_enabled": false,
+      "cave_frequency": 0.02,
+      "rivers_enabled": false,
+      "lakes_enabled": false,
+      "cliffs_enabled": false,
+      "structures_enabled": false,
+      "surface_breaks_enabled": false
+    }
+  }
+}

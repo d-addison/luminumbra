@@ -40,7 +40,6 @@ _SERVER_RUNNER_VARIANTS = (
     "world-open refusal owns the shipping replay body with common-only headers.",
 )
 ALLOWLIST = {
-    "src/luminumbra_server/ServerWorldRunner.cpp": _SERVER_RUNNER_VARIANTS,
     "src/luminumbra_server/modes/ModeHelpers.cpp": _SERVER_RUNNER_VARIANTS,
     "src/luminumbra_server/modes/Replay.cpp": _SERVER_RUNNER_VARIANTS,
     "src/luminumbra_common/core/GraphicsPresetClassifier.cpp": (

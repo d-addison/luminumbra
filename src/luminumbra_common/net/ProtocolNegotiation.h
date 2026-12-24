@@ -21,6 +21,8 @@ struct SessionProtocol {
     std::uint16_t patch = 0;
     std::uint16_t replication_protocol_version = kReplProtocolVersion;
     std::uint64_t mod_set_identity = 0;
+    // World::RockShapesDigest of the installed kit rocks, which block bodies. 0 without any.
+    std::uint64_t rock_kit = 0;
 
     // The network freeze follows the engine version, as the save freeze does: it is off
     // for every 0.x build and on from 1.0.0.
@@ -38,7 +40,7 @@ struct SessionProtocol {
     return (!a.frozen() && !b.frozen()) || (a.major == b.major && a.minor == b.minor);
 }
 
-// This build's version, live replication version and the empty mod set.
+// This build's version, live replication version, the empty mod set and no rock kit.
 [[nodiscard]] SessionProtocol CurrentSessionProtocol();
 
 struct ProtocolVerdict {
@@ -46,7 +48,7 @@ struct ProtocolVerdict {
     std::string reason; // Player-facing refusal text; empty when accepted.
 };
 
-// Replication version and mod set must always match. Once either side is frozen the
+// Replication version, mod set and rock kit must always match. Once either side is frozen the
 // engine major and minor must match too, while patch versions interoperate.
 [[nodiscard]] ProtocolVerdict NegotiateSessionProtocol(const SessionProtocol& local,
                                                        const SessionProtocol& peer);

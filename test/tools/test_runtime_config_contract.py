@@ -199,13 +199,13 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertIn("contributors.WriteMetadata(modules,kRequiredModules,metadata)", adapter)
         self.assertIn("contributors.LegacyCanonicalState(modules,kRequiredModules,kContributorId)", adapter)
 
-    def test_clock_contributor_registration_stays_in_game_source(self):
+    def test_clock_contributor_registration_stays_in_its_adapter(self):
         for relative in ("persistence/WorldSaveService.cpp", "world/GameSession.cpp",
                          "world/AuthorityHashState.cpp"):
             with self.subTest(source=relative):
                 source = (ROOT / "src/luminumbra_common" / relative).read_text(encoding="utf-8")
                 self.assertNotIn("WorldClockAuthorityAdapter", source)
-        source = (ROOT / "src/luminumbra_common/game/WorldClockAuthorityAdapter.cpp").read_text(
+        source = (ROOT / "src/luminumbra_common/persistence/WorldClockAuthorityAdapter.cpp").read_text(
             encoding="utf-8")
         for header in re.findall(r'^\s*#\s*include\s*["<]([^">]+)', source, re.MULTILINE):
             with self.subTest(header=header):
@@ -304,6 +304,13 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         cls.runner = compact_cpp((ROOT / "src/luminumbra_server/ServerWorldRunner.cpp").read_text(encoding="utf-8"))
         cls.admission = compact_cpp((ROOT / "src/luminumbra_server/modes/ModeHelpers.cpp").read_text(encoding="utf-8"))
 
+    def test_an_explicit_timelapse_start_time_reaches_the_frame_clock(self):
+        # With a zero day step the frame loop used to drop an explicit start time.
+        self.assertIn("if(Luminumbra::TimelapseVista::PinsTimeOfDay(g_app.capture.timelapse_frames,"
+                      "g_app.capture.timelapse_daystep,g_app.capture.timelapse_moon,"
+                      "g_app.capture.timelapse_tod_explicit)){"
+                      "renderPipeline.set_time_of_day(g_app.capture.timelapse_tod);}", self.client)
+
     def test_capture_float_parse_failures_refuse_before_continuing(self):
         # Pin each strict helper's assignment and adjacent exception boundary.
         for variable, target, flag in (
@@ -319,6 +326,8 @@ class RuntimeConfigSourceContract(unittest.TestCase):
                 assignment = ("g_app.capture.fixed_cam_pos=glm::vec3((*cp)[0],(*cp)[1],(*cp)[2]);"
                               "g_app.capture.fixed_cam=true;" if variable == "cp" else
                               f"g_app.capture.{target}=*{variable};")
+                if variable == "t0":  # an explicit start time also holds with a zero day step
+                    assignment += "g_app.capture.timelapse_tod_explicit=true;"
                 self.assertEqual(cpp_block(body, "if("), "{" + assignment + "}")
                 boundary = self.client[self.client.index(parse) + len("try") + len(body):]
                 self.assertTrue(boundary.startswith("catch(conststd::invalid_argument&error){"))

@@ -640,6 +640,52 @@
         "7 Water = 7"
       ]
     },
+    "include/luminumbra/engine/EngineHost.h": {
+      "#": [
+        "# if defined ( _WIN32 )",
+        "# if defined ( LUMINUMBRA_ENGINE_HOST_BUILD )",
+        "# define LUMINUMBRA_ENGINE_API __declspec ( dllexport )",
+        "# else",
+        "# define LUMINUMBRA_ENGINE_API __declspec ( dllimport )",
+        "# endif",
+        "# else",
+        "# define LUMINUMBRA_ENGINE_API",
+        "# endif",
+        "# undef LUMINUMBRA_ENGINE_API"
+      ],
+      "global": [
+        "namespace luminumbra :: engine"
+      ],
+      "global / namespace luminumbra :: engine": [
+        "struct EngineConfig",
+        "struct EngineState",
+        "class EngineHost final"
+      ],
+      "global / namespace luminumbra :: engine / class EngineHost final": [
+        "LUMINUMBRA_ENGINE_API explicit EngineHost ( const EngineConfig & config )",
+        "LUMINUMBRA_ENGINE_API ~ EngineHost ( )",
+        "EngineHost ( const EngineHost & ) = delete",
+        "EngineHost & operator = ( const EngineHost & ) = delete",
+        "EngineHost ( EngineHost && ) = delete",
+        "EngineHost & operator = ( EngineHost && ) = delete",
+        "LUMINUMBRA_ENGINE_API void tick ( )",
+        "[ [ nodiscard ] ] LUMINUMBRA_ENGINE_API std :: uint64_t tick_count ( ) const noexcept",
+        "[ [ nodiscard ] ] LUMINUMBRA_ENGINE_API EngineState state ( ) const"
+      ],
+      "global / namespace luminumbra :: engine / struct EngineConfig": [
+        "std :: filesystem :: path content_root",
+        "std :: filesystem :: path preset",
+        "int seed = 0",
+        "int chunk_radius = 1"
+      ],
+      "global / namespace luminumbra :: engine / struct EngineState": [
+        "std :: string preset_hash",
+        "std :: size_t chunks = 0",
+        "std :: uint64_t terrain_hash = 0",
+        "std :: string wind_hash",
+        "std :: string weather_hash"
+      ]
+    },
     "include/luminumbra/modules/ModuleRegistry.h": {
       "global": [
         "namespace Luminumbra"

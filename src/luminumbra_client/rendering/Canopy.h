@@ -25,6 +25,8 @@ struct CanopySource {
 struct Canopy {
     static constexpr std::array<const char*, 3> roles{"trunk", "branches", "leaves"};
     static std::string Key(std::size_t role);
+    // The forest shares one camera draw budget, whichever source its trees come from.
+    static constexpr std::size_t kForestDraws = 24;
 
     std::string part;
     std::string digest;
@@ -53,6 +55,16 @@ struct Canopy {
                           const Client::App::WorldContentKit& kit,
                           const Client::App::PartSounds& sounds,
                           const std::filesystem::path& directory);
+
+    // A tree may join its branches to the trunk mesh, which saves their draws.
+    bool has(std::size_t role) const {
+        return !meshes.front()[role].indices.empty();
+    }
+    // Camera draws for any number of standing copies: one for each role and mesh level, and
+    // one for the far picture. Levels of equal deviation never show together.
+    std::size_t draws() const;
+    // Refuses a forest above the budget, naming its count.
+    static void CheckForest(std::span<const std::shared_ptr<const Canopy>> trees);
 
     // Fits quadExtent to the full-detail mesh from every atlas direction.
     void MeasureQuad();

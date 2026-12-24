@@ -5,12 +5,14 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <glm/glm.hpp>
 #include <span>
 #include <vector>
 
 namespace Luminumbra::Rendering {
+struct StaticTexture;
 struct RenderContext;
 class RenderResourceRegistry;
 struct TerrainCullingTestPeer;
@@ -79,6 +81,18 @@ public:
     // Uploads three complete 512x512 RGBA mip chains (albedo, normal, surface) into the next
     // free layer and returns it, or -1 when the arrays are full.
     int upload_static_model_layer(const std::array<const unsigned char*, 3>& chains);
+
+    // One kit material with its own size: base colour, normal, and occlusion, roughness and
+    // metallic, each with a complete chain. Block-compressed images stay compressed.
+    struct ModelPage {
+        std::array<TextureHandle, 3> maps{};
+        std::array<u32, 3> names{};
+        float roughness = 0; // Mean, from the last level.
+    };
+    ModelPage upload_model_page(const std::array<StaticTexture, 3>& maps);
+    void release_model_pages();
+    // Part of static_model_texture_bytes(), but not of pinned_bytes().
+    std::size_t model_page_bytes() const;
 
     void update_aether_field(std::span<const float> cells,
                              glm::vec2 origin,
@@ -177,6 +191,11 @@ private:
     u32 m_staticModelNormalArray = 0;
     u32 m_staticModelSurfaceArray = 0;
     int m_staticModelNextLayer = 0;
+    struct PageMap {
+        u32 name = 0;
+        std::size_t bytes = 0;
+    };
+    std::deque<PageMap> m_modelPages; // The ledger borrows the address of each name.
     TextureHandle m_field;
     glm::vec2 m_field_origin{0.0f};
     float m_cell_size = 24.0f;

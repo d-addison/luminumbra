@@ -1,4 +1,4 @@
-#include "PlayerAvatar.h"
+#include "CharacterOwner.h"
 #include "body/BodyContinuation.h"
 
 #include <Jolt/Jolt.h>

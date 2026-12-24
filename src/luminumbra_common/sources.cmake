@@ -1,13 +1,16 @@
-# This file lists all source files for the 'luminumbra_common' target.
-# Paths are anchored to this file so the list is safe to include from any
+# Source files of the engine library and of the composed game library built on it.
+# Paths are anchored to this file so the lists are safe to include from any
 # CMakeLists.txt in the tree.
-set(COMMON_SOURCES
+
+# Engine: no file here may reach a game-owned header, directly or through other
+# headers. tools/ci/test_engine_game_boundary.py holds the ownership list and
+# checks this with no exceptions.
+set(COMMON_ENGINE_SOURCES
     # AI
     ${CMAKE_CURRENT_LIST_DIR}/ai/InstinctPlanner.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ai/InstinctSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ai/InstinctLocomotionSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ai/StimulusChannels.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/ai/CreaturePersistence.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ai/DistantPolicy.cpp
 
     # Prop containers (opt-in; zero instances do zero work)
@@ -23,7 +26,6 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/persistence/DestructionPersistence.cpp
 
     # Game items
-    ${CMAKE_CURRENT_LIST_DIR}/game/ItemCatalogue.cpp
 
     # Fields
     ${CMAKE_CURRENT_LIST_DIR}/fields/ScalarFieldDiffusion.cpp
@@ -61,6 +63,7 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/core/FilesystemPath.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/GraphicsCapabilitySettings.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/GraphicsPresetClassifier.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/core/InstalledPacks.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/JobSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/IoExecutor.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/Log.cpp
@@ -78,27 +81,26 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/body/FeatureRegistry.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/BodySweep.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/BodyMotion.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/BodySoundEvents.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/BodyStep.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/BipedMotion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/BodyResources.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/BodyPosture.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/ai/CreatureBodyIntent.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ai/BodyWish.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/BodyNavigation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/TraversalAdmission.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/TraversalAction.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/BodyHands.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/game/BodyCustody.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/body/BodyCustody.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/HeldMotion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/GroundActions.cpp
     ${CMAKE_CURRENT_LIST_DIR}/animation/ActionPose.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/Buoyancy.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/FallRecovery.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/BodyAim.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/game/BodyItemProfile.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/AimAssist.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/MeleeClock.cpp
     ${CMAKE_CURRENT_LIST_DIR}/body/RoleContacts.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/game/BodyEffects.cpp
 
     # Read-only content overlays
     ${CMAKE_CURRENT_LIST_DIR}/vfs/ContentVfs.cpp
@@ -113,11 +115,15 @@ set(COMMON_SOURCES
     # Net
     # delay-based lockstep transport (engine-generic; LoopbackTransport
     # for gates/tests, _WIN32-guarded TcpTransport for loopback+LAN).
+    ${CMAKE_CURRENT_LIST_DIR}/net/LockstepResume.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/LockstepSession.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/ProtocolNegotiation.cpp
     #  authoritative-server state-replication wire protocol.
     ${CMAKE_CURRENT_LIST_DIR}/net/ReplicationProtocol.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/ReplicationAdmission.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/net/SessionJoinProtocol.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/net/SessionProof.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/net/SessionJoin.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/BodyCommands.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/BodyPrediction.cpp
     ${CMAKE_CURRENT_LIST_DIR}/replay/BodyTickRecord.cpp
@@ -147,6 +153,7 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/persistence/ExploredAreaPersistence.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/ExploredAreaRecord.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/FarOverlaySave.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/persistence/WorldClockAuthorityAdapter.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/WorldSaveService.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/SavedWorldCatalog.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/AsyncSavedWorldCatalog.cpp
@@ -217,11 +224,8 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/world/WaterfallSites.cpp
     ${CMAKE_CURRENT_LIST_DIR}/replay/RegionScheduleTrace.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/WorldClock.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/game/WorldClockAuthorityAdapter.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/AuthorityHashState.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/game/RuntimeCheckpoint.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/world/GameSession.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/world/CreatureRegions.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/WorldMetadata.cpp
     #  semantic-knob -> generation_params response table + persisted layer.
     ${CMAKE_CURRENT_LIST_DIR}/world/KnobLayer.cpp
     #  constrained fixed-topology layer graph (compiles bit-exact to params).
@@ -232,13 +236,38 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/world/CaveSurvey.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/CaveManifest.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/PhysicsOwnerState.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/world/PlayerAvatar.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/RockField.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/RockSites.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/StructurePlacement.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/TerrainPresetLoader.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/StationDiscovery.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/WorldAnomalySweep.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/WorldStreamingState.cpp
+)
+
+# Game policy compiled into luminumbra_common on top of the engine.
+set(COMMON_GAME_SOURCES
+    ${CMAKE_CURRENT_LIST_DIR}/ai/CreaturePersistence.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/ItemCatalogue.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/BodyItemProfile.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/BipedRoster.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/BodyEffects.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/persistence/SessionAuthority.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/replay/SessionReplay.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/RuntimeCheckpoint.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/SessionWorld.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/GameSession.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/GameSessionPhysics.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/CreatureRegions.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/PlayerAvatar.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/SessionSpecies.cpp
+)
+
+# Stands in for the game half of world/SessionContent.h and
+# persistence/SessionAuthority.h in hosts that carry no game.
+set(COMMON_ENGINE_ONLY_SOURCES
+    ${CMAKE_CURRENT_LIST_DIR}/persistence/EngineOnlyAuthority.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/EngineOnlySession.cpp
 )
 
 # The numeric project version comes from VERSION, without build metadata.

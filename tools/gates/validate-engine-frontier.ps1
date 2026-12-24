@@ -717,23 +717,20 @@ function Test-PhysicsReplay {
     if (-not $analysis.passed) {
         throw "Physics replay analysis reported failure"
     }
-    if ($analysis.controller.input_api -ne "ApplyReplayInput") {
-        throw "Physics replay analysis must require PlayerController::ApplyReplayInput"
+    if ($analysis.controller.input_api -ne "LocalBodyHost::Dispatch") {
+        throw "Physics replay analysis must require LocalBodyHost::Dispatch"
     }
-    if ($analysis.controller.snapshot_api -ne "CaptureReplaySnapshot") {
-        throw "Physics replay analysis must require PlayerController::CaptureReplaySnapshot"
+    if ($analysis.controller.snapshot_api -ne "BodyState") {
+        throw "Physics replay analysis must require BodyState"
     }
-    if ($analysis.controller.frame_counter_api -ne "ResetReplayFrameCounter") {
-        throw "Physics replay analysis must require PlayerController::ResetReplayFrameCounter"
-    }
-    if ($analysis.physics.include_bridge -ne "../systems/PhysicsSystem.h") {
-        throw "Physics replay analysis must preserve the assigned PhysicsSystem include bridge"
+    if ($analysis.controller.step_api -ne "StepBodies") {
+        throw "Physics replay analysis must require StepBodies"
     }
     if ([int64]$analysis.replay.frame_count -lt 10) {
         throw "Physics replay must execute at least 10 deterministic frames"
     }
-    if ($analysis.replay.fixed_delta_seconds -ne 0.016666667) {
-        throw "Physics replay must use the fixed 60Hz replay timestep"
+    if ($analysis.replay.fixed_delta_seconds -ne 0.033333333) {
+        throw "Physics replay must use the fixed 30 Hz body timestep"
     }
     if ([string]::IsNullOrWhiteSpace($analysis.replay.checksum)) {
         throw "Physics replay analysis is missing the replay checksum"
@@ -749,13 +746,9 @@ function Test-PhysicsReplay {
         "replay input frame contract declared",
         "replay snapshot contract declared",
         "replay frame application api declared",
-        "replay frame application api implemented",
-        "live update routes through replay api",
-        "replay snapshot captures endstate",
-        "replay frame counter reset api implemented",
-        "walking reducer avoids live sprint polling",
-        "noclip reducer avoids live sprint polling",
-        "physics include bridge remains intact"
+        "live update submits the sealed command",
+        "replay refuses a tick out of order",
+        "walking reducer avoids live device polling"
     )
     $checks = @($analysis.checks)
     foreach ($requiredCheck in $requiredChecks) {
@@ -2536,7 +2529,7 @@ function Test-WeatherVisual {
     Assert-PpmArtifact -Path $analysis.weather_screenshot -ArtifactDir $visualDir -Name "WeatherVisual weather"
 
     # the WeatherVisual gate ALSO asserts the LIGHTNING strike FRAME --
-    # the photography timing shot. The same weather_visual_smoke run fires a
+    # the timing shot. The same weather_visual_smoke run fires a
     # deterministically scheduled strike during the weather phase and captures a
     # NEIGHBOUR (pre-strike) frame + the STRIKE frame. The gate asserts (a) a
     # full-scene luminance PULSE (frame-mean luminance spike vs the neighbour) and
@@ -6977,7 +6970,7 @@ function Test-DeterminismAudit {
     # --- 6. Exposure metering + froxel temporal jitter are render-only ---
     # Render auto-exposure / eye-adaptation / froxel volumetrics are the
     # constructs that MUST stay render-residency. Bare "exposure" is legitimate on the
-    # sim path (PhotoScoring photographic exposure; PlantGrowth light exposure) and is
+    # sim path (PlantGrowth light exposure) and is
     # deliberately NOT matched — only the render-feedback identifiers are.
     $rexRe = '(?i)(froxel|auto[_-]?exposure|autoexposure|eye[_-]?adaptation|eyeadaptation)'
     $exposureRoots = @(

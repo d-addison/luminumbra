@@ -2,6 +2,7 @@
 #include "../KitGlassImport.h"
 #include "KitFinishTable.h"
 #include "KitTextures.h"
+#include "luminumbra_common/authoring/MaterialGrain.h"
 
 #include <cgltf.h>
 #include <nlohmann/json.hpp>
@@ -103,8 +104,11 @@ void CompileEmission(const Json& material,
     }
     for (const auto& key : extras.items())
         Check(!key.key().starts_with("luminumbra_") || key.key() == "luminumbra_emission" ||
-                  key.key() == "luminumbra_material_class",
+                  key.key() == "luminumbra_material_class" || key.key() == Authoring::kGrainKey,
               "material.extras_unknown");
+    Check(!extras.contains(Authoring::kGrainKey) ||
+              Authoring::GrainIndex(extras.at(Authoring::kGrainKey)),
+          "material.grain");
     const auto key = layer.at("extension").get<std::string>();
     const auto& range = layer.at("strength");
     const bool hasExtension = extensions.contains(key);

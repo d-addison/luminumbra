@@ -497,7 +497,8 @@ vec3 TriPlanar(vec3 worldPos, vec3 normal, sampler2DArray texArray, float layer,
 }
 
 // StaticFinishKind. Legacy draws never reinterpret normal.ba or authored RGB.
-const int COAT = 2, PEARL = 3, SHEEN = 4, THIN = 5, BRUSHED = 7, SUBSURFACE = 8, COATED = 9;
+const int COAT = 2, PEARL = 3, SHEEN = 4, THIN = 5, BRUSHED = 7, SUBSURFACE = 8, COATED = 9,
+          LEAF = 10;
 struct KitFinish {
     int kind;
     float f0;
@@ -507,9 +508,10 @@ KitFinish finish = KitFinish(0, .04, vec4(0.0));
 
 void readFinish(float tag, vec2 packedBytes, vec3 normal) {
     uint code = uint(round(tag));
-    // Subsurface and creature coats occupy even binary16 tags 2048..3070.
+    // Subsurface, creature coats and leaves occupy even binary16 tags 2048..3582.
     if (code >= 2048u) code = 2048u + ((code - 2048u) >> 1);
     finish.kind = int(code >> 8);
+    if (finish.kind == LEAF) finish.kind = SUBSURFACE; // Only the snow differs.
     uvec2 bytes = uvec2(round(packedBytes * 255.0));
     uint bits = (code & 255u) | (bytes.x << 8) | (bytes.y << 16);
     finish.f0 = float(bits & 255u) * (.1 / 255.0);
@@ -534,6 +536,16 @@ void readFinish(float tag, vec2 packedBytes, vec3 normal) {
         finish.layer.w = float(bits & 255u) / 255.0;
         finish.f0 = .04;
     }
+}
+
+// Kit props took their snow in static_asset.frag. Leaves and creatures take it here.
+void settleSnow(float tag, vec3 position, float up, inout vec3 albedo, inout float roughness) {
+    bool leaf = tag >= 3072.0; // leaf_light.glsl
+    if (tag > 0.5 && finish.kind != COATED && !leaf) return;
+    float amount = localSnowCover(u_snowCover, position, up);
+    albedo = mix(albedo, vec3(0.88, 0.91, 0.96), amount);
+    roughness = mix(roughness, 0.95, amount);
+    if (leaf) finish.layer.a *= 1.0 - amount; // Snow stops the light that crosses the leaf.
 }
 
 // Approximate the round trip through a single film at three wavelengths.
@@ -907,11 +919,8 @@ void main() {
     // albedo, fully rough) by the render-only cover scalar, BEFORE F0/roughness
     // derive from them. u_snowCover == 0 (the default) touches nothing:
     // byte-identical. The far-water sheet (200) keeps its authored look.
-    if ((!authored || finish.kind == COATED) && u_snowCover > 0.001 && MaterialID != 200u) {
-        float snowAmt = localSnowCover(u_snowCover, FragPos, Normal.y);
-        Albedo = mix(Albedo, vec3(0.88, 0.91, 0.96), snowAmt);
-        Roughness = mix(Roughness, 0.95, snowAmt);
-    }
+    if (u_snowCover > 0.001 && MaterialID != 200u)
+        settleSnow(authoredSurface.a, FragPos, Normal.y, Albedo, Roughness);
 
     // Orthographic rays are parallel: camera-space +Z points toward the
     // viewer at every fragment, including off-center orthographic views.

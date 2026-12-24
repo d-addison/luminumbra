@@ -55,7 +55,7 @@ See the [extension guide](https://github.com/d-addison/luminumbra/blob/136e823e5
 installation, supported assets and receipt behavior. Run the portable contracts
 with `python -B -m unittest discover -s tools/blender/authoring/extension_tests -v`.
 The native probe is `tools/blender/authoring/extension_tests/native_recipe_probe.py`;
-it requires an isolated interactive Blender editor with event simulation enabled,
+it requires an isolated interactive Blender editor started with `--enable-event-simulate`,
 factory startup, disabled automatic scripts and separate user resources.
 
 ## September 13 integration qualification

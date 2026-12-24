@@ -217,7 +217,7 @@ function(luminumbra_configure_first_party_target TARGET_NAME)
 endfunction()
 
 #  determinism contract (FP flag pinning). The simulation-authority
-# targets (luminumbra_common, luminumbra_server_app) must produce bit-identical
+# targets (luminumbra_engine, luminumbra_common, luminumbra_server_app) must produce bit-identical
 # floating point across optimization levels and machines so the lockstep
 # world_hash oracle can rely on it. The hazard here is FMA
 # CONTRACTION: Jolt exports -mavx2 -mfma -mfpmath=sse as PUBLIC compile options
@@ -372,7 +372,7 @@ foreach(CLIENT_EXE_TARGET IN ITEMS luminumbra_client_app luminumbra_client_qa_ap
   )
 endforeach()
 
-target_include_directories(luminumbra_common PUBLIC
+target_include_directories(luminumbra_engine PUBLIC
     "${LUMINUMBRA_ENGINE_VERSION_INCLUDE_DIR}"
 )
 
@@ -380,7 +380,12 @@ target_include_directories(luminumbra_common PUBLIC
 # luminumbra_pin_fp_determinism rationale above). Proven hash-neutral in the
 # landing commit (HeadlessServerTick world_hash unchanged) because debug -O0
 # never contracted; this guards the release lane and cross-machine builds.
+luminumbra_pin_fp_determinism(luminumbra_engine)
 luminumbra_pin_fp_determinism(luminumbra_common)
+luminumbra_pin_fp_determinism(luminumbra_engine_headless)
+luminumbra_pin_fp_determinism(luminumbra_engine_host)
+luminumbra_pin_fp_determinism(luminumbra_engine_graphical)
+luminumbra_pin_fp_determinism(luminumbra_server_engine)
 luminumbra_pin_fp_determinism(luminumbra_server_app)
 
 # --- FINAL DEPENDENCY LINK ---
@@ -431,6 +436,10 @@ endif()
 
 foreach(FIRST_PARTY_TARGET IN ITEMS
   asset_processor
+  luminumbra_engine
+  luminumbra_engine_headless
+  luminumbra_engine_host
+  luminumbra_engine_graphical
   luminumbra_common
   luminumbra_client_main
   luminumbra_client_shipping
@@ -453,10 +462,13 @@ luminumbra_pin_fp_determinism(asset_processor)
 # retroactively turning those warnings into hard errors, instrument it for
 # coverage ONLY (no warning-as-error flags). This is a no-op unless the
 # `coverage` preset set LUMINUMBRA_ENABLE_COVERAGE.
+luminumbra_enable_coverage(luminumbra_client_engine)
 luminumbra_enable_coverage(luminumbra_client)
+luminumbra_enable_frame_pointers(luminumbra_client_engine)
 luminumbra_enable_frame_pointers(luminumbra_client)
 # Avoid unoptimized upload-queue scans in the GCC ASan test lane.
 if(LUMINUMBRA_ENABLE_ASAN AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  target_compile_options(luminumbra_client_engine PRIVATE $<$<CONFIG:Debug>:-O1>)
   target_compile_options(luminumbra_client PRIVATE $<$<CONFIG:Debug>:-O1>)
 endif()
 # The QA harness library carries the RuntimeScenarioHarness TU that used to

@@ -1,3 +1,4 @@
+#include "../BalancedBodies.h"
 #include "ModeHelpers.h"
 #include "Modes.h"
 #include "SmokeArtifact.h"
@@ -19,6 +20,8 @@ SmokeRunResult RunSmokeOnce(const ServerCliOptions& options, const char* run_lab
     config.simulation_smoke = true;
     config.world_id.clear(); // determinism runs always boot fresh worlds
     config.world_name = std::string("Headless Smoke ") + run_label;
+    if (!Luminumbra::Server::UseDurableBodies(config))
+        return result;
 
     Luminumbra::Server::ThrowawaySaveDirGuard save_cleanup;
     Luminumbra::Server::ServerWorldRunner runner(std::move(config));
@@ -66,10 +69,9 @@ SmokeRunResult RunSmokeOnce(const ServerCliOptions& options, const char* run_lab
     //  avatar physics telemetry — confirm the server-authoritative avatar
     // characters SETTLED on the terrain (grounded; not fallen through the world).
     if (!runner.Avatars().empty()) {
-        auto* phys = runner.Session() ? runner.Session()->GetPhysicsSystem() : nullptr;
         int grounded = 0;
-        for (std::size_t i = 0; i < runner.Avatars().size(); ++i) {
-            if (phys && phys->is_avatar_grounded(i))
+        for (const auto& entry : session->BodyRoster().entries()) {
+            if (entry.ledger.state().support.support_id != 0)
                 ++grounded;
         }
         const auto& a0 = runner.Avatars().front();

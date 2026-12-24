@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -219,6 +220,22 @@ enum class Run {
     Turn
 };
 
+// Full gait cycle in mm for the 1.2 m fixture rig, a third of the shipped one. At
+// full speed every preset takes 2 walking, 3 sprinting, 1.5 crouched and 0.75
+// prone steps per second on the shipped rig. The cycle falls linearly to 2/9 of
+// the rig's own as the body slows. A limp is 65% of both.
+double Stride(const Reference& ref, const BodyState& state, int speed, bool limp) {
+    const bool sprint = state.gait == 2;
+    const double full_speed = state.posture == 1   ? ref.crouch
+                              : state.posture == 2 ? ref.prone
+                              : sprint             ? ref.sprint
+                                                   : ref.walk;
+    const double steps = state.posture == 1 ? 1.5 : state.posture == 2 ? 0.75 : sprint ? 3.0 : 2.0;
+    const double part = limp ? 0.65 : 1.0;
+    const double slow = 1200 * 2.0 / 9.0, full = 2 * full_speed / steps / 3;
+    return part * (slow + (full - slow) * speed / (full_speed * part));
+}
+
 void Trace(const Reference& ref, Run run) {
     const int posture = run == Run::Crouch ? 1 : run == Run::Prone ? 2 : 0;
     const bool resources = run != Run::Disabled;
@@ -280,8 +297,9 @@ void Trace(const Reference& ref, Run run) {
         EXPECT_EQ(state.velocity_mm_s[1], 0);
         remainder += expected;
         distance += remainder / 30;
+        const int travel = std::abs(remainder / 30);
         phase = static_cast<std::uint16_t>(
-            phase + Nearest(std::abs(remainder / 30) * 65536, limp ? 780 : 1200));
+            phase + std::lround(travel * 65536.0 / Stride(ref, state, travel * 30, limp)));
         EXPECT_EQ(state.gait_phase, phase);
         remainder %= 30;
         EXPECT_EQ(state.position_residual[2], remainder);

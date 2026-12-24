@@ -1,3 +1,4 @@
+#include "../BalancedBodies.h"
 #include "../HeavyComparison.h"
 #include "JsonArtifact.h"
 #include "ModeHelpers.h"
@@ -162,6 +163,8 @@ int RunHeavy(const ServerCliOptions& options,
     cfgOrig.world_name = "Heavy Original";
     cfgOrig.heavy_snapshot = true;
     cfgOrig.autosave_interval_ticks = 0; // explicit save below; no autosave noise
+    if (!Luminumbra::Server::UseDurableBodies(cfgOrig))
+        return 1;
 
     // Both runners and the full snapshot share this fresh world's save directory.
     Luminumbra::Server::ThrowawaySaveDirGuard save_cleanup;
@@ -220,6 +223,8 @@ int RunHeavy(const ServerCliOptions& options,
     cfgLoad.world_name = "Heavy Loaded";
     cfgLoad.heavy_snapshot = true;
     cfgLoad.autosave_interval_ticks = 0;
+    if (!Luminumbra::Server::UseDurableBodies(cfgLoad))
+        return 1;
 
     Luminumbra::Server::ServerWorldRunner loaded(std::move(cfgLoad), profile);
     if (!loaded.Boot()) {

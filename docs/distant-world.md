@@ -198,7 +198,7 @@ Qualification must pin the cave-dense revision and identity. The packaged
 `worlds/atlas/presets/cave_dense.json` uses schema 9 and sampling revision 3.
 The revision-6 fixture is frozen in `worlds/atlas/presets-rev6/cave_dense.json`.
 When comparing captures or syncing the game fixture and identity sidecar,
-use shipping checksum `dd8b34e77fc8ee3d` and loader hash `6a26ccf02310a876`
+use shipping checksum `dd8b34e77fc8ee3d` and loader hash `a4041c5bf8d5aa0b`
 including dependencies.
 
 ### Edits and the far authority overlay
@@ -423,7 +423,7 @@ stays opposite the sun; the disc's visible phase and shaders are unchanged.
 
 Renderer fallbacks advance elapsed time and then warp solar angle. The default
 wall-clock day derives to 5,400 seconds. Direct solar pins use the inverse
-mapping for smooth release; photo hold and later scenario pins retain precedence.
+mapping for smooth release; later scenario pins retain precedence.
 Debug day length changes only solar pacing. Simulation speed hotkeys retain
 their existing batching and pause–16× range; ideal 16× gives a 337.5-second day.
 

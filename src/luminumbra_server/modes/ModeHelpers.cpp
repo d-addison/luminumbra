@@ -1,5 +1,8 @@
 #include "ModeHelpers.h"
+#include "../BalancedBodies.h"
 #include "luminumbra_common/ai/DistantPolicy.h"
+#include "luminumbra_common/core/Log.h"
+#include "luminumbra_common/world/RockSites.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -55,7 +58,32 @@ bool ReadPresetInput(const ServerCliOptions& options,
                path, Persistence::SavedInputLimits::kPresetBytes, source, missing, false) &&
            !missing;
 }
+
+// The configuration a host with these options gives its session, without a world.
+bool ConfigureRuntimeSession(const ServerCliOptions& options,
+                             Luminumbra::world::GameSession& session) {
+    const auto root =
+        options.root.empty() ? std::filesystem::path(".") : std::filesystem::path(options.root);
+    session.ApplySystemConfig(options.systems_config_override
+                                  ? *options.systems_config_override
+                                  : luminumbra::core::SystemConfig::LoadFromRuntimeRoot(root));
+    const auto runner_config = RunnerConfigFrom(options);
+    session.SetFiniteHydrologyEnabled(runner_config.finite_hydrology);
+    if (runner_config.region_scheduler)
+        session.SetRegionSchedulerConfig(*runner_config.region_scheduler);
+    return !runner_config.weather_schedule ||
+           session.SetWeatherSchedule(*runner_config.weather_schedule);
+}
 } // namespace
+
+std::optional<Luminumbra::Net::BodyWireIdentity>
+RuntimeBodyIdentityFrom(const ServerCliOptions& options) {
+    Luminumbra::world::GameSession session;
+    if (!ConfigureRuntimeSession(options, session))
+        return std::nullopt;
+    return Luminumbra::Server::BalancedBodyIdentity(
+        session.EffectiveIdentityValues().EffectiveAuthorityRulesRevision());
+}
 
 Luminumbra::Net::HelloMsg RuntimeHelloFrom(const ServerCliOptions& options) {
     namespace fs = std::filesystem;
@@ -64,16 +92,18 @@ Luminumbra::Net::HelloMsg RuntimeHelloFrom(const ServerCliOptions& options) {
     hello.seed = std::strtoull(options.seed.c_str(), nullptr, 10);
     hello.preset = options.preset;
     hello.client_id = LocalNetworkPlayerId(options);
+    if (options.session)
+        hello.protocol_version = Luminumbra::Net::kSessionDiscoveryProtocol;
+    try {
+        hello.protocol.rock_kit =
+            Luminumbra::World::RockShapesDigest(Luminumbra::World::InstalledRockShapes(root));
+    } catch (const std::exception& e) {
+        // Shared admission refuses the empty preset identity.
+        LUMINUMBRA_CORE_ERROR("Content pack refused: {}", e.what());
+        return hello;
+    }
     Luminumbra::world::GameSession session;
-    session.ApplySystemConfig(options.systems_config_override
-                                  ? *options.systems_config_override
-                                  : luminumbra::core::SystemConfig::LoadFromRuntimeRoot(root));
-    const auto runner_config = RunnerConfigFrom(options);
-    session.SetFiniteHydrologyEnabled(runner_config.finite_hydrology);
-    if (runner_config.region_scheduler)
-        session.SetRegionSchedulerConfig(*runner_config.region_scheduler);
-    if (runner_config.weather_schedule &&
-        !session.SetWeatherSchedule(*runner_config.weather_schedule))
+    if (!ConfigureRuntimeSession(options, session))
         return hello;
     // Network hosts create a new world with this calendar, even when active regions are off.
     hello.system_config_identity = session.SystemConfigIdentity(Luminumbra::world::WorldCalendar{});

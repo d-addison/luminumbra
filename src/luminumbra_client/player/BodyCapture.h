@@ -24,8 +24,8 @@
 //    edges that were already captured.
 //
 // Capacity excess is refused visibly (Refused feedback, EdgeReason::Overflow); nothing is
-// evicted. Photo, codex, farming and screen dismissal stay with their local owners: those
-// actions have no body meaning, and Hands-channel verbs are not emitted in photo mode.
+// evicted. Free camera and farming stay with their local owners: those
+// actions have no body meaning.
 //
 // Live dispatch of the sealed intent is not wired here.
 
@@ -83,7 +83,6 @@ public:
     // Payload the host supplies for targeted verbs.
     void SetTarget(std::optional<luminumbra::body::BodyKey> target,
                    std::optional<std::uint32_t> seat);
-    void SetPhotoMode(bool photo_mode);
 
     // GLFW key and mouse button events (GLFW_PRESS, GLFW_RELEASE, GLFW_REPEAT).
     void OnKey(int key, int action);
@@ -110,6 +109,10 @@ public:
     }
     [[nodiscard]] bool Open() const {
         return m_focused && m_gate.gameplay_allowed;
+    }
+    // Look that the next seal will carry. Presentation adds it to the committed view.
+    [[nodiscard]] BodyLookAccumulator::Delta PendingLook() const {
+        return m_look.Peek();
     }
     [[nodiscard]] std::size_t PaceLevel() const {
         return m_paceLevel;
@@ -143,7 +146,6 @@ private:
     KeyMap m_keys{};
     std::optional<luminumbra::body::BodyKey> m_target;
     std::optional<std::uint32_t> m_seat;
-    bool m_photoMode = false;
 
     std::vector<int> m_downKeys;    // keys pressed while open and not yet released
     std::vector<int> m_downButtons; // mouse buttons, likewise

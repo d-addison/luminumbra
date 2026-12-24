@@ -52,6 +52,7 @@ protected:
     std::array<GLuint, 9> storage{};
 
     void NormalDecode();
+    void LeafLight();
     void DepthConventions();
     void PostEdge();
     void SharpenChroma();
@@ -1176,6 +1177,28 @@ TEST_F(ShaderScene, MaterialLinearReferenceAndOcclusionBlend) {
     EXPECT_LT(footed[1], .03f);
     const auto floor = tile(1, 1, 0, 0);
     EXPECT_NEAR(floor[1], dry[1] + (footed[1] - dry[1]) * .15f, .01f) << "floors are walked clean";
+    // Each spot takes the soil and the terrain line under it, one metre apart.
+    // The patch repeats every four metres here, so x = 0.5 reads column 0 and
+    // x = -0.5 reads column 3.
+    const auto spots = [&](const std::array<float, 4>& west, const std::array<float, 4>& east) {
+        std::array<float, 64> texels{};
+        for (std::size_t at = 0; at < 16; ++at)
+            std::ranges::copy(at % 4 < 2 ? east : west, texels.begin() + at * 4);
+        glActiveTexture(GL_TEXTURE14);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 4, 4, GL_RGBA, GL_FLOAT, texels.data());
+        glActiveTexture(GL_TEXTURE0);
+        tile(0, 1, 0, 0);
+        std::array<std::array<float, 4>, 2> seen{};
+        glReadPixels(32, 64, 1, 1, GL_RGBA, GL_FLOAT, seen[0].data());
+        glReadPixels(96, 64, 1, 1, GL_RGBA, GL_FLOAT, seen[1].data());
+        return seen;
+    };
+    const auto soils = spots({.02f, .30f, .01f, .5f}, {.30f, .02f, .01f, .5f});
+    EXPECT_GT(soils[0][1], soils[0][0] * 5) << "the green soil under the west side";
+    EXPECT_GT(soils[1][0], soils[1][1] * 5) << "the red soil under the east side";
+    const auto step = spots({.30f, .02f, .01f, -3}, {.30f, .02f, .01f, .5f});
+    EXPECT_EQ(step[0], wall) << "the ground falls away under the west side";
+    EXPECT_GT(step[1][0], wall[0] + .02f);
     ground(-3);
     EXPECT_EQ(tile(0, 1, 0, 0), wall) << "no soil above the skirt";
     ground(6);
@@ -1228,6 +1251,8 @@ TEST_F(ShaderScene, MaterialLinearReferenceAndOcclusionBlend) {
     ASSERT_FALSE(HasFatalFailure());
     ResetTargets();
     NormalDecode();
+    ASSERT_FALSE(HasFatalFailure());
+    LeafLight();
 }
 
 TEST_F(ShaderScene, TreeImpostorAtlasCutout) {
@@ -1954,6 +1979,87 @@ void main() {
     ASSERT_EQ(glGetError(), GL_NO_ERROR);
     ASSERT_FALSE(HasFailure());
     Save("normal-decode", pixels);
+}
+
+// A leaf's share travels through the G-buffer to the diffuse light of the lighting pass.
+void ShaderScene::LeafLight() {
+    const auto decoder = Expand(Source("res/shaders/lighting_pass.frag"));
+    const auto declarations = decoder.find("const int COAT =");
+    const auto reader = decoder.find("void readFinish(");
+    ASSERT_NE(declarations, std::string::npos);
+    ASSERT_NE(reader, std::string::npos);
+    Kernel(R"GLSL(#version 450 core
+void main() {
+    gl_Position = vec4((vec2(gl_VertexID % 128, gl_VertexID / 128) + 0.5) / 64.0 - 1.0, 0, 1);
+    gl_PointSize = 1.0;
+}
+)GLSL",
+           "#version 450 core\nout vec3 color;\nuniform mat4 u_inverseView;\n"
+           "uniform vec4 leaf;\nuniform float side;\nuniform float prop;\n"
+           "uniform float u_snowCover;\nconst float PI = 3.14159265359;\n"
+           "float localSnowCover(float cover, vec3 position, float up) { return cover * up; }\n" +
+               decoder.substr(declarations, reader - declarations) +
+               Helper(Source("res/shaders/leaf_light.glsl"), "void writeLeafLight(") +
+               Helper(decoder, "vec3 decode_octahedral(") + Helper(decoder, "void readFinish(") +
+               Helper(decoder, "void settleSnow(") + Helper(decoder, "vec3 fresnelSchlick(") +
+               Helper(decoder, "float scatterCosine(") +
+               Helper(decoder, "vec3 subsurfaceDiffuse(") + R"GLSL(
+void main() {
+    vec4 normalMaterial = vec4(0.5), authored = vec4(0.0);
+    writeLeafLight(leaf.rgb, leaf.a, normalMaterial, authored);
+    if (prop > 0.0) authored.a = prop;
+    if (authored.a >= 2048.0) readFinish(authored.a, normalMaterial.ba, vec3(0, 0, 1));
+    if (u_snowCover > 0.0) {
+        vec3 albedo = vec3(0.1);
+        float roughness = 0.5;
+        settleSnow(authored.a, vec3(0.0), 1.0, albedo, roughness);
+        color = vec3(albedo.r, roughness, finish.layer.a);
+        return;
+    }
+    color = finish.kind == SUBSURFACE
+        ? subsurfaceDiffuse(side, 1.0, vec3(finish.f0), vec3(1.0))
+        : vec3(max(side, 0.0) / PI); // Any other surface.
+}
+)GLSL",
+           0,
+           GL_RGB32F);
+    ASSERT_FALSE(HasFatalFailure());
+    const auto light = [this](glm::vec4 leaf, float side) {
+        glUniform4fv(Uniform("leaf"), 1, &leaf[0]);
+        glUniform1f(Uniform("side"), side);
+        glDrawArrays(GL_POINTS, 0, static_cast<GLsizei>(PixelCount));
+        glm::vec3 pixel(-1);
+        glReadPixels(Size / 2, Size / 2, 1, 1, GL_RGB, GL_FLOAT, &pixel[0]);
+        return pixel;
+    };
+    const auto dark = light({1, 1, 1, 0}, -1);
+    const auto some = light({1, 1, 1, .3f}, -1);
+    const auto more = light({1, 1, 1, .8f}, -1);
+    EXPECT_EQ(dark, glm::vec3(0));
+    EXPECT_GT(some.g, .05f);
+    EXPECT_GT(more.g, some.g * 2);
+    EXPECT_LT(light({1, 1, 1, .8f}, 1).g, light({1, 1, 1, .3f}, 1).g);
+    const auto tinted = light({1, .5f, 0, .8f}, -1);
+    EXPECT_NEAR(tinted.r, more.r, 1e-5f);
+    EXPECT_NEAR(tinted.g, more.g * .5f, .01f);
+    EXPECT_EQ(tinted.b, 0.f);
+    // Snow whitens a leaf that passes light like any other, and stops that light. A kit prop
+    // with the same finish took its snow in its own shader.
+    const auto snow = [&](float cover, float share, float prop) {
+        glUniform1f(Uniform("u_snowCover"), cover);
+        glUniform1f(Uniform("prop"), prop);
+        return light({1, 1, 1, share}, 1);
+    };
+    for (const float cover : {.25f, 1.f}) {
+        const auto plain = snow(cover, 0, 0);
+        const auto passing = snow(cover, .8f, 0);
+        EXPECT_NEAR(plain.r, .1f + .78f * cover, 1e-5f);
+        EXPECT_EQ(passing.r, plain.r);
+        EXPECT_EQ(passing.g, plain.g);
+        EXPECT_NEAR(passing.b, 25.f / 31.f * (1 - cover), 1e-5f);
+        EXPECT_NEAR(snow(cover, .8f, 2048).r, .1f, 1e-6f);
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 
 void ShaderScene::DepthConventions() {

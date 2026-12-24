@@ -807,10 +807,6 @@ tree are refused even when that tree is absent. A loader's optional-asset fallba
 cannot clear this refusal. Capture mesh loading also disables build/source-tree
 fallbacks.
 
-The gallery keeps thumbnail content under the same validation. During capture it
-omits optional personal ratings from `photos/*.photo.json` without reading those
-sidecars or setting content refusal. Normal play still shows saved ratings.
-
 V4 presentation time starts at zero before UI initialization and holds there
 through startup. Warmup advances by one script tick per captured frame;
 measurement uses `(warmup_frames + tick) / tick_rate` seconds. The same clock

@@ -50,7 +50,7 @@ def load_contract() -> dict:
         "preset": "worlds/atlas/presets-rev6/default.json",
     }, "historical")
     check_fields(pins.get("shipping"), {
-        "authority_rules_revision": 25, "seed": "1337", "surface_radius": 1, "collision_radius": 1,
+        "authority_rules_revision": 26, "seed": "1337", "surface_radius": 1, "collision_radius": 1,
         "systems": "data/common/systems.json", "preset": "worlds/atlas/presets/default.json",
     }, "shipping")
     return pins

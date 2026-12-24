@@ -7,6 +7,9 @@ WINDOWS_SIGNING_PASSWORD; this tool never creates a certificate.
 
 `verify` reads the finished ZIP. The embedded signature and its file digest are checked on
 every platform. Windows also checks the certificate chain and the publisher name.
+
+A package without any signature is allowed, for every version, while no Windows publisher
+in config/release-signing.json covers the version. It is reported as unsigned.
 """
 
 from __future__ import annotations
@@ -120,19 +123,24 @@ def check_publisher(path: Path, publishers: list[str], runner=run) -> None:
     require(result.get("timestamped") is True, f"{path.name}: signature has no timestamp")
 
 
-def check_package(package: Path, publishers: list[str], required: bool, runner=run,
+def check_package(package: Path, publishers: list[str], runner=run,
                   windows: bool | None = None) -> bool:
-    """Return whether the package is signed; raise when it must not be published."""
-    if not required:
-        return False
-    require(publishers, "no trusted Windows publisher is configured for this version")
+    """Return True for a signed package and False for an unsigned one; raise when it must
+    not be published. `publishers` are the trusted publishers that cover the version: with
+    one, every program must be signed. Any signature that is present is always checked."""
     windows = os.name == "nt" if windows is None else windows
     programs = package_programs(package)
+    unsigned = []
     for name, data in programs.items():
         try:
-            require(signed_digest(data) is not None, "the program is unsigned")
+            if signed_digest(data) is None:
+                unsigned.append(name)
         except SigningError as exc:
             raise SigningError(f"{name}: {exc}") from exc
+    if len(unsigned) == len(programs) and not publishers:
+        return False
+    require(not unsigned, f"{', '.join(unsigned)}: the program is unsigned")
+    require(publishers, "no trusted Windows publisher is configured for this version")
     if windows:
         with tempfile.TemporaryDirectory(prefix="authenticode-") as directory:
             for index, (name, data) in enumerate(sorted(programs.items())):
@@ -152,18 +160,22 @@ def find_signtool() -> str:
     return str(tools[-1])
 
 
-def sign(root: Path, publishers: list[str], required: bool, environment, runner=run,
+def sign(root: Path, publishers: list[str], environment, runner=run,
          signtool: str | None = None) -> bool:
-    """Sign the built programs in place. Without a certificate, do nothing before 1.0.0."""
-    encoded = environment.get("WINDOWS_SIGNING_CERTIFICATE", "").strip()
+    """Sign the built programs in place. Do nothing only when no signing is configured: no
+    certificate, no password and no trusted publisher for the version."""
+    encoded = environment.get("WINDOWS_SIGNING_CERTIFICATE", "")
     if not encoded:
-        require(not required, "WINDOWS_SIGNING_CERTIFICATE is required for this version")
+        require(not environment.get("WINDOWS_SIGNING_PASSWORD"),
+                "WINDOWS_SIGNING_PASSWORD is set without WINDOWS_SIGNING_CERTIFICATE")
+        require(not publishers, "WINDOWS_SIGNING_CERTIFICATE is required for this version")
         return False
     require(publishers, "no trusted Windows publisher is configured for this version")
     try:
         certificate = base64.b64decode("".join(encoded.split()), validate=True)
     except (binascii.Error, ValueError) as exc:
         raise SigningError("WINDOWS_SIGNING_CERTIFICATE is not base64") from exc
+    require(certificate, "WINDOWS_SIGNING_CERTIFICATE is empty")
     targets = []
     for name in PROGRAMS:
         matches = [path for path in root.rglob(name) if path.is_file()]
@@ -196,16 +208,17 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     try:
         publishers = release_signing.load_config(release_signing.CONFIG).publishers_for(args.version)
-        required = release_signing.signature_required(args.version, publishers)
         if args.command == "sign":
-            signed = sign(args.root, publishers, required, os.environ)
+            signed = sign(args.root, publishers, os.environ)
         else:
             package = args.root / release_signing.gates.binary_package_names(args.version)["windows"]
-            signed = check_package(package, publishers, required)
+            signed = check_package(package, publishers)
     except (OSError, ValueError) as exc:
         print(f"authenticode: FAIL: {exc}", file=sys.stderr)
         return 1
-    print(f"authenticode: {'signed' if signed else 'unsigned (no certificate is configured)'}")
+    reason = ("no certificate is configured" if args.command == "sign"
+              else "the package carries no signature")
+    print(f"authenticode: {'signed' if signed else f'unsigned ({reason})'}")
     return 0
 
 

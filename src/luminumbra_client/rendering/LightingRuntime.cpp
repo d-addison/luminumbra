@@ -45,8 +45,9 @@ ResolvedRuntimeLighting ResolveRuntimeLighting(const LightingCapabilities& caps,
     auto& report = result.report;
     auto& values = result.values;
 
-    RefuseMissing(report.cascaded_shadows, true, "Cascaded sun shadows are always drawn.");
-    RefuseMissing(report.screen_space_ao, true, "Screen-space ambient occlusion is always drawn.");
+    // Drawn on every tier, so only an explicit request turns them off.
+    values.cascaded_shadows = report.cascaded_shadows.effective;
+    values.screen_space_ao = report.screen_space_ao.effective;
     RefuseMissing(report.local_shadows, false, "Point lights cast no shadows in this renderer.");
     RefuseMissing(report.screen_space_reflections,
                   false,

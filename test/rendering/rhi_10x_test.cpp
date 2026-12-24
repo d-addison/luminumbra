@@ -1,5 +1,6 @@
 #include "../performance/shieldrt_gl_harness.h"
 #include "../support/UniqueTempPath.h"
+#include "luminumbra/rendering/StaticScene.h"
 #include "pass_resource_probe.h"
 #include "rendering/Camera.h"
 #include "rendering/Shader.h"
@@ -375,6 +376,32 @@ TEST(RhiMigration, ArraysFallbackAndFields) {
     EXPECT_EQ(pinned - textures.static_model_texture_bytes(),
               Rhi::SceneTextures::pinned_bytes(false, 1));
     EXPECT_LT(pinned, Rhi::SceneTextures::pinned_bytes(true, 0));
+    {
+        // A kit tree page is an array of its own that a refused kit gives back.
+        std::array<StaticTexture, 3> maps;
+        for (auto& map : maps)
+            for (unsigned size = 4; size; size /= 2)
+                map.mips.push_back(
+                    {size, size, std::vector<std::uint8_t>(std::size_t{4} * size * size, 102)});
+        maps[0].encoding = StaticEncoding::Srgb;
+        const auto shared = textures.static_model_texture_bytes();
+        const auto page = textures.upload_model_page(maps);
+        EXPECT_EQ(textures.model_page_bytes(), 3u * 4u * (16u + 4u + 1u));
+        EXPECT_EQ(textures.static_model_texture_bytes(), shared + textures.model_page_bytes());
+        EXPECT_NEAR(page.roughness, 102.f / 255, 1e-5f);
+        for (std::size_t map = 0; map < maps.size(); ++map) {
+            GLint width = 0, wrap = 0;
+            glGetTextureLevelParameteriv(page.names[map], 0, GL_TEXTURE_WIDTH, &width);
+            glGetTextureParameteriv(page.names[map], GL_TEXTURE_WRAP_S, &wrap);
+            EXPECT_EQ(width, 4);
+            EXPECT_EQ(wrap, GL_REPEAT); // Bark repeats.
+            EXPECT_TRUE(page.maps[map]);
+        }
+        textures.release_model_pages();
+        EXPECT_EQ(textures.model_page_bytes(), 0u);
+        EXPECT_EQ(textures.static_model_texture_bytes(), shared);
+        EXPECT_EQ(glGetError(), GLenum{GL_NO_ERROR});
+    }
     std::size_t draws = 0;
     ASSERT_NO_FATAL_FAILURE(check_fields(registry, textures, capture, draws));
     EXPECT_EQ(draws, 8u);

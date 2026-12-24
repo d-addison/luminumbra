@@ -110,7 +110,7 @@ class AssetAcquisition(unittest.TestCase):
         self.assertFalse((self.root / "second").exists())
 
     def test_client_and_acquire_share_the_file_limit(self):
-        source = Path(__file__).resolve().parents[2] / "src/luminumbra_client/app/GameAssets.cpp"
+        source = Path(__file__).resolve().parents[2] / "src/luminumbra_common/core/InstalledPacks.cpp"
         self.assertIn(f"kMaxKitFiles = {acquire.MAX_FILES};", source.read_text(encoding="utf-8"))
 
     def test_unsafe_manifest_paths_are_refused(self):

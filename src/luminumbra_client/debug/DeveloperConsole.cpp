@@ -391,7 +391,7 @@ std::string DeveloperConsole::BindingHelp() const {
     const struct {
         unsigned mask;
         const char* name;
-    } scopes[] = {{Global, "global"}, {Gameplay, "gameplay"}, {Photo, "photo mode"}};
+    } scopes[] = {{Global, "global"}, {Gameplay, "gameplay"}, {FreeCamera, "free camera"}};
     for (const auto& def : m_bindings.List()) {
         out << def.id << " = " << FormatKeyChord(m_bindings.Get(def.id)) << " (scopes: ";
         const char* separator = "";

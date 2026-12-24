@@ -12,7 +12,7 @@ enum class KeyRoute {
     DeveloperShortcut,
     WindowShortcut,
     Developer,
-    PhotoTools,
+    FreeCamera,
     RmlUi,
     Gameplay,
     Ignore
@@ -30,7 +30,7 @@ struct UiInputOwnership {
     bool imgui_keyboard = false;
     bool imgui_mouse = false;
     bool modal_menu = false;
-    bool photo_tools = false;
+    bool free_camera = false;
     bool operator==(const UiInputOwnership&) const = default;
 };
 // No window/UI dependencies: the host updates explicit ownership within each event batch.
@@ -73,6 +73,8 @@ public:
     // Developer panels retain world bindings; menus and modal world screens use global ones.
     bool WorldShortcutsAllowed() const;
     bool GameplayKeyAllowed(int key) const;
+    // Held movement keys while the free camera owns input, under the same quarantine rules.
+    bool FreeCameraKeyAllowed(int key) const;
     bool GameplayMouseAllowed() const;
     bool CursorCaptured() const;
     std::uint64_t Revision() const;

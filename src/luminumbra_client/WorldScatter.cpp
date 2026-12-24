@@ -1,38 +1,23 @@
 #include "WorldScatter.h"
 
-#include "luminumbra_common/systems/SHIELD_WorldSystem.h"
-
 #include "rendering/ImpostorCoverage.h"
 #include "rendering/LandmarkVolumes.h"
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
-#include <optional>
-#include <shared_mutex>
 
 namespace Luminumbra::Client {
 
 namespace {
 
+using World::GradientSlope;
+using World::PropGround;
+using World::ScatterKey;
+using World::ScatterMix;
+using World::ScatterUnit;
+
 constexpr float kTau = 6.2831853f;
-
-std::uint64_t Mix(std::uint64_t z) {
-    z += 0x9E3779B97F4A7C15ull;
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
-    return z ^ (z >> 31);
-}
-
-std::uint64_t Key(std::uint64_t seed, std::int32_t x, std::int32_t z, std::uint64_t salt) {
-    std::uint64_t key = Mix(seed ^ salt);
-    key = Mix(key ^ static_cast<std::uint32_t>(x));
-    return Mix(key ^ static_cast<std::uint32_t>(z));
-}
-
-float Unit(std::uint64_t bits) {
-    return static_cast<float>(static_cast<double>(bits >> 11) * (1.0 / 9007199254740992.0));
-}
 
 // Smooth value noise in 0..1. Groves run across cell edges because the lattice
 // belongs to the world and not to a cell.
@@ -42,10 +27,10 @@ float Grove(std::uint64_t seed, float x, float z) {
     const float gx = x / kGroveSize, gz = z / kGroveSize;
     const float x0 = std::floor(gx), z0 = std::floor(gz);
     const auto node = [&](int dx, int dz) {
-        return Unit(Key(seed,
-                        static_cast<std::int32_t>(x0) + dx,
-                        static_cast<std::int32_t>(z0) + dz,
-                        kGroveSalt));
+        return ScatterUnit(ScatterKey(seed,
+                                      static_cast<std::int32_t>(x0) + dx,
+                                      static_cast<std::int32_t>(z0) + dz,
+                                      kGroveSalt));
     };
     const auto smooth = [](float t) {
         return t * t * (3.0f - 2.0f * t);
@@ -53,34 +38,6 @@ float Grove(std::uint64_t seed, float x, float z) {
     const float tx = smooth(gx - x0), tz = smooth(gz - z0);
     return std::lerp(
         std::lerp(node(0, 0), node(1, 0), tx), std::lerp(node(0, 1), node(1, 1), tx), tz);
-}
-
-// Probe the two one-metre cells around the heightmap estimate. As in
-// SimulationTerrain::first_surface, interpolate the four SDF nodes in X then
-// Z on each plane before solving the vertical zero crossing. A shaft without
-// nearby support is an opening, not a site for a tree on the cave floor.
-std::optional<float> PropGround(const ScatterQueries& queries, float x, float h, float z) {
-    const float x0 = std::floor(x), z0 = std::floor(z);
-    if (queries.structure_in_cell &&
-        queries.structure_in_cell(static_cast<int>(x0), static_cast<int>(z0)))
-        return std::nullopt;
-    const auto plane = [&](float y) {
-        const auto row = [&](float wz) {
-            return std::lerp(
-                queries.density_at(x0, y, wz), queries.density_at(x0 + 1, y, wz), x - x0);
-        };
-        return std::lerp(row(z0), row(z0 + 1), z - z0);
-    };
-    float y = std::floor(h) + 1;
-    float above = plane(y);
-    for (int cell = 0; cell < 2 && above >= 0; ++cell) {
-        y -= 1;
-        const float below = plane(y);
-        if (below <= 0 && above > below)
-            return y - below / (above - below);
-        above = below;
-    }
-    return std::nullopt;
 }
 
 // The heightmap ignores the cave SDF, so a column can sit under a cavern roof.
@@ -92,34 +49,26 @@ bool Roofed(const ScatterQueries& queries, float x, float h, float z) {
     return false;
 }
 
-float GradientSlope(const ScatterQueries& queries, float x, float z) {
-    constexpr float kProbe = 3.0f;
-    const float sx = queries.terrain_height(x + kProbe, z) - queries.terrain_height(x - kProbe, z);
-    const float sz = queries.terrain_height(x, z + kProbe) - queries.terrain_height(x, z - kProbe);
-    return std::sqrt(sx * sx + sz * sz) / kProbe;
-}
-
-struct BiomeCover {
+struct TreeCover {
     const char* name;
     float trees;
-    float rocks;
 };
-constexpr auto kBiomeCover = std::to_array<BiomeCover>({
-    {"woodland", 1.0f, 1.0f},
-    {"wetland", 0.45f, 0.5f},
-    {"highlands", 0.35f, 1.0f},
-    {"plains", 0.35f, 1.0f},
-    {"strand", 0.08f, 1.0f},
-    {"alpine", 0.0f, 1.5f},
-    {"tundra", 0.0f, 1.3f},
-    {"desert", 0.0f, 1.2f},
-    {"badlands", 0.0f, 1.5f},
+constexpr auto kTreeCover = std::to_array<TreeCover>({
+    {"woodland", 1.0f},
+    {"wetland", 0.45f},
+    {"highlands", 0.35f},
+    {"plains", 0.35f},
+    {"strand", 0.08f},
+    {"alpine", 0.0f},
+    {"tundra", 0.0f},
+    {"desert", 0.0f},
+    {"badlands", 0.0f},
 });
 
-const BiomeCover* FindCover(const std::string& biome) {
+const TreeCover* FindCover(const std::string& biome) {
     const auto it =
-        std::ranges::find_if(kBiomeCover, [&](const BiomeCover& c) { return biome == c.name; });
-    return it == kBiomeCover.end() ? nullptr : &*it;
+        std::ranges::find_if(kTreeCover, [&](const TreeCover& c) { return biome == c.name; });
+    return it == kTreeCover.end() ? nullptr : &*it;
 }
 
 } // namespace
@@ -127,7 +76,7 @@ const BiomeCover* FindCover(const std::string& biome) {
 const ScatterLayerRule& ScatterRule(ScatterLayer layer) {
     static constexpr std::array<ScatterLayerRule, kScatterLayerCount> kRules{{
         {10, 80, 1150.0f},
-        {7, 49, 900.0f},
+        {World::kRockSitesPerAxis, World::kRockSitesPerAxis * World::kRockSitesPerAxis, 900.0f},
         {16, 200, 850.0f},
     }};
     return kRules.at(static_cast<std::size_t>(layer));
@@ -140,22 +89,6 @@ float ScatterTreeCover(const std::string& biome, float vegetation) {
     // treeless biomes have 0.1 or less.
     return vegetation <= 0.1f ? 0.0f : std::min(1.0f, vegetation / 0.84f);
 }
-
-float ScatterRockCover(const std::string& biome) {
-    const auto* cover = FindCover(biome);
-    return cover ? cover->rocks : 1.0f;
-}
-
-struct WorldScatter::Site {
-    float x = 0;
-    float z = 0;
-    std::uint64_t rng = 0;
-
-    float draw() {
-        rng += 0x9E3779B97F4A7C15ull;
-        return Unit(Mix(rng));
-    }
-};
 
 std::vector<ScatterPart> ScatterTreeParts(std::span<const std::string> canopies, float top_m) {
     constexpr std::uint32_t kBark = 2;
@@ -295,38 +228,6 @@ bool WorldScatter::place_tree(Site& site, ScatterPlacement& out) const {
     return true;
 }
 
-bool WorldScatter::place_rock(Site& site, ScatterPlacement& out) const {
-    const float x = site.x, z = site.z;
-    const float roll = site.draw();
-    const float part_roll = site.draw();
-    const std::size_t biome = biome_at(x, z);
-    const float cover =
-        biome < m_params.biome_names.size() ? ScatterRockCover(m_params.biome_names[biome]) : 1.0f;
-    constexpr float kFlat = 0.05f, kSlopeGain = 0.7f;
-    if (roll >= (kFlat + kSlopeGain) * cover ||
-        !choose_part(ScatterLayer::Rock, biome, part_roll, out.part))
-        return false;
-    const float h = m_queries.terrain_height(x, z);
-    const float min_ground = m_queries.water_level(x, z) + 0.3f;
-    if (h <= min_ground)
-        return false;
-    // A few boulders on flats, many more on scree.
-    const float slope = GradientSlope(m_queries, x, z);
-    if (roll >= (kFlat + std::min(slope * 0.9f, kSlopeGain)) * cover)
-        return false;
-    const auto ground = PropGround(m_queries, x, h, z);
-    if (!ground || *ground <= min_ground)
-        return false;
-    float s = 0.8f + site.draw() * 2.2f;
-    if (site.draw() > 0.93f)
-        s *= 2.6f; // rare sentinel boulders
-    out.scale = glm::vec3(s, s * (0.7f + 0.5f * site.draw()), s);
-    out.rotation = glm::angleAxis(site.draw() * kTau, glm::vec3(0.0f, 1.0f, 0.0f));
-    out.settle = 0.35f * s;
-    out.position = {x, *ground - out.settle, z};
-    return true;
-}
-
 bool WorldScatter::place_bush(Site& site, ScatterPlacement& out) const {
     const float x = site.x, z = site.z;
     const float roll = site.draw();
@@ -356,31 +257,51 @@ bool WorldScatter::place_bush(Site& site, ScatterPlacement& out) const {
     return true;
 }
 
+std::vector<ScatterPlacement> WorldScatter::rocks(ScatterCell cell) const {
+    std::vector<ScatterPlacement> out;
+    for (const auto& site : World::RockSites(
+             m_params.seed, m_params.biome_names, m_params.rock_rules, m_queries, cell.x, cell.z)) {
+        ScatterPlacement placement{.position = site.position,
+                                   .scale = site.scale,
+                                   .rotation = site.rotation,
+                                   .settle = site.settle,
+                                   .surface = site.surface};
+        if (!choose_part(ScatterLayer::Rock, site.biome, site.part_roll, placement.part))
+            continue;
+        const bool solid =
+            m_params.solid_rocks && World::ChooseRock(site.surface, *m_params.solid_rocks);
+        if (solid || landmark_allows(placement, site.rank))
+            out.push_back(placement);
+    }
+    return out;
+}
+
 std::vector<ScatterPlacement> WorldScatter::cell(ScatterCell cell) const {
     std::vector<ScatterPlacement> out;
     if (m_layer_parts.at(static_cast<std::size_t>(cell.layer)).empty())
         return out;
+    if (cell.layer == ScatterLayer::Rock)
+        return rocks(cell);
     const auto scope = m_queries.read_scope ? m_queries.read_scope() : nullptr;
     const auto& rule = ScatterRule(cell.layer);
     const float pitch = kScatterCellSize / static_cast<float>(rule.sites_per_axis);
     const float left = static_cast<float>(cell.x) * kScatterCellSize;
     const float back = static_cast<float>(cell.z) * kScatterCellSize;
-    const std::uint64_t key =
-        Key(m_params.seed, cell.x, cell.z, 0x100ull + static_cast<std::uint64_t>(cell.layer));
+    const std::uint64_t key = ScatterKey(
+        m_params.seed, cell.x, cell.z, 0x100ull + static_cast<std::uint64_t>(cell.layer));
     std::vector<std::uint64_t> rank;
     std::uint64_t index = 0;
     for (int row = 0; row < rule.sites_per_axis; ++row) {
         for (int column = 0; column < rule.sites_per_axis; ++column, ++index) {
             Site site;
-            site.rng = Mix(key ^ Mix(index));
+            site.rng = ScatterMix(key ^ ScatterMix(index));
             const std::uint64_t site_rank = site.rng;
             // The draws are below 1, so a site never leaves its cell.
             site.x = left + (static_cast<float>(column) + site.draw()) * pitch;
             site.z = back + (static_cast<float>(row) + site.draw()) * pitch;
             ScatterPlacement placement;
-            const bool kept = cell.layer == ScatterLayer::Tree   ? place_tree(site, placement)
-                              : cell.layer == ScatterLayer::Rock ? place_rock(site, placement)
-                                                                 : place_bush(site, placement);
+            const bool kept = cell.layer == ScatterLayer::Tree ? place_tree(site, placement)
+                                                               : place_bush(site, placement);
             if (kept) {
                 out.push_back(placement);
                 rank.push_back(site_rank);
@@ -403,34 +324,6 @@ std::vector<ScatterPlacement> WorldScatter::cell(ScatterCell cell) const {
             kept.push_back(out[i]);
     }
     return kept;
-}
-
-ScatterQueries ScatterWorldQueries(const Systems::SHIELD_WorldSystem& world) {
-    const auto* ws = &world;
-    return {
-        .terrain_height = [ws](float x, float z) { return ws->GetTerrainHeightAt(x, z); },
-        .water_level = [ws](float x, float z) { return ws->WaterLevelAt(x, z); },
-        .density_at = [ws](float x, float y, float z) { return ws->get_density_at(Vec3(x, y, z)); },
-        .structure_in_cell = [ws](int x, int z) { return ws->StructureOccupiesSurfaceCell(x, z); },
-        .vegetation_density =
-            [ws](float x, float z) {
-                return ws->biomes_enabled() ? ws->BiomeBlendAt(x, z).density : 0.3f;
-            },
-        .biome_id = [ws](float x, float z) { return ws->BiomeIdAt(x, z); },
-        .read_scope = [ws]() -> std::shared_ptr<void> {
-            return std::make_shared<std::shared_lock<std::shared_mutex>>(
-                ws->acquire_worldgen_sample_scope());
-        },
-    };
-}
-
-std::vector<std::string> ScatterBiomeNames(const Systems::SHIELD_WorldSystem& world) {
-    std::vector<std::string> names;
-    if (world.biomes_enabled()) {
-        for (std::size_t id = 0; id < world.biome_table().size(); ++id)
-            names.push_back(world.biome_table().name_for(static_cast<std::uint8_t>(id)));
-    }
-    return names;
 }
 
 float ScatterCellDistance(ScatterCell cell, glm::vec2 focus) {

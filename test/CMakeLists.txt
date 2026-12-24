@@ -407,6 +407,24 @@ add_test(NAME PopulatedContinuationContract
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/gates/test_populated_continuation.py"
             "$<TARGET_FILE:luminumbra_server_app>")
 
+# The engine with game code and content physically absent.
+add_test(NAME EngineOnlyHeadlessHost
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/test/sdk/test_engine_headless.py"
+            "$<TARGET_FILE:luminumbra_engine_headless>")
+set_tests_properties(EngineOnlyHeadlessHost PROPERTIES TIMEOUT 300)
+if(UNIX AND NOT APPLE)
+    find_program(ENGINE_GRAPHICAL_XVFB_RUN xvfb-run)
+    if(ENGINE_GRAPHICAL_XVFB_RUN)
+        add_test(NAME EngineOnlyGraphicalHost
+            COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/test/sdk/test_engine_graphical.py"
+                    "$<TARGET_FILE:luminumbra_engine_graphical>" "${ENGINE_GRAPHICAL_XVFB_RUN}")
+        set_tests_properties(EngineOnlyGraphicalHost PROPERTIES TIMEOUT 300
+            LABELS "rendering;software-gl"
+            ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1;GALLIUM_DRIVER=llvmpipe;LUMINUMBRA_SHADER_CACHE=0"
+            RESOURCE_LOCK luminumbra_gl_context)
+    endif()
+endif()
+
 add_test(NAME ServerDiscoveryProcesses
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/gates/test_server_discovery.py"
             "$<TARGET_FILE:luminumbra_server_app>" "$<TARGET_FILE:luminumbra_directory>" -v)
@@ -446,7 +464,7 @@ add_executable(common_tests
     common/Crc32_test.cpp
     common/IntegerPrimitives_test.cpp
     rendering/shader_compositing_contract_test.cpp
-    rendering/photo_environment_test.cpp
+    rendering/weather_preview_test.cpp
     common/AnimationRuntime_test.cpp
     common/AnimationClipFormat_test.cpp
     common/BodyPoseConstraints_test.cpp
@@ -518,7 +536,6 @@ add_executable(common_tests
     # by common_tests for both active-region settings.
     common/GameSessionHeadlessWorld_test.cpp
     common/AuthorityHashState_test.cpp
-    common/RuntimeCheckpoint_test.cpp
     common/GameSessionPlantPersistence_test.cpp
     common/PlantPersistence_test.cpp
     common/GameSessionLegacyFieldRoundtrip_test.cpp
@@ -588,18 +605,21 @@ add_executable(common_tests
     # Body sweeps and supported motion on analytic courses.
     physics/BodySweepCourse_test.cpp
     physics/BodyContactCourse_test.cpp
+    physics/BodyConformance_test.cpp
     physics/BipedFeelOracle_test.cpp
     physics/HeldObjectCustody_test.cpp
     common/BodyAimTrace_test.cpp
     common/MeleePhase_test.cpp
     physics/MeleeContact_test.cpp
     ../src/luminumbra_client/player/BodyFeedback.cpp
+    ../src/luminumbra_client/player/BodySounds.cpp
     # One owner per tick: the shared body step pipeline.
     common/BodyTickOwnership_test.cpp
     ai/BodySourceEquivalence_test.cpp
     ai/TraversalClearanceTrace_test.cpp
     physics/TraversalPath_test.cpp
     simulation/TraversalMediumTimeline_test.cpp
+    simulation/BodySoundEvents_test.cpp
     common/KnobLayer_test.cpp
     common/LayerGraph_test.cpp
     common/WindFieldSystem_test.cpp
@@ -632,31 +652,20 @@ add_executable(common_tests
     sim/irrigation_test.cpp
     sim/lifespan_test.cpp
     sim/wildlife_foliage_test.cpp
-    sim/photo_scoring_test.cpp
     sim/weather_event_test.cpp
     sim/herd_alarm_test.cpp
     sim/difficulty_test.cpp
-    sim/photo_codex_test.cpp
     sim/species_identity_test.cpp
     sim/creature_species_registry_test.cpp
-    sim/objectives_test.cpp
-    sim/codex_view_test.cpp
     sim/creature_procgen_test.cpp
     sim/decomposition_test.cpp
     sim/circadian_test.cpp
     sim/territory_test.cpp
-    sim/photo_camera_test.cpp
-    sim/light_tools_test.cpp
-    sim/photo_session_test.cpp
-    sim/photo_mode_test.cpp
-    sim/photo_mode_perf_test.cpp
     sim/predator_pack_test.cpp
     sim/social_identity_order_test.cpp
     sim/migration_test.cpp
     sim/thirst_test.cpp
     sim/scavenging_test.cpp
-    sim/species_codex_test.cpp
-    sim/photo_filters_test.cpp
     sim/steering_consumer_test.cpp
     sim/ecology_pipeline_test.cpp
     sim/ecology_hash_test.cpp
@@ -694,10 +703,57 @@ target_link_libraries(common_tests PRIVATE
     server_smoke_artifact_test_support
 )
 
+# The shipping server world, compiled once for every test that boots one.
+add_library(server_world_test_support STATIC
+    ../src/luminumbra_server/BalancedBodies.cpp
+    ../src/luminumbra_server/ServerWorldRunner.cpp
+    ../src/luminumbra_server/ServerWorldSession.cpp
+    ../src/luminumbra_server/TerrainEditRoster.cpp
+)
+target_include_directories(server_world_test_support PRIVATE ../src ../src/luminumbra_common)
+target_link_libraries(server_world_test_support PUBLIC luminumbra_common)
+luminumbra_configure_first_party_target(server_world_test_support)
+
+# Runtime checkpoints, joins and reconnects, up to two shipping server runners.
+add_executable(runtime_join_test
+    ${_authority_profile_test_seam}
+    common/LockstepReconnect_test.cpp
+    common/RuntimeCheckpoint_test.cpp
+    common/SessionJoinProtocol_test.cpp
+    common/SessionJoin_test.cpp
+    common/SessionJoinWorld_test.cpp
+    common/SessionWorldRunner_test.cpp
+    ../src/luminumbra_server/SessionGuest.cpp
+)
+target_include_directories(runtime_join_test PRIVATE ../src ../src/luminumbra_common)
+target_compile_definitions(runtime_join_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_link_libraries(runtime_join_test PRIVATE
+    gtest_main
+    server_world_test_support
+    luminumbra_common
+    luminumbra_save_fixture_support
+    server_smoke_artifact_test_support
+)
+
 add_test(NAME RuntimeCheckpointSeparateProcess
     COMMAND "${Python3_EXECUTABLE}" -I -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/common/runtime_checkpoint_process.py" "$<TARGET_FILE:common_tests>")
+        "${CMAKE_CURRENT_SOURCE_DIR}/common/runtime_checkpoint_process.py" "$<TARGET_FILE:runtime_join_test>")
 set_tests_properties(RuntimeCheckpointSeparateProcess PROPERTIES TIMEOUT 180)
+
+add_test(NAME SessionJoinSeparateProcesses
+    COMMAND "${Python3_EXECUTABLE}" -I -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/common/session_join_process.py" "$<TARGET_FILE:runtime_join_test>")
+set_tests_properties(SessionJoinSeparateProcesses PROPERTIES TIMEOUT 360)
+
+add_test(NAME LockstepReconnectSeparateProcesses
+    COMMAND "${Python3_EXECUTABLE}" -I -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/common/lockstep_reconnect_process.py" "$<TARGET_FILE:runtime_join_test>")
+set_tests_properties(LockstepReconnectSeparateProcesses PROPERTIES TIMEOUT 120)
+
+add_test(NAME ServerSessionProcesses
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/common/server_session_process.py"
+            "$<TARGET_FILE:luminumbra_server_app>")
+set_tests_properties(ServerSessionProcesses PROPERTIES TIMEOUT 600)
 
 # Explicit capture tool: built by default, never registered with CTest discovery.
 add_executable(region_fixture_capture tools/RegionFixtureCapture.cpp)
@@ -755,6 +811,7 @@ add_executable(game_assets_test
     tools/game_assets_test.cpp
     ../src/luminumbra_client/app/GameAssets.cpp
     ../src/luminumbra_common/core/FilesystemPath.cpp
+    ../src/luminumbra_common/core/InstalledPacks.cpp
 )
 target_include_directories(game_assets_test PRIVATE ../src)
 target_link_libraries(game_assets_test PRIVATE gtest_main nlohmann_json)
@@ -803,17 +860,20 @@ add_custom_command(OUTPUT ${kit_material_files}
 add_custom_target(kit_material_fixture DEPENDS ${kit_material_files})
 
 # Share the exact table parser and bounded strike solver across device-free consumers.
-add_library(acoustic_material_test_support OBJECT
+# Static, so that a target using the audio manager links them through it.
+add_library(acoustic_material_test_support STATIC
     ../src/luminumbra_client/audio/AcousticMaterialTable.cpp)
 target_include_directories(acoustic_material_test_support PRIVATE ../include ../src)
 target_link_libraries(acoustic_material_test_support PRIVATE nlohmann_json)
 luminumbra_configure_first_party_target(acoustic_material_test_support)
 
-add_library(thunder_propagation_test_support OBJECT
+add_library(thunder_propagation_test_support STATIC
     ../src/luminumbra_client/audio/ThunderPropagation.cpp)
 target_include_directories(thunder_propagation_test_support PRIVATE
     ../include ../src ../src/luminumbra_common ../src/luminumbra_client)
-target_link_libraries(thunder_propagation_test_support PRIVATE luminumbra_common glm::glm)
+target_link_libraries(thunder_propagation_test_support
+    PUBLIC acoustic_material_test_support
+    PRIVATE luminumbra_common glm::glm)
 luminumbra_configure_first_party_target(thunder_propagation_test_support)
 
 # Bounded acoustic occlusion and transmission compiles once for every test target
@@ -839,10 +899,9 @@ target_include_directories(audio_manager_test_support PUBLIC
     ../src/luminumbra_client
     ../src/luminumbra_common
     ../include)
-target_link_libraries(audio_manager_test_support PRIVATE
-    acoustic_material_test_support
-    thunder_propagation_test_support)
 target_link_libraries(audio_manager_test_support PUBLIC
+    thunder_propagation_test_support
+    acoustic_material_test_support
     luminumbra_reverb
     acoustic_occlusion_test_support
     luminumbra_common
@@ -861,6 +920,7 @@ luminumbra_configure_first_party_target(headless_audio_harness_test)
 # Link the client library: Mesh now uploads through the RHI scene geometry.
 add_executable(world_content_kit_test
     rendering/canopy_test.cpp
+    rendering/canopy_surface_test.cpp
     rendering/generated_trees_test.cpp
     client/world_content_kit_test.cpp
     audio/part_audio_test.cpp
@@ -1405,13 +1465,15 @@ add_executable(octa_impostor_test
 )
 
 target_include_directories(octa_impostor_test PRIVATE
-../src
+    ../src
+    ../include
 )
 
 target_link_libraries(octa_impostor_test PRIVATE
     gtest_main
     glm
     nlohmann_json
+    entt
 )
 
 # the mixer/ducking envelope math. The header under test
@@ -1449,13 +1511,8 @@ target_link_libraries(voice_mix_policy_test PRIVATE
 
 luminumbra_configure_first_party_target(voice_mix_policy_test)
 
-# The prop audio mixer compiles once for both the frame state and feedback tests.
-add_library(prop_audio_test_support STATIC ../src/luminumbra_client/audio/PropAudio.cpp)
-target_include_directories(prop_audio_test_support PRIVATE ../include ../src ../src/luminumbra_common ../src/luminumbra_client)
-target_link_libraries(prop_audio_test_support PRIVATE glm::glm entt nlohmann_json)
-luminumbra_configure_first_party_target(prop_audio_test_support)
-
 # Prop combustion, dry 48 kHz mix and CPU surface readback need no kit or device.
+# The frame audio state owns the cave survey, which only the client library provides.
 add_executable(prop_feedback_test
     audio/prop_audio_test.cpp
     audio/prop_fire_feedback_test.cpp
@@ -1463,18 +1520,14 @@ add_executable(prop_feedback_test
     rendering/surface_state_model_test.cpp
     rendering/ground_patch_test.cpp
     rendering/grain_tiles_test.cpp
-    rendering/creature_coat_test.cpp
-    ../src/luminumbra_client/audio/PropAudioDrive.cpp
-    ../src/luminumbra_common/world/WorldClock.cpp
-    ../src/luminumbra_common/world/ActiveRegionLedger.cpp)
+    rendering/creature_coat_test.cpp)
 target_include_directories(prop_feedback_test PRIVATE ../include ../src ../src/luminumbra_common ../src/luminumbra_client)
-target_link_libraries(prop_feedback_test PRIVATE gtest_main prop_audio_test_support glm::glm entt nlohmann_json)
+target_link_libraries(prop_feedback_test PRIVATE gtest_main luminumbra_client)
 luminumbra_configure_first_party_target(prop_feedback_test)
 
 add_executable(frame_audio_state_test audio/frame_audio_state_test.cpp)
 target_include_directories(frame_audio_state_test PRIVATE ../include ../src ../src/luminumbra_client)
-target_link_libraries(frame_audio_state_test PRIVATE
-    gtest_main prop_audio_test_support glm::glm entt nlohmann_json)
+target_link_libraries(frame_audio_state_test PRIVATE gtest_main luminumbra_client)
 luminumbra_configure_first_party_target(frame_audio_state_test)
 add_test(NAME FrameAudioOwnershipContract COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/test/tools/test_frame_audio_state_contract.py")
@@ -2603,6 +2656,13 @@ target_compile_definitions(world_entry_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CM
 target_link_libraries(world_entry_test PRIVATE gtest_main luminumbra_common luminumbra_save_fixture_support)
 luminumbra_configure_first_party_target(world_entry_test)
 
+# The local player on a real session. No window or GL context is opened.
+add_executable(local_body_session_test client/LocalBodySession_test.cpp)
+target_include_directories(local_body_session_test PRIVATE ../src ../src/luminumbra_client)
+target_compile_definitions(local_body_session_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_link_libraries(local_body_session_test PRIVATE gtest_main luminumbra_client luminumbra_save_fixture_support)
+luminumbra_configure_first_party_target(local_body_session_test)
+
 # Scan lifecycle is CPU-only: no renderer, window or real world.
 add_executable(background_world_scan_state_test
     client/background_world_scan_state_test.cpp
@@ -2737,7 +2797,6 @@ target_link_libraries(ecology_tick_perf_test PRIVATE
 
 add_executable(runtime_world_visual_validation_test
     performance/runtime_world_visual_validation_test.cpp
-    ../src/luminumbra_server/ServerWorldRunner.cpp
     ../src/luminumbra_server/modes/ModeHelpers.cpp
     ../src/luminumbra_server/modes/Replay.cpp
 )
@@ -2753,6 +2812,7 @@ target_include_directories(runtime_world_visual_validation_test PRIVATE
 
 target_link_libraries(runtime_world_visual_validation_test PRIVATE
     gtest_main
+    server_world_test_support
     luminumbra_common
     luminumbra_client_qa
     glfw
@@ -3077,7 +3137,11 @@ add_executable(world_open_refusal_test
     # One owner per tick: the session and runner hosts.
     simulation/BodyHosts_test.cpp
     simulation/BodyServerCutover_test.cpp
+    simulation/BalancedBodies_test.cpp
+    simulation/DurableBodies_test.cpp
+    simulation/BipedRoster_test.cpp
     net/BodyPredictionHistory_test.cpp
+    net/BodyPredictionSoak_test.cpp
     common/BodyReplayCheckpoints_test.cpp
     persistence/PlayerBodyContinuation_test.cpp
     ../src/luminumbra_server/modes/Replicate.cpp
@@ -3086,8 +3150,6 @@ add_executable(world_open_refusal_test
     persistence/saved_world_catalog_responsiveness_test.cpp
     persistence/host_scheduler_fault_test.cpp
     persistence/verified_snapshot_region_test.cpp
-    ../src/luminumbra_server/ServerWorldRunner.cpp
-    ../src/luminumbra_server/TerrainEditRoster.cpp
     ../src/luminumbra_server/modes/ModeHelpers.cpp
     ../src/luminumbra_server/modes/Replay.cpp
     ../src/luminumbra_server/modes/Heavy.cpp
@@ -3097,7 +3159,7 @@ add_executable(world_open_refusal_test
 )
 target_include_directories(world_open_refusal_test PRIVATE ../src ../src/luminumbra_common ../src/luminumbra_client)
 target_compile_definitions(world_open_refusal_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
-target_link_libraries(world_open_refusal_test PRIVATE gtest_main luminumbra_common luminumbra_save_fixture_support server_smoke_artifact_test_support)
+target_link_libraries(world_open_refusal_test PRIVATE gtest_main server_world_test_support luminumbra_common luminumbra_save_fixture_support server_smoke_artifact_test_support)
 
 # Surface admission exercises both shipping launch parsers without a device.
 add_executable(runtime_surface_options_test
@@ -3356,17 +3418,20 @@ target_link_libraries(client_policy_test PRIVATE
     luminumbra_common
 )
 
-# Real key callback + ownership router + developer console + PlayerController: a one-shot
+# Real key callback + ownership router + developer console + LocalBodyHost: a one-shot
 # Jump/Crouch queued before a capture opens must never replay after it closes. Uses a
 # hidden no-API window (no GL context) and the shared client library.
 add_executable(input_capture_one_shot_test
     client/input_capture_one_shot_test.cpp
+    client/free_camera_test.cpp
     client/BodyDeviceParity_test.cpp
     client/BodyPredictionHost_test.cpp
     client/BodyTuning_test.cpp
     client/BodyView_test.cpp
     client/BodyAimView_test.cpp
     client/BodyHostCutover_test.cpp
+    client/BodyFeelMatrix_test.cpp
+    rendering/BodyCapture_test.cpp
 )
 target_include_directories(input_capture_one_shot_test PRIVATE
 ../src
@@ -3374,6 +3439,7 @@ target_include_directories(input_capture_one_shot_test PRIVATE
 )
 target_link_libraries(input_capture_one_shot_test PRIVATE
     gtest_main
+    luminumbra_client_qa
     luminumbra_client
 )
 
@@ -3381,6 +3447,14 @@ target_link_libraries(input_capture_one_shot_test PRIVATE
 # (constructor only; Init() never opens a device).
 add_executable(audio_physics_binding_test
     audio/audio_physics_binding_test.cpp
+    # FrameAudioState owns the cave voices, so its Reset() needs them, and they need
+    # the cave content, its part sounds and its scene placement.
+    ../src/luminumbra_client/app/CaveContent.cpp
+    ../src/luminumbra_client/app/CaveDressing.cpp
+    ../src/luminumbra_client/app/CaveLive.cpp
+    ../src/luminumbra_client/audio/PropAudio.cpp
+    ../src/luminumbra_client/rendering/static_scene/StaticScene.cpp
+    ../src/luminumbra_common/authoring/PrefabScene.cpp
 )
 target_include_directories(audio_physics_binding_test PRIVATE
 ../src
@@ -3454,7 +3528,7 @@ if(LUMINUMBRA_ENABLE_GAMEINPUT)
 endif()
 luminumbra_configure_first_party_target(gamepad_input_test)
 
-# Gamepad frames through the real PlayerController (hidden no-API window, no physics).
+# Gamepad frames through the real LocalBodyHost (no window, no physics).
 add_executable(gamepad_player_controller_test client/gamepad_player_controller_test.cpp)
 target_include_directories(gamepad_player_controller_test PRIVATE
     ../src ../src/luminumbra_client)
@@ -3939,6 +4013,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --session
         "${CMAKE_BINARY_DIR}" "${CMAKE_CXX_COMPILER}" "$<CONFIG>")
     set_tests_properties(InstalledSdkSession PROPERTIES TIMEOUT 300)
+    add_test(NAME InstalledSdkEngine COMMAND "${Python3_EXECUTABLE}" -I -B
+        "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --engine
+        "${CMAKE_BINARY_DIR}" "${CMAKE_CXX_COMPILER}" "$<CONFIG>"
+        "$<TARGET_FILE:luminumbra_engine_headless>")
+    set_tests_properties(InstalledSdkEngine PROPERTIES TIMEOUT 300)
     add_test(NAME InstalledSdkRuntimePackage COMMAND "${Python3_EXECUTABLE}" -I -B
         "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --prepare-runtime)
     set_tests_properties(InstalledSdkRuntimePackage PROPERTIES TIMEOUT 30 FIXTURES_SETUP SdkRuntimePackage)
@@ -4090,6 +4169,7 @@ set_tests_properties(TemporalMontagesPython PROPERTIES LABELS "tools" TIMEOUT 60
 
 set(LUMINUMBRA_GTEST_TARGETS
     cave_dressing_test
+    runtime_join_test
     atlas_features_test
     inspector_registry_test
     local_capture_test
@@ -4221,6 +4301,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     ui_page_load_test
     worldgen_preview_test
     world_entry_test
+    local_body_session_test
     background_world_scan_state_test
     created_world_artifacts_test
     initial_world_loading_perf_test
@@ -5530,7 +5611,10 @@ if(_vc_python)
     set_tests_properties(StaticPreviewCaptureContract PROPERTIES LABELS "authoring;tools" TIMEOUT 90)
     add_test(NAME VisualCritiqueFlags
         COMMAND "${_vc_python}" ${CMAKE_SOURCE_DIR}/tools/test_visual_critique.py)
-    set_tests_properties(VisualCritiqueFlags PROPERTIES LABELS "visual;critique" TIMEOUT 120)
+    # About 140 small frames churn numpy buffers just above glibc's mmap threshold.
+    # Keeping freed memory in the heap removes the page faults, half the CPU time.
+    set_tests_properties(VisualCritiqueFlags PROPERTIES LABELS "visual;critique" TIMEOUT 120
+        ENVIRONMENT "MALLOC_MMAP_THRESHOLD_=1073741824;MALLOC_TRIM_THRESHOLD_=4294967296")
     add_test(NAME FrameDefectDetectors
         COMMAND "${_vc_python}" ${CMAKE_SOURCE_DIR}/tools/test_frame_defects.py)
     set_tests_properties(FrameDefectDetectors PROPERTIES LABELS "visual;critique" TIMEOUT 180)
@@ -5679,7 +5763,6 @@ file(WRITE "${LUMINUMBRA_TEST_ARTIFACT_ROOT}/testing/ctest_manifest.json"
     "    \"UiSmokeTest.CreateThenBackInOneEventPumpCancelsBeforeOpeningWorld\",\n"
     "    \"UiSmokeTest.SaveAndListUserPresetsAreFunctional\",\n"
     "    \"UiSmokeTest.PauseMenuActionsAndNavigationAreFunctional\",\n"
-    "    \"UiSmokeTest.GalleryBackNavigationAndContentArePresent\",\n"
     "    \"UiSmokeTest.WorldSelectEmptyGuardAndHotReload\",\n"
     "    \"UiSmokeTest.UserPresetDeleteRenameAndOverwriteConfirmAreFunctional\",\n"
     "    \"UiSmokeTest.SemanticKnobsSeedDriveCallbackAndPreview\",\n"
@@ -5892,6 +5975,15 @@ set_tests_properties(StaticPreviewShaderInstallClosure PROPERTIES LABELS "render
 add_test(NAME RegionAuthorityWiringContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/test/tools/test_region_authority_wiring.py)
 set_tests_properties(RegionAuthorityWiringContract PROPERTIES TIMEOUT 30)
+add_test(NAME BodyHostCutover.Writers COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/test/tools/test_body_host_cutover.py Writers)
+set_tests_properties(BodyHostCutover.Writers PROPERTIES TIMEOUT 30)
+add_test(NAME BodyAQualification.Evidence COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/tools/ci/test_body_a_evidence.py)
+set_tests_properties(BodyAQualification.Evidence PROPERTIES TIMEOUT 30)
+add_test(NAME BodyAQualification.CaptureIndex COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/tools/qualify/test_body_views.py)
+set_tests_properties(BodyAQualification.CaptureIndex PROPERTIES TIMEOUT 30)
 add_test(NAME BlenderProbeContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/blender/authoring/probes/test_probes.py)
 set_tests_properties(BlenderProbeContract PROPERTIES TIMEOUT 60)

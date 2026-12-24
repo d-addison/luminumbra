@@ -1,5 +1,6 @@
 #include <luminumbra/rendering/StaticScene.h>
 
+#include "AuthoredGrain.h"
 #include "authoring/PrefabRuntime.h"
 #include "authoring/PrefabValidation.h"
 
@@ -283,6 +284,7 @@ std::shared_ptr<const StaticPrefab> StaticPrefab::Load(const std::string& projec
             material->base_color = Values<4>(properties.at("base_color"));
             material->emissive = Values<3>(properties.at("emissive"));
             material->emissive_strength = properties.value("emissive_strength", 1.0);
+            material->grain = AuthoredGrain(properties);
             material->metallic = properties.at("metallic").get<double>();
             material->roughness = properties.at("roughness").get<double>();
             material->normal_scale = properties.at("normal_scale").get<double>();

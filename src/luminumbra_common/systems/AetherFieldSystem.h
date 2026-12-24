@@ -43,10 +43,7 @@
 
 #include "../../../include/luminumbra/core/Types.h"
 #include "../fields/FieldGrid.h"
-
-namespace Luminumbra::world {
-class GameSession;
-}
+#include "RegionalFieldSource.h"
 
 namespace Luminumbra::Systems {
 
@@ -77,7 +74,7 @@ public:
     // binding. Copies and moves to a distinct object drop the borrowed binding;
     // self-assignment preserves it.
     // Callback compatibility bindings retain their existing copy semantics.
-    void BindRegionalSession(const world::GameSession& session);
+    void BindRegionalSession(const RegionalFieldSource& session);
     // Compatibility/reference path. Empty callbacks clear either kind of binding.
     void BindRegionalBackend(std::function<float(const Vec3&)> sample,
                              std::function<std::string()> hash) {
@@ -132,7 +129,7 @@ public:
 
 private:
     struct SessionBinding {
-        const world::GameSession* session = nullptr;
+        const RegionalFieldSource* session = nullptr;
         SessionBinding() = default;
         SessionBinding(const SessionBinding&) noexcept {}
         SessionBinding& operator=(const SessionBinding& other) noexcept {

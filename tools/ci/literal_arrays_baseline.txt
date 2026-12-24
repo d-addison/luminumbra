@@ -1,5 +1,3 @@
-src/luminumbra_client/app/GameAssets.cpp kRoundConstants
-src/luminumbra_client/app/GameAssets.cpp state
 src/luminumbra_client/app/GroundCoverHull.h octahedronFaces
 src/luminumbra_client/core/RuntimeScenarioConfig.cpp flags
 src/luminumbra_client/core/scenarios/CreatureSliceSmoke.cpp probes

@@ -33,69 +33,69 @@ constexpr float kCrouch = 0.9f;
 
 TEST(HudDocumentSignatures, UnchangedInitialGenerationPreservesSignatures) {
     std::uint64_t seen_generation = 0;
-    std::string objective = "objective";
+    std::string texture = "texture";
     std::string farming = "farming";
-    std::string codex = "codex";
+    std::string clock = "clock";
 
     EXPECT_FALSE(Luminumbra::Client::App::InvalidateHudSignaturesOnDocumentChange(
-        seen_generation, 0, objective, farming, codex));
+        seen_generation, 0, texture, farming, clock));
     EXPECT_EQ(seen_generation, 0u);
-    EXPECT_EQ(objective, "objective");
+    EXPECT_EQ(texture, "texture");
     EXPECT_EQ(farming, "farming");
-    EXPECT_EQ(codex, "codex");
+    EXPECT_EQ(clock, "clock");
 }
 
 TEST(HudDocumentSignatures, ReplacementClearsOnceAndPreservesRewrittenSignatures) {
     std::uint64_t seen_generation = 0;
-    std::string objective = "objective";
+    std::string texture = "texture";
     std::string farming = "farming";
-    std::string codex = "codex";
+    std::string clock = "clock";
 
     EXPECT_TRUE(Luminumbra::Client::App::InvalidateHudSignaturesOnDocumentChange(
-        seen_generation, 1, objective, farming, codex));
+        seen_generation, 1, texture, farming, clock));
     EXPECT_EQ(seen_generation, 1u);
-    EXPECT_TRUE(objective.empty());
+    EXPECT_TRUE(texture.empty());
     EXPECT_TRUE(farming.empty());
-    EXPECT_TRUE(codex.empty());
+    EXPECT_TRUE(clock.empty());
 
-    objective = "rewritten objective";
+    texture = "rewritten texture";
     farming = "rewritten farming";
-    codex = "rewritten codex";
+    clock = "rewritten clock";
     EXPECT_FALSE(Luminumbra::Client::App::InvalidateHudSignaturesOnDocumentChange(
-        seen_generation, 1, objective, farming, codex));
+        seen_generation, 1, texture, farming, clock));
     EXPECT_EQ(seen_generation, 1u);
-    EXPECT_EQ(objective, "rewritten objective");
+    EXPECT_EQ(texture, "rewritten texture");
     EXPECT_EQ(farming, "rewritten farming");
-    EXPECT_EQ(codex, "rewritten codex");
+    EXPECT_EQ(clock, "rewritten clock");
 }
 
 TEST(HudDocumentSignatures, HotReloadAndReentryEachClearOnce) {
     std::uint64_t seen_generation = 0;
-    std::string objective;
+    std::string texture;
     std::string farming;
-    std::string codex;
+    std::string clock;
 
     for (std::uint64_t generation = 1; generation <= 3; ++generation) {
         SCOPED_TRACE(generation);
-        objective = "objective";
+        texture = "texture";
         farming = "farming";
-        codex = "codex";
+        clock = "clock";
         EXPECT_TRUE(Luminumbra::Client::App::InvalidateHudSignaturesOnDocumentChange(
-            seen_generation, generation, objective, farming, codex));
+            seen_generation, generation, texture, farming, clock));
         EXPECT_EQ(seen_generation, generation);
-        EXPECT_TRUE(objective.empty());
+        EXPECT_TRUE(texture.empty());
         EXPECT_TRUE(farming.empty());
-        EXPECT_TRUE(codex.empty());
+        EXPECT_TRUE(clock.empty());
 
-        objective = "rewritten objective";
+        texture = "rewritten texture";
         farming = "rewritten farming";
-        codex = "rewritten codex";
+        clock = "rewritten clock";
         EXPECT_FALSE(Luminumbra::Client::App::InvalidateHudSignaturesOnDocumentChange(
-            seen_generation, generation, objective, farming, codex));
+            seen_generation, generation, texture, farming, clock));
         EXPECT_EQ(seen_generation, generation);
-        EXPECT_EQ(objective, "rewritten objective");
+        EXPECT_EQ(texture, "rewritten texture");
         EXPECT_EQ(farming, "rewritten farming");
-        EXPECT_EQ(codex, "rewritten codex");
+        EXPECT_EQ(clock, "rewritten clock");
     }
 }
 
@@ -111,7 +111,7 @@ TEST(SaveAnchor, StandingSaveRoundTripsFeet) {
 
 TEST(SaveAnchor, CrouchedSaveDoesNotLowerReloadedFeet) {
     const glm::vec3 feet(12.0f, 17.152279f, 8.0f);
-    // The live camera while crouched sits at feet + 0.9 * crouch height (PlayerController).
+    // The live camera while crouched sits at feet + 0.9 * crouch height.
     const glm::vec3 crouched_camera =
         feet + glm::vec3(0.0f, kCrouch * kCrouchingEyeHeightFactor, 0.0f);
     // Old behaviour: the save recorded the crouched camera; reload subtracted the standing eye.
@@ -220,6 +220,14 @@ TEST(TimelapseVista, SettleFramesStayWithinDefaultAndOneMinute) {
               TV::kMaxSettleFrames);
     EXPECT_EQ(TV::ClampSettleFrames(std::numeric_limits<int>::max(), kDefaultSettle),
               TV::kMaxSettleFrames);
+}
+
+TEST(TimelapseVista, AnExplicitStartTimeHoldsWithAZeroStep) {
+    EXPECT_TRUE(TV::PinsTimeOfDay(4, 0.0f, false, true));
+    EXPECT_TRUE(TV::PinsTimeOfDay(4, 0.01f, false, false));
+    EXPECT_TRUE(TV::PinsTimeOfDay(4, 0.0f, true, false));
+    EXPECT_FALSE(TV::PinsTimeOfDay(4, 0.0f, false, false)) << "no request leaves the live clock";
+    EXPECT_FALSE(TV::PinsTimeOfDay(0, 0.01f, true, true)) << "not a timelapse";
 }
 
 TEST(TimelapseVista, SnowCoverIsPinnedOnlyWhenRequested) {

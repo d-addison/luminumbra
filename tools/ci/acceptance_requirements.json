@@ -3543,8 +3543,8 @@
     {
       "id": "dw.vertical.012",
       "source": "docs/distant-world.md#vertical-coverage-and-the-cave-field",
-      "quote": "When comparing captures or syncing the game fixture and identity sidecar, use shipping checksum `dd8b34e77fc8ee3d` and loader hash `6a26ccf02310a876` including dependencies.",
-      "text": "When comparing captures or syncing the game fixture and identity sidecar, use shipping checksum `dd8b34e77fc8ee3d` and loader hash `6a26ccf02310a876` including dependencies."
+      "quote": "When comparing captures or syncing the game fixture and identity sidecar, use shipping checksum `dd8b34e77fc8ee3d` and loader hash `a4041c5bf8d5aa0b` including dependencies.",
+      "text": "When comparing captures or syncing the game fixture and identity sidecar, use shipping checksum `dd8b34e77fc8ee3d` and loader hash `a4041c5bf8d5aa0b` including dependencies."
     },
     {
       "id": "dw.regions.029",
@@ -3867,8 +3867,8 @@
     {
       "id": "dw.calendar.062",
       "source": "docs/distant-world.md#simulation-clock-and-calendar",
-      "quote": "photo hold and later scenario pins retain precedence.",
-      "text": "photo hold and later scenario pins retain precedence."
+      "quote": "later scenario pins retain precedence.",
+      "text": "later scenario pins retain precedence."
     },
     {
       "id": "dw.calendar.063",
@@ -5441,6 +5441,30 @@
       "source": "docs/active-regions.md#file-and-compatibility",
       "quote": "With both markers, metadata v2 and manifest v1 saves, including clock/ledger pairs, load read-only and upgrade on their first indexed save.",
       "text": "With both markers, metadata v2 and manifest v1 saves, including clock/ledger pairs, load read-only and upgrade on their first indexed save."
+    },
+    {
+      "id": "indexed.persistence.029",
+      "source": "docs/active-regions.md#file-and-compatibility",
+      "quote": "Removals outside world saves, chiefly deleting a user graphics preset (`user_<slug>.json` through `remove_file_and_staging`), are not covered by the recovery journal or its receipts.",
+      "text": "Removals outside world saves, chiefly deleting a user graphics preset (`user_<slug>.json` through `remove_file_and_staging`), are not covered by the recovery journal or its receipts."
+    },
+    {
+      "id": "indexed.persistence.030",
+      "source": "docs/active-regions.md#file-and-compatibility",
+      "quote": "On Windows the directory barrier after such a removal does nothing, so their crash durability is unqualified: after a crash or power loss a deleted preset, or its staging file, can reappear.",
+      "text": "On Windows the directory barrier after such a removal does nothing, so their crash durability is unqualified: after a crash or power loss a deleted preset, or its staging file, can reappear."
+    },
+    {
+      "id": "indexed.persistence.031",
+      "source": "docs/active-regions.md#file-and-compatibility",
+      "quote": "No standalone receipt inventory exists for these artifacts and the removal behaviour is unchanged;",
+      "text": "No standalone receipt inventory exists for these artifacts and the removal behaviour is unchanged;"
+    },
+    {
+      "id": "indexed.persistence.032",
+      "source": "docs/active-regions.md#file-and-compatibility",
+      "quote": "adding one would be a journal format change that needs owner approval.",
+      "text": "adding one would be a journal format change that needs owner approval."
     },
     {
       "id": "ar.field-evidence.001",

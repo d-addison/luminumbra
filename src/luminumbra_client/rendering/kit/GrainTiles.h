@@ -151,7 +151,8 @@ namespace GrainDetail {
     return texels;
 }
 
-// Close-up relief for a material, from the words of its id.
+// Close-up relief guessed from the words of a material's id. Only for content
+// that does not author its grain: see GrainOf in static_scene/StaticGrain.h.
 [[nodiscard]] inline Grain GrainFor(std::string_view material_id) {
     constexpr auto words = std::to_array<std::pair<std::string_view, Grain>>({
         {"cloth", Grain::ClothWeave},     {"linen", Grain::ClothWeave},

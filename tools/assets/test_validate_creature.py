@@ -6,6 +6,7 @@ from __future__ import annotations
 import base64
 import json
 import math
+import re
 import shutil
 import struct
 import subprocess
@@ -195,9 +196,39 @@ class CreatureGateTest(unittest.TestCase):
 
     def test_importer_and_runtime_share_the_creature_limits(self):
         runtime = (ROOT / "src/luminumbra_common/animation/SkinLod.h").read_text(encoding="utf-8")
-        self.assertIn("role < 4 ? 50000 : 35000", runtime)
-        self.assertIn("role < 4 ? 8000 : 5600", runtime)
-        self.assertIn("{100, 60, 35, 20}", runtime)
+
+        def read(pattern):
+            found = re.findall(pattern, runtime)
+            self.assertEqual(len(found), 1, f"SkinLod.h must state one {pattern}")
+            return found[0]
+
+        roles = re.findall(r'"(\w+)"', read(r"kSkinRoles = [^{]*\{([^}]*)\}"))
+        self.assertEqual(tuple(roles), gate.validate_glb.BODY_ROLES)
+        caps = read(r"kSkinRoles\.begin\(\) < (\d+) \? (\d+) : (\d+);")
+        targets = read(r"target = role < (\d+) \? (\d+) : (\d+);")
+        percent = [int(value) for value in read(r"percent = [^{]*\{([^}]*)\}").split(",")]
+        self.assertIn("const uint32_t cap = SkinTriangleCap(kSkinRoles[role]);", runtime)
+
+        def importer(role, counts):
+            nodes = [{"mesh": level} for level in range(len(counts))]
+            checker = gate.validate_glb.Validator(Path("limits.glb"), {"nodes": nodes}, b"")
+            checker.body_role = role
+            checker.body_levels = {level: level for level in range(len(counts))}
+            checker._body_counts = dict(enumerate(counts))
+            checker._check_body_chain()
+            return checker.findings
+
+        for index, role in enumerate(roles):
+            cap = int(caps[1] if index < int(caps[0]) else caps[2])
+            target = int(targets[1] if index < int(targets[0]) else targets[2])
+            full = [cap * value // 100 for value in percent]
+            # Four levels end at the target; a heavier fourth level needs a fifth.
+            for chain in ([*full[:3], target], [*full, target]):
+                with self.subTest(role=role, chain=chain):
+                    self.assertEqual(importer(role, chain), [])
+                    for level in range(len(chain)):
+                        over = [count + (at == level) for at, count in enumerate(chain)]
+                        self.assertTrue(importer(role, over), f"LOD{level} accepts {over[level]}")
 
     def test_missing_lod_material_and_clip(self):
         model = document()

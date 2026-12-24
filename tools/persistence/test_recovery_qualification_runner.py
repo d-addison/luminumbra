@@ -216,7 +216,7 @@ class RunnerTests(unittest.TestCase):
 
     def test_correct_all_cells(self):
         with tempfile.TemporaryDirectory() as first:
-            code, verdict = self.invoke(first, "--require-linux-model")
+            code, verdict = self.invoke(first, "--require-linux-model", "--jobs", "6")
             if not NATIVE_AVAILABLE:
                 self.assertEqual(code, 1)
                 self.assertEqual(verdict["counts"]["unevaluated"], 54)
@@ -420,7 +420,7 @@ class RunnerTests(unittest.TestCase):
 
     def test_invalid_options_are_usage_errors_before_output(self):
         with tempfile.TemporaryDirectory() as temporary:
-            for option in (("--timeout-seconds", "nan"), ("--timeout-seconds", "0"), ("--cells", "unknown.cell")):
+            for option in (("--timeout-seconds", "nan"), ("--timeout-seconds", "0"), ("--jobs", "0"), ("--cells", "unknown.cell")):
                 with self.subTest(option=option), self.assertRaises(SystemExit) as raised:
                     self.invoke(temporary, *option)
                 self.assertEqual(raised.exception.code, 2)

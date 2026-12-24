@@ -191,10 +191,10 @@ void LoadTrees(const KitBrowser& browser,
                const Json& role,
                const fs::path& pack,
                WorldKitContent& result) {
-    Authoring::KitJson::Fields(role, {"bundle", "anchor", "trees"});
+    Authoring::KitJson::FieldsOptional(role, {"bundle", "anchor", "trees"}, {"surface"});
     Require(!result.trees, "another installed kit already supplies the trees");
     WorldKitContent::Trees trees{
-        Bundle(browser, role).manifest, role.at("anchor").get<std::string>(), {}};
+        Bundle(browser, role).manifest, role.at("anchor").get<std::string>(), {}, {}};
     const auto& list = role.at("trees");
     Require(list.is_array() && !list.empty() && list.size() <= 5 && list.size() != 2,
             "a kit needs one tree, or three to five variants");
@@ -215,6 +215,15 @@ void LoadTrees(const KitBrowser& browser,
     for (const auto& tree : trees.variants)
         Require(expected.erase(tree.part) == 1, "tree " + tree.part + " is not in " + trees.anchor);
     Require(expected.empty(), "missing tree variant for " + trees.anchor);
+    if (role.contains("surface")) {
+        const auto& surface = role.at("surface");
+        Authoring::KitJson::Fields(surface, {"directory", "sha256"});
+        const auto directory = Below(pack, surface.at("directory").get<std::string>());
+        trees.pages = Rendering::LoadCanopySurface(Read(directory / "surface.json"),
+                                                   surface.at("sha256").get<std::string>(),
+                                                   trees.variants,
+                                                   directory);
+    }
     result.trees = std::move(trees);
 }
 

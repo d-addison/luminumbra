@@ -72,7 +72,7 @@ class ShaderInventoryTests(unittest.TestCase):
     def test_repository_inventory_and_every_runtime_permutation(self):
         manifest = shaders.MANIFEST
         sources = shaders.inventory(ROOT / "res/shaders")
-        self.assertEqual(len(sources), 79)
+        self.assertEqual(len(sources), 80)
         self.assertIn("glass_motion.glsl", shaders.INCLUDES)
         self.assertIn('#include "glass_motion.glsl"', sources["glass_oit.frag"])
         units = shaders.compile_units(sources)

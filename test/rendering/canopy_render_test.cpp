@@ -113,7 +113,7 @@ struct Capture {
 };
 
 struct Stand {
-    std::shared_ptr<const Canopy> tree = std::make_shared<const Canopy>(Load());
+    std::shared_ptr<const Canopy> tree;
     entt::registry entities;
     SubmittedLiveTerrain terrain;
     RenderResourceRegistry resources;
@@ -125,7 +125,8 @@ struct Stand {
     glm::vec4 planes[6];
     RenderContext ctx;
     GLuint lut = 0;
-    Stand() {
+    explicit Stand(Canopy source = Load(), glm::vec4 leafLight = {1, 1, 1, 0})
+        : tree(std::make_shared<const Canopy>(std::move(source))) {
         glCreateTextures(GL_TEXTURE_2D_ARRAY, 1, &materials.albedo);
         glTextureStorage3D(materials.albedo, 1, GL_RGBA8, 1, 1, 1);
         const std::array<unsigned char, 4> white{255, 255, 255, 255};
@@ -135,6 +136,7 @@ struct Stand {
         part.albedoLayer = part.normalLayer = part.surfaceLayer = 0;
         part.alphaTest = part.doubleSided = true;
         materials.parts.fill(part);
+        materials.parts[2].leafLight = leafLight;
         atlas = BakeCanopyAtlas(*tree, materials);
     }
     void init(bool bound = true) {
@@ -348,6 +350,8 @@ void CheckTierResidency(bool smallGpu) {
     for (std::size_t i = 0; i < trees.size(); ++i) {
         trees[i].part = kit.speciesVariants.at("oak")[i];
         trees[i].impostorRange = 2200.f;
+        // Like the engine's trees, the last two levels switch together: 21 draws, not 30.
+        trees[i].deviation[2] = trees[i].deviation[1];
         // Distinct shading with the same pinned silhouettes.
         const auto offset = glm::vec3(.25f * static_cast<float>(i), 0, 0);
         for (auto& mesh : trees[i].meshes.front())
@@ -577,6 +581,36 @@ TEST_F(CanopyRender, NearGrazingLeavesRetainGapsAcrossRows) {
     EXPECT_LT(production, streakLimit);
 }
 
+TEST_F(CanopyRender, BoundTreesNeverReadMeshFiles) {
+    // A capture refuses to run once anything is sought outside its inventoried content, and
+    // tree keys name no content directory.
+    Stand stand;
+    stand.init();
+    // Variants after the first carry their own keys; the stand is wide enough to plant them all.
+    std::vector<std::shared_ptr<const Canopy>> trees{stand.tree};
+    for (const auto* part : {"oak_b", "oak_c"}) {
+        auto tree = std::make_shared<Canopy>(*stand.tree);
+        tree->part = part;
+        trees.push_back(tree);
+    }
+    stand.pass.bind_canopies(trees);
+    for (int x = -5; x <= 5; ++x)
+        for (int z = -5; z <= 5; ++z)
+            stand.plant({static_cast<float>(x), 0, static_cast<float>(z)});
+    const auto before = MeshLoader::file_read_count();
+    const auto prepared =
+        stand.pass.prepare_meshes(stand.entities, root, UploadPresentation::Settled);
+    EXPECT_GT(prepared.inventory_visits, 0u);
+    EXPECT_EQ(prepared.pending, 0u);
+    EXPECT_EQ(MeshLoader::file_read_count(), before);
+    // Drawing first asks for the variants' own keys; the next preparation would read them.
+    Camera camera({0, 2, 6}, {0, 1, 0}, -90, 0);
+    const auto near = stand.draw(camera);
+    EXPECT_EQ(near.draws, trees.size() * 3);
+    stand.pass.prepare_meshes(stand.entities, root, UploadPresentation::Settled);
+    EXPECT_EQ(MeshLoader::file_read_count(), before);
+}
+
 TEST_F(CanopyRender, SpeciesVariantsBatchEachMeshChainAndAtlasSeparately) {
     Stand stand;
     stand.init();
@@ -742,6 +776,74 @@ TEST_F(CanopyRender, LeafRampTracksTheClockOnRetainedMeshesAndImpostors) {
     stand.pass.shelter_ground(local, {});
     EXPECT_LT(local.catchment[1][1], 0.f);
     EXPECT_EQ(local.catchment[0][0], 0.f);
+}
+
+TEST_F(CanopyRender, LeavesPassTheSameLightNearAndFarAndWoodPassesNone) {
+    auto source = Load();
+    for (auto& level : source.meshes)
+        for (auto& vertex : level[2].vertices)
+            vertex.norm *= 2.f; // COLOR_0 alpha of 1.
+    using Plane = std::vector<glm::vec4>;
+    const auto render = [&source](float share, float distance) {
+        Stand stand(source, {1, .5f, 0, share});
+        EXPECT_TRUE(stand.atlas.drawable()) << stand.atlas.error;
+        stand.init();
+        stand.plant({});
+        stand.input.static_model_tex = [&stand](const std::string& path) {
+            return &stand.materials.parts[path == Canopy::Key(2) ? 2 : 0];
+        };
+        Camera camera({0, 2, distance}, {0, 1, 0}, -90, 0);
+        EXPECT_EQ(stand.draw(camera).quads, distance > 90.f ? 1u : 0u);
+        const auto read = [&stand](Rhi::TextureHandle texture) {
+            Plane pixels(side * side);
+            if (texture)
+                glGetTextureImage(RenderProbe::Name(stand.pass.gbuffer(), texture),
+                                  0,
+                                  GL_RGBA,
+                                  GL_FLOAT,
+                                  static_cast<GLsizei>(pixels.size() * sizeof(glm::vec4)),
+                                  pixels.data());
+            return pixels;
+        };
+        const auto& gbuffer = stand.pass.gbuffer();
+        EXPECT_EQ(static_cast<bool>(gbuffer.authored()), share > 0);
+        std::array planes{read(gbuffer.authored()), read(gbuffer.normal()), read(gbuffer.albedo())};
+        EXPECT_EQ(glGetError(), GLenum{GL_NO_ERROR});
+        return planes;
+    };
+    std::array<unsigned, 2> strongest{};
+    for (const bool distant : {false, true}) {
+        const float distance = distant ? 100.f : 6.f;
+        const auto dark = render(0, distance);
+        const auto lit = render(.6f, distance);
+        std::size_t leaves = 0, wood = 0;
+        for (std::size_t i = 0; i < lit[0].size(); ++i) {
+            EXPECT_EQ(dark[0][i].a, 0.f);
+            const auto tag = static_cast<unsigned>(std::lround(lit[0][i].a));
+            if (tag != 0) {
+                ASSERT_GE(tag, 3072u); // The tag that takes snow, near and far.
+                ++leaves;
+                const auto& packed = lit[1][i];
+                const auto bits = (tag - 3072) / 2 |
+                                  static_cast<unsigned>(std::lround(packed.b * 255)) << 8 |
+                                  static_cast<unsigned>(std::lround(packed.a * 255)) << 16;
+                EXPECT_EQ(bits & 31, 31u);
+                EXPECT_EQ(bits >> 5 & 31, 16u);
+                EXPECT_EQ(bits >> 10 & 31, 0u);
+                strongest[distant] = std::max(strongest[distant], bits >> 15 & 31);
+            } else if (dark[2][i] != glm::vec4(0)) {
+                ++wood;
+                if (!distant) {
+                    EXPECT_EQ(lit[1][i], dark[1][i]);
+                    EXPECT_EQ(lit[2][i], dark[2][i]);
+                }
+            }
+        }
+        EXPECT_GT(leaves, 0u) << distance;
+        EXPECT_GT(wood, 0u) << distance;
+    }
+    EXPECT_EQ(strongest[0], 19u); // 0.6 of 31 steps.
+    EXPECT_NEAR(strongest[1], strongest[0], 1);
 }
 
 TEST_F(CanopyRender, OneQuadPerTransformAndCameraHistory) {

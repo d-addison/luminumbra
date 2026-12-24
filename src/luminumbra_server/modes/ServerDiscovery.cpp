@@ -83,13 +83,15 @@ bool DiscoveryOptions::Parse(std::string_view flag,
 std::string DiscoveryOptions::Refusal(const ServerCliOptions& options) const {
     if ((Publishes() || find_lan_server) && (options.udp || options.steam))
         return "Discovery supports the TCP transport only";
-    if (Publishes() && !(options.net_host && options.server_mode))
-        return "--lan-announce and --directory require --net-host --server-mode";
+    const bool lists = options.net_host && (options.server_mode || options.session);
+    if (Publishes() && !lists)
+        return "--lan-announce and --directory require --net-host with --server-mode or --session";
     if (find_lan_server && !options.net_join)
         return "--lan-discover requires --net-join";
     if (!world_name.empty()) {
-        if (!(options.net_host && options.server_mode))
-            return "--world-name requires --net-host --server-mode";
+        if (!lists || (options.session && !options.world_id.empty()))
+            return "--world-name requires a new world and --net-host with --server-mode or "
+                   "--session";
         if (!Luminumbra::Net::ValidDiscoveryText(world_name, Luminumbra::Net::kMaxWorldNameBytes))
             return "--world-name must be 1 to 40 bytes of printable UTF-8";
     }

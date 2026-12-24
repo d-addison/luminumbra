@@ -124,6 +124,19 @@ enum class RayTracingTier {
     Full
 };
 
+enum class LightingPreset {
+    Low,
+    High,
+    UltraRt
+};
+
+// The base of the picture's look, before a world's own layers.
+enum class LookStyle {
+    Natural,
+    Film,
+    Painterly
+};
+
 // Independent preferences survive preset changes, including automatic detection.
 struct GraphicsFeatures {
     GraphicsBackend backend = GraphicsBackend::Gl;
@@ -133,6 +146,8 @@ struct GraphicsFeatures {
     bool mesh_shaders = false;
     bool temporal_aa = true;
     double shadow_distance_m = 250.0;
+    LightingPreset lighting = LightingPreset::High;
+    LookStyle look = LookStyle::Natural;
     bool operator==(const GraphicsFeatures&) const = default;
 };
 

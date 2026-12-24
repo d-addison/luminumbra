@@ -12,8 +12,8 @@ if [[ ${1:-} != --sheets-only ]]; then
 fi
 python3 -B test/ui/check_mockups.py --theme-c
 views=(main_menu world_selection world_creation preview settings_display settings_graphics
-       settings_audio settings_controls settings_accessibility pause hud gallery
-       photo_mode verdict codex loading progress overwrite delete toast error developer)
+       settings_audio settings_controls settings_accessibility pause hud
+       loading progress overwrite delete toast error developer)
 style=(-background '#091415' -fill '#d0d4c3' -font data/fonts/Lora/static/Lora-Medium.ttf -pointsize 16)
 sheet=()
 sizes=()

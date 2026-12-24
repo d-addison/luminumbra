@@ -6,7 +6,7 @@
 namespace Luminumbra::Client::App {
 
 // Owned by the player.state service. Closing or restarting this independent
-// course cannot send commands to PlayerController or the world session.
+// course cannot send commands to LocalBodyHost or the world session.
 class BodyTuning {
 public:
     using Preset = luminumbra::body::BipedPreset;

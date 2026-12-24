@@ -7,7 +7,10 @@ RELEASE_PACKAGE_SIGNING_KEY; this tool never creates a key. Trusted public keys 
 config/release-signing.json.
 
 Before 1.0.0 a release without a key is published as before and labelled unsigned. From
-1.0.0, candidates included, a missing or invalid signature refuses the release.
+1.0.0, candidates included, a missing or invalid download signature refuses the release.
+
+The Windows programs (authenticode.py) need no signature, for any version, until a trusted
+Windows publisher covers it. An unsigned release is labelled unsigned.
 """
 
 from __future__ import annotations
@@ -77,8 +80,9 @@ class Config:
 
 
 def signature_required(version: str, trusted: list) -> bool:
-    """A release that a trusted key covers must be signed, also before 1.0.0. Removing the
-    signature therefore cannot turn a signed release into an acceptable unsigned one."""
+    """The download signature rule. A release that a trusted key covers must be signed, also
+    before 1.0.0. Removing the signature therefore cannot turn a signed release into an
+    acceptable unsigned one."""
     return signing_required(version) or bool(trusted)
 
 
@@ -251,16 +255,28 @@ def sign_release(directory: Path, version: str, config: Config, environment) -> 
 
 
 def release_label(version: str, config: Config) -> str:
-    """Text for the release page. The trust file alone decides it: a signature is present
-    exactly when it is required, because signing refuses a key that is not trusted."""
+    """Text for the release page. The trust file alone decides it: the gate publishes a
+    signature exactly when the file trusts a signer for the version (or refuses)."""
     if signature_required(version, config.keys_for(version)):
         lines = [f"`{signature_names(version)[1]}` signs the checksums of every download."]
     else:
         lines = ["These downloads are **unsigned**. The `SHA256SUMS` files detect damaged "
                  "downloads, but they do not prove who made them."]
-    lines.append("The Windows programs are signed."
-                 if signature_required(version, config.publishers_for(version))
-                 else "The Windows programs are **unsigned**, so Windows may show a warning.")
+    if config.publishers_for(version):
+        lines.append("The Windows programs are signed.")
+    else:
+        package = gates.binary_package_names(version)["windows"]
+        lines += [("The Windows programs are **unsigned**. Windows may show an unknown-publisher "
+                   "warning."),
+                  "",
+                  "To check the Windows download, run this in PowerShell in its folder:",
+                  "",
+                  "```powershell",
+                  f"Get-FileHash {package} -Algorithm SHA256",
+                  "```",
+                  "",
+                  (f"The hash must equal the one for `{package}` in `SHA256SUMS-windows` on this "
+                   "page. Letter case does not matter.")]
     return "\n".join([LABEL_MARKER, "### Download signatures", "", *lines])
 
 
@@ -273,10 +289,9 @@ def verify_release(directory: Path, version: str, config: Config) -> str:
     check_assets(directory, assets)
     verify_manifest(directory, version, assets, config)
     # The Windows build job already checked the certificate chain; only Windows can do that.
-    publishers = config.publishers_for(version)
     authenticode.check_package(
-        directory / gates.binary_package_names(version)["windows"], publishers,
-        signature_required(version, publishers), windows=False)
+        directory / gates.binary_package_names(version)["windows"],
+        config.publishers_for(version), windows=False)
     return release_label(version, config)
 
 

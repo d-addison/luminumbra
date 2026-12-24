@@ -112,6 +112,11 @@ ShadowPass::execute(const RenderContext& ctx,
         return cascade_stats;
     }
 
+    if (input.unshadowed) {
+        clear_to_lit(light_space_matrices, caller);
+        return cascade_stats;
+    }
+
     // Cascades the schedule skips keep their depth layer and the light-space matrix they
     // were rendered with; the lighting pass reads these matrices, so they stay paired.
     // Animated owners invalidate even amortised layers on entry, motion and removal.
@@ -253,6 +258,37 @@ ShadowPass::execute(const RenderContext& ctx,
             m_tint_layer_dirty[i] = have_glass;
     m_last_frame = input.frame_index;
     return cascade_stats;
+}
+
+void ShadowPass::clear_to_lit(const std::vector<glm::mat4>& light_space_matrices,
+                              const CallerState& caller) {
+    // The layers hold no caster now, so the next shadowed frame must draw them all.
+    m_schedule.invalidate();
+    m_last_frame.reset();
+    std::array<Rhi::ShadowLayer, ShadowMap::CASCADE_COUNT> layers{};
+    std::array<bool, ShadowMap::CASCADE_COUNT> all{};
+    all.fill(true);
+    for (auto& layer : layers) {
+        layer.depth = true;
+        layer.tint = true;
+    }
+    const auto nothing = [](int) {
+    };
+    const Rhi::ShadowDraw draw{.resources = *m_registry,
+                               .targets = m_shadow_map.targets,
+                               .resolution = m_shadow_map.resolution,
+                               .caller = caller,
+                               .terrain = m_shadow_shader->handle(),
+                               .parameters = m_parameters,
+                               .matrices = light_space_matrices,
+                               .layers = layers,
+                               .submit_terrain = Rhi::ShadowSubmit(nothing),
+                               .submit_caster = Rhi::ShadowSubmit(nothing)};
+    if (!Rhi::current_device().graphics().draw_shadow(draw))
+        return;
+    ShadowCascadeSchedule::MergeMatrices(
+        m_shadow_map.light_space_matrices, light_space_matrices, all);
+    m_tint_layer_dirty.fill(false);
 }
 
 } // namespace Luminumbra::Rendering

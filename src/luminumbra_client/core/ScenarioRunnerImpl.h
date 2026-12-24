@@ -21,17 +21,20 @@
 #include "core/RuntimeScenarioHarness.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/core/Environment.h"
+#include "nlohmann/json.hpp"
 #include "rendering/RenderPipeline.h"
 #include "rendering/passes/ParticlePass.h"
 
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace Luminumbra::Client::ScenarioHarness {
+struct BodyViewStage;
 
 // farlod_horizon_smoke: phase A (far-LOD disabled) measures the
 // honest in-run gbuffer GPU baseline, phase B enables far-LOD and sweeps
@@ -129,6 +132,9 @@ private:
     void capturePlayerView(std::chrono::steady_clock::time_point now);
     void captureFarLodHorizon(std::chrono::steady_clock::time_point now, float deltaTime);
     void captureSkinnedMeshVisual(std::chrono::steady_clock::time_point now);
+    void captureBodyViews(double progress);
+    bool driveBodyViews();
+    void failBodyViews(const std::string& reason);
     void captureRemoteAvatarArtifact();
     void captureShowcaseVideo(std::chrono::steady_clock::time_point now);
     void captureCreatureSlice(std::chrono::steady_clock::time_point now);
@@ -297,6 +303,14 @@ private:
     bool skinned_mesh_spawn_attempted = false;
     bool skinned_mesh_capture_a_written = false;
     bool skinned_mesh_analysis_written = false;
+    // --body-views: two images per shot, eye first, each held until it settles.
+    std::shared_ptr<const Luminumbra::Client::ScenarioHarness::BodyViewStage> body_view_stage;
+    std::vector<nlohmann::json> body_view_records;
+    entt::entity body_view_owner = entt::null;
+    entt::entity body_view_solids = entt::null;
+    std::size_t body_view_image = 0;
+    int body_view_held = 0;
+    bool body_views_failed = false;
     //  video proof: showcase frame-sequence dump (avatars>=2 only).
     int showcase_video_frame = 0;
     double showcase_video_last_s = -1.0;

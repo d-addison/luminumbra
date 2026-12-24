@@ -75,6 +75,8 @@ inline std::vector<UI::Parameter> SettingsParameters() {
           Choice("graphics_ui_blur", "UI backdrop blur", "full", {"off", "half", "full"}),
           Choice("graphics_backend", "Renderer", "gl", {"gl", "vulkan"}, true),
           {"graphics_temporal_aa", "Temporal anti-aliasing", true},
+          Choice("graphics_lighting", "Lighting quality", "high", {"low", "high", "ultra-rt"}),
+          Choice("graphics_look", "Picture style", "natural", {"natural", "film", "painterly"}),
           Choice("graphics_upscaler", "Upscaler", "off", {"off", "fsr", "dlss"}),
           Choice("graphics_ray_tracing", "Ray tracing", "off", {"off", "reduced", "full"}),
           Choice("graphics_hdr", "HDR output", "off", {"off", "on"}, true),
@@ -157,20 +159,7 @@ inline bool RegisterGameScreens(UI::ScreenRegistry& registry) {
         "main_menu.rml",
         std::move(settings_elements),
         SettingsParameters());
-    add("gallery.rml", "Photo gallery", "back_btn", "main_menu.rml");
-    add("hud.rml",
-        "Heads-up display",
-        "",
-        "",
-        {"tutorial_hint",
-         "obj_progress",
-         "obj_count",
-         "obj_title",
-         "farming_panel",
-         "farm_inv",
-         "farm_crop"});
-    add("photo_mode.rml", "Camera", "", "hud.rml");
-    add("codex.rml", "Codex", "", "hud.rml");
+    add("hud.rml", "Heads-up display", "", "", {"farming_panel", "farm_inv", "farm_crop"});
     add("window.rml", "Content window", "", "main_menu.rml");
     return registered;
 }

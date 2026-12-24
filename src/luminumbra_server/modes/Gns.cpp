@@ -1,3 +1,4 @@
+#include "../BalancedBodies.h"
 #include "ModeHelpers.h"
 #include "Modes.h"
 
@@ -42,6 +43,11 @@ int RunGnsHost(const ServerCliOptions& options) {
         options.port,
         last_accept_port);
 
+    if (!Luminumbra::Server::UseBalancedBodies(config)) {
+        LUMINUMBRA_CORE_ERROR("gns-host: the body policy was refused");
+        Luminumbra::Net::GnsLink::Shutdown();
+        return 1;
+    }
     Luminumbra::Server::ServerWorldRunner runner(std::move(config));
     if (!runner.Boot()) {
         LUMINUMBRA_CORE_ERROR("gns-host: boot failed");
@@ -102,7 +108,8 @@ int RunGnsHost(const ServerCliOptions& options) {
         }
         auto gate = std::make_unique<Luminumbra::Net::AdmittedReplicationTransport>(
             *transport, Luminumbra::Net::ReplicationAdmissionRole::Host, host_identity, client_id);
-        if (!AwaitReplicationAdmission(*gate, &Luminumbra::Net::GnsLink::RunCallbacks)) {
+        if (!AwaitBodyAdmission(
+                *gate, *runner.BodyIdentity(), &Luminumbra::Net::GnsLink::RunCallbacks)) {
             transport->Close();
             for (auto& accepted : transports)
                 accepted->Close();
@@ -153,13 +160,8 @@ int RunGnsHost(const ServerCliOptions& options) {
             Luminumbra::Net::GnsLink::Shutdown();
             return 1;
         }
-        if (runner.BodyIdentity()) {
-            if (!runner.BroadcastBodies())
-                return 1;
-        } else {
-            const auto states = Luminumbra::World::BuildAvatarReplStates(runner.Avatars());
-            server.BroadcastSnapshot(executed, states);
-        }
+        if (!runner.BroadcastBodies())
+            return 1;
         std::size_t connected_count = 0;
         for (const auto& gate : admitted) {
             if (gate->IsPeerConnected()) {
@@ -239,12 +241,14 @@ int RunGnsJoin(const ServerCliOptions& options) {
     local_identity.client_id = player_id;
     Luminumbra::Net::AdmittedReplicationTransport admitted(
         transport, Luminumbra::Net::ReplicationAdmissionRole::Joiner, std::move(local_identity), 0);
-    if (!AwaitReplicationAdmission(admitted, &Luminumbra::Net::GnsLink::RunCallbacks)) {
+    if (!AwaitBodyAdmission(
+            admitted, RuntimeBodyIdentityFrom(options), &Luminumbra::Net::GnsLink::RunCallbacks)) {
         transport.Close();
         Luminumbra::Net::GnsLink::Shutdown();
         return 1;
     }
     Luminumbra::Net::ReplicationClient client(player_id, &admitted);
+    client.EnableBody();
     Luminumbra::Server::ServerMovementSender movement;
     std::uint32_t last_seq = 0;
     std::size_t max_entities = 0;
@@ -255,20 +259,17 @@ int RunGnsJoin(const ServerCliOptions& options) {
         cmd.tick = last_seq + 1;
         cmd.player_id = player_id;
         cmd.move_x = 32767;
-        if (!movement.Send(client, cmd))
-            return 1;
+        // The host runs free, so keep it supplied up to the agreed lead.
+        const bool sent = movement.Send(client, cmd, admitted.admission().body_command_lead());
         client.PumpInbound();
-        if (client.body_enabled()) {
-            last_seq = client.body_replication().snapshot_seq();
-            max_entities = std::max(max_entities, client.body_replication().records().size());
-        } else if (client.has_snapshot()) {
-            last_seq = client.snapshot().snapshot_seq;
-            max_entities = std::max(max_entities, client.snapshot().entities.size());
-        }
+        last_seq = client.body_replication().snapshot_seq();
+        max_entities = std::max(max_entities, client.body_replication().records().size());
         if (last_seq >= options.ticks)
             break;
         if (!admitted.IsPeerConnected())
             break;
+        if (!sent)
+            return 1;
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
     const auto controlled_x = movement.ControlledX(client);

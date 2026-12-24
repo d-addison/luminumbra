@@ -104,6 +104,16 @@ enum class StaticFinishKind {
     Brushed,
     Subsurface
 };
+// Close-up relief authored on the material. Unset lets the renderer guess from
+// the id and log that it did, for content older than the field.
+enum class StaticGrain {
+    Unset,
+    None,
+    Cloth,
+    Wood,
+    Leather,
+    Stone
+};
 struct StaticFinish {
     StaticFinishKind kind = StaticFinishKind::Legacy;
     double dielectric_f0 = .04;
@@ -155,6 +165,7 @@ struct StaticMaterial {
     double glow_intensity = 1, glow_pulse = 1, glow_response = 0;
     double landmark_radius = 0;
     std::string landmark_hum;
+    StaticGrain grain = StaticGrain::Unset;
 };
 
 // Immutable validated generation, loaded by the real pinned PrefabAsset reader.

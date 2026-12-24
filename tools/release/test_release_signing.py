@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import struct
 import sys
 import tempfile
 import unittest
@@ -162,16 +163,38 @@ class ReleaseGateTests(Directory):
                     self.sign(version, self.config(keys=[key]), key)
                     self.refuse(version, config, "not from a trusted key")
 
-    def test_unsigned_windows_program_is_refused_from_1_0(self):
-        self.fill(FINAL, fixtures.windows_package(luminumbra_client_app=fixtures.program(signed=False)))
+    def test_unsigned_windows_programs_are_accepted_from_1_0_and_labelled_unsigned(self):
+        package = fixtures.windows_package(
+            **{name.removesuffix(".exe"): fixtures.program(signed=False) for name in authenticode.PROGRAMS})
+        config = self.config(publishers=())
+        for version in (FINAL, CANDIDATE):
+            with self.subTest(version=version):
+                self.fill(version, package)
+                self.sign(version, config)
+                label = signing.verify_release(self.dist, version, config)
+                windows = signing.gates.binary_package_names(version)["windows"]
+                self.assertIn("The Windows programs are **unsigned**", label)
+                self.assertIn("unknown-publisher warning", label)
+                self.assertIn(f"Get-FileHash {windows} -Algorithm SHA256", label)
+                self.assertIn("SHA256SUMS-windows", label)
+                self.assertNotIn("programs are signed", label)
+                signing.release_notes.validate_body(signing.labelled_notes(b"Notes\n", label))
+                (self.dist / "SHA256SUMS-windows").write_text("", encoding="utf-8")
+                self.refuse(version, config, "do not cover")
+
+    def test_partly_signed_or_untrusted_windows_programs_are_refused_from_1_0(self):
+        self.fill(FINAL, fixtures.windows_package(
+            luminumbra_client_app=fixtures.program(),
+            luminumbra_server_app=fixtures.program(signed=False)))
         self.sign(FINAL, self.config())
         self.refuse(FINAL, self.config(), "unsigned")
+        self.refuse(FINAL, self.config(publishers=()), "unsigned")
         self.fill(FINAL)
         self.sign(FINAL, self.config())
         self.refuse(FINAL, self.config(publishers=()), "no trusted Windows publisher")
 
     def test_command_line_labels_the_notes_once(self):
-        self.fill(EARLY)
+        self.fill(EARLY, fixtures.windows_package(luminumbra_client_app=fixtures.program(signed=False)))
         notes = self.root / "notes.md"
         notes.write_text("Notes\n", encoding="utf-8")
         config = fixtures.write_config(self.root / "empty.json")
@@ -225,7 +248,7 @@ class AuthenticodeTests(Directory):
                 context = self.assertRaisesRegex(ValueError, message) if message else contextlib.nullcontext()
                 with context:
                     self.assertTrue(authenticode.check_package(
-                        package, [fixtures.PUBLISHER], True, lambda argv: answer, windows=True))
+                        package, [fixtures.PUBLISHER], lambda argv: answer, windows=True))
 
     def test_signing_uses_the_owner_certificate_for_both_programs(self):
         for name in authenticode.PROGRAMS:
@@ -238,27 +261,78 @@ class AuthenticodeTests(Directory):
             return 0, "", ""
 
         environment = {"WINDOWS_SIGNING_CERTIFICATE": "dGhyb3dhd2F5", "WINDOWS_SIGNING_PASSWORD": "pass"}
-        self.assertTrue(authenticode.sign(self.root, [fixtures.PUBLISHER], True, environment, runner, "signtool"))
+        self.assertTrue(authenticode.sign(self.root, [fixtures.PUBLISHER], environment, runner, "signtool"))
         self.assertEqual([Path(argv[-1]).name for argv in calls], list(authenticode.PROGRAMS))
         self.assertFalse(Path(calls[0][calls[0].index("/f") + 1]).exists())
         with self.assertRaisesRegex(ValueError, "exit 1") as caught:
-            authenticode.sign(self.root, [fixtures.PUBLISHER], True, environment,
+            authenticode.sign(self.root, [fixtures.PUBLISHER], environment,
                               lambda argv: (1, "pass", "pass"), "signtool")
         self.assertNotIn("pass", str(caught.exception))
         with self.assertRaisesRegex(ValueError, "no trusted Windows publisher"):
-            authenticode.sign(self.root, [], False, environment, runner, "signtool")
+            authenticode.sign(self.root, [], environment, runner, "signtool")
 
-    def test_no_certificate_is_allowed_only_before_1_0(self):
-        with mock.patch.dict(os.environ, {"WINDOWS_SIGNING_CERTIFICATE": ""}), \
-                mock.patch.object(signing, "CONFIG", fixtures.write_config(self.root / "empty.json")), \
-                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            for version, status in ((EARLY, 0), (CANDIDATE, 1), (FINAL, 1)):
-                name = signing.gates.binary_package_names(version)["windows"]
-                (self.root / name).write_bytes(fixtures.windows_package(client=fixtures.program(signed=False)))
-                for command in ("sign", "verify"):
-                    with self.subTest(version=version, command=command):
-                        self.assertEqual(authenticode.main(
-                            [command, "--version", version, "--root", str(self.root)]), status)
+    def test_missing_certificate_is_refused_when_signing_is_configured(self):
+        def runner(argv):
+            self.fail("signtool must not run")
+
+        for publishers, environment, message in (
+                ([fixtures.PUBLISHER], {}, "CERTIFICATE is required"),
+                ([], {"WINDOWS_SIGNING_PASSWORD": "pass"}, "PASSWORD is set without"),
+                ([], {"WINDOWS_SIGNING_CERTIFICATE": "  "}, "CERTIFICATE is empty|no trusted"),
+                ([fixtures.PUBLISHER], {"WINDOWS_SIGNING_CERTIFICATE": "  "}, "CERTIFICATE is empty"),
+                ([], {"WINDOWS_SIGNING_CERTIFICATE": "dGhyb3dhd2F5"}, "no trusted Windows publisher")):
+            with self.subTest(environment=environment), self.assertRaisesRegex(ValueError, message):
+                authenticode.sign(self.root, publishers, environment, runner, "signtool")
+        self.assertFalse(authenticode.sign(self.root, [], {}, runner, "signtool"))
+
+    def command(self, version, command, config, package):
+        """Run the command line as release.yml does; return its status and output."""
+        name = signing.gates.binary_package_names(version)["windows"]
+        (self.root / name).write_bytes(package)
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, {"WINDOWS_SIGNING_CERTIFICATE": "",
+                                          "WINDOWS_SIGNING_PASSWORD": ""}), \
+                mock.patch.object(signing, "CONFIG", config), \
+                contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            status = authenticode.main([command, "--version", version, "--root", str(self.root)])
+        return status, output.getvalue()
+
+    def test_unsigned_package_is_accepted_and_reported_unsigned(self):
+        config = fixtures.write_config(self.root / "empty.json")
+        package = fixtures.windows_package(
+            **{name.removesuffix(".exe"): fixtures.program(signed=False) for name in authenticode.PROGRAMS})
+        for version in (EARLY, CANDIDATE, FINAL, "1.2.0"):
+            for command in ("sign", "verify"):
+                with self.subTest(version=version, command=command):
+                    status, output = self.command(version, command, config, package)
+                    self.assertEqual(status, 0, output)
+                    self.assertRegex(output, r"^authenticode: unsigned \(")
+
+    def test_present_or_partial_signatures_are_still_checked(self):
+        empty = fixtures.write_config(self.root / "empty.json")
+        trusted = fixtures.write_config(self.root / "trusted.json", (), [fixtures.PUBLISHER])
+        client, server = (name.removesuffix(".exe") for name in authenticode.PROGRAMS)
+        plain = fixtures.program(signed=False)
+        mismatched = bytearray(fixtures.program())
+        mismatched[0x200] ^= 1
+        malformed = bytearray(fixtures.program())
+        struct.pack_into("<H", malformed, len(plain) + 6, 1)  # certificate type is not PKCS #7
+        cases = (
+            ("does not match", empty, {client: bytes(mismatched), server: plain}),
+            ("does not match", empty, {client: bytes(mismatched), server: bytes(mismatched)}),
+            ("malformed", empty, {client: bytes(malformed), server: bytes(malformed)}),
+            ("is unsigned", empty, {client: fixtures.program(), server: plain}),
+            ("is unsigned", trusted, {client: fixtures.program(), server: plain}),
+            ("is unsigned", trusted, {client: plain, server: plain}),
+            ("no trusted Windows publisher", empty, {client: fixtures.program(), server: fixtures.program()}),
+        )
+        for version in (EARLY, FINAL):
+            for index, (message, config, programs) in enumerate(cases):
+                with self.subTest(version=version, case=index):
+                    status, output = self.command(
+                        version, "verify", config, fixtures.windows_package(**programs))
+                    self.assertEqual(status, 1, output)
+                    self.assertIn(message, output)
 
 
 class WorkflowWiringTests(unittest.TestCase):

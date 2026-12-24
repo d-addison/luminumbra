@@ -366,7 +366,7 @@ TEST(DiagnosticAttribution, DefaultShaderTextIsUnchangedWithoutTheVariant) {
     // The default path projects both poses into unjittered render pixels.
     // Distant cutout leaves are roughened.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/g_buffer.frag"))),
-              0x9e37f727f99099f0ull);
+              0xdac22ec2136a6349ull);
     // Foliage separates diffuse sky attenuation from direct cloud shadows and emits sway
     // in render pixels.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/foliage.frag"))),
@@ -374,7 +374,7 @@ TEST(DiagnosticAttribution, DefaultShaderTextIsUnchangedWithoutTheVariant) {
     EXPECT_EQ(SourceHash(Read("res/shaders/skinned_mesh.vert")), 0x7e4c569dd296b74full);
     EXPECT_EQ(SourceHash(Read("res/shaders/shadow_map.vert")), 0x4d547f89a90cfd03ull);
     // Instanced leaves sample the seasonal ramp at the world-space root and carry story inputs.
-    EXPECT_EQ(SourceHash(Read("res/shaders/instanced_mesh.vert")), 0xf0a40727eb65ae41ull);
+    EXPECT_EQ(SourceHash(Read("res/shaders/instanced_mesh.vert")), 0x3b803453d4b8a9fdull);
     Contains(Body(TargetSources(), "void CreateGBufferTargets("), "Rhi::create_gbuffer(");
     const auto adapter = Read(kGBufferAdapter);
     const auto create = Body(adapter, "void create_gbuffer(");
@@ -2900,8 +2900,10 @@ TEST_F(GBufferLeaseGl, EveryRegistryRetirementRefusesCaptureWithoutRestoringReti
         }
         EXPECT_TRUE(capture.attachment_failed());
         Contains(table_.json(), "gbuffer_retired_during_capture");
-        // These cached handles are no longer the registry's current objects.
-        gbuffer_.images[2] = {};
+        // Checked handles already name nothing once the registry retires them. Adopt
+        // whatever it still owns, so destruction releases every remaining target.
+        Rhi::refresh_gbuffer(gbuffer_, registry_);
+        glBindTexture(GL_TEXTURE_2D, RenderProbe::Name(gbuffer_, gbuffer_.albedo()));
         ExpectCallerBindingsAndMask();
         EXPECT_TRUE(targets_.reset());
         DestroyGBufferTargets(gbuffer_, registry_);
@@ -4971,6 +4973,9 @@ TEST_F(ForwardRefusalGl, WaterRefusedSubmissionsRecordUnsupportedAndKeepTheOrigi
     WaterPass water;
     water.init_shader(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT));
     ASSERT_TRUE(water.shader()->IsValid());
+    // This target carries the G-buffer's depth texture, not the scene renderbuffer.
+    // The water adapter refuses a declared depth that its target does not hold.
+    ctx_.fullscreen.scene.depth = {};
     const GLuint vao = MakeWaterVao();
     const auto geometry = Rhi::Gl::Resources::import_geometry(*ctx_.registry, "water", vao);
     const glm::mat4 exact(1.0f);

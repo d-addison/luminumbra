@@ -15,6 +15,9 @@ enum class BipedPreset : std::uint8_t {
 
 struct BipedTuning {
     std::array<int, 4> speeds; // walk, sprint, crouch, prone (mm/s)
+    // Full gait cycle (two steps) at each of those speeds, relative to the rig's
+    // stride. It shortens towards kSlowStridePpm as the body slows.
+    std::array<int, 4> strides_ppm;
     int acceleration;
     int braking;
     std::array<int, 2> yaw_degrees;

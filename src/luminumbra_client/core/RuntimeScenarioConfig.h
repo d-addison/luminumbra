@@ -216,6 +216,8 @@ struct RuntimeScenarioConfig {
     // shoots an arrow beside it (Jolt projectile), the splash scares the animal and it
     // flees. Reuses the skinned_mesh_visual_smoke two-creature spawn (animal + human).
     bool wildlife = false;
+    // Body A paired eye and observer captures, in place of the test rig.
+    bool body_views = false;
     int timed_run_seconds = 0;
     int readiness_timeout_seconds = 120;
     int horizon_radius = 12;

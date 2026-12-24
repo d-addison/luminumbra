@@ -236,6 +236,9 @@ rule below. Check one folder before committing it:
 python3 -I -B tools/assets/validate_creature.py --delivery data/models/creatures/<id>
 ```
 
+Each species row names its `coat`: `fur`, `feathers` or `none`. It decides how
+light stretches across the animal, and a row without one is refused.
+
 Add `--table data/common/creatures/presentation.json` to measure every species
 that the table draws with this model, using its scale, joint proportions and
 `gait_speed`. The repository check does this whenever the table exists.

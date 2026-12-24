@@ -214,7 +214,8 @@ GBufferPass::classify_shadow_caster(const InstanceBatchCached& batch,
                                     const ShadowCasterView& view) {
     const auto* texture = view.static_model_tex ? view.static_model_tex(batch.basePath) : nullptr;
     if (texture && view.static_model_texture_array) {
-        return {.alpha_test = texture->alphaTest ? 3 : 0,
+        return {.albedo = texture->maps[0] ? texture->maps[0] : view.static_model_texture_array,
+                .alpha_test = texture->alphaTest ? 3 : 0,
                 .albedo_layer = texture->albedoLayer,
                 .two_sided = texture->doubleSided,
                 .wind_strength = batch.windStrength};
@@ -224,7 +225,8 @@ GBufferPass::classify_shadow_caster(const InstanceBatchCached& batch,
     const bool isBush = batch.basePath.starts_with("procgen://bush_");
     const bool isFarLod = batch.drawPath.find(".lod") != std::string::npos;
     const bool leafCards = isLeaf || (isBush && !isFarLod);
-    return {.alpha_test = leafCards ? 2 : 0,
+    return {.albedo = view.static_model_texture_array,
+            .alpha_test = leafCards ? 2 : 0,
             .albedo_layer = -1,
             .two_sided = leafCards,
             .wind_strength = batch.mesh && batch.mesh->hasWind ? batch.windStrength
@@ -460,7 +462,7 @@ void GBufferPass::draw_shadow_casters(Shader& caster, const ShadowCasterView& vi
             m_instances.handle(), batch.mesh->geometry(), batch.mesh->indexCount, batch.mats};
         if (encoder.draw_casters({caster.handle(),
                                   m_gbuffer.owner,
-                                  albedo,
+                                  material.albedo,
                                   instances,
                                   material.alpha_test,
                                   material.albedo_layer,
@@ -733,6 +735,8 @@ void GBufferPass::bind_canopies(std::vector<std::shared_ptr<const Canopy>> trees
             const auto key = CanopyVariantPrefix(tree->part) + Canopy::roles[role] + ".lmesh";
             m_canopyVariantKeys.emplace(key, std::pair{m_canopyPaths.size() - 1, role});
             paths[role] = tree == m_canopies.front() ? Canopy::Key(role) : key;
+            if (!tree->has(role))
+                continue;
             for (std::size_t level = 0; level < tree->meshes.size(); ++level) {
                 auto mesh = MeshLoader::Adopt(tree->meshes[level][role]);
                 if (!mesh)
@@ -874,8 +878,11 @@ void GBufferPass::request_mesh(const std::string& key,
     auto& cache = skinned ? m_skinnedMeshCache : m_meshCache;
     if (cache.contains(key))
         return;
-    if (key.starts_with("procgen://")) {
-        // Procedural meshes live only in memory; never probe the filesystem for missing LODs.
+    if (key.starts_with("procgen://") ||
+        (!skinned && !m_canopies.empty() &&
+         (key.starts_with(TreeMeshPrefix()) || key.starts_with("canopy/")))) {
+        // These meshes live only in memory; never probe the filesystem for missing LODs. Bound
+        // trees supply three levels, so their fourth has no mesh.
         cache.emplace(key, nullptr);
         return;
     }
@@ -937,7 +944,9 @@ GBufferPass::prepare_meshes(entt::registry& registry,
             continue;
         // bind_canopies already uploaded every level of a named canopy.
         if (const auto* mesh = registry.try_get<Components::StaticMeshComponent>(entity);
-            mesh && !m_canopyVariantKeys.contains(mesh->meshPath)) {
+            mesh && !m_canopyVariantKeys.contains(mesh->meshPath) &&
+            (m_canopyPaths.empty() || std::ranges::find(m_canopyPaths.front(), mesh->meshPath) ==
+                                          m_canopyPaths.front().end())) {
             const int levels = IsTreeMesh(mesh->meshPath) ? kTreeLodCount : kStaticPropLodCount;
             for (int lod = 0; lod < levels; ++lod)
                 request_mesh(LodMeshPath(mesh->meshPath, lod), false, root_path);
@@ -1292,7 +1301,17 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
     }
     // Instanced LMS4 draws use the same linear HDR plane as prefab draws
     // without requiring an inspection camera or disabling temporal rendering.
-    if ((authored || m_mesh_preparation->needsEmission) && !m_gbuffer.authored()) {
+    // Leaves that pass light write their finish to the same plane, near and far.
+    const auto leafLight = [&input] {
+        for (std::size_t role = 0; role < Canopy::roles.size(); ++role) {
+            const auto* page =
+                input.static_model_tex ? input.static_model_tex(Canopy::Key(role)) : nullptr;
+            if (page && page->leafLight.a > 0.0f)
+                return true;
+        }
+        return false;
+    };
+    if (!m_gbuffer.authored() && (authored || m_mesh_preparation->needsEmission || leafLight())) {
         if (ctx.frozen_replay || (!authored && !m_gbuffer.target))
             return refuse_target();
         DestroyGBufferTargets(m_gbuffer, *resources);
@@ -1927,6 +1946,8 @@ void GBufferPass::build_static_prop_cache(entt::registry& registry,
             cp.leafPart = role + 1 == canopyKeys.size();
             if (cp.authoredTree) {
                 cp.canopy = m_canopies[cp.variant].get();
+                if (!cp.canopy->has(role))
+                    return; // Joined to the trunk mesh.
                 cp.pathIndex = intern(m_canopyPaths[cp.variant][role]);
             }
         }
@@ -2179,7 +2200,7 @@ void GBufferPass::draw_held_casters(Shader& caster, const ShadowCasterView& view
             m_instances.handle(), mesh->geometry(), mesh->indexCount, {&prop.model, 1}};
         if (encoder.draw_casters({caster.handle(),
                                   m_gbuffer.owner,
-                                  albedo,
+                                  texture && texture->maps[0] ? texture->maps[0] : albedo,
                                   batch,
                                   texture && texture->alphaTest ? 3 : 0,
                                   texture ? texture->albedoLayer : -1,
@@ -2348,6 +2369,23 @@ void UploadImpostorParameters(Shader& impostor_program,
     impostor_program.setFloat("u_seasonPhase", ctx.season_phase);
     impostor_program.setMat4(
         "u_leafRamp", leaves && leaves->seasonRamp ? leaves->seasonRamp->keys : glm::mat4(0));
+    // The far picture keeps one tint: the leaves', or that of the first page that passes light.
+    glm::vec4 light(1, 1, 1, 0);
+    glm::vec2 roughness(1);
+    for (std::size_t role = Canopy::roles.size(); role-- > 0;) {
+        const auto* page =
+            input.static_model_tex ? input.static_model_tex(Canopy::Key(role)) : nullptr;
+        if (!page)
+            continue;
+        if (page->leafLight.a > 0.0f && light.a == 0.0f) {
+            light = glm::vec4(glm::vec3(page->leafLight), 1);
+            roughness.x = page->meanRoughness;
+        } else if (page->leafLight.a == 0.0f) {
+            roughness.y = page->meanRoughness;
+        }
+    }
+    impostor_program.setVec4("u_farLeafLight", light);
+    impostor_program.setVec2("u_farRoughness", roughness);
     impostor_program.setMat4("u_prev_view_proj", ctx.prev_view_proj);
     const auto projection = ctx.camera->GetProjectionMatrix(static_cast<int>(ctx.screen_width),
                                                             static_cast<int>(ctx.screen_height));

@@ -3,6 +3,7 @@
 #include "luminumbra_common/fields/EnergyFieldState.h"
 #include "luminumbra_common/replay/ReplayStream.h"
 #include "luminumbra_common/world/TerrainPresetLoader.h"
+#include "luminumbra_server/BalancedBodies.h"
 #include "luminumbra_server/ServerWorldRunner.h"
 #include "luminumbra_server/modes/ModeHelpers.h"
 #include "luminumbra_server/modes/Modes.h"
@@ -212,6 +213,8 @@ void ExerciseHost(bool regions) {
     const support::HeadlessRoot root;
     const auto options = Options(root, regions);
     auto config = RunnerConfigFrom(options);
+    // Playback gives every host avatar the common body, so this host must too.
+    ASSERT_TRUE(Luminumbra::Server::UseDurableBodies(config));
     Json actual;
     {
         Runner runner(config, {.owner_continuation = true});
@@ -250,6 +253,8 @@ void ExerciseHost(bool regions) {
         const auto* physics = session.GetPhysicsSystem();
         ASSERT_NE(physics, nullptr);
         const auto base = physics->solver_steps();
+        ASSERT_EQ(session.BodyRoster().size(), 1u);
+        const auto body_base = session.BodyRoster().entries().front().ledger.state().tick;
         Luminumbra::ExecutionTrace expected;
         EXPECT_EQ(session.GetSimulationScheduleTraceHash(), expected.hash());
         for (std::uint64_t tick = 1; tick <= 2; ++tick) {
@@ -263,7 +268,10 @@ void ExerciseHost(bool regions) {
             EXPECT_EQ(physics->solver_steps() - base, tick);
             EXPECT_EQ(session.BodyTrace().rigid_updates, regions ? tick : 0u);
             EXPECT_EQ(session.BodyTrace().avatar_updates, regions ? tick : 0u);
-            EXPECT_EQ(physics->work_items().characters, 1u);
+            // The common body moves the one avatar, so the legacy character must not move too.
+            EXPECT_EQ(physics->work_items().characters, 0u);
+            ASSERT_EQ(session.BodyRoster().size(), 1u);
+            EXPECT_EQ(session.BodyRoster().entries().front().ledger.state().tick - body_base, tick);
             auto state = Checkpoint(runner);
             state["solver_steps"] = physics->solver_steps() - base;
             state["session_steps"] = session.BodyTrace().rigid_updates;

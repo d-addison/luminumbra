@@ -157,8 +157,7 @@ void BakeCreatureMarkers(Luminumbra::Rendering::PlantProcgenPass* pp,
         }
         // rest poses: a resting/sleeping creature reads as "bedded
         // down" — the marker shrinks, SQUATS (flattens vertically), and dims, so a
-        // sleeping subject is visibly distinct from an awake one. This is what a behaviour
-        // photo objective ( BehavioralMatch) is shot against. Render-only; the
+        // sleeping subject is visibly distinct from an awake one. Render-only; the
         // action is the brain's last_action (Rest=4, Sleep=5).
         float restSquash = 1.0f;
         if (cr.last_action == 5) { // Sleep — most settled
@@ -214,8 +213,8 @@ void BakeCreatureMarkers(Luminumbra::Rendering::PlantProcgenPass* pp,
         }
 
         // LUMIN CRYSTALS — a tall bright shard at each cave point-light. It sits
-        // inside its own glow so it reads as a luminous crystal (and is the photo subject the
-        // light makes visible). The PointLightComponent does the actual cave illumination.
+        // inside its own glow so it reads as a luminous crystal. The PointLightComponent does the
+        // actual cave illumination.
         auto plview = reg.view<const Luminumbra::Components::PointLightComponent,
                                const Luminumbra::Components::TransformComponent>();
         for (auto e : plview) {

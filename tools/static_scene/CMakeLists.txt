@@ -6,6 +6,8 @@ target_compile_features(luminumbra_static_scene PUBLIC cxx_std_20)
 target_include_directories(luminumbra_static_scene PUBLIC
     "$<BUILD_INTERFACE:${STATIC_SCENE_SOURCE_ROOT}/include>"
     "$<INSTALL_INTERFACE:include>")
+# For the shared authoring headers that the sources include; no installed header uses them.
+target_include_directories(luminumbra_static_scene PRIVATE "${STATIC_SCENE_SOURCE_ROOT}/src")
 target_link_libraries(luminumbra_static_scene PRIVATE luminumbra_prefab_runtime)
 install(TARGETS luminumbra_static_scene luminumbra_prefab_runtime ARCHIVE DESTINATION lib COMPONENT StaticScene)
 install(FILES "${STATIC_SCENE_SOURCE_ROOT}/include/luminumbra/PropStory.h"

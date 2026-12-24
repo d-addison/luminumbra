@@ -1,0 +1,247 @@
+// The join classes as the server uses them: ServerWorldRunner hosts and SessionGuest joins,
+// both with streamed terrain. The app itself is covered by server_session_process.py.
+
+#include "../support/GameSessionTestWorld.h"
+#include "../support/SessionJoinLink.h"
+
+#include "luminumbra_common/systems/PhysicsSystem.h"
+#include "luminumbra_server/SessionGuest.h"
+
+#include <gtest/gtest.h>
+
+#include <chrono>
+#include <cmath>
+#include <functional>
+#include <map>
+#include <memory>
+#include <string>
+#include <thread>
+#include <utility>
+#include <variant>
+
+namespace {
+namespace Support = Luminumbra::TestSupport;
+namespace Commands = Luminumbra::Commands;
+using namespace Luminumbra::Net;
+using Luminumbra::Server::ServerWorldRunner;
+using Luminumbra::Server::ServerWorldRunnerConfig;
+using Luminumbra::Server::SessionGuest;
+using Luminumbra::world::GameSession;
+using Trace = std::map<std::uint64_t, std::uint64_t>;
+
+// A command of the game that digs next to the world spawn.
+bool RegisterDig(GameSession& session) {
+    Commands::Definition dig;
+    dig.name = "test.dig";
+    dig.description = "Dig near the spawn";
+    dig.arguments = {{"offset", Commands::ArgumentType::Float, false, {}, -64, 64}};
+    dig.authority = Commands::Authority::Authoritative;
+    dig.state = &session;
+    dig.execute = [](void* opaque, const Commands::Invocation& invocation) {
+        auto& game = *static_cast<GameSession*>(opaque);
+        auto& world = *game.GetWorldSystem();
+        auto at = game.GetMetadata().spawnPoint;
+        at.x += std::get<float>(invocation.arguments[0]);
+        at.y = world.GetTerrainHeightAt(at.x, at.z);
+        const int changed = world.EditTerrainVoxel(at, 2.0f, false, game.GetPhysicsSystem());
+        return Commands::Result{changed > 0 ? Commands::Status::Ok : Commands::Status::Failed,
+                                std::to_string(changed)};
+    };
+    Luminumbra::world::SessionModule module;
+    module.commands.push_back(dig);
+    return session.RegisterModule("test", module) == Luminumbra::world::SessionModuleResult::Ok;
+}
+
+class SessionWorldRunnerTest : public testing::Test {
+protected:
+    Support::HeadlessRoot root;
+    std::unique_ptr<ServerWorldRunner> host;
+    std::unique_ptr<SessionGuest> guest;
+    std::shared_ptr<Support::LinkState> link;
+    Trace host_trace;
+    Trace guest_trace;
+
+    ServerWorldRunnerConfig Config() const {
+        ServerWorldRunnerConfig config;
+        config.root_path = root.root_string();
+        config.systems_config_override = luminumbra::core::SystemConfig::FromJsonString(
+            R"({"sim":{"active_regions":{"enabled":true}}})");
+        config.seed = "1337";
+        config.surface_radius = 1;
+        config.collision_radius = 1;
+        config.test_streaming_radius_cap = 2;
+        config.autosave_interval_ticks = 0;
+        config.register_modules = RegisterDig;
+        return config;
+    }
+    void Host(ServerWorldRunnerConfig config, std::size_t places = 4) {
+        SessionJoinLimits limits;
+        limits.players = places;
+        limits.reserve_ticks = 100000;
+        config.session_host = limits;
+        host = std::make_unique<ServerWorldRunner>(std::move(config));
+        ASSERT_TRUE(host->Boot()) << host->GetBootError();
+        host->on_session_hash = [this](std::uint64_t tick, std::uint64_t hash) {
+            host_trace[tick] = hash;
+        };
+    }
+    void Connect() {
+        if (!guest) {
+            guest = std::make_unique<SessionGuest>(Config(), root.path());
+            guest->on_hash = [this](std::uint64_t tick, std::uint64_t hash) {
+                guest_trace[tick] = hash;
+            };
+            ASSERT_TRUE(guest->Prepare()) << guest->error();
+        }
+        link = std::make_shared<Support::LinkState>();
+        ASSERT_TRUE(guest->Connect(std::make_shared<Support::LinkEnd>(link, 1))) << guest->error();
+        ASSERT_TRUE(host->AddPlayer(std::make_shared<Support::LinkEnd>(link, 0)));
+    }
+    void Steps(int count, const std::function<bool()>& done = {}) {
+        for (int i = 0; i < count && !(done && done()); ++i) {
+            const auto before = host->TickCount();
+            const auto report = host->RunFixedTicks(1);
+            ASSERT_FALSE(report.region_fault) << report.region_fault_message;
+            ASSERT_LE(host->TickCount(), before + 1);
+            if (link)
+                link->Advance();
+            if (guest) {
+                guest->Poll();
+                if (guest->phase() == SessionJoinPhase::Active)
+                    (void)guest->Move(1.0f, 0.5f);
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+        }
+    }
+    void UntilActive() {
+        const auto active = [this] {
+            return guest->phase() == SessionJoinPhase::Active;
+        };
+        ASSERT_NO_FATAL_FAILURE(Steps(6000, active));
+        ASSERT_TRUE(active()) << guest->error() << " "
+                              << DescribeSessionJoinRefusal(guest->refusal()) << " "
+                              << host->SessionCheckpointReport().error;
+    }
+    void ExpectSameTraces(std::size_t least) {
+        std::size_t compared = 0;
+        for (const auto& [tick, hash] : guest_trace)
+            if (const auto found = host_trace.find(tick); found != host_trace.end()) {
+                EXPECT_EQ(hash, found->second) << "tick " << tick;
+                ++compared;
+            }
+        EXPECT_GE(compared, least);
+    }
+};
+
+TEST_F(SessionWorldRunnerTest, AGuestFollowsAStreamedWorldThatIsEditedAndReturns) {
+    auto config = Config();
+    config.avatar_count = 1;
+    // The host saves while others play. A save must not change its world.
+    config.autosave_interval_ticks = 45;
+    ASSERT_NO_FATAL_FAILURE(Host(std::move(config), 2));
+    host->SetAvatarMove(0, 0.3f, -0.8f);
+    ASSERT_EQ(host->SubmitCommand("test.dig 6", Commands::Permission::Modify).status,
+              Commands::Status::Queued);
+    ASSERT_NO_FATAL_FAILURE(Steps(30));
+    EXPECT_EQ(host->SessionPopulation().admission, ServerAdmission::AcceptingNew);
+    ASSERT_NO_FATAL_FAILURE(Connect());
+    ASSERT_NO_FATAL_FAILURE(UntilActive());
+    ASSERT_EQ(host->Avatars().size(), 2u);
+    EXPECT_EQ(guest->restores(), 1u);
+    const auto player = guest->player();
+    const auto spawned = host->Avatars()[1].position;
+    ASSERT_NO_FATAL_FAILURE(Steps(20));
+    EXPECT_GT(host->Avatars()[1].position.y, spawned.y - 3.0f) << "it stands on the terrain";
+    ASSERT_EQ(host->SubmitCommand("test.dig -6", Commands::Permission::Modify).status,
+              Commands::Status::Queued);
+    ASSERT_NO_FATAL_FAILURE(Steps(100));
+    const auto walked = host->Avatars()[1].position;
+    EXPECT_GT(std::hypot(walked.x - spawned.x, walked.z - spawned.z), 2.0f);
+    ASSERT_EQ(guest->phase(), SessionJoinPhase::Active)
+        << DescribeSessionJoinRefusal(guest->refusal());
+    ASSERT_NO_FATAL_FAILURE(ExpectSameTraces(10));
+
+    for (std::uint32_t round = 1; round <= 3; ++round) {
+        SCOPED_TRACE(round);
+        link->open[1] = false;
+        ASSERT_NO_FATAL_FAILURE(Steps(20));
+        EXPECT_EQ(host->SessionStatus().suspended, 1u);
+        // The place stays taken, so only its player can use it.
+        EXPECT_EQ(host->SessionPopulation().players, 1u);
+        EXPECT_EQ(host->SessionPopulation().admission, ServerAdmission::ReturningOnly);
+        EXPECT_EQ(host->Avatars().size(), 2u);
+        ASSERT_NO_FATAL_FAILURE(Connect());
+        ASSERT_NO_FATAL_FAILURE(UntilActive());
+        ASSERT_NO_FATAL_FAILURE(Steps(40));
+        EXPECT_EQ(guest->player(), player);
+        EXPECT_EQ(host->SessionPopulation().players, 2u);
+        EXPECT_EQ(host->SessionPopulation().max_players, 2u);
+        EXPECT_EQ(host->SessionPopulation().bots, 1u);
+        EXPECT_EQ(guest->epoch(), round + 1);
+        EXPECT_EQ(guest->restores(), 1u) << "history is enough";
+        EXPECT_EQ(host->Avatars().size(), 2u);
+    }
+    ExpectSameTraces(20);
+    guest->Leave();
+    ASSERT_NO_FATAL_FAILURE(Steps(20));
+    EXPECT_EQ(host->Avatars().size(), 1u);
+}
+
+// A new host process knows no memberships. The avatars that its saved world still holds
+// leave, and the old credential is refused.
+TEST_F(SessionWorldRunnerTest, ARestartedHostStartsWithoutTheOldGuests) {
+    auto config = Config();
+    config.avatar_count = 1;
+    ASSERT_NO_FATAL_FAILURE(Host(config));
+    ASSERT_NO_FATAL_FAILURE(Connect());
+    ASSERT_NO_FATAL_FAILURE(UntilActive());
+    ASSERT_NO_FATAL_FAILURE(Steps(10));
+    ASSERT_EQ(host->SubmitCommand("test.dig 6", Commands::Permission::Modify).status,
+              Commands::Status::Queued);
+    ASSERT_NO_FATAL_FAILURE(Steps(5));
+    ASSERT_EQ(host->Avatars().size(), 2u);
+    config.world_id = host->Session()->GetMetadata().worldId;
+    ASSERT_FALSE(host->Shutdown().save_failed);
+    host.reset();
+    link->open[0] = false;
+    guest->Poll();
+    guest->Poll();
+    ASSERT_EQ(guest->phase(), SessionJoinPhase::Failed);
+
+    ASSERT_NO_FATAL_FAILURE(Host(config));
+    EXPECT_EQ(host->Avatars().size(), 1u);
+    ASSERT_NO_FATAL_FAILURE(Connect());
+    ASSERT_NO_FATAL_FAILURE(
+        Steps(200, [this] { return guest->phase() == SessionJoinPhase::Failed; }));
+    EXPECT_EQ(guest->refusal(), SessionJoinRefusal::Credential);
+    EXPECT_EQ(host->Avatars().size(), 1u);
+
+    // It can join again as somebody new.
+    guest.reset();
+    guest_trace.clear();
+    ASSERT_NO_FATAL_FAILURE(Connect());
+    ASSERT_NO_FATAL_FAILURE(UntilActive());
+    ASSERT_NO_FATAL_FAILURE(Steps(60));
+    EXPECT_EQ(host->Avatars().size(), 2u);
+    ExpectSameTraces(4);
+}
+
+TEST_F(SessionWorldRunnerTest, NothingOfASessionExistsUnlessAsked) {
+    auto config = Config();
+    config.avatar_count = 1;
+    host = std::make_unique<ServerWorldRunner>(config);
+    ASSERT_TRUE(host->Boot()) << host->GetBootError();
+    auto state = std::make_shared<Support::LinkState>();
+    EXPECT_FALSE(host->AddPlayer(std::make_shared<Support::LinkEnd>(state, 0)));
+    EXPECT_EQ(host->SessionFingerprint(), 0u);
+    ASSERT_NO_FATAL_FAILURE(Steps(20));
+    EXPECT_EQ(host->SessionStatus().connections, 0u);
+    EXPECT_TRUE(host->SessionCheckpointReport().error.empty());
+    EXPECT_EQ(host->TickCount(), 20u);
+
+    config.session_host = SessionJoinLimits{};
+    config.water_smoke = true;
+    ServerWorldRunner workload(config);
+    EXPECT_FALSE(workload.Boot()) << "joined worlds could not reproduce it";
+}
+} // namespace

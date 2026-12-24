@@ -336,6 +336,26 @@ TEST(BipedFeelOracle, Eye) {
     }
 }
 
+// A body touching a wall holds its posed head inside it. The eye must come back
+// to the near side; refusing the frame would show the far side of the wall.
+TEST(BipedFeelOracle, EyeStaysOnItsSideOfATouchedWall) {
+    Observer rig("balanced");
+    // The shipped rig carries its head ahead of the body's 150 mm radius.
+    rig.pose.joints[1].translation[2] = .09f;
+    const int face = 155;
+    rig.Wall({0, 1650, face + 5}, {500, 500, 5});
+    const auto frame = rig.Frame();
+    ASSERT_TRUE(frame);
+    EXPECT_TRUE(frame->retracted);
+    EXPECT_LE(frame->eye_mm.z, face - 100);
+    EXPECT_GE(frame->eye_mm.z, 0);
+    CheckPose(*frame);
+    // A wall through the body's axis leaves no clear start, so it still refuses.
+    rig.Wall({0, 1650, 0}, {500, 500, 5});
+    WorkBudget work;
+    EXPECT_FALSE(BuildBodyView(rig.input, rig.cover, work));
+}
+
 TEST(BipedFeelOracle, MappedEye) {
     Observer rig;
     rig.state.yaw = 90 * 256;

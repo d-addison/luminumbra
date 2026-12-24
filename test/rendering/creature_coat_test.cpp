@@ -7,13 +7,13 @@
 
 using namespace Luminumbra::Rendering::SurfaceStateModel;
 
-TEST(CreatureCoat, SpeciesWordsChooseFeathersFurOrBareSkin) {
-    for (const char* bird : {"finch", "marsh_heron", "carrion-corvid"})
-        EXPECT_EQ(CoatFor(bird).strength, kFeathers.strength) << bird;
-    for (const char* beast : {"grovestrider", "gloomstalker", "elder.grazer"})
-        EXPECT_EQ(CoatFor(beast).strength, kFur.strength) << beast;
-    for (const char* bare : {"", "_", "ember_skink", "crowned_lurker", "unknown"})
-        EXPECT_EQ(CoatFor(bare).strength, 0) << bare;
+TEST(CreatureCoat, TheTableNamesFurFeathersOrBareSkin) {
+    EXPECT_EQ(CoatNamed("fur")->strength, kFur.strength);
+    EXPECT_EQ(CoatNamed("feathers")->strength, kFeathers.strength);
+    EXPECT_EQ(CoatNamed("none")->strength, 0);
+    // A species id says nothing about its coat.
+    for (const char* unknown : {"", "Fur", "dusk_heron", "grovestrider"})
+        EXPECT_FALSE(CoatNamed(unknown)) << unknown;
 }
 
 TEST(CreatureCoat, HairLiesBackAndDownAndFadesWithDistance) {

@@ -433,6 +433,9 @@ bool ValidateKitWind(const cgltf_data& data, KitWind& wind) {
     return true;
 }
 
+// leafLight (--leaf-light): keep COLOR_0 alpha, the share of light a leaf passes, in the normal's
+// length. A length of 1 + alpha needs no new vertex stream; the renderer normalizes before
+// lighting.
 bool AppendStaticPrimitive(const cgltf_primitive& primitive,
                            const StaticInstance& instance,
                            size_t primitiveIndex,
@@ -440,7 +443,8 @@ bool AppendStaticPrimitive(const cgltf_primitive& primitive,
                            std::vector<uint32_t>& indices,
                            int glassUv = -1,
                            KitWind wind = {},
-                           bool emissionOnly = false) {
+                           bool emissionOnly = false,
+                           bool leafLight = false) {
     const std::string owner = instance.nodeIndex == SIZE_MAX
                                   ? "mesh library"
                                   : "node " + std::to_string(instance.nodeIndex);
@@ -468,6 +472,7 @@ bool AppendStaticPrimitive(const cgltf_primitive& primitive,
     if (glassUv >= 0)
         wantedUv = glassUv;
     const cgltf_accessor* weights = nullptr;
+    const cgltf_accessor* light = nullptr;
     const cgltf_accessor *position = nullptr, *normal = nullptr, *uv = nullptr;
     for (size_t i = 0; i < primitive.attributes_count; ++i) {
         const auto& attr = primitive.attributes[i];
@@ -476,6 +481,8 @@ bool AppendStaticPrimitive(const cgltf_primitive& primitive,
         if (!wind.authored && wind.response && std::string_view(attr.name) == "COLOR_0" &&
             IsWindTuple(*attr.data))
             weights = attr.data;
+        if (leafLight && std::string_view(attr.name) == "COLOR_0" && IsWindTuple(*attr.data))
+            light = attr.data;
         if (attr.type == cgltf_attribute_type_position)
             position = attr.data;
         if (attr.type == cgltf_attribute_type_normal)
@@ -496,6 +503,9 @@ bool AppendStaticPrimitive(const cgltf_primitive& primitive,
         uv->type != cgltf_type_vec2 || position->count == 0 || normal->count != position->count ||
         uv->count != position->count || (weights && weights->count != position->count))
         return fail("mesh.attributes", "Attribute types and vertex counts must agree.");
+    if (leafLight && (!light || light->count != position->count))
+        return fail("attribute.leaf_light",
+                    "--leaf-light needs COLOR_0 as one normalized UBYTE VEC4 per vertex.");
     if (index->count == 0 || index->count % 3 != 0)
         return fail("mesh.indices", "Triangle index count must be a nonzero multiple of three.");
     const size_t offset = vertices.size();
@@ -527,6 +537,14 @@ bool AppendStaticPrimitive(const cgltf_primitive& primitive,
             return fail(
                 "mesh.nonfinite",
                 "Export finite attributes and nonzero normals within representable bounds.");
+        if (light) {
+            const auto alpha =
+                (cgltf_buffer_view_data(light->buffer_view) + light->offset + i * light->stride)[3];
+            const double scale =
+                (1 + alpha / 255.0) / std::hypot(vertex.norm[0], vertex.norm[1], vertex.norm[2]);
+            for (float& lane : vertex.norm)
+                lane = static_cast<float>(lane * scale);
+        }
         vertices.push_back(vertex);
     }
     for (size_t i = 0; i < index->count; i += 3) {
@@ -1804,7 +1822,8 @@ bool process_skinned_gltf(cgltf_data* data,
                           uint32_t role,
                           const std::vector<size_t>& levels,
                           bool skinnedMorph,
-                          bool emitLods) {
+                          bool emitLods,
+                          bool leafLight) {
     std::vector<const cgltf_node*> selected;
     if (!SelectedSceneNodes(data, selected)) {
         return false;
@@ -1883,7 +1902,8 @@ bool process_skinned_gltf(cgltf_data* data,
                 base.targets_count = 0;
                 base.targets = nullptr;
             }
-            if (!AppendStaticPrimitive(base, instance, p, geometry, indices)) {
+            if (!AppendStaticPrimitive(
+                    base, instance, p, geometry, indices, -1, {}, false, leafLight)) {
                 return false;
             }
             const size_t offset = master_raw_vertices.size();
@@ -2634,7 +2654,8 @@ static bool ProcessMesh(const std::string& input_path,
                         Luminumbra::Kit::LodBuild* lods = nullptr,
                         const Luminumbra::Kit::LibraryOptions& library = {},
                         bool emit_lods = false,
-                        bool skinnedMorph = false) {
+                        bool skinnedMorph = false,
+                        bool leafLight = false) {
     cgltf_options options = {};
     cgltf_data* data = nullptr;
     const auto parsed = lods && !lods->source.empty()
@@ -2786,8 +2807,14 @@ static bool ProcessMesh(const std::string& input_path,
                 cgltf_free(data);
                 return ImportError("skin.lod.chain", "Supply authored levels without --emit-lods.");
             }
-            const bool ok = process_skinned_gltf(
-                data, input_path, output_path, skinRole, skinLevels, skinnedMorph, emit_lods);
+            const bool ok = process_skinned_gltf(data,
+                                                 input_path,
+                                                 output_path,
+                                                 skinRole,
+                                                 skinLevels,
+                                                 skinnedMorph,
+                                                 emit_lods,
+                                                 leafLight);
             cgltf_free(data);
             return ok;
         }
@@ -2869,7 +2896,8 @@ static bool ProcessMesh(const std::string& input_path,
                                        master_indices,
                                        properties.uv,
                                        wind,
-                                       maps.roles == LMeshMaps::kEmissive)) {
+                                       maps.roles == LMeshMaps::kEmissive,
+                                       leafLight)) {
                 cgltf_free(data);
                 return false;
             }
@@ -3082,6 +3110,8 @@ int main(int argc, char* argv[]) {
             << "  --primitive N: for.lmesh output, export ONLY global primitive N (per-part split"
                " of a multi-material asset) using that part's own UV set"
             << std::endl;
+        std::cerr << "  --leaf-light: for canopy leaves, keep COLOR_0 alpha as the light a leaf "
+                     "passes\n";
         std::cerr << "  target_size: for.ltex output, resize the source to N x N before mipping "
                      "(0 / omitted = native)"
                   << std::endl;
@@ -3213,6 +3243,7 @@ int main(int argc, char* argv[]) {
     bool kit = false;
     bool texture_mode = false;
     bool emit_lods = false;
+    bool leaf_light = false;
     for (int a = 3; a < argc; ++a) {
         const std::string arg = argv[a];
         if (arg == "--max-tris" && a + 1 < argc) {
@@ -3244,6 +3275,8 @@ int main(int argc, char* argv[]) {
             g_bake_wear = true;
         } else if (arg == "--wind") {
             g_wind = true;
+        } else if (arg == "--leaf-light") {
+            leaf_light = true;
         } else {
             std::cerr << "Error: unrecognized argument '" << arg << "'" << std::endl;
             return 1;
@@ -3255,6 +3288,10 @@ int main(int argc, char* argv[]) {
     }
     if (texture_mode && !kit) {
         std::cerr << "Error: --texture-mode needs --kit" << std::endl;
+        return 1;
+    }
+    if (leaf_light && (kit || g_bake_wear || !output_path.ends_with(".lmesh"))) {
+        std::cerr << "Error: --leaf-light is for the .lmesh leaves of a canopy tree" << std::endl;
         return 1;
     }
     if (kit && emit_lods) {
@@ -3270,7 +3307,7 @@ int main(int argc, char* argv[]) {
         std::cerr << "Error: --matlib requires --kit" << std::endl;
         return 1;
     }
-    if (!ProcessMesh(argv[1], output_path, kit, nullptr, library, emit_lods))
+    if (!ProcessMesh(argv[1], output_path, kit, nullptr, library, emit_lods, false, leaf_light))
         return 1;
 
     if (emit_lods) {
@@ -3293,7 +3330,8 @@ int main(int argc, char* argv[]) {
             const std::string lod_path = stem + ".lod" + std::to_string(lod) + kExt;
             std::cout << "Emitting LOD" << lod << " (target " << g_max_tris << " tris) -> '"
                       << lod_path << "'" << std::endl;
-            if (!ProcessMesh(argv[1], lod_path, kit, nullptr, library, emit_lods))
+            if (!ProcessMesh(
+                    argv[1], lod_path, kit, nullptr, library, emit_lods, false, leaf_light))
                 return 1;
         }
     }

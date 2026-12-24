@@ -250,7 +250,7 @@ jobs:
           cmake -S . -B build/package "-DPython3_EXECUTABLE=$(& python -I -B -c 'import sys; print(sys.executable)')" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DENABLE_BINARY_RELEASES=ON -DLUMINUMBRA_WARNINGS_AS_ERRORS=ON -C scratch/offline-init.cmake
           cmake --build build/package --parallel 4
       # Sign before packaging, so the ZIP, the SBOM and the staged files hold the same bytes.
-      # Without a certificate this does nothing before 1.0.0 and fails from 1.0.0.
+      # Without a certificate or a trusted publisher the programs stay unsigned and are labelled so.
       - name: Sign Windows programs
         shell: pwsh
         env:

@@ -46,13 +46,13 @@ widgets draw independently and never take focus.
 
 Effect bindings belong to their module rows: `shader.reload`, `render.debug-cycle`,
 `render.wireframe-toggle`, `time.slower`, `time.faster` and `time.reset`. Showing or
-hiding their panels does not perform these actions. Photo mode owns `[` and `]`
-for aperture; developer time shortcuts are suppressed there.
+hiding their panels does not perform these actions. In the free camera only
+`time.reset` works; the slower and faster shortcuts are suppressed there.
 
 These are defaults. Module rows, **Actions and resolved bindings**, generated Help,
 `bindings` and the ordinary Settings shortcut list report the actual bindings, including
-changes and conflicts. Help also includes gameplay bindings and loading, photo,
-objectives and farming presentation controls. Availability snapshots refresh on
+changes and conflicts. Help also includes gameplay bindings and loading and
+farming presentation controls. Availability snapshots refresh on
 opening the hub and world/menu transitions; **Refresh services** updates them
 explicitly without polling hidden services every frame.
 
@@ -82,8 +82,8 @@ live-world regeneration console command.
 
 The RmlUi debugger retains its own rendering. Close the hub and other developer
 panels to interact with that inspector; its adapter still participates in
-visibility, persistence and Escape ordering. Loading UI, photo presentation, the
-creature journal, objectives and ordinary farming UI follow their existing
+visibility, persistence and Escape ordering. Loading UI, the free camera and
+ordinary farming UI follow their existing
 lifecycle or gameplay rules rather than developer preferences.
 
 ## Commands
@@ -238,7 +238,7 @@ Application-owned callbacks feed each UI backend once. Binding capture comes
 first: Escape cancels and modifier-only presses keep waiting. The console toggle
 remains usable during developer interaction; Escape closes the most recently
 focused developer interaction before gameplay pause. Developer interaction blocks
-movement, farming, terraforming, photo actions, mouse-look and gameplay scroll.
+movement, farming, terraforming, the free camera, mouse-look and gameplay scroll.
 Focused RmlUi controls retain ownership when developer interaction closes, and
 printable console bindings do not steal text-input characters. Resolved developer
 actions and panel bindings, including bindings on non-function keys, remain usable

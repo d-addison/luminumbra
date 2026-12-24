@@ -28,6 +28,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "app/GameScreens.h"
@@ -130,6 +131,7 @@ protected:
         ui = std::make_unique<Luminumbra::Client::RmlUiManager>(SourceRoot().string() + "/");
         ui->Init(context.window(), nullptr);
         ASSERT_NE(ui->GetContext(), nullptr);
+        ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui->Documents()));
         bindings.app = &app;
         bindings.router = &router;
         bindings.in_world = true;
@@ -149,6 +151,11 @@ protected:
             if (ui->GetContext())
                 ui->Shutdown();
         }
+    }
+
+    // The shipped HUD has no text field, so the tests put their own block in it.
+    Rml::Element* AddHudBlock() {
+        return hud->AppendChild(hud->CreateElement("div"));
     }
 
     bool SampleDrop(int action) {
@@ -182,9 +189,9 @@ TEST_F(HudKeyboardTest, DefaultFocusAllowsOneSeedDropPerPressAndTypingBlocksDrop
     EXPECT_FALSE(SampleDrop(GLFW_RELEASE));
 
     // Keep the same in-world document so only the focused control can take the key.
-    auto* hint = hud->GetElementById("tutorial_hint");
-    ASSERT_NE(hint, nullptr);
-    hint->SetInnerRML(R"(<input type="text" id="chat"/>)");
+    auto* block = AddHudBlock();
+    ASSERT_NE(block, nullptr);
+    block->SetInnerRML(R"(<input type="text" id="chat"/>)");
     ui->Update();
     auto* field = hud->GetElementById("chat");
     ASSERT_NE(field, nullptr);
@@ -203,9 +210,9 @@ TEST_F(HudKeyboardTest, DefaultFocusAllowsOneSeedDropPerPressAndTypingBlocksDrop
 }
 
 TEST_F(HudKeyboardTest, NearestEditableDeclarationControlsKeyboardCapture) {
-    auto* hint = hud->GetElementById("tutorial_hint");
-    ASSERT_NE(hint, nullptr);
-    hint->SetInnerRML(R"(<div contenteditable="true"><span id="line">Text</span></div>)");
+    auto* block = AddHudBlock();
+    ASSERT_NE(block, nullptr);
+    block->SetInnerRML(R"(<div contenteditable="true"><span id="line">Text</span></div>)");
     ui->Update();
     auto* line = hud->GetElementById("line");
     ASSERT_NE(line, nullptr);
@@ -283,10 +290,7 @@ TEST(UiPageLoadTest, EveryShippedDocumentLoadsWithAPopulatedBody) {
         {"world_creation.rml", "world_creation", false},
         {"world_selection.rml", "world_selection", false},
         {"hud.rml", "hud", true},
-        {"photo_mode.rml", "photo_mode", true},
         {"pause.rml", "pause", true},
-        {"gallery.rml", "gallery", true},
-        {"codex.rml", "codex", false},
         {"window.rml", "window", false},
     };
 
@@ -482,7 +486,7 @@ TEST(UiPageLoadTest, ShutdownDrainsAndReleasesMountedScreenProviders) {
             std::condition_variable_any wake;
             std::unique_lock lock(mutex);
             signal->set_value();
-            wake.wait_for(lock, stop, std::chrono::seconds(5), [] { return false; });
+            wake.wait_for(lock, std::move(stop), std::chrono::seconds(5), [] { return false; });
             return Luminumbra::Persistence::SavedWorldCatalog{};
         }));
     ui.RequestLoadDocument("world_selection.rml");
@@ -534,20 +538,20 @@ TEST(UiPageLoadTest, NestedBackAndEscapeRestorePauseFocus) {
     Luminumbra::Client::Rml_UIManager ui(SourceRoot().string() + "/");
     ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
     ui.Init(context.window(), nullptr);
-    for (const auto& [button, page] :
-         {std::pair{"settings_btn", "settings"}, std::pair{"gallery_btn", "gallery"}}) {
+    const char* const button = "settings_btn";
+    for (const bool escape : {false, true}) {
         ui.RequestLoadDocument("pause.rml");
         ui.Update();
         auto* pause = ui.GetContext()->GetDocument("pause");
         ASSERT_NE(pause, nullptr);
         pause->GetElementById(button)->Click();
         ui.Update();
-        auto* child = ui.GetContext()->GetDocument(page);
+        auto* child = ui.GetContext()->GetDocument("settings");
         ASSERT_NE(child, nullptr);
-        if (std::string(page) == "settings")
-            child->GetElementById("back_btn")->Click();
-        else
+        if (escape)
             ui.KeyCallback(context.window(), GLFW_KEY_ESCAPE, 0, GLFW_PRESS, 0);
+        else
+            child->GetElementById("back_btn")->Click();
         ui.Update();
         pause = ui.GetContext()->GetDocument("pause");
         EXPECT_NE(pause, nullptr);

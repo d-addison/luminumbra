@@ -6,6 +6,7 @@
 
 #include "../../../include/luminumbra/core/Types.h"
 #include "app/GaitRig.h"
+#include "rendering/kit/CreatureCoat.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -44,6 +45,7 @@ struct WildlifeSpecies {
     Vec3 scale{1.0f};
     Vec3 tint{1.0f};         // linear RGB, multiplies the albedo texture
     float gait_speed = 1.0f; // ground speed in m/s at which the walk clip's feet do not slide
+    Rendering::SurfaceStateModel::CreatureCoat coat; // "fur", "feathers" or "none"
     std::vector<JointProportion> joints;
 };
 
@@ -51,6 +53,10 @@ struct WildlifeTable {
     std::vector<WildlifeModel> models;
     std::vector<WildlifeSpecies> species;
 };
+
+// The coat `species` has in `root`'s table. Bare skin without a valid entry.
+Rendering::SurfaceStateModel::CreatureCoat WildlifeCoat(const std::filesystem::path& root,
+                                                        std::string_view species);
 
 // False, with every problem named in `errors`, unless the whole table is valid.
 bool ParseWildlifeTable(std::string_view text,
@@ -77,6 +83,7 @@ struct WildlifeLook {
     Vec3 scale{1.0f};
     Vec3 tint{1.0f};
     float gait_speed = 1.0f;
+    Rendering::SurfaceStateModel::CreatureCoat coat;
     // Bounds of the reshaped bind pose before `scale`, for lying on its side.
     float centre_height = 0.0f;
     float half_width = 0.0f;

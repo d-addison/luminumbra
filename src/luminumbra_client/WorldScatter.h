@@ -11,7 +11,10 @@
 // To add content, append a ScatterPart: what to draw, and where it belongs.
 //
 // The results are client decoration. They never feed world_hash, saves or the
-// simulation.
+// simulation. Where rocks stand comes from World::RockSites, which every peer shares.
+
+#include "luminumbra_common/world/RockField.h"
+#include "luminumbra_common/world/RockSites.h"
 
 #include <array>
 #include <compare>
@@ -30,9 +33,6 @@
 namespace Luminumbra::Rendering {
 class LandmarkVolumes;
 }
-namespace Luminumbra::Systems {
-class SHIELD_WorldSystem;
-}
 
 namespace Luminumbra::Client {
 
@@ -43,7 +43,11 @@ enum class ScatterLayer : std::uint8_t {
 };
 inline constexpr std::size_t kScatterLayerCount = 3;
 
-inline constexpr float kScatterCellSize = 128.0f;
+using World::kScatterCellSize;
+using World::ScatterBiomeNames;
+using World::ScatterQueries;
+using World::ScatterRockCover;
+using World::ScatterWorldQueries;
 
 // Fixed limits of one layer. A cell holds sites_per_axis squared candidate sites
 // and never more than max_per_cell placements.
@@ -86,23 +90,9 @@ struct ScatterPlacement {
     glm::quat rotation{1.0f, 0.0f, 0.0f, 0.0f};
     std::uint32_t part = 0; // index into ScatterParams::parts
     float settle = 0;       // how far below the ground surface position.y lies
-};
-
-// Pure, thread-safe world reads. They are called from jobs.
-struct ScatterQueries {
-    std::function<float(float, float)> terrain_height;
-    std::function<float(float, float)> water_level;
-    // SOLID is < 0 and air is >= 0.
-    std::function<float(float, float, float)> density_at;
-    // Generated structures are absent from the scalar density field. Optional.
-    std::function<bool(int, int)> structure_in_cell;
-    // Ground cover in 0..1.
-    std::function<float(float, float)> vegetation_density;
-    // Index into ScatterParams::biome_names. Optional.
-    std::function<std::uint8_t(float, float)> biome_id;
-    // Held while a cell is computed, so the world generator cannot change under it.
-    // Optional.
-    std::function<std::shared_ptr<void>()> read_scope;
+    // Rocks only: the ground point that World::RockSites gives every peer. A kit rock
+    // stands on it, drawn and solid.
+    glm::vec3 surface{0.0f};
 };
 
 struct ScatterParams {
@@ -119,6 +109,11 @@ struct ScatterParams {
     // grove (TimelapseVista::GroveFraming) does not stand inside a crown either.
     float spawn_clear_overlook_m = 20.0f;
     std::shared_ptr<const Rendering::LandmarkVolumes> landmarks{};
+    // Collision shapes of the installed kit rocks. A rock that they make solid is drawn
+    // whatever the landmark rules of this client say.
+    World::RockShapes solid_rocks{};
+    // Must equal the rules of the world's rock field (World::WorldRockRules).
+    World::RockSiteRules rock_rules{};
 };
 
 // Share of the full tree density that a biome carries: 1 in woodland, 0 where no
@@ -129,8 +124,6 @@ float ScatterTreeCover(const std::string& biome, float vegetation);
 // named. The parts have equal weight and one height, so their number changes neither
 // where trees stand nor how many there are.
 std::vector<ScatterPart> ScatterTreeParts(std::span<const std::string> canopies, float top_m);
-// Multiplier on the slope-driven rock density.
-float ScatterRockCover(const std::string& biome);
 
 class WorldScatter {
 public:
@@ -146,9 +139,9 @@ public:
     std::size_t meshes_per_placement(ScatterLayer layer) const;
 
 private:
-    struct Site;
+    using Site = World::ScatterSite;
+    std::vector<ScatterPlacement> rocks(ScatterCell cell) const;
     bool place_tree(Site& site, ScatterPlacement& out) const;
-    bool place_rock(Site& site, ScatterPlacement& out) const;
     bool place_bush(Site& site, ScatterPlacement& out) const;
     // Weighted choice among the layer's parts, or false when none grows here.
     bool choose_part(ScatterLayer layer, std::size_t biome, float roll, std::uint32_t& part) const;
@@ -161,10 +154,6 @@ private:
     // Per biome slot, one weight per part. The last slot is "no biome".
     std::vector<std::vector<float>> m_weights;
 };
-
-// The queries and biome names of a real world, which must outlive the queries.
-ScatterQueries ScatterWorldQueries(const Systems::SHIELD_WorldSystem& world);
-std::vector<std::string> ScatterBiomeNames(const Systems::SHIELD_WorldSystem& world);
 
 // Cells of the layer whose nearest point lies within reach of the focus, nearest
 // first. Ties are broken by cell so the order never depends on history.

@@ -1,11 +1,17 @@
 // World-wide scatter of trees, rocks and bushes (WorldScatter) and the streaming of
-// its cells into a registry (WorldScatterStreamer). No GL and no world system.
+// its cells into a registry (WorldScatterStreamer). No GL. Only the kit rock tests use a
+// world system.
 
+#include "../fixtures/TerrainFixtureParams.h"
 #include "WorldScatter.h"
 #include "WorldScatterStreamer.h"
 #include "core/TimelapseVista.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/core/JobSystem.h"
+#include "luminumbra_common/systems/SHIELD_WorldSystem.h"
+#include "luminumbra_common/world/RockField.h"
+#include "luminumbra_common/world/RockSites.h"
+#include "luminumbra_common/world/TerrainSpawn.h"
 #include "rendering/ImpostorCoverage.h"
 #include "rendering/LandmarkVolumes.h"
 
@@ -593,7 +599,7 @@ TEST_F(WorldScatterStreaming, TakenRocksAreDrawnOnceAndGivenBackAtTheSamePoint) 
         for (const auto layer : kLayers) {
             for (const auto& cell : ScatterCellsInReach(layer, focus, ScatterRule(layer).reach_m)) {
                 for (const auto& p : content.cell(cell)) {
-                    const auto ground = p.position + glm::vec3(0, p.settle, 0);
+                    const auto& ground = p.surface;
                     if (layer == ScatterLayer::Rock && RockTaker::Takes(ground)) {
                         out.first.insert(RockTaker::Bits(ground));
                         continue;
@@ -878,6 +884,119 @@ TEST_F(WorldScatterStreaming, DestructionWaitsForJobsInFlight) {
         streamer.update({9000, 0}, false); // abandons the first jobs
     }
     EXPECT_EQ(running, 0);
+}
+
+// ---- Kit rocks: what this client draws is what every peer collides with --------
+
+using Luminumbra::Systems::SHIELD_WorldSystem;
+namespace World = Luminumbra::World;
+
+World::RockShapes KitRocks() {
+    std::vector<luminumbra::body::RockShape> shapes(2);
+    for (auto& shape : shapes) {
+        shape.solids.push_back({.center = {0, 1, 0}, .half_extents = {1, 1, 1}});
+        shape.height = 2;
+    }
+    return std::make_shared<const std::vector<luminumbra::body::RockShape>>(std::move(shapes));
+}
+
+std::unique_ptr<SHIELD_WorldSystem> HillWorld(int seed) {
+    return std::make_unique<SHIELD_WorldSystem>(
+        nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), seed);
+}
+
+using RockKey = std::tuple<std::uint64_t, std::uint32_t, float>; // identity, shape, height
+constexpr int kRockCells = 2;                                    // each side of the origin
+
+std::set<RockKey> DrawnRocks(const SHIELD_WorldSystem& world, const World::RockShapes& shapes) {
+    auto params = SyntheticParams();
+    params.seed = static_cast<std::uint64_t>(world.get_seed());
+    params.biome_names = World::ScatterBiomeNames(world);
+    params.solid_rocks = shapes;
+    params.rock_rules = World::WorldRockRules(world, shapes);
+    std::set<RockKey> out;
+    for (const auto& rock : All(WorldScatter(params, World::ScatterWorldQueries(world)),
+                                ScatterLayer::Rock,
+                                kRockCells)) {
+        if (const auto kit = World::ChooseRock(rock.surface, *shapes))
+            out.emplace(kit->id, kit->shape, static_cast<float>(rock.surface.y - kit->sink));
+    }
+    return out;
+}
+
+std::set<RockKey>
+SolidRocks(const SHIELD_WorldSystem& world, const World::RockShapes& shapes, bool backwards) {
+    const auto field = World::WorldRockFields(shapes)(world);
+    constexpr int kSpan = kRockCells * static_cast<int>(kScatterCellSize) / 16;
+    std::vector<std::pair<int, int>> columns;
+    for (int z = -kSpan; z < kSpan; ++z)
+        for (int x = -kSpan; x < kSpan; ++x)
+            columns.emplace_back(x, z);
+    if (backwards)
+        std::ranges::reverse(columns);
+    std::set<RockKey> out;
+    for (const auto& [x, z] : columns) {
+        if (const auto rocks = field->column(x, z)) {
+            for (const auto& pose : rocks->poses)
+                out.emplace(pose.id, pose.shape, pose.origin.y);
+        }
+    }
+    return out;
+}
+
+TEST(WorldScatterKitRocks, DrawnAndSolidRocksAgreeForEverySeedAndRegionOrder) {
+    const auto shapes = KitRocks();
+    std::set<std::set<RockKey>> layouts;
+    for (const int seed : {1337, 7, 90210}) {
+        SCOPED_TRACE(seed);
+        // Each peer has its own world object.
+        const auto client = HillWorld(seed), server = HillWorld(seed);
+        const auto drawn = DrawnRocks(*client, shapes);
+        EXPECT_FALSE(drawn.empty());
+        EXPECT_EQ(SolidRocks(*client, shapes, false), drawn);
+        EXPECT_EQ(SolidRocks(*server, shapes, true), drawn);
+        layouts.insert(drawn);
+    }
+    EXPECT_EQ(layouts.size(), 3u);
+}
+
+TEST(WorldScatterKitRocks, OnlyAKitClearsRocksFromTheSpawn) {
+    const auto world = HillWorld(1337);
+    EXPECT_EQ(World::WorldRockRules(*world, nullptr).clear_radius_m, 0.0f);
+    EXPECT_FALSE(World::WorldRockFields(nullptr));
+
+    // A slope full of rocks, so the spawn area would not be empty by chance.
+    auto queries = SyntheticQueries();
+    queries.terrain_height = [](float x, float) {
+        return 500.0f + x;
+    };
+    queries.density_at = [](float x, float y, float) {
+        return y - 500.0f - x;
+    };
+    const auto rules = World::WorldRockRules(*world, KitRocks());
+    ASSERT_GT(rules.clear_radius_m, 0.0f);
+    const auto near_spawn = [&](const World::RockSiteRules& used) {
+        std::size_t count = 0;
+        const auto cell = [](float at) {
+            return static_cast<int>(std::floor(at / kScatterCellSize));
+        };
+        for (int z = -1; z <= 1; ++z) {
+            for (int x = -1; x <= 1; ++x) {
+                for (const auto& rock : World::RockSites(1337,
+                                                         {},
+                                                         used,
+                                                         queries,
+                                                         cell(rules.clear_center.x) + x,
+                                                         cell(rules.clear_center.y) + z)) {
+                    const glm::vec2 at{rock.surface.x, rock.surface.z};
+                    count += glm::distance(at, rules.clear_center) < rules.clear_radius_m;
+                }
+            }
+        }
+        return count;
+    };
+    EXPECT_GT(near_spawn({}), 0u);
+    EXPECT_EQ(near_spawn(rules), 0u);
 }
 
 } // namespace

@@ -155,6 +155,9 @@ public:
                                                           FrameReceiveBudget& budget) override;
     [[nodiscard]] bool IsPeerConnected() const override;
     void Close() override;
+    [[nodiscard]] bool IsPublicPlaintext() const override {
+        return m_transport.IsPublicPlaintext();
+    }
     void CloseWithReason(const std::string& reason) override;
 
 private:

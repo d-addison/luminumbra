@@ -1,6 +1,5 @@
 #include "../support/UniqueTempPath.h"
 #include "luminumbra_client/rendering/PixelIo.h"
-#include "luminumbra_common/game/PhotoMode.h"
 #include "gtest/gtest.h"
 
 #define GLFW_INCLUDE_NONE
@@ -58,7 +57,6 @@
 #include "audio/MiniaudioManager.h"
 #include "audio/NullAudioManager.h"
 #include "core/FilesystemPath.h"
-#include "luminumbra_common/core/CaptureContentPaths.h"
 #include "luminumbra_common/core/FramePacing.h"
 #include "luminumbra_common/persistence/SavedInputLimits.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
@@ -755,7 +753,23 @@ TEST(UiSmokeTest, CapturesMaintainedMenuScreenshots) {
         EXPECT_GE(required->rect.x, 0);
         EXPECT_GE(required->rect.y, 0);
         EXPECT_LE(required->rect.x + required->rect.w, width);
-        EXPECT_LE(required->rect.y + required->rect.h, height);
+        if (auto* body = document->GetElementById("settings_body")) {
+            // Settings pages may be taller than their panel. The panel must stay on
+            // screen and scroll far enough to show the end of the page.
+            const float top = body->GetAbsoluteOffset(Rml::BoxArea::Border).y;
+            EXPECT_GE(top, 0) << spec.view;
+            EXPECT_LE(top + body->GetOffsetHeight(), height) << spec.view;
+            auto* page = document->GetElementById(spec.required_id);
+            ASSERT_NE(page, nullptr);
+            const float before = body->GetScrollTop();
+            body->SetScrollTop(body->GetScrollHeight());
+            EXPECT_LE(page->GetAbsoluteOffset(Rml::BoxArea::Border).y + page->GetOffsetHeight(),
+                      top + body->GetOffsetHeight() + 1)
+                << spec.view;
+            body->SetScrollTop(before);
+        } else {
+            EXPECT_LE(required->rect.y + required->rect.h, height) << spec.view;
+        }
         if (std::string(spec.view) == "world_creation") {
             const auto input =
                 std::find_if(layout.rml_elements.begin(),
@@ -1077,7 +1091,6 @@ void CaptureTheme(const std::string& theme, int width, int height, float scale =
     };
     Rml_UIManager ui(SourceRoot().string() + "/");
     SettingsBridge bridge;
-    ui.SetGalleryCaptureSource(SourceRoot() / "data/ui/fixtures/captures", "fixtures/captures/");
     bridge.GetTextScale = [scale] {
         return scale;
     };
@@ -1123,22 +1136,10 @@ void CaptureTheme(const std::string& theme, int width, int height, float scale =
                                    "pause",
                                    "hud"};
     if (matrix)
-        views.insert(views.end(),
-                     {"gallery",
-                      "photo_mode",
-                      "verdict",
-                      "codex",
-                      "preview",
-                      "progress",
-                      "overwrite",
-                      "delete",
-                      "toast",
-                      "error"});
+        views.insert(views.end(), {"preview", "progress", "overwrite", "delete", "toast", "error"});
     for (const auto& view : views) {
         SCOPED_TRACE(view);
         auto page = view.starts_with("settings_") ? "settings" : view;
-        if (view == "verdict")
-            page = "photo_mode";
         if (view == "preview" || view == "progress" || view == "overwrite" || view == "delete")
             page = "world_creation";
         if (view == "toast")
@@ -1150,20 +1151,6 @@ void CaptureTheme(const std::string& theme, int width, int height, float scale =
         ASSERT_NE(doc, nullptr);
         if (view == "hud" && matrix)
             doc->GetElementById("farming_panel")->SetClass("hidden", false);
-        if (view == "verdict")
-            doc->GetElementById("verdict-panel")->SetClass("hidden", false);
-        if (view == "codex") {
-            doc->GetElementById("codex_completion")->SetInnerRML("3 / 12 discovered · 25%");
-            std::string rows;
-            for (const std::string name : {"Red fox", "Marsh hare", "Wood mouse"})
-                rows += "<div class='codex-row codex-found'><span class='codex-name'>" + name +
-                        "</span><span class='codex-stars'>" + UiTexture::PhotoRating(3) +
-                        "</span></div>";
-            auto* list = doc->GetElementById("codex_list");
-            for (int i = 0; i < 9; ++i)
-                rows += list->GetInnerRML();
-            list->SetInnerRML(rows);
-        }
         if (view == "preview") {
             ClickAndUpdate(ui, doc->GetElementById("pw_rain"));
             ClickAndUpdate(ui, doc->GetElementById("customize_toggle"));
@@ -1342,39 +1329,6 @@ TEST(UiSmokeTest, AccessibilityThemeMotionCheckpointAndToastLifetime) {
     ui.Update();
     EXPECT_FALSE(menu->GetElementById("notification")->IsVisible());
     presentation_clock().use_wall_clock();
-}
-
-TEST(UiSmokeTest, LargePhotoReadoutsFitLiveLensRange) {
-    using namespace Luminumbra::Client;
-    HiddenGlContext gl(800, 600);
-    if (!gl.ready())
-        GTEST_SKIP() << gl.error();
-    Rml_UIManager ui(SourceRoot().string() + "/");
-    SettingsBridge bridge;
-    bridge.GetTextScale = [] {
-        return 1.5f;
-    };
-    ui.SetSettingsBridge(std::move(bridge));
-    ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
-    ui.Init(gl.window(), nullptr);
-    const ScopedUiShutdown shutdown(ui);
-    auto* doc = LoadDocumentAndFind(ui, "photo_mode.rml", "photo_mode");
-    ASSERT_NE(doc, nullptr);
-    // Exercise the longest live values, including the under/overexposure note.
-    const auto fits = [&](const char* id, const Rml::String& value) {
-        auto* field = doc->GetElementById(id);
-        ASSERT_NE(field, nullptr);
-        field->SetInnerRML(value);
-        ui.Update();
-        EXPECT_LE(Rml::ElementUtilities::GetStringWidth(field, value), field->GetClientWidth())
-            << id << " " << value;
-    };
-    fits("ro_aperture", "f/32.0");
-    fits("ro_shutter", "1/4000");
-    fits("ro_iso", "ISO 25600");
-    fits("ro_ev", "-22.8 EV bright");
-    fits("ro_tod", "midday");
-    fits("ro_weather", "storm");
 }
 
 class ThemeCReview : public testing::TestWithParam<std::pair<int, int>> {};
@@ -1904,10 +1858,8 @@ TEST(UiSmokeTest, AuthoredRmlDocumentsLoadAndExposeRequiredElements) {
           "window_mode_prev",
           "window_mode_next",
           "window_mode_value"}},
-        {"pause.rml", {"pause", "resume_btn", "settings_btn", "gallery_btn", "quit_menu_btn"}},
-        {"gallery.rml", {"gallery", "back_btn"}},
+        {"pause.rml", {"pause", "resume_btn", "settings_btn", "quit_menu_btn"}},
         {"hud.rml", {"hud"}},
-        {"photo_mode.rml", {"photo_mode"}},
     };
 
     int required_elements_checked = 0;
@@ -3213,7 +3165,7 @@ TEST(UiSmokeTest, SaveAndListUserPresetsAreFunctional) {
 }
 
 //  pause menu (pause.rml) routes resume/quit back through the PauseActionCallback with
-// the right action string, and its settings/gallery buttons navigate. Drives the real manager.
+// the right action string, and its settings button navigates. Drives the real manager.
 TEST(UiSmokeTest, PauseMenuActionsAndNavigationAreFunctional) {
     HiddenGlContext context;
     if (!context.ready()) {
@@ -3246,230 +3198,7 @@ TEST(UiSmokeTest, PauseMenuActionsAndNavigationAreFunctional) {
     EXPECT_NE(FindDocumentByElementId(ui.GetContext(), "settings"), nullptr)
         << "pause settings_btn must navigate to settings.rml";
 
-    // gallery_btn navigates to gallery.rml (from the pause menu again).
-    pause = LoadDocumentAndFind(ui, "pause.rml", "pause");
-    ASSERT_NE(pause, nullptr);
-    ClickAndUpdate(ui, pause->GetElementById("gallery_btn"));
-    EXPECT_NE(FindDocumentByElementId(ui.GetContext(), "gallery"), nullptr)
-        << "pause gallery_btn must navigate to gallery.rml";
-
     ui.Shutdown();
-}
-
-//  the gallery (gallery.rml) back-arrow returns to the main menu and the photo wall +
-// pager are present.: HERMETIC — the photo wall is driven by the committed
-// data/ui/fixtures/captures set (the --ui-fixtures source), not by whatever
-// untracked shutter captures happen to exist on this machine (which made the
-// test environmentally RED on a clean checkout with 0 photos).
-TEST(UiSmokeTest, GalleryBackNavigationAndContentArePresent) {
-    HiddenGlContext context;
-    if (!context.ready()) {
-        GTEST_SKIP() << context.error();
-    }
-    const fs::path source_root = SourceRoot();
-    Luminumbra::Client::Rml_UIManager ui((source_root.string() + "/"));
-    ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
-    ui.Init(context.window(), nullptr);
-    ASSERT_NE(ui.GetContext(), nullptr);
-    const fs::path fixtures = source_root / "data" / "ui" / "fixtures" / "captures";
-    ASSERT_TRUE(fs::exists(fixtures / "cap_1.tga"))
-        << "committed gallery fixture set missing: " << fixtures.string();
-    ui.SetGalleryCaptureSource(fixtures, "fixtures/captures/");
-
-    Rml::ElementDocument* gallery = LoadDocumentAndFind(ui, "gallery.rml", "gallery");
-    ASSERT_NE(gallery, nullptr);
-
-    // Photo cards + pager dots are present (not an empty shell).
-    Rml::ElementList cards;
-    gallery->GetElementsByClassName(cards, "photo-card");
-    EXPECT_GE(cards.size(), 4u) << "gallery must show a photo wall";
-    Rml::ElementList dots;
-    gallery->GetElementsByClassName(dots, "pager-dot");
-    EXPECT_GE(dots.size(), 1u) << "gallery pager must be present";
-
-    // The back arrow returns to the main menu.
-    ClickAndUpdate(ui, gallery->GetElementById("back_btn"));
-    EXPECT_NE(FindDocumentByElementId(ui.GetContext(), "main_menu"), nullptr)
-        << "gallery back arrow must navigate to main_menu.rml";
-
-    ui.Shutdown();
-}
-
-namespace {
-
-void CheckCaptureGalleryContentPolicy() {
-    class GalleryRoot {
-    public:
-        GalleryRoot() {
-            // At most 32 exclusive attempts.
-            for (int attempt = 0; attempt < 32; ++attempt) {
-                const auto candidate =
-                    fs::temp_directory_path() /
-                    ("gallery-content-" +
-                     std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
-                     "-" + std::to_string(attempt));
-                if (fs::create_directory(candidate)) {
-                    m_path = candidate;
-                    break;
-                }
-            }
-        }
-        ~GalleryRoot() {
-            std::error_code error;
-            fs::remove_all(m_path, error);
-        }
-        const fs::path& path() const {
-            return m_path;
-        }
-
-    private:
-        fs::path m_path;
-    };
-    const GalleryRoot root;
-    // Six thumbnails and four bounded metadata payloads plus one
-    // unreadable directory exercise the optional rating inputs.
-    ASSERT_FALSE(root.path().empty());
-    for (const auto* tree : Luminumbra::Filesystem::kCaptureContentTrees)
-        fs::create_directories(root.path() / tree);
-    for (const auto* file : {"gallery.rml", "base.rcss", "game_theme.rcss", "pages.rcss"}) {
-        fs::create_directories(root.path() / "data/ui");
-        fs::copy_file(SourceRoot() / "data/ui" / file, root.path() / "data/ui" / file);
-    }
-    const auto thumbs = root.path() / "data/ui/captures";
-    fs::create_directories(thumbs);
-    fs::create_directories(root.path() / "photos");
-    int id = 0;
-    for (const auto* payload : {"{\"stars\":5}", "", "{\"stars\":", "{\"other\":1}"}) {
-        ++id;
-        std::ofstream output(root.path() / "photos" /
-                             ("photo-" + std::to_string(id) + ".photo.json"));
-        output << payload;
-        output.close();
-        ASSERT_TRUE(output);
-    }
-    fs::create_directory(root.path() / "photos/photo-5.photo.json");
-    for (int number = 1; number <= 6; ++number)
-        fs::copy_file(SourceRoot() / "data/ui/fixtures/captures/cap_1.tga",
-                      thumbs / ("cap_" + std::to_string(number) + ".tga"));
-
-    for (const auto* name : {"cap_0.tga", "cap_01.tga", "cap_3junk.tga", "cap_2147483648.tga"})
-        fs::copy_file(SourceRoot() / "data/ui/fixtures/captures/cap_1.tga", thumbs / name);
-    const HiddenGlContext context;
-    ASSERT_TRUE(context.ready()) << context.error();
-    Luminumbra::Client::Rml_UIManager ui(root.path().string() + "/");
-    ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
-    ui.Init(context.window(), nullptr);
-    ASSERT_NE(ui.GetContext(), nullptr);
-    auto inspect = [&](std::size_t expected_cards, std::size_t expected_favorites) {
-        ui.RequestLoadDocument("gallery.rml");
-        ui.Update();
-        ui.ReloadActiveDocument();
-        auto* gallery = FindDocumentByElementId(ui.GetContext(), "gallery");
-        ASSERT_NE(gallery, nullptr);
-        Rml::ElementList cards;
-        gallery->GetElementsByClassName(cards, "photo-card");
-        EXPECT_EQ(cards.size(), expected_cards);
-        Rml::ElementList favorites;
-        gallery->GetElementsByClassName(favorites, "photo-fav");
-        EXPECT_EQ(favorites.size(), expected_favorites);
-    };
-    ASSERT_TRUE(Luminumbra::Rendering::WritePixelBufferPpm(
-        root.path() / "photos/photo-1.ppm", 1, 1, {1, 2, 3}));
-    ASSERT_TRUE(Luminumbra::Rendering::WriteCaptureText(root.path() / "photos/photo-1.photo.json",
-                                                        "{\"stamp\":\"photo-1\",\"stars\":5}"));
-    // Admit complete historical photos as well as published captures; partial
-    // legacy artifacts stay hidden.
-    luminumbra::game::PhotoSidecar side;
-    side.verdict.stars = 5;
-    ASSERT_EQ(Luminumbra::Rendering::PersistPhotoCapture(root.path(), 7, 1, 1, {1, 2, 3}, side), 7);
-    // A duplicate legacy id must not displace the published photo or its rating.
-    ASSERT_TRUE(Luminumbra::Rendering::WritePixelBufferPpm(
-        root.path() / "photos/photo-7.ppm", 1, 1, {1, 2, 3}));
-    ASSERT_TRUE(Luminumbra::Rendering::WriteCaptureText(root.path() / "photos/photo-7.photo.json",
-                                                        "{\"stamp\":\"photo-7\",\"stars\":0}"));
-    fs::copy_file(thumbs / "cap_1.tga", thumbs / "cap_7.tga");
-    fs::create_directory(thumbs / "cap_8"); // Unpublished newer capture stays hidden.
-    inspect(2, 2);
-    // A restarted session must place its shutter result ahead of historical ids.
-    ASSERT_TRUE(Luminumbra::Rendering::WritePixelBufferPpm(
-        root.path() / "photos/photo-100.ppm", 1, 1, {1, 2, 3}));
-    ASSERT_TRUE(Luminumbra::Rendering::WriteCaptureText(root.path() / "photos/photo-100.photo.json",
-                                                        "{\"stamp\":\"photo-100\",\"stars\":5}"));
-    fs::copy_file(thumbs / "cap_1.tga", thumbs / "cap_100.tga");
-    Luminumbra::Rendering::PhotoCaptureAllocator restarted_session;
-    ASSERT_EQ(restarted_session.Persist(root.path(), 1, 1, {1, 2, 3}, side), 101);
-    inspect(4, 4);
-    auto* ordered_gallery = FindDocumentByElementId(ui.GetContext(), "gallery");
-    ASSERT_NE(ordered_gallery, nullptr);
-    Rml::ElementList ordered_thumbnails;
-    ordered_gallery->GetElementsByClassName(ordered_thumbnails, "photo-thumb");
-    ASSERT_EQ(ordered_thumbnails.size(), 4u);
-    EXPECT_EQ(ordered_thumbnails.front()->GetAttribute<Rml::String>("src", ""),
-              "captures/cap_101/thumbnail.tga");
-    // Discovery is bounded even when almost every entry is unrelated. Keep
-    // exactly 65536 entries first, then refuse an incomplete 65537-entry scan.
-    // Hard-linking from 100 seed files stays well under NTFS's 1023-link limit
-    // while avoiding 65k separate MFT allocations and Defender scans on Windows.
-    constexpr std::size_t kGalleryEntryBound = 65536;
-    constexpr std::size_t kSeedFiles = 100;
-    const auto present = static_cast<std::size_t>(
-        std::distance(fs::directory_iterator(thumbs), fs::directory_iterator{}));
-    const auto entry_path = [&](std::size_t entry) {
-        std::array<char, 16> name{};
-        std::snprintf(name.data(), name.size(), "u-%05zu", entry);
-        return thumbs / name.data();
-    };
-    std::vector<fs::path> seeds;
-    seeds.reserve(kSeedFiles);
-    for (std::size_t entry = present; entry < kGalleryEntryBound; ++entry) {
-        const fs::path target = entry_path(entry);
-        if (seeds.size() < kSeedFiles) {
-            std::ofstream output(target, std::ios::binary);
-            ASSERT_TRUE(Luminumbra::Rendering::CloseCaptureFile(output));
-            seeds.push_back(target);
-        } else {
-            std::error_code ec;
-            fs::create_hard_link(seeds[entry % kSeedFiles], target, ec);
-            if (ec) {
-                std::ofstream output(target, std::ios::binary);
-                ASSERT_TRUE(Luminumbra::Rendering::CloseCaptureFile(output));
-            }
-        }
-    }
-    inspect(4, 4);
-    ASSERT_TRUE(Luminumbra::Rendering::WriteCaptureText(thumbs / "overflow", "unrelated"));
-    inspect(0, 0);
-    ASSERT_TRUE(fs::remove(thumbs / "overflow"));
-    for (std::size_t entry = kGalleryEntryBound; entry > present; --entry) {
-        ASSERT_TRUE(fs::remove(entry_path(entry - 1)));
-    }
-    ASSERT_TRUE(fs::remove(thumbs / "cap_100.tga"));
-    auto& policy = Luminumbra::Filesystem::capture_content_paths();
-    policy.enable(root.path());
-    inspect(7, 0);
-    EXPECT_FALSE(policy.refused());
-    fs::remove_all(thumbs);
-    fs::create_directory(thumbs);
-    inspect(0, 0);
-    EXPECT_FALSE(policy.refused());
-    // The optional rating omission must never bypass content checks.
-    ui.SetGalleryCaptureSource(root.path() / "photos", "captures/");
-    inspect(8, 1); // Refusal preserves the authored fallback cards.
-    EXPECT_TRUE(policy.refused());
-    ui.Shutdown();
-}
-
-} // namespace
-
-// A subprocess owns the process-wide capture policy, so other UI cases retain
-// their normal interactive mode even when the entire test binary runs at once.
-TEST(UiSmokeDeathTest, CaptureGalleryOmitsPersonalRatingsAndRetainsContentRefusals) {
-    ASSERT_EXIT(([] {
-                    CheckCaptureGalleryContentPolicy();
-                    std::exit(::testing::Test::HasFailure() ? 1 : 0);
-                })(),
-                ::testing::ExitedWithCode(0),
-                "");
 }
 
 namespace {
@@ -3668,16 +3397,13 @@ TEST(UiSmokeTest, WorldSelectEmptyGuardAndHotReload) {
     ui.Shutdown();
 }
 
-//  every <img src> authored in the world-select + gallery screens must resolve to an
+//  every <img src> authored in the shipped screens must resolve to an
 // existing TGA on disk (RmlUi images are TGA-only; a typo'd thumb path renders nothing).
 TEST(WorldgenOverrideTest, MenuImageSourcesResolveToExistingTga) {
     const fs::path root = SourceRoot();
     const std::regex img_regex(R"(<img[^>]*src\s*=\s*\"([^\"]+)\")", std::regex::icase);
     int checked = 0;
-    for (const char* doc : {"codex.rml",
-                            "photo_mode.rml",
-                            "world_selection.rml",
-                            "gallery.rml",
+    for (const char* doc : {"world_selection.rml",
                             "world_creation.rml",
                             "main_menu.rml",
                             "pause.rml",
@@ -3692,6 +3418,7 @@ TEST(WorldgenOverrideTest, MenuImageSourcesResolveToExistingTga) {
                 const auto image = Mask(src);
                 EXPECT_FALSE(image.pixels.empty()) << src;
                 EXPECT_EQ(image.pixels.size(), RgbaByteCount(image.width, image.height));
+                ++checked;
                 continue;
             }
             const fs::path resolved = root / "data/ui" / src;
@@ -3700,7 +3427,7 @@ TEST(WorldgenOverrideTest, MenuImageSourcesResolveToExistingTga) {
             ++checked;
         }
     }
-    EXPECT_GE(checked, 4) << "expected several authored thumbnails across the two screens";
+    EXPECT_GE(checked, 4) << "expected several authored images across the screens";
 }
 
 //  user-preset MANAGEMENT — delete, rename, and the overwrite-collision confirm. The

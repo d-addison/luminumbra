@@ -425,8 +425,16 @@ TEST(BodyHostCutover, ServerModes) {
         EXPECT_EQ(source.find(".SendUsercmd("), std::string::npos);
         EXPECT_EQ(source.find("set_avatar_wish_velocity("), std::string::npos);
         if (name != "NetRuntime") {
-            EXPECT_NE(source.find("movement.Send(client, cmd)"), std::string::npos);
+            EXPECT_NE(source.find("movement.Send(client, cmd"), std::string::npos);
+            EXPECT_NE(source.find("client.EnableBody()"), std::string::npos);
         }
+        // Each host boots Balanced bodies and admits a peer to them before attaching it.
+        EXPECT_NE(source.find("UseBalancedBodies(config)"), std::string::npos);
+        const bool tcp_host = name == "NetRuntime" || name == "NetSoak";
+        EXPECT_NE(source.find(name == "Replicate" ? "AdmitLoopback("
+                              : tcp_host          ? "host.SetBodyIdentity("
+                                                  : "AwaitBodyAdmission("),
+                  std::string::npos);
         if (name == "Replicate") {
             EXPECT_NE(source.find("runner.SetNpcMove("), std::string::npos);
             EXPECT_NE(source.find("runner.AttachNpc("), std::string::npos);

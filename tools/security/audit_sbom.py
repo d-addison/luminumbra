@@ -116,6 +116,7 @@ REQUIRED_THREAT_MODEL_SECTIONS = (
 REQUIRED_FUZZ_TARGETS = (
     "save-loader-corruption-corpus",
     "network-wire-framing",
+    "server-discovery",
     "kit-glb-manifest",
     "luau-sandbox-escape",
 )

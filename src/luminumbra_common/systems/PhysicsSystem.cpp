@@ -1,12 +1,13 @@
 #include "PhysicsSystem.h"
 #include "../../../include/luminumbra/core/Types.h"
+#include "../body/BodyContinuation.h"
 #include "../body/CollisionView.h"
+#include "../world/CharacterOwner.h"
 #include "../world/Chunk.h"
-#include "../world/GameSession.h"
-#include "../world/PlayerAvatar.h"
 #include "PhysicsSweepGather.h"
 #include "SHIELD_WorldSystem.h"
 #include "world/TerrainCollision.h"
+#include "world/TerrainSpawn.h"
 
 #include <Jolt/Core/Factory.h>
 #include <Jolt/Core/JobSystemThreadPool.h>
@@ -1586,6 +1587,12 @@ void PhysicsSystem::set_world_system(const SHIELD_WorldSystem* world_system) {
     m_world_system = world_system;
 }
 
+glm::vec3 PhysicsSystem::feet_clear_of_rocks(const glm::vec3& feet) const {
+    if (!m_world_system)
+        return feet;
+    return World::GroundClearOfRocks(*m_world_system, feet).value_or(feet);
+}
+
 void PhysicsSystem::clear_simulation_collisions() {
     invalidate_collision_view();
     if (!m_simulation_collisions) {
@@ -1734,7 +1741,20 @@ void PhysicsSystem::invalidate_collision_view() {
 body::PrepareOutcome
 PhysicsSystem::prepare_collision_view(std::span<const body::OwnerRequest> owners,
                                       std::span<const body::OwnerGroupSpan> groups,
-                                      std::uint64_t tick) try {
+                                      std::uint64_t tick) {
+    return prepare_view(owners, groups, tick, true);
+}
+
+body::PrepareOutcome
+PhysicsSystem::sample_collision_view(std::span<const body::OwnerRequest> owners,
+                                     std::uint64_t tick) {
+    return prepare_view(owners, {}, tick, false);
+}
+
+body::PrepareOutcome PhysicsSystem::prepare_view(std::span<const body::OwnerRequest> owners,
+                                                 std::span<const body::OwnerGroupSpan> groups,
+                                                 std::uint64_t tick,
+                                                 bool publish_terrain) try {
     if (!m_body_view) {
         m_body_view = std::make_unique<BodyViewState>();
     }
@@ -1824,7 +1844,7 @@ PhysicsSystem::prepare_collision_view(std::span<const body::OwnerRequest> owners
     }
     view.column_count = horizon.count;
 
-    if (simulation_collisions_enabled()) {
+    if (publish_terrain && simulation_collisions_enabled()) {
         // Regional hosts also publish the horizon as private terrain bodies. Force
         // a rebuild: the legacy same-tick shortcut knows nothing about owner sets.
         if (m_simulation_collisions) {
@@ -2961,6 +2981,29 @@ void PhysicsSystem::remove_avatar_character(std::size_t index) {
     }
 }
 
+std::vector<std::size_t> PhysicsSystem::compact_avatar_characters() {
+    std::vector<std::size_t> order;
+    std::vector<AvatarState> compacted;
+    order.reserve(m_live_avatar_count);
+    compacted.reserve(m_live_avatar_count);
+    for (auto index = m_avatar_head; index != kNoAvatar; index = m_avatars[index].next) {
+        order.push_back(index);
+    }
+    for (std::size_t i = 0; i < order.size(); ++i) {
+        auto& avatar = compacted.emplace_back(std::move(m_avatars[order[i]]));
+        avatar.previous = i == 0 ? kNoAvatar : i - 1;
+        avatar.next = i + 1 == order.size() ? kNoAvatar : i + 1;
+    }
+    m_avatars = std::move(compacted);
+    m_free_avatar_slots.clear();
+    m_avatar_head = order.empty() ? kNoAvatar : 0;
+    m_avatar_tail = order.empty() ? kNoAvatar : order.size() - 1;
+    if (m_simulation_collisions) {
+        m_simulation_collisions->ready = false;
+    }
+    return order;
+}
+
 void PhysicsSystem::set_avatar_frozen(std::size_t index, bool frozen, const glm::vec3& position) {
     if (index >= m_avatars.size() || !m_avatars[index].character) {
         return;
@@ -3137,6 +3180,13 @@ void PhysicsSystem::step_creature_avatar(std::size_t handle, glm::vec2 wish, flo
           !m_simulation_collisions->horizon.covers(get_avatar_position(handle))))) {
         return;
     }
+    // Following the ground downhill depends on the support found before the step. Find it
+    // from the saved state, so a creature that was just loaded moves like one that was not.
+    avatar.character->RefreshContacts(BroadPhaseLayerFilterAll(),
+                                      ObjectLayerFilterAll(),
+                                      JPH::BodyFilter(),
+                                      JPH::ShapeFilter(),
+                                      *m_temp_allocator);
     step_character(*avatar.character, wish, avatar.grounded, dt);
     avatar.grounded =
         avatar.character->GetGroundState() == JPH::CharacterBase::EGroundState::OnGround;
@@ -4207,140 +4257,3 @@ void PhysicsSystem::BatchedPhysicsQueries::SortQueriesSpatially(
 
 } // namespace Systems
 } // namespace Luminumbra
-
-namespace Luminumbra::world {
-
-bool GameSession::CapturePlayerOwner(World::PhysicsOwnerState& output) const {
-    if (const auto& plan = m_continuationOptions.body_plan) {
-        body::BodyContinuation record;
-        const auto* participant = FindBodyParticipant(plan->player);
-        if (!participant || !m_physicsSystem || !m_continuationOptions.owner_continuation ||
-            !body::CaptureContinuation(*plan,
-                                       m_bodyRoster,
-                                       m_bodyCustody,
-                                       body::ControllerKind::Player,
-                                       0,
-                                       BodyContinuationIdentity(),
-                                       record) ||
-            record.state.tick != GetSimulationTickCount())
-            return false;
-        record.load = participant->load;
-        return Systems::PhysicsSystem::OwnerContinuation(*m_physicsSystem)
-            .capture_player_owner(record, output);
-    }
-    return m_physicsSystem &&
-           Systems::PhysicsSystem::OwnerContinuation(*m_physicsSystem).capture_player_owner(output);
-}
-
-bool GameSession::RestorePlayerOwner(const World::PhysicsOwnerState& state) {
-    if (const auto& plan = m_continuationOptions.body_plan) {
-        // Coupled owners must go through StageBodyOwners as one transaction.
-        if (!m_physicsSystem || !m_continuationOptions.owner_continuation ||
-            !plan->avatars.empty() || !m_bodyRoster.empty() || !m_bodyParticipants.empty() ||
-            !m_bodyCustody.empty() || m_physicsSystem->has_player_controller() ||
-            m_physicsSystem->avatar_character_slot_count() || !IsSimulationTickBoundary())
-            return false;
-        body::BodyContinuation record;
-        body::RestoredBodies scratch;
-        std::string error;
-        if (!Systems::PhysicsSystem::OwnerContinuation(*m_physicsSystem)
-                 .restore_player_owner(state, record) ||
-            record.held || // retained objects require the saved allocator and owner group
-            !body::RestoreContinuations(*plan,
-                                        {&record, 1},
-                                        GetSimulationTickCount(),
-                                        BodyContinuationIdentity(),
-                                        m_groundObjects,
-                                        scratch,
-                                        error,
-                                        true))
-            return false;
-        m_bodyParticipants.push_back({.key = plan->player, .load = record.load});
-        m_bodyRoster = std::move(scratch.roster);
-        m_bodyCustody = std::move(scratch.custody);
-        return true;
-    }
-    return m_physicsSystem &&
-           Systems::PhysicsSystem::OwnerContinuation(*m_physicsSystem).restore_player_owner(state);
-}
-
-bool GameSession::CaptureAvatarOwner(const World::PlayerAvatar& avatar,
-                                     std::size_t physics_index,
-                                     World::PlayerAvatarOwnerState& output) const {
-    if (!m_physicsSystem) {
-        return false;
-    }
-    World::PlayerAvatarOwnerState staged;
-    staged.avatar = avatar;
-    if (const auto& plan = m_continuationOptions.body_plan) {
-        body::BodyContinuation record;
-        if (!m_continuationOptions.owner_continuation || physics_index != avatar.player_id ||
-            !body::CaptureContinuation(*plan,
-                                       m_bodyRoster,
-                                       m_bodyCustody,
-                                       body::ControllerKind::Avatar,
-                                       avatar.player_id,
-                                       BodyContinuationIdentity(),
-                                       record) ||
-            record.state.tick != GetSimulationTickCount())
-            return false;
-        const auto* participant = FindBodyParticipant(record.state.key);
-        if (!participant)
-            return false;
-        record.load = participant->load;
-        if (!Systems::PhysicsSystem::OwnerContinuation(*m_physicsSystem)
-                 .capture_avatar_owner(record, staged.physics))
-            return false;
-    } else if (!Systems::PhysicsSystem::OwnerContinuation(*m_physicsSystem)
-                    .capture_avatar_owner(physics_index, staged.physics)) {
-        return false;
-    }
-    if (!World::ValidateAvatarOwner(staged)) {
-        return false;
-    }
-    output = staged;
-    return true;
-}
-
-bool GameSession::RestoreAvatarOwner(const World::PlayerAvatarOwnerState& state,
-                                     World::PlayerAvatar& avatar,
-                                     std::size_t& physics_index,
-                                     std::span<const World::PhysicsOwnerState> remaining_frozen) {
-    const auto& plan = m_continuationOptions.body_plan;
-    if (!m_physicsSystem ||
-        (!plan && (GetSimulationTickCount() != 0 ||
-                   state.avatar.player_id != m_physicsSystem->avatar_character_slot_count()))) {
-        return false;
-    }
-    if (plan) {
-        // Bind the projection only after atomic group adoption. Never create a legacy slot.
-        const auto id = state.avatar.player_id;
-        body::BodyContinuation record;
-        if (!remaining_frozen.empty() || !m_continuationOptions.owner_continuation ||
-            id >= plan->avatars.size() || !World::ValidateAvatarOwner(state) ||
-            !Systems::PhysicsSystem::OwnerContinuation(*m_physicsSystem)
-                 .restore_avatar_owner(state.physics, record) ||
-            record.identity != BodyContinuationIdentity() ||
-            record.state.key != plan->avatars[id] || !m_bodyRoster.Find(record.state.key) ||
-            record.state.tick != GetSimulationTickCount() || !m_restoredOwnerContinuation ||
-            id >= m_restoredOwnerContinuation->avatars.size())
-            return false;
-        const auto& adopted = m_restoredOwnerContinuation->avatars[id].physics;
-        if (adopted.size != state.physics.size || !std::equal(adopted.bytes.begin(),
-                                                              adopted.bytes.begin() + adopted.size,
-                                                              state.physics.bytes.begin()))
-            return false;
-        physics_index = id;
-        avatar = state.avatar;
-        return true;
-    }
-    if (!World::ValidateAvatarOwner(state) ||
-        !Systems::PhysicsSystem::OwnerContinuation(*m_physicsSystem)
-             .restore_avatar_owner(state.physics, physics_index, remaining_frozen)) {
-        return false;
-    }
-    avatar = state.avatar;
-    return true;
-}
-
-} // namespace Luminumbra::world

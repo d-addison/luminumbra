@@ -13,7 +13,7 @@
     "comp": ["froxel_inject.comp", "froxel_integrate.comp", "grass_compact_prefix.comp", "grass_scatter.comp", "hiz_pyramid.comp", "instance_cull.comp", "luminance_reduce.comp", "plant_scale.comp"],
     "geom": ["magical_particles.geom"]
   },
-  "includes": ["config_constants.gen.glsl", "far_world_position.glsl", "gbuffer_finish.glsl", "glass_motion.glsl", "lod_fade.glsl", "prop_variation.glsl", "season_ramp.glsl", "specular_aa.glsl", "static_wear.glsl", "surface_weather.glsl"],
+  "includes": ["config_constants.gen.glsl", "far_world_position.glsl", "gbuffer_finish.glsl", "glass_motion.glsl", "leaf_light.glsl", "lod_fade.glsl", "prop_variation.glsl", "season_ramp.glsl", "specular_aa.glsl", "static_wear.glsl", "surface_weather.glsl"],
   "include_edges": {
     "debug_view.frag": ["far_world_position.glsl"],
     "decal_box.frag": ["far_world_position.glsl"],
@@ -21,7 +21,7 @@
     "instanced_mesh.vert": ["season_ramp.glsl"],
     "tree_impostor.vert": ["season_ramp.glsl"],
     "foliage.frag": ["surface_weather.glsl"],
-    "g_buffer.frag": ["lod_fade.glsl", "prop_variation.glsl", "specular_aa.glsl", "surface_weather.glsl"],
+    "g_buffer.frag": ["leaf_light.glsl", "lod_fade.glsl", "prop_variation.glsl", "specular_aa.glsl", "surface_weather.glsl"],
     "glass_oit.frag": ["lod_fade.glsl", "glass_motion.glsl"],
     "lighting_pass.frag": ["config_constants.gen.glsl", "far_world_position.glsl", "gbuffer_finish.glsl", "surface_weather.glsl"],
     "plant_procgen.frag": ["surface_weather.glsl"],
@@ -30,7 +30,7 @@
     "ssao_bilateral_upsample.frag": ["far_world_position.glsl"],
     "ssao_gtao.frag": ["far_world_position.glsl"],
     "static_asset.frag": ["gbuffer_finish.glsl", "prop_variation.glsl", "specular_aa.glsl", "static_wear.glsl", "surface_weather.glsl"],
-    "tree_impostor.frag": ["lod_fade.glsl", "specular_aa.glsl", "surface_weather.glsl"],
+    "tree_impostor.frag": ["leaf_light.glsl", "lod_fade.glsl", "specular_aa.glsl", "surface_weather.glsl"],
     "volumetric_lighting.frag": ["far_world_position.glsl"]
   },
   "exceptions": [
