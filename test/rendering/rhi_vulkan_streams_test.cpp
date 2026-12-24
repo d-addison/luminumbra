@@ -1,13 +1,17 @@
 // The buffers that passes keep and fill themselves, made and drawn without any OpenGL.
 #include "../support/UniqueTempPath.h"
+#include "luminumbra_client/core/IsolationConfig.h"
+#include "luminumbra_client/rendering/SkyAtmosphereLut.h"
 #include "luminumbra_client/rendering/passes/DecalBoxPass.h"
 #include "luminumbra_client/rendering/passes/FoliagePass.h"
 #include "luminumbra_client/rendering/passes/GlassOitPass.h"
 #include "luminumbra_client/rendering/passes/ParticlePass.h"
+#include "luminumbra_client/rendering/passes/SkyboxPass.h"
 #include "luminumbra_client/rendering/passes/WaterPass.h"
 #include "luminumbra_client/rendering/passes/WaterfallPass.h"
 #include "luminumbra_common/animation/AnimationRuntime.h"
 #include "rendering/rhi/FoliageDraw.h"
+#include "rendering/rhi/FrameStages.h"
 #include "rendering/rhi/ParticleDraw.h"
 #include "rendering/rhi/SceneStorage.h"
 #include "rendering/rhi/WaterDraw.h"
@@ -109,6 +113,64 @@ TEST_F(RhiVulkanStreams, DrawsTheParticlesOfEachFrame) {
     particles.destroy_buffers();
     EXPECT_EQ(show(4), 0u);
     particles.reset_shader();
+}
+
+// The atmosphere owns the sky tables, not the registry of the scene.
+TEST_F(RhiVulkanStreams, DrawsTheSmallSkyFromTheTablesOfTheAtmosphere) {
+    SkyboxPass sky;
+    sky.init_shader(LUMINUMBRA_SOURCE_ROOT);
+    sky.init_geometry(&*registry);
+    ASSERT_TRUE(sky.shader() && sky.shader()->IsValid());
+    SkyAtmosphereLut tables;
+    ASSERT_TRUE(tables.initialize({0, 1, 0}));
+    auto clouds = Rhi::FrameStages::create_cloud(*registry, {wide / 2, high}, 2);
+    ASSERT_TRUE(clouds.target && clouds.color);
+
+    Luminumbra::Client::ScenarioHarness::IsolationConfig isolation;
+    WeatherRenderState weather;
+    std::size_t domes = 0;
+    context.isolation = &isolation;
+    context.weather_state = &weather;
+    context.skybox_draw_counter = &domes;
+    context.moon_illumination = 1;
+    context.moon_direction = {0, -1, 0};
+    context.sky_lut_ready = true;
+    tables.populate_sky(context);
+    const auto show = [&] {
+        return sky.execute_dome(context,
+                                camera,
+                                {.cull_enabled = true,
+                                 .target = clouds.target,
+                                 .extent = clouds.extent,
+                                 .reduced = true},
+                                clouds.color);
+    };
+    const auto picture = [&] {
+        std::vector<Half> texels(std::size_t{clouds.extent.width} * clouds.extent.height);
+        EXPECT_TRUE(Rhi::PassResources::current()->read(
+            clouds.color, 0, std::as_writable_bytes(std::span(texels))));
+        return texels;
+    };
+    context.sky_day_factor = 1;
+    EXPECT_FALSE(show());
+    EXPECT_EQ(domes, 1u) << draws->last_refusal();
+    const auto day = picture();
+    EXPECT_TRUE(show()) << "the same sky was drawn again";
+    EXPECT_EQ(picture(), day);
+
+    context.sky_day_factor = 0;
+    context.sun.direction = {0, 1, 0};
+    EXPECT_FALSE(show());
+    EXPECT_EQ(domes, 2u);
+    EXPECT_NE(picture(), day);
+
+    // Tables that are gone draw nothing, and nothing is kept for later.
+    tables.destroy();
+    EXPECT_FALSE(show());
+    EXPECT_FALSE(show());
+    EXPECT_EQ(domes, 2u);
+    Rhi::FrameStages::destroy_cloud(*registry, clouds);
+    sky.destroy_geometry();
 }
 
 TEST_F(RhiVulkanStreams, DrawsThePlantsThatTheProcessorPlaced) {
