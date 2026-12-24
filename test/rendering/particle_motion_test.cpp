@@ -1,4 +1,5 @@
 #include "luminumbra_client/rendering/Camera.h"
+#include "luminumbra_client/rendering/EffectHost.h"
 #include "luminumbra_client/rendering/GhostingMetrics.h"
 #include "luminumbra_client/rendering/MotionFixtures.h"
 #include "luminumbra_client/rendering/MotionVectors.h"
@@ -9,6 +10,7 @@
 #include "luminumbra_client/rendering/rhi/DrawResources.h"
 #include "luminumbra_client/rendering/rhi/GraphicsDevice.h"
 #include "luminumbra_client/rendering/rhi/ParticleDraw.h"
+#include "luminumbra_common/core/IntegerPrimitives.h"
 #include "pass_resource_probe.h"
 
 #include "../performance/shieldrt_gl_harness.h"
@@ -17,6 +19,7 @@
 
 #include <glad/glad.h>
 #include <glm/common.hpp>
+#include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/packing.hpp>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -538,6 +541,118 @@ TEST(ParticleMotionGl, ParticleDrawRefusesInvalidMotionTargetBeforeBinding) {
 
     glDeleteTextures(1, &wrong_format);
     glDeleteTextures(1, &wrong_extent);
+}
+
+// Unshadowed sunlit ground 40 m behind the particles. The dust shading scales
+// the scene behind it, so it draws nothing over a black or empty target.
+struct SunlitBackdrop {
+    std::array<GLuint, 3> textures{}; // shadow cascades, normal, albedo
+    std::vector<glm::mat4> light_matrices =
+        std::vector<glm::mat4>(4, glm::scale(glm::mat4(1.0f), glm::vec3(0.005f)));
+
+    explicit SunlitBackdrop(ParticleMotionRig& rig) {
+        const float lit = 1.0f;
+        glCreateTextures(GL_TEXTURE_2D_ARRAY, 1, &textures[0]);
+        glTextureStorage3D(textures[0], 1, GL_DEPTH_COMPONENT32F, 1, 1, 4);
+        glClearTexImage(textures[0], 0, GL_DEPTH_COMPONENT, GL_FLOAT, &lit);
+        // View-space up in the octahedral encoding, then a mid-tone surface.
+        constexpr std::array<std::array<float, 4>, 2> kSurface{
+            {{0.5f, 1.0f, 0.0f, 0.0f}, {0.4f, 0.4f, 0.4f, 1.0f}}};
+        for (std::size_t i = 0; i < kSurface.size(); ++i) {
+            glCreateTextures(GL_TEXTURE_2D, 1, &textures[i + 1]);
+            glTextureStorage2D(textures[i + 1], 1, GL_RGBA16F, rig.width, rig.height);
+            glClearTexImage(textures[i + 1], 0, GL_RGBA, GL_FLOAT, kSurface[i].data());
+        }
+        auto& ctx = rig.ctx;
+        ctx.shadow_depth_array =
+            RenderProbe::Array(rig.registry, "shadow_depth_array", textures[0]);
+        ctx.gbuffer_normal = RenderProbe::Texture(ctx, "gbuffer_normal", textures[1]);
+        ctx.gbuffer_albedo = RenderProbe::Texture(ctx, "gbuffer_albedo", textures[2]);
+        ctx.light_space_matrices = &light_matrices;
+        ctx.cascade_splits = {100.0f, 200.0f, 300.0f, 400.0f};
+        ctx.gbuffer_inverse_projection =
+            glm::inverse(rig.UnjitteredViewProj() * glm::inverse(rig.camera.GetViewMatrix()));
+    }
+    SunlitBackdrop(const SunlitBackdrop&) = delete;
+    SunlitBackdrop& operator=(const SunlitBackdrop&) = delete;
+    ~SunlitBackdrop() {
+        glDeleteTextures(static_cast<GLsizei>(textures.size()), textures.data());
+    }
+
+    void Clear(const ParticleMotionRig& rig) const {
+        constexpr std::array<float, 4> kGrey{0.5f, 0.5f, 0.5f, 1.0f};
+        const float near_m = rig.camera.GetNearPlane();
+        const float far_m = rig.camera.GetFarPlane();
+        const float ground_depth = (near_m * far_m / 40.0f - near_m) / (far_m - near_m);
+        glClearTexImage(rig.color, 0, GL_RGBA, GL_FLOAT, kGrey.data());
+        glClearTexImage(rig.sampled_depth, 0, GL_DEPTH_COMPONENT, GL_FLOAT, &ground_depth);
+    }
+};
+
+struct FixedStepRun {
+    std::uint64_t descriptors = 0;
+    std::uint64_t pixels = 0;
+};
+
+// 120 fixed steps of ambient motes, waterfall spray and the hosted effect.
+FixedStepRun RunFixedStepFrames(std::uint64_t world_seed, bool heat_shimmer) {
+    constexpr int kWidth = 160;
+    constexpr int kHeight = 96;
+    ParticleMotionRig rig(kWidth, kHeight);
+    rig.camera.Position = {0.0f, 1.0f, 0.0f};
+    const SunlitBackdrop backdrop(rig);
+    const std::filesystem::path root = LUMINUMBRA_SOURCE_ROOT;
+    rig.pass.add_waterfall_spray(
+        root / "data/common/particles/waterfall_spray.json", {0.0f, 0.0f, -10.0f}, 6.0f, 3.0f);
+    Luminumbra::Rendering::EffectHost host;
+    FixedStepRun run{Luminumbra::Core::kFnv1a64StandardBasis,
+                     Luminumbra::Core::kFnv1a64StandardBasis};
+    std::vector<std::uint16_t> pixels(static_cast<std::size_t>(kWidth * kHeight) * 4u);
+    for (int frame = 0; frame < 120; ++frame) {
+        rig.pass.update_ambient_motes(root, rig.camera.Position);
+        host.update(rig.pass,
+                    {.heat_shimmer = heat_shimmer,
+                     .world_seed = world_seed,
+                     .time_s = frame / 30.0,
+                     .camera = rig.camera.Position,
+                     .ground_warmth = 1.0f},
+                    [](float, float) { return 0.0f; });
+        rig.pass.rebuild_emitter_descriptors(world_seed, static_cast<std::uint64_t>(frame));
+        rig.pass.update(1.0f / 30.0f);
+        rig.ClearTargets();
+        backdrop.Clear(rig);
+        EXPECT_GT(rig.pass.execute(rig.ctx, rig.camera), 0u);
+        glGetTextureImage(rig.color,
+                          0,
+                          GL_RGBA,
+                          GL_HALF_FLOAT,
+                          static_cast<GLsizei>(pixels.size() * sizeof(std::uint16_t)),
+                          pixels.data());
+        const std::uint64_t descriptors = rig.pass.emitter_descriptor_hash();
+        run.descriptors =
+            Luminumbra::Core::Fnv1a64(&descriptors, sizeof(descriptors), run.descriptors);
+        run.pixels = Luminumbra::Core::Fnv1a64(
+            pixels.data(), pixels.size() * sizeof(std::uint16_t), run.pixels);
+    }
+    return run;
+}
+
+TEST(ParticleMotionGl, FixedStepFramesRepeatPixelForPixelForAWorldSeed) {
+    luminumbra_shieldrt::HiddenGlContext context("particle-fixed-step");
+    ASSERT_TRUE(context.ready()) << context.error();
+
+    const FixedStepRun first = RunFixedStepFrames(77u, true);
+    const FixedStepRun second = RunFixedStepFrames(77u, true);
+    EXPECT_EQ(first.descriptors, second.descriptors);
+    EXPECT_EQ(first.pixels, second.pixels);
+
+    const FixedStepRun other_seed = RunFixedStepFrames(78u, true);
+    EXPECT_NE(first.descriptors, other_seed.descriptors);
+    EXPECT_NE(first.pixels, other_seed.pixels);
+
+    // The hosted effect is visible, not only submitted.
+    EXPECT_NE(first.pixels, RunFixedStepFrames(77u, false).pixels);
+    EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
 }
 
 } // namespace
