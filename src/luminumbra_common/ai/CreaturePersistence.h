@@ -77,6 +77,7 @@ struct FounderCreature {
     Luminumbra::Vec3 position;
     std::uint16_t species;
     bool predator;
+    bool nocturnal;
     bool female;
 };
 // Gives an empty entity the durable components of a region-owned animal. The caller
