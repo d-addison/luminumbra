@@ -70,6 +70,7 @@ set(COMMON_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/core/PaletteTable.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/BoundedConsoleSink.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/ComponentRegistry.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/core/DeclaredComponent.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/SystemConfig.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/GraphicsPresets.cpp
 
@@ -167,6 +168,8 @@ set(COMMON_ENGINE_SOURCES
     # Scripting
     ${CMAKE_CURRENT_LIST_DIR}/core/DeterministicScriptMath.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/DeterministicScriptMath.h
+    ${CMAKE_CURRENT_LIST_DIR}/scripting/BoundedScript.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/scripting/BoundedScript.h
     ${CMAKE_CURRENT_LIST_DIR}/scripting/SimCommandBuffer.h
     ${CMAKE_CURRENT_LIST_DIR}/scripting/SimScriptHost.h
     ${CMAKE_CURRENT_LIST_DIR}/scripting/LuaApiManifest.cpp
