@@ -11,7 +11,7 @@ namespace luminumbra::game {
 namespace {
 // Changing any generated rig value below must change this pin.
 constexpr std::string_view kRigPin =
-    "luminumbra.biped.v1:base.eye:1700,90/r150/1800,1200,600/step350/paths2,3/stride2400";
+    "luminumbra.biped.v1:base.eye:1700,90/r150/1800,1200,600/step350/paths2,3/stride3600";
 
 // One preset. Optional entries can be denied by a server restriction.
 constexpr std::string_view kProfileHead =
@@ -59,10 +59,11 @@ body::RigGeometry GeneratedRig() {
         shape.dimensions = {150000, height * 500 - 150000, 0};
         rig.stances.push_back({std::to_string(height), {shape}});
     }
-    // One left and one right contact per 2.4 m of supported travel.
+    // One left and one right contact per 3.6 m of full-speed walking. Tuning
+    // scales it for the other gaits and for slower travel.
     body::RigGaitGroup gait;
     gait.id = "gait.biped";
-    gait.stride = 2400000;
+    gait.stride = 3600000;
     rig.gait.push_back(std::move(gait));
     return rig;
 }

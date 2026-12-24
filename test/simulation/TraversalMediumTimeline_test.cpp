@@ -2,6 +2,7 @@
 #include "luminumbra_common/animation/RigCompanion.h"
 #include "luminumbra_common/body/BodyCodec.h"
 #include "luminumbra_common/body/GroundActions.h"
+#include "luminumbra_common/game/BipedRoster.h"
 
 #include <gtest/gtest.h>
 
@@ -895,7 +896,7 @@ TEST(BodySounds, PipelineStepsFollowContactsAndNeverChangeTheBody) {
     using Luminumbra::Client::BodySoundTimeline;
     const auto run = [](bool audio, std::vector<BodySoundEvent>& heard, bool jump) {
         Timeline t(Sprint(0));
-        t.stances.stride_um = 2'400'000;
+        t.stances.stride_um = 3'600'000;
         BodySoundTimeline sounds;
         if (audio)
             (void)sounds.Observe({&t.state(), 1});
@@ -903,14 +904,16 @@ TEST(BodySounds, PipelineStepsFollowContactsAndNeverChangeTheBody) {
         for (std::uint32_t i = 0; i < 120; ++i) {
             // A 5 m/s launch stands in for the jump module of the traversal rig.
             if (jump && i == 60) {
-                auto state = t.state();
-                state.support = {};
-                state.velocity_mm_s[1] = 5000;
-                auto* entry = t.registry.Find(kPlayer);
-                entry->ledger = IntentLedger(state, t.profile->verbs);
+                for (const auto& key : {kPlayer, kNpc}) {
+                    auto* entry = t.registry.Find(key);
+                    auto state = entry->ledger.state();
+                    state.support = {};
+                    state.velocity_mm_s[1] = 5000;
+                    entry->ledger = IntentLedger(state, t.profile->verbs);
+                }
                 if (audio) {
                     sounds.Clear();
-                    (void)sounds.Observe({&state, 1});
+                    (void)sounds.Observe({&t.state(), 1});
                 }
             }
             const auto result = t.step(Forward());
@@ -928,8 +931,10 @@ TEST(BodySounds, PipelineStepsFollowContactsAndNeverChangeTheBody) {
     const auto off = run(false, none, false);
     EXPECT_EQ(on, off);
     EXPECT_TRUE(none.empty());
-    // Two contacts for each 2.4 m stride, alternating feet.
-    ASSERT_EQ(heard.size(), static_cast<std::size_t>(on.second / 1200));
+    // Two contacts for each 4 m sprint stride, alternating feet. The start has
+    // shorter steps, so it adds at most one more.
+    ASSERT_GE(heard.size(), static_cast<std::size_t>(on.second / 2000));
+    ASSERT_LE(heard.size(), static_cast<std::size_t>(on.second / 2000 + 1));
     for (std::size_t i = 0; i < heard.size(); ++i) {
         EXPECT_EQ(heard[i].id.kind, BodySoundKind::Footstep);
         EXPECT_EQ(heard[i].id.detail, i % 2 == 0 ? 1 : 0);
@@ -951,9 +956,81 @@ TEST(BodySounds, PipelineStepsFollowContactsAndNeverChangeTheBody) {
         EXPECT_FALSE(event.id.tick > 61 && event.id.tick < land) << event.id.tick;
 }
 
+// Heard steps per second at a steady gait, on the stride the game ships.
+TEST(BodySounds, CadenceIsBelievableAtEveryGait) {
+    std::string error;
+    const auto shipped = luminumbra::game::CompileBalancedBiped(error);
+    ASSERT_NE(shipped, nullptr) << error;
+    struct Gait {
+        const char* name;
+        std::string preset;
+        std::uint64_t held;
+        std::uint8_t posture;
+        std::uint16_t pace;
+        int speed_mm_s;
+        double low, high;
+    };
+    constexpr int kSeconds = 6; // The floor is 60 m long.
+    for (const Gait& gait :
+         {Gait{"walk", "balanced", 0, 0, 65535, 3600, 1.6, 2.2},
+          Gait{"sprint", "balanced", kHeldSprint, 0, 65535, 6000, 2.5, 3.2},
+          Gait{"crouch", "balanced", 0, 1, 65535, 1800, 1.2, 2.0},
+          Gait{"prone", "balanced", 0, 2, 65535, 900, 0.6, 1.2},
+          // Half pace takes shorter steps, not the same step in slow motion.
+          Gait{"slow walk", "balanced", 0, 0, 32768, 1800, 1.4, 1.9},
+          Gait{"agile walk", "agile", 0, 0, 65535, 4200, 1.6, 2.2},
+          Gait{"agile sprint", "agile", kHeldSprint, 0, 65535, 7200, 2.5, 3.2},
+          Gait{"milsim walk", "milsim", 0, 0, 65535, 3000, 1.6, 2.2},
+          Gait{"milsim sprint", "milsim", kHeldSprint, 0, 65535, 5400, 2.5, 3.2}}) {
+        SCOPED_TRACE(gait.name);
+        auto spawn = Sprint(0);
+        spawn.posture = gait.posture;
+        spawn.position_mm[2] = -29000;
+        Timeline t(spawn, gait.preset);
+        t.stances.stride_um = shipped->stances.stride_um;
+        Luminumbra::Client::BodySoundTimeline sounds;
+        auto command = Forward();
+        command.held = gait.held;
+        command.pace = gait.pace;
+        const auto rest = [&] {
+            // A sprint tires within the sample; this measures the gait alone.
+            for (const auto& key : {kPlayer, kNpc}) {
+                auto* entry = t.registry.Find(key);
+                auto state = entry->ledger.state();
+                state.stamina = 10000;
+                state.fatigue = 0;
+                entry->ledger = IntentLedger(state, t.profile->verbs);
+            }
+        };
+        for (int i = 0; i < 30; ++i) {
+            t.step(command);
+            rest();
+        }
+        (void)sounds.Observe({&t.state(), 1});
+        const auto start = t.state().position_mm[2];
+        std::size_t steps = 0;
+        for (int i = 0; i < kSeconds * 30; ++i) {
+            t.step(command);
+            const auto update = sounds.Observe({&t.state(), 1});
+            steps += static_cast<std::size_t>(
+                std::count_if(update.play.begin(), update.play.end(), [](const auto& e) {
+                    return e.id.kind == BodySoundKind::Footstep;
+                }));
+            rest();
+        }
+        const double cadence = static_cast<double>(steps) / kSeconds;
+        RecordProperty(std::string(gait.name) + " steps/s", std::to_string(cadence));
+        EXPECT_NEAR(static_cast<double>(t.state().position_mm[2] - start) / kSeconds,
+                    gait.speed_mm_s,
+                    20.0);
+        EXPECT_GE(cadence, gait.low);
+        EXPECT_LE(cadence, gait.high);
+    }
+}
+
 TEST(BodySounds, PipelineSlideStartsAndEndsOnce) {
     Timeline t;
-    t.stances.stride_um = 2'400'000;
+    t.stances.stride_um = 3'600'000;
     Luminumbra::Client::BodySoundTimeline sounds;
     (void)sounds.Observe({&t.state(), 1});
     std::vector<BodySoundEvent> heard;
