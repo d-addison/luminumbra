@@ -6478,8 +6478,7 @@ void GameSession::StepReadyBodies(std::uint64_t tick,
     const auto dt = m_simulationClock.fixed_dt();
     // A command of this tick can edit the terrain after the view was reserved. The bodies
     // then step against the ground as it is now.
-    if (m_bodyView && m_physicsSystem &&
-        !m_physicsSystem->collision_lease_valid(m_bodyView->lease))
+    if (m_bodyView && m_physicsSystem && !m_physicsSystem->collision_lease_valid(m_bodyView->lease))
         (void)PrepareBodyRosterView(tick);
     // The read point: the rigid step has run, so the explicit solids freeze now.
     const body::PreparedCollisionView* view = nullptr;
