@@ -48,8 +48,11 @@ protected:
         GLuint image = 0;
         glCreateTextures(GL_TEXTURE_2D_ARRAY, 1, &image);
         names.push_back(image);
-        glTextureStorage3D(image, 1, GL_RGBA8, 2, 2, 1);
-        glTextureSubImage3D(image, 0, 0, 0, 0, 2, 2, 1, GL_RGBA, GL_UNSIGNED_BYTE, texels.data());
+        // A registry image with one layer is not an array on Vulkan.
+        glTextureStorage3D(image, 1, GL_RGBA8, 2, 2, 2);
+        for (const int layer : {0, 1})
+            glTextureSubImage3D(
+                image, 0, 0, 0, layer, 2, 2, 1, GL_RGBA, GL_UNSIGNED_BYTE, texels.data());
         glTextureParameteri(image, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         glTextureParameteri(image, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         albedo = RenderProbe::Array(registry, "caster_albedo", image);
@@ -58,7 +61,7 @@ protected:
                                              {{.3f, -.4f, 0}, {0, 0, 1}, {1, 0}},
                                              {{.3f, .5f, 0}, {0, 0, 1}, {1, 1}},
                                              {{-.3f, .5f, 0}, {0, 0, 1}, {0, 1}}},
-                                            {0, 1, 2, 0, 2, 3});
+                                            {0, 2, 1, 0, 3, 2}); // Casters show their back.
         ASSERT_TRUE(card);
     }
     void TearDown() override {
@@ -142,7 +145,7 @@ TEST_F(RhiVulkanShadow, MatchesTreesInTheNearCascades) {
     const std::array places{glm::translate(glm::mat4(1), glm::vec3(-.4f, 0, .2f)),
                             glm::translate(glm::mat4(1), glm::vec3(.4f, .1f, -.5f))};
     cast = [&](Shader& shader, int) {
-        EXPECT_TRUE(plant(trees(shader, places)));
+        EXPECT_TRUE(plant(trees(shader, places))) << draws->last_refusal();
     };
     frame();
     EXPECT_GT(covered(0), 0u);
@@ -181,7 +184,7 @@ TEST_F(RhiVulkanShadow, MatchesLeavesWithHolesThatSway) {
         command.alpha_test = alpha;
         command.wind = wind;
         command.two_sided = true;
-        EXPECT_TRUE(plant(command, 1.3f));
+        EXPECT_TRUE(plant(command, 1.3f)) << draws->last_refusal();
     };
     frame();
     const auto whole = covered(0);
@@ -201,7 +204,7 @@ TEST_F(RhiVulkanShadow, MatchesBothFacesOfATurnedCard) {
     cast = [&](Shader& shader, int) {
         auto command = trees(shader, places);
         command.two_sided = both;
-        EXPECT_TRUE(plant(command));
+        EXPECT_TRUE(plant(command)) << draws->last_refusal();
     };
     frame();
     const auto one = covered(0);
@@ -233,7 +236,11 @@ TEST_F(RhiVulkanShadow, MatchesABodyInItsPose) {
     std::vector<float> bones(32);
     for (std::size_t i = 0; i < 16; i += 5)
         bones[i] = bones[i + 16] = 1;
-    const auto model = glm::scale(glm::mat4(1), glm::vec3(.5f));
+    // The mesh stands four metres to the side and faces forward; casters show their back.
+    const auto model =
+        glm::translate(glm::rotate(glm::mat4(1), glm::radians(180.f), glm::vec3(0, 1, 0)) *
+                           glm::scale(glm::mat4(1), glm::vec3(.5f)),
+                       glm::vec3(-4, 0, 0));
     const std::array split{Rhi::IndexRange{0, 3}, Rhi::IndexRange{3, 3}};
     const auto command = [&](int cascade) {
         return Rhi::SkinnedCasterDraw{body.handle(),
@@ -247,7 +254,9 @@ TEST_F(RhiVulkanShadow, MatchesABodyInItsPose) {
                                       split};
     };
     cast = [&](Shader&, int cascade) {
-        EXPECT_TRUE(Rhi::current_device().graphics().draw_skinned_caster(command(cascade)));
+        body.use();
+        EXPECT_TRUE(Rhi::current_device().graphics().draw_skinned_caster(command(cascade)))
+            << draws->last_refusal();
     };
     frame();
     EXPECT_GT(covered(0), 0u);
@@ -261,6 +270,7 @@ TEST_F(RhiVulkanShadow, MatchesABodyInItsPose) {
     const std::vector<float> many(std::size_t(luminumbra::animation::kMaxJointsPerSkeleton + 1) *
                                   16);
     cast = [&](Shader&, int cascade) {
+        body.use();
         const auto refused = [&](auto change) {
             auto bad = command(cascade);
             change(bad);
@@ -282,7 +292,7 @@ TEST_F(RhiVulkanShadow, MatchesABodyInItsPose) {
 TEST_F(RhiVulkanShadow, MatchesColoredGlassAndItsRemoval) {
     const std::array places{glm::translate(glm::mat4(1), glm::vec3(-.4f, 0, -.6f))};
     cast = [&](Shader& shader, int) {
-        EXPECT_TRUE(plant(trees(shader, places)));
+        EXPECT_TRUE(plant(trees(shader, places))) << draws->last_refusal();
     };
     // Two panes overlap, and the tree stands before part of the first.
     glass({{.model = glm::mat4(1), .tint = {.25f, .5f, .75f}, .thickness = 1},
@@ -319,6 +329,7 @@ TEST_F(RhiVulkanShadow, RefusesTheSameBrokenCasters) {
 TEST_F(RhiVulkanShadow, KeepsCastersInsideAShadowDraw) {
     const std::array places{glm::mat4(1)};
     ASSERT_NE(pass.caster_shader(), nullptr);
+    ASSERT_TRUE(mirror_program(pass.caster_shader()->handle()));
     const Rhi::DeviceScope scope(*draws);
     EXPECT_FALSE(plant(trees(*pass.caster_shader(), places)));
     EXPECT_NE(draws->last_refusal().find("shadow"), std::string::npos) << draws->last_refusal();

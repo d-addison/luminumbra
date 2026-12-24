@@ -167,21 +167,28 @@ TEST_F(RhiVulkanFoliage, MatchesSeasonsCloudsAndWetPlants) {
     // Two palettes, so an array packed too tightly would tint the second one wrongly.
     const std::array<Luminumbra::u32, 6> ramps{
         0x40404040u, 0x20406080u, 0x10203040u, 0x80604020u, 0x40404040u, 0x60402010u};
-    clouds.enabled = clouds.shadow_enabled = true;
-    clouds.coverage_amount = .8f;
-    clouds.shadow_strength = .7f;
     SurfaceWeatherFrame weather;
     weather.profiles["fibre"] = {.8f, .6f, .4f, .2f};
     weather.history = {.7f, .5f, .3f, .2f};
     weather.grid = {-8, -8, .25f};
     weather.film = weather.pores = glm::mat4(.6f);
     weather.dust = weather.moss = glm::mat4(.3f);
-    auto draw = command();
-    draw.packed_ramps = ramps;
-    draw.season_phase = .4f;
-    draw.surface_weather = &weather;
-    EXPECT_EQ(run(draw), 1u);
-    EXPECT_NE(gl_values(color_image), plain);
+    // One at a time first, so a difference names its cause.
+    for (const int input : {0, 1, 2, 3}) {
+        SCOPED_TRACE("season, clouds, weather, all: " + std::to_string(input));
+        clouds.enabled = clouds.shadow_enabled = input == 1 || input == 3;
+        clouds.coverage_amount = .8f;
+        clouds.shadow_strength = .7f;
+        auto draw = command();
+        if (input == 0 || input == 3) {
+            draw.packed_ramps = ramps;
+            draw.season_phase = .4f;
+        }
+        if (input >= 2)
+            draw.surface_weather = &weather;
+        EXPECT_EQ(run(draw), 1u);
+        EXPECT_NE(gl_values(color_image), plain);
+    }
 }
 
 // A compute pass places the plants and writes the draw, as the real scatter does.

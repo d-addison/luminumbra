@@ -9,7 +9,9 @@
 #include "luminumbra_client/rendering/rhi/Program.h"
 #include "pass_resource_probe.h"
 
+#include <fstream>
 #include <limits>
+#include <memory>
 
 namespace VulkanTest {
 namespace {
@@ -31,6 +33,8 @@ protected:
         context.camera = &camera;
         context.registry = &registry;
         context.gbuffer_fbo = scene.target;
+        context.gbuffer_position = scene.position();
+        context.fullscreen.sampled_depth = scene.depth();
         context.screen_width = context.internal_width = wide;
         context.screen_height = context.internal_height = high;
         // The ground falls away from the camera, with another height in each row.
@@ -108,10 +112,13 @@ struct Branches {
 TEST_F(RhiVulkanSceneDraw, MatchesPlantsThatGrowShrinkAndSway) {
     ASSERT_NO_FATAL_FAILURE(compute_source("shader.plant_scale", "plant_scale.comp"));
     PlantProcgenPass pass;
+    pass.set_enabled(true);
     pass.init_shader(LUMINUMBRA_SOURCE_ROOT);
     pass.init_buffers();
     Branches all;
-    all.add({-1.5f, 0, -2}, {1, .25f, 0}, false);
+    // Not at -1.5: an edge would pass through a pixel's centre, and the image that Vulkan draws
+    // upside down gives such a pixel to the other side.
+    all.add({-1.47f, .02f, -2}, {1, .25f, 0}, false);
     all.add({0, .5f, -9}, {0, 0, 1}, false); // Behind the ground.
     all.add({1.8f, -.3f, -3}, {0, 1, .25f}, true);
     std::vector<Luminumbra::Vec3> offsets;
@@ -175,7 +182,7 @@ protected:
         ASSERT_NO_FATAL_FAILURE(VulkanLockstep::SetUp());
         image_tolerance = 4e-3f;
         glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
-        const std::string vertex = R"(#version 460 core
+        const std::string vertex = R"(#version 450 core
 layout(location = 0) in vec3 position;
 layout(location = 1) in vec3 normal;
 layout(location = 2) in vec2 uv;
@@ -185,7 +192,7 @@ void main() {
     v_color = vec3(uv, normal.z);
     gl_Position = vec4(position.xy + u_move, position.z, 1);
 })";
-        const std::string fragment = R"(#version 460 core
+        const std::string fragment = R"(#version 450 core
 in vec3 v_color;
 layout(location = 0) out vec4 color;
 layout(location = 1) out vec4 other;
@@ -193,10 +200,15 @@ void main() {
     color = vec4(v_color, .5);
     other = vec4(v_color.zyx * .5, .25);
 })";
-        const std::string label = "shader.draw_range", name = "draw_range";
-        std::string error;
-        program = Rhi::Program::graphics({vertex, fragment, {}, label, name}, error);
-        ASSERT_TRUE(program) << error;
+        const auto file = [](const char* name, const std::string& text) {
+            const auto path = testing::TempDir() + name;
+            std::ofstream(path) << text;
+            return path;
+        };
+        program = std::make_unique<Shader>(file("draw_range.vert", vertex).c_str(),
+                                           file("draw_range.frag", fragment).c_str());
+        ASSERT_TRUE(program->IsValid()) << program->Diagnostic();
+        ASSERT_TRUE(program->ValidateLayout({.pass_name = "draw_range"})); // Samples nothing.
         // Two triangles as a strip, then two more a little nearer.
         std::vector<Vertex> corners;
         for (const float z : {.4f, .7f})
@@ -245,7 +257,7 @@ void main() {
     Rhi::SceneDraw command() const {
         Rhi::SceneDraw draw{HistoryClass::Rigid,
                             registry,
-                            program.handle(),
+                            program->handle(),
                             mesh.handle(),
                             {target, {wide, high}},
                             Rhi::IndexedRange{12}};
@@ -280,7 +292,7 @@ void main() {
     }
 
     std::vector<Rhi::Parameter> parameters{{"u_move", glm::vec2(.1f, -.05f)}};
-    Rhi::Program program;
+    std::unique_ptr<Shader> program;
     Rhi::SceneGeometry mesh;
     std::array<GLuint, 3> images{};
     GLuint frame = 0;

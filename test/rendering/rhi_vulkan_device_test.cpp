@@ -114,7 +114,8 @@ TEST(RhiVulkanDevice, TimestampsArriveInOrder) {
         EXPECT_EQ(timer.counter_bits(), 0u);
         return;
     }
-    EXPECT_GE(timer.counter_bits(), 36u);
+    // Times come back in nanoseconds since the machine started, which soon pass 36 bits.
+    EXPECT_EQ(timer.counter_bits(), 64u);
     std::array<Vk::GpuTimestamps::Query, 2> queries{};
     timer.create(queries.data(), 2);
     ASSERT_NE(queries[0], 0u);

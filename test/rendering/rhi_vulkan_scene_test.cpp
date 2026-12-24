@@ -39,6 +39,8 @@ struct RegistryPass {
 
 TEST_F(VulkanParity, AmbientOcclusionMatchesAtEveryQuality) {
     constexpr int w = 31, h = 17;
+    // The frame sets the size before its passes; they inherit it on OpenGL.
+    glViewport(0, 0, w, h);
     RegistryPass owned{registry, {}, {}, {}};
     auto& pass = owned.ssao;
     pass.init_shaders(LUMINUMBRA_SOURCE_ROOT);
@@ -69,7 +71,9 @@ TEST_F(VulkanParity, AmbientOcclusionMatchesAtEveryQuality) {
     ctx.fullscreen.quad = quad;
     ctx.gbuffer_position = input("gbuffer_position", w, h, GL_RGBA32F, GL_RGBA, positions);
     ctx.fullscreen.sampled_depth = input("gbuffer_depth", w, h, GL_R32F, GL_RED, depths);
-    ctx.gbuffer_normal = input("gbuffer_normal", 1, 1, GL_RGBA16F, GL_RGBA, {.5f, .5f, 0, 0});
+    // Tilted on purpose. For a normal straight at the camera ssao_gtao.frag takes the sign of a
+    // product that is zero except for rounding, so any two drivers may shade it differently.
+    ctx.gbuffer_normal = input("gbuffer_normal", 1, 1, GL_RGBA16F, GL_RGBA, {.62f, .41f, 0, 0});
     ctx.gbuffer_projection = camera.GetProjectionMatrix(w, h);
     ctx.gbuffer_inverse_projection = glm::inverse(ctx.gbuffer_projection);
 
@@ -104,7 +108,9 @@ TEST_F(VulkanParity, AmbientOcclusionMatchesAtEveryQuality) {
 TEST_F(VulkanParity, TemporalResolveMatchesOverSeveralFrames) {
     for (const bool masked : {false, true}) {
         SCOPED_TRACE(masked ? "masked" : "plain");
-        constexpr int in_w = 12, in_h = 6, out_w = 24, out_h = 12;
+        // The copy back to the scene picks the nearest texel. At an even ratio every pick is a
+        // tie, which OpenGL leaves to the driver. At two and a half none is.
+        constexpr int in_w = 12, in_h = 6, out_w = 30, out_h = 15;
         RegistryPass owned{registry, {}, {}, {}};
         auto& pass = owned.taau;
         pass.init_shader(LUMINUMBRA_SOURCE_ROOT);
@@ -133,10 +139,21 @@ TEST_F(VulkanParity, TemporalResolveMatchesOverSeveralFrames) {
             ctx.temporal_resolve = true;
             std::vector<float> reactive(in_w * in_h, 0.f);
             reactive[in_w * 2 + 4] = 1;
-            const std::vector<float> none(in_w * in_h, 0.f);
-            ctx.transparency = {input("mask.reactive", in_w, in_h, GL_R8, GL_RED, reactive),
-                                input("mask.composition", in_w, in_h, GL_R8, GL_RED, none),
-                                input("mask.disocclusion", in_w, in_h, GL_R8, GL_RED, none)};
+            // The masks are the registry's own images, as the resolve requires.
+            ctx.transparency = Rhi::prepare_transparency_masks(registry, {in_w, in_h}, false);
+            ASSERT_TRUE(ctx.transparency);
+            glTextureSubImage2D(Resources::name(registry, ctx.transparency.reactive),
+                                0,
+                                0,
+                                0,
+                                in_w,
+                                in_h,
+                                GL_RED,
+                                GL_FLOAT,
+                                reactive.data());
+            mirror(ctx.transparency.reactive, "mask.reactive");
+            mirror(ctx.transparency.composition, "mask.composition");
+            mirror(ctx.transparency.disocclusion, "mask.disocclusion");
         }
         GLuint scene_target = 0;
         glCreateFramebuffers(1, &scene_target);
@@ -205,6 +222,11 @@ TEST_F(VulkanParity, TemporalResolveMatchesOverSeveralFrames) {
 
 TEST_F(VulkanParity, SkyDomeMatchesByDayDuskAndNight) {
     constexpr int w = 48, h = 32;
+    // The frame sets the size before its passes; they inherit it on OpenGL.
+    glViewport(0, 0, w, h);
+    glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_GREATER);
     RegistryPass owned{registry, {}, {}, {}};
     auto& sky = owned.sky;
     sky.init_shader(LUMINUMBRA_SOURCE_ROOT);

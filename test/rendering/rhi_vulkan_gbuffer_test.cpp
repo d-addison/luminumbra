@@ -6,6 +6,7 @@
 #include "luminumbra_client/rendering/GBufferTargets.h"
 #include "luminumbra_client/rendering/InstanceCulling.h"
 #include "luminumbra_client/rendering/Mesh.h"
+#include "luminumbra_client/rendering/PassShaderLayouts.h"
 #include "luminumbra_client/rendering/Shader.h"
 #include "luminumbra_client/rendering/StaticModelTex.h"
 #include "luminumbra_client/rendering/passes/GBufferPass.h"
@@ -32,6 +33,7 @@ protected:
         ASSERT_NO_FATAL_FAILURE(VulkanLockstep::SetUp());
         image_tolerance = 4e-3f;
         glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
+        glViewport(0, 0, wide, high);
         glEnable(GL_CULL_FACE);
         glCullFace(GL_BACK);
         camera.Zoom = 90;
@@ -309,6 +311,8 @@ TEST_F(RhiVulkanGBuffer, MatchesDistantTreesAndRefusesTheSameMistakes) {
     Shader shader((root / "tree_impostor.vert").string().c_str(),
                   (root / "tree_impostor.frag").string().c_str());
     ASSERT_TRUE(shader.IsValid());
+    const auto* layout = FindPassExpectedLayout("gbuffer_impostor");
+    ASSERT_TRUE(layout && shader.ValidateLayout(*layout));
     constexpr int side = 64, grid = 4;
     const auto picture = [&](const char* key, bool silhouette) {
         std::vector<Texel> pixels;

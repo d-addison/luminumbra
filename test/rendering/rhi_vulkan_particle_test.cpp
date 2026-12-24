@@ -133,7 +133,10 @@ TEST_F(RhiVulkanParticle, MatchesSunlitDust) {
     pass.update(2.25f);
     const auto live = pass.live_particle_states();
     ASSERT_FALSE(live.empty());
-    const Camera camera(live.front().pos + glm::vec3(0, 0, 1), {0, 1, 0}, -90, 0);
+    const Camera camera(live.front().pos + glm::vec3(0, 0, .5f), {0, 1, 0}, -90, 0);
+    // Dust only shows against surfaces, so put one five metres away instead of the sky.
+    const float surface = camera.GetNearPlane() / 5;
+    glClearTexImage(opaque_depth, 0, GL_DEPTH_COMPONENT, GL_FLOAT, &surface);
     EXPECT_GT(run(camera), 0u);
 
     GLuint shadows = 0;

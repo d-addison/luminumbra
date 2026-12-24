@@ -230,7 +230,8 @@ protected:
                             const char* what) {
         ASSERT_EQ(actual.size(), expected.size()) << what;
         float worst = 0;
-        std::size_t where = 0;
+        std::size_t where = 0, count = 0;
+        std::string places; // The first few, to tell an edge from a whole wrong image.
         for (std::size_t i = 0; i < actual.size(); ++i) {
             const float difference = std::abs(actual[i] - expected[i]);
             // A value that is not a number on one side only must fail as well.
@@ -239,6 +240,8 @@ protected:
                               << expected[i];
                 return;
             }
+            if (difference > tolerance && ++count <= 12)
+                places += " " + std::to_string(i);
             if (difference > worst) {
                 worst = difference;
                 where = i;
@@ -248,7 +251,8 @@ protected:
         if (actual.empty())
             return;
         EXPECT_LE(worst, tolerance) << what << " value " << where << ": Vulkan " << actual[where]
-                                    << ", OpenGL " << expected[where];
+                                    << ", OpenGL " << expected[where] << "; " << count << " of "
+                                    << actual.size() << " values differ, at" << places;
     }
 
     // Guards against two blank images agreeing.

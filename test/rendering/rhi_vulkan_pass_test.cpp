@@ -1,4 +1,5 @@
 #include "rendering/Camera.h"
+#include "rendering/PassShaderLayouts.h"
 #include "rendering/passes/AerialPass.h"
 #include "rendering/passes/GodRaysPass.h"
 #include "rhi_vulkan_pass_fixture.h"
@@ -76,14 +77,20 @@ TEST_F(RhiVulkanPass, GodRaysAndAerialMatchOpenGl) {
 
 TEST_F(RhiVulkanPass, OcclusionBlurMatchesOpenGlAndKeepsUniforms) {
     const std::string root = LUMINUMBRA_SOURCE_ROOT;
-    const Shader blur((root + "/res/shaders/ssao.vert").c_str(),
-                      (root + "/res/shaders/ssao_blur.frag").c_str());
+    Shader blur((root + "/res/shaders/ssao.vert").c_str(),
+                (root + "/res/shaders/ssao_blur.frag").c_str());
     ASSERT_TRUE(blur.IsValid());
+    const auto* layout = Luminumbra::Rendering::FindPassExpectedLayout("ssao_blur");
+    ASSERT_TRUE(layout && blur.ValidateLayout(*layout));
     ASSERT_NO_FATAL_FAILURE(add(blur));
+    // The blur reads red alone, and red must change from row to row to show a flip.
+    auto occlusion = pattern(5);
+    for (std::size_t i = 0; i < bytes; i += 4)
+        std::swap(occlusion[i], occlusion[i + 1]);
     // The game leaves this input at nearest with repeating edges, so the blur wraps
     // around the border. Clamping would change the picture there.
     const Rhi::SampledTexture inputs[] = {
-        {"u_ssaoInput", image("occlusion", pattern(5), Vk::Filter::Nearest, Vk::Wrap::Repeat)}};
+        {"u_ssaoInput", image("occlusion", occlusion, Vk::Filter::Nearest, Vk::Wrap::Repeat)}};
     const Rhi::Parameter fast[] = {{"u_fastFilter", 1}};
     Rhi::Draw draw{.program = blur.handle(),
                    .resources = registry,

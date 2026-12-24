@@ -190,7 +190,7 @@ void main() { values[gl_GlobalInvocationID.x] = u_scale * float(gl_GlobalInvocat
     Rhi::StorageBuffer buffer;
     ASSERT_TRUE(buffer.allocate(4 * sizeof(float), "test.values"));
     const std::array<Rhi::ComputeValue, 1> scale{2.5f}, wrong{3};
-    const std::array<Rhi::BufferView, 1> bound{{{buffer.handle()}}};
+    const std::array<Rhi::BufferView, 1> bound{{{buffer.handle(), Rhi::NextUse::CopySource}}};
     const Rhi::ComputeDispatch command{
         .program = program.handle(), .x = 4, .buffers = bound, .constants = scale};
     const auto run = [&](const Rhi::ComputeDispatch& given) {

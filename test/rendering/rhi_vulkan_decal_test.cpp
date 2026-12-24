@@ -89,8 +89,8 @@ protected:
         gbuffer_.target = Resources::import_target(registry, "decal.target", framebuffer_);
     }
 
-    void stamp(const Stamp& stamp) {
-        manifest_ = DecalManifest::Parse(
+    static DecalManifest one_stamp(const Stamp& stamp) {
+        return DecalManifest::Parse(
             R"({"schema": "luminumbra.decal_stamps.v1", "summary": "parity",
                 "classes": ["earth", "metal"], "atlas": {"cell_px": )" +
             std::to_string(stamp.cell) +
@@ -100,6 +100,9 @@ protected:
                 "edge_fade": 0.1, "receivers": )" +
             stamp.receivers + R"(, "normal_strength": )" + std::to_string(stamp.normal) +
             R"(, "roughness_delta": )" + std::to_string(stamp.roughness) + R"(}], "rules": []})");
+    }
+    void stamp(const Stamp& stamp) {
+        manifest_ = one_stamp(stamp);
         pass_.configure(manifest_);
     }
 
@@ -137,9 +140,7 @@ protected:
     RenderContext context_;
     GBuffer gbuffer_;
     GLuint framebuffer_ = 0;
-    DecalManifest manifest_ = DecalManifest::Parse(
-        R"({"schema": "luminumbra.decal_stamps.v1", "summary": "none", "classes": ["earth"],
-            "atlas": {"cell_px": 64, "columns": 1}, "stamps": [], "rules": []})");
+    DecalManifest manifest_ = one_stamp({});
     DecalBoxPass pass_;
     std::vector<float> before_, before_normal_;
 };

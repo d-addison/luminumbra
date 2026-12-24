@@ -226,6 +226,7 @@ TEST_F(RhiVulkanGlass, MatchesTheMapsOfAMesh) {
     const auto picture = [](const char* name, std::array<std::uint8_t, 16> pixels) {
         auto texture = std::make_shared<StaticTexture>();
         texture->identity = name;
+        texture->encoding = StaticEncoding::Srgb;
         texture->mips = {{2, 2, {pixels.begin(), pixels.end()}}};
         StaticTextureBinding binding;
         binding.texture = std::move(texture);

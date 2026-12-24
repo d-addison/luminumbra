@@ -27,6 +27,7 @@ protected:
     void SetUp() override {
         ASSERT_NO_FATAL_FAILURE(VulkanLockstep::SetUp());
         glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
+        glViewport(0, 0, wide, high);
         glDisable(GL_BLEND);
         glDisable(GL_DITHER);
         image_tolerance = 4e-3f;
@@ -161,8 +162,9 @@ protected:
         const auto hit = std::ranges::count_if(depth, [](float value) { return value > 0; });
         return static_cast<float>(hit) / static_cast<float>(depth.size());
     }
-    static StaticCallerState caller_state() {
+    StaticCallerState caller_state() const {
         StaticCallerState state;
+        state.draw_framebuffer = Resources::name(registry, scene.target);
         state.depth = PassDepthState::QueryExternal();
         return state;
     }
@@ -187,8 +189,9 @@ TEST_F(RhiVulkanStatic, MatchesOpaqueCutMirroredAndTwoSidedModels) {
     }));
     EXPECT_EQ(stats.draws, 4u);
     EXPECT_EQ(stats.uploaded_meshes, 1u);
-    EXPECT_GT(covered(), .5f);
-    EXPECT_LT(covered(), .98f) << "the holes were filled";
+    // The four shapes fill half of the picture when nothing is cut away.
+    EXPECT_GT(covered(), .4f);
+    EXPECT_LT(covered(), .5f) << "the holes were filled";
 }
 
 TEST_F(RhiVulkanStatic, MatchesEveryMapAndItsPlacement) {
@@ -345,10 +348,33 @@ TEST_F(RhiVulkanStatic, RefusesABadModelBeforeDrawingAnything) {
 // Blended models are prepared here and drawn by the glass pass after lighting.
 TEST_F(RhiVulkanStatic, MatchesAuthoredGlass) {
     constexpr Rhi::Extent extent{wide, high};
-    RenderResourceRegistry lit;
+    auto pane = material("pane");
+    pane->alpha_mode = StaticAlphaMode::Blend;
+    pane->base_color = {.4, .8, .6, .6};
+    auto optical = std::make_shared<StaticMaterial>(*pane);
+    optical->identity = "optical";
+    optical->base_color[3] = 1;
+    optical->metallic = 0;
+    optical->glass = StaticGlassVolume{.transmission = .8,
+                                       .thickness = .2,
+                                       .attenuation_distance = .5,
+                                       .attenuation_color = {.9, .7, .5}};
+    map(*optical, StaticTextureRole::Transmission) =
+        checks("transmission", {255, 0, 0, 255}, {90, 0, 0, 255});
+    const auto mesh = pyramid("shape");
+    const auto given = snapshot({place(mesh, material("solid"), at(-3)),
+                                 place(mesh, pane, at(-.5)),
+                                 place(mesh, optical, at(1.5, -4, {-1, 1, 1}))});
+    const auto stats = render(given);
+    EXPECT_EQ(stats.draws, 1u);
+    EXPECT_EQ(stats.glass.draws, 2u);
+    // The mirror looks images up in the shared registry, so the lit frame takes the G-buffer's
+    // place.
+    DestroyGBufferTargets(scene, registry);
     const auto image = [&](const char* key, Rhi::ColorFormat format) {
         return Resources::name(
-            lit, Rhi::create_color(lit, key, extent, format, Rhi::Sampling::NearestRepeat, key));
+            registry,
+            Rhi::create_color(registry, key, extent, format, Rhi::Sampling::NearestRepeat, key));
     };
     const auto color = image("lighting_color", Rhi::ColorFormat::RGBA16);
     const auto motion = image("gbuffer_motion", Rhi::ColorFormat::RG16);
@@ -358,11 +384,11 @@ TEST_F(RhiVulkanStatic, MatchesAuthoredGlass) {
     desc.height = high;
     desc.format = Rhi::StorageFormat::Depth32F;
     desc.min_filter = desc.mag_filter = Rhi::SamplerFilter::Nearest;
-    const auto depth = Resources::name(lit, lit.create_texture("gbuffer_depth", desc));
+    const auto depth = Resources::name(registry, registry.create_texture("gbuffer_depth", desc));
     ASSERT_TRUE(color && motion && opaque && depth);
-    ASSERT_TRUE(Rhi::create_depth(lit, "lighting_depth", extent, "lighting.depth"));
+    ASSERT_TRUE(Rhi::create_depth(registry, "lighting_depth", extent, "lighting.depth"));
     ASSERT_TRUE(Rhi::create_color_target(
-        lit, "lighting_fbo", "lighting_color", "lighting", "lighting_depth"));
+        registry, "lighting_fbo", "lighting_color", "lighting", "lighting_depth"));
     const std::array<float, 4> light{.3f, .5f, .2f, 1}, still{};
     for (const auto name : {color, opaque})
         glClearTexImage(name, 0, GL_RGBA, GL_FLOAT, light.data());
@@ -370,7 +396,7 @@ TEST_F(RhiVulkanStatic, MatchesAuthoredGlass) {
     glClearTexImage(depth, 0, GL_DEPTH_COMPONENT, GL_FLOAT, still.data());
     glDepthMask(GL_TRUE);
     glClearNamedFramebufferfv(
-        Resources::target_name(lit, "lighting_fbo"), GL_DEPTH, 0, still.data());
+        Resources::target_name(registry, "lighting_fbo"), GL_DEPTH, 0, still.data());
 
     const auto corners =
         std::to_array<float>({-1, -1, 0, 0, 0, 1, -1, 0, 1, 0, -1, 1, 0, 0, 1, 1, 1, 0, 1, 1});
@@ -386,35 +412,15 @@ TEST_F(RhiVulkanStatic, MatchesAuthoredGlass) {
         glVertexArrayAttribBinding(array, slot, 0);
     }
 
-    auto pane = material("pane");
-    pane->alpha_mode = StaticAlphaMode::Blend;
-    pane->base_color = {.4, .8, .6, .6};
-    auto optical = std::make_shared<StaticMaterial>(*pane);
-    optical->identity = "optical";
-    optical->base_color[3] = 1;
-    optical->glass = StaticGlassVolume{.transmission = .8,
-                                       .thickness = .2,
-                                       .attenuation_distance = .5,
-                                       .attenuation_color = {.9, .7, .5}};
-    map(*optical, StaticTextureRole::Transmission) =
-        checks("transmission", {255, 0, 0, 255}, {90, 0, 0, 255});
-    const auto mesh = pyramid("shape");
-    const auto given = snapshot({place(mesh, material("solid"), at(-3)),
-                                 place(mesh, pane, at(-.5)),
-                                 place(mesh, optical, at(1.5, -4, {-1, 1, 1}))});
-    const auto stats = render(given);
-    EXPECT_EQ(stats.draws, 1u);
-    EXPECT_EQ(stats.glass.draws, 2u);
-
     Camera camera{glm::vec3(0, 0, 100)};
     RenderContext context;
-    context.registry = &lit;
+    context.registry = &registry;
     context.camera = &camera;
     context.screen_width = context.internal_width = wide;
     context.screen_height = context.internal_height = high;
     context.projection = glm::make_mat4(view().projection().data());
     context.prev_view_proj = context.projection;
-    context.fullscreen = Resources::fullscreen_inputs(lit, array);
+    context.fullscreen = Resources::fullscreen_inputs(registry, array);
     context.motion_vectors = RenderProbe::Texture(context, "motion_vectors", motion);
     GlassOitPass glass;
     ASSERT_TRUE(glass.prewarm(context, LUMINUMBRA_SOURCE_ROOT));

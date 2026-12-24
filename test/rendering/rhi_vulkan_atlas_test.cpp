@@ -74,7 +74,6 @@ protected:
                 rgba_};
     }
 
-    RenderResourceRegistry resources;
     TreeBakeMaterials materials_;
     std::vector<glm::mat4> views_;
     std::vector<Vertex> trunk_, branch_, leaves_;
@@ -84,11 +83,11 @@ protected:
 
 TEST_F(VulkanAtlas, BakesEveryViewLikeOpenGl) {
     image_tolerance = 1.5f / 255;
-    const auto inputs = Rhi::atlas_inputs(resources, materials_);
+    const auto inputs = Rhi::atlas_inputs(registry, materials_);
     lockstep([&] {
         std::string error;
         const auto baked =
-            Rhi::current_device().graphics().bake_atlas(command(resources, inputs), error);
+            Rhi::current_device().graphics().bake_atlas(command(registry, inputs), error);
         EXPECT_TRUE(baked) << error;
     });
     // Each tile shows its own view of the tree.
@@ -106,10 +105,10 @@ TEST_F(VulkanAtlas, BakesEveryViewLikeOpenGl) {
 
 TEST_F(VulkanAtlas, RefusesTheSameCommands) {
     expect_accepted = false;
-    const auto inputs = Rhi::atlas_inputs(resources, materials_);
+    const auto inputs = Rhi::atlas_inputs(registry, materials_);
     const auto refuse = [&](const char* what, const auto& spoil) {
         SCOPED_TRACE(what);
-        auto bad = command(resources, inputs);
+        auto bad = command(registry, inputs);
         spoil(bad);
         lockstep([&] {
             std::string error;
