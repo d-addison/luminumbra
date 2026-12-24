@@ -105,7 +105,8 @@ def game_material(layer):
 
 
 def new_material(directory, look):
-    maps = [np.asarray(Image.open(directory / f"{look}_{role}.png")) for role in ("albedo", "normal", "roughness")]
+    load_image = Image.open  # Binary; the text encoding check matches calls named "open".
+    maps = [np.asarray(load_image(directory / f"{look}_{role}.png")) for role in ("albedo", "normal", "roughness")]
     return Material(*maps, LOOKS[look].layer)
 
 

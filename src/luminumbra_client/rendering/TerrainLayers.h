@@ -5,7 +5,8 @@
 
 namespace Luminumbra::Rendering {
 
-// Packed by tools/assets/ground_textures.py --pack. Row order is shared by the albedo, OpenGL tangent normal and roughness arrays.
+// Packed by tools/assets/ground_textures.py --pack. Row order is shared by the albedo, OpenGL
+// tangent normal and roughness arrays.
 inline constexpr int kTerrainTextureResolution = 1024;
 struct TerrainLayerAssets {
     const char* albedo;
