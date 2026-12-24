@@ -133,10 +133,9 @@ AudioGraphResources HeadlessAudioHarness::Resources() const {
     // Every voice is a node. Bed envelopes, spatial delays, room, groups and endpoint own
     // separate nodes.
     const auto nodes = voices + graph.m_ambientBeds.size() + graph.m_spatialVoices.size() +
-                       (graph.m_engine != nullptr) +
-                       (graph.m_reverbNode != nullptr) + (graph.m_sfxGroup != nullptr) +
-                       (graph.m_ambientGroup != nullptr) + (graph.m_uiGroup != nullptr) +
-                       (graph.m_eventsGroup != nullptr);
+                       (graph.m_engine != nullptr) + (graph.m_reverbNode != nullptr) +
+                       (graph.m_sfxGroup != nullptr) + (graph.m_ambientGroup != nullptr) +
+                       (graph.m_uiGroup != nullptr) + (graph.m_eventsGroup != nullptr);
     return {voices,
             nodes,
             m_files.files.load(),
