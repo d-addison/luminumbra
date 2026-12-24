@@ -621,7 +621,7 @@ class ContainmentLinkClosureTests(unittest.TestCase):
                 self.assertIn('MissingContent::Optional', (ROOT / source).read_text(encoding='utf-8'))
         native = (ROOT / 'test/rendering/render_configuration_test.cpp').read_text(encoding='utf-8')
         self.assertIn('optional_capture_inputs(content);', native)
-        for path in ('game-assets/tree-small-02/1.0.0/data/models/trees/staged.lmesh',
+        for path in ('game-assets/example/1.0.0/data/models/trees/staged.lmesh',
                      'data/models/creatures/grovestrider/grovestrider.lmesh',
                      'assets/audio/sfx/ui/button_click.mp3',
                      'worlds/saves/optional/missing.json'):

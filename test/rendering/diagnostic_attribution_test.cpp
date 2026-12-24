@@ -1741,8 +1741,7 @@ TEST_F(UnavailableImpostorGl, UnavailableProducerProgramFailsAnAttachedCapture) 
     input.tree_impostor_radius = 1;
     for (const bool queued : {false, true}) {
         if (queued) {
-            ASSERT_NE(AddMesh("game-assets/tree-small-02/diagnostic-leaf.lmesh", position),
-                      nullptr);
+            ASSERT_NE(AddMesh(TreeMeshPrefix() + "diagnostic-leaf.lmesh", position), nullptr);
         }
         for (const auto mode : {FarWorldMode::Legacy, FarWorldMode::Ladder}) {
             table_.clear();

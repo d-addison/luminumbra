@@ -794,6 +794,7 @@ target_link_libraries(audio_manager_test_support PUBLIC
 # Link the client library: Mesh now uploads through the RHI scene geometry.
 add_executable(world_content_kit_test
     rendering/canopy_test.cpp
+    rendering/generated_trees_test.cpp
     client/world_content_kit_test.cpp
     audio/part_audio_test.cpp
     support/AllocationScope.cpp)
@@ -1439,7 +1440,7 @@ luminumbra_pin_fp_determinism(world_anomaly_sweep_test)
 # draw-call / triangle counts) at a pinned 16k-tree load over the pure TreeLod.h
 # selection + the GBufferPass batching model, emits forest_perf_budget.json, and
 # RED-fails the geometry budget at today's load (impostors flip it green in ).
-# Links luminumbra_common for DeterministicMath + nlohmann_json (no world/GL).
+# Uses no world and no GL context.
 add_executable(forest_perf_budget_test
     rendering/forest_perf_budget_test.cpp
 )
@@ -1451,12 +1452,14 @@ target_compile_definitions(forest_perf_budget_test PRIVATE
 
 target_include_directories(forest_perf_budget_test PRIVATE
 ../src
+../src/luminumbra_client
 ../src/luminumbra_common
 )
 
+# The client library supplies the generated trees; the harness still needs no GL context.
 target_link_libraries(forest_perf_budget_test PRIVATE
     gtest_main
-    luminumbra_common
+    luminumbra_client
 )
 
 # GL-free regression coverage for the foliage surface-grid cache prune: the

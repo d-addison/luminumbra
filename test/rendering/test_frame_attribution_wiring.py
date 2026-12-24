@@ -5855,7 +5855,7 @@ class TreeImpostorCoverageWiringTest(unittest.TestCase):
             consumer = block(source, marker)
             # Both consumers render through the validating RenderAtlas with the
             # pipeline's own tree materials.
-            self.assertIn("RenderAtlas(rootDir, TreeMaterials(rp), grid)", consumer)
+            self.assertIn("RenderAtlas(rootDir, TreeMaterials(rp), grid, rp.canopy())", consumer)
             self.assertIn("if (!ra.ok)", consumer)
             self.assertNotIn("glGetTexImage", consumer)
         materials = block(source, "TreeBakeMaterials TreeMaterials(const RenderPipeline& rp)")

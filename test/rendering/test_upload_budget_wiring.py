@@ -418,7 +418,7 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("atlas.selection.Begin();", draw)
         self.assertIn("atlas.selection.Finish()", draw)
         cache = body(source, "void GBufferPass::build_static_prop_cache(")
-        self.assertIn('cp.authoredTree = bp.starts_with("game-assets/tree-small-02/");', cache)
+        self.assertIn('cp.authoredTree = bp.starts_with(TreeMeshPrefix());', cache)
         self.assertIn("m_staticPropIndexValid = false;", cache)
         bounds = body(source, "StaticPropSpatialIndex BuildStaticPropSpatialIndex(")
         self.assertIn("item.lodBounds[3].Include(item.lodBounds[2]);", bounds)

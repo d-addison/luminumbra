@@ -161,32 +161,36 @@ Canopy Canopy::Compile(std::string_view document,
         Require(levels.at(i).at("mesh_sha256") == Sha256(bytes),
                 "mesh digest LOD" + std::to_string(i));
     }
+    tree.MeasureQuad();
+    return tree;
+} catch (const Json::exception& e) {
+    throw std::invalid_argument(e.what());
+}
+
+void Canopy::MeasureQuad() {
     // A shared quad must cover every LOD0 projection. Project the same
     // vertices and camera bases as the baker once, retaining one extra
     // texel for bilinear filtering. The sphere remains the culling bound.
     glm::vec2 extent(0);
-    for (int j = 0; j < tree.grid.gridResolution; ++j) {
-        for (int i = 0; i < tree.grid.gridResolution; ++i) {
-            const auto d = OctaTileDirection(i, j, tree.grid);
+    for (int j = 0; j < grid.gridResolution; ++j) {
+        for (int i = 0; i < grid.gridResolution; ++i) {
+            const auto d = OctaTileDirection(i, j, grid);
             const glm::vec3 view(d.x, d.y, d.z);
             const auto basis = OctaTileUp(d);
             const glm::vec3 axis(basis.x, basis.y, basis.z);
             const auto right = glm::normalize(glm::cross(axis, view));
             const auto up = glm::cross(view, right);
-            for (const auto& mesh : tree.meshes.front()) {
+            for (const auto& mesh : meshes.front()) {
                 for (const auto& vertex : mesh.vertices) {
-                    const auto offset = vertex.pos - tree.center;
+                    const auto offset = vertex.pos - center;
                     const glm::vec2 projected(glm::dot(offset, right), glm::dot(offset, up));
                     extent = glm::max(extent, glm::abs(projected));
                 }
             }
         }
     }
-    tree.quadExtent = glm::min(
-        glm::vec2(1), extent / tree.radius + 2.f / static_cast<float>(tree.grid.tileResolution));
-    return tree;
-} catch (const Json::exception& e) {
-    throw std::invalid_argument(e.what());
+    quadExtent =
+        glm::min(glm::vec2(1), extent / radius + 2.f / static_cast<float>(grid.tileResolution));
 }
 
 void Canopy::CheckLevels() const {
@@ -246,10 +250,16 @@ void Canopy::CheckLevels() const {
 }
 
 double Canopy::CheckViews(std::span<const std::uint8_t> rgba, std::size_t level) const {
+    return CheckViews(rgba, level, reference);
+}
+
+double Canopy::CheckViews(std::span<const std::uint8_t> rgba,
+                          std::size_t level,
+                          std::span<const std::uint8_t> expectedAlpha) const {
     const int width = grid.gridResolution * grid.tileResolution;
     const auto coverage = MeasureImpostorCoverage(rgba, width, width, grid.gridResolution);
     Require(coverage.usable(), coverage.status());
-    Require(level < triangles.size() && reference.size() == rgba.size() / 4, "view dimensions");
+    Require(level < triangles.size() && expectedAlpha.size() == rgba.size() / 4, "view dimensions");
     const auto side = static_cast<std::size_t>(width);
     const auto tile = static_cast<std::size_t>(grid.tileResolution);
     double worst = 1;
@@ -260,11 +270,11 @@ double Canopy::CheckViews(std::span<const std::uint8_t> rgba, std::size_t level)
                 for (std::size_t u = 0; u < tile; ++u) {
                     const auto at = (y + v) * side + x + u;
                     const bool sample = rgba[at * 4 + 3] >= 128;
-                    const bool expected = reference[at] >= 128;
+                    const bool expected = expectedAlpha[at] >= 128;
                     combined += sample || expected;
                     intersection += sample && expected;
-                    vertical += sample && reference[(y + tile - 1 - v) * side + x + u] >= 128;
-                    horizontal += sample && reference[(y + v) * side + x + tile - 1 - u] >= 128;
+                    vertical += sample && expectedAlpha[(y + tile - 1 - v) * side + x + u] >= 128;
+                    horizontal += sample && expectedAlpha[(y + v) * side + x + tile - 1 - u] >= 128;
                 }
             }
             const double iou = static_cast<double>(intersection) / static_cast<double>(combined);

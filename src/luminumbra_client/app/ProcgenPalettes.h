@@ -61,17 +61,12 @@ struct ProcgenPlantState {
     }
 
     // Instanced palette entry counts (each palette builds once per world load; 0 = not built).
-    int treePaletteCount = 0;
+    int treePaletteCount = 0; // placement slots, not variants: the renderer owns those
     int rockPaletteCount = 0;
     int bushPaletteCount = 0;
     std::vector<float> rockTops;
     std::vector<float> bushTops;
 };
-
-// Instanced-mesh material-key suffixes the palette builders register bark/leaf
-// submeshes under (the scatter consume code appends them to "procgen://tree_N").
-inline const char* const kBarkMatKey = "_bark";
-inline const char* const kLeafMatKey = "_leaf";
 
 // Build the decoration cache on the CPU. RebakeAllPlants owns the single upload.
 void BakeProcgenPlants(ProcgenPlantState& state);
@@ -106,11 +101,8 @@ void BakeCombustibleMarkers(Luminumbra::Rendering::PlantProcgenPass* pp,
                             entt::registry& reg,
                             Luminumbra::Systems::SHIELD_WorldSystem* ws);
 
-// Build the procedural tree / rock / bush palettes into the instanced
+// Build the procedural rock / bush palettes into the instanced
 // static-mesh cache (each builds once; the counts land in `state`).
-void BuildProcgenTreePalette(ProcgenPlantState& state,
-                             Luminumbra::Rendering::RenderPipeline& rp,
-                             const glm::vec3& sunDir);
 void BuildProcgenRockPalette(ProcgenPlantState& state, Luminumbra::Rendering::RenderPipeline& rp);
 void BuildProcgenBushPalette(ProcgenPlantState& state, Luminumbra::Rendering::RenderPipeline& rp);
 
