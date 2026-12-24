@@ -10,6 +10,7 @@
 // synthetic callbacks (no GL, no world system, no entt).
 
 #include "WorldDressing.h"
+#include "core/TimelapseVista.h"
 #include "luminumbra_common/core/IntegerPrimitives.h"
 #include "rendering/LandmarkVolumes.h"
 
@@ -231,6 +232,66 @@ TEST(WorldDressing, LocalSupportFilterPreservesTheHorizonScatterStream) {
     ASSERT_FALSE(local.trees.empty());
     for (const auto& t : local.trees)
         EXPECT_NEAR(callbacks.density_at(t.position.x, t.position.y, t.position.z), 0, 0.00001f);
+}
+
+// The release capture looks over the grove from behind spawn. A tree beside that
+// camera hid the sky and failed the night checks of the first v0.3.3 candidate.
+TEST(WorldDressing, NoTreeStandsBesideTheGroveCamera) {
+    const auto callbacks = SyntheticCallbacks();
+    std::size_t near_camera_before = 0;
+    for (int i = 0; i < 16; ++i) {
+        auto params = SyntheticParams();
+        params.anchor_x = 8.0f + 16.0f * static_cast<float>(i);
+        const auto camera = Luminumbra::TimelapseVista::GroveFraming(
+                                glm::vec3(params.anchor_x, 0.0f, params.anchor_z))
+                                .position;
+        const auto near_camera = [&](const auto& tree) {
+            return std::hypot(tree.position.x - camera.x, tree.position.z - camera.z) < 16.0f;
+        };
+        const auto cleared = ComputeWorldDressing(params, callbacks);
+        EXPECT_TRUE(std::ranges::none_of(cleared.trees, near_camera));
+        params.spawn_clear_overlook_m = 0.0f;
+        const auto round = ComputeWorldDressing(params, callbacks);
+        near_camera_before +=
+            static_cast<std::size_t>(std::ranges::count_if(round.trees, near_camera));
+    }
+    EXPECT_GT(near_camera_before, 0u);
+}
+
+// The spawn search does not know about trees. Without the clearing a crown can
+// fill the first view. Every other placement must stay where it was.
+TEST(WorldDressing, NoTreeStandsInTheSpawnClearing) {
+    const auto callbacks = SyntheticCallbacks();
+    std::size_t removed = 0;
+    for (int i = 0; i < 16; ++i) {
+        auto params = SyntheticParams();
+        params.anchor_x = 8.0f + 16.0f * static_cast<float>(i);
+        const auto cleared = ComputeWorldDressing(params, callbacks);
+        params.spawn_clear_radius_m = 0.0f;
+        const auto all = ComputeWorldDressing(params, callbacks);
+
+        std::size_t next = 0;
+        for (const auto& tree : all.trees) {
+            const float dz = tree.position.z - params.anchor_z;
+            const float from_strip = dz - std::clamp(dz, 0.0f, 20.0f);
+            if (std::hypot(tree.position.x - params.anchor_x, from_strip) < 16.0f) {
+                ++removed;
+                continue;
+            }
+            ASSERT_LT(next, cleared.trees.size());
+            EXPECT_EQ(cleared.trees[next].position, tree.position);
+            EXPECT_EQ(cleared.trees[next].rotation, tree.rotation);
+            ++next;
+        }
+        EXPECT_EQ(cleared.trees.size(), next);
+
+        auto cleared_others = cleared;
+        auto all_others = all;
+        cleared_others.trees.clear();
+        all_others.trees.clear();
+        EXPECT_EQ(HashPlacements(cleared_others), HashPlacements(all_others));
+    }
+    EXPECT_GT(removed, 0u);
 }
 
 // Same params + same callbacks twice -> byte-identical placement stream (hash

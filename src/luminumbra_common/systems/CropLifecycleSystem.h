@@ -32,8 +32,9 @@
 #include "../components/PollinationComponents.h"
 #include "../core/DeterministicMath.h"
 #include "../core/DeterministicRng.h"
-#include "FarmingSystem.h"     // PlantSeed
-#include "PlantGrowthSystem.h" // StageThreshold, Comp alias
+#include "../core/PhaseScheduler.h" // ExecutionTrace
+#include "FarmingSystem.h"          // PlantSeed
+#include "PlantGrowthSystem.h"      // StageThreshold, Comp alias
 
 #include "RegionConsumerGate.h"
 #include "RegionalPlantTicks.h"
@@ -130,7 +131,8 @@ inline CropLifecycleStats RunCropLifecycle(entt::registry& reg,
                                            const IdentityAllocator& allocate_identity,
                                            ::Luminumbra::world::ActiveRegionLedger* allocator,
                                            Scratch& scratch,
-                                           std::uint32_t remaining = 0) {
+                                           std::uint32_t remaining = 0,
+                                           ::Luminumbra::ExecutionTrace* trace = nullptr) {
     namespace Comp = ::Luminumbra::Components;
     namespace dm = ::Luminumbra::DeterministicMath;
     CropLifecycleStats stats;
@@ -170,6 +172,13 @@ inline CropLifecycleStats RunCropLifecycle(entt::registry& reg,
         }
     };
 
+    // Observation only. A pass without participants does no work and leaves no record.
+    const auto record = [trace](const char* pass, bool runs) {
+        if (trace && runs)
+            trace->record("pass", "ecology.crops", pass);
+    };
+
+    record("crops.ripen", !ents.empty());
     for (auto e : ents) {
         auto& lc = view.get<Comp::CropLifecycleComponent>(e);
         auto& g = view.get<Comp::PlantGrowthComponent>(e);
@@ -246,6 +255,7 @@ inline CropLifecycleStats RunCropLifecycle(entt::registry& reg,
     }
 
     // Apply AFTER the read pass (no view invalidation mid-iteration).
+    record("crops.germinate", !births.empty());
     for (const auto& b : births) {
         // Candidate births allocate through the shared factory, in parent identity order;
         // each parent has one child (ordinal zero).
@@ -282,6 +292,7 @@ inline CropLifecycleStats RunCropLifecycle(entt::registry& reg,
             child); // children feed on soil too (FarmingSystem opt-in parity)
         complete_senescence(b.parent, b.ripe_ticks);
     }
+    record("crops.remove", !deaths.empty());
     for (auto e : deaths)
         reg.destroy(e);
     return stats;
@@ -310,7 +321,10 @@ RunCropLifecycleOnTick(entt::registry& reg,
                        std::uint64_t tick,
                        std::uint64_t world_seed,
                        const ::Luminumbra::world::RegionConsumerGate& gate,
-                       ::Luminumbra::world::ActiveRegionLedger& allocator) {
+                       ::Luminumbra::world::ActiveRegionLedger& allocator,
+                       ::Luminumbra::ExecutionTrace* trace = nullptr) {
+    if (trace)
+        trace->record("pass", "ecology.crops", "crops.collect");
     const auto participants = crop_detail::Collect(reg, gate, &allocator);
     crop_detail::Scratch scratch;
     return crop_detail::RunCropLifecycle(reg,
@@ -320,7 +334,9 @@ RunCropLifecycleOnTick(entt::registry& reg,
                                          gate,
                                          LegacyPlantIdentityAllocator{},
                                          &allocator,
-                                         scratch);
+                                         scratch,
+                                         0,
+                                         trace);
 }
 
 namespace crop_detail {
@@ -331,22 +347,32 @@ inline CropLifecycleStats RunRegional(entt::registry& reg,
                                       std::uint64_t world_seed,
                                       const ::Luminumbra::world::RegionConsumerGate& gate,
                                       const IdentityAllocator& allocate_identity,
-                                      ::Luminumbra::world::ActiveRegionLedger* allocator) {
+                                      ::Luminumbra::world::ActiveRegionLedger* allocator,
+                                      ::Luminumbra::ExecutionTrace* trace = nullptr) {
+    if (trace)
+        trace->record("pass", "ecology.crops", "crops.collect");
     const auto participants = Collect(reg, gate, allocator);
     plant_elapsed_detail::RegionalPlantTicks schedule(reg, participants, gate, due_tick);
     CropLifecycleStats total;
     Scratch scratch;
-    schedule.Run([&](std::span<const entt::entity> active,
-                     std::uint64_t tick,
-                     std::uint32_t remaining) {
-        const auto stats = RunCropLifecycle(
-            reg, active, tick, world_seed, gate, allocate_identity, allocator, scratch, remaining);
-        plant_elapsed_detail::AddCount(total.ripening, stats.ripening);
-        plant_elapsed_detail::AddCount(total.reseeded, stats.reseeded);
-        plant_elapsed_detail::AddCount(total.reset, stats.reset);
-        plant_elapsed_detail::AddCount(total.died, stats.died);
-        total.identity_exhausted |= stats.identity_exhausted;
-    });
+    schedule.Run(
+        [&](std::span<const entt::entity> active, std::uint64_t tick, std::uint32_t remaining) {
+            const auto stats = RunCropLifecycle(reg,
+                                                active,
+                                                tick,
+                                                world_seed,
+                                                gate,
+                                                allocate_identity,
+                                                allocator,
+                                                scratch,
+                                                remaining,
+                                                trace);
+            plant_elapsed_detail::AddCount(total.ripening, stats.ripening);
+            plant_elapsed_detail::AddCount(total.reseeded, stats.reseeded);
+            plant_elapsed_detail::AddCount(total.reset, stats.reset);
+            plant_elapsed_detail::AddCount(total.died, stats.died);
+            total.identity_exhausted |= stats.identity_exhausted;
+        });
     return total;
 }
 
@@ -374,9 +400,10 @@ RunCropLifecycleRegional(entt::registry& reg,
                          std::uint64_t due_tick,
                          const ::Luminumbra::world::RegionConsumerGate& gate,
                          std::uint64_t world_seed,
-                         ::Luminumbra::world::ActiveRegionLedger& allocator) {
+                         ::Luminumbra::world::ActiveRegionLedger& allocator,
+                         ::Luminumbra::ExecutionTrace* trace = nullptr) {
     return crop_detail::RunRegional(
-        reg, due_tick, world_seed, gate, LegacyPlantIdentityAllocator{}, &allocator);
+        reg, due_tick, world_seed, gate, LegacyPlantIdentityAllocator{}, &allocator, trace);
 }
 
 } // namespace luminumbra::foliage

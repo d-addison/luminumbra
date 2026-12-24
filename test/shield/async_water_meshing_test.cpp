@@ -4871,4 +4871,32 @@ TEST(AsyncWaterMeshing, DisabledColumnSourceClearsRemoteOwnerAndRejectsPendingWa
     }
 }
 
+TEST(AsyncWaterMeshing, SourcelessMultiLayerColumnDoesNotRevisitOwnersRegardlessOfPendingLayer) {
+    JobSystem jobs;
+    jobs.startup(1);
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.base_amplitude = 0.0f;
+    params.height_offset = -64.0f;
+    params.caves_enabled = false;
+    SHIELD_WorldSystem world(&jobs, nullptr, params, 1337);
+    WaterSystem water(&jobs, &world);
+    water.SetBootPaused(true);
+    world.SetWaterSystem(&water);
+    auto lower = std::make_shared<Chunk>(IVec3(0, 0, 0));
+    auto upper = std::make_shared<Chunk>(IVec3(0, 1, 0));
+    for (const auto& chunk : {lower, upper}) {
+        world.GenerateChunkData(*chunk);
+        chunk->current_lod.store(0);
+        chunk->set_state(ChunkState::Ready);
+        ASSERT_TRUE(world.adopt_streamed_chunk(chunk));
+    }
+    const auto work_before = world.water_column_mesh_work();
+    water.retain_mesh_invalidation(upper->get_id());
+    entt::registry registry;
+    world.update(registry, std::vector<Vec3>{}, nullptr, false);
+    world.wait_for_streaming_jobs();
+    EXPECT_EQ(world.water_column_mesh_work().owner_visits, work_before.owner_visits);
+    EXPECT_TRUE(water.mesh_invalidations().empty());
+}
+
 } // namespace

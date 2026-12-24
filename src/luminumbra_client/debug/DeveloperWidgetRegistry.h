@@ -119,6 +119,7 @@ struct WidgetDef {
     // Optional search index for a service whose schema changes with the selected asset.
     std::function<const std::vector<UI::Parameter>*()> current_fields = {};
     // Screen presentation. IDs refer to the document, never to retained DOM pointers.
+    std::string document_url;
     std::string first_focus;
     std::string back;
     std::vector<std::string> elements;

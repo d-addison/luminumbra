@@ -9,6 +9,13 @@
 #include <stdexcept>
 
 namespace Luminumbra::Client {
+namespace {
+AudioModel::BiomeReverbParams WeatherReverb(float wet, float dry, float decay, float shift) {
+    return {std::clamp(wet + shift * kAtmosphereReverbWetBoost, 0.0f, 1.0f),
+            std::clamp(dry - shift * kAtmosphereReverbWetBoost, 0.0f, 1.0f),
+            std::max(0.0f, decay + shift * kAtmosphereReverbDecayBoost)};
+}
+} // namespace
 
 EnvironmentalAudioSystem::EnvironmentalAudioSystem(MiniaudioManager* audioManager)
     : m_audioManager(audioManager) {
@@ -157,8 +164,8 @@ void EnvironmentalAudioSystem::ApplyBiomeReverb(const std::string& preset,
                                                 float decay) {
     // Idempotent: skip when the active profile already matches (avoids churning
     // the audio backend every Update tick while the listener stays in a biome).
-    if (m_biomeReverb.applied && m_biomeReverb.preset == preset && m_biomeReverb.wet == wet &&
-        m_biomeReverb.dry == dry && m_biomeReverb.decay == decay) {
+    if (!m_useAcousticReverb && m_biomeReverb.applied && m_biomeReverb.preset == preset &&
+        m_biomeReverb.wet == wet && m_biomeReverb.dry == dry && m_biomeReverb.decay == decay) {
         return;
     }
     m_biomeReverb.applied = true;
@@ -167,9 +174,8 @@ void EnvironmentalAudioSystem::ApplyBiomeReverb(const std::string& preset,
     m_biomeReverb.dry = dry;
     m_biomeReverb.decay = decay;
     ++m_biomeReverb.apply_count;
-    if (m_audioManager) {
-        m_audioManager->SetGlobalReverb(wet, dry, decay);
-    }
+    m_useAcousticReverb = false;
+    PublishReverb();
     LUMINUMBRA_CORE_INFO(
         "Biome reverb applied: preset={} wet={} dry={} decay={}", preset, wet, dry, decay);
 }
@@ -214,9 +220,10 @@ AtmosphereAudioState EnvironmentalAudioSystem::ComputeAtmosphere(const glm::vec3
     // weather, not just wind) and bounded so it cannot invert the dry/wet mix.
     const float shift = rain01;
     state.reverb_weather_shift = shift;
-    state.reverb_wet = std::clamp(biomeWet + shift * kAtmosphereReverbWetBoost, 0.0f, 1.0f);
-    state.reverb_dry = std::clamp(biomeDry - shift * kAtmosphereReverbWetBoost, 0.0f, 1.0f);
-    state.reverb_decay = std::max(0.0f, biomeDecay + shift * kAtmosphereReverbDecayBoost);
+    const auto room = WeatherReverb(biomeWet, biomeDry, biomeDecay, shift);
+    state.reverb_wet = room.wet;
+    state.reverb_dry = room.dry;
+    state.reverb_decay = room.decay;
     return state;
 }
 
@@ -300,8 +307,7 @@ void EnvironmentalAudioSystem::ApplyAtmosphere() {
         return;
     m_playbackRevision = m_audioManager->PlaybackRevision();
     m_audioManager->SetWindParameters(m_weatherState.windDirection, m_atmosphere.wind.volume);
-    m_audioManager->SetGlobalReverb(
-        m_atmosphere.reverb_wet, m_atmosphere.reverb_dry, m_atmosphere.reverb_decay);
+    PublishReverb();
     m_audioManager->SetAmbientBedTarget(m_windSoundEvent, m_atmosphere.wind.volume);
     m_audioManager->SetAmbientBedTarget(m_rainSoundEvent,
                                         m_atmosphere.rain.present ? m_atmosphere.rain.volume : 0.f);
@@ -404,7 +410,7 @@ void EnvironmentalAudioSystem::ApplyReverbParameters(
     const std::string preset = (params.from_override && !params.override_label.empty())
                                    ? params.override_label
                                    : std::string("estimated_acoustics");
-    const bool unchanged = m_biomeReverb.applied && m_biomeReverb.preset == preset &&
+    const bool unchanged = m_useAcousticReverb && m_biomeReverb.preset == preset &&
                            m_biomeReverb.wet == params.wet && m_biomeReverb.dry == params.dry &&
                            m_biomeReverb.decay == params.decay &&
                            m_acousticReverb.rt60_bands == params.rt60_bands &&
@@ -416,6 +422,7 @@ void EnvironmentalAudioSystem::ApplyReverbParameters(
         return;
     }
 
+    m_useAcousticReverb = true;
     m_acousticReverb = params;
     m_biomeReverb.applied = true;
     m_biomeReverb.preset = preset;
@@ -424,16 +431,28 @@ void EnvironmentalAudioSystem::ApplyReverbParameters(
     m_biomeReverb.decay = params.decay;
     ++m_biomeReverb.apply_count;
 
-    if (m_audioManager) {
-        Audio::AcousticReverbParameters effective = params;
-        if (m_atmosphere.applied) {
-            const float shift = m_atmosphere.reverb_weather_shift;
-            effective.wet = std::clamp(params.wet + shift * kAtmosphereReverbWetBoost, 0.0f, 1.0f);
-            effective.dry = std::clamp(params.dry - shift * kAtmosphereReverbWetBoost, 0.0f, 1.0f);
-            effective.decay = std::max(0.0f, params.decay + shift * kAtmosphereReverbDecayBoost);
-        }
-        m_audioManager->SetGlobalReverb(effective);
+    PublishReverb();
+}
+
+void EnvironmentalAudioSystem::PublishReverb() {
+    if (!m_audioManager)
+        return;
+
+    // Always start from the unshifted room, whichever input changed last.
+    const float shift = m_atmosphere.reverb_weather_shift;
+    const auto room =
+        WeatherReverb(m_biomeReverb.wet, m_biomeReverb.dry, m_biomeReverb.decay, shift);
+    if (!m_useAcousticReverb) {
+        m_audioManager->SetGlobalReverb(room.wet, room.dry, room.decay);
+        return;
     }
+    auto effective = m_acousticReverb;
+    effective.wet = room.wet;
+    effective.dry = room.dry;
+    effective.decay = room.decay;
+    for (float& seconds : effective.rt60_bands)
+        seconds += shift * kAtmosphereReverbDecayBoost;
+    m_audioManager->SetGlobalReverb(effective);
 }
 
 Audio::AcousticReverbParameters

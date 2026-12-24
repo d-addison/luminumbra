@@ -116,7 +116,7 @@ namespace detail {
     return static_cast<float>(hash >> 8u) * (1.0f / 16777216.0f);
 }
 
-[[nodiscard]] constexpr float SanitizeNonNegative(float value, float ceiling) noexcept {
+[[nodiscard]] inline float SanitizeNonNegative(float value, float ceiling) noexcept {
     if (!std::isfinite(value) || value <= 0.0f) {
         return 0.0f;
     }

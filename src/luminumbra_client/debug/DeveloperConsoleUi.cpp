@@ -221,7 +221,7 @@ void DeveloperConsole::Draw(DeveloperFrameAdapter& frame) {
                     const std::string_view prefix(data->Buf,
                                                   static_cast<std::size_t>(data->CursorPos));
                     ApplyCommandCompletion(
-                        data, prefix, console->m_commands.Complete(prefix), *console->m_log);
+                        data, prefix, console->Complete(prefix), *console->m_log);
                     return 0;
                 }
                 const auto line = data->EventKey == ImGuiKey_UpArrow

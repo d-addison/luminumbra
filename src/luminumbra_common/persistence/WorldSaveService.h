@@ -1,4 +1,5 @@
 #pragma once
+#include "AuthorityContributor.h"
 #include "FarOverlaySave.h"
 #include "SaveWorkCounts.h"
 
@@ -115,6 +116,9 @@ struct AuthorityRuntimeHashes {
     // legacy composite hashes byte-identical.
     std::string trace_fields;
     std::string destruction{};
+    // Additional canonical state. Contributors must outlive the capture. The legacy
+    // clock is already represented in ecology and must not be registered here.
+    AuthorityContributorRegistry contributors{};
 };
 
 // Each legacy consumer selects its own quantity from the same immutable observation.

@@ -7,6 +7,7 @@
 #include <string_view>
 #include <vector>
 
+#include <glm/mat4x4.hpp>
 #include <glm/vec2.hpp>
 
 namespace Luminumbra::Rendering::Motion {
@@ -78,6 +79,8 @@ struct FrameScript {
     glm::ivec2 output_size{40, 24};
     std::optional<HistoryReset> reset;
     std::vector<Layer> layers;
+    // Current clip coordinates to previous clip coordinates, as in TAAU.
+    glm::mat4 previous_clip{1.0f};
 };
 
 using Script = std::array<FrameScript, kFrameCount>;
@@ -98,6 +101,10 @@ struct ReferenceFrame {
     glm::ivec2 size;
     std::optional<HistoryReset> reset;
     std::vector<Pixel> pixels;
+    glm::mat4 previous_clip{1.0f};
+
+    glm::ivec2 previous_pixel(glm::ivec2 p) const;
+    bool depth_matches(glm::ivec2 p, int previous_depth) const;
 
     bool contains(glm::ivec2 p) const {
         return p.x >= 0 && p.x < size.x && p.y >= 0 && p.y < size.y;

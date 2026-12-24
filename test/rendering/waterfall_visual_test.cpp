@@ -729,9 +729,15 @@ LiveWaterRun RunLiveWaterScenario(const std::string& root) {
                     continue;
                 if (world->live_water_surface_at(px, pz) >
                     world->GetTerrainHeightAt(px, pz) + 0.10f) {
-                    cx = px;
-                    cz = pz;
-                    r.found = true;
+                    WaterfallSite candidate;
+                    candidate.crest = glm::vec3(px, world->GetTerrainHeightAt(px, pz), pz);
+                    candidate.foot = candidate.crest - glm::vec3(0.0f, 4.0f, 0.0f);
+                    candidate.drop_height = 4.0f;
+                    if (Luminumbra::Rendering::LiveWaterFactorAt(*world, candidate) > 0.5f) {
+                        cx = px;
+                        cz = pz;
+                        r.found = true;
+                    }
                 }
             }
         }

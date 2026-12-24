@@ -1,6 +1,7 @@
 #include "../performance/shieldrt_gl_harness.h"
 #include "core/IsolationConfig.h"
 #include "rendering/Camera.h"
+#include "rendering/MotionFixtures.h"
 #include "rendering/PassShaderLayouts.h"
 #include "rendering/passes/LightingPass.h"
 #include "rendering/passes/PostPass.h"
@@ -12,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <gtest/gtest.h>
 #include <thread>
 
@@ -306,6 +308,88 @@ TEST_F(RhiDraw, TemporalHistoryAndReset) {
     ASSERT_FALSE(taau.history_valid());
     EXPECT_NE(accumulated, resolve("reset"));
     EXPECT_NE(first, accumulated);
+}
+
+TEST_F(RhiDraw, MovingOccluderMatchesReferenceMaskAndInvalidatedPlanesStayUnbound) {
+    taau.init_shader(LUMINUMBRA_SOURCE_ROOT);
+    taau.init(registry, w, h);
+    ctx.screen_width = w;
+    ctx.screen_height = h;
+    auto script = Motion::MakeScript({"occluder", Motion::Scene::Occluder});
+    // The camera moves back. Raw current and previous depths no longer match.
+    for (auto& layer : script[1].layers)
+        layer.depth /= 2;
+    script[1].previous_clip[2][2] = 2.0f;
+    const auto frames = Motion::Rasterize(script);
+    std::array<float, w * h> depths{};
+    std::array<glm::vec2, w * h> vectors{};
+    // Crop around the occluder's trailing edge, flipping top-down rows for GL.
+    const auto sample = [&](std::size_t frame, int x, int y) -> const Motion::Pixel& {
+        const auto& reference = frames[frame];
+        return reference.pixels.at(reference.index({8 + x, 4 + h - 1 - y}));
+    };
+    for (std::size_t frame = 0; frame < 2; ++frame) {
+        ctx.prev_view_proj = frames[frame].previous_clip;
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const auto i = static_cast<std::size_t>(y * w + x);
+                const auto& pixel = sample(frame, x, y);
+                depths[i] = static_cast<float>(pixel.depth) / 255.0f;
+                vectors[i] = pixel.motion;
+                // The checkerboard admits the previous grey through every
+                // neighbourhood clamp. Only rejection leaves a pixel unchanged.
+                const float checker = (x + y) % 2 == 0 ? 0.25f : 0.75f;
+                const float value = frame == 0 ? 0.5f : checker;
+                pixels[4 * i] = pixels[4 * i + 1] = pixels[4 * i + 2] = value;
+            }
+        }
+        glTextureSubImage2D(images[0], 0, 0, 0, w, h, GL_DEPTH_COMPONENT, GL_FLOAT, depths.data());
+        glTextureSubImage2D(images[3], 0, 0, 0, w, h, GL_RG, GL_FLOAT, vectors.data());
+        glTextureSubImage2D(color, 0, 0, 0, w, h, GL_RGBA, GL_FLOAT, pixels.data());
+        taau.execute(ctx);
+        ASSERT_TRUE(taau.history_valid());
+        std::array<float, w * h * 4> actual{};
+        glGetTextureImage(
+            color, 0, GL_RGBA, GL_FLOAT, static_cast<GLsizei>(sizeof(actual)), actual.data());
+        int rejected_count = 0;
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const auto i = static_cast<std::size_t>(y * w + x) * 4;
+                // Allow half-float rounding, well below the smallest blend.
+                const bool unchanged = std::abs(actual[i] - pixels[i]) < 0.001f;
+                EXPECT_EQ(unchanged, sample(frame, x, y).disoccluded)
+                    << frame << " at " << x << "," << y;
+                if (unchanged)
+                    ++rejected_count;
+            }
+        }
+        EXPECT_EQ(rejected_count, frame == 0 ? w * h : 8);
+    }
+
+    ctx.prev_view_proj = glm::mat4(1.0f);
+    ASSERT_TRUE(taau.prepare_replay(registry));
+    for (const auto plane : {HistoryResource::Depth, HistoryResource::Color}) {
+        const auto frozen = taau.history_state();
+        taau.execute(ctx);
+        ASSERT_TRUE(taau.history_valid());
+        taau.invalidate_history(plane, HistoryReset::Reuse);
+        EXPECT_FALSE(taau.history_valid());
+        EXPECT_EQ(taau.history_state().color.has_value(), plane != HistoryResource::Color);
+        EXPECT_EQ(taau.history_state().depth.has_value(), plane != HistoryResource::Depth);
+        rejected("stale frozen input", [&] { taau.execute(ctx, &frozen); });
+        taau.execute(ctx);
+        ASSERT_TRUE(taau.history_valid());
+        GLint bound_color = 0, bound_depth = 0;
+        glGetIntegeri_v(GL_TEXTURE_BINDING_2D, 1, &bound_color);
+        glGetIntegeri_v(GL_TEXTURE_BINDING_2D, 4, &bound_depth);
+        EXPECT_EQ(static_cast<GLuint>(bound_color), color);
+        EXPECT_EQ(static_cast<GLuint>(bound_depth), images[0]);
+    }
+    const auto* output = taau.history_state().write_index == 0 ? "taau_depth_0" : "taau_depth_1";
+    ASSERT_TRUE(registry.release(registry.texture(output)));
+    rejected("retired depth output", [&] { taau.execute(ctx); });
+    EXPECT_FALSE(taau.history_valid());
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 
 TEST_F(RhiDraw, LightingDepthDomeAndOverlays) {

@@ -509,7 +509,7 @@ class CacheRetentionTests(unittest.TestCase):
             ("ci", "linux", "500M", "400M"),
             ("asan", "asan-shard", "3G", "1500M"),
             ("ci", "diligent-rhi", "500M", "350M"),
-            ("windows-build", "windows-msvc", "4G", None),
+            ("windows-build", "windows-msvc", "20G", None),
             ("windows-build", "windows-ucrt64", "4G", None),
         ):
             with self.subTest(workflow=workflow, job=job):
@@ -518,6 +518,20 @@ class CacheRetentionTests(unittest.TestCase):
                 if save_cap:
                     self.assertEqual(job_cache_cap(text, job, "Clean compiler cache before saving"),
                                      ccache_size_bytes(save_cap))
+
+    def test_jobs_sharing_the_runner_msvc_cache_use_one_cap(self):
+        """ccache trims a shared directory to the cap of whichever job runs."""
+        caps = {}
+        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            text = path.read_text(encoding="utf-8")
+            if "\njobs:\n" not in text:
+                continue
+            for job in re.findall(r"(?m)^  ([\w-]+):$", text.split("\njobs:\n", 1)[1]):
+                body = job_text(text, job)
+                if body and "Luminumbra/ccache-msvc" in body:
+                    caps[path.stem, job] = job_cache_cap(text, job)
+        self.assertGreaterEqual(len(caps), 2, caps)
+        self.assertEqual(set(caps.values()), {ccache_size_bytes("20G")}, caps)
 
     def test_compiler_caps_retire_old_generations_only_when_reserved_caches_fit_budget(self):
         # The five hosted lanes; daily Windows keeps its caches on the runner's disk.
@@ -785,6 +799,16 @@ def compiler_cache_budget_violations(sources):
                 problems.append(f"{path}: {name}: cache save has no condition")
                 continue
             terms = set(condition_conjuncts(condition))
+            if path == ".github/workflows/windows-daily.yml" and "ccache" in step:
+                trusted_daily = (
+                    "(github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')"
+                )
+                trusted_branch = "(github.ref == 'refs/heads/devel' || github.ref == 'refs/heads/main')"
+                if trusted_daily not in terms or trusted_branch not in terms:
+                    problems.append(
+                        f"{path}: {name}: daily cache save is not gated to trusted schedule/dispatch on devel/main"
+                    )
+                continue
             required = {_PUSH_ONLY} if "ccache" in step else _NOT_PULL_REQUEST
             if not terms & required:
                 problems.append(f"{path}: {name}: cache save is not gated to "

@@ -13,6 +13,7 @@
 #include "ImpostorBake.h"
 #include "InProcessFlip.h" // Deterministic in-process FLIP image comparison.
 #include "Mesh.h"
+#include "MotionVectors.h"
 #include "PassShaderLayouts.h"
 #include "PixelIo.h"
 #include "RenderContext.h" // per-frame pass contract
@@ -20,6 +21,7 @@
 #include "RenderSystem.h"
 #include "RenderingDefaults.h"
 #include "SceneRenderScale.h"
+#include "ShadowCascadeSchedule.h"
 #include "SunLightModel.h" //  rendering: SunIrradiance (transmittance-coupled sun magnitude)
 #include "TerrainLayers.h"
 #include "TimeOfDayModel.h" // Pure time-of-day policy helpers.
@@ -116,6 +118,23 @@ namespace {
 constexpr size_t kMaxFreeChunkRenderSlots = 2048;
 constexpr size_t kMaxFreeWaterRenderSlots = 1024;
 constexpr int kTerrainFallbackTileSize = 32;
+
+// Dispatch, liveness and allocation must use the same declaration. Both G-buffer layouts
+// have the same stage order but only the authored layout has the extra surface attachment.
+struct FrameSchedule {
+    RenderGraph graph;
+    std::vector<std::string> order = graph.schedule();
+    RenderGraphPlan initial = graph.plan_frame(order, {});
+};
+
+const FrameSchedule& frame_schedule(bool authored) {
+    if (authored) {
+        static const FrameSchedule with_surface{.graph = BuildLuminumbraFrameGraph(true)};
+        return with_surface;
+    }
+    static const FrameSchedule ordinary{.graph = BuildLuminumbraFrameGraph()};
+    return ordinary;
+}
 
 void set_default_shadow_cascade_splits(ShadowMap& shadow_map) {
     shadow_map.cascade_splits.resize(ShadowMap::CASCADE_COUNT + 1);
@@ -369,6 +388,32 @@ void RenderPipeline::set_taau_enabled(bool enabled) {
 
 bool RenderPipeline::taau_history_valid() const {
     return m_taau_pass->history_valid();
+}
+
+HistoryState RenderPipeline::history_state(HistoryResource resource) const {
+    if (resource == HistoryResource::Exposure)
+        return m_luminance_meter_pass->history_state();
+    if (resource == HistoryResource::Motion)
+        return m_render_registry.motion_history().state();
+    // AO and froxels have no temporal writer yet and remain unreadable.
+    return m_taau_pass->history().state(resource);
+}
+
+void RenderPipeline::on_window_mode_change() {
+    reset_view_history(HistoryReset::WindowModeChange);
+}
+
+void RenderPipeline::reset_view_history(HistoryReset reason) {
+    m_taau_pass->invalidate_history(reason);
+    m_prev_view_proj = glm::mat4(0.0f);
+    m_prev_view_proj_valid = false;
+    m_prev_motion_valid = false;
+    m_render_registry.clear_palette_history(reason);
+    if (InvalidatesHistory(HistoryResource::Exposure, reason)) {
+        m_history_camera.reset();
+        m_luminance_meter_pass->invalidate_history(reason);
+        m_metered_exposure = 1.0f;
+    }
 }
 
 void RenderPipeline::set_canopy(Canopy tree) {
@@ -1396,8 +1441,9 @@ RenderContext RenderPipeline::make_lighting_context(const Camera& camera) {
     // the -1 sentinel (photo mode inactive) selects it.: with
     // metering ON and a first readback consumed, the ring-fed damped servo IS the
     // auto source; otherwise the analytic TOD curve (/) remains.
-    const float auto_exposure =
-        (m_auto_exposure_metered && m_metered_valid) ? m_metered_exposure : m_scene_exposure;
+    const float auto_exposure = (m_auto_exposure_metered && m_luminance_meter_pass->history_valid())
+                                    ? m_metered_exposure
+                                    : m_scene_exposure;
     ctx.exposure = SelectRenderExposure(
         m_exposureOverride,
         MoonScaledAutoExposure(
@@ -1909,10 +1955,7 @@ void RenderPipeline::attach_farlod_job_system(JobSystem* job_system) {
 
 void RenderPipeline::set_far_world_mode(FarWorldMode requested) {
     m_far_world->SetRequested(requested);
-    m_taau_pass->invalidate_history();
-    m_prev_view_proj = glm::mat4(1.0f);
-    m_prev_view_proj_valid = false;
-    m_prev_motion_valid = false;
+    reset_view_history(HistoryReset::CameraCut);
 }
 
 FarWorldCavePolicy
@@ -1961,10 +2004,7 @@ void RenderPipeline::prepare_world_swap() {
     m_particle_pass->clear_waterfall_spray();
     ++m_far_world_epoch;
     m_frame_prepared.valid = false;
-    m_taau_pass->invalidate_history();
-    m_prev_view_proj = glm::mat4(1.0f);
-    m_prev_view_proj_valid = false;
-    m_prev_motion_valid = false;
+    reset_view_history(HistoryReset::WorldSwap);
     // The drain retains resident meshes; keep their inventory until rebind or shutdown.
 }
 
@@ -3181,6 +3221,16 @@ void RenderPipeline::render_frame(entt::registry& registry,
             ApplyLegacyFarWorldEnable(m_far_world->Selection(purpose), m_legacy_far_enabled),
             m_far_world_submission),
         camera);
+    // Compare against the last submitted view, ignoring held upload frames.
+    if (m_history_camera) {
+        if (glm::distance(camera.Position, m_history_camera->position) >
+            ShadowCascadeSchedule::kJumpDistanceM) {
+            reset_view_history(HistoryReset::Teleport);
+        } else if (glm::dot(camera.Front, m_history_camera->forward) <
+                   ShadowCascadeSchedule::kSnapTurnCosine) {
+            reset_view_history(HistoryReset::CameraCut);
+        }
+    }
     m_far_world_advanced = false;
     ++m_far_world_frame;
     prepare_frame(
@@ -3266,13 +3316,20 @@ void RenderPipeline::render_frame(entt::registry& registry,
 
     //  TAAU: remember this frame's UNJITTERED view-proj so next frame's G-buffer can write
     // screen-space motion vectors (reproject each surface point's world position to where it was).
-    m_prev_view_proj = m_frame_prepared.projection * m_frame_prepared.view;
-    m_prev_view_proj_valid = true;
+    m_history_camera = HistoryCamera{camera.Position, camera.Front};
+    m_prev_view_proj_valid = m_render_registry.publish_motion();
+    if (m_prev_view_proj_valid) {
+        m_prev_view_proj = m_frame_prepared.projection * m_frame_prepared.view;
+    } else {
+        m_prev_view_proj = glm::mat4(0.0f);
+        // No matching motion frame exists for the color and depth just resolved.
+        m_taau_pass->invalidate_history();
+    }
     //  TAAU: also remember this frame's wind wall-clock so next frame's instanced vertex shader
     // can reconstruct where each wind-swayed vertex WAS (camera-only reprojection ghosts
     // tree-tops).
     m_prev_time = static_cast<float>(Client::presentation_clock().now(glfwGetTime));
-    m_prev_motion_valid = true;
+    m_prev_motion_valid = m_prev_view_proj_valid;
     // Scatter preparation happens before render_frame. Open admission for the
     // next rendered frame here, so nested sweeps/previews need no outer loop.
     m_diagnostic_capture = std::move(diagnostic_frame);
@@ -3363,6 +3420,9 @@ bool RenderPipeline::render_far_world_off_pair(const Camera& camera) {
                     jitter = m_taau_jitter_ndc,
                     cursor = m_mdi_stream.cursor(),
                     trace = m_frame_stage_trace,
+                    plan = m_frame_plan,
+                    deferred_only = m_frame_deferred_only,
+                    rays = m_frame_god_rays_ctx,
                     commands = m_mdi_command_scratch,
                     origins = m_mdi_origin_scratch,
                     residents = m_mdi_resident_scratch,
@@ -3385,6 +3445,9 @@ bool RenderPipeline::render_far_world_off_pair(const Camera& camera) {
                 m_taau_jitter_ndc = jitter;
                 m_mdi_stream.restore_cursor(cursor);
                 m_frame_stage_trace.swap(trace);
+                std::swap(m_frame_plan, plan);
+                m_frame_deferred_only = deferred_only;
+                std::swap(m_frame_god_rays_ctx, rays);
                 m_mdi_command_scratch.swap(commands);
                 m_mdi_origin_scratch.swap(origins);
                 m_mdi_resident_scratch.swap(residents);
@@ -3410,6 +3473,7 @@ bool RenderPipeline::render_far_world_off_pair(const Camera& camera) {
             m_taau_frame = m_far_world_pair_jitter_frame;
             m_taau_jitter_ndc = m_far_world_pair_jitter;
             m_mdi_stream.restore_cursor(m_far_world_pair_mdi_cursor);
+            m_mdi_stream.reset_occlusion();
             m_far_world_paired = true;
             m_gpu_timers_suppressed = !FarReplayEffects{true}.Timers();
             m_frame_far_selection = FarWorldSubmissionOverride(m_frame_far_selection, false);
@@ -3429,10 +3493,7 @@ void RenderPipeline::select_frame_far_world(FarWorldSelection selection, const C
         m_gbuffer_pass->SelectFarWorldRenderer(m_far_ladder_binding.Resolve(selection));
     const auto plane = FarWorldPlane(m_frame_far_selection.effective);
     if (camera.GetFarPlane() != plane) {
-        m_taau_pass->invalidate_history();
-        m_prev_view_proj = glm::mat4(1.0f);
-        m_prev_view_proj_valid = false;
-        m_prev_motion_valid = false;
+        reset_view_history(HistoryReset::CameraCut);
     }
     camera.SelectFarWorldPlane(m_frame_far_selection.effective);
 }
@@ -3476,7 +3537,6 @@ void RenderPipeline::prepare_frame(entt::registry& registry,
             avg = std::clamp(avg, 1e-4f, 64.0f);
             const float target = std::clamp(kMeterKey / avg, kMeterMinExposure, kMeterMaxExposure);
             m_metered_exposure += (target - m_metered_exposure) * kMeterAdaptRate;
-            m_metered_valid = true;
         }
     }
     const auto strike_lights = gather_lights(registry, camera.Position);
@@ -3596,24 +3656,12 @@ void RenderPipeline::prepare_frame(entt::registry& registry,
 
     prepare_camera_projection(camera);
 
-    //  TAAU: per-frame Halton[2,3] sub-pixel jitter for the G-buffer projection. Computed ONLY
-    // when TAAU is on; (0,0) otherwise so the default render (and frustum culling, which uses the
-    // UNJITTERED projection above) is byte-identical. The shared Ladder depth
-    // contract applies it (GBufferPass retains the compatibility path); the resolve
-    // un-jitters the motion vectors with the same offset.
-    if (m_taau_enabled && m_screen_width > 0 && m_screen_height > 0) {
-        auto halton = [](unsigned i, unsigned base) {
-            float f = 1.0f, r = 0.0f;
-            while (i > 0u) {
-                f /= (float)base;
-                r += f * (float)(i % base);
-                i /= base;
-            }
-            return r;
-        };
-        const unsigned idx = (m_taau_frame % 16u) + 1u;
-        m_taau_jitter_ndc = glm::vec2((halton(idx, 2u) - 0.5f) * 2.0f / (float)m_screen_width,
-                                      (halton(idx, 3u) - 0.5f) * 2.0f / (float)m_screen_height);
+    // Adding to projection[2].xy shifts raster NDC by the negative offset.
+    // Motion::JitterPixels is measured right/down at render resolution.
+    if (m_taau_enabled && m_internal_width && m_internal_height) {
+        const auto jitter = Motion::JitterPixels(m_taau_frame);
+        m_taau_jitter_ndc =
+            glm::vec2(-2.0 * jitter.x / m_internal_width, 2.0 * jitter.y / m_internal_height);
         ++m_taau_frame;
     } else {
         m_taau_jitter_ndc = glm::vec2(0.0f);
@@ -3703,18 +3751,13 @@ void RenderPipeline::dispatch_stages(const Camera& camera, bool deferred_only_ca
     // each stage's slot (a conditional stage that does no GL work still holds its place in the
     // order). Pure CPU observability: never a GL call, never world_hash.
     m_frame_stage_trace.clear();
-    m_frame_pruned_passes.clear();
+    m_frame_deferred_only = deferred_only_capture;
 
-    //  -c3/c4 —  EXECUTION MIGRATION COMPLETE: the graph DRIVES
-    // the passes. The order comes from the DECLARATION (schedule over
-    // BuildLuminumbraFrameGraph, computed once — the graph is static data); the
-    // executor table maps each node name to its extracted body. The RenderHealth
-    // drift guard compares the schedule with the emitted trace; whole-frame parity
-    // and the real-shader composition regressions cover observable ordering effects.
-    // A new render feature adds a RenderGraphNode + an executor entry + its
-    // record_frame_stage slot — the locks fail loudly on any of the three missing.
-    static const std::vector<std::string> kSchedule =
-        Rendering::BuildLuminumbraFrameGraph().schedule();
+    // Static glass meshes become known in the G-buffer, and the chunk-ordered water list
+    // is ready at the first snapshot. Until then only unconditional pruning is safe.
+    const auto& schedule = frame_schedule(m_gbuffer_pass->gbuffer().authored_texture != 0);
+    const auto& kSchedule = schedule.order;
+    const auto* plan = &schedule.initial;
     for (const std::string& node : kSchedule) {
         void (RenderPipeline::*fn)(const Camera&) = nullptr;
         for (const auto& entry : stage_executor_table()) {
@@ -3745,8 +3788,16 @@ void RenderPipeline::dispatch_stages(const Camera& camera, bool deferred_only_ca
             }
             continue;
         }
+        // Dry water still establishes the lighting binding and services visibility captures
+        // and timing probes. Its draw list is empty, so it does not demand the snapshot.
+        if (!plan->runs(node) && fn != &RenderPipeline::execute_stage_water) {
+            record_frame_stage(node.c_str());
+            continue;
+        }
         if (fn)
             (this->*fn)(camera);
+        if (fn == &RenderPipeline::execute_stage_opaque_snapshot)
+            plan = &m_frame_plan;
         if (diagnostic_frame && node == "ground_decals") {
             // Include later deferred surfaces and decal contributors, then retire
             // attribution before SSAO, lighting and post-processing.
@@ -3855,6 +3906,23 @@ void RenderPipeline::execute_stage_shadow(const Camera& camera) {
                                              .clear_depth = 0.0,
                                              .cull_face = Rhi::CullFace::Back,
                                              .cull_enabled = true};
+        const auto& map = m_shadow_pass->shadow_map();
+        if (m_far_world_paired || m_gpu_timers_suppressed || DebugViewPass::replaying() ||
+            GBufferDiagnosticCapture::Current() || m_terrain_coverage_enabled ||
+            m_far_world_full_manifest) {
+            m_mdi_stream.reset_occlusion();
+        } else {
+            m_mdi_stream.begin_occlusion({.resources = &m_render_registry,
+                                          .depth = map.targets.depth,
+                                          .width = map.resolution,
+                                          .height = map.resolution,
+                                          .frame = m_far_world_frame,
+                                          .resize = m_resize_generation,
+                                          .eye = camera.Position,
+                                          .forward = camera.Front,
+                                          .cascades = shadow_input.light_space_matrices});
+        }
+        const Rhi::TerrainStream::PrimitiveScope primitives(m_mdi_stream);
         const auto shadow_stats = m_shadow_pass->execute(shadow_ctx, shadow_input, caller);
         for (std::size_t i = 0; i < ShadowMap::CASCADE_COUNT; ++i) {
             m_last_render_pass_stats.shadow_cascade_visible_chunks[i] =
@@ -3950,6 +4018,13 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
         RenderContext gbuffer_ctx = make_gbuffer_context(camera, frustum_planes);
         gbuffer_ctx.frozen_replay = m_far_world_paired;
         GBufferPassInput gbuffer_input;
+        if (m_gpu_timers_suppressed || m_far_world_paired) {
+            gbuffer_input.motion = GBufferPassInput::MotionPublication::Replay;
+            gbuffer_ctx.prev_view_proj = m_far_world_pair_prev_view_proj;
+            gbuffer_ctx.prev_time = m_far_world_pair_prev_time;
+        } else {
+            gbuffer_input.motion = GBufferPassInput::MotionPublication::FrameEnd;
+        }
         gbuffer_input.texture_pool = texture_pool_meter().config;
         if (m_farlod) {
             auto& live = m_farlod->submitted_live_terrain();
@@ -4020,6 +4095,7 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
                 // The renderer is GL-free, so its debug group lives at the call site.
                 PassGl::ScopedDebugGroup group("far_world");
                 const auto begin = std::chrono::steady_clock::now();
+                const Rhi::TerrainStream::FarScope far_scope(m_mdi_stream);
                 const auto result = m_far_world->Submit(
                     {camera.Position.x, camera.Position.y, camera.Position.z}, prepare);
                 m_last_render_pass_stats.cpu_far_submit_ms =
@@ -4047,6 +4123,23 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
         gbuffer_input.tree_impostor_radius = tree_impostor_radius();
         gbuffer_input.tree_impostor_center = tree_impostor_center();
         const GBufferPass::CallerState caller{.cull_enabled = GL_TRUE};
+        if (m_far_world_paired || m_gpu_timers_suppressed || DebugViewPass::replaying() ||
+            GBufferDiagnosticCapture::Current() || m_terrain_coverage_enabled ||
+            m_far_world_full_manifest) {
+            m_mdi_stream.reset_occlusion();
+        } else {
+            m_mdi_stream.begin_occlusion({.resources = &m_render_registry,
+                                          .depth = m_render_registry.texture("gbuffer_depth"),
+                                          .width = gbuffer_ctx.internal_w(),
+                                          .height = gbuffer_ctx.internal_h(),
+                                          .frame = m_far_world_frame,
+                                          .resize = m_resize_generation,
+                                          .eye = camera.Position,
+                                          .forward = camera.Front,
+                                          .projection = gbuffer_ctx.gbuffer_projection,
+                                          .view = camera.GetViewMatrix()});
+        }
+        const Rhi::TerrainStream::PrimitiveScope primitives(m_mdi_stream);
         const GBufferDrawStats gstats =
             m_gbuffer_pass->execute(gbuffer_ctx, registry, gbuffer_input, caller);
         if (gstats.refusal != FarWorldRefusal::None)
@@ -4211,7 +4304,13 @@ void RenderPipeline::execute_stage_lighting(const Camera& camera) {
     begin_gpu_pass_timer(GpuTimerPass::Lighting);
     // G-buffer establishes depth testing; plant/decal stages retain or restore it,
     // SSAO only changes bindings, and diagnostic replay restores its entry state.
-    const LightingPass::CallerState caller{.depth_test_enabled = true};
+    LightingPass::CallerState caller{.depth_test_enabled = true};
+    if (m_frame_lighting_ctx.far_world_ladder && !m_far_world_paired) {
+        caller.terrain = &m_far_world->TerrainCoverage();
+        // Use the clock-derived geometric sun. The atmosphere LUT can still be
+        // displaying a previous frame while the next sky view is in flight.
+        caller.sun_travel = ComputeSunGeometry(m_timeOfDay, m_seasonSunDeclination).direction;
+    }
     const bool sky_replaces_color = m_cloud_quality > 0 && m_halfres_cloud.fbo &&
                                     m_cloud_composite_shader && m_cloud_composite_shader->IsValid();
     m_lighting_pass->execute(m_frame_lighting_ctx, caller, sky_replaces_color);
@@ -4291,8 +4390,7 @@ void RenderPipeline::execute_stage_skybox(const Camera& camera) {
 }
 
 Rendering::RenderGraphPlan RenderPipeline::plan_frame_passes() const {
-    static const Rendering::RenderGraph kGraph = Rendering::BuildLuminumbraFrameGraph();
-    static const std::vector<std::string> kOrder = kGraph.schedule();
+    const auto& schedule = frame_schedule(m_gbuffer_pass->gbuffer().authored_texture != 0);
     Rendering::FrameGraphFacts facts;
     facts.water_has_draws = !m_frame_water_input.draw_items.empty();
     facts.glass_has_work =
@@ -4307,12 +4405,17 @@ Rendering::RenderGraphPlan RenderPipeline::plan_frame_passes() const {
     facts.glass_capture_active = GBufferDiagnosticCapture::Current() != nullptr;
     facts.snapshot_read_outside = m_terrain_coverage_enabled || m_water_visibility_capture_enabled;
     facts.weather_overlay_runs = weather_overlay_will_run();
-    return kGraph.plan_frame(kOrder, Rendering::BuildFrameGraphInputs(facts));
+    facts.god_rays_run = m_god_rays_pass->can_execute(m_frame_god_rays_ctx);
+    facts.aerial_runs = m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Aerial);
+    facts.froxels_enabled = m_volumetric_quality > 0;
+    facts.lighting_readback = m_terrain_coverage_enabled;
+    facts.force_snapshot = !PerformanceLevers().Enabled(PerfLever::OpaqueCopyPrune);
+    facts.deferred_only = m_frame_deferred_only;
+    return schedule.graph.plan_frame(schedule.order, Rendering::BuildFrameGraphInputs(facts));
 }
 
 void RenderPipeline::execute_stage_opaque_snapshot(const Camera& camera) {
     LUMIN_PROFILE_ZONE_N("GL opaque_snapshot");
-    (void)camera;
     // Prepare once in the original chunk order, before deciding whether to copy.
     const auto& renderable_chunk_snapshots = m_frame_prepared.renderable_chunk_snapshots;
     // The timing fixture needs a dry input even if a distant streamed chunk
@@ -4343,13 +4446,21 @@ void RenderPipeline::execute_stage_opaque_snapshot(const Camera& camera) {
     // Water and glass read this pre-water snapshot; rays and weather refresh it at their own
     // stages. Terrain capture reads it from outside the graph. The graph declares those reads,
     // so the copy is pruned exactly when no live stage consumes it.
-    const Rendering::RenderGraphPlan frame_plan = plan_frame_passes();
-    m_frame_pruned_passes = frame_plan.pruned;
-    // A name the graph does not know is a declaration bug: keep the copy rather than skip it.
+    m_frame_god_rays_ctx = make_god_rays_context(camera);
+    m_frame_god_rays_ctx.transparency = m_transparency;
+    auto frame_plan = plan_frame_passes();
+    // Frozen replay borrows the already admitted targets and restores the original plan.
+    if (!m_far_world_paired && (frame_plan.live != m_frame_plan.live ||
+                                frame_plan.external_outputs != m_frame_plan.external_outputs ||
+                                frame_plan.unknown_inputs != m_frame_plan.unknown_inputs)) {
+        m_transient_plan_valid = false;
+    }
+    m_frame_plan = std::move(frame_plan);
+    if (!m_far_world_paired)
+        refresh_transient_target_plan();
+
     const PerfLeverProbe::Interval timing(PerfLeverProbe::Pass::OpaqueSnapshot);
-    const bool snapshot_pruned = PerformanceLevers().Enabled(PerfLever::OpaqueCopyPrune) &&
-                                 frame_plan.unknown_inputs.empty() &&
-                                 frame_plan.prunes("opaque_snapshot");
+    const bool snapshot_pruned = m_frame_plan.prunes("opaque_snapshot");
     if (!snapshot_pruned) {
         begin_gpu_pass_timer(GpuTimerPass::OpaqueSnapshot);
         m_lighting_pass->copy_lighting_color_to_opaque_texture(m_frame_lighting_ctx);
@@ -4394,8 +4505,7 @@ void RenderPipeline::refresh_transient_target_plan() {
     if (m_transient_plan_valid && m_transient_plan_generation == m_resize_generation) {
         return;
     }
-    static const Rendering::RenderGraph kGraph = Rendering::BuildLuminumbraFrameGraph();
-    static const std::vector<std::string> kOrder = kGraph.schedule();
+    const auto& schedule = frame_schedule(m_gbuffer_pass->gbuffer().authored_texture != 0);
     std::vector<Rendering::TransientTargetDesc> targets;
     auto add = [&targets](const char* resource, const TextureDesc& desc) {
         Rendering::TransientTargetDesc target;
@@ -4435,56 +4545,62 @@ void RenderPipeline::refresh_transient_target_plan() {
     oit.internal_format = GL_R16F;
     oit.format = GL_RED;
     add("oit.reveal", oit);
-    // The froxel volumes keep their own storage: scatter and integrated overlap in the
-    // integrate stage, and nothing else shares their shape.
-    TextureDesc froxel;
-    froxel.width = static_cast<u32>(Rendering::Froxel::kGridX);
-    froxel.height = static_cast<u32>(Rendering::Froxel::kGridY);
-    froxel.depth = static_cast<u32>(Rendering::Froxel::kGridZ);
-    froxel.internal_format = GL_RGBA16F;
-    froxel.format = GL_RGBA;
-    froxel.type = GL_FLOAT;
-    add("froxel.scatter", froxel);
-    add("froxel.integrated", froxel);
+    // Aerial's optional volume read uses no storage when the analytic path runs alone.
+    // Both volumes overlap in the integrate stage when enabled.
+    if (m_frame_plan.runs("froxel_integrate")) {
+        TextureDesc froxel;
+        froxel.width = static_cast<u32>(Rendering::Froxel::kGridX);
+        froxel.height = static_cast<u32>(Rendering::Froxel::kGridY);
+        froxel.depth = static_cast<u32>(Rendering::Froxel::kGridZ);
+        froxel.internal_format = GL_RGBA16F;
+        froxel.format = GL_RGBA;
+        froxel.type = GL_FLOAT;
+        add("froxel.scatter", froxel);
+        add("froxel.integrated", froxel);
+    }
 
-    m_transient_plan = Rendering::PlanTransientTargetsChecked(kGraph, kOrder, targets);
+    m_transient_plan = Rendering::PlanFrameTransientTargets(schedule.graph, m_frame_plan, targets);
     for (const std::string& violation : m_transient_plan.violations) {
         LUMINUMBRA_CORE_ERROR("Transient render targets refused: {}", violation);
     }
+    const auto previous_peak = m_transient_pool.stats().peak_unaliased_targets;
+    const bool resized = m_transient_plan_generation != m_resize_generation;
     m_transient_pool.record(m_transient_plan);
     m_transient_plan_valid = true;
     m_transient_plan_generation = m_resize_generation;
+    if (!resized && m_transient_pool.stats().peak_unaliased_targets == previous_peak)
+        return;
     LUMINUMBRA_CORE_INFO("Transient render targets: {}, pooled bytes {} (high water {}), "
-                         "declared bytes {}, physical bytes {} (high water {})",
+                         "declared bytes {}, physical bytes {} (high water {}), "
+                         "peak objects {} / {} unaliased",
                          m_transient_plan.describe(),
                          m_transient_pool.stats().pooled_bytes,
                          m_transient_pool.stats().high_water_pooled_bytes,
                          m_transient_pool.stats().declared_bytes,
                          m_transient_pool.stats().physical_bytes,
-                         m_transient_pool.stats().high_water_physical_bytes);
+                         m_transient_pool.stats().high_water_physical_bytes,
+                         m_transient_pool.stats().peak_allocations,
+                         m_transient_pool.stats().peak_unaliased_targets);
 }
 
 void RenderPipeline::execute_stage_glass_oit_accum(const Camera& camera) {
     PassGl::ScopedDebugGroup group("glass_oit_accum");
     record_frame_stage("glass_oit_accum");
-    refresh_transient_target_plan();
     RenderContext ctx = make_glass_oit_context(camera);
-    // The graph skips the accumulation when it is idle or when nothing reads its targets. A
-    // plan with unknown names is a declaration bug: run the pass rather than skip it.
-    const Rendering::RenderGraphPlan plan = plan_frame_passes();
-    if (plan.unknown_inputs.empty() && !plan.runs("glass_oit_accum")) {
-        return;
-    }
     GlassOitPassInput input;
     input.glass_items = &m_glass_pane_items;
     input.glass_vao = m_glass_quad_vao;
     input.meshes = m_gbuffer_pass->static_glass();
     input.root_path = m_root_path;
-    // The reveal target reuses the SSAO raw texture when the frame graph shows their lifetimes
-    // do not overlap. Offered every frame because a resize recreates the texture.
-    const bool reveal_reuses_ssao = m_transient_plan.donor_of("oit.reveal") == "ssao.raw";
-    m_glass_oit_pass->set_borrowed_reveal_target(
-        reveal_reuses_ssao ? GlResources::texture_name(m_render_registry, "ssao_raw") : 0u);
+    // A donor offer only applies at target creation. Retire an invalidated loan before
+    // accumulation, even when the extent did not change. Replay uses its admitted MRT.
+    if (!m_far_world_paired) {
+        const bool reveal_reuses_ssao = m_transient_plan.donor_of("oit.reveal") == "ssao.raw";
+        if (!reveal_reuses_ssao && m_glass_oit_pass->reveal_is_borrowed())
+            m_glass_oit_pass->destroy_targets();
+        m_glass_oit_pass->set_borrowed_reveal_target(
+            reveal_reuses_ssao ? GlResources::texture_name(m_render_registry, "ssao_raw") : 0u);
+    }
     m_glass_oit_pass->execute_accum(ctx, input);
     if (m_glass_oit_pass->accumulated()) {
         m_last_render_pass_stats.static_prop_draws += m_gbuffer_pass->prop_glass_draws();
@@ -4504,10 +4620,6 @@ void RenderPipeline::execute_stage_glass_oit_resolve(const Camera& camera) {
     PassGl::ScopedDebugGroup group("glass_oit_resolve");
     record_frame_stage("glass_oit_resolve");
     RenderContext ctx = make_glass_oit_context(camera);
-    const Rendering::RenderGraphPlan plan = plan_frame_passes();
-    if (plan.unknown_inputs.empty() && !plan.runs("glass_oit_resolve")) {
-        return;
-    }
     GlassOitPassInput input;
     input.glass_items = &m_glass_pane_items;
     input.glass_vao = m_glass_quad_vao;
@@ -4531,26 +4643,14 @@ void RenderPipeline::execute_stage_weather_opaque_snapshot(const Camera& camera)
     // Snapshot the resolved scene including rays and grass for the common weather grade.
     RenderContext weather_ctx = make_skybox_context(camera);
     record_frame_stage("weather_opaque_snapshot");
-    const Rendering::RenderGraphPlan plan = plan_frame_passes();
-    if (plan.unknown_inputs.empty() ? plan.runs("weather_opaque_snapshot")
-                                    : weather_overlay_will_run()) {
-        m_lighting_pass->copy_lighting_color_to_opaque_texture(weather_ctx);
-    }
+    m_lighting_pass->copy_lighting_color_to_opaque_texture(weather_ctx);
 }
 
-void RenderPipeline::execute_stage_god_rays_opaque_snapshot(const Camera& camera) {
+void RenderPipeline::execute_stage_god_rays_opaque_snapshot(const Camera&) {
     PassGl::ScopedDebugGroup group("god_rays_opaque_snapshot");
     LUMIN_PROFILE_ZONE_N("GL god_rays_opaque_snapshot");
     record_frame_stage("god_rays_opaque_snapshot");
-    RenderContext ctx = make_god_rays_context(camera);
-    // Reuse the existing color snapshot without framebuffer feedback or an additional
-    // allocation. Keep resolved water/glass color available as before on weather frames.
-    // The source mask remains G-buffer depth: transparent depth is an approximation.
-    const auto& [scene, depth, quad] = ctx.fullscreen;
-    if (ctx.sun_visible > 0.002f && m_god_rays_pass->shader() &&
-        m_god_rays_pass->shader()->IsValid() && quad && scene.target && scene.opaque && depth) {
-        m_lighting_pass->copy_lighting_color_to_opaque_texture(ctx);
-    }
+    m_lighting_pass->copy_lighting_color_to_opaque_texture(m_frame_god_rays_ctx);
 }
 
 void RenderPipeline::execute_stage_weather_overlay(const Camera& camera) {
@@ -4609,6 +4709,8 @@ void RenderPipeline::prewarm_lazy_programs() {
         {"instance_cull,hiz_pyramid",
          [](RenderPipeline& pipeline, const RenderContext&) {
              pipeline.m_gbuffer_pass->prewarm_instance_culling(pipeline.m_root_path);
+             pipeline.m_mdi_stream.prewarm_occlusion(pipeline.m_root_path,
+                                                     Core::ReadEnvironment("LUMIN_HIZ") != "0");
          }},
         {"luminance_reduce",
          [](RenderPipeline& pipeline, const RenderContext& context) {
@@ -4640,30 +4742,20 @@ void RenderPipeline::execute_stage_aerial(const Camera& camera) {
     // SAME sky-view/transmittance LUT the skybox uses so the fog palette stays
     // coherent with the sky (warm pinks/oranges at low sun). Budget ≤ 0.3 ms.
     record_frame_stage("aerial");
-    if (m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Aerial)) {
-        RenderContext aerial_ctx = make_aerial_context(camera);
-        aerial_ctx.transparency = m_transparency;
-        if (!m_far_world_paired)
-            m_aerial_pass->set_froxel_input(m_volumetric_quality,
-                                            m_froxel_pass->integrated_texture());
-        begin_gpu_pass_timer(GpuTimerPass::Aerial);
-        m_aerial_pass->execute(aerial_ctx);
-        end_gpu_pass_timer(GpuTimerPass::Aerial);
-        glBindVertexArray(0);
-    }
+    RenderContext aerial_ctx = make_aerial_context(camera);
+    aerial_ctx.transparency = m_transparency;
+    if (!m_far_world_paired)
+        m_aerial_pass->set_froxel_input(m_volumetric_quality, m_froxel_pass->integrated_texture());
+    begin_gpu_pass_timer(GpuTimerPass::Aerial);
+    m_aerial_pass->execute(aerial_ctx);
+    end_gpu_pass_timer(GpuTimerPass::Aerial);
+    glBindVertexArray(0);
 }
 
-void RenderPipeline::execute_stage_god_rays(const Camera& camera) {
+void RenderPipeline::execute_stage_god_rays(const Camera&) {
     PassGl::ScopedDebugGroup group("god_rays");
-    // 7b2. GOD RAYS (screen-space crepuscular rays): additive shafts fanning from the
-    // sun around occluders (clouds/terrain). Only when the sun is above the horizon
-    // and on screen (zero cost otherwise). Reads the post-sky opaque snapshot.
-    {
-        record_frame_stage("god_rays");
-        RenderContext godray_ctx = make_god_rays_context(camera);
-        godray_ctx.transparency = m_transparency;
-        m_god_rays_pass->execute(godray_ctx);
-    }
+    record_frame_stage("god_rays");
+    m_god_rays_pass->execute(m_frame_god_rays_ctx);
 }
 
 void RenderPipeline::execute_stage_foliage(const Camera& camera) {
@@ -4930,7 +5022,8 @@ void RenderPipeline::on_resize(u32 new_width, u32 new_height) {
         LUMINUMBRA_CORE_ERROR("Could not resize G-buffer");
         return;
     }
-    m_render_registry.clear_palette_history();
+    m_render_registry.clear_palette_history(HistoryReset::Resize);
+    m_prev_view_proj = glm::mat4(0.0f);
     m_prev_view_proj_valid = false;
     m_screen_width = new_width;
     m_screen_height = new_height;
@@ -5065,10 +5158,7 @@ bool RenderPipeline::resize_graphics_targets(float scale, u32 shadow_resolution)
             if (m_debug_view_pass && DebugViewPass::controls().enabled) {
                 m_debug_view_pass->invalidate();
             }
-            m_render_registry.clear_palette_history();
-            m_taau_pass->invalidate_history(HistoryReset::RenderScaleChange);
-            m_prev_view_proj_valid = false;
-            m_prev_motion_valid = false;
+            reset_view_history(HistoryReset::RenderScaleChange);
             ++m_resize_generation;
             LUMINUMBRA_CORE_INFO("RenderPipeline render_scale -> {} (internal {}x{})",
                                  m_render_scale,
@@ -5122,8 +5212,16 @@ bool RenderPipeline::apply_graphics(const luminumbra::core::ResolvedGraphics& re
     const auto previous = graphics_runtime_config();
     if (!resize_graphics_targets(config.render_scale, static_cast<u32>(config.shadow_resolution)))
         return false;
-    m_shadow_pass->set_cascade_update_intervals(
-        resolved.values.shadow_cascade_update_interval_frames);
+    // Preserve historical selections and any explicit non-default interval table.
+    auto intervals = resolved.values.shadow_cascade_update_interval_frames;
+    if (resolved.preset_revision == luminumbra::core::kGraphicsPresetRevision &&
+        intervals == ShadowCascadeSchedule::kEveryFrame) {
+        if (resolved.base_preset == luminumbra::core::GraphicsPreset::Low)
+            intervals = {1, 2, 4, 4};
+        else if (resolved.base_preset == luminumbra::core::GraphicsPreset::Medium)
+            intervals = {1, 1, 2, 2};
+    }
+    m_shadow_pass->set_cascade_update_intervals(intervals);
     m_shadow_pass->set_tree_casters_enabled(TreeCastersForPreset(resolved.base_preset));
     m_sky_lut.discard_pending_readback();
     m_foliage_pass->set_enabled(config.grass_enabled);
@@ -5234,6 +5332,7 @@ void RenderPipeline::clear_offscreen_target() {
 }
 
 void RenderPipeline::clear_all_chunk_data() {
+    m_mdi_stream.reset_occlusion();
     if (m_farlod) {
         m_farlod->resident_live_terrain().clear();
         m_farlod->submitted_live_terrain().clear();
@@ -5566,12 +5665,15 @@ void RenderPipeline::init_screen_quad() {
 
 // ---  TAAU resolve (render.taau, default OFF) ---
 
-// the TAAU resolve pass contract — the lit-scene color source +
-// its FBO (blit target) and the gbuffer motion vectors. The TAAU shader, ping-pong
-// history textures (registry-owned per ), FBO, and write-index/valid flags
-// stay members (pass-owned resolve state, like a pass owns its shader). Render-only.
+// Current color, motion and depth come from the prepared view. TaauPass
+// owns publication of the paired output histories, including frozen replay.
 RenderContext RenderPipeline::make_taau_context() {
     RenderContext ctx;
+    ctx.view = m_frame_prepared.view;
+    ctx.prev_view_proj = m_prev_view_proj;
+    ctx.set_gbuffer_depth_contract(m_frame_far_selection.effective == FarWorldMode::Ladder,
+                                   m_frame_prepared.projection,
+                                   m_taau_jitter_ndc);
     ctx.temporal_resolve = true;
     ctx.transparency = m_transparency;
     ctx.frozen_replay = m_far_world_paired;
@@ -5664,7 +5766,8 @@ void RenderPipeline::cleanup_gpu_resources() {
         m_glass_quad_vbo = 0;
     }
     m_luminance_meter_pass->destroy();
-    m_metered_valid = false;
+    m_metered_exposure = 1.0f;
+    m_history_camera.reset();
     // Release the remaining pass-owned volumes and geometry.
     m_froxel_pass->destroy();
     m_waterfall_pass->destroy_geometry();
@@ -5739,6 +5842,9 @@ void RenderPipeline::cleanup_gpu_resources() {
     m_lighting_pass->reset_shader();
     m_lighting_pass->destroy_environment_brdf(m_render_registry);
     m_render_registry.reset();
+    m_prev_view_proj = glm::mat4(0.0f);
+    m_prev_view_proj_valid = false;
+    m_prev_motion_valid = false;
     m_skybox_pass->reset_shader();
     if (m_particle_pass) {
         m_particle_pass->reset_shader();

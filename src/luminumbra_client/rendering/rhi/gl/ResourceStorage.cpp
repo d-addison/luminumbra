@@ -314,7 +314,7 @@ void RenderResourceRegistry::destroy_owned(std::string_view name,
 }
 
 bool RenderResourceRegistry::reserve_palette_history(u32 instance_cap) {
-    const auto bytes = kHistoryPaletteBytes * instance_cap;
+    const auto bytes = 2 * kHistoryPaletteBytes * instance_cap;
     if (bytes == m_palette_bytes)
         return true;
     // Configure once per device lifetime. A frame can only overwrite existing slots.
@@ -343,10 +343,12 @@ bool RenderResourceRegistry::reserve_palette_history(u32 instance_cap) {
     return true;
 }
 
-bool RenderResourceRegistry::store_palette(u32 entity, std::span<const float> matrices) {
+bool RenderResourceRegistry::store_palette(u32 entity,
+                                           std::span<const float> matrices,
+                                           const PalettePose& pose) {
     if (!m_palette_buffer)
         return false;
-    const auto offset = m_palette_slots.append(entity, matrices);
+    const auto offset = m_palette_slots.append(entity, matrices, pose);
     if (!offset)
         return false;
     glNamedBufferSubData(m_palette_buffer,
@@ -361,8 +363,8 @@ void RenderResourceRegistry::destroy_all_owned() {
         glDeleteBuffers(1, &m_palette_buffer);
         m_palette_buffer = 0;
         m_palette_bytes = 0;
-        clear_palette_history();
     }
+    clear_palette_history();
     for (auto& [name, fbo_entry] : m_owned_fbos) {
         (void)name;
         m_imports->retire_aliases(fbo_entry.handle, fbo_entry.gl_id);

@@ -1716,18 +1716,27 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         self.assertEqual(value(report, "GH_TOKEN", 10), "${{ github.token }}")
         self.assertEqual(value(report, "BUILD_RESULT", 10), "${{ needs.build.result }}")
         self.assertIn("windows_daily_report.py", report)
+        hosted_shard = jobs(daily)["hosted-msvc-shard"]
+        self.assertEqual(value(hosted_shard, "runs-on", 4), "windows-2025")
+        self.assertIsNone(value(hosted_shard, "needs", 4))
+        self.assertEqual(value(hosted_shard, "name", 4), "Windows / Hosted MSVC compile shard ${{ matrix.shard }}/3")
+        job_header = hosted_shard.split("\n    steps:\n", 1)[0]
+        self.assertNotIn("runner.", job_header)
+        self.assertIn("github.event_name == 'schedule' && 'devel'", hosted_shard)
+        self.assertIn("github.event.pull_request.head.sha", hosted_shard)
+        self.assertIn('cmake --preset release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl', hosted_shard)
+        self.assertIn("cmake --build --preset release --parallel 4", hosted_shard)
+        self.assertNotIn("ctest", hosted_shard.lower())
+        self.assertIn("$env:VCToolsVersion", hosted_shard)
+        self.assertIn("$($compiler.VersionInfo.FileVersion)", hosted_shard)
+        self.assertIn(">> $env:GITHUB_STEP_SUMMARY", hosted_shard)
         hosted = jobs(daily)["hosted-msvc"]
         self.assertEqual(value(hosted, "runs-on", 4), "windows-2025")
-        self.assertIsNone(value(hosted, "needs", 4))
+        self.assertEqual(value(hosted, "needs", 4), "[hosted-msvc-shard]")
         self.assertEqual(value(hosted, "name", 4), "Windows / Hosted MSVC compile")
         self.assertIn("github.event_name == 'schedule' && 'devel'", hosted)
         self.assertIn("github.event.pull_request.head.sha", hosted)
-        self.assertIn('cmake --preset release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl', hosted)
-        self.assertIn("cmake --build --preset release --parallel 4", hosted)
         self.assertNotIn("ctest", hosted.lower())
-        self.assertIn("$env:VCToolsVersion", hosted)
-        self.assertIn("$($compiler.VersionInfo.FileVersion)", hosted)
-        self.assertIn(">> $env:GITHUB_STEP_SUMMARY", hosted)
         self.assertIn("hosted-msvc-compile-${{ steps.compile.outputs.head_sha }}-${{ github.run_id }}-${{ github.run_attempt }}", hosted)
         publish = steps(hosted)[-1]
         self.assertIsNone(value(publish, "if", 8))  # Success only, never always().
@@ -1942,7 +1951,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                 self.assertNotIn("Stage software OpenGL", job)
             else:
                 self.assertIn("$env:LOCALAPPDATA", job)
-                self.assertEqual(value(job, "CCACHE_MAXSIZE", 6), "4G")
+                self.assertEqual(value(job, "CCACHE_MAXSIZE", 6), "4G" if job_id == "windows-ucrt64" else "20G")
                 self.assertLess(job.index(preflight), job.index("      - name: Stage software OpenGL"))
                 self.assertIn("try { Remove-Item -Recurse -Force $mesaRoot -ErrorAction Stop }", job)
         ucrt = jobs(reusable)["windows-ucrt64"]
@@ -2856,7 +2865,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             "changes": "cde04fe1b54c923676238583c77a569680b84c25fc8066a8e546eb3b94209a34",
             # The ccache report runs its setup-python call as its own single-command step, and the
             # standalone Python contracts always run in the required companion job; updated for #2419.
-            "windows-msvc": "0b7f59cf77e3884785ac4b06103f57f01eed60110ddc3ac3ed74742cb4767003",
+            "windows-msvc": "62f5629fa610b955eccd632e4e280574c1b5e671df72190516d7ab1a4fa4a2fb",
             "windows-msvc-python-contracts": "e4efb33eae204a9d047a9067107fbe27a0a43f9a19c70de2d4acdfe97b38ffde",
             "windows-ucrt64": "575c2cafa6fc952f00a7affee28b3cdab6bb2b73e62c5c192ccb3648e3e9074f",
             "windows-msvc-result": "fd6e257b35ce7f37dd847e43230e35bc3d5cd886260e414508c618ffb87b1a3f",
@@ -6266,7 +6275,7 @@ class WorkflowCacheCleanupPolicyTests(unittest.TestCase):
         events = "\n".join(line for line in triggers.splitlines() if not line.lstrip().startswith("#"))
         self.assertEqual(events.strip(),
                          "workflow_run:\n"
-                         "    workflows: [CI, AddressSanitizer, Performance observations]\n"
+                         "    workflows: [CI, AddressSanitizer, Performance observations, Daily Windows]\n"
                          "    types: [completed]")
         self.assertEqual(value(self.workflow, "group", 2), "cache-cleanup")
         self.assertEqual(value(self.workflow, "cancel-in-progress", 2), "false")
@@ -6284,7 +6293,7 @@ class WorkflowCacheCleanupPolicyTests(unittest.TestCase):
             )
             if saves or package_cache:
                 writers.add(value(workflow, "name", 0))
-        self.assertEqual(writers, {"CI", "AddressSanitizer", "Performance observations"})
+        self.assertEqual(writers, {"CI", "AddressSanitizer", "Performance observations", "Daily Windows"})
         completions = value(self.workflow, "workflows", 4).strip("[]").split(", ")
         self.assertEqual(set(completions), writers)
 
@@ -9029,7 +9038,7 @@ class WorkflowRunnerEfficiencyPolicyTests(unittest.TestCase):
     def test_windows_proof_runs_only_for_its_label_and_never_cancels_on_other_events(self):
         daily = self.workflows["windows-daily.yml"]
         group, cancel = value(daily, "group", 2), value(daily, "cancel-in-progress", 2)
-        build, hosted = jobs(daily)["build"], jobs(daily)["hosted-msvc"]
+        build, hosted_shard, hosted = jobs(daily)["build"], jobs(daily)["hosted-msvc-shard"], jobs(daily)["hosted-msvc"]
         for event, head_repo, labels, action, label in product(
                 ("schedule", "workflow_dispatch", "pull_request"), ("owner/repo", "fork/repo"),
                 ((), ("windows-proof",), ("windows-proof", "other"), ("other",)),
@@ -9040,7 +9049,7 @@ class WorkflowRunnerEfficiencyPolicyTests(unittest.TestCase):
             with self.subTest(event=event, head=head_repo, labels=labels, action=action, label=label):
                 self.assertEqual(actions_eval(group, context),
                                  "windows-daily-pr-42" if proof else "windows-daily-run-99")
-                for job in (build, hosted):
+                for job in (build, hosted_shard, hosted):
                     self.assertEqual(bool(actions_eval(value(job, "if", 4), context)),
                                      event != "pull_request" or proof)
         self.assertEqual(cancel, "${{ github.event_name == 'pull_request' }}")

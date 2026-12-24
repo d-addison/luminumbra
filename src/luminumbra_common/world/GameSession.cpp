@@ -1580,6 +1580,8 @@ struct GameSession::FoliageStep {
         session.m_simulationClock = clock;
         return true;
     }
+    // Defined below, where the schedule is complete.
+    static ExecutionTrace* CropTrace(GameSession& session);
     // Runs the crop lifecycle against the stage allocator and latches exhaustion as a fault.
     static void RunCropLifecycle(GameSession& session,
                                  FoliageStep* step,
@@ -1589,9 +1591,11 @@ struct GameSession::FoliageStep {
                                  bool elapsed_consumers) {
         namespace fol = luminumbra::foliage;
         auto& allocator = step ? step->registry.identity_allocator() : session.m_activeRegionLedger;
+        auto* trace = CropTrace(session);
         const auto lifecycle =
-            elapsed_consumers ? fol::RunCropLifecycleRegional(registry, tick, gate, 0, allocator)
-                              : fol::RunCropLifecycleOnTick(registry, tick, 0, gate, allocator);
+            elapsed_consumers
+                ? fol::RunCropLifecycleRegional(registry, tick, gate, 0, allocator, trace)
+                : fol::RunCropLifecycleOnTick(registry, tick, 0, gate, allocator, trace);
         if (lifecycle.identity_exhausted)
             session.LatchRegionFault(tick, "persistent id space exhausted");
     }
@@ -2201,6 +2205,42 @@ struct GameSession::SimulationSchedule {
     ModuleRegistry modules;
     PhaseScheduler scheduler;
     ExecutionTrace ecology_trace;
+    ExecutionTrace crop_trace;
+
+    // Kept so that a module can join or leave by compiling a complete new graph.
+    std::vector<std::string> phases;
+    std::vector<PhaseTask> core_tasks;
+    struct RegisteredModule {
+        std::string owner;
+        std::vector<SessionTask> tasks;
+    };
+    std::vector<RegisteredModule> session_modules;
+
+    // Borrowed for the current tick. Nested legacy ticks restore the outer values.
+    struct TickState {
+        GameSession* session = nullptr;
+        entt::registry* registry = nullptr;
+        std::uint64_t tick = 0;
+        int depth = 0;
+    };
+    TickState current;
+    class TickScope {
+    public:
+        TickScope(SimulationSchedule& schedule, GameSession& session)
+            : m_schedule(schedule)
+            , m_previous(schedule.current) {
+            schedule.current = {&session, &session.m_registry, 0, m_previous.depth + 1};
+        }
+        ~TickScope() {
+            m_schedule.current = m_previous;
+        }
+        TickScope(const TickScope&) = delete;
+        TickScope& operator=(const TickScope&) = delete;
+
+    private:
+        SimulationSchedule& m_schedule;
+        TickState m_previous;
+    };
 
     std::size_t physics;
     std::size_t activation;
@@ -2223,8 +2263,6 @@ struct GameSession::SimulationSchedule {
     std::size_t completion;
 
     SimulationSchedule() {
-        std::vector<std::string> phases;
-        std::vector<PhaseTask> tasks;
         // Each phase preserves the prior serial order. Cross-phase edges name
         // prerequisites shared by every host that selects that phase. The same
         // edges constrain module startup and task execution.
@@ -2234,7 +2272,7 @@ struct GameSession::SimulationSchedule {
             const auto index = phases.size();
             phases.emplace_back(phase);
             for (const auto* id : ids) {
-                tasks.push_back({id, phase, after});
+                core_tasks.push_back({id, phase, after});
                 if (modules.register_module({id, {id}, after, nullptr, nullptr, nullptr}) !=
                     ModuleResult::Ok) {
                     throw std::logic_error("Invalid simulation module registration");
@@ -2302,15 +2340,85 @@ struct GameSession::SimulationSchedule {
                             "terrain.destruction"},
                            {"foliage.publish"});
 
-        if (scheduler.compile(phases, tasks) != ScheduleResult::Ok ||
+        if (scheduler.compile(phases, core_tasks) != ScheduleResult::Ok ||
             modules.startup() != ModuleResult::Ok) {
             throw std::logic_error("Invalid simulation schedule");
         }
     }
 
+    // Phases that run on every tick and dispatch each task by id.
+    static bool AcceptsModules(std::string_view phase) {
+        constexpr auto accepted = std::to_array<std::string_view>({"Activation",
+                                                                   "Admission",
+                                                                   "Agents",
+                                                                   "Creatures",
+                                                                   "Fields",
+                                                                   "Growth",
+                                                                   "Ecology",
+                                                                   "Wildlife",
+                                                                   "Behaviour",
+                                                                   "Publication",
+                                                                   "Completion"});
+        return std::find(accepted.begin(), accepted.end(), phase) != accepted.end();
+    }
+
+    // Transactional: a refused graph leaves the running one in place.
+    ScheduleResult Compile(const std::vector<RegisteredModule>& candidate) {
+        auto tasks = core_tasks;
+        for (const auto& module : candidate) {
+            for (const auto& task : module.tasks) {
+                tasks.push_back({task.id, task.phase, task.after});
+            }
+        }
+        for (const auto& module : candidate) {
+            for (const auto& task : module.tasks) {
+                for (const auto& before : task.before) {
+                    const auto target = std::find_if(
+                        tasks.begin(), tasks.end(), [&](const auto& t) { return t.id == before; });
+                    if (target == tasks.end()) {
+                        return ScheduleResult::MissingDependency;
+                    }
+                    if (std::find(target->after.begin(), target->after.end(), task.id) ==
+                        target->after.end()) {
+                        target->after.push_back(task.id);
+                    }
+                }
+            }
+        }
+        return scheduler.compile(phases, tasks);
+    }
+
+    bool HasModuleTasks() const {
+        return std::any_of(session_modules.begin(), session_modules.end(), [](const auto& module) {
+            return !module.tasks.empty();
+        });
+    }
+
+    const SessionTask* FindModuleTask(std::string_view id) const {
+        for (const auto& module : session_modules) {
+            for (const auto& task : module.tasks) {
+                if (task.id == id) {
+                    return &task;
+                }
+            }
+        }
+        return nullptr;
+    }
+
     template<typename Visitor>
     void Run(std::size_t phase, const Visitor& visitor) {
-        if (scheduler.execute(phase, visitor) != ScheduleResult::Ok) {
+        const auto dispatch = [&](std::string_view id) {
+            if (const auto* task = FindModuleTask(id)) {
+                task->run(task->state,
+                          {*current.session,
+                           *current.registry,
+                           current.tick,
+                           current.session->m_simulationClock.fixed_dt()});
+            } else {
+                visitor(id);
+            }
+        };
+        if (scheduler.execute(phase, dispatch) != ScheduleResult::Ok) {
             throw std::logic_error("Simulation phase dispatch refused");
         }
     }
@@ -2367,12 +2475,143 @@ struct GameSession::SimulationSchedule {
     }
 };
 
+ExecutionTrace* GameSession::FoliageStep::CropTrace(GameSession& session) {
+    return &session.m_simulationSchedule->crop_trace;
+}
+
 std::uint64_t GameSession::GetSimulationScheduleTraceHash() const {
     return m_simulationSchedule->scheduler.execution_trace_hash();
 }
 
 std::uint64_t GameSession::GetEcologyScheduleTraceHash() const {
     return m_simulationSchedule->ecology_trace.hash();
+}
+
+std::uint64_t GameSession::GetCropScheduleTraceHash() const {
+    return m_simulationSchedule->crop_trace.hash();
+}
+
+SessionModuleResult GameSession::RegisterModule(std::string_view owner, SessionModule module) {
+    using Result = SessionModuleResult;
+    auto& schedule = *m_simulationSchedule;
+    if (schedule.current.depth != 0 || m_simulationCommands.InCallback()) {
+        return Result::Busy;
+    }
+    if (owner.size() > Commands::Registry::MaxModuleName || !IsScheduleIdentifier(owner) ||
+        (module.tasks.empty() && module.commands.empty())) {
+        return Result::InvalidModule;
+    }
+    auto candidate = schedule.session_modules;
+    if (std::ranges::find(candidate, owner, &SimulationSchedule::RegisteredModule::owner) !=
+        candidate.end()) {
+        return Result::DuplicateModule;
+    }
+    for (const auto& task : module.tasks) {
+        if (!task.run) {
+            return Result::InvalidTask;
+        }
+        if (!SimulationSchedule::AcceptsModules(task.phase)) {
+            return Result::UnknownPhase;
+        }
+    }
+    candidate.push_back({std::string(owner), std::move(module.tasks)});
+    // Commands first: removing them cannot fail, so a refused graph is easy to undo.
+    if (!module.commands.empty() &&
+        !m_simulationCommands.RegisterForModule(owner, module.commands)) {
+        return Result::InvalidCommand;
+    }
+    const auto compiled = schedule.Compile(candidate);
+    if (compiled == ScheduleResult::Ok) {
+        schedule.session_modules = std::move(candidate);
+        return Result::Ok;
+    }
+    m_simulationCommands.UnregisterModule(owner);
+    switch (compiled) {
+        case ScheduleResult::Busy:
+            return Result::Busy;
+        case ScheduleResult::LimitExceeded:
+            return Result::LimitExceeded;
+        case ScheduleResult::DuplicateId:
+            return Result::DuplicateTask;
+        case ScheduleResult::UnknownPhase:
+            return Result::UnknownPhase;
+        case ScheduleResult::MissingDependency:
+            return Result::MissingDependency;
+        case ScheduleResult::LaterPhaseDependency:
+            return Result::LaterPhaseDependency;
+        case ScheduleResult::Cycle:
+            return Result::Cycle;
+        case ScheduleResult::Ok:
+        case ScheduleResult::InvalidIdentifier:
+            break;
+    }
+    return Result::InvalidTask;
+}
+
+SessionModuleResult GameSession::UnregisterModule(std::string_view owner) {
+    auto& schedule = *m_simulationSchedule;
+    if (schedule.current.depth != 0 || m_simulationCommands.InCallback()) {
+        return SessionModuleResult::Busy;
+    }
+    auto candidate = schedule.session_modules;
+    const auto found =
+        std::ranges::find(candidate, owner, &SimulationSchedule::RegisteredModule::owner);
+    if (found == candidate.end()) {
+        return SessionModuleResult::Ok;
+    }
+    candidate.erase(found);
+    // Removing tasks can only break an edge that another module declared.
+    if (schedule.Compile(candidate) != ScheduleResult::Ok) {
+        return SessionModuleResult::MissingDependency;
+    }
+    schedule.session_modules = std::move(candidate);
+    m_simulationCommands.UnregisterModule(owner);
+    return SessionModuleResult::Ok;
+}
+
+Commands::Result GameSession::SubmitCommand(std::string_view line, Commands::Context context) {
+    if (m_regionFault) {
+        return {Commands::Status::Unavailable, "Simulation stopped after a fault"};
+    }
+    if (m_simulationSchedule->current.depth == 0 &&
+        m_simulationCommands.CompletedTick() != m_simulationClock.tick_count()) {
+        // The world was loaded or restored since the last tick.
+        RestartCommandTicks();
+    }
+    return m_simulationCommands.Submit(line, context);
+}
+
+std::vector<Commands::HistoryEntry> GameSession::TakeCommandResults() {
+    std::vector<Commands::HistoryEntry> results(std::make_move_iterator(m_commandResults.begin()),
+                                                std::make_move_iterator(m_commandResults.end()));
+    m_commandResults.clear();
+    return results;
+}
+
+void GameSession::StoreCommandResults(Commands::TickResults results) {
+    constexpr std::size_t kRetained = 256;
+    for (auto& entry : results.entries) {
+        if (m_commandResults.size() == kRetained) {
+            m_commandResults.pop_front();
+        }
+        m_commandResults.push_back(std::move(entry));
+    }
+}
+
+void GameSession::RestartCommandTicks() {
+    StoreCommandResults(m_simulationCommands.RestartTicks(m_simulationClock.tick_count()));
+}
+
+void GameSession::ApplyQueuedCommands(std::uint64_t tick) {
+    if (m_simulationCommands.CompletedTick() + 1 != tick) {
+        // A nested legacy tick runs ahead of its outer batch. The queue belongs to the
+        // outer batch, which reaches the promised tick next.
+        if (m_simulationSchedule->current.depth > 1) {
+            return;
+        }
+        StoreCommandResults(m_simulationCommands.RestartTicks(tick - 1));
+    }
+    StoreCommandResults(m_simulationCommands.ApplyTick(tick));
 }
 
 struct GameSession::SaveCompletion {
@@ -2406,6 +2645,7 @@ GameSession::GameSession(const AuthorityProfileOptions& authority_profile,
                          AuthorityProfileTag /*tag*/)
     : m_authorityProfile(authority_profile)
     , m_simulationSchedule(std::make_unique<SimulationSchedule>()) {
+    m_simulationCommands.SealForTicks();
     m_destruction.set_carve_hook([this](const Systems::CarveRequest& request) {
         const Vec3 centre(static_cast<float>(request.center_mm[0]) * 0.001f,
                           static_cast<float>(request.center_mm[1]) * 0.001f,
@@ -2498,6 +2738,7 @@ void GameSession::ResetWorldSystems() {
     m_soilGrid.reset();
     m_irrigationGrid.reset();
     m_simulationClock.reset();
+    RestartCommandTicks();
     m_simBudgetTelemetry.Clear();
     m_worldClock = WorldClock{};
     m_renderCalendar.reset();
@@ -3402,6 +3643,7 @@ void GameSession::RunWildlifeStages(
     });
     auto& assignment_registry = elapsed_consumers ? living_registry : m_registry;
     const auto* elapsed_gate = elapsed_consumers ? &foliage_gate : nullptr;
+    schedule.current.registry = &assignment_registry;
     schedule.Run(schedule.behaviour, [&](std::string_view id) {
         if (id == "agents.circadian") {
             // Circadian: diurnal/nocturnal activity from a tick-derived day fraction.
@@ -3461,8 +3703,12 @@ void GameSession::RunWildlifeStages(
 std::uint32_t GameSession::TickSimulation(double frame_dt,
                                           bool defer_water_authority,
                                           SimulationTickTiming* timing) {
-    if (m_regionFault)
+    if (m_regionFault) {
+        // No later tick will execute the queue.
+        if (m_simulationCommands.PendingCount() != 0)
+            RestartCommandTicks();
         return 0;
+    }
     // Queued work belongs to this next tick; only reentrant batches must refuse.
     if (m_activeRegionsEnabled && m_simulationBatchInProgress)
         return 0;
@@ -3508,6 +3754,7 @@ std::uint32_t GameSession::TickSimulation(double frame_dt,
     // Tick ids are 1-based; the clock already advanced past this frame's
     // ticks, so recover the id of the first one.
     const std::uint64_t first_tick = m_simulationClock.tick_count() - ticks_executed + 1;
+    const SimulationSchedule::TickScope tick_scope(*m_simulationSchedule, *this);
     for (std::uint32_t i = 0; i < ticks_executed; ++i) {
         const std::uint64_t current_tick = first_tick + i;
         // Standalone session hosts also step creature controllers. Reuse a host's
@@ -3518,6 +3765,8 @@ std::uint32_t GameSession::TickSimulation(double frame_dt,
             return i; // Retry this unconsumed tick with the same simulation inputs.
         }
         auto& schedule = *m_simulationSchedule;
+        schedule.current.tick = current_tick;
+        schedule.current.registry = &m_registry;
         if (SimulationHostIntegrationEnabled()) {
             schedule.Run(schedule.physics, [&](std::string_view) {
                 MeasureTickSlot(
@@ -3539,6 +3788,8 @@ std::uint32_t GameSession::TickSimulation(double frame_dt,
         try {
             if (m_activeRegionsEnabled)
                 m_regionCompletedWork.clear();
+            // Host physics has stepped in both host modes. Everything else sees the commands.
+            ApplyQueuedCommands(current_tick);
             FoliageStep::Initialize(*this);
             if (m_activeRegionsEnabled) {
                 // From scheduling through publication, saved stamps must
@@ -3612,6 +3863,7 @@ std::uint32_t GameSession::TickSimulation(double frame_dt,
                                      : m_activeRegionsEnabled ? m_foliageStep->idle_registry
                                                               : m_registry;
             const auto foliage_gate = FoliageStep::Gate(*this, foliage_registry, foliage_step);
+            schedule.current.registry = &foliage_registry;
 
             RunGrowthStages(
                 current_tick, budget, foliage_registry, foliage_gate, elapsed_consumers);
@@ -3638,6 +3890,7 @@ std::uint32_t GameSession::TickSimulation(double frame_dt,
                               foliage_step,
                               windXZ,
                               creature_admission);
+            schedule.current.registry = &m_registry;
 
             const auto deliver_events = [&] {
                 schedule.Boundary(foliage_step ? schedule.late_events : schedule.early_events, [&] {
@@ -7930,6 +8183,8 @@ bool PublishEntityMembers(const std::filesystem::path& save_dir,
 
 } // namespace
 
+// The checkpoint format holds neither queued commands nor state behind module tasks, so
+// a restored session would diverge without them.
 bool RuntimeCheckpoint::Boundary(const GameSession& session) {
     return session.m_worldUsable && session.m_worldSystem && session.m_waterSystem &&
            session.m_activeRegionsEnabled && session.RegionalWaterEnabled() &&
@@ -7939,6 +8194,8 @@ bool RuntimeCheckpoint::Boundary(const GameSession& session) {
            session.m_simulationClock.accumulator() == 0.0 &&
            session.m_simulationClock.tick_count() == session.m_worldClock.tick() &&
            session.m_worldSystem->pending_publication_chunks() == 0 &&
+           session.m_simulationCommands.PendingCount() == 0 &&
+           !session.m_simulationSchedule->HasModuleTasks() &&
            !session.m_worldSystem->durable_read_failed() &&
            !GameSession::FoliageStep::PersistencePending(session);
 }

@@ -40,11 +40,20 @@ jobs:
       qualification_capture: ${{ inputs.qualification_capture == true }}
       expected_sha: ${{ inputs.expected_sha || '' }}
 
-  hosted-msvc:
-    name: Windows / Hosted MSVC compile
+  hosted-msvc-shard:
+    name: Windows / Hosted MSVC compile shard ${{ matrix.shard }}/3
     if: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'windows-proof'))) && (github.event.action != 'labeled' || github.event.label.name == 'windows-proof') }}
     runs-on: windows-2025
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    env:
+      CCACHE_COMPILERCHECK: content
+      CCACHE_MAXSIZE: 1G
+      CMAKE_C_COMPILER_LAUNCHER: ""
+      CMAKE_CXX_COMPILER_LAUNCHER: ""
     steps:
       - name: Check out candidate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -73,6 +82,39 @@ jobs:
         with:
           list: pip/native.txt
           python: ${{ steps.python.outputs.python-path }}
+      - name: Stage ccache
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $version = '4.14.1'
+          $sha256 = '6219f3865ca59aec41ee4b678df171d5d35855ecb2b6dbbbd20690b3a68af7b4'
+          $archive = "ccache-$version-windows-x86_64.zip"
+          $url = "https://github.com/ccache/ccache/releases/download/v$version/$archive"
+          $archivePath = Join-Path $env:RUNNER_TEMP $archive
+          Invoke-WebRequest -Uri $url -OutFile $archivePath
+          $actual = (Get-FileHash -Algorithm SHA256 -Path $archivePath).Hash.ToLowerInvariant()
+          if ($actual -ne $sha256) {
+            throw "ccache archive sha256 mismatch: expected $sha256, got $actual"
+          }
+          $ccacheRoot = Join-Path $env:RUNNER_TEMP 'ccache-bin'
+          try { Remove-Item -Recurse -Force $ccacheRoot -ErrorAction Stop }
+          catch [System.Management.Automation.ItemNotFoundException] { }
+          7z x $archivePath "-o$ccacheRoot" | Out-Null
+          $executables = @(Get-ChildItem -Path $ccacheRoot -Filter 'ccache.exe' -File -Recurse)
+          if ($executables.Count -ne 1) {
+            throw "Expected exactly one ccache.exe in the archive, found $($executables.Count)"
+          }
+          $executables[0].DirectoryName >> $env:GITHUB_PATH
+      - name: Restore compiler cache
+        id: compiler-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache-hosted-msvc
+          key: windows-x64-msvc-ccache-shard-${{ matrix.shard }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**/*.cmake', 'src/**/*.cmake', 'test/CMakeLists.txt', 'tools/CMakeLists.txt', 'vendor/CMakeLists.txt') }}-${{ github.sha }}
+          restore-keys: |
+            windows-x64-msvc-ccache-shard-${{ matrix.shard }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**/*.cmake', 'src/**/*.cmake', 'test/CMakeLists.txt', 'tools/CMakeLists.txt', 'vendor/CMakeLists.txt') }}-
+            windows-x64-msvc-ccache-shard-${{ matrix.shard }}-
       - name: Stage pinned CMake dependencies
         uses: ./tools/ci/sources
         with:
@@ -83,6 +125,8 @@ jobs:
         shell: pwsh
         env:
           CI_PYTHON_EXECUTABLE: ${{ steps.python.outputs.python-path }}
+          CCACHE_DIR: ${{ runner.temp }}/ccache-hosted-msvc
+          HOSTED_SHARD: ${{ matrix.shard }}
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
@@ -96,15 +140,188 @@ jobs:
           Enter-VsDevShell -VsInstallPath $installPath -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
           Set-Alias -Name python -Value $env:CI_PYTHON_EXECUTABLE
           $compiler = Get-Item (Get-Command cl.exe).Source
-          "Hosted MSVC: $env:VCToolsVersion; compiler $($compiler.VersionInfo.FileVersion); commit $sha" >> $env:GITHUB_STEP_SUMMARY
+          "Hosted MSVC shard $env:HOSTED_SHARD/3: $env:VCToolsVersion; compiler $($compiler.VersionInfo.FileVersion); commit $sha" >> $env:GITHUB_STEP_SUMMARY
+          ccache -z
           python -I -B tools/ci/rmlui_source.py init --root build/release
           if ($LASTEXITCODE -ne 0) { throw 'RmlUi workspace initialization failed' }
-          cmake --preset release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl "-DPython3_EXECUTABLE=$env:CI_PYTHON_EXECUTABLE" -C scratch/offline-init.cmake
+          cmake --preset release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl "-DPython3_EXECUTABLE=$env:CI_PYTHON_EXECUTABLE" -C scratch/offline-init.cmake `
+            -DCMAKE_C_FLAGS=/Z7 '-DCMAKE_CXX_FLAGS=/Z7 /EHsc' `
+            -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON -DGENERATE_DEBUG_SYMBOLS=OFF `
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           if ($LASTEXITCODE -ne 0) { throw 'Hosted MSVC configure failed' }
-          cmake --build --preset release --parallel 4
+          $partitionScript = @'
+          from collections import defaultdict, deque
+          import os
+          import pathlib
+          import re
+          import subprocess
+
+          shard = int(os.environ["HOSTED_SHARD"])
+          shard_count = 3
+          graph = subprocess.check_output(["ninja", "-C", "build/release", "-t", "graph", "all"], text=True)
+          labels = {}
+          deps = defaultdict(set)
+          for line in graph.splitlines():
+              m = re.match(r'^\s*"([^"]+)"\s*\[label="([^"]+)"', line)
+              if m:
+                  labels[m.group(1)] = m.group(2)
+                  continue
+              m = re.match(r'^\s*"([^"]+)"\s*->\s*"([^"]+)"', line)
+              if m:
+                  deps[m.group(2)].add(m.group(1))
+          all_ids = [k for k, v in labels.items() if v == "all"]
+          if len(all_ids) != 1:
+              raise SystemExit(f"Expected 1 'all' node, found {len(all_ids)}")
+          leaves = []
+          q = deque([all_ids[0]])
+          seen = {all_ids[0]}
+          while q:
+              cur = q.popleft()
+              for dep in deps[cur]:
+                  if dep in seen:
+                      continue
+                  seen.add(dep)
+                  lbl = labels.get(dep, "")
+                  norm = lbl.replace("\\", "/")
+                  if lbl == "phony" or norm.endswith("/all"):
+                      q.append(dep)
+                  elif lbl:
+                      leaves.append(dep)
+          if len(leaves) < shard_count:
+              raise SystemExit(f"Unexpected leaf target count: {len(leaves)}")
+          cache = {}
+          def trans_objs(node):
+              if node in cache:
+                  return cache[node]
+              vis = set()
+              stk = [node]
+              objs = set()
+              has_client = False
+              while stk:
+                  u = stk.pop()
+                  if u in vis:
+                      continue
+                  vis.add(u)
+                  lbl = labels.get(u, "").replace("\\", "/")
+                  if lbl.endswith((".o", ".obj")):
+                      objs.add(u)
+                  if any(tok in lbl for tok in ("libluminumbra_client.", "luminumbra_client.lib", "librmlui.", "rmlui.lib")):
+                      has_client = True
+                  stk.extend(deps[u])
+              cache[node] = (frozenset(objs), has_client)
+              return cache[node]
+          # Weight each linked leaf target (LTCG link cost ~8 compile objects) and
+          # keep client/RmlUi targets grouped first so their object files stay warm
+          # on shard 1 while heavy non-client test links spread across shards 2 and 3.
+          link_weight = 8
+          buckets = [[] for _ in range(shard_count)]
+          unions = [set() for _ in range(shard_count)]
+          def cost(idx, extra_objs=frozenset(), extra_links=0):
+              return len(unions[idx] | extra_objs) + link_weight * (len(buckets[idx]) + extra_links)
+          ordered_leaves = sorted(
+              leaves,
+              key=lambda n: (0 if trans_objs(n)[1] else 1, -len(trans_objs(n)[0]), labels[n]),
+          )
+          for leaf in ordered_leaves:
+              objs, is_client = trans_objs(leaf)
+              if is_client:
+                  pick = 0
+              else:
+                  pick = min(range(shard_count), key=lambda i: (cost(i, objs, 1), i))
+              buckets[pick].append(leaf)
+              unions[pick] |= objs
+          chosen = sorted(labels[n] for n in buckets[shard - 1])
+          chosen_objs = len(unions[shard - 1])
+          pathlib.Path("hosted-shard-targets.txt").write_text("\n".join(chosen) + "\n", encoding="utf-8")
+          print(f"Hosted MSVC shard {shard}/{shard_count} building {len(chosen)} of {len(leaves)} leaf targets ({chosen_objs} unique compile objects)")
+          '@
+          $summaryLine = $partitionScript | & $env:CI_PYTHON_EXECUTABLE -I -B -
+          if ($LASTEXITCODE -ne 0) { throw 'Hosted MSVC target partition failed' }
+          $summaryLine >> $env:GITHUB_STEP_SUMMARY
+          $shardTargets = @(Get-Content -Path hosted-shard-targets.txt | Where-Object { $_.Trim() -ne '' })
+          if ($shardTargets.Count -eq 0) { throw 'Empty hosted MSVC shard target set' }
+          cmake --build --preset release --parallel 4 -- @shardTargets
           if ($LASTEXITCODE -ne 0) { throw 'Hosted MSVC compile failed' }
-          Set-Content -Encoding utf8 hosted-msvc-compile.txt $sha
+          ccache -s
+          Set-Content -Encoding utf8 hosted-msvc-shard.txt $sha
           "head_sha=$sha" >> $env:GITHUB_OUTPUT
+      - name: Clean compiler cache before saving
+        if: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/devel' || github.ref == 'refs/heads/main') && steps.compiler-cache.outcome == 'success' && steps.compiler-cache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        shell: pwsh
+        env:
+          CCACHE_DIR: ${{ runner.temp }}/ccache-hosted-msvc
+        run: ccache --cleanup
+      - name: Save compiler cache
+        if: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/devel' || github.ref == 'refs/heads/main') && steps.compiler-cache.outcome == 'success' && steps.compiler-cache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache-hosted-msvc
+          key: windows-x64-msvc-ccache-shard-${{ matrix.shard }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**/*.cmake', 'src/**/*.cmake', 'test/CMakeLists.txt', 'tools/CMakeLists.txt', 'vendor/CMakeLists.txt') }}-${{ github.sha }}
+      - name: Publish hosted shard identity
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hosted-msvc-shard-${{ matrix.shard }}-${{ steps.compile.outputs.head_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: hosted-msvc-shard.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  hosted-msvc:
+    name: Windows / Hosted MSVC compile
+    needs: [hosted-msvc-shard]
+    if: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'windows-proof'))) && (github.event.action != 'labeled' || github.event.label.name == 'windows-proof') }}
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - name: Check out candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          clean: true
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || (github.event_name == 'schedule' && 'devel' || github.sha) }}
+          persist-credentials: false
+      - name: Refresh frozen preset bytes
+        shell: bash
+        # Reused workspaces can retain CRLF from before the -text attribute.
+        run: |
+          git ls-files -z -- ':(attr:eol=lf)' ':(attr:-text)' | xargs -0 rm -f --
+          git ls-files -z -- ':(attr:eol=lf)' ':(attr:-text)' | git checkout-index --force -z --stdin
+      - name: Resolve candidate revision
+        id: compile
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sha = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $sha -notmatch '^[0-9a-f]{40}$') { throw 'Invalid hosted candidate revision' }
+          "head_sha=$sha" >> $env:GITHUB_OUTPUT
+      - name: Download shard 1 identity
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: hosted-msvc-shard-1-${{ steps.compile.outputs.head_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: hosted-shard-1
+      - name: Download shard 2 identity
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: hosted-msvc-shard-2-${{ steps.compile.outputs.head_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: hosted-shard-2
+      - name: Download shard 3 identity
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: hosted-msvc-shard-3-${{ steps.compile.outputs.head_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: hosted-shard-3
+      - name: Verify hosted shards and write compile identity
+        shell: pwsh
+        env:
+          HEAD_SHA: ${{ steps.compile.outputs.head_sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($s in 1, 2, 3) {
+            $got = (Get-Content -Raw "hosted-shard-$s\hosted-msvc-shard.txt").Trim()
+            if ($got -ne $env:HEAD_SHA) {
+              throw "Hosted MSVC shard $s revision mismatch: expected $env:HEAD_SHA, got $got"
+            }
+          }
+          Set-Content -Encoding utf8 hosted-msvc-compile.txt $env:HEAD_SHA
       - name: Publish hosted compile identity
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

@@ -33,7 +33,7 @@ float glassDivergence(vec2 uv) {
     vec4 previous = u_previousViewProjection * vec4(vWorldPos, 1.0);
     if (previous.w <= 0.0) return 1.0;
     vec2 velocity = (previous.xy / previous.w * 0.5 + 0.5 - uv) * u_screenSize;
-    vec2 opaque = -0.5 * texelFetch(u_opaqueMotion, ivec2(gl_FragCoord.xy), 0).rg * u_screenSize;
+    vec2 opaque = texelFetch(u_opaqueMotion, ivec2(gl_FragCoord.xy), 0).rg * vec2(1.0, -1.0);
     // A fixed pane deliberately tracks the moving object behind it.
     if (length(velocity) > 0.001 && length(velocity - opaque) > 1.0) return 1.0;
     return 0.5;

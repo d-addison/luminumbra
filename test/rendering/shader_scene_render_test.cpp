@@ -1766,6 +1766,8 @@ void ShaderScene::PostEdge() {
     glUniform2f(Uniform("u_texel"), 1.f / Size, 1.f / Size);
     glUniform1f(Uniform("u_blend"), .9f);
     glUniform1f(Uniform("u_sharpness"), .4f);
+    // Static depth and zero velocity give exact correspondence.
+    glUniform1i(Uniform("u_historyDepth"), 3);
     glUniform1i(Uniform("u_history_valid"), 1);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     std::array<float, PixelCount * 3> pixels{};

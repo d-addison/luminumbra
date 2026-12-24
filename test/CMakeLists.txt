@@ -513,6 +513,7 @@ add_executable(common_tests
     common/ReplayStream_test.cpp
     common/ServerHeadlessHygiene_test.cpp
     common/SimulationClock_test.cpp
+    common/SessionModule_test.cpp
     common/BodyIntentLedger_test.cpp
     persistence/BodyOwnerCodec_test.cpp
     common/BodyFeatureAdmission_test.cpp
@@ -782,6 +783,7 @@ target_include_directories(audio_manager_test_support PUBLIC
     ../src/luminumbra_common
     ../include)
 target_link_libraries(audio_manager_test_support PUBLIC
+    luminumbra_reverb
     acoustic_occlusion_test_support
     luminumbra_common
     miniaudio
@@ -920,7 +922,35 @@ if(TARGET luminumbra_render_static AND UNIX AND NOT APPLE)
         LABELS "rendering;software-gl" RESOURCE_LOCK luminumbra_gl_context)
 endif()
 add_test(NAME BlenderQualifyExportsPython COMMAND "${Python3_EXECUTABLE}" -B
-    "${CMAKE_SOURCE_DIR}/tools/blender/test_qualify_exports.py" --processor "$<TARGET_FILE:asset_processor>")
+    "${CMAKE_SOURCE_DIR}/tools/blender/test_qualify_exports.py" --processor "$<TARGET_FILE:asset_processor>"
+    --shard 1/2 QualificationTests)
+add_test(NAME BlenderQualifyExportsPart2Python COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_SOURCE_DIR}/tools/blender/test_qualify_exports.py" --processor "$<TARGET_FILE:asset_processor>"
+    --shard 2/2 QualificationTests)
+add_test(NAME BlenderQualifyExportsTwoVersionPart1Python COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_SOURCE_DIR}/tools/blender/test_qualify_exports.py" --processor "$<TARGET_FILE:asset_processor>"
+    --shard 1/8 TwoVersionTests)
+add_test(NAME BlenderQualifyExportsTwoVersionPart2Python COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_SOURCE_DIR}/tools/blender/test_qualify_exports.py" --processor "$<TARGET_FILE:asset_processor>"
+    --shard 2/8 TwoVersionTests)
+add_test(NAME BlenderQualifyExportsTwoVersionPart3Python COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_SOURCE_DIR}/tools/blender/test_qualify_exports.py" --processor "$<TARGET_FILE:asset_processor>"
+    --shard 3/8 TwoVersionTests)
+add_test(NAME BlenderQualifyExportsTwoVersionPart4Python COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_SOURCE_DIR}/tools/blender/test_qualify_exports.py" --processor "$<TARGET_FILE:asset_processor>"
+    --shard 4/8 TwoVersionTests)
+add_test(NAME BlenderQualifyExportsTwoVersionPart5Python COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_SOURCE_DIR}/tools/blender/test_qualify_exports.py" --processor "$<TARGET_FILE:asset_processor>"
+    --shard 5/8 TwoVersionTests)
+add_test(NAME BlenderQualifyExportsTwoVersionPart6Python COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_SOURCE_DIR}/tools/blender/test_qualify_exports.py" --processor "$<TARGET_FILE:asset_processor>"
+    --shard 6/8 TwoVersionTests)
+add_test(NAME BlenderQualifyExportsTwoVersionPart7Python COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_SOURCE_DIR}/tools/blender/test_qualify_exports.py" --processor "$<TARGET_FILE:asset_processor>"
+    --shard 7/8 TwoVersionTests)
+add_test(NAME BlenderQualifyExportsTwoVersionPart8Python COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_SOURCE_DIR}/tools/blender/test_qualify_exports.py" --processor "$<TARGET_FILE:asset_processor>"
+    --shard 8/8 TwoVersionTests)
 
 # Discover kits from the reviewed catalog at test time. Keep acquisition out
 # of configure, the default build and the game startup path.
@@ -1020,9 +1050,11 @@ add_executable(motion_history_test
     rendering/ghosting_metrics_test.cpp
     rendering/foliage_sway_test.cpp
     rendering/water_motion_test.cpp)
-target_include_directories(motion_history_test PRIVATE ../src)
+target_include_directories(motion_history_test PRIVATE ../src ../include)
 target_compile_definitions(motion_history_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
-target_link_libraries(motion_history_test PRIVATE gtest_main motion_fixture_support glm::glm nlohmann_json::nlohmann_json asset_import_test_support)
+target_link_libraries(motion_history_test PRIVATE
+    gtest_main entt motion_fixture_support glm::glm nlohmann_json::nlohmann_json
+    asset_import_test_support)
 luminumbra_configure_first_party_target(motion_history_test)
 add_test(NAME DrawHistoryInventory COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_CURRENT_SOURCE_DIR}/rendering/test_draw_history_inventory.py")
@@ -1123,8 +1155,10 @@ target_compile_definitions(capture_verdict_test PRIVATE LUMINUMBRA_SOURCE_ROOT="
 target_link_libraries(capture_verdict_test PRIVATE gtest_main nlohmann_json::nlohmann_json luminumbra_common capture_launch_test_support frame_health_test_support)
 luminumbra_configure_first_party_target(capture_verdict_test)
 
-# RGB8 defect analysis and verdict propagation require no GL context.
-add_executable(frame_health_test rendering/frame_health_test.cpp)
+# Frame diagnostics and render graph planning require no GL context.
+add_executable(frame_health_test
+    rendering/frame_health_test.cpp
+    rendering/render_graph_frame_test.cpp)
 target_include_directories(frame_health_test PRIVATE ../src ../src/luminumbra_client)
 target_link_libraries(frame_health_test PRIVATE gtest_main frame_health_test_support)
 luminumbra_configure_first_party_target(frame_health_test)
@@ -1306,6 +1340,14 @@ target_compile_definitions(soundscape_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMA
 target_include_directories(soundscape_test PRIVATE ../include ../src)
 target_link_libraries(soundscape_test PRIVATE gtest_main glm::glm entt nlohmann_json asset_import_test_support soundscape_test_support)
 luminumbra_configure_first_party_target(soundscape_test)
+
+add_executable(diffuse_reverb_test audio/diffuse_reverb_test.cpp)
+target_include_directories(diffuse_reverb_test PRIVATE ../src)
+target_compile_definitions(diffuse_reverb_test PRIVATE
+    LUMINUMBRA_TEST_ARTIFACT_DIR="${CMAKE_BINARY_DIR}/test-artifacts/audio")
+target_link_libraries(diffuse_reverb_test PRIVATE gtest_main luminumbra_reverb)
+luminumbra_configure_first_party_target(diffuse_reverb_test)
+luminumbra_pin_fp_determinism(diffuse_reverb_test)
 
 # Offline loudness and per-band spectral regression on rendered stereo audio.
 # Pure C++20 DSP + EnvironmentalAudioModel + MixerModel (no audio device, no GL).
@@ -1732,6 +1774,7 @@ add_executable(pass_context_test
     rendering/rhi_7w_test.cpp
     rendering/rhi_7g1_test.cpp
     rendering/rhi_7g2_test.cpp
+    rendering/motion_draw_test.cpp
     rendering/rhi_7g3_test.cpp
     rendering/rhi_7g4_test.cpp
     rendering/rhi_8u_test.cpp
@@ -2915,6 +2958,7 @@ add_test(NAME FractureContractPython COMMAND "${Python3_EXECUTABLE}" -B
 # the real PhysicsSystem + a headless SHIELD_WorldSystem -- no GL needed.
 add_executable(surface_query_test
     physics/CaveCollision_test.cpp
+    physics/CaveRoute_test.cpp
     physics/surface_query_test.cpp
 )
 
@@ -2976,9 +3020,20 @@ luminumbra_configure_first_party_target(acoustic_occlusion_test)
 # Bounded ray-probe acoustic environment estimator (synthetic room ordering,
 # material-table absorption, amortised per-frame ray budget, hysteresis,
 # authored biome/zone overrides, and Jolt PhysicsSystem probe integration).
+add_library(acoustic_environment_test_support STATIC
+    ../src/luminumbra_client/audio/AcousticEnvironmentEstimator.cpp
+)
+target_include_directories(acoustic_environment_test_support PRIVATE
+    ../src
+    ../src/luminumbra_client
+    ../src/luminumbra_common
+    ../include
+)
+target_link_libraries(acoustic_environment_test_support PRIVATE luminumbra_common)
+luminumbra_configure_first_party_target(acoustic_environment_test_support)
+
 add_executable(acoustic_environment_estimator_test
     audio/acoustic_environment_estimator_test.cpp
-    ../src/luminumbra_client/audio/AcousticEnvironmentEstimator.cpp
 )
 target_compile_definitions(acoustic_environment_estimator_test PRIVATE
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
@@ -2991,6 +3046,7 @@ target_include_directories(acoustic_environment_estimator_test PRIVATE
 )
 target_link_libraries(acoustic_environment_estimator_test PRIVATE
     gtest_main
+    acoustic_environment_test_support
     luminumbra_common
 )
 luminumbra_configure_first_party_target(acoustic_environment_estimator_test)
@@ -3310,6 +3366,7 @@ target_include_directories(audio_determinism_hygiene_test PRIVATE
 )
 target_link_libraries(audio_determinism_hygiene_test PRIVATE
     gtest_main
+    acoustic_environment_test_support
     audio_manager_test_support
     soundscape_test_support
     luminumbra_common
@@ -3319,6 +3376,11 @@ target_link_libraries(audio_determinism_hygiene_test PRIVATE
 )
 luminumbra_configure_first_party_target(audio_determinism_hygiene_test)
 luminumbra_pin_fp_determinism(audio_determinism_hygiene_test)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(audio_determinism_hygiene_test PRIVATE LUMINUMBRA_WRAP_PTHREAD)
+    target_link_options(audio_determinism_hygiene_test PRIVATE
+        "LINKER:--wrap=pthread_mutex_lock" "LINKER:--wrap=pthread_mutex_trylock")
+endif()
 
 # Exercise the smoke's manifest reader without linking a renderer or creating a window.
 add_executable(far_horizon_stations_test client/FarHorizonStations_test.cpp
@@ -3411,8 +3473,9 @@ target_link_libraries(ecotope_graph_test PRIVATE gtest_main luminumbra_common)
 luminumbra_configure_first_party_target(ecotope_graph_test)
 luminumbra_pin_fp_determinism(ecotope_graph_test)
 
-add_executable(sdk_services_test sdk/Services_test.cpp)
-target_link_libraries(sdk_services_test PRIVATE gtest_main Luminumbra::SimulationClock Luminumbra::Fields)
+add_executable(sdk_services_test sdk/Services_test.cpp sdk/Registration_test.cpp)
+target_link_libraries(sdk_services_test PRIVATE
+    gtest_main Luminumbra::Runtime Luminumbra::SimulationClock Luminumbra::Fields)
 luminumbra_configure_first_party_target(sdk_services_test)
 luminumbra_pin_fp_determinism(sdk_services_test)
 
@@ -3636,8 +3699,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_test(NAME InstalledSdkRuntime COMMAND "${Python3_EXECUTABLE}" -I -B
         "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --hosts --prepared)
     set_tests_properties(InstalledSdkRuntime PROPERTIES TIMEOUT 30 FIXTURES_REQUIRED SdkRuntimePackage)
+    add_test(NAME InstalledSdkSurface COMMAND "${Python3_EXECUTABLE}" -I -B
+        "${CMAKE_SOURCE_DIR}/test/sdk/test_installed_sdk.py" --surface)
+    set_tests_properties(InstalledSdkSurface PROPERTIES TIMEOUT 300)
     add_library(installed_sdk_hosts_compile OBJECT EXCLUDE_FROM_ALL
-        sdk/runtime_hosts/headless.cpp sdk/runtime_hosts/graphical.cpp)
+        sdk/runtime_hosts/headless.cpp sdk/runtime_hosts/graphical.cpp sdk/runtime_hosts/surface.cpp)
     target_link_libraries(installed_sdk_hosts_compile PRIVATE
         Luminumbra::Runtime Luminumbra::SimulationClock Luminumbra::Commands Luminumbra::Fields)
     luminumbra_configure_first_party_target(installed_sdk_hosts_compile)
@@ -3845,6 +3911,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     # day/night soundscape + reverb mapping math
     # (CPU-only, GL-free, no audio device).
     environmental_audio_model_test
+    diffuse_reverb_test
     soundscape_test
     audio_loudness_spectral_regression_test
     sample_field_effect_test
@@ -4200,8 +4267,13 @@ set_tests_properties(StationDiscoveryContract StationDiscoveryCliSmoke
 add_test(NAME ActiveRegionTourCaptureContract
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_active_region_tour.py")
 add_test(NAME ActiveRegionTourEvidenceContract
-    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_check_active_region_tour.py")
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_check_active_region_tour.py"
+        PacketTests)
+add_test(NAME ActiveRegionTourBundleContract
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_check_active_region_tour.py"
+        BundleTests)
 set_tests_properties(ActiveRegionTourCaptureContract ActiveRegionTourEvidenceContract
+    ActiveRegionTourBundleContract
     PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
 
 # Each independent capture case keeps the same deadline with Windows headroom.
@@ -4655,6 +4727,10 @@ if(TARGET luminumbra_active_regions_bench)
             --binary "$<TARGET_FILE:luminumbra_active_regions_bench>" --records 8)
     set_tests_properties(ActiveRegionScaleProducerContract_records_8 PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
     set_tests_properties(ActiveRegionScaleProducerContract PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(ActiveRegionScaleProducerContract ActiveRegionScaleProducerContract_records_8
+            PROPERTIES PROCESSORS 4)
+    endif()
 endif()
 add_test(NAME DeferredStackEvidenceContract_selected_directory_aliases_preserve_artifact_checks
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_deferred_stack.py"
@@ -5558,6 +5634,9 @@ endforeach()
 add_test(NAME ShaderReferenceContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_check_shader_refs.py)
 set_tests_properties(ShaderReferenceContract PROPERTIES TIMEOUT 60)
+if(WIN32)
+    set_tests_properties(ShaderReferenceContract PROPERTIES PROCESSORS 4)
+endif()
 add_test(NAME CcacheReportContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_ccache_report.py)
 set_tests_properties(CcacheReportContract PROPERTIES TIMEOUT 60)

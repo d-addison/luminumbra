@@ -26,6 +26,7 @@
 #include "../systems/PollinationSystem.h"
 #include "ActiveRegionLedger.h"
 #include "GroundObjectStore.h"
+#include "SessionModule.h"
 #include "TerrainPresetLoader.h"
 #include "WorldClock.h"
 #include "WorldMetadata.h"
@@ -34,6 +35,7 @@
 #include <chrono>
 #include <cstdint>
 #include <ctime>
+#include <deque>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -800,6 +802,8 @@ public:
     // projection retains the original pollination and disease diagnostic.
     [[nodiscard]] std::uint64_t GetSimulationScheduleTraceHash() const;
     [[nodiscard]] std::uint64_t GetEcologyScheduleTraceHash() const;
+    // Order of the collect, ripen, germinate and remove passes inside the crop stage.
+    [[nodiscard]] std::uint64_t GetCropScheduleTraceHash() const;
     // Observational foliage preparation/publication counts; excluded from identity and saves.
     [[nodiscard]] std::uint64_t GetFoliageSelectionVisits() const;
     [[nodiscard]] std::uint64_t GetFoliageRegistryStageVisits() const;
@@ -1029,6 +1033,25 @@ public:
                                  bool defer_water_authority = false,
                                  SimulationTickTiming* timing = nullptr);
 
+    // --- Module tasks and authoritative commands ---
+    // Host thread, outside a tick. One owner registers its tasks and commands together;
+    // any refusal leaves the session unchanged. Registration lasts for the session, across
+    // world changes. A session without modules keeps its exact schedule and state.
+    [[nodiscard]] SessionModuleResult RegisterModule(std::string_view owner, SessionModule module);
+    // Removes every callback of the owner. A refusal means the module must stay loaded.
+    // Its queued commands finish as Unavailable. An unknown owner succeeds.
+    [[nodiscard]] SessionModuleResult UnregisterModule(std::string_view owner);
+    // Validates now and executes at the start of the next fixed tick, before regional
+    // activation. The host supplies the grant. A session that mirrors another
+    // authority must not accept commands here.
+    Commands::Result SubmitCommand(std::string_view line, Commands::Context context);
+    [[nodiscard]] const Commands::Registry& GetSimulationCommands() const noexcept {
+        return m_simulationCommands;
+    }
+    // Final results in execution order, including commands cancelled by an unload, a
+    // world change or a fault. Keeps the newest 256 until the host takes them.
+    [[nodiscard]] std::vector<Commands::HistoryEntry> TakeCommandResults();
+
     // Opt-in observation; never part of persistent or hashed session state.
     void SetSimBudgetTelemetryEnabled(bool enabled) {
         m_simBudgetTelemetry.SetEnabled(enabled);
@@ -1077,9 +1100,15 @@ private:
     // The single real constructor; the default and the test-only constructors delegate here.
     GameSession(const AuthorityProfileOptions& authority_profile, AuthorityProfileTag);
 
+    void ApplyQueuedCommands(std::uint64_t tick);
+    void RestartCommandTicks();
+    void StoreCommandResults(Commands::TickResults results);
+
     struct SimulationSchedule;
     const AuthorityProfileOptions m_authorityProfile;
     std::unique_ptr<SimulationSchedule> m_simulationSchedule;
+    Commands::Registry m_simulationCommands;
+    std::deque<Commands::HistoryEntry> m_commandResults;
     OwnerContinuationOptions m_continuationOptions;
     const std::vector<World::PlayerAvatar>* m_ownerAvatarSources = nullptr;
     std::optional<std::uint32_t> m_ownerRosterCount;

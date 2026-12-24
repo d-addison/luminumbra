@@ -264,9 +264,17 @@ if(BUILD_TESTING)
 
     # The staging module needs CMake 3.21+ on Windows; 3.20 builds stay networking-free.
     if(WIN32 AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.21)
+        # Launchers are CMake lists. Keep arguments and generator expressions intact
+        # across CTest and both script-mode invocations.
+        set(_network_launchers "${CMAKE_CURRENT_BINARY_DIR}/networking-launchers.cmake")
+        file(CONFIGURE OUTPUT "${_network_launchers}" CONTENT [=[
+set(CMAKE_CXX_COMPILER_LAUNCHER [==[@CMAKE_CXX_COMPILER_LAUNCHER@]==] CACHE STRING "")
+set(CMAKE_CXX_LINKER_LAUNCHER [==[@CMAKE_CXX_LINKER_LAUNCHER@]==] CACHE STRING "")
+]=] @ONLY)
         add_test(
             NAME NetworkingRuntimeBuildIntegration
             COMMAND "${CMAKE_COMMAND}"
+                    -DNETWORK_TEST_MODE=integration
                     "-DNETWORK_TEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}/networking-runtime-integration"
                     "-DNETWORK_TEST_GENERATOR=${CMAKE_GENERATOR}"
                     "-DNETWORK_TEST_PLATFORM=${CMAKE_GENERATOR_PLATFORM}"
@@ -274,12 +282,14 @@ if(BUILD_TESTING)
                     "-DNETWORK_TEST_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}"
                     "-DNETWORK_TEST_COMPILER=${CMAKE_CXX_COMPILER}"
                     "-DNETWORK_TEST_COMPILER_INFO=${CMAKE_PLATFORM_INFO_DIR}/CMakeCXXCompiler.cmake"
+                    "-DNETWORK_TEST_LAUNCHERS=${_network_launchers}"
+                    "-DNETWORK_TEST_RC_COMPILER=${CMAKE_RC_COMPILER}"
                     "-DNETWORK_TEST_OBJDUMP=${CMAKE_OBJDUMP}"
                     "-DNETWORK_TEST_DUMPBIN=${CMAKE_DUMPBIN}"
                     "-DNETWORK_TEST_NM=${CMAKE_NM}"
-                    -P "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_networking_runtime_integration.cmake")
+                    -P "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_networking_runtime.cmake")
         set_tests_properties(NetworkingRuntimeBuildIntegration
-            PROPERTIES LABELS "ci;tools;net" TIMEOUT 90)
+            PROPERTIES LABELS "ci;tools;net" PROCESSORS 4 TIMEOUT 30)
     endif()
 
     # Acceptance fixture code is linked only by its CLI and tests, never the engine targets.
@@ -376,8 +386,14 @@ if(BUILD_TESTING)
     set_tests_properties(ResidencyCheckerPython PROPERTIES LABELS "perf;tools" TIMEOUT 60)
     add_test(
         NAME SoakDriftCheckerPython
-        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/perf/test_check_soak_drift.py")
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/perf/test_check_soak_drift.py"
+                SoakDriftTest)
     set_tests_properties(SoakDriftCheckerPython PROPERTIES LABELS "perf;tools" TIMEOUT 60)
+    add_test(
+        NAME SoakDriftFullPolicyPython
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/perf/test_check_soak_drift.py"
+                FullSoakDriftTest)
+    set_tests_properties(SoakDriftFullPolicyPython PROPERTIES LABELS "perf;tools" TIMEOUT 60)
     add_test(
         NAME V1SoakBarContract
         COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/perf/test_v1_soak_bar.py")
@@ -2095,11 +2111,55 @@ if(BUILD_TESTING)
         COMMAND "${Python3_EXECUTABLE}"
                 -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_acceptance_matrix.py"
                 AcceptanceMatrixPublicTreeTests.test_partition_7)
+    add_test(
+        NAME AcceptanceMatrixPublicTreeContract9
+        COMMAND "${Python3_EXECUTABLE}"
+                -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_acceptance_matrix.py"
+                AcceptanceMatrixPublicTreeTests.test_partition_8)
+    add_test(
+        NAME AcceptanceMatrixPublicTreeContract10
+        COMMAND "${Python3_EXECUTABLE}"
+                -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_acceptance_matrix.py"
+                AcceptanceMatrixPublicTreeTests.test_partition_9)
+    add_test(
+        NAME AcceptanceMatrixPublicTreeContract11
+        COMMAND "${Python3_EXECUTABLE}"
+                -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_acceptance_matrix.py"
+                AcceptanceMatrixPublicTreeTests.test_partition_10)
+    add_test(
+        NAME AcceptanceMatrixPublicTreeContract12
+        COMMAND "${Python3_EXECUTABLE}"
+                -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_acceptance_matrix.py"
+                AcceptanceMatrixPublicTreeTests.test_partition_11)
+    add_test(
+        NAME AcceptanceMatrixPublicTreeContract13
+        COMMAND "${Python3_EXECUTABLE}"
+                -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_acceptance_matrix.py"
+                AcceptanceMatrixPublicTreeTests.test_partition_12)
+    add_test(
+        NAME AcceptanceMatrixPublicTreeContract14
+        COMMAND "${Python3_EXECUTABLE}"
+                -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_acceptance_matrix.py"
+                AcceptanceMatrixPublicTreeTests.test_partition_13)
+    add_test(
+        NAME AcceptanceMatrixPublicTreeContract15
+        COMMAND "${Python3_EXECUTABLE}"
+                -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_acceptance_matrix.py"
+                AcceptanceMatrixPublicTreeTests.test_partition_14)
+    add_test(
+        NAME AcceptanceMatrixPublicTreeContract16
+        COMMAND "${Python3_EXECUTABLE}"
+                -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_acceptance_matrix.py"
+                AcceptanceMatrixPublicTreeTests.test_partition_15)
     set_tests_properties(
         AcceptanceMatrixPublicTreeContract1 AcceptanceMatrixPublicTreeContract2
         AcceptanceMatrixPublicTreeContract3 AcceptanceMatrixPublicTreeContract4
         AcceptanceMatrixPublicTreeContract5 AcceptanceMatrixPublicTreeContract6
         AcceptanceMatrixPublicTreeContract7 AcceptanceMatrixPublicTreeContract8
+        AcceptanceMatrixPublicTreeContract9 AcceptanceMatrixPublicTreeContract10
+        AcceptanceMatrixPublicTreeContract11 AcceptanceMatrixPublicTreeContract12
+        AcceptanceMatrixPublicTreeContract13 AcceptanceMatrixPublicTreeContract14
+        AcceptanceMatrixPublicTreeContract15 AcceptanceMatrixPublicTreeContract16
         PROPERTIES LABELS "hygiene;tools" TIMEOUT 30)
     add_test(
         NAME AcceptanceMatrixTree
@@ -2139,8 +2199,37 @@ if(BUILD_TESTING)
     add_test(
         NAME V03AcceptanceReceiptContract
         COMMAND "${Python3_EXECUTABLE}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_v03_receipt.py")
+                "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_v03_receipt.py"
+                V03AcceptanceReceiptContract FarBudgetReceiptContract)
     set_tests_properties(V03AcceptanceReceiptContract
+        PROPERTIES LABELS "hygiene;tools" TIMEOUT 30)
+    add_test(
+        NAME V03ExpandedReceiptContract
+        COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_v03_receipt.py"
+                ExpandedReceiptContract)
+    set_tests_properties(V03ExpandedReceiptContract
+        PROPERTIES LABELS "hygiene;tools" TIMEOUT 30)
+    add_test(
+        NAME V03ExpandedReceiptLegacyContract
+        COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_v03_receipt.py"
+                ExpandedReceiptLegacyContract)
+    set_tests_properties(V03ExpandedReceiptLegacyContract
+        PROPERTIES LABELS "hygiene;tools" TIMEOUT 30)
+    add_test(
+        NAME V03ExpandedReceiptRefusalContract
+        COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_v03_receipt.py"
+                ExpandedReceiptRefusalContract)
+    set_tests_properties(V03ExpandedReceiptRefusalContract
+        PROPERTIES LABELS "hygiene;tools" TIMEOUT 30)
+    add_test(
+        NAME V03ExpandedReceiptHistoricalContract
+        COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_v03_receipt.py"
+                ExpandedReceiptHistoricalContract)
+    set_tests_properties(V03ExpandedReceiptHistoricalContract
         PROPERTIES LABELS "hygiene;tools" TIMEOUT 30)
     add_test(
         NAME DocumentationLinkValidatorContract
@@ -2211,6 +2300,16 @@ if(BUILD_TESTING)
         NAME CTestShardContractPart8
         COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_ctest_shards.py" --partition 8)
     set_tests_properties(CTestShardContractPart8
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME CTestShardContractPart9
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_ctest_shards.py" --partition 9)
+    set_tests_properties(CTestShardContractPart9
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME CTestShardContractPart10
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_ctest_shards.py" --partition 10)
+    set_tests_properties(CTestShardContractPart10
         PROPERTIES LABELS "ci;tools" TIMEOUT 30)
     add_test(
         NAME SelfHostedAdmissionContract
@@ -2466,8 +2565,17 @@ if(BUILD_TESTING)
     add_test(
         NAME ReleaseVerifyScriptContract
         COMMAND "${Python3_EXECUTABLE}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/release/test_verify_release.py")
+                "${CMAKE_CURRENT_SOURCE_DIR}/release/test_verify_release.py"
+                VerifyReleaseTests)
     set_tests_properties(ReleaseVerifyScriptContract
+        PROPERTIES LABELS "release;tools" TIMEOUT 60)
+    add_test(
+        NAME ReleaseVerifyHelpersContract
+        COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/release/test_verify_release.py"
+                BinarySbomValidatorTests ResolveReleaseTargetTests
+                WindowsPortabilityTests RunnerDecodingTests)
+    set_tests_properties(ReleaseVerifyHelpersContract
         PROPERTIES LABELS "release;tools" TIMEOUT 60)
     add_test(
         NAME BinaryIdentityScriptContract
@@ -2495,10 +2603,28 @@ if(BUILD_TESTING)
     set_tests_properties(ReleaseGatesGitContract
         PROPERTIES LABELS "release;tools" TIMEOUT 60)
     add_test(
+        NAME ReleaseGatesGitHistoryContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/release/test_validate_release_gates.py" GitHistoryTests)
+    set_tests_properties(ReleaseGatesGitHistoryContract
+        PROPERTIES LABELS "release;tools" TIMEOUT 60)
+    add_test(
         NAME ReleaseGatesCliContract
         COMMAND "${Python3_EXECUTABLE}" -I -B
-                "${CMAKE_CURRENT_SOURCE_DIR}/release/test_validate_release_gates.py" CliTests ProvenanceTests)
+                "${CMAKE_CURRENT_SOURCE_DIR}/release/test_validate_release_gates.py" CliTests)
     set_tests_properties(ReleaseGatesCliContract
+        PROPERTIES LABELS "release;tools" TIMEOUT 60)
+    add_test(
+        NAME ReleaseGatesCliRepositoryContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/release/test_validate_release_gates.py" CliRepositoryTests)
+    set_tests_properties(ReleaseGatesCliRepositoryContract
+        PROPERTIES LABELS "release;tools" TIMEOUT 60)
+    add_test(
+        NAME ReleaseGatesProvenanceContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/release/test_validate_release_gates.py" ProvenanceTests)
+    set_tests_properties(ReleaseGatesProvenanceContract
         PROPERTIES LABELS "release;tools" TIMEOUT 60)
     add_test(
         NAME ReleaseGatesProtectionContract

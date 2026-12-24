@@ -211,7 +211,22 @@ class CaptureTests(unittest.TestCase):
             finally:
                 self.assertEqual(spawn.call_count, 1, 'must never duplicate execution')
                 self.assertEqual(spawn.call_args.kwargs['creationflags'], 2)
+                self.assertEqual(spawn.call_args.kwargs['env'].get('_NO_DEBUG_HEAP'), '1')
                 self.assertTrue(all(source.closed for source in self.backend.streams))
+
+    def test_monitored_run_respects_explicit_debug_heap_override(self):
+        self.backend = Backend(self.images, [event(3), event(5, code=0)])
+        self.child = Child()
+        self.backend.child = self.child
+        caller_env = {'_NO_DEBUG_HEAP': '0', 'KEEP': 'yes'}
+        with mock.patch.object(capture.subprocess, 'Popen', return_value=self.child) as spawn:
+            result = capture.monitored_run([str(self.exe), '--no-audio'], cwd=self.runtime,
+                env=caller_env, stdout=io.BytesIO(), stderr=subprocess.STDOUT, timeout=180,
+                check=False, receipt=self.receipt, evidence_parent=self.artifacts,
+                backend=self.backend, expected_exit=0)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(spawn.call_args.kwargs['env'], {'_NO_DEBUG_HEAP': '0', 'KEEP': 'yes'})
+        self.assertEqual(caller_env, {'_NO_DEBUG_HEAP': '0', 'KEEP': 'yes'})
 
     def crash_events(self):
         return [event(3), event(6), event(1, code=0x80000003, first=1),

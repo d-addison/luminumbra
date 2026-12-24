@@ -17,7 +17,7 @@ fallback, including when obsolete artifacts coexist with current region files.
 | World metadata | `world_info.json` declares `container_version: 2` for ordinary unindexed saves, or `container_version: 3` with `snapshotFormat: 1` for indexed saves; missing versions are obsolete |
 | Seed conversion | New worlds store `seedConversionVersion: 1` and uint32 `resolvedSeed`; both absent retains legacy conversion |
 | Terrain generation | `terrainGenerationRevision` must be the integer `1` in each world metadata file and region manifest |
-| Simulation authority | `authorityRulesRevision` must be the integer `24` in each world metadata file and region manifest |
+| Simulation authority | `authorityRulesRevision` must be the integer `25` in each world metadata file and region manifest |
 | Terrain mesher revision | New worlds store uint32 `terrainMesherRevision` (current: `kTerrainMesherRevision` in `MarchingCubes.h`); absent reads as 0 and means saved terrain meshes may predate the current mesher |
 | Region container | `chunks/region/r.<rx>.<rz>.lmr`: `LMR1` magic, little-endian `u16` container version `2`, `u16` record count, record headers and LZ4 payloads |
 | World manifest | `chunks/region/world-manifest.json`: unindexed schema `luminumbra.persistence.world_manifest.v1`, indexed schema `luminumbra.persistence.world_manifest.v2`; both use `container: "LMR1"`, `container_version: 2` |
@@ -403,6 +403,32 @@ one owner steps the solver before regional activation.
 | Behaviour | Circadian activity, territory, pack coordination and migration for the next tick |
 | Publication | Drain events against the live registry, after committing staged foliage when present |
 | Completion | Regional water, carcass cleanup, completed work, field publication, creature synchronization, traces and terrain destruction |
+
+#### Module tasks
+
+A game module adds tasks to the same schedule with
+`GameSession::RegisterModule(owner, SessionModule)`. Call it on the host thread
+between ticks. Tasks and commands register together, and any refusal leaves the
+session unchanged. `SessionModuleResult` names the reason.
+
+Each task has a unique id, a phase and optional `after` and `before` task ids. The
+ids can name core tasks or tasks of other modules. A dependency can cross into an
+earlier phase and a `before` rule can cross into a later one. Ready tasks in one
+phase run in ascending ASCII order of their ids. Modules can use `Activation`,
+`Admission`, `Agents`, `Creatures`, `Fields`, `Growth`, `Ecology`, `Wildlife`,
+`Behaviour`, `Publication` and `Completion`.
+
+A task receives the session, the registry of its phase, the tick and the fixed step.
+With active regions, `Growth`, `Ecology` and `Wildlife` use a staged registry, so a
+task must not keep the reference. Tasks must be deterministic.
+
+`UnregisterModule(owner)` removes the tasks and commands. It refuses during a tick,
+and while another module still orders its tasks around this owner. Keep the module
+loaded after a refusal. Without modules, the schedule and its hashes stay unchanged.
+
+`GetSimulationScheduleTraceHash` covers the order of all tasks.
+`GetEcologyScheduleTraceHash` and `GetCropScheduleTraceHash` cover the passes inside
+the ecology stages and the crop stage.
 
 `GetSimulationScheduleTraceHash()` accumulates dispatched phase and task IDs
 for the session lifetime, including visits with no participants. The diagnostic
@@ -1194,21 +1220,64 @@ target_link_libraries(host PRIVATE Luminumbra::Runtime Luminumbra::SimulationClo
 | --- | --- |
 | `Luminumbra::ABI` | C plugin procedure tables and the inline C++ body feature helper |
 | `Luminumbra::ModuleContracts` | C++20 declarations under `luminumbra/modules/` |
-| `Luminumbra::Runtime` | `ModuleRegistry`, `LifecycleGraph`, `PhaseScheduler` and execution traces |
+| `Luminumbra::Runtime` | Module lifecycle, phase scheduling, execution traces, configuration and authority registration, and the inline behavior helpers |
 | `Luminumbra::SimulationClock` | Fixed ticks and the ordered queue in `luminumbra/core/OrderedEventBus.h` |
 | `Luminumbra::Commands` | Typed local and tick-queued commands via `luminumbra/core/CommandRegistry.h` |
 | `Luminumbra::Fields` | Optional integer grids in `luminumbra/core/FieldService.h` |
 
-For just the two header targets, pass `-DLUMINUMBRA_SDK_RUNTIME=OFF` at
-standalone configure time. Use the C ABI for native plugins across toolchains.
+The standalone build enables all services by default. Set any of
+`LUMINUMBRA_SDK_SIMULATION_CLOCK`, `LUMINUMBRA_SDK_COMMANDS` or
+`LUMINUMBRA_SDK_FIELDS` to `OFF` when configuring the producer to omit that
+service and its headers. Install into a fresh prefix when changing selections.
+For just the two header targets, pass `-DLUMINUMBRA_SDK_RUNTIME=OFF`.
+Use the C ABI for native plugins across toolchains.
 
 The independent project in `test/sdk/runtime_hosts/` builds a headless command
-host and an X11 window host. Configure with `-DBUILD_GRAPHICAL_HOST=OFF` to
-omit X11. On Linux, `python3 -I -B test/sdk/test_installed_sdk.py --hosts`
-builds a minimal producer, relocates its installation, deletes the producer
-and builds both consumers. It runs each executable twice from an empty directory
-after removing the installation. The graphical check uses `xvfb-run` for
-window creation and pixel readback.
+host, an X11 window host and an in-memory surface host. The surface needs only
+the runtime and clock. To build it without X11, commands or fields, point the
+consumer at the relocated installation and disable the other samples.
+
+```sh
+cmake -S test/sdk/runtime_hosts -B build/hosts -DCMAKE_PREFIX_PATH="$PWD/build/prefix" \
+  -DBUILD_HEADLESS_HOST=OFF -DBUILD_GRAPHICAL_HOST=OFF -DCMAKE_BUILD_TYPE=Release
+cmake --build build/hosts --config Release --target surface
+```
+
+On Linux, `python3 -I -B test/sdk/test_installed_sdk.py --hosts` builds the
+headless and X11 hosts and uses `xvfb-run` for window creation and pixel readback.
+Use `--surface` for the display-free check with commands and fields omitted.
+Both checks relocate the SDK, delete the producer, build the selected hosts
+and remove the installation before running each executable twice.
+
+### Register configuration and authority
+
+Link `Luminumbra::Runtime` and include `luminumbra/modules/ConfigRegistry.h`
+and `luminumbra/modules/AuthorityContributor.h`. The host owns the schema,
+resolved values, metadata format and required module identities.
+
+Register keys with `Luminumbra::ConfigRegistry::RegisterKey` before their
+parameters. Key positions range from 0 through 31 and parameter positions
+from 0 through 63 across all owners. Each parameter names its owner by key
+position. A collision returns false and retains the earlier registration.
+Pass a `ConfigRegistry::ParamRange` to `RegisterParam` to declare inclusive
+bounds and a unit. A value outside the bounds or NaN is refused, never clamped.
+`FindParamRange` returns the declaration. Ranges and units stay out of the
+canonical bytes and the hash.
+`SerializeCanonical()` emits enabled hashed keys in position order, with
+each key's parameters in position order. `ComputeSubHash()` returns an empty
+string when no such keys are enabled. In the composed game,
+`SystemConfig::CreateConfigRegistry()` supplies a snapshot with the generated
+positions already occupied. Extending it leaves the session identity unchanged.
+
+Use `Luminumbra::AuthorityContributorRegistry<Metadata>` with a host-owned
+staging type. Register canonical state with `Register` or bind a metadata
+adapter to its versioned module ID with `RegisterMetadata`. Keep contributors
+alive through capture. Start the module graph before calling `WriteMetadata`
+or `RestoreMetadata` with the format's required IDs. Both validate the whole
+set before invoking adapters. Restore prepares every adapter before committing
+any changes. The game retains its JSON projection and clock hash slot through
+the persistence adapter. Additional composite state belongs in
+`AuthorityRuntimeHashes::contributors`.
 
 ### Host a headless game session {#sdk-session-host}
 
