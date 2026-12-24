@@ -98,6 +98,10 @@ public:
         return false;
     }
     virtual void SetHeadphones(bool) {}
+    // "automatic" follows the output device; "speakers" and "headphones" are fixed.
+    virtual bool SetListening(const std::string&) {
+        return false;
+    }
     // False while headphone output would sound the same as loudspeakers.
     virtual bool HasHeadphoneMode() const {
         return false;

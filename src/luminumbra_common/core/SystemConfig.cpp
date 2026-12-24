@@ -413,8 +413,10 @@ void ParseUserSection(const nlohmann::json& data, UserSettings& user) {
             user.audio_sfx = a["sfx"].get<float>();
         if (a.contains("music") && a["music"].is_number())
             user.audio_music = a["music"].get<float>();
-        if (a.contains("headphones") && a["headphones"].is_boolean())
-            user.audio_headphones = a["headphones"].get<bool>();
+        if (a.contains("listening") &&
+            (a["listening"] == "automatic" || a["listening"] == "speakers" ||
+             a["listening"] == "headphones"))
+            user.audio_listening = a["listening"].get<std::string>();
         if (a.contains("preset") &&
             (a["preset"] == "natural" || a["preset"] == "clear" || a["preset"] == "night"))
             user.audio_preset = a["preset"].get<std::string>();
@@ -1128,7 +1130,7 @@ bool SystemConfig::SaveUserOverlay(const std::filesystem::path& path) const {
         {"master", m_user.audio_master},
         {"sfx", m_user.audio_sfx},
         {"music", m_user.audio_music},
-        {"headphones", m_user.audio_headphones},
+        {"listening", m_user.audio_listening},
         {"preset", m_user.audio_preset},
     };
     nlohmann::json controls = nlohmann::json::object();

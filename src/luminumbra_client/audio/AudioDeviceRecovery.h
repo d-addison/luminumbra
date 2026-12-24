@@ -77,6 +77,10 @@ struct EffectiveAudioState {
     std::uint32_t reconfig_count = 0;
 };
 
+// Judged by the device's name. An unknown name counts as speakers: headphone sound played
+// on loudspeakers is worse than the reverse.
+[[nodiscard]] bool LooksLikeHeadphones(std::string_view device_name);
+
 struct AudioTruthfulnessReport {
     bool truthful = true;
     std::vector<std::string> mismatches;

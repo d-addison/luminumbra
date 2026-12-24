@@ -603,6 +603,21 @@ TEST(AudioTruthfulnessDetectorTest, RejectsEffectiveVolumeAndSpatialModeDriftFro
     ExpectControllerTruthful(backend, controller);
 }
 
+TEST(ListeningDeviceTest, OnlyAClearNameCountsAsHeadphones) {
+    for (const char* name : {"Headphones (Realtek Audio)",
+                             "WIRELESS HEADSET",
+                             "AirPods Pro",
+                             "Speakers (USB Gaming Headset)",
+                             "Studio Earbuds"})
+        EXPECT_TRUE(Luminumbra::Client::Audio::LooksLikeHeadphones(name)) << name;
+    for (const char* name : {"",
+                             "Speakers (Realtek Audio)",
+                             "Speakers/Headphones (Realtek)",
+                             "Living Room TV",
+                             "Built-in Audio Analog Stereo"})
+        EXPECT_FALSE(Luminumbra::Client::Audio::LooksLikeHeadphones(name)) << name;
+}
+
 TEST(AudioTruthfulnessDetectorTest, RejectsMismatchedActiveDeviceMetadata) {
     FakeAudioDeviceBackend backend;
     backend.has_default_device = true;

@@ -2792,7 +2792,7 @@ int main(int argc, char* argv[]) {
             g_systemConfig.user().audio_music); // apply persisted music-bus volume
         audioManager->SetSfxVolume(
             g_systemConfig.user().audio_sfx); // apply persisted sfx-bus volume
-        audioManager->SetHeadphones(g_systemConfig.user().audio_headphones);
+        audioManager->SetListening(g_systemConfig.user().audio_listening);
         audioManager->SetSoundPreset(g_systemConfig.user().audio_preset);
         audioManager->LoadBank("data/audio/sfx_main.bank.json");
         audioManager->LoadBank("data/audio/music.bank.json");
@@ -4233,15 +4233,14 @@ int main(int argc, char* argv[]) {
         };
         sb.fields["setting_audio_output"] = {
             .read = [&](const std::string&) -> Luminumbra::Client::UI::Value {
-                return std::string(g_systemConfig.user().audio_headphones ? "headphones"
-                                                                          : "speakers");
+                return g_systemConfig.user().audio_listening;
             },
             .write =
                 [&](const std::string&, const Luminumbra::Client::UI::Value& next) {
-                    const bool headphones = std::get<std::string>(next) == "headphones";
-                    g_systemConfig.user().audio_headphones = headphones;
+                    const auto& listening = std::get<std::string>(next);
+                    g_systemConfig.user().audio_listening = listening;
                     if (audioManager)
-                        audioManager->SetHeadphones(headphones);
+                        audioManager->SetListening(listening);
                 },
             .unavailable = [&](const std::string&) -> std::string {
                 return audioManager && !audioManager->HasHeadphoneMode()

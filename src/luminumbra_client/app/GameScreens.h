@@ -85,7 +85,10 @@ inline std::vector<UI::Parameter> SettingsParameters() {
          {{"setting_audio_master", "Master volume", 1.0, 0, 1, 0.01},
           {"setting_audio_music", "Music", 1.0, 0, 1, 0.01},
           {"setting_audio_sfx", "Sound effects", 1.0, 0, 1, 0.01},
-          Choice("setting_audio_output", "Listening on", "speakers", {"speakers", "headphones"}),
+          Choice("setting_audio_output",
+                 "Listening on",
+                 "automatic",
+                 {"automatic", "speakers", "headphones"}),
           Choice("setting_audio_preset", "Loudness", "natural", {"natural", "clear", "night"})});
     page("controls", {{"setting_mouse_sensitivity", "Look sensitivity", 0.025, 0.01, 1, 0.005}});
     page("accessibility",

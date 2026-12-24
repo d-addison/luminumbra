@@ -21,6 +21,21 @@ using namespace std::chrono_literals;
 
 namespace {
 
+// Has a headphone mode without needing the filter file.
+class SilentHeadphones final : public Audio::ISpatializer {
+public:
+    bool Prepare() override {
+        return true;
+    }
+    void BeginBlock(const Audio::SpatialBlock&) noexcept override {}
+    void StartVoice(std::size_t) noexcept override {}
+    void
+    RenderVoice(const Audio::SpatialVoice&, Audio::MonoBlock, Audio::StereoMix) noexcept override {}
+    bool HasHeadphoneMode() const noexcept override {
+        return true;
+    }
+};
+
 class SoundEngineWiring : public testing::Test {
 protected:
     Luminumbra::TestSupport::ScopedTempFile marker{"sound-engine-", ".json"};
@@ -150,6 +165,45 @@ TEST_F(SoundEngineWiring, MissingDeviceIsReportedAndTheGameKeepsItsSounds) {
     manager.Shutdown();
     EXPECT_FALSE(manager.IsPlaybackEnabled());
     EXPECT_FALSE(manager.OutputUnavailableReason().empty());
+}
+
+TEST_F(SoundEngineWiring, AutomaticListeningFollowsTheDeviceAndAFixedChoiceDoesNot) {
+    Audio::Script script;
+    MiniaudioManager manager(root);
+    manager.UseSpatializer([] { return std::make_unique<SilentHeadphones>(); });
+    ASSERT_TRUE(manager.Init(std::make_unique<Audio::ScriptedDevice>(script)));
+    ASSERT_TRUE(manager.HasHeadphoneMode());
+    EXPECT_FALSE(manager.SetListening("cinema"));
+    ASSERT_TRUE(manager.SetListening("automatic"));
+
+    const auto plug_in = [&](const char* name) {
+        const std::lock_guard lock(script.mutex);
+        script.present = Audio::OutputDeviceName{name, 48'000};
+        script.event = Audio::OutputDeviceEvent::Rerouted;
+    };
+    const auto reaches = [&](const std::string& name, Audio::SpatialOutputMode mode) {
+        for (int i = 0; i < 10'000; ++i) {
+            manager.Update();
+            const auto state = manager.OutputState();
+            if (state.output_active && state.active_device_id == name &&
+                state.effective_spatial_mode == mode)
+                return true;
+            std::this_thread::sleep_for(1ms);
+        }
+        return false;
+    };
+    using enum Audio::SpatialOutputMode;
+    plug_in("Headphones (USB Audio)");
+    EXPECT_TRUE(reaches("Headphones (USB Audio)", HeadphonesHrtf));
+    plug_in("Living Room TV");
+    EXPECT_TRUE(reaches("Living Room TV", Speakers));
+
+    ASSERT_TRUE(manager.SetListening("speakers"));
+    plug_in("Wireless Headset");
+    EXPECT_TRUE(reaches("Wireless Headset", Speakers));
+    ASSERT_TRUE(manager.SetListening("automatic"));
+    EXPECT_TRUE(reaches("Wireless Headset", HeadphonesHrtf));
+    manager.Shutdown();
 }
 
 TEST_F(SoundEngineWiring, BrokenEventFileLeavesTheRestOfTheSoundWorking) {

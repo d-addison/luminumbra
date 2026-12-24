@@ -573,6 +573,33 @@ bool MiniaudioManager::SetSoundPreset(const std::string& name) {
 }
 
 void MiniaudioManager::SetHeadphones(bool headphones) {
+    m_headphonesFollowDevice = false;
+    m_headphones = headphones;
+    ApplySoundLevels();
+}
+
+bool MiniaudioManager::SetListening(const std::string& choice) {
+    if (choice != "automatic") {
+        if (choice != "speakers" && choice != "headphones")
+            return false;
+        SetHeadphones(choice == "headphones");
+        return true;
+    }
+    m_headphonesFollowDevice = true;
+    FollowOutputDevice();
+    return true;
+}
+
+void MiniaudioManager::FollowOutputDevice() {
+    if (!m_headphonesFollowDevice || !m_output)
+        return;
+    const auto state = m_output->State();
+    // Between two devices the last answer stands.
+    if (!state.output_active || state.active_device_id.empty())
+        return;
+    const bool headphones = Audio::LooksLikeHeadphones(state.active_device_id);
+    if (headphones == m_headphones)
+        return;
     m_headphones = headphones;
     ApplySoundLevels();
 }
@@ -739,6 +766,7 @@ void MiniaudioManager::UpdateGraph(std::optional<float> block_seconds) {
     if (!m_engine)
         return;
 
+    FollowOutputDevice();
     ReapAmbientBeds();
 
     // Update spatial audio clustering system

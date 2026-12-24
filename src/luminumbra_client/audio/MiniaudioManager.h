@@ -162,6 +162,7 @@ public:
     }
     bool SetSoundPreset(const std::string& name) override;
     void SetHeadphones(bool headphones) override;
+    bool SetListening(const std::string& choice) override;
     bool HasHeadphoneMode() const override {
         return m_sounds && m_sounds->HasHeadphoneMode();
     }
@@ -418,8 +419,10 @@ private:
     std::unique_ptr<Audio::AudioOutput> m_output;
     SpatializerFactory m_makeSpatializer;
     WorldFollower m_followWorld;
+    void FollowOutputDevice();
     Audio::SoundPreset m_soundPreset = Audio::SoundPreset::Natural;
     bool m_headphones = false;
+    bool m_headphonesFollowDevice = false;
     std::unordered_map<AudioEventID, AudioEventDefinition> m_eventDefinitions;
 
     // For controllable, active sounds

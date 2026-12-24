@@ -1161,19 +1161,19 @@ TEST(SystemConfig, UserVideoAudioRoundTrip) {
 
 TEST(SystemConfig, SoundOutputChoicesPersistAndUnknownPresetsAreIgnored) {
     const auto config = SystemConfig::FromJsonString(
-        R"({"user": {"audio": {"headphones": true, "preset": "night"}}})");
-    EXPECT_TRUE(config.user().audio_headphones);
+        R"({"user": {"audio": {"listening": "headphones", "preset": "night"}}})");
+    EXPECT_EQ(config.user().audio_listening, "headphones");
     EXPECT_EQ(config.user().audio_preset, "night");
     const Luminumbra::TestSupport::ScopedTempFile file("sound_choices_", ".json");
     ASSERT_TRUE(config.SaveUserOverlay(file.Path()));
     const auto reloaded = SystemConfig::LoadLayered("", file.Path());
-    EXPECT_TRUE(reloaded.user().audio_headphones);
+    EXPECT_EQ(reloaded.user().audio_listening, "headphones");
     EXPECT_EQ(reloaded.user().audio_preset, "night");
     EXPECT_EQ(reloaded.ComputeConfigSubHash(), SystemConfig::Defaults().ComputeConfigSubHash());
 
     const auto bad = SystemConfig::FromJsonString(
-        R"({"user": {"audio": {"headphones": 1, "preset": "loudest"}}})");
-    EXPECT_FALSE(bad.user().audio_headphones);
+        R"({"user": {"audio": {"listening": "loudest", "preset": "loudest"}}})");
+    EXPECT_EQ(bad.user().audio_listening, "automatic");
     EXPECT_EQ(bad.user().audio_preset, "natural");
 }
 
