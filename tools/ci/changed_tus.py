@@ -232,9 +232,12 @@ _PCH_SEARCH_CACHE: dict[tuple, tuple[dict, Path | None, int]] = {}
 
 _CONFIGURATION_ONLY_SOURCES = frozenset({
     "src/luminumbra_client/rendering/rhi/Device.cpp",
+    "src/luminumbra_client/rendering/rhi/diligent/DeviceVk.cpp",
+    "src/luminumbra_client/rendering/rhi/diligent/GpuTimestamps.cpp",
     "test/core/profiler_enabled_compile.cpp",
     "test/rendering/dual_backend_diligent.cpp",
     "test/rendering/rhi_device_bringup_test.cpp",
+    "test/rendering/rhi_vulkan_device_test.cpp",
     "test/static_scene/static_scene_test.cpp",
     "tools/persistence/powerloss_shim.c",
 })
@@ -246,7 +249,7 @@ def first_party(relative: Path) -> bool:
     # in the standalone tools/static_scene project, so the repository compile
     # database never lists it. The power-loss shim is a Linux LD_PRELOAD library
     # that the recovery qualification runner compiles itself, so CMake never
-    # lists it either. The Diligent device and its bring-up test only build with
+    # lists it either. The Diligent devices and their tests only build with
     # LUMINUMBRA_ENABLE_DILIGENT, which the fast compile databases leave off. Like the GL3 backend, changes to any of them still
     # force full selection instead of claiming coverage in the default build.
     return (relative.parts[0] in {"src", "include", "test", "tools"}

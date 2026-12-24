@@ -1,0 +1,147 @@
+#include "rendering/rhi/diligent/DeviceVk.h"
+#include "rendering/rhi/diligent/GpuTimestamps.h"
+#include "vulkan_test_messages.h"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <string>
+#include <thread>
+
+// The headless Vulkan device and its timestamps. A software driver is enough.
+namespace {
+using namespace Luminumbra::Rendering;
+namespace Vk = Luminumbra::Rendering::Rhi::DiligentBackend;
+using VulkanTest::joined;
+
+TEST(RhiVulkanDevice, ReportsTheLiveDeviceAndStaysQuiet) {
+    auto made = Vk::DeviceVk::create();
+    ASSERT_TRUE(made.device) << joined(made.snapshot);
+    const auto& snapshot = made.device->snapshot();
+    RecordProperty("adapter", snapshot.adapter.name);
+    EXPECT_EQ(snapshot.requested, Rhi::Backend::Vulkan);
+    EXPECT_EQ(snapshot.effective, Rhi::Backend::Vulkan);
+    EXPECT_EQ(snapshot.failure, Vk::DeviceFailure::None);
+    EXPECT_FALSE(snapshot.adapter.name.empty());
+    EXPECT_TRUE(Vk::missing_requirements(snapshot.adapter).empty());
+    EXPECT_EQ(snapshot.api_major, 1u);
+    EXPECT_GE(snapshot.api_minor, 1u);
+    EXPECT_FALSE(snapshot.validation) << "validation was not requested";
+
+    auto target = made.device->create_target("clear", 4, 2, Diligent::TEX_FORMAT_RGBA8_UNORM);
+    ASSERT_TRUE(target);
+    auto* view = target->GetDefaultView(Diligent::TEXTURE_VIEW_RENDER_TARGET);
+    auto& context = made.device->context();
+    constexpr auto transition = Diligent::RESOURCE_STATE_TRANSITION_MODE_TRANSITION;
+    context.SetRenderTargets(1, &view, nullptr, transition);
+    constexpr float color[] = {1.0f, 0.0f, 0.2f, 1.0f};
+    context.ClearRenderTarget(view, color, transition);
+    const auto pixels = made.device->read(*target, 4);
+    ASSERT_EQ(pixels.size(), 32u);
+    for (std::size_t i = 0; i < pixels.size(); i += 4) {
+        EXPECT_EQ(std::to_integer<int>(pixels[i]), 255);
+        EXPECT_EQ(std::to_integer<int>(pixels[i + 1]), 0);
+        EXPECT_EQ(std::to_integer<int>(pixels[i + 2]), 51);
+    }
+    EXPECT_TRUE(made.device->messages().empty()) << joined(made.device->messages());
+}
+
+TEST(RhiVulkanDevice, ReportsValidationOnlyWhenTheLayerIsLoaded) {
+    auto made = Vk::DeviceVk::create({.validation = true});
+    ASSERT_TRUE(made.device) << joined(made.snapshot);
+    const auto& snapshot = made.device->snapshot();
+    const bool refused = std::ranges::any_of(
+        snapshot.refusals, [](const auto& refusal) { return refusal.feature == "validation"; });
+    EXPECT_NE(snapshot.validation, refused);
+    RecordProperty("validation_layer", snapshot.validation ? "loaded" : "absent");
+    if (snapshot.validation)
+        EXPECT_TRUE(made.device->messages().empty()) << joined(made.device->messages());
+}
+
+TEST(RhiVulkanDevice, RefusesUnsuitableHardwareAndRecovers) {
+    auto made = Vk::DeviceVk::create({.amend_adapters = [](auto& adapters) {
+        for (auto& adapter : adapters)
+            adapter.compute = false;
+    }});
+    EXPECT_FALSE(made.device);
+    EXPECT_FALSE(made.snapshot.effective);
+    EXPECT_EQ(made.snapshot.failure, Vk::DeviceFailure::MissingRequirement);
+    ASSERT_FALSE(made.snapshot.refusals.empty());
+    EXPECT_NE(made.snapshot.refusals[0].reason.find(made.snapshot.adapter.name), std::string::npos);
+
+    made = Vk::DeviceVk::create({.amend_adapters = [](auto& adapters) {
+        adapters.clear();
+    }});
+    EXPECT_FALSE(made.device);
+    EXPECT_FALSE(made.snapshot.effective);
+    EXPECT_EQ(made.snapshot.failure, Vk::DeviceFailure::NoAdapter);
+
+    // A refusal holds nothing, so the next request succeeds.
+    made = Vk::DeviceVk::create();
+    ASSERT_TRUE(made.device) << joined(made.snapshot);
+    const auto second = Vk::DeviceVk::create();
+    EXPECT_FALSE(second.device);
+    EXPECT_FALSE(second.snapshot.effective);
+    EXPECT_EQ(second.snapshot.failure, Vk::DeviceFailure::AlreadyActive);
+    made.device->finish();
+    made.device.reset();
+    made = Vk::DeviceVk::create();
+    EXPECT_TRUE(made.device) << joined(made.snapshot);
+}
+
+TEST(RhiVulkanDevice, ConvertsTicksWithoutOverflow) {
+    EXPECT_EQ(Vk::ticks_to_ns(5, 0), 0u);
+    EXPECT_EQ(Vk::ticks_to_ns(3, 1'000'000'000), 3u);
+    EXPECT_EQ(Vk::ticks_to_ns(38'400'001, 19'200'000), 2'000'000'052u);
+    // Three years at one tick each nanosecond.
+    EXPECT_EQ(Vk::ticks_to_ns(94'608'000'000'000'000, 1'000'000'000), 94'608'000'000'000'000u);
+}
+
+TEST(RhiVulkanDevice, TimestampsArriveInOrder) {
+    auto made = Vk::DeviceVk::create();
+    ASSERT_TRUE(made.device) << joined(made.snapshot);
+    auto& device = *made.device;
+    Vk::GpuTimestamps timer(device.device(), device.context());
+    ASSERT_EQ(timer.supported(), device.snapshot().adapter.timestamps);
+    if (!timer.supported()) {
+        EXPECT_EQ(timer.counter_bits(), 0u);
+        return;
+    }
+    EXPECT_GE(timer.counter_bits(), 36u);
+    std::array<Vk::GpuTimestamps::Query, 2> queries{};
+    timer.create(queries.data(), 2);
+    ASSERT_NE(queries[0], 0u);
+    ASSERT_NE(queries[1], 0u);
+    EXPECT_NE(queries[0], queries[1]);
+    EXPECT_FALSE(timer.available(queries[0])) << "nothing was stamped yet";
+    EXPECT_EQ(timer.result(queries[0]), 0u);
+    EXPECT_FALSE(timer.available(0));
+
+    auto target = device.create_target("timed", 64, 64, Diligent::TEX_FORMAT_RGBA8_UNORM);
+    ASSERT_TRUE(target);
+    timer.stamp(queries[0]);
+    {
+        const Vk::DebugScope scope(device.context(), "Timed clear");
+        auto* view = target->GetDefaultView(Diligent::TEXTURE_VIEW_RENDER_TARGET);
+        constexpr auto transition = Diligent::RESOURCE_STATE_TRANSITION_MODE_TRANSITION;
+        device.context().SetRenderTargets(1, &view, nullptr, transition);
+        device.context().ClearRenderTarget(view, nullptr, transition);
+        device.context().SetRenderTargets(0, nullptr, nullptr, transition);
+    }
+    timer.stamp(queries[1]);
+    device.finish();
+    for (int i = 0; i < 200 && !(timer.available(queries[0]) && timer.available(queries[1])); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    // The profiler keeps its own copy of the timer.
+    const auto copy = timer;
+    ASSERT_TRUE(copy.available(queries[0]));
+    ASSERT_TRUE(copy.available(queries[1]));
+    EXPECT_GT(copy.result(queries[0]), 0u);
+    EXPECT_GE(copy.result(queries[1]), copy.result(queries[0]));
+    timer.destroy(queries.data(), 2);
+    EXPECT_FALSE(copy.available(queries[0]));
+    EXPECT_TRUE(device.messages().empty()) << joined(device.messages());
+}
+} // namespace

@@ -1,0 +1,284 @@
+#include "DeviceVk.h"
+
+#include "DebugOutput.h"
+#include "EngineFactoryVk.h"
+
+#include <atomic>
+#include <cstring>
+#include <exception>
+#include <mutex>
+#include <utility>
+
+namespace Luminumbra::Rendering::Rhi::DiligentBackend {
+namespace {
+using namespace Diligent;
+
+// Diligent reports through one process-wide function pointer without user data,
+// and driver threads may call it.
+struct MessageLog {
+    std::mutex mutex;
+    std::vector<std::string> lines;
+};
+MessageLog& message_log() {
+    static MessageLog log;
+    return log;
+}
+std::vector<std::string> logged() {
+    auto& log = message_log();
+    const std::lock_guard lock(log.mutex);
+    return log.lines;
+}
+
+DebugMessageCallbackType previous_callback = nullptr;
+
+void DILIGENT_CALL_TYPE record_message(DEBUG_MESSAGE_SEVERITY severity,
+                                       const Char* message,
+                                       const Char* function,
+                                       const Char* file,
+                                       int line) {
+    if (severity != DEBUG_MESSAGE_SEVERITY_INFO && message) {
+        auto& log = message_log();
+        const std::lock_guard lock(log.mutex);
+        log.lines.emplace_back(message);
+    }
+    if (previous_callback)
+        previous_callback(severity, message, function, file, line);
+}
+
+// Holds the single device slot and the message hook together.
+std::atomic<bool> active{false};
+bool acquire() {
+    if (active.exchange(true))
+        return false;
+    {
+        auto& log = message_log();
+        const std::lock_guard lock(log.mutex);
+        log.lines.clear();
+    }
+    previous_callback = DebugMessageCallback;
+    SetDebugMessageCallback(record_message);
+    return true;
+}
+void release() {
+    SetDebugMessageCallback(previous_callback);
+    active = false;
+}
+
+bool offered(DEVICE_FEATURE_STATE state) {
+    return state != DEVICE_FEATURE_STATE_DISABLED;
+}
+
+AdapterFacts facts(const GraphicsAdapterInfo& info) {
+    AdapterFacts result;
+    result.name = info.Description;
+    result.vendor_id = info.VendorId;
+    result.device_id = info.DeviceId;
+    switch (info.Type) {
+        case ADAPTER_TYPE_SOFTWARE:
+            result.kind = AdapterKind::Software;
+            break;
+        case ADAPTER_TYPE_INTEGRATED:
+            result.kind = AdapterKind::Integrated;
+            break;
+        case ADAPTER_TYPE_DISCRETE:
+            result.kind = AdapterKind::Discrete;
+            break;
+        default:
+            break;
+    }
+    result.local_memory_bytes = info.Memory.LocalMemory;
+    result.max_texture_2d = info.Texture.MaxTexture2DDimension;
+    result.max_texture_3d = info.Texture.MaxTexture3DDimension;
+    for (Uint32 i = 0; i < info.NumQueues; ++i)
+        result.graphics_queue |=
+            (info.Queues[i].QueueType & COMMAND_QUEUE_TYPE_GRAPHICS) == COMMAND_QUEUE_TYPE_GRAPHICS;
+    result.compute = offered(info.Features.ComputeShaders);
+    result.independent_blend = offered(info.Features.IndependentBlend);
+    result.timestamps = offered(info.Features.TimestampQueries);
+    result.block_compression = offered(info.Features.TextureCompressionBC);
+    return result;
+}
+
+void fail(CapabilitySnapshot& snapshot, DeviceFailure failure, std::string reason) {
+    snapshot.failure = failure;
+    snapshot.refusals.push_back({"Vulkan device", std::move(reason)});
+}
+} // namespace
+
+DeviceVk::Creation DeviceVk::create(const DeviceRequest& request) {
+    Creation result;
+    auto& snapshot = result.snapshot;
+    if (!acquire()) {
+        fail(snapshot, DeviceFailure::AlreadyActive, "a Vulkan device is already in use");
+        return result;
+    }
+    // The destructor releases the slot, on failure as well.
+    std::unique_ptr<DeviceVk> candidate(new DeviceVk);
+    const auto finish = [&](bool created) {
+        result.messages = logged();
+        if (created) {
+            candidate->snapshot_ = snapshot;
+            result.device = std::move(candidate);
+        }
+    };
+
+    auto* factory = GetEngineFactoryVk();
+    std::vector<AdapterFacts> adapters;
+    try {
+        const Version minimum{1, 1};
+        Uint32 count = 0;
+        factory->EnumerateAdapters(minimum, count, nullptr);
+        std::vector<GraphicsAdapterInfo> found(count);
+        if (count)
+            factory->EnumerateAdapters(minimum, count, found.data());
+        for (const auto& info : found) {
+            adapters.push_back(facts(info));
+            adapters.back().id = static_cast<std::uint32_t>(adapters.size() - 1);
+        }
+    } catch (const std::exception& error) {
+        fail(snapshot, DeviceFailure::NoDriver, error.what());
+        finish(false);
+        return result;
+    }
+    if (request.amend_adapters)
+        request.amend_adapters(adapters);
+    if (adapters.empty()) {
+        fail(snapshot, DeviceFailure::NoAdapter, "the driver listed no Vulkan 1.1 adapter");
+        finish(false);
+        return result;
+    }
+    const auto chosen = choose_adapter(adapters);
+    if (!chosen) {
+        snapshot.failure = DeviceFailure::MissingRequirement;
+        snapshot.adapter = adapters.front();
+        for (const auto& adapter : adapters)
+            for (auto& refusal : missing_requirements(adapter)) {
+                refusal.reason = adapter.name + ": " + refusal.reason;
+                snapshot.refusals.push_back(std::move(refusal));
+            }
+        finish(false);
+        return result;
+    }
+    snapshot.adapter = adapters[*chosen];
+
+    try {
+        EngineVkCreateInfo info;
+        info.AdapterId = snapshot.adapter.id;
+        info.EnableValidation = request.validation;
+        info.Features.ComputeShaders = DEVICE_FEATURE_STATE_ENABLED;
+        info.Features.IndependentBlend = DEVICE_FEATURE_STATE_ENABLED;
+        info.Features.TimestampQueries = snapshot.adapter.timestamps
+                                             ? DEVICE_FEATURE_STATE_OPTIONAL
+                                             : DEVICE_FEATURE_STATE_DISABLED;
+        info.Features.TextureCompressionBC = snapshot.adapter.block_compression
+                                                 ? DEVICE_FEATURE_STATE_OPTIONAL
+                                                 : DEVICE_FEATURE_STATE_DISABLED;
+        factory->CreateDeviceAndContextsVk(info, &candidate->device_, &candidate->context_);
+    } catch (const std::exception& error) {
+        fail(snapshot, DeviceFailure::CreationFailed, error.what());
+        finish(false);
+        return result;
+    }
+    if (!candidate->device_ || !candidate->context_) {
+        const auto lines = logged();
+        fail(snapshot,
+             DeviceFailure::CreationFailed,
+             lines.empty() ? "the driver gave no reason" : lines.back());
+        finish(false);
+        return result;
+    }
+
+    // Report what the live device enabled, not what enumeration promised.
+    const auto& live = candidate->device_->GetDeviceInfo();
+    snapshot.effective = Backend::Vulkan;
+    snapshot.api_major = live.APIVersion.Major;
+    snapshot.api_minor = live.APIVersion.Minor;
+    snapshot.adapter.timestamps = live.Features.TimestampQueries == DEVICE_FEATURE_STATE_ENABLED;
+    snapshot.adapter.block_compression =
+        live.Features.TextureCompressionBC == DEVICE_FEATURE_STATE_ENABLED;
+    snapshot.refusals = missing_options(snapshot.adapter);
+    snapshot.validation = request.validation;
+    if (request.validation)
+        for (const auto& line : logged())
+            if (line.find("Validation layer") != std::string::npos &&
+                line.find("is not available") != std::string::npos) {
+                snapshot.validation = false;
+                snapshot.refusals.push_back({"validation", line});
+            }
+    finish(true);
+    return result;
+}
+
+DeviceVk::~DeviceVk() {
+    // Diligent reports an error if a context dies with unsubmitted work.
+    if (context_) {
+        context_->Flush();
+        context_->WaitForIdle();
+    }
+    context_.Release();
+    device_.Release();
+    release();
+}
+
+std::vector<std::string> DeviceVk::messages() const {
+    return logged();
+}
+
+RefCntAutoPtr<ITexture> DeviceVk::create_target(const char* name,
+                                                std::uint32_t width,
+                                                std::uint32_t height,
+                                                TEXTURE_FORMAT format) {
+    TextureDesc desc;
+    desc.Name = name;
+    desc.Type = RESOURCE_DIM_TEX_2D;
+    desc.Width = width;
+    desc.Height = height;
+    desc.Format = format;
+    desc.BindFlags = BIND_RENDER_TARGET | BIND_SHADER_RESOURCE;
+    RefCntAutoPtr<ITexture> texture;
+    device_->CreateTexture(desc, nullptr, &texture);
+    return texture;
+}
+
+std::vector<std::byte> DeviceVk::read(ITexture& texture, std::size_t texel_bytes) {
+    auto desc = texture.GetDesc();
+    const std::size_t row = desc.Width * texel_bytes;
+    const std::size_t rows = desc.Height;
+    desc.Name = "Readback";
+    desc.MipLevels = 1;
+    desc.Usage = USAGE_STAGING;
+    desc.BindFlags = BIND_NONE;
+    desc.CPUAccessFlags = CPU_ACCESS_READ;
+    desc.MiscFlags = MISC_TEXTURE_FLAG_NONE;
+    RefCntAutoPtr<ITexture> staging;
+    device_->CreateTexture(desc, nullptr, &staging);
+    if (!staging)
+        return {};
+    // A copy may not run inside a render pass.
+    context_->SetRenderTargets(0, nullptr, nullptr, RESOURCE_STATE_TRANSITION_MODE_NONE);
+    CopyTextureAttribs copy;
+    copy.pSrcTexture = &texture;
+    copy.pDstTexture = staging;
+    copy.SrcTextureTransitionMode = RESOURCE_STATE_TRANSITION_MODE_TRANSITION;
+    copy.DstTextureTransitionMode = RESOURCE_STATE_TRANSITION_MODE_TRANSITION;
+    context_->CopyTexture(copy);
+    context_->WaitForIdle();
+    MappedTextureSubresource mapped;
+    context_->MapTextureSubresource(staging, 0, 0, MAP_READ, MAP_FLAG_DO_NOT_WAIT, nullptr, mapped);
+    if (!mapped.pData)
+        return {};
+    std::vector<std::byte> pixels(row * rows);
+    for (std::size_t y = 0; y < rows; ++y)
+        std::memcpy(pixels.data() + y * row,
+                    static_cast<const std::byte*>(mapped.pData) + y * mapped.Stride,
+                    row);
+    context_->UnmapTextureSubresource(staging, 0, 0);
+    return pixels;
+}
+
+void DeviceVk::finish() {
+    context_->Flush();
+    context_->WaitForIdle();
+    context_->FinishFrame();
+}
+} // namespace Luminumbra::Rendering::Rhi::DiligentBackend

@@ -2159,6 +2159,29 @@ if(LUMINUMBRA_ENABLE_DILIGENT)
         find_package(OpenGL REQUIRED)
         target_link_libraries(rhi_pilot_flip_test PRIVATE OpenGL::GL)
     endif()
+
+    # The headless Vulkan device and its timestamps. The backend sources
+    # stay out of luminumbra_client until the
+    # client can select them.
+    add_executable(rhi_vulkan_pass_test
+        rendering/rhi_vulkan_device_test.cpp
+        ../src/luminumbra_client/rendering/rhi/diligent/DeviceVk.cpp
+        ../src/luminumbra_client/rendering/rhi/diligent/GpuTimestamps.cpp
+    )
+    target_compile_definitions(rhi_vulkan_pass_test PRIVATE
+        LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
+    )
+    target_include_directories(rhi_vulkan_pass_test PRIVATE
+        "${diligentcore_SOURCE_DIR}/Common/interface"
+        "${diligentcore_SOURCE_DIR}/Platforms/interface"
+        "${diligentcore_SOURCE_DIR}/Platforms/Basic/interface"
+    )
+    target_link_libraries(rhi_vulkan_pass_test PRIVATE
+        rhi_vulkan_rules
+        luminumbra_client
+        gtest_main
+        Diligent-GraphicsEngineVk-static
+    )
 endif()
 
 #  GL-free particle determinism unit tests (emitter descriptor surface).
@@ -4041,6 +4064,7 @@ set(LUMINUMBRA_GL_GTEST_TARGETS
     pilot_shader_reflection_test
     rhi_device_bringup_test
     rhi_pilot_flip_test
+    rhi_vulkan_pass_test
     gamepad_player_controller_test
 )
 # register the RHI device-bringup GPU ctest only when Diligent is
@@ -4048,6 +4072,7 @@ set(LUMINUMBRA_GL_GTEST_TARGETS
 if(LUMINUMBRA_ENABLE_DILIGENT)
     list(APPEND LUMINUMBRA_GTEST_TARGETS rhi_device_bringup_test)
     list(APPEND LUMINUMBRA_GTEST_TARGETS rhi_pilot_flip_test)
+    list(APPEND LUMINUMBRA_GTEST_TARGETS rhi_vulkan_pass_test)
 endif()
 # register the pilot reflection-parity GPU ctest only when the
 # slangc toolchain was found at configure time.

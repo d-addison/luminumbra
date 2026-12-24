@@ -1,0 +1,72 @@
+#pragma once
+
+#include "DeviceProbe.h"
+
+#include "DeviceContext.h"
+#include "RefCntAutoPtr.hpp"
+#include "RenderDevice.h"
+#include "Texture.h"
+
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+// One headless Vulkan device with one graphics queue. Private to the Diligent
+// backend and its tests: nothing selects it at run time yet.
+namespace Luminumbra::Rendering::Rhi::DiligentBackend {
+
+struct DeviceRequest {
+    bool validation = false;
+    // Edits the facts the driver reported, before they are judged. Tests use it
+    // to stand in for hardware that lacks a feature.
+    std::function<void(std::vector<AdapterFacts>&)> amend_adapters;
+};
+
+class DeviceVk {
+public:
+    struct Creation {
+        std::unique_ptr<DeviceVk> device; // Null on failure.
+        CapabilitySnapshot snapshot;      // Always filled in.
+        std::vector<std::string> messages;
+    };
+
+    // Never throws and never leaves a half-made device behind. Diligent allows one
+    // Vulkan device per process, so a second request fails while one is live.
+    static Creation create(const DeviceRequest& request = {});
+    ~DeviceVk();
+    DeviceVk(const DeviceVk&) = delete;
+    DeviceVk& operator=(const DeviceVk&) = delete;
+
+    const CapabilitySnapshot& snapshot() const {
+        return snapshot_;
+    }
+    Diligent::IRenderDevice& device() {
+        return *device_;
+    }
+    Diligent::IDeviceContext& context() {
+        return *context_;
+    }
+
+    // Warnings and errors from Diligent and the validation layer since creation.
+    std::vector<std::string> messages() const;
+
+    Diligent::RefCntAutoPtr<Diligent::ITexture> create_target(const char* name,
+                                                              std::uint32_t width,
+                                                              std::uint32_t height,
+                                                              Diligent::TEXTURE_FORMAT format);
+    // Tightly packed rows of the base level, first texture row first. Waits for
+    // the GPU, so it is for tests and captures only. Empty on failure.
+    std::vector<std::byte> read(Diligent::ITexture& texture, std::size_t texel_bytes);
+    // Submits recorded work and waits for it.
+    void finish();
+
+private:
+    DeviceVk() = default;
+
+    CapabilitySnapshot snapshot_;
+    Diligent::RefCntAutoPtr<Diligent::IRenderDevice> device_;
+    Diligent::RefCntAutoPtr<Diligent::IDeviceContext> context_;
+};
+
+} // namespace Luminumbra::Rendering::Rhi::DiligentBackend

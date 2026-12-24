@@ -1153,7 +1153,7 @@ file(WRITE "${{CMAKE_BINARY_DIR}}/gl-targets.txt" "${{LUMINUMBRA_GL_GTEST_TARGET
                     self.assertIn('render_smoke_test', gl_targets)
                     optional_targets = {
                         'rhi_device_bringup_test', 'rhi_pilot_flip_test',
-                        'pilot_shader_reflection_test',
+                        'rhi_vulkan_pass_test', 'pilot_shader_reflection_test',
                     }
                     required_gl_targets = {
                         'render_smoke_test', 'render_capture_test',
@@ -1190,7 +1190,7 @@ file(WRITE "${{CMAKE_BINARY_DIR}}/gl-targets.txt" "${{LUMINUMBRA_GL_GTEST_TARGET
                                          ['luminumbra_gl_context'], name)
                     self.assertNotIn('RESOURCE_LOCK', properties['native.common_tests'])
                     for target in ('rhi_device_bringup_test', 'rhi_pilot_flip_test',
-                                   'pilot_shader_reflection_test'):
+                                   'rhi_vulkan_pass_test', 'pilot_shader_reflection_test'):
                         self.assertEqual('native.' + target in tests, optional == 'ON')
                     for name, method in cases.items():
                         with self.subTest(test=name):
