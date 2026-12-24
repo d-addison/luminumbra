@@ -27,6 +27,7 @@ struct ServerWorldRunner::SessionParts {
 bool ServerWorldRunner::LoadPackages() {
     // The session is new, so nothing uses an earlier set of packages.
     if (m_hearths.Register(*m_session, m_bootError) && m_needs.Register(*m_session, m_bootError) &&
+        m_props.Register(*m_session, m_bootError) &&
         world::LoadScriptPackages(*m_session, m_config.packages_path, m_packages, m_bootError))
         return true;
     LUMINUMBRA_CORE_ERROR("ServerWorldRunner: {}", m_bootError);
@@ -81,6 +82,7 @@ bool ServerWorldRunner::PrepareSession() {
                                              ? std::filesystem::path(m_config.root_path) /
                                                    "data/common/foliage/species"
                                              : m_config.species_directory);
+    m_parts->players.SetProps(&m_props);
     if (!m_parts->players.Register(*m_session, m_config.body_plan->biped, std::move(seeds))) {
         m_bootError = "Session player state refused";
         return false;

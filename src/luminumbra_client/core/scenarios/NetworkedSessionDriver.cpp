@@ -19,6 +19,7 @@
 #include "luminumbra_common/world/BodyNeeds.h"
 #include "luminumbra_common/world/GameSession.h"
 #include "luminumbra_common/world/Hearths.h"
+#include "luminumbra_common/world/LooseProps.h"
 #include "luminumbra_common/world/ScriptPackages.h"
 #include "luminumbra_common/world/SurfaceWorkBudget.h"
 #include "luminumbra_common/world/WorldStreamingState.h"
@@ -213,6 +214,7 @@ struct NetworkedSessionDriver::Impl {
     Luminumbra::world::ScriptPackages host_packages;
     Luminumbra::world::Hearths host_hearths;
     Luminumbra::world::BodyNeedsModule host_needs{host_hearths};
+    Luminumbra::world::LooseProps host_props;
     std::unique_ptr<Luminumbra::world::GameSession> host_session;
 
     std::unique_ptr<Luminumbra::Net::LoopbackTransport> host_transport;
@@ -281,11 +283,19 @@ bool NetworkedSessionDriver::Begin(Luminumbra::world::GameSession* client_sessio
     // tuning) before the host world exists, so both peers select the same identity and hash
     // recipe. Never substitute runtime defaults: the client may run an overridden config.
     m_impl->host_session->ApplySystemConfig(client_session->AppliedSystemConfig());
+    // Both worlds hold the same props, so the host reads the same installed kits.
+    try {
+        m_impl->host_props.SetKinds(Luminumbra::World::InstalledPropKinds(config.root_path));
+    } catch (const std::exception& error) {
+        m_failure_reason = error.what();
+        return false;
+    }
     // That configuration already holds the game's layer; only the content folders remain.
     if (!m_impl->host_session->SetGamePackage(
             {.config = {}, .content_roots = client_session->ContentRoots()}, m_failure_reason) ||
         !m_impl->host_hearths.Register(*m_impl->host_session, m_failure_reason) ||
         !m_impl->host_needs.Register(*m_impl->host_session, m_failure_reason) ||
+        !m_impl->host_props.Register(*m_impl->host_session, m_failure_reason) ||
         !Luminumbra::world::LoadScriptPackages(
             *m_impl->host_session, config.packages_path, m_impl->host_packages, m_failure_reason))
         return false;

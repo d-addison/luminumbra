@@ -23,6 +23,8 @@ namespace Luminumbra::world {
 
 class GameSession;
 
+class LooseProps;
+
 // The species that the players of a session can plant.
 struct SessionSeeds;
 [[nodiscard]] std::shared_ptr<const SessionSeeds>
@@ -45,6 +47,10 @@ public:
     // Before the session ticks or takes a checkpoint. All worlds need the same seeds. Without
     // them nothing can be planted.
     void SetSeeds(std::shared_ptr<const SessionSeeds> seeds);
+    // The loose props of the same session, which these hands also move. Null: no props.
+    void SetProps(LooseProps* props) {
+        m_props = props;
+    }
 
     // `tick` is the one that comes next. `player` drives the avatar with index `avatar`. An
     // action that was decided before changes nothing, because inputs repeat it.
@@ -68,6 +74,7 @@ public:
 
 private:
     std::shared_ptr<const SessionSeeds> m_seeds;
+    LooseProps* m_props = nullptr;
     std::map<std::uint64_t, Player> m_players;
 };
 

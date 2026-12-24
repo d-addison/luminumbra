@@ -51,6 +51,11 @@ public:
     [[nodiscard]] bool Register(GameSession& session,
                                 std::shared_ptr<const luminumbra::game::BipedPolicy> policy,
                                 std::shared_ptr<const SessionSeeds> seeds = {});
+    // Before Register, when the session has props. They must outlive the session.
+    void SetProps(LooseProps* props) {
+        m_props = props;
+        m_actions.SetProps(props);
+    }
     // Names the host's own avatars and removes every later one. A saved world can hold avatars
     // of guests that nobody can return to, because it has no usable record of them.
     [[nodiscard]] bool
@@ -90,6 +95,7 @@ private:
 
     World::SessionRoster m_roster;
     SessionActions m_actions;
+    LooseProps* m_props = nullptr;
     std::shared_ptr<const luminumbra::game::BipedPolicy> m_policy;
 };
 

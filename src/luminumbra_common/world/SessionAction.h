@@ -49,6 +49,8 @@ enum class SessionActionResult : std::uint8_t {
     NoSeeds = 8,
     NotRipe = 9,
     Unsupported = 10, // malformed, or something this world does not know
+    TooHeavy = 11,
+    Taken = 12, // another player holds it
 };
 
 inline constexpr std::size_t kSessionActionBytes = 21;

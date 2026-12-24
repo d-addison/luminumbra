@@ -42,6 +42,7 @@
 #include "luminumbra_common/world/BodyNeeds.h"
 #include "luminumbra_common/world/GameSession.h"
 #include "luminumbra_common/world/Hearths.h"
+#include "luminumbra_common/world/LooseProps.h"
 #include "luminumbra_common/world/PlayerAvatar.h"
 #include "luminumbra_common/world/ScriptPackages.h"
 
@@ -534,6 +535,9 @@ public:
     world::GameSession* Session() {
         return m_session.get();
     }
+    [[nodiscard]] world::LooseProps& Props() {
+        return m_props;
+    }
 
     //  the deterministic player avatars spawned at boot (empty when
     // avatar_count == 0). Read-only view for tests/telemetry.
@@ -672,6 +676,7 @@ private:
     world::ScriptPackages m_packages;
     world::Hearths m_hearths;
     world::BodyNeedsModule m_needs{m_hearths};
+    world::LooseProps m_props;
     std::unique_ptr<world::GameSession> m_session;
     const Net::SessionTickRecord* m_sessionRecord = nullptr;
     bool m_sessionRecordApplied = false;

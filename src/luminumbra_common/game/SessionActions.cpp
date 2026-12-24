@@ -8,6 +8,7 @@
 #include "../systems/FarmingSystem.h"
 #include "../systems/SHIELD_WorldSystem.h"
 #include "../world/GameSession.h"
+#include "../world/LooseProps.h"
 
 #include <algorithm>
 #include <bit>
@@ -114,6 +115,33 @@ struct Actor {
     Vec3 aim;
     SessionActions::Player& player;
     const std::vector<luminumbra::foliage::SpeciesTemplate>& species;
+    LooseProps* props;
+
+    PropWalker Hand() const {
+        return {.body = self.body.id, .feet = glm::dvec3(avatars[self.avatar].position)};
+    }
+
+    static Result Answer(PropRefusal refusal) {
+        switch (refusal) {
+            case PropRefusal::None:
+                return Result::Done;
+            case PropRefusal::NothingThere:
+                return Result::NothingThere;
+            case PropRefusal::TooFar:
+                return Result::TooFar;
+            case PropRefusal::TooHeavy:
+                return Result::TooHeavy;
+            case PropRefusal::HandsFull:
+                return Result::HandsFull;
+            case PropRefusal::Taken:
+                return Result::Taken;
+            case PropRefusal::NothingHeld:
+                return Result::NothingHeld;
+            case PropRefusal::Full:
+                break;
+        }
+        return Result::Unavailable;
+    }
 
     Result EditGround(bool fill) const {
         // Ground must not grow into anybody.
@@ -169,9 +197,6 @@ struct Actor {
     }
 
     Result PickUp() const {
-        const auto place = FreePlace(player);
-        if (!place)
-            return Result::HandsFull;
         const auto& store = session.GetGroundObjects();
         constexpr auto kReach = static_cast<std::int64_t>(kItemRadius * 1000.0f);
         auto best = kReach * kReach + 1;
@@ -202,6 +227,15 @@ struct Actor {
         }
         for (const auto& key : regions)
             store.for_each_in_region(key, visit);
+        // A prop takes no place among the items. Whichever is nearer to the aim is meant.
+        if (const auto prop = props ? props->NearestTo(glm::dvec3(aim)) : std::nullopt) {
+            const auto away = props->CenterOf(*prop) - glm::dvec3(aim);
+            if (chosen == 0 || glm::dot(away, away) * 1e6 < static_cast<double>(best))
+                return Answer(props->PickUp(Hand(), glm::dvec3(aim)).refusal);
+        }
+        const auto place = FreePlace(player);
+        if (!place)
+            return Result::HandsFull;
         if (chosen == 0)
             return Result::NothingThere;
         player.items[*place] = session.TakeGroundObject(chosen);
@@ -213,6 +247,8 @@ struct Actor {
     }
 
     Result Throw() const {
+        if (props && props->HeldBy(self.body.id))
+            return Answer(props->Release(Hand(), glm::dvec3(aim)).refusal);
         auto& held = player.items[player.in_hand];
         if (!held)
             return Result::NothingHeld;
@@ -248,7 +284,8 @@ struct Actor {
             target = &entry;
         }
         if (!target)
-            return Result::NothingThere;
+            return props ? Answer(props->Strike(Hand(), glm::dvec3(aim)).refusal)
+                         : Result::NothingThere;
         const Vec3 away = avatars[target->avatar].position - avatars[self.avatar].position;
         const float length = std::sqrt(away.x * away.x + away.z * away.z);
         if (length < 0.01f)
@@ -335,7 +372,8 @@ void SessionActions::Apply(GameSession& session,
                    static_cast<float>(action.aim_mm[1]) * 0.001f,
                    static_cast<float>(action.aim_mm[2]) * 0.001f);
     state.last_result =
-        Actor{session, avatars, roster, *self, tick, action, aim, state, m_seeds->species}.Run();
+        Actor{session, avatars, roster, *self, tick, action, aim, state, m_seeds->species, m_props}
+            .Run();
 }
 
 void SessionActions::Depart(GameSession& session, std::uint64_t player, const Vec3& position) {
@@ -411,7 +449,7 @@ bool SessionActions::RestoreSaved(std::string_view bytes) {
         player.harvests = Get<std::uint16_t>(bytes, at);
         player.in_hand = Get<std::uint8_t>(bytes, at);
         if (id <= previous || player.last_sequence == 0 || !KnownSessionAction(kind) ||
-            result > static_cast<std::uint8_t>(Result::Unsupported) || player.seeds > kMaxCount ||
+            result > static_cast<std::uint8_t>(Result::Taken) || player.seeds > kMaxCount ||
             player.harvests > kMaxCount || player.in_hand >= kSessionCarriedItems ||
             Get<std::uint8_t>(bytes, at) != 0)
             return false;
