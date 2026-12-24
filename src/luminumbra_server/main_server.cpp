@@ -67,8 +67,8 @@
 namespace fs = std::filesystem;
 
 #include "ServerCliOptions.h"
+#include "ServerModes.h"
 #include "modes/Modes.h"
-#include "modes/ServerDiscovery.h"
 
 bool HasWorldPresets(const fs::path& candidate) {
     std::error_code ec;
@@ -542,96 +542,5 @@ int main(int argc, char* argv[]) {
         options.preset_json_override = std::move(json_text);
     }
 
-    if (!options.residency_route.empty()) {
-        return RunMovingResidency(options);
-    }
-    if (options.populated_continuation) {
-        if (!options.SupportsRegionalCadenceWorkload() || options.regional_cadence_workload ||
-            options.sim_budget || options.smoke)
-            return 2;
-        return RunPopulatedContinuation(options);
-    }
-    if (!options.mutate_replay_fixture.empty()) {
-        return RunMutateReplayFixture(options);
-    }
-    if (options.lockstep_loopback) {
-        return RunLockstepLoopback(options);
-    }
-    if (!options.replay_path.empty()) {
-        return RunReplay(options);
-    }
-    if (!options.record_path.empty()) {
-        return RunRecord(options);
-    }
-    if (options.heavy) {
-        return RunHeavy(options);
-    }
-    if (options.weather_bench) {
-        return RunWeatherBench(options);
-    }
-    if (options.aether_bench) {
-        return RunAetherBench(options);
-    }
-    if (options.wind_bench) {
-        return RunWindBench(options);
-    }
-    if (options.net_soak) {
-        return RunNetSoak(options);
-    }
-    if (options.net_soak_client) {
-        return RunNetSoakClient(options);
-    }
-    if (options.session) {
-        if (options.discovery.find_lan_server && !FindLanServer(options))
-            return 1;
-        return options.net_host ? RunSessionHost(options) : RunSessionJoin(options);
-    }
-    if (options.net_host) {
-        if (options.udp) {
-#ifdef LUMINUMBRA_ENABLE_GNS
-            return RunGnsHost(options);
-#else
-            LUMINUMBRA_CORE_ERROR(
-                "--udp requires a build configured with -DLUMINUMBRA_ENABLE_GNS=ON");
-            return 2;
-#endif
-        }
-        if (options.steam) {
-#ifdef LUMINUMBRA_ENABLE_STEAM
-            return RunSteamHost(options);
-#else
-            LUMINUMBRA_CORE_ERROR(
-                "--steam requires a build configured with -DLUMINUMBRA_ENABLE_STEAM=ON");
-            return 2;
-#endif
-        }
-        return RunNetHost(options);
-    }
-    if (options.net_join) {
-        if (options.udp) {
-#ifdef LUMINUMBRA_ENABLE_GNS
-            return RunGnsJoin(options);
-#else
-            LUMINUMBRA_CORE_ERROR(
-                "--udp requires a build configured with -DLUMINUMBRA_ENABLE_GNS=ON");
-            return 2;
-#endif
-        }
-        if (options.steam) {
-#ifdef LUMINUMBRA_ENABLE_STEAM
-            return RunSteamJoin(options);
-#else
-            LUMINUMBRA_CORE_ERROR(
-                "--steam requires a build configured with -DLUMINUMBRA_ENABLE_STEAM=ON");
-            return 2;
-#endif
-        }
-        if (options.discovery.find_lan_server && !FindLanServer(options))
-            return 1;
-        return RunNetJoin(options);
-    }
-    if (options.replicate) {
-        return RunReplicate(options);
-    }
-    return options.smoke ? RunSmoke(options) : RunServer(options);
+    return RunServerMode(options, GameServerModes());
 }

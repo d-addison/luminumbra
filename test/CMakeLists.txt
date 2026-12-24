@@ -3792,6 +3792,14 @@ target_link_libraries(sdk_services_test PRIVATE
 luminumbra_configure_first_party_target(sdk_services_test)
 luminumbra_pin_fp_determinism(sdk_services_test)
 
+# Mode selection without a world: the test supplies every mode function itself.
+add_executable(server_modes_test server/ServerModes_test.cpp
+    ../src/luminumbra_server/modes/ServerModes.cpp
+    ../src/luminumbra_server/modes/SessionModes.cpp)
+target_include_directories(server_modes_test PRIVATE ../src)
+target_link_libraries(server_modes_test PRIVATE gtest_main luminumbra_common)
+luminumbra_configure_first_party_target(server_modes_test)
+
 add_executable(authority_contributor_test common/AuthorityContributor_test.cpp)
 target_include_directories(authority_contributor_test PRIVATE ../src)
 target_link_libraries(authority_contributor_test PRIVATE gtest_main luminumbra_common)
@@ -4178,6 +4186,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     mod_dependency_solver_test
     native_plugin_loader_test
     authority_contributor_test
+    server_modes_test
     sdk_services_test
     container_test
     game_session_container_persistence_test
