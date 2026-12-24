@@ -3071,7 +3071,9 @@ add_executable(frontier_gates_test
     fields/energy_field_state_test.cpp
     fields/source_identity_test.cpp
     persistence/world_save_service_test.cpp
+    persistence/creature_body_codec_test.cpp
     persistence/creature_persistence_test.cpp
+    ai/creature_tier_transfer_test.cpp
     persistence/plant_persistence_test.cpp
     persistence/plant_v2_test.cpp
     persistence/world_save_region_format_test.cpp

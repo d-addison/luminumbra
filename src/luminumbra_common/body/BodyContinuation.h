@@ -78,6 +78,21 @@ struct BodyContinuation {
     friend bool operator==(const BodyContinuation&, const BodyContinuation&) = default;
 };
 
+// The rules that every saved body obeys, whoever controls it: shape order, coordinate
+// range, live queued edges, impulses of the committed tick and a walkable support.
+[[nodiscard]] bool ValidContinuationState(const BodyState& state,
+                                          const SweepShapeSet& shapes,
+                                          std::span<const BodyImpulse> pending);
+
+enum class BodyClearance : std::uint8_t {
+    Clear,
+    Blocked,
+    Unsupported
+};
+// Checks a resting body against a finalized scene. The body's own support must be in it.
+[[nodiscard]] BodyClearance CheckClearance(const BodyEntry& entry,
+                                           std::span<const SweepCandidate> scene);
+
 // Controller scalar v3 carries the BodyCodec bytes unchanged. The caller
 // supplies the build's precision-tagged scalar version. Refusal is atomic.
 [[nodiscard]] bool EncodeContinuation(const BodyContinuation& record,
