@@ -365,6 +365,18 @@ TEST_F(HeadlessAudioTest, TeardownRejectsEachResidualResourceAndAcceptsADrainedG
     CheckStopped();
 }
 
+TEST_F(HeadlessAudioTest, AnAmbientBedCountsAsAVoiceWithItsOwnEnvelopeNode) {
+    ASSERT_TRUE(harness.Load(manifest));
+    const auto before = harness.Resources();
+    harness.Manager().SetAmbientBedTarget("track", 1.0f);
+    ASSERT_EQ(harness.Manager().AmbientBedCount(), 1u);
+    const auto live = harness.Resources();
+    EXPECT_EQ(live.voices, before.voices + 1);
+    EXPECT_EQ(live.nodes, before.nodes + 2);
+    ASSERT_TRUE(harness.Shutdown());
+    CheckStopped();
+}
+
 TEST_F(HeadlessAudioTest, FailedReloadClosesTheStreamAndCanRecover) {
     ASSERT_TRUE(harness.Load(manifest));
     harness.Manager().PlayMusic("track");
