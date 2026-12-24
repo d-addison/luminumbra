@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -17,6 +18,8 @@
 #include <glm/gtc/quaternion.hpp>
 
 namespace Luminumbra::World {
+
+class LandmarkVolumes;
 
 enum class PlantLayer : std::uint8_t {
     Tree,
@@ -33,7 +36,13 @@ struct PlantSiteRules {
     glm::vec2 spawn{0.0f};
     float clear_radius_m = 16.0f;
     float clear_overlook_m = 20.0f;
+    std::shared_ptr<const LandmarkVolumes> landmarks{};
 };
+
+// The rules of the world. What is drawn and what is tended must both start from these. The spawn is
+// the one the generator picks: the saved one moves with the player. Slow to find in a drowned
+// world.
+[[nodiscard]] PlantSiteRules WorldPlantRules(const Systems::SHIELD_WorldSystem& world);
 
 struct PlantSite {
     glm::vec3 position{0.0f}; // already settled into the ground
@@ -62,7 +71,16 @@ struct PlantSite {
 [[nodiscard]] std::uint64_t PlantRankCutoff(std::span<const std::uint64_t> ranks,
                                             std::size_t limit);
 
-// The wild tree nearest `at` on the ground plane, within `reach` metres.
+// The trees that stand in the cell, in site order: the one answer to "is there a tree here", for
+// drawing and for tending. Landmarks come last, so protecting one never brings other trees in.
+[[nodiscard]] std::vector<PlantSite> StandingTrees(std::uint64_t seed,
+                                                   std::span<const std::string> biome_names,
+                                                   const PlantSiteRules& rules,
+                                                   const ScatterQueries& queries,
+                                                   std::int32_t cell_x,
+                                                   std::int32_t cell_z);
+
+// The standing tree nearest `at` on the ground plane, within `reach` metres.
 [[nodiscard]] std::optional<PlantSite> NearestWildTree(std::uint64_t seed,
                                                        std::span<const std::string> biome_names,
                                                        const PlantSiteRules& rules,

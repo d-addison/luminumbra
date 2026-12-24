@@ -1,5 +1,9 @@
 #include "PlantSites.h"
 
+#include "../systems/SHIELD_WorldSystem.h"
+#include "LandmarkVolumes.h"
+#include "TerrainSpawn.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -190,6 +194,14 @@ void ForEachSite(PlantLayer layer,
 
 } // namespace
 
+PlantSiteRules WorldPlantRules(const Systems::SHIELD_WorldSystem& world) {
+    const auto spawn = TerrainSpawn(world);
+    PlantSiteRules rules;
+    rules.spawn = {spawn.x, spawn.z};
+    rules.landmarks = world.landmarks();
+    return rules;
+}
+
 float ScatterTreeCover(const std::string& biome, float vegetation) {
     if (const auto* cover = FindCover(biome))
         return cover->trees;
@@ -225,6 +237,28 @@ std::uint64_t PlantRankCutoff(std::span<const std::uint64_t> ranks, std::size_t 
     return sorted[limit];
 }
 
+std::vector<PlantSite> StandingTrees(std::uint64_t seed,
+                                     std::span<const std::string> biome_names,
+                                     const PlantSiteRules& rules,
+                                     const ScatterQueries& queries,
+                                     std::int32_t cell_x,
+                                     std::int32_t cell_z) {
+    // The height of a mesh differs between peers, so every tree counts as tall.
+    constexpr double kTall = std::numeric_limits<double>::max();
+    auto sites = PlantSites(PlantLayer::Tree, seed, biome_names, rules, queries, cell_x, cell_z);
+    std::vector<std::uint64_t> ranks;
+    ranks.reserve(sites.size());
+    for (const auto& site : sites)
+        ranks.push_back(site.rank);
+    const std::uint64_t cutoff = PlantRankCutoff(ranks, kMaxTreesPerCell);
+    std::erase_if(sites, [&](const PlantSite& site) {
+        return site.rank >= cutoff ||
+               (rules.landmarks &&
+                !rules.landmarks->allows({site.position.x, site.position.z}, kTall, site.rank));
+    });
+    return sites;
+}
+
 std::optional<PlantSite> NearestWildTree(std::uint64_t seed,
                                          std::span<const std::string> biome_names,
                                          const PlantSiteRules& rules,
@@ -249,17 +283,10 @@ std::optional<PlantSite> NearestWildTree(std::uint64_t seed,
                 });
             if (!close)
                 continue;
-            const auto sites =
-                PlantSites(PlantLayer::Tree, seed, biome_names, rules, queries, cx, cz);
-            std::vector<std::uint64_t> ranks;
-            ranks.reserve(sites.size());
-            for (const auto& site : sites)
-                ranks.push_back(site.rank);
-            const std::uint64_t cutoff = PlantRankCutoff(ranks, kMaxTreesPerCell);
-            for (const auto& site : sites) {
+            for (const auto& site : StandingTrees(seed, biome_names, rules, queries, cx, cz)) {
                 const float dx = site.position.x - at.x, dz = site.position.z - at.z;
                 const float distance = dx * dx + dz * dz;
-                if (site.rank >= cutoff || distance > best_distance ||
+                if (distance > best_distance ||
                     (best && distance == best_distance && site.rank >= best->rank))
                     continue;
                 best = site;

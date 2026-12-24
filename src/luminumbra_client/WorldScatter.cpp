@@ -1,7 +1,8 @@
 #include "WorldScatter.h"
 
+#include "luminumbra_common/systems/SHIELD_WorldSystem.h"
+#include "luminumbra_common/world/LandmarkVolumes.h"
 #include "rendering/ImpostorCoverage.h"
-#include "rendering/LandmarkVolumes.h"
 
 #include <algorithm>
 #include <cmath>
@@ -34,6 +35,18 @@ std::vector<ScatterPart> ScatterTreeParts(std::span<const std::string> canopies,
     if (parts.empty())
         add(Rendering::TreeMeshPrefix());
     return parts;
+}
+
+ScatterParams ScatterWorldParams(const Systems::SHIELD_WorldSystem& world) {
+    const auto rules = World::WorldPlantRules(world);
+    ScatterParams params;
+    params.seed = static_cast<std::uint64_t>(world.get_seed());
+    params.biome_names = ScatterBiomeNames(world);
+    params.spawn_anchor = rules.spawn;
+    params.spawn_clear_radius_m = rules.clear_radius_m;
+    params.spawn_clear_overlook_m = rules.clear_overlook_m;
+    params.landmarks = rules.landmarks;
+    return params;
 }
 
 WorldScatter::WorldScatter(ScatterParams params, ScatterQueries queries)
@@ -116,19 +129,40 @@ std::vector<ScatterPlacement> WorldScatter::rocks(ScatterCell cell) const {
     return out;
 }
 
+std::vector<ScatterPlacement> WorldScatter::trees(ScatterCell cell) const {
+    const World::PlantSiteRules rules{m_params.spawn_anchor,
+                                      m_params.spawn_clear_radius_m,
+                                      m_params.spawn_clear_overlook_m,
+                                      m_params.landmarks};
+    std::vector<ScatterPlacement> out;
+    for (const auto& site : World::StandingTrees(
+             m_params.seed, m_params.biome_names, rules, m_queries, cell.x, cell.z)) {
+        ScatterPlacement placement{.position = site.position,
+                                   .scale = site.scale,
+                                   .rotation = site.rotation,
+                                   .settle = site.settle};
+        if (choose_part(ScatterLayer::Tree, site.biome, site.part_roll, placement.part))
+            out.push_back(placement);
+    }
+    return out;
+}
+
 std::vector<ScatterPlacement> WorldScatter::cell(ScatterCell cell) const {
     std::vector<ScatterPlacement> out;
     if (m_layer_parts.at(static_cast<std::size_t>(cell.layer)).empty())
         return out;
     if (cell.layer == ScatterLayer::Rock)
         return rocks(cell);
-    const auto layer =
-        cell.layer == ScatterLayer::Tree ? World::PlantLayer::Tree : World::PlantLayer::Bush;
-    const World::PlantSiteRules rules{
-        m_params.spawn_anchor, m_params.spawn_clear_radius_m, m_params.spawn_clear_overlook_m};
+    if (cell.layer == ScatterLayer::Tree)
+        return trees(cell);
     std::vector<std::uint64_t> rank;
-    for (const auto& site : World::PlantSites(
-             layer, m_params.seed, m_params.biome_names, rules, m_queries, cell.x, cell.z)) {
+    for (const auto& site : World::PlantSites(World::PlantLayer::Bush,
+                                              m_params.seed,
+                                              m_params.biome_names,
+                                              {},
+                                              m_queries,
+                                              cell.x,
+                                              cell.z)) {
         ScatterPlacement placement{.position = site.position,
                                    .scale = site.scale,
                                    .rotation = site.rotation,

@@ -7614,14 +7614,12 @@ int main(int argc, char* argv[]) {
                     }
                     if (ws && (scatter_starts ||
                                ws->water_seed_terrain_generation() != world_scatter_generation)) {
-                        const auto anchor = gameSession->GetMetadata().spawnPoint;
                         world_scatter_generation = ws->water_seed_terrain_generation();
                         auto scatter =
                             Luminumbra::Client::MakeWorldScatter(*ws,
                                                                  renderPipeline,
                                                                  g_procgen.rockTops,
                                                                  g_procgen.bushTops,
-                                                                 {anchor.x, anchor.z},
                                                                  g_app.kits.CollisionShapes());
                         if (world_scatter)
                             world_scatter->replace(std::move(scatter));

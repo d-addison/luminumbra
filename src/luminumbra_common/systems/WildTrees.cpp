@@ -5,7 +5,6 @@
 #include "../foliage/SpeciesRegistry.h"
 #include "../world/PlantSites.h"
 #include "../world/RockSites.h"
-#include "../world/TerrainSpawn.h"
 #include "FarmingSystem.h"
 #include "PlantGrowthSystem.h"
 #include "SHIELD_WorldSystem.h"
@@ -22,6 +21,7 @@ std::optional<World::PlantSite> TreeAt(const ::Luminumbra::Systems::SHIELD_World
                                        const ::Luminumbra::Vec3& at) {
     World::PlantSiteRules rules;
     rules.spawn = clearing;
+    rules.landmarks = world.landmarks();
     return World::NearestWildTree(static_cast<std::uint64_t>(world.get_seed()),
                                   World::ScatterBiomeNames(world),
                                   rules,
@@ -48,8 +48,7 @@ entt::entity PlantOf(const entt::registry& registry, const World::PlantSite& tre
 } // namespace
 
 glm::vec2 WildTreeClearing(const ::Luminumbra::Systems::SHIELD_WorldSystem& world) {
-    const auto spawn = World::TerrainSpawn(world);
-    return {spawn.x, spawn.z};
+    return World::WorldPlantRules(world).spawn;
 }
 
 bool WildTreeInReach(const ::Luminumbra::Systems::SHIELD_WorldSystem& world,
