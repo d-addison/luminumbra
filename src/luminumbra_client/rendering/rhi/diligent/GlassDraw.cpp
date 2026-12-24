@@ -1,6 +1,6 @@
 #include "../GlassDraw.h"
-#include "../../DiagnosticReadback.h"
 #include "../../RenderInputs.h"
+#include "ForwardIdentities.h"
 #include "FullscreenDevice.h"
 
 #include "TextureView.h"
@@ -126,6 +126,15 @@ bool FullscreenDevice::plan_glass(const GlassAccum& draw, Program& program, Step
             set_uniform(program.handle, "u_tint", item.tint);
             set_uniform(program.handle, "u_thickness", item.thickness);
             set_uniform(program.handle, "u_opacity", item.opacity);
+            if (auto* capture = GBufferDiagnosticCapture::Current())
+                capture->write_current({.mesh_path = {},
+                                        .shader_variant = "glass_oit",
+                                        .chunk = {},
+                                        .lod = 0,
+                                        .ownership = DiagnosticOwnership::Live,
+                                        .pass = DiagnosticPass::Forward,
+                                        .provenance = DiagnosticProvenance::Mesh,
+                                        .generated_mesh = "glass/unit-pane"});
             if (!prepare(program, views, pane, steps))
                 return false;
             pane.clears = step.clears = {}; // Only the first draw may clear.
@@ -176,6 +185,18 @@ bool FullscreenDevice::plan_glass_meshes(
                 continue;
             set_uniform(program.handle, "u_model", model);
             set_uniform(program.handle, "u_normal", glm::transpose(glm::inverse(linear)));
+            if (auto* capture = GBufferDiagnosticCapture::Current()) {
+                const bool missing = batch.mesh_path.empty() && batch.generated_mesh.empty();
+                capture->write_current({.mesh_path = batch.mesh_path,
+                                        .shader_variant = "glass_oit",
+                                        .chunk = {},
+                                        .lod = batch.lod,
+                                        .ownership = DiagnosticOwnership::Live,
+                                        .pass = DiagnosticPass::Forward,
+                                        .provenance = missing ? DiagnosticProvenance::Unsupported
+                                                              : DiagnosticProvenance::Mesh,
+                                        .generated_mesh = batch.generated_mesh});
+            }
             auto step = next;
             use(*mesh, step);
             step.state.cull = determinant < 0 ? Cull::BackMirrored : Cull::Back;
@@ -191,11 +212,14 @@ bool FullscreenDevice::plan_glass_meshes(
 }
 
 bool FullscreenDevice::draw_glass(const GlassAccum& draw) {
-    if (GBufferDiagnosticCapture::Current())
-        return refuse("diagnostic captures are only available on OpenGL");
     if (!draw.meshes && draw.panes.empty())
         return refuse("there is no glass to draw");
-    auto* program = lookup(programs_, draw.program);
+    // The attachment needs the images of the target, so they are made first.
+    if (!glass_images(draw.targets, draw.extent))
+        return refuse("the glass targets are not registered");
+    const ForwardIdentities identities(
+        draw.program, draw.diagnostic_source, draw.targets, draw.extent);
+    auto* program = lookup(programs_, identities.program());
     if (!program)
         return refuse("the glass program is not registered");
     const auto kept = program->values;

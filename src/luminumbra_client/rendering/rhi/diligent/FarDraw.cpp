@@ -1,5 +1,6 @@
 #include "FarDraw.h"
 #include "../../FarVolumeTilePool.h"
+#include "../../FarWorldSelection.h"
 #include "../../GBufferTargets.h"
 #include "../../PerfLeverEnvironment.h"
 #include "TerrainOcclusion.h"
@@ -17,6 +18,16 @@
 namespace Luminumbra::Rendering::Rhi::DiligentBackend {
 namespace {
 using namespace Diligent;
+
+// Gives the draw its identity in a running capture. A draw that fails there ends the capture.
+template<class Draw>
+bool identified(bool ready, std::int32_t index_count, const Draw& draw) noexcept {
+    auto* capture = GBufferDiagnosticCapture::Current();
+    const bool drawn = ready && (!capture || FarWorldDiagnosticDraw::Write(index_count)) && draw();
+    if (!drawn && capture && capture->deferred_attached())
+        capture->abort();
+    return drawn;
+}
 
 constexpr std::uint32_t vertices_binding = 5, indices_binding = 6, live_binding = 7;
 constexpr std::size_t max_pooled_tiles = 4096;
@@ -285,9 +296,9 @@ bool FarVolumeVkDriver::draw_slot(const FarVolumePoolSlot& slot, std::int32_t co
 
 bool FarVolumeVkDriver::DrawOwnedPooledTile(const FarVolumePoolSlot& slot,
                                             std::int32_t index_count) noexcept {
-    if (!ownership_bound_ || !ValidContext() || !valid_slot(slot, index_count) ||
-        GBufferDiagnosticCapture::Current() ||
-        !guard([&] { return draw_slot(slot, index_count, true); }))
+    if (!identified(ownership_bound_ && ValidContext() && valid_slot(slot, index_count),
+                    index_count,
+                    [&] { return guard([&] { return draw_slot(slot, index_count, true); }); }))
         return false;
     draw_since_error_read_ = true;
     return true;
@@ -295,9 +306,9 @@ bool FarVolumeVkDriver::DrawOwnedPooledTile(const FarVolumePoolSlot& slot,
 
 bool FarVolumeVkDriver::DrawPooledTile(const FarVolumePoolSlot& slot,
                                        std::int32_t index_count) noexcept {
-    return ValidContext() && valid_slot(slot, index_count) &&
-           !GBufferDiagnosticCapture::Current() && !HasError() &&
-           guard([&] { return draw_slot(slot, index_count, false); });
+    return identified(ValidContext() && valid_slot(slot, index_count) && !HasError(),
+                      index_count,
+                      [&] { return guard([&] { return draw_slot(slot, index_count, false); }); });
 }
 
 bool FarVolumeVkDriver::FarDrawRecordsAvailable() const noexcept {
@@ -589,10 +600,13 @@ bool FarVolumeVkDriver::DrawOwnedTile(std::uint32_t vao,
                                       std::uint32_t ebo,
                                       std::int32_t index_count) noexcept {
     const auto vertices = buffers_.find(vbo), indices = buffers_.find(ebo);
-    if (!ownership_bound_ || index_count <= 0 || !ValidContext() || !arrays_.contains(vao) ||
-        vertices == buffers_.end() || indices == buffers_.end() ||
-        GBufferDiagnosticCapture::Current() ||
-        !guard([&] { return draw_buffers(vertices->second, indices->second, index_count, true); }))
+    const bool ready = ownership_bound_ && index_count > 0 && ValidContext() &&
+                       arrays_.contains(vao) && vertices != buffers_.end() &&
+                       indices != buffers_.end();
+    if (!identified(ready, index_count, [&] {
+            return guard(
+                [&] { return draw_buffers(vertices->second, indices->second, index_count, true); });
+        }))
         return false;
     draw_since_error_read_ = true;
     return true;
@@ -601,14 +615,14 @@ bool FarVolumeVkDriver::DrawOwnedTile(std::uint32_t vao,
 bool FarVolumeVkDriver::DrawIndexed(std::int32_t index_count) noexcept {
     constexpr std::uint8_t all = 7;
     const auto array = arrays_.find(bound_array_);
-    if (index_count <= 0 || !ValidContext() || GBufferDiagnosticCapture::Current() || HasError() ||
-        array == arrays_.end() || array->second.formats != all || array->second.enabled != all)
-        return false;
-    const auto vertices = buffers_.find(array->second.vertices);
-    const auto indices = buffers_.find(array->second.indices);
-    return vertices != buffers_.end() && indices != buffers_.end() && guard([&] {
-               return draw_buffers(vertices->second, indices->second, index_count, false);
-           });
+    const bool bound = index_count > 0 && ValidContext() && !HasError() && array != arrays_.end() &&
+                       array->second.formats == all && array->second.enabled == all;
+    const auto vertices = bound ? buffers_.find(array->second.vertices) : buffers_.end();
+    const auto indices = bound ? buffers_.find(array->second.indices) : buffers_.end();
+    return identified(vertices != buffers_.end() && indices != buffers_.end(), index_count, [&] {
+        return guard(
+            [&] { return draw_buffers(vertices->second, indices->second, index_count, false); });
+    });
 }
 
 bool FarVolumeVkDriver::BindLiveOwnership(std::span<const FarWorldLiveCell> cells) noexcept {

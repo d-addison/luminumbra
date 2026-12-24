@@ -36,6 +36,10 @@ struct ParticleMotionHistory;
 struct StaticGlass;
 } // namespace Luminumbra::Rendering::Rhi
 
+namespace Luminumbra::Rendering {
+struct WaterDrawItem;
+}
+
 namespace Luminumbra::Rendering::Rhi::DiligentBackend {
 class TerrainOcclusionVk;
 
@@ -399,12 +403,15 @@ private:
     static constexpr std::uint32_t dome_vertices = 36;
 
     bool refuse(std::string reason);
+    // Tells an attached diagnostic capture which program its next identity is for.
+    static void name_program(ProgramHandle program);
     // Runs a plan with this device current. If it fails, the program keeps its values.
     template<class Plan>
     bool run(Program& program, const Plan& plan) {
         const auto kept = program.values;
         parameter_error_.clear();
         const DeviceScope scope(*this);
+        name_program(program.handle);
         Steps steps;
         if (!plan(steps) || (!parameter_error_.empty() && !refuse(parameter_error_)) ||
             !record(steps)) {
@@ -459,6 +466,7 @@ private:
     give(const Program& program, Views& views, std::string_view name, Diligent::ITextureView* view);
     // Checks the attachments, then makes the pipeline and bindings.
     bool prepare(Program& program, const Views& views, Step step, Steps& steps);
+    void add_identities(const Program& program, Step& step);
     // A plain copy if size and format allow it, else a draw that scales.
     bool copy_image(Diligent::ITexture* from,
                     Extent from_extent,
@@ -483,7 +491,8 @@ private:
                           Program& program,
                           const Views& views,
                           const Step& base,
-                          Steps& steps);
+                          Steps& steps,
+                          void (*attribute)(const WaterDrawItem&) = nullptr);
     bool plan_waterfalls(const WaterfallDraw& draw, Program& program, Steps& steps);
     bool plan_particles(const ParticleDraw& draw, Program& program, Steps& steps);
     bool set_ramps(Program& program, std::span<const u32> packed);

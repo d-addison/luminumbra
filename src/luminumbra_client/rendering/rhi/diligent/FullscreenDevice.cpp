@@ -1,5 +1,6 @@
 #include "FullscreenDevice.h"
 
+#include "../../GBufferTargets.h"
 #include "../../RenderResourceRegistry.h"
 #include "../AtlasBake.h"
 #include "../FoliageDraw.h"
@@ -69,6 +70,8 @@ bool accepts(const UniformField& field, const UniformWrite& value) {
                 return type == UniformType::Vec2 && given.size() <= std::max(field.count, 1u);
             else if constexpr (std::is_same_v<T, glm::ivec3>)
                 return type == UniformType::IVec3;
+            else if constexpr (std::is_same_v<T, glm::uvec4>)
+                return type == UniformType::UVec4;
             else if constexpr (std::is_same_v<T, int>)
                 return type == UniformType::Int || type == UniformType::Bool;
             else if constexpr (std::is_same_v<T, float>)
@@ -490,9 +493,12 @@ IPipelineState* FullscreenDevice::pipeline(Program& program, const State& key) {
     graphics.SmplDesc.Count = static_cast<Uint8>(key.samples);
     graphics.DSVFormat = key.depth_format;
     graphics.NumRenderTargets = static_cast<Uint8>(key.first_output);
-    for (const auto format : key.formats)
-        if (format != TEX_FORMAT_UNKNOWN)
-            graphics.RTVFormats[graphics.NumRenderTargets++] = format;
+    // An output that the target lacks keeps its place, so later ones stay on their location.
+    for (std::size_t i = 0; i < key.formats.size(); ++i)
+        if (key.formats[i] != TEX_FORMAT_UNKNOWN) {
+            graphics.RTVFormats[key.first_output + i] = key.formats[i];
+            graphics.NumRenderTargets = static_cast<Uint8>(key.first_output + i + 1);
+        }
     graphics.BlendDesc.IndependentBlendEnable = graphics.NumRenderTargets > 1;
     for (std::size_t i = 0; i < graphics.NumRenderTargets; ++i) {
         if (i < key.first_output)
@@ -741,10 +747,44 @@ bool FullscreenDevice::make_layer_views(Step& step) {
            refuse("the depth image has no such layer");
 }
 
+void FullscreenDevice::name_program(ProgramHandle program) {
+    if (auto* capture = GBufferDiagnosticCapture::Current())
+        capture->use(program);
+}
+
+// While a diagnostic capture is attached to the target, every draw to it also writes the
+// identity plane or, if its program knows no identities, leaves that plane alone.
+void FullscreenDevice::add_identities(const Program& program, Step& step) {
+    constexpr std::size_t location = 6; // That of the output in diagnostic_ids.glsl.
+    auto* capture = GBufferDiagnosticCapture::Current();
+    const auto first = step.state.first_output;
+    if (!capture || !capture->attached_target() || first > location || step.layer >= 0 ||
+        !step.outputs[0])
+        return;
+    const auto handle = capture->attached_target();
+    const auto* target = images_.find(handle);
+    const auto* glass = lookup(glass_, handle);
+    if (!(glass && glass->accum == step.outputs[0]) &&
+        !(target && (target->color == step.outputs[0] ||
+                     std::ranges::find(target->more, step.outputs[0]) != target->more.end())))
+        return;
+    const auto output = location - first;
+    auto* plane = texture(capture->plane());
+    if (!plane || step.outputs[output] || !same_extent(*plane, *step.outputs[0])) {
+        capture->abort();
+        return;
+    }
+    step.outputs[output] = plane;
+    step.state.blending[output] = {};
+    step.state.blending[output].mask =
+        capture->writes_ids(program.handle) ? COLOR_MASK_ALL : COLOR_MASK_NONE;
+}
+
 bool FullscreenDevice::prepare(Program& program, const Views& views, Step step, Steps& steps) {
     const auto* any = any_attachment(step);
-    std::size_t count = 0;
-    for (auto* output : step.outputs) {
+    add_identities(program, step);
+    for (std::size_t i = 0; i < step.outputs.size(); ++i) {
+        const auto* output = step.outputs[i];
         if (!output)
             continue;
         const auto& desc = output->GetDesc();
@@ -753,7 +793,7 @@ bool FullscreenDevice::prepare(Program& program, const Views& views, Step step, 
         // Attachments of one pass must share an extent on Vulkan.
         if (!same_extent(*output, *any))
             return refuse("the outputs of the draw differ in size");
-        step.state.formats[count++] = desc.Format;
+        step.state.formats[i] = desc.Format;
         step.state.samples = desc.SampleCount;
     }
     if (!any || !covers(*any, {step.left + step.extent.width, step.bottom + step.extent.height}))
@@ -1112,21 +1152,24 @@ bool FullscreenDevice::record(const Steps& steps) {
                 step.uniforms, 0, step.values.size(), step.values.data(), transition);
         std::array<ITextureView*, max_outputs> attachments{};
         Uint32 count = 0;
-        for (auto* output : step.outputs)
-            if (output)
-                attachments[count++] = output->GetDefaultView(TEXTURE_VIEW_RENDER_TARGET);
-        auto* depth = step.depth ? step.depth->GetDefaultView(TEXTURE_VIEW_DEPTH_STENCIL) : nullptr;
-        if (step.layer >= 0) {
-            std::ranges::copy_n(step.layer_views.begin(), count, attachments.begin());
-            if (depth)
-                depth = step.layer_views.back();
+        std::size_t layered = 0;
+        for (std::size_t i = 0; i < step.outputs.size(); ++i) {
+            if (!step.outputs[i])
+                continue;
+            attachments[i] = step.layer >= 0
+                                 ? step.layer_views[layered++].RawPtr()
+                                 : step.outputs[i]->GetDefaultView(TEXTURE_VIEW_RENDER_TARGET);
+            count = static_cast<Uint32>(i + 1);
         }
+        auto* depth = step.depth ? step.depth->GetDefaultView(TEXTURE_VIEW_DEPTH_STENCIL) : nullptr;
+        if (step.layer >= 0 && depth)
+            depth = step.layer_views.back();
         std::array<ITextureView*, MAX_RENDER_TARGETS> bound{};
         const auto first = step.state.first_output;
         std::ranges::copy_n(attachments.begin(), count, bound.begin() + first);
         context.SetRenderTargets(first + count, bound.data(), depth, transition);
         for (std::size_t i = 0; i < count; ++i)
-            if (step.clears[i])
+            if (attachments[i] && step.clears[i])
                 context.ClearRenderTarget(attachments[i], step.clears[i], transition);
         if (step.clear_depth)
             context.ClearDepthStencil(depth, CLEAR_DEPTH_FLAG, step.cleared_depth, 0, transition);

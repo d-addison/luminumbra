@@ -304,6 +304,12 @@ struct TerrainDraw {
 
     std::span<const TerrainBucket> buckets;
     std::span<const Vec4> origins;
+    // Under a diagnostic capture each chunk is drawn alone, after its identity is written.
+    // The writer clears the capture when it can no longer be used.
+    std::span<const DiagnosticTerrainDraw> diagnostics{};
+    GBufferDiagnosticCapture* capture = nullptr;
+    TerrainIdentityWriter write_identity = nullptr;
+    bool ladder = false;
 };
 
 } // namespace Rendering::Rhi

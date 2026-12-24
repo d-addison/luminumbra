@@ -2452,6 +2452,7 @@ if(LUMINUMBRA_ENABLE_DILIGENT)
         rendering/rhi_vulkan_ground_test.cpp
         rendering/rhi_vulkan_ui_test.cpp
         rendering/rhi_vulkan_client_test.cpp
+        rendering/rhi_vulkan_diagnostic_test.cpp
         rendering/synthetic_mesh_fixture.cpp
     )
     target_compile_definitions(rhi_vulkan_pass_test PRIVATE

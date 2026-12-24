@@ -1,5 +1,6 @@
 #include "../Program.h"
 #include "../../FarWorldReplay.h"
+#include "../../GBufferTargets.h"
 #include "../../Shader.h"
 #include "../GraphicsDevice.h"
 #include "../PassResources.h"
@@ -188,6 +189,8 @@ void bind_program(ProgramHandle program, bool preserve_for_replay) {
         if (linked->graphics || preserve_for_replay)
             PreserveReplayObject(ReplayObjectKind::Program, linked->native);
         AttributedGl::UseProgram(glUseProgram, linked->native);
+    } else if (auto* capture = GBufferDiagnosticCapture::Current()) {
+        capture->use(program);
     }
 }
 
@@ -525,6 +528,13 @@ void set_uniform(ProgramHandle program, std::string_view name, const glm::vec4& 
         return;
     if (auto* linked = registry().find(program))
         glUniform4fv(linked->getUniformLocation(name), 1, &value[0]);
+}
+
+void set_uniform(ProgramHandle program, std::string_view name, const glm::uvec4& value) {
+    if (forward(program, name, value))
+        return;
+    if (auto* linked = registry().find(program))
+        glUniform4uiv(linked->getUniformLocation(name), 1, &value[0]);
 }
 
 void set_uniform(ProgramHandle program, std::string_view name, float x, float y, float z, float w) {

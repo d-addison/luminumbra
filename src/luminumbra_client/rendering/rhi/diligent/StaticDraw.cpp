@@ -450,8 +450,6 @@ bool FullscreenDevice::plan_static(const StaticBatch& batch, Program& program, S
 }
 
 bool FullscreenDevice::draw_static(const StaticBatch& batch) {
-    if (batch.diagnostic || GBufferDiagnosticCapture::Current())
-        return refuse("diagnostic captures are only available on OpenGL");
     auto* program = lookup(programs_, batch.program);
     if (!program)
         return refuse("the static scene program is not registered");

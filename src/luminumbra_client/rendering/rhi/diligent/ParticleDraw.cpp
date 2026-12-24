@@ -1,5 +1,6 @@
 #include "../ParticleDraw.h"
 #include "../../RenderResourceRegistry.h"
+#include "ForwardIdentities.h"
 #include "FullscreenDevice.h"
 
 #include <algorithm>
@@ -104,13 +105,24 @@ bool FullscreenDevice::plan_particles(const ParticleDraw& draw, Program& program
         if (!step.outputs[1] || step.outputs[1]->GetDesc().Format != TEX_FORMAT_RG16_FLOAT)
             return refuse("the particle motion image is not registered");
     }
+    if (auto* capture = GBufferDiagnosticCapture::Current())
+        capture->write_current({.mesh_path = {},
+                                .shader_variant = "magical_particles",
+                                .chunk = {},
+                                .lod = 0,
+                                .ownership = DiagnosticOwnership::Live,
+                                .pass = DiagnosticPass::Forward,
+                                .provenance = DiagnosticProvenance::Mesh,
+                                .generated_mesh = "particles/instanced-billboards"});
     return prepare(program, views, std::move(step), steps);
 }
 
 bool FullscreenDevice::draw_particles(const ParticleDraw& draw) {
     if (draw.topology != ParticleTopology::BillboardStrip)
         return refuse("particles are only drawn as billboards on Vulkan");
-    auto* program = lookup(programs_, draw.program);
+    const ForwardIdentities identities(
+        draw.program, draw.diagnostic_source, draw.target, draw.extent);
+    auto* program = lookup(programs_, identities.program());
     if (!program)
         return refuse("the particle program is not registered");
     const auto kept = program->values;

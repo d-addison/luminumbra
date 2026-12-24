@@ -979,7 +979,12 @@ void TerrainStream::submit(TerrainPool& pool, const Submission& submission) {
             return;
         const auto buckets = terrain_buckets(pool, submission);
         if (!current_device().graphics().draw_terrain(
-                {std::span(buckets).first(block_count), submission.origins}))
+                {.buckets = std::span(buckets).first(block_count),
+                 .origins = submission.origins,
+                 .diagnostics = submission.diagnostics,
+                 .capture = submission.capture,
+                 .write_identity = submission.write_identity,
+                 .ladder = submission.ladder}))
             throw std::runtime_error("The graphics device refused the terrain");
         if (cull)
             cull->seed();

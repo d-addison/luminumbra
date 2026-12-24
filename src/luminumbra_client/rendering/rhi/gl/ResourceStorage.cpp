@@ -55,6 +55,8 @@ NativeTextureFormat native_format(StorageFormat format) {
             return {GL_DEPTH24_STENCIL8, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8};
         case StorageFormat::BC7Unorm:
             return {GL_COMPRESSED_RGBA_BPTC_UNORM, 0, 0}; // Adopted atlas only.
+        case StorageFormat::RGBA32UI:
+            return {GL_RGBA32UI, GL_RGBA_INTEGER, GL_UNSIGNED_INT};
         case StorageFormat::Unknown:
             break;
     }

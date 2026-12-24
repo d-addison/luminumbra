@@ -49,8 +49,12 @@ bool FullscreenDevice::plan_caustics(const CausticsDraw& draw, Steps& steps) {
 }
 
 // One step for each chunk, because the transform is a parameter of the program.
-bool FullscreenDevice::plan_water_items(
-    const WaterDraw& draw, Program& program, const Views& views, const Step& base, Steps& steps) {
+bool FullscreenDevice::plan_water_items(const WaterDraw& draw,
+                                        Program& program,
+                                        const Views& views,
+                                        const Step& base,
+                                        Steps& steps,
+                                        void (*attribute)(const WaterDrawItem&)) {
     const auto model = program.source.locate("u_model");
     if (!model || model->type != UniformType::Mat4)
         return refuse("the water program has no 'u_model'");
@@ -62,6 +66,8 @@ bool FullscreenDevice::plan_water_items(
         if (!mesh || !mesh->indices || mesh->count < item.element_count)
             return refuse("a water mesh is not registered");
         set_uniform(program.handle, "u_model", item.model);
+        if (attribute)
+            attribute(item);
         auto step = next;
         use(*mesh, step);
         step.count = item.element_count;
@@ -111,7 +117,8 @@ bool FullscreenDevice::plan_water(const WaterDraw& draw, ITexture* visibility, S
                                  BLEND_FACTOR_INV_SRC_ALPHA,
                                  BLEND_FACTOR_ZERO,
                                  BLEND_FACTOR_INV_SRC_ALPHA};
-    if (!plan_water_items(draw, *program, views, surface, steps))
+    name_program(draw.program);
+    if (!plan_water_items(draw, *program, views, surface, steps, draw.attribute))
         return false;
     if (visibility) {
         auto replay = step;
@@ -141,10 +148,6 @@ bool FullscreenDevice::plan_water_motion(const WaterDraw& draw, const Step& base
 }
 
 WaterResult FullscreenDevice::draw_water(const WaterDraw& draw) {
-    if (draw.attribute) {
-        refuse("diagnostic captures are only available on OpenGL");
-        return {};
-    }
     const auto& motion = draw.motion;
     if ((motion.program || motion.motion_vectors) &&
         !(motion.program && motion.motion_vectors && motion.target)) {

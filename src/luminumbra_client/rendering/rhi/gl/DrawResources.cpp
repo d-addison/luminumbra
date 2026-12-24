@@ -104,6 +104,10 @@ void attach_forward(std::optional<GBufferDiagnosticAttachment>& diagnostic_attac
                     const RenderResourceRegistry& registry,
                     TargetHandle handle,
                     Extent extent) {
+    if (without_opengl()) {
+        diagnostic_attachment.emplace(handle, DiagnosticExtent{extent.width, extent.height});
+        return;
+    }
     const auto framebuffer = Gl::Resources::name(registry, handle);
     if (!framebuffer || !glIsFramebuffer(framebuffer)) {
         // A stale target must refuse the active capture just like a missing

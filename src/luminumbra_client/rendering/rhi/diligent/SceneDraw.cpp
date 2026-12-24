@@ -140,12 +140,12 @@ bool FullscreenDevice::select(const Geometry& geometry, const IndirectRange& ran
 bool FullscreenDevice::scene_target(const SceneDraw& draw, Step& step) {
     const auto& target = draw.target;
     const bool stage = target.destination == SceneDestination::InheritedStage;
-    if (target.diagnostic_ids || GBufferDiagnosticCapture::Current())
-        return refuse("diagnostic captures are only available on OpenGL");
     if (static_cast<unsigned>(target.destination) >
             static_cast<unsigned>(SceneDestination::InheritedStage) ||
         (!stage && target.first_color) || target.first_color >= max_outputs ||
-        target.colors.size() > max_outputs - target.first_color)
+        target.colors.size() > max_outputs - target.first_color ||
+        (target.diagnostic_ids &&
+         (!stage || target.first_color + target.colors.size() >= max_outputs)))
         return refuse("the outputs of the draw are not valid");
     const bool deep = draw.raster.depth != Rhi::DepthTest::Disabled;
     if (!target.extent.width || !target.extent.height || (target.colors.empty() && !deep) ||

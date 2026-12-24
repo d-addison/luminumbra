@@ -222,8 +222,8 @@ bool TerrainOcclusionVk::submit_visible(TerrainPool& pool,
     if (!upload(chunks_) || !compact(TerrainCullStep::Predict, visible))
         return false;
     const auto buckets = terrain_buckets(pool, submission);
-    const TerrainDraw draw{std::span(buckets).first(submission.per_block_count.size()),
-                           submission.origins};
+    const TerrainDraw draw{.buckets = std::span(buckets).first(submission.per_block_count.size()),
+                           .origins = submission.origins};
     // If a later step fails, the caller draws the entire stream over this part of it.
     if (!device_.draw_culled_terrain(draw, visible) || !build() ||
         !compact(TerrainCullStep::Confirm, visible))

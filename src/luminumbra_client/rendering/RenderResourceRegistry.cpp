@@ -58,6 +58,7 @@ std::size_t RenderResourceRegistry::format_bytes(Rhi::StorageFormat format) {
             return 12;
         case BC7Unorm: // One 4x4 block.
         case RGBA32F:
+        case RGBA32UI:
             return 16;
         case Unknown:
             break;

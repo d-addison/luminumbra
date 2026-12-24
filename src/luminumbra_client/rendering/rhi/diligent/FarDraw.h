@@ -17,7 +17,7 @@ namespace Luminumbra::Rendering::Rhi::DiligentBackend {
 // They are kept a second time as floats for the vertex input. The shader still reads the
 // packed ones as storage.
 //
-// Diagnostic captures are not available here: draws are refused while one is running.
+// Draw records carry no identities, so they are refused while a diagnostic capture runs.
 class FarVolumeVkDriver final : public FarVolumeGpuDriver {
 public:
     FarVolumeVkDriver(DeviceVk& device, FullscreenDevice& draws);

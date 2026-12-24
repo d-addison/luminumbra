@@ -105,6 +105,8 @@ TEXTURE_FORMAT vulkan_format(StorageFormat format) {
             return TEX_FORMAT_D32_FLOAT_S8X24_UINT;
         case StorageFormat::BC7Unorm:
             return TEX_FORMAT_BC7_UNORM;
+        case StorageFormat::RGBA32UI:
+            return TEX_FORMAT_RGBA32_UINT;
         case StorageFormat::Unknown:
             break;
     }

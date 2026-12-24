@@ -47,6 +47,9 @@ bool FullscreenDevice::plan_terrain(const TerrainDraw& draw,
     auto* places = own(origins, std::as_bytes(draw.origins), BIND_VERTEX_BUFFER, "Terrain origins");
     if (!places)
         return refuse("the places of the terrain could not be uploaded");
+    auto* capture = draw.capture;
+    if (capture && (!draw.write_identity || draw.diagnostics.size() != draw.origins.size()))
+        return refuse("the identities of the terrain do not match its chunks");
     std::size_t bucket_index = 0, first = 0;
     for (const auto& bucket : draw.buckets) {
         const auto index = bucket_index++, start = first;
@@ -86,6 +89,21 @@ bool FullscreenDevice::plan_terrain(const TerrainDraw& draw,
         if (!takes_commands(bucket.commands.size()))
             return refuse("the graphics card cannot take this many indirect draws");
         step.indirect.capacity = static_cast<std::uint32_t>(bucket.commands.size());
+        std::size_t alone = 0;
+        for (; capture && alone < bucket.commands.size(); ++alone) {
+            draw.write_identity(capture, draw.diagnostics[start + alone], draw.ladder);
+            if (!capture)
+                break;
+            auto chunk = step;
+            chunk.indirect.offset += alone * sizeof(TerrainStream::Command);
+            chunk.indirect.capacity = 1;
+            if (!prepare(program, terrain_->views, std::move(chunk), steps))
+                return false;
+        }
+        if (alone == bucket.commands.size())
+            continue;
+        step.indirect.offset += alone * sizeof(TerrainStream::Command);
+        step.indirect.capacity -= static_cast<std::uint32_t>(alone);
         if (!prepare(program, terrain_->views, std::move(step), steps))
             return false;
     }

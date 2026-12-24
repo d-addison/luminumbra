@@ -1,5 +1,6 @@
 #include "../WaterfallDraw.h"
 #include "../../Shader.h"
+#include "ForwardIdentities.h"
 #include "FullscreenDevice.h"
 
 #include <algorithm>
@@ -67,15 +68,41 @@ bool FullscreenDevice::plan_waterfalls(const WaterfallDraw& draw, Program& progr
             return false;
         auto sheet = step;
         sheet.first = static_cast<std::uint32_t>(index) * site_vertices;
-        if (!prepare(program, views, std::move(sheet), steps))
-            return false;
+        auto* capture = GBufferDiagnosticCapture::Current();
+        if (!capture) {
+            if (!prepare(program, views, std::move(sheet), steps))
+                return false;
+            continue;
+        }
+        // As on OpenGL, the falling sheet and its pool have an identity each.
+        sheet.count = site_vertices / 2;
+        const auto name = "waterfall/sheet-pool/" + std::to_string(index);
+        for (const auto& mesh : {name, name + "/pool"}) {
+            capture->write_current({.mesh_path = {},
+                                    .shader_variant = "waterfall",
+                                    .chunk = {},
+                                    .lod = 0,
+                                    .ownership = DiagnosticOwnership::Live,
+                                    .pass = DiagnosticPass::Forward,
+                                    .provenance = DiagnosticProvenance::Mesh,
+                                    .generated_mesh = mesh});
+            if (!prepare(program, views, sheet, steps))
+                return false;
+            sheet.first += sheet.count;
+        }
     }
     return true;
 }
 
 bool FullscreenDevice::draw_waterfalls(const WaterfallDraw& draw) {
-    auto* program = lookup(programs_, draw.program);
-    if (!program || !draw.diagnostic_source || draw.diagnostic_source->handle() != draw.program)
+    if (!draw.diagnostic_source || draw.diagnostic_source->handle() != draw.program)
+        return refuse("the waterfall program is not registered");
+    if (draw.sheets.empty() && GBufferDiagnosticCapture::Current())
+        return true;
+    const ForwardIdentities identities(
+        draw.program, draw.diagnostic_source, draw.target, draw.extent);
+    auto* program = lookup(programs_, identities.program());
+    if (!program)
         return refuse("the waterfall program is not registered");
     const auto kept = program->values;
     Steps steps;

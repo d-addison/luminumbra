@@ -87,8 +87,6 @@ bool FullscreenDevice::bind_palette_history(std::span<const std::byte> matrices)
 
 // The images of the scene as attachments, with the reversed depth test of every draw.
 bool FullscreenDevice::gbuffer_step(const GBufferBegin& stage, Step& step) {
-    if (GBufferDiagnosticCapture::Current())
-        return refuse("diagnostic captures are only available on OpenGL");
     if (!stage.target || stage.target != stage.resources.fbo("gbuffer_fbo"))
         return refuse("the scene target is not the current one");
     constexpr std::array keys{"gbuffer_position",
@@ -118,8 +116,6 @@ bool FullscreenDevice::gbuffer_step(const GBufferBegin& stage, Step& step) {
 bool FullscreenDevice::gbuffer_views(const GBufferProgram& command,
                                      const Program& program,
                                      Views& views) {
-    if (command.diagnostic)
-        return refuse("diagnostic captures are only available on OpenGL");
     if (!empty_views(program, views))
         return false;
     const auto& samples = command.stage.samples;
@@ -175,6 +171,7 @@ bool FullscreenDevice::bind_gbuffer(const GBufferProgram& command) {
         step.state.cull = Cull::Back;
         keep_terrain(command.program, std::move(step), std::move(views));
     }
+    name_program(command.program);
     refusal_.clear();
     return true;
 }
@@ -186,7 +183,8 @@ bool FullscreenDevice::plan_instances(const InstanceDraw& draw, Program& program
     const auto* model = draw.texture;
     const bool moving = !draw.previous_models.empty();
     const auto* mesh = lookup(geometry_, batch.geometry);
-    if (draw.pipeline.producer != GBufferProducer::Static || draw.split_ids || !batch.streams ||
+    if (draw.pipeline.producer != GBufferProducer::Static || !batch.streams ||
+        (draw.split_ids && (draw.indirect || !draw.pipeline.diagnostic)) ||
         batch.matrices.size() != draw.surfaces.size() ||
         batch.matrices.empty() != (draw.indirect != nullptr) ||
         (moving && (draw.indirect || draw.previous_models.size() != batch.matrices.size())))
@@ -287,9 +285,15 @@ bool FullscreenDevice::plan_instances(const InstanceDraw& draw, Program& program
         if (!stream(batch.matrices) || !stream(draw.surfaces) ||
             (moving && !stream(draw.previous_models)))
             return refuse("the instances could not be uploaded");
-        part.instances = static_cast<std::uint32_t>(count);
-        if (!prepare(program, views, std::move(part), steps))
-            return false;
+        // Under a diagnostic capture every instance has an identity of its own.
+        part.instances = draw.split_ids ? 1 : static_cast<std::uint32_t>(count);
+        for (std::size_t one = 0; one < (draw.split_ids ? count : 1); ++one) {
+            if (draw.split_ids)
+                draw.identity(program.handle);
+            part.first_instance = static_cast<std::uint32_t>(one);
+            if (!prepare(program, views, part, steps))
+                return false;
+        }
     }
     return true;
 }
@@ -414,8 +418,6 @@ bool FullscreenDevice::draw_skinned(const SkinnedDraw& draw) {
 bool FullscreenDevice::plan_impostors(const ImpostorDraw& draw, Program& program, Steps& steps) {
     const auto* albedo = images_.find(draw.images.albedo);
     const auto* normal = images_.find(draw.images.normal);
-    if (draw.diagnostic)
-        return refuse("diagnostic captures are only available on OpenGL");
     if (!draw.streams || draw.instances.empty() || draw.grid <= 0 || !albedo || !normal ||
         albedo->texture == normal->texture)
         return refuse("the images or instances of the distant trees are missing");

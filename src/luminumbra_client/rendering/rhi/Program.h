@@ -83,6 +83,7 @@ using UniformWrite = std::variant<int,
                                   glm::mat4,
                                   std::span<const Vec3>,
                                   glm::ivec3,
+                                  glm::uvec4,
                                   std::span<const glm::vec2>>;
 class UniformReceiver {
 public:
@@ -106,6 +107,7 @@ void set_uniform(ProgramHandle program, std::string_view name, const glm::vec3& 
 void set_uniform(ProgramHandle program, std::string_view name, float x, float y, float z);
 void set_uniform(ProgramHandle program, std::string_view name, const glm::vec4& value);
 void set_uniform(ProgramHandle program, std::string_view name, const glm::ivec3& value);
+void set_uniform(ProgramHandle program, std::string_view name, const glm::uvec4& value);
 void set_uniform(ProgramHandle program, std::string_view name, std::span<const glm::vec2> values);
 void set_uniform(ProgramHandle program, std::string_view name, float x, float y, float z, float w);
 void set_uniform(ProgramHandle program, std::string_view name, const glm::mat2& mat);
