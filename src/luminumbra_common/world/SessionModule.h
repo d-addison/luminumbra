@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../core/CommandRegistry.h"
+#include "../core/ComponentRegistry.h"
 #include "../core/DeterministicRng.h"
 #include "../core/ModuleRegistry.h"
 
@@ -91,11 +92,16 @@ struct SessionModule {
     // world object still exists then, but a client has already cleared its chunks. Modules
     // stop in the reverse of the order in which they started.
     void (*stop)(void*, GameSession&) noexcept = nullptr;
+    // Entity components to carry in saves, checkpoints and replication. Register before a
+    // world opens: a save that holds a required component refuses to open without it, and a
+    // world cannot be saved over such a save after its module has left.
+    std::vector<ComponentCodec> components = {};
 };
 
 enum class SessionModuleResult {
     Ok,
-    // A simulation tick or command callback is running.
+    // A simulation tick or command callback is running, or a background save or world
+    // preparation still uses the module's components. Try again later.
     Busy,
     InvalidModule,
     DuplicateModule,
@@ -115,6 +121,9 @@ enum class SessionModuleResult {
     DuplicateService,
     IncompatibleVersion,
     StartFailed,
+    InvalidComponent,
+    // Another module already owns this component id.
+    DuplicateComponent,
 };
 
 } // namespace Luminumbra::world

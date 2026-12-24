@@ -461,6 +461,64 @@ completion, render state, or device-specific results. If a new subsystem owns
 authoritative state, it also needs deterministic ordering, persistence behavior,
 a named diagnostic hash, and run/replay coverage.
 
+#### Module components {#module-components}
+
+A module can add its own values to entities and have the engine carry them. List a
+`ComponentCodec` for each in `SessionModule::components`:
+
+- `id` is permanent and unique in the session. Saves name it. A second module that
+  registers the same id gets `DuplicateComponent`.
+- `version` changes whenever the bytes change meaning.
+- `encode` writes one record for each entity that has the component. `validate` checks
+  untrusted records before anything is restored, and can run on another thread.
+  `decode` replaces all values and cannot fail.
+
+A record names its entity by `SimulationIdentityComponent::id` or
+`CreatureRegionComponent::persistent_id`, never by an `entt` handle. The engine removes
+a creature from the registry while its region sleeps. To keep a value through that,
+store it in the module's own state by identity, not only as an `entt` component.
+
+`required` decides what the values are:
+
+| | Required (default) | Optional |
+| --- | --- | --- |
+| World hash | included | not included |
+| Saves and checkpoints | included | included |
+| Replication | included | not included |
+| A save has it, the session does not | the world does not open | dropped |
+| Another version | the world does not open | dropped |
+
+The engine checks a whole save before it restores any of it, so a refusal leaves the
+session and the files unchanged. A session also refuses to save over a world whose
+required components it cannot read. Register modules before you open a world. Creating
+a world clears all component values. Both sides of a checkpoint need the same component
+ids and versions, including the optional ones.
+
+Values are stored in `chunks/region/components.cmp`. `ComponentRegistry.h` describes
+the format. The file exists only when an entity has a value, so a world without module
+components keeps the same bytes and hashes.
+
+`ReplicationServer::BroadcastComponents` sends each client the required values that
+changed. A client that joins late gets all of them. On the client, give
+`ReplicationClient::components()` the session's registry. After a new state arrives, pass
+its blocks to `ComponentRegistry::Restore` with `ComponentScope::Required`. If the two
+sides registered different components, the receiver reports an error and applies
+nothing; leave the session then. The composed client and server do not call these yet.
+
+The session copies the codecs, but the module owns `state` and the functions. Keep both
+alive until `UnregisterModule` returns `Ok`. It returns `Busy` while a background save,
+a world preparation or a `ReplicationClient` still holds a copy.
+
+To show a component, register a `ComponentPresentation` with the client's
+`ComponentPresenter`. Each frame its `lights` function offers lights to the renderer's
+budgeted queue, and its `sounds` function returns the sounds that should play now. The
+renderer draws point lights only. The client starts, moves and stops the voices. Both
+functions get const state and run outside the tick. They do not affect the world hash.
+Unregister the presentation before you unload its module.
+
+These headers are part of the engine source, not of the installed SDK. They contain no
+game types, and the engine boundary check in CI keeps it that way.
+
 #### Runtime checkpoints {#runtime-checkpoints}
 
 `world::RuntimeCheckpoint` copies a running world with active regions so that another
@@ -1407,6 +1465,12 @@ defaults, call `SystemConfig::ApplyGamePackage`: the file has the `systems.json`
 shape, limited to `sim` and `render`, and changes only what it names. Unknown
 names, wrong types and unreadable files are refused with the config unchanged.
 Player settings stay in their own layer.
+
+Hosts take the same choices as fields. `EngineConfig` and `SessionPaths` have
+an optional `game_config` file and a `structures_folder`. `SessionPaths` also
+has a `species_folder`, because only a game session can run species. Inside the engine, call `GameSession::SetGamePackage` after
+`ApplySystemConfig` and before a world is open. Leave them alone to run
+without a game. `EngineState::config_hash` shows the resolved settings.
 
 `LoadTerrainPreset` and `LoadTerrainPresetFromJson` accept
 `WorldgenContentRoots`, the folders below the data root that hold the game's

@@ -186,6 +186,32 @@ TEST(DistantPolicyTest, MalformedUnknownDuplicateAndOutOfRangeRefuseWithoutRepla
     replace(R"("reproduce_cadences":0,)", "");
 }
 
+TEST(DistantPolicyTest, RegisteredSpeciesFolderIsCheckedAndBoundLikeTheDefaultOne) {
+    SpeciesIdentityFixture fixture;
+    std::shared_ptr<const DistantPolicy> composed;
+    const auto data = fixture.Root() / "data";
+    ASSERT_TRUE(DistantPolicy::LoadSessionPreset(fixture.Preset(), data, true, composed).ok);
+    std::filesystem::create_directories(data / "mygame");
+    std::filesystem::rename(fixture.Directory(), data / "mygame/animals");
+    const auto resolve = [&](const std::string& folder,
+                             std::shared_ptr<const DistantPolicy>& policy) {
+        const Luminumbra::world::WorldgenContentRoots roots{.species = folder};
+        return DistantPolicy::LoadSessionPreset(fixture.Preset(), data, true, policy, {}, roots);
+    };
+    // Species files outside the default folder still take part in the policy identity.
+    const auto extra = data / "mygame/animals/zz_extra.json";
+    std::ofstream(extra) << R"({"id":"zz_extra","rarity":0.25})";
+    std::shared_ptr<const DistantPolicy> first;
+    ASSERT_TRUE(resolve("mygame/animals", first).ok);
+    std::ofstream(extra) << R"({"id":"zz_extra","rarity":0.5})";
+    std::shared_ptr<const DistantPolicy> second;
+    ASSERT_TRUE(resolve("mygame/animals", second).ok);
+    EXPECT_NE(first->Identity(), second->Identity());
+    // They also get the strict checks.
+    std::ofstream(extra) << R"({"id":"zz_extra","rarity":1.1})";
+    EXPECT_FALSE(resolve("mygame/animals", second).ok);
+}
+
 TEST(DistantPolicyTest, RegionalResolutionRejectsLenientSpeciesFallbackAndBadOptionalFile) {
     SpeciesIdentityFixture fixture;
     std::shared_ptr<const DistantPolicy> policy;

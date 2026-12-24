@@ -3418,6 +3418,24 @@ target_link_libraries(client_policy_test PRIVATE
     luminumbra_common
 )
 
+add_executable(component_presentation_test
+    client/component_presentation_test.cpp
+    ../src/luminumbra_client/app/ComponentPresentation.cpp
+)
+target_include_directories(component_presentation_test PRIVATE
+    ../src
+    ../src/luminumbra_client
+)
+target_link_libraries(component_presentation_test PRIVATE
+    gtest_main
+    glm::glm
+    luminumbra_common
+    Luminumbra::ModuleContracts
+)
+target_compile_definitions(component_presentation_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+luminumbra_configure_first_party_target(component_presentation_test)
+
 # Real key callback + ownership router + developer console + LocalBodyHost: a one-shot
 # Jump/Crouch queued before a capture opens must never replay after it closes. Uses a
 # hidden no-API window (no GL context) and the shared client library.
@@ -3836,6 +3854,13 @@ target_compile_definitions(explored_area_record_test PRIVATE
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 luminumbra_configure_first_party_target(explored_area_record_test)
 
+add_executable(module_components_test common/ModuleComponents_test.cpp)
+target_include_directories(module_components_test PRIVATE ../src)
+target_link_libraries(module_components_test PRIVATE gtest_main luminumbra_common)
+target_compile_definitions(module_components_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+luminumbra_configure_first_party_target(module_components_test)
+
 add_executable(world_persistence_roundtrip_gate_test
     persistence/world_persistence_roundtrip_gate_test.cpp
 )
@@ -4192,6 +4217,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     game_session_container_persistence_test
     simulated_trace_field_test
     explored_area_record_test
+    module_components_test
     prop_foundations_test
     upload_budget_test
     jolt_startup_test
@@ -4339,6 +4365,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     audio_propagation_metrics_test
     audio_prune_guard_test
     client_policy_test
+    component_presentation_test
     gamepad_input_test
     gamepad_player_controller_test
     engine_version_scan_test

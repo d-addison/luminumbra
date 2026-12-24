@@ -1,6 +1,7 @@
 #include <luminumbra/engine/EngineHost.h>
 
 #include "luminumbra_common/core/JobSystem.h"
+#include "luminumbra_common/core/SystemConfig.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/systems/WeatherSystem.h"
@@ -27,7 +28,10 @@ auto LoadPreset(const EngineConfig& config) {
         throw std::invalid_argument("Engine content root and preset are required");
     if (config.chunk_radius < 0 || config.chunk_radius > kMaxRadius)
         throw std::invalid_argument("Engine chunk radius is out of range");
-    auto preset = Luminumbra::world::LoadTerrainPreset(config.preset, config.content_root);
+    auto preset = Luminumbra::world::LoadTerrainPreset(
+        config.preset,
+        config.content_root,
+        Luminumbra::world::WorldgenContentRoots{.structures = config.structures_folder});
     if (!preset.ok) {
         std::string message = "Cannot load preset";
         for (const auto& error : preset.errors)
@@ -35,6 +39,14 @@ auto LoadPreset(const EngineConfig& config) {
         throw std::invalid_argument(message);
     }
     return preset;
+}
+
+std::string ConfigHash(const EngineConfig& config) {
+    auto systems = luminumbra::core::SystemConfig::Defaults();
+    std::string error;
+    if (!config.game_config.empty() && !systems.ApplyGamePackage(config.game_config, error))
+        throw std::invalid_argument(error);
+    return systems.ComputeConfigSubHash();
 }
 
 struct Jobs {
@@ -65,6 +77,7 @@ struct Physics {
 
 struct EngineHost::Impl {
     // Reverse destruction stops the services before physics and the worker pool.
+    std::string config_hash;
     decltype(LoadPreset(EngineConfig{})) preset;
     Jobs jobs;
     Physics physics;
@@ -76,7 +89,8 @@ struct EngineHost::Impl {
     std::uint64_t ticks = 0;
 
     explicit Impl(const EngineConfig& config)
-        : preset(LoadPreset(config))
+        : config_hash(ConfigHash(config))
+        , preset(LoadPreset(config))
         , world(&jobs.system, nullptr, preset.params, config.seed)
         , wind(config.seed)
         , weather(config.seed) {
@@ -123,7 +137,8 @@ EngineState EngineHost::state() const {
             impl_->chunks,
             impl_->terrain,
             impl_->wind.ComputeWindSubHash(),
-            impl_->weather.ComputeWeatherSubHash()};
+            impl_->weather.ComputeWeatherSubHash(),
+            impl_->config_hash};
 }
 
 } // namespace luminumbra::engine

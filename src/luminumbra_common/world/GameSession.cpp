@@ -79,6 +79,7 @@
 #include "../core/JobSystem.h"
 #include "../core/Log.h"
 #include "../fields/EnergyFieldState.h"
+#include "../persistence/ComponentMember.h"
 #include "../persistence/CreatedWorldArtifacts.h"
 #include "../persistence/ExploredAreaPersistence.h"
 #include "../persistence/PlantPersistence.h"
@@ -644,6 +645,7 @@ struct GameSession::LoadedWorldState {
     Containers::ContainerSnapshot containers;
     SimulatedTraceField trace_field;
     ExploredAreaRecord explored_areas;
+    std::vector<ComponentBlock> components;
     Persistence::DestructionRoster destructibles;
     Destruction::FractureLibrary fractures;
     std::shared_ptr<Persistence::OwnerContinuation> continuation;
@@ -2117,7 +2119,9 @@ GameSession::WorldPreparationOptions GameSession::CaptureWorldPreparationOptions
             .container_tables = m_containerTables,
             .rock_fields = m_rockFieldSource,
             .rock_kit_required = m_rockKitRequired,
-            .fractures = m_destruction.fracture_library()};
+            .fractures = m_destruction.fracture_library(),
+            .content_roots = m_contentRoots,
+            .components = RegisteredComponents()};
 }
 
 std::vector<IVec3> GameSession::TakeInitialChunkLoadList() {
@@ -2150,6 +2154,7 @@ bool GameSession::AdoptPreparedWorld(const std::shared_ptr<WorldPreparation>& pr
     const auto& options = prepared->options;
     if (options.root_path != m_rootPath || options.configured_save_root != GetSaveRootPath() ||
         options.required_assets != m_requiredClientAssets ||
+        options.content_roots != m_contentRoots || options.components != RegisteredComponents() ||
         options.fractures != m_destruction.fracture_library() ||
         options.active_regions != m_activeRegionsEnabled ||
         options.regional_water != RegionalWaterEnabled() ||
@@ -2220,8 +2225,10 @@ struct GameSession::SimulationSchedule {
         std::string owner;
         std::vector<SessionTask> tasks;
         std::optional<SessionModuleState> checkpoint;
+        std::vector<std::string> components;
     };
     std::vector<RegisteredModule> session_modules;
+    ComponentRegistry components;
     // A start or stop hook runs. Set while the graph and the registry may differ.
     bool changing_modules = false;
 
@@ -2585,7 +2592,7 @@ SessionModuleResult GameSession::RegisterModule(std::string_view owner, SessionM
     }
     if (owner.size() > Commands::Registry::MaxModuleName || !IsScheduleIdentifier(owner) ||
         (module.tasks.empty() && module.commands.empty() && module.provides.empty() &&
-         !module.start && !module.stop && !module.checkpoint)) {
+         !module.start && !module.stop && !module.checkpoint && module.components.empty())) {
         return Result::InvalidModule;
     }
     if (const auto& codec = module.checkpoint;
@@ -2607,7 +2614,22 @@ SessionModuleResult GameSession::RegisterModule(std::string_view owner, SessionM
             return Result::UnknownPhase;
         }
     }
-    candidate.push_back({std::string(owner), std::move(module.tasks), module.checkpoint});
+    auto components = schedule.components;
+    switch (components.Add(module.components)) {
+        case ComponentResult::Ok:
+            break;
+        case ComponentResult::Invalid:
+            return Result::InvalidComponent;
+        case ComponentResult::Duplicate:
+            return Result::DuplicateComponent;
+        case ComponentResult::LimitExceeded:
+            return Result::LimitExceeded;
+    }
+    std::vector<std::string> component_ids;
+    for (const auto& codec : module.components)
+        component_ids.push_back(codec.id);
+    candidate.push_back(
+        {std::string(owner), std::move(module.tasks), module.checkpoint, std::move(component_ids)});
     // Commands first: removing them cannot fail, so a refused graph is easy to undo.
     if (!module.commands.empty() &&
         !m_simulationCommands.RegisterForModule(owner, module.commands)) {
@@ -2632,6 +2654,7 @@ SessionModuleResult GameSession::RegisterModule(std::string_view owner, SessionM
         if (attached == ModuleResult::Ok) {
             schedule.module_hooks.push_back(std::move(hooks));
             schedule.session_modules = std::move(candidate);
+            schedule.components = std::move(components);
             return Result::Ok;
         }
         // The running graph compiled before, so it compiles again.
@@ -2674,6 +2697,11 @@ SessionModuleResult GameSession::UnregisterModule(std::string_view owner) {
     if (found == candidate.end()) {
         return SessionModuleResult::Ok;
     }
+    const auto component_ids = found->components;
+    // A background save or world preparation can still validate with these codecs.
+    if (std::ranges::any_of(component_ids,
+                            [&](const auto& id) { return schedule.components.InUse(id); }))
+        return SessionModuleResult::Busy;
     candidate.erase(found);
     // Removing tasks can only break an edge that another module declared.
     if (schedule.Compile(candidate) != ScheduleResult::Ok) {
@@ -2685,10 +2713,16 @@ SessionModuleResult GameSession::UnregisterModule(std::string_view owner) {
         return SimulationSchedule::Refusal(detached);
     }
     schedule.session_modules = std::move(candidate);
+    for (const auto& id : component_ids)
+        schedule.components.Remove(id);
     m_simulationCommands.UnregisterModule(owner);
     // Both sides are strings here; "owner" is JSON elsewhere. json-string-view: exempt
     std::erase_if(schedule.module_hooks, [&](const auto& hooks) { return hooks->owner == owner; });
     return SessionModuleResult::Ok;
+}
+
+const ComponentRegistry& GameSession::RegisteredComponents() const {
+    return m_simulationSchedule->components;
 }
 
 Commands::Result GameSession::SubmitCommand(std::string_view line, Commands::Context context) {
@@ -2951,6 +2985,22 @@ void GameSession::ApplySystemConfig(const luminumbra::core::SystemConfig& config
     SetReproductionTuning(luminumbra::ai::ResolveReproductionTuning(config));
     SetCircadianAmplitude(luminumbra::ai::ResolveCircadianAmplitude(config));
     SetPlantMutationRate(luminumbra::ai::ResolvePlantMutationRate(config));
+}
+
+bool GameSession::SetGamePackage(const GamePackage& package, std::string& error) {
+    if (m_worldSystem) {
+        error = "A game package must be registered before a world is open.";
+        return false;
+    }
+    if (!package.config.empty()) {
+        auto config = m_appliedSystemConfig;
+        if (!config.ApplyGamePackage(package.config, error))
+            return false;
+        ApplySystemConfig(config);
+    }
+    m_contentRoots = package.content_roots;
+    error.clear();
+    return true;
 }
 
 void GameSession::SetReproductionTuning(const luminumbra::ai::ReproductionTuning& tuning) {
@@ -4206,11 +4256,12 @@ WorldConfigValidationResult
 GameSession::ValidateWorldConfig(const std::string& root_path,
                                  const std::string& worldType,
                                  const std::vector<std::filesystem::path>& required_assets,
-                                 const std::stop_token& stop) {
+                                 const std::stop_token& stop,
+                                 const WorldgenContentRoots& content_roots) {
     auto result = ValidateWorldConfigInputs(root_path, worldType, required_assets);
     if (result.ok) {
-        const TerrainPresetLoadResult preset =
-            LoadTerrainPreset(result.preset_path, RuntimeRoot(root_path) / "data", stop);
+        const TerrainPresetLoadResult preset = LoadTerrainPreset(
+            result.preset_path, RuntimeRoot(root_path) / "data", content_roots, stop);
         if (!preset.ok) {
             for (const std::string& error : preset.errors) {
                 AddValidationError(result, error);
@@ -4372,7 +4423,8 @@ GameSession::PrepareWorldCreation(const WorldPreparationOptions& options,
                                                          RuntimeRoot(options.root_path) / "data",
                                                          options.active_regions,
                                                          prepared->policy,
-                                                         stop);
+                                                         stop,
+                                                         options.content_roots);
     if (!preset.ok) {
         prepared->error = preset.errors.empty() ? "Invalid world preset." : preset.errors.front();
         for (const std::string& error : preset.errors) {
@@ -4469,6 +4521,8 @@ bool GameSession::AdoptCreatedWorld(WorldPreparation& prepared,
     ClampTerrainParams(params);
 
     ResetWorldSystems();
+    // Modules outlive the world, so their values from the previous one must go.
+    RegisteredComponents().Restore(m_registry, {});
     if (!m_activeRegionsEnabled)
         m_renderCalendar = WorldCalendar{};
     m_presetContentHash = preset.preset_content_hash;
@@ -4665,7 +4719,8 @@ GameSession::PrepareWorldLoad(const WorldPreparationOptions& options,
                                                          RuntimeRoot(options.root_path) / "data",
                                                          options.active_regions,
                                                          prepared->policy,
-                                                         stop);
+                                                         stop,
+                                                         options.content_roots);
     if (!preset.ok) {
         prepared->error = preset.errors.empty() ? "Invalid world preset." : preset.errors.front();
         for (const std::string& error : preset.errors) {
@@ -7366,6 +7421,10 @@ GameSession::CaptureRuntimeHashes(bool want_composite,
         runtime.trace_fields = Persistence::SerializeTraceField(m_traceField);
         if (!m_registry.view<const Components::DestructibleComponent>().empty())
             runtime.destruction = std::to_string(m_destruction.state_hash(m_registry, 0));
+        std::string error;
+        if (!RegisteredComponents().Encode(
+                m_registry, ComponentScope::Required, runtime.components, error))
+            throw std::runtime_error("Authority capture refused: " + error);
     }
     return runtime;
 }
@@ -8174,15 +8233,17 @@ struct SavePayloadRemovals {
     bool containers;
     bool trace_fields;
     bool explored_areas;
+    bool components;
 };
 
 bool AdmitSavePayloadRemovals(const fs::path& directory, const SavePayloadRemovals& removals) {
-    // Seven optional payloads; no world or directory traversal is added here.
-    const std::array<std::pair<bool, fs::path>, 7> members{{
+    // Eight optional payloads; no world or directory traversal is added here.
+    const std::array<std::pair<bool, fs::path>, 8> members{{
         {removals.creatures, directory / luminumbra::ai::kCreaturePath},
         {removals.containers, directory / Containers::kContainerStatePath},
         {removals.trace_fields, directory / Persistence::kTraceFieldStatePath},
         {removals.explored_areas, directory / Persistence::kExploredAreaPath},
+        {removals.components, directory / Persistence::kComponentStatePath},
         {removals.field_pages, Persistence::WorldSaveService::field_pages_path(directory)},
         {removals.energy, directory / "aether_state.efs"},
         {removals.ground_objects, Persistence::WorldSaveService::ground_objects_path(directory)},
@@ -8351,6 +8412,38 @@ bool PublishExploredAreaMember(const fs::path& save_dir,
             save_dir, Persistence::kExploredAreaPath, errors);
     return bytes.empty() || Persistence::WorldSaveService::write_member_bytes(
                                 save_dir, Persistence::kExploredAreaPath, bytes, errors);
+}
+
+bool ProtectComponentMember(const fs::path& save_dir,
+                            bool remove,
+                            const std::string& bytes,
+                            std::vector<std::string>* errors) {
+    if (!remove && bytes.empty())
+        return true;
+    auto* transaction = Persistence::SaveTransaction::active_for(save_dir);
+    return !transaction || transaction->protect({Persistence::kComponentStatePath}, errors);
+}
+
+bool PublishComponentMember(const fs::path& save_dir,
+                            bool remove,
+                            const std::string& bytes,
+                            std::vector<std::string>* errors) {
+    if (remove)
+        return Persistence::WorldSaveService::remove_member(
+            save_dir, Persistence::kComponentStatePath, errors);
+    return bytes.empty() || Persistence::WorldSaveService::write_member_bytes(
+                                save_dir, Persistence::kComponentStatePath, bytes, errors);
+}
+
+// A save must not overwrite or drop required state that this session cannot read.
+bool ComponentsCompatible(const fs::path& save_dir, const ComponentRegistry& registry) {
+    std::vector<ComponentBlock> saved;
+    std::string error;
+    if (Persistence::ReadComponentMember(save_dir, {}, saved, error) &&
+        registry.Admit(saved, error))
+        return true;
+    LUMINUMBRA_CORE_ERROR("World save refused: {}", error);
+    return false;
 }
 
 bool LoadTraceFieldMemberForSession(const fs::path& save_dir,
@@ -8725,6 +8818,8 @@ struct GameSession::SaveSnapshot : SaveMetadata {
     std::string container_bytes;
     std::string trace_bytes;
     std::string explored_bytes;
+    std::string component_bytes;
+    ComponentRegistry components;
     std::string pending_bytes;
     ActiveRegionLedger m_activeRegionLedger;
     GroundObjectStore m_groundObjects;
@@ -8769,6 +8864,12 @@ bool GameSession::CaptureSave(SaveSnapshot& snapshot, SaveCompletion& completion
         !snapshot.Capture(*this, snapshot.owner ? &*snapshot.owner : nullptr))
         return false;
     snapshot.explored_bytes = Persistence::SerializeExploredAreas(m_exploredAreas);
+    snapshot.components = RegisteredComponents();
+    if (std::string error; !snapshot.components.Encode(
+            m_registry, ComponentScope::All, snapshot.component_bytes, error)) {
+        LUMINUMBRA_CORE_ERROR("World save refused: {}", error);
+        return false;
+    }
 
     if (m_activeRegionsEnabled) {
         if (!CapturePendingMember(
@@ -8868,7 +8969,8 @@ bool GameSession::SaveSnapshot::Write(WorldStateSaveReport* report,
         Persistence::WorldSaveService::reclaim_file_staging(save_dir / "aether_state.efs");
     if (!ClockConfigurationCompatible(save_dir, m_activeRegionsEnabled) ||
         !Persistence::WorldSaveService::validate_save(save_dir) ||
-        !SavedPresetCompatible(save_dir, m_savedPresetJson))
+        !SavedPresetCompatible(save_dir, m_savedPresetJson) ||
+        !ComponentsCompatible(save_dir, components))
         return false;
 
     const auto* owner_record = owner ? &*owner : nullptr;
@@ -8880,6 +8982,7 @@ bool GameSession::SaveSnapshot::Write(WorldStateSaveReport* report,
     const bool remove_containers = stale(Containers::kContainerStatePath, container_bytes);
     const bool remove_traces = stale(Persistence::kTraceFieldStatePath, trace_bytes);
     const bool remove_explored = stale(Persistence::kExploredAreaPath, explored_bytes);
+    const bool remove_components = stale(Persistence::kComponentStatePath, component_bytes);
     const bool remove_pending = m_activeRegionsEnabled &&
                                 stale(Persistence::SimulationPendingState::kMember, pending_bytes);
     std::error_code target_path_error;
@@ -8945,6 +9048,7 @@ bool GameSession::SaveSnapshot::Write(WorldStateSaveReport* report,
         .containers = remove_containers,
         .trace_fields = remove_traces,
         .explored_areas = remove_explored,
+        .components = remove_components,
     };
     if (!AdmitSavePayloadRemovals(save_dir, removals)) {
         return false;
@@ -8981,7 +9085,8 @@ bool GameSession::SaveSnapshot::Write(WorldStateSaveReport* report,
                               remove_pending,
                               pending_bytes,
                               &errors) ||
-        !ProtectExploredAreaMember(save_dir, remove_explored, explored_bytes, &errors))
+        !ProtectExploredAreaMember(save_dir, remove_explored, explored_bytes, &errors) ||
+        !ProtectComponentMember(save_dir, remove_components, component_bytes, &errors))
         return false;
     bool ok = true;
     if (write_chunks)
@@ -9007,7 +9112,8 @@ bool GameSession::SaveSnapshot::Write(WorldStateSaveReport* report,
                                   remove_traces,
                                   trace_bytes,
                                   &errors) &&
-             PublishExploredAreaMember(save_dir, remove_explored, explored_bytes, &errors);
+             PublishExploredAreaMember(save_dir, remove_explored, explored_bytes, &errors) &&
+             PublishComponentMember(save_dir, remove_components, component_bytes, &errors);
     if (ok && write_fields)
         ok = prepared_fields.publish(save_dir, &errors);
     if (ok && prepared_energy.state.has_value()) {
@@ -9765,6 +9871,8 @@ bool GameSession::ReadPreparedWorldState(
             error.find("Corrupt container authority:") == 0 ||
             error.find("Corrupt trace field:") == 0 || error.find("Corrupt explored areas:") == 0 ||
             error.find(Persistence::kExploredAreaPath) != std::string::npos ||
+            error.starts_with("Corrupt component state:") ||
+            error.find(Persistence::kComponentStatePath) != std::string::npos ||
             error.find(Persistence::kTraceFieldStatePath) != std::string::npos ||
             error.find(luminumbra::ai::kCreaturePath) != std::string::npos ||
             error.find("Corrupt plant authority:") == 0;
@@ -9966,6 +10074,15 @@ bool GameSession::ReadPreparedWorldState(
             state.explored_areas,
             error)) {
         state.input_refused = !stop.stop_requested();
+        return false;
+    }
+    if (!Persistence::ReadComponentMember(save_dir, stop, state.components, error)) {
+        state.input_refused = !stop.stop_requested();
+        return false;
+    }
+    if (std::string detail; !options.components.Admit(state.components, detail)) {
+        state.input_refused = true;
+        error = "Saved-input admission refused: " + detail;
         return false;
     }
 
@@ -10429,6 +10546,7 @@ void GameSession::AdoptWorldStateFrom(const fs::path& save_dir, LoadedWorldState
             luminumbra::ai::ApplyCreatureSnapshot(m_registry, saved.creatures);
         SyncCreatureRegions();
     }
+    RegisteredComponents().Restore(m_registry, saved.components);
 
     // Restore the farming refusal before input can reach an unfinished window,
     // including the interval between loading and the first simulation update.

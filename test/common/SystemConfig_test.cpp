@@ -140,6 +140,31 @@ TEST_F(RuntimeSystemConfig, GamePackageChangesOnlyWhatItNames) {
     EXPECT_NE(config.ComputeConfigSubHash(), engine_hash);
 }
 
+TEST_F(RuntimeSystemConfig, SessionRegistersTheGamePackageAsOneStep) {
+    const auto package = Directory() / "game.json";
+    std::string error;
+    Luminumbra::world::GameSession session;
+    const auto before = session.AppliedSystemConfig().ComputeConfigSubHash();
+    ASSERT_TRUE(session.SetGamePackage({}, error)) << error;
+    EXPECT_EQ(session.AppliedSystemConfig().ComputeConfigSubHash(), before);
+    EXPECT_EQ(session.ContentRoots(), Luminumbra::world::WorldgenContentRoots{});
+
+    const Luminumbra::world::WorldgenContentRoots roots{.structures = "mygame/buildings",
+                                                        .species = "mygame/animals"};
+    Write(package, R"({"sim":{"no_such_system":{"enabled":true}}})");
+    EXPECT_FALSE(session.SetGamePackage({.config = package, .content_roots = roots}, error));
+    EXPECT_FALSE(error.empty());
+    EXPECT_EQ(session.AppliedSystemConfig().ComputeConfigSubHash(), before);
+    EXPECT_EQ(session.ContentRoots(), Luminumbra::world::WorldgenContentRoots{});
+
+    Write(package, R"({"sim":{"plant_growth":{"params":{"mutation_rate":0.25}}}})");
+    ASSERT_TRUE(session.SetGamePackage({.config = package, .content_roots = roots}, error))
+        << error;
+    EXPECT_NE(session.AppliedSystemConfig().ComputeConfigSubHash(), before);
+    EXPECT_EQ(session.ContentRoots(), roots);
+    EXPECT_EQ(session.CaptureWorldPreparationOptions().content_roots, roots);
+}
+
 TEST_F(RuntimeSystemConfig, InvalidGamePackageIsRefusedWithoutChanges) {
     auto config = SystemConfig::Defaults();
     const auto before = config.ComputeConfigSubHash();
