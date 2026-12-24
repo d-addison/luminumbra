@@ -449,7 +449,7 @@ class RegionAuthorityWiring(unittest.TestCase):
                       "AuthorityProfileTestOnly);", header)
         self.assertIn("GameSession(const AuthorityProfileOptions& authority_profile, "
                       "AuthorityProfileTag);", header)
-        private = header[header.index("\nprivate:\n", header.index("class GameSession : public Systems::RegionalFieldSource {")):]
+        private = header[header.index("\nprivate:\n", header.index("class GameSession : public Systems::RegionalFieldSource")):]
         self.assertIn("struct AuthorityProfileTag {};", private)
         self.assertNotIn("friend struct GameSessionAuthorityProfileTestAccess", header)
         self.assertNotIn("AuthorityProfileTestKey", header)
