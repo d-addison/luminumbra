@@ -179,6 +179,23 @@ class GraphicsUiContract(unittest.TestCase):
         settings_save = overlays.split('ImGui::Button("Save settings")', 1)[1].split("}", 1)[0]
         self.assertIn("const bool ok = console.SavePreferences();", settings_save)
 
+    def test_saved_window_settings_reach_the_startup_window(self):
+        main = compact_cpp(ROOT / "src/luminumbra_client/main_client.cpp")
+        ordered = [
+            "g_systemConfig=luminumbra::core::SystemConfig::LoadFromRuntimeRoot(",
+            "ResolveStartupDisplay(",
+            ".saved_mode=g_systemConfig.user().window_mode,",
+            ".saved_resolution=g_systemConfig.user().resolution})",
+            "startup_window_mode=display->mode;create_width=display->width;"
+            "create_height=display->height;",
+            # Equal modes are a no-op, so the created window must be recorded as windowed.
+            "g_windowState.mode=WindowMode::Windowed;",
+            "window_host.create({.width=create_width,.height=create_height,",
+            "ApplyWindowMode(window,g_windowState,startup_window_mode);",
+        ]
+        positions = [main.index(fragment) for fragment in ordered]
+        self.assertEqual(positions, sorted(positions))
+
 
 if __name__ == "__main__":
     unittest.main()

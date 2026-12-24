@@ -68,6 +68,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "core/Profiler.h"
 #include "core/RuntimeScenarioConfig.h"
 #include "core/ScenarioRunner.h"
+#include "core/StartupDisplay.h"
 #include "core/StrictNumeric.h"
 #include "core/TimelapseVista.h"
 #include "debug/DebugCamera.h" // deterministic feature locator (--debug-goto cave|doline)
@@ -2500,6 +2501,28 @@ int main(int argc, char* argv[]) {
         g_systemConfig.ReplaceSystemsFrom(*scenario_config.systems_config_override);
     }
 
+    // The window is always created windowed, then ApplyWindowMode moves it to the chosen mode.
+    auto startup_window_mode = scenario_config.window_mode;
+    const std::string command_window_mode = GetCommandLineOption(argc, argv, "--window-mode", "");
+    const std::string command_resolution = GetCommandLineOption(argc, argv, "--resolution", "");
+    if (const auto display = Luminumbra::Client::ResolveStartupDisplay(
+            {.interactive = !capture_pinned && !hidden_window && capture_size.empty() &&
+                            !scenario_config.active() && !capture_verdict &&
+                            !g_app.capture.automated(),
+             .command_mode = command_window_mode.empty()
+                                 ? std::nullopt
+                                 : std::optional{scenario_config.window_mode},
+             .command_resolution = command_resolution,
+             .saved_mode = g_systemConfig.user().window_mode,
+             .saved_resolution = g_systemConfig.user().resolution})) {
+        startup_window_mode = display->mode;
+        create_width = display->width;
+        create_height = display->height;
+        g_windowState.mode = WindowMode::Windowed;
+        g_windowState.windowedWidth = create_width;
+        g_windowState.windowedHeight = create_height;
+    }
+
     // Extend the benchmark's presentation override to scenario/perf captures.
     // Keep saved player choices intact, including when either settings UI is used.
     const bool frame_csv_enabled = HasCommandLineFlag(argc, argv, "--frame-attribution-csv");
@@ -3055,8 +3078,8 @@ int main(int argc, char* argv[]) {
         // RenderPipeline::on_resize so all targets are reallocated to the real
         // framebuffer size. Capture-pinned runs are intentionally left at the
         // calibrated window size (ApplyWindowMode is a no-op for them).
-        if (!capture_pinned && scenario_config.window_mode != WindowMode::Headless) {
-            ApplyWindowMode(window, g_windowState, scenario_config.window_mode);
+        if (!capture_pinned && startup_window_mode != WindowMode::Headless) {
+            ApplyWindowMode(window, g_windowState, startup_window_mode);
             // The framebuffer-size callback only fires on a real change; for the
             // borderless/fullscreen path it does, but resync the pipeline directly
             // in case GLFW coalesced the event so targets always match the window.

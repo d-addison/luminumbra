@@ -271,6 +271,14 @@ struct CaptureModes {
     std::filesystem::path ui_thumbs_dir; // output dir; each -> thumb_<i>.ppm
     int ui_thumbs_index = 0;
     int ui_thumbs_settle = 0;
+
+    // Command-line runs whose output depends on the window size they were started with.
+    [[nodiscard]] bool automated() const {
+        return timelapse_frames > 0 || !render_benchmark_path.empty() || play_paths ||
+               profile_fly_seconds > 0.0 || fixed_cam || scene_active || frame_scan_active ||
+               render_parity_active || survey_active || !bake_impostor_path.empty() ||
+               !ui_screenshot_screen.empty();
+    }
 };
 
 // live scenic menu backdrop: a golden-hour world rendered behind the menus.

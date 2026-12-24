@@ -1539,7 +1539,7 @@ void RmlUiManager::GenerateSettings(Rml::ElementDocument* document) {
             for (const auto& option : choices) {
                 const auto escaped = Rml::StringUtilities::EncodeRml(option);
                 html += "<option value=\"" + escaped + "\">" +
-                        (option.empty() ? "Native" : escaped) + "</option>";
+                        (option.empty() ? "Default" : escaped) + "</option>";
             }
             html += "</select>";
         } else {
