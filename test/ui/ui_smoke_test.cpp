@@ -753,7 +753,23 @@ TEST(UiSmokeTest, CapturesMaintainedMenuScreenshots) {
         EXPECT_GE(required->rect.x, 0);
         EXPECT_GE(required->rect.y, 0);
         EXPECT_LE(required->rect.x + required->rect.w, width);
-        EXPECT_LE(required->rect.y + required->rect.h, height);
+        if (auto* body = document->GetElementById("settings_body")) {
+            // Settings pages may be taller than their panel. The panel must stay on
+            // screen and scroll far enough to show the end of the page.
+            const float top = body->GetAbsoluteOffset(Rml::BoxArea::Border).y;
+            EXPECT_GE(top, 0) << spec.view;
+            EXPECT_LE(top + body->GetOffsetHeight(), height) << spec.view;
+            auto* page = document->GetElementById(spec.required_id);
+            ASSERT_NE(page, nullptr);
+            const float before = body->GetScrollTop();
+            body->SetScrollTop(body->GetScrollHeight());
+            EXPECT_LE(page->GetAbsoluteOffset(Rml::BoxArea::Border).y + page->GetOffsetHeight(),
+                      top + body->GetOffsetHeight() + 1)
+                << spec.view;
+            body->SetScrollTop(before);
+        } else {
+            EXPECT_LE(required->rect.y + required->rect.h, height) << spec.view;
+        }
         if (std::string(spec.view) == "world_creation") {
             const auto input =
                 std::find_if(layout.rml_elements.begin(),
