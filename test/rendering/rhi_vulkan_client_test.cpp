@@ -133,7 +133,7 @@ TEST_F(RhiVulkanClientDraw, DrawsImGui) {
     desc.min_filter = desc.mag_filter = Rhi::SamplerFilter::Nearest;
     const auto image = images.create_texture("borrowed", desc);
     ASSERT_TRUE(image);
-    const std::array<unsigned char, 8> texels{0, 255, 0, 255, 0, 0, 255, 255};
+    const auto texels = std::to_array<unsigned char>({0, 255, 0, 255, 0, 0, 255, 255});
     ASSERT_TRUE(
         Rhi::PassResources::current()->write(image, 0, 0, std::as_bytes(std::span(texels))));
 
