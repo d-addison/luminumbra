@@ -104,8 +104,7 @@ Vec3i OffsetOf(const BipedStances& rig, const SweepShapeSet& shapes, std::size_t
 
 bool Carries(const SweepShapeSet& shapes, const GripBinding& grip) {
     return shapes.count > grip.solids.count &&
-           shapes.shapes[shapes.count - 1].role ==
-               grip.solids.shapes[grip.solids.count - 1].role;
+           shapes.shapes[shapes.count - 1].role == grip.solids.shapes[grip.solids.count - 1].role;
 }
 
 void Detach(SweepShapeSet& shapes, const GripBinding& grip) {
@@ -187,8 +186,11 @@ public:
             const CombatKit& own_kit,
             BodyEntry& own_entry,
             GroundActions& own_actions)
-        : profile(own_profile), kit(own_kit), entry(own_entry), actions(own_actions),
-          key(own_entry.ledger.state().key) {}
+        : profile(own_profile)
+        , kit(own_kit)
+        , entry(own_entry)
+        , actions(own_actions)
+        , key(own_entry.ledger.state().key) {}
 
     const BodyProfile& profile;
     const CombatKit& kit;
@@ -367,11 +369,10 @@ LegalityVerdict LiveCombat::Legal(Fighter& a, const LegalityQuery& query) {
                             [&](const auto& started) { return a.clock.Owns(started.edge); }))
         return LegalityVerdict::Wait();
     const auto* feature = BodyHands::Select(a.profile);
-    const bool handling =
-        edge.verb_namespace == verbs::kHandling &&
-        (edge.verb == verbs::kGrab || edge.verb == verbs::kThrow);
-    if (handling || (feature && edge.verb_namespace == verbs::kModule &&
-                     edge.module == feature->module))
+    const bool handling = edge.verb_namespace == verbs::kHandling &&
+                          (edge.verb == verbs::kGrab || edge.verb == verbs::kThrow);
+    if (handling ||
+        (feature && edge.verb_namespace == verbs::kModule && edge.module == feature->module))
         return Handle(a, edge);
     return a.actions.Legal(query);
 }
@@ -382,7 +383,8 @@ LiveCombat::Decide(Fighter& a, const DecideInput& in, BodyState& state, Decision
         return SweepFault::ShapeBudget;
     if (a.holding()) {
         for (const auto& up : in.resolved.released) {
-            if (up.verb_namespace == verbs::kHandling && up.verb == verbs::kGrab && !a.release) {
+            if (up.verb_namespace == verbs::kHandling && up.verb == verbs::kGrab &&
+                up.sequence > a.hands.grab && !a.release) {
                 a.hands.pending_drop = up.sequence;
                 a.hands.charge = a.hands.ticks = 0;
             }
@@ -414,8 +416,7 @@ SweepFault LiveCombat::Posture(Fighter& a,
                                WorkBudget& budget) {
     const auto settle = [&](SweepFault fault) {
         if (fault == SweepFault::None)
-            a.after =
-                OffsetOf(a.stances(), shapes, a.holding() ? a.kit.carry.solids.count : 0);
+            a.after = OffsetOf(a.stances(), shapes, a.holding() ? a.kit.carry.solids.count : 0);
         return fault;
     };
     if (a.reacting != Reaction::Knockdown)
@@ -450,8 +451,7 @@ SweepFault LiveCombat::Posture(Fighter& a,
     }
     memory.pose = {};
     memory.pose.goal = state.posture;
-    memory.pose.phase =
-        state.posture ? static_cast<std::uint8_t>(durations[0] + durations[1]) : 0;
+    memory.pose.phase = state.posture ? static_cast<std::uint8_t>(durations[0] + durations[1]) : 0;
     return settle(WriteBiped(a.profile, memory, state) ? SweepFault::None : SweepFault::BadShape);
 }
 
@@ -466,15 +466,10 @@ void LiveCombat::Release(Fighter& a, const BodyState& state, SweepShapeSet& shap
         Near(a.actions.frozen, socket.position_mm, kPickUpReachMm, kHeldPairBudget / 8);
     HeldWork held;
     WorkBudget budget;
-    const auto fault = thrown ? ReleaseHeld(a.kit.carry,
-                                            kThrow,
-                                            kItemMassG,
-                                            a.hands.ticks,
-                                            scene,
-                                            budget,
-                                            held,
-                                            path)
-                              : PlaceHeld(a.kit.carry, scene, budget, held, path);
+    const auto fault =
+        thrown
+            ? ReleaseHeld(a.kit.carry, kThrow, kItemMassG, a.hands.ticks, scene, budget, held, path)
+            : PlaceHeld(a.kit.carry, scene, budget, held, path);
     if (fault != SweepFault::None || !path.clear()) {
         a.reason = CustodyReason::Blocked;
         a.hands.obstruction = path.clear() ? UINT16_MAX : path.obstruction;
@@ -500,10 +495,8 @@ SweepFault LiveCombat::Attachments(Fighter& a, BodyState& state, SweepShapeSet& 
     if (a.holding() && (a.release || a.hands.pending_drop))
         Release(a, state, shapes);
     if (a.holding())
-        m_report.carried.push_back({a.key,
-                                    a.hands.object,
-                                    GripPose(a.kit.carry, a.after, state),
-                                    state.velocity_mm_s});
+        m_report.carried.push_back(
+            {a.key, a.hands.object, GripPose(a.kit.carry, a.after, state), state.velocity_mm_s});
     CustodyTrace trace;
     trace.owner = a.key;
     trace.mass_g = a.mass_g;
@@ -514,11 +507,8 @@ SweepFault LiveCombat::Attachments(Fighter& a, BodyState& state, SweepShapeSet& 
 
 namespace {
 // One volume of a body over the whole tick, from its first to its last pose.
-RoleVolume Moving(const BodyState& a,
-                  const BodyState& b,
-                  Vec3i before,
-                  Vec3i after,
-                  const SweepShape& shape) {
+RoleVolume
+Moving(const BodyState& a, const BodyState& b, Vec3i before, Vec3i after, const SweepShape& shape) {
     RoleVolume out;
     auto& c = out.shape;
     c.kind = c.target.kind = CandidateKind::BodyShape;
@@ -688,10 +678,8 @@ void LiveCombat::Resolve(std::span<const RoleContact> contacts) {
             auto& melee = target->clock.state;
             if (event.defense == Defense::Perfect || event.defense == Defense::Parry)
                 melee.Parried(sector);
-            melee.React(event.reaction,
-                        event.duration,
-                        event.leg_injury,
-                        event.defense == Defense::Broken);
+            melee.React(
+                event.reaction, event.duration, event.leg_injury, event.defense == Defense::Broken);
             auto& cost = target->body->cost;
             cost = static_cast<std::uint16_t>(std::min<int>(UINT16_MAX, cost + event.guard_cost));
             if (event.impulse_mm_s != std::array<std::int32_t, 3>{})

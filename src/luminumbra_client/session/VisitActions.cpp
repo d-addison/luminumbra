@@ -2,10 +2,10 @@
 
 #include "luminumbra_common/foliage/SpeciesId.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
+#include "session/ItemInSight.h"
 
 #include <algorithm>
 #include <cmath>
-#include <vector>
 
 namespace Luminumbra::Client {
 namespace {
@@ -14,44 +14,15 @@ using Result = world::SessionActionResult;
 
 constexpr float kDigAhead = 5.0f; // as in a world of one's own
 constexpr float kFarmAhead = 3.0f;
-constexpr float kPickUpAhead = 3.0f;
-constexpr float kPickUpBeside = 0.6f; // from the line of sight
 constexpr float kThrowAhead = 6.0f;
-constexpr float kStrikeAhead = 1.5f;
 
 // The item that the player looks at, or a place at arm's length.
 Vec3 PickUpAim(const world::GroundObjectStore& items, const Vec3& eye, const Vec3& front) {
-    Vec3 aim = eye + front * (kPickUpAhead - 0.5f);
-    float best = kPickUpBeside;
-    const auto visit = [&](const world::GroundObject& item) {
-        const Vec3 at(static_cast<float>(item.x_mm) * 0.001f,
-                      static_cast<float>(item.y_mm) * 0.001f,
-                      static_cast<float>(item.z_mm) * 0.001f);
-        const float along = std::clamp(glm::dot(at - eye, front), 0.0f, kPickUpAhead);
-        const float beside = glm::distance(eye + front * along, at);
-        if (beside < best) {
-            best = beside;
-            aim = at;
-        }
-    };
-    const auto centre = world::SessionActionAim(eye);
-    if (!centre)
-        return aim;
-    constexpr std::int64_t kNear = 4000;
-    std::vector<world::RegionKey> seen;
-    for (const auto x : {-kNear, kNear}) {
-        for (const auto z : {-kNear, kNear}) {
-            world::GroundObject probe;
-            probe.x_mm = (*centre)[0] + x;
-            probe.z_mm = (*centre)[2] + z;
-            const auto region = world::GroundObjectStore::region_of(probe);
-            if (std::ranges::find(seen, region) != seen.end())
-                continue;
-            seen.push_back(region);
-            items.for_each_in_region(region, visit);
-        }
-    }
-    return aim;
+    if (const auto item = ItemInSight(items, eye, front))
+        return Vec3(static_cast<float>(item->x_mm) * 0.001f,
+                    static_cast<float>(item->y_mm) * 0.001f,
+                    static_cast<float>(item->z_mm) * 0.001f);
+    return eye + front * (kPickUpAhead - 0.5f);
 }
 
 const char* Refusal(Kind kind, Result result) {
@@ -69,7 +40,7 @@ const char* Refusal(Kind kind, Result result) {
         case Result::NothingThere:
             if (kind == Kind::PickUp)
                 return "There is nothing to pick up.";
-            return kind == Kind::Strike ? "Nobody is within reach." : "No plant is within reach.";
+            return "No plant is within reach.";
         case Result::HandsFull:
             return "You cannot carry more.";
         case Result::NothingHeld:
@@ -122,8 +93,7 @@ std::optional<VisitRequest> AimVisitAction(Kind kind,
                 std::max(request.aim.y, terrain.GetTerrainHeightAt(request.aim.x, request.aim.z));
             break;
         case Kind::Strike:
-            request.aim = eye + ahead * kStrikeAhead;
-            break;
+            return std::nullopt; // the body swings
         case Kind::Equip: {
             const std::size_t count = hands ? hands->items.size() : 0;
             for (std::size_t i = 1; i <= count; ++i) {

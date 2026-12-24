@@ -2,13 +2,16 @@
 
 #include "luminumbra_common/animation/RigCompanion.h"
 #include "luminumbra_common/body/BodyContinuation.h"
+#include "luminumbra_common/body/BodyHands.h"
 #include "luminumbra_common/body/BodyProfile.h"
 #include "luminumbra_common/core/Log.h"
 #include "luminumbra_common/game/BipedRoster.h"
+#include "luminumbra_common/game/LiveCombat.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/world/GameSession.h"
 #include "player/SaveAnchor.h"
 #include "rendering/Camera.h"
+#include "session/ItemInSight.h"
 
 #include <algorithm>
 #include <cmath>
@@ -28,6 +31,7 @@ constexpr float kStanceEyeSpeed = 4.0f;
 BodyBindingConfig LocalBindings() {
     BodyBindingConfig config;
     config.toggle.set(static_cast<std::size_t>(InputAction::Crouch));
+    config.tap_hands = true;
     return config;
 }
 
@@ -47,10 +51,15 @@ LocalBodySession::LocalBodySession(world::GameSession& session,
     , m_camera(camera)
     , m_policy(std::move(policy))
     , m_live(live) {
-    // Until the player has a visible mesh, the view needs only a root and an eye.
+    // Until the player has a visible mesh, the view needs only a root and an eye. The arm has
+    // no joints.
     const auto& eye = m_policy->rig.viewOrigin; // micrometres
     m_roles.roleIds = {"base", "eye"};
     m_roles.roleJoint = {0, 1};
+    for (std::size_t i = 2; i < m_policy->rig.roles.size(); ++i) {
+        m_roles.roleIds.push_back(m_policy->rig.roles[i].id);
+        m_roles.roleJoint.push_back(-1);
+    }
     m_skeleton.joints.resize(2);
     m_skeleton.joints[0].parentIndex = -1;
     m_skeleton.joints[1].parentIndex = 0;
@@ -58,6 +67,10 @@ LocalBodySession::LocalBodySession(world::GameSession& session,
     at[0] = static_cast<float>(eye.x) / 1.0e6f;
     at[1] = static_cast<float>(eye.y) / 1.0e6f;
     at[2] = static_cast<float>(eye.z) / 1.0e6f;
+}
+
+const body::BodyProfile& LocalBodySession::Profile() const {
+    return *m_policy->profile;
 }
 
 LocalBodySession::~LocalBodySession() {
@@ -152,6 +165,7 @@ bool LocalBodySession::Follow() {
         ShowRemote(state);
         // Commands count from what the host has confirmed.
         m_host->Resync(state);
+        Reach(state);
         // The held controls stay in the capture until the host listens again.
         if (m_remote->Active())
             (void)m_host->Dispatch(m_current.tick + 1,
@@ -192,7 +206,8 @@ bool LocalBodySession::SendRemote(const body::BodyIntentV1& intent) {
     // One at a time, to learn the number that each of them gets.
     for (auto edge : intent.edges) {
         const auto own = edge.sequence;
-        if (edge.addressed) {
+        // A module edge names an item or a throw by the host's own number already.
+        if (edge.addressed && edge.verb_namespace != body::verbs::kModule) {
             const auto known = std::ranges::find(
                 m_remoteEdges, *edge.addressed, &std::pair<std::uint32_t, std::uint32_t>::first);
             if (known == m_remoteEdges.end())
@@ -235,6 +250,8 @@ bool LocalBodySession::Join(const glm::vec3& eye, const body::BodyState& like, s
     state.fatigue = like.fatigue;
     state.energy = like.energy;
     state.ledger = like.ledger;
+    if (m_live && !m_joined)
+        (void)m_session.RestoreHeldItem(*m_policy, state);
     entry.ledger = body::IntentLedger(state, m_policy->profile->verbs);
     if (m_live) {
         if (m_joined)
@@ -295,6 +312,7 @@ void LocalBodySession::BeforeTick(std::uint64_t tick) {
         const auto status = entry->ledger.Admit(intent).status;
         return status == body::AdmitStatus::Accepted || status == body::AdmitStatus::Duplicate;
     };
+    Reach(entry->ledger.state());
     if (m_host->Dispatch(tick, submit))
         return;
     // A tick ran without this host, or its command was refused. Start again from the
@@ -302,6 +320,21 @@ void LocalBodySession::BeforeTick(std::uint64_t tick) {
     m_host->Resync(entry->ledger.state());
     if (!m_host->Dispatch(tick, submit))
         LUMINUMBRA_CORE_WARN("The player body has no command for tick {}", tick);
+}
+
+void LocalBodySession::Reach(const body::BodyState& state) {
+    const auto* feature = body::BodyHands::Select(*m_policy->profile);
+    body::HandState hands;
+    if (!feature || !body::BodyHands::Read(*m_policy->profile, state, hands))
+        return;
+    m_host->SetHands({feature->module, hands.object.valid(), hands.grab, hands.charge});
+    std::optional<body::BodyKey> target;
+    if (!hands.object.valid()) {
+        if (const auto item =
+                ItemInSight(m_session.GetGroundObjects(), m_camera.Position, m_camera.Front))
+            target = luminumbra::game::GroundItemKey(item->id);
+    }
+    m_host->SetTarget(target, std::nullopt);
 }
 
 void LocalBodySession::AfterTick(std::uint64_t) {

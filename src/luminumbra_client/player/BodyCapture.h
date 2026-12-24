@@ -30,6 +30,7 @@
 // Live dispatch of the sealed intent is not wired here.
 
 #include "input/GamepadInput.h"
+#include "luminumbra_common/body/BodyHands.h"
 #include "luminumbra_common/body/BodyIntent.h"
 #include "player/BodyBindings.h"
 #include "player/InputActions.h"
@@ -68,6 +69,14 @@ struct BodyIntentHeader {
     std::uint32_t command_sequence = 0;
 };
 
+// The committed hands of the body, which edges about a held item must name.
+struct BodyHandsView {
+    std::uint16_t module = 0; // the hands feature of the profile
+    bool holding = false;
+    std::uint32_t grab = 0;   // the edge that took the item
+    std::uint32_t charge = 0; // the edge that began the throw, or 0
+};
+
 class BodyCapture {
 public:
     using KeyMap = std::array<int, kInputActionCount>;
@@ -83,6 +92,13 @@ public:
     // Payload the host supplies for targeted verbs.
     void SetTarget(std::optional<luminumbra::body::BodyKey> target,
                    std::optional<std::uint32_t> seat);
+
+    // Only for tap_hands. Lets a charged throw go when its key is up, or calls it off when the
+    // player lost control meanwhile. Call it once per tick, before Seal.
+    void SetHands(const BodyHandsView& hands);
+    [[nodiscard]] const BodyHandsView& Hands() const {
+        return m_hands;
+    }
 
     // GLFW key and mouse button events (GLFW_PRESS, GLFW_RELEASE, GLFW_REPEAT).
     void OnKey(int key, int action);
@@ -136,6 +152,8 @@ private:
     void Update(const BodyActionSet& pressed);
     void EmitDown(InputAction action, const BodyMotion& motion);
     void EmitUp(InputAction action, const BodyMotion& motion);
+    void PressGrab(const BodyMotion& motion);
+    void EmitHand(InputAction action, luminumbra::body::HandVerb verb, std::uint32_t addressed);
     void Neutralize(Scope scope, bool withdraw);
     void Feedback(BodyCaptureFeedbackKind kind,
                   InputAction action,
@@ -146,6 +164,10 @@ private:
     KeyMap m_keys{};
     std::optional<luminumbra::body::BodyKey> m_target;
     std::optional<std::uint32_t> m_seat;
+    BodyHandsView m_hands;
+    std::uint32_t m_endedCharge = 0; // the charge that a release or cancel already named
+    int m_endedTicks = 0;            // ticks since then
+    bool m_dropThrow = false;        // control was lost since the last throw press
 
     std::vector<int> m_downKeys;    // keys pressed while open and not yet released
     std::vector<int> m_downButtons; // mouse buttons, likewise
