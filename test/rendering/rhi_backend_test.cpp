@@ -43,6 +43,23 @@ TEST(RhiBackendParse, BackendNameRoundTrips) {
     EXPECT_STREQ(BackendName(Backend::Vulkan), "vulkan");
 }
 
+using Luminumbra::Rendering::Rhi::BackendRefusal;
+using Luminumbra::Rendering::Rhi::RequestedBackend;
+
+TEST(RhiBackendRequest, TheEnvironmentDecidesOverTheSavedSetting) {
+    EXPECT_EQ(RequestedBackend(nullptr, Backend::Gl).backend, Backend::Gl);
+    EXPECT_EQ(RequestedBackend("", Backend::Vulkan).backend, Backend::Vulkan);
+    EXPECT_EQ(RequestedBackend("vulkan", Backend::Gl).backend, Backend::Vulkan);
+    EXPECT_EQ(RequestedBackend("OpenGL", Backend::Vulkan).backend, Backend::Gl);
+    EXPECT_TRUE(RequestedBackend("OpenGL", Backend::Vulkan).warning.empty());
+}
+
+TEST(RhiBackendRequest, AnUnknownNameIsReportedAndStartsOpenGl) {
+    const auto request = RequestedBackend("vulcan", Backend::Vulkan);
+    EXPECT_EQ(request.backend, Backend::Gl);
+    EXPECT_NE(request.warning.find("vulcan"), std::string::npos);
+}
+
 using Luminumbra::Rendering::Rhi::Startup;
 
 // Simulate losing the current binding when submissions stop. Every release
@@ -223,6 +240,24 @@ constexpr std::string_view full_start =
 constexpr std::string_view full_stop =
     "stop current -ui -loading -audio -views -menu -preview discard -renderer -tools detach "
     "-backend -platform -imgui -session -window terminate ";
+
+// The client wires these two functions the same way.
+TEST(RhiMigration, ARefusedVulkanRequestSaysWhyAndStartsOpenGl) {
+    StartupProbe probe;
+    auto factory = probe.factory();
+    const auto select = factory.select;
+    factory.select = [&](Backend adapter) {
+        return BackendRefusal(adapter).empty() && select(adapter);
+    };
+    factory.refusal = BackendRefusal;
+    Startup startup(std::move(factory));
+    const auto result = startup.start(RequestedBackend("vulkan", Backend::Gl).backend);
+    EXPECT_EQ(result.requested, Backend::Vulkan);
+    EXPECT_EQ(result.effective, Backend::Gl);
+    ASSERT_EQ(result.failures.size(), 1u);
+    EXPECT_EQ(result.failures.front().adapter, Backend::Vulkan);
+    EXPECT_NE(result.failures.front().reason.find("no Vulkan renderer"), std::string::npos);
+}
 
 TEST(RhiMigration, FallbackAndTeardown) {
     struct Refusal {

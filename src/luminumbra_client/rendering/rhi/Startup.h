@@ -38,6 +38,8 @@ public:
     // prepare_session checks admission before acquiring any session resources.
     struct Factory {
         std::function<bool(Backend)> select;
+        // Optional. Says why select refused.
+        std::function<std::string(Backend)> refusal;
         std::function<bool()> initialize;
         std::function<bool()> create_window;
         std::function<bool()> load_graphics;

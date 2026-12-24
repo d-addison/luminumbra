@@ -266,7 +266,7 @@ platform init succeeded and renderer init failed. No calls on dead contexts
 or waits on lost fences. For a failed alternate attempt or failed recovery
 allow **one** fresh GL window/context, reload resources and restore input and
 UI. If that fails, return both reasons and stop. GL-only startup failure stops
-cleanly. Production stays GL-only. Do not call `SelectedBackendFromEnv` for
+cleanly. Production stays GL-only. Do not honour `LUMIN_RHI` for
 shipping selection until step 15.
 
 ## Step 11 tooling stack {#rhi-711-tools}

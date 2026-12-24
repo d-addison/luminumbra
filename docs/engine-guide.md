@@ -1271,7 +1271,7 @@ variables in CMake are build options, not these runtime environment controls.
 | `LUMIN_TRACE_FIELDS` | On by default. Exactly `0` disables ground traces and grass wear. | Client startup |
 | `LUMIN_FRAME_SCAN_SETTLE` | Frame-scan capture default `90` frames. A positive `atoi` result overrides the settle target; other values leave it unchanged. This diagnostic override is not set by the gates. | Client argument/capture setup |
 | `LUMIN_GL_DEBUG` | Off if absent, empty or exactly `0`. Other values install synchronous GL debug output when KHR_debug entry points exist; exactly `verbose` also enables notification messages (low/medium warnings are already enabled). | Callback installation; subsequent calls return immediately once installed |
-| `LUMIN_RHI` | Selector default `gl`; case-insensitive `gl`/`opengl`, `vulkan`/`vk`. Empty or unknown values select GL. Exposed by the RHI selector helper; the shipping client does not call it and it does not switch its renderer. | Each `SelectedBackendFromEnv()` call; no static cache |
+| `LUMIN_RHI` | Selector default `gl`; case-insensitive `gl`/`opengl`, `vulkan`/`vk`. Empty leaves the saved `backend` graphics setting in charge; unknown values log a warning and select GL. The client cannot run Vulkan yet: it logs the reason and starts GL. | Once at client startup, before the window |
 
 Numeric parsers accept numeric prefixes rather than requiring the entire value
 to match. Presence is preserved by `Core::ReadEnvironment`: an empty value and

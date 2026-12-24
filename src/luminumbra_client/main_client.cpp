@@ -2559,8 +2559,9 @@ int main(int argc, char* argv[]) {
 
     Rhi::Startup::Factory factory;
     factory.select = [](Rhi::Backend adapter) {
-        return adapter == Rhi::Backend::Gl;
+        return Rhi::BackendRefusal(adapter).empty();
     };
+    factory.refusal = Rhi::BackendRefusal;
     factory.initialize = [&] {
         glfwSetErrorCallback(GLFWErrorCallback);
         if (window_host.initialize())
@@ -3198,12 +3199,25 @@ int main(int argc, char* argv[]) {
     };
 
     Rhi::Startup startup(std::move(factory));
-    const auto boot = startup.start(Rhi::Backend::Gl);
+    const auto backend_text = Luminumbra::Core::ReadEnvironment("LUMIN_RHI");
+    const auto backend_request = Rhi::RequestedBackend(
+        backend_text ? backend_text->c_str() : nullptr,
+        g_systemConfig.user().graphics.features.backend == luminumbra::core::GraphicsBackend::Vulkan
+            ? Rhi::Backend::Vulkan
+            : Rhi::Backend::Gl);
+    if (!backend_request.warning.empty())
+        LUMINUMBRA_CORE_WARN("{}", backend_request.warning);
+    const auto boot = startup.start(backend_request.backend);
+    for (const auto& failure : boot.failures)
+        LUMINUMBRA_CORE_ERROR(
+            "Graphics backend {} failed: {}", Rhi::BackendName(failure.adapter), failure.reason);
     if (!boot.effective) {
-        const auto& failure = boot.failures.back();
-        LUMINUMBRA_CORE_ERROR("FATAL: GL startup failed: {}", failure.reason);
-        return failure.exit_code;
+        LUMINUMBRA_CORE_ERROR("FATAL: no graphics backend started");
+        return boot.failures.back().exit_code;
     }
+    LUMINUMBRA_CORE_INFO("Graphics backend requested={} effective={}",
+                         Rhi::BackendName(boot.requested),
+                         Rhi::BackendName(*boot.effective));
     auto& renderPipeline = *render_pipeline_owner;
     const auto& inputSettings = uiInputRouter.Contexts().Settings();
 

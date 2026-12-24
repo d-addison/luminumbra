@@ -207,10 +207,11 @@ draw, borrowed resources, binding validation and its capabilities.
 
 ### Pluggable backend architecture
 
-**Select once at startup.** Today the unused [`LUMIN_RHI` helper](engine-guide.md)
-recognizes `gl`/`opengl` and `vk`/`vulkan` case-insensitively. Unset, empty and
-unknown values resolve to GL. In step 15, read the request before creating the
-window. Keep those aliases and map `vulkan` to the build's chosen Vulkan
+**Select once at startup.** The client reads [`LUMIN_RHI`](engine-guide.md) before
+creating the window. It recognizes `gl`/`opengl` and `vk`/`vulkan`
+case-insensitively. Unknown values resolve to GL with a warning; when it is unset
+the saved graphics setting decides, and that defaults to GL. A Vulkan request is
+refused with its reason and falls back to GL until step 15 is done. Keep those aliases and map `vulkan` to the build's chosen Vulkan
 implementation. When multiple adapters are built, extend the parser with
 explicit choices such as `diligent-vulkan`, `nvrhi-vulkan`, `native-vulkan`
 and `native-d3d12`. These names are proposals. Log the request, effective

@@ -1,5 +1,4 @@
 #include "rendering/rhi/RhiBackend.h"
-#include "luminumbra_common/core/Environment.h"
 
 #include <string>
 
@@ -43,9 +42,22 @@ const char* BackendName(Backend backend) {
     }
 }
 
-Backend SelectedBackendFromEnv() {
-    const auto value = Core::ReadEnvironment("LUMIN_RHI");
-    return ParseRhiBackend(value ? value->c_str() : nullptr);
+BackendRequest RequestedBackend(const char* environment, Backend saved) {
+    if (environment == nullptr || *environment == '\0')
+        return {saved, {}};
+    BackendRequest request{ParseRhiBackend(environment), {}};
+    const std::string name = ToLowerAscii(environment);
+    if (request.backend == Backend::Gl && name != "gl" && name != "opengl")
+        request.warning = "LUMIN_RHI='" + std::string(environment) +
+                          "' is not a known graphics backend; using gl. Known: gl, vulkan";
+    return request;
+}
+
+std::string BackendRefusal(Backend backend) {
+    if (backend == Backend::Gl)
+        return {};
+    return "this build has no Vulkan renderer: its scene textures, buffers and window are "
+           "still created through OpenGL";
 }
 
 } // namespace Luminumbra::Rendering::Rhi

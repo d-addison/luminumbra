@@ -8,14 +8,16 @@
 // seam; nothing here pulls a Diligent header (the "no Diligent header escapes rhi/"
 // rule, enforced by the RhiNoReexport gate in ).
 //
-// GL is the default runtime backend. Vulkan is available for the headless device
-// and portability contract. The value is read once at startup.
+// GL is the default runtime backend. Vulkan is asked for with LUMIN_RHI=vulkan. The
+// request is read once, before the window exists; changing it needs a restart.
+
+#include <string>
 
 namespace Luminumbra::Rendering::Rhi {
 
 enum class Backend {
     Gl,     // default; the reference backend (raw GL 4.5 today, GL-via-Diligent under the seam)
-    Vulkan, // headless device and portability contract
+    Vulkan, // opt-in; see BackendRefusal for what this client can start
 };
 
 // Parse a LUMIN_RHI value into a Backend. A null pointer, empty string, or any
@@ -28,7 +30,16 @@ Backend ParseRhiBackend(const char* value);
 // logging and for round-tripping through ParseRhiBackend.
 const char* BackendName(Backend backend);
 
-// Read LUMIN_RHI from the process environment and parse it (Backend::Gl if unset).
-Backend SelectedBackendFromEnv();
+// What the player asked for, and what to tell them if the words made no sense.
+struct BackendRequest {
+    Backend backend = Backend::Gl;
+    std::string warning;
+};
+
+// LUMIN_RHI decides when it is set. Otherwise the saved graphics setting does.
+BackendRequest RequestedBackend(const char* environment, Backend saved);
+
+// Why this client cannot start a backend. Empty when it can.
+std::string BackendRefusal(Backend backend);
 
 } // namespace Luminumbra::Rendering::Rhi
