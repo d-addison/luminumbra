@@ -9386,18 +9386,18 @@ bool GameSession::SaveSnapshot::Write(WorldStateSaveReport* report,
     if (ok)
         ok = prepared_plants.publish(save_dir, &errors);
     if (ok)
-        ok = PublishEntityMembers(save_dir,
-                                  remove_creatures,
-                                  creature_bytes,
-                                  remove_containers,
-                                  container_bytes,
-                                  remove_traces,
-                                  trace_bytes,
-                                  &errors) &&
-             PublishExploredAreaMember(save_dir, remove_explored, explored_bytes, &errors) &&
-             PublishDiscoveredPlacesMember(
-                 save_dir, remove_discovered, discovered_bytes, &errors) &&
-             PublishComponentMember(save_dir, remove_components, component_bytes, &errors);
+        ok =
+            PublishEntityMembers(save_dir,
+                                 remove_creatures,
+                                 creature_bytes,
+                                 remove_containers,
+                                 container_bytes,
+                                 remove_traces,
+                                 trace_bytes,
+                                 &errors) &&
+            PublishExploredAreaMember(save_dir, remove_explored, explored_bytes, &errors) &&
+            PublishDiscoveredPlacesMember(save_dir, remove_discovered, discovered_bytes, &errors) &&
+            PublishComponentMember(save_dir, remove_components, component_bytes, &errors);
     if (ok && write_fields)
         ok = prepared_fields.publish(save_dir, &errors);
     if (ok && prepared_energy.state.has_value()) {
