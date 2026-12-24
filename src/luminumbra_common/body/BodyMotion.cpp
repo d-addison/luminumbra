@@ -172,6 +172,18 @@ FromSupportFrame(const SweepCandidate& candidate, const Frame& frame, const Vec3
     return frame.origin + RotateYaw(RotationOf(frame.yaw), local);
 }
 
+[[nodiscard]] bool MovingSolid(const SweepCandidate& candidate) {
+    return candidate.kind == CandidateKind::Box &&
+           (candidate.delta_mm != std::array<std::int32_t, 3>{} || candidate.delta_yaw != 0);
+}
+
+// How far a solid carries a point of its surface from `from` to the tick's end.
+[[nodiscard]] Vec3i
+SurfaceTravel(const SweepCandidate& solid, const Vec3i& point, std::uint32_t from) {
+    const Vec3i local = ToSupportFrame(solid, FrameAt(solid, from), point);
+    return FromSupportFrame(solid, FrameAt(solid, kToiOne), local) - point;
+}
+
 bool LayerContact(const SweepTarget& target) {
     return target.kind == CandidateKind::Triangle &&
            target.geometry.kind == GeometryKind::TerrainFace &&
@@ -182,6 +194,7 @@ struct StepAttempt {
     bool accepted = false;
     Vec3i landing;
     Vec3i consumed; // horizontal displacement used by the across cast
+    SweepTarget target;
 };
 
 // Up, across and down casts at the world pose of `window`, then a probe just
@@ -268,6 +281,7 @@ struct StepAttempt {
     out.accepted = true;
     out.landing = landing;
     out.consumed = across;
+    out.target = land.target;
     return SweepFault::None;
 }
 
@@ -400,6 +414,8 @@ SweepFault IntegrateAndConstrain(BodyState& state,
     }
 
     const Vec3i start = pos;
+    // A solid that moves can reach a body that does not, so one pass is due.
+    bool pass_due = std::any_of(view.begin(), view.end(), MovingSolid);
     std::int64_t yaw = state.yaw;
     std::int64_t yaw_left = static_cast<std::int64_t>(request.delta_yaw) + carry_yaw;
     std::uint32_t window = 0;
@@ -409,7 +425,8 @@ SweepFault IntegrateAndConstrain(BodyState& state,
     const Vec3i wanted = velocity;
     SweepFault fault = SweepFault::None;
 
-    while (remaining != Vec3i{} || yaw_left != 0) {
+    while (pass_due || remaining != Vec3i{} || yaw_left != 0) {
+        pass_due = false;
         if (!WorkBudget::take(budget.passes, kSweepPassBudget)) {
             fault = SweepFault::PassBudget;
             break;
@@ -466,6 +483,12 @@ SweepFault IntegrateAndConstrain(BodyState& state,
         yaw_left = 0;
         window += static_cast<std::uint32_t>(AtFraction(kToiOne - window, hit->toi));
 
+        const Vec3i n = FromNormal(hit->normal);
+        const auto* solid = FindCandidate(view, hit->target);
+        const Vec3i surface = solid != nullptr && MovingSolid(*solid)
+                                  ? SurfaceTravel(*solid, FromArray(hit->point_mm), window)
+                                  : Vec3i{};
+        const bool advancing = Dot(surface, n) > 0;
         const bool walkable = WalkableContact(hit->target, hit->normal);
         const Vec3i flat{remaining.x, 0, remaining.z};
         if (!walkable && was_grounded && flat != Vec3i{} && !result.stepped &&
@@ -480,7 +503,9 @@ SweepFault IntegrateAndConstrain(BodyState& state,
                 fault = f;
                 break;
             }
-            if (attempt.accepted) {
+            // The step's casts hold solids still. Past an advancing one only a
+            // step onto it is real.
+            if (attempt.accepted && (!advancing || attempt.target == hit->target)) {
                 result.stepped = true;
                 pos = attempt.landing;
                 remaining = remaining - attempt.consumed;
@@ -488,13 +513,25 @@ SweepFault IntegrateAndConstrain(BodyState& state,
                 continue;
             }
         }
-        const Vec3i n = FromNormal(hit->normal);
         if (!walkable && n.y > 0) {
             remaining = ClipSteep(remaining, n);
             velocity = ClipSteep(velocity, n);
         } else {
             remaining = ClipInto(remaining, n);
             velocity = ClipInto(velocity, n);
+        }
+        // An advancing solid takes the body along its normal for the rest of
+        // the tick. A surface met earlier wins, so a body is never pushed
+        // through a wall. The push moves the body and leaves its velocity.
+        if (advancing) {
+            const Vec3i pushed = ClipInto(remaining - surface, n) + surface;
+            bool free = true;
+            for (std::size_t i = 0; i < clips; ++i) {
+                free = free && (touched[i] == hit->target || Dot(pushed, normals[i]) >= 0);
+            }
+            if (free) {
+                remaining = pushed;
+            }
         }
         for (std::size_t i = 0; i < clips; ++i) {
             if (Dot(remaining, normals[i]) < 0 || Dot(velocity, normals[i]) < 0) {

@@ -869,6 +869,63 @@ TEST(BodySweepCourse, SupportMovingPlatform) {
     }
 }
 
+// A slab that moves reaches a body that does not, and takes it along without
+// overlap and without giving it speed.
+TEST(BodySweepCourse, AdvancingSolidPushesIdleBody) {
+    const auto standing = Standing();
+    auto scene = SetOf({Floor(), Box(5, {-600, 1000, 0}, {100, 900, 2000})});
+    auto state = SettledAt(scene, standing, {0, 20, 0});
+    auto& slab = scene.items[1];
+    slab.delta_mm = {50, 0, 0};
+    for (int tick = 1; tick <= 30; ++tick) {
+        const auto t = Tick(state, scene, standing);
+        ASSERT_EQ(t.fault, body::SweepFault::None) << "tick " << tick;
+        EXPECT_TRUE(t.result.grounded) << "tick " << tick;
+        EXPECT_GE(SeparationAt(standing, PoseOf(state), scene.view(), body::kToiOne), -2)
+            << "tick " << tick;
+        slab.origin_mm[0] += 50;
+    }
+    // The slab's face ends at 1000 and the body's radius is 300.
+    EXPECT_GE(state.position_mm[0], 1300 - 2);
+    EXPECT_LE(state.position_mm[0], 1300 + body::kContactGapMm + body::kDistanceSlackMm);
+    EXPECT_EQ(state.velocity_mm_s[0], 0);
+}
+
+// The same slab never drives the body through a wall behind it.
+TEST(BodySweepCourse, AdvancingSolidStopsAtAWall) {
+    const auto standing = Standing();
+    auto scene = SetOf({Floor(),
+                        Box(5, {-600, 1000, 0}, {100, 900, 2000}),
+                        Box(6, {600, 1000, 0}, {100, 900, 2000})});
+    auto state = SettledAt(scene, standing, {0, 20, 0});
+    auto& slab = scene.items[1];
+    slab.delta_mm = {50, 0, 0};
+    for (int tick = 1; tick <= 12; ++tick) {
+        ASSERT_EQ(Tick(state, scene, standing).fault, body::SweepFault::None) << "tick " << tick;
+        EXPECT_LE(state.position_mm[0], 500 - 300 + 2) << "tick " << tick;
+        slab.origin_mm[0] += 50;
+    }
+}
+
+// A body that falls onto a rising lift lands on it in that tick.
+TEST(BodySweepCourse, RisingLiftCatchesAFall) {
+    const auto standing = Standing();
+    auto lift = SetOf({Box(4, {0, -100, 0}, {3000, 100, 3000})});
+    body::BodyState state;
+    state.position_mm = {0, 400, 0};
+    auto& deck = lift.items[0];
+    deck.delta_mm = {0, 20, 0};
+    for (int tick = 1; tick <= 20; ++tick) {
+        ASSERT_EQ(Tick(state, lift, standing).fault, body::SweepFault::None) << "tick " << tick;
+        EXPECT_GE(SeparationAt(standing, PoseOf(state), lift.view(), body::kToiOne), -2)
+            << "tick " << tick;
+        deck.origin_mm[1] += 20;
+    }
+    EXPECT_EQ(state.support.kind, body::SupportKind::Rigid);
+    EXPECT_GE(state.position_mm[1], 400 - 2);
+    EXPECT_LE(state.position_mm[1], 400 + body::kContactGapMm + body::kDistanceSlackMm);
+}
+
 // Idle on the floor for 120 ticks: no drift, no sinking, the contact ages.
 TEST(BodySweepCourse, SupportIdle) {
     using body::SweepFault;
