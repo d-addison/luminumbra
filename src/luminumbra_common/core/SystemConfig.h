@@ -139,8 +139,9 @@ struct SimulationIdentityValues {
     // them advance and hash exactly as under revision 17, except that revision 18
     // adds indexed plant persistence in both region modes. Revision 22 water
     // activity applies in both region modes and advances this profile to 19;
-    // revision 24 cave contacts apply in both modes and advance it to 20.
-    static constexpr std::uint32_t kNonRegionalAuthorityRulesRevision = 20;
+    // revision 24 cave contacts apply in both modes and advance it to 20;
+    // flooring water source cells, a path only this profile runs, advances it to 21.
+    static constexpr std::uint32_t kNonRegionalAuthorityRulesRevision = 21;
     // Frozen first revision whose checked capture binds the water scheduling envelope.
     static constexpr std::uint32_t kWaterScheduleEnvelopeAuthorityRulesRevision = 13;
     // Historical issue #136/#138 activation revision; applies only with active regions.

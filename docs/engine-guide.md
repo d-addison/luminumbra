@@ -56,7 +56,7 @@ In v0.3.3, idle scheduling history depends on simulation ownership independently
 of which chunks the renderer has streamed. Fixed-tick regional water and this
 eviction policy follow `sim.active_regions` in production. Saves in both region modes use
 `SimulationIdentityValues::kAuthorityRulesRevision`. Peers and replays use revision 25 with
-active regions and `kNonRegionalAuthorityRulesRevision` 20 otherwise.
+active regions and `kNonRegionalAuthorityRulesRevision` 21 otherwise.
 
 Every present metadata file and region manifest must carry
 `authorityRulesRevision` 25. Missing and older markers require a new world.
@@ -923,6 +923,10 @@ uses the sampled value directly as clip Z. Camera frustum extraction uses
 Shadow cascades retain conventional orthographic depth, clear to 1, and use
 `GL_LESS`; ShadowPass temporarily selects `GL_NEGATIVE_ONE_TO_ONE` and restores
 the scene convention afterward. Shadow-coordinate sampling remains unchanged.
+
+See [lighting settings and mod submissions](@ref lighting-settings) for the
+Low, High and Ultra-RT presets, scene overrides, capability refusals and
+the bounded SDK queue for dynamic lights and effects.
 
 Directional-light inputs describe ray travel; surface lighting uses their
 opposite. Each shadow cascade clears its own depth layer every frame. Aether

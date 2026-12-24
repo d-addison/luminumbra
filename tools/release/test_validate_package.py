@@ -141,19 +141,30 @@ class PackageTests(unittest.TestCase):
                                  capture_output=True, text=True, check=True).stdout.split()
         # A file that exists only in one checkout never reaches a package.
         self.assertEqual(sorted(tracked), sorted(paths))
-        source = (repo / "src/luminumbra_client/app/WildlifeAssets.h").read_text(encoding="utf-8")
-        updated = source.replace("grovestrider.lmesh", "other.lmesh")
-        with patch.object(Path, "read_text", return_value=updated):
-            self.assertIn("data/models/creatures/grovestrider/other.lmesh",
-                          validator.wildlife_model_paths())
-        for invalid in ("", source.replace("kWildlifeModels{{", "kOther{{"),
-                        source.replace('"data/models/creatures/grovestrider/grovestrider.lmesh",', ""),
-                        source.replace("data/models/creatures/grovestrider/grovestrider.lmesh", ""),
-                        source.replace("data/models/creatures/grovestrider/grovestrider.lmesh",
-                                       "../outside")):
-            with self.subTest(source=invalid[:40]), patch.object(Path, "read_text", return_value=invalid):
-                with self.assertRaisesRegex(ValueError, "cannot read wildlife models"):
-                    validator.wildlife_model_paths()
+        self.assertIn(validator.WILDLIFE_TABLE, paths)
+        self.assertIn("data/common/sim/distant_policy.json", paths)
+        table = json.loads((repo / validator.WILDLIFE_TABLE).read_text(encoding="utf-8"))
+
+        def read(change):
+            changed = json.loads(json.dumps(table))
+            change(changed)
+            with patch.object(Path, "read_text", return_value=json.dumps(changed)):
+                return validator.wildlife_model_paths()
+
+        model = "grovestrider"
+        self.assertIn("data/other.lmesh",
+                      read(lambda t: t["models"][model].update(mesh="data/other.lmesh")))
+        for message, change in (
+                ("needs 'models'", lambda t: t.pop("models")),
+                ("'dusk_heron' has no entry", lambda t: t["species"].pop("dusk_heron")),
+                ("'dodo' is not a registered", lambda t: t["species"].update(dodo={})),
+                ("unknown model", lambda t: t["species"]["dusk_heron"].update(model="none")),
+                ("names no coat", lambda t: t["species"]["dusk_heron"].pop("coat")),
+                ("no usable 'walk_clip'", lambda t: t["models"][model].pop("walk_clip")),
+                ("no usable 'gait'", lambda t: t["models"][model].pop("gait")),
+                ("no usable 'mesh'", lambda t: t["models"][model].update(mesh="data/../out"))):
+            with self.subTest(message), self.assertRaisesRegex(ValueError, message):
+                read(change)
 
     def test_package_without_the_plant_profiles_is_refused(self):
         # v0.3.3-rc.1 shipped this layout: the profiles were pinned but never packaged.

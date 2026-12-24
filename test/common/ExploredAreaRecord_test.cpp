@@ -241,6 +241,45 @@ TEST_P(ExploredAreaSessionTest, PlayersExploreLandAndSavesKeepIt) {
     EXPECT_FALSE(fs::exists(save / P::kExploredAreaPath));
 }
 
+// What a later release with a second generator does: open an older save and ask the session which
+// generator makes each column. The second generator is fake; only the lookup is real.
+TEST_P(ExploredAreaSessionTest, SecondGeneratorLeavesVisitedLandUnchanged) {
+    constexpr std::uint32_t kNext = kCurrent + 1;
+    const auto generate = [](std::uint32_t revision, ChunkColumn column) {
+        return static_cast<int>(revision) * 1000 + column.x * 7 + column.z;
+    };
+    const ChunkColumn home{-5, 8};
+    const auto save = m_root.path() / "older";
+    {
+        GameSession older;
+        Configure(older);
+        ASSERT_TRUE(older.CreateWorld("Older", "4242", "default"));
+        older.SetLocalPlayerSimulationPosition(Middle(home), false);
+        ASSERT_TRUE(older.SaveWorldStateTo(save, nullptr, true));
+    }
+    GameSession session;
+    Configure(session);
+    ASSERT_TRUE(session.CreateWorld("Older", "4242", "default"));
+    ASSERT_TRUE(session.LoadWorldStateFrom(save));
+
+    const auto expect_land = [&] {
+        for (int z = home.z - kRadius - 2; z <= home.z + kRadius + 2; ++z) {
+            for (int x = home.x - kRadius - 2; x <= home.x + kRadius + 2; ++x) {
+                const ChunkColumn column{x, z};
+                SCOPED_TRACE(::testing::Message() << x << ", " << z);
+                const auto made_by = InDisc(column, home) ? kCurrent : kNext;
+                EXPECT_EQ(session.TerrainGeneratorFor(column, kNext), made_by);
+                EXPECT_EQ(generate(session.TerrainGeneratorFor(column, kNext), column),
+                          generate(made_by, column));
+            }
+        }
+    };
+    expect_land();
+    // Asking must not stamp anything.
+    expect_land();
+    EXPECT_EQ(session.TerrainGeneratorFor({4000, 4000}, kNext), kNext);
+}
+
 TEST_P(ExploredAreaSessionTest, DamagedHistoryRefusesTheLoad) {
     GameSession session;
     Configure(session);

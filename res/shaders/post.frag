@@ -26,6 +26,13 @@ uniform vec3 u_lightWarmth = vec3(1.0);
 uniform vec3 u_shadowTint = vec3(1.0);
 uniform vec3 u_highlightTint = vec3(1.0);
 uniform float u_splitToneStrength = 0.0;
+// The authored look (docs/lighting-settings.md). Zero skips it entirely.
+uniform int u_lookEnabled = 0;
+uniform float u_lookToneCurve = 1.0;
+uniform vec3 u_lookRampLow = vec3(1.0);
+uniform vec3 u_lookRampHigh = vec3(1.0);
+uniform float u_lookQuantization = 0.0;
+uniform float u_lookBanding = 0.0;
 
 // Scene units. Nothing at or below the threshold contributes. The quadratic
 // knee joins the linear segment with matching value and slope at 2 * knee.
@@ -100,6 +107,32 @@ vec3 gradeForDisplay(vec3 color) {
     return color;
 }
 
+const vec3 LOOK_LUMA = vec3(0.2126, 0.7152, 0.0722);
+const float LOOK_BANDS = 8.0;
+const float LOOK_STEPS = 15.0;
+
+// Tone curve and colour ramp, on the filmic curve's linear [0,1] output. A
+// curve above one deepens the midtones and keeps black and white in place.
+vec3 lookCurveAndRamp(vec3 color) {
+    color = pow(clamp(color, 0.0, 1.0), vec3(max(u_lookToneCurve, 0.01)));
+    color *= mix(u_lookRampLow, u_lookRampHigh, dot(color, LOOK_LUMA));
+    return clamp(color, 0.0, 1.0);
+}
+
+// Light bands with a soft step between them, like paint edges, then flatter
+// colour steps. The darkest band stays smooth so night scenes keep their detail. Both work on display-encoded values so shadows get their share.
+vec3 lookPosterise(vec3 color) {
+    float luma = dot(color, LOOK_LUMA);
+    if (u_lookBanding > 0.0 && luma > 0.0) {
+        float band = luma * LOOK_BANDS;
+        float stepped = band < 1.0 ? luma : (floor(band) + smoothstep(0.35, 0.65, fract(band))) / LOOK_BANDS;
+        color *= mix(1.0, stepped / luma, clamp(u_lookBanding, 0.0, 1.0));
+    }
+    vec3 steps = floor(color * LOOK_STEPS + 0.5) / LOOK_STEPS;
+    color = mix(color, steps, clamp(u_lookQuantization, 0.0, 1.0));
+    return clamp(color, 0.0, 1.0);
+}
+
 void main()
 {
     if (u_bloomStage == 1 || u_bloomStage == 2) {
@@ -125,6 +158,8 @@ void main()
     // Exposure lifts midtones before the filmic curve.
     color *= u_exposure;
     color = color * (2.51 * color + 0.03) / (color * (2.43 * color + 0.59) + 0.14);
+    if (u_lookEnabled != 0)
+        color = lookCurveAndRamp(color);
 
     // The dome authors its own colour for exposure and this curve alone, so its
     // stars and moon keep that look: no grade, no floor, the look LUT still applies.
@@ -143,6 +178,11 @@ void main()
         color = pow(clamp(color, 0.0, 1.0), vec3(1.0 / 2.2));
     } else {
         color = gradeForDisplay(color);
+    }
+    if (u_lookEnabled != 0) {
+        color = lookPosterise(color);
+        if (!skyDome)
+            color = max(color, vec3(4.0 / 255.0)); // keep the grade's display floor
     }
 
     if (u_lutEnabled != 0) {

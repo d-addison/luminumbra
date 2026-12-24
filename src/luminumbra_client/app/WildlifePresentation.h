@@ -5,14 +5,16 @@
 // position, a save or a world hash.
 
 #include "../../../include/luminumbra/core/Types.h"
-#include "app/GaitRig.h"
-#include "app/WildlifeAssets.h"
+#include "app/WildlifeContacts.h"
+#include "app/WildlifeLibrary.h"
 #include "rendering/rhi/PlantDraw.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <limits>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -33,8 +35,25 @@ class GameSession;
 
 namespace Luminumbra::Client {
 
-// False, with an error naming each file that did not load, when the rig is unusable.
-bool LoadWildlifeRig(const std::filesystem::path& root, const WildlifeModel& model, GaitRig& rig);
+// Whether this run fills the world with animals and ants. Normal play always does:
+// it is no scenario and takes no timelapse. Scenarios and the creature timelapse
+// place their own animals.
+struct WildlifeRun {
+    bool scenario = false;
+    bool timelapse_creatures = false;
+    int timelapse_frames = 0;
+    bool timelapse_living = false; // a timelapse that asks for the living world
+};
+constexpr bool WantsAmbientWildlife(const WildlifeRun& run) {
+    return !run.scenario && !run.timelapse_creatures &&
+           (run.timelapse_frames == 0 || run.timelapse_living);
+}
+
+// Loads the models of every registered species. See WildlifeLibrary::Load.
+bool LoadWildlife(const std::filesystem::path& root,
+                  const luminumbra::ai::CreatureSpeciesRegistry& species,
+                  WildlifeLibrary& library,
+                  std::vector<std::string>& errors);
 
 // Speeds in metres per second. The gap between the first two stops an animal
 // that hovers around one speed from flickering between clips.
@@ -44,7 +63,7 @@ inline constexpr float kClipBlendSeconds = 0.25f;
 
 // Client-only drawing state of one animal.
 struct WildlifeMotion {
-    const GaitRig* rig = nullptr;
+    const WildlifeLook* look = nullptr;
     Vec3 last_position{0.0f}; // simulated position seen last frame
     Vec3 drawn_position{0.0f};
     Vec2 velocity{0.0f}; // smoothed x/z velocity
@@ -55,21 +74,23 @@ struct WildlifeMotion {
     double walk_time = 0.0;
     bool walking = false;
     bool placed = false;
+    std::uint32_t pose_age = std::numeric_limits<std::uint32_t>::max(); // frames; max = never
 };
 
-// Gives an animal its mesh, species tint and clips. `phase` in [0, 1) staggers
-// the clips so a herd does not move in step.
+// Gives an animal its species' mesh, tint, build and clips. `phase` in [0, 1) staggers
+// the clips so a herd does not move in step. An empty library attaches nothing: the
+// animal lives on undrawn.
 void AttachWildlifeModel(entt::registry& registry,
                          entt::entity entity,
                          const luminumbra::ai::CreatureSpecies& species,
-                         const GaitRig& rig,
+                         const WildlifeLibrary& library,
                          float phase);
 
 // Attaches a model to each living newborn that has none. Returns how many.
 // Leaves out distant animals, which DressRegionalWildlife keeps undrawn.
 std::size_t DressNewbornWildlife(entt::registry& registry,
                                  const luminumbra::ai::CreatureSpeciesRegistry& species,
-                                 const GaitRig& rig);
+                                 const WildlifeLibrary& library);
 
 // Keeps the models of region-owned animals in step with their tier: a promoted or
 // restored animal gets one, a demoted animal loses it. Visits at most
@@ -77,12 +98,23 @@ std::size_t DressNewbornWildlife(entt::registry& registry,
 inline constexpr std::size_t kRegionalDressBudget = 64;
 void DressRegionalWildlife(entt::registry& registry,
                            const luminumbra::ai::CreatureSpeciesRegistry& species,
-                           const GaitRig& rig,
+                           const WildlifeLibrary& library,
                            std::size_t& cursor);
 
 // Call once per frame after the simulation. Picks idle or walk from the speed the
 // animal really moves at, turns it to face its path, and lays the dead down.
-void UpdateWildlifePresentation(entt::registry& registry, float dt);
+//
+// Moving and turning are cheap and happen to every animal every frame. Posing the
+// skeleton is not: at most kDetailedWildlife animals are posed per call. Those nearest
+// to `viewer` are posed every frame; kRotatingWildlife of the places go round the
+// rest, longest unposed first, which hold their last pose in between. Returns how
+// many were posed. Replaces `contacts`, when given, with the feet that landed.
+inline constexpr std::size_t kDetailedWildlife = 32;
+inline constexpr std::size_t kRotatingWildlife = 8;
+std::size_t UpdateWildlifePresentation(entt::registry& registry,
+                                       float dt,
+                                       const Vec3& viewer = Vec3(0.0f),
+                                       std::vector<WildlifeContact>* contacts = nullptr);
 
 struct AntPose {
     Vec2 position{0.0f}; // x/z

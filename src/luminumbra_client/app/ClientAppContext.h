@@ -14,9 +14,10 @@
 #include "app/DeveloperUiPolicy.h"
 #include "app/FarmSpeciesCache.h"
 #include "app/FrameAudioState.h"
-#include "app/GaitRig.h"
 #include "app/PhotoEnvironment.h"
 #include "app/PlaceMotes.h"
+#include "app/WildlifeContacts.h"
+#include "app/WildlifeLibrary.h"
 #include "app/WorldKits.h"
 
 #include "../../../include/luminumbra/core/Types.h"
@@ -185,6 +186,7 @@ struct CaptureModes {
     // Sky showcase: a low camera near the horizon looking toward the setting sun (-x), so the sky
     // fills the upper half of the frame. Render-only; takes precedence over the other framings.
     bool timelapse_vista = false;
+    std::optional<float> timelapse_snow; // settled snow cover pinned by --timelapse-snow
     bool timelapse_moon = false; // clear, full moon at midnight, tracking the disc as time advances
     float timelapse_pan = 0.0f;  // vista only: degrees of yaw added per captured frame (0 = fixed)
     // Frames rendered before frame 0 so terrain, far LOD and foliage stream in.
@@ -353,13 +355,17 @@ struct ProfileFlyState {
     std::uint64_t slow_frames = 0; // SLOWFRAME records logged inside the window
 };
 
-// One-time live-world dressing state. Skeleton and clip addresses remain
+// One-time live-world dressing state. Skeleton, clip and look addresses remain
 // stable because ClientAppContext has process lifetime.
 struct WorldDressingState {
-    GaitRig wildlife; // empty until the ambient animals of normal play are loaded
+    // Models only. Nothing but drawing may depend on whether they could be loaded.
+    WildlifeLibrary wildlife;
+    bool ambientWildlife = false; // this world has the animals and ants of normal play
     // Animals come from the session's founder list instead of the ambient ring.
     bool regionalWildlife = false;
     std::size_t wildlifeCursor = 0;
+    std::vector<WildlifeContact> wildlifeContacts;   // feet that landed in the last frame
+    std::vector<WildlifeFootfall> wildlifeFootfalls; // the audible ones, ready to play
     bool dispatched = false;
 };
 

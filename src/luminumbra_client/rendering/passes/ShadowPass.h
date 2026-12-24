@@ -158,6 +158,10 @@ public:
     }
 
 private:
+    // Empties every layer, which readers see as full light.
+    void clear_to_lit(const std::vector<glm::mat4>& light_space_matrices,
+                      const CallerState& caller);
+
     RenderResourceRegistry* m_registry = nullptr;
     ShadowMap m_shadow_map;
     CascadeSplits m_cascade_splits{0.1f, 15.0f, 40.0f, 100.0f, 250.0f};

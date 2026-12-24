@@ -112,6 +112,11 @@ ShadowPass::execute(const RenderContext& ctx,
         return cascade_stats;
     }
 
+    if (input.unshadowed) {
+        clear_to_lit(light_space_matrices, caller);
+        return cascade_stats;
+    }
+
     // Cascades the schedule skips keep their depth layer and the light-space matrix they
     // were rendered with; the lighting pass reads these matrices, so they stay paired.
     // Animated owners invalidate even amortised layers on entry, motion and removal.
@@ -123,6 +128,10 @@ ShadowPass::execute(const RenderContext& ctx,
     }
     m_had_held = held;
     m_had_body = has_body;
+    // Animals move every frame but cast only near the camera, so the far layers keep
+    // their reuse. A layer they leave has no saved key and renders once without them.
+    const bool creatures = input.creature_casters && !ctx.frozen_replay &&
+                           input.creature_casters->has_creature_casters();
     const bool consecutive = m_last_frame && input.frame_index == *m_last_frame + 1;
     if (!consecutive || m_schedule.refresh_pending())
         for (auto& layer : m_layers)
@@ -144,8 +153,9 @@ ShadowPass::execute(const RenderContext& ctx,
         m_shadow_shader->IsValid();
     for (std::size_t layer = 0; layer < m_layers.size(); ++layer) {
         auto& saved = m_layers[layer];
-        if (!cacheable || (m_tree_casters_enabled && m_has_trees && m_tree_caster_draw &&
-                           layer < static_cast<std::size_t>(kTreeCasterCascades))) {
+        const bool trees = m_tree_casters_enabled && m_has_trees && m_tree_caster_draw;
+        if (!cacheable ||
+            ((trees || creatures) && layer < static_cast<std::size_t>(kTreeCasterCascades))) {
             saved.reset();
             continue;
         }
@@ -199,6 +209,11 @@ ShadowPass::execute(const RenderContext& ctx,
             body_casters->draw_shadow_casters(light_space_matrices[static_cast<std::size_t>(i)]);
             m_shadow_shader->use();
         }
+        if (creatures && i < kTreeCasterCascades) {
+            input.creature_casters->draw_creature_casters(
+                light_space_matrices[static_cast<std::size_t>(i)], cascade_planes);
+            m_shadow_shader->use();
+        }
     };
     const auto caster = [&](int i) {
         if (m_tree_casters_enabled && i < kTreeCasterCascades && m_tree_caster_draw) {
@@ -243,6 +258,36 @@ ShadowPass::execute(const RenderContext& ctx,
             m_tint_layer_dirty[i] = have_glass;
     m_last_frame = input.frame_index;
     return cascade_stats;
+}
+
+void ShadowPass::clear_to_lit(const std::vector<glm::mat4>& light_space_matrices,
+                              const CallerState& caller) {
+    // The layers hold no caster now, so the next shadowed frame must draw them all.
+    m_schedule.invalidate();
+    m_last_frame.reset();
+    std::array<Rhi::ShadowLayer, ShadowMap::CASCADE_COUNT> layers{};
+    std::array<bool, ShadowMap::CASCADE_COUNT> all{};
+    all.fill(true);
+    for (auto& layer : layers) {
+        layer.depth = true;
+        layer.tint = true;
+    }
+    const auto nothing = [](int) {};
+    const Rhi::ShadowDraw draw{.resources = *m_registry,
+                               .targets = m_shadow_map.targets,
+                               .resolution = m_shadow_map.resolution,
+                               .caller = caller,
+                               .terrain = m_shadow_shader->handle(),
+                               .parameters = m_parameters,
+                               .matrices = light_space_matrices,
+                               .layers = layers,
+                               .submit_terrain = Rhi::ShadowSubmit(nothing),
+                               .submit_caster = Rhi::ShadowSubmit(nothing)};
+    if (!Rhi::current_device().graphics().draw_shadow(draw))
+        return;
+    ShadowCascadeSchedule::MergeMatrices(
+        m_shadow_map.light_space_matrices, light_space_matrices, all);
+    m_tint_layer_dirty.fill(false);
 }
 
 } // namespace Luminumbra::Rendering

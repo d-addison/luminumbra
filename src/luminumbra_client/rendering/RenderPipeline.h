@@ -18,8 +18,10 @@
 #include "FrameBufferObject.h" // FrameBufferObject (extracted)
 #include "GBuffer.h"           // GBuffer (extracted)
 #include "GraphicsRuntimeConfig.h"
+#include "GroundPatch.h"
 #include "ImpostorCoverage.h"
 #include "Landmarks.h"
+#include "LightingRuntime.h"
 #include "Mesh.h"
 #include "NearTerrainRefinement.h"
 #include "RenderContext.h"    // pass contract (make_ssao_context returns by value)
@@ -539,7 +541,8 @@ public:
     void set_authored_static_draws(std::shared_ptr<const StaticDrawSnapshot> draws) {
         m_authored_draws = std::move(draws);
     }
-    // Set before startup when the world places kits, so the authored program is prewarmed.
+    // Set before startup when the world can draw kits or caves, so the authored program is
+    // prewarmed and kept while the scene has no draws.
     void set_world_static_draws(bool enabled) {
         m_world_static_draws = enabled;
     }
@@ -693,6 +696,33 @@ public:
     }
     int volumetric_quality() const {
         return m_volumetric_quality;
+    }
+    // Lighting requests from the host, the scene and the look. A request takes
+    // effect on the next prepared frame. Defaults leave the picture unchanged.
+    void set_lighting_capabilities(const LightingCapabilities& caps) {
+        m_lighting_request.caps = caps;
+        m_resolved_lighting_state.reset();
+    }
+    void set_lighting_settings(const LightingSettings& settings) {
+        m_lighting_request.settings = settings;
+        m_resolved_lighting_state.reset();
+    }
+    void set_scene_lighting(const LightingOverrides& scene) {
+        m_lighting_request.scene = scene;
+        m_resolved_lighting_state.reset();
+    }
+    void set_look(const LookParameters& look) {
+        if (m_lighting_request.look == look)
+            return;
+        m_lighting_request.look = look;
+        m_resolved_lighting_state.reset();
+    }
+    // What the passes draw with the current requests, and why anything differs.
+    [[nodiscard]] ResolvedRuntimeLighting resolve_lighting() const;
+    // Presentation thread only. Bind each mod with for_mod(). The next prepared
+    // frame draws the accepted lights and clears the queue.
+    [[nodiscard]] LightAndEffectSubmissionQueue& light_submissions() {
+        return *m_light_submissions;
     }
     // Run the shader variant manifest on the GL owner thread at startup and
     // staged world entry. Passes retain their quality, replay and failure gates.
@@ -1695,6 +1725,10 @@ private:
     WeatherRenderState m_weather_state;
     SurfaceWeatherFrame m_surfaceWeather;
     void prepare_surface_weather(const Camera& camera);
+    // Soil colour and height around the viewer for the foot of grounded props.
+    GroundPatch m_ground_patch;
+    const Systems::SHIELD_WorldSystem* m_ground_patch_world = nullptr;
+    void prepare_ground_contact(const Camera& camera);
     void load_surface_profiles();
     // render-only cloud layer state + the wind-advection scroll
     // phase. Live scroll integrates negative wind velocity; captures replace it
@@ -1762,6 +1796,23 @@ private:
     std::unique_ptr<PostPass> m_post_pass;
     bool m_post_lut_enabled = false;
     int m_bloom_quality = 0;
+    struct LightingRequest {
+        LightingCapabilities caps;
+        LightingSettings settings;
+        LightingOverrides scene;
+        LookParameters look;
+    } m_lighting_request;
+    RuntimeLighting m_runtime_lighting;
+    // The renderer state those values were resolved for. Empty after a new request.
+    std::optional<RendererLightingState> m_resolved_lighting_state;
+    [[nodiscard]] RendererLightingState lighting_state() const;
+    void refresh_runtime_lighting();
+    // Heap storage keeps the callbacks' address stable and this object small.
+    std::unique_ptr<LightAndEffectSubmissionQueue> m_light_submissions =
+        std::make_unique<LightAndEffectSubmissionQueue>(RendererSubmissionLimits());
+    [[nodiscard]] int drawn_volumetric_quality() const {
+        return m_runtime_lighting.volumetric_lighting ? m_volumetric_quality : 0;
+    }
     // The aerial/god-rays/TAAU post-passes take a RenderContext& (frame state
     // from ctx; only the pass-owned shaders + TAAU history stay members) so
     // they sit on the same seam as the other pass classes.
@@ -1907,6 +1958,11 @@ public:
                                   const std::filesystem::path& normal_path,
                                   int& albedo_layer_out,
                                   int& normal_layer_out);
+    using SkinnedTextureFiles = Rhi::SceneTextures::SkinnedTextureFiles;
+    // Loads one pair per model: set i fills layers 2i and 2i + 1, which
+    // SkinnedMeshComponent::textureSet selects. Returns false if any file did not
+    // load; its layer keeps the flat fallback.
+    bool load_skinned_texture_sets(const std::vector<SkinnedTextureFiles>& sets);
 
     // Keep the qualified name used by the mesh and impostor hosts.
     using StaticModelTex = Luminumbra::Rendering::StaticModelTex;

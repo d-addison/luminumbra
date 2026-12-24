@@ -5,6 +5,8 @@
 #include "../../StaticCasters.h"
 #include "../../passes/PassUniformLocations.h"
 #include "../../passes/StaticDrawPass.h"
+#include "../../static_scene/StaticFinishLod.h"
+#include "../../static_scene/StaticGrain.h"
 #include "../Program.h"
 #include "../RasterState.h"
 #include "KitTexture.h"
@@ -23,7 +25,9 @@
 #include <luminumbra/rendering/RenderView.h>
 #include <luminumbra/rendering/StaticScene.h>
 #include <map>
+#include <set>
 #include <span>
+#include <spdlog/spdlog.h>
 #include <stdexcept>
 #include <tuple>
 #include <vector>
@@ -140,7 +144,7 @@ bool visible(const RenderView& view, const StaticBounds& bounds) {
     return true;
 }
 
-constexpr GLuint base_unit = 5, data_unit = 6;
+constexpr GLuint base_unit = 5, data_unit = 6, grain_unit = 15;
 struct GlState {
     GLint program{}, vao{}, front_face{}, active{}, array_buffer{};
     GLboolean blend{}, framebuffer_srgb{};
@@ -149,7 +153,7 @@ struct GlState {
     Gl::TextureUnpack unpack;
     std::array<GLint, 6> textures{};
     std::array<GLint, data_unit + 1> samplers{};
-    GLint library_base{}, library_data{};
+    GLint library_base{}, library_data{}, grain{}, grain_sampler{};
     explicit GlState(const StaticCallerState* known_caller) {
         if (known_caller) {
             raster = RasterState::QueryWithKnownDepth(known_caller->depth);
@@ -173,6 +177,8 @@ struct GlState {
         framebuffer_srgb = glIsEnabled(GL_FRAMEBUFFER_SRGB);
         glGetIntegeri_v(GL_TEXTURE_BINDING_2D_ARRAY, base_unit, &library_base);
         glGetIntegeri_v(GL_TEXTURE_BINDING_2D_ARRAY, data_unit, &library_data);
+        glGetIntegeri_v(GL_TEXTURE_BINDING_2D_ARRAY, grain_unit, &grain);
+        glGetIntegeri_v(GL_SAMPLER_BINDING, grain_unit, &grain_sampler);
         for (GLuint i = 0; i < samplers.size(); ++i)
             glGetIntegeri_v(GL_SAMPLER_BINDING, i, &samplers[i]);
         for (GLuint i = 0; i < textures.size(); ++i) {
@@ -181,6 +187,9 @@ struct GlState {
         }
     }
     ~GlState() {
+        glActiveTexture(GL_TEXTURE0 + grain_unit);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, static_cast<GLuint>(grain));
+        glBindSampler(grain_unit, static_cast<GLuint>(grain_sampler));
         glActiveTexture(GL_TEXTURE0 + base_unit);
         glBindTexture(GL_TEXTURE_2D_ARRAY, static_cast<GLuint>(library_base));
         glActiveTexture(GL_TEXTURE0 + data_unit);
@@ -221,6 +230,7 @@ struct MeshObject : Residency {
     GLuint caster_vao = 0; // Built when the mesh first casts a shadow.
     bool has_wear = false;
     GLsizei count = 0;
+    float metres_per_uv = 0;
     std::shared_ptr<const StaticMesh> source;
     ~MeshObject() {
         if (vao)
@@ -599,6 +609,7 @@ struct InstanceBuffer {
 };
 struct Prepared {
     glm::vec4 finish{};
+    SurfaceStateModel::Grain grain = SurfaceStateModel::Grain::None;
     MeshObject* mesh;
     std::array<Binding, kStaticTextureCount> bindings{};
     LibraryObject* library = nullptr;
@@ -635,9 +646,55 @@ void glass_parameters(ProgramHandle program, const StaticMaterial& material) {
     set_uniform(program, "u_roughnessFactor", Value(material.roughness));
 }
 
+// The four close-up relief tiles, one array layer each.
+GLuint make_grain_tiles() {
+    using namespace SurfaceStateModel;
+    GLuint name = 0;
+    glCreateTextures(GL_TEXTURE_2D_ARRAY, 1, &name);
+    Require(name != 0, "Grain tile allocation failed");
+    Gl::label_gl_object(GL_TEXTURE, name, "props.grain");
+    glTextureStorage3D(name,
+                       std::bit_width(static_cast<unsigned>(kGrainSide)),
+                       GL_RGBA8,
+                       kGrainSide,
+                       kGrainSide,
+                       static_cast<GLsizei>(kGrains.size()));
+    for (std::size_t layer = 0; layer < kGrains.size(); ++layer) {
+        const auto texels = GrainTile(static_cast<Grain>(layer));
+        glTextureSubImage3D(name,
+                            0,
+                            0,
+                            0,
+                            static_cast<GLint>(layer),
+                            kGrainSide,
+                            kGrainSide,
+                            1,
+                            GL_RGBA,
+                            GL_UNSIGNED_BYTE,
+                            texels.data());
+    }
+    glGenerateTextureMipmap(name);
+    glTextureParameteri(name, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glTextureParameteri(name, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTextureParameteri(name, GL_TEXTURE_WRAP_S, GL_REPEAT);
+    glTextureParameteri(name, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    return name;
+}
+
+void upload_grain(ProgramHandle program, const SurfaceStateModel::DetailParameters& grain) {
+    set_uniform(
+        program,
+        "u_grainDetail",
+        glm::vec4(grain.layer, grain.repeats_per_metre, grain.normal_scale, grain.roughness_scale));
+    set_uniform(program,
+                "u_grainRelief",
+                glm::vec4(grain.mip_bias, grain.height_uv, grain.steps, grain.fade));
+}
+
 void submit(const auto& batch,
             const StaticDraw& draw,
             const Prepared& prepared,
+            StaticFinishLod finish,
             std::uint64_t world_tick = 0) {
     const auto program = batch.program;
     const auto& material = *draw.material;
@@ -659,9 +716,11 @@ void submit(const auto& batch,
         set_uniform(program, "u_glowResponse", Value(material.glow_response));
         set_uniform(program, "u_metallicFactor", Value(material.metallic));
         set_uniform(program, "u_roughnessFactor", Value(material.roughness));
-        set_uniform(program, "u_finishKind", static_cast<int>(material.finish.kind));
+        auto layer = prepared.finish;
+        layer.x *= finish.layer_scale;
+        set_uniform(program, "u_finishKind", static_cast<int>(finish.kind));
         set_uniform(program, "u_finishF0", Value(material.finish.dielectric_f0));
-        set_uniform(program, "u_finishLayer", prepared.finish);
+        set_uniform(program, "u_finishLayer", layer);
         set_uniform(program, "u_normalScale", Value(material.normal_scale));
         set_uniform(program, "u_occlusionStrength", Value(material.occlusion_strength));
         set_uniform(program, "u_alphaCutoff", Value(material.alpha_cutoff));
@@ -693,6 +752,16 @@ void submit(const auto& batch,
                     story.FractureWeight(),
                     story.flags / 255.f,
                     Value(draw.story_origin_y));
+        // Every part of one material gets its own share of the grime.
+        const auto& state = draw.surface;
+        const auto zone = SurfaceStateModel::Modulate(
+            SurfaceStateModel::ZoneId(draw.material_id), state.grime, 0, 0);
+        set_uniform(program,
+                    "u_propState",
+                    state.char_fraction,
+                    state.ember_glow,
+                    1.f - zone.albedo_scale,
+                    zone.roughness_gain);
         set_uniform(program, "u_hasWind", prepared.mesh->wind_vbo != 0);
         set_uniform(program, "u_hasWearBake", prepared.mesh->has_wear ? 1 : 0);
         const auto& wear = material.wear;
@@ -754,6 +823,14 @@ void submit(const auto& batch,
 
 struct StaticResources::Storage {
     TextureObject white;
+    GLuint grain_tiles = 0; // Made for the first close-up cloth, wood, hide or stone draw.
+    Storage() = default;
+    Storage(const Storage&) = delete;
+    Storage& operator=(const Storage&) = delete;
+    ~Storage() {
+        if (grain_tiles)
+            glDeleteTextures(1, &grain_tiles);
+    }
     std::vector<TextureDemand*> requests;
     TextureResidency residency;
     std::map<std::string_view, MeshObject> meshes;
@@ -765,6 +842,7 @@ struct StaticResources::Storage {
     // Compare snapshot ownership, since revisions can repeat across scenes.
     std::weak_ptr<const StaticDrawSnapshot> generation;
     std::vector<Prepared> prepared;
+    std::set<std::string> guessed_grains; // Logged once each.
     std::vector<std::size_t> blended;
     std::size_t blended_indices = 0;
     PassParameterCache<ProgramHandle, bool> base_layout, diagnostic_layout;
@@ -802,6 +880,7 @@ struct StaticResources::Storage {
         auto& result = meshes.try_emplace(mesh->identity).first->second;
         if (!result.source) {
             validate_mesh(*mesh);
+            result.metres_per_uv = MetresPerUv(*mesh);
             result.source = mesh;
         } else {
             const auto& old = *result.source;
@@ -942,6 +1021,12 @@ struct StaticResources::Storage {
             auto& item = prepared.emplace_back();
             item.finish = finish_layer(draw.material->finish);
             item.mesh = mesh_for(draw.mesh);
+            const auto grain = GrainOf(draw);
+            item.grain = grain.grain;
+            if (grain.guessed && guessed_grains.insert(draw.material_id).second)
+                spdlog::warn("Material '{}' does not author its grain, so it is guessed from the "
+                             "id. Re-export it with luminumbra_grain, or set grain in the library.",
+                             draw.material_id);
             if (draw.material->library) {
                 item.library = library_for(*draw.material);
                 continue;
@@ -1115,6 +1200,7 @@ bool Gl::draw_static(const StaticBatch& batch) {
 
     // Both arrays stay bound across ordinary draws and changes of material index.
     const LibraryObject* bound = nullptr;
+    bool grain_bound = false;
     const bool cull = batch.caller && batch.caller->frustum_cull;
     for (size_t i = 0; i < draws.size(); ++i) {
         if (draws[i].material->alpha_mode == StaticAlphaMode::Blend)
@@ -1141,7 +1227,23 @@ bool Gl::draw_static(const StaticBatch& batch) {
             glBindSampler(data_unit, 0);
             bound = library;
         }
-        submit(batch, draws[i], storage.prepared[i], batch.caller ? batch.caller->world_tick : 0);
+        const auto grain = SelectStaticGrain(draws[i],
+                                             storage.prepared[i].grain,
+                                             storage.prepared[i].mesh->metres_per_uv,
+                                             view.eye());
+        if (grain.layer >= 0 && !grain_bound) {
+            if (!storage.grain_tiles)
+                storage.grain_tiles = make_grain_tiles();
+            glBindTextureUnit(grain_unit, storage.grain_tiles);
+            glBindSampler(grain_unit, 0);
+            grain_bound = true;
+        }
+        upload_grain(program, grain);
+        submit(batch,
+               draws[i],
+               storage.prepared[i],
+               SelectStaticFinish(draws[i], view.eye()),
+               batch.caller ? batch.caller->world_tick : 0);
         ++batch.stats.draws;
         batch.stats.indices += draws[i].mesh->indices.size();
     }
@@ -1279,6 +1381,6 @@ void Gl::draw_static_glass(const StaticGlass& glass, ProgramHandle program) {
     };
     const GlassSubmission batch{program, StaticIdentity(glass.write_identity)};
     for (const auto index : storage->blended)
-        submit(batch, snapshot->draws[index], storage->prepared[index]);
+        submit(batch, snapshot->draws[index], storage->prepared[index], {});
 }
 } // namespace Luminumbra::Rendering::Rhi

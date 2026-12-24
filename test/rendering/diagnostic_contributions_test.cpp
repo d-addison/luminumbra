@@ -417,8 +417,8 @@ TEST_F(DiagnosticContributionsGl, PresetApplicationSchedulesOnlyTheLowerCascadeT
         ASSERT_TRUE(ResolveGraphics(settings, {}, resolved, error)) << error;
         RenderPipeline pipeline;
         ASSERT_TRUE(pipeline.apply_graphics(resolved));
-        const auto& pass = TerrainCullingTestPeer::InitShadow(pipeline, LUMINUMBRA_SOURCE_ROOT, 8);
-        auto schedule = pass.cascade_schedule();
+        auto schedule = TerrainCullingTestPeer::InitShadow(pipeline, LUMINUMBRA_SOURCE_ROOT, 8)
+                            .cascade_schedule();
         const auto expected = preset == GraphicsPreset::Low ? Intervals{1, 2, 4, 4}
                               : preset == GraphicsPreset::Medium
                                   ? Intervals{1, 1, 2, 2}
@@ -1179,13 +1179,13 @@ TEST(DiagnosticContributions, CaptureOffLightingAndGBufferKeepEveryOriginalByte)
     EXPECT_NE(lighting.find("#ifdef LUMIN_DIAG_CONTRIBUTIONS\n"), std::string::npos);
     // Includes studio reflections, smooth subsurface lobes, local snow coverage, storm lighting
     // and far terrain sun.
-    EXPECT_EQ(Hash(CaptureOff(lighting)), 0x5275941418c4d8e0ULL);
+    EXPECT_EQ(Hash(CaptureOff(lighting)), 0x101b09c8ff12b2e3ULL);
     // Pin the production source outside additive diagnostic instrumentation. Re-pinned for
     // the matte grass and dry soil roughness floor in terrainSurface, then for the four-lane
     // ground material blend cap, specular AA, per-instance variation, story finishes and distant
     // leaf cards.
     EXPECT_EQ(Hash(CaptureOff(Source("res/shaders/g_buffer.frag"), "#ifdef LUMIN_DIAG_SURFACE\n")),
-              0x7a966ebb20b6b510ULL);
+              0x65895f7493be0de3ULL);
 }
 
 TEST(DiagnosticContributions, UnsupportedAndStaleInputsAreHatchedWithoutSamplingGuessedPlanes) {

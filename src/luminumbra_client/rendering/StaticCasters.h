@@ -33,7 +33,7 @@ struct StaticCasterBudget {
 inline std::vector<StaticCasterGroup> SelectStaticCasters(const StaticDrawSnapshot& snapshot,
                                                           const glm::vec3& camera,
                                                           const StaticCasterBudget& budget) {
-    std::vector<std::pair<double, std::size_t>> near;
+    std::vector<std::pair<double, std::size_t>> nearest;
     const double reach = static_cast<double>(budget.distance) * budget.distance;
     for (std::size_t i = 0; i < snapshot.draws.size(); ++i) {
         const auto& draw = snapshot.draws[i];
@@ -48,12 +48,12 @@ inline std::vector<StaticCasterGroup> SelectStaticCasters(const StaticDrawSnapsh
         const double x = gap(0, camera.x), z = gap(2, camera.z);
         const double distance = x * x + z * z;
         if (distance <= reach)
-            near.emplace_back(distance, i);
+            nearest.emplace_back(distance, i);
     }
-    std::ranges::sort(near);
+    std::ranges::sort(nearest);
     std::vector<StaticCasterGroup> groups;
     std::size_t selected = 0;
-    for (const auto& [distance, index] : near) {
+    for (const auto& [distance, index] : nearest) {
         if (selected == budget.instances)
             break;
         const auto& draw = snapshot.draws[index];

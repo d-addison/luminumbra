@@ -1,5 +1,7 @@
 #pragma once
 
+#include "app/CaveDressing.h"
+#include "app/CaveLive.h"
 #include "audio/IAudioManager.h"
 #include "audio/PropAudio.h"
 #include "audio/Soundscape.h"
@@ -74,6 +76,8 @@ struct FrameAudioState {
     }
     PropAudio::Queue props;
     Rendering::LandmarkHum hum;
+    CavePresentation caves;
+    CaveLive caveLive;
     float traversalCue = 0;
     std::vector<PendingThunder> pendingThunder;
 
@@ -141,9 +145,13 @@ struct FrameAudioState {
 
     // Stop owned loops before forgetting their flags. Null audio needs only the state reset.
     void Reset(Luminumbra::Client::IAudioManager* audioManager = nullptr) {
+        // A new world can reuse the old address and revision counts.
+        caveLive.Reset();
+        caves.fitted.reset();
         if (audioManager) {
             UpdateBiomeBeds(*audioManager, {}, {});
             hum.update(*audioManager, {}, false);
+            caves.Silence(*audioManager);
             audioManager->ClearPropVoices();
             if (canopyHandle)
                 audioManager->StopEvent(canopyHandle);
@@ -159,7 +167,9 @@ struct FrameAudioState {
             // reload, so unbind here, at the world-replacement boundary.
             audioManager->DetachPhysicsSystem();
         }
-        *this = FrameAudioState{};
+        // Rebuilt in place: GCC 13 reports a moved-from temporary here as uninitialised.
+        std::destroy_at(this);
+        std::construct_at(this);
     }
 
     void AdvanceTimers(float deltaTime) {

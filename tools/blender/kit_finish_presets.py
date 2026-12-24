@@ -67,6 +67,12 @@ RECIPES = {
                   "roughness_lo": 0.25, "roughness_hi": 0.40, "metallic_lo": 0.0, "metallic_hi": 0.0},
         "specular": 0.6, "coat": 0.6, "coat_roughness": 0.15,
     },
+    "iridescent_metal": {
+        "ball": {"base_color": [0.76, 0.74, 0.78], "metallic": 1.0, "roughness": 0.22},
+        "cloth": {"base_a": [0.76, 0.74, 0.78], "base_b": [0.68, 0.70, 0.74],
+                  "roughness_lo": 0.16, "roughness_hi": 0.30, "metallic_lo": 1.0, "metallic_hi": 1.0},
+        "specular": 0.5,
+    },
     "polished_metal": {
         "ball": {"base_color": [0.80, 0.78, 0.74], "metallic": 1.0, "roughness": 0.18},
         "cloth": {"base_a": [0.80, 0.78, 0.74], "base_b": [0.72, 0.70, 0.68],

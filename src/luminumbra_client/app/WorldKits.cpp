@@ -1,5 +1,7 @@
 #include "app/WorldKits.h"
 
+#include "app/CaveContent.h"
+
 #include "app/KitBrowser.h"
 #include "core/Log.h"
 #include "luminumbra_common/authoring/KitJson.h"
@@ -320,6 +322,76 @@ void LoadStructures(const KitBrowser& browser,
     }
 }
 
+void LoadCaves(const KitBrowser& browser, const Json& role, WorldKitContent& result) {
+    Authoring::KitJson::Fields(role, {"bundle", "parts"});
+    Require(!result.caves, "another installed kit already supplies the cave parts");
+    const auto& kit = Bundle(browser, role);
+    const auto key = role.at("bundle").get<std::string>();
+    auto caves = std::make_shared<CaveSet>();
+    caves->kit = kit.manifest;
+    const auto& list = role.at("parts");
+    Require(list.is_array() && !list.empty() && list.size() <= 64, "invalid cave part list");
+    std::set<std::string> seen;
+    for (const auto& entry : list) {
+        Authoring::KitJson::FieldsOptional(entry, {"part", "role", "attachment"}, {"glow"});
+        CaveSet::Part cave;
+        cave.part = entry.at("part").get<std::string>();
+        cave.attachment = entry.at("attachment").get<std::string>();
+        const auto name = entry.at("role").get<std::string>();
+        Require(name == "floor" || name == "ceiling" || name == "wall", "cave role " + name);
+        cave.role = name == "ceiling" ? World::CaveRole::Ceiling
+                    : name == "wall"  ? World::CaveRole::Wall
+                                      : World::CaveRole::Floor;
+        const auto part = kit.manifest.parts.find(cave.part);
+        Require(part != kit.manifest.parts.end() && part->second.prop &&
+                    !part->second.lodGlbs.empty() && seen.insert(cave.part).second,
+                "cave part " + cave.part + " is not a listed-once prop part");
+        Require(std::ranges::find(part->second.prop->sockets, cave.attachment, &KitSocket::name) !=
+                    part->second.prop->sockets.end(),
+                "cave part " + cave.part + " has no socket " + cave.attachment);
+        const auto unsupported = UnsupportedLod(kit, part->second);
+        Require(unsupported.empty(), "cave part " + cave.part + " cannot be shown: " + unsupported);
+        const auto model = LoadModel(browser, key, cave.part);
+        const auto over = OverBudget(*model);
+        Require(over.empty(), over);
+        std::vector<std::shared_ptr<const Rendering::StaticMaterial>> materials;
+        for (std::size_t level = 0; level < model->levels.size(); ++level) {
+            const auto& snapshot = model->levels[level].draws;
+            Require(!snapshot->draws.empty(), "cave part " + cave.part + " has an empty level");
+            materials.push_back(snapshot->draws.front().material);
+            for (const auto& draw : snapshot->draws) {
+                if (entry.contains("glow"))
+                    Require(draw.material == materials.back(),
+                            "cave part " + cave.part + " needs one glowing material per level");
+                else
+                    Require(draw.material->landmark_radius == 0 &&
+                                draw.material->emissive == std::array<double, 3>{},
+                            "cave part " + cave.part + " emits light without a glow profile");
+            }
+            caves->assets.models.emplace(part->second.lodGlbs[level], snapshot);
+        }
+        if (entry.contains("glow")) {
+            auto profile = entry.at("glow");
+            Require(profile.at("part") == cave.part && !profile.contains("hum") &&
+                        !profile.contains("masks"),
+                    "invalid glow for " + cave.part);
+            constexpr auto kEmissive =
+                static_cast<std::size_t>(Rendering::StaticTextureRole::Emissive);
+            auto& masks = profile["masks"] = Json::array();
+            for (const auto& material : materials) {
+                Require(material->textures[kEmissive].texture != nullptr,
+                        "every level of a glowing part needs an emissive texture");
+                masks.push_back(material->textures[kEmissive].texture->identity);
+            }
+            static_cast<void>(
+                Rendering::AdmitEmission(kit.manifest, profile, Json::object(), materials));
+            cave.light = std::make_shared<const Json>(std::move(profile));
+        }
+        caves->parts.push_back(std::move(cave));
+    }
+    result.caves = std::move(caves);
+}
+
 double Unit(std::uint64_t hash) {
     return static_cast<double>(hash >> 40) / 16777216.0;
 }
@@ -332,7 +404,7 @@ WorldKitContent LoadWorldKits(std::span<const InstalledPack> packs, const fs::pa
         try {
             const auto document = Authoring::KitJson::Parse(Read(pack.directory / "kit.json"));
             Authoring::KitJson::FieldsOptional(
-                document, {"schema"}, {"cover", "canopy", "rocks", "structures"});
+                document, {"schema"}, {"cover", "canopy", "rocks", "structures", "caves"});
             Require(document.at("schema") == "luminumbra.world_kit.v1", "unknown kit.json schema");
             Require(document.size() > 1, "kit.json names no content");
             KitBrowser browser;
@@ -352,6 +424,8 @@ WorldKitContent LoadWorldKits(std::span<const InstalledPack> packs, const fs::pa
                 LoadRocks(browser, document.at("rocks"), result);
             if (document.contains("structures"))
                 LoadStructures(browser, document.at("structures"), data, result);
+            if (document.contains("caves"))
+                LoadCaves(browser, document.at("caves"), result);
         } catch (const std::exception& error) {
             throw std::runtime_error("Kit pack " + pack.id + " was refused: " + error.what());
         }

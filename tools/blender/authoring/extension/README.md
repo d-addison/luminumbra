@@ -73,7 +73,9 @@ terminal requests per document session, with at most 100,000 inspected datablock
 It refuses linked/overridden targets and non-text identity properties. It does
 not execute Python supplied by a request, create geometry, or replace assets.
 The separate native `extension_tests/native_recipe_probe.py` checks packaged
-installation, real editor undo/redo, document changes, refusal and rollback.
+installation, real editor undo/redo, document changes, refusal and rollback. It
+needs an interactive editor and refuses to run unless Blender is started with
+`--enable-event-simulate`.
 Portable tests alone do not qualify Blender editor behavior on another platform.
 
 ## Export profile
@@ -86,10 +88,21 @@ SHA-256 of canonical JSON `{path, sha256}` records for all 126 `*.py` files,
 sorted by relative POSIX path, using `sort_keys=True`,
 `separators=(",", ":")` and `ensure_ascii=False`. The version and exporter source
 identity were measured from the official Linux x64 5.2.5 tarball, not on the
-Windows install. The exporter Python sources should be identical on both. The
-native basis, evaluated-asset, presentation and recipe probes passed on 5.2.4
-and have not been rerun on 5.2.5. The installed-viewport engine probe is still
-pending, as it was on 5.1.0. Portable Python tests do not qualify Linux Blender.
+Windows install. The exporter Python sources should be identical on both. On
+Linux 5.2.5 the native basis, evaluated-asset, viewport presentation (software GL
+only) and recipe probes passed (issue #2661). The object-slot material probe
+also passed there. The Windows install identity has not been confirmed, and the
+installed-viewport engine probe is still pending.
+
+To check the object-slot material fallback through the export worker, run:
+
+```sh
+blender --background --factory-startup --disable-autoexec --python-exit-code 23 \
+  --python tools/blender/authoring/extension_tests/native_object_slot_probe.py \
+  -- --output <new-directory>
+```
+
+A passing run writes `"passed": true` to `<new-directory>/receipt.json`.
 
 Use scene unit scale 1 for meters. Include every parent, rig, constraint and
 modifier object in the asset collection. Supported object types are mesh,

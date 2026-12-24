@@ -44,7 +44,7 @@ class DependencyIncludesTests(unittest.TestCase):
         links = re.search(r"target_link_libraries\(luminumbra_common PUBLIC(.*?)\)", common, re.S)
         self.assertIsNotNone(links)
         self.assertEqual(links[1].split(),
-                         ["luminumbra_discovery", "luminumbra_profiler"] + [aliases.get(name, name) for name in dependencies])
+                         ["luminumbra_profiler", "luminumbra_discovery"] + [aliases.get(name, name) for name in dependencies])
         # Fetched tool/client dependencies must follow the same export policy.
         # In particular meshoptimizer is declared by MakeAvailable before this
         # loop; testing only common-library links would miss its headers.

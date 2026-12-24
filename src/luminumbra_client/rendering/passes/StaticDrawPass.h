@@ -48,7 +48,7 @@ struct StaticCallerState {
     TexturePoolConfig texture_pool{};
     bool replay = false;
     std::optional<StaticTemporalView> temporal{};
-    std::optional<StaticWind> wind;
+    std::optional<StaticWind> wind{};
     bool frustum_cull = false; // World placements skip off-screen draws. Inspection draws all.
 };
 

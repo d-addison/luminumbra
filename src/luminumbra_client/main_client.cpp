@@ -154,9 +154,11 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "rendering/GeneratedTrees.h"
 #include "rendering/ImpostorBake.h" // far-field tree impostor atlas bake (render-only)
 #include "rendering/ImpostorCoverage.h"
+#include "rendering/LightingReport.h"
 #include "rendering/LightningBolt.h" // Deterministic bolt geometry.
 #include "rendering/LiveStrikeComposer.h"
 #include "rendering/LiveStrikeVisibility.h"
+#include "rendering/LookFollower.h"
 #include "rendering/PerfLeverEnvironment.h"
 #include "rendering/PixelIo.h" // Rendering::WritePixelBufferPpm (capture artifact writer)
 #include "rendering/ProgramBinaryCache.h"
@@ -170,6 +172,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "rendering/UploadBudget.h"
 #include "rendering/WeatherRenderBridge.h" // Live weather bridge.
 #include "rendering/WorldLoadingVisualizer.h"
+#include "rendering/kit/CreatureCoat.h"
 #include "rendering/passes/DebugViewPass.h"
 #include "rendering/passes/ParticlePass.h" //  EmitterDescriptor + accessor type
 #include "rendering/passes/PassGlHelpers.h"
@@ -183,6 +186,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "rendering/rhi/WindowHost.h"
 #include "ui/FarWorldSettingMessage.h"
 #include "ui/GraphicsSettingsState.h"
+#include "ui/LightingSettingMessage.h"
 #include "ui/Rml_UIManager.h"
 #include "ui/core/UIDataStream.h"
 #include "ui/core/UIHotReload.h"
@@ -304,9 +308,9 @@ struct WorldDressingPending {
     const void* world = nullptr; // identity guard: consume only for the world computed
     Luminumbra::Client::WorldDressingResult result;
     std::size_t wildlife_done = 0;
-    int creatures_spawned = 0; // Kind::Creature consumed (the legacy wlSpawned log)
-    bool synchronous = false;  // capture/scenario: consume everything on one frame
-    bool wildlife_ok = false;  // interactive play + roster + rig loaded (gates spawn/colony/log)
+    int creatures_spawned = 0;              // Kind::Creature consumed (the legacy wlSpawned log)
+    bool synchronous = false;               // capture/scenario: consume everything on one frame
+    bool wildlife = false;                  // interactive play + roster (gates spawn/colony/log)
     glm::vec3 sun_toward{0.0f, 1.0f, 0.0f}; // dispatch-time sun (palette build + phototropism)
     // render.creature_spawn values resolved at dispatch (consume-side; no RNG involved).
     float pred_speed = 4.0f, prey_speed = 2.6f, init_hunger = 0.2f;
@@ -411,7 +415,7 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
         // WaterHoles in the computation. The EnTT emplaces + physics
         // avatar creation here are main-thread-only — that is why the
         // consume (not the computation) stays on this thread.
-        if (pend.wildlife_ok) {
+        if (pend.wildlife) {
             auto* phys = gameSession->GetPhysicsSystem();
             std::size_t budget = kCreatureBudget;
             while (pend.wildlife_done < pend.result.wildlife.size() && budget-- > 0) {
@@ -503,7 +507,7 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
         // matching the old inline block's single-frame bring-up).
         const bool dressing_complete = pend.wildlife_done == pend.result.wildlife.size();
         if (dressing_complete) {
-            if (pend.wildlife_ok) {
+            if (pend.wildlife) {
                 if (!g_app.worldDressing.regionalWildlife) {
                     LUMINUMBRA_CORE_INFO("Living world: spawned {} skinned, species-varied ambient "
                                          "creatures around spawn",
@@ -2266,6 +2270,9 @@ int main(int argc, char* argv[]) {
     g_app.capture.timelapse_rain = HasCommandLineFlag(argc, argv, "--timelapse-rain");
     g_app.capture.timelapse_rain_mm =
         GetCommandLineIntOption(argc, argv, "--timelapse-rain-mm", 18);
+    g_app.capture.timelapse_snow = Luminumbra::TimelapseVista::SettledSnow(
+        HasCommandLineFlag(argc, argv, "--timelapse-snow"),
+        GetCommandLineIntOption(argc, argv, "--timelapse-snow-percent", 100));
     const std::string timelapse_weather = GetCommandLineOption(
         argc, argv, "--timelapse-weather", g_app.capture.timelapse_moon ? "clear" : "");
     const bool pin_clear_weather = timelapse_weather == "clear";
@@ -2339,6 +2346,30 @@ int main(int argc, char* argv[]) {
     if (HasCommandLineOption(argc, argv, "--timelapse-weather") &&
         (!pin_clear_weather || g_app.capture.timelapse_frames <= 0)) {
         return refuse_verdict_run("--timelapse-weather accepts only clear in a timelapse run");
+    }
+    // An authored look and a lighting preset, for captures and look development.
+    Luminumbra::Rendering::LightingSettings lighting_settings;
+    if (HasCommandLineOption(argc, argv, "--lighting-preset")) {
+        const auto preset = Luminumbra::Rendering::ParseLightingPreset(
+            GetCommandLineOption(argc, argv, "--lighting-preset", ""));
+        if (!preset)
+            return refuse_verdict_run("--lighting-preset accepts low, high or ultra-rt");
+        lighting_settings.preset = *preset;
+    }
+    const bool lighting_from_command_line = HasCommandLineOption(argc, argv, "--lighting-preset");
+    const bool look_from_command_line = HasCommandLineOption(argc, argv, "--look-model");
+    Luminumbra::Rendering::LookFollower look_follower;
+    look_follower.pin(GetCommandLineOption(argc, argv, "--look-biome", ""),
+                      GetCommandLineOption(argc, argv, "--look-scene", ""));
+    if (look_from_command_line) {
+        std::ifstream look_file(GetCommandLineOption(argc, argv, "--look-model", ""),
+                                std::ios::binary);
+        const std::string look_bytes{std::istreambuf_iterator<char>(look_file), {}};
+        std::string look_error;
+        auto look = Luminumbra::Rendering::LookModel::Parse(look_bytes, look_error);
+        if (!look)
+            return refuse_verdict_run("--look-model: " + look_error);
+        look_follower.set_model(*std::move(look));
     }
     // The verdict records at most kMaxFrames; plain time-lapses keep their old limit.
     if (capture_verdict &&
@@ -2494,6 +2525,15 @@ int main(int argc, char* argv[]) {
     Luminumbra::Client::GraphicsSettingsState graphics_state({}, {});
     luminumbra::core::ResolvedGraphics resolved_graphics;
     std::string graphics_error;
+    // The command line wins over the saved choices.
+    const auto apply_lighting_choices = [&](luminumbra::core::GraphicsFeatures saved) {
+        if (!lighting_from_command_line)
+            lighting_settings.preset = Luminumbra::Client::LightingTierFor(saved.lighting);
+        if (!look_from_command_line)
+            look_follower.set_model(
+                Luminumbra::Rendering::LookModel(Luminumbra::Client::LookFor(saved.look)));
+        render_pipeline_owner->set_lighting_settings(lighting_settings);
+    };
     const auto graphics_capabilities = [&] {
         const bool temporal_aa = !g_app.capture.render_parity_active &&
                                  terrain_coverage_dir.empty() &&
@@ -2933,7 +2973,8 @@ int main(int argc, char* argv[]) {
                 trees->kit, trees->anchor, std::move(trees->variants));
             renderPipeline.set_canopy_pages(std::move(trees->pages));
         }
-        renderPipeline.set_world_static_draws(g_app.kits.HasDraws());
+        // Always: caves are dressed from the engine's own parts when no kit is installed.
+        renderPipeline.set_world_static_draws(true);
         // Before any world opens: the drawn kit rocks also block.
         gameSession->SetRockFieldSource(
             Luminumbra::World::WorldRockFields(g_app.kits.CollisionShapes()));
@@ -2973,6 +3014,24 @@ int main(int argc, char* argv[]) {
         if (pin_native_render_scale && renderPipeline.render_scale() != 1.0f) {
             renderPipeline.set_render_scale(1.0f);
         }
+        renderPipeline.set_lighting_capabilities(
+            {.hardware = Luminumbra::Rendering::GlLightingHardware(
+                 inputs.vendor,
+                 luminumbra::core::IsSoftwareGlRenderer(inputs.vendor, inputs.renderer),
+                 inputs.dedicatedVideoMemoryBytes)});
+        apply_lighting_choices(graphics_state.Settings().features);
+        renderPipeline.set_look(look_follower.update({}, 0.0));
+        look_follower.restart();
+        for (const auto& entry :
+             Luminumbra::Rendering::DescribeLighting(renderPipeline.resolve_lighting().report)) {
+            if (!entry.applied)
+                LUMINUMBRA_CORE_INFO("Lighting {}: requested {}, using {} ({}: {})",
+                                     entry.name,
+                                     entry.requested,
+                                     entry.effective,
+                                     entry.refusal,
+                                     entry.reason);
+        }
         // Render-optimization (cloud-raymarch-optimization): apply the reduced-res
         // sky-dome quality once the GL targets exist. No-op at 0 (full).
         renderPipeline.set_cloud_quality(cloud_quality); // default 1 (half); env can set 0
@@ -3001,15 +3060,15 @@ int main(int argc, char* argv[]) {
                 skinned_albedo_layer,
                 skinned_normal_layer);
         } else if (!scenario_config.active()) {
-            const auto& wildlife = Luminumbra::Client::kWildlifeModels.front();
-            int albedo_layer = -1;
-            int normal_layer = -1;
-            if (!renderPipeline.load_skinned_texture_set(root_dir / wildlife.albedo,
-                                                         root_dir / wildlife.normal,
-                                                         albedo_layer,
-                                                         normal_layer))
-                LUMINUMBRA_CORE_ERROR("Animals will be untextured: cannot load {}",
-                                      wildlife.albedo);
+            // Table problems are reported when the library loads the same file.
+            Luminumbra::Client::WildlifeTable table;
+            std::vector<std::string> errors;
+            Luminumbra::Client::ReadWildlifeTable(root_dir, table, errors);
+            std::vector<Luminumbra::Rendering::RenderPipeline::SkinnedTextureFiles> sets;
+            for (const auto& model : table.models)
+                sets.push_back({root_dir / model.albedo, root_dir / model.normal});
+            if (!renderPipeline.load_skinned_texture_sets(sets))
+                LUMINUMBRA_CORE_ERROR("Some animals will be untextured");
         }
         return 0;
     };
@@ -3265,6 +3324,7 @@ int main(int argc, char* argv[]) {
             g_systemConfig.user().graphics = graphics_state.Settings();
             resolved_graphics = std::move(candidate);
             renderPipeline.set_taau_enabled(resolved_graphics.values.taau);
+            apply_lighting_choices(graphics_state.Settings().features);
             g_app.overlay.volumetric_quality = resolved_graphics.values.volumetric_quality;
             g_app.menu.live_background = resolved_graphics.values.live_menu_preview;
             if (g_uiManager)
@@ -3320,6 +3380,9 @@ int main(int argc, char* argv[]) {
         g_app.audio.Reset(audioManager.get());
         envAudio->ResetAtmosphere();
         renderPipeline.set_biome_atmosphere({});
+        look_follower.restart();
+        renderPipeline.set_look(look_follower.update({}, 0.0));
+        look_follower.restart();
         if (g_playerController) {
             ReleasePhotoModeAndHud(g_app, renderPipeline);
             g_playerController.reset();
@@ -3978,6 +4041,14 @@ int main(int argc, char* argv[]) {
                     renderPipeline.far_world_reporting_state().selection);
                 !message.empty())
                 display.rows["far_terrain_radius_m"].reason = message;
+            if (lighting_from_command_line)
+                display.rows["lighting"] = {.locked = true, .reason = "Set by the command line."};
+            else if (const auto message = Luminumbra::Client::LightingSettingMessage(
+                         renderPipeline.resolve_lighting().report.tier);
+                     !message.empty())
+                display.rows["lighting"].reason = message;
+            if (look_from_command_line)
+                display.rows["look"] = {.locked = true, .reason = "Set by the command line."};
             const auto& recovery = g_systemConfig.settings_load_report().recovery_reason;
             if (!recovery.empty())
                 display.status += " | Settings recovery: " + recovery + "; original file preserved";
@@ -6117,6 +6188,11 @@ int main(int argc, char* argv[]) {
         platformSession.update(currentState);
 
         try {
+            if (currentState != GameState::IN_GAME && g_app.audio.caves.drawn) {
+                g_app.audio.caves.Silence(*audioManager);
+                g_app.audio.hum.update(*audioManager, {}, false);
+                g_app.audio.caves.drawn = false;
+            }
             kitBrowser.BeginFrame(
                 renderPipeline,
                 currentState == GameState::IN_GAME && DeveloperUiAllowed(g_app) &&
@@ -6892,8 +6968,11 @@ int main(int argc, char* argv[]) {
                         // world_hash is the server's and is unaffected. Skipped in
                         // capture/scenario modes (they own their own creature handling).
                         const bool legacy_interactive_play =
-                            !scenario_config.active() && !g_app.capture.timelapse_creatures &&
-                            (g_app.capture.timelapse_frames == 0 || g_app.capture.timelapse_living);
+                            Luminumbra::Client::WantsAmbientWildlife(
+                                {.scenario = scenario_config.active(),
+                                 .timelapse_creatures = g_app.capture.timelapse_creatures,
+                                 .timelapse_frames = g_app.capture.timelapse_frames,
+                                 .timelapse_living = g_app.capture.timelapse_living});
                         const bool interactive_play =
                             g_app.capture.feature_policy
                                 .Apply(CaptureGameplayFeatures{.ambient_animals =
@@ -6904,21 +6983,29 @@ int main(int argc, char* argv[]) {
                         pending->world = ws;
                         pending->sun_toward = sunToward;
                         pending->synchronous = CompleteWorldDressing(g_app, scenario_config);
-                        // One-time skinned rig load (file IO — never the slow part). The
-                        // wildlife placements are only computed when the rig is usable.
-                        if (interactive_play && g_app.hud.creatureSpecies.size() > 0) {
-                            pending->wildlife_ok = Luminumbra::Client::LoadWildlifeRig(
-                                root_dir,
-                                Luminumbra::Client::kWildlifeModels.front(),
-                                g_app.worldDressing.wildlife);
+                        pending->wildlife =
+                            interactive_play && g_app.hud.creatureSpecies.size() > 0;
+                        g_app.worldDressing.ambientWildlife = pending->wildlife;
+                        // One-time model load (file IO — never the slow part). Failure costs
+                        // the drawing, never the animals themselves.
+                        if (pending->wildlife && g_app.worldDressing.wildlife.empty()) {
+                            // Living animals point into the library: load it only once.
+                            auto& library = g_app.worldDressing.wildlife;
+                            std::vector<std::string> errors;
+                            const bool loaded = Luminumbra::Client::LoadWildlife(
+                                root_dir, g_app.hud.creatureSpecies, library, errors);
+                            for (const auto& error : errors)
+                                LUMINUMBRA_CORE_ERROR("Animal models: {}", error);
+                            if (!loaded)
+                                LUMINUMBRA_CORE_ERROR("Animals will not be drawn");
                         }
                         Luminumbra::Client::WorldDressingParams dparams;
                         dparams.anchor_x = anchor.x;
                         dparams.anchor_z = anchor.z;
                         g_app.worldDressing.regionalWildlife =
-                            pending->wildlife_ok && UsesRegionalWildlife(*gameSession);
+                            pending->wildlife && UsesRegionalWildlife(*gameSession);
                         dparams.compute_wildlife =
-                            pending->wildlife_ok && !g_app.worldDressing.regionalWildlife;
+                            pending->wildlife && !g_app.worldDressing.regionalWildlife;
                         {
                             // Full control: ambient spawn count/speeds from systems.json
                             // render.creature_spawn (client-only; compiled defaults when
@@ -7061,6 +7148,23 @@ int main(int argc, char* argv[]) {
                         const auto biome = gameSession->GetWorldSystem()->BiomeAtmosphereAt(
                             g_camera->Position.x, g_camera->Position.z);
                         renderPipeline.set_biome_atmosphere(biome);
+                        {
+                            const auto& world = *gameSession->GetWorldSystem();
+                            const auto& at = g_camera->Position;
+                            const auto border = world.BiomeBlendAt(at.x, at.z);
+                            const auto& names = world.biome_table();
+                            renderPipeline.set_look(look_follower.update(
+                                {.biome = names.name_for(border.primary),
+                                 .neighbor = names.name_for(border.neighbor),
+                                 .neighbor_weight = border.neighbor_weight,
+                                 .scene = world.IsUnderwater(at) ? "underwater"
+                                          : at.y < world.GetTerrainHeightAt(at.x, at.z)
+                                              ? "underground"
+                                              : "",
+                                 .x = at.x,
+                                 .z = at.z},
+                                deltaTime));
+                        }
                         // Sample live simulation weather at the camera and drive
                         // the atmosphere, world-space precipitation and cloud layer
                         // through the pure WeatherRenderBridge mapping. The
@@ -7355,8 +7459,7 @@ int main(int argc, char* argv[]) {
                     //  re-bake the creature markers from the live (just-ticked) positions
                     // so the ecology timelapse shows them actually moving each frame.
                     // Animals of normal play; empty in scenarios, which own their creatures.
-                    const bool ambient_wildlife =
-                        !g_app.worldDressing.wildlife.skeleton.joints.empty();
+                    const bool ambient_wildlife = g_app.worldDressing.ambientWildlife;
                     if (g_app.capture.timelapse_creatures || ambient_wildlife) {
                         // Newborn offspring start bodyless; give them avatar bodies so they
                         // collide with the terrain (no more walking through mountains).
@@ -7378,8 +7481,11 @@ int main(int argc, char* argv[]) {
                                 g_app.worldDressing.wildlife,
                                 g_app.worldDressing.wildlifeCursor);
                         }
-                        Luminumbra::Client::UpdateWildlifePresentation(wreg,
-                                                                       static_cast<float>(wdt));
+                        Luminumbra::Client::UpdateWildlifePresentation(
+                            wreg,
+                            static_cast<float>(wdt),
+                            g_camera->Position,
+                            &g_app.worldDressing.wildlifeContacts);
                         g_app.foragers.antTime += wdt;
                         Luminumbra::Client::UpdateAntMarkers(renderPipeline.small_fauna(),
                                                              *gameSession,
@@ -7465,6 +7571,9 @@ int main(int argc, char* argv[]) {
                             particles->set_wind(glm::vec3(0.0f));
                         }
                     }
+                    // After the clear-weather pin, so snow can be seen under an open sky.
+                    if (g_app.capture.timelapse_frames > 0 && g_app.capture.timelapse_snow)
+                        renderPipeline.set_snow_cover(*g_app.capture.timelapse_snow);
                     // Snapshot completed simulation events once, before scatter and decals.
                     if (traces_enabled) {
                         const auto tick = gameSession->GetSimulationTickCount();
@@ -7623,15 +7732,32 @@ int main(int argc, char* argv[]) {
                          .benchmark = !g_app.capture.render_benchmark_path.empty(),
                          .headless = hidden_window || g_windowState.mode == WindowMode::Headless,
                          .test_harness = sky_test_harness});
+                    auto& caves = g_app.audio.caves;
+                    const auto& worldSystem = *gameSession->GetWorldSystem();
+                    g_app.audio.caveLive.Tick(jobSystem,
+                                              worldSystem,
+                                              g_camera->Position,
+                                              caves,
+                                              g_app.kits.Content().caves);
+                    const bool updateCaveAudio = caves.fitted || caves.drawn;
                     try {
                         if (const auto* world = gameSession->GetWorldSystem())
                             g_app.kits.UpdateStructures(*world, g_camera->Position);
                         // Simulation may settle or remove a member after BeginFrame.
-                        kitBrowser.Submit(renderPipeline,
-                                          *g_camera,
-                                          kitGround.Snapshot(&gameSession->GetGroundObjects()),
-                                          g_app.kits.Draws(renderPipeline.lod_view(*g_camera),
-                                                           g_camera->Position));
+                        CaveDraws cave;
+                        if (updateCaveAudio)
+                            cave = caves.Frame(gameSession->GetWorldSystem(),
+                                               *audioManager,
+                                               g_camera->Position,
+                                               observedFrame);
+                        const bool shown = kitBrowser.Submit(
+                            renderPipeline,
+                            *g_camera,
+                            kitGround.Snapshot(&gameSession->GetGroundObjects()),
+                            AppendCaveDraws(g_app.kits.Draws(renderPipeline.lod_view(*g_camera),
+                                                             g_camera->Position),
+                                            cave));
+                        caves.drawn = shown && cave;
                     } catch (const std::exception& error) {
                         LUMINUMBRA_CORE_ERROR("Kit preview failed: {}", error.what());
                         exit_code = 2;
@@ -7696,6 +7822,17 @@ int main(int argc, char* argv[]) {
                         developerConsole.Log()->Push(result.success ? Developer::LogSeverity::Info
                                                                     : Developer::LogSeverity::Error,
                                                      result.message);
+                    }
+                    if (updateCaveAudio) {
+                        // No draws after submit: retired, or refused by the renderer.
+                        // Keeping a refused fit would restart its beds every frame.
+                        if (!g_app.audio.caves.drawn)
+                            g_app.audio.caves.Retire(*audioManager);
+                        // The ordinary listener update precedes simulation edits. Reconcile
+                        // the selected hum with the newly submitted sites before the next tick.
+                        g_app.audio.hum.update(*audioManager,
+                                               renderPipeline.prepared_landmarks(),
+                                               g_app.audio.traversalCue > 0);
                     }
                     if (scenario_config.temporal_audit) {
                         // Fixed-site observation visits at most 25x25 columns;

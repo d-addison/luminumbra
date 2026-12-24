@@ -1,10 +1,12 @@
 #include "StaticDrawPass.h"
 #include "../DiagnosticDrawTable.h"
 #include "../GBufferTargets.h"
+#include "../GroundPatch.h"
 #include "../PassShaderLayouts.h"
 #include "../Shader.h"
 #include "../StaticCasters.h"
 #include "../SurfaceWeatherFrame.h"
+#include "../kit/SurfaceStateModel.h"
 #include "../rhi/DebugGroups.h"
 #include "../rhi/GraphicsDevice.h"
 #include "../rhi/StaticDraw.h"
@@ -75,6 +77,7 @@ struct StaticDrawPass::Impl {
             Require(draw.mesh && draw.material, "Missing static mesh/material binding");
             Require(draw.lod_level < opaque.lod_histogram.size(), "Invalid static mesh LOD");
             Require(draw.story.base.Valid(), "Invalid static prop story");
+            Require(draw.surface.Valid(), "Invalid static prop surface state");
             const auto& row = draw.variation;
             Require(row.tint >= -PropVariationRanges::maxTint &&
                         row.tint <= PropVariationRanges::maxTint && row.dirt >= 0 &&
@@ -118,7 +121,8 @@ struct StaticDrawPass::Impl {
                 (*found)->model != draw->model || (*found)->material != draw->material ||
                 (*found)->mesh != draw->mesh || (*found)->variation != draw->variation ||
                 (*found)->story != draw->story ||
-                (*found)->story_origin_y != draw->story_origin_y) {
+                (*found)->story_origin_y != draw->story_origin_y ||
+                (*found)->surface != draw->surface) {
                 ++updated;
             }
         }
@@ -216,8 +220,15 @@ StaticDrawStats StaticDrawPass::Render(const RenderView& view,
         // The batch binds its program before this per-draw callback.
         if (first_draw) {
             UploadSurfaceWeather(shader, surface, "matte_dielectric");
+            const float snow = surface ? surface->snow_cover : 0.0f;
+            shader.setFloat("u_snowCover", snow);
+            shader.setFloat("u_surfaceCold", SurfaceStateModel::FreezingFromSnow(snow));
             first_draw = false;
         }
+        const auto& bounds = draw.world_bounds;
+        UploadGroundContact(shader,
+                            surface,
+                            ContactBand(static_cast<float>(bounds.maximum[1] - bounds.minimum[1])));
         if (surface)
             shader.setVec4("u_surfaceResponse",
                            surface->Profile(draw.material_id, draw.material->metallic > 0.5));

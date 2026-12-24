@@ -1,3 +1,4 @@
+#include "luminumbra_client/rendering/LookFollower.h"
 #include "luminumbra_client/rendering/LookModel.h"
 #include "luminumbra_common/core/IntegerPrimitives.h"
 
@@ -294,5 +295,84 @@ TEST(LookModelTest, RejectsDuplicateKeysAndMalformedJson) {
     EXPECT_NE(error.find("invalid JSON"), std::string::npos) << error;
     EXPECT_FALSE(LookModel::Parse(Document().dump() + '\0' + "trailing", error));
     EXPECT_NE(error.find("zero byte"), std::string::npos) << error;
+}
+
+LookModel PlacesModel() {
+    auto doc = Document();
+    doc["biome_overrides"] = {{"forest", {{"contrast", 1.5}}},
+                              {"desert", {{"contrast", 0.5}, {"exposure_bias_ev", 1.0}}}};
+    doc["scene_overrides"] = {{"underwater", {{"ambient_intensity", 2.0}}}};
+    std::string error;
+    const auto model = LookModel::FromJson(doc, error);
+    EXPECT_TRUE(model) << error;
+    return model.value_or(LookModel{});
+}
+
+LookPlace In(std::string_view biome, float x = 0.0f) {
+    LookPlace place;
+    place.biome = biome;
+    place.x = x;
+    return place;
+}
+
+TEST(LookFollowerTest, EntersAtOnceThenEasesIntoTheNextBiome) {
+    LookFollower follower;
+    follower.set_model(PlacesModel());
+    EXPECT_EQ(follower.update(In("forest"), 0.016).contrast, 1.5);
+    double last = 1.5;
+    for (int frame = 0; frame < 60; ++frame) {
+        const auto look = follower.update(In("desert"), 0.05);
+        EXPECT_LT(look.contrast, last);
+        EXPECT_GT(look.contrast, last - 0.05) << "a visible step at frame " << frame;
+        last = look.contrast;
+    }
+    for (int frame = 0; frame < 600; ++frame)
+        (void)follower.update(In("desert"), 0.05);
+    EXPECT_EQ(follower.update(In("desert"), 0.05), PlacesModel().Resolve("desert"));
+}
+
+TEST(LookFollowerTest, FrameRateDoesNotChangeTheBlend) {
+    LookFollower slow, fast;
+    for (auto* follower : {&slow, &fast}) {
+        follower->set_model(PlacesModel());
+        (void)follower->update(In("forest"), 0.0);
+    }
+    for (int frame = 0; frame < 20; ++frame)
+        (void)slow.update(In("desert"), 0.05);
+    for (int frame = 0; frame < 200; ++frame)
+        (void)fast.update(In("desert"), 0.005);
+    EXPECT_NEAR(
+        slow.update(In("desert"), 0.0).contrast, fast.update(In("desert"), 0.0).contrast, 1.0e-9);
+}
+
+TEST(LookFollowerTest, BordersShareBothBiomesAndScenesApplyOnTop) {
+    LookFollower follower;
+    follower.set_model(PlacesModel());
+    const auto look = follower.update(
+        {.biome = "forest", .neighbor = "desert", .neighbor_weight = 0.25f, .scene = "underwater"},
+        0.0);
+    EXPECT_NEAR(look.contrast, 1.25, 1.0e-9);
+    EXPECT_NEAR(look.exposure_bias_ev, 0.25, 1.0e-9);
+    EXPECT_EQ(look.ambient_intensity, 2.0);
+}
+
+TEST(LookFollowerTest, TeleportsSnapAndPinnedLayersStay) {
+    LookFollower follower;
+    follower.set_model(PlacesModel());
+    (void)follower.update(In("forest"), 0.0);
+    EXPECT_EQ(follower.update(In("desert", 500.0f), 0.016).contrast, 0.5);
+    follower.pin("forest", "underwater");
+    const auto pinned = PlacesModel().Resolve("forest", "underwater");
+    EXPECT_EQ(follower.update(In("desert", 500.0f), 0.016), pinned);
+    EXPECT_EQ(
+        follower.update(
+            {.biome = "desert", .neighbor = "desert", .neighbor_weight = 0.5f, .scene = ""}, 0.016),
+        pinned);
+}
+
+TEST(LookFollowerTest, TheDefaultLookNeverMoves) {
+    LookFollower follower;
+    for (const auto* biome : {"forest", "desert", ""})
+        EXPECT_EQ(follower.update(In(biome), 0.05), LookParameters{});
 }
 } // namespace

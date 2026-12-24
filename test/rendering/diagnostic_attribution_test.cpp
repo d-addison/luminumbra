@@ -366,20 +366,22 @@ TEST(DiagnosticAttribution, DefaultShaderTextIsUnchangedWithoutTheVariant) {
     // The default path projects both poses into unjittered render pixels.
     // Distant cutout leaves are roughened.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/g_buffer.frag"))),
-              0x748ae41e82ff106cull);
+              0xdac22ec2136a6349ull);
     // Foliage separates diffuse sky attenuation from direct cloud shadows and emits sway
     // in render pixels.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/foliage.frag"))),
               0x75bc6535f9c1e040ull);
-    EXPECT_EQ(SourceHash(Read("res/shaders/skinned_mesh.vert")), 0x63c6e0b4ee37f6e8ull);
+    EXPECT_EQ(SourceHash(Read("res/shaders/skinned_mesh.vert")), 0x7e4c569dd296b74full);
     EXPECT_EQ(SourceHash(Read("res/shaders/shadow_map.vert")), 0x4d547f89a90cfd03ull);
     // Instanced leaves sample the seasonal ramp at the world-space root and carry story inputs.
-    EXPECT_EQ(SourceHash(Read("res/shaders/instanced_mesh.vert")), 0x4e3c4cc23c7dac7cull);
+    EXPECT_EQ(SourceHash(Read("res/shaders/instanced_mesh.vert")), 0x3b803453d4b8a9fdull);
     Contains(Body(TargetSources(), "void CreateGBufferTargets("), "Rhi::create_gbuffer(");
     const auto adapter = Read(kGBufferAdapter);
     const auto create = Body(adapter, "void create_gbuffer(");
     Contains(adapter, "GL_COLOR_ATTACHMENT4");
-    Contains(create, "authored ? 6 : 5");
+    // Six colour outputs with authored surface data, five without, plus depth.
+    Contains(create, "i < (authored ? 7u : 6u)");
+    Contains(create, "fbo.draw_buffers.push_back(image.aspect);");
     EXPECT_EQ(adapter.find("GL_COLOR_ATTACHMENT6"), std::string::npos);
     EXPECT_EQ(create.find("Diagnostic"), std::string::npos);
 }
@@ -3505,8 +3507,9 @@ TEST(DiagnosticAttribution, AuthoredSurfacesAttributeImmutableMeshesAtTheOrigina
     EXPECT_EQ(Count(adapter, "glDrawElements,"), 1u);
     const auto fragment = Read("res/shaders/static_asset.frag");
     // Includes specular AA roughness widening, finish glow bloom threshold, authored variation
-    // uniform, story state, baked wear path, and the brushed finish isotropic fallback at UV poles.
-    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(fragment)), 0x1fa5b4054eed3a81ull);
+    // uniform, story state, baked wear path, the brushed finish isotropic fallback at UV poles and
+    // settled snow.
+    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(fragment)), 0x3d338a5f395f47a8ull);
     Contains(fragment,
              "#ifdef LUMIN_DIAG_IDS\nlayout (location = 6) out uvec4 gDiagnosticIds;\n"
              "uniform uvec4 u_diagnosticIds;\n#endif");
@@ -4187,7 +4190,7 @@ TEST(DiagnosticAttribution, WaterAttributesOriginalChunkSubmissionsOnTheContribu
     EXPECT_LT(shader.rfind("discard;"), shader.find("gDiagnosticIds ="));
     EXPECT_EQ(SourceHash(WithoutWhitespace(draw)), 0xc2be702d4d44a98dull);
     EXPECT_EQ(SourceHash(WithoutWhitespace(execute + submit)), 0x2a058a91573947c8ull);
-    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 3)), 0x9687a8e5734fd353ull);
+    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 3)), 0x990fcebae0ee4f9dull);
     EXPECT_EQ(SourceHash(WithoutWhitespace(Body(adapter, "void generate_caustics("))),
               0xca6881c3f24240baull);
 }

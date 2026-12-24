@@ -30,6 +30,7 @@ out VS_OUT {
     flat vec3 PropVariation;
     flat vec3 PropStory;
     flat vec4 PropMarks;
+    flat vec2 PropFire;
     vec3 Tint;         // per-instance tint (terrain: white = no-op, matches g_buffer.frag VS_OUT)
     vec3 PrevWorldPos; //  TAAU: terrain is static -> == WorldPos (camera-only reprojection)
     vec3 FarRelativeWorldPos; // ladder-only, unbiased and never view-rotated
@@ -170,6 +171,7 @@ void main()
     vs_out.PropVariation = vec3(0.0);
     vs_out.PropStory = vec3(0.0);
     vs_out.PropMarks = vec4(0.0);
+    vs_out.PropFire = vec2(0.0);
     vs_out.Tint = vec3(1.0);  // terrain is never per-instance tinted
 
     // Far-region radial clip band: positive only between the near and far radii.

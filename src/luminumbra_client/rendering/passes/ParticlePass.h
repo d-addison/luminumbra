@@ -136,6 +136,9 @@ public:
         float streak_aspect = 1.0f;
         bool impact_splash = false;
         float impact_plane_y = 0.0f;
+        // Dust that only scatters scene light, like the ambient motes, instead of
+        // glowing by itself. Needs the ambient motes emitter to be registered.
+        bool lit_dust = false;
         bool loaded = false;
     };
 
@@ -313,7 +316,7 @@ public:
     // Emitters at the frame's selected anchors, most important first. An anchor
     // that is missing or does not fit retires with its particles; a kept one
     // follows its parent. Live waterfall spray takes its share of the budget
-    // first. Anchored particles use the ambient quota.
+    // first. Anchored particles use the ambient quota, biome anchors by biome.
     static constexpr std::size_t kMaxPlaceEmitters = 64; // spray sites and anchors
     // Idle emitters are reused, so the pool holds one extra per emitter file.
     static constexpr std::size_t kMaxAnchorFiles = 16;
@@ -406,6 +409,7 @@ private:
         bool precip_may_have_particles = false;
         bool waterfall_spray = false;
         ParticleCategory category = ParticleCategory::Authored;
+        AmbientScope ambient_scope = kEveryBiome;
         std::size_t waterfall_site = kInvalidEmitter;
         bool anchor_pool = false;  // owned by bind_effect_anchors
         bool anchor_bound = false; // `anchor` is live
@@ -423,6 +427,7 @@ private:
         bool alive = false;
         bool has_prev_pos = false;
         ParticleCategory category = ParticleCategory::Authored;
+        AmbientScope ambient_scope = kEveryBiome; // used by the ambient category
     };
 
     // Index of an idle pool emitter that now runs the anchor's file, or
@@ -439,8 +444,10 @@ private:
                             ActiveEmitter& splash_template,
                             ParticleCategory category);
     // Takes the slot of the next new particle, or kMaxInstances with a recorded
-    // refusal of `remaining` particles when the category has no room.
-    std::size_t claim_slot(ParticleCategory category, uint32_t remaining);
+    // refusal of `remaining` particles when the category or the biome has no room.
+    std::size_t claim_slot(ParticleCategory category,
+                           uint32_t remaining,
+                           AmbientScope ambient_scope = kEveryBiome);
     void release_slot(std::size_t slot);
     void append_effect_instances(InstanceRecord* records, HistoryRecord* history);
     void report_new_refusals();

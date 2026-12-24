@@ -4232,7 +4232,8 @@ class SkyAppearanceWiring(unittest.TestCase):
         particles = read(RENDERING / "passes/ParticlePass.cpp")
         update = compact(body(particles, "void ParticlePass::update("))
         self.assertIn("rec.atlas_layer = emitter.data.atlas_layer;", update)
-        self.assertIn("rec.rotation = p.emitter_index == m_ambient_emitter_index ? "
+        self.assertIn("rec.rotation = p.emitter_index == m_ambient_emitter_index || "
+                      "emitter.data.lit_dust ? "
                       "std::numeric_limits<int8_t>::min() : "
                       "static_cast<int8_t>(std::lround(angle_norm * 127.0f));", update)
         adapter = read(RENDERING / "rhi/gl/ParticleDraw.cpp")
@@ -4242,6 +4243,10 @@ class SkyAppearanceWiring(unittest.TestCase):
         self.assertIn("glVertexAttribIFormat(3, 1, GL_UNSIGNED_INT, "
                       "offsetof(InstanceRecord, atlas_layer))", setup)
         self.assertIn("glVertexAttribBinding(3, 0)", setup)
+        # Only the biome motes ask for the dust tag by name.
+        self.assertEqual({path.name for path in (ROOT / "data/common/particles").glob("*.json")
+                          if '"lit_dust"' in read(path)},
+                         {"biome_dust.json", "biome_frost.json", "biome_pollen.json"})
         # The magical fixture and the authored ambient descriptor keep layer 0.
         for filename in ("ambient_motes.json", "fixture_sparkle.json"):
             self.assertRegex(read(ROOT / "data/common/particles" / filename),

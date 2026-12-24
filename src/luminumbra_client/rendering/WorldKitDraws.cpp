@@ -169,11 +169,11 @@ std::shared_ptr<const StaticDrawSnapshot> WorldKitDraws::Select(const LodView& v
     };
     std::vector<Chosen> chosen;
     for (auto& [kind, channel] : m_channels) {
-        std::vector<Chosen> near;
+        std::vector<Chosen> nearest;
         for (auto& [id, entry] : channel.entries) {
             const double distance = glm::distance(entry.site.ground, eye);
             if (distance <= channel.reach.distance) {
-                near.push_back({distance, kind, &entry, 0});
+                nearest.push_back({distance, kind, &entry, 0});
             } else {
                 entry.history = -1;
                 entry.level = -1;
@@ -181,13 +181,13 @@ std::shared_ptr<const StaticDrawSnapshot> WorldKitDraws::Select(const LodView& v
             }
         }
         // The map order breaks ties, so the result does not depend on insertion order.
-        std::stable_sort(near.begin(), near.end(), [](const auto& a, const auto& b) {
+        std::stable_sort(nearest.begin(), nearest.end(), [](const auto& a, const auto& b) {
             return a.distance < b.distance;
         });
-        for (std::size_t i = channel.reach.count; i < near.size(); ++i)
-            near[i].entry->placed.reset();
-        near.resize(std::min(near.size(), channel.reach.count));
-        chosen.insert(chosen.end(), near.begin(), near.end());
+        for (std::size_t i = channel.reach.count; i < nearest.size(); ++i)
+            nearest[i].entry->placed.reset();
+        nearest.resize(std::min(nearest.size(), channel.reach.count));
+        chosen.insert(chosen.end(), nearest.begin(), nearest.end());
     }
     std::stable_sort(chosen.begin(), chosen.end(), [](const auto& a, const auto& b) {
         return a.distance < b.distance;

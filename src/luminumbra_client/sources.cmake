@@ -4,7 +4,9 @@
 
 # The client and standalone tests share the same GL-free implementation.
 if(NOT TARGET luminumbra_look_model)
-    add_library(luminumbra_look_model OBJECT ${CMAKE_CURRENT_LIST_DIR}/rendering/LookModel.cpp)
+    add_library(luminumbra_look_model OBJECT
+        ${CMAKE_CURRENT_LIST_DIR}/rendering/LookFollower.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/rendering/LookModel.cpp)
     target_include_directories(luminumbra_look_model PUBLIC ${CMAKE_CURRENT_LIST_DIR}/..)
     target_link_libraries(luminumbra_look_model PUBLIC nlohmann_json::nlohmann_json)
     luminumbra_configure_first_party_target(luminumbra_look_model)
@@ -21,7 +23,10 @@ endif()
 set(CLIENT_INTERNAL_SOURCES
     # App (pre-main() helpers + frame-loop regions peeled out of main_client.cpp)
     ${CMAKE_CURRENT_LIST_DIR}/app/FrameAttribution.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/CaveContent.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/CaveDressing.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/CaveFlourishes.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/CaveLive.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/BackgroundWorldScanState.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/CrashHandler.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/HangWatchdog.cpp
@@ -51,6 +56,7 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/app/PlantVisuals.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/RuntimeRoot.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/RuntimeStateRecorder.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/WildlifeLibrary.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/WildlifePresentation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/WindowModeControls.cpp
 
@@ -357,7 +363,11 @@ if(NOT TARGET luminumbra_hybrid_lighting)
     luminumbra_configure_first_party_target(luminumbra_hybrid_lighting)
     luminumbra_pin_fp_determinism(luminumbra_hybrid_lighting)
 endif()
-list(APPEND CLIENT_INTERNAL_SOURCES $<TARGET_OBJECTS:luminumbra_hybrid_lighting>)
+list(APPEND CLIENT_INTERNAL_SOURCES
+    $<TARGET_OBJECTS:luminumbra_hybrid_lighting>
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/LightingSettings.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/LightingReport.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/LightingRuntime.cpp)
 
 # Complete executable source set for legacy consumers that include this file
 # directly.

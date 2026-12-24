@@ -199,7 +199,9 @@ def rocks(matlib_pin):
             lods.append(dict(level=level, glb=file, max_deviation_m=.01 * (level + 1)))
         prop = {key: template[key] for key in ("bench_frame", "item_origin", "footprint",
                                                "contact_centroid", "support_normal")}
-        prop.update(mass_g=900, material_id=physical, sockets=[],
+        prop.update(mass_g=900, material_id=physical,
+                    sockets=[dict(name="root", origin=[0, 0, 0],
+                                  axes=[[1, 0, 0], [0, 1, 0], [0, 0, 1]])],
                     proxies=[dict(shape="box", center=[0, .5, 0], half_extents=[.4, .5, .4])])
         parts.append(dict(id=name, kind="prop", lods=lods, prop=prop))
     glow = dict(schema="luminumbra.emission.v1", material_version=1, kit_id="fixture_rocks",

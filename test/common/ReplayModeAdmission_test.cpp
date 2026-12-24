@@ -411,8 +411,8 @@ TEST_F(SimulationContentAdmission, DisabledRegionsPreserveHelloAndReplayIdentity
     ASSERT_EQ(RunRecord(options), 0) << logs.str();
     // Two consecutive little-endian length-prefixed identities, with the new-world
     // calendar and the original preset/species hash, even with an authored policy.
-    // Revision 20 cave contacts replaced the revision 19 identity 018fcb6984d41804.
-    const std::string pinned = std::string("\x10\0\0\0", 4) + "c2fa782446b278e3" +
+    // Revision 21 water source cells replaced the revision 20 identity c2fa782446b278e3.
+    const std::string pinned = std::string("\x10\0\0\0", 4) + "c2ca3c23875e0eb2" +
                                std::string("\x10\0\0\0", 4) + "a6863d1779c2f6b9";
     EXPECT_NE(std::string(hello.begin(), hello.end()).find(pinned), std::string::npos);
     EXPECT_NE(ReadReplayModeFile(options.record_path).find(pinned), std::string::npos);

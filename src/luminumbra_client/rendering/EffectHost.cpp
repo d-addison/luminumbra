@@ -103,9 +103,9 @@ void EffectHost::sample_tile(Tile& tile, const GroundSampler& ground) {
     tile.sampled = ++m_samplings;
     for (std::size_t z = 0; z < kCorners; ++z) {
         for (std::size_t x = 0; x < kCorners; ++x) {
-            tile.heights[z * kCorners + x] =
-                ground(static_cast<float>(tile.x) * kTileSizeM + static_cast<float>(x) * kCellSizeM,
-                       static_cast<float>(tile.z) * kTileSizeM + static_cast<float>(z) * kCellSizeM);
+            tile.heights[z * kCorners + x] = ground(
+                static_cast<float>(tile.x) * kTileSizeM + static_cast<float>(x) * kCellSizeM,
+                static_cast<float>(tile.z) * kTileSizeM + static_cast<float>(z) * kCellSizeM);
         }
     }
 }

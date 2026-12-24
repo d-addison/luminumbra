@@ -221,7 +221,7 @@ void KitBrowserPanel::BeginFrame(
     }
 }
 
-void KitBrowserPanel::Submit(Rendering::RenderPipeline& renderer,
+bool KitBrowserPanel::Submit(Rendering::RenderPipeline& renderer,
                              const Rendering::Camera& camera,
                              std::shared_ptr<const Rendering::StaticDrawSnapshot> current,
                              std::shared_ptr<const Rendering::StaticDrawSnapshot> world) {
@@ -235,9 +235,11 @@ void KitBrowserPanel::Submit(Rendering::RenderPipeline& renderer,
     }
     if (!browser.Active() && !ground.HasParts()) {
         Restore(renderer);
+        const bool shown = world != nullptr;
         renderer.set_authored_static_draws(std::move(world));
-        return;
+        return shown;
     }
+    const bool shown = world != nullptr;
     try {
         if (width == 0 || height == 0 || width > 4096 || height > 4096)
             throw std::invalid_argument("Static preview requires a viewport up to 4096 per axis.");
@@ -282,6 +284,8 @@ void KitBrowserPanel::Submit(Rendering::RenderPipeline& renderer,
         if (capture)
             throw;
         message = error.what();
+        return false;
     }
+    return shown;
 }
 } // namespace Luminumbra::Client::App

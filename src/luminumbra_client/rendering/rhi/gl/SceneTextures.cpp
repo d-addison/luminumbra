@@ -11,6 +11,8 @@
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
 #include <algorithm>
+#include <bit>
+#include <cmath>
 #include <glad/glad.h>
 #include <istream>
 #include <stdexcept>
@@ -42,6 +44,27 @@ std::vector<unsigned char> make_terrain_fallback_texture(int width, int height, 
 
 using Texel = std::array<unsigned char, 4>;
 constexpr Texel kFlatNormal{128, 128, 255, 255};
+
+// Linear mean colour per layer of the bound sRGB array, from its 1x1 level.
+std::vector<glm::vec4> bound_array_means(int level, int layers) {
+    GLint side = 0, depth = 0;
+    glGetTexLevelParameteriv(GL_TEXTURE_2D_ARRAY, level, GL_TEXTURE_WIDTH, &side);
+    glGetTexLevelParameteriv(GL_TEXTURE_2D_ARRAY, level, GL_TEXTURE_DEPTH, &depth);
+    if (side != 1 || layers <= 0 || depth != layers)
+        return {};
+    std::vector<unsigned char> bytes(static_cast<std::size_t>(layers) * 4);
+    glGetTexImage(GL_TEXTURE_2D_ARRAY, level, GL_RGBA, GL_UNSIGNED_BYTE, bytes.data());
+    // The read returns stored sRGB values, while shaders see them decoded.
+    const auto linear = [](unsigned char byte) {
+        const float value = static_cast<float>(byte) / 255.0f;
+        return value <= 0.04045f ? value / 12.92f : std::pow((value + 0.055f) / 1.055f, 2.4f);
+    };
+    std::vector<glm::vec4> means;
+    means.reserve(static_cast<std::size_t>(layers));
+    for (std::size_t at = 0; at < bytes.size(); at += 4)
+        means.emplace_back(linear(bytes[at]), linear(bytes[at + 1]), linear(bytes[at + 2]), 1.0f);
+    return means;
+}
 
 void upload_layer(int layer, int mip, int side, const void* data) {
     glTexSubImage3D(
@@ -138,6 +161,8 @@ void SceneTextures::init_terrain_textures(const std::filesystem::path& root, uns
         glTexParameterf(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_ANISOTROPY, terrain_anisotropy);
     }
     glGenerateMipmap(GL_TEXTURE_2D_ARRAY); // build full mip chain from level 0
+    m_terrain_layer_means =
+        bound_array_means(std::countr_zero(static_cast<unsigned>(res)), layer_count);
 
     // --- Normal-map array (linear RGBA8, tangent space) ---
     if (!m_terrainNormalArray)
@@ -220,10 +245,10 @@ void SceneTextures::init_terrain_textures(const std::filesystem::path& root, uns
                          m_terrainRoughnessValid);
 }
 
-void SceneTextures::init_skinned_texture_array() {
-    // The skinned shader samples both layers of the same sRGB array.
+void SceneTextures::init_skinned_texture_array(int set_count) {
+    // Each set is an sRGB pair in one array: even layers albedo, odd layers normal.
     const int res = kSkinnedTextureResolution;
-    constexpr int layer_count = 2;
+    const int layer_count = 2 * std::max(set_count, 1);
 
     const Gl::TextureUnpack unpack;
     if (!m_skinnedTextureArray)
@@ -242,8 +267,10 @@ void SceneTextures::init_skinned_texture_array() {
                  GL_UNSIGNED_BYTE,
                  nullptr);
 
-    fill_layers(res, 0, 1, {120, 150, 90, 255});
-    fill_layers(res, 1, 1, kFlatNormal);
+    for (int layer = 0; layer < layer_count; layer += 2) {
+        fill_layers(res, layer, 1, {120, 150, 90, 255});
+        fill_layers(res, layer + 1, 1, kFlatNormal);
+    }
     repeat_with_mips();
     glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_LEVEL, 10);
     glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
@@ -252,12 +279,43 @@ void SceneTextures::init_skinned_texture_array() {
     m_render_registry.track_texture_allocation(
         "skinned_array",
         m_skinnedTextureArray,
-        array_description(res, layer_count, StorageFormat::RGBA8Srgb),
+        array_description(res, static_cast<u32>(layer_count), StorageFormat::RGBA8Srgb),
         9);
     LUMINUMBRA_CORE_INFO("Skinned texture array allocated ({} layers, {}x{}, flat fallback).",
                          layer_count,
                          res,
                          res);
+}
+
+// The array must be bound; the caller rebuilds the mips once for all layers.
+bool SceneTextures::upload_skinned_texture(const std::filesystem::path& path, int layer) {
+    constexpr int res = kSkinnedTextureResolution;
+    LtexCpuImage img;
+    if (!load_ltex_cpu_image(path, img) || img.width != static_cast<uint32_t>(res) ||
+        img.height != static_cast<uint32_t>(res) || img.channels != 4u) {
+        LUMINUMBRA_CORE_WARN("Skinned texture set: failed to load '{}', keeping flat fallback.",
+                             path.string());
+        return false;
+    }
+    upload_layer(layer, 0, res, img.bytes.data());
+    return true;
+}
+
+bool SceneTextures::load_skinned_texture_sets(const std::vector<SkinnedTextureFiles>& sets) {
+    if (sets.empty())
+        return false;
+    init_skinned_texture_array(static_cast<int>(sets.size()));
+    const Gl::TextureUnpack unpack;
+    glBindTexture(GL_TEXTURE_2D_ARRAY, m_skinnedTextureArray);
+    bool loaded = true;
+    int layer = 0;
+    for (const auto& set : sets) {
+        loaded &= upload_skinned_texture(set.albedo, layer++);
+        loaded &= upload_skinned_texture(set.normal, layer++);
+    }
+    glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+    return loaded;
 }
 
 bool SceneTextures::load_skinned_texture_set(const std::filesystem::path& albedo_path,
@@ -272,26 +330,9 @@ bool SceneTextures::load_skinned_texture_set(const std::filesystem::path& albedo
     const int res = kSkinnedTextureResolution;
     glBindTexture(GL_TEXTURE_2D_ARRAY, m_skinnedTextureArray);
 
-    struct SetLayer {
-        const std::filesystem::path& path;
-        int layer;
-    };
-    const auto set = std::to_array<SetLayer>({{albedo_path, 0}, {normal_path, 1}});
-    bool albedo_ok = false;
-    for (const auto& s : set) {
-        if (s.path.empty())
-            continue;
-        LtexCpuImage img;
-        if (load_ltex_cpu_image(s.path, img) && img.width == static_cast<uint32_t>(res) &&
-            img.height == static_cast<uint32_t>(res) && img.channels == 4u) {
-            upload_layer(s.layer, 0, res, img.bytes.data());
-            if (s.layer == 0)
-                albedo_ok = true;
-        } else {
-            LUMINUMBRA_CORE_WARN("Skinned texture set: failed to load '{}', keeping flat fallback.",
-                                 s.path.string());
-        }
-    }
+    const bool albedo_ok = !albedo_path.empty() && upload_skinned_texture(albedo_path, 0);
+    if (!normal_path.empty())
+        upload_skinned_texture(normal_path, 1);
     glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
     glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
 
@@ -681,6 +722,7 @@ std::size_t SceneTextures::texture_count() const {
                                        m_terrainNormalArray,
                                        m_terrainRoughnessArray,
                                        m_materialLUT,
+                                       m_groundPatch,
                                        m_skinnedTextureArray,
                                        m_staticModelTextureArray,
                                        m_staticModelNormalArray,
@@ -809,8 +851,35 @@ void Gl::Resources::destroy_tracked_texture(RenderResourceRegistry& registry, u3
     }
 }
 
+bool SceneTextures::upload_ground_patch(std::span<const glm::vec4> texels, int side) {
+    if (side <= 0 || texels.size() != static_cast<std::size_t>(side) * side)
+        return false;
+    if (m_groundPatch == 0) {
+        glCreateTextures(GL_TEXTURE_2D, 1, &m_groundPatch);
+        if (m_groundPatch == 0)
+            return false;
+        Gl::label_gl_object(GL_TEXTURE, m_groundPatch, "props.ground_patch");
+        glTextureStorage2D(m_groundPatch, 1, GL_RGBA32F, side, side);
+        glTextureParameteri(m_groundPatch, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTextureParameteri(m_groundPatch, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTextureParameteri(m_groundPatch, GL_TEXTURE_WRAP_S, GL_REPEAT);
+        glTextureParameteri(m_groundPatch, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    }
+    glTextureSubImage2D(m_groundPatch, 0, 0, 0, side, side, GL_RGBA, GL_FLOAT, texels.data());
+    return true;
+}
+
+void SceneTextures::bind_ground_patch() const {
+    glBindTextureUnit(kGroundPatchUnit, m_groundPatch);
+    glBindSampler(kGroundPatchUnit, 0);
+}
+
 void SceneTextures::destroy() {
     release_model_pages();
+    if (m_groundPatch != 0)
+        glDeleteTextures(1, &m_groundPatch);
+    m_groundPatch = 0;
+    m_terrain_layer_means.clear();
     for (auto* texture : {&m_terrainTextureArray,
                           &m_terrainNormalArray,
                           &m_terrainRoughnessArray,

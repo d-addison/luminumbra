@@ -160,6 +160,14 @@ void check_arrays(Rhi::SceneTextures& textures,
     check_layer(capture, "skin_normal_tail", skin, GL_SRGB8_ALPHA8, n, 8, 1, blue);
     ASSERT_TRUE(textures.load_skinned_texture_set(normal_path, {}, a, n));
     check_layer(capture, "skin_replaced", skin, GL_SRGB8_ALPHA8, a, 8, 1, blue);
+    // Two models: the array grows under the same name and keeps one pair per set.
+    ASSERT_TRUE(
+        textures.load_skinned_texture_sets({{color_path, normal_path}, {normal_path, color_path}}));
+    textures.populate_gbuffer(ctx);
+    EXPECT_EQ(RenderProbe::Name(ctx, ctx.skinned_textures), skin);
+    check_layer(capture, "skin_set0", skin, GL_SRGB8_ALPHA8, 0, 8, 1, red);
+    check_layer(capture, "skin_set1", skin, GL_SRGB8_ALPHA8, 2, 8, 1, blue);
+    check_layer(capture, "skin_set1_normal", skin, GL_SRGB8_ALPHA8, 3, 8, 1, red);
 
     write_plate(color_path, 512, 10, red, blue);
     write_plate(normal_path, 512, 10, up, red);

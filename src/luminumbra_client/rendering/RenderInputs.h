@@ -198,6 +198,8 @@ struct GlassPaneItem {
 struct ShadowPassInput {
     std::vector<glm::mat4> light_space_matrices;
     SubmitTerrainChunksFn submit_terrain;
+    // Clears every layer and draws no caster, so all readers see full light.
+    bool unshadowed = false;
     //  translucent occluders drawn into the tint cascades after the
     // opaque depth sub-pass (empty -> the tint stays init-cleared white = identity).
     const std::vector<GlassPaneItem>* glass_items = nullptr;
@@ -214,6 +216,8 @@ struct ShadowPassInput {
     std::optional<std::uint64_t> terrain_revision;
     // Prepared for this camera, shared with the following G-buffer submission.
     GBufferPass* held_items = nullptr;
+    // Selected skinned animals for this camera. Null leaves every layer to terrain and trees.
+    GBufferPass* creature_casters = nullptr;
     std::span<ModelDetailStats> cascade_detail{};
     Rhi::TextureHandle static_model_texture_array{};
     decltype(GBufferPassInput::static_model_tex) static_model_tex;

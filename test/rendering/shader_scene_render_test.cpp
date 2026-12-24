@@ -8,6 +8,7 @@
 #include "luminumbra_client/rendering/LocalPrecipitation.h"
 #include "luminumbra_client/rendering/SunLightModel.h"
 #include "luminumbra_client/rendering/TimeOfDayModel.h"
+#include "luminumbra_client/rendering/kit/CreatureCoat.h"
 #include "luminumbra_common/systems/SurfaceWeather.h"
 
 #include <algorithm>
@@ -56,6 +57,8 @@ protected:
     void PostEdge();
     void SharpenChroma();
     void ComputeReadback();
+    void CreatureCoatHighlight();
+    void MetalFilmReflectance();
     void PrefixScan(const std::vector<std::uint32_t>& counts,
                     GLuint cap,
                     std::vector<std::uint32_t>& actual,
@@ -511,11 +514,11 @@ class HdrScene : public ShaderScene {
 protected:
     static constexpr auto vertex = R"(#version 450 core
 out vec2 TexCoords, rawUv;
-out vec3 worldPosition, worldNormal, viewPosition;
+out vec3 worldPosition, previousWorldPosition, worldNormal, viewPosition;
 out vec4 wearData;
 void main() {
     TexCoords = rawUv = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
-    worldPosition = viewPosition = vec3(rawUv, -1.0);
+    worldPosition = previousWorldPosition = viewPosition = vec3(rawUv, -1.0);
     worldNormal = vec3(0,0,1);
     // Flat, unworn bake data; u_wearActive stays 0 so static_wear.glsl skips it.
     wearData = vec4(0.0, 0.0, 1.0, 128.0 / 255.0);
@@ -740,6 +743,79 @@ TEST_F(HdrScene, IndirectSpecularUsesViewDependentOcclusion) {
     const float occluded = Red(lit, 1).front();
     EXPECT_GT(open, .1f);
     EXPECT_NEAR(occluded / open, std::pow(1.5f, std::exp2(-16.f * .28f - 1.f)) - .5f, .002f);
+}
+
+// A neutral look must not move a pixel, and each knob must do its own job.
+TEST_F(HdrScene, AuthoredLookShapesThePresentedPicture) {
+    std::vector<float> ramp(PixelCount * 4, 1.f);
+    for (std::size_t y = 0; y < Size; ++y)
+        for (std::size_t x = 0; x < Size; ++x)
+            for (std::size_t c = 0; c < 3; ++c)
+                ramp[4 * (Size * y + x) + c] = static_cast<float>(x) / (Size - 1);
+    const auto scene = Image(Size, ramp.data());
+    struct Knobs {
+        int enabled = 1;
+        float curve = 1.f;
+        float low = 1.f;
+        float high = 1.f;
+        float quantization = 0.f;
+        float banding = 0.f;
+    };
+    const auto row = [&](const Knobs& look) {
+        Begin("post.frag");
+        Bind("u_scene", 0, scene);
+        Bind("u_bloom", 1, scene);
+        glUniform1i(Uniform("u_lookLut"), 2);
+        glUniform1i(Uniform("u_lookEnabled"), look.enabled);
+        glUniform1f(Uniform("u_lookToneCurve"), look.curve);
+        glUniform3f(Uniform("u_lookRampLow"), look.low, 1.f, 1.f);
+        glUniform3f(Uniform("u_lookRampHigh"), look.high, 1.f, 1.f);
+        glUniform1f(Uniform("u_lookQuantization"), look.quantization);
+        glUniform1f(Uniform("u_lookBanding"), look.banding);
+        const auto output = Image(Size);
+        Draw(output, Size);
+        auto red = Red(output, Size);
+        red.resize(Size);
+        return red;
+    };
+    const auto plain = row({.enabled = 0});
+    const auto neutral = row({});
+    if (HasFailure())
+        return;
+    const auto levels = [](const std::vector<float>& values) {
+        // Flat runs, counted on 8-bit steps like the display would show them.
+        std::size_t count = 1;
+        for (std::size_t i = 1; i < values.size(); ++i)
+            count += std::lround(values[i] * 255.f) != std::lround(values[i - 1] * 255.f);
+        return count;
+    };
+    for (std::size_t x = 0; x < Size; ++x)
+        ASSERT_NEAR(neutral[x], plain[x], .0005f) << x;
+
+    const auto deeper = row({.curve = 1.15f});
+    const auto softer = row({.curve = .85f});
+    const auto cool = row({.low = .7f, .high = 1.1f});
+    constexpr std::size_t shade = Size / 16;
+    constexpr std::size_t middle = Size / 4;
+    EXPECT_LT(deeper[middle], plain[middle] - .01f);
+    EXPECT_GT(softer[middle], plain[middle] + .01f);
+    EXPECT_LT(cool[shade], plain[shade] - .02f);
+    EXPECT_GT(cool[Size - 1], plain[Size - 1] + .005f);
+
+    const auto flat = row({.quantization = 1.f});
+    const auto bands = row({.banding = 1.f});
+    EXPECT_GT(levels(plain), 80u);
+    EXPECT_LE(levels(flat), 16u);
+    EXPECT_LT(levels(bands), levels(plain));
+    for (std::size_t x = 1; x < Size; ++x) {
+        ASSERT_GE(bands[x], bands[x - 1] - .0005f) << x;
+        ASSERT_NEAR(bands[x], plain[x], .125f) << x;
+        // Night detail lives below the first band and stays smooth.
+        if (plain[x] < .12f) {
+            ASSERT_NEAR(bands[x], plain[x], .0005f) << x;
+        }
+    }
+    EXPECT_GE(*std::min_element(flat.begin(), flat.end()), 4.f / 255.f - .0005f);
 }
 
 TEST_F(HdrScene, EmissionBloomThresholdAndTonemapOnly) {
@@ -1015,6 +1091,162 @@ TEST_F(ShaderScene, MaterialLinearReferenceAndOcclusionBlend) {
     constexpr auto roof = std::to_array<float>({5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5});
     glUniformMatrix4fv(glGetUniformLocation(program, "u_surfaceHeights"), 1, GL_FALSE, roof.data());
     EXPECT_EQ(tile(1, 1, 1, 1), dry);
+    // #2750: snow settles on open, level props only, and hides bare metal and finish.
+    const auto readTarget = [&](GLenum buffer) {
+        glReadBuffer(buffer);
+        std::array<float, 4> result{};
+        glReadPixels(64, 64, 1, 1, GL_RGBA, GL_FLOAT, result.data());
+        glReadBuffer(GL_COLOR_ATTACHMENT2);
+        return result;
+    };
+    const auto bareSide = tile(0, 1, 0, 0);
+    glUniform1f(Uniform("u_snowCover"), 1);
+    EXPECT_EQ(tile(1, 1, 0, 0), dry) << "a roof keeps props bare";
+    glUniform4f(Uniform("u_surfaceRoof"), 0, 0, 0, 0);
+    EXPECT_EQ(tile(0, 1, 0, 0), bareSide) << "walls stay bare";
+    const auto metal = readTarget(GL_COLOR_ATTACHMENT3)[0];
+    EXPECT_GT(metal, 0.0f);
+    const auto snowy = tile(1, 1, 0, 0);
+    EXPECT_NEAR(snowy[0], .88f, 1e-3f);
+    EXPECT_NEAR(snowy[2], .96f, 1e-3f);
+    EXPECT_NEAR(snowy[3], .95f, 1e-3f);
+    EXPECT_NEAR(readTarget(GL_COLOR_ATTACHMENT3)[0], 0.0f, 1e-3f);
+    glUniform1f(Uniform("u_snowCover"), .25f);
+    const auto dusting = tile(1, 1, 0, 0);
+    EXPECT_GT(dusting[0], dry[0]);
+    EXPECT_LT(dusting[0], snowy[0]);
+    glUniform1f(Uniform("u_snowCover"), 0);
+    EXPECT_EQ(tile(1, 1, 0, 0), dry);
+    // Fire: char alone darkens and mattes, embers emit, and zero is untouched.
+    const auto unlit = readTarget(GL_COLOR_ATTACHMENT5);
+    glUniform4f(Uniform("u_propState"), 1, 0, 0, 0);
+    const auto charred = tile(1, 1, 0, 0);
+    EXPECT_LT(charred[0], .17f);
+    EXPECT_NEAR(charred[3], .95f, 1e-3f);
+    EXPECT_EQ(readTarget(GL_COLOR_ATTACHMENT5), unlit) << "cold char must not glow";
+    glUniform4f(Uniform("u_propState"), 1, 1, 0, 0);
+    tile(1, 1, 0, 0);
+    const auto glowing = readTarget(GL_COLOR_ATTACHMENT5);
+    EXPECT_GT(glowing[0], unlit[0] + .1f);
+    EXPECT_GT(glowing[0] - unlit[0], glowing[2] - unlit[2]) << "embers are red to orange";
+    glUniform4f(Uniform("u_propState"), 0, 0, .2f, .5f);
+    const auto grimy = tile(1, 1, 0, 0);
+    EXPECT_NEAR(grimy[0], dry[0] * .8f, 1e-3f);
+    EXPECT_NEAR(grimy[3], dry[3] + (1 - dry[3]) * .5f, 1e-3f);
+    glUniform4f(Uniform("u_propState"), 0, 0, 0, 0);
+    EXPECT_EQ(tile(1, 1, 0, 0), dry);
+    // Frozen water: ice is smooth, frost is pale; both need cold and open sky.
+    glUniform1f(Uniform("u_surfaceCold"), 1);
+    EXPECT_EQ(tile(1, 1, 0, 0), dry) << "a dry prop has nothing to freeze";
+    const auto ice = tile(1, 0, 1, 0);
+    EXPECT_LT(ice[3], .2f);
+    const auto frost = tile(1, 0, 0, 1);
+    EXPECT_GT(frost[2], dry[2] + .1f);
+    EXPECT_GT(frost[3], ice[3]);
+    glUniform4f(Uniform("u_surfaceRoof"), -1, -1, 2, 1);
+    glUniform1f(Uniform("u_surfaceCold"), 0);
+    const auto sheltered = tile(1, 0, 0, 1);
+    glUniform1f(Uniform("u_surfaceCold"), 1);
+    EXPECT_EQ(tile(1, 0, 0, 1), sheltered) << "no frost forms under a roof";
+    glUniform1f(Uniform("u_surfaceCold"), 0);
+    glUniform4f(Uniform("u_surfaceRoof"), 0, 0, 0, 0);
+    // Ground contact: soil climbs a wall at the terrain line and nowhere else.
+    GLuint soil = 0;
+    glGenTextures(1, &soil);
+    const auto ground = [&](float height) {
+        std::array<float, 64> texels{};
+        for (std::size_t at = 0; at < texels.size(); at += 4) {
+            texels[at] = .30f;
+            texels[at + 1] = .02f;
+            texels[at + 2] = .01f;
+            texels[at + 3] = height;
+        }
+        glActiveTexture(GL_TEXTURE14);
+        glBindTexture(GL_TEXTURE_2D, soil);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, 4, 4, 0, GL_RGBA, GL_FLOAT, texels.data());
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glActiveTexture(GL_TEXTURE0);
+    };
+    ground(.5f);
+    const auto wall = tile(0, 1, 0, 0);
+    glUniform4f(Uniform("u_groundContact"), 0, 0, 28, .2f);
+    const auto footed = tile(0, 1, 0, 0);
+    EXPECT_NEAR(footed[3], .92f, 1e-3f);
+    EXPECT_GT(footed[0], .2f);
+    EXPECT_LT(footed[0], .34f);
+    EXPECT_LT(footed[1], .03f);
+    const auto floor = tile(1, 1, 0, 0);
+    EXPECT_NEAR(floor[1], dry[1] + (footed[1] - dry[1]) * .15f, .01f) << "floors are walked clean";
+    // Each spot takes the soil and the terrain line under it, one metre apart.
+    // The patch repeats every four metres here, so x = 0.5 reads column 0 and
+    // x = -0.5 reads column 3.
+    const auto spots = [&](const std::array<float, 4>& west, const std::array<float, 4>& east) {
+        std::array<float, 64> texels{};
+        for (std::size_t at = 0; at < 16; ++at)
+            std::ranges::copy(at % 4 < 2 ? east : west, texels.begin() + at * 4);
+        glActiveTexture(GL_TEXTURE14);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 4, 4, GL_RGBA, GL_FLOAT, texels.data());
+        glActiveTexture(GL_TEXTURE0);
+        tile(0, 1, 0, 0);
+        std::array<std::array<float, 4>, 2> seen{};
+        glReadPixels(32, 64, 1, 1, GL_RGBA, GL_FLOAT, seen[0].data());
+        glReadPixels(96, 64, 1, 1, GL_RGBA, GL_FLOAT, seen[1].data());
+        return seen;
+    };
+    const auto soils = spots({.02f, .30f, .01f, .5f}, {.30f, .02f, .01f, .5f});
+    EXPECT_GT(soils[0][1], soils[0][0] * 5) << "the green soil under the west side";
+    EXPECT_GT(soils[1][0], soils[1][1] * 5) << "the red soil under the east side";
+    const auto step = spots({.30f, .02f, .01f, -3}, {.30f, .02f, .01f, .5f});
+    EXPECT_EQ(step[0], wall) << "the ground falls away under the west side";
+    EXPECT_GT(step[1][0], wall[0] + .02f);
+    ground(-3);
+    EXPECT_EQ(tile(0, 1, 0, 0), wall) << "no soil above the skirt";
+    ground(6);
+    EXPECT_EQ(tile(0, 1, 0, 0), wall) << "no soil in a cellar";
+    ground(.5f);
+    glUniform4f(Uniform("u_groundContact"), 100, 0, 28, .2f);
+    EXPECT_EQ(tile(0, 1, 0, 0), wall) << "the patch fades out with distance";
+    glUniform4f(Uniform("u_groundContact"), 0, 0, 28, 0);
+    EXPECT_EQ(tile(0, 1, 0, 0), wall);
+    glDeleteTextures(1, &soil);
+    // Close-up grain: tilts the normal, varies roughness, and shifts with the
+    // view only where it has depth. A negative layer leaves every output alone.
+    const auto smooth = readTarget(GL_COLOR_ATTACHMENT1);
+    GLuint grain = 0;
+    glGenTextures(1, &grain);
+    std::array<float, 64> relief{};
+    for (std::size_t at = 0; at < relief.size(); at += 4) {
+        relief[at] = 1; // leans along U
+        relief[at + 1] = .5f;
+        relief[at + 2] = static_cast<float>(at / 4 % 4) / 3; // roughness ramp along U
+        relief[at + 3] = 0;                                  // the deepest level
+    }
+    glActiveTexture(GL_TEXTURE15);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, grain);
+    glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA32F, 4, 4, 1, 0, GL_RGBA, GL_FLOAT, relief.data());
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glActiveTexture(GL_TEXTURE0);
+    glUniform4f(Uniform("u_grainDetail"), 0, .5f, .5f, .2f);
+    glUniform4f(Uniform("u_grainRelief"), 0, 0, 0, 0);
+    EXPECT_EQ(tile(0, 1, 0, 0), wall) << "faded grain is off";
+    glUniform4f(Uniform("u_grainRelief"), 0, 0, 0, 1);
+    const auto grained = tile(0, 1, 0, 0);
+    EXPECT_GT(std::abs(grained[3] - wall[3]), .005f);
+    EXPECT_EQ(grained[0], wall[0]) << "grain must not repaint the material";
+    EXPECT_GT(readTarget(GL_COLOR_ATTACHMENT1)[0], smooth[0] + .05f);
+    // Turn the view so the eye is in front of the wall, at a slant. The other
+    // way round it is behind the wall, where there is no parallax to see.
+    constexpr float c = .70710678f;
+    constexpr auto slant = std::to_array<float>({c, 0, c, 0, 1, 0, -c, 0, c});
+    glUniformMatrix3fv(Uniform("u_normalView"), 1, GL_FALSE, slant.data());
+    const auto flat = tile(0, 1, 0, 0);
+    glUniform4f(Uniform("u_grainRelief"), 0, .1f, 8, 1);
+    EXPECT_NE(tile(0, 1, 0, 0)[3], flat[3]) << "deep grain shifts with the view";
+    glUniformMatrix3fv(Uniform("u_normalView"), 1, GL_FALSE, identity3.data());
+    glUniform4f(Uniform("u_grainDetail"), -1, 0, 0, 0);
+    EXPECT_EQ(tile(0, 1, 0, 0), wall);
+    EXPECT_EQ(readTarget(GL_COLOR_ATTACHMENT1), smooth);
+    glDeleteTextures(1, &grain);
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
     ASSERT_FALSE(HasFatalFailure());
     ResetTargets();
@@ -1243,6 +1475,34 @@ TEST_F(ShaderScene, TerrainMaterialTransition) {
     ASSERT_EQ(glGetError(), GL_NO_ERROR);
     ASSERT_FALSE(HasFailure());
     Save("terrain-blend", pixels);
+    // Creature coat: the hair direction and strength reach the finish lane, and
+    // bare skin writes exactly what it did before.
+    const auto lane = [](GLenum attachment) {
+        std::array<float, 4> value{};
+        glReadBuffer(attachment);
+        glReadPixels(Size / 2, Size / 2, 1, 1, GL_RGBA, GL_FLOAT, value.data());
+        return value;
+    };
+    const auto bareNormal = lane(GL_COLOR_ATTACHMENT1);
+    const auto bareSurface = lane(GL_COLOR_ATTACHMENT5);
+    EXPECT_EQ(bareSurface[3], 0);
+    glUniform4f(Uniform("u_coat"), 0, -.6f, -.8f, .8f);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    const auto coatNormal = lane(GL_COLOR_ATTACHMENT1);
+    EXPECT_EQ(lane(GL_COLOR_ATTACHMENT5)[3], 2560 + 2 * 204);
+    EXPECT_EQ(coatNormal[0], bareNormal[0]);
+    EXPECT_EQ(coatNormal[1], bareNormal[1]);
+    // The axis across the hairs is world X here, which encodes to an edge centre.
+    EXPECT_NEAR(std::abs(coatNormal[2] - .5f), .5f, 1e-5f);
+    EXPECT_NEAR(coatNormal[3], .5f, 1e-5f);
+    glUniform4f(Uniform("u_coat"), 0, 0, -1, .8f);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    EXPECT_EQ(lane(GL_COLOR_ATTACHMENT5), bareSurface) << "hair end-on has no direction";
+    glUniform4f(Uniform("u_coat"), 0, 0, 0, 0);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    EXPECT_EQ(lane(GL_COLOR_ATTACHMENT1), bareNormal);
+    EXPECT_EQ(lane(GL_COLOR_ATTACHMENT5), bareSurface);
+    glReadBuffer(GL_COLOR_ATTACHMENT2);
     // Use the production terrain blend with the same dry reflectance on
     // adjacent faces. Only the orientation and water history change.
     glActiveTexture(GL_TEXTURE0);
@@ -1371,6 +1631,98 @@ TEST_F(ShaderScene, TerrainMaterialTransition) {
     ASSERT_FALSE(HasFatalFailure());
     ResetTargets();
     ComputeReadback();
+    ASSERT_FALSE(HasFatalFailure());
+    ResetTargets();
+    CreatureCoatHighlight();
+    ASSERT_FALSE(HasFatalFailure());
+    ResetTargets();
+    MetalFilmReflectance();
+}
+
+// Filmed metal follows the reference conductor interface, and a dielectric film
+// keeps the pearl response it has always had.
+void ShaderScene::MetalFilmReflectance() {
+    const auto lighting = Expand(Source("res/shaders/lighting_pass.frag"));
+    const auto declarations = lighting.find("const int COAT =");
+    const auto reader = lighting.find("void readFinish(");
+    ASSERT_NE(declarations, std::string::npos);
+    ASSERT_NE(reader, std::string::npos);
+    Kernel("#version 450 core\nvoid main() { gl_Position = vec4(gl_VertexID == 1 ? 3 : -1, "
+           "gl_VertexID == 2 ? 3 : -1, 0, 1); }",
+           "#version 450 core\nout vec3 color;\nconst float PI = 3.14159265359;\n"
+           "uniform float metal;\nuniform float cosine;\n" +
+               lighting.substr(declarations, reader - declarations) +
+               Helper(lighting, "vec3 filmReflectance(") +
+               "void main() { finish.layer = vec4(.8, 1.4, 420, 0);\n"
+               "color = filmReflectance(vec3(.5), cosine, metal); }",
+           1,
+           GL_RGB32F);
+    ASSERT_FALSE(HasFatalFailure());
+    using namespace Luminumbra::Rendering::SurfaceStateModel;
+    for (const float cosine : {1.f, .7f, .3f}) {
+        std::array<float, 3> color{};
+        glUniform1f(Uniform("cosine"), cosine);
+        glUniform1f(Uniform("metal"), 1);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glReadPixels(Size / 2, Size / 2, 1, 1, GL_RGB, GL_FLOAT, color.data());
+        MetalFilm film;
+        film.metallic = 1;
+        film.strength = .8f;
+        film.ior = 1.4f;
+        film.thickness_nm = 420;
+        const auto tint = Iridescence({}, film, cosine);
+        for (std::size_t i = 0; i < 3; ++i) {
+            EXPECT_NEAR(color[i], .5f * tint[i], 2e-3f);
+            EXPECT_LE(color[i], .5f) << "a metal film must not add light";
+        }
+        glUniform1f(Uniform("metal"), 0);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glReadPixels(Size / 2, Size / 2, 1, 1, GL_RGB, GL_FLOAT, color.data());
+        const float path = 840 * std::sqrt(1.4f * 1.4f - 1 + cosine * cosine);
+        constexpr std::array<float, 3> wavelengths{650, 530, 460};
+        for (std::size_t i = 0; i < 3; ++i)
+            EXPECT_NEAR(
+                color[i], .5f * (1 + .68f * std::cos(6.2831853f * path / wavelengths[i])), 2e-3f);
+    }
+    ASSERT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+// The lighting pass must read the lane the G-buffer writes, then stretch the
+// highlight across the hairs exactly as the reference distribution does.
+void ShaderScene::CreatureCoatHighlight() {
+    const auto lighting = Expand(Source("res/shaders/lighting_pass.frag"));
+    const auto declarations = lighting.find("const int COAT =");
+    const auto reader = lighting.find("void readFinish(");
+    ASSERT_NE(declarations, std::string::npos);
+    ASSERT_NE(reader, std::string::npos);
+    Kernel("#version 450 core\nvoid main() { gl_Position = vec4(gl_VertexID == 1 ? 3 : -1, "
+           "gl_VertexID == 2 ? 3 : -1, 0, 1); }",
+           "#version 450 core\nout vec3 color;\nconst float PI = 3.14159265359;\n"
+           "const mat4 u_inverseView = mat4(1);\n" +
+               Helper(lighting, "vec2 octWrap(") + Helper(lighting, "vec3 decode_octahedral(") +
+               lighting.substr(declarations, reader - declarations) +
+               Helper(lighting, "void readFinish(") + Helper(lighting, "float coatGGX(") + R"GLSL(
+void main() {
+    vec3 N = vec3(0, 0, 1);
+    readFinish(2968.0, vec2(1, .5), N);
+    vec3 across = vec3(.6, 0, .8), along = vec3(0, .6, .8);
+    color = vec3(coatGGX(N, across, .8, .25), coatGGX(N, along, .8, .25),
+                 float(finish.kind) + finish.layer.w * .5);
+}
+)GLSL",
+           1,
+           GL_RGB32F);
+    ASSERT_FALSE(HasFatalFailure());
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    std::array<float, 3> color{};
+    glReadPixels(Size / 2, Size / 2, 1, 1, GL_RGB, GL_FLOAT, color.data());
+    using namespace Luminumbra::Rendering::SurfaceStateModel;
+    const auto axes = Anisotropy({}, .5f, .8f);
+    EXPECT_NEAR(color[0], Distribution(axes, .6f, 0, .8f), .01f);
+    EXPECT_NEAR(color[1], Distribution(axes, 0, .6f, .8f), .01f);
+    EXPECT_GT(color[0], 4 * color[1]);
+    EXPECT_NEAR(color[2], 9.4f, 1e-4f);
+    ASSERT_EQ(glGetError(), GL_NO_ERROR);
 }
 
 void ShaderScene::ShrubLeafReflectanceCutoutAndScaledNormals() {
@@ -1433,6 +1785,8 @@ void ShaderScene::ShrubLeafReflectanceCutoutAndScaledNormals() {
                           reinterpret_cast<const void*>(3 * sizeof(float)));
     glVertexAttrib3f(1, 1, 1, 1);
     glVertexAttrib3f(7, 1, 1, 1);
+    glVertexAttrib4f(10, 0, 0, 0, 0); // an unbound vec4 would read one in w
+    glVertexAttrib4f(11, 0, 0, 0, 0);
     glGenFramebuffers(1, &framebuffer);
     glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
     glGenTextures(static_cast<GLsizei>(attachments.size()), attachments.data());

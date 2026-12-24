@@ -126,6 +126,10 @@ target_include_directories(waterfall_detect_test_support PUBLIC ../src ../src/lu
 target_link_libraries(waterfall_detect_test_support PUBLIC luminumbra_common)
 luminumbra_configure_first_party_target(waterfall_detect_test_support)
 
+add_executable(cave_dressing_test client/cave_dressing_test.cpp)
+target_link_libraries(cave_dressing_test PRIVATE gtest_main luminumbra_client)
+luminumbra_configure_first_party_target(cave_dressing_test)
+
 add_executable(atlas_features_test
     rendering/atlas_emission_test.cpp
     rendering/atlas_fall_test.cpp
@@ -1163,6 +1167,9 @@ add_test(NAME MotionThresholdRatchet COMMAND "${Python3_EXECUTABLE}" -I -B
 add_test(NAME TransparencyMotionPlan COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_CURRENT_SOURCE_DIR}/rendering/test_transparency_motion_plan.py")
 set_tests_properties(TransparencyMotionPlan PROPERTIES TIMEOUT 30)
+add_test(NAME WildlifeNormalPlayWiring COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/rendering/test_wildlife_normal_play_wiring.py")
+set_tests_properties(WildlifeNormalPlayWiring PROPERTIES LABELS "rendering;tools" TIMEOUT 30)
 add_test(NAME FoliageMotionWiring COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_CURRENT_SOURCE_DIR}/rendering/test_foliage_motion_wiring.py")
 set_tests_properties(FoliageMotionWiring PROPERTIES LABELS "rendering;tools" TIMEOUT 30)
@@ -1217,9 +1224,31 @@ target_link_libraries(sky_deck_metrics_test PRIVATE gtest_main)
 luminumbra_configure_first_party_target(sky_deck_metrics_test)
 
 # GL-free lighting and reference ray contracts.
+add_library(lighting_settings_test_support STATIC
+    ../src/luminumbra_client/rendering/LightingSettings.cpp)
+target_include_directories(lighting_settings_test_support PUBLIC ../src ../src/luminumbra_client)
+target_link_libraries(lighting_settings_test_support PUBLIC Luminumbra::ModuleContracts)
+luminumbra_configure_first_party_target(lighting_settings_test_support)
+
 add_executable(lighting_capabilities_test rendering/lighting_capabilities_test.cpp)
 target_link_libraries(lighting_capabilities_test PRIVATE gtest_main luminumbra_hybrid_lighting)
 luminumbra_configure_first_party_target(lighting_capabilities_test)
+
+add_executable(lighting_settings_test rendering/lighting_settings_test.cpp)
+target_link_libraries(lighting_settings_test PRIVATE gtest_main lighting_settings_test_support luminumbra_hybrid_lighting)
+luminumbra_configure_first_party_target(lighting_settings_test)
+
+add_executable(lighting_runtime_test
+    rendering/lighting_runtime_test.cpp
+    ../src/luminumbra_client/rendering/LightingReport.cpp
+    ../src/luminumbra_client/rendering/LightingRuntime.cpp)
+target_link_libraries(lighting_runtime_test PRIVATE
+    gtest_main lighting_settings_test_support luminumbra_hybrid_lighting luminumbra_look_model glm::glm)
+luminumbra_configure_first_party_target(lighting_runtime_test)
+
+add_executable(light_and_effect_submission_test rendering/light_and_effect_submission_test.cpp)
+target_link_libraries(light_and_effect_submission_test PRIVATE gtest_main Luminumbra::ModuleContracts)
+luminumbra_configure_first_party_target(light_and_effect_submission_test)
 
 add_executable(dlss_ray_reconstruction_test rendering/dlss_ray_reconstruction_test.cpp)
 target_compile_definitions(dlss_ray_reconstruction_test PRIVATE
@@ -1433,6 +1462,10 @@ add_executable(prop_feedback_test
     audio/prop_audio_test.cpp
     audio/prop_fire_feedback_test.cpp
     rendering/prop_surface_test.cpp
+    rendering/surface_state_model_test.cpp
+    rendering/ground_patch_test.cpp
+    rendering/grain_tiles_test.cpp
+    rendering/creature_coat_test.cpp
     ../src/luminumbra_client/audio/PropAudioDrive.cpp
     ../src/luminumbra_common/world/WorldClock.cpp
     ../src/luminumbra_common/world/ActiveRegionLedger.cpp)
@@ -1442,7 +1475,8 @@ luminumbra_configure_first_party_target(prop_feedback_test)
 
 add_executable(frame_audio_state_test audio/frame_audio_state_test.cpp)
 target_include_directories(frame_audio_state_test PRIVATE ../include ../src ../src/luminumbra_client)
-target_link_libraries(frame_audio_state_test PRIVATE gtest_main prop_audio_test_support glm::glm entt)
+target_link_libraries(frame_audio_state_test PRIVATE
+    gtest_main prop_audio_test_support glm::glm entt nlohmann_json)
 luminumbra_configure_first_party_target(frame_audio_state_test)
 add_test(NAME FrameAudioOwnershipContract COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/test/tools/test_frame_audio_state_contract.py")
@@ -4057,6 +4091,7 @@ add_test(NAME TemporalMontagesPython COMMAND "${Python3_EXECUTABLE}" -I -B
 set_tests_properties(TemporalMontagesPython PROPERTIES LABELS "tools" TIMEOUT 60)
 
 set(LUMINUMBRA_GTEST_TARGETS
+    cave_dressing_test
     atlas_features_test
     inspector_registry_test
     local_capture_test
@@ -4106,6 +4141,9 @@ set(LUMINUMBRA_GTEST_TARGETS
     rendering_defaults_test
     look_model_test
     lighting_capabilities_test
+    lighting_settings_test
+    lighting_runtime_test
+    light_and_effect_submission_test
     dlss_ray_reconstruction_test
     rhi_acceleration_structure_test
     hybrid_rt_shadows_test

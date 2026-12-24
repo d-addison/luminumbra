@@ -20,7 +20,8 @@ public:
                     bool visible,
                     bool sceneCapture,
                     const std::shared_ptr<const Rendering::StaticDrawSnapshot>& placed);
-    void Submit(Rendering::RenderPipeline& renderer,
+    // True when the world draws reached the renderer.
+    bool Submit(Rendering::RenderPipeline& renderer,
                 const Rendering::Camera& camera,
                 std::shared_ptr<const Rendering::StaticDrawSnapshot> current,
                 std::shared_ptr<const Rendering::StaticDrawSnapshot> world = {});

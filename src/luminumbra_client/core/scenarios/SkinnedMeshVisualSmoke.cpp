@@ -4,6 +4,7 @@
 
 #include <glad/glad.h>
 
+#include "app/WildlifeLibrary.h"
 #include "core/Log.h"
 #include "core/RuntimeScenarioHarness.h"
 #include "core/scenarios/ScenarioCommon.h"
@@ -312,6 +313,9 @@ SkinnedMeshVisualTarget SpawnSkinnedMeshVisualEntity(Luminumbra::world::GameSess
             mesh_component.tintR = sp.base_color[0];
             mesh_component.tintG = sp.base_color[1];
             mesh_component.tintB = sp.base_color[2];
+            const auto coat = Luminumbra::Client::WildlifeCoat(root_dir, sp.id);
+            mesh_component.coatStrength = coat.strength;
+            mesh_component.coatLay = coat.lay;
         }
         auto& player = registry.emplace<anim::AnimationPlayerComponent>(entity);
         player.skeleton = use_skeleton;

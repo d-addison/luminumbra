@@ -181,6 +181,7 @@ uniform int u_strikeLightCount;
 uniform float u_caveAmbientOcclusion;  // master gate: 0 = OFF (C++ sets the shipping default to 1)
 uniform float u_caveSkyMaxDist;        // metres of upward ray to probe
 uniform int   u_caveSkySteps;          // march samples
+uniform vec3 u_ambientLook = vec3(1.0); // requested ambient tint and shadow fill
 uniform float u_caveAmbientFloor;      // residual ambient deep inside (0..1)
 uniform float u_caveThickness;         // m: occluder depth band
 uniform mat4  u_projection;            // view -> clip, to step the ray in screen space
@@ -496,7 +497,7 @@ vec3 TriPlanar(vec3 worldPos, vec3 normal, sampler2DArray texArray, float layer,
 }
 
 // StaticFinishKind. Legacy draws never reinterpret normal.ba or authored RGB.
-const int COAT = 2, PEARL = 3, SHEEN = 4, THIN = 5, BRUSHED = 7, SUBSURFACE = 8;
+const int COAT = 2, PEARL = 3, SHEEN = 4, THIN = 5, BRUSHED = 7, SUBSURFACE = 8, COATED = 9;
 struct KitFinish {
     int kind;
     float f0;
@@ -506,7 +507,7 @@ KitFinish finish = KitFinish(0, .04, vec4(0.0));
 
 void readFinish(float tag, vec2 packedBytes, vec3 normal) {
     uint code = uint(round(tag));
-    // Subsurface occupies even binary16 tags 2048..2558.
+    // Subsurface and creature coats occupy even binary16 tags 2048..3070.
     if (code >= 2048u) code = 2048u + ((code - 2048u) >> 1);
     finish.kind = int(code >> 8);
     uvec2 bytes = uvec2(round(packedBytes * 255.0));
@@ -527,16 +528,26 @@ void readFinish(float tag, vec2 packedBytes, vec3 normal) {
         vec3 axis = mat3(u_inverseView) * decode_octahedral(packedBytes);
         finish.layer.xyz = normalize(axis - normal * dot(normal, axis));
         finish.layer.w = float(bits & 255u) / 255.0;
+    } else if (finish.kind == COATED) {
+        vec3 axis = mat3(u_inverseView) * decode_octahedral(packedBytes);
+        finish.layer.xyz = normalize(axis - normal * dot(normal, axis));
+        finish.layer.w = float(bits & 255u) / 255.0;
+        finish.f0 = .04;
     }
 }
 
 // Approximate the round trip through a single film at three wavelengths.
 // Snell's law shortens the optical path as the angle increases.
-vec3 filmReflectance(vec3 base, float cosine) {
+// Metal keeps its own colour between the interference dips and never gains energy
+// (Iridescence in SurfaceDetail.h). A dielectric film brightens and dims.
+vec3 filmReflectance(vec3 base, float cosine, float metallic) {
     float n = finish.layer.y;
     float path = 2.0 * finish.layer.z * sqrt(n * n - 1.0 + cosine * cosine);
     vec3 phase = (2.0 * PI * path) / vec3(650.0, 530.0, 460.0);
-    return base * (1.0 + .85 * finish.layer.x * cos(phase));
+    vec3 cycles = fract(path / vec3(650.0, 530.0, 460.0));
+    vec3 dips = smoothstep(0.0, 1.0, 2.0 * min(cycles, 1.0 - cycles));
+    return base * mix(1.0 + .85 * finish.layer.x * cos(phase),
+                      1.0 - .85 * finish.layer.x * dips, metallic);
 }
 
 // The legacy denominator floor clips smooth reflections. For admitted finishes
@@ -553,6 +564,20 @@ float brushGGX(vec3 N, vec3 H, float nh, float alpha) {
     vec3 h = vec3(dot(H,T) / at, dot(H,cross(N,T)) / alpha, nh);
     float d = max(dot(h,h), 1e-6);
     return 1.0 / (PI * at * alpha * d * d);
+}
+
+// Hairs and barbs scatter light in a cone around their length, so the highlight
+// runs across them. Widening one axis and tightening the other keeps the energy.
+// Mirrors Anisotropy and Distribution in SurfaceDetail.h.
+float coatGGX(vec3 N, vec3 H, float nh, float alpha) {
+    float roughness = sqrt(alpha);
+    float wide = min(1.0, roughness * (1.0 + finish.layer.w));
+    float narrow = roughness * (roughness / wide);
+    vec3 T = finish.layer.xyz;
+    float at = max(.001, wide * wide), ab = max(.001, narrow * narrow);
+    vec3 h = vec3(dot(H,T) / at, dot(H,cross(N,T)) / ab, nh);
+    float d = max(1.0, dot(h,h));
+    return 1.0 / (PI * at * ab * d * d);
 }
 
 float sheenCoverage(float nv) {
@@ -596,9 +621,10 @@ vec3 finishLight(vec3 L, vec3 V, vec3 N, vec3 F0, vec3 albedo, float metallic,
     vec3 H = normalize(V+L);
     float nh = clamp(dot(N,H),0.0,1.0);
     float hv = clamp(dot(H,V),0.0,1.0);
-    float D = finish.kind == BRUSHED ? brushGGX(N,H,nh,sqrt(a2)) : smoothGGX(nh,a2);
+    float D = finish.kind == BRUSHED ? brushGGX(N,H,nh,sqrt(a2))
+            : finish.kind == COATED ? coatGGX(N,H,nh,sqrt(a2)) : smoothGGX(nh,a2);
     float denom = max(4.0 * nv * nl, .0001);
-    vec3 F = fresnelSchlick(hv, finish.kind == PEARL ? filmReflectance(F0,hv) : F0);
+    vec3 F = fresnelSchlick(hv, finish.kind == PEARL ? filmReflectance(F0,hv,metallic) : F0);
     vec3 specular = D * GeometrySmith(nv,nl,k) * F / denom;
     vec3 diffuse = (1.0 - F) * (1.0 - metallic) * albedo / PI;
     if (finish.kind == COAT) {
@@ -865,7 +891,7 @@ void main() {
     bool isFarSurface = matData.g < 0.0;
     float materialAO = isFarSurface ? -matData.g - 1.0 : matData.g;
     float ao = u_staticStudio != 0 ? 1.0 : texture(u_ssao, TexCoords).r;
-    if (authored) ao *= clamp(materialAO, 0.0, 1.0);
+    if (authored && finish.kind != COATED) ao *= clamp(materialAO, 0.0, 1.0);
 
     // Transform to world space
     vec3 FragPos = vec3(u_inverseView * vec4(viewPos, 1.0));
@@ -881,7 +907,7 @@ void main() {
     // albedo, fully rough) by the render-only cover scalar, BEFORE F0/roughness
     // derive from them. u_snowCover == 0 (the default) touches nothing:
     // byte-identical. The far-water sheet (200) keeps its authored look.
-    if (!authored && u_snowCover > 0.001 && MaterialID != 200u) {
+    if ((!authored || finish.kind == COATED) && u_snowCover > 0.001 && MaterialID != 200u) {
         float snowAmt = localSnowCover(u_snowCover, FragPos, Normal.y);
         Albedo = mix(Albedo, vec3(0.88, 0.91, 0.96), snowAmt);
         Roughness = mix(Roughness, 0.95, snowAmt);
@@ -1187,7 +1213,7 @@ void main() {
     }
     if (u_studioReflections != 0)
         incident += Metallic * studioRadiance(reflection, width);
-    vec3 baseF0 = finish.kind == PEARL ? filmReflectance(F0,NdotV_amb) : F0;
+    vec3 baseF0 = finish.kind == PEARL ? filmReflectance(F0,NdotV_amb,Metallic) : F0;
     vec3 ambientSpecular = environmentBrdf(NdotV_amb,baseF0,width) * incident;
     if (finish.kind != 0) {
         if (finish.kind == COAT) {
@@ -1225,6 +1251,7 @@ void main() {
     // Diffuse keeps its AO. Indirect specular uses view-dependent occlusion.
     ambientSpecular *= specularOcclusion(NdotV_amb, ao, Roughness);
     vec3 ambient = (ambientDiffuse * ao + ambientSpecular) * skyVis;
+    ambient *= u_ambientLook;
 
     // EMISSIVE GAMEPLAY MARKERS: PlantProcgenPass beacons (creatures/foragers/food/
     // nest/crystals) pack a per-fragment emissive strength into gNormalMaterial.b
