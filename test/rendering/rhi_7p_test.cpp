@@ -1,5 +1,6 @@
 #include "../performance/shieldrt_gl_harness.h"
 #include "../support/UniqueTempPath.h"
+#include "pass_resource_probe.h"
 #include "rendering/Camera.h"
 #include "rendering/DiagnosticDrawTable.h"
 #include "rendering/GBufferTargets.h"
@@ -81,6 +82,7 @@ struct ParticleScene {
     ParticlePass pass;
     Camera camera;
     RenderContext ctx;
+    Luminumbra::Rendering::RenderResourceRegistry fixture_resources;
     const std::vector<PointLight> lights;
     const std::vector<glm::mat4> matrices =
         std::vector<glm::mat4>(4, glm::scale(glm::mat4(1), glm::vec3(.01f)));
@@ -97,7 +99,8 @@ struct ParticleScene {
         glDepthRange(.5, .5);
         glCreateFramebuffers(1, &fbo);
         ctx.screen_width = ctx.screen_height = 128;
-        ctx.lit_scene = FboHandle{fbo};
+        ctx.registry = &fixture_resources;
+        ctx.fullscreen.scene.target = RenderProbe::Target(ctx, fbo);
         ctx.point_lights = &lights;
         ctx.sky_ambient_color = glm::vec3(1);
         ctx.sun.direction = {0, -1, 0};
@@ -131,7 +134,7 @@ struct ParticleScene {
         allocate(depth, GL_DEPTH_COMPONENT32F);
         allocate(sample, GL_DEPTH_COMPONENT32F);
         glClearTexImage(sample, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
-        ctx.gbuffer_depth = TextureHandle{sample};
+        ctx.fullscreen.sampled_depth = RenderProbe::Texture(ctx, "gbuffer_depth", sample);
         glNamedFramebufferTexture(fbo, GL_COLOR_ATTACHMENT0, color, 0);
         glNamedFramebufferTexture(fbo, GL_DEPTH_ATTACHMENT, depth, 0);
         ASSERT_EQ(glCheckNamedFramebufferStatus(fbo, GL_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
@@ -277,9 +280,9 @@ struct ParticleScene {
         glClearTexImage(normal, 0, GL_RGBA, GL_FLOAT, facing.data());
         glClearTexImage(albedo, 0, GL_RGBA, GL_FLOAT, surface.data());
         ctx.sun.intensity = 1;
-        ctx.shadow_depth_array = TextureHandle{shadows};
-        ctx.gbuffer_normal = TextureHandle{normal};
-        ctx.gbuffer_albedo = TextureHandle{albedo};
+        ctx.shadow_depth_array = RenderProbe::Array(*ctx.registry, "shadow_depth_array", shadows);
+        ctx.gbuffer_normal = RenderProbe::Texture(ctx, "gbuffer_normal", normal);
+        ctx.gbuffer_albedo = RenderProbe::Texture(ctx, "gbuffer_albedo", albedo);
         ctx.light_space_matrices = &matrices;
         ctx.cascade_splits = {4, 16, 64, 512};
         ctx.gbuffer_inverse_projection = glm::mat4(1);
@@ -317,8 +320,9 @@ TEST(RhiMigration, ParticleModesAndDepth) {
         DiagnosticDrawTable table;
         GBufferDiagnosticCapture diagnostic(deferred, table, &forward);
         GBuffer base{};
-        base.fbo_id = scene.fbo;
-        base.position_texture = scene.color;
+        base.owner = scene.ctx.registry;
+        base.target = scene.ctx.fullscreen.scene.target;
+        base.images[0] = RenderProbe::Texture(scene.ctx, "base", scene.color);
         ASSERT_TRUE(diagnostic.attach(base, {scene.side, scene.side}));
         diagnostic.detach();
         scene.frame("diagnostic", true, true, false);
@@ -374,10 +378,12 @@ TEST(RhiMigration, ParticleModesAndDepth) {
 TEST(ParticleDraw, ForwardInputsPreserveTheScheduledFullscreenQuad) {
     RenderResourceRegistry registry;
     RenderContext fullscreen;
-    fullscreen.screen_quad_vao = 7;
+    fullscreen.registry = &registry;
+    fullscreen.fullscreen.quad = RenderProbe::Quad(fullscreen, 7);
     const auto original = Rhi::draw_inputs(fullscreen, registry).shared.quad;
     ASSERT_TRUE(original);
-    const RenderContext forward;
+    RenderContext forward;
+    forward.registry = &registry;
     EXPECT_FALSE(Rhi::draw_inputs(forward, registry).shared.quad);
     EXPECT_EQ(Rhi::draw_inputs(fullscreen, registry).shared.quad, original);
 }
@@ -389,7 +395,7 @@ TEST(ParticleDraw, RefusesFeedbackStaleGenerationsAndInvalidRangesBeforeBinding)
                              luminumbra_shieldrt::GlString(GL_VERSION));
     BillboardProbe probe;
     ParticleScene scene(capture);
-    RenderResourceRegistry registry;
+    auto& registry = scene.fixture_resources;
     Rhi::ParticleBuffers buffers;
     buffers.init();
     const auto inputs = Rhi::draw_inputs(scene.ctx, registry);
@@ -435,7 +441,8 @@ TEST(ParticleDraw, RefusesFeedbackStaleGenerationsAndInvalidRangesBeforeBinding)
     ++resized.extent.width;
     reject(resized);
     auto feedback = command;
-    scene.ctx.lit_scene_color = TextureHandle{scene.color};
+    scene.ctx.fullscreen.scene.color =
+        RenderProbe::Texture(scene.ctx, "lit_scene_color", scene.color);
     feedback.textures[0].texture = Rhi::draw_inputs(scene.ctx, registry).shared.scene.color;
     ASSERT_TRUE(feedback.textures[0].texture);
     reject(feedback);

@@ -61,6 +61,9 @@ struct GraphicsPresetRecommendation {
 // A generic or unlisted GPU may still provide native timings.
 [[nodiscard]] bool IsSoftwareGlRenderer(std::string_view vendor, std::string_view renderer);
 
+// Shared tier thresholds for detection and capability resolution.
+[[nodiscard]] GraphicsPreset GraphicsVramCeiling(std::uint64_t bytes);
+
 // Pure, locale-independent classification. All three identity fields are required.
 // Only approved models with known vendor/driver decorations may exceed Low;
 // unlisted mobile, OEM and other model variants always fall back to Low.

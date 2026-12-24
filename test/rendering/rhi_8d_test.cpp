@@ -1,3 +1,4 @@
+#include "pass_resource_probe.h"
 #include "rendering/DiagnosticContributions.h"
 #include "rendering/GBufferTargets.h"
 #include "rendering/RenderResourceRegistry.h"
@@ -68,7 +69,7 @@ record_ids(DiagnosticScene& scene, const DiagnosticTargets& targets, const std::
 }
 
 void record_buffers(DiagnosticScene& scene, const GBuffer& gb, const std::string& label) {
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gb.fbo_id);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, RenderProbe::Framebuffer(gb));
     const auto n = static_cast<unsigned>(DiagnosticScene::state(GL_MAX_DRAW_BUFFERS));
     std::vector<GLint> buffers(n);
     for (unsigned i = 0; i < n; ++i) {
@@ -94,8 +95,8 @@ TEST(RhiMigration, IdentityAttachmentRollback) {
     RenderResourceRegistry resources;
     GBuffer gb;
     CreateGBufferTargets(gb, resources, size.width, size.height);
-    ASSERT_NE(gb.fbo_id, 0u);
-    glBindFramebuffer(GL_FRAMEBUFFER, gb.fbo_id);
+    ASSERT_NE(RenderProbe::Framebuffer(gb), 0u);
+    glBindFramebuffer(GL_FRAMEBUFFER, RenderProbe::Framebuffer(gb));
     glDrawBuffer(GL_COLOR_ATTACHMENT0);
     glColorMaski(6, GL_TRUE, GL_FALSE, GL_TRUE, GL_FALSE);
     DiagnosticTargets deferred, forward;
@@ -119,14 +120,14 @@ TEST(RhiMigration, IdentityAttachmentRollback) {
                                    .shader_variant = "opaque",
                                    .lod = 2,
                                    .provenance = DiagnosticProvenance::Mesh});
-            scene.draw(gb.fbo_id, size.width, size.height, *variant);
+            scene.draw(RenderProbe::Framebuffer(gb), size.width, size.height, *variant);
             capture.clear_current_identity();
-            scene.draw(gb.fbo_id, 2, size.height, *variant);
+            scene.draw(RenderProbe::Framebuffer(gb), 2, size.height, *variant);
             auto* zero = capture.variant(scene.shader.get(), false, {}, true);
             ASSERT_NE(zero, scene.shader.get());
             glEnable(GL_SCISSOR_TEST);
             glScissor(2, 0, 1, static_cast<GLsizei>(size.height));
-            scene.draw(gb.fbo_id, size.width, size.height, *zero);
+            scene.draw(RenderProbe::Framebuffer(gb), size.width, size.height, *zero);
             glDisable(GL_SCISSOR_TEST);
         }
         ASSERT_TRUE(capture.complete());
@@ -146,7 +147,7 @@ TEST(RhiMigration, IdentityAttachmentRollback) {
                            .shader_variant = "water",
                            .pass = DiagnosticPass::Forward,
                            .provenance = DiagnosticProvenance::Mesh});
-            scene.draw(gb.fbo_id, 5, size.height, *variant);
+            scene.draw(RenderProbe::Framebuffer(gb), 5, size.height, *variant);
             glPixelStorei(GL_PACK_SKIP_ROWS, 2);
             glPixelStorei(GL_PACK_SWAP_BYTES, 1);
         }
@@ -188,10 +189,11 @@ TEST(RhiMigration, IdentityAttachmentRollback) {
         capture.detach();
         ASSERT_TRUE(capture.complete());
         const AttachmentFault fault(AttachmentFault::Failure::Incomplete);
-        EXPECT_FALSE(capture.attach_forward(gb.fbo_id, gb.position_texture, size));
+        EXPECT_FALSE(capture.attach_forward(
+            RenderProbe::Framebuffer(gb), RenderProbe::Name(gb, gb.position()), size));
         EXPECT_FALSE(capture.complete()) << "failed forward attach";
         EXPECT_TRUE(capture.attachment_failed());
-        EXPECT_EQ(AttachmentFault::failed_target, gb.fbo_id);
+        EXPECT_EQ(AttachmentFault::failed_target, RenderProbe::Framebuffer(gb));
     }
     record_buffers(scene, gb, "rollback-buffers");
     glBindTextureUnit(3, old);

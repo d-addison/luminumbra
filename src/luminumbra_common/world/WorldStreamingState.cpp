@@ -77,6 +77,16 @@ void WorldStreamingState::clear() {
     m_chunks.clear();
 }
 
+void WorldStreamingState::replace_with(WorldStreamingState& staged) {
+    if (&staged == this)
+        return;
+    const std::scoped_lock lock(m_chunks_mutex, staged.m_chunks_mutex);
+    for (const auto& entry : m_chunks)
+        entry.second->invalidate_near_terrain_snapshot();
+    m_chunks.swap(staged.m_chunks);
+    staged.m_chunks.clear();
+}
+
 bool WorldStreamingState::contains_chunk(ChunkID id) const {
     LUMIN_PROFILE_LOCK(
         std::shared_lock<std::shared_mutex>, lock, m_chunks_mutex, "World chunks lock wait");

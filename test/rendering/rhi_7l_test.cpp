@@ -1,3 +1,4 @@
+#include "pass_resource_probe.h"
 #include "rendering/passes/GroundDecalPass.h"
 #include "rhi_7nl_gbuffer.h"
 
@@ -43,9 +44,9 @@ void check_samples(const MigrationGBuffer& scene, const std::string& label, unsi
         glActiveTexture(unit);
         return static_cast<GLuint>(MigrationGBuffer::state(GL_TEXTURE_BINDING_2D));
     };
-    EXPECT_EQ(bound(GL_TEXTURE0), scene.target.position_texture);
+    EXPECT_EQ(bound(GL_TEXTURE0), RenderProbe::Name(scene.target, scene.target.position()));
     const auto texture = bound(GL_TEXTURE1);
-    EXPECT_EQ(bound(GL_TEXTURE2), scene.target.depth_texture);
+    EXPECT_EQ(bound(GL_TEXTURE2), RenderProbe::DepthImage(scene.target));
     ASSERT_NE(texture, 0u);
     GLint width = 0, height = 0, format = 0;
     glGetTextureLevelParameteriv(texture, 0, GL_TEXTURE_WIDTH, &width);
@@ -68,7 +69,7 @@ void check_samples(const MigrationGBuffer& scene, const std::string& label, unsi
 
 void mirrors(MigrationCapture& output, bool ladder, unsigned& draws) {
     MigrationGBuffer scene(output, ladder);
-    ASSERT_NE(scene.target.fbo_id, 0u);
+    ASSERT_NE(RenderProbe::Framebuffer(scene.target), 0u);
     scene.camera.Position = {5, 0, -5};
     GroundDecalPass pass;
     pass.init_shader(LUMINUMBRA_SOURCE_ROOT);
@@ -92,7 +93,7 @@ void mirrors(MigrationCapture& output, bool ladder, unsigned& draws) {
             const bool active = cells != 0;
             EXPECT_EQ(pass.active(), active);
             scene.reset(true, diagnostics);
-            glTextureSubImage2D(scene.target.position_texture,
+            glTextureSubImage2D(RenderProbe::Name(scene.target, scene.target.position()),
                                 0,
                                 0,
                                 0,
@@ -101,7 +102,7 @@ void mirrors(MigrationCapture& output, bool ladder, unsigned& draws) {
                                 GL_RGB,
                                 GL_FLOAT,
                                 position.data());
-            glTextureSubImage2D(scene.target.depth_texture,
+            glTextureSubImage2D(RenderProbe::DepthImage(scene.target),
                                 0,
                                 0,
                                 0,
@@ -178,7 +179,7 @@ void mirrors(MigrationCapture& output, bool ladder, unsigned& draws) {
     pass.update_scent(trails(2, false));
     EXPECT_EQ(render("reenabled", 2, false), original);
     scene.ctx.frozen_replay = true;
-    scene.ctx.registry = nullptr;
+    scene.ctx.gbuffer_fbo = {};
     auto shipping = render("replay", 2, false, false);
     shipping.surface = original.surface;
     shipping.forward = original.forward;

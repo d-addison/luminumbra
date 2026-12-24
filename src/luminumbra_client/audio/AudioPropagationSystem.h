@@ -1,5 +1,6 @@
 #pragma once
 #include "MiniaudioManager.h"
+#include "ThunderPropagation.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include <array>
 #include <atomic>
@@ -47,20 +48,12 @@ public:
                                                 float max_distance = 100.0f,
                                                 int max_reflections = 5);
 
-    // THIN thunder cue for a lightning strike (regression review). A strike
-    // is a deterministic SIM world event; thunder is the delayed positional one-shot
-    // it cues. This is a LIGHTWEIGHT additive hook (NOT new propagation machinery):
-    // it returns the speed-of-sound delay (distance / speed_of_sound, the physically
-    // correct flash-to-bang gap) and a distance attenuation for the strike, reusing
-    // the existing direct-path geometry + the m_settings.speed_of_sound. The caller
-    // schedules an IAudioManager::PlayOneShot at delay_seconds. The visual lightning
-    // gate does NOT depend on this : it is a pure audio convenience.
-    struct ThunderCue {
-        float delay_seconds = 0.0f;     // distance / speed_of_sound (flash-to-bang)
-        float distance = 0.0f;          // metres source->listener
-        float volume_multiplier = 1.0f; // [0,1] distance/absorption attenuation
-    };
-    ThunderCue ComputeThunderCue(const glm::vec3& strike_position, const glm::vec3& listener) const;
+    // Listener-local snapshot. Without materials the direct path still includes air loss.
+    using ThunderCue = Audio::ThunderCue;
+    [[nodiscard]] ThunderCue
+    ComputeThunderCue(const glm::vec3& strike_position,
+                      const glm::vec3& listener,
+                      const Audio::AcousticMaterialTable& materials = {}) const;
 
     //  (AU1): atmosphere AMBIENCE bed on the propagation system. Wind/rain
     // ambience are non-positional weather beds (they envelop the listener), so this
@@ -83,7 +76,7 @@ public:
 
     // distance-attenuated waterfall ROAR. A waterfall is a fixed
     // world site (WaterfallDetect); the roar is the positional ambient loop the
-    // listener hears from it. Like ComputeThunderCue this is a LIGHTWEIGHT
+    // listener hears from it. This is a LIGHTWEIGHT
     // additive hook (NOT new propagation machinery): given the fall's crest
     // position, its drop height (louder, deeper falls roar more) and the
     // listener, it returns a distance-attenuated loop volume + a low-pass /
@@ -135,7 +128,7 @@ public:
         int max_ray_samples = 64;
         int max_reflection_depth = 5;
         float min_reflection_energy = 0.01f;
-        float speed_of_sound = 343.0f; // m/s
+        float speed_of_sound = Audio::kThunderSpeedOfSound; // m/s
         bool enable_diffraction = true;
         bool enable_scattering = false;
         float computation_budget_ms = 2.0f; // Max time per frame

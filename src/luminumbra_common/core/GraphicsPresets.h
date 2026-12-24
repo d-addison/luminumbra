@@ -107,7 +107,38 @@ struct GraphicsDetectionMetadata {
 [[nodiscard]] bool operator==(const GraphicsDetectionMetadata& left,
                               const GraphicsDetectionMetadata& right);
 
+enum class GraphicsBackend {
+    Gl,
+    Vulkan
+};
+
+enum class GraphicsUpscaler {
+    Off,
+    Fsr,
+    Dlss
+};
+
+enum class RayTracingTier {
+    Off,
+    Reduced,
+    Full
+};
+
+// Independent preferences survive preset changes, including automatic detection.
+struct GraphicsFeatures {
+    GraphicsBackend backend = GraphicsBackend::Gl;
+    GraphicsUpscaler upscaler = GraphicsUpscaler::Off;
+    RayTracingTier ray_tracing = RayTracingTier::Off;
+    bool hdr = false;
+    bool mesh_shaders = false;
+    bool temporal_aa = true;
+    double shadow_distance_m = 250.0;
+    bool operator==(const GraphicsFeatures&) const = default;
+};
+
 struct GraphicsSettings {
+    GraphicsFeatures features;
+    std::string last_verified_fingerprint;
     GraphicsOverrides overrides;
     GraphicsDetectionMetadata detection;
     // Unselected/legacy settings retain revision 2. Explicit selections use the current

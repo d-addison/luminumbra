@@ -1820,8 +1820,7 @@ FoliagePass::execute(const RenderContext& ctx, const Camera& camera, const Calle
         return 0;
     }
 
-    if ((!ctx.lit_scene.id && !ctx.fullscreen.scene.target) || !ctx.screen_width ||
-        !ctx.screen_height) {
+    if (!ctx.fullscreen.scene.target || !ctx.screen_width || !ctx.screen_height) {
         return 0;
     }
 

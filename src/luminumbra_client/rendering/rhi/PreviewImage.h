@@ -2,6 +2,8 @@
 
 #include "../RenderResourceRegistry.h"
 
+#include <memory>
+
 namespace Luminumbra::Rendering {
 class RenderPipeline;
 
@@ -19,6 +21,8 @@ class PreviewImage {
 public:
     explicit PreviewImage(PreviewUse use)
         : m_use(use) {}
+    PreviewImage(const PreviewImage&) = delete;
+    PreviewImage& operator=(const PreviewImage&) = delete;
     bool ensure(int width, int height);
     void reset();
     int width() const {
@@ -28,10 +32,10 @@ public:
         return m_height;
     }
     TextureHandle texture() const {
-        return m_resources.texture("color");
+        return m_resources->texture("color");
     }
     const RenderResourceRegistry& resources() const {
-        return m_resources;
+        return *m_resources;
     }
 
     bool upload_rgb(std::span<const unsigned char> pixels);
@@ -41,7 +45,8 @@ public:
 private:
     PreviewUse m_use;
     int m_width = 0, m_height = 0;
-    RenderResourceRegistry m_resources;
+    std::shared_ptr<RenderResourceRegistry> m_resources =
+        std::make_shared<RenderResourceRegistry>();
 };
 
 } // namespace Rhi

@@ -37,6 +37,11 @@ private:
 
 [[nodiscard]] std::vector<InspectedUniform> inspect_uniforms(ProgramHandle program);
 
+// Report-time constants are read from the requested linked generation only.
+// The output must exactly match a vec3 or column-major mat4.
+[[nodiscard]] bool
+inspect_constant(ProgramHandle program, const char* name, std::span<float> output);
+
 struct Extent;
 // Interactive photos alone discard stale errors before inspecting the back buffer.
 [[nodiscard]] bool read_photo_pixels(Extent extent, std::span<unsigned char> destination);

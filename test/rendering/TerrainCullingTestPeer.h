@@ -20,14 +20,14 @@ struct TerrainCullingTestPeer {
                              u32 albedo,
                              u32 normal,
                              u32 surface) {
-        pipeline.m_staticModelTextureArray = albedo;
-        pipeline.m_staticModelNormalArray = normal;
-        pipeline.m_staticModelSurfaceArray = surface;
+        pipeline.m_scene_textures.m_staticModelTextureArray = albedo;
+        pipeline.m_scene_textures.m_staticModelNormalArray = normal;
+        pipeline.m_scene_textures.m_staticModelSurfaceArray = surface;
         pipeline.m_staticModelTextures[key] = texture;
     }
 
     static ChunkGeometryPool& TerrainPool(RenderPipeline& pipeline) {
-        return pipeline.m_chunk_geometry_pool;
+        return pipeline.m_scene.pool;
     }
 
     // Install real resident slices in deliberate cull order, then return the
@@ -42,7 +42,7 @@ struct TerrainCullingTestPeer {
             const auto& allocation = TerrainPool(pipeline).allocation(handles[index]);
             chunk.terrain_vertex_count = allocation.vertex_count;
             chunk.terrain_index_count = allocation.index_count;
-            auto& resident = pipeline.m_chunk_render_data[chunk.id];
+            auto& resident = pipeline.m_scene.chunks[chunk.id];
             resident.pool_handle = handles[index];
             resident.element_count = allocation.index_count;
             resident.mesh_version = 100 + index;

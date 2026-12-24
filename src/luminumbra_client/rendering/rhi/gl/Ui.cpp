@@ -93,7 +93,7 @@ static bool CreateFramebuffer(FramebufferData& out_fb,
                               bool stencil,
                               GLuint shared_depth_stencil_buffer) {
     constexpr GLint wrap_mode = GL_CLAMP_TO_BORDER;
-    constexpr GLenum color_format = GL_RGBA8;   // GL_RGBA8 GL_SRGB8_ALPHA8 GL_RGBA16F
+    const auto color_format = Gl::native_format(StorageFormat::RGBA8Unorm);
     constexpr GLint min_mag_filter = GL_LINEAR; // GL_NEAREST
     constexpr std::array<float, 4> border_color{};
 
@@ -132,7 +132,8 @@ static bool CreateFramebuffer(FramebufferData& out_fb,
         }
         glBindRenderbuffer(GL_RENDERBUFFER, color_render_buffer);
         Gl::label_gl_object(GL_RENDERBUFFER, color_render_buffer, "ui.color_render_buffer");
-        glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples, color_format, width, height);
+        glRenderbufferStorageMultisample(
+            GL_RENDERBUFFER, samples, color_format.storage, width, height);
         glFramebufferRenderbuffer(
             GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, color_render_buffer);
     } else {
@@ -143,8 +144,15 @@ static bool CreateFramebuffer(FramebufferData& out_fb,
         }
         glBindTexture(GL_TEXTURE_2D, color_tex_buffer);
         Gl::label_gl_object(GL_TEXTURE, color_tex_buffer, "ui.color_tex_buffer");
-        glTexImage2D(
-            GL_TEXTURE_2D, 0, color_format, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexImage2D(GL_TEXTURE_2D,
+                     0,
+                     static_cast<GLint>(color_format.storage),
+                     width,
+                     height,
+                     0,
+                     color_format.pixels,
+                     color_format.type,
+                     nullptr);
 
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min_mag_filter);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, min_mag_filter);
@@ -172,7 +180,11 @@ static bool CreateFramebuffer(FramebufferData& out_fb,
             Gl::label_gl_object(GL_RENDERBUFFER, depth_stencil_buffer, "ui.depth_stencil_buffer");
 
             glRenderbufferStorageMultisample(
-                GL_RENDERBUFFER, samples, GL_DEPTH24_STENCIL8, width, height);
+                GL_RENDERBUFFER,
+                samples,
+                Gl::native_format(StorageFormat::Depth24Stencil8).storage,
+                width,
+                height);
         }
 
         glFramebufferRenderbuffer(
@@ -227,16 +239,17 @@ static GLuint CreateTexture(std::span<const unsigned char> source_data, int widt
     glBindTexture(GL_TEXTURE_2D, texture_id);
     Gl::label_gl_object(GL_TEXTURE, texture_id, "ui.texture_id");
 
+    const auto format = Gl::native_format(StorageFormat::RGBA8Unorm);
     // Bound stale-error drain so a lost context cannot spin indefinitely.
     for (int attempt = 0; attempt < 16 && glGetError() != GL_NO_ERROR; ++attempt) {}
     glTexImage2D(GL_TEXTURE_2D,
                  0,
-                 GL_RGBA8,
+                 static_cast<GLint>(format.storage),
                  width,
                  height,
                  0,
-                 GL_RGBA,
-                 GL_UNSIGNED_BYTE,
+                 format.pixels,
+                 format.type,
                  source_data.data());
     if (glGetError() != GL_NO_ERROR) {
         glDeleteTextures(1, &texture_id);

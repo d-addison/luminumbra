@@ -135,6 +135,7 @@ private:
 
     // --- main() frame-loop state the hooks read/write (see ScenarioFrameContext) ---
     GLFWwindow* const window;
+    Rendering::Rhi::WindowHost& window_host;
     const std::filesystem::path& root_dir;
     const std::string& root_path_str;
     RuntimeScenarioConfig& scenario_config;

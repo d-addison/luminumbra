@@ -1,19 +1,14 @@
 #pragma once
 
-//  (, struct extraction): FrameBufferObject moved out of
-// RenderPipeline.h so the LightingPass (which holds one by value) + the
-// RenderContext seam reference it without pulling the RenderPipeline god-object.
-// Definition unchanged; RenderPipeline.h includes this header in its place.
-
-#include "luminumbra/core/Types.h"
+#include "RenderResourceHandles.h"
 
 namespace Luminumbra::Rendering {
 
+class RenderResourceRegistry;
+
 struct FrameBufferObject {
-    u32 fbo_id = 0;
-    u32 color_texture = 0;
-    u32 opaque_color_texture = 0;
-    u32 depth_texture = 0;
+    Rhi::LitScene scene{};
+    RenderResourceRegistry* owner = nullptr;
 };
 
 } // namespace Luminumbra::Rendering

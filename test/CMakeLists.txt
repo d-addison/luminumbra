@@ -287,6 +287,11 @@ target_include_directories(palette_table_test PRIVATE ../src ../src/luminumbra_c
 target_link_libraries(palette_table_test PRIVATE gtest_main glm::glm entt)
 luminumbra_configure_first_party_target(palette_table_test)
 
+add_executable(graphics_capability_settings_test common/graphics_capability_settings_test.cpp)
+target_include_directories(graphics_capability_settings_test PRIVATE ../src)
+target_link_libraries(graphics_capability_settings_test PRIVATE gtest_main luminumbra_common)
+luminumbra_configure_first_party_target(graphics_capability_settings_test)
+
 # The preset classifier has no client, GL or world-service dependency.
 add_executable(graphics_preset_classifier_test
     common/GraphicsPresetClassifier_test.cpp
@@ -354,6 +359,10 @@ target_include_directories(net_sockets_transport_test PRIVATE support/net_socket
 target_compile_definitions(net_sockets_transport_test PRIVATE LUMINUMBRA_ENABLE_GNS)
 target_link_libraries(net_sockets_transport_test PRIVATE gtest_main spdlog::spdlog)
 luminumbra_configure_first_party_target(net_sockets_transport_test)
+
+add_executable(server_discovery_directory_test net/server_discovery_directory_test.cpp)
+target_link_libraries(server_discovery_directory_test PRIVATE gtest_main luminumbra_common)
+luminumbra_configure_first_party_target(server_discovery_directory_test)
 
 # Sole definition of the alternate authority-profile constructor, for tests only.
 set(_authority_profile_test_seam common/GameSessionAuthorityProfileTestSeam.cpp)
@@ -477,6 +486,7 @@ add_executable(common_tests
     common/AuthorityHashState_test.cpp
     common/RuntimeCheckpoint_test.cpp
     common/GameSessionPlantPersistence_test.cpp
+    common/PlantPersistence_test.cpp
     common/GameSessionLegacyFieldRoundtrip_test.cpp
     common/PlantTerrainCache_test.cpp
     common/RegionFixtureCapture_test.cpp
@@ -758,6 +768,20 @@ add_custom_command(OUTPUT ${kit_material_files}
     VERBATIM)
 add_custom_target(kit_material_fixture DEPENDS ${kit_material_files})
 
+# Share the exact table parser and bounded strike solver across device-free consumers.
+add_library(acoustic_material_test_support OBJECT
+    ../src/luminumbra_client/audio/AcousticMaterialTable.cpp)
+target_include_directories(acoustic_material_test_support PRIVATE ../include ../src)
+target_link_libraries(acoustic_material_test_support PRIVATE nlohmann_json)
+luminumbra_configure_first_party_target(acoustic_material_test_support)
+
+add_library(thunder_propagation_test_support OBJECT
+    ../src/luminumbra_client/audio/ThunderPropagation.cpp)
+target_include_directories(thunder_propagation_test_support PRIVATE
+    ../include ../src ../src/luminumbra_common ../src/luminumbra_client)
+target_link_libraries(thunder_propagation_test_support PRIVATE luminumbra_common glm::glm)
+luminumbra_configure_first_party_target(thunder_propagation_test_support)
+
 # Bounded acoustic occlusion and transmission compiles once for every test target
 # that needs the solver or the device-free audio manager.
 add_library(acoustic_occlusion_test_support STATIC
@@ -772,9 +796,8 @@ target_link_libraries(acoustic_occlusion_test_support PUBLIC
     glm)
 luminumbra_configure_first_party_target(acoustic_occlusion_test_support)
 
-# The audio manager and its spatial cluster compile once for every test that needs
-# a device-free manager (constructor only; Init() never opens a device).
-add_library(audio_manager_test_support STATIC
+# Share the production graph across the device-free audio tests.
+add_library(audio_manager_test_support OBJECT
     ../src/luminumbra_client/audio/MiniaudioManager.cpp
     ../src/luminumbra_client/audio/AudioSpatialCluster.cpp)
 target_include_directories(audio_manager_test_support PUBLIC
@@ -782,6 +805,9 @@ target_include_directories(audio_manager_test_support PUBLIC
     ../src/luminumbra_client
     ../src/luminumbra_common
     ../include)
+target_link_libraries(audio_manager_test_support PRIVATE
+    acoustic_material_test_support
+    thunder_propagation_test_support)
 target_link_libraries(audio_manager_test_support PUBLIC
     luminumbra_reverb
     acoustic_occlusion_test_support
@@ -790,6 +816,13 @@ target_link_libraries(audio_manager_test_support PUBLIC
     nlohmann_json
     glm
     spdlog::spdlog)
+luminumbra_configure_first_party_target(audio_manager_test_support)
+
+add_executable(headless_audio_harness_test
+    audio/headless_audio_harness_test.cpp
+    ../src/luminumbra_client/audio/HeadlessAudioHarness.cpp)
+target_link_libraries(headless_audio_harness_test PRIVATE gtest_main audio_manager_test_support)
+luminumbra_configure_first_party_target(headless_audio_harness_test)
 
 # Link the client library: Mesh now uploads through the RHI scene geometry.
 add_executable(world_content_kit_test
@@ -1026,12 +1059,13 @@ target_include_directories(rendering_defaults_test PRIVATE ../src)
 target_link_libraries(rendering_defaults_test PRIVATE gtest_main glm::glm nlohmann_json::nlohmann_json)
 luminumbra_configure_first_party_target(rendering_defaults_test)
 
+add_executable(look_model_test rendering/look_model_test.cpp)
+target_link_libraries(look_model_test PRIVATE gtest_main luminumbra_look_model)
+luminumbra_configure_first_party_target(look_model_test)
+
 # GL-free tiered raster reflection and probe fallback model.
-add_executable(raster_reflections_test
-    rendering/raster_reflections_test.cpp
-    ../src/luminumbra_client/rendering/RasterReflections.cpp)
-target_include_directories(raster_reflections_test PRIVATE ../src ../src/luminumbra_client)
-target_link_libraries(raster_reflections_test PRIVATE gtest_main glm::glm)
+add_executable(raster_reflections_test rendering/raster_reflections_test.cpp)
+target_link_libraries(raster_reflections_test PRIVATE gtest_main luminumbra_hybrid_lighting)
 luminumbra_configure_first_party_target(raster_reflections_test)
 
 # Render-owned history and reconstruction contracts need no client or graphics device.
@@ -1113,13 +1147,39 @@ target_include_directories(sky_deck_metrics_test PRIVATE ../src)
 target_link_libraries(sky_deck_metrics_test PRIVATE gtest_main)
 luminumbra_configure_first_party_target(sky_deck_metrics_test)
 
-# GL-free hardware capability and lighting tier resolution contracts.
-add_executable(lighting_capabilities_test
-    rendering/lighting_capabilities_test.cpp
-    ../src/luminumbra_client/rendering/LightingCapabilities.cpp)
-target_include_directories(lighting_capabilities_test PRIVATE ../src ../src/luminumbra_client)
-target_link_libraries(lighting_capabilities_test PRIVATE gtest_main)
+# GL-free lighting and reference ray contracts.
+add_executable(lighting_capabilities_test rendering/lighting_capabilities_test.cpp)
+target_link_libraries(lighting_capabilities_test PRIVATE gtest_main luminumbra_hybrid_lighting)
 luminumbra_configure_first_party_target(lighting_capabilities_test)
+
+add_executable(dlss_ray_reconstruction_test rendering/dlss_ray_reconstruction_test.cpp)
+target_compile_definitions(dlss_ray_reconstruction_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_link_libraries(dlss_ray_reconstruction_test PRIVATE
+    gtest_main luminumbra_hybrid_lighting
+    motion_fixture_support nlohmann_json::nlohmann_json)
+luminumbra_configure_first_party_target(dlss_ray_reconstruction_test)
+luminumbra_pin_fp_determinism(dlss_ray_reconstruction_test)
+
+add_executable(rhi_acceleration_structure_test rendering/rhi_acceleration_structure_test.cpp)
+target_link_libraries(rhi_acceleration_structure_test PRIVATE gtest_main luminumbra_hybrid_lighting)
+luminumbra_configure_first_party_target(rhi_acceleration_structure_test)
+luminumbra_pin_fp_determinism(rhi_acceleration_structure_test)
+
+add_executable(hybrid_rt_shadows_test rendering/hybrid_rt_shadows_test.cpp)
+target_link_libraries(hybrid_rt_shadows_test PRIVATE gtest_main luminumbra_hybrid_lighting)
+luminumbra_configure_first_party_target(hybrid_rt_shadows_test)
+luminumbra_pin_fp_determinism(hybrid_rt_shadows_test)
+
+add_executable(hybrid_rt_reflections_test rendering/hybrid_rt_reflections_test.cpp)
+target_link_libraries(hybrid_rt_reflections_test PRIVATE gtest_main luminumbra_hybrid_lighting)
+luminumbra_configure_first_party_target(hybrid_rt_reflections_test)
+luminumbra_pin_fp_determinism(hybrid_rt_reflections_test)
+
+add_executable(nrd_denoiser_test rendering/nrd_denoiser_test.cpp)
+target_link_libraries(nrd_denoiser_test PRIVATE gtest_main luminumbra_hybrid_lighting)
+luminumbra_configure_first_party_target(nrd_denoiser_test)
+luminumbra_pin_fp_determinism(nrd_denoiser_test)
 
 add_executable(sky_band_metrics_test rendering/sky_band_metrics_test.cpp)
 target_include_directories(sky_band_metrics_test PRIVATE ../src)
@@ -1127,13 +1187,24 @@ target_link_libraries(sky_band_metrics_test PRIVATE gtest_main)
 luminumbra_configure_first_party_target(sky_band_metrics_test)
 
 # GL-free L2 spherical harmonics sky irradiance and camera-invariant cave indirect light.
-add_executable(sky_irradiance_test
-    rendering/sky_irradiance_test.cpp
+add_library(sky_irradiance_test_support STATIC
     ../src/luminumbra_client/rendering/SkyIrradiance.cpp)
-target_include_directories(sky_irradiance_test PRIVATE ../src)
-target_link_libraries(sky_irradiance_test PRIVATE gtest_main glm)
+target_include_directories(sky_irradiance_test_support PUBLIC ../src)
+target_link_libraries(sky_irradiance_test_support PUBLIC glm::glm)
+luminumbra_configure_first_party_target(sky_irradiance_test_support)
+luminumbra_pin_fp_determinism(sky_irradiance_test_support)
+
+add_executable(sky_irradiance_test rendering/sky_irradiance_test.cpp)
+target_link_libraries(sky_irradiance_test PRIVATE gtest_main sky_irradiance_test_support)
 luminumbra_configure_first_party_target(sky_irradiance_test)
 luminumbra_pin_fp_determinism(sky_irradiance_test)
+
+add_executable(hybrid_rt_gi_test rendering/hybrid_rt_gi_test.cpp)
+target_link_libraries(hybrid_rt_gi_test PRIVATE
+    gtest_main luminumbra_hybrid_rt_gi luminumbra_look_model
+    luminumbra_hybrid_lighting sky_irradiance_test_support)
+luminumbra_configure_first_party_target(hybrid_rt_gi_test)
+luminumbra_pin_fp_determinism(hybrid_rt_gi_test)
 
 add_executable(water_mesh_audit_test rendering/water_mesh_audit_test.cpp)
 target_include_directories(water_mesh_audit_test PRIVATE ../src)
@@ -1371,11 +1442,11 @@ luminumbra_configure_first_party_target(audio_loudness_spectral_regression_test)
 # GL-free, device-free acoustic material table and dynamic-body classification.
 add_executable(acoustic_material_table_test
     audio/acoustic_material_table_test.cpp
-    ../src/luminumbra_client/audio/AcousticMaterialTable.cpp
 )
 target_compile_definitions(acoustic_material_table_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 target_include_directories(acoustic_material_table_test PRIVATE ../include ../src)
-target_link_libraries(acoustic_material_table_test PRIVATE gtest_main nlohmann_json)
+target_link_libraries(acoustic_material_table_test PRIVATE
+    gtest_main nlohmann_json acoustic_material_test_support)
 luminumbra_configure_first_party_target(acoustic_material_table_test)
 
 # Truthful audio settings and device-change recovery without a client or audio device.
@@ -1597,14 +1668,30 @@ target_compile_definitions(shader_uniform_lookup_test PRIVATE
 target_include_directories(shader_uniform_lookup_test PRIVATE ../src ../src/luminumbra_client)
 target_link_libraries(shader_uniform_lookup_test PRIVATE luminumbra_client gtest_main glad glm::glm)
 
+# Share the GL-free capture bridge across the headless and context tests.
+add_library(capture_hooks_test_support STATIC
+    ../src/luminumbra_client/rendering/CaptureHooks.cpp
+)
+target_include_directories(capture_hooks_test_support PRIVATE ../src/luminumbra_client ../vendor)
+target_link_libraries(capture_hooks_test_support PRIVATE ${CMAKE_DL_LIBS})
+luminumbra_configure_first_party_target(capture_hooks_test_support)
+
+add_executable(rhi_gpu_profiling_test
+    rendering/rhi_gpu_profiling_test.cpp
+    ../src/luminumbra_client/rendering/rhi/GpuProfiling.cpp
+)
+target_include_directories(rhi_gpu_profiling_test PRIVATE
+    ../src ../src/luminumbra_client ../vendor ../include
+)
+target_link_libraries(rhi_gpu_profiling_test PRIVATE
+    capture_hooks_test_support gtest_main nlohmann_json::nlohmann_json entt glm
+)
+luminumbra_configure_first_party_target(rhi_gpu_profiling_test)
+
 add_executable(render_capture_test
     rendering/render_capture_test.cpp
     rendering/capture_forward_presence_test.cpp
     rendering/glass_reveal_target_test.cpp
-    # the capture-hooks TU under test (GL-free; direct source, same as
-    # shader_reflection_test's ShaderReflection.cpp -- render_capture_test links
-    # luminumbra_common, not luminumbra_client, so no duplicate symbols).
-../src/luminumbra_client/rendering/CaptureHooks.cpp
 )
 
 target_compile_definitions(render_capture_test PRIVATE
@@ -1619,6 +1706,7 @@ target_include_directories(render_capture_test PRIVATE
 )
 
 target_link_libraries(render_capture_test PRIVATE
+    capture_hooks_test_support
     gtest_main
     capture_launch_test_support
     luminumbra_common
@@ -1643,7 +1731,6 @@ endif()
 # render_capture_test this target needs no glfw/glad/OpenGL link.
 add_executable(capture_sdk_trigger_test
     rendering/capture_sdk_trigger_test.cpp
-../src/luminumbra_client/rendering/CaptureHooks.cpp
 )
 
 target_compile_definitions(capture_sdk_trigger_test PRIVATE
@@ -1657,6 +1744,7 @@ target_include_directories(capture_sdk_trigger_test PRIVATE
 )
 
 target_link_libraries(capture_sdk_trigger_test PRIVATE
+    capture_hooks_test_support
     gtest_main
     luminumbra_common
 )
@@ -1781,8 +1869,11 @@ add_executable(pass_context_test
     rendering/rhi_8f_test.cpp
     rendering/rhi_8j_test.cpp
     rendering/rhi_loading_test.cpp
+    rendering/rhi_10cp_test.cpp
     rendering/rhi_adapter_identity_test.cpp
     rendering/rhi_asset_texture_test.cpp
+    rendering/rhi_10x_test.cpp
+    rendering/rhi_10re_test.cpp
     rendering/synthetic_mesh_fixture.cpp
     rendering/diagnostic_inspector_test.cpp
     rendering/diagnostic_contributions_test.cpp
@@ -2050,22 +2141,18 @@ else()
     message(STATUS " PilotShaderReflectionParity SKIPPED (slangc not found in VULKAN_SDK)")
 endif()
 
-# the LUMIN_RHI backend-selector parse gate.
-# Pure string logic -- no GL, no Diligent, no GPU. Compiles the RhiBackend TU
-# directly (like shader_reflection_test) so it needs no client/GL link. This is
-# the toolchain-independent half of the RhiDeviceBringupGpu proving signal; the
-# device/swapchain-creation half lives in the GPU ctest added by the pilot.
+# Backend parsing and injected startup run without a graphics library or display.
 add_executable(rhi_backend_test
     rendering/rhi_backend_test.cpp
-../src/luminumbra_client/rendering/rhi/RhiBackend.cpp
+    ../src/luminumbra_client/rendering/rhi/RhiBackend.cpp
 )
 
 target_include_directories(rhi_backend_test PRIVATE
-../src
-../src/luminumbra_client
+    ../src
+    ../src/luminumbra_client
 )
 
-target_link_libraries(rhi_backend_test PRIVATE gtest_main)
+target_link_libraries(rhi_backend_test PRIVATE gtest_main luminumbra_rhi_startup)
 
 # Adapter rules and the GLSL rewrite of the Vulkan backend. Neither needs
 # Diligent or a GPU, so every configuration tests them.
@@ -2881,6 +2968,10 @@ target_link_libraries(frontier_gates_test PRIVATE
     luminumbra_common
 )
 
+add_executable(save_format_v1_freeze_test persistence/save_format_v1_freeze_test.cpp)
+target_link_libraries(save_format_v1_freeze_test PRIVATE gtest_main luminumbra_common)
+luminumbra_configure_first_party_target(save_format_v1_freeze_test)
+
 # Exercise the shipping server runner and the client's GameSession open paths.
 add_executable(world_open_refusal_test
     ${_authority_profile_test_seam}
@@ -3092,6 +3183,17 @@ target_link_libraries(acoustic_environment_estimator_test PRIVATE
 )
 luminumbra_configure_first_party_target(acoustic_environment_estimator_test)
 
+# Exercise real weather records and physics hits without a renderer or audio device.
+add_executable(thunder_propagation_test audio/thunder_propagation_test.cpp)
+target_compile_definitions(thunder_propagation_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_include_directories(thunder_propagation_test PRIVATE
+    ../include ../src ../src/luminumbra_common ../src/luminumbra_client)
+target_link_libraries(thunder_propagation_test PRIVATE
+    gtest_main luminumbra_common glm::glm nlohmann_json
+    acoustic_material_test_support thunder_propagation_test_support)
+luminumbra_configure_first_party_target(thunder_propagation_test)
+
 # Metrics regressions exercise the production propagation API without an audio device.
 add_executable(audio_propagation_metrics_test
     audio/audio_propagation_metrics_test.cpp
@@ -3103,6 +3205,8 @@ target_include_directories(audio_propagation_metrics_test PRIVATE
     ../src/luminumbra_common
 )
 target_link_libraries(audio_propagation_metrics_test PRIVATE
+    acoustic_material_test_support
+    thunder_propagation_test_support
     gtest_main
     luminumbra_common
     miniaudio
@@ -3895,6 +3999,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     jolt_startup_test
     frame_attribution_test
     menu_presentation_test
+    graphics_capability_settings_test
     graphics_preset_classifier_test
     palette_table_test
     hardware_info_test
@@ -3913,14 +4018,22 @@ set(LUMINUMBRA_GTEST_TARGETS
     common_tests
     creature_continuation_test
     net_sockets_transport_test
+    server_discovery_directory_test
     filesystem_path_test
     unique_temp_path_test
     skinned_test_assets_test
     storm_reload_evidence_test
     tree_lod_test
     rendering_defaults_test
+    look_model_test
     lighting_capabilities_test
+    dlss_ray_reconstruction_test
+    rhi_acceleration_structure_test
+    hybrid_rt_shadows_test
+    hybrid_rt_gi_test
     raster_reflections_test
+    hybrid_rt_reflections_test
+    nrd_denoiser_test
     motion_history_test
     render_history_ownership_test
     sky_deck_metrics_test
@@ -3971,6 +4084,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     render_smoke_test
     render_capture_test
     capture_sdk_trigger_test
+    rhi_gpu_profiling_test
     async_readback_ring_test
     dual_backend_flip_test
     registry_ownership_test
@@ -4004,6 +4118,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     replication_delta_allocation_test
     shader_uniform_lookup_test
     native_file_ownership_test
+    save_format_v1_freeze_test
     world_open_refusal_test
     runtime_surface_options_test
     jolt_tunneling_test
@@ -4012,7 +4127,9 @@ set(LUMINUMBRA_GTEST_TARGETS
     surface_query_test
     audio_occlusion_test
     acoustic_occlusion_test
+    headless_audio_harness_test
     acoustic_environment_estimator_test
+    thunder_propagation_test
     audio_propagation_metrics_test
     audio_prune_guard_test
     client_policy_test
@@ -4150,11 +4267,13 @@ foreach(_lum_gtest_target ${LUMINUMBRA_GTEST_TARGETS})
             NO_PRETTY_VALUES
             TEST_LIST LUMINUMBRA_WORLD_OPEN_TESTS
             PROPERTIES TIMEOUT 1800)
-    elseif(_lum_gtest_target STREQUAL audio_loudness_spectral_regression_test)
+    elseif(_lum_gtest_target STREQUAL audio_loudness_spectral_regression_test OR
+           _lum_gtest_target STREQUAL headless_audio_harness_test)
         gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
             PROPERTIES LABELS "audio" TIMEOUT 30
             TEST_LIST ${_lum_gtest_target}_TESTS)
-    elseif(_lum_gtest_target STREQUAL voice_mix_policy_test)
+    elseif(_lum_gtest_target STREQUAL voice_mix_policy_test OR
+           _lum_gtest_target STREQUAL thunder_propagation_test)
         gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
             TEST_LIST ${_lum_gtest_target}_TESTS
             PROPERTIES LABELS "audio" TIMEOUT 30)

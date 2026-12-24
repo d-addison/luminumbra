@@ -120,9 +120,9 @@ inline entt::entity PlantSeed(entt::registry& reg,
         return entt::null;
     if (const auto* source = reg.ctx().find<::Luminumbra::simulation::PlantIdentitySource>()) {
         const auto identity = ::Luminumbra::simulation::AllocateSimulationIdentity(*source->ledger);
-        if (!identity)
+        if (!identity.has_value())
             return entt::null;
-        return farming_detail::CreateSeed(reg, pos, genome, species_id, tick, &*identity);
+        return farming_detail::CreateSeed(reg, pos, genome, species_id, tick, &identity.value());
     }
     return farming_detail::CreateSeed(reg, pos, genome, species_id, tick, nullptr);
 }
@@ -259,12 +259,24 @@ struct FarmingController {
     int harvests = 0; // successful harvests (telemetry / HUD)
     float total_yield = 0.0f;
 
-    // Nearest PlantTag entity within `reach` metres (horizontal), or entt::null. id-ordered
-    // tiebreak.
+    // Session plants tie by their stable ID, including after turnover and reload.
+    // Standalone registries without an allocator or identities retain handle order.
     [[nodiscard]] static entt::entity
     NearestPlant(const entt::registry& reg, const ::Luminumbra::Vec3& pos, float reach) {
         entt::entity best = entt::null;
         float bestD = reach * reach; // only plants within reach qualify
+        const auto precedes = [&reg](entt::entity a, entt::entity b) {
+            // An unrelated participant may carry an identity in a standalone registry.
+            if (!reg.ctx().contains<::Luminumbra::simulation::PlantIdentitySource>() &&
+                !reg.all_of<Comp::SimulationIdentityComponent>(a) &&
+                !reg.all_of<Comp::SimulationIdentityComponent>(b))
+                return a < b;
+            const auto first = RequirePlantSimulationId(reg, a);
+            const auto second = RequirePlantSimulationId(reg, b);
+            if (first == second)
+                throw std::runtime_error("Duplicate farming target identity");
+            return first < second;
+        };
         auto view = reg.view<const Comp::PlantTag, const Comp::TransformComponent>();
         for (const entt::entity e : view) {
             const auto& tf = view.get<const Comp::TransformComponent>(e);
@@ -272,7 +284,7 @@ struct FarmingController {
             const float d = dx * dx + dz * dz;
             if (d > bestD)
                 continue;
-            if (best == entt::null || d < bestD || (d == bestD && e < best)) {
+            if (best == entt::null || d < bestD || (d == bestD && precedes(e, best))) {
                 bestD = d;
                 best = e;
             }
@@ -286,13 +298,15 @@ struct FarmingController {
                       const SpeciesTemplate& tmpl,
                       luminumbra::core::DeterministicRng& rng,
                       std::uint64_t tick) {
-        if (!FarmingActionsAllowed(reg, pos) || seeds <= 0)
+        if (seeds <= 0)
             return entt::null;
-        --seeds;
-        return MakePlantFromSpecies(reg, pos, tmpl, rng, tick);
+        const auto entity = MakePlantFromSpecies(reg, pos, tmpl, rng, tick);
+        if (entity != entt::null)
+            --seeds;
+        return entity;
     }
 
-    // Dormant authoritative lane: seed inventory changes only after successful creation.
+    // Detached callers can supply the allocator explicitly.
     entt::entity Seed(entt::registry& reg,
                       const ::Luminumbra::Vec3& pos,
                       const SpeciesTemplate& tmpl,

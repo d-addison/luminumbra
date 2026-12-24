@@ -181,7 +181,7 @@ PlantDraw::prepare(const RenderContext& ctx,
         return {};
     auto& registry = ctx.registry ? *ctx.registry : storage_->external;
     const auto target = Gl::Resources::inherited_target(registry, ctx.registry);
-    if (!target)
+    if (!target || (ctx.gbuffer_fbo && ctx.gbuffer_fbo != target))
         return {};
     const Extent extent{ctx.internal_w(), ctx.internal_h()};
     SceneDraw draw{history_class,
@@ -199,11 +199,15 @@ PlantDraw::prepare(const RenderContext& ctx,
             return {};
         }
         GBuffer buffer{};
-        buffer.fbo_id = Gl::Resources::name(registry, target);
+        buffer.owner = &registry;
+        buffer.target = target;
         GLint position = 0;
-        glGetNamedFramebufferAttachmentParameteriv(
-            buffer.fbo_id, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &position);
-        buffer.position_texture = static_cast<GLuint>(position);
+        glGetNamedFramebufferAttachmentParameteriv(Gl::Resources::name(registry, target),
+                                                   GL_COLOR_ATTACHMENT0,
+                                                   GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME,
+                                                   &position);
+        buffer.images[0] = Gl::Resources::import_texture(
+            registry, "plant.position", static_cast<GLuint>(position));
         diagnostic_attachment.emplace(buffer, DiagnosticExtent{extent.width, extent.height});
         draw.target.diagnostic_ids = capture->deferred_attached();
     }

@@ -54,7 +54,7 @@ public:
     bool execute_dome(const RenderContext& ctx,
                       const Camera& camera,
                       const CallerState& caller,
-                      unsigned int target);
+                      Rhi::TextureHandle target);
     void invalidate_dome() {
         m_dome.reset();
     }
@@ -85,14 +85,14 @@ private:
 
     struct DomeKey {
         std::uint64_t program;
-        unsigned int texture;
+        Rhi::TextureHandle texture;
         glm::mat3 view;
         float zoom, near_plane, far_plane;
         int width, height, backdrop;
         glm::vec3 sun, moon;
         float intensity, illumination, day, animation_time, storm;
         bool lut_ready;
-        unsigned int sky_lut, transmittance;
+        Rhi::TextureHandle sky_lut, transmittance;
         glm::vec2 scroll;
         float coverage, variation, plane_height, shadow;
         glm::vec3 biome_tint;

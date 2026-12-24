@@ -1,4 +1,5 @@
 #include "../performance/shieldrt_gl_harness.h"
+#include "pass_resource_probe.h"
 #include "rendering/Camera.h"
 #include "rendering/Shader.h"
 #include "rendering/passes/GlassOitPass.h"
@@ -123,7 +124,7 @@ struct GlassScene {
         ctx.camera = &camera;
         ctx.screen_width = 32;
         ctx.screen_height = 24;
-        ctx.screen_quad_vao = vaos[1];
+        ctx.fullscreen.quad = RenderProbe::Quad(ctx, vaos[1]);
         ctx.projection[2][2] = -.5f;
         ctx.projection[3][2] = .5f;
         panes[0] = {glm::scale(glm::translate(glm::mat4(1), {-.25f, 0, 0}), {.625f, .75f, 1}),
@@ -132,7 +133,7 @@ struct GlassScene {
         panes[1] = {glm::scale(glm::translate(glm::mat4(1), {.25f, 0, -.25f}), {.625f, .75f, 1}),
                     {.75f, .25f, .5f},
                     2};
-        input = {&panes, vaos[0], LUMINUMBRA_SOURCE_ROOT};
+        input = {&panes, RenderProbe::Pane(registry, vaos[0]), LUMINUMBRA_SOURCE_ROOT};
     }
     ~GlassScene() {
         glass.destroy();
@@ -151,21 +152,23 @@ struct GlassScene {
         height = ctx.internal_height = h;
         lighting.init_lighting_fbo(registry, w, h);
         const auto& target = lighting.lighting_fbo();
-        ctx.lit_scene = adopt_fbo(target.fbo_id);
-        ctx.lit_scene_depth = RenderbufferHandle{target.depth_texture};
-        ctx.opaque_scene = adopt_texture(target.opaque_color_texture);
+        ctx.fullscreen.scene = target.scene;
         constexpr std::array<float, 4> opaque{.75f, .5f, .25f, 1};
-        glClearTexImage(ctx.opaque_scene.id, 0, GL_RGBA, GL_FLOAT, opaque.data());
+        glClearTexImage(RenderProbe::Name(ctx, ctx.fullscreen.scene.opaque),
+                        0,
+                        GL_RGBA,
+                        GL_FLOAT,
+                        opaque.data());
         const auto raw = Rhi::create_color(registry,
                                            "ssao_raw",
                                            {w, h},
                                            Rhi::ColorFormat::R16,
                                            Rhi::Sampling::Nearest,
                                            "ssao.raw");
-        Rhi::publish_texture(registry, raw, donor);
+        donor = RenderProbe::Resources::name(registry, raw);
         ASSERT_NE(donor, 0u);
-        GlassProbe::destination = target.fbo_id;
-        glass.set_borrowed_reveal_target(donor);
+        GlassProbe::destination = RenderProbe::Framebuffer(target);
+        glass.set_borrowed_reveal_target(raw);
     }
 
     std::vector<std::uint16_t> read(const std::string& label, GLuint image, bool single) const {
@@ -192,7 +195,7 @@ struct GlassScene {
 
     std::vector<float> depth() const {
         std::vector<float> pixels(width * height);
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, ctx.lit_scene.id);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, RenderProbe::Name(ctx, ctx.fullscreen.scene.target));
         glReadPixels(0,
                      0,
                      static_cast<GLsizei>(width),
@@ -228,7 +231,7 @@ struct GlassScene {
         constexpr std::array<float, 4> background{.5f, .5f, .5f, .25f};
         constexpr float poison = .375f;
         glClearTexImage(donor, 0, GL_RED, GL_FLOAT, &poison);
-        glBindFramebuffer(GL_FRAMEBUFFER, ctx.lit_scene.id);
+        glBindFramebuffer(GL_FRAMEBUFFER, RenderProbe::Name(ctx, ctx.fullscreen.scene.target));
         glDepthMask(GL_TRUE);
         glClearBufferfv(GL_COLOR, 0, background.data());
         glClearDepth(occluded ? .75 : 0);
@@ -251,7 +254,8 @@ struct GlassScene {
             EXPECT_EQ(glass.reveal_is_borrowed(), borrowed);
             const auto fbo = GlassProbe::mrt;
             ASSERT_NE(fbo, 0u);
-            EXPECT_EQ(attachment(fbo, GL_DEPTH_ATTACHMENT), ctx.lit_scene_depth.id);
+            EXPECT_EQ(attachment(fbo, GL_DEPTH_ATTACHMENT),
+                      RenderProbe::Name(ctx, ctx.fullscreen.scene.depth));
             const GLuint accum = attachment(fbo, GL_COLOR_ATTACHMENT0);
             const GLuint reveal = attachment(fbo, GL_COLOR_ATTACHMENT1);
             EXPECT_EQ(reveal == donor, borrowed);
@@ -282,7 +286,8 @@ struct GlassScene {
         if (active)
             exit_state();
         else if (attempts == GlassProbe::checks) {
-            EXPECT_EQ(state(GL_DRAW_FRAMEBUFFER_BINDING), static_cast<GLint>(ctx.lit_scene.id));
+            EXPECT_EQ(state(GL_DRAW_FRAMEBUFFER_BINDING),
+                      static_cast<GLint>(RenderProbe::Name(ctx, ctx.fullscreen.scene.target)));
             std::array<GLint, 4> viewport{};
             glGetIntegerv(GL_VIEWPORT, viewport.data());
             EXPECT_EQ(viewport, (std::array<GLint, 4>{1, 2, 3, 4}));
@@ -296,7 +301,10 @@ struct GlassScene {
                       "D32F",
                       width * sizeof(float),
                       std::as_bytes(std::span(shared)));
-        const auto lit = read(label + "_lit", lighting.lighting_fbo().color_texture, false);
+        const auto lit =
+            read(label + "_lit",
+                 RenderProbe::Name(lighting.lighting_fbo(), lighting.lighting_fbo().scene.color),
+                 false);
         EXPECT_EQ(lit[3], glm::packHalf1x16(.25f));
         const unsigned center = 4 * (width * (height * 2 / 3) + width / 2);
         if (active && !occluded) {
@@ -323,7 +331,7 @@ struct GlassScene {
             EXPECT_FALSE(glIsTexture(reveal));
         }
         ASSERT_TRUE(glIsTexture(donor)) << "glass deleted the SSAO donor";
-        EXPECT_TRUE(glIsRenderbuffer(ctx.lit_scene_depth.id));
+        EXPECT_TRUE(glIsRenderbuffer(RenderProbe::Name(ctx, ctx.fullscreen.scene.depth)));
         const auto pixels = read(label + "_donor", donor, true);
         EXPECT_EQ(pixels[0], glm::packHalf1x16(borrowed ? 1.f : .375f));
     }
@@ -365,18 +373,18 @@ TEST(RhiMigration, GlassRevealAndResolve) {
     scene.frame("private", true, false);
     scene.release("private", false);
     glTextureParameteri(scene.donor, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    pass.set_borrowed_reveal_target(scene.donor);
+    pass.set_borrowed_reveal_target(scene.registry.texture("ssao_raw"));
     scene.frame("mismatch", true, false);
     scene.release("mismatch", false);
     glTextureParameteri(scene.donor, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    pass.set_borrowed_reveal_target(scene.donor);
+    pass.set_borrowed_reveal_target(scene.registry.texture("ssao_raw"));
     GlassProbe::checks = 0;
     GlassProbe::failures = 1;
     scene.frame("retry", true, false);
     EXPECT_EQ(GlassProbe::checks, 2u);
     scene.release("retry", false);
 
-    pass.set_borrowed_reveal_target(scene.donor);
+    pass.set_borrowed_reveal_target(scene.registry.texture("ssao_raw"));
     GlassProbe::checks = 0;
     GlassProbe::failures = 2;
     scene.frame("failed", false, false);
@@ -385,9 +393,8 @@ TEST(RhiMigration, GlassRevealAndResolve) {
     EXPECT_FALSE(pass.has_targets());
     scene.release("failed", false);
 
-    // The direct host lends the same objects without a pipeline registry.
-    scene.ctx.registry = nullptr;
-    pass.set_borrowed_reveal_target(scene.donor);
+    // The direct host keeps its own registry alive for both stages.
+    pass.set_borrowed_reveal_target(scene.registry.texture("ssao_raw"));
     scene.frame("external", true, true);
     scene.release("external", true);
     pass.destroy();
@@ -407,10 +414,10 @@ TEST(GlassDraw, RejectsStaleHandlesFeedbackAndShortStreamsBeforeChangingState) {
     GlassScene scene(capture);
     scene.resize(16, 12);
     ASSERT_TRUE(scene.glass.prewarm(scene.ctx, scene.input.root_path));
-    const auto inputs = Rhi::glass_inputs(scene.ctx, scene.registry, scene.vaos[0]);
+    const auto inputs = Rhi::glass_inputs(scene.ctx, scene.registry, scene.input.pane);
     const auto& shared = inputs.shared;
     Rhi::GlassTargets targets;
-    targets.offer(scene.donor);
+    targets.offer(scene.registry.texture("ssao_raw"));
     ASSERT_TRUE(targets.create(scene.registry, shared.scene, {16, 12}));
     ASSERT_TRUE(targets.borrowed());
     Rhi::GlassPaneBindings bindings;
@@ -434,7 +441,8 @@ TEST(GlassDraw, RejectsStaleHandlesFeedbackAndShortStreamsBeforeChangingState) {
                                     scene.glass.resolve_shader()->handle()};
     auto& encoder = Rhi::current_device().graphics();
     const auto set_entry = [&] {
-        glBindFramebuffer(GL_FRAMEBUFFER, scene.ctx.lit_scene.id);
+        glBindFramebuffer(GL_FRAMEBUFFER,
+                          RenderProbe::Name(scene.ctx, scene.ctx.fullscreen.scene.target));
         glBindVertexArray(scene.vaos[0]);
         glViewport(1, 2, 3, 4);
         glActiveTexture(GL_TEXTURE3);
@@ -442,7 +450,9 @@ TEST(GlassDraw, RejectsStaleHandlesFeedbackAndShortStreamsBeforeChangingState) {
     };
     const auto unchanged = [&] {
         EXPECT_EQ(GlassProbe::draws, 0u);
-        EXPECT_EQ(state(GL_DRAW_FRAMEBUFFER_BINDING), static_cast<GLint>(scene.ctx.lit_scene.id));
+        EXPECT_EQ(
+            state(GL_DRAW_FRAMEBUFFER_BINDING),
+            static_cast<GLint>(RenderProbe::Name(scene.ctx, scene.ctx.fullscreen.scene.target)));
         EXPECT_EQ(state(GL_VERTEX_ARRAY_BINDING), static_cast<GLint>(scene.vaos[0]));
         EXPECT_EQ(state(GL_ACTIVE_TEXTURE), GL_TEXTURE3);
         EXPECT_FALSE(glIsEnabled(GL_DEPTH_TEST));
@@ -461,12 +471,16 @@ TEST(GlassDraw, RejectsStaleHandlesFeedbackAndShortStreamsBeforeChangingState) {
     glVertexArrayVertexBuffer(scene.vaos[0], 0, scene.buffers[0], 12, 12);
     EXPECT_FALSE(encoder.draw_glass(accum));
     glVertexArrayVertexBuffer(scene.vaos[0], 0, scene.buffers[0], 0, 12);
-    glNamedFramebufferTexture(scene.ctx.lit_scene.id, GL_COLOR_ATTACHMENT0, scene.donor, 0);
-    EXPECT_FALSE(encoder.resolve_glass(resolve));
-    glNamedFramebufferTexture(scene.ctx.lit_scene.id,
+    glNamedFramebufferTexture(RenderProbe::Name(scene.ctx, scene.ctx.fullscreen.scene.target),
                               GL_COLOR_ATTACHMENT0,
-                              scene.lighting.lighting_fbo().color_texture,
+                              scene.donor,
                               0);
+    EXPECT_FALSE(encoder.resolve_glass(resolve));
+    glNamedFramebufferTexture(
+        RenderProbe::Name(scene.ctx, scene.ctx.fullscreen.scene.target),
+        GL_COLOR_ATTACHMENT0,
+        RenderProbe::Name(scene.lighting.lighting_fbo(), scene.lighting.lighting_fbo().scene.color),
+        0);
     unchanged();
 
     // A pass label alone does not establish the sampler count or order.

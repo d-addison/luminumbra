@@ -217,8 +217,8 @@ StaticFrame StaticRenderer::Render(const RenderView& view,
         const Rhi::Extent extent{impl.width, impl.height};
         if (!Rhi::current_device().graphics().copy_depth(
                 {impl.resources,
-                 impl.gbuffer.target,
-                 impl.resources.lit_scene().target,
+                 context.gbuffer_fbo,
+                 context.fullscreen.scene.target,
                  extent,
                  extent},
                 impl.lighting->depth_copied_from_gbuffer()))
@@ -234,6 +234,7 @@ StaticFrame StaticRenderer::Render(const RenderView& view,
         impl.glass.execute_resolve(context, input);
     }
     context.offscreen_active = true;
+    context.presentation = impl.display;
     context.offscreen_w = impl.width;
     context.offscreen_h = impl.height;
     if (!impl.post.execute(context, impl.display, false, 1))

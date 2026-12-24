@@ -1,9 +1,12 @@
 #include "rendering/CaptureHooks.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <string>
+#include <utility>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -38,12 +41,17 @@ std::string sanitize_scenario_name(std::string name) {
     return name;
 }
 
-//  test seam (see detail::SetRenderDocApiForTesting): when set, this fake
-// RENDERDOC_API_1_x_x* is used instead of the real load, so the exact production
-// Begin/End path runs against a double without a real RenderDoc DLL.
-// The C-style callback seam must retain the injected API across independent Begin/End calls.
-// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
-void* g_injected_renderdoc_api = nullptr;
+// Doubles belong to the thread issuing the capture bracket.
+struct CaptureOverrides {
+    RENDERDOC_API_1_6_0* renderdoc = nullptr;
+    PixCaptureApi* pix = nullptr;
+    NsightCaptureApi* nsight = nullptr;
+};
+
+CaptureOverrides& overrides() {
+    static thread_local CaptureOverrides apis;
+    return apis;
+}
 
 // Load the RenderDoc in-app API from the ALREADY-injected module only. We never
 // LoadLibrary/dlopen-load renderdoc uninvited (RTLD_NOLOAD requires it to be
@@ -85,26 +93,51 @@ RENDERDOC_API_1_6_0* load_real_renderdoc_api() {
 }
 
 RENDERDOC_API_1_6_0* get_renderdoc_api() {
-    if (g_injected_renderdoc_api != nullptr) {
-        return static_cast<RENDERDOC_API_1_6_0*>(g_injected_renderdoc_api);
+    if (overrides().renderdoc != nullptr) {
+        return overrides().renderdoc;
     }
     // Load the real module once; a null result (no RenderDoc) is cached too.
-    static RENDERDOC_API_1_6_0* real_api = load_real_renderdoc_api();
+    static RENDERDOC_API_1_6_0* const real_api = load_real_renderdoc_api();
     return real_api;
 }
 
-//  test seams (see detail::SetPixApiForTesting / SetNsightApiForTesting):
-// same shape as the RenderDoc seam above.
-// The C-style callback seam must retain the injected API across independent Begin/End calls.
-// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
-void* g_injected_pix_api = nullptr;
-// The C-style callback seam must retain the injected API across independent Begin/End calls.
-// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
-void* g_injected_nsight_api = nullptr;
+constexpr unsigned long kPixCaptureGpu = 1UL << 1;
+
+#if defined(_WIN32)
+// PIXBeginCapture2 and PIXEndCapture are header wrappers. Only resolve their
+// GPU exports, never the timing capturer, and never load a DLL on demand.
+using PixBeginGpu = HRESULT(WINAPI*)(const PixCaptureParameters*);
+using PixEndGpu = HRESULT(WINAPI*)();
+
+template<class Function>
+Function pix_export(const char* name) {
+    const auto module = GetModuleHandleA("WinPixGpuCapturer.dll");
+    return module ? std::bit_cast<Function>(GetProcAddress(module, name)) : nullptr;
+}
+#endif
+
+PixCaptureApi get_pix_api() {
+    if (overrides().pix)
+        return *overrides().pix;
+#if defined(_WIN32)
+    if (pix_export<PixBeginGpu>("BeginProgrammaticGpuCapture") &&
+        pix_export<PixEndGpu>("EndProgrammaticGpuCapture")) {
+        return {[](unsigned long flags, const PixCaptureParameters* params) -> long {
+                    const auto begin = pix_export<PixBeginGpu>("BeginProgrammaticGpuCapture");
+                    return begin && flags == kPixCaptureGpu ? begin(params) : E_FAIL;
+                },
+                [](int) -> long {
+                    const auto end = pix_export<PixEndGpu>("EndProgrammaticGpuCapture");
+                    return end ? end() : E_FAIL;
+                }};
+    }
+#endif
+    return {};
+}
 
 // Injection is evidence of a tool, never evidence of a GL capture.
 std::string pix_unsupported() {
-    bool injected = g_injected_pix_api != nullptr;
+    bool injected = overrides().pix != nullptr;
 #if defined(_WIN32)
     injected = injected || GetModuleHandleA("WinPixGpuCapturer.dll") != nullptr;
 #endif
@@ -113,14 +146,37 @@ std::string pix_unsupported() {
            "Use RenderDoc or Nsight Graphics. Emitted capture-ready marker.";
 }
 
+std::string marker_diagnostic(const CaptureRequest& request, const std::string& tool) {
+    if (request.preferred_backend == CaptureBackend::PIX) {
+        if (request.graphics_api == Rhi::GraphicsApi::OpenGL)
+            return pix_unsupported();
+        if (request.graphics_api == Rhi::GraphicsApi::Vulkan)
+            return "PIX GPU capture is unsupported on Vulkan (D3D12 only). "
+                   "Use RenderDoc or Nsight Graphics. Emitted capture-ready marker.";
+    }
+    if (request.preferred_backend == CaptureBackend::RGP) {
+        return request.graphics_api == Rhi::GraphicsApi::OpenGL
+                   ? "RGP is unsupported on OpenGL. Emitted capture-ready marker."
+                   : "Trigger RGP externally in Radeon Developer Panel. Emitted capture-ready "
+                     "marker.";
+    }
+    if (request.preferred_backend == CaptureBackend::MarkerOnly)
+        return "Emitted capture-ready marker.";
+    return tool + " SDK trigger is not linked; emitted capture-ready marker";
+}
+
+std::string ready_marker(const std::string& scenario, const std::string& tool) {
+    return "luminumbra.capture.ready:" + scenario + ":" + tool;
+}
+
 // Nsight Graphics injection detection (detection ONLY -- never LoadLibrary'd):
 // the frame-debugger interception layer and the NGFX Injection SDK loader.
 bool nsight_injection_detected() {
 #if defined(_WIN32)
-    constexpr const char* kNsightModules[] = {
+    constexpr auto kNsightModules = std::to_array<const char*>({
         "Nvda.Graphics.Interception.dll",
         "NGFX_Injection.dll",
-    };
+    });
     for (const char* name : kNsightModules) {
         if (GetModuleHandleA(name) != nullptr) {
             return true;
@@ -130,15 +186,43 @@ bool nsight_injection_detected() {
     return false;
 }
 
-NsightCaptureApi* get_nsight_api() {
-    if (g_injected_nsight_api != nullptr) {
-        return static_cast<NsightCaptureApi*>(g_injected_nsight_api);
+void begin_pix_capture(FrameCaptureSession& session,
+                       const std::string& capture_dir,
+                       const std::string& scenario) {
+    if (session.graphics_api != Rhi::GraphicsApi::D3D12)
+        return;
+    const auto api = get_pix_api();
+    if (!api.BeginCapture || !api.EndCapture)
+        return;
+    const auto path = std::filesystem::path(capture_dir) / (scenario + ".wpix");
+    auto target = path.string();
+    const auto filename = path.wstring();
+    const PixCaptureParameters params{.gpu_capture_file_name = filename.c_str()};
+    if (api.BeginCapture(kPixCaptureGpu, &params) != 0) {
+        session.diagnostic = "PIX BeginCapture failed. Emitted capture-ready marker.";
+        return;
     }
-    // The injected interception layer exports no documented begin/end trigger
-    // (programmatic capture needs the NGFX Injection SDK, not vendored), so no
-    // real api is ever materialized -- the real leg is detection-only, surfaced
-    // via nsight_injection_detected in the Begin diagnostic.
-    return nullptr;
+    session.requested_capture_file = std::move(target);
+    session.active = true;
+    session.sdk_backend = CaptureBackend::PIX;
+    session.pix_end = api.EndCapture;
+    session.diagnostic = "PIX D3D12 GPU capture started";
+}
+
+void end_pix_capture(FrameCaptureSession& session, FrameCaptureResult& result) {
+    const auto end = std::exchange(session.pix_end, nullptr);
+    if (session.graphics_api != Rhi::GraphicsApi::D3D12 || !end ||
+        end != get_pix_api().EndCapture) {
+        result.diagnostic = "No matching D3D12 PIX GPU capture";
+        return;
+    }
+    if (end(0) != 0) {
+        result.diagnostic = "PIX EndCapture failed";
+        return;
+    }
+    result.capture_started = true;
+    result.capture_file = session.requested_capture_file;
+    result.diagnostic = "PIX D3D12 GPU capture completed";
 }
 
 } // namespace
@@ -151,6 +235,8 @@ std::string CaptureBackendName(CaptureBackend backend) {
             return "PIX";
         case CaptureBackend::Nsight:
             return "Nsight";
+        case CaptureBackend::RGP:
+            return "RGP";
         case CaptureBackend::MarkerOnly:
         default:
             return "MarkerOnly";
@@ -161,43 +247,56 @@ CaptureResult BuildCaptureReadyMarker(const CaptureRequest& request) {
     const std::string scenario = sanitize_scenario_name(request.scenario);
     CaptureResult result;
     result.backend = CaptureBackendName(request.preferred_backend);
-    result.marker = "luminumbra.capture.ready:" + scenario + ":" + result.backend;
-    result.capture_started = false;
-    result.diagnostic =
-        request.preferred_backend == CaptureBackend::PIX
-            ? pix_unsupported()
-            : result.backend + " SDK trigger is not linked; emitted capture-ready marker";
+    result.marker = ready_marker(scenario, result.backend);
+    result.diagnostic = marker_diagnostic(request, result.backend);
     return result;
 }
 
-bool IsCaptureSdkAvailable(CaptureBackend backend) {
-    // Honest per-backend report: true only when that backend's Begin/End bracket
-    // can actually run (an Nsight injection WITHOUT a trigger api stays false).
+bool IsCaptureSdkAvailable(CaptureBackend backend, Rhi::GraphicsApi graphics_api) {
     switch (backend) {
-        case CaptureBackend::RenderDoc:
-            return get_renderdoc_api() != nullptr;
-        case CaptureBackend::PIX:
-            // A D3D12 backend must flip this gate before enabling PIX GPU capture.
-            return false;
-        case CaptureBackend::Nsight:
-            return get_nsight_api() != nullptr;
+        case CaptureBackend::RenderDoc: {
+            const auto* api = get_renderdoc_api();
+            return api && api->StartFrameCapture && api->EndFrameCapture;
+        }
+        case CaptureBackend::PIX: {
+            if (graphics_api != Rhi::GraphicsApi::D3D12)
+                return false;
+            const auto api = get_pix_api();
+            return api.BeginCapture && api.EndCapture;
+        }
+        case CaptureBackend::Nsight: {
+            const auto* api = overrides().nsight;
+            return api && api->BeginCapture && api->EndCapture;
+        }
+        case CaptureBackend::RGP:
         case CaptureBackend::MarkerOnly:
         default:
             return false;
     }
 }
 
+CaptureSupport CaptureToolSupport(CaptureBackend backend, Rhi::GraphicsApi graphics_api) {
+    if (backend == CaptureBackend::MarkerOnly)
+        return CaptureSupport::MarkerOnly;
+    if ((backend == CaptureBackend::PIX && graphics_api != Rhi::GraphicsApi::D3D12) ||
+        (backend == CaptureBackend::RGP && graphics_api == Rhi::GraphicsApi::OpenGL))
+        return CaptureSupport::Unsupported;
+    return IsCaptureSdkAvailable(backend, graphics_api) ? CaptureSupport::Programmatic
+                                                        : CaptureSupport::External;
+}
+
 FrameCaptureSession BeginFrameCapture(const CaptureRequest& request,
                                       const std::string& capture_dir) {
     const std::string scenario = sanitize_scenario_name(request.scenario);
     FrameCaptureSession session;
+    session.graphics_api = request.graphics_api;
     session.backend = CaptureBackendName(request.preferred_backend);
-    session.marker = "luminumbra.capture.ready:" + scenario + ":" + session.backend;
+    session.marker = ready_marker(scenario, session.backend);
 
     switch (request.preferred_backend) {
         case CaptureBackend::RenderDoc: {
             RENDERDOC_API_1_6_0* api = get_renderdoc_api();
-            if (api == nullptr) {
+            if (!api || !api->StartFrameCapture || !api->EndFrameCapture) {
                 break;
             }
             if (api->SetCaptureFilePathTemplate != nullptr) {
@@ -208,16 +307,19 @@ FrameCaptureSession BeginFrameCapture(const CaptureRequest& request,
             api->StartFrameCapture(nullptr, nullptr);
             session.active = true;
             session.sdk_backend = CaptureBackend::RenderDoc;
-            session.backend = "RenderDoc";
             session.diagnostic = "RenderDoc in-app API frame capture started";
             return session;
         }
         case CaptureBackend::PIX: {
-            session.diagnostic = pix_unsupported();
-            return session;
+            if (session.graphics_api == Rhi::GraphicsApi::OpenGL) {
+                session.diagnostic = pix_unsupported();
+                return session;
+            }
+            begin_pix_capture(session, capture_dir, scenario);
+            break;
         }
         case CaptureBackend::Nsight: {
-            NsightCaptureApi* api = get_nsight_api();
+            NsightCaptureApi* api = overrides().nsight;
             if (api == nullptr || api->BeginCapture == nullptr || api->EndCapture == nullptr) {
                 if (nsight_injection_detected()) {
                     session.diagnostic =
@@ -234,18 +336,17 @@ FrameCaptureSession BeginFrameCapture(const CaptureRequest& request,
             }
             session.active = true;
             session.sdk_backend = CaptureBackend::Nsight;
-            session.backend = "Nsight";
             session.diagnostic = "Nsight trigger frame capture started";
             return session;
         }
+        case CaptureBackend::RGP:
         case CaptureBackend::MarkerOnly:
         default:
             break;
     }
 
-    session.active = false;
-    session.diagnostic =
-        session.backend + " SDK trigger is not linked; emitted capture-ready marker";
+    if (session.diagnostic.empty())
+        session.diagnostic = marker_diagnostic(request, session.backend);
     return session;
 }
 
@@ -264,7 +365,7 @@ FrameCaptureResult EndFrameCapture(FrameCaptureSession& session) {
     switch (session.sdk_backend) {
         case CaptureBackend::RenderDoc: {
             RENDERDOC_API_1_6_0* api = get_renderdoc_api();
-            if (api == nullptr) {
+            if (!api || !api->EndFrameCapture) {
                 break;
             }
             const uint32_t ended_ok = api->EndFrameCapture(nullptr, nullptr);
@@ -293,11 +394,14 @@ FrameCaptureResult EndFrameCapture(FrameCaptureSession& session) {
             return result;
         }
         case CaptureBackend::PIX: {
-            result.diagnostic = pix_unsupported();
+            if (session.graphics_api == Rhi::GraphicsApi::OpenGL)
+                result.diagnostic = pix_unsupported();
+            else
+                end_pix_capture(session, result);
             return result;
         }
         case CaptureBackend::Nsight: {
-            NsightCaptureApi* api = get_nsight_api();
+            NsightCaptureApi* api = overrides().nsight;
             if (api == nullptr || api->EndCapture == nullptr) {
                 break;
             }
@@ -307,6 +411,7 @@ FrameCaptureResult EndFrameCapture(FrameCaptureSession& session) {
                                                        : "Nsight EndCapture reported failure";
             return result;
         }
+        case CaptureBackend::RGP:
         case CaptureBackend::MarkerOnly:
         default:
             break;
@@ -319,15 +424,13 @@ FrameCaptureResult EndFrameCapture(FrameCaptureSession& session) {
 
 namespace detail {
 void SetRenderDocApiForTesting(void* renderdoc_api) {
-    g_injected_renderdoc_api = renderdoc_api;
+    overrides().renderdoc = static_cast<RENDERDOC_API_1_6_0*>(renderdoc_api);
 }
-//  seams, cloning the RenderDoc one: pass a PixCaptureApi* /
-// NsightCaptureApi* as void*; nullptr resets to real module detection.
 void SetPixApiForTesting(void* pix_api) {
-    g_injected_pix_api = pix_api;
+    overrides().pix = static_cast<PixCaptureApi*>(pix_api);
 }
 void SetNsightApiForTesting(void* nsight_api) {
-    g_injected_nsight_api = nsight_api;
+    overrides().nsight = static_cast<NsightCaptureApi*>(nsight_api);
 }
 } // namespace detail
 

@@ -1,7 +1,9 @@
 #include "../DebugGroups.h"
+#include "../GpuProfiling.h"
 #include "LegacyLabels.h"
 
 #include <glad/glad.h>
+#include <limits>
 
 namespace Luminumbra::Rendering::Rhi {
 namespace {
@@ -70,6 +72,34 @@ void label_gl_object(GLenum identifier, GLuint name, const std::string& label) {
 }
 
 } // namespace Gl
+
+GpuMarkerSink OpenGlMarkerSink() {
+    return {push_debug_group,
+            pop_debug_group,
+            [](RhiResourceKind kind, std::uint64_t id, const std::string& label) {
+                if (!glObjectLabel || id == 0 || id > (std::numeric_limits<GLuint>::max)())
+                    return false;
+                GLenum identifier = 0;
+                switch (kind) {
+                    case RhiResourceKind::Buffer:
+                        identifier = GL_BUFFER;
+                        break;
+                    case RhiResourceKind::Texture:
+                        identifier = GL_TEXTURE;
+                        break;
+                    case RhiResourceKind::Pipeline:
+                        identifier = GL_PROGRAM;
+                        break;
+                    default:
+                        return false;
+                }
+                const auto name = static_cast<GLuint>(id);
+                if (!Gl::is_valid_gl_object_name(identifier, name))
+                    return false;
+                glObjectLabel(identifier, name, -1, label.c_str());
+                return true;
+            }};
+}
 } // namespace Luminumbra::Rendering::Rhi
 
 namespace Luminumbra::Rendering::GlDebug {

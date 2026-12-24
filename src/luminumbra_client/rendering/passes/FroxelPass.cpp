@@ -144,9 +144,8 @@ bool FroxelPass::execute_inject(const RenderContext& ctx, const std::filesystem:
         return false;
     }
 
-    const Rhi::SampleView shadows[]{
-        {ctx.registry ? ctx.registry->texture("shadow_depth_cascades") : Rhi::TextureHandle{}},
-        {ctx.registry ? ctx.registry->texture("shadow_tint_cascades") : Rhi::TextureHandle{}}};
+    const std::array<Rhi::SampleView, 2> shadows{
+        {{ctx.shadow_depth_array}, {ctx.shadow_tint_array}}};
     const Rhi::StorageView output[]{{m_scatter_tex.handle(), 0, Rhi::NextUse::Storage}};
     const Camera& camera = *ctx.camera;
     // Preserve the toward-sun convention, medium and partial cascade updates.

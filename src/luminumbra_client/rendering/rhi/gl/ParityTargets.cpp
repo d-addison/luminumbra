@@ -73,10 +73,8 @@ TargetHandle ParityTargets::create_rgba(Extent extent) {
         TextureDesc desc;
         desc.width = extent.width;
         desc.height = extent.height;
-        desc.internal_format = GL_RGBA8;
-        desc.format = GL_RGBA;
-        desc.type = GL_UNSIGNED_BYTE;
-        desc.min_filter = desc.mag_filter = GL_LINEAR;
+        desc.format = StorageFormat::RGBA8Unorm;
+        desc.min_filter = desc.mag_filter = SamplerFilter::Linear;
         desc.debug_label = "render_pipeline.tex";
         plane.texture = resources_.create_texture(key, desc);
         if (!plane.texture)

@@ -7,6 +7,7 @@
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
+#include "pass_resource_probe.h"
 
 #include "../performance/shieldrt_gl_harness.h"
 #include "../support/UniqueTempPath.h"
@@ -176,11 +177,24 @@ protected:
         const std::array<unsigned char, 4> clear_normal{128, 128, 0, 255};
         const std::array<unsigned char, 4> normal{128, 128, 0, 42};
         const std::array<unsigned char, 4> clear_albedo{}, albedo{32, 64, 128, 255};
-        glClearTexImage(gbuffer.depth_texture, 0, GL_DEPTH_COMPONENT, GL_FLOAT, &clear_depth);
-        glClearTexImage(gbuffer.position_texture, 0, GL_RGB, GL_FLOAT, clear_position.data());
-        glClearTexImage(gbuffer.normal_texture, 0, GL_RGBA, GL_UNSIGNED_BYTE, clear_normal.data());
-        glClearTexImage(gbuffer.albedo_texture, 0, GL_RGBA, GL_UNSIGNED_BYTE, clear_albedo.data());
-        glTextureSubImage2D(gbuffer.depth_texture,
+        glClearTexImage(
+            RenderProbe::DepthImage(gbuffer), 0, GL_DEPTH_COMPONENT, GL_FLOAT, &clear_depth);
+        glClearTexImage(RenderProbe::Name(gbuffer, gbuffer.position()),
+                        0,
+                        GL_RGB,
+                        GL_FLOAT,
+                        clear_position.data());
+        glClearTexImage(RenderProbe::Name(gbuffer, gbuffer.normal()),
+                        0,
+                        GL_RGBA,
+                        GL_UNSIGNED_BYTE,
+                        clear_normal.data());
+        glClearTexImage(RenderProbe::Name(gbuffer, gbuffer.albedo()),
+                        0,
+                        GL_RGBA,
+                        GL_UNSIGNED_BYTE,
+                        clear_albedo.data());
+        glTextureSubImage2D(RenderProbe::DepthImage(gbuffer),
                             0,
                             kCoveredX,
                             kCoveredY,
@@ -189,7 +203,7 @@ protected:
                             GL_DEPTH_COMPONENT,
                             GL_FLOAT,
                             &covered_depth);
-        glTextureSubImage2D(gbuffer.position_texture,
+        glTextureSubImage2D(RenderProbe::Name(gbuffer, gbuffer.position()),
                             0,
                             kCoveredX,
                             kCoveredY,
@@ -198,7 +212,7 @@ protected:
                             GL_RGB,
                             GL_FLOAT,
                             position.data());
-        glTextureSubImage2D(gbuffer.normal_texture,
+        glTextureSubImage2D(RenderProbe::Name(gbuffer, gbuffer.normal()),
                             0,
                             kCoveredX,
                             kCoveredY,
@@ -207,7 +221,7 @@ protected:
                             GL_RGBA,
                             GL_UNSIGNED_BYTE,
                             normal.data());
-        glTextureSubImage2D(gbuffer.albedo_texture,
+        glTextureSubImage2D(RenderProbe::Name(gbuffer, gbuffer.albedo()),
                             0,
                             kCoveredX,
                             kCoveredY,
@@ -485,12 +499,12 @@ TEST_F(TerrainCoverageCaptureGl, SyntheticPlanesAndCallerStateSurviveReadback) {
     params.biomes_enabled = params.structures_enabled = params.hydro_enabled = false;
     Systems::SHIELD_WorldSystem world(nullptr, nullptr, params, 1337);
     ASSERT_NO_FATAL_FAILURE(Prepare(pipeline, world));
-    ASSERT_NO_FATAL_FAILURE(SeedCaller(pipeline.gbuffer().fbo_id, true));
-    const CallerState caller(pipeline.gbuffer().fbo_id);
+    ASSERT_NO_FATAL_FAILURE(SeedCaller(RenderProbe::Framebuffer(pipeline.gbuffer()), true));
+    const CallerState caller(RenderProbe::Framebuffer(pipeline.gbuffer()));
     const TestSupport::ScopedTempFile scratch("coverage-", ".json");
     const auto directory = scratch.Path().parent_path() / "capture";
     const bool captured = pipeline.capture_terrain_coverage(directory);
-    caller.ExpectRestored(pipeline.gbuffer().fbo_id);
+    caller.ExpectRestored(RenderProbe::Framebuffer(pipeline.gbuffer()));
     ASSERT_TRUE(captured);
     ASSERT_NO_FATAL_FAILURE(ExpectPlanes(directory));
 }
@@ -501,7 +515,7 @@ TEST_F(TerrainCoverageCaptureGl, IncompleteFramebufferRefusesAndRestoresReadback
     params.biomes_enabled = params.structures_enabled = params.hydro_enabled = false;
     Systems::SHIELD_WorldSystem world(nullptr, nullptr, params, 1337);
     ASSERT_NO_FATAL_FAILURE(Prepare(pipeline, world));
-    const GLuint gbuffer = pipeline.gbuffer().fbo_id;
+    const GLuint gbuffer = RenderProbe::Framebuffer(pipeline.gbuffer());
     // An incomplete source fails after final-color readback has changed pack
     // state, so this exercises the guard's early-return destructor as well.
     for (GLuint attachment = 0; attachment < 6; ++attachment)
@@ -654,11 +668,11 @@ TEST(RhiMigration, CoverageLadderAndFog) {
         ASSERT_TRUE(pipeline.render_uploads_settled());
         ASSERT_EQ(pipeline.far_world_selection().effective, mode);
         const auto& gb = pipeline.gbuffer();
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, gb.fbo_id);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, RenderProbe::Framebuffer(gb));
         glReadBuffer(GL_COLOR_ATTACHMENT3);
-        const CallerState caller(gb.fbo_id);
+        const CallerState caller(RenderProbe::Framebuffer(gb));
         const auto peak = pipeline.terrain_peak_diagnostics({8, 4.5f, 8});
-        caller.ExpectRestored(gb.fbo_id);
+        caller.ExpectRestored(RenderProbe::Framebuffer(gb));
         ASSERT_EQ(peak.at("status"), "observed");
         EXPECT_EQ(peak.at("far_mode"), FarWorldModeName(mode));
         for (const auto* point : {"centre", "target"}) {
@@ -669,7 +683,7 @@ TEST(RhiMigration, CoverageLadderAndFog) {
         const auto directory = scratch.Path().parent_path() / FarWorldModeName(mode);
         const auto before = pipeline.terrain_coverage_diagnostics(true);
         ASSERT_TRUE(pipeline.capture_terrain_coverage(directory));
-        caller.ExpectRestored(gb.fbo_id);
+        caller.ExpectRestored(RenderProbe::Framebuffer(gb));
         std::ifstream file(directory / "manifest.json");
         const auto manifest = nlohmann::json::parse(file);
         EXPECT_EQ(manifest.at("complete"), true);

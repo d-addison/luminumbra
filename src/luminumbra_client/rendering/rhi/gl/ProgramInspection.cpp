@@ -89,6 +89,25 @@ bool InspectedUniform::edit(const UniformValue& replacement) const {
     return true;
 }
 
+bool inspect_constant(ProgramHandle program, const char* name, std::span<float> output) {
+    const auto native = Gl::program_name(program);
+    if (!native || !name || (output.size() != 3 && output.size() != 16))
+        return false;
+    const GLint location = glGetUniformLocation(native, name);
+    if (location < 0)
+        return false;
+    GLuint index = GL_INVALID_INDEX;
+    glGetUniformIndices(native, 1, &name, &index);
+    if (index == GL_INVALID_INDEX)
+        return false;
+    GLint type = 0;
+    glGetActiveUniformsiv(native, 1, &index, GL_UNIFORM_TYPE, &type);
+    if (type != (output.size() == 3 ? GL_FLOAT_VEC3 : GL_FLOAT_MAT4))
+        return false;
+    glGetUniformfv(native, location, output.data());
+    return glGetError() == GL_NO_ERROR;
+}
+
 bool read_photo_pixels(Extent extent, std::span<unsigned char> destination) {
     unsigned stale_errors = 0;
     for (unsigned query = 0; query < 8; ++query) {

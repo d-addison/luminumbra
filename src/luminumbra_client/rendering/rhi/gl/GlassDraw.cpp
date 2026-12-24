@@ -261,14 +261,10 @@ void draw_runtime_glass(std::span<const RuntimeGlassBatch> batches, ProgramHandl
 
 } // namespace
 
-GlassInputs glass_inputs(const RenderContext& ctx, RenderResourceRegistry& registry, u32 pane) {
-    auto inputs = draw_inputs(ctx, registry);
-    auto& shared = inputs.shared;
-    if (!ctx.fullscreen.quad && !ctx.fullscreen.scene.target && ctx.lit_scene_depth &&
-        Resources::name(registry, shared.scene.depth) != ctx.lit_scene_depth.id)
-        shared.scene.depth =
-            Resources::import_depth(registry, "glass.depth", ctx.lit_scene_depth.id);
-    return {shared, Resources::import_geometry(registry, "glass.pane", pane), inputs.motion};
+GlassInputs
+glass_inputs(const RenderContext& ctx, RenderResourceRegistry& registry, GeometryHandle pane) {
+    const auto inputs = draw_inputs(ctx, registry);
+    return {inputs.shared, pane, inputs.motion};
 }
 
 bool GlassStorage::create_targets(GLuint shared_depth, GLuint offered) {
@@ -357,7 +353,7 @@ GlassTargets::~GlassTargets() {
 void GlassTargets::reset() {
     if (handle_)
         glass_targets().retire(std::exchange(handle_, {}));
-    offer_ = 0;
+    offer_ = {};
     incomplete_.reset();
 }
 
@@ -378,20 +374,19 @@ bool GlassTargets::create(RenderResourceRegistry& resources, const LitScene& sce
     storage->extent = extent;
     // The opaque snapshot remains live through accumulation. Even an otherwise
     // compatible texture cannot be both a sampler and the reveal attachment.
+    const auto donor = Resources::name(resources, offer_);
+    if (offer_ && !donor)
+        return false;
     const auto offered =
-        offer_ == opaque || offer_ == Resources::name(resources, scene.color) ? 0u : offer_;
+        donor == opaque || donor == Resources::name(resources, scene.color) ? 0u : donor;
     if (!storage->create_targets(depth, offered) || !storage->ready()) {
         // As in the original pass, keep failed private textures (including
         // the current binding) until teardown. Never publish a partial MRT.
         incomplete_ = std::move(storage);
         return false;
     }
-    if (storage->m_reveal_borrowed) {
-        const auto raw = resources.texture("ssao_raw");
-        storage->donor_handle = Resources::name(resources, raw) == offered
-                                    ? raw
-                                    : Resources::import_texture(resources, "glass.donor", offered);
-    }
+    if (storage->m_reveal_borrowed)
+        storage->donor_handle = offer_;
     const auto fbo = storage->m_fbo;
     handle_ = glass_targets().insert(fbo, std::move(storage));
     return static_cast<bool>(handle_);

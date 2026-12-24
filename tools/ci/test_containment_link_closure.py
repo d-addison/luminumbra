@@ -844,7 +844,11 @@ class ContainmentLinkClosureTests(unittest.TestCase):
         factory = source.index('scenario_runner_factory = GetScenarioRunnerFactory();')
         refusal = source.index('if (scenario_config.active() && !scenario_runner_factory)')
         exit_site = source.index('return kExitScenarioUnavailable;', refusal)
-        window = source.index('glfwInit()', exit_site)
+        window = source.index('window_host.initialize()')
+        host = (ROOT / 'src/luminumbra_client/rendering/rhi/gl/WindowHost.cpp').read_text(
+            encoding='utf-8')
+        self.assertNotIn('glfwInit()', source)
+        self.assertRegex(host, r'bool WindowHost::initialize\(\)\s*\{[^{}]*glfwInit\(\)')
         runner = source.index('scenario_runner_factory(scenario_frame_context)', window)
         self.assertLess(factory, refusal)
         self.assertLess(refusal, exit_site)

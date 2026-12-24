@@ -43,7 +43,6 @@ public:
         return handle_;
     }
     // Legacy hosts still lend their array for the duration of the shadow callback.
-    TextureHandle caster_texture(u32 name) const;
     u32 inventory_name() const;
 
 private:
@@ -61,7 +60,7 @@ struct GBufferProgram {
     StaticSamples models{};
 };
 
-StaticSamples static_samples(RenderResourceRegistry&, const GBufferPassInput&);
+StaticSamples static_samples(const GBufferPassInput& input);
 struct InstanceBatch {
     BufferHandle streams;
     GeometryHandle geometry;
@@ -100,6 +99,7 @@ struct CasterDraw {
     }
 
     ProgramHandle program;
+    const RenderResourceRegistry* resources;
     TextureHandle albedo;
     InstanceBatch batch;
     int alpha_test, albedo_layer;
@@ -120,7 +120,11 @@ struct ImpostorDraw {
     ParameterWriter parameters;
 };
 
-bool bind_casters(ProgramHandle program, BufferHandle streams, float time, TextureHandle albedo);
+bool bind_casters(ProgramHandle program,
+                  BufferHandle streams,
+                  float time,
+                  const RenderResourceRegistry* resources,
+                  TextureHandle image);
 void finish_instances(bool cull);
 void finish_casters();
 

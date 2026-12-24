@@ -414,7 +414,7 @@ public:
                            const glm::vec3& camera_pos,
                            Preparation preparation = Preparation::Deferred);
 
-    // Draws the live foliage instances into the lit HDR target (ctx.lit_scene).
+    // Draws the live foliage instances into the lit HDR target (ctx.fullscreen.scene.target).
     // Reads scene depth for occlusion. No-op (returns 0) when no instances or
     // disabled. -T17: reads frame state from the RenderContext seam
     // (sun/ambient/moon/cloud/time/lit_scene) instead of RenderPipeline; RETURNS

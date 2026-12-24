@@ -355,9 +355,14 @@ class ShaderCacheEvidenceTest(unittest.TestCase):
             self.assertEqual(list(checker.parse_summary(literal)), ['state', 'reason', *checker.COUNTERS])
         client = (ROOT / 'src/luminumbra_client/main_client.cpp').read_text(encoding='utf-8')
         self.assertEqual(client.count('Luminumbra::Rendering::LogShaderCacheSummary();'), 1)
-        teardown = client.split('const auto teardown_client =', 1)[1].split('\n    };', 1)[0]
-        self.assertLess(teardown.index('render_pipeline_owner->shutdown();'),
-                        teardown.index('LogShaderCacheSummary();'))
+        for hook, operation in (('shutdown_renderer', 'render_pipeline_owner->shutdown();'),
+                                ('release_tools', 'LogShaderCacheSummary();')):
+            body = client.split('factory.' + hook + ' =', 1)[1].split('\n    };', 1)[0]
+            self.assertIn(operation, body)
+        startup = (ROOT / 'src/luminumbra_client/rendering/rhi/Startup.cpp').read_text(encoding='utf-8')
+        teardown = startup.split('void Startup::teardown_client(', 1)[1]
+        self.assertLess(teardown.index('m_factory.shutdown_renderer();'),
+                        teardown.index('m_factory.release_tools();'))
         # The completion marker is the success-only signal the checker requires. It
         # must be written once, after the final teardown, only for a zero exit code.
         self.assertEqual(client.count('"' + DONE + '"'), 1)

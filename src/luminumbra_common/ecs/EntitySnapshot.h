@@ -122,11 +122,13 @@ inline bool LoadEntityRegistrySnapshotJson(const std::string& json_text,
         std::size_t component_count = 0;
         for (const nlohmann::json& entity_json : snapshot.at("entities")) {
             EntitySnapshotRecord entity;
-            if (!entity_json.at("entity_id").is_number_unsigned()) {
+            // Check the parsed representation before get() can coerce a signed or floating ID.
+            const auto& id = entity_json.at("entity_id");
+            if (!id.is_number_unsigned()) {
                 errors.push_back("entity ID must be an unsigned integer");
                 return false;
             }
-            entity.entity_id = entity_json.at("entity_id").get<std::uint64_t>();
+            entity.entity_id = id.get<std::uint64_t>();
             entity.name = entity_json.at("name").get<std::string>();
 
             for (const nlohmann::json& component_json : entity_json.at("components")) {

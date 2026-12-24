@@ -47,6 +47,9 @@ class GameSession;
 namespace Rendering {
 class Camera;
 class RenderPipeline;
+namespace Rhi {
+class WindowHost;
+}
 } // namespace Rendering
 } // namespace Luminumbra
 
@@ -66,6 +69,7 @@ struct RuntimeScenarioConfig;
 // code referenced (g_camera, g_app, ...) so the hook bodies stay verbatim.
 struct ScenarioFrameContext {
     GLFWwindow* window = nullptr;
+    Rendering::Rhi::WindowHost& window_host;
     const std::filesystem::path& root_dir;
     const std::string& root_path_str;
     RuntimeScenarioConfig& scenario_config;

@@ -55,6 +55,10 @@ public:
     }
 
     bool Enabled(PerfLever lever) const {
+        // Deferred sky publication cost CPU time without a reliable GPU saving.
+        if (lever == PerfLever::SkyLutAsyncReadback && !m_timing) {
+            return false;
+        }
         const auto index = static_cast<std::size_t>(lever);
         return index >= m_off.size() || !m_off[index];
     }
@@ -102,8 +106,16 @@ public:
         return result;
     }
 
+    /// Start the timing sweep with all levers enabled, then honor the arm's off list.
+    static PerfLeverSwitches ForTimingArm(const std::optional<std::string>& off) {
+        auto result = Parse(off);
+        result.m_timing = result.Error().empty();
+        return result;
+    }
+
 private:
     std::array<bool, Count> m_off{};
+    bool m_timing = false;
     std::string m_error;
 };
 

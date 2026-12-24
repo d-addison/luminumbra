@@ -319,7 +319,7 @@ WaterDrawStats WaterPass::execute(const RenderContext& ctx,
         .caustics = caustics,
         .motion = motion,
         .capture_visibility = capture_visibility_requested && !ctx.frozen_replay &&
-                              (ctx.fullscreen.scene.target || ctx.lit_scene_depth) &&
+                              ctx.fullscreen.scene.depth &&
                               WaterVisibilityMask::valid_extent(ctx.internal_w(), ctx.internal_h()),
     });
     m_visibility_mask = std::move(result.visibility);

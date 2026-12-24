@@ -41,7 +41,7 @@ StrikeFrame ConsumeStrikeSchedule(std::span<const Systems::StrikeEvent> schedule
         frame.strikes.push_back({strike, ground_y});
         frame.pulses.push_back(view.pulse);
         frame.ground_flashes.push_back(view.ground_flash);
-        thunder.push_back({strike, now_seconds, distance});
+        thunder.push_back({strike, now_seconds, distance, ground_y, listener});
     }
     return frame;
 }

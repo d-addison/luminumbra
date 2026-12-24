@@ -18,7 +18,7 @@ namespace Rhi {
 bool init_shadow_map(RenderResourceRegistry&, ShadowMap&);
 bool set_shadow_resolution(RenderResourceRegistry&, ShadowMap&, u32 resolution);
 void destroy_shadow_map(RenderResourceRegistry&, ShadowMap&);
-// Borrow the pipeline's shared six-vertex quad until its owner migrates.
+// Use the captured pane generation or import a direct host's six-vertex quad.
 GeometryHandle shadow_quad(RenderResourceRegistry&, const ShadowPassInput&);
 
 struct ShadowDraw;

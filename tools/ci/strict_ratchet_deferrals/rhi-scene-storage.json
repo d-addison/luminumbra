@@ -1,0 +1,5 @@
+{
+  "schema": 1,
+  "full_tree_inputs": "7eaa9654ffb24dc64d776743bd8e048f631bdcf1e43fd8d04c512b6669de7bb2",
+  "reason": "Adding scene storage to the client source manifest selects all compilation units. The integration queue covers compiler diagnostics for the changed rendering and test sources."
+}

@@ -935,7 +935,7 @@ TEST(GlassOitContract, UsesInternalExtentAndSharedLightingDepth) {
     ExpectContains(source, "ctx.internal_h()");
     const auto adapter = ReadShader("src/luminumbra_client/rendering/rhi/gl/GlassDraw.cpp");
     ExpectContains(source, ".depth = scene.depth");
-    ExpectContains(adapter, "ctx.lit_scene_depth.id");
+    ExpectContains(adapter, "draw_inputs(ctx, registry)");
     ExpectContains(adapter, "Resources::name(resources, scene.depth)");
     ExpectContains(adapter, "GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, shared_depth");
     // Screen-size accessors must not leak into the internal-scene path.
@@ -1954,7 +1954,7 @@ TEST(FarWorldWaterContract, ProductionWaterUsesIndependentReadinessAndCombinedSu
     const auto prepare = ExtractBlock(pipeline, "void RenderPipeline::prepare_frame(");
     EXPECT_TRUE(
         std::regex_search(prepare, std::regex(R"(\.\s*SetPresentedLadderWaterUpload\s*\()")));
-    const auto header = ReadShader("src/luminumbra_client/rendering/RenderPipeline.h");
+    const auto header = ReadShader("src/luminumbra_client/rendering/rhi/SceneStorage.h");
     const auto eligibility = ExtractBlock(header, "bool PresentedLadderWaterEligible(");
     EXPECT_TRUE(std::regex_search(
         eligibility,

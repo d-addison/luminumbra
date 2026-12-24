@@ -3,6 +3,7 @@
 #include "audio/IAudioManager.h"
 #include "audio/PropAudio.h"
 #include "audio/Soundscape.h"
+#include "audio/ThunderPropagation.h"
 #include "luminumbra/core/Types.h"
 #include "luminumbra_common/systems/AmbientContinuation.h"
 #include "rendering/Landmarks.h"
@@ -27,9 +28,12 @@ struct PendingThunder {
     Systems::StrikeEvent event;
     double fired_at_seconds = 0.0;
     float distance_m = 0.0f;
+    float ground_y = 0.0f;
+    glm::vec3 listener{};
 
     [[nodiscard]] bool due(double now_seconds) const {
-        return now_seconds - fired_at_seconds >= distance_m / 343.0;
+        return now_seconds - fired_at_seconds >=
+               static_cast<double>(distance_m) / Audio::kThunderSpeedOfSound;
     }
 
     [[nodiscard]] float gain() const {
@@ -72,6 +76,24 @@ struct FrameAudioState {
     Rendering::LandmarkHum hum;
     float traversalCue = 0;
     std::vector<PendingThunder> pendingThunder;
+
+    // Submit during the flash frame. Backends without a device clock retain the due-time path.
+    void DispatchThunder(IAudioManager& audio, double now_seconds) {
+        std::erase_if(pendingThunder, [&](const PendingThunder& pending) {
+            if (audio.ScheduleThunder(pending.event,
+                                      pending.ground_y,
+                                      pending.listener,
+                                      now_seconds - pending.fired_at_seconds)) {
+                return true;
+            }
+            if (!pending.due(now_seconds)) {
+                return false;
+            }
+            audio.PlayOneShot2D("thunder", BusId::Events, pending.gain());
+            return true;
+        });
+    }
+
     bool waterfallRoarOn = false;
     glm::vec3 waterfallRoarPosition{0.0f};
     bool footInitialized = false;

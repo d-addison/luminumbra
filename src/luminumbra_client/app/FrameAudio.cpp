@@ -1,6 +1,3 @@
-#define GLFW_INCLUDE_NONE
-#include <GLFW/glfw3.h>
-
 #include "app/FrameAudio.h"
 
 #include "audio/AudioPropagationSystem.h"   // ComputeWaterfallRoar (static)
@@ -232,23 +229,9 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
             audio.UpdateCanopy(
                 *audioManager, tree.sound, tree.site, tree.level, tree.position, treeWetness);
             if (rain) {
-                // thunder now follows the SIM strike schedule when
-                // the live-weather bridge is on — each queued strike cue fires after
-                // its physical sound delay (distance / 343 m/s), volume by
-                // magnitude/distance. The legacy flat 22 s timer remains ONLY as the
-                // fallback when the bridge is off (no schedule consumer running).
-                if (systemConfig.enabled(luminumbra::core::SysKey::RenderLiveWeather)) {
-                    const double now_s = glfwGetTime();
-                    for (auto it = audio.pendingThunder.begin();
-                         it != audio.pendingThunder.end();) {
-                        if (it->due(now_s)) {
-                            audioManager->PlayOneShot2D("thunder", BusId::Events, it->gain());
-                            it = audio.pendingThunder.erase(it);
-                        } else {
-                            ++it;
-                        }
-                    }
-                } else {
+                // Live strikes are dispatched when the flash is presented. Keep the periodic
+                // ambience fallback for worlds without the live weather bridge.
+                if (!systemConfig.enabled(luminumbra::core::SysKey::RenderLiveWeather)) {
                     if (precip > 0.40f) {
                         audio.thunderTimer += 0.5f; // this branch runs once per 0.5 s tick above
                         if (audio.thunderTimer >= 22.0f) {
