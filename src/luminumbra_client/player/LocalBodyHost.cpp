@@ -215,8 +215,8 @@ std::shared_ptr<const Rendering::BodyViewFrame> LocalBodyHost::Present(
     if (m_prediction)
         input.root_correction = Metres(m_prediction->RenderPosition()) - m_feet;
     const auto look = PendingLook();
-    input.look_yaw = look.yaw;
-    input.look_pitch = look.pitch;
+    input.look_yaw = look.yaw + m_unappliedYaw;
+    input.look_pitch = look.pitch + m_unappliedPitch;
     auto frame = Rendering::BuildBodyView(input, cover, budget);
     if (frame && !m_detached) {
         frame->Apply(m_camera);

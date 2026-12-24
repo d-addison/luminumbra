@@ -23,6 +23,7 @@
 #include <cmath>
 #include <limits>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace {
@@ -132,6 +133,96 @@ TEST(BodyHostCutover, Production) {
     world.player().reset();
     EXPECT_TRUE(world.session().BodyRoster().empty());
     world.Tick();
+}
+
+// Stands for a host: the body moves in the session, the commands only get written down.
+class WatchedBody final : public client::App::RemoteBody {
+public:
+    explicit WatchedBody(Luminumbra::world::GameSession& session)
+        : session_(session) {}
+    const body::BodyEntry* Body() const override {
+        return session_.BodyRoster().Find(kPlayer);
+    }
+    bool Active() const override {
+        return active;
+    }
+    void Act(const body::PollInput& poll) override {
+        polls.push_back(poll);
+        next += static_cast<std::uint32_t>(poll.edges.size());
+        waiting.yaw += poll.look_yaw;
+        waiting.pitch += poll.look_pitch;
+    }
+    std::uint32_t NextEdge() const override {
+        return next;
+    }
+    Look Unapplied() const override {
+        return waiting;
+    }
+
+    bool active = true;
+    std::uint32_t next = 41;
+    Look waiting;
+    std::vector<body::PollInput> polls;
+
+private:
+    Luminumbra::world::GameSession& session_;
+};
+
+// Red: a joined player writes to the host's world, loses input, or turns only when the host
+// answers. Green: the view follows the body and the input leaves once per tick.
+TEST(BodyHostCutover, RemoteBody) {
+    PlayedWorld world;
+    ASSERT_NE(world.player(), nullptr);
+    world.Tick(30);
+    WatchedBody remote(world.session());
+    Camera camera(glm::vec3(0.0f));
+    std::string error;
+    auto guest = LocalBodySession::CreateRemote(world.session(), camera, remote, error);
+    ASSERT_NE(guest, nullptr) << error;
+    luminumbra::core::SystemConfig config;
+    guest->Host().ApplyKeyBindings(config);
+    guest->Host().OnGate({.gameplay_allowed = true, .revision = 1});
+
+    // Nothing leaves without a new tick.
+    guest->Host().ProcessKeyInput(guest->Host().key(InputAction::MoveForward), GLFW_PRESS);
+    guest->Host().ProcessKeyInput(guest->Host().key(InputAction::Jump), GLFW_PRESS);
+    guest->Host().OnLook(40.0, 0.0);
+    ASSERT_TRUE(guest->Follow());
+    EXPECT_TRUE(remote.polls.empty());
+    guest->Present(0.0f);
+    const float turned = camera.Yaw;
+
+    world.Tick(2); // Two ticks in one frame still make one command.
+    ASSERT_TRUE(guest->Follow());
+    ASSERT_GE(remote.polls.size(), 2u);
+    EXPECT_NE(remote.polls.front().axes, decltype(body::PollInput::axes){});
+    EXPECT_NE(remote.polls.front().look_yaw, 0);
+    EXPECT_EQ(remote.polls.back().look_yaw, 0);
+    EXPECT_EQ(remote.polls.back().edges.size(), 1u);
+    EXPECT_EQ(guest->State().position_mm, world.state().position_mm);
+    // The command took the look out of the capture. The view must not jump back.
+    guest->Present(0.0f);
+    EXPECT_NEAR(camera.Yaw, turned, 0.02f);
+
+    // No command while the host does not listen.
+    remote.active = false;
+    const auto sent = remote.polls.size();
+    world.Tick();
+    ASSERT_TRUE(guest->Follow());
+    EXPECT_EQ(remote.polls.size(), sent);
+
+    // Flying would leave the body behind.
+    EXPECT_FALSE(guest->Host().ToggleNoclip());
+    guest.reset();
+    EXPECT_EQ(world.session().BodyRoster().size(), 1u);
+    world.Tick(3);
+    EXPECT_EQ(world.session().BodyTrace().biped_waits, 0u);
+
+    guest = LocalBodySession::CreateRemote(world.session(), camera, remote, error);
+    ASSERT_NE(guest, nullptr) << error;
+    world.player().reset();
+    EXPECT_FALSE(guest->Follow());
+    EXPECT_EQ(LocalBodySession::CreateRemote(world.session(), camera, remote, error), nullptr);
 }
 
 // The spawn reads the live ground. An anchor a little inside it is lifted, open

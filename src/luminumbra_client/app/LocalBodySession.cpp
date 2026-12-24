@@ -112,6 +112,88 @@ LocalBodySession::Create(world::GameSession& session,
     return player;
 }
 
+std::unique_ptr<LocalBodySession> LocalBodySession::CreateRemote(world::GameSession& session,
+                                                                 Rendering::Camera& camera,
+                                                                 RemoteBody& remote,
+                                                                 std::string& error) {
+    const auto* entry = remote.Body();
+    if (!entry) {
+        error = "The player has no body in this world.";
+        return {};
+    }
+    auto policy = luminumbra::game::CompileBalancedBiped(error);
+    if (!policy)
+        return {};
+    std::unique_ptr<LocalBodySession> player(
+        new LocalBodySession(session, camera, std::move(policy), false));
+    player->m_remote = &remote;
+    player->m_joined = true;
+    player->m_previous = player->m_current = entry->ledger.state();
+    // Free flight would only move the view. The host decides where the body is.
+    player->m_host = std::make_unique<LocalBodyHost>(
+        camera, player->m_current, NoclipAccess{}, nullptr, LocalBindings());
+    player->GatherCover();
+    return player;
+}
+
+bool LocalBodySession::Follow() {
+    const auto* entry = m_remote ? m_remote->Body() : nullptr;
+    if (!entry || entry->ledger.state().key != m_current.key)
+        return false;
+    const auto& state = entry->ledger.state();
+    const bool renewed = state.session_epoch != m_current.session_epoch ||
+                         state.control_epoch != m_current.control_epoch;
+    if (state.tick != m_current.tick || renewed) {
+        if (renewed)
+            m_remoteEdges.clear();
+        const auto dt = static_cast<float>(m_session.GetSimulationClock().fixed_dt());
+        m_sinceTick = std::clamp(m_sinceTick - dt, 0.0f, dt);
+        Observe(state);
+        m_host->Resync(m_current);
+        // The held controls stay in the capture until the host listens again.
+        if (m_remote->Active())
+            (void)m_host->Dispatch(m_current.tick + 1,
+                                   [this](const auto& intent) { return SendRemote(intent); });
+    }
+    const auto look = m_remote->Unapplied();
+    m_host->SetUnapplied(look.yaw, look.pitch);
+    return true;
+}
+
+bool LocalBodySession::SendRemote(const body::BodyIntentV1& intent) {
+    constexpr std::size_t kRememberedEdges = 64;
+    body::PollInput poll;
+    poll.axes = intent.axes;
+    poll.pace = intent.pace;
+    poll.effort = intent.effort;
+    poll.held = intent.held;
+    poll.look_yaw = intent.look_yaw;
+    poll.look_pitch = intent.look_pitch;
+    m_remote->Act(poll);
+    poll.look_yaw = 0;
+    poll.look_pitch = 0;
+    // One at a time, to learn the number that each of them gets.
+    for (auto edge : intent.edges) {
+        const auto own = edge.sequence;
+        if (edge.addressed) {
+            const auto known = std::ranges::find(
+                m_remoteEdges, *edge.addressed, &std::pair<std::uint32_t, std::uint32_t>::first);
+            if (known == m_remoteEdges.end())
+                continue;
+            edge.addressed = known->second;
+        }
+        poll.edges.assign(1, std::move(edge));
+        const auto number = m_remote->NextEdge();
+        m_remote->Act(poll);
+        if (m_remote->NextEdge() == number)
+            continue;
+        if (m_remoteEdges.size() == kRememberedEdges)
+            m_remoteEdges.erase(m_remoteEdges.begin());
+        m_remoteEdges.emplace_back(own, number);
+    }
+    return true;
+}
+
 bool LocalBodySession::Join(const glm::vec3& eye, const body::BodyState& like, std::string& error) {
     body::ContinuationPlan plan;
     plan.player = kLocalPlayer;
@@ -207,9 +289,11 @@ void LocalBodySession::BeforeTick(std::uint64_t tick) {
 
 void LocalBodySession::AfterTick(std::uint64_t) {
     const auto* entry = m_session.BodyRoster().Find(kLocalPlayer);
-    if (!entry)
-        return;
-    const auto& state = entry->ledger.state();
+    if (entry)
+        Observe(entry->ledger.state());
+}
+
+void LocalBodySession::Observe(const body::BodyState& state) {
     m_previous = state.tick == m_current.tick + 1 ? m_current : state;
     m_current = state;
     auto heard = m_timeline.Observe({&m_current, 1});
@@ -251,9 +335,7 @@ void LocalBodySession::Present(float seconds) {
     auto pose = luminumbra::animation::MakeBindPose(m_skeleton);
     pose.joints[1].translation[1] -= m_eyeDrop;
 
-    const auto& clock = m_session.GetSimulationClock();
-    const auto alpha =
-        static_cast<float>(std::clamp(clock.accumulator() / clock.fixed_dt(), 0.0, 1.0));
+    const float alpha = TickShare(seconds);
     glm::vec3 behind;
     for (int axis = 0; axis < 3; ++axis) {
         const auto i = static_cast<std::size_t>(axis);
@@ -270,6 +352,17 @@ void LocalBodySession::Present(float seconds) {
         body::WorkBudget retry;
         (void)m_host->Present(input, kOpen, retry);
     }
+}
+
+float LocalBodySession::TickShare(float seconds) {
+    const auto& clock = m_session.GetSimulationClock();
+    if (!m_remote)
+        return static_cast<float>(std::clamp(clock.accumulator() / clock.fixed_dt(), 0.0, 1.0));
+    // The host's ticks arrive over a link. Only the time since the last one is known.
+    const auto dt = static_cast<float>(clock.fixed_dt());
+    const float share = std::clamp(m_sinceTick / dt, 0.0f, 1.0f);
+    m_sinceTick = std::min(m_sinceTick + std::max(0.0f, seconds), 2.0f * dt);
+    return share;
 }
 
 BodySoundUpdate LocalBodySession::TakeSounds() {

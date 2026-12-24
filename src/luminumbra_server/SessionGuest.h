@@ -47,6 +47,10 @@ public:
     // Look and edges count once. False while the player is not active, or when the body does
     // not take one of the edges.
     bool Act(const luminumbra::body::PollInput& poll);
+    // The number that the next edge of Act gets, for an edge that names an earlier one.
+    [[nodiscard]] std::uint32_t next_edge_sequence() const {
+        return m_input ? m_input->next_edge_sequence() : 0;
+    }
     struct Look {
         std::int32_t yaw = 0;
         std::int32_t pitch = 0;
