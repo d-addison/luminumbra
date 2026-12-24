@@ -22,6 +22,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "app/CrashHandler.h"
 #include "app/CreatureBodyAttachment.h"
 #include "app/DebugOverlays.h"
+#include "app/EffectFrame.h"
 #include "app/FarmSpeciesCache.h"
 #include "app/FrameAttribution.h"
 #include "app/FrameAudio.h"
@@ -1867,6 +1868,7 @@ int main(int argc, char* argv[]) {
         argc,
         argv,
         "--play-paths"); // runtime telemetry: normal-play paths under a scripted scenario camera
+    g_app.capture.heat_shimmer = HasCommandLineFlag(argc, argv, "--effect-heat-shimmer");
     // stage the stained-glass capture subject near spawn.
     g_app.overlay.debug_glass_panes = HasCommandLineFlag(argc, argv, "--debug-glass-pane");
     // Opt-in GPU auto-exposure metering for capture diagnostics; the analytic
@@ -2032,6 +2034,8 @@ int main(int argc, char* argv[]) {
                 g_app.capture.timelapse_tod = j["time_of_day"].get<float>();
             if (j.contains("moon"))
                 g_app.capture.scene_moon = j["moon"].get<float>(); // rendering: night-mode capture
+            if (j.contains("heat_shimmer"))
+                g_app.capture.heat_shimmer = j["heat_shimmer"].get<bool>();
             if (j.contains("weather")) {
                 const auto& w = j["weather"];
                 const std::string t = w.value("type", "none");
@@ -7435,6 +7439,8 @@ int main(int argc, char* argv[]) {
                         if (auto* particles = renderPipeline.particles()) {
                             particles->update_ambient_motes(root_dir, g_camera->Position);
                         }
+                        UpdateEffectFrame(
+                            g_app, gameSession.get(), g_camera->Position, renderPipeline);
                     }
                     // Upload the latest scatter and admitted live plants together.
                     // Unchanged batches keep their current GPU buffers.

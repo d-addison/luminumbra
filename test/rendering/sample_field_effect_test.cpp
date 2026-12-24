@@ -532,7 +532,13 @@ TEST(SampleFieldEffect, GenericFieldToEffectEngineFilesStayFreeOfGameSpecificTok
     FAIL() << "LUMINUMBRA_SOURCE_ROOT must be defined for source hygiene checks";
 #else
     const std::filesystem::path root(LUMINUMBRA_SOURCE_ROOT);
-    constexpr std::array<const char*, 6> kEngineFiles = {
+    constexpr std::array<const char*, 12> kEngineFiles = {
+        "src/luminumbra_client/rendering/EffectBudget.h",
+        "src/luminumbra_client/rendering/EffectHost.cpp",
+        "src/luminumbra_client/rendering/EffectHost.h",
+        "src/luminumbra_client/rendering/ParticleQuota.h",
+        "src/luminumbra_client/rendering/passes/ParticlePass.cpp",
+        "src/luminumbra_client/rendering/passes/ParticlePass.h",
         "src/luminumbra_client/rendering/SampleFieldEffect.h",
         "src/luminumbra_common/core/FieldService.h",
         "src/luminumbra_common/core/FieldService.cpp",

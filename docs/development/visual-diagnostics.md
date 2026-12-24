@@ -1421,6 +1421,10 @@ Unknown sun elevation skips both shadow checks. Solar time 0 is noon,
 and the scene critique accepts `--time-of-day dusk`. Use numeric
 `"time_of_day": 0.25` in client scene JSON.
 
+Capture the heat-shimmer effect with `--effect-heat-shimmer` or
+`"heat_shimmer": true` in client scene JSON. It is off by default and needs
+direct sun on dry, snow-free ground.
+
 `frame_defects.py compare A.json B.json` reports the edge-wedge bounding-box
 overlap per frame between two time-lapse analyses, so a wedge that keeps the same
 shape in a depth or normal debug view can be told apart from a shading-only one.
