@@ -707,6 +707,75 @@ TEST(BodySweepCourse, SupportSteps) {
     }
 }
 
+// A low edge meets the round bottom of the capsule with a walkable normal. It
+// is a step, so a sprint keeps its velocity over it; under a roof that leaves
+// no step headroom it is not.
+TEST(BodySweepCourse, LowKerbKeepsTheSprint) {
+    using body::SweepFault;
+    constexpr std::int32_t kSprint = 6000;
+    auto wide = Standing();
+    auto narrow = Standing();
+    narrow.shapes[0].a.y = 150;
+    narrow.shapes[0].radius = 150;
+    for (const auto& shapes : {wide, narrow}) {
+        for (const std::int64_t rise : {2, 5, 10, 20, 40}) {
+            for (const std::int64_t offset : {0, 37, 90, 151}) {
+                SCOPED_TRACE(::testing::Message() << "radius " << shapes.shapes[0].radius
+                                                  << " rise " << rise << " offset " << offset);
+                const auto course =
+                    SetOf({Floor(), Box(2, {2000, rise - 500, 0}, {300, 500, 2000})});
+                auto state = SettledAt(course, shapes, {offset, 20, 0});
+                const auto ground_y = state.position_mm[1];
+                state.velocity_mm_s = {kSprint, 0, 0};
+                std::int64_t top = ground_y;
+                for (int tick = 0; tick < 20; ++tick) {
+                    const auto x = state.position_mm[0];
+                    const auto step = Tick(state, course, shapes);
+                    ASSERT_EQ(step.fault, SweepFault::None);
+                    EXPECT_EQ(state.velocity_mm_s[0], kSprint) << "tick " << tick;
+                    EXPECT_GE(state.position_mm[0] - x, kSprint / 30 - 10) << "tick " << tick;
+                    EXPECT_NE(state.support.kind, body::SupportKind::None) << "tick " << tick;
+                    top = std::max(top, state.position_mm[1]);
+                }
+                EXPECT_NEAR(static_cast<double>(top - ground_y), static_cast<double>(rise), 2);
+                EXPECT_NEAR(static_cast<double>(state.position_mm[1] - ground_y), 0, 2);
+            }
+        }
+    }
+
+    // The step's clearance still holds: 100 mm above the head is no headroom.
+    const auto roofed = SetOf({Floor(),
+                               Box(2, {2000, -480, 0}, {300, 500, 2000}),
+                               Box(3, {2000, 2400, 0}, {4000, 500, 2000})});
+    auto state = SettledAt(roofed, wide, {0, 20, 0});
+    state.velocity_mm_s = {kSprint, 0, 0};
+    for (int tick = 0; tick < 12; ++tick) {
+        const auto step = Tick(state, roofed, wide);
+        ASSERT_EQ(step.fault, SweepFault::None);
+        EXPECT_FALSE(step.result.stepped);
+    }
+}
+
+// The face of a slope is followed, never stepped.
+TEST(BodySweepCourse, SlopeFaceIsNotAnEdge) {
+    const auto standing = Standing();
+    for (const std::int64_t rise : {400, 2000, 3900}) {
+        SCOPED_TRACE(rise);
+        const auto course =
+            SetOf({Floor(),
+                   Face(1, 0, {1000, 0, -2000}, {0, 0, 4000}, {4000, rise, 0}),
+                   Face(1, 1, {1000, 0, 2000}, {4000, rise, 0}, {4000, rise, -4000})});
+        auto state = SettledAt(course, standing, {0, 20, 0});
+        for (int tick = 0; tick < 30; ++tick) {
+            state.velocity_mm_s = {3000, 0, 0};
+            const auto step = Tick(state, course, standing);
+            ASSERT_EQ(step.fault, body::SweepFault::None);
+            EXPECT_EQ(step.result.step_casts, 0) << "tick " << tick;
+        }
+        EXPECT_GT(state.position_mm[1], rise / 10);
+    }
+}
+
 // Same split as the analytic ramp, under the SDF contact rules. The vertical
 // riser also exercises the full capsule rise and the obstructed roof case.
 TEST(BodySweepCourse, LayeredStepSlopeAndHeadroom) {

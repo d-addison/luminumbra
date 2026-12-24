@@ -161,15 +161,13 @@ std::vector<Station> Stations(const Reference& ref) {
          Standing(),
          [](std::uint64_t) { return std::vector{Floor(), Box(2, {0, 5, 2000}, {2500, 5, 300})}; },
          sprint,
-         // The kerb's edge slows a sprint for some ticks. It never stops one.
+         // The kerb is a small step: a sprint does not feel it.
          [&ref, last = std::map<BodyKind, std::int64_t>()](
              const Course& c, const BodyKey& key, int tick) mutable {
              const auto& body = c.state(key);
              EXPECT_GT(body.position_mm[2], last[key.kind]) << "stopped by a 10 mm kerb";
              last[key.kind] = body.position_mm[2];
-             if (tick == 60) {
-                 EXPECT_EQ(body.velocity_mm_s[2], ref.sprint);
-             }
+             EXPECT_EQ(body.velocity_mm_s[2], Accelerated(ref.sprint, tick, ref.accel));
          },
          {}});
 

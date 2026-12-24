@@ -285,6 +285,45 @@ struct StepAttempt {
     return SweepFault::None;
 }
 
+// Whether a walkable contact is an edge: the surface just past it along the
+// motion is walkable and its normal is more than one degree from the
+// contact's. Spends one probe.
+[[nodiscard]] SweepFault LowEdge(std::span<const SweepCandidate> view,
+                                 const SweepHit& hit,
+                                 const Vec3i& flat,
+                                 std::uint32_t window,
+                                 WorkBudget& budget,
+                                 bool& edge) {
+    edge = false;
+    const std::int64_t length = Length(flat);
+    if (length == 0) {
+        return SweepFault::None;
+    }
+    const std::int64_t reach = kStepProbeLeadMm + kPerchToleranceMm;
+    ProbeHit past;
+    if (const auto fault = ProbeDown(view,
+                                     hit.point_mm[0] + RoundDiv(flat.x * kStepProbeLeadMm, length),
+                                     hit.point_mm[2] + RoundDiv(flat.z * kStepProbeLeadMm, length),
+                                     hit.point_mm[1] + reach,
+                                     hit.point_mm[1] - reach,
+                                     window,
+                                     budget,
+                                     past);
+        fault != SweepFault::None) {
+        return fault;
+    }
+    if (past.hit && WalkableContact(past.target, past.normal)) {
+        // The sine tells small angles apart, which the cosine of two rounded
+        // unit normals (length 32767) does not.
+        constexpr std::int64_t kSameFace = 18'738'234; // 32767^2 * sin(1 degree)
+        const Vec3i a = FromNormal(hit.normal);
+        const Vec3i b = FromNormal(past.normal);
+        const Vec3i cross{a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+        edge = Dot(cross, cross) > kSameFace * kSameFace;
+    }
+    return SweepFault::None;
+}
+
 void Feed(std::uint64_t& hash, std::uint64_t value, int bytes) {
     for (int i = 0; i < bytes; ++i) {
         hash ^= (value >> (8 * i)) & 0xffU;
@@ -491,8 +530,27 @@ SweepFault IntegrateAndConstrain(BodyState& state,
         const bool advancing = Dot(surface, n) > 0;
         const bool walkable = WalkableContact(hit->target, hit->normal);
         const Vec3i flat{remaining.x, 0, remaining.z};
-        if (!walkable && was_grounded && flat != Vec3i{} && !result.stepped &&
+        bool step_due = was_grounded && flat != Vec3i{} && !result.stepped &&
+                        hit->target.kind != CandidateKind::BodyShape;
+        // A slope is followed. A low edge under the rounded capsule also has a
+        // walkable normal, but the ground past it does not lean that way: it is
+        // a step like any higher one.
+        if (walkable && was_grounded && !result.stepped &&
             hit->target.kind != CandidateKind::BodyShape) {
+            const Vec3i heading = flat != Vec3i{} ? flat : Vec3i{velocity.x, 0, velocity.z};
+            bool edge = false;
+            if (const auto f = LowEdge(view, *hit, heading, window, budget, edge);
+                f != SweepFault::None) {
+                fault = f;
+                break;
+            }
+            // The tick ends at the edge: the next one takes the step.
+            if (edge && flat == Vec3i{} && remaining == Vec3i{} && !advancing) {
+                break;
+            }
+            step_due = step_due && edge;
+        }
+        if (step_due) {
             StepAttempt attempt;
             auto step_profile = profile;
             if (LayerContact(hit->target) && profile.step_up_mm == kStepUpMm)
