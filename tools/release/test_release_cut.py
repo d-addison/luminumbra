@@ -63,7 +63,8 @@ def inputs(**changes):
                   milestones=[dict(title="v0.3.2 — Engine/SDK foundations and separation",
                                    state="open", open_issues=0, closed_issues=4)],
                   gates=dict(commit=HEAD, results={name: "pass" for name in
-                             ("release-gates", "native-evidence", "windows-self-hosted", "windows-hosted")}),
+                             ("main-checks", "release-gates", "native-evidence", "windows-self-hosted",
+                              "windows-hosted")}),
                   tags={})
     result.update(changes)
     return result
@@ -263,7 +264,7 @@ class DecisionTests(unittest.TestCase):
                 self.assertEqual(cut.required_gates(branch, core), ("release-gates",))
             for core in ("1.0.0", "1.2.3", "10.0.0"):
                 self.assertEqual(cut.required_gates(branch, core), full)
-        ci_only = dict(commit=HEAD, results={"release-gates": "pass", "native-evidence": "fail",
+        ci_only = dict(commit=HEAD, results={"main-checks": "pass", "release-gates": "pass", "native-evidence": "fail",
                                              "windows-self-hosted": "fail", "windows-hosted": "fail"})
         self.assertEqual(cut.decide(**main_inputs(gates=ci_only)).action, "CUT-RC")
         one = dict(version_text="1.0.0-rc.1", milestones=[dict(
@@ -1101,6 +1102,329 @@ class DevelReadinessTests(unittest.TestCase):
             self.assertIsNone(cut.required_contexts([], bad))
 
 
+class MainReadinessTests(unittest.TestCase):
+    """main's own check runs gate new tags and finalization; identity comes from the workflow run."""
+    PUSH_CI = (1, "ci.yml", "push", "main")
+    CUT_RUN = (2, "release-cut.yml", "schedule", "main")
+    WINDOWS = (3, "windows-daily.yml", "schedule", "main")
+    STATUS = dict(state="pending", total_count=0, statuses=[])
+    BRANCH = dict(name="main", protected=True, protection=dict(enabled=False))
+
+    @staticmethod
+    def pages(rows, field):
+        return [{"total_count": len(rows), field: rows[start:start + 100]}
+                for start in range(0, max(len(rows), 1), 100)]
+
+    @classmethod
+    def capture(cls, *entries, head=HEAD):
+        """Check-run and workflow-run pages from ((suite, file, event, ref), name, status, conclusion)."""
+        checks, runs = [], {}
+        for number, (workflow, name, status, conclusion) in enumerate(entries, 1):
+            suite, path, event, ref = workflow
+            checks.append(dict(id=number, name=name, head_sha=head, status=status, conclusion=conclusion,
+                               app=dict(id=15368), check_suite=dict(id=suite)))
+            run = runs.setdefault(suite, dict(id=suite + 1000, name=path, path=".github/workflows/" + path, event=event,
+                                              head_branch=ref, head_sha=head, check_suite_id=suite, status="completed"))
+            if status != "completed":
+                run["status"] = status
+        return cls.pages(checks, "check_runs"), cls.pages(list(runs.values()), "workflow_runs")
+
+    @classmethod
+    def required(cls):
+        return [(cls.PUSH_CI, "build", "completed", "success"), (cls.PUSH_CI, "lint", "completed", "success")]
+
+    @classmethod
+    def deciding(cls):
+        """What this workflow's own run looks like while its decide job runs."""
+        return [(cls.CUT_RUN, "dry-run-credentials", "completed", "skipped"),
+                (cls.CUT_RUN, "decide", "in_progress", None)]
+
+    @classmethod
+    def incident(cls):
+        """main on 2026-12-24 at 12:31Z: required checks green, two optional Windows shards red."""
+        return [*cls.required(), *cls.deciding(),
+                (cls.WINDOWS, "Windows / Hosted MSVC compile shard 1/3", "completed", "success"),
+                (cls.WINDOWS, "Windows / Hosted MSVC compile shard 3/3", "completed", "failure"),
+                (cls.WINDOWS, "build / Windows / MSYS2 UCRT64 shard 2/2", "completed", "failure"),
+                (cls.WINDOWS, "build / Windows / MSYS2 UCRT64 shard 1/2", "in_progress", None)]
+
+    def ready(self, *entries, **changes):
+        checks, runs = self.capture(*entries)
+        values = dict(check_pages=checks, status=self.STATUS, rules=DevelReadinessTests.RULES, branch=self.BRANCH,
+                      run_pages=runs, head=HEAD)
+        return cut.main_ready(**{**values, **changes})
+
+    def test_only_the_deciding_run_in_progress_is_ready(self):
+        self.assertIsNone(self.ready(*self.required(), *self.deciding()))
+
+    def test_the_incident_is_refused_and_names_a_failed_check(self):
+        reason = self.ready(*self.incident())
+        self.assertEqual(reason, "Check run Windows / Hosted MSVC compile shard 3/3 concluded 'failure'.")
+
+    def test_unfinished_checks_and_runs_refuse(self):
+        waiting = (self.WINDOWS, "build / Windows / MSVC", "queued", None)
+        self.assertIn("has not completed", self.ready(*self.required(), waiting))
+        # Jobs that wait for others have no check run yet: the workflow run itself must be done.
+        checks, runs = self.capture(*self.required(), (self.WINDOWS, "changes", "completed", "success"))
+        runs[0]["workflow_runs"][1]["status"] = "in_progress"
+        self.assertIn("windows-daily.yml", self.ready(check_pages=checks, run_pages=runs))
+
+    def test_required_checks_must_succeed_and_messages_name_main(self):
+        self.assertEqual(self.ready(self.required()[0]), "Required check lint did not succeed.")
+        self.assertIsNotNone(self.ready(self.required()[0], (self.PUSH_CI, "lint", "completed", "skipped")))
+        # The cut's own jobs cannot stand in for a required check.
+        self.assertIn("lint", self.ready(self.required()[0], (self.CUT_RUN, "lint", "completed", "success")))
+        self.assertIn("for main", self.ready(*self.required(), rules=None))
+        self.assertIn("the main head", self.ready(*self.required(), status=None))
+        self.assertIn("for devel", cut.devel_ready([], {}, None))
+
+    def test_release_machinery_and_housekeeping_do_not_block(self):
+        for workflow in ((9, "release-cut.yml", "schedule", "main"), (9, "release-cut.yml", "workflow_dispatch", "main"),
+                         (9, "cache-cleanup.yml", "workflow_run", "main"), (9, "devel-issue-sync.yml", "schedule", "main"),
+                         (9, "release.yml", "workflow_dispatch", "v0.3.2-rc.1")):
+            for state in (("completed", "failure"), ("completed", "cancelled"), ("in_progress", None)):
+                with self.subTest(workflow=workflow, state=state):
+                    self.assertIsNone(self.ready(*self.required(), *self.deciding(), (workflow, "job", *state)))
+
+    def test_the_exemption_is_never_by_name_alone(self):
+        for workflow in ((9, "ci.yml", "push", "main"),                       # a job named like the cut's
+                         (9, "release-cut.yml", "pull_request", "main"),      # the wrong trigger
+                         (9, "release-cut.yml", "workflow_dispatch", "topic"),  # the wrong ref
+                         (9, "other/release-cut.yml", "schedule", "main"),
+                         (9, "release.yml", "workflow_dispatch", "main"),
+                         (9, "verify-release.yml", "workflow_run", "main"),
+                         (9, "release-records.yml", "push", "main")):
+            for state in (("completed", "failure"), ("in_progress", None)):
+                with self.subTest(workflow=workflow, state=state):
+                    self.assertIsNotNone(self.ready(*self.required(), (workflow, "decide", *state)))
+        # A run named "Release cut" from another workflow file, and a check of no known run.
+        checks, runs = self.capture(*self.required(), ((9, "ci.yml", "push", "main"), "decide", "completed", "failure"))
+        runs[0]["workflow_runs"][1]["name"] = "Release cut"
+        self.assertIsNotNone(self.ready(check_pages=checks, run_pages=runs))
+        checks, runs = self.capture(*self.required(), *self.deciding())
+        for suite in (None, {}, dict(id=77), dict(id=True)):
+            checks[0]["check_runs"][3]["check_suite"] = suite
+            with self.subTest(suite=suite):
+                self.assertIsNotNone(self.ready(check_pages=checks, run_pages=runs))
+
+    def test_every_exempt_workflow_exists_with_its_triggers(self):
+        for path, events in {**cut.NON_EVIDENCE_WORKFLOWS, cut.RELEASE_PATH: {"push", "workflow_dispatch"}}.items():
+            with self.subTest(path=path):
+                lines = (ROOT / path).read_text(encoding="utf-8").splitlines()
+                self.assertLessEqual(set(events), cut._workflow_events(lines))
+
+    def test_a_newer_scheduled_success_supersedes_only_the_same_scheduled_check(self):
+        def day(number, conclusion, name="shard", path="windows-daily.yml", event="schedule"):
+            return ((10 + number, path, event, "main"), name, "completed", conclusion)
+        self.assertIsNone(self.ready(*self.required(), day(1, "failure"), day(2, "success")))
+        for later in ((day(2, "success"), day(3, "failure")), (day(2, "skipped"),), (day(2, "success", name="other"),),
+                      (day(2, "success", path="performance.yml"),), (day(2, "success", event="workflow_dispatch"),)):
+            with self.subTest(later=later):
+                self.assertIn("shard concluded 'failure'", self.ready(*self.required(), day(1, "failure"), *later))
+        pushes = [day(number, conclusion, event="push") for number, conclusion in ((1, "failure"), (2, "success"))]
+        self.assertIsNotNone(self.ready(*self.required(), *pushes))
+
+    def test_unreadable_or_partial_captures_refuse(self):
+        checks, runs = self.capture(*self.required())
+        for changes in (dict(check_pages=None), dict(check_pages=[]), dict(check_pages=[{}]), dict(run_pages=None),
+                        dict(run_pages=[{"message": "Not Found"}]), dict(head="abc"), dict(head=OTHER), dict(status=None),
+                        dict(rules=[]), dict(branch=[])):
+            with self.subTest(changes=changes):
+                self.assertIsNotNone(self.ready(*self.required(), **changes))
+        for pages, field in ((checks, "check_pages"), (runs, "run_pages")):
+            partial = copy.deepcopy(pages)
+            partial[0]["total_count"] += 1
+            self.assertIn("could not be read", self.ready(*self.required(), **{field: partial}))
+        for field, value in (("check_suite_id", None), ("path", None), ("event", 1), ("status", None)):
+            broken = copy.deepcopy(runs)
+            broken[0]["workflow_runs"][0][field] = value
+            with self.subTest(field=field):
+                self.assertIn("could not be read", self.ready(*self.required(), run_pages=broken))
+
+    def test_many_check_runs_are_read_across_pages(self):
+        extra = [(self.PUSH_CI, f"job {number}", "completed", "success") for number in range(1200)]
+        self.assertIsNone(self.ready(*self.required(), *extra))
+
+    def test_decision_refuses_every_new_tag_and_finalization_before_and_after_1_0(self):
+        reason = "Check run Windows concluded 'failure'."
+        for core in ("0.3.2", "1.0.0"):
+            def values(version, **changes):
+                base = main_inputs(version_text=version, **changes)
+                base["milestones"][0]["title"] = "v" + core
+                return base
+            cases = (("CUT-RC", values(core + "-rc.1")), ("CUT-FINAL", values(core)),
+                     ("FINALIZE", values(core + "-rc.1", tags={f"v{core}-rc.1": HEAD}, branches=[], open_prs=[],
+                                         devel_in_main=True, devel_version_text=core + "-dev",
+                                         releases=published(f"v{core}-rc.1"))))
+            for action, green in cases:
+                with self.subTest(core=core, action=action):
+                    self.assertEqual(cut.decide(**green).action, action)
+                    red = copy.deepcopy(green)
+                    red["gates"]["results"]["main-checks"] = "fail"
+                    red["gates"]["main-checks-reason"] = reason
+                    decision = cut.decide(**red)
+                    self.assertEqual((decision.action, decision.reason), ("NOOP", "Main checks are not ready: " + reason))
+                    missing = copy.deepcopy(green)
+                    del missing["gates"]["results"]["main-checks"]
+                    self.assertEqual(cut.decide(**missing).action, "NOOP")
+
+    def test_resume_cut_reports_but_does_not_need_main_checks(self):
+        for version in ("0.3.2-rc.1", "0.3.2"):
+            values = main_inputs(version_text=version, tags={"v" + version: HEAD}, releases=[])
+            values["gates"]["results"]["main-checks"] = "fail"
+            values["gates"]["main-checks-reason"] = "Check run Windows concluded 'failure'."
+            with self.subTest(version=version):
+                decision = cut.decide(**values)
+                self.assertEqual(decision.action, "RESUME-CUT")
+                self.assertIn("Check run Windows concluded 'failure'.", decision.reason)
+                values["gates"]["results"]["release-gates"] = "fail"
+                self.assertEqual(cut.decide(**values).action, "NOOP")
+
+    def test_devel_decisions_do_not_depend_on_main_checks(self):
+        promotion = DecisionTests().promotion()
+        bump = inputs(tags={"v0.3.2": OTHER}, branches=[], open_prs=[])
+        bump["milestones"].append(dict(title="v0.4.0", state="open", open_issues=1, closed_issues=0))
+        for action, values in (("PROMOTE", promotion), ("BUMP-DEVEL", bump)):
+            values["gates"]["results"].pop("main-checks")
+            with self.subTest(action=action):
+                self.assertEqual(cut.decide(**values).action, action)
+
+
+@unittest.skipIf(sys.platform == "win32", "the decide job runs only on Ubuntu")
+class DecideStepTests(unittest.TestCase):
+    """Run the workflow's real decide shell against captured API fixtures."""
+    TOOL = r"""
+import json, os, subprocess, sys
+from pathlib import Path
+root = Path(os.environ["FIXTURES"])
+tool, args = sys.argv[1], sys.argv[2:]
+data = json.loads((root / "data.json").read_text(encoding="utf-8"))
+MAIN, DEVEL = data["main"], data["devel"]
+if tool == "python3":
+    joined = " ".join(args)
+    if "validate_release_gates.py" in joined:
+        sys.exit(data["validator"])
+    if "windows-ready" in args:
+        sys.exit(1)
+    args = [str(Path(os.environ["REPO_ROOT"]) / item) if item.startswith("tools/release/") else item for item in args]
+    os.execv(sys.executable, [sys.executable, *args])
+if tool == "git":
+    if args[0] == "ls-remote":
+        print(data["tags"] if "--tags" in args else "", end="")
+    elif args[0] == "rev-parse":
+        print(DEVEL if args[-1].endswith("/devel") else MAIN)
+    elif args[0] == "show":
+        ref, path = args[-1].split(":", 1)
+        if path != "VERSION":
+            print((Path(os.environ["REPO_ROOT"]) / path).read_text(encoding="utf-8"), end="")
+        else:
+            print(data["devel_version"] if ref in (DEVEL, "refs/remotes/origin/devel") else data["main_version"])
+    elif args[0] not in ("fetch", "merge-base", "worktree", "cat-file", "ls-tree"):
+        sys.exit("unexpected git " + " ".join(args))
+    sys.exit(0)
+if args[0] == "release":
+    print(json.dumps(data["releases"]))
+elif args[0] == "pr":
+    print("[]")
+else:
+    endpoint = next(item for item in args[1:] if item.startswith("repos/"))
+    assert "--slurp" not in args
+    for part, value in data["api"]:
+        if part in endpoint:
+            break
+    else:
+        sys.exit("unexpected endpoint " + endpoint)
+    if value is None:
+        sys.exit("HTTP 502")
+    # Paginated endpoints print one document per page.
+    text = "\n".join(json.dumps(page) for page in (value if part in data["paged"] else [value]))
+    if "--jq" in args:
+        text = subprocess.run(["jq", "-c", args[args.index("--jq") + 1]], input=text, check=True,
+                              capture_output=True, text=True).stdout
+    print(text)
+"""
+
+    def decide(self, *entries, version="0.3.3", tags="", releases=(), lost=None, milestones=None, validator=0):
+        checks, runs = MainReadinessTests.capture(*entries)
+        paged = {f"commits/{HEAD}/check-runs": checks, f"actions/runs?head_sha={HEAD}": runs,
+                 f"commits/{OTHER}/check-runs": [dict(total_count=0, check_runs=[])]}
+        api = [*paged.items(),
+               ("/milestones?", milestones or [dict(title="v0.3.3", state="open", open_issues=0, closed_issues=3)]),
+               ("/statuses?", []), ("/status", MainReadinessTests.STATUS),
+               ("/rules/branches/", DevelReadinessTests.RULES), ("/branches/", MainReadinessTests.BRANCH)]
+        if lost:
+            api.insert(0, (lost, None))
+        data = dict(main=HEAD, devel=OTHER, main_version=version, devel_version="0.3.3-dev", tags=tags,
+                    releases=list(releases), api=api, paged=list(paged), validator=validator)
+        workflow = (ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8")
+        shell = textwrap.dedent(job_blocks(workflow)["decide"].split("        run: |\n", 1)[1])
+        with tempfile.TemporaryDirectory(prefix="release decide ") as directory:
+            root = Path(directory)
+            commands = root / "commands"
+            commands.mkdir()
+            (root / "data.json").write_text(json.dumps(data), encoding="utf-8")
+            (root / "tool.py").write_text(self.TOOL, encoding="utf-8")
+            for name in ("git", "gh", "python3"):
+                stub = commands / name
+                stub.write_text(f'#!/usr/bin/env bash\nexec {shlex.quote(sys.executable)} -I -B '
+                                f'{shlex.quote(str(root / "tool.py"))} {name} "$@"\n', encoding="utf-8")
+                stub.chmod(0o755)
+            output, summary = root / "output", root / "summary"
+            output.touch()
+            env = {**os.environ, "FIXTURES": str(root), "REPO_ROOT": str(ROOT), "RUNNER_TEMP": str(root),
+                   "GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": str(summary), "GITHUB_WORKSPACE": str(root),
+                   "GITHUB_REPOSITORY": "owner/repo", "RELEASE_REPOSITORY_ID": "1", "GITHUB_EVENT_NAME": "schedule",
+                   "GITHUB_EVENT_SCHEDULE": "23 */6 * * *", "INPUT_WEEKLY_RC": ""}
+            script = root / "step.sh"
+            script.write_text(stub_path_header(commands) + shell, encoding="utf-8")
+            result = subprocess.run([BASH, "--noprofile", "--norc", str(script)], cwd=root, env=env, check=False,
+                                    capture_output=True, text=True, encoding="utf-8", timeout=HANG_GUARD_SECONDS)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            fields = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
+            return fields["action"], result.stdout + summary.read_text(encoding="utf-8")
+
+    def test_the_2026_12_24_incident_is_not_cut(self):
+        for version in ("0.3.3", "0.3.3-rc.1"):
+            with self.subTest(version=version):
+                action, log = self.decide(*MainReadinessTests.incident(), version=version)
+                self.assertEqual(action, "NOOP", log)
+                self.assertIn("Main checks are not ready: Check run Windows / Hosted MSVC compile shard 3/3 "
+                              "concluded 'failure'.", log)
+
+    def test_checks_still_running_are_not_cut(self):
+        action, log = self.decide(*MainReadinessTests.required(), *MainReadinessTests.deciding(),
+                                  (MainReadinessTests.WINDOWS, "build / Windows / MSVC", "in_progress", None))
+        self.assertEqual(action, "NOOP", log)
+        self.assertIn("Check run build / Windows / MSVC has not completed.", log)
+
+    def test_the_cuts_own_run_and_an_earlier_failed_cut_do_not_block(self):
+        earlier = ((8, "release-cut.yml", "schedule", "main"), "decide", "completed", "failure")
+        green = [*MainReadinessTests.required(), *MainReadinessTests.deciding(), earlier]
+        for version, expected in (("0.3.3", "CUT-FINAL"), ("0.3.3-rc.1", "CUT-RC")):
+            with self.subTest(version=version):
+                action, log = self.decide(*green, version=version)
+                self.assertEqual(action, expected, log)
+        # The existing release gate is still needed as well.
+        self.assertEqual(self.decide(*green, validator=1)[0], "NOOP")
+
+    def test_an_existing_tag_is_resumed_and_an_unreadable_capture_never_cuts(self):
+        tags = f"{HEAD}\trefs/tags/v0.3.3\n"
+        action, log = self.decide(*MainReadinessTests.incident(), tags=tags)
+        self.assertEqual(action, "RESUME-CUT", log)
+        self.assertIn("Not blocking an existing tag: Main checks are not ready", log)
+        for lost in (f"commits/{HEAD}/check-runs?filter=latest", "actions/runs?head_sha=", f"commits/{HEAD}/status",
+                     "/rules/branches/main", "/branches/main"):
+            with self.subTest(lost=lost):
+                green = (*MainReadinessTests.required(), *MainReadinessTests.deciding())
+                self.assertEqual(self.decide(*green, lost=lost)[0], "NOOP")
+
+    def test_red_main_checks_do_not_stop_the_devel_bump(self):
+        milestones = [dict(title=title, state="open", open_issues=0, closed_issues=1) for title in ("v0.3.3", "v0.4.0")]
+        action, log = self.decide(*MainReadinessTests.incident(), tags=f"{HEAD}\trefs/tags/v0.3.3\n",
+                                  releases=published("v0.3.3"), milestones=milestones)
+        self.assertEqual(action, "BUMP-DEVEL", log)
+
+
 class PullRequestOnlyReadinessTests(unittest.TestCase):
     """Required contexts of pull-request-only workflows never run on a devel push commit."""
     DEVEL_CONTEXTS = ("Linux / GCC", "Public tree / inventory honesty", "Format changed files",
@@ -1796,7 +2120,8 @@ class HistoryRuleTests(unittest.TestCase):
             head = self.head(branch)
             version = self.git("show", f"{head}:VERSION")
             values = inputs(branch=branch, version_text=version, head_sha=head, tags=dict(self.tags),
-                            gates=dict(commit=head, results={name: "pass" for name in (*cut.REQUIRED_GATES, *cut.PROMOTE_GATES)}))
+                            gates=dict(commit=head, results={
+                                name: "pass" for name in ("main-checks", *cut.REQUIRED_GATES, *cut.PROMOTE_GATES)}))
             values.update(main_version_text=main_version, branches=[], open_prs=[],
                           devel_in_main=devel_in_main, devel_version_text=self.git("show", "devel:VERSION"), **extra)
             decision = cut.decide(**values)
@@ -2590,6 +2915,7 @@ class WeeklyAutomatedReleaseTests(unittest.TestCase):
         main_gates = {
             "commit": HEAD,
             "results": {
+                "main-checks": "pass",
                 "release-gates": "pass",
                 "native-evidence": "pass",
                 "windows-hosted": "pass",
