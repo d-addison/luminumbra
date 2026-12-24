@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../DiagnosticCapture.h"
+#include "../RenderResourceHandles.h"
 
 #include <array>
 #include <cstdint>
@@ -31,7 +32,12 @@ public:
 
 private:
     friend class Gl::InspectorImage;
-    std::weak_ptr<const std::uint32_t> image_;
+    // What OpenGL calls the image, or its handle on another device.
+    struct Name {
+        std::uint32_t name = 0;
+        TextureHandle image;
+    };
+    std::weak_ptr<const Name> image_;
 };
 
 // Render-thread storage for the fullscreen overlay, deferred replay and retained inspector.
@@ -89,7 +95,9 @@ private:
     bool prepare_inspector_storage();
     void finish_frame(const RenderContext& ctx);
     bool retain_images(const RenderContext& ctx);
+    bool retain_device_images(const RenderContext& ctx);
     void inspect_snapshot(const RenderContext& ctx);
+    void describe_pixel(const InspectorPixel& pixel);
     void draw_without_opengl(const RenderContext& ctx, int view);
     void bind_sources(const RenderContext& ctx, Shader& shader, int view);
     std::unique_ptr<Shader> m_shader;

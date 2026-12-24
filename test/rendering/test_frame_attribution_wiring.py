@@ -6032,7 +6032,9 @@ class DeferredDiagnosticLeaseWiring(unittest.TestCase):
         gather = block(source, "void DebugView::finish_frame(")
         self.assertIn('"Identity snapshot (incomplete coverage)"', gather)
         inspect = block(source, "void DebugView::inspect_snapshot(")
-        self.assertIn('{"identity_complete", m_snapshot->identity_complete}', inspect)
+        self.assertIn("describe_pixel(", inspect)
+        described = block(source, "void DebugView::describe_pixel(")
+        self.assertIn('{"identity_complete", m_snapshot->identity_complete}', described)
         self.assertIn("m_snapshot->identity_complete && kind != Pass::ProducerKind::Unsupported", gather)
         readback = block(read(CLIENT / "rendering/DiagnosticReadback.h"),
                          "class DiagnosticFrameCapture")

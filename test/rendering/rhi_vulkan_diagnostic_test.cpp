@@ -1,5 +1,6 @@
 // Diagnostic captures on Vulkan: which draw owns each pixel, and the images beside it.
 #include "luminumbra_client/rendering/DiagnosticDrawTable.h"
+#include "luminumbra_client/rendering/passes/DebugViewPass.h"
 #include "luminumbra_client/rendering/passes/ParticlePass.h"
 #include "rendering/rhi/DiagnosticTargets.h"
 #include "vulkan_scene_fixture.h"
@@ -8,10 +9,12 @@
 
 #include <algorithm>
 #include <map>
+#include <nlohmann/json.hpp>
 
 namespace {
 using namespace Luminumbra;
 using namespace Luminumbra::Rendering;
+using VulkanTest::Texel;
 
 class RhiVulkanDiagnostic : public VulkanTest::VulkanScene {
 protected:
@@ -32,11 +35,9 @@ protected:
         }
         return result;
     }
-};
 
-TEST_F(RhiVulkanDiagnostic, NamesTheOwnerOfEachScenePixel) {
-    ASSERT_NO_FATAL_FAILURE(open_scene());
-    const auto prop = [&](const char* key, float x, unsigned material) {
+    // A square in front of the camera.
+    void prop(const char* key, float x, unsigned material) {
         pass.register_cached_mesh(key,
                                   MeshLoader::CreateFromArrays({{{-1, -1, 0}, {0, 0, 1}, {0, 0}},
                                                                 {{1, -1, 0}, {0, 0, 1}, {1, 0}},
@@ -48,7 +49,11 @@ TEST_F(RhiVulkanDiagnostic, NamesTheOwnerOfEachScenePixel) {
         auto& mesh = entities.emplace<Components::StaticMeshComponent>(entity);
         mesh.meshPath = key;
         mesh.materialId = material;
-    };
+    }
+};
+
+TEST_F(RhiVulkanDiagnostic, NamesTheOwnerOfEachScenePixel) {
+    ASSERT_NO_FATAL_FAILURE(open_scene());
     prop("procgen://left", -3, 17);
     prop("procgen://right", 3, 18);
 
@@ -179,6 +184,140 @@ TEST_F(RhiVulkanDiagnostic, NamesTheParticlesInFrontOfTheScene) {
     particles.destroy_buffers();
     particles.reset_shader();
     Rhi::PassResources::current()->release(context.fullscreen.scene.target);
+    close_scene();
+}
+
+// The views of the draw table, and the pixel inspector. OpenGL shows them with a shader that
+// writes a storage buffer; here the colors come from the planes that were read back.
+TEST_F(RhiVulkanDiagnostic, ShowsWhoDrewEachPixel) {
+    using Pass = DebugViewPass;
+    ASSERT_NO_FATAL_FAILURE(open_scene());
+    prop("procgen://left", -3, 17);
+    prop("procgen://right", 3, 18);
+    context.gbuffer_normal = pass.gbuffer().images[1];
+    context.gbuffer_albedo = pass.gbuffer().images[2];
+    const auto shown =
+        image("debug_view", Rhi::StorageFormat::RGBA8Unorm, std::vector{Texel{}}, wide, high);
+    context.presentation = Rhi::PassResources::current()->create_target({{&shown, 1}, {}, {}});
+    ASSERT_TRUE(context.presentation);
+    context.offscreen_active = true;
+    context.offscreen_w = wide;
+    context.offscreen_h = high;
+
+    auto& controls = Pass::controls();
+    controls = {};
+    controls.enabled = controls.inspector_open = controls.refresh = controls.frozen = true;
+    controls.view = Pass::DrawId;
+    {
+        Pass view;
+        view.init_shader(LUMINUMBRA_SOURCE_ROOT);
+        view.init_buffers();
+        const auto capture = [&] {
+            auto frame = view.begin_frame(context);
+            EXPECT_TRUE(frame);
+            draw_scene();
+            Pass::end_frame(frame, context);
+        };
+        const auto picture = [&](int mode) {
+            controls.view = mode;
+            view.set_mode(mode);
+            view.execute(context);
+            std::vector<Texel> texels(std::size_t{wide} * high);
+            EXPECT_TRUE(Rhi::PassResources::current()->read(
+                shown, 0, std::as_writable_bytes(std::span(texels))));
+            EXPECT_EQ(draws->last_refusal(), "");
+            return texels;
+        };
+        // Nothing was captured yet, so every pixel is hatched.
+        const Texel magenta{255, 0, 255, 255}, dark{38, 0, 38, 255};
+        const auto hatched = [&](const Texel& texel) {
+            return texel == magenta || texel == dark;
+        };
+        EXPECT_TRUE(std::ranges::all_of(picture(Pass::DrawId), hatched));
+
+        capture();
+        EXPECT_NE(controls.status.find("complete coverage"), std::string::npos) << controls.status;
+        EXPECT_TRUE(controls.frozen);
+        EXPECT_TRUE(controls.image_texture);
+
+        // The two squares, in the top-left coordinates of the window.
+        constexpr int row = high / 2;
+        constexpr std::array<int, 2> columns = {20, 43};
+        std::array<nlohmann::json, 2> records;
+        for (std::size_t side = 0; side < 2; ++side) {
+            SCOPED_TRACE(side);
+            controls.x = columns[side];
+            controls.y = row;
+            Pass::request_inspection(controls);
+            EXPECT_FALSE(view.begin_frame(context)) << "the frozen frame answers";
+            EXPECT_TRUE(controls.zoom_texture);
+            ASSERT_FALSE(controls.probe_json.empty()) << controls.result;
+            const auto result = nlohmann::json::parse(controls.result);
+            EXPECT_TRUE(result.at("identity_complete").get<bool>());
+            EXPECT_TRUE(result.at("identity_supported").get<bool>());
+            records[side] = result.at("record");
+            const auto probe = result.at("probe").dump();
+            EXPECT_NE(probe.find(side ? "18" : "17"), std::string::npos) << probe;
+        }
+        EXPECT_NE(records[0].at("draw").at("id"), records[1].at("draw").at("id"));
+
+        const auto expect_color = [&](int mode, std::size_t side) -> std::optional<Texel> {
+            const auto& draw = records[side].at("draw");
+            const auto& mesh = records[side].at("mesh");
+            const auto hashed = [](u32 value) {
+                const u32 hash = value * 2654435761u;
+                return Texel{static_cast<std::uint8_t>(hash),
+                             static_cast<std::uint8_t>(hash >> 8),
+                             static_cast<std::uint8_t>(hash >> 16),
+                             255};
+            };
+            switch (mode) {
+                case Pass::DrawId:
+                    return hashed(draw.at("id").get<u32>());
+                case Pass::MeshId:
+                    return hashed(mesh.at("id").get<u32>());
+                case Pass::Lod:
+                    return hashed(draw.at("lod").get<u32>() + 1);
+                case Pass::Producer:
+                    return Texel{230, 204, 51, 255}; // A live static mesh is yellow.
+                default:
+                    return std::nullopt;
+            }
+        };
+        for (int mode = Pass::DrawId; mode <= Pass::MeshPath; ++mode) {
+            SCOPED_TRACE("view " + std::to_string(mode));
+            const auto texels = picture(mode);
+            for (std::size_t side = 0; side < 2; ++side) {
+                const auto& texel =
+                    texels[std::size_t{high - 1 - row} * wide + std::size_t(columns[side])];
+                EXPECT_FALSE(hatched(texel));
+                if (const auto expected = expect_color(mode, side))
+                    for (std::size_t channel = 0; channel < 4; ++channel)
+                        EXPECT_NEAR(texel[channel], (*expected)[channel], 1) << channel;
+            }
+            // No draw owns the background.
+            EXPECT_TRUE(hatched(texels[0]));
+            EXPECT_TRUE(hatched(texels.back()));
+        }
+
+        // Outside the image there is nothing to inspect.
+        controls.x = wide;
+        Pass::request_inspection(controls);
+        EXPECT_FALSE(view.begin_frame(context));
+        EXPECT_NE(controls.result.find("No selected pixel"), std::string::npos) << controls.result;
+        EXPECT_FALSE(controls.zoom_texture);
+
+        // Closing the inspector gives the kept images back. The views stay.
+        Pass::close_inspector(controls);
+        EXPECT_FALSE(view.begin_frame(context));
+        EXPECT_FALSE(controls.image_texture);
+        EXPECT_FALSE(hatched(
+            picture(Pass::DrawId)[std::size_t{high - 1 - row} * wide + std::size_t(columns[0])]));
+        view.destroy_buffers();
+        view.reset_shader();
+    }
+    controls = {};
+    Rhi::PassResources::current()->release(context.presentation);
     close_scene();
 }
 } // namespace

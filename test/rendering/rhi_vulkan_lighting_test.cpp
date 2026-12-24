@@ -330,7 +330,7 @@ TEST_F(RhiVulkanLighting, ShowsTheSameDebugViews) {
 
         const Rhi::DeviceScope scope(*draws);
         // Not available yet: the hatch must be drawn and the status must say so.
-        controls.view = DebugViewPass::Chunk;
+        controls.view = DebugViewPass::ActualMip;
         vulkan_view.execute(context);
         EXPECT_EQ(draws->last_refusal(), "");
         EXPECT_NE(controls.status.find("OpenGL only"), std::string::npos) << controls.status;
