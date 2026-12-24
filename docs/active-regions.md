@@ -159,7 +159,7 @@ World-owned v6 removal, publication retirement and recorded staging cleanup use 
 
 Removals outside world saves, chiefly deleting a user graphics preset (`user_<slug>.json` through `remove_file_and_staging`), are not covered by the recovery journal or its receipts.
 On Windows the directory barrier after such a removal does nothing, so their crash durability is unqualified: after a crash or power loss a deleted preset, or its staging file, can reappear.
-Version 0.3.x adds no standalone receipt inventory for these artifacts and keeps the existing removal behaviour; adding one would be a journal format change that needs owner approval.
+No standalone receipt inventory exists for these artifacts and the removal behaviour is unchanged; adding one would be a journal format change that needs owner approval.
 Client periodic and pressure saves use the same entry, digest and capture-content refusal gate as exit saves.
 Region digest operations copy only each region's inputs and admit the index once per operation, invalidating that admission on publication while checking actual region bytes on every read, and water authority synchronization visits only queued dirty chunks.
 
