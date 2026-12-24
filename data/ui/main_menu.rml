@@ -11,11 +11,10 @@
         <div class="folio">
             <div class="imprint"><img class="seal" src="glyph-aperture"/><div class="rule"></div></div>
             <h1>luminumbra</h1>
-            <p class="subtitle">a novel in photographs</p>
+            <p class="subtitle">survive and explore</p>
             <div id="nav">
                 <button id="new_world_btn" data-screen="world_creation.rml" class="btn primary"><img class="icon" src="glyph-new"/>New World<img class="advance" src="glyph-arrow"/></button>
                 <button id="load_world_btn" data-screen="world_selection.rml" class="btn"><img class="icon" src="glyph-continue"/>Continue<img class="advance" src="glyph-arrow"/></button>
-                <button id="gallery_btn" data-screen="gallery.rml" class="btn"><img class="icon" src="glyph-gallery"/>Gallery<img class="advance" src="glyph-arrow"/></button>
                 <button id="settings_btn" data-screen="settings.rml" class="btn"><img class="icon" src="glyph-settings"/>Settings<img class="advance" src="glyph-arrow"/></button>
                 <button id="quit_btn" class="btn"><img class="icon" src="glyph-quit"/>Quit<img class="advance" src="glyph-arrow"/></button>
             </div>

@@ -270,8 +270,7 @@ for new worlds). World-clock inputs have a midnight origin; the legacy tick API
 and clock-disabled rendering retain their noon-at-zero origin. Sky geometry
 receives `wrap(solar_phase + 0.5)`. Direct `set_time_of_day()` values remain solar
 pins; a fixed 56-step bisection of the same smooth curve initializes fallback
-elapsed time for a continuous resume. Photo hold wins over automatic advancement,
-and later scenario pins keep frame-order precedence. Both legacy clock setters clear world-clock authority.
+elapsed time for a continuous resume. Later scenario pins keep frame-order precedence. Both legacy clock setters clear world-clock authority.
 A day-length debug override changes only solar pacing: saved season and lunar
 periods retain their selected calendar. `[`, `]`, and `\` still adjust simulation
 speed, from pause through 16×, with the existing catch-up batching. At ideal 16×,
@@ -1132,7 +1131,8 @@ pause simulation.
 
 The hub shows every module's description and current hotkeys, including unbound
 panels and passive overlays. Debug-view, wireframe and time-control panel visibility
-is separate from their effect hotkeys. Photo mode uses `[` and `]` for aperture.
+is separate from their effect hotkeys. The time keys work only during play,
+except `time.reset`, which also works in the free camera.
 Developer actions and rebound panel keys work while a panel owns input; focused
 text fields block them. `--no-ui`, automated captures and scenario runs suppress
 developer overlays and shortcuts without modifying saved preferences.

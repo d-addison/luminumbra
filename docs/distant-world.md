@@ -418,7 +418,7 @@ stays opposite the sun; the disc's visible phase and shaders are unchanged.
 
 Renderer fallbacks advance elapsed time and then warp solar angle. The default
 wall-clock day derives to 5,400 seconds. Direct solar pins use the inverse
-mapping for smooth release; photo hold and later scenario pins retain precedence.
+mapping for smooth release; later scenario pins retain precedence.
 Debug day length changes only solar pacing. Simulation speed hotkeys retain
 their existing batching and pause–16× range; ideal 16× gives a 337.5-second day.
 

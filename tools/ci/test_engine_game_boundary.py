@@ -67,7 +67,7 @@ GAME_PATTERNS = (
     "src/luminumbra_client/player/PlayerController.*",
     *("src/luminumbra_client/app/" + name + "*" for name in (
         "BushFoliage", "CaveFlourishes", "CreatureBodyAttachment", "FarmSpeciesCache",
-        "GameAssets", "MenuScreens", "PhotoEnvironment", "ProcgenPalettes")),
+        "GameAssets", "MenuScreens", "ProcgenPalettes")),
     "src/luminumbra_client/audio/EnvironmentalAudio*",
 )
 INCLUDE_ROOTS = ("src", "src/luminumbra_client", "src/luminumbra_common", "include")

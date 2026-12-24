@@ -47,10 +47,6 @@ void BodyCapture::SetTarget(std::optional<body::BodyKey> target,
     m_seat = seat;
 }
 
-void BodyCapture::SetPhotoMode(bool photo_mode) {
-    m_photoMode = photo_mode;
-}
-
 BodyActionSet BodyCapture::KeyboardHeld() const {
     BodyActionSet held;
     for (std::size_t i = 0; i < kInputActionCount; ++i) {
@@ -192,9 +188,6 @@ void BodyCapture::Update(const BodyActionSet& pressed) {
 }
 
 void BodyCapture::EmitDown(InputAction action, const BodyMotion& motion) {
-    const body::VerbSpec* spec = BodyVerbSpec(action);
-    if (m_photoMode && spec->channel == body::VerbChannel::Hands)
-        return;
     const auto downs = static_cast<std::size_t>(
         std::count_if(m_queue.begin(), m_queue.end(), [](const Queued& queued) {
             return queued.edge.direction == body::EdgeDirection::Down;

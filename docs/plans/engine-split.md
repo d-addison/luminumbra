@@ -25,6 +25,9 @@ include that goes from an engine file to a game file, per CMake target. There we
 4. **Direction checks.** The two engine targets have no baseline: a game include,
    source, link or content name fails. The baseline of the other targets can only
    shrink; a removed edge must also be removed from the file.
+5. **Photography removed.** Photo mode, scoring, the gallery, the creature codex and
+   the photo objectives are deleted, not moved to the game. A free camera stays: it
+   hides the HUD, flies, and takes a plain screenshot (`player/FreeCamera.h`).
 
 Engine-only graphical start and the installed consumer were already covered by the
 hosts in `test/sdk/runtime_hosts`. They use the installed runtime SDK only, which

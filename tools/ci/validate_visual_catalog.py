@@ -27,6 +27,9 @@ FAMILIES = {"R": (23, "runtime"), "U": (10, "ui"),
             "G": (7, "game/campaign")}
 ORIGINAL_IDS = {f"{prefix}{number:02}" for prefix, (count, _) in FAMILIES.items()
                 for number in range(1, count + 1)}
+# Original groups whose feature the owner removed from the game. The original contract
+# still records them; adding an ID here needs that decision, not a missing capture.
+RETIRED_IDS = {"U06", "U07", "U09"}
 REQUIRED_ADDITIONS = {"R24", "R25", "G08", "G09", "G10"} | {f"B{i:02}" for i in range(9, 16)}
 SWEEP = ["/".join(cell) for cell in itertools.product(
     ("summer", "winter"), ("dawn", "noon", "dusk", "night"),
@@ -359,7 +362,10 @@ def validate(catalog: dict, root: Path) -> list[str]:
         require(isinstance(rows, list) and all(isinstance(r, dict) for r in rows), "rows must be objects")
         ids = [r.get("id") for r in rows]
         require(all(nonempty(i) for i in ids) and len(ids) == len(set(ids)), "missing or duplicate scenario IDs")
-        require({r["id"] for r in rows if r.get("origin") == "original"} == ORIGINAL_IDS,
+        retired = catalog["retired_original_groups"]
+        require([r["id"] for r in retired] == sorted(RETIRED_IDS) and all(nonempty(r["reason"]) for r in retired),
+                "retired original groups changed or lack a reason")
+        require({r["id"] for r in rows if r.get("origin") == "original"} == ORIGINAL_IDS - RETIRED_IDS,
                 "original R01-R23/U01-U10/D01-D22/B01-B08/G01-G07 roster changed")
         require(REQUIRED_ADDITIONS <= {r["id"] for r in rows if r.get("origin") == "added"},
                 "required added world/authoring/game scenario disappeared")
@@ -497,7 +503,8 @@ def summary(catalog: dict) -> str:
     rows = catalog["rows"]
     counts = {state: sum(row["execution_state"] == state for row in rows)
               for state in ("deficient_baseline", "ready_for_review", "approved")}
-    return (f"70 original groups; {len(rows) - 70} added groups; "
+    retired = len(RETIRED_IDS)
+    return (f"70 original groups, {retired} retired; {len(rows) - (70 - retired)} added groups; "
             f"{counts['deficient_baseline']} deficient baselines; "
             f"{counts['ready_for_review']} ready for review; {counts['approved']} approved")
 

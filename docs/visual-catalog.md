@@ -1,7 +1,9 @@
 # Visual scenario catalog and acceptance
 
 The [complete roster](visual-catalog-roster.md) restores all **70 original groups**:
-R01–R23, U01–U10, D01–D22, B01–B08 and G01–G07. Twelve added groups cover the
+R01–R23, U01–U10, D01–D22, B01–B08 and G01–G07. Three of them (U06 Photo mode,
+U07 Gallery and U09 Codex) are retired because photography was removed from the
+game; the catalog names each one with its reason. Twelve added groups cover the
 expanded world and authoring commitments, with explicit mappings to original
 parents. Added or split groups never replace original coverage. R01 contains all
 96 summer/winter cells; 48 summer cells alone are incomplete.
@@ -53,7 +55,7 @@ v0.3.1. Current-candidate Windows evidence remains pending. Required variants,
 performance targets and zero approvals remain unchanged. The scoped v0.3.0 owner
 Windows smoke is required separately from catalog completion.
 
-Runtime selectors and all ten shipped UI documents are mapped automatically.
+Runtime selectors and all shipped UI documents are mapped automatically.
 `forced_crash` is the explicit nonvisual selector exclusion. Lightning captures
 are part of the weather selector. Waterfall has a diagnostic test and no separate
 runtime selector. The UI screenshot producer retains only three default pages;

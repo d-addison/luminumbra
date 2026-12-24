@@ -324,7 +324,7 @@ Implementation dependencies:
 
 - S1: Immutable scenario packets, capture validation and explicit approval records.
 - S2: Serialized native capture and source-correlated measurement on freshly identified local hardware.
-- S5: Actual UI states and disposable public save/photo fixtures.
+- S5: Actual UI states and disposable public save fixtures.
 
 Capture: **missing**. No reviewed command retaining the complete required image/temporal packet has been established. Supporting source tests do not fill this gap.
 

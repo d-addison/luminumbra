@@ -10,6 +10,20 @@
     "blender": 8,
     "game/campaign": 7
   },
+  "retired_original_groups": [
+    {
+      "id": "U06",
+      "reason": "Photo mode was removed from the game. The free camera has no UI document of its own."
+    },
+    {
+      "id": "U07",
+      "reason": "The photo gallery was removed with photo mode."
+    },
+    {
+      "id": "U09",
+      "reason": "The codex could only be filled by photographs and was removed with photo mode."
+    }
+  ],
   "historical_baselines": {
     "source_commit": "17c70af79c96d600bde11b0fb13c59b7af15a105",
     "scenario_ids": [
@@ -47,7 +61,7 @@
     "S2": "Serialized native capture and source-correlated measurement on freshly identified local hardware.",
     "S3": "Current lighting, material, water and weather paths; diagnose existing defects first.",
     "S4": "Ground cover, canopy, material/UV/alpha and LOD controls with accepted pack preservation.",
-    "S5": "Actual UI states and disposable public save/photo fixtures.",
+    "S5": "Actual UI states and disposable public save fixtures.",
     "S6": "Terrain/streaming/spatial continuity, independent coverage, persistent world authority.",
     "S7": "Installed authoring/character/behavior integration and immutable source/tool/asset identity.",
     "S8": "Diagnostic atlas/backend outputs with honest native versus supporting evidence labels.",
@@ -2110,126 +2124,6 @@
       }
     },
     {
-      "id": "U06",
-      "origin": "original",
-      "parents": [],
-      "family": "ui",
-      "name": "Photo mode",
-      "priority": "P2",
-      "visual_goal": "Show a usable photographic composition workflow with legible camera controls and genuine output.",
-      "fixture": {
-        "status": "source_fixture",
-        "description": "Control overlay and clean saved image, exposure/FOV/filter variants, before/after actual framebuffer; wire to photo-mode tests and emitted file identity.",
-        "source_paths": [
-          "data/ui/photo_mode.rml",
-          "test/ui/ui_smoke_test.cpp",
-          "test/ui/ui_page_load_test.cpp"
-        ]
-      },
-      "required_variants": [
-        "control-overlay",
-        "clean-output",
-        "exposure",
-        "fov",
-        "filter"
-      ],
-      "temporal_evidence_required": true,
-      "dependencies": [
-        "S1",
-        "S5"
-      ],
-      "capture": {
-        "state": "missing",
-        "command": null,
-        "environment": {},
-        "scope": "No reviewed command retaining the complete required image/temporal packet has been established. Supporting source tests do not fill this gap."
-      },
-      "acceptance_checks": [
-        "Show a usable photographic composition workflow with legible camera controls and genuine output.",
-        "Control overlay and clean saved image, exposure/FOV/filter variants, before/after actual framebuffer; wire to photo-mode tests and emitted file identity.",
-        "Meet the shared packet contract and preserve independent regression checks; each listed variant is required."
-      ],
-      "reconciliation": {
-        "source_commit": "945ecd295835a838eed0169ff709e7aabc134fa1",
-        "finding": "Authored page and load assertions exist. Dedicated retained screenshots for every required interaction/state are missing."
-      },
-      "runtime_selector": null,
-      "execution_state": "not_captured",
-      "evidence": [],
-      "review_packet": null,
-      "approval": {
-        "state": "pending",
-        "packet_sha256": null,
-        "decision_reference": null
-      },
-      "next_action": "Trace actual photo-output path, capture control overlay and resulting clean image with camera/exposure settings; verify file and pixel identity. Native acceptance not produced for v0.3.0 is deferred to v0.3.1.",
-      "performance_requirements": {
-        "scope": "report_only",
-        "profile_count": 0,
-        "metrics": []
-      }
-    },
-    {
-      "id": "U07",
-      "origin": "original",
-      "parents": [],
-      "family": "ui",
-      "name": "Gallery",
-      "priority": "P2",
-      "visual_goal": "Make browsing actual captured photos attractive and readable with sensible empty/failure states.",
-      "fixture": {
-        "status": "source_fixture",
-        "description": "Empty/populated/selected/back navigation, thumbnails tied to actual full images; loading/missing states if implemented.",
-        "source_paths": [
-          "data/ui/gallery.rml",
-          "test/ui/ui_smoke_test.cpp",
-          "test/ui/ui_page_load_test.cpp"
-        ]
-      },
-      "required_variants": [
-        "empty",
-        "populated",
-        "selected",
-        "back",
-        "missing-image"
-      ],
-      "temporal_evidence_required": true,
-      "dependencies": [
-        "S1",
-        "S5"
-      ],
-      "capture": {
-        "state": "missing",
-        "command": null,
-        "environment": {},
-        "scope": "No reviewed command retaining the complete required image/temporal packet has been established. Supporting source tests do not fill this gap."
-      },
-      "acceptance_checks": [
-        "Make browsing actual captured photos attractive and readable with sensible empty/failure states.",
-        "Empty/populated/selected/back navigation, thumbnails tied to actual full images; loading/missing states if implemented.",
-        "Meet the shared packet contract and preserve independent regression checks; each listed variant is required."
-      ],
-      "reconciliation": {
-        "source_commit": "945ecd295835a838eed0169ff709e7aabc134fa1",
-        "finding": "Authored page and load assertions exist. Dedicated retained screenshots for every required interaction/state are missing."
-      },
-      "runtime_selector": null,
-      "execution_state": "not_captured",
-      "evidence": [],
-      "review_packet": null,
-      "approval": {
-        "state": "pending",
-        "packet_sha256": null,
-        "decision_reference": null
-      },
-      "next_action": "Populate gallery only from captured public fixtures, record empty/populated/selected states and tie each thumbnail to full original. Native acceptance not produced for v0.3.0 is deferred to v0.3.1.",
-      "performance_requirements": {
-        "scope": "report_only",
-        "profile_count": 0,
-        "metrics": []
-      }
-    },
-    {
       "id": "U08",
       "origin": "original",
       "parents": [],
@@ -2283,66 +2177,6 @@
         "decision_reference": null
       },
       "next_action": "Enumerate implemented HUD states, then capture bright/dark/busy contexts with triggering game state and readable scale variants. Native acceptance not produced for v0.3.0 is deferred to v0.3.1.",
-      "performance_requirements": {
-        "scope": "report_only",
-        "profile_count": 0,
-        "metrics": []
-      }
-    },
-    {
-      "id": "U09",
-      "origin": "original",
-      "parents": [],
-      "family": "ui",
-      "name": "Codex",
-      "priority": "P2",
-      "visual_goal": "Show well-organized readable discovery content and meaningful locked/unlocked states.",
-      "fixture": {
-        "status": "source_fixture",
-        "description": "Populated and undiscovered states, actual species/content identity, scrolling/focus and opening/closing behavior.",
-        "source_paths": [
-          "data/ui/codex.rml",
-          "test/ui/ui_smoke_test.cpp",
-          "test/ui/ui_page_load_test.cpp"
-        ]
-      },
-      "required_variants": [
-        "undiscovered",
-        "discovered",
-        "scroll",
-        "focus",
-        "open-close"
-      ],
-      "temporal_evidence_required": true,
-      "dependencies": [
-        "S1",
-        "S5"
-      ],
-      "capture": {
-        "state": "missing",
-        "command": null,
-        "environment": {},
-        "scope": "No reviewed command retaining the complete required image/temporal packet has been established. Supporting source tests do not fill this gap."
-      },
-      "acceptance_checks": [
-        "Show well-organized readable discovery content and meaningful locked/unlocked states.",
-        "Populated and undiscovered states, actual species/content identity, scrolling/focus and opening/closing behavior.",
-        "Meet the shared packet contract and preserve independent regression checks; each listed variant is required."
-      ],
-      "reconciliation": {
-        "source_commit": "945ecd295835a838eed0169ff709e7aabc134fa1",
-        "finding": "Authored page and load assertions exist. Dedicated retained screenshots for every required interaction/state are missing."
-      },
-      "runtime_selector": null,
-      "execution_state": "not_captured",
-      "evidence": [],
-      "review_packet": null,
-      "approval": {
-        "state": "pending",
-        "packet_sha256": null,
-        "decision_reference": null
-      },
-      "next_action": "Capture actual undiscovered/discovered species entries and navigation/scroll state from public content; separate live data from decorative examples. Native acceptance not produced for v0.3.0 is deferred to v0.3.1.",
       "performance_requirements": {
         "scope": "report_only",
         "profile_count": 0,

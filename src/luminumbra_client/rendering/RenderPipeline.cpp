@@ -7627,9 +7627,8 @@ void RenderPipeline::update_time_of_day(float deltaTime,
                                           sun_up_factor) *
                         tint;
 
-    // Deterministic time-of-day exposure fallback. GPU metering and manual
-    // photo EV override it when enabled. The shared day anchor keeps toggling
-    // photo mode at the default lens continuous. Render-only.
+    // Deterministic time-of-day exposure fallback. GPU metering and the manual
+    // exposure override replace it when enabled. Render-only.
     m_scene_exposure = Rendering::AutoExposureForElevation(sun_up_factor);
 
     // advance the wind-advected cloud scroll on the same tick-

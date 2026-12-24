@@ -13,8 +13,7 @@ and control transitions. High contrast hides motes and makes text panels opaque.
 | Display and graphics | Shorter stepper labels, wrapped shortcut help, full-width preset selection and stacked columns at large type. |
 | Audio and controls | Aligned values, common sliders and binding rows, a shorter developer shortcut action. |
 | Accessibility | Live theme, text, scale, contrast and motion controls with preview, defaults and revert. |
-| HUD | Dark backing for objectives, farming, hints and version. The center stays clear. |
-| Gallery, photo mode and codex | Scrolling collections, shared star icons, legible lens values and a capture verdict. Removed inactive paging and Keep/Retake prompts. Capture still saves automatically. |
+| HUD | Dark backing for farming, hints and version. The center stays clear. |
 | Loading, progress and dialogs | Wrapped loading status, separate percentage, themed bars and named overwrite and delete confirmations. |
 | Toasts and errors | Escaped, wrapped notices expire after seven seconds on the presentation clock. |
 | Developer console and panels | Shared ImGui palette and Lora, wrapped logs, responsive parameter rows, plots and status colors. |
@@ -36,6 +35,7 @@ protects unreadable and future files from overwrite.
 - The earlier layouts exposed 2.03 to 1 contrast for locked codex names,
   missing rating glyphs and overflowing photo and creation labels. The expanded
   gate passes all 176 layouts. The motion test caught visible motes when disabled.
+  The gallery, photo and codex screens were later removed.
   A lens test caught a 104 px ISO value in a 95 px column. Both now pass.
   See `build/gate-red.log`, `build/motion-red.log`, `build/readout-red.log`,
   `build/suite-ui_smoke_test.log` and `build/sheets.log`.

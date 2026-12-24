@@ -55,10 +55,6 @@ struct InputCallbackBindings {
     LocalBodyHost* localBody = nullptr;
 };
 
-// Closes the Codex screen: the one close path shared by the keyboard (C or Escape through the
-// UI owner) and the controller (a fresh dismiss press while the Codex owns input). Releases
-// no gameplay action; the next ownership refresh returns input to gameplay.
-void CloseCodexScreen(ClientAppContext& app, Luminumbra::Client::RmlUiManager* uiManager);
 void InstallInputCallbacks(GLFWwindow* window);
 void RefreshInputOwnership(GLFWwindow* window);
 void RefreshInputSettings(GLFWwindow* window);
@@ -79,5 +75,11 @@ void menu_scroll_callback(GLFWwindow* window, double xoffset, double yoffset);
 void GLFWErrorCallback(int error, const char* description);
 void SetGameState(GLFWwindow* window, GameStateManager& gameStateManager, GameState newState);
 void SetGamePaused(GLFWwindow* window, bool paused);
+// Enters the free camera from the current view, or leaves it and restores that view.
+// Entering is refused outside a world and while paused.
+void SetFreeCamera(GLFWwindow* window, bool active);
+// Flies the free camera from the held movement keys and puts its pose on the camera.
+// Call once per frame after the player and world updates. No effect while inactive.
+void UpdateFreeCamera(GLFWwindow* window, float seconds);
 
 } // namespace Luminumbra::Client::App

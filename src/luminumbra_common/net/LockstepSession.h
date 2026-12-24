@@ -7,7 +7,7 @@
 //   Rollback netcode exists to hide input latency in reaction-critical COMPETITIVE
 //   play; its price is N-tick re-simulation + a full world snapshot/restore every
 //   frame. Our world tick includes chunk streaming, water, and physics, so rollback
-//   re-simulation would be brutal -- and Project Capture is a zen co-op photography
+//   re-simulation would be brutal -- and this is a co-op survival and exploration
 //   game with no competitive latency demands. Rollback is therefore REJECTED,
 //   permanently, for this title. We adopt the 1500-Archers delay-based model on the
 //   30 Hz SimulationClock: a client's input for tick T is scheduled AHEAD and applied

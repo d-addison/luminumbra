@@ -3819,8 +3819,8 @@
     {
       "id": "dw.calendar.062",
       "source": "docs/distant-world.md#simulation-clock-and-calendar",
-      "quote": "photo hold and later scenario pins retain precedence.",
-      "text": "photo hold and later scenario pins retain precedence."
+      "quote": "later scenario pins retain precedence.",
+      "text": "later scenario pins retain precedence."
     },
     {
       "id": "dw.calendar.063",

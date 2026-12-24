@@ -96,54 +96,27 @@ protected:
         return command;
     }
 
-    void CheckPhoto() {
-        PlayerOverlayInput overlay(host.Commands());
+    void CheckFreeCamera() {
+        auto& view = app.hud.freeCamera;
         Tap(GLFW_KEY_P);
-        ASSERT_TRUE(overlay.photo_mode_active());
-        EXPECT_FALSE(legacy->photo_mode_active());
+        ASSERT_TRUE(view.active());
+        EXPECT_FALSE(host.GameplayAllowed());
         Tap(GLFW_KEY_ENTER);
-        Tap(GLFW_KEY_L);
-        app.hud.paused = true;
-        RefreshInputOwnership(window);
-        Tap(GLFW_KEY_ENTER);
-        app.hud.paused = false;
-        RefreshInputOwnership(window);
-        EXPECT_FALSE(overlay.TakeHud().shutter) << "captured shutter replayed";
-        EXPECT_EQ(overlay.TakeEnvironment().day, 0);
-        app.hud.rebindCaptureAction = static_cast<int>(InputAction::Shutter);
-        Tap(GLFW_KEY_F8);
-        EXPECT_EQ(host.key(InputAction::Shutter), GLFW_KEY_F8);
-        EXPECT_FALSE(overlay.TakeHud().shutter);
-        Tap(GLFW_KEY_ENTER);
-        EXPECT_FALSE(overlay.TakeHud().shutter);
-        Tap(GLFW_KEY_F8);
-        Key(GLFW_KEY_RIGHT_BRACKET, GLFW_PRESS);
-        Key(GLFW_KEY_RIGHT_BRACKET, GLFW_REPEAT);
-        Key(GLFW_KEY_RIGHT_BRACKET, GLFW_RELEASE);
-        Tap(GLFW_KEY_MINUS);
-        Tap(GLFW_KEY_PERIOD);
-        Tap(GLFW_KEY_SEMICOLON);
-        Tap(GLFW_KEY_L);
-        Tap(GLFW_KEY_T);
-        const auto environment = overlay.TakeEnvironment();
-        EXPECT_FLOAT_EQ(environment.day, 0.02f);
-        EXPECT_EQ(environment.weather, 1);
-        EXPECT_EQ(overlay.TakeEnvironment().weather, 0);
-        const auto hud = overlay.TakeHud();
-        EXPECT_TRUE(hud.shutter);
-        EXPECT_FLOAT_EQ(hud.aperture, 0.6f);
-        EXPECT_FLOAT_EQ(hud.focus, -0.25f);
-        EXPECT_FLOAT_EQ(hud.shutter_speed, 0.333f);
-        EXPECT_FLOAT_EQ(hud.iso, -0.333f);
-        EXPECT_FALSE(overlay.TakeHud().shutter);
+        EXPECT_TRUE(view.TakeScreenshotRequest());
+        EXPECT_FALSE(view.TakeScreenshotRequest());
+        Tap(GLFW_KEY_F);
+        EXPECT_TRUE(host.Commands().TakeFarming().none()) << "the free camera owns the keys";
         Tap(GLFW_KEY_P);
-        Tap(GLFW_KEY_C);
-        EXPECT_TRUE(overlay.TakeHud().codex);
-        EXPECT_FALSE(overlay.TakeHud().codex);
-        app.hud.codexOpen = true;
-        Tap(GLFW_KEY_C);
-        EXPECT_FALSE(app.hud.codexOpen);
-        EXPECT_FALSE(overlay.TakeHud().codex);
+        ASSERT_FALSE(view.active());
+        app.hud.rebindCaptureAction = static_cast<int>(InputAction::Screenshot);
+        Tap(GLFW_KEY_F8);
+        EXPECT_EQ(host.key(InputAction::Screenshot), GLFW_KEY_F8);
+        Tap(GLFW_KEY_P);
+        Tap(GLFW_KEY_ENTER);
+        EXPECT_FALSE(view.TakeScreenshotRequest());
+        Tap(GLFW_KEY_F8);
+        EXPECT_TRUE(view.TakeScreenshotRequest());
+        Tap(GLFW_KEY_P);
         Tap(GLFW_KEY_F);
         EXPECT_EQ(host.Commands().TakeFarming().count(), 1u);
         EXPECT_TRUE(host.Commands().TakeFarming().none());
@@ -269,7 +242,7 @@ protected:
 };
 
 TEST_F(BodyHostCutover, Local) {
-    CheckPhoto();
+    CheckFreeCamera();
     CheckRelease();
     CheckNoclip();
 }
@@ -338,18 +311,12 @@ TEST_F(BodyHostCutover, LocalViewAndAnchor) {
 
 TEST_F(BodyHostCutover, LocalLegacyDelegate) {
     bindings.localBody = nullptr;
-    PlayerOverlayInput overlay(legacy.get());
     Tap(GLFW_KEY_P);
     Tap(GLFW_KEY_ENTER);
-    Tap(GLFW_KEY_EQUAL);
-    Tap(GLFW_KEY_K);
-    EXPECT_TRUE(overlay.photo_mode_active());
-    EXPECT_FLOAT_EQ(overlay.TakeEnvironment().day, -0.02f);
-    const auto commands = overlay.TakeHud();
-    EXPECT_TRUE(commands.shutter);
-    EXPECT_FLOAT_EQ(commands.focus, 0.25f);
-    EXPECT_FALSE(legacy->consume_shutter_request());
-    EXPECT_FALSE(host.Commands().PhotoActive());
+    EXPECT_TRUE(app.hud.freeCamera.active());
+    EXPECT_TRUE(app.hud.freeCamera.TakeScreenshotRequest());
+    Tap(GLFW_KEY_P);
+    EXPECT_FALSE(app.hud.freeCamera.active());
 }
 
 TEST_F(BodyHostCutover, LocalPrediction) {
@@ -368,10 +335,10 @@ TEST_F(BodyHostCutover, LocalPrediction) {
     client::Input::GamepadFrame pad;
     pad.connected = true;
     pad.move_y = 0.5f;
-    pad.pressed.set(static_cast<std::size_t>(InputAction::ToggleCodex));
+    pad.pressed.set(static_cast<std::size_t>(InputAction::FarmPlant));
     pad.held = pad.pressed;
     local.ApplyGamepadFrame(pad, 0.1);
-    EXPECT_TRUE(local.Commands().TakeHud().codex);
+    EXPECT_EQ(local.Commands().TakeFarming().count(), 1u);
     ASSERT_TRUE(local.Dispatch(1));
     EXPECT_FALSE(local.Dispatch(1));
     EXPECT_EQ(prediction->owner().ledger.carry.pace, 32768);

@@ -9,22 +9,7 @@
     [
       "headers",
       "src/luminumbra_client/app/ClientAppContext.h",
-      "src/luminumbra_client/app/PhotoEnvironment.h"
-    ],
-    [
-      "headers",
-      "src/luminumbra_client/app/ClientAppContext.h",
       "src/luminumbra_common/ai/CreatureSpeciesRegistry.h"
-    ],
-    [
-      "headers",
-      "src/luminumbra_client/app/ClientAppContext.h",
-      "src/luminumbra_common/game/Objectives.h"
-    ],
-    [
-      "headers",
-      "src/luminumbra_client/app/ClientAppContext.h",
-      "src/luminumbra_common/game/PhotoMode.h"
     ],
     [
       "headers",
@@ -35,11 +20,6 @@
       "headers",
       "src/luminumbra_client/app/SessionExit.h",
       "src/luminumbra_common/world/GameSession.h"
-    ],
-    [
-      "headers",
-      "src/luminumbra_client/rendering/ExposureModel.h",
-      "src/luminumbra_common/game/PhotoCamera.h"
     ],
     [
       "headers",
@@ -229,32 +209,12 @@
     [
       "luminumbra_client",
       "src/luminumbra_client/app/ClientAppContext.h",
-      "src/luminumbra_client/app/PhotoEnvironment.h"
-    ],
-    [
-      "luminumbra_client",
-      "src/luminumbra_client/app/ClientAppContext.h",
       "src/luminumbra_common/ai/CreatureSpeciesRegistry.h"
     ],
     [
       "luminumbra_client",
       "src/luminumbra_client/app/ClientAppContext.h",
-      "src/luminumbra_common/game/Objectives.h"
-    ],
-    [
-      "luminumbra_client",
-      "src/luminumbra_client/app/ClientAppContext.h",
-      "src/luminumbra_common/game/PhotoMode.h"
-    ],
-    [
-      "luminumbra_client",
-      "src/luminumbra_client/app/ClientAppContext.h",
       "src/luminumbra_common/systems/FarmingSystem.h"
-    ],
-    [
-      "luminumbra_client",
-      "src/luminumbra_client/app/DebugOverlays.cpp",
-      "src/luminumbra_client/player/PlayerController.h"
     ],
     [
       "luminumbra_client",
@@ -265,11 +225,6 @@
       "luminumbra_client",
       "src/luminumbra_client/app/DebugOverlays.cpp",
       "src/luminumbra_common/components/PlantComponents.h"
-    ],
-    [
-      "luminumbra_client",
-      "src/luminumbra_client/app/DebugOverlays.cpp",
-      "src/luminumbra_common/game/CodexView.h"
     ],
     [
       "luminumbra_client",
@@ -333,16 +288,6 @@
     ],
     [
       "luminumbra_client",
-      "src/luminumbra_client/rendering/ExposureModel.h",
-      "src/luminumbra_common/game/PhotoCamera.h"
-    ],
-    [
-      "luminumbra_client",
-      "src/luminumbra_client/rendering/PixelIo.cpp",
-      "src/luminumbra_common/game/PhotoMode.h"
-    ],
-    [
-      "luminumbra_client",
       "src/luminumbra_client/rendering/SceneSurvey.cpp",
       "src/luminumbra_common/world/GameSession.h"
     ],
@@ -359,22 +304,7 @@
     [
       "luminumbra_client_main",
       "src/luminumbra_client/app/ClientAppContext.h",
-      "src/luminumbra_client/app/PhotoEnvironment.h"
-    ],
-    [
-      "luminumbra_client_main",
-      "src/luminumbra_client/app/ClientAppContext.h",
       "src/luminumbra_common/ai/CreatureSpeciesRegistry.h"
-    ],
-    [
-      "luminumbra_client_main",
-      "src/luminumbra_client/app/ClientAppContext.h",
-      "src/luminumbra_common/game/Objectives.h"
-    ],
-    [
-      "luminumbra_client_main",
-      "src/luminumbra_client/app/ClientAppContext.h",
-      "src/luminumbra_common/game/PhotoMode.h"
     ],
     [
       "luminumbra_client_main",
@@ -504,21 +434,6 @@
     [
       "luminumbra_client_main",
       "src/luminumbra_client/main_client.cpp",
-      "src/luminumbra_common/game/CodexView.h"
-    ],
-    [
-      "luminumbra_client_main",
-      "src/luminumbra_client/main_client.cpp",
-      "src/luminumbra_common/game/Objectives.h"
-    ],
-    [
-      "luminumbra_client_main",
-      "src/luminumbra_client/main_client.cpp",
-      "src/luminumbra_common/game/PhotoMode.h"
-    ],
-    [
-      "luminumbra_client_main",
-      "src/luminumbra_client/main_client.cpp",
       "src/luminumbra_common/systems/CreatureProcgen.h"
     ],
     [
@@ -540,11 +455,6 @@
       "luminumbra_client_main",
       "src/luminumbra_client/main_client.cpp",
       "src/luminumbra_common/world/GameSession.h"
-    ],
-    [
-      "luminumbra_client_main",
-      "src/luminumbra_client/rendering/ExposureModel.h",
-      "src/luminumbra_common/game/PhotoCamera.h"
     ],
     [
       "luminumbra_client_main",
@@ -584,22 +494,7 @@
     [
       "luminumbra_client_qa",
       "src/luminumbra_client/app/ClientAppContext.h",
-      "src/luminumbra_client/app/PhotoEnvironment.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/app/ClientAppContext.h",
       "src/luminumbra_common/ai/CreatureSpeciesRegistry.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/app/ClientAppContext.h",
-      "src/luminumbra_common/game/Objectives.h"
-    ],
-    [
-      "luminumbra_client_qa",
-      "src/luminumbra_client/app/ClientAppContext.h",
-      "src/luminumbra_common/game/PhotoMode.h"
     ],
     [
       "luminumbra_client_qa",

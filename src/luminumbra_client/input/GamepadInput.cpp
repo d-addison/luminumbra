@@ -56,9 +56,8 @@ GamepadBindings GamepadBindings::Defaults() {
     bindings.Bind(InputAction::NoclipUp, GamepadButton::RightBumper);
     bindings.Bind(InputAction::NoclipDown, GamepadButton::LeftBumper);
     bindings.Bind(InputAction::ToggleNoclip, GamepadButton::Back);
-    bindings.Bind(InputAction::TogglePhotoMode, GamepadButton::DpadUp);
-    bindings.Bind(InputAction::Shutter, GamepadButton::RightTrigger);
-    bindings.Bind(InputAction::ToggleCodex, GamepadButton::DpadDown);
+    bindings.Bind(InputAction::ToggleFreeCamera, GamepadButton::DpadUp);
+    bindings.Bind(InputAction::Screenshot, GamepadButton::RightTrigger);
     // Body controls. Plain buttons first, then chords on the left bumper (which keeps its
     // plain NoclipDown binding while no chord is engaged).
     bindings.Bind(InputAction::Use, GamepadButton::RightTrigger);
@@ -189,9 +188,6 @@ GamepadFrame GamepadInput::Poll(const GamepadGate& gate) {
     if (!fresh && !gate.gameplay_allowed)
         m_navigationPressed = down & ~m_navigationHeld;
     m_navigationHeld = down;
-    if (gate.dismissible_screen_open && (m_navigationPressed.test(Index(GamepadButton::B)) ||
-                                         NavigationPressed(InputAction::ToggleCodex)))
-        frame.dismiss_screen = true;
 
     // A fresh device starts with everything it already holds quarantined, and so does any
     // ownership change (or capture) since the previous poll.

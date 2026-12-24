@@ -55,7 +55,7 @@ TEST(LocalizationTest, LoadsShippedBaseLocaleCatalog) {
     EXPECT_FALSE(catalog.display_name.empty());
     EXPECT_GE(catalog.strings.size(), 40u);
     EXPECT_TRUE(catalog.strings.contains("menu.new_world"));
-    EXPECT_TRUE(catalog.strings.contains("hud.objective_progress"));
+    EXPECT_TRUE(catalog.strings.contains("controls.free_camera"));
     EXPECT_TRUE(catalog.strings.contains("accessibility.color_palette"));
 }
 
@@ -114,7 +114,7 @@ TEST(LocalizationTest, RejectsInvalidCatalogStructures) {
 
     EXPECT_FALSE(ValidateLocaleKey("Bad.Key"));
     EXPECT_FALSE(ValidateLocaleKey("trailing."));
-    EXPECT_TRUE(ValidateLocaleKey("hud.objective_progress"));
+    EXPECT_TRUE(ValidateLocaleKey("controls.free_camera"));
     EXPECT_FALSE(ValidateLocaleTag("english"));
     EXPECT_TRUE(ValidateLocaleTag("en-US"));
     EXPECT_TRUE(ValidateLocaleTag("qps-ploc"));
@@ -191,7 +191,7 @@ TEST(LocalizationTest, PseudoLocaleIsDeterministicAndPreservesPlaceholders) {
     catalog_set.SetBase(base);
     catalog_set.SetPseudoLocale(true);
     EXPECT_EQ(catalog_set.ActiveLocaleTag(), "qps-ploc");
-    const std::string_view resolved = catalog_set.Resolve("hud.tutorial_prompt");
+    const std::string_view resolved = catalog_set.Resolve("accessibility.preview_secondary");
     EXPECT_NE(resolved.find("{key}"), std::string_view::npos);
     EXPECT_EQ(resolved.front(), '[');
     EXPECT_EQ(resolved.back(), ']');
@@ -342,13 +342,13 @@ TEST(AccessibilityModelTest, RebindableControlsVerificationRejectsConflictsAndMi
         {"MoveForward", 87},
         {"MoveBack", 83},
         {"Jump", 32},
-        {"TogglePhotoMode", 80},
+        {"ToggleFreeCamera", 80},
     };
     const std::vector<std::string> required = {
         "MoveForward",
         "MoveBack",
         "Jump",
-        "TogglePhotoMode",
+        "ToggleFreeCamera",
     };
 
     EXPECT_TRUE(VerifyRebindableControls(bindings, required).empty());
@@ -360,9 +360,9 @@ TEST(AccessibilityModelTest, RebindableControlsVerificationRejectsConflictsAndMi
     EXPECT_EQ(bindings["Jump"], 74);
 
     bindings["Sprint"] = 87;
-    bindings["Shutter"] = 0;
+    bindings["Screenshot"] = 0;
     const auto issues =
-        VerifyRebindableControls(bindings, {"MoveForward", "Shutter", "UnboundAction"});
+        VerifyRebindableControls(bindings, {"MoveForward", "Screenshot", "UnboundAction"});
     EXPECT_EQ(issues.size(), 3u);
 }
 

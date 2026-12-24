@@ -745,8 +745,8 @@ public:
     // default — the analytic AutoExposureForElevation curve stays the auto source
     // ( is satisfied by it); ON routes the mean-log-luminance readback
     // (luminance_meter stage -> AsyncReadbackRing -> the damped servo in
-    // prepare_frame) into the auto half of SelectRenderExposure. Manual photo EV
-    // overrides either. Render-only; never world_hash.
+    // prepare_frame) into the auto half of SelectRenderExposure. A manual override
+    // wins over either. Render-only; never world_hash.
     void set_auto_exposure_metered(bool on) {
         m_auto_exposure_metered = on;
     }
@@ -982,10 +982,8 @@ public:
     float get_moon_illumination() const {
         return m_moonIllumination;
     }
-    //  rendering ( /  ): photo-mode MANUAL exposure override.
-    // When photo mode is active the player's lens (aperture/shutter/ISO -> EV) drives the
-    // render exposure directly (see ExposureModel.h), OVERRIDING the analytic time-of-day
-    // curve so the photographer exposes for the light. >0 forces the multiplier;
+    // Manual exposure override for captures and previews. It wins over the analytic
+    // time-of-day curve (see ExposureModel.h). >0 forces the multiplier;
     // <0 (the default) restores the automatic TOD exposure. Render-only; never world_hash.
     void set_exposure_override(float mult) {
         m_exposureOverride = mult;
@@ -1741,8 +1739,7 @@ private:
     // exposure (noon image preserved); lifts at night for navigability; dips through the
     // golden-hour band for contrast/mood. Render-only — never world_hash.
     float m_scene_exposure = 1.12f;
-    //  rendering: photo-mode manual exposure override. >0 forces the render
-    // exposure (mapped from the lens EV by ExposureModel::ManualExposureMultiplier) over
+    // Manual exposure override. >0 forces the render exposure over
     // m_scene_exposure; <0 (default) selects the automatic TOD exposure. See
     // ExposureModel::SelectRenderExposure — the precedence applied at ctx assembly.
     // Render-only; never world_hash.

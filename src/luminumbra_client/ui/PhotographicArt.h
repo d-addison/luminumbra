@@ -81,16 +81,13 @@ inline TgaImage Glyph(std::string_view name) {
         d.Line(6, 4, 19, 12);
         d.Line(19, 12, 6, 20);
         d.Line(6, 4, 6, 20);
-    } else if (name == "gallery" || name == "graphics") {
-        if (name == "gallery")
-            d.Box(2, 4, 22, 20);
+    } else if (name == "graphics") {
         d.Ring(15.5f, 8.5f, 1.7f);
         d.Line(3, 18, 9, 10);
         d.Line(9, 10, 16, 19);
         d.Line(14, 16, 18, 13);
         d.Line(18, 13, 21, 17);
-        if (name == "graphics")
-            d.Line(2, 19, 22, 19);
+        d.Line(2, 19, 22, 19);
     } else if (name == "settings" || name == "controls") {
         for (int i = 0; i < 3; ++i) {
             const float x = i == 1 ? 15.5f : 8.5f, y = static_cast<float>(6 + i * 6);
@@ -131,35 +128,10 @@ inline TgaImage Glyph(std::string_view name) {
         d.Line(2, 12, 21, 12);
         d.Line(15, 6, 21, 12);
         d.Line(15, 18, 21, 12);
-    } else if (name == "star") {
-        for (int i = 0; i < 10; ++i) {
-            const float angle = static_cast<float>(i) * 0.62831853f;
-            const float next = angle + 0.62831853f;
-            const float r = i % 2 == 0 ? 10.0f : 4.5f;
-            const float t = i % 2 == 0 ? 4.5f : 10.0f;
-            d.Line(12 + std::sin(angle) * r,
-                   12 - std::cos(angle) * r,
-                   12 + std::sin(next) * t,
-                   12 - std::cos(next) * t,
-                   2);
-        }
-    } else if (name == "camera") {
-        d.Box(2, 7, 22, 20);
-        d.Ring(12, 13.5f, 4);
-        d.Line(8, 4, 16, 4);
     } else {
         return {};
     }
     return std::move(d.image);
-}
-
-// Lora has no Unicode rating glyphs. The codex and shutter use the same marks.
-inline std::string PhotoRating(int stars) {
-    std::string result;
-    for (int i = 0; i < 5; ++i)
-        result += i < stars ? R"(<img class="rating earned" src="glyph-star"/>)"
-                            : R"(<img class="rating" src="glyph-star"/>)";
-    return result;
 }
 
 // Two static masks. Motion belongs to the presentation clock through RCSS.

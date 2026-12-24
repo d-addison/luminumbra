@@ -142,27 +142,14 @@ inline bool RegisterGameScreens(UI::ScreenRegistry& registry) {
          "settings_revert",
          "apply_settings_btn",
          "back_btn",
-         "kb_TogglePhotoMode",
-         "kb_Shutter",
+         "kb_ToggleFreeCamera",
+         "kb_Screenshot",
          "kb_MoveForward",
          "kb_MoveBack",
          "kb_Jump",
          "kb_Sprint"},
         SettingsParameters());
-    add("gallery.rml", "Photo gallery", "back_btn", "main_menu.rml");
-    add("hud.rml",
-        "Heads-up display",
-        "",
-        "",
-        {"tutorial_hint",
-         "obj_progress",
-         "obj_count",
-         "obj_title",
-         "farming_panel",
-         "farm_inv",
-         "farm_crop"});
-    add("photo_mode.rml", "Camera", "", "hud.rml");
-    add("codex.rml", "Codex", "", "hud.rml");
+    add("hud.rml", "Heads-up display", "", "", {"farming_panel", "farm_inv", "farm_crop"});
     add("window.rml", "Content window", "", "main_menu.rml");
     return registered;
 }

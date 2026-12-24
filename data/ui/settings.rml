@@ -72,13 +72,13 @@
                         <!-- Keybind rows bound to real input actions; click a row to rebind
                         (the next key press is captured). Chips are filled from the current
                         bindings on load. -->
-                        <div class="keybind-row keybind-rebind" data-action="TogglePhotoMode">
-                            <span class="keybind-label">photo mode</span>
-                            <span class="keybind-chip" id="kb_TogglePhotoMode">P</span>
+                        <div class="keybind-row keybind-rebind" data-action="ToggleFreeCamera">
+                            <span class="keybind-label">free camera</span>
+                            <span class="keybind-chip" id="kb_ToggleFreeCamera">P</span>
                         </div>
-                        <div class="keybind-row keybind-rebind" data-action="Shutter">
-                            <span class="keybind-label">shutter</span>
-                            <span class="keybind-chip" id="kb_Shutter">Enter</span>
+                        <div class="keybind-row keybind-rebind" data-action="Screenshot">
+                            <span class="keybind-label">screenshot</span>
+                            <span class="keybind-chip" id="kb_Screenshot">Enter</span>
                         </div>
                         <div class="keybind-row keybind-rebind" data-action="MoveForward">
                             <span class="keybind-label">move forward</span>
@@ -109,8 +109,8 @@
                         <div id="fields_accessibility"></div>
                         <div class="sample">
                             <div class="eyebrow">Text preview</div>
-                            <p>Photograph your first creature</p>
-                            <p class="text-secondary">Press P to raise your camera.</p>
+                            <p>The light fades early in the valley.</p>
+                            <p class="text-secondary">Press P for the free camera.</p>
                         </div>
                     </div>
                     <div id="page_graphics" class="hidden">

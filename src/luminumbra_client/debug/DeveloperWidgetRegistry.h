@@ -28,12 +28,12 @@ bool ValidChord(KeyChord chord);
 enum BindingScope : unsigned {
     Global = 1,
     Gameplay = 2,
-    Photo = 4
+    FreeCamera = 4
 };
 struct BindingDef {
     std::string id;
     std::optional<KeyChord> default_binding;
-    unsigned scopes = Global | Gameplay | Photo;
+    unsigned scopes = Global | Gameplay | FreeCamera;
 };
 
 // Both registries use this one authority. Reserved gameplay bindings are read-only.

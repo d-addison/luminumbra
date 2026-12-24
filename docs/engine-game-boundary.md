@@ -13,7 +13,7 @@ rules, authoritative game components, composition, content and presentation.
 |---|---|
 | Engine core | Lifecycle, stable identities, ECS services, jobs, deterministic scheduling/RNG, registration, canonical encoding, commands and diagnostics |
 | Optional engine modules | Rendering, physics/character movement, animation, voxel storage/generation/streaming, water/weather and field solvers, audio, UI/input, scripting, persistence/network/replay mechanisms, reusable AI and behavior facilities |
-| Game | Species/ecosystem rules, diets and reproduction conditions, farming yields, photography/codex/objectives/difficulty, aether meaning, abilities, authored biomes/materials/presets, screens/HUD, soundscapes and the composition of selected modules |
+| Game | Species/ecosystem rules, diets and reproduction conditions, farming yields, difficulty, aether meaning, abilities, authored biomes/materials/presets, screens/HUD, soundscapes and the composition of selected modules |
 
 Aether is a game implementation of a reusable field concept. An optional engine
 field module can supply storage, sampling, diffusion, decay and generic source/sink

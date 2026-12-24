@@ -275,7 +275,7 @@ TEST_F(InputCaptureOneShotTest, BackDoesNotDismissPauseUnderAnotherRegisteredMen
     EXPECT_EQ(router_.Contexts().Focused(), pause);
 }
 
-TEST_F(InputCaptureOneShotTest, PhotoGamepadChordAndBackNeverReachThePlayer) {
+TEST_F(InputCaptureOneShotTest, FreeCameraGamepadChordAndBackNeverReachThePlayer) {
     using namespace Luminumbra::Client::Input;
     struct Pad final : IGamepadBackend {
         GamepadRawState state;
@@ -289,7 +289,7 @@ TEST_F(InputCaptureOneShotTest, PhotoGamepadChordAndBackNeverReachThePlayer) {
     backend.state.connected = true;
     backend.state.device_id = 1;
     GamepadInput pad(backend);
-    pad.Bindings().Bind(InputAction::Shutter, GamepadButton::A, GamepadButton::LeftBumper);
+    pad.Bindings().Bind(InputAction::Screenshot, GamepadButton::A, GamepadButton::LeftBumper);
     const auto poll = [&] {
         const auto frame = pad.Poll(MakeGamepadGate(router_));
         EXPECT_TRUE(frame.pressed.none());
@@ -297,23 +297,23 @@ TEST_F(InputCaptureOneShotTest, PhotoGamepadChordAndBackNeverReachThePlayer) {
         DispatchUiNavigation(window_, pad);
     };
     poll();
-    Key(player_->key(InputAction::TogglePhotoMode), GLFW_PRESS);
-    Key(player_->key(InputAction::TogglePhotoMode), GLFW_RELEASE);
-    ASSERT_TRUE(player_->photo_mode_active());
+    Key(player_->key(InputAction::ToggleFreeCamera), GLFW_PRESS);
+    Key(player_->key(InputAction::ToggleFreeCamera), GLFW_RELEASE);
+    ASSERT_TRUE(app_.hud.freeCamera.active());
     auto& buttons = backend.state.buttons;
     buttons.set(static_cast<std::size_t>(GamepadButton::A));
     poll();
-    EXPECT_FALSE(player_->consume_shutter_request());
+    EXPECT_FALSE(app_.hud.freeCamera.TakeScreenshotRequest());
     buttons.reset();
     buttons.set(static_cast<std::size_t>(GamepadButton::LeftBumper));
     poll();
     buttons.set(static_cast<std::size_t>(GamepadButton::A));
     poll();
-    EXPECT_TRUE(player_->consume_shutter_request());
+    EXPECT_TRUE(app_.hud.freeCamera.TakeScreenshotRequest());
     EXPECT_FALSE(Snapshot().wantsToJump);
     buttons.set(static_cast<std::size_t>(GamepadButton::B));
     poll();
-    EXPECT_FALSE(player_->photo_mode_active());
+    EXPECT_FALSE(app_.hud.freeCamera.active());
     poll();
     EXPECT_FALSE(Snapshot().wantsToCrouch);
     EXPECT_TRUE(router_.GameplayAllowed());
@@ -341,34 +341,61 @@ TEST_F(InputCaptureOneShotTest, ResizeAndFocusLossNeutralizeEvenWithinOneEventBa
     }
 }
 
-TEST_F(InputCaptureOneShotTest, PhotoToolsOwnTheCameraWithoutMovingOrJumpingThePlayer) {
+TEST_F(InputCaptureOneShotTest, FreeCameraTakesTheViewWithoutMovingOrTurningThePlayer) {
     const auto tap = [this](int key) {
         Key(key, GLFW_PRESS);
         Key(key, GLFW_RELEASE);
     };
     config_.user().mouse_sensitivity = 0.5f;
-    config_.user().keybinds["Shutter"] = player_->key(InputAction::Jump);
+    config_.user().keybinds["Screenshot"] = player_->key(InputAction::Jump);
     player_->ApplyKeyBindings(config_);
     router_.Contexts().SetSettings({.invert_y = true});
     RefreshInputSettings(window_);
     content_scale_callback(window_, 2.0f, 1.5f);
     EXPECT_FLOAT_EQ(router_.Contexts().Settings().dpi_x, 2.0f);
     EXPECT_FLOAT_EQ(router_.Contexts().Settings().dpi_y, 1.5f);
-    tap(player_->key(InputAction::TogglePhotoMode));
-    ASSERT_TRUE(player_->photo_mode_active());
+    tap(player_->key(InputAction::ToggleFreeCamera));
+    ASSERT_TRUE(app_.hud.freeCamera.active());
     EXPECT_FALSE(router_.GameplayAllowed());
     EXPECT_FALSE(router_.GameplayKeyAllowed(GLFW_KEY_W));
+    EXPECT_TRUE(router_.FreeCameraKeyAllowed(GLFW_KEY_W));
     const float pitch = camera_->Pitch;
     mouse_callback(window_, 10, 20);
     mouse_callback(window_, 10, 30);
     EXPECT_FLOAT_EQ(camera_->Pitch, pitch + 5.0f);
+    app_.hud.freeCamera.ShowPlayer(*camera_);
+    EXPECT_FLOAT_EQ(camera_->Pitch, pitch) << "the player update must see the player's own view";
+    app_.hud.freeCamera.Apply(*camera_);
+    EXPECT_FLOAT_EQ(camera_->Pitch, pitch + 5.0f);
     tap(player_->key(InputAction::Jump));
     EXPECT_FALSE(Snapshot().wantsToJump);
-    EXPECT_TRUE(player_->consume_shutter_request());
+    EXPECT_TRUE(app_.hud.freeCamera.TakeScreenshotRequest());
     tap(GLFW_KEY_ESCAPE);
     EXPECT_FALSE(app_.hud.paused);
-    EXPECT_FALSE(player_->photo_mode_active());
+    EXPECT_FALSE(app_.hud.freeCamera.active());
+    EXPECT_FLOAT_EQ(camera_->Pitch, pitch);
     EXPECT_TRUE(router_.GameplayAllowed());
+    EXPECT_FALSE(router_.FreeCameraKeyAllowed(GLFW_KEY_W));
+}
+
+TEST_F(InputCaptureOneShotTest, FreeCameraIsRefusedOutsideTheWorldAndWhilePaused) {
+    const auto press = [this] {
+        Key(player_->key(InputAction::ToggleFreeCamera), GLFW_PRESS);
+        Key(player_->key(InputAction::ToggleFreeCamera), GLFW_RELEASE);
+    };
+    bindings_.in_world = false;
+    SetFreeCamera(window_, true);
+    EXPECT_FALSE(app_.hud.freeCamera.active());
+    bindings_.in_world = true;
+    app_.hud.paused = true;
+    EndOfBatch();
+    SetFreeCamera(window_, true);
+    press();
+    EXPECT_FALSE(app_.hud.freeCamera.active());
+    app_.hud.paused = false;
+    EndOfBatch();
+    press();
+    EXPECT_TRUE(app_.hud.freeCamera.active());
 }
 
 } // namespace

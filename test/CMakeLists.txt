@@ -409,7 +409,7 @@ add_executable(common_tests
     common/Crc32_test.cpp
     common/IntegerPrimitives_test.cpp
     rendering/shader_compositing_contract_test.cpp
-    rendering/photo_environment_test.cpp
+    rendering/weather_preview_test.cpp
     common/AnimationRuntime_test.cpp
     common/AnimationClipFormat_test.cpp
     common/BodyPoseConstraints_test.cpp
@@ -594,31 +594,20 @@ add_executable(common_tests
     sim/irrigation_test.cpp
     sim/lifespan_test.cpp
     sim/wildlife_foliage_test.cpp
-    sim/photo_scoring_test.cpp
     sim/weather_event_test.cpp
     sim/herd_alarm_test.cpp
     sim/difficulty_test.cpp
-    sim/photo_codex_test.cpp
     sim/species_identity_test.cpp
     sim/creature_species_registry_test.cpp
-    sim/objectives_test.cpp
-    sim/codex_view_test.cpp
     sim/creature_procgen_test.cpp
     sim/decomposition_test.cpp
     sim/circadian_test.cpp
     sim/territory_test.cpp
-    sim/photo_camera_test.cpp
-    sim/light_tools_test.cpp
-    sim/photo_session_test.cpp
-    sim/photo_mode_test.cpp
-    sim/photo_mode_perf_test.cpp
     sim/predator_pack_test.cpp
     sim/social_identity_order_test.cpp
     sim/migration_test.cpp
     sim/thirst_test.cpp
     sim/scavenging_test.cpp
-    sim/species_codex_test.cpp
-    sim/photo_filters_test.cpp
     sim/steering_consumer_test.cpp
     sim/ecology_pipeline_test.cpp
     sim/ecology_hash_test.cpp
@@ -3132,6 +3121,7 @@ target_link_libraries(client_policy_test PRIVATE
 # hidden no-API window (no GL context) and the shared client library.
 add_executable(input_capture_one_shot_test
     client/input_capture_one_shot_test.cpp
+    client/free_camera_test.cpp
     client/BodyDeviceParity_test.cpp
     client/BodyPredictionHost_test.cpp
     client/BodyTuning_test.cpp
@@ -5405,7 +5395,6 @@ file(WRITE "${LUMINUMBRA_TEST_ARTIFACT_ROOT}/testing/ctest_manifest.json"
     "    \"UiSmokeTest.CreateThenBackInOneEventPumpCancelsBeforeOpeningWorld\",\n"
     "    \"UiSmokeTest.SaveAndListUserPresetsAreFunctional\",\n"
     "    \"UiSmokeTest.PauseMenuActionsAndNavigationAreFunctional\",\n"
-    "    \"UiSmokeTest.GalleryBackNavigationAndContentArePresent\",\n"
     "    \"UiSmokeTest.WorldSelectEmptyGuardAndHotReload\",\n"
     "    \"UiSmokeTest.UserPresetDeleteRenameAndOverwriteConfirmAreFunctional\",\n"
     "    \"UiSmokeTest.SemanticKnobsSeedDriveCallbackAndPreview\",\n"

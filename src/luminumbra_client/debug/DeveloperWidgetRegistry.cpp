@@ -352,7 +352,7 @@ std::vector<WidgetDef> BuiltinDeveloperWidgets() {
         false,
         {{"time.slower", KeyChord{91, 0}, Gameplay},
          {"time.faster", KeyChord{93, 0}, Gameplay},
-         {"time.reset", KeyChord{92, 0}, Gameplay | Photo}});
+         {"time.reset", KeyChord{92, 0}, Gameplay | FreeCamera}});
     add("runtime.time_indicator",
         "Time indicator",
         "Runtime",
