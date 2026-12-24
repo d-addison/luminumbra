@@ -2200,6 +2200,7 @@ execute_process(COMMAND "${Python3_EXECUTABLE}" -I -B
 add_executable(shader_reflection_test
     rendering/shader_reflection_test.cpp
     rendering/rhi_shader_abi_test.cpp
+    ../src/luminumbra_client/rendering/rhi/gl/ShaderBlock.cpp
 )
 
 target_compile_definitions(shader_reflection_test PRIVATE
