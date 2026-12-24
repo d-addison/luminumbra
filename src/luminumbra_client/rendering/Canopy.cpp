@@ -122,9 +122,12 @@ Canopy Canopy::Compile(std::string_view document,
                 atlas.at("views_sha256") == Sha256(tree.reference),
             "views digest");
     std::set<std::string> stems;
-    Require(data.at("roles").size() == roles.size(), "role count");
+    const auto& stemOf = data.at("roles");
+    const bool joined = !stemOf.contains(roles[1]);
+    Require(stemOf.size() == roles.size() - (joined ? 1 : 0), "role count");
     for (const auto* role : roles)
-        Require(stems.insert(Id(data.at("roles").at(role))).second, "duplicate role");
+        if (stemOf.contains(role))
+            Require(stems.insert(Id(stemOf.at(role))).second, "duplicate role");
     const auto& levels = data.at("levels");
     Require(levels.is_array() && levels.size() == 4, "level count");
     tree.lod = {true,
@@ -143,7 +146,9 @@ Canopy Canopy::Compile(std::string_view document,
         if (i == 3)
             break;
         for (std::size_t j = 0; j < roles.size(); ++j) {
-            const auto stem = Id(data.at("roles").at(roles[j]));
+            if (!stemOf.contains(roles[j]))
+                continue;
+            const auto stem = Id(stemOf.at(roles[j]));
             const auto path = directory / (stem + "_" + std::to_string(i) + ".lmesh");
             auto payload = MeshLoader::Read(path.string());
             Require(payload != nullptr, "missing " + path.filename().string());
@@ -173,6 +178,29 @@ Canopy Canopy::Compile(std::string_view document,
     return tree;
 } catch (const Json::exception& e) {
     throw std::invalid_argument(e.what());
+}
+
+std::size_t Canopy::draws() const {
+    std::size_t levels = 1;
+    for (std::size_t i = 1; i < meshes.size(); ++i)
+        levels += deviation[i] != deviation[i - 1];
+    std::size_t parts = 0;
+    for (std::size_t role = 0; role < roles.size(); ++role)
+        parts += has(role);
+    return parts * levels + 1;
+}
+
+void Canopy::CheckForest(std::span<const std::shared_ptr<const Canopy>> trees) {
+    std::size_t total = 0;
+    std::string each;
+    for (const auto& tree : trees) {
+        total += tree->draws();
+        each += (each.empty() ? "" : ", ") + tree->part + " " + std::to_string(tree->draws());
+    }
+    Require(total <= kForestDraws,
+            "forest needs " + std::to_string(total) + " draws, more than the limit of " +
+                std::to_string(kForestDraws) + " (" + each +
+                "); use fewer variants, or join the branches to the trunk mesh");
 }
 
 void Canopy::MeasureQuad() {
@@ -223,6 +251,10 @@ void Canopy::CheckLevels() const {
         bool grounded = false;
         for (std::size_t role = 0; role < meshes[i].size(); ++role) {
             const auto& mesh = meshes[i][role];
+            if (role == 1 && !has(role)) {
+                Require(mesh.indices.empty() && mesh.vertices.empty(), "partial branches" + label);
+                continue;
+            }
             Require(mesh.wind.empty() == meshes.front()[role].wind.empty() &&
                         (mesh.wind.empty() || mesh.wind.size() == mesh.vertices.size()),
                     "inconsistent wind stream" + label);

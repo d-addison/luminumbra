@@ -319,7 +319,9 @@ void RenderPipeline::reset_view_history(HistoryReset reason) {
 void RenderPipeline::set_canopy(Canopy tree) {
     if (m_started)
         throw std::logic_error("canopy replacement requires startup");
-    m_canopies = {std::make_shared<const Canopy>(std::move(tree))};
+    const decltype(m_canopies) forest{std::make_shared<const Canopy>(std::move(tree))};
+    Canopy::CheckForest(forest);
+    m_canopies = forest;
     m_canopiesFromKit = false;
 }
 
@@ -341,6 +343,7 @@ void RenderPipeline::set_canopy_variants(const Client::App::WorldContentKit& kit
             throw std::invalid_argument("inconsistent species impostor range " + anchor);
         ordered.push_back(std::make_shared<const Canopy>(std::move(*match)));
     }
+    Canopy::CheckForest(ordered);
     // The trees in use until now stay ready in case startup refuses these.
     m_replacedCanopies = std::move(m_canopies);
     m_canopies = std::move(ordered);
@@ -358,6 +361,7 @@ void RenderPipeline::set_canopy_variants(std::vector<Canopy> trees) {
             throw std::invalid_argument("inconsistent canopy impostor range");
         ordered.push_back(std::make_shared<const Canopy>(std::move(tree)));
     }
+    Canopy::CheckForest(ordered);
     m_canopies = std::move(ordered);
     m_canopiesFromKit = false;
 }

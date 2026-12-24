@@ -722,6 +722,8 @@ void GBufferPass::bind_canopies(std::vector<std::shared_ptr<const Canopy>> trees
             const auto key = CanopyVariantPrefix(tree->part) + Canopy::roles[role] + ".lmesh";
             m_canopyVariantKeys.emplace(key, std::pair{m_canopyPaths.size() - 1, role});
             paths[role] = tree == m_canopies.front() ? Canopy::Key(role) : key;
+            if (!tree->has(role))
+                continue;
             for (std::size_t level = 0; level < tree->meshes.size(); ++level) {
                 auto mesh = MeshLoader::Adopt(tree->meshes[level][role]);
                 if (!mesh)
@@ -926,7 +928,9 @@ GBufferPass::prepare_meshes(entt::registry& registry,
             continue;
         // bind_canopies already uploaded every level of a named canopy.
         if (const auto* mesh = registry.try_get<Components::StaticMeshComponent>(entity);
-            mesh && !m_canopyVariantKeys.contains(mesh->meshPath)) {
+            mesh && !m_canopyVariantKeys.contains(mesh->meshPath) &&
+            (m_canopyPaths.empty() || std::ranges::find(m_canopyPaths.front(), mesh->meshPath) ==
+                                          m_canopyPaths.front().end())) {
             const int levels = IsTreeMesh(mesh->meshPath) ? kTreeLodCount : kStaticPropLodCount;
             for (int lod = 0; lod < levels; ++lod)
                 request_mesh(LodMeshPath(mesh->meshPath, lod), false, root_path);
@@ -1893,6 +1897,8 @@ void GBufferPass::build_static_prop_cache(entt::registry& registry,
             cp.leafPart = role + 1 == canopyKeys.size();
             if (cp.authoredTree) {
                 cp.canopy = m_canopies[cp.variant].get();
+                if (!cp.canopy->has(role))
+                    return; // Joined to the trunk mesh.
                 cp.pathIndex = intern(m_canopyPaths[cp.variant][role]);
             }
         }

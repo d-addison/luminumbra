@@ -364,6 +364,8 @@ bool resolve(const AtlasBake& command, Materials& materials) {
     for (const auto& part : command.parts) {
         constexpr auto limit = std::numeric_limits<GLsizei>::max();
         std::size_t bytes = 0;
+        if (part.absent)
+            continue;
         if (part.layer < 0 || part.layer >= albedo || part.layer >= surface ||
             part.normal_layer < 0 || part.normal_layer >= normal || part.vertices.empty() ||
             part.vertices.size() > limit || part.indices.empty() || part.indices.size() > limit ||
@@ -373,7 +375,7 @@ bool resolve(const AtlasBake& command, Materials& materials) {
                                 [&](u32 index) { return index >= part.vertices.size(); }))
             return false;
     }
-    return true;
+    return !std::ranges::all_of(command.parts, &AtlasPart::absent);
 }
 
 struct BakeTarget {
@@ -458,6 +460,8 @@ BakedAtlas Gl::bake_atlas(const AtlasBake& command, std::string& error) {
     std::array<GLuint, 3> vaos{};
     for (std::size_t i = 0; i < meshes.size(); ++i) {
         const auto& part = command.parts[i];
+        if (part.absent)
+            continue;
         meshes[i] = SceneGeometry::upload(part.vertices, part.indices);
         vaos[i] = Resources::mesh_names(meshes[i].handle()).vao;
         if (!vaos[i]) {
@@ -527,6 +531,8 @@ BakedAtlas Gl::bake_atlas(const AtlasBake& command, std::string& error) {
             glUniformMatrix4fv(locMVP, 1, GL_FALSE, &mvp[0][0]);
             for (std::size_t index = 0; index < command.parts.size(); ++index) {
                 const auto& lp = command.parts[index];
+                if (lp.absent)
+                    continue;
                 glUniform1i(locLayer, lp.layer);
                 glUniform1i(locAlpha, lp.alpha_test ? 1 : 0);
                 glUniform1i(locDoubleSided, lp.double_sided ? 1 : 0);

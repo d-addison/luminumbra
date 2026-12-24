@@ -78,6 +78,10 @@ RenderedAtlas RenderAtlas(const std::string& rootDir,
     bool first = true;
     for (std::size_t role = 0; role < Canopy::roles.size(); ++role) {
         const auto key = Canopy::Key(role);
+        if (tree && !tree->has(role)) {
+            parts[role].absent = true;
+            continue;
+        }
         const auto full = rootDir.empty() ? key : rootDir + "/" + key;
         if (!tree) {
             loaded[role] = MeshLoader::Read(ImpostorBakeMeshPath(full), true);

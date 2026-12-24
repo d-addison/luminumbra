@@ -25,6 +25,9 @@ struct AtlasPart {
     std::span<const u32> indices;
     int layer, normal_layer;
     bool alpha_test, double_sided;
+    // A tree with its branches joined to the trunk has no branch part. This is
+    // said explicitly, so an unexpectedly empty part is still refused.
+    bool absent = false;
 };
 
 // Three indexed parts per view, in order. The caller selects the cameras

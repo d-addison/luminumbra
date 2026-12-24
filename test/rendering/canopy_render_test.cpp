@@ -348,6 +348,8 @@ void CheckTierResidency(bool smallGpu) {
     for (std::size_t i = 0; i < trees.size(); ++i) {
         trees[i].part = kit.speciesVariants.at("oak")[i];
         trees[i].impostorRange = 2200.f;
+        // Like the engine's trees, the last two levels switch together: 21 draws, not 30.
+        trees[i].deviation[2] = trees[i].deviation[1];
         // Distinct shading with the same pinned silhouettes.
         const auto offset = glm::vec3(.25f * static_cast<float>(i), 0, 0);
         for (auto& mesh : trees[i].meshes.front())
