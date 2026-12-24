@@ -125,15 +125,17 @@ void HearthLooks::Update(std::span<const world::Hearth> hearths,
 
 void HearthLooks::OfferEffects(Rendering::EffectAnchorSet& anchors) const {
     for (const auto& [id, shown] : m_shown) {
+        // A lit site, like a landmark; the high bit keeps its identity apart.
+        const std::uint64_t parent = (std::uint64_t{1} << 63) | id;
+        const glm::vec3 position = shown.position;
         std::uint32_t index = 0;
         const auto offer = [&](const char* emitter, float strength) {
             Rendering::EffectAnchor anchor;
-            // A lit site, like a landmark; the high bit keeps its identity apart.
             anchor.source = Rendering::EffectSource::Landmark;
-            anchor.parent = (std::uint64_t{1} << 63) | id;
+            anchor.parent = parent;
             anchor.index = index++;
             anchor.emitter = emitter;
-            anchor.position = shown.position;
+            anchor.position = position;
             anchor.strength = strength;
             if (strength > 0.0f)
                 anchors.offer(anchor);
