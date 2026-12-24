@@ -32,7 +32,8 @@ inline std::string ComputeEcologySubHash(const entt::registry& registry) {
 
     if (!registry.view<const Comp::CreatureRegionComponent>().empty()) {
         return ::Luminumbra::Persistence::StableChecksum(
-            "ecology:v3:" + SerializeCreatureSnapshot(BuildCreatureSnapshot(registry)));
+            "ecology:v3:" + SerializeCreatureSnapshot(BuildCreatureSnapshot(
+                                registry, CreatureSnapshotOptions{.bodies = true})));
     }
 
     // id-sorted creature set -> stable order independent of view iteration order

@@ -301,6 +301,35 @@ empty creature projections add nothing. Creature ownership retains ledger
 records. The `ecology:v3:` checksum covers the complete canonical creature file,
 including the final newline. The legacy runtime roster retains its v2 hash.
 
+## Body continuation {#creature-body}
+
+A creature can carry the common body state: position in millimetres, velocity,
+gait, resources, queued actions and support. This path is switched off. No
+session adds the component, and saves without it keep the v1 schema and bytes.
+
+A document with at least one `Body` member uses
+`luminumbra.creature_entities.v2`. Load and build refuse such a document unless
+the caller passes `CreatureSnapshotOptions{.bodies = true}`. They never drop a
+body. `Body.data` has one key, `blocks`: lowercase hexadecimal text of one
+versioned record that ends in a digest, cut into blocks of 1024 characters.
+
+| Limit | Value |
+| --- | --- |
+| Record | 8,192 bytes, of which the body state is at most 4,096 |
+| Pending impulses | 16 |
+| Linked group | 64 bodies |
+| All `Body` text in one document | 64 MiB |
+
+Every check runs before the destination registry changes:
+
+- `Controller` is true exactly when `Body` is present. A true controller also
+  needs `LocomotionState`. Velocity or a missing member never implies either.
+- The body key is the persistent ID. Position, velocity, support and tier agree
+  with `Transform`, `LocomotionState` and `Coarse`.
+- A parent, impulse source or action target must be a body in the same document,
+  with the same generation. Avatar parents are refused until players have keys.
+- Each record has one spelling, so equal bodies hash alike.
+
 ## Coarse simulation and admission {#creature-coarse}
 
 Under revision 18 the session selects the tier before

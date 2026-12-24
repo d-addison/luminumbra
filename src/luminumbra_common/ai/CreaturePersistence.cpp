@@ -1,4 +1,5 @@
 #include "CreaturePersistence.h"
+#include "CreatureBodyCodec.h"
 #include "CreatureReproductionSystem.h"
 
 #include "InstinctPlanner.h"
@@ -78,6 +79,13 @@ std::size_t ControllerBytes(const Json& value) {
     return std::min(kCreatureControllerStampBytes,
                     sizeof(R"(,"Controller":)") - 1 + value.dump().size());
 }
+// The text of one Body member, up to its fixed budget.
+std::size_t BodyTextBytes(const Json& value) {
+    return std::min(kMaxCreatureBodyTextBytes, sizeof(R"(,"Body":)") - 1 + value.dump().size());
+}
+std::size_t BodyByteCredit(std::size_t text_bytes) {
+    return std::min(text_bytes, kMaxCreatureBodyTotalBytes);
+}
 // Build the DOM through the public SAX handler API, checking budgets before insertion.
 // Arrays/objects are never materialized by an unbounded intermediate DOM parser.
 class BoundedCreatureJson : public nlohmann::json_sax<Json> {
@@ -87,22 +95,33 @@ class BoundedCreatureJson : public nlohmann::json_sax<Json> {
         std::size_t count = 0;
         std::size_t limit = 0;
         std::size_t controller_nodes = 0;
+        std::size_t body_nodes = 0;
     };
     std::vector<Frame> frames;
     std::size_t nodes = 0;
     std::size_t record_count = 0;
-    bool ControllerMember() const {
+    bool ComponentMember(std::string_view name) const {
         return frames.size() >= 4 && frames[0].value.is_object() && frames[0].key == "entities" &&
                frames[1].value.is_array() && frames[2].value.is_object() &&
                frames[2].key == "components" && frames[3].value.is_object() &&
-               frames[3].key == "Controller";
+               frames[3].key == name;
+    }
+    bool ControllerMember() const {
+        return ComponentMember("Controller");
+    }
+    bool BodyMember() const {
+        return bodies && ComponentMember("Body");
     }
     void Node() {
         if (ControllerMember() && frames[3].controller_nodes < kCreatureControllerStampNodes) {
             ++frames[3].controller_nodes;
             ++controller_nodes;
         }
-        Require(++nodes <= CreatureNodeLimit(record_count, controller_nodes),
+        if (BodyMember() && frames[3].body_nodes < kCreatureBodyNodes) {
+            ++frames[3].body_nodes;
+            ++body_nodes;
+        }
+        Require(++nodes <= CreatureNodeLimit(record_count, controller_nodes) + body_nodes,
                 "creature node limit");
     }
     void BeginValue() {
@@ -116,6 +135,8 @@ class BoundedCreatureJson : public nlohmann::json_sax<Json> {
     void Attach(Json value) {
         if (frames.size() == 4 && ControllerMember())
             controller_bytes += ControllerBytes(value);
+        if (frames.size() == 4 && BodyMember())
+            body_bytes += BodyTextBytes(value);
         if (frames.empty())
             result = std::move(value);
         else if (frames.back().value.is_array())
@@ -150,8 +171,16 @@ class BoundedCreatureJson : public nlohmann::json_sax<Json> {
     Json result;
     std::size_t controller_bytes = 0;
     std::size_t controller_nodes = 0;
+    std::size_t body_bytes = 0;
+    std::size_t body_nodes = 0;
+    bool bodies;
 
 public:
+    explicit BoundedCreatureJson(bool admit_bodies)
+        : bodies(admit_bodies) {}
+    std::size_t BodyByteCount() const {
+        return body_bytes;
+    }
     Json& Result() {
         return result;
     }
@@ -209,18 +238,24 @@ public:
 // Apply the same budgets to writer input without parsing or allocating a second DOM.
 void CheckJsonBudgets(const Json& document) {
     std::size_t nodes = 0, controller_nodes = 0, stamp_nodes = 0;
+    std::size_t body_nodes = 0, member_nodes = 0;
     const auto count = document.at("entities").size();
-    const auto node = [&](bool controller) {
+    const auto node = [&](bool controller, bool body) {
         if (controller && stamp_nodes < kCreatureControllerStampNodes) {
             ++stamp_nodes;
             ++controller_nodes;
         }
-        Require(++nodes <= CreatureNodeLimit(count, controller_nodes), "creature node limit");
+        if (body && member_nodes < kCreatureBodyNodes) {
+            ++member_nodes;
+            ++body_nodes;
+        }
+        Require(++nodes <= CreatureNodeLimit(count, controller_nodes) + body_nodes,
+                "creature node limit");
     };
     struct Frame {
         const Json* value = nullptr;
         Json::const_iterator next{};
-        bool entities = false, controller = false, entered = false;
+        bool entities = false, controller = false, body = false, entered = false;
     };
     // At most 32 structured levels, plus a scalar leaf at depth 32.
     std::array<Frame, 33> frames{};
@@ -230,7 +265,7 @@ void CheckJsonBudgets(const Json& document) {
         auto& frame = frames[depth];
         const auto& value = *frame.value;
         if (!frame.entered) {
-            node(frame.controller);
+            node(frame.controller, frame.body);
             frame.entered = true;
             if (value.is_structured()) {
                 Require(depth < 32, "creature nesting limit");
@@ -257,13 +292,17 @@ void CheckJsonBudgets(const Json& document) {
             continue;
         }
         const auto it = frame.next++;
-        bool controller = frame.controller;
+        bool controller = frame.controller, body = frame.body;
         if (value.is_object()) {
             if (depth == 3 && it.key() == "Controller") {
                 stamp_nodes = 0;
                 controller = true;
             }
-            node(controller);
+            if (depth == 3 && it.key() == "Body") {
+                member_nodes = 0;
+                body = true;
+            }
+            node(controller, body);
             Require(it.key().size() <= kMaxCreatureString, "creature string limit");
         }
         const bool entities = depth == 0 && value.is_object() && it.key() == "entities";
@@ -271,6 +310,7 @@ void CheckJsonBudgets(const Json& document) {
                            .next = {},
                            .entities = entities,
                            .controller = controller,
+                           .body = body,
                            .entered = false};
     }
 }
@@ -996,6 +1036,45 @@ void CheckRecord(const CreatureRecord& record) {
             "creature identity mismatch");
 }
 
+Json EncodeBody(const CreatureBodyComponent& body) {
+    std::string bytes;
+    Require(EncodeCreatureBody(body, bytes), "invalid creature body continuation");
+    return {{"blocks", CreatureBodyBlocks(bytes)}};
+}
+
+void DecodeBody(const Json& data, CreatureBodyComponent& body) {
+    Keys(data, {"blocks"});
+    const auto& blocks = data.at("blocks");
+    Require(
+        blocks.is_array() && blocks.size() <= kMaxCreatureBodyBlocks &&
+            std::all_of(blocks.begin(), blocks.end(), [](const Json& b) { return b.is_string(); }),
+        "invalid creature body blocks");
+    std::string bytes;
+    Require(CreatureBodyBytes(blocks.get<std::vector<std::string>>(), bytes) &&
+                DecodeCreatureBody(bytes, body),
+            "invalid creature body continuation");
+}
+
+bool HasBody(const CreatureSnapshot& snapshot) {
+    return std::any_of(snapshot.entities.begin(), snapshot.entities.end(), [](const auto& record) {
+        return record.components.contains("Body");
+    });
+}
+
+// Participation, tier and graph checks need every record, so they run after all decoding.
+template<class Entities>
+void CheckBodies(const entt::registry& registry, const Entities& entities) {
+    std::vector<const CreatureBodyComponent*> bodies;
+    for (const auto e : entities) {
+        const char* conflict = CreatureBodyConflict(registry, e);
+        Require(conflict == nullptr, conflict);
+        if (const auto* body = registry.try_get<CreatureBodyComponent>(e))
+            bodies.push_back(body);
+    }
+    const char* conflict = CreatureBodyGraphConflict(bodies);
+    Require(conflict == nullptr, conflict);
+}
+
 void AdoptLegacyController(CreatureRecord& record) {
     if (!record.components.contains("Controller"))
         record.components["Controller"] = {{"version", 1},
@@ -1109,6 +1188,8 @@ void DecodeComponents(entt::registry& registry,
             Decode(data, registry.emplace<C::WaterSourceComponent>(entity), context);
         else if (it.key() == "WaterFlowSource")
             Decode(data, registry.emplace<C::FlowingWaterSourceComponent>(entity), context);
+        else if (it.key() == "Body")
+            DecodeBody(data, registry.emplace<CreatureBodyComponent>(entity));
         else
             throw std::invalid_argument("unknown creature component");
     }
@@ -1141,6 +1222,17 @@ IdMap ExistingIdentities(const entt::registry& registry) {
 } // namespace
 
 CreatureSnapshot BuildCreatureSnapshot(const entt::registry& registry) {
+    return BuildCreatureSnapshot(registry, CreatureSnapshotOptions{});
+}
+
+CreatureSnapshot BuildCreatureSnapshot(const entt::registry& registry,
+                                       const CreatureSnapshotOptions& options) {
+    const auto bodies = registry.view<const CreatureBodyComponent>();
+    Require(bodies.empty() || options.bodies, "creature body continuation is not enabled");
+    for (const auto e : bodies)
+        Require(registry.all_of<C::CreatureComponent>(e), "creature body without a creature");
+    if (!bodies.empty())
+        CheckBodies(registry, registry.view<const C::CreatureComponent>());
     CreatureSnapshot snapshot;
     const auto ids = ExistingIdentities(registry);
     const Context context{&registry, &ids};
@@ -1244,6 +1336,8 @@ CreatureSnapshot BuildCreatureSnapshot(const entt::registry& registry) {
             record.components["WaterSource"] = {{"version", 1}, {"data", Encode(*c, context)}};
         if (const auto* c = registry.try_get<C::FlowingWaterSourceComponent>(e))
             record.components["WaterFlowSource"] = {{"version", 1}, {"data", Encode(*c, context)}};
+        if (const auto* c = registry.try_get<CreatureBodyComponent>(e))
+            record.components["Body"] = {{"version", 1}, {"data", EncodeBody(*c)}};
         snapshot.entities.push_back(std::move(record));
         Require(snapshot.entities.size() <= kMaxCreatures, "creature count limit");
     }
@@ -1256,7 +1350,7 @@ CreatureSnapshot BuildCreatureSnapshot(const entt::registry& registry) {
 std::string SerializeCreatureSnapshot(const CreatureSnapshot& snapshot) {
     Require(snapshot.entities.size() <= kMaxCreatures, "creature count limit");
     Json records = Json::array();
-    std::size_t controller_bytes = 0;
+    std::size_t controller_bytes = 0, body_bytes = 0;
     std::uint64_t previous = 0;
     for (const auto& record : snapshot.entities) {
         CheckRecord(record);
@@ -1265,28 +1359,44 @@ std::string SerializeCreatureSnapshot(const CreatureSnapshot& snapshot) {
         auto normalized = record;
         AdoptLegacyController(normalized);
         controller_bytes += ControllerBytes(normalized.components.at("Controller"));
+        if (normalized.components.contains("Body"))
+            body_bytes += BodyTextBytes(normalized.components.at("Body"));
         records.push_back({{"id", record.id}, {"components", std::move(normalized.components)}});
     }
-    const Json document{{"schema", kCreatureSchema}, {"entities", std::move(records)}};
+    const Json document{{"schema", HasBody(snapshot) ? kCreatureBodySchema : kCreatureSchema},
+                        {"entities", std::move(records)}};
     CheckJsonBudgets(document);
     std::string bytes = document.dump() + "\n";
-    Require(bytes.size() <= CreatureByteLimit(snapshot.entities.size(), controller_bytes),
+    Require(body_bytes <= kMaxCreatureBodyTotalBytes, "creature body byte limit");
+    Require(bytes.size() <=
+                CreatureByteLimit(snapshot.entities.size(), controller_bytes) + body_bytes,
             "creature byte limit");
     return bytes;
 }
 
 bool LoadCreatureSnapshot(std::string_view bytes, CreatureSnapshot& out, std::string& error) {
+    return LoadCreatureSnapshot(bytes, out, error, CreatureSnapshotOptions{});
+}
+
+bool LoadCreatureSnapshot(std::string_view bytes,
+                          CreatureSnapshot& out,
+                          std::string& error,
+                          const CreatureSnapshotOptions& options) {
     try {
         // Bound allocation before SAX parsing, then credit only metadata present in the input.
-        Require(bytes.size() <= kMaxStampedCreatureBytes, "creature byte limit");
-        BoundedCreatureJson decoder;
+        Require(bytes.size() <=
+                    kMaxStampedCreatureBytes + (options.bodies ? kMaxCreatureBodyTotalBytes : 0),
+                "creature byte limit");
+        BoundedCreatureJson decoder(options.bodies);
         Require(Json::sax_parse(bytes.begin(), bytes.end(), &decoder), "invalid creature JSON");
         Json& j = decoder.Result();
         Keys(j, {"schema", "entities"});
-        Require(j.at("schema") == kCreatureSchema, "unsupported creature schema");
+        const bool bodies = options.bodies && j.at("schema") == kCreatureBodySchema;
+        Require(bodies || j.at("schema") == kCreatureSchema, "unsupported creature schema");
         auto& records = j.at("entities");
         Require(records.is_array() && records.size() <= kMaxCreatures, "creature count limit");
-        Require(bytes.size() <= CreatureByteLimit(records.size(), decoder.ControllerByteCount()),
+        Require(bytes.size() <= CreatureByteLimit(records.size(), decoder.ControllerByteCount()) +
+                                    BodyByteCredit(decoder.BodyByteCount()),
                 "creature byte limit");
         CreatureSnapshot candidate;
         std::uint64_t previous = 0;
@@ -1301,6 +1411,7 @@ bool LoadCreatureSnapshot(std::string_view bytes, CreatureSnapshot& out, std::st
             previous = record.id;
             candidate.entities.push_back(std::move(record));
         }
+        Require(HasBody(candidate) == bodies, "creature body under the wrong schema");
         // Payload decode also validates unknown components, versions, bounds and references.
         // Plant targets are collected as placeholders here; their durable existence is checked
         // against the actual plant snapshot during cross-store validation.
@@ -1383,6 +1494,9 @@ void ApplyCreatureSnapshot(entt::registry& registry, const CreatureSnapshot& sna
     for (std::size_t i = 0; i < prepared.size(); ++i)
         DecodeComponents(scratch, prepared[i], snapshot.entities[i], context);
 
+    if (HasBody(snapshot))
+        CheckBodies(scratch, prepared);
+
     // All schema/domain/reference refusals have completed. Publish typed values only;
     // never decode input into the destination or destroy entities to undo a refusal.
     std::map<entt::entity, entt::entity> remap;
@@ -1458,6 +1572,7 @@ void ApplyCreatureSnapshot(entt::registry& registry, const CreatureSnapshot& sna
         copy.template operator()<C::IgnitionSourceComponent>(source, destination);
         copy.template operator()<C::WaterSourceComponent>(source, destination);
         copy.template operator()<C::FlowingWaterSourceComponent>(source, destination);
+        copy.template operator()<CreatureBodyComponent>(source, destination);
     }
 }
 
@@ -1488,7 +1603,8 @@ bool ValidateCreatureSnapshot(const CreatureSnapshot& snapshot,
         Require(luminumbra::foliage::ApplyPlantEntitySnapshot(scratch, plants),
                 "invalid plant targets");
         ApplyCreatureSnapshot(scratch, snapshot);
-        Require(SerializeCreatureSnapshot(BuildCreatureSnapshot(scratch)) ==
+        Require(SerializeCreatureSnapshot(BuildCreatureSnapshot(
+                    scratch, CreatureSnapshotOptions{.bodies = HasBody(snapshot)})) ==
                     SerializeCreatureSnapshot(snapshot),
                 "noncanonical creature payload");
         return true;
@@ -1500,7 +1616,7 @@ bool ValidateCreatureSnapshot(const CreatureSnapshot& snapshot,
 
 std::string CreatureRegionProjection(const entt::registry& registry,
                                      Luminumbra::world::RegionKey key) {
-    auto snapshot = BuildCreatureSnapshot(registry);
+    auto snapshot = BuildCreatureSnapshot(registry, CreatureSnapshotOptions{.bodies = true});
     std::erase_if(snapshot.entities, [key](const CreatureRecord& record) {
         const auto& owner = record.components.at("Region").at("data");
         return owner.at("owner_x") != key.x || owner.at("owner_z") != key.z;
