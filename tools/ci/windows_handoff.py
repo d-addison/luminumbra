@@ -101,8 +101,11 @@ def leaf_partition(text, count=COMPILE_SHARDS):
 
 
 def file_digest(path):
+    digest = hashlib.sha256()
     with path.open("rb") as handle:
-        return hashlib.file_digest(handle, "sha256").hexdigest()
+        while block := handle.read(1024 * 1024):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def tree_state(build):
