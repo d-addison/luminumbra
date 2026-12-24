@@ -2686,6 +2686,7 @@ SessionModuleResult GameSession::UnregisterModule(std::string_view owner) {
     }
     schedule.session_modules = std::move(candidate);
     m_simulationCommands.UnregisterModule(owner);
+    // Both sides are strings here; "owner" is JSON elsewhere. json-string-view: exempt
     std::erase_if(schedule.module_hooks, [&](const auto& hooks) { return hooks->owner == owner; });
     return SessionModuleResult::Ok;
 }

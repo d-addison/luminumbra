@@ -1404,6 +1404,12 @@ class AuthorityConsumerSourceContract(unittest.TestCase):
                  "returnresult.capture->composite;"),
                 ("ComputeWorldSubHashes", "entities_snapshot,Persistence::AuthorityCaptureParts::SubHashes",
                  "returnresult.capture->sub;"),
+                ("ComputeSavedEntitiesHash",
+                 "World::BuildSessionEntityProjection("
+                 "m_avatars,m_session->BodyRoster(),{},Replay::BodyBootOf(*m_session)),"
+                 "Persistence::AuthorityCaptureParts::SubHashes,"
+                 "Persistence::AuthoritySubHashMask::Entities",
+                 "returnresult.capture->sub.entities;"),
                 ("ComputeWorldHashAndSubHashes", "entities_snapshot",
                  "out_world_hash=result.capture->composite;out_sub=result.capture->sub;")):
             body = capture_body(sources["runner"], "ServerWorldRunner::" + name + "(")
@@ -1467,7 +1473,7 @@ class AuthorityConsumerSourceContract(unittest.TestCase):
                             "constHeavyHashesloaded_at_load=CaptureHashes(loaded);",
                             "constHeavyHashesorig_final=CaptureHashes(original);",
                             "constHeavyHashesloaded_final=CaptureHashes(loaded);",
-                            "AuthoritativeStateEqual(orig_at_save,loaded_at_load)",
+                            "SavedStateEqual(orig_at_save,loaded_at_load)",
                             "AuthoritativeStateEqual(orig_final,loaded_final)", "std::ofstreamout(artifact_path)")
         for key, entry in (("smoke", "RunSmoke"), ("lockstep", "RunLockstepLoopback")):
             source = sources[key]
