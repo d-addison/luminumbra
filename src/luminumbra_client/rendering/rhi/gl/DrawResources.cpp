@@ -272,7 +272,7 @@ prepare_transparency_masks(RenderResourceRegistry& registry, Extent extent, bool
     constexpr GLubyte zero = 0;
     for (auto handle : std::to_array({masks.reactive, masks.composition})) {
         if (auto* other = PassResources::owner(handle)) {
-            if (!other->clear(handle))
+            if (!other->clear(handle, 0))
                 return {};
             continue;
         }

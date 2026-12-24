@@ -113,8 +113,8 @@ public:
     // the image is gone or another takes its place.
     virtual void place(std::uint32_t unit, TextureHandle image) = 0;
     virtual bool block_compression() const = 0;
-    // Sets a color image that targets can hold to zero.
-    virtual bool clear(TextureHandle image) = 0;
+    // Sets every channel and layer of a color image that targets can hold.
+    virtual bool clear(TextureHandle image, float value) = 0;
 
     // The joint matrices of the last frames, which animated draws find by their offset.
     // Zero bytes give the storage back.

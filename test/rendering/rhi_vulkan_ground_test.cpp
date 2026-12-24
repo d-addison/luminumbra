@@ -211,16 +211,16 @@ TEST_F(RhiVulkanGround, CastsTheSameShadowsWithoutOpenGl) {
         RenderContext context;
         context.frame_index = input.frame_index = 1;
         pass.execute_external(context, input);
-        read(own, pass.shadow_map().targets.depth);
+        read(own, pass.shadow_map().targets);
         ground.pool.destroy();
         pass.reset_shader();
         pass.destroy_shadow_map(own);
     };
     constexpr std::size_t texels = std::size_t{side} * side;
     std::vector<float> expected(texels * ShadowMap::CASCADE_COUNT);
-    ASSERT_NO_FATAL_FAILURE(cast([&](RenderResourceRegistry& own, Rhi::TextureHandle depth) {
+    ASSERT_NO_FATAL_FAILURE(cast([&](RenderResourceRegistry& own, const auto& targets) {
         glPixelStorei(GL_PACK_ALIGNMENT, 1);
-        glGetTextureImage(Resources::name(own, depth),
+        glGetTextureImage(Resources::name(own, targets.depth),
                           0,
                           GL_DEPTH_COMPONENT,
                           GL_FLOAT,
@@ -233,14 +233,20 @@ TEST_F(RhiVulkanGround, CastsTheSameShadowsWithoutOpenGl) {
     std::vector<float> actual;
     {
         const Rhi::DeviceScope scope(*draws);
-        ASSERT_NO_FATAL_FAILURE(cast([&](RenderResourceRegistry&, Rhi::TextureHandle depth) {
-            auto* image = draws->texture(depth);
-            ASSERT_TRUE(image);
+        ASSERT_NO_FATAL_FAILURE(cast([&](RenderResourceRegistry&, const auto& targets) {
+            auto* image = draws->texture(targets.depth);
+            auto* tint = draws->texture(targets.tint);
+            ASSERT_TRUE(image && tint);
             for (unsigned layer = 0; layer < ShadowMap::CASCADE_COUNT; ++layer) {
                 const auto raw = vulkan->read(*image, sizeof(float), 0, layer);
                 ASSERT_EQ(raw.size(), texels * sizeof(float));
                 actual.resize(actual.size() + texels);
                 std::memcpy(&actual[texels * layer], raw.data(), raw.size());
+                const auto white = vulkan->read(*tint, 4, 0, layer);
+                ASSERT_EQ(white.size(), texels * 4);
+                EXPECT_TRUE(std::ranges::all_of(white, [](std::byte channel) {
+                    return channel == std::byte{255};
+                })) << "light must pass where there is no colored glass";
             }
         }));
     }

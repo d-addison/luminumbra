@@ -381,17 +381,17 @@ bool ImageStore::upload_halves(TextureHandle handle, std::span<const float> texe
     return upload(handle, std::as_bytes(std::span(halves)));
 }
 
-bool ImageStore::clear(TextureHandle handle) {
+bool ImageStore::clear(TextureHandle handle, float value) {
     const auto* image = find(handle);
-    if (!image || image->texture->GetDesc().Type != RESOURCE_DIM_TEX_2D ||
+    if (!image || !image->texture->GetDesc().Is2D() ||
         !(image->texture->GetDesc().BindFlags & BIND_RENDER_TARGET))
         return false;
-    constexpr float zero[4] = {};
+    const float color[4] = {value, value, value, value};
     constexpr auto transition = RESOURCE_STATE_TRANSITION_MODE_TRANSITION;
     auto* view = image->texture->GetDefaultView(TEXTURE_VIEW_RENDER_TARGET);
     auto& context = device_.context();
     context.SetRenderTargets(1, &view, nullptr, transition);
-    context.ClearRenderTarget(view, zero, transition);
+    context.ClearRenderTarget(view, color, transition);
     context.SetRenderTargets(0, nullptr, nullptr, RESOURCE_STATE_TRANSITION_MODE_NONE);
     return true;
 }

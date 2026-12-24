@@ -248,8 +248,8 @@ bool PassStorage::read(TextureHandle handle, std::uint32_t level, std::span<std:
     return true;
 }
 
-bool PassStorage::clear(TextureHandle image) {
-    return made(image) && device_.loss().empty() && images_.clear(image);
+bool PassStorage::clear(TextureHandle image, float value) {
+    return made(image) && device_.loss().empty() && images_.clear(image, value);
 }
 
 BufferHandle PassStorage::create_buffer(std::size_t bytes,

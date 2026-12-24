@@ -79,7 +79,7 @@ public:
     bool block_compression() const override {
         return device_.snapshot().adapter.block_compression;
     }
-    bool clear(TextureHandle image) override;
+    bool clear(TextureHandle image, float value) override;
     bool reserve_palette_history(std::size_t bytes) override {
         return raster_.reserve_palette_history(bytes);
     }

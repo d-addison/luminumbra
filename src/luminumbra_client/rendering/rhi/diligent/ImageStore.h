@@ -99,8 +99,8 @@ public:
     // Level zero of an image with 16-bit float channels. Three channels gain an alpha of one
     // where the image stores four.
     bool upload_halves(TextureHandle handle, std::span<const float> texels);
-    // Zero in every channel. Only for a plain image that targets can hold.
-    bool clear(TextureHandle handle);
+    // Every channel of every layer. Only for a flat color image that targets can hold.
+    bool clear(TextureHandle handle, float value);
     void bind(TextureHandle handle, Diligent::ITexture& texture, Filter filter, Wrap wrap);
     void bind(TargetHandle handle, Diligent::ITexture* color, Diligent::ITexture* depth);
     void bind(DepthHandle handle, Diligent::ITexture& depth);
