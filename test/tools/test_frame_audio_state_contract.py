@@ -26,9 +26,11 @@ def body(source, signature):
 
 class FrameAudioOwnershipContract(unittest.TestCase):
     def test_footstep_uses_live_wetness_at_the_support_and_one_voice(self):
-        frame = body(read(APP / "FrameAudio.cpp"), "void UpdatePlayerFootsteps(")
-        self.assertIn("StepOn(*gameSession->GetWorldSystem(), fp)", frame)
-        self.assertEqual(frame.count("audioManager->PlayOneShot("), 1)
+        frame = body(read(APP / "FrameAudio.cpp"), "bool PlayBodies(")
+        self.assertIn("StepOn(world, fp)", frame)
+        self.assertEqual(frame.count("audioManager.PlayOneShot("), 1)
+        caller = body(read(APP / "FrameAudio.cpp"), "void UpdatePlayerFootsteps(")
+        self.assertNotIn("PlayOneShot(", caller)
         step = body(read(APP / "FrameAudio.cpp"), "SurfaceStep StepOn(")
         self.assertIn("world.SurfaceVertexMaterial(at.x, at.z, height)", step)
         self.assertIn("world.IsUnderwater(contact)", step)
@@ -61,7 +63,7 @@ class FrameAudioOwnershipContract(unittest.TestCase):
     def test_the_older_recording_plays_only_when_the_engine_has_none(self):
         source = read(APP / "FrameAudio.cpp")
         self.assertIn("if (!heard && step.event)",
-                      body(source, "void UpdatePlayerFootsteps("))
+                      body(source, "bool PlayBodies("))
         self.assertIn("if (!Send(audio, *audioManager, sound) && !recorded.empty())",
                       body(source, "void UpdateLivingWorldAudio("))
         client = read(ROOT / "src/luminumbra_client/main_client.cpp")
@@ -78,8 +80,10 @@ class FrameAudioOwnershipContract(unittest.TestCase):
     def test_only_body_contacts_start_a_player_footstep(self):
         # A distance trigger in presentation steps in the air, on slides and
         # twice at one contact. The body's contact events are the only source.
-        frame = body(read(APP / "FrameAudio.cpp"), "void UpdatePlayerFootsteps(")
-        self.assertIn("for (const auto& event : player.play)", frame)
+        caller = body(read(APP / "FrameAudio.cpp"), "void UpdatePlayerFootsteps(")
+        self.assertRegex(caller, r"PlayBodies\([^;]*\bplayer\.play,")
+        frame = body(read(APP / "FrameAudio.cpp"), "bool PlayBodies(")
+        self.assertIn("for (const auto& event : events)", frame)
         self.assertIn("if (!StrikesSurface(event))", frame)
         self.assertNotRegex(frame, r"deltaTime|camera")
         self.assertNotRegex(read(APP / "FrameAudioState.h"), r"PlayerFootstep|footDist|1\.9f")

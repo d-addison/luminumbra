@@ -35,9 +35,10 @@ start at once.
 
 ## What the world asks for
 
-`UpdateFrameAudio` reads the state each frame and asks for these events. `sound_events.json`
-is empty until the owner approves sounds; until then the older recordings play. Once the
-engine has an event, the older recording for it stays silent, so nothing plays twice.
+`UpdateFrameAudio` reads the state each frame and asks for these events.
+`sound_events.json` names every one of them. Each still has `no_recording`: it plays
+nothing, not even the older recording or a generated sound, and the log says once that it
+waits. The owner approves each recording before its event gets layers.
 
 | Source | Events | Follows |
 |---|---|---|
@@ -52,11 +53,13 @@ engine has an event, the older recording for it stays silent, so nothing plays t
 | Wind, rain | `wind_open`, `wind_sheltered`, `rain_open`, `rain_sheltered` | Weather, shared by how open the place is |
 | Leaves, shore | `leaves_wind`, `shore_water` | Nearest tree and bank |
 | Place | `air_enclosed`, `air_underwater` | Openness, water above the ear |
+| Cave mouth, doorway | `wind_sheltered`, `rain_sheltered`, placed towards the opening | Direction in which the surroundings are most open |
+| Falling fast | `body_air_rush` | Air speed |
 | Thunder | `thunder_near`, `thunder_far` | Each strike, after its travel time, also when lightning is not drawn |
 | Digging | The ground's `impact` event | Each cut the player makes |
 | Farming, raising ground | `farm_plant`, `farm_water`, `farm_fertilize`, `farm_harvest`, `terraform_place`, `water_rush` | Each action |
 | Placed kit prop | The `impact` event of the kit's `material_id` | The moment it comes to rest on the ground |
-| Fire | `fire_burn`, `fire_embers`, `fire_catch`, `fire_collapse`, `fire_douse` | Fuel, embers, rain |
+| Fire | `fire_burn`, `fire_embers`, `fire_catch`, `fire_collapse`, `fire_douse`, `fire_smoulder` | Heat, fuel, embers, moisture, rain |
 
 The names of player cues come from `BodySoundEvents.h`, with `_` in place of `.`. Surface
 events come from `data/common/physical_materials.json`. A surface without a material there
@@ -68,10 +71,12 @@ Nothing asks for these yet, because the running game does not produce the event:
 | Sound | Waits for |
 |---|---|
 | Props that hit, scrape, roll or break | `PropIsland` contacts from live props (#2550). `PropAudio::Queue` is ready for them |
-| Pick up, drop, throw | `CustodyReport::transfers`; the game does not run `StepCustody` |
-| Equip, gear rattle | An equip event. None is defined; worn load is only a number |
-| Melee swing and hit | `MeleeReport`; `StepMelee` is a test fixture |
-| Other players | Their `BodyState` on the client, from `BodyReplicationIn` |
+| Pick up, put down, throw, land | `CustodySounds`, given `CustodyReport`; the game does not run `StepCustody` |
+| Melee swing, hit, block | `SwingSounds` and `ImpactSounds`; `StepMelee` is a test fixture |
+| Equip | `EquipSound`, given an equip event. None is defined |
+| Other players | `RemoteBodySounds`, given their `BodyState` on the client in `FrameAudioState::remoteBodies` |
+| Steps on a kit floor | The material under the foot. Today the terrain below is used |
+| More fires | `WorldSoundState::fires`, filled by the system that owns them |
 | Wingbeats of a flying species | A flight state. No shipped species has the `flight` profile |
 
 ## Event file
@@ -113,6 +118,7 @@ the event and the field, and the rest of the game's sound keeps working.
 | `max_instances`, `min_interval_s` | How many at once, and how soon again |
 | `duck_beds_db` | How far this event lowers the ambient beds and music |
 | `layers` | 1 to 4 layers that play together |
+| `no_recording` | `true` instead of `layers`: silent and reported until a recording is approved |
 
 A layer has either `clips` (up to 64 recordings) or `synth` (`noise`, `impact` or `drops`).
 It can also set `gain_db`, `gain_jitter_db`, `pitch_jitter` (semitones),
@@ -179,7 +185,10 @@ Losing the device does not stop the game or the mixer. The output keeps trying t
 default device again, and follows a new device or sample rate without a restart. Until then,
 the settings screen gives the reason and disables the sound controls.
 
-Settings store `headphones` (off by default) and `preset` (`natural`) under `user.audio`.
+Settings store `listening` (`automatic`) and `preset` (`natural`) under `user.audio`.
+`automatic` uses headphone sound when the device's name says headset, headphones or
+earbuds, and follows a change of device. A name that does not say, or a jack shared with
+speakers, counts as speakers. `speakers` and `headphones` are fixed choices.
 
 ## Tests without a device
 
