@@ -2,17 +2,20 @@
 
 #include "../support/GameSessionTestWorld.h"
 
+#include "luminumbra_common/core/IntegerPrimitives.h"
 #include "luminumbra_common/game/SessionRecord.h"
 #include "luminumbra_common/net/SessionProof.h"
 #include "luminumbra_server/HostSecret.h"
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace {
@@ -82,6 +85,77 @@ TEST(SessionRecordTest, AnotherHostAndDamageAreToldApart) {
     EXPECT_EQ(DecodeSessionRecord(std::string(std::size_t{64} << 20, '0'), Secret(5), read),
               SessionRecordStatus::Damaged);
     EXPECT_EQ(read.own, 77u) << "a refused record changes nothing";
+}
+
+// The first layout had no identity, and the second no credential number.
+std::string OldRecord(std::size_t members, bool identity) {
+    std::string bytes;
+    const auto put = [&](std::uint64_t value, std::size_t size) {
+        for (std::size_t i = 0; i < size; ++i)
+            bytes.push_back(static_cast<char>((value >> (8 * i)) & 255u));
+    };
+    const auto text = [&](std::string_view part) {
+        put(part.size(), 4);
+        bytes += part;
+    };
+    put(1, 4);
+    constexpr std::array<std::uint8_t, 4> kHost{'h', 'o', 's', 't'};
+    const auto mark = Net::HmacSha256(Secret(5), kHost);
+    bytes.append(mark.begin(), mark.begin() + 8);
+    put(1, 4);
+    put(9, 8);
+    put(members, 4);
+    for (std::size_t i = 0; i < members; ++i) {
+        put(3 + i, 8);
+        put(4, 4);
+        put(0, 1);
+        bytes.append(32, 'a');
+        if (identity)
+            bytes.append(32, 'b');
+    }
+    text(std::string_view("ros\0ter", 7));
+    text("actions");
+    put(Luminumbra::Core::Fnv1a64(
+            bytes.data(), bytes.size(), Luminumbra::Core::kFnv1a64StandardBasis),
+        8);
+    std::string hex;
+    for (const char byte : bytes) {
+        hex += "0123456789abcdef"[static_cast<std::uint8_t>(byte) >> 4];
+        hex += "0123456789abcdef"[static_cast<std::uint8_t>(byte) & 15];
+    }
+    return hex;
+}
+
+TEST(SessionRecordTest, AnOlderFormatIsRefusedAsAWhole) {
+    for (const bool identity : {false, true}) {
+        for (const std::size_t members : {1u, 2u, 7u}) {
+            SessionRecord read;
+            read.own = 77;
+            EXPECT_EQ(DecodeSessionRecord(OldRecord(members, identity), Secret(5), read),
+                      SessionRecordStatus::Damaged)
+                << members << identity;
+            EXPECT_EQ(read.own, 77u);
+            EXPECT_TRUE(read.members.members.empty());
+        }
+    }
+    // Any other version is refused before its bytes are read.
+    auto text = EncodeSessionRecord(Example(), Secret(5));
+    std::string bytes;
+    for (std::size_t i = 0; i < text.size(); i += 2)
+        bytes.push_back(static_cast<char>(std::stoi(text.substr(i, 2), nullptr, 16)));
+    bytes.resize(bytes.size() - 8);
+    ++bytes[3];
+    const auto digest = Luminumbra::Core::Fnv1a64(
+        bytes.data(), bytes.size(), Luminumbra::Core::kFnv1a64StandardBasis);
+    for (std::size_t i = 0; i < 8; ++i)
+        bytes.push_back(static_cast<char>((digest >> (8 * i)) & 255u));
+    text.clear();
+    for (const char byte : bytes) {
+        text += "0123456789abcdef"[static_cast<std::uint8_t>(byte) >> 4];
+        text += "0123456789abcdef"[static_cast<std::uint8_t>(byte) & 15];
+    }
+    SessionRecord read;
+    EXPECT_EQ(DecodeSessionRecord(text, Secret(5), read), SessionRecordStatus::Damaged);
 }
 
 TEST(SessionRecordTest, TooManyPlayersAreNotWritten) {
