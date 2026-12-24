@@ -183,10 +183,45 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
+      "bytes": 575,
+      "license": "MIT",
+      "path": "data/common/particles/biome_dust.json",
+      "sha256": "345595bcbf498782e95c0f3104b3a35812281ee682d6c391fd9ec48b1408799c",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
+      "bytes": 567,
+      "license": "MIT",
+      "path": "data/common/particles/biome_frost.json",
+      "sha256": "1110ef2fcaa36788d1af8d7d151e3f7f477a8dd300e5a6a58c5a9b463bfc28c7",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
+      "bytes": 344,
+      "license": "MIT",
+      "path": "data/common/particles/biome_motes.json",
+      "sha256": "5ba2ea8302b63ae9128f6ee9a4bf8cd5364cb2e746cc026b48d1e4f319a79ea9",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
+      "bytes": 579,
+      "license": "MIT",
+      "path": "data/common/particles/biome_pollen.json",
+      "sha256": "49634cc4ef73e7261386522e96a5ef88e1f498113f429143f8e076c215dce39b",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
       "bytes": 541,
       "license": "MIT",
       "path": "data/common/particles/fixture_sparkle.json",
       "sha256": "3f623856817231614c2da0ea6f24b0eed6d44dc789a7234533599c410ea1ca20",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
+      "bytes": 558,
+      "license": "MIT",
+      "path": "data/common/particles/landmark_motes.json",
+      "sha256": "b3423aedfc69a219d0041fd0ac124340d2f69287a62e742c1e6b9924568d7d17",
       "source": "Luminumbra first-party runtime data"
     },
     {

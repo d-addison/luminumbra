@@ -19,7 +19,8 @@ struct GroundAndWater {
 };
 
 // Terrain with edits plus the live water level, from memory only.
-GroundAndWater LoadedGround(const Luminumbra::Systems::SHIELD_WorldSystem& world, float x, float z) {
+GroundAndWater
+LoadedGround(const Luminumbra::Systems::SHIELD_WorldSystem& world, float x, float z) {
     const auto ground = world.LoadedSurfaceHeightAt(static_cast<int>(std::lround(x)),
                                                     static_cast<int>(std::lround(z)));
     const auto live = world.ResidentWaterAt(x, z);
@@ -50,6 +51,7 @@ float GroundWarmth(float sun_elevation_rad,
 }
 
 void UpdateEffectFrame(ClientAppContext& app,
+                       const std::filesystem::path& root_dir,
                        Luminumbra::world::GameSession* session,
                        const glm::vec3& camera,
                        Luminumbra::Rendering::RenderPipeline& pipeline) {
@@ -79,6 +81,20 @@ void UpdateEffectFrame(ClientAppContext& app,
             LoadedGround(*world, static_cast<float>(x), static_cast<float>(z));
         return here.ground < here.water ? here.water : here.ground;
     });
+
+    const auto particle_root = root_dir / "data" / "common" / "particles";
+    if (app.capture.place_motes) {
+        PlaceMotes::OfferLandmarks(app.effectAnchors, pipeline.prepared_landmarks());
+        app.placeMotes.offer_biomes(
+            app.effectAnchors,
+            particle_root,
+            camera,
+            frame.world_seed,
+            [world](float x, float z) { return world->SurfaceBiomeIdAt(x, z); },
+            [world](std::uint8_t biome) { return world->biome_table().name_for(biome); });
+    }
+    // Also while nothing is offered: that retires the anchors of the last frame.
+    particles->bind_effect_anchors(particle_root, app.effectAnchors.select(camera));
 }
 
 } // namespace Luminumbra::Client::App

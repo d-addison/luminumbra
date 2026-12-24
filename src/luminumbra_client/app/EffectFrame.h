@@ -27,6 +27,7 @@ float GroundWarmth(float sun_elevation_rad,
 
 // Runs once per in-world frame, before the renderer advances its particles.
 void UpdateEffectFrame(ClientAppContext& app,
+                       const std::filesystem::path& root_dir,
                        Luminumbra::world::GameSession* session,
                        const glm::vec3& camera,
                        Luminumbra::Rendering::RenderPipeline& pipeline);

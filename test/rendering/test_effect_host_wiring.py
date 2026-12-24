@@ -6,7 +6,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 CLIENT = ROOT / "src/luminumbra_client"
-EFFECT_HEADERS = ("EffectHost.h", "EffectBudget.h", "SampleFieldEffect.h", "ParticlePass.h")
+EFFECT_HEADERS = ("EffectHost.h", "EffectAnchors.h", "PlaceMotes.h", "EffectBudget.h", "SampleFieldEffect.h", "ParticlePass.h")
 
 
 def code(path: Path) -> str:
@@ -21,7 +21,7 @@ def effect_includes(source: str) -> list[str]:
 class EffectHostWiring(unittest.TestCase):
     def test_every_world_frame_runs_the_host(self):
         frame = code(CLIENT / "main_client.cpp")
-        call = "UpdateEffectFrame(g_app,gameSession.get(),g_camera->Position,renderPipeline);"
+        call = "UpdateEffectFrame(g_app,root_dir,gameSession.get(),g_camera->Position,renderPipeline);"
         packed = re.sub(r"\s+", "", frame)
         self.assertEqual(packed.count(call), 1)
         # Directly beside the motes, whose emitter the lit dust shading needs.
@@ -52,6 +52,19 @@ class EffectHostWiring(unittest.TestCase):
         frame = code(CLIENT / "main_client.cpp")
         self.assertIn('HasCommandLineFlag(argc, argv, "--effect-heat-shimmer")', frame)
         self.assertIn('g_app.capture.heat_shimmer = j["heat_shimmer"].get<bool>();', frame)
+
+    def test_place_anchors_reach_the_pass_every_frame(self):
+        adapter = code(CLIENT / "app/EffectFrame.cpp")
+        bind = "    particles->bind_effect_anchors(particle_root, app.effectAnchors.select(camera));"
+        self.assertIn("\n" + bind, adapter)  # Unconditional, so absent anchors retire.
+        looks = adapter.split("if (app.capture.place_motes) {", 1)[1].split("\n    }", 1)[0]
+        self.assertIn("OfferLandmarks(app.effectAnchors, pipeline.prepared_landmarks());", looks)
+        self.assertIn("app.placeMotes.offer_biomes(", looks)
+        self.assertIn("world->SurfaceBiomeIdAt(x, z)", looks)
+        self.assertIn("bool place_motes = false;", code(CLIENT / "app/ClientAppContext.h"))
+        frame = code(CLIENT / "main_client.cpp")
+        self.assertIn('HasCommandLineFlag(argc, argv, "--effect-place-motes")', frame)
+        self.assertIn('g_app.capture.place_motes = j["place_motes"].get<bool>();', frame)
 
     def test_authoritative_code_never_includes_effects(self):
         self.assertEqual(effect_includes('#include "rendering/EffectHost.h"\n'),

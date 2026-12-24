@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../EffectAnchors.h"
 #include "../FallFrame.h"
 #include "../ImpactSurface.h"
 #include "../ParticleQuota.h"
@@ -12,6 +13,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <glm/glm.hpp>
+#include <map>
 #include <memory>
 #include <span>
 #include <string>
@@ -308,6 +310,26 @@ public:
     // The camera selection can change independently of the baked descriptors.
     void bind_waterfall_frame(std::span<const Falls::Spray> selected);
 
+    // Emitters at the frame's selected anchors, most important first. An anchor
+    // that is missing or does not fit retires with its particles; a kept one
+    // follows its parent. Live waterfall spray takes its share of the budget
+    // first. Anchored particles use the ambient quota.
+    static constexpr std::size_t kMaxPlaceEmitters = 64; // spray sites and anchors
+    // Idle emitters are reused, so the pool holds one extra per emitter file.
+    static constexpr std::size_t kMaxAnchorFiles = 16;
+    static constexpr std::size_t kAnchorPool = kMaxPlaceEmitters + kMaxAnchorFiles;
+    struct AnchorStats {
+        std::size_t bound = 0;
+        std::size_t retired = 0;
+        std::size_t refused_budget = 0; // more anchors than place emitters
+        std::size_t refused_file = 0;   // unreadable file, or too many files
+    };
+    void bind_effect_anchors(const std::filesystem::path& particle_data_root,
+                             std::span<const EffectAnchor> ranked);
+    const AnchorStats& anchor_stats() const { // of the latest bind
+        return m_anchor_stats;
+    }
+
     // Site identity travels with the emitter through spray compaction. Unbound
     // standalone emitters retain their authored intensity; missing bound sites
     // stop spawning. Existing particles retain their remaining lifetime.
@@ -385,6 +407,9 @@ private:
         bool waterfall_spray = false;
         ParticleCategory category = ParticleCategory::Authored;
         std::size_t waterfall_site = kInvalidEmitter;
+        bool anchor_pool = false;  // owned by bind_effect_anchors
+        bool anchor_bound = false; // `anchor` is live
+        EffectAnchor anchor;
     };
 
     // Render-only particle (motion state lives here, NEVER snapshotted).
@@ -400,6 +425,10 @@ private:
         ParticleCategory category = ParticleCategory::Authored;
     };
 
+    // Index of an idle pool emitter that now runs the anchor's file, or
+    // kMaxEmitters.
+    std::size_t acquire_anchor_emitter(const std::filesystem::path& root,
+                                       const EffectAnchor& anchor);
     void spawn_from_emitter(ActiveEmitter& emitter, float dt);
     void retire_emitter_particles(uint32_t emitter_index);
     void retire_switched_precipitation();
@@ -449,6 +478,9 @@ private:
     std::filesystem::path m_precip_root;
     bool m_splash_load_attempted = false;
     ImpactSurface m_rain_ground;
+    std::map<std::string, EmitterData> m_anchor_files; // not loaded = unreadable
+    AnchorStats m_anchor_stats;
+    bool m_anchor_refusal_reported = false;
 
     // per-frame wind velocity (render-only) + splash template index.
     glm::vec3 m_wind_velocity{0.0f};

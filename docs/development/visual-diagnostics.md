@@ -1425,6 +1425,10 @@ Capture the heat-shimmer effect with `--effect-heat-shimmer` or
 `"heat_shimmer": true` in client scene JSON. It is off by default and needs
 direct sun on dry, snow-free ground.
 
+Capture motes that belong to a place with `--effect-place-motes` or
+`"place_motes": true`: a soft glow around lit landmarks, and pollen, dust or
+frost by biome (`data/common/particles/biome_motes.json`). Also off by default.
+
 `frame_defects.py compare A.json B.json` reports the edge-wedge bounding-box
 overlap per frame between two time-lapse analyses, so a wedge that keeps the same
 shape in a depth or normal debug view can be told apart from a shading-only one.
