@@ -29,9 +29,11 @@ namespace {
 using Luminumbra::JobSystem;
 using Luminumbra::TestSupport::AdoptRegionGoldenChunk;
 using Luminumbra::TestSupport::ClockTestPlant;
+using Luminumbra::TestSupport::ExpectExploredLand;
 using Luminumbra::TestSupport::ExpectSameWorldHash;
 using Luminumbra::TestSupport::HeadlessRoot;
 using Luminumbra::TestSupport::ReadClockTestFile;
+using Luminumbra::TestSupport::SavedMemberWithoutExploredLand;
 using Luminumbra::world::GameSession;
 namespace P = Luminumbra::Persistence;
 
@@ -128,11 +130,15 @@ TEST(GameSessionHeadlessWorldTest, DisabledRegionsMatchDevelWorldHashAndExactSav
     for (const auto& entry : fs::recursive_directory_iterator(save)) {
         if (!entry.is_regular_file())
             continue;
+        if (entry.path() == save / P::kExploredAreaPath)
+            continue;
         ++files;
-        EXPECT_EQ(ReadClockTestFile(entry.path()),
+        EXPECT_EQ(SavedMemberWithoutExploredLand(entry.path()),
                   Luminumbra::TestSupport::ExpectedRegionMember(fixture, entry.path().filename()));
     }
     EXPECT_EQ(files, 4u);
+    // The one position above is the only land visited, and it changes no other member.
+    ExpectExploredLand(save, std::array{Luminumbra::Vec3(20000, 0, 20000)});
     EXPECT_FALSE(fs::exists(P::WorldSaveService::active_regions_path(save)));
 }
 

@@ -483,6 +483,11 @@ TEST(ActiveRegionAcceptance, DisabledInputsLeaveHashesAndSaveMembersUnchanged) {
     EXPECT_EQ(inputs.GetRegionInputRejections().anchors, 0u);
     EXPECT_EQ(inputs.GetRegionInputRejections().edits, 0u);
     EXPECT_EQ(inputs.GetRegionInputRejections().pins, 0u);
+    // Land is explored without active regions too, and is saved. The control visits the same land.
+    control.RecordExploredAreas(
+        std::array{Vec3(20488, 0, -20472), Vec3(nan, 0, 0), Vec3(256, 0, 256)});
+    EXPECT_FALSE(inputs.GetExploredAreas().empty());
+    EXPECT_EQ(inputs.GetExploredAreas().areas(), control.GetExploredAreas().areas());
     const auto baseline = fixture.path() / "disabled-control";
     const auto submitted = fixture.path() / "disabled-inputs";
     ASSERT_TRUE(control.SaveWorldStateTo(baseline))
