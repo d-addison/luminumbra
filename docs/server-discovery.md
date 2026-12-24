@@ -72,11 +72,11 @@ endpoints and drops a row six seconds after its last valid beacon. It limits the
 it reads from each source and in total.
 
 Fields below use one TAB separator and a single final LF per message. A beacon is at
-most 496 bytes. The identity occupies the final nine fields.
+most 496 bytes. The identity occupies the final ten fields.
 
 ```text
-LUM2  IPv4:port  name  world  players  maximum  bots  admission  identity
-identity = protocol  engine  replication  mods  seed  tickHz  preset  configuration  content
+LUM3  IPv4:port  name  world  players  maximum  bots  admission  identity
+identity = protocol  engine  replication  mods  rocks  seed  tickHz  preset  configuration  content
 ```
 
 Use canonical unsigned decimal with no leading zeros. The seed is 64 bits. Protocol,
@@ -86,7 +86,8 @@ returning players only. A server name takes 1–64 UTF-8 bytes and a world name 
 trailing ASCII spaces, line separators or bidi overrides. Preset and configuration
 take 1–64 bytes each and content takes 1–128. These labels allow ASCII letters,
 digits and `_.-:`. `engine` is the engine version as `major.minor.patch` and `mods` is the 64-bit
-mod-set identity. All fields are public, including the seed. Keep credentials,
+mod-set identity. `rocks` is the 64-bit digest of the installed rock content pack, or zero
+without one; a join refuses another value. All fields are public, including the seed. Keep credentials,
 reconnect data and private labels out of advertisements.
 
 ## Run the directory
