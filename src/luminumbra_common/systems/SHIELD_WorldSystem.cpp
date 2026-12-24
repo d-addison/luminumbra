@@ -8699,9 +8699,13 @@ void SHIELD_WorldSystem::SetWaterSystem(WaterSystem* water_system) {
 }
 
 IVec3 SHIELD_WorldSystem::world_to_chunk_coords(const Vec3& position) {
-    return IVec3(static_cast<int>(std::floor(position.x / CHUNK_SIZE_X)),
-                 static_cast<int>(std::floor(position.y / CHUNK_SIZE_Y)),
-                 static_cast<int>(std::floor(position.z / CHUNK_SIZE_Z)));
+    // In float, a negative value next to zero divides to -0 and lands in the wrong chunk.
+    const auto chunk = [](float value, int size) {
+        return static_cast<int>(std::floor(static_cast<double>(value) / size));
+    };
+    return {chunk(position.x, CHUNK_SIZE_X),
+            chunk(position.y, CHUNK_SIZE_Y),
+            chunk(position.z, CHUNK_SIZE_Z)};
 }
 
 void SHIELD_WorldSystem::wait_for_admitted_streaming_jobs() {
