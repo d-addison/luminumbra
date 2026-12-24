@@ -1446,13 +1446,8 @@ target_link_libraries(voice_mix_policy_test PRIVATE
 
 luminumbra_configure_first_party_target(voice_mix_policy_test)
 
-# The prop audio mixer compiles once for both the frame state and feedback tests.
-add_library(prop_audio_test_support STATIC ../src/luminumbra_client/audio/PropAudio.cpp)
-target_include_directories(prop_audio_test_support PRIVATE ../include ../src ../src/luminumbra_common ../src/luminumbra_client)
-target_link_libraries(prop_audio_test_support PRIVATE glm::glm entt nlohmann_json)
-luminumbra_configure_first_party_target(prop_audio_test_support)
-
 # Prop combustion, dry 48 kHz mix and CPU surface readback need no kit or device.
+# The frame audio state owns the cave survey, which only the client library provides.
 add_executable(prop_feedback_test
     audio/prop_audio_test.cpp
     audio/prop_fire_feedback_test.cpp
@@ -1460,18 +1455,14 @@ add_executable(prop_feedback_test
     rendering/surface_state_model_test.cpp
     rendering/ground_patch_test.cpp
     rendering/grain_tiles_test.cpp
-    rendering/creature_coat_test.cpp
-    ../src/luminumbra_client/audio/PropAudioDrive.cpp
-    ../src/luminumbra_common/world/WorldClock.cpp
-    ../src/luminumbra_common/world/ActiveRegionLedger.cpp)
+    rendering/creature_coat_test.cpp)
 target_include_directories(prop_feedback_test PRIVATE ../include ../src ../src/luminumbra_common ../src/luminumbra_client)
-target_link_libraries(prop_feedback_test PRIVATE gtest_main prop_audio_test_support glm::glm entt nlohmann_json)
+target_link_libraries(prop_feedback_test PRIVATE gtest_main luminumbra_client)
 luminumbra_configure_first_party_target(prop_feedback_test)
 
 add_executable(frame_audio_state_test audio/frame_audio_state_test.cpp)
 target_include_directories(frame_audio_state_test PRIVATE ../include ../src ../src/luminumbra_client)
-target_link_libraries(frame_audio_state_test PRIVATE
-    gtest_main prop_audio_test_support glm::glm entt nlohmann_json)
+target_link_libraries(frame_audio_state_test PRIVATE gtest_main luminumbra_client)
 luminumbra_configure_first_party_target(frame_audio_state_test)
 add_test(NAME FrameAudioOwnershipContract COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/test/tools/test_frame_audio_state_contract.py")
