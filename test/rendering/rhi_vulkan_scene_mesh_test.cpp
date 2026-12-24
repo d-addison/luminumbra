@@ -50,8 +50,12 @@ protected:
     using Range = decltype(Rhi::SceneDraw::range);
     bool draw(Rhi::GeometryHandle mesh, Range range) {
         EXPECT_TRUE(Rhi::PassResources::current()->clear(color, 0));
-        Rhi::SceneDraw command{
-            HistoryClass::Rigid, *registry, program->handle(), mesh, {target, {wide, high}}, range};
+        Rhi::SceneDraw command{HistoryClass::Rigid,
+                               resources(),
+                               program->handle(),
+                               mesh,
+                               {target, {wide, high}},
+                               range};
         command.raster.cull = Rhi::Cull::None;
         command.raster.depth = Rhi::DepthTest::Disabled;
         command.raster.depth_write = false;

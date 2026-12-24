@@ -51,90 +51,97 @@ T value(const VulkanProgram& program, const char* name, std::size_t index = 0) {
 
 TEST(VulkanGlslRewrite, LiftsUniformsWithDefaultsIntoOneAlignedBlock) {
     std::string error;
-    const auto program = to_vulkan(vertex,
-                                   fragment("uniform vec3 u_tint = vec3(0.04, -0.18, 0.26);\n"
-                                            "uniform float u_after = 1e-3;\n"
-                                            "uniform float u_shared = 2.0;\n"
-                                            "uniform vec4 u_gray = vec4(0.5);\n"
-                                            "uniform int u_mode = -3; // uniform int u_no;\n"
-                                            "uniform bool u_fast = true;\n"
-                                            "uniform vec3 u_samples[64];\n"
-                                            "uniform mat4 u_view;"),
-                                   error);
-    ASSERT_TRUE(program) << error;
-    EXPECT_EQ(program->uniforms.size(), 8u);
-    EXPECT_EQ(program->uniform("u_no"), nullptr);
-    EXPECT_FLOAT_EQ(value<float>(*program, "u_shared"), 2.0f);
-    EXPECT_FLOAT_EQ(value<float>(*program, "u_tint", 1), -0.18f);
-    EXPECT_FLOAT_EQ(value<float>(*program, "u_after"), 1e-3f);
-    EXPECT_FLOAT_EQ(value<float>(*program, "u_gray", 3), 0.5f);
-    EXPECT_EQ(value<int>(*program, "u_mode"), -3);
-    EXPECT_EQ(value<std::uint32_t>(*program, "u_fast"), 1u);
+    const auto made = to_vulkan(vertex,
+                                fragment("uniform vec3 u_tint = vec3(0.04, -0.18, 0.26);\n"
+                                         "uniform float u_after = 1e-3;\n"
+                                         "uniform float u_shared = 2.0;\n"
+                                         "uniform vec4 u_gray = vec4(0.5);\n"
+                                         "uniform int u_mode = -3; // uniform int u_no;\n"
+                                         "uniform bool u_fast = true;\n"
+                                         "uniform vec3 u_samples[64];\n"
+                                         "uniform mat4 u_view;"),
+                                error);
+    if (!made)
+        FAIL() << error;
+    const VulkanProgram& program = *made;
+    EXPECT_EQ(program.uniforms.size(), 8u);
+    EXPECT_EQ(program.uniform("u_no"), nullptr);
+    EXPECT_FLOAT_EQ(value<float>(program, "u_shared"), 2.0f);
+    EXPECT_FLOAT_EQ(value<float>(program, "u_tint", 1), -0.18f);
+    EXPECT_FLOAT_EQ(value<float>(program, "u_after"), 1e-3f);
+    EXPECT_FLOAT_EQ(value<float>(program, "u_gray", 3), 0.5f);
+    EXPECT_EQ(value<int>(program, "u_mode"), -3);
+    EXPECT_EQ(value<std::uint32_t>(program, "u_fast"), 1u);
     // std140: a vec3 starts on 16 bytes and leaves room for one scalar.
-    EXPECT_EQ(program->uniform("u_tint")->offset, 16u);
-    EXPECT_EQ(program->uniform("u_after")->offset, 28u);
-    EXPECT_EQ(program->uniform("u_samples")->offset % 16, 0u);
-    EXPECT_EQ(program->uniform("u_view")->offset - program->uniform("u_samples")->offset,
-              64u * 16u);
-    EXPECT_EQ(program->defaults.size() % 16, 0u);
+    EXPECT_EQ(program.uniform("u_tint")->offset, 16u);
+    EXPECT_EQ(program.uniform("u_after")->offset, 28u);
+    EXPECT_EQ(program.uniform("u_samples")->offset % 16, 0u);
+    EXPECT_EQ(program.uniform("u_view")->offset - program.uniform("u_samples")->offset, 64u * 16u);
+    EXPECT_EQ(program.defaults.size() % 16, 0u);
 
     // Each stage declares only what it had. Both agree on where it lives.
     const std::string shared = "layout(offset = 0) float u_shared;";
-    EXPECT_NE(program->vertex.find(shared), std::string::npos) << program->vertex;
-    EXPECT_NE(program->fragment.find(shared), std::string::npos) << program->fragment;
-    EXPECT_EQ(program->vertex.find("u_tint"), std::string::npos);
-    EXPECT_EQ(program->fragment.find("uniform float"), std::string::npos);
+    EXPECT_NE(program.vertex.find(shared), std::string::npos) << program.vertex;
+    EXPECT_NE(program.fragment.find(shared), std::string::npos) << program.fragment;
+    EXPECT_EQ(program.vertex.find("u_tint"), std::string::npos);
+    EXPECT_EQ(program.fragment.find("uniform float"), std::string::npos);
 }
 
 TEST(VulkanGlslRewrite, SplitsSharedDeclarationsAndFillsMatrixDiagonals) {
     std::string error;
-    const auto program = to_vulkan(vertex,
-                                   fragment("uniform mat4 u_first, u_second, u_third;\n"
-                                            "uniform mat4 u_clip = mat4(2.0);\n"
-                                            "#define MOONLIGHT vec3(0.5, 0.75, 1.0)\n"
-                                            "uniform vec3 u_moon = MOONLIGHT;\n"
-                                            "layout(location = 1) out float Reactive;"),
-                                   error);
-    ASSERT_TRUE(program) << error;
-    EXPECT_EQ(program->uniform("u_second")->offset, program->uniform("u_first")->offset + 64u);
-    EXPECT_EQ(program->uniform("u_third")->offset, program->uniform("u_first")->offset + 128u);
+    const auto made = to_vulkan(vertex,
+                                fragment("uniform mat4 u_first, u_second, u_third;\n"
+                                         "uniform mat4 u_clip = mat4(2.0);\n"
+                                         "#define MOONLIGHT vec3(0.5, 0.75, 1.0)\n"
+                                         "uniform vec3 u_moon = MOONLIGHT;\n"
+                                         "layout(location = 1) out float Reactive;"),
+                                error);
+    if (!made)
+        FAIL() << error;
+    const VulkanProgram& program = *made;
+    EXPECT_EQ(program.uniform("u_second")->offset, program.uniform("u_first")->offset + 64u);
+    EXPECT_EQ(program.uniform("u_third")->offset, program.uniform("u_first")->offset + 128u);
     for (std::size_t i = 0; i < 16; ++i)
-        EXPECT_FLOAT_EQ(value<float>(*program, "u_clip", i), i % 5 ? 0.0f : 2.0f) << i;
-    EXPECT_FLOAT_EQ(value<float>(*program, "u_moon", 1), 0.75f); // A macro may be the default.
+        EXPECT_FLOAT_EQ(value<float>(program, "u_clip", i), i % 5 ? 0.0f : 2.0f) << i;
+    EXPECT_FLOAT_EQ(value<float>(program, "u_moon", 1), 0.75f); // A macro may be the default.
     // The only unnumbered output takes the free first place.
-    EXPECT_NE(program->fragment.find("layout(location = 0) out vec4 FragColor;"), std::string::npos)
-        << program->fragment;
+    EXPECT_NE(program.fragment.find("layout(location = 0) out vec4 FragColor;"), std::string::npos)
+        << program.fragment;
 }
 
 TEST(VulkanGlslRewrite, NumbersSamplersVaryingsAndTheLoneOutput) {
     std::string error;
-    const auto program = to_vulkan(vertex,
-                                   fragment("uniform sampler2D u_scene;\n"
-                                            "layout(binding = 7) uniform sampler3D u_volume;\n"
-                                            "flat in int Layer;"),
-                                   error);
-    ASSERT_TRUE(program) << error;
-    ASSERT_NE(program->sampler("u_volume"), nullptr);
-    EXPECT_EQ(program->sampler("u_scene")->binding, 1u);
-    EXPECT_EQ(program->sampler("u_volume")->binding, 2u);
-    EXPECT_EQ(program->sampler("u_volume")->dimension, Rhi::ViewDimension::Volume3D);
+    const auto made = to_vulkan(vertex,
+                                fragment("uniform sampler2D u_scene;\n"
+                                         "layout(binding = 7) uniform sampler3D u_volume;\n"
+                                         "flat in int Layer;"),
+                                error);
+    if (!made)
+        FAIL() << error;
+    const VulkanProgram& program = *made;
+    ASSERT_NE(program.sampler("u_volume"), nullptr);
+    EXPECT_EQ(program.sampler("u_scene")->binding, 1u);
+    EXPECT_EQ(program.sampler("u_volume")->binding, 2u);
+    EXPECT_EQ(program.sampler("u_volume")->dimension, Rhi::ViewDimension::Volume3D);
     for (const char* text : {"layout(binding = 1) uniform sampler2D u_scene;",
                              "layout(binding = 2) uniform sampler3D u_volume;",
                              "layout(location = 0) in vec2 TexCoords;",
                              "layout(location = 1) flat in int Layer;",
                              "layout(location = 0) out vec4 FragColor;"})
-        EXPECT_NE(program->fragment.find(text), std::string::npos) << text << program->fragment;
-    EXPECT_NE(program->vertex.find("layout(location = 0) out vec2 TexCoords;"), std::string::npos);
-    EXPECT_NE(program->vertex.find("layout(location = 1) flat out int Layer;"), std::string::npos);
+        EXPECT_NE(program.fragment.find(text), std::string::npos) << text << program.fragment;
+    EXPECT_NE(program.vertex.find("layout(location = 0) out vec2 TexCoords;"), std::string::npos);
+    EXPECT_NE(program.vertex.find("layout(location = 1) flat out int Layer;"), std::string::npos);
 }
 
 TEST(VulkanGlslRewrite, FlipsOnlyTheVertexStage) {
     std::string error;
-    const auto program = to_vulkan(vertex, fragment(""), error);
-    ASSERT_TRUE(program) << error;
-    EXPECT_NE(program->vertex.find("gl_Position.y = -gl_Position.y;"), std::string::npos);
-    EXPECT_NE(program->vertex.find("void lumin_stage_main() {"), std::string::npos);
-    EXPECT_EQ(program->fragment.find("gl_Position"), std::string::npos);
+    const auto made = to_vulkan(vertex, fragment(""), error);
+    if (!made)
+        FAIL() << error;
+    const VulkanProgram& program = *made;
+    EXPECT_NE(program.vertex.find("gl_Position.y = -gl_Position.y;"), std::string::npos);
+    EXPECT_NE(program.vertex.find("void lumin_stage_main() {"), std::string::npos);
+    EXPECT_EQ(program.fragment.find("gl_Position"), std::string::npos);
 }
 
 TEST(VulkanGlslRewrite, KeepsPointsOnePixelWide) {
@@ -154,11 +161,13 @@ TEST(VulkanGlslRewrite, KeepsPointsOnePixelWide) {
     for (const std::string& source : {std::string(vertex),
                                       listed(" vec4 gl_Position; "),
                                       listed(" vec4 gl_Position; float gl_PointSize; ")}) {
-        const auto program = to_vulkan(source, fragment(""), error);
-        ASSERT_TRUE(program) << error;
-        EXPECT_EQ(count(program->vertex, "gl_PointSize = 1.0;"), 1u) << program->vertex;
-        EXPECT_EQ(count(program->vertex, "float gl_PointSize;"), source == vertex ? 0u : 1u)
-            << program->vertex;
+        const auto made = to_vulkan(source, fragment(""), error);
+        if (!made)
+            FAIL() << error;
+        const VulkanProgram& program = *made;
+        EXPECT_EQ(count(program.vertex, "gl_PointSize = 1.0;"), 1u) << program.vertex;
+        EXPECT_EQ(count(program.vertex, "float gl_PointSize;"), source == vertex ? 0u : 1u)
+            << program.vertex;
     }
 }
 
@@ -170,17 +179,19 @@ TEST(VulkanGlslRewrite, CarriesTheClipDistanceToTheFragmentStage) {
                "    " + use + " = aPos.z;\n    gl_Position = vec4(aPos, 1.0);\n}\n";
     };
     std::string error;
-    const auto program =
+    const auto made =
         to_vulkan(clipped("1", "gl_ClipDistance[0]"), fragment("uniform float u_x;"), error);
-    ASSERT_TRUE(program) << error;
-    EXPECT_EQ(program->vertex.find("gl_ClipDistance"), std::string::npos) << program->vertex;
+    if (!made)
+        FAIL() << error;
+    const VulkanProgram& program = *made;
+    EXPECT_EQ(program.vertex.find("gl_ClipDistance"), std::string::npos) << program.vertex;
     for (const std::string text :
          {"layout(location = 1) out float lumin_clip_distance;", "lumin_clip_distance = aPos.z;"})
-        EXPECT_NE(program->vertex.find(text), std::string::npos) << text << program->vertex;
+        EXPECT_NE(program.vertex.find(text), std::string::npos) << text << program.vertex;
     for (const std::string text : {"layout(location = 1) in float lumin_clip_distance;",
                                    "void lumin_stage_main() {",
                                    "if (lumin_clip_distance < 0.0)\n        discard;"})
-        EXPECT_NE(program->fragment.find(text), std::string::npos) << text << program->fragment;
+        EXPECT_NE(program.fragment.find(text), std::string::npos) << text << program.fragment;
 
     EXPECT_FALSE(to_vulkan(clipped("2", "gl_ClipDistance[1]"), fragment(""), error));
     EXPECT_FALSE(to_vulkan(clipped("1", "gl_ClipDistance[i]"), fragment(""), error));
@@ -199,16 +210,18 @@ TEST(VulkanGlslRewrite, CountsTheLocationsOfAStructure) {
     };
     std::string error;
     const auto [vertex_stage, fragment_stage] = passing("mat3 turn");
-    const auto program = to_vulkan(vertex_stage, fragment_stage, error);
-    ASSERT_TRUE(program) << error;
-    EXPECT_NE(program->vertex.find("layout(location = 0) flat out Record record;"),
+    const auto made = to_vulkan(vertex_stage, fragment_stage, error);
+    if (!made)
+        FAIL() << error;
+    const VulkanProgram& program = *made;
+    EXPECT_NE(program.vertex.find("layout(location = 0) flat out Record record;"),
               std::string::npos)
-        << program->vertex;
+        << program.vertex;
     // Two members, four spans and three columns come first.
-    EXPECT_NE(program->vertex.find("layout(location = 9) out vec2 TexCoords;"), std::string::npos)
-        << program->vertex;
-    EXPECT_NE(program->fragment.find("layout(location = 9) in vec2 TexCoords;"), std::string::npos)
-        << program->fragment;
+    EXPECT_NE(program.vertex.find("layout(location = 9) out vec2 TexCoords;"), std::string::npos)
+        << program.vertex;
+    EXPECT_NE(program.fragment.find("layout(location = 9) in vec2 TexCoords;"), std::string::npos)
+        << program.fragment;
 
     const auto [wide_vertex, wide_fragment] = passing("double wide");
     EXPECT_FALSE(to_vulkan(wide_vertex, wide_fragment, error));
@@ -248,63 +261,70 @@ TEST(VulkanGlslRewrite, RefusesWhatItCannotCarryOverExactly) {
 
 TEST(VulkanGlslRewrite, ResolvesConditionsTheSourceDecidesItself) {
     std::string error;
-    const auto program = to_vulkan(vertex,
-                                   fragment("#define COUNT 3\n#define ON\n"
-                                            "#ifdef ON\nuniform float u_on[COUNT];\n"
-                                            "#else\nuniform float u_off;\n#endif\n"
-                                            "#ifndef ON\n#undef COUNT\nuniform int u_never;\n"
-                                            "#endif\nuniform ivec2 u_last;"),
-                                   error);
-    ASSERT_TRUE(program) << error;
-    EXPECT_EQ(program->uniform("u_off"), nullptr);
-    EXPECT_EQ(program->uniform("u_never"), nullptr);
-    ASSERT_NE(program->uniform("u_on"), nullptr);
-    EXPECT_EQ(program->uniform("u_on")->count, 3u);
-    EXPECT_NE(program->uniform("u_last"), nullptr);
-    EXPECT_EQ(program->fragment.find("#ifdef"), std::string::npos) << program->fragment;
+    const auto made = to_vulkan(vertex,
+                                fragment("#define COUNT 3\n#define ON\n"
+                                         "#ifdef ON\nuniform float u_on[COUNT];\n"
+                                         "#else\nuniform float u_off;\n#endif\n"
+                                         "#ifndef ON\n#undef COUNT\nuniform int u_never;\n"
+                                         "#endif\nuniform ivec2 u_last;"),
+                                error);
+    if (!made)
+        FAIL() << error;
+    const VulkanProgram& program = *made;
+    EXPECT_EQ(program.uniform("u_off"), nullptr);
+    EXPECT_EQ(program.uniform("u_never"), nullptr);
+    ASSERT_NE(program.uniform("u_on"), nullptr);
+    EXPECT_EQ(program.uniform("u_on")->count, 3u);
+    EXPECT_NE(program.uniform("u_last"), nullptr);
+    EXPECT_EQ(program.fragment.find("#ifdef"), std::string::npos) << program.fragment;
 }
 
 TEST(VulkanGlslRewrite, LaysOutStructuresAndMatricesAsStd140) {
     std::string error;
-    const auto program = to_vulkan(vertex,
-                                   fragment("struct Light { vec3 position; float radius; "
-                                            "vec3 color; };\n"
-                                            "uniform mat3 u_turn;\n"
-                                            "uniform Light u_sun;\n"
-                                            "uniform Light u_lights[2];"),
-                                   error);
-    ASSERT_TRUE(program) << error;
+    const auto made = to_vulkan(vertex,
+                                fragment("struct Light { vec3 position; float radius; "
+                                         "vec3 color; };\n"
+                                         "uniform mat3 u_turn;\n"
+                                         "uniform Light u_sun;\n"
+                                         "uniform Light u_lights[2];"),
+                                error);
+    if (!made)
+        FAIL() << error;
+    const VulkanProgram& program = *made;
     // u_shared takes the first four bytes.
-    EXPECT_EQ(program->uniform("u_turn")->offset, 16u);
-    EXPECT_EQ(program->uniform("u_sun.position")->offset, 64u);
-    EXPECT_EQ(program->uniform("u_sun.radius")->offset, 76u);
-    EXPECT_EQ(program->uniform("u_sun.color")->offset, 80u);
-    EXPECT_EQ(program->uniform("u_lights[0].position")->offset, 96u);
-    EXPECT_EQ(program->uniform("u_lights[1].color")->offset, 144u);
-    EXPECT_EQ(program->defaults.size(), 160u);
+    EXPECT_EQ(program.uniform("u_turn")->offset, 16u);
+    EXPECT_EQ(program.uniform("u_sun.position")->offset, 64u);
+    EXPECT_EQ(program.uniform("u_sun.radius")->offset, 76u);
+    EXPECT_EQ(program.uniform("u_sun.color")->offset, 80u);
+    EXPECT_EQ(program.uniform("u_lights[0].position")->offset, 96u);
+    EXPECT_EQ(program.uniform("u_lights[1].color")->offset, 144u);
+    EXPECT_EQ(program.defaults.size(), 160u);
     // The block uses the structure, so the structure has to come first.
-    const auto structure = program->fragment.find("struct Light");
+    const auto structure = program.fragment.find("struct Light");
     ASSERT_NE(structure, std::string::npos);
-    EXPECT_LT(structure, program->fragment.find(VulkanProgram::block_name));
-    EXPECT_EQ(program->fragment.find("struct Light", structure + 1), std::string::npos);
+    EXPECT_LT(structure, program.fragment.find(VulkanProgram::block_name));
+    EXPECT_EQ(program.fragment.find("struct Light", structure + 1), std::string::npos);
 }
 
 TEST(VulkanGlslRewrite, FindsOneElementOfAnArray) {
     std::string error;
-    const auto program = to_vulkan(vertex, fragment("uniform vec3 u_points[4];"), error);
-    ASSERT_TRUE(program) << error;
-    const auto start = program->uniform("u_points")->offset;
-    const auto third = program->locate("u_points[2]");
-    ASSERT_TRUE(third);
+    const auto made = to_vulkan(vertex, fragment("uniform vec3 u_points[4];"), error);
+    if (!made)
+        FAIL() << error;
+    const VulkanProgram& program = *made;
+    const auto start = program.uniform("u_points")->offset;
+    const auto third = program.locate("u_points[2]");
+    if (!third)
+        FAIL() << "the third point is missing";
     EXPECT_EQ(third->offset, start + 32u);
     EXPECT_EQ(third->count, 2u);
     for (const char* name : {"u_points[4]", "u_points[x]", "u_points[]", "u_other[0]"})
-        EXPECT_FALSE(program->locate(name)) << name;
+        EXPECT_FALSE(program.locate(name)) << name;
 }
 
 TEST(VulkanGlslRewrite, GivesBlocksAndMatricesTheirOwnNumbers) {
     std::string error;
-    const auto program = to_vulkan(
+    const auto made = to_vulkan(
         "#version 450 core\nlayout(location = 0) in mat4 aModel;\n"
         "layout(std430, binding = 5) readonly buffer Rows { vec4 rows[]; };\n"
         "out VS_OUT {\n    flat int id;\n    mat3 basis;\n} vs_out;\nout vec2 TexCoords;\n"
@@ -313,39 +333,45 @@ TEST(VulkanGlslRewrite, GivesBlocksAndMatricesTheirOwnNumbers) {
                  "layout(std140, binding = 5) uniform Frame { vec4 value; };\n"
                  "in VS_OUT { flat int id; mat3 basis; } fs_in;"),
         error);
-    ASSERT_TRUE(program) << error;
-    ASSERT_EQ(program->buffers.size(), 2u);
-    EXPECT_EQ(program->buffers[0].name, "Rows");
-    EXPECT_TRUE(program->buffers[0].read_only);
-    EXPECT_FALSE(program->buffers[0].uniform);
-    EXPECT_TRUE(program->buffers[1].uniform);
-    EXPECT_EQ(program->buffers[0].gl_binding, program->buffers[1].gl_binding);
-    EXPECT_EQ(program->buffers[0].binding, 2u); // After the block and the sampler.
-    EXPECT_EQ(program->buffers[1].binding, 3u);
-    EXPECT_NE(program->vertex.find("layout(std430, binding = 2) readonly buffer Rows"),
+    if (!made)
+        FAIL() << error;
+    const VulkanProgram& program = *made;
+    ASSERT_EQ(program.buffers.size(), 2u);
+    EXPECT_EQ(program.buffers[0].name, "Rows");
+    EXPECT_TRUE(program.buffers[0].read_only);
+    EXPECT_FALSE(program.buffers[0].uniform);
+    EXPECT_TRUE(program.buffers[1].uniform);
+    EXPECT_EQ(program.buffers[0].gl_binding, program.buffers[1].gl_binding);
+    EXPECT_EQ(program.buffers[0].binding, 2u); // After the block and the sampler.
+    EXPECT_EQ(program.buffers[1].binding, 3u);
+    EXPECT_NE(program.vertex.find("layout(std430, binding = 2) readonly buffer Rows"),
               std::string::npos)
-        << program->vertex;
+        << program.vertex;
     // One integer and three matrix columns fill locations 0 to 3.
-    EXPECT_NE(program->vertex.find("layout(location = 4) out vec2 TexCoords"), std::string::npos)
-        << program->vertex;
-    EXPECT_NE(program->fragment.find("layout(location = 0) in VS_OUT"), std::string::npos)
-        << program->fragment;
-    EXPECT_TRUE(program->counts_instances);
-    EXPECT_NE(program->vertex.find("rows[gl_InstanceIndex]"), std::string::npos);
+    EXPECT_NE(program.vertex.find("layout(location = 4) out vec2 TexCoords"), std::string::npos)
+        << program.vertex;
+    EXPECT_NE(program.fragment.find("layout(location = 0) in VS_OUT"), std::string::npos)
+        << program.fragment;
+    EXPECT_TRUE(program.counts_instances);
+    EXPECT_NE(program.vertex.find("rows[gl_InstanceIndex]"), std::string::npos);
 }
 
 // Some Vulkan compilers take unpackHalf2x16(packHalf2x16(x)) for x, which loses the rounding.
 TEST(VulkanGlslRewrite, SpellsOutHowHalvesAreUnpacked) {
     std::string error;
-    const auto plain = to_vulkan(vertex, fragment(""), error);
-    ASSERT_TRUE(plain) << error;
-    EXPECT_EQ(plain->fragment.find("lumin_unpack_half"), std::string::npos);
-    const auto program = to_vulkan(
+    const auto made_plain = to_vulkan(vertex, fragment(""), error);
+    if (!made_plain)
+        FAIL() << error;
+    const VulkanProgram& plain = *made_plain;
+    EXPECT_EQ(plain.fragment.find("lumin_unpack_half"), std::string::npos);
+    const auto made = to_vulkan(
         vertex,
         fragment("float rounded(float x) { return unpackHalf2x16(packHalf2x16(vec2(x))).x; }\n"),
         error);
-    ASSERT_TRUE(program) << error;
-    const auto& text = program->fragment;
+    if (!made)
+        FAIL() << error;
+    const VulkanProgram& program = *made;
+    const auto& text = program.fragment;
     EXPECT_EQ(text.find("unpackHalf2x16"), std::string::npos) << text;
     const auto helper = text.find("vec2 lumin_unpack_half(uint pair)");
     const auto use = text.find("return lumin_unpack_half(packHalf2x16(vec2(x))).x;");
@@ -356,38 +382,42 @@ TEST(VulkanGlslRewrite, SpellsOutHowHalvesAreUnpacked) {
 
 TEST(VulkanGlslRewrite, CountsTheLocationsOfEveryVertexInput) {
     std::string error;
-    const auto program =
+    const auto made =
         to_vulkan("#version 450 core\nlayout(location = 0) in vec3 aPos;\n"
                   "layout(location = 3) in mat4 aModel;\nlayout(location = 7) in uvec4 aBones;\n"
                   "out vec2 TexCoords;\nvoid main() { TexCoords = aPos.xy;\n"
                   "gl_Position = aModel * vec4(aPos + vec3(aBones.xyz), 1.0); }\n",
                   fragment("uniform sampler2D u_scene;"),
                   error);
-    ASSERT_TRUE(program) << error;
-    ASSERT_EQ(program->inputs.size(), 3u);
-    for (const auto& input : program->inputs)
+    if (!made)
+        FAIL() << error;
+    const VulkanProgram& program = *made;
+    ASSERT_EQ(program.inputs.size(), 3u);
+    for (const auto& input : program.inputs)
         EXPECT_EQ(input.slots, input.name == "aModel" ? 4u : 1u) << input.name;
 }
 
 TEST(VulkanGlslRewrite, RewritesComputeInterfaces) {
     std::string error;
-    const auto program =
+    const auto made =
         to_vulkan_compute("#version 450 core\nlayout(local_size_x = 8) in;\n"
                           "uniform sampler2D u_src;\nuniform ivec2 u_size;\n"
                           "layout(r32f, binding = 0) uniform writeonly image2D u_dst;\n"
                           "layout(std430, binding = 0) buffer Sums { uint sums[]; };\n"
                           "void main() { imageStore(u_dst, ivec2(0), vec4(0)); }\n",
                           error);
-    ASSERT_TRUE(program) << error;
-    EXPECT_TRUE(program->vertex.empty());
-    ASSERT_EQ(program->images.size(), 1u);
-    ASSERT_EQ(program->buffers.size(), 1u);
-    EXPECT_EQ(program->buffers[0].binding, 2u);
-    EXPECT_EQ(program->images[0].binding, 3u);
+    if (!made)
+        FAIL() << error;
+    const VulkanProgram& program = *made;
+    EXPECT_TRUE(program.vertex.empty());
+    ASSERT_EQ(program.images.size(), 1u);
+    ASSERT_EQ(program.buffers.size(), 1u);
+    EXPECT_EQ(program.buffers[0].binding, 2u);
+    EXPECT_EQ(program.images[0].binding, 3u);
     for (const char* text : {"layout(local_size_x = 8) in;",
                              "layout(r32f, binding = 3) uniform writeonly image2D u_dst;",
                              "layout(std430, binding = 2) buffer Sums"})
-        EXPECT_NE(program->compute.find(text), std::string::npos) << text << program->compute;
+        EXPECT_NE(program.compute.find(text), std::string::npos) << text << program.compute;
     EXPECT_FALSE(to_vulkan_compute("#version 450 core\nuniform image2D u_dst;\n"
                                    "void main() {}\n",
                                    error));

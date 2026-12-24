@@ -107,7 +107,7 @@ inline std::vector<std::uint8_t> reduced_library(const StaticTextureArray& sourc
                     }
                 }
                 for (const auto channel : sum)
-                    reduced.push_back(static_cast<std::uint8_t>(channel / (stride * stride)));
+                    reduced.push_back(static_cast<std::uint8_t>(channel >> (2 * first)));
             }
         }
     }

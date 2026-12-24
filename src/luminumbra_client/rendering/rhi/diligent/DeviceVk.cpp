@@ -21,6 +21,8 @@ using namespace Diligent;
 struct MessageLog {
     std::mutex mutex;
     std::vector<std::string> lines;
+    DebugMessageCallbackType previous_callback = nullptr;
+    std::atomic<bool> active{false}; // Holds the single device slot.
 };
 MessageLog& message_log() {
     static MessageLog log;
@@ -31,8 +33,6 @@ std::vector<std::string> logged() {
     const std::lock_guard lock(log.mutex);
     return log.lines;
 }
-
-DebugMessageCallbackType previous_callback = nullptr;
 
 // Diligent notes this once while it turns validation on. It speaks of the installed layer's
 // age and not of anything we asked Vulkan to do. The layer still runs.
@@ -58,27 +58,27 @@ void DILIGENT_CALL_TYPE record_message(DEBUG_MESSAGE_SEVERITY severity,
         const std::lock_guard lock(log.mutex);
         log.lines.emplace_back(message);
     }
-    if (previous_callback)
-        previous_callback(severity, message, function, file, line);
+    if (const auto previous = message_log().previous_callback)
+        previous(severity, message, function, file, line);
 }
 
-// Holds the single device slot and the message hook together.
-std::atomic<bool> active{false};
+// Takes the single device slot and the message hook together.
 bool acquire() {
-    if (active.exchange(true))
+    auto& log = message_log();
+    if (log.active.exchange(true))
         return false;
     {
-        auto& log = message_log();
         const std::lock_guard lock(log.mutex);
         log.lines.clear();
     }
-    previous_callback = DebugMessageCallback;
+    log.previous_callback = DebugMessageCallback;
     SetDebugMessageCallback(record_message);
     return true;
 }
 void release() {
-    SetDebugMessageCallback(previous_callback);
-    active = false;
+    auto& log = message_log();
+    SetDebugMessageCallback(log.previous_callback);
+    log.active = false;
 }
 
 bool offered(DEVICE_FEATURE_STATE state) {

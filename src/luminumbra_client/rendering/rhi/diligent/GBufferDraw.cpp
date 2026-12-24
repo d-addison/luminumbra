@@ -222,7 +222,7 @@ bool FullscreenDevice::plan_instances(const InstanceDraw& draw, Program& program
         set_uniform(program.handle, name, value);
     };
     set("u_materialId", draw.material);
-    set("u_leafLight", own_page ? model->leafLight : glm::vec4(1, 1, 1, 0));
+    set("u_leafLight", model && own_page ? model->leafLight : glm::vec4(1, 1, 1, 0));
     set("u_skinnedAlbedoLayer", model ? model->albedoLayer : -1);
     set("u_skinnedNormalLayer", model ? model->normalLayer : -1);
     set("u_alphaTest", draw.alpha_test);
@@ -526,6 +526,9 @@ bool FullscreenDevice::draw_casters(const CasterDraw& draw) {
 bool FullscreenDevice::plan_skinned_caster(const SkinnedCasterDraw& draw,
                                            Program& program,
                                            Steps& steps) {
+    if (!shadow_)
+        return refuse("no pass is drawing shadows");
+    const auto& shadow = *shadow_;
     if (!draw.palette || !draw.joints ||
         draw.joints > luminumbra::animation::kMaxJointsPerSkeleton ||
         draw.matrices.size() != std::size_t{draw.joints} * 16 || !inside(draw.ranges, draw.indices))
@@ -538,7 +541,7 @@ bool FullscreenDevice::plan_skinned_caster(const SkinnedCasterDraw& draw,
     set_uniform(program.handle, "u_lightSpaceMatrix", light_space(draw.light_space));
     set_uniform(program.handle, "u_model", draw.model);
     set_uniform(program.handle, "u_alphaTest", 0);
-    step.state.cull = shadow_->cull ? Cull::Front : Cull::None;
+    step.state.cull = shadow.cull ? Cull::Front : Cull::None;
     step.storage.emplace_back(
         0, own(step, std::as_bytes(draw.matrices), BIND_SHADER_RESOURCE, "Caster joints"));
     if (!step.storage.back().second)

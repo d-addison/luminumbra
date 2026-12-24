@@ -41,9 +41,12 @@ bool FullscreenDevice::plan_terrain(const TerrainDraw& draw,
                                     const CulledTerrain& culled,
                                     Program& program,
                                     Steps& steps) {
+    if (!terrain_)
+        return refuse("no pass is drawing terrain");
+    const auto& terrain = *terrain_;
     if (draw.origins.empty() || draw.buckets.empty())
         return refuse("there is no terrain to draw");
-    auto origins = terrain_->step;
+    auto origins = terrain.step;
     auto* places = own(origins, std::as_bytes(draw.origins), BIND_VERTEX_BUFFER, "Terrain origins");
     if (!places)
         return refuse("the places of the terrain could not be uploaded");
@@ -97,14 +100,14 @@ bool FullscreenDevice::plan_terrain(const TerrainDraw& draw,
             auto chunk = step;
             chunk.indirect.offset += alone * sizeof(TerrainStream::Command);
             chunk.indirect.capacity = 1;
-            if (!prepare(program, terrain_->views, std::move(chunk), steps))
+            if (!prepare(program, terrain.views, std::move(chunk), steps))
                 return false;
         }
         if (alone == bucket.commands.size())
             continue;
         step.indirect.offset += alone * sizeof(TerrainStream::Command);
         step.indirect.capacity -= static_cast<std::uint32_t>(alone);
-        if (!prepare(program, terrain_->views, std::move(step), steps))
+        if (!prepare(program, terrain.views, std::move(step), steps))
             return false;
     }
     return true;

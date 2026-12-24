@@ -68,9 +68,12 @@ FarTiles::View part_of(IBuffer& buffer, std::uint64_t offset, std::uint64_t byte
 } // namespace
 
 bool FullscreenDevice::plan_far_tiles(const FarTiles& tiles, Program& program, Steps& steps) {
+    if (!terrain_)
+        return refuse("no pass is drawing terrain");
+    const auto& terrain = *terrain_;
     if (!tiles.vertices || !tiles.positions || !tiles.record_numbers || !tiles.indices)
         return refuse("a buffer of the distant land is missing");
-    auto step = terrain_->step;
+    auto step = terrain.step;
     step.state.layout = {
         .attributes = {{0, 1, 3, VT_FLOAT32, false, 0},
                        {1, 0, 4, VT_INT8, true, kFarTileNormalAttributeOffset},
@@ -103,7 +106,7 @@ bool FullscreenDevice::plan_far_tiles(const FarTiles& tiles, Program& program, S
         step.state.depth_bias = 0;
         step.state.slope_bias = 0;
     }
-    return prepare(program, terrain_->views, std::move(step), steps);
+    return prepare(program, terrain.views, std::move(step), steps);
 }
 
 bool FullscreenDevice::draw_far_tiles(const FarTiles& tiles) {

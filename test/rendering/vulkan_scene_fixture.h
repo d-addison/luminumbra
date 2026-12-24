@@ -18,6 +18,7 @@
 
 #include <memory>
 #include <optional>
+#include <stdexcept>
 
 namespace VulkanTest {
 using namespace Luminumbra;
@@ -27,6 +28,12 @@ using Texel = std::array<std::uint8_t, 4>;
 
 class VulkanScene : public testing::Test {
 protected:
+    // The registry between open_scene and close_scene.
+    RenderResourceRegistry& resources() {
+        if (!registry)
+            throw std::logic_error("the scene is not open");
+        return *registry;
+    }
     static constexpr unsigned wide = 64, high = 32;
 
     void SetUp() override {
@@ -37,7 +44,7 @@ protected:
         scope.emplace(*draws);
         registry.emplace();
         context.camera = &camera;
-        context.registry = &*registry;
+        context.registry = &resources();
         context.screen_width = context.internal_width = wide;
         context.screen_height = context.internal_height = high;
     }
@@ -61,7 +68,7 @@ protected:
         desc.layers = static_cast<u32>(layers.size());
         desc.format = format;
         desc.min_filter = desc.mag_filter = Rhi::SamplerFilter::Nearest;
-        const auto handle = registry->create_texture(name, desc);
+        const auto handle = resources().create_texture(name, desc);
         EXPECT_TRUE(handle) << name;
         for (std::size_t layer = 0; layer < layers.size(); ++layer) {
             const std::vector<T> texels(std::size_t{width} * height, layers[layer]);
@@ -99,7 +106,7 @@ protected:
         pass.init_geometry_shader(input.root_path);
         pass.init_instanced_static_mesh(input.root_path);
         pass.init_skinned_mesh(input.root_path);
-        pass.init_gbuffer(*registry, wide, high);
+        pass.init_gbuffer(resources(), wide, high);
         ASSERT_TRUE(pass.gbuffer().target);
         context.gbuffer_fbo = pass.gbuffer().target;
         context.gbuffer_position = pass.gbuffer().position();
@@ -116,7 +123,7 @@ protected:
         pass.reset_shaders();
         pass.destroy_skinned_mesh();
         pass.destroy_instanced_static_mesh();
-        pass.destroy_gbuffer(*registry);
+        pass.destroy_gbuffer(resources());
     }
 
     std::unique_ptr<Vk::DeviceVk> device;

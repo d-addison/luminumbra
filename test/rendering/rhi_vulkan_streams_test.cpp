@@ -47,7 +47,8 @@ protected:
     void open_lit() {
         draw_scene();
         lit = image<Half>("lit", Rhi::StorageFormat::RGBA16F, {{}}, wide, high);
-        const auto own_depth = Rhi::create_depth(*registry, "lit_depth", {wide, high}, "lit.depth");
+        const auto own_depth =
+            Rhi::create_depth(resources(), "lit_depth", {wide, high}, "lit.depth");
         ASSERT_TRUE(own_depth);
         target = Rhi::PassResources::current()->create_target({{&lit, 1}, {}, own_depth});
         ASSERT_TRUE(target);
@@ -62,7 +63,7 @@ protected:
         EXPECT_TRUE(Rhi::PassResources::current()->clear(lit, 0));
         const Rhi::Extent extent{wide, high};
         EXPECT_TRUE(Rhi::current_device().graphics().copy_depth(
-            {*registry, pass.gbuffer().target, target, extent, extent}, false))
+            {resources(), pass.gbuffer().target, target, extent, extent}, false))
             << draws->last_refusal();
     }
     // How many texels of the left and of the right half hold something.
@@ -118,11 +119,11 @@ TEST_F(RhiVulkanStreams, DrawsTheParticlesOfEachFrame) {
 TEST_F(RhiVulkanStreams, DrawsTheSmallSkyFromTheTablesOfTheAtmosphere) {
     SkyboxPass sky;
     sky.init_shader(LUMINUMBRA_SOURCE_ROOT);
-    sky.init_geometry(&*registry);
+    sky.init_geometry(&resources());
     ASSERT_TRUE(sky.shader() && sky.shader()->IsValid());
     SkyAtmosphereLut tables;
     ASSERT_TRUE(tables.initialize({0, 1, 0}));
-    auto clouds = Rhi::FrameStages::create_cloud(*registry, {wide / 2, high}, 2);
+    auto clouds = Rhi::FrameStages::create_cloud(resources(), {wide / 2, high}, 2);
     ASSERT_TRUE(clouds.target && clouds.color);
 
     WeatherRenderState weather;
@@ -166,7 +167,7 @@ TEST_F(RhiVulkanStreams, DrawsTheSmallSkyFromTheTablesOfTheAtmosphere) {
     EXPECT_FALSE(show());
     EXPECT_FALSE(show());
     EXPECT_EQ(domes, 2u);
-    Rhi::FrameStages::destroy_cloud(*registry, clouds);
+    Rhi::FrameStages::destroy_cloud(resources(), clouds);
     sky.destroy_geometry();
 }
 
@@ -183,7 +184,7 @@ TEST_F(RhiVulkanStreams, DrawsThePlantsThatTheProcessorPlaced) {
     CloudRenderState clouds{};
     const auto show = [&](Rhi::GeometryHandle geometry) {
         const Rhi::FoliageDraw draw{
-            .resources = *registry,
+            .resources = resources(),
             .inputs = {context.fullscreen.scene, sun, {.3f, .3f, .3f}, {0, -1, 0}, {}, 0, clouds},
             .extent = {wide, high},
             .program = plants.shader()->handle(),
@@ -396,7 +397,7 @@ TEST_F(RhiVulkanStreams, DrawsWaterfallsAndMovesOneSite) {
     const auto show = [&] {
         empty_lit();
         EXPECT_TRUE(Rhi::current_device().graphics().draw_waterfalls(
-            {.resources = *registry,
+            {.resources = resources(),
              .target = target,
              .window = false,
              .extent = {wide, high},
@@ -425,7 +426,7 @@ TEST_F(RhiVulkanStreams, DrawsWaterfallsAndMovesOneSite) {
 }
 
 TEST_F(RhiVulkanStreams, KeepsTheImagesThatWaterFallsBackOn) {
-    auto textures = Rhi::create_water_textures(*registry, 8);
+    auto textures = Rhi::create_water_textures(resources(), 8);
     auto& device_images = *Rhi::PassResources::current();
     const auto texel = [&](Rhi::TextureHandle from) {
         Texel value{1, 1, 1, 1};
@@ -442,7 +443,7 @@ TEST_F(RhiVulkanStreams, KeepsTheImagesThatWaterFallsBackOn) {
         device_images.read(textures.pattern, 0, std::as_writable_bytes(std::span(pattern))));
     EXPECT_EQ(pattern, std::vector<Texel>(64));
     const auto gone = textures.normal;
-    Rhi::destroy_water_textures(*registry, textures);
+    Rhi::destroy_water_textures(resources(), textures);
     EXPECT_FALSE(textures.normal);
     EXPECT_FALSE(Rhi::PassResources::owner(gone));
 }
@@ -451,7 +452,7 @@ TEST_F(RhiVulkanStreams, StampsDecalsFromItsOwnAtlas) {
     context.set_gbuffer_depth_contract(
         false, glm::perspective(glm::radians(90.f), 2.f, .1f, 100.f), glm::vec2(0));
     GBuffer scene;
-    scene.owner = &*registry;
+    scene.owner = &resources();
     auto& device_images = *Rhi::PassResources::current();
     std::vector<glm::vec4> positions;
     for (unsigned y = 0; y < high; ++y)
@@ -503,10 +504,10 @@ TEST_F(RhiVulkanStreams, StampsDecalsFromItsOwnAtlas) {
 TEST_F(RhiVulkanStreams, DrawsGlassAgainAfterItsImagesWereMadeAnew) {
     using Rhi::StorageFormat;
     auto& device_images = *Rhi::PassResources::current();
-    Rhi::SceneStorage quads(*registry);
+    Rhi::SceneStorage quads(resources());
     ASSERT_TRUE(quads.init_screen_quad());
     const auto depth =
-        Rhi::create_depth(*registry, "lighting_depth", {wide, high}, "lighting.depth");
+        Rhi::create_depth(resources(), "lighting_depth", {wide, high}, "lighting.depth");
     ASSERT_TRUE(depth);
     lit = image<Half>("lit", StorageFormat::RGBA16F, {{}}, wide, high);
     target = device_images.create_target({{&lit, 1}, {}, depth});
@@ -514,7 +515,7 @@ TEST_F(RhiVulkanStreams, DrawsGlassAgainAfterItsImagesWereMadeAnew) {
     // An empty scene, as the lighting pass gets it.
     draw_scene();
     ASSERT_TRUE(Rhi::current_device().graphics().copy_depth(
-        {*registry, pass.gbuffer().target, target, {wide, high}, {wide, high}}, false));
+        {resources(), pass.gbuffer().target, target, {wide, high}, {wide, high}}, false));
     const auto opaque = image<Half>("opaque", StorageFormat::RGBA16F, {{}}, wide, high);
     context.fullscreen = {{target, lit, opaque, depth}, {}, quads.screen()};
     context.prev_view_proj = context.view = context.projection = glm::mat4(1);

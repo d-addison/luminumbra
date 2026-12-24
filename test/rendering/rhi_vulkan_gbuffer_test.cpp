@@ -566,7 +566,8 @@ TEST_F(RhiVulkanGBuffer, MatchesDistantTreesAndRefusesTheSameMistakes) {
 TEST_F(RhiVulkanGBuffer, RefusesInstancesThatDoNotFitTogether) {
     pass.register_cached_mesh("procgen://card", card(1));
     const auto mesh = pass.cached_mesh("procgen://card");
-    ASSERT_TRUE(mesh.has_value());
+    if (!mesh)
+        FAIL() << "the mesh is not cached";
     const auto scene = stage();
     const Rhi::GBufferProgram program{
         scene, pass.instanced_static_mesh_shader()->handle(), false, Rhi::GBufferProducer::Static};

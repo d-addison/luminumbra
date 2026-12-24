@@ -1183,10 +1183,10 @@ bool FullscreenDevice::record(const Steps& steps) {
                                 0.0f,
                                 step.furthest_depth);
         const auto& size = any_attachment(step)->GetDesc();
-        context.SetViewports(
-            1, step.viewport ? &*step.viewport : &viewport, size.Width, size.Height);
-        if (step.scissor)
-            context.SetScissorRects(1, &*step.scissor, size.Width, size.Height);
+        const auto shown = step.viewport.value_or(viewport);
+        context.SetViewports(1, &shown, size.Width, size.Height);
+        if (const auto& scissor = step.scissor)
+            context.SetScissorRects(1, &*scissor, size.Width, size.Height);
         if (step.state.stencil != UiState::Stencil::Off)
             context.SetStencilRef(step.stencil_reference);
         if (step.state.blending[0].source == BLEND_FACTOR_BLEND_FACTOR) {
