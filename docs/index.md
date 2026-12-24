@@ -36,6 +36,7 @@ publication order remains a deterministic function of simulation inputs.
 - [Distant world and distant simulation contract](distant-world.md) — 16 km volumetric far representation, active regions, and performance contract.
 - [Pristine terrain pages and the 16 km ladder](@ref far-pristine-pages) — count-bounded cave depth extensions.
 - [Far authority overlay](far-authority-overlay.md) — `FSV1` byte layout, limits, and refusal table for edit-baked far bricks.
+- [Far-range audit](far-range-audit.md) — limits beyond 16 km and a proposed order of work.
 
 ### Rendering, Authoring & Verification
 - [Rendering backend proposal](@ref rendering-backend-proposal) — production API comparison and staged OpenGL migration parity gates.
