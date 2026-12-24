@@ -5,6 +5,7 @@
 #include "luminumbra_client/rendering/GBuffer.h"
 #include "luminumbra_client/rendering/ShaderSource.h"
 #include "luminumbra_client/rendering/passes/StaticDrawPass.h"
+#include "luminumbra_client/rendering/rhi/AsyncReadbackRing.h"
 #include "luminumbra_client/rendering/rhi/AtlasBake.h"
 #include "luminumbra_client/rendering/rhi/Compute.h"
 #include "luminumbra_client/rendering/rhi/DecalBoxDraw.h"
@@ -79,6 +80,8 @@ protected:
 
     // The plants last uploaded behind a foliage handle. Unused if a compute pass made them.
     std::vector<Rhi::FoliageInstance> blades;
+    // Takes the vertices of plants on Vulkan. Without it a draw that asks for them is refused.
+    std::optional<Rhi::AsyncReadbackRing> vulkan_vertices;
 
     std::size_t compared() const {
         return compared_;
@@ -900,9 +903,22 @@ private:
         if (!command.indirect) {
             EXPECT_TRUE(draws->write_foliage(command.geometry, blades));
         }
-        const auto [expected, actual] =
-            on_both([&](auto& encoder) { return encoder.draw_foliage(command); });
+        const auto expected =
+            on_opengl([&](auto& encoder) { return encoder.draw_foliage(command); });
+        auto again = command;
+        if (command.feedback) {
+            const auto& asked = *command.feedback;
+            EXPECT_TRUE(vulkan_vertices) << "the test must make a ring for Vulkan";
+            again.feedback.reset();
+            if (vulkan_vertices)
+                again.feedback.emplace(*vulkan_vertices, asked.frame, asked.first, asked.total);
+        }
+        const Rhi::DeviceScope scope(*draws);
+        const auto actual = draws->graphics().draw_foliage(again);
+        ++compared_;
         expect_outcome(actual.draws != 0, expected.draws != 0);
+        EXPECT_EQ(actual.draws, expected.draws);
+        EXPECT_EQ(actual.captured, expected.captured);
         for (std::size_t i = 0; i < written.size(); ++i)
             compare_image(written[i], image_tolerance, label + " image " + std::to_string(i));
         if (motion)

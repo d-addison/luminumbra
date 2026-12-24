@@ -1,6 +1,7 @@
 #include "../FoliageDraw.h"
 #include "../../RenderFrameTypes.h"
 #include "../../SurfaceWeatherFrame.h"
+#include "../AsyncReadbackRing.h"
 #include "../SceneDraw.h"
 #include "FullscreenDevice.h"
 
@@ -14,6 +15,27 @@ using namespace Diligent;
 constexpr std::uint32_t blade_vertices = 12;
 constexpr std::size_t ramp_words = 3; // Red, green and blue keys, packed.
 constexpr const char* ramp_name = "u_seasonRamps";
+
+// Diligent has no transform feedback, so the vertex stage stores the same eight numbers for
+// each vertex itself. It runs before the flip for Vulkan, so the position is that of OpenGL.
+constexpr std::uint32_t feedback_binding = 15;
+constexpr const char* feedback_first = "lumin_first";
+constexpr std::string_view feedback_main = R"(
+layout(std430, binding = 15) writeonly buffer LuminFeedback { float lumin_feedback[]; };
+uniform int lumin_first;
+void main() {
+    lumin_foliage_main();
+    int at = ((gl_InstanceID - lumin_first) * 12 + gl_VertexID) * 8;
+    lumin_feedback[at] = vs_out.worldPos.x;
+    lumin_feedback[at + 1] = vs_out.worldPos.y;
+    lumin_feedback[at + 2] = vs_out.worldPos.z;
+    lumin_feedback[at + 3] = vs_out.heightT;
+    lumin_feedback[at + 4] = gl_Position.x;
+    lumin_feedback[at + 5] = gl_Position.y;
+    lumin_feedback[at + 6] = gl_Position.z;
+    lumin_feedback[at + 7] = gl_Position.w;
+}
+)";
 
 const VertexLayout& blade_layout() {
     constexpr auto at = [](std::size_t offset) {
@@ -176,7 +198,92 @@ bool FullscreenDevice::plan_blades(const FoliageDraw& draw, Step& step) {
     return true;
 }
 
-bool FullscreenDevice::plan_foliage(const FoliageDraw& draw, Program& program, Steps& steps) {
+bool FullscreenDevice::add_foliage_feedback(ProgramHandle handle,
+                                            std::string_view vertex,
+                                            std::string_view fragment,
+                                            std::string& error) {
+    if (device_.device().GetDeviceInfo().Features.VertexPipelineUAVWritesAndAtomics !=
+        DEVICE_FEATURE_STATE_ENABLED) {
+        error = "the vertex stage of this device cannot write to a buffer";
+        return false;
+    }
+    constexpr std::string_view entry = "void main()";
+    const auto main = vertex.rfind(entry);
+    if (!lookup(programs_, handle) || main == std::string_view::npos) {
+        error = "the plant program is not registered";
+        return false;
+    }
+    std::string text(vertex);
+    text.replace(main, entry.size(), "void lumin_foliage_main()");
+    text += feedback_main;
+    auto source = to_vulkan(text, fragment, error);
+    if (!source)
+        return false;
+    Program program;
+    program.handle = handle;
+    program.source = std::move(*source);
+    if (!link(program, error, true))
+        return false;
+    if (!captured_vertices_) {
+        const auto minted = handles_.insert_buffer(1, FoliageFeedback::bytes);
+        if (!compute_.create_buffer(
+                minted, FoliageFeedback::bytes, BufferUsage::ReadbackSource, "Plant vertices")) {
+            error = "the buffer for the vertices could not be created";
+            return false;
+        }
+        captured_vertices_ = minted;
+    }
+    store(foliage_feedback_, std::move(program));
+    return true;
+}
+
+// The plants in up to three draws, of which one reports its vertices. Nothing is refused
+// here: whatever stands in the way only means that the plants are drawn as usual.
+bool FullscreenDevice::plan_foliage_feedback(const FoliageDraw& draw,
+                                             const Step& whole,
+                                             Steps& steps) {
+    auto* reporting = lookup(foliage_feedback_, draw.program);
+    auto* program = lookup(programs_, draw.program);
+    if (!draw.feedback || !reporting || !program || !parameter_error_.empty())
+        return false;
+    const auto& sample = *draw.feedback;
+    set_blade_parameters(draw, [&](const char* name, const auto& value) {
+        assign(*reporting, name, UniformWrite{value});
+    });
+    assign(*reporting, feedback_first, UniformWrite{static_cast<int>(sample.first)});
+    Views plain, reported;
+    if (!set_ramps(*reporting, draw.packed_ramps) || !empty_views(*program, plain) ||
+        !empty_views(*reporting, reported))
+        return false;
+    Steps planned;
+    const auto add =
+        [&](Program& with, const Views& views, std::uint32_t first, std::uint32_t count) {
+            if (!count)
+                return true;
+            auto step = whole;
+            step.indirect = {};
+            step.first_instance = first;
+            step.instances = count;
+            if (&with == reporting)
+                step.storage = {{feedback_binding, compute_.find(captured_vertices_)->buffer}};
+            return prepare(with, views, std::move(step), planned);
+        };
+    const auto after = sample.first + FoliageFeedback::samples;
+    if (!add(*program, plain, 0, sample.first) ||
+        !add(*reporting, reported, sample.first, FoliageFeedback::samples) ||
+        !add(*program, plain, after, static_cast<std::uint32_t>(sample.total) - after))
+        return false;
+    // Last, because a slot that was begun has to be submitted.
+    if (!sample.readback.ensure(FoliageFeedback::bytes, 2) || !sample.readback.begin())
+        return false;
+    steps = std::move(planned);
+    return true;
+}
+
+bool FullscreenDevice::plan_foliage(const FoliageDraw& draw,
+                                    Program& program,
+                                    Steps& steps,
+                                    bool& captures) {
     if (!draw.instance_limit || draw.instance_limit > FoliageBuffers::capacity ||
         draw.packed_ramps.size() % ramp_words != 0)
         return refuse("the number of plants or seasonal colors is not valid");
@@ -213,20 +320,32 @@ bool FullscreenDevice::plan_foliage(const FoliageDraw& draw, Program& program, S
         set_uniform(program.handle, name, UniformWrite{value});
     });
     Views views;
-    return set_ramps(program, draw.packed_ramps) && empty_views(program, views) &&
-           prepare(program, views, std::move(step), steps);
+    if (!set_ramps(program, draw.packed_ramps) || !empty_views(program, views))
+        return false;
+    captures = plan_foliage_feedback(draw, step, steps);
+    return captures || prepare(program, views, std::move(step), steps);
 }
 
-// Vertex feedback is evidence for OpenGL drivers. Here the plants are drawn without it,
-// as on an OpenGL driver that has none.
 FoliageResult FullscreenDevice::draw_foliage(const FoliageDraw& draw) {
     auto* program = lookup(programs_, draw.program);
     if (!program) {
         refuse("the plant program is not registered");
         return {};
     }
-    const bool drawn =
-        run(*program, [&](Steps& steps) { return plan_foliage(draw, *program, steps); });
-    return {drawn ? std::size_t{1} : std::size_t{0}, false};
+    bool captures = false;
+    std::size_t count = 0;
+    const bool drawn = run(*program, [&](Steps& steps) {
+        const bool planned = plan_foliage(draw, *program, steps, captures);
+        count = steps.size();
+        return planned;
+    });
+    if (!drawn)
+        return {};
+    if (captures) {
+        auto& readback = draw.feedback->readback;
+        captures = readback.copy_region(captured_vertices_, 0, 0, FoliageFeedback::bytes);
+        readback.submit(draw.feedback->frame);
+    }
+    return {count, captures};
 }
 } // namespace Luminumbra::Rendering::Rhi::DiligentBackend

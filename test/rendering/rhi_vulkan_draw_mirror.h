@@ -19,16 +19,14 @@ protected:
     }
 
     // False for a program that is not made of a vertex and a fragment shader.
-    bool mirror_program(Rhi::ProgramHandle handle) {
-        if (std::ranges::find(programs_, handle) != programs_.end())
-            return true;
+    static bool
+    program_sources(Rhi::ProgramHandle handle, std::string& vertex, std::string& fragment) {
         const auto name = Rhi::Gl::program_name(handle);
         if (!name)
             return false;
         std::array<GLuint, 4> shaders{};
         GLsizei count = 0;
         glGetAttachedShaders(name, static_cast<GLsizei>(shaders.size()), &count, shaders.data());
-        std::string vertex, fragment;
         for (GLsizei i = 0; i < count; ++i) {
             const auto shader = shaders[static_cast<std::size_t>(i)];
             GLint type = 0, length = 0;
@@ -39,9 +37,15 @@ protected:
             text.resize(text.find('\0'));
             (type == GL_VERTEX_SHADER ? vertex : fragment) = std::move(text);
         }
-        if (count != 2 || vertex.empty() || fragment.empty())
+        return count == 2 && !vertex.empty() && !fragment.empty();
+    }
+
+    bool mirror_program(Rhi::ProgramHandle handle) {
+        if (std::ranges::find(programs_, handle) != programs_.end())
+            return true;
+        std::string vertex, fragment, error;
+        if (!program_sources(handle, vertex, fragment))
             return false;
-        std::string error;
         const bool added = draws->add_program(handle, vertex, fragment, error);
         EXPECT_TRUE(added) << error;
         if (added)

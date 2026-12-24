@@ -3,6 +3,7 @@
 #include "../GraphicsDevice.h"
 #include "../Program.h"
 #include "../UiBackend.h"
+#include "../gl/ResourceTable.h"
 #include "ComputeStore.h"
 #include "DeviceVk.h"
 #include "ImageStore.h"
@@ -152,6 +153,13 @@ public:
     // The plants that the CPU placed. A compute pass can place them instead.
     bool write_foliage(GeometryHandle handle, std::span<const FoliageInstance> blades);
 
+    // The sources of a plant program that is tied already. Its draws can then report where
+    // they put their vertices. False if they cannot, and the plants are drawn without that.
+    bool add_foliage_feedback(ProgramHandle program,
+                              std::string_view vertex,
+                              std::string_view fragment,
+                              std::string& error);
+
     // Draws distant land with the program and target of the open terrain pass.
     bool draw_far_tiles(const FarTiles& tiles);
 
@@ -179,6 +187,7 @@ public:
         return compute_;
     }
 
+    std::unique_ptr<ReadbackSlots> create_readback(std::size_t bytes, std::size_t slots) override;
     Capabilities capabilities() const override;
     CommandEncoder& graphics() override {
         return *this;
@@ -394,7 +403,8 @@ private:
     bool fill_attributes(const Program& program, Step& step);
     // Draws the whole of a mesh, which the caller may then shorten.
     static void use(const Geometry& geometry, Step& step);
-    bool link(Program& program, std::string& error);
+    // Storage that a program writes is refused unless the caller says it has a place for it.
+    bool link(Program& program, std::string& error, bool writes = false);
     // A program of this device that covers the target with one triangle.
     bool make_internal(Program& program, std::string_view fragment, const char* what);
     // The window, or a target by its handle. Null if there is none.
@@ -444,7 +454,8 @@ private:
     bool plan_particles(const ParticleDraw& draw, Program& program, Steps& steps);
     bool set_ramps(Program& program, std::span<const u32> packed);
     bool plan_blades(const FoliageDraw& draw, Step& step);
-    bool plan_foliage(const FoliageDraw& draw, Program& program, Steps& steps);
+    bool plan_foliage(const FoliageDraw& draw, Program& program, Steps& steps, bool& captures);
+    bool plan_foliage_feedback(const FoliageDraw& draw, const Step& whole, Steps& steps);
     const GlassImages* glass_images(TargetHandle handle, Extent extent);
     bool plan_glass(const GlassAccum& draw, Program& program, Steps& steps);
     bool plan_glass_meshes(
@@ -564,7 +575,9 @@ private:
     DeviceVk& device_;
     ImageStore images_;
     ComputeStore compute_;
-    std::vector<Program> programs_;
+    std::vector<Program> programs_, foliage_feedback_;
+    ResourceTable handles_; // Only this object knows them, so no other handle can collide.
+    BufferHandle captured_vertices_;
     std::vector<Geometry> geometry_;
     std::vector<Particles> particles_;
     std::vector<Foliage> foliage_;

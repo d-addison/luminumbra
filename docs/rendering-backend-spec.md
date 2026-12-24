@@ -631,7 +631,8 @@ the only backend the client can run:
   shadow, foliage, far world, static, water, particle, glass, decal, atlas, post and UI
   commands run on Vulkan. Each family has a test against OpenGL. Terrain and
   far tiles that the depth pyramid hides are culled there too, but `LUMIN_HIZ_STATS` has
-  no Vulkan counters. Still refused: foliage feedback, diagnostic captures, and the
+  no Vulkan counters. The vertex stage reports where sampled plants put their vertices,
+  where OpenGL uses transform feedback. Still refused: diagnostic captures, and the
   geometry stage of the particles, which only a test switches on. The window has no depth image,
   so a scene draw that tests depth cannot go straight into it.
 - Row 15 is partial. `Window` shows an image through a swap chain, follows the size of

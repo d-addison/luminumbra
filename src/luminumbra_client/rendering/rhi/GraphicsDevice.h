@@ -273,6 +273,22 @@ public:
     virtual ~RegionMesh() = default;
 };
 
+// The slots behind an AsyncReadbackRing on a device other than OpenGL. Nothing here waits.
+class ReadbackSlots {
+public:
+    virtual ~ReadbackSlots() = default;
+    // False if the device does not know the buffer or the copy does not fit.
+    [[nodiscard]] virtual bool copy(std::size_t slot,
+                                    BufferHandle source,
+                                    std::size_t from,
+                                    std::size_t to,
+                                    std::size_t bytes) = 0;
+    // Ends the copies into a slot.
+    virtual void submit(std::size_t slot) = 0;
+    // The contents, once the graphics card has finished the copies. Null until then.
+    [[nodiscard]] virtual const void* finished(std::size_t slot) = 0;
+};
+
 class CommandEncoder {
 public:
     virtual ~CommandEncoder() = default;
@@ -332,6 +348,12 @@ public:
     // the device cannot, and the stream then draws everything.
     [[nodiscard]] virtual bool prepare_occlusion(TerrainStream&, const std::filesystem::path&) {
         return false;
+    }
+    // Null on OpenGL, which has its own, or if the memory could not be had.
+    [[nodiscard]] virtual std::unique_ptr<ReadbackSlots> create_readback(std::size_t bytes,
+                                                                         std::size_t slots) {
+        (void)bytes, (void)slots;
+        return nullptr;
     }
     [[nodiscard]] virtual Capabilities capabilities() const = 0;
     virtual CommandEncoder& graphics() = 0;

@@ -158,7 +158,7 @@ bool FullscreenDevice::add_program(ProgramHandle handle,
     return true;
 }
 
-bool FullscreenDevice::link(Program& program, std::string& error) {
+bool FullscreenDevice::link(Program& program, std::string& error, bool writes) {
     if (program.source.samplers.size() > capabilities().fragment_texture_slots) {
         error = "the program samples too many images";
         return false;
@@ -166,7 +166,8 @@ bool FullscreenDevice::link(Program& program, std::string& error) {
     const auto readable = [](const BufferField& buffer) {
         return buffer.read_only || buffer.uniform;
     };
-    if (!std::ranges::all_of(program.source.buffers, readable) || !program.source.images.empty()) {
+    if ((!writes && !std::ranges::all_of(program.source.buffers, readable)) ||
+        !program.source.images.empty()) {
         error = "a draw can only read its storage buffers, and cannot use storage images";
         return false;
     }
@@ -711,7 +712,8 @@ bool FullscreenDevice::prepare(Program& program, const Views& views, Step step, 
         if (range != step.ranges.end())
             view = range->second;
         else if (buffer && !block.uniform)
-            view = buffer->GetDefaultView(BUFFER_VIEW_SHADER_RESOURCE);
+            view = buffer->GetDefaultView(block.read_only ? BUFFER_VIEW_SHADER_RESOURCE
+                                                          : BUFFER_VIEW_UNORDERED_ACCESS);
         if (!view)
             return refuse("storage block '" + block.name + "' cannot be read");
         for (const auto stage : {SHADER_TYPE_VERTEX, SHADER_TYPE_PIXEL})

@@ -57,6 +57,11 @@ protected:
         projection[2][1] += jitter.y;
     }
     void TearDown() override {
+        vulkan_vertices.reset();
+        opengl_vertices.reset();
+        placed.reset();
+        indirect.reset();
+        placer = {};
         buffers.reset();
         pass.reset_shader();
         glDeleteFramebuffers(1, &frame);
@@ -133,7 +138,77 @@ protected:
         return result.draws;
     }
 
+    // A compute pass places the plants and writes the draw, as the real scatter does.
+    Rhi::FoliageDraw place(std::size_t count, Rhi::NextUse blades_next) {
+        const auto source = "#version 450 core\n#define PLANTS " + std::to_string(count) + R"(
+layout(local_size_x = 1) in;
+layout(std430, binding = 2) buffer Blades { uint data[]; };
+layout(std430, binding = 3) buffer Command { uint args[]; };
+void main() {
+    for (int i = 0; i < PLANTS; ++i) {
+        int at = i * 10;
+        data[at] = floatBitsToUint(float(i % 5) - 2.0);
+        data[at + 1] = floatBitsToUint(0.0);
+        data[at + 2] = floatBitsToUint(-1.0 - 0.1 * float(i / 5));
+        data[at + 3] = floatBitsToUint(0.3);
+        data[at + 4] = floatBitsToUint(1.5);
+        data[at + 5] = 0xff20c040u;
+        data[at + 6] = floatBitsToUint(1.0);
+        data[at + 7] = floatBitsToUint(0.5);
+        data[at + 8] = packHalf2x16(vec2(0.5, 0.3 * float(i)));
+        data[at + 9] = floatBitsToUint(0.0);
+    }
+    args[0] = uint(PLANTS); args[1] = 12u; args[2] = uint(PLANTS); args[3] = 0u; args[4] = 0u;
+}
+)";
+        using enum Rhi::NextUse;
+        using Rhi::Access;
+        const auto label = "test.plants" + std::to_string(count);
+        placer = create_compute_program(source.c_str());
+        EXPECT_TRUE(placer);
+        glObjectLabel(GL_PROGRAM, Rhi::Gl::program_name(placer.handle()), -1, label.c_str());
+        EXPECT_TRUE(Rhi::prepare_compute(
+            placer.handle(),
+            {.name = "plants",
+             .buffers = {{2, Access::Write, count * sizeof(Rhi::FoliageInstance)},
+                         {3, Access::Write, 5 * sizeof(GLuint)}}}));
+        compute_text(label, source);
+        if (!placed.handle()) {
+            EXPECT_TRUE(
+                placed.allocate(Rhi::FoliageBuffers::capacity * sizeof(Rhi::FoliageInstance),
+                                "test.placed",
+                                Rhi::BufferUsage::Vertex));
+            EXPECT_TRUE(indirect.allocate(
+                5 * sizeof(GLuint), "test.plant_command", Rhi::BufferUsage::Indirect));
+        }
+        const std::array<Rhi::BufferView, 2> bound{
+            {{placed.handle(), blades_next}, {indirect.handle(), Indirect | CopySource}}};
+        lockstep([&] {
+            EXPECT_TRUE(Rhi::current_device().graphics().dispatch(
+                {.program = placer.handle(), .x = 1, .buffers = bound}));
+        });
+        auto draw = command();
+        draw.instance_limit = Rhi::FoliageBuffers::capacity;
+        draw.indirect = Rhi::FoliageIndirect{placed.handle(), indirect.handle(), sizeof(GLuint)};
+        return draw;
+    }
+
+    // The vertices that a draw reported, once the graphics card is done with it.
+    static std::vector<float> reported(Rhi::AsyncReadbackRing& ring, Luminumbra::u64 frame) {
+        const void* data = nullptr;
+        std::size_t bytes = 0;
+        std::uint64_t tag = 0;
+        if (!ring.consume(&data, &bytes, &tag) || tag != frame)
+            return {};
+        std::vector<float> result(bytes / sizeof(float));
+        std::memcpy(result.data(), data, bytes);
+        return result;
+    }
+
     FoliagePass pass;
+    std::optional<Rhi::AsyncReadbackRing> opengl_vertices;
+    Rhi::Program placer;
+    Rhi::StorageBuffer placed, indirect;
     Rhi::FoliageBuffers buffers;
     RenderContext context;
     Rhi::LitScene scene;
@@ -198,66 +273,59 @@ TEST_F(RhiVulkanFoliage, MatchesSeasonsCloudsAndWetPlants) {
     }
 }
 
-// A compute pass places the plants and writes the draw, as the real scatter does.
 TEST_F(RhiVulkanFoliage, MatchesPlantsPlacedOnTheGraphicsCard) {
-    constexpr const char* source = R"(#version 450 core
-layout(local_size_x = 1) in;
-layout(std430, binding = 2) buffer Blades { uint data[]; };
-layout(std430, binding = 3) buffer Command { uint args[]; };
-void main() {
-    for (int i = 0; i < 5; ++i) {
-        int at = i * 10;
-        data[at] = floatBitsToUint(float(i) - 2.0);
-        data[at + 1] = floatBitsToUint(0.0);
-        data[at + 2] = floatBitsToUint(-1.0);
-        data[at + 3] = floatBitsToUint(0.3);
-        data[at + 4] = floatBitsToUint(1.5);
-        data[at + 5] = 0xff20c040u;
-        data[at + 6] = floatBitsToUint(1.0);
-        data[at + 7] = floatBitsToUint(0.5);
-        data[at + 8] = packHalf2x16(vec2(0.5, 0.3 * float(i)));
-        data[at + 9] = floatBitsToUint(0.0);
-    }
-    args[0] = 5u; args[1] = 12u; args[2] = 5u; args[3] = 0u; args[4] = 0u;
-}
-)";
     using enum Rhi::NextUse;
-    using Rhi::Access;
-    const auto program = create_compute_program(source);
-    ASSERT_TRUE(program);
-    glObjectLabel(GL_PROGRAM, Rhi::Gl::program_name(program.handle()), -1, "test.plants");
-    ASSERT_TRUE(
-        Rhi::prepare_compute(program.handle(),
-                             {.name = "plants",
-                              .buffers = {{2, Access::Write, 5 * sizeof(Rhi::FoliageInstance)},
-                                          {3, Access::Write, 5 * sizeof(GLuint)}}}));
-    compute_text("test.plants", source);
-    Rhi::StorageBuffer placed, indirect;
-    ASSERT_TRUE(placed.allocate(Rhi::FoliageBuffers::capacity * sizeof(Rhi::FoliageInstance),
-                                "test.placed",
-                                Rhi::BufferUsage::Vertex));
-    ASSERT_TRUE(
-        indirect.allocate(5 * sizeof(GLuint), "test.plant_command", Rhi::BufferUsage::Indirect));
-    const auto place = [&](Rhi::NextUse blades_next) {
-        const std::array<Rhi::BufferView, 2> bound{
-            {{placed.handle(), blades_next}, {indirect.handle(), Indirect | CopySource}}};
-        lockstep([&] {
-            EXPECT_TRUE(Rhi::current_device().graphics().dispatch(
-                {.program = program.handle(), .x = 1, .buffers = bound}));
-        });
-    };
-    auto draw = command();
-    draw.instance_limit = Rhi::FoliageBuffers::capacity;
-    draw.indirect = Rhi::FoliageIndirect{placed.handle(), indirect.handle(), sizeof(GLuint)};
     // Made for another use, so neither device may draw from it.
-    place(Storage);
+    const auto unprepared = place(5, Storage);
     expect_accepted = false;
-    EXPECT_EQ(run(draw), 0u);
+    EXPECT_EQ(run(unprepared), 0u);
     expect_accepted = true;
-    place(Storage | CopySource | Vertex);
+    const auto draw = place(5, Storage | CopySource | Vertex);
     const auto bare = gl_values(color_image);
     EXPECT_EQ(run(draw), 1u);
     EXPECT_NE(gl_values(color_image), bare);
+}
+
+// OpenGL reports the vertices by transform feedback, Vulkan from the vertex stage.
+TEST_F(RhiVulkanFoliage, ReportsWhereSampledPlantsPutTheirVertices) {
+    using enum Rhi::NextUse;
+    ASSERT_TRUE(Rhi::foliage_feedback_supported());
+    auto draw = place(80, Storage | CopySource | Vertex);
+    std::string vertex, fragment, error;
+    ASSERT_TRUE(mirror_program(draw.program));
+    ASSERT_TRUE(program_sources(draw.program, vertex, fragment));
+    ASSERT_TRUE(draws->add_foliage_feedback(draw.program, vertex, fragment, error)) << error;
+    vulkan_vertices.emplace();
+    opengl_vertices.emplace();
+
+    // Plants before and after the sampled ones, then none before them.
+    for (const Luminumbra::u32 first : {7u, 0u}) {
+        SCOPED_TRACE(first);
+        clear_scene();
+        const Luminumbra::u64 frame = 40 + first;
+        draw.feedback.emplace(*opengl_vertices, frame, first, 80);
+        EXPECT_EQ(run(draw), first ? 3u : 2u);
+        // Nothing has been handed to the graphics card yet, and asking must not wait for it.
+        EXPECT_FALSE(vulkan_vertices->poll());
+        glFinish();
+        vulkan->finish();
+        const auto expected = reported(*opengl_vertices, frame);
+        ASSERT_EQ(expected.size(), Rhi::FoliageFeedback::bytes / sizeof(float));
+        EXPECT_GT(std::ranges::max(expected), 0.f);
+        expect_same(reported(*vulkan_vertices, frame), expected, 1e-3f, "plant vertices");
+        EXPECT_TRUE(vulkan_vertices->consumed(frame, Rhi::FoliageFeedback::bytes));
+    }
+
+    // While both slots are in flight the plants are drawn without a report.
+    vulkan_vertices->shutdown();
+    opengl_vertices->shutdown();
+    const Rhi::DeviceScope scope(*draws);
+    for (const bool captured : {true, true, false}) {
+        draw.feedback.emplace(*vulkan_vertices, 1, 7u, 80);
+        const auto result = Rhi::current_device().graphics().draw_foliage(draw);
+        EXPECT_EQ(result.captured, captured);
+        EXPECT_EQ(result.draws, captured ? 3u : 1u);
+    }
 }
 
 TEST_F(RhiVulkanFoliage, RefusesWhatOpenGLRefuses) {
