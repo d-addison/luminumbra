@@ -558,6 +558,7 @@ public:
         return m_lod_crossfade_all;
     }
     void set_taau_enabled(bool e);
+    void restart_taau(); // Drops the history and starts the jitter sequence again.
     bool taau_enabled() const {
         return m_taau_enabled;
     }

@@ -823,9 +823,13 @@ static bool CaptureTimelapseFrame(ClientAppContext& g_app,
             g_app.capture.timelapse_settle < g_app.capture.timelapse_settle_frames) {
             ++g_app.capture.timelapse_settle;
             presentation_ready = false;
-            if (g_app.capture.timelapse_fixed_clock)
+            if (g_app.capture.timelapse_fixed_clock) {
                 Luminumbra::Client::presentation_clock().set_capture_tick(
                     static_cast<std::uint64_t>(g_app.capture.timelapse_settle), 60);
+                // Loading takes a different number of frames in every run.
+                if (g_app.capture.timelapse_settle == 1)
+                    renderPipeline.restart_taau();
+            }
         }
         if (!presentation_ready) {
             renderPipeline.set_time_of_day(

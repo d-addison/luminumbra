@@ -286,6 +286,10 @@ void RenderPipeline::set_taau_enabled(bool enabled) {
     if (m_taau_enabled == enabled)
         return;
     m_taau_enabled = enabled;
+    restart_taau();
+}
+
+void RenderPipeline::restart_taau() {
     m_taau_frame = 0;
     m_taau_jitter_ndc = glm::vec2(0.0f);
     m_taau_pass->invalidate_history();
