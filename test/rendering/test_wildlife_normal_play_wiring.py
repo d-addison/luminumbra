@@ -21,13 +21,13 @@ def code(path):
                   lambda match: '""' if match[0][0] == '"' else "", text, flags=re.DOTALL)
 
 
-def conditions(source, call):
-    """The heads of the blocks around the only call, innermost first."""
+def conditions(source, call, count=1, index=0):
+    """The heads of the blocks around the only call (or one of `count`), innermost first."""
     places = [match.start() for match in re.finditer(re.escape(call), source)]
-    if len(places) != 1:
-        raise AssertionError(f"expected one {call}, found {len(places)}")
+    if len(places) != count:
+        raise AssertionError(f"expected {count} {call}, found {len(places)}")
     heads, depth = [], 0
-    for at in range(places[0] - 1, -1, -1):
+    for at in range(places[index] - 1, -1, -1):
         if source[at] == "}":
             depth += 1
         elif source[at] == "{" and depth:
@@ -39,16 +39,21 @@ def conditions(source, call):
 
 
 def check_main(source):
-    for call in ("DressNewbornWildlife(", "UpdateWildlifePresentation(", "UpdateAntMarkers("):
-        heads = conditions(source, call)[:-1]  # without main() itself
+    # The first ants belong to a visited world, the second to the player's own.
+    visited = conditions(source, "UpdateAntMarkers(renderPipeline.small_fauna(),", 2, 0)
+    if visited[:2] != ["if (g_app.worldDressing.visitedWildlife)",
+                       "case GameState::IN_GAME: if (gameSession.visiting())"]:
+        raise AssertionError(f"visited ants do not run: {visited}")
+    for call, count in (("DressNewbornWildlife(", 1), ("UpdateWildlifePresentation(", 1),
+                        ("UpdateAntMarkers(renderPipeline.small_fauna(),", 2)):
+        heads = conditions(source, call, count, count - 1)[:-1]  # without main() itself
         if heads != FRAME:
             raise AssertionError(f"{call} does not run in every frame of play: {heads}")
     flat = " ".join(source.split())
     for needed in ("const bool ambient_wildlife = g_app.worldDressing.ambientWildlife;",
                    "g_app.worldDressing.ambientWildlife = pending->wildlife;",
                    "pending->wildlife = interactive_play && g_app.hud.game->creatureSpecies.size() > 0;",
-                   "pending->wildlife && !g_app.worldDressing.regionalWildlife;",
-                   "UpdateAntMarkers(renderPipeline.small_fauna(),"):
+                   "pending->wildlife && !g_app.worldDressing.regionalWildlife;"):
         if needed not in flat:
             raise AssertionError(f"missing: {needed}")
     loads = conditions(source, "LoadWildlife(")
@@ -70,7 +75,7 @@ class WildlifeNormalPlay(unittest.TestCase):
                 ("UpdateAntMarkers(renderPipeline.small_fauna()",
                  "UpdateAntMarkers(renderPipeline.plant_procgen()")):
             with self.subTest(new):
-                self.assertEqual(source.count(old), 1)
+                self.assertEqual(source.count(old), 2 if "Ant" in old else 1)
                 with self.assertRaises(AssertionError):
                     check_main(source.replace(old, new))
 

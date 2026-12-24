@@ -182,6 +182,9 @@ TEST(WildlifeNormalPlay, IsPopulatedWithoutAnyTimelapse) {
     EXPECT_FALSE(WantsAmbientWildlife({.timelapse_frames = 8}));
     EXPECT_FALSE(WantsAmbientWildlife({.scenario = true}));
     EXPECT_FALSE(WantsAmbientWildlife({.timelapse_creatures = true}));
+    EXPECT_TRUE(WantsAmbientWildlife(
+        {.timelapse_creatures = true, .regional_wildlife = true, .timelapse_frames = 8}));
+    EXPECT_FALSE(WantsAmbientWildlife({.regional_wildlife = true, .timelapse_frames = 8}));
 }
 
 TEST_F(WildlifePresentation, AMissingEntryIsNamedAndStillDrawn) {
