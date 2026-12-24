@@ -5,16 +5,21 @@ include("${CMAKE_CURRENT_LIST_DIR}/sources.cmake")
 add_library(luminumbra_discovery STATIC
     net/ServerDiscovery.cpp
     net/DirectoryService.cpp
+    net/DirectoryExchange.cpp
+    net/DiscoveryHost.cpp
+    net/DiscoverySocket.cpp
+    net/ServerBrowser.cpp
 )
 target_include_directories(luminumbra_discovery PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 set_target_properties(luminumbra_discovery PROPERTIES POSITION_INDEPENDENT_CODE ON)
+if(WIN32)
+    target_link_libraries(luminumbra_discovery PUBLIC ws2_32)
+endif()
 luminumbra_configure_first_party_target(luminumbra_discovery)
 
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    add_executable(luminumbra_directory net/DirectoryMain.cpp)
-    target_link_libraries(luminumbra_directory PRIVATE luminumbra_discovery)
-    luminumbra_configure_first_party_target(luminumbra_directory)
-endif()
+add_executable(luminumbra_directory net/DirectoryMain.cpp)
+target_link_libraries(luminumbra_directory PRIVATE luminumbra_discovery)
+luminumbra_configure_first_party_target(luminumbra_directory)
 
 # Create the static library with all its source files at once.
 add_library(luminumbra_common STATIC ${COMMON_SOURCES})

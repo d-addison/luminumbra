@@ -88,6 +88,17 @@ struct DirectoryPage {
                                                      std::string_view token);
 [[nodiscard]] std::string EncodeDirectoryQuery(const DirectoryQuery& query);
 
+// The one compatibility rule for directory answers and client rows.
+[[nodiscard]] bool CompatibleListing(const DiscoveryIdentity& local,
+                                     const DiscoveryIdentity& server,
+                                     ProbeStatus probe);
+
+// The nonce is 32 lowercase hex digits. Invalid input encodes as empty.
+[[nodiscard]] std::string EncodeDiscoveryProbe(std::string_view nonce);
+// Accepts only the outstanding nonce and an advertisement for the replying endpoint.
+[[nodiscard]] std::optional<ServerAdvertisement> DecodeDiscoveryProbeReply(
+    std::string_view reply, std::string_view nonce, std::string_view source);
+
 // A challenge is padded to avoid reflecting more UDP bytes than the sender supplied.
 [[nodiscard]] std::string AnswerDiscoveryProbe(std::string_view challenge,
                                                const ServerAdvertisement& server);

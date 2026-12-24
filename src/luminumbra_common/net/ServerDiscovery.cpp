@@ -150,6 +150,13 @@ void LanDiscovery::Prune(std::uint64_t now_ms) {
     });
 }
 
+std::optional<std::uint64_t> LanDiscovery::LastHeardMs(const std::string& endpoint) const {
+    const auto found = m_hosts.find(endpoint);
+    if (found == m_hosts.end())
+        return std::nullopt;
+    return found->second.received_ms;
+}
+
 std::vector<ServerAdvertisement> LanDiscovery::Snapshot(std::uint64_t now_ms) {
     Prune(now_ms);
     std::vector<ServerAdvertisement> result;

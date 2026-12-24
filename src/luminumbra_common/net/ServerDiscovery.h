@@ -15,6 +15,8 @@ namespace Luminumbra::Net {
 inline constexpr std::size_t kMaxBeaconBytes = 448;
 inline constexpr std::size_t kMaxLanHosts = 128;
 inline constexpr std::uint64_t kLanLifetimeMs = 6000;
+inline constexpr std::uint64_t kBeaconIntervalMs = 2000;
+inline constexpr std::uint16_t kLanDiscoveryPort = 27841;
 
 // Only the public fields used by HelloMatches. Admission still checks the live Hello.
 struct DiscoveryIdentity {
@@ -51,6 +53,8 @@ class LanDiscovery {
 public:
     bool Observe(std::string_view datagram, std::string_view source_ipv4, std::uint64_t now_ms);
     void Prune(std::uint64_t now_ms);
+    // Time of the last valid beacon for a host that has not expired.
+    [[nodiscard]] std::optional<std::uint64_t> LastHeardMs(const std::string& endpoint) const;
     [[nodiscard]] std::vector<ServerAdvertisement> Snapshot(std::uint64_t now_ms);
 
 private:

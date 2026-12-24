@@ -232,8 +232,7 @@ DirectoryPage DirectoryService::Query(const DirectoryQuery& query, std::uint64_t
     for (auto it = m_leases.upper_bound(query.after); it != m_leases.end(); ++it) {
         const auto& lease = it->second;
         const auto& server = lease.server;
-        const bool compatible =
-            server.identity == query.local && lease.probe != ProbeStatus::Mismatch;
+        const bool compatible = CompatibleListing(query.local, server.identity, lease.probe);
         if (query.compatible_only && !compatible)
             continue;
         if (page.listings.size() == query.limit) {
@@ -244,6 +243,35 @@ DirectoryPage DirectoryService::Query(const DirectoryQuery& query, std::uint64_t
             {server, lease.probe, compatible, server.players == server.max_players});
     }
     return page;
+}
+
+bool CompatibleListing(const DiscoveryIdentity& local,
+                       const DiscoveryIdentity& server,
+                       ProbeStatus probe) {
+    return server == local && probe != ProbeStatus::Mismatch;
+}
+
+std::string EncodeDiscoveryProbe(std::string_view nonce) {
+    if (!Hex(nonce, 32))
+        return {};
+    std::string challenge = "LUP1\t";
+    challenge += nonce;
+    challenge += '\t';
+    challenge.resize(kDiscoveryProbeBytes, ' ');
+    return challenge;
+}
+
+std::optional<ServerAdvertisement> DecodeDiscoveryProbeReply(std::string_view reply,
+                                                             std::string_view nonce,
+                                                             std::string_view source) {
+    using DiscoveryWire::Take;
+    if (reply.size() > kDiscoveryProbeBytes || Take(reply) != "LUR1" || nonce.empty() ||
+        Take(reply) != nonce)
+        return std::nullopt;
+    auto observed = DecodeBeacon(reply);
+    if (!observed || observed->endpoint != source)
+        return std::nullopt;
+    return observed;
 }
 
 std::string AnswerDiscoveryProbe(std::string_view challenge, const ServerAdvertisement& server) {
@@ -270,9 +298,7 @@ std::optional<DirectoryProbe> DirectoryService::TakeProbe(std::string_view nonce
             continue;
         lease.probed_ms = now_ms;
         lease.nonce = nonce;
-        std::string challenge = "LUP1\t" + lease.nonce + '\t';
-        challenge.resize(kDiscoveryProbeBytes, ' ');
-        return DirectoryProbe{entry.first, std::move(challenge)};
+        return DirectoryProbe{entry.first, EncodeDiscoveryProbe(nonce)};
     }
     return std::nullopt;
 }
@@ -280,17 +306,14 @@ std::optional<DirectoryProbe> DirectoryService::TakeProbe(std::string_view nonce
 bool DirectoryService::AcceptProbe(std::string_view source,
                                    std::string_view reply,
                                    std::uint64_t now_ms) {
-    using DiscoveryWire::Take;
-    if (now_ms < m_now || reply.size() > kDiscoveryProbeBytes || Take(reply) != "LUR1" ||
-        !ValidDiscoveryEndpoint(source))
+    if (now_ms < m_now)
         return false;
-    const auto nonce = Take(reply);
     Prune(now_ms);
     const auto found = m_leases.find(source);
-    if (found == m_leases.end() || nonce.empty() || nonce != found->second.nonce)
+    if (found == m_leases.end())
         return false;
-    const auto observed = DecodeBeacon(reply);
-    if (!observed || observed->endpoint != source)
+    const auto observed = DecodeDiscoveryProbeReply(reply, found->second.nonce, source);
+    if (!observed)
         return false;
     auto& lease = found->second;
     lease.nonce.clear();
