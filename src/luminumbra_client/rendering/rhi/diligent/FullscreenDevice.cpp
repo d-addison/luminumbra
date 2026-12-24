@@ -952,7 +952,14 @@ bool FullscreenDevice::plan(const Draw& draw,
         return false;
     const auto* dome = std::get_if<Dome>(&draw.state);
     const auto* geometry = lookup(geometry_, draw.geometry);
-    if (!geometry || geometry->count != (dome ? dome_vertices : quad_vertices))
+    // Some programs make one large triangle of their own instead of the usual quad.
+    const auto fits = [&](const Geometry& shape) {
+        if (dome)
+            return shape.count == dome_vertices;
+        return shape.count == quad_vertices ||
+               (shape.count == triangle_vertices && shape.vertices.empty() && !shape.indices);
+    };
+    if (!geometry || !fits(*geometry))
         return refuse("the geometry is not registered");
     Step step;
     use(*geometry, step);

@@ -7,9 +7,12 @@
 #include "../../RenderContext.h"
 #include "../../Shader.h"
 #include "../../passes/DebugViewPass.h"
+#include "../Device.h"
 #include "../DiagnosticTargets.h"
+#include "../GraphicsDevice.h"
 #include "../PassResources.h"
 #include "../Replay.h"
+#include "../SceneDraw.h"
 #include "InspectorImage.h"
 #include "LegacyLabels.h"
 #include "Resources.h"
@@ -28,6 +31,9 @@ using Pass = DebugViewPass;
 using enum Pass::Mode;
 
 namespace {
+constexpr std::string_view needs_opengl =
+    "This view and the pixel inspector work with OpenGL only for now";
+
 Pass::Controls& controls() {
     return Pass::controls();
 }
@@ -639,6 +645,16 @@ std::shared_ptr<DebugView::Frame> DebugView::begin_frame(const RenderContext& ct
     if (!control.enabled || ctx.frozen_replay) {
         return {};
     }
+    if (without_opengl()) {
+        // The snapshot shader writes a storage buffer, which a draw cannot do here.
+        const bool asked = std::exchange(control.refresh, false);
+        if (std::exchange(control.inspect_requested, false) ||
+            (asked && !Pass::contribution_mode(control.view))) {
+            control.status = control.result = std::string(needs_opengl);
+        }
+        control.frozen = false;
+        return {};
+    }
     if (control.frozen && m_snapshot && m_snapshot->ready && m_snapshot->images_ready) {
         if (std::exchange(control.inspect_requested, false)) {
             inspect_snapshot(ctx);
@@ -1071,7 +1087,13 @@ void DebugView::init_shader(const std::filesystem::path& root_path) {
 }
 
 void DebugView::init_buffers() {
-    if (m_vao != 0 || without_opengl()) {
+    if (without_opengl()) {
+        if (!m_triangle) {
+            m_triangle = std::make_unique<SceneGeometry>(SceneGeometry::generated(3));
+        }
+        return;
+    }
+    if (m_vao != 0) {
         return;
     }
     glCreateVertexArrays(1, &m_vao); // empty; the VS builds the triangle from gl_VertexID
@@ -1085,6 +1107,7 @@ void DebugView::destroy_buffers() {
         controls().status = "Diagnostic frame released";
         m_snapshot.reset();
     }
+    m_triangle.reset();
     if (m_vao) {
         glDeleteVertexArrays(1, &m_vao);
         m_vao = 0;
@@ -1101,6 +1124,10 @@ void DebugView::execute(const RenderContext& ctx, int view) {
     // Default-OFF guard: None (0) is a true no-op so the normal render is untouched.
     if (view == None)
         return;
+    if (without_opengl()) {
+        draw_without_opengl(ctx, view);
+        return;
+    }
     for (const auto image : {ctx.gbuffer_position,
                              ctx.gbuffer_normal,
                              ctx.gbuffer_albedo,
@@ -1251,6 +1278,74 @@ void DebugView::execute(const RenderContext& ctx, int view) {
     glBindVertexArray(0);
     if (force_fill) {
         glPolygonMode(GL_FRONT_AND_BACK, static_cast<GLenum>(polygon_mode[0]));
+    }
+}
+
+// The views of the G-buffer and of single lighting terms, as execute() draws them. A view that
+// this device cannot show yet paints the same magenta hatch as a missing producer and says why.
+void DebugView::draw_without_opengl(const RenderContext& ctx, int view) {
+    auto& control = controls();
+    const bool overlay = (control.enabled || control.wireframe) && view >= DrawId;
+    if (overlay && !m_contribution_shader && m_shader) {
+        const std::vector<std::string> defines{"LUMIN_DIAG_VIEWS 1", "LUMIN_DIAG_READ_ONLY 1"};
+        m_contribution_shader = std::make_unique<Shader>(m_shader->VertexPath().c_str(),
+                                                         m_shader->FragmentPath().c_str(),
+                                                         std::vector<std::string>{},
+                                                         defines);
+    }
+    const bool overlay_available =
+        overlay && m_contribution_shader && m_contribution_shader->IsValid();
+    if (overlay) {
+        control.result.clear();
+        control.status = Pass::contribution_mode(view)
+                             ? std::string(Pass::contribution_legend(view)) +
+                                   "; magenta hatch=unsupported/unavailable/sky; magenta=NaN, "
+                                   "cyan=Inf. Deferred surface only."
+                             : std::string(needs_opengl);
+        if (!overlay_available) {
+            control.status += "; overlay shader unavailable: solid magenta error sentinel";
+        }
+    }
+    const Shader* shader = overlay_available ? m_contribution_shader.get() : m_shader.get();
+    if (!shader || !shader->IsValid() || !m_triangle || !ctx.registry) {
+        return;
+    }
+    const bool ready =
+        control.enabled && Pass::supported_contribution(view) && !ctx.frozen_replay &&
+        control.contribution_view == view && control.contribution_size.width == ctx.internal_w() &&
+        control.contribution_size.height == ctx.internal_h() && control.contribution_image;
+    const std::array textures = {
+        SampledTexture{"gPosition", ctx.gbuffer_position, ViewDimension::Image2D, true},
+        SampledTexture{"gNormalMaterial", ctx.gbuffer_normal, ViewDimension::Image2D, true},
+        SampledTexture{"gAlbedo", ctx.gbuffer_albedo, ViewDimension::Image2D, true},
+        SampledTexture{"gDepth", ctx.fullscreen.sampled_depth, ViewDimension::Image2D, true},
+        SampledTexture{"gContribution",
+                       ready ? control.contribution_image : TextureHandle{},
+                       ViewDimension::Image2D,
+                       true},
+        SampledTexture{"gRawMaterial", {}, ViewDimension::Image2D, true},
+        SampledTexture{"gRawMotion", {}, ViewDimension::Image2D, true},
+        SampledTexture{"gRawAuthored", {}, ViewDimension::Image2D, true}};
+    const std::array parameters = {
+        Parameter{"u_farWorldLadder", ctx.far_world_ladder ? 1 : 0},
+        Parameter{"u_gbufferInverseProjection", ctx.gbuffer_inverse_projection},
+        Parameter{"u_mode", view},
+        Parameter{"u_near", ctx.camera ? ctx.camera->GetNearPlane() : 0.1f},
+        Parameter{"u_far", ctx.camera ? ctx.camera->GetFarPlane() : 4000.0f},
+        Parameter{"u_contributionReady", ready ? 1 : 0}};
+    const bool drawn = current_device().graphics().draw_fullscreen(
+        {.program = shader->handle(),
+         .resources = *ctx.registry,
+         .target = ctx.presentation,
+         .width = ctx.dest_width(),
+         .height = ctx.dest_height(),
+         .geometry = m_triangle->handle(),
+         .state = Presentation{!ctx.offscreen_active},
+         .binding_exit = BindingExit::Unbind,
+         .textures = std::span(textures).first(overlay_available ? textures.size() : 4),
+         .parameters = std::span(parameters).first(overlay_available ? parameters.size() : 5)});
+    if (!drawn) {
+        control.status = "Debug view refused by the renderer";
     }
 }
 

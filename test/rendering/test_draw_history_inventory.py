@@ -103,6 +103,7 @@ PRODUCERS = {
     # Shows the finished picture. Its history was settled by the draws before it.
     "rhi/diligent/Window.cpp": [("Draw", "Draw")],
     "rhi/gl/FarDraw.cpp": [("draw_region", "FarRegionDraw")],
+    "rhi/gl/DebugView.cpp": [("draw_fullscreen", "Presentation")],
     "rhi/gl/TerrainPool.cpp": [("draw_terrain", "TerrainDraw")],
     "rhi/gl/Ui.cpp": [("draw_ui", "UiDraw")],
     "rhi/gl/LoadingDraw.cpp": [("draw_lines", "LoadingDraw")],

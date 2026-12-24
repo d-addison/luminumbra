@@ -401,6 +401,7 @@ private:
         std::vector<Ref<Diligent::ITexture>> images; // Keeps those of the step alive.
     };
 
+    static constexpr std::uint32_t triangle_vertices = 3;
     static constexpr std::uint32_t quad_vertices = 4;
     static constexpr std::uint32_t dome_vertices = 36;
 

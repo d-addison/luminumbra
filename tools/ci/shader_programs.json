@@ -50,6 +50,7 @@
     "body_caster": {"defines": ["LUMIN_SHADOW_CASTER 1", "LUMIN_BODY_CASTER 1"], "origin": "src/luminumbra_client/rendering/passes/GBufferPass.cpp"},
     "contributions": {"defines": ["LUMIN_DIAG_CONTRIBUTIONS 1"], "origin": "src/luminumbra_client/rendering/passes/LightingPass.cpp"},
     "views": {"defines": ["LUMIN_DIAG_VIEWS 1"], "origin": "src/luminumbra_client/rendering/rhi/gl/DebugView.cpp"},
+    "views_read_only": {"defines": ["LUMIN_DIAG_VIEWS 1", "LUMIN_DIAG_READ_ONLY 1"], "origin": "src/luminumbra_client/rendering/rhi/gl/DebugView.cpp"},
     "measure_work": {"defines": ["PREFIX_MEASURE_WORK"], "placement": "after_first_line", "origin": "test/rendering/shader_scene_render_test.cpp"}
   },
   "programs": [
@@ -87,7 +88,7 @@
     {"name": "aerial_perspective", "stages": ["ssao.vert", "volumetric_lighting.frag"], "registered": true, "layouts": ["aerial_perspective"], "variants": []},
     {"name": "lightning_overlay", "stages": ["lightning_overlay.vert", "lightning_overlay.frag"], "registered": true, "layouts": ["lightning_overlay"], "variants": []},
     {"name": "weather_overlay", "stages": ["ssao.vert", "weather_system.frag"], "registered": true, "layouts": ["weather_overlay"], "variants": ["ids"]},
-    {"name": "debug_view", "stages": ["fullscreen_tri.vert", "debug_view.frag"], "registered": true, "layouts": ["debug_view"], "variants": ["views"]},
+    {"name": "debug_view", "stages": ["fullscreen_tri.vert", "debug_view.frag"], "registered": true, "layouts": ["debug_view"], "variants": ["views", "views_read_only"]},
     {"name": "decal_box", "stages": ["decal_box.vert", "decal_box.frag"], "registered": true, "layouts": [], "variants": []},
     {"name": "scent_decal", "stages": ["fullscreen_tri.vert", "scent_decal.frag"], "registered": true, "layouts": ["scent_decal"], "variants": ["ids"]},
     {"name": "magical_particles_billboards", "stages": ["magical_particles.vert", "magical_particles.frag"], "registered": true, "layouts": ["magical_particles"], "variants": ["ids"]},

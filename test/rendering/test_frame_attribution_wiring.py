@@ -1480,6 +1480,8 @@ class ProgramCreationCoverage(unittest.TestCase):
             ("exempt", 'Opt-in identity snapshot variant; developer diagnostics are off by default.'),
         ('rendering/rhi/gl/DebugView.cpp', 'DebugView::execute'):
             ("exempt", 'Opt-in contribution view variant; developer diagnostics are off by default.'),
+        ('rendering/rhi/gl/DebugView.cpp', 'DebugView::draw_without_opengl'):
+            ("exempt", 'The same opt-in views on Vulkan; developer diagnostics are off by default.'),
         ('rendering/passes/LightingPass.cpp', 'LightingPass::prepare_contributions'):
             ("exempt", 'Opt-in LUMIN_DIAG_CONTRIBUTIONS variant; developer diagnostics are off by default.'),
         ('rendering/passes/GBufferPass.cpp', 'GBufferPass::execute'):

@@ -3,12 +3,14 @@
 #include "luminumbra_client/rendering/Camera.h"
 #include "luminumbra_client/rendering/RenderContext.h"
 #include "luminumbra_client/rendering/ShadowMap.h"
+#include "luminumbra_client/rendering/passes/DebugViewPass.h"
 #include "luminumbra_client/rendering/passes/LightingPass.h"
 #include "pass_resource_probe.h"
 
 #include <cmath>
 #include <glm/gtc/matrix_transform.hpp>
 #include <limits>
+#include <set>
 
 namespace VulkanTest {
 namespace {
@@ -254,6 +256,89 @@ TEST_F(RhiVulkanLighting, MatchesASnapshotAndLightning) {
     context.lightning_state = &storm;
     lockstep([&] { pass.execute_lightning_overlay(context); });
     EXPECT_NE(gl_values(context.fullscreen.scene.color), before) << "the strike left no trace";
+    EXPECT_EQ(glGetError(), GLenum{GL_NO_ERROR});
+}
+
+// The views draw past the lockstep device on OpenGL, so each device runs a pass of its own
+// here and the two pictures are compared.
+TEST_F(RhiVulkanLighting, ShowsTheSameDebugViews) {
+    const auto shown = input("debug_view",
+                             wide,
+                             high,
+                             GL_RGBA8,
+                             GL_RGBA,
+                             std::vector<float>(std::size_t{wide} * high * 4, 0.f));
+    GLuint frame = 0;
+    glCreateFramebuffers(1, &frame);
+    glNamedFramebufferTexture(frame, GL_COLOR_ATTACHMENT0, Resources::name(registry, shown), 0);
+    context.presentation = Resources::import_target(registry, "debug_target", frame);
+    context.offscreen_active = true;
+    context.offscreen_w = wide;
+    context.offscreen_h = high;
+    context.sun.direction = glm::normalize(glm::vec3(-3, -8, -4));
+    context.sun.color = {3, 2.8f, 2.4f};
+    context.sky_ambient_color = {.2f, .3f, .5f};
+    const auto depth = context.fullscreen.sampled_depth;
+
+    auto& controls = DebugViewPass::controls();
+    controls = {};
+    {
+        DebugViewPass opengl_view, vulkan_view;
+        const auto open = [](DebugViewPass& view) {
+            view.init_shader(LUMINUMBRA_SOURCE_ROOT);
+            view.init_buffers();
+        };
+        open(opengl_view);
+        {
+            const Rhi::DeviceScope scope(*draws);
+            open(vulkan_view);
+        }
+        std::set<std::vector<float>> pictures;
+        const auto compare = [&](int mode) {
+            SCOPED_TRACE("view " + std::to_string(mode));
+            opengl_view.set_mode(mode);
+            vulkan_view.set_mode(mode);
+            glBindFramebuffer(GL_FRAMEBUFFER, frame);
+            glViewport(0, 0, wide, high);
+            opengl_view.execute(context);
+            begin_command();
+            for (const auto image :
+                 {context.gbuffer_position, context.gbuffer_normal, context.gbuffer_albedo, depth})
+                mirror_image(image, "Debug view input");
+            on_vulkan([&] { vulkan_view.execute(context); });
+            compare_image(shown, 1.5f / 255, "debug view");
+            pictures.insert(gl_values(shown));
+        };
+        for (int mode = DebugViewPass::Albedo; mode <= DebugViewPass::Position; ++mode)
+            compare(mode);
+
+        controls.enabled = true;
+        for (int mode = DebugViewPass::DirectSun; mode <= DebugViewPass::ShadowFootprint; ++mode) {
+            if (!DebugViewPass::supported_contribution(mode))
+                continue;
+            controls.view = mode;
+            (void)light(false);
+            ASSERT_EQ(controls.contribution_view, mode);
+            // The mirror gave Vulkan its own copy of the lighting term.
+            ASSERT_TRUE(draws->texture(controls.contribution_image));
+            glBindFramebuffer(GL_FRAMEBUFFER, frame);
+            glViewport(0, 0, wide, high);
+            compare(mode);
+        }
+        // Some terms are flat in this scene, such as the moon by day.
+        EXPECT_GE(pictures.size(), 10u) << "the views must not all show the same picture";
+
+        const Rhi::DeviceScope scope(*draws);
+        // Not available yet: the hatch must be drawn and the status must say so.
+        controls.view = DebugViewPass::Chunk;
+        vulkan_view.execute(context);
+        EXPECT_EQ(draws->last_refusal(), "");
+        EXPECT_NE(controls.status.find("OpenGL only"), std::string::npos) << controls.status;
+        vulkan_view.destroy_buffers();
+        vulkan_view.reset_shader();
+    }
+    controls = {};
+    glDeleteFramebuffers(1, &frame);
     EXPECT_EQ(glGetError(), GLenum{GL_NO_ERROR});
 }
 } // namespace

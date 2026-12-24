@@ -19,6 +19,7 @@ namespace Rhi {
 namespace Gl {
 class InspectorImage;
 }
+class SceneGeometry;
 
 // A borrow identifies one publication, even when a later frame reuses the same storage.
 // Only the image bridge can resolve it. Copies never extend the lifetime of a texture.
@@ -89,10 +90,12 @@ private:
     void finish_frame(const RenderContext& ctx);
     bool retain_images(const RenderContext& ctx);
     void inspect_snapshot(const RenderContext& ctx);
+    void draw_without_opengl(const RenderContext& ctx, int view);
     void bind_sources(const RenderContext& ctx, Shader& shader, int view);
     std::unique_ptr<Shader> m_shader;
     std::unique_ptr<Shader> m_contribution_shader;
     std::uint32_t m_vao = 0;
+    std::unique_ptr<SceneGeometry> m_triangle; // In place of the empty array without OpenGL.
 };
 
 } // namespace Rhi
