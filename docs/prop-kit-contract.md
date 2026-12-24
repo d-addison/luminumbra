@@ -1658,10 +1658,12 @@ temperature reaches the renderer yet, so snow cover stands in for freezing air.
 ### Ground contact
 
 Soil climbs the foot of a grounded prop in a ragged skirt, so a wall, rock or
-ruin stands in the ground instead of on it. The client keeps the mean terrain
-colour and the height of 64 by 64 one-metre cells around the viewer
-(`GroundPatch`). The prop shader takes that colour, the soil's roughness and
-part of the terrain normal near the terrain line. The skirt is 8 percent of the
+ruin stands in the ground instead of on it. The client keeps a map of 64 by 64
+one-metre cells around the viewer (`GroundPatch`). Each cell holds the terrain
+height at its centre and the average colour of the surface material there. The
+prop shader reads that map under every pixel, blending between cells, and takes
+the colour, the soil's roughness and part of the terrain normal near the
+terrain line. The skirt is 8 percent of the
 prop's height, from 4 to 45 cm; instanced props share 20 cm. It fades out 21 to
 28 m from the viewer. Upward faces keep most of their finish, so floors look
 walked clean. Leaf cards and surfaces more than 2.5 m under the terrain are
