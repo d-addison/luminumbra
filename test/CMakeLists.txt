@@ -3346,10 +3346,12 @@ add_executable(developer_console_imgui_test
     "${_developer_imgui_source}/imgui_widgets.cpp"
 )
 target_include_directories(developer_console_imgui_test PRIVATE
-    ../src/luminumbra_client ../src/luminumbra_common)
+    ../src/luminumbra_client ../src/luminumbra_common ../src)
+target_compile_definitions(developer_console_imgui_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 target_include_directories(developer_console_imgui_test SYSTEM PRIVATE "${_developer_imgui_source}")
 target_link_libraries(developer_console_imgui_test PRIVATE
-    gtest_main Threads::Threads command_registry_test_support)
+    gtest_main Threads::Threads command_registry_test_support luminumbra_common)
 luminumbra_configure_first_party_target(developer_console_imgui_test)
 
 # User-overlay persistence uses common services only; no client or GL linkage.
