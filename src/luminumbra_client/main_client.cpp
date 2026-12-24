@@ -350,6 +350,7 @@ struct AuthoringPreview {
 struct ClientRuntimeState {
     std::unique_ptr<Luminumbra::Rendering::Camera> camera;
     std::unique_ptr<Luminumbra::Rendering::CaptureVerdict> capture_verdict;
+    Luminumbra::Client::App::HudGameState hudGame;
     ClientAppContext app;
     Luminumbra::Client::CreatureBodyAttachmentCursor creatureBodyAttachmentCursor;
     luminumbra::core::SystemConfig systemConfig;
@@ -423,7 +424,7 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
                     reg.emplace<Luminumbra::Components::WaterHoleComponent>(he).radius = 6.0f;
                     continue;
                 }
-                const auto& roster = g_app.hud.creatureSpecies.all();
+                const auto& roster = g_app.hud.game->creatureSpecies.all();
                 if (c.species_index < 0 ||
                     static_cast<std::size_t>(c.species_index) >= roster.size())
                     continue; // defensive: the roster never changes mid-session
@@ -1317,14 +1318,14 @@ struct PlayerVerbs {
 static void UpdateFarmSpecies(ClientAppContext& g_app,
                               const std::filesystem::path& root_dir,
                               double frame_seconds) {
-    if (!g_app.hud.farmSpecies.NeedsUpdate(frame_seconds))
+    if (!g_app.hud.game->farmSpecies.NeedsUpdate(frame_seconds))
         return;
     using SpeciesUpdate = Luminumbra::Client::App::FarmSpeciesCache::UpdateResult;
     const auto species_update =
-        g_app.hud.farmSpecies.Update(frame_seconds, FoliageDirectory(root_dir) / "species");
+        g_app.hud.game->farmSpecies.Update(frame_seconds, FoliageDirectory(root_dir) / "species");
     if (species_update == SpeciesUpdate::Unchanged)
         return;
-    for (const auto& error : g_app.hud.farmSpecies.diagnostics())
+    for (const auto& error : g_app.hud.game->farmSpecies.diagnostics())
         LUMINUMBRA_CORE_WARN("Farm species: {}", error);
     if (species_update == SpeciesUpdate::Recovered)
         LUMINUMBRA_CORE_INFO("Farm species: directory load recovered");
@@ -1333,34 +1334,34 @@ static void UpdateFarmSpecies(ClientAppContext& g_app,
 // FarmCycleSpecies (V) cycles the selected species to plant.
 static void CycleFarmSpecies(const PlayerVerbs& verbs) {
     auto& hud = verbs.app.hud;
-    const auto& species = hud.farmSpecies.all();
+    const auto& species = hud.game->farmSpecies.all();
     if (!verbs.Pressed(Luminumbra::Client::InputAction::FarmCycleSpecies,
                        verbs.app.interactions.farmCycleSpecies) ||
         species.empty())
         return;
-    hud.farmSelectedSpecies = (hud.farmSelectedSpecies + 1) % static_cast<int>(species.size());
+    hud.game->farmSelectedSpecies = (hud.game->farmSelectedSpecies + 1) % static_cast<int>(species.size());
     if (verbs.audio)
         verbs.audio->PlayOneShot2D("ui_button_click");
     LUMINUMBRA_CORE_INFO("Farm: selected species '{}'",
-                         species[static_cast<std::size_t>(hud.farmSelectedSpecies)].id);
+                         species[static_cast<std::size_t>(hud.game->farmSelectedSpecies)].id);
 }
 
 static void PlantAtAim(const PlayerVerbs& verbs, const Luminumbra::Vec3& aim) {
     auto& hud = verbs.app.hud;
-    const auto& species = hud.farmSpecies.all();
+    const auto& species = hud.game->farmSpecies.all();
     if (species.empty())
         return;
     const std::uint64_t tick = verbs.session.GetSimulationTickCount();
     const luminumbra::foliage::SpeciesTemplate& tmpl =
-        species[static_cast<std::size_t>(hud.farmSelectedSpecies) % species.size()];
+        species[static_cast<std::size_t>(hud.game->farmSelectedSpecies) % species.size()];
     auto rng = luminumbra::core::DeterministicRng::seeded(
         luminumbra::foliage::kPlantSeedOffset,
         static_cast<std::uint64_t>(static_cast<std::int64_t>(aim.x * 8.0f)),
         static_cast<std::uint64_t>(static_cast<std::int64_t>(aim.z * 8.0f)) ^ tick);
-    if (hud.farming.Seed(verbs.session.GetRegistry(), aim, tmpl, rng, tick) == entt::null)
+    if (hud.game->farming.Seed(verbs.session.GetRegistry(), aim, tmpl, rng, tick) == entt::null)
         return;
     verbs.Play("farm_plant", glm::vec3(aim.x, aim.y, aim.z));
-    LUMINUMBRA_CORE_INFO("Farm: planted {} ({} seeds left)", tmpl.id, hud.farming.seeds);
+    LUMINUMBRA_CORE_INFO("Farm: planted {} ({} seeds left)", tmpl.id, hud.game->farming.seeds);
 }
 
 // Plant / water / fertilize / harvest (F/G/H/J) the plant nearest the player's aim point,
@@ -1376,7 +1377,7 @@ static void HandleFarmingVerbs(const PlayerVerbs& verbs, ProcgenPlantState& g_pr
     const Luminumbra::Vec3 aim(aimXZ.x, aimY, aimXZ.z);
     const glm::vec3 aimSnd(aim.x, aim.y, aim.z);
     auto& registry = verbs.session.GetRegistry();
-    auto& farming = verbs.app.hud.farming;
+    auto& farming = verbs.app.hud.game->farming;
     auto& held = verbs.app.interactions;
     if (verbs.Pressed(IA::FarmPlant, held.farmPlant))
         PlantAtAim(verbs, aim);
@@ -1537,6 +1538,7 @@ int main(int argc, char* argv[]) {
     ClientRuntimeState runtime;
     auto& g_camera = runtime.camera;
     auto& g_app = runtime.app;
+    g_app.hud.game = &runtime.hudGame;
     auto& g_systemConfig = runtime.systemConfig;
     auto& s_worldDressing = runtime.worldDressing;
     auto& s_worldDressingHandle = runtime.worldDressingHandle;
@@ -2715,7 +2717,7 @@ int main(int argc, char* argv[]) {
             const std::filesystem::path species_dir =
                 std::filesystem::path(root_path_str) / "data" / "common" / "creatures" / "species";
             const std::size_t loaded =
-                g_app.hud.creatureSpecies.LoadFromDirectory(species_dir, species_errors);
+                g_app.hud.game->creatureSpecies.LoadFromDirectory(species_dir, species_errors);
             LUMINUMBRA_CORE_INFO(
                 "Loaded {} creature species from {}", loaded, species_dir.string());
             for (const std::string& e : species_errors)
@@ -6968,7 +6970,7 @@ int main(int argc, char* argv[]) {
                         pending->sun_toward = sunToward;
                         pending->synchronous = CompleteWorldDressing(g_app, scenario_config);
                         pending->wildlife =
-                            interactive_play && g_app.hud.creatureSpecies.size() > 0;
+                            interactive_play && g_app.hud.game->creatureSpecies.size() > 0;
                         g_app.worldDressing.ambientWildlife = pending->wildlife;
                         // One-time model load (file IO — never the slow part). Failure costs
                         // the drawing, never the animals themselves.
@@ -6977,7 +6979,7 @@ int main(int argc, char* argv[]) {
                             auto& library = g_app.worldDressing.wildlife;
                             std::vector<std::string> errors;
                             const bool loaded = Luminumbra::Client::LoadWildlife(
-                                root_dir, g_app.hud.creatureSpecies, library, errors);
+                                root_dir, g_app.hud.game->creatureSpecies, library, errors);
                             for (const auto& error : errors)
                                 LUMINUMBRA_CORE_ERROR("Animal models: {}", error);
                             if (!loaded)
@@ -7033,11 +7035,11 @@ int main(int argc, char* argv[]) {
                             // inhabit the local biome (generalists included); fall back
                             // to the full roster if the biome lists none.
                             const luminumbra::ai::CreatureSpecies* sp_sel =
-                                g_app.hud.creatureSpecies.SelectForBiome(biome, pick);
+                                g_app.hud.game->creatureSpecies.SelectForBiome(biome, pick);
                             if (!sp_sel)
-                                return static_cast<int>(pick % g_app.hud.creatureSpecies.size());
+                                return static_cast<int>(pick % g_app.hud.game->creatureSpecies.size());
                             return static_cast<int>(sp_sel -
-                                                    g_app.hud.creatureSpecies.all().data());
+                                                    g_app.hud.game->creatureSpecies.all().data());
                         };
                         if (pending->synchronous) {
                             pending->result =
@@ -7460,7 +7462,7 @@ int main(int argc, char* argv[]) {
                         auto& wreg = gameSession->GetRegistry();
                         const double wdt = g_app.hud.paused ? 0.0 : deltaTime;
                         Luminumbra::Client::DressNewbornWildlife(
-                            wreg, g_app.hud.creatureSpecies, g_app.worldDressing.wildlife);
+                            wreg, g_app.hud.game->creatureSpecies, g_app.worldDressing.wildlife);
                         if (const auto* table = gameSession->GetSpeciesTable();
                             table && g_app.worldDressing.regionalWildlife) {
                             Luminumbra::Client::DressRegionalWildlife(

@@ -3,6 +3,7 @@
 
 #include "app/DebugOverlays.h"
 
+#include "app/FarmSpeciesCache.h"
 #include "app/HudDocumentSignatures.h"
 #include "audio/IAudioManager.h"
 #include "core/Log.h"
@@ -85,8 +86,9 @@ void UpdateFarmHud(ClientAppContext& app,
                    Luminumbra::Client::Rml_UIManager* uiManager,
                    Luminumbra::world::GameSession* gameSession) {
     if (uiManager) {
-        InvalidateHudSignaturesOnDocumentChange(
-            app.hud.hudDocumentGeneration, uiManager->document_generation(), app.hud.farmHudSig);
+        InvalidateHudSignaturesOnDocumentChange(app.hud.hudDocumentGeneration,
+                                                uiManager->document_generation(),
+                                                app.hud.game->farmHudSig);
     }
 
     //  farming HUD — seed/harvest inventory + the crop the
@@ -108,8 +110,10 @@ void UpdateFarmHud(ClientAppContext& app,
             // Show once farming is in play: a crop in reach, a seed spent /
             // harvest made, or the player has cycled the species picker (so
             // it's discoverable).
-            const bool farmed = app.hud.farming.seeds != 5 || app.hud.farming.harvests > 0;
-            const bool show = (crop != entt::null) || farmed || app.hud.farmSelectedSpecies != 0;
+            const bool farmed =
+                app.hud.game->farming.seeds != 5 || app.hud.game->farming.harvests > 0;
+            const bool show =
+                (crop != entt::null) || farmed || app.hud.game->farmSelectedSpecies != 0;
             static constexpr const char* kStage[] = {
                 "seed", "sprout", "juvenile", "mature", "flowering", "fruiting"};
             const bool has_crop = crop != entt::null && freg.all_of<FC::PlantGrowthComponent>(crop);
@@ -122,8 +126,8 @@ void UpdateFarmHud(ClientAppContext& app,
                 crop_stage = g.stage < 6 ? static_cast<int>(g.stage) : 5;
                 crop_quality = static_cast<int>(g.quality);
                 crop_ready = g.stage >= static_cast<std::uint8_t>(FC::PlantStage::Mature);
-                if (app.hud.farmSpecies.loaded()) {
-                    for (const auto& t : app.hud.farmSpecies.all()) {
+                if (app.hud.game->farmSpecies.loaded()) {
+                    for (const auto& t : app.hud.game->farmSpecies.all()) {
                         if (luminumbra::foliage::SpeciesId16(t.id) == g.species_id) {
                             crop_species = t.id;
                             break;
@@ -134,19 +138,19 @@ void UpdateFarmHud(ClientAppContext& app,
             // Selected planting species (V cycles it) shown so the player knows
             // what F plants. Species storage remains stable throughout this update.
             std::string_view selName = "wheat";
-            if (app.hud.farmSpecies.loaded() && !app.hud.farmSpecies.all().empty())
-                selName = app.hud.farmSpecies
-                              .all()[static_cast<std::size_t>(app.hud.farmSelectedSpecies) %
-                                     app.hud.farmSpecies.all().size()]
+            if (app.hud.game->farmSpecies.loaded() && !app.hud.game->farmSpecies.all().empty())
+                selName = app.hud.game->farmSpecies
+                              .all()[static_cast<std::size_t>(app.hud.game->farmSelectedSpecies) %
+                                     app.hud.game->farmSpecies.all().size()]
                               .id;
-            std::string_view crop_signature = app.hud.farmHudSig;
+            std::string_view crop_signature = app.hud.game->farmHudSig;
             const bool inventory_matches = ConsumeHudSignatureParts(crop_signature,
                                                                     show ? "1" : "0",
                                                                     selName,
                                                                     " - ",
-                                                                    app.hud.farming.seeds,
+                                                                    app.hud.game->farming.seeds,
                                                                     " seeds - ",
-                                                                    app.hud.farming.harvests,
+                                                                    app.hud.game->farming.harvests,
                                                                     " harvested|");
             const bool crop_matches = has_crop
                                           ? HudSignatureMatches(crop_signature,
@@ -158,9 +162,9 @@ void UpdateFarmHud(ClientAppContext& app,
                                                                 crop_ready ? " - ready (J)" : "")
                                           : HudSignatureMatches(crop_signature, "no crop in reach");
             if (!inventory_matches || !crop_matches) {
-                const std::string inv = std::string(selName) + " - " +
-                                        std::to_string(app.hud.farming.seeds) + " seeds - " +
-                                        std::to_string(app.hud.farming.harvests) + " harvested";
+                const std::string inv =
+                    std::string(selName) + " - " + std::to_string(app.hud.game->farming.seeds) +
+                    " seeds - " + std::to_string(app.hud.game->farming.harvests) + " harvested";
                 std::string cropText = "no crop in reach";
                 if (has_crop) {
                     cropText = std::string(crop_species) + " - " + kStage[crop_stage] +
@@ -169,7 +173,7 @@ void UpdateFarmHud(ClientAppContext& app,
                         cropText += " - ready (J)";
                     }
                 }
-                app.hud.farmHudSig = (show ? "1" : "0") + inv + "|" + cropText;
+                app.hud.game->farmHudSig = (show ? "1" : "0") + inv + "|" + cropText;
                 if (auto* e = uiManager->HostedElement("farming_panel"))
                     e->SetClass("hidden", !show);
                 if (auto* e = uiManager->HostedElement("farm_inv"))
@@ -280,9 +284,9 @@ void DrawCreatureNameplates(ClientAppContext& app,
 
 void DrawFarmDiagnosticsContents(ClientAppContext& app) {
     ImGui::Text("Seeds: %d  harvests: %d  yield: %.1f",
-                app.hud.farming.seeds,
-                app.hud.farming.harvests,
-                app.hud.farming.total_yield);
+                app.hud.game->farming.seeds,
+                app.hud.game->farming.harvests,
+                app.hud.game->farming.total_yield);
 }
 
 static void DrawModelDetail(const char* pass, const Rendering::ModelDetailStats& detail) {

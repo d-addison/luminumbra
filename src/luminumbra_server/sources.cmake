@@ -7,6 +7,7 @@ set(SERVER_ENGINE_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/modes/AetherBench.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/modes/RuntimeTcpSlot.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/modes/ServerDiscovery.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/modes/ServerModes.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/modes/WeatherBench.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/modes/WindBench.cpp"
 )
@@ -32,6 +33,7 @@ set(SERVER_APP_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/modes/Replicate.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/modes/Server.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/modes/PopulatedContinuation.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/modes/SessionModes.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/modes/Smoke.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/modes/SmokeArtifact.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/modes/Steam.cpp"

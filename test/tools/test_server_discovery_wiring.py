@@ -75,7 +75,7 @@ class ServerDiscoveryWiring(unittest.TestCase):
                       read("luminumbra_server/ServerCliOptions.h"))
 
     def test_joiner_looks_for_a_server_only_when_asked(self):
-        server = read("luminumbra_server/main_server.cpp")
+        server = read("luminumbra_server/modes/SessionModes.cpp")
         self.assertRegex(server, r"options\.discovery\.find_lan_server\s*&&\s*!FindLanServer\("
                                  r"options\)\)\s*return 1;\s*return RunNetJoin\(options\);")
 

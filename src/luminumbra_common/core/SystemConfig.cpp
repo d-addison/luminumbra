@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -10,6 +11,7 @@
 #include <fstream>
 #include <ios>
 #include <istream>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <set>
@@ -613,18 +615,9 @@ std::map<std::string, bool> SystemConfig::SimulationGates() const {
     return gates;
 }
 
-SystemConfig SystemConfig::FromJsonString(const std::string& json_text) {
-    SystemConfig cfg; // start from all-defaults; overlay only what the JSON names
-
-    nlohmann::json data;
-    try {
-        data = ParseSettingsJson(json_text);
-    } catch (const nlohmann::json::parse_error&) {
-        return cfg; // malformed/empty/blank -> defaults (graceful)
-    }
-    if (!data.is_object())
-        return cfg;
-
+// Applies one parsed systems document on top of the current values: only flags
+// and tuning that the document names change.
+void SystemConfig::ApplySystems(const nlohmann::json& data) {
     for (const auto& key_meta : kKeys) {
         if (!data.contains(key_meta.json_section))
             continue;
@@ -638,9 +631,9 @@ SystemConfig SystemConfig::FromJsonString(const std::string& json_text) {
         if (entry.contains("enabled") && entry["enabled"].is_boolean()) {
             const auto bit = 1u << static_cast<unsigned>(key_meta.key);
             if (entry["enabled"].get<bool>())
-                cfg.m_enabled |= bit;
+                m_enabled |= bit;
             else
-                cfg.m_enabled &= ~bit;
+                m_enabled &= ~bit;
         }
 
         if (!entry.contains("params") || !entry["params"].is_object())
@@ -655,9 +648,9 @@ SystemConfig SystemConfig::FromJsonString(const std::string& json_text) {
             const std::size_t pi = static_cast<std::size_t>(pm.id);
             if (pm.is_vec3) {
                 if (value.is_array() && value.size() == 3) {
-                    cfg.m_params[pi] = glm::vec3(
+                    m_params[pi] = glm::vec3(
                         value[0].get<float>(), value[1].get<float>(), value[2].get<float>());
-                    cfg.m_param_set |= (1ull << static_cast<unsigned>(pm.id));
+                    m_param_set |= (1ull << static_cast<unsigned>(pm.id));
                 }
             } else if (pm.id == SysParam::FarWorldCaveField) {
                 // An explicitly supplied value must be an exact numeric enum
@@ -666,16 +659,31 @@ SystemConfig SystemConfig::FromJsonString(const std::string& json_text) {
                 // Validate before float storage can round/underflow to 0 or 1.
                 const auto code = value.is_number() ? value.get<double>()
                                                     : std::numeric_limits<double>::quiet_NaN();
-                cfg.m_params[pi].x = code == 0.0   ? 0.0f
-                                     : code == 1.0 ? 1.0f
-                                                   : std::numeric_limits<float>::quiet_NaN();
-                cfg.m_param_set |= (1ull << static_cast<unsigned>(pm.id));
+                m_params[pi].x = code == 0.0   ? 0.0f
+                                 : code == 1.0 ? 1.0f
+                                               : std::numeric_limits<float>::quiet_NaN();
+                m_param_set |= (1ull << static_cast<unsigned>(pm.id));
             } else if (value.is_number()) {
-                cfg.m_params[pi].x = value.get<float>();
-                cfg.m_param_set |= (1ull << static_cast<unsigned>(pm.id));
+                m_params[pi].x = value.get<float>();
+                m_param_set |= (1ull << static_cast<unsigned>(pm.id));
             }
         }
     }
+}
+
+SystemConfig SystemConfig::FromJsonString(const std::string& json_text) {
+    SystemConfig cfg; // start from all-defaults; overlay only what the JSON names
+
+    nlohmann::json data;
+    try {
+        data = ParseSettingsJson(json_text);
+    } catch (const nlohmann::json::parse_error&) {
+        return cfg; // malformed/empty/blank -> defaults (graceful)
+    }
+    if (!data.is_object())
+        return cfg;
+
+    cfg.ApplySystems(data);
 
     if (data.contains("user") || data.contains("settings_schema_version"))
         cfg.OverlayUserFromJsonString(json_text); // user.* only; same migration on every load path
@@ -724,6 +732,79 @@ bool SystemConfig::TryLoadFromFile(const std::filesystem::path& path,
                 ": " + exception.what();
         return false;
     }
+    error.clear();
+    return true;
+}
+
+bool SystemConfig::ApplyGamePackage(const std::filesystem::path& path, std::string& error) {
+    const auto refuse = [&](const std::string& reason) {
+        error = "game package config " + Luminumbra::Filesystem::GenericUtf8PathString(path) +
+                ": " + reason;
+        return false;
+    };
+    std::ifstream file(path, std::ios::binary);
+    std::string text;
+    if (!file || !ReadSettingsText(file, text))
+        return refuse("cannot be read");
+    nlohmann::json data;
+    try {
+        data = ParseSettingsJson(text);
+    } catch (const nlohmann::json::exception& exception) {
+        return refuse(exception.what());
+    }
+    if (!data.is_object())
+        return refuse("must be a JSON object");
+    // A name this engine does not know would be a rule that silently does nothing.
+    for (const auto& [section_name, section] : data.items()) {
+        if (section_name.starts_with('_'))
+            continue;
+        if (section_name != "sim" && section_name != "render")
+            return refuse("unknown section '" + section_name + "'");
+        if (!section.is_object())
+            return refuse("section '" + section_name + "' must be an object");
+        for (const auto& [name, entry] : section.items()) {
+            if (name.starts_with('_'))
+                continue;
+            const auto label = section_name + "." + name;
+            const auto* key =
+                std::find_if(std::begin(kKeys), std::end(kKeys), [&](const KeyMeta& meta) {
+                    return meta.json_section == section_name && meta.json_name == name;
+                });
+            if (key == std::end(kKeys))
+                return refuse("unknown system '" + label + "'");
+            if (!entry.is_object())
+                return refuse("'" + label + "' must be an object");
+            for (const auto& [field, value] : entry.items()) {
+                if (field.starts_with('_'))
+                    continue;
+                if (field == "enabled" ? !value.is_boolean()
+                                       : field != "params" || !value.is_object())
+                    return refuse("invalid field '" + label + "." + field + "'");
+            }
+            if (!entry.contains("params"))
+                continue;
+            for (const auto& [param, value] : entry["params"].items()) {
+                if (param.starts_with('_'))
+                    continue;
+                const auto* meta = std::find_if(
+                    std::begin(kParams), std::end(kParams), [&](const ParamMeta& candidate) {
+                        return candidate.owner == key->key && candidate.json_name == param;
+                    });
+                if (meta == std::end(kParams))
+                    return refuse("unknown parameter '" + label + "." + param + "'");
+                const auto number = [](const nlohmann::json& candidate) {
+                    return candidate.is_number() && std::isfinite(candidate.get<float>());
+                };
+                const bool valid = meta->is_vec3
+                                       ? value.is_array() && value.size() == 3 &&
+                                             std::all_of(value.begin(), value.end(), number)
+                                       : number(value);
+                if (!valid)
+                    return refuse("invalid value for '" + label + "." + param + "'");
+            }
+        }
+    }
+    ApplySystems(data);
     error.clear();
     return true;
 }

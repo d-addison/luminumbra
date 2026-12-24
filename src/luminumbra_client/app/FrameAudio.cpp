@@ -1,6 +1,7 @@
 #include "app/FrameAudio.h"
 #include "app/WildlifeContacts.h"
 
+#include "app/FarmSpeciesCache.h"
 #include "audio/AudioPropagationSystem.h"   // ComputeWaterfallRoar (static)
 #include "audio/EnvironmentalAudioSystem.h" // day/night beds + biome/weather reverb
 #include "audio/IAudioManager.h"
@@ -302,7 +303,7 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
                 // has a call event in the bank; an unspecified/legacy id falls back to
                 // grovestrider.
                 std::string ev = "creature_grovestrider_call";
-                for (const auto& sp : app.hud.creatureSpecies.all()) {
+                for (const auto& sp : app.hud.game->creatureSpecies.all()) {
                     if (sp.species_id() == bestSpecies) {
                         ev = "creature_" + sp.id + "_call";
                         break;

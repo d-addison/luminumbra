@@ -116,6 +116,58 @@ TEST_F(RuntimeSystemConfig, OverlayReplacementFailurePreservesBytesAndRetryOverw
     EXPECT_FLOAT_EQ(SystemConfig::LoadFromFile(path).user().fov, 110.0f);
 }
 
+TEST_F(RuntimeSystemConfig, GamePackageChangesOnlyWhatItNames) {
+    Write(Runtime() / "data/common/systems.json",
+          R"({"sim":{"erosion":{"enabled":false},
+                     "plant_growth":{"enabled":true,"params":{"mutation_rate":0.25}}},
+              "user":{"video":{"fov":80}}})");
+    auto config = SystemConfig::LoadFromRuntimeRoot(Runtime());
+    const auto engine_hash = config.ComputeConfigSubHash();
+    const auto package = Directory() / "game.json";
+    std::string error = "stale";
+
+    Write(package, R"({"_comment":"nothing named","sim":{"_note":1}})");
+    ASSERT_TRUE(config.ApplyGamePackage(package, error)) << error;
+    EXPECT_TRUE(error.empty());
+    EXPECT_EQ(config.ComputeConfigSubHash(), engine_hash);
+
+    Write(package, R"({"sim":{"plant_growth":{"enabled":false}}})");
+    ASSERT_TRUE(config.ApplyGamePackage(package, error)) << error;
+    EXPECT_FALSE(config.enabled(SysKey::SimPlantGrowth));
+    EXPECT_FALSE(config.enabled(SysKey::SimErosion));
+    EXPECT_FLOAT_EQ(config.param(luminumbra::core::SysParam::PlantMutationRate, 0.0f), 0.25f);
+    EXPECT_FLOAT_EQ(config.user().fov, 80.0f);
+    EXPECT_NE(config.ComputeConfigSubHash(), engine_hash);
+}
+
+TEST_F(RuntimeSystemConfig, InvalidGamePackageIsRefusedWithoutChanges) {
+    auto config = SystemConfig::Defaults();
+    const auto before = config.ComputeConfigSubHash();
+    const auto package = Directory() / "game.json";
+    std::string error;
+    EXPECT_FALSE(config.ApplyGamePackage(Directory() / "absent.json", error));
+    EXPECT_FALSE(error.empty());
+    for (const char* text : {
+             "",
+             "[]",
+             R"({"user":{"video":{"fov":60}}})",
+             R"({"sim":[]})",
+             R"({"sim":{"erosion":{"enabled":false},"no_such_system":{"enabled":true}}})",
+             R"({"sim":{"erosion":{"enabled":false},"plant_growth":{"enabled":1}}})",
+             R"({"sim":{"erosion":{"enabled":false},"plant_growth":{"params":{"typo":1}}}})",
+             R"({"sim":{"erosion":{"enabled":false},
+                        "plant_growth":{"params":{"mutation_rate":"high"}}}})",
+         }) {
+        SCOPED_TRACE(text);
+        Write(package, text);
+        error.clear();
+        EXPECT_FALSE(config.ApplyGamePackage(package, error));
+        EXPECT_FALSE(error.empty());
+        EXPECT_EQ(config.ComputeConfigSubHash(), before);
+        EXPECT_TRUE(config.enabled(SysKey::SimErosion));
+    }
+}
+
 TEST_F(RuntimeSystemConfig, DefaultsAndUserOverlayComeFromRuntimeRoot) {
     Write(Runtime() / "data/common/systems.json",
           R"({"sim":{"plant_growth":{"enabled":false}},"user":{"video":{"fov":80}}})");

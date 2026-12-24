@@ -1402,6 +1402,18 @@ any changes. The game retains its JSON projection and clock hash slot through
 the persistence adapter. Additional composite state belongs in
 `AuthorityRuntimeHashes::contributors`.
 
+A game changes engine defaults through its own config file. After loading the
+defaults, call `SystemConfig::ApplyGamePackage`: the file has the `systems.json`
+shape, limited to `sim` and `render`, and changes only what it names. Unknown
+names, wrong types and unreadable files are refused with the config unchanged.
+Player settings stay in their own layer.
+
+`LoadTerrainPreset` and `LoadTerrainPresetFromJson` accept
+`WorldgenContentRoots`, the folders below the data root that hold the game's
+structures and species. The folder names are part of the preset identity, so a
+released game must keep them. The defaults are `common/structures` and
+`common/creatures/species`.
+
 ### Host a headless game session {#sdk-session-host}
 
 The full engine build adds `Luminumbra::SessionHost` and [EngineHost](@ref sdk-engine-host) to the SDK. From a configured

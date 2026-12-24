@@ -37,6 +37,7 @@ set_property(SOURCE mods/ModSignature.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "$
 target_link_libraries(luminumbra_engine PRIVATE
     Luminumbra::Runtime Luminumbra::SimulationClock Luminumbra::Commands Luminumbra::Fields)
 
+if(NOT LUMINUMBRA_ENGINE_ONLY)
 # Engine plus game policy: what the client, the server, tools and tests link.
 # Object files do not travel through a second library, so both users name monocypher's.
 add_library(luminumbra_common STATIC ${COMMON_GAME_SOURCES}
@@ -45,6 +46,7 @@ set_target_properties(luminumbra_common PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(luminumbra_common PUBLIC luminumbra_engine)
 target_link_libraries(luminumbra_common PRIVATE
     Luminumbra::Runtime Luminumbra::SimulationClock Luminumbra::Commands Luminumbra::Fields)
+endif()
 
 # Engine without a game. Linking the object library places every engine object in this
 # program, used or not, so a leaked game reference is an undefined symbol at link time.
@@ -68,6 +70,16 @@ set_target_properties(luminumbra_engine_host PROPERTIES EXPORT_NAME EngineHost
     DEFINE_SYMBOL LUMINUMBRA_ENGINE_HOST_BUILD)
 target_compile_features(luminumbra_engine_host PUBLIC cxx_std_20)
 target_link_libraries(luminumbra_engine_host PRIVATE luminumbra_engine)
+# The shared hosts (this one and the game's session host) hold these static libraries.
+foreach(dependency IN ITEMS Jolt Luau.VM Luau.Compiler Luau.Common Luau.Ast Luau.Bytecode
+                            spdlog lz4_static FastNoise TracyClient)
+    if(TARGET ${dependency})
+        get_target_property(kind ${dependency} TYPE)
+        if(kind STREQUAL "STATIC_LIBRARY")
+            set_property(TARGET ${dependency} PROPERTY POSITION_INDEPENDENT_CODE ON)
+        endif()
+    endif()
+endforeach()
 target_include_directories(luminumbra_engine_host PRIVATE "${CMAKE_SOURCE_DIR}/src")
 target_include_directories(luminumbra_engine_host PUBLIC
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>" "$<INSTALL_INTERFACE:include>")

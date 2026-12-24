@@ -2,9 +2,16 @@
 
 #include "../ServerCliOptions.h"
 
+#include <span>
+
+struct ServerMode;
+
 namespace Luminumbra::world {
 struct OwnerContinuationOptions;
 }
+
+// The session modes this game passes to RunServerMode.
+[[nodiscard]] std::span<const ServerMode> GameServerModes();
 
 int RunPopulatedContinuation(const ServerCliOptions& options);
 int RunMovingResidency(const ServerCliOptions& options);

@@ -1,6 +1,8 @@
 #pragma once
 
+#include "luminumbra_common/ai/CreatureSpeciesRegistry.h"
 #include "luminumbra_common/foliage/SpeciesRegistry.h"
+#include "luminumbra_common/systems/FarmingSystem.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -62,6 +64,22 @@ private:
     double next_retry_seconds_ = 0.0;
     bool loaded_ = false;
     bool failed_ = false;
+};
+
+// The game's part of HudState: interactive-only presentation state, never hashed.
+struct HudGameState {
+    // Data-driven creature species metadata, loaded once from
+    // data/common/creatures/species after the runtime root is known. Interactive
+    // spawning and creature audio resolve species against it.
+    luminumbra::ai::CreatureSpeciesRegistry creatureSpecies;
+    std::string farmHudSig;
+    // The controller holds the seed/harvest inventory; the species registry is
+    // loaded once for player seeding.
+    luminumbra::foliage::FarmingController farming;
+    FarmSpeciesCache farmSpecies;
+    // Player-selected species to plant (index into farmSpecies.all;
+    // FarmCycleSpecies cycles it).
+    int farmSelectedSpecies = 0;
 };
 
 } // namespace Luminumbra::Client::App

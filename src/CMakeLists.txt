@@ -89,6 +89,7 @@ if(LUMINUMBRA_ENABLE_GAMEINPUT)
     target_link_libraries(luminumbra_client_engine PRIVATE luminumbra_gameinput)
 endif()
 
+if(NOT LUMINUMBRA_ENGINE_ONLY)
 # The composed client: the engine objects above plus the game's presentation.
 add_library(luminumbra_client STATIC
     ${CLIENT_GAME_SOURCES}
@@ -98,6 +99,7 @@ target_link_libraries(luminumbra_client PUBLIC
     luminumbra_client_engine
     luminumbra_common
 )
+endif()
 
 # The renderer without a game. Linking the object libraries places every engine object in
 # this program, used or not, so a leaked game reference is an undefined symbol at link time.
@@ -110,6 +112,7 @@ add_executable(luminumbra_engine_graphical
 )
 target_link_libraries(luminumbra_engine_graphical PRIVATE luminumbra_client_engine luminumbra_engine)
 
+if(NOT LUMINUMBRA_ENGINE_ONLY)
 # --- Client QA Library (RuntimeScenarioHarness) ---
 # The QA scenario harness (the gate/scenario driver behind
 # `luminumbra_client_qa_app --scenario <name>`) lives in its own static library
@@ -128,6 +131,7 @@ add_library(luminumbra_client_qa STATIC
 target_link_libraries(luminumbra_client_qa PUBLIC
     luminumbra_client
 )
+endif()
 
 # --- Headless Server Executable ---
 # Simulation authority only: links luminumbra_common and NOTHING client-side
@@ -144,6 +148,7 @@ target_include_directories(luminumbra_server_engine PRIVATE ${CMAKE_CURRENT_SOUR
 target_link_libraries(luminumbra_server_engine PUBLIC luminumbra_engine PRIVATE luminumbra_profiler)
 luminumbra_configure_first_party_target(luminumbra_server_engine)
 
+if(NOT LUMINUMBRA_ENGINE_ONLY)
 add_executable(luminumbra_server_app
     ${SERVER_APP_SOURCES}
 )
@@ -215,4 +220,5 @@ if(LUMINUMBRA_ENABLE_GNS OR LUMINUMBRA_ENABLE_STEAM)
     include("${CMAKE_SOURCE_DIR}/cmake/networking_runtime.cmake")
     luminumbra_stage_networking_runtime(
         luminumbra_server_app luminumbra_client_app luminumbra_client_qa_app)
+endif()
 endif()

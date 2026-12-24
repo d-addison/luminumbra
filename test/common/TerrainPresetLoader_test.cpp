@@ -649,6 +649,63 @@ TEST(TerrainPresetLoaderTest, UnicodeGenerationOrderMatchesUtf8ManifestOrder) {
     ExpectSameGeneration(direct, world, {0, 1, 0});
 }
 
+TEST(TerrainPresetLoaderTest, GameContentRootsAreReadFromTheRegisteredFolders) {
+    using Luminumbra::world::WorldgenContentRoots;
+    const Luminumbra::TestSupport::ScopedTempFile temp("preset-content-roots-", ".json");
+    const auto root = temp.Path().parent_path();
+    Luminumbra::TestSupport::CopyWorldgenTestData(LUMINUMBRA_SOURCE_ROOT, root);
+    auto preset = nlohmann::json::parse(kMinimalPreset);
+    preset["schema_rev"] = 7;
+    const auto data = root / "data";
+    const auto baseline = LoadTerrainPresetFromJson(preset, data);
+    ASSERT_TRUE(baseline.ok);
+    // Naming the default folders is the same world.
+    const auto named = LoadTerrainPresetFromJson(preset, data, WorldgenContentRoots{});
+    ASSERT_TRUE(named.ok);
+    EXPECT_EQ(named.preset_content_hash, baseline.preset_content_hash);
+
+    fs::create_directories(data / "mygame");
+    fs::rename(data / "common/structures", data / "mygame/buildings");
+    EXPECT_FALSE(LoadTerrainPresetFromJson(preset, data).ok);
+    const WorldgenContentRoots moved{.structures = "mygame/buildings", .species = ""};
+    const auto game = LoadTerrainPresetFromJson(preset, data, moved);
+    ASSERT_TRUE(game.ok) << (game.errors.empty() ? "" : game.errors.front());
+    EXPECT_NE(game.preset_content_hash, baseline.preset_content_hash);
+    ASSERT_NE(game.params.worldgen_dependencies, nullptr);
+    EXPECT_EQ(game.params.worldgen_dependencies->structure_pools.size(),
+              baseline.params.worldgen_dependencies->structure_pools.size());
+    EXPECT_NE(game.params.structures_data_dir.find("mygame/buildings"), std::string::npos);
+    bool registered = false;
+    for (const auto& row : game.params.worldgen_dependencies->manifest) {
+        registered |= row.front() == "mygame/buildings";
+        EXPECT_FALSE(row.front().starts_with("common/structures")) << row.front();
+        EXPECT_FALSE(row.front().starts_with("common/creatures")) << row.front();
+    }
+    EXPECT_TRUE(registered);
+}
+
+TEST(TerrainPresetLoaderTest, GameContentRootsOutsideTheDataFolderAreRefused) {
+    using Luminumbra::world::WorldgenContentRoots;
+    const Luminumbra::TestSupport::ScopedTempFile temp("preset-content-escape-", ".json");
+    const auto root = temp.Path().parent_path();
+    Luminumbra::TestSupport::CopyWorldgenTestData(LUMINUMBRA_SOURCE_ROOT, root);
+    auto preset = nlohmann::json::parse(kMinimalPreset);
+    preset["schema_rev"] = 7;
+    const auto outside = Luminumbra::Filesystem::GenericUtf8PathString(root / "data/common");
+    for (const std::string& bad : {std::string("../data/common/structures"), outside}) {
+        SCOPED_TRACE(bad);
+        for (const auto& roots :
+             {WorldgenContentRoots{.structures = bad}, WorldgenContentRoots{.species = bad}}) {
+            const auto refused = LoadTerrainPresetFromJson(preset, root / "data", roots);
+            EXPECT_FALSE(refused.ok);
+            EXPECT_TRUE(refused.preset_content_hash.empty());
+        }
+    }
+    EXPECT_FALSE(
+        LoadTerrainPresetFromJson(preset, root / "data", WorldgenContentRoots{.structures = ""})
+            .ok);
+}
+
 TEST(TerrainPresetLoaderTest, DependencyIdentityIgnoresRootLocationAndDirectoryOrder) {
     const Luminumbra::TestSupport::ScopedTempFile temp("preset-dependency-roots-", ".json");
     const auto first_root = temp.Path().parent_path() / fs::path(u8"first-\u732b\U0001f30d");
