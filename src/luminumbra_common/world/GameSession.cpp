@@ -2905,6 +2905,7 @@ void GameSession::ResetBodyRoster() {
     m_bodyRoster = {};
     m_bodyCustody.clear();
     m_bodyCombat = {};
+    m_combatLog.clear();
     m_lastBodyStep = {};
     m_bodyTrace = {};
 }
@@ -6954,7 +6955,7 @@ void GameSession::StepReadyBodies(std::uint64_t tick,
         (m_bodyTrace.publication_hash ^ body::HashPublications(m_lastBodyStep.published)) *
         1099511628211ull;
     if (m_bipeds) {
-        ApplyCombat(m_bipeds->combat());
+        ApplyCombat(m_bipeds->combat(), tick);
     }
     // One settled commit, mirrored once per body in key order.
     for (const body::BodyPublication& publication : m_lastBodyStep.published) {

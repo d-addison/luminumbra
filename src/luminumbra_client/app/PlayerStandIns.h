@@ -4,6 +4,7 @@
 // the figure is made of boxes, like the one of the body view stage. It only reads the bodies.
 
 #include "luminumbra_common/animation/AnimationRuntime.h"
+#include "luminumbra_common/body/BodyProfile.h"
 #include "luminumbra_common/body/BodyRegistry.h"
 
 #include <cstddef>
@@ -30,12 +31,14 @@ public:
     }
 
     // Shows every player in `roster` except `own`, between their last two committed ticks.
-    // Call it once per frame after the ticks. `scene` must not be the simulated registry.
+    // Call it once per frame after the ticks. With `arms`, the profile of the players, the right
+    // arm shows what it holds, guards and strikes. `scene` must not be the simulated registry.
     void Update(entt::registry& scene,
                 const luminumbra::body::BodyRegistry& roster,
                 const std::optional<luminumbra::body::BodyKey>& own,
                 float seconds,
-                float tick_seconds);
+                float tick_seconds,
+                const luminumbra::body::BodyProfile* arms = nullptr);
     // The scene is gone, or about to go.
     void Forget() {
         m_players.clear();
@@ -51,7 +54,8 @@ private:
         glm::quat turn{1.0f, 0.0f, 0.0f, 0.0f};
         float pitch = 0.0f; // radians, up
         bool crouched = false;
-        bool flat = false; // lying or swimming
+        bool flat = false;        // lying or swimming
+        std::optional<float> arm; // radians of the right arm, when it does not just walk
     };
     struct Player {
         luminumbra::body::BodyKey key;
@@ -62,7 +66,8 @@ private:
         float stride = 0.0f;     // radians
         bool seen = false;
     };
-    static Stand Read(const luminumbra::body::BodyState& state);
+    static Stand Read(const luminumbra::body::BodyState& state,
+                      const luminumbra::body::BodyProfile* arms);
     void Draw(entt::registry& scene, Player& player, float seconds, float tick_seconds) const;
 
     std::string m_mesh;

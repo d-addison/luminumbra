@@ -1,0 +1,170 @@
+#include "app/HandsPresentation.h"
+
+#include "luminumbra_common/systems/SHIELD_WorldSystem.h"
+#include "luminumbra_common/world/GameSession.h"
+#include "rendering/Camera.h"
+
+#include <algorithm>
+#include <cmath>
+#include <string>
+#include <utility>
+
+namespace Luminumbra::Client::App {
+namespace body = luminumbra::body;
+namespace {
+
+constexpr float kPi = 3.14159265f;
+// Where the own item floats before the eye, in metres. There is no hand to hold it yet.
+constexpr float kAhead = 0.62f;
+constexpr float kBeside = 0.30f;
+constexpr float kBelow = 0.30f;
+
+// How far a strike has brought the hand across: -1 fully drawn back, +1 at its end, 0 at rest.
+float Across(const body::MeleeState& melee) {
+    const auto share = [](int part, int whole) {
+        return whole > 0
+                   ? std::clamp(static_cast<float>(part) / static_cast<float>(whole), 0.0f, 1.0f)
+                   : 1.0f;
+    };
+    switch (melee.phase) {
+        case body::MeleePhase::Windup:
+            return -share(melee.elapsed, melee.windup);
+        case body::MeleePhase::Release:
+            return -1.0f + 2.0f * share(melee.elapsed, melee.release);
+        case body::MeleePhase::Recovery:
+            return 1.0f - share(melee.elapsed, melee.recovery);
+        default:
+            return 0.0f;
+    }
+}
+
+glm::dvec3 Metres(const std::array<std::int64_t, 3>& mm) {
+    return glm::dvec3(mm[0], mm[1], mm[2]) / 1000.0;
+}
+
+} // namespace
+
+void HandsPresentation::Forget() {
+    m_custody = {};
+    m_arms.clear();
+    m_heard.reset();
+}
+
+std::vector<Audio::WorldSound> HandsPresentation::Update(world::GameSession& session,
+                                                         const body::BodyProfile& profile,
+                                                         const std::optional<body::BodyKey>& own,
+                                                         const Rendering::Camera& camera,
+                                                         KitGroundDraws& parts) {
+    std::vector<Audio::WorldSound> sounds;
+    for (auto& arm : m_arms)
+        arm.seen = false;
+    for (const auto& entry : session.BodyRoster().entries()) {
+        const auto& state = entry.ledger.state();
+        if (state.key.kind != body::BodyKind::Avatar)
+            continue;
+        body::MeleeState melee;
+        if (!body::ReadMelee(profile, state, melee))
+            continue;
+        auto arm = std::ranges::find(m_arms, state.key, &Arm::key);
+        if (arm == m_arms.end()) {
+            m_arms.push_back({state.key, melee, true});
+            continue;
+        }
+        // Chest height, where the swing passes.
+        const auto at = glm::vec3(Metres(state.position_mm)) + glm::vec3(0.0f, 1.2f, 0.0f);
+        auto swing = Audio::SwingSounds(state.key, arm->melee, melee, at);
+        sounds.insert(sounds.end(), swing.begin(), swing.end());
+        arm->melee = melee;
+        arm->seen = true;
+    }
+    std::erase_if(m_arms, [](const Arm& arm) { return !arm.seen; });
+
+    Hear(session, parts, sounds);
+
+    std::vector<HeldPart> held;
+    for (const auto& item : session.BodyCustody()) {
+        const auto& object = item.object;
+        const auto* entry = session.BodyRoster().Find(object.parent);
+        if (!entry)
+            continue;
+        HeldPart part;
+        part.id = object.key.id;
+        const auto arm = std::ranges::find(m_arms, object.parent, &Arm::key);
+        const float across = arm == m_arms.end() ? 0.0f : Across(arm->melee);
+        const bool guard = arm != m_arms.end() && arm->melee.guard != 0;
+        if (own && object.parent == *own) {
+            const float side = guard ? 0.0f : kBeside * (1.0f - std::max(0.0f, across) * 2.0f);
+            const float up = guard ? -0.12f : -kBelow + 0.2f * std::abs(across);
+            part.position = glm::dvec3(camera.Position + camera.Front * kAhead +
+                                       camera.Right * side + camera.Up * up);
+            part.yaw = glm::radians(90.0f - camera.Yaw) - across * 0.35f * kPi;
+        } else {
+            part.position = Metres(object.pose.position_mm);
+            part.yaw =
+                glm::radians(static_cast<float>(object.pose.yaw) / 256.0f) - across * 0.35f * kPi;
+        }
+        held.push_back(part);
+    }
+    parts.SetHeld(std::move(held));
+    return sounds;
+}
+
+void HandsPresentation::Hear(world::GameSession& session,
+                             const KitGroundDraws& parts,
+                             std::vector<Audio::WorldSound>& out) {
+    const auto& log = session.CombatLog();
+    const std::uint64_t newest = log.empty() ? 0 : log.back().serial;
+    if (!m_heard || newest < *m_heard) {
+        m_heard = newest;
+        return;
+    }
+    const auto material = [&](const body::BodyKey& object) {
+        return parts.Material(object.id);
+    };
+    const auto add = [&](std::vector<Audio::WorldSound> sounds) {
+        out.insert(out.end(), sounds.begin(), sounds.end());
+    };
+    for (const auto& [serial, tick, report] : log) {
+        if (serial <= *m_heard)
+            continue;
+        body::CarryGraph hands;
+        for (const auto& take : report.taken) {
+            const auto carried = std::ranges::find_if(
+                report.carried, [&](const auto& carry) { return carry.object.id == take.object; });
+            if (carried == report.carried.end())
+                continue;
+            body::CarryObject object;
+            object.key = carried->object;
+            object.pose = carried->pose;
+            hands.objects.push_back(object);
+        }
+        // The sounds tell a pick-up from an object that was in the hand already.
+        if (!hands.objects.empty())
+            add(m_custody.Step(tick, {}, hands, material));
+        for (auto& object : hands.objects)
+            for (const auto& take : report.taken)
+                if (take.object == object.key.id)
+                    object.parent = take.owner;
+        add(m_custody.Step(tick, report.custody, hands, material));
+
+        for (const auto& impact : report.impacts) {
+            Audio::ImpactMaterials materials;
+            for (const auto& carry : report.carried)
+                if (carry.owner == impact.id.action.key)
+                    materials.weapon = parts.Material(carry.object.id);
+            const auto& hit = impact.contact.hit;
+            if (const auto* world = session.GetWorldSystem();
+                world && impact.contact.layer == body::ContactLayer::World &&
+                hit.target.kind == body::CandidateKind::Triangle) {
+                const auto at =
+                    glm::vec3(Metres({hit.point_mm[0], hit.point_mm[1], hit.point_mm[2]}));
+                materials.target = Audio::GroundMaterialId(world->SurfaceVertexMaterial(
+                    at.x, at.z, world->GetTerrainHeightAt(at.x, at.z)));
+            }
+            add(Audio::ImpactSounds(impact, materials));
+        }
+    }
+    m_heard = newest;
+}
+
+} // namespace Luminumbra::Client::App

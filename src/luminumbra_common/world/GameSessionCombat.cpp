@@ -119,8 +119,14 @@ void GameSession::PutDown(GroundObject object,
         LUMINUMBRA_CORE_WARN("The dropped item {} found no place in the world.", object.id);
 }
 
-void GameSession::ApplyCombat(const luminumbra::game::CombatReport& report) {
+void GameSession::ApplyCombat(const luminumbra::game::CombatReport& report, std::uint64_t tick) {
     m_bodyCombat = report;
+    if (!report.taken.empty() || !report.custody.transfers.empty() || !report.impacts.empty()) {
+        constexpr std::size_t kLoggedTicks = 64;
+        if (m_combatLog.size() == kLoggedTicks)
+            m_combatLog.erase(m_combatLog.begin());
+        m_combatLog.push_back({++m_combatSerial, tick, report});
+    }
     for (const auto& take : report.taken) {
         const auto* participant = FindBodyParticipant(take.owner);
         const auto object = TakeGroundObject(take.object);
@@ -167,7 +173,8 @@ void GameSession::ApplyCombat(const luminumbra::game::CombatReport& report) {
             // Startled as if it had met a predator. The herd system spreads it and lets it fade.
             if (auto* alarm = m_registry.try_get<Comp::AlarmComponent>(entity))
                 alarm->level = 1.0f;
-            const auto body = std::ranges::find(m_bodyParticipants, entity, &BodyParticipant::entity);
+            const auto body =
+                std::ranges::find(m_bodyParticipants, entity, &BodyParticipant::entity);
             if (body != m_bodyParticipants.end())
                 (void)QueueBodyImpulse(body->key, impact.impulse_mm_s, impact.tick);
             break;
@@ -199,8 +206,7 @@ GroundObjectStore GameSession::GroundObjectsToSave() const {
             continue;
         auto object = *item.retained;
         const auto* entry = m_bodyRoster.Find(item.object.parent);
-        const auto& at =
-            entry ? entry->ledger.state().position_mm : item.object.pose.position_mm;
+        const auto& at = entry ? entry->ledger.state().position_mm : item.object.pose.position_mm;
         object.x_mm = at[0];
         object.y_mm = at[1];
         object.z_mm = at[2];
@@ -216,9 +222,8 @@ bool GameSession::RestoreHeldItem(const luminumbra::game::BipedPolicy& policy,
     if (m_continuationOptions.body_plan || !policy.arms)
         return false;
     const auto& objects = m_groundObjects.objects();
-    const auto marked = std::ranges::find_if(objects, [](const auto& entry) {
-        return (entry.second.flags & GroundObject::kHeld) != 0;
-    });
+    const auto marked = std::ranges::find_if(
+        objects, [](const auto& entry) { return (entry.second.flags & GroundObject::kHeld) != 0; });
     if (marked == objects.end())
         return false;
     body::HandState hands;
@@ -234,8 +239,7 @@ bool GameSession::RestoreHeldItem(const luminumbra::game::BipedPolicy& policy,
     if (!object)
         return false;
     state = std::move(next);
-    m_bodyCustody.push_back(
-        {luminumbra::game::HeldItem(*policy.arms, *object, state.key), object});
+    m_bodyCustody.push_back({luminumbra::game::HeldItem(*policy.arms, *object, state.key), object});
     m_bodyCustody.back().retained->flags = 0;
     return true;
 }

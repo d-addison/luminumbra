@@ -19,8 +19,8 @@
 #include "../core/SystemConfig.h"
 #include "../fields/FieldPageState.h"
 #include "../fields/SimulatedTraceField.h"
-#include "../game/LiveCombat.h"
 #include "../game/KitItemPlacement.h" // pinned kit part -> game item join for ground placement
+#include "../game/LiveCombat.h"
 #include "../mods/PackageIdentity.h"
 #include "../persistence/SaveWorkCounts.h"
 #include "../simulation/SimBudgetTelemetry.h"
@@ -1117,6 +1117,16 @@ public:
     [[nodiscard]] const luminumbra::game::CombatReport& BodyCombat() const {
         return m_bodyCombat;
     }
+    // The last ticks in which hands or strikes did something, oldest first. Several of them can
+    // fall into one frame. Presentation only: it is neither saved nor sent.
+    struct CombatEvents {
+        std::uint64_t serial = 0; // counts up from 1 within this session
+        std::uint64_t tick = 0;
+        luminumbra::game::CombatReport report;
+    };
+    [[nodiscard]] const std::vector<CombatEvents>& CombatLog() const {
+        return m_combatLog;
+    }
     // Gives a new body the item its player held in the save. Call it before the body
     // joins. False leaves the state unchanged.
     bool RestoreHeldItem(const luminumbra::game::BipedPolicy& policy, body::BodyState& state);
@@ -1514,11 +1524,13 @@ private:
     BodyHostTrace m_bodyTrace;
     BodyTickHooks m_bodyTickHooks;
     luminumbra::game::CombatReport m_bodyCombat;
+    std::vector<CombatEvents> m_combatLog;
+    std::uint64_t m_combatSerial = 0;
     [[nodiscard]] std::vector<luminumbra::game::CombatTarget> CombatTargets() const;
     // The creatures must outlive the result.
     [[nodiscard]] luminumbra::game::CombatWorld
     CombatScene(const std::vector<luminumbra::game::CombatTarget>& creatures) const;
-    void ApplyCombat(const luminumbra::game::CombatReport& report);
+    void ApplyCombat(const luminumbra::game::CombatReport& report, std::uint64_t tick);
     void PutDown(GroundObject object,
                  const body::SweepPose& from,
                  std::array<std::int32_t, 3> velocity_mm_s);

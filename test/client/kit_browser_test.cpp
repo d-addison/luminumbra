@@ -718,6 +718,24 @@ TEST(KitBrowser, PlacedGroundPropsPreserveSeedVariationAcrossSettlement) {
     EXPECT_EQ(settled->draws[0].variation, ranges.Sample(3));
     EXPECT_EQ(settled->draws[1].variation, ranges.Sample(14));
 
+    // In a hand the part is off the ground, keeps its look and follows the hand.
+    ASSERT_TRUE(ground.erase(1));
+    placed.SetHeld({{.id = 1, .position = {5.0, 1.0, 5.0}}});
+    const auto carried = placed.Snapshot(&ground);
+    ASSERT_TRUE(carried);
+    ASSERT_EQ(carried->draws.size(), 2u);
+    EXPECT_EQ(carried->draws[0].variation, ranges.Sample(3));
+    EXPECT_NE(carried->revision, settled->revision);
+    placed.SetHeld({{.id = 1, .position = {6.0, 1.0, 5.0}}});
+    const auto moved = placed.Snapshot(&ground);
+    ASSERT_TRUE(moved);
+    EXPECT_NE(moved->revision, carried->revision);
+    // Nobody holds it and it is not on the ground: it is gone.
+    placed.SetHeld({});
+    const auto gone = placed.Snapshot(&ground);
+    ASSERT_TRUE(gone);
+    EXPECT_EQ(gone->draws.size(), 1u);
+
     Client::App::KitGroundDraws plain_placed;
     world::GroundObjectStore plain_ground;
     place_pair(true, "trim-kit-v1", "twin", plain_placed, plain_ground);
