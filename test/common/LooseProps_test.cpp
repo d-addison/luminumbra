@@ -19,6 +19,8 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -39,6 +41,17 @@ Luminumbra::World::PropKinds Kinds() {
     return kinds;
 }
 
+// The engine's kinds with thirty times the matter in the same shapes.
+Luminumbra::World::PropKinds HeavyKinds() {
+    auto heavy = *Kinds();
+    for (auto& kind : heavy.kinds) {
+        kind.pieces.clear();
+        kind.whole.mass_g *= 30;
+        kind.whole.row.density_kg_m3 *= 30;
+    }
+    return std::make_shared<const Luminumbra::World::PropCatalog>(std::move(heavy));
+}
+
 std::vector<ComponentRecord> Encoded(LooseProps& props) {
     std::vector<ComponentRecord> records;
     const entt::registry entities;
@@ -46,18 +59,21 @@ std::vector<ComponentRecord> Encoded(LooseProps& props) {
     return records;
 }
 
-// Props on a level yard whose ground can be lowered.
+// Props on a level yard whose ground can be lowered, and which can hold boulders and water.
 class Yard final : public PropListener {
 public:
     LooseProps props;
     std::vector<PropWalker> walkers{{.body = 1, .feet = {0.5, 0, 0.5}}};
     double ground = 0;
+    std::vector<PropBlock> blocks;
+    std::optional<double> water; // level
     std::uint64_t tick = 0;
     std::vector<PropDamageReport> damage;
     std::size_t onsets = 0;
 
-    Yard() {
-        props.SetKinds(Kinds());
+    explicit Yard(Luminumbra::World::PropKinds kinds = Kinds())
+        : m_kinds(std::move(kinds)) {
+        props.SetKinds(m_kinds);
         props.OpenForTest([this](Luminumbra::World::PropCell cell) {
             std::vector<PropSite> here;
             for (const auto& site : m_sites)
@@ -76,7 +92,7 @@ public:
     }
     // Before the first tick.
     std::uint64_t Put(std::string_view part, double x, double z) {
-        const auto* kind = Kinds()->Find(PropKindKey(part));
+        const auto* kind = m_kinds->Find(PropKindKey(part));
         if (!kind)
             throw std::runtime_error("No such prop");
         const auto cell = Luminumbra::World::PropCellAt(x, z);
@@ -97,7 +113,12 @@ public:
                                           ? PropGroundHit{PropGroundHit::Status::Found, ground}
                                           : PropGroundHit{PropGroundHit::Status::None, 0};
                            },
-                           walkers});
+                           walkers,
+                           [this](const glm::dvec3&, double) { return blocks; },
+                           [this](double, double) {
+                               return water ? std::optional(PropWater{ground, *water})
+                                            : std::nullopt;
+                           }});
         }
     }
     LooseProp At(std::uint64_t id) const {
@@ -107,7 +128,17 @@ public:
         return props.CenterOf(At(id));
     }
 
+    // In the hands of the first walker, or not at all.
+    std::uint64_t PutInHand(std::string_view part, double x, double z) {
+        const auto id = Put(part, x, z);
+        Tick();
+        if (!props.PickUp(walkers[0], Center(id)).ok())
+            throw std::runtime_error("It cannot be picked up");
+        return id;
+    }
+
 private:
+    Luminumbra::World::PropKinds m_kinds;
     std::vector<PropSite> m_sites;
 };
 
@@ -136,23 +167,34 @@ TEST(LoosePropsTest, AWalkerKnocksACrateAsideAndItComesToRest) {
     EXPECT_GT(yard.onsets, 0u);
 }
 
-TEST(LoosePropsTest, AHandCarriesACrateAndSetsItDown) {
+TEST(LoosePropsTest, AHeldPropIsRefusedToEveryoneElse) {
     Yard yard;
-    const auto crate = yard.Put("engine_crate", 0.5, 1.7);
     yard.walkers.push_back({.body = 2, .feet = {1.5, 0, 1.5}});
-    yard.Tick();
-    ASSERT_TRUE(yard.props.PickUp(yard.walkers[0], yard.Center(crate)).ok());
-    EXPECT_EQ(yard.props.PickUp(yard.walkers[0], yard.Center(crate)).refusal,
-              PropRefusal::HandsFull);
-    EXPECT_EQ(yard.props.PickUp(yard.walkers[1], yard.Center(crate)).refusal, PropRefusal::Taken);
-    EXPECT_EQ(yard.props.Strike(yard.walkers[1], yard.Center(crate)).refusal, PropRefusal::Taken);
-    EXPECT_EQ(yard.props.Release(yard.walkers[1], {}).refusal, PropRefusal::NothingHeld);
+    const auto crate = yard.PutInHand("engine_crate", 0.5, 1.7);
+    const auto& [holder, other] = std::tie(yard.walkers[0], yard.walkers[1]);
+    const auto at = yard.Center(crate);
+    EXPECT_EQ(yard.props.PickUp(holder, at).refusal, PropRefusal::HandsFull);
+    EXPECT_EQ(yard.props.PickUp(other, at).refusal, PropRefusal::Taken);
+    EXPECT_EQ(yard.props.Strike(other, at).refusal, PropRefusal::Taken);
+    EXPECT_EQ(yard.props.Release(other, {}).refusal, PropRefusal::NothingHeld);
+}
+
+TEST(LoosePropsTest, AHeldCrateFollowsItsHolder) {
+    Yard yard;
+    const auto crate = yard.PutInHand("engine_crate", 0.5, 1.7);
     yard.walkers[0].velocity = {-2, 0, 0};
     yard.Tick(60);
-    yard.walkers[0].velocity = {};
     EXPECT_EQ(yard.At(crate).state, LoosePropState::Held);
     EXPECT_LT(glm::length(yard.Center(crate) - yard.walkers[0].feet), 1.8);
     EXPECT_GT(yard.Center(crate).y, 0.7);
+}
+
+TEST(LoosePropsTest, AHandSetsACrateDownWhereItAims) {
+    Yard yard;
+    const auto crate = yard.PutInHand("engine_crate", 0.5, 1.7);
+    yard.walkers[0].velocity = {-2, 0, 0};
+    yard.Tick(60);
+    yard.walkers[0].velocity = {};
     const glm::dvec3 aim = yard.walkers[0].feet + glm::dvec3(0, 0, 1.1);
     ASSERT_TRUE(yard.props.Release(yard.walkers[0], aim).ok());
     yard.Tick(200);
@@ -210,30 +252,45 @@ TEST(LoosePropsTest, HandsReachOnlyWhatIsNear) {
     EXPECT_TRUE(yard.props.Records().empty()) << "a refusal changes nothing";
 }
 
-TEST(LoosePropsTest, BlowsCrackThenBreakACrateIntoAllOfItsMass) {
+class BrokenCrateTest : public testing::Test {
+protected:
     Yard yard;
-    const auto crate = yard.Put("engine_crate", 0.5, 1.7);
-    yard.Tick();
-    LooseProp last;
-    for (int blow = 0; blow < 60 && yard.props.Find(crate); ++blow) {
+    std::uint64_t crate = yard.Put("engine_crate", 0.5, 1.7);
+    const PropKind* kind = Kinds()->Find(PropKindKey("engine_crate"));
+
+    void SetUp() override {
+        yard.Tick();
+        for (int blow = 0; blow < 60 && yard.props.Find(crate); ++blow)
+            Strike();
+        ASSERT_FALSE(yard.props.Find(crate)) << "nothing broke";
+        ASSERT_FALSE(kind->pieces.empty());
+    }
+    void Strike() {
         // Stay in reach of it.
         yard.walkers[0].feet = yard.Center(crate) - glm::dvec3(0, yard.Center(crate).y, 1.2);
-        last = yard.At(crate);
-        ASSERT_TRUE(yard.props.Strike(yard.walkers[0], yard.Center(crate)).ok());
+        if (!yard.props.Strike(yard.walkers[0], yard.Center(crate)).ok())
+            throw std::runtime_error("A blow was refused");
         if (yard.props.Find(crate))
             yard.Tick(120);
     }
-    ASSERT_FALSE(yard.props.Find(crate)) << "nothing broke";
+    std::vector<LooseProp> Pieces() const {
+        std::vector<LooseProp> pieces;
+        for (std::size_t i = 1; i <= kind->pieces.size(); ++i)
+            pieces.push_back(yard.At(Luminumbra::World::PropPieceId(crate, i)));
+        return pieces;
+    }
+};
+
+TEST_F(BrokenCrateTest, ItCrackedFirst) {
     ASSERT_EQ(yard.damage.size(), 2u);
     EXPECT_FALSE(yard.damage[0].broke);
     EXPECT_TRUE(yard.damage[1].broke);
-    const auto* kind = yard.props.Kinds()->Find(last.kind);
-    ASSERT_NE(kind, nullptr);
-    ASSERT_FALSE(kind->pieces.empty());
+}
+
+TEST_F(BrokenCrateTest, ThePiecesKeepItsMassAndMomentum) {
     std::uint64_t grams = 0;
     glm::dvec3 momentum(0.0);
-    for (std::size_t i = 1; i <= kind->pieces.size(); ++i) {
-        const auto piece = yard.At(Luminumbra::World::PropPieceId(crate, i));
+    for (const auto& piece : Pieces()) {
         const auto mass = yard.props.ShapeOf(piece)->mass_g;
         grams += mass;
         momentum += glm::dvec3(piece.velocity) * (mass / 1000.0);
@@ -243,10 +300,118 @@ TEST(LoosePropsTest, BlowsCrackThenBreakACrateIntoAllOfItsMass) {
     EXPECT_NEAR(momentum.x, 0.0, 0.05);
     EXPECT_NEAR(momentum.y, 0.0, 0.05);
     EXPECT_NEAR(momentum.z, 30.0, 0.1);
+}
+
+TEST_F(BrokenCrateTest, ThePiecesComeToRestAndDoNotBreakAgain) {
     yard.Tick(400);
-    for (std::size_t i = 1; i <= kind->pieces.size(); ++i)
-        EXPECT_EQ(yard.At(Luminumbra::World::PropPieceId(crate, i)).state, LoosePropState::Resting);
-    EXPECT_EQ(yard.damage.size(), 2u) << "pieces do not break again";
+    for (const auto& piece : Pieces())
+        EXPECT_EQ(piece.state, LoosePropState::Resting);
+    EXPECT_EQ(yard.damage.size(), 2u);
+}
+
+// --- Boulders ---
+
+PropBlock Boulder(double x, double top, double z) {
+    return {{x, top - 0.5, z}, {0.8f, 0.5f, 0.8f}};
+}
+
+TEST(LoosePropsTest, APropRestsOnABoulderAndFallsWhenItIsGone) {
+    Yard yard;
+    yard.blocks = {Boulder(0.5, 0.6, 2.0)};
+    const auto crate = yard.PutInHand("engine_crate", 0.5, 1.3);
+    ASSERT_TRUE(yard.props.Release(yard.walkers[0], {0.5, 0.6, 1.7}).ok());
+    yard.Tick(200);
+    EXPECT_EQ(yard.At(crate).state, LoosePropState::Resting);
+    EXPECT_NEAR(yard.At(crate).position.y, 0.85, 0.04);
+    yard.blocks.clear();
+    yard.Tick(200);
+    EXPECT_EQ(yard.At(crate).state, LoosePropState::Resting);
+    EXPECT_NEAR(yard.At(crate).position.y, 0.25, 0.04);
+}
+
+TEST(LoosePropsTest, ABoulderStopsAThrownProp) {
+    Yard yard;
+    yard.blocks = {{{0.5, 1.5, 4.0}, {2.0f, 1.5f, 0.5f}}};
+    yard.PutInHand("engine_crate", 0.5, 1.7);
+    ASSERT_TRUE(yard.props.Release(yard.walkers[0], {0.5, 1.2, 8.0}).ok());
+    yard.Tick(300);
+    // It may break against it.
+    const auto left = yard.props.Near({0.5, 1, 4}, 20);
+    ASSERT_FALSE(left.empty());
+    for (const auto& prop : left)
+        EXPECT_LT(yard.props.CenterOf(prop).z, 3.5);
+}
+
+// --- Water ---
+
+TEST(LoosePropsTest, WoodFloatsAndRestsOnTheWater) {
+    Yard yard;
+    yard.ground = -1.2;
+    yard.water = 0.0;
+    const auto crate = yard.PutInHand("engine_crate", 0.5, 1.7);
+    ASSERT_TRUE(yard.props.Release(yard.walkers[0], {0.5, 0.5, 2.0}).ok());
+    yard.Tick(900);
+    EXPECT_EQ(yard.At(crate).state, LoosePropState::Afloat);
+    EXPECT_NEAR(yard.At(crate).position.y, 0.0, 0.25);
+    EXPECT_EQ(yard.props.Islands(), 0u) << "still water costs nothing";
+    yard.water.reset();
+    yard.Tick(300);
+    EXPECT_EQ(yard.At(crate).state, LoosePropState::Resting);
+    EXPECT_NEAR(yard.At(crate).position.y, -0.95, 0.05);
+}
+
+TEST(LoosePropsTest, ClaySinks) {
+    Yard yard;
+    yard.ground = -3.0;
+    yard.water = 0.0;
+    const auto pot = yard.PutInHand("engine_pot", 0.5, 1.5);
+    ASSERT_TRUE(yard.props.Release(yard.walkers[0], {0.5, 0.3, 1.6}).ok());
+    yard.Tick(600);
+    ASSERT_TRUE(yard.props.Find(pot)) << "the water broke its fall";
+    EXPECT_EQ(yard.At(pot).state, LoosePropState::Resting);
+    EXPECT_LT(yard.At(pot).position.y, -2.7);
+}
+
+// --- Players against heavy props ---
+
+TEST(LoosePropsTest, OnlyWhatCannotBePushedBlocks) {
+    Yard light;
+    light.Put("engine_barrel", 0.5, 2.0);
+    light.Tick();
+    EXPECT_TRUE(light.props.Blockers(light.walkers).empty());
+
+    Yard heavy(HeavyKinds());
+    const auto crate = heavy.Put("engine_crate", 0.5, 2.0);
+    heavy.Put("engine_crate", 0.5, 60.0); // too far to matter
+    heavy.Tick();
+    const auto solids = heavy.props.Blockers(heavy.walkers);
+    ASSERT_EQ(solids.size(), 1u);
+    EXPECT_EQ(solids[0].key.provider, luminumbra::body::kPropProvider);
+    EXPECT_NEAR(solids[0].center.z, heavy.Center(crate).z, 0.001);
+    EXPECT_NEAR(solids[0].half_extents.y, 0.25, 0.01);
+    EXPECT_EQ(heavy.props.PickUp(heavy.walkers[0], heavy.Center(crate)).refusal,
+              PropRefusal::TooHeavy);
+}
+
+TEST(LoosePropsTest, AHeavyPropLetsAPlayerInsideItOut) {
+    Yard yard(HeavyKinds());
+    const auto crate = yard.Put("engine_crate", 0.5, 2.0);
+    yard.Tick();
+    auto inside = yard.walkers;
+    inside[0].feet = {0.5, 0, yard.Center(crate).z};
+    EXPECT_TRUE(yard.props.Blockers(inside).empty());
+}
+
+TEST(LoosePropsTest, TheNearestHeavyPropsBlockInAFixedOrder) {
+    Yard yard(HeavyKinds());
+    for (int i = 0; i < 20; ++i)
+        yard.Put("engine_pot", -3.5 + (i % 7), 2.0 + (i / 7));
+    yard.Tick();
+    const auto first = yard.props.Blockers(yard.walkers);
+    const auto again = yard.props.Blockers(yard.walkers);
+    ASSERT_EQ(first.size(), LooseProps::kMaxBlockers);
+    EXPECT_TRUE(std::ranges::equal(
+        first, again, [](const auto& a, const auto& b) { return a.key == b.key; }));
 }
 
 TEST(LoosePropsTest, APropFallsWhenItsGroundIsDugAway) {
@@ -326,9 +491,9 @@ protected:
             throw std::runtime_error(game->GetWorldOpenError());
         return game;
     }
-    std::unique_ptr<Peer> Open(bool host = true) {
+    std::unique_ptr<Peer> Open(bool host = true, Luminumbra::World::PropKinds kinds = Kinds()) {
         auto peer = std::make_unique<Peer>();
-        peer->props.SetKinds(Kinds());
+        peer->props.SetKinds(std::move(kinds));
         peer->session = Session(&peer->props, false);
         peer->players.SetProps(&peer->props);
         if (!peer->players.Register(*peer->session, Support::SessionPolicy()))
@@ -361,104 +526,149 @@ protected:
     }
 };
 
-TEST_F(LoosePropSessionTest, EveryPlayerOfASessionSeesTheSameProps) {
-    const auto host = Open();
-    const auto guest = Open();
-    for (auto* peer : {host.get(), guest.get()})
-        ASSERT_TRUE(Tick(*peer));
-    const auto site = Light(host->props);
-    EXPECT_EQ(guest->props.Find(site.id), site) << "the places follow from the seed";
-    const auto at = host->props.CenterOf(site);
-    const auto x = static_cast<float>(at.x), z = static_cast<float>(at.z);
-    const auto both = [&](const std::vector<Luminumbra::Net::SessionEvent>& events,
-                          const std::vector<Luminumbra::Net::SessionInput>& inputs) {
-        ASSERT_TRUE(Tick(*host, events, inputs));
-        ASSERT_TRUE(Tick(*guest, events, inputs));
+// Two worlds that apply the same records, with a player on two sides of one prop.
+class SharedPropTest : public LoosePropSessionTest {
+protected:
+    std::unique_ptr<Peer> host, guest;
+    LooseProp site;
+    glm::dvec3 at{0.0};
+
+    void Meet(const Luminumbra::World::PropKinds& kinds, bool light) {
+        host = Open(true, kinds);
+        guest = Open(true, kinds);
+        ASSERT_TRUE(Tick(*host) && Tick(*guest));
+        site = light ? Light(host->props) : Alone(host->props);
+        EXPECT_EQ(guest->props.Find(site.id), site) << "the places follow from the seed";
+        at = host->props.CenterOf(site);
+        const auto x = static_cast<float>(at.x), z = static_cast<float>(at.z);
+        Both({Support::Arrival(1, Support::StandingEye(*host->session, x, z - 1.3f)),
+              Support::Arrival(2, Support::StandingEye(*host->session, x + 1.3f, z))});
+    }
+    void Both(const std::vector<Luminumbra::Net::SessionEvent>& events = {},
+              const std::vector<Luminumbra::Net::SessionInput>& inputs = {}) {
+        ASSERT_TRUE(Tick(*host, events, inputs) && Tick(*guest, events, inputs));
         ASSERT_EQ(Encoded(guest->props), Encoded(host->props));
-    };
-    ASSERT_NO_FATAL_FAILURE(
-        both({Support::Arrival(1, Support::StandingEye(*host->session, x, z - 1.3f)),
-              Support::Arrival(2, Support::StandingEye(*host->session, x + 1.3f, z))},
-             {}));
-    const auto act = [&](std::uint64_t player, SessionActionKind kind, const glm::dvec3& aim) {
+    }
+    void Act(std::uint64_t player, SessionActionKind kind, const glm::dvec3& aim) {
         const auto mm = Value(SessionActionAim(Vec3(aim)));
-        ASSERT_NO_FATAL_FAILURE(
-            both({}, {{player, JoinSessionInput(SessionAction{++sequence, kind, mm, 0}, {})}}));
-        for (int i = 0; i < 40; ++i)
-            ASSERT_NO_FATAL_FAILURE(both({}, {}));
-    };
-    const auto answer = [&](std::uint64_t player) {
+        Both({}, {{player, JoinSessionInput(SessionAction{++sequence, kind, mm, 0}, {})}});
+        for (int i = 0; i < 40 && !HasFatalFailure(); ++i)
+            Both();
+    }
+    SessionActionResult Answer(std::uint64_t player) const {
         const auto* hands = host->players.actions().Find(player);
         return hands ? hands->last_result : SessionActionResult::Unsupported;
-    };
-    const auto now = [&] {
-        return host->props.CenterOf(Value(host->props.Find(site.id)));
-    };
-    ASSERT_NO_FATAL_FAILURE(act(1, SessionActionKind::PickUp, now()));
-    EXPECT_EQ(answer(1), SessionActionResult::Done);
-    EXPECT_EQ(Value(host->props.Find(site.id)).state, LoosePropState::Held);
-    ASSERT_NO_FATAL_FAILURE(act(2, SessionActionKind::PickUp, now()));
-    EXPECT_EQ(answer(2), SessionActionResult::Taken);
-    ASSERT_NO_FATAL_FAILURE(act(1, SessionActionKind::Throw, at + glm::dvec3(0, 1.5, 6)));
-    EXPECT_EQ(answer(1), SessionActionResult::Done);
+    }
+    LooseProp Now() const {
+        return Value(host->props.Find(site.id));
+    }
+    static LooseProp Alone(const LooseProps& props) {
+        for (const auto& prop : props.Near({0, 0, 0}, 400))
+            if (props.Near(props.CenterOf(prop), 2.5).size() == 1)
+                return prop;
+        throw std::runtime_error("The world has no lone prop");
+    }
+};
+
+TEST_F(SharedPropTest, EveryPlayerOfASessionSeesTheSameProps) {
+    ASSERT_NO_FATAL_FAILURE(Meet(Kinds(), true));
+    ASSERT_NO_FATAL_FAILURE(Act(1, SessionActionKind::PickUp, at));
+    EXPECT_EQ(Answer(1), SessionActionResult::Done);
+    EXPECT_EQ(Now().state, LoosePropState::Held);
+    ASSERT_NO_FATAL_FAILURE(Act(2, SessionActionKind::PickUp, host->props.CenterOf(Now())));
+    EXPECT_EQ(Answer(2), SessionActionResult::Taken);
+    ASSERT_NO_FATAL_FAILURE(Act(1, SessionActionKind::Throw, at + glm::dvec3(0, 1.5, 6)));
+    EXPECT_EQ(Answer(1), SessionActionResult::Done);
     EXPECT_FALSE(host->props.HeldBy(Luminumbra::World::SessionBodyKey(1).id));
     EXPECT_EQ(Hash(*guest->session), Hash(*host->session));
 }
 
-TEST_F(LoosePropSessionTest, AJoiningPlayerReceivesARunningTumble) {
-    const auto host = Open();
-    ASSERT_TRUE(Tick(*host));
-    const auto site = Light(host->props);
-    const auto at = host->props.CenterOf(site);
-    ASSERT_TRUE(Tick(*host,
-                     {Support::Arrival(1,
-                                       Support::StandingEye(*host->session,
-                                                            static_cast<float>(at.x),
-                                                            static_cast<float>(at.z) - 1.3f))}));
-    const auto mm = Value(SessionActionAim(Vec3(at)));
-    ASSERT_TRUE(
-        Tick(*host,
-             {},
-             {{1, JoinSessionInput(SessionAction{1, SessionActionKind::Strike, mm, 0}, {})}}));
-    ASSERT_TRUE(Tick(*host));
-    ASSERT_GT(host->props.Islands(), 0u) << "it must still move";
+TEST_F(SharedPropTest, AHeavyPropStopsAPlayerInEveryWorld) {
+    ASSERT_NO_FATAL_FAILURE(Meet(HeavyKinds(), false));
+    const auto before = Encoded(host->props);
+    for (int i = 0; i < 90; ++i) {
+        auto step =
+            Support::WalkBytes(*host->session, Luminumbra::World::SessionBodyKey(1), 0.0f, 1.0f);
+        ASSERT_NO_FATAL_FAILURE(Both({}, {{1, std::move(step)}}));
+    }
+    // The first of the two to arrive is the first avatar.
+    EXPECT_GT(host->avatars[0].position.z, at.z - 1.3) << "it walked";
+    EXPECT_LT(host->avatars[0].position.z, at.z) << "it did not walk through";
+    EXPECT_EQ(Encoded(host->props), before) << "it did not push the prop";
+    EXPECT_EQ(Hash(*guest->session), Hash(*host->session));
+}
 
-    RuntimeCheckpointReport report;
-    std::string bytes;
-    const auto frozen = RuntimeCheckpoint::Capture(*host->session, report);
-    ASSERT_TRUE(frozen) << report.error;
-    ASSERT_TRUE(frozen->Encode(bytes, report)) << report.error;
-    auto joined = Open(false);
-    const auto world =
-        RuntimeCheckpoint::Restore(bytes, std::move(joined->session), root.path(), report);
-    ASSERT_TRUE(world) << report.error;
-    std::string error;
-    ASSERT_TRUE(joined->players.BindRestored(world->session(), error)) << error;
+// A world that a prop tumbles through, and one that joins it from a checkpoint.
+class JoinedPropTest : public LoosePropSessionTest {
+protected:
+    std::unique_ptr<Peer> host, joined;
+    std::unique_ptr<RestoredCheckpointWorld> world;
+
+    void StartATumble() {
+        host = Open();
+        ASSERT_TRUE(Tick(*host));
+        const auto at = host->props.CenterOf(Light(host->props));
+        const auto eye = Support::StandingEye(
+            *host->session, static_cast<float>(at.x), static_cast<float>(at.z) - 1.3f);
+        const auto mm = Value(SessionActionAim(Vec3(at)));
+        const auto blow = JoinSessionInput(SessionAction{1, SessionActionKind::Strike, mm, 0}, {});
+        ASSERT_TRUE(Tick(*host, {Support::Arrival(1, eye)}));
+        ASSERT_TRUE(Tick(*host, {}, {{1, blow}}));
+        ASSERT_TRUE(Tick(*host));
+        ASSERT_GT(host->props.Islands(), 0u) << "it must still move";
+    }
+    void Join() {
+        RuntimeCheckpointReport report;
+        std::string bytes, error;
+        const auto frozen = RuntimeCheckpoint::Capture(*host->session, report);
+        ASSERT_TRUE(frozen) << report.error;
+        ASSERT_TRUE(frozen->Encode(bytes, report)) << report.error;
+        joined = Open(false);
+        world = RuntimeCheckpoint::Restore(bytes, std::move(joined->session), root.path(), report);
+        ASSERT_TRUE(world) << report.error;
+        ASSERT_TRUE(joined->players.BindRestored(world->session(), error)) << error;
+    }
+    bool TickBoth() {
+        Luminumbra::Net::SessionTickRecord record;
+        record.tick = host->session->GetSimulationTickCount() + 1;
+        return Support::AdvanceSession(*host->session, host->avatars, host->players, record) &&
+               Support::AdvanceSession(world->session(), world->avatars(), joined->players, record);
+    }
+};
+
+TEST_F(JoinedPropTest, AJoiningPlayerReceivesARunningTumble) {
+    ASSERT_NO_FATAL_FAILURE(StartATumble());
+    ASSERT_NO_FATAL_FAILURE(Join());
     EXPECT_EQ(Encoded(joined->props), Encoded(host->props));
     EXPECT_EQ(joined->props.Islands(), host->props.Islands());
     for (int i = 0; i < 60; ++i) {
-        Luminumbra::Net::SessionTickRecord record;
-        record.tick = host->session->GetSimulationTickCount() + 1;
-        ASSERT_TRUE(Support::AdvanceSession(*host->session, host->avatars, host->players, record));
-        ASSERT_TRUE(
-            Support::AdvanceSession(world->session(), world->avatars(), joined->players, record));
+        ASSERT_TRUE(TickBoth());
         ASSERT_EQ(Encoded(joined->props), Encoded(host->props)) << i;
     }
 }
 
-TEST_F(LoosePropSessionTest, ASaveKeepsMovedPropsAndAnOldWorldGetsNone) {
+class SavedPropTest : public LoosePropSessionTest {
+protected:
     LooseProps props;
-    props.SetKinds(Kinds());
-    const auto session = Session(&props, true);
-    const auto tick = [&] {
-        ASSERT_EQ(session->TickSimulation(session->GetSimulationClock().fixed_dt()), 1u);
-    };
-    ASSERT_NO_FATAL_FAILURE(tick());
+    std::unique_ptr<GameSession> session;
+
+    void SetUp() override {
+        LoosePropSessionTest::SetUp();
+        props.SetKinds(Kinds());
+        session = Session(&props, true);
+        ASSERT_TRUE(TickOnce(*session));
+    }
+    static bool TickOnce(GameSession& game) {
+        return game.TickSimulation(game.GetSimulationClock().fixed_dt()) == 1u;
+    }
+};
+
+TEST_F(SavedPropTest, ASaveKeepsMovedProps) {
     const auto site = Light(props);
     const auto at = props.CenterOf(site);
     const PropWalker hand{.body = 9, .feet = {at.x, site.ground, at.z - 1.2}};
     ASSERT_TRUE(props.Strike(hand, at).ok());
-    ASSERT_NO_FATAL_FAILURE(tick()); // nobody is near, so it rests at once
+    ASSERT_TRUE(TickOnce(*session)); // nobody is near, so it rests at once
     const auto records = Encoded(props);
     ASSERT_EQ(records.size(), 2u);
     const auto save = root.path() / "moved";
@@ -466,19 +676,21 @@ TEST_F(LoosePropSessionTest, ASaveKeepsMovedPropsAndAnOldWorldGetsNone) {
     ASSERT_TRUE(props.Strike(hand, at).ok());
     ASSERT_TRUE(session->LoadWorldStateFrom(save)) << session->GetWorldOpenError();
     EXPECT_EQ(Encoded(props), records);
-    ASSERT_NO_FATAL_FAILURE(tick());
+    ASSERT_TRUE(TickOnce(*session));
     EXPECT_EQ(Encoded(props), records);
     EXPECT_FALSE(props.Near({0, 0, 0}, 400).empty());
+}
 
-    // A world that was saved without props stays without them.
+TEST_F(SavedPropTest, AWorldThatWasSavedWithoutPropsStaysWithoutThem) {
+    ASSERT_FALSE(props.Near({0, 0, 0}, 400).empty());
     LooseProps none; // no kinds, so its world has no props
     const auto old = Session(&none, true, "4242");
-    ASSERT_EQ(old->TickSimulation(old->GetSimulationClock().fixed_dt()), 1u);
+    ASSERT_TRUE(TickOnce(*old));
     EXPECT_TRUE(Encoded(none).empty());
     const auto before = root.path() / "before";
     ASSERT_TRUE(old->SaveWorldStateTo(before, nullptr, true));
     ASSERT_TRUE(session->LoadWorldStateFrom(before)) << session->GetWorldOpenError();
-    ASSERT_NO_FATAL_FAILURE(tick());
+    ASSERT_TRUE(TickOnce(*session));
     EXPECT_TRUE(props.Near({0, 0, 0}, 400).empty());
     EXPECT_TRUE(Encoded(props).empty());
 }

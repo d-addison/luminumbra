@@ -139,6 +139,38 @@ TEST(PropIslandContinuation, SupportedSleepThenOneWakeAndNoDrift) {
     EXPECT_TRUE(MotionOf(island, 2).active);
 }
 
+TEST(PropIslandContinuation, ObstaclesCarryPropsAndSurviveARestore) {
+    PropScene scene;
+    scene.floor_material_id = "block";
+    scene.bodies = {Box(1, 0, 0.6f)};
+    scene.obstacles.push_back({{0, 0.25f, 0}, {0.5f, 0.25f, 0.5f}, {0, 0, 0, 1}, "block"});
+    PropIsland island, resume;
+    ASSERT_TRUE(island.Open(scene, Material));
+    PropStep result, other;
+    std::uint64_t t = 0;
+    while (t < 5)
+        ASSERT_TRUE(island.Step(++t, {}, {}, result));
+    ASSERT_TRUE(resume.Restore(scene, Material, island.Capture()));
+    bool touched = false;
+    while (t < 60) {
+        ASSERT_TRUE(island.Step(++t, {}, {}, result));
+        ASSERT_TRUE(resume.Step(t, {}, {}, other));
+        touched = touched || std::ranges::any_of(result.contacts, [](const PropContact& contact) {
+                      return contact.first == 0 && contact.first_solid == 1;
+                  });
+    }
+    EXPECT_TRUE(touched);
+    EXPECT_NEAR(MotionOf(island, 1).position[1], 0.55f, 0.02f) << "on the obstacle, not the floor";
+    const auto snapshot = island.Capture();
+    EXPECT_EQ(snapshot, resume.Capture());
+    EXPECT_TRUE(PropIsland::Inspect(snapshot, 1));
+    EXPECT_FALSE(PropIsland::Inspect(snapshot)) << "the scene has an obstacle";
+
+    auto elsewhere = scene;
+    elsewhere.obstacles[0].center[0] = 0.1f;
+    EXPECT_FALSE(resume.Restore(elsewhere, Material, snapshot));
+}
+
 TEST(PropIslandContinuation, CompleteHorizonAndRefusalDoNotSpendTick) {
     auto scene = Stack();
     PropIsland island, copy;

@@ -14,6 +14,7 @@
 // Building, containers, power, mounts and scripted props are not here. They will need their
 // own records beside LooseProp, keyed by the same ids.
 
+#include "../body/CollisionView.h"
 #include "../systems/PropIsland.h"
 #include "PropSites.h"
 #include "SessionModule.h"
@@ -36,9 +37,10 @@ namespace Luminumbra::world {
 
 enum class LoosePropState : std::uint8_t {
     Resting,
-    Loose, // moves, or waits for a free solver island
-    Held,  // carried by `holder`
-    Gone,  // broken; its pieces have their own records
+    Loose,  // moves, or waits for a free solver island
+    Held,   // carried by `holder`
+    Gone,   // broken; its pieces have their own records
+    Afloat, // rests on water
 };
 
 struct LooseProp {
@@ -74,10 +76,24 @@ struct PropGroundHit {
     Status status = Status::Unknown;
     double y = 0;
 };
+// A solid box that never moves, such as a boulder. It may only be turned about +Y.
+struct PropBlock {
+    glm::dvec3 center{0.0};
+    glm::vec3 half{0.0f};
+    glm::quat rotation{1.0f, 0.0f, 0.0f, 0.0f};
+};
+struct PropWater {
+    double bed = 0;
+    double level = 0;
+};
 struct PropWorld {
     // The first ground at or below a point.
     std::function<PropGroundHit(const glm::dvec3&)> ground;
     std::span<const PropWalker> walkers; // ascending by body
+    // The solid things that stand on the ground near a point. Empty: there are none.
+    std::function<std::vector<PropBlock>(const glm::dvec3& center, double radius)> solids = {};
+    // The water over a place, if there is some.
+    std::function<std::optional<PropWater>(double x, double z)> water = {};
 };
 
 enum class PropRefusal : std::uint8_t {
@@ -124,6 +140,8 @@ public:
     virtual void OnPropDamage(const PropDamageReport& report) = 0;
 };
 
+struct PropFloat; // LoosePropIsland.h
+
 class LooseProps {
 public:
     static constexpr std::string_view kModule = "loose_props";
@@ -137,6 +155,9 @@ public:
 
     static constexpr double kCarryKg = 25.0;
     static constexpr double kDragKg = 140.0;
+    // A walker pushes what is not heavier and is stopped by what is.
+    static constexpr double kPushKg = 90.0;
+    static constexpr std::size_t kMaxBlockers = 16;
     static constexpr double kHandReach = 4.0;   // from the feet, like a ground object
     static constexpr double kStrikeReach = 3.5; // from the feet
 
@@ -176,6 +197,11 @@ public:
     [[nodiscard]] std::size_t Islands() const {
         return m_islands.size();
     }
+
+    // The heavy props that stop the bodies of these walkers, as solids for the body controller:
+    // the nearest ones first. One that a walker is already inside of lets it out.
+    [[nodiscard]] std::vector<::luminumbra::body::SolidDescriptor>
+    Blockers(std::span<const PropWalker> walkers) const;
 
     // --- Actions of a player, between ticks. A refusal changes nothing. ---
 
@@ -239,6 +265,20 @@ private:
     [[nodiscard]] bool OpenIsland(std::uint64_t lead, const PropWorld& world);
     [[nodiscard]] bool SceneOf(Island& island) const; // solids and masses by kind
     void StepIslands(const PropWorld& world, std::vector<Hit>& hits);
+    // Whether the island must close.
+    [[nodiscard]] bool StepIsland(Island& island, const PropWorld& world, std::vector<Hit>& hits);
+    void AddObstacles(Island& island, const PropWorld& world) const;
+    // Empty when it is dry.
+    [[nodiscard]] std::optional<PropFloat> FloatOf(const LooseProp& prop,
+                                                   const PropWorld& world) const;
+    void AddBuoyancy(Island& island, const PropWorld& world);
+    // How a prop in water comes to rest after this step, if it does. The push of the water
+    // keeps the solver from finding that out.
+    [[nodiscard]] std::optional<LoosePropState> CalmInWater(const LooseProp& prop,
+                                                            const glm::vec3& before,
+                                                            const Systems::PropStep& step,
+                                                            const PropWorld& world) const;
+    [[nodiscard]] bool LostSupport(const LooseProp& prop, const PropWorld& world) const;
     Course
     TakeMotion(const Island& island, std::uint64_t id, const PropWorld& world, glm::vec3& after);
     [[nodiscard]] bool
@@ -251,6 +291,7 @@ private:
                      std::vector<Hit>& hits) const;
     void RestIsland(const Island& island, const PropWorld& world);
     void SettleFar(const PropWorld& world);
+    void PublishBlockers(GameSession& session);
     void RestOnGround(LooseProp& prop, const PropWorld& world) const;
     void Damage(std::uint64_t id, double energy_j);
     void Break(std::uint64_t id, double energy_j);
@@ -268,6 +309,8 @@ private:
     // Between a restored checkpoint and its first tick: the next component restore repeats
     // the records that the islands already belong to.
     bool m_restored = false;
+    // The solids published for this tick, so that the next one can take them back.
+    std::vector<::luminumbra::body::SolidKey> m_blockers;
     // Only during a tick.
     std::uint64_t m_tick = 0;
     std::uint64_t m_sequence = 0;

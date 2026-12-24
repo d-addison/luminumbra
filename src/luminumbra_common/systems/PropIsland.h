@@ -46,6 +46,12 @@ struct PropLink {
     std::uint64_t parent{}, child{};
     PropVector pivot{}; // shared anchor in the island's local metre frame
 };
+// Solid ground beside the floor, such as a boulder. It never moves.
+struct PropObstacle {
+    PropVector center{}, half_extent{}; // of a box
+    PropRotation rotation{0, 0, 0, 1};
+    std::string material_id;
+};
 struct PropScene {
     std::vector<PropBody> bodies;
     std::vector<PropLink> links;
@@ -53,6 +59,8 @@ struct PropScene {
     float floor_y{}; // of the plane above the island's own origin
     // Unit length and mostly up, for an island that rests on a slope.
     PropVector floor_normal{0, 1, 0};
+    // Contacts name them as solids 1, 2, … of the floor, which is body 0 and its own solid 0.
+    std::vector<PropObstacle> obstacles;
 };
 enum class PropWake : std::uint8_t {
     None,
@@ -101,7 +109,7 @@ class PropIsland {
 public:
     static constexpr std::uint32_t kCodecVersion = 1;
     static constexpr std::size_t kBodies = 1024, kAwake = 128, kLinks = 256, kPairs = 4096,
-                                 kContacts = 4096;
+                                 kContacts = 4096, kObstacles = 63;
     static constexpr std::size_t kMaxBytes = 8u * 1024 * 1024;
     static std::string Profile();
     struct Attachment {
@@ -116,6 +124,8 @@ public:
     // Validate the bounded solver section before page adoption. Matching the
     // complete scene recipe and building Jolt are separate restore operations.
     static std::optional<Attachment> Inspect(std::string_view bytes);
+    // For a scene with obstacles.
+    static std::optional<Attachment> Inspect(std::string_view bytes, std::size_t obstacles);
     PropIsland();
     ~PropIsland();
     [[nodiscard]] bool Open(const PropScene&, const ResolvePropMaterial&, unsigned workers = 1);

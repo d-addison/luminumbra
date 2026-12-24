@@ -66,14 +66,16 @@ inline constexpr std::size_t kMaxPropPieces = 8;
 struct PropCatalog {
     std::vector<PropKind> kinds; // ascending by key
     Systems::PropMaterial soil{};
+    Systems::PropMaterial stone{};
     // Zero for the engine's own kinds, which every build has.
     std::uint64_t digest = 0;
 
     [[nodiscard]] const PropKind* Find(std::uint64_t key) const;
-    // Rows for Systems::PropIsland: every shape key, and kPropSoil.
+    // Rows for Systems::PropIsland: every shape key, kPropSoil and kPropRock.
     [[nodiscard]] Systems::ResolvePropMaterial Materials() const;
 };
 inline constexpr std::string_view kPropSoil = "soil";
+inline constexpr std::string_view kPropRock = "stone";
 using PropKinds = std::shared_ptr<const PropCatalog>;
 
 [[nodiscard]] std::uint64_t PropKindKey(std::string_view part);

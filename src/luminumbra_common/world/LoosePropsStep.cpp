@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <set>
+#include <tuple>
 #include <utility>
 
 namespace Luminumbra::world {
@@ -18,10 +19,15 @@ constexpr double kLiveRange = 128.0; // from a player
 constexpr double kWalkerHeight = 1.7;
 constexpr std::uint64_t kGroundCheckTicks = 15;
 constexpr double kGroundCheckRange = 12.0;
-constexpr double kDrop = 0.15; // a prop falls when its ground is this much lower
-constexpr double kPushKg = 90.0;
+constexpr double kDrop = 0.15;                // a prop falls when its ground is this much lower
 constexpr std::uint64_t kMaxIslandAge = 1800; // one minute
 constexpr double kIslandReach = 8.0;          // from the first body
+// An island knows the solids this far from its origin, and opens again before a body gets there.
+constexpr double kSolidRange = 18.0;
+constexpr double kSolidLeave = 12.0;
+constexpr std::size_t kMaxSolids = 31;
+constexpr double kStep = 1.3; // a prop inside a block no higher than this is put on top
+constexpr double kWaterDensity = 1000.0;
 
 double Length(const glm::dvec3& v) {
     return std::sqrt(glm::dot(v, v));
@@ -36,6 +42,9 @@ glm::vec3 Clamped(const glm::dvec3& v, double limit) {
 // Bodies this close can meet in this tick.
 double LinkDistance(double reach_a, double reach_b, double speed) {
     return reach_a + reach_b + 0.3 + 2.0 * kDt * speed;
+}
+bool AtRest(LoosePropState state) {
+    return state == LoosePropState::Resting || state == LoosePropState::Afloat;
 }
 
 } // namespace
@@ -104,7 +113,7 @@ void LooseProps::MoveHeld(const PropWorld& world) {
         wanted.y = 0;
         wanted = glm::dvec3(Clamped(wanted, 4.0));
         const auto change = wanted - glm::dvec3(prop.velocity.x, 0, prop.velocity.z);
-        if (prop.state == LoosePropState::Resting && Level(away) < 0.15)
+        if (AtRest(prop.state) && Level(away) < 0.15)
             continue;
         if (Length(change) < 0.05)
             continue;
@@ -123,11 +132,7 @@ void LooseProps::CheckGround(const PropWorld& world) {
     std::set<std::uint64_t> checked;
     for (const auto& walker : world.walkers)
         for (const auto& prop : Near(walker.feet, kGroundCheckRange)) {
-            if (prop.state != LoosePropState::Resting || !checked.insert(prop.id).second)
-                continue;
-            const auto hit = world.ground({prop.position.x, prop.ground + 0.5, prop.position.z});
-            if (hit.status == PropGroundHit::Status::Unknown ||
-                (hit.status == PropGroundHit::Status::Found && hit.y >= prop.ground - kDrop))
+            if (!AtRest(prop.state) || !checked.insert(prop.id).second || !LostSupport(prop, world))
                 continue;
             if (auto* record = Touch(prop.id)) {
                 CloseIslandOf(prop.id);
@@ -135,6 +140,20 @@ void LooseProps::CheckGround(const PropWorld& world) {
                 WakeAbove(*record);
             }
         }
+}
+
+bool LooseProps::LostSupport(const LooseProp& prop, const PropWorld& world) const {
+    // Water that rose or fell a little moves nothing.
+    constexpr double kLess = 0.85, kMore = 1.15;
+    const auto afloat = FloatOf(prop, world);
+    const double carried = afloat ? afloat->share * afloat->lift : 0.0;
+    if (carried > kMore)
+        return true;
+    if (prop.state == LoosePropState::Afloat)
+        return carried < kLess;
+    const auto hit = world.ground({prop.position.x, prop.ground + 0.5, prop.position.z});
+    return hit.status == PropGroundHit::Status::None ||
+           (hit.status == PropGroundHit::Status::Found && hit.y < prop.ground - kDrop);
 }
 
 void LooseProps::PushFromWalkers(const PropWorld& world) {
@@ -181,7 +200,7 @@ void LooseProps::Push(std::uint64_t id, const glm::dvec3& impulse) {
     auto* prop = Touch(id);
     if (!prop)
         return;
-    const bool rested = prop->state == LoosePropState::Resting;
+    const bool rested = AtRest(prop->state);
     prop->state = LoosePropState::Loose;
     prop->velocity =
         Clamped(glm::dvec3(prop->velocity) + impulse / ShapeOf(*prop)->Kilograms(), kMaxSpeed);
@@ -305,12 +324,42 @@ bool LooseProps::OpenIsland(std::uint64_t lead, const PropWorld& world) {
         island->kinds.emplace(id, prop.kind);
         island->scene.bodies.push_back(std::move(body));
     }
+    AddObstacles(*island, world);
     island->solver = std::make_unique<Systems::PropIsland>();
     if (!SceneOf(*island) || !island->solver->Open(island->scene, m_kinds->Materials()))
         return false;
     ++m_next_island;
     m_islands.push_back(std::move(island));
     return true;
+}
+
+void LooseProps::AddObstacles(Island& island, const PropWorld& world) const {
+    if (!world.solids)
+        return;
+    auto blocks = world.solids(island.origin, kSolidRange);
+    std::ranges::sort(blocks, {}, [&](const PropBlock& block) {
+        const auto away = block.center - island.origin;
+        return std::tuple{glm::dot(away, away), away.x, away.y, away.z};
+    });
+    blocks.resize(std::min(blocks.size(), kMaxSolids));
+    for (const auto& block : blocks) {
+        const auto& q = block.rotation;
+        island.scene.obstacles.push_back({PropArray(glm::vec3(block.center - island.origin)),
+                                          PropArray(block.half),
+                                          {q.x, q.y, q.z, q.w},
+                                          {}});
+    }
+    // A prop that was set down or left inside a low rock lies on it instead.
+    for (auto& body : island.scene.bodies) {
+        if (body.asleep)
+            continue;
+        const auto& prop = *Record(body.id);
+        const auto extent = ExtentAlong(*ShapeOf(prop), prop.rotation, {0, 1, 0});
+        const auto middle = island.origin + glm::dvec3(PropVec(body.position)) + extent.center;
+        const double bottom = middle.y - extent.half;
+        if (const auto top = BlockUnder(blocks, middle, bottom + 0.005, bottom + kStep))
+            body.position[1] += static_cast<float>(*top - bottom);
+    }
 }
 
 LooseProps::Course LooseProps::TakeMotion(const Island& island,
@@ -349,6 +398,8 @@ LooseProps::Course LooseProps::TakeMotion(const Island& island,
     // Another member when it comes near a prop that this solver does not know.
     if (speed >= 0.1 && island.kinds.size() < kMaxIslandBodies)
         leaves = MeetsStranger(island, prop, speed) || leaves;
+    if (world.solids && Length(prop.position - island.origin) > kSolidLeave)
+        leaves = true;
     return leaves ? Course::Leaving : Course::Moving;
 }
 
@@ -360,6 +411,10 @@ bool LooseProps::LeavesFloor(const Island& island,
     const double floor = island.FloorAt(prop.position.x, prop.position.z);
     if (hit.status == PropGroundHit::Status::Found) {
         prop.ground = hit.y;
+        // High above both, as in deep water, the slope below does not matter yet.
+        if (prop.position.y - std::max(hit.y, floor) >
+            1.0 + 2.0 * ShapeOf(prop)->reach + 2.0 * kDt * speed)
+            return false;
         return std::abs(hit.y - floor) > (speed > 0.3 ? 0.08 : 0.12);
     }
     return hit.status == PropGroundHit::Status::None && prop.position.y - floor < 1.0 &&
@@ -408,49 +463,57 @@ void LooseProps::RestIsland(const Island& island, const PropWorld& world) {
             RestOnGround(*prop, world);
 }
 
+bool LooseProps::StepIsland(Island& island, const PropWorld& world, std::vector<Hit>& hits) {
+    AddBuoyancy(island, world);
+    Velocities before, after, pushed;
+    for (const auto& [id, kind] : island.kinds)
+        before[id] = PropVec(island.solver->Motion(id)->velocity);
+    for (const auto& input : island.inputs)
+        pushed[input.body] += PropVec(input.impulse);
+    Systems::PropStep step;
+    if (!island.solver->Step(island.age + 1, island.inputs, {}, step)) {
+        RestIsland(island, world);
+        return true;
+    }
+    ++island.age;
+
+    bool active = false, leaving = false;
+    std::vector<std::pair<std::uint64_t, LoosePropState>> calm;
+    for (const auto& [id, kind] : island.kinds) {
+        const auto course = TakeMotion(island, id, world, after[id]);
+        if (course == Course::Still)
+            continue;
+        leaving |= course == Course::Leaving;
+        if (const auto rest = CalmInWater(*Record(id), before[id], step, world))
+            calm.emplace_back(id, *rest);
+        else
+            active = true;
+    }
+
+    CollectHits(step, before, after, pushed, hits);
+    if (m_listener)
+        m_listener->OnPropStep({island.serial, island.origin, island.scene, step, before, after});
+    if (leaving)
+        return true;
+    if (!active) {
+        for (const auto& [id, rest] : calm) {
+            auto& prop = *Touch(id);
+            prop.state = rest;
+            prop.velocity = prop.spin = glm::vec3(0.0f);
+        }
+        return true;
+    }
+    if (island.age < kMaxIslandAge)
+        return false;
+    RestIsland(island, world);
+    return true;
+}
+
 void LooseProps::StepIslands(const PropWorld& world, std::vector<Hit>& hits) {
     std::vector<std::uint64_t> closing; // one body of each island to close
-    for (const auto& held : m_islands) {
-        auto& island = *held;
-        const auto first = island.scene.bodies.front().id;
-        Velocities before, after, pushed;
-        for (const auto& [id, kind] : island.kinds)
-            before[id] = PropVec(island.solver->Motion(id)->velocity);
-        for (const auto& input : island.inputs)
-            pushed[input.body] += PropVec(input.impulse);
-        Systems::PropStep step;
-        if (!island.solver->Step(island.age + 1, island.inputs, {}, step)) {
-            RestIsland(island, world);
-            closing.push_back(first);
-            continue;
-        }
-        ++island.age;
-
-        bool active = false, reopen = false;
-        for (const auto& [id, kind] : island.kinds) {
-            switch (TakeMotion(island, id, world, after[id])) {
-                case Course::Still:
-                    break;
-                case Course::Leaving:
-                    reopen = true;
-                    [[fallthrough]];
-                case Course::Moving:
-                    active = true;
-                    break;
-            }
-        }
-
-        CollectHits(step, before, after, pushed, hits);
-        if (m_listener)
-            m_listener->OnPropStep(
-                {island.serial, island.origin, island.scene, step, before, after});
-        if (!active || reopen) {
-            closing.push_back(first);
-        } else if (island.age >= kMaxIslandAge) {
-            RestIsland(island, world);
-            closing.push_back(first);
-        }
-    }
+    for (const auto& island : m_islands)
+        if (StepIsland(*island, world, hits))
+            closing.push_back(island->scene.bodies.front().id);
     for (const auto id : closing)
         CloseIslandOf(id);
 }
@@ -477,7 +540,99 @@ void LooseProps::RestOnGround(LooseProp& prop, const PropWorld& world) const {
     if (hit.status == PropGroundHit::Status::Found)
         prop.ground = hit.y;
     const auto extent = ExtentAlong(*shape, prop.rotation, {0, 1, 0});
-    prop.position.y = prop.ground + extent.half - extent.center.y;
+    const auto middle = prop.position + extent.center;
+    double bottom = prop.ground;
+    if (world.solids) {
+        const auto blocks = world.solids(prop.position, extent.half);
+        bottom = BlockUnder(blocks, middle, prop.ground, middle.y - extent.half + kStep)
+                     .value_or(bottom);
+    }
+    prop.position.y = bottom + extent.half - extent.center.y;
+    const double sunk = shape->row.density_kg_m3 / kWaterDensity;
+    const auto water = world.water && sunk < 1.0 ? world.water(middle.x, middle.z) : std::nullopt;
+    if (!water || middle.y < water->bed - 0.5)
+        return;
+    if (const double floating = water->level - 2.0 * sunk * extent.half; floating > bottom) {
+        prop.state = LoosePropState::Afloat;
+        prop.position.y = floating + extent.half - extent.center.y;
+    }
+}
+
+// --- Water ---
+
+std::optional<PropFloat> LooseProps::FloatOf(const LooseProp& prop, const PropWorld& world) const {
+    const auto* shape = ShapeOf(prop);
+    if (!shape || !world.water)
+        return std::nullopt;
+    const auto extent = ExtentAlong(*shape, prop.rotation, {0, 1, 0});
+    const auto middle = prop.position + extent.center;
+    const auto water = world.water(middle.x, middle.z);
+    // Not in a cave below a lake.
+    if (!water || middle.y - extent.half >= water->level || middle.y < water->bed - 0.5)
+        return std::nullopt;
+    PropFloat out;
+    out.lift = kWaterDensity / shape->row.density_kg_m3;
+    const glm::dvec3 quarter = glm::dvec3(shape->high - shape->low) * 0.25;
+    constexpr std::array<std::array<int, 3>, 4> kCorners{
+        {{-1, -1, -1}, {1, 1, -1}, {1, -1, 1}, {-1, 1, 1}}};
+    for (std::size_t i = 0; i < kCorners.size(); ++i) {
+        const auto& side = kCorners[i];
+        out.points[i] =
+            middle + glm::dquat(prop.rotation) * (quarter * glm::dvec3(side[0], side[1], side[2]));
+        out.wet[i] = std::clamp(
+            (water->level - out.points[i].y) / std::max(extent.half, 0.01) + 0.5, 0.0, 1.0);
+        out.share += out.wet[i] / 4.0;
+    }
+    return out;
+}
+
+void LooseProps::AddBuoyancy(Island& island, const PropWorld& world) {
+    constexpr double kDrag = 3.0; // of its speed, each second
+    for (const auto& [id, kind] : island.kinds) {
+        const auto& prop = *Record(id);
+        if (prop.state != LoosePropState::Loose)
+            continue;
+        const auto wet = FloatOf(prop, world);
+        if (!wet)
+            continue;
+        const PropFloat& afloat = *wet;
+        const auto center = CenterOf(prop);
+        const double quarter = ShapeOf(prop)->Kilograms() / 4.0;
+        for (std::size_t i = 0; i < afloat.points.size(); ++i) {
+            const double share = quarter * afloat.wet[i] * kDt;
+            if (share <= 0)
+                continue;
+            const auto lever = afloat.points[i] - center;
+            const auto speed = glm::dvec3(prop.velocity) + glm::cross(glm::dvec3(prop.spin), lever);
+            const auto impulse =
+                glm::dvec3(0, kGravity * afloat.lift * share, 0) - speed * (kDrag * share);
+            island.inputs.push_back({.body = id,
+                                     .actor = 2,
+                                     .sequence = ++m_sequence,
+                                     .cause = Systems::PropWake::Buoyancy,
+                                     .impulse = PropArray(glm::vec3(impulse)),
+                                     .lever = PropArray(glm::vec3(lever))});
+        }
+    }
+}
+
+std::optional<LoosePropState> LooseProps::CalmInWater(const LooseProp& prop,
+                                                      const glm::vec3& before,
+                                                      const Systems::PropStep& step,
+                                                      const PropWorld& world) const {
+    constexpr double kSlow = 0.05;
+    if (Length(before) >= kSlow || Length(prop.velocity) >= kSlow || Length(prop.spin) >= kSlow)
+        return std::nullopt;
+    const auto afloat = FloatOf(prop, world);
+    if (!afloat || afloat->share <= 0)
+        return std::nullopt;
+    if (std::abs(afloat->share * afloat->lift - 1.0) < 0.05)
+        return LoosePropState::Afloat;
+    const bool supported = std::ranges::any_of(step.contacts, [&](const auto& contact) {
+        return (contact.second == prop.id && contact.normal_y_milli > 500) ||
+               (contact.first == prop.id && contact.normal_y_milli < -500);
+    });
+    return supported ? std::optional(LoosePropState::Resting) : std::nullopt;
 }
 
 // --- Damage ---

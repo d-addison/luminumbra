@@ -418,6 +418,8 @@ Systems::ResolvePropMaterial PropCatalog::Materials() const {
     return [this](std::string_view id) -> std::optional<Systems::PropMaterial> {
         if (id == kPropSoil)
             return soil;
+        if (id == kPropRock)
+            return stone;
         for (const auto& kind : kinds)
             for (std::size_t piece = 0; piece <= kind.pieces.size(); ++piece)
                 if (const auto* shape = kind.Shape(piece); shape->key == id)
@@ -437,6 +439,7 @@ PropKinds LoadPropKinds(std::span<const fs::path> packs,
                         const Materials::PhysicalMaterialRegistry& materials) {
     auto catalog = std::make_shared<PropCatalog>();
     catalog->soil = Row(Material(materials, std::string(kPropSoil)));
+    catalog->stone = Row(Material(materials, std::string(kPropRock)));
     for (const auto& pack : packs)
         LoadPack(pack, materials, catalog->kinds);
     const bool from_kits = !catalog->kinds.empty();

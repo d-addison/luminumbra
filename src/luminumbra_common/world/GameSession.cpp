@@ -6646,7 +6646,13 @@ bool GameSession::AdmitBodySpawnAt(body::ContinuationPlan plan,
         error = "The ground at the body spawn is not readable.";
         return false;
     }
-    plan.geometry.assign(scene.view().begin(), scene.view().end());
+    // Heavy props are published anew in every tick, so between ticks they can differ between
+    // players. They make way for a body that stands in them.
+    std::ranges::copy_if(
+        scene.view(), std::back_inserter(plan.geometry), [](const auto& candidate) {
+            const auto& id = candidate.target.geometry;
+            return id.kind != body::GeometryKind::SolidFace || id.primary != body::kPropProvider;
+        });
     plan.live_scene = true;
     for (int step = 0; step <= kLiftSteps; ++step) {
         const Vec3 lift(0.0f, static_cast<float>(step * kLiftStepMm) / 1000.0f, 0.0f);

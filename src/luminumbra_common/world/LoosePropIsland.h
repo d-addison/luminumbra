@@ -49,4 +49,16 @@ struct PropExtent {
 [[nodiscard]] PropExtent
 ExtentAlong(const World::PropShape& shape, const glm::quat& rotation, const glm::dvec3& direction);
 
+// The highest top of a block that is under a place, reaches up to `low` and ends below `high`.
+[[nodiscard]] std::optional<double>
+BlockUnder(std::span<const PropBlock> blocks, const glm::dvec3& place, double low, double high);
+
+// How a prop lies in water: which share of it is wet, and its lift compared to its weight.
+struct PropFloat {
+    std::array<glm::dvec3, 4> points{}; // each stands for a quarter of the prop
+    std::array<double, 4> wet{};        // 0 to 1
+    double share = 0;
+    double lift = 0; // of all of it under water, in weights
+};
+
 } // namespace Luminumbra::world

@@ -1,7 +1,9 @@
 #include "LooseProps.h"
 
 #include "../body/BodySweep.h"
+#include "../core/DeterministicMath.h"
 #include "../props/PropCodec.h"
+#include "../systems/PhysicsSystem.h"
 #include "../systems/SHIELD_WorldSystem.h"
 #include "GameSession.h"
 #include "LoosePropIsland.h"
@@ -102,7 +104,7 @@ const char* Decode(const ComponentRecord& record, LooseProp& prop) {
         prop.velocity = PropVec(GetVector(in));
         prop.spin = PropVec(GetVector(in));
         prop.ground = GetDouble(in);
-        if (prop.kind == 0 || state > static_cast<std::uint8_t>(LoosePropState::Gone) ||
+        if (prop.kind == 0 || state > static_cast<std::uint8_t>(LoosePropState::Afloat) ||
             cracked > 1 || prop.damage_mj > kMaxDamageMj)
             return "impossible prop state";
         const bool still = prop.velocity == glm::vec3(0.0f) && prop.spin == glm::vec3(0.0f);
@@ -132,6 +134,10 @@ LooseProp FromSite(const World::PropSite& site) {
 
 double Level(const glm::dvec3& v) {
     return std::sqrt(v.x * v.x + v.z * v.z);
+}
+
+bool AtRest(LoosePropState state) {
+    return state == LoosePropState::Resting || state == LoosePropState::Afloat;
 }
 
 std::vector<PropWalker> Walkers(const GameSession& session) {
@@ -176,6 +182,118 @@ PropGroundHit GroundOf(const Systems::SHIELD_WorldSystem& world, const glm::dvec
     return {};
 }
 
+// The rocks that also stop a player's body (PhysicsSystem's AppendRocks), as the same boxes.
+std::vector<PropBlock>
+RocksOf(const Systems::SHIELD_WorldSystem& world, const glm::dvec3& center, double radius) {
+    namespace Math = Luminumbra::DeterministicMath;
+    constexpr double kMargin = 8.0; // from the origin of a rock to its farthest side
+    constexpr float kThinnest = 0.01f;
+    const auto cell = [](double metres, int size) {
+        return static_cast<std::int32_t>(std::floor(metres / size));
+    };
+    std::vector<PropBlock> blocks;
+    const auto add = [&](const luminumbra::body::ColumnRocks& column, const glm::dvec3& corner) {
+        for (const auto& pose : column.poses) {
+            const double sine = Math::Sin(pose.yaw), cosine = Math::Cos(pose.yaw);
+            const float half_sine = Math::Sin(pose.yaw * 0.5f);
+            const float half_cosine = Math::Cos(pose.yaw * 0.5f);
+            for (const auto& solid : (*column.shapes)[pose.shape].solids) {
+                const auto box = luminumbra::body::BoxOf(solid);
+                const glm::dvec3 local(box.center * pose.scale);
+                PropBlock block;
+                block.center = corner + glm::dvec3(pose.origin) +
+                               glm::dvec3(cosine * local.x + sine * local.z,
+                                          local.y,
+                                          cosine * local.z - sine * local.x);
+                block.half = glm::max(box.half_extents * pose.scale, glm::vec3(kThinnest));
+                block.rotation = glm::normalize(glm::quat(half_cosine, 0.0f, half_sine, 0.0f));
+                const auto away = block.center - center;
+                if (std::sqrt(glm::dot(away, away)) -
+                        std::sqrt(static_cast<double>(glm::dot(block.half, block.half))) <=
+                    radius)
+                    blocks.push_back(block);
+            }
+        }
+    };
+    const double reach = radius + kMargin;
+    for (auto x = cell(center.x - reach, CHUNK_SIZE_X); x <= cell(center.x + reach, CHUNK_SIZE_X);
+         ++x)
+        for (auto z = cell(center.z - reach, CHUNK_SIZE_Z);
+             z <= cell(center.z + reach, CHUNK_SIZE_Z);
+             ++z)
+            if (const auto column = world.collision_rocks(x, z))
+                add(*column,
+                    {static_cast<double>(x) * CHUNK_SIZE_X,
+                     0.0,
+                     static_cast<double>(z) * CHUNK_SIZE_Z});
+    return blocks;
+}
+
+// The same water that SHIELD_WorldSystem::IsUnderwater knows.
+std::optional<PropWater>
+WaterOf(const Systems::SHIELD_WorldSystem& world, double at_x, double at_z) {
+    const auto x = static_cast<float>(at_x), z = static_cast<float>(at_z);
+    if (!Systems::SHIELD_WorldSystem::ValidWaterPosition(x, z))
+        return std::nullopt;
+    if (const auto live = world.ResidentWaterAt(x, z))
+        return live->wet() ? std::optional(PropWater{static_cast<double>(live->bed_mm) / 1000.0,
+                                                     static_cast<double>(live->level_mm) / 1000.0})
+                           : std::nullopt;
+    const PropWater water{world.GetTerrainHeightAt(x, z), world.WaterLevelAt(x, z)};
+    return std::isfinite(water.bed) && std::isfinite(water.level) && water.level > water.bed
+               ? std::optional(water)
+               : std::nullopt;
+}
+
+PropWorld WorldOf(const Systems::SHIELD_WorldSystem* world, std::span<const PropWalker> walkers) {
+    if (!world)
+        return {[](const glm::dvec3&) { return PropGroundHit{}; }, walkers};
+    PropWorld out{[world](const glm::dvec3& from) { return GroundOf(*world, from); }, walkers};
+    if (world->rock_field_digest() != 0)
+        out.solids = [world](const glm::dvec3& center, double radius) {
+            return RocksOf(*world, center, radius);
+        };
+    out.water = [world](double x, double z) {
+        return WaterOf(*world, x, z);
+    };
+    return out;
+}
+
+// The upright box around a turned prop, along the side of it that is the most level.
+luminumbra::body::SolidDescriptor BlockerOf(const LooseProp& prop, const World::PropShape& shape) {
+    const glm::dquat turn(prop.rotation);
+    glm::dvec3 side(0.0);
+    for (const auto& axis : {glm::dvec3(1, 0, 0), glm::dvec3(0, 1, 0), glm::dvec3(0, 0, 1)})
+        if (const auto way = turn * axis; Level(way) > Level(side) + 0.001)
+            side = way;
+    side = glm::dvec3(side.x, 0, side.z) / Level(side);
+    const auto across = ExtentAlong(shape, prop.rotation, side);
+    const auto up = ExtentAlong(shape, prop.rotation, {0, 1, 0});
+    const auto along = ExtentAlong(shape, prop.rotation, {-side.z, 0, side.x});
+    luminumbra::body::SolidDescriptor solid;
+    solid.key = {luminumbra::body::kPropProvider,
+                 static_cast<std::uint32_t>(prop.id >> 32),
+                 static_cast<std::uint32_t>(prop.id)};
+    solid.center = glm::vec3(prop.position + up.center);
+    solid.half_extents = glm::vec3(glm::dvec3(across.half, up.half, along.half));
+    solid.yaw = Luminumbra::DeterministicMath::Atan2(static_cast<float>(-side.z),
+                                                     static_cast<float>(side.x));
+    return solid;
+}
+
+// Deeper than a body that merely stands against it.
+bool Inside(const PropWalker& walker, const luminumbra::body::SolidDescriptor& solid) {
+    constexpr double kCore = 0.2, kHeight = 1.7, kSkin = 0.05;
+    const auto way = walker.feet - glm::dvec3(solid.center);
+    if (way.y > solid.half_extents.y - kSkin || way.y + kHeight < kSkin - solid.half_extents.y)
+        return false;
+    const double sine = Luminumbra::DeterministicMath::Sin(solid.yaw);
+    const double cosine = Luminumbra::DeterministicMath::Cos(solid.yaw);
+    const double x = std::abs(cosine * way.x - sine * way.z) - solid.half_extents.x;
+    const double z = std::abs(sine * way.x + cosine * way.z) - solid.half_extents.z;
+    return Level({std::max(x, 0.0), 0.0, std::max(z, 0.0)}) < kCore;
+}
+
 using Verb = PropResult (LooseProps::*)(const PropWalker&, const glm::dvec3&);
 
 } // namespace
@@ -186,6 +304,19 @@ ExtentAlong(const World::PropShape& shape, const glm::quat& rotation, const glm:
     const glm::dvec3 half = glm::dvec3(shape.high - shape.low) * 0.5;
     return {glm::dquat(rotation) * (glm::dvec3(shape.high + shape.low) * 0.5),
             std::abs(local.x) * half.x + std::abs(local.y) * half.y + std::abs(local.z) * half.z};
+}
+
+std::optional<double>
+BlockUnder(std::span<const PropBlock> blocks, const glm::dvec3& place, double low, double high) {
+    std::optional<double> top;
+    for (const auto& block : blocks) {
+        const auto local = glm::inverse(glm::dquat(block.rotation)) * (place - block.center);
+        const double height = block.center.y + block.half.y;
+        if (std::abs(local.x) <= block.half.x && std::abs(local.z) <= block.half.z &&
+            height >= low && height <= high && (!top || height > *top))
+            top = height;
+    }
+    return top;
 }
 
 std::string_view PropRefusalText(PropRefusal refusal) {
@@ -354,6 +485,52 @@ std::optional<LooseProp> LooseProps::HeldBy(std::uint64_t body) const {
     return std::nullopt;
 }
 
+std::vector<luminumbra::body::SolidDescriptor>
+LooseProps::Blockers(std::span<const PropWalker> walkers) const {
+    constexpr double kRange = 8.0;
+    std::map<std::uint64_t, std::pair<double, luminumbra::body::SolidDescriptor>> found;
+    for (const auto& walker : walkers)
+        for (const auto& prop : Near(walker.feet, kRange)) {
+            const auto& shape = *ShapeOf(prop);
+            if (shape.Kilograms() <= kPushKg || prop.holder != 0)
+                continue;
+            const auto way = CenterOf(prop) - walker.feet;
+            const double distance = glm::dot(way, way);
+            const auto [entry, added] =
+                found.try_emplace(prop.id, distance, luminumbra::body::SolidDescriptor{});
+            if (added)
+                entry->second.second = BlockerOf(prop, shape);
+            entry->second.first = std::min(entry->second.first, distance);
+        }
+    std::erase_if(found, [&](const auto& entry) {
+        return std::ranges::any_of(
+            walkers, [&](const PropWalker& walker) { return Inside(walker, entry.second.second); });
+    });
+    std::vector<std::pair<double, luminumbra::body::SolidDescriptor>> nearest;
+    for (const auto& [id, entry] : found)
+        nearest.push_back(entry);
+    std::ranges::stable_sort(nearest, {}, [](const auto& entry) { return entry.first; });
+    nearest.resize(std::min(nearest.size(), kMaxBlockers));
+    std::vector<luminumbra::body::SolidDescriptor> solids;
+    solids.reserve(nearest.size());
+    for (const auto& entry : nearest)
+        solids.push_back(entry.second);
+    return solids;
+}
+
+void LooseProps::PublishBlockers(GameSession& session) {
+    auto* physics = session.GetPhysicsSystem();
+    if (!physics)
+        return;
+    for (const auto& key : m_blockers)
+        physics->remove_collision_solid(key);
+    m_blockers.clear();
+    const auto walkers = Walkers(session);
+    for (const auto& solid : Blockers(walkers))
+        if (physics->register_collision_solid(solid))
+            m_blockers.push_back(solid.key);
+}
+
 // --- Records ---
 
 LooseProp* LooseProps::Insert(const LooseProp& prop) {
@@ -393,7 +570,7 @@ void LooseProps::WakeAbove(const LooseProp& prop) {
         const auto center = CenterOf(below);
         for (const auto& other : Near(center, base->reach + 2.0)) {
             const auto away = CenterOf(other) - center;
-            if (other.state != LoosePropState::Resting || other.id == below.id || away.y < 0.05 ||
+            if (!AtRest(other.state) || other.id == below.id || away.y < 0.05 ||
                 Level(away) > base->reach + ShapeOf(other)->reach + 0.05 ||
                 away.y > base->reach + ShapeOf(other)->reach + 0.05)
                 continue;
@@ -596,6 +773,8 @@ bool LooseProps::SceneOf(Island& island) const {
         body.mass_g = body.part_mass_g = shape->mass_g;
         body.solids = shape->solids;
     }
+    for (auto& obstacle : island.scene.obstacles)
+        obstacle.material_id = World::kPropRock;
     return true;
 }
 
@@ -612,6 +791,13 @@ bool LooseProps::Capture(std::string& bytes) const {
             out.put(island->age);
             out.real(island->scene.floor_y);
             Put(out, island->scene.floor_normal);
+            out.count(island->scene.obstacles.size(), Systems::PropIsland::kObstacles);
+            for (const auto& obstacle : island->scene.obstacles) {
+                Put(out, obstacle.center);
+                Put(out, obstacle.half_extent);
+                for (const float q : obstacle.rotation)
+                    out.real(q);
+            }
             out.count(island->scene.bodies.size(), kMaxIslandBodies);
             for (const auto& body : island->scene.bodies) {
                 out.put(body.id);
@@ -657,6 +843,13 @@ bool LooseProps::Restore(std::string_view bytes) {
             island->age = in.get<std::uint64_t>();
             island->scene.floor_y = in.real();
             island->scene.floor_normal = GetVector(in);
+            island->scene.obstacles.resize(in.count(Systems::PropIsland::kObstacles));
+            for (auto& obstacle : island->scene.obstacles) {
+                obstacle.center = GetVector(in);
+                obstacle.half_extent = GetVector(in);
+                for (float& q : obstacle.rotation)
+                    q = in.real();
+            }
             const auto bodies = in.count(kMaxIslandBodies);
             for (std::uint32_t b = 0; b < bodies; ++b) {
                 Systems::PropBody body;
@@ -681,7 +874,7 @@ bool LooseProps::Restore(std::string_view bytes) {
                     Require(!other->kinds.contains(id));
             }
             const auto solver = in.blob(SessionModuleState::kMaxBytes);
-            const auto saved = Systems::PropIsland::Inspect(solver);
+            const auto saved = Systems::PropIsland::Inspect(solver, island->scene.obstacles.size());
             Require(saved && saved->tick == island->age);
             island->solver = std::make_unique<Systems::PropIsland>();
             Require(island->solver->Restore(island->scene, m_kinds->Materials(), solver));
@@ -713,8 +906,12 @@ SessionModule LooseProps::Module() {
         static_cast<LooseProps*>(state)->m_session = &session;
         return true;
     };
-    module.stop = [](void* state, GameSession&) noexcept {
+    module.stop = [](void* state, GameSession& session) noexcept {
         auto& own = *static_cast<LooseProps*>(state);
+        if (auto* physics = session.GetPhysicsSystem())
+            for (const auto& key : own.m_blockers)
+                physics->remove_collision_solid(key);
+        own.m_blockers.clear();
         own.m_session = nullptr;
         own.ResetSites();
     };
@@ -722,15 +919,19 @@ SessionModule LooseProps::Module() {
     module.tasks = {{.id = "loose_props.step",
                      .phase = "Completion",
                      .state = this,
+                     .run =
+                         [](void* state, const SessionTaskContext& context) {
+                             const auto world = context.session.WatchWorldSystem().lock();
+                             const auto walkers = Walkers(context.session);
+                             static_cast<LooseProps*>(state)->Advance(
+                                 context.tick, WorldOf(world.get(), walkers));
+                         }},
+                    // Before the bodies move. They must see the heavy props of this tick.
+                    {.id = "loose_props.block",
+                     .phase = "Admission",
+                     .state = this,
                      .run = [](void* state, const SessionTaskContext& context) {
-                         const auto world = context.session.WatchWorldSystem().lock();
-                         const auto walkers = Walkers(context.session);
-                         static_cast<LooseProps*>(state)->Advance(
-                             context.tick,
-                             {[&world](const glm::dvec3& from) {
-                                  return world ? GroundOf(*world, from) : PropGroundHit{};
-                              },
-                              walkers});
+                         static_cast<LooseProps*>(state)->PublishBlockers(context.session);
                      }}};
     module.checkpoint =
         SessionModuleState{.version = kComponentVersion,
