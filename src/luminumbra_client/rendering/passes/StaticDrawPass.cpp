@@ -4,6 +4,7 @@
 #include "../GroundPatch.h"
 #include "../PassShaderLayouts.h"
 #include "../Shader.h"
+#include "../StaticCasters.h"
 #include "../SurfaceWeatherFrame.h"
 #include "../kit/SurfaceStateModel.h"
 #include "../rhi/DebugGroups.h"

@@ -379,7 +379,9 @@ TEST(DiagnosticAttribution, DefaultShaderTextIsUnchangedWithoutTheVariant) {
     const auto adapter = Read(kGBufferAdapter);
     const auto create = Body(adapter, "void create_gbuffer(");
     Contains(adapter, "GL_COLOR_ATTACHMENT4");
-    Contains(create, "authored ? 6 : 5");
+    // Six colour outputs with authored surface data, five without, plus depth.
+    Contains(create, "i < (authored ? 7u : 6u)");
+    Contains(create, "fbo.draw_buffers.push_back(image.aspect);");
     EXPECT_EQ(adapter.find("GL_COLOR_ATTACHMENT6"), std::string::npos);
     EXPECT_EQ(create.find("Diagnostic"), std::string::npos);
 }
