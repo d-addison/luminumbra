@@ -482,7 +482,7 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
                                pc,
                                [](const glm::vec3&) { return std::string(kSurfaceSound); });
             auto heard = AnimalsHeard(*scene, app.hud.game->creatureSpecies, dressing.wildlife, pc);
-            if (const auto* sounds = audioManager->Sounds())
+            if (sounds)
                 Audio::UseKnownVoices(&sounds->Library(), heard);
             const auto animals = audio.world.animals.Frame(heard, pc, deltaTime);
             for (const auto& at : animals.steps)

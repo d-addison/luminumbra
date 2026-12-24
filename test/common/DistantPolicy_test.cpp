@@ -148,7 +148,8 @@ TEST(DistantPolicyTest, WildlifeBoundsAreOptionalCheckedAndPartOfPopulationIdent
     bounds = valid;
     ASSERT_TRUE(DistantPolicy::Parse(input.dump(), inventory, policy, error)) << error;
     ASSERT_TRUE(policy.Bounds());
-    EXPECT_TRUE(policy.Bounds()->generalists.contains(CreatureSpeciesId16("deer")));
+    const auto parsed = policy.Bounds().value_or(luminumbra::ai::WildlifeBounds{});
+    EXPECT_TRUE(parsed.generalists.contains(CreatureSpeciesId16("deer")));
     EXPECT_NE(policy.Identity(), legacy);
     const auto identity = policy.Identity();
     ASSERT_TRUE(DistantPolicy::Parse(policy.CanonicalBytes(), inventory, policy, error)) << error;
