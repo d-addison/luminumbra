@@ -22,17 +22,17 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 179548,
+      "bytes": 180722,
       "license": "MIT",
       "path": "data/audio/sound_events.json",
-      "sha256": "619c314af45651563155aa31c4977ae6d41aa267c159447039edde6e7c47da82",
+      "sha256": "ead5233ef640c6089a2e1bdf89984a675fc249ec597f8e2f6df4854e67bfe08e",
       "source": "Luminumbra first-party runtime data"
     },
     {
       "bytes": 183506,
       "license": "MIT",
       "path": "data/audio/sound_sources.json",
-      "sha256": "befda9f5519a44ef5a3eaeb52b9b2aded77ceb8a76bde5b83586d7d3e614facf",
+      "sha256": "52963858353351a4c07052f39f70e613895f8c280309519657614f7d047a4ed8",
       "source": "Luminumbra first-party runtime data"
     },
     {

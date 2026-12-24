@@ -2790,7 +2790,7 @@
     ]
    ],
    "edit": "fireplace crackling, pops softened",
-   "sha256": "17b0ef6f8df4ee0648b6dfb213b551f276a5f61d2e9cd67fb167b2ba2f89043e"
+   "sha256": "eee0536dc4b49d79e7bda85d7bfe483d826722ba46b06c1866c9e09834cc6fd8"
   },
   "game-assets/sounds/1.0.0/clips/fire/hearth_02.mp3": {
    "sources": [
@@ -2829,7 +2829,7 @@
     ]
    ],
    "edit": "fireplace crackling, pops softened",
-   "sha256": "e27f593d357d7caf2f2acd116c02df22c7ab6d306865e1db250f9a2b301a0b99"
+   "sha256": "9698e57ec528405577d8f1996c764a452afa2baf0093a3e92a16fce442db1f4d"
   },
   "game-assets/sounds/1.0.0/clips/hits/ceramic_01.flac": {
    "sources": [
@@ -8448,7 +8448,7 @@
     ]
    ],
    "edit": "low air of a cave",
-   "sha256": "1c0ea03393796650285e972f045c8f103e90f0f9c9ae964fcfbdb8d271b61a41"
+   "sha256": "c972cda6139cc0628c093d9cf4eb02c8b1e53f76e69fdba1ab2171d17ee23b0d"
   },
   "game-assets/sounds/1.0.0/clips/weather/gust_01.mp3": {
    "sources": [
