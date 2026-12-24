@@ -39,7 +39,7 @@ class PlayTogetherWiring(unittest.TestCase):
         gate = self.main[:self.main.index(made)]
         gate = gate[gate.rindex("if (g_uiManager &&"):]
         for part in ("!scenario_config.active()", "!g_app.capture.automated()",
-                     "PlayTogetherSwitchedOn()"):
+                     "VisitClient::SwitchedOn()"):
             self.assertIn(part, gate)
         menu = (SOURCE.parent / "data/ui/main_menu.rml").read_text(encoding="utf-8")
         button = re.search(r"<button[^>]*play_together_btn[^>]*>", menu)
@@ -50,11 +50,11 @@ class PlayTogetherWiring(unittest.TestCase):
         body = between(self.main, "const auto release_visited_world = [&]", "}; const auto")
         # Readers first, then the view of the body, then the session.
         self.in_order(body, "prepare_world_entry()", "release_player_controller()",
-                      "together->body.reset()", "together->others.Forget()",
+                      "together->DropBody()", "together->others.Forget()",
                       "gameSession.EndVisit()")
-        self.assertIn("visit().before_release = release_visited_world", self.main)
+        self.assertIn("config.before_release = release_visited_world", self.main)
         shutdown = self.main[self.main.index('trace_shutdown("world_readers_drained")'):]
-        self.in_order(shutdown, "release_visited_world()", "together->play.Shutdown()",
+        self.in_order(shutdown, "release_visited_world()", "together->Shutdown()",
                       "together.reset()", 'trace_shutdown("world_save_started")')
 
     def test_the_own_world_is_not_saved_after_it_was_cleared(self):
@@ -78,7 +78,7 @@ class PlayTogetherWiring(unittest.TestCase):
     def test_quitting_a_visit_does_not_save_it(self):
         visit = between(self.main, 'act == "quit" && gameSession.visiting()',
                         'else if (act == "quit")')
-        self.assertIn("play.Leave()", visit)
+        self.assertIn("together->Leave()", visit)
         self.assertNotIn("Save", visit)
 
 

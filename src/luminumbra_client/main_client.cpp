@@ -4259,7 +4259,7 @@ int main(int argc, char* argv[]) {
                     SetGamePaused(window, false);
                 } else if (act == "quit" && gameSession.visiting()) {
                     // The host keeps the world. update_visit shows the menu.
-                    together->play.Leave();
+                    together->Leave();
                     SetGamePaused(window, false);
                 } else if (act == "quit") {
                     if (!session_persistence_allowed())
@@ -5148,7 +5148,7 @@ int main(int argc, char* argv[]) {
         g_localPlayer.reset();
         std::string error; // No body yet: the next frame asks again.
         g_localPlayer =
-            LocalBodySession::CreateRemote(*gameSession, *g_camera, *together->body, error);
+            LocalBodySession::CreateRemote(*gameSession, *g_camera, *together->body(), error);
         if (g_localPlayer)
             bind_local_player();
     };
@@ -5713,7 +5713,7 @@ int main(int argc, char* argv[]) {
         prepare_world_entry();
         renderPipeline.cancel_waterfall_adoption();
         release_player_controller();
-        together->body.reset();
+        together->DropBody();
         together->others.Forget();
         trace_events = {};
         renderPipeline.UpdateGroundTraces(trace_events.mirror);
@@ -5732,9 +5732,8 @@ int main(int argc, char* argv[]) {
         entry_save_allowed = false;
         if (auto* world = gameSession->GetWorldSystem())
             world->clear_world(gameSession->GetPhysicsSystem());
-        auto& visit = together->play.visit();
-        together->body = std::make_unique<Luminumbra::Client::GuestBody>(*visit.guest());
-        gameSession.Visit(*visit.world()->Session());
+        together->TakeBody();
+        gameSession.Visit(*together->world());
         finish_world_entry(true);
         entry_water_prepared = true; // The host's water arrived with the world.
         SetGameState(window, gameStateManager, GameState::WORLD_LOADING);
@@ -5744,12 +5743,8 @@ int main(int argc, char* argv[]) {
         using Luminumbra::Client::VisitScreen;
         if (!together)
             return;
-        auto& play = together->play;
-        play.Poll();
-        const bool menu_is_free =
-            gameStateManager.GetCurrentState() == GameState::MAIN_MENU && !world_entry.active();
-        const auto next = Luminumbra::Client::NextVisitScreen(
-            together->screen, play.stage(), play.visit().world() != nullptr, menu_is_free);
+        const auto next = together->Poll(
+            gameStateManager.GetCurrentState() == GameState::MAIN_MENU && !world_entry.active());
         if (next == VisitScreen::World && !gameSession.visiting()) {
             together->screen = next;
             enter_visited_world();
@@ -5759,20 +5754,17 @@ int main(int argc, char* argv[]) {
             SetGamePaused(window, false);
             SetGameState(window, gameStateManager, GameState::MAIN_MENU);
             // The page says why the visit ended, or that the world is still being saved.
-            g_uiManager->RequestLoadDocument(Luminumbra::Client::PlayTogetherMenu::kPage);
+            g_uiManager->RequestLoadDocument(Luminumbra::Client::VisitClient::Page());
         }
-        if (together->screen == VisitScreen::None && !play.Busy())
-            play.visit().Clear();
-        together->menu.Update();
+        together->Finish();
         if (const auto message = together->LinkMessage(std::chrono::steady_clock::now());
             !message.empty())
             g_uiManager->ShowMessage(message);
     };
     const auto draw_visit_loading = [&] {
         const auto activity = gameSession.visiting() ? std::string("Preparing world presentation")
-                                                     : together->play.Activity();
-        const float progress =
-            gameSession.visiting() ? 0.95f : together->play.progress().value_or(0.0f);
+                                                     : together->Activity();
+        const float progress = gameSession.visiting() ? 0.95f : together->progress().value_or(0.0f);
         Luminumbra::Client::DrawLoadingOverlay(activity, progress, 0, 1, "Hosted world");
         bool leave = glfwGetKey(window, GLFW_KEY_ESCAPE) == GLFW_PRESS;
         if (g_app.overlay.imgui_enabled) {
@@ -5785,23 +5777,21 @@ int main(int argc, char* argv[]) {
         }
         // The player's place stays, so that they can come back.
         if (leave)
-            together->play.Cancel();
+            together->Cancel();
     };
     if (g_uiManager && !scenario_config.active() && !benchmark_v4 && !g_app.capture.automated() &&
-        Luminumbra::Client::PlayTogetherSwitchedOn()) {
-        Luminumbra::Client::PlayTogetherConfig config;
-        config.world.root_path = root_path_str;
-        config.world.packages_path = path_options.packages;
+        Luminumbra::Client::VisitClient::SwitchedOn()) {
+        Luminumbra::Client::VisitClientConfig config;
+        config.root_path = root_path_str;
+        config.packages_path = path_options.packages;
         config.directory = gameSession->GetSaveRootPath() / "multiplayer";
+        config.before_release = release_visited_world;
         together = std::make_unique<Luminumbra::Client::VisitClient>(
             std::move(config),
             serverBrowser,
             *g_uiManager,
             Luminumbra::Client::ClientDiscoveryIdentity(
                 gameSession->SystemConfigIdentity(Luminumbra::world::WorldCalendar{})));
-        together->play.visit().before_release = release_visited_world;
-        if (std::string error; !together->others.Prepare(together->figures.path, error))
-            LUMINUMBRA_CORE_WARN("Other players stay invisible: {}", error);
     }
     while (!glfwWindowShouldClose(window)) {
         // Cover event polling, scenario driving and nested sweep renders. Scope
@@ -6532,7 +6522,7 @@ int main(int argc, char* argv[]) {
                         // The preload draw is never presented as an in-game frame.
                         window_host.clear();
                         // A returning player is not at the spawn point.
-                        if (const auto* body = together->body->Body())
+                        if (const auto* body = together->body()->Body())
                             g_camera->Position = glm::vec3(body->ledger.state().position_mm[0],
                                                            body->ledger.state().position_mm[1],
                                                            body->ledger.state().position_mm[2]) /
@@ -6623,7 +6613,7 @@ int main(int argc, char* argv[]) {
                     follow_visiting_player();
                     if (g_localPlayer)
                         g_localPlayer->Present(deltaTime);
-                    const auto* own = together->body->Body();
+                    const auto* own = together->body()->Body();
                     together->others.Update(
                         gameSession.scene(),
                         gameSession->BodyRoster(),
@@ -9856,7 +9846,7 @@ int main(int argc, char* argv[]) {
     if (together) {
         together->screen = Luminumbra::Client::VisitScreen::None;
         release_visited_world();
-        together->play.Shutdown();
+        together->Shutdown();
         together.reset();
     }
 

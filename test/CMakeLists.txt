@@ -744,6 +744,7 @@ add_executable(session_visit_test
     ../src/luminumbra_client/session/SessionCredentials.cpp
     ../src/luminumbra_client/session/SessionVisit.cpp
     ../src/luminumbra_client/session/PlayTogether.cpp
+    ../src/luminumbra_client/session/VisitScreen.cpp
 )
 target_include_directories(session_visit_test PRIVATE ../src ../src/luminumbra_common)
 target_compile_definitions(session_visit_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
