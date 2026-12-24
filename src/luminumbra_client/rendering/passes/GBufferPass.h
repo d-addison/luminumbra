@@ -114,6 +114,23 @@ public:
         return m_bodyCaster != nullptr;
     }
     void draw_shadow_casters(const glm::mat4& light_space);
+    // Animated animals share the tree caster range and cascades. Each caster is one
+    // skinned draw per near cascade, so the nearest animals win a small fixed budget.
+    static constexpr std::size_t kCreatureCasterBudget = 32;
+    // Replaces last frame's selection. Resident meshes only; an empty selection when
+    // disabled, during replay, or when no animal is near.
+    void prepare_creature_casters(const RenderContext& ctx, entt::registry& registry, bool enabled);
+    bool has_creature_casters() const {
+        return !m_creatureCasters.empty();
+    }
+    std::size_t creature_caster_count() const {
+        return m_creatureCasters.size();
+    }
+    // Returns the number of animals submitted to this light view.
+    std::size_t draw_creature_casters(const glm::mat4& light_space, const glm::vec4 (&planes)[6]);
+    const std::unique_ptr<Shader>& skinned_caster_shader() const {
+        return m_bodyShader;
+    }
     struct ShadowCasterWork {
         std::size_t candidate_visits = 0; // BVH nodes, including internal nodes and refused leaves
         std::size_t submitted_instances = 0;
@@ -338,6 +355,16 @@ private:
     glm::vec4 m_bodyMorphWeights{0.0f};
     std::size_t m_bodyCasterLevel = 0;
     std::unique_ptr<Shader> m_bodyShader;
+    struct CreatureCaster {
+        const Mesh* mesh = nullptr;
+        std::size_t level = 0;
+        glm::mat4 model{1.0f};
+        glm::vec4 morph{0.0f};
+        // Owned by the animation component; valid for the frame that selected it.
+        std::span<const float> palette;
+        float distance = 0.0f;
+    };
+    std::vector<CreatureCaster> m_creatureCasters;
 
     // Cached static-prop instance data. Model matrix, surface and base-mesh hash
     // are rebuilt on relevant component signals instead of for ALL ~84k instances every frame

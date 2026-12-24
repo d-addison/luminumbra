@@ -8285,6 +8285,13 @@ class PassCallerStateContract(unittest.TestCase):
             self.assertNotIn("request_mesh(", body)
         stage = block(pipeline, "void RenderPipeline::execute_stage_shadow(")
         self.assertLess(stage.index("prepare_shadow_casters("), stage.index("m_shadow_pass->execute("))
+        # Animals use the same pass, preset gate and near cascades.
+        creatures = stage.index("prepare_creature_casters(")
+        self.assertLess(creatures, stage.index("m_shadow_pass->execute("))
+        self.assertIn("m_shadow_pass->tree_casters_enabled()", stage[creatures:creatures + 300])
+        self.assertIn("shadow_input.creature_casters = m_gbuffer_pass.get();", stage)
+        self.assertIn("m_gbuffer_pass->init_skinned_mesh(m_root_path, true);",
+                      block(pipeline, "bool RenderPipeline::startup("))
         native = read(ROOT / "test/rendering/pass_context_test.cpp")
         for name in ("ShadowCasterReloadInvalidatesOnlySuccessfulCasterSwaps",
                      "ShadowTreeCasterContentOrderWinsAcrossDenseForestPermutations",
