@@ -3869,6 +3869,13 @@ target_compile_definitions(hearths_test PRIVATE
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 luminumbra_configure_first_party_target(hearths_test)
 
+add_executable(body_needs_test common/BodyNeeds_test.cpp)
+target_include_directories(body_needs_test PRIVATE ../src ../src/luminumbra_common ../include)
+target_link_libraries(body_needs_test PRIVATE gtest_main luminumbra_common)
+target_compile_definitions(body_needs_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+luminumbra_configure_first_party_target(body_needs_test)
+
 add_executable(hearth_use_test
     client/hearth_use_test.cpp
     ../src/luminumbra_client/app/HearthUse.cpp)
@@ -4263,6 +4270,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     explored_area_record_test
     module_components_test
     hearths_test
+    body_needs_test
     hearth_use_test
     hearth_look_test
     declared_component_test

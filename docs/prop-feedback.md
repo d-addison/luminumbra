@@ -103,13 +103,14 @@ a world that holds a hearth instead of continuing it differently.
 Hearths burn once per tick under the rain and the ground wind above them.
 Whether the rain is heavy depends on sustained rain alone: the regional front
 or a weather schedule. Storm cells last seconds, so they add to the rain but
-cannot make light rain heavy. Snow does not count. Ticks that were skipped pass under the weather each hearth last had, and
-only the newest tick uses the new sample. The host decides how open the sky is;
-the engine does not measure roofs.
+cannot make light rain heavy. Snow does not count. Ticks that were skipped pass
+under the weather each hearth last had, and only the newest tick uses the new
+sample. The host says how open the sky is, or lets `PlaceMeasured` find out once
+from the collision above. Nothing measures again if a roof is built later.
 
 | Command | Effect |
 | --- | --- |
-| `hearth.place x y z [sky_open] [logs]` | Adds a hearth, open to the sky and with six logs unless given |
+| `hearth.place x y z [sky_open] [logs]` | Adds a hearth. Without `sky_open` the collision above decides; six logs unless given |
 | `hearth.add id`, `hearth.take id` | Moves a log between the pile and the bed |
 | `hearth.light id`, `hearth.put_out id` | Lights the fire or puts it out |
 | `hearth.remove id` | Removes the hearth and its wood |
@@ -117,6 +118,37 @@ the engine does not measure roofs.
 Commands run at the next tick in order, so the second player to reach for the
 last log is refused. Session commands do not name the player, so the simulation
 does not check who stands beside the hearth. Run `hearths_test`.
+
+### Warmth, wetness and food
+
+`world/BodyNeeds.h` keeps three values for each avatar body. It is a session
+module like the hearths and registers after them, in the same three hosts. The
+required component `game.body_needs` holds them, so a world in which a body has
+moved cannot continue in a build without this module or with another version.
+
+- **Wetness** rises in rain, scaled by the open sky, and in water, up to the
+  depth of the water. It falls slowly in dry air and quickly beside a fire.
+- **Warmth** settles at a level that wetness lowers. A fire lifts that level and
+  speeds up the recovery.
+- **Food** falls from full to empty in about three hours. `Eat` puts it back.
+
+A fire works within three metres, fully up to one, and in proportion to its heat.
+Only the strongest fire counts, and the static world between it and the body
+blocks it. `PhysicsSystem::sky_open_milli` measures the open sky with five upward
+rays twice a second for each body. Rays ignore creatures and other people.
+
+The lowest of warmth, dryness and food decides the effect. Below a half, stamina
+returns more slowly. Below a quarter, the body also walks more slowly. Both have a
+floor, and nothing here ever hurts. All numbers are in `BodyNeedsTuning`.
+`GameSession::SetBodyCondition` applies the effect to bodies with the composed
+modules. A host that predicts its own body must set the same condition.
+
+| Command | Effect |
+| --- | --- |
+| `needs.eat body amount` | Feeds a body; `1` is a full meal |
+| `needs.set body warmth wetness food` | Sets the three values, each 0 to 1 |
+
+The local player is body 1. Run `body_needs_test`.
 
 ## Presentation
 

@@ -130,6 +130,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "luminumbra_common/systems/WaterSystem.h"
 #include "luminumbra_common/systems/WeatherSystem.h"
 #include "luminumbra_common/systems/WindFieldSystem.h"
+#include "luminumbra_common/world/BodyNeeds.h"
 #include "luminumbra_common/world/FarLodStore.h"
 #include "luminumbra_common/world/GameSession.h"
 #include "luminumbra_common/world/Hearths.h"
@@ -2605,6 +2606,7 @@ int main(int argc, char* argv[]) {
     // The session calls into the packages until it ends, so they are destroyed after it.
     Luminumbra::world::ScriptPackages script_packages;
     Luminumbra::world::Hearths hearths;
+    Luminumbra::world::BodyNeedsModule body_needs(hearths);
     g_app.hud.game->hearths = &hearths;
     if (!g_app.components.Register(
             {.component = std::string(Luminumbra::world::Hearths::kComponent),
@@ -2784,6 +2786,7 @@ int main(int argc, char* argv[]) {
         if (std::string package_error;
             !gameSession->SetGamePackage(game_package, package_error) ||
             !hearths.Register(*gameSession, package_error) ||
+            !body_needs.Register(*gameSession, package_error) ||
             !Luminumbra::world::LoadScriptPackages(
                 *gameSession, path_options.packages, script_packages, package_error)) {
             return refuse_verdict_run(package_error);
