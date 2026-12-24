@@ -17,6 +17,9 @@ struct StaticModelTex {
     int surfaceLayer = -1; // linear occlusion, roughness, metallic
     bool alphaTest = false;
     bool doubleSided = false;
+    // Seen from behind, a leaf card turns its normal to the viewer. A bush does not: its
+    // normals are those of its round body, and turned over they point into the ground.
+    bool flipBackNormals = true;
     float metallicFactor = 1.0f;
     std::string physicalMaterial;
     bool retentionMask = false;

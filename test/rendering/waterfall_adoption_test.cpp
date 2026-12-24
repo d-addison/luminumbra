@@ -49,6 +49,16 @@ TEST(WaterfallSheetDefects, MeasuredFloatingMissingDryAndSupportedSheets) {
               static_cast<WaterfallSheetDefects>(WATERFALL_NOT_DRAWN | WATERFALL_SHEET_FLOATING));
 }
 
+// A river that has filled its step shows no fall, so no droplets may hang over it.
+TEST(WaterfallSheetDefects, NoSprayWhereTheWaterHasLevelledOutOrIsFarAway) {
+    using Luminumbra::Rendering::WaterfallPass;
+    EXPECT_FLOAT_EQ(WaterfallPass::VisibleFallFactor(4.f, 40.f, 36.f), 1.f);
+    EXPECT_FLOAT_EQ(WaterfallPass::VisibleFallFactor(4.f, 40.f, 39.9f), 0.f);
+    EXPECT_FLOAT_EQ(WaterfallPass::VisibleFallFactor(4.f, 39.f, 40.f), 0.f);
+    EXPECT_FLOAT_EQ(WaterfallPass::SprayDistanceFactor(20.f), 1.f);
+    EXPECT_FLOAT_EQ(WaterfallPass::SprayDistanceFactor(200.f), 0.f);
+}
+
 TEST(WaterfallAdoption, GeneratedResidentRiverCrestExceedsLiveWaterDrawThreshold) {
     auto params = Luminumbra::Test::SyntheticTerrainParams();
     params.height_offset = 200.0f;

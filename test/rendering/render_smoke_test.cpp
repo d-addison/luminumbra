@@ -6369,7 +6369,7 @@ TEST(RenderSmokeTest, DistantWaterStillUsesOpaqueTerrainDepthAndRejectsDryGround
     probe.texture(3, {glm::vec4(0.5f, 0.5f, 0.0f, 0.0f)});
     probe.texture(4, {glm::vec4(0.0f)});
     probe.texture(5, {glm::vec4(0.0f)});
-    const auto projection =
+    auto projection =
         Luminumbra::Rendering::ReversedZPerspective(glm::radians(60.0f), 1.0f, 0.1f, 3200.0f);
     auto view = glm::lookAt(glm::vec3(0, 1200, 0), glm::vec3(0), glm::vec3(0, 0, -1));
     const auto model = glm::scale(
@@ -6388,8 +6388,8 @@ TEST(RenderSmokeTest, DistantWaterStillUsesOpaqueTerrainDepthAndRejectsDryGround
     glUniform3f(glGetUniformLocation(program, "u_sun_direction"), 0, -1, 0);
     glUniform3f(glGetUniformLocation(program, "u_sun_color"), 1, 1, 1);
     glUniform3f(glGetUniformLocation(program, "u_sky_color"), 0.4f, 0.6f, 0.9f);
-    glUniform3f(glGetUniformLocation(program, "u_shallow_color"), 0.3f, 0.8f, 0.7f);
-    glUniform3f(glGetUniformLocation(program, "u_deep_color"), 0.02f, 0.18f, 0.34f);
+    glUniform3f(glGetUniformLocation(program, "u_shallow_color"), 0.10f, 0.40f, 0.38f);
+    glUniform3f(glGetUniformLocation(program, "u_deep_color"), 0.02f, 0.15f, 0.25f);
     glUniform1f(glGetUniformLocation(program, "u_water_depth_scaler"), 0.2f);
     glUniform1f(glGetUniformLocation(program, "u_reflection_power"), 0.7f);
     const auto bed = [&](float height) {
@@ -6518,8 +6518,70 @@ TEST(RenderSmokeTest, DistantWaterStillUsesOpaqueTerrainDepthAndRejectsDryGround
     EXPECT_GT(open, .9f);
     EXPECT_NEAR(thin, open * .5f, .02f);
     EXPECT_LT(film, .01f) << "a thin film paints a slab over the ground";
+
+    // The underwater tint enters with depth. Switched on at one metre, it drew that depth
+    // line down the river at dusk.
+    glUniform3f(glGetUniformLocation(program, "u_incident_light"), .15f, .15f, .15f);
+    probe.texture(5, {glm::vec4(5.f, 28.f, 48.f, 255.f) / 255.f});
+    const auto above_line = bed(-.98f), below_line = bed(-1.02f);
+    RecordProperty("one_metre_step", std::to_string(below_line.b - above_line.b));
+    EXPECT_LT(std::abs(below_line.b - above_line.b), .008f) << "a border runs along the river";
+    probe.texture(5, {glm::vec4(0.0f)});
+    glUniform3fv(glGetUniformLocation(program, "u_incident_light"), 1, &full[0]);
+
+    // Along the river, 70 to 400 m away and seen from 15 m up: ripples too small to resolve
+    // must not leave dark lines. The camera lies on its side, so the row of pixels runs
+    // from far to near.
+    projection = Luminumbra::Rendering::ReversedZPerspective(glm::radians(10.f), 1.f, .1f, 3200.f);
+    view = glm::lookAt(glm::vec3(0, 15, 0), glm::vec3(0, 0, -120), glm::vec3(1, 0, 0));
+    matrix("u_view", view);
+    matrix("u_projection", projection);
+    matrix("u_inverse_view", glm::inverse(view));
+    matrix("u_inverse_projection", glm::inverse(projection));
+    matrix("u_view_projection", projection * view);
+    glUniform3f(glGetUniformLocation(program, "u_camera_pos"), 0, 15, 0);
+    glUniform3f(glGetUniformLocation(program, "u_sun_color"), 0, 0, 0);
+    probe.texture(1, {glm::vec4(.0002f)}); // the bed lies far behind the water
+    float widest = 0;
+    for (const float time : {0.f, 1.3f, 2.9f, 4.7f}) {
+        glUniform1f(glGetUniformLocation(program, "u_time"), time);
+        glClear(GL_COLOR_BUFFER_BIT);
+        const auto pixels = probe.draw();
+        for (std::size_t i = 1; i < 32; ++i) {
+            ASSERT_GT(pixels[i].a, 0.f);
+            widest = std::max(widest, std::abs(pixels[i].g - pixels[i - 1].g) / pixels[i].g);
+        }
+    }
+    RecordProperty("ripple_line_contrast", std::to_string(widest));
+    EXPECT_LT(widest, .12f) << "far ripples alias into dark stripes";
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
     glDeleteProgram(program);
+}
+
+// The live river hands over to the far sheet, which the lighting pass shades. Any
+// difference between the two is a seam across the river.
+TEST(RenderSmokeTest, TheFarSheetHasTheColourOfTheLiveWater) {
+    const auto text = [](const char* name) {
+        std::ifstream in(std::string(LUMINUMBRA_SOURCE_ROOT) + "/res/shaders/" + name);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    const auto shared = [](const std::string& source) {
+        const auto from = source.find("// --- Distant water,");
+        const auto to = source.find("// --- end of distant water ---");
+        return from == std::string::npos || to == std::string::npos
+                   ? std::string()
+                   : source.substr(from, to - from);
+    };
+    const auto live = text("water.frag"), far = text("lighting_pass.frag");
+    ASSERT_FALSE(shared(live).empty());
+    EXPECT_EQ(shared(live), shared(far));
+    std::ifstream in(std::string(LUMINUMBRA_SOURCE_ROOT) +
+                     "/src/luminumbra_client/rendering/passes/WaterPass.cpp");
+    const std::string pass(std::istreambuf_iterator<char>(in), {});
+    for (const char* color : {"vec3(0.10, 0.40, 0.38)", "vec3(0.02, 0.15, 0.25)"}) {
+        EXPECT_NE(far.find(color), std::string::npos) << color;
+        EXPECT_NE(pass.find(color), std::string::npos) << color;
+    }
 }
 
 TEST(RenderSmokeTest, AerialHazeContinuesAcrossDistantTerrainAndLeavesOnlySkyClear) {

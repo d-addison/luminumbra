@@ -69,6 +69,11 @@ uniform vec3 u_aetherPolarityColorNeg = vec3(0.45, 0.30, 0.85); // Umbra pole
 // is byte-identical; >0 blends UP-FACING surfaces toward snow white + full rough.
 uniform float u_snowCover = 0.0;
 
+// The colours WaterPass gives the live surface.
+const vec3 WATER_SHALLOW = vec3(0.10, 0.40, 0.38);
+const vec3 WATER_DEEP = vec3(0.02, 0.15, 0.25);
+const float WATER_REFLECTION = 0.7;
+
 // G-Buffer decoding functions
 vec2 octWrap(vec2 v) {
     return (1.0 - abs(v.yx)) * (step(0.0, v.xy) * 2.0 - 1.0);
@@ -101,6 +106,8 @@ uniform vec3 u_viewPos;
 uniform int u_orthographic;
 uniform mat4 u_inverseView;
 uniform vec3 u_skyAmbientColor;
+uniform vec3 u_waterSky = vec3(0.45, 0.68, 0.95); // water.frag u_sky_color
+uniform vec3 u_waterLight = vec3(1.0);            // water.frag u_incident_light
 struct SunLight {
     vec3 direction;
     vec3 color;
@@ -838,6 +845,41 @@ float computeSkyVisibility(vec3 viewPosFrag, vec3 viewNrm) {
     return mix(1.0, u_caveAmbientFloor, clamp(occluded, 0.0, 1.0));
 }
 
+// --- Distant water, the same text in water.frag and lighting_pass.frag. The live
+// surface settles into this colour before it hands over to the far sheet. ---
+float water_daylight(vec3 sky, vec3 sun_travel) {
+    float sky_light = smoothstep(0.06, 0.45, dot(sky, vec3(0.2126, 0.7152, 0.0722)));
+    float sun_height = smoothstep(-0.15, 0.25, -sun_travel.y);
+    return clamp(max(sky_light, sun_height), 0.0, 1.0);
+}
+// What a facet reflects once its ray misses the scene. A low ray meets the far bank
+// and the horizon haze, a high one the open sky. A low sun warms the haze on its side.
+vec3 water_miss_color(vec3 deep_fill, vec3 sky, vec3 ray, vec3 sun_travel, vec3 sun_color) {
+    float up = clamp(ray.y, 0.0, 1.0);
+    float low_sun = 1.0 - smoothstep(0.08, 0.45, abs(sun_travel.y));
+    float toward_sun = 0.5 - 0.5 * dot(ray.xz, sun_travel.xz);
+    vec3 haze = vec3(dot(sky, vec3(0.2126, 0.7152, 0.0722)) * 1.2) +
+                sun_color * low_sun * mix(0.3, 1.1, toward_sun * toward_sun);
+    vec3 above = mix(haze, sky, smoothstep(0.0, 1.0, up));
+    return mix(deep_fill, above, mix(0.45, 1.0, smoothstep(0.0, 0.5, up)));
+}
+float water_fresnel(float facing) {
+    return mix(0.08, 0.95, pow(1.0 - clamp(facing, 0.0, 1.0), 3.0));
+}
+vec3 distant_water(vec3 to_eye, vec3 sun_travel, vec3 sun_color, vec3 sky, vec3 light,
+                   vec3 shallow_color, vec3 deep_color, float reflection_power) {
+    vec3 body = mix(shallow_color, deep_color, 0.6) * light;
+    float fresnel = water_fresnel(abs(to_eye.y));
+    vec3 half_sum = to_eye - sun_travel;
+    float glint = dot(half_sum, half_sum) < 1e-6
+                      ? 0.0
+                      : pow(max(normalize(half_sum).y, 0.0), 64.0);
+    vec3 ray = vec3(-to_eye.x, abs(to_eye.y), -to_eye.z);
+    vec3 mirrored = water_miss_color(deep_color * light, sky, ray, sun_travel, sun_color);
+    return mix(body, mirrored * reflection_power, fresnel) + sun_color * glint * fresnel * 2.0;
+}
+// --- end of distant water ---
+
 void main() {
 #ifdef LUMIN_DIAG_CONTRIBUTIONS
     {
@@ -1261,6 +1303,14 @@ void main() {
     ambientSpecular *= specularOcclusion(NdotV_amb, ao, Roughness);
     vec3 ambient = (ambientDiffuse * ao + ambientSpecular) * skyVis;
     ambient *= u_ambientLook;
+    if (MaterialID == 200u) {
+        // The far sheet continues the live water, so it takes that shading whole.
+        vec3 light = min(vec3(mix(0.06, 1.0, water_daylight(u_waterSky, u_sun.direction))),
+                         u_waterLight);
+        Lo = vec3(0.0);
+        ambient = distant_water(V, u_sun.direction, u_sun.color, u_waterSky, light,
+                                WATER_SHALLOW, WATER_DEEP, WATER_REFLECTION);
+    }
 
     // EMISSIVE GAMEPLAY MARKERS: PlantProcgenPass beacons (creatures/foragers/food/
     // nest/crystals) pack a per-fragment emissive strength into gNormalMaterial.b

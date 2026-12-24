@@ -857,8 +857,40 @@ u32 FallbackTransitionMaterial(const Chunk& chunk, TerrainTransitionFace face) {
     return static_cast<u32>(MaterialType::Stone);
 }
 
+struct FaceSurface {
+    float height = 0.0f; // chunk-local
+    bool crosses = false;
+};
+
+// The highest place where solid ground ends below air in one column of a chunk face.
+// A column without one continues the surface of the chunk above or below.
+std::optional<FaceSurface>
+FaceSurfaceAt(const Chunk& chunk, TerrainTransitionFace face, int major, int step) {
+    float above = 0.0f;
+    if (!ReadTransitionFaceTerrainDensity(chunk, face, major, CHUNK_SIZE_Y, above))
+        return std::nullopt;
+    const auto reach = static_cast<float>(step);
+    if (above < 0.0f)
+        return FaceSurface{static_cast<float>(CHUNK_SIZE_Y) + std::min(-above, reach), false};
+    for (int y = CHUNK_SIZE_Y - 1; y >= 0; --y) {
+        float below = 0.0f;
+        if (!ReadTransitionFaceTerrainDensity(chunk, face, major, y, below))
+            return std::nullopt;
+        if (below < 0.0f) {
+            const float part = -below / (above - below);
+            return FaceSurface{static_cast<float>(y) + part, true};
+        }
+        above = below;
+    }
+    return FaceSurface{-std::min(above, reach), false};
+}
+
+// A face the mesh does not reach still needs its seam closed where the ground passes
+// through it. The strip hangs from the ground like an edge skirt does: whole lattice
+// cells stood up to a step above the surface as upright slabs.
 void AppendFallbackFacePatches(Chunk& chunk,
                                int step,
+                               float skirt_depth,
                                TerrainTransitionFace face,
                                TerrainTransitionSkirtStats& stats) {
     constexpr std::size_t kFullLatticeCount =
@@ -873,69 +905,32 @@ void AppendFallbackFacePatches(Chunk& chunk,
     const Vec3 face_normal = TransitionFaceNormal(face);
     const u32 material_id = FallbackTransitionMaterial(chunk, face);
     for (int major = 0; major + sample_step <= CHUNK_SIZE_X; major += sample_step) {
-        for (int y = 0; y + sample_step <= CHUNK_SIZE_Y; y += sample_step) {
-            float v00 = 0.0f;
-            float v10 = 0.0f;
-            float v01 = 0.0f;
-            float v11 = 0.0f;
-            if (!ReadTransitionFaceTerrainDensity(chunk, face, major, y, v00) ||
-                !ReadTransitionFaceTerrainDensity(chunk, face, major + sample_step, y, v10) ||
-                !ReadTransitionFaceTerrainDensity(chunk, face, major, y + sample_step, v01) ||
-                !ReadTransitionFaceTerrainDensity(
-                    chunk, face, major + sample_step, y + sample_step, v11)) {
-                continue;
-            }
-
-            const float min_density = std::min(std::min(v00, v10), std::min(v01, v11));
-            const float max_density = std::max(std::max(v00, v10), std::max(v01, v11));
-            const bool crosses_surface = min_density <= 0.0f && max_density >= 0.0f;
-            bool near_surface = std::abs(v00) <= 0.75f || std::abs(v10) <= 0.75f ||
-                                std::abs(v01) <= 0.75f || std::abs(v11) <= 0.75f;
-            for (int local_major = 0; local_major <= sample_step && !near_surface; ++local_major) {
-                for (int local_y = 0; local_y <= sample_step; ++local_y) {
-                    float sample = 0.0f;
-                    if (ReadTransitionFaceTerrainDensity(
-                            chunk, face, major + local_major, y + local_y, sample) &&
-                        std::abs(sample) <= 0.75f) {
-                        near_surface = true;
-                        break;
-                    }
-                }
-            }
-            if (!crosses_surface && !near_surface) {
-                continue;
-            }
-
-            const u32 base = static_cast<u32>(chunk.mesh_vertices.size());
-            chunk.mesh_vertices.push_back(
-                {TransitionFacePosition(face, major, y), face_normal, material_id});
-            chunk.mesh_vertices.push_back(
-                {TransitionFacePosition(face, major + sample_step, y), face_normal, material_id});
-            chunk.mesh_vertices.push_back(
-                {TransitionFacePosition(face, major + sample_step, y + sample_step),
-                 face_normal,
-                 material_id});
-            chunk.mesh_vertices.push_back(
-                {TransitionFacePosition(face, major, y + sample_step), face_normal, material_id});
-
-            const std::size_t index_count_before = chunk.mesh_indices.size();
-            const bool first = AppendOrientedTriangle(
-                chunk.mesh_indices, chunk.mesh_vertices, base, base + 1u, base + 2u, face_normal);
-            const bool second = AppendOrientedTriangle(
-                chunk.mesh_indices, chunk.mesh_vertices, base, base + 2u, base + 3u, face_normal);
-            if (!first && !second) {
-                chunk.mesh_vertices.pop_back();
-                chunk.mesh_vertices.pop_back();
-                chunk.mesh_vertices.pop_back();
-                chunk.mesh_vertices.pop_back();
-                continue;
-            }
-
-            ++stats.boundary_edges;
-            stats.vertices_added += 4u;
-            stats.indices_added += chunk.mesh_indices.size() - index_count_before;
-            stats.triangles_added += (first ? 1u : 0u) + (second ? 1u : 0u);
+        const auto left = FaceSurfaceAt(chunk, face, major, sample_step);
+        const auto right = FaceSurfaceAt(chunk, face, major + sample_step, sample_step);
+        if (!left || !right || (!left->crosses && !right->crosses)) {
+            continue;
         }
+
+        Vec3 a = TransitionFacePosition(face, major, 0);
+        Vec3 b = TransitionFacePosition(face, major + sample_step, 0);
+        a.y = left->height;
+        b.y = right->height;
+        const Vec3 drop(0.0f, -skirt_depth, 0.0f);
+        const u32 base = static_cast<u32>(chunk.mesh_vertices.size());
+        for (const Vec3& position : {a + drop, b + drop, b, a})
+            chunk.mesh_vertices.push_back({position, face_normal, material_id});
+
+        // The strip is skirt_depth tall and a step wide, so neither triangle is degenerate.
+        const std::size_t index_count_before = chunk.mesh_indices.size();
+        AppendOrientedTriangle(
+            chunk.mesh_indices, chunk.mesh_vertices, base, base + 1u, base + 2u, face_normal);
+        AppendOrientedTriangle(
+            chunk.mesh_indices, chunk.mesh_vertices, base, base + 2u, base + 3u, face_normal);
+        const std::size_t added = chunk.mesh_indices.size() - index_count_before;
+        ++stats.boundary_edges;
+        stats.vertices_added += 4u;
+        stats.indices_added += added;
+        stats.triangles_added += added / 3u;
     }
 }
 
@@ -2415,7 +2410,7 @@ AddBoundaryTransitionSkirts(Chunk& chunk, int step, TerrainTransitionFaceMask fa
 
     for (const TerrainTransitionFace face : kFaces) {
         if (HasFace(active_faces, face) && face_edges_added[TransitionFaceSlot(face)] == 0u) {
-            AppendFallbackFacePatches(chunk, step, face, stats);
+            AppendFallbackFacePatches(chunk, step, skirt_depth, face, stats);
         }
     }
 

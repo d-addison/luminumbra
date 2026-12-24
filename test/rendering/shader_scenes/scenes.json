@@ -149,7 +149,7 @@
     "res/shaders/grass_compact_prefix.comp": "efcb77ed4b0f514887b79883345b16e7485dbbb9317ce607db3344413b5a1203",
     "res/shaders/grass_scatter.comp": "a920ac3e87e7677098b67dab6beb81626319e16ab1f5bb9c352ac814e0b6ae52",
     "res/shaders/instanced_mesh.vert": "900a2c026837427f04854a3259561f000632836e7d872d462cca53d0d4b78773",
-    "res/shaders/lighting_pass.frag": "1bf5956b595656964e5cd38effe8b6641b1158f9e83288d589609c373991fe80",
+    "res/shaders/lighting_pass.frag": "e4d3875fe9077688f6df909672bd74a5412b5486d3b5ff69a51460a71e5b699a",
     "res/shaders/leaf_light.glsl": "cef1c25aa2ec737c29a88e23364f877225b6a6c09c03ff9d0980dcb780de1df4",
     "res/shaders/lod_fade.glsl": "06d5aaf3ef79bfc28b854ea42e6953fc4b63ca3abec6d7d1ec21ad20538cef59",
     "res/shaders/magical_particles.frag": "cfdc6107a3c47d93b2d5bcdd3935d21913903f246cbb7a6ec5420601d5c723c5",
@@ -221,7 +221,7 @@
     "res/shaders/froxel_inject.comp": "8579225e25e0fa6ad760d9ee92e77829609c9e5dd5b24e2f277eeb147a96752a",
     "res/shaders/skinned_mesh.vert": "5a7388cb3086a8fa9d06eb28288751e8d8b2d26b52765aa6c2c6dd30ed12c512",
     "res/shaders/shadow_map.vert": "f9a9a017950dd91b25966945b77ceb6fe5fe79fad1d17c4f06d9bf8703e30fe3",
-    "res/shaders/water.frag": "e8e53e03e9ffd39ad6f8b0c94b04640a6e372134a9904d75c45a851fba7f3343",
+    "res/shaders/water.frag": "214fade13ccb8f91fb6dbe17c73c761a98dd826393ab409b1610cd3c6d4fdf03",
     "res/shaders/volumetric_lighting.frag": "b1bb6eede60b8de16974a0223f97588d977e93e35472fc50383f8ce3ac0aaeb3"
   },
   "schema": 3,
