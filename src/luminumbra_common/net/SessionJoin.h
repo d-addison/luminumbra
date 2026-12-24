@@ -115,6 +115,8 @@ struct SessionJoinHostConfig {
     // With a secret the members can be saved and return to a later host with the same one.
     std::optional<SessionCredential> secret = std::nullopt;
     SessionSavedMembers saved = {};
+    // Told to anybody who asks. It is what discovery announces too.
+    SessionWorldInfo world = {};
 };
 
 struct SessionJoinStatus {
@@ -238,6 +240,8 @@ private:
     void Refuse(std::shared_ptr<ILockstepTransport> link,
                 SessionJoinRefusal reason,
                 std::string_view detail = {});
+    // Sends a last frame and gives the peer time to read it.
+    void Finish(std::shared_ptr<ILockstepTransport> link, const SessionFrame& frame);
     // Ends the membership. Lose only ends the connection of a player with an avatar.
     void Drop(Member& member, SessionJoinRefusal reason);
     void Lose(Member& member, SessionJoinRefusal reason);

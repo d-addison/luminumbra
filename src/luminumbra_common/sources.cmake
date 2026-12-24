@@ -129,6 +129,7 @@ set(COMMON_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/net/SessionJoinProtocol.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/SessionProof.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/SessionJoin.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/net/SessionWorldQuery.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/BodyCommands.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/BodyPrediction.cpp
     ${CMAKE_CURRENT_LIST_DIR}/replay/BodyTickRecord.cpp

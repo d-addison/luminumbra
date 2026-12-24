@@ -35,6 +35,7 @@ inline constexpr std::size_t kMaxJoinCheckpointBytes = 128u * 1024u * 1024u;
 inline constexpr std::size_t kMaxRefusalDetailBytes = 256;
 inline constexpr std::size_t kMaxSpawnBytes = 64;
 inline constexpr std::size_t kMaxSessionInputBytes = 256;
+inline constexpr std::size_t kMaxWorldPresetBytes = 64;
 inline constexpr std::size_t kMaxTickRecordBytes = 32u * 1024u;
 static_assert(kMaxSessionPlayers * (14 + kMaxSpawnBytes + 10 + kMaxSessionInputBytes) + 16 <=
               kMaxTickRecordBytes);
@@ -52,6 +53,8 @@ enum class SessionJoinTag : std::uint8_t {
     Leave = 0x28,
     Challenge = 0x29,
     Proof = 0x2A,
+    Ask = 0x2B,
+    World = 0x2C,
 };
 
 enum class SessionJoinRefusal : std::uint8_t {
@@ -101,6 +104,16 @@ struct SessionJoinRequest {
     // Last tick the player's own world completed, and its hash. Zero if there is none.
     std::uint64_t completed_tick = 0;
     std::uint64_t completed_hash = 0;
+};
+
+// The answer to Ask, for a player that has only an address. A player needs it to prepare the same
+// world before it joins. Both frames keep their layout in every version, so that two versions can
+// still name the difference.
+struct SessionWorldInfo {
+    std::uint16_t version = kSessionJoinVersion;
+    std::uint64_t seed = 0;
+    // Printable ASCII, 1 to kMaxWorldPresetBytes.
+    std::string preset;
 };
 
 struct SessionJoinAccept {
@@ -202,6 +215,9 @@ using SessionFrame = std::vector<std::uint8_t>;
 [[nodiscard]] SessionFrame EncodeSessionLeave();
 [[nodiscard]] SessionFrame EncodeSessionChallenge(const SessionNonce& nonce);
 [[nodiscard]] SessionFrame EncodeSessionProof(const SessionProof& proof);
+[[nodiscard]] SessionFrame EncodeSessionAsk();
+// Empty when the preset breaks its limit.
+[[nodiscard]] SessionFrame EncodeSessionWorld(const SessionWorldInfo& world);
 
 // The output is only meaningful when the decoder returns true.
 [[nodiscard]] bool DecodeSessionJoinRequest(std::span<const std::uint8_t> frame,
@@ -222,5 +238,7 @@ using SessionFrame = std::vector<std::uint8_t>;
 [[nodiscard]] bool DecodeSessionLeave(std::span<const std::uint8_t> frame);
 [[nodiscard]] bool DecodeSessionChallenge(std::span<const std::uint8_t> frame, SessionNonce& out);
 [[nodiscard]] bool DecodeSessionProof(std::span<const std::uint8_t> frame, SessionProof& out);
+[[nodiscard]] bool DecodeSessionAsk(std::span<const std::uint8_t> frame);
+[[nodiscard]] bool DecodeSessionWorld(std::span<const std::uint8_t> frame, SessionWorldInfo& out);
 
 } // namespace Luminumbra::Net

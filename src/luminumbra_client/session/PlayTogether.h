@@ -9,18 +9,17 @@
 #include "WorldCopy.h"
 
 #include "luminumbra_common/net/ServerBrowser.h"
+#include "luminumbra_common/net/SessionWorldQuery.h"
 #include "luminumbra_server/SessionHost.h"
 
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
-#include <functional>
 #include <future>
 #include <optional>
 #include <stop_token>
 #include <string>
 #include <string_view>
-#include <vector>
 
 namespace Luminumbra::Client {
 
@@ -54,9 +53,6 @@ enum class PlayStage {
     StoppingHost
 };
 
-// The rows of ServerBrowser, or a fixed list in a test.
-using ServerRows = std::function<const std::vector<Net::BrowserServer>&()>;
-
 class PlayTogether {
 public:
     using Clock = SessionVisit::Clock;
@@ -72,9 +68,9 @@ public:
     // Hosts a new copy of a single-player world. The player's own save stays as it is.
     bool HostCopy(const std::string& world_id);
     bool Join(const Net::BrowserServer& server);
-    // Joins once `rows` shows an answer from the address. The caller has the browser watch it.
-    bool
-    JoinAddress(std::string_view address, ServerRows rows, Clock::time_point now = Clock::now());
+    // Asks the host at the address for its world, then joins it. The host needs no discovery.
+    // The address is IPv4 numbers, with Server::kSessionPort when it names no port.
+    bool JoinAddress(std::string_view address);
     // The host no longer knows the player. Joins the same world as somebody new.
     bool JoinAsNewPlayer();
     [[nodiscard]] bool CanJoinAsNewPlayer() const;
@@ -135,7 +131,7 @@ private:
                     std::string remember_as = {});
     void PollCopy();
     void PollHost();
-    void PollAddress(Clock::time_point now);
+    void PollAddress();
     void PollVisit(Clock::time_point now);
 
     PlayTogetherConfig m_config;
@@ -147,13 +143,13 @@ private:
     // Valid from HostCopy until PollCopy has seen the result.
     std::future<WorldCopyResult> m_copy;
     std::stop_source m_copy_stop;
-    std::string m_asked;
-    ServerRows m_rows;
-    Clock::time_point m_ask_until{};
+    // The typed address, and the answer from JoinAddress until PollAddress has seen it.
+    Net::Ipv4Endpoint m_asked;
+    std::future<Net::WorldQueryResult> m_answer;
+    std::stop_source m_ask_stop;
     bool m_hosting = false;
     // The hosted world has not taken its own player yet.
     bool m_host_starting = false;
-    bool m_asking = false;
 };
 
 // Why `visit` failed, as a sentence for the player.

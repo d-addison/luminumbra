@@ -152,7 +152,6 @@ void PlayTogetherMenu::Close() {
     m_drawn.reset();
     m_catalog.Cancel();
     m_own_catalog.Cancel();
-    m_direct.clear();
     // The game may have started the browser for another screen.
     if (std::exchange(m_own_browser, false))
         m_browser.Stop();
@@ -185,15 +184,7 @@ void PlayTogetherMenu::JoinAddress() {
     auto* page = Page();
     if (!page || m_play.Busy())
         return;
-    const auto address = UI::ReadPlayTogetherField(*page, "together_address");
-    if (!m_play.JoinAddress(address, [this]() -> const std::vector<Net::BrowserServer>& {
-            return m_browser.Servers();
-        }))
-        return;
-    if (!m_direct.empty() && m_direct != address)
-        m_browser.RemoveDirect(m_direct);
-    m_direct = address;
-    (void)m_browser.AddDirect(address);
+    (void)m_play.JoinAddress(UI::ReadPlayTogetherField(*page, "together_address"));
 }
 
 void PlayTogetherMenu::HostNew() {

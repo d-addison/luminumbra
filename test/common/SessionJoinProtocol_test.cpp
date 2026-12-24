@@ -330,4 +330,30 @@ TEST(SessionJoinProtocolTest, TickRecordsAreOrderedAndBounded) {
     swapped[5 + 1 + 8 + 2 + 1] = 6;
     EXPECT_FALSE(DecodeSessionTick(swapped, out));
 }
+
+TEST(SessionJoinProtocol, AWorldIsAskedForAndDescribed) {
+    ExpectExact(EncodeSessionAsk(),
+                [](const SessionFrame& frame) { return DecodeSessionAsk(frame); });
+    const SessionWorldInfo world{.version = 7, .seed = 0x0102030405060708ull, .preset = "islands"};
+    const auto frame = EncodeSessionWorld(world);
+    SessionWorldInfo out;
+    ExpectExact(frame, [&](const SessionFrame& bytes) { return DecodeSessionWorld(bytes, out); });
+    ASSERT_TRUE(DecodeSessionWorld(frame, out));
+    EXPECT_EQ(out.version, world.version);
+    EXPECT_EQ(out.seed, world.seed);
+    EXPECT_EQ(out.preset, world.preset);
+
+    EXPECT_TRUE(EncodeSessionWorld({.preset = ""}).empty());
+    EXPECT_TRUE(EncodeSessionWorld({.preset = "a\nb"}).empty());
+    EXPECT_TRUE(EncodeSessionWorld({.preset = std::string(kMaxWorldPresetBytes + 1, 'a')}).empty());
+    // The same rules hold for bytes that this encoder never writes.
+    auto control = frame;
+    control.back() = 7;
+    EXPECT_FALSE(DecodeSessionWorld(control, out));
+    auto longer = EncodeSessionWorld({.preset = std::string(kMaxWorldPresetBytes, 'a')});
+    longer.push_back('a');
+    ++longer[1];
+    ++longer[5 + 2 + 8];
+    EXPECT_FALSE(DecodeSessionWorld(longer, out));
+}
 } // namespace

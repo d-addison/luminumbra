@@ -118,8 +118,11 @@ void SessionJoinHost::Refuse(std::shared_ptr<ILockstepTransport> link,
                              SessionJoinRefusal reason,
                              std::string_view detail) {
     m_lastRefusal = reason;
-    const bool sent =
-        link->IsPeerConnected() && link->SendFrame(EncodeSessionJoinRefuse(reason, detail));
+    Finish(std::move(link), EncodeSessionJoinRefuse(reason, detail));
+}
+
+void SessionJoinHost::Finish(std::shared_ptr<ILockstepTransport> link, const SessionFrame& frame) {
+    const bool sent = link->IsPeerConnected() && link->SendFrame(frame);
     if (sent && m_closing.size() < m_config.limits.connections)
         m_closing.push_back({std::move(link), m_completed, std::nullopt, {}});
     else
@@ -207,6 +210,13 @@ bool SessionJoinHost::Challenge(Connection& connection, const SessionFrame& fram
         if (!DecodeSessionProof(frame, proof))
             return refuse(SessionJoinRefusal::Protocol);
         Readmit(connection, *connection.request, proof);
+        return false;
+    }
+    if (PeekSessionJoinTag(frame) == SessionJoinTag::Ask) {
+        const auto world = EncodeSessionWorld(m_config.world);
+        if (connection.request || !DecodeSessionAsk(frame) || world.empty())
+            return refuse(SessionJoinRefusal::Protocol);
+        Finish(connection.link, world);
         return false;
     }
     SessionJoinRequest request;
@@ -419,6 +429,8 @@ bool SessionJoinHost::Handle(Member& member, const SessionFrame& frame, SessionJ
         case SessionJoinTag::Piece:
         case SessionJoinTag::Tick:
         case SessionJoinTag::Challenge:
+        case SessionJoinTag::Ask:
+        case SessionJoinTag::World:
             break;
     }
     return invalid();

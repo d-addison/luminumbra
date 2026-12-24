@@ -482,6 +482,31 @@ TEST_F(SessionJoinTest, IncompatiblePeersAreRefusedBeforeACheckpoint) {
     ExpectNoTrace();
 }
 
+TEST_F(SessionJoinTest, AskingForTheWorldTakesNoPlace) {
+    config.world = {.seed = 77, .preset = "islands"};
+    Start();
+    auto state = std::make_shared<LinkState>();
+    LinkEnd peer(state, 1);
+    ASSERT_TRUE(host->AddConnection(std::make_shared<LinkEnd>(state, 0)));
+    ASSERT_TRUE(peer.SendFrame(EncodeSessionAsk()));
+    ASSERT_TRUE(peer.SendFrame(EncodeSessionAsk()));
+    ASSERT_NO_FATAL_FAILURE(Steps(5));
+    std::vector<std::uint8_t> frame;
+    ASSERT_TRUE(peer.TryReceiveFrame(frame));
+    SessionWorldInfo world;
+    ASSERT_TRUE(DecodeSessionWorld(frame, world));
+    EXPECT_EQ(world.version, kSessionJoinVersion);
+    EXPECT_EQ(world.seed, 77u);
+    EXPECT_EQ(world.preset, "islands");
+    EXPECT_FALSE(peer.TryReceiveFrame(frame)) << "one answer per connection";
+    EXPECT_EQ(host->status().connections, 0u);
+    EXPECT_EQ(host->status().last_refusal, SessionJoinRefusal::None);
+    ASSERT_NO_FATAL_FAILURE(Steps(static_cast<int>(config.limits.close_ticks) + 1));
+    EXPECT_FALSE(peer.IsPeerConnected());
+    EXPECT_EQ(checkpoints, 0);
+    ExpectNoTrace();
+}
+
 // The join ends at every stage in turn. The world must look as if it never began.
 TEST_F(SessionJoinTest, InterruptedJoinsLeaveNothingBehind) {
     checkpoint_delay = 4;

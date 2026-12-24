@@ -700,7 +700,10 @@ has collision. Without those settings, no join class is constructed. In `luminum
 The graphical client can host and join worlds too, but its menu entry is off by default. Start
 the client with `LUMIN_PLAY_TOGETHER=1` to get **Play together** in the main menu. The page
 hosts a new world, one that was hosted before or a copy of a single-player world, and joins a world from the local network list
-or a typed address and port. A typed address must also answer server discovery.
+or a typed address and port. A typed address needs no discovery: the
+client asks the host itself for its world (`Ask` and `World` in `SessionJoinProtocol.h`), then
+joins. It takes IPv4 numbers on the local network, with port 24642 unless one is typed. Host names
+are not resolved.
 
 - A host runs its world in the same program and joins it through the same path as everybody
   else. Hosted worlds are saved in `multiplayer` under the save root, apart from single-player

@@ -55,6 +55,7 @@
                     <label for="together_address">Address</label>
                     <input type="text" id="together_address" class="form-control" maxlength="21" value=""/>
                     <button id="together_join_address" data-ui-action="together.join_address">Join address</button>
+                    <p class="text-secondary">Numbers only, for example 192.168.1.20. Add a port such as :24642 if the host uses another one.</p>
                 </div>
                 <h2>Host a world</h2>
                 <div class="form-group">

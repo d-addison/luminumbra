@@ -647,14 +647,30 @@ bool TcpTransport::Connect(const std::string& host, std::uint16_t port, int time
         Close();
         return false;
     }
-    (void)timeout_ms; // blocking connect for v1 (loopback/LAN); timeout via OS default
-    if (::connect(
-            static_cast<SOCKET>(m_socket), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+    const auto handle = static_cast<SOCKET>(m_socket);
+    u_long nonblock = 1;
+    if (::ioctlsocket(handle, FIONBIO, &nonblock) != 0) {
         Close();
         return false;
     }
-    u_long nonblock = 1;
-    ::ioctlsocket(static_cast<SOCKET>(m_socket), FIONBIO, &nonblock);
+    if (::connect(handle, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0)
+        return true;
+    if (::WSAGetLastError() != WSAEWOULDBLOCK) {
+        Close();
+        return false;
+    }
+    // Winsock reports a failed connect in the third set, not as writable.
+    fd_set connected;
+    fd_set failed;
+    FD_ZERO(&connected);
+    FD_ZERO(&failed);
+    FD_SET(handle, &connected);
+    FD_SET(handle, &failed);
+    const timeval timeout{timeout_ms / 1000, (timeout_ms % 1000) * 1000};
+    if (::select(0, nullptr, &connected, &failed, &timeout) <= 0 || !FD_ISSET(handle, &connected)) {
+        Close();
+        return false;
+    }
     return true;
 }
 

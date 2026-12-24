@@ -55,7 +55,9 @@ Net::SessionJoinHostConfig HostConfig(const GameSession& session,
             .completed_tick = session.GetSimulationTickCount(),
             .limits = limits,
             .secret = secret,
-            .saved = std::move(saved)};
+            .saved = std::move(saved),
+            .world = {.seed = std::strtoull(session.GetMetadata().seed.c_str(), nullptr, 10),
+                      .preset = session.GetMetadata().worldType}};
 }
 } // namespace
 

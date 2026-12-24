@@ -11,14 +11,27 @@ using namespace std::chrono_literals;
 using Refusal = Net::SessionJoinRefusal;
 using HostState = Server::SessionHostState;
 
-// The browser asks a typed address about once per second.
-constexpr auto kAddressPatience = 6s;
+constexpr auto kAddressPatience = 4s;
 constexpr const char* kLoopback = "127.0.0.1";
 
 std::string NumericSeed(const std::string& text) {
     if (text.empty())
         return std::to_string(std::random_device{}());
     return std::to_string(world::ResolveWorldSeed(text, world::kSeedConversionVersion));
+}
+
+// "192.168.1.20" and "192.168.1.20:24642", with spaces around it.
+std::optional<Net::Ipv4Endpoint> ParseTypedAddress(std::string_view text) {
+    const auto first = text.find_first_not_of(" \t");
+    if (first == std::string_view::npos)
+        return std::nullopt;
+    text = text.substr(first, text.find_last_not_of(" \t") - first + 1);
+    if (text.find(':') != std::string_view::npos)
+        return Net::ParseIpv4Endpoint(text);
+    const auto address = Net::ParseIpv4Address(text);
+    if (!address)
+        return std::nullopt;
+    return Net::Ipv4Endpoint{*address, Server::kSessionPort};
 }
 } // namespace
 
@@ -81,8 +94,9 @@ PlayTogether::PlayTogether(PlayTogetherConfig config)
     , m_visit(&m_credentials) {}
 
 PlayTogether::~PlayTogether() {
-    // The future waits for the copy.
+    // The futures wait for their work.
     m_copy_stop.request_stop();
+    m_ask_stop.request_stop();
 }
 
 bool PlayTogether::Refuse(std::string notice) {
@@ -189,18 +203,21 @@ bool PlayTogether::Join(const Net::BrowserServer& row) {
                       row.server.identity.preset);
 }
 
-bool PlayTogether::JoinAddress(std::string_view address, ServerRows rows, Clock::time_point now) {
+bool PlayTogether::JoinAddress(std::string_view address) {
     if (!Ready())
         return false;
-    const auto endpoint = Net::ParseIpv4Endpoint(address);
+    const auto endpoint = ParseTypedAddress(address);
     if (!endpoint)
-        return Refuse("Type the address as numbers and a port, for example 192.168.1.20:24642.");
+        return Refuse("Type the address as numbers, for example 192.168.1.20 or "
+                      "192.168.1.20:24642. Names do not work.");
     if (!Net::IsLocalNetworkAddress(endpoint->address))
         return Refuse(DescribeVisitFailure(VisitFailure::Refused, Refusal::Unprotected, {}));
-    m_asked = Net::FormatIpv4Endpoint(*endpoint);
-    m_rows = std::move(rows);
-    m_ask_until = now + kAddressPatience;
-    m_asking = true;
+    m_asked = *endpoint;
+    m_ask_stop = {};
+    m_answer = std::async(std::launch::async, [endpoint = m_asked, stop = m_ask_stop.get_token()] {
+        return Net::QuerySessionWorld(
+            Net::FormatIpv4Address(endpoint.address), endpoint.port, kAddressPatience, stop);
+    });
     return true;
 }
 
@@ -217,7 +234,7 @@ bool PlayTogether::JoinAsNewPlayer() {
 }
 
 void PlayTogether::Leave() {
-    m_asking = false;
+    m_ask_stop.request_stop();
     m_host_starting = false;
     m_copy_stop.request_stop();
     if (m_hosting)
@@ -228,7 +245,7 @@ void PlayTogether::Leave() {
 }
 
 void PlayTogether::Cancel() {
-    m_asking = false;
+    m_ask_stop.request_stop();
     m_host_starting = false;
     m_copy_stop.request_stop();
     m_visit.Cancel();
@@ -238,6 +255,8 @@ void PlayTogether::Shutdown() {
     Cancel();
     if (m_copy.valid())
         (void)m_copy.get();
+    if (m_answer.valid())
+        (void)m_answer.get();
     m_host.Stop();
     m_visit.Clear();
 }
@@ -294,23 +313,32 @@ void PlayTogether::PollHost() {
         m_host.RequestStop();
 }
 
-void PlayTogether::PollAddress(Clock::time_point now) {
-    if (!m_asking)
+void PlayTogether::PollAddress() {
+    using State = Net::WorldQueryState;
+    if (!m_answer.valid() || m_answer.wait_for(0s) != std::future_status::ready)
         return;
-    if (m_rows) {
-        for (const auto& row : m_rows()) {
-            if (row.server.endpoint != m_asked || row.server.max_players == 0)
-                continue;
-            m_asking = false;
-            const auto found = row;
-            (void)Join(found);
-            return;
-        }
+    const auto answer = m_answer.get();
+    if (m_ask_stop.stop_requested())
+        return;
+    switch (answer.state) {
+        case State::Answered:
+            (void)BeginVisit(Net::FormatIpv4Address(m_asked.address),
+                             m_asked.port,
+                             std::to_string(answer.world.seed),
+                             answer.world.preset);
+            break;
+        case State::Unreachable:
+            m_notice = DescribeVisitFailure(VisitFailure::Unreachable, Refusal::None, {});
+            break;
+        case State::NotAHost:
+            m_notice = "Something answered at that address, but it is not a Luminumbra world.";
+            break;
+        case State::Refused:
+            m_notice = DescribeVisitFailure(VisitFailure::Refused, answer.refusal, {});
+            break;
+        case State::Stopped:
+            break;
     }
-    if (now < m_ask_until)
-        return;
-    m_asking = false;
-    m_notice = DescribeVisitFailure(VisitFailure::Unreachable, Refusal::None, {});
 }
 
 void PlayTogether::PollVisit(Clock::time_point now) {
@@ -325,14 +353,14 @@ void PlayTogether::PollVisit(Clock::time_point now) {
 }
 
 void PlayTogether::Poll(Clock::time_point now) {
-    PollAddress(now);
+    PollAddress();
     PollCopy();
     PollVisit(now);
     PollHost();
 }
 
 PlayStage PlayTogether::stage() const {
-    if (m_asking)
+    if (m_answer.valid())
         return PlayStage::Asking;
     if (m_host_starting || m_copy.valid())
         return PlayStage::StartingHost;
@@ -361,7 +389,7 @@ std::string PlayTogether::Activity() const {
         case PlayStage::StartingHost:
             return m_copy.valid() ? "Copying your world" : "Starting your world";
         case PlayStage::Asking:
-            return "Asking " + m_asked;
+            return "Asking " + Net::FormatIpv4Endpoint(m_asked);
         case PlayStage::Joining:
             if (m_visit.state() == VisitState::Preparing)
                 return "Preparing";

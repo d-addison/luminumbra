@@ -66,7 +66,6 @@ private:
     // What the page shows. A button names a row of this view, not of the list as it is now.
     std::optional<UI::PlayTogetherView> m_drawn;
     std::uint64_t m_drawn_document = 0;
-    std::string m_direct;
     bool m_open = false;
     bool m_own_browser = false;
 };

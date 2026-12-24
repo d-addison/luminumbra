@@ -491,42 +491,85 @@ TEST_F(PlayTogetherTest, ALaterStartReturnsAndAForgottenPlayerCanBeSomebodyNew) 
     play.Shutdown();
 }
 
-TEST_F(PlayTogetherTest, ATypedAddressIsJoinedOnceItAnswers) {
-    std::vector<Net::BrowserServer> rows;
-    const auto list = [&]() -> const std::vector<Net::BrowserServer>& {
-        return rows;
-    };
+TEST_F(PlayTogetherTest, ATypedAddressIsChecked) {
     PlayTogether play(Config("me"));
-    EXPECT_FALSE(play.JoinAddress("my friend", list));
-    EXPECT_NE(play.notice(), "");
-    EXPECT_FALSE(play.JoinAddress("8.8.8.8:24642", list));
-    EXPECT_EQ(play.notice(), DescribeVisitFailure(VisitFailure::Refused, Refusal::Unprotected, {}));
+    for (const char* text : {"",
+                             "  ",
+                             "my friend",
+                             "host.example:24642",
+                             "192.168.1",
+                             "192.168.1.20:",
+                             "127.0.0.1:0",
+                             "127.0.0.1:65536",
+                             "127.0.0.1:24642:1",
+                             "127.0.0.1 24642"}) {
+        EXPECT_FALSE(play.JoinAddress(text)) << text;
+        EXPECT_NE(play.notice().find("as numbers"), std::string::npos) << text;
+        EXPECT_EQ(play.stage(), PlayStage::Idle);
+    }
+    for (const char* text : {"8.8.8.8", "8.8.8.8:24642"}) {
+        EXPECT_FALSE(play.JoinAddress(text));
+        EXPECT_EQ(play.notice(),
+                  DescribeVisitFailure(VisitFailure::Refused, Refusal::Unprotected, {}));
+    }
+    ASSERT_TRUE(play.JoinAddress(" 127.0.0.1 "));
+    EXPECT_EQ(play.Activity(), "Asking 127.0.0.1:24642");
+    play.Cancel();
+    ASSERT_TRUE(Until(play, PlayStage::Idle));
+    EXPECT_EQ(play.notice(), "") << "the player ended it";
+}
 
-    const auto start = PlayTogether::Clock::now();
-    ASSERT_TRUE(play.JoinAddress("127.0.0.1:9", list, start));
-    play.Poll(start + std::chrono::seconds(1));
+// The host answers no discovery request here. Its address alone is enough.
+TEST_F(PlayTogetherTest, ATypedAddressNeedsNoDiscovery) {
+    ASSERT_NO_FATAL_FAILURE(Host());
+    const auto row = Row();
+    PlayTogether play(Config("me"));
+    ASSERT_TRUE(play.JoinAddress(row.server.endpoint)) << play.notice();
     EXPECT_EQ(play.stage(), PlayStage::Asking);
-    play.Poll(start + std::chrono::minutes(1));
-    EXPECT_EQ(play.stage(), PlayStage::Idle);
-    EXPECT_EQ(play.notice(), DescribeVisitFailure(VisitFailure::Unreachable, Refusal::None, {}));
-
-    Host();
-    const auto answer = Row();
-    auto silent = answer;
-    silent.server.max_players = 0;
-    rows = {silent};
-    EXPECT_FALSE(play.Join(silent)) << "its world is not known yet";
-    ASSERT_TRUE(play.JoinAddress(answer.server.endpoint, list));
-    play.Poll();
-    EXPECT_EQ(play.stage(), PlayStage::Asking);
-    rows = {answer};
     ASSERT_TRUE(Until(play, PlayStage::Playing)) << play.notice();
     play.Shutdown();
 
-    auto old = answer;
+    auto old = row;
     old.server.identity.protocol_version = Net::kSessionDiscoveryProtocol - 1;
     EXPECT_FALSE(play.Join(old));
     EXPECT_EQ(play.notice(), DescribeVisitFailure(VisitFailure::Refused, Refusal::Version, {}));
+    auto silent = row;
+    silent.server.max_players = 0;
+    EXPECT_FALSE(play.Join(silent)) << "its world is not known yet";
+}
+
+TEST_F(PlayTogetherTest, AnAddressWithoutAHostSaysWhy) {
+    Net::TcpListener listener;
+    ASSERT_TRUE(listener.Listen(0, 4, "127.0.0.1"));
+    const auto address = "127.0.0.1:" + std::to_string(listener.port());
+    std::vector<std::shared_ptr<Net::ILockstepTransport>> links;
+    // Answers every connection with one frame, or with silence.
+    const auto ask = [&](const Net::SessionFrame& answer) {
+        PlayTogether play(Config("me"));
+        EXPECT_TRUE(play.JoinAddress(address));
+        EXPECT_TRUE(SessionVisitTest::Until([&] {
+            if (std::shared_ptr<Net::ILockstepTransport> link = listener.AcceptOne()) {
+                if (!answer.empty())
+                    EXPECT_TRUE(link->SendFrame(answer));
+                links.push_back(std::move(link));
+            }
+            play.Poll();
+            return play.stage() == PlayStage::Idle;
+        }));
+        return play.notice();
+    };
+    const auto version = DescribeVisitFailure(VisitFailure::Refused, Refusal::Version, {});
+    EXPECT_NE(ask({}).find("not a Luminumbra world"), std::string::npos);
+    EXPECT_NE(ask({1, 2, 3}).find("not a Luminumbra world"), std::string::npos);
+    EXPECT_EQ(ask(Net::EncodeSessionJoinRefuse(Refusal::Protocol)), version);
+    EXPECT_EQ(ask(Net::EncodeSessionWorld(
+                  {.version = Net::kSessionJoinVersion + 1, .seed = 1, .preset = "default"})),
+              version);
+    EXPECT_EQ(ask(Net::EncodeSessionJoinRefuse(Refusal::Unprotected)),
+              DescribeVisitFailure(VisitFailure::Refused, Refusal::Unprotected, {}));
+    links.clear();
+    listener.Close();
+    EXPECT_EQ(ask({}), DescribeVisitFailure(VisitFailure::Unreachable, Refusal::None, {}));
 }
 
 // Every file below a folder, with its content and time.
