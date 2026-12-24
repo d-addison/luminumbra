@@ -1040,13 +1040,14 @@ bool Gl::draw_instances(const InstanceDraw& draw) {
     return true;
 }
 
-void finish_instances(bool cull) {
-    set_cull(cull);
-}
-
 // Other devices keep no state between draws.
 static bool on_opengl() {
     return current_device().capabilities().backend == Backend::Gl;
+}
+
+void finish_instances(bool cull) {
+    if (on_opengl())
+        set_cull(cull);
 }
 
 // ShadowDraw has already selected the layer, matrix and depth policy.

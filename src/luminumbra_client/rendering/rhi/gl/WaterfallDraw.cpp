@@ -95,7 +95,10 @@ void WaterfallGeometry::begin(std::size_t sites) {
 void WaterfallGeometry::append(std::span<const float> vertices) {
     if (!pending_)
         throw std::logic_error("No pending waterfall geometry");
-    const auto remaining = pending_->sites - pending_->pages.size() * kSitesPerPage;
+    // OpenGL keeps whole pages. Other devices gather the corners and make one mesh.
+    const auto given =
+        pending_->pages.size() * kSitesPerPage + pending_->corners.size() / kFloatsPerSite;
+    const auto remaining = pending_->sites - given;
     if (vertices.size() != std::min(remaining, kSitesPerPage) * kFloatsPerSite)
         throw std::length_error("Invalid waterfall page size");
     if (auto* device = PassResources::current()) {
