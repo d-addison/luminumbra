@@ -1,0 +1,142 @@
+#pragma once
+
+// Test-support code only: a headless world whose players have bodies, as in a joinable session.
+
+#include "GameSessionTestWorld.h"
+#include "UniqueTempPath.h"
+
+#include "luminumbra_common/ai/BodyWish.h"
+#include "luminumbra_common/animation/RigCompanion.h"
+#include "luminumbra_common/core/JobSystem.h"
+#include "luminumbra_common/game/BipedRoster.h"
+#include "luminumbra_common/game/SessionWorld.h"
+#include "luminumbra_common/world/CharacterOwner.h"
+
+#include <algorithm>
+#include <cmath>
+#include <memory>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace Luminumbra::TestSupport {
+
+inline std::shared_ptr<const luminumbra::game::BipedPolicy> SessionPolicy() {
+    static const auto policy = [] {
+        std::string error;
+        auto compiled = luminumbra::game::CompileBalancedBiped(error);
+        if (!compiled)
+            throw std::runtime_error("Biped policy: " + error);
+        return compiled;
+    }();
+    return policy;
+}
+
+inline std::shared_ptr<luminumbra::body::ContinuationPlan> SessionBodyPlan() {
+    const auto policy = SessionPolicy();
+    auto plan = std::make_shared<luminumbra::body::ContinuationPlan>();
+    plan->profile = policy->profile;
+    plan->standing = policy->stances.sets[0];
+    plan->motion = policy->motion;
+    plan->policy_epoch = 1;
+    plan->item_digest = luminumbra::body::Sha256Hex("none");
+    plan->module_digest = luminumbra::body::Sha256Hex("biped/1");
+    plan->host_checks_scene = true;
+    return plan;
+}
+
+// "test.drop" drops an object at the first avatar.
+inline world::SessionModule DropModule(GameSession& session) {
+    Commands::Definition drop;
+    drop.name = "test.drop";
+    drop.description = "Drop an object";
+    drop.authority = Commands::Authority::Authoritative;
+    drop.state = &session;
+    drop.execute = [](void* state, const Commands::Invocation&) {
+        auto& game = *static_cast<GameSession*>(state);
+        const auto& bodies = game.BodyRoster().entries();
+        const bool done =
+            !bodies.empty() &&
+            game.SpawnGroundObject(
+                7, World::ProjectBodyAvatar(0, bodies.front().ledger.state()).position, 0, 0) != 0;
+        return Commands::Result{done ? Commands::Status::Ok : Commands::Status::Failed, {}};
+    };
+    world::SessionModule module;
+    module.commands.push_back(std::move(drop));
+    return module;
+}
+
+// Nobody is in it. Outlived by `players`, `jobs` and `root`.
+inline std::unique_ptr<GameSession>
+SessionBodyWorld(const std::string& root, JobSystem& jobs, world::SessionPlayers& players) {
+    auto game = std::make_unique<GameSession>(world::OwnerContinuationOptions{
+        .owner_continuation = true, .body_plan = SessionBodyPlan()});
+    game->SetRootPath(root);
+    game->SetJobSystem(&jobs);
+    game->SetActiveRegionsEnabled(true);
+    game->SetAetherStateEnabled(true);
+    if (!game->CreateTransientWorld("Session", "1337", "default"))
+        throw std::runtime_error("World creation failed: " + game->GetWorldOpenError());
+    if (!players.Register(*game, SessionPolicy()) ||
+        game->RegisterModule("test", DropModule(*game)) != world::SessionModuleResult::Ok)
+        throw std::runtime_error("Registration failed");
+    return game;
+}
+
+// The standing eye on the ground at x, z.
+inline Vec3 StandingEye(GameSession& session, float x, float z) {
+    return {x, session.GetWorldSystem()->GetTerrainHeightAt(x, z) + 1.8f * 0.95f + 0.05f, z};
+}
+
+inline Net::SessionEvent Arrival(std::uint64_t player, const Vec3& eye) {
+    return {Net::SessionEventKind::Activate,
+            player,
+            1,
+            World::EncodeSessionSpawn({.body = World::SessionBodyKey(player), .anchor = eye})};
+}
+
+// The input of a player that walks and sits next to its own world.
+inline std::vector<std::uint8_t>
+WalkBytes(GameSession& session, const luminumbra::body::BodyKey& key, float x, float z) {
+    const auto* body = session.BodyRoster().Find(key);
+    luminumbra::body::BodyIntentV1 command;
+    if (!body || luminumbra::ai::SealLocalInput(*session.BodyPlan()->profile,
+                                                body->ledger.state(),
+                                                world::SessionWalkInput(body->ledger.state(), x, z),
+                                                command) != luminumbra::ai::WishStatus::Ready)
+        return {};
+    return world::EncodeSessionIntents({&command, 1});
+}
+
+// The one way to advance a world, used by the host and by every joined world.
+inline bool AdvanceSession(GameSession& session,
+                           std::vector<World::PlayerAvatar>& avatars,
+                           world::SessionPlayers& players,
+                           const Net::SessionTickRecord& record) {
+    if (!players.Apply(session, avatars, record) ||
+        session.TickSimulation(session.GetSimulationClock().fixed_dt()) != 1u ||
+        session.GetRegionSchedulerFault())
+        return false;
+    const auto& step = session.LastBodyStep();
+    if (!avatars.empty() && (step.tick != record.tick || step.published.size() != avatars.size()))
+        return false;
+    for (const auto& entry : players.roster().entries())
+        avatars[entry.avatar] = World::ProjectBodyAvatar(
+            entry.avatar, session.BodyRoster().Find(entry.body)->ledger.state());
+    return true;
+}
+
+// Everything that must not change when a record is refused.
+inline std::string SessionState(GameSession& session, const world::SessionPlayers& players) {
+    std::string bytes, owners;
+    players.roster().Capture(bytes);
+    if (!session.CaptureOwnerContinuation(owners))
+        throw std::runtime_error("Owner capture failed");
+    for (const auto& key : session.BodyPlan()->avatars)
+        bytes += '/' + std::to_string(key.id) + ':' + std::to_string(key.generation);
+    return bytes + owners + std::to_string(session.BodyRoster().size());
+}
+
+} // namespace Luminumbra::TestSupport

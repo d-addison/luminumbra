@@ -707,6 +707,7 @@ add_executable(runtime_join_test
     ${_authority_profile_test_seam}
     common/LockstepReconnect_test.cpp
     common/RuntimeCheckpoint_test.cpp
+    common/SessionBodies_test.cpp
     common/SessionJoinProtocol_test.cpp
     common/SessionJoin_test.cpp
     common/SessionJoinWorld_test.cpp

@@ -4,16 +4,21 @@
 #include "../support/GameSessionTestWorld.h"
 #include "../support/SessionJoinLink.h"
 
+#include "luminumbra_common/net/BodyPrediction.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
+#include "luminumbra_server/BalancedBodies.h"
 #include "luminumbra_server/SessionGuest.h"
 
 #include <gtest/gtest.h>
 
 #include <chrono>
 #include <cmath>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -27,6 +32,7 @@ using Luminumbra::Server::ServerWorldRunner;
 using Luminumbra::Server::ServerWorldRunnerConfig;
 using Luminumbra::Server::SessionGuest;
 using Luminumbra::world::GameSession;
+using Luminumbra::World::SessionBodyKey;
 using Trace = std::map<std::uint64_t, std::uint64_t>;
 
 // A command of the game that digs next to the world spawn.
@@ -113,6 +119,18 @@ protected:
             }
         }
     }
+    const luminumbra::body::BodyState& HostBody(std::uint64_t player) const {
+        const auto* entry = host->Session()->BodyRoster().Find(SessionBodyKey(player));
+        if (!entry)
+            throw std::runtime_error("The player has no body");
+        return entry->ledger.state();
+    }
+    std::size_t SavedWorlds() const {
+        std::size_t count = 0;
+        for (const auto& file : std::filesystem::recursive_directory_iterator(root.path()))
+            count += file.path().filename() == "world_info.json" ? 1 : 0;
+        return count;
+    }
     void UntilActive() {
         const auto active = [this] {
             return guest->phase() == SessionJoinPhase::Active;
@@ -170,9 +188,15 @@ TEST_F(SessionWorldRunnerTest, AGuestFollowsAStreamedWorldThatIsEditedAndReturns
         EXPECT_EQ(host->SessionPopulation().players, 1u);
         EXPECT_EQ(host->SessionPopulation().admission, ServerAdmission::ReturningOnly);
         EXPECT_EQ(host->Avatars().size(), 2u);
+        const auto waiting = HostBody(player);
+        ASSERT_NO_FATAL_FAILURE(Steps(5));
+        EXPECT_EQ(HostBody(player).position_mm, waiting.position_mm);
         ASSERT_NO_FATAL_FAILURE(Connect());
         ASSERT_NO_FATAL_FAILURE(UntilActive());
         ASSERT_NO_FATAL_FAILURE(Steps(40));
+        EXPECT_EQ(HostBody(player).key, waiting.key);
+        EXPECT_EQ(HostBody(player).session_epoch, round + 1);
+        EXPECT_NE(HostBody(player).position_mm, waiting.position_mm) << "it walks again";
         EXPECT_EQ(guest->player(), player);
         EXPECT_EQ(host->SessionPopulation().players, 2u);
         EXPECT_EQ(host->SessionPopulation().max_players, 2u);
@@ -226,6 +250,75 @@ TEST_F(SessionWorldRunnerTest, ARestartedHostStartsWithoutTheOldGuests) {
     ExpectSameTraces(4);
 }
 
+// Every state of the body reaches a bound prediction, also after a return.
+TEST_F(SessionWorldRunnerTest, APredictionFollowsTheBodyOfItsPlayer) {
+    auto config = Config();
+    config.avatar_count = 1;
+    ASSERT_NO_FATAL_FAILURE(Host(std::move(config)));
+    host->SetAvatarMove(0, 1.0f, 0.0f);
+    ASSERT_NO_FATAL_FAILURE(Connect());
+    ASSERT_NO_FATAL_FAILURE(UntilActive());
+    ASSERT_NE(guest->body(), nullptr);
+    luminumbra::body::BodyRegistry group;
+    ASSERT_TRUE(group.Add(*guest->body()));
+    const auto& plan = *guest->world()->Session()->BodyPlan();
+    const auto prediction = std::make_shared<BodyPrediction>(
+        std::move(group),
+        SessionBodyKey(guest->player()),
+        plan.policy_epoch,
+        [](std::uint64_t tick) {
+            return std::optional<BodyPredictionProxy>({.revision = {tick, tick, tick}});
+        },
+        plan.profile);
+    guest->BindPrediction(prediction);
+    for (const std::uint32_t epoch : {1u, 2u}) {
+        SCOPED_TRACE(epoch);
+        ASSERT_NO_FATAL_FAILURE(Steps(40));
+        EXPECT_FALSE(prediction->suspended());
+        EXPECT_EQ(prediction->owner().key, SessionBodyKey(guest->player()));
+        EXPECT_EQ(prediction->owner().session_epoch, epoch);
+        const auto status = prediction->last_correction().status;
+        EXPECT_TRUE(status == PredictionStatus::Matched || status == PredictionStatus::Replayed ||
+                    status == PredictionStatus::Baseline)
+            << static_cast<int>(status);
+        // At most the commands that wait for the host lie between the two.
+        const auto& real = guest->body()->ledger.state().position_mm;
+        const auto& predicted = prediction->owner().position_mm;
+        EXPECT_LT(std::hypot(static_cast<double>(predicted[0] - real[0]),
+                             static_cast<double>(predicted[2] - real[2])),
+                  1000.0);
+        if (epoch == 1) {
+            link->open[1] = false;
+            ASSERT_NO_FATAL_FAILURE(Steps(20));
+            ASSERT_NO_FATAL_FAILURE(Connect());
+            ASSERT_NO_FATAL_FAILURE(UntilActive());
+        }
+    }
+    ExpectSameTraces(5);
+}
+
+TEST_F(SessionWorldRunnerTest, AHostNeedsNoPlayerOfItsOwn) {
+    auto config = Config();
+    config.avatar_count = 0;
+    ASSERT_NO_FATAL_FAILURE(Host(std::move(config)));
+    ASSERT_NO_FATAL_FAILURE(Steps(10));
+    const auto worlds = SavedWorlds();
+    EXPECT_EQ(worlds, 1u);
+    guest = std::make_unique<SessionGuest>(Config(), root.path());
+    ASSERT_TRUE(guest->Prepare()) << guest->error();
+    EXPECT_EQ(SavedWorlds(), worlds) << "a joining world leaves no save behind";
+    guest.reset();
+    ASSERT_NO_FATAL_FAILURE(Connect());
+    ASSERT_NO_FATAL_FAILURE(UntilActive());
+    ASSERT_NO_FATAL_FAILURE(Steps(40));
+    EXPECT_EQ(host->Avatars().size(), 1u);
+    guest->Leave();
+    ASSERT_NO_FATAL_FAILURE(Steps(30));
+    EXPECT_EQ(host->Avatars().size(), 0u);
+    EXPECT_EQ(host->Session()->BodyRoster().size(), 0u);
+    ExpectSameTraces(3);
+}
+
 TEST_F(SessionWorldRunnerTest, NothingOfASessionExistsUnlessAsked) {
     auto config = Config();
     config.avatar_count = 1;
@@ -243,5 +336,10 @@ TEST_F(SessionWorldRunnerTest, NothingOfASessionExistsUnlessAsked) {
     config.water_smoke = true;
     ServerWorldRunner workload(config);
     EXPECT_FALSE(workload.Boot()) << "joined worlds could not reproduce it";
+
+    config.water_smoke = false;
+    ASSERT_TRUE(Luminumbra::Server::UseBalancedBodies(config));
+    ServerWorldRunner inexact(config);
+    EXPECT_FALSE(inexact.Boot()) << "only exact bodies continue alike everywhere";
 }
 } // namespace

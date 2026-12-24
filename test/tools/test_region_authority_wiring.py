@@ -2658,9 +2658,9 @@ class SimulationHostWiring(unittest.TestCase):
         self.assertLess(clear, server.index("avatar.position = Vec3(ax, ay, az)", avatar))
         joiner = function(text("luminumbra_common/game/SessionWorld.cpp"), "bool FindSessionSpawn(")
         self.assertIn("if (blocked(0.0f) || blocked(kClearance)) continue;", joiner)
-        self.assertLess(joiner.index("RockBlocks("), joiner.index("EncodeAvatarSpawn("))
+        self.assertLess(joiner.index("RockBlocks("), joiner.index("ProbeBodySpawn("))
         # The first body, restored feet and a relocation on the client and the server.
-        spawn = function(session, "bool GameSession::AdmitBodySpawn(")
+        spawn = function(session, "bool GameSession::AdmitBodySpawnAt(")
         self.assertLess(spawn.index("feet_clear_of_rocks(feet)"),
                         spawn.index("GatherBodyScene("))
         # The return from free flight.

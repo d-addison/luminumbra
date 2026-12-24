@@ -492,6 +492,17 @@ must register the same modules with the same tasks and codec versions before `Re
    collision is ready, one tick record activates the avatar. `World::SessionRoster` applies
    that record in every world, so the avatar appears everywhere at the same tick.
 
+Each player has a common body (`body::BodyEntry`). `GameSession::ChangeBodyOwners`
+changes the roster and the bodies of a tick together or not at all, and every peer repeats
+the clearance check. The body key comes from the player number, which a session never gives
+to someone else, so a returning player gets the same body and state back. `ServerWorldRunner`
+uses the balanced biped when the caller gives no plan, and refuses a plan that is not durable.
+
+`SessionInput` carries `BodyIntentV1` commands. One message repeats the last few and stays
+inside the 256-byte limit. Every peer admits them through the ledger of the body. A command
+that arrives late moves to the next tick once. A body without a command keeps its movement
+for two ticks and then stands still. Bad input is dropped and never fails a tick.
+
 An interrupted, refused or timed-out join leaves no avatar. `SessionJoinLimits` bounds the
 players, open connections, simultaneous joins, checkpoint size, pieces in flight, kept
 history and time.
