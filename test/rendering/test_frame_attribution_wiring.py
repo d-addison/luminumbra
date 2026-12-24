@@ -6771,6 +6771,32 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
                         "u_shadowTint", "u_highlightTint", "u_splitToneStrength"):
             self.assertIn(f'"{uniform}"', helper)
 
+    def test_lighting_requests_reach_the_passes_that_draw_them(self):
+        self.assertEqual(self.lighting.count("ambient *= u_ambientLook;"), 1)
+        rendering = CLIENT / "rendering"
+        lighting = compact(read(rendering / "passes/LightingPass.cpp"))
+        self.assertIn("ctx.static_studio ? RuntimeLighting::kUnit : ctx.lighting.ambient", lighting)
+        post = compact(read(rendering / "passes/PostPass.h"))
+        self.assertIn('{"u_bloomGain", bloom ? look.bloom_intensity : 0.f}', post)
+        self.assertIn('{"u_exposure", presented_exposure(ctx) * look.exposure_scale}', post)
+        # Sky and haze divide this out, so the bias would cancel if it were here.
+        self.assertNotIn("exposure_scale", block(
+            read(rendering / "passes/PostPass.h"), "static float presented_exposure("))
+        pipeline = read(rendering / "RenderPipeline.cpp")
+        flat = compact(pipeline)
+        self.assertIn("refresh_runtime_lighting();", block(pipeline, "void RenderPipeline::prepare_frame("))
+        self.assertIn("ctx.lighting = m_runtime_lighting;", flat)
+        self.assertIn("ctx.lighting = m_frame_lighting_ctx.lighting;", flat)
+        self.assertIn("atmo.inscatter_strength * m_runtime_lighting.scatter_scale", flat)
+        for reader in ("ctx.volumetric_quality = drawn_volumetric_quality(); ctx.sun",
+                       "facts.froxels_enabled = drawn_volumetric_quality() > 0",
+                       "set_froxel_input(drawn_volumetric_quality(),"):
+            self.assertIn(reader, flat)
+        gather = compact(block(pipeline, "std::size_t RenderPipeline::gather_lights("))
+        append = gather.index("AppendSubmittedLights(m_light_submissions->accepted()")
+        self.assertLess(append, gather.index("m_light_submissions->reset_frame();"))
+        self.assertLess(append, gather.index("GatherFramePointLights("))
+
     def test_gbuffer_finish_codec_preserves_legacy_channels(self):
         static = read(ROOT / "res/shaders/static_asset.frag")
         self.assertIn('#include "gbuffer_finish.glsl"', static)
@@ -6822,7 +6848,7 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
             return value
 
         self.assertEqual(fingerprint(without_guard(self.lighting, "LUMIN_DIAG_CONTRIBUTIONS")),
-                         0x37ce39a3468dfe10)
+                         0x101b09c8ff12b2e3)
         self.assertEqual(fingerprint(without_guard(self.fragment, "LUMIN_DIAG_SURFACE")),
                          0x65895f7493be0de3)
 

@@ -545,6 +545,11 @@ void LightingPass::execute(const RenderContext& ctx,
                 "u_screenSize",
                 glm::vec2(ctx.internal_w(),
                           ctx.internal_h())); // cave AO marches the internal G-buffer
+            // The studio's neutral light ignores the requested look.
+            const auto ambient_look =
+                ctx.static_studio ? RuntimeLighting::kUnit : ctx.lighting.ambient;
+            lighting_shader->setVec3("u_ambientLook",
+                                     {ambient_look[0], ambient_look[1], ambient_look[2]});
 
             if (ctx.static_studio) {
                 lighting_shader->setFloat("u_caveAmbientOcclusion", 0.0f);

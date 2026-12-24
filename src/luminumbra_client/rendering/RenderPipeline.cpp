@@ -22,6 +22,7 @@
 #include "RenderingDefaults.h"
 #include "SceneRenderScale.h"
 #include "ShadowCascadeSchedule.h"
+#include "SubmittedLights.h"
 #include "SunLightModel.h" //  rendering: SunIrradiance (transmittance-coupled sun magnitude)
 #include "TerrainLayers.h"
 #include "TimeOfDayModel.h" // Pure time-of-day policy helpers.
@@ -1450,6 +1451,7 @@ RenderContext RenderPipeline::make_lighting_context(const Camera& camera) {
         MoonScaledAutoExposure(
             auto_exposure, -m_sun.direction.y, m_moonIllumination, m_moonUpFactor));
     ctx.emissive_lut_scale = kEmissiveLutScale;
+    ctx.lighting = m_runtime_lighting;
     ctx.point_lights = &m_point_lights_this_frame;
     ctx.strike_light_count = m_last_render_pass_stats.strike_lights;
     ctx.cloud_state = m_cloud_state;
@@ -1622,7 +1624,7 @@ RenderContext RenderPipeline::make_froxel_context(const Camera& camera) {
     ctx.screen_width = m_screen_width;
     ctx.screen_height = m_screen_height;
     ctx.registry = &m_render_registry;
-    ctx.volumetric_quality = m_volumetric_quality;
+    ctx.volumetric_quality = drawn_volumetric_quality();
     ctx.sun = m_sun;
     ctx.sky_ambient_color = m_skyAmbientColor;
     const ShadowMap& shadow_map = m_shadow_pass->shadow_map();
@@ -3054,6 +3056,29 @@ void RenderPipeline::finish_gpu_pass_timer_frame() {
     }
 }
 
+RendererLightingState RenderPipeline::lighting_state() const {
+    return {.bloom = m_bloom_quality > 0,
+            .volumetric_lighting = m_volumetric_quality > 0,
+            .bloom_intensity = PostPass::kBloomGain};
+}
+
+ResolvedRuntimeLighting RenderPipeline::resolve_lighting() const {
+    return ResolveRuntimeLighting(m_lighting_request.caps,
+                                  m_lighting_request.settings,
+                                  m_lighting_request.scene,
+                                  m_lighting_request.look,
+                                  lighting_state());
+}
+
+// Resolving builds refusal text, so do it only when an input changed.
+void RenderPipeline::refresh_runtime_lighting() {
+    const auto state = lighting_state();
+    if (m_resolved_lighting_state == state)
+        return;
+    m_runtime_lighting = resolve_lighting().values;
+    m_resolved_lighting_state = state;
+}
+
 std::size_t RenderPipeline::gather_lights(entt::registry& registry, const glm::vec3& camera_pos) {
     m_landmarks.clear();
     if (m_authored_draws)
@@ -3084,6 +3109,8 @@ std::size_t RenderPipeline::gather_lights(entt::registry& registry, const glm::v
         const auto delta = landmark.light.position - camera_pos;
         cands.push_back({landmark.light, glm::dot(delta, delta)});
     }
+    AppendSubmittedLights(m_light_submissions->accepted(), camera_pos, cands);
+    m_light_submissions->reset_frame();
     if (m_point_lights_this_frame.capacity() < kLegacyUniformLightLimit) {
         m_point_lights_this_frame.reserve(kLegacyUniformLightLimit);
         ++m_preparation_scratch_allocations;
@@ -3497,6 +3524,7 @@ void RenderPipeline::prepare_frame(entt::registry& registry,
                                    UploadPresentation presentation,
                                    SkyAtmosphereLut::Publication sky_publication) {
     m_frame_prepared.valid = false;
+    refresh_runtime_lighting();
     m_mdi_stream.begin_frame();
     m_frame_stage_trace.clear();
     m_cpu_frame_t0 = std::chrono::steady_clock::now(); // CPU per-phase submit cost
@@ -4431,7 +4459,7 @@ Rendering::RenderGraphPlan RenderPipeline::plan_frame_passes() const {
     facts.weather_overlay_runs = weather_overlay_will_run();
     facts.god_rays_run = m_god_rays_pass->can_execute(m_frame_god_rays_ctx);
     facts.aerial_runs = m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Aerial);
-    facts.froxels_enabled = m_volumetric_quality > 0;
+    facts.froxels_enabled = drawn_volumetric_quality() > 0;
     facts.lighting_readback = m_terrain_coverage_enabled;
     facts.force_snapshot = !PerformanceLevers().Enabled(PerfLever::OpaqueCopyPrune);
     facts.deferred_only = m_frame_deferred_only;
@@ -4769,7 +4797,8 @@ void RenderPipeline::execute_stage_aerial(const Camera& camera) {
     RenderContext aerial_ctx = make_aerial_context(camera);
     aerial_ctx.transparency = m_transparency;
     if (!m_far_world_paired)
-        m_aerial_pass->set_froxel_input(m_volumetric_quality, m_froxel_pass->integrated_texture());
+        m_aerial_pass->set_froxel_input(drawn_volumetric_quality(),
+                                        m_froxel_pass->integrated_texture());
     begin_gpu_pass_timer(GpuTimerPass::Aerial);
     m_aerial_pass->execute(aerial_ctx);
     end_gpu_pass_timer(GpuTimerPass::Aerial);
@@ -4918,6 +4947,7 @@ void RenderPipeline::execute_stage_final_blit(const Camera& camera) {
         const auto destination =
             GlResources::import_target(m_render_registry, "presentation", ctx.dest_fbo().id);
         ctx.exposure = m_frame_lighting_ctx.exposure;
+        ctx.lighting = m_frame_lighting_ctx.lighting;
         m_post_pass->execute(ctx, destination, m_post_lut_enabled, m_bloom_quality);
     }
     m_last_render_pass_stats.final_blits++;
@@ -5494,7 +5524,7 @@ RenderContext RenderPipeline::make_aerial_context(const Camera& camera) {
     ctx.aerial_max_distance = ctx.far_world_ladder
                                   ? static_cast<float>(World::kFarOuterRadiusMeters)
                                   : atmo.aerial_max_distance;
-    ctx.inscatter_strength = atmo.inscatter_strength;
+    ctx.inscatter_strength = atmo.inscatter_strength * m_runtime_lighting.scatter_scale;
     ctx.atmosphere_warmth = atmo.warmth;
     return ctx;
 }

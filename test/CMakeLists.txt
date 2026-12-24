@@ -1133,6 +1133,14 @@ add_executable(lighting_settings_test rendering/lighting_settings_test.cpp)
 target_link_libraries(lighting_settings_test PRIVATE gtest_main lighting_settings_test_support)
 luminumbra_configure_first_party_target(lighting_settings_test)
 
+add_executable(lighting_runtime_test
+    rendering/lighting_runtime_test.cpp
+    ../src/luminumbra_client/rendering/LightingReport.cpp
+    ../src/luminumbra_client/rendering/LightingRuntime.cpp)
+target_link_libraries(lighting_runtime_test PRIVATE
+    gtest_main lighting_settings_test_support luminumbra_look_model glm::glm)
+luminumbra_configure_first_party_target(lighting_runtime_test)
+
 add_executable(light_and_effect_submission_test rendering/light_and_effect_submission_test.cpp)
 target_link_libraries(light_and_effect_submission_test PRIVATE gtest_main Luminumbra::ModuleContracts)
 luminumbra_configure_first_party_target(light_and_effect_submission_test)
@@ -3901,6 +3909,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     look_model_test
     lighting_capabilities_test
     lighting_settings_test
+    lighting_runtime_test
     light_and_effect_submission_test
     raster_reflections_test
     motion_history_test

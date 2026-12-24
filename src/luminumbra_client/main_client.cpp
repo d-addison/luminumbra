@@ -144,6 +144,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "rendering/FrameScan.h" // framescan: deterministic what's-in-frame scan tool (render-only)
 #include "rendering/ImpostorBake.h" // far-field tree impostor atlas bake (render-only)
 #include "rendering/ImpostorCoverage.h"
+#include "rendering/LightingReport.h"
 #include "rendering/LightningBolt.h" // Deterministic bolt geometry.
 #include "rendering/LiveStrikeComposer.h"
 #include "rendering/LiveStrikeVisibility.h"
@@ -2433,6 +2434,27 @@ int main(int argc, char* argv[]) {
         (!pin_clear_weather || g_app.capture.timelapse_frames <= 0)) {
         return refuse_verdict_run("--timelapse-weather accepts only clear in a timelapse run");
     }
+    // An authored look and a lighting preset, for captures and look development.
+    Luminumbra::Rendering::LightingSettings lighting_settings;
+    if (HasCommandLineOption(argc, argv, "--lighting-preset")) {
+        const auto preset = Luminumbra::Rendering::ParseLightingPreset(
+            GetCommandLineOption(argc, argv, "--lighting-preset", ""));
+        if (!preset)
+            return refuse_verdict_run("--lighting-preset accepts low, high or ultra-rt");
+        lighting_settings.preset = *preset;
+    }
+    Luminumbra::Rendering::LookParameters look_parameters;
+    if (HasCommandLineOption(argc, argv, "--look-model")) {
+        std::ifstream look_file(GetCommandLineOption(argc, argv, "--look-model", ""),
+                                std::ios::binary);
+        const std::string look_bytes{std::istreambuf_iterator<char>(look_file), {}};
+        std::string look_error;
+        const auto look = Luminumbra::Rendering::LookModel::Parse(look_bytes, look_error);
+        if (!look)
+            return refuse_verdict_run("--look-model: " + look_error);
+        look_parameters = look->Resolve(GetCommandLineOption(argc, argv, "--look-biome", ""),
+                                        GetCommandLineOption(argc, argv, "--look-scene", ""));
+    }
     // The verdict records at most kMaxFrames; plain time-lapses keep their old limit.
     if (capture_verdict &&
         g_app.capture.timelapse_frames >
@@ -3160,6 +3182,26 @@ int main(int argc, char* argv[]) {
     // before any capture frame renders.
     if (pin_native_render_scale && renderPipeline.render_scale() != 1.0f) {
         renderPipeline.set_render_scale(1.0f);
+    }
+    {
+        const auto& gpu = g_app.hardwareInfo->inputs;
+        renderPipeline.set_lighting_capabilities(
+            {.hardware = Luminumbra::Rendering::GlLightingHardware(
+                 gpu.vendor,
+                 luminumbra::core::IsSoftwareGlRenderer(gpu.vendor, gpu.renderer),
+                 gpu.dedicatedVideoMemoryBytes)});
+        renderPipeline.set_lighting_settings(lighting_settings);
+        renderPipeline.set_look(look_parameters);
+        for (const auto& entry :
+             Luminumbra::Rendering::DescribeLighting(renderPipeline.resolve_lighting().report)) {
+            if (!entry.applied)
+                LUMINUMBRA_CORE_INFO("Lighting {}: requested {}, using {} ({}: {})",
+                                     entry.name,
+                                     entry.requested,
+                                     entry.effective,
+                                     entry.refusal,
+                                     entry.reason);
+        }
     }
     // Render-optimization (cloud-raymarch-optimization): apply the reduced-res
     // sky-dome quality once the GL targets exist. No-op at 0 (full).

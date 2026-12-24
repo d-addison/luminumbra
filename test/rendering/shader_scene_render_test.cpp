@@ -744,6 +744,79 @@ TEST_F(HdrScene, IndirectSpecularUsesViewDependentOcclusion) {
     EXPECT_NEAR(occluded / open, std::pow(1.5f, std::exp2(-16.f * .28f - 1.f)) - .5f, .002f);
 }
 
+// A neutral look must not move a pixel, and each knob must do its own job.
+TEST_F(HdrScene, AuthoredLookShapesThePresentedPicture) {
+    std::vector<float> ramp(PixelCount * 4, 1.f);
+    for (std::size_t y = 0; y < Size; ++y)
+        for (std::size_t x = 0; x < Size; ++x)
+            for (std::size_t c = 0; c < 3; ++c)
+                ramp[4 * (Size * y + x) + c] = static_cast<float>(x) / (Size - 1);
+    const auto scene = Image(Size, ramp.data());
+    struct Knobs {
+        int enabled = 1;
+        float curve = 1.f;
+        float low = 1.f;
+        float high = 1.f;
+        float quantization = 0.f;
+        float banding = 0.f;
+    };
+    const auto row = [&](const Knobs& look) {
+        Begin("post.frag");
+        Bind("u_scene", 0, scene);
+        Bind("u_bloom", 1, scene);
+        glUniform1i(Uniform("u_lookLut"), 2);
+        glUniform1i(Uniform("u_lookEnabled"), look.enabled);
+        glUniform1f(Uniform("u_lookToneCurve"), look.curve);
+        glUniform3f(Uniform("u_lookRampLow"), look.low, 1.f, 1.f);
+        glUniform3f(Uniform("u_lookRampHigh"), look.high, 1.f, 1.f);
+        glUniform1f(Uniform("u_lookQuantization"), look.quantization);
+        glUniform1f(Uniform("u_lookBanding"), look.banding);
+        const auto output = Image(Size);
+        Draw(output, Size);
+        auto red = Red(output, Size);
+        red.resize(Size);
+        return red;
+    };
+    const auto plain = row({.enabled = 0});
+    const auto neutral = row({});
+    if (HasFailure())
+        return;
+    const auto levels = [](const std::vector<float>& values) {
+        // Flat runs, counted on 8-bit steps like the display would show them.
+        std::size_t count = 1;
+        for (std::size_t i = 1; i < values.size(); ++i)
+            count += std::lround(values[i] * 255.f) != std::lround(values[i - 1] * 255.f);
+        return count;
+    };
+    for (std::size_t x = 0; x < Size; ++x)
+        ASSERT_NEAR(neutral[x], plain[x], .0005f) << x;
+
+    const auto deeper = row({.curve = 1.15f});
+    const auto softer = row({.curve = .85f});
+    const auto cool = row({.low = .7f, .high = 1.1f});
+    constexpr std::size_t shade = Size / 16;
+    constexpr std::size_t middle = Size / 4;
+    EXPECT_LT(deeper[middle], plain[middle] - .01f);
+    EXPECT_GT(softer[middle], plain[middle] + .01f);
+    EXPECT_LT(cool[shade], plain[shade] - .02f);
+    EXPECT_GT(cool[Size - 1], plain[Size - 1] + .005f);
+
+    const auto flat = row({.quantization = 1.f});
+    const auto bands = row({.banding = 1.f});
+    EXPECT_GT(levels(plain), 80u);
+    EXPECT_LE(levels(flat), 16u);
+    EXPECT_LT(levels(bands), levels(plain));
+    for (std::size_t x = 1; x < Size; ++x) {
+        ASSERT_GE(bands[x], bands[x - 1] - .0005f) << x;
+        ASSERT_NEAR(bands[x], plain[x], .125f) << x;
+        // Night detail lives below the first band and stays smooth.
+        if (plain[x] < .12f) {
+            ASSERT_NEAR(bands[x], plain[x], .0005f) << x;
+        }
+    }
+    EXPECT_GE(*std::min_element(flat.begin(), flat.end()), 4.f / 255.f - .0005f);
+}
+
 TEST_F(HdrScene, EmissionBloomThresholdAndTonemapOnly) {
     for (const float strength : {.5f, .75f, 1.f, 1.25f, 1.5f, 2.f, 8.f}) {
         SCOPED_TRACE(strength);

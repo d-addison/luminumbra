@@ -1,6 +1,7 @@
 #pragma once
 #include "MeshLod.h"
 #include "RenderingDefaults.h"
+#include "RuntimeLighting.h"
 
 #include "RenderFrameTypes.h" // DirectionalLight/PointLight/WeatherType/Weather/Cloud/Lightning (by value/ptr)
 #include "RenderResourceHandles.h"
@@ -242,6 +243,9 @@ struct RenderContext {
     //  metered value; photo-mode manual EV overrides. Render-only — it feeds
     // only u_exposure, never world_hash.
     float exposure = 0.0f;
+
+    // Requested look and lighting values. Neutral by default.
+    RuntimeLighting lighting;
 
     // Group O — froxel volumetric quality (0 = both compute stages are no-ops).
     int volumetric_quality =

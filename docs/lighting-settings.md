@@ -66,6 +66,50 @@ boundary.
 | Atmospheric scatter scale | 1 | 0 to 4 |
 | Bloom intensity | 0.1 | 0 to 4 |
 
+## What the client draws
+
+`RenderPipeline` applies these requests each frame. Defaults leave the picture
+unchanged. Set the host layer with `set_lighting_settings`, the current scene
+with `set_scene_lighting` and the authored look with `set_look`. Call
+`resolve_lighting()` to read what the passes draw. It starts from the plan and
+corrects every value the renderer cannot honour:
+
+- Local shadows, opaque screen-space reflections and all ray effects report
+  `renderer_feature_missing`, so the effective tier is Low.
+- Cascaded shadows and ambient occlusion are always drawn. Asking for them off
+  reports `renderer_feature_missing`.
+- The user's graphics settings have the last word on bloom and volumetrics. A
+  request can hold them back. Asking for one the user switched off reports
+  `disabled_by_graphics_settings`.
+- Bloom without a request keeps the shipped strength of 0.08.
+
+| Control | Where it acts |
+| --- | --- |
+| Exposure bias | The display transform, once, for the whole picture and sky |
+| Contrast, shadow tint | The display grade on everything except the bare sky |
+| Shadow fill, ambient tint and intensity | Ambient light on opaque surfaces. A fill of 1 doubles it. |
+| Scatter scale | Light scattered into distance haze, not the volumetric shafts |
+| Tone curve | Midtones after the filmic curve. Above 1 deepens them. |
+| Colour ramp | Multipliers from dark to bright after the tone curve |
+| Banding | Eight soft light bands. The darkest stays smooth. |
+| Quantization | Flattens colour to 16 display steps per channel |
+
+The look is the base layer. Exposure stops add to it. Contrast, shadow tint and
+fill multiply it. The static studio stays neutral whatever is set.
+
+Try a look in the client with `--look-model FILE`, a document in the
+[look model schema](schemas/look-model.v1.schema.json). `--look-biome NAME` and
+`--look-scene NAME` choose its layers for the whole run. The client does not
+switch layers as the player crosses biomes. `--lighting-preset` accepts `low`,
+`high` or `ultra-rt`. Startup logs each refused setting. Capture manifests
+record `lighting_values`, `look_values` and `lighting_refused`.
+
+`RenderPipeline::light_submissions()` returns the queue the client draws from.
+Submit before the frame is prepared. That frame draws the accepted point lights
+and clears the queue, so submit again each frame. Other kinds report
+`Disallowed` and shadow casters report `FrameShadows`. Submitted lights share
+the frame's fixed light slots with the world, nearest first.
+
 ## Submit a light or effect
 
 C++20 hosts link `Luminumbra::ModuleContracts` and include

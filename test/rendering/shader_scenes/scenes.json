@@ -149,7 +149,7 @@
     "res/shaders/grass_compact_prefix.comp": "efcb77ed4b0f514887b79883345b16e7485dbbb9317ce607db3344413b5a1203",
     "res/shaders/grass_scatter.comp": "a920ac3e87e7677098b67dab6beb81626319e16ab1f5bb9c352ac814e0b6ae52",
     "res/shaders/instanced_mesh.vert": "5b7f0ecdb38c04ef8545d4fda0224b892f45c16243b203fc23486836fd302b4e",
-    "res/shaders/lighting_pass.frag": "39709deae75c38ebd3bfc5ab2d79b8b3bc4035cffc647ad226460ef156c383d7",
+    "res/shaders/lighting_pass.frag": "c7221f902be066e079f788e9a6f4b28d0e8e083b0b90565b28236beac7b24964",
     "res/shaders/lod_fade.glsl": "06d5aaf3ef79bfc28b854ea42e6953fc4b63ca3abec6d7d1ec21ad20538cef59",
     "res/shaders/magical_particles.frag": "61f548c6383520ddbdc8de4c8ba7191291f57251aa94b105aa2ebeb8515292b2",
     "res/shaders/plant_procgen.frag": "211c6f972430d4276696dd666627d5eaca97c42ce75f70a073c347294c0831da",
@@ -168,7 +168,7 @@
     "res/shaders/tree_impostor.vert": "f012df31c9d2a8483453eee8dbb1f932cb72253a712ce00f5e64a2fffa793e04",
     "src/luminumbra_client/rendering/Camera.h": "344243b893587f9dbf5a471d21ddb9c7e8cbf78cd32b633b35dcfca423837403",
     "src/luminumbra_client/rendering/SkyAtmosphereLut.ipp": "6e623681547a049f25e56a57c6e36f5bb9aaa14579e7538405b6ff17619f53e6",
-    "test/rendering/shader_scene_render_test.cpp": "418f12779992dfdc0f02651fab42f3af4d15504d6dc3c38696506519031af858"
+    "test/rendering/shader_scene_render_test.cpp": "6ed141f55a25de1a9ab324a7373596c7d8ce499eaa9f16573247e4ae90848952"
   },
   "reference_capture": {
     "material": {

@@ -181,6 +181,7 @@ uniform int u_strikeLightCount;
 uniform float u_caveAmbientOcclusion;  // master gate: 0 = OFF (C++ sets the shipping default to 1)
 uniform float u_caveSkyMaxDist;        // metres of upward ray to probe
 uniform int   u_caveSkySteps;          // march samples
+uniform vec3 u_ambientLook = vec3(1.0); // requested ambient tint and shadow fill
 uniform float u_caveAmbientFloor;      // residual ambient deep inside (0..1)
 uniform float u_caveThickness;         // m: occluder depth band
 uniform mat4  u_projection;            // view -> clip, to step the ray in screen space
@@ -1250,6 +1251,7 @@ void main() {
     // Diffuse keeps its AO. Indirect specular uses view-dependent occlusion.
     ambientSpecular *= specularOcclusion(NdotV_amb, ao, Roughness);
     vec3 ambient = (ambientDiffuse * ao + ambientSpecular) * skyVis;
+    ambient *= u_ambientLook;
 
     // EMISSIVE GAMEPLAY MARKERS: PlantProcgenPass beacons (creatures/foragers/food/
     // nest/crystals) pack a per-fragment emissive strength into gNormalMaterial.b

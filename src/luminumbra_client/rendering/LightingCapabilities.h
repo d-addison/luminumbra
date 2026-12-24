@@ -48,7 +48,9 @@ enum class LightingRefusalCode : std::uint8_t {
     MissingNrd,
     NoRaySignals,
     InvalidValue,
-    OutOfRange
+    OutOfRange,
+    RendererFeatureMissing,
+    DisabledByGraphicsSettings
 };
 
 [[nodiscard]] std::string_view GpuVendorName(GpuVendor vendor) noexcept;

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "rendering/LightingCapabilities.h"
+#include "LightingCapabilities.h"
 
 #include <luminumbra/rendering/LightAndEffectSubmissionQueue.h>
 

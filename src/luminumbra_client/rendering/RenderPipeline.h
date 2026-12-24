@@ -21,6 +21,7 @@
 #include "GroundPatch.h"
 #include "ImpostorCoverage.h"
 #include "Landmarks.h"
+#include "LightingRuntime.h"
 #include "Mesh.h"
 #include "NearTerrainRefinement.h"
 #include "RenderContext.h"    // pass contract (make_ssao_context returns by value)
@@ -764,6 +765,31 @@ public:
     }
     int volumetric_quality() const {
         return m_volumetric_quality;
+    }
+    // Lighting requests from the host, the scene and the look. A request takes
+    // effect on the next prepared frame. Defaults leave the picture unchanged.
+    void set_lighting_capabilities(const LightingCapabilities& caps) {
+        m_lighting_request.caps = caps;
+        m_resolved_lighting_state.reset();
+    }
+    void set_lighting_settings(const LightingSettings& settings) {
+        m_lighting_request.settings = settings;
+        m_resolved_lighting_state.reset();
+    }
+    void set_scene_lighting(const LightingOverrides& scene) {
+        m_lighting_request.scene = scene;
+        m_resolved_lighting_state.reset();
+    }
+    void set_look(const LookParameters& look) {
+        m_lighting_request.look = look;
+        m_resolved_lighting_state.reset();
+    }
+    // What the passes draw with the current requests, and why anything differs.
+    [[nodiscard]] ResolvedRuntimeLighting resolve_lighting() const;
+    // Presentation thread only. Bind each mod with for_mod(). The next prepared
+    // frame draws the accepted lights and clears the queue.
+    [[nodiscard]] LightAndEffectSubmissionQueue& light_submissions() {
+        return *m_light_submissions;
     }
     // Run the shader variant manifest on the GL owner thread at startup and
     // staged world entry. Passes retain their quality, replay and failure gates.
@@ -1857,6 +1883,23 @@ private:
     std::unique_ptr<PostPass> m_post_pass;
     bool m_post_lut_enabled = false;
     int m_bloom_quality = 0;
+    struct LightingRequest {
+        LightingCapabilities caps;
+        LightingSettings settings;
+        LightingOverrides scene;
+        LookParameters look;
+    } m_lighting_request;
+    RuntimeLighting m_runtime_lighting;
+    // The renderer state those values were resolved for. Empty after a new request.
+    std::optional<RendererLightingState> m_resolved_lighting_state;
+    [[nodiscard]] RendererLightingState lighting_state() const;
+    void refresh_runtime_lighting();
+    // Heap storage keeps the callbacks' address stable and this object small.
+    std::unique_ptr<LightAndEffectSubmissionQueue> m_light_submissions =
+        std::make_unique<LightAndEffectSubmissionQueue>(RendererSubmissionLimits());
+    [[nodiscard]] int drawn_volumetric_quality() const {
+        return m_runtime_lighting.volumetric_lighting ? m_volumetric_quality : 0;
+    }
     // The aerial/god-rays/TAAU post-passes take a RenderContext& (frame state
     // from ctx; only the pass-owned shaders + TAAU history stay members) so
     // they sit on the same seam as the other pass classes.

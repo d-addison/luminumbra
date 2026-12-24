@@ -248,6 +248,10 @@ std::string_view LightingRefusalCodeName(LightingRefusalCode code) noexcept {
             return "invalid_value";
         case LightingRefusalCode::OutOfRange:
             return "out_of_range";
+        case LightingRefusalCode::RendererFeatureMissing:
+            return "renderer_feature_missing";
+        case LightingRefusalCode::DisabledByGraphicsSettings:
+            return "disabled_by_graphics_settings";
     }
     return "none";
 }
