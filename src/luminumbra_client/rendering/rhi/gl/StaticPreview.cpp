@@ -23,6 +23,11 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+// glad, included above, defines APIENTRY, and windows.h defines it again without a guard.
+// Both spell the same calling convention.
+#ifdef APIENTRY
+#undef APIENTRY
+#endif
 #include <windows.h>
 #else
 #include <dlfcn.h>

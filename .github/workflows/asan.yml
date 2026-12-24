@@ -180,7 +180,8 @@ jobs:
     needs: [changes, fast-lane]
     if: ${{ (github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'ci:asan') && (github.event.action != 'labeled' || github.event.label.name == 'ci:asan'))) && (!cancelled() && ((github.event_name == 'pull_request' && toJSON(github.event.pull_request.draft) != 'false') || needs.changes.outputs.needs_cpp != 'false') && (github.event_name != 'pull_request' || toJSON(github.event.pull_request.draft) != 'false' || needs.fast-lane.result == 'success')) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    # The release branch often starts without a compiler cache.
+    timeout-minutes: ${{ github.ref_name == 'main' && 150 || 90 }}
     strategy:
       fail-fast: false
       max-parallel: 4
