@@ -1691,7 +1691,7 @@ TEST(WorldGenLayerSnapshotTest, BatchedVertexMaterialsMatchPerVertexClassificati
                 MaterialType ref = s.material;
                 if (ref == MaterialType::Air || ref == MaterialType::Water) {
                     const float th = world.GetTerrainHeightAt(pos[i].x, pos[i].z);
-                    const u8 bid = world.BiomeIdAt(pos[i].x, pos[i].z);
+                    const u8 bid = world.SurfaceBiomeIdAt(pos[i].x, pos[i].z);
                     const bool rb = world.RiverInfluenceAt(pos[i].x, pos[i].z) > 0.25f;
                     ref = world.SurfaceMaterialForColumn(pos[i].y - 0.1f, th, bid, rb);
                 }

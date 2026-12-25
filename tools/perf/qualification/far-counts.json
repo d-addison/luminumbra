@@ -1,7 +1,7 @@
 {
   "schema": "luminumbra.far_count_budgets.v1",
   "status": "reviewed",
-  "matrix_sha256": "5babb7a6b28a40e5cb8fcbc30da2176e4f5a25525ff4add0ab545dee8b1fc6b6",
+  "matrix_sha256": "a50ae86bccd1f1712f9b4185e8b70838a0b66e73a677e53332234f2d49268077",
   "limits": {
     "V1": {
       "wanted_records": 26,

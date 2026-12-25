@@ -534,7 +534,7 @@ TEST(HeightSamplingContract, ChunkMaterialWorkReusesHydroLakeAndFeatureCells) {
                 expected = world.SurfaceMaterialForColumn(
                     position.y - 0.1f,
                     world.GetTerrainHeightAt(position.x, position.z),
-                    world.BiomeIdAt(position.x, position.z),
+                    world.SurfaceBiomeIdAt(position.x, position.z),
                     world.RiverInfluenceAt(position.x, position.z) > 0.25f);
             }
             EXPECT_EQ(materials[i], static_cast<Luminumbra::u32>(expected));

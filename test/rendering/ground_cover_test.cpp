@@ -8,6 +8,7 @@
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/world/BiomeTable.h"
 #include "luminumbra_common/world/Ecotope.h"
+#include "luminumbra_common/world/TerrainPresetLoader.h"
 #include "rendering/Camera.h"
 #include "rendering/FoliageGroundWork.h"
 #include "rendering/FoliageSurface.h"
@@ -21,6 +22,7 @@
 #include <chrono>
 #include <cmath>
 #include <fstream>
+#include <iostream>
 #include <map>
 #include <memory>
 #include <nlohmann/json.hpp>
@@ -1016,5 +1018,80 @@ TEST_F(GroundCoverTest, ReloadAppliesBothVariantWeightsAndSeedToCachedSurfaces) 
     ASSERT_NO_FATAL_FAILURE(rebuild(palette, 424242, 4));
     ExpectSame(original, cpu.pass().instances());
 }
+
+// #2960: a column's plant kinds came from the biome at its centre, so they switched along straight
+// chunk borders. With the shipped table the last two metres of one column and the first two of the
+// next grow nearly the same mix, wherever two biomes meet.
+TEST(GroundCoverTable, ShippedBiomesMixPlantKindsAcrossChunkBorders) {
+    const auto preset = Luminumbra::world::LoadTerrainPreset(
+        root / "worlds/atlas/presets/temperate_forest.json", root / "data");
+    ASSERT_TRUE(preset.ok);
+    const Luminumbra::Systems::SHIELD_WorldSystem world(nullptr, nullptr, preset.params, 424242);
+    const auto table =
+        GroundCover::Compile(Json::parse(ReadAtlasFile(palette)), &world.biome_table(), 424242, {});
+    constexpr int kExtent = Luminumbra::CHUNK_SIZE_X;
+    constexpr float kStrip = 2.0f;
+    using Mix = std::map<std::string, int>;
+    std::map<std::pair<int, int>, std::array<Mix, 2>> borders;
+    const auto grow = [&](int cx, int cz, float lo, Mix& mix) {
+        const auto at = [&](int c) {
+            return (static_cast<float>(c) + 0.5f) * kExtent;
+        };
+        const float height = world.GetTerrainHeightAt(at(cx), at(cz));
+        const int cy = static_cast<int>(std::ceil(height / Luminumbra::CHUNK_SIZE_Y)) - 1;
+        const auto tile = Luminumbra::Rendering::FoliageScatterColumn(world, {cx, cy, cz});
+        ASSERT_TRUE(tile);
+        if (!tile)
+            return;
+        const FoliagePlacement placement(*tile, &table, 1);
+        for (std::uint32_t i = 0; i < placement.count; ++i) {
+            const auto hit = placement.sample(*tile, i, [](float, float) {
+                return Luminumbra::Rendering::FoliageGroundSample{8, 0, 1, true};
+            });
+            if (hit.w > 0 && hit.x >= lo && hit.x < lo + kStrip)
+                ++mix[table.cards.at(FoliagePlacement::card_index(hit.w)).part];
+        }
+    };
+    for (int cz = -32; cz < 32; ++cz)
+        for (int cx = -32; cx < 32; ++cx) {
+            const auto biome = [&](int c) {
+                return static_cast<int>(world.BiomeIdAt((static_cast<float>(c) + 0.5f) * kExtent,
+                                                        (static_cast<float>(cz) + 0.5f) * kExtent));
+            };
+            const int left = biome(cx), right = biome(cx + 1);
+            if (left == right)
+                continue;
+            const auto border = static_cast<float>((cx + 1) * kExtent);
+            auto& mixes = borders[{left, right}];
+            ASSERT_NO_FATAL_FAILURE(grow(cx, cz, border - kStrip, mixes[0]));
+            ASSERT_NO_FATAL_FAILURE(grow(cx + 1, cz, border, mixes[1]));
+        }
+    int compared = 0;
+    for (const auto& [biomes, mixes] : borders) {
+        std::array<int, 2> totals{};
+        std::set<std::string> kinds;
+        for (std::size_t side = 0; side < 2; ++side)
+            for (const auto& [kind, count] : mixes[side])
+                totals[side] += count, kinds.insert(kind);
+        if (std::min(totals[0], totals[1]) < 400)
+            continue;
+        ++compared;
+        double moved = 0;
+        for (const auto& kind : kinds) {
+            const auto share = [&](std::size_t side) {
+                const auto found = mixes[side].find(kind);
+                return found == mixes[side].end()
+                           ? 0.0
+                           : static_cast<double>(found->second) / totals[side];
+            };
+            moved += 0.5 * std::abs(share(0) - share(1));
+        }
+        std::cout << "biomes " << biomes.first << " | " << biomes.second << ": " << totals[0]
+                  << " and " << totals[1] << " plants, " << moved << " of the mix changes\n";
+        EXPECT_LT(moved, 0.2) << "biomes " << biomes.first << " and " << biomes.second;
+    }
+    EXPECT_GT(compared, 2);
+}
+
 } // namespace
 } // namespace FoliageTest

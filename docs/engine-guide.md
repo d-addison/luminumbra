@@ -1928,7 +1928,8 @@ defaults. Explicit switches take precedence.
 Set `"blend_width_m": 16` alongside `biomes` in a biome table for an eight-metre
 transition on each side of a border. The value must be finite and nonnegative.
 Omitting it or setting it to zero preserves the original table hash, surface
-classification and scatter placement. The shipped tables retain this default.
+classification and scatter placement. The shipped presets use
+`atlas_biomes.json`, which sets 16; `biomes.json` keeps the default for older presets.
 A positive width changes the terrain cache key.
 
 The first matching row still determines the biome ID, wildlife and reverb.

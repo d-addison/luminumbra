@@ -20,9 +20,9 @@ compact ASCII JSON with a trailing newline. Traversal SHA-256 pins use decoded
 UTF-8 with universal newline translation, including the final newline.
 
 The matrix and traversal headers pin the decimal `ComputeTerrainParamsHash`
-values checked by `FarBudgetWorldSpec`. Mountains uses `18278129285455927469`,
-cave-dense uses `18372456040489615581` and default and edited share the
-pre-edit identity `7874796651955330707`. The test also checks repeatability
+values checked by `FarBudgetWorldSpec`. Mountains uses `17900025439910882392`,
+cave-dense uses `503548156755067428` and default and edited share the
+pre-edit identity `5452236667030591454`. The test also checks repeatability
 and compares generated samples with a different seed.
 
 The ordered edited recipe is stored in the matrix. Four overlapping radius-5 m
