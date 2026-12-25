@@ -2681,7 +2681,7 @@ TEST(DiagnosticContributions, EveryFullscreenOverlayDrawIsGuardedByAFillPolygonM
     }
     EXPECT_EQ(draws, 2U);
     const auto begin = pass.find("void DebugView::execute(const RenderContext& ctx, int view) {");
-    const auto end = pass.find("void DebugView::bind_sources(", begin);
+    const auto end = pass.find("void DebugView::draw_without_opengl(", begin);
     ASSERT_NE(begin, std::string::npos);
     ASSERT_NE(end, std::string::npos);
     const auto execute = pass.substr(begin, end - begin);
