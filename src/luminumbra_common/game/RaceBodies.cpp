@@ -219,6 +219,32 @@ float ViewForwardMm(const RaceBody& race, float pitch_deg, std::size_t posture) 
     return level + curve - static_cast<float>(list.front().forward_mm);
 }
 
+std::int32_t SettledForwardMm(const RaceBody& race, std::int32_t pitch_units, std::size_t posture) {
+    const auto stance = std::min(posture, race.stance_forward_mm.size() - 1);
+    const std::int64_t level =
+        race.stance_forward_mm[stance] > 0 ? race.stance_forward_mm[stance] : race.view_forward_mm;
+    const auto& list = race.view_forward_by_pitch;
+    constexpr std::int64_t kUnitsPerDegree = 256;
+    if (list.empty() || pitch_units >= list.front().pitch_deg * kUnitsPerDegree)
+        return static_cast<std::int32_t>(level);
+    std::int64_t curve = list.back().forward_mm;
+    for (std::size_t i = 1; i < list.size(); ++i) {
+        const std::int64_t below = list[i].pitch_deg * kUnitsPerDegree;
+        if (pitch_units < below)
+            continue;
+        const std::int64_t above = list[i - 1].pitch_deg * kUnitsPerDegree;
+        const std::int64_t span = above - below;
+        const std::int64_t num =
+            static_cast<std::int64_t>(list[i].forward_mm - list[i - 1].forward_mm) *
+            (above - pitch_units);
+        // Halfway rounds away from zero, on every machine alike.
+        const std::int64_t step = num >= 0 ? (num + span / 2) / span : -((-num + span / 2) / span);
+        curve = list[i - 1].forward_mm + step;
+        break;
+    }
+    return static_cast<std::int32_t>(level + curve - list.front().forward_mm);
+}
+
 float ViewRayGapMm(const RaceBody& race, float pitch_deg, std::size_t posture) {
     constexpr float kRadiansPerDegree = 0.017453292519943295f;
     return std::fabs(ViewForwardMm(race, pitch_deg, posture) *

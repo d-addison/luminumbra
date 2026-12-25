@@ -5,7 +5,9 @@
 #include "../support/SessionBodyWorld.h"
 
 #include "luminumbra_common/components/PlantComponents.h"
+#include "luminumbra_common/body/IntentLedger.h"
 #include "luminumbra_common/game/RaceBodies.h"
+#include "luminumbra_common/game/SettledEye.h"
 #include "luminumbra_common/game/RuntimeCheckpoint.h"
 #include "luminumbra_common/game/SessionInput.h"
 #include "luminumbra_common/game/ThrownItems.h"
@@ -268,8 +270,10 @@ TEST_F(SessionActionsTest, ThePlayersRaceDecidesWhereItsReachStarts) {
         const auto feet = avatars.at(players.roster().Find(player)->avatar).position;
         for (float z = feet.z; z < feet.z + 2.0f * reach; z += 0.05f) {
             const auto aim = Ground(feet.x, z);
-            const float high = glm::distance(feet + Vec3(0.0f, 1.7f, 0.0f), aim);
-            const float low = glm::distance(feet + Vec3(0.0f, 1.0f, 0.0f), aim);
+            // The eye sits a little ahead of the body: both races look along +z at the start.
+            constexpr float kAhead = 0.09f;
+            const float high = glm::distance(feet + Vec3(0.0f, 1.7f, kAhead), aim);
+            const float low = glm::distance(feet + Vec3(0.0f, 1.0f, kAhead), aim);
             if (high > reach + 0.02f && low < reach - 0.02f)
                 return aim;
         }
@@ -277,6 +281,79 @@ TEST_F(SessionActionsTest, ThePlayersRaceDecidesWhereItsReachStarts) {
     };
     EXPECT_EQ(Do(3, Kind::Dig, edge(3)), Result::Done);
     EXPECT_EQ(Do(4, Kind::Dig, edge(4)), Result::TooFar);
+}
+
+// The ray starts at the eye that the stance and the pitch settle into, on the host and on every
+// guest alike: a player that crouches, crawls or looks down is measured from where its view is
+// and not from the standing height. Red: the ray stayed at the standing eye of the race, so a
+// crawling player reached as far as a standing one.
+TEST_F(SessionActionsTest, TheRayStartsAtTheEyeOfTheStanceAndPitchOnTheHostAndAGuest) {
+    auto races = std::make_shared<luminumbra::game::RaceBodies>();
+    std::vector<std::string> errors;
+    ASSERT_TRUE(races->Parse(
+        R"({"schema":"luminumbra.race_bodies.v1","races":{"low":{"selectable":true,
+"eye_height_mm":1500,"view_forward_mm":100,"stance_eye_mm":[1500,958,337],
+"stance_forward_mm":[100,533,346],"view_forward_by_pitch":[[0,100],[-45,120],[-90,370]]}}})",
+        errors));
+    players.SetRaces(races);
+    ASSERT_TRUE(Tick({{Luminumbra::Net::SessionEventKind::Activate,
+                       3,
+                       1,
+                       Luminumbra::World::EncodeSessionSpawn(
+                           {.body = Luminumbra::World::SessionBodyKey(3),
+                            .anchor = Support::StandingEye(*session, 112.0f, 100.0f),
+                            .character = "low"})}}));
+    for (int i = 0; i < 10; ++i)
+        ASSERT_TRUE(Tick());
+    auto* entry = session->BodyRoster().Find(Luminumbra::World::SessionBodyKey(3));
+    ASSERT_NE(entry, nullptr);
+    const auto* race = &races->Find("low");
+    // A throw changes nothing when it is refused for its hands, so it can be asked again and
+    // again: the answer tells the reach alone.
+    const float reach = SessionActionReach(Kind::Throw);
+    const auto edges = [&](std::uint8_t posture, std::int32_t pitch) {
+        auto state = entry->ledger.state();
+        state.posture = posture;
+        state.pitch = pitch;
+        entry->ledger = luminumbra::body::IntentLedger(state);
+        const auto eye = luminumbra::game::SettleEye(race, state);
+        // The nearest ground ahead that is out of reach, and the last one that is in.
+        const float feet_x = static_cast<float>(state.position_mm[0]) * 0.001f;
+        const float feet_z = static_cast<float>(state.position_mm[2]) * 0.001f;
+        std::optional<float> inside, outside;
+        for (float z = feet_z + 1.0f; z < feet_z + 16.0f; z += 0.02f) {
+            const auto aim = Ground(feet_x, z);
+            const auto at = Luminumbra::TestSupport::Value(SessionActionAim(aim));
+            const bool in = luminumbra::game::Reaches(
+                eye, at, static_cast<std::int64_t>(std::lround(reach * 1000.0f)));
+            if (in)
+                inside = z;
+            else if (inside && !outside)
+                outside = z;
+        }
+        return std::pair{inside, outside};
+    };
+    std::vector<float> edge_of_each;
+    for (const std::uint8_t posture : {0, 1, 2}) {
+        for (const auto pitch : {0, -45 * 256, -luminumbra::body::kPitchMax}) {
+            const auto [inside, outside] = edges(posture, pitch);
+            ASSERT_TRUE(inside && outside) << int{posture} << " " << pitch;
+            const auto feet_x =
+                static_cast<float>(entry->ledger.state().position_mm[0]) * 0.001f;
+            // Aim just inside and just beyond the settled reach. The host decides alike for
+            // each: a guest runs the same body and table and has the same answer.
+            const auto near = Ground(feet_x, *inside);
+            const auto far = Ground(feet_x, *outside);
+            EXPECT_EQ(Do(3, Kind::Throw, near), Result::NothingHeld) << int{posture} << " " << pitch;
+            EXPECT_EQ(Do(3, Kind::Throw, far), Result::TooFar) << int{posture} << " " << pitch;
+            edge_of_each.push_back(*inside);
+            // The tick that ran the action did not move the body out of its stance.
+            EXPECT_EQ(entry->ledger.state().posture, posture);
+        }
+    }
+    // Each stance reaches its own ground: not all nine stop where the standing eye does.
+    std::ranges::sort(edge_of_each);
+    EXPECT_GT(edge_of_each.back() - edge_of_each.front(), 0.2f);
 }
 
 TEST_F(SessionActionsTest, APlayerThatAsksTooFastIsRefusedAndNobodyElseIs) {

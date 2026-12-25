@@ -3395,6 +3395,7 @@ add_executable(world_open_refusal_test
     simulation/DurableBodies_test.cpp
     simulation/BipedRoster_test.cpp
     simulation/RaceBodies_test.cpp
+    simulation/SettledEye_test.cpp
     net/BodyPredictionHistory_test.cpp
     net/BodyPredictionSoak_test.cpp
     common/BodyReplayCheckpoints_test.cpp

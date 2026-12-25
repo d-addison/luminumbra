@@ -39,8 +39,8 @@ struct RaceBody {
     // How much further forward the eye sits when the view tips down, so that it stays clear of the
     // chest: {pitch in whole degrees (0 level, negative looking down), millimetres}, the
     // first entry level and equal to view_forward_mm, pitches falling. What it adds to the
-    // level value is added to the stance's forward offset. Empty adds nothing. View only: the
-    // action ray never reads it.
+    // level value is added to the stance's forward offset. Empty adds nothing. The action ray
+    // reads it too, see SettledEye.h.
     struct ForwardAtPitch {
         std::int32_t pitch_deg = 0;
         std::int32_t forward_mm = 0;
@@ -66,6 +66,10 @@ struct RaceBody {
 // interpolated between the listed pitches and held beyond the first and last.
 [[nodiscard]] float ViewForwardMm(const RaceBody& race, float pitch_deg, std::size_t posture = 0);
 // How far the view's centre line runs from the action ray, which starts at the body's eye
+// The same forward distance in whole millimetres from a pitch in 1/256 degree (positive looks
+// up), worked out with integers only, so that every machine reaches from the same point.
+[[nodiscard]] std::int32_t
+SettledForwardMm(const RaceBody& race, std::int32_t pitch_units, std::size_t posture = 0);
 // without the forward offset and points the same way, in millimetres.
 [[nodiscard]] float ViewRayGapMm(const RaceBody& race, float pitch_deg, std::size_t posture = 0);
 

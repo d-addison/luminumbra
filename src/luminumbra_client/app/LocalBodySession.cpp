@@ -375,7 +375,8 @@ void LocalBodySession::GatherCover() {
     }
     body::WorkBudget work;
     // Without readable cover the view still follows the body. It only cannot retract.
-    if (m_session.GatherBodyScene(box, m_cover, work))
+    m_coverReadable = m_session.GatherBodyScene(box, m_cover, work);
+    if (m_coverReadable)
         body::FinalizeCandidates(m_cover);
     if (m_cover.fault != body::SweepFault::None) {
         m_cover.fault = body::SweepFault::None;
@@ -385,10 +386,12 @@ void LocalBodySession::GatherCover() {
 
 void LocalBodySession::Present(float seconds) {
     m_view.reset();
+    m_rayOrigin.reset();
     if (!m_joined || m_host->Detached())
         return;
     // The eye sinks to the race's own height for the stance, and sits further forward the
-    // further the view tips down. Both are the view only; the action ray does not read them.
+    // further the view tips down. The camera gets there smoothly. The action ray starts at the
+    // settled place at once, see RayOrigin.
     const float drop = static_cast<float>(luminumbra::game::StanceEyeMm(m_race, 0) -
                                           luminumbra::game::StanceEyeMm(m_race, m_current.posture)) /
                        1000.0f;
@@ -428,6 +431,19 @@ void LocalBodySession::Present(float seconds) {
         body::WorkBudget retry;
         m_view = m_host->Present(input, kOpen, retry);
     }
+    // The host works out the same point from the committed body, with the same wall rule: an
+    // unreadable cover leaves the eye on the body's axis.
+    auto settled = luminumbra::game::SettleEye(&m_race, m_current);
+    if (m_coverReadable) {
+        body::WorkBudget reach;
+        luminumbra::game::HoldBack(settled, m_cover, reach);
+    } else {
+        settled.eye = settled.axis;
+    }
+    m_rayOrigin = glm::vec3(static_cast<float>(settled.eye.x),
+                            static_cast<float>(settled.eye.y),
+                            static_cast<float>(settled.eye.z)) /
+                  1000.0f;
 }
 
 float LocalBodySession::TickShare(float seconds) {

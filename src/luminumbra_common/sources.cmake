@@ -275,6 +275,7 @@ set(COMMON_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/game/BodyItemProfile.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/BipedRoster.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/RaceBodies.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/SettledEye.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/BodyEffects.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/LiveCombat.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/SessionAuthority.cpp

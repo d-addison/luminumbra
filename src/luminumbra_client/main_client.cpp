@@ -1326,7 +1326,13 @@ struct PlayerVerbs {
     Luminumbra::Rendering::Camera& camera;
     Luminumbra::Client::IAudioManager* audio;
     Luminumbra::world::GameSession& session;
+    // Where the action ray starts: the settled eye of the own body, as the host works it out,
+    // and else the camera. The camera is smoothed on its way there.
+    std::optional<glm::vec3> ray = {};
 
+    [[nodiscard]] glm::vec3 Eye() const {
+        return ray ? *ray : glm::vec3(camera.Position);
+    }
     [[nodiscard]] bool Down(int key) const {
         return router.GameplayKeyAllowed(key) && glfwGetKey(window, key) == GLFW_PRESS;
     }
@@ -1582,7 +1588,7 @@ static void HandleTerraformVerbs(const PlayerVerbs& verbs) {
     // Aim where the player looks: a point ~5 m down the camera ray.
     constexpr float kReach = 5.0f, kRadius = 3.0f;
     const glm::vec3 aim =
-        glm::vec3(verbs.camera.Position) + glm::normalize(verbs.camera.Front) * kReach;
+        verbs.Eye() + glm::normalize(verbs.camera.Front) * kReach;
     const int n = world->EditTerrainVoxel(
         Luminumbra::Vec3(aim.x, aim.y, aim.z), kRadius, fill, verbs.session.GetPhysicsSystem());
     const float height = world->GetTerrainHeightAt(aim.x, aim.z);
@@ -1677,7 +1683,7 @@ static bool HandlePropVerbs(
     const App::PropGroundHeight ground = [world](double x, double z) {
         return world->GetTerrainHeightAt(static_cast<float>(x), static_cast<float>(z));
     };
-    const glm::dvec3 eye(verbs.camera.Position);
+    const glm::dvec3 eye(verbs.Eye());
     const glm::dvec3 front(verbs.camera.Front);
     const auto held = props->HeldBy(body);
     const auto sight =
@@ -1732,7 +1738,7 @@ static void HandleVisitVerbs(const PlayerVerbs& verbs,
                 species[static_cast<std::size_t>(hud.game->farmSelectedSpecies) % species.size()]
                     .id;
         }
-        const glm::vec3 eye(verbs.camera.Position);
+        const glm::vec3 eye = verbs.Eye();
         (void)visit.Act(kind, eye, verbs.camera.Front, planted);
     };
     const auto ask = [&](IA key, bool& previous, Kind kind) {
@@ -1745,7 +1751,7 @@ static void HandleVisitVerbs(const PlayerVerbs& verbs,
         const auto aimed = Luminumbra::Client::AimVisitAction(Kind::Water,
                                                               *world,
                                                               verbs.session.GetGroundObjects(),
-                                                              glm::vec3(verbs.camera.Position),
+                                                              verbs.Eye(),
                                                               verbs.camera.Front,
                                                               {},
                                                               nullptr);
@@ -1800,12 +1806,15 @@ static void HandleVisitVerbs(const PlayerVerbs& verbs,
     }
 }
 
+static const std::optional<glm::vec3> kNoRayOrigin;
+
 static void HandlePlayerVerbs(ClientAppContext& g_app,
                               GLFWwindow* window,
                               GameState currentState,
                               const RuntimeScenarioConfig& scenario_config,
                               const std::filesystem::path& root_dir,
                               const Luminumbra::Client::LocalBodyHost* player,
+                              const std::optional<glm::vec3>& rayOrigin,
                               Luminumbra::Rendering::Camera* g_camera,
                               Luminumbra::Client::IAudioManager* audioManager,
                               Luminumbra::world::GameSession* gameSession,
@@ -1819,7 +1828,7 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
         return;
     UpdateFarmSpecies(g_app, root_dir, frame_seconds);
     const PlayerVerbs verbs{
-        g_app, window, inputRouter, *player, *g_camera, audioManager, *gameSession};
+        g_app, window, inputRouter, *player, *g_camera, audioManager, *gameSession, rayOrigin};
     if (visit) {
         HandleVisitVerbs(verbs, *visit, ui, frame_seconds);
         return;
@@ -9267,6 +9276,7 @@ int main(int argc, char* argv[]) {
                                           root_path_str,
                                           g_camera.get(),
                                           g_uiManager.get(),
+                                      g_localPlayer ? g_localPlayer->RayOrigin() : kNoRayOrigin,
                                           audioManager.get(),
                                           gameSession.get(),
                                           scenario_config);

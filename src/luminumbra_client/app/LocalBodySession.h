@@ -10,6 +10,7 @@
 #include "luminumbra_common/body/BodyRegistry.h"
 #include "luminumbra_common/body/IntentLedger.h"
 #include "luminumbra_common/game/RaceBodies.h"
+#include "luminumbra_common/game/SettledEye.h"
 #include "player/BodySounds.h"
 #include "player/LocalBodyHost.h"
 #include "session/RemoteBody.h"
@@ -94,6 +95,13 @@ public:
     // after the frame's ticks. A parked or detached player leaves the camera alone.
     void Present(float seconds);
 
+    // Where the player's action ray starts: the eye after the stance and the pitch have settled,
+    // held back from walls, as the host works it out from the same body. The camera is only
+    // smoothed on the way to it. Empty without a presented view.
+    [[nodiscard]] const std::optional<glm::vec3>& RayOrigin() const {
+        return m_rayOrigin;
+    }
+
     // The view of the last Present that was drawn from a committed body, or null when none was.
     // It carries the model matrix of the body, which a drawn body of the player follows.
     [[nodiscard]] const std::shared_ptr<const Rendering::BodyViewFrame>& View() const {
@@ -151,6 +159,8 @@ private:
     float m_eyeDrop = 0.0f; // metres below the standing eye
     float m_eyeForward = -1.0f; // metres ahead of the body centre at a level view, <0 not set
     std::shared_ptr<const Rendering::BodyViewFrame> m_view;
+    std::optional<glm::vec3> m_rayOrigin;
+    bool m_coverReadable = false;
 
     BodySoundTimeline m_timeline;
     BodySoundUpdate m_sounds;

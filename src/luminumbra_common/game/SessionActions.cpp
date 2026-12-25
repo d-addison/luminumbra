@@ -11,6 +11,7 @@
 #include "../systems/WildTrees.h"
 #include "../world/GameSession.h"
 #include "../world/LooseProps.h"
+#include "SettledEye.h"
 #include "ThrownItems.h"
 
 #include <algorithm>
@@ -31,6 +32,8 @@ using Result = SessionActionResult;
 using luminumbra::foliage::FarmingController;
 
 constexpr float kDefaultEyeHeight = 1.7f;
+// The reach of an action that points at nothing; every real reach is far below it.
+constexpr float kNoReachLimit = 1.0e6f;
 constexpr float kItemRadius = 1.0f;
 constexpr float kHandHeight = 1.4f; // a throw starts here
 constexpr float kBodyHeight = 1.8f;
@@ -79,7 +82,7 @@ struct Actor {
     SessionActions::Player& player;
     const std::vector<luminumbra::foliage::SpeciesTemplate>& species;
     SessionDeed& deed;
-    float eye_height = kDefaultEyeHeight;
+    const luminumbra::game::RaceBody* race = nullptr;
     LooseProps* const props = session.Props();
 
     void Handled(const GroundObject& item) const {
@@ -269,9 +272,44 @@ struct Actor {
                    : Result::Unavailable;
     }
 
+    // The ray of the player starts at the eye of its body after the stance and the pitch have
+    // settled, see SettledEye.h. That is the point the player aimed from, and it is worked out
+    // from the committed body, so the host and every guest have it alike.
+    bool InReach() const {
+        // An action that points at nothing (the choice of the item in the hand) has no reach.
+        if (SessionActionReach(action.kind) >= kNoReachLimit)
+            return true;
+        const auto reach_mm =
+            static_cast<std::int64_t>(std::lround(SessionActionReach(action.kind) * 1000.0f));
+        const auto* entry = session.BodyRoster().Find(self.body);
+        if (!entry) {
+            // A player without a body in the roster reaches from where it stands, as before.
+            const float height =
+                race ? static_cast<float>(race->eye_height_mm) * 0.001f : kDefaultEyeHeight;
+            const Vec3 eye = avatars[self.avatar].position + Vec3(0.0f, height, 0.0f);
+            return glm::distance(eye, aim) <= SessionActionReach(action.kind);
+        }
+        auto eye = luminumbra::game::SettleEye(race, entry->ledger.state());
+        if (eye.eye != eye.axis) {
+            constexpr std::int64_t kMargin = 250;
+            luminumbra::body::PathBox box;
+            box.min_mm = {std::min(eye.axis.x, eye.eye.x) - kMargin,
+                          std::min(eye.axis.y, eye.eye.y) - kMargin,
+                          std::min(eye.axis.z, eye.eye.z) - kMargin};
+            box.max_mm = {std::max(eye.axis.x, eye.eye.x) + kMargin,
+                          std::max(eye.axis.y, eye.eye.y) + kMargin,
+                          std::max(eye.axis.z, eye.eye.z) + kMargin};
+            luminumbra::body::CandidateSet cover;
+            luminumbra::body::WorkBudget budget;
+            if (session.GatherBodyScene(box, cover, budget, std::nullopt))
+                luminumbra::body::FinalizeCandidates(cover);
+            luminumbra::game::HoldBack(eye, cover, budget);
+        }
+        return luminumbra::game::Reaches(eye, action.aim_mm, reach_mm);
+    }
+
     Result Run() const {
-        const Vec3 eye = avatars[self.avatar].position + Vec3(0.0f, eye_height, 0.0f);
-        if (!(glm::distance(eye, aim) <= SessionActionReach(action.kind)))
+        if (!InReach())
             return Result::TooFar;
         switch (action.kind) {
             case Kind::Dig:
@@ -361,7 +399,8 @@ void SessionActions::Apply(GameSession& session,
                      .subject = action.subject};
     state.last_result =
         Actor{session, avatars, roster, *self, tick, action, aim, state, m_seeds->species, deed,
-              EyeHeight(self->character)}
+              m_races && m_races->Has(self->character) ? &m_races->Find(self->character)
+                                                       : nullptr}
             .Run();
     if (state.last_result == Result::Done)
         m_deeds.push_back(deed);
