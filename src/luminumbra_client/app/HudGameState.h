@@ -1,5 +1,6 @@
 #pragma once
 
+#include "BodyShot.h"
 #include "ContainerDraws.h"
 #include "ContainerUse.h"
 #include "FarmSpeciesCache.h"
@@ -46,6 +47,7 @@ struct HudGameState {
     ContainerScreen containerScreen;
     WildfireLooks wildfireLooks; // its burning plants
     HearthCapture hearthCapture;
+    BodyShot bodyShot; // a scripted body for photographs, off in play
     Luminumbra::Client::PlayerRace playerRace; // the race this player plays and its body settings
     Luminumbra::Client::CharacterModels characters; // the models installed here, often none
     Luminumbra::Client::VisitorFigures visitors;    // which of them other players wear

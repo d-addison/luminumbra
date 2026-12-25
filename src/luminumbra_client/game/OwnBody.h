@@ -80,14 +80,16 @@ public:
 
     // Once a frame, after the player's own Present: shows the body of the race's player model
     // for the committed body of `player`, or takes it away when the race has none or the player
-    // is not walking.
+    // is not walking. `role` is Player, the body without its head, unless the view stands outside
+    // the body (a capture), which needs the figure that another player sees.
     void Present(entt::registry& scene,
                  Rendering::RenderPipeline& pipeline,
                  const CharacterModels& models,
                  std::string_view race,
                  const App::LocalBodySession& player,
                  float seconds,
-                 bool wall_ahead = false);
+                 bool wall_ahead = false,
+                 CharacterRole role = CharacterRole::Player);
 
     [[nodiscard]] bool Shown() const {
         return m_entity != entt::null;
