@@ -2,6 +2,7 @@
 #include "../support/PersistenceFileOps.h"
 #include "../support/SessionEnergyTick.h"
 #include "../support/WorldgenTestData.h"
+#include "luminumbra_client/app/ProfileFlyGround.h"
 #include "luminumbra_client/rendering/FrameCpuSteps.h"
 #include "luminumbra_client/world/WorldEntry.h"
 #include "luminumbra_client/world/WorldPresentation.h"
@@ -129,15 +130,8 @@ constexpr bool PresentationPolicyBlocksUntilReady() {
             return false;
         }
     }
-    WorldPresentationGate frames;
-    for (unsigned frame = 1; frame < Luminumbra::Client::kWorldPresentationFrameDeadline; ++frame) {
-        if (frames.observe({}, 0s) != WorldPresentationState::Waiting) {
-            return false;
-        }
-    }
     WorldPresentationGate wall;
-    return frames.observe({}, 0s) == WorldPresentationState::TimedOut && !frames.waiting() &&
-           wall.observe({}, Luminumbra::Client::kWorldPresentationWallDeadline - 1ns) ==
+    return wall.observe({}, Luminumbra::Client::kWorldPresentationWallDeadline - 1ns) ==
                WorldPresentationState::Waiting &&
            wall.observe({}, Luminumbra::Client::kWorldPresentationWallDeadline) ==
                WorldPresentationState::TimedOut &&
@@ -145,18 +139,49 @@ constexpr bool PresentationPolicyBlocksUntilReady() {
 }
 static_assert(PresentationPolicyBlocksUntilReady());
 
-// Loading pumps yield early to keep the screen drawing, so a slow PC spends more
-// frames on the same work. Only the wall deadline may end that wait.
-constexpr bool FarLandPreparationIsBoundedByTimeOnly() {
+// A fast PC draws many loading frames per second. Counting them would end the wait
+// long before the deadline, although the same work is still running.
+constexpr bool PresentationIsBoundedByTimeOnly() {
     using Luminumbra::Client::kWorldPresentationFrameDeadline;
     WorldPresentationGate gate;
     for (unsigned frame = 0; frame <= kWorldPresentationFrameDeadline; ++frame)
-        if (gate.observe({}, 0s, true) != WorldPresentationState::Waiting)
+        if (gate.observe({}, 0s) != WorldPresentationState::Waiting)
             return false;
-    if (gate.observe({}, 0s) != WorldPresentationState::Waiting)
+    gate.restart_for_view();
+    return gate.waiting() && gate.observe({}, Luminumbra::Client::kWorldPresentationWallDeadline) ==
+                                 WorldPresentationState::TimedOut;
+}
+static_assert(PresentationIsBoundedByTimeOnly());
+
+// Water around a capture camera far from the spawn: the evicted spawn band can never be
+// prepared again and does not show, so only the band around the camera decides.
+constexpr bool TimelapseWaterFollowsTheCamera() {
+    using Luminumbra::Client::CameraInSpawnBand;
+    const auto yes = [] {
+        return true;
+    };
+    const auto no = [] {
         return false;
-    return gate.observe({}, Luminumbra::Client::kWorldPresentationWallDeadline, true) ==
-           WorldPresentationState::TimedOut;
+    };
+    Luminumbra::Client::TimelapseWater away, near_spawn, never;
+    return !away.prepare(false, no, no) && away.prepare(false, no, yes) &&
+           !away.prepare(false, yes, no) && !near_spawn.prepare(true, no, no) &&
+           near_spawn.prepare(true, yes, no) && near_spawn.prepare(true, no, no) &&
+           !never.prepare(true, no, no) && CameraInSpawnBand(-12, 12, 0, 0, 12) &&
+           !CameraInSpawnBand(0, 13, 0, 0, 12) && !CameraInSpawnBand(-13, 0, 0, 0, 12);
+}
+static_assert(TimelapseWaterFollowsTheCamera());
+
+constexpr bool ProfileFlyReportsTheHill() {
+    Luminumbra::Client::ProfileFlyGround ground;
+    ground.observe(11.4, 5.0);
+    const bool above = !ground.is_underground() && ground.underground == 0;
+    ground.observe(11.4, 21.4);
+    const bool below = ground.is_underground();
+    ground.observe(11.4, 15.4);
+    ground.observe(11.4, 11.4);
+    return above && below && !ground.is_underground() && ground.underground == 2 &&
+           ground.deepest == 10.0;
 }
 static_assert(ProfileFlyReportsTheHill());
 
@@ -218,26 +243,6 @@ constexpr bool PresentationViewsShareDeadline() {
     if (view.observe(kPresentationReady, 0s) != WorldPresentationState::Ready) {
         return false;
     }
-    WorldPresentationGate frames;
-    for (unsigned frame = 0; frame < Luminumbra::Client::kWorldPresentationFrameDeadline - 2;
-         ++frame) {
-        frames.observe({}, 0s);
-    }
-    auto exhausted = frames;
-    frames.observe(kPresentationReady, 0s);
-    if (frames.waiting()) {
-        return false;
-    }
-    frames.restart_for_view();
-    if (frames.observe(kPresentationReady, 0s) != WorldPresentationState::TimedOut) {
-        return false;
-    }
-    frames.restart_for_view();
-    exhausted.observe({}, 0s);
-    if (exhausted.observe(kPresentationReady, 0s) != WorldPresentationState::Ready) {
-        return false;
-    }
-    exhausted.restart_for_view();
     WorldPresentationGate wall;
     for (unsigned frame = 0; frame < Luminumbra::Client::kWorldPresentationMinimumFrames; ++frame) {
         wall.observe(kPresentationReady, 0s);
@@ -248,7 +253,7 @@ constexpr bool PresentationViewsShareDeadline() {
         return false;
     }
     wall.restart_for_view();
-    return frames.timed_out() && exhausted.timed_out() && wall.timed_out();
+    return wall.timed_out();
 }
 static_assert(PresentationViewsShareDeadline());
 
@@ -358,6 +363,42 @@ TEST(WorldPresentation, EmptyPublishedTerrainAndWaterPreparationPreserveAuthorit
     }
 }
 
+TEST(WorldPresentation, CaptureWaterIsJudgedAroundACameraFarFromTheSpawn) {
+    const Luminumbra::TestSupport::HeadlessRoot root;
+    Luminumbra::JobSystem jobs;
+    jobs.startup(1);
+    Luminumbra::world::GameSession session;
+    session.SetRootPath(root.root_string());
+    session.SetJobSystem(&jobs);
+    ASSERT_TRUE(session.CreateTransientWorld("Presentation", "1337", "default"));
+    auto* world = session.GetWorldSystem();
+    const auto spawn = session.GetMetadata().spawnPoint;
+    constexpr int kRadius = 1;
+    world->debug_set_streaming_radius_cap(kRadius + 1);
+    ASSERT_TRUE(world->EnsureSurfaceReadyNear(spawn, session.GetPhysicsSystem(), kRadius, kRadius));
+    ASSERT_TRUE(world->PrepareInitialWaterPresentationNear(spawn, kRadius, true));
+
+    const Luminumbra::Vec3 camera(spawn.x + 1200.0f, spawn.y + 60.0f, spawn.z - 800.0f);
+    const auto around_spawn = [&] {
+        return world->PrepareInitialWaterPresentationNear(spawn, kRadius, true);
+    };
+    const auto around_camera = [&] {
+        return world->PrepareInitialWaterPresentationNear(camera, kRadius, true);
+    };
+    Luminumbra::Client::TimelapseWater water;
+    // The spawn band is still loaded here, but the picture shows other land.
+    EXPECT_FALSE(water.prepare(false, around_spawn, around_camera));
+    // The world is held while a capture waits: streaming runs, simulation does not.
+    bool prepared = false;
+    for (int pass = 0; pass < 600 && !prepared; ++pass) {
+        world->update(session.GetRegistry(), camera, session.GetPhysicsSystem(), false);
+        world->wait_for_streaming_jobs();
+        prepared = water.prepare(false, around_spawn, around_camera);
+    }
+    EXPECT_FALSE(around_spawn());
+    EXPECT_TRUE(prepared);
+}
+
 TEST(WorldPresentation, WaterPreparationNeedsTheAdmissionAnchorNotAnotherChunkColumn) {
     const Luminumbra::TestSupport::HeadlessRoot root;
     Luminumbra::JobSystem jobs;
@@ -413,7 +454,7 @@ TEST(WorldPresentation, EveryMissingPartBlocksAndNamesItsFailure) {
     }
 }
 
-TEST(WorldPresentation, MinimumFramesAndBothDeadlineBoundariesAreDeterministic) {
+TEST(WorldPresentation, MinimumFramesAndWallDeadlineBoundaryAreDeterministic) {
     WorldPresentationGate minimum;
     for (unsigned frame = 1; frame < Luminumbra::Client::kWorldPresentationMinimumFrames; ++frame) {
         EXPECT_EQ(minimum.observe(kPresentationReady, 0s), WorldPresentationState::Waiting);
@@ -421,10 +462,12 @@ TEST(WorldPresentation, MinimumFramesAndBothDeadlineBoundariesAreDeterministic) 
     EXPECT_EQ(minimum.observe(kPresentationReady, 0s), WorldPresentationState::Ready);
     EXPECT_FALSE(minimum.timed_out());
     WorldPresentationGate frames;
-    for (unsigned frame = 1; frame < Luminumbra::Client::kWorldPresentationFrameDeadline; ++frame) {
+    for (unsigned frame = 0; frame <= Luminumbra::Client::kWorldPresentationFrameDeadline;
+         ++frame) {
         EXPECT_EQ(frames.observe({}, 0s), WorldPresentationState::Waiting);
     }
-    EXPECT_EQ(frames.observe({}, 0s), WorldPresentationState::TimedOut);
+    EXPECT_EQ(frames.observe({}, Luminumbra::Client::kWorldPresentationWallDeadline),
+              WorldPresentationState::TimedOut);
     EXPECT_FALSE(frames.waiting());
     EXPECT_EQ(frames.missing_parts(), "terrain,horizon,water,foliage,uploads,streaming");
     EXPECT_EQ(frames.observe(kPresentationReady, 0s), WorldPresentationState::TimedOut);

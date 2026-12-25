@@ -9,6 +9,8 @@
 namespace Luminumbra::Client {
 
 // Presentation-only deadlines delay entry, never simulation time or authority.
+// Benchmarks size their fixed storage with this frame count. The gate below ignores it: a
+// frame limit would give a faster PC less time for the same work.
 inline constexpr unsigned kWorldPresentationFrameDeadline = 1800;
 inline constexpr auto kWorldPresentationWallDeadline = std::chrono::seconds(120);
 inline constexpr unsigned kWorldPresentationMinimumFrames = 3;
@@ -31,6 +33,28 @@ constexpr bool InitialWaterPrepared(bool prepared, std::size_t deferred_uploads)
 constexpr bool InitializeTimelapseWater(bool networked, bool active_regions) {
     return !networked && !active_regions;
 }
+
+// A capture camera inside the spawn band shows the water admission loaded there. Streaming
+// around the camera may evict part of that band later, so one success is enough.
+constexpr bool CameraInSpawnBand(
+    int camera_chunk_x, int camera_chunk_z, int spawn_chunk_x, int spawn_chunk_z, int radius) {
+    const int dx = camera_chunk_x - spawn_chunk_x, dz = camera_chunk_z - spawn_chunk_z;
+    return dx >= -radius && dx <= radius && dz >= -radius && dz <= radius;
+}
+
+class TimelapseWater {
+public:
+    // Both callables prepare a band and report success. The spawn band is tried on every
+    // frame, as its meshes may need another pass. A camera elsewhere needs its own band.
+    template<typename Spawn, typename Camera>
+    constexpr bool prepare(bool camera_in_spawn_band, Spawn&& spawn, Camera&& camera) {
+        m_spawn_prepared = spawn() || m_spawn_prepared;
+        return (camera_in_spawn_band && m_spawn_prepared) || camera();
+    }
+
+private:
+    bool m_spawn_prepared = false;
+};
 
 struct WorldPresentationReadiness {
     bool terrain = false;
@@ -77,33 +101,27 @@ enum class WorldPresentationState {
 
 // Clock-free policy: the owner supplies elapsed steady-clock time and one
 // observation per rendered frame. A new view shares the original deadline;
-// timeout latches until world replacement. Frames spent preparing distant land
-// are cut short on purpose to keep the screen drawing, so only the wall
-// deadline bounds them.
+// timeout latches until world replacement. Only time bounds the wait: a fast PC
+// draws thousands of loading frames while the same background work runs.
 class WorldPresentationGate {
 public:
     constexpr WorldPresentationState observe(const WorldPresentationReadiness& readiness,
-                                             std::chrono::steady_clock::duration elapsed,
-                                             bool preparing_far_land = false) {
+                                             std::chrono::steady_clock::duration elapsed) {
         if (m_state != WorldPresentationState::Waiting) {
             return m_state;
         }
-        if (!preparing_far_land)
-            ++m_frames;
         ++m_view_frames;
         m_missing = readiness.missing();
         if (readiness.ready() && m_view_frames >= kWorldPresentationMinimumFrames) {
             m_state = WorldPresentationState::Ready;
-        } else if (m_frames >= kWorldPresentationFrameDeadline ||
-                   elapsed >= kWorldPresentationWallDeadline) {
+        } else if (elapsed >= kWorldPresentationWallDeadline) {
             m_state = WorldPresentationState::TimedOut;
         }
         return m_state;
     }
     constexpr void restart_for_view() {
         if (!timed_out()) {
-            m_state = m_frames < kWorldPresentationFrameDeadline ? WorldPresentationState::Waiting
-                                                                 : WorldPresentationState::TimedOut;
+            m_state = WorldPresentationState::Waiting;
             m_view_frames = 0;
             m_missing = 0;
         }
@@ -136,7 +154,6 @@ public:
     }
 
 private:
-    unsigned m_frames = 0;
     unsigned m_view_frames = 0;
     std::uint32_t m_missing = 0;
     WorldPresentationState m_state = WorldPresentationState::Waiting;

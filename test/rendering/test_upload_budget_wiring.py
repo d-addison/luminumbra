@@ -1044,10 +1044,13 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("timelapse_mode_preparation_failed", self.main)
         self.assertIn("timelapse_presentation_timeout", self.main)
         self.assertLess(self.main.index("PrepareInitialWaterPresentationNear(", reset), render)
-        water_start = self.main.index("PrepareInitialWaterPresentationNear(", reset)
-        water_call = self.main[water_start:self.main.index(";", water_start)]
-        self.assertIn("gameSession->GetMetadata().spawnPoint", water_call)
-        self.assertNotIn("g_camera->Position", water_call)
+        # The spawn band counts only while the camera stands in it; a camera elsewhere is
+        # judged by the water around itself.
+        prepare = compact(body(self.main, "const auto prepare_timelapse_water ="))
+        self.assertIn("const auto spawn = gameSession->GetMetadata().spawnPoint;", prepare)
+        self.assertLess(prepare.index("CameraInSpawnBand("), prepare.index("prepare_band(spawn)"))
+        self.assertLess(prepare.index("prepare_band(spawn)"),
+                        prepare.index("prepare_band(g_camera->Position)"))
         self.assertIn("timelapse_mode_prepared || !timelapse_presentation_gate.waiting()",
                       compact(self.main))
 

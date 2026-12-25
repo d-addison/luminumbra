@@ -4078,6 +4078,7 @@ int main(int argc, char* argv[]) {
 
     Luminumbra::Client::WorldPresentationGate entry_presentation_gate;
     Luminumbra::Client::WorldPresentationGate timelapse_presentation_gate;
+    Luminumbra::Client::TimelapseWater timelapse_water;
     std::chrono::steady_clock::time_point entry_presentation_started_at{};
     std::chrono::steady_clock::time_point timelapse_presentation_started_at{};
     bool entry_presentation_started = false;
@@ -4091,6 +4092,7 @@ int main(int argc, char* argv[]) {
     auto finish_world_entry = [&](bool staged_entry = false) {
         entry_presentation_gate = {};
         timelapse_presentation_gate = {};
+        timelapse_water = {};
         entry_presentation_started = false;
         entry_horizon_prepared = false;
         entry_water_prepared = false;
@@ -5835,10 +5837,8 @@ int main(int argc, char* argv[]) {
             }
         }
         const bool was_waiting = entry_presentation_gate.waiting();
-        entry_presentation_gate.observe(readiness,
-                                        std::chrono::steady_clock::now() -
-                                            entry_presentation_started_at,
-                                        renderPipeline.far_land_preparation().active);
+        entry_presentation_gate.observe(
+            readiness, std::chrono::steady_clock::now() - entry_presentation_started_at);
         if (was_waiting && entry_presentation_gate.timed_out()) {
             log_presentation_timeout(entry_presentation_gate);
             if (world) {
@@ -8962,16 +8962,33 @@ int main(int argc, char* argv[]) {
                     if (timelapse_legacy) {
                         timelapse_legacy->set_coverage_diagnostics_enabled(true);
                     }
-                    const bool water_prepared =
-                        timelapse_waiting &&
-                        gameSession->GetWorldSystem()->PrepareInitialWaterPresentationNear(
-                            // The admission anchor, not the vista camera, which sits outside
-                            // the admitted spawn band. Preparation never streams.
-                            gameSession->GetMetadata().spawnPoint,
-                            presentation_radius(),
-                            Luminumbra::Client::InitializeTimelapseWater(
-                                scenario_config.networked_session_smoke(),
-                                gameSession->ActiveRegionsEnabled()));
+                    const auto prepare_timelapse_water = [&] {
+                        auto& capture_world = *gameSession->GetWorldSystem();
+                        const auto spawn = gameSession->GetMetadata().spawnPoint;
+                        const auto spawn_chunk = capture_world.world_to_chunk_coords(spawn);
+                        const auto camera_chunk =
+                            capture_world.world_to_chunk_coords(g_camera->Position);
+                        const int radius = presentation_radius();
+                        // Preparation never streams. Admission loaded the spawn band once; a
+                        // camera far from it lets streaming evict that band for good.
+                        const auto prepare_band = [&](const Luminumbra::Vec3& center) {
+                            return capture_world.PrepareInitialWaterPresentationNear(
+                                center,
+                                radius,
+                                Luminumbra::Client::InitializeTimelapseWater(
+                                    scenario_config.networked_session_smoke(),
+                                    gameSession->ActiveRegionsEnabled()));
+                        };
+                        return timelapse_water.prepare(
+                            Luminumbra::Client::CameraInSpawnBand(camera_chunk.x,
+                                                                  camera_chunk.z,
+                                                                  spawn_chunk.x,
+                                                                  spawn_chunk.z,
+                                                                  radius),
+                            [&] { return prepare_band(spawn); },
+                            [&] { return prepare_band(g_camera->Position); });
+                    };
+                    const bool water_prepared = timelapse_waiting && prepare_timelapse_water();
                     if (timelapse_waiting) {
                         gameSession->GetWorldSystem()->sync_water_authority();
                     }
@@ -9859,6 +9876,11 @@ int main(int argc, char* argv[]) {
             const auto cpu_steps = renderPipeline.take_frame_cpu_steps();
             if (profile_fly_frame)
                 ++g_app.profileFly.frames;
+            // One height lookup, during the flight only.
+            if (profile_fly_frame && g_camera && gameSession && gameSession->GetWorldSystem())
+                g_app.profileFly.ground.observe(g_camera->Position.y,
+                                                gameSession->GetWorldSystem()->GetTerrainHeightAt(
+                                                    g_camera->Position.x, g_camera->Position.z));
             if (_wallMs > 12.0 && (profile_fly_frame || g_app.telemetry.slowFrameCount++ < 400)) {
                 const auto slow_far = renderPipeline.far_world_reporting_state();
                 const double _other =
@@ -9876,11 +9898,6 @@ int main(int argc, char* argv[]) {
                     "water_failures={} water_ms={:.1f} | "
                     "far_requested={} far_effective={} far_refusal={} "
                     "far_suppressed={} far_submission_refusal={} far_settled={}",
-            // One height lookup, during the flight only.
-            if (profile_fly_frame && g_camera && gameSession && gameSession->GetWorldSystem())
-                g_app.profileFly.ground.observe(g_camera->Position.y,
-                                                gameSession->GetWorldSystem()->GetTerrainHeightAt(
-                                                    g_camera->Position.x, g_camera->Position.z));
                     _wallMs,
                     1000.0 / _wallMs,
                     rb_sim_ms,
@@ -10044,6 +10061,12 @@ int main(int argc, char* argv[]) {
                     LUMINUMBRA_CORE_WARN("  profile-fly: t={:.3f} frame={}",
                                          g_app.profileFly.elapsed,
                                          g_app.profileFly.frames);
+                    const auto& ground = g_app.profileFly.ground;
+                    LUMINUMBRA_CORE_WARN(
+                        "  profile-fly-ground: camera_y={:.2f} ground_y={:.2f} underground={}",
+                        ground.camera_y,
+                        ground.ground_y,
+                        ground.is_underground() ? 1 : 0);
                 }
             }
         }
@@ -10061,12 +10084,6 @@ int main(int argc, char* argv[]) {
                 std::chrono::duration<double, std::milli>(g_rb_before_swap - g_rb_frame_start)
                     .count();
             const double present_ms =
-                    const auto& ground = g_app.profileFly.ground;
-                    LUMINUMBRA_CORE_WARN(
-                        "  profile-fly-ground: camera_y={:.2f} ground_y={:.2f} underground={}",
-                        ground.camera_y,
-                        ground.ground_y,
-                        ground.is_underground() ? 1 : 0);
                 std::chrono::duration<double, std::milli>(rb_now - g_rb_before_swap).count();
             auto& rb_prev_end = g_app.benchmark.previousFrameEnd;
             double wall_ms = 0.0;
@@ -10918,6 +10935,10 @@ int main(int argc, char* argv[]) {
                              g_app.profileFly.slow_frames,
                              g_app.profileFly.elapsed,
                              g_app.profileFly.completed ? 1 : 0);
+        LUMINUMBRA_CORE_INFO("PROFILEFLY ground underground_frames={} deepest={:.2f}",
+                             g_app.profileFly.ground.underground,
+                             g_app.profileFly.ground.deepest);
+    }
     if (!frame_recorder.finish()) {
         LUMINUMBRA_CORE_ERROR("Frame attribution CSV finalization failed");
         if (exit_code == 0)
@@ -10935,10 +10956,6 @@ int main(int argc, char* argv[]) {
     std::vector<std::string> shutdown_milestones;
     const bool incremental_shutdown_record = scenario_config.hang_watchdog_seconds > 0;
     auto mark_shutdown = [&](const std::string& milestone) {
-        LUMINUMBRA_CORE_INFO("PROFILEFLY ground underground_frames={} deepest={:.2f}",
-                             g_app.profileFly.ground.underground,
-                             g_app.profileFly.ground.deepest);
-    }
         shutdown_milestones.push_back(milestone);
         MainLoopHeartbeat().fetch_add(1, std::memory_order_relaxed);
         // With the hang watchdog armed, shutdown.json is rewritten after every stage
