@@ -26,11 +26,13 @@ struct PixelLayout {
 struct MirroredFormat {
     GLenum internal;
     Rhi::StorageFormat storage;
-    PixelLayout layout; // Of the Vulkan image, so three channels become four.
+    PixelLayout layout;  // Of the Vulkan image, so three channels become four.
+    bool blocks = false; // Copied as the 16 bytes of each 4x4 block, never as values.
 };
 
 inline const MirroredFormat* mirrored_format(GLint internal) {
     using enum Rhi::StorageFormat;
+    constexpr PixelLayout bytes{GL_RGBA, GL_UNSIGNED_BYTE, 4, 1};
     static constexpr MirroredFormat known[] = {
         {GL_R8, R8Unorm, {GL_RED, GL_UNSIGNED_BYTE, 1, 1}},
         {GL_RG8, RG8Unorm, {GL_RG, GL_UNSIGNED_BYTE, 2, 1}},
@@ -48,6 +50,9 @@ inline const MirroredFormat* mirrored_format(GLint internal) {
         {GL_RGBA32F, RGBA32F, {GL_RGBA, GL_FLOAT, 4, 4}},
         {GL_DEPTH_COMPONENT32F, Depth32F, {GL_DEPTH_COMPONENT, GL_FLOAT, 1, 4}},
         {GL_DEPTH_COMPONENT24, Depth24, {GL_DEPTH_COMPONENT, GL_FLOAT, 1, 4}},
+        {GL_COMPRESSED_RG_RGTC2, BC5Unorm, bytes, true},
+        {GL_COMPRESSED_RGBA_BPTC_UNORM, BC7Unorm, bytes, true},
+        {GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM, BC7Unorm, bytes, true},
     };
     for (const auto& format : known)
         if (format.internal == static_cast<GLenum>(internal))
@@ -110,6 +115,15 @@ protected:
         const std::size_t slices = from.target == GL_TEXTURE_3D
                                        ? size(from.depth)
                                        : static_cast<std::size_t>(std::max(from.depth, 1));
+        if (from.format->blocks) {
+            const auto across = [&](GLint value) {
+                return (size(value) + 3) / 4;
+            };
+            std::vector<std::byte> packed(across(from.width) * across(from.height) * slices * 16);
+            glGetCompressedTextureImage(
+                name, level, static_cast<GLsizei>(packed.size()), packed.data());
+            return packed;
+        }
         std::vector<std::byte> result(size(from.width) * size(from.height) * slices *
                                       from.format->layout.texel());
         GLint alignment = 0;
@@ -132,6 +146,19 @@ protected:
         ASSERT_NE(name, 0u);
         const auto from = shape(name);
         ASSERT_TRUE(from.format);
+        if (from.format->blocks) {
+            // Only layered images are packed, and those always repeat and blend their levels.
+            ASSERT_EQ(from.width, from.height);
+            Rhi::LayeredImage layered;
+            layered.side = static_cast<unsigned>(from.width);
+            layered.layers = static_cast<unsigned>(std::max(from.depth, 1));
+            layered.levels = static_cast<unsigned>(from.levels);
+            layered.format = from.format->storage;
+            layered.srgb_blocks = from.format->internal == GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM;
+            ASSERT_TRUE(draws->images().create(handle, layered, label));
+            refresh(handle);
+            return;
+        }
         const auto parameter = [name](GLenum key) {
             GLint value = 0;
             glGetTextureParameteriv(name, key, &value);
