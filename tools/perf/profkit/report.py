@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from . import flame
+from . import flame, frames
 
 MAX_PATH = 16
 
@@ -170,6 +170,8 @@ def _steps_lines(steps: dict[str, Any]) -> list[str]:
 
 
 def render_text(document: dict[str, Any]) -> str:
+    if document.get("kind") == "frames":
+        return frames.render_text(document)
     stamp = document["stamp"]
     repo = stamp["repo"]
     binary = stamp.get("binary") or {}
@@ -201,11 +203,11 @@ def write_flames(document: dict[str, Any], directory: Path) -> list[Path]:
         profile = process.get("profile")
         if not profile or not profile.get("folded", {}).get("all"):
             continue
-        for kind, title in (("all", "all sampled time"), ("slow", "slow steps only")):
+        for kind, title in (("all", "all sampled time"), ("slow", "slow steps only"), ("gpu", "GPU time per pass")):
             folded = profile["folded"].get(kind)
             if not folded:
                 continue
-            suffix = "" if kind == "all" else ".slow"
+            suffix = "" if kind == "all" else f".{kind}"
             path = directory / f"{process['name']}.flame{suffix}.svg"
             name = document["stamp"]["scenario"]["name"]
             path.write_text(flame.render(folded, f"{name} / {process['name']} / {title}"),

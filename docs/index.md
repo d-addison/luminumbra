@@ -45,6 +45,7 @@ publication order remains a deterministic function of simulation inputs.
 - [OpenGL GPU capture recipe](gpu-capture-recipe.md) — named passes, resource labels, RenderDoc/Nsight evidence, and PIX timing.
 - [Vulkan hardware run](gpu-hardware-run.md) — recording a run for one GPU vendor.
 - [Performance measurement](performance.md) — relative regression gate and statistical interpretation.
+- [Profiling](profiling.md) — where the time goes: sampler and step report, build comparison, hot-path budgets, client frames.
 - [Visual regression](visual-regression.md) — maintained captures and visual evidence.
 - [Headless world anomaly sweep](development/world-anomaly-sweep.md) — prop, roof, and terrain seam checks.
 - [Installed static prefab preview](static-preview.md) — neutral production renderer, materials, camera, and capture evidence.

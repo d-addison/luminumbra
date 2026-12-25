@@ -110,7 +110,7 @@ def _steps_value(profile: dict[str, Any], rule: dict[str, Any]) -> tuple[float |
     steps = profile.get("steps")
     if not steps:
         return None, "the profile has no step data"
-    if steps.get("source") != "markers" and not rule.get("allow_inferred_steps"):
+    if steps.get("source") not in ("markers", "frames") and not rule.get("allow_inferred_steps"):
         return None, "steps were inferred from sample gaps, not marked by the engine"
     if rule["field"] == "slow_share_of_step_time_pct":
         value = steps.get("slow_share_of_step_time_pct")
@@ -198,7 +198,7 @@ def _evaluate_work(rule: dict[str, Any], usable: Sequence[dict[str, Any]]) -> di
 
 def evaluate(budgets: dict[str, Any], documents: Iterable[dict[str, Any]]) -> dict[str, Any]:
     rules = validate(budgets)
-    documents = [doc for doc in documents if doc.get("schema") == DOCUMENT_SCHEMA and doc.get("kind", "profile") == "profile"]
+    documents = [doc for doc in documents if doc.get("schema") == DOCUMENT_SCHEMA and doc.get("kind", "profile") in ("profile", "frames")]
     results = [evaluate_rule(rule, documents) for rule in rules]
     counts = {name: sum(1 for item in results if item["status"] == name) for name in (PASS, FAIL, UNEVALUATED)}
     status = FAIL if counts[FAIL] else UNEVALUATED if counts[UNEVALUATED] else PASS

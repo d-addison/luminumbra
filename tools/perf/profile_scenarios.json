@@ -53,5 +53,38 @@
          "args": ["--steps", "{steps}", "--slowdown-percent", "{slowdown}", "--artifact", "{artifact}"]}
       ]
     }
+  },
+  "client_runs": {
+    "client-frames-fly": {
+      "description": "Fly at constant speed through a fresh default world for N seconds with continuous per-frame CPU buckets and per-pass GPU timers (the moving-hitch workload). Frames are as the player sees them: use for 'where do frames go and which are slow'.",
+      "params": {
+        "seconds": "60",
+        "preset": "default"
+      },
+      "args": ["--root", "{root}", "--hidden-window", "--no-audio", "--no-ui", "--auto-create-world", "--auto-enter-world", "--world-preset", "{preset}", "--readiness-timeout", "240", "--profile-fly", "{seconds}", "--frame-attribution-csv", "--gpu-pass-timing", "--save-root", "{out}\\saves"],
+      "collect": ["logs/frame-attribution.csv", "logs/pass-attribution.csv", "logs/gpu-pass-timing.json", "logs/gpu-pass-timing.csv", "logs/gpu-pass-timing-summary.csv"],
+      "read": "frames --logs {out}"
+    },
+    "client-frames-traversal": {
+      "description": "The committed fixed traversal script (one simulation tick per measured frame, so frame counts are exact and runs are comparable) with benchmark schema v3 per-frame rows.",
+      "params": {
+        "script": "tools\\perf\\fixtures\\surface-flight.traversal",
+        "capture": "1920x1080"
+      },
+      "args": ["--root", "{root}", "--hidden-window", "--no-audio", "--no-ui", "--no-menu-backdrop", "--render-benchmark", "{out}\\benchmark.json", "--render-benchmark-schema", "v3", "--capture-size", "{capture}", "--perf-profile", "quality", "--traversal", "{script}", "--render-benchmark-warmup", "60"],
+      "collect": [],
+      "read": "frames --benchmark {out}\\benchmark.json"
+    },
+    "client-frames-fixed-view": {
+      "description": "A fixed camera view for N measured frames (isolates render cost from streaming and movement); benchmark schema v3 per-frame rows.",
+      "params": {
+        "frames": "600",
+        "capture": "1920x1080",
+        "preset": "default"
+      },
+      "args": ["--root", "{root}", "--hidden-window", "--no-audio", "--no-ui", "--no-menu-backdrop", "--render-benchmark", "{out}\\benchmark.json", "--render-benchmark-schema", "v3", "--capture-size", "{capture}", "--perf-profile", "quality", "--world-preset", "{preset}", "--render-benchmark-warmup", "60", "--render-benchmark-frames", "{frames}", "--cam-pos", "8,80,8", "--cam-yaw", "0", "--cam-pitch", "-6"],
+      "collect": [],
+      "read": "frames --benchmark {out}\\benchmark.json"
+    }
   }
 }

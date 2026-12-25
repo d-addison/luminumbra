@@ -19,7 +19,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from profkit import DOCUMENT_SCHEMA, check, compare, environment, names, record as recorder, report, scenarios  # noqa: E402
+from profkit import DOCUMENT_SCHEMA, check, clientruns, compare, environment, frames, names, record as recorder, report, scenarios  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
 EXIT_UNEVALUATED = 3
@@ -46,6 +46,10 @@ def command_scenarios(args: argparse.Namespace) -> int:
     for name, scenario in sorted(catalogue["scenarios"].items()):
         params = ", ".join(f"{key}={value}" for key, value in scenario.get("params", {}).items())
         print(f"{name}\n    {scenario['description']}\n    binary: {scenario['binary']}; params: {params}")
+    for name, recipe in sorted(clientruns.recipes(catalogue).items()):
+        params = ", ".join(f"{key}={value}" for key, value in recipe.get("params", {}).items())
+        print(f"{name}  (client run on the graphics host; `frames --print-commands {name}` prints it)\n    "
+              f"{recipe['description']}\n    params: {params}")
     return 0
 
 
@@ -95,6 +99,39 @@ def command_report(args: argparse.Namespace) -> int:
     if not args.profile:
         (out_dir / "profile.json").write_text(json.dumps(document, indent=1) + "\n", encoding="utf-8")
     return 0
+
+
+def command_frames(args: argparse.Namespace) -> int:
+    if args.print_commands:
+        try:
+            print(clientruns.powershell(scenarios.load(), args.print_commands, scenarios.parse_params(args.param)), end="")
+        except scenarios.ScenarioError as error:
+            print(f"profile: {error}", file=sys.stderr)
+            return 2
+        return 0
+    if bool(args.logs) == bool(args.benchmark):
+        print("profile: frames needs exactly one of --logs DIR, --benchmark FILE.json, or --print-commands NAME", file=sys.stderr)
+        return 2
+    try:
+        capture = frames.read_logs(Path(args.logs)) if args.logs else frames.read_benchmark(Path(args.benchmark))
+    except frames.FramesError as error:
+        print(f"profile: {error}", file=sys.stderr)
+        return 2
+    document = frames.build_document(
+        capture, name=args.name, commit=args.commit, build_type=args.build_type, compiler=args.compiler, cpu=args.cpu,
+        load_busy_pct=args.load_busy_pct, quiet=True if args.quiet else (None if args.load_busy_pct is None else False),
+        params=scenarios.parse_params(args.param))
+    out_dir = _out_dir(args, args.name)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / "profile.json"
+    path.write_text(json.dumps(document, indent=1) + "\n", encoding="utf-8")
+    text = report.render_text(document)
+    (out_dir / "summary.txt").write_text(text, encoding="utf-8")
+    print(text)
+    print(f"document: {path}")
+    for flame in report.write_flames(document, out_dir):
+        print(f"flame graph: {flame}")
+    return {"evaluated": 0, "unevaluated": EXIT_UNEVALUATED}.get(document["status"], 1)
 
 
 def command_check(args: argparse.Namespace) -> int:
@@ -190,6 +227,21 @@ def parser() -> argparse.ArgumentParser:
     cmp_.add_argument("--build-type")
     cmp_.add_argument("--compiler")
     cmp_.set_defaults(run=command_compare)
+
+    fr = commands.add_parser("frames", help="client frames: per-frame CPU zones and GPU pass timers, p50/p95/p99 and the slowest frames")
+    fr.add_argument("--logs", help="a client logs/ directory written with --frame-attribution-csv and --gpu-pass-timing")
+    fr.add_argument("--benchmark", help="a render benchmark artifact (schema v3 or v4)")
+    fr.add_argument("--print-commands", metavar="RUN", help="print the PowerShell for a client run on the graphics host (not run here)")
+    fr.add_argument("--param", action="append", metavar="NAME=VALUE", help="client-run parameter, or a parameter to record in the document")
+    fr.add_argument("--name", default="client-frames")
+    fr.add_argument("--out-dir")
+    fr.add_argument("--commit", help="commit the client binary was built from")
+    fr.add_argument("--build-type")
+    fr.add_argument("--compiler")
+    fr.add_argument("--cpu", help="CPU of the machine that ran the client")
+    fr.add_argument("--load-busy-pct", type=float, help="how busy the machine was before the run (percent)")
+    fr.add_argument("--quiet", action="store_true", help="the machine was quiet (the owner booked the window)")
+    fr.set_defaults(run=command_frames)
 
     chk = commands.add_parser("check", help="hot-path budgets: fail deterministically, or say unevaluated")
     chk.add_argument("--budgets", default=str(Path(__file__).resolve().parent / "profile_budgets.json"))

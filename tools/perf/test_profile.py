@@ -5,8 +5,11 @@ They need no perf, no compiler and no server binary: the sampler output is a rec
 text in testdata/profile/ (a planted-defect program and a trimmed session-host capture).
 """
 
+import io
 import json
 import math
+import tempfile
+from contextlib import redirect_stderr, redirect_stdout
 import random
 import sys
 import unittest
@@ -16,7 +19,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from profkit import analysis, check, compare, flame, names, perfscript, record, report, scenarios, selftest, stats, steps  # noqa: E402
+from profkit import analysis, check, clientruns, compare, frames, flame, names, perfscript, record, report, scenarios, selftest, stats, steps  # noqa: E402
 
 DATA = HERE / "testdata" / "profile"
 PLANTED_PID = 45777
@@ -335,6 +338,188 @@ class Budgets(unittest.TestCase):
         text = check.render_text(self.run_check([dict(self.SLOW, max=10, why="because")]))
         self.assertIn("FAIL", text)
         self.assertIn("why it matters: because", text)
+
+
+def write_client_logs(directory: Path, count: int = 240, hitch_every: int = 12, software: bool = False) -> None:
+    """A client logs/ directory with the engine's column names. SYNTHETIC: no graphics card was available to record one.
+
+    Every frame costs about 6 ms (render submit 2.5 ms, present 2.5 ms); every `hitch_every`-th frame spends 30 ms more in foliage. The shadow pass
+    is the heaviest on the GPU; a boot capture row has no attribution frame.
+    """
+    rng = random.Random(7)
+    zones = ("sim", "stream", "render", "present", "foliage", "scatter", "rebake", "poll", "menu", "ui", "other")
+    rows = ["frame,frame_ms," + ",".join(f"{z}_ms" for z in zones)]
+    passes = ["frame,attribution_frame,status,pass,cpu_ms,gpu_ms", "1,,ok,shadow,0.1,0.4"]
+    for frame in range(1, count + 1):
+        values = {z: 0.05 for z in zones}
+        values.update(sim=0.4, render=2.5 + rng.random() * 0.1, present=2.5 + rng.random() * 0.1, foliage=0.2)
+        if frame % hitch_every == 0:
+            values["foliage"] += 30.0
+        total = sum(values.values())
+        rows.append(f"{frame},{total:.3f}," + ",".join(f"{values[z]:.3f}" for z in zones))
+        passes.append(f"{frame + 1},{frame},ok,shadow,0.2,{1.8 + rng.random() * 0.1:.3f}")
+        passes.append(f"{frame + 1},{frame},ok,gbuffer,0.3,{0.9 + rng.random() * 0.1:.3f}")
+        passes.append(f"{frame + 1},{frame},dropped,lighting,0.3,unavailable")
+    (directory / "frame-attribution.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
+    (directory / "pass-attribution.csv").write_text("\n".join(passes) + "\n", encoding="utf-8")
+    renderer = {"vendor": "Mesa", "renderer": "llvmpipe (LLVM 17)", "software": True} if software else \
+        {"vendor": "NVIDIA Corporation", "renderer": "NVIDIA GeForce (synthetic)", "version": "4.6", "software": False}
+    (directory / "gpu-pass-timing.json").write_text(json.dumps({"schema": "luminumbra.gpu_pass_timing.v1", "gl_renderer": renderer}), encoding="utf-8")
+
+
+def frames_document(**options):
+    with tempfile.TemporaryDirectory() as directory:
+        write_client_logs(Path(directory), **{k: v for k, v in options.items() if k in ("count", "hitch_every", "software")})
+        capture = frames.read_logs(Path(directory))
+    return frames.build_document(capture, name="client-frames", commit="abc123", build_type="Release", compiler="msvc", cpu="test",
+                                 load_busy_pct=3.0, quiet=True, params={})
+
+
+class ClientFrames(unittest.TestCase):
+    def test_cpu_zones_and_gpu_passes_are_joined_on_the_frame_number(self):
+        with tempfile.TemporaryDirectory() as directory:
+            write_client_logs(Path(directory))
+            capture = frames.read_logs(Path(directory))
+        self.assertEqual(len(capture.frames), 240)
+        first = capture.frames[0]
+        self.assertAlmostEqual(first.cpu["render"], 2.55, delta=0.1)
+        self.assertEqual(sorted(first.gpu), ["gbuffer", "shadow"])
+        self.assertEqual(first.gpu_unavailable, {"lighting"})
+        self.assertTrue(any("boot or nested" in note for note in capture.notes))
+
+    def test_a_periodic_hitch_is_named_with_its_cause_and_period(self):
+        document = frames_document()
+        self.assertEqual(document["status"], "evaluated")
+        steps = document["processes"][0]["profile"]["steps"]
+        self.assertEqual(steps["slow"]["count"], 20)
+        self.assertEqual(steps["slow_pattern"]["every"], 12)
+        self.assertEqual(steps["slow_vs_typical"][0]["zone"], "cpu:foliage")
+        slowest = steps["slowest"][0]
+        self.assertEqual(slowest["frame"] % 12, 0)
+        self.assertEqual(slowest["doing"][0]["zone"], "cpu:foliage")
+        self.assertGreater(steps["wall_ms"]["p99"], 5 * steps["wall_ms"]["p50"])
+
+    def test_the_gpu_table_ranks_passes_and_lists_unavailable_ones(self):
+        profile = frames_document()["processes"][0]["profile"]["frames"]
+        self.assertEqual(profile["gpu_passes"][0]["name"], "shadow")
+        self.assertEqual(profile["gpu_passes_unavailable"], ["lighting"])
+        self.assertAlmostEqual(sum(row["share_pct"] for row in profile["gpu_passes"]), 100.0, delta=0.1)
+
+    def test_the_text_says_hitch_period_and_slowest_frames(self):
+        text = report.render_text(frames_document())
+        for fragment in ("HITCH: 20 of 240 frames", "recur every 12 frames", "cpu:foliage", "shadow", "Slowest frames:", "-> cpu:foliage 30.2 ms"):
+            self.assertIn(fragment, text)
+
+    def test_a_software_renderer_is_unevaluated_not_a_result(self):
+        document = frames_document(software=True)
+        self.assertEqual(document["status"], "unevaluated")
+        self.assertTrue(any("software" in reason for reason in document["reasons"]))
+
+    def test_too_few_frames_are_unevaluated(self):
+        document = frames_document(count=10)
+        self.assertEqual(document["status"], "unevaluated")
+
+    def test_missing_gpu_timing_keeps_cpu_numbers_and_says_so(self):
+        with tempfile.TemporaryDirectory() as directory:
+            write_client_logs(Path(directory))
+            (Path(directory) / "pass-attribution.csv").unlink()
+            capture = frames.read_logs(Path(directory))
+        document = frames.build_document(capture, name="x", commit=None, build_type=None, compiler=None, cpu=None,
+                                         load_busy_pct=None, quiet=None, params={})
+        self.assertTrue(any("GPU pass times are not part" in reason for reason in document["reasons"]))
+        self.assertIn("GPU time per pass: not available", report.render_text(document))
+        self.assertIn("NOT recorded", report.render_text(document))
+
+    def test_a_missing_frame_file_is_an_error_naming_the_flag(self):
+        with tempfile.TemporaryDirectory() as directory, self.assertRaises(frames.FramesError) as caught:
+            frames.read_logs(Path(directory))
+        self.assertIn("--frame-attribution-csv", str(caught.exception))
+
+    def test_benchmark_v3_rows_become_frames(self):
+        rows = [{"frame": 60 + i, "frame_wall_ms": 8.0 + (40.0 if i % 10 == 9 else 0.0), "cpu_submit_ms": 3.0, "present_ms": 4.0,
+                 "gpu_frame_ms": 6.0, "passes": {"shadow": {"issued": True, "ms": 2.0}, "ssao": {"issued": False, "ms": None},
+                                                 "water": {"issued": True, "ms": None}}} for i in range(100)]
+        report_json = {"schema": "luminumbra.render_benchmark.v3", "frame_samples": rows,
+                       "gl_renderer": {"vendor": "NVIDIA", "renderer": "RTX (synthetic)", "software": False}}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "b.json"
+            path.write_text(json.dumps(report_json), encoding="utf-8")
+            capture = frames.read_benchmark(path)
+        self.assertEqual(len(capture.frames), 100)
+        self.assertEqual(capture.frames[0].gpu, {"shadow": 2.0})
+        self.assertEqual(capture.frames[0].gpu_unavailable, {"water"})
+        document = frames.build_document(capture, name="b", commit=None, build_type=None, compiler=None, cpu=None,
+                                         load_busy_pct=None, quiet=None, params={})
+        steps = document["processes"][0]["profile"]["steps"]
+        self.assertEqual(steps["slow_pattern"]["every"], 10)
+        self.assertEqual(steps["slow_vs_typical"][0]["zone"], "cpu:other")
+
+    def test_a_v2_benchmark_without_frame_rows_is_refused_with_the_fix(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "b.json"
+            path.write_text(json.dumps({"schema": "luminumbra.render_benchmark.v2", "avg": {}}), encoding="utf-8")
+            with self.assertRaises(frames.FramesError) as caught:
+                frames.read_benchmark(path)
+        self.assertIn("--render-benchmark-schema v3", str(caught.exception))
+
+    def test_the_repository_v3_fixture_reads(self):
+        capture = frames.read_benchmark(HERE / "fixtures" / "adapter-mismatch.v3.json")
+        self.assertEqual(len(capture.frames), 4)
+        self.assertEqual(frames.build_document(capture, name="f", commit=None, build_type=None, compiler=None, cpu=None,
+                                               load_busy_pct=None, quiet=None, params={})["status"], "unevaluated")
+
+    def test_budgets_apply_to_client_frames_too(self):
+        document = frames_document()
+        rules = [{"id": "hitch", "scenario": "client-frames", "kind": "steps", "field": "slow_share_of_step_time_pct", "max": 20, "single": True},
+                 {"id": "render", "scenario": "client-frames", "kind": "share", "metric": "function_self", "name": "cpu:render", "min": 5,
+                  "single": True},
+                 {"id": "frames", "scenario": "client-frames", "kind": "work", "path": "work.frames", "equals": 240}]
+        result = check.evaluate({"schema": 1, "rules": rules}, [document])
+        by_id = {item["id"]: item["status"] for item in result["results"]}
+        self.assertEqual(by_id, {"hitch": "fail", "render": "pass", "frames": "pass"})
+
+    def test_flame_graphs_cover_cpu_slow_frames_and_gpu(self):
+        with tempfile.TemporaryDirectory() as directory:
+            written = report.write_flames(frames_document(), Path(directory))
+            names_ = sorted(path.name for path in written)
+            for path in written:
+                ElementTree.fromstring(path.read_text(encoding="utf-8"))
+        self.assertEqual(names_, ["client.flame.gpu.svg", "client.flame.slow.svg", "client.flame.svg"])
+
+
+class ClientRuns(unittest.TestCase):
+    def test_every_recipe_prints_a_hidden_window_run_and_never_help(self):
+        catalogue = scenarios.load()
+        self.assertGreaterEqual(len(clientruns.recipes(catalogue)), 3)
+        for name in clientruns.recipes(catalogue):
+            text = clientruns.powershell(catalogue, name, {})
+            self.assertIn("--hidden-window", text, name)
+            self.assertNotIn("--help", text, name)
+            self.assertNotIn("{", text.replace("${", "").replace("{ throw", "").replace("{ $_", "").replace("{ $", ""), name)
+
+    def test_the_continuous_run_asks_for_both_csv_writers_and_the_walk(self):
+        text = clientruns.powershell(scenarios.load(), "client-frames-fly", {"seconds": "90"})
+        for flag in ("--profile-fly 90", "--frame-attribution-csv", "--gpu-pass-timing", "--auto-create-world", "--auto-enter-world"):
+            self.assertIn(flag, text)
+
+    def test_a_parameter_the_recipe_lacks_is_refused(self):
+        with self.assertRaises(scenarios.ScenarioError):
+            clientruns.powershell(scenarios.load(), "client-frames-fly", {"nope": "1"})
+
+    def test_the_command_line_tool_prints_and_reads(self):
+        from profile import main  # noqa: PLC0415 (path inserted above)
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            self.assertEqual(main(["frames", "--print-commands", "client-frames-fly"]), 0)
+        self.assertIn("--hidden-window", out.getvalue())
+        with tempfile.TemporaryDirectory() as directory:
+            write_client_logs(Path(directory))
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = main(["frames", "--logs", directory, "--out-dir", str(Path(directory) / "out"), "--quiet", "--load-busy-pct", "2"])
+            self.assertEqual(code, 0)
+            self.assertTrue((Path(directory) / "out" / "profile.json").is_file())
+        self.assertIn("HITCH", out.getvalue())
 
 
 class Scenarios(unittest.TestCase):
