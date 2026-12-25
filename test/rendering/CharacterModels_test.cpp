@@ -134,7 +134,7 @@ TEST(CharacterPack, RefusesWhatItCannotUse) {
     EXPECT_TRUE(refused(R"({"race":"x","roles":{"player":{"kit":"k"}}})")) << "no schema";
     EXPECT_TRUE(refused(with_kit("../escape.json")));
     EXPECT_TRUE(refused(with_kit("/abs/kit.json")));
-    EXPECT_TRUE(refused(with_kit("a\\b.json")));
+    EXPECT_TRUE(refused(with_kit("a\\\\b.json")));
     EXPECT_TRUE(refused(with_kit("c:kit.json")));
     EXPECT_TRUE(refused(R"({"schema":"luminumbra.character_pack.v1","race":"x","extra":1,
                             "roles":{"player":{"kit":"k"}}})"));

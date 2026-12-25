@@ -211,12 +211,18 @@ TEST(BodyHostCutover, TheEyeFollowsTheRaceStanceAndComesForwardLookingDown) {
         ASSERT_NE(world.player(), nullptr);
         world.Tick(60);
         EXPECT_NEAR(reach(world), own ? 0.100f : 0.090f, 0.02f);
-        world.player()->Host().OnLook(0.0, 100000.0);
-        world.Tick(30);
+        // One look turns the view 30 degrees at most, and the mouse moving up looks up.
+        for (int turn = 0; turn < 4; ++turn) {
+            world.player()->Host().OnLook(0.0, -100000.0);
+            world.Tick(10);
+        }
         ASSERT_LT(world.state().pitch, -80 * 256) << "the mouse did not tip the view down";
         EXPECT_NEAR(reach(world), own ? 0.364f : 0.090f, 0.03f) << (own ? "race" : "default");
-        world.player()->Host().OnLook(0.0, -100000.0);
-        world.Tick(30);
+        for (int turn = 0; turn < 6; ++turn) {
+            world.player()->Host().OnLook(0.0, 100000.0);
+            world.Tick(10);
+        }
+        ASSERT_GT(world.state().pitch, 0);
         world.Key(InputAction::Crouch, true);
         world.Key(InputAction::Crouch, false);
         world.Tick(30);

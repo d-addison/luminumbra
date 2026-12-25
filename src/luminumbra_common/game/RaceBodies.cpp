@@ -12,7 +12,9 @@
 
 namespace luminumbra::game {
 namespace {
-using Json = nlohmann::json;
+// Ordered, so the file's order of the races is the order of the choice and of the host's
+// fallback, the same on every machine.
+using Json = nlohmann::ordered_json;
 
 constexpr std::string_view kSchema = "luminumbra.race_bodies.v1";
 constexpr std::size_t kMaxRaces = 16;
