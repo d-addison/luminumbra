@@ -7,6 +7,8 @@
 #include <bit>
 #include <cstdlib>
 #include <optional>
+#include <span>
+#include <utility>
 
 namespace Luminumbra::world {
 namespace {
@@ -62,13 +64,80 @@ bool Fly(GameSession& session, ThrownItem& thrown, bool& on_solid) {
     velocity[1] = std::max(velocity[1] - kFallPerTick, -kFastest);
     return false;
 }
+
+std::uint64_t ItemId(const ThrownItem& thrown) {
+    return thrown.item.id;
+}
+
+std::string Encode(const ThrownItem& thrown) {
+    using namespace SessionBytes;
+    std::string bytes;
+    PutItem(bytes, thrown.item);
+    Put(bytes, thrown.player);
+    for (const auto speed : thrown.velocity_mm_s)
+        Put(bytes, std::bit_cast<std::uint32_t>(speed));
+    Put(bytes, thrown.ticks);
+    return bytes;
+}
+
+// False for every record that no throw makes.
+bool Decode(const ComponentRecord& record, ThrownItem& thrown) {
+    using namespace SessionBytes;
+    if (record.bytes.size() != ThrownItems::kRecordBytes)
+        return false;
+    std::size_t at = 0;
+    thrown.item = GetItem(record.bytes, at);
+    thrown.player = Get<std::uint64_t>(record.bytes, at);
+    for (auto& speed : thrown.velocity_mm_s)
+        speed = std::bit_cast<std::int32_t>(Get<std::uint32_t>(record.bytes, at));
+    thrown.ticks = Get<std::uint16_t>(record.bytes, at);
+    return thrown.item.id == record.entity && GroundObjectStore::valid(thrown.item) &&
+           thrown.item.flags == 0 && thrown.player != 0 && thrown.ticks <= ThrownItems::kMaxTicks &&
+           std::ranges::all_of(thrown.velocity_mm_s,
+                               [](auto speed) { return speed >= -kFastest && speed <= kFastest; });
+}
 } // namespace
+
+bool ThrownItems::Register(SessionModuleHost& session, std::string& error) {
+    SessionModule module;
+    module.state = this;
+    module.components = {Codec()};
+    // A sweep takes the collision view of the bodies, so everything that reads that view comes
+    // first: this follows the last core task, and ready tasks run in the order of their ids.
+    module.tasks = {{.id = "thrown.fly",
+                     .phase = "Completion",
+                     .after = {"terrain.destruction"},
+                     .state = this,
+                     .run = [](void* state, const SessionTaskContext& context) {
+                         static_cast<ThrownItems*>(state)->Step(context.session, context.tick);
+                     }}};
+    // The component holds all state, and a checkpoint already carries that.
+    module.checkpoint = SessionModuleState{.version = 1,
+                                           .max_bytes = 1,
+                                           .state = this,
+                                           .capture =
+                                               [](const void*, std::string& bytes) {
+                                                   bytes.clear();
+                                                   return true;
+                                               },
+                                           .restore =
+                                               [](void*, std::string_view bytes) {
+                                                   return bytes.empty();
+                                               }};
+    const auto result = session.RegisterModule(kModule, std::move(module));
+    if (result != SessionModuleResult::Ok)
+        error = "Thrown items could not join the session (" +
+                std::to_string(static_cast<int>(result)) + ")";
+    return result == SessionModuleResult::Ok;
+}
+
+bool ThrownItems::Flies(std::uint64_t item) const {
+    return std::ranges::binary_search(m_items, item, {}, &ItemId);
+}
 
 bool ThrownItems::Throw(std::uint64_t player,
                         const GroundObject& item,
                         const std::array<std::int32_t, 3>& aim_mm) {
-    if (m_items.size() >= kMaxItems)
-        return false;
     const std::array<std::int64_t, 3> way{
         aim_mm[0] - item.x_mm, aim_mm[1] - item.y_mm, aim_mm[2] - item.z_mm};
     // The reach of a throw keeps this small, and so does a caller without one.
@@ -77,20 +146,31 @@ bool ThrownItems::Throw(std::uint64_t player,
     const auto distance = static_cast<std::int64_t>(
         ISqrt(static_cast<std::uint64_t>(way[0] * way[0] + way[1] * way[1] + way[2] * way[2])));
     const auto ticks = std::max(kMinTicks, (distance + kThrowPerTick - 1) / kThrowPerTick);
+    std::array<std::int32_t, 3> velocity{};
+    for (std::size_t axis = 0; axis < 3; ++axis)
+        velocity[axis] = static_cast<std::int32_t>(RoundDiv(way[axis] * kTicksPerSecond, ticks));
+    // What gravity takes away until then.
+    velocity[1] += static_cast<std::int32_t>(RoundDiv(kFallPerTick * (ticks - 1), 2));
+    return Launch(player, item, velocity);
+}
+
+bool ThrownItems::Launch(std::uint64_t player,
+                         const GroundObject& item,
+                         const std::array<std::int32_t, 3>& velocity_mm_s) {
     ThrownItem thrown{.item = item, .player = player};
     thrown.item.flags = 0;
+    // What the codec refuses must not start to fly.
+    if (m_items.size() >= kMaxItems || player == 0 || !GroundObjectStore::valid(thrown.item) ||
+        Flies(item.id))
+        return false;
     for (std::size_t axis = 0; axis < 3; ++axis)
-        thrown.velocity_mm_s[axis] =
-            static_cast<std::int32_t>(RoundDiv(way[axis] * kTicksPerSecond, ticks));
-    // What gravity takes away until then.
-    thrown.velocity_mm_s[1] += static_cast<std::int32_t>(RoundDiv(kFallPerTick * (ticks - 1), 2));
-    for (auto& speed : thrown.velocity_mm_s)
-        speed = std::clamp(speed, -kFastest, kFastest);
-    m_items.push_back(thrown);
+        thrown.velocity_mm_s[axis] = std::clamp(velocity_mm_s[axis], -kFastest, kFastest);
+    // Restored items come back in this order, and the order decides who finds room first.
+    m_items.insert(std::ranges::lower_bound(m_items, item.id, {}, &ItemId), thrown);
     return true;
 }
 
-void ThrownItems::Step(GameSession& session, std::uint64_t tick, std::vector<SessionDeed>& landed) {
+void ThrownItems::Step(GameSession& session, std::uint64_t tick) {
     std::erase_if(m_items, [&](ThrownItem& thrown) {
         bool on_solid = false;
         if (!Fly(session, thrown, on_solid))
@@ -110,46 +190,44 @@ void ThrownItems::Step(GameSession& session, std::uint64_t tick, std::vector<Ses
                       static_cast<std::int32_t>(thrown.item.z_mm)};
         deed.item = thrown.item.id;
         deed.item_type = thrown.item.type;
-        landed.push_back(deed);
+        m_landed.push_back(deed);
         return true;
     });
+    if (m_landed.size() > kMaxItems)
+        m_landed.erase(m_landed.begin(), m_landed.end() - static_cast<std::ptrdiff_t>(kMaxItems));
 }
 
-void ThrownItems::Capture(std::string& bytes) const {
-    using namespace SessionBytes;
-    Put(bytes, static_cast<std::uint32_t>(m_items.size()));
-    for (const auto& thrown : m_items) {
-        PutItem(bytes, thrown.item);
-        Put(bytes, thrown.player);
-        for (const auto speed : thrown.velocity_mm_s)
-            Put(bytes, std::bit_cast<std::uint32_t>(speed));
-        Put(bytes, thrown.ticks);
-    }
-}
-
-bool ThrownItems::Restore(std::string_view bytes) {
-    using namespace SessionBytes;
-    if (bytes.size() < 4)
+ComponentCodec ThrownItems::Codec() {
+    ComponentCodec codec;
+    codec.id = kComponent;
+    codec.version = kComponentVersion;
+    codec.state = this;
+    codec.max_record_bytes = kMaxItems * (kRecordBytes + ComponentCodec::kRecordOverheadBytes);
+    codec.encode = [](const void* state, const entt::registry&, std::vector<ComponentRecord>& out) {
+        for (const auto& thrown : static_cast<const ThrownItems*>(state)->m_items)
+            out.push_back({thrown.item.id, Encode(thrown)});
+        return true;
+    };
+    codec.validate = [](std::span<const ComponentRecord> records, std::string& reason) {
+        ThrownItem thrown;
+        if (records.size() <= kMaxItems && std::ranges::all_of(records, [&](const auto& record) {
+                return Decode(record, thrown);
+            }))
+            return true;
+        reason = "impossible thrown item";
         return false;
-    std::size_t at = 0;
-    const auto count = Get<std::uint32_t>(bytes, at);
-    if (count > kMaxItems || bytes.size() != 4 + count * kEntryBytes)
-        return false;
-    std::vector<ThrownItem> items(count);
-    for (auto& thrown : items) {
-        thrown.item = GetItem(bytes, at);
-        thrown.player = Get<std::uint64_t>(bytes, at);
-        for (auto& speed : thrown.velocity_mm_s)
-            speed = std::bit_cast<std::int32_t>(Get<std::uint32_t>(bytes, at));
-        thrown.ticks = Get<std::uint16_t>(bytes, at);
-        if (!GroundObjectStore::valid(thrown.item) || thrown.item.flags != 0 ||
-            thrown.player == 0 || thrown.ticks > kMaxTicks ||
-            std::ranges::any_of(thrown.velocity_mm_s,
-                                [](auto speed) { return speed < -kFastest || speed > kFastest; }))
-            return false;
-    }
-    m_items = std::move(items);
-    return true;
+    };
+    codec.decode =
+        [](void* state, entt::registry&, std::span<const ComponentRecord> records) noexcept {
+            auto& own = *static_cast<ThrownItems*>(state);
+            own.m_items.clear();
+            own.m_landed.clear();
+            ThrownItem thrown;
+            for (const auto& record : records)
+                if (Decode(record, thrown))
+                    own.m_items.push_back(thrown);
+        };
+    return codec;
 }
 
 } // namespace Luminumbra::world

@@ -41,6 +41,7 @@
 #include "luminumbra_common/world/AuthorityBootDescriptor.h"
 #include "luminumbra_common/world/GameSession.h"
 #include "luminumbra_common/world/PlayerAvatar.h"
+#include "luminumbra_common/world/PropKinds.h"
 #include "luminumbra_common/world/ScriptPackages.h"
 
 namespace luminumbra::game {
@@ -412,9 +413,8 @@ public:
                        std::span<const luminumbra::body::BodyIntentV1> commands);
     // What the player carries and how its last action ended. Null before its first action.
     [[nodiscard]] const world::SessionHands* SessionActionState(std::uint64_t player) const;
-    // What all players did in the newest tick, and what they have thrown into the air.
+    // What all players did in the newest tick.
     [[nodiscard]] std::span<const world::SessionDeed> SessionDeeds() const;
-    [[nodiscard]] std::span<const world::ThrownItem> SessionThrown() const;
     // Joining side: continues the host's world from its checkpoint. After false the runner
     // is of no more use. scratch_parent must exist.
     [[nodiscard]] bool RestoreSession(std::string_view checkpoint,
@@ -537,7 +537,6 @@ public:
     world::GameSession* Session() {
         return m_session.get();
     }
-
     //  the deterministic player avatars spawned at boot (empty when
     // avatar_count == 0). Read-only view for tests/telemetry.
     const std::vector<World::PlayerAvatar>& Avatars() const {
@@ -673,6 +672,7 @@ private:
     std::shared_ptr<SessionParts> m_parts;
     // m_session calls into the packages until it is destroyed.
     world::ScriptPackages m_packages;
+    World::PropKinds m_propKinds;
     std::unique_ptr<world::GameSession> m_session;
     const Net::SessionTickRecord* m_sessionRecord = nullptr;
     bool m_sessionRecordApplied = false;

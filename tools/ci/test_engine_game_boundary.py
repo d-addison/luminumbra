@@ -63,10 +63,12 @@ GAME_PATTERNS = (
     "src/luminumbra_common/world/DrinkingPlaces.*",
     "src/luminumbra_common/world/GameSession.*",
     "src/luminumbra_common/world/BodyNeeds.*",
+    "src/luminumbra_common/world/GameSessionCombat.*",
     "src/luminumbra_common/world/GameSessionPhysics.*",
     "src/luminumbra_common/world/GameSessionPlay.*",
     "src/luminumbra_common/world/Hearths.*",
     "src/luminumbra_common/world/LivingDanger.*",
+    "src/luminumbra_common/world/LooseProps.cpp",
     "src/luminumbra_common/world/PlayerAvatar.*",
     "src/luminumbra_common/world/RegionPopulator.*",
     "src/luminumbra_common/world/SessionSpecies.*",
@@ -77,9 +79,11 @@ GAME_PATTERNS = (
     *("src/luminumbra_client/app/" + name + "*" for name in (
         "BushFoliage", "CaveFlourishes", "CreatureBodyAttachment", "FarmSpeciesCache",
         "GameAssets", "Hearth", "MenuScreens", "PlantUse", "ProcgenPalettes", "WildfireLook")),
-    # They show and play this game's farming and creatures; the engine must not compile them.
+    # They show and play the farming, creatures and combat of this game; not for the engine.
     "src/luminumbra_client/app/DebugOverlays.cpp",
     "src/luminumbra_client/app/FrameAudio.cpp",
+    "src/luminumbra_client/app/HandsPresentation.cpp",
+    "src/luminumbra_client/app/PropUse.cpp",
     "src/luminumbra_client/audio/EnvironmentalAudio*",
 )
 INCLUDE_ROOTS = ("src", "src/luminumbra_client", "src/luminumbra_common", "include")

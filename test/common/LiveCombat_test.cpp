@@ -1,0 +1,318 @@
+// Hands and strikes in the running world of a session: input bytes go in as from a player, and
+// the world itself moves the items and pushes the bodies.
+
+#include "../support/OptionalValue.h"
+#include "../support/SessionBodyWorld.h"
+
+#include "luminumbra_common/body/BodyHands.h"
+#include "luminumbra_common/body/MeleeClock.h"
+#include "luminumbra_common/game/LiveCombat.h"
+#include "luminumbra_common/game/RuntimeCheckpoint.h"
+#include "luminumbra_common/game/SessionInput.h"
+#include "luminumbra_common/game/ThrownItems.h"
+#include "luminumbra_common/world/SessionAction.h"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+namespace body = luminumbra::body;
+namespace Support = Luminumbra::TestSupport;
+using namespace Luminumbra::Net;
+using namespace Luminumbra::world;
+using Luminumbra::Vec3;
+using Luminumbra::World::PlayerAvatar;
+using Luminumbra::World::SessionBodyKey;
+using Bytes = std::vector<std::uint8_t>;
+
+class LiveCombatTest : public testing::Test {
+protected:
+    Support::HeadlessRoot root;
+    Luminumbra::JobSystem jobs;
+    SessionPlayers players;
+    std::vector<PlayerAvatar> avatars;
+    std::unique_ptr<GameSession> session;
+
+    // Both players look along +z, so player 1 has player 2 in front of it.
+    void SetUp() override {
+        jobs.startup(1);
+        session = Support::SessionBodyWorld(root.root_string(), jobs, players);
+        session->ConfigureOwnerContinuation(avatars, 0, false, false);
+        ASSERT_TRUE(Tick({Support::Arrival(1, Support::StandingEye(*session, 100.0f, 100.0f)),
+                          Support::Arrival(2, Support::StandingEye(*session, 100.0f, 101.0f))}));
+        ASSERT_TRUE(Wait(10));
+    }
+
+    SessionTickRecord Next(std::vector<SessionEvent> events, std::vector<SessionInput> inputs) {
+        SessionTickRecord record;
+        record.tick = session->GetSimulationTickCount() + 1;
+        record.events = std::move(events);
+        record.inputs = std::move(inputs);
+        return record;
+    }
+    bool Tick(std::vector<SessionEvent> events = {}, std::vector<SessionInput> inputs = {}) {
+        return Support::AdvanceSession(
+            *session, avatars, players, Next(std::move(events), std::move(inputs)));
+    }
+    bool Wait(int ticks) {
+        for (int i = 0; i < ticks; ++i)
+            if (!Tick())
+                return false;
+        return true;
+    }
+
+    const body::BodyState& State(std::uint64_t player) const {
+        return session->BodyRoster().Find(SessionBodyKey(player))->ledger.state();
+    }
+    const body::BodyProfile& Profile() const {
+        return *session->BodyPlan()->profile;
+    }
+    body::HandState Hands(std::uint64_t player) const {
+        body::HandState hands;
+        EXPECT_TRUE(body::BodyHands::Read(Profile(), State(player), hands));
+        return hands;
+    }
+    body::MeleeState Melee(std::uint64_t player) const {
+        body::MeleeState melee;
+        EXPECT_TRUE(body::ReadMelee(Profile(), State(player), melee));
+        return melee;
+    }
+
+    Bytes Input(std::uint64_t player, const body::BodyEdge& edge) const {
+        auto poll = SessionWalkInput(State(player), 0.0f, 0.0f);
+        poll.edges.push_back(edge);
+        body::BodyIntentV1 command;
+        if (luminumbra::ai::SealLocalInput(Profile(), State(player), poll, command) !=
+            luminumbra::ai::WishStatus::Ready)
+            return {};
+        return EncodeSessionIntents({&command, 1});
+    }
+    static body::BodyEdge Verb(std::uint8_t verb, std::uint8_t sector = 0) {
+        body::BodyEdge edge;
+        edge.verb_namespace = body::verbs::kHandling;
+        edge.verb = verb;
+        edge.sector = sector;
+        return edge;
+    }
+    static body::BodyEdge Grab(std::uint64_t object) {
+        auto edge = Verb(body::verbs::kGrab);
+        edge.target = luminumbra::game::GroundItemKey(object);
+        return edge;
+    }
+    body::BodyEdge Hand(body::HandVerb verb, std::uint32_t addressed) const {
+        body::BodyEdge edge;
+        edge.verb_namespace = body::verbs::kModule;
+        edge.verb = static_cast<std::uint8_t>(verb);
+        edge.module = body::BodyHands::Select(Profile())->module;
+        edge.addressed = addressed;
+        return edge;
+    }
+
+    std::uint64_t Item(float x, float z) {
+        const Vec3 at{x, session->GetWorldSystem()->GetTerrainHeightAt(x, z), z};
+        const auto mm = Support::Value(SessionActionAim(at));
+        return session->SpawnGroundObject(7, mm[0], mm[1], mm[2], 0, 0);
+    }
+    // Player 1 takes an item that lies beside it.
+    std::uint64_t Take() {
+        const auto id = Item(100.4f, 100.4f);
+        EXPECT_TRUE(Tick({}, {{1, Input(1, Grab(id))}}));
+        EXPECT_TRUE(Wait(3));
+        EXPECT_TRUE(Hands(1).object.valid());
+        return id;
+    }
+    // The first hit within the time of one swing.
+    std::optional<body::BodyImpact> Hit() {
+        for (int i = 0; i < 40; ++i) {
+            if (!Tick())
+                return std::nullopt;
+            if (!session->BodyCombat().impacts.empty())
+                return session->BodyCombat().impacts.front();
+        }
+        return std::nullopt;
+    }
+};
+
+TEST_F(LiveCombatTest, AnItemIsInTheHandOrOnTheGroundAndNeverBoth) {
+    const auto id = Take();
+    EXPECT_EQ(Hands(1).object, luminumbra::game::GroundItemKey(id));
+    EXPECT_EQ(session->GetGroundObjects().find(id), nullptr);
+    ASSERT_EQ(session->BodyCustody().size(), 1u);
+    EXPECT_EQ(session->BodyCustody().front().object.parent, SessionBodyKey(1));
+
+    // The other player asks for the same item too late.
+    ASSERT_TRUE(Tick({}, {{2, Input(2, Grab(id))}}));
+    ASSERT_TRUE(Wait(3));
+    EXPECT_FALSE(Hands(2).object.valid());
+
+    ASSERT_TRUE(Tick({}, {{1, Input(1, Hand(body::HandVerb::Drop, Hands(1).grab))}}));
+    ASSERT_TRUE(Wait(3));
+    EXPECT_FALSE(Hands(1).object.valid());
+    EXPECT_TRUE(session->BodyCustody().empty());
+    const auto* dropped = session->GetGroundObjects().find(id);
+    ASSERT_NE(dropped, nullptr);
+    EXPECT_EQ(dropped->type, 7u);
+    EXPECT_EQ(dropped->flags & GroundObject::kHeld, 0);
+}
+
+TEST_F(LiveCombatTest, AnItemOutOfReachStaysWhereItIs) {
+    const auto id = Item(100.0f, 96.0f);
+    ASSERT_TRUE(Tick({}, {{1, Input(1, Grab(id))}}));
+    ASSERT_TRUE(Wait(5));
+    EXPECT_FALSE(Hands(1).object.valid());
+    EXPECT_NE(session->GetGroundObjects().find(id), nullptr);
+}
+
+TEST_F(LiveCombatTest, AChargedThrowLandsAwayFromThePlayer) {
+    ASSERT_TRUE(Tick({{SessionEventKind::Depart, 2, 1, {}}})) << "nobody stands in the way";
+    const auto id = Take();
+    ASSERT_TRUE(Tick({}, {{1, Input(1, Verb(body::verbs::kThrow))}}));
+    ASSERT_TRUE(Wait(12));
+    const auto charge = Hands(1).charge;
+    ASSERT_NE(charge, 0u);
+    ASSERT_TRUE(Tick({}, {{1, Input(1, Hand(body::HandVerb::Release, charge))}}));
+    ASSERT_TRUE(Wait(3));
+    EXPECT_FALSE(Hands(1).object.valid());
+    ASSERT_TRUE(session->Thrown()->Flies(id)) << "it is on its way, not there at once";
+    EXPECT_EQ(session->GetGroundObjects().find(id), nullptr);
+    for (int i = 0; i < 300 && session->Thrown()->Flies(id); ++i)
+        ASSERT_TRUE(Tick());
+    ASSERT_EQ(session->Thrown()->landed().size(), 1u);
+    const auto* thrown = session->GetGroundObjects().find(id);
+    ASSERT_NE(thrown, nullptr);
+    EXPECT_GT(thrown->z_mm, State(1).position_mm[2] + 1000);
+}
+
+TEST_F(LiveCombatTest, APlayerThatLeavesDropsWhatItHeld) {
+    const auto id = Take();
+    ASSERT_TRUE(Tick({{SessionEventKind::Depart, 1, 1, {}}}));
+    EXPECT_TRUE(session->BodyCustody().empty());
+    EXPECT_NE(session->GetGroundObjects().find(id), nullptr);
+}
+
+TEST_F(LiveCombatTest, ASwingHitsAndPushesTheOtherPlayerOnly) {
+    const auto self = State(1).position_mm;
+    const auto other = State(2).position_mm;
+    ASSERT_TRUE(Tick({}, {{1, Input(1, Verb(body::verbs::kMelee, 1))}}));
+    EXPECT_NE(Melee(1).phase, body::MeleePhase::Ready);
+    const auto hit = Hit();
+    if (!hit)
+        FAIL() << "nobody was hit";
+    EXPECT_EQ(hit->id.target, SessionBodyKey(2));
+    EXPECT_EQ(hit->defense, body::Defense::Open);
+    EXPECT_GT(hit->impulse_mm_s[2], 0);
+    ASSERT_FALSE(session->CombatLog().empty());
+    EXPECT_FALSE(session->CombatLog().back().report.impacts.empty());
+    ASSERT_TRUE(Wait(10));
+    EXPECT_GT(State(2).position_mm[2], other[2]);
+    EXPECT_LE(std::abs(State(1).position_mm[2] - self[2]), 20);
+}
+
+TEST_F(LiveCombatTest, ASwingInTheEmptyAirHitsNobody) {
+    ASSERT_TRUE(Tick({{SessionEventKind::Depart, 2, 1, {}}}));
+    ASSERT_TRUE(Tick({}, {{1, Input(1, Verb(body::verbs::kMelee, 1))}}));
+    EXPECT_FALSE(Hit());
+    EXPECT_EQ(Melee(1).phase, body::MeleePhase::Ready);
+}
+
+TEST_F(LiveCombatTest, AnEarlyGuardBlocks) {
+    // Player 2 turns round to face the blow, then raises its guard long before it lands.
+    for (int i = 0; i < 90; ++i) {
+        auto poll = SessionWalkInput(State(2), 0.0f, 0.0f);
+        const int left = 180 * 256 - std::abs(static_cast<int>(State(2).yaw));
+        poll.look_yaw = std::min(left, 6 * 256);
+        body::BodyIntentV1 command;
+        ASSERT_EQ(luminumbra::ai::SealLocalInput(Profile(), State(2), poll, command),
+                  luminumbra::ai::WishStatus::Ready);
+        ASSERT_TRUE(Tick({}, {{2, EncodeSessionIntents({&command, 1})}}));
+    }
+    ASSERT_TRUE(Tick({}, {{2, Input(2, Verb(body::verbs::kGuard))}}));
+    ASSERT_TRUE(Wait(10));
+    ASSERT_NE(Melee(2).guard, 0u);
+    ASSERT_TRUE(Tick({}, {{1, Input(1, Verb(body::verbs::kMelee, 1))}}));
+    const auto hit = Hit();
+    if (!hit)
+        FAIL() << "nobody was hit";
+    EXPECT_EQ(hit->defense, body::Defense::Block);
+}
+
+TEST_F(LiveCombatTest, AJoiningWorldContinuesWithTheSameHands) {
+    const auto id = Take();
+    ASSERT_TRUE(Tick({}, {{2, Input(2, Verb(body::verbs::kMelee, 1))}}));
+    RuntimeCheckpointReport report;
+    std::string checkpoint;
+    const auto captured = RuntimeCheckpoint::Capture(*session, report);
+    ASSERT_TRUE(captured) << report.error;
+    ASSERT_TRUE(captured->Encode(checkpoint, report)) << report.error;
+
+    SessionPlayers joined;
+    auto copy =
+        RuntimeCheckpoint::Restore(checkpoint,
+                                   Support::SessionBodyWorld(root.root_string(), jobs, joined),
+                                   root.path(),
+                                   report);
+    ASSERT_TRUE(copy) << report.error;
+    std::string error;
+    ASSERT_TRUE(joined.BindRestored(copy->session(), error)) << error;
+    ASSERT_EQ(copy->session().BodyCustody(), session->BodyCustody());
+    ASSERT_EQ(joined.Hash(copy->session()), players.Hash(*session));
+    const auto both = [&](std::vector<SessionInput> inputs) {
+        const auto record = Next({}, std::move(inputs));
+        ASSERT_TRUE(Support::AdvanceSession(*session, avatars, players, record));
+        ASSERT_TRUE(Support::AdvanceSession(copy->session(), copy->avatars(), joined, record));
+        ASSERT_EQ(joined.Hash(copy->session()), players.Hash(*session)) << record.tick;
+    };
+    for (int i = 0; i < 30; ++i)
+        ASSERT_NO_FATAL_FAILURE(both({}));
+    const auto drop = Input(1, Hand(body::HandVerb::Drop, Hands(1).grab));
+    ASSERT_NO_FATAL_FAILURE(both({{1, drop}}));
+    for (int i = 0; i < 3; ++i)
+        ASSERT_NO_FATAL_FAILURE(both({}));
+    EXPECT_NE(session->GetGroundObjects().find(id), nullptr);
+    EXPECT_NE(copy->session().GetGroundObjects().find(id), nullptr);
+}
+
+TEST_F(LiveCombatTest, AJoiningWorldSeesAThrowComeDownAtTheSamePlace) {
+    ASSERT_TRUE(Tick({{SessionEventKind::Depart, 2, 1, {}}}));
+    const auto id = Take();
+    ASSERT_TRUE(Tick({}, {{1, Input(1, Verb(body::verbs::kThrow))}}));
+    ASSERT_TRUE(Wait(12));
+    ASSERT_TRUE(Tick({}, {{1, Input(1, Hand(body::HandVerb::Release, Hands(1).charge))}}));
+    ASSERT_TRUE(Wait(3));
+    ASSERT_TRUE(session->Thrown()->Flies(id));
+
+    RuntimeCheckpointReport report;
+    std::string checkpoint;
+    const auto captured = RuntimeCheckpoint::Capture(*session, report);
+    ASSERT_TRUE(captured) << report.error;
+    ASSERT_TRUE(captured->Encode(checkpoint, report)) << report.error;
+    SessionPlayers joined;
+    auto copy =
+        RuntimeCheckpoint::Restore(checkpoint,
+                                   Support::SessionBodyWorld(root.root_string(), jobs, joined),
+                                   root.path(),
+                                   report);
+    ASSERT_TRUE(copy) << report.error;
+    std::string error;
+    ASSERT_TRUE(joined.BindRestored(copy->session(), error)) << error;
+    ASSERT_TRUE(copy->session().Thrown()->Flies(id));
+    for (int i = 0; i < 300 && session->Thrown()->Flies(id); ++i) {
+        const auto record = Next({}, {});
+        ASSERT_TRUE(Support::AdvanceSession(*session, avatars, players, record));
+        ASSERT_TRUE(Support::AdvanceSession(copy->session(), copy->avatars(), joined, record));
+        ASSERT_EQ(joined.Hash(copy->session()), players.Hash(*session)) << record.tick;
+    }
+    const auto* here = session->GetGroundObjects().find(id);
+    const auto* there = copy->session().GetGroundObjects().find(id);
+    ASSERT_NE(here, nullptr);
+    ASSERT_NE(there, nullptr);
+    EXPECT_EQ(*here, *there);
+}
+} // namespace

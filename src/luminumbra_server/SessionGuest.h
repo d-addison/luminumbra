@@ -81,8 +81,8 @@ public:
         Vec3 aim{0.0f};
     };
     [[nodiscard]] std::optional<Answer> TakeAnswer();
-    // What the other players did in the last second, and how their throws and this player's
-    // landed. Each once, oldest first. The world has applied it already.
+    // What the other players did in the last second. Each once, oldest first. The world has
+    // applied it already. Where throws came down is in ThrownItems::landed.
     [[nodiscard]] std::vector<Luminumbra::world::SessionDeed> TakeDeeds();
     // What the player carries. Null before its first action.
     [[nodiscard]] const Luminumbra::world::SessionHands* hands() const;

@@ -30,6 +30,8 @@ struct GroundNotifications {
 // persisted or hashed.
 struct GroundObject {
     static constexpr std::uint16_t kSettled = 1;
+    // Only in a save: the local player held it. The next body of that player takes it back.
+    static constexpr std::uint16_t kHeld = 2;
     std::uint64_t id = 0;
     std::uint32_t type = 0;
     std::int64_t x_mm = 0, y_mm = 0, z_mm = 0;
@@ -61,7 +63,7 @@ public:
     static constexpr const char* kSchema = "luminumbra.ground_objects.v1";
     static constexpr const char* kRelativePath = "chunks/region/ground-objects.json";
 
-    // id != 0, type != 0, coordinates in range (see above), flags only kSettled, and
+    // id != 0, type != 0, coordinates in range (see above), flags only kSettled and kHeld, and
     // (despawn_after == 0 or active_age < despawn_after).
     [[nodiscard]] static bool valid(const GroundObject& object);
     // floor(x_mm / 512000), floor(z_mm / 512000) with integer arithmetic.

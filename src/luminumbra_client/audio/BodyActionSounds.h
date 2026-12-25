@@ -49,9 +49,14 @@ private:
 
 struct ImpactMaterials {
     std::string weapon; // Physical material IDs; empty when unknown.
-    std::string target; // Of the ground, wall or shield. Unused for a hit on a body.
+    std::string target; // Of the ground, wall, prop or shield. Unused for a hit on a body.
 };
-// What the weapon met: a body, a guard, or the world. At most two sounds.
+// A loose prop leaves the hands. What it lands on is heard from its own contact.
+[[nodiscard]] WorldSound PropThrowSound(const luminumbra::body::BodyKey& owner,
+                                        std::uint64_t tick,
+                                        const glm::vec3& at,
+                                        float mps);
+// What the weapon met: a body, a guard, a loose prop, or the world. At most two sounds.
 [[nodiscard]] std::vector<WorldSound> ImpactSounds(const luminumbra::body::BodyImpact& impact,
                                                    const ImpactMaterials& materials);
 

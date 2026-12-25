@@ -30,6 +30,10 @@ namespace Luminumbra::Client::App {
 
 struct CaveSet;
 
+// The name in WorldKitContent::props of a piece of a broken prop, counted from 1 like
+// World::PropPieceOf. The model is centred on the collider of the piece.
+[[nodiscard]] std::string PropPieceModel(const std::string& part, std::uint64_t piece);
+
 // Everything the installed kit packs contribute to a world, checked and in memory.
 struct WorldKitContent {
     using Model = std::shared_ptr<const Rendering::KitModel>;
@@ -51,7 +55,9 @@ struct WorldKitContent {
     // Structure type and piece name, such as {"ruin", "ruin_wall"}, to its model.
     std::map<std::pair<std::string, std::string>, Model> structures;
     std::shared_ptr<const CaveSet> caves; // Null: the engine's own cave parts.
-    std::vector<std::string> notices;     // Accepted content the engine cannot fully show.
+    // Part id of a loose prop to its model. PropPieceModel names the models of its pieces.
+    std::map<std::string, Model> props;
+    std::vector<std::string> notices; // Accepted content the engine cannot fully show.
 };
 
 // Reads kit.json (luminumbra.world_kit.v1) and the bundles it names from every pack.

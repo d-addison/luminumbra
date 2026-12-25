@@ -386,6 +386,7 @@ bool ServerWorldRunner::Boot() {
         m_session->SetRockFieldSource(
             World::WorldRockFields(World::InstalledRockShapes(m_config.root_path)));
         m_session->SetRockKitRequired(true);
+        m_propKinds = World::InstalledPropKinds(m_config.root_path);
     } catch (const std::exception& e) {
         m_bootError = std::string("Content pack refused: ") + e.what();
         LUMINUMBRA_CORE_ERROR("ServerWorldRunner: {}", m_bootError);

@@ -733,7 +733,9 @@ luminumbra_configure_first_party_target(server_world_test_support)
 add_executable(runtime_join_test
     ${_authority_profile_test_seam}
     common/LockstepReconnect_test.cpp
+    common/LooseProps_test.cpp
     common/RuntimeCheckpoint_test.cpp
+    common/LiveCombat_test.cpp
     common/PrivateKeyFile_test.cpp
     common/SessionActions_test.cpp
     common/SessionBodies_test.cpp
@@ -3676,6 +3678,7 @@ add_executable(input_capture_one_shot_test
     client/BodyAimView_test.cpp
     client/BodyHostCutover_test.cpp
     client/BodyFeelMatrix_test.cpp
+    client/BodyHandsInput_test.cpp
     rendering/BodyCapture_test.cpp
 )
 target_include_directories(input_capture_one_shot_test PRIVATE
@@ -4146,6 +4149,14 @@ target_compile_definitions(hearth_look_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CM
 target_link_libraries(hearth_look_test PRIVATE gtest_main luminumbra_client)
 luminumbra_configure_first_party_target(hearth_look_test)
 
+add_executable(loose_prop_test
+    client/loose_prop_test.cpp
+    ../src/luminumbra_client/app/PropUse.cpp)
+target_include_directories(loose_prop_test PRIVATE ../src ../src/luminumbra_client)
+target_compile_definitions(loose_prop_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_link_libraries(loose_prop_test PRIVATE gtest_main luminumbra_client)
+luminumbra_configure_first_party_target(loose_prop_test)
+
 add_executable(declared_component_test common/DeclaredComponent_test.cpp)
 target_include_directories(declared_component_test PRIVATE ../src)
 target_link_libraries(declared_component_test PRIVATE gtest_main luminumbra_common)
@@ -4534,6 +4545,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     hearth_look_test
     plant_use_test
     trace_stamps_test
+    loose_prop_test
     declared_component_test
     bounded_script_test
     script_module_test

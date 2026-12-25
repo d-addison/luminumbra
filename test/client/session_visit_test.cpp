@@ -725,9 +725,7 @@ TEST(VisitActionAimTest, WhatThePlayerLooksAtIsWithinReach) {
     const auto item = eye + Vec3(0.3f, -1.5f, 1.6f);
     const auto mm = Luminumbra::TestSupport::Value(Luminumbra::world::SessionActionAim(item));
     ASSERT_NE(world->SpawnGroundObject(7, mm[0], mm[1], mm[2], 0, 0), 0u);
-    for (auto kind = static_cast<int>(Kind::Dig); kind <= static_cast<int>(Kind::Strike); ++kind) {
-        if (kind == static_cast<int>(Kind::Equip))
-            continue;
+    for (auto kind = static_cast<int>(Kind::Dig); kind <= static_cast<int>(Kind::Throw); ++kind) {
         SCOPED_TRACE(kind);
         const auto request = AimVisitAction(static_cast<Kind>(kind),
                                             terrain,

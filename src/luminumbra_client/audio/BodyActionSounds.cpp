@@ -91,6 +91,12 @@ std::vector<WorldSound> SwingSounds(const body::BodyKey& who,
                  Id(kSwingSalt, BodyKeyId(kSwingSalt, who), now.action, now.start))};
 }
 
+WorldSound
+PropThrowSound(const body::BodyKey& owner, std::uint64_t tick, const glm::vec3& at, float mps) {
+    return Once(Named("item_throw", at, std::clamp(mps / kFullThrowMps, 0.1f, 1.0f)),
+                Id(kReleaseSalt, BodyKeyId(kReleaseSalt, owner), tick));
+}
+
 std::vector<WorldSound> ImpactSounds(const body::BodyImpact& impact,
                                      const ImpactMaterials& materials) {
     const auto& action = impact.id.action;
@@ -109,10 +115,12 @@ std::vector<WorldSound> ImpactSounds(const body::BodyImpact& impact,
     if (impact.contact.glance)
         force *= 0.5f;
 
-    if (impact.contact.layer == body::ContactLayer::World) {
+    if (impact.contact.layer == body::ContactLayer::World ||
+        impact.id.target.kind == body::BodyKind::Other) {
         std::vector<WorldSound> out{Once(
             Surface({materials.target, 0.0f}, SurfaceContact::Impact, at, force), id(kHitSalt))};
-        if (!materials.weapon.empty())
+        // A loose prop answers with its own material alone.
+        if (!materials.weapon.empty() && impact.id.target.kind != body::BodyKind::Other)
             out.push_back(Once(Surface({materials.weapon, 0.0f}, SurfaceContact::Impact, at, force),
                                id(kHitWeaponSalt)));
         return out;

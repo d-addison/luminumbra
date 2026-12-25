@@ -49,6 +49,12 @@ public:
     void OnGate(const Input::GamepadGate& gate);
     void SetTarget(std::optional<luminumbra::body::BodyKey> target,
                    std::optional<std::uint32_t> seat);
+    void SetHands(const BodyHandsView& hands) {
+        m_capture.SetHands(hands);
+    }
+    [[nodiscard]] bool HoldsItem() const {
+        return m_capture.Hands().holding;
+    }
     [[nodiscard]] PlayerCommands& Commands() {
         return m_commands;
     }

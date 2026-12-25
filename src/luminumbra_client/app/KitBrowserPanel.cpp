@@ -70,6 +70,13 @@ void KitBrowserPanel::Load() {
     message.clear();
 }
 
+std::optional<KitPlacement>
+KitBrowserPanel::Part(const std::string& key, const std::string& id, const std::string& pin) {
+    if (!loaded)
+        Load();
+    return browser.Part(key, id, pin);
+}
+
 void KitBrowserPanel::Stop() {
     browser.Clear();
     message.clear();
@@ -224,7 +231,8 @@ void KitBrowserPanel::BeginFrame(
 bool KitBrowserPanel::Submit(Rendering::RenderPipeline& renderer,
                              const Rendering::Camera& camera,
                              std::shared_ptr<const Rendering::StaticDrawSnapshot> current,
-                             std::shared_ptr<const Rendering::StaticDrawSnapshot> world) {
+                             std::shared_ptr<const Rendering::StaticDrawSnapshot> world,
+                             HeldDraws* held) {
     ground.Import(std::move(current));
     const auto width = renderer.screen_width();
     const auto height = renderer.screen_height();
@@ -236,6 +244,8 @@ bool KitBrowserPanel::Submit(Rendering::RenderPipeline& renderer,
     if (!browser.Active() && !ground.HasParts()) {
         Restore(renderer);
         const bool shown = world != nullptr;
+        if (held && width <= 4096 && height <= 4096)
+            world = held->AddTo(std::move(world));
         renderer.set_authored_static_draws(std::move(world));
         return shown;
     }
@@ -247,18 +257,9 @@ bool KitBrowserPanel::Submit(Rendering::RenderPipeline& renderer,
         const auto frame =
             browser.Active() ? browser.Frame(glm::inverse(view), yaw, finish) : KitPreview{};
         const auto placed = ground.Select(renderer.lod_view(camera), camera.Position);
-        auto draws = placed ? placed : frame.draws;
-        if (placed && frame.draws) {
-            auto combined = std::make_shared<Rendering::StaticDrawSnapshot>(*placed);
-            combined->draws.insert(
-                combined->draws.end(), frame.draws->draws.begin(), frame.draws->draws.end());
-            draws = std::move(combined);
-        }
-        if (world) {
-            auto combined = std::make_shared<Rendering::StaticDrawSnapshot>(*world);
-            combined->draws.insert(combined->draws.end(), draws->draws.begin(), draws->draws.end());
-            draws = std::move(combined);
-        }
+        auto draws = combined.Join(std::move(world), previewed.Join(placed, frame.draws));
+        if (held)
+            draws = held->AddTo(std::move(draws));
         if (draws->draws.size() > 65536)
             throw std::invalid_argument("Kit draws exceed the static draw budget.");
         // StaticDrawPass requires native resolution and has no temporal history.

@@ -87,6 +87,10 @@ struct BodyBindingConfig {
     float stick_degrees_per_second = 90.0f;
     // Toggleable actions bound as toggles instead of holds.
     BodyActionSet toggle;
+    // Grab takes on one press and puts down on the next, and a throw charges while its key is
+    // down. The host must then report the hands (BodyCapture::SetHands) before every seal.
+    // Without this, grab is a plain hold and a throw never releases.
+    bool tap_hands = false;
 };
 
 // One sample of device state. `active` holds the digital actions currently held or latched.

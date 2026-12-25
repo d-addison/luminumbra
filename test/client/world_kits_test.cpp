@@ -7,6 +7,7 @@
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/BiomeTable.h"
 #include "luminumbra_common/world/Chunk.h"
+#include "luminumbra_common/world/PropKinds.h"
 #include "luminumbra_common/world/StructurePlacement.h"
 #include "rendering/GroundCover.h"
 #include "rendering/ModelDetail.h"
@@ -19,7 +20,9 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <map>
+#include <memory>
 #include <set>
 
 namespace {
@@ -517,6 +520,78 @@ TEST_F(WorldKitRefusal, ACoverSurfaceIsReadFromItsPinnedDirectoryOrRefused) {
     EXPECT_EQ(RefuseKit([&](Json& kit) { kit = original; }), "");
     EXPECT_FALSE(Load(root).coverSurface);
     EXPECT_TRUE(Load(root).cover->coverSlots.empty());
+}
+
+class WorldKitProps : public WorldKitRefusal {
+protected:
+    // Gives the pack this "props" role. Returns the refusal, if any.
+    std::string Name(const std::string& bundle, const Json& parts) {
+        return RefuseKit([&](Json& kit) { kit["props"] = {{"bundle", bundle}, {"parts", parts}}; });
+    }
+    // The simulation reads the same role for the bodies.
+    World::PropKinds Bodies() {
+        fs::create_directories(root / "data/common");
+        fs::copy_file(kSource / "data/common/physical_materials.json",
+                      root / "data/common/physical_materials.json",
+                      fs::copy_options::overwrite_existing);
+        return World::InstalledPropKinds(root);
+    }
+};
+
+TEST_F(WorldKitProps, AKitNamesItsLooseProps) {
+    EXPECT_EQ(Name("rocks-v1", Json::array({"boulder"})), "");
+    EXPECT_TRUE(Load(root).props.contains("boulder")) << "its model";
+    const auto kinds = Bodies();
+    ASSERT_TRUE(kinds);
+    ASSERT_EQ(kinds->kinds.size(), 1u) << "instead of the engine's own";
+    EXPECT_EQ(kinds->kinds[0].part, "boulder");
+    EXPECT_EQ(kinds->kinds[0].whole.mass_g, 900u);
+    EXPECT_NE(kinds->digest, 0u);
+}
+
+TEST_F(WorldKitProps, AWrongPropListIsRefused) {
+    Has(Name("rocks-v1", Json::array({"boulder", "boulder"})), "named twice");
+    Has(Name("rocks-v1", Json::array()), "invalid loose prop list");
+    EXPECT_NE(Name("rocks-v1", Json::array({"cliff"})), "");
+    EXPECT_NE(Name("other-v1", Json::array({"boulder"})), "");
+}
+
+// A kit whose only loose prop breaks into four pieces.
+class WorldKitPieces : public WorldKitProps {
+protected:
+    World::PropKinds kinds;
+
+    void SetUp() override {
+        WorldKitProps::SetUp();
+        ASSERT_EQ(Name("props-v1", Json::array({"slab"})), "");
+        kinds = Bodies();
+        ASSERT_TRUE(kinds);
+        ASSERT_EQ(kinds->kinds.at(0).pieces.size(), 4u);
+    }
+};
+
+TEST_F(WorldKitPieces, EveryPieceHasAModelThatFitsItsBody) {
+    const auto models = Load(root).props;
+    ASSERT_EQ(models.size(), 5u) << "the slab and its pieces";
+    std::uint64_t number = 0;
+    for (const auto& piece : kinds->kinds[0].pieces) {
+        // Around the centre of the body that carries it, and as tall.
+        const auto& model = *models.at(PropPieceModel("slab", ++number));
+        EXPECT_NEAR(model.bottom, piece.shape.low.y, 0.01) << number;
+        EXPECT_NEAR(model.height, 2 * piece.shape.solids.at(0).half_extent[1], 0.01) << number;
+    }
+}
+
+TEST_F(WorldKitPieces, APackFromBeforePiecesWereCompiledStillLoads) {
+    const auto index = pack / "cache/index.json";
+    auto compiled = ReadJson(index);
+    for (auto entry = compiled.begin(); entry != compiled.end();)
+        entry = entry.key().ends_with("/fragments") ? compiled.erase(entry) : std::next(entry);
+    WriteJson(index, compiled);
+    Repin("cache/index.json");
+    const auto older = Load(root).props;
+    EXPECT_EQ(older.size(), 1u);
+    EXPECT_TRUE(older.contains("slab"));
 }
 
 TEST_F(WorldKitRefusal, AMismatchedKitSaysWhatIsWrong) {

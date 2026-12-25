@@ -359,7 +359,7 @@ std::vector<world::SessionDeed> SessionGuest::TakeDeeds() {
     // A world that catches up runs through its past, which nobody needs to hear.
     const auto now = m_world ? m_world->TickCount() : 0;
     std::erase_if(deeds, [&](const world::SessionDeed& deed) {
-        return (deed.player == player() && !deed.landed) || deed.tick + kRecentTicks < now;
+        return deed.player == player() || deed.tick + kRecentTicks < now;
     });
     return deeds;
 }

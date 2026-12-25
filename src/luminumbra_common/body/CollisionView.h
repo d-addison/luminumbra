@@ -45,6 +45,8 @@ inline constexpr float kGatherMargin = 1.0f / 256.0f;
 inline constexpr std::uint64_t kHostAnchorTokenBit = std::uint64_t{1} << 63;
 // Provider bit reserved for kit rocks. The game's own solids may not carry it.
 inline constexpr std::uint32_t kRockProvider = std::uint32_t{1} << 31;
+// Provider of the heavy loose props that block a body (world/LooseProps.h).
+inline constexpr std::uint32_t kPropProvider = std::uint32_t{1} << 30;
 
 using OwnerToken = std::uint64_t;
 
