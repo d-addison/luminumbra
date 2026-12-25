@@ -2876,7 +2876,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             "linux-result": "54406ca920e7abcac46da370da16433f9ae942b2f14bacad5c906058871ed632",
             "lint": "1c3f16ca83af19751ae8361feefabf8d1dd33650744f4d16e70c7cbade291a29",
             # Runs in the pinned image and follows the base-loaded native route (9 shards).
-            "tidy-shard": "aeb400f6965cd7e17a77d51fe6dc7c8de98f6c8af7e4f6e43d3914f8be6d9591",
+            "tidy-shard": "2796eee157eb77b62a20c813d235de46c2453f42c9379ed0a56c87aefa34b543",
             "tidy": "7dd58d7be29debd66dcc051f71544fed6155e3b97ac7b6d14653484997f9a19b",
             # Includes the sound event test, and literal array and public API checks against the integration base.
             "public-tree": "f7959ab511fd9f1356b470b6e3703b78ae553c22f7a7bae6779570ac2facfa7c",
