@@ -174,6 +174,10 @@ needs no installed bundle. Admission without a parts library refuses every
 render reference. The developer [kit browser](@ref developer-kit-browser)
 uses the same join to place a selected prop.
 
+Three more fields of an item are optional. `sound` names its physical material, `fallback`
+names how it looks while no model is installed, and `food_milli` (1 to 1000) is the food that
+eating it gives, in thousandths of a full stomach.
+
 ## Session kit residency {#parts-kit-residency}
 
 The client kit browser admits up to **16 kits**, **512 MiB per kit** and

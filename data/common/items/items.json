@@ -2,11 +2,81 @@
   "schema": "luminumbra.game.items.v1",
   "items": [
     {
+      "id": "berries",
+      "mass_g": 120,
+      "volume_ml": 200,
+      "despawn_after": 18000,
+      "payload": 0,
+      "sound": "gourd_shell",
+      "fallback": "berries",
+      "food_milli": 120
+    },
+    {
+      "id": "cooked-fish",
+      "mass_g": 450,
+      "volume_ml": 500,
+      "despawn_after": 18000,
+      "payload": 0,
+      "sound": "leather",
+      "fallback": "fish",
+      "food_milli": 400
+    },
+    {
       "id": "farming-seed",
       "mass_g": 1,
       "volume_ml": 1,
       "despawn_after": 900,
-      "payload": 0
+      "payload": 0,
+      "sound": "wood_dry",
+      "fallback": "seeds"
+    },
+    {
+      "id": "garden-greens",
+      "mass_g": 300,
+      "volume_ml": 900,
+      "despawn_after": 18000,
+      "payload": 0,
+      "sound": "grass",
+      "fallback": "greens",
+      "food_milli": 250
+    },
+    {
+      "id": "log",
+      "mass_g": 2500,
+      "volume_ml": 4000,
+      "despawn_after": 18000,
+      "payload": 0,
+      "sound": "wood_dry",
+      "fallback": "log"
+    },
+    {
+      "id": "raw-fish",
+      "mass_g": 500,
+      "volume_ml": 550,
+      "despawn_after": 18000,
+      "payload": 0,
+      "sound": "leather",
+      "fallback": "fish",
+      "food_milli": 80
+    },
+    {
+      "id": "stone",
+      "mass_g": 900,
+      "volume_ml": 350,
+      "despawn_after": 18000,
+      "payload": 0,
+      "sound": "stone",
+      "fallback": "stone"
+    },
+    {
+      "id": "wild-root",
+      "mass_g": 250,
+      "volume_ml": 280,
+      "despawn_after": 18000,
+      "payload": 0,
+      "sound": "wood_wet",
+      "fallback": "root",
+      "food_milli": 200
     }
   ]
 }
