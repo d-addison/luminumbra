@@ -351,6 +351,9 @@ SweepFault GroundActions::Decide(const DecideInput& in, BodyState& proposed, Dec
     std::uint16_t cost = 0;
     for (const auto& start : in.resolved.started) {
         const auto& edge = start.edge;
+        // The hands number their own verbs from one as well.
+        if (edge.verb_namespace == verbs::kModule && edge.module != Actions(profile)->module)
+            continue;
         if (IsJump(edge) || (edge.verb_namespace == verbs::kModule &&
                              edge.verb == static_cast<std::uint8_t>(GroundVerb::Cancel))) {
             Finish(proposed, memory);
