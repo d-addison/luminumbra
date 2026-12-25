@@ -1,5 +1,7 @@
 #include "app/StandInShapes.h"
 
+#include "app/KitBrowser.h"
+
 #include "luminumbra_common/game/ItemCatalogue.h"
 
 #include <cstdint>

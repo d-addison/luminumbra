@@ -4,9 +4,8 @@
 // its buttons ask the simulation for. Nothing changes here. Every request goes through `send`
 // and the screen shows the state of the world, so it is right for two players at one chest.
 
-#include "audio/WorldSounds.h"
+#include "luminumbra_client/ui/ContainerPage.h"
 #include "luminumbra_common/world/WorldContainers.h"
-#include "ui/ContainerPage.h"
 
 #include <cstdint>
 #include <functional>
@@ -17,6 +16,9 @@
 #include <string_view>
 #include <vector>
 
+namespace Luminumbra::Client::Audio {
+struct WorldSound;
+}
 namespace Luminumbra::world {
 class GameSession;
 }

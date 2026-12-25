@@ -10,6 +10,7 @@
         "max_mass_g": 60000,
         "max_volume_ml": 90000,
         "access": {"frame": "front", "radius_mm": 2600},
+        "articulation": "lid",
         "settle_ticks": {"open": 9, "close": 9}
       }
     }

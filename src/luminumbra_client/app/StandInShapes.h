@@ -3,8 +3,6 @@
 // Plain shapes for things that have no model installed: how an item looks on the ground and in
 // a hand, and the parts of a chest. A real kit replaces them.
 
-#include "app/KitBrowser.h"
-
 #include <array>
 #include <cstdint>
 #include <glm/vec3.hpp>
@@ -20,6 +18,8 @@ class ItemCatalogue;
 }
 
 namespace Luminumbra::Client::App {
+
+struct KitPlacement;
 
 struct StandInBox {
     glm::vec3 centre{};

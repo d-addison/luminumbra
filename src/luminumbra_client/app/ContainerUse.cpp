@@ -1,6 +1,7 @@
 #include "app/ContainerUse.h"
 
 #include "app/PropUse.h"
+#include "audio/WorldSounds.h"
 #include "luminumbra_common/game/ItemCatalogue.h"
 #include "luminumbra_common/game/ItemContainers.h"
 #include "luminumbra_common/world/GameSession.h"

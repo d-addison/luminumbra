@@ -5,7 +5,9 @@
 
 #include "luminumbra_client/app/ContainerDraws.h"
 #include "luminumbra_client/app/ContainerUse.h"
+#include "luminumbra_client/app/KitBrowser.h"
 #include "luminumbra_client/app/StandInShapes.h"
+#include "luminumbra_client/audio/WorldSounds.h"
 #include "luminumbra_client/ui/Rml_UIManager.h"
 #include "luminumbra_common/game/ItemCatalogue.h"
 #include "luminumbra_common/game/SessionInput.h"
