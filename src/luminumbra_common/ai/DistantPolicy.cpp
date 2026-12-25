@@ -1,5 +1,6 @@
 #include "DistantPolicy.h"
 
+#include "CreatureFlightParams.h"
 #include "DistantContentLimits.h"
 #include "core/CaptureContentPaths.h"
 #include "core/JsonCompare.h"
@@ -85,7 +86,8 @@ void ValidateSpecies(const Json& value) {
           "base_color",
           "biomes",
           "brain",
-          "genome_ranges"});
+          "genome_ranges",
+          "flight"});
     Require(!value.contains("schema") || value.at("schema") == "luminumbra.creature.species.v1",
             "Unknown creature species schema");
     const auto name = [](const Json& text) {
@@ -129,6 +131,12 @@ void ValidateSpecies(const Json& value) {
               "flee_logistic_c"});
         for (const auto& weight : brain)
             Number(weight, -limit, limit);
+    }
+    if (value.contains("flight")) {
+        CreatureFlightParams params;
+        std::string reason;
+        if (!ParseCreatureFlight(value.at("flight"), params, reason))
+            throw std::invalid_argument("Invalid species " + reason);
     }
     if (value.contains("genome_ranges")) {
         const auto& genes = value.at("genome_ranges");

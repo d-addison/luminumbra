@@ -5,5 +5,29 @@
   "predator": false,
   "rarity": 0.6,
   "base_color": [0.22, 0.22, 0.24],
-  "biomes": ["plains", "desert", "tundra", "badlands", "highlands"]
+  "biomes": ["plains", "desert", "tundra", "badlands", "highlands"],
+  "flight": {
+    "cruise_speed_mps": 7.0,
+    "flee_speed_mps": 10.0,
+    "climb_rate_mps": 3.5,
+    "descent_rate_mps": 3.0,
+    "turn_rate_deg_s": 120.0,
+    "max_bank_deg": 40.0,
+    "max_pitch_deg": 25.0,
+    "cruise_agl_m": 12.0,
+    "min_clearance_m": 3.0,
+    "max_agl_m": 40.0,
+    "lookahead_s": 2.5,
+    "circle_radius_m": 20.0,
+    "flight_seconds": 120.0,
+    "recover_seconds": 60.0,
+    "min_takeoff_energy": 0.6,
+    "min_flee_energy": 0.25,
+    "land_energy": 0.1,
+    "max_landing_slope": 0.3,
+    "water_margin_m": 0.5,
+    "landing_search_m": 24.0,
+    "max_precipitation": 0.5,
+    "ground_urge_seconds": 25.0
+  }
 }

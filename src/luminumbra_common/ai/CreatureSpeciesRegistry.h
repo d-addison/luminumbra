@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <exception>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -36,7 +37,8 @@
 #include "../core/FilesystemPath.h"
 #include "../world/WorldgenDependencySnapshot.h"
 #include "../world/WorldgenFileReader.h"
-#include "CreatureBrain.h"  // CreatureBrainParams (per-species IAUS overrides)
+#include "CreatureBrain.h" // CreatureBrainParams (per-species IAUS overrides)
+#include "CreatureFlightParams.h"
 #include "CreatureGenome.h" // SpeciesGenomeRanges (per-species gene bounds)
 
 namespace luminumbra::ai {
@@ -64,6 +66,8 @@ struct CreatureSpecies {
     // byte-identical to the compiled-in behaviour. ---
     CreatureBrainParams brain;         // IAUS action weights + flee curve shape
     SpeciesGenomeRanges genome_ranges; // mutation/crossover clamp bands per gene
+    // Flight data. Empty = the species never leaves the ground (and gets no flight state).
+    std::optional<CreatureFlightParams> flight;
 
     // The spawn key — FNV-1a of `id`, identical to the value spawn sites stamp
     // onto CreatureComponent::species_id.
@@ -155,6 +159,17 @@ ParseCreatureSpecies(const nlohmann::json& j, CreatureSpecies& out, std::string&
         out.genome_ranges.sensory[0] = bound("vision_cos_half_fov", out.genome_ranges.sensory[0]);
         out.genome_ranges.sensory[1] = bound("vision_range", out.genome_ranges.sensory[1]);
         out.genome_ranges.sensory[2] = bound("hearing_range", out.genome_ranges.sensory[2]);
+    }
+    // The `flight` block is strict, unlike the lenient blocks above: a malformed block would
+    // otherwise silently ground the species, so the species is refused with the reason.
+    if (j.contains("flight")) {
+        CreatureFlightParams params;
+        std::string reason;
+        if (!ParseCreatureFlight(j.at("flight"), params, reason)) {
+            err = "creature species '" + out.id + "': " + reason;
+            return false;
+        }
+        out.flight = params;
     }
     return true;
 }
