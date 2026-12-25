@@ -309,7 +309,7 @@ LegalityVerdict LiveCombat::Claim(Fighter& a, const BodyEdge& edge) {
         return a.Refuse(CustodyReason::OutOfReach);
     if (!CanCarry(a.profile, a.actions.biped.input.load, kItemMassG))
         return a.Refuse(CustodyReason::Overload);
-    SweepPose from{{object->x_mm, object->y_mm + kPickUpLiftMm, object->z_mm}, state.yaw};
+    const SweepPose from{{object->x_mm, object->y_mm + kPickUpLiftMm, object->z_mm}, state.yaw};
     HeldPath path;
     path.pose = GripPose(a.kit.carry, a.before, state);
     HeldWork held;

@@ -50,16 +50,18 @@ glm::dvec3 Metres(const std::array<std::int64_t, 3>& mm) {
 // Where a prop goes that a body lets go of: well ahead of the eyes, or to its feet.
 glm::dvec3
 PropAim(const body::BodyState& state, bool thrown, const Systems::SHIELD_WorldSystem* terrain) {
-    constexpr double kOne = body::kQ30One;
+    const auto unit = [](std::int64_t q30) {
+        return static_cast<double>(q30) / static_cast<double>(body::kQ30One);
+    };
     constexpr double kEyeM = 1.6, kThrowM = 6.0, kSetDownM = 1.2;
     const auto yaw = body::RotationOf(state.yaw);
     const auto pitch = body::RotationOf(state.pitch);
-    const double level = thrown ? kThrowM * (pitch.c / kOne) : kSetDownM;
+    const double level = thrown ? kThrowM * unit(pitch.c) : kSetDownM;
     auto aim = Metres(state.position_mm);
-    aim.x += level * (yaw.s / kOne);
-    aim.z += level * (yaw.c / kOne);
+    aim.x += level * unit(yaw.s);
+    aim.z += level * unit(yaw.c);
     if (thrown)
-        aim.y += kEyeM + kThrowM * (pitch.s / kOne);
+        aim.y += kEyeM + kThrowM * unit(pitch.s);
     if (terrain) {
         const double ground =
             terrain->GetTerrainHeightAt(static_cast<float>(aim.x), static_cast<float>(aim.z));
