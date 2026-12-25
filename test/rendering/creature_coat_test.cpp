@@ -8,9 +8,15 @@
 using namespace Luminumbra::Rendering::SurfaceStateModel;
 
 TEST(CreatureCoat, TheTableNamesFurFeathersOrBareSkin) {
-    EXPECT_EQ(CoatNamed("fur")->strength, kFur.strength);
-    EXPECT_EQ(CoatNamed("feathers")->strength, kFeathers.strength);
-    EXPECT_EQ(CoatNamed("none")->strength, 0);
+    const auto fur = CoatNamed("fur");
+    const auto feathers = CoatNamed("feathers");
+    const auto none = CoatNamed("none");
+    if (!fur || !feathers || !none) {
+        FAIL() << "a named coat is missing";
+    }
+    EXPECT_EQ(fur->strength, kFur.strength);
+    EXPECT_EQ(feathers->strength, kFeathers.strength);
+    EXPECT_EQ(none->strength, 0);
     // A species id says nothing about its coat.
     for (const char* unknown : {"", "Fur", "dusk_heron", "grovestrider"})
         EXPECT_FALSE(CoatNamed(unknown)) << unknown;

@@ -99,7 +99,9 @@ TEST(BodyHostCutover, BalancedHostRunsTwoPeersAndSurvivesOneLeaving) {
 
     // A joiner builds the same offer from its own policy, without the world.
     const auto offer = server::BalancedBodyIdentity(runner.BodyIdentity()->rules_revision);
-    ASSERT_TRUE(offer.has_value());
+    if (!offer) {
+        FAIL() << "offer is missing";
+    }
     EXPECT_EQ(*offer, *runner.BodyIdentity());
     auto old_rules = *offer;
     --old_rules.rules_revision;
@@ -109,6 +111,9 @@ TEST(BodyHostCutover, BalancedHostRunsTwoPeersAndSurvivesOneLeaving) {
     auto& server = runner.Replication();
     std::optional<Peer> first(std::in_place, 1);
     Peer second(2);
+    if (!first) {
+        FAIL() << "first is missing";
+    }
     ASSERT_TRUE(first->Admit(*runner.BodyIdentity(), *offer));
     ASSERT_TRUE(second.Admit(*runner.BodyIdentity(), *offer));
     ASSERT_TRUE(runner.AttachClient(1, &first->host));
@@ -120,6 +125,9 @@ TEST(BodyHostCutover, BalancedHostRunsTwoPeersAndSurvivesOneLeaving) {
     for (int tick = 0; tick < 60; ++tick) {
         SCOPED_TRACE(tick);
         if (tick == 30) {
+            if (!first) {
+                FAIL() << "first is missing";
+            }
             first->host.Close(); // The host has not noticed yet.
             ASSERT_TRUE(second.Turn());
             server.PumpInbound();
@@ -150,7 +158,9 @@ TEST(BodyHostCutover, BalancedHostRunsTwoPeersAndSurvivesOneLeaving) {
     EXPECT_NEAR(runner.Avatars()[0].position.x, idle_x, 0.01f);
     EXPECT_EQ(second.client.body_replication().records().size(), 3u);
     const auto seen = second.movement.ControlledX(second.client);
-    ASSERT_TRUE(seen.has_value());
+    if (!seen) {
+        FAIL() << "seen is missing";
+    }
     EXPECT_NEAR(*seen, runner.Avatars()[2].position.x, 0.01f);
     // The soak gates read these; a body link must not report an idle zero.
     EXPECT_EQ(server.AckedSnapshotSeq(2), second.client.body_replication().snapshot_seq());
@@ -212,8 +222,12 @@ TEST(BodyHostCutover, Identity) {
 
         const auto ours = server::BalancedBodyIdentity(revision);
         const auto theirs = server::BalancedBodyIdentity(revision - 1);
-        ASSERT_TRUE(ours.has_value());
-        ASSERT_TRUE(theirs.has_value());
+        if (!ours) {
+            FAIL() << "ours is missing";
+        }
+        if (!theirs) {
+            FAIL() << "theirs is missing";
+        }
         EXPECT_TRUE(Peer(1).Admit(*ours, *ours));
         EXPECT_FALSE(Peer(1).Admit(*ours, *theirs));
     }

@@ -620,9 +620,10 @@ TEST_F(RuntimeCheckpointTest, ModuleCodecIsBoundedAndUncapturedStateIsReported) 
               codec.restore = nullptr;
           }}) {
         auto module = TideModule::Make(tide);
-        ASSERT_TRUE(module.checkpoint);
-        if (module.checkpoint)
-            spoil(*module.checkpoint);
+        if (!module.checkpoint) {
+            FAIL() << "module.checkpoint is missing";
+        }
+        spoil(*module.checkpoint);
         EXPECT_EQ(host->RegisterModule("tide", module), SessionModuleResult::InvalidModule);
     }
     ASSERT_EQ(host->RegisterModule("tide", TideModule::Make(tide)), SessionModuleResult::Ok);

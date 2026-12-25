@@ -10,7 +10,9 @@ using Luminumbra::Client::ScenarioHarness::WindowMode;
 TEST(StartupDisplay, SavedModeAndSizeApplyToAPlayerWindow) {
     const auto display = ResolveStartupDisplay(
         {.interactive = true, .saved_mode = "windowed", .saved_resolution = "1920x1080"});
-    ASSERT_TRUE(display);
+    if (!display) {
+        FAIL() << "display is missing";
+    }
     EXPECT_EQ(display->mode, WindowMode::Windowed);
     EXPECT_EQ(display->width, 1920);
     EXPECT_EQ(display->height, 1080);
@@ -26,7 +28,9 @@ TEST(StartupDisplay, CommandLineWinsOverSavedSettings) {
                                                 .command_resolution = "1600x900",
                                                 .saved_mode = "windowed",
                                                 .saved_resolution = "1920x1080"});
-    ASSERT_TRUE(display);
+    if (!display) {
+        FAIL() << "display is missing";
+    }
     EXPECT_EQ(display->mode, WindowMode::Borderless);
     EXPECT_EQ(display->width, 1600);
     EXPECT_EQ(display->height, 900);
@@ -36,7 +40,9 @@ TEST(StartupDisplay, MissingOrDamagedSettingsUseTheDefault) {
     for (const char* resolution : {"", "wide", "0x0", "-1x20", "1920"}) {
         const auto display = ResolveStartupDisplay(
             {.interactive = true, .saved_mode = "tablet", .saved_resolution = resolution});
-        ASSERT_TRUE(display);
+        if (!display) {
+            FAIL() << resolution;
+        }
         EXPECT_EQ(display->mode, WindowMode::Borderless);
         EXPECT_EQ(display->width, 1280);
         EXPECT_EQ(display->height, 720);

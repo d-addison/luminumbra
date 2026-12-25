@@ -319,8 +319,9 @@ TEST(NativeRecoveryFixture, GuestIdentityIsStableWithinOneBoot) {
     std::string error;
     const auto first = Fixture::ReadGuestIdentity(sandbox.volume_root, error);
     const auto second = Fixture::ReadGuestIdentity(sandbox.volume_root, error);
-    ASSERT_TRUE(first.has_value()) << error;
-    ASSERT_TRUE(second.has_value()) << error;
+    if (!first || !second) {
+        FAIL() << error;
+    }
     EXPECT_EQ(first->toolchain, "posix");
     EXPECT_EQ(first->executable_sha256.size(), 64U);
     EXPECT_FALSE(first->boot_id.empty());

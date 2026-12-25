@@ -69,7 +69,9 @@ void check_captured_pixels(const GBuffer& gb, const CapturedPixels& captured) {
         captured;
     for (const auto& [x, y] : {std::pair{2u, 7u}, std::pair{13u, 3u}}) {
         const auto probe = Rhi::read_gbuffer_probe(gb, extent, x, y);
-        ASSERT_TRUE(probe);
+        if (!probe) {
+            FAIL() << "probe is missing";
+        }
         const auto pixel = y * width + x;
         const auto column = static_cast<float>(x);
         const auto row = static_cast<float>(y);

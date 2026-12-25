@@ -47,7 +47,9 @@ TEST(LookModelTest, PhotorealDefaultPreservesPbrAndDisablesStylization) {
 
     std::string error = "stale";
     const auto implicit = LookModel::FromJson(Document(), error);
-    ASSERT_TRUE(implicit) << error;
+    if (!implicit) {
+        FAIL() << "implicit is missing" << ": " << error;
+    }
     EXPECT_TRUE(error.empty());
     EXPECT_EQ(*implicit, model);
     EXPECT_EQ(model.Resolve("forest", "night"), look);
@@ -80,7 +82,9 @@ TEST(LookModelTest, PresetsAreDistinctAndRoundTripWithoutOverrides) {
         doc.emplace("preset", name);
         std::string error;
         const auto model = LookModel::Parse(doc.dump(), error);
-        ASSERT_TRUE(model) << error;
+        if (!model) {
+            FAIL() << "model is missing" << ": " << error;
+        }
         EXPECT_EQ(model->ToJson(), doc);
         EXPECT_EQ(*model, LookModel(model->preset()));
         const auto look = model->Resolve();
@@ -120,7 +124,9 @@ TEST(LookModelTest, SparseOverridesResolveByFieldAndRoundTripExactly) {
     })";
     std::string error;
     const auto model = LookModel::Parse(bytes, error);
-    ASSERT_TRUE(model) << error;
+    if (!model) {
+        FAIL() << "model is missing" << ": " << error;
+    }
     const auto base = model->Resolve();
     EXPECT_EQ(base.tone_curve, std::nextafter(1.0, 2.0));
     EXPECT_EQ(base.exposure_bias_ev, -1.5);
@@ -151,7 +157,9 @@ TEST(LookModelTest, SparseOverridesResolveByFieldAndRoundTripExactly) {
     const auto encoded = model->ToJson();
     EXPECT_EQ(encoded, Json::parse(bytes));
     const auto restored = LookModel::Parse(encoded.dump(), error);
-    ASSERT_TRUE(restored) << error;
+    if (!restored) {
+        FAIL() << "restored is missing" << ": " << error;
+    }
     EXPECT_EQ(*restored, *model);
     EXPECT_EQ(restored->Resolve("forest", "dusk"), dusk);
     EXPECT_EQ(restored->ToJson().dump(), encoded.dump());
@@ -204,7 +212,9 @@ TEST(LookModelTest, AcceptsInclusiveLimitsAndRejectsAdjacentValuesWithoutRoundin
             knob = value;
             std::string error;
             const auto model = LookModel::FromJson(doc, error);
-            ASSERT_TRUE(model) << error;
+            if (!model) {
+                FAIL() << "model is missing" << ": " << error;
+            }
             EXPECT_EQ(model->Resolve().ToJson().at(name).get<double>(), value);
         }
         const auto path = std::string("/overrides/") + name;

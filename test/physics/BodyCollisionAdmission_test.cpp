@@ -1101,7 +1101,11 @@ TEST(KitRocks, RocksBlockRaysAndBodiesInBothHosts) {
         Rig rig(durable);
         const auto ground = FrozenView(rig.physics, 1).columns[0].heights[0];
         const auto point = RockPoint(shapes, ground);
-        const auto choice = *ChooseRock(point, *shapes);
+        const auto chosen = ChooseRock(point, *shapes);
+        if (!chosen) {
+            FAIL() << "no rock was chosen";
+        }
+        const auto& choice = *chosen;
         const auto top = static_cast<float>(ground - choice.sink + 2 * choice.scale);
 
         Rig rocky(durable);

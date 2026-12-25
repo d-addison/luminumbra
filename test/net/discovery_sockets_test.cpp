@@ -172,7 +172,9 @@ TEST(DiscoverySockets, OnlyLocalNetworkPeersAreAccepted) {
                               "192.168.1.9:1",
                               "169.254.3.4:1",
                               "127.0.0.1:1"})
-        EXPECT_TRUE(IsLocalNetworkAddress(ParseIpv4Endpoint(local)->address)) << local;
+        EXPECT_TRUE(
+            IsLocalNetworkAddress(ParseIpv4Endpoint(local).value_or(Ipv4Endpoint{}).address))
+            << local;
     const auto udp = DiscoverySocket::Udp({kIpv4Any, 0});
     ASSERT_TRUE(udp);
     for (const auto* foreign : {"8.8.8.8:53",
@@ -183,7 +185,9 @@ TEST(DiscoverySockets, OnlyLocalNetworkPeersAreAccepted) {
                                 "11.0.0.1:1",
                                 "192.0.2.7:1"}) {
         const auto endpoint = ParseIpv4Endpoint(foreign);
-        ASSERT_TRUE(endpoint) << foreign;
+        if (!endpoint) {
+            FAIL() << foreign;
+        }
         EXPECT_FALSE(IsLocalNetworkAddress(endpoint->address)) << foreign;
         EXPECT_FALSE(udp.SendTo("x", *endpoint)) << foreign;
         EXPECT_FALSE(DiscoverySocket::Connect(*endpoint)) << foreign;
@@ -197,7 +201,8 @@ TEST(DiscoverySockets, OnlyLocalNetworkPeersAreAccepted) {
 }
 
 TEST(DiscoverySockets, EndpointTextRoundTripsAndRejectsVariants) {
-    EXPECT_EQ(FormatIpv4Endpoint(*ParseIpv4Endpoint("192.168.4.20:27840")), "192.168.4.20:27840");
+    EXPECT_EQ(FormatIpv4Endpoint(ParseIpv4Endpoint("192.168.4.20:27840").value_or(Ipv4Endpoint{})),
+              "192.168.4.20:27840");
     for (const auto* bad : {"",
                             "1.2.3",
                             "1.2.3.4",
@@ -217,8 +222,9 @@ TEST(DiscoverySockets, TruncatedDatagramsAreSkipped) {
     const auto receiver = DiscoverySocket::Udp({kIpv4Loopback, 0});
     const auto sender = DiscoverySocket::Udp({kIpv4Loopback, 0});
     ASSERT_TRUE(receiver && sender);
-    ASSERT_TRUE(sender.SendTo(std::string(9, 'x'), *receiver.LocalEndpoint()));
-    ASSERT_TRUE(sender.SendTo("fits", *receiver.LocalEndpoint()));
+    ASSERT_TRUE(
+        sender.SendTo(std::string(9, 'x'), receiver.LocalEndpoint().value_or(Ipv4Endpoint{})));
+    ASSERT_TRUE(sender.SendTo("fits", receiver.LocalEndpoint().value_or(Ipv4Endpoint{})));
     std::array<char, 8> buffer{};
     SocketRead read;
     ASSERT_TRUE(Eventually([&] {
@@ -287,7 +293,7 @@ TEST(DiscoveryBudget, OneSourceCannotSpendTheSharedAllowance) {
 TEST(DiscoveryHost, StaysSilentUntilEnabled) {
     const auto lan = DiscoverySocket::Udp({kIpv4Loopback, 0});
     ASSERT_TRUE(lan);
-    auto config = LoopbackHost(FreeUdpPort(), lan.LocalEndpoint()->port);
+    auto config = LoopbackHost(FreeUdpPort(), lan.LocalEndpoint().value_or(Ipv4Endpoint{}).port);
     config.announce_lan = false;
     DiscoveryHost host;
     EXPECT_FALSE(host.Active());
@@ -353,7 +359,7 @@ TEST(DiscoveryHost, RefusesUnsafeConfigurationsWithoutEchoingTheToken) {
     config.interface_address = kIpv4Any;
     EXPECT_TRUE(refused(config));
     config = valid;
-    config.listener.address = ParseIpv4Endpoint("8.8.8.8:1")->address;
+    config.listener.address = ParseIpv4Endpoint("8.8.8.8:1").value_or(Ipv4Endpoint{}).address;
     EXPECT_TRUE(refused(config));
     config = valid;
     config.name = "bad\nname";
@@ -409,7 +415,9 @@ TEST(DiscoveryHost, ProbeRepliesAreBoundedAndIgnoreMalformedChallenges) {
     EXPECT_LE(read.size, challenge.size());
     const auto server = DecodeDiscoveryProbeReply(
         {buffer.data(), read.size}, nonce, "127.0.0.1:" + std::to_string(port));
-    ASSERT_TRUE(server);
+    if (!server) {
+        FAIL() << "no probe reply was decoded";
+    }
     EXPECT_EQ(server->identity, Identity());
     EXPECT_FALSE(DecodeDiscoveryProbeReply(
         {buffer.data(), read.size}, std::string(32, 'b'), server->endpoint));
@@ -564,18 +572,26 @@ TEST(DirectoryExchange, PageDecoderRejectsMalformedAnswers) {
     const std::string open = "reachable\tcompatible\topen\t";
 
     const auto page = DecodeDirectoryPage("OK\t127.0.0.1:4001\n" + open + a + open + b, query);
-    ASSERT_TRUE(page);
+    if (!page) {
+        FAIL() << "the page was refused";
+    }
     EXPECT_EQ(page->listings.size(), 2u);
     EXPECT_EQ(page->next, "127.0.0.1:4001");
     EXPECT_TRUE(page->listings[0].compatible);
     EXPECT_TRUE(DecodeDirectoryPage("OK\t-\n", query));
-    EXPECT_EQ(DecodeDirectoryPage("LIMIT\n", query)->result, DirectoryResult::RateLimited);
+    const auto limited = DecodeDirectoryPage("LIMIT\n", query);
+    if (!limited) {
+        FAIL() << "the rate limit answer was refused";
+    }
+    EXPECT_EQ(limited->result, DirectoryResult::RateLimited);
 
     // The directory's own labels cannot make a different build look compatible.
     auto other = Server(4000);
     other.identity.seed = 7;
     const auto relabelled = DecodeDirectoryPage("OK\t-\n" + open + EncodeBeacon(other), query);
-    ASSERT_TRUE(relabelled);
+    if (!relabelled) {
+        FAIL() << "the relabelled page was refused";
+    }
     EXPECT_FALSE(relabelled->listings[0].compatible);
 
     for (const auto& bad : {std::string(),
@@ -693,7 +709,7 @@ TEST(DiscoveryHost, NoMessageCarriesAReconnectCredential) {
     const auto lan = DiscoverySocket::Udp({kIpv4Loopback, 0});
     const auto client = DiscoverySocket::Udp({kIpv4Loopback, 0});
     ASSERT_TRUE(lan && client);
-    auto config = LoopbackHost(port, lan.LocalEndpoint()->port);
+    auto config = LoopbackHost(port, lan.LocalEndpoint().value_or(Ipv4Endpoint{}).port);
     config.directory = directory.Endpoint();
     config.directory_token = Token();
     DiscoveryHost host;

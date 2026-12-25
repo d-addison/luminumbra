@@ -188,7 +188,11 @@ TEST_F(AtlasCaveDressing, SilentUnlitPartRequiresItsSurveyedOpening) {
 }
 
 TEST_F(AtlasCaveDressing, RotatedSocketRefusedAndCorrectedFrameReplaysEveryEdge) {
-    auto& socket = glow.kit.parts.at("prism").prop->sockets.front().frame;
+    auto& prop = glow.kit.parts.at("prism").prop;
+    if (!prop) {
+        FAIL() << "prop is missing";
+    }
+    auto& socket = prop->sockets.front().frame;
     const auto yaw = [&](double degrees) {
         const auto a = glm::radians(degrees);
         socket.axes = {{{std::cos(a), 0, -std::sin(a)}, {0, 1, 0}, {std::sin(a), 0, std::cos(a)}}};

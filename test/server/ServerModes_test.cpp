@@ -14,11 +14,18 @@
 
 namespace {
 
-std::string g_ran;
-bool g_lan_server_found = true;
+std::string& RanLog() {
+    static std::string ran;
+    return ran;
+}
+
+bool& LanServerFound() {
+    static constinit thread_local bool found = true;
+    return found;
+}
 
 int Ran(const char* name) {
-    g_ran += name;
+    RanLog() += name;
     return 40;
 }
 
@@ -58,8 +65,8 @@ LUM_STUB_MODE(RunGnsJoin)
 #undef LUM_STUB_MODE
 
 bool FindLanServer(ServerCliOptions&) {
-    g_ran += "FindLanServer ";
-    return g_lan_server_found;
+    RanLog() += "FindLanServer ";
+    return LanServerFound();
 }
 
 namespace {
@@ -176,12 +183,12 @@ TEST(ServerModes, EveryPairAndTripleOfOptionsRunsTheSameModeAsTheOldChain) {
                     kSetters[a](options);
                     kSetters[b](options);
                     kSetters[c](options);
-                    g_lan_server_found = found;
-                    g_ran.clear();
+                    LanServerFound() = found;
+                    RanLog().clear();
                     const int old_code = RunOldChain(options);
-                    const std::string old_ran = std::exchange(g_ran, {});
+                    const std::string old_ran = std::exchange(RanLog(), {});
                     const int code = RunServerMode(options, GameServerModes());
-                    ASSERT_EQ(g_ran, old_ran) << a << ' ' << b << ' ' << c;
+                    ASSERT_EQ(RanLog(), old_ran) << a << ' ' << b << ' ' << c;
                     ASSERT_EQ(code, old_code) << a << ' ' << b << ' ' << c;
                     ++compared;
                 }
@@ -193,21 +200,21 @@ TEST(ServerModes, EveryPairAndTripleOfOptionsRunsTheSameModeAsTheOldChain) {
 
 TEST(ServerModes, NoOptionsRunTheGamesDefaultMode) {
     ServerCliOptions options;
-    g_ran.clear();
+    RanLog().clear();
     EXPECT_EQ(RunServerMode(options, GameServerModes()), 40);
-    EXPECT_EQ(g_ran, "RunServer");
+    EXPECT_EQ(RanLog(), "RunServer");
 }
 
 TEST(ServerModes, TheEngineAloneRunsItsBenchesAndRefusesTheRest) {
     ServerCliOptions options;
-    g_ran.clear();
+    RanLog().clear();
     EXPECT_EQ(RunServerMode(options, {}), 2);
     options.smoke = true;
     EXPECT_EQ(RunServerMode(options, {}), 2);
-    EXPECT_EQ(g_ran, "");
+    EXPECT_EQ(RanLog(), "");
     options.wind_bench = true;
     EXPECT_EQ(RunServerMode(options, {}), 40);
-    EXPECT_EQ(g_ran, "RunWindBench");
+    EXPECT_EQ(RanLog(), "RunWindBench");
 }
 
 TEST(ServerModes, AnInvalidTableRunsNothing) {
@@ -219,7 +226,7 @@ TEST(ServerModes, AnInvalidTableRunsNothing) {
     const auto run = [](ServerCliOptions&) {
         return Ran("custom");
     };
-    g_ran.clear();
+    RanLog().clear();
     // The same order as an engine mode, then the same order twice, then a missing function.
     const std::vector<ServerMode> clash{{"clash", EngineServerModes().front().order, always, run}};
     EXPECT_EQ(RunServerMode(options, clash), 2);
@@ -227,10 +234,10 @@ TEST(ServerModes, AnInvalidTableRunsNothing) {
     EXPECT_EQ(RunServerMode(options, twice), 2);
     const std::vector<ServerMode> empty{{"empty", 1, always, nullptr}};
     EXPECT_EQ(RunServerMode(options, empty), 2);
-    EXPECT_EQ(g_ran, "");
+    EXPECT_EQ(RanLog(), "");
     const std::vector<ServerMode> valid{{"valid", 1, always, run}};
     EXPECT_EQ(RunServerMode(options, valid), 40);
-    EXPECT_EQ(g_ran, "custom");
+    EXPECT_EQ(RanLog(), "custom");
 }
 
 } // namespace
