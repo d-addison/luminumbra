@@ -2631,6 +2631,7 @@ class SimulationHostWiring(unittest.TestCase):
         for name in rocks:
             code = (ROOT / name).read_text(encoding="utf-8")
             self.assertIn("SetRockFieldSource(", _LITERALS_RE.sub(" ", code), name)
+            self.assertIn("SetSceneSolidSource(", _LITERALS_RE.sub(" ", code), name)
         for name in no_world.keys() - rocks.keys() - {"tools/active_regions_bench.cpp"}:
             code = (ROOT / name).read_text(encoding="utf-8")
             self.assertNotRegex(code, r"session\.(CreateWorld|LoadWorld)\(", name)
@@ -2639,6 +2640,7 @@ class SimulationHostWiring(unittest.TestCase):
         configure = populated[populated.index("const auto configure ="):
                               populated.index("Server::ThrowawaySaveDirGuard cleanup;")]
         self.assertIn("SetRockFieldSource(", configure)
+        self.assertIn("SetSceneSolidSource(", configure)
         self.assertEqual(len(re.findall(
             r"make_unique<GameSession>\(\);\s*configure\(\*game\);", populated)), 2)
 
@@ -2672,7 +2674,7 @@ class SimulationHostWiring(unittest.TestCase):
 
     def test_every_hello_names_the_rock_kit(self):
         for name, value in (
-            ("luminumbra_server/modes/ModeHelpers.cpp", "RockShapesDigest("),
+            ("luminumbra_server/modes/ModeHelpers.cpp", "SolidKitDigest("),
             ("luminumbra_server/modes/Lockstep.cpp", "RockKitDigest()"),
             ("luminumbra_common/game/SessionWorld.cpp", "RockKitDigest()"),
             ("luminumbra_server/SessionGuest.cpp", "RockKitDigest()"),

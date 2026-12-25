@@ -274,6 +274,7 @@ bool NetworkedSessionDriver::Begin(Luminumbra::world::GameSession* client_sessio
     m_impl->host_session->SetRootPath(config.root_path);
     m_impl->host_session->SetSaveRootPath(client_session->GetSaveRootPath());
     m_impl->host_session->SetRockFieldSource(client_session->GetRockFieldSource());
+    m_impl->host_session->SetSceneSolidSource(client_session->GetSceneSolidSource());
     // Forward the client's effective simulation configuration (gates, active regions and
     // tuning) before the host world exists, so both peers select the same identity and hash
     // recipe. Never substitute runtime defaults: the client may run an overridden config.

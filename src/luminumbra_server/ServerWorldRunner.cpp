@@ -385,6 +385,8 @@ bool ServerWorldRunner::Boot() {
     try {
         m_session->SetRockFieldSource(
             World::WorldRockFields(World::InstalledRockShapes(m_config.root_path)));
+        m_session->SetSceneSolidSource(
+            World::WorldSceneSolids(World::InstalledSolidShapes(m_config.root_path)));
         m_session->SetRockKitRequired(true);
         m_propKinds = World::InstalledPropKinds(m_config.root_path);
     } catch (const std::exception& e) {

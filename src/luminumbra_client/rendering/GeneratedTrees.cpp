@@ -2,6 +2,7 @@
 
 #include "luminumbra_common/core/DeterministicMath.h"
 #include "luminumbra_common/core/DeterministicRng.h"
+#include "luminumbra_common/world/TreeTrunks.h"
 
 #include <glm/glm.hpp>
 
@@ -18,19 +19,17 @@ namespace {
 namespace dm = DeterministicMath;
 using Authoring::WindWeights;
 using Rng = ::luminumbra::core::DeterministicRng;
+using World::kTreeStream;
+using World::kTrunkSegments;
 
-constexpr std::uint64_t kTreeStream = 0x4c554d54524545ULL; // "LUMTREE"
 constexpr std::uint64_t kBushStream = 0x4c554d42555348ULL; // "LUMBUSH"
 constexpr float kGoldenAngle = 2.39996323f;
 constexpr glm::vec3 kUp{0, 1, 0};
-constexpr int kTrunkSegments = 6;
 constexpr int kBoughSegments = 3;
 
 struct Recipe {
     const char* part;
-    std::uint64_t seed;
-    float height;      // of the trunk line; foliage reaches about 1.8 m higher
-    float trunkRadius; // above the root flare
+    World::TrunkRecipe trunk; // foliage reaches about 1.8 m above its line
     int boughs;
     float firstBough;  // fraction of the trunk
     float crownRadius; // reach of the widest bough
@@ -41,16 +40,13 @@ struct Recipe {
     int twigsPerBough;
     int spraysPerTwig;
     float spray; // length of a leaf spray
-    float lean;
 };
 
 // Each recipe spends 1968-1980 of the 2000 triangles allowed in the coarsest mesh. All three are
 // broadleaf: one material, and so one season ramp, covers the whole leaves role.
 constexpr std::array<Recipe, 3> kRecipes{{
     {"generated_rounded",
-     11,
-     5.7f,
-     .16f,
+     World::kGeneratedTrunks[0],
      15,
      .27f,
      2.05f,
@@ -60,12 +56,9 @@ constexpr std::array<Recipe, 3> kRecipes{{
      .10f,
      5,
      8,
-     1.02f,
-     .18f},
+     1.02f},
     {"generated_spreading",
-     23,
-     5.0f,
-     .18f,
+     World::kGeneratedTrunks[1],
      15,
      .33f,
      2.60f,
@@ -75,12 +68,9 @@ constexpr std::array<Recipe, 3> kRecipes{{
      .13f,
      5,
      8,
-     1.08f,
-     .34f},
+     1.08f},
     {"generated_upright",
-     37,
-     6.7f,
-     .14f,
+     World::kGeneratedTrunks[2],
      18,
      .20f,
      1.45f,
@@ -90,8 +80,7 @@ constexpr std::array<Recipe, 3> kRecipes{{
      .04f,
      4,
      8,
-     .96f,
-     .10f},
+     .96f},
 }};
 
 // Bark sides per limb kind (trunk, bough, twig) at each level.
@@ -197,25 +186,17 @@ void AddSprays(Skeleton& tree,
 }
 
 Skeleton Grow(const Recipe& recipe) {
-    auto rng = Rng::seeded(kTreeStream, recipe.seed);
+    auto rng = Rng::seeded(kTreeStream, recipe.trunk.seed);
     Skeleton tree;
     Limb trunk{{}, {}, {}, 0};
-    const float leanTo = rng.next_range(0, dm::kTwoPi);
+    const auto line = World::GrowTrunk(recipe.trunk, rng);
+    trunk.line.assign(line.points.begin(), line.points.end());
+    trunk.radius.assign(line.radius.begin(), line.radius.end());
+    for (const auto& p : line.points)
+        trunk.wind.push_back({Weight(Bend(p.y, recipe.trunk.height)), 0, 0, 0});
     const auto thickness = [&](float t) {
-        return recipe.trunkRadius * dm::Sqrt(1 - t) + .012f;
+        return World::TrunkRadiusAt(recipe.trunk, t);
     };
-    for (int i = 0; i <= kTrunkSegments; ++i) {
-        const float t = static_cast<float>(i) / static_cast<float>(kTrunkSegments);
-        const float wander = .05f * t;
-        const float dx = rng.next_range(-wander, wander);
-        const float dz = rng.next_range(-wander, wander);
-        const float bend = recipe.lean * t * t;
-        const glm::vec3 p(
-            dm::Cos(leanTo) * bend + dx, t * recipe.height * .93f, dm::Sin(leanTo) * bend + dz);
-        trunk.line.push_back(p);
-        trunk.radius.push_back(thickness(t) * (i ? 1.f : 1.45f));
-        trunk.wind.push_back({Weight(Bend(p.y, recipe.height)), 0, 0, 0});
-    }
     const auto trunkAt = [&](float t) {
         const float x = t * static_cast<float>(kTrunkSegments);
         const int i = std::min(static_cast<int>(x), kTrunkSegments - 1);
@@ -239,7 +220,7 @@ Skeleton Grow(const Recipe& recipe) {
             dm::Cos(azimuth) * dm::Cos(rise), dm::Sin(rise), dm::Sin(azimuth) * dm::Cos(rise));
         const auto side = Level(along);
         const auto phase = static_cast<std::uint8_t>(rng.next_u64() >> 56);
-        const auto trunkWeight = Weight(Bend(start.y, recipe.height));
+        const auto trunkWeight = Weight(Bend(start.y, recipe.trunk.height));
         const auto sway = [&](float f) { // The bough tip carries most of its own movement.
             return WindWeights{trunkWeight, Weight(.63f * f * f), 0, phase};
         };

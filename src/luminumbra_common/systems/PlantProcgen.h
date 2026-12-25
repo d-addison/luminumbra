@@ -196,6 +196,19 @@ inline void GrowPlant(const glm::vec3& base,
     s.branches.push_back({base, tip, radius, depth});
 }
 
+// The size that a plant is drawn at, on top of its structure.
+inline float PlantGrowthScale(float growth) {
+    return 0.16f + 0.84f * (growth / static_cast<float>(Comp::PlantStage::Fruiting));
+}
+inline float PlantGenomeScale(const Comp::PlantGenomeComponent& genome) {
+    return 0.6f + 1.8f * genome.gene(Comp::PlantGene::MaxScale);
+}
+// Radius grows from 1.8% to 5.3% of the leader length. Even the
+// shortest two-way children (length ratio 0.62) stay below 11%.
+inline float PlantTrunkRadius(const ProcgenParams& p) {
+    return p.trunk_len * (0.018f + 0.007f * static_cast<float>(p.max_depth));
+}
+
 // PURE: identical (genome, stage, env) -> identical structure on any platform.
 inline PlantStructure GeneratePlant(const Comp::PlantGenomeComponent& genome,
                                     std::uint8_t stage,
@@ -207,10 +220,7 @@ inline PlantStructure GeneratePlant(const Comp::PlantGenomeComponent& genome,
     const glm::vec3 trunk_dir =
         (p.photo > 0.0f) ? NormDet(up * (1.0f - p.photo * 0.5f) + env.sun_dir * (p.photo * 0.5f))
                          : up;
-    // Radius grows from 1.8% to 5.3% of the leader length. Even the
-    // shortest two-way children (length ratio 0.62) stay below 11%.
-    const float radius = p.trunk_len * (0.018f + 0.007f * static_cast<float>(p.max_depth));
-    GrowPlant(glm::vec3(0.0f), trunk_dir, p.trunk_len, radius, 0, p, env, s);
+    GrowPlant(glm::vec3(0.0f), trunk_dir, p.trunk_len, PlantTrunkRadius(p), 0, p, env, s);
     return s;
 }
 

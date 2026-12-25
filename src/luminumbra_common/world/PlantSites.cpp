@@ -124,7 +124,8 @@ bool PlaceTree(ScatterSite& site,
     if (!ground || *ground < min_ground)
         return false;
     const float base_scale = 0.8f + site.draw() * 1.4f;
-    out.rotation = glm::angleAxis(site.draw() * kTau, glm::vec3(0.0f, 1.0f, 0.0f));
+    out.yaw = site.draw() * kTau;
+    out.rotation = glm::angleAxis(out.yaw, glm::vec3(0.0f, 1.0f, 0.0f));
     // A stand reads as grown: saplings to mature trees of different stock.
     const float maturity = 0.5f + 0.5f * site.draw();
     const float stock = 0.826f + 0.378f * site.draw();
@@ -159,7 +160,8 @@ bool PlaceBush(ScatterSite& site,
         s *= 1.9f; // rare large bush
     out.biome = BiomeAt(biome_names, queries, x, z);
     out.scale = glm::vec3(s, s * (0.7f + 0.4f * site.draw()), s);
-    out.rotation = glm::angleAxis(site.draw() * kTau, glm::vec3(0.0f, 1.0f, 0.0f));
+    out.yaw = site.draw() * kTau;
+    out.rotation = glm::angleAxis(out.yaw, glm::vec3(0.0f, 1.0f, 0.0f));
     out.settle = 0.12f * s;
     out.position = {x, *ground - out.settle, z};
     return true;

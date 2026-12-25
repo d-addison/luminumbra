@@ -48,6 +48,7 @@ struct PlantSite {
     glm::vec3 position{0.0f}; // already settled into the ground
     glm::vec3 scale{1.0f};
     glm::quat rotation{1.0f, 0.0f, 0.0f, 0.0f};
+    float yaw = 0;         // `rotation` as radians about +Y
     float settle = 0;      // how far below the ground surface position.y lies
     std::size_t biome = 0; // index into the biome names, or their count without one
     float part_roll = 0;   // 0..1, picks the mesh
