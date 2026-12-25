@@ -1,6 +1,5 @@
 #include "DistantPolicy.h"
 
-#include "CreatureFlightParams.h"
 #include "DistantContentLimits.h"
 #include "core/CaptureContentPaths.h"
 #include "core/JsonCompare.h"
@@ -133,10 +132,18 @@ void ValidateSpecies(const Json& value) {
             Number(weight, -limit, limit);
     }
     if (value.contains("flight")) {
-        CreatureFlightParams params;
-        std::string reason;
-        if (!ParseCreatureFlight(value.at("flight"), params, reason))
-            throw std::invalid_argument("Invalid species " + reason);
+        // Names and finiteness only: CreatureSpeciesRegistry owns the exact ranges and
+        // cross-checks.
+        const auto& flight = value.at("flight");
+        Keys(flight,
+             {"cruise_speed_mps",  "flee_speed_mps",     "climb_rate_mps",     "descent_rate_mps",
+              "turn_rate_deg_s",   "max_bank_deg",       "max_pitch_deg",      "cruise_agl_m",
+              "min_clearance_m",   "max_agl_m",          "lookahead_s",        "circle_radius_m",
+              "flight_seconds",    "recover_seconds",    "min_takeoff_energy", "min_flee_energy",
+              "land_energy",       "max_landing_slope",  "water_margin_m",     "landing_search_m",
+              "max_precipitation", "ground_urge_seconds"});
+        for (const auto& item : flight)
+            Number(item, 0, 3600);
     }
     if (value.contains("genome_ranges")) {
         const auto& genes = value.at("genome_ranges");
