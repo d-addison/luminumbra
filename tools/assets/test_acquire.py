@@ -231,6 +231,26 @@ class AssetAcquisition(unittest.TestCase):
         self.assertEqual(code, 0, output)
         self.assertTrue((self.root / "game-assets/sources/1.0.0/data/tree.lmesh").is_file())
 
+    def test_release_adds_the_packs_a_release_package_must_carry(self):
+        packs = self.cached_packs()
+        packs["sources"]["release"] = True
+        code, output = self.run_main(packs, "--offline")
+        self.assertEqual(code, 0, output)
+        self.assertEqual([line.split()[1] for line in output.splitlines()], ["trees", "profiles"])
+        self.assertFalse((self.root / "game-assets/sources").exists())
+        code, output = self.run_main(packs, "--offline", "--release")
+        self.assertEqual(code, 0, output)
+        self.assertEqual([line.split()[1] for line in output.splitlines()],
+                         ["trees", "profiles", "sources"])
+        self.assertTrue((self.root / "game-assets/sources/1.0.0/data/tree.lmesh").is_file())
+
+    def test_release_marker_must_be_a_boolean(self):
+        packs = self.cached_packs()
+        packs["sources"]["release"] = "yes"
+        code, output = self.run_main(packs, "--offline", "--release")
+        self.assertEqual(code, 1, output)
+        self.assertIn("sources must set release", output)
+
     def test_default_fails_when_one_required_pack_cannot_be_installed(self):
         packs = self.cached_packs()
         packs["profiles"]["archive"] = {**packs["profiles"]["archive"], "sha256": "0" * 64}

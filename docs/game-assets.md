@@ -1,3 +1,24 @@
+release. It is pinned with `"required": false` and `"release": true`. The game starts
+and plays without it, so ordinary builds, tests, CI and a developer's default install
+do not carry or look for it: `acquire.py`, CMake and `tools/release/validate_package.py`
+only ask for `"required": true` packs. Only a pack that a build or a world entry cannot
+do without is `"required": true`.
+
+A release package does carry it. `"release": true` marks a pack that shipped builds
+include although the game can run without it, and the release workflow asks for it
+explicitly in three places:
+
+- `python3 -I -B tools/assets/acquire.py --release` installs the required packs and
+  the release packs;
+- `-DLUMINUMBRA_PACKAGE_RELEASE_PACKS=ON` makes the CMake package step verify every
+  file of those packs and install them (it is `OFF` by default, so a build with
+  `ENABLE_BINARY_RELEASES=ON` alone is unchanged);
+- `python3 tools/release/validate_package.py --release <archive>` fails when any file
+  of a release pack is missing from the package.
+
+Recordings are refused in a package everywhere except inside the installed sounds pack
+(`game-assets/sounds/<version>/`); `res/audio` and `assets/audio` stay forbidden.
+
 # Game assets
 
 The engine builds, runs its unit tests and starts its menu or headless server

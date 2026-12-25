@@ -25,6 +25,7 @@ option(LUMINUMBRA_WARNINGS_AS_ERRORS "Treat first-party compiler warnings as err
 option(LUMINUMBRA_ENABLE_ASAN "Enable AddressSanitizer for first-party targets in Debug builds" OFF)
 option(LUMINUMBRA_ENABLE_COVERAGE "Instrument first-party targets with gcov coverage counters (--coverage)" OFF)
 option(LUMINUMBRA_ENABLE_FRAME_POINTERS "Preserve frame pointers in first-party targets" OFF)
+option(LUMINUMBRA_PACKAGE_RELEASE_PACKS "Release packages also carry the asset packs marked release (sounds)" OFF)
 option(LUMINUMBRA_ENABLE_GAMEINPUT "Prefer GameInput for gamepads on Windows" OFF)
 if(LUMINUMBRA_ENABLE_GAMEINPUT)
   if(NOT WIN32 OR NOT CMAKE_HOST_WIN32)
@@ -68,7 +69,18 @@ if(ENABLE_BINARY_RELEASES)
         message(FATAL_ERROR "Asset pack ${_binary_asset_pack} must set required to true or false in config/game-asset-packs.json")
       endif()
       string(JSON _binary_asset_required GET "${_binary_asset_manifest}" packs "${_binary_asset_pack}" required)
-      if(NOT _binary_asset_required)
+      # A pack the game runs without can still be shipped: "release": true puts it in release
+      # packages (LUMINUMBRA_PACKAGE_RELEASE_PACKS=ON, which the release workflows set), and
+      # ordinary builds, tests and developers leave it out.
+      set(_binary_asset_release OFF)
+      string(JSON _binary_asset_release_type ERROR_VARIABLE _binary_asset_error
+        TYPE "${_binary_asset_manifest}" packs "${_binary_asset_pack}" release)
+      if(_binary_asset_release_type STREQUAL "BOOLEAN")
+        string(JSON _binary_asset_release GET "${_binary_asset_manifest}" packs "${_binary_asset_pack}" release)
+      elseif(NOT _binary_asset_release_type MATCHES "NOTFOUND$")
+        message(FATAL_ERROR "Asset pack ${_binary_asset_pack} must set release to true or false in config/game-asset-packs.json")
+      endif()
+      if(NOT _binary_asset_required AND NOT (LUMINUMBRA_PACKAGE_RELEASE_PACKS AND _binary_asset_release))
         continue()
       endif()
       string(JSON _binary_asset_dir GET "${_binary_asset_manifest}" packs "${_binary_asset_pack}" install_dir)

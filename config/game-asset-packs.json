@@ -55,6 +55,7 @@
     },
     "sounds": {
       "required": false,
+      "release": true,
       "version": "1.0.0",
       "install_dir": "game-assets/sounds/1.0.0",
       "provenance": {

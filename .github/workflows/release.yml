@@ -183,14 +183,14 @@ jobs:
           profile: core
       - name: Acquire runtime assets for packaging
         shell: bash
-        run: python3 -I -B tools/assets/acquire.py
+        run: python3 -I -B tools/assets/acquire.py --release
       - name: Build and validate package
         run: |
           python3 -I -B tools/ci/rmlui_source.py init --root build/package
-          cmake -S . -B build/package "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DENABLE_BINARY_RELEASES=ON -DLUMINUMBRA_WARNINGS_AS_ERRORS=ON -C scratch/offline-init.cmake
+          cmake -S . -B build/package "-DPython3_EXECUTABLE=$(python3 -I -B -c 'import sys; print(sys.executable)')" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DENABLE_BINARY_RELEASES=ON -DLUMINUMBRA_WARNINGS_AS_ERRORS=ON -DLUMINUMBRA_PACKAGE_RELEASE_PACKS=ON -C scratch/offline-init.cmake
           cmake --build build/package --target package --parallel 4
           cmake --install build/package --prefix build/stage
-          python3 tools/release/validate_package.py build/package/luminumbra-*.tar.gz
+          python3 tools/release/validate_package.py --release build/package/luminumbra-*.tar.gz
           python3 tools/release/generate_sbom.py --root build/stage --name luminumbra-linux --version "${GITHUB_REF_NAME#v}" --package-file build/package/luminumbra-*.tar.gz --output build/package/luminumbra-linux.spdx.json
           cd build/package
           sha256sum luminumbra-*.tar.gz luminumbra-linux.spdx.json > SHA256SUMS-linux
@@ -243,11 +243,11 @@ jobs:
             -property installationPath
           Import-Module "$installPath\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
           Enter-VsDevShell -VsInstallPath $installPath -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
-          python -I -B tools/assets/acquire.py
+          python -I -B tools/assets/acquire.py --release
           if ($LASTEXITCODE -ne 0) { throw 'Game asset acquisition failed' }
           python -I -B tools/ci/rmlui_source.py init --root build/package
           if ($LASTEXITCODE -ne 0) { throw 'RmlUi workspace initialization failed' }
-          cmake -S . -B build/package "-DPython3_EXECUTABLE=$(& python -I -B -c 'import sys; print(sys.executable)')" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DENABLE_BINARY_RELEASES=ON -DLUMINUMBRA_WARNINGS_AS_ERRORS=ON -C scratch/offline-init.cmake
+          cmake -S . -B build/package "-DPython3_EXECUTABLE=$(& python -I -B -c 'import sys; print(sys.executable)')" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DENABLE_BINARY_RELEASES=ON -DLUMINUMBRA_WARNINGS_AS_ERRORS=ON -DLUMINUMBRA_PACKAGE_RELEASE_PACKS=ON -C scratch/offline-init.cmake
           cmake --build build/package --parallel 4
       # Sign before packaging, so the ZIP, the SBOM and the staged files hold the same bytes.
       # Without a certificate or a trusted publisher the programs stay unsigned and are labelled so.
@@ -274,7 +274,7 @@ jobs:
           cmake --build build/package --target package --parallel 4
           cmake --install build/package --prefix build/stage
           $archive = Get-ChildItem build/package/luminumbra-*.zip | Select-Object -First 1
-          python tools/release/validate_package.py $archive.FullName
+          python tools/release/validate_package.py --release $archive.FullName
           python tools/release/generate_sbom.py --root build/stage --name luminumbra-windows --version $env:GITHUB_REF_NAME.TrimStart('v') --package-file $archive.FullName --output build/package/luminumbra-windows.spdx.json
           Get-FileHash -Path $archive.FullName, build/package/luminumbra-windows.spdx.json -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  $([System.IO.Path]::GetFileName($_.Path))" } | Set-Content build/package/SHA256SUMS-windows
       - name: Verify staged binary identity
