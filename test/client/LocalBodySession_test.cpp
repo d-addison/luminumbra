@@ -6,12 +6,15 @@
 // gives the same world with and without a listener.
 
 #include "../support/GameSessionTestWorld.h"
+#include "../support/UniqueTempPath.h"
 #include "app/ActiveSession.h"
 #include "app/HandsPresentation.h"
 #include "app/KitGroundDraws.h"
 #include "app/LocalBodySession.h"
 #include "app/PlayerStandIns.h"
 #include "game/BipedRoster.h"
+#include "game/OwnBody.h"
+#include "game/PlayerRace.h"
 #include "luminumbra_common/animation/RigCompanion.h"
 #include "luminumbra_common/body/BodyContinuation.h"
 #include "luminumbra_common/body/BodyHands.h"
@@ -23,6 +26,7 @@
 #include "player/FreeCamera.h"
 #include "player/SaveAnchor.h"
 #include "rendering/Camera.h"
+#include <utility>
 
 #include <GLFW/glfw3.h>
 #include <gtest/gtest.h>
@@ -30,6 +34,7 @@
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <numbers>
@@ -54,9 +59,11 @@ struct Regions {
 
 class PlayedWorld {
 public:
-    explicit PlayedWorld(LocalBodySession::Mode mode = LocalBodySession::Mode::Live,
-                         float height = 0.5f,
-                         const Regions& regions = {}) {
+    explicit PlayedWorld(
+        LocalBodySession::Mode mode = LocalBodySession::Mode::Live,
+        float height = 0.5f,
+        const Regions& regions = {},
+        const luminumbra::game::RaceBody& race = luminumbra::game::DefaultRaceBody()) {
         jobs_.startup(1);
         session_ = std::make_unique<Luminumbra::world::GameSession>();
         session_->SetRootPath(root_.root_string());
@@ -79,7 +86,7 @@ public:
             spawn.x, session_->GetWorldSystem()->GetTerrainHeightAt(spawn.x, spawn.z), spawn.z);
         camera_ = std::make_unique<Camera>(
             client::Player::SavedSpawnAnchorForFeet(ground + glm::vec3(0, height, 0)));
-        player_ = LocalBodySession::Create(*session_, *camera_, std::nullopt, mode, error);
+        player_ = LocalBodySession::Create(*session_, *camera_, std::nullopt, mode, error, race);
         EXPECT_NE(player_, nullptr) << error;
         if (player_) {
             player_->Host().ApplyKeyBindings(config_);
@@ -198,6 +205,115 @@ TEST(BodyHostCutover, Production) {
     world.Tick();
 }
 
+// Each race has its own view height. Where the player is saved does not depend on it.
+TEST(BodyHostCutover, EachRaceHasItsOwnViewHeight) {
+    luminumbra::game::RaceBody lowhead;
+    lowhead.id = "lowhead";
+    lowhead.eye_height_mm = 1500;
+    lowhead.view_forward_mm = 100;
+    PlayedWorld world(LocalBodySession::Mode::Live, 0.5f, {}, lowhead);
+    ASSERT_NE(world.player(), nullptr);
+    world.Tick(60);
+    world.player()->Present(1.0f / 60.0f);
+    const auto feet = world.player()->Host().GetPosition();
+    EXPECT_NEAR(world.camera().Position.y - feet.y, 1.5f, 0.05f);
+    // The saved anchor is a coordinate convention, so the other races meet it unchanged.
+    EXPECT_EQ(world.player()->Host().SavedSpawnAnchor(),
+              client::Player::SavedSpawnAnchorForFeet(feet));
+    EXPECT_FLOAT_EQ(client::Player::SavedSpawnAnchorForFeet(feet).y - feet.y, 1.8f * 0.95f);
+}
+
+// The eye sinks to the race's own height for a stance and comes forward when the view tips down,
+// clear of the chest. Without a race entry the eye does neither beyond what it always did.
+TEST(BodyHostCutover, TheEyeFollowsTheRaceStanceAndComesForwardLookingDown) {
+    luminumbra::game::RaceBody lowhead;
+    lowhead.id = "lowhead";
+    lowhead.eye_height_mm = 1500;
+    lowhead.view_forward_mm = 100;
+    lowhead.stance_eye_mm = {1500, 958, 337};
+    lowhead.stance_forward_mm = {100, 533, 346};
+    lowhead.view_forward_by_pitch = {{0, 100}, {-45, 120}, {-90, 370}};
+    const auto reach = [](PlayedWorld& world) {
+        world.player()->Present(1.0f / 60.0f);
+        const auto feet = world.player()->Host().GetPosition();
+        return glm::length(glm::vec2(world.camera().Position.x - feet.x,
+                                     world.camera().Position.z - feet.z));
+    };
+    for (const bool own : {true, false}) {
+        PlayedWorld world(LocalBodySession::Mode::Live,
+                          0.5f,
+                          {},
+                          own ? lowhead : luminumbra::game::DefaultRaceBody());
+        ASSERT_NE(world.player(), nullptr);
+        world.Tick(60);
+        EXPECT_NEAR(reach(world), own ? 0.100f : 0.090f, 0.02f);
+        // One look turns the view 30 degrees at most, and the mouse moving up looks up.
+        for (int turn = 0; turn < 4; ++turn) {
+            world.player()->Host().OnLook(0.0, -100000.0);
+            world.Tick(10);
+        }
+        ASSERT_LT(world.state().pitch, -80 * 256) << "the mouse did not tip the view down";
+        EXPECT_NEAR(reach(world), own ? 0.364f : 0.090f, 0.03f) << (own ? "race" : "default");
+        for (int turn = 0; turn < 6; ++turn) {
+            world.player()->Host().OnLook(0.0, 100000.0);
+            world.Tick(10);
+        }
+        ASSERT_GT(world.state().pitch, 0);
+        world.Key(InputAction::Crouch, true);
+        world.Key(InputAction::Crouch, false);
+        world.Tick(30);
+        world.player()->Present(1.0f);
+        const auto feet = world.player()->Host().GetPosition();
+        EXPECT_NEAR(world.camera().Position.y - feet.y, own ? 0.958f : 1.100f, 0.05f)
+            << (own ? "race" : "default");
+        EXPECT_NEAR(reach(world), own ? 0.533f : 0.090f, 0.03f) << (own ? "race" : "default");
+    }
+}
+
+// The committed body drives the clip of the own model, and the view it is drawn from is kept.
+TEST(OwnBodyTest, TheCommittedBodyDrivesTheClipAndTheViewIsKept) {
+    PlayedWorld world;
+    ASSERT_NE(world.player(), nullptr);
+    EXPECT_EQ(world.player()->View(), nullptr) << "nothing was presented yet";
+    world.Tick(60);
+    world.player()->Present(1.0f / 60.0f);
+    ASSERT_NE(world.player()->View(), nullptr);
+    const auto feet = world.player()->Host().GetPosition();
+    EXPECT_NEAR(world.player()->View()->model[3].x, feet.x, 0.15f);
+    EXPECT_NEAR(world.player()->View()->model[3].y, feet.y, 0.15f);
+    EXPECT_NEAR(world.player()->View()->model[3].z, feet.z, 0.15f);
+
+    const auto& profile = world.player()->Profile();
+    auto still = client::OwnBody::MotionOf(world.state(), profile);
+    EXPECT_LT(still.speed, 0.2f);
+    EXPECT_FALSE(still.crouched);
+    EXPECT_FALSE(still.lying);
+    EXPECT_FALSE(still.holding);
+    EXPECT_FALSE(still.wall_ahead);
+    EXPECT_TRUE(client::OwnBody::MotionOf(world.state(), profile, true).wall_ahead);
+
+    world.Key(InputAction::MoveForward, true);
+    world.Tick(40);
+    const auto walking = client::OwnBody::MotionOf(world.state(), profile);
+    EXPECT_GT(walking.speed, 1.0f);
+    EXPECT_LT(walking.speed, 4.0f);
+
+    auto state = world.state();
+    state.velocity_mm_s = {3000, 900, 4000};
+    state.posture = 1;
+    state.pitch = 45 * 256;
+    const auto crouched = client::OwnBody::MotionOf(state, profile);
+    EXPECT_NEAR(crouched.speed, 5.0f, 1e-3f) << "the ground speed, the climb left out";
+    EXPECT_TRUE(crouched.crouched);
+    EXPECT_FALSE(crouched.lying);
+    EXPECT_NEAR(crouched.pitch, 0.7853982f, 1e-4f);
+    state.posture = 2;
+    EXPECT_TRUE(client::OwnBody::MotionOf(state, profile).lying);
+    state.posture = 0;
+    state.medium = 1;
+    EXPECT_TRUE(client::OwnBody::MotionOf(state, profile).lying) << "a swimmer lies on the water";
+}
+
 // The whole way from the keys to the ground and back, in a world of one's own.
 TEST(LocalBodyHands, TheGrabKeyTakesTheItemInSightAndTheSaveKeepsItInTheHand) {
     PlayedWorld world(LocalBodySession::Mode::Live, 0.5f, {.enabled = true});
@@ -269,6 +385,16 @@ TEST(LocalBodyHands, TheHeldItemIsShownBeforeTheEyeAlsoAfterALoad) {
                                      in.state().position_mm[2]) /
                           1000.0;
         EXPECT_LT(glm::distance(body[0].position, feet), 2.5);
+        // A body drawn with a model holds it in the hand socket and not before the lens, and
+        // nobody else's item moves with it.
+        const glm::dvec3 socket{1.0, 2.0, 3.0};
+        const auto at_hand = hands.Held(in.session(), kPlayer, in.camera(), socket);
+        const auto of_other = hands.Held(in.session(), std::nullopt, in.camera(), socket);
+        ASSERT_EQ(at_hand.size(), 1u);
+        ASSERT_EQ(of_other.size(), 1u);
+        EXPECT_EQ(at_hand[0].position, socket);
+        EXPECT_EQ(of_other[0].position, body[0].position);
+        EXPECT_EQ(at_hand[0].yaw, own[0].yaw) << "it keeps its way of facing";
     };
 
     PlayedWorld world(LocalBodySession::Mode::Live, 0.5f, {.enabled = true});
@@ -748,6 +874,141 @@ TEST(ActiveSessionTest, AVisitDrawsWithoutTouchingTheVisitedWorld) {
     EXPECT_FALSE(active);
 }
 
+namespace {
+
+// A model that records how it was asked to move.
+class RecordingFigure final : public client::App::PlayerFigure {
+public:
+    explicit RecordingFigure(std::string mesh, std::int32_t set, float scale)
+        : m_mesh(std::move(mesh))
+        , m_set(set)
+        , m_scale(scale) {
+        m_skeleton.joints.resize(2);
+        m_skeleton.joints[1].parentIndex = 0;
+    }
+    const std::string& mesh() const override {
+        return m_mesh;
+    }
+    std::int32_t textureSet() const override {
+        return m_set;
+    }
+    const luminumbra::animation::Skeleton& skeleton() const override {
+        return m_skeleton;
+    }
+    float scale() const override {
+        return m_scale;
+    }
+    void Pose(const client::App::FigureMotion& motion,
+              float,
+              client::App::FigurePlay& play,
+              luminumbra::animation::Pose& out) const override {
+        last = motion;
+        ++play.clip;
+        out = luminumbra::animation::MakeBindPose(m_skeleton);
+        out.joints[0].translation[0] = motion.speed;
+    }
+    mutable client::App::FigureMotion last;
+
+private:
+    std::string m_mesh;
+    std::int32_t m_set;
+    float m_scale;
+    luminumbra::animation::Skeleton m_skeleton;
+};
+
+class OneFigure final : public client::App::PlayerFigureSource {
+public:
+    const client::App::PlayerFigure* figure = nullptr;
+    const client::App::PlayerFigure* FigureFor(const body::BodyKey&) const override {
+        return figure;
+    }
+};
+
+} // namespace
+
+// Red: an installed model never replaces the boxes, replaces them for everybody, or is told
+// nothing of how the other player moves. Green: the model is drawn with its mesh, its textures
+// and its size, is posed from the body's speed and stance, and a player it has no model for
+// keeps the box figure.
+TEST(PlayerStandInsTest, DrawsAnInstalledModelInsteadOfTheBoxes) {
+    using luminumbra::animation::AnimationPlayerComponent;
+    using Luminumbra::Components::SkinnedMeshComponent;
+    using Luminumbra::Components::TransformComponent;
+    constexpr body::BodyKey other{body::BodyKind::Avatar, 2, 1};
+    constexpr float tick_seconds = 1.0f / 30.0f;
+
+    const Luminumbra::TestSupport::HeadlessRoot root;
+    entt::registry scene;
+    body::BodyRegistry roster;
+    const auto put = [&](std::uint64_t tick, std::int64_t x, std::uint8_t posture) {
+        static_cast<void>(roster.Remove(other));
+        body::BodyState state;
+        state.key = other;
+        state.tick = tick;
+        state.position_mm[0] = x;
+        state.posture = posture;
+        ASSERT_TRUE(roster.Add(body::BodyEntry(state, {})));
+    };
+    put(1, 0, 0);
+
+    RecordingFigure model("character.lmesh", 7, 1.2f);
+    OneFigure source;
+    source.figure = &model;
+    client::App::PlayerStandIns players;
+    players.UseFigures(&source);
+    EXPECT_TRUE(players.ready()) << "a model needs no box figure";
+    players.Update(scene, roster, kPlayer, 0.0f, tick_seconds);
+    ASSERT_EQ(players.size(), 1u);
+    const auto entity = *scene.view<SkinnedMeshComponent>().begin();
+    EXPECT_EQ(scene.get<SkinnedMeshComponent>(entity).meshPath, "character.lmesh");
+    EXPECT_EQ(scene.get<SkinnedMeshComponent>(entity).textureSet, 7);
+    EXPECT_EQ(scene.get<AnimationPlayerComponent>(entity).skeleton, &model.skeleton());
+    EXPECT_FLOAT_EQ(scene.get<TransformComponent>(entity).scale.x, 1.2f);
+    EXPECT_FLOAT_EQ(scene.get<TransformComponent>(entity).scale.y, 1.2f);
+    EXPECT_FLOAT_EQ(model.last.speed, 0.0f);
+
+    put(2, 100, 0); // 0.1 m in a tick: 3 m/s
+    players.Update(scene, roster, kPlayer, 0.0f, tick_seconds);
+    players.Update(scene, roster, kPlayer, tick_seconds, tick_seconds);
+    EXPECT_NEAR(model.last.speed, 3.0f, 0.05f);
+    EXPECT_FALSE(model.last.crouched);
+    EXPECT_FALSE(model.last.lying);
+    EXPECT_NEAR(
+        scene.get<AnimationPlayerComponent>(entity).pose.joints[0].translation[0], 3.0f, 0.05f);
+    EXPECT_EQ(scene.get<AnimationPlayerComponent>(entity).palette.size(), 32u);
+    EXPECT_EQ(scene.get<TransformComponent>(entity).rotation, glm::quat(1.0f, 0.0f, 0.0f, 0.0f))
+        << "a model is never laid on its front";
+
+    put(3, 100, 1);
+    players.Update(scene, roster, kPlayer, 0.0f, tick_seconds);
+    players.Update(scene, roster, kPlayer, tick_seconds, tick_seconds);
+    EXPECT_TRUE(model.last.crouched);
+    EXPECT_FLOAT_EQ(model.last.speed, 0.0f);
+    EXPECT_FLOAT_EQ(scene.get<TransformComponent>(entity).scale.y, 1.2f)
+        << "the clip crouches, the figure is not squashed";
+    put(4, 100, 2);
+    players.Update(scene, roster, kPlayer, 0.0f, tick_seconds);
+    players.Update(scene, roster, kPlayer, tick_seconds, tick_seconds);
+    EXPECT_TRUE(model.last.lying);
+
+    // No model for this player: the box figure, once it exists.
+    source.figure = nullptr;
+    players.Update(scene, roster, kPlayer, 0.0f, tick_seconds);
+    EXPECT_EQ(players.size(), 0u) << "no model and no boxes: nothing to draw";
+    std::string error;
+    ASSERT_TRUE(players.Prepare(root.path(), error)) << error;
+    players.Update(scene, roster, kPlayer, 0.0f, tick_seconds);
+    ASSERT_EQ(players.size(), 1u);
+    const auto drawn = *scene.view<SkinnedMeshComponent>().begin();
+    EXPECT_NE(scene.get<SkinnedMeshComponent>(drawn).meshPath, "character.lmesh");
+    EXPECT_NE(scene.get<AnimationPlayerComponent>(drawn).skeleton, &model.skeleton());
+    // The model comes back when it is installed.
+    source.figure = &model;
+    players.Update(scene, roster, kPlayer, 0.0f, tick_seconds);
+    EXPECT_EQ(scene.get<SkinnedMeshComponent>(drawn).meshPath, "character.lmesh");
+    EXPECT_EQ(players.size(), 1u);
+}
+
 // Red: a joined player sees nobody, sees themself from inside, or keeps seeing a player who has
 // left. Green: one figure for each other player, moved between the last two ticks.
 TEST(PlayerStandInsTest, ShowsTheOtherPlayersBetweenTheirTicks) {
@@ -817,6 +1078,64 @@ TEST(PlayerStandInsTest, ShowsTheOtherPlayersBetweenTheirTicks) {
     players.Update(scene, roster, kPlayer, 0.0f, tick_seconds);
     EXPECT_EQ(players.size(), 0u);
     EXPECT_FALSE(scene.valid(figure));
+}
+
+// Red: a model of another player never learns that a wall is close ahead, so it never pulls
+// against it, or is asked with the standing probe whatever the stance. Green: the probe is asked
+// for that player, at its feet and facing, in its stance, and its answer reaches the model.
+TEST(PlayerStandInsTest, AWallAheadOfAnotherPlayerIsToldToItsModel) {
+    constexpr body::BodyKey other{body::BodyKind::Avatar, 2, 1};
+    constexpr float tick_seconds = 1.0f / 30.0f;
+    entt::registry scene;
+    body::BodyRegistry roster;
+    const auto put = [&](std::uint64_t tick, std::uint8_t posture) {
+        static_cast<void>(roster.Remove(other));
+        body::BodyState state;
+        state.key = other;
+        state.tick = tick;
+        state.position_mm[0] = 3000;
+        state.yaw = 90 * 256; // Faces +X.
+        state.posture = posture;
+        ASSERT_TRUE(roster.Add(body::BodyEntry(state, {})));
+    };
+    RecordingFigure model("character.lmesh", 7, 1.0f);
+    OneFigure source;
+    source.figure = &model;
+    client::App::PlayerStandIns players;
+    players.UseFigures(&source);
+    std::vector<std::size_t> asked;
+    glm::vec3 where(0.0f), ahead(0.0f);
+    bool wall = false;
+    players.UseWallProbe([&](const body::BodyKey& key,
+                             const glm::vec3& feet,
+                             const glm::quat& turn,
+                             std::size_t posture) {
+        EXPECT_EQ(key, other);
+        asked.push_back(posture);
+        where = feet;
+        ahead = turn * glm::vec3(0.0f, 0.0f, 1.0f);
+        return wall;
+    });
+
+    put(1, 0);
+    players.Update(scene, roster, kPlayer, 0.0f, tick_seconds);
+    EXPECT_FALSE(model.last.wall_ahead);
+    ASSERT_FALSE(asked.empty());
+    EXPECT_EQ(asked.back(), 0u);
+    EXPECT_NEAR(where.x, 3.0f, 1e-3f);
+    EXPECT_NEAR(ahead.x, 1.0f, 1e-3f);
+    EXPECT_NEAR(ahead.z, 0.0f, 1e-3f);
+
+    wall = true;
+    players.Update(scene, roster, kPlayer, 0.0f, tick_seconds);
+    EXPECT_TRUE(model.last.wall_ahead);
+
+    put(2, 1);
+    players.Update(scene, roster, kPlayer, tick_seconds, tick_seconds);
+    EXPECT_EQ(asked.back(), 1u) << "a crouching player is asked with the crouching probe";
+    put(3, 2);
+    players.Update(scene, roster, kPlayer, tick_seconds, tick_seconds);
+    EXPECT_EQ(asked.back(), 2u);
 }
 
 // Red: another player strikes, guards or holds something with idle arms. Green: the right arm
@@ -905,3 +1224,113 @@ TEST(BodyHostCutover, WalkingLeavesTracksInTheWorld) {
 }
 
 } // namespace
+
+namespace {
+// A root with a race table: two races a new player may begin as and one that is locked.
+class RaceRoot {
+public:
+    RaceRoot()
+        : m_dir("race-", ".root") {
+        const auto table = m_dir.Path() / "data/common/game/races.json";
+        std::filesystem::create_directories(table.parent_path());
+        std::ofstream(table) << R"({"schema":"luminumbra.race_bodies.v1","races":{
+            "lowhead":{"selectable":true,"eye_height_mm":1500},
+            "dipsnout":{"selectable":true,"eye_height_mm":1620},
+            "guest":{"eye_height_mm":1700}}})";
+    }
+    const std::filesystem::path& Path() const {
+        return m_dir.Path();
+    }
+
+private:
+    Luminumbra::TestSupport::ScopedTempFile m_dir;
+};
+} // namespace
+
+TEST(PlayerRaceChoice, TheShippedTableLetsAPlayerBeginAsLowheadOrDipsnoutOnly) {
+    Luminumbra::Client::PlayerRace race;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(race.Load(LUMINUMBRA_SOURCE_ROOT, errors));
+    auto startable = race.Startable();
+    std::ranges::sort(startable);
+    EXPECT_EQ(startable, (std::vector<std::string>{"dipsnout", "lowhead"}));
+}
+
+TEST(PlayerRaceChoice, ALockedOrUnknownRaceCannotBeChosen) {
+    const RaceRoot root;
+    Luminumbra::Client::PlayerRace race;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(race.Load(root.Path(), errors));
+    EXPECT_FALSE(race.TryChoose("guest")) << "it has an entry but is not selectable";
+    EXPECT_FALSE(race.TryChoose("nobody"));
+    EXPECT_TRUE(race.id().empty());
+    EXPECT_TRUE(race.TryChoose("lowhead"));
+    EXPECT_EQ(race.id(), "lowhead");
+    EXPECT_FALSE(race.TryChoose("guest"));
+    EXPECT_EQ(race.id(), "lowhead") << "a refused choice changes nothing";
+    EXPECT_EQ(race.Body().eye_height_mm, 1500);
+    EXPECT_TRUE(race.TryChoose("dipsnout"));
+    EXPECT_EQ(race.Body().eye_height_mm, 1620);
+}
+
+// What a character screen calls: one step that chooses and keeps, and that changes nothing when
+// either part fails.
+TEST(PlayerRaceChoice, PickingChoosesAndKeepsInOneStepOrChangesNothing) {
+    const RaceRoot root;
+    const auto file = root.Path() / "user/player_character.json";
+    Luminumbra::Client::PlayerRace race;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(race.Load(root.Path(), errors));
+    std::string error;
+    EXPECT_FALSE(race.Pick("guest", file, error));
+    EXPECT_FALSE(error.empty());
+    EXPECT_TRUE(race.id().empty());
+    EXPECT_FALSE(std::filesystem::exists(file));
+    ASSERT_TRUE(race.Pick("dipsnout", file, error)) << error;
+    EXPECT_EQ(race.id(), "dipsnout");
+    Luminumbra::Client::PlayerRace later;
+    ASSERT_TRUE(later.Load(root.Path(), errors));
+    ASSERT_TRUE(later.ReadChoice(file, errors));
+    EXPECT_EQ(later.id(), "dipsnout");
+    // A file that cannot be written leaves the first choice in place.
+    std::ofstream(root.Path() / "blocked") << "a file where a folder is needed";
+    error.clear();
+    EXPECT_FALSE(race.Pick("lowhead", root.Path() / "blocked/player_character.json", error));
+    EXPECT_FALSE(error.empty());
+    EXPECT_EQ(race.id(), "dipsnout");
+}
+
+TEST(PlayerRaceChoice, TheChoiceIsKeptWithThePlayerAndOnlyWhenItIsStillAllowed) {
+    const RaceRoot root;
+    const auto file = root.Path() / "user/player_character.json";
+    Luminumbra::Client::PlayerRace first;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(first.Load(root.Path(), errors));
+    std::string error;
+    EXPECT_FALSE(first.WriteChoice(file, error)) << "nothing is chosen yet";
+    EXPECT_FALSE(error.empty());
+    ASSERT_TRUE(first.TryChoose("dipsnout"));
+    ASSERT_TRUE(first.WriteChoice(file, error)) << error;
+    EXPECT_FALSE(std::filesystem::exists(std::filesystem::path(file).concat(".tmp")));
+
+    Luminumbra::Client::PlayerRace second;
+    ASSERT_TRUE(second.Load(root.Path(), errors));
+    ASSERT_TRUE(second.ReadChoice(file, errors)) << (errors.empty() ? "" : errors.front());
+    EXPECT_EQ(second.id(), "dipsnout");
+
+    Luminumbra::Client::PlayerRace untouched;
+    ASSERT_TRUE(untouched.Load(root.Path(), errors));
+    EXPECT_TRUE(untouched.ReadChoice(root.Path() / "none.json", errors)) << "no file is no choice";
+    EXPECT_TRUE(untouched.id().empty());
+
+    for (const char* text : {R"({"schema":"luminumbra.player_character.v1","race":"guest"})",
+                             R"({"schema":"luminumbra.player_character.v1","race":3})",
+                             R"({"schema":"other","race":"lowhead"})",
+                             "not json"}) {
+        std::ofstream(file, std::ios::trunc) << text;
+        errors.clear();
+        EXPECT_FALSE(untouched.ReadChoice(file, errors)) << text;
+        EXPECT_EQ(errors.size(), 1u) << text;
+        EXPECT_TRUE(untouched.id().empty()) << text;
+    }
+}

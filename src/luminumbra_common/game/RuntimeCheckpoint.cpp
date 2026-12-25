@@ -152,6 +152,10 @@ public:
         return value;
     }
 
+    [[nodiscard]] bool empty() const {
+        return m_remaining.empty();
+    }
+
     void end() const {
         RequireCheckpoint(m_remaining.empty(), "Trailing runtime checkpoint data");
     }
@@ -161,6 +165,20 @@ private:
 };
 
 constexpr std::size_t kMaxListedComponents = 8;
+
+constexpr std::string_view kGameTablesPrefix = "game-tables:";
+
+// The tables that every peer shares, as one field of the configuration; empty without any.
+std::string GameTablesField(const GameSession& session) {
+    const auto digest = session.GameTablesDigest();
+    if (digest == 0)
+        return {};
+    constexpr char kHex[] = "0123456789abcdef";
+    std::string text(kGameTablesPrefix);
+    for (int shift = 60; shift >= 0; shift -= 4)
+        text.push_back(kHex[(digest >> shift) & 0xf]);
+    return text;
+}
 
 // The lines of ComponentRegistry::Schema by id, such as "version 1, optional". A peer's text
 // ends up in a message, so anything but the exact form is refused.
@@ -467,6 +485,9 @@ std::string RuntimeCheckpoint::Configuration(const GameSession& session,
     // Last, so that a receiver can tell a component difference from any other.
     if (const auto components = session.RegisteredComponents().Schema(); !components.empty())
         config.field(components);
+    // After the components, and only with a table, so that a session without one is unchanged.
+    if (const auto tables = GameTablesField(session); !tables.empty())
+        config.field(tables);
     return config.finish();
 }
 
@@ -481,25 +502,37 @@ std::string RuntimeCheckpoint::ConfigurationRefusal(std::string_view theirs,
         return {};
     const std::string generic = "Incompatible checkpoint configuration or content";
     const auto own_schema = session.RegisteredComponents().Schema();
-    const auto base = ours.size() - (own_schema.empty() ? 0 : 4 + own_schema.size());
+    const auto own_tables = GameTablesField(session);
+    const auto tail = (own_schema.empty() ? 0 : 4 + own_schema.size()) +
+                      (own_tables.empty() ? 0 : 4 + own_tables.size());
+    const auto base = ours.size() - tail;
     if (theirs.substr(0, base) != std::string_view(ours).substr(0, base))
         return generic;
-    // Both sides agree on everything else, so the components are what differs.
-    std::string_view schema;
+    // Both sides agree on everything else, so the components or the game tables are what differs.
+    std::string_view schema, tables;
     if (theirs.size() > base) {
         CheckpointReader rest(theirs.substr(base));
-        schema = rest.field(64 * 1024);
+        auto first = rest.field(64 * 1024);
+        // The components come first, and only a sender with components writes them.
+        if (first.substr(0, kGameTablesPrefix.size()) == kGameTablesPrefix) {
+            tables = first;
+        } else {
+            schema = first;
+            if (!rest.empty())
+                tables = rest.field(64 * 1024);
+        }
         rest.end();
     }
     const auto sent = ReadComponentSchema(schema);
     const auto own = ReadComponentSchema(own_schema);
     if (!sent || !own)
         return generic;
-    std::string text = "Checkpoint components differ:";
+    std::string text;
     std::size_t listed = 0;
     const auto list = [&](std::string_view id, const std::string& reason) {
         if (++listed <= kMaxListedComponents)
-            text += std::string(listed == 1 ? " " : ", ") + "'" + std::string(id) + "' " + reason;
+            text += std::string(listed == 1 ? "Checkpoint components differ: " : ", ") + "'" +
+                    std::string(id) + "' " + reason;
     };
     for (const auto& [id, kind] : *sent) {
         const auto found = own->find(id);
@@ -512,11 +545,19 @@ std::string RuntimeCheckpoint::ConfigurationRefusal(std::string_view theirs,
         if (!sent->contains(id))
             list(id, "(" + kind + ") is not in the checkpoint");
     }
-    if (listed == 0)
-        return generic;
     if (listed > kMaxListedComponents)
         text += " and " + std::to_string(listed - kMaxListedComponents) + " more";
-    return text;
+    if (tables != own_tables) {
+        const auto shown = [](std::string_view field) {
+            return field.empty() ? std::string("none")
+                                 : std::string(field.substr(kGameTablesPrefix.size()));
+        };
+        if (!text.empty())
+            text += "; ";
+        text += "Game data tables differ (the race bodies in data/common/game/races.json): " +
+                shown(tables) + " in the checkpoint and " + shown(own_tables) + " here";
+    }
+    return text.empty() ? generic : text;
 }
 
 std::uint64_t RuntimeCheckpoint::Fingerprint(const GameSession& session) {

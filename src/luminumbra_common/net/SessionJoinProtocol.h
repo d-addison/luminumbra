@@ -34,6 +34,10 @@ inline constexpr std::size_t kMaxJoinWindowBytes = 1024u * 1024u;
 inline constexpr std::size_t kMaxJoinCheckpointBytes = 128u * 1024u * 1024u;
 inline constexpr std::size_t kMaxRefusalDetailBytes = 256;
 inline constexpr std::size_t kMaxSpawnBytes = 64;
+// The character a player asks to begin as: an id of 1 to this many lowercase letters, digits and
+// underscores, or empty for the host's default. Nothing in the net layer knows what it means.
+inline constexpr std::size_t kMaxCharacterBytes = 16;
+[[nodiscard]] bool ValidSessionCharacter(std::string_view id);
 inline constexpr std::size_t kMaxSessionInputBytes = 256;
 inline constexpr std::size_t kMaxWorldPresetBytes = 64;
 inline constexpr std::size_t kMaxTickRecordBytes = 32u * 1024u;
@@ -129,6 +133,9 @@ struct SessionJoinRequest {
     // Lets a host recognise somebody who was there before, only in a first join. The host answers
     // it with a Challenge too, and the player that with a Signature.
     SessionIdentity identity{};
+    // The character the player asks to begin as, in a first join only. The host decides what it
+    // gets and may give another. See kMaxCharacterBytes.
+    std::string character = {};
 };
 
 // The answer to Ask, for a player that has only an address. A player needs it to prepare the same

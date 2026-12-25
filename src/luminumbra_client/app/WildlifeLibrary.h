@@ -8,18 +8,27 @@
 #include "app/GaitRig.h"
 #include "rendering/kit/CreatureCoat.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace Luminumbra::Client {
 
 inline constexpr const char* kWildlifeTablePath = "data/common/creatures/presentation.json";
+// A finished model of one species, installed on this machine and never committed:
+// <root>/game-assets/creatures/<species>/. See docs/character-assets.md.
+inline constexpr const char* kInstalledCreaturesDirectory = "game-assets/creatures";
+// The clips an installed model may add for leaving the ground, by their name in `clips`.
+inline constexpr std::array<std::string_view, 6> kFlightClipNames = {
+    "fold", "unfold", "take_off", "fly", "glide", "land"};
 
 // Paths are relative to the runtime root.
 struct WildlifeModel {
@@ -30,6 +39,26 @@ struct WildlifeModel {
     std::string albedo;
     std::string normal;
     std::string gait; // when the feet land in the walk clip, per species
+    // A model installed for one species rather than shipped: its files may be missing or
+    // unusable, which only costs that species its own model. `clips` are optional flight clips.
+    bool installed = false;
+    std::vector<std::pair<std::string, std::string>> clips; // name in kFlightClipNames, path
+};
+
+// What a species' own model brings, from the `own` entry of its row. The file names are inside
+// kInstalledCreaturesDirectory/<species>/. The scale is the model's own and replaces the
+// shared model's build, which would otherwise be reshaped by `joints`.
+struct WildlifeOwn {
+    std::string mesh;
+    std::string idle_clip;
+    std::string walk_clip;
+    std::string albedo;
+    std::string normal;
+    std::string gait;
+    std::vector<std::pair<std::string, std::string>> clips; // name in kFlightClipNames, file
+    Vec3 scale{1.0f};
+    Vec3 tint{1.0f};
+    float gait_speed = 0.0f; // 0 keeps the species' own gait_speed
 };
 
 // Reshapes one joint, and what hangs from it, on top of every clip.
@@ -47,6 +76,10 @@ struct WildlifeSpecies {
     float gait_speed = 1.0f; // ground speed in m/s at which the walk clip's feet do not slide
     Rendering::SurfaceStateModel::CreatureCoat coat; // "fur", "feathers" or "none"
     std::vector<JointProportion> joints;
+    // Optional: a model of its own. Used when its files are installed; otherwise the species is
+    // drawn with `model` above, built by scale, tint and joints.
+    std::optional<WildlifeOwn> own;
+    std::size_t own_model = static_cast<std::size_t>(-1); // index in models once installed
 };
 
 struct WildlifeTable {
@@ -62,9 +95,20 @@ Rendering::SurfaceStateModel::CreatureCoat WildlifeCoat(const std::filesystem::p
 bool ParseWildlifeTable(std::string_view text,
                         WildlifeTable& table,
                         std::vector<std::string>& errors);
+// Reads the table and adds the models installed for its species (see InstallOwnModels).
 bool ReadWildlifeTable(const std::filesystem::path& root,
                        WildlifeTable& table,
                        std::vector<std::string>& errors);
+
+// For each species with an `own` entry whose files are all in
+// <root>/kInstalledCreaturesDirectory/<species>/, appends that model to `table.models` and sets
+// the species' `own_model`. A species whose files are not there, or are not safe to read, is left
+// on its shared model; a clip that is missing is left out and named in `errors`. Leaves the shared
+// models and every other row as they were, so a machine without the models draws what it always
+// did.
+void InstallOwnModels(const std::filesystem::path& root,
+                      WildlifeTable& table,
+                      std::vector<std::string>& errors);
 
 // A foot whose landing makes a sound.
 struct WildlifeFoot {
@@ -80,6 +124,7 @@ struct WildlifeLook {
     const GaitRig* rig = nullptr;
     std::string mesh;
     std::int32_t texture_set = 0; // the model's index in the table
+    bool own_model = false;       // drawn with the species' own installed model
     Vec3 scale{1.0f};
     Vec3 tint{1.0f};
     float gait_speed = 1.0f;

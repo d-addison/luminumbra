@@ -5,6 +5,7 @@
 #include "body/GroundActions.h"
 #include "body/RigGeometry.h"
 #include "game/LiveCombat.h"
+#include "game/RaceBodies.h"
 
 #include <cstddef>
 #include <functional>
@@ -28,6 +29,15 @@ struct BipedPolicy {
 // The generated player rig and the shipped Balanced preset. Null on refusal.
 [[nodiscard]] std::shared_ptr<const BipedPolicy>
 CompileBalancedBiped(std::string& error, std::string_view server_restriction = {});
+
+// The same body built from one race's stance heights, stride and, with `with_speeds`, gait
+// speeds. The default race without speeds is exactly CompileBalancedBiped. Eye height and
+// the other view fields are not part of the simulated body.
+[[nodiscard]] std::shared_ptr<const BipedPolicy>
+CompileRaceBiped(const RaceBody& race,
+                 std::string& error,
+                 std::string_view server_restriction = {},
+                 bool with_speeds = true);
 
 // The box a biped can reach or grow into during one tick, in millimetres:
 // travel in any direction at the fastest action, stairs and standing headroom.

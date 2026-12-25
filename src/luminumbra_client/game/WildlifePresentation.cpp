@@ -129,7 +129,9 @@ void SampleGait(WildlifeMotion& motion, anim::AnimationPlayerComponent& player) 
     const auto sample = [&](const anim::AnimationClip& clip, double time) {
         return anim::SamplePose(rig.skeleton, clip, static_cast<float>(time));
     };
-    if (motion.walk_weight <= 0.0f)
+    if (const auto* clip = FlightClipOf(rig.flight, motion.flight.clip))
+        player.pose = sample(*clip, motion.flight.time);
+    else if (motion.walk_weight <= 0.0f)
         player.pose = sample(rig.idle, motion.idle_time);
     else if (motion.walk_weight >= 1.0f)
         player.pose = sample(rig.walk, motion.walk_time);
@@ -398,7 +400,12 @@ std::size_t UpdateWildlifePresentation(entt::registry& registry,
                 return static_cast<float>(motion.walk_time) / walk;
             };
             const float from = phase();
-            TrackFlight(motion, registry.try_get<C::CreatureFlightComponent>(entity), dt);
+            const auto* flight = registry.try_get<C::CreatureFlightComponent>(entity);
+            TrackFlight(motion, flight, dt);
+            StepFlight(motion.flight,
+                       motion.look->rig->flight,
+                       flight ? flight->mode : C::CreatureFlightMode::Grounded,
+                       dt);
             UpdateGait(motion, transform.scale.y, dt);
             if (contacts && motion.walking && dt > 0.0f)
                 AddContacts(entity, motion, transform.scale, from, phase(), *contacts);

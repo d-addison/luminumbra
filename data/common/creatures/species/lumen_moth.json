@@ -1,7 +1,7 @@
 {
   "schema": "luminumbra.creature.species.v1",
   "id": "lumen_moth",
-  "display_name": "Lumen Moth",
+  "display_name": "Veilwing",
   "predator": false,
   "rarity": 0.85,
   "base_color": [

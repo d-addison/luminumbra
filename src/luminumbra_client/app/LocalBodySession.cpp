@@ -47,14 +47,19 @@ std::int32_t BodyYaw(float camera_yaw) {
 LocalBodySession::LocalBodySession(world::GameSession& session,
                                    Rendering::Camera& camera,
                                    std::shared_ptr<const luminumbra::game::BipedPolicy> policy,
+                                   const luminumbra::game::RaceBody& race,
                                    bool live)
     : m_session(session)
     , m_camera(camera)
     , m_policy(std::move(policy))
+    , m_race(race)
     , m_live(live) {
     // Until the player has a visible mesh, the view needs only a root and an eye. The arm has
     // no joints.
-    const auto& eye = m_policy->rig.viewOrigin; // micrometres
+    // The race moves only the eye: the body that is simulated stays the policy's.
+    auto eye = m_policy->rig.viewOrigin; // micrometres
+    eye.y = static_cast<std::int64_t>(race.eye_height_mm) * 1000;
+    eye.z = static_cast<std::int64_t>(race.view_forward_mm) * 1000;
     m_roles.roleIds = {"base", "eye"};
     m_roles.roleJoint = {0, 1};
     for (std::size_t i = 2; i < m_policy->rig.roles.size(); ++i) {
@@ -86,12 +91,13 @@ LocalBodySession::Create(world::GameSession& session,
                          Rendering::Camera& camera,
                          const std::optional<glm::vec3>& restored_feet,
                          Mode mode,
-                         std::string& error) {
-    auto policy = luminumbra::game::CompileBalancedBiped(error);
+                         std::string& error,
+                         const luminumbra::game::RaceBody& race) {
+    auto policy = luminumbra::game::CompileRaceBiped(race, error);
     if (!policy)
         return {};
     std::unique_ptr<LocalBodySession> player(
-        new LocalBodySession(session, camera, std::move(policy), mode == Mode::Live));
+        new LocalBodySession(session, camera, std::move(policy), race, mode == Mode::Live));
     if (restored_feet)
         camera.Position = Player::SavedSpawnAnchorForFeet(*restored_feet);
     body::BodyState like;
@@ -126,20 +132,22 @@ LocalBodySession::Create(world::GameSession& session,
     return player;
 }
 
-std::unique_ptr<LocalBodySession> LocalBodySession::CreateRemote(world::GameSession& session,
-                                                                 Rendering::Camera& camera,
-                                                                 RemoteBody& remote,
-                                                                 std::string& error) {
+std::unique_ptr<LocalBodySession>
+LocalBodySession::CreateRemote(world::GameSession& session,
+                               Rendering::Camera& camera,
+                               RemoteBody& remote,
+                               std::string& error,
+                               const luminumbra::game::RaceBody& race) {
     const auto* entry = remote.Body();
     if (!entry) {
         error = "The player has no body in this world.";
         return {};
     }
-    auto policy = luminumbra::game::CompileBalancedBiped(error);
+    auto policy = luminumbra::game::CompileRaceBiped(race, error);
     if (!policy)
         return {};
     std::unique_ptr<LocalBodySession> player(
-        new LocalBodySession(session, camera, std::move(policy), false));
+        new LocalBodySession(session, camera, std::move(policy), race, false));
     player->m_remote = &remote;
     player->m_joined = true;
     player->m_previous = player->m_current = entry->ledger.state();
@@ -269,6 +277,7 @@ bool LocalBodySession::Join(const glm::vec3& eye, const body::BodyState& like, s
     m_current = std::move(state);
     m_cover.count = 0;
     m_eyeDrop = 0.0f;
+    m_eyeForward = -1.0f;
     // A jump to another place is not a landing.
     m_timeline.Clear();
     return true;
@@ -371,7 +380,8 @@ void LocalBodySession::GatherCover() {
     }
     body::WorkBudget work;
     // Without readable cover the view still follows the body. It only cannot retract.
-    if (m_session.GatherBodyScene(box, m_cover, work))
+    m_coverReadable = m_session.GatherBodyScene(box, m_cover, work);
+    if (m_coverReadable)
         body::FinalizeCandidates(m_cover);
     if (m_cover.fault != body::SweepFault::None) {
         m_cover.fault = body::SweepFault::None;
@@ -380,11 +390,16 @@ void LocalBodySession::GatherCover() {
 }
 
 void LocalBodySession::Present(float seconds) {
+    m_view.reset();
+    m_rayOrigin.reset();
     if (!m_joined || m_host->Detached())
         return;
-    const auto& heights = m_policy->stances.heights_mm;
-    const auto stance = std::min<std::size_t>(m_current.posture, heights.size() - 1);
-    const float drop = static_cast<float>(heights[0] - heights[stance]) / 1000.0f;
+    // The eye sinks to the race's own height for the stance, and sits further forward the
+    // further the view tips down. The camera gets there smoothly. The action ray starts at the
+    // settled place at once, see RayOrigin.
+    const float drop = static_cast<float>(luminumbra::game::StanceEyeMm(m_race, 0) -
+                                          luminumbra::game::StanceEyeMm(m_race, m_current.posture)) /
+                       1000.0f;
     const float step = std::max(0.0f, seconds) * kStanceEyeSpeed;
     m_eyeDrop += std::clamp(drop - m_eyeDrop, -step, step);
 
@@ -393,6 +408,15 @@ void LocalBodySession::Present(float seconds) {
         return;
     auto pose = luminumbra::animation::MakeBindPose(m_skeleton);
     pose.joints[1].translation[1] -= m_eyeDrop;
+    // The level offset follows the stance like the height; what the pitch adds follows the view.
+    const float pitch_deg = static_cast<float>(m_current.pitch) / 256.0f;
+    const float level =
+        luminumbra::game::ViewForwardMm(m_race, 0.0f, m_current.posture) / 1000.0f;
+    m_eyeForward = m_eyeForward < 0.0f ? level
+                                       : m_eyeForward + std::clamp(level - m_eyeForward, -step, step);
+    pose.joints[1].translation[2] =
+        m_eyeForward +
+        (luminumbra::game::ViewForwardMm(m_race, pitch_deg, m_current.posture) / 1000.0f - level);
 
     const float alpha = TickShare(seconds);
     glm::vec3 behind;
@@ -405,12 +429,26 @@ void LocalBodySession::Present(float seconds) {
         *m_policy->profile, m_policy->rig, m_roles, m_skeleton, pose, m_current, motion, 1};
     input.root_correction = behind * (1.0f - alpha);
     body::WorkBudget work;
-    if (!m_host->Present(input, m_cover, work) && m_cover.count) {
+    m_view = m_host->Present(input, m_cover, work);
+    if (!m_view && m_cover.count) {
         // The eye can start inside a solid while the body is being pushed out of it.
         static const body::CandidateSet kOpen{};
         body::WorkBudget retry;
-        (void)m_host->Present(input, kOpen, retry);
+        m_view = m_host->Present(input, kOpen, retry);
     }
+    // The host works out the same point from the committed body, with the same wall rule: an
+    // unreadable cover leaves the eye on the body's axis.
+    auto settled = luminumbra::game::SettleEye(&m_race, m_current);
+    if (m_coverReadable) {
+        body::WorkBudget reach;
+        luminumbra::game::HoldBack(settled, m_cover, reach);
+    } else {
+        settled.eye = settled.axis;
+    }
+    m_rayOrigin = glm::vec3(static_cast<float>(settled.eye.x),
+                            static_cast<float>(settled.eye.y),
+                            static_cast<float>(settled.eye.z)) /
+                  1000.0f;
 }
 
 float LocalBodySession::TickShare(float seconds) {

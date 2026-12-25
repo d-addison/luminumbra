@@ -78,10 +78,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 4843,
+      "bytes": 5134,
       "license": "MIT",
       "path": "data/common/creatures/presentation.json",
-      "sha256": "a45f485a2e0feedaac93132c523246de9197191c10c08b3e96ea39da598a2619",
+      "sha256": "551a65b6f6db18d2396d7210bda86cb8d028e9e68d787e31202019648a986479",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -187,6 +187,13 @@
       "license": "MIT",
       "path": "data/common/foliage/species/perennial.json",
       "sha256": "561d86043a6292e51dc639b2b54082637482f8abaae40d2f70fb77f322e14763",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
+      "bytes": 606,
+      "license": "MIT",
+      "path": "data/common/game/races.json",
+      "sha256": "0e896daf9f2f7af6461f64eda678dbdc476c16a1d64f8d4f2c06df13b40c29e2",
       "source": "Luminumbra first-party runtime data"
     },
     {

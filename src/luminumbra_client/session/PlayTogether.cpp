@@ -99,6 +99,11 @@ PlayTogether::~PlayTogether() {
     m_ask_stop.request_stop();
 }
 
+void PlayTogether::SetCharacter(const std::string& id) {
+    m_config.world.host_character = id;
+    m_visit.SetCharacter(id);
+}
+
 bool PlayTogether::Refuse(std::string notice) {
     m_notice = std::move(notice);
     return false;

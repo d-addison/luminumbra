@@ -34,10 +34,14 @@ public:
            const KitGroundDraws& parts,
            float seconds = 0.0f);
     // Where every held and every flying item is, by the arms of the last Update. `own` is the body
-    // behind the camera, or empty when the camera is elsewhere.
-    [[nodiscard]] std::vector<HeldPart> Held(const world::GameSession& session,
-                                             const std::optional<luminumbra::body::BodyKey>& own,
-                                             const Rendering::Camera& camera) const;
+    // behind the camera, or empty when the camera is elsewhere. `own_hand` is where the own
+    // body's hand socket is when it is drawn with a model; the own item is held there and not in
+    // front of the camera.
+    [[nodiscard]] std::vector<HeldPart>
+    Held(const world::GameSession& session,
+         const std::optional<luminumbra::body::BodyKey>& own,
+         const Rendering::Camera& camera,
+         const std::optional<glm::dvec3>& own_hand = std::nullopt) const;
     // The world is gone. What the next one did before it was shown stays silent.
     void Forget();
 

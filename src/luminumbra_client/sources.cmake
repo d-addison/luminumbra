@@ -321,8 +321,15 @@ set(CLIENT_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/app/RuntimeStateRecorder.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/EnvironmentalAudioSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/AntColony.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/CharacterModels.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/CharacterMotion.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/CharacterPack.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/OwnBody.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/OwnBodyDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/PlayerRace.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/VisitedWildlife.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/WildlifeCapture.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/WildlifeFlight.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/WildlifeViewfinder.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/WildlifePresentation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/session/PlayerKey.cpp

@@ -1,0 +1,161 @@
+#include "game/CharacterPack.h"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <cctype>
+#include <utility>
+
+namespace Luminumbra::Client {
+namespace {
+
+using Json = nlohmann::json;
+
+bool ValidId(std::string_view id) {
+    return !id.empty() && id.size() <= 32 && std::ranges::all_of(id, [](char c) {
+        return std::islower(static_cast<unsigned char>(c)) ||
+               std::isdigit(static_cast<unsigned char>(c)) || c == '_';
+    });
+}
+
+// A file inside the pack: relative, forward slashes, nothing that climbs out.
+bool InsidePack(const std::string& path) {
+    if (path.empty() || path.size() > 200 || path.front() == '/' ||
+        path.find('\\') != std::string::npos || path.find(':') != std::string::npos)
+        return false;
+    std::size_t start = 0;
+    while (start <= path.size()) {
+        const auto end = path.find('/', start);
+        const auto part = path.substr(start, end == std::string::npos ? end : end - start);
+        if (part.empty() || part == "." || part == "..")
+            return false;
+        if (end == std::string::npos)
+            break;
+        start = end + 1;
+    }
+    return true;
+}
+
+bool ReadPath(const Json& entry,
+              const char* key,
+              const std::string& where,
+              std::string& out,
+              std::vector<std::string>& errors) {
+    if (!entry.contains(key))
+        return true;
+    const auto& value = entry.at(key);
+    if (!value.is_string() || !InsidePack(value.get<std::string>())) {
+        errors.push_back(where + "." + key + " must be a file inside the pack");
+        return false;
+    }
+    out = value.get<std::string>();
+    return true;
+}
+
+void ReadHeadHidden(const Json& entry,
+                    const std::string& where,
+                    std::vector<IndexRange>& out,
+                    std::vector<std::string>& errors) {
+    if (!entry.contains("head_hidden"))
+        return;
+    const auto& list = entry.at("head_hidden");
+    const std::string name = where + ".head_hidden";
+    if (!list.is_array() || list.empty() || list.size() > kMaxDetailLevels) {
+        errors.push_back(name + " must list one range for each of up to " +
+                         std::to_string(kMaxDetailLevels) + " detail levels");
+        return;
+    }
+    std::vector<IndexRange> ranges;
+    for (const auto& item : list) {
+        const bool shaped = item.is_object() && item.size() == 2 && item.contains("first") &&
+                            item.contains("count") && item["first"].is_number_unsigned() &&
+                            item["count"].is_number_unsigned();
+        const std::uint64_t first = shaped ? item["first"].get<std::uint64_t>() : 0;
+        const std::uint64_t count = shaped ? item["count"].get<std::uint64_t>() : 0;
+        if (!shaped || first % 3 || count % 3 || first + count > 0x7fffffffULL) {
+            errors.push_back(name + " takes {first, count} in whole triangles");
+            return;
+        }
+        ranges.push_back({static_cast<std::uint32_t>(first), static_cast<std::uint32_t>(count)});
+    }
+    out = std::move(ranges);
+}
+
+} // namespace
+
+const CharacterRoleFiles* CharacterPack::Resolve(CharacterRole role) const {
+    for (const auto candidate : FallbackRoles(role))
+        if (!Entry(candidate).kit.empty())
+            return &Entry(candidate);
+    return nullptr;
+}
+
+bool ParseCharacterPack(std::string_view text,
+                        CharacterPack& pack,
+                        std::vector<std::string>& errors) {
+    Json root = Json::parse(text.begin(), text.end(), nullptr, false);
+    if (!root.is_object() || root.value("schema", "") != kCharacterPackSchema) {
+        errors.push_back(std::string("a character pack needs the schema ") + kCharacterPackSchema);
+        return false;
+    }
+    const std::size_t before = errors.size();
+    CharacterPack parsed;
+    for (const auto& [key, value] : root.items()) {
+        if (key != "schema" && key != "race" && key != "roles" && key != "scale")
+            errors.push_back("unknown field " + key);
+    }
+    if (!root.contains("race") || !root["race"].is_string() ||
+        !ValidId(root["race"].get<std::string>()))
+        errors.push_back("race must be a lower case id");
+    else
+        parsed.race = root["race"].get<std::string>();
+    if (root.contains("scale")) {
+        const auto& scale = root["scale"];
+        if (!scale.is_number() || scale.get<double>() < 0.1 || scale.get<double>() > 10.0)
+            errors.push_back("scale must be between 0.1 and 10");
+        else
+            parsed.scale = scale.get<float>();
+    }
+    if (!root.contains("roles") || !root["roles"].is_object()) {
+        errors.push_back("roles must list player, visitor or villager");
+    } else {
+        for (const auto& [name, entry] : root["roles"].items()) {
+            int role = -1;
+            for (int candidate = 0; candidate < static_cast<int>(CharacterRole::Count); ++candidate)
+                if (RoleName(static_cast<CharacterRole>(candidate)) == name)
+                    role = candidate;
+            if (role < 0 || !entry.is_object()) {
+                errors.push_back("unknown role " + name);
+                continue;
+            }
+            auto& files = parsed.roles[static_cast<std::size_t>(role)];
+            const std::string where = "roles." + name;
+            for (const auto& [field, ignored] : entry.items()) {
+                if (field != "kit" && field != "albedo" && field != "normal" &&
+                    field != "head_hidden" && field != "hand")
+                    errors.push_back("unknown field " + where + "." + field);
+            }
+            ReadPath(entry, "kit", where, files.kit, errors);
+            ReadPath(entry, "albedo", where, files.albedo, errors);
+            ReadPath(entry, "normal", where, files.normal, errors);
+            ReadHeadHidden(entry, where, files.head_hidden, errors);
+            if (entry.contains("hand")) {
+                const auto& hand = entry.at("hand");
+                if (!hand.is_string() || !ValidId(hand.get<std::string>()))
+                    errors.push_back(where + ".hand must be the id of a socket");
+                else
+                    files.hand = hand.get<std::string>();
+            }
+            if (files.kit.empty())
+                errors.push_back(where + ".kit is missing");
+        }
+        if (!parsed.Resolve(CharacterRole::Player))
+            errors.push_back("a pack needs at least one role with a kit");
+    }
+    if (errors.size() != before)
+        return false;
+    pack = std::move(parsed);
+    return true;
+}
+
+} // namespace Luminumbra::Client

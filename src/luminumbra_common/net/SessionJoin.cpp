@@ -312,7 +312,7 @@ bool SessionJoinHost::Challenge(Connection& connection, const SessionFrame& fram
             return refuse(SessionJoinRefusal::Protocol);
         if (!CheckSessionSignature(signature, request, context))
             return refuse(SessionJoinRefusal::Credential);
-        Admit(connection, request.identity);
+        Admit(connection, request.identity, request.character);
         return false;
     }
     SessionJoinRequest request;
@@ -332,7 +332,7 @@ bool SessionJoinHost::Challenge(Connection& connection, const SessionFrame& fram
     if (request.fingerprint != m_config.fingerprint)
         return refuse(SessionJoinRefusal::Incompatible);
     if (request.player == 0 && request.identity == SessionIdentity{}) {
-        Admit(connection, {});
+        Admit(connection, {}, request.character);
         return false;
     }
     // The player repeats its request until it sees the challenge. Unknown players get one too.
@@ -383,7 +383,9 @@ bool SessionJoinHost::Recognise(Connection& connection, SessionIdentity& identit
     return true;
 }
 
-void SessionJoinHost::Admit(Connection& connection, SessionIdentity identity) {
+void SessionJoinHost::Admit(Connection& connection,
+                            SessionIdentity identity,
+                            std::string character) {
     if (identity != SessionIdentity{} && Recognise(connection, identity))
         return;
     const auto& limits = m_config.limits;
@@ -413,10 +415,16 @@ void SessionJoinHost::Admit(Connection& connection, SessionIdentity identity) {
     Member member;
     member.salt = *salt;
     member.identity = identity;
+    member.character = std::move(character);
     member.issued = 1;
     member.reserve = limits.reserve_ticks;
     Attach(member, connection);
     m_members.emplace(m_nextPlayer++, std::move(member));
+}
+
+std::string_view SessionJoinHost::RequestedCharacter(std::uint64_t player) const {
+    const auto found = m_members.find(player);
+    return found == m_members.end() ? std::string_view{} : std::string_view{found->second.character};
 }
 
 void SessionJoinHost::Attach(Member& member, Connection& connection) {
@@ -958,8 +966,11 @@ SessionJoinClient::SessionJoinClient(std::shared_ptr<SessionLink> link,
         m_request.completed_hash = config.resume->completed_hash;
         m_hasWorld = m_completed != 0;
         m_entered = config.resume->entered;
-    } else if (config.identity) {
-        m_request.identity = PublicIdentity(*config.identity);
+    } else {
+        if (config.identity)
+            m_request.identity = PublicIdentity(*config.identity);
+        if (ValidSessionCharacter(config.character))
+            m_request.character = config.character;
     }
     if (m_link->IsPublicPlaintext() && !config.allow_public_plaintext)
         Fail(SessionJoinRefusal::Unprotected);

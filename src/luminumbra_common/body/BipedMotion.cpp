@@ -298,11 +298,12 @@ SweepFault BipedModules::Decide(const DecideInput& in, BodyState& proposed, Deci
     AdvanceFreeLook(memory.pose, control, allow_free);
     Turn(control, previous, cap, allow_free && (control.held & kHeldFreeLook), memory, out);
     const auto gait = previous.posture ? previous.posture + 1u : sprint ? 1u : 0u;
-    const int speed =
-        moving ? static_cast<int>(RoundDiv(
-                     tune.speeds[gait] * static_cast<std::int64_t>(mods.speed_ppm) * control.pace,
-                     65535LL * kRigUnit))
-               : 0;
+    const int top = stances.speeds_mm_s[std::min<std::size_t>(gait, 3)];
+    const int speed = moving ? static_cast<int>(RoundDiv(
+                                   (top ? top : tune.speeds[gait]) *
+                                       static_cast<std::int64_t>(mods.speed_ppm) * control.pace,
+                                   65535LL * kRigUnit))
+                             : 0;
     const auto wish = RotateYaw(RotationOf(previous.yaw + out.delta_yaw),
                                 Scale(axes, speed, std::max<std::int64_t>(magnitude, kAxisMax)));
     const Vec3i current{previous.velocity_mm_s[0], 0, previous.velocity_mm_s[2]};

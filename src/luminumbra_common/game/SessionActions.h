@@ -5,6 +5,7 @@
 #include "../world/PlayerAvatar.h"
 #include "../world/SessionAction.h"
 #include "GroundObjectBytes.h"
+#include "RaceBodies.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -46,6 +47,11 @@ public:
     // Before the session ticks or takes a checkpoint. All worlds need the same seeds. Without
     // them nothing can be planted.
     void SetSeeds(std::shared_ptr<const SessionSeeds> seeds);
+    // The races whose eye height an action starts from. Every world of a session needs the same
+    // table, as with the seeds. Without one every player reaches from today's 1.7 m.
+    void SetRaces(std::shared_ptr<const luminumbra::game::RaceBodies> races);
+    // The height above its feet from which a player of `character` acts.
+    [[nodiscard]] float EyeHeight(std::string_view character) const;
 
     // Once per tick, before its first Apply.
     void Begin();
@@ -78,6 +84,7 @@ public:
 
 private:
     std::shared_ptr<const SessionSeeds> m_seeds;
+    std::shared_ptr<const luminumbra::game::RaceBodies> m_races;
     std::map<std::uint64_t, Player> m_players;
     std::vector<SessionDeed> m_deeds;
 };

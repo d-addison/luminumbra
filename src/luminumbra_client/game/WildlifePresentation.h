@@ -9,6 +9,7 @@
 #include "app/WildlifeContacts.h"
 #include "app/WildlifeLibrary.h"
 #include "game/AntColony.h"
+#include "game/WildlifeFlight.h"
 #include "rendering/rhi/PlantDraw.h"
 
 #include <cstddef>
@@ -85,6 +86,9 @@ struct WildlifeMotion {
     bool airborne = false;
     float bank = 0.0f;
     float pitch = 0.0f;
+    // The take-off, flight and landing clips of a species that has them; `None` plays the
+    // idle and walk clips.
+    FlightPlayback flight;
     std::uint32_t pose_age = std::numeric_limits<std::uint32_t>::max(); // frames; max = never
 };
 

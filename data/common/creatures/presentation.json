@@ -86,7 +86,15 @@
       "scale": [1, 1, 1],
       "tint": [0.36, 0.46, 0.26],
       "coat": "fur",
-      "gait_speed": 1.3
+      "gait_speed": 1.3,
+      "own": {
+        "mesh": "grovestrider.lmesh",
+        "idle_clip": "grovestrider.idle.lanim",
+        "walk_clip": "grovestrider.walk.lanim",
+        "albedo": "grovestrider_albedo.ltex",
+        "normal": "grovestrider_normal.ltex",
+        "gait": "grovestrider.gait.json"
+      }
     },
     "lumen_moth": {
       "model": "grovestrider",

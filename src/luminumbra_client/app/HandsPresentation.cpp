@@ -92,7 +92,8 @@ std::vector<Audio::WorldSound> HandsPresentation::Update(world::GameSession& ses
 
 std::vector<HeldPart> HandsPresentation::Held(const world::GameSession& session,
                                               const std::optional<body::BodyKey>& own,
-                                              const Rendering::Camera& camera) const {
+                                              const Rendering::Camera& camera,
+                                              const std::optional<glm::dvec3>& own_hand) const {
     std::vector<HeldPart> held;
     for (const auto& item : session.BodyCustody()) {
         const auto& object = item.object;
@@ -108,8 +109,9 @@ std::vector<HeldPart> HandsPresentation::Held(const world::GameSession& session,
         if (own && object.parent == *own) {
             const float side = guard ? 0.0f : kBeside * (1.0f - std::max(0.0f, across) * 2.0f);
             const float up = guard ? -0.12f : -kBelow + 0.2f * std::abs(across);
-            part.position = glm::dvec3(camera.Position + camera.Front * kAhead +
-                                       camera.Right * side + camera.Up * up);
+            part.position = own_hand ? *own_hand
+                                     : glm::dvec3(camera.Position + camera.Front * kAhead +
+                                                  camera.Right * side + camera.Up * up);
             part.yaw = glm::radians(90.0f - camera.Yaw) - across * 0.35f * kPi;
         } else {
             part.position = Metres(object.pose.position_mm);

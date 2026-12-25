@@ -244,6 +244,9 @@ struct ServerWorldRunnerConfig {
     // world is cut to avatar_count: guests of an earlier host process have no membership.
     // Needs active regions. Unset, no session class is created.
     std::optional<Net::SessionJoinLimits> session_host;
+    // The race of the host's own avatars, a startable id of data/common/game/races.json. Empty
+    // or unknown gives the first startable race, or none where there is no table.
+    std::string host_character;
     // Boot only prepares an isolated world that RestoreSession replaces with the host's.
     bool joins_session = false;
     // What the players of a session can plant. Empty means the bundled species. The host and
@@ -413,6 +416,9 @@ public:
                        std::span<const luminumbra::body::BodyIntentV1> commands);
     // What the player carries and how its last action ended. Null before its first action.
     [[nodiscard]] const world::SessionHands* SessionActionState(std::uint64_t player) const;
+    // The race a session player was given, the same in every world of the session. Empty for
+    // an unknown player or a world without session players.
+    [[nodiscard]] std::string SessionCharacter(std::uint64_t player) const;
     // What all players did in the newest tick.
     [[nodiscard]] std::span<const world::SessionDeed> SessionDeeds() const;
     // Joining side: continues the host's world from its checkpoint. After false the runner

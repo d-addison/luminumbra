@@ -1328,7 +1328,13 @@ struct PlayerVerbs {
     Luminumbra::Rendering::Camera& camera;
     Luminumbra::Client::IAudioManager* audio;
     Luminumbra::world::GameSession& session;
+    // Where the action ray starts: the settled eye of the own body, as the host works it out,
+    // and else the camera. The camera is smoothed on its way there.
+    std::optional<glm::vec3> ray = {};
 
+    [[nodiscard]] glm::vec3 Eye() const {
+        return ray ? *ray : glm::vec3(camera.Position);
+    }
     [[nodiscard]] bool Down(int key) const {
         return router.GameplayKeyAllowed(key) && glfwGetKey(window, key) == GLFW_PRESS;
     }
@@ -1583,8 +1589,7 @@ static void HandleTerraformVerbs(const PlayerVerbs& verbs) {
         return;
     // Aim where the player looks: a point ~5 m down the camera ray.
     constexpr float kReach = 5.0f, kRadius = 3.0f;
-    const glm::vec3 aim =
-        glm::vec3(verbs.camera.Position) + glm::normalize(verbs.camera.Front) * kReach;
+    const glm::vec3 aim = verbs.Eye() + glm::normalize(verbs.camera.Front) * kReach;
     const int n = world->EditTerrainVoxel(
         Luminumbra::Vec3(aim.x, aim.y, aim.z), kRadius, fill, verbs.session.GetPhysicsSystem());
     const float height = world->GetTerrainHeightAt(aim.x, aim.z);
@@ -1683,7 +1688,7 @@ static bool HandlePropVerbs(
     const App::PropGroundHeight ground = [world](double x, double z) {
         return world->GetTerrainHeightAt(static_cast<float>(x), static_cast<float>(z));
     };
-    const glm::dvec3 eye(verbs.camera.Position);
+    const glm::dvec3 eye(verbs.Eye());
     const glm::dvec3 front(verbs.camera.Front);
     const auto held = props->HeldBy(body);
     const auto sight =
@@ -1736,10 +1741,10 @@ static bool HandleContainerVerbs(const PlayerVerbs& verbs,
     const bool use = verbs.Pressed(IA::Interact, edges.containerUse);
     if (verbs.Pressed(IA::PutAway, edges.putAway))
         game.containerScreen.PutAway(hands, now);
-    const auto* seen = busy ? nullptr
-                            : App::ContainerInSight(hands,
-                                                    glm::dvec3(verbs.camera.Position),
-                                                    glm::dvec3(verbs.camera.Front));
+    const auto* seen =
+        busy
+            ? nullptr
+            : App::ContainerInSight(hands, glm::dvec3(verbs.Eye()), glm::dvec3(verbs.camera.Front));
     if (!seen)
         return false;
     game.usePrompt = App::ContainerPrompt(
@@ -1813,7 +1818,7 @@ static void HandleVisitVerbs(const PlayerVerbs& verbs,
                 species[static_cast<std::size_t>(hud.game->farmSelectedSpecies) % species.size()]
                     .id;
         }
-        const glm::vec3 eye(verbs.camera.Position);
+        const glm::vec3 eye = verbs.Eye();
         (void)visit.Act(kind, eye, verbs.camera.Front, planted);
     };
     const auto ask = [&](IA key, bool& previous, Kind kind) {
@@ -1830,7 +1835,7 @@ static void HandleVisitVerbs(const PlayerVerbs& verbs,
         const auto aimed = Luminumbra::Client::AimVisitAction(Kind::Water,
                                                               *world,
                                                               verbs.session.GetGroundObjects(),
-                                                              glm::vec3(verbs.camera.Position),
+                                                              verbs.Eye(),
                                                               verbs.camera.Front,
                                                               {},
                                                               nullptr);
@@ -1894,12 +1899,15 @@ static void ShowVisitAnswers(const PlayerVerbs& verbs,
     }
 }
 
+static const std::optional<glm::vec3> kNoRayOrigin;
+
 static void HandlePlayerVerbs(ClientAppContext& g_app,
                               GLFWwindow* window,
                               GameState currentState,
                               const RuntimeScenarioConfig& scenario_config,
                               const std::filesystem::path& root_dir,
                               const Luminumbra::Client::LocalBodyHost* player,
+                              const std::optional<glm::vec3>& rayOrigin,
                               Luminumbra::Rendering::Camera* g_camera,
                               Luminumbra::Client::IAudioManager* audioManager,
                               Luminumbra::world::GameSession* gameSession,
@@ -1918,7 +1926,7 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
         return;
     }
     const PlayerVerbs verbs{
-        g_app, window, inputRouter, *player, *g_camera, audioManager, *gameSession};
+        g_app, window, inputRouter, *player, *g_camera, audioManager, *gameSession, rayOrigin};
     const auto container_hands =
         Luminumbra::Client::App::LocalContainerHands(*gameSession, visit, ui);
     if (ui)
@@ -2831,7 +2839,16 @@ int main(int argc, char* argv[]) {
         argc, argv, g_app.capture.timelapse_frames, hearth_error);
     if (!capture_hearth)
         return refuse_verdict_run(hearth_error);
-    g_app.hud.game->hearthCapture.Configure(*capture_hearth);
+    g_app.hud.game->playerRace.LoadLogged(root_dir);
+    // A capture is drawn the same on every machine, whatever this player chose.
+    if (g_app.capture.timelapse_frames == 0)
+        g_app.hud.game->playerRace.LoadChoiceLogged();
+    g_app.hud.game->playerRace.LoadModelsLogged(root_dir, g_app.hud.game->characters);
+    {
+        auto hearth = *capture_hearth;
+        hearth.eye_height = g_app.hud.game->playerRace.HearthEyeHeight(hearth.eye_height);
+        g_app.hud.game->hearthCapture.Configure(hearth);
+    }
     if (capture_hearth->enabled)
         g_app.capture.timelapse_settle_frames =
             std::max(g_app.capture.timelapse_settle_frames,
@@ -3628,6 +3645,7 @@ int main(int argc, char* argv[]) {
             std::vector<Luminumbra::Rendering::RenderPipeline::SkinnedTextureFiles> sets;
             for (const auto& model : table.models)
                 sets.push_back({root_dir / model.albedo, root_dir / model.normal});
+            g_app.hud.game->characters.AppendTextureSets(sets);
             if (!renderPipeline.load_skinned_texture_sets(sets))
                 LUMINUMBRA_CORE_ERROR("Some animals will be untextured");
         }
@@ -5120,7 +5138,8 @@ int main(int argc, char* argv[]) {
     const auto showHeld = [&] {
         const auto own =
             g_localPlayer->Walking() ? std::optional(g_localPlayer->State().key) : std::nullopt;
-        heldDraws.Update(hands.Held(*gameSession, own, *g_camera), kitGround);
+        heldDraws.Update(hands.Held(*gameSession, own, *g_camera, g_app.hud.game->ownBody.Hand()),
+                         kitGround);
         heldDraws.Lay(gameSession->GetGroundObjects(), g_camera->Position, kitGround);
     };
     widgetServices["assets.kits"] = kitBrowser.Widget(worldAvailable);
@@ -5800,6 +5819,24 @@ int main(int argc, char* argv[]) {
         host.OnFocus(inputCallbackBindings.window_focused);
         host.ApplyKeyBindings(g_systemConfig); // user.controls.* (rebindable)
     };
+    // The body that the player's own race draws for itself, in its own world and in a visited one.
+    const auto present_own_body = [&](float seconds) {
+        if (!g_localPlayer)
+            return;
+        const auto* physics = gameSession->GetPhysicsSystem();
+        g_app.hud.game->ownBody.Present(
+            gameSession.scene(),
+            renderPipeline,
+            g_app.hud.game->characters,
+            g_app.hud.game->playerRace.id(),
+            *g_localPlayer,
+            seconds,
+            physics && Luminumbra::Client::OwnBody::WallAhead(
+                           *physics,
+                           g_localPlayer->State(),
+                           luminumbra::game::WallProbeOf(g_app.hud.game->playerRace.Body(),
+                                                         g_localPlayer->State().posture)));
+    };
     // A return to the host can bring another body, so this also replaces a player view.
     const auto follow_visiting_player = [&] {
         if (g_localPlayer) {
@@ -5808,8 +5845,12 @@ int main(int argc, char* argv[]) {
             release_player_controller();
         }
         std::string error; // No body yet: the next frame asks again.
-        g_localPlayer =
-            LocalBodySession::CreateRemote(*gameSession, *g_camera, *together->body(), error);
+        // The host decides the race of a guest, whatever it asked for.
+        if (together->world() && together->body()->Body())
+            g_app.hud.game->playerRace.Grant(
+                together->Character(together->body()->Body()->ledger.state().key.id));
+        g_localPlayer = LocalBodySession::CreateRemote(
+            *gameSession, *g_camera, *together->body(), error, g_app.hud.game->playerRace.Body());
         if (g_localPlayer)
             bind_local_player();
     };
@@ -5852,7 +5893,8 @@ int main(int argc, char* argv[]) {
                     : std::nullopt,
                 scenario_config.active() || benchmark_v4 ? LocalBodySession::Mode::Parked
                                                          : LocalBodySession::Mode::Live,
-                playerError);
+                playerError,
+                g_app.hud.game->playerRace.Body());
             if (g_localPlayer) {
                 bind_local_player();
             } else {
@@ -6393,6 +6435,7 @@ int main(int argc, char* argv[]) {
         prepare_world_entry();
         renderPipeline.cancel_waterfall_adoption();
         release_player_controller();
+        g_app.hud.game->playerRace.Grant({});
         together->DropBody();
         together->others.Forget();
         g_app.propDraws.Clear();
@@ -6503,6 +6546,7 @@ int main(int argc, char* argv[]) {
         config.own_directory = gameSession->GetSaveRootPath();
         config.directory = config.own_directory / "multiplayer";
         config.before_release = release_visited_world;
+        config.character = g_app.hud.game->playerRace.id();
         together = std::make_unique<Luminumbra::Client::VisitClient>(
             std::move(config),
             serverBrowser,
@@ -7382,7 +7426,31 @@ int main(int argc, char* argv[]) {
                     follow_visiting_player();
                     if (g_localPlayer)
                         g_localPlayer->Present(deltaTime);
+                    present_own_body(deltaTime);
                     const auto* own = together->body()->Body();
+                    g_app.hud.game->visitors.Use(&g_app.hud.game->characters,
+                                                 g_app.hud.game->playerRace.id());
+                    // Each player is drawn as the race that the host gave it.
+                    for (const auto& entry : gameSession->BodyRoster().entries())
+                        if (const auto race = together->Character(entry.ledger.state().key.id);
+                            !race.empty())
+                            g_app.hud.game->visitors.SetRace(entry.ledger.state().key, race);
+                    together->others.UseFigures(&g_app.hud.game->visitors);
+                    // Each model asks for the wall pull with the probe of its own race and stance.
+                    together->others.UseWallProbe([physics = gameSession->GetPhysicsSystem(),
+                                                   visitors = &g_app.hud.game->visitors,
+                                                   table = &g_app.hud.game->playerRace.Table()](
+                                                      const luminumbra::body::BodyKey& key,
+                                                      const glm::vec3& feet,
+                                                      const glm::quat& turn,
+                                                      std::size_t posture) {
+                        return physics && Luminumbra::Client::OwnBody::WallAheadOf(
+                                              *physics,
+                                              feet,
+                                              turn * glm::vec3(0.0f, 0.0f, 1.0f),
+                                              luminumbra::game::WallProbeOf(
+                                                  table->Find(visitors->RaceOf(key)), posture));
+                    });
                     together->others.Update(
                         gameSession.scene(),
                         gameSession->BodyRoster(),
@@ -7766,6 +7834,7 @@ int main(int argc, char* argv[]) {
                             scenario_drive == ScenarioRunner::InGameDrive::kFallThrough &&
                             !g_app.capture.timelapse_moon && g_app.capture.timelapse_frames <= 0)
                             g_localPlayer->Present(deltaTime);
+                        present_own_body(deltaTime);
                         developerConsole.ReportSessionResults(gameSession->TakeCommandResults());
                         Luminumbra::Client::PollSessionFault(
                             *gameSession, [&] { glfwSetWindowShouldClose(window, GLFW_TRUE); });
@@ -9362,6 +9431,7 @@ int main(int argc, char* argv[]) {
                                       scenario_config,
                                       root_dir,
                                       g_localPlayer ? &g_localPlayer->Host() : nullptr,
+                                      g_localPlayer ? g_localPlayer->RayOrigin() : kNoRayOrigin,
                                       g_camera.get(),
                                       audioManager.get(),
                                       gameSession.get(),

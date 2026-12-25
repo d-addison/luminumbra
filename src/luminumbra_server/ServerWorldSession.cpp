@@ -89,6 +89,17 @@ bool ServerWorldRunner::PrepareSession() {
         m_bootError = "Session player state refused";
         return false;
     }
+    {
+        // Every player's eye, and so where its actions start, comes from this table.
+        std::vector<std::string> problems;
+        auto races =
+            luminumbra::game::LoadRaceBodies(std::filesystem::path(m_config.root_path), problems);
+        // Peers with another table would drift apart, so the checkpoint fingerprint names it.
+        m_session->SetGameTablesDigest(races->Digest());
+        m_parts->players.SetRaces(std::move(races));
+        for (const auto& problem : problems)
+            LUMINUMBRA_CORE_ERROR("Race bodies: {}", problem);
+    }
     if (m_config.joins_session)
         m_sessionFingerprint = world::RuntimeCheckpoint::Fingerprint(*m_session);
     return true;
@@ -109,6 +120,7 @@ bool ServerWorldRunner::OpenHostSession() {
         return false;
     if (returning && !m_parts->players.AdoptSaved(*m_session, m_avatars, record, m_bootError))
         return false;
+    m_parts->players.SetHostCharacter(m_config.host_character);
     if (!returning && !m_parts->players.AdoptHost(*m_session, m_avatars, own)) {
         m_bootError = "The world does not hold the avatars of the session host";
         return false;
@@ -316,6 +328,11 @@ ServerWorldRunner::EncodeSessionInput(const world::SessionAction& action,
 
 const world::SessionHands* ServerWorldRunner::SessionActionState(std::uint64_t player) const {
     return m_parts ? m_parts->players.actions().Find(player) : nullptr;
+}
+
+std::string ServerWorldRunner::SessionCharacter(std::uint64_t player) const {
+    const auto* entry = m_parts ? m_parts->players.roster().Find(player) : nullptr;
+    return entry ? entry->character : std::string{};
 }
 
 std::span<const world::SessionDeed> ServerWorldRunner::SessionDeeds() const {

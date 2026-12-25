@@ -1,0 +1,58 @@
+#pragma once
+
+// What a model of a player has to offer, so that other players can be drawn with one instead of
+// boxes. The game supplies the models; this only says how they are asked for and posed.
+
+#include "luminumbra_common/animation/AnimationRuntime.h"
+#include "luminumbra_common/body/BodyState.h"
+
+#include <cstdint>
+#include <string>
+
+namespace Luminumbra::Client::App {
+
+// How one player moves in one frame, read from the body.
+struct FigureMotion {
+    float speed = 0.0f; // metres per second along the ground
+    bool crouched = false;
+    bool lying = false; // prone, or swimming
+    bool holding = false;
+    bool wall_ahead = false; // a wall is close ahead
+    float pitch = 0.0f;      // radians, where the head looks, up is positive
+};
+
+// The clips one player is blending between. The model reads and writes it; it keeps no
+// player of its own.
+struct FigurePlay {
+    int clip = -1;
+    int from = -1;          // the clip being left, while `blend` is below one
+    float time = 0.0f;      // seconds into `clip`
+    float from_time = 0.0f; // seconds into `from`
+    float blend = 1.0f;
+};
+
+class PlayerFigure {
+public:
+    virtual ~PlayerFigure() = default;
+    // Where the skinned mesh is, and the texture set it samples.
+    [[nodiscard]] virtual const std::string& mesh() const = 0;
+    [[nodiscard]] virtual std::int32_t textureSet() const = 0;
+    [[nodiscard]] virtual const luminumbra::animation::Skeleton& skeleton() const = 0;
+    // The drawn size against the model's own.
+    [[nodiscard]] virtual float scale() const = 0;
+    // The pose after `seconds` more of this motion.
+    virtual void Pose(const FigureMotion& motion,
+                      float seconds,
+                      FigurePlay& play,
+                      luminumbra::animation::Pose& out) const = 0;
+};
+
+class PlayerFigureSource {
+public:
+    virtual ~PlayerFigureSource() = default;
+    // The model to draw `key` with, or null for a box figure. The answer may change.
+    [[nodiscard]] virtual const PlayerFigure*
+    FigureFor(const luminumbra::body::BodyKey& key) const = 0;
+};
+
+} // namespace Luminumbra::Client::App

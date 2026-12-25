@@ -143,6 +143,7 @@ void SessionVisit::TakeOpened(Clock::time_point now) {
     config.stall_polls = kStallPolls;
     config.ticks_per_poll = 4;
     config.identity = m_identity;
+    config.character = m_character;
     const Net::SecretWiper wiper(config.identity);
     if (!m_guest->Connect(m_link, std::move(config)))
         return Fail(VisitFailure::Local, m_guest->error());
