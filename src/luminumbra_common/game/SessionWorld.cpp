@@ -243,12 +243,24 @@ bool SessionPlayers::Change(GameSession& session,
         return false;
     std::vector<std::pair<std::uint64_t, Vec3>> departed;
     std::vector<std::pair<std::uint64_t, Vec3>> gone;
+    // In the hands of those whose place expired. Whoever leaves by choice lets go of theirs.
+    std::vector<std::pair<std::uint64_t, Luminumbra::world::GroundObject>> held;
     for (const auto& event : record.events) {
         const auto* entry = m_roster.Find(event.player);
         if (event.kind == Net::SessionEventKind::Depart && entry &&
             entry->avatar < avatars.size()) {
             departed.emplace_back(event.player, avatars[entry->avatar].position);
             gone.emplace_back(entry->body.id, avatars[entry->avatar].position);
+            // A body found in a save has no epoch: its player had no place any more.
+            if (!entry->suspended && entry->epoch != 0)
+                continue;
+            for (const auto& item : session.BodyCustody())
+                if (item.object.parent == entry->body && item.retained)
+                    held.emplace_back(entry->body.id, *item.retained);
+            if (const auto* hands = m_actions.Find(event.player))
+                for (const auto& item : hands->items)
+                    if (item)
+                        held.emplace_back(entry->body.id, *item);
         }
     }
     std::vector<World::PlayerAvatar> projected;
@@ -265,6 +277,9 @@ bool SessionPlayers::Change(GameSession& session,
     m_roster = std::move(next);
     for (const auto& [player, position] : departed)
         m_actions.Depart(session, player, position);
+    if (auto* const packs = session.Packs())
+        for (const auto& [body, item] : held)
+            packs->Collect(body, item);
     for (const auto& [body, position] : gone) {
         if (auto* const props = session.Props())
             props->Drop(body);

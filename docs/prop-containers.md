@@ -201,6 +201,8 @@ the player gives it up by leaving the session, the whole pack stands where the b
 was, as one `dropped_pack` container. Anybody can open it. It is not solid, does
 not decay, and goes once it is empty and closed. When the world cannot hold another
 container, the record of the pack stays in the save and an error names the body.
+What was in the hand joins the pack when the place expires. Without room, or when the
+player left by choice, it lies on the ground and decays like anything else there.
 
 The page shows a chest on the left and the pack and hand on the right. A click
 brings a place to the other side, and a drag names the place it goes to. Every

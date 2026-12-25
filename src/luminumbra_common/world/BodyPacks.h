@@ -77,6 +77,9 @@ public:
     // Inside a tick, before the bodies step. What goes into the hand lies at the feet until the
     // hand closes around it; what is stowed leaves the hand in the same step.
     SessionActionResult Use(const luminumbra::body::BodyKey& body, const PackRequest& request);
+    // For a body that is gone: what it held joins its pack, so that it does not decay. An item
+    // that does not fit, or keeps something of its own, stays on the ground.
+    void Collect(std::uint64_t body, const GroundObject& held);
     // For a body that leaves for good: moves everything into one container on the ground (see
     // WorldContainers::LeavePack). When the world cannot hold that, the record keeps it all.
     void PutDown(std::uint64_t body, const Vec3& position);

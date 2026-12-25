@@ -238,6 +238,45 @@ TEST_F(BodyPacksTest, ALostLinkKeepsThePackAndLeavingPutsItDownWhole) {
     EXPECT_EQ(Everything(*session), before);
 }
 
+TEST_F(BodyPacksTest, TheHandJoinsTheLeftPackOnlyWhenThePlaceExpires) {
+    const auto log = ContainerItemTag("log");
+    ASSERT_NO_FATAL_FAILURE(Give(1, 2, "log", 1));
+    ASSERT_NO_FATAL_FAILURE(Give(2, 2, "log", 1));
+    ASSERT_EQ(Do(1, {PackAct::Hold, 2, 0, log}), Result::Done);
+    ASSERT_EQ(Do(2, {PackAct::Hold, 2, 0, log}), Result::Done);
+    ASSERT_NE(Held(1), nullptr);
+    ASSERT_NE(Held(2), nullptr);
+    const auto before = Everything(*session);
+    ASSERT_TRUE(Tick({{SessionEventKind::Suspend, 1, 1, {}}}));
+    ASSERT_NE(Held(1), nullptr) << "kept with the place";
+    ASSERT_TRUE(Tick({{SessionEventKind::Depart, 1, 1, {}}}));
+    EXPECT_TRUE(session->GetGroundObjects().objects().empty());
+    ASSERT_EQ(Left(*session).size(), 1u) << "also when the pack was empty";
+    EXPECT_EQ(Left(*session)[0]->store.slots[0].item_id, "log");
+    EXPECT_EQ(Left(*session)[0]->store.slots[0].count, 1u);
+    EXPECT_EQ(Everything(*session), before);
+
+    ASSERT_TRUE(Tick({{SessionEventKind::Depart, 2, 1, {}}}));
+    EXPECT_EQ(session->GetGroundObjects().objects().size(), 1u) << "left by choice";
+    EXPECT_EQ(Left(*session).size(), 1u);
+    EXPECT_EQ(Everything(*session), before);
+}
+
+TEST_F(BodyPacksTest, WhatFindsNoRoomInTheLeftPackLiesOnTheGround) {
+    ASSERT_NO_FATAL_FAILURE(Give(1, 0, "log", 1));
+    ASSERT_EQ(Do(1, {PackAct::Hold, 0, 0, ContainerItemTag("log")}), Result::Done);
+    ASSERT_NE(Held(1), nullptr);
+    const auto stack = Shipped()->FindByContainerId("stone")->stack;
+    for (std::size_t slot = 0; slot < BodyPacks::kPlaces; ++slot)
+        ASSERT_NO_FATAL_FAILURE(Give(1, slot, "stone", stack));
+    const auto before = Everything(*session);
+    ASSERT_TRUE(Tick({{SessionEventKind::Suspend, 1, 1, {}}}));
+    ASSERT_TRUE(Tick({{SessionEventKind::Depart, 1, 1, {}}}));
+    EXPECT_EQ(session->GetGroundObjects().objects().size(), 1u);
+    EXPECT_EQ(Left(*session).size(), 1u);
+    EXPECT_EQ(Everything(*session), before);
+}
+
 TEST_F(BodyPacksTest, ALeftPackGoesOnceItIsEmptyAndClosed) {
     ASSERT_NO_FATAL_FAILURE(Give(1, 0, "log", 3));
     const auto before = Everything(*session);

@@ -265,6 +265,23 @@ Result BodyPacks::Hold(const body::BodyKey& key, std::uint32_t slot) {
     return Result::Done;
 }
 
+void BodyPacks::Collect(std::uint64_t body, const GroundObject& held) {
+    const auto* items = m_session ? m_session->Items() : nullptr;
+    const auto* item = items ? items->FindByType(held.type) : nullptr;
+    if (!item || held.payload != 0 || item->payload != 0 ||
+        Containers::RoomFor(Context(*items), Of(body), item->container_id, 1) == 0)
+        return;
+    // The ground may have refused it. Then this is the only one.
+    auto spent = held;
+    if (m_session->GetGroundObjects().find(held.id)) {
+        const auto taken = m_session->TakeGroundObject(held.id);
+        if (!taken)
+            return;
+        spent = *taken;
+    }
+    Insert(body, item->container_id, spent);
+}
+
 void BodyPacks::PutDown(std::uint64_t body, const Vec3& position) {
     const auto pack = Of(body);
     if (!m_session || std::ranges::all_of(pack.slots, &ItemStack::empty))
