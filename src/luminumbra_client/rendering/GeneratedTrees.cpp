@@ -682,10 +682,10 @@ GeneratedTreeTexture Pack(const Layer& source) {
 // Sprays per mesh level. A coarser level keeps the first sprays of the finer one and enlarges
 // them, so the leaf area, and with it the colour and light of a far bush, stays the same.
 constexpr std::array<std::size_t, kBushMeshLevels> kBushSprays{72, 28, 18};
-constexpr float kBushSpray = .50f;
+constexpr float kBushSpray = .52f;
 // Share of the scattered box that the leaves fill sideways. The box is more than twice as wide
 // as it is tall, and leaves spread over all of it lie on the ground like a mat.
-constexpr float kBushWidth = .72f;
+constexpr float kBushWidth = .76f;
 
 // One rounded mass of leaves. A bush is a few of them grown together, so its outline has
 // shoulders and dents, not the clipped dome of a hedge.
@@ -734,8 +734,14 @@ Spray BushSpray(const glm::vec3& middle,
     for (std::size_t k = 0; k < corner.size(); ++k) {
         const auto& c = corner[k];
         spray.position[k] = middle + (y * c.y + x * c.x + facing * c.z) * size;
-        spray.normal[k] = glm::normalize(glm::normalize(spray.position[k] - heart) + facing * .35f +
-                                         kUp * glm::mix(.27f, .46f, height));
+        auto normal = glm::normalize(spray.position[k] - heart) + facing * .35f +
+                      kUp * glm::mix(.27f, .46f, height);
+        // Below a shoulder a rounded mass faces the soil. Leaves there still turn to the sky, so
+        // the normal levels off smoothly before it points down into the dark.
+        const float least = .25f;
+        normal.y =
+            .5f * (normal.y + least + dm::Sqrt((normal.y - least) * (normal.y - least) + .04f));
+        spray.normal[k] = glm::normalize(normal);
     }
     return spray;
 }
@@ -753,13 +759,13 @@ std::array<MeshPayload, kBushMeshLevels> GenerateBush(std::span<const BushLobe> 
     auto rng = Rng::seeded(kBushStream, seed);
     const float floor = std::min(lo.y, 0.f);
     const float tall = hi.y - std::max(lo.y, 0.f);
-    const float wide = .5f * kBushWidth * rng.next_range(.86f, 1.f);
-    const float deep = .5f * kBushWidth * rng.next_range(.86f, 1.f);
+    const float wide = .5f * kBushWidth * rng.next_range(.94f, 1.f);
+    const float deep = .5f * kBushWidth * rng.next_range(.94f, 1.f);
     const glm::vec3 half(wide * (hi.x - lo.x), .62f * tall, deep * (hi.z - lo.z));
     const glm::vec3 heart((lo.x + hi.x) * .5f, hi.y - half.y, (lo.z + hi.z) * .5f);
 
     // A core that closes every side, and smaller masses around it at uneven heights.
-    std::vector<BushMass> masses{{heart - glm::vec3(0, half.y * .10f, 0), half * .70f}};
+    std::vector<BushMass> masses{{heart - glm::vec3(0, half.y * .10f, 0), half * .86f}};
     const std::size_t shoulders = 3 + seed % 3;
     const float first = rng.next_range(0.f, 6.2831853f);
     for (std::size_t i = 0; i < shoulders; ++i) {
@@ -776,12 +782,23 @@ std::array<MeshPayload, kBushMeshLevels> GenerateBush(std::span<const BushLobe> 
     std::vector<Spray> sprays;
     sprays.reserve(kBushSprays[0]);
     for (std::size_t i = 0; i < kBushSprays[0]; ++i) {
-        // Every prefix of this sequence covers the whole body evenly. The two steps must be
-        // unrelated: the golden angle with the golden ratio puts all sprays on one thin spiral.
-        const float turn =
-            static_cast<float>(i) * (.7548777f * 6.2831853f) + rng.next_range(-.3f, .3f);
+        // Rings of six, one spray in each sixth of the turn, in the skirt or in the crown. A
+        // coarse level keeps only the first rings, so those must already close every side.
+        constexpr std::array sixths{0, 3, 1, 4, 2, 5};
+        constexpr std::array crown{false, true, true, false};
+        const std::size_t ring = i / sixths.size();
+        // The first rings stay in their sixths, the crown staggered over the gaps of the skirt.
+        // Later rings fill what is left.
+        const float stray = ring < 3 ? .12f : .35f;
+        const float stagger = ring == 0 ? -.2f : ring == 1 ? .2f : 0.f;
+        const float turn = 6.2831853f / 6 *
+                           (static_cast<float>(sixths[i % sixths.size()]) + .5f + stagger +
+                            rng.next_range(-stray, stray));
         const float part = (static_cast<float>(i) + .5f) * .5698403f;
-        const float rise = -.48f + 1.46f * (part - std::floor(part));
+        const float level = part - std::floor(part);
+        const float rise = crown[ring % crown.size()]
+                               ? glm::mix(.27f, .98f, level)
+                               : glm::mix(-.48f, ring < 3 ? .08f : .27f, level);
         const float flat = dm::Sqrt(std::max(0.f, 1 - rise * rise));
         const glm::vec3 round(dm::Cos(turn) * flat, rise, dm::Sin(turn) * flat);
         float swell = 0;
@@ -792,10 +809,15 @@ std::array<MeshPayload, kBushMeshLevels> GenerateBush(std::span<const BushLobe> 
                 swell = std::max(swell, glm::dot(round, to) / dm::Sqrt(reach));
         }
         // Some sprays stand clear of the body and break its edge.
-        const bool loose = i % 6 == 3;
+        const bool loose = ring >= 3 && i % 5 == 1 && rise < .87f;
+        // A shell of leaves alone can be seen through where two masses part. This ring stands
+        // inside it and closes the view.
+        const bool inner = ring == 2;
         const auto way = round * half;
         const auto [reach, mass] = BushReach(masses, heart, way);
-        const float depth = loose ? rng.next_range(1.06f, 1.22f) : rng.next_range(.86f, .98f);
+        const float depth = inner   ? rng.next_range(.45f, .62f)
+                            : loose ? rng.next_range(1.06f, 1.18f)
+                                    : rng.next_range(.82f, .98f);
         const auto middle = heart + way * (reach * depth + .06f * swell);
         const auto& body = masses[mass];
         sprays.push_back(BushSpray(middle,
