@@ -17,6 +17,7 @@
 #include "app/GaitRig.h"
 #include "app/PlaceMotes.h"
 #include "app/PlaceNotice.h"
+#include "app/ProfileFlyGround.h"
 #include "app/PropDraws.h"
 #include "app/VisitedAnimals.h"
 #include "app/WildlifeContacts.h"
@@ -335,9 +336,10 @@ struct ProfileFlyState {
     double start = 0.0;
     // Measurement window: the first driven frame through the frame that closes the window.
     // Slow frames inside it are logged without the general slow-frame cap.
-    bool completed = false;        // elapsed passed the requested duration
-    double elapsed = 0.0;          // seconds since start at the last driven frame
-    std::uint64_t frames = 0;      // frames attributed inside the window
+    bool completed = false;   // elapsed passed the requested duration
+    double elapsed = 0.0;     // seconds since start at the last driven frame
+    std::uint64_t frames = 0; // frames attributed inside the window
+    ProfileFlyGround ground;
     std::uint64_t slow_frames = 0; // SLOWFRAME records logged inside the window
 };
 

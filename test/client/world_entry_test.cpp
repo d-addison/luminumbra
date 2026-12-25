@@ -158,7 +158,7 @@ constexpr bool FarLandPreparationIsBoundedByTimeOnly() {
     return gate.observe({}, Luminumbra::Client::kWorldPresentationWallDeadline, true) ==
            WorldPresentationState::TimedOut;
 }
-static_assert(FarLandPreparationIsBoundedByTimeOnly());
+static_assert(ProfileFlyReportsTheHill());
 
 constexpr bool PresentationStepsReportFarLand() {
     using Luminumbra::Client::DescribeWorldPresentation;

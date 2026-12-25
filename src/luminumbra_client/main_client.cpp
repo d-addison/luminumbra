@@ -9876,6 +9876,11 @@ int main(int argc, char* argv[]) {
                     "water_failures={} water_ms={:.1f} | "
                     "far_requested={} far_effective={} far_refusal={} "
                     "far_suppressed={} far_submission_refusal={} far_settled={}",
+            // One height lookup, during the flight only.
+            if (profile_fly_frame && g_camera && gameSession && gameSession->GetWorldSystem())
+                g_app.profileFly.ground.observe(g_camera->Position.y,
+                                                gameSession->GetWorldSystem()->GetTerrainHeightAt(
+                                                    g_camera->Position.x, g_camera->Position.z));
                     _wallMs,
                     1000.0 / _wallMs,
                     rb_sim_ms,
@@ -10056,6 +10061,12 @@ int main(int argc, char* argv[]) {
                 std::chrono::duration<double, std::milli>(g_rb_before_swap - g_rb_frame_start)
                     .count();
             const double present_ms =
+                    const auto& ground = g_app.profileFly.ground;
+                    LUMINUMBRA_CORE_WARN(
+                        "  profile-fly-ground: camera_y={:.2f} ground_y={:.2f} underground={}",
+                        ground.camera_y,
+                        ground.ground_y,
+                        ground.is_underground() ? 1 : 0);
                 std::chrono::duration<double, std::milli>(rb_now - g_rb_before_swap).count();
             auto& rb_prev_end = g_app.benchmark.previousFrameEnd;
             double wall_ms = 0.0;
@@ -10901,7 +10912,7 @@ int main(int argc, char* argv[]) {
         exit_code = 1;
     // Completion record for validate-moving-hitch.ps1: slow_frames counts the
     // profile-fly lines above, so a parser can prove it saw the whole window.
-    if (g_app.profileFly.initialized)
+    if (g_app.profileFly.initialized) {
         LUMINUMBRA_CORE_INFO("PROFILEFLY end frames={} slow_frames={} elapsed={:.3f} completed={}",
                              g_app.profileFly.frames,
                              g_app.profileFly.slow_frames,
@@ -10924,6 +10935,10 @@ int main(int argc, char* argv[]) {
     std::vector<std::string> shutdown_milestones;
     const bool incremental_shutdown_record = scenario_config.hang_watchdog_seconds > 0;
     auto mark_shutdown = [&](const std::string& milestone) {
+        LUMINUMBRA_CORE_INFO("PROFILEFLY ground underground_frames={} deepest={:.2f}",
+                             g_app.profileFly.ground.underground,
+                             g_app.profileFly.ground.deepest);
+    }
         shutdown_milestones.push_back(milestone);
         MainLoopHeartbeat().fetch_add(1, std::memory_order_relaxed);
         // With the hang watchdog armed, shutdown.json is rewritten after every stage
