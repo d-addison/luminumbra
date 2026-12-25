@@ -2,6 +2,7 @@
 // dead and the ant trail, plus the promise that none of it writes simulation state.
 
 #include "../support/UniqueTempPath.h"
+#include "../support/OptionalValue.h"
 #include "game/AntColony.h"
 #include "game/WildlifeFlight.h"
 #include "game/WildlifePresentation.h"
@@ -973,16 +974,16 @@ TEST(WildlifeOwnText, NamesEveryProblem) {
     const auto row =
         std::ranges::find(parsed.species, std::string(kOwnSpecies), &WildlifeSpecies::id);
     ASSERT_TRUE(row->own);
-    EXPECT_EQ(row->own->clips.size(), 6u);
-    EXPECT_EQ(row->own->scale, Vec3(0.5f));
-    EXPECT_EQ(row->own->orm, "") << "a surface map is optional";
+    EXPECT_EQ(Luminumbra::TestSupport::Value(row->own).clips.size(), 6u);
+    EXPECT_EQ(Luminumbra::TestSupport::Value(row->own).scale, Vec3(0.5f));
+    EXPECT_EQ(Luminumbra::TestSupport::Value(row->own).orm, "") << "a surface map is optional";
     auto surfaced = TableWithOwn(true);
     surfaced["species"][kOwnSpecies]["own"]["orm"] = "own_orm.ktx2";
     WildlifeTable with_orm;
     ASSERT_TRUE(ParseWildlifeTable(surfaced.dump(), with_orm, errors)) << Joined(errors);
     const auto mapped =
         std::ranges::find(with_orm.species, std::string(kOwnSpecies), &WildlifeSpecies::id);
-    EXPECT_EQ(mapped->own->orm, "own_orm.ktx2");
+    EXPECT_EQ(Luminumbra::TestSupport::Value(mapped->own).orm, "own_orm.ktx2");
     EXPECT_EQ(row->own_model, static_cast<std::size_t>(-1)) << "parsing installs nothing";
 
     refuses([](auto& own) { own["mesh"] = "../own.lmesh"; }, "'mesh' must be a file name");

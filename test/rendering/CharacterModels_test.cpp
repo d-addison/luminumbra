@@ -2,6 +2,7 @@
 // pack file may say, and a real compiled kit admitted as a figure.
 
 #include "../support/UniqueTempPath.h"
+#include "../support/OptionalValue.h"
 #include "game/CharacterModels.h"
 #include "game/CharacterMotion.h"
 #include "game/CharacterPack.h"
@@ -327,7 +328,7 @@ TEST(CharacterModelsTest, TheFigureKnowsItsHeadRangesAndWhereTheHandSocketIs) {
     pose.joints[0].translation[1] += 1.0f;
     const auto lifted = figure->HandFrame(pose);
     ASSERT_TRUE(lifted.has_value());
-    EXPECT_NEAR((*lifted)[3].y - (*at_rest)[3].y, 1.0f, 1e-4f) << "the socket follows its joint";
+    EXPECT_NEAR(Luminumbra::TestSupport::Value(lifted)[3].y - Luminumbra::TestSupport::Value(at_rest)[3].y, 1.0f, 1e-4f) << "the socket follows its joint";
     luminumbra::animation::Pose wrong;
     EXPECT_FALSE(figure->HandFrame(wrong).has_value()) << "not a pose of this skeleton";
 }
@@ -377,12 +378,12 @@ TEST(OwnBodyTest, DressesTheViewOfTheCommittedBodyWithTheModel) {
     EXPECT_NEAR(dressed->model[3].y, 2.0f, 1e-5f);
     EXPECT_NEAR(dressed->model[3].z, 3.0f, 1e-5f);
     ASSERT_TRUE(body.Hand().has_value());
-    EXPECT_GT(body.Hand()->y, 2.0) << "a hand is above the feet";
+    EXPECT_GT(Luminumbra::TestSupport::Value(body.Hand()).y, 2.0) << "a hand is above the feet";
 
     host->model = glm::translate(glm::mat4(1.0f), glm::vec3(11.0f, 2.0f, 3.0f));
     const auto moved = body.Dress(figure, host, motion, 0.1f);
     ASSERT_TRUE(moved && body.Hand().has_value());
-    EXPECT_NEAR(body.Hand()->x - dressed->model[3].x, 10.0, 1.0) << "the hand goes with the body";
+    EXPECT_NEAR(Luminumbra::TestSupport::Value(body.Hand()).x - dressed->model[3].x, 10.0, 1.0) << "the hand goes with the body";
     EXPECT_EQ(body.Dress(nullptr, host, motion, 0.1f), nullptr);
     EXPECT_FALSE(body.Hand().has_value()) << "no model: nothing in the socket";
 }
