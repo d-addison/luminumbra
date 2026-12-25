@@ -318,7 +318,7 @@ stand-ins and the own view has no body.
   "schema": "luminumbra.character_pack.v1",
   "race": "dipsnout",
   "scale": 1.0,
-  "clip_speeds_m_s": { "walk": 1.25, "jog": 3.6, "run": 6.0, "crouch_walk": 1.8, "crawl": 0.9 },
+  "clip_speeds_m_s": { "walk": 1.25, "jog": 3.6, "run": 6.0, "crouch_walk": 1.4, "crawl": 0.6 },
   "roles": {
     "player":  { "kit": "dipsnout_player.body_rig.manifest.json",
                  "albedo": "player_albedo.ktx2", "normal": "player_normal.ktx2",
@@ -343,8 +343,19 @@ stand-ins and the own view has no body.
   20. Every locomotion clip the kit has needs one: the loader refuses a role that has a clip
   without a speed, and `tools/check_model_pack.py` reports it. The clip plays at
   ground speed / its authored speed, so its feet stay put on the ground at any speed (the
-  rate is held between 0.1 and 2.5). They are the speeds of the clips, not the body's gait
-  speeds in `races.json` (the simulation's, unchanged). `tools/assets/character_kit.py` copies
+  rate is held between 0.1 and 2.5). They are the speeds of the clips, not the body's top
+  speeds, which the simulation owns (`speeds_mm_s` in `RaceBodies.h`, or a race's own in
+  `races.json`). At its top speed the body plays each clip at this rate:
+
+  | Clip | Authored, Lowhead / Dipsnout (m/s) | Body's top speed (m/s) | Rate |
+  | --- | --- | --- | --- |
+  | `walk` | 1.25 / 1.25 | none of its own, shown below 2 | |
+  | `jog` | 3.62 / 3.6 | 3.6 | 1.0 |
+  | `run` | 6.04 / 6.0 | 6.0 | 1.0 |
+  | `crouch_walk` | 1.42 / 1.4 | 1.8 | 1.3 |
+  | `crawl` | 0.6 / 0.6 | 0.9 | 1.5 |
+
+  `tools/assets/character_kit.py` copies
   them from `clip_speeds_m_s` in `<name>.body_rig_source.json`, the character lane's source,
   and refuses a clip without one (the field is left out of the copy that goes to the
   asset processor).
@@ -476,8 +487,7 @@ pictures.
   are chosen by speed and stance and each falls back to the nearest one when missing
   (`wall_pull` to `grip`, `crawl` to `crouch_walk` to `walk`, `crouch_walk` to `walk`,
   `crouch` to `idle`; `jog` to `run` to `walk`). The locomotion clips play at ground speed over
-  the speed the pack states for them in `clip_speeds_m_s` (planned: walk 1.25, jog 3.6,
-  run 6.0, crouch_walk 1.8, crawl 0.9 m/s), as above.
+  the speed the pack states for them in `clip_speeds_m_s`; the table above has both speeds.
 - **Facing and size**: the model faces +Z with +Y up and stands on y = 0. Its eye is at the
   race's `eye_height_mm` (Lowhead 1500, Dipsnout 1620), the view starts `view_forward_mm`
   ahead of the root (Lowhead 368, the model's own standing eye; Dipsnout 90) and the standing body is `body_height_mm`
