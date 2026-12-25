@@ -1475,30 +1475,51 @@ HandleHearthVerbs(const PlayerVerbs& verbs, double now, Luminumbra::Client::Visi
     return true;
 }
 
-// The use key on the plant or wild tree at `aim`, with its prompt. A hearth in reach wins.
-static std::optional<Luminumbra::Client::App::PlantVerb>
-UsePlant(const PlayerVerbs& verbs, const Luminumbra::Vec3& aim, bool at_hearth) {
+struct FoodUse {
+    std::uint64_t body = 0;
+    const Luminumbra::world::SessionHands* hands = nullptr; // what a visitor carries
+    std::function<void()> eat;                              // asks the simulation
+};
+
+// The use key on the plant or wild tree at `aim`, or else on the food in the hand, with its
+// prompt. Null `aim`: the player looks at no ground. `busy`: the key means something else.
+static std::optional<Luminumbra::Client::App::PlantVerb> UsePlantOrFood(const PlayerVerbs& verbs,
+                                                                        const Luminumbra::Vec3* aim,
+                                                                        bool busy,
+                                                                        const FoodUse& food) {
+    using IA = Luminumbra::Client::InputAction;
     namespace App = Luminumbra::Client::App;
     auto& game = *verbs.app.hud.game;
-    const int use_key = verbs.player.key(Luminumbra::Client::InputAction::Interact);
-    const bool use = verbs.Down(Luminumbra::Client::InputAction::Interact);
+    const std::string use_key = KeyDisplayLabel(verbs.player.key(IA::Interact));
+    const bool use = verbs.Down(IA::Interact);
+    const bool pressed = verbs.Pressed(IA::Interact, verbs.app.interactions.foodUse);
     const auto* world = verbs.session.GetWorldSystem();
-    const auto offer = world && !at_hearth
-                           ? game.plantUse.OfferAt(verbs.session.GetRegistry(), *world, aim)
-                           : std::nullopt;
-    if (!offer) {
-        game.plantUse.Leave(use);
-        return std::nullopt;
+    game.needsBody = food.body;
+    const auto chosen = App::ChoosePlantOrFood(
+        busy,
+        world && aim && !busy ? game.plantUse.OfferAt(verbs.session.GetRegistry(), *world, *aim)
+                              : std::nullopt,
+        busy ? std::nullopt : App::FoodAtHand(verbs.session, food.body, food.hands));
+    if (chosen.plant) {
+        const auto verb = game.plantUse.Update(*chosen.plant, use, glfwGetTime());
+        game.usePrompt = App::PlantPrompt(*chosen.plant, use_key, game.plantUse.Progress());
+        return verb;
     }
-    const auto verb = game.plantUse.Update(*offer, use, glfwGetTime());
-    game.usePrompt = App::PlantPrompt(*offer, KeyDisplayLabel(use_key), game.plantUse.Progress());
-    return verb;
+    game.plantUse.Leave(use);
+    if (chosen.food) {
+        game.usePrompt = App::EatPrompt(*chosen.food, use_key);
+        if (pressed)
+            food.eat();
+    }
+    return std::nullopt;
 }
 
 // Plant / water / fertilize / harvest (K/G/H/J) the plant nearest the player's aim point,
 // via the deterministic FarmingSystem verbs (FarmingController).
-static void
-HandleFarmingVerbs(const PlayerVerbs& verbs, ProcgenPlantState& g_procgen, bool at_hearth) {
+static void HandleFarmingVerbs(const PlayerVerbs& verbs,
+                               ProcgenPlantState& g_procgen,
+                               bool busy,
+                               const FoodUse& food) {
     using IA = Luminumbra::Client::InputAction;
     CycleFarmSpecies(verbs);
     const auto& camera = verbs.camera;
@@ -1512,7 +1533,7 @@ HandleFarmingVerbs(const PlayerVerbs& verbs, ProcgenPlantState& g_procgen, bool 
     auto& farming = verbs.app.hud.game->farming;
     auto& held = verbs.app.interactions;
     using PlantVerb = Luminumbra::Client::App::PlantVerb;
-    const auto used = UsePlant(verbs, aim, at_hearth);
+    const auto used = UsePlantOrFood(verbs, &aim, busy, food);
     // Settings saved before the use key existed may still plant with it. Using things wins.
     const bool plant_key_is_busy =
         !verbs.app.hud.game->usePrompt.empty() &&
@@ -1707,27 +1728,6 @@ static bool HandlePropVerbs(
     return held || sight;
 }
 
-// Eat the food in the hand with the use key, and write the prompt for it. `hands` is what a
-// visitor carries. `eat` asks the simulation. True while the use key means the food.
-static bool HandleFoodVerbs(const PlayerVerbs& verbs,
-                            std::uint64_t body,
-                            const Luminumbra::world::SessionHands* hands,
-                            bool busy,
-                            const std::function<void()>& eat) {
-    using IA = Luminumbra::Client::InputAction;
-    namespace App = Luminumbra::Client::App;
-    const bool use = verbs.Pressed(IA::Interact, verbs.app.interactions.foodUse);
-    verbs.app.hud.game->needsBody = body;
-    const auto food = busy ? std::nullopt : App::FoodAtHand(verbs.session, body, hands);
-    if (!food)
-        return false;
-    verbs.app.hud.game->usePrompt =
-        App::EatPrompt(*food, KeyDisplayLabel(verbs.player.key(IA::Interact)));
-    if (use)
-        eat();
-    return true;
-}
-
 // Open the container in front of the player with the use key, and put the held item away. True
 // while the use key means a container.
 static bool HandleContainerVerbs(const PlayerVerbs& verbs,
@@ -1777,9 +1777,9 @@ static const std::string& FirstOf(const std::string& error, const std::string& o
     return error.empty() ? other : error;
 }
 
-// The use key means the first of these that is there: a hearth, a loose prop, a container, the food
-// in the hand, a plant. What the player looks at comes before what the hand holds, except that food
-// is eaten before a plant is used.
+// The use key means the first of these that is there: a hearth, a loose prop, a container, a plant
+// that can use something now, the food in the hand. What the player looks at comes before what the
+// hand holds, and the prompt names what the key will do.
 //
 // The same keys in a visited world. Nothing changes here: the host decides, and its answer
 // arrives with a later tick.
@@ -1825,28 +1825,27 @@ static void HandleVisitVerbs(const PlayerVerbs& verbs,
         if (verbs.Pressed(key, previous))
             send(kind);
     };
-    const bool at_food = HandleFoodVerbs(
-        verbs, visit.body_id(), visit.hands(), at_hearth || at_prop || at_container, [&] {
-            send(Kind::Eat);
-        });
-    if (const auto* world = verbs.session.GetWorldSystem()) {
-        using PlantVerb = Luminumbra::Client::App::PlantVerb;
-        // The same point the request will aim at.
-        const auto aimed = Luminumbra::Client::AimVisitAction(Kind::Water,
-                                                              *world,
-                                                              verbs.session.GetGroundObjects(),
-                                                              verbs.Eye(),
-                                                              verbs.camera.Front,
-                                                              {},
-                                                              nullptr);
-        const auto used =
-            aimed ? UsePlant(verbs, aimed->aim, at_hearth || at_prop || at_container || at_food)
-                  : std::nullopt;
-        if (used)
-            send(*used == PlantVerb::Water  ? Kind::Water
-                 : *used == PlantVerb::Feed ? Kind::Fertilize
-                                            : Kind::Harvest);
-    }
+    using PlantVerb = Luminumbra::Client::App::PlantVerb;
+    const auto* world = verbs.session.GetWorldSystem();
+    // The same point the request will aim at.
+    const auto aimed = world ? Luminumbra::Client::AimVisitAction(Kind::Water,
+                                                                  *world,
+                                                                  verbs.session.GetGroundObjects(),
+                                                                  verbs.Eye(),
+                                                                  verbs.camera.Front,
+                                                                  {},
+                                                                  nullptr)
+                             : std::nullopt;
+    const auto used = UsePlantOrFood(verbs,
+                                     aimed ? &aimed->aim : nullptr,
+                                     at_hearth || at_prop || at_container,
+                                     {.body = visit.body_id(), .hands = visit.hands(), .eat = [&] {
+                                          send(Kind::Eat);
+                                      }});
+    if (used)
+        send(*used == PlantVerb::Water  ? Kind::Water
+             : *used == PlantVerb::Feed ? Kind::Fertilize
+                                        : Kind::Harvest);
     // Settings saved before the use key existed may still plant with it. Using things wins.
     const bool plant_key_is_busy =
         !hud.game->usePrompt.empty() &&
@@ -1958,23 +1957,22 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
                         });
     const bool at_container =
         HandleContainerVerbs(verbs, container_hands, at_hearth || at_prop, frame_seconds);
-    const bool at_food =
-        HandleFoodVerbs(verbs,
-                        Luminumbra::Client::App::LoneAvatar(*gameSession),
-                        nullptr,
-                        at_hearth || at_prop || at_container,
-                        [&] {
-                            const auto result = gameSession->SubmitCommand(
-                                "needs.eat_held",
-                                {Luminumbra::Commands::EntryPoint::Shortcut,
-                                 Luminumbra::Commands::Authority::Authoritative});
-                            if (result.status == Luminumbra::Commands::Status::Queued ||
-                                result.status == Luminumbra::Commands::Status::Ok)
-                                verbs.Play(kEatSound, glm::vec3(g_camera->Position));
-                            else
-                                LUMINUMBRA_CORE_WARN("Eating: {}", result.message);
-                        });
-    HandleFarmingVerbs(verbs, g_procgen, at_hearth || at_prop || at_container || at_food);
+    const auto eat = [&] {
+        const auto result =
+            gameSession->SubmitCommand("needs.eat_held",
+                                       {Luminumbra::Commands::EntryPoint::Shortcut,
+                                        Luminumbra::Commands::Authority::Authoritative});
+        if (result.status == Luminumbra::Commands::Status::Queued ||
+            result.status == Luminumbra::Commands::Status::Ok)
+            verbs.Play(kEatSound, glm::vec3(g_camera->Position));
+        else
+            LUMINUMBRA_CORE_WARN("Eating: {}", result.message);
+    };
+    HandleFarmingVerbs(
+        verbs,
+        g_procgen,
+        at_hearth || at_prop || at_container,
+        {.body = Luminumbra::Client::App::LoneAvatar(*gameSession), .hands = nullptr, .eat = eat});
     if (gameSession->GetWorldSystem())
         HandleTerraformVerbs(verbs);
 }

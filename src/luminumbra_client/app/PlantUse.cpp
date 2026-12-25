@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <glm/geometric.hpp>
+#include <limits>
 #include <utility>
 
 namespace Luminumbra::Client::App {
@@ -26,20 +27,42 @@ std::string Escaped(std::string_view text) {
     }
     return out;
 }
+
+// Whether a whole helping fits, so that a plant that was just tended does not ask again at once.
+template<typename Tend>
+bool Needs(const Components::PlantGrowthComponent& growth, Tend tend) {
+    Components::PlantGrowthComponent dry{};
+    tend(dry);
+    return growth.tended + dry.tended <= (std::numeric_limits<std::uint8_t>::max)();
+}
+
+std::optional<PlantOffer> OfferOf(const entt::registry& registry, entt::entity plant) {
+    namespace Farm = luminumbra::foliage;
+    constexpr auto kMature = static_cast<std::uint8_t>(Components::PlantStage::Mature);
+    const auto* growth = registry.try_get<const Components::PlantGrowthComponent>(plant);
+    if (!growth || !Farm::FarmingActionsAllowed(registry, plant) ||
+        Farm::PlantStandsDead(registry, plant))
+        return std::nullopt;
+    const PlantOffer offer{
+        .ripe =
+            growth->stage >= kMature && registry.all_of<Components::PlantGenomeComponent>(plant),
+        .water = Needs(*growth, [](auto& dry) { Farm::Water(dry); }),
+        .feed = Needs(*growth, [](auto& dry) { Farm::Fertilize(dry); }),
+    };
+    return offer.ripe || offer.water || offer.feed ? std::optional(offer) : std::nullopt;
+}
 } // namespace
 
 std::optional<PlantOffer> PlantUse::OfferAt(const entt::registry& registry,
                                             const Systems::SHIELD_WorldSystem& world,
                                             const Vec3& aim) {
     namespace Farm = luminumbra::foliage;
-    constexpr auto kMature = static_cast<std::uint8_t>(Components::PlantStage::Mature);
     const auto plant =
         Farm::FarmingController::NearestPlant(registry, aim, Farm::kPlantReachMetres);
-    if (plant != entt::null) {
-        const auto* growth = registry.try_get<const Components::PlantGrowthComponent>(plant);
-        const bool dead = Farm::PlantStandsDead(registry, plant);
-        return PlantOffer{.ripe = growth && growth->stage >= kMature && !dead};
-    }
+    if (plant != entt::null)
+        return OfferOf(registry, plant);
+    if (!Farm::FarmingActionsAllowed(registry, aim))
+        return std::nullopt;
     const auto generation = static_cast<std::uint64_t>(world.water_seed_terrain_generation());
     const bool moved_on = m_world != &world || m_generation != generation;
     if (moved_on) {
@@ -70,8 +93,12 @@ std::optional<PlantVerb> PlantUse::Update(const PlantOffer& offer, bool use, dou
         m_pressing = false;
         if (m_held >= kPlantTapSeconds)
             return std::nullopt; // let go before the feed was done
-        return offer.ripe ? PlantVerb::Harvest : PlantVerb::Water;
+        if (offer.ripe)
+            return PlantVerb::Harvest;
+        return offer.water ? std::optional(PlantVerb::Water) : std::nullopt;
     }
+    if (!offer.feed)
+        return std::nullopt; // holding means nothing here: letting go is the tap
     m_held += seconds;
     if (m_held < kPlantFeedSeconds)
         return std::nullopt;
@@ -102,8 +129,21 @@ std::string PlantPrompt(const PlantOffer& offer, std::string_view use_key, float
     if (progress > 0.0f)
         return "<div>" + key + "Feeding " +
                std::to_string(static_cast<int>(std::lround(progress * 100.0f))) + "%</div>";
-    return "<div>" + key + (offer.ripe ? "Harvest" : "Water") + "</div><div>Hold " + key +
-           "Feed</div>";
+    std::string out;
+    if (offer.ripe || offer.water)
+        out += "<div>" + key + (offer.ripe ? "Harvest" : "Water") + "</div>";
+    if (offer.feed)
+        out += "<div>Hold " + key + "Feed</div>";
+    return out;
+}
+
+PlantOrFood
+ChoosePlantOrFood(bool busy, std::optional<PlantOffer> plant, std::optional<std::string> food) {
+    if (busy)
+        return {};
+    if (plant)
+        return {.plant = plant, .food = std::nullopt};
+    return {.plant = std::nullopt, .food = std::move(food)};
 }
 
 } // namespace Luminumbra::Client::App
