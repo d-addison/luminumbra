@@ -426,14 +426,15 @@ void LocalBodySession::Present(float seconds) {
     float cleared = 0.0f;
     if (m_coverReadable) {
         body::WorkBudget clearance;
-        cleared = static_cast<float>(Rendering::ClearForwardMm(
-            luminumbra::game::SettleEye(&m_race, m_current).axis,
-            static_cast<std::int32_t>(m_current.yaw),
-            static_cast<std::int32_t>(std::lround(forward * 1000.0f)),
-            m_cover,
-            clearance));
+        cleared = static_cast<float>(
+            Rendering::ClearForwardMm(luminumbra::game::SettleEye(&m_race, m_current).axis,
+                                      static_cast<std::int32_t>(m_current.yaw),
+                                      static_cast<std::int32_t>(std::lround(forward * 1000.0f)),
+                                      m_cover,
+                                      clearance));
     }
-    pose.joints[1].translation[2] = m_forwardHold.Step(forward * 1000.0f, cleared, seconds) / 1000.0f;
+    pose.joints[1].translation[2] =
+        m_forwardHold.Step(forward * 1000.0f, cleared, seconds) / 1000.0f;
 
     const float alpha = TickShare(seconds);
     glm::vec3 behind;

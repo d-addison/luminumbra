@@ -69,19 +69,19 @@ void BindCharacter(Rml::ElementDocument& page,
         }
         return true;
     };
-    for (const auto& [id, key] :
-         {std::pair{"character_prev", CharacterKey::Left}, {"character_next", CharacterKey::Right}}) {
+    for (const auto& [id, key] : {std::pair{"character_prev", CharacterKey::Left},
+                                  {"character_next", CharacterKey::Right}}) {
         if (auto* arrow = page.GetElementById(id))
-            arrow->AddEventListener("click",
-                                    new Listener([act, key](Rml::Event&) { act(key); }));
+            arrow->AddEventListener("click", new Listener([act, key](Rml::Event&) { act(key); }));
     }
     // The arrows hold the focus while the page is walked with the keyboard or the pad, so the
     // key arrives from them; a text field is not inside the picker and keeps its own arrows.
     if (auto* row = page.GetElementById("character_picker")) {
         row->AddEventListener("keydown", new Listener([act](Rml::Event& event) {
-            if (act(CharacterKeyOf(event.GetParameter<int>("key_identifier", Rml::Input::KI_UNKNOWN))))
-                event.StopPropagation();
-        }));
+                                  if (act(CharacterKeyOf(event.GetParameter<int>(
+                                          "key_identifier", Rml::Input::KI_UNKNOWN))))
+                                      event.StopPropagation();
+                              }));
     }
 }
 

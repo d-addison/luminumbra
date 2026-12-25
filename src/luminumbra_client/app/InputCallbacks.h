@@ -19,7 +19,7 @@ namespace Luminumbra::Client {
 namespace Input {
 class GamepadInput;
 enum class GamepadButton : std::uint8_t;
-}
+} // namespace Input
 class BodyCapture;
 class LocalBodyHost;
 class RmlUiManager;

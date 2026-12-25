@@ -1369,7 +1369,8 @@ TEST_F(SessionJoinTest, AStrangerCannotSendALargeFrame) {
     const auto end = std::make_shared<LinkEnd>(state, 0);
     ASSERT_TRUE(host->AddConnection(end));
     ASSERT_TRUE(end->frame_limit.has_value());
-    EXPECT_GE(Luminumbra::TestSupport::Value(end->frame_limit), kMaxSessionJoinRequestBytes + kSessionSealBytes);
+    EXPECT_GE(Luminumbra::TestSupport::Value(end->frame_limit),
+              kMaxSessionJoinRequestBytes + kSessionSealBytes);
     EXPECT_LT(Luminumbra::TestSupport::Value(end->frame_limit), 64u * 1024u);
     SessionLink peer(std::make_shared<LinkEnd>(state, 1), SessionProofSide::Player);
     peer.Greet();

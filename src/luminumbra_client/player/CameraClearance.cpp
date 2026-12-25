@@ -3,8 +3,8 @@
 #include "rendering/Camera.h"
 
 #include <algorithm>
-#include <cstdlib>
 #include <cmath>
+#include <cstdlib>
 #include <numbers>
 
 namespace Luminumbra::Rendering {
@@ -26,9 +26,8 @@ std::int64_t NearPlaneCornerMm(float vertical_fov_degrees, float aspect, float n
     const double half_height =
         std::tan(static_cast<double>(vertical_fov_degrees) * std::numbers::pi / 360.0) * near_m;
     const double half_width = half_height * static_cast<double>(aspect);
-    return static_cast<std::int64_t>(
-        std::ceil(1000.0 *
-                  std::sqrt(near_m * near_m + half_height * half_height + half_width * half_width)));
+    return static_cast<std::int64_t>(std::ceil(
+        1000.0 * std::sqrt(near_m * near_m + half_height * half_height + half_width * half_width)));
 }
 
 std::int64_t CameraClearanceRadiusMm() {
@@ -55,8 +54,8 @@ std::int32_t ClearForwardMm(const Vec3i& axis,
         return 0;
     SweepFault fault{};
     auto radius = CameraClearanceRadiusMm();
-    auto gap = Separation(Sphere(radius), path.start, cover.view(), kToiOne, fault) +
-               kDistanceSlackMm;
+    auto gap =
+        Separation(Sphere(radius), path.start, cover.view(), kToiOne, fault) + kDistanceSlackMm;
     if (fault != SweepFault::None)
         return 0;
     if (gap < 0) {
@@ -65,8 +64,8 @@ std::int32_t ClearForwardMm(const Vec3i& axis,
         radius += gap - kContactGapMm;
         if (radius < kCameraMinimumRadiusMm)
             return 0;
-        gap = Separation(Sphere(radius), path.start, cover.view(), kToiOne, fault) +
-              kDistanceSlackMm;
+        gap =
+            Separation(Sphere(radius), path.start, cover.view(), kToiOne, fault) + kDistanceSlackMm;
         if (fault != SweepFault::None || gap < 0)
             return 0;
     }

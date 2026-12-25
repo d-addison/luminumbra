@@ -10,8 +10,8 @@
 #include "luminumbra_common/core/CaptureContentPaths.h"
 #include "luminumbra_common/core/FramePacing.h"
 #include "rendering/passes/PassGlHelpers.h"
-#include "ui/ControlRows.h"
 #include "ui/CharacterPickerPage.h"
+#include "ui/ControlRows.h"
 #include "ui/WorldTypes.h"
 #include <GLFW/glfw3.h>
 #include <RmlUi/Core.h>
@@ -877,7 +877,8 @@ void RmlUiManager::BindWorldListeners(Rml::ElementDocument* document) {
                 if (m_characterPicker && m_characterPicker->Shown()) {
                     const auto choose = m_actions.Find(GameUi::kChooseCharacter);
                     if (choose && !choose(m_characterPicker->Shown()->id))
-                        LUMINUMBRA_CORE_WARN("The character was not kept; the world begins as before");
+                        LUMINUMBRA_CORE_WARN(
+                            "The character was not kept; the world begins as before");
                 }
                 // Gather the customize-form overrides; the host merges them onto the base preset.
                 create(name, seed, type, CollectWorldGenParams(doc));
