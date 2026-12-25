@@ -360,8 +360,19 @@ TEST(ServerWorldComponents, AttachedClientsReceiveWhatTheTickLeaves) {
     served = {{7, "hot"}, {8, "cold"}};
     step();
     EXPECT_EQ(received, served);
+    const auto before = peer.client.components().blocks();
     step();
-    EXPECT_EQ(peer.client.components().sequence(), 2u) << "unchanged values are not sent again";
+    // Hunger and thirst fall on every tick, so that part moves on. Nothing else may.
+    const auto& after = peer.client.components().blocks();
+    ASSERT_EQ(before.size(), after.size());
+    std::vector<std::string> moved;
+    for (std::size_t i = 0; i < before.size(); ++i) {
+        if (before[i] != after[i])
+            moved.push_back(after[i].id);
+    }
+    EXPECT_EQ(moved, std::vector<std::string>{"game.body_needs"});
+    EXPECT_EQ(peer.client.components().sequence(), 3u);
+    EXPECT_EQ(received, served);
 
     served[99] = "cannot be encoded";
     const auto report = runner.RunFixedTicks(1);

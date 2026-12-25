@@ -771,6 +771,9 @@ std::vector<std::vector<std::uint8_t>> ComponentFrames(Values& values, std::size
         sender.FrameSent(frame.size());
         frames.push_back(std::move(frame));
     }
+    // The same values on a later tick are not sent again.
+    sender.Update(2, std::make_shared<N::ComponentState>(*state));
+    EXPECT_TRUE(sender.Frame(limit).empty());
     return frames;
 }
 
