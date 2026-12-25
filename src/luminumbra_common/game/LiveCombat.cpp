@@ -499,7 +499,20 @@ void LiveCombat::Release(Fighter& a, const BodyState& state, SweepShapeSet& shap
     a.hands = {};
 }
 
+void LiveCombat::Spend(Fighter& a, SweepShapeSet& shapes) {
+    if (std::ranges::none_of(m_world.spenders, [&](const CombatSpend& spend) {
+            return spend.owner == a.key && spend.object == a.hands.object;
+        }))
+        return;
+    m_report.spent.push_back({a.key, a.hands.object, std::nullopt});
+    if (Carries(shapes, a.kit.carry))
+        Detach(shapes, a.kit.carry);
+    a.hands = {};
+}
+
 SweepFault LiveCombat::Attachments(Fighter& a, BodyState& state, SweepShapeSet& shapes) {
+    if (a.holding())
+        Spend(a, shapes);
     if (a.holding() && (a.release || a.hands.pending_drop))
         Release(a, state, shapes);
     if (a.holding())
