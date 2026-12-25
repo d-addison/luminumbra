@@ -237,7 +237,8 @@ void GameSession::ApplySpent(std::uint64_t tick) {
         m_bodyCustody.erase(item);
         const auto request =
             std::ranges::find(m_handSpends, spent.owner, &luminumbra::game::CombatSpend::owner);
-        const auto& then = m_handSpendFollowUps[request - m_handSpends.begin()];
+        const auto& then =
+            m_handSpendFollowUps[static_cast<std::size_t>(request - m_handSpends.begin())];
         if (then && spent.item)
             then(*spent.item);
     }

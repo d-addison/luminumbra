@@ -60,9 +60,10 @@ FoodAtHand(const world::GameSession& session, std::uint64_t id, const world::Ses
         if (held.object.parent == own->key && held.retained)
             if (auto name = edible(held.retained->type))
                 return name;
-    if (hands && hands->items[hands->in_hand])
-        return edible(hands->items[hands->in_hand]->type);
-    return std::nullopt;
+    if (!hands)
+        return std::nullopt;
+    const auto& carried = hands->items[hands->in_hand];
+    return carried ? edible(carried->type) : std::nullopt;
 }
 
 std::string EatPrompt(std::string_view food, std::string_view use_key) {

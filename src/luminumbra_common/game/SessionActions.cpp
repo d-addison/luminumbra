@@ -273,8 +273,10 @@ struct Actor {
         const auto& custody = session.BodyCustody();
         const auto held = std::ranges::find_if(
             custody, [&](const auto& item) { return item.object.parent == self.body; });
-        if (held != custody.end() && held->retained)
-            Handled(*held->retained);
+        if (held != custody.end()) {
+            if (const auto& item = held->retained)
+                Handled(*item);
+        }
         const auto result = session.EatHeldItem(self.body);
         auto& carried = player.items[player.in_hand];
         if (!carried || (result != Result::NothingHeld && result != Result::NotFood))

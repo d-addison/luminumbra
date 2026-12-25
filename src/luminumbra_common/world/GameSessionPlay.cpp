@@ -75,9 +75,12 @@ SessionActionResult GameSession::EatHeldItem(const body::BodyKey& owner) {
     using Result = SessionActionResult;
     const auto held = std::ranges::find_if(
         m_bodyCustody, [&](const auto& item) { return item.object.parent == owner; });
-    if (held == m_bodyCustody.end() || !held->retained)
+    if (held == m_bodyCustody.end())
         return Result::NothingHeld;
-    const auto may = MayEat(owner, held->retained->type);
+    const auto& retained = held->retained;
+    if (!retained)
+        return Result::NothingHeld;
+    const auto may = MayEat(owner, retained->type);
     if (may != Result::Done)
         return may;
     const bool spent = SpendHeldItem(owner, [this, owner](const GroundObject& item) {

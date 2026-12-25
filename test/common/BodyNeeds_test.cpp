@@ -282,7 +282,7 @@ TEST(BodyNeedsTest, EveryoneNearTheFireWarmsUpUnlessAWallIsBetween) {
     const std::vector people{At(1, 1.0f), At(2, -2.0f), At(3, 5.0f)};
     world.Pass(people);
     const BodyNeeds cold{.warmth = 100'000, .wetness = kFullNeed};
-    for (std::uint64_t id : {1, 2, 3})
+    for (std::uint64_t id : {1u, 2u, 3u})
         ASSERT_TRUE(world.needs.Set(id, cold));
     world.walls_probed = 0;
     world.Pass(people, 30 * kSecond);
@@ -292,7 +292,7 @@ TEST(BodyNeedsTest, EveryoneNearTheFireWarmsUpUnlessAWallIsBetween) {
     EXPECT_GT(world.needs.Find(2)->needs.warmth, world.needs.Find(3)->needs.warmth);
     EXPECT_LT(world.needs.Find(1)->needs.wetness, world.needs.Find(3)->needs.wetness);
 
-    for (std::uint64_t id : {1, 3})
+    for (std::uint64_t id : {1u, 3u})
         ASSERT_TRUE(world.needs.Set(id, cold));
     world.wall = true;
     world.Pass(people, 30 * kSecond);
