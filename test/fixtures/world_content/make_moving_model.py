@@ -29,9 +29,7 @@ def main():
     folder.mkdir(parents=True, exist_ok=True)
     maps = {
         "color": lambda x, y: (40 + x * 200 // SIDE, 60 if (x // 64 + y // 64) % 2 else 180, 90, 255),
-        "normal": lambda x, y: (166, 90 if y < SIDE // 2 else 166, 241, 255)
-        if (x // 128) % 2
-        else (128, 128, 255, 255),
+        "normal": lambda x, y: (166, 90, 241, 255) if (x // 128) % 2 else (128, 128, 255, 255),
         "orm": lambda x, y: (255, 80 + y * 160 // SIDE, 255 if y < SIDE // 2 else 0, 255),
     }
     for kind, texel in maps.items():
