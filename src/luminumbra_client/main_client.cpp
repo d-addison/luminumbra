@@ -228,6 +228,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include <stop_token>
 #include <string>
 #include <system_error>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -1607,6 +1608,8 @@ static void HandleTerraformVerbs(const PlayerVerbs& verbs) {
                          aim.z);
 }
 
+static constexpr const char* kEatSound = "creature_feed"; // chewing
+
 static const char* VisitActionSound(Luminumbra::world::GameSession& session,
                                     Luminumbra::world::SessionActionKind kind,
                                     const glm::vec3& at,
@@ -1632,6 +1635,8 @@ static const char* VisitActionSound(Luminumbra::world::GameSession& session,
             return prop ? nullptr : "item_pick_up";
         case Kind::Throw:
             return prop ? nullptr : "item_throw";
+        case Kind::Eat:
+            return kEatSound;
         default:
             return nullptr;
     }
@@ -1648,7 +1653,7 @@ static void HearVisitDeeds(Luminumbra::Client::VisitClient& visit,
         glm::vec3 at(deed.at_mm[0], deed.at_mm[1], deed.at_mm[2]);
         at *= 0.001f;
         const char* const event = VisitActionSound(session, deed.kind, at, deed.item == 0);
-        if (deed.kind == Kind::Throw || deed.kind == Kind::Equip)
+        if (deed.kind == Kind::Throw || deed.kind == Kind::Equip || deed.kind == Kind::Eat)
             at = visit.HandsAt(deed).value_or(at);
         if (deed.kind == Kind::Equip)
             handed.push_back(Luminumbra::Client::Audio::EquipSound(
@@ -1696,6 +1701,27 @@ static bool HandlePropVerbs(
     return held || sight;
 }
 
+// Eat the food in the hand with the use key, and write the prompt for it. `hands` is what a
+// visitor carries. `eat` asks the simulation. True while the use key means the food.
+static bool HandleFoodVerbs(const PlayerVerbs& verbs,
+                            std::uint64_t body,
+                            const Luminumbra::world::SessionHands* hands,
+                            bool busy,
+                            const std::function<void()>& eat) {
+    using IA = Luminumbra::Client::InputAction;
+    namespace App = Luminumbra::Client::App;
+    const bool use = verbs.Pressed(IA::Interact, verbs.app.interactions.foodUse);
+    verbs.app.hud.game->ownBody = body;
+    const auto food = busy ? std::nullopt : App::FoodAtHand(verbs.session, body, hands);
+    if (!food)
+        return false;
+    verbs.app.hud.game->usePrompt =
+        App::EatPrompt(*food, KeyDisplayLabel(verbs.player.key(IA::Interact)));
+    if (use)
+        eat();
+    return true;
+}
+
 static const std::string& FirstOf(const std::string& error, const std::string& other) {
     return error.empty() ? other : error;
 }
@@ -1739,6 +1765,8 @@ static void HandleVisitVerbs(const PlayerVerbs& verbs,
         if (verbs.Pressed(key, previous))
             send(kind);
     };
+    const bool at_food = HandleFoodVerbs(
+        verbs, visit.body_id(), visit.hands(), at_hearth || at_prop, [&] { send(Kind::Eat); });
     if (const auto* world = verbs.session.GetWorldSystem()) {
         using PlantVerb = Luminumbra::Client::App::PlantVerb;
         // The same point the request will aim at.
@@ -1749,7 +1777,8 @@ static void HandleVisitVerbs(const PlayerVerbs& verbs,
                                                               verbs.camera.Front,
                                                               {},
                                                               nullptr);
-        const auto used = aimed ? UsePlant(verbs, aimed->aim, at_hearth || at_prop) : std::nullopt;
+        const auto used =
+            aimed ? UsePlant(verbs, aimed->aim, at_hearth || at_prop || at_food) : std::nullopt;
         if (used)
             send(*used == PlantVerb::Water  ? Kind::Water
                  : *used == PlantVerb::Feed ? Kind::Fertilize
@@ -1840,7 +1869,23 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
                                 result.status != Luminumbra::Commands::Status::Ok)
                                 LUMINUMBRA_CORE_WARN("Prop: {}", result.message);
                         });
-    HandleFarmingVerbs(verbs, g_procgen, at_hearth || at_prop);
+    const bool at_food =
+        HandleFoodVerbs(verbs,
+                        Luminumbra::Client::App::LoneAvatar(*gameSession),
+                        nullptr,
+                        at_hearth || at_prop,
+                        [&] {
+                            const auto result = gameSession->SubmitCommand(
+                                "needs.eat_held",
+                                {Luminumbra::Commands::EntryPoint::Shortcut,
+                                 Luminumbra::Commands::Authority::Authoritative});
+                            if (result.status == Luminumbra::Commands::Status::Queued ||
+                                result.status == Luminumbra::Commands::Status::Ok)
+                                verbs.Play(kEatSound, glm::vec3(g_camera->Position));
+                            else
+                                LUMINUMBRA_CORE_WARN("Eating: {}", result.message);
+                        });
+    HandleFarmingVerbs(verbs, g_procgen, at_hearth || at_prop || at_food);
     if (gameSession->GetWorldSystem())
         HandleTerraformVerbs(verbs);
 }
@@ -2948,6 +2993,7 @@ int main(int argc, char* argv[]) {
         std::vector<Luminumbra::Client::WorldGenParam> params;
         std::string id;
         bool wildfire = false; // the rule of a created world
+        bool survival = false; // its other rule
     };
     Luminumbra::Client::WorldEntry<EntryRequest> world_entry;
     // GLFW callbacks cannot capture main's locals. These point to the entry
@@ -3133,6 +3179,9 @@ int main(int argc, char* argv[]) {
         }
         if (std::string package_error;
             !gameSession->SetGamePackage(game_package, package_error) ||
+            (gameSession->SetItems(
+                 luminumbra::game::ItemCatalogue::Installed(root_path_str, package_error)),
+             !package_error.empty()) ||
             !gameSession->RegisterPlayModules(package_error, std::move(prop_kinds)) ||
             !Luminumbra::world::LoadScriptPackages(
                 *gameSession, path_options.packages, script_packages, package_error)) {
@@ -4224,7 +4273,8 @@ int main(int argc, char* argv[]) {
                                  .world_type = type,
                                  .params = params,
                                  .id = {},
-                                 .wildfire = g_uiManager->GetWorldCreationPreviewState().wildfire});
+                                 .wildfire = g_uiManager->GetWorldCreationPreviewState().wildfire,
+                                 .survival = g_uiManager->GetWorldCreationPreviewState().survival});
             });
         g_uiManager->SetServerBrowser(
             [&]() -> Luminumbra::Net::ServerBrowser& { return serverBrowser; },
@@ -6098,17 +6148,23 @@ int main(int argc, char* argv[]) {
                     return WorldEntryResult::Pending;
                 }
                 activate_loaded_world();
-                // A created world starts without wildfire. The rule applies from its first tick.
-                if (request.create && request.wildfire) {
+                // A created world starts gentle and without wildfire. A rule applies from its first
+                // tick and is saved with the world.
+                for (const auto& [chosen, command, name] :
+                     {std::tuple{request.wildfire, "danger.wildfire 1", "Wildfire"},
+                      std::tuple{request.survival, "needs.survival 1", "Survival"}}) {
+                    if (!request.create || !chosen)
+                        continue;
                     const auto rule = gameSession->SubmitCommand(
-                        "danger.wildfire 1",
+                        command,
                         {Luminumbra::Commands::EntryPoint::Console,
                          Luminumbra::Commands::Authority::Authoritative});
                     if (rule.status != Luminumbra::Commands::Status::Queued &&
                         rule.status != Luminumbra::Commands::Status::Ok) {
-                        LUMINUMBRA_CORE_ERROR("Wildfire stays off: {}", rule.message);
+                        LUMINUMBRA_CORE_ERROR("{} stays off: {}", name, rule.message);
                         if (g_uiManager)
-                            g_uiManager->ShowMessage("Wildfire could not be turned on.");
+                            g_uiManager->ShowMessage(std::string(name) +
+                                                     " could not be turned on.");
                     }
                 }
                 if (benchmark_v4 && request.create)

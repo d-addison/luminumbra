@@ -5,6 +5,7 @@
 
 #include "app/FarmSpeciesCache.h"
 #include "app/HudDocumentSignatures.h"
+#include "app/NeedsPanel.h"
 #include "audio/IAudioManager.h"
 #include "core/Log.h"
 #include "core/RuntimeScenarioConfig.h"
@@ -16,6 +17,7 @@
 #include "luminumbra_common/core/FramePacing.h"
 #include "luminumbra_common/core/SystemConfig.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
+#include "luminumbra_common/world/BodyNeeds.h"
 #include "luminumbra_common/world/GameSession.h"
 #include "player/InputActions.h"
 #include "rendering/Camera.h"
@@ -201,6 +203,28 @@ void UpdateUsePrompt(ClientAppContext& app, Luminumbra::Client::Rml_UIManager* u
     }
 }
 
+// The needs of the player's own body, and once in every world the rule that they follow.
+void UpdateNeeds(ClientAppContext& app,
+                 Luminumbra::Client::Rml_UIManager* uiManager,
+                 Luminumbra::Client::IAudioManager* audioManager,
+                 const Luminumbra::world::GameSession* gameSession) {
+    auto* panel = uiManager ? uiManager->HostedElement("needs_panel") : nullptr;
+    if (!panel || !gameSession)
+        return;
+    auto& game = *app.hud.game;
+    const auto& world = gameSession->GetMetadata().worldId;
+    const auto values = app.hud.freeCamera.active()
+                            ? std::nullopt
+                            : Luminumbra::Client::App::ReadNeeds(*gameSession, game.ownBody);
+    const auto cue =
+        Luminumbra::Client::App::UpdateNeedsPanel(*panel, game.needs, values, world, glfwGetTime());
+    if (audioManager && !cue.empty())
+        audioManager->PlayOneShot2D(cue);
+    const auto* needs = gameSession->Needs();
+    if (game.needs.Announce(world, needs && needs->survival()))
+        uiManager->ShowMessage("Survival world: hunger, cold and rain wear you down sooner.");
+}
+
 void SaveFreeCameraScreenshot(ClientAppContext& app,
                               GLFWwindow* window,
                               const std::string& root_path_str,
@@ -239,6 +263,7 @@ void UpdateGameplayHud(ClientAppContext& app,
         return;
     UpdateFarmHud(app, camera, uiManager, gameSession);
     UpdateUsePrompt(app, uiManager);
+    UpdateNeeds(app, uiManager, audioManager, gameSession);
     SaveFreeCameraScreenshot(app, window, root_path_str, audioManager);
 }
 

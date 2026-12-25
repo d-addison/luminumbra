@@ -28,6 +28,7 @@ enum class SessionActionKind : std::uint8_t {
     Equip = 9,     // subject: the place of the carried item, from 0
     Strike = 10,   // no longer does anything: a swing is body input
     TendFire = 11, // aim: the hearth; subject: its id, plus the HearthAction times 256
+    Eat = 12,      // the item in the hand
 };
 
 struct SessionAction {
@@ -52,6 +53,8 @@ enum class SessionActionResult : std::uint8_t {
     Unsupported = 10, // malformed, or something this world does not know
     TooHeavy = 11,
     Taken = 12, // another player holds it
+    NotFood = 13,
+    NotHungry = 17,
 };
 
 inline constexpr std::size_t kSessionActionBytes = 21;

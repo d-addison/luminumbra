@@ -6860,6 +6860,8 @@ void GameSession::StepBodyRoster(std::uint64_t tick,
         m_bodyTickHooks.before(tick);
     }
     StepReadyBodies(tick, admission);
+    m_handSpends.clear();
+    m_handSpendFollowUps.clear();
     HoldUnsteppedBipeds(tick);
     if (m_bodyTickHooks.after) {
         m_bodyTickHooks.after(tick);

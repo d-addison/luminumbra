@@ -156,6 +156,7 @@ GameSession::CombatScene(const std::vector<luminumbra::game::CombatTarget>& crea
     world.creatures = creatures;
     world.props = props.targets;
     world.carriers = props.carriers;
+    world.spenders = m_handSpends;
     return world;
 }
 
@@ -209,10 +210,46 @@ void GameSession::ApplyToProps(const luminumbra::game::CombatReport& report) {
     }
 }
 
+bool GameSession::SpendHeldItem(const body::BodyKey& owner, SpentItem then) {
+    const auto item = std::ranges::find_if(
+        m_bodyCustody, [&](const auto& held) { return held.object.parent == owner; });
+    if (item == m_bodyCustody.end() || !item->retained ||
+        std::ranges::find(m_handSpends, owner, &luminumbra::game::CombatSpend::owner) !=
+            m_handSpends.end())
+        return false;
+    m_handSpends.push_back({owner, item->object.key});
+    m_handSpendFollowUps.push_back(std::move(then));
+    return true;
+}
+
+void GameSession::ApplySpent(std::uint64_t tick) {
+    for (auto& spent : m_bodyCombat.spent) {
+        const auto item = std::ranges::find_if(
+            m_bodyCustody, [&](const auto& held) { return held.object.key == spent.object; });
+        if (item == m_bodyCustody.end()) {
+            LUMINUMBRA_CORE_ERROR("The spent item {} of body {} was in no hand at tick {}.",
+                                  spent.object.id,
+                                  spent.owner.id,
+                                  tick);
+            continue;
+        }
+        spent.item = item->retained;
+        m_bodyCustody.erase(item);
+        const auto request =
+            std::ranges::find(m_handSpends, spent.owner, &luminumbra::game::CombatSpend::owner);
+        const auto& then =
+            m_handSpendFollowUps[static_cast<std::size_t>(request - m_handSpends.begin())];
+        if (then && spent.item)
+            then(*spent.item);
+    }
+    if (!m_bodyCombat.spent.empty())
+        m_combatLog.back().report.spent = m_bodyCombat.spent;
+}
+
 void GameSession::ApplyCombat(const luminumbra::game::CombatReport& report, std::uint64_t tick) {
     m_bodyCombat = report;
     if (!report.taken.empty() || !report.custody.transfers.empty() || !report.impacts.empty() ||
-        !report.prop_releases.empty()) {
+        !report.prop_releases.empty() || !report.spent.empty()) {
         constexpr std::size_t kLoggedTicks = 64;
         if (m_combatLog.size() == kLoggedTicks)
             m_combatLog.erase(m_combatLog.begin());
@@ -251,6 +288,7 @@ void GameSession::ApplyCombat(const luminumbra::game::CombatReport& report, std:
         if (object && !Release(*object, event, owner) && event.thrown)
             m_combatLog.back().report.custody.transfers[i].thrown = false;
     }
+    ApplySpent(tick);
     // Records are saved in the order of their items, not in the order of pick-up.
     std::ranges::sort(m_bodyCustody, [](const auto& a, const auto& b) {
         return body::CompareKeys(a.object.key, b.object.key) < 0;

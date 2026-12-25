@@ -287,6 +287,10 @@ bool NetworkedSessionDriver::Begin(Luminumbra::world::GameSession* client_sessio
         m_failure_reason = error.what();
         return false;
     }
+    m_impl->host_session->SetItems(
+        luminumbra::game::ItemCatalogue::Installed(config.root_path, m_failure_reason));
+    if (!m_failure_reason.empty())
+        return false;
     // That configuration already holds the game's layer; only the content folders remain.
     if (!m_impl->host_session->SetGamePackage(
             {.config = {}, .content_roots = client_session->ContentRoots()}, m_failure_reason) ||

@@ -137,6 +137,8 @@ class DrinkingPlaces;
 class RegionConsumerGate;
 struct Hearth;
 class LooseProps;
+class BodyNeedsModule;
+enum class SessionActionResult : std::uint8_t;
 class ThrownItems;
 
 struct OwnerContinuationOptions {
@@ -1147,6 +1149,19 @@ public:
     [[nodiscard]] const std::vector<CombatEvents>& CombatLog() const {
         return m_combatLog;
     }
+    // Takes the item out of the hand in this tick's body step and then calls `then` with
+    // it. Call it during a tick, before the bodies step. False when the hand is empty or
+    // already gives its item away. The request ends with the tick: a body that cannot
+    // step keeps its item.
+    using SpentItem = std::function<void(const GroundObject&)>;
+    bool SpendHeldItem(const body::BodyKey& owner, SpentItem then);
+    // Eats the item in the hand: it leaves the world and its food counts in this tick's body
+    // step. Call it as SpendHeldItem. Every refusal leaves the item where it is.
+    [[nodiscard]] SessionActionResult EatHeldItem(const body::BodyKey& owner);
+    // Eats an item of this type at once. The caller has it and takes it away on Done.
+    [[nodiscard]] SessionActionResult EatItem(const body::BodyKey& owner, std::uint32_t type);
+    // Done when the body could eat an item of this type now.
+    [[nodiscard]] SessionActionResult MayEat(const body::BodyKey& owner, std::uint32_t type) const;
     // Gives a new body the item its player held in the save. Call it before the body
     // joins. False leaves the state unchanged.
     bool RestoreHeldItem(const luminumbra::game::BipedPolicy& policy, body::BodyState& state);
@@ -1262,12 +1277,22 @@ public:
     // With the loose props of the installed kits. Without kinds a world has none.
     [[nodiscard]] bool RegisterPlayModules(std::string& error,
                                            std::shared_ptr<const World::PropCatalog> prop_kinds);
+    // What the things of this world weigh, sound like and are good for. Set it before a world
+    // opens, the same in every world of a session. Without it nothing gives items.
+    void SetItems(std::shared_ptr<const luminumbra::game::ItemCatalogue> items) {
+        m_items = std::move(items);
+    }
+    [[nodiscard]] const luminumbra::game::ItemCatalogue* Items() const {
+        return m_items.get();
+    }
     // The fires of this world, by ascending id. Empty without the play modules.
     [[nodiscard]] std::span<const Hearth> PlacedHearths() const;
     // What players have thrown and still flies. Null without the play modules.
     [[nodiscard]] ThrownItems* Thrown() const;
     // The loose props of the world. Null without the play modules.
     [[nodiscard]] LooseProps* Props() const;
+    // Warmth, wetness and food of everybody, and the rule of this world for them.
+    [[nodiscard]] const BodyNeedsModule* Needs() const;
     // Between ticks: places a burning hearth. Its logs fill the bed first and the rest stay
     // beside it. A refusal gives the reason and changes nothing.
     [[nodiscard]] bool PlaceLitHearth(const glm::vec3& position,
@@ -1348,6 +1373,7 @@ private:
     struct SimulationSchedule;
     struct PlayModules;
     const AuthorityProfileOptions m_authorityProfile;
+    std::shared_ptr<const luminumbra::game::ItemCatalogue> m_items;
     std::shared_ptr<PlayModules> m_playModules; // the schedule calls into it
     std::unique_ptr<SimulationSchedule> m_simulationSchedule;
     Commands::Registry m_simulationCommands;
@@ -1587,6 +1613,9 @@ private:
     BodyHostTrace m_bodyTrace;
     BodyTickHooks m_bodyTickHooks;
     luminumbra::game::CombatReport m_bodyCombat;
+    // The requests of this tick, and what follows each of them.
+    std::vector<luminumbra::game::CombatSpend> m_handSpends;
+    std::vector<SpentItem> m_handSpendFollowUps;
     std::vector<CombatEvents> m_combatLog;
     std::uint64_t m_combatSerial = 0;
     [[nodiscard]] std::vector<luminumbra::game::CombatTarget> CombatTargets() const;
@@ -1595,6 +1624,7 @@ private:
     [[nodiscard]] luminumbra::game::CombatWorld
     CombatScene(const std::vector<luminumbra::game::CombatTarget>& creatures,
                 const luminumbra::game::CombatProps& props) const;
+    void ApplySpent(std::uint64_t tick);
     void ApplyToProps(const luminumbra::game::CombatReport& report);
     void ApplyCombat(const luminumbra::game::CombatReport& report, std::uint64_t tick);
     void PutDown(GroundObject object, const body::SweepPose& at);

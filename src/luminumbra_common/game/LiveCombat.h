@@ -62,6 +62,13 @@ struct CombatProps {
     std::vector<std::uint64_t> carriers;
 };
 
+// A held item that disappears in this step: eaten or put away, say. The rules
+// that ask for it live with the host.
+struct CombatSpend {
+    body::BodyKey owner;
+    body::BodyKey object;
+};
+
 // What the arms may read from the world during one tick. Nothing here is
 // written: the host applies the report after the step was published.
 struct CombatWorld {
@@ -70,6 +77,8 @@ struct CombatWorld {
     std::span<const CombatProp> props;
     // The bodies that carry or drag a loose prop, besides what is in their hand.
     std::span<const std::uint64_t> carriers;
+    // Skipped for a body that no longer holds that very item.
+    std::span<const CombatSpend> spenders;
 };
 
 struct CombatTake {
@@ -91,6 +100,13 @@ struct CombatPropRelease {
     bool thrown = false;
 };
 
+struct CombatSpent {
+    body::BodyKey owner;
+    body::BodyKey object;
+    // What it was. The host fills this in when it applies the report.
+    std::optional<Luminumbra::world::GroundObject> item;
+};
+
 // Valid only when the step was published. Takes come before transfers.
 struct CombatReport {
     body::CustodyReport custody;
@@ -99,6 +115,7 @@ struct CombatReport {
     // A creature target has BodyKind::Creature, a loose prop BodyKind::Other.
     std::vector<body::BodyImpact> impacts;
     std::vector<CombatPropRelease> prop_releases;
+    std::vector<CombatSpent> spent;
 };
 
 // The strike policy of the live game. A player has no health yet, so nothing
@@ -159,6 +176,7 @@ private:
     [[nodiscard]] body::LegalityVerdict Claim(Fighter& fighter, const body::BodyEdge& edge);
     [[nodiscard]] body::LegalityVerdict Handle(Fighter& fighter, const body::BodyEdge& edge);
     void Release(Fighter& fighter, const body::BodyState& state, body::SweepShapeSet& shapes);
+    void Spend(Fighter& fighter, body::SweepShapeSet& shapes);
     void Trace(Fighter& fighter, std::vector<body::RoleContact>& hits) const;
     void Resolve(std::span<const body::RoleContact> group);
 

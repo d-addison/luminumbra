@@ -5,6 +5,7 @@
 #include "HearthLook.h"
 #include "HearthSounds.h"
 #include "HearthUse.h"
+#include "NeedsUse.h"
 #include "PlantUse.h"
 #include "WildfireLook.h"
 #include "luminumbra_client/game/AntColony.h"
@@ -102,6 +103,9 @@ struct HudGameState {
     PlantUse plantUse;
     std::string usePrompt;
     std::string usePromptShown;
+    // The body whose needs are shown: the player's own, alone or visiting. 0 for none.
+    std::uint64_t ownBody = 0;
+    NeedsDisplay needs;
     Luminumbra::Client::WildlifeCapture wildlifeCapture;
 };
 

@@ -5,9 +5,11 @@
 #include "GameSession.h"
 #include "Hearths.h"
 #include "LivingDanger.h"
+#include "SessionAction.h"
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <utility>
 
 namespace Luminumbra::world {
@@ -20,6 +22,9 @@ constexpr float kHead = 1.9f;      // above the feet: where the sky is measured
 constexpr float kChest = 1.1f;     // above the feet: where a fire warms
 constexpr float kFlameRise = 0.6f; // above the hearth, so its own stones do not block it
 constexpr std::size_t kRecordBytes = 4 + 4 * 4;
+// The record of the survival rule. It comes last, and no body has this id.
+constexpr std::uint64_t kRuleEntity = std::numeric_limits<std::uint64_t>::max();
+constexpr std::string_view kSurvivalRule = "\1";
 // Command arguments are floats, which hold every whole number up to here.
 constexpr float kMaxCommandId = 16'777'216.0f;
 
@@ -134,7 +139,8 @@ Commands::Result Report(const BodyNeedsModule& own, std::uint64_t id) {
     const auto percent = [](std::uint32_t value) {
         return std::to_string(value / (kFullNeed / 100)) + " %";
     };
-    const auto condition = BodyNeedsRules::Condition(person->needs);
+    const auto condition =
+        BodyNeedsRules::Condition(person->needs, BodyNeedsRules::Tuning(own.survival()));
     return {Commands::Status::Ok,
             "Body " + std::to_string(id) + ": warmth " + percent(person->needs.warmth) +
                 ", wetness " + percent(person->needs.wetness) + ", food " +
@@ -197,6 +203,54 @@ Commands::Definition SetCommand(BodyNeedsModule* own) {
     return command;
 }
 
+// For a player alone in a world. Players of a shared world act through SessionActions,
+// which knows who asks.
+Commands::Result EatHeld(GameSession* session) {
+    std::optional<body::BodyKey> alone;
+    if (session)
+        for (const auto& participant : session->BodyParticipants())
+            if (participant.key.kind == body::BodyKind::Avatar) {
+                if (alone)
+                    return {Commands::Status::Unavailable, "Several players are in this world"};
+                alone = participant.key;
+            }
+    if (!alone)
+        return {Commands::Status::Unavailable, "Nobody is here to eat"};
+    switch (session->EatHeldItem(*alone)) {
+        case SessionActionResult::Done:
+            return {Commands::Status::Ok, "Eaten"};
+        case SessionActionResult::NothingHeld:
+            return {Commands::Status::Failed, "There is nothing in your hand"};
+        case SessionActionResult::NotFood:
+            return {Commands::Status::Failed, "You cannot eat that"};
+        case SessionActionResult::NotHungry:
+            return {Commands::Status::Failed, "You are not hungry"};
+        default:
+            return {Commands::Status::Failed, "You cannot eat now"};
+    }
+}
+
+Commands::Definition SurvivalCommand(BodyNeedsModule* own) {
+    Commands::Definition command;
+    command.name = "needs.survival";
+    command.description = "Choose survival needs (1) or gentle ones (0) for this world";
+    command.arguments.push_back({.name = "survival",
+                                 .type = Commands::ArgumentType::Float,
+                                 .minimum = 0.0f,
+                                 .maximum = 1.0f});
+    command.authority = Commands::Authority::Authoritative;
+    command.state = own;
+    command.execute = [](void* state, const Commands::Invocation& invocation) -> Commands::Result {
+        const float value = std::get<float>(invocation.arguments[0]);
+        if (value != 0.0f && value != 1.0f)
+            return {Commands::Status::InvalidInput, "Give 1 for survival or 0 for gentle"};
+        static_cast<BodyNeedsModule*>(state)->SetSurvival(value == 1.0f);
+        return {Commands::Status::Ok,
+                value == 1.0f ? "Needs follow the survival rule" : "Needs are gentle"};
+    };
+    return command;
+}
+
 } // namespace
 
 bool BodyNeedsRules::Valid(const BodyNeeds& needs) {
@@ -204,7 +258,12 @@ bool BodyNeedsRules::Valid(const BodyNeeds& needs) {
 }
 
 void BodyNeedsRules::Advance(BodyNeeds& needs, const BodySurroundings& around) {
-    const auto& t = kTuning;
+    Advance(needs, around, kTuning);
+}
+
+void BodyNeedsRules::Advance(BodyNeeds& needs,
+                             const BodySurroundings& around,
+                             const BodyNeedsTuning& t) {
     const std::uint32_t rain = (std::min)(around.rain_milli, 1000u) *
                                (std::min)(around.sky_open_milli, 1000u) / 1000 *
                                t.rain_wet_per_tick / 1000;
@@ -220,7 +279,7 @@ void BodyNeedsRules::Advance(BodyNeeds& needs, const BodySurroundings& around) {
     const std::uint64_t cold = std::uint64_t{kFullNeed - t.soaked_warmth} * needs.wetness /
                                kFullNeed * (1000 - fire) / 1000;
     const auto level = static_cast<std::uint32_t>(kFullNeed - cold);
-    needs.warmth = Lower(needs.warmth, t.warmth_per_tick, level);
+    needs.warmth = Lower(needs.warmth, t.cooling_per_tick, level);
     needs.warmth =
         Raise(needs.warmth, t.warmth_per_tick + t.fire_warmth_per_tick * fire / 1000, level);
 
@@ -228,10 +287,15 @@ void BodyNeedsRules::Advance(BodyNeeds& needs, const BodySurroundings& around) {
 }
 
 body::BodyCondition BodyNeedsRules::Condition(const BodyNeeds& needs) {
-    const std::uint32_t dryness = kFullNeed - needs.wetness / 1000 * kTuning.wet_weight_milli;
+    return Condition(needs, kTuning);
+}
+
+body::BodyCondition BodyNeedsRules::Condition(const BodyNeeds& needs,
+                                              const BodyNeedsTuning& tuning) {
+    const std::uint32_t dryness = kFullNeed - needs.wetness / 1000 * tuning.wet_weight_milli;
     const std::uint32_t worst = (std::min)({needs.warmth, dryness, needs.food});
-    return {.speed_ppm = Ramp(worst, kTuning.slow, kTuning.speed_floor_ppm),
-            .recovery_ppm = Ramp(worst, kTuning.tired, kTuning.recovery_floor_ppm)};
+    return {.speed_ppm = Ramp(worst, tuning.slow, tuning.speed_floor_ppm),
+            .recovery_ppm = Ramp(worst, tuning.tired, tuning.recovery_floor_ppm)};
 }
 
 std::uint32_t BodyNeedsRules::FireWarmth(std::uint32_t heat_milli,
@@ -346,7 +410,8 @@ void BodyNeedsModule::Advance(std::uint64_t tick,
                                 {.rain_milli = probe.rain_milli(head),
                                  .sky_open_milli = record->sky_open_milli,
                                  .water_mm = person.water_mm,
-                                 .fire_milli = FireAt(person.feet, probe)});
+                                 .fire_milli = FireAt(person.feet, probe)},
+                                BodyNeedsRules::Tuning(m_survival));
     }
 }
 
@@ -355,13 +420,24 @@ ComponentCodec BodyNeedsModule::Codec() {
     codec.id = kComponent;
     codec.version = kComponentVersion;
     codec.state = this;
-    codec.max_record_bytes = kMaxPeople * (kRecordBytes + ComponentCodec::kRecordOverheadBytes);
+    codec.max_record_bytes =
+        (kMaxPeople + 1) * (kRecordBytes + ComponentCodec::kRecordOverheadBytes);
     codec.encode = [](const void* state, const entt::registry&, std::vector<ComponentRecord>& out) {
-        for (const auto& person : static_cast<const BodyNeedsModule*>(state)->m_people)
+        const auto& own = *static_cast<const BodyNeedsModule*>(state);
+        for (const auto& person : own.m_people)
             out.push_back({person.key.id, Encode(person)});
+        if (own.m_survival)
+            out.push_back({kRuleEntity, std::string(kSurvivalRule)});
         return true;
     };
     codec.validate = [](std::span<const ComponentRecord> records, std::string& reason) {
+        if (!records.empty() && records.back().entity == kRuleEntity) {
+            if (records.back().bytes != kSurvivalRule) {
+                reason = "unknown rule for body needs";
+                return false;
+            }
+            records = records.first(records.size() - 1);
+        }
         if (records.size() > kMaxPeople) {
             reason = "too many bodies with needs";
             return false;
@@ -379,6 +455,9 @@ ComponentCodec BodyNeedsModule::Codec() {
         [](void* state, entt::registry&, std::span<const ComponentRecord> records) noexcept {
             auto& own = *static_cast<BodyNeedsModule*>(state);
             own.m_people.clear();
+            own.m_survival = !records.empty() && records.back().entity == kRuleEntity;
+            if (own.m_survival)
+                records = records.first(records.size() - 1);
             for (const auto& record : records) {
                 BodyNeedsRecord person;
                 if (own.m_people.size() < kMaxPeople && Decode(record, person) == nullptr)
@@ -399,10 +478,11 @@ SessionModule BodyNeedsModule::Module() {
                      .state = this,
                      .run =
                          [](void* state, const SessionTaskContext& context) {
-                             for (const auto& person :
-                                  static_cast<BodyNeedsModule*>(state)->m_people)
+                             const auto& own = *static_cast<BodyNeedsModule*>(state);
+                             const auto& tuning = BodyNeedsRules::Tuning(own.m_survival);
+                             for (const auto& person : own.m_people)
                                  (void)context.session.SetBodyCondition(
-                                     person.key, BodyNeedsRules::Condition(person.needs));
+                                     person.key, BodyNeedsRules::Condition(person.needs, tuning));
                          }},
                     // After the bodies, the weather and the fires of this tick are final.
                     {.id = "needs.advance",
@@ -412,6 +492,13 @@ SessionModule BodyNeedsModule::Module() {
                      .run = [](void* state, const SessionTaskContext& context) {
                          AdvanceSession(*static_cast<BodyNeedsModule*>(state), context);
                      }}};
+    module.start = [](void* state, GameSession& session, ModuleRegistry&) noexcept {
+        static_cast<BodyNeedsModule*>(state)->m_session = &session;
+        return true;
+    };
+    module.stop = [](void* state, GameSession&) noexcept {
+        static_cast<BodyNeedsModule*>(state)->m_session = nullptr;
+    };
     // The component holds all state, and a checkpoint already carries that.
     module.checkpoint = SessionModuleState{.version = 1,
                                            .max_bytes = 1,
@@ -425,7 +512,16 @@ SessionModule BodyNeedsModule::Module() {
                                                [](void*, std::string_view bytes) {
                                                    return bytes.empty();
                                                }};
-    module.commands = {EatCommand(this), SetCommand(this)};
+    module.commands = {EatCommand(this), SetCommand(this), SurvivalCommand(this)};
+    Commands::Definition eat;
+    eat.name = "needs.eat_held";
+    eat.description = "Eat the food in your hand";
+    eat.authority = Commands::Authority::Authoritative;
+    eat.state = this;
+    eat.execute = [](void* state, const Commands::Invocation&) {
+        return EatHeld(static_cast<BodyNeedsModule*>(state)->m_session);
+    };
+    module.commands.push_back(std::move(eat));
     return module;
 }
 

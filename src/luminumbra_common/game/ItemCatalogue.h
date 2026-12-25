@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -35,7 +36,16 @@ struct ItemDefinition {
     std::uint32_t despawn_after = 0;
     std::uint32_t payload = 0;
     std::optional<ItemRender> render;
+    // Optional in the file. The physical material that it sounds like; empty is silent.
+    std::string sound;
+    // Optional in the file. How it looks while no model is installed; empty is a plain box.
+    std::string fallback;
+    // Optional in the file. The food that eating it gives, in thousandths of a full stomach.
+    // Zero: it cannot be eaten.
+    std::uint32_t food_milli = 0;
 };
+
+inline constexpr std::uint32_t kMaxFoodMilli = 1000;
 
 struct KitPartReference {
     std::string_view kit, part;
@@ -80,6 +90,13 @@ public:
     // Strict, transactional parsing/loading: failure leaves out unchanged.
     static bool parse(std::string_view bytes, ItemCatalogue& out, std::string& error);
     static bool load(const std::filesystem::path& path, ItemCatalogue& out, std::string& error);
+    // The catalogue under a data root. Null without an error where none is installed.
+    [[nodiscard]] static std::shared_ptr<const ItemCatalogue>
+    Installed(const std::filesystem::path& root, std::string& error);
+    // Equal for equal files. Worlds that share a session need the same one.
+    [[nodiscard]] std::uint64_t Digest() const {
+        return m_digest;
+    }
     [[nodiscard]] const ItemDefinition* FindByName(std::string_view name) const;
     [[nodiscard]] const ItemDefinition* FindByType(std::uint32_t type) const;
     // Every type with the ID of its item, in ascending order.
@@ -100,6 +117,7 @@ public:
 private:
     std::map<std::string, ItemDefinition, std::less<>> m_items;
     std::map<std::uint32_t, std::string> m_types;
+    std::uint64_t m_digest = 0;
     Luminumbra::Containers::ItemTraitsTable m_containerTraits;
 };
 } // namespace luminumbra::game

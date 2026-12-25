@@ -159,6 +159,22 @@ TEST_F(PlayerChoicesScreenTest, ANewWorldHasWildfireOnlyWhenChosen) {
     EXPECT_FALSE(ui_->GetWorldCreationPreviewState().wildfire);
 }
 
+TEST_F(PlayerChoicesScreenTest, ANewWorldIsGentleUnlessSurvivalIsChosen) {
+    auto* page = Open("world_creation");
+    ASSERT_NE(page, nullptr);
+    auto* rules = page->GetElementById("world_rules_row");
+    ASSERT_NE(rules, nullptr);
+    auto* needs = dynamic_cast<Rml::ElementFormControlSelect*>(page->GetElementById("world_needs"));
+    ASSERT_NE(needs, nullptr);
+    EXPECT_TRUE(rules->Contains(needs));
+    EXPECT_FALSE(ui_->GetWorldCreationPreviewState().survival);
+    needs->SetValue("survival");
+    EXPECT_TRUE(ui_->GetWorldCreationPreviewState().survival);
+    EXPECT_FALSE(ui_->GetWorldCreationPreviewState().wildfire) << "each rule is its own choice";
+    needs->SetValue("gentle");
+    EXPECT_FALSE(ui_->GetWorldCreationPreviewState().survival);
+}
+
 TEST_F(PlayerChoicesScreenTest, LanguageChangesTheOpenScreenAndBack) {
     auto* settings = Open("settings");
     ASSERT_NE(settings, nullptr);
