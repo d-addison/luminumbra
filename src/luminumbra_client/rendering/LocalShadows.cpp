@@ -1,10 +1,32 @@
 #include "rendering/LocalShadows.h"
 
 #include <algorithm>
+#include <glm/ext/matrix_clip_space.hpp>
+#include <glm/ext/matrix_transform.hpp>
 #include <glm/geometric.hpp>
+#include <glm/trigonometric.hpp>
 #include <vector>
 
 namespace Luminumbra::Rendering {
+
+std::array<glm::mat4, 6> LocalShadowFaces(const glm::vec3& light, float radius) {
+    struct Face {
+        glm::vec3 forward, up;
+    };
+    constexpr std::array<Face, 6> faces{{{{1, 0, 0}, {0, 1, 0}},
+                                         {{-1, 0, 0}, {0, 1, 0}},
+                                         {{0, 1, 0}, {0, 0, 1}},
+                                         {{0, -1, 0}, {0, 0, 1}},
+                                         {{0, 0, 1}, {0, 1, 0}},
+                                         {{0, 0, -1}, {0, 1, 0}}}};
+    const auto lens = glm::perspectiveRH_NO(
+        glm::radians(90.0f), 1.0f, kLocalShadowNearM, std::max(radius, 2 * kLocalShadowNearM));
+    std::array<glm::mat4, 6> views;
+    std::ranges::transform(faces, views.begin(), [&](const Face& face) {
+        return lens * glm::lookAtRH(light, light + face.forward, face.up);
+    });
+    return views;
+}
 
 int LocalShadowChooser::Choose(std::span<const PointLight> lights,
                                const glm::vec3& camera,

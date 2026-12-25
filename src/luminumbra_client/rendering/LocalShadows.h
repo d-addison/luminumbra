@@ -5,6 +5,8 @@
 #include "RenderFrameTypes.h"
 #include "ShadowAtlasBudget.h"
 
+#include <array>
+#include <glm/mat4x4.hpp>
 #include <glm/vec3.hpp>
 #include <span>
 
@@ -14,6 +16,13 @@ namespace Luminumbra::Rendering {
 // light that casts shadows has to lie inside.
 inline constexpr float kLocalShadowRangeM = 40.0f;
 inline constexpr std::uint32_t kLocalShadowSize = 512;
+
+// Nothing nearer to the light than this casts a shadow.
+inline constexpr float kLocalShadowNearM = 0.25f;
+
+// One view along each axis: +X, -X, +Y, -Y, +Z, -Z. Together they cover every direction. The
+// lighting shader picks the view of a surface by the largest axis of its offset from the light.
+[[nodiscard]] std::array<glm::mat4, 6> LocalShadowFaces(const glm::vec3& light, float radius);
 
 class LocalShadowChooser {
 public:

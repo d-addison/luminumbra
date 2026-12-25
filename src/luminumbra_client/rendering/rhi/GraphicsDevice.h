@@ -249,6 +249,7 @@ struct Blit {
 struct ComputeDispatch;
 struct SceneDraw;
 struct ShadowDraw;
+struct LocalShadowDraw;
 struct LineDraw;
 struct ParticleDraw;
 struct WaterfallDraw;
@@ -312,6 +313,7 @@ public:
     [[nodiscard]] virtual bool
     copy_color(const RenderResourceRegistry&, TargetHandle, TextureHandle, Extent) = 0;
     [[nodiscard]] virtual bool draw_shadow(const ShadowDraw& draw) = 0;
+    [[nodiscard]] virtual bool draw_local_shadow(const LocalShadowDraw& draw) = 0;
     [[nodiscard]] virtual bool draw_static(const StaticBatch& batch) = 0;
     [[nodiscard]] virtual bool draw_static_casters(const StaticCasterBatch& batch) = 0;
     [[nodiscard]] virtual FoliageResult draw_foliage(const FoliageDraw& draw) = 0;

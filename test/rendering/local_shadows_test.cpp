@@ -2,6 +2,9 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
+#include <cmath>
+#include <glm/geometric.hpp>
 #include <vector>
 
 namespace Luminumbra::Rendering {
@@ -11,6 +14,31 @@ constexpr glm::vec3 kForward{0.0f, 0.0f, -1.0f};
 
 PointLight Fire(std::uint32_t id, glm::vec3 position, float intensity = 4.0f) {
     return {position, 7.0f, glm::vec3(1.0f), intensity, id, true};
+}
+
+// Exactly one view sees each direction, and it is the one of the largest axis.
+TEST(LocalShadows, SixFacesCoverEveryDirectionOnce) {
+    constexpr glm::vec3 light{3.0f, -2.0f, 5.0f};
+    const auto faces = LocalShadowFaces(light, 7.0f);
+    std::array<int, 6> used{};
+    for (int step = 0; step < 4000; ++step) {
+        const float y = 1.0f - (2.0f * float(step) + 1.0f) / 4000.0f;
+        const float turn = 2.399963f * float(step);
+        const float ring = std::sqrt(1.0f - y * y);
+        const glm::vec3 way{ring * std::cos(turn), y, ring * std::sin(turn)};
+        const auto size = glm::abs(way);
+        const int axis = size.x >= size.y && size.x >= size.z ? 0 : size.y >= size.z ? 1 : 2;
+        const int expected = 2 * axis + (way[axis] < 0.0f ? 1 : 0);
+        for (int face = 0; face < 6; ++face) {
+            const auto clip = faces[std::size_t(face)] * glm::vec4(light + 5.0f * way, 1.0f);
+            const bool seen =
+                std::abs(clip.x) < clip.w && std::abs(clip.y) < clip.w && std::abs(clip.z) < clip.w;
+            EXPECT_EQ(seen, face == expected) << step << ' ' << face;
+        }
+        ++used[std::size_t(expected)];
+    }
+    for (const int count : used)
+        EXPECT_GT(count, 0);
 }
 
 TEST(LocalShadows, ChoosesOnlyALitFireInRange) {

@@ -8204,7 +8204,8 @@ class PassCallerStateContract(unittest.TestCase):
         stage = block(pipeline, "void RenderPipeline::execute_stage_shadow(")
         self.assertRegex(stage, r"m_shadow_pass->execute\(shadow_ctx,\s*shadow_input,\s*caller\)")
         self.assertIn("current_device().graphics().draw_shadow(draw)", execute)
-        paths = (stage, execute, encode, block(adapter, "void draw_depth("),
+        paths = (stage, execute, encode, block(adapter, "bool Gl::draw_local_shadow("),
+                 block(adapter, "void draw_depth("),
                  block(adapter, "void draw_tint("), block(adapter, "bool resolve("),
                  block(adapter, "GeometryHandle shadow_quad("),
                  block(depth, "void RasterState::Restore()"),
@@ -8222,8 +8223,15 @@ class PassCallerStateContract(unittest.TestCase):
             self.assertNotIn("execute_external(", path)
             self.assertNotIn("glPolygonOffset", path)
         self.assertIn("draw.caller.Restore()", encode)
-        self.assertLess(encode.index("ReplayRollback restore_raster"), encode.index("glClipControl("))
         self.assertLess(encode.index("draw_depth("), encode.index("draw_tint("))
+        local = block(adapter, "bool Gl::draw_local_shadow(")
+        self.assertIn("draw.faces.caller.Restore()", local)
+        # The first state change is the clip control in draw_depth, after the rollback is armed.
+        self.assertIn("glClipControl(", block(adapter, "void draw_depth("))
+        for entry in (encode, local):
+            armed = entry.index("ReplayRollback restore_raster")
+            self.assertLess(armed, entry.index("draw_depth("))
+            self.assertNotRegex(entry[:armed], r"\bgl[A-Z]\w*\s*\(")
 
     def test_tree_caster_gate_clock_and_scheduled_submission_are_wired(self):
         pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")

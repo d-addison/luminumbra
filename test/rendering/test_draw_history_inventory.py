@@ -46,7 +46,7 @@ FIXED = {
     "water": "WaterDraw WaterDrawItem WaterMotionDraw WaterfallDraw CausticsDraw",
     "particles": "ParticleDraw",
     "transparent": ("GlassAccum GlassResolve GlassPaneItem StaticGlass RuntimeGlassBatch "
-                    "Overlay ShadowDraw"),
+                    "Overlay ShadowDraw LocalShadowDraw"),
     "sky": "Dome Composite",
     "other": ("AtlasBake DecalDraw DecalBoxes Presentation ClearColor Deferred Resolve UiDraw "
               "DebugViewPass FogReadback WorldLoadingVisualizer LoadingDraw LineDraw "
@@ -82,6 +82,7 @@ PRODUCERS = {
     "passes/ParticlePass.cpp": [("draw_particles", "ParticleDraw")],
     "passes/PlantProcgenPass.cpp": [("draw_scene", "PlantDraw")],
     "passes/PostPass.h": [("draw_fullscreen", "Presentation")],
+    "passes/LocalShadowPass.cpp": [("draw_local_shadow", "LocalShadowDraw")],
     "passes/ShadowPass.cpp": [("draw_shadow_casters", "SkinnedCasterDraw"),
                               ("draw_creature_casters", "SkinnedCasterDraw"),
                               ("draw_held_casters", "CasterDraw"),

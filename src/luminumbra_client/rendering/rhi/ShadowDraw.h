@@ -22,9 +22,11 @@ void destroy_shadow_map(RenderResourceRegistry&, ShadowMap&);
 GeometryHandle shadow_quad(RenderResourceRegistry&, const ShadowPassInput&);
 
 struct ShadowDraw;
+struct LocalShadowDraw;
 namespace Gl {
 bool draw_shadow(const ShadowDraw&);
-}
+bool draw_local_shadow(const LocalShadowDraw&);
+} // namespace Gl
 
 // Locations stay private to the adapter and retire with the pass.
 class ShadowParameters {
@@ -34,6 +36,7 @@ public:
 
 private:
     friend bool Gl::draw_shadow(const ShadowDraw&);
+    friend bool Gl::draw_local_shadow(const LocalShadowDraw&);
     struct Storage;
     std::unique_ptr<Storage> storage_;
 };
@@ -61,6 +64,17 @@ struct ShadowLayer {
     bool tint = false;
 };
 
+// What the depth of every kind of shadow needs. Layer i uses matrix i, whose depth lies
+// between -1 and 1.
+struct ShadowLayers {
+    u32 resolution;
+    RasterState caller;
+    ProgramHandle terrain{}, caster{};
+    std::span<const glm::mat4> matrices;
+    std::span<const ShadowLayer> layers;
+    ShadowSubmit submit_terrain, submit_caster;
+};
+
 struct ShadowDraw {
     // Only the tint panes draw directly. Terrain and caster callbacks carry their own tags.
     static constexpr HistoryClass history_class = HistoryClass::Transparent;
@@ -76,6 +90,31 @@ struct ShadowDraw {
     ShadowSubmit submit_terrain, submit_caster;
     GeometryHandle quad{};
     std::span<const GlassPaneItem> panes{};
+
+    ShadowLayers depth_layers() const {
+        return {
+            resolution, caller, terrain, caster, matrices, layers, submit_terrain, submit_caster};
+    }
+};
+
+// The six views of a light that shines in every direction.
+inline constexpr std::size_t kLocalShadowFaces = 6;
+struct LocalShadowTargets {
+    TextureHandle depth;
+    TargetHandle target;
+};
+// Null if either image cannot be made. The caller owns both until it destroys them.
+LocalShadowTargets create_local_shadow(RenderResourceRegistry&, u32 resolution);
+void destroy_local_shadow(RenderResourceRegistry&, LocalShadowTargets&);
+
+struct LocalShadowDraw {
+    // Like ShadowDraw, its callbacks carry their own tags.
+    static constexpr HistoryClass history_class = HistoryClass::Transparent;
+
+    const RenderResourceRegistry& resources;
+    LocalShadowTargets targets;
+    ShadowParameters& parameters;
+    ShadowLayers faces;
 };
 
 } // namespace Rhi

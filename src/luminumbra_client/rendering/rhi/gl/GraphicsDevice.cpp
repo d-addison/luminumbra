@@ -645,6 +645,9 @@ private:
     bool draw_shadow(const ShadowDraw& command) override {
         return Gl::draw_shadow(command);
     }
+    bool draw_local_shadow(const LocalShadowDraw& command) override {
+        return Gl::draw_local_shadow(command);
+    }
     bool draw_static(const StaticBatch& batch) override {
         return Gl::draw_static(batch);
     }

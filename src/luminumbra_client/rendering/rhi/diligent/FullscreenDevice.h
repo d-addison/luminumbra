@@ -34,6 +34,7 @@ struct IndexedRange;
 struct IndirectRange;
 struct ParticleInstance;
 struct ParticleMotionHistory;
+struct ShadowLayers;
 struct StaticGlass;
 } // namespace Luminumbra::Rendering::Rhi
 
@@ -537,8 +538,9 @@ private:
     bool plan_impostors(const ImpostorDraw& draw, Program& program, Steps& steps);
     static glm::mat4 light_space(const glm::mat4& matrix);
     static bool has_parameter(const Program* program, std::string_view name, UniformType type);
+    bool check_shadow_layers(const ShadowLayers& draw);
     bool check_shadow(const ShadowDraw& draw);
-    bool draw_shadow_depth(const ShadowDraw& draw);
+    bool draw_shadow_depth(const ShadowLayers& draw, TextureHandle image);
     bool plan_shadow_tint(const ShadowDraw& draw, Program* program, Steps& steps);
     void keep_terrain(ProgramHandle program, Step step, Views views);
     bool plan_terrain(const TerrainDraw& draw,
@@ -620,6 +622,7 @@ private:
     bool copy_depth(const Blit&, bool) override;
     bool copy_color(const RenderResourceRegistry&, TargetHandle, TextureHandle, Extent) override;
     bool draw_shadow(const ShadowDraw&) override;
+    bool draw_local_shadow(const LocalShadowDraw&) override;
     bool draw_static(const StaticBatch&) override;
     bool draw_static_casters(const StaticCasterBatch&) override;
     FoliageResult draw_foliage(const FoliageDraw&) override;
