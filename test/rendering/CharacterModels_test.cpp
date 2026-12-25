@@ -641,7 +641,8 @@ TEST(CharacterModelsTest, EveryInstalledPackIsAFigureForEveryRoleAndHidesItsHead
             for (std::size_t move = 0; move < static_cast<std::size_t>(Move::Count); ++move) {
                 if (static_cast<Move>(move) == Move::Jog)
                     continue; // optional
-                EXPECT_TRUE(figure->Has(static_cast<Move>(move))) << race << " " << kMoveClips[move];
+                EXPECT_TRUE(figure->Has(static_cast<Move>(move)))
+                    << race << " " << kMoveClips[move];
             }
         }
         const auto* own = models.Find(race, CharacterRole::Player);
