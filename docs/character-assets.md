@@ -532,9 +532,20 @@ The choice is kept with the player on this machine, in `player_character.json` n
 to the user settings (schema `luminumbra.player_character.v1`, one `race` field), not in
 any world save. A choice that names a locked or unknown race is reported and ignored.
 
-`PlayerRace::Pick(id, file, error)` is the single call a character screen makes (there is none
-yet; the owner wants 2D sketches first). It chooses and stores in one step and changes nothing
-when the race is locked or the file cannot be written. The next world begins as the choice.
+The new-world page (`data/ui/world_creation.rml`) has a **Character** group that shows one
+character at a time, with an arrow to the previous and the next one; only the races a new
+player may begin as are listed, so a locked race is not shown. Arrows wrap. A click on an arrow,
+the Left and Right keys and the controller's pad (which the game turns into arrow keys) all move
+it, and the arrows are reachable with Tab, so the page works with a mouse, a keyboard and a
+controller. The arrows of the world name field stay with that field. With one race the arrows
+are hidden, and with none the group is.
+
+Nothing is kept until the world is made: **Create world** calls
+`PlayerRace::Pick(id, file, error)` for the shown race, which chooses and stores in one step and
+changes nothing when the race is locked or the file cannot be written (the run then still begins
+as the choice). The next world begins as the choice. Dipsnout shows with its stand-in until its
+model is installed. The large figure is an empty frame that a style rule can fill per race
+(`.character-figure[data-race=lowhead]`); no portrait is shipped yet.
 
 ### The race of players in a joined world
 

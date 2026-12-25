@@ -224,6 +224,11 @@ body#main_menu {
 #world_creation_form .form-group label { margin-bottom: 2dp; color: $muted; }
 #world_creation_form .form-control { width: 100%; }
 .preset-row, .param-tabs, .preview-weather-row { display: flex; flex-wrap: wrap; }
+.character-picker { display: flex; flex-direction: row; align-items: center; }
+.character-arrow { flex: none; min-width: 44dp; min-height: 96dp; line-height: 96dp; font-size: 1.5rem; padding: 0; }
+.character-card { flex: 1; margin: 0 8dp; text-align: center; }
+.character-figure { height: 120dp; margin-bottom: 4dp; border: 1dp $rule; border-radius: 3dp; background-color: $field; }
+.character-name { font-size: 1.25rem; color: $highlight; }
 .preset-chip, .param-tab, .preview-weather, .preview-reset {
     font-size: 0.9375rem; padding: 0 10dp; margin: 0 5dp 4dp 0; line-height: 32dp;
 }

@@ -730,6 +730,103 @@ TEST(UiPageLoadTest, CreationCanScrollToItsActionAtSmallWindowSizes) {
     ui.Shutdown();
 }
 
+namespace {
+
+std::string InnerText(Rml::ElementDocument* doc, const char* id) {
+    auto* element = doc->GetElementById(id);
+    return element ? element->GetInnerRML() : std::string("missing ") + id;
+}
+
+} // namespace
+
+TEST(UiPageLoadTest, CreationShowsOneCharacterAtATimeAndKeepsTheOneShown) {
+    HiddenGlContext context;
+    if (!context.ready()) {
+        GTEST_SKIP() << context.error();
+    }
+    Luminumbra::Client::Rml_UIManager ui(SourceRoot().string() + "/");
+    ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
+    ui.Init(context.window(), nullptr);
+    std::vector<std::string> chosen;
+    std::vector<std::string> created;
+    ui.SetCharacterChoice(
+        [] {
+            return Luminumbra::Client::UI::CharacterOptions{{"lowhead", "dipsnout"}, "lowhead"};
+        },
+        [&chosen](const std::string& id) {
+            chosen.push_back(id);
+            return true;
+        });
+    ui.SetWorldCreationCallback([&created](const std::string& name,
+                                           const std::string&,
+                                           const std::string&,
+                                           const std::vector<Luminumbra::Client::WorldGenParam>&) {
+        created.push_back(name);
+    });
+    ui.RequestLoadDocument("world_creation.rml");
+    ui.Update();
+    auto* doc = FindDocumentByBodyId(ui.GetContext(), "world_creation");
+    ASSERT_NE(doc, nullptr);
+    EXPECT_FALSE(doc->GetElementById("character_group")->IsClassSet("hidden"));
+    EXPECT_EQ(InnerText(doc, "character_name"), "Lowhead");
+
+    // A click on an arrow, then each key a keyboard or a pad gives while an arrow has the focus.
+    doc->GetElementById("character_next")->Click();
+    EXPECT_EQ(InnerText(doc, "character_name"), "Dipsnout");
+    doc->GetElementById("character_next")->Focus();
+    ui.KeyCallback(context.window(), GLFW_KEY_RIGHT, 0, GLFW_PRESS, 0);
+    ui.KeyCallback(context.window(), GLFW_KEY_RIGHT, 0, GLFW_RELEASE, 0);
+    EXPECT_EQ(InnerText(doc, "character_name"), "Lowhead");
+    ui.KeyCallback(context.window(), GLFW_KEY_LEFT, 0, GLFW_PRESS, 0);
+    ui.KeyCallback(context.window(), GLFW_KEY_LEFT, 0, GLFW_RELEASE, 0);
+    EXPECT_EQ(InnerText(doc, "character_name"), "Dipsnout");
+
+    // The arrows of a text field stay with the text field.
+    doc->GetElementById("world_name")->Focus();
+    ui.KeyCallback(context.window(), GLFW_KEY_LEFT, 0, GLFW_PRESS, 0);
+    ui.KeyCallback(context.window(), GLFW_KEY_LEFT, 0, GLFW_RELEASE, 0);
+    EXPECT_EQ(InnerText(doc, "character_name"), "Dipsnout");
+
+    // Nothing is kept until the world is made, and then the shown one is.
+    EXPECT_TRUE(chosen.empty());
+    doc->GetElementById("create_btn")->Click();
+    EXPECT_EQ(chosen, std::vector<std::string>{"dipsnout"});
+    EXPECT_EQ(created.size(), 1u);
+    ui.Shutdown();
+}
+
+static void ExpectCharacterGroupFor(bool any) {
+    HiddenGlContext context;
+    if (!context.ready()) {
+        GTEST_SKIP() << context.error();
+    }
+    Luminumbra::Client::Rml_UIManager ui(SourceRoot().string() + "/");
+    ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
+    ui.Init(context.window(), nullptr);
+    ui.SetCharacterChoice(
+        [any] {
+            return Luminumbra::Client::UI::CharacterOptions{
+                any ? std::vector<std::string>{"lowhead"} : std::vector<std::string>{}, "lowhead"};
+        },
+        [](const std::string&) { return true; });
+    ui.RequestLoadDocument("world_creation.rml");
+    ui.Update();
+    auto* doc = FindDocumentByBodyId(ui.GetContext(), "world_creation");
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(doc->GetElementById("character_group")->IsClassSet("hidden"), !any);
+    EXPECT_TRUE(doc->GetElementById("character_prev")->IsClassSet("hidden"));
+    EXPECT_TRUE(doc->GetElementById("character_next")->IsClassSet("hidden"));
+    ui.Shutdown();
+}
+
+TEST(UiPageLoadTest, CreationHidesTheCharacterArrowsWithOneRace) {
+    ExpectCharacterGroupFor(true);
+}
+
+TEST(UiPageLoadTest, CreationHidesTheCharacterGroupWithNoRace) {
+    ExpectCharacterGroupFor(false);
+}
+
 TEST(UiPageLoadTest, NestedBackAndEscapeRestorePauseFocus) {
     HiddenGlContext context;
     if (!context.ready()) {

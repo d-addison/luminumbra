@@ -253,6 +253,10 @@ public:
     void SetPauseActionCallback(PauseActionCallback cb) {
         m_actions.Set(GameUi::kPause, std::move(cb));
     }
+    void SetCharacterChoice(CharacterOptionsGetter options, CharacterChooser choose) {
+        m_actions.Set(GameUi::kCharacterOptions, std::move(options));
+        m_actions.Set(GameUi::kChooseCharacter, std::move(choose));
+    }
 
     void SetDeveloperDebuggerVisible(bool visible);
     bool DeveloperDebuggerVisible() const;
@@ -379,6 +383,8 @@ private:
     std::string m_activeBodyId;
     std::uint64_t m_documentGeneration = 0;
     std::string m_selectedWorldId;
+    // The character screen of the new-world page, shown while that page is.
+    std::shared_ptr<UI::CharacterPicker> m_characterPicker;
 
     UI::ColorVisionPalette m_colorVision = UI::ColorVisionPalette::Default;
     UI::ScreenText m_screenText;

@@ -34,6 +34,22 @@
                                class="form-control" />
                     </div>
 
+                    <!-- Character, one at a time: the shown race with an arrow to each
+                         neighbour. Only races a new player may begin as are listed (C++ fills
+                         the name and hides the arrows when there is one). Left and Right, the
+                         controller's pad and a click on an arrow all move it. -->
+                    <div class="form-group hidden" id="character_group">
+                        <label>Character</label>
+                        <div class="character-picker" id="character_picker">
+                            <button type="button" id="character_prev" class="character-arrow">&lt;</button>
+                            <div class="character-card">
+                                <div class="character-figure" id="character_figure"></div>
+                                <div class="character-name" id="character_name"></div>
+                            </div>
+                            <button type="button" id="character_next" class="character-arrow">&gt;</button>
+                        </div>
+                    </div>
+
                     <!-- World type: visual preset chips; hidden select keeps C++ read. -->
                     <div class="form-group">
                         <label>Landscape</label>
