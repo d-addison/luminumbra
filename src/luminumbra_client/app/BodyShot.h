@@ -29,18 +29,30 @@ namespace Luminumbra::Client::App {
 class LocalBodySession;
 
 struct BodyShotOptions {
-    enum class Stance : std::uint8_t { Stand, Crouch, Crawl };
-    enum class View : std::uint8_t { First, Outside };
-    enum class Place : std::uint8_t { Open, Wall, Corner, Ceiling };
+    enum class Stance : std::uint8_t {
+        Stand,
+        Crouch,
+        Crawl
+    };
+    enum class View : std::uint8_t {
+        First,
+        Outside
+    };
+    enum class Place : std::uint8_t {
+        Open,
+        Wall,
+        Corner,
+        Ceiling
+    };
     bool enabled = false;
-    std::string race;         // an id of the race table
+    std::string race; // an id of the race table
     Stance stance = Stance::Stand;
-    float speed = 0.0f;       // metres per second along the view; 0 stands still
+    float speed = 0.0f; // metres per second along the view; 0 stands still
     View view = View::First;
-    float pitch = 0.0f;       // degrees, up is positive
-    float yaw = 0.0f;         // degrees turned to the right from the way the body starts
-    float distance = 3.0f;    // metres from the body, for the outside view
-    float angle = 90.0f;      // degrees around the body from its front; 90 is its right side
+    float pitch = 0.0f;    // degrees, up is positive
+    float yaw = 0.0f;      // degrees turned to the right from the way the body starts
+    float distance = 3.0f; // metres from the body, for the outside view
+    float angle = 90.0f;   // degrees around the body from its front; 90 is its right side
     Place place = Place::Open;
     // Metres from the feet to the wall or the corner's walls, or from the feet to the underside
     // of the ceiling.
@@ -56,8 +68,8 @@ ParseBodyShot(int argc, char* argv[], int timelapse_frames, std::string& error);
 // What the script can read of the body, once a frame.
 struct BodyShotReading {
     std::uint8_t posture = 0;
-    float pitch = 0.0f;  // degrees of the view
-    float yaw = 0.0f;    // degrees of the view
+    float pitch = 0.0f; // degrees of the view
+    float yaw = 0.0f;   // degrees of the view
 };
 
 struct BodyShotCommand {
@@ -76,7 +88,8 @@ public:
     // `ready` is false while the place is not built, so the body stays where it is. `halt` holds
     // a body that has walked up to a wall: the game slides a body along a wall it walks at, and
     // the shot wants it standing at the wall.
-    [[nodiscard]] BodyShotCommand Step(const BodyShotReading& reading, bool ready, bool halt = false);
+    [[nodiscard]] BodyShotCommand
+    Step(const BodyShotReading& reading, bool ready, bool halt = false);
 
     [[nodiscard]] bool StanceReached() const {
         return stance_reached_;

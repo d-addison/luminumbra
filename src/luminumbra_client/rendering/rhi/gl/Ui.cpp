@@ -532,8 +532,7 @@ bool Canvas::update_texture(Token token,
                             int height) {
     const auto handle = texture(token);
     if (!handle || width < 1 || height < 1 ||
-        pixels.size() != static_cast<u64>(width) * static_cast<u64>(height) * 4 ||
-        without_opengl())
+        pixels.size() != static_cast<u64>(width) * static_cast<u64>(height) * 4 || without_opengl())
         return false;
     const auto name = Resources::name(storage->resources, handle);
     GLint bound = 0;

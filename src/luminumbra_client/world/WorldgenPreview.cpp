@@ -72,8 +72,7 @@ Luminumbra::Vec3 WorldgenPreview::look_at_center() {
 Luminumbra::Vec3 WorldgenPreview::figure_stand() const {
     if (!m_world)
         return Luminumbra::Vec3(0.0f);
-    return Luminumbra::Vec3(
-        kCenterX, m_world->GetTerrainHeightAt(kCenterX, kCenterZ), kCenterZ);
+    return Luminumbra::Vec3(kCenterX, m_world->GetTerrainHeightAt(kCenterX, kCenterZ), kCenterZ);
 }
 
 WorldgenPreview::WorldgenPreview() {

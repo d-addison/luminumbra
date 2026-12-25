@@ -2,12 +2,12 @@
 
 #include "luminumbra_client/app/LocalBodySession.h"
 #include "luminumbra_client/core/RuntimeScenarioConfig.h"
+#include "luminumbra_client/player/InputActions.h"
+#include "luminumbra_client/rendering/Camera.h"
 #include "luminumbra_common/core/Log.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/GameSession.h"
-#include "luminumbra_client/player/InputActions.h"
-#include "luminumbra_client/rendering/Camera.h"
 
 #include <algorithm>
 #include <charconv>
@@ -177,18 +177,28 @@ ParseBodyShot(int argc, char* argv[], int timelapse_frames, std::string& error) 
         float high;
         const char* range;
     };
-    for (const Field& item : {Field{speed, "--timelapse-body-speed", options.speed, 0.0f,
-                                        kMaxSpeed, "0 to 8 metres per second"},
-                                Field{pitch, "--timelapse-body-pitch", options.pitch, -89.0f,
-                                        89.0f, "-89 to 89 degrees"},
-                                Field{yaw, "--timelapse-body-yaw", options.yaw, -180.0f,
-                                        180.0f, "-180 to 180 degrees"},
-                                Field{distance, "--timelapse-body-distance", options.distance,
-                                        1.0f, 10.0f, "1 to 10 metres"},
-                                Field{angle, "--timelapse-body-angle", options.angle, -180.0f,
-                                        180.0f, "-180 to 180 degrees"},
-                                Field{gap, "--timelapse-body-gap", options.gap, 0.3f, 3.0f,
-                                        "0.3 to 3 metres"}}) {
+    for (const Field& item :
+         {Field{speed,
+                "--timelapse-body-speed",
+                options.speed,
+                0.0f,
+                kMaxSpeed,
+                "0 to 8 metres per second"},
+          Field{pitch, "--timelapse-body-pitch", options.pitch, -89.0f, 89.0f, "-89 to 89 degrees"},
+          Field{yaw, "--timelapse-body-yaw", options.yaw, -180.0f, 180.0f, "-180 to 180 degrees"},
+          Field{distance,
+                "--timelapse-body-distance",
+                options.distance,
+                1.0f,
+                10.0f,
+                "1 to 10 metres"},
+          Field{angle,
+                "--timelapse-body-angle",
+                options.angle,
+                -180.0f,
+                180.0f,
+                "-180 to 180 degrees"},
+          Field{gap, "--timelapse-body-gap", options.gap, 0.3f, 3.0f, "0.3 to 3 metres"}}) {
         if (!item.raw.has)
             continue;
         const auto number = Number(item.raw.text);
@@ -207,7 +217,8 @@ ParseBodyShot(int argc, char* argv[], int timelapse_frames, std::string& error) 
 
 BodyShotDriver::BodyShotDriver(const BodyShotOptions& options,
                                const std::array<std::int32_t, 4>& speeds_mm_s)
-    : options_(options), speeds_(speeds_mm_s) {}
+    : options_(options)
+    , speeds_(speeds_mm_s) {}
 
 BodyShotDriver::Pace BodyShotDriver::PaceFor() const {
     Pace pace;
@@ -263,15 +274,15 @@ BodyShotCommand BodyShotDriver::Step(const BodyShotReading& reading, bool ready,
             ++stalled_;
         }
     }
-    view_reached_ = (std::abs(pitch_error) <= kPitchTolerance &&
-                     std::abs(yaw_error) <= kYawTolerance) ||
-                    stalled_ > kViewStallFrames;
+    view_reached_ =
+        (std::abs(pitch_error) <= kPitchTolerance && std::abs(yaw_error) <= kYawTolerance) ||
+        stalled_ > kViewStallFrames;
     if (std::abs(yaw_error) > kYawTolerance * 0.5f)
-        command.look_dx = std::clamp(static_cast<double>(yaw_error * kLookGain), -kLookStepMax,
-                                     kLookStepMax);
+        command.look_dx =
+            std::clamp(static_cast<double>(yaw_error * kLookGain), -kLookStepMax, kLookStepMax);
     if (std::abs(pitch_error) > kPitchTolerance * 0.5f)
-        command.look_dy = std::clamp(static_cast<double>(pitch_error * kLookGain), -kLookStepMax,
-                                     kLookStepMax);
+        command.look_dy =
+            std::clamp(static_cast<double>(pitch_error * kLookGain), -kLookStepMax, kLookStepMax);
 
     moving_ = ready && !halt && (stance_reached_ || stance_refused_) && view_reached_ &&
               options_.speed > 0.0f;
@@ -300,21 +311,23 @@ bool BuildBodyShotPlace(world::GameSession& session,
     std::vector<glm::vec3> balls;
     const auto wall_ahead = [&] {
         for (int k = -kWallHalf; k <= kWallHalf; ++k) {
-            const glm::vec3 base =
-                feet + front * (options.gap + kBallRadius) + right * (static_cast<float>(k) * kWallStep);
+            const glm::vec3 base = feet + front * (options.gap + kBallRadius) +
+                                   right * (static_cast<float>(k) * kWallStep);
             const float ground = world->GetTerrainHeightAt(base.x, base.z);
             for (int j = 0; j <= 3; ++j)
-                balls.emplace_back(base.x, ground - 0.6f + static_cast<float>(j) * kBallStep, base.z);
+                balls.emplace_back(
+                    base.x, ground - 0.6f + static_cast<float>(j) * kBallStep, base.z);
         }
     };
     const auto wall_right = [&] {
         const int reach = static_cast<int>(std::ceil((options.gap + kBallRadius) / kWallStep)) + 2;
         for (int m = -2; m <= reach; ++m) {
-            const glm::vec3 base =
-                feet + right * (options.gap + kBallRadius) + front * (static_cast<float>(m) * kWallStep);
+            const glm::vec3 base = feet + right * (options.gap + kBallRadius) +
+                                   front * (static_cast<float>(m) * kWallStep);
             const float ground = world->GetTerrainHeightAt(base.x, base.z);
             for (int j = 0; j <= 3; ++j)
-                balls.emplace_back(base.x, ground - 0.6f + static_cast<float>(j) * kBallStep, base.z);
+                balls.emplace_back(
+                    base.x, ground - 0.6f + static_cast<float>(j) * kBallStep, base.z);
         }
     };
     if (options.place == Place::Wall || options.place == Place::Corner)
@@ -351,8 +364,8 @@ BodyShotOutsidePose OutsidePose(const BodyShotOptions& options,
     const float angle = glm::radians(options.angle);
     BodyShotOutsidePose pose;
     pose.target = feet + glm::vec3(0.0f, pivot, 0.0f);
-    pose.position = pose.target +
-                    options.distance * (std::cos(angle) * front + std::sin(angle) * right);
+    pose.position =
+        pose.target + options.distance * (std::cos(angle) * front + std::sin(angle) * right);
     return pose;
 }
 
@@ -370,9 +383,9 @@ void BodyShot::Drive(LocalBodySession& player,
     const BodyShotReading reading{player.State().posture,
                                   seen_ ? (*seen_)[0] : camera.Pitch,
                                   seen_ ? (*seen_)[1] : camera.Yaw};
-    const bool at_wall = built_ && options_.place != BodyShotOptions::Place::Ceiling &&
-                         WallBefore(session.GetPhysicsSystem(), player.State().position_mm,
-                                    reading.yaw);
+    const bool at_wall =
+        built_ && options_.place != BodyShotOptions::Place::Ceiling &&
+        WallBefore(session.GetPhysicsSystem(), player.State().position_mm, reading.yaw);
     const auto command = driver_->Step(reading, !needs_place || built_, at_wall);
     auto& host = player.Host();
     host.ApplyGamepadFrame(command.frame, seconds);
@@ -390,10 +403,8 @@ void BodyShot::Drive(LocalBodySession& player,
         const float yaw = glm::radians(reading.yaw);
         built_ = BuildBodyShotPlace(session, options_, feet, {std::cos(yaw), 0.0f, std::sin(yaw)});
         if (built_)
-            LUMINUMBRA_CORE_INFO("Body shot: place built at {:.2f} {:.2f} {:.2f}",
-                                 feet.x,
-                                 feet.y,
-                                 feet.z);
+            LUMINUMBRA_CORE_INFO(
+                "Body shot: place built at {:.2f} {:.2f} {:.2f}", feet.x, feet.y, feet.z);
     }
     const auto note = [&](int bit, bool on, const char* what) {
         if (on && (logged_ & bit) == 0) {

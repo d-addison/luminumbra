@@ -1374,11 +1374,8 @@ public:
     void Frames(int count) {
         const auto& race = luminumbra::game::DefaultRaceBody();
         for (int i = 0; i < count; ++i) {
-            shot_.Drive(*world_.player(),
-                        world_.session(),
-                        world_.camera(),
-                        race.speeds_mm_s,
-                        1.0 / 60.0);
+            shot_.Drive(
+                *world_.player(), world_.session(), world_.camera(), race.speeds_mm_s, 1.0 / 60.0);
             world_.Tick(2);
             world_.player()->Present(1.0f / 60.0f);
             shot_.Frame(*world_.player(), world_.camera(), race);
@@ -1394,7 +1391,8 @@ public:
     }
     float Speed() {
         const auto& v = world_.state().velocity_mm_s;
-        return static_cast<float>(std::hypot(static_cast<double>(v[0]), static_cast<double>(v[2]))) *
+        return static_cast<float>(
+                   std::hypot(static_cast<double>(v[0]), static_cast<double>(v[2]))) *
                0.001f;
     }
     PlayedWorld& world() {
@@ -1416,13 +1414,13 @@ bool Settled(const BodyShot& shot) {
 
 TEST(BodyShotOptions, ReadsTheFlagsAndRefusesWhatItCannotDo) {
     std::string error;
-    const auto all = ParseShot({"--timelapse-body", "dipsnout", "--timelapse-body-stance", "crawl",
-                                "--timelapse-body-speed", "1.25", "--timelapse-body-view",
-                                "outside", "--timelapse-body-pitch", "-45", "--timelapse-body-yaw",
-                                "90", "--timelapse-body-distance", "4", "--timelapse-body-angle",
-                                "-30", "--timelapse-body-place", "wall", "--timelapse-body-gap",
-                                "0.5"},
-                               error);
+    const auto all =
+        ParseShot({"--timelapse-body",          "dipsnout", "--timelapse-body-stance", "crawl",
+                   "--timelapse-body-speed",    "1.25",     "--timelapse-body-view",   "outside",
+                   "--timelapse-body-pitch",    "-45",      "--timelapse-body-yaw",    "90",
+                   "--timelapse-body-distance", "4",        "--timelapse-body-angle",  "-30",
+                   "--timelapse-body-place",    "wall",     "--timelapse-body-gap",    "0.5"},
+                  error);
     ASSERT_TRUE(all) << error;
     EXPECT_TRUE(all->enabled);
     EXPECT_EQ(all->race, "dipsnout");
@@ -1447,8 +1445,8 @@ TEST(BodyShotOptions, ReadsTheFlagsAndRefusesWhatItCannotDo) {
     EXPECT_FALSE(off->enabled);
 
     const std::vector<std::vector<std::string>> refused = {
-        {"--timelapse-body-stance", "crawl"},                       // no --timelapse-body
-        {"--timelapse-body"},                                       // no race
+        {"--timelapse-body-stance", "crawl"}, // no --timelapse-body
+        {"--timelapse-body"},                 // no race
         {"--timelapse-body", "lowhead", "--timelapse-body-stance", "sit"},
         {"--timelapse-body", "lowhead", "--timelapse-body-view", "above"},
         {"--timelapse-body", "lowhead", "--timelapse-body-place", "pit"},
@@ -1509,10 +1507,11 @@ TEST(BodyShotDriver, AStanceTheBodyNeverTakesIsGivenUpNotPressedBack) {
     BodyShotDriver driver(Shot(BodyShotOptions::Stance::Crouch), speeds);
     int presses = 0;
     for (int i = 0; i < 400; ++i)
-        presses += driver.Step({0, 0.0f, 0.0f}, true)
-                       .frame.pressed.test(static_cast<std::size_t>(client::InputAction::Crouch))
-                       ? 1
-                       : 0;
+        presses +=
+            driver.Step({0, 0.0f, 0.0f}, true)
+                    .frame.pressed.test(static_cast<std::size_t>(client::InputAction::Crouch))
+                ? 1
+                : 0;
     EXPECT_EQ(presses, 1);
     EXPECT_TRUE(driver.StanceRefused());
 }
@@ -1600,7 +1599,7 @@ TEST(BodyShotSession, AWallStopsABodyThatWalksAtIt) {
     };
     const auto open = walk(BodyShotOptions::Place::Open);
     const auto wall = walk(BodyShotOptions::Place::Wall);
-    EXPECT_GT(open.first, 6.0);  // walks on
-    EXPECT_LT(wall.first, 0.7);  // halts short of the wall, built 0.7 m ahead of the body
-    EXPECT_LT(wall.second, 0.05);  // and stands there
+    EXPECT_GT(open.first, 6.0);   // walks on
+    EXPECT_LT(wall.first, 0.7);   // halts short of the wall, built 0.7 m ahead of the body
+    EXPECT_LT(wall.second, 0.05); // and stands there
 }

@@ -83,18 +83,19 @@ void BindCharacter(Rml::ElementDocument& page,
             return static_cast<float>(event.GetParameter<int>("mouse_x", 0));
         };
         figure->AddEventListener("mousedown", new Listener([held, position](Rml::Event& event) {
-            *held = {true, position(event)};
-        }));
-        figure->AddEventListener(
-            "mousemove", new Listener([held, position, dragged](Rml::Event& event) {
-                if (!held->first)
-                    return;
-                const float x = position(event);
-                dragged(x - held->second);
-                held->second = x;
-            }));
+                                     *held = {true, position(event)};
+                                 }));
+        figure->AddEventListener("mousemove",
+                                 new Listener([held, position, dragged](Rml::Event& event) {
+                                     if (!held->first)
+                                         return;
+                                     const float x = position(event);
+                                     dragged(x - held->second);
+                                     held->second = x;
+                                 }));
         for (const char* end : {"mouseup", "mouseout"})
-            figure->AddEventListener(end, new Listener([held](Rml::Event&) { held->first = false; }));
+            figure->AddEventListener(end,
+                                     new Listener([held](Rml::Event&) { held->first = false; }));
     }
     // The arrows hold the focus while the page is walked with the keyboard or the pad, so the
     // key arrives from them; a text field is not inside the picker and keeps its own arrows.

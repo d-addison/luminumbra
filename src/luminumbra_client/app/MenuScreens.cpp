@@ -642,8 +642,12 @@ void RenderMenuScreens(ClientAppContext& app,
                 bool rendered = false;
                 if (previewActive) {
                     if (uiManager && worldgenPreview)
-                        DrawCharacterPreview(
-                            app, window, render_delta, renderPipeline, *uiManager, *worldgenPreview);
+                        DrawCharacterPreview(app,
+                                             window,
+                                             render_delta,
+                                             renderPipeline,
+                                             *uiManager,
+                                             *worldgenPreview);
                     rendered = worldgenPreview->render_to_backbuffer(renderPipeline, render_delta);
                 } else {
                     renderPipeline.set_time_of_day(0.24f);

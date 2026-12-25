@@ -48,11 +48,11 @@ struct HudGameState {
     ContainerScreen containerScreen;
     WildfireLooks wildfireLooks; // its burning plants
     HearthCapture hearthCapture;
-    BodyShot bodyShot; // a scripted body for photographs, off in play
+    BodyShot bodyShot;                         // a scripted body for photographs, off in play
     Luminumbra::Client::PlayerRace playerRace; // the race this player plays and its body settings
-    Luminumbra::Client::CharacterModels characters; // the models installed here, often none
+    Luminumbra::Client::CharacterModels characters;        // the models installed here, often none
     Luminumbra::Client::CharacterPreview characterPreview; // the character page's live figure
-    Luminumbra::Client::VisitorFigures visitors;    // which of them other players wear
+    Luminumbra::Client::VisitorFigures visitors;           // which of them other players wear
     Luminumbra::Client::OwnBody ownBody; // the player's own body in the first person view
     // The use keys and prompt of the hearth in reach. The prompt is written once per frame
     // of play and shown once, so it clears itself.

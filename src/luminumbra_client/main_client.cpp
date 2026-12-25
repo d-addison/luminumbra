@@ -2864,7 +2864,8 @@ int main(int argc, char* argv[]) {
     if (g_app.capture.timelapse_frames == 0)
         g_app.hud.game->playerRace.LoadChoiceLogged();
     g_app.hud.game->playerRace.LoadModelsLogged(root_dir, g_app.hud.game->characters);
-    g_app.hud.game->characterPreview.Bind(&g_app.hud.game->characters, &g_app.hud.game->playerRace.Table());
+    g_app.hud.game->characterPreview.Bind(&g_app.hud.game->characters,
+                                          &g_app.hud.game->playerRace.Table());
     if (capture_body->enabled) {
         // The capture plays the race it names, whatever this player chose.
         if (!g_app.hud.game->playerRace.Table().Has(capture_body->race))
@@ -7608,11 +7609,12 @@ int main(int argc, char* argv[]) {
                     if (g_camera)
                         g_app.hud.freeCamera.ShowPlayer(*g_camera);
                     if (g_app.hud.game->bodyShot.enabled() && g_camera)
-                        g_app.hud.game->bodyShot.Drive(*g_localPlayer,
-                                                       *gameSession,
-                                                       *g_camera,
-                                                       g_app.hud.game->playerRace.Body().speeds_mm_s,
-                                                       deltaTime);
+                        g_app.hud.game->bodyShot.Drive(
+                            *g_localPlayer,
+                            *gameSession,
+                            *g_camera,
+                            g_app.hud.game->playerRace.Body().speeds_mm_s,
+                            deltaTime);
                     else
                         host.ApplyGamepadFrame(gamepadFrame, deltaTime);
                     host.UpdateNoclip(deltaTime); // live input uses current ownership
@@ -7888,7 +7890,8 @@ int main(int argc, char* argv[]) {
                         if (g_localPlayer && !benchmark_v4 && advance_frame_simulation &&
                             scenario_drive == ScenarioRunner::InGameDrive::kFallThrough &&
                             !g_app.capture.timelapse_moon &&
-                            (g_app.capture.timelapse_frames <= 0 || g_app.hud.game->bodyShot.enabled())) {
+                            (g_app.capture.timelapse_frames <= 0 ||
+                             g_app.hud.game->bodyShot.enabled())) {
                             g_localPlayer->Present(deltaTime);
                             if (g_camera)
                                 g_app.hud.game->bodyShot.Frame(
