@@ -105,7 +105,9 @@ WildlifeModel ReadModel(Reader& read, const std::string& id, const Json& row) {
             read.Path(row, where, "albedo"),
             read.Path(row, where, "normal"),
             row.contains("orm") ? read.Path(row, where, "orm") : std::string(),
-            read.Path(row, where, "gait")};
+            read.Path(row, where, "gait"),
+            false,
+            {}};
 }
 
 WildlifeOwn ReadOwn(Reader& read, const std::string& where, const Json& row) {
