@@ -472,9 +472,9 @@ Fixture: An open chest with full and empty places, an empty and a full hand, the
 
 Source links:
 
-- [data/ui/container.rml](https://github.com/d-addison/luminumbra/blob/cca134fc373833cce981260c6b18dc23f283480e/data/ui/container.rml)
-- [test/ui/ui_smoke_test.cpp](https://github.com/d-addison/luminumbra/blob/adf38deea16aa20540d30e28424d0818bcfba9f9/test/ui/ui_smoke_test.cpp)
-- [test/ui/ui_page_load_test.cpp](https://github.com/d-addison/luminumbra/blob/adf38deea16aa20540d30e28424d0818bcfba9f9/test/ui/ui_page_load_test.cpp)
+- [data/ui/container.rml](https://github.com/d-addison/luminumbra/blob/7be5661e7e5e7996acb9d962037760e879e3d259/data/ui/container.rml)
+- [test/ui/ui_smoke_test.cpp](https://github.com/d-addison/luminumbra/blob/7be5661e7e5e7996acb9d962037760e879e3d259/test/ui/ui_smoke_test.cpp)
+- [test/ui/ui_page_load_test.cpp](https://github.com/d-addison/luminumbra/blob/7be5661e7e5e7996acb9d962037760e879e3d259/test/ui/ui_page_load_test.cpp)
 
 Required variants:
 
@@ -501,7 +501,7 @@ Acceptance checks:
 - An open chest with full and empty places, an empty and a full hand, the lid still opening and a refusal; focus at supported scale profiles.
 - Meet the shared packet contract for every required variant and parent mapping.
 
-Source reconciliation at `adf38deea16aa20540d30e28424d0818bcfba9f9`: The page is the plain first version of three sketched layouts. It has load tests, no retained screenshots and no acceptance.
+Source reconciliation at `7be5661e7e5e7996acb9d962037760e879e3d259`: The page shows the chest and the pack as two grids of pictures. It has load tests, no retained screenshots and no acceptance.
 
 Retained evidence:
 

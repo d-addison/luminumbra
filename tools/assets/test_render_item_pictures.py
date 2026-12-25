@@ -30,12 +30,12 @@ class ItemPictures(unittest.TestCase):
             (root / "data/ui").mkdir()
             (root / "data/common/items/items.json").write_text(json.dumps({"items": [
                 {"id": "cup", "render": {"model_id": "cups-v1:cup", "material_id": 0}},
-                {"id": "log"}]}))
+                {"id": "log"}]}), encoding="utf-8")
             kit = root / "kits/cups-v1"
             kit.mkdir(parents=True)
             shutil.copy(MODEL, kit / "cup.glb")
             (kit / "manifest.json").write_text(json.dumps(
-                {"parts": [{"id": "cup", "lods": [{"level": 0, "glb": "cup.glb"}]}]}))
+                {"parts": [{"id": "cup", "lods": [{"level": 0, "glb": "cup.glb"}]}]}), encoding="utf-8")
 
             code, _, err = run("--root", root, "--check")
             self.assertEqual(code, 1)

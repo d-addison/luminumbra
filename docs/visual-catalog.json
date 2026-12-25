@@ -2416,8 +2416,8 @@
         "Meet the shared packet contract for every required variant and parent mapping."
       ],
       "reconciliation": {
-        "source_commit": "adf38deea16aa20540d30e28424d0818bcfba9f9",
-        "finding": "The page is the plain first version of three sketched layouts. It has load tests, no retained screenshots and no acceptance."
+        "source_commit": "7be5661e7e5e7996acb9d962037760e879e3d259",
+        "finding": "The page shows the chest and the pack as two grids of pictures. It has load tests, no retained screenshots and no acceptance."
       },
       "runtime_selector": null,
       "execution_state": "not_captured",
