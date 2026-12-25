@@ -603,23 +603,29 @@ void AppendFarLodInlandWater(const Systems::SHIELD_WorldSystem& world,
         }
     // A dry corner continues the wet level into the bank, so the terrain depth draws the
     // waterline instead of the sample grid. All cells around it share that one level: a
-    // level per cell tore the sheet into a saw-toothed edge.
+    // level per cell tore the sheet into a saw-toothed edge. The level follows the generated
+    // ground between the lowest and highest water beside it: the tile's own ground is already
+    // lowered along the channel and would pull the edge down into it.
     std::vector<float> sheet = surface;
     for (u32 z = 0; z < n; ++z)
         for (u32 x = 0; x < n; ++x) {
             const std::size_t i = static_cast<std::size_t>(z) * n + x;
             if (surface[i] != kDry)
                 continue;
-            float sum = 0.0f;
-            int wet = 0;
+            float low = std::numeric_limits<float>::max(), high = kDry;
             for (u32 v = z > 0 ? z - 1 : 0; v <= std::min(z + 1, n - 1); ++v)
                 for (u32 u = x > 0 ? x - 1 : 0; u <= std::min(x + 1, n - 1); ++u)
                     if (const float y = surface[static_cast<std::size_t>(v) * n + u]; y != kDry) {
-                        sum += y;
-                        ++wet;
+                        low = std::min(low, y);
+                        high = std::max(high, y);
                     }
-            if (wet > 0)
-                sheet[i] = sum / static_cast<float>(wet);
+            if (high != kDry)
+                sheet[i] =
+                    std::clamp(world.GetTerrainHeightAt(
+                                   origin_x + static_cast<float>(x * static_cast<u32>(step)),
+                                   origin_z + static_cast<float>(z * static_cast<u32>(step))),
+                               low,
+                               high);
         }
     for (u32 z = 0; z + 1 < n; ++z)
         for (u32 x = 0; x + 1 < n; ++x) {
