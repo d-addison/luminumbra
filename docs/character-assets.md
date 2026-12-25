@@ -500,6 +500,14 @@ pictures.
   every stance (crouching straight down: 350 + 270 = 620 mm). The camera wall clamp (below) holds
   the camera back from walls at any of these offsets; the action ray starts at the same settled
   eye. `wall_reach_mm` [700, 900, 700] is set so the probe reaches past the furthest eye.
+  Measured from the second-build pack (the head pitched as the game pitches it, millimetres, level
+  / 45 down / 90 down): the model's own eye goes down and slightly back when the head tips
+  (standing 1620/63, 1538/43, 1494/-29; crouched 1098/350, 1016/328, 973/255; crawling 419/107,
+  341/90, 300/25), so the curve is not the model's eye but the way the camera leaves the body.
+  The front of the visible body below the eye (head and neck hidden) is 204 (standing), 494
+  (crouched) and 569 (crawling, the hands) mm ahead of the axis. The camera looking straight down
+  is 112 to 129 mm past it standing (333) and 121 to 126 mm past it crouched (620), so the one
+  curve serves both; crawling it sits 377 mm, behind the hands. No per-stance curve is needed.
 - **Camera against walls** (client only, `player/CameraClearance.*`): the camera sits up to
   368 mm (Lowhead) ahead of the body axis, so a wall nearer than that would show through the near
   plane. Each frame a sphere sweeps from the axis at eye height to the wanted eye through the same
