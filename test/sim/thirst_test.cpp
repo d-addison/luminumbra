@@ -349,7 +349,9 @@ TEST(Thirst, AnAnimalWalksToAndDrinksGeneratedWater) {
     EXPECT_EQ(thirstOf(r, far).drinking, 0);
     EXPECT_EQ(thirstOf(r, close).drinking, 1);
     EXPECT_LT(thirstOf(r, close).thirst, 0.8f);
-    EXPECT_EQ(thirstOf(r, content).drinking, 0);
+    // Standing within the radius is drinking, thirsty or not.
+    EXPECT_EQ(thirstOf(r, content).drinking, 1);
+    EXPECT_FLOAT_EQ(thirstOf(r, content).thirst, 0.0f);
     EXPECT_GE(asked, 2);
 }
 
