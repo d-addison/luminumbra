@@ -82,6 +82,55 @@ def cmake_build_info(binary: Path) -> dict[str, str]:
     return {}
 
 
+BUILD_RECORD_NAMES = ("performance-build.json", "build/performance-build.json", "build/perf/performance-build.json")
+
+
+def read_build_record(path: Path) -> dict[str, Any]:
+    """Compiler, build type and (when the record has one) source commit from a build record.
+
+    Understands `performance-build.json` (CMake writes it next to the build, schema luminumbra.performance_build.v1) and the external record of
+    docs/development.md (`source_sha`, optionally `compiler` and `build_type`). Returns {} when the file is missing or not one of those, so the
+    caller can say "not recorded" instead of guessing.
+    """
+    import json
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    info: dict[str, Any] = {"path": str(path)}
+    compiler = data.get("compiler")
+    if isinstance(compiler, dict) and compiler.get("id"):
+        text = f"{compiler['id']} {compiler.get('version') or ''}".strip()
+        info["compiler"] = f"{text} ({compiler['target']})" if compiler.get("target") else text
+    elif isinstance(compiler, str) and compiler:
+        info["compiler"] = compiler
+    configuration = data.get("configuration")
+    build_type = (configuration or {}).get("build_type") if isinstance(configuration, dict) else data.get("build_type")
+    if isinstance(build_type, str) and build_type:
+        info["build_type"] = build_type
+    sha = data.get("source_sha")
+    if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{7,40}", sha):
+        info["commit"] = sha
+    return info if len(info) > 1 else {}
+
+
+def find_build_record(start: Path, explicit: Path | None = None) -> dict[str, Any]:
+    """The build record named by `explicit` (a file, or a directory searched for one), else the nearest one at or above `start`."""
+    if explicit is not None:
+        candidates = [explicit] if explicit.is_file() else [explicit / name for name in BUILD_RECORD_NAMES]
+    else:
+        base = start.resolve()
+        candidates = [parent / name for parent in [base, *list(base.parents)[:4]] for name in BUILD_RECORD_NAMES]
+    for candidate in candidates:
+        if candidate.is_file():
+            info = read_build_record(candidate)
+            if info:
+                return info
+    return {}
+
+
 def binary_stamp(binary: Path, build_type: str | None, compiler: str | None) -> dict[str, Any]:
     info = cmake_build_info(binary)
     compiler_text = compiler or elf_compiler(binary) or "unknown"

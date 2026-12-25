@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from . import flame, frames
+from . import steps as steps_module
 
 MAX_PATH = 16
 
@@ -82,7 +83,7 @@ def _hitch_sentence(steps: dict[str, Any]) -> list[str]:
                 f"They make up {steps['slow_share_of_step_time_pct']:.0f} % of all step {metric}")
         pattern = steps.get("slow_pattern")
         if pattern and "every" in pattern:
-            line += f" and recur every {pattern['every']} steps ({100 * pattern['agreement']:.0f} % of gaps agree)"
+            line += " and " + steps_module.describe_pattern(pattern, "steps")
         elif pattern and "every_ms" in pattern:
             line += f" and recur about every {pattern['every_ms']:.0f} ms"
         lines.append(line + ".")
