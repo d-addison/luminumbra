@@ -85,10 +85,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 250,
+      "bytes": 886,
       "license": "MIT",
       "path": "data/common/creatures/species/ashen_corvid.json",
-      "sha256": "61d5b9935cdc1cd47e3b39b6b9737dc046916dcc5bb33a7cb3edf058b2f3bf9f",
+      "sha256": "79fb946bac729e2b03f101f92fb1ade4af2850c5af0407bdc39c1dd057da74e4",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -127,10 +127,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 261,
+      "bytes": 895,
       "license": "MIT",
       "path": "data/common/creatures/species/lumen_moth.json",
-      "sha256": "716092be8efc0fd3df18dc3a325190dbbf0b8a0d26d19464c83c47c34fcf6107",
+      "sha256": "f8c2e140d291234b9011c1e8c3401797ed112524c527e6e28b185cda84f2630f",
       "source": "Luminumbra first-party runtime data"
     },
     {
