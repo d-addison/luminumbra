@@ -2646,7 +2646,21 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertIn("bool rendered = false;", refresh)
         preview = compact(block(refresh, "if (previewActive)"))
         self.assertEqual(preview,
-                         "rendered = worldgenPreview->render_to_backbuffer(renderPipeline, render_delta);")
+                         "if (uiManager && worldgenPreview) DrawCharacterPreview( app, window, "
+                         "render_delta, renderPipeline, *uiManager, *worldgenPreview); rendered = "
+                         "worldgenPreview->render_to_backbuffer(renderPipeline, render_delta);")
+        # A replayed frame leaves the figure alone, and so does a refused one: the diorama refuses
+        # only without a world, and then the figure returns before it moves or draws.
+        source = read(CLIENT / "app/MenuScreens.cpp")
+        self.assertEqual(source.count("DrawCharacterPreview("), 2)
+        figure = compact(block(source, "void DrawCharacterPreview("))
+        self.assertIn("auto* world = diorama.figure_world(); if (!state.active || !world) {", figure)
+        self.assertLess(figure.index("!world"), figure.index("figure.Advance(delta);"))
+        self.assertLess(figure.index("!world"), figure.index("figure.Draw("))
+        # Only the diorama's frame moves the sky and the weather.
+        draw = compact(read(CLIENT / "game/CharacterPreviewDraw.cpp"))
+        self.assertEqual(draw.count("pipeline.render_frame("), 1)
+        self.assertIn("pipeline.render_frame(m_scene, world, camera, 0.0f, false);", draw)
         scenic = compact(block(refresh, "else"))
         self.assertTrue(scenic.endswith("rendered = true;"))
         self.assertLess(scenic.index("renderPipeline.render_frame("), scenic.index("rendered = true;"))
