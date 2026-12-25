@@ -2,6 +2,7 @@
 """Tests of the character pack compiler's own logic. The asset processor is not run here."""
 
 import json
+import shutil
 import struct
 import sys
 import tempfile
@@ -169,6 +170,118 @@ class CharacterKit(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "at most 4096"):
             kit.build("lowhead", source, self.root / "pack", self.root / "no-such-processor", None)
         self.assertFalse((self.root / "pack").exists())
+
+    def test_clip_speeds_are_positive_finite_and_for_locomotion_clips_only(self):
+        self.assertEqual(kit.clip_speeds_of({}), {})
+        self.assertEqual(kit.clip_speeds_of({"clip_speeds_m_s": {"walk": 1.25, "run": 6, "crawl": 0.9}}),
+                         {"walk": 1.25, "run": 6.0, "crawl": 0.9})
+        for bad in (0, -1.25, "fast", None, True, 20.5, float("inf"), float("nan"), [1.0]):
+            with self.assertRaises(SystemExit, msg=repr(bad)):
+                kit.clip_speeds_of({"clip_speeds_m_s": {"walk": bad}})
+        with self.assertRaisesRegex(SystemExit, "not a locomotion clip"):
+            kit.clip_speeds_of({"clip_speeds_m_s": {"idle": 1.0}})
+        with self.assertRaisesRegex(SystemExit, "name a speed for each"):
+            kit.clip_speeds_of({"clip_speeds_m_s": [1.25]})
+
+    def test_every_locomotion_clip_of_the_kit_needs_a_speed(self):
+        speeds = {"walk": 1.25, "jog": 3.6, "run": 6.0, "crawl": 0.9}
+        clips = ["idle", "run", "stance", "walk"]
+        # A speed for a clip the kit does not have is dropped; the optional jog needs none then.
+        self.assertEqual(kit.pack_clip_speeds(speeds, clips), {"walk": 1.25, "run": 6.0})
+        with self.assertRaisesRegex(SystemExit, "crouch_walk"):
+            kit.pack_clip_speeds(speeds, clips + ["crouch_walk"])
+        with self.assertRaisesRegex(SystemExit, "jog"):
+            kit.pack_clip_speeds({"walk": 1.25, "run": 6.0}, clips + ["jog"])
+        with self.assertRaisesRegex(SystemExit, "walk"):
+            kit.pack_clip_speeds({}, clips)
+
+    def test_the_clips_beside_the_mesh_are_listed_by_name(self):
+        for name in ("lowhead.lmesh", "lowhead.idle.lanim", "lowhead.crouch_walk.lanim", "other.walk.lanim",
+                     "lowhead..lanim"):
+            (self.root / name).write_bytes(b"x")
+        self.assertEqual(kit.staged_clips(self.root, "lowhead"), ["crouch_walk", "idle"])
+
+    def build_with(self, rig_speeds, clips):
+        """A whole build with a stand-in asset processor that writes the scattered test mesh."""
+        source = self.root / "src"
+        (source / "out").mkdir(parents=True)
+        (source / "tex").mkdir()
+        (source / "out" / "lowhead.glb").write_bytes(b"glb")
+        rig = {"roles": [{"id": "eye", "local": {"q": [0, 0, 0, 1], "t": [0, 0, 0]}}]}
+        if rig_speeds is not None:
+            rig["clip_speeds_m_s"] = rig_speeds
+        (source / "out" / "lowhead.body_rig_source.json").write_text(json.dumps(rig), encoding="utf-8")
+        for name in ("lowhead_base", "lowhead_normal", "lowhead_orm"):
+            png(source / "tex" / f"{name}.png", 1024)
+        self.write_lmesh(self.root / "fixed.lmesh", self.scattered())
+        processor = self.root / "processor.sh"
+        names = " ".join(clips)
+        processor.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = "--encode-ktx2" ]; then printf x > "$4"; exit 0; fi\n'
+            # The rig source the engine reads has no field it does not know.
+            f'if grep -q clip_speeds_m_s "$(dirname "$1")/lowhead.body_rig_source.json"; then exit 7; fi\n'
+            f'cp "{self.root}/fixed.lmesh" "$2"\n'
+            f'for c in {names}; do printf x > "$(dirname "$2")/lowhead.$c.lanim"; done\n',
+            encoding="utf-8")
+        processor.chmod(0o755)
+        return kit.build("lowhead", source, self.root / "pack", processor, None)
+
+    def test_the_pack_carries_the_authored_speed_of_each_clip_it_has(self):
+        pack = self.build_with({"walk": 1.25, "jog": 3.6, "run": 6.0}, ["idle", "walk", "run"])
+        written = json.loads((pack / "character.json").read_text(encoding="utf-8"))
+        self.assertEqual(written["clip_speeds_m_s"], {"walk": 1.25, "run": 6.0})
+        self.assertEqual(written["roles"]["player"]["head_hidden"][0]["first"], 0)
+
+    def test_a_jog_clip_is_carried_with_its_speed(self):
+        pack = self.build_with({"walk": 1.25, "jog": 3.6, "run": 6.0}, ["idle", "walk", "jog", "run"])
+        written = json.loads((pack / "character.json").read_text(encoding="utf-8"))
+        self.assertEqual(written["clip_speeds_m_s"], {"walk": 1.25, "jog": 3.6, "run": 6.0})
+
+    def test_a_build_without_a_speed_for_a_clip_makes_no_pack(self):
+        for speeds in (None, {"walk": 1.25}, {"walk": 1.25, "run": 6.0}, {"walk": 1.25, "run": 0}):
+            with self.assertRaisesRegex(SystemExit, "clip_speeds_m_s"):
+                self.build_with(speeds, ["idle", "walk", "run", "jog"] if speeds == {"walk": 1.25, "run": 6.0}
+                                else ["idle", "walk", "run"])
+            self.assertFalse((self.root / "pack").exists())
+            shutil.rmtree(self.root / "src")
+
+    def test_the_dipsnout_recipe_names_what_the_delivered_folder_holds(self):
+        recipe = kit.load_recipe("dipsnout")
+        self.assertEqual((recipe["race"], recipe["name"]), ("dipsnout", "dipsnout"))
+        self.assertEqual(sorted(recipe["textures"]), ["albedo", "normal"], "the delivered folder has no orm map")
+        self.assertEqual((recipe["head_joint"], recipe["hide_joint"], recipe["hand"]), ("head", "neck", "grip_r"))
+        source = Path("/build/luminumbra/characters/dipsnout-v2")
+        if source.is_dir():
+            for name in (recipe["glb"], recipe["rig_source"], *recipe["textures"].values()):
+                self.assertTrue((source / name).is_file(), name)
+            rig = json.loads((source / recipe["rig_source"]).read_text(encoding="utf-8"))
+            ids = {role["id"] for role in rig["roles"]}
+            self.assertTrue({recipe["head_joint"], recipe["hide_joint"], "eye"} <= ids)
+            self.assertIn(recipe["hand"], {socket["id"] for socket in rig["sockets"]})
+
+    def test_the_eye_comes_from_the_recipe_or_else_from_the_rig_source(self):
+        rig = self.root / "rig.json"
+        rig.write_text(json.dumps({"roles": [{"id": "eye", "local": {"q": [0, 0, 0, 1], "t": [0, 0.0152, 0.1095]}}]}),
+                       encoding="utf-8")
+        self.assertEqual(kit.eye_in_head({"rig_corrections": []}, rig), [0, 0.0152, 0.1095])
+        self.assertEqual(kit.eye_in_head({}, rig), [0, 0.0152, 0.1095])
+        self.assertEqual(kit.eye_in_head({"rig_corrections": [{"role": "eye", "t": [0, 0.04, 0.16]}]}, rig),
+                         [0, 0.04, 0.16])
+
+    def test_a_recipe_with_a_normal_map_but_no_albedo_is_refused(self):
+        source = self.root / "src"
+        (source / "out").mkdir(parents=True)
+        (source / "tex").mkdir()
+        (source / "out" / "dipsnout.glb").write_bytes(b"glb")
+        (source / "out" / "dipsnout.body_rig_source.json").write_text("{}", encoding="utf-8")
+        original = kit.load_recipe
+        try:
+            kit.load_recipe = lambda race: {**original("dipsnout"), "textures": {"normal": "tex/n.png"}}
+            with self.assertRaisesRegex(SystemExit, "need an albedo"):
+                kit.build("dipsnout", source, self.root / "pack", self.root / "no-such-processor", None)
+        finally:
+            kit.load_recipe = original
 
     def test_a_map_that_is_not_square_is_refused(self):
         path = self.root / "wide.png"

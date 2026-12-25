@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import re
 import struct
 import sys
@@ -31,6 +32,10 @@ CORE_CLIPS = ("idle", "run", "stance", "walk")
 CORE_STANDINS = {"stance": "crouch"}
 # Chosen by speed and stance. A missing one falls back to the nearest, so it only warns.
 MOVE_CLIPS = ("crouch", "crouch_walk", "crawl", "grip", "wall_pull")
+# Played at ground speed / the speed they were authored at (clip_speeds_m_s of character.json).
+# The jog is optional; every one of these that a kit has needs a speed.
+LOCOMOTION_CLIPS = ("walk", "jog", "run", "crouch_walk", "crawl")
+MAX_CLIP_SPEED = 20.0  # metres per second
 FLIGHT_CLIPS = ("unfold", "take_off", "fly", "glide", "land", "fold")
 # The game picks 512 to 4096 pixels by graphics preset and by size on screen, so the file holds
 # the largest size and every smaller one.
@@ -173,6 +178,26 @@ def check_head_hidden(entry: object, report: Report, what: str) -> None:
             report.error(f"{what}: head_hidden[{index}] must be {{first, count}}, whole triangles")
 
 
+def check_clip_speeds(speeds: object, report: Report) -> dict:
+    """Verifies the authored speeds of character.json and returns the valid ones."""
+    if speeds is None:
+        return {}
+    if not isinstance(speeds, dict):
+        report.error("character.json: clip_speeds_m_s must name a speed for each locomotion clip")
+        return {}
+    valid = {}
+    for name, value in speeds.items():
+        what = f"character.json: clip_speeds_m_s.{name}"
+        if name not in LOCOMOTION_CLIPS:
+            report.error(f"{what}: not a locomotion clip ({', '.join(LOCOMOTION_CLIPS)})")
+        elif (isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
+              or not 0 < value <= MAX_CLIP_SPEED):
+            report.error(f"{what} must be a speed above 0 and at most {MAX_CLIP_SPEED:g} m/s")
+        else:
+            valid[name] = value
+    return valid
+
+
 def check_character(root: Path, races: Path | None, report: Report) -> None:
     pack_file = root / "character.json"
     try:
@@ -192,6 +217,7 @@ def check_character(root: Path, races: Path | None, report: Report) -> None:
     scale = pack.get("scale", 1.0)
     if not isinstance(scale, (int, float)) or not 0.1 <= scale <= 10:
         report.error("character.json: scale must be between 0.1 and 10")
+    speeds = check_clip_speeds(pack.get("clip_speeds_m_s"), report)
     roles = pack.get("roles", {})
     if not isinstance(roles, dict) or not roles:
         report.error("character.json: roles must name at least one role")
@@ -203,7 +229,11 @@ def check_character(root: Path, races: Path | None, report: Report) -> None:
             continue
         kit = inside(root, role.get("kit", ""), report, what + " kit")
         if kit is not None:
-            check_kit(kit, report, what)
+            clips = check_kit(kit, report, what)
+            for clip in LOCOMOTION_CLIPS:
+                if clip in clips and clip not in speeds:
+                    report.error(f"{what}: the kit has a {clip} clip but character.json gives no "
+                                 f"clip_speeds_m_s.{clip}; its feet would slide")
         if "albedo" not in role and ("normal" in role or "orm" in role):
             report.error(f"{what}: normal and orm need an albedo")
         for key in TEXTURES:

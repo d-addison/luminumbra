@@ -1,0 +1,15 @@
+{
+  "race": "dipsnout",
+  "name": "dipsnout",
+  "glb": "out/dipsnout.glb",
+  "rig_source": "out/dipsnout.body_rig_source.json",
+  "textures": {
+    "albedo": "tex/dipsnout_base.png",
+    "normal": "tex/dipsnout_normal.png"
+  },
+  "rig_corrections": [],
+  "head_joint": "head",
+  "hide_joint": "neck",
+  "hand": "grip_r",
+  "scale": 1.0
+}

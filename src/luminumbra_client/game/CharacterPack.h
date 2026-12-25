@@ -68,8 +68,23 @@ struct CharacterRoleFiles {
     }
 }
 
+// The ground speed in metres per second each locomotion clip of the kit was authored at (0: the
+// pack lists none). A clip plays at ground speed / authored speed so its feet do not slide.
+struct CharacterClipSpeeds {
+    float walk = 0.0f;
+    float jog = 0.0f;
+    float run = 0.0f;
+    float crouch_walk = 0.0f;
+    float crawl = 0.0f;
+    friend bool operator==(const CharacterClipSpeeds&, const CharacterClipSpeeds&) = default;
+};
+
+// The largest authored speed a pack may state.
+inline constexpr float kMaxClipSpeed = 20.0f;
+
 struct CharacterPack {
     std::string race;
+    CharacterClipSpeeds clip_speeds;
     std::array<CharacterRoleFiles, 3> roles;
     float scale = 1.0f; // drawn size against the model's own
 

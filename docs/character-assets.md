@@ -318,6 +318,7 @@ stand-ins and the own view has no body.
   "schema": "luminumbra.character_pack.v1",
   "race": "dipsnout",
   "scale": 1.0,
+  "clip_speeds_m_s": { "walk": 1.25, "jog": 3.6, "run": 6.0, "crouch_walk": 1.8, "crawl": 0.9 },
   "roles": {
     "player":  { "kit": "dipsnout_player.body_rig.manifest.json",
                  "albedo": "player_albedo.ktx2", "normal": "player_normal.ktx2",
@@ -333,10 +334,34 @@ stand-ins and the own view has no body.
   (visitor: visitor, player, villager). `kit` is the manifest of a published
   body kit; `albedo`, `normal` and `orm` are textures as described under
   [Textures of moving models](#textures-of-moving-models). All paths stay inside the pack.
-- The kit needs an `idle` clip. It picks `walk`, `run`, `crouch`,
+- The kit needs an `idle` clip. It picks `walk`, `jog`, `run`, `crouch`,
   `crouch_walk`, `crawl`, `grip` and `wall_pull` by speed and stance, and a
   missing clip falls back to the nearest one (crawl to crouch walk to walk to
-  idle). Clip speeds follow the race's gait speeds in `data/common/game/races.json`.
+  idle). The `jog` is optional.
+- `clip_speeds_m_s` is the ground speed in metres per second each locomotion clip
+  (`walk`, `jog`, `run`, `crouch_walk`, `crawl`) was authored at, a number above 0 and at most
+  20. Every locomotion clip the kit has needs one: the loader refuses a role that has a clip
+  without a speed, and `tools/check_model_pack.py` reports it. The clip plays at
+  ground speed / its authored speed, so its feet stay put on the ground at any speed (the
+  rate is held between 0.1 and 2.5). They are the speeds of the clips, not the body's gait
+  speeds in `races.json` (the simulation's, unchanged). `tools/assets/character_kit.py` copies
+  them from `clip_speeds_m_s` in `<name>.body_rig_source.json`, the character lane's source,
+  and refuses a clip without one (the field is left out of the copy that goes to the
+  asset processor).
+- **Gaits**: below 2 m/s the walk is shown, above it the jog up to halfway between the jog's and
+  the run's authored speeds (4.8 m/s for 3.6 and 6.0), then the run. A gait changes only when the
+  speed is 0.15 m/s past the boundary, so a speed that hovers on a boundary does not flicker.
+  A kit without a jog changes from the walk to the run where the rate changes least (the
+  geometric mean of the two authored speeds, 2.7 m/s for 1.25 and 6.0); one with only some
+  gaits uses those. Walk, jog and run are cycles of the same steps: when one gives way to another
+  the new clip starts at the phase of the old one (fraction of its length), and the old one
+  runs on at its own rate for the blend, so the feet go on from where they were. Author the
+  three clips with the same foot first. Crouching, crawling, grip and wall pull are not gaits.
+- Footsteps: the sounds of the player's feet and the tracks come from the simulation's stride
+  (body sound events), not from the clip, so the clip choice and phase change nothing there;
+  the animals' steps follow the drawn foot contacts of their walk clip, in separate code.
+  The clip cadence now follows the authored speeds while the sound cadence follows the body's
+  stride, so they match in pace only as far as the two agree.
 - `head_hidden` is the triangle range of the own view that is left out (the head and the neck's
   skin), as `first` and `count` in whole triangles of indices, one entry for each detail level
   with the full detail first. `hand` is the kit socket that carries the held item.
@@ -450,8 +475,9 @@ pictures.
   `crouch`, `crouch_walk`, `crawl`, `grip` and `wall_pull`
   are chosen by speed and stance and each falls back to the nearest one when missing
   (`wall_pull` to `grip`, `crawl` to `crouch_walk` to `walk`, `crouch_walk` to `walk`,
-  `crouch` to `idle`). Clip speeds follow
-  the race's gait speeds in `races.json`: walk 3.6, run 6.0, crouch 1.8 and crawl 0.9 m/s.
+  `crouch` to `idle`; `jog` to `run` to `walk`). The locomotion clips play at ground speed over
+  the speed the pack states for them in `clip_speeds_m_s` (planned: walk 1.25, jog 3.6,
+  run 6.0, crouch_walk 1.8, crawl 0.9 m/s), as above.
 - **Facing and size**: the model faces +Z with +Y up and stands on y = 0. Its eye is at the
   race's `eye_height_mm` (Lowhead 1500, Dipsnout 1620), the view starts `view_forward_mm`
   ahead of the root (Lowhead 368, the model's own standing eye; Dipsnout 90) and the standing body is `body_height_mm`
@@ -527,6 +553,13 @@ same skeleton: point `--source` at the new folder and, when that folder has no r
   detail levels.
 - The rig source is never edited. A copy is corrected from the recipe's `rig_corrections` (the
   `eye` role's offset from the head joint) before the compile.
+- The authored speed of each locomotion clip comes from `clip_speeds_m_s` in the rig source and is
+  copied to `character.json`; a clip without a speed stops the build. That field is not given
+  to the asset processor.
+- A recipe lists the maps it has: Dipsnout's delivery has an albedo and a normal map and no orm
+  (`tools/assets/character_kits/dipsnout.json`, source `.../dipsnout-v2`, hide joint `neck`,
+  hand `grip_r`, eye as the rig source has it). No Dipsnout pack is built until its clips are
+  final. A normal or orm map needs an albedo.
 - The head range is the smallest run of triangles that holds every triangle weighted mostly to
   the head joint or what hangs from it, per detail level.
 - The pack is checked with `tools/check_model_pack.py character`, which accepts a `crouch` clip

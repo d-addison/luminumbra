@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <utility>
 
 namespace Luminumbra::Client {
@@ -50,6 +51,33 @@ bool ReadPath(const Json& entry,
     }
     out = value.get<std::string>();
     return true;
+}
+
+// The authored speed of each locomotion clip: a positive finite number of metres per second.
+void ReadClipSpeeds(const Json& value, CharacterClipSpeeds& out, std::vector<std::string>& errors) {
+    if (!value.is_object()) {
+        errors.push_back("clip_speeds_m_s must name the speed of each locomotion clip");
+        return;
+    }
+    for (const auto& [name, speed] : value.items()) {
+        float* slot = name == "walk"          ? &out.walk
+                      : name == "jog"         ? &out.jog
+                      : name == "run"         ? &out.run
+                      : name == "crouch_walk" ? &out.crouch_walk
+                      : name == "crawl"       ? &out.crawl
+                                              : nullptr;
+        if (!slot) {
+            errors.push_back("unknown clip speed " + name);
+            continue;
+        }
+        const double metres = speed.is_number() ? speed.get<double>() : 0.0;
+        if (!speed.is_number() || !std::isfinite(metres) || metres <= 0.0 ||
+            metres > static_cast<double>(kMaxClipSpeed))
+            errors.push_back("clip_speeds_m_s." + name + " must be a speed above 0 and at most " +
+                             std::to_string(static_cast<int>(kMaxClipSpeed)) + " m/s");
+        else
+            *slot = static_cast<float>(metres);
+    }
 }
 
 void ReadHeadHidden(const Json& entry,
@@ -101,7 +129,8 @@ bool ParseCharacterPack(std::string_view text,
     const std::size_t before = errors.size();
     CharacterPack parsed;
     for (const auto& [key, value] : root.items()) {
-        if (key != "schema" && key != "race" && key != "roles" && key != "scale")
+        if (key != "schema" && key != "race" && key != "roles" && key != "scale" &&
+            key != "clip_speeds_m_s")
             errors.push_back("unknown field " + key);
     }
     if (!root.contains("race") || !root["race"].is_string() ||
@@ -116,6 +145,8 @@ bool ParseCharacterPack(std::string_view text,
         else
             parsed.scale = scale.get<float>();
     }
+    if (root.contains("clip_speeds_m_s"))
+        ReadClipSpeeds(root["clip_speeds_m_s"], parsed.clip_speeds, errors);
     if (!root.contains("roles") || !root["roles"].is_object()) {
         errors.push_back("roles must list player, visitor or villager");
     } else {

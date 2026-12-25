@@ -44,8 +44,11 @@ def kit(directory: Path, clips=CLIPS, stem: str = "tall") -> None:
     (directory / f"{stem}.body_rig.manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 
 
-def character(directory: Path, **role) -> None:
-    kit(directory)
+SPEEDS = {"walk": 1.25, "run": 6.0, "crouch_walk": 1.8}
+
+
+def character(directory: Path, speeds=SPEEDS, clips=CLIPS, **role) -> None:
+    kit(directory, clips=clips)
     entry = {
         "kit": "tall.body_rig.manifest.json",
         "albedo": "a.ltex",
@@ -57,6 +60,8 @@ def character(directory: Path, **role) -> None:
     (directory / "a.ltex").write_bytes(ltex())
     (directory / "n.ltex").write_bytes(ltex())
     pack = {"schema": "luminumbra.character_pack.v1", "race": "lowhead", "roles": {"player": entry}}
+    if speeds is not None:
+        pack["clip_speeds_m_s"] = speeds
     (directory / "character.json").write_text(json.dumps(pack), encoding="utf-8")
 
 
@@ -156,6 +161,33 @@ class CheckModelPack(unittest.TestCase):
         pack["roles"]["player"]["hand"] = "Right Hand"
         (self.dir / "character.json").write_text(json.dumps(pack), encoding="utf-8")
         self.expect_error("hand must be the id of a socket", "character", self.dir)
+
+    def test_every_locomotion_clip_of_the_kit_needs_its_authored_speed(self) -> None:
+        character(self.dir, speeds=None)
+        code, out = run("character", self.dir)
+        self.assertEqual(code, 1, out)
+        for clip in ("walk", "run", "crouch_walk"):
+            self.assertIn(f"clip_speeds_m_s.{clip}", out)
+        self.assertNotIn("clip_speeds_m_s.jog", out, "the jog is optional")
+        character(self.dir, speeds={"walk": 1.25, "run": 6.0})
+        self.expect_error("clip_speeds_m_s.crouch_walk", "character", self.dir)
+        character(self.dir, speeds={**SPEEDS, "jog": 3.6})
+        code, out = run("character", self.dir)
+        self.assertEqual(code, 0, out)
+        character(self.dir, clips=(*CLIPS, "jog"))
+        self.expect_error("clip_speeds_m_s.jog", "character", self.dir)
+        character(self.dir, speeds={**SPEEDS, "jog": 3.6}, clips=(*CLIPS, "jog"))
+        code, out = run("character", self.dir)
+        self.assertEqual(code, 0, out)
+
+    def test_a_clip_speed_must_be_positive_finite_and_for_a_locomotion_clip(self) -> None:
+        for bad in (0, -1.25, "fast", None, True, 21, 1e999, [1]):
+            character(self.dir, speeds={**SPEEDS, "run": bad})
+            self.expect_error("clip_speeds_m_s.run", "character", self.dir)
+        character(self.dir, speeds={**SPEEDS, "sprint": 9.0})
+        self.expect_error("not a locomotion clip", "character", self.dir)
+        character(self.dir, speeds=[1.25])
+        self.expect_error("must name a speed for each locomotion clip", "character", self.dir)
 
     def test_an_unknown_race_is_refused(self) -> None:
         character(self.dir)
