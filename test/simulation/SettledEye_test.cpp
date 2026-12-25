@@ -171,10 +171,13 @@ TEST(SettledEye, LeaningForwardGainsNoReach) {
                 const std::array<std::int32_t, 3> aim{1000, 2000, z};
                 const auto level_axis = std::pow(static_cast<double>(z - 3000), 2) +
                                         std::pow(static_cast<double>(level.axis.y - 2000), 2);
-                const double limit = std::pow(static_cast<double>(kReach + level.level_forward_mm), 2);
+                const double limit =
+                    std::pow(static_cast<double>(kReach + level.level_forward_mm), 2);
                 // Nothing beyond what the stance reaches from its own centre line.
-                if (game::Reaches(down, aim, kReach))
-                    EXPECT_LE(level_axis, limit) << race.id << " stance " << int{posture} << " z " << z;
+                if (game::Reaches(down, aim, kReach)) {
+                    EXPECT_LE(level_axis, limit)
+                        << race.id << " stance " << int{posture} << " z " << z;
+                }
                 const auto from_eye = std::pow(static_cast<double>(z - down.eye.z), 2) +
                                       std::pow(static_cast<double>(down.eye.y - 2000), 2);
                 if (from_eye <= std::pow(static_cast<double>(kReach), 2) && level_axis > limit)
@@ -209,8 +212,8 @@ TEST(SettledEye, ThePointOnTheGroundAimedAtIsReachedFromTheSettledEyeNotTheStand
 TEST(SettledEye, AWallStopsTheEyeBeforeItAndNeverLetsItThrough) {
     const auto table = Shipped();
     const auto& lowhead = table.Find("lowhead");
-    // Standing looking down: the eye wants about 364 mm ahead of the axis. A thin wall stands 300 mm
-    // ahead (its faces at 270 and 330), so the eye would end up behind it.
+    // Standing looking down: the eye wants about 364 mm ahead of the axis. A thin wall stands 300
+    // mm ahead (its faces at 270 and 330), so the eye would end up behind it.
     auto eye = game::SettleEye(&lowhead, Stand(0, -body::kPitchMax));
     ASSERT_GT(eye.eye.z, 3330);
     const auto wall = Cover({Wall(3300, 30)});

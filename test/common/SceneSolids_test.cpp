@@ -399,8 +399,9 @@ protected:
                 stance ? std::vector<Luminumbra::Net::SessionInput>{{1, Step(peer, pace, true)}}
                        : std::vector<Luminumbra::Net::SessionInput>{}));
         }
-        if (pace == Pace::Crawl)
+        if (pace == Pace::Crawl) {
             EXPECT_GT(State(peer).posture, 0u);
+        }
         for (int i = 0; i < ticks; ++i) {
             EXPECT_TRUE(Tick(peer, {}, {{1, Step(peer, pace, false)}}));
             walk.nearest = std::min(walk.nearest, Side(State(peer), tree));
