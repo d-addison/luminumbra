@@ -1867,6 +1867,8 @@ target_link_libraries(world_dressing_test PRIVATE
     gtest_main
     world_dressing_test_support
 )
+target_compile_definitions(world_dressing_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 
 # Habitat ground cover, arranged scenes and place notices in a real generated world.
 add_executable(places_in_world_test client/places_in_world_test.cpp)

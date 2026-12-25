@@ -3,6 +3,7 @@
 // world system.
 
 #include "../fixtures/TerrainFixtureParams.h"
+#include "GroundDressing.h"
 #include "WorldScatter.h"
 #include "WorldScatterStreamer.h"
 #include "core/TimelapseVista.h"
@@ -25,6 +26,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <set>
@@ -70,6 +72,28 @@ ScatterQueries FlatQueries(float height = 10.0f) {
     return q;
 }
 
+// The shipped habitat rules, with one stone and one shrub. They place nothing where the
+// queries name no biome.
+const Luminumbra::World::BiomeTable& ShippedBiomes() {
+    static const auto table = Luminumbra::World::BiomeTable::Load(
+        std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "data/common/atlas_biomes.json");
+    return table;
+}
+const GroundDressing& ShippedDressing(std::uint32_t stone, std::uint32_t shrub) {
+    static const auto dressing = [&] {
+        GroundDressing::Parts parts;
+        for (int i = 0; i < 8; ++i)
+            parts["rock_" + std::to_string(i)] = {stone, 0.3f};
+        for (int i = 0; i < 6; ++i)
+            parts["bush_" + std::to_string(i)] = {shrub, 0.12f};
+        return GroundDressing::Load(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "data/common",
+                                    ShippedBiomes(),
+                                    std::move(parts),
+                                    {});
+    }();
+    return dressing;
+}
+
 ScatterParams SyntheticParams() {
     ScatterParams p;
     p.seed = 1337;
@@ -79,6 +103,11 @@ ScatterParams SyntheticParams() {
         {ScatterLayer::Rock, {{"rock_0", 1}}, 1.0f},
         {ScatterLayer::Rock, {{"rock_1", 1}}, 1.0f},
         {ScatterLayer::Bush, {{"bush_0", 3}}, 1.0f},
+        {ScatterLayer::Dressing, {{"small_rock", 1}}, 1.0f},
+        {ScatterLayer::Dressing, {{"small_bush", 3}}, 1.0f},
+    };
+    p.dressing = [seed = p.seed](ScatterCell cell, const ScatterQueries& queries) {
+        return ShippedDressing(4, 5).cell(seed, cell, queries);
     };
     return p;
 }
@@ -348,11 +377,18 @@ TEST(WorldScatter, EveryCanopyIsATreePartAndMovesNoTree) {
 }
 
 TEST(WorldScatter, NothingStandsInWaterOrUnderACaveRoof) {
-    const auto placed = [](const ScatterQueries& queries) {
+    const auto& biomes = ShippedBiomes().biomes();
+    const auto woodland =
+        std::ranges::find_if(biomes, [](const auto& b) { return b.name == "woodland"; });
+    ASSERT_NE(woodland, biomes.end());
+    const auto placed = [id = woodland->id](ScatterQueries queries) {
+        queries.biome_id = [id](float, float) {
+            return id;
+        };
         std::array<std::size_t, kScatterLayerCount> out{};
         const WorldScatter scatter(SyntheticParams(), queries);
-        for (const auto layer : kLayers)
-            out.at(static_cast<std::size_t>(layer)) = All(scatter, layer).size();
+        for (std::size_t i = 0; i < out.size(); ++i)
+            out[i] = All(scatter, static_cast<ScatterLayer>(i)).size();
         return out;
     };
     for (const auto n : placed(FlatQueries()))
