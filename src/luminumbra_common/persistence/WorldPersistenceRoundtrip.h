@@ -52,6 +52,10 @@ struct AuthorityHashWork {
     // Array elements folded straight into the binary session digest. The session check never
     // writes canonical text, so it leaves the two serialized counters above at zero.
     std::size_t digested_elements = 0;
+    // Bytes folded into every binary session digest stream, counting the nested digests once each.
+    std::uint64_t digest_bytes = 0;
+    // Session checksums computed (one per SessionPlayers::Hash that reaches the world digest).
+    std::uint64_t digest_calls = 0;
 };
 
 struct WorldPersistenceRoundtripCheck {

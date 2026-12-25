@@ -127,6 +127,11 @@ public:
         return count;
     }
 
+    // Bytes folded so far. Deterministic work measure; independent of timing and threads.
+    [[nodiscard]] std::uint64_t Length() const noexcept {
+        return m_total;
+    }
+
     // The digest of everything written so far. Does not consume the stream.
     [[nodiscard]] std::uint64_t Finish() const noexcept {
         std::uint64_t hash;

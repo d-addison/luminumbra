@@ -99,6 +99,23 @@ simulation ordering, configuration identity, saves or hashes. Region canonical
 bytes and schedules are checked across collection settings; the existing
 populated server parity regression continues checking full world/save identity.
 
+## Multiplayer session checksum
+
+The session check (`SessionPlayers::Hash`, run by the host every `kHashTicks`
+ticks and by a guest only on the ticks where the host sent a hash to compare)
+folds the authority state straight into a binary `Core::SessionDigest`. The
+`session_digest` scenario in the data file pins two counters from one check of
+the default two-player session fixture: `calls` (checksums computed, counted
+where the world digest is finished) and `bytes_folded` (bytes written into
+every digest stream, nested digests once each). Both come from the digest
+itself, not from a clock, so they do not depend on threads or machine speed.
+`SessionDigestSession.SessionCheckStaysInsideTheReviewedWorkBudget` in
+`runtime_join_test` compares them with the ceilings; the same test requires the
+canonical text counters (`serialized_terrain_elements`,
+`serialized_mesh_elements`) to stay at zero. The measured fixture folds 39,289 bytes in one call; the ceiling is 40,000 bytes.
+A check that returns to formatting
+state as text, or that folds more of the world than reviewed, fails there.
+
 ## Refusal and progress regressions
 
 The same comparator used by the live fixtures receives an injected limit-plus-one

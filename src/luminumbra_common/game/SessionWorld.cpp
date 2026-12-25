@@ -359,6 +359,7 @@ std::optional<std::uint64_t> SessionPlayers::Hash(GameSession& session,
     digest.String(actions);
     if (work) {
         work->digested_elements += avatars.size() + players.size() + actions.size();
+        work->digest_bytes += digest.Length();
     }
     return digest.Finish();
 }

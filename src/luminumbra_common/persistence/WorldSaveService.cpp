@@ -7384,6 +7384,10 @@ std::uint64_t ComputeSessionDigest(const WorldStreamingState& state,
         }
         return 0;
     });
+    if (work) {
+        work->digest_bytes += digest.Length();
+        ++work->digest_calls;
+    }
     return digest.Finish();
 }
 

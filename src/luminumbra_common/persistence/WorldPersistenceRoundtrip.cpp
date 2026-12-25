@@ -3867,6 +3867,8 @@ std::uint64_t ComputeWorldStreamingStateSessionDigest(const WorldStreamingState&
     digest.U64(chunks.size());
     for (const auto& chunk : chunks)
         AppendSessionChunk(digest, *chunk, AuthorityProjection::World, work);
+    if (work)
+        work->digest_bytes += digest.Length();
     return digest.Finish();
 }
 
@@ -3892,6 +3894,8 @@ std::uint64_t ComputeRegionSessionDigest(std::span<const std::shared_ptr<Chunk>>
     digest.Bool(false);
     digest.String(ground_object_bytes);
     digest.String(field_page_bytes);
+    if (work)
+        work->digest_bytes += digest.Length();
     return digest.Finish();
 }
 

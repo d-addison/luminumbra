@@ -1,10 +1,12 @@
 // The multiplayer session check is a binary digest. These tests lock what it covers, that it
 // is stable and exact, and that the per-check path never formats state as text again.
+#include "../support/DeterministicWorkBudget.h"
 #include "../support/SessionBodyWorld.h"
 #include "../support/WaterSchedulerFixture.h"
 
 #include "luminumbra_common/core/AuthorityContributor.h"
 #include "luminumbra_common/core/SessionDigest.h"
+#include "luminumbra_common/game/RuntimeCheckpoint.h"
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
 #include "luminumbra_common/world/Chunk.h"
@@ -23,9 +25,11 @@
 #include <optional>
 #include <set>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -216,8 +220,8 @@ struct World {
     WorldStreamingState state;
     std::shared_ptr<Chunk> subject;
     std::shared_ptr<Chunk> other;
-    World() {
-        subject = MakeChunk(0);
+    explicit World(std::shared_ptr<Chunk> elsewhere = nullptr) {
+        subject = elsewhere ? std::move(elsewhere) : MakeChunk(0);
         other = MakeChunk(1);
         state.insert_chunk(subject);
         state.insert_chunk(other);
@@ -307,11 +311,7 @@ TEST(SessionDigestWorld, EveryDigestedFieldChangesTheDigest) {
         if (name == "chunk_id" || name == "coords") {
             // Identity: a chunk elsewhere is a different world.
             World base;
-            World moved;
-            moved.state = WorldStreamingState{};
-            moved.subject = MakeChunk(0, 5);
-            moved.state.insert_chunk(moved.subject);
-            moved.state.insert_chunk(moved.other);
+            World moved(MakeChunk(0, 5));
             EXPECT_NE(moved.Digest(), base.Digest());
             continue;
         }
@@ -639,6 +639,28 @@ TEST_F(SessionDigestSession, TimeTerrainObjectsAndPlayersAllChangeTheDigest) {
     EXPECT_NE(Hash(*lonely), before);
 }
 
+TEST_F(SessionDigestSession, ASavedAndRestoredWorldHasTheSameDigest) {
+    // Checkpoints are the save and join format: capture, encode, decode into a fresh world,
+    // and the restored world must agree with the original, also after both advance together.
+    auto host = Build();
+    Tick(*host, 4);
+    Luminumbra::world::RuntimeCheckpointReport report;
+    const auto captured = Luminumbra::world::RuntimeCheckpoint::Capture(*host->session, report);
+    ASSERT_TRUE(captured) << report.error;
+    std::string bytes;
+    ASSERT_TRUE(captured->Encode(bytes, report)) << report.error;
+
+    SessionPlayers joined;
+    auto copy = Luminumbra::world::RuntimeCheckpoint::Restore(
+        bytes, Support::SessionBodyWorld(root.root_string(), jobs, joined), root.path(), report);
+    ASSERT_TRUE(copy) << report.error;
+    std::string error;
+    ASSERT_TRUE(joined.BindRestored(copy->session(), error)) << error;
+    const auto restored = joined.Hash(copy->session());
+    ASSERT_TRUE(restored.has_value());
+    EXPECT_EQ(*restored, Hash(*host));
+}
+
 TEST_F(SessionDigestSession, SessionCheckFormatsNoTextAndFoldsTheWorldDirectly) {
     auto built = Build();
     P::AuthorityHashWork work;
@@ -665,6 +687,34 @@ TEST_F(SessionDigestSession, SessionCheckFormatsNoTextAndFoldsTheWorldDirectly) 
     ASSERT_TRUE(composite.capture.has_value());
     EXPECT_GT(text.serialized_terrain_elements, 0u);
     EXPECT_EQ(text.digested_elements, 0u);
+}
+
+TEST_F(SessionDigestSession, SessionCheckStaysInsideTheReviewedWorkBudget) {
+    auto built = Build();
+    P::AuthorityHashWork work;
+    Hash(*built, &work);
+    // Calls and bytes folded are counted by the digest itself: no clock, no thread, no text.
+    const Support::WorkCounts observed{{"calls", work.digest_calls},
+                                       {"bytes_folded", work.digest_bytes}};
+    EXPECT_TRUE(Support::CheckWork(observed, "session_digest"));
+    EXPECT_EQ(work.digest_calls, 1u);
+    EXPECT_GT(work.digest_bytes, 0u);
+
+    // Repeating the check on the same world folds the same bytes: the count is a pure
+    // function of the world.
+    P::AuthorityHashWork again;
+    Hash(*built, &again);
+    EXPECT_EQ(again.digest_bytes, work.digest_bytes);
+    EXPECT_EQ(again.digest_calls, work.digest_calls);
+
+    // The comparator refuses one byte over the ceiling, so the ceiling is a real guard.
+    const auto limits = Support::WorkLimits("session_digest");
+    auto over = observed;
+    over["bytes_folded"] = limits.at("bytes_folded") + 1;
+    std::ostringstream report;
+    EXPECT_FALSE(Support::CompareWork(over, limits, report));
+    over["bytes_folded"] = limits.at("bytes_folded");
+    EXPECT_TRUE(Support::CompareWork(over, limits, report));
 }
 
 } // namespace
