@@ -374,3 +374,11 @@ so does one whose files cannot be loaded (that is reported at start).
   after it lands. Each is optional and falls back to a neighbour (unfold to take_off,
   take_off to fly, glide to fly, land to glide, fold to the ground clips). A species
   with none of them draws its idle and walk clips in the air, as before.
+
+## Choosing the starting character
+
+A new player may begin as a race whose entry in `data/common/game/races.json` has
+`"selectable": true` (today Lowhead and Dipsnout); every other race is locked.
+The choice is kept with the player on this machine, in `player_character.json` next
+to the user settings (schema `luminumbra.player_character.v1`, one `race` field), not in
+any world save. A choice that names a locked or unknown race is reported and ignored.

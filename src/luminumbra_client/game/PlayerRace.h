@@ -29,6 +29,23 @@ public:
     void Choose(std::string_view id) {
         m_id = std::string(id);
     }
+
+    // The races a new player may begin as, in table order: the entries with "selectable": true.
+    // Every other race is locked.
+    [[nodiscard]] std::vector<std::string> Startable() const;
+    // Chooses `id` only if a new player may begin as it. False, changing nothing, for a locked or
+    // unknown race.
+    bool TryChoose(std::string_view id);
+    // The choice is stored with the player on this machine, in a small file next to the user
+    // settings (not in any world save). A missing file leaves the choice as it is; a file naming a
+    // race that is locked or unknown is reported and also leaves it.
+    bool ReadChoice(const std::filesystem::path& file, std::vector<std::string>& errors);
+    // Where this machine keeps it: next to the user settings. Empty without a user directory.
+    [[nodiscard]] static std::filesystem::path ChoiceFile();
+    // Reads ChoiceFile and logs what cannot be used.
+    void LoadChoiceLogged();
+    // Writes the choice atomically. False, with the reason in `error`, when it cannot.
+    bool WriteChoice(const std::filesystem::path& file, std::string& error) const;
     [[nodiscard]] const std::string& id() const {
         return m_id;
     }

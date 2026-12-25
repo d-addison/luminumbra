@@ -6,6 +6,7 @@
 // gives the same world with and without a listener.
 
 #include "../support/GameSessionTestWorld.h"
+#include "../support/UniqueTempPath.h"
 #include "app/ActiveSession.h"
 #include "app/HandsPresentation.h"
 #include "app/KitGroundDraws.h"
@@ -13,6 +14,7 @@
 #include "app/PlayerStandIns.h"
 #include "game/BipedRoster.h"
 #include "game/OwnBody.h"
+#include "game/PlayerRace.h"
 #include "luminumbra_common/animation/RigCompanion.h"
 #include "luminumbra_common/body/BodyContinuation.h"
 #include "luminumbra_common/body/BodyHands.h"
@@ -32,6 +34,7 @@
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <numbers>
@@ -1087,3 +1090,86 @@ TEST(BodyHostCutover, WalkingLeavesTracksInTheWorld) {
 }
 
 } // namespace
+
+namespace {
+// A root with a race table: two races a new player may begin as and one that is locked.
+class RaceRoot {
+public:
+    RaceRoot()
+        : m_dir("race-", ".root") {
+        const auto table = m_dir.Path() / "data/common/game/races.json";
+        std::filesystem::create_directories(table.parent_path());
+        std::ofstream(table) << R"({"schema":"luminumbra.race_bodies.v1","races":{
+            "lowhead":{"selectable":true,"eye_height_mm":1500},
+            "dipsnout":{"selectable":true,"eye_height_mm":1620},
+            "guest":{"eye_height_mm":1700}}})";
+    }
+    const std::filesystem::path& Path() const {
+        return m_dir.Path();
+    }
+
+private:
+    Luminumbra::TestSupport::ScopedTempFile m_dir;
+};
+} // namespace
+
+TEST(PlayerRaceChoice, TheShippedTableLetsAPlayerBeginAsLowheadOrDipsnoutOnly) {
+    Luminumbra::Client::PlayerRace race;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(race.Load(LUMINUMBRA_SOURCE_ROOT, errors));
+    auto startable = race.Startable();
+    std::ranges::sort(startable);
+    EXPECT_EQ(startable, (std::vector<std::string>{"dipsnout", "lowhead"}));
+}
+
+TEST(PlayerRaceChoice, ALockedOrUnknownRaceCannotBeChosen) {
+    const RaceRoot root;
+    Luminumbra::Client::PlayerRace race;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(race.Load(root.Path(), errors));
+    EXPECT_FALSE(race.TryChoose("guest")) << "it has an entry but is not selectable";
+    EXPECT_FALSE(race.TryChoose("nobody"));
+    EXPECT_TRUE(race.id().empty());
+    EXPECT_TRUE(race.TryChoose("lowhead"));
+    EXPECT_EQ(race.id(), "lowhead");
+    EXPECT_FALSE(race.TryChoose("guest"));
+    EXPECT_EQ(race.id(), "lowhead") << "a refused choice changes nothing";
+    EXPECT_EQ(race.Body().eye_height_mm, 1500);
+    EXPECT_TRUE(race.TryChoose("dipsnout"));
+    EXPECT_EQ(race.Body().eye_height_mm, 1620);
+}
+
+TEST(PlayerRaceChoice, TheChoiceIsKeptWithThePlayerAndOnlyWhenItIsStillAllowed) {
+    const RaceRoot root;
+    const auto file = root.Path() / "user/player_character.json";
+    Luminumbra::Client::PlayerRace first;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(first.Load(root.Path(), errors));
+    std::string error;
+    EXPECT_FALSE(first.WriteChoice(file, error)) << "nothing is chosen yet";
+    EXPECT_FALSE(error.empty());
+    ASSERT_TRUE(first.TryChoose("dipsnout"));
+    ASSERT_TRUE(first.WriteChoice(file, error)) << error;
+    EXPECT_FALSE(std::filesystem::exists(std::filesystem::path(file).concat(".tmp")));
+
+    Luminumbra::Client::PlayerRace second;
+    ASSERT_TRUE(second.Load(root.Path(), errors));
+    ASSERT_TRUE(second.ReadChoice(file, errors)) << (errors.empty() ? "" : errors.front());
+    EXPECT_EQ(second.id(), "dipsnout");
+
+    Luminumbra::Client::PlayerRace untouched;
+    ASSERT_TRUE(untouched.Load(root.Path(), errors));
+    EXPECT_TRUE(untouched.ReadChoice(root.Path() / "none.json", errors)) << "no file is no choice";
+    EXPECT_TRUE(untouched.id().empty());
+
+    for (const char* text : {R"({"schema":"luminumbra.player_character.v1","race":"guest"})",
+                             R"({"schema":"luminumbra.player_character.v1","race":3})",
+                             R"({"schema":"other","race":"lowhead"})",
+                             "not json"}) {
+        std::ofstream(file, std::ios::trunc) << text;
+        errors.clear();
+        EXPECT_FALSE(untouched.ReadChoice(file, errors)) << text;
+        EXPECT_EQ(errors.size(), 1u) << text;
+        EXPECT_TRUE(untouched.id().empty()) << text;
+    }
+}

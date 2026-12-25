@@ -2706,6 +2706,9 @@ int main(int argc, char* argv[]) {
     if (!capture_hearth)
         return refuse_verdict_run(hearth_error);
     g_app.hud.game->playerRace.LoadLogged(root_dir);
+    // A capture is drawn the same on every machine, whatever this player chose.
+    if (g_app.capture.timelapse_frames == 0)
+        g_app.hud.game->playerRace.LoadChoiceLogged();
     g_app.hud.game->playerRace.LoadModelsLogged(root_dir, g_app.hud.game->characters);
     {
         auto hearth = *capture_hearth;
