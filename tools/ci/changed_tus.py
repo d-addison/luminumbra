@@ -56,6 +56,10 @@ CI_REPLAY_VARIANT_BUDGET = 5
 # timeout: when it runs out the command stops, publishes its evidence and fails
 # with a named result instead of being cancelled with nothing recorded.
 CI_TIME_BUDGET_SECONDS = 1200
+# Dependency scans are preprocessing only and hold little memory, so they use every
+# runner CPU up to this many; replay stays at --jobs. At two workers the 3004 scans of
+# a full selection took about 990s of the budget above (2026-12-25, 1502 units).
+CI_SCAN_JOBS = 4
 CI_JOB_TIMEOUT_SECONDS = 35 * 60
 CI_JOB_RESERVE_SECONDS = 180
 CI_BUDGET_RESULT = "budget_exceeded"
@@ -1647,6 +1651,7 @@ def _ci_checks(args, root: Path) -> int:
             # as standalone TUs. Its coverage refusal precedes expensive replay
             # and cannot be bypassed by the replay deferral budget.
             def scan_runner(function, items, jobs, label=label):
+                jobs = max(jobs, min(CI_SCAN_JOBS, os.cpu_count() or 1))
                 scans = budget.map("scan-" + label, function, items, jobs,
                                    lambda index, entry: unit_name(root, entry, index))
                 if scan_id:
