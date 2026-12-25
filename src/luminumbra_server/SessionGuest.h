@@ -47,6 +47,10 @@ public:
         return m_join ? m_join->phase() : Net::SessionJoinPhase::Failed;
     }
     // The next Connect joins as a new player.
+    // Zero without a join attempt.
+    [[nodiscard]] std::size_t staged_bytes() const {
+        return m_join ? m_join->staged_bytes() : 0;
+    }
     [[nodiscard]] bool forgotten() const {
         return m_join && m_join->forgotten();
     }

@@ -128,6 +128,17 @@ struct SessionJoinStatus {
     return std::clamp(cost, std::chrono::nanoseconds::zero(), kLongest);
 }
 
+enum class SessionJoinPhase {
+    Requesting,
+    Transferring,
+    Restoring,
+    CatchingUp,
+    Active,
+    // Tells the host. Keep polling until Failed, or the host may only see a lost player.
+    Leaving,
+    Failed,
+};
+
 // How long a joining player goes on without progress. A lost link always gets a whole window
 // for its retry, even after a load that showed no progress for longer than the window. It gets
 // only one until progress shows again, so that a host that is gone ends the attempt.
@@ -143,8 +154,20 @@ public:
         m_retried = false;
     }
     constexpr void Lost(Time now) {
-        if (!std::exchange(m_retried, true))
-            m_since = now;
+        if (std::exchange(m_retried, true))
+            return;
+        m_since = now;
+        // The retry loads from the start again, and that counts once more.
+        m_furthest = {};
+    }
+    // Loading verifies no hash, so a later phase or more of the checkpoint counts instead. Only
+    // what goes further than before counts, so that a load cannot hold the attempt for ever.
+    constexpr void Loading(Time now, SessionJoinPhase phase, std::size_t staged) {
+        const std::pair reached{phase, staged};
+        if (reached <= m_furthest)
+            return;
+        m_furthest = reached;
+        m_since = now;
     }
     [[nodiscard]] constexpr bool Expired(Time now) const {
         return now - m_since >= m_window;
@@ -154,6 +177,7 @@ private:
     Time m_since;
     std::chrono::steady_clock::duration m_window;
     bool m_retried = false;
+    std::pair<SessionJoinPhase, std::size_t> m_furthest{};
 };
 
 // Per fixed tick: Poll, BeginTick, apply the record and step the world, EndTick.
@@ -325,17 +349,6 @@ struct SessionJoinClientConfig {
     std::uint64_t stall_polls = 900;
     // As in SessionJoinLimits.
     bool allow_public_plaintext = false;
-};
-
-enum class SessionJoinPhase {
-    Requesting,
-    Transferring,
-    Restoring,
-    CatchingUp,
-    Active,
-    // Tells the host. Keep polling until Failed, or the host may only see a lost player.
-    Leaving,
-    Failed,
 };
 
 class SessionJoinClient {

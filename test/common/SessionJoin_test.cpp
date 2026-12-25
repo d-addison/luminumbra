@@ -1303,6 +1303,30 @@ TEST(SessionJoinPatienceTest, ALostLinkGetsItsRetryAfterALongLoad) {
     EXPECT_TRUE(patience.Expired(start + 980s));
 }
 
+TEST(SessionJoinPatienceTest, ALoadThatGetsFurtherIsProgress) {
+    using std::chrono::seconds;
+    using Phase = SessionJoinPhase;
+    const SessionJoinPatience::Time start{};
+    SessionJoinPatience patience(start, seconds(180));
+    // A transfer longer than the window, then a restore.
+    patience.Loading(start + seconds(170), Phase::Transferring, 1000);
+    patience.Loading(start + seconds(340), Phase::Transferring, 2000);
+    patience.Loading(start + seconds(510), Phase::Restoring, 2000);
+    EXPECT_FALSE(patience.Expired(start + seconds(689)));
+    // Staying where it is does not count.
+    patience.Loading(start + seconds(600), Phase::Restoring, 2000);
+    EXPECT_TRUE(patience.Expired(start + seconds(690)));
+
+    // The retry after a lost link loads again from the start.
+    patience.Lost(start + seconds(700));
+    patience.Loading(start + seconds(870), Phase::Transferring, 1000);
+    EXPECT_FALSE(patience.Expired(start + seconds(1049)));
+    // A host that keeps dropping the link cannot start the load over for ever.
+    patience.Lost(start + seconds(900));
+    patience.Loading(start + seconds(1000), Phase::Transferring, 1000);
+    EXPECT_TRUE(patience.Expired(start + seconds(1050)));
+}
+
 TEST_F(SessionJoinTest, RefusesLimitsOutsideTheProtocol) {
     const auto good = config;
     for (const auto& spoil : {+[](SessionJoinHostConfig& c) { c.limits.players = 65; },

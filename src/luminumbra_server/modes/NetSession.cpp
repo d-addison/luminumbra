@@ -24,7 +24,8 @@ namespace {
 constexpr auto kTick = std::chrono::nanoseconds(1'000'000'000 / 30);
 // Checked before anything of a new connection is buffered.
 constexpr std::size_t kFirstFrameLimit = Net::kMaxSessionJoinRequestBytes;
-// Without a verified tick or an active avatar for this long, a joining process gives up.
+// Without a verified tick, an active avatar or a load that gets further for this long, a joining
+// process gives up.
 constexpr auto kJoinPatience = std::chrono::seconds(180);
 constexpr auto kJoinPollWait = std::chrono::milliseconds(5);
 // How long a joining player waits for a host that says nothing. A host is silent while one
@@ -232,6 +233,8 @@ int RunSessionJoin(const ServerCliOptions& options) {
             }
         }
         guest.Poll();
+        if (guest.phase() <= Net::SessionJoinPhase::CatchingUp)
+            patience.Loading(Clock::now(), guest.phase(), guest.staged_bytes());
         if (guest.phase() != phase) {
             phase = guest.phase();
             if (phase == Net::SessionJoinPhase::Active) {
