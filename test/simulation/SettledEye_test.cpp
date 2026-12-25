@@ -234,7 +234,7 @@ TEST(SettledEye, LeaningForwardGainsNoReach) {
                 << ": the test must reach past the point where a lean would have added";
         }
     }
-    EXPECT_TRUE(leaning_races.contains("lowhead")) << "the shipped table has a race that leans";
+    EXPECT_TRUE(leaning_races.contains("dipsnout")) << "the shipped table has a race that leans";
 }
 
 TEST(SettledEye, ThePointOnTheGroundAimedAtIsReachedFromTheSettledEyeNotTheStandingOne) {
