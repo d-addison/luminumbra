@@ -1,0 +1,66 @@
+{
+  "schema": 1,
+  "comment": "First matching rule names the system of a frame. `match` is a regular expression searched in the short function name (`on`: name) or the library file name (`on`: dso). Frames that match nothing fall back to their namespace.",
+  "rules": [
+    {
+      "system": "selftest-planted",
+      "match": "^planted::"
+    },
+    {
+      "system": "session-players",
+      "match": "^Luminumbra::world::SessionPlayers::"
+    },
+    {
+      "system": "session-host",
+      "match": "^Luminumbra::world::(WorldSessionHost|SessionHost)|^Luminumbra::Net::Session"
+    },
+    {
+      "system": "session-guest",
+      "match": "^Luminumbra::Server::SessionGuest"
+    },
+    {
+      "system": "persistence",
+      "match": "^Luminumbra::Persistence::"
+    },
+    {
+      "system": "json (library)",
+      "match": "^nlohmann::"
+    },
+    {
+      "system": "physics (Jolt)",
+      "match": "^JPH::|^Jolt"
+    },
+    {
+      "system": "water",
+      "match": "^Luminumbra::(Systems::)?Water|WaterSystem"
+    },
+    {
+      "system": "terrain-generation",
+      "match": "^Luminumbra::(world::)?(WorldGen|TerrainGen|Worldgen)|Generate(Chunk|Terrain)"
+    },
+    {
+      "system": "meshing",
+      "match": "Mesher|Meshing|BuildMesh"
+    },
+    {
+      "system": "region-scheduler",
+      "match": "^Luminumbra::world::(ActiveRegion|Region)"
+    },
+    {
+      "system": "networking",
+      "match": "^Luminumbra::Net::|GameNetworkingSockets"
+    },
+    {
+      "system": "allocator",
+      "match": "^(malloc|free|_int_malloc|_int_free|operator new|operator delete|cfree|malloc_consolidate)"
+    },
+    {
+      "system": "memcpy/memset",
+      "match": "^(__)?mem(cpy|move|set|cmp)|^__memmove|^__memset|^__memcmp"
+    },
+    {
+      "system": "kernel/libc wait",
+      "match": "^(__)?(futex|pthread_cond|pthread_mutex|nanosleep|clock_nanosleep|poll|epoll|select)"
+    }
+  ]
+}

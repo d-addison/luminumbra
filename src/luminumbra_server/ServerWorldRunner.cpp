@@ -35,6 +35,7 @@
 #include "luminumbra_common/core/IntegerPrimitives.h"
 #include "luminumbra_common/core/Log.h"
 #include "luminumbra_common/core/Profiler.h"
+#include "luminumbra_common/core/StepMarker.h"
 #include "luminumbra_common/core/SystemConfig.h" // sim.water_high_res (host==peer)
 #include "luminumbra_common/core/WaterComponents.h"
 #include "luminumbra_common/ecs/EntitySnapshot.h"
@@ -1443,6 +1444,9 @@ ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count,
     const std::uint64_t max_preparation_retries = tick_count;
     std::uint64_t preparation_retries = 0;
     while (report.ticks_executed < tick_count) {
+        // Off unless LUMINUMBRA_STEP_MARKERS is set; see core/StepMarker.h. Observation only.
+        const Luminumbra::Core::StepMarker step_marker("server_tick",
+                                                       m_session->GetSimulationTickCount() + 1);
         if (m_continuationOptions.owner_continuation &&
             m_ownerStreamTick == world::WorldClock::kTickLimit) {
             report.region_fault = true;

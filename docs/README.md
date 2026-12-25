@@ -90,6 +90,7 @@ can jump directly to the relevant architecture contract, authoring workflow, or 
 |---|---|
 | [Local Checks](ci/local-checks.md) | Fast pre-push checks, formatting, and contract verification |
 | [Performance Measurement](performance.md) | Statistical benchmark comparison and regression thresholds |
+| [Profiling](profiling.md) | Which profiling layer answers which question; `tools/perf/profile.py` record, report, compare, check, client frames |
 | [Strict Diagnostics Ratchet](development/ratchet.md) | Compiler warning ratchet and deferral workflow |
 | [Code Naming Standard](development/naming.md) | Type, file, and identifier conventions |
 | [Windows Daily Runner](windows-daily-runner.md) | Self-hosted MSVC/MSYS2 proof workflow and prerequisites |
