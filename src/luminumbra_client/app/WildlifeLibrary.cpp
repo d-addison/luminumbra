@@ -393,6 +393,9 @@ bool WildlifeLibrary::Load(const std::filesystem::path& root,
         look.coat = source.coat;
         Shape(source, meshes[source.model], look, errors);
         ReadFeet(gaits[source.model], table.models[source.model].gait, kind.name, look, errors);
+        look.can_fly = kind.can_fly;
+        look.max_bank = kind.max_bank;
+        look.max_pitch = kind.max_pitch;
         loaded.m_looks.emplace(kind.species_id, std::move(look));
     }
     *this = std::move(loaded);
