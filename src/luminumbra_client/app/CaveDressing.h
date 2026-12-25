@@ -42,17 +42,6 @@ struct CaveBed {
     float gain = 0;
 };
 
-// The world kit's draws followed by the cave draws. Either may be null.
-[[nodiscard]] inline CaveDraws AppendCaveDraws(CaveDraws world, const CaveDraws& cave) {
-    if (!cave)
-        return world;
-    if (!world)
-        return cave;
-    auto combined = std::make_shared<Rendering::StaticDrawSnapshot>(*world);
-    combined->draws.insert(combined->draws.end(), cave->draws.begin(), cave->draws.end());
-    return combined;
-}
-
 // One world presentation. A null fitted snapshot is the default (disabled).
 // Use independent ambient handles so a shared recording cannot stop a biome bed.
 struct CavePresentation {

@@ -82,6 +82,13 @@ inline std::string ComputeEcologySubHash(const entt::registry& registry) {
         if (const auto* cc = registry.try_get<Comp::CircadianComponent>(e)) {
             bytes << ",c:" << cc->activity << ',' << static_cast<int>(cc->nocturnal);
         }
+        // Only a flyer has this component, so a roster of walkers hashes exactly as before.
+        if (const auto* fl = registry.try_get<Comp::CreatureFlightComponent>(e)) {
+            bytes << ",f:" << static_cast<int>(fl->mode) << ',' << fl->agl << ',' << fl->heading_x
+                  << ',' << fl->heading_z << ',' << fl->energy << ',' << fl->mode_ticks << ','
+                  << fl->anchor_x << ',' << fl->anchor_z << ',' << static_cast<int>(fl->circle_dir)
+                  << ',' << static_cast<int>(fl->site_valid);
+        }
         bytes << ';';
     }
     return ::Luminumbra::Persistence::StableChecksum(bytes.str());

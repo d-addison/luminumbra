@@ -1,6 +1,7 @@
 #include "AcousticSpatializer.h"
 
 #include "DiffuseReverb.h"
+#include "ReverbWidth.h"
 
 #include <algorithm>
 #include <array>
@@ -23,6 +24,15 @@ namespace Luminumbra::Client::Audio {
 namespace {
 
 constexpr std::size_t kFrames = kMixBlockFrames;
+// The response is traced from the ear, so on open ground the nearest bounces come back as
+// if every sound stood there: a loud, hollow echo. Closed spaces keep the full level.
+constexpr float kOpenReverbGain = 0.25f;
+constexpr float kOpenSpace = 0.3f; // Openness; level ground hides half of all directions.
+// Share of the way to a new reverb level taken in one block: walking into a cave, the echo
+// grows over a second or two and not at one step.
+constexpr float kReverbGainStep = 0.01f;
+// A path that opens or closes between two solves is not heard as a switch.
+constexpr float kPathGlideS = 0.15f;
 constexpr float kBlockSeconds = static_cast<float>(kFrames) / static_cast<float>(kMixSampleRate);
 
 // Share of the way to the target covered in one block.
@@ -163,6 +173,7 @@ struct AcousticSpatializer::Impl {
     AcousticSpatializerConfig config{};
     std::unique_ptr<SteamAudioBackend> steam;
     std::unique_ptr<DiffuseReverb> simple;
+    ReverbWidth width; // Audio thread.
 
     // Control thread.
     AcousticGridBuilder builder;
@@ -176,10 +187,13 @@ struct AcousticSpatializer::Impl {
     std::array<AcousticPath, AcousticPathSolver::kMaxSources> solved{};
     std::atomic<std::uint64_t> solves{0};
     std::atomic<std::uint64_t> traces{0};
+    std::atomic<float> space_gain{-1.0f}; // Below zero until a space has been traced.
     LatestValue<PathTable> table;
 
     // Audio thread.
     const PathTable* current = nullptr;
+    float reverb_level = 1.0f;
+    bool in_space = false; // The first traced space is taken at once, later ones by steps.
     ListenerPose listener{};
     glm::vec3 right{1.0f, 0.0f, 0.0f};
     bool headphones = true;
@@ -227,6 +241,9 @@ void AcousticSpatializer::Impl::SolvePaths(const PathRequest& request) {
 void AcousticSpatializer::Impl::TraceSpace(const TraceRequest& request) {
     if (steam) {
         steam->Trace(*request.grid, surfaces, request.listener);
+        const float openness = MeasureEnclosure(*request.grid, surfaces, request.listener).openness;
+        space_gain.store(std::lerp(1.0f, kOpenReverbGain, std::min(openness / kOpenSpace, 1.0f)),
+                         std::memory_order_relaxed);
     } else if (simple) {
         const AcousticEnclosure room = MeasureEnclosure(*request.grid, surfaces, request.listener);
         DiffuseReverbParams params;
@@ -407,7 +424,7 @@ void AcousticSpatializer::RenderVoice(const SpatialVoice& voice,
         std::max(path ? path->path_m : 0.0f, glm::length(voice.position - impl.listener.position));
     const float low_pass =
         LowPassCoefficient(CutoffThroughAir(path ? path->low_pass_hz : kOpenLowPassHz, route));
-    const float glide = state.started ? Approach(0.05f) : 1.0f;
+    const float glide = state.started ? Approach(kPathGlideS) : 1.0f;
     const Voice before = state;
     state.gain += (gain - state.gain) * glide;
     state.send += (send - state.send) * glide;
@@ -481,6 +498,11 @@ void AcousticSpatializer::EndBlock(StereoMix mix) noexcept {
             impl.Mix(mix, 1.0f, 1.0f);
     }
 
+    const float space = impl.space_gain.load(std::memory_order_relaxed);
+    if (space >= 0.0f && !std::exchange(impl.in_space, true))
+        impl.reverb_level = space;
+    const float from = impl.reverb_level;
+    impl.reverb_level += ((space >= 0.0f ? space : 1.0f) - from) * kReverbGainStep;
     float peak = 0.0f;
     for (const float sample : impl.send)
         peak = std::max(peak, std::abs(sample));
@@ -492,6 +514,7 @@ void AcousticSpatializer::EndBlock(StereoMix mix) noexcept {
     if (impl.steam) {
         impl.steam->RenderReverb(
             impl.listener, impl.headphones, impl.send, {impl.left, impl.right_ear});
+        impl.width.Process(impl.left, impl.right_ear);
     } else {
         for (std::size_t i = 0; i < kFrames; ++i)
             impl.interleaved[2 * i] = impl.interleaved[2 * i + 1] = impl.send[i];
@@ -501,7 +524,7 @@ void AcousticSpatializer::EndBlock(StereoMix mix) noexcept {
             impl.right_ear[i] = impl.interleaved[2 * i + 1];
         }
     }
-    impl.Mix(mix, impl.config.reverb_gain, impl.config.reverb_gain);
+    impl.Mix(mix, from * impl.config.reverb_gain, impl.reverb_level * impl.config.reverb_gain);
 }
 
 } // namespace Luminumbra::Client::Audio

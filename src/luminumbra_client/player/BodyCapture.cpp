@@ -57,6 +57,52 @@ void BodyCapture::SetTarget(std::optional<body::BodyKey> target,
     m_seat = seat;
 }
 
+void BodyCapture::SetHands(const BodyHandsView& hands) {
+    // A visited host answers later. Ask again only when the answer is long overdue.
+    constexpr int kRetryTicks = 30;
+    m_hands = hands;
+    if (!m_config.tap_hands || !hands.holding || !hands.charge)
+        return;
+    if (m_endedCharge == hands.charge && ++m_endedTicks < kRetryTicks)
+        return;
+    if (m_active.test(static_cast<std::size_t>(InputAction::Throw)) && !m_dropThrow)
+        return;
+    m_endedCharge = hands.charge;
+    m_endedTicks = 0;
+    EmitHand(InputAction::Throw,
+             m_dropThrow ? body::HandVerb::CancelCharge : body::HandVerb::Release,
+             hands.charge);
+}
+
+void BodyCapture::EmitHand(InputAction action, body::HandVerb verb, std::uint32_t addressed) {
+    body::BodyEdge edge;
+    edge.verb_namespace = body::verbs::kModule;
+    edge.verb = static_cast<std::uint8_t>(verb);
+    edge.module = m_hands.module;
+    edge.direction = body::EdgeDirection::Down;
+    edge.addressed = addressed;
+    // A restored item was taken under a number that this capture never gave out.
+    m_nextSequence = std::max(m_nextSequence, addressed + 1);
+    edge.sequence = m_nextSequence;
+    if (!body::ValidateEdge(edge).ok()) {
+        Feedback(BodyCaptureFeedbackKind::Refused, action, 0, body::EdgeReason::InvalidPayload);
+        return;
+    }
+    ++m_nextSequence;
+    m_queue.push_back({edge, action});
+    Feedback(BodyCaptureFeedbackKind::Pending, action, edge.sequence);
+}
+
+void BodyCapture::PressGrab(const BodyMotion& motion) {
+    if (m_hands.holding) {
+        EmitHand(InputAction::Grab, body::HandVerb::Drop, m_hands.grab);
+        return;
+    }
+    // The last grab stayed open while the item was in the hand. End it before the next one.
+    EmitUp(InputAction::Grab, motion);
+    EmitDown(InputAction::Grab, motion);
+}
+
 BodyActionSet BodyCapture::KeyboardHeld() const {
     BodyActionSet held;
     for (std::size_t i = 0; i < kInputActionCount; ++i) {
@@ -184,7 +230,12 @@ void BodyCapture::Update(const BodyActionSet& pressed) {
         const body::VerbSpec* spec = BodyVerbSpec(action);
         if (!spec)
             continue;
-        if (!spec->hold) {
+        if (m_config.tap_hands && action == InputAction::Grab) {
+            if (pressed.test(i))
+                PressGrab(motion);
+        } else if (!spec->hold) {
+            if (action == InputAction::Throw && pressed.test(i))
+                m_dropThrow = false;
             if (pressed.test(i))
                 EmitDown(action, motion);
         } else if (next.test(i) && !m_active.test(i)) {
@@ -248,6 +299,7 @@ void BodyCapture::EmitUp(InputAction action, const BodyMotion& motion) {
 
 void BodyCapture::Neutralize(Scope scope, bool withdraw) {
     if (withdraw) {
+        m_dropThrow = true;
         BodyActionSet withdrawn;
         std::deque<Queued> kept;
         for (const Queued& queued : m_queue) {

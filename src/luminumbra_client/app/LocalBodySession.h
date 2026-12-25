@@ -75,6 +75,9 @@ public:
         return m_current;
     }
 
+    // The profile that every player of this build has.
+    [[nodiscard]] const luminumbra::body::BodyProfile& Profile() const;
+
     // Only for CreateRemote: takes over the ticks since the last call and sends the player's
     // input. Call it after the host's messages were read. False when the player has another
     // body now, or none. Then make a new object.
@@ -106,6 +109,8 @@ private:
     // Previous and current state, sounds and cover after a tick.
     void Observe(const luminumbra::body::BodyState& state);
     void Hear(const luminumbra::body::BodyState& state);
+    // What the hands hold and which item the next grab names.
+    void Reach(const luminumbra::body::BodyState& state);
     void ShowRemote(const luminumbra::body::BodyState& state);
     void GatherCover();
     [[nodiscard]] bool SendRemote(const luminumbra::body::BodyIntentV1& intent);

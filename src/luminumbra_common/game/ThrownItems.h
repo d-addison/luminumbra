@@ -1,11 +1,14 @@
 #pragma once
 
-// Items that players of a joinable session have thrown and that have not come down yet. Every
-// world of the session moves them alike, in whole millimetres.
+// Items that players have thrown and that have not come down yet, by their hands or by the
+// older carried items of a joinable session. Every world moves them alike, in whole
+// millimetres. A session module: what flies is saved, restored, hashed and sent to a player
+// that joins with the other entity components.
 
 #include "../net/SessionJoinProtocol.h"
 #include "../world/GroundObjectStore.h"
 #include "../world/SessionAction.h"
+#include "../world/SessionModule.h"
 #include "GroundObjectBytes.h"
 
 #include <array>
@@ -21,30 +24,49 @@ class GameSession;
 
 class ThrownItems {
 public:
+    static constexpr std::string_view kModule = "thrown_items";
+    static constexpr std::string_view kComponent = "game.thrown_items";
+    // Raise it when the record or a number below or in the implementation changes.
+    static constexpr std::uint32_t kComponentVersion = 1;
     static constexpr std::size_t kMaxItems = Net::kMaxSessionPlayers * kSessionCarriedItems;
-    static constexpr std::size_t kEntryBytes = SessionBytes::kItemBytes + 8 + 3 * 4 + 2;
-    static constexpr std::size_t kMaxBytes = 4 + kMaxItems * kEntryBytes;
+    static constexpr std::size_t kRecordBytes = SessionBytes::kItemBytes + 8 + 3 * 4 + 2;
     static constexpr std::int64_t kRadiusMm = 60;
     static constexpr std::uint16_t kMaxTicks = 300;
+
+    ThrownItems() = default;
+    // The session calls into it.
+    ThrownItems(const ThrownItems&) = delete;
+    ThrownItems& operator=(const ThrownItems&) = delete;
+
+    [[nodiscard]] bool Register(SessionModuleHost& session, std::string& error);
 
     // Throws the item from its position so that it passes the aim if nothing is in the way.
     // False when too many items are in the air. Then nothing changes.
     [[nodiscard]] bool Throw(std::uint64_t player,
                              const GroundObject& item,
                              const std::array<std::int32_t, 3>& aim_mm);
-    // One tick of flight. Items that came down lie in the world and are added to `landed`. One
-    // that finds no room on the ground stays here and tries again.
-    void Step(GameSession& session, std::uint64_t tick, std::vector<SessionDeed>& landed);
+    // The same with the speed at which it leaves the hand.
+    [[nodiscard]] bool Launch(std::uint64_t player,
+                              const GroundObject& item,
+                              const std::array<std::int32_t, 3>& velocity_mm_s);
+    // One tick of flight, at the end of the session's tick. Items that came down lie in the
+    // world. One that finds no room on the ground stays here and tries again.
+    void Step(GameSession& session, std::uint64_t tick);
 
+    // Ascending by item id.
     [[nodiscard]] const std::vector<ThrownItem>& items() const {
         return m_items;
     }
-    void Capture(std::string& bytes) const;
-    // Reads up to the end of `bytes`. False, and no change, for anything Capture cannot write.
-    [[nodiscard]] bool Restore(std::string_view bytes);
+    [[nodiscard]] bool Flies(std::uint64_t item) const;
+    // The newest landings, oldest first, for eyes and ears. No part of the state.
+    [[nodiscard]] const std::vector<SessionDeed>& landed() const {
+        return m_landed;
+    }
+    [[nodiscard]] ComponentCodec Codec();
 
 private:
-    std::vector<ThrownItem> m_items; // oldest first
+    std::vector<ThrownItem> m_items;
+    std::vector<SessionDeed> m_landed;
 };
 
 } // namespace Luminumbra::world

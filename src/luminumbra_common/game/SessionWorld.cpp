@@ -9,6 +9,7 @@
 #include "../systems/PhysicsSystem.h"
 #include "../systems/SHIELD_WorldSystem.h"
 #include "../world/Chunk.h"
+#include "../world/LooseProps.h"
 #include "../world/TerrainSpawn.h"
 #include "BipedRoster.h"
 
@@ -167,7 +168,7 @@ bool SessionPlayers::AdoptSaved(GameSession& session,
         return BodiesMatch(session, roster);
     };
     if (!m_roster.entries().empty() || !roster.Restore(record.roster) ||
-        !actions.RestoreSaved(record.actions) || !fits()) {
+        !actions.RestoreSaved(record.actions) || actions.ItemsAreElsewhere(session) || !fits()) {
         error = "The saved session players do not belong to the bodies of this world.";
         return false;
     }
@@ -189,6 +190,10 @@ bool SessionPlayers::BindRestored(GameSession& session, std::string& error) {
         error = "The restored bodies do not belong to the restored players.";
         return false;
     }
+    if (m_actions.ItemsAreElsewhere(session)) {
+        error = "A restored player carries an item that is also somewhere else.";
+        return false;
+    }
     for (const auto& entry : entries) {
         if (!session.ComposeBiped(entry.body, m_policy)) {
             error = "A restored body does not fit its policy.";
@@ -207,10 +212,14 @@ bool SessionPlayers::Change(GameSession& session,
     if (avatars.size() != m_roster.entries().size() || !m_roster.Plan(record, change, next))
         return false;
     std::vector<std::pair<std::uint64_t, Vec3>> departed;
+    std::vector<std::uint64_t> gone;
     for (const auto& event : record.events) {
         const auto* entry = m_roster.Find(event.player);
-        if (event.kind == Net::SessionEventKind::Depart && entry && entry->avatar < avatars.size())
+        if (event.kind == Net::SessionEventKind::Depart && entry &&
+            entry->avatar < avatars.size()) {
             departed.emplace_back(event.player, avatars[entry->avatar].position);
+            gone.push_back(entry->body.id);
+        }
     }
     std::vector<World::PlayerAvatar> projected;
     projected.reserve(change.order.size());
@@ -226,6 +235,9 @@ bool SessionPlayers::Change(GameSession& session,
     m_roster = std::move(next);
     for (const auto& [player, position] : departed)
         m_actions.Depart(session, player, position);
+    if (auto* const props = session.Props())
+        for (const auto body : gone)
+            props->Drop(body);
     session.ConfigureOwnerContinuation(
         avatars, static_cast<std::uint32_t>(avatars.size()), false, false);
     return true;
@@ -270,7 +282,6 @@ bool SessionPlayers::Apply(GameSession& session,
         }
         (void)AdmitSessionInput(session, entry->body, record.tick, bytes);
     }
-    m_actions.Step(session, record.tick);
     return true;
 }
 

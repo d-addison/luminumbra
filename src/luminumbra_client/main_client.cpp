@@ -32,6 +32,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "app/GameScreens.h"
 #include "app/GraphicsSessionOverrides.h"
 #include "app/GraphicsStartup.h"
+#include "app/HandsPresentation.h"
 #include "app/HangWatchdog.h"
 #include "app/InputCallbacks.h"
 #include "app/KitBrowserPanel.h"
@@ -40,6 +41,8 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "app/MenuScreens.h"
 #include "app/PlayerChoices.h"
 #include "app/ProcgenPalettes.h"
+#include "app/PropSounds.h"
+#include "app/PropUse.h"
 #include "app/QualificationBake.h"
 #include "app/RegionPanel.h"
 #include "app/RegisterDeveloperWidgets.h"
@@ -136,6 +139,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "luminumbra_common/world/FarLodStore.h"
 #include "luminumbra_common/world/GameSession.h"
 #include "luminumbra_common/world/KnobLayer.h" //  semantic-knob layer + startup invariant
+#include "luminumbra_common/world/LooseProps.h"
 #include "luminumbra_common/world/RockSites.h"
 #include "luminumbra_common/world/ScriptPackages.h"
 #include "luminumbra_common/world/TerrainPresetLoader.h"
@@ -404,75 +408,6 @@ static bool PhotographsWildlife(const ClientAppContext& app,
                                 const Luminumbra::world::GameSession* session) {
     return app.capture.timelapse_creatures && app.capture.timelapse_frames > 0 && session &&
            UsesRegionalWildlife(*session);
-}
-
-// Points the camera at the animal of the picture. False when no living animal can be seen.
-static bool FrameWildlife(ClientAppContext& app,
-                          Luminumbra::world::GameSession& session,
-                          const entt::registry& registry,
-                          const Luminumbra::Client::WorldScatter* scatter,
-                          Luminumbra::Rendering::Camera& camera,
-                          float aspect) {
-    namespace Cl = Luminumbra::Client;
-    const auto& capture = app.capture;
-    auto& framed = app.hud.game->wildlifeShot;
-    const auto* world = session.GetWorldSystem();
-    const auto* table = session.GetSpeciesTable();
-    if (!world || !table)
-        return false;
-    std::uint16_t wanted = 0;
-    if (!capture.timelapse_species.empty()) {
-        const auto* kind = table->FindByName(capture.timelapse_species);
-        if (!kind)
-            return false;
-        wanted = kind->species_id();
-    }
-    const auto all = Cl::DrawnWildlife(registry);
-    auto subjects = all;
-    std::erase_if(subjects,
-                  [&](const auto& animal) { return wanted != 0 && animal.species != wanted; });
-    const Luminumbra::Vec3 origin = session.GetMetadata().spawnPoint;
-    std::vector<Cl::WildlifeObstacle> obstacles;
-    Cl::WildlifeSurroundings around{
-        .ground = [&](float x, float z) { return world->GetTerrainHeightAt(x, z); },
-        .water = [&](float x, float z) { return world->WaterLevelAt(x, z); },
-        .vertical_fov_degrees = camera.Zoom,
-        .aspect = aspect};
-    if (const auto* physics = session.GetPhysicsSystem())
-        around.blocked = [physics](const glm::vec3& from, const glm::vec3& to) {
-            return physics->world_blocks(from, to);
-        };
-    std::ranges::stable_sort(subjects, {}, [&](const auto& animal) {
-        const bool kept = framed && framed->entity == animal.entity;
-        return kept ? -1.0f : glm::distance(animal.feet, origin);
-    });
-    // One animal at a time, so only the plants and rocks around it are looked up.
-    for (const auto& subject : subjects) {
-        obstacles.clear();
-        if (scatter)
-            Cl::AddScatterObstacles(*scatter, subject.feet, obstacles);
-        around.obstacles = obstacles;
-        const auto shot =
-            Cl::ChooseWildlifeShot({&subject, 1}, all, origin, around, framed ? &*framed : nullptr);
-        if (!shot)
-            continue;
-        if (!framed || framed->entity != shot->entity) {
-            const auto* kind = table->Find(shot->species);
-            LUMINUMBRA_CORE_INFO("Timelapse-creatures: framing {} from {:.1f} m, {:.0f} m from the "
-                                 "spawn point",
-                                 kind ? kind->id : std::to_string(shot->species),
-                                 shot->distance,
-                                 glm::distance(subject.feet, origin));
-        }
-        framed = shot;
-        const glm::vec3 d = glm::normalize(shot->target - shot->camera);
-        camera.Position = shot->camera;
-        camera.Yaw = glm::degrees(std::atan2(d.z, d.x));
-        camera.Pitch = glm::degrees(std::asin(std::clamp(d.y, -1.0f, 1.0f)));
-        camera.updateCameraVectors();
-        return true;
-    }
-    return false;
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
@@ -990,7 +925,7 @@ static bool CaptureTimelapseFrame(ClientAppContext& g_app,
                 if (!captured)
                     return false;
                 ++g_app.capture.timelapse_captured;
-                if (const auto& shot = g_app.hud.game->wildlifeShot) {
+                if (const auto& shot = g_app.hud.game->wildlifeCapture.shot) {
                     const auto* table = gameSession->GetSpeciesTable();
                     const auto* kind = table ? table->Find(shot->species) : nullptr;
                     LUMINUMBRA_CORE_INFO(
@@ -1698,8 +1633,6 @@ static const char* VisitActionSound(Luminumbra::world::GameSession& session,
             return "item_throw";
         case Kind::Equip:
             return "item_equip";
-        case Kind::Strike:
-            return "melee_hit";
         default:
             return nullptr;
     }
@@ -1714,13 +1647,54 @@ static void HearVisitDeeds(Luminumbra::Client::VisitClient& visit,
     for (const auto& deed : visit.TakeDeeds()) {
         glm::vec3 at(deed.at_mm[0], deed.at_mm[1], deed.at_mm[2]);
         at *= 0.001f;
-        const char* const event =
-            deed.landed ? "item_put_down" : VisitActionSound(session, deed.kind, at);
-        if (!deed.landed && (deed.kind == Kind::Throw || deed.kind == Kind::Equip))
+        const char* const event = VisitActionSound(session, deed.kind, at);
+        if (deed.kind == Kind::Throw || deed.kind == Kind::Equip)
             at = visit.HandsAt(deed).value_or(at);
         if (audio && event)
             PlayEvent(*audio, gaps, event, at);
     }
+}
+
+// Take, set down or let go of the loose prop in front of the player with the use key, and write
+// the prompt for it. `body` is the player's own body. The throw and melee keys belong to that
+// body, which moves props too. `send` asks the simulation, which checks it all. True while the
+// use key means a prop.
+static bool HandlePropVerbs(
+    const PlayerVerbs& verbs,
+    const Luminumbra::world::LooseProps* props,
+    std::uint64_t body,
+    bool at_hearth,
+    const std::function<void(Luminumbra::Client::App::PropVerb, const glm::dvec3&)>& send) {
+    using IA = Luminumbra::Client::InputAction;
+    namespace App = Luminumbra::Client::App;
+    const bool use = verbs.Pressed(IA::Interact, verbs.app.interactions.propUse);
+    const auto* world = verbs.session.GetWorldSystem();
+    if (at_hearth || !props || !world || body == 0)
+        return false;
+    const App::PropGroundHeight ground = [world](double x, double z) {
+        return world->GetTerrainHeightAt(static_cast<float>(x), static_cast<float>(z));
+    };
+    const glm::dvec3 eye(verbs.camera.Position);
+    const glm::dvec3 front(verbs.camera.Front);
+    const auto held = props->HeldBy(body);
+    const auto sight =
+        App::PropInSight(*props, eye, front, App::kPropSightMetres, held ? held->id : 0);
+    verbs.app.hud.game->usePrompt =
+        App::PropPrompt(*props,
+                        held,
+                        sight,
+                        {.take = KeyDisplayLabel(verbs.player.key(IA::Interact)),
+                         .toss = KeyDisplayLabel(verbs.player.key(IA::Throw)),
+                         .strike = KeyDisplayLabel(verbs.player.key(IA::Melee))});
+    if (use && held)
+        send(App::PropVerb::Release, App::PropSetDownAim(*props, held->id, ground, eye, front));
+    else if (use && sight)
+        send(App::PropVerb::PickUp, sight->aim);
+    return held || sight;
+}
+
+static const std::string& FirstOf(const std::string& error, const std::string& other) {
+    return error.empty() ? other : error;
 }
 
 // The same keys in a visited world. Nothing changes here: the host decides, and its answer
@@ -1735,6 +1709,16 @@ static void HandleVisitVerbs(const PlayerVerbs& verbs,
     auto& held = verbs.app.interactions;
     CycleFarmSpecies(verbs);
     const bool at_hearth = HandleHearthVerbs(verbs, now, &visit);
+    using Luminumbra::Client::App::PropVerb;
+    const bool at_prop =
+        HandlePropVerbs(verbs,
+                        visit.props(),
+                        visit.body_id(),
+                        at_hearth,
+                        [&](PropVerb verb, const glm::dvec3& aim) {
+                            (void)visit.ActAt(verb == PropVerb::PickUp ? Kind::PickUp : Kind::Throw,
+                                              Luminumbra::Vec3(aim));
+                        });
     const auto& species = hud.game->farmSpecies.all();
     const auto send = [&](Kind kind) {
         std::string planted;
@@ -1762,7 +1746,7 @@ static void HandleVisitVerbs(const PlayerVerbs& verbs,
                                                               verbs.camera.Front,
                                                               {},
                                                               nullptr);
-        const auto used = aimed ? UsePlant(verbs, aimed->aim, at_hearth) : std::nullopt;
+        const auto used = aimed ? UsePlant(verbs, aimed->aim, at_hearth || at_prop) : std::nullopt;
         if (used)
             send(*used == PlantVerb::Water  ? Kind::Water
                  : *used == PlantVerb::Feed ? Kind::Fertilize
@@ -1779,19 +1763,23 @@ static void HandleVisitVerbs(const PlayerVerbs& verbs,
     ask(IA::FarmHarvest, held.farmHarvest, Kind::Harvest);
     ask(IA::TerrainDig, held.terraformDig, Kind::Dig);
     ask(IA::TerrainFill, held.terraformFill, Kind::Fill);
-    ask(IA::Grab, held.visitPickUp, Kind::PickUp);
-    ask(IA::Throw, held.visitThrow, Kind::Throw);
-    ask(IA::Reload, held.visitEquip, Kind::Equip);
-    ask(IA::Melee, held.visitStrike, Kind::Strike);
+    // Taking, throwing and hitting are the body's own, as in a world of its own. These two are
+    // for items that a player already carried in a save from before that.
+    const auto* carried = visit.hands();
+    const auto carries = [](const auto& item) {
+        return item.has_value();
+    };
+    const bool has_prop = visit.props() && visit.props()->HeldBy(visit.body_id());
+    if (carried && !has_prop && !verbs.player.HoldsItem() &&
+        std::ranges::any_of(carried->items, carries)) {
+        ask(IA::Throw, held.visitThrow, Kind::Throw);
+        ask(IA::Reload, held.visitEquip, Kind::Equip);
+    }
 
     while (const auto answer = visit.TakeAnswer()) {
         if (!answer->text.empty() && ui)
             ui->ShowMessage(answer->text);
         using Result = Luminumbra::world::SessionActionResult;
-        // A blow that meets nobody is still a swing.
-        if (answer->kind == Kind::Strike &&
-            (answer->result == Result::Done || answer->result == Result::NothingThere))
-            verbs.Play("melee_swing_light", glm::vec3(verbs.camera.Position));
         if (answer->result != Result::Done)
             continue;
         if (const auto* sound = VisitActionSound(verbs.session, answer->kind, answer->at))
@@ -1827,7 +1815,23 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
         HandleVisitVerbs(verbs, *visit, ui, frame_seconds);
         return;
     }
-    HandleFarmingVerbs(verbs, g_procgen, HandleHearthVerbs(verbs, frame_seconds, nullptr));
+    const bool at_hearth = HandleHearthVerbs(verbs, frame_seconds, nullptr);
+    using Luminumbra::Client::App::PropVerb;
+    const bool at_prop =
+        HandlePropVerbs(verbs,
+                        gameSession->Props(),
+                        Luminumbra::Client::App::LoneAvatar(*gameSession),
+                        at_hearth,
+                        [&](PropVerb verb, const glm::dvec3& aim) {
+                            const auto result = gameSession->SubmitCommand(
+                                Luminumbra::Client::App::PropCommand(verb, aim),
+                                {Luminumbra::Commands::EntryPoint::Shortcut,
+                                 Luminumbra::Commands::Authority::Authoritative});
+                            if (result.status != Luminumbra::Commands::Status::Queued &&
+                                result.status != Luminumbra::Commands::Status::Ok)
+                                LUMINUMBRA_CORE_WARN("Prop: {}", result.message);
+                        });
+    HandleFarmingVerbs(verbs, g_procgen, at_hearth || at_prop);
     if (gameSession->GetWorldSystem())
         HandleTerraformVerbs(verbs);
 }
@@ -2577,7 +2581,8 @@ int main(int argc, char* argv[]) {
     g_app.capture.timelapse_season = HasCommandLineFlag(argc, argv, "--timelapse-season");
     g_app.capture.timelapse_creatures = HasCommandLineFlag(argc, argv, "--timelapse-creatures");
     // One species id for --timelapse-creatures in a world with regional animals.
-    g_app.capture.timelapse_species = GetCommandLineOption(argc, argv, "--timelapse-species", "");
+    g_app.hud.game->wildlifeCapture.species =
+        GetCommandLineOption(argc, argv, "--timelapse-species", "");
     g_app.capture.timelapse_living = HasCommandLineFlag(argc, argv, "--timelapse-living");
     g_app.capture.timelapse_calm = HasCommandLineFlag(argc, argv, "--timelapse-calm");
     if (g_app.capture.timelapse_calm)
@@ -2904,6 +2909,8 @@ int main(int argc, char* argv[]) {
     Luminumbra::JobSystem jobSystem;
     // The session calls into the packages until it ends, so they are destroyed after it.
     Luminumbra::world::ScriptPackages script_packages;
+    Luminumbra::Client::App::PropSounds prop_sounds;
+    std::string prop_error; // a damaged prop kit blocks world entry
     if (!g_app.components.Register(g_app.hud.game->hearthLooks.Presentation()))
         LUMINUMBRA_CORE_ERROR("The hearths have no light: another adapter already draws them");
     if (!g_app.components.Register(g_app.hud.game->wildfireLooks.Presentation()))
@@ -3106,9 +3113,15 @@ int main(int argc, char* argv[]) {
                                                g_app.capture.timelapse_frames == 0);
         // g_systemConfig already holds the game's configuration layer.
         game_package.config.clear();
+        Luminumbra::World::PropKinds prop_kinds;
+        try {
+            prop_kinds = Luminumbra::World::InstalledPropKinds(root_path_str);
+        } catch (const std::exception& error) {
+            prop_error = error.what();
+        }
         if (std::string package_error;
             !gameSession->SetGamePackage(game_package, package_error) ||
-            !gameSession->RegisterPlayModules(package_error) ||
+            !gameSession->RegisterPlayModules(package_error, std::move(prop_kinds)) ||
             !Luminumbra::world::LoadScriptPackages(
                 *gameSession, path_options.packages, script_packages, package_error)) {
             return refuse_verdict_run(package_error);
@@ -3368,7 +3381,7 @@ int main(int argc, char* argv[]) {
         // A damaged kit blocks world entry with its message, like a damaged required pack.
         if (const auto refusal = g_app.kits.Load(root_dir, &InstalledKitPacks);
             game_asset_startup_error.empty())
-            game_asset_startup_error = refusal;
+            game_asset_startup_error = FirstOf(refusal, prop_error);
         if (auto& trees = g_app.kits.Content().trees) {
             renderPipeline.set_canopy_variants(
                 trees->kit, trees->anchor, std::move(trees->variants));
@@ -3617,6 +3630,7 @@ int main(int argc, char* argv[]) {
         ImGui::DestroyContext();
     };
     factory.release_session = [&] {
+        prop_sounds.Attach(nullptr);
         gameSession.reset();
         jobSystem.shutdown();
     };
@@ -3894,6 +3908,8 @@ int main(int argc, char* argv[]) {
         g_app.worldDressing = {};
         g_app.foragers = {};
         g_app.kits.ResetWorld();
+        g_app.propDraws.Clear();
+        prop_sounds.Attach(nullptr);
         renderPipeline.set_authored_static_draws({});
         trace_events = {};
         renderPipeline.UpdateGroundTraces(trace_events.mirror);
@@ -4919,6 +4935,8 @@ int main(int argc, char* argv[]) {
     // Place spawns the game item whose render reference names the pinned part, through the
     // ground object path, with the same rules as any other ground spawn.
     KitGroundDraws kitGround;
+    Luminumbra::Client::App::HandsPresentation hands;
+    JoinedDraws worldDraws;
     std::uint64_t placedGroundId = 0;
     const auto placeKitItem = luminumbra::game::PlaceKitItems(
         [&] { return luminumbra::game::KitItemJoin::Load(root_dir); },
@@ -4938,6 +4956,16 @@ int main(int argc, char* argv[]) {
         kitGround.Track(placedGroundId, request);
         return true;
     });
+    // After a load nothing was placed here, so the item type names the part.
+    HeldDraws heldDraws([&](std::uint32_t type) -> std::optional<KitPlacement> {
+        const auto part = luminumbra::game::KitItemJoin::Load(root_dir).PartOf(type);
+        return part ? kitBrowser.Part(part->bundle, part->part, part->pin) : std::nullopt;
+    });
+    const auto showHeld = [&] {
+        const auto own =
+            g_localPlayer->Walking() ? std::optional(g_localPlayer->State().key) : std::nullopt;
+        heldDraws.Update(hands.Held(*gameSession, own, *g_camera), kitGround);
+    };
     widgetServices["assets.kits"] = kitBrowser.Widget(worldAvailable);
     widgetServices["assets.models"] = {{}, [&](Developer::DeveloperFrameAdapter&) {
                                            authoring.Models();
@@ -6205,6 +6233,8 @@ int main(int argc, char* argv[]) {
         together->DropBody();
         together->others.Forget();
         together->items.Forget();
+        g_app.propDraws.Clear();
+        prop_sounds.Attach(nullptr);
         trace_events = {};
         renderPipeline.UpdateGroundTraces(trace_events.mirror);
         g_app.hud.game->visitedAnts.Leave();
@@ -6859,6 +6889,15 @@ int main(int argc, char* argv[]) {
                 g_app.audio.hum.update(*audioManager, {}, false);
                 g_app.audio.caves.drawn = false;
             }
+            if (currentState == GameState::IN_GAME && gameSession && g_localPlayer) {
+                for (auto& sound :
+                     hands.Update(*gameSession, g_localPlayer->Profile(), kitGround, deltaTime))
+                    g_app.audio.world.handed.push_back(std::move(sound));
+                showHeld();
+            } else if (!gameSession) {
+                hands.Forget();
+                heldDraws.Clear();
+            }
             kitBrowser.BeginFrame(
                 renderPipeline,
                 currentState == GameState::IN_GAME && DeveloperUiAllowed(g_app) &&
@@ -6888,6 +6927,23 @@ int main(int argc, char* argv[]) {
         if (currentState == GameState::IN_GAME)
             g_app.audio.world.fires =
                 Luminumbra::Client::App::HearthFires(gameSession->PlacedHearths());
+        // The loose props of the world on screen, which can be somebody else's.
+        auto* const shown_props = gameSession ? gameSession->Props() : nullptr;
+        const bool props_heard = currentState == GameState::IN_GAME && shown_props;
+        if (props_heard)
+            prop_sounds.Attach(
+                shown_props,
+                audioManager ? audioManager->PhysicalMaterials() : nullptr,
+                [&](const glm::dvec3& at) -> std::string_view {
+                    const auto* const ground = gameSession->GetWorldSystem();
+                    if (!ground)
+                        return {};
+                    const float x = static_cast<float>(at.x), z = static_cast<float>(at.z);
+                    return Luminumbra::Client::Audio::GroundMaterialId(
+                        ground->SurfaceVertexMaterial(x, z, ground->GetTerrainHeightAt(x, z)));
+                });
+        prop_sounds.Play(
+            props_heard && !g_app.hud.paused, g_app.audio.world.handed, g_app.audio.props);
 
         // Frame audio — 3D listener, player footsteps, and the living-world
         // rain/creature-call region (app/FrameAudio.cpp).
@@ -7160,7 +7216,11 @@ int main(int argc, char* argv[]) {
                         gameSession->BodyRoster(),
                         own ? std::optional(own->ledger.state().key) : std::nullopt,
                         deltaTime,
-                        static_cast<float>(gameSession->GetSimulationClock().fixed_dt()));
+                        static_cast<float>(gameSession->GetSimulationClock().fixed_dt()),
+                        g_localPlayer ? &g_localPlayer->Profile() : nullptr);
+                    together->items.has_model = [&](const auto& item) {
+                        return kitGround.Tracked(item.id) != nullptr;
+                    };
                     together->ShowItems(gameSession.scene(), g_camera->Position, deltaTime);
                     HearVisitDeeds(
                         *together, *gameSession, audioManager.get(), g_app.audio.world.gaps);
@@ -7268,9 +7328,10 @@ int main(int argc, char* argv[]) {
                     // Stream above the spawn canopy. Aim after the simulation tick and clock pin.
                     const auto sp = gameSession->GetMetadata().spawnPoint;
                     g_camera->Position = glm::vec3(sp.x, sp.y + 30.0f, sp.z);
-                } else if (g_app.hud.game->wildlifeShot && g_camera) {
-                    // Aimed after the simulation tick (FrameWildlife). Stream around it here.
-                    g_camera->Position = g_app.hud.game->wildlifeShot->camera;
+                } else if (g_app.hud.game->wildlifeCapture.shot && g_camera) {
+                    // Aimed after the simulation tick (WildlifeCapture::Frame). Stream around it
+                    // here.
+                    g_camera->Position = g_app.hud.game->wildlifeCapture.shot->camera;
                 } else if (g_app.capture.timelapse_frames > 0 && g_camera && gameSession) {
                     // FIXED timelapse camera: elevated, looking down at the grove around spawn.
                     // NOT tied to the (settling) player physics, so it can never fall through the
@@ -7551,7 +7612,7 @@ int main(int argc, char* argv[]) {
                             // black" bug). g_app.capture.fixed_cam covers the capture/showcase
                             // path; the scenario smokes keep their existing behaviour.
                             const bool cam_anchored =
-                                (g_app.capture.fixed_cam || g_app.hud.game->wildlifeShot ||
+                                (g_app.capture.fixed_cam || g_app.hud.game->wildlifeCapture.shot ||
                                  ((scenario_config.lod_ground_smoke() ||
                                    scenario_config.water_visual_smoke() ||
                                    scenario_config.material_visual_smoke() ||
@@ -8301,31 +8362,32 @@ int main(int argc, char* argv[]) {
                                                              g_app.foragers.antTime,
                                                              g_camera->Position);
                     }
-                    if (g_camera && (seeking_wildlife ||
-                                     (timelapse_mode_prepared && !g_app.capture.wildlife_lost &&
-                                      PhotographsWildlife(g_app, gameSession.get())))) {
+                    if (g_camera &&
+                        (seeking_wildlife ||
+                         (timelapse_mode_prepared && !g_app.hud.game->wildlifeCapture.lost &&
+                          PhotographsWildlife(g_app, gameSession.get())))) {
                         const auto tick = gameSession->GetSimulationTickCount();
-                        if (seeking_wildlife && g_app.capture.wildlife_seek_frames++ == 0)
-                            g_app.capture.wildlife_seek_tick = tick;
-                        const auto ticks = tick - g_app.capture.wildlife_seek_tick;
+                        if (seeking_wildlife && g_app.hud.game->wildlifeCapture.seek_frames++ == 0)
+                            g_app.hud.game->wildlifeCapture.seek_tick = tick;
+                        const auto ticks = tick - g_app.hud.game->wildlifeCapture.seek_tick;
                         // Let the nearer animals wake up before one is chosen.
                         const bool settled = !seeking_wildlife || ticks >= kWildlifeSettleTicks;
-                        if (settled &&
-                            FrameWildlife(g_app,
-                                          *gameSession,
-                                          gameSession->GetRegistry(),
-                                          scatter_content.get(),
-                                          *g_camera,
-                                          static_cast<float>(renderPipeline.screen_width()) /
-                                              static_cast<float>(
-                                                  std::max(1u, renderPipeline.screen_height())))) {
+                        if (settled && g_app.hud.game->wildlifeCapture.Frame(
+                                           *gameSession,
+                                           gameSession->GetRegistry(),
+                                           scatter_content.get(),
+                                           *g_camera,
+                                           static_cast<float>(renderPipeline.screen_width()) /
+                                               static_cast<float>(
+                                                   std::max(1u, renderPipeline.screen_height())))) {
                             if (seeking_wildlife) {
                                 timelapse_mode_prepared = true;
                                 timelapse_presentation_gate.restart_for_view();
                             }
                         } else if (!seeking_wildlife || ticks >= kWildlifeSeekTicks ||
-                                   g_app.capture.wildlife_seek_frames >= kWildlifeSeekFrames) {
-                            const auto& wanted = g_app.capture.timelapse_species;
+                                   g_app.hud.game->wildlifeCapture.seek_frames >=
+                                       kWildlifeSeekFrames) {
+                            const auto& wanted = g_app.hud.game->wildlifeCapture.species;
                             const auto* table = gameSession->GetSpeciesTable();
                             if (!wanted.empty() && !(table && table->FindByName(wanted)))
                                 LUMINUMBRA_CORE_ERROR("Timelapse-creatures: unknown species '{}'",
@@ -8336,7 +8398,7 @@ int main(int argc, char* argv[]) {
                                 wanted.empty() ? "animal" : wanted,
                                 Luminumbra::Client::DrawnWildlife(gameSession->GetRegistry())
                                     .size());
-                            g_app.capture.wildlife_lost = true;
+                            g_app.hud.game->wildlifeCapture.lost = true;
                             capture_failure(g_app.capture.timelapse_dir / "timelapse.json",
                                             "timelapse_no_living_animal_in_view");
                         }
@@ -8635,13 +8697,25 @@ int main(int argc, char* argv[]) {
                         g_app.hud.game->hearthDraws.Frame(gameSession->PlacedHearths(),
                                                           g_camera->Position);
                         cave = g_app.hud.game->hearthDraws.AddTo(std::move(cave));
+                        // The ticks and the camera moved since the frame began.
+                        if (g_localPlayer)
+                            showHeld();
+                        if (shown_props) {
+                            g_app.propDraws.Frame(*shown_props,
+                                                  g_app.kits.Content().props,
+                                                  g_camera->Position,
+                                                  gameSession->GetSimulationTickCount(),
+                                                  deltaTime);
+                            cave = g_app.propDraws.AddTo(std::move(cave));
+                        }
                         const bool shown = kitBrowser.Submit(
                             renderPipeline,
                             *g_camera,
                             kitGround.Snapshot(&gameSession->GetGroundObjects()),
-                            AppendCaveDraws(g_app.kits.Draws(renderPipeline.lod_view(*g_camera),
+                            worldDraws.Join(g_app.kits.Draws(renderPipeline.lod_view(*g_camera),
                                                              g_camera->Position),
-                                            cave));
+                                            cave),
+                            &heldDraws);
                         caves.drawn = shown && caveInFrame;
                     } catch (const std::exception& error) {
                         LUMINUMBRA_CORE_ERROR("Kit preview failed: {}", error.what());
@@ -9354,7 +9428,7 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        if (g_app.capture.timelapse_frames > 0 && !g_app.capture.wildlife_lost) {
+        if (g_app.capture.timelapse_frames > 0 && !g_app.hud.game->wildlifeCapture.lost) {
             if (!CaptureTimelapseFrame(g_app,
                                        window_host,
                                        window,

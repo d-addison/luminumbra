@@ -22,6 +22,7 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <numbers>
 #include <set>
 #include <string>
 #include <vector>
@@ -493,63 +494,105 @@ float TogetherDb(const std::vector<WorldSound>& sounds, std::string_view event) 
     return 10.0f * std::log10(power);
 }
 
-TEST(WorldSounds, CoverMovesWeatherFromOpenToSheltered) {
+float Cover(const WorldSound& sound) {
+    return sound.state.parameters[static_cast<std::size_t>(SoundParameter::Cover)];
+}
+
+std::size_t Count(const std::vector<WorldSound>& sounds, std::string_view event) {
+    return static_cast<std::size_t>(std::ranges::count(sounds, event, &WorldSound::event));
+}
+
+TEST(WorldSounds, CoverChangesTheWeatherAndSwapsNothing) {
     const WeatherHeard storm{.wind_mps = {10.0f, 0.0f}, .precipitation = 0.8f};
-    const auto open = SurroundingSounds({.position = kAt}, storm, {}, {});
-    ASSERT_NE(Find(open, "wind_open"), nullptr);
-    EXPECT_FLOAT_EQ(Intensity(*Find(open, "wind_open")), 0.5f);
-    // The first and strongest source of the wind is where it blows from.
-    EXPECT_EQ(Find(open, "wind_open")->state.position, kAt - glm::vec3(10.0f, 0.0f, 0.0f));
-    EXPECT_NEAR(TogetherDb(open, "wind_open"), 0.0f, 0.01f);
-    EXPECT_NEAR(TogetherDb(open, "rain_open"), 0.0f, 0.01f);
-    EXPECT_FLOAT_EQ(Intensity(*Find(open, "rain_open")), 0.8f);
-    EXPECT_EQ(Find(open, "rain_sheltered"), nullptr);
-    EXPECT_EQ(Find(open, "air_enclosed"), nullptr);
-
-    const auto half = SurroundingSounds({.position = kAt, .openness = 0.5f}, storm, {}, {});
-    EXPECT_NEAR(TogetherDb(half, "rain_open"), -3.01f, 0.01f);
-    EXPECT_NEAR(Find(half, "rain_sheltered")->state.gain_db, -3.01f, 0.01f);
-    const auto cave = SurroundingSounds({.position = kAt, .openness = 0.0f}, storm, {}, {});
-    EXPECT_EQ(Find(cave, "wind_open"), nullptr);
-    EXPECT_NE(Find(cave, "wind_sheltered"), nullptr);
-    EXPECT_FLOAT_EQ(Intensity(*Find(cave, "air_enclosed")), 1.0f);
-
+    std::set<std::uint64_t> outside;
+    // 0.825 is what the acoustic probe measures on an open plain: nothing of a cave in it.
+    for (const float openness : {1.0f, 0.825f, 0.4f, 0.0f}) {
+        const auto heard =
+            SurroundingSounds({.position = kAt, .openness = openness}, storm, {}, {});
+        std::set<std::uint64_t> keys;
+        for (const auto& sound : heard)
+            if (sound.event != "air_enclosed")
+                keys.insert(sound.sustain);
+        if (outside.empty())
+            outside = keys;
+        EXPECT_EQ(keys, outside) << "the same loops play on at " << openness;
+        EXPECT_EQ(keys.size(), 10u);
+        for (const char* event : {"wind_open", "rain_open"}) {
+            EXPECT_NEAR(TogetherDb(heard, event), 0.0f, 0.01f) << event;
+            const float cover = openness > 0.8f ? 0.0f : 1.0f - openness / 0.8f;
+            EXPECT_NEAR(Cover(*Find(heard, event)), cover, 1e-4f) << event;
+        }
+        EXPECT_FLOAT_EQ(Intensity(*Find(heard, "wind_open")), 0.5f);
+        EXPECT_FLOAT_EQ(Intensity(*Find(heard, "rain_open")), 0.8f);
+        EXPECT_EQ(Count(heard, "air_enclosed"), openness == 0.0f ? 3u : 0u);
+    }
     // Snow falls without the sound of rain, and calm air has no wind.
     const auto snow =
         SurroundingSounds({.position = kAt}, {.precipitation = 1.0f, .snow = true}, {}, {});
     EXPECT_TRUE(snow.empty());
 }
 
-TEST(WorldSounds, ShelteredWeatherComesThroughTheOpening) {
+TEST(WorldSounds, ShelteredWeatherComesFromTheOpening) {
     const WeatherHeard storm{.wind_mps = {10.0f, 0.0f}, .precipitation = 0.8f};
-    const auto cave = SurroundingSounds(
-        {.position = kAt, .openness = 0.2f, .opening = {0.0f, 0.0f, 0.5f}}, storm, {}, {});
-    for (const char* event : {"wind_sheltered", "rain_sheltered"}) {
-        ASSERT_NE(Find(cave, event), nullptr);
-        EXPECT_GT(Find(cave, event)->state.position.z, kAt.z + 1.0f) << event;
-        EXPECT_FLOAT_EQ(Find(cave, event)->state.position.x, kAt.x) << event;
+    const auto towards = [&](float openness, const char* event) {
+        glm::vec3 middle(0.0f);
+        for (const auto& sound : SurroundingSounds(
+                 {.position = kAt, .openness = openness, .opening = {0.0f, 0.0f, 0.8f}},
+                 storm,
+                 {},
+                 {}))
+            if (sound.event == event)
+                middle += 0.2f * (sound.state.position - kAt);
+        return middle.z;
+    };
+    for (const char* event : {"wind_open", "rain_open"}) {
+        EXPECT_NEAR(towards(1.0f, event), 0.0f, 1.5f) << event;
+        EXPECT_GT(towards(0.0f, event), towards(0.4f, event)) << event;
+        EXPECT_GT(towards(0.4f, event), towards(1.0f, event)) << event;
+        EXPECT_GT(towards(0.0f, event), 2.0f) << event;
     }
+}
+
+TEST(WorldSounds, ShelterIsHeardByTheMetreAndNotAtOnce) {
+    ShelterGlide glide;
+    glm::vec3 at = kAt;
+    EXPECT_FLOAT_EQ(glide.Follow({.position = at, .openness = 0.8f}, 0.01f).openness, 0.8f);
+    // The probe drops in one step, the listener walks on at 1.2 m/s.
+    float last = 0.8f, walked = 0.0f;
+    while (last > 0.0f && walked < 20.0f) {
+        at.x += 0.012f;
+        walked += 0.012f;
+        const float now = glide.Follow({.position = at, .openness = 0.0f}, 0.01f).openness;
+        EXPECT_LE(last - now, 0.0017f);
+        last = now;
+    }
+    EXPECT_EQ(last, 0.0f);
+    EXPECT_GT(walked, 4.0f);
+    EXPECT_LT(walked, 8.0f);
+    // A teleport does not glide.
+    at.x += 100.0f;
+    EXPECT_FLOAT_EQ(glide.Follow({.position = at, .openness = 1.0f}, 0.01f).openness, 1.0f);
 }
 
 TEST(WorldSounds, OpenWeatherSurroundsTheListener) {
     const auto open = SurroundingSounds(
         {.position = kAt}, {.wind_mps = {10.0f, 0.0f}, .precipitation = 0.8f}, {}, {});
-    std::map<std::string, std::vector<glm::vec3>> places;
-    std::set<std::uint64_t> keys;
-    for (const auto& sound : open) {
-        places[sound.event].push_back(sound.state.position - kAt);
-        EXPECT_TRUE(keys.insert(sound.sustain).second) << sound.event;
+    for (const char* event : {"wind_open", "rain_open"}) {
+        std::vector<float> turns;
+        for (const auto& sound : open)
+            if (sound.event == event)
+                turns.push_back(
+                    std::atan2(sound.state.position.z - kAt.z, sound.state.position.x - kAt.x));
+        ASSERT_EQ(turns.size(), 5u);
+        std::ranges::sort(turns);
+        for (std::size_t i = 0; i < turns.size(); ++i) {
+            const float next =
+                i + 1 < turns.size() ? turns[i + 1] : turns[0] + 2.0f * std::numbers::pi_v<float>;
+            EXPECT_LT(next - turns[i], 2.0f) << event << " leaves a side of the head empty";
+        }
     }
-    ASSERT_EQ(places["wind_open"].size(), 3u);
-    ASSERT_EQ(places["rain_open"].size(), 4u);
-    glm::vec3 middle(0.0f);
-    for (const auto& at : places["rain_open"])
-        middle += 0.25f * at;
-    EXPECT_NEAR(middle.x, 0.0f, 1e-4f);
-    EXPECT_NEAR(middle.z, 0.0f, 1e-4f);
-    EXPECT_GT(middle.y, 0.0f);
-    // Both sides of the wind, not twice the same one.
-    EXPECT_LT(places["wind_open"][1].z * places["wind_open"][2].z, 0.0f);
+    // The wind's strongest place is where it blows from.
+    EXPECT_LT(Find(open, "wind_open")->state.position.x, kAt.x - 5.0f);
 }
 
 TEST(WorldSounds, LeavesAndShoreSoundFromWhereTheyAre) {
@@ -557,10 +600,20 @@ TEST(WorldSounds, LeavesAndShoreSoundFromWhereTheyAre) {
     const WeatherHeard breeze{.wind_mps = {0.0f, 5.0f}};
     const auto sounds = SurroundingSounds(
         {.position = kAt}, breeze, TreeHeard{.position = tree, .precipitation = 0.3f}, shore);
-    EXPECT_EQ(Find(sounds, "leaves_wind")->state.position, tree);
+    // Two halves, left and right of where it is.
+    const auto middle = [&](std::string_view event) {
+        glm::vec3 sum(0.0f);
+        for (const auto& sound : sounds)
+            if (sound.event == event)
+                sum += 0.5f * sound.state.position;
+        return sum;
+    };
+    EXPECT_EQ(Count(sounds, "leaves_wind"), 2u);
+    EXPECT_LT(glm::distance(middle("leaves_wind"), tree), 1e-3f);
+    EXPECT_NEAR(TogetherDb(sounds, "leaves_wind"), 0.0f, 0.02f);
     EXPECT_FLOAT_EQ(Intensity(*Find(sounds, "leaves_wind")), 0.25f);
     EXPECT_FLOAT_EQ(Wetness(*Find(sounds, "leaves_wind")), 0.3f);
-    EXPECT_EQ(Find(sounds, "shore_water")->state.position, shore);
+    EXPECT_LT(glm::distance(middle("shore_water"), shore), 1e-3f);
     // Still leaves are silent.
     EXPECT_EQ(Find(SurroundingSounds({}, {}, TreeHeard{.position = tree}, {}), "leaves_wind"),
               nullptr);
@@ -611,23 +664,30 @@ TEST(WorldSounds, FireFollowsTheBurningObject) {
     EXPECT_TRUE(frame().empty());
     log.phase = FirePhase::Burning;
     auto sounds = frame();
-    ASSERT_EQ(sounds.size(), 2u);
+    // Two halves, left and right of the fire.
+    const auto middle = [](const WorldSound& left, const WorldSound& right) {
+        return 0.5f * (left.state.position + right.state.position);
+    };
+    ASSERT_EQ(sounds.size(), 3u);
     EXPECT_EQ(sounds[0].event, "fire_catch");
     EXPECT_EQ(sounds[1].event, "fire_burn");
-    EXPECT_EQ(sounds[1].state.position, kAt);
+    EXPECT_EQ(sounds[2].event, "fire_burn");
+    EXPECT_NE(sounds[1].sustain, sounds[2].sustain);
+    EXPECT_LT(glm::distance(middle(sounds[1], sounds[2]), kAt), 1e-3f);
+    EXPECT_GT(glm::distance(sounds[1].state.position, sounds[2].state.position), 0.5f);
     const auto key = sounds[1].sustain;
     log.fuel = 0.4f;
     log.position.x += 1.0f; // Carried.
     sounds = frame(0.9f);
-    ASSERT_EQ(sounds.size(), 1u); // It catches once.
+    ASSERT_EQ(sounds.size(), 2u); // It catches once.
     EXPECT_FLOAT_EQ(Intensity(sounds[0]), 0.4f);
     EXPECT_FLOAT_EQ(Wetness(sounds[0]), 0.9f);
-    EXPECT_EQ(sounds[0].state.position, log.position);
+    EXPECT_LT(glm::distance(middle(sounds[0], sounds[1]), log.position), 1e-3f);
 
     log.phase = FirePhase::Burnt;
     log.embers = 0.5f;
     sounds = frame();
-    ASSERT_EQ(sounds.size(), 2u);
+    ASSERT_EQ(sounds.size(), 3u);
     EXPECT_EQ(sounds[0].event, "fire_collapse");
     EXPECT_EQ(sounds[1].event, "fire_embers");
     EXPECT_EQ(sounds[1].sustain, key); // So the engine crossfades.
@@ -644,6 +704,41 @@ TEST(WorldSounds, FireFollowsTheBurningObject) {
     EXPECT_EQ(Find(later.Frame({&log, 1}, glm::vec3(0.0f), 0.0f), "fire_catch"), nullptr);
 }
 
+// The owner heard the first campfire as a steady noise. A fire is a low body with separate
+// snaps over it, and between them there are gaps.
+TEST(WorldSounds, AFireCracklesUnevenlyWithRealGaps) {
+    FireSounds fire;
+    const FireSource log{
+        .key = 5, .position = kAt, .phase = FirePhase::Burning, .fuel = 0.5f, .heat = 0.7f};
+    std::vector<double> snaps;
+    int pops = 0;
+    for (int i = 0; i < 12'000; ++i) {
+        for (const auto& sound : fire.Frame({&log, 1}, kAt, 0.0f, 0.01f)) {
+            if (sound.sustain != 0)
+                continue;
+            ASSERT_TRUE(sound.event == "fire_crackle" || sound.event == "fire_pop") << sound.event;
+            EXPECT_LT(glm::distance(sound.state.position, kAt), 1.0f);
+            snaps.push_back(0.01 * i);
+            pops += sound.event == "fire_pop" ? 1 : 0;
+        }
+    }
+    EXPECT_GT(snaps.size(), 60u); // In two minutes.
+    EXPECT_LT(snaps.size(), 300u);
+    EXPECT_GT(pops, 3);
+    double sum = 0.0, squares = 0.0;
+    int gaps = 0;
+    for (std::size_t i = 1; i < snaps.size(); ++i) {
+        const double pause = snaps[i] - snaps[i - 1];
+        sum += pause;
+        squares += pause * pause;
+        gaps += pause > 1.0 ? 1 : 0;
+    }
+    const double count = static_cast<double>(snaps.size() - 1);
+    const double mean = sum / count;
+    EXPECT_GT(std::sqrt(squares / count - mean * mean), 0.7 * mean) << "not a rhythm";
+    EXPECT_GT(gaps, 15) << "pauses longer than a second";
+}
+
 TEST(WorldSounds, HeatShapesAFireAndSmouldersBeforeItCatches) {
     FireSounds fire;
     FireSource log{.key = 5, .position = kAt, .fuel = 1.0f, .heat = 0.3f};
@@ -651,7 +746,7 @@ TEST(WorldSounds, HeatShapesAFireAndSmouldersBeforeItCatches) {
         return fire.Frame({&log, 1}, glm::vec3(0.0f), 0.0f);
     };
     auto sounds = frame();
-    ASSERT_EQ(sounds.size(), 1u);
+    ASSERT_EQ(sounds.size(), 2u);
     EXPECT_EQ(sounds[0].event, "fire_smoulder");
     EXPECT_FLOAT_EQ(Intensity(sounds[0]), 0.3f);
     log.phase = FirePhase::Burning;
@@ -675,7 +770,7 @@ TEST(WorldSounds, OnlyTheNearestFiresSound) {
     std::reverse(fires.begin(), fires.end());
     FireSounds fire;
     const auto sounds = fire.Frame(fires, glm::vec3(0.0f), 0.0f);
-    ASSERT_EQ(sounds.size(), FireSounds::kMaxFires);
+    ASSERT_EQ(sounds.size(), 2 * FireSounds::kMaxFires);
     for (const auto& sound : sounds)
         EXPECT_LT(sound.state.position.x, 2.0f * static_cast<float>(FireSounds::kMaxFires));
 }
@@ -722,7 +817,7 @@ TEST(WorldSounds, TheShippedFileNamesExactlyWhatTheGameAsksFor) {
     add(motion.Frame(state, {"stone"}, kAt));
 
     const WeatherHeard storm{.wind_mps = {10.0f, 0.0f}, .precipitation = 1.0f};
-    add(SurroundingSounds({.openness = 0.5f}, storm, TreeHeard{}, glm::vec3(1.0f)));
+    add(SurroundingSounds({.openness = 0.1f}, storm, TreeHeard{}, glm::vec3(1.0f)));
     add(SurroundingSounds({.underwater = true}, storm, {}, {}));
     add({ThunderSound({.distance_m = 100.0f}), ThunderSound({.distance_m = 9'000.0f})});
     for (const float sun : {-0.5f, 0.05f})
@@ -741,6 +836,8 @@ TEST(WorldSounds, TheShippedFileNamesExactlyWhatTheGameAsksFor) {
         log.phase = phase;
         log.embers = phase == FirePhase::Burnt ? 0.5f : 0.0f;
         add(fire.Frame({&log, 1}, kAt, 0.0f));
+        for (int i = 0; i < 100; ++i) // Crackles and pops.
+            add(fire.Frame({&log, 1}, kAt, 0.0f, 0.5f));
     }
 
     std::vector<std::string> species{""}; // One the world does not know.
@@ -814,6 +911,46 @@ TEST(ShippedSounds, EveryRecordingNamesItsSource) {
             EXPECT_FALSE(source.at("author").get<std::string>().empty()) << path;
         }
     }
+}
+
+// How loud the highs (2.5 to 16 kHz) stay between the snaps, against the whole sound. The
+// owner heard a loop at -10 dB as tinny noise; a flame without hiss is under -30 dB.
+TEST(ShippedSounds, NoFireLoopHisses) {
+    std::ifstream file(LUMINUMBRA_TEST_SOURCE_DIR "/data/audio/sound_events.json");
+    const auto shipped = nlohmann::json::parse(file);
+    std::ifstream listed(LUMINUMBRA_TEST_SOURCE_DIR "/data/audio/sound_sources.json");
+    const auto clips = nlohmann::json::parse(listed).at("clips");
+    int loops = 0;
+    for (const auto& [name, event] : shipped.at("events").items()) {
+        if (event.at("role") != "fire" || !event.contains("layers"))
+            continue;
+        for (const auto& layer : event.at("layers")) {
+            if (!layer.value("loop", false))
+                continue;
+            for (const std::string path : layer.at("clips")) {
+                ++loops;
+                ASSERT_TRUE(clips.at(path).contains("steady_highs_db")) << path;
+                EXPECT_LT(clips.at(path).at("steady_highs_db").get<float>(), -20.0f)
+                    << name << ": " << path;
+            }
+        }
+    }
+    EXPECT_GT(loops, 0);
+}
+
+// One bad field makes the loader refuse the whole file, and the world goes silent.
+TEST(SoundLibrary, TheShippedFileIsNotRefused) {
+    std::ifstream file(LUMINUMBRA_TEST_SOURCE_DIR "/data/audio/sound_events.json");
+    const std::string text(std::istreambuf_iterator<char>(file), {});
+    SoundLibrary shipped;
+    try {
+        shipped = SoundLibrary::Parse(text);
+    } catch (const std::exception& error) {
+        FAIL() << error.what();
+    }
+    EXPECT_FALSE(shipped.Events().empty());
+    for (const SoundEvent& event : shipped.Events())
+        EXPECT_EQ(event.layers.empty(), event.awaits_recording) << event.name;
 }
 
 TEST(SoundClip, PackingKeepsTheSound) {

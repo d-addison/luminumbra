@@ -2,9 +2,11 @@
 
 #include "ItemCatalogue.h"
 
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <glm/glm.hpp>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -30,6 +32,9 @@ public:
     // The single item whose render reference names the requested part, joined under the same
     // manifest pin the browser verified. Throws std::invalid_argument with the refusal reason.
     [[nodiscard]] const ItemDefinition& Resolve(const KitPartRequest& request) const;
+    // The pinned kit part that an item type renders, at the origin. Empty for a type that is
+    // unknown or has no render reference.
+    [[nodiscard]] std::optional<KitPartRequest> PartOf(std::uint32_t type) const;
 
 private:
     ItemCatalogue items;
@@ -84,6 +89,17 @@ inline const ItemDefinition& KitItemJoin::Resolve(const KitPartRequest& request)
         throw std::invalid_argument("Several game items render " + model + ", starting with " +
                                     named[0]->id + " and " + named[1]->id + ".");
     return *named.front();
+}
+
+inline std::optional<KitPartRequest> KitItemJoin::PartOf(std::uint32_t type) const {
+    const auto* item = items.FindByType(type);
+    if (!item || !item->render)
+        return std::nullopt;
+    const auto part = ParseKitPartReference(item->render->model_id);
+    const auto* pin = part ? pins.Pin(part->kit) : nullptr;
+    if (!pin)
+        return std::nullopt;
+    return KitPartRequest{std::string(part->kit), std::string(part->part), *pin};
 }
 
 inline KitPartPlacement

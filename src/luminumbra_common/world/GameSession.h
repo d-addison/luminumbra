@@ -20,6 +20,7 @@
 #include "../fields/FieldPageState.h"
 #include "../fields/SimulatedTraceField.h"
 #include "../game/KitItemPlacement.h" // pinned kit part -> game item join for ground placement
+#include "../game/LiveCombat.h"
 #include "../mods/PackageIdentity.h"
 #include "../persistence/SaveWorkCounts.h"
 #include "../simulation/SimBudgetTelemetry.h"
@@ -126,11 +127,17 @@ namespace luminumbra::sim {
 struct WeatherEventState; //  (): the epoch-schedule POD (WeatherEventSystem.h)
 }
 
+namespace Luminumbra::World {
+struct PropCatalog;
+}
+
 namespace Luminumbra::world {
 
 class DrinkingPlaces;
 class RegionConsumerGate;
 struct Hearth;
+class LooseProps;
+class ThrownItems;
 
 struct OwnerContinuationOptions {
     bool owner_continuation = false;
@@ -1126,6 +1133,23 @@ public:
     [[nodiscard]] const std::vector<body::HeldContinuation>& BodyCustody() const {
         return m_bodyCustody;
     }
+    // What hands and strikes did in the newest body step. Empty after a tick without one.
+    [[nodiscard]] const luminumbra::game::CombatReport& BodyCombat() const {
+        return m_bodyCombat;
+    }
+    // The last ticks in which hands or strikes did something, oldest first. Several of them can
+    // fall into one frame. Presentation only: it is neither saved nor sent.
+    struct CombatEvents {
+        std::uint64_t serial = 0; // counts up from 1 within this session
+        std::uint64_t tick = 0;
+        luminumbra::game::CombatReport report;
+    };
+    [[nodiscard]] const std::vector<CombatEvents>& CombatLog() const {
+        return m_combatLog;
+    }
+    // Gives a new body the item its player held in the save. Call it before the body
+    // joins. False leaves the state unchanged.
+    bool RestoreHeldItem(const luminumbra::game::BipedPolicy& policy, body::BodyState& state);
     [[nodiscard]] body::BodyRegistry& BodyRoster() {
         return m_bodyRoster;
     }
@@ -1232,11 +1256,18 @@ public:
     // world changes. A session without modules keeps its exact schedule and state.
     [[nodiscard]] SessionModuleResult RegisterModule(std::string_view owner,
                                                      SessionModule module) override;
-    // Fires, and the warmth, wetness and food of players. Every played world has them. Register
-    // once, before a world exists; the session owns their state.
+    // Fires, thrown items, and the warmth, wetness and food of players. Every played world has
+    // them. Register once, before a world exists; the session owns their state.
     [[nodiscard]] bool RegisterPlayModules(std::string& error);
+    // With the loose props of the installed kits. Without kinds a world has none.
+    [[nodiscard]] bool RegisterPlayModules(std::string& error,
+                                           std::shared_ptr<const World::PropCatalog> prop_kinds);
     // The fires of this world, by ascending id. Empty without the play modules.
     [[nodiscard]] std::span<const Hearth> PlacedHearths() const;
+    // What players have thrown and still flies. Null without the play modules.
+    [[nodiscard]] ThrownItems* Thrown() const;
+    // The loose props of the world. Null without the play modules.
+    [[nodiscard]] LooseProps* Props() const;
     // Between ticks: places a burning hearth. Its logs fill the bed first and the rest stay
     // beside it. A refusal gives the reason and changes nothing.
     [[nodiscard]] bool PlaceLitHearth(const glm::vec3& position,
@@ -1457,6 +1488,12 @@ private:
     bool MayRoam(entt::entity entity, const Vec3& from, const Vec3& to, CreatureCounts& counts);
     bool MoveCreature(entt::entity entity, const Vec3& proposed, CreatureCounts& counts);
     void StepCreatureControllers(std::span<const entt::entity> controllers, CreatureCounts& counts);
+    // Flight of species with a flight block (ai/CreatureFlight.h): runs before the controllers.
+    void StepCreatureFlight(luminumbra::ai::CreatureTickAdmission* admission,
+                            bool persistent,
+                            CreatureCounts& counts);
+    // Puts a flyer that returns from the coarse tier back at its flight altitude.
+    void RestoreFlightAltitude(entt::entity entity);
     // Death test shared with the decomposition stage; defined where the game-owned header lives.
     bool CreatureIsDead(entt::entity entity) const;
     // Advances persistent creature regions when any are owned; returns whether they are.
@@ -1549,6 +1586,21 @@ private:
     body::BodyStepResult m_lastBodyStep;
     BodyHostTrace m_bodyTrace;
     BodyTickHooks m_bodyTickHooks;
+    luminumbra::game::CombatReport m_bodyCombat;
+    std::vector<CombatEvents> m_combatLog;
+    std::uint64_t m_combatSerial = 0;
+    [[nodiscard]] std::vector<luminumbra::game::CombatTarget> CombatTargets() const;
+    [[nodiscard]] luminumbra::game::CombatProps PropsForCombat() const;
+    // Both must outlive the result.
+    [[nodiscard]] luminumbra::game::CombatWorld
+    CombatScene(const std::vector<luminumbra::game::CombatTarget>& creatures,
+                const luminumbra::game::CombatProps& props) const;
+    void ApplyToProps(const luminumbra::game::CombatReport& report);
+    void ApplyCombat(const luminumbra::game::CombatReport& report, std::uint64_t tick);
+    void PutDown(GroundObject object, const body::SweepPose& at);
+    void Release(GroundObject object, const body::CustodyEvent& event, const body::BodyKey& owner);
+    void DropHeldItems(const body::BodyKey& owner);
+    [[nodiscard]] GroundObjectStore GroundObjectsToSave() const;
     void HoldUnsteppedBipeds(std::uint64_t tick);
     bool PrepareLegacySimulationCollisions(std::uint64_t tick);
     bool PrepareBodyRosterView(std::uint64_t tick);

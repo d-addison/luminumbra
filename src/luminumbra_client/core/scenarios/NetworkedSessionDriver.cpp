@@ -17,6 +17,7 @@
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/GameSession.h"
+#include "luminumbra_common/world/PropKinds.h"
 #include "luminumbra_common/world/ScriptPackages.h"
 #include "luminumbra_common/world/SurfaceWorkBudget.h"
 #include "luminumbra_common/world/WorldStreamingState.h"
@@ -278,10 +279,18 @@ bool NetworkedSessionDriver::Begin(Luminumbra::world::GameSession* client_sessio
     // recipe. Never substitute runtime defaults: the client may run an overridden config.
     m_impl->host_session->ApplySystemConfig(client_session->AppliedSystemConfig());
     m_impl->host_session->SetSimulatedTracesEnabled(client_session->SimulatedTracesEnabled());
+    Luminumbra::World::PropKinds prop_kinds;
+    // Both worlds hold the same props, so the host reads the same installed kits.
+    try {
+        prop_kinds = Luminumbra::World::InstalledPropKinds(config.root_path);
+    } catch (const std::exception& error) {
+        m_failure_reason = error.what();
+        return false;
+    }
     // That configuration already holds the game's layer; only the content folders remain.
     if (!m_impl->host_session->SetGamePackage(
             {.config = {}, .content_roots = client_session->ContentRoots()}, m_failure_reason) ||
-        !m_impl->host_session->RegisterPlayModules(m_failure_reason) ||
+        !m_impl->host_session->RegisterPlayModules(m_failure_reason, std::move(prop_kinds)) ||
         !Luminumbra::world::LoadScriptPackages(
             *m_impl->host_session, config.packages_path, m_impl->host_packages, m_failure_reason))
         return false;

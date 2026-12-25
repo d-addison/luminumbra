@@ -70,7 +70,8 @@ inline world::SessionModule DropModule(GameSession& session) {
     return module;
 }
 
-// Nobody is in it. Outlived by `players`, `jobs` and `root`.
+// Nobody is in it. It has the modules of a played world, unless `before_open` registers others.
+// Outlived by `players`, `jobs` and `root`.
 inline std::unique_ptr<GameSession>
 SessionBodyWorld(const std::string& root,
                  JobSystem& jobs,
@@ -83,8 +84,10 @@ SessionBodyWorld(const std::string& root,
     game->SetJobSystem(&jobs);
     game->SetActiveRegionsEnabled(true);
     game->SetAetherStateEnabled(true);
-    if (before_open)
+    if (std::string error; before_open)
         before_open(*game);
+    else if (!game->RegisterPlayModules(error))
+        throw std::runtime_error(error);
     if (!game->CreateTransientWorld("Session", "1337", "default"))
         throw std::runtime_error("World creation failed: " + game->GetWorldOpenError());
     if (!players.Register(*game, SessionPolicy(), world::MakeSessionSeeds(species)) ||

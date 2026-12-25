@@ -24,9 +24,9 @@ enum class SessionActionKind : std::uint8_t {
     Fertilize = 5,
     Harvest = 6,
     PickUp = 7,
-    Throw = 8, // the carried item in the hand flies towards the aim
-    Equip = 9, // subject: the place of the carried item, from 0
-    Strike = 10,
+    Throw = 8,     // the carried item in the hand flies towards the aim
+    Equip = 9,     // subject: the place of the carried item, from 0
+    Strike = 10,   // no longer does anything: a swing is body input
     TendFire = 11, // aim: the hearth; subject: its id, plus the HearthAction times 256
 };
 
@@ -50,6 +50,8 @@ enum class SessionActionResult : std::uint8_t {
     NoSeeds = 8,
     NotRipe = 9,
     Unsupported = 10, // malformed, or something this world does not know
+    TooHeavy = 11,
+    Taken = 12, // another player holds it
 };
 
 inline constexpr std::size_t kSessionActionBytes = 21;

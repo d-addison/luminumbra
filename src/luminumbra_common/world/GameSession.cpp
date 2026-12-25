@@ -327,8 +327,13 @@ bool StepCreatureAvatars(entt::registry& registry,
     }
     // Release all resuming capsules before any new freeze can consume their
     // slots. Both passes visit only the participating physics creatures.
+    // An airborne flyer is moved by the flight step: its capsule waits, parked at the creature,
+    // until it lands and is released at the landing spot like any resuming creature.
+    const auto airborne = [&registry](entt::entity entity) {
+        return Comp::CreatureIsAirborne(registry.try_get<Comp::CreatureFlightComponent>(entity));
+    };
     for (auto entity : entities) {
-        if (!admission || admission->Allows(entity)) {
+        if ((!admission || admission->Allows(entity)) && !airborne(entity)) {
             physics.set_avatar_frozen(view.get<Comp::CreaturePhysicsComponent>(entity).avatar_index,
                                       false,
                                       view.get<Comp::TransformComponent>(entity).position);
@@ -337,7 +342,7 @@ bool StepCreatureAvatars(entt::registry& registry,
     for (auto entity : entities) {
         const auto& creature = view.get<Comp::CreatureComponent>(entity);
         const auto& motor = view.get<Comp::CreaturePhysicsComponent>(entity);
-        const bool denied = admission && !admission->Allows(entity);
+        const bool denied = (admission && !admission->Allows(entity)) || airborne(entity);
         if (denied) {
             physics.set_avatar_frozen(
                 motor.avatar_index, true, view.get<Comp::TransformComponent>(entity).position);
@@ -348,7 +353,7 @@ bool StepCreatureAvatars(entt::registry& registry,
     }
     physics.update_avatars(dt);
     for (auto entity : entities) {
-        if (admission && !admission->Allows(entity)) {
+        if ((admission && !admission->Allows(entity)) || airborne(entity)) {
             continue;
         }
         const auto& motor = view.get<Comp::CreaturePhysicsComponent>(entity);
@@ -2925,6 +2930,8 @@ void GameSession::ResetBodyRoster() {
     m_bodyParticipants.clear();
     m_bodyRoster = {};
     m_bodyCustody.clear();
+    m_bodyCombat = {};
+    m_combatLog.clear();
     m_lastBodyStep = {};
     m_bodyTrace = {};
 }
@@ -3452,6 +3459,7 @@ void GameSession::RunCreatureStages(std::uint64_t current_tick,
         } else if (id == "creatures.physics") {
             if (has_creatures) {
                 MeasureTickSlot(timing, &SimulationTickTiming::physics_ms, [&] {
+                    StepCreatureFlight(creature_admission, persistent_creatures, counts);
                     if (m_physicsSystem) {
                         StepCreatureControllers(controllers, counts);
                     }
@@ -6505,6 +6513,12 @@ bool GameSession::ComposeBiped(const body::BodyKey& key,
         !body::ReadGround(*policy->profile, state, ground)) {
         return false;
     }
+    body::HandState hands;
+    body::MeleeState melee;
+    if (policy->arms && (!body::BodyHands::Read(*policy->profile, state, hands) ||
+                         !body::ReadMelee(*policy->profile, state, melee))) {
+        return false;
+    }
     if (!m_bipeds) {
         m_bipeds = std::make_unique<luminumbra::game::BipedRoster>();
     }
@@ -6522,6 +6536,7 @@ bool GameSession::RemoveBodyParticipant(const body::BodyKey& key) {
     const BodyParticipant participant = *it;
     const body::BodyEntry* entry = m_bodyRoster.Find(key);
     const Vec3 feet = entry ? MillimetresToMetres(entry->ledger.state().position_mm) : Vec3(0.0f);
+    DropHeldItems(key);
     m_bodyParticipants.erase(it);
     m_bodyRoster.Remove(key);
     if (participant.slot != body::kNoHostSlot && m_physicsSystem) {
@@ -6683,7 +6698,13 @@ bool GameSession::AdmitBodySpawnAt(body::ContinuationPlan plan,
         error = "The ground at the body spawn is not readable.";
         return false;
     }
-    plan.geometry.assign(scene.view().begin(), scene.view().end());
+    // Heavy props are published anew in every tick, so between ticks they can differ between
+    // players. They make way for a body that stands in them.
+    std::ranges::copy_if(
+        scene.view(), std::back_inserter(plan.geometry), [](const auto& candidate) {
+            const auto& id = candidate.target.geometry;
+            return id.kind != body::GeometryKind::SolidFace || id.primary != body::kPropProvider;
+        });
     plan.live_scene = true;
     for (int step = 0; step <= kLiftSteps; ++step) {
         const Vec3 lift(0.0f, static_cast<float>(step * kLiftStepMm) / 1000.0f, 0.0f);
@@ -6812,6 +6833,7 @@ GameSession::ForecastBody(const body::BodyKey& key, std::span<const body::BodyIn
         command.tick = tick;
         medium.tick = label.tick = tick;
         medium.content_hash = body::HashMedium(medium);
+        bipeds.Enter(CombatScene({}, {}));
         if (entry.ledger.Admit(command).status != body::AdmitStatus::Accepted ||
             !bipeds.Add(
                 entry, participant->biped, participant->load, medium, label, token, gather)) {
@@ -6848,6 +6870,7 @@ void GameSession::StepReadyBodies(std::uint64_t tick,
                                   const luminumbra::ai::CreatureTickAdmission* admission) {
     ++m_bodyTrace.dispatches;
     const auto dt = m_simulationClock.fixed_dt();
+    m_bodyCombat = {};
     // A command of this tick can edit the terrain after the view was reserved. The bodies
     // then step against the ground as it is now.
     if (m_bodyView && m_physicsSystem && !m_physicsSystem->collision_lease_valid(m_bodyView->lease))
@@ -6901,6 +6924,10 @@ void GameSession::StepReadyBodies(std::uint64_t tick,
     // is not readable waits at its last state and does not refuse its neighbours.
     static const body::MediumView kNoMedium{};
     const auto* medium = BodyMediumView();
+    const auto creatures = CombatTargets();
+    const auto props = PropsForCombat();
+    if (m_bipeds)
+        m_bipeds->Enter(CombatScene(creatures, props));
     std::erase_if(eligible, [&](const body::BodyKey& key) {
         const auto* participant = FindBodyParticipant(key);
         if (!participant->biped) {
@@ -6977,6 +7004,9 @@ void GameSession::StepReadyBodies(std::uint64_t tick,
     m_bodyTrace.publication_hash =
         (m_bodyTrace.publication_hash ^ body::HashPublications(m_lastBodyStep.published)) *
         1099511628211ull;
+    if (m_bipeds) {
+        ApplyCombat(m_bipeds->combat(), tick);
+    }
     // One settled commit, mirrored once per body in key order.
     for (const body::BodyPublication& publication : m_lastBodyStep.published) {
         const BodyParticipant* participant = FindBodyParticipant(publication.key);
@@ -8171,7 +8201,7 @@ bool GameSession::SaveWorldMetadataTo(const fs::path& save_dir,
         return Persistence::WorldSaveService::save_metadata_active_regions_and_ground_objects(
             bytes,
             m_activeRegionLedger,
-            m_groundObjects,
+            GroundObjectsToSave(),
             notifications,
             save_dir,
             nullptr,
@@ -9213,7 +9243,7 @@ bool GameSession::CaptureSave(SaveSnapshot& snapshot, SaveCompletion& completion
         if (!m_regionDurableDirectory.empty() && m_regionDurableDirectory != snapshot.save_dir)
             snapshot.inventory = m_worldSystem->durable_chunk_inventory();
         snapshot.m_activeRegionLedger = m_activeRegionLedger;
-        snapshot.m_groundObjects = m_groundObjects;
+        snapshot.m_groundObjects = GroundObjectsToSave();
         snapshot.notifications = CaptureGroundNotifications();
         snapshot.m_fieldPages = m_fieldPages;
     }

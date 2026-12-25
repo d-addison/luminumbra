@@ -4,6 +4,7 @@
 #include "body/BodyStep.h"
 #include "body/GroundActions.h"
 #include "body/RigGeometry.h"
+#include "game/LiveCombat.h"
 
 #include <cstddef>
 #include <functional>
@@ -21,6 +22,7 @@ struct BipedPolicy {
     std::shared_ptr<const body::BodyProfile> profile;
     body::BipedStances stances;
     body::MotionProfile motion;
+    std::optional<CombatKit> arms; // empty: the profile has no hands or strikes
 };
 
 // The generated player rig and the shipped Balanced preset. Null on refusal.
@@ -31,7 +33,8 @@ CompileBalancedBiped(std::string& error, std::string_view server_restriction = {
 // travel in any direction at the fastest action, stairs and standing headroom.
 [[nodiscard]] body::PathBox BipedReach(const body::BodyEntry& entry, const BipedPolicy& policy);
 
-// Composes gait, stance, ground actions, stamina and buoyancy for one tick.
+// Composes gait, stance, ground actions, hands, strikes, stamina and buoyancy
+// for one tick.
 // The registry must not be resized between Begin and End. Bodies that were not
 // added keep the host's own hooks, so every key has exactly one motion writer.
 class BipedRoster {
@@ -44,6 +47,16 @@ public:
     BipedRoster& operator=(const BipedRoster&) = delete;
     ~BipedRoster() {
         End();
+    }
+
+    // What the hands and strikes of this tick may read. Call it before Add.
+    // Without it, no item can be picked up and no creature can be hit.
+    void Enter(const CombatWorld& world) {
+        m_combat.Begin(world);
+    }
+    // What the hands and strikes did. Apply it only after a published step.
+    [[nodiscard]] const CombatReport& combat() const {
+        return m_combat.report();
     }
 
     // False leaves the body out: the host must hold it at its last state.
@@ -68,11 +81,13 @@ private:
         body::BodyEntry* entry = nullptr;
         body::CandidateSet set;
         std::optional<body::GroundActions> actions;
+        LiveCombat::Fighter* fighter = nullptr;
     };
-    [[nodiscard]] body::GroundActions* Find(const body::BodyKey& key);
+    [[nodiscard]] Seat* Find(const body::BodyKey& key);
 
     std::vector<std::unique_ptr<Seat>> m_seats; // stable addresses, reused each tick
     std::size_t m_used = 0;
+    LiveCombat m_combat;
 };
 
 } // namespace luminumbra::game

@@ -139,6 +139,62 @@ TEST(PropIslandContinuation, SupportedSleepThenOneWakeAndNoDrift) {
     EXPECT_TRUE(MotionOf(island, 2).active);
 }
 
+// One box falls onto an obstacle half a metre high.
+class PropObstacleTest : public testing::Test {
+protected:
+    PropScene scene;
+    PropIsland island;
+    PropStep result;
+    std::uint64_t tick = 0;
+
+    void SetUp() override {
+        scene.floor_material_id = "block";
+        scene.bodies = {Box(1, 0, 0.6f)};
+        scene.obstacles.push_back({{0, 0.25f, 0}, {0.5f, 0.25f, 0.5f}, {0, 0, 0, 1}, "block"});
+        ASSERT_TRUE(island.Open(scene, Material));
+        StepTo(5);
+    }
+    void StepTo(std::uint64_t last) {
+        while (tick < last)
+            ASSERT_TRUE(island.Step(++tick, {}, {}, result));
+    }
+};
+
+TEST_F(PropObstacleTest, CarriesAPropAndIsNamedInItsContacts) {
+    const auto on_obstacle = [](const PropContact& contact) {
+        return contact.first == 0 && contact.first_solid == 1;
+    };
+    bool touched = false;
+    while (tick < 60) {
+        StepTo(tick + 1);
+        touched = touched || std::ranges::any_of(result.contacts, on_obstacle);
+    }
+    EXPECT_TRUE(touched);
+    EXPECT_NEAR(MotionOf(island, 1).position[1], 0.55f, 0.02f) << "on the obstacle, not the floor";
+}
+
+TEST_F(PropObstacleTest, ARestoredIslandGoesOnTheSame) {
+    PropIsland resume;
+    ASSERT_TRUE(resume.Restore(scene, Material, island.Capture()));
+    PropStep other;
+    for (std::uint64_t t = tick; t < 60;)
+        ASSERT_TRUE(resume.Step(++t, {}, {}, other));
+    StepTo(60);
+    EXPECT_EQ(island.Capture(), resume.Capture());
+}
+
+TEST_F(PropObstacleTest, ASnapshotNeedsTheSameObstacles) {
+    const auto snapshot = island.Capture();
+    StepTo(60);
+    const auto touching = island.Capture();
+    EXPECT_TRUE(PropIsland::Inspect(touching, 1));
+    EXPECT_FALSE(PropIsland::Inspect(touching)) << "the scene has an obstacle";
+
+    scene.obstacles[0].center[0] = 0.1f;
+    PropIsland resume;
+    EXPECT_FALSE(resume.Restore(scene, Material, snapshot));
+}
+
 TEST(PropIslandContinuation, CompleteHorizonAndRefusalDoNotSpendTick) {
     auto scene = Stack();
     PropIsland island, copy;

@@ -241,6 +241,7 @@ underscores in JSON keys; the float-bit suffix rule above applies afterward.
 | `Decay` | `decay_ticks`, `decay_duration`, `nutrient_released_milli`, `fully_decomposed` |
 | `Thirst` | `thirst`, `wish_x`, `wish_z`, `drinking`, `water_proximity` |
 | `Circadian` | `nocturnal`, `activity` |
+| `Flight` | `mode`, `agl`, `heading_x`, `heading_z`, `vertical_speed`, `energy`, `mode_ticks`, `anchor_x`, `anchor_z`, `circle_dir`, `site_valid` (present only on creatures of a species with a `flight` block; a save without it loads grounded) |
 | `Alarm` | `level`, `alarmed` |
 | `PackHunter` | `coord_x`, `coord_z`, `in_pack` |
 | `Territory` | `home_x`, `home_z`, `radius`, `established` |

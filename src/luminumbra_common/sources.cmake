@@ -209,6 +209,7 @@ set(COMMON_ENGINE_SOURCES
 
     # World
     ${CMAKE_CURRENT_LIST_DIR}/world/BiomeTable.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/LakeField.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/CultureTable.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/Ecotope.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/EcotopeGraph.cpp
@@ -252,6 +253,8 @@ set(COMMON_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/world/PhysicsOwnerState.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/RockField.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/PlantSites.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/PropKinds.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/PropSites.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/RockSites.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/StructurePlacement.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/TerrainPresetLoader.cpp
@@ -264,6 +267,7 @@ set(COMMON_ENGINE_SOURCES
 set(COMMON_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/ai/CreatureBodyCodec.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ai/CreatureBodyMirror.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ai/CreatureFlight.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ai/CreaturePersistence.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ai/CreatureTierTransfer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/ComposedPackage.cpp
@@ -271,6 +275,7 @@ set(COMMON_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/game/BodyItemProfile.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/BipedRoster.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/BodyEffects.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/LiveCombat.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/SessionAuthority.cpp
     ${CMAKE_CURRENT_LIST_DIR}/replay/SessionReplay.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/RuntimeCheckpoint.cpp
@@ -285,8 +290,11 @@ set(COMMON_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/game/GameSessionSweep.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/GameSessionOwners.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/GameSessionPhysics.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/GameSessionCombat.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/GameSessionPlay.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/Hearths.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/LooseProps.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/LoosePropsStep.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/BodyNeeds.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/ScriptModule.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/ScriptPackages.cpp

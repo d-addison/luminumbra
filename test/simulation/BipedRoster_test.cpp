@@ -78,8 +78,14 @@ TEST(BipedRoster, BalancedProfileCompilesWithEveryShippedModule) {
                            "ground.dive",
                            "ground.dolphin",
                            "ground.jump",
-                           "buoyancy"})
+                           "buoyancy",
+                           "hands",
+                           "melee"})
         EXPECT_NE(policy->profile->find(id), nullptr) << id;
+    const auto& arms = policy->arms;
+    if (!arms)
+        FAIL() << "the shipped policy has no arms";
+    EXPECT_FALSE(arms->hurts.empty());
     // Without the view capability no body frame is built and the camera stays behind.
     EXPECT_TRUE(policy->profile->capabilities & body::kCapView);
     // Without a stride the gait phase never advances and no foot ever lands.

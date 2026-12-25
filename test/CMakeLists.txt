@@ -106,6 +106,7 @@ add_executable(world_generation_test
     shield/worldgen_hardening_test.cpp
     shield/meshing_hardening_test.cpp
     shield/async_water_meshing_test.cpp
+    shield/lake_field_test.cpp
 )
 
 target_include_directories(world_generation_test PRIVATE
@@ -118,6 +119,7 @@ target_link_libraries(world_generation_test PRIVATE
 )
 
 target_compile_definitions(world_generation_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
     LUMINUMBRA_TEST_ARTIFACT_DIR="${CMAKE_BINARY_DIR}/test-artifacts"
 )
 
@@ -451,6 +453,7 @@ set_tests_properties(MovingResidencyContract PROPERTIES LABELS "streaming")
 add_executable(creature_continuation_test common/CreatureContinuation_test.cpp
     common/GameSessionCreatures_test.cpp
     common/CreatureCoarse_test.cpp
+    common/GameSessionFlight_test.cpp
     common/RegionRng_test.cpp
     ai/creature_region_gates_test.cpp
     common/DistantAdmission_test.cpp
@@ -732,7 +735,9 @@ luminumbra_configure_first_party_target(server_world_test_support)
 add_executable(runtime_join_test
     ${_authority_profile_test_seam}
     common/LockstepReconnect_test.cpp
+    common/LooseProps_test.cpp
     common/RuntimeCheckpoint_test.cpp
+    common/LiveCombat_test.cpp
     common/PrivateKeyFile_test.cpp
     common/SessionActions_test.cpp
     common/SessionBodies_test.cpp
@@ -1791,6 +1796,18 @@ foreach(target IN ITEMS acoustic_paths_test acoustic_spatializer_test)
         gtest_main acoustic_space_test_support acoustic_material_test_support)
     luminumbra_configure_first_party_target(${target})
 endforeach()
+
+# The same walk with generated noise: width in every place, and the way through a cave mouth.
+add_executable(soundscape_space_test audio/soundscape_space_test.cpp)
+luminumbra_deploy_steam_audio(soundscape_space_test)
+target_compile_definitions(soundscape_space_test PRIVATE
+    LUMINUMBRA_TEST_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+    LUMINUMBRA_ACOUSTIC_MATERIALS="${CMAKE_SOURCE_DIR}/data/audio/acoustic_materials.json"
+    LUMINUMBRA_TEST_HRTF="${LUMINUMBRA_STEAM_AUDIO_ROOT}/hrtf/sadie_ii_d1_48k.sofa")
+target_link_libraries(soundscape_space_test PRIVATE
+    gtest_main world_sounds_test_support acoustic_environment_test_support
+    acoustic_space_test_support acoustic_material_test_support)
+luminumbra_configure_first_party_target(soundscape_space_test)
 
 # A scripted walk through the shipped recordings, as a file to listen to. A tool, not a test.
 add_executable(soundscape_render EXCLUDE_FROM_ALL audio/soundscape_render.cpp)
@@ -3260,6 +3277,7 @@ add_executable(frontier_gates_test
     ai/utility_ai_test.cpp
     ai/creature_brain_test.cpp
     ai/creature_brain_system_test.cpp
+    ai/creature_flight_test.cpp
     ai/creature_reproduction_test.cpp
     ai/creature_identity_test.cpp
     ai/flocking_test.cpp
@@ -3677,6 +3695,7 @@ add_executable(input_capture_one_shot_test
     client/BodyAimView_test.cpp
     client/BodyHostCutover_test.cpp
     client/BodyFeelMatrix_test.cpp
+    client/BodyHandsInput_test.cpp
     rendering/BodyCapture_test.cpp
 )
 target_include_directories(input_capture_one_shot_test PRIVATE
@@ -4147,6 +4166,14 @@ target_compile_definitions(hearth_look_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CM
 target_link_libraries(hearth_look_test PRIVATE gtest_main luminumbra_client)
 luminumbra_configure_first_party_target(hearth_look_test)
 
+add_executable(loose_prop_test
+    client/loose_prop_test.cpp
+    ../src/luminumbra_client/app/PropUse.cpp)
+target_include_directories(loose_prop_test PRIVATE ../src ../src/luminumbra_client)
+target_compile_definitions(loose_prop_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_link_libraries(loose_prop_test PRIVATE gtest_main luminumbra_client)
+luminumbra_configure_first_party_target(loose_prop_test)
+
 add_executable(declared_component_test common/DeclaredComponent_test.cpp)
 target_include_directories(declared_component_test PRIVATE ../src)
 target_link_libraries(declared_component_test PRIVATE gtest_main luminumbra_common)
@@ -4535,6 +4562,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     hearth_look_test
     plant_use_test
     trace_stamps_test
+    loose_prop_test
     declared_component_test
     bounded_script_test
     script_module_test
@@ -4626,6 +4654,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     audio_output_test
     acoustic_paths_test
     acoustic_spatializer_test
+    soundscape_space_test
     hrtf_spatializer_test
     frame_audio_state_test
     prop_feedback_test

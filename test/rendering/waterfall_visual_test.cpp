@@ -357,16 +357,15 @@ TEST(WaterfallVisualTest, SiteDetectionDeterministicAndDressed) {
     EXPECT_GT(river_lips, 0u);
     EXPECT_GT(lake_outlets, 0u);
 
-    // Lake outlets remain detectable when river carving is disabled (issue #1623).
+    // Lakes are searched for outlets even when river carving is disabled (issue #1623). Their
+    // water now stays below their lowest bank, so only a river can carry it over a lip (#2959).
     ASSERT_TRUE(params.lakes_enabled);
     auto lake_params = params;
     lake_params.rivers_enabled = false;
     const SHIELD_WorldSystem lake_world(nullptr, nullptr, lake_params, kSeed);
-    const auto lake_sites = DetectWaterfalls(lake_world, dp);
-    ASSERT_FALSE(lake_sites.empty());
-    for (const auto& site : lake_sites) {
-        EXPECT_TRUE(site.lake_outlet);
-    }
+    Luminumbra::World::WaterfallSurveyStats lake_stats;
+    EXPECT_TRUE(DetectWaterfalls(lake_world, dp, &lake_stats).empty());
+    EXPECT_GT(lake_stats.lake_samples, 0);
     lake_params.lakes_enabled = false;
     const SHIELD_WorldSystem dry_world(nullptr, nullptr, lake_params, kSeed);
     EXPECT_TRUE(DetectWaterfalls(dry_world, dp).empty());

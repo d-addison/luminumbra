@@ -10,6 +10,8 @@
 #include "../systems/SHIELD_WorldSystem.h"
 #include "../systems/WildTrees.h"
 #include "../world/GameSession.h"
+#include "../world/LooseProps.h"
+#include "ThrownItems.h"
 
 #include <algorithm>
 #include <bit>
@@ -31,12 +33,9 @@ using luminumbra::foliage::FarmingController;
 constexpr float kEyeHeight = 1.7f;
 constexpr float kItemRadius = 1.0f;
 constexpr float kHandHeight = 1.4f; // a throw starts here
-constexpr float kStrikeRadius = 1.0f;
 constexpr float kBodyHeight = 1.8f;
 constexpr float kBodyRadius = 0.5f;
-constexpr std::int32_t kStrikePush = 2500; // mm/s
 constexpr std::uint64_t kActionTicks = 6;
-constexpr std::uint64_t kStrikeTicks = 15;
 constexpr std::uint16_t kMaxCount = 999;
 
 using SessionBytes::Get;
@@ -79,12 +78,38 @@ struct Actor {
     Vec3 aim;
     SessionActions::Player& player;
     const std::vector<luminumbra::foliage::SpeciesTemplate>& species;
-    ThrownItems& thrown;
     SessionDeed& deed;
+    LooseProps* const props = session.Props();
 
     void Handled(const GroundObject& item) const {
         deed.item = item.id;
         deed.item_type = item.type;
+    }
+
+    PropWalker Hand() const {
+        return {.body = self.body.id, .feet = glm::dvec3(avatars[self.avatar].position)};
+    }
+
+    static Result Answer(PropRefusal refusal) {
+        switch (refusal) {
+            case PropRefusal::None:
+                return Result::Done;
+            case PropRefusal::NothingThere:
+                return Result::NothingThere;
+            case PropRefusal::TooFar:
+                return Result::TooFar;
+            case PropRefusal::TooHeavy:
+                return Result::TooHeavy;
+            case PropRefusal::HandsFull:
+                return Result::HandsFull;
+            case PropRefusal::Taken:
+                return Result::Taken;
+            case PropRefusal::NothingHeld:
+                return Result::NothingHeld;
+            case PropRefusal::Full:
+                break;
+        }
+        return Result::Unavailable;
     }
 
     Result EditGround(bool fill) const {
@@ -144,9 +169,6 @@ struct Actor {
     }
 
     Result PickUp() const {
-        const auto place = FreePlace(player);
-        if (!place)
-            return Result::HandsFull;
         const auto& store = session.GetGroundObjects();
         constexpr auto kReach = static_cast<std::int64_t>(kItemRadius * 1000.0f);
         auto best = kReach * kReach + 1;
@@ -177,6 +199,15 @@ struct Actor {
         }
         for (const auto& key : regions)
             store.for_each_in_region(key, visit);
+        // A prop takes no place among the items. Whichever is nearer to the aim is meant.
+        if (const auto prop = props ? props->NearestTo(glm::dvec3(aim)) : std::nullopt) {
+            const auto away = props->CenterOf(*prop) - glm::dvec3(aim);
+            if (chosen == 0 || glm::dot(away, away) * 1e6 < static_cast<double>(best))
+                return Answer(props->PickUp(Hand(), glm::dvec3(aim)).refusal);
+        }
+        const auto place = FreePlace(player);
+        if (!place)
+            return Result::HandsFull;
         if (chosen == 0)
             return Result::NothingThere;
         player.items[*place] = session.TakeGroundObject(chosen);
@@ -189,6 +220,8 @@ struct Actor {
     }
 
     Result Throw() const {
+        if (props && props->HeldBy(self.body.id))
+            return Answer(props->Release(Hand(), glm::dvec3(aim)).refusal);
         auto& held = player.items[player.in_hand];
         if (!held)
             return Result::NothingHeld;
@@ -200,7 +233,8 @@ struct Actor {
         item.x_mm = (*hand)[0];
         item.y_mm = (*hand)[1];
         item.z_mm = (*hand)[2];
-        if (!thrown.Throw(self.player, item, action.aim_mm))
+        auto* const thrown = session.Thrown();
+        if (!thrown || !thrown->Throw(self.player, item, action.aim_mm))
             return Result::Unavailable;
         Handled(item);
         held.reset();
@@ -215,33 +249,6 @@ struct Actor {
         player.in_hand = static_cast<std::uint8_t>(action.subject);
         Handled(*player.items[player.in_hand]);
         return Result::Done;
-    }
-
-    Result Strike() const {
-        const World::SessionRoster::Entry* target = nullptr;
-        float best = kStrikeRadius;
-        for (const auto& entry : roster.entries()) {
-            Vec3 nearest = avatars[entry.avatar].position;
-            nearest.y = std::clamp(aim.y, nearest.y, nearest.y + kBodyHeight);
-            const float distance = glm::distance(nearest, aim);
-            if (entry.player == self.player || entry.suspended || distance >= best)
-                continue;
-            best = distance;
-            target = &entry;
-        }
-        if (!target)
-            return Result::NothingThere;
-        const Vec3 away = avatars[target->avatar].position - avatars[self.avatar].position;
-        const float length = std::sqrt(away.x * away.x + away.z * away.z);
-        if (length < 0.01f)
-            return Result::NothingThere;
-        const auto push = [&](float part) {
-            return static_cast<std::int32_t>(
-                std::lround(part / length * static_cast<float>(kStrikePush)));
-        };
-        return session.QueueBodyImpulse(target->body, {push(away.x), 0, push(away.z)}, tick)
-                   ? Result::Done
-                   : Result::Unavailable;
     }
 
     // The hearths are a module of their own, so the fire answers in the tick that comes next.
@@ -281,7 +288,7 @@ struct Actor {
             case Kind::Equip:
                 return Equip();
             case Kind::Strike:
-                return Strike();
+                break; // a swing is body input, see game/LiveCombat.h
             case Kind::TendFire:
                 return TendFire();
         }
@@ -330,7 +337,7 @@ void SessionActions::Apply(GameSession& session,
         return;
     }
     // A refused action takes its time too, so asking again and again cannot load the host.
-    state.ready_tick = tick + (action.kind == Kind::Strike ? kStrikeTicks : kActionTicks);
+    state.ready_tick = tick + kActionTicks;
     const Vec3 aim(static_cast<float>(action.aim_mm[0]) * 0.001f,
                    static_cast<float>(action.aim_mm[1]) * 0.001f,
                    static_cast<float>(action.aim_mm[2]) * 0.001f);
@@ -339,18 +346,9 @@ void SessionActions::Apply(GameSession& session,
                      .kind = action.kind,
                      .at_mm = action.aim_mm,
                      .subject = action.subject};
-    state.last_result = Actor{session,
-                              avatars,
-                              roster,
-                              *self,
-                              tick,
-                              action,
-                              aim,
-                              state,
-                              m_seeds->species,
-                              m_thrown,
-                              deed}
-                            .Run();
+    state.last_result =
+        Actor{session, avatars, roster, *self, tick, action, aim, state, m_seeds->species, deed}
+            .Run();
     if (state.last_result == Result::Done)
         m_deeds.push_back(deed);
 }
@@ -359,8 +357,16 @@ void SessionActions::Begin() {
     m_deeds.clear();
 }
 
-void SessionActions::Step(GameSession& session, std::uint64_t tick) {
-    m_thrown.Step(session, tick, m_deeds);
+bool SessionActions::ItemsAreElsewhere(const GameSession& session) const {
+    const auto* thrown = session.Thrown();
+    return std::ranges::any_of(m_players, [&](const auto& entry) {
+        return std::ranges::any_of(entry.second.items, [&](const auto& item) {
+            return item && ((thrown && thrown->Flies(item->id)) ||
+                            std::ranges::any_of(session.BodyCustody(), [&](const auto& held) {
+                                return held.object.key.id == item->id;
+                            }));
+        });
+    });
 }
 
 void SessionActions::Depart(GameSession& session, std::uint64_t player, const Vec3& position) {
@@ -407,7 +413,6 @@ void SessionActions::Capture(std::string& bytes) const {
             PutItem(bytes, item.value_or(GroundObject{}));
         }
     }
-    m_thrown.Capture(bytes);
 }
 
 bool SessionActions::Restore(std::string_view bytes) {
@@ -421,10 +426,7 @@ bool SessionActions::RestoreSaved(std::string_view bytes) {
         return false;
     std::size_t at = 8;
     const auto count = Get<std::uint32_t>(bytes, at);
-    if (count > Net::kMaxSessionPlayers || bytes.size() < 12 + count * kPlayerBytes)
-        return false;
-    ThrownItems thrown;
-    if (!thrown.Restore(bytes.substr(12 + count * kPlayerBytes)))
+    if (count > Net::kMaxSessionPlayers || bytes.size() != 12 + count * kPlayerBytes)
         return false;
     std::map<std::uint64_t, Player> players;
     std::vector<std::uint64_t> items;
@@ -440,7 +442,7 @@ bool SessionActions::RestoreSaved(std::string_view bytes) {
         player.harvests = Get<std::uint16_t>(bytes, at);
         player.in_hand = Get<std::uint8_t>(bytes, at);
         if (id <= previous || player.last_sequence == 0 || !KnownSessionAction(kind) ||
-            result > static_cast<std::uint8_t>(Result::Unsupported) || player.seeds > kMaxCount ||
+            result > static_cast<std::uint8_t>(Result::Taken) || player.seeds > kMaxCount ||
             player.harvests > kMaxCount || player.in_hand >= kSessionCarriedItems ||
             Get<std::uint8_t>(bytes, at) != 0)
             return false;
@@ -460,13 +462,10 @@ bool SessionActions::RestoreSaved(std::string_view bytes) {
         }
         players.emplace(id, player);
     }
-    for (const auto& flying : thrown.items())
-        items.push_back(flying.item.id);
     std::ranges::sort(items);
     if (std::ranges::adjacent_find(items) != items.end())
         return false;
     m_players = std::move(players);
-    m_thrown = std::move(thrown);
     m_deeds.clear();
     return true;
 }

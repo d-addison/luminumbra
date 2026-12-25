@@ -22,17 +22,17 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 179548,
+      "bytes": 184567,
       "license": "MIT",
       "path": "data/audio/sound_events.json",
-      "sha256": "619c314af45651563155aa31c4977ae6d41aa267c159447039edde6e7c47da82",
+      "sha256": "56a2f616d33f03467e583f33b80a4e1b4118c10387b4a25ad54013b389d10d32",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 183476,
+      "bytes": 197671,
       "license": "MIT",
       "path": "data/audio/sound_sources.json",
-      "sha256": "5f46c6608afbf32e8260acb13cc93277dd8bac7107c40ecc17ebf1a316e761b9",
+      "sha256": "517fac8455418b3fc37d8c8b3754e22e91cca9cce2923b6f94d21a6f0991200a",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -57,10 +57,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 6223,
+      "bytes": 6246,
       "license": "MIT",
       "path": "data/common/atlas_biomes.json",
-      "sha256": "9ac722dd13544dfd8c4dad3b42006e54d4d2393c731845a7e9ec6a17abb65a89",
+      "sha256": "f65948fee65c0fa8eb240123e0f22c6f89137d0bd12eb3d3bcd7ebc3e4100005",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -71,10 +71,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 3983,
+      "bytes": 4006,
       "license": "MIT",
       "path": "data/common/biomes.json",
-      "sha256": "3e679f3c95fa2e164c8c74769099c8bf8908640c0861943ee1e83733501780a3",
+      "sha256": "833ad54158718956b5d0f92b4ec3bcc4dd3a3f3099b3f244dc6f8ebde177f56b",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -85,10 +85,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 250,
+      "bytes": 886,
       "license": "MIT",
       "path": "data/common/creatures/species/ashen_corvid.json",
-      "sha256": "61d5b9935cdc1cd47e3b39b6b9737dc046916dcc5bb33a7cb3edf058b2f3bf9f",
+      "sha256": "79fb946bac729e2b03f101f92fb1ade4af2850c5af0407bdc39c1dd057da74e4",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -127,10 +127,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 261,
+      "bytes": 895,
       "license": "MIT",
       "path": "data/common/creatures/species/lumen_moth.json",
-      "sha256": "716092be8efc0fd3df18dc3a325190dbbf0b8a0d26d19464c83c47c34fcf6107",
+      "sha256": "f8c2e140d291234b9011c1e8c3401797ed112524c527e6e28b185cda84f2630f",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -1646,10 +1646,10 @@
       "source": "Luminumbra test fixtures"
     },
     {
-      "bytes": 18435,
+      "bytes": 20281,
       "license": "MIT",
       "path": "test/fixtures/world_content/world_kit.py",
-      "sha256": "72e4fb0c63daa015cb0c5b1e1010b9970bf1ea42ba0765caa71370d5769485c0",
+      "sha256": "3c38b62261ae2863be31c204aa4ba44314d81cc7ae40980c8953bb650836b278",
       "source": "Luminumbra test fixtures"
     },
     {
@@ -1663,7 +1663,7 @@
       "bytes": 1121,
       "license": "MIT",
       "path": "test/fixtures/worldgen/digests.json",
-      "sha256": "3b39041d3e032fc5636e3ac22665796b0b86b114529c52e4843b58d021706238",
+      "sha256": "a23cec1692df997eae44ab95662df29268587cfd88b9739fcbf44b09332b391a",
       "source": "Luminumbra test fixtures"
     },
     {
@@ -1824,7 +1824,7 @@
       "bytes": 2934,
       "license": "MIT",
       "path": "worlds/atlas/presets/default.json",
-      "sha256": "8e54090138660b18b751445831cb1a2daba8dfc322c1abaa4552260d1b7983bd",
+      "sha256": "948a539b5c52574885761640ce035ee95deeb34941e36bf6e0afad21427add13",
       "source": "Luminumbra authored worlds"
     },
     {

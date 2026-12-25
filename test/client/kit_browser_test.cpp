@@ -1,3 +1,5 @@
+#include "app/HeldDraws.h"
+#include "app/JoinedDraws.h"
 #include "app/KitBrowser.h"
 #include "app/KitGroundDraws.h"
 #include "luminumbra_common/authoring/PrefabDigest.h"
@@ -718,6 +720,41 @@ TEST(KitBrowser, PlacedGroundPropsPreserveSeedVariationAcrossSettlement) {
     EXPECT_EQ(settled->draws[0].variation, ranges.Sample(3));
     EXPECT_EQ(settled->draws[1].variation, ranges.Sample(14));
 
+    // In a hand the part leaves the ground list, which a moving hand never rebuilds. The held
+    // draw keeps its look and follows the hand inside one and the same list.
+    ASSERT_TRUE(ground.erase(1));
+    Client::App::HeldDraws hands([](std::uint32_t) -> std::optional<Client::App::KitPlacement> {
+        ADD_FAILURE() << "A tracked part needs no lookup";
+        return std::nullopt;
+    });
+    hands.Update({{.id = 1, .type = 7, .position = {5.0, 1.0, 5.0}}}, placed);
+    const auto resting = placed.Snapshot(&ground);
+    ASSERT_TRUE(resting);
+    ASSERT_EQ(resting->draws.size(), 1u);
+    EXPECT_EQ(resting->draws[0].variation, ranges.Sample(14));
+    const auto carried = hands.AddTo(resting);
+    ASSERT_TRUE(carried);
+    ASSERT_EQ(carried->draws.size(), 2u);
+    EXPECT_EQ(carried->draws[1].variation, ranges.Sample(3));
+    const auto model = carried->draws[1].model;
+    const auto bounds = carried->draws[1].world_bounds;
+    const auto neighbour = carried->draws[0].model;
+
+    hands.Update({{.id = 1, .type = 7, .position = {6.0, 1.0, 5.0}}}, placed);
+    EXPECT_EQ(placed.Snapshot(&ground), resting);
+    EXPECT_EQ(hands.AddTo(resting), carried);
+    EXPECT_NEAR(carried->draws[1].model[12] - model[12], 1.0, 1e-9);
+    EXPECT_NEAR(carried->draws[1].world_bounds.minimum[0] - bounds.minimum[0], 1.0, 1e-9);
+    EXPECT_EQ(carried->draws[0].model, neighbour);
+
+    // Nobody holds it and it is not on the ground: it is gone.
+    hands.Update({}, placed);
+    const auto gone = placed.Snapshot(&ground);
+    ASSERT_TRUE(gone);
+    EXPECT_EQ(gone->draws.size(), 1u);
+    EXPECT_EQ(hands.AddTo(gone), gone);
+    EXPECT_EQ(placed.Tracked(1), nullptr);
+
     Client::App::KitGroundDraws plain_placed;
     world::GroundObjectStore plain_ground;
     place_pair(true, "trim-kit-v1", "twin", plain_placed, plain_ground);
@@ -726,6 +763,103 @@ TEST(KitBrowser, PlacedGroundPropsPreserveSeedVariationAcrossSettlement) {
     ASSERT_EQ(plain->draws.size(), 2u);
     EXPECT_EQ(plain->draws[0].variation, Rendering::PropVariation{});
     EXPECT_EQ(plain->draws[1].variation, Rendering::PropVariation{});
+}
+
+// Red: after a load nothing was placed here, so the item in the hand is not drawn. Green: its
+// saved type finds the model once, and an item without a model shows as a plain box.
+TEST(KitBrowser, HeldItemsFindTheirModelByTypeAfterALoad) {
+    KitBrowser browser;
+    Load(browser);
+    const auto pin = browser.Kits().at("salvage-v1").pin;
+    EXPECT_FALSE(browser.Part("salvage-v1", "tin_cup", pin + "0")) << "another review of the kit";
+    EXPECT_FALSE(browser.Part("salvage-v1", "no_such_part", pin));
+    EXPECT_FALSE(browser.Part("no-such-kit", "tin_cup", pin));
+
+    int lookups = 0;
+    Client::App::HeldDraws hands([&](std::uint32_t type) {
+        ++lookups;
+        if (type == 9)
+            throw std::invalid_argument("refused kit");
+        return type == 7 ? browser.Part("salvage-v1", "tin_cup", pin) : std::nullopt;
+    });
+    Client::App::KitGroundDraws placed;
+    world::GroundObjectStore ground;
+    const auto show = [&](const std::vector<Client::App::HeldPart>& held) {
+        hands.Update(held, placed);
+        return hands.AddTo(placed.Snapshot(&ground));
+    };
+    const auto cup = show({{.id = 1, .type = 7, .position = {5.0, 1.0, 5.0}}});
+    ASSERT_TRUE(cup);
+    ASSERT_FALSE(cup->draws.empty());
+    EXPECT_NE(cup->draws.front().mesh->identity, "held/standin/box");
+    EXPECT_FALSE(placed.Material(1).empty()) << "its sounds know the material again";
+    EXPECT_EQ(show({{.id = 1, .type = 7, .position = {5.0, 1.5, 5.0}}}), cup);
+    EXPECT_EQ(lookups, 1);
+
+    // One type without a model, and one whose kit is refused.
+    const auto both = show({{.id = 2, .type = 8, .position = {1.0, 2.0, 3.0}},
+                            {.id = 3, .type = 9, .position = {4.0, 2.0, 3.0}}});
+    ASSERT_TRUE(both);
+    EXPECT_NE(both, cup);
+    ASSERT_EQ(both->draws.size(), 2u);
+    for (const auto& draw : both->draws) {
+        EXPECT_EQ(draw.mesh->identity, "held/standin/box");
+        ASSERT_TRUE(draw.material);
+    }
+    EXPECT_NEAR(both->draws[0].model[12], 1.0, 1e-9);
+    EXPECT_NEAR(both->draws[0].model[13], 2.0, 1e-9);
+    EXPECT_NEAR(both->draws[0].model[14], 3.0, 1e-9);
+    EXPECT_EQ(show({{.id = 2, .type = 8, .position = {1.0, 2.0, 4.0}},
+                    {.id = 3, .type = 9, .position = {4.0, 2.0, 3.0}}}),
+              both);
+    EXPECT_EQ(lookups, 3);
+
+    EXPECT_FALSE(show({}));
+}
+
+// The box is seen from outside, whichever way the hand turns.
+TEST(KitBrowser, TheHeldStandInFacesOutwards) {
+    Client::App::HeldDraws hands(
+        [](std::uint32_t) -> std::optional<Client::App::KitPlacement> { return std::nullopt; });
+    Client::App::KitGroundDraws placed;
+    hands.Update({{.id = 1, .type = 1, .position = {}, .yaw = 0.7f}}, placed);
+    const auto list = hands.AddTo({});
+    ASSERT_TRUE(list);
+    ASSERT_EQ(list->draws.size(), 1u);
+    const auto& draw = list->draws.front();
+    EXPECT_FALSE(draw.reverse_front_face);
+    EXPECT_GT(glm::determinant(glm::dmat3(glm::make_mat4(draw.model.data()))), 0.0);
+    const auto& mesh = *draw.mesh;
+    ASSERT_EQ(mesh.indices.size(), 36u);
+    const auto at = [&](std::size_t i) {
+        return glm::make_vec3(mesh.vertices[mesh.indices[i]].position.data());
+    };
+    for (std::size_t i = 0; i < mesh.indices.size(); i += 3) {
+        const auto face = glm::cross(at(i + 1) - at(i), at(i + 2) - at(i));
+        EXPECT_GT(glm::dot(face, at(i)), 0.0f) << "triangle " << i / 3;
+    }
+}
+
+TEST(KitBrowser, JoinedListsAreCopiedOnlyWhenOneChanges) {
+    const auto list = [](const char* node) {
+        auto made = std::make_shared<Rendering::StaticDrawSnapshot>();
+        made->draws.emplace_back().key.node_id = node;
+        return std::shared_ptr<const Rendering::StaticDrawSnapshot>(made);
+    };
+    const auto first = list("a"), second = list("b"), other = list("c");
+    Client::App::JoinedDraws join;
+    EXPECT_FALSE(join.Join({}, {}));
+    EXPECT_EQ(join.Join(first, {}), first);
+    EXPECT_EQ(join.Join({}, second), second);
+    const auto joined = join.Join(first, second);
+    ASSERT_TRUE(joined);
+    ASSERT_EQ(joined->draws.size(), 2u);
+    EXPECT_EQ(joined->draws[0].key.node_id, "a");
+    EXPECT_EQ(joined->draws[1].key.node_id, "b");
+    EXPECT_EQ(join.Join(first, second), joined);
+    const auto changed = join.Join(first, other);
+    EXPECT_NE(changed, joined);
+    EXPECT_EQ(changed->draws[1].key.node_id, "c");
 }
 
 TEST(KitBrowser, PlacementRetainsAdmittedMeshesAndSharedArrayLayers) {

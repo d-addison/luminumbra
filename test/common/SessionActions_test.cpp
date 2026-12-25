@@ -18,6 +18,7 @@ namespace Support = Luminumbra::TestSupport;
 namespace Comp = ::Luminumbra::Components;
 using namespace Luminumbra::Net;
 using namespace Luminumbra::world;
+using Luminumbra::ComponentRecord;
 using Luminumbra::Vec3;
 using luminumbra::foliage::SpeciesTemplate;
 using Luminumbra::World::PlayerAvatar;
@@ -41,7 +42,14 @@ protected:
     std::vector<PlayerAvatar> avatars;
     std::unique_ptr<GameSession> session;
 
-    virtual void BeforeOpen(GameSession& /*world*/) {}
+    virtual void BeforeOpen(GameSession& world) {
+        std::string error;
+        if (!world.RegisterPlayModules(error))
+            throw std::runtime_error(error);
+    }
+    const ThrownItems& Thrown() const {
+        return *session->Thrown();
+    }
     std::map<std::uint64_t, std::uint32_t> sequences;
 
     void SetUp() override {
@@ -108,9 +116,9 @@ protected:
         return count;
     }
     void UntilLanded() {
-        for (int i = 0; i < 300 && !players.actions().thrown().empty(); ++i)
+        for (int i = 0; i < 300 && !Thrown().items().empty(); ++i)
             ASSERT_TRUE(Tick());
-        ASSERT_TRUE(players.actions().thrown().empty());
+        ASSERT_TRUE(Thrown().items().empty());
     }
     void Ripen() {
         for (const auto entity : session->GetRegistry().view<Comp::PlantGrowthComponent>())
@@ -322,27 +330,28 @@ TEST_F(SessionActionsTest, AThrownItemFliesInAnArcAndLandsWhereItWasAimed) {
 
     const auto aim = Ground(100.0f, 107.0f);
     ASSERT_EQ(Do(1, Kind::Throw, aim), Result::Done);
-    ASSERT_EQ(players.actions().thrown().size(), 1u);
+    ASSERT_EQ(Thrown().items().size(), 1u);
     ASSERT_EQ(players.actions().deeds().size(), 1u);
     EXPECT_FALSE(players.actions().deeds()[0].landed);
-    auto last = players.actions().thrown()[0].item;
+    auto last = Thrown().items()[0].item;
     EXPECT_LT(last.z_mm, 102000) << "it starts at the player";
     int ticks = 0;
     std::optional<SessionDeed> landing;
     for (; ticks < 90 && !landing; ++ticks) {
         ASSERT_TRUE(Tick());
-        if (const auto thrown = players.actions().thrown(); !thrown.empty()) {
+        if (const auto& thrown = Thrown().items(); !thrown.empty()) {
             EXPECT_GE(thrown[0].item.z_mm, last.z_mm);
             EXPECT_LE(thrown[0].item.z_mm - last.z_mm, 500) << "no jumps";
             last = thrown[0].item;
         }
-        for (const auto& deed : players.actions().deeds())
-            landing = deed;
+        if (!Thrown().landed().empty())
+            landing = Thrown().landed().back();
     }
     EXPECT_GE(ticks, 8);
     ASSERT_TRUE(landing);
     const auto deed = Luminumbra::TestSupport::Value(landing);
     EXPECT_TRUE(deed.landed);
+    EXPECT_EQ(deed.tick, session->GetSimulationTickCount());
     EXPECT_EQ(deed.player, 1u);
     EXPECT_EQ(deed.item, id);
     const auto* lying = session->GetGroundObjects().find(id);
@@ -351,6 +360,7 @@ TEST_F(SessionActionsTest, AThrownItemFliesInAnArcAndLandsWhereItWasAimed) {
     EXPECT_NEAR(static_cast<double>(lying->z_mm), 107000, 700);
     ASSERT_TRUE(Tick());
     EXPECT_TRUE(players.actions().deeds().empty()) << "a deed is news for one tick";
+    EXPECT_EQ(Thrown().landed().size(), 1u) << "it comes down once";
 }
 
 TEST_F(SessionActionsTest, AThrowGoesOnInACheckpointAndDamagedFlightsAreRefused) {
@@ -359,7 +369,7 @@ TEST_F(SessionActionsTest, AThrowGoesOnInACheckpointAndDamagedFlightsAreRefused)
     ASSERT_EQ(Do(1, Kind::PickUp, at), Result::Done);
     ASSERT_EQ(Do(1, Kind::Throw, Ground(100.0f, 107.0f)), Result::Done);
     ASSERT_TRUE(Tick());
-    ASSERT_EQ(players.actions().thrown().size(), 1u);
+    ASSERT_EQ(Thrown().items().size(), 1u);
 
     RuntimeCheckpointReport report;
     std::string checkpoint;
@@ -375,14 +385,14 @@ TEST_F(SessionActionsTest, AThrowGoesOnInACheckpointAndDamagedFlightsAreRefused)
     ASSERT_TRUE(copy) << report.error;
     std::string error;
     ASSERT_TRUE(joined.BindRestored(copy->session(), error)) << error;
-    ASSERT_EQ(joined.actions().thrown().size(), 1u);
+    ASSERT_EQ(copy->session().Thrown()->items().size(), 1u);
     for (int i = 0; i < 60; ++i) {
         const auto record = Next();
         ASSERT_TRUE(Support::AdvanceSession(*session, avatars, players, record));
         ASSERT_TRUE(Support::AdvanceSession(copy->session(), copy->avatars(), joined, record));
         ASSERT_EQ(joined.Hash(copy->session()), players.Hash(*session)) << i;
     }
-    EXPECT_TRUE(joined.actions().thrown().empty());
+    EXPECT_TRUE(copy->session().Thrown()->items().empty());
     EXPECT_EQ(copy->session().GetGroundObjects().size(), session->GetGroundObjects().size());
 }
 
@@ -396,29 +406,43 @@ TEST_F(SessionActionsTest, FlightsThatNoThrowMakesAreRefused) {
     item.z_mm = 100000;
     ASSERT_TRUE(flights.Throw(1, item, {101000, 90000, 103000}));
     EXPECT_FALSE(flights.Throw(1, item, {900000, 90000, 103000})) << "too far for any arm";
-    std::string good;
-    flights.Capture(good);
+    EXPECT_FALSE(flights.Throw(1, item, {101000, 90000, 103000})) << "one item flies once";
+    EXPECT_FALSE(flights.Launch(0, item, {})) << "nobody threw it";
+
+    const auto codec = flights.Codec();
+    const entt::registry nobody;
+    entt::registry entities;
+    std::vector<ComponentRecord> good;
+    ASSERT_TRUE(codec.encode(&flights, nobody, good));
+    ASSERT_EQ(good.size(), 1u);
+    const auto allowed = [&](const ComponentRecord& record) {
+        std::string reason;
+        return codec.validate(std::span(&record, 1), reason);
+    };
+    ASSERT_TRUE(allowed(good[0]));
     ThrownItems copy;
-    ASSERT_TRUE(copy.Restore(good));
-    std::string again;
-    copy.Capture(again);
+    codec.decode(&copy, entities, good);
+    std::vector<ComponentRecord> again;
+    ASSERT_TRUE(codec.encode(&copy, nobody, again));
     EXPECT_EQ(again, good);
-    for (std::size_t size = 0; size < good.size(); ++size)
-        EXPECT_FALSE(copy.Restore(std::string_view(good).substr(0, size))) << size;
-    EXPECT_FALSE(copy.Restore(good + '\0'));
-    for (const std::size_t place : {std::size_t{1}, std::size_t{3}}) {
-        auto many = good;
-        many[place] = 127;
-        EXPECT_FALSE(copy.Restore(many)) << "count " << place;
-    }
-    auto fast = good;
-    fast[good.size() - 3] = 127; // the highest byte of the last speed
-    EXPECT_FALSE(copy.Restore(fast));
-    auto old = good;
+
+    const auto& bytes = good[0].bytes;
+    for (std::size_t size = 0; size < bytes.size(); ++size)
+        EXPECT_FALSE(allowed({5, bytes.substr(0, size)})) << size;
+    EXPECT_FALSE(allowed({5, bytes + '\0'}));
+    EXPECT_FALSE(allowed({6, bytes})) << "a record of another item";
+    auto fast = bytes;
+    fast[bytes.size() - 3] = 127; // the highest byte of the last speed
+    EXPECT_FALSE(allowed({5, fast}));
+    auto old = bytes;
     old.back() = 127; // the highest byte of its age
-    EXPECT_FALSE(copy.Restore(old));
-    while (flights.items().size() < ThrownItems::kMaxItems)
+    EXPECT_FALSE(allowed({5, old}));
+
+    // In any order of throwing, the same items make the same state.
+    for (item.id = 1000; flights.items().size() < ThrownItems::kMaxItems; --item.id)
         ASSERT_TRUE(flights.Throw(1, item, {101000, 90000, 103000}));
+    EXPECT_TRUE(std::ranges::is_sorted(
+        flights.items(), {}, [](const ThrownItem& thrown) { return thrown.item.id; }));
     EXPECT_FALSE(flights.Throw(1, item, {101000, 90000, 103000}));
 }
 
@@ -433,21 +457,20 @@ TEST_F(SessionActionsTest, APlayerThatLeavesPutsItsItemsDown) {
     ASSERT_NE(session->GetGroundObjects().find(id), nullptr);
 }
 
-TEST_F(SessionActionsTest, AStrikePushesTheOtherPlayerOnly) {
-    const auto body = [&](std::uint64_t player) {
+// A swing is body input, see test/common/LiveCombat_test.cpp. The old request must not push too.
+TEST_F(SessionActionsTest, TheOldStrikeDoesNothing) {
+    const auto body = [&] {
         return session->BodyRoster()
-            .Find(Luminumbra::World::SessionBodyKey(player))
+            .Find(Luminumbra::World::SessionBodyKey(2))
             ->ledger.state()
             .position_mm;
     };
-    const auto self = body(1);
-    const auto other = body(2);
-    ASSERT_EQ(Do(1, Kind::Strike, avatars[1].position + Vec3(0.0f, 1.0f, 0.0f)), Result::Done);
+    const auto before = body();
+    ASSERT_EQ(Do(1, Kind::Strike, avatars[1].position + Vec3(0.0f, 1.0f, 0.0f)),
+              Result::Unsupported);
     for (int i = 0; i < 10; ++i)
         ASSERT_TRUE(Tick());
-    EXPECT_GT(body(2)[0], other[0] + 50);
-    EXPECT_LE(std::abs(body(1)[0] - self[0]), 20);
-    EXPECT_EQ(Do(1, Kind::Strike, Ground(98.0f, 100.0f)), Result::NothingThere);
+    EXPECT_LE(std::abs(body()[0] - before[0]), 20);
 }
 
 TEST_F(SessionActionsTest, ADamagedActionDoesNothingAndNeverFailsATick) {

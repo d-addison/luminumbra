@@ -168,6 +168,19 @@ TEST(BodyActionSounds, ABlowSoundsOfWhatItMet) {
     EXPECT_FLOAT_EQ(Intensity(ImpactSounds(blow, materials)[0]), 0.25f);
 }
 
+TEST(BodyActionSounds, ALoosePropIsHeardOnceWhenHitAndWhenThrown) {
+    auto blow = Blow(body::ContactLayer::Hurt, body::Defense::Open);
+    blow.id.target = {body::BodyKind::Other, 40, 1};
+    const auto hit = ImpactSounds(blow, {.weapon = "steel", .target = "wood_dry"});
+    ASSERT_EQ(hit.size(), 1u);
+    EXPECT_EQ(hit[0].material, "wood_dry");
+
+    const auto thrown = PropThrowSound(kOwner, 90, glm::vec3(1.0f), 9.0f);
+    EXPECT_EQ(thrown.event, "item_throw");
+    EXPECT_EQ(thrown.event_id, PropThrowSound(kOwner, 90, glm::vec3(1.0f), 9.0f).event_id);
+    EXPECT_NE(thrown.event_id, PropThrowSound(kOwner, 91, glm::vec3(1.0f), 9.0f).event_id);
+}
+
 TEST(BodyActionSounds, EquippingAndTakingOffAreTwoSounds) {
     EquipChange change{.owner = 7, .tick = 20, .slot = 1, .on = true, .position = {}};
     const auto on = EquipSound(change);

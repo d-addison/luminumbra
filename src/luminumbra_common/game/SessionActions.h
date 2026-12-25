@@ -4,7 +4,7 @@
 
 #include "../world/PlayerAvatar.h"
 #include "../world/SessionAction.h"
-#include "ThrownItems.h"
+#include "GroundObjectBytes.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -37,8 +37,7 @@ public:
     static constexpr std::uint32_t kStateVersion = 1;
     static constexpr std::size_t kItemBytes = SessionBytes::kItemBytes;
     static constexpr std::size_t kPlayerBytes = 28 + kSessionCarriedItems * (1 + kItemBytes);
-    static constexpr std::size_t kMaxStateBytes =
-        12 + Net::kMaxSessionPlayers * kPlayerBytes + ThrownItems::kMaxBytes;
+    static constexpr std::size_t kMaxStateBytes = 12 + Net::kMaxSessionPlayers * kPlayerBytes;
 
     using Player = SessionHands;
 
@@ -58,8 +57,8 @@ public:
                std::uint64_t player,
                std::uint64_t tick,
                const SessionAction& action);
-    // Moves what is in the air. Once per tick, after its last Apply.
-    void Step(GameSession& session, std::uint64_t tick);
+    // True when an item that a player carries also flies, or is in a hand of a body.
+    [[nodiscard]] bool ItemsAreElsewhere(const GameSession& session) const;
     // The player is gone. What it carried lies where it stood.
     void Depart(GameSession& session, std::uint64_t player, const Vec3& position);
 
@@ -69,9 +68,6 @@ public:
     // What was done since Begin, in the order in which it was decided. No part of the state.
     [[nodiscard]] const std::vector<SessionDeed>& deeds() const {
         return m_deeds;
-    }
-    [[nodiscard]] const std::vector<ThrownItem>& thrown() const {
-        return m_thrown.items();
     }
 
     void Capture(std::string& bytes) const;
@@ -83,7 +79,6 @@ public:
 private:
     std::shared_ptr<const SessionSeeds> m_seeds;
     std::map<std::uint64_t, Player> m_players;
-    ThrownItems m_thrown;
     std::vector<SessionDeed> m_deeds;
 };
 

@@ -27,7 +27,8 @@ const Systems::PropBody* BodyOf(const Systems::PropScene& scene, std::uint64_t i
 std::string
 MaterialOf(const Systems::PropScene& scene, const Systems::PropBody* prop, std::uint32_t solid) {
     if (!prop)
-        return scene.floor_material_id;
+        return solid > 0 && solid <= scene.obstacles.size() ? scene.obstacles[solid - 1].material_id
+                                                            : scene.floor_material_id;
     return solid < prop->solids.size() ? prop->solids[solid].material_id : std::string{};
 }
 

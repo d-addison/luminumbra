@@ -2,6 +2,8 @@
 
 #include "BoxFigure.h"
 #include "luminumbra_common/animation/SkinnedMeshFormat.h"
+#include "luminumbra_common/body/BodyHands.h"
+#include "luminumbra_common/body/MeleeClock.h"
 #include "luminumbra_common/components/CoreComponents.h"
 
 #include <algorithm>
@@ -62,6 +64,36 @@ void Pitch(anim::Pose& pose, Joint joint, float radians) {
     rotation[3] = std::cos(radians * 0.5f);
 }
 
+// Raised to hold or guard, drawn back and brought down for a strike. Empty for an idle arm.
+std::optional<float> ArmOf(const body::BodyState& state, const body::BodyProfile& profile) {
+    body::HandState hands;
+    body::MeleeState melee;
+    if (!profile.find("hands") || !profile.find("melee") ||
+        !body::BodyHands::Read(profile, state, hands) || !body::ReadMelee(profile, state, melee))
+        return std::nullopt;
+    const auto share = [&](int whole) {
+        return whole > 0
+                   ? std::min(static_cast<float>(melee.elapsed) / static_cast<float>(whole), 1.0f)
+                   : 1.0f;
+    };
+    constexpr float kHold = -0.35f * kPi;
+    constexpr float kDrawn = -0.9f * kPi;
+    const float rest = hands.object.valid() ? kHold : 0.0f;
+    if (melee.phase == body::MeleePhase::Windup)
+        return std::lerp(rest, kDrawn, share(melee.windup));
+    if (melee.phase == body::MeleePhase::Release)
+        return std::lerp(kDrawn, -0.2f * kPi, share(melee.release));
+    if (melee.phase == body::MeleePhase::Recovery)
+        return std::lerp(-0.2f * kPi, rest, share(melee.recovery));
+    if (melee.guard)
+        return -0.6f * kPi;
+    if (hands.charge)
+        return kDrawn;
+    if (hands.object.valid())
+        return kHold;
+    return std::nullopt;
+}
+
 } // namespace
 
 bool PlayerStandIns::Prepare(const std::filesystem::path& directory, std::string& error) {
@@ -93,7 +125,8 @@ float PlayerStandIns::GestureOf(const Player& player) {
     return player.overhead ? -(0.95f - 0.7f * done) * kPi : -0.45f * kPi * std::sin(done * kPi);
 }
 
-PlayerStandIns::Stand PlayerStandIns::Read(const body::BodyState& state) {
+PlayerStandIns::Stand PlayerStandIns::Read(const body::BodyState& state,
+                                           const body::BodyProfile* arms) {
     Stand stand;
     stand.tick = state.tick;
     for (int axis = 0; axis < 3; ++axis)
@@ -104,6 +137,8 @@ PlayerStandIns::Stand PlayerStandIns::Read(const body::BodyState& state) {
     stand.pitch = glm::radians(static_cast<float>(state.pitch) / 256.0f);
     stand.crouched = state.posture == 1;
     stand.flat = state.posture == 2 || state.medium != 0;
+    if (arms)
+        stand.arm = ArmOf(state, *arms);
     return stand;
 }
 
@@ -111,7 +146,8 @@ void PlayerStandIns::Update(entt::registry& scene,
                             const body::BodyRegistry& roster,
                             const std::optional<body::BodyKey>& own,
                             float seconds,
-                            float tick_seconds) {
+                            float tick_seconds,
+                            const body::BodyProfile* arms) {
     if (!ready())
         return;
     for (auto& player : m_players)
@@ -126,7 +162,7 @@ void PlayerStandIns::Update(entt::registry& scene,
         if (found == m_players.end()) {
             Player player;
             player.key = state.key;
-            player.before = player.now = Read(state);
+            player.before = player.now = Read(state, arms);
             player.entity = scene.create();
             scene.emplace<Components::TransformComponent>(player.entity);
             scene.emplace<Components::SkinnedMeshComponent>(player.entity).meshPath = m_mesh;
@@ -135,7 +171,7 @@ void PlayerStandIns::Update(entt::registry& scene,
             found = std::prev(m_players.end());
         } else if (found->now.tick != state.tick) {
             found->before = found->now;
-            found->now = Read(state);
+            found->now = Read(state, arms);
             if (glm::distance(found->before.feet, found->now.feet) > kTeleport)
                 found->before = found->now;
             found->since_tick = 0.0f;
@@ -184,7 +220,7 @@ void PlayerStandIns::Draw(entt::registry& scene,
     Pitch(figure.pose, kLegA, swing);
     Pitch(figure.pose, kLegB, -swing);
     Pitch(figure.pose, kArmA, player.gesture_left > 0.0f ? GestureOf(player) : -swing);
-    Pitch(figure.pose, kArmB, swing);
+    Pitch(figure.pose, kArmB, now.arm.value_or(swing));
     player.gesture_left = std::max(0.0f, player.gesture_left - seconds);
     anim::ComputeJointPalette(m_skeleton, figure.pose, figure.palette);
 }

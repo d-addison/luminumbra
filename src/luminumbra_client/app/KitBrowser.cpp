@@ -1,6 +1,7 @@
 #include "app/KitBrowser.h"
 
 #include "luminumbra_common/authoring/PrefabDigest.h"
+#include "luminumbra_common/destruction/FractureSet.h"
 #include "luminumbra_common/materials/PhysicalMaterial.h"
 #include "rendering/static_scene/MaterialLibrary.h"
 
@@ -29,6 +30,14 @@ std::string Read(const fs::path& file, std::size_t limit = 16u * 1024 * 1024) {
     if (!input.read(bytes.data(), static_cast<std::streamsize>(size)) || input.peek() != EOF)
         throw std::invalid_argument("Cannot read " + file.filename().string());
     return bytes;
+}
+
+// The item origin of a prop, in part space.
+glm::dvec3 Pivot(const KitProp& prop) {
+    glm::dvec3 pivot = glm::make_vec3(prop.bench.origin.data());
+    for (std::size_t i = 0; i < prop.itemOrigin.size(); ++i)
+        pivot += prop.itemOrigin[i] * glm::make_vec3(prop.bench.axes[i].data());
+    return pivot;
 }
 
 std::span<const std::uint8_t> Bytes(const std::string& bytes) {
@@ -121,14 +130,15 @@ void MeasureKit(BrowserKit& kit, const fs::path& cache) {
     }
 }
 
-BrowserLod Receipt(const Json& index, const WorldContentKit& kit, const std::string& name) {
+// `entry` is the compiled form of the bytes `source`. `name` is the GLB of the kit it comes from.
+BrowserLod Receipt(const Json& entry,
+                   const WorldContentKit& kit,
+                   const std::string& name,
+                   const std::string& source) {
     BrowserLod result;
-    result.source = kit.glbDigests.at(name);
+    result.source = source;
     const auto slots = kit.librarySlots.find(name);
     if (slots != kit.librarySlots.end()) {
-        if (!index.contains(result.source))
-            throw std::invalid_argument("matlib.required: missing compiled LOD for " + name);
-        const auto& entry = index.at(result.source);
         if (!entry.contains("matlib") || !entry.at("matlib").is_string() ||
             !entry.contains("bindings") || !entry.at("bindings").is_string())
             throw std::invalid_argument("matlib.required: missing library receipt for " + name);
@@ -143,7 +153,6 @@ BrowserLod Receipt(const Json& index, const WorldContentKit& kit, const std::str
         }
         return result;
     }
-    const auto& entry = index.at(result.source);
     if (entry.contains("matlib") || entry.contains("bindings"))
         throw std::invalid_argument("matlib.stale: unexpected library receipt for " + name);
     result.finishes = entry.at("finishes").get<decltype(result.finishes)>();
@@ -153,6 +162,13 @@ BrowserLod Receipt(const Json& index, const WorldContentKit& kit, const std::str
         result.digest = entry.at("sha256").get<std::string>();
     }
     return result;
+}
+
+BrowserLod LodReceipt(const Json& index, const WorldContentKit& kit, const std::string& name) {
+    const auto& source = kit.glbDigests.at(name);
+    if (kit.librarySlots.contains(name) && !index.contains(source))
+        throw std::invalid_argument("matlib.required: missing compiled LOD for " + name);
+    return Receipt(index.at(source), kit, name, source);
 }
 
 using Libraries = std::map<std::string, Rendering::MaterialLibrary>;
@@ -201,6 +217,53 @@ void AdmitLibraryLod(BrowserLod& lod,
         if (!allowed.contains(draw.material.get()))
             throw std::invalid_argument("matlib.bindings: undeclared material " + draw.material_id);
     lod.libraryDraws = std::move(snapshot);
+}
+
+// The pieces of every part that breaks. A cache from before pieces were compiled has none.
+void AdmitFragments(BrowserKit& kit,
+                    const Json& index,
+                    const fs::path& cache,
+                    const fs::path& registry,
+                    Libraries& libraries) {
+    for (const auto& [id, part] : kit.manifest.parts) {
+        if (!part.prop || !part.prop->fractureSet)
+            continue;
+        const auto& name = part.prop->fractureGlb;
+        const auto compiled = index.find(kit.manifest.glbDigests.at(name) + "/fragments");
+        if (compiled == index.end())
+            continue;
+        const auto slots = kit.manifest.librarySlots.find(name);
+        auto& pieces = kit.fragments[id];
+        for (const auto& fragment : part.prop->fractureSet->fragments) {
+            const auto& entry = compiled->at(fragment.id);
+            const auto source = entry.at("source").get<std::string>();
+            if (!Digest(source))
+                throw std::invalid_argument("Invalid fragment digest of " + name);
+            auto piece = Receipt(entry, kit.manifest, name, source);
+            if (slots != kit.manifest.librarySlots.end())
+                AdmitLibraryLod(piece, slots->second, part.prop, cache, registry, libraries);
+            pieces.emplace(fragment.id, std::move(piece));
+        }
+    }
+}
+
+// The compiled draws of one GLB, checked against the bytes they were compiled from.
+std::shared_ptr<const Rendering::StaticDrawSnapshot> CompiledDraws(const BrowserLod& lod,
+                                                                   const fs::path& project) {
+    if (lod.libraryDraws)
+        return lod.libraryDraws;
+    const auto path = project.u8string();
+    auto prefab =
+        Rendering::StaticPrefab::Load({path.begin(), path.end()}, lod.generation, lod.digest);
+    const auto manifest =
+        Read(project / ".luminumbra-author/generations" / lod.generation / "manifest.json");
+    const auto inputs = Json::parse(manifest).at("input_hashes");
+    if (Sha256(Bytes(manifest)) != lod.digest || inputs.at("source.glb") != lod.source ||
+        inputs.at("finishes") != Sha256(Bytes(Json(lod.finishes).dump())))
+        throw std::invalid_argument("Preview generation does not match this GLB and its finishes");
+    Rendering::StaticScene scene;
+    scene.Replace("preview", std::move(prefab), Rendering::kStaticIdentity, 0);
+    return scene.Snapshot();
 }
 
 Rendering::StaticBounds Bounds(const Rendering::StaticDrawSnapshot& snapshot) {
@@ -305,7 +368,7 @@ void KitBrowser::Load(const fs::path& library,
                     auto [it, inserted] = kit.lods.try_emplace(name);
                     auto& lod = it->second;
                     if (inserted)
-                        lod = Receipt(index, kit.manifest, name);
+                        lod = LodReceipt(index, kit.manifest, name);
                     if (slots != kit.manifest.librarySlots.end())
                         AdmitLibraryLod(lod, slots->second, part.prop, cache, registry, libraries);
                 } catch (const std::exception& error) {
@@ -315,6 +378,7 @@ void KitBrowser::Load(const fs::path& library,
                 }
             }
         }
+        AdmitFragments(kit, index, cache, registry, libraries);
         next.emplace(key, std::move(kit));
     }
     Clear();
@@ -334,23 +398,7 @@ KitBrowser::LoadLod(const std::string& key, const std::string& part, std::size_t
     const auto& lod = kit.lods.at(name);
     if (!lod.unsupported.empty())
         throw std::invalid_argument(lod.unsupported);
-    auto candidate = lod.libraryDraws;
-    if (!candidate) {
-        const auto path = project.u8string();
-        auto prefab =
-            Rendering::StaticPrefab::Load({path.begin(), path.end()}, lod.generation, lod.digest);
-        const auto manifest =
-            Read(project / ".luminumbra-author/generations" / lod.generation / "manifest.json");
-        const auto inputs = Json::parse(manifest).at("input_hashes");
-        if (Sha256(Bytes(manifest)) != lod.digest || inputs.at("source.glb") != lod.source ||
-            inputs.at("finishes") != Sha256(Bytes(Json(lod.finishes).dump())))
-            throw std::invalid_argument(
-                "Preview generation does not match this GLB and its finishes");
-
-        Rendering::StaticScene scene;
-        scene.Replace("preview", std::move(prefab), Rendering::kStaticIdentity, 0);
-        candidate = scene.Snapshot();
-    }
+    auto candidate = CompiledDraws(lod, project);
     if ((entry.held && entry.hero) || level != 0) {
         auto tagged = std::make_shared<Rendering::StaticDrawSnapshot>(*candidate);
         for (auto& draw : tagged->draws) {
@@ -362,6 +410,46 @@ KitBrowser::LoadLod(const std::string& key, const std::string& part, std::size_t
         candidate = std::move(tagged);
     }
     return candidate;
+}
+
+std::optional<KitPlacement>
+KitBrowser::Part(const std::string& key, const std::string& part, const std::string& pin) const {
+    if (const auto refusal = residency.diagnostics.find(key);
+        refusal != residency.diagnostics.end())
+        throw std::invalid_argument(refusal->second);
+    const auto kit = kits.find(key);
+    if (kit == kits.end() || kit->second.pin != pin)
+        return std::nullopt;
+    const auto entry = kit->second.manifest.parts.find(part);
+    if (entry == kit->second.manifest.parts.end())
+        return std::nullopt;
+    const auto& known = entry->second.prop;
+    if (!known)
+        return std::nullopt;
+    const auto& prop = *known;
+    // The preview places with this seed too.
+    return KitPlacement{
+        key,
+        kit->second.manifest.kitId,
+        part,
+        pin,
+        Pivot(prop),
+        Rendering::PlaceStaticDraws(
+            *LoadLod(key, part, 0), "placed", Rendering::kStaticIdentity, 1, {prop.variation, 0}),
+        prop.materialId};
+}
+
+std::shared_ptr<const Rendering::StaticDrawSnapshot> KitBrowser::LoadFragment(
+    const std::string& key, const std::string& part, const std::string& fragment) const {
+    const auto refusal = residency.diagnostics.find(key);
+    if (refusal != residency.diagnostics.end())
+        throw std::invalid_argument(refusal->second);
+    const auto& kit = kits.at(key);
+    const auto pieces = kit.fragments.find(part);
+    if (pieces == kit.fragments.end())
+        return nullptr;
+    const auto& piece = pieces->second.at(fragment);
+    return piece.unsupported.empty() ? CompiledDraws(piece, project) : nullptr;
 }
 
 void KitBrowser::Select(const std::string& key,
@@ -381,10 +469,7 @@ void KitBrowser::Select(const std::string& key,
     if (entry.prop.has_value()) {
         const auto& prop = *entry.prop;
         appearance = {prop.variation, seed};
-        pivot = glm::make_vec3(prop.bench.origin.data());
-        for (std::size_t i = 0; i < prop.itemOrigin.size(); ++i) {
-            pivot += prop.itemOrigin[i] * glm::make_vec3(prop.bench.axes[i].data());
-        }
+        pivot = Pivot(prop);
     }
     selectedKit = key;
     selectedPart = part;

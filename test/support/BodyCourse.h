@@ -57,6 +57,7 @@ CompilePolicy(std::string_view preset, std::string_view restriction = {}) {
         throw std::runtime_error(error);
     if (preset == "balanced")
         return shipped;
+    // The arms of the shipped policy need the hands and strikes in the profile below.
     auto policy = std::make_shared<BipedPolicy>(*shipped);
     const auto pin = Sha256Hex("body-course/generated-biped/1");
     const std::string json =
@@ -64,7 +65,7 @@ CompilePolicy(std::string_view preset, std::string_view restriction = {}) {
 "rig":{"plan":"biped","authority":")" +
         pin + R"("},
 "physical":{"mass_g":80000,"media":["ground","water"],"materials":[1]},
-"capabilities":["biped_gait","swim"],
+"capabilities":["biped_gait","swim","item_use"],
 "features":[{"id":"motion.)" +
         std::string(preset) +
         R"(","module":42,"api":{"major":1,"minor":0},
@@ -77,7 +78,14 @@ CompilePolicy(std::string_view preset, std::string_view restriction = {}) {
 {"id":"ground.jump","module":9,"api":{"major":1,"minor":0},"phase":"action",
 "verbs":["core.jump"],"cost":400},
 {"id":"buoyancy","module":10,"api":{"major":1,"minor":0},"phase":"motion",
-"writes":["additive"],"queries":1,"optional":true}]})";
+"writes":["additive"],"queries":1,"optional":true},
+{"id":"hands","module":19,"api":{"major":1,"minor":0},"phase":"constraint",
+"state":{"schema":1,"bytes":28},"queries":16,"events":1,"sockets":["grip"],
+"capabilities":["item_use"],"writes":["constraint"],
+"verbs":["handling.grab","handling.throw","module"]},
+{"id":"melee","module":63,"api":{"major":1,"minor":0},"phase":"action",
+"state":{"schema":1,"bytes":274},"queries":16,"events":16,
+"writes":["constraint","cost"],"verbs":["handling.melee","handling.guard","module"]}]})";
     ProfileInputs inputs;
     inputs.rig = &policy->rig;
     inputs.rig_authority = pin;

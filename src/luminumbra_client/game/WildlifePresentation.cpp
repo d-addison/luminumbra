@@ -37,6 +37,10 @@ constexpr float kPositionSmoothing = 0.05f;
 constexpr float kTeleportDistance = 3.0f;
 constexpr float kTurnRate = 6.0f; // radians per second
 constexpr float kFallSeconds = 0.6f;
+constexpr float kFlightYawRate = 4.0f;      // radians per second a flyer turns to its heading
+constexpr float kAttitudeSmoothing = 0.25f; // seconds to ease banking and pitch
+constexpr float kGravity = 9.81f;           // m/s^2, for the bank of a coordinated turn
+constexpr float kMinPitchSpeed = 0.5f;      // m/s, keeps a hover from pitching straight up
 
 // Distant animals advance by whole steps with no body, so they are not drawn.
 bool IsDistant(const entt::registry& registry, entt::entity entity) {
@@ -77,9 +81,36 @@ void TrackMovement(WildlifeMotion& motion, const C::TransformComponent& transfor
         (transform.position - motion.drawn_position) * (1.0f - std::exp(-dt / kPositionSmoothing));
 }
 
+// Faces a flyer along its heading and leans it: into a turn by the centripetal pull it feels, and
+// nose up or down with its climb, within what its species can do. The lean eases out on landing.
+void TrackFlight(WildlifeMotion& motion, const C::CreatureFlightComponent* flight, float dt) {
+    motion.airborne = C::CreatureIsAirborne(flight);
+    float bank = 0.0f;
+    float pitch = 0.0f;
+    if (motion.airborne && dt > 0.0f) {
+        const float before = motion.yaw;
+        const float want = std::atan2(flight->heading_x, flight->heading_z);
+        const float turn = std::remainder(want - motion.yaw, glm::two_pi<float>());
+        motion.yaw += std::clamp(turn, -kFlightYawRate * dt, kFlightYawRate * dt);
+        const float yaw_rate = std::remainder(motion.yaw - before, glm::two_pi<float>()) / dt;
+        const float speed = glm::length(motion.velocity);
+        // Facing +Z with +Y up, a positive yaw turns to the animal's left, which a roll about +Z
+        // would lift: bank the other way. A positive pitch about +X tips the nose down.
+        bank = std::clamp(
+            -std::atan(yaw_rate * speed / kGravity), -motion.look->max_bank, motion.look->max_bank);
+        pitch = std::clamp(-std::atan2(flight->vertical_speed, std::max(speed, kMinPitchSpeed)),
+                           -motion.look->max_pitch,
+                           motion.look->max_pitch);
+    }
+    const float ease = 1.0f - std::exp(-dt / kAttitudeSmoothing);
+    motion.bank += (bank - motion.bank) * ease;
+    motion.pitch += (pitch - motion.pitch) * ease;
+}
+
 void UpdateGait(WildlifeMotion& motion, float scale, float dt) {
     const float speed = glm::length(motion.velocity);
-    motion.walking = speed > (motion.walking ? kWalkStopSpeed : kWalkStartSpeed);
+    motion.walking =
+        !motion.airborne && speed > (motion.walking ? kWalkStopSpeed : kWalkStartSpeed);
     motion.walk_weight =
         Approach(motion.walk_weight, motion.walking ? 1.0f : 0.0f, dt / kClipBlendSeconds);
     if (motion.walking) {
@@ -165,6 +196,15 @@ Mat4 DrawOffset(const WildlifeMotion& motion, const C::TransformComponent& trans
                                 look.half_width * scale.x * (tipped - 2.0f * sink),
                                 0.0f));
     drawn = glm::rotate(drawn, roll, Vec3(0.0f, 0.0f, 1.0f));
+    if (motion.bank != 0.0f || motion.pitch != 0.0f) {
+        // Lean about the middle of the body, so a banking flyer does not swing its wing tips
+        // through the ground nor shift its centre.
+        const Vec3 middle(0.0f, look.centre_height * scale.y, 0.0f);
+        drawn = glm::translate(drawn, middle);
+        drawn = glm::rotate(drawn, motion.pitch, Vec3(1.0f, 0.0f, 0.0f));
+        drawn = glm::rotate(drawn, motion.bank, Vec3(0.0f, 0.0f, 1.0f));
+        drawn = glm::translate(drawn, -middle);
+    }
     return glm::mat4_cast(glm::inverse(transform.rotation)) * glm::scale(drawn, look.scale);
 }
 
@@ -202,10 +242,18 @@ bool LoadWildlife(const std::filesystem::path& root,
                   WildlifeLibrary& library,
                   std::vector<std::string>& errors) {
     std::vector<WildlifeKind> kinds;
-    for (const auto& kind : species.all())
-        kinds.push_back({kind.species_id(),
-                         kind.id,
-                         Vec3(kind.base_color[0], kind.base_color[1], kind.base_color[2])});
+    constexpr float kRadiansPerDegree = glm::pi<float>() / 180.0f;
+    for (const auto& kind : species.all()) {
+        WildlifeKind entry{kind.species_id(),
+                           kind.id,
+                           Vec3(kind.base_color[0], kind.base_color[1], kind.base_color[2])};
+        if (kind.flight) {
+            entry.can_fly = true;
+            entry.max_bank = kind.flight->max_bank_deg * kRadiansPerDegree;
+            entry.max_pitch = kind.flight->max_pitch_deg * kRadiansPerDegree;
+        }
+        kinds.push_back(std::move(entry));
+    }
     return library.Load(root, kinds, errors);
 }
 
@@ -335,6 +383,8 @@ std::size_t UpdateWildlifePresentation(entt::registry& registry,
                 continue;
             }
             motion.fallen = Approach(motion.fallen, 1.0f, dt / kFallSeconds);
+            motion.airborne = false; // a carcass lies where it fell
+            motion.bank = motion.pitch = 0.0f;
             if (decay && decay->decay_duration > 0) {
                 // Sink into the ground over the second half of decomposition.
                 const float progress = static_cast<float>(decay->decay_ticks) /
@@ -348,6 +398,7 @@ std::size_t UpdateWildlifePresentation(entt::registry& registry,
                 return static_cast<float>(motion.walk_time) / walk;
             };
             const float from = phase();
+            TrackFlight(motion, registry.try_get<C::CreatureFlightComponent>(entity), dt);
             UpdateGait(motion, transform.scale.y, dt);
             if (contacts && motion.walking && dt > 0.0f)
                 AddContacts(entity, motion, transform.scale, from, phase(), *contacts);
@@ -401,7 +452,11 @@ std::vector<Audio::AnimalHeard> AnimalsHeard(const entt::registry& registry,
             // The middle of the standing body is close to its hips.
             .hip_height_m =
                 transform.scale.y * (look ? look->centre_height * look->scale.y : kUnmodelledHipM)};
-        if (look && look->flies)
+        // Wings only while it is in the air: a flyer on the ground walks and hops like the rest.
+        const auto* flight = registry.try_get<C::CreatureFlightComponent>(entity);
+        if (look && look->flies && (!flight || C::CreatureIsAirborne(flight)))
+            animal.movement = Movement::Wings;
+        else if (look && look->can_fly && C::CreatureIsAirborne(flight))
             animal.movement = Movement::Wings;
         else if (motion && look && !look->feet.empty())
             animal.movement = Movement::DrawnFeet;

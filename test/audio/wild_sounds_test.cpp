@@ -58,8 +58,12 @@ TEST(WildSounds, StormCavesWaterAndBareGroundAreSilent) {
     place.weather.wind_mps = {18.0f, 0.0f};
     EXPECT_TRUE(WildlifeSounds(place).empty());
     place = dawn;
-    place.underground = true;
+    place.openness = 0.0f;
     EXPECT_TRUE(WildlifeSounds(place).empty());
+    // On the way in they grow duller first, and none of them is gone at once.
+    place.openness = 0.4f;
+    ASSERT_FALSE(WildlifeSounds(place).empty());
+    EXPECT_NEAR(WildlifeSounds(place)[0].state.parameters[3], 0.5f, 0.01f);
     place = dawn;
     place.underwater = true;
     EXPECT_TRUE(WildlifeSounds(place).empty());
@@ -152,6 +156,21 @@ TEST(PropIslandSounds, AFallingCrateStrikesTheFloorOnce) {
     EXPECT_EQ(materials, (std::set<std::string>{"stone", "wood"}));
     EXPECT_EQ(ids.size(), 2u);
     EXPECT_TRUE(props.Drags().empty());
+}
+
+TEST(PropIslandSounds, ABoulderSoundsLikeItself) {
+    auto scene = Yard();
+    scene.floor_material_id = "soil";
+    scene.obstacles.emplace_back().material_id = "stone";
+    auto touch = Touch(0, 7, true);
+    for (auto& contact : touch.contacts)
+        contact.first_solid = 1;
+    PropIslandSounds props;
+    std::set<std::string> materials;
+    for (const auto& sound :
+         props.Step(scene, touch, {}, All({0.0f, -4.0f, 0.0f}), All(glm::vec3(0.0f))))
+        materials.insert(std::string(sound.material));
+    EXPECT_EQ(materials, (std::set<std::string>{"stone", "wood"}));
 }
 
 TEST(PropIslandSounds, RestingIsSilentAndDraggingLasts) {

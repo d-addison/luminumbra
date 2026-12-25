@@ -1,7 +1,13 @@
+#include "../game/ThrownItems.h"
 #include "BodyNeeds.h"
 #include "GameSession.h"
 #include "Hearths.h"
 #include "LivingDanger.h"
+#include "LooseProps.h"
+
+#include <memory>
+#include <string>
+#include <utility>
 
 namespace Luminumbra::world {
 
@@ -9,18 +15,35 @@ struct GameSession::PlayModules {
     Hearths hearths;
     LivingDanger danger;
     BodyNeedsModule needs{hearths, danger};
+    ThrownItems thrown;
+    LooseProps props;
 };
 
 bool GameSession::RegisterPlayModules(std::string& error) {
+    return RegisterPlayModules(error, nullptr);
+}
+
+bool GameSession::RegisterPlayModules(std::string& error, World::PropKinds prop_kinds) {
     if (m_playModules) {
         error = "The play modules are already registered";
         return false;
     }
     // Kept after a refusal: a part that joined still refers to it.
     m_playModules = std::make_shared<PlayModules>();
+    m_playModules->props.SetKinds(std::move(prop_kinds));
     return m_playModules->hearths.Register(*this, error) &&
            m_playModules->danger.Register(*this, error) &&
-           m_playModules->needs.Register(*this, error);
+           m_playModules->needs.Register(*this, error) &&
+           m_playModules->thrown.Register(*this, error) &&
+           m_playModules->props.Register(*this, error);
+}
+
+ThrownItems* GameSession::Thrown() const {
+    return m_playModules ? &m_playModules->thrown : nullptr;
+}
+
+LooseProps* GameSession::Props() const {
+    return m_playModules ? &m_playModules->props : nullptr;
 }
 
 std::span<const Hearth> GameSession::PlacedHearths() const {
