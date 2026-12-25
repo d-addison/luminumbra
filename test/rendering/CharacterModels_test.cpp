@@ -4,9 +4,9 @@
 #include "../support/OptionalValue.h"
 #include "../support/UniqueTempPath.h"
 #include "game/CharacterModels.h"
-#include "game/CharacterPreview.h"
 #include "game/CharacterMotion.h"
 #include "game/CharacterPack.h"
+#include "game/CharacterPreview.h"
 #include "game/OwnBody.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/game/RaceBodies.h"
@@ -790,7 +790,8 @@ TEST(CharacterPreviewTest, TheFigureTurnsByItselfAndADragTurnsItByHand) {
     EXPECT_NEAR(spin.yaw(), PreviewSpin::kRadiansPerSecond, 1e-5f);
     spin.Drag(100.0f);
     const float dragged = spin.yaw();
-    EXPECT_NEAR(dragged, PreviewSpin::kRadiansPerSecond + 100.0f * PreviewSpin::kRadiansPerPixel, 1e-4f);
+    EXPECT_NEAR(
+        dragged, PreviewSpin::kRadiansPerSecond + 100.0f * PreviewSpin::kRadiansPerPixel, 1e-4f);
     EXPECT_TRUE(spin.resting());
     spin.Advance(1.0f);
     EXPECT_FLOAT_EQ(spin.yaw(), dragged) << "the slow turn waits while the hand has it";
@@ -823,7 +824,9 @@ TEST(CharacterPreviewTest, TheFigureFillsTheSameShareOfThePictureInAnyFrame) {
 }
 
 TEST(CharacterPreviewTest, TheCameraLooksAlongTheDirectionAskedAndTheFigureFacesIt) {
-    for (const glm::vec3 front : {glm::vec3(0, 0, 1), glm::vec3(1, 0, 0), glm::vec3(0, 0, -1),
+    for (const glm::vec3 front : {glm::vec3(0, 0, 1),
+                                  glm::vec3(1, 0, 0),
+                                  glm::vec3(0, 0, -1),
                                   glm::normalize(glm::vec3(1, 0, 1))}) {
         const auto shot = ShootFigure({0.0f, 0.0f, 0.0f}, front, 1.6f, 1080);
         const float yaw = glm::radians(shot.yaw_degrees);
@@ -836,7 +839,8 @@ TEST(CharacterPreviewTest, TheCameraLooksAlongTheDirectionAskedAndTheFigureFaces
                   0.999f);
         const glm::quat turn = glm::angleAxis(shot.facing, glm::vec3(0.0f, 1.0f, 0.0f));
         const glm::vec3 faces = turn * glm::vec3(0.0f, 0.0f, 1.0f);
-        EXPECT_NEAR(glm::dot(faces, front), -1.0f, 1e-5f) << "the front of the figure to the camera";
+        EXPECT_NEAR(glm::dot(faces, front), -1.0f, 1e-5f)
+            << "the front of the figure to the camera";
     }
 }
 
@@ -913,6 +917,6 @@ TEST(CharacterPreviewTest, TheFigureIsAsTallAsItsRaceAndTheDefaultWhenTheRaceIsU
                 1.0f,
                 1e-5f);
     preview.Drag(100.0f);
-    EXPECT_LT(glm::dot(preview.Rotation({0, 0, 1}) * glm::vec3(0, 0, 1), glm::vec3(0, 0, -1)),
-              0.9f) << "a drag turns the figure away from the camera";
+    EXPECT_LT(glm::dot(preview.Rotation({0, 0, 1}) * glm::vec3(0, 0, 1), glm::vec3(0, 0, -1)), 0.9f)
+        << "a drag turns the figure away from the camera";
 }

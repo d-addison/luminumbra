@@ -785,10 +785,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 26442,
+      "bytes": 26600,
       "license": "MIT",
       "path": "data/ui/game_theme.rcss",
-      "sha256": "c8bfc3732f8dfce76d26391390a3d11f35981e88520c9092810899ced7f94697",
+      "sha256": "93818b9cd97c0b0e7884b23ac0ffb1c938150788bd9cc65a0b2fa31fe252cce2",
       "source": "Luminumbra first-party runtime data"
     },
     {
