@@ -30,9 +30,13 @@ std::atomic<bool>& RefuseLongString() {
     return refuse;
 }
 
-void* TestAllocate(std::size_t size) {
+void* TestAllocateNoThrow(std::size_t size) noexcept {
     const bool refused = size > 16384 && size < 16500 && RefuseLongString().load();
-    void* block = refused ? nullptr : std::malloc(size == 0 ? 1 : size);
+    return refused ? nullptr : std::malloc(size == 0 ? 1 : size);
+}
+
+void* TestAllocate(std::size_t size) {
+    void* block = TestAllocateNoThrow(size);
     if (block == nullptr) {
         throw std::bad_alloc();
     }
@@ -40,11 +44,20 @@ void* TestAllocate(std::size_t size) {
 }
 } // namespace
 
+// Every unaligned form is replaced: the library's nothrow new (used by std::stable_sort) must not
+// pair with our free. The aligned forms stay entirely the library's.
+
 void* operator new(std::size_t size) {
     return TestAllocate(size);
 }
 void* operator new[](std::size_t size) {
     return TestAllocate(size);
+}
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
+    return TestAllocateNoThrow(size);
+}
+void* operator new[](std::size_t size, const std::nothrow_t&) noexcept {
+    return TestAllocateNoThrow(size);
 }
 void operator delete(void* block) noexcept {
     std::free(block);
@@ -56,6 +69,12 @@ void operator delete(void* block, std::size_t) noexcept {
     std::free(block);
 }
 void operator delete[](void* block, std::size_t) noexcept {
+    std::free(block);
+}
+void operator delete(void* block, const std::nothrow_t&) noexcept {
+    std::free(block);
+}
+void operator delete[](void* block, const std::nothrow_t&) noexcept {
     std::free(block);
 }
 
