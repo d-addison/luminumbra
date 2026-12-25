@@ -1335,4 +1335,55 @@ TEST(KitRocks, EveryProxyShapeBecomesASolid) {
     }
 }
 
+// A session host with seed 1337 trapped on a 1 mm sliver: it passed the degeneracy test on its
+// exact corners, and was flat in the quantized ones that Jolt collides with.
+TEST(TerrainShape, DropsASliverThatIsFlatOnceQuantizedAndKeepsThinGround) {
+    const auto jolt = Luminumbra::Systems::acquire_jolt_runtime_lease();
+    const auto facet = [](std::array<std::array<std::uint16_t, 3>, 3> millimetres) {
+        body::TerrainFacet result;
+        result.y = -10;
+        result.vertices = millimetres;
+        return result;
+    };
+    auto layers = std::make_shared<body::TerrainLayers>();
+    // Cell (5, 5): a metre long and 2 mm wide, and 1 mm by 2 mm. Cell (3, 15): the sliver.
+    layers->facets = {facet({{{0, 0, 0}, {1000, 0, 0}, {0, 0, 2}}}),
+                      facet({{{0, 0, 500}, {1, 0, 500}, {0, 0, 502}}}),
+                      facet({{{0, 0, 999}, {1, 0, 1000}, {0, 0, 1000}}})};
+    constexpr std::size_t thin_cell = 5 * 16 + 5;
+    constexpr std::size_t sliver_cell = 15 * 16 + 3;
+    layers->replaced.set(thin_cell);
+    layers->replaced.set(sliver_cell);
+    for (std::size_t cell = 0; cell < layers->offsets.size(); ++cell)
+        layers->offsets[cell] = cell <= thin_cell ? 0 : cell <= sliver_cell ? 2 : 3;
+    body::ViewColumn column;
+    column.heights.fill(0);
+    column.layers = layers;
+    const auto shape = PhysicsSystem::build_terrain_shape(column);
+    ASSERT_FALSE(shape.HasError());
+
+    JPH::Shape::GetTrianglesContext context;
+    shape.Get()->GetTrianglesStart(context,
+                                   JPH::AABox::sBiggest(),
+                                   shape.Get()->GetCenterOfMass(),
+                                   JPH::Quat::sIdentity(),
+                                   JPH::Vec3::sReplicate(1.0f));
+    std::array<JPH::Float3, 3 * JPH::Shape::cGetTrianglesMinTrianglesRequested> corners;
+    int ground = 0;
+    int below = 0;
+    while (const int count = shape.Get()->GetTrianglesNext(
+               context, JPH::Shape::cGetTrianglesMinTrianglesRequested, corners.data())) {
+        for (std::size_t t = 0; t < static_cast<std::size_t>(count); ++t) {
+            const JPH::Vec3 a(corners[3 * t]);
+            const JPH::Vec3 b(corners[3 * t + 1]);
+            const JPH::Vec3 c(corners[3 * t + 2]);
+            // Jolt's own threshold for a face normal.
+            EXPECT_FALSE((b - a).Cross(c - a).IsNearZero());
+            ++(a.GetY() < -5.0f ? below : ground);
+        }
+    }
+    EXPECT_EQ(ground, 2 * (256 - 2));
+    EXPECT_EQ(below, 2);
+}
+
 } // namespace
