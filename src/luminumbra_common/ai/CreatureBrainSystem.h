@@ -614,7 +614,9 @@ inline CreatureBrainStats RunCreatureBrainSystemOnTick(
             // integrates the wish velocity against the terrain (gravity/collision/slopes);
             // the physics bridge reads the resolved position back. Otherwise — the pure,
             // unit-tested path — integrate X/Z directly here (terrain-independent).
-            if (!body_input && !reg.all_of<Comp::CreaturePhysicsComponent>(e)) {
+            // An airborne flyer is moved by the flight step instead (CreatureFlight.h).
+            if (!body_input && !reg.all_of<Comp::CreaturePhysicsComponent>(e) &&
+                !Comp::CreatureIsAirborne(reg.try_get<Comp::CreatureFlightComponent>(e))) {
                 auto proposed = tf.position;
                 proposed.x += cr.wish_x * dt;
                 proposed.z += cr.wish_z * dt;

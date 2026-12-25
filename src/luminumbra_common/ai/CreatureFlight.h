@@ -65,12 +65,6 @@ struct CreatureFlightStats {
 [[nodiscard]] float FlightHeightAt(
     const CreatureFlightParams& params, const FlightTerrain& terrain, float agl, float x, float z);
 
-[[nodiscard]] inline bool
-CreatureIsAirborne(const ::Luminumbra::Components::CreatureFlightComponent* flight) {
-    return flight != nullptr &&
-           flight->mode != ::Luminumbra::Components::CreatureFlightMode::Grounded;
-}
-
 // Advances every flying-capable, admitted creature by one fixed tick. `move` places the creature
 // (region ownership, population and roaming rules); when it refuses, the flyer turns instead.
 CreatureFlightStats RunCreatureFlightOnTick(

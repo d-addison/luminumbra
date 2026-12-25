@@ -97,6 +97,11 @@ struct CreatureFlightComponent {
     bool site_valid = false;    // Landing: anchor is a checked site
 };
 
+// True while a flyer is off the ground; null (no flight state) means grounded.
+[[nodiscard]] inline bool CreatureIsAirborne(const CreatureFlightComponent* flight) {
+    return flight != nullptr && flight->mode != CreatureFlightMode::Grounded;
+}
+
 // Stable 16-bit creature SPECIES id derived from a species name string (FNV-1a folded
 // to 16 bits) — the same scheme foliage uses (foliage::SpeciesId16), kept here as a
 // dependency-light free function so the spawn sites and the species registry agree on the key.
