@@ -185,7 +185,12 @@ bool ItemCatalogue::parse(std::string_view bytes, ItemCatalogue& out, std::strin
         ItemCatalogue candidate;
         std::string previous;
         for (const auto& entry : document.at("items")) {
-            if (!entry.is_object() || entry.size() != (entry.contains("render") ? 6u : 5u))
+            if (!entry.is_object())
+                throw std::invalid_argument("invalid item keys");
+            std::size_t keys = 5;
+            for (const char* optional : {"render", "sound", "fallback", "food_milli"})
+                keys += entry.contains(optional) ? 1 : 0;
+            if (entry.size() != keys)
                 throw std::invalid_argument("invalid item keys");
             ItemDefinition item;
             item.id = entry.at("id").get<std::string>();
@@ -210,6 +215,21 @@ bool ItemCatalogue::parse(std::string_view bytes, ItemCatalogue& out, std::strin
                         "malformed render model_id, expected a kit part as <kit key>:<part id>");
                 item.render = std::move(reference);
             }
+            if (entry.contains("sound")) {
+                item.sound = entry.at("sound").get<std::string>();
+                if (!PartValid(item.sound))
+                    throw std::invalid_argument("invalid item sound material");
+            }
+            if (entry.contains("fallback")) {
+                item.fallback = entry.at("fallback").get<std::string>();
+                if (!PartValid(item.fallback))
+                    throw std::invalid_argument("invalid item fallback look");
+            }
+            if (entry.contains("food_milli")) {
+                item.food_milli = U32(entry.at("food_milli"));
+                if (item.food_milli == 0 || item.food_milli > kMaxFoodMilli)
+                    throw std::invalid_argument("item food_milli is outside 1..1000");
+            }
             item.container_id = ContainerItemId(item);
             if (!candidate.m_containerTraits.Add(
                     item.container_id,
@@ -219,6 +239,10 @@ bool ItemCatalogue::parse(std::string_view bytes, ItemCatalogue& out, std::strin
             candidate.m_types.emplace(item.type, item.id);
             candidate.m_items.emplace(item.id, std::move(item));
         }
+        candidate.m_digest = 14695981039346656037ull;
+        for (const char byte : bytes)
+            candidate.m_digest =
+                (candidate.m_digest ^ static_cast<unsigned char>(byte)) * 1099511628211ull;
         out = std::move(candidate);
         error.clear();
         return true;
@@ -248,6 +272,18 @@ bool ItemCatalogue::load(const std::filesystem::path& path,
         error = std::string("Item catalogue: ") + exception.what();
         return false;
     }
+}
+
+std::shared_ptr<const ItemCatalogue> ItemCatalogue::Installed(const std::filesystem::path& root,
+                                                              std::string& error) {
+    error.clear();
+    std::error_code missing;
+    if (!std::filesystem::exists(root / kRelativePath, missing))
+        return {};
+    ItemCatalogue items;
+    if (!load(root / kRelativePath, items, error))
+        return {};
+    return std::make_shared<const ItemCatalogue>(std::move(items));
 }
 
 const ItemDefinition* ItemCatalogue::FindByName(std::string_view name) const {

@@ -1262,6 +1262,14 @@ public:
     // With the loose props of the installed kits. Without kinds a world has none.
     [[nodiscard]] bool RegisterPlayModules(std::string& error,
                                            std::shared_ptr<const World::PropCatalog> prop_kinds);
+    // What the things of this world weigh, sound like and are good for. Set it before a world
+    // opens, the same in every world of a session. Without it nothing gives items.
+    void SetItems(std::shared_ptr<const luminumbra::game::ItemCatalogue> items) {
+        m_items = std::move(items);
+    }
+    [[nodiscard]] const luminumbra::game::ItemCatalogue* Items() const {
+        return m_items.get();
+    }
     // The fires of this world, by ascending id. Empty without the play modules.
     [[nodiscard]] std::span<const Hearth> PlacedHearths() const;
     // What players have thrown and still flies. Null without the play modules.
@@ -1348,6 +1356,7 @@ private:
     struct SimulationSchedule;
     struct PlayModules;
     const AuthorityProfileOptions m_authorityProfile;
+    std::shared_ptr<const luminumbra::game::ItemCatalogue> m_items;
     std::shared_ptr<PlayModules> m_playModules; // the schedule calls into it
     std::unique_ptr<SimulationSchedule> m_simulationSchedule;
     Commands::Registry m_simulationCommands;

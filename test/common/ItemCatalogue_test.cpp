@@ -8,10 +8,12 @@
 #include <fstream>
 #include <gtest/gtest.h>
 #include <iterator>
+#include <map>
 #include <nlohmann/json.hpp>
 #include <set>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -70,6 +72,69 @@ TEST(ItemCatalogueTest, EveryShippedItemHasUniqueValidContainerTraits) {
     std::ifstream input(path, std::ios::binary);
     const auto document = Json::parse(input);
     CheckContainerTraits(document.at("items"), catalogue);
+}
+TEST(ItemCatalogueTest, ShippedItemsHaveASoundAFallbackAndTheAgreedFood) {
+    std::string error;
+    const auto root = Luminumbra::Filesystem::PathFromUtf8(LUMINUMBRA_SOURCE_ROOT);
+    const auto items = ItemCatalogue::Installed(root, error);
+    ASSERT_NE(items, nullptr) << error;
+    std::ifstream input(root / "data/common/physical_materials.json", std::ios::binary);
+    std::set<std::string> materials;
+    for (const auto& material : Json::parse(input).at("materials"))
+        materials.insert(material.at("id").get<std::string>());
+    for (const auto& [type, name] : items->Types()) {
+        const auto* item = items->FindByType(type);
+        ASSERT_NE(item, nullptr);
+        EXPECT_TRUE(materials.contains(item->sound)) << name << " " << item->sound;
+        EXPECT_FALSE(item->fallback.empty()) << name;
+        EXPECT_GT(item->mass_g, 0u) << name;
+    }
+    const std::map<std::string, std::uint32_t> food{{"berries", 120},
+                                                    {"cooked-fish", 400},
+                                                    {"farming-seed", 0},
+                                                    {"garden-greens", 250},
+                                                    {"log", 0},
+                                                    {"raw-fish", 80},
+                                                    {"stone", 0},
+                                                    {"wild-root", 200}};
+    for (const auto& [name, amount] : food) {
+        const auto* item = items->FindByName(name);
+        ASSERT_NE(item, nullptr) << name;
+        EXPECT_EQ(item->food_milli, amount) << name;
+    }
+    EXPECT_NE(items->Digest(), 0u);
+}
+TEST(ItemCatalogueTest, SoundFallbackAndFoodAreOptionalAndStrict) {
+    ItemCatalogue catalogue;
+    std::string error;
+    auto document = CatalogueDocument();
+    ASSERT_TRUE(ItemCatalogue::parse(Bytes(document), catalogue, error)) << error;
+    const auto plain = catalogue.Digest();
+    document["items"][0]["sound"] = "wood_dry";
+    document["items"][0]["fallback"] = "seeds";
+    document["items"][0]["food_milli"] = 1000;
+    ASSERT_TRUE(ItemCatalogue::parse(Bytes(document), catalogue, error)) << error;
+    EXPECT_NE(catalogue.Digest(), plain);
+    const auto* seed = catalogue.FindByName("farming-seed");
+    ASSERT_NE(seed, nullptr);
+    EXPECT_EQ(seed->sound, "wood_dry");
+    EXPECT_EQ(seed->fallback, "seeds");
+    EXPECT_EQ(seed->food_milli, 1000u);
+    const std::vector<std::pair<const char*, Json>> refused{{"sound", ""},
+                                                            {"sound", "Wood dry"},
+                                                            {"sound", 4},
+                                                            {"fallback", "../box"},
+                                                            {"food_milli", 0},
+                                                            {"food_milli", 1001},
+                                                            {"food_milli", 0.5},
+                                                            {"edible", 1}};
+    for (const auto& [key, value] : refused) {
+        auto bad = document;
+        bad["items"][0][key] = value;
+        EXPECT_FALSE(ItemCatalogue::parse(Bytes(bad), catalogue, error)) << bad.dump();
+    }
+    EXPECT_FALSE(ItemCatalogue::Installed("no-such-root", error));
+    EXPECT_TRUE(error.empty());
 }
 TEST(ItemCatalogueTest, ContainerIdsCoverDigitPrefixesHyphensAndMaximumLength) {
     auto document = CatalogueDocument();

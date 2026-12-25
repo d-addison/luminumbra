@@ -3130,6 +3130,9 @@ int main(int argc, char* argv[]) {
         }
         if (std::string package_error;
             !gameSession->SetGamePackage(game_package, package_error) ||
+            (gameSession->SetItems(
+                 luminumbra::game::ItemCatalogue::Installed(root_path_str, package_error)),
+             !package_error.empty()) ||
             !gameSession->RegisterPlayModules(package_error, std::move(prop_kinds)) ||
             !Luminumbra::world::LoadScriptPackages(
                 *gameSession, path_options.packages, script_packages, package_error)) {

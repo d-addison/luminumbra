@@ -27,7 +27,9 @@ struct ServerWorldRunner::SessionParts {
 
 bool ServerWorldRunner::LoadPackages() {
     // The session is new, so nothing uses an earlier set of packages.
-    if (m_session->RegisterPlayModules(m_bootError, m_propKinds) &&
+    m_session->SetItems(
+        luminumbra::game::ItemCatalogue::Installed(m_config.root_path, m_bootError));
+    if (m_bootError.empty() && m_session->RegisterPlayModules(m_bootError, m_propKinds) &&
         world::LoadScriptPackages(*m_session, m_config.packages_path, m_packages, m_bootError))
         return true;
     LUMINUMBRA_CORE_ERROR("ServerWorldRunner: {}", m_bootError);
