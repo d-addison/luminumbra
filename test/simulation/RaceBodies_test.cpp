@@ -66,9 +66,9 @@ TEST(RaceBodies, TheShippedTableGivesEachRaceItsOwnViewAndTheSameBuild) {
     EXPECT_EQ(dipsnout.eye_height_mm, 1620);
     EXPECT_FALSE(game::SameView(lowhead, dipsnout));
     // The model's eye heights for standing, crouching and crawling are data.
-    EXPECT_EQ(lowhead.stance_eye_mm, (std::array<std::int32_t, 3>{1500, 958, 337}));
+    EXPECT_EQ(lowhead.stance_eye_mm, (std::array<std::int32_t, 3>{1500, 958, 284}));
     EXPECT_EQ(game::StanceEyeMm(lowhead, 1), 958);
-    EXPECT_EQ(game::StanceEyeMm(lowhead, 2), 337);
+    EXPECT_EQ(game::StanceEyeMm(lowhead, 2), 284);
     EXPECT_FALSE(game::SameView(lowhead, game::DefaultRaceBody()));
     // Peers need no new rules for the shipped races: the simulated body is the default.
     EXPECT_TRUE(game::SameBuild(lowhead, game::DefaultRaceBody()));
@@ -76,7 +76,7 @@ TEST(RaceBodies, TheShippedTableGivesEachRaceItsOwnViewAndTheSameBuild) {
 }
 
 // Lowhead's eye sits where the model's eye is: 368 mm ahead of the root standing, 533 crouching and
-// 346 crawling, measured in the model's idle, crouch and crawl clips. Tipping the view adds
+// 357 crawling, measured in the model's idle, crouch and crawl clips. Tipping the view adds
 // nothing, so the view's centre line and the action ray part only by the eye's own offset times the
 // sine of the pitch. Red: the table still said 100 standing, with 270 added looking down.
 TEST(RaceBodies, LowheadsEyeIsTheModelsEyeInEveryStanceAndPitch) {
@@ -85,12 +85,12 @@ TEST(RaceBodies, LowheadsEyeIsTheModelsEyeInEveryStanceAndPitch) {
     ASSERT_TRUE(table.Read(SourceRoot(), errors)) << (errors.empty() ? "" : errors.front());
     const auto& lowhead = table.Find("lowhead");
     EXPECT_EQ(lowhead.view_forward_mm, 368);
-    EXPECT_EQ(lowhead.stance_forward_mm, (std::array<std::int32_t, 3>{368, 533, 346}));
+    EXPECT_EQ(lowhead.stance_forward_mm, (std::array<std::int32_t, 3>{368, 533, 357}));
     EXPECT_TRUE(lowhead.view_forward_by_pitch.empty());
     for (const float pitch : {40.0f, 0.0f, -22.5f, -45.0f, -90.0f, -120.0f})
         EXPECT_FLOAT_EQ(game::ViewForwardMm(lowhead, pitch), 368.0f) << pitch;
     EXPECT_FLOAT_EQ(game::ViewForwardMm(lowhead, 0.0f, 1), 533.0f);
-    EXPECT_FLOAT_EQ(game::ViewForwardMm(lowhead, 0.0f, 2), 346.0f);
+    EXPECT_FLOAT_EQ(game::ViewForwardMm(lowhead, 0.0f, 2), 357.0f);
     EXPECT_FLOAT_EQ(game::ViewForwardMm(lowhead, -90.0f, 1), 533.0f);
     EXPECT_NEAR(game::ViewRayGapMm(lowhead, 0.0f), 0.0f, 1e-3f);
     EXPECT_NEAR(game::ViewRayGapMm(lowhead, -90.0f), 368.0f, 1e-2f);
@@ -113,27 +113,28 @@ TEST(RaceBodies, LowheadsEyeIsTheModelsEyeInEveryStanceAndPitch) {
 }
 
 // Dipsnout's view with the head tipped far down showed the inside of the cowl, so its eye comes
-// forward on a curve (90 level, 110 at 45 degrees, 360 straight down) and the eye heights and
+// forward on a curve (63 level, 83 at 45 degrees, 333 straight down) and the eye heights and
 // offsets of the crouch and the crawl are the model's. Red: the table had the default crouch
-// (1020) and 90 mm at every pitch and stance.
+// (1020) and 90 mm at every pitch and stance. The second build of the model sits its head
+// 27 mm further back, so the level offset is 63.
 TEST(RaceBodies, DipsnoutsEyeLeavesTheCowlWhenTheViewTipsDown) {
     game::RaceBodies table;
     std::vector<std::string> errors;
     ASSERT_TRUE(table.Read(SourceRoot(), errors)) << (errors.empty() ? "" : errors.front());
     const auto& dipsnout = table.Find("dipsnout");
-    EXPECT_EQ(dipsnout.stance_eye_mm, (std::array<std::int32_t, 3>{1620, 1098, 421}));
-    EXPECT_EQ(dipsnout.stance_forward_mm, (std::array<std::int32_t, 3>{90, 350, 113}));
+    EXPECT_EQ(dipsnout.stance_eye_mm, (std::array<std::int32_t, 3>{1620, 1098, 419}));
+    EXPECT_EQ(dipsnout.stance_forward_mm, (std::array<std::int32_t, 3>{63, 350, 107}));
     ASSERT_EQ(dipsnout.view_forward_by_pitch.size(), 3u);
-    EXPECT_FLOAT_EQ(game::ViewForwardMm(dipsnout, 30.0f), 90.0f);
-    EXPECT_FLOAT_EQ(game::ViewForwardMm(dipsnout, 0.0f), 90.0f);
-    EXPECT_FLOAT_EQ(game::ViewForwardMm(dipsnout, -22.5f), 100.0f);
-    EXPECT_FLOAT_EQ(game::ViewForwardMm(dipsnout, -45.0f), 110.0f);
-    EXPECT_FLOAT_EQ(game::ViewForwardMm(dipsnout, -90.0f), 360.0f);
+    EXPECT_FLOAT_EQ(game::ViewForwardMm(dipsnout, 30.0f), 63.0f);
+    EXPECT_FLOAT_EQ(game::ViewForwardMm(dipsnout, 0.0f), 63.0f);
+    EXPECT_FLOAT_EQ(game::ViewForwardMm(dipsnout, -22.5f), 73.0f);
+    EXPECT_FLOAT_EQ(game::ViewForwardMm(dipsnout, -45.0f), 83.0f);
+    EXPECT_FLOAT_EQ(game::ViewForwardMm(dipsnout, -90.0f), 333.0f);
     // The curve adds the same to every stance's own level offset.
     EXPECT_FLOAT_EQ(game::ViewForwardMm(dipsnout, -90.0f, 1), 350.0f + 270.0f);
-    EXPECT_FLOAT_EQ(game::ViewForwardMm(dipsnout, -90.0f, 2), 113.0f + 270.0f);
+    EXPECT_FLOAT_EQ(game::ViewForwardMm(dipsnout, -90.0f, 2), 107.0f + 270.0f);
     EXPECT_EQ(game::StanceEyeMm(dipsnout, 1), 1098);
-    EXPECT_EQ(game::StanceEyeMm(dipsnout, 2), 421);
+    EXPECT_EQ(game::StanceEyeMm(dipsnout, 2), 419);
     // The wall probe still reaches past the furthest eye and the near plane (checked for every
     // race above); Dipsnout lists its own reach for that.
     EXPECT_GT(dipsnout.wall_reach_mm[1], 350 + 270 + 100);

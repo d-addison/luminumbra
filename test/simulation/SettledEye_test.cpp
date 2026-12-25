@@ -112,24 +112,24 @@ TEST(SettledEye, LowheadsSettledEyeIsTheModelsEyeAtEveryPitch) {
     for (const auto pitch : {30 * kDegree, 0, -45 * kDegree, -90 * kDegree}) {
         EXPECT_EQ(game::SettledForwardMm(lowhead, pitch, 0), 368) << pitch;
         EXPECT_EQ(game::SettledForwardMm(lowhead, pitch, 1), 533) << pitch;
-        EXPECT_EQ(game::SettledForwardMm(lowhead, pitch, 2), 346) << pitch;
+        EXPECT_EQ(game::SettledForwardMm(lowhead, pitch, 2), 357) << pitch;
     }
 }
 
 // Dipsnout's action ray starts where its camera does: out of the cowl when the view tips down.
-// Red: 90 mm at every pitch.
+// Red: 90 mm at every pitch (63 level since the second build of the model).
 TEST(SettledEye, DipsnoutsSettledEyeComesForwardOnTheTableCurve) {
     const auto table = Shipped();
     const auto& dipsnout = table.Find("dipsnout");
-    EXPECT_EQ(game::SettledForwardMm(dipsnout, 30 * kDegree, 0), 90);
-    EXPECT_EQ(game::SettledForwardMm(dipsnout, 0, 0), 90);
-    EXPECT_EQ(game::SettledForwardMm(dipsnout, -45 * kDegree, 0), 110);
-    EXPECT_EQ(game::SettledForwardMm(dipsnout, -90 * kDegree, 0), 360);
+    EXPECT_EQ(game::SettledForwardMm(dipsnout, 30 * kDegree, 0), 63);
+    EXPECT_EQ(game::SettledForwardMm(dipsnout, 0, 0), 63);
+    EXPECT_EQ(game::SettledForwardMm(dipsnout, -45 * kDegree, 0), 83);
+    EXPECT_EQ(game::SettledForwardMm(dipsnout, -90 * kDegree, 0), 333);
     EXPECT_EQ(game::SettledForwardMm(dipsnout, -90 * kDegree, 1), 620);
     EXPECT_EQ(game::SettledForwardMm(dipsnout, 0, 1), 350);
-    EXPECT_EQ(game::SettledForwardMm(dipsnout, 0, 2), 113);
+    EXPECT_EQ(game::SettledForwardMm(dipsnout, 0, 2), 107);
     EXPECT_EQ(game::SettleEye(&dipsnout, Stand(1, 0)).axis.y, 2000 + 1098);
-    EXPECT_EQ(game::SettleEye(&dipsnout, Stand(2, 0)).axis.y, 2000 + 421);
+    EXPECT_EQ(game::SettleEye(&dipsnout, Stand(2, 0)).axis.y, 2000 + 419);
 }
 
 TEST(SettledEye, EveryStanceAndPitchPutsTheEyeWhereTheRaceTableSays) {
@@ -153,7 +153,7 @@ TEST(SettledEye, EveryStanceAndPitchPutsTheEyeWhereTheRaceTableSays) {
     // The race's own eye, not one height for everybody: Lowhead crouched sits at 958 mm.
     const auto& lowhead = table.Find("lowhead");
     EXPECT_EQ(game::SettleEye(&lowhead, Stand(1, 0)).axis.y, 2000 + 958);
-    EXPECT_EQ(game::SettleEye(&lowhead, Stand(2, 0)).axis.y, 2000 + 337);
+    EXPECT_EQ(game::SettleEye(&lowhead, Stand(2, 0)).axis.y, 2000 + 284);
     EXPECT_EQ(game::SettleEye(&lowhead, Stand(0, 0)).axis.y, 2000 + 1500);
 }
 
@@ -241,7 +241,7 @@ TEST(SettledEye, ThePointOnTheGroundAimedAtIsReachedFromTheSettledEyeNotTheStand
     const auto table = Shipped();
     const auto& lowhead = table.Find("lowhead");
     constexpr std::int64_t kReach = 1000;
-    // Crawling: the eye is 337 mm up. A point 900 mm ahead on the ground is in reach. From the
+    // Crawling: the eye is 284 mm up. A point 900 mm ahead on the ground is in reach. From the
     // standing eye of 1500 mm the same point would have been 1750 mm away.
     const auto crawl = game::SettleEye(&lowhead, Stand(2, -body::kPitchMax));
     EXPECT_TRUE(game::Reaches(crawl, {1000, 2000, 3000 + 900}, kReach));

@@ -138,7 +138,7 @@ TEST(CameraClearance, OpenGroundLeavesTheEyeWhereTheRaceHasIt) {
     const auto floor = Slab('f', 0, 0, 1);
     EXPECT_EQ(Cleared(0, {floor}), 368);
     EXPECT_EQ(Cleared(1, {floor}), 533);
-    EXPECT_EQ(Cleared(2, {floor}), 346);
+    EXPECT_EQ(Cleared(2, {floor}), 357);
     EXPECT_EQ(Cleared(0, {}), 368);
     // And looking the other way round.
     EXPECT_EQ(Cleared(0, {floor}, 90 * 256), 368);
@@ -177,9 +177,9 @@ TEST(CameraClearance, ACornerAndAWallBesideTheBodyHoldTheCameraBack) {
 }
 
 TEST(CameraClearance, CrouchingAndCrawlingGetTheSameClamp) {
-    // The crouched eye wants 533 mm, the crawling eye 346 mm.
+    // The crouched eye wants 533 mm, the crawling eye 357 mm.
     EXPECT_LE(Cleared(1, {Slab('z', 700, 958, 1)}), 700 - 384 + 6);
-    EXPECT_LE(Cleared(2, {Slab('z', 500, 347, 1)}), 500 - 100);
+    EXPECT_LE(Cleared(2, {Slab('z', 500, 294, 1)}), 500 - 100);
     EXPECT_LE(Cleared(1, {Slab('z', 150, 958, 1)}), 10);
 }
 
@@ -200,16 +200,16 @@ TEST(CameraClearance, ALowCeilingEdgeHoldsACrouchedCameraBack) {
 TEST(CameraClearance, DipsnoutsCurveForwardLookingDownIsHeldBackFromAWallToo) {
     const auto floor = Slab('f', 0, 0, 1);
     const auto& race = Dipsnout();
-    // Level it is 90 mm ahead; straight down the table puts it 360 mm ahead, and open ground
+    // Level it is 63 mm ahead; straight down the table puts it 333 mm ahead, and open ground
     // leaves it there.
-    EXPECT_EQ(ClearedFor(race, 0, 0.0f, {floor}), 90);
-    EXPECT_EQ(ClearedFor(race, 0, -90.0f, {floor}), 360);
+    EXPECT_EQ(ClearedFor(race, 0, 0.0f, {floor}), 63);
+    EXPECT_EQ(ClearedFor(race, 0, -90.0f, {floor}), 333);
     EXPECT_EQ(ClearedFor(race, 1, -90.0f, {floor}), 620);
     // A wall 468 mm away holds the way down to 84 mm like any other; 150 mm leaves the axis.
     EXPECT_LE(ClearedFor(race, 0, -90.0f, {Slab('z', 468, 1500, 1)}), 468 - 384 + 6);
     EXPECT_LE(ClearedFor(race, 0, -90.0f, {Slab('z', 150, 1500, 1)}), 10);
-    // Level, 90 mm ahead is inside what a wall 520 mm away allows (136 mm) and is left alone.
-    EXPECT_EQ(ClearedFor(race, 0, 0.0f, {Slab('z', 520, 1500, 1)}), 90);
+    // Level, 63 mm ahead is inside what a wall 520 mm away allows (136 mm) and is left alone.
+    EXPECT_EQ(ClearedFor(race, 0, 0.0f, {Slab('z', 520, 1500, 1)}), 63);
 }
 
 TEST(CameraClearance, ARefusedOrUnreadableCoverLeavesTheCameraOnTheAxis) {

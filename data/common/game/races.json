@@ -6,8 +6,8 @@
       "selectable": true,
       "eye_height_mm": 1500,
       "view_forward_mm": 368,
-      "stance_eye_mm": [1500, 958, 337],
-      "stance_forward_mm": [368, 533, 346],
+      "stance_eye_mm": [1500, 958, 284],
+      "stance_forward_mm": [368, 533, 357],
       "wall_reach_mm": [700, 900, 650],
       "body_height_mm": 1620
     },
@@ -15,10 +15,10 @@
       "note": "Same shared capsule, stride and speeds as every race.",
       "selectable": true,
       "eye_height_mm": 1620,
-      "view_forward_mm": 90,
-      "stance_eye_mm": [1620, 1098, 421],
-      "stance_forward_mm": [90, 350, 113],
-      "view_forward_by_pitch": [[0, 90], [-45, 110], [-90, 360]],
+      "view_forward_mm": 63,
+      "stance_eye_mm": [1620, 1098, 419],
+      "stance_forward_mm": [63, 350, 107],
+      "view_forward_by_pitch": [[0, 63], [-45, 83], [-90, 333]],
       "wall_reach_mm": [700, 900, 700],
       "body_height_mm": 1850
     }
