@@ -1662,7 +1662,10 @@ static const char* VisitActionSound(Luminumbra::world::GameSession& session,
             return prop ? nullptr : "item_pick_up";
         case Kind::Throw:
             return prop ? nullptr : "item_throw";
+        case Kind::StowInPack:
+            return "item_pick_up";
         case Kind::Eat:
+        case Kind::EatFromPack:
             return kEatSound;
         default:
             return nullptr;
@@ -1680,7 +1683,8 @@ static void HearVisitDeeds(Luminumbra::Client::VisitClient& visit,
         glm::vec3 at(deed.at_mm[0], deed.at_mm[1], deed.at_mm[2]);
         at *= 0.001f;
         const char* const event = VisitActionSound(session, deed.kind, at, deed.item == 0);
-        if (deed.kind == Kind::Throw || deed.kind == Kind::Equip || deed.kind == Kind::Eat)
+        if (deed.kind == Kind::Throw || deed.kind == Kind::Equip || deed.kind == Kind::Eat ||
+            deed.kind == Kind::StowInPack || deed.kind == Kind::EatFromPack)
             at = visit.HandsAt(deed).value_or(at);
         if (deed.kind == Kind::Equip)
             handed.push_back(Luminumbra::Client::Audio::EquipSound(

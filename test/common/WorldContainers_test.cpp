@@ -10,6 +10,7 @@
 #include "luminumbra_common/game/SessionInput.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
+#include "luminumbra_common/world/BodyPacks.h"
 #include "luminumbra_common/world/PlaceDiscovery.h"
 #include "luminumbra_common/world/StructurePlacement.h"
 #include "luminumbra_common/world/WorldContainers.h"
@@ -126,7 +127,20 @@ protected:
     const GroundObject* Held(std::uint64_t player) const {
         return session->HeldItemOf(SessionBodyKey(player));
     }
-    // Everything there is, in containers, in hands and on the ground.
+    Box::ItemStack InPack(std::uint64_t player, std::size_t slot) const {
+        return session->Packs()->Of(SessionBodyKey(player).id).slots[slot];
+    }
+    void Pack(std::uint64_t player, std::size_t slot, const char* item, std::uint32_t count) const {
+        auto pack = session->Packs()->Of(SessionBodyKey(player).id);
+        pack.slots[slot] = {item, count};
+        ASSERT_TRUE(session->Packs()->Set(SessionBodyKey(player).id, pack));
+    }
+    SessionInput AskPack(std::uint64_t player, Kind kind, const PackRequest& request) {
+        return {player,
+                JoinSessionInput(SessionAction{++sequences[player], kind, {}, PackSubject(request)},
+                                 {})};
+    }
+    // Everything there is, in containers, packs and hands and on the ground.
     static Counts Everything(const GameSession& game) {
         Counts counts;
         const auto add = [&](std::uint32_t type) {
@@ -135,6 +149,10 @@ protected:
         };
         for (const auto& placed : game.PlacedContainers()->All())
             for (const auto& stack : game.PlacedContainers()->StateOf(placed)->store.slots)
+                if (!stack.empty())
+                    counts[stack.item_id] += stack.count;
+        for (const auto& pack : game.Packs()->All())
+            for (const auto& stack : pack.store.slots)
                 if (!stack.empty())
                     counts[stack.item_id] += stack.count;
         for (const auto& held : game.BodyCustody())
@@ -295,6 +313,131 @@ TEST_F(WorldContainersTest, TwoPlayersAtOneChestNeitherDoubleNorLoseAnything) {
     EXPECT_EQ(State(id).store.slots[0].count, 1u);
     EXPECT_EQ(session->GetGroundObjects().objects().size(), 1u);
     EXPECT_EQ(Everything(*session), full);
+}
+
+TEST_F(WorldContainersTest, WholePlacesGoBetweenTheChestAndThePack) {
+    ASSERT_NO_FATAL_FAILURE(Enter(100.0f, 100.0f, 8.0f));
+    const auto id = PlaceAt(100.6f, 101.5f);
+    auto& slots = State(id).store.slots;
+    slots[0] = {"stone", 7};
+    slots[3] = {"log", 3};
+    slots[5] = {"berries", 9};
+    const auto before = Everything(*session);
+    const auto to_pack = [&](std::uint32_t slot, const char* item) {
+        return ContainerRequest{ContainerAct::TakeToPack, id, slot, ContainerItemTag(item)};
+    };
+    EXPECT_EQ(Do(1, Kind::TakeToPack, to_pack(3, "log")), Result::NotOpen);
+    ASSERT_EQ(Do(1, Kind::OpenContainer, {ContainerAct::Open, id}), Result::Done);
+    ASSERT_TRUE(Wait(12));
+    static_cast<void>(Boxes().DrainEvents());
+    EXPECT_EQ(Do(1, Kind::TakeToPack, to_pack(3, "stone")), Result::NothingThere);
+    EXPECT_EQ(Do(1, Kind::TakeToPack, to_pack(63, "stone")), Result::NothingThere);
+    ASSERT_EQ(Do(1, Kind::TakeToPack, to_pack(3, "log")), Result::Done);
+    EXPECT_EQ(InPack(1, 0).count, 3u);
+    EXPECT_TRUE(State(id).store.slots[3].empty());
+    ASSERT_EQ(Do(1, Kind::TakeAll, {ContainerAct::TakeAll, id}), Result::Done);
+    EXPECT_EQ(Do(1, Kind::TakeAll, {ContainerAct::TakeAll, id}), Result::NothingThere);
+    EXPECT_EQ(Everything(*session), before);
+    EXPECT_EQ(Boxes().DrainEvents().size(), 2u) << "one sound for each deed that was done";
+
+    ASSERT_EQ(Do(1, Kind::PutFromPack, {ContainerAct::PutFromPack, id, 0, ContainerItemTag("log")}),
+              Result::Done);
+    EXPECT_TRUE(InPack(1, 0).empty());
+    EXPECT_EQ(Do(1, Kind::PutFromPack, {ContainerAct::PutFromPack, id, 0, ContainerItemTag("log")}),
+              Result::NothingThere);
+    EXPECT_EQ(Everything(*session), before);
+}
+
+TEST_F(WorldContainersTest, AFullPackTakesOnlyWhatFits) {
+    ASSERT_NO_FATAL_FAILURE(Enter(100.0f, 100.0f, 8.0f));
+    const auto id = PlaceAt(100.6f, 101.5f);
+    const auto limit = Shipped()->FindByContainerId("log")->stack;
+    for (std::size_t slot = 0; slot < BodyPacks::kPlaces; ++slot)
+        ASSERT_NO_FATAL_FAILURE(Pack(1, slot, "log", limit));
+    ASSERT_NO_FATAL_FAILURE(Pack(1, 4, "log", limit - 1));
+    State(id).store.slots[0] = {"log", 3};
+    State(id).store.slots[1] = {"stone", 1};
+    ASSERT_EQ(Do(1, Kind::OpenContainer, {ContainerAct::Open, id}), Result::Done);
+    ASSERT_TRUE(Wait(12));
+    const auto before = Everything(*session);
+    ASSERT_EQ(Do(1, Kind::TakeAll, {ContainerAct::TakeAll, id}), Result::Done);
+    EXPECT_EQ(State(id).store.slots[0].count, 2u);
+    EXPECT_EQ(State(id).store.slots[1].count, 1u);
+    EXPECT_EQ(Do(1, Kind::TakeAll, {ContainerAct::TakeAll, id}), Result::NoRoom);
+    EXPECT_EQ(Do(1, Kind::TakeToPack, {ContainerAct::TakeToPack, id, 1, ContainerItemTag("stone")}),
+              Result::NoRoom);
+    EXPECT_EQ(Everything(*session), before);
+}
+
+TEST_F(WorldContainersTest, TwoPacksAtOneChestNeitherDoubleNorLoseAnything) {
+    ASSERT_NO_FATAL_FAILURE(Enter(100.0f, 100.0f));
+    const auto id = PlaceAt(100.6f, 101.5f);
+    State(id).store.slots[0] = {"stone", 6};
+    State(id).store.slots[1] = {"berries", 4};
+    ASSERT_NO_FATAL_FAILURE(Pack(2, 0, "log", 4));
+    ASSERT_EQ(Do(1, Kind::OpenContainer, {ContainerAct::Open, id}), Result::Done);
+    ASSERT_TRUE(Wait(12));
+    const auto before = Everything(*session);
+    const ContainerRequest stones{ContainerAct::TakeToPack, id, 0, ContainerItemTag("stone")};
+    const ContainerRequest all{ContainerAct::TakeAll, id};
+
+    // Both want the same stones in the same tick.
+    ASSERT_TRUE(Tick({}, {Ask(1, Kind::TakeToPack, stones), Ask(2, Kind::TakeToPack, stones)}));
+    EXPECT_EQ(Last(1), Result::Done);
+    EXPECT_EQ(Last(2), Result::NothingThere);
+    EXPECT_EQ(InPack(1, 0).count, 6u);
+    EXPECT_EQ(Everything(*session), before);
+
+    // One takes everything while the other puts something in.
+    ASSERT_TRUE(Wait(8));
+    ASSERT_TRUE(Tick(
+        {},
+        {Ask(1, Kind::TakeAll, all),
+         Ask(2, Kind::PutFromPack, {ContainerAct::PutFromPack, id, 0, ContainerItemTag("log")})}));
+    EXPECT_EQ(Last(1), Result::Done);
+    EXPECT_EQ(Last(2), Result::Done);
+    EXPECT_EQ(InPack(1, 1).item_id, "berries");
+    EXPECT_TRUE(InPack(2, 0).empty());
+    EXPECT_EQ(State(id).store.slots[0].count, 4u);
+    EXPECT_EQ(Everything(*session), before);
+
+    // Back and forth, both in every tick that allows it. Nothing is ever doubled or lost.
+    for (int round = 0; round < 24; ++round) {
+        ASSERT_TRUE(Wait(6));
+        const auto step = [&](std::uint64_t player) {
+            const auto pack = session->Packs()->Of(SessionBodyKey(player).id);
+            const auto full =
+                std::ranges::find_if(pack.slots, [](const auto& stack) { return !stack.empty(); });
+            if ((static_cast<std::uint64_t>(round) + player) % 3 == 0 || full == pack.slots.end())
+                return Ask(player, Kind::TakeAll, all);
+            const auto slot = static_cast<std::uint32_t>(full - pack.slots.begin());
+            return Ask(player,
+                       Kind::PutFromPack,
+                       {ContainerAct::PutFromPack, id, slot, ContainerItemTag(full->item_id)});
+        };
+        ASSERT_TRUE(Tick({}, {step(1), step(2)}));
+        ASSERT_EQ(Everything(*session), before) << "round " << round;
+    }
+}
+
+TEST_F(WorldContainersTest, PlayersUseTheirOwnPackThroughActions) {
+    ASSERT_NO_FATAL_FAILURE(Enter(100.0f, 100.0f));
+    ASSERT_NO_FATAL_FAILURE(Pack(1, 0, "log", 2));
+    const PackRequest log{PackAct::Hold, 0, 0, ContainerItemTag("log")};
+    ASSERT_TRUE(
+        Tick({}, {AskPack(1, Kind::HoldFromPack, log), AskPack(2, Kind::HoldFromPack, log)}));
+    EXPECT_EQ(Last(1), Result::Done);
+    EXPECT_EQ(Last(2), Result::NothingThere);
+    ASSERT_TRUE(Wait(8));
+    ASSERT_NE(Held(1), nullptr);
+    EXPECT_EQ(Held(2), nullptr);
+    ASSERT_TRUE(Tick({}, {AskPack(1, Kind::StowInPack, {})}));
+    EXPECT_EQ(Last(1), Result::Done);
+    ASSERT_TRUE(Wait(8));
+    EXPECT_EQ(Held(1), nullptr);
+    EXPECT_EQ(InPack(1, 0).count, 2u);
+    ASSERT_TRUE(Tick({}, {AskPack(1, Kind::EatFromPack, log)}));
+    EXPECT_EQ(Last(1), Result::NotFood);
 }
 
 TEST_F(WorldContainersTest, AChestBlocksTheWayAndClosesWhenEverybodyLeaves) {

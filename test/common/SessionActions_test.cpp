@@ -597,15 +597,17 @@ TEST_F(SessionActionsTest, APlayerThatLeavesPutsItsItemsDown) {
 }
 
 // The numbers are sent and saved, so each deed keeps its own.
-TEST(SessionActionKinds, EveryNumberFromDiggingToPuttingInIsKnown) {
+TEST(SessionActionKinds, EveryNumberFromDiggingToThePackIsKnown) {
     EXPECT_FALSE(KnownSessionAction(0));
-    for (std::uint8_t kind = 1; kind <= 16; ++kind)
+    for (std::uint8_t kind = 1; kind <= 23; ++kind)
         EXPECT_TRUE(KnownSessionAction(kind)) << int{kind};
-    EXPECT_FALSE(KnownSessionAction(17));
+    EXPECT_FALSE(KnownSessionAction(24));
     EXPECT_EQ(static_cast<int>(Kind::TendFire), 11);
     EXPECT_EQ(static_cast<int>(Kind::Eat), 12);
     EXPECT_EQ(static_cast<int>(Kind::OpenContainer), 13);
     EXPECT_EQ(static_cast<int>(Kind::PutIn), 16);
+    EXPECT_EQ(static_cast<int>(Kind::TakeToPack), 17);
+    EXPECT_EQ(static_cast<int>(Kind::EatFromPack), 23);
     EXPECT_EQ(static_cast<int>(Result::NotFood), 13);
     EXPECT_EQ(static_cast<int>(Result::NotOpen), 14);
     EXPECT_EQ(static_cast<int>(Result::NotHungry), 17);

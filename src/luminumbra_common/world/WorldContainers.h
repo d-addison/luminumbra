@@ -8,7 +8,8 @@
 // one container beside every structure that game/ItemContainers.h names, once, when a player
 // first comes near.
 //
-// A player moves one item at a time between a container and the hand (see LiveCombat.h). Every
+// A player moves one item at a time between a container and the hand (see LiveCombat.h), or
+// whole places between it and the pack (see BodyPacks.h). Every
 // world of a session decides that itself, in the order of the players, so of two players that
 // reach for the same item one gets it.
 
@@ -47,8 +48,11 @@ struct PlacedContainer {
 enum class ContainerAct : std::uint8_t {
     Open,
     Close,
-    Take,
-    Store
+    Take,        // one item, into the hand
+    Store,       // the held item
+    TakeToPack,  // what is in the slot, as much of it as fits
+    PutFromPack, // the same the other way; the slot is one of the pack
+    TakeAll      // into the pack, whatever fits
 };
 
 enum class ContainerAnswer : std::uint8_t {
@@ -60,6 +64,7 @@ enum class ContainerAnswer : std::uint8_t {
     Refused, // it does not take such an item
     HandsFull,
     NothingHeld,
+    PackFull,
     Unavailable,
 };
 [[nodiscard]] std::string_view ContainerAnswerText(ContainerAnswer answer);
@@ -67,8 +72,8 @@ enum class ContainerAnswer : std::uint8_t {
 struct ContainerRequest {
     ContainerAct act = ContainerAct::Open;
     std::uint32_t id = 0;
-    std::uint32_t slot = 0; // Take
-    std::uint32_t item = 0; // Take: ContainerItemTag of what the player saw there
+    std::uint32_t slot = 0; // Take, TakeToPack, PutFromPack
+    std::uint32_t item = 0; // with a slot: ContainerItemTag of what the player saw there
     bool operator==(const ContainerRequest&) const = default;
 };
 
@@ -138,6 +143,11 @@ private:
                           const PlacedContainer& placed,
                           Containers::ContainerComponent& state,
                           Containers::Actor actor);
+    ContainerAnswer MoveWithPack(const luminumbra::body::BodyKey& body,
+                                 const PlacedContainer& placed,
+                                 Containers::ContainerComponent& state,
+                                 Containers::Actor actor,
+                                 const ContainerRequest& request);
     void Step(std::uint64_t tick);
     void PlaceNearPlayers();
     void PublishSolids();

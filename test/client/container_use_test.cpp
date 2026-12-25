@@ -47,6 +47,12 @@ SessionActionKind KindOf(ContainerAct act) {
             return SessionActionKind::CloseContainer;
         case ContainerAct::Take:
             return SessionActionKind::TakeOut;
+        case ContainerAct::TakeToPack:
+            return SessionActionKind::TakeToPack;
+        case ContainerAct::PutFromPack:
+            return SessionActionKind::PutFromPack;
+        case ContainerAct::TakeAll:
+            return SessionActionKind::TakeAll;
         case ContainerAct::Store:
             break;
     }
@@ -275,6 +281,14 @@ TEST_F(ContainerUseTest, TheLidAndAStoredItemAreHeardOnceEach) {
     const auto stored = ContainerSounds(all.DrainEvents(), all, Shipped().get());
     ASSERT_EQ(stored.size(), 1u);
     EXPECT_FALSE(stored[0].material.empty());
+
+    // Nothing passes through the hand between a pack and the chest, so the item itself is heard.
+    asked = {{ContainerAct::TakeToPack, chest, 2, ContainerItemTag("log")}};
+    ASSERT_TRUE(Deliver());
+    EXPECT_EQ(ContainerSounds(all.DrainEvents(), all, Shipped().get()).size(), 1u);
+    asked = {{ContainerAct::PutFromPack, chest, 0, ContainerItemTag("log")}};
+    ASSERT_TRUE(Deliver());
+    EXPECT_EQ(ContainerSounds(all.DrainEvents(), all, Shipped().get()).size(), 1u);
 }
 
 TEST_F(ContainerUseTest, AChestIsDrawnWhereItStandsAndItsLidMoves) {

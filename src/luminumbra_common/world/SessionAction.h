@@ -34,6 +34,15 @@ enum class SessionActionKind : std::uint8_t {
     CloseContainer = 14,
     TakeOut = 15, // one item, into the hand
     PutIn = 16,   // the held item
+    // The same, between the container and the pack: as many of one place as fit.
+    TakeToPack = 17,
+    PutFromPack = 18,
+    TakeAll = 19,
+    // Subject: PackSubject of world/BodyPacks.h.
+    StowInPack = 20, // the held item
+    HoldFromPack = 21,
+    ArrangePack = 22,
+    EatFromPack = 23,
 };
 
 struct SessionAction {
@@ -60,8 +69,8 @@ enum class SessionActionResult : std::uint8_t {
     Taken = 12,       // another player holds it
     NotFood = 13,     // the item in the hand
     NotOpen = 14,     // the container
-    NoRoom = 15,      // in the container
-    NotAccepted = 16, // the container does not take such an item
+    NoRoom = 15,      // in the container or the pack
+    NotAccepted = 16, // the container or the pack does not take such an item
     NotHungry = 17,
 };
 

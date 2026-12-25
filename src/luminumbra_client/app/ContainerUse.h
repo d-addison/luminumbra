@@ -57,7 +57,7 @@ ContainerInSight(const ContainerHands& hands, const glm::dvec3& eye, const glm::
 // Nothing when the container is gone or the body cannot reach it any more.
 [[nodiscard]] std::optional<UI::ContainerView> DescribeContainer(const ContainerHands& hands,
                                                                  std::uint32_t id);
-// What everybody near hears. Taking has the sound of the hand.
+// What everybody near hears. Taking into the hand has the sound of the hand.
 [[nodiscard]] std::vector<Audio::WorldSound>
 ContainerSounds(std::span<const Containers::ContainerEvent> events,
                 const world::WorldContainers& all,

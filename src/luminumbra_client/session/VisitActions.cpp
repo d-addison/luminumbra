@@ -42,6 +42,11 @@ const char* Refusal(Kind kind, Result result) {
                 return "There is nothing to pick up.";
             if (kind == Kind::TakeOut)
                 return "Somebody took it.";
+            if (kind == Kind::TakeToPack || kind == Kind::TakeAll)
+                return "There is nothing left to take.";
+            if (kind == Kind::PutFromPack || kind == Kind::HoldFromPack ||
+                kind == Kind::ArrangePack || kind == Kind::EatFromPack)
+                return "It is no longer in your pack.";
             if (kind == Kind::OpenContainer || kind == Kind::CloseContainer || kind == Kind::PutIn)
                 return "It is gone.";
             return "No plant is within reach.";
@@ -64,6 +69,9 @@ const char* Refusal(Kind kind, Result result) {
         case Result::NotOpen:
             return "It is not open.";
         case Result::NoRoom:
+            if (kind == Kind::TakeToPack || kind == Kind::TakeAll || kind == Kind::StowInPack ||
+                kind == Kind::ArrangePack)
+                return "Your pack is full.";
             return "There is no room for it.";
         case Result::NotAccepted:
             return "That does not go in there.";
@@ -119,6 +127,13 @@ std::optional<VisitRequest> AimVisitAction(Kind kind,
         case Kind::CloseContainer:
         case Kind::TakeOut:
         case Kind::PutIn:
+        case Kind::TakeToPack:
+        case Kind::PutFromPack:
+        case Kind::TakeAll:
+        case Kind::StowInPack: // and the pack screen what is in the pack
+        case Kind::HoldFromPack:
+        case Kind::ArrangePack:
+        case Kind::EatFromPack:
             return std::nullopt;
         case Kind::Equip: {
             const std::size_t count = hands ? hands->items.size() : 0;

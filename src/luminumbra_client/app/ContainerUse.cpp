@@ -53,6 +53,12 @@ world::SessionActionKind KindOf(ContainerAct act) {
             return Kind::CloseContainer;
         case ContainerAct::Take:
             return Kind::TakeOut;
+        case ContainerAct::TakeToPack:
+            return Kind::TakeToPack;
+        case ContainerAct::PutFromPack:
+            return Kind::PutFromPack;
+        case ContainerAct::TakeAll:
+            return Kind::TakeAll;
         case ContainerAct::Store:
             break;
     }
@@ -153,7 +159,11 @@ std::vector<Audio::WorldSound> ContainerSounds(std::span<const Containers::Conta
     for (const auto& event : events) {
         const bool lid = event.kind == Containers::EventKind::OpenStarted ||
                          event.kind == Containers::EventKind::CloseStarted;
-        if (!lid && event.kind != Containers::EventKind::ItemPut)
+        // Into the hand is heard as the hand's; into a pack as the item's.
+        const bool moved = event.kind == Containers::EventKind::ItemPut ||
+                           (event.kind == Containers::EventKind::ItemTaken &&
+                            event.verb == Containers::Verb::Transfer);
+        if (!lid && !moved)
             continue;
         const auto placed =
             std::ranges::find(all.All(), event.container_id, &world::PlacedContainer::identity);

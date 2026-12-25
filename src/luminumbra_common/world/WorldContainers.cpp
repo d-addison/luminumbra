@@ -7,6 +7,7 @@
 #include "../simulation/SimulationIdentity.h"
 #include "../systems/PhysicsSystem.h"
 #include "../systems/SHIELD_WorldSystem.h"
+#include "BodyPacks.h"
 #include "GameSession.h"
 #include "LooseProps.h"
 #include "StructurePlacement.h"
@@ -214,7 +215,8 @@ std::optional<Spot> SpotBeside(const Systems::SHIELD_WorldSystem& world,
     return std::nullopt;
 }
 
-constexpr std::array<const char*, 4> kActNames{"open", "close", "take", "store"};
+constexpr std::array<const char*, 7> kActNames{
+    "open", "close", "take", "store", "pack", "unpack", "pack_all"};
 
 } // namespace
 
@@ -243,6 +245,8 @@ std::string_view ContainerAnswerText(ContainerAnswer answer) {
             return "Your hands are full";
         case ContainerAnswer::NothingHeld:
             return "You hold nothing to put in";
+        case ContainerAnswer::PackFull:
+            return "Your pack is full";
         case ContainerAnswer::Unavailable:
             break;
     }
@@ -396,6 +400,10 @@ ContainerAnswer WorldContainers::Use(const body::BodyKey& key, const ContainerRe
             return Take(key, *placed, *state, actor, request);
         case ContainerAct::Store:
             return Store(key, *placed, *state, actor);
+        case ContainerAct::TakeToPack:
+        case ContainerAct::PutFromPack:
+        case ContainerAct::TakeAll:
+            return MoveWithPack(key, *placed, *state, actor, request);
     }
     return ContainerAnswer::Unavailable;
 }
@@ -463,6 +471,58 @@ ContainerAnswer WorldContainers::Store(const body::BodyKey& key,
     };
     return m_session->SpendHeldItem(key, put) ? ContainerAnswer::Done
                                               : ContainerAnswer::Unavailable;
+}
+
+ContainerAnswer WorldContainers::MoveWithPack(const body::BodyKey& key,
+                                              const PlacedContainer& placed,
+                                              ContainerComponent& state,
+                                              Containers::Actor actor,
+                                              const ContainerRequest& request) {
+    auto* const packs = m_session->Packs();
+    if (!packs)
+        return ContainerAnswer::Unavailable;
+    auto pack = packs->Of(key.id);
+    actor.inventory = &pack;
+    const auto before = state;
+    const bool puts = request.act == ContainerAct::PutFromPack;
+    const auto& from = puts ? pack.slots : state.store.slots;
+    const auto& into = puts ? state.store : pack;
+    // One sound for a whole armful.
+    Containers::ContainerEventStream moves;
+    const auto quiet = Context(nullptr), loud = Context(&moves);
+    const auto move = [&](std::uint32_t slot) {
+        const auto count = Containers::RoomFor(quiet, into, from[slot].item_id, from[slot].count);
+        // Without room this asks for one, to learn the reason.
+        const auto wanted = (std::max)(count, 1u);
+        const auto refusal = puts ? Containers::CheckPut(quiet, state, actor, slot, wanted)
+                                  : Containers::CheckTake(quiet, state, actor, slot, wanted);
+        if (refusal != Refusal::None)
+            return refusal;
+        return (puts ? Containers::Put(loud, placed.identity, state, actor, slot, wanted)
+                     : Containers::Take(loud, placed.identity, state, actor, slot, wanted))
+            .refusal;
+    };
+    auto refusal = Refusal::SlotEmpty;
+    if (request.act == ContainerAct::TakeAll) {
+        for (std::uint32_t slot = 0; slot < from.size(); ++slot)
+            if (!from[slot].empty())
+                refusal = move(slot);
+    } else if (request.slot < from.size() && !from[request.slot].empty() &&
+               ContainerItemTag(from[request.slot].item_id) == request.item) {
+        refusal = move(request.slot);
+    }
+    auto moved = moves.Drain();
+    if (moved.empty()) {
+        const auto answer = AnswerOf(refusal);
+        return answer == ContainerAnswer::NoRoom && !puts ? ContainerAnswer::PackFull : answer;
+    }
+    if (!packs->Set(key.id, pack)) {
+        state = before; // too many packs in this world
+        return ContainerAnswer::Unavailable;
+    }
+    moved.front().verb = Containers::Verb::Transfer;
+    m_events.Push(std::move(moved.front()));
+    return ContainerAnswer::Done;
 }
 
 std::uint32_t WorldContainers::Place(std::string_view definition,
@@ -718,7 +778,8 @@ SessionModule WorldContainers::Module() {
     // which knows who asks.
     Commands::Definition use;
     use.name = "container.use";
-    use.description = "Open or close a container, or move one item between it and the hand";
+    use.description =
+        "Open or close a container, or move items between it and the hand or the pack";
     const auto number = [](const char* name, float maximum) {
         return Commands::Argument{.name = name,
                                   .type = Commands::ArgumentType::Float,

@@ -30,7 +30,7 @@ T Get(std::span<const std::uint8_t> in, std::size_t& at) {
 
 bool KnownSessionAction(std::uint8_t kind) {
     return kind >= static_cast<std::uint8_t>(Kind::Dig) &&
-           kind <= static_cast<std::uint8_t>(Kind::PutIn);
+           kind <= static_cast<std::uint8_t>(Kind::EatFromPack);
 }
 
 float SessionActionReach(SessionActionKind kind) {
@@ -55,9 +55,16 @@ float SessionActionReach(SessionActionKind kind) {
         case Kind::CloseContainer:
         case Kind::TakeOut:
         case Kind::PutIn:
+        case Kind::TakeToPack:
+        case Kind::PutFromPack:
+        case Kind::TakeAll:
             return kSessionContainerReach;
         case Kind::Equip:
         case Kind::Eat:
+        case Kind::StowInPack:
+        case Kind::HoldFromPack:
+        case Kind::ArrangePack:
+        case Kind::EatFromPack:
             break;
     }
     return std::numeric_limits<float>::max();
