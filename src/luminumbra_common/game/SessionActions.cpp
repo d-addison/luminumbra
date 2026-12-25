@@ -13,6 +13,7 @@
 #include "../world/LooseProps.h"
 #include "../world/WorldContainers.h"
 #include "HarvestItems.h"
+#include "SettledEye.h"
 #include "ThrownItems.h"
 
 #include <algorithm>
@@ -32,7 +33,9 @@ using Kind = SessionActionKind;
 using Result = SessionActionResult;
 using luminumbra::foliage::FarmingController;
 
-constexpr float kEyeHeight = 1.7f;
+constexpr float kDefaultEyeHeight = 1.7f;
+// The reach of an action that points at nothing; every real reach is far below it.
+constexpr float kNoReachLimit = 1.0e6f;
 constexpr float kItemRadius = 1.0f;
 constexpr float kHandHeight = 1.4f; // a throw starts here
 constexpr float kBodyHeight = 1.8f;
@@ -81,6 +84,7 @@ struct Actor {
     SessionActions::Player& player;
     const std::vector<luminumbra::foliage::SpeciesTemplate>& species;
     SessionDeed& deed;
+    const luminumbra::game::RaceBody* race = nullptr;
     LooseProps* const props = session.Props();
 
     void Handled(const GroundObject& item) const {
@@ -270,6 +274,26 @@ struct Actor {
                    : Result::Unavailable;
     }
 
+    // The hand of the body comes first, then what the player carries.
+    Result Eat() const {
+        const auto& custody = session.BodyCustody();
+        const auto held = std::ranges::find_if(
+            custody, [&](const auto& item) { return item.object.parent == self.body; });
+        if (held != custody.end()) {
+            if (const auto& item = held->retained)
+                Handled(*item);
+        }
+        const auto result = session.EatHeldItem(self.body);
+        auto& carried = player.items[player.in_hand];
+        if (!carried || (result != Result::NothingHeld && result != Result::NotFood))
+            return result;
+        Handled(*carried);
+        const auto eaten = session.EatItem(self.body, carried->type);
+        if (eaten == Result::Done)
+            carried.reset();
+        return eaten;
+    }
+
     static Result Answer(ContainerAnswer answer) {
         switch (answer) {
             case ContainerAnswer::Done:
@@ -301,9 +325,44 @@ struct Actor {
                    : Result::Unsupported;
     }
 
+    // The ray of the player starts at the eye of its body after the stance and the pitch have
+    // settled, see SettledEye.h. That is the point the player aimed from, and it is worked out
+    // from the committed body, so the host and every guest have it alike.
+    bool InReach() const {
+        // An action that points at nothing (the choice of the item in the hand) has no reach.
+        if (SessionActionReach(action.kind) >= kNoReachLimit)
+            return true;
+        const auto reach_mm =
+            static_cast<std::int64_t>(std::lround(SessionActionReach(action.kind) * 1000.0f));
+        const auto* entry = session.BodyRoster().Find(self.body);
+        if (!entry) {
+            // A player without a body in the roster reaches from where it stands, as before.
+            const float height =
+                race ? static_cast<float>(race->eye_height_mm) * 0.001f : kDefaultEyeHeight;
+            const Vec3 eye = avatars[self.avatar].position + Vec3(0.0f, height, 0.0f);
+            return glm::distance(eye, aim) <= SessionActionReach(action.kind);
+        }
+        auto eye = luminumbra::game::SettleEye(race, entry->ledger.state());
+        if (eye.eye != eye.axis) {
+            constexpr std::int64_t kMargin = 250;
+            luminumbra::body::PathBox box;
+            box.min_mm = {std::min(eye.axis.x, eye.eye.x) - kMargin,
+                          std::min(eye.axis.y, eye.eye.y) - kMargin,
+                          std::min(eye.axis.z, eye.eye.z) - kMargin};
+            box.max_mm = {std::max(eye.axis.x, eye.eye.x) + kMargin,
+                          std::max(eye.axis.y, eye.eye.y) + kMargin,
+                          std::max(eye.axis.z, eye.eye.z) + kMargin};
+            luminumbra::body::CandidateSet cover;
+            luminumbra::body::WorkBudget budget;
+            if (session.GatherBodyScene(box, cover, budget, std::nullopt))
+                luminumbra::body::FinalizeCandidates(cover);
+            luminumbra::game::HoldBack(eye, cover, budget);
+        }
+        return luminumbra::game::Reaches(eye, action.aim_mm, reach_mm);
+    }
+
     Result Run() const {
-        const Vec3 eye = avatars[self.avatar].position + Vec3(0.0f, kEyeHeight, 0.0f);
-        if (!(glm::distance(eye, aim) <= SessionActionReach(action.kind)))
+        if (!InReach())
             return Result::TooFar;
         switch (action.kind) {
             case Kind::Dig:
@@ -321,6 +380,8 @@ struct Actor {
                 return Throw();
             case Kind::Equip:
                 return Equip();
+            case Kind::Eat:
+                return Eat();
             case Kind::Strike:
                 break; // a swing is body input, see game/LiveCombat.h
             case Kind::TendFire:
@@ -356,6 +417,17 @@ std::shared_ptr<const SessionSeeds> LoadSessionSeeds(const std::filesystem::path
 SessionActions::SessionActions()
     : m_seeds(MakeSessionSeeds({})) {}
 
+void SessionActions::SetRaces(std::shared_ptr<const luminumbra::game::RaceBodies> races) {
+    m_races = std::move(races);
+}
+
+float SessionActions::EyeHeight(std::string_view character) const {
+    // Whole millimetres of the data table, so every machine reaches from the same point.
+    return m_races && m_races->Has(character)
+               ? static_cast<float>(m_races->Find(character).eye_height_mm) * 0.001f
+               : kDefaultEyeHeight;
+}
+
 void SessionActions::SetSeeds(std::shared_ptr<const SessionSeeds> seeds) {
     m_seeds = seeds ? std::move(seeds) : MakeSessionSeeds({});
 }
@@ -389,7 +461,17 @@ void SessionActions::Apply(GameSession& session,
                      .at_mm = action.aim_mm,
                      .subject = action.subject};
     state.last_result =
-        Actor{session, avatars, roster, *self, tick, action, aim, state, m_seeds->species, deed}
+        Actor{session,
+              avatars,
+              roster,
+              *self,
+              tick,
+              action,
+              aim,
+              state,
+              m_seeds->species,
+              deed,
+              m_races && m_races->Has(self->character) ? &m_races->Find(self->character) : nullptr}
             .Run();
     if (state.last_result == Result::Done)
         m_deeds.push_back(deed);
@@ -484,7 +566,7 @@ bool SessionActions::RestoreSaved(std::string_view bytes) {
         player.harvests = Get<std::uint16_t>(bytes, at);
         player.in_hand = Get<std::uint8_t>(bytes, at);
         if (id <= previous || player.last_sequence == 0 || !KnownSessionAction(kind) ||
-            result > static_cast<std::uint8_t>(Result::NotAccepted) || player.seeds > kMaxCount ||
+            result > static_cast<std::uint8_t>(Result::NotHungry) || player.seeds > kMaxCount ||
             player.harvests > kMaxCount || player.in_hand >= kSessionCarriedItems ||
             Get<std::uint8_t>(bytes, at) != 0)
             return false;

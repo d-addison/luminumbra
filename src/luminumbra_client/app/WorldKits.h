@@ -3,6 +3,7 @@
 #include "app/InstalledPack.h"
 #include "app/WorldContentKit.h"
 #include "luminumbra_common/world/RockField.h"
+#include "luminumbra_common/world/SceneSolids.h"
 #include "rendering/Canopy.h"
 #include "rendering/CanopySurface.h"
 #include "rendering/CoverSurface.h"
@@ -31,7 +32,8 @@ namespace Luminumbra::Client::App {
 struct CaveSet;
 
 // The name in WorldKitContent::props of a piece of a broken prop, counted from 1 like
-// World::PropPieceOf. The model is centred on the collider of the piece.
+// World::PropPieceOf. It is a valid instance name and no kit part can have it. The model is centred
+// on the collider of the piece.
 [[nodiscard]] std::string PropPieceModel(const std::string& part, std::uint64_t piece);
 
 // Everything the installed kit packs contribute to a world, checked and in memory.
@@ -51,7 +53,8 @@ struct WorldKitContent {
     std::map<std::string, Model> plants; // Part id to its model. Cards cover the rest.
     std::optional<Trees> trees;
     std::vector<Model> rocks;
-    World::RockShapes rockShapes; // Collision of `rocks`, in the same order.
+    World::RockShapes rockShapes;  // Collision of `rocks`, in the same order.
+    World::RockShapes trunkShapes; // Collision of `trees`, in the same order.
     // Structure type and piece name, such as {"ruin", "ruin_wall"}, to its model.
     std::map<std::pair<std::string, std::string>, Model> structures;
     std::shared_ptr<const CaveSet> caves; // Null: the engine's own cave parts.
@@ -95,6 +98,10 @@ public:
     // Null when no pack supplies rocks.
     [[nodiscard]] const World::RockShapes& CollisionShapes() const {
         return content.rockShapes;
+    }
+    // What World::WorldSceneSolids needs from the installed kits.
+    [[nodiscard]] World::SolidShapes SceneShapes() const {
+        return {content.rockShapes, content.trunkShapes};
     }
     // For a scatter that unloads cells. Takes the same point; unknown points are ignored.
     void RemoveRock(const glm::vec3& surface);

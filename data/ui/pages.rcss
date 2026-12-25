@@ -55,6 +55,18 @@ body#hud_layout { background-color: transparent; decorator: none; }
 }
 .hud-use strong { color: $accent; }
 .hud-use-reason { color: $muted; font-size: 0.9375rem; }
+.hud-needs {
+    position: absolute; box-sizing: border-box; bottom: 28dp; left: 28dp;
+    width: 200dp; padding: 6dp 12dp;
+    background-color: $papereb; border: 1dp $rule;
+}
+.hud-need { display: flex; align-items: center; height: 22dp; }
+.hud-need-name { width: 68dp; color: $muted; font-size: 0.875rem; }
+.hud-need-track { flex: 1; height: 4dp; background-color: $rule; }
+.hud-need-bar { width: 100%; height: 4dp; background-color: $muted; }
+.hud-need.low .hud-need-bar { background-color: $accent; }
+.hud-need.bad .hud-need-bar { background-color: $highlight; }
+.hud-need.bad .hud-need-name { color: $highlight; }
 .hud-use-bar { height: 4dp; margin-top: 6dp; background-color: $accent; }
 @media (theme: B) {
     .hud-texture, .hud-corner, .hud-farming {

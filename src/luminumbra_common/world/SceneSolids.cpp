@@ -1,0 +1,296 @@
+#include "SceneSolids.h"
+
+#include "../core/InstalledPacks.h"
+#include "../systems/SHIELD_WorldSystem.h"
+#include "LandmarkVolumes.h"
+#include "PlantSites.h"
+#include "RockSites.h"
+#include "SolidDigest.h"
+#include "luminumbra/core/Types.h"
+
+#include <algorithm>
+#include <cmath>
+#include <optional>
+#include <stdexcept>
+#include <string>
+
+namespace Luminumbra::World {
+namespace {
+namespace body = ::luminumbra::body;
+using Poses = std::vector<body::RockPose>;
+
+constexpr int kCellColumns = static_cast<int>(kScatterCellSize) / CHUNK_SIZE_X;
+static_assert(kCellColumns * CHUNK_SIZE_X == static_cast<int>(kScatterCellSize));
+constexpr std::size_t kKeptColumns = 4096;
+constexpr std::size_t kKeptCells = 64;
+// Name the solids of each kind apart from the draws of their sites.
+constexpr std::uint64_t kTreeSolid = 0x54524545ull;
+constexpr std::uint64_t kBoulderSolid = 0x424F554Cull;
+
+int CellOf(int column) {
+    return column >= 0 ? column / kCellColumns : -((-column + kCellColumns - 1) / kCellColumns);
+}
+
+std::pair<int, int> ColumnOf(const glm::vec3& at) {
+    return {static_cast<int>(std::floor(at.x / static_cast<float>(CHUNK_SIZE_X))),
+            static_cast<int>(std::floor(at.z / static_cast<float>(CHUNK_SIZE_Z)))};
+}
+
+void MakeLocal(body::RockPose& pose, const std::pair<int, int>& column) {
+    pose.origin.x -= static_cast<float>(column.first * CHUNK_SIZE_X);
+    pose.origin.z -= static_cast<float>(column.second * CHUNK_SIZE_Z);
+}
+
+float BoulderNoise(int a, int b) {
+    // Unsigned throughout: the products overflow a signed int.
+    const auto ua = static_cast<std::uint32_t>(a) * 73856093u;
+    const auto ub = static_cast<std::uint32_t>(b) * 19349663u;
+    return ScatterUnit(ScatterMix(static_cast<std::uint64_t>(ua ^ ub)));
+}
+
+body::RockShape Boulder(std::size_t kind) {
+    const auto points = BoulderPoints(kind);
+    body::RockSolid solid;
+    solid.kind = body::RockSolid::Kind::Hull;
+    solid.points.assign(points.begin(), points.end());
+    const auto box = body::BoxOf(solid);
+    body::RockShape shape;
+    shape.part = "boulder";
+    shape.solids.push_back(std::move(solid));
+    shape.bottom = box.center.y - box.half_extents.y;
+    shape.height = box.half_extents.y * 2;
+    return shape;
+}
+
+// One metre of radius. A stretch sets the height, and one round end lies underground.
+constexpr float kGrownHeight = 3.0f;
+body::RockShape GrownShape() {
+    body::RockSolid solid;
+    solid.kind = body::RockSolid::Kind::Capsule;
+    solid.center = {0, 1, 0};
+    solid.radius = 1;
+    solid.half_height = 1;
+    return {"plant", {std::move(solid)}, -1, 4};
+}
+
+// The part of an even choice among `count`, as the client's scatter makes it.
+std::size_t Pick(float roll, std::size_t count) {
+    return std::min(static_cast<std::size_t>(roll * static_cast<float>(count)), count - 1);
+}
+
+struct Scenery {
+    std::uint64_t seed = 0;
+    std::vector<std::string> biomes;
+    PlantSiteRules plants;
+    RockSiteRules rocks;
+    ScatterQueries queries;
+};
+
+void AddTrees(const Scenery& scenery,
+              const std::vector<body::RockShape>& trunks,
+              int cell_x,
+              int cell_z,
+              Poses& out) {
+    for (const auto& tree : StandingTrees(
+             scenery.seed, scenery.biomes, scenery.plants, scenery.queries, cell_x, cell_z)) {
+        const auto kind = Pick(tree.part_roll, trunks.size());
+        if (trunks[kind].solids.front().radius * tree.scale.x < kSolidTrunkRadius)
+            continue;
+        out.push_back({ScatterMix(tree.rank ^ kTreeSolid),
+                       SceneSolids::TreeShape(kind),
+                       tree.position,
+                       tree.yaw,
+                       tree.scale.x});
+    }
+}
+
+void AddBoulders(const Scenery& scenery,
+                 const RockShapes& kit,
+                 std::size_t trees,
+                 int cell_x,
+                 int cell_z,
+                 Poses& out) {
+    static const auto tops = [] {
+        std::array<float, kBoulderKinds> result{};
+        for (std::size_t i = 0; i < result.size(); ++i) {
+            const auto shape = Boulder(i);
+            result[i] = shape.bottom + shape.height;
+        }
+        return result;
+    }();
+    for (const auto& rock :
+         RockSites(scenery.seed, scenery.biomes, scenery.rocks, scenery.queries, cell_x, cell_z)) {
+        if (kit && ChooseRock(rock.surface, *kit))
+            continue; // RockField has it
+        const auto kind = Pick(rock.part_roll, kBoulderKinds);
+        const auto& landmarks = scenery.plants.landmarks;
+        if (landmarks && !landmarks->allows({rock.position.x, rock.position.z},
+                                            std::max(0.0f, tops[kind] * rock.scale.y - rock.settle),
+                                            rock.rank))
+            continue;
+        out.push_back({ScatterMix(rock.rank ^ kBoulderSolid),
+                       SceneSolids::BoulderShape(trees, kind),
+                       rock.position,
+                       rock.yaw,
+                       rock.scale.x,
+                       rock.scale.y / rock.scale.x});
+    }
+}
+} // namespace
+
+std::array<glm::vec3, kBoulderPoints> BoulderPoints(std::size_t kind) {
+    constexpr float t = 1.6180339887f;
+    constexpr std::array<glm::vec3, kBoulderPoints> kCorners{{{-1, t, 0},
+                                                              {1, t, 0},
+                                                              {-1, -t, 0},
+                                                              {1, -t, 0},
+                                                              {0, -1, t},
+                                                              {0, 1, t},
+                                                              {0, -1, -t},
+                                                              {0, 1, -t},
+                                                              {t, 0, -1},
+                                                              {t, 0, 1},
+                                                              {-t, 0, -1},
+                                                              {-t, 0, 1}}};
+    const int p = static_cast<int>(kind);
+    const glm::vec3 size(0.7f + 0.7f * BoulderNoise(p, 1),
+                         0.45f + 0.7f * BoulderNoise(p, 2),
+                         0.7f + 0.7f * BoulderNoise(p, 3));
+    std::array<glm::vec3, kBoulderPoints> points;
+    for (std::size_t i = 0; i < points.size(); ++i) {
+        const float roughness = 0.72f + 0.55f * BoulderNoise(p * 13 + static_cast<int>(i), 7);
+        points[i] = glm::normalize(kCorners[i]) * roughness * size;
+    }
+    return points;
+}
+
+SolidShapes InstalledSolidShapes(const std::filesystem::path& root) {
+    std::vector<std::filesystem::path> packs;
+    for (const auto& pack : Content::InstalledKitPacks(root))
+        packs.push_back(pack.directory);
+    return {LoadRockShapes(packs), LoadTrunkShapes(packs)};
+}
+
+std::uint64_t SolidKitDigest(std::uint64_t rocks, std::uint64_t trunks) {
+    if (trunks == 0)
+        return rocks;
+    const auto both = ScatterMix(rocks ^ ScatterMix(trunks));
+    return both != 0 ? both : 1;
+}
+
+SceneSolids::SceneSolids(const SolidShapes& kit, Stands stands)
+    : m_kit_trunks(RockShapesDigest(kit.trunks))
+    , m_stands(std::move(stands)) {
+    if (!m_stands)
+        throw std::invalid_argument("scene solids need their sites");
+    auto shapes = std::make_shared<std::vector<body::RockShape>>();
+    if (kit.rocks)
+        *shapes = *kit.rocks;
+    m_first = static_cast<std::uint32_t>(shapes->size());
+    const auto trunks = kit.trunks ? kit.trunks : GeneratedTrunkShapes();
+    shapes->insert(shapes->end(), trunks->begin(), trunks->end());
+    for (std::size_t kind = 0; kind < kBoulderKinds; ++kind)
+        shapes->push_back(Boulder(kind));
+    m_grown_shape = static_cast<std::uint32_t>(shapes->size());
+    shapes->push_back(GrownShape());
+    m_shapes = std::move(shapes);
+    m_digest = RockShapesDigest(m_shapes);
+}
+
+const Poses& SceneSolids::scenery(int x, int z) const {
+    static const Poses kNone;
+    const Key cell{CellOf(x), CellOf(z)};
+    if (!m_cells.contains(cell)) {
+        if (m_cells.size() >= kKeptCells) {
+            m_cells.clear();
+            m_scenery.clear();
+        }
+        for (auto pose : m_stands(cell.first, cell.second)) {
+            const auto column = ColumnOf(pose.origin);
+            // Rounding can put a site on the far edge of its cell. No column draws it twice.
+            if (Key{CellOf(column.first), CellOf(column.second)} != cell ||
+                !std::isfinite(pose.origin.y))
+                continue;
+            MakeLocal(pose, column);
+            pose.shape += m_first;
+            m_scenery[column].push_back(pose);
+        }
+        m_cells.emplace(cell, true);
+    }
+    const auto found = m_scenery.find({x, z});
+    return found == m_scenery.end() ? kNone : found->second;
+}
+
+body::ColumnRocksPtr SceneSolids::column(int x, int z, const body::ColumnRocksPtr& rocks) const {
+    const Key key{x, z};
+    if (const auto found = m_columns.find(key); found != m_columns.end())
+        return found->second;
+    auto solids = std::make_shared<body::ColumnRocks>();
+    auto& poses = solids->poses;
+    if (rocks)
+        poses = rocks->poses;
+    const auto append = [&](Poses more, std::size_t limit) {
+        std::ranges::sort(more, {}, &body::RockPose::id);
+        if (more.size() > limit)
+            more.resize(limit);
+        poses.insert(poses.end(), more.begin(), more.end());
+    };
+    append(scenery(x, z), kMaxSceneryPerColumn);
+    if (const auto grown = m_grown_columns.find(key); grown != m_grown_columns.end())
+        append(grown->second, kMaxGrownPerColumn);
+    body::ColumnRocksPtr result;
+    if (rocks && poses.size() == rocks->poses.size()) {
+        result = rocks;
+    } else if (!poses.empty()) {
+        solids->shapes = m_shapes;
+        solids->digest = ColumnDigest(m_digest, poses);
+        result = std::move(solids);
+    }
+    if (m_columns.size() >= kKeptColumns)
+        m_columns.clear();
+    m_columns.emplace(key, result);
+    return result;
+}
+
+void SceneSolids::SetGrown(std::vector<GrownTrunk> trunks) {
+    std::ranges::sort(trunks, {}, &GrownTrunk::id);
+    if (trunks == m_grown)
+        return;
+    std::map<Key, Poses> columns;
+    for (const auto& trunk : trunks) {
+        const auto column = ColumnOf(trunk.base);
+        body::RockPose pose{trunk.id, m_grown_shape, trunk.base, 0, trunk.radius};
+        pose.stretch = trunk.height / (kGrownHeight * trunk.radius);
+        MakeLocal(pose, column);
+        columns[column].push_back(pose);
+    }
+    // A changed column is made again when somebody asks. An equal one keeps its digest.
+    for (const auto* set : {&m_grown_columns, &columns})
+        for (const auto& [column, poses] : *set)
+            m_columns.erase(column);
+    m_grown_columns = std::move(columns);
+    m_grown = std::move(trunks);
+}
+
+SceneSolidSource WorldSceneSolids(SolidShapes kit) {
+    return [kit = std::move(kit)](const Systems::SHIELD_WorldSystem& world) {
+        const auto trunks = kit.trunks ? kit.trunks : GeneratedTrunkShapes();
+        // Filled at the first query, after the world loaded its biomes and structures.
+        auto state = std::make_shared<std::optional<Scenery>>();
+        auto stands = [&world, rocks = kit.rocks, trunks, state](int cell_x, int cell_z) {
+            if (!*state)
+                *state = Scenery{static_cast<std::uint64_t>(world.get_seed()),
+                                 ScatterBiomeNames(world),
+                                 WorldPlantRules(world),
+                                 WorldRockRules(world, rocks),
+                                 ScatterWorldQueries(world)};
+            Poses poses;
+            AddTrees(**state, *trunks, cell_x, cell_z, poses);
+            AddBoulders(**state, rocks, trunks->size(), cell_x, cell_z, poses);
+            return poses;
+        };
+        return std::make_shared<SceneSolids>(kit, std::move(stands));
+    };
+}
+
+} // namespace Luminumbra::World

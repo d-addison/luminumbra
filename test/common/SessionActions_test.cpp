@@ -4,12 +4,17 @@
 #include "../support/OptionalValue.h"
 #include "../support/SessionBodyWorld.h"
 
+#include "luminumbra_common/body/IntentLedger.h"
 #include "luminumbra_common/components/PlantComponents.h"
 #include "luminumbra_common/game/ItemCatalogue.h"
+#include "luminumbra_common/game/LiveCombat.h"
+#include "luminumbra_common/game/RaceBodies.h"
 #include "luminumbra_common/game/RuntimeCheckpoint.h"
 #include "luminumbra_common/game/SessionInput.h"
+#include "luminumbra_common/game/SettledEye.h"
 #include "luminumbra_common/game/ThrownItems.h"
 #include "luminumbra_common/systems/WildTrees.h"
+#include "luminumbra_common/world/BodyNeeds.h"
 #include "luminumbra_common/world/Hearths.h"
 
 #include <gtest/gtest.h>
@@ -23,6 +28,7 @@ using Luminumbra::ComponentRecord;
 using Luminumbra::Vec3;
 using luminumbra::foliage::SpeciesTemplate;
 using Luminumbra::World::PlayerAvatar;
+using Luminumbra::World::SessionBodyKey;
 using Kind = SessionActionKind;
 using Result = SessionActionResult;
 using Bytes = std::vector<std::uint8_t>;
@@ -230,6 +236,133 @@ TEST_F(SessionActionsTest, GroundWithinReachIsEditedOnceForEachRequest) {
     EXPECT_EQ(Do(1, Kind::Dig, far), Result::TooFar);
     EXPECT_FLOAT_EQ(Ground(100.0f, 112.0f).y, far.y);
     EXPECT_EQ(Do(1, Kind::Fill, Ground(102.0f, 101.0f)), Result::Occupied);
+}
+
+// The action ray starts at the eye of the race the player began as, on the host and on every
+// guest alike, so what a player can reach is what its view shows. Red: every player reached from
+// the one height of before and a lower eye changed nothing.
+TEST_F(SessionActionsTest, ThePlayersRaceDecidesWhereItsReachStarts) {
+    auto races = std::make_shared<luminumbra::game::RaceBodies>();
+    std::vector<std::string> errors;
+    ASSERT_TRUE(races->Parse(
+        R"({"schema":"luminumbra.race_bodies.v1","races":{"tall":{"selectable":true,"eye_height_mm":1000}}})",
+        errors));
+    players.SetRaces(races);
+    EXPECT_EQ(players.Admit("tall"), "tall");
+    EXPECT_EQ(players.Admit("other"), "tall") << "not a race: the first one that can be begun as";
+    EXPECT_FLOAT_EQ(players.actions().EyeHeight("tall"), 1.0f);
+    EXPECT_FLOAT_EQ(players.actions().EyeHeight(""), 1.7f);
+    EXPECT_FLOAT_EQ(players.actions().EyeHeight("unknown"), 1.7f);
+
+    const auto arrive = [&](std::uint64_t player, float x, std::string character) {
+        const auto eye = Support::StandingEye(*session, x, 100.0f);
+        ASSERT_TRUE(Tick({{Luminumbra::Net::SessionEventKind::Activate,
+                           player,
+                           1,
+                           Luminumbra::World::EncodeSessionSpawn(
+                               {.body = Luminumbra::World::SessionBodyKey(player),
+                                .anchor = eye,
+                                .character = std::move(character)})}}));
+        for (int i = 0; i < 10; ++i)
+            ASSERT_TRUE(Tick());
+    };
+    ASSERT_NO_FATAL_FAILURE(arrive(3, 110.0f, "tall"));
+    ASSERT_NO_FATAL_FAILURE(arrive(4, 118.0f, ""));
+    ASSERT_NE(players.roster().Find(3), nullptr);
+    EXPECT_EQ(players.roster().Find(3)->character, "tall");
+    EXPECT_TRUE(players.roster().Find(4)->character.empty());
+
+    // The first ground, going forward, that the default eye cannot reach and the low eye can.
+    const float reach = SessionActionReach(Kind::Dig);
+    const auto edge = [&](std::uint64_t player) {
+        const auto feet = avatars.at(players.roster().Find(player)->avatar).position;
+        for (float z = feet.z; z < feet.z + 2.0f * reach; z += 0.05f) {
+            const auto aim = Ground(feet.x, z);
+            // The eye sits a little ahead of the body: both races look along +z at the start.
+            constexpr float kAhead = 0.09f;
+            const float high = glm::distance(feet + Vec3(0.0f, 1.7f, kAhead), aim);
+            const float low = glm::distance(feet + Vec3(0.0f, 1.0f, kAhead), aim);
+            if (high > reach + 0.02f && low < reach - 0.02f)
+                return aim;
+        }
+        throw std::runtime_error("The ground has no such place");
+    };
+    EXPECT_EQ(Do(3, Kind::Dig, edge(3)), Result::Done);
+    EXPECT_EQ(Do(4, Kind::Dig, edge(4)), Result::TooFar);
+}
+
+// The ray starts at the eye that the stance and the pitch settle into, on the host and on every
+// guest alike: a player that crouches, crawls or looks down is measured from where its view is
+// and not from the standing height. Red: the ray stayed at the standing eye of the race, so a
+// crawling player reached as far as a standing one.
+TEST_F(SessionActionsTest, TheRayStartsAtTheEyeOfTheStanceAndPitchOnTheHostAndAGuest) {
+    auto races = std::make_shared<luminumbra::game::RaceBodies>();
+    std::vector<std::string> errors;
+    ASSERT_TRUE(races->Parse(
+        R"({"schema":"luminumbra.race_bodies.v1","races":{"low":{"selectable":true,
+"eye_height_mm":1500,"view_forward_mm":100,"stance_eye_mm":[1500,958,337],
+"stance_forward_mm":[100,533,346],"view_forward_by_pitch":[[0,100],[-45,120],[-90,370]]}}})",
+        errors));
+    players.SetRaces(races);
+    ASSERT_TRUE(Tick({{Luminumbra::Net::SessionEventKind::Activate,
+                       3,
+                       1,
+                       Luminumbra::World::EncodeSessionSpawn(
+                           {.body = Luminumbra::World::SessionBodyKey(3),
+                            .anchor = Support::StandingEye(*session, 112.0f, 100.0f),
+                            .character = "low"})}}));
+    for (int i = 0; i < 10; ++i)
+        ASSERT_TRUE(Tick());
+    auto* entry = session->BodyRoster().Find(Luminumbra::World::SessionBodyKey(3));
+    ASSERT_NE(entry, nullptr);
+    const auto* race = &races->Find("low");
+    // A throw changes nothing when it is refused for its hands, so it can be asked again and
+    // again: the answer tells the reach alone.
+    const float reach = SessionActionReach(Kind::Throw);
+    const auto edges = [&](std::uint8_t posture, std::int32_t pitch) {
+        auto state = entry->ledger.state();
+        state.posture = posture;
+        state.pitch = pitch;
+        entry->ledger = luminumbra::body::IntentLedger(state);
+        const auto eye = luminumbra::game::SettleEye(race, state);
+        // The nearest ground ahead that is out of reach, and the last one that is in.
+        const float feet_x = static_cast<float>(state.position_mm[0]) * 0.001f;
+        const float feet_z = static_cast<float>(state.position_mm[2]) * 0.001f;
+        std::optional<float> inside, outside;
+        for (float z = feet_z + 1.0f; z < feet_z + 16.0f; z += 0.02f) {
+            const auto aim = Ground(feet_x, z);
+            const auto at = Luminumbra::TestSupport::Value(SessionActionAim(aim));
+            const bool in = luminumbra::game::Reaches(
+                eye, at, static_cast<std::int64_t>(std::lround(reach * 1000.0f)));
+            if (in)
+                inside = z;
+            else if (inside && !outside)
+                outside = z;
+        }
+        return std::pair{inside, outside};
+    };
+    std::vector<float> edge_of_each;
+    for (const int stance : {0, 1, 2}) {
+        const auto posture = static_cast<std::uint8_t>(stance);
+        for (const auto pitch : {0, -45 * 256, -luminumbra::body::kPitchMax}) {
+            const auto [inside, outside] = edges(posture, pitch);
+            ASSERT_TRUE(inside.has_value() && outside.has_value()) << int{posture} << " " << pitch;
+            const auto feet_x = static_cast<float>(entry->ledger.state().position_mm[0]) * 0.001f;
+            // Aim just inside and just beyond the settled reach. The host decides alike for
+            // each: a guest runs the same body and table and has the same answer.
+            const auto near = Ground(feet_x, Luminumbra::TestSupport::Value(inside));
+            const auto far = Ground(feet_x, Luminumbra::TestSupport::Value(outside));
+            EXPECT_EQ(Do(3, Kind::Throw, near), Result::NothingHeld)
+                << int{posture} << " " << pitch;
+            EXPECT_EQ(Do(3, Kind::Throw, far), Result::TooFar) << int{posture} << " " << pitch;
+            edge_of_each.push_back(Luminumbra::TestSupport::Value(inside));
+            // The tick that ran the action did not move the body out of its stance.
+            EXPECT_EQ(entry->ledger.state().posture, posture);
+        }
+    }
+    // Each stance reaches its own ground: not all nine stop where the standing eye does.
+    std::ranges::sort(edge_of_each);
+    EXPECT_GT(edge_of_each.back() - edge_of_each.front(), 0.2f);
 }
 
 TEST_F(SessionActionsTest, APlayerThatAsksTooFastIsRefusedAndNobodyElseIs) {
@@ -463,6 +596,21 @@ TEST_F(SessionActionsTest, APlayerThatLeavesPutsItsItemsDown) {
     ASSERT_NE(session->GetGroundObjects().find(id), nullptr);
 }
 
+// The numbers are sent and saved, so each deed keeps its own.
+TEST(SessionActionKinds, EveryNumberFromDiggingToPuttingInIsKnown) {
+    EXPECT_FALSE(KnownSessionAction(0));
+    for (std::uint8_t kind = 1; kind <= 16; ++kind)
+        EXPECT_TRUE(KnownSessionAction(kind)) << int{kind};
+    EXPECT_FALSE(KnownSessionAction(17));
+    EXPECT_EQ(static_cast<int>(Kind::TendFire), 11);
+    EXPECT_EQ(static_cast<int>(Kind::Eat), 12);
+    EXPECT_EQ(static_cast<int>(Kind::OpenContainer), 13);
+    EXPECT_EQ(static_cast<int>(Kind::PutIn), 16);
+    EXPECT_EQ(static_cast<int>(Result::NotFood), 13);
+    EXPECT_EQ(static_cast<int>(Result::NotOpen), 14);
+    EXPECT_EQ(static_cast<int>(Result::NotHungry), 17);
+}
+
 // A swing is body input, see test/common/LiveCombat_test.cpp. The old request must not push too.
 TEST_F(SessionActionsTest, TheOldStrikeDoesNothing) {
     const auto body = [&] {
@@ -570,8 +718,8 @@ TEST_F(SessionActionsTest, HandsAreHashedAndDamagedHandsAreRefused) {
     EXPECT_FALSE(hands.Restore(damaged(0, static_cast<char>(good[0] + 1)))) << "species";
     EXPECT_FALSE(hands.Restore(damaged(8, 127))) << "count";
     EXPECT_FALSE(hands.Restore(damaged(kSecond, 1))) << "the same player twice";
-    EXPECT_FALSE(hands.Restore(damaged(kFirst + 12, 12))) << "kind";
-    EXPECT_FALSE(hands.Restore(damaged(kFirst + 13, 13))) << "result";
+    EXPECT_FALSE(hands.Restore(damaged(kFirst + 12, 17))) << "kind";
+    EXPECT_FALSE(hands.Restore(damaged(kFirst + 13, 18))) << "result";
     EXPECT_FALSE(hands.Restore(damaged(kFirst + 26, 4))) << "hand";
     EXPECT_FALSE(hands.Restore(damaged(kFirst + 28, 2))) << "item flag";
     EXPECT_FALSE(hands.Restore(damaged(kFirst + 28, 0))) << "an item in an empty place";
@@ -656,6 +804,142 @@ TEST_F(SessionActionsTest, AWildTreeIsTendedLikeAPlantAndKeepsStanding) {
     EXPECT_EQ(Do(3, Kind::Harvest, at), Result::NotRipe);
     EXPECT_EQ(Do(3, Kind::Fertilize, at), Result::Done);
     EXPECT_EQ(Plants(), before + 1);
+}
+
+class SessionEatingTest : public SessionActionsTest {
+protected:
+    void SetUp() override {
+        ASSERT_NO_FATAL_FAILURE(SessionActionsTest::SetUp());
+        std::string error;
+        items = luminumbra::game::ItemCatalogue::Installed(LUMINUMBRA_SOURCE_ROOT, error);
+        ASSERT_TRUE(items) << error;
+        session->SetItems(items);
+    }
+    // The thing lies in front of both players, and one of them takes it.
+    void Carry(std::uint64_t player, const std::string& name) {
+        std::uint32_t type = 0;
+        for (const auto& [number, id] : items->Types())
+            if (id == name)
+                type = number;
+        ASSERT_NE(type, 0u) << name;
+        const auto at = Ground(101.0f, 102.0f);
+        const auto mm = Luminumbra::TestSupport::Value(SessionActionAim(at));
+        ASSERT_NE(session->SpawnGroundObject(type, mm[0], mm[1], mm[2], 0, 0), 0u);
+        ASSERT_EQ(Do(player, Kind::PickUp, at), Result::Done);
+    }
+    std::uint32_t Food(std::uint64_t player) const {
+        return session->Needs()->Find(SessionBodyKey(player).id)->needs.food;
+    }
+    void SetFood(std::uint64_t player, const std::string& part) {
+        ASSERT_EQ(session
+                      ->SubmitCommand("needs.set " + std::to_string(SessionBodyKey(player).id) +
+                                          " 1 0 " + part,
+                                      {Luminumbra::Commands::EntryPoint::Headless,
+                                       Luminumbra::Commands::Authority::Authoritative,
+                                       Luminumbra::Commands::Permission::Modify})
+                      .status,
+                  Luminumbra::Commands::Status::Queued);
+        ASSERT_TRUE(Tick());
+    }
+    Vec3 Eye(std::uint64_t player) const {
+        return avatars[player - 1].position;
+    }
+    std::shared_ptr<const luminumbra::game::ItemCatalogue> items;
+};
+
+TEST_F(SessionEatingTest, AHungryPlayerEatsWhatItCarriesOnce) {
+    EXPECT_EQ(Do(1, Kind::Eat, Eye(1)), Result::NothingHeld);
+    ASSERT_NO_FATAL_FAILURE(Carry(1, "cooked-fish"));
+    EXPECT_EQ(Do(1, Kind::Eat, Eye(1)), Result::NotHungry);
+    ASSERT_TRUE(Hands(1).items[0]) << "a full player keeps its food";
+    ASSERT_NO_FATAL_FAILURE(SetFood(1, "0.2"));
+    ASSERT_NO_FATAL_FAILURE(SetFood(2, "0.2"));
+
+    ASSERT_EQ(Do(1, Kind::Eat, Eye(1)), Result::Done);
+    EXPECT_FALSE(Hands(1).items[0]);
+    EXPECT_NEAR(Food(1), 600'000, 1'000);
+    EXPECT_NEAR(Food(2), 200'000, 1'000) << "nobody else is fed";
+    EXPECT_EQ(Do(1, Kind::Eat, Eye(1)), Result::NothingHeld);
+    EXPECT_NEAR(Food(1), 600'000, 1'000);
+}
+
+TEST_F(SessionEatingTest, FoodInTheHandOfTheBodyIsEatenInTheSameTick) {
+    namespace body = luminumbra::body;
+    std::uint32_t fish = 0;
+    for (const auto& [number, id] : items->Types())
+        if (id == "cooked-fish")
+            fish = number;
+    const auto mm = Luminumbra::TestSupport::Value(SessionActionAim(Ground(100.4f, 100.4f)));
+    const auto id = session->SpawnGroundObject(fish, mm[0], mm[1], mm[2], 0, 0);
+    ASSERT_NE(id, 0u);
+    const auto& state = session->BodyRoster().Find(SessionBodyKey(1))->ledger.state();
+    auto poll = SessionWalkInput(state, 0.0f, 0.0f);
+    body::BodyEdge grab;
+    grab.verb_namespace = body::verbs::kHandling;
+    grab.verb = body::verbs::kGrab;
+    grab.target = luminumbra::game::GroundItemKey(id);
+    poll.edges.push_back(grab);
+    body::BodyIntentV1 command;
+    ASSERT_EQ(luminumbra::ai::SealLocalInput(*session->BodyPlan()->profile, state, poll, command),
+              luminumbra::ai::WishStatus::Ready);
+    ASSERT_TRUE(Tick({}, {{1, EncodeSessionIntents({&command, 1})}}));
+    for (int i = 0; i < 3; ++i)
+        ASSERT_TRUE(Tick());
+    ASSERT_EQ(session->BodyCustody().size(), 1u);
+    EXPECT_EQ(Do(1, Kind::Eat, Eye(1)), Result::NotHungry);
+    ASSERT_EQ(session->BodyCustody().size(), 1u);
+    ASSERT_NO_FATAL_FAILURE(SetFood(1, "0.2"));
+
+    ASSERT_EQ(Do(1, Kind::Eat, Eye(1)), Result::Done);
+    EXPECT_TRUE(session->BodyCustody().empty());
+    EXPECT_EQ(session->GetGroundObjects().find(id), nullptr);
+    EXPECT_NEAR(Food(1), 600'000, 1'000);
+}
+
+TEST_F(SessionEatingTest, WhatIsNotFoodStaysInTheHand) {
+    ASSERT_NO_FATAL_FAILURE(SetFood(1, "0.2"));
+    const auto stone = std::ranges::find_if(items->Types(), [&](const auto& entry) {
+        return items->FindByType(entry.first)->food_milli == 0;
+    });
+    ASSERT_NE(stone, items->Types().end());
+    ASSERT_NO_FATAL_FAILURE(Carry(1, stone->second));
+    EXPECT_EQ(Do(1, Kind::Eat, Eye(1)), Result::NotFood);
+    EXPECT_TRUE(Hands(1).items[0]);
+    EXPECT_NEAR(Food(1), 200'000, 1'000);
+}
+
+TEST_F(SessionEatingTest, ALoadedWorldAndTheLiveOneEatAlike) {
+    ASSERT_NO_FATAL_FAILURE(Carry(1, "cooked-fish"));
+    ASSERT_NO_FATAL_FAILURE(SetFood(1, "0.2"));
+    RuntimeCheckpointReport report;
+    std::string checkpoint;
+    const auto captured = RuntimeCheckpoint::Capture(*session, report);
+    ASSERT_TRUE(captured) << report.error;
+    ASSERT_TRUE(captured->Encode(checkpoint, report)) << report.error;
+    SessionPlayers joined;
+    auto copy = RuntimeCheckpoint::Restore(checkpoint,
+                                           Support::SessionBodyWorld(root.root_string(),
+                                                                     jobs,
+                                                                     joined,
+                                                                     Species(),
+                                                                     [this](GameSession& world) {
+                                                                         BeforeOpen(world);
+                                                                         world.SetItems(items);
+                                                                     }),
+                                           root.path(),
+                                           report);
+    ASSERT_TRUE(copy) << report.error;
+    std::string error;
+    ASSERT_TRUE(joined.BindRestored(copy->session(), error)) << error;
+    for (int i = 0; i < 20; ++i) {
+        const auto record = i == 10 ? Next({}, {{1, Input(1, Kind::Eat, Eye(1))}}) : Next();
+        ASSERT_TRUE(Support::AdvanceSession(*session, avatars, players, record));
+        ASSERT_TRUE(Support::AdvanceSession(copy->session(), copy->avatars(), joined, record));
+        ASSERT_EQ(joined.Hash(copy->session()), players.Hash(*session)) << record.tick;
+    }
+    EXPECT_EQ(Hands(1).last_result, Result::Done);
+    EXPECT_NEAR(Food(1), 600'000, 1'000);
+    EXPECT_EQ(copy->session().Needs()->Find(SessionBodyKey(1).id)->needs.food, Food(1));
 }
 
 } // namespace

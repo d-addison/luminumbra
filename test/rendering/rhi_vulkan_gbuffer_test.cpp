@@ -11,6 +11,7 @@
 #include "luminumbra_client/rendering/Shader.h"
 #include "luminumbra_client/rendering/StaticModelTex.h"
 #include "luminumbra_client/rendering/passes/GBufferPass.h"
+#include "luminumbra_client/rendering/rhi/SceneTextures.h"
 #include "luminumbra_common/animation/AnimationRuntime.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/core/Log.h"
@@ -327,6 +328,33 @@ TEST_F(RhiVulkanGBuffer, MatchesActorsWithTheirPreviousPose) {
     frame();
     EXPECT_EQ(skinned(), 4u);
     EXPECT_TRUE(moved()); // Only the bones have moved.
+
+    // One of them gets a page of its own, and the other keeps the shared array behind it.
+    const auto shared = gl_values(registry.texture("gbuffer_albedo"));
+    const std::filesystem::path made = std::filesystem::path(KIT_FIXTURE_DIR) / "moving_model";
+    Rhi::SceneTextures textures(registry);
+    textures.skinned_pages().configure({4096, 64 * kTextureMiB});
+    ASSERT_TRUE(textures.load_skinned_texture_sets(
+        {{made / "color.ktx2", made / "normal.ktx2", made / "orm.ktx2"}, {}}));
+    textures.populate_gbuffer(context);
+    entities.get<Components::SkinnedMeshComponent>(actors[1]).textureSet = 1;
+    frame();
+    EXPECT_EQ(skinned(), 6u);
+    EXPECT_NE(gl_values(registry.texture("gbuffer_albedo")), shared);
+    for (int i = 0; i < 20; ++i) {
+        textures.skinned_pages().request(0, 1000);
+        textures.skinned_pages().update();
+    }
+    EXPECT_EQ(textures.skinned_pages().view(0)->side, 512u);
+    textures.populate_gbuffer(context);
+    frame();
+    // The page goes to the second actor, so the first must find the shared array again.
+    std::swap(entities.get<Components::SkinnedMeshComponent>(actors[0]).textureSet,
+              entities.get<Components::SkinnedMeshComponent>(actors[1]).textureSet);
+    frame();
+    EXPECT_EQ(skinned(), 10u);
+    context.scene_textures = nullptr;
+    context.skinned_textures = {};
 }
 
 TEST_F(RhiVulkanGBuffer, MatchesTerrainBesideAProp) {

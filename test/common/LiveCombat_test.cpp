@@ -260,7 +260,7 @@ TEST_F(LiveCombatTest, ASpentItemIsGoneFromTheHandAndTheWorld) {
     ASSERT_EQ(logged.spent.size(), 1u);
     EXPECT_EQ(logged.spent[0].owner, SessionBodyKey(1));
     ASSERT_TRUE(logged.spent[0].item);
-    EXPECT_EQ(logged.spent[0].item->id, id);
+    EXPECT_EQ(Luminumbra::TestSupport::Value(logged.spent[0].item).id, id);
     EXPECT_TRUE(logged.custody.transfers.empty()) << "it was not dropped";
 
     // The hand is free again, and no request is left over for the next item.

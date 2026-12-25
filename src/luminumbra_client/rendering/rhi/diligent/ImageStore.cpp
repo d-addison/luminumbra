@@ -105,6 +105,8 @@ TEXTURE_FORMAT vulkan_format(StorageFormat format) {
             return TEX_FORMAT_D32_FLOAT_S8X24_UINT;
         case StorageFormat::BC7Unorm:
             return TEX_FORMAT_BC7_UNORM;
+        case StorageFormat::BC5Unorm:
+            return TEX_FORMAT_BC5_UNORM;
         case StorageFormat::RGBA32UI:
             return TEX_FORMAT_RGBA32_UINT;
         case StorageFormat::Unknown:
@@ -164,7 +166,7 @@ bool ImageStore::create(TextureHandle handle,
     const bool depth = GetTextureFormatAttribs(format).IsDepthStencil();
     if (depth)
         desc.BindFlags |= BIND_DEPTH_STENCIL;
-    else if (format != TEX_FORMAT_BC7_UNORM)
+    else if (!block_compressed(source.format))
         desc.BindFlags |= BIND_RENDER_TARGET;
     const bool storage = format == TEX_FORMAT_RGBA16_FLOAT || format == TEX_FORMAT_R32_FLOAT ||
                          format == TEX_FORMAT_RGBA32_FLOAT;
@@ -194,8 +196,8 @@ bool ImageStore::create(TextureHandle handle,
 
 bool ImageStore::create(TextureHandle handle, const LayeredImage& source, const char* label) {
     auto format = vulkan_format(source.format);
-    const bool blocks = format == TEX_FORMAT_BC7_UNORM;
-    if (blocks && source.srgb_blocks)
+    const bool blocks = block_compressed(source.format);
+    if (format == TEX_FORMAT_BC7_UNORM && source.srgb_blocks)
         format = TEX_FORMAT_BC7_UNORM_SRGB;
     if (!handle || format == TEX_FORMAT_UNKNOWN || !source.side || !source.layers ||
         !source.levels || (blocks && !device_.snapshot().adapter.block_compression))
@@ -333,6 +335,31 @@ bool ImageStore::upload_layer(TextureHandle handle,
                                     {pixels.data(), mip.RowSize, mip.DepthSliceSize},
                                     RESOURCE_STATE_TRANSITION_MODE_NONE,
                                     RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+    return true;
+}
+
+bool ImageStore::upload_rows(TextureHandle handle,
+                             std::uint32_t level,
+                             std::uint32_t first,
+                             std::span<const std::byte> pixels) {
+    const auto* image = find(handle);
+    if (!image || level >= image->texture->GetDesc().MipLevels || pixels.empty())
+        return false;
+    const auto& desc = image->texture->GetDesc();
+    const auto mip = GetMipLevelProperties(desc, level);
+    const std::uint32_t block = GetTextureFormatAttribs(desc.Format).BlockHeight;
+    const auto rows = static_cast<std::uint32_t>(pixels.size() / mip.RowSize) * block;
+    if (pixels.size() % mip.RowSize || first % block || first >= mip.LogicalHeight ||
+        rows > mip.StorageHeight - first)
+        return false;
+    device_.context().UpdateTexture(
+        image->texture,
+        level,
+        0,
+        Box(0, mip.LogicalWidth, first, std::min(first + rows, mip.LogicalHeight)),
+        {pixels.data(), mip.RowSize, pixels.size()},
+        RESOURCE_STATE_TRANSITION_MODE_NONE,
+        RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
     return true;
 }
 

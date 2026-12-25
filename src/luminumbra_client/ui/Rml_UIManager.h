@@ -185,6 +185,7 @@ public:
         std::string seed;
         std::vector<WorldGenParam> params;
         bool wildfire = false; // the rule of the new world
+        bool survival = false; // stronger needs in the new world
         int pane_x = 0;
         int pane_y = 0;
         int pane_w = 0;

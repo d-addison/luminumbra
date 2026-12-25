@@ -66,6 +66,7 @@ GAME_PATTERNS = (
     "src/luminumbra_common/world/GameSessionCombat.*",
     "src/luminumbra_common/world/GameSessionPhysics.*",
     "src/luminumbra_common/world/GameSessionPlay.*",
+    "src/luminumbra_common/world/GrownTrunks.*",
     "src/luminumbra_common/world/Hearths.*",
     "src/luminumbra_common/world/LivingDanger.*",
     "src/luminumbra_common/world/LooseProps.cpp",
@@ -79,7 +80,7 @@ GAME_PATTERNS = (
     "src/luminumbra_client/app/LocalBodySession.*",
     *("src/luminumbra_client/app/" + name + "*" for name in (
         "BushFoliage", "CaveFlourishes", "Container", "CreatureBodyAttachment",
-        "FarmSpeciesCache", "GameAssets", "Hearth", "MenuScreens", "PlantUse",
+        "FarmSpeciesCache", "GameAssets", "Hearth", "MenuScreens", "Needs", "PlantUse",
         "ProcgenPalettes", "StandInShapes", "WildfireLook")),
     # They show and play the farming, creatures and combat of this game; not for the engine.
     "src/luminumbra_client/app/DebugOverlays.cpp",

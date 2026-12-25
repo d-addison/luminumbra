@@ -202,14 +202,14 @@ RocksOf(const Systems::SHIELD_WorldSystem& world, const glm::dvec3& center, doub
             const float half_sine = Math::Sin(pose.yaw * 0.5f);
             const float half_cosine = Math::Cos(pose.yaw * 0.5f);
             for (const auto& solid : (*column.shapes)[pose.shape].solids) {
-                const auto box = luminumbra::body::BoxOf(solid);
-                const glm::dvec3 local(box.center * pose.scale);
+                const auto box = luminumbra::body::BoxOf(solid, pose);
+                const glm::dvec3 local(box.center);
                 PropBlock block;
                 block.center = corner + glm::dvec3(pose.origin) +
                                glm::dvec3(cosine * local.x + sine * local.z,
                                           local.y,
                                           cosine * local.z - sine * local.x);
-                block.half = glm::max(box.half_extents * pose.scale, glm::vec3(kThinnest));
+                block.half = glm::max(box.half_extents, glm::vec3(kThinnest));
                 block.rotation = glm::normalize(glm::quat(half_cosine, 0.0f, half_sine, 0.0f));
                 const auto away = block.center - center;
                 if (std::sqrt(glm::dot(away, away)) -
@@ -253,7 +253,7 @@ PropWorld WorldOf(const Systems::SHIELD_WorldSystem* world, std::span<const Prop
     if (!world)
         return {[](const glm::dvec3&) { return PropGroundHit{}; }, walkers};
     PropWorld out{[world](const glm::dvec3& from) { return GroundOf(*world, from); }, walkers};
-    if (world->rock_field_digest() != 0)
+    if (world->has_collision_rocks())
         out.solids = [world](const glm::dvec3& center, double radius) {
             return RocksOf(*world, center, radius);
         };

@@ -208,6 +208,8 @@ set(CLIENT_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/FrameStages.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/SceneStorage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/SceneTextures.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/SkinnedPageStore.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/SkinnedTextures.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DiagnosticStorage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DiagnosticTargets.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/WaterDraw.cpp
@@ -304,6 +306,8 @@ set(CLIENT_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/app/WildfireLook.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/InputCallbacks.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/HandsPresentation.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/NeedsPanel.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/NeedsUse.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/PropUse.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/StandInShapes.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/PlayerChoices.cpp
@@ -319,8 +323,15 @@ set(CLIENT_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/app/RuntimeStateRecorder.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/EnvironmentalAudioSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/AntColony.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/CharacterModels.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/CharacterMotion.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/CharacterPack.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/OwnBody.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/OwnBodyDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/PlayerRace.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/VisitedWildlife.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/WildlifeCapture.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/WildlifeFlight.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/WildlifeViewfinder.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/WildlifePresentation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/session/PlayerKey.cpp

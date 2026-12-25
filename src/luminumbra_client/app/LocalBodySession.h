@@ -9,6 +9,8 @@
 #include "luminumbra_common/animation/BodyPose.h"
 #include "luminumbra_common/body/BodyRegistry.h"
 #include "luminumbra_common/body/IntentLedger.h"
+#include "luminumbra_common/game/RaceBodies.h"
+#include "luminumbra_common/game/SettledEye.h"
 #include "player/BodySounds.h"
 #include "player/LocalBodyHost.h"
 #include "session/RemoteBody.h"
@@ -21,6 +23,9 @@
 
 namespace Luminumbra::world {
 class GameSession;
+}
+namespace Luminumbra::Rendering {
+struct BodyViewFrame;
 }
 namespace luminumbra::game {
 struct BipedPolicy;
@@ -44,13 +49,16 @@ public:
            Rendering::Camera& camera,
            const std::optional<glm::vec3>& restored_feet,
            Mode mode,
-           std::string& error);
+           std::string& error,
+           const luminumbra::game::RaceBody& race = luminumbra::game::DefaultRaceBody());
     // Follows a body that is already in the session and never writes to the session. `body`
     // must outlive the result. Null and `error` when there is no body yet.
-    [[nodiscard]] static std::unique_ptr<LocalBodySession> CreateRemote(world::GameSession& session,
-                                                                        Rendering::Camera& camera,
-                                                                        RemoteBody& body,
-                                                                        std::string& error);
+    [[nodiscard]] static std::unique_ptr<LocalBodySession>
+    CreateRemote(world::GameSession& session,
+                 Rendering::Camera& camera,
+                 RemoteBody& body,
+                 std::string& error,
+                 const luminumbra::game::RaceBody& race = luminumbra::game::DefaultRaceBody());
     ~LocalBodySession();
     LocalBodySession(const LocalBodySession&) = delete;
     LocalBodySession& operator=(const LocalBodySession&) = delete;
@@ -87,6 +95,19 @@ public:
     // after the frame's ticks. A parked or detached player leaves the camera alone.
     void Present(float seconds);
 
+    // Where the player's action ray starts: the eye after the stance and the pitch have settled,
+    // held back from walls, as the host works it out from the same body. The camera is only
+    // smoothed on the way to it. Empty without a presented view.
+    [[nodiscard]] const std::optional<glm::vec3>& RayOrigin() const {
+        return m_rayOrigin;
+    }
+
+    // The view of the last Present that was drawn from a committed body, or null when none was.
+    // It carries the model matrix of the body, which a drawn body of the player follows.
+    [[nodiscard]] const std::shared_ptr<const Rendering::BodyViewFrame>& View() const {
+        return m_view;
+    }
+
     // Sounds started and rejected since the last call.
     [[nodiscard]] BodySoundUpdate TakeSounds();
 
@@ -94,6 +115,7 @@ private:
     LocalBodySession(world::GameSession& session,
                      Rendering::Camera& camera,
                      std::shared_ptr<const luminumbra::game::BipedPolicy> policy,
+                     const luminumbra::game::RaceBody& race,
                      bool live);
 
     // Builds the idle body at `eye` and, when live, adds it to the roster. `like` carries the
@@ -119,6 +141,7 @@ private:
     world::GameSession& m_session;
     Rendering::Camera& m_camera;
     std::shared_ptr<const luminumbra::game::BipedPolicy> m_policy;
+    luminumbra::game::RaceBody m_race; // the view part is read every frame
     std::unique_ptr<LocalBodyHost> m_host;
     RemoteBody* m_remote = nullptr;
     // Edges of the capture that the host knows under another number, newest last.
@@ -133,7 +156,11 @@ private:
 
     luminumbra::animation::BodyRoleMap m_roles;
     luminumbra::animation::Skeleton m_skeleton;
-    float m_eyeDrop = 0.0f; // metres below the standing eye
+    float m_eyeDrop = 0.0f;     // metres below the standing eye
+    float m_eyeForward = -1.0f; // metres ahead of the body centre at a level view, <0 not set
+    std::shared_ptr<const Rendering::BodyViewFrame> m_view;
+    std::optional<glm::vec3> m_rayOrigin;
+    bool m_coverReadable = false;
 
     BodySoundTimeline m_timeline;
     BodySoundUpdate m_sounds;

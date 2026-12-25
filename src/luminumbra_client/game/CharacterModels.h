@@ -1,0 +1,167 @@
+#pragma once
+
+// The character models installed on this machine, and the figures drawn from them. A model is
+// a published body kit (mesh, clips and the rig companion it is bound by) with its textures,
+// described by a character pack. Nothing here is required: without an installed pack every
+// player keeps the stand-in figure.
+
+#include "app/PlayerFigure.h"
+#include "game/CharacterMotion.h"
+#include "game/CharacterPack.h"
+#include "luminumbra_common/animation/AnimationRuntime.h"
+#include "luminumbra_common/game/RaceBodies.h"
+
+#include <algorithm>
+#include <glm/glm.hpp>
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace Luminumbra::Client {
+
+// One race's model in one role, ready to pose.
+class CharacterFigure final : public App::PlayerFigure {
+public:
+    const std::string& mesh() const override {
+        return m_mesh;
+    }
+    std::int32_t textureSet() const override {
+        return m_texture_set;
+    }
+    const luminumbra::animation::Skeleton& skeleton() const override {
+        return m_skeleton;
+    }
+    float scale() const override {
+        return m_scale;
+    }
+    void Pose(const App::FigureMotion& motion,
+              float seconds,
+              App::FigurePlay& play,
+              luminumbra::animation::Pose& out) const override;
+
+    [[nodiscard]] const std::string& race() const {
+        return m_race;
+    }
+    [[nodiscard]] bool Has(Move move) const;
+    [[nodiscard]] std::size_t clips() const {
+        return m_clips.size();
+    }
+    // The head's triangles that the own view hides at a detail level (0 is the full detail); the
+    // last range serves any coarser level. Empty when the pack names none.
+    [[nodiscard]] IndexRange HeadHidden(std::size_t level) const {
+        if (m_head_hidden.empty())
+            return {};
+        return m_head_hidden[std::min(level, m_head_hidden.size() - 1)];
+    }
+    // Where the hand socket is, in the model's own space, for a pose made by Pose(). Empty when
+    // the kit has no such socket.
+    [[nodiscard]] std::optional<glm::mat4> HandFrame(const luminumbra::animation::Pose& pose) const;
+    // The ground speeds the clips were authored for.
+    [[nodiscard]] const MoveSpeeds& speeds() const {
+        return m_speeds;
+    }
+
+private:
+    friend class CharacterModels;
+    std::string m_race;
+    std::string m_mesh;
+    std::int32_t m_texture_set = 0;
+    float m_scale = 1.0f;
+    luminumbra::animation::Skeleton m_skeleton;
+    std::vector<luminumbra::animation::AnimationClip> m_clips;
+    std::array<int, static_cast<std::size_t>(Move::Count)> m_clip_of{}; // -1: none
+    int m_head = -1; // skeleton joint the look pitch turns
+    std::vector<IndexRange> m_head_hidden;
+    int m_hand = -1;              // skeleton joint the hand socket sits on
+    glm::mat4 m_hand_local{1.0f}; // the socket in that joint's space
+    MoveSpeeds m_speeds;
+};
+
+class CharacterModels {
+public:
+    // Looks at every pack below <root>/game-assets/characters. A missing directory is no
+    // problem. A pack that cannot be used is reported in `errors` and skipped. `races` gives
+    // the gait speeds the clips follow. Returns how many figures were made.
+    std::size_t Load(const std::filesystem::path& root,
+                     const luminumbra::game::RaceBodies& races,
+                     std::vector<std::string>& errors);
+    // Loads from one pack directory. False with `errors` when it cannot be used.
+    bool LoadPack(const std::filesystem::path& directory,
+                  const luminumbra::game::RaceBodies& races,
+                  std::vector<std::string>& errors);
+
+    [[nodiscard]] bool empty() const {
+        return m_figures.empty();
+    }
+    [[nodiscard]] std::size_t size() const {
+        return m_figures.size();
+    }
+    [[nodiscard]] const CharacterFigure* Find(std::string_view race, CharacterRole role) const;
+    // The race of the first pack, by name, or empty.
+    [[nodiscard]] std::string FirstRace() const {
+        return m_figures.empty() ? std::string{} : m_figures.front().race;
+    }
+    // The texture files of every figure, in the order of their sets, to append after the
+    // sets already loaded: `first` is the index the first of them gets.
+    struct TextureFiles {
+        std::filesystem::path albedo;
+        std::filesystem::path normal;
+        std::filesystem::path orm;
+
+        bool operator==(const TextureFiles&) const = default;
+    };
+    [[nodiscard]] const std::vector<TextureFiles>& textures() const {
+        return m_textures;
+    }
+    void AssignTextureSets(std::int32_t first);
+    // Appends the texture files after those already in `sets` and points each figure at its
+    // own. `Set` is built from an albedo, a normal and an orm path.
+    template<typename Set>
+    void AppendTextureSets(std::vector<Set>& sets) {
+        AssignTextureSets(static_cast<std::int32_t>(sets.size()));
+        for (const auto& files : m_textures)
+            sets.push_back(Set{files.albedo, files.normal, files.orm});
+    }
+
+private:
+    struct Entry {
+        std::string race;
+        CharacterRole role;
+        std::unique_ptr<CharacterFigure> figure;
+        std::size_t texture = 0; // into m_textures
+    };
+    std::vector<Entry> m_figures;
+    std::vector<TextureFiles> m_textures;
+};
+
+// Which model each other player is drawn with: the one of the race said for them, else of
+// the default race. A player with no installed model keeps the box figure.
+class VisitorFigures final : public App::PlayerFigureSource {
+public:
+    // `models` must outlive this.
+    void Use(const CharacterModels* models, std::string default_race) {
+        m_models = models;
+        m_default = std::move(default_race);
+    }
+    void SetRace(const luminumbra::body::BodyKey& key, std::string race);
+    void Forget() {
+        m_races.clear();
+    }
+    [[nodiscard]] const std::string& RaceOf(const luminumbra::body::BodyKey& key) const;
+    const App::PlayerFigure* FigureFor(const luminumbra::body::BodyKey& key) const override;
+
+private:
+    const CharacterModels* m_models = nullptr;
+    std::string m_default;
+    std::vector<std::pair<luminumbra::body::BodyKey, std::string>> m_races;
+};
+
+} // namespace Luminumbra::Client

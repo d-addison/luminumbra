@@ -20,7 +20,6 @@ namespace {
 constexpr std::string_view flag = "--timelapse-hearth-distance";
 constexpr float kMinDistance = 1.0f;
 constexpr float kMaxDistance = 30.0f;
-constexpr float kEyeHeight = 1.6f;
 constexpr float kFlameHeight = 0.3f;
 
 } // namespace
@@ -82,8 +81,8 @@ bool HearthCapture::PinWeather(world::GameSession& session) const {
 }
 
 HearthCapture::Pose HearthCapture::DefaultPose(const glm::vec3& spawn) const {
-    const float drop = kEyeHeight - kFlameHeight;
-    return {.position = spawn + glm::vec3(0.0f, kEyeHeight, 0.0f),
+    const float drop = options_.eye_height - kFlameHeight;
+    return {.position = spawn + glm::vec3(0.0f, options_.eye_height, 0.0f),
             .yaw = -90.0f,
             .pitch = -glm::degrees(std::atan2(drop, options_.distance))};
 }

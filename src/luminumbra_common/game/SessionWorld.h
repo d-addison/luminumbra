@@ -61,6 +61,13 @@ public:
                                   const std::vector<World::PlayerAvatar>& avatars,
                                   const SessionRecord& record,
                                   std::string& error);
+    // Before the session starts to tick or receives a checkpoint, like Register. The races that
+    // a guest may begin as, whose eye heights the actions of every world start from.
+    void SetRaces(std::shared_ptr<const luminumbra::game::RaceBodies> races);
+    // The race that a host gives a player who asks for `requested`; see RaceBodies::Admit.
+    [[nodiscard]] std::string Admit(std::string_view requested) const;
+    // The race of the host's own avatars, for AdoptHost. Empty is the default.
+    void SetHostCharacter(std::string character);
     // The part of a record that this class knows.
     void Save(SessionRecord& record) const;
     // Checks the restored bodies against the restored roster and gives them their modules.
@@ -91,6 +98,8 @@ private:
     World::SessionRoster m_roster;
     SessionActions m_actions;
     std::shared_ptr<const luminumbra::game::BipedPolicy> m_policy;
+    std::shared_ptr<const luminumbra::game::RaceBodies> m_races;
+    std::string m_host_character;
 };
 
 // Chooses a place for a new player near the first avatar, or near the world spawn, whose

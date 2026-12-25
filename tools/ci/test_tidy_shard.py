@@ -282,16 +282,16 @@ class ShardWorkflowTests(unittest.TestCase):
         cls.workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         cls.jobs = dict(re.findall(r"(?ms)^  (tidy(?:-shard)?):\n(.*?)(?=^  [\w-]+:\n|\Z)", cls.workflow))
 
-    def test_nine_standard_runners_keep_full_push_analysis_and_separate_caches(self):
+    def test_ten_standard_runners_keep_full_push_analysis_and_separate_caches(self):
         job = self.jobs["tidy-shard"]
-        self.assertIn("name: Static analysis / clang-tidy shard ${{ matrix.shard }}/9\n", job)
+        self.assertIn("name: Static analysis / clang-tidy shard ${{ matrix.shard }}/10\n", job)
         self.assertIn("runs-on: ubuntu-24.04\n", job)
         self.assertIn("timeout-minutes: 60\n", job)
-        self.assertRegex(job, r"strategy:\n      fail-fast: false\n      max-parallel: 4\n      matrix:\n        shard: \[1, 2, 3, 4, 5, 6, 7, 8, 9\]")
-        self.assertIn("--shard ${{ matrix.shard }}/9", job)
+        self.assertRegex(job, r"strategy:\n      fail-fast: false\n      max-parallel: 4\n      matrix:\n        shard: \[1, 2, 3, 4, 5, 6, 7, 8, 9, 10\]")
+        self.assertIn("--shard ${{ matrix.shard }}/10", job)
         self.assertIn("TIDY_CACHE_MODE: ${{ github.event_name == 'pull_request' && 'readwrite' || 'writeonly' }}", job)
-        self.assertEqual(job.count("key: tidy-cache-${{ runner.os }}-shard${{ matrix.shard }}of9-${{ github.sha }}"), 2)
-        self.assertIn("restore-keys: tidy-cache-${{ runner.os }}-shard${{ matrix.shard }}of9-\n", job)
+        self.assertEqual(job.count("key: tidy-cache-${{ runner.os }}-shard${{ matrix.shard }}of10-${{ github.sha }}"), 2)
+        self.assertIn("restore-keys: tidy-cache-${{ runner.os }}-shard${{ matrix.shard }}of10-\n", job)
         self.assertIn("if: github.event_name == 'pull_request'\n", job)
         self.assertIn("github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel')", job)
 

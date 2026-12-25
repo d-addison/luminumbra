@@ -90,6 +90,7 @@ struct RockSite {
     glm::vec3 position{0.0f}; // of a procedural rock, settled into the ground
     glm::vec3 scale{1.0f};
     glm::quat rotation{1.0f, 0.0f, 0.0f, 0.0f};
+    float yaw = 0; // `rotation` as radians about +Y
     float settle = 0;
     float part_roll = 0;    // for the choice among procedural meshes
     std::uint64_t rank = 0; // random and fixed per site

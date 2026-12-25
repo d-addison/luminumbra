@@ -472,7 +472,7 @@ Fixture: An open chest with full and empty places, an empty and a full hand, the
 
 Source links:
 
-- [data/ui/container.rml](https://github.com/d-addison/luminumbra/blob/adf38deea16aa20540d30e28424d0818bcfba9f9/data/ui/container.rml)
+- [data/ui/container.rml](https://github.com/d-addison/luminumbra/blob/cca134fc373833cce981260c6b18dc23f283480e/data/ui/container.rml)
 - [test/ui/ui_smoke_test.cpp](https://github.com/d-addison/luminumbra/blob/adf38deea16aa20540d30e28424d0818bcfba9f9/test/ui/ui_smoke_test.cpp)
 - [test/ui/ui_page_load_test.cpp](https://github.com/d-addison/luminumbra/blob/adf38deea16aa20540d30e28424d0818bcfba9f9/test/ui/ui_page_load_test.cpp)
 

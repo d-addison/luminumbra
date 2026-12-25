@@ -229,6 +229,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include <stop_token>
 #include <string>
 #include <system_error>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -1327,7 +1328,13 @@ struct PlayerVerbs {
     Luminumbra::Rendering::Camera& camera;
     Luminumbra::Client::IAudioManager* audio;
     Luminumbra::world::GameSession& session;
+    // Where the action ray starts: the settled eye of the own body, as the host works it out,
+    // and else the camera. The camera is smoothed on its way there.
+    std::optional<glm::vec3> ray = {};
 
+    [[nodiscard]] glm::vec3 Eye() const {
+        return ray ? *ray : glm::vec3(camera.Position);
+    }
     [[nodiscard]] bool Down(int key) const {
         return router.GameplayKeyAllowed(key) && glfwGetKey(window, key) == GLFW_PRESS;
     }
@@ -1582,8 +1589,7 @@ static void HandleTerraformVerbs(const PlayerVerbs& verbs) {
         return;
     // Aim where the player looks: a point ~5 m down the camera ray.
     constexpr float kReach = 5.0f, kRadius = 3.0f;
-    const glm::vec3 aim =
-        glm::vec3(verbs.camera.Position) + glm::normalize(verbs.camera.Front) * kReach;
+    const glm::vec3 aim = verbs.Eye() + glm::normalize(verbs.camera.Front) * kReach;
     const int n = world->EditTerrainVoxel(
         Luminumbra::Vec3(aim.x, aim.y, aim.z), kRadius, fill, verbs.session.GetPhysicsSystem());
     const float height = world->GetTerrainHeightAt(aim.x, aim.z);
@@ -1607,6 +1613,8 @@ static void HandleTerraformVerbs(const PlayerVerbs& verbs) {
                          aim.y,
                          aim.z);
 }
+
+static constexpr const char* kEatSound = "creature_feed"; // chewing
 
 static const char* VisitActionSound(Luminumbra::world::GameSession& session,
                                     Luminumbra::world::SessionActionKind kind,
@@ -1633,6 +1641,8 @@ static const char* VisitActionSound(Luminumbra::world::GameSession& session,
             return prop ? nullptr : "item_pick_up";
         case Kind::Throw:
             return prop ? nullptr : "item_throw";
+        case Kind::Eat:
+            return kEatSound;
         default:
             return nullptr;
     }
@@ -1649,7 +1659,7 @@ static void HearVisitDeeds(Luminumbra::Client::VisitClient& visit,
         glm::vec3 at(deed.at_mm[0], deed.at_mm[1], deed.at_mm[2]);
         at *= 0.001f;
         const char* const event = VisitActionSound(session, deed.kind, at, deed.item == 0);
-        if (deed.kind == Kind::Throw || deed.kind == Kind::Equip)
+        if (deed.kind == Kind::Throw || deed.kind == Kind::Equip || deed.kind == Kind::Eat)
             at = visit.HandsAt(deed).value_or(at);
         if (deed.kind == Kind::Equip)
             handed.push_back(Luminumbra::Client::Audio::EquipSound(
@@ -1678,7 +1688,7 @@ static bool HandlePropVerbs(
     const App::PropGroundHeight ground = [world](double x, double z) {
         return world->GetTerrainHeightAt(static_cast<float>(x), static_cast<float>(z));
     };
-    const glm::dvec3 eye(verbs.camera.Position);
+    const glm::dvec3 eye(verbs.Eye());
     const glm::dvec3 front(verbs.camera.Front);
     const auto held = props->HeldBy(body);
     const auto sight =
@@ -1697,6 +1707,27 @@ static bool HandlePropVerbs(
     return held || sight;
 }
 
+// Eat the food in the hand with the use key, and write the prompt for it. `hands` is what a
+// visitor carries. `eat` asks the simulation. True while the use key means the food.
+static bool HandleFoodVerbs(const PlayerVerbs& verbs,
+                            std::uint64_t body,
+                            const Luminumbra::world::SessionHands* hands,
+                            bool busy,
+                            const std::function<void()>& eat) {
+    using IA = Luminumbra::Client::InputAction;
+    namespace App = Luminumbra::Client::App;
+    const bool use = verbs.Pressed(IA::Interact, verbs.app.interactions.foodUse);
+    verbs.app.hud.game->needsBody = body;
+    const auto food = busy ? std::nullopt : App::FoodAtHand(verbs.session, body, hands);
+    if (!food)
+        return false;
+    verbs.app.hud.game->usePrompt =
+        App::EatPrompt(*food, KeyDisplayLabel(verbs.player.key(IA::Interact)));
+    if (use)
+        eat();
+    return true;
+}
+
 // Open the container in front of the player with the use key, and put the held item away. True
 // while the use key means a container.
 static bool HandleContainerVerbs(const PlayerVerbs& verbs,
@@ -1710,10 +1741,10 @@ static bool HandleContainerVerbs(const PlayerVerbs& verbs,
     const bool use = verbs.Pressed(IA::Interact, edges.containerUse);
     if (verbs.Pressed(IA::PutAway, edges.putAway))
         game.containerScreen.PutAway(hands, now);
-    const auto* seen = busy ? nullptr
-                            : App::ContainerInSight(hands,
-                                                    glm::dvec3(verbs.camera.Position),
-                                                    glm::dvec3(verbs.camera.Front));
+    const auto* seen =
+        busy
+            ? nullptr
+            : App::ContainerInSight(hands, glm::dvec3(verbs.Eye()), glm::dvec3(verbs.camera.Front));
     if (!seen)
         return false;
     game.usePrompt = App::ContainerPrompt(
@@ -1746,6 +1777,10 @@ static const std::string& FirstOf(const std::string& error, const std::string& o
     return error.empty() ? other : error;
 }
 
+// The use key means the first of these that is there: a hearth, a loose prop, a container, the food
+// in the hand, a plant. What the player looks at comes before what the hand holds, except that food
+// is eaten before a plant is used.
+//
 // The same keys in a visited world. Nothing changes here: the host decides, and its answer
 // arrives with a later tick.
 static void HandleVisitVerbs(const PlayerVerbs& verbs,
@@ -1783,25 +1818,30 @@ static void HandleVisitVerbs(const PlayerVerbs& verbs,
                 species[static_cast<std::size_t>(hud.game->farmSelectedSpecies) % species.size()]
                     .id;
         }
-        const glm::vec3 eye(verbs.camera.Position);
+        const glm::vec3 eye = verbs.Eye();
         (void)visit.Act(kind, eye, verbs.camera.Front, planted);
     };
     const auto ask = [&](IA key, bool& previous, Kind kind) {
         if (verbs.Pressed(key, previous))
             send(kind);
     };
+    const bool at_food = HandleFoodVerbs(
+        verbs, visit.body_id(), visit.hands(), at_hearth || at_prop || at_container, [&] {
+            send(Kind::Eat);
+        });
     if (const auto* world = verbs.session.GetWorldSystem()) {
         using PlantVerb = Luminumbra::Client::App::PlantVerb;
         // The same point the request will aim at.
         const auto aimed = Luminumbra::Client::AimVisitAction(Kind::Water,
                                                               *world,
                                                               verbs.session.GetGroundObjects(),
-                                                              glm::vec3(verbs.camera.Position),
+                                                              verbs.Eye(),
                                                               verbs.camera.Front,
                                                               {},
                                                               nullptr);
-        const auto used = aimed ? UsePlant(verbs, aimed->aim, at_hearth || at_prop || at_container)
-                                : std::nullopt;
+        const auto used =
+            aimed ? UsePlant(verbs, aimed->aim, at_hearth || at_prop || at_container || at_food)
+                  : std::nullopt;
         if (used)
             send(*used == PlantVerb::Water  ? Kind::Water
                  : *used == PlantVerb::Feed ? Kind::Fertilize
@@ -1859,12 +1899,15 @@ static void ShowVisitAnswers(const PlayerVerbs& verbs,
     }
 }
 
+static const std::optional<glm::vec3> kNoRayOrigin;
+
 static void HandlePlayerVerbs(ClientAppContext& g_app,
                               GLFWwindow* window,
                               GameState currentState,
                               const RuntimeScenarioConfig& scenario_config,
                               const std::filesystem::path& root_dir,
                               const Luminumbra::Client::LocalBodyHost* player,
+                              const std::optional<glm::vec3>& rayOrigin,
                               Luminumbra::Rendering::Camera* g_camera,
                               Luminumbra::Client::IAudioManager* audioManager,
                               Luminumbra::world::GameSession* gameSession,
@@ -1883,7 +1926,7 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
         return;
     }
     const PlayerVerbs verbs{
-        g_app, window, inputRouter, *player, *g_camera, audioManager, *gameSession};
+        g_app, window, inputRouter, *player, *g_camera, audioManager, *gameSession, rayOrigin};
     const auto container_hands =
         Luminumbra::Client::App::LocalContainerHands(*gameSession, visit, ui);
     if (ui)
@@ -1915,7 +1958,23 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
                         });
     const bool at_container =
         HandleContainerVerbs(verbs, container_hands, at_hearth || at_prop, frame_seconds);
-    HandleFarmingVerbs(verbs, g_procgen, at_hearth || at_prop || at_container);
+    const bool at_food =
+        HandleFoodVerbs(verbs,
+                        Luminumbra::Client::App::LoneAvatar(*gameSession),
+                        nullptr,
+                        at_hearth || at_prop || at_container,
+                        [&] {
+                            const auto result = gameSession->SubmitCommand(
+                                "needs.eat_held",
+                                {Luminumbra::Commands::EntryPoint::Shortcut,
+                                 Luminumbra::Commands::Authority::Authoritative});
+                            if (result.status == Luminumbra::Commands::Status::Queued ||
+                                result.status == Luminumbra::Commands::Status::Ok)
+                                verbs.Play(kEatSound, glm::vec3(g_camera->Position));
+                            else
+                                LUMINUMBRA_CORE_WARN("Eating: {}", result.message);
+                        });
+    HandleFarmingVerbs(verbs, g_procgen, at_hearth || at_prop || at_container || at_food);
     if (gameSession->GetWorldSystem())
         HandleTerraformVerbs(verbs);
 }
@@ -2780,7 +2839,16 @@ int main(int argc, char* argv[]) {
         argc, argv, g_app.capture.timelapse_frames, hearth_error);
     if (!capture_hearth)
         return refuse_verdict_run(hearth_error);
-    g_app.hud.game->hearthCapture.Configure(*capture_hearth);
+    g_app.hud.game->playerRace.LoadLogged(root_dir);
+    // A capture is drawn the same on every machine, whatever this player chose.
+    if (g_app.capture.timelapse_frames == 0)
+        g_app.hud.game->playerRace.LoadChoiceLogged();
+    g_app.hud.game->playerRace.LoadModelsLogged(root_dir, g_app.hud.game->characters);
+    {
+        auto hearth = *capture_hearth;
+        hearth.eye_height = g_app.hud.game->playerRace.HearthEyeHeight(hearth.eye_height);
+        g_app.hud.game->hearthCapture.Configure(hearth);
+    }
     if (capture_hearth->enabled)
         g_app.capture.timelapse_settle_frames =
             std::max(g_app.capture.timelapse_settle_frames,
@@ -3023,6 +3091,7 @@ int main(int argc, char* argv[]) {
         std::vector<Luminumbra::Client::WorldGenParam> params;
         std::string id;
         bool wildfire = false; // the rule of a created world
+        bool survival = false; // its other rule
     };
     Luminumbra::Client::WorldEntry<EntryRequest> world_entry;
     // GLFW callbacks cannot capture main's locals. These point to the entry
@@ -3031,6 +3100,9 @@ int main(int argc, char* argv[]) {
     static const UiInputRouter* entry_router = nullptr;
     static ImVec4 entry_cancel_bounds{};
     static bool entry_cancel_visible = false;
+    // The same for the loading screen of a visit: a press counts only while it shows.
+    static bool visit_loading_visible = false;
+    static bool visit_cancel_pressed = false;
     static double entry_cursor_x = 0.0;
     static double entry_cursor_y = 0.0;
 
@@ -3482,6 +3554,8 @@ int main(int argc, char* argv[]) {
         // Before any world opens: the drawn kit rocks also block.
         gameSession->SetRockFieldSource(
             Luminumbra::World::WorldRockFields(g_app.kits.CollisionShapes()));
+        gameSession->SetSceneSolidSource(
+            Luminumbra::World::WorldSceneSolids(g_app.kits.SceneShapes()));
         if (!game_asset_startup_error.empty())
             LUMINUMBRA_CORE_WARN("{}", game_asset_startup_error);
         // Share the existing startup refusal/teardown path; no world exists yet.
@@ -3570,9 +3644,13 @@ int main(int argc, char* argv[]) {
             Luminumbra::Client::ReadWildlifeTable(root_dir, table, errors);
             std::vector<Luminumbra::Rendering::RenderPipeline::SkinnedTextureFiles> sets;
             for (const auto& model : table.models)
-                sets.push_back({root_dir / model.albedo, root_dir / model.normal});
+                sets.push_back(
+                    {root_dir / model.albedo,
+                     root_dir / model.normal,
+                     model.orm.empty() ? std::filesystem::path{} : root_dir / model.orm});
+            g_app.hud.game->characters.AppendTextureSets(sets);
             if (!renderPipeline.load_skinned_texture_sets(sets))
-                LUMINUMBRA_CORE_ERROR("Some animals will be untextured");
+                LUMINUMBRA_CORE_ERROR("Some moving models have no usable textures; see above");
         }
         return 0;
     };
@@ -3620,6 +3698,8 @@ int main(int argc, char* argv[]) {
             window, [](GLFWwindow* callback_window, int key, int scancode, int action, int mods) {
                 if (key == GLFW_KEY_ESCAPE && entry_router->LegacyScreenFocused())
                     entry_input->cancel_input(action == GLFW_PRESS);
+                if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS && visit_loading_visible)
+                    visit_cancel_pressed = true;
                 key_callback(callback_window, key, scancode, action, mods);
             });
         glfwSetWindowCloseCallback(window, [](GLFWwindow*) { entry_input->cancel_input(true); });
@@ -4297,7 +4377,8 @@ int main(int argc, char* argv[]) {
                                  .world_type = type,
                                  .params = params,
                                  .id = {},
-                                 .wildfire = g_uiManager->GetWorldCreationPreviewState().wildfire});
+                                 .wildfire = g_uiManager->GetWorldCreationPreviewState().wildfire,
+                                 .survival = g_uiManager->GetWorldCreationPreviewState().survival});
             });
         g_uiManager->SetServerBrowser(
             [&]() -> Luminumbra::Net::ServerBrowser& { return serverBrowser; },
@@ -5060,7 +5141,8 @@ int main(int argc, char* argv[]) {
     const auto showHeld = [&] {
         const auto own =
             g_localPlayer->Walking() ? std::optional(g_localPlayer->State().key) : std::nullopt;
-        heldDraws.Update(hands.Held(*gameSession, own, *g_camera), kitGround);
+        heldDraws.Update(hands.Held(*gameSession, own, *g_camera, g_app.hud.game->ownBody.Hand()),
+                         kitGround);
         heldDraws.Lay(gameSession->GetGroundObjects(), g_camera->Position, kitGround);
     };
     widgetServices["assets.kits"] = kitBrowser.Widget(worldAvailable);
@@ -5740,6 +5822,24 @@ int main(int argc, char* argv[]) {
         host.OnFocus(inputCallbackBindings.window_focused);
         host.ApplyKeyBindings(g_systemConfig); // user.controls.* (rebindable)
     };
+    // The body that the player's own race draws for itself, in its own world and in a visited one.
+    const auto present_own_body = [&](float seconds) {
+        if (!g_localPlayer)
+            return;
+        const auto* physics = gameSession->GetPhysicsSystem();
+        g_app.hud.game->ownBody.Present(
+            gameSession.scene(),
+            renderPipeline,
+            g_app.hud.game->characters,
+            g_app.hud.game->playerRace.id(),
+            *g_localPlayer,
+            seconds,
+            physics && Luminumbra::Client::OwnBody::WallAhead(
+                           *physics,
+                           g_localPlayer->State(),
+                           luminumbra::game::WallProbeOf(g_app.hud.game->playerRace.Body(),
+                                                         g_localPlayer->State().posture)));
+    };
     // A return to the host can bring another body, so this also replaces a player view.
     const auto follow_visiting_player = [&] {
         if (g_localPlayer) {
@@ -5748,8 +5848,12 @@ int main(int argc, char* argv[]) {
             release_player_controller();
         }
         std::string error; // No body yet: the next frame asks again.
-        g_localPlayer =
-            LocalBodySession::CreateRemote(*gameSession, *g_camera, *together->body(), error);
+        // The host decides the race of a guest, whatever it asked for.
+        if (together->world() && together->body()->Body())
+            g_app.hud.game->playerRace.Grant(
+                together->Character(together->body()->Body()->ledger.state().key.id));
+        g_localPlayer = LocalBodySession::CreateRemote(
+            *gameSession, *g_camera, *together->body(), error, g_app.hud.game->playerRace.Body());
         if (g_localPlayer)
             bind_local_player();
     };
@@ -5792,7 +5896,8 @@ int main(int argc, char* argv[]) {
                     : std::nullopt,
                 scenario_config.active() || benchmark_v4 ? LocalBodySession::Mode::Parked
                                                          : LocalBodySession::Mode::Live,
-                playerError);
+                playerError,
+                g_app.hud.game->playerRace.Body());
             if (g_localPlayer) {
                 bind_local_player();
             } else {
@@ -6174,17 +6279,23 @@ int main(int argc, char* argv[]) {
                     return WorldEntryResult::Pending;
                 }
                 activate_loaded_world();
-                // A created world starts without wildfire. The rule applies from its first tick.
-                if (request.create && request.wildfire) {
+                // A created world starts gentle and without wildfire. A rule applies from its first
+                // tick and is saved with the world.
+                for (const auto& [chosen, command, name] :
+                     {std::tuple{request.wildfire, "danger.wildfire 1", "Wildfire"},
+                      std::tuple{request.survival, "needs.survival 1", "Survival"}}) {
+                    if (!request.create || !chosen)
+                        continue;
                     const auto rule = gameSession->SubmitCommand(
-                        "danger.wildfire 1",
+                        command,
                         {Luminumbra::Commands::EntryPoint::Console,
                          Luminumbra::Commands::Authority::Authoritative});
                     if (rule.status != Luminumbra::Commands::Status::Queued &&
                         rule.status != Luminumbra::Commands::Status::Ok) {
-                        LUMINUMBRA_CORE_ERROR("Wildfire stays off: {}", rule.message);
+                        LUMINUMBRA_CORE_ERROR("{} stays off: {}", name, rule.message);
                         if (g_uiManager)
-                            g_uiManager->ShowMessage("Wildfire could not be turned on.");
+                            g_uiManager->ShowMessage(std::string(name) +
+                                                     " could not be turned on.");
                     }
                 }
                 if (benchmark_v4 && request.create)
@@ -6327,6 +6438,7 @@ int main(int argc, char* argv[]) {
         prepare_world_entry();
         renderPipeline.cancel_waterfall_adoption();
         release_player_controller();
+        g_app.hud.game->playerRace.Grant({});
         together->DropBody();
         together->others.Forget();
         g_app.propDraws.Clear();
@@ -6396,7 +6508,8 @@ int main(int argc, char* argv[]) {
                                                      : together->Activity();
         const float progress = gameSession.visiting() ? 0.95f : together->progress().value_or(0.0f);
         Luminumbra::Client::DrawLoadingOverlay(activity, progress, 0, 1, "Hosted world");
-        bool leave = glfwGetKey(window, GLFW_KEY_ESCAPE) == GLFW_PRESS;
+        visit_loading_visible = true;
+        bool leave = std::exchange(visit_cancel_pressed, false);
         if (g_app.overlay.imgui_enabled) {
             ImGui::SetNextWindowPos(ImVec2(20.0f, 20.0f));
             ImGui::Begin("Hosted world controls",
@@ -6436,6 +6549,7 @@ int main(int argc, char* argv[]) {
         config.own_directory = gameSession->GetSaveRootPath();
         config.directory = config.own_directory / "multiplayer";
         config.before_release = release_visited_world;
+        config.character = g_app.hud.game->playerRace.id();
         together = std::make_unique<Luminumbra::Client::VisitClient>(
             std::move(config),
             serverBrowser,
@@ -6817,6 +6931,7 @@ int main(int argc, char* argv[]) {
             glfwPollEvents();
             RefreshInputOwnership(window);
         }
+        visit_loading_visible = false; // until this frame draws it again
         rb_poll_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
                                                                _rb_poll_t0)
                          .count();
@@ -7314,7 +7429,31 @@ int main(int argc, char* argv[]) {
                     follow_visiting_player();
                     if (g_localPlayer)
                         g_localPlayer->Present(deltaTime);
+                    present_own_body(deltaTime);
                     const auto* own = together->body()->Body();
+                    g_app.hud.game->visitors.Use(&g_app.hud.game->characters,
+                                                 g_app.hud.game->playerRace.id());
+                    // Each player is drawn as the race that the host gave it.
+                    for (const auto& entry : gameSession->BodyRoster().entries())
+                        if (const auto race = together->Character(entry.ledger.state().key.id);
+                            !race.empty())
+                            g_app.hud.game->visitors.SetRace(entry.ledger.state().key, race);
+                    together->others.UseFigures(&g_app.hud.game->visitors);
+                    // Each model asks for the wall pull with the probe of its own race and stance.
+                    together->others.UseWallProbe([physics = gameSession->GetPhysicsSystem(),
+                                                   visitors = &g_app.hud.game->visitors,
+                                                   table = &g_app.hud.game->playerRace.Table()](
+                                                      const luminumbra::body::BodyKey& key,
+                                                      const glm::vec3& feet,
+                                                      const glm::quat& turn,
+                                                      std::size_t posture) {
+                        return physics && Luminumbra::Client::OwnBody::WallAheadOf(
+                                              *physics,
+                                              feet,
+                                              turn * glm::vec3(0.0f, 0.0f, 1.0f),
+                                              luminumbra::game::WallProbeOf(
+                                                  table->Find(visitors->RaceOf(key)), posture));
+                    });
                     together->others.Update(
                         gameSession.scene(),
                         gameSession->BodyRoster(),
@@ -7698,6 +7837,7 @@ int main(int argc, char* argv[]) {
                             scenario_drive == ScenarioRunner::InGameDrive::kFallThrough &&
                             !g_app.capture.timelapse_moon && g_app.capture.timelapse_frames <= 0)
                             g_localPlayer->Present(deltaTime);
+                        present_own_body(deltaTime);
                         developerConsole.ReportSessionResults(gameSession->TakeCommandResults());
                         Luminumbra::Client::PollSessionFault(
                             *gameSession, [&] { glfwSetWindowShouldClose(window, GLFW_TRUE); });
@@ -9294,6 +9434,7 @@ int main(int argc, char* argv[]) {
                                       scenario_config,
                                       root_dir,
                                       g_localPlayer ? &g_localPlayer->Host() : nullptr,
+                                      g_localPlayer ? g_localPlayer->RayOrigin() : kNoRayOrigin,
                                       g_camera.get(),
                                       audioManager.get(),
                                       gameSession.get(),

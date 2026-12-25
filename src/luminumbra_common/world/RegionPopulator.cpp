@@ -4,6 +4,7 @@
 #include "../systems/SHIELD_WorldSystem.h"
 #include "ActiveRegionLedger.h"
 #include "RegionRng.h"
+#include "TerrainSpawn.h"
 #include "WildlifeGround.h"
 
 #include <algorithm>
@@ -49,6 +50,13 @@ bool KeepsItsDistance(const luminumbra::ai::WildlifeBounds& bounds,
     return animals < bounds.animals_per_square &&
            (!hunts || predators < bounds.predators_per_square);
 }
+// The drawn place, or one beside it when a rock or a trunk stands there.
+std::optional<glm::vec3>
+ClearGround(const Luminumbra::Systems::SHIELD_WorldSystem& terrain, float x, float z) {
+    return Luminumbra::World::AnimalGroundClearOfSolids(terrain,
+                                                        {x, terrain.GetTerrainHeightAt(x, z), z});
+}
+
 } // namespace
 
 std::vector<RegionPopulator::Founder>
@@ -83,8 +91,8 @@ RegionPopulator::Plan(std::uint64_t seed,
             const auto draw =
                 attempt == 0 ? slot * 3
                              : founders->size() * 3 + (slot * (kPlacements - 1) + attempt - 1) * 2;
-            const float x = coordinate(key.x, draw);
-            const float z = coordinate(key.z, draw + 1);
+            float x = coordinate(key.x, draw);
+            float z = coordinate(key.z, draw + 1);
             if (!ground.LivesAt(id, x, z)) {
                 if (attempt == 0)
                     break;
@@ -93,6 +101,12 @@ RegionPopulator::Plan(std::uint64_t seed,
             // Test generated terrain and water only. Resident water depends on streaming.
             if (!ground.Dry(x, z))
                 continue;
+            const auto clear = ClearGround(terrain, x, z);
+            if (!clear || !ground.LivesAt(id, clear->x, clear->z) ||
+                !ground.Dry(clear->x, clear->z))
+                continue;
+            x = clear->x;
+            z = clear->z;
             const auto square = luminumbra::ai::SquareOfPosition(x, z);
             if (bounds &&
                 (!KeepsItsDistance(*bounds, around.players, plan, x, z, hunts) ||

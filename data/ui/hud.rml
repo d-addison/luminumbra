@@ -24,6 +24,22 @@
         </div>
         <!-- What the use keys do to the thing in reach, low in the center. Filled by the client. -->
         <div class="hud-use hidden" id="use_prompt"></div>
+        <!-- What the body needs, low on the left. A row shows below data-low percent and is marked
+             below data-bad, or for a moment after a change. data-cue is heard when it gets worse. -->
+        <div class="hud-needs hidden" id="needs_panel">
+            <div class="hud-need hidden" data-need="food" data-low="50" data-bad="25" data-cue="body_breath">
+                <span class="hud-need-name">Food</span><div class="hud-need-track"><div class="hud-need-bar"></div></div>
+            </div>
+            <div class="hud-need hidden" data-need="warmth" data-low="50" data-bad="25" data-cue="body_breath">
+                <span class="hud-need-name">Warmth</span><div class="hud-need-track"><div class="hud-need-bar"></div></div>
+            </div>
+            <div class="hud-need hidden" data-need="dryness" data-low="50" data-bad="25" data-cue="body_breath">
+                <span class="hud-need-name">Dry</span><div class="hud-need-track"><div class="hud-need-bar"></div></div>
+            </div>
+            <div class="hud-need hidden" data-need="energy" data-low="25" data-bad="10">
+                <span class="hud-need-name">Energy</span><div class="hud-need-track"><div class="hud-need-bar"></div></div>
+            </div>
+        </div>
         <div id="notification" class="notification hidden">
             <span id="notification_text"></span>
         </div>

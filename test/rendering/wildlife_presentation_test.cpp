@@ -1,8 +1,10 @@
 // How animals and ants look in normal play: clip choice, facing, newborns, the
 // dead and the ant trail, plus the promise that none of it writes simulation state.
 
+#include "../support/OptionalValue.h"
 #include "../support/UniqueTempPath.h"
 #include "game/AntColony.h"
+#include "game/WildlifeFlight.h"
 #include "game/WildlifePresentation.h"
 #include "luminumbra_common/ai/CreatureReproductionSystem.h"
 #include "luminumbra_common/ai/CreatureSpeciesRegistry.h"
@@ -19,6 +21,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -883,4 +886,366 @@ TEST(AntTrail, MeshIsBoundedCulledAndLeavesTheColonyAlone) {
         EXPECT_EQ(registry.get<C::ForagerComponent>(entity).cell_x, 12);
         EXPECT_EQ(registry.get<C::TransformComponent>(entity).position, Vec3(0.0f));
     }
+}
+
+namespace {
+namespace anim = luminumbra::animation;
+constexpr const char* kOwnSpecies = "dusk_heron";
+constexpr std::array<const char*, 6> kOwnClips = {
+    "fold", "unfold", "take_off", "fly", "glide", "land"};
+
+// The table with an `own` entry for one species, with or without the flight clips.
+nlohmann::json TableWithOwn(bool clips) {
+    auto table = nlohmann::json::parse(TableText());
+    nlohmann::json own = {{"mesh", "own.lmesh"},
+                          {"idle_clip", "own.idle.lanim"},
+                          {"walk_clip", "own.walk.lanim"},
+                          {"albedo", "own_albedo.ltex"},
+                          {"normal", "own_normal.ltex"},
+                          {"gait", "own.gait.json"},
+                          {"scale", {0.5, 0.5, 0.5}}};
+    if (clips)
+        for (const auto* name : kOwnClips)
+            own["clips"][name] = std::string(name) + ".lanim";
+    table["species"][kOwnSpecies]["own"] = own;
+    return table;
+}
+
+// Installs the shipped grovestrider files as the finished model of kOwnSpecies. Every flight
+// clip is the walk clip, so each plays something the idle clip does not.
+void InstallOwnFiles(const std::filesystem::path& root, bool clips) {
+    namespace fs = std::filesystem;
+    const auto dir = root / kInstalledCreaturesDirectory / kOwnSpecies;
+    fs::create_directories(dir);
+    const auto models = SourceRoot() / "data/models/creatures/grovestrider";
+    const auto textures = SourceRoot() / "data/textures/creatures/grovestrider";
+    fs::copy_file(models / "grovestrider.lmesh", dir / "own.lmesh");
+    fs::copy_file(models / "grovestrider.idle.lanim", dir / "own.idle.lanim");
+    fs::copy_file(models / "grovestrider.walk.lanim", dir / "own.walk.lanim");
+    fs::copy_file(models / "grovestrider.gait.json", dir / "own.gait.json");
+    fs::copy_file(textures / "grovestrider_albedo_256.ltex", dir / "own_albedo.ltex");
+    fs::copy_file(textures / "grovestrider_normal_256.ltex", dir / "own_normal.ltex");
+    if (clips)
+        for (const auto* name : kOwnClips)
+            fs::copy_file(models / "grovestrider.walk.lanim", dir / (std::string(name) + ".lanim"));
+}
+
+struct OwnWorld {
+    OwnWorld(bool installed, bool clips)
+        : root(TableWithOwn(clips).dump()) {
+        if (installed)
+            InstallOwnFiles(root.Path(), clips);
+        std::vector<std::string> unused;
+        species.LoadFromDirectory(SourceRoot() / "data/common/creatures/species", unused);
+        loaded = LoadWildlife(root.Path(), species, library, errors);
+    }
+    const WildlifeLook& Look(const char* id) const {
+        return *library.Find(species.FindByName(id)->species_id());
+    }
+    TableRoot root;
+    luminumbra::ai::CreatureSpeciesRegistry species;
+    WildlifeLibrary library;
+    std::vector<std::string> errors;
+    bool loaded = false;
+};
+
+std::size_t SharedModelCount() {
+    WildlifeTable table;
+    std::vector<std::string> errors;
+    EXPECT_TRUE(ParseWildlifeTable(TableText(), table, errors));
+    return table.models.size();
+}
+} // namespace
+
+TEST(WildlifeOwnText, NamesEveryProblem) {
+    const auto refuses = [](auto change, const std::string& what) {
+        auto table = TableWithOwn(true);
+        change(table["species"][kOwnSpecies]["own"]);
+        WildlifeTable parsed;
+        std::vector<std::string> errors;
+        EXPECT_FALSE(ParseWildlifeTable(table.dump(), parsed, errors)) << what;
+        EXPECT_NE(Joined(errors).find("species 'dusk_heron' own"), std::string::npos)
+            << Joined(errors);
+        EXPECT_NE(Joined(errors).find(what), std::string::npos) << Joined(errors);
+    };
+    WildlifeTable parsed;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(ParseWildlifeTable(TableWithOwn(true).dump(), parsed, errors)) << Joined(errors);
+    const auto row =
+        std::ranges::find(parsed.species, std::string(kOwnSpecies), &WildlifeSpecies::id);
+    ASSERT_TRUE(row->own);
+    EXPECT_EQ(Luminumbra::TestSupport::Value(row->own).clips.size(), 6u);
+    EXPECT_EQ(Luminumbra::TestSupport::Value(row->own).scale, Vec3(0.5f));
+    EXPECT_EQ(Luminumbra::TestSupport::Value(row->own).orm, "") << "a surface map is optional";
+    auto surfaced = TableWithOwn(true);
+    surfaced["species"][kOwnSpecies]["own"]["orm"] = "own_orm.ktx2";
+    WildlifeTable with_orm;
+    ASSERT_TRUE(ParseWildlifeTable(surfaced.dump(), with_orm, errors)) << Joined(errors);
+    const auto mapped =
+        std::ranges::find(with_orm.species, std::string(kOwnSpecies), &WildlifeSpecies::id);
+    EXPECT_EQ(Luminumbra::TestSupport::Value(mapped->own).orm, "own_orm.ktx2");
+    EXPECT_EQ(row->own_model, static_cast<std::size_t>(-1)) << "parsing installs nothing";
+
+    refuses([](auto& own) { own["mesh"] = "../own.lmesh"; }, "'mesh' must be a file name");
+    refuses([](auto& own) { own["mesh"] = "data/x.lmesh"; }, "'mesh' must be a file name");
+    refuses([](auto& own) { own.erase("gait"); }, "'gait' must be a file name");
+    refuses([](auto& own) { own["scale"] = {0.0, 1.0, 1.0}; }, "'scale'");
+    refuses([](auto& own) { own["clips"]["swim"] = "swim.lanim"; }, "unknown clip 'swim'");
+    refuses([](auto& own) { own["clips"]["fly"] = "a/b.lanim"; }, "'fly' must be a file name");
+    refuses([](auto& own) { own["wings"] = 2; }, "unknown field 'wings'");
+}
+
+TEST(WildlifeOwnModels, AreOnlyUsedWhereTheirFilesAreInstalled) {
+    const OwnWorld without(false, true);
+    ASSERT_TRUE(without.loaded) << Joined(without.errors);
+    EXPECT_TRUE(without.errors.empty()) << Joined(without.errors);
+    const auto& shared = without.Look(kOwnSpecies);
+    EXPECT_FALSE(shared.own_model);
+    EXPECT_EQ(shared.scale, Vec3(0.5f, 0.95f, 0.55f)) << "the shared model keeps its build";
+    EXPECT_FALSE(shared.proportions.empty());
+    EXPECT_FALSE(shared.rig->flight.any());
+    EXPECT_EQ(shared.texture_set, 0);
+
+    const OwnWorld installed(true, true);
+    ASSERT_TRUE(installed.loaded) << Joined(installed.errors);
+    EXPECT_TRUE(installed.errors.empty()) << Joined(installed.errors);
+    const auto& own = installed.Look(kOwnSpecies);
+    EXPECT_TRUE(own.own_model);
+    EXPECT_EQ(own.scale, Vec3(0.5f)) << "its own scale, not the shared model's";
+    EXPECT_TRUE(own.proportions.empty()) << "the shared model's joints do not reshape it";
+    EXPECT_EQ(own.texture_set, static_cast<std::int32_t>(SharedModelCount()));
+    EXPECT_NE(own.rig, shared.rig);
+    EXPECT_TRUE(own.rig->flight.any());
+    EXPECT_GT(own.rig->flight.take_off.duration, 0.0f);
+    EXPECT_EQ(installed.Look("grovestrider").texture_set, 0) << "other species are untouched";
+    EXPECT_FALSE(installed.Look("grovestrider").own_model);
+
+    WildlifeTable table;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(ReadWildlifeTable(installed.root.Path(), table, errors));
+    EXPECT_EQ(table.models.size(), SharedModelCount() + 1) << "the texture sets include it";
+    EXPECT_TRUE(table.models.back().installed);
+    errors.clear();
+    ASSERT_TRUE(ReadWildlifeTable(without.root.Path(), table, errors));
+    EXPECT_EQ(table.models.size(), SharedModelCount());
+}
+
+TEST(WildlifeOwnModels, AnUnusableFileOnlyCostsTheSpeciesItsOwnModel) {
+    namespace fs = std::filesystem;
+    {
+        const OwnWorld broken(true, true);
+        std::ofstream(broken.root.Path() / kInstalledCreaturesDirectory / kOwnSpecies / "own.lmesh",
+                      std::ios::binary | std::ios::trunc)
+            << "not a mesh";
+        WildlifeLibrary library;
+        std::vector<std::string> errors;
+        ASSERT_TRUE(LoadWildlife(broken.root.Path(), broken.species, library, errors));
+        EXPECT_NE(Joined(errors).find("own.lmesh"), std::string::npos) << Joined(errors);
+        const auto& look = *library.Find(broken.species.FindByName(kOwnSpecies)->species_id());
+        EXPECT_FALSE(look.own_model);
+        EXPECT_EQ(look.scale, Vec3(0.5f, 0.95f, 0.55f));
+        EXPECT_EQ(look.texture_set, 0);
+        EXPECT_FALSE(look.rig->flight.any());
+    }
+    {
+        const OwnWorld missing(true, true);
+        fs::remove(missing.root.Path() / kInstalledCreaturesDirectory / kOwnSpecies /
+                   "own.walk.lanim");
+        WildlifeLibrary library;
+        std::vector<std::string> errors;
+        ASSERT_TRUE(LoadWildlife(missing.root.Path(), missing.species, library, errors));
+        EXPECT_FALSE(library.Find(missing.species.FindByName(kOwnSpecies)->species_id())->own_model)
+            << "a required file that is not there leaves the shared model";
+    }
+    {
+        const OwnWorld loose(true, true);
+        fs::remove(loose.root.Path() / kInstalledCreaturesDirectory / kOwnSpecies /
+                   "take_off.lanim");
+        WildlifeLibrary library;
+        std::vector<std::string> errors;
+        ASSERT_TRUE(LoadWildlife(loose.root.Path(), loose.species, library, errors));
+        EXPECT_NE(Joined(errors).find("'take_off' is missing"), std::string::npos)
+            << Joined(errors);
+        const auto& look = *library.Find(loose.species.FindByName(kOwnSpecies)->species_id());
+        EXPECT_TRUE(look.own_model) << "a missing optional clip is only left out";
+        EXPECT_EQ(look.rig->flight.take_off.duration, 0.0f);
+        EXPECT_GT(look.rig->flight.fly.duration, 0.0f);
+    }
+}
+
+namespace {
+using Mode = C::CreatureFlightMode;
+
+FlightClips Clips(std::initializer_list<FlightClip> present) {
+    FlightClips clips;
+    for (const auto which : present) {
+        switch (which) {
+            case FlightClip::Fold:
+                clips.fold.duration = 1.0f;
+                break;
+            case FlightClip::Unfold:
+                clips.unfold.duration = 1.0f;
+                break;
+            case FlightClip::TakeOff:
+                clips.take_off.duration = 1.0f;
+                break;
+            case FlightClip::Fly:
+                clips.fly.duration = 1.0f;
+                break;
+            case FlightClip::Glide:
+                clips.glide.duration = 1.0f;
+                break;
+            case FlightClip::Land:
+                clips.land.duration = 1.0f;
+                break;
+            case FlightClip::None:
+                break;
+        }
+    }
+    return clips;
+}
+
+FlightClip RunFlight(FlightPlayback& playback, const FlightClips& clips, Mode mode, float seconds) {
+    for (float t = 0.0f; t < seconds - 1e-4f; t += 0.25f)
+        StepFlight(playback, clips, mode, 0.25f);
+    return playback.clip;
+}
+} // namespace
+
+TEST(WildlifeFlightClips, OpenTheWingsThenClimbThenFlyThenGlideThenLandThenFold) {
+    const auto all = Clips({FlightClip::Fold,
+                            FlightClip::Unfold,
+                            FlightClip::TakeOff,
+                            FlightClip::Fly,
+                            FlightClip::Glide,
+                            FlightClip::Land});
+    FlightPlayback playback;
+    EXPECT_EQ(RunFlight(playback, all, Mode::Grounded, 0.5f), FlightClip::None);
+    EXPECT_EQ(RunFlight(playback, all, Mode::TakingOff, 0.25f), FlightClip::Unfold);
+    EXPECT_EQ(RunFlight(playback, all, Mode::TakingOff, 0.5f), FlightClip::Unfold);
+    EXPECT_EQ(RunFlight(playback, all, Mode::TakingOff, 0.5f), FlightClip::TakeOff)
+        << "the unfold has run its second";
+    EXPECT_EQ(RunFlight(playback, all, Mode::TakingOff, 3.0f), FlightClip::TakeOff);
+    EXPECT_FLOAT_EQ(playback.time, 1.0f) << "the climb holds its last frame";
+    EXPECT_EQ(RunFlight(playback, all, Mode::Flying, 2.5f), FlightClip::Fly);
+    EXPECT_LT(playback.time, 1.0f) << "the flapping loops";
+    EXPECT_EQ(RunFlight(playback, all, Mode::Circling, 0.25f), FlightClip::Glide);
+    EXPECT_EQ(RunFlight(playback, all, Mode::Landing, 0.25f), FlightClip::Land);
+    EXPECT_EQ(RunFlight(playback, all, Mode::Landing, 2.0f), FlightClip::Land);
+    EXPECT_EQ(RunFlight(playback, all, Mode::Grounded, 0.25f), FlightClip::Fold);
+    EXPECT_EQ(RunFlight(playback, all, Mode::Grounded, 1.0f), FlightClip::None)
+        << "the wings are folded, back to idle and walk";
+}
+
+TEST(WildlifeFlightClips, FallBackToTheNearestClipTheSpeciesHas) {
+    FlightPlayback playback;
+    const auto flap = Clips({FlightClip::Fly});
+    StepFlight(playback, flap, Mode::Grounded, 0.1f);
+    EXPECT_EQ(RunFlight(playback, flap, Mode::TakingOff, 0.25f), FlightClip::Fly);
+    EXPECT_EQ(RunFlight(playback, flap, Mode::Circling, 0.25f), FlightClip::Fly);
+    EXPECT_EQ(RunFlight(playback, flap, Mode::Landing, 0.25f), FlightClip::Fly);
+    EXPECT_EQ(RunFlight(playback, flap, Mode::Grounded, 0.25f), FlightClip::None)
+        << "no fold, no wait";
+
+    FlightPlayback sail;
+    const auto glide = Clips({FlightClip::Glide, FlightClip::Land});
+    StepFlight(sail, glide, Mode::Grounded, 0.1f);
+    EXPECT_EQ(RunFlight(sail, glide, Mode::TakingOff, 0.25f), FlightClip::Glide);
+    EXPECT_EQ(RunFlight(sail, glide, Mode::Flying, 0.25f), FlightClip::Glide);
+    EXPECT_EQ(RunFlight(sail, glide, Mode::Landing, 0.25f), FlightClip::Land);
+}
+
+TEST(WildlifeFlightClips, ASpeciesWithoutFlightClipsStaysOnTheGroundClips) {
+    FlightPlayback playback;
+    const FlightClips none;
+    for (const auto mode :
+         {Mode::Grounded, Mode::TakingOff, Mode::Flying, Mode::Circling, Mode::Landing})
+        EXPECT_EQ(RunFlight(playback, none, mode, 0.5f), FlightClip::None);
+}
+
+TEST(WildlifeFlightClips, SomethingAlreadyAloftStartsOnItsSteadyClipWithoutTheTransition) {
+    const auto all = Clips({FlightClip::Fold,
+                            FlightClip::Unfold,
+                            FlightClip::TakeOff,
+                            FlightClip::Fly,
+                            FlightClip::Glide,
+                            FlightClip::Land});
+    FlightPlayback aloft;
+    EXPECT_EQ(RunFlight(aloft, all, Mode::Flying, 0.25f), FlightClip::Fly);
+    FlightPlayback coming_down;
+    EXPECT_EQ(RunFlight(coming_down, all, Mode::Landing, 0.25f), FlightClip::Land);
+    FlightPlayback grounded;
+    EXPECT_EQ(RunFlight(grounded, all, Mode::Grounded, 0.25f), FlightClip::None)
+        << "an animal first seen on the ground has its wings folded";
+}
+
+TEST(WildlifeFlightPresentation, TheDrawnPoseFollowsTheFlightMode) {
+    const OwnWorld world(true, true);
+    ASSERT_TRUE(world.loaded) << Joined(world.errors);
+    entt::registry registry;
+    const auto fly = [&](const char* name) {
+        const auto entity = registry.create();
+        registry.emplace<C::CreatureComponent>(entity).species_id =
+            world.species.FindByName(name)->species_id();
+        registry.emplace<C::TransformComponent>(entity).position = Vec3(4.0f, 2.0f, 6.0f);
+        registry.emplace<C::CreatureFlightComponent>(entity);
+        AttachWildlifeModel(registry, entity, *world.species.FindByName(name), world.library, 0.0f);
+        return entity;
+    };
+    const auto own = fly(kOwnSpecies);
+    const auto shared = fly("grovestrider");
+    const auto set = [&](entt::entity entity, Mode mode) {
+        auto& flight = registry.get<C::CreatureFlightComponent>(entity);
+        flight.mode = mode;
+        flight.heading_x = 0.0f;
+        flight.heading_z = 1.0f;
+    };
+    const auto clip_of = [&](entt::entity entity) {
+        return registry.get<WildlifeMotion>(entity).flight.clip;
+    };
+    const auto update = [&](int frames) {
+        for (int i = 0; i < frames; ++i)
+            UpdateWildlifePresentation(registry, kFrame);
+    };
+
+    update(2);
+    EXPECT_EQ(clip_of(own), FlightClip::None);
+    set(own, Mode::TakingOff);
+    set(shared, Mode::TakingOff);
+    update(2);
+    EXPECT_EQ(clip_of(own), FlightClip::Unfold);
+    set(own, Mode::Flying);
+    set(shared, Mode::Flying);
+    update(2);
+    EXPECT_EQ(clip_of(own), FlightClip::Fly);
+    EXPECT_EQ(clip_of(shared), FlightClip::None) << "the shared model has no flight clips";
+    set(own, Mode::Circling);
+    update(2);
+    EXPECT_EQ(clip_of(own), FlightClip::Glide);
+    set(own, Mode::Landing);
+    update(2);
+    EXPECT_EQ(clip_of(own), FlightClip::Land);
+    set(own, Mode::Grounded);
+    update(2);
+    EXPECT_EQ(clip_of(own), FlightClip::Fold);
+
+    // The pose in the air is the flight clip's, not the idle clip's.
+    set(own, Mode::Flying);
+    update(10);
+    const auto& motion = registry.get<WildlifeMotion>(own);
+    const auto& rig = *motion.look->rig;
+    ASSERT_EQ(motion.flight.clip, FlightClip::Fly);
+    std::vector<float> expected;
+    anim::ComputeJointPalette(
+        rig.skeleton, anim::SamplePose(rig.skeleton, rig.flight.fly, motion.flight.time), expected);
+    std::vector<float> idle;
+    anim::ComputeJointPalette(
+        rig.skeleton,
+        anim::SamplePose(rig.skeleton, rig.idle, static_cast<float>(motion.idle_time)),
+        idle);
+    const auto& palette = registry.get<anim::AnimationPlayerComponent>(own).palette;
+    ASSERT_EQ(palette.size(), expected.size());
+    for (std::size_t i = 0; i < palette.size(); ++i)
+        EXPECT_NEAR(palette[i], expected[i], 1e-4f);
+    EXPECT_NE(expected, idle);
 }

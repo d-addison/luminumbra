@@ -78,38 +78,38 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 4843,
+      "bytes": 5134,
       "license": "MIT",
       "path": "data/common/creatures/presentation.json",
-      "sha256": "a45f485a2e0feedaac93132c523246de9197191c10c08b3e96ea39da598a2619",
+      "sha256": "551a65b6f6db18d2396d7210bda86cb8d028e9e68d787e31202019648a986479",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 886,
+      "bytes": 885,
       "license": "MIT",
       "path": "data/common/creatures/species/ashen_corvid.json",
-      "sha256": "79fb946bac729e2b03f101f92fb1ade4af2850c5af0407bdc39c1dd057da74e4",
+      "sha256": "cd58954bc0cd868df2fff9e0b38c84550100b4c55b96528bf5025f0c6f0359fc",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
+      "bytes": 221,
+      "license": "MIT",
+      "path": "data/common/creatures/species/dusk_heron.json",
+      "sha256": "1e043dbd7f6aefc92675b6bc83e913ce7d5706fe011c065d946b9da14b57841a",
       "source": "Luminumbra first-party runtime data"
     },
     {
       "bytes": 222,
       "license": "MIT",
-      "path": "data/common/creatures/species/dusk_heron.json",
-      "sha256": "bf0f659a24eb87de25548d525102cd48b7c62c8f1d50ad2b5043582530ce5c6d",
-      "source": "Luminumbra first-party runtime data"
-    },
-    {
-      "bytes": 225,
-      "license": "MIT",
       "path": "data/common/creatures/species/ember_skink.json",
-      "sha256": "d7fb97ab663aa24060238e12519132b775b39ec4937f833aa17ebb9ee9e70633",
+      "sha256": "664c93ca68a122de7740153065a6e1b22f764e5eb9ab1b5c7940ab9abcc04f44",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 230,
+      "bytes": 226,
       "license": "MIT",
       "path": "data/common/creatures/species/glimmer_finch.json",
-      "sha256": "89ee60060bc861281517ea7135926c716188e0bb726d32cfdd5d3674fd00b5ab",
+      "sha256": "3b66ec274f733b3ff1ce0415700fc921e512f40e5c77b49bd5f3477290e702e1",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -127,10 +127,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 895,
+      "bytes": 893,
       "license": "MIT",
       "path": "data/common/creatures/species/lumen_moth.json",
-      "sha256": "f8c2e140d291234b9011c1e8c3401797ed112524c527e6e28b185cda84f2630f",
+      "sha256": "448fb5f323863032b48f5a66415124157133864050c012d2b2282dfd0e97b340",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -187,6 +187,13 @@
       "license": "MIT",
       "path": "data/common/foliage/species/perennial.json",
       "sha256": "561d86043a6292e51dc639b2b54082637482f8abaae40d2f70fb77f322e14763",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
+      "bytes": 798,
+      "license": "MIT",
+      "path": "data/common/game/races.json",
+      "sha256": "4e07f2c9e268cbfc04517627532a311a4ccb0c0d4b1db75f32bc72f389535ff0",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -785,10 +792,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 1609,
+      "bytes": 2874,
       "license": "MIT",
       "path": "data/ui/hud.rml",
-      "sha256": "67d1f34027bd1e927c054e5cb831ffad9e73d1e46412b2ed1c1bc39089057c21",
+      "sha256": "430c02bef49cd880cba3b07eddf95ec67df64dc17a80602b7fdd832c7048180f",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -806,10 +813,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 3674,
+      "bytes": 4293,
       "license": "MIT",
       "path": "data/ui/pages.rcss",
-      "sha256": "bf661f94a2dce6f0466f5ba1aca9452a7ea16a282a07b6e8689fd333560ea7f1",
+      "sha256": "b57f200d52b917625c6b75f6d58f72e11f2ddc99ca01da7378302d0ac9b7de67",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -848,10 +855,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 27479,
+      "bytes": 27996,
       "license": "MIT",
       "path": "data/ui/world_creation.rml",
-      "sha256": "92472779872552f96f9f90540b78446841d31f79b9d608b1b1144af2729a39f2",
+      "sha256": "7088293f0bbcd7441ff70d72ee63edb3ba7ea4de59b4fac803f8929c7a477251",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -1601,6 +1608,13 @@
       "license": "MIT",
       "path": "test/fixtures/world_content/make_kit_materials.py",
       "sha256": "c323eedb3da3cf4d2ec4ad3ae210ffeadb3f790cce3dce33f16b0e84adf6af6f",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 1418,
+      "license": "MIT",
+      "path": "test/fixtures/world_content/make_moving_model.py",
+      "sha256": "41658098273dc944177f7fa1d2cec23d67a01dbd12eb8002ab07a15391939c54",
       "source": "Luminumbra test fixtures"
     },
     {

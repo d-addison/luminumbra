@@ -7,10 +7,13 @@
 #include "HearthLook.h"
 #include "HearthSounds.h"
 #include "HearthUse.h"
+#include "NeedsUse.h"
 #include "PlantUse.h"
 #include "StandInShapes.h"
 #include "WildfireLook.h"
 #include "luminumbra_client/game/AntColony.h"
+#include "luminumbra_client/game/OwnBody.h"
+#include "luminumbra_client/game/PlayerRace.h"
 #include "luminumbra_client/game/WildlifeCapture.h"
 #include "luminumbra_common/ai/CreatureSpeciesRegistry.h"
 #include "luminumbra_common/foliage/SpeciesRegistry.h"
@@ -100,6 +103,10 @@ struct HudGameState {
     ContainerScreen containerScreen;
     WildfireLooks wildfireLooks; // its burning plants
     HearthCapture hearthCapture;
+    Luminumbra::Client::PlayerRace playerRace; // the race this player plays and its body settings
+    Luminumbra::Client::CharacterModels characters; // the models installed here, often none
+    Luminumbra::Client::VisitorFigures visitors;    // which of them other players wear
+    Luminumbra::Client::OwnBody ownBody; // the player's own body in the first person view
     // The use keys and prompt of the hearth in reach. The prompt is written once per frame
     // of play and shown once, so it clears itself.
     HearthUse hearthUse;
@@ -108,6 +115,9 @@ struct HudGameState {
     PlantUse plantUse;
     std::string usePrompt;
     std::string usePromptShown;
+    // The body whose needs are shown: the player's own, alone or visiting. 0 for none.
+    std::uint64_t needsBody = 0;
+    NeedsDisplay needs;
     Luminumbra::Client::WildlifeCapture wildlifeCapture;
 };
 

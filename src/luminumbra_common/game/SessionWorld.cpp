@@ -103,6 +103,19 @@ bool SessionPlayers::Register(GameSession& session,
            session.RegisterModule("actions", StateModule(m_actions)) == SessionModuleResult::Ok;
 }
 
+void SessionPlayers::SetRaces(std::shared_ptr<const luminumbra::game::RaceBodies> races) {
+    m_races = std::move(races);
+    m_actions.SetRaces(m_races);
+}
+
+std::string SessionPlayers::Admit(std::string_view requested) const {
+    return m_races ? m_races->Admit(requested) : std::string{};
+}
+
+void SessionPlayers::SetHostCharacter(std::string character) {
+    m_host_character = std::move(character);
+}
+
 bool SessionPlayers::AdoptHost(GameSession& session,
                                std::vector<World::PlayerAvatar>& avatars,
                                std::size_t own) {
@@ -114,7 +127,10 @@ bool SessionPlayers::AdoptHost(GameSession& session,
     record.tick = session.GetSimulationTickCount() + 1;
     for (std::size_t i = 0; i < avatars.size(); ++i) {
         // A later avatar only needs a name until it departs below.
-        if (!m_roster.Adopt(i + 1, static_cast<std::uint32_t>(i), plan->avatars[i]) ||
+        if (!m_roster.Adopt(i + 1,
+                            static_cast<std::uint32_t>(i),
+                            plan->avatars[i],
+                            i < own ? Admit(m_host_character) : std::string{}) ||
             (i < own && plan->avatars[i] != World::SessionBodyKey(i + 1)))
             return false;
         if (i >= own)
@@ -383,6 +399,7 @@ WorldSessionHost::WorldSessionHost(GameSession& session,
               .spawn =
                   [this](std::uint64_t player, std::vector<std::uint8_t>& bytes) {
                       World::SessionSpawn spawn{.body = World::SessionBodyKey(player)};
+                      spawn.character = m_players.Admit(m_join.RequestedCharacter(player));
                       if (!FindSessionSpawn(m_session, m_avatars, m_taken, spawn.anchor))
                           return false;
                       m_taken.push_back(spawn.anchor);

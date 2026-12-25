@@ -389,6 +389,7 @@ struct InteractionEdgeState {
     bool terraformFill = false;
     // Loose props everywhere.
     bool propUse = false;
+    bool foodUse = false;
     bool containerUse = false;
     bool putAway = false;
     // Only while visiting a world.

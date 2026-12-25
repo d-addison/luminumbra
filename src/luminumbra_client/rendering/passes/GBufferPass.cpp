@@ -12,6 +12,7 @@
 #include "../rhi/DrawResources.h"
 #include "../rhi/GBufferDraw.h"
 #include "../rhi/ReadPixels.h"
+#include "../rhi/SceneTextures.h"
 #include "DebugViewPass.h"
 #include "InstanceCullPass.h"
 #include "ShadowPass.h"
@@ -285,6 +286,7 @@ void GBufferPass::select_body_view(entt::entity owner,
                                    std::shared_ptr<const BodyViewFrame> frame,
                                    BodyPass pass) {
     m_bodyCaster = nullptr;
+    m_creatureCasters.clear(); // they may refer to the frame that is replaced here
     m_bodyFrame = std::move(frame);
     m_bodyOwner = owner;
     m_bodyPass = pass;
@@ -1209,6 +1211,7 @@ void GBufferPass::destroy_instanced_static_mesh() {
 void GBufferPass::destroy_skinned_mesh() {
     m_palette.reset();
     m_bodyCaster = nullptr;
+    m_creatureCasters.clear();
     m_bodyFrame.reset();
     m_bodyOwner = entt::null;
     std::erase_if(m_mesh_preparation->pending, [](const auto& pending) { return pending.skinned; });
@@ -3378,12 +3381,11 @@ void GBufferPass::prepare_creature_casters(const RenderContext& ctx,
                                     const Components::SkinnedMeshComponent,
                                     const anim::AnimationPlayerComponent>();
     for (const auto entity : view) {
-        // A selected body already casts from its own frame.
-        if (m_bodyFrame && entity == m_bodyOwner) {
-            continue;
-        }
+        // The player's own body stands where its frame puts it, and never loses its place to
+        // an animal. Its caster keeps the head that the first person view hides.
+        const bool own = m_bodyFrame && entity == m_bodyOwner;
         const auto& transform = view.get<const Components::TransformComponent>(entity);
-        const float distance = glm::distance(ctx.camera->Position, transform.position);
+        const float distance = own ? 0.0f : glm::distance(ctx.camera->Position, transform.position);
         if (!(distance <= kTreeCasterMaxDistance)) {
             continue;
         }
@@ -3391,18 +3393,21 @@ void GBufferPass::prepare_creature_casters(const RenderContext& ctx,
         const auto& player = view.get<const anim::AnimationPlayerComponent>(entity);
         const auto found = m_skinnedMeshCache.find(info.meshPath);
         const Mesh* mesh = found != m_skinnedMeshCache.end() ? found->second.get() : nullptr;
+        const std::span<const float> palette = own ? std::span<const float>(m_bodyFrame->palette)
+                                                   : std::span<const float>(player.palette);
         // The caster upload never grows the shared palette buffer.
         if (!mesh || !mesh->jointCount ||
-            player.palette.size() != static_cast<std::size_t>(mesh->jointCount) * 16 ||
-            player.palette.size() * sizeof(float) > m_palette.capacity_bytes()) {
+            palette.size() != static_cast<std::size_t>(mesh->jointCount) * 16 ||
+            palette.size() * sizeof(float) > m_palette.capacity_bytes()) {
             continue;
         }
-        m_creatureCasters.push_back({.mesh = mesh,
-                                     .level = anim::SelectSkinLod(distance, mesh->skinLods.size()),
-                                     .model = SkinnedModel(transform, info),
-                                     .morph = DrawMorphWeights(*mesh, &player),
-                                     .palette = player.palette,
-                                     .distance = distance});
+        m_creatureCasters.push_back(
+            {.mesh = mesh,
+             .level = anim::SelectSkinLod(distance, mesh->skinLods.size()),
+             .model = own ? m_bodyFrame->model : SkinnedModel(transform, info),
+             .morph = DrawMorphWeights(*mesh, &player),
+             .palette = palette,
+             .distance = distance});
     }
     if (m_creatureCasters.size() > kCreatureCasterBudget) {
         const auto end =
@@ -3527,7 +3532,10 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
 
     int lastMask = LodFade::steps;
     auto& reduced = m_reducedPalette;
-    std::int32_t texture_set = 0; // each set holds an albedo and a normal layer
+    std::int32_t texture_set = -1;
+    const Rhi::SkinnedPageView* page = nullptr;
+    auto* textures = ctx.scene_textures;
+    const float pixels_per_slope = std::abs(skinned_proj[1][1]) * float(ctx.internal_h()) * 0.5f;
     for (auto entity : view) {
         auto const& transform = view.get<const Components::TransformComponent>(entity);
         auto const& mesh_info = view.get<const Components::SkinnedMeshComponent>(entity);
@@ -3557,6 +3565,16 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
             continue;
         }
         const bool local = body && m_bodyPass == BodyPass::Local && !m_bodyFrame->third_person;
+        if (textures && !ctx.frozen_replay) {
+            // How tall the model is on screen decides how large its textures are.
+            const auto sphere = TransformInstanceSphere(model, base->boundingSphere, 1.0f);
+            const float away = glm::distance(camera.Position, glm::vec3(sphere)) - sphere.w;
+            const float tall = 2.0f * float(ctx.internal_h()); // Close enough to touch.
+            textures->skinned_pages().request(
+                static_cast<u32>(mesh_info.textureSet),
+                local || away <= 0.0f ? tall
+                                      : std::min(tall, 2.0f * sphere.w * pixels_per_slope / away));
+        }
         const auto requested =
             local || base->skinLods.empty()
                 ? std::size_t{0}
@@ -3609,13 +3627,24 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
             const auto morph = DrawMorphWeights(*mesh, &player);
             const auto skeleton = reinterpret_cast<std::uintptr_t>(player.skeleton);
             shader->setVec4("u_morphWeights", morph);
-            if (stage.samples.skin && mesh_info.textureSet != texture_set) {
+            if (mesh_info.textureSet != texture_set) {
                 texture_set = mesh_info.textureSet;
-                const auto layer = [&](int first) { // a negative layer means none is loaded
-                    return first < 0 ? first : first + 2 * texture_set;
-                };
-                shader->setInt("u_skinnedAlbedoLayer", layer(ctx.skinned_albedo_layer));
-                shader->setInt("u_skinnedNormalLayer", layer(ctx.skinned_normal_layer));
+                const auto set = static_cast<u32>(texture_set);
+                page = textures ? textures->skinned_pages().view(set) : nullptr;
+                // A negative layer means none is loaded.
+                int albedo = -1, normal = -1;
+                if (page) {
+                    albedo = 0;
+                    normal = page->maps[1] ? 0 : -1;
+                } else if (stage.samples.skin && ctx.skinned_albedo_layer >= 0) {
+                    const int first = textures ? textures->skinned_set_layer(set) : 2 * texture_set;
+                    albedo = first < 0 ? -1 : ctx.skinned_albedo_layer + first;
+                    normal = first < 0 ? -1 : ctx.skinned_normal_layer + first;
+                }
+                shader->setInt("u_skinnedAlbedoLayer", albedo);
+                shader->setInt("u_skinnedNormalLayer", normal);
+                shader->setInt("u_staticNormalsBound", page != nullptr);
+                shader->setInt("u_staticSurfaceLayer", page && page->maps[2] ? 0 : -1);
             }
             const SurfaceStateModel::SurfaceView coat_view{
                 glm::distance(camera.Position, glm::vec3(model[3])), static_cast<unsigned>(level)};
@@ -3636,7 +3665,8 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
                                        Rhi::ParameterWriter(identity),
                                        ranges,
                                        entity,
-                                       skeleton})) {
+                                       skeleton,
+                                       page ? page->maps : std::array<Rhi::TextureHandle, 3>{}})) {
                 stats.refusal = FarWorldRefusal::HostAttachFailed;
                 if (capture)
                     capture->abort();

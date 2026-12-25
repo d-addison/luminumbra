@@ -261,6 +261,7 @@ RmlUiManager::PreviewState RmlUiManager::GetWorldCreationPreviewState() const {
     st.seed = ReadFormControlValue(doc->GetElementById("world_seed"), "");
     st.worldType = ReadFormControlValue(doc->GetElementById("world_type"), "default");
     st.wildfire = ReadFormControlValue(doc->GetElementById("world_wildfire"), "off") == "on";
+    st.survival = ReadFormControlValue(doc->GetElementById("world_needs"), "gentle") == "survival";
 
     // Selected weather pill (defaults to clear).
     Rml::ElementList pills;

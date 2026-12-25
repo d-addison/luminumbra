@@ -57,6 +57,7 @@ float SessionActionReach(SessionActionKind kind) {
         case Kind::PutIn:
             return kSessionContainerReach;
         case Kind::Equip:
+        case Kind::Eat:
             break;
     }
     return std::numeric_limits<float>::max();

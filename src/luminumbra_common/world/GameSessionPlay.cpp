@@ -1,3 +1,4 @@
+#include "../core/Log.h"
 #include "../game/ItemCatalogue.h"
 #include "../game/ItemContainers.h"
 #include "../game/ThrownItems.h"
@@ -6,8 +7,10 @@
 #include "Hearths.h"
 #include "LivingDanger.h"
 #include "LooseProps.h"
+#include "SessionAction.h"
 #include "WorldContainers.h"
 
+#include <algorithm>
 #include <memory>
 #include <string>
 #include <utility>
@@ -55,6 +58,50 @@ WorldContainers* GameSession::PlacedContainers() const {
 
 ThrownItems* GameSession::Thrown() const {
     return m_playModules ? &m_playModules->thrown : nullptr;
+}
+
+const BodyNeedsModule* GameSession::Needs() const {
+    return m_playModules ? &m_playModules->needs : nullptr;
+}
+
+SessionActionResult GameSession::MayEat(const body::BodyKey& owner, std::uint32_t type) const {
+    using Result = SessionActionResult;
+    const auto* items = Items();
+    const auto* item = items ? items->FindByType(type) : nullptr;
+    if (!item || item->food_milli == 0)
+        return Result::NotFood;
+    const auto* person = m_playModules ? m_playModules->needs.Find(owner.id) : nullptr;
+    if (!person)
+        return Result::Unavailable;
+    return BodyNeedsRules::Hungry(person->needs) ? Result::Done : Result::NotHungry;
+}
+
+SessionActionResult GameSession::EatItem(const body::BodyKey& owner, std::uint32_t type) {
+    const auto may = MayEat(owner, type);
+    if (may != SessionActionResult::Done)
+        return may;
+    const std::uint32_t food = Items()->FindByType(type)->food_milli * (kFullNeed / 1000);
+    return m_playModules->needs.Eat(owner.id, food) ? SessionActionResult::Done
+                                                    : SessionActionResult::Unavailable;
+}
+
+SessionActionResult GameSession::EatHeldItem(const body::BodyKey& owner) {
+    using Result = SessionActionResult;
+    const auto held = std::ranges::find_if(
+        m_bodyCustody, [&](const auto& item) { return item.object.parent == owner; });
+    if (held == m_bodyCustody.end())
+        return Result::NothingHeld;
+    const auto& retained = held->retained;
+    if (!retained)
+        return Result::NothingHeld;
+    const auto may = MayEat(owner, retained->type);
+    if (may != Result::Done)
+        return may;
+    const bool spent = SpendHeldItem(owner, [this, owner](const GroundObject& item) {
+        if (EatItem(owner, item.type) != Result::Done)
+            LUMINUMBRA_CORE_WARN("Body {} could not eat item {}.", owner.id, item.id);
+    });
+    return spent ? Result::Done : Result::Unavailable;
 }
 
 LooseProps* GameSession::Props() const {

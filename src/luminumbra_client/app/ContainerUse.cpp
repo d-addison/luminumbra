@@ -74,16 +74,17 @@ std::string ContainerLabel(std::string_view definition) {
 const world::PlacedContainer*
 ContainerInSight(const ContainerHands& hands, const glm::dvec3& eye, const glm::dvec3& front) {
     const auto* all = hands.session.PlacedContainers();
-    const auto* near = all && hands.body ? all->Within(World::SessionBodyKey(hands.body)) : nullptr;
-    if (!near)
+    const auto* closest =
+        all && hands.body ? all->Within(World::SessionBodyKey(hands.body)) : nullptr;
+    if (!closest)
         return nullptr;
-    const auto to = glm::dvec3(near->Position()) - eye;
+    const auto to = glm::dvec3(closest->Position()) - eye;
     const double away = std::hypot(to.x, to.z);
     const double ahead = std::hypot(front.x, front.z);
     // Close to it, or looking straight down, there is no direction to compare.
     if (away < 0.6 || ahead < 0.1)
-        return near;
-    return (to.x * front.x + to.z * front.z) / (away * ahead) > 0.5 ? near : nullptr;
+        return closest;
+    return (to.x * front.x + to.z * front.z) / (away * ahead) > 0.5 ? closest : nullptr;
 }
 
 std::string ContainerPrompt(const world::PlacedContainer& container,
@@ -268,13 +269,13 @@ void ContainerScreen::Leave(const ContainerHands& hands) {
 void ContainerScreen::PutAway(const ContainerHands& hands, double now) {
     const auto* all = hands.session.PlacedContainers();
     const auto key = World::SessionBodyKey(hands.body);
-    const auto* near = all && hands.body ? all->Within(key) : nullptr;
-    if (!near || !hands.session.HeldItemOf(key))
+    const auto* closest = all && hands.body ? all->Within(key) : nullptr;
+    if (!closest || !hands.session.HeldItemOf(key))
         return;
-    m_put_away = near->id;
+    m_put_away = closest->id;
     m_put_away_since = now;
-    if (all->StateOf(*near)->lid != LidState::Open)
-        hands.send({ContainerAct::Open, near->id});
+    if (all->StateOf(*closest)->lid != LidState::Open)
+        hands.send({ContainerAct::Open, closest->id});
 }
 
 void ContainerScreen::Continue(const ContainerHands& hands, double now) {

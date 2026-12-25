@@ -49,6 +49,10 @@ const char* Refusal(Kind kind, Result result) {
             return "You cannot carry more.";
         case Result::NothingHeld:
             return "You carry nothing.";
+        case Result::NotFood:
+            return "That is not food.";
+        case Result::NotHungry:
+            return "You are not hungry.";
         case Result::NoSeeds:
             return "You have no seeds left.";
         case Result::NotRipe:
@@ -105,6 +109,8 @@ std::optional<VisitRequest> AimVisitAction(Kind kind,
             request.aim = eye + ahead * kThrowAhead;
             request.aim.y =
                 std::max(request.aim.y, terrain.GetTerrainHeightAt(request.aim.x, request.aim.z));
+            break;
+        case Kind::Eat: // from the own hand
             break;
         case Kind::Strike:
             return std::nullopt;  // the body swings

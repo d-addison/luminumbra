@@ -121,8 +121,10 @@ def wildlife_model_paths() -> tuple[str, ...]:
             raise ValueError(f"{WILDLIFE_TABLE}: species '{name}' names no coat")
     paths = [WILDLIFE_TABLE, WILDLIFE_POPULATION]
     for name, row in models.items():
-        for key in ("mesh", "idle_clip", "walk_clip", "albedo", "normal", "gait"):
+        for key in ("mesh", "idle_clip", "walk_clip", "albedo", "normal", "orm", "gait"):
             path = row.get(key)
+            if key == "orm" and path is None:
+                continue  # optional: without it the surface is plain
             if (not isinstance(path, str) or not path.startswith("data/") or
                     relative_path(path) is None):
                 raise ValueError(f"{WILDLIFE_TABLE}: model '{name}' has no usable '{key}'")

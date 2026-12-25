@@ -56,7 +56,8 @@ std::size_t RenderResourceRegistry::format_bytes(Rhi::StorageFormat format) {
             return 8;
         case RGB32F:
             return 12;
-        case BC7Unorm: // One 4x4 block.
+        case BC5Unorm: // One 4x4 block.
+        case BC7Unorm:
         case RGBA32F:
         case RGBA32UI:
             return 16;
@@ -78,7 +79,7 @@ std::size_t RenderResourceRegistry::texture_allocation_bytes(const TextureDesc& 
     if (block_bytes == maximum) {
         return maximum;
     }
-    const u32 block = desc.format == Rhi::StorageFormat::BC7Unorm ? 4u : 1u;
+    const u32 block = block_compressed(desc.format) ? 4u : 1u;
     std::size_t total = 0;
     u32 width = desc.width;
     u32 height = desc.height;
@@ -254,7 +255,7 @@ bool RenderResourceRegistry::valid_fbo(const FboDesc& desc) const {
             const bool borrowed = m_borrowed_motion && attachment.name == "gbuffer_motion";
             const auto* image =
                 borrowed ? &m_borrowed_motion->desc : owned_texture_desc(attachment.name);
-            if (!image || image->format == StorageFormat::BC7Unorm)
+            if (!image || block_compressed(image->format))
                 return false;
             format = image->format;
             image_layered = image->depth != 0 || image->layers > 1;
@@ -324,7 +325,7 @@ bool RenderResourceRegistry::replace_targets(std::span<const TargetExtent> exten
             return false;
         if (e.kind == Rhi::ResourceKind::Texture) {
             const auto* image = owned_texture_desc(e.name);
-            if (!image || image->format == Rhi::StorageFormat::BC7Unorm)
+            if (!image || block_compressed(image->format))
                 return false;
             auto desc = *image;
             desc.width = e.width;

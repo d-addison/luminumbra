@@ -9,11 +9,16 @@
 
 namespace luminumbra::game {
 namespace {
-// Changing any generated rig value below must change this pin.
-constexpr std::string_view kRigPin =
-    "luminumbra.biped.v2:base.eye:1700,90/r150/1800,1200,600/step350/paths2,3/stride3600"
-    "/arm:-180,1450,0;0,-230,120;100,80,180/pole-y/grip:r60@40/swing:r60,240@300"
-    "/guard:250,300,40@1250,400/hurt:body120,300@1050;head120@1700;legs100,275@375";
+// Changing any generated rig value below must change this pin. The race values are the ones
+// RaceBody lets data change; the default race gives the pin every body had before races.
+std::string RigPin(const RaceBody& race) {
+    const auto& h = race.stance_heights_mm;
+    return "luminumbra.biped.v2:base.eye:1700,90/r150/" + std::to_string(h[0]) + "," +
+           std::to_string(h[1]) + "," + std::to_string(h[2]) + "/step350/paths2,3/stride" +
+           std::to_string(race.stride_mm) +
+           "/arm:-180,1450,0;0,-230,120;100,80,180/pole-y/grip:r60@40/swing:r60,240@300"
+           "/guard:250,300,40@1250,400/hurt:body120,300@1050;head120@1700;legs100,275@375";
+}
 
 // One preset. Optional entries can be denied by a server restriction.
 constexpr std::string_view kProfileHead =
@@ -111,7 +116,7 @@ void AddArm(body::RigGeometry& rig) {
     hurt(body::ShapeKind::Capsule, 375000, 100000, 275000, std::uint16_t{2});
 }
 
-body::RigGeometry GeneratedRig() {
+body::RigGeometry GeneratedRig(const RaceBody& race) {
     body::RigGeometry rig;
     rig.plan = body::RigPlan::Biped;
     rig.roles.resize(2);
@@ -122,9 +127,9 @@ body::RigGeometry GeneratedRig() {
     rig.roles[1].local.position = rig.viewOrigin;
     rig.eyeRoles = {1};
     rig.capabilities = body::kCapView | body::kCapBipedGait | body::kCapSwim | body::kCapItemUse;
-    rig.envelope = {1800000, 150000, 350000};
+    rig.envelope = {race.stance_heights_mm[0] * 1000, 150000, 350000};
     rig.actionPaths = {2, 3};
-    for (const int height : {1800, 1200, 600}) {
+    for (const int height : race.stance_heights_mm) {
         body::RigShape shape;
         shape.local.position.y = height * 500;
         shape.dimensions = {150000, height * 500 - 150000, 0};
@@ -134,7 +139,7 @@ body::RigGeometry GeneratedRig() {
     // scales it for the other gaits and for slower travel.
     body::RigGaitGroup gait;
     gait.id = "gait.biped";
-    gait.stride = 3600000;
+    gait.stride = race.stride_mm * 1000;
     rig.gait.push_back(std::move(gait));
     AddArm(rig);
     return rig;
@@ -143,9 +148,16 @@ body::RigGeometry GeneratedRig() {
 
 std::shared_ptr<const BipedPolicy> CompileBalancedBiped(std::string& error,
                                                         std::string_view server_restriction) {
+    return CompileRaceBiped(DefaultRaceBody(), error, server_restriction, false);
+}
+
+std::shared_ptr<const BipedPolicy> CompileRaceBiped(const RaceBody& race,
+                                                    std::string& error,
+                                                    std::string_view server_restriction,
+                                                    bool with_speeds) {
     auto policy = std::make_shared<BipedPolicy>();
-    policy->rig = GeneratedRig();
-    const std::string pin = body::Sha256Hex(kRigPin);
+    policy->rig = GeneratedRig(race);
+    const std::string pin = body::Sha256Hex(RigPin(race));
     std::string json(kProfileHead);
     json += pin;
     json += kProfileTail;
@@ -163,6 +175,8 @@ std::shared_ptr<const BipedPolicy> CompileBalancedBiped(std::string& error,
         error = "the generated biped stances are invalid";
         return {};
     }
+    if (with_speeds)
+        policy->stances.speeds_mm_s = race.speeds_mm_s;
     // A server restriction may have denied the arms.
     if (policy->profile->find("hands") && policy->profile->find("melee")) {
         policy->arms = CompileCombatKit(policy->rig);

@@ -65,6 +65,7 @@ struct PlayerAvatarOwnerState;
 struct PhysicsOwnerState;
 struct FarWorldAuthorityConfig;
 class RockField;
+class SceneSolids;
 } // namespace Luminumbra::World
 
 namespace Luminumbra::Ecs {
@@ -137,7 +138,9 @@ class DrinkingPlaces;
 class RegionConsumerGate;
 struct Hearth;
 class LooseProps;
+class BodyNeedsModule;
 class WorldContainers;
+enum class SessionActionResult : std::uint8_t;
 class ThrownItems;
 
 struct OwnerContinuationOptions {
@@ -289,6 +292,8 @@ public:
 
     using RockFieldSource = std::function<std::shared_ptr<const World::RockField>(
         const Systems::SHIELD_WorldSystem& world)>;
+    using SceneSolidSource =
+        std::function<std::shared_ptr<World::SceneSolids>(const Systems::SHIELD_WorldSystem&)>;
     // Copy on the owner thread, then prepare without reading any live session.
     // The opaque result owns all admitted input; cancellation never adopts it.
     struct WorldPreparationOptions {
@@ -323,6 +328,7 @@ public:
         // Definition and item tables the container member is validated against.
         std::shared_ptr<const Containers::ContainerTables> container_tables;
         RockFieldSource rock_fields{};
+        SceneSolidSource scene_solids{};
         bool rock_kit_required = false;
         Destruction::FractureLibrary fractures{};
         WorldgenContentRoots content_roots{};
@@ -806,6 +812,14 @@ public:
     [[nodiscard]] const RockFieldSource& GetRockFieldSource() const {
         return m_rockFieldSource;
     }
+    // The same for the trunks and boulders of the scenery (World::WorldSceneSolids). Grown
+    // plants join them every tick.
+    void SetSceneSolidSource(SceneSolidSource source) {
+        m_sceneSolidSource = std::move(source);
+    }
+    [[nodiscard]] const SceneSolidSource& GetSceneSolidSource() const {
+        return m_sceneSolidSource;
+    }
     // Refuses to open a save with kit rocks while no source is set. For dedicated servers:
     // a client may still open its own world, without the rocks.
     void SetRockKitRequired(bool required) {
@@ -814,6 +828,15 @@ public:
     // RockField::shapes_digest of the open world, or 0 without kit rocks. Peers compare it
     // when they join.
     [[nodiscard]] std::uint64_t RockKitDigest() const;
+    // A hash of the game data tables that every peer of one world must share, such as the race
+    // bodies (RaceBodies::Digest); 0 without any. It is part of the runtime checkpoint
+    // configuration, so that peers with other tables refuse each other with a reason.
+    void SetGameTablesDigest(std::uint64_t digest) {
+        m_gameTablesDigest = digest;
+    }
+    [[nodiscard]] std::uint64_t GameTablesDigest() const {
+        return m_gameTablesDigest;
+    }
 
     // Container definition and item tables. A save that carries container state refuses to load
     // without them, and a save validates its containers against them when set. Install before
@@ -1154,6 +1177,13 @@ public:
     // step keeps its item.
     using SpentItem = std::function<void(const GroundObject&)>;
     bool SpendHeldItem(const body::BodyKey& owner, SpentItem then);
+    // Eats the item in the hand: it leaves the world and its food counts in this tick's body
+    // step. Call it as SpendHeldItem. Every refusal leaves the item where it is.
+    [[nodiscard]] SessionActionResult EatHeldItem(const body::BodyKey& owner);
+    // Eats an item of this type at once. The caller has it and takes it away on Done.
+    [[nodiscard]] SessionActionResult EatItem(const body::BodyKey& owner, std::uint32_t type);
+    // Done when the body could eat an item of this type now.
+    [[nodiscard]] SessionActionResult MayEat(const body::BodyKey& owner, std::uint32_t type) const;
     // Puts an item that lies on the ground into a free hand in this tick's body step,
     // from any distance. The same rules as for SpendHeldItem. The item keeps lying
     // where it is when the hand cannot take it.
@@ -1286,6 +1316,8 @@ public:
     [[nodiscard]] ThrownItems* Thrown() const;
     // The loose props of the world. Null without the play modules.
     [[nodiscard]] LooseProps* Props() const;
+    // Warmth, wetness and food of everybody, and the rule of this world for them.
+    [[nodiscard]] const BodyNeedsModule* Needs() const;
     // The containers that stand in the world. Null without the play modules.
     [[nodiscard]] WorldContainers* PlacedContainers() const;
     // Between ticks: places a burning hearth. Its logs fill the bed first and the rest stay
@@ -1470,6 +1502,7 @@ private:
                                   std::string& error);
     bool AdoptLoadedWorld(WorldPreparation& prepared);
     void InstallRockField();
+    void RefreshGrownTrunks();
     [[nodiscard]] Vec3 SpawnClearOfRocks(const Vec3& spawn) const;
     void AdoptWorldStateFrom(const std::filesystem::path& save_dir, LoadedWorldState& state);
     WorldClock m_worldClock;
@@ -1768,7 +1801,9 @@ private:
     std::shared_ptr<const luminumbra::ai::DistantPolicy> m_distantPolicy;
     std::shared_ptr<const Containers::ContainerTables> m_containerTables;
     RockFieldSource m_rockFieldSource;
+    SceneSolidSource m_sceneSolidSource;
     bool m_rockKitRequired = false;
+    std::uint64_t m_gameTablesDigest = 0;
     // Living-world substrate fields (lazily created when a participant first opts in, so a world
     // with none stays byte-identical). Anchored at the spawn point with a fixed grid extent.
     std::unique_ptr<luminumbra::foliage::SoilGrid> m_soilGrid;

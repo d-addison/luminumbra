@@ -17,6 +17,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 
 namespace Luminumbra::Client {
 
@@ -62,6 +63,12 @@ public:
     ~SessionVisit();
     SessionVisit(const SessionVisit&) = delete;
     SessionVisit& operator=(const SessionVisit&) = delete;
+
+    // The character to begin as in the next first visit of a host; see Net::SessionJoinRequest.
+    // A host that already knows the player keeps the one it gave. Not valid ids are not sent.
+    void SetCharacter(std::string id) {
+        m_character = std::move(id);
+    }
 
     // Starts a visit, as the player that this copy of the game was there before if the host still
     // keeps one. False while another visit runs.
@@ -125,6 +132,7 @@ private:
     std::unique_ptr<Server::SessionScratch> m_scratch;
     VisitTarget m_target;
     std::optional<Net::SessionCredential> m_identity;
+    std::string m_character;
     // Null while the worker prepares it. A later connection leaves it here.
     std::unique_ptr<Server::SessionGuest> m_guest;
     std::shared_ptr<Net::TcpTransport> m_link;

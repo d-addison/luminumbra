@@ -62,6 +62,11 @@ public:
     PlayTogether(const PlayTogether&) = delete;
     PlayTogether& operator=(const PlayTogether&) = delete;
 
+    // The race this player begins as: the race of its avatar in a world that it hosts and the one
+    // it asks for when it first joins a host. The host decides what a guest gets. Call before
+    // the first host or visit.
+    void SetCharacter(const std::string& id);
+
     // Each of these returns false and sets notice() when it cannot begin.
     bool HostNew(const std::string& name, const std::string& seed, const std::string& preset);
     bool HostSaved(const std::string& world_id);

@@ -1,3 +1,4 @@
+#include "../support/OptionalValue.h"
 #include "../support/SessionJoinLink.h"
 
 #include "luminumbra_common/net/SessionJoin.h"
@@ -175,6 +176,8 @@ protected:
     std::optional<SessionWorldInfo> player_world;
     // The secret of the installation that the next players come from.
     std::optional<SessionCredential> player_identity;
+    // The character that the next players ask to begin as.
+    std::string player_character;
     std::vector<luminumbra::mods::PackageIdentity> player_packages;
     // Where the next players connect from.
     std::string player_address;
@@ -258,6 +261,7 @@ protected:
         settings.packages = player_packages;
         settings.resume = resume;
         settings.identity = player_identity;
+        settings.character = player_character;
         settings.world = player_world.value_or(config.world);
         client.sealed = std::make_shared<SessionLink>(std::make_shared<LinkEnd>(client.link, 1),
                                                       SessionProofSide::Player);
@@ -378,6 +382,26 @@ TEST_F(SessionJoinTest, JoinsAContinuingWorldOnce) {
     auto& second = Join();
     ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(second); }));
     EXPECT_EQ(second.player(), 3u);
+}
+
+// The host knows which character each new player asked for, as sent and by player, so that
+// it can decide which one the player gets. A player that did not ask has none; text that is
+// not an id is never sent.
+TEST_F(SessionJoinTest, TheHostLearnsWhichCharacterANewPlayerAskedFor) {
+    Start();
+    player_character = "dipsnout";
+    auto& asked = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(asked); }));
+    player_character.clear();
+    auto& silent = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(silent); }));
+    player_character = "Not An Id";
+    auto& unclean = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(unclean); }));
+    EXPECT_EQ(host->RequestedCharacter(asked.player()), "dipsnout");
+    EXPECT_EQ(host->RequestedCharacter(silent.player()), "");
+    EXPECT_EQ(host->RequestedCharacter(unclean.player()), "");
+    EXPECT_EQ(host->RequestedCharacter(999), "");
 }
 
 TEST_F(SessionJoinTest, LossAndReorderingOnlyDelayAJoin) {
@@ -1345,15 +1369,15 @@ TEST_F(SessionJoinTest, AStrangerCannotSendALargeFrame) {
     const auto end = std::make_shared<LinkEnd>(state, 0);
     ASSERT_TRUE(host->AddConnection(end));
     ASSERT_TRUE(end->frame_limit.has_value());
-    EXPECT_GE(*end->frame_limit, kMaxSessionJoinRequestBytes + kSessionSealBytes);
-    EXPECT_LT(*end->frame_limit, 64u * 1024u);
+    EXPECT_GE(Luminumbra::TestSupport::Value(end->frame_limit), kMaxSessionJoinRequestBytes + kSessionSealBytes);
+    EXPECT_LT(Luminumbra::TestSupport::Value(end->frame_limit), 64u * 1024u);
     SessionLink peer(std::make_shared<LinkEnd>(state, 1), SessionProofSide::Player);
     peer.Greet();
     host->Poll();
     SessionFrame none;
     ASSERT_FALSE(peer.TryReceiveFrame(none));
     ASSERT_TRUE(peer.sealed());
-    ASSERT_TRUE(peer.SendFrame(SessionFrame(*end->frame_limit)));
+    ASSERT_TRUE(peer.SendFrame(SessionFrame(Luminumbra::TestSupport::Value(end->frame_limit))));
     host->Poll();
     EXPECT_FALSE(state->open[0]);
     EXPECT_EQ(host->status().connections, 0u);

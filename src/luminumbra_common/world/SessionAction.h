@@ -28,6 +28,7 @@ enum class SessionActionKind : std::uint8_t {
     Equip = 9,     // subject: the place of the carried item, from 0
     Strike = 10,   // no longer does anything: a swing is body input
     TendFire = 11, // aim: the hearth; subject: its id, plus the HearthAction times 256
+    Eat = 12,      // the item in the hand
     // Aim: the container; subject: ContainerSubject of world/WorldContainers.h.
     OpenContainer = 13,
     CloseContainer = 14,
@@ -57,9 +58,11 @@ enum class SessionActionResult : std::uint8_t {
     Unsupported = 10, // malformed, or something this world does not know
     TooHeavy = 11,
     Taken = 12,       // another player holds it
+    NotFood = 13,     // the item in the hand
     NotOpen = 14,     // the container
     NoRoom = 15,      // in the container
     NotAccepted = 16, // the container does not take such an item
+    NotHungry = 17,
 };
 
 inline constexpr std::size_t kSessionActionBytes = 21;

@@ -38,8 +38,8 @@ inline bool ViableSpawn(const Systems::SHIELD_WorldSystem& world, float x, float
     return true;
 }
 
-// Whether a standing body with these feet and this half width overlaps a kit rock. It tests the
-// boxes that stop the body controller, and the round shapes that they stand for.
+// Whether a standing body with these feet and this half width overlaps a rock or a trunk. It tests
+// the boxes that stop the body controller, and the round shapes that they stand for.
 inline bool
 RockBlocks(const Systems::SHIELD_WorldSystem& world, const Vec3& feet, float half_width) {
     constexpr float kHeight = 1.8f;
@@ -56,9 +56,9 @@ RockBlocks(const Systems::SHIELD_WorldSystem& world, const Vec3& feet, float hal
             const float part_z = s * dx + c * dz;
             return std::ranges::any_of((*rocks.shapes)[pose.shape].solids, [&](const auto& solid) {
                 using Kind = ::luminumbra::body::RockSolid::Kind;
-                const auto box = ::luminumbra::body::BoxOf(solid);
-                const Vec3 center = box.center * pose.scale;
-                const Vec3 extent = box.half_extents * pose.scale;
+                const auto box = ::luminumbra::body::BoxOf(solid, pose);
+                const Vec3 center = box.center;
+                const Vec3 extent = box.half_extents;
                 const float middle = pose.origin.y + center.y;
                 if (feet.y + kSkin >= middle + extent.y || feet.y + kHeight <= middle - extent.y)
                     return false;
@@ -83,13 +83,13 @@ RockBlocks(const Systems::SHIELD_WorldSystem& world, const Vec3& feet, float hal
     return false;
 }
 
-// Where a player whose feet would be inside a kit rock stands instead: the first free, dry and
-// walkable ground around it, in a fixed order. Empty when nothing is in the way, and always
-// without a kit. Host and clients hold the same rocks, so they agree on the place.
+// Where a player whose feet would be inside a rock or a trunk stands instead: the first free, dry
+// and walkable ground around it, in a fixed order. Empty when nothing is in the way, and always in
+// a world without solids. Host and clients hold the same rocks, so they agree on the place.
 inline std::optional<Vec3> GroundClearOfRocks(const Systems::SHIELD_WorldSystem& world,
                                               const Vec3& feet) {
     constexpr int kReach = 32;
-    if (world.rock_field_digest() == 0 || !std::isfinite(feet.y) ||
+    if (!world.has_collision_rocks() || !std::isfinite(feet.y) ||
         !Systems::SHIELD_WorldSystem::ValidWaterPosition(feet.x, feet.z) ||
         !RockBlocks(world, feet, 0.3f))
         return std::nullopt;
@@ -113,6 +113,30 @@ inline std::optional<Vec3> GroundClearOfRocks(const Systems::SHIELD_WorldSystem&
         }
     }
     return dry_or_not;
+}
+
+// The nearest place for an animal that does not start inside a rock or a trunk. Whole metres are
+// tried in a fixed order, so that every peer picks the same one. Null when nothing is near.
+inline std::optional<Vec3> AnimalGroundClearOfSolids(const Systems::SHIELD_WorldSystem& world,
+                                                     const Vec3& feet) {
+    constexpr int kReach = 6;
+    constexpr float kHalfWidth = 0.9f; // of the creature capsule
+    if (!world.has_collision_rocks() || !RockBlocks(world, feet, kHalfWidth))
+        return feet;
+    for (int r = 1; r <= kReach; ++r) {
+        for (int j = -r; j <= r; ++j) {
+            for (int i = -r; i <= r; ++i) {
+                if (std::max(std::abs(i), std::abs(j)) != r)
+                    continue;
+                Vec3 place{feet.x + static_cast<float>(i), 0, feet.z + static_cast<float>(j)};
+                // A flying animal keeps its height.
+                place.y = std::max(feet.y, world.GetTerrainHeightAt(place.x, place.z));
+                if (ViableSpawn(world, place.x, place.z) && !RockBlocks(world, place, kHalfWidth))
+                    return place;
+            }
+        }
+    }
+    return std::nullopt;
 }
 
 inline Vec3 TerrainSpawn(const Systems::SHIELD_WorldSystem& world) {

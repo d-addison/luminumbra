@@ -162,6 +162,12 @@ public:
                        std::uint32_t level,
                        std::uint32_t layer,
                        std::span<const std::byte> texels) = 0;
+    // Part of a level of the first layer: whole rows, or whole rows of blocks, from the texel row
+    // `first` on. Large images arrive over several frames this way.
+    virtual bool write_rows(TextureHandle image,
+                            std::uint32_t level,
+                            std::uint32_t first,
+                            std::span<const std::byte> texels) = 0;
     // Fills every level after the first from the one before it. Not for blocks.
     virtual bool fill_levels(TextureHandle image) = 0;
     // One level of all layers, in order. Waits for the device. Not for blocks.

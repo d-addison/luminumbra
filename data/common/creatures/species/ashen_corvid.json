@@ -1,7 +1,7 @@
 {
   "schema": "luminumbra.creature.species.v1",
   "id": "ashen_corvid",
-  "display_name": "Ashen Corvid",
+  "display_name": "Cairnpicker",
   "predator": false,
   "rarity": 0.6,
   "base_color": [0.22, 0.22, 0.24],

@@ -1396,11 +1396,21 @@ JPH::ShapeSettings::ShapeResult GroundShape(const body::ViewColumn& column) {
     return result;
 }
 
-JPH::ShapeSettings::ShapeResult RockShapeOf(const body::RockSolid& solid, float scale) {
+JPH::ShapeSettings::ShapeResult RockShapeOf(const body::RockSolid& solid,
+                                            const body::RockPose& pose) {
+    const float scale = pose.scale;
+    const auto box = body::BoxOf(solid, pose);
     switch (solid.kind) {
         case body::RockSolid::Kind::Sphere:
             return JPH::SphereShapeSettings(solid.radius * scale).Create();
         case body::RockSolid::Kind::Capsule:
+            if (pose.stretch != 1.0f) {
+                // Round ends stay round: only the straight part takes the new height.
+                const float radius = solid.radius * scale;
+                return JPH::CapsuleShapeSettings(
+                           std::max(box.half_extents.y - radius, kSmallestRockHalf), radius)
+                    .Create();
+            }
             return JPH::CapsuleShapeSettings(solid.half_height * scale, solid.radius * scale)
                 .Create();
         case body::RockSolid::Kind::Hull: {
@@ -1410,7 +1420,7 @@ JPH::ShapeSettings::ShapeResult RockShapeOf(const body::RockSolid& solid, float 
             const glm::vec3 center = body::BoxOf(solid).center;
             for (const auto& point : solid.points) {
                 const glm::vec3 local = (point - center) * scale;
-                points.emplace_back(local.x, local.y, local.z);
+                points.emplace_back(local.x, local.y * pose.stretch, local.z);
             }
             auto hull = JPH::ConvexHullShapeSettings(points).Create();
             if (!hull.HasError() && hull.Get())
@@ -1420,8 +1430,7 @@ JPH::ShapeSettings::ShapeResult RockShapeOf(const body::RockSolid& solid, float 
         case body::RockSolid::Kind::Box:
             break;
     }
-    const glm::vec3 half =
-        glm::max(body::BoxOf(solid).half_extents * scale, glm::vec3(kSmallestRockHalf));
+    const glm::vec3 half = glm::max(box.half_extents, glm::vec3(kSmallestRockHalf));
     const float convex = std::min(0.05f, std::min({half.x, half.y, half.z}) * 0.5f);
     return JPH::BoxShapeSettings(JPH::Vec3(half.x, half.y, half.z), convex).Create();
 }
@@ -1442,10 +1451,10 @@ JPH::ShapeSettings::ShapeResult TerrainShape(const body::ViewColumn& column) {
         const auto turn = JPH::Quat::sRotation(JPH::Vec3::sAxisY(), pose.yaw);
         const JPH::Vec3 origin = corner + JPH::Vec3(pose.origin.x, pose.origin.y, pose.origin.z);
         for (const auto& solid : (*column.rocks->shapes)[pose.shape].solids) {
-            const auto shape = RockShapeOf(solid, pose.scale);
+            const auto shape = RockShapeOf(solid, pose);
             if (shape.HasError() || !shape.Get())
                 return shape;
-            const glm::vec3 center = body::BoxOf(solid).center * pose.scale;
+            const glm::vec3 center = body::BoxOf(solid, pose).center;
             settings.AddShape(
                 origin + turn * JPH::Vec3(center.x, center.y, center.z), turn, shape.Get());
         }
@@ -1479,8 +1488,8 @@ void AppendRocks(body::PreparedCollisionView& view) {
             const float cosine = std::cos(pose.yaw);
             const auto& solids = (*column.rocks->shapes)[pose.shape].solids;
             for (std::size_t s = 0; s < solids.size(); ++s) {
-                const auto box = body::BoxOf(solids[s]);
-                const glm::vec3 local = box.center * pose.scale;
+                const auto box = body::BoxOf(solids[s], pose);
+                const glm::vec3 local = box.center;
                 Near entry;
                 entry.solid.key = {body::kRockProvider | static_cast<std::uint32_t>(p << 4 | s),
                                    static_cast<std::uint32_t>(column.x),
@@ -1489,8 +1498,7 @@ void AppendRocks(body::PreparedCollisionView& view) {
                                      glm::vec3(cosine * local.x + sine * local.z,
                                                local.y,
                                                cosine * local.z - sine * local.x);
-                entry.solid.half_extents =
-                    glm::max(box.half_extents * pose.scale, glm::vec3(kSmallestRockHalf));
+                entry.solid.half_extents = glm::max(box.half_extents, glm::vec3(kSmallestRockHalf));
                 entry.solid.yaw = pose.yaw;
                 const float reach = glm::length(entry.solid.half_extents);
                 entry.distance = std::numeric_limits<float>::max();

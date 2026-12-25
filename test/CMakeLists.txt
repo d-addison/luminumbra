@@ -288,9 +288,18 @@ luminumbra_pin_fp_determinism(morph_asset_test)
 add_executable(client_body_kit_test
     authoring/BodyRootPath_test.cpp
     rendering/BodyPalette_test.cpp
-    ../src/luminumbra_client/app/BodyKit.cpp)
-target_include_directories(client_body_kit_test PRIVATE ../src)
-target_link_libraries(client_body_kit_test PRIVATE gtest_main nlohmann_json asset_import_test_support)
+    rendering/CharacterModels_test.cpp
+    ../src/luminumbra_client/app/BodyKit.cpp
+    ../src/luminumbra_client/game/CharacterModels.cpp
+    ../src/luminumbra_client/game/CharacterMotion.cpp
+    ../src/luminumbra_client/game/CharacterPack.cpp
+    ../src/luminumbra_client/game/OwnBody.cpp
+    ../src/luminumbra_common/animation/AnimationRuntime.cpp
+    ../src/luminumbra_common/game/RaceBodies.cpp
+    ../src/luminumbra_common/mods/PackageIdentity.cpp
+    ../src/luminumbra_common/net/SessionJoinProtocol.cpp)
+target_include_directories(client_body_kit_test PRIVATE ../src ../src/luminumbra_client ../src/luminumbra_common)
+target_link_libraries(client_body_kit_test PRIVATE gtest_main nlohmann_json glm::glm entt asset_import_test_support)
 luminumbra_configure_first_party_target(client_body_kit_test)
 luminumbra_pin_fp_determinism(client_body_kit_test)
 
@@ -736,6 +745,7 @@ add_executable(runtime_join_test
     ${_authority_profile_test_seam}
     common/LockstepReconnect_test.cpp
     common/LooseProps_test.cpp
+    common/SceneSolids_test.cpp
     common/RuntimeCheckpoint_test.cpp
     common/LiveCombat_test.cpp
     common/PrivateKeyFile_test.cpp
@@ -886,6 +896,17 @@ add_custom_command(OUTPUT ${canopy_files}
             "${CMAKE_SOURCE_DIR}/tools/blender/validate_glb.py"
     VERBATIM)
 add_custom_target(canopy_fixture DEPENDS ${canopy_files})
+
+set(moving_model_dir "${kit_fixture_dir}/moving_model")
+set(moving_model_script "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/world_content/make_moving_model.py")
+set(moving_model_files "${moving_model_dir}/color.ktx2" "${moving_model_dir}/normal.ktx2"
+    "${moving_model_dir}/orm.ktx2")
+add_custom_command(OUTPUT ${moving_model_files}
+    COMMAND "${Python3_EXECUTABLE}" -B "${moving_model_script}" "${moving_model_dir}"
+            "$<TARGET_FILE:asset_processor>"
+    DEPENDS asset_processor "${moving_model_script}"
+    VERBATIM)
+add_custom_target(moving_model_fixture DEPENDS ${moving_model_files})
 
 set(kit_material_dir "${kit_fixture_dir}/materials")
 set(kit_material_script "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/world_content/make_kit_materials.py")
@@ -2241,6 +2262,7 @@ add_executable(pass_context_test
     rendering/rhi_asset_texture_test.cpp
     rendering/rhi_10x_test.cpp
     rendering/rhi_10re_test.cpp
+    rendering/skinned_page_test.cpp
     rendering/synthetic_mesh_fixture.cpp
     rendering/diagnostic_inspector_test.cpp
     rendering/diagnostic_contributions_test.cpp
@@ -2264,7 +2286,8 @@ add_executable(pass_context_test
     rendering/wildlife_viewfinder_test.cpp
 )
 
-add_dependencies(pass_context_test world_content_fixture canopy_fixture kit_material_fixture)
+add_dependencies(pass_context_test world_content_fixture canopy_fixture kit_material_fixture
+    moving_model_fixture)
 target_compile_definitions(pass_context_test PRIVATE
     KIT_FIXTURE_DIR="${kit_fixture_dir}"
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
@@ -2644,7 +2667,8 @@ if(LUMINUMBRA_ENABLE_DILIGENT)
     # The suite draws with the modules that ship, and compiles only its own shaders.
     target_compile_definitions(rhi_vulkan_pass_test PRIVATE
         LUMINUMBRA_VULKAN_MODULES="${LUMINUMBRA_VULKAN_MODULES}")
-    add_dependencies(rhi_vulkan_pass_test vulkan_modules)
+    target_compile_definitions(rhi_vulkan_pass_test PRIVATE KIT_FIXTURE_DIR="${kit_fixture_dir}")
+    add_dependencies(rhi_vulkan_pass_test vulkan_modules moving_model_fixture)
     add_test(NAME RhiVulkanModuleFile.MatchesTheShaders COMMAND luminumbra_vulkan_modules
         --root "${CMAKE_SOURCE_DIR}" --check "${LUMINUMBRA_VULKAN_MODULES}")
 endif()
@@ -2813,11 +2837,18 @@ else()
     target_link_libraries(ui_smoke_test PRIVATE OpenGL::GL)
 endif()
 
+add_library(needs_use_test_support STATIC
+    ../src/luminumbra_client/app/NeedsUse.cpp)
+target_include_directories(needs_use_test_support PUBLIC ../src ../src/luminumbra_client)
+target_link_libraries(needs_use_test_support PUBLIC luminumbra_client)
+
 # UI page-load test. Mirrors ui_smoke_test: live headless RmlUi context
 # (hidden GL window), loads every shipped data/ui/*.rml and asserts a populated body.
 add_executable(ui_page_load_test
     ui/ui_page_load_test.cpp
     ui/player_choices_screen_test.cpp
+    ui/needs_panel_test.cpp
+    ../src/luminumbra_client/app/NeedsPanel.cpp
     ui/shell_test.cpp
 ../src/luminumbra_client/ui/core/UIComponent.cpp
 ../src/luminumbra_client/ui/core/UIStateManager.cpp
@@ -2834,6 +2865,7 @@ target_include_directories(ui_page_load_test PRIVATE
 )
 
 target_link_libraries(ui_page_load_test PRIVATE
+    needs_use_test_support
     gtest_main
     luminumbra_client
 )
@@ -3386,6 +3418,8 @@ add_executable(world_open_refusal_test
     simulation/BalancedBodies_test.cpp
     simulation/DurableBodies_test.cpp
     simulation/BipedRoster_test.cpp
+    simulation/RaceBodies_test.cpp
+    simulation/SettledEye_test.cpp
     net/BodyPredictionHistory_test.cpp
     net/BodyPredictionSoak_test.cpp
     common/BodyReplayCheckpoints_test.cpp
@@ -4189,6 +4223,13 @@ target_compile_definitions(loose_prop_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMA
 target_link_libraries(loose_prop_test PRIVATE gtest_main luminumbra_client)
 luminumbra_configure_first_party_target(loose_prop_test)
 
+add_executable(needs_use_test
+    client/needs_use_test.cpp)
+target_include_directories(needs_use_test PRIVATE ../src ../src/luminumbra_client)
+target_compile_definitions(needs_use_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_link_libraries(needs_use_test PRIVATE gtest_main needs_use_test_support)
+luminumbra_configure_first_party_target(needs_use_test)
+
 add_executable(declared_component_test common/DeclaredComponent_test.cpp)
 target_include_directories(declared_component_test PRIVATE ../src)
 target_link_libraries(declared_component_test PRIVATE gtest_main luminumbra_common)
@@ -4579,6 +4620,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     plant_use_test
     trace_stamps_test
     loose_prop_test
+    needs_use_test
     declared_component_test
     bounded_script_test
     script_module_test
@@ -6393,6 +6435,9 @@ set_tests_properties(RegionAuthorityWiringContract PROPERTIES TIMEOUT 30)
 add_test(NAME BodyHostCutover.Writers COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/test/tools/test_body_host_cutover.py Writers)
 set_tests_properties(BodyHostCutover.Writers PROPERTIES TIMEOUT 30)
+add_test(NAME ModelPackChecker COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/test/tools/test_check_model_pack.py)
+set_tests_properties(ModelPackChecker PROPERTIES LABELS "tools" TIMEOUT 60)
 add_test(NAME BodyAQualification.Evidence COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_body_a_evidence.py)
 set_tests_properties(BodyAQualification.Evidence PROPERTIES TIMEOUT 30)
