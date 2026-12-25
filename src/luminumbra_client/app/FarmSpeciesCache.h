@@ -116,7 +116,7 @@ struct HudGameState {
     std::string usePrompt;
     std::string usePromptShown;
     // The body whose needs are shown: the player's own, alone or visiting. 0 for none.
-    std::uint64_t ownBody = 0;
+    std::uint64_t needsBody = 0;
     NeedsDisplay needs;
     Luminumbra::Client::WildlifeCapture wildlifeCapture;
 };
