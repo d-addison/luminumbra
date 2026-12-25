@@ -446,7 +446,8 @@ pictures.
 - **Textures**: as under [Textures of moving models](#textures-of-moving-models), up to
   4096 x 4096.
 - **Clips**, by file name `<mesh stem>.<clip>.lanim`: `idle`, `walk`, `run` and `stance`
-  are required by the kit loader. `crouch`, `crouch_walk`, `crawl`, `grip` and `wall_pull`
+  are the core clips; `tools/check_model_pack.py` accepts a `crouch` clip in place of `stance`.
+  `crouch`, `crouch_walk`, `crawl`, `grip` and `wall_pull`
   are chosen by speed and stance and each falls back to the nearest one when missing
   (`wall_pull` to `grip`, `crawl` to `crouch_walk` to `walk`, `crouch_walk` to `walk`,
   `crouch` to `idle`). Clip speeds follow
@@ -484,8 +485,29 @@ pictures.
   view hides exactly these, so a neck or collar that belongs to the shoulders stays out of
   them. `hand` names the socket (default `grip_r`) that carries the held item.
 - **Today**: Dipsnout has `idle`, `walk`, `run`, `stance`, `crouch_walk` and `grip`; it lacks
-  `crouch`, `crawl` and `wall_pull`. Lowhead has a GLB and a rig source but no compiled body
-  kit yet, so the game cannot show it.
+  `crouch`, `crawl` and `wall_pull`. Lowhead has all eight moves and is compiled into an
+  installed pack by `tools/assets/character_kit.py` (below).
+
+#### Building a pack from a delivered model
+
+`python3 -I -B tools/assets/character_kit.py lowhead --source <folder> --asset-processor
+<path>` reads the recipe `tools/assets/character_kits/lowhead.json` and writes the pack into
+`game-assets/characters/lowhead/`, which Git ignores. It can be rerun for a fixed model with the
+same skeleton: point `--source` at the new folder and, when that folder has no rig source,
+`--rig-source` at the earlier one.
+
+- Maps must be square, a power of two and at most 4096 pixels; the encoder sizes them for the
+  detail levels.
+- The rig source is never edited. A copy is corrected from the recipe's `rig_corrections` (the
+  `eye` role's offset from the head joint) before the compile.
+- The head range is the smallest run of triangles that holds every triangle weighted mostly to
+  the head joint or what hangs from it, per detail level.
+- The pack is checked with `tools/check_model_pack.py character`, which accepts a `crouch` clip
+  where a `stance` clip is missing. The eye is then measured in the idle, crouch and crawl clips
+  and printed beside `races.json`; `--eye-tolerance-mm N` makes a larger difference exit 3.
+- The test `CharacterModelsTest.TheInstalledLowheadPackIsAFigureForEveryRoleAndHidesItsHead`
+  reads the pack from `LUMINUMBRA_GAME_ROOT` (or the working folder) and skips when none is
+  installed.
 
 ### Animals
 

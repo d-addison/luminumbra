@@ -1,0 +1,17 @@
+{
+  "race": "lowhead",
+  "name": "lowhead",
+  "glb": "out/lowhead.glb",
+  "rig_source": "out/lowhead.body_rig_source.json",
+  "textures": {
+    "albedo": "tex/lowhead_base.png",
+    "normal": "tex/lowhead_normal.png",
+    "orm": "tex/lowhead_orm.png"
+  },
+  "rig_corrections": [
+    {"role": "eye", "t": [0.0, 0.0384, 0.1648]}
+  ],
+  "head_joint": "head",
+  "hand": "grip_r",
+  "scale": 1.0
+}
