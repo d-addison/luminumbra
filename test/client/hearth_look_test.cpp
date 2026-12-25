@@ -146,6 +146,35 @@ TEST(HearthLookTest, WindDeepensTheFlickerAndTheSettingSteadiesIt) {
                   0.002f);
 }
 
+TEST(HearthLookTest, TheLightSwaysSlowlyAndTheSettingKeepsItStill) {
+    for (const std::uint32_t id : {1u, 7u, 64u}) {
+        float widest = 0.0f;
+        for (std::uint64_t tick = 0; tick < 5400; ++tick) {
+            const glm::vec3 now = FireSway(id, tick, false);
+            widest = std::max(widest, glm::length(now));
+            ASSERT_LE(glm::length(now), 0.04f) << tick;
+            // Under a millimetre and a half from one tick to the next, and no sudden turns.
+            const glm::vec3 step = FireSway(id, tick + 1, false) - now;
+            const glm::vec3 next = FireSway(id, tick + 2, false) - now - step;
+            ASSERT_LT(glm::length(step), 0.0015f) << tick;
+            ASSERT_LT(glm::length(next - step), 0.0001f) << tick;
+            ASSERT_EQ(FireSway(id, tick, true), glm::vec3(0.0f));
+        }
+        EXPECT_GT(widest, 0.025f);
+    }
+
+    const Hearth hearth = Lit(4);
+    HearthLooks looks;
+    looks.Update({&hearth, 1}, 100, glm::vec3(0.0f), true);
+    const auto still = LightsOf(looks).at(0).position;
+    looks.Update({&hearth, 1}, 100, glm::vec3(0.0f), false);
+    const auto swayed = LightsOf(looks).at(0).position;
+    const glm::vec3 sway = FireSway(hearth.id, 100, false);
+    EXPECT_NEAR(swayed[0] - still[0], sway.x, 1e-6f);
+    EXPECT_NEAR(swayed[1] - still[1], sway.y, 1e-6f);
+    EXPECT_NEAR(swayed[2] - still[2], sway.z, 1e-6f);
+}
+
 TEST(HearthLookTest, ALitHearthOffersItsPartsAndOneWarmLight) {
     const Hearth hearth = Lit(4, {2.0f, 1.0f, 3.0f});
     HearthLooks looks;

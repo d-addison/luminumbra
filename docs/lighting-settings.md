@@ -74,8 +74,11 @@ with `set_scene_lighting` and the authored look with `set_look`. Call
 `resolve_lighting()` to read what the passes draw. It starts from the plan and
 corrects every value the renderer cannot honour:
 
-- Local shadows, opaque screen-space reflections and all ray effects report
+- Opaque screen-space reflections and all ray effects report
   `renderer_feature_missing`, so the effective tier is Low.
+- Local shadows are drawn on High and above for one campfire near the camera, also while
+  the effective tier is Low for want of reflections. See
+  [Campfire shadows](campfire-shadow-design.md).
 - Cascaded shadows and ambient occlusion are drawn on every tier unless a
   request turns them off. Then every surface within the cascades is fully lit,
   and the occlusion image is white. The long-range terrain shadow and cave

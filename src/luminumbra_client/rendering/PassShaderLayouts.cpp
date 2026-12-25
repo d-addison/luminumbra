@@ -172,6 +172,7 @@ const std::vector<PassShaderLayout>& AllPassShaderLayouts() {
                      {"u_authoredSurface", SamplerType::Sampler2D, -1},
                      {"u_shadowCascades", SamplerType::Sampler2DArray, -1},
                      {"u_shadowTintCascades", SamplerType::Sampler2DArray, -1},
+                     {"u_localShadow", SamplerType::Sampler2DArray, 14},
                  };
                  return e;
              }()});

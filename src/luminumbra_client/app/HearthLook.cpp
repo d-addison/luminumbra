@@ -35,6 +35,12 @@ float DipDepth(std::uint32_t id, std::uint64_t index) {
     return static_cast<float>((x ^ (x >> 31)) >> 40) / static_cast<float>(1u << 24);
 }
 
+// A sine at a tick. The remainder keeps it exact after days of play.
+double Wave(std::uint64_t tick, double hertz, double phase) {
+    const double seconds = static_cast<double>(tick) / kTicksPerSecond;
+    return std::sin(2.0 * std::numbers::pi * std::fmod(seconds * hertz + phase, 1.0));
+}
+
 } // namespace
 
 FireLook LookOf(const luminumbra::sim::FuelBedReadings& bed,
@@ -64,15 +70,11 @@ float FireLightRadius(const FireLook& look) {
 }
 
 float FireFlicker(std::uint32_t id, std::uint64_t tick, float wind, bool steady) {
-    const double seconds = static_cast<double>(tick) / kTicksPerSecond;
-    const auto wave = [&](double hertz, double phase) {
-        // The remainder keeps the sine exact after days of play.
-        return std::sin(2.0 * std::numbers::pi * std::fmod(seconds * hertz + phase, 1.0));
-    };
     // Two slow waves whose periods share no short multiple.
     const double offset = 0.37 * id;
-    const auto swell = static_cast<float>(
-        0.25 * (2.0 + wave(0.113, offset) + wave(0.113 * std::numbers::phi, 2.0 * offset)));
+    const auto swell =
+        static_cast<float>(0.25 * (2.0 + Wave(tick, 0.113, offset) +
+                                   Wave(tick, 0.113 * std::numbers::phi, 2.0 * offset)));
     if (steady)
         return 1.0f - 0.05f * swell;
     constexpr std::uint64_t kDipTicks = 17; // a little over half a second
@@ -81,6 +83,16 @@ float FireFlicker(std::uint32_t id, std::uint64_t tick, float wind, bool steady)
     const float depth =
         DipDepth(id, tick / kDipTicks) * (0.06f + 0.12f * std::clamp(wind, 0.0f, 1.0f));
     return 1.0f - 0.1f * swell - depth * bump * bump;
+}
+
+glm::vec3 FireSway(std::uint32_t id, std::uint64_t tick, bool steady) {
+    if (steady)
+        return glm::vec3(0.0f);
+    // The three together stay under 4 cm. No two periods share a short multiple.
+    const double offset = 0.61 * id;
+    return {static_cast<float>(0.027 * Wave(tick, 0.127, offset)),
+            static_cast<float>(0.010 * Wave(tick, 0.127 / std::numbers::phi, 3.0 * offset)),
+            static_cast<float>(0.027 * Wave(tick, 0.127 * std::numbers::sqrt2, 2.0 * offset))};
 }
 
 void HearthLooks::Update(std::span<const world::Hearth> hearths,
@@ -123,6 +135,7 @@ void HearthLooks::Update(std::span<const world::Hearth> hearths,
         shown.distance = glm::distance(position, camera);
         const float wind = static_cast<float>(hearth.weather.wind_cm_s) / full_wind;
         shown.level = FireFlicker(hearth.id, tick, wind, steady);
+        shown.sway = FireSway(hearth.id, tick, steady);
     }
 }
 
@@ -165,7 +178,8 @@ void HearthLooks::OfferLights(std::vector<Rendering::LightAndEffectRequest>& lig
             glm::vec3(1.0f, 0.3f, 0.08f), glm::vec3(1.0f, 0.56f, 0.24f), shown.look.warmth);
         Rendering::LightAndEffectRequest light;
         light.source_id = id;
-        light.position = {shown.position.x, shown.position.y + kLightHeightM, shown.position.z};
+        const glm::vec3 at = shown.position + shown.sway;
+        light.position = {at.x, at.y + kLightHeightM, at.z};
         light.color = {color.r, color.g, color.b};
         light.radius_m = FireLightRadius(shown.look);
         light.intensity = kLightIntensity * shown.look.light * shown.level;

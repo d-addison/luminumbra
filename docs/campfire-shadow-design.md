@@ -1,12 +1,24 @@
 # Campfire shadows: design
 
-Status: proposed. Nothing here is implemented.
+Status: implemented for OpenGL and Vulkan. The look and the cost on a real card are not
+proven yet.
 
-One campfire near the player casts real shadows, on OpenGL and on Vulkan. People,
-animals, held items, props and terrain within the fire's light block it, and the
-shadows move when they move. All other point lights stay unshadowed.
+One campfire near the player casts real shadows, on OpenGL and on Vulkan. Animals, held
+items, trees, authored rocks and plants and terrain within the fire's light block it, and
+the shadows move when they move. The player's own body does not cast yet: no live host
+gives the shadow passes a body, for the sun or for the fire. All other point lights stay unshadowed.
 
-## What exists
+## Limits
+
+- Only what stands within 40 m of the camera is prepared as a caster. A fire is eligible
+  only if its whole reach lies inside that distance, so a full fire farther away than
+  about 33 m casts no shadows.
+- The fire uses the caster list of the sun. If the tree-caster setting is off, props and
+  animals cast nothing from the fire either.
+- The filter is about two shadow texels wide. In an inside corner, such as the foot of a
+  wall, it leaves a soft dim line up to 5 cm high at 6 m from the fire.
+
+## What existed before
 
 - A hearth submits a point light 0.7 m above its base. Its radius is at most 7 m
   (`FireLightRadius`). Only its brightness flickers; the light does not move.
@@ -16,7 +28,7 @@ shadows move when they move. All other point lights stay unshadowed.
 - `ShadowDraw` is fixed to the four sun cascades: layer count, image names and tint.
 - Terrain submission, the body and the animals already accept any matrix. Props and
   held items choose their casters by cascade number.
-- `ResolveRuntimeLighting` always refuses `local_shadows`.
+- `ResolveRuntimeLighting` always refused `local_shadows`.
 
 ## Choosing the light
 
@@ -50,22 +62,20 @@ draw loop for one layer into a helper that both calls use.
 | Caster | Change needed |
 |---|---|
 | Terrain | None; culled by the face's planes |
-| Player body, animals | None; the player body also needs a sphere test |
+| Animals | None |
+| Player body | Not a caster yet, as above |
 | Trees, props, hearth stones | Filter the prepared groups by sphere against radius and face |
 | Held items | Draw by plane test, not by cascade number |
 
-Two limits come from reusing the prepared caster lists. They hold only casters within
-40 m of the camera, so a fire farther away than about 33 m is not eligible for shadows.
-And if the tree-caster setting is off, props and animals cast nothing here either.
-
-All six faces are redrawn each frame, except that a face with no moving caster now or
-last frame is kept while the light, terrain revision and prop list are unchanged.
+All six faces are redrawn each frame while a fire is chosen, because the light sways.
 
 ## Shading
 
 In the point-light loop of `lighting_pass.frag`, for the chosen index only:
 
-1. Offset the position along the normal by about 1.5 shadow texels at that distance.
+1. Lift the position along the normal by two shadow texels at that distance for each axis
+   the normal leans on, so that no sample reaches the surface's own depth, plus a thousandth
+   of the distance to the camera for the precision of the position.
 2. Pick the face from the largest axis of the light-to-surface vector.
 3. Project with that face's matrix and take four by four filtered samples. Clamp the
    samples to the face, so an edge does not read past it.
@@ -92,7 +102,7 @@ tier and `local_shadows` must be resolved separately.
 3. Caster filtering and `LocalShadowPass`.
 4. Shader lookup, fingerprints and parity scenes.
 
-The setting stays refused until slice 4.
+The setting stayed refused until slice 4.
 
 ## Tests
 
@@ -113,11 +123,9 @@ The look and the cost still need a run on a real card. Timing belongs to v1.0.0.
 Water, glass and particles stay unshadowed by the fire. So do coloured glass tints,
 spot lights and a second fire.
 
-## Decisions needed
+## Decisions
 
-1. **Should the light itself sway?** Flicker changes only brightness today, so shadows
-   of still objects would stand still. Recommended: sway the position by up to 4 cm,
-   from the same deterministic waves as the flicker, and none in the steady (reduced
-   flicker) mode. This forces all six faces to redraw while the fire burns.
-2. **Which quality levels?** Recommended: follow the existing tier plan, which gives
-   shadows to High and above and none to Low.
+1. The light sways by at most 4 cm in slow waves, under 1.5 mm from one tick to the next.
+   In the steady (reduced flicker) mode it does not move.
+2. The existing tier plan decides the quality levels: High and above have the shadows, Low
+   has none.

@@ -173,6 +173,7 @@ struct LightingPass::UniformNames {
     struct Lighting {
         IndexedUniformNames<kLegacyUniformLightLimit, 4> points;
         IndexedUniformNames<ShadowMap::CASCADE_COUNT> cascades;
+        IndexedUniformNames<6> local_shadow;
     };
     Lighting normal;
     Lighting contribution;
@@ -414,6 +415,8 @@ void LightingPass::execute(const RenderContext& ctx,
         (ctx.fullscreen.sampled_depth && PerformanceLevers().Enabled(PerfLever::LadderSkySkip));
     const bool skip_sky =
         skybox_follows && can_test_depth && !ctx.static_studio && !requested && inputs.depth_source;
+    const bool local_shadow = ctx.local_shadow && ctx.local_shadow_matrices &&
+                              ctx.local_shadow_light >= 0 && !ctx.static_studio;
     using enum Rhi::ViewDimension;
     // Preview hosts omit scene-only maps. Even optional maps must resolve
     // their captured generation whenever a nonempty handle is submitted.
@@ -429,7 +432,12 @@ void LightingPass::execute(const RenderContext& ctx,
         {"u_sceneDepth", depth, Image2D, true, 4},
         {"u_authoredSurface", inputs.authored, Image2D, !ctx.static_studio, 13},
         {"u_shadowCascades", inputs.shadows, Array2D, true, 5},
-        {"u_shadowTintCascades", inputs.tint, Array2D, true, 11}};
+        {"u_shadowTintCascades", inputs.tint, Array2D, true, 11},
+        {"u_localShadow",
+         local_shadow ? ctx.local_shadow : Rhi::TextureHandle{},
+         Array2D,
+         true,
+         14}};
     const Rhi::Deferred state{caller.depth_test_enabled,
                               skip_sky ? inputs.depth_source : Rhi::TargetHandle{},
                               prepared ? m_contribution : Rhi::TextureHandle{},
@@ -540,6 +548,15 @@ void LightingPass::execute(const RenderContext& ctx,
             lighting_shader->setVec3(names[1], (*ctx.point_lights)[i].color);
             lighting_shader->setFloat(names[2], (*ctx.point_lights)[i].radius);
             lighting_shader->setFloat(names[3], (*ctx.point_lights)[i].intensity);
+        }
+        lighting_shader->setInt("u_localShadowLight", local_shadow ? ctx.local_shadow_light : -1);
+        for (std::size_t i = 0; local_shadow && i < ctx.local_shadow_matrices->size(); ++i) {
+            const auto& names =
+                uniform_names.local_shadow.Get(generation, i, [](std::size_t index) {
+                    return IndexedUniformNames<6>::Names{"u_localShadowMatrices[" +
+                                                         std::to_string(index) + "]"};
+                });
+            lighting_shader->setMat4(names[0], (*ctx.local_shadow_matrices)[i]);
         }
         // Cave / sky-visibility ambient occlusion (render-only). Default OFF =>
         // u_caveAmbientOcclusion 0.0 => the shader's skyVis term is exactly 1.0 =>

@@ -1477,6 +1477,11 @@ RenderContext RenderPipeline::make_lighting_context(const Camera& camera) {
     ctx.lighting = m_runtime_lighting;
     ctx.point_lights = &m_point_lights_this_frame;
     ctx.strike_light_count = m_last_render_pass_stats.strike_lights;
+    if (m_local_shadow_pass.ready()) {
+        ctx.local_shadow = m_local_shadow_pass.targets().depth;
+        ctx.local_shadow_matrices = &m_local_shadow_pass.matrices();
+        ctx.local_shadow_light = m_local_shadow_light;
+    }
     ctx.cloud_state = m_cloud_state;
     ctx.lightning_state = &m_lightning_state;
 
@@ -3021,7 +3026,8 @@ void RenderPipeline::finish_gpu_pass_timer_frame() {
 RendererLightingState RenderPipeline::lighting_state() const {
     return {.bloom = m_bloom_quality > 0,
             .volumetric_lighting = m_volumetric_quality > 0,
-            .bloom_intensity = PostPass::kBloomGain};
+            .bloom_intensity = PostPass::kBloomGain,
+            .local_shadows = true};
 }
 
 ResolvedRuntimeLighting RenderPipeline::resolve_lighting() const {
