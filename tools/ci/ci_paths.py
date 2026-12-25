@@ -109,6 +109,7 @@ PYTHON_TESTS = (
     "tools/ci/test_load_sensitive_tests.py",
     "tools/ci/test_replay_source_contract.py",
     "tools/ci/test_engine_game_boundary.py",
+    "tools/ci/test_source_lists.py",
     "tools/ci/test_public_api.py",
     "tools/ci/test_workflow_ccache_provisioning.py",
     "tools/ci/test_workflow_fast_linker.py",

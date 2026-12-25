@@ -9,6 +9,7 @@
 #include "luminumbra_common/simulation/RegionObservation.h"
 #include "rendering/passes/DebugViewPass.h"
 #include "rendering/rhi/ImGuiBackend.h"
+#include "rendering/rhi/ImGuiOverlay.h"
 #include "rendering/rhi/gl/InspectorImage.h"
 
 #include <gtest/gtest.h>
@@ -22,6 +23,12 @@
 
 using namespace Luminumbra::Client::App;
 using namespace Luminumbra::Client::Debug;
+
+// This test links no graphics device, so no overlay ever runs and nothing is borrowed.
+std::uint64_t Luminumbra::Rendering::Rhi::ImGuiOverlay::borrow(TextureHandle) {
+    ADD_FAILURE() << "an overlay runs without a device";
+    return 0;
+}
 
 namespace {
 // Restores an existing context even when an ASSERT exits a test early.

@@ -3770,9 +3770,9 @@ add_executable(developer_console_pure_test
     ../src/luminumbra_client/debug/DeveloperLogSink.cpp
 )
 target_include_directories(developer_console_pure_test PRIVATE
-    ../src/luminumbra_client ../src/luminumbra_common)
+    ../src/luminumbra_client ../src/luminumbra_common ../include)
 target_link_libraries(developer_console_pure_test PRIVATE
-    gtest_main Threads::Threads spdlog::spdlog command_registry_test_support)
+    gtest_main entt glm::glm Threads::Threads spdlog::spdlog command_registry_test_support)
 luminumbra_configure_first_party_target(developer_console_pure_test)
 
 # Backend-neutral gamepad seam driven through a fake backend: dead zones, hot-plug,
