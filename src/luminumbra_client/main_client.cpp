@@ -2706,6 +2706,7 @@ int main(int argc, char* argv[]) {
     if (!capture_hearth)
         return refuse_verdict_run(hearth_error);
     g_app.hud.game->playerRace.LoadLogged(root_dir);
+    g_app.hud.game->playerRace.LoadModelsLogged(root_dir, g_app.hud.game->characters);
     {
         auto hearth = *capture_hearth;
         hearth.eye_height = g_app.hud.game->playerRace.HearthEyeHeight(hearth.eye_height);
@@ -3498,6 +3499,7 @@ int main(int argc, char* argv[]) {
             std::vector<Luminumbra::Rendering::RenderPipeline::SkinnedTextureFiles> sets;
             for (const auto& model : table.models)
                 sets.push_back({root_dir / model.albedo, root_dir / model.normal});
+            g_app.hud.game->characters.AppendTextureSets(sets);
             if (!renderPipeline.load_skinned_texture_sets(sets))
                 LUMINUMBRA_CORE_ERROR("Some animals will be untextured");
         }
@@ -7234,6 +7236,9 @@ int main(int argc, char* argv[]) {
                     if (g_localPlayer)
                         g_localPlayer->Present(deltaTime);
                     const auto* own = together->body()->Body();
+                    g_app.hud.game->visitors.Use(&g_app.hud.game->characters,
+                                                 g_app.hud.game->playerRace.id());
+                    together->others.UseFigures(&g_app.hud.game->visitors);
                     together->others.Update(
                         gameSession.scene(),
                         gameSession->BodyRoster(),

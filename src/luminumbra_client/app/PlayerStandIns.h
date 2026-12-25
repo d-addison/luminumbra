@@ -3,6 +3,7 @@
 // Draws the other players of a visited world as plain figures. There is no player model yet, so
 // the figure is made of boxes, like the one of the body view stage. It only reads the bodies.
 
+#include "PlayerFigure.h"
 #include "luminumbra_common/animation/AnimationRuntime.h"
 #include "luminumbra_common/body/BodyProfile.h"
 #include "luminumbra_common/body/BodyRegistry.h"
@@ -10,8 +11,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <glm/gtc/quaternion.hpp>
@@ -27,7 +30,18 @@ public:
     // and `error` when that fails: then nobody is drawn.
     bool Prepare(const std::filesystem::path& directory, std::string& error);
     [[nodiscard]] bool ready() const {
-        return !m_mesh.empty();
+        return !m_mesh.empty() || m_figures;
+    }
+    // Draws each player with the model `source` has for them; a player it has none for keeps
+    // the box figure. The source must outlive the figures, or be replaced by null.
+    void UseFigures(const PlayerFigureSource* source) {
+        m_figures = source;
+    }
+    // Tells whether a wall is close ahead of a body standing at `feet`, turned by `turn`. Only
+    // models read it.
+    using WallProbe = std::function<bool(const glm::vec3& feet, const glm::quat& turn)>;
+    void UseWallProbe(WallProbe probe) {
+        m_wall = std::move(probe);
     }
 
     // Shows every player in `roster` except `own`, between their last two committed ticks.
@@ -58,6 +72,7 @@ private:
         float pitch = 0.0f; // radians, up
         bool crouched = false;
         bool flat = false;        // lying or swimming
+        bool holding = false;     // something is in the hands
         std::optional<float> arm; // radians of the right arm, when it does not just walk
     };
     struct Player {
@@ -70,12 +85,18 @@ private:
         bool overhead = false;
         float stride = 0.0f; // radians
         bool seen = false;
+        const PlayerFigure* figure = nullptr; // null: the box figure
+        FigurePlay play;
     };
     [[nodiscard]] static float GestureOf(const Player& player);
     static Stand Read(const luminumbra::body::BodyState& state,
                       const luminumbra::body::BodyProfile* arms);
     void Draw(entt::registry& scene, Player& player, float seconds, float tick_seconds) const;
 
+    void Dress(entt::registry& scene, Player& player, const PlayerFigure* figure) const;
+
+    const PlayerFigureSource* m_figures = nullptr;
+    WallProbe m_wall;
     std::string m_mesh;
     // The animation players of the figures point at it.
     luminumbra::animation::Skeleton m_skeleton;

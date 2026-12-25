@@ -14,6 +14,15 @@ bool PlayerRace::Load(const std::filesystem::path& root, std::vector<std::string
     return true;
 }
 
+std::size_t PlayerRace::LoadModelsLogged(const std::filesystem::path& root,
+                                         CharacterModels& models) const {
+    std::vector<std::string> errors;
+    const auto made = models.Load(root, m_table, errors);
+    for (const auto& error : errors)
+        LUMINUMBRA_CORE_WARN("{}", error);
+    return made;
+}
+
 void PlayerRace::LoadLogged(const std::filesystem::path& root) {
     std::vector<std::string> errors;
     if (!Load(root, errors)) {

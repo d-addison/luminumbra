@@ -1,0 +1,72 @@
+#pragma once
+
+// The description of an installed character model: which published body kit each role of a race
+// is drawn with, and its textures. It is read from <root>/game-assets/characters/<race>/
+// character.json. The models themselves are not part of the game's files; a player who has
+// them installed sees them, anybody else keeps the stand-in figures.
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace Luminumbra::Client {
+
+inline constexpr const char* kCharacterPacksDirectory = "game-assets/characters";
+inline constexpr const char* kCharacterPackFile = "character.json";
+inline constexpr const char* kCharacterPackSchema = "luminumbra.character_pack.v1";
+
+enum class CharacterRole : std::uint8_t {
+    Player,   // the player's own body
+    Visitor,  // another player
+    Villager, // somebody who lives in the world
+    Count
+};
+
+[[nodiscard]] constexpr std::string_view RoleName(CharacterRole role) {
+    constexpr std::array<std::string_view, 3> kNames{"player", "visitor", "villager"};
+    return kNames[static_cast<std::size_t>(role)];
+}
+
+// Paths are relative to the directory of the pack.
+struct CharacterRoleFiles {
+    std::string kit;    // the *.body_rig.manifest.json of the published kit; empty: no entry
+    std::string albedo; // 256 x 256 .ltex, optional
+    std::string normal; // 256 x 256 .ltex, optional
+};
+
+// The roles a role may be drawn with, nearest first: a villager looks like a visitor, a visitor
+// like the player.
+[[nodiscard]] constexpr std::array<CharacterRole, 3> FallbackRoles(CharacterRole role) {
+    switch (role) {
+        case CharacterRole::Visitor:
+            return {CharacterRole::Visitor, CharacterRole::Player, CharacterRole::Villager};
+        case CharacterRole::Villager:
+            return {CharacterRole::Villager, CharacterRole::Visitor, CharacterRole::Player};
+        default:
+            return {CharacterRole::Player, CharacterRole::Visitor, CharacterRole::Villager};
+    }
+}
+
+struct CharacterPack {
+    std::string race;
+    std::array<CharacterRoleFiles, 3> roles;
+    float scale = 1.0f; // drawn size against the model's own
+
+    [[nodiscard]] const CharacterRoleFiles& Entry(CharacterRole role) const {
+        return roles[static_cast<std::size_t>(role)];
+    }
+    // The entry a role is drawn with: its own, else the nearest one that exists. A villager
+    // looks like a visitor, a visitor like the player. Null when the pack has none.
+    [[nodiscard]] const CharacterRoleFiles* Resolve(CharacterRole role) const;
+};
+
+// False, with every problem in `errors`, when the text is not a pack this game can use. Unknown
+// fields and paths that leave the pack are refused.
+bool ParseCharacterPack(std::string_view text,
+                        CharacterPack& pack,
+                        std::vector<std::string>& errors);
+
+} // namespace Luminumbra::Client

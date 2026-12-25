@@ -288,9 +288,15 @@ luminumbra_pin_fp_determinism(morph_asset_test)
 add_executable(client_body_kit_test
     authoring/BodyRootPath_test.cpp
     rendering/BodyPalette_test.cpp
-    ../src/luminumbra_client/app/BodyKit.cpp)
-target_include_directories(client_body_kit_test PRIVATE ../src)
-target_link_libraries(client_body_kit_test PRIVATE gtest_main nlohmann_json asset_import_test_support)
+    rendering/CharacterModels_test.cpp
+    ../src/luminumbra_client/app/BodyKit.cpp
+    ../src/luminumbra_client/game/CharacterModels.cpp
+    ../src/luminumbra_client/game/CharacterMotion.cpp
+    ../src/luminumbra_client/game/CharacterPack.cpp
+    ../src/luminumbra_common/animation/AnimationRuntime.cpp
+    ../src/luminumbra_common/game/RaceBodies.cpp)
+target_include_directories(client_body_kit_test PRIVATE ../src ../src/luminumbra_client)
+target_link_libraries(client_body_kit_test PRIVATE gtest_main nlohmann_json glm::glm asset_import_test_support)
 luminumbra_configure_first_party_target(client_body_kit_test)
 luminumbra_pin_fp_determinism(client_body_kit_test)
 

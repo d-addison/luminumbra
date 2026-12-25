@@ -4,6 +4,7 @@
 // (data/common/game/races.json); without an entry the body is the one every player had before
 // races existed.
 
+#include "game/CharacterModels.h"
 #include "luminumbra_common/game/RaceBodies.h"
 
 #include <filesystem>
@@ -20,6 +21,9 @@ public:
     bool Load(const std::filesystem::path& root, std::vector<std::string>& errors);
     // Reads the table and logs every problem, for the places that cannot act on them.
     void LoadLogged(const std::filesystem::path& root);
+
+    // Loads the installed character models for these races and logs what cannot be used.
+    std::size_t LoadModelsLogged(const std::filesystem::path& root, CharacterModels& models) const;
 
     // An id without an entry still counts as chosen: it keeps the default body.
     void Choose(std::string_view id) {

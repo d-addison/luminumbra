@@ -11,6 +11,7 @@
 #include "app/KitGroundDraws.h"
 #include "app/LocalBodySession.h"
 #include "app/PlayerStandIns.h"
+#include <utility>
 #include "game/BipedRoster.h"
 #include "luminumbra_common/animation/RigCompanion.h"
 #include "luminumbra_common/body/BodyContinuation.h"
@@ -738,6 +739,139 @@ TEST(ActiveSessionTest, AVisitDrawsWithoutTouchingTheVisitedWorld) {
     active.Visit(hosted);
     active.reset(); // The visit owns the hosted world, so only the own one ends here.
     EXPECT_FALSE(active);
+}
+
+namespace {
+
+// A model that records how it was asked to move.
+class RecordingFigure final : public client::App::PlayerFigure {
+public:
+    explicit RecordingFigure(std::string mesh, std::int32_t set, float scale)
+        : m_mesh(std::move(mesh)), m_set(set), m_scale(scale) {
+        m_skeleton.joints.resize(2);
+        m_skeleton.joints[1].parentIndex = 0;
+    }
+    const std::string& mesh() const override {
+        return m_mesh;
+    }
+    std::int32_t textureSet() const override {
+        return m_set;
+    }
+    const luminumbra::animation::Skeleton& skeleton() const override {
+        return m_skeleton;
+    }
+    float scale() const override {
+        return m_scale;
+    }
+    void Pose(const client::App::FigureMotion& motion,
+              float,
+              client::App::FigurePlay& play,
+              luminumbra::animation::Pose& out) const override {
+        last = motion;
+        ++play.clip;
+        out = luminumbra::animation::MakeBindPose(m_skeleton);
+        out.joints[0].translation[0] = motion.speed;
+    }
+    mutable client::App::FigureMotion last;
+
+private:
+    std::string m_mesh;
+    std::int32_t m_set;
+    float m_scale;
+    luminumbra::animation::Skeleton m_skeleton;
+};
+
+class OneFigure final : public client::App::PlayerFigureSource {
+public:
+    const client::App::PlayerFigure* figure = nullptr;
+    const client::App::PlayerFigure* FigureFor(const body::BodyKey&) const override {
+        return figure;
+    }
+};
+
+} // namespace
+
+// Red: an installed model never replaces the boxes, replaces them for everybody, or is told
+// nothing of how the other player moves. Green: the model is drawn with its mesh, its textures
+// and its size, is posed from the body's speed and stance, and a player it has no model for
+// keeps the box figure.
+TEST(PlayerStandInsTest, DrawsAnInstalledModelInsteadOfTheBoxes) {
+    using luminumbra::animation::AnimationPlayerComponent;
+    using Luminumbra::Components::SkinnedMeshComponent;
+    using Luminumbra::Components::TransformComponent;
+    constexpr body::BodyKey other{body::BodyKind::Avatar, 2, 1};
+    constexpr float tick_seconds = 1.0f / 30.0f;
+
+    const Luminumbra::TestSupport::HeadlessRoot root;
+    entt::registry scene;
+    body::BodyRegistry roster;
+    const auto put = [&](std::uint64_t tick, std::int64_t x, std::uint8_t posture) {
+        static_cast<void>(roster.Remove(other));
+        body::BodyState state;
+        state.key = other;
+        state.tick = tick;
+        state.position_mm[0] = x;
+        state.posture = posture;
+        ASSERT_TRUE(roster.Add(body::BodyEntry(state, {})));
+    };
+    put(1, 0, 0);
+
+    RecordingFigure model("character.lmesh", 7, 1.2f);
+    OneFigure source;
+    source.figure = &model;
+    client::App::PlayerStandIns players;
+    players.UseFigures(&source);
+    EXPECT_TRUE(players.ready()) << "a model needs no box figure";
+    players.Update(scene, roster, kPlayer, 0.0f, tick_seconds);
+    ASSERT_EQ(players.size(), 1u);
+    const auto entity = *scene.view<SkinnedMeshComponent>().begin();
+    EXPECT_EQ(scene.get<SkinnedMeshComponent>(entity).meshPath, "character.lmesh");
+    EXPECT_EQ(scene.get<SkinnedMeshComponent>(entity).textureSet, 7);
+    EXPECT_EQ(scene.get<AnimationPlayerComponent>(entity).skeleton, &model.skeleton());
+    EXPECT_FLOAT_EQ(scene.get<TransformComponent>(entity).scale.x, 1.2f);
+    EXPECT_FLOAT_EQ(scene.get<TransformComponent>(entity).scale.y, 1.2f);
+    EXPECT_FLOAT_EQ(model.last.speed, 0.0f);
+
+    put(2, 100, 0); // 0.1 m in a tick: 3 m/s
+    players.Update(scene, roster, kPlayer, 0.0f, tick_seconds);
+    players.Update(scene, roster, kPlayer, tick_seconds, tick_seconds);
+    EXPECT_NEAR(model.last.speed, 3.0f, 0.05f);
+    EXPECT_FALSE(model.last.crouched);
+    EXPECT_FALSE(model.last.lying);
+    EXPECT_NEAR(scene.get<AnimationPlayerComponent>(entity).pose.joints[0].translation[0], 3.0f,
+                0.05f);
+    EXPECT_EQ(scene.get<AnimationPlayerComponent>(entity).palette.size(), 32u);
+    EXPECT_EQ(scene.get<TransformComponent>(entity).rotation, glm::quat(1.0f, 0.0f, 0.0f, 0.0f))
+        << "a model is never laid on its front";
+
+    put(3, 100, 1);
+    players.Update(scene, roster, kPlayer, 0.0f, tick_seconds);
+    players.Update(scene, roster, kPlayer, tick_seconds, tick_seconds);
+    EXPECT_TRUE(model.last.crouched);
+    EXPECT_FLOAT_EQ(model.last.speed, 0.0f);
+    EXPECT_FLOAT_EQ(scene.get<TransformComponent>(entity).scale.y, 1.2f)
+        << "the clip crouches, the figure is not squashed";
+    put(4, 100, 2);
+    players.Update(scene, roster, kPlayer, 0.0f, tick_seconds);
+    players.Update(scene, roster, kPlayer, tick_seconds, tick_seconds);
+    EXPECT_TRUE(model.last.lying);
+
+    // No model for this player: the box figure, once it exists.
+    source.figure = nullptr;
+    players.Update(scene, roster, kPlayer, 0.0f, tick_seconds);
+    EXPECT_EQ(players.size(), 0u) << "no model and no boxes: nothing to draw";
+    std::string error;
+    ASSERT_TRUE(players.Prepare(root.path(), error)) << error;
+    players.Update(scene, roster, kPlayer, 0.0f, tick_seconds);
+    ASSERT_EQ(players.size(), 1u);
+    const auto drawn = *scene.view<SkinnedMeshComponent>().begin();
+    EXPECT_NE(scene.get<SkinnedMeshComponent>(drawn).meshPath, "character.lmesh");
+    EXPECT_NE(scene.get<AnimationPlayerComponent>(drawn).skeleton, &model.skeleton());
+    // The model comes back when it is installed.
+    source.figure = &model;
+    players.Update(scene, roster, kPlayer, 0.0f, tick_seconds);
+    EXPECT_EQ(scene.get<SkinnedMeshComponent>(drawn).meshPath, "character.lmesh");
+    EXPECT_EQ(players.size(), 1u);
 }
 
 // Red: a joined player sees nobody, sees themself from inside, or keeps seeing a player who has

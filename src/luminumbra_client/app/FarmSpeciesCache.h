@@ -96,6 +96,8 @@ struct HudGameState {
     WildfireLooks wildfireLooks; // its burning plants
     HearthCapture hearthCapture;
     Luminumbra::Client::PlayerRace playerRace; // the race this player plays and its body settings
+    Luminumbra::Client::CharacterModels characters; // the models installed here, often none
+    Luminumbra::Client::VisitorFigures visitors;    // which of them other players wear
     // The use keys and prompt of the hearth in reach. The prompt is written once per frame
     // of play and shown once, so it clears itself.
     HearthUse hearthUse;
