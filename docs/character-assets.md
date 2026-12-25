@@ -454,16 +454,20 @@ pictures.
   the race's gait speeds in `races.json`: walk 3.6, run 6.0, crouch 1.8 and crawl 0.9 m/s.
 - **Facing and size**: the model faces +Z with +Y up and stands on y = 0. Its eye is at the
   race's `eye_height_mm` (Lowhead 1500, Dipsnout 1620), the view starts `view_forward_mm`
-  ahead of the root (Lowhead 100, Dipsnout 90) and the standing body is `body_height_mm`
+  ahead of the root (Lowhead 368, the model's own standing eye; Dipsnout 90) and the standing body is `body_height_mm`
   tall (Lowhead 1620, Dipsnout 1850). A race whose model differs changes its row in
   `races.json`, not the model.
 - **View and action ray, per race**: `stance_eye_mm` lists the eye height standing, crouching and
   prone (Lowhead 1500, 958, 337; absent means the standing eye minus what the capsule has
-  sunk) and `view_forward_by_pitch` lists `[pitch in degrees, millimetres]`, level first and
-  equal to `view_forward_mm`, so the eye comes forward as the view tips down and stays out
-  of the chest (Lowhead 100 level, 120 at 45 degrees, 370 straight down). Looking up holds
-  the level value; `stance_forward_mm` gives the level offset standing, crouching and prone
-  (Lowhead 100, 533, 346) and the pitch list adds what it adds to its level entry on top.
+  sunk) and an optional `view_forward_by_pitch` lists `[pitch in degrees, millimetres]`, level
+  first and equal to `view_forward_mm`, so the eye comes forward as the view tips down. Lowhead
+  has none: its eye sits where the model's eye is in every stance, so tipping the view adds
+  nothing. Looking up holds the level value; `stance_forward_mm` gives the level offset
+  standing, crouching and prone (Lowhead 368, 533, 346; measured in the model's idle, crouch and
+  crawl clips by `tools/assets/character_kit.py`) and the pitch list, when a race has one, adds
+  what it adds to its level entry on top. The camera eases between stances, so the eye never
+  jumps. The wall probe reaches past the eye and the near plane: each `wall_reach_mm` is larger
+  than the stance's forward offset plus 100 mm.
   `wall_reach_mm` is how far ahead of the body centre the wall probe of the `wall_pull` clip
   reaches by stance (Lowhead 700, 900, 650, past the snout of the clip: 0.774 m crouch
   walking, 0.516 crawling), at two thirds of the stance's eye height. The camera follows
