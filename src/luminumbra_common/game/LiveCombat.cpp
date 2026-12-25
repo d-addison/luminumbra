@@ -325,6 +325,23 @@ LegalityVerdict LiveCombat::Claim(Fighter& a, const BodyEdge& edge) {
     return LegalityVerdict::Start();
 }
 
+void LiveCombat::Receive(Fighter& a) {
+    if (a.holding() || a.clock.state.phase != MeleePhase::Ready || !m_world.ground)
+        return;
+    const auto gift = std::ranges::find(m_world.gifts, a.key, &CombatGift::owner);
+    if (gift == m_world.gifts.end() ||
+        std::ranges::find(m_report.taken, gift->object, &CombatTake::object) !=
+            m_report.taken.end() ||
+        !m_world.ground(gift->object) ||
+        !CanCarry(a.profile, a.actions.biped.input.load, kItemMassG))
+        return;
+    a.hands.object = GroundItemKey(gift->object);
+    // No key was pressed for it, so it counts as the oldest press there is.
+    a.hands.grab = 1;
+    a.acquired = true;
+    m_report.taken.push_back({a.key, gift->object, a.hands.grab});
+}
+
 LegalityVerdict LiveCombat::Handle(Fighter& a, const BodyEdge& edge) {
     if (!a.profile.verbs.Supports(edge))
         return a.Refuse(CustodyReason::InvalidAction);
@@ -387,6 +404,7 @@ LegalityVerdict LiveCombat::Legal(Fighter& a, const LegalityQuery& query) {
 
 SweepFault
 LiveCombat::Decide(Fighter& a, const DecideInput& in, BodyState& state, Decision& decision) {
+    Receive(a);
     if (a.acquired && !Attach(a.entry.shapes, a.kit.carry, a.before))
         return SweepFault::ShapeBudget;
     if (a.holding()) {

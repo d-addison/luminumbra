@@ -157,6 +157,7 @@ GameSession::CombatScene(const std::vector<luminumbra::game::CombatTarget>& crea
     world.props = props.targets;
     world.carriers = props.carriers;
     world.spenders = m_handSpends;
+    world.gifts = m_handGifts;
     return world;
 }
 
@@ -220,6 +221,21 @@ bool GameSession::SpendHeldItem(const body::BodyKey& owner, SpentItem then) {
     m_handSpends.push_back({owner, item->object.key});
     m_handSpendFollowUps.push_back(std::move(then));
     return true;
+}
+
+bool GameSession::GiveGroundItem(const body::BodyKey& owner, std::uint64_t object) {
+    if (!m_groundObjects.find(object) || HeldItemOf(owner) ||
+        std::ranges::find(m_handGifts, owner, &luminumbra::game::CombatGift::owner) !=
+            m_handGifts.end())
+        return false;
+    m_handGifts.push_back({owner, object});
+    return true;
+}
+
+const GroundObject* GameSession::HeldItemOf(const body::BodyKey& owner) const {
+    const auto item = std::ranges::find_if(
+        m_bodyCustody, [&](const auto& held) { return held.object.parent == owner; });
+    return item == m_bodyCustody.end() || !item->retained ? nullptr : &*item->retained;
 }
 
 void GameSession::ApplySpent(std::uint64_t tick) {

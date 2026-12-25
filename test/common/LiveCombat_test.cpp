@@ -261,6 +261,35 @@ TEST_F(LiveCombatTest, ASpentItemIsGoneFromTheHandAndTheWorld) {
     EXPECT_EQ(spent.size(), 1u);
 }
 
+TEST_F(LiveCombatTest, AGiftGoesIntoAFreeHandAndOtherwiseStaysOnTheGround) {
+    const auto far = Item(108.0f, 108.0f);
+    EXPECT_FALSE(session->GiveGroundItem(SessionBodyKey(1), far + 1)) << "nothing lies there";
+    ASSERT_TRUE(session->GiveGroundItem(SessionBodyKey(1), far));
+    EXPECT_FALSE(session->GiveGroundItem(SessionBodyKey(1), far)) << "one hand, one gift";
+    EXPECT_EQ(session->HeldItemOf(SessionBodyKey(1)), nullptr);
+    ASSERT_TRUE(Tick());
+    EXPECT_EQ(Hands(1).object, luminumbra::game::GroundItemKey(far));
+    EXPECT_EQ(session->GetGroundObjects().find(far), nullptr);
+    ASSERT_NE(session->HeldItemOf(SessionBodyKey(1)), nullptr);
+    EXPECT_EQ(session->HeldItemOf(SessionBodyKey(1))->id, far);
+    ASSERT_TRUE(Wait(5));
+    EXPECT_TRUE(Hands(1).object.valid()) << "it stays there";
+
+    const auto second = Item(100.4f, 100.4f);
+    EXPECT_FALSE(session->GiveGroundItem(SessionBodyKey(1), second)) << "the hand is full";
+    // Player 2 reaches for the same thing in the tick that would give it away.
+    ASSERT_TRUE(session->GiveGroundItem(SessionBodyKey(2), second));
+    ASSERT_TRUE(Tick({}, {{2, Input(2, Grab(second))}}));
+    ASSERT_TRUE(Wait(2));
+    EXPECT_EQ(Hands(2).object, luminumbra::game::GroundItemKey(second));
+    EXPECT_EQ(session->BodyCustody().size(), 2u);
+
+    ASSERT_TRUE(Tick({}, {{1, Input(1, Hand(body::HandVerb::Drop, Hands(1).grab))}}));
+    ASSERT_TRUE(Wait(2));
+    EXPECT_FALSE(Hands(1).object.valid());
+    EXPECT_NE(session->GetGroundObjects().find(far), nullptr) << "it can be let go as usual";
+}
+
 TEST_F(LiveCombatTest, OnlyTheBodyThatAskedSpendsItsItem) {
     const auto first = Take();
     const auto second = Item(100.4f, 101.4f);

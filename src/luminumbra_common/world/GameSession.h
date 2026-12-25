@@ -1153,6 +1153,11 @@ public:
     // step keeps its item.
     using SpentItem = std::function<void(const GroundObject&)>;
     bool SpendHeldItem(const body::BodyKey& owner, SpentItem then);
+    // Puts an item that lies on the ground into a free hand in this tick's body step,
+    // from any distance. The same rules as for SpendHeldItem. The item keeps lying
+    // where it is when the hand cannot take it.
+    bool GiveGroundItem(const body::BodyKey& owner, std::uint64_t object);
+    [[nodiscard]] const GroundObject* HeldItemOf(const body::BodyKey& owner) const;
     // Gives a new body the item its player held in the save. Call it before the body
     // joins. False leaves the state unchanged.
     bool RestoreHeldItem(const luminumbra::game::BipedPolicy& policy, body::BodyState& state);
@@ -1605,6 +1610,7 @@ private:
     // The requests of this tick, and what follows each of them.
     std::vector<luminumbra::game::CombatSpend> m_handSpends;
     std::vector<SpentItem> m_handSpendFollowUps;
+    std::vector<luminumbra::game::CombatGift> m_handGifts;
     std::vector<CombatEvents> m_combatLog;
     std::uint64_t m_combatSerial = 0;
     [[nodiscard]] std::vector<luminumbra::game::CombatTarget> CombatTargets() const;
