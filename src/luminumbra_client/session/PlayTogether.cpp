@@ -256,6 +256,8 @@ void PlayTogether::Shutdown() {
     if (m_answer.valid())
         (void)m_answer.get();
     m_host.Stop();
+    // The world is saved and closed here, so nobody has to poll for it.
+    m_hosting = false;
     m_visit.Clear();
 }
 

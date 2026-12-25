@@ -157,6 +157,10 @@ std::vector<PropWalker> Walkers(const GameSession& session) {
         walker.velocity = {motion->velocity.x, motion->velocity.y, motion->velocity.z};
         walker.forward = {
             static_cast<double>(yaw.s) / kOne, 0.0, static_cast<double>(yaw.c) / kOne};
+        if (const auto& plan = session.BodyPlan(); plan && plan->profile) {
+            walker.radius = plan->profile->physical.radius_mm / 1000.0;
+            walker.height = plan->profile->physical.height_mm / 1000.0;
+        }
         walkers.push_back(walker);
     }
     std::ranges::sort(walkers, {}, &PropWalker::body);
@@ -283,15 +287,17 @@ luminumbra::body::SolidDescriptor BlockerOf(const LooseProp& prop, const World::
 
 // Deeper than a body that merely stands against it.
 bool Inside(const PropWalker& walker, const luminumbra::body::SolidDescriptor& solid) {
-    constexpr double kCore = 0.2, kHeight = 1.7, kSkin = 0.05;
+    constexpr double kSkin = 0.05;
+    const double core = walker.radius * 2.0 / 3.0;
     const auto way = walker.feet - glm::dvec3(solid.center);
-    if (way.y > solid.half_extents.y - kSkin || way.y + kHeight < kSkin - solid.half_extents.y)
+    if (way.y > solid.half_extents.y - kSkin ||
+        way.y + walker.height < kSkin - solid.half_extents.y)
         return false;
     const double sine = Luminumbra::DeterministicMath::Sin(solid.yaw);
     const double cosine = Luminumbra::DeterministicMath::Cos(solid.yaw);
     const double x = std::abs(cosine * way.x - sine * way.z) - solid.half_extents.x;
     const double z = std::abs(sine * way.x + cosine * way.z) - solid.half_extents.z;
-    return Level({std::max(x, 0.0), 0.0, std::max(z, 0.0)}) < kCore;
+    return Level({std::max(x, 0.0), 0.0, std::max(z, 0.0)}) < core;
 }
 
 using Verb = PropResult (LooseProps::*)(const PropWalker&, const glm::dvec3&);
@@ -721,7 +727,7 @@ LooseProps::Adoption LooseProps::Decide() const {
 void LooseProps::Decode(std::span<const ComponentRecord> records) noexcept {
     const bool marked = !records.empty() && records.front().entity == kMarkerEntity;
     const auto props = marked ? records.subspan(1) : records;
-    // The islands of a checkpoint were restored before its records are, once more.
+    // The same records again, after the islands of a checkpoint, leave the islands alone.
     bool same =
         m_restored && marked == (m_adoption == Adoption::Placed) && props.size() == m_props.size();
     for (std::size_t i = 0; same && i < props.size(); ++i) {

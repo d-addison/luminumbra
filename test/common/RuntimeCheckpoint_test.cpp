@@ -183,7 +183,8 @@ TEST_F(RuntimeCheckpointTest, AVisitorGetsTheSameAnimalsWithTheirBodies) {
         std::filesystem::create_directories(root.path() / "data/common" / folder);
         std::filesystem::copy(source / folder,
                               root.path() / "data/common" / folder,
-                              std::filesystem::copy_options::overwrite_existing);
+                              std::filesystem::copy_options::recursive |
+                                  std::filesystem::copy_options::overwrite_existing);
     }
     auto host = Fresh();
     host->SetReplicatedSimulationAnchors({});

@@ -910,8 +910,15 @@ TEST(GameSessionCreatures, OnlySoManyAnimalsAreActiveNearAPlayerAndTheyKeepTheir
         animals.at(i) = world.Add({200 + 10 * static_cast<float>(i), 100, 200});
     auto& registry = game.GetRegistry();
     // Mark all as waiting, so that the first choice is by distance alone.
-    for (const auto e : animals)
-        registry.get<C::CreatureCoarseComponent>(e).tier = CreatureTier::Coarse;
+    // A waiting animal lives at its coarse position, so that is set too.
+    for (const auto e : animals) {
+        const auto& at = registry.get<C::TransformComponent>(e).position;
+        auto& coarse = registry.get<C::CreatureCoarseComponent>(e);
+        coarse.tier = CreatureTier::Coarse;
+        coarse.x_mm = std::llround(at.x * 1000);
+        coarse.y_mm = std::llround(at.y * 1000);
+        coarse.z_mm = std::llround(at.z * 1000);
+    }
     const auto active = [&] {
         std::string tiers;
         for (const auto e : animals)

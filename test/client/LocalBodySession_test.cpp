@@ -65,7 +65,10 @@ public:
             session_->SetActiveRegionsEnabled(true);
         std::string error;
         EXPECT_TRUE(session_->RegisterPlayModules(error)) << error;
-        EXPECT_TRUE(session_->CreateTransientWorld("Local body", "1337", "default"));
+        // A world with regions is saved into its own folder, which a transient one lacks.
+        EXPECT_TRUE(regions.enabled
+                        ? session_->CreateWorld("Local body", "1337", "default")
+                        : session_->CreateTransientWorld("Local body", "1337", "default"));
         if (!regions.load.empty()) {
             EXPECT_TRUE(session_->LoadWorldStateFrom(regions.load));
         }
@@ -107,6 +110,39 @@ public:
     std::unique_ptr<LocalBodySession>& player() {
         return player_;
     }
+    // Turns the view up or down until it meets a point ahead.
+    void LookAt(const Luminumbra::Vec3& point) {
+        for (int i = 0; i < 40; ++i) {
+            player_->Present(1.0f / 60.0f);
+            const auto to = point - camera_->Position;
+            const float wanted = std::atan2(to.y, std::hypot(to.x, to.z));
+            const float now = std::asin(std::clamp(camera_->Front.y, -1.0f, 1.0f));
+            const float degrees = (wanted - now) * 180.0f / std::numbers::pi_v<float>;
+            if (std::abs(degrees) < 0.2f)
+                return;
+            player_->Host().OnLook(0.0, std::clamp(degrees * 5.0f, -100.0f, 100.0f));
+            Tick(2);
+        }
+        ADD_FAILURE() << "the view did not reach the point";
+    }
+    // Takes an item off the ground as a player does: look at it, press Grab, look ahead again.
+    void PickUp(std::uint64_t id) {
+        const auto* item = session_->GetGroundObjects().find(id);
+        ASSERT_NE(item, nullptr);
+        LookAt(Luminumbra::Vec3(static_cast<float>(item->x_mm),
+                                static_cast<float>(item->y_mm),
+                                static_cast<float>(item->z_mm)) /
+               1000.0f);
+        Key(InputAction::Grab, true);
+        Tick(3);
+        Key(InputAction::Grab, false);
+        Tick(3);
+        player_->Present(1.0f / 60.0f);
+        auto ahead = camera_->Position + camera_->Front;
+        ahead.y = camera_->Position.y;
+        LookAt(ahead);
+    }
+
     Camera& camera() {
         return *camera_;
     }
@@ -178,7 +214,7 @@ TEST(LocalBodyHands, TheGrabKeyTakesTheItemInSightAndTheSaveKeepsItInTheHand) {
         in.Tick(3);
     };
     world.Tick();
-    press(world, InputAction::Grab);
+    ASSERT_NO_FATAL_FAILURE(world.PickUp(id));
     ASSERT_EQ(world.session().BodyCustody().size(), 1u);
     EXPECT_EQ(world.session().GetGroundObjects().find(id), nullptr);
     EXPECT_TRUE(world.player()->Host().HoldsItem());
@@ -240,14 +276,12 @@ TEST(LocalBodyHands, TheHeldItemIsShownBeforeTheEyeAlsoAfterALoad) {
     world.Tick(30);
     world.player()->Present(1.0f / 60.0f);
     const auto at = world.camera().Position + world.camera().Front * 1.0f;
-    ASSERT_NE(world.session().SpawnGroundObject(7, at, 0, 0), 0u);
+    const auto id = world.session().SpawnGroundObject(7, at, 0, 0);
+    ASSERT_NE(id, 0u);
     world.Tick();
     EXPECT_TRUE(
         client::App::HandsPresentation{}.Held(world.session(), kPlayer, world.camera()).empty());
-    world.Key(InputAction::Grab, true);
-    world.Tick(3);
-    world.Key(InputAction::Grab, false);
-    world.Tick(3);
+    ASSERT_NO_FATAL_FAILURE(world.PickUp(id));
     ASSERT_EQ(world.session().BodyCustody().size(), 1u);
     shown(world);
 
@@ -269,10 +303,7 @@ TEST(LocalBodyHands, AThrownItemIsSeenInTheAirAndSoundsOnceAtEachEnd) {
     const auto id = world.session().SpawnGroundObject(
         7, world.camera().Position + world.camera().Front * 1.0f, 0, 0);
     world.Tick();
-    world.Key(InputAction::Grab, true);
-    world.Tick(3);
-    world.Key(InputAction::Grab, false);
-    world.Tick(3);
+    ASSERT_NO_FATAL_FAILURE(world.PickUp(id));
     ASSERT_EQ(world.session().BodyCustody().size(), 1u);
 
     client::App::HandsPresentation hands;
@@ -321,10 +352,7 @@ TEST(LocalBodyHands, AThrownItemLandsInItsMaterial) {
     cup.material = "tin";
     parts.TrackFound(id, cup);
     world.Tick();
-    world.Key(InputAction::Grab, true);
-    world.Tick(3);
-    world.Key(InputAction::Grab, false);
-    world.Tick(3);
+    ASSERT_NO_FATAL_FAILURE(world.PickUp(id));
     ASSERT_EQ(world.session().BodyCustody().size(), 1u);
 
     client::App::HandsPresentation hands;
@@ -862,6 +890,7 @@ TEST(PlayerStandInsTest, TheRightArmShowsWhatTheOtherPlayerDoes) {
 TEST(BodyHostCutover, WalkingLeavesTracksInTheWorld) {
     PlayedWorld world;
     ASSERT_NE(world.player(), nullptr);
+    world.session().SetSimulatedTracesEnabled(true); // as every played world does
     const auto own = [&] {
         return std::ranges::count_if(world.session().GetTraceField().cells(), [](const auto& it) {
             return it.second.actor == Luminumbra::world::TraceActorKind::Player;

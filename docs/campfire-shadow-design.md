@@ -102,7 +102,7 @@ tier and `local_shadows` must be resolved separately.
 3. Caster filtering and `LocalShadowPass`.
 4. Shader lookup, fingerprints and parity scenes.
 
-The setting stayed refused until slice 4.
+The setting stayed refused until the shader lookup was in place.
 
 ## Tests
 

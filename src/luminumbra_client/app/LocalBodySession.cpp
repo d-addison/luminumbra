@@ -9,6 +9,7 @@
 #include "luminumbra_common/game/LiveCombat.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/world/GameSession.h"
+#include "luminumbra_common/world/LooseProps.h"
 #include "player/SaveAnchor.h"
 #include "rendering/Camera.h"
 #include "session/ItemInSight.h"
@@ -329,7 +330,11 @@ void LocalBodySession::Reach(const body::BodyState& state) {
         return;
     m_host->SetHands({feature->module, hands.object.valid(), hands.grab, hands.charge});
     std::optional<body::BodyKey> target;
-    if (!hands.object.valid()) {
+    const auto* props = m_session.Props();
+    if (const auto carried = props ? props->HeldBy(kLocalPlayer.id) : std::nullopt) {
+        // The grab key puts down what fills the arms.
+        target = body::BodyKey{body::BodyKind::Other, carried->id, 1};
+    } else if (!hands.object.valid()) {
         if (const auto item =
                 ItemInSight(m_session.GetGroundObjects(), m_camera.Position, m_camera.Front))
             target = luminumbra::game::GroundItemKey(item->id);
@@ -414,9 +419,8 @@ float LocalBodySession::TickShare(float seconds) {
         return static_cast<float>(std::clamp(clock.accumulator() / clock.fixed_dt(), 0.0, 1.0));
     // The host's ticks arrive over a link. Only the time since the last one is known.
     const auto dt = static_cast<float>(clock.fixed_dt());
-    const float share = std::clamp(m_sinceTick / dt, 0.0f, 1.0f);
     m_sinceTick = std::min(m_sinceTick + std::max(0.0f, seconds), 2.0f * dt);
-    return share;
+    return std::clamp(m_sinceTick / dt, 0.0f, 1.0f);
 }
 
 BodySoundUpdate LocalBodySession::TakeSounds() {

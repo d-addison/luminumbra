@@ -186,6 +186,7 @@ inline bool RegisterGameScreens(UI::ScreenRegistry& registry) {
                                                "window_mode_prev",
                                                "window_mode_next",
                                                "vsync_toggle",
+                                               "edit_display_btn",
                                                "graphics_reset",
                                                "graphics_detect",
                                                "graphics_retry_save",

@@ -2,6 +2,7 @@
 // both with streamed terrain. The app itself is covered by server_session_process.py.
 
 #include "../support/GameSessionTestWorld.h"
+#include "../support/IndexedSaveFixture.h"
 #include "../support/OptionalValue.h"
 #include "../support/SessionJoinLink.h"
 
@@ -176,6 +177,12 @@ protected:
         std::ifstream in(MetadataFile());
         return nlohmann::json::parse(in);
     }
+    // The save lists the digest of each of its files, so that must change as well.
+    void WriteMetadata(const nlohmann::json& metadata) const {
+        const auto file = MetadataFile();
+        ASSERT_TRUE(Luminumbra::Test::WriteIndexedSingleton(
+            file.parent_path(), file.filename().string(), metadata.dump()));
+    }
     void UntilActive() {
         const auto active = [this] {
             return guest->phase() == SessionJoinPhase::Active;
@@ -299,6 +306,8 @@ TEST_F(SessionWorldRunnerTest, AGuestSharesTheWildfireRuleOfTheHost) {
     ASSERT_NO_FATAL_FAILURE(Steps(10));
     ASSERT_NO_FATAL_FAILURE(Connect());
     ASSERT_NO_FATAL_FAILURE(UntilActive());
+    // One hash every ten ticks.
+    ASSERT_NO_FATAL_FAILURE(Steps(120));
     ASSERT_NO_FATAL_FAILURE(ExpectSameTraces(10));
     for (const auto* line : {"danger.wildfire 0", "danger.wildfire 1"}) {
         ASSERT_EQ(host->SubmitCommand(line, Commands::Permission::Modify).status,
@@ -366,6 +375,7 @@ TEST_F(SessionWorldRunnerTest, WhatAGuestDoesHappensInBothWorldsAndIsAnswered) {
     ASSERT_NO_FATAL_FAILURE(Steps(10));
     std::optional<SessionGuest::Answer> answer;
     const auto ask = [&](Kind kind, const Luminumbra::Vec3& aim, std::uint32_t subject = 0) {
+        ASSERT_NO_FATAL_FAILURE(Steps(20)); // the hands need a moment between two deeds
         answer.reset();
         ASSERT_TRUE(guest->Do(kind, aim, subject));
         ASSERT_NO_FATAL_FAILURE(Steps(400, [&] {
@@ -384,7 +394,11 @@ TEST_F(SessionWorldRunnerTest, WhatAGuestDoesHappensInBothWorldsAndIsAnswered) {
     const auto near = ahead(3.0f);
     ASSERT_NO_FATAL_FAILURE(ask(Kind::Dig, near));
     EXPECT_EQ(Luminumbra::TestSupport::Value(answer).result, Result::Done);
-    EXPECT_LT(host->Session()->GetWorldSystem()->GetTerrainHeightAt(near.x, near.z), near.y - 0.5f);
+    // The generated height does not know of a dig; the ground that is loaded does.
+    const auto dug = host->Session()->GetWorldSystem()->LoadedSurfaceHeightAt(
+        static_cast<int>(std::lround(near.x)), static_cast<int>(std::lround(near.z)));
+    ASSERT_TRUE(dug);
+    EXPECT_LT(Luminumbra::TestSupport::Value(dug), near.y - 0.5f);
     ASSERT_NO_FATAL_FAILURE(ask(Kind::Dig, ahead(40.0f)));
     EXPECT_EQ(Luminumbra::TestSupport::Value(answer).result, Result::TooFar);
     ASSERT_NO_FATAL_FAILURE(ask(Kind::PickUp, ahead(1.0f)));
@@ -505,7 +519,7 @@ TEST_F(SessionWorldRunnerTest, ADamagedPlayerRecordStopsTheHostByName) {
     auto metadata = SavedMetadata();
     ASSERT_TRUE(metadata.contains("session_players"));
     metadata["session_players"] = "00";
-    std::ofstream(MetadataFile()) << metadata;
+    WriteMetadata(metadata);
     config.session_host = SessionJoinLimits{};
     host = std::make_unique<ServerWorldRunner>(config);
     EXPECT_FALSE(host->Boot());
@@ -537,7 +551,7 @@ TEST_F(SessionWorldRunnerTest, ARestartedHostStartsWithoutPlayersItHasNoRecordOf
 
     auto metadata = SavedMetadata();
     ASSERT_EQ(metadata.erase("session_players"), 1u);
-    std::ofstream(MetadataFile()) << metadata;
+    WriteMetadata(metadata);
     ASSERT_NO_FATAL_FAILURE(Host(config));
     EXPECT_EQ(host->Avatars().size(), 1u);
     ASSERT_NO_FATAL_FAILURE(Connect());

@@ -510,7 +510,7 @@ TEST_F(DeveloperPersistence, HudLayoutSurvivesASaveAndOldSettingsUseDefaults) {
     ASSERT_TRUE(cfg.SaveUserOverlay(path));
     EXPECT_EQ(SystemConfig::LoadFromFile(path).user().hud, hud);
 
-    std::ofstream(path) << R"({"user":{"ui_scale":1.5}})";
+    std::ofstream(path) << R"({"user":{"video":{"ui_scale":1.5}}})";
     const auto old = SystemConfig::LoadFromFile(path);
     EXPECT_EQ(old.user().hud, HudSettings{});
     EXPECT_FLOAT_EQ(old.user().ui_scale, 1.5f);
@@ -521,7 +521,7 @@ TEST_F(DeveloperPersistence, DamagedHudRecordsKeepTheirDefaultsAndSpareTheRest) 
     using luminumbra::core::HudSettings;
     const auto path = (directory / "hud.json").string();
     const auto load = [&](const std::string& hud) {
-        std::ofstream(path) << R"({"user":{"ui_scale":1.5,"hud":)" << hud << "}}";
+        std::ofstream(path) << R"({"user":{"video":{"ui_scale":1.5},"hud":)" << hud << "}}";
         const auto cfg = SystemConfig::LoadFromFile(path);
         EXPECT_FLOAT_EQ(cfg.user().ui_scale, 1.5f) << hud;
         return cfg.user().hud;

@@ -1070,7 +1070,9 @@ TEST_F(SessionJoinTest, ReturningPlayerWithoutUsableHistoryGetsACheckpoint) {
     // A tick that the host has not reached is not believed.
     Break(empty);
     ASSERT_NO_FATAL_FAILURE(Steps(5));
+    resume = ResumeOf(empty);
     resume.completed_tick = world.tick + 1000;
+    resume.completed_hash = 0;
     auto& ahead = Return(empty, resume);
     ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(ahead); }));
     EXPECT_EQ(ahead.restores, 1);
@@ -1108,6 +1110,7 @@ TEST_F(SessionJoinTest, ReturningPlayerWithAnotherWorldGetsACheckpoint) {
 
 TEST_F(SessionJoinTest, LossAndReorderingOnlyDelayAReturn) {
     config.limits.resend_ticks = 6;
+    config.limits.stall_ticks = SessionJoinLimits{}.stall_ticks;
     Start();
     auto* client = &Join();
     ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(*client); }));
@@ -1117,7 +1120,8 @@ TEST_F(SessionJoinTest, LossAndReorderingOnlyDelayAReturn) {
         ASSERT_NO_FATAL_FAILURE(Steps(10));
         client = &Return(*client, {.latency = 2, .jitter = 5, .drop_one_in = 5, .seed = seed});
         client->input = 3;
-        ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(*client); }));
+        ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(*client); }))
+            << static_cast<int>(client->join->refusal());
         ASSERT_NO_FATAL_FAILURE(Steps(60));
         EXPECT_TRUE(Active(*client));
         ExpectOneAvatar(2, static_cast<int>(seed));
@@ -1501,13 +1505,17 @@ TEST_F(SessionJoinTest, InterruptedReturnsKeepTheAvatarUntilTheTimeIsOver) {
     ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(client); }));
     Break(client);
     ASSERT_NO_FATAL_FAILURE(Steps(40));
-    const auto resume = client.join->resume();
+    auto resume = ResumeOf(client);
     using Phase = SessionJoinPhase;
     for (const auto stage : {Phase::Requesting, Phase::Transferring, Phase::CatchingUp}) {
         SCOPED_TRACE(static_cast<int>(stage));
         auto& attempt = Return(client, resume, {.latency = 1});
         ASSERT_NO_FATAL_FAILURE(Step());
         ASSERT_NO_FATAL_FAILURE(Until([&] { return attempt.join->phase() == stage; }));
+        // An answer of the host brings the next credential, and using it ends the one before.
+        const auto next = ResumeOf(attempt);
+        resume.credential = next.credential;
+        resume.credential_number = next.credential_number;
         Break(attempt);
         ASSERT_NO_FATAL_FAILURE(Steps(10));
         EXPECT_EQ(host->status().joining, 0u);
@@ -1748,7 +1756,11 @@ TEST_F(SessionJoinTest, AnIdentityWithoutItsKeyIsRefused) {
     EXPECT_EQ(signed_for(1, [](Context& c) { ++c.world.seed; }), SessionJoinRefusal::Credential);
     EXPECT_EQ(attempt([](const auto&, const auto&) { return EncodeSessionSignature({}); }),
               SessionJoinRefusal::Credential);
-    ExpectOneAvatar(2, 0);
+    // Its player is still away, and nobody came back in its place.
+    EXPECT_EQ(Count(SessionEventKind::Activate, 2), 1);
+    EXPECT_EQ(Count(SessionEventKind::Suspend, 2), 1);
+    EXPECT_EQ(Count(SessionEventKind::Resume, 2), 0);
+    EXPECT_EQ(Count(SessionEventKind::Depart, 2), 0);
     EXPECT_EQ(host->status().joining, 0u);
 }
 

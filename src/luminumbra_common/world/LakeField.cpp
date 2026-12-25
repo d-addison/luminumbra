@@ -388,7 +388,7 @@ std::shared_ptr<const LakeField::Lakes> LakeField::LakesNear(std::int64_t cell_x
         if (const auto found = m_near.find(cell); found != m_near.end())
             return found->second;
     }
-    auto near = std::make_shared<Lakes>();
+    auto around = std::make_shared<Lakes>();
     const std::int64_t first_x = cell_x * kCellNodes, first_z = cell_z * kCellNodes;
     for (int dz = -kColumnCells; dz <= kColumnCells; ++dz) {
         for (int dx = -kColumnCells; dx <= kColumnCells; ++dx) {
@@ -396,11 +396,11 @@ std::shared_ptr<const LakeField::Lakes> LakeField::LakesNear(std::int64_t cell_x
             if (found && found->min_x <= first_x + kCellNodes &&
                 found->min_x + found->width > first_x && found->min_z <= first_z + kCellNodes &&
                 found->min_z + found->height > first_z)
-                near->push_back(std::move(found));
+                around->push_back(std::move(found));
         }
     }
     const std::unique_lock lock(m_mutex);
-    auto result = m_near.try_emplace(cell, std::move(near)).first->second;
+    auto result = m_near.try_emplace(cell, std::move(around)).first->second;
     EvictFarthest(m_near, cell);
     return result;
 }

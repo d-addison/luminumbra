@@ -65,7 +65,7 @@ ResolvedRuntimeLighting ResolveRuntimeLighting(const LightingCapabilities& caps,
         Refuse(report.tier,
                LightingTierPreset::Low,
                Code::RendererFeatureMissing,
-               "This renderer has no local shadows or opaque screen-space reflections.");
+               "This renderer has no opaque screen-space reflections.");
 
     // The froxel pass runs on every supported device, so only the request and
     // the user's quality setting decide. The tier's memory floor does not.

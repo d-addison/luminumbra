@@ -157,9 +157,10 @@ bool SessionJoinHost::AddConnection(std::shared_ptr<ILockstepTransport> link) {
         return false;
     if (m_connections.size() >= limits.connections && !Evict(nullptr))
         return false;
-    link->LimitReceiveFrames(kLargestPlayerFrame);
     const bool open = link->IsPublicPlaintext() && !limits.allow_public_plaintext;
     auto sealed = std::make_shared<SessionLink>(std::move(link), SessionProofSide::Host);
+    // The sealed link holds the limit too, for a transport that has none of its own.
+    sealed->LimitReceiveFrames(kLargestPlayerFrame);
     if (open)
         Refuse(std::move(sealed), SessionJoinRefusal::Unprotected);
     else

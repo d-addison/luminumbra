@@ -113,7 +113,7 @@ luminumbra::game::CombatProps GameSession::PropsForCombat() const {
     const auto* const props = Props();
     if (!props)
         return out;
-    std::map<std::uint64_t, luminumbra::game::CombatProp> near;
+    std::map<std::uint64_t, luminumbra::game::CombatProp> around;
     for (const auto& participant : m_bodyParticipants) {
         const auto* entry = m_bodyRoster.Find(participant.key);
         if (!entry || !participant.biped || !participant.biped->arms)
@@ -135,10 +135,10 @@ luminumbra::game::CombatProps GameSession::PropsForCombat() const {
                 half(solid.half_extents.x), half(solid.half_extents.y), half(solid.half_extents.z)};
             target.yaw = body::RadiansToYaw(solid.yaw);
             target.mass_g = static_cast<std::uint32_t>(Millimetres(box.kilograms));
-            near.emplace(box.id, target);
+            around.emplace(box.id, target);
         }
     }
-    for (const auto& [id, target] : near)
+    for (const auto& [id, target] : around)
         out.targets.push_back(target);
     return out;
 }

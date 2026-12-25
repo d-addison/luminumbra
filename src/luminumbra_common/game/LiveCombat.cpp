@@ -51,13 +51,19 @@ Extent ExtentOf(const SweepCandidate& c) {
     return out;
 }
 
-// The largest gap on one axis between a point and the volume.
-std::int64_t GapTo(const SweepCandidate& c, const std::array<std::int64_t, 3>& at) {
+// How far a point is from the box around a volume: the largest gap on one axis, then the square
+// of the distance. On level ground the first is the same for many faces, the second is not.
+std::pair<std::int64_t, std::int64_t> GapTo(const SweepCandidate& c,
+                                            const std::array<std::int64_t, 3>& at) {
     const auto extent = ExtentOf(c);
-    std::int64_t gap = 0;
-    for (std::size_t i = 0; i < 3; ++i)
-        gap = std::max({gap, extent.min[i] - at[i], at[i] - extent.max[i]});
-    return gap;
+    std::int64_t widest = 0, square = 0;
+    for (std::size_t i = 0; i < 3; ++i) {
+        const auto gap = std::max({std::int64_t{0}, extent.min[i] - at[i], at[i] - extent.max[i]});
+        widest = std::max(widest, gap);
+        // A gap out of reach is never compared, so its square need not fit.
+        square += gap <= kSweepLocalRangeMm ? gap * gap : 0;
+    }
+    return {widest, square};
 }
 
 bool Solid(const SweepCandidate& c) {
@@ -71,8 +77,8 @@ CandidateSet Near(const CandidateSet& scene,
                   std::size_t limit) {
     std::vector<std::pair<std::int64_t, const SweepCandidate*>> found;
     for (const auto& c : scene.view())
-        if (const auto gap = GapTo(c, at); gap <= range)
-            found.emplace_back(gap, &c);
+        if (const auto [widest, square] = GapTo(c, at); widest <= range)
+            found.emplace_back(square, &c);
     std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) {
         return a.first != b.first ? a.first < b.first
                                   : CompareTargets(a.second->target, b.second->target) < 0;
@@ -639,10 +645,10 @@ void LiveCombat::Trace(Fighter& a, std::vector<RoleContact>& all) const {
         a.clock.state.Stop();
         return;
     }
-    std::vector<std::pair<std::int64_t, RoleVolume>> near;
+    std::vector<std::pair<std::int64_t, RoleVolume>> close;
     const auto add = [&](const RoleVolume& volume) {
-        if (const auto gap = GapTo(volume.shape, end.position_mm); gap <= kSwingRangeMm)
-            near.emplace_back(gap, volume);
+        if (const auto [gap, square] = GapTo(volume.shape, end.position_mm); gap <= kSwingRangeMm)
+            close.emplace_back(square, volume);
     };
     for (const auto& obstacle : a.actions.frozen.view())
         if (Solid(obstacle) && !BelongsToProp(obstacle))
@@ -673,17 +679,17 @@ void LiveCombat::Trace(Fighter& a, std::vector<RoleContact>& all) const {
         add(Reached(Standing(creature), feet, hand));
     for (const auto& prop : m_world.props)
         add(Reached(Standing(prop), feet, hand));
-    std::sort(near.begin(), near.end(), [](const auto& x, const auto& y) {
+    std::sort(close.begin(), close.end(), [](const auto& x, const auto& y) {
         if (x.first != y.first)
             return x.first < y.first;
         if (x.second.layer != y.second.layer)
             return x.second.layer < y.second.layer;
         return CompareTargets(x.second.shape.target, y.second.shape.target) < 0;
     });
-    if (near.size() > kSwingVolumes)
-        near.resize(kSwingVolumes);
+    if (close.size() > kSwingVolumes)
+        close.resize(kSwingVolumes);
     std::vector<RoleVolume> scene;
-    for (auto& entry : near)
+    for (auto& entry : close)
         scene.push_back(entry.second);
     HeldWork held;
     WorkBudget budget;

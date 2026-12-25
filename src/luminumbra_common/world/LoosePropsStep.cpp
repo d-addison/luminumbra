@@ -153,7 +153,51 @@ bool LooseProps::LostSupport(const LooseProp& prop, const PropWorld& world) cons
         return carried < kLess;
     const auto hit = world.ground({prop.position.x, prop.ground + 0.5, prop.position.z});
     return hit.status == PropGroundHit::Status::None ||
-           (hit.status == PropGroundHit::Status::Found && hit.y < prop.ground - kDrop);
+           (hit.status == PropGroundHit::Status::Found && hit.y < prop.ground - kDrop) ||
+           HangsInAir(prop, world);
+}
+
+// The rock or the prop that a resting prop lay on can go away while the ground stays.
+bool LooseProps::HangsInAir(const LooseProp& prop, const PropWorld& world) const {
+    const auto* shape = ShapeOf(prop);
+    if (!shape || !world.solids)
+        return false;
+    const auto up = ExtentAlong(*shape, prop.rotation, {0, 1, 0});
+    const auto middle = prop.position + up.center;
+    const double bottom = middle.y - up.half;
+    if (bottom - prop.ground <= kDrop)
+        return false;
+    // A long prop can span a hollow, so the ground counts under its edges too.
+    const double wide = ExtentAlong(*shape, prop.rotation, {1, 0, 0}).half;
+    const double deep = ExtentAlong(*shape, prop.rotation, {0, 0, 1}).half;
+    for (const auto& [x, z] :
+         {std::pair{-wide, -deep}, {-wide, deep}, {wide, -deep}, {wide, deep}}) {
+        const auto hit = world.ground({middle.x + x, middle.y, middle.z + z});
+        if (hit.status != PropGroundHit::Status::Found || hit.y >= bottom - kDrop)
+            return false;
+    }
+    constexpr double kTouch = 0.1;
+    const auto blocks = world.solids(middle, shape->reach + 1.0);
+    if (std::ranges::any_of(blocks, [&](const PropBlock& block) {
+            const glm::dquat turn(block.rotation);
+            const auto away = glm::inverse(turn) * (middle - block.center);
+            for (int axis = 0; axis < 3; ++axis) {
+                glm::dvec3 along(0.0);
+                along[axis] = 1.0;
+                if (std::abs(away[axis]) >
+                    block.half[axis] + ExtentAlong(*shape, prop.rotation, turn * along).half +
+                        kTouch)
+                    return false;
+            }
+            return true;
+        }))
+        return false;
+    const auto center = CenterOf(prop);
+    return std::ranges::none_of(Near(center, shape->reach + 2.0), [&](const LooseProp& other) {
+        const auto* below = ShapeOf(other);
+        return other.id != prop.id && below && AtRest(other.state) &&
+               Length(CenterOf(other) - center) <= shape->reach + below->reach + kTouch;
+    });
 }
 
 void LooseProps::PushFromWalkers(const PropWorld& world) {

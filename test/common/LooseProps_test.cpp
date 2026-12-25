@@ -4,9 +4,11 @@
 #include "../support/OptionalValue.h"
 #include "../support/SessionBodyWorld.h"
 
+#include "luminumbra_common/body/BodyMotion.h"
 #include "luminumbra_common/core/ComponentRegistry.h"
 #include "luminumbra_common/game/RuntimeCheckpoint.h"
 #include "luminumbra_common/game/SessionInput.h"
+#include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/LooseProps.h"
 
 #include <entt/entt.hpp>
@@ -543,7 +545,7 @@ protected:
         host = Open(true, kinds);
         guest = Open(true, kinds);
         ASSERT_TRUE(Tick(*host) && Tick(*guest));
-        site = light ? Light(host->props()) : Alone(host->props());
+        site = light ? Light(host->props()) : Barrier(*host);
         EXPECT_EQ(guest->props().Find(site.id), site) << "the places follow from the seed";
         at = host->props().CenterOf(site);
         const auto x = static_cast<float>(at.x), z = static_cast<float>(at.z);
@@ -568,11 +570,23 @@ protected:
     LooseProp Now() const {
         return Value(host->props().Find(site.id));
     }
-    static LooseProp Alone(const LooseProps& props) {
-        for (const auto& prop : props.Near({0, 0, 0}, 400))
-            if (props.Near(props.CenterOf(prop), 2.5).size() == 1)
+    // A lone prop too high to step onto from where the first player starts to walk.
+    template<class World>
+    static LooseProp Barrier(World& world) {
+        const auto& props = world.props();
+        for (const auto& prop : props.Near({0, 0, 0}, 400)) {
+            const auto center = props.CenterOf(prop);
+            const auto boxes = props.Boxes(center, 2.5);
+            if (props.Near(center, 2.5).size() != 1 || boxes.size() != 1)
+                continue;
+            const auto& solid = boxes.front().solid;
+            const float ground = world.session->GetWorldSystem()->GetTerrainHeightAt(
+                static_cast<float>(center.x), static_cast<float>(center.z - 1.3));
+            const auto top = static_cast<double>(solid.center.y + solid.half_extents.y);
+            if (top - ground > luminumbra::body::kStepUpMm / 1000.0 + 0.1)
                 return prop;
-        throw std::runtime_error("The world has no lone prop");
+        }
+        throw std::runtime_error("The world has no lone prop that blocks");
     }
 };
 
@@ -592,14 +606,30 @@ TEST_F(SharedPropTest, EveryPlayerOfASessionSeesTheSameProps) {
 TEST_F(SharedPropTest, AHeavyPropStopsAPlayerInEveryWorld) {
     ASSERT_NO_FATAL_FAILURE(Meet(HeavyKinds(), false));
     const auto before = Encoded(host->props());
+    const auto boxes = host->props().Boxes(at, 0.5);
+    ASSERT_EQ(boxes.size(), 1u);
+    const auto& solid = boxes.front().solid;
+    // How far the middle of the first avatar, the first of the two to arrive, is from the prop.
+    const auto gap = [&] {
+        const double x = host->avatars[0].position.x - solid.center.x;
+        const double z = host->avatars[0].position.z - solid.center.z;
+        const double c = std::cos(solid.yaw);
+        const double s = std::sin(solid.yaw);
+        return std::hypot(std::max(std::abs(c * x - s * z) - solid.half_extents.x, 0.0),
+                          std::max(std::abs(s * x + c * z) - solid.half_extents.z, 0.0));
+    };
+    const double radius = host->session->BodyPlan()->profile->physical.radius_mm / 1000.0;
+    double nearest = gap();
+    ASSERT_GT(nearest, radius + 0.2);
     for (int i = 0; i < 90; ++i) {
         auto step =
             Support::WalkBytes(*host->session, Luminumbra::World::SessionBodyKey(1), 0.0f, 1.0f);
         ASSERT_NO_FATAL_FAILURE(Both({}, {{1, std::move(step)}}));
+        nearest = std::min(nearest, gap());
     }
-    // The first of the two to arrive is the first avatar.
-    EXPECT_GT(host->avatars[0].position.z, at.z - 1.3) << "it walked";
-    EXPECT_LT(host->avatars[0].position.z, at.z) << "it did not walk through";
+    // The prop stands turned, so a player who keeps walking slides round it, but never into it.
+    EXPECT_LT(nearest, radius + 0.05) << "it walked up to the prop";
+    EXPECT_GT(nearest, radius - 0.02) << "it did not walk through";
     EXPECT_EQ(Encoded(host->props()), before) << "it did not push the prop";
     EXPECT_EQ(Hash(*guest->session), Hash(*host->session));
 }
@@ -617,6 +647,9 @@ protected:
         edge.verb_namespace = body::verbs::kHandling;
         edge.verb = verb;
         edge.sector = sector;
+        // A grab always names something. For a carrier that is the prop in the arms.
+        if (verb == luminumbra::body::verbs::kGrab)
+            edge.target = luminumbra::body::BodyKey{luminumbra::body::BodyKind::Other, Now().id, 1};
         poll.edges.push_back(edge);
         body::BodyIntentV1 command;
         ASSERT_EQ(luminumbra::ai::SealLocalInput(
@@ -697,6 +730,9 @@ protected:
         };
         ASSERT_TRUE(Tick(*host, {Support::Arrival(1, eye)}));
         ASSERT_TRUE(Tick(*host, {}, {{1, act(1, SessionActionKind::PickUp, at)}}));
+        // Hands need a moment between two actions.
+        for (int i = 0; i < 6; ++i)
+            ASSERT_TRUE(Tick(*host));
         ASSERT_TRUE(
             Tick(*host, {}, {{1, act(2, SessionActionKind::Throw, at + glm::dvec3(0, 1.5, 6))}}));
         ASSERT_TRUE(Tick(*host));
@@ -771,6 +807,10 @@ TEST_F(SavedPropTest, AWorldThatWasSavedWithoutPropsStaysWithoutThem) {
     LooseProps none; // no kinds, so its world has no props
     const auto old = Session(&none, true, "4242");
     ASSERT_TRUE(TickOnce(*old));
+    // A save without any changed ground still counts as a new world.
+    const auto spawn = old->GetMetadata().spawnPoint;
+    const float ground = old->GetWorldSystem()->GetTerrainHeightAt(spawn.x, spawn.z);
+    ASSERT_TRUE(old->EditTerrain({spawn.x, ground, spawn.z}, 2, false));
     EXPECT_TRUE(Encoded(none).empty());
     const auto before = root.path() / "before";
     ASSERT_TRUE(old->SaveWorldStateTo(before, nullptr, true));

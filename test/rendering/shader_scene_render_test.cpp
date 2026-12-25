@@ -2708,7 +2708,8 @@ protected:
                        Compile(GL_FRAGMENT_SHADER, "foliage.frag"));
         ASSERT_NE(program, 0u);
         glUseProgram(program);
-        constexpr std::array<float, 16> identity{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+        constexpr auto identity =
+            std::to_array<float>({1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1});
         for (const auto* name : {"u_view", "u_projection"})
             glUniformMatrix4fv(Uniform(name), 1, GL_FALSE, identity.data());
         glUniform3f(Uniform("u_cameraPos"), 0, 0, 3);
@@ -2777,8 +2778,8 @@ protected:
               GLsizei count = 1,
               bool read = true) {
         std::array<float, 48 * 4> vectors{};
-        const std::array<float, 12> first{
-            .3f, .9f, .3f, transmitted, .8f, .9f, .8f, .5f, 1.f, 1.f, bound, 0.f};
+        const auto first = std::to_array<float>(
+            {.3f, .9f, .3f, transmitted, .8f, .9f, .8f, .5f, 1.f, 1.f, bound, 0.f});
         std::copy(first.begin(), first.end(), vectors.begin());
         glUniform4fv(Uniform("u_coverPage[0]"), 48, vectors.data());
         glUniform3f(Uniform("u_sunDirection"), 0, 0, sun_travel_z);

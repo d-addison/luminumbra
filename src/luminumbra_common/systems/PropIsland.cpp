@@ -219,15 +219,15 @@ struct PropIsland::Impl final : JPH::ContactListener {
 
     // The solids of the ground that a body could touch in this step.
     std::size_t ground_near(JPH::Vec3 center, float reach) const {
-        std::size_t near = 0;
+        std::size_t count = 0;
         if ((center - JPH::Vec3(0, scene.floor_y, 0)).Dot(Vec(scene.floor_normal)) <= reach)
-            ++near;
+            ++count;
         for (const auto& obstacle : scene.obstacles) {
             const float radius = reach + Vec(obstacle.half_extent).Length();
             if ((center - Vec(obstacle.center)).LengthSq() <= radius * radius)
-                ++near;
+                ++count;
         }
-        return near;
+        return count;
     }
 
     void init(const PropScene& input, const ResolvePropMaterial& resolve, unsigned worker_count) {
@@ -602,8 +602,8 @@ struct PropIsland::Impl final : JPH::ContactListener {
             const auto i = queue[cursor];
             visited[i] = true;
             const float reach = bodies[i].radius + dt * max_speed + 0.05f;
-            if (const auto near = ground_near(centers[i], reach))
-                charge(bodies[i].rows.size() * near);
+            if (const auto count = ground_near(centers[i], reach))
+                charge(bodies[i].rows.size() * count);
             for (std::size_t j = 1; j < bodies.size(); ++j) {
                 if (visited[j])
                     continue;
