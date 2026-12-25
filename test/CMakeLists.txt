@@ -3219,6 +3219,7 @@ add_executable(frontier_gates_test
     ai/utility_ai_test.cpp
     ai/creature_brain_test.cpp
     ai/creature_brain_system_test.cpp
+    ai/creature_flight_test.cpp
     ai/creature_reproduction_test.cpp
     ai/creature_identity_test.cpp
     ai/flocking_test.cpp
