@@ -44,7 +44,8 @@ std::optional<FoliageScatterInput> FoliageScatterColumn(const Systems::SHIELD_Wo
     const float center_z = column.origin.z + .5f * column.extent_m;
     const float height = world.GetTerrainHeightAt(center_x, center_z);
     const float bottom = static_cast<float>(coords.y * CHUNK_SIZE_Y);
-    if (height < bottom || height >= bottom + CHUNK_SIZE_Y)
+    // Ground exactly on a chunk border is the top face of the chunk below, which holds its mesh.
+    if (height <= bottom || height > bottom + CHUNK_SIZE_Y)
         return std::nullopt;
     column.biome_id = world.BiomeIdAt(center_x, center_z);
     if (world.biomes_enabled() && world.biome_table().blend_width_m() > 0) {

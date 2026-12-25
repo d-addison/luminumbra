@@ -10,5 +10,29 @@
     0.95
   ],
   "biomes": ["wetland", "plains", "woodland"],
-  "nocturnal": true
+  "nocturnal": true,
+  "flight": {
+    "cruise_speed_mps": 1.8,
+    "flee_speed_mps": 3.0,
+    "climb_rate_mps": 1.2,
+    "descent_rate_mps": 1.0,
+    "turn_rate_deg_s": 180.0,
+    "max_bank_deg": 30.0,
+    "max_pitch_deg": 20.0,
+    "cruise_agl_m": 2.5,
+    "min_clearance_m": 0.8,
+    "max_agl_m": 8.0,
+    "lookahead_s": 2.0,
+    "circle_radius_m": 4.0,
+    "flight_seconds": 240.0,
+    "recover_seconds": 90.0,
+    "min_takeoff_energy": 0.5,
+    "min_flee_energy": 0.2,
+    "land_energy": 0.08,
+    "max_landing_slope": 0.4,
+    "water_margin_m": 0.3,
+    "landing_search_m": 12.0,
+    "max_precipitation": 0.15,
+    "ground_urge_seconds": 15.0
+  }
 }

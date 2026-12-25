@@ -554,6 +554,7 @@ NATIVE_PYTHON_INPUTS = frozenset({
     "test/fixtures/world_content/world_kit.py",
     "tools/assets/prepare_kit_browser.py", "tools/assets/make_matlib_seed.py",
     "tools/assets/matlib.py", "tools/assets/test_matlib.py", "tools/assets/asset_kit.py", "tools/assets/physical_materials.py",
+    "tools/assets/cover_surface.py",
     "tools/ui/check_l10n_a11y.py",
 })
 SERVER_PERF_PYTHON_PREFIXES = ("tools/perf/", "tools/persistence/")

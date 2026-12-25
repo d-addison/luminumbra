@@ -24,14 +24,16 @@ TEST(AtlasFall, MountainsDefaultLattice) {
     EXPECT_EQ(stats.river_samples, 385 * 385);
     EXPECT_EQ(stats.lake_samples, 385 * 385);
     const auto tallest = std::ranges::max_element(sites, {}, &WaterfallSite::drop_height);
-    constexpr auto digest = 5188758670992938943ULL;
+    // Before lakes kept below their banks (#2959): 5188758670992938943, 32 outlets, 99 sites and
+    // 10.77 m for the tallest.
+    constexpr auto digest = 9656340967789602840ULL;
     EXPECT_EQ(HashWaterfallSites(sites), digest);
     auto removed = sites;
     removed.pop_back();
     EXPECT_NE(HashWaterfallSites(removed), digest);
-    EXPECT_EQ(std::ranges::count(sites, true, &WaterfallSite::lake_outlet), 32);
-    EXPECT_EQ(sites.size(), 99u);
-    EXPECT_EQ(std::lround(tallest->drop_height * 100), 1077);
+    EXPECT_EQ(std::ranges::count(sites, true, &WaterfallSite::lake_outlet), 21);
+    EXPECT_EQ(sites.size(), 91u);
+    EXPECT_EQ(std::lround(tallest->drop_height * 100), 831);
     EXPECT_TRUE(std::ranges::any_of(sites, &WaterfallSite::lake_outlet));
     EXPECT_FALSE(std::ranges::all_of(sites, &WaterfallSite::lake_outlet));
     std::vector<float> factors;

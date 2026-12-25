@@ -2872,11 +2872,11 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             # #85 adds the shared socket tests and a two-process GNS loopback run.
             "gns-compile-probe": "70c718980a2bb7b644cc5ad2ffff0f72e88a95e15cfbd5d53be64a1fb6b289d8",
             # Adds the headless Vulkan device and pass parity suites.
-            "diligent-rhi": "caa0dea55f3b670bc4cbe664dda0c098d1ef8b0b58a653557b570e3e24307281",
+            "diligent-rhi": "37d7cd30b398bb65e5a1f3ebf739ec4ce46bce15391a0997dfbbb94d237a53ce",
             "linux-result": "54406ca920e7abcac46da370da16433f9ae942b2f14bacad5c906058871ed632",
             "lint": "1c3f16ca83af19751ae8361feefabf8d1dd33650744f4d16e70c7cbade291a29",
-            # Runs in the pinned image and follows the base-loaded native route (8 shards).
-            "tidy-shard": "4dbf70180ef874b87e926c77be50da9ab08e91e18d07dfdd0432b6bc4cfa2d16",
+            # Runs in the pinned image and follows the base-loaded native route (9 shards).
+            "tidy-shard": "aeb400f6965cd7e17a77d51fe6dc7c8de98f6c8af7e4f6e43d3914f8be6d9591",
             "tidy": "7dd58d7be29debd66dcc051f71544fed6155e3b97ac7b6d14653484997f9a19b",
             # Includes literal array and public API checks against the integration base.
             "public-tree": "b56a315fa3d687f405f884e41d6f86206729e13fe044608981233d89afa149f7",

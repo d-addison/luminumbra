@@ -617,10 +617,13 @@ std::unique_ptr<Audio::SoundMixer> MiniaudioManager::MakeSoundMixer() {
                 LUMINUMBRA_CORE_WARN("The sound pack is missing, so the world is silent. Run "
                                      "tools/assets/acquire.py.");
         } catch (const std::exception& error) {
-            LUMINUMBRA_CORE_ERROR("{}: {}", path, error.what());
+            LUMINUMBRA_CORE_ERROR("No world sound will play: {} was refused. {}. "
+                                  "Check it with tools/ci/check_sound_events.py.",
+                                  path,
+                                  error.what());
         }
     } else {
-        LUMINUMBRA_CORE_WARN("No sound events: {} is missing.", path);
+        LUMINUMBRA_CORE_WARN("No world sound will play: {} is missing.", path);
     }
     config.decoder = Audio::MakeSoundFileDecoder(
         m_rootPath, Filesystem::capture_content_paths().active() ? &m_captureVfs : nullptr);

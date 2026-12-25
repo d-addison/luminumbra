@@ -580,6 +580,20 @@ void Fields(Archive& a, C::CircadianComponent& c) {
     a("activity", c.activity);
 }
 
+void Fields(Archive& a, C::CreatureFlightComponent& c) {
+    a("mode", c.mode);
+    a("agl", c.agl);
+    a("heading_x", c.heading_x);
+    a("heading_z", c.heading_z);
+    a("vertical_speed", c.vertical_speed);
+    a("energy", c.energy);
+    a("mode_ticks", c.mode_ticks);
+    a("anchor_x", c.anchor_x);
+    a("anchor_z", c.anchor_z);
+    a("circle_dir", c.circle_dir);
+    a("site_valid", c.site_valid);
+}
+
 void Fields(Archive& a, C::AlarmComponent& c) {
     a("level", c.level);
     a("alarmed", c.alarmed);
@@ -838,6 +852,10 @@ void Decode(const Json& j, T& value, const Context& context) {
         a.finish();
     }
 }
+// Generous bounds for a saved flyer: far beyond any species' ceiling or speed.
+constexpr float kMaxFlightHeight = 4096.0f;
+constexpr float kMaxFlightSpeed = 256.0f;
+
 void Normal(float v) {
     Require(v >= 0 && v <= 1, "creature normalized scalar outside domain");
 }
@@ -916,6 +934,15 @@ void CheckComponents(const entt::registry& r, entt::entity e) {
     }
     if (const auto* c = r.try_get<C::CircadianComponent>(e)) {
         Normal(c->activity);
+    }
+    if (const auto* c = r.try_get<C::CreatureFlightComponent>(e)) {
+        Normal(c->energy);
+        const float heading = c->heading_x * c->heading_x + c->heading_z * c->heading_z;
+        Require(static_cast<unsigned>(c->mode) < C::kCreatureFlightModeCount &&
+                    (c->circle_dir == 1 || c->circle_dir == -1) && heading > 0.98f &&
+                    heading < 1.02f && std::abs(c->agl) <= kMaxFlightHeight &&
+                    std::abs(c->vertical_speed) <= kMaxFlightSpeed,
+                "invalid creature flight");
     }
     if (const auto* c = r.try_get<C::AlarmComponent>(e)) {
         flag(c->alarmed);
@@ -1124,6 +1151,8 @@ void DecodeComponents(entt::registry& registry,
             Decode(data, registry.emplace<C::ThirstComponent>(entity), context);
         else if (it.key() == "Circadian")
             Decode(data, registry.emplace<C::CircadianComponent>(entity), context);
+        else if (it.key() == "Flight")
+            Decode(data, registry.emplace<C::CreatureFlightComponent>(entity), context);
         else if (it.key() == "Alarm")
             Decode(data, registry.emplace<C::AlarmComponent>(entity), context);
         else if (it.key() == "PackHunter")
@@ -1272,6 +1301,8 @@ CreatureSnapshot BuildCreatureSnapshot(const entt::registry& registry,
             record.components["Thirst"] = {{"version", 1}, {"data", Encode(*c, context)}};
         if (const auto* c = registry.try_get<C::CircadianComponent>(e))
             record.components["Circadian"] = {{"version", 1}, {"data", Encode(*c, context)}};
+        if (const auto* c = registry.try_get<C::CreatureFlightComponent>(e))
+            record.components["Flight"] = {{"version", 1}, {"data", Encode(*c, context)}};
         if (const auto* c = registry.try_get<C::AlarmComponent>(e))
             record.components["Alarm"] = {{"version", 1}, {"data", Encode(*c, context)}};
         if (const auto* c = registry.try_get<C::PackHunterComponent>(e))
@@ -1542,6 +1573,7 @@ void ApplyCreatureSnapshot(entt::registry& registry, const CreatureSnapshot& sna
         copy.template operator()<C::DecayComponent>(source, destination);
         copy.template operator()<C::ThirstComponent>(source, destination);
         copy.template operator()<C::CircadianComponent>(source, destination);
+        copy.template operator()<C::CreatureFlightComponent>(source, destination);
         copy.template operator()<C::AlarmComponent>(source, destination);
         copy.template operator()<C::PackHunterComponent>(source, destination);
         copy.template operator()<C::TerritoryComponent>(source, destination);

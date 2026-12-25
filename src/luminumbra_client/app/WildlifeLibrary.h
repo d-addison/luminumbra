@@ -90,6 +90,11 @@ struct WildlifeLook {
     std::vector<luminumbra::animation::JointPose> proportions; // one per joint, or empty
     std::vector<WildlifeFoot> feet; // empty for a flyer or without a gait
     bool flies = false;             // its gait says nothing touches the ground
+    // Species with flight data: it leaves the ground while the simulation has it airborne. The
+    // limits keep the drawn banking and pitch inside what the species can do.
+    bool can_fly = false;
+    float max_bank = 0.0f;  // radians
+    float max_pitch = 0.0f; // radians
 };
 
 // Reshapes a sampled pose to the species' build.
@@ -100,6 +105,9 @@ struct WildlifeKind {
     std::uint16_t species_id = 0;
     std::string name;
     Vec3 base_color{1.0f};
+    bool can_fly = false;
+    float max_bank = 0.0f;  // radians
+    float max_pitch = 0.0f; // radians
 };
 
 // Animals keep pointers into the library, so it cannot be copied and must outlive them.

@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <complex>
 #include <functional>
 #include <map>
 #include <numbers>
@@ -39,16 +40,14 @@ bool Decode(const std::string& path, SoundClip& clip) {
 std::unique_ptr<SoundMixer> Mixer() {
     const auto bed = [](const char* name, const char* role, const char* clip) {
         return "\"" + std::string(name) + R"(": {"role": ")" + role +
-               R"(", "spatial": false, "fade_in_s": 0.5, "fade_out_s": 0.5, "layers": [{"clips": [")" +
+               R"(", "spatial": false, "fade_in_s": 0.5, "fade_out_s": 0.5, "max_instances": 5, "layers": [{"clips": [")" +
                clip +
                R"("], "loop": true, "loop_crossfade_s": 0, "intensity": {"gain_db": [[0, -12], [1, 0]]}}]})";
     };
     SoundMixerConfig config;
     config.library = SoundLibrary::Parse(R"({"schema": "luminumbra.sound_events.v1", "events": {)" +
                                          bed("rain_open", "rain", "200.wav") + "," +
-                                         bed("rain_sheltered", "rain", "240.wav") + "," +
-                                         bed("wind_open", "wind", "300.wav") + "," +
-                                         bed("wind_sheltered", "wind", "340.wav") + "}}");
+                                         bed("wind_open", "wind", "300.wav") + "}}");
     config.decoder = Decode;
     config.telemetry = true;
     auto mixer = std::make_unique<SoundMixer>(std::move(config));
@@ -109,6 +108,17 @@ double Rms(const std::vector<float>& audio, double from, double to) {
     return std::sqrt(sum / static_cast<double>(std::max<std::size_t>(last - first, 1)));
 }
 
+// Strength of one frequency.
+double Tone(const std::vector<float>& audio, double hz, double from, double to) {
+    const auto first = static_cast<std::size_t>(from * 48'000.0);
+    const auto last = std::min(static_cast<std::size_t>(to * 48'000.0), audio.size() / 2);
+    std::complex<double> sum;
+    for (std::size_t i = first; i < last; ++i)
+        sum += static_cast<double>(audio[2 * i]) *
+               std::polar(1.0, 2.0 * std::numbers::pi * hz * static_cast<double>(i) / 48'000.0);
+    return std::abs(sum) / static_cast<double>(std::max<std::size_t>(last - first, 1));
+}
+
 // The largest step between two samples of one channel. The highest tone here moves at most
 // 4.5 % of its amplitude per sample, so a cut loop stands far above the limit.
 void ExpectNoClick(const std::vector<float>& audio) {
@@ -147,12 +157,14 @@ TEST(WeatherTimeline, RainStormAndClearStartAndStopEachLoopOnce) {
         return Moment{.rain = Ramp(t, 1.0, 2.0) * leaving,
                       .wind_mps = 18.0f * Ramp(t, 3.0, 4.0) * leaving};
     });
-    ASSERT_EQ(run.starts.size(), 2u) << "only the two open loops may play under open sky";
+    ASSERT_EQ(run.starts.size(), 2u) << "rain and wind are one event each";
     ExpectOnce(run, "rain_open", 1.0, 6.0 + kGrace + kFade);
     ExpectOnce(run, "wind_open", 3.0, 6.0 + kGrace + kFade);
     ExpectNoClick(run.audio);
     EXPECT_LT(Rms(run.audio, 0.0, 0.9), 1e-6);
-    EXPECT_GT(Rms(run.audio, 4.0, 5.0), 1.05 * Rms(run.audio, 2.2, 2.9)) << "the storm is louder";
+    // Five places play the same tone at their own phase, so only its presence is certain.
+    EXPECT_GT(Tone(run.audio, 300.0, 4.0, 5.0), 20.0 * Tone(run.audio, 300.0, 2.2, 2.9))
+        << "the storm is heard over the rain";
     EXPECT_LT(Rms(run.audio, 7.5, 8.0), 1e-6);
     EXPECT_EQ(mixer->PlayingCount(), 0u);
 }
@@ -182,15 +194,14 @@ TEST(WeatherTimeline, AnAbruptJumpStillFades) {
     EXPECT_EQ(mixer->PlayingCount(), 0u);
 }
 
-TEST(WeatherTimeline, WalkingIntoACaveSwapsTheLoops) {
+TEST(WeatherTimeline, WalkingIntoACaveKeepsTheLoops) {
     auto mixer = Mixer();
     const auto run = Play(*mixer, 6.0, [](double t) {
         return Moment{.rain = t < 4.0 ? 0.8f : 0.0f, .openness = 1.0f - Ramp(t, 1.0, 2.0)};
     });
-    ASSERT_EQ(run.starts.size(), 2u);
-    EXPECT_EQ(run.starts.at("rain_open").size(), 1u);
-    EXPECT_NEAR(run.stops.at("rain_open")[0], 2.0 + kGrace + kFade, 0.15);
-    ExpectOnce(run, "rain_sheltered", 1.0, 4.0 + kGrace + kFade);
+    ASSERT_EQ(run.starts.size(), 1u) << "no second loop takes over";
+    ExpectOnce(run, "rain_open", 0.0, 4.0 + kGrace + kFade);
+    EXPECT_EQ(mixer->Counters().started, 5u) << "every place around the listener starts once";
     ExpectNoClick(run.audio);
     EXPECT_EQ(mixer->PlayingCount(), 0u);
 }
@@ -214,8 +225,8 @@ TEST(WeatherTimeline, ClosingAndReopeningStartsClean) {
         auto mixer = Mixer(); // Torn down while the loop still plays.
         EXPECT_EQ(mixer->PlayingCount(), 0u);
         *audio = Play(*mixer, 1.5, rain).audio;
-        EXPECT_EQ(mixer->PlayingCount(), 1u);
-        EXPECT_EQ(mixer->Counters().started, 1u);
+        EXPECT_EQ(mixer->PlayingCount(), 5u);
+        EXPECT_EQ(mixer->Counters().started, 5u);
     }
     EXPECT_EQ(first, second);
 }
@@ -225,7 +236,7 @@ TEST(WeatherTimeline, TheSameWeatherIsAskedForWithoutAudio) {
     SoundGaps gaps;
     const auto asked =
         SurroundingSounds({}, {.wind_mps = {9.0f, 0.0f}, .precipitation = 0.5f}, {}, {});
-    ASSERT_EQ(asked.size(), 2u);
+    ASSERT_EQ(asked.size(), 10u) << "wind and rain from five places each";
     for (const auto& sound : asked)
         EXPECT_FALSE(SendWorldSound(nullptr, nullptr, sound, gaps));
     EXPECT_TRUE(gaps.TakeNew().empty()) << "silence without a device is no gap";

@@ -351,9 +351,8 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
         audio.envTimer += deltaTime;
         const bool poll = audio.envTimer >= 0.5f;
         const auto* sounds = audioManager->Sounds();
-        const bool engineWind = Audio::HasEvents(sounds, {"wind_open", "wind_sheltered"});
-        envAudio->SetEngineWeather(engineWind,
-                                   Audio::HasEvents(sounds, {"rain_open", "rain_sheltered"}));
+        const bool engineWind = Audio::HasEvents(sounds, {"wind_open"});
+        envAudio->SetEngineWeather(engineWind, Audio::HasEvents(sounds, {"rain_open"}));
         UpdateListenerWeather(*envAudio,
                               world,
                               rain,
@@ -364,19 +363,19 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
         const auto& surroundings = envAudio->CurrentAcousticEstimate();
         const float openness = surroundings.openness;
         const bool underwater = world && world->IsUnderwater(Vec3(pc.x, pc.y, pc.z));
-        for (const auto& sound : Audio::SurroundingSounds({.position = pc,
-                                                           .openness = openness,
-                                                           .underwater = underwater,
-                                                           .opening = surroundings.open_direction},
-                                                          audio.world.weather,
-                                                          audio.world.tree,
-                                                          audio.world.shore))
+        const auto place = audio.world.shelter.Follow({.position = pc,
+                                                       .openness = openness,
+                                                       .underwater = underwater,
+                                                       .opening = surroundings.open_direction},
+                                                      deltaTime);
+        for (const auto& sound : Audio::SurroundingSounds(
+                 place, audio.world.weather, audio.world.tree, audio.world.shore))
             Send(audio, *audioManager, sound);
         SendWildSounds(
             audio,
             *audioManager,
             {.listener = pc,
-             .openness = openness,
+             .openness = place.openness,
              .underwater = underwater,
              .underground = world && pc.y + kCaveDepthM < world->GetTerrainHeightAt(pc.x, pc.z),
              .sun_height = -renderPipeline.sun_direction().y,
@@ -392,7 +391,8 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
         for (const auto& sound : audio.world.fire.Frame(
                  FiresNear(gameSession->GetRegistry(), pc, std::move(reportedFires)),
                  pc,
-                 rainOnFire))
+                 rainOnFire,
+                 deltaTime))
             Send(audio, *audioManager, sound);
         audio.hum.update(
             *audioManager, renderPipeline.prepared_landmarks(), audio.traversalCue > 0);

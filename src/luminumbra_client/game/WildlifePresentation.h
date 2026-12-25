@@ -80,6 +80,11 @@ struct WildlifeMotion {
     double walk_time = 0.0;
     bool walking = false;
     bool placed = false;
+    // A flyer that is off the ground: drawn banked into its turns and pitched with its climb,
+    // with no walk clip and no footfalls. Radians; both are zero on the ground.
+    bool airborne = false;
+    float bank = 0.0f;
+    float pitch = 0.0f;
     std::uint32_t pose_age = std::numeric_limits<std::uint32_t>::max(); // frames; max = never
 };
 

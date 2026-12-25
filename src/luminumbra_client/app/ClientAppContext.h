@@ -162,11 +162,6 @@ struct CaptureModes {
         false; // seed SIM PlantTag plants + grow them via the real growth tick ( bridge)
     bool timelapse_season = false;    // drift summer->autumn leaf color over the capture
     bool timelapse_creatures = false; // spawn predators/prey + render markers (ecology demo)
-    // With regional wildlife the flag photographs a living animal instead.
-    std::string timelapse_species; // only this species id, or empty for any
-    std::uint64_t wildlife_seek_tick = 0;
-    int wildlife_seek_frames = 0;
-    bool wildlife_lost = false;    // nothing to photograph; no more pictures are saved
     bool timelapse_living = false; // capture the LIVING WORLD (ambient creatures + forager colony)
                                    // during a timelapse, so the scent trail / rest poses show
     bool timelapse_calm = false;   // calm (no-predator) grazing herd -> reproduction/evolution demo

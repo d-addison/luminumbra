@@ -67,7 +67,7 @@ struct SoundHandle {
 // What the world says about a sound right now.
 struct SoundState {
     glm::vec3 position{0.0f};
-    SoundParameters parameters{1.0f, 0.0f, 0.0f}; // Intensity, wetness, wear.
+    SoundParameters parameters{1.0f, 0.0f, 0.0f, 0.0f}; // See SoundParameter.
     float gain_db = 0.0f;
     float pitch = 1.0f;
 };
@@ -88,7 +88,7 @@ struct SoundMixerConfig {
     std::uint32_t seed = 1;
     std::size_t voice_budget = kMaxRenderedVoices;
     // Music, ambient, sfx, events, ui, dialogue.
-    std::array<std::size_t, kMixBusCount> bus_caps{4, 24, 32, 12, 8, 8};
+    std::array<std::size_t, kMixBusCount> bus_caps{4, 40, 32, 12, 8, 8};
     bool telemetry = false; // Counts only; never timings.
 };
 

@@ -1,6 +1,7 @@
 #include "GameSession.h"
 
 #include "ai/CreatureBodyMirror.h"
+#include "ai/CreatureFlight.h"
 #include "ai/CreaturePersistence.h"
 #include "ai/CreatureSquare.h"
 #include "ai/DecompositionSystem.h"
@@ -473,6 +474,7 @@ void GameSession::AdvanceCreatureRegions() {
         const bool full = owners.contains(entity);
         if (full && state.tier == C::CreatureTier::Coarse) {
             RestoreFull(m_registry, entity, state);
+            RestoreFlightAltitude(entity);
             state.tier = C::CreatureTier::Full;
         } else if (!full && state.tier == C::CreatureTier::Full) {
             EnterCoarseSimulation(entity);
@@ -682,6 +684,17 @@ void GameSession::StepCreatureControllers(std::span<const entt::entity> controll
         const auto handle = m_registry.get<C::CreaturePhysicsComponent>(entity).avatar_index;
         const auto& creature = m_registry.get<C::CreatureComponent>(entity);
         auto& state = m_registry.get<C::CreatureLocomotionStateComponent>(entity);
+        // A flyer in the air, or one that touched down this tick, is placed by the flight step:
+        // the capsule follows the creature instead of the creature following the capsule.
+        const auto* flight = m_registry.try_get<C::CreatureFlightComponent>(entity);
+        if (flight && (C::CreatureIsAirborne(flight) || flight->mode_ticks == 0)) {
+            m_physicsSystem->reset_creature_avatar(
+                handle,
+                m_registry.get<C::TransformComponent>(entity).position,
+                Velocity(state),
+                state.grounded);
+            continue;
+        }
         m_physicsSystem->step_creature_avatar(handle,
                                               {creature.wish_x, creature.wish_z},
                                               static_cast<float>(m_simulationClock.fixed_dt()));
@@ -696,4 +709,57 @@ void GameSession::StepCreatureControllers(std::span<const entt::entity> controll
         state = {velocity.x, velocity.y, velocity.z, m_physicsSystem->is_avatar_grounded(handle)};
     }
 }
+
+void GameSession::StepCreatureFlight(luminumbra::ai::CreatureTickAdmission* admission,
+                                     bool persistent,
+                                     CreatureCounts& counts) {
+    if (!m_speciesTable || !m_worldSystem)
+        return;
+    luminumbra::ai::FlightTerrain terrain;
+    terrain.ground = [this](float x, float z) {
+        return m_worldSystem->GetTerrainHeightAt(x, z);
+    };
+    terrain.water = [this](float x, float z) {
+        return m_worldSystem->WaterLevelAt(x, z);
+    };
+    if (m_weatherSystem) {
+        terrain.precipitation = [this](float x, float z) {
+            return m_weatherSystem->PrecipitationAt(Vec3{x, 0.0f, z});
+        };
+    }
+    std::function<bool(entt::entity, const Vec3&)> move;
+    if (persistent) {
+        move = [this, &counts](entt::entity entity, const Vec3& proposed) {
+            return MoveCreature(entity, proposed, counts);
+        };
+    }
+    luminumbra::ai::RunCreatureFlightOnTick(m_registry,
+                                            static_cast<float>(m_simulationClock.fixed_dt()),
+                                            m_speciesTable.get(),
+                                            terrain,
+                                            admission,
+                                            persistent,
+                                            move);
+}
+
+void GameSession::RestoreFlightAltitude(entt::entity entity) {
+    const auto* flight = m_registry.try_get<C::CreatureFlightComponent>(entity);
+    if (!C::CreatureIsAirborne(flight) || !m_speciesTable || !m_worldSystem)
+        return;
+    const auto* species =
+        m_speciesTable->Find(m_registry.get<C::CreatureComponent>(entity).species_id);
+    if (!species || !species->flight)
+        return;
+    luminumbra::ai::FlightTerrain terrain;
+    terrain.ground = [this](float x, float z) {
+        return m_worldSystem->GetTerrainHeightAt(x, z);
+    };
+    terrain.water = [this](float x, float z) {
+        return m_worldSystem->WaterLevelAt(x, z);
+    };
+    auto& position = m_registry.get<C::TransformComponent>(entity).position;
+    position.y = luminumbra::ai::FlightHeightAt(
+        *species->flight, terrain, flight->agl, position.x, position.z);
+}
+
 } // namespace Luminumbra::world

@@ -664,6 +664,10 @@ struct SoundMixer::Impl {
         return GainToDb(gain) + PresetMix(preset).bus_trim_db[index] + (bed ? duck_db : 0.0f);
     }
 
+    [[nodiscard]] static bool NeedsPath(const SoundEvent& event) {
+        return event.spatial && !event.surrounds;
+    }
+
     void CollectCandidates() {
         candidates.clear();
         for (std::uint32_t i = 0; i < instances.size(); ++i) {
@@ -725,7 +729,7 @@ struct SoundMixer::Impl {
             Instance& instance = instances[candidate.instance];
             Layer& layer = instance.layers[candidate.layer];
             // The spatializer needs one update to find how a sound reaches the listener.
-            if (EventOf(instance).spatial && (layer.scene == 0 || layer.scene != scene_number))
+            if (NeedsPath(EventOf(instance)) && (layer.scene == 0 || layer.scene != scene_number))
                 continue;
             std::size_t& used = per_bus[static_cast<std::size_t>(EventOf(instance).bus)];
             if (count < budget &&
@@ -828,7 +832,7 @@ struct SoundMixer::Impl {
         for (const Candidate& candidate : candidates) {
             Instance& instance = instances[candidate.instance];
             const SoundEvent& event = EventOf(instance);
-            if (event.spatial && scene.size() < kMaxSoundSources) {
+            if (NeedsPath(event) && scene.size() < kMaxSoundSources) {
                 scene.push_back(
                     {SoundOf(instance, candidate.layer), instance.state.position, event.radius_m});
                 instance.layers[candidate.layer].scene = scene_number;

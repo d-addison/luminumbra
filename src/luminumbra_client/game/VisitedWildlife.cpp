@@ -45,6 +45,7 @@ void CopyAnimals(VisitedAnimals& shown, entt::registry& scene, const entt::regis
         Follow<C::MortalComponent>(scene, copy, world, animal);
         Follow<C::DecayComponent>(scene, copy, world, animal);
         Follow<C::ThirstComponent>(scene, copy, world, animal);
+        Follow<C::CreatureFlightComponent>(scene, copy, world, animal);
     }
 }
 

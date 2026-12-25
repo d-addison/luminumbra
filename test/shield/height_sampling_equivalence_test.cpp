@@ -156,11 +156,15 @@ TEST_P(HeightSamplingEquivalence, MatchesGeneratedGridsAndScalarBitsAcrossBounda
                     }
                 }
                 if (hydro) {
+                    // Lakes take their level from the eroded ground, so they are compared apart
+                    // from it: the ground without erosion is the ground of a world without it.
                     auto analytic_params = params;
+                    analytic_params.lakes_enabled = false;
+                    const SHIELD_WorldSystem eroded(nullptr, nullptr, analytic_params, seed);
                     analytic_params.hydro_enabled = false;
                     const SHIELD_WorldSystem analytic(nullptr, nullptr, analytic_params, seed);
                     std::array<float, 17> heights{};
-                    world.ComputeShapedHeightsAtPositions(
+                    eroded.ComputeShapedHeightsAtPositions(
                         xs.data(), zs.data(), xs.size(), heights.data(), false);
                     for (std::size_t i = 0; i < heights.size(); ++i) {
                         EXPECT_EQ(Bits(heights[i]),
@@ -213,6 +217,17 @@ TEST(HeightSamplingEquivalenceStages, EachPreviouslyMissingStageChangesSampledHe
             xs.back() = feature.x;
             zs.back() = feature.z;
         }
+        if (stage == 2) {
+            // Lakes stand apart, so look for a column inside one.
+            bool found = false;
+            for (int i = 0; i < 64 * 64 && !found; ++i) {
+                xs.back() = static_cast<float>(i % 64) * 48.0f;
+                zs.back() = static_cast<float>(i / 64) * 48.0f;
+                found = world.WaterLevelAt(xs.back(), zs.back()) >
+                        world.GetTerrainHeightAt(xs.back(), zs.back());
+            }
+            ASSERT_TRUE(found);
+        }
         std::array<float, 5> heights{};
         world.ComputeShapedHeightsAtPositions(xs.data(), zs.data(), xs.size(), heights.data());
         bool changed = false;
@@ -233,11 +248,12 @@ TEST(HeightSamplingCompatibility, ErosionRetainsHistoricalSubstrate) {
         auto analytic_params = loaded.params;
         analytic_params.surface_sampling_revision = revision;
         analytic_params.hydro_enabled = false;
+        // Lakes are cut into the finished ground, after erosion. They are no part of what it wears.
+        analytic_params.lakes_enabled = false;
         auto substrate_params = analytic_params;
         if (revision < Luminumbra::Systems::kClimateTerrainRevision) {
             substrate_params.biome_relief_enabled = false;
             substrate_params.cliffs_enabled = false;
-            substrate_params.lakes_enabled = false;
             substrate_params.surface_breaks_enabled = false;
         }
         constexpr int seed = 1337;
@@ -277,6 +293,8 @@ TEST(HeightSamplingCompatibility, ErosionRetainsHistoricalSubstrate) {
         bool nonzero = false;
         auto world_params = params;
         world_params.surface_sampling_revision = revision;
+        const SHIELD_WorldSystem with_lakes(nullptr, nullptr, world_params, seed);
+        world_params.lakes_enabled = false;
         const SHIELD_WorldSystem world(nullptr, nullptr, world_params, seed);
         for (int z = 1; z < region_cells - 1; z += 7) {
             for (int x = 1; x < region_cells - 1; x += 7) {
@@ -288,6 +306,8 @@ TEST(HeightSamplingCompatibility, ErosionRetainsHistoricalSubstrate) {
                 const float wz = static_cast<float>(z) * cell_size;
                 EXPECT_EQ(Bits(world.GetTerrainHeightAt(wx, wz)),
                           Bits(analytic.GetTerrainHeightAt(wx, wz) + offset));
+                // A lake only ever takes ground away.
+                EXPECT_LE(with_lakes.GetTerrainHeightAt(wx, wz), world.GetTerrainHeightAt(wx, wz));
             }
         }
         EXPECT_TRUE(nonzero);
