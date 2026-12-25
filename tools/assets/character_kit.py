@@ -13,7 +13,8 @@ the rig source and the checks. The tool
 * writes a corrected copy of the rig source (the delivered file is never edited),
 * compiles the GLB with `asset_processor --skinned-morph`,
 * encodes the three maps to KTX2 (largest side 4096, the Ultra limit),
-* finds the head's triangles at every detail level for the player's own view,
+* puts the triangles of the hide joint (the neck, head included) first at every detail level and
+  records the one run for the player's own view; it refuses a run that is not one from index 0,
 * writes character.json, runs tools/check_model_pack.py on the result, and
 * measures the eye in the idle, crouch and crawl clips against data/common/game/races.json.
 """
@@ -61,6 +62,7 @@ def read_lmesh(path: Path) -> dict:
     vertices = [data[offset + 40 * i : offset + 40 * (i + 1)] for i in range(vertex_count)]
     offset += 40 * vertex_count
     indices = struct.unpack_from(f"<{index_count}I", data, offset)
+    base_index_offset = offset
     offset += 4 * index_count
     joints = []
     for i in range(joint_count):
@@ -70,7 +72,7 @@ def read_lmesh(path: Path) -> dict:
     offset += 112 * joint_count
     role, levels = struct.unpack_from("<II", data, offset)
     offset += 8
-    result = [{"slots": None, "vertices": vertices, "indices": indices}]
+    result = [{"slots": None, "vertices": vertices, "indices": indices, "index_offset": base_index_offset}]
     for _ in range(1, levels):
         slots_n, vertices_n, indices_n = struct.unpack_from("<III", data, offset)
         offset += 12
@@ -79,44 +81,84 @@ def read_lmesh(path: Path) -> dict:
         level_vertices = [data[offset + 40 * i : offset + 40 * (i + 1)] for i in range(vertices_n)]
         offset += 40 * vertices_n
         level_indices = struct.unpack_from(f"<{indices_n}I", data, offset)
+        index_offset = offset
         offset += 4 * indices_n
-        result.append({"slots": slots, "vertices": level_vertices, "indices": level_indices})
+        result.append({"slots": slots, "vertices": level_vertices, "indices": level_indices,
+                       "index_offset": index_offset})
     return {"joints": joints, "levels": result, "role": role}
 
 
-def head_ranges(mesh: dict, head_name: str, majority: float = 0.5) -> list[dict]:
-    """Per detail level: the smallest run of triangles that holds every triangle whose
-    vertices are mostly weighted to the head or something below it."""
+def hidden_triangles(mesh: dict, joint_name: str, majority: float = 0.5) -> list[list[int]]:
+    """Per detail level: the triangles whose vertices are mostly weighted to the joint or
+    something below it, in index order."""
     joints = mesh["joints"]
     index_of = {joint["hash"]: i for i, joint in enumerate(joints)}
-    head = index_of.get(fnv1a(head_name))
-    if head is None:
-        raise ValueError(f"the mesh has no joint called {head_name}")
+    target = index_of.get(fnv1a(joint_name))
+    if target is None:
+        raise ValueError(f"the mesh has no joint called {joint_name}")
     below = []
     for i in range(len(joints)):
         walker = i
-        while walker >= 0 and walker != head:
+        while walker >= 0 and walker != target:
             walker = joints[walker]["parent"]
-        below.append(walker == head)
-    ranges = []
+        below.append(walker == target)
+    result = []
     for level in mesh["levels"]:
         weight = []
         for vertex in level["vertices"]:
             joint_ids, weights = vertex[32:36], vertex[36:40]
-            sum_head = 0
+            sum_below = 0
             for joint_id, w in zip(joint_ids, weights):
                 skeleton_joint = level["slots"][joint_id] if level["slots"] else joint_id
-                sum_head += w if below[skeleton_joint] else 0
-            weight.append(sum_head / 255.0)
+                sum_below += w if below[skeleton_joint] else 0
+            weight.append(sum_below / 255.0)
         indices = level["indices"]
         flagged = [t for t in range(len(indices) // 3)
                    if sum(weight[indices[3 * t + k]] for k in range(3)) / 3.0 > majority]
         if not flagged:
-            raise ValueError("a detail level has no head triangles")
+            raise ValueError("a detail level has no triangles for the hidden joint")
+        result.append(flagged)
+    return result
+
+
+def head_ranges(mesh: dict, head_name: str, majority: float = 0.5) -> list[dict]:
+    """Per detail level: the smallest run of triangles that holds every triangle whose
+    vertices are mostly weighted to the joint or something below it."""
+    ranges = []
+    for flagged in hidden_triangles(mesh, head_name, majority):
         first, last = flagged[0], flagged[-1]
         ranges.append({"first": 3 * first, "count": 3 * (last - first + 1), "head": len(flagged),
                        "covered": last - first + 1})
     return ranges
+
+
+def hide_first(path: Path, joint_name: str, majority: float = 0.5) -> None:
+    """Rewrite the compiled mesh so that, at every detail level, the triangles of the joint
+    and everything below it come first, in their old order, followed by the rest.
+
+    The mesh compiler reorders triangles for the vertex cache and overdraw, and when it builds
+    the lower detail levels, so the order of the GLB does not survive into the .lmesh. A run
+    found afterwards would carry body triangles with it. Only the index arrays change, in place;
+    vertices, joints and the file size stay."""
+    mesh = read_lmesh(path)
+    data = bytearray(path.read_bytes())
+    for level, flagged in zip(mesh["levels"], hidden_triangles(mesh, joint_name, majority)):
+        indices = level["indices"]
+        chosen = set(flagged)
+        order = flagged + [t for t in range(len(indices) // 3) if t not in chosen]
+        moved = [indices[3 * t + k] for t in order for k in range(3)]
+        struct.pack_into(f"<{len(moved)}I", data, level["index_offset"], *moved)
+    path.write_bytes(bytes(data))
+
+
+def check_hidden_run(ranges: list[dict], where: str = "") -> None:
+    """The hidden run must start at index 0 and hold nothing but the joint's triangles: one
+    range, no body hidden with it. Anything else means the order was lost."""
+    for level, r in enumerate(ranges):
+        if r["first"] != 0 or r["covered"] != r["head"]:
+            raise ValueError(
+                f"{where}detail {level}: the hidden triangles are not one run from index 0 "
+                f"(first {r['first'] // 3}, run {r['covered']}, hidden {r['head']})")
 
 
 def read_lanim(path: Path) -> dict:
@@ -274,7 +316,11 @@ def build(race: str, source: Path, out: Path, processor: Path, rig_source: Path 
         for kind, suffix in (("albedo", "color"), ("normal", "normal"), ("orm", "orm")):
             run([str(processor), "--encode-ktx2", suffix, str(maps[kind]), str(stage / f"{stem}_{kind}.ktx2")])
         mesh = read_lmesh(stage / f"{stem}.lmesh")
-        ranges = head_ranges(mesh, recipe["head_joint"])
+        hide = recipe.get("hide_joint", recipe["head_joint"])
+        hide_first(stage / f"{stem}.lmesh", hide)
+        mesh = read_lmesh(stage / f"{stem}.lmesh")
+        ranges = head_ranges(mesh, hide)
+        check_hidden_run(ranges, f"{stem}: ")
         player = {"kit": f"{stem}.body_rig.manifest.json", "albedo": f"{stem}_albedo.ktx2",
                   "normal": f"{stem}_normal.ktx2", "orm": f"{stem}_orm.ktx2",
                   "head_hidden": [{"first": r["first"], "count": r["count"]} for r in ranges],
