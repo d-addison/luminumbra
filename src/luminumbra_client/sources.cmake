@@ -37,8 +37,6 @@ set(CLIENT_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/app/PlaceMotes.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/HeldDraws.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/PlaceNotice.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/app/PropDraws.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/app/PropSounds.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/BodyKit.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/BodyTuning.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/WorldContentKit.cpp
@@ -313,11 +311,14 @@ set(CLIENT_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/app/PlantUse.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/PlantVisuals.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/ProcgenPalettes.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/PropDraws.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/PropSounds.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/RuntimeStateRecorder.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/EnvironmentalAudioSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/AntColony.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/VisitedWildlife.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/WildlifeCapture.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/WildlifeViewfinder.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/WildlifePresentation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/session/PlayerKey.cpp
     ${CMAKE_CURRENT_LIST_DIR}/session/SessionVisit.cpp
