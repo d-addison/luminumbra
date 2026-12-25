@@ -55,6 +55,29 @@ def ping(port, timeout=1.0):
 
 
 class ServerDiscovery(unittest.TestCase):
+    def run(self, result=None):
+        # The logs live in a temporary directory, so a failed case prints them before cleanup.
+        case = getattr(self, self._testMethodName)
+
+        def logged():
+            try:
+                case()
+            except Exception:
+                self.print_logs()
+                raise
+        setattr(self, self._testMethodName, logged)
+        try:
+            return super().run(result)
+        finally:
+            delattr(self, self._testMethodName)
+
+    def print_logs(self):
+        for process in self.processes:
+            lines = self.text(process).splitlines()
+            print(f"--- {process.log.name}: {Path(process.args[0]).name}, exit {process.poll()}, "
+                  f"last {min(len(lines), 200)} of {len(lines)} lines", *lines[-200:],
+                  sep="\n", file=sys.stderr, flush=True)
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
@@ -62,15 +85,15 @@ class ServerDiscovery(unittest.TestCase):
         for relative in ("data/common", "worlds/atlas/presets"):
             shutil.copytree(ROOT / relative, self.root / relative)
         self.lan_port = free_port()
-        self.logs = 0
+        self.processes = []
 
     def start(self, command):
-        self.logs += 1
-        path = self.root / f"process-{self.logs}.log"
+        path = self.root / f"process-{len(self.processes) + 1}.log"
         with path.open("wb") as log:
             process = subprocess.Popen(command, cwd=self.root, stdout=log, stderr=subprocess.STDOUT,
                                        env=dict(os.environ, LUMINUMBRA_JOB_WORKERS="1"))
         process.log = path
+        self.processes.append(process)
         self.addCleanup(self.stop, process)
         return process
 
@@ -216,8 +239,31 @@ class ServerDiscovery(unittest.TestCase):
         self.assertIsNone(host.poll(), self.text(host))
         self.assertIsNone(ping(port))
 
+    def silent_server(self):
+        """Hold a UDP port that never answers, so that no other server can take it."""
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(udp.close)
+        udp.bind((LOOPBACK, 0))
+        return udp, udp.getsockname()[1]
+
+    def wait_for_state(self, reason, state, expected, timeout=60):
+        """Wait for a listing. A failure names every state it had and the slowest answer."""
+        started, seen, slowest = time.monotonic(), [], 0.0
+        while (asked := time.monotonic()) < started + timeout:
+            current = state()
+            answered = time.monotonic()
+            slowest = max(slowest, answered - asked)
+            if not seen or seen[-1][1] != current:
+                seen.append((round(answered - started, 2), current))
+            if expected(current):
+                return
+            time.sleep(0.05)
+        self.fail(f"timed out waiting for {reason}; seconds and state: {seen}; "
+                  f"slowest answer {slowest:.2f} s")
+
     def test_directory_reports_every_state_and_expires_a_dead_server(self):
-        port, silent = free_port(), free_port()
+        quiet_socket, silent = self.silent_server()
+        port = free_port()
         directory, directory_port, tokens = self.directory(port, silent)
         host = self.host(port, *self.announce(), *self.registration(directory_port, tokens[port]))
         identity = self.wait_until_up(host, port)["identity"]
@@ -226,8 +272,8 @@ class ServerDiscovery(unittest.TestCase):
         def state(server):
             return self.listing(directory_port, identity).get(server)
 
-        self.wait_for("a reachable listing",
-                      lambda: state(endpoint) == ("reachable", "compatible", "open"))
+        self.wait_for_state("a reachable listing", lambda: state(endpoint),
+                            lambda seen: seen == ("reachable", "compatible", "open"))
         other_world = [*identity[:5], "7", *identity[6:]]
         self.assertEqual(self.listing(directory_port, other_world)[endpoint],
                          ("reachable", "incompatible", "open"))
@@ -238,19 +284,22 @@ class ServerDiscovery(unittest.TestCase):
         self.assertEqual(self.ask(directory_port, f"REGISTER\t{'0' * 64}\t{beacon}"),
                          "UNAUTHORIZED\n")
         self.assertEqual(self.ask(directory_port, f"REGISTER\t{tokens[silent]}\t{beacon}"), "OK\n")
-        self.wait_for("the silent server",
-                      lambda: state(quiet) == ("unreachable", "compatible", "full"), 20)
+        # The directory pings it and gives up on the answer after 3 s.
+        quiet_socket.settimeout(20)
+        self.assertTrue(quiet_socket.recv(2048).startswith(b"LUP1\t"))
+        self.wait_for_state("the silent server", lambda: state(quiet),
+                            lambda seen: seen == ("unreachable", "compatible", "full"), 20)
 
         self.join(seed=424242, ticks=1000000)
-        self.wait_for("the full listing",
-                      lambda: state(endpoint) == ("reachable", "compatible", "full"))
+        self.wait_for_state("the full listing", lambda: state(endpoint),
+                            lambda seen: seen == ("reachable", "compatible", "full"))
         for process in (host, directory):
             self.assertNotIn(tokens[port], self.text(process))
 
         self.stop(host)
-        self.wait_for("the dead server",
-                      lambda: (state(endpoint) or [""])[0] == "unreachable", 25)
-        self.wait_for("its expiry", lambda: state(endpoint) is None, 40)
+        self.wait_for_state("the dead server", lambda: state(endpoint),
+                            lambda seen: seen and seen[0] == "unreachable", 25)
+        self.wait_for_state("its expiry", lambda: state(endpoint), lambda seen: seen is None, 40)
 
     def test_a_hung_or_lost_directory_never_stalls_the_host(self):
         port = free_port()
