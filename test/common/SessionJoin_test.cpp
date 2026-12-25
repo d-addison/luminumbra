@@ -1284,6 +1284,25 @@ TEST(SessionJoinPauseTest, OnlyALateHostWithAJoiningPlayerWaits) {
     EXPECT_EQ(SessionJoinPause(1, 5ms, 3s), 100ms);
 }
 
+TEST(SessionJoinPatienceTest, ALostLinkGetsItsRetryAfterALongLoad) {
+    using namespace std::chrono_literals;
+    const SessionJoinPatience::Time start{};
+    SessionJoinPatience patience(start, 180s);
+    EXPECT_FALSE(patience.Expired(start + 179s));
+    EXPECT_TRUE(patience.Expired(start + 180s));
+    // The load showed no progress for longer than the window before the link was lost.
+    patience.Lost(start + 500s);
+    EXPECT_FALSE(patience.Expired(start + 679s));
+    // The host is gone: further losses do not extend the window.
+    patience.Lost(start + 600s);
+    EXPECT_TRUE(patience.Expired(start + 680s));
+    // Progress earns the next loss a whole window again.
+    patience.Progress(start + 650s);
+    patience.Lost(start + 800s);
+    EXPECT_FALSE(patience.Expired(start + 979s));
+    EXPECT_TRUE(patience.Expired(start + 980s));
+}
+
 TEST_F(SessionJoinTest, RefusesLimitsOutsideTheProtocol) {
     const auto good = config;
     for (const auto& spoil : {+[](SessionJoinHostConfig& c) { c.limits.players = 65; },

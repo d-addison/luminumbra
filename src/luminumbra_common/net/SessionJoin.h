@@ -28,6 +28,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace Luminumbra::Net {
@@ -126,6 +127,34 @@ struct SessionJoinStatus {
         return std::chrono::nanoseconds::zero();
     return std::clamp(cost, std::chrono::nanoseconds::zero(), kLongest);
 }
+
+// How long a joining player goes on without progress. A lost link always gets a whole window
+// for its retry, even after a load that showed no progress for longer than the window. It gets
+// only one until progress shows again, so that a host that is gone ends the attempt.
+class SessionJoinPatience {
+public:
+    using Time = std::chrono::steady_clock::time_point;
+
+    constexpr SessionJoinPatience(Time now, std::chrono::steady_clock::duration window)
+        : m_since(now)
+        , m_window(window) {}
+    constexpr void Progress(Time now) {
+        m_since = now;
+        m_retried = false;
+    }
+    constexpr void Lost(Time now) {
+        if (!std::exchange(m_retried, true))
+            m_since = now;
+    }
+    [[nodiscard]] constexpr bool Expired(Time now) const {
+        return now - m_since >= m_window;
+    }
+
+private:
+    Time m_since;
+    std::chrono::steady_clock::duration m_window;
+    bool m_retried = false;
+};
 
 // Per fixed tick: Poll, BeginTick, apply the record and step the world, EndTick.
 class SessionJoinHost {
