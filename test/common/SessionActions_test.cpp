@@ -5,6 +5,7 @@
 #include "../support/SessionBodyWorld.h"
 
 #include "luminumbra_common/components/PlantComponents.h"
+#include "luminumbra_common/game/ItemCatalogue.h"
 #include "luminumbra_common/game/RuntimeCheckpoint.h"
 #include "luminumbra_common/game/SessionInput.h"
 #include "luminumbra_common/game/ThrownItems.h"
@@ -140,7 +141,7 @@ TEST(SessionActionCodecTest, OnlyExactAndSaneActionsAreRead) {
     EXPECT_FALSE(DecodeSessionAction(longer, read));
     for (const auto& bad : {SessionAction{0, Kind::Dig, {}, 0},
                             SessionAction{1, Kind{}, {}, 0},
-                            SessionAction{1, Kind{12}, {}, 0},
+                            SessionAction{1, Kind{17}, {}, 0},
                             SessionAction{1, Kind::Dig, {32'000'001, 0, 0}, 0},
                             SessionAction{1, Kind::Dig, {0, INT32_MIN, 0}, 0}}) {
         EXPECT_FALSE(DecodeSessionAction(EncodeSessionAction(bad), read));
@@ -579,6 +580,47 @@ TEST_F(SessionActionsTest, HandsAreHashedAndDamagedHandsAreRefused) {
     again.clear();
     hands.Capture(again);
     EXPECT_EQ(again, good) << "a refused state changes nothing";
+}
+
+class HarvestedItemsTest : public SessionActionsTest {
+protected:
+    void BeforeOpen(GameSession& world) override {
+        std::string error;
+        items = luminumbra::game::ItemCatalogue::Installed(
+            Luminumbra::Filesystem::PathFromUtf8(LUMINUMBRA_SOURCE_ROOT), error);
+        if (!items)
+            throw std::runtime_error(error);
+        world.SetItems(items);
+        SessionActionsTest::BeforeOpen(world);
+    }
+    std::size_t Lying(const char* name) const {
+        const auto* item = items->FindByName(name);
+        std::size_t count = 0;
+        for (const auto& [id, object] : session->GetGroundObjects().objects())
+            count += item && object.type == item->type ? 1u : 0u;
+        return count;
+    }
+    std::shared_ptr<const luminumbra::game::ItemCatalogue> items;
+};
+
+TEST_F(HarvestedItemsTest, AHarvestLaysOneThingOnTheGround) {
+    const auto wheat = luminumbra::foliage::SpeciesId16("test_wheat");
+    const auto& world = *session->GetWorldSystem();
+    const auto clearing = luminumbra::foliage::WildTreeClearing(world);
+    std::optional<Vec3> at;
+    for (const float z : {103.0f, 97.0f, 102.0f, 98.0f})
+        for (const float x : {100.0f, 101.0f, 102.0f})
+            if (!at && !luminumbra::foliage::WildTreeInReach(world, clearing, Ground(x, z)))
+                at = Ground(x, z);
+    ASSERT_TRUE(at);
+    ASSERT_EQ(Do(1, Kind::Plant, *at, wheat), Result::Done);
+    EXPECT_EQ(Do(1, Kind::Harvest, *at), Result::NotRipe);
+    EXPECT_EQ(Lying("garden-greens"), 0u) << "nothing before it is ripe";
+    Ripen();
+    ASSERT_EQ(Do(1, Kind::Harvest, *at), Result::Done);
+    EXPECT_EQ(Lying("garden-greens"), 1u);
+    EXPECT_NE(Do(2, Kind::Harvest, *at), Result::Done);
+    EXPECT_EQ(Lying("garden-greens"), 1u) << "a second harvest gives nothing";
 }
 
 TEST_F(SessionActionsTest, AWildTreeIsTendedLikeAPlantAndKeepsStanding) {

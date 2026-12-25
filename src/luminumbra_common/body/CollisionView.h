@@ -47,6 +47,8 @@ inline constexpr std::uint64_t kHostAnchorTokenBit = std::uint64_t{1} << 63;
 inline constexpr std::uint32_t kRockProvider = std::uint32_t{1} << 31;
 // Provider of the heavy loose props that block a body (world/LooseProps.h).
 inline constexpr std::uint32_t kPropProvider = std::uint32_t{1} << 30;
+// Provider of the containers that stand in the world (world/WorldContainers.h).
+inline constexpr std::uint32_t kContainerProvider = std::uint32_t{1} << 29;
 
 using OwnerToken = std::uint64_t;
 

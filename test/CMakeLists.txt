@@ -743,6 +743,7 @@ add_executable(runtime_join_test
     common/SessionBodies_test.cpp
     common/SessionJoinProtocol_test.cpp
     common/SessionJoin_test.cpp
+    common/WorldContainers_test.cpp
     common/SessionJoinWorld_test.cpp
     common/SessionLink_test.cpp
     common/SessionProof_test.cpp

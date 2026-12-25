@@ -28,6 +28,11 @@ enum class SessionActionKind : std::uint8_t {
     Equip = 9,     // subject: the place of the carried item, from 0
     Strike = 10,   // no longer does anything: a swing is body input
     TendFire = 11, // aim: the hearth; subject: its id, plus the HearthAction times 256
+    // Aim: the container; subject: ContainerSubject of world/WorldContainers.h.
+    OpenContainer = 13,
+    CloseContainer = 14,
+    TakeOut = 15, // one item, into the hand
+    PutIn = 16,   // the held item
 };
 
 struct SessionAction {
@@ -51,7 +56,10 @@ enum class SessionActionResult : std::uint8_t {
     NotRipe = 9,
     Unsupported = 10, // malformed, or something this world does not know
     TooHeavy = 11,
-    Taken = 12, // another player holds it
+    Taken = 12,       // another player holds it
+    NotOpen = 14,     // the container
+    NoRoom = 15,      // in the container
+    NotAccepted = 16, // the container does not take such an item
 };
 
 inline constexpr std::size_t kSessionActionBytes = 21;
@@ -65,6 +73,7 @@ inline constexpr float kSessionPickUpReach = 4.0f;
 inline constexpr float kSessionThrowReach = 9.0f;
 inline constexpr float kSessionStrikeReach = 3.5f;
 inline constexpr float kSessionFireReach = 4.0f;
+inline constexpr float kSessionContainerReach = 4.0f;
 
 [[nodiscard]] bool KnownSessionAction(std::uint8_t kind);
 [[nodiscard]] float SessionActionReach(SessionActionKind kind);

@@ -1,4 +1,5 @@
 #include "ItemCatalogue.h"
+#include "ItemContainers.h"
 #include "StrictItemJson.h"
 #include "authoring/PrefabDigest.h"
 #include "core/JsonCompare.h"
@@ -84,6 +85,11 @@ std::string ContainerItemId(const ItemDefinition& item) {
     auto id = item.id;
     std::replace(id.begin(), id.end(), '-', '_');
     return id;
+}
+std::uint64_t Fold(std::uint64_t digest, std::string_view bytes) {
+    for (const char byte : bytes)
+        digest = (digest ^ static_cast<unsigned char>(byte)) * 1099511628211ull;
+    return digest;
 }
 std::uint32_t U32(const Json& value) {
     if (!value.is_number_unsigned() || value.get<std::uint64_t>() > UINT32_MAX)
@@ -239,10 +245,7 @@ bool ItemCatalogue::parse(std::string_view bytes, ItemCatalogue& out, std::strin
             candidate.m_types.emplace(item.type, item.id);
             candidate.m_items.emplace(item.id, std::move(item));
         }
-        candidate.m_digest = 14695981039346656037ull;
-        for (const char byte : bytes)
-            candidate.m_digest =
-                (candidate.m_digest ^ static_cast<unsigned char>(byte)) * 1099511628211ull;
+        candidate.m_digest = Fold(14695981039346656037ull, bytes);
         out = std::move(candidate);
         error.clear();
         return true;
@@ -283,7 +286,26 @@ std::shared_ptr<const ItemCatalogue> ItemCatalogue::Installed(const std::filesys
     ItemCatalogue items;
     if (!load(root / kRelativePath, items, error))
         return {};
+    const auto containers = root / ItemContainers::kRelativePath;
+    if (std::filesystem::exists(containers, missing)) {
+        try {
+            if (!items.AddContainers(ReadBounded(containers, kMaxBytes), error))
+                return {};
+        } catch (const std::exception& exception) {
+            error = std::string("Containers: ") + exception.what();
+            return {};
+        }
+    }
     return std::make_shared<const ItemCatalogue>(std::move(items));
+}
+
+bool ItemCatalogue::AddContainers(std::string_view bytes, std::string& error) {
+    ItemContainers containers;
+    if (!ItemContainers::parse(bytes, *this, containers, error))
+        return false;
+    m_containers = std::make_shared<const ItemContainers>(std::move(containers));
+    m_digest = Fold(m_digest, bytes);
+    return true;
 }
 
 const ItemDefinition* ItemCatalogue::FindByName(std::string_view name) const {
@@ -293,6 +315,12 @@ const ItemDefinition* ItemCatalogue::FindByName(std::string_view name) const {
 const ItemDefinition* ItemCatalogue::FindByType(std::uint32_t type) const {
     const auto it = m_types.find(type);
     return it == m_types.end() ? nullptr : FindByName(it->second);
+}
+const ItemDefinition* ItemCatalogue::FindByContainerId(std::string_view id) const {
+    for (const auto& [name, item] : m_items)
+        if (item.container_id == id)
+            return &item;
+    return nullptr;
 }
 std::vector<const ItemDefinition*> ItemCatalogue::FindByModel(std::string_view model_id) const {
     std::vector<const ItemDefinition*> items;

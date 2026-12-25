@@ -47,6 +47,8 @@ struct ItemDefinition {
 
 inline constexpr std::uint32_t kMaxFoodMilli = 1000;
 
+struct ItemContainers;
+
 struct KitPartReference {
     std::string_view kit, part;
 };
@@ -90,7 +92,8 @@ public:
     // Strict, transactional parsing/loading: failure leaves out unchanged.
     static bool parse(std::string_view bytes, ItemCatalogue& out, std::string& error);
     static bool load(const std::filesystem::path& path, ItemCatalogue& out, std::string& error);
-    // The catalogue under a data root. Null without an error where none is installed.
+    // The catalogue under a data root, with the containers beside it if there are any. Null
+    // without an error where none is installed.
     [[nodiscard]] static std::shared_ptr<const ItemCatalogue>
     Installed(const std::filesystem::path& root, std::string& error);
     // Equal for equal files. Worlds that share a session need the same one.
@@ -99,6 +102,14 @@ public:
     }
     [[nodiscard]] const ItemDefinition* FindByName(std::string_view name) const;
     [[nodiscard]] const ItemDefinition* FindByType(std::uint32_t type) const;
+    // The item that a container calls by this name.
+    [[nodiscard]] const ItemDefinition* FindByContainerId(std::string_view id) const;
+    // Null when no containers were read.
+    [[nodiscard]] const std::shared_ptr<const ItemContainers>& Containers() const {
+        return m_containers;
+    }
+    // Reads the containers of this catalogue; Digest() covers them from then on.
+    bool AddContainers(std::string_view bytes, std::string& error);
     // Every type with the ID of its item, in ascending order.
     [[nodiscard]] const std::map<std::uint32_t, std::string>& Types() const {
         return m_types;
@@ -118,6 +129,7 @@ private:
     std::map<std::string, ItemDefinition, std::less<>> m_items;
     std::map<std::uint32_t, std::string> m_types;
     std::uint64_t m_digest = 0;
+    std::shared_ptr<const ItemContainers> m_containers;
     Luminumbra::Containers::ItemTraitsTable m_containerTraits;
 };
 } // namespace luminumbra::game

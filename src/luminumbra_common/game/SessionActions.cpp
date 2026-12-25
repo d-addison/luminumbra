@@ -11,6 +11,8 @@
 #include "../systems/WildTrees.h"
 #include "../world/GameSession.h"
 #include "../world/LooseProps.h"
+#include "../world/WorldContainers.h"
+#include "HarvestItems.h"
 #include "ThrownItems.h"
 
 #include <algorithm>
@@ -161,7 +163,7 @@ struct Actor {
             return farm.Water(registry, plant) ? Result::Done : Result::Unavailable;
         if (action.kind == Kind::Fertilize)
             return farm.Fertilize(registry, plant) ? Result::Done : Result::Unavailable;
-        if (!farm.Harvest(registry, plant).harvestable)
+        if (!luminumbra::game::HarvestIntoWorld(session, farm, plant).harvestable)
             return Result::NotRipe;
         player.seeds = static_cast<std::uint16_t>(std::clamp(farm.seeds, 0, int{kMaxCount}));
         player.harvests = std::min<std::uint16_t>(player.harvests + 1U, kMaxCount);
@@ -268,6 +270,37 @@ struct Actor {
                    : Result::Unavailable;
     }
 
+    static Result Answer(ContainerAnswer answer) {
+        switch (answer) {
+            case ContainerAnswer::Done:
+                return Result::Done;
+            case ContainerAnswer::NothingThere:
+                return Result::NothingThere;
+            case ContainerAnswer::TooFar:
+                return Result::TooFar;
+            case ContainerAnswer::NotOpen:
+                return Result::NotOpen;
+            case ContainerAnswer::NoRoom:
+                return Result::NoRoom;
+            case ContainerAnswer::Refused:
+                return Result::NotAccepted;
+            case ContainerAnswer::HandsFull:
+                return Result::HandsFull;
+            case ContainerAnswer::NothingHeld:
+                return Result::NothingHeld;
+            case ContainerAnswer::Unavailable:
+                break;
+        }
+        return Result::Unavailable;
+    }
+
+    Result UseContainer(ContainerAct act) const {
+        auto* const containers = session.PlacedContainers();
+        return containers
+                   ? Answer(containers->Use(self.body, ContainerRequestOf(act, action.subject)))
+                   : Result::Unsupported;
+    }
+
     Result Run() const {
         const Vec3 eye = avatars[self.avatar].position + Vec3(0.0f, kEyeHeight, 0.0f);
         if (!(glm::distance(eye, aim) <= SessionActionReach(action.kind)))
@@ -292,6 +325,14 @@ struct Actor {
                 break; // a swing is body input, see game/LiveCombat.h
             case Kind::TendFire:
                 return TendFire();
+            case Kind::OpenContainer:
+                return UseContainer(ContainerAct::Open);
+            case Kind::CloseContainer:
+                return UseContainer(ContainerAct::Close);
+            case Kind::TakeOut:
+                return UseContainer(ContainerAct::Take);
+            case Kind::PutIn:
+                return UseContainer(ContainerAct::Store);
         }
         return Result::Unsupported;
     }
@@ -443,7 +484,7 @@ bool SessionActions::RestoreSaved(std::string_view bytes) {
         player.harvests = Get<std::uint16_t>(bytes, at);
         player.in_hand = Get<std::uint8_t>(bytes, at);
         if (id <= previous || player.last_sequence == 0 || !KnownSessionAction(kind) ||
-            result > static_cast<std::uint8_t>(Result::Taken) || player.seeds > kMaxCount ||
+            result > static_cast<std::uint8_t>(Result::NotAccepted) || player.seeds > kMaxCount ||
             player.harvests > kMaxCount || player.in_hand >= kSessionCarriedItems ||
             Get<std::uint8_t>(bytes, at) != 0)
             return false;

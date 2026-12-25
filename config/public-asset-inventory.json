@@ -197,6 +197,13 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
+      "bytes": 686,
+      "license": "MIT",
+      "path": "data/common/items/containers.json",
+      "sha256": "47e85db243a326384ef74080519830eab6c148cac570ad507d588008f08f4c7e",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
       "bytes": 1657,
       "license": "MIT",
       "path": "data/common/items/items.json",

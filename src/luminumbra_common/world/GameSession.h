@@ -137,6 +137,7 @@ class DrinkingPlaces;
 class RegionConsumerGate;
 struct Hearth;
 class LooseProps;
+class WorldContainers;
 class ThrownItems;
 
 struct OwnerContinuationOptions {
@@ -1275,9 +1276,7 @@ public:
                                            std::shared_ptr<const World::PropCatalog> prop_kinds);
     // What the things of this world weigh, sound like and are good for. Set it before a world
     // opens, the same in every world of a session. Without it nothing gives items.
-    void SetItems(std::shared_ptr<const luminumbra::game::ItemCatalogue> items) {
-        m_items = std::move(items);
-    }
+    void SetItems(std::shared_ptr<const luminumbra::game::ItemCatalogue> items);
     [[nodiscard]] const luminumbra::game::ItemCatalogue* Items() const {
         return m_items.get();
     }
@@ -1287,6 +1286,8 @@ public:
     [[nodiscard]] ThrownItems* Thrown() const;
     // The loose props of the world. Null without the play modules.
     [[nodiscard]] LooseProps* Props() const;
+    // The containers that stand in the world. Null without the play modules.
+    [[nodiscard]] WorldContainers* PlacedContainers() const;
     // Between ticks: places a burning hearth. Its logs fill the bed first and the rest stay
     // beside it. A refusal gives the reason and changes nothing.
     [[nodiscard]] bool PlaceLitHearth(const glm::vec3& position,
