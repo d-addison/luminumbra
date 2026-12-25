@@ -8233,6 +8233,15 @@ class PassCallerStateContract(unittest.TestCase):
             self.assertLess(armed, entry.index("draw_depth("))
             self.assertNotRegex(entry[:armed], r"\bgl[A-Z]\w*\s*\(")
 
+    def test_campfire_views_follow_the_sun_and_leave_its_culling_history_alone(self):
+        stage = block(read(CLIENT / "rendering/RenderPipeline.cpp"),
+                      "void RenderPipeline::execute_stage_shadow(")
+        order = [stage.index(step) for step in (
+            "m_shadow_pass->execute(", "WithoutOcclusion all_chunks(m_mdi_stream)",
+            "m_local_shadow_pass.execute(")]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("if (m_local_shadow_light >= 0)", stage)
+
     def test_tree_caster_gate_clock_and_scheduled_submission_are_wired(self):
         pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
         settings = compact(block(pipeline, "bool RenderPipeline::apply_graphics("))

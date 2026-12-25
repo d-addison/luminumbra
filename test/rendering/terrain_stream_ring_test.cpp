@@ -11,7 +11,7 @@
 namespace {
 using Luminumbra::Rendering::TerrainStreamRing;
 
-TEST(TerrainStreamRing, FiveSubmissionsAcrossDelayedFramesNeverOverlapLiveStorage) {
+TEST(TerrainStreamRing, EverySubmissionAcrossDelayedFramesNeverOverlapLiveStorage) {
     TerrainStreamRing ring;
     constexpr std::size_t frames = 64;
     constexpr std::size_t submissions = frames * TerrainStreamRing::kSubmissionsPerFrame;
@@ -40,7 +40,7 @@ TEST(TerrainStreamRing, FiveSubmissionsAcrossDelayedFramesNeverOverlapLiveStorag
             }
             live[count++] = range;
         }
-        EXPECT_EQ(ring.diagnostics().submissions, 5u);
+        EXPECT_EQ(ring.diagnostics().submissions, TerrainStreamRing::kSubmissionsPerFrame);
         EXPECT_EQ(ring.diagnostics().same_frame_slot_reuses, 0u);
     }
 }

@@ -1,6 +1,7 @@
 #pragma once
 
-// The G-buffer and each shadow cascade invoke this callback once. The pipeline
+// The G-buffer, each shadow cascade and each view of a shadowed point light invoke this
+// callback once. The pipeline
 // owns culling and bucket order. The caller owns the active target, shader,
 // clip and depth state, and folds the returned counts into its pass statistics.
 

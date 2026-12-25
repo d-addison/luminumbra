@@ -2374,7 +2374,16 @@ TEST(PassContext, ShadowTreeCasterSelectionBoundsDistanceAndMaterialRules) {
     EXPECT_EQ(pass.static_prop_work().instances, 0u);
     EXPECT_EQ(countCasters(), 1u);
     expectCoverage(true);
+    // A view of a point light draws only what stands inside it.
+    const glm::vec4(&light)[6] = planes;
+    view.planes = &light;
+    view.detail = nullptr;
+    expectCoverage(false);
     std::fill_n(planes, 6, glm::vec4(0, 0, 0, 1));
+    expectCoverage(true);
+    EXPECT_EQ(pass.shadow_caster_work().submitted_instances, 1u) << "that is the sun's count";
+    view.planes = nullptr;
+    view.detail = &casterDetail;
     populate("procgen://tree_shadow_bark", 1, {0, 0, -3});
     EXPECT_EQ(countCasters(), 1u);
     expectMaterial(0, 0.0f);

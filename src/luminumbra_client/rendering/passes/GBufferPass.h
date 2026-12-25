@@ -84,6 +84,9 @@ public:
         Rhi::TextureHandle static_model_texture_array{};
         const decltype(GBufferPassInput::static_model_tex)& static_model_tex;
         ModelDetailStats* detail = nullptr;
+        // Set for a view of a point light: only casters inside are drawn, the cascade is
+        // not used, and the statistics of the sun's cascades stay as they are.
+        const glm::vec4 (*planes)[6] = nullptr;
     };
     // Prepare once before ShadowPass using this frame's camera, then share both cascades.
     // Bounded cache selection and support checks; resident meshes only, independent of frustum.
@@ -536,6 +539,7 @@ private:
     std::vector<InstanceBatchCached> m_shadowCasterGroups;
     std::size_t m_shadowCasterPreparedVisits = 0;
     std::vector<StaticCasterGroup> m_authoredCasters;
+    std::vector<glm::mat4> m_litCasters; // Scratch for one group in one view of a light.
     std::vector<glm::vec3> m_shadowCasterPositions;
     bool static_prop_supported(const RenderContext& ctx, const CachedStaticProp& cp);
     void release_anchor_chunks();

@@ -9,11 +9,12 @@ namespace Luminumbra::Rendering {
 
 // Fixed allocator for independent {indirect, origin} buffer pairs. Each allocation
 // starts at byte offset zero in its own pair, so command/baseInstance bytes stay
-// unchanged. Bound: four shadow cascades + G-buffer, over three frames in flight.
+// unchanged. Bound: four shadow cascades, six views of one point light and the G-buffer, over
+// three frames in flight.
 // More delayed GPU work is handled by orphaning, never by waiting or growing the ring.
 class TerrainStreamRing {
 public:
-    static constexpr std::size_t kSubmissionsPerFrame = 5;
+    static constexpr std::size_t kSubmissionsPerFrame = 11;
     static constexpr std::size_t kFramesInFlight = 3;
     static constexpr std::size_t kSlotCount = kSubmissionsPerFrame * kFramesInFlight;
     static constexpr std::size_t kMaxCommands = 65536; // live terrain pool allocation bound

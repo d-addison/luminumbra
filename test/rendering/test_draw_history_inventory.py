@@ -56,7 +56,9 @@ FIXED = {
 # In source order, including repeat submissions. The second column names the
 # tagged command or the DrawState alternative selected by a shared encoder.
 PRODUCERS = {
-    "RenderPipeline.cpp": [("draw_shadow_casters", "CasterDraw"), ("submit", "Submission")],
+    "RenderPipeline.cpp": [("draw_shadow_casters", "CasterDraw"), ("submit", "Submission"),
+                           ("draw_creature_casters", "SkinnedCasterDraw"),
+                           ("draw_shadow_casters", "CasterDraw"), ("draw_held_casters", "CasterDraw")],
     "FarLodSystem.cpp": [("draw", "FarRegionDraw"), ("draw", "FarRegionDraw")],
     "FarVolumeGpuBackend.cpp": [("DrawOwnedPooledTile", "FarWorldDrawCommand"),
                                 ("DrawPooledTile", "FarWorldDrawCommand"),

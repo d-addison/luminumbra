@@ -2216,6 +2216,7 @@ RenderPipeline::RenderResourceRegistryStats RenderPipeline::get_resource_registr
     stats.framebuffers += count(m_lighting_pass->lighting_fbo().scene.target);
     stats.framebuffers += count(m_gbuffer_pass->gbuffer().target);
     stats.framebuffers += count(m_shadow_pass->shadow_map().targets.depth_target);
+    stats.framebuffers += count(m_local_shadow_pass.targets().target);
     stats.framebuffers += count(m_ssao_pass->ssao().targets.raw_target);
     stats.framebuffers += count(m_ssao_pass->ssao().targets.blur_target);
     stats.framebuffers += count(m_water_pass->caustics_fbo());
@@ -2228,6 +2229,7 @@ RenderPipeline::RenderResourceRegistryStats RenderPipeline::get_resource_registr
     stats.textures += count(m_gbuffer_pass->gbuffer().material());
     stats.textures += count(m_gbuffer_pass->gbuffer().depth());
     stats.textures += count(m_shadow_pass->shadow_map().targets.depth);
+    stats.textures += count(m_local_shadow_pass.targets().depth);
     stats.textures += count(m_ssao_pass->ssao().targets.raw);
     stats.textures += count(m_ssao_pass->ssao().targets.blur);
     stats.textures += count(m_ssao_pass->ssao().noise);
@@ -2626,7 +2628,8 @@ void RenderPipeline::draw_chunks_mdi(const std::vector<const ChunkCullEntry*>& v
     }
     out_draws = running;
 
-    static_assert(TerrainStreamRing::kSubmissionsPerFrame == ShadowMap::CASCADE_COUNT + 1);
+    static_assert(TerrainStreamRing::kSubmissionsPerFrame ==
+                  ShadowMap::CASCADE_COUNT + Rhi::kLocalShadowFaces + 1);
     m_mdi_stream.submit(m_chunk_geometry_pool,
                         {.commands = m_mdi_command_scratch,
                          .origins = m_mdi_origin_scratch,
@@ -3911,15 +3914,54 @@ void RenderPipeline::execute_stage_shadow(const Camera& camera) {
                                           .forward = camera.Front,
                                           .cascades = shadow_input.light_space_matrices});
         }
-        const Rhi::TerrainStream::PrimitiveScope primitives(m_mdi_stream);
-        const auto shadow_stats = m_shadow_pass->execute(shadow_ctx, shadow_input, caller);
-        for (std::size_t i = 0; i < ShadowMap::CASCADE_COUNT; ++i) {
-            m_last_render_pass_stats.shadow_cascade_visible_chunks[i] =
-                shadow_stats[i].visible_chunks;
-            m_last_render_pass_stats.shadow_cascade_draws[i] += shadow_stats[i].draws;
-            m_last_render_pass_stats.shadow_draws += shadow_stats[i].draws;
-            m_last_render_pass_stats.shadow_indices_drawn += shadow_stats[i].indices;
+        {
+            const Rhi::TerrainStream::PrimitiveScope primitives(m_mdi_stream);
+            const auto shadow_stats = m_shadow_pass->execute(shadow_ctx, shadow_input, caller);
+            for (std::size_t i = 0; i < ShadowMap::CASCADE_COUNT; ++i) {
+                m_last_render_pass_stats.shadow_cascade_visible_chunks[i] =
+                    shadow_stats[i].visible_chunks;
+                m_last_render_pass_stats.shadow_cascade_draws[i] += shadow_stats[i].draws;
+                m_last_render_pass_stats.shadow_draws += shadow_stats[i].draws;
+                m_last_render_pass_stats.shadow_indices_drawn += shadow_stats[i].indices;
+            }
         }
+
+        // The campfire. Its views see the casters that the sun's near cascades use.
+        if (!m_runtime_lighting.local_shadows && m_local_shadow_pass.targets().depth)
+            m_local_shadow_pass.destroy(m_render_registry);
+        LocalShadowInput local;
+        if (m_local_shadow_light >= 0)
+            local.light =
+                &m_point_lights_this_frame[static_cast<std::size_t>(m_local_shadow_light)];
+        local.submit_terrain = make_terrain_submitter();
+        if (shadow_input.creature_casters)
+            local.submit_skinned = [this](const glm::mat4& view, const glm::vec4(&planes)[6]) {
+                return m_gbuffer_pass->draw_creature_casters(view, planes);
+            };
+        const bool props = m_shadow_pass->tree_casters_enabled() && !m_far_world_paired &&
+                           m_frame_prepared.registry;
+        const decltype(GBufferPassInput::static_model_tex) lookup =
+            [this](const std::string& path) {
+                return static_model_tex(path);
+            };
+        if (props || shadow_input.held_items)
+            local.submit_casters = [&](Shader& caster, const glm::vec4(&planes)[6]) {
+                const GBufferPass::ShadowCasterView view{.camera_position = camera.Position,
+                                                         .time_seconds = m_wall_clock_time,
+                                                         .static_model_texture_array =
+                                                             m_scene_textures.model_albedo(),
+                                                         .static_model_tex = lookup,
+                                                         .planes = &planes};
+                if (props)
+                    m_gbuffer_pass->draw_shadow_casters(caster, view);
+                if (shadow_input.held_items)
+                    m_gbuffer_pass->draw_held_casters(caster, view);
+            };
+        const Rhi::TerrainStream::WithoutOcclusion all_chunks(m_mdi_stream);
+        const auto local_stats =
+            m_local_shadow_pass.execute(m_render_registry, *m_shadow_pass, local, caller);
+        m_last_render_pass_stats.shadow_draws += local_stats.draws;
+        m_last_render_pass_stats.shadow_indices_drawn += local_stats.indices;
     }
     end_gpu_pass_timer(GpuTimerPass::Shadow);
     m_cpu_frame_shadow = std::chrono::steady_clock::now(); //
@@ -5524,6 +5566,7 @@ void RenderPipeline::cleanup_gpu_resources() {
     m_lighting_pass->destroy_lighting_fbo(m_render_registry);
     m_gbuffer_pass->destroy_gbuffer(m_render_registry);
     m_shadow_pass->destroy_shadow_map(m_render_registry);
+    m_local_shadow_pass.destroy(m_render_registry);
     m_ssao_pass->destroy_ssao(m_render_registry);
     m_taau_pass->destroy(m_render_registry); // registry-owned output-res history and replay
     destroy_halfres_cloud();                 // render-optimization: reduced-res sky-dome target
