@@ -252,6 +252,8 @@ set(COMMON_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/world/PhysicsOwnerState.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/RockField.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/PlantSites.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/PropKinds.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/PropSites.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/RockSites.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/StructurePlacement.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/TerrainPresetLoader.cpp
@@ -289,6 +291,8 @@ set(COMMON_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/world/GameSessionCombat.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/GameSessionPlay.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/Hearths.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/LooseProps.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/LoosePropsStep.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/BodyNeeds.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/ScriptModule.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/ScriptPackages.cpp

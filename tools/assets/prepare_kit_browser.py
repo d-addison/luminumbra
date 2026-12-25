@@ -1,6 +1,7 @@
 """Compile installed, pinned static kit LODs for the developer browser."""
 
 import argparse
+import copy
 from pathlib import Path
 import shutil
 import subprocess
@@ -177,6 +178,36 @@ def compile_lod(source, expected, processor, processor_digest, cache, morph, pac
                 "finishes": finishes}
 
 
+def fragment_glbs(source):
+    """The id and one GLB per fragment of a fracture GLB, in its own frame, without the rest pose."""
+    document, binary = parse_glb(source)
+    nodes = document["nodes"]
+    root = nodes[document["scenes"][0]["nodes"][0]]
+    for child in root["children"]:
+        node = nodes[child]
+        piece = copy.deepcopy(document)
+        kept = {key: value for key, value in node.items() if key not in ("translation", "rotation")}
+        piece["nodes"] = [dict(root, children=[1]), dict(kept, mesh=0)]
+        piece["scenes"] = [dict(document["scenes"][0], nodes=[0])]
+        piece["meshes"] = [document["meshes"][node["mesh"]]]
+        yield node["name"].removeprefix("frag_"), encode_glb(piece, binary)
+
+
+def compile_fragments(source, expected, processor, processor_digest, cache, pack=None, world=False):
+    """Compile the pieces of a broken prop, each as one LOD of its own."""
+    if file_digest(source) != expected:
+        raise ValueError("kit input changed during compilation")
+    compiled = {}
+    with tempfile.TemporaryDirectory(dir=cache) as work:
+        for name, data in fragment_glbs(source):
+            path = Path(work) / (name + ".glb")
+            path.write_bytes(data)
+            identity = digest(data)
+            receipt = compile_lod(path, identity, processor, processor_digest, cache, False, pack, world)
+            compiled[name] = dict(receipt, source=identity)
+    return compiled
+
+
 def prepare(library, installed, cache, processor, material_library=None, *, world=False):
     pins = parse_json((library / "pins.json").read_bytes())
     bundles = parse_json((library / "bundles.json").read_bytes())
@@ -200,6 +231,12 @@ def prepare(library, installed, cache, processor, material_library=None, *, worl
                     morph = part.get("prop", {}).get("morph", False)
                     compiled[expected] = compile_lod(source / name, expected, processor,
                                                      processor_digest, cache, morph, pack, world)
+            name = part.get("prop", {}).get("fracture")
+            if name:
+                expected = manifest["glbs"][name]
+                # Its own key: the same bytes may also be compiled whole, as a LOD.
+                compiled[expected + "/fragments"] = compile_fragments(
+                    source / name, expected, processor, processor_digest, cache, pack, world)
     if not compiled:
         raise ValueError("No installed kits. Fetch a pinned bundle first.")
     # Publish the index only after every generation is complete.

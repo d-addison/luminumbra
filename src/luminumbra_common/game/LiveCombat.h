@@ -47,11 +47,29 @@ struct CombatTarget {
     std::uint32_t mass_g = 0;
 };
 
+// A loose prop that stands free and that a strike can reach, as an upright box.
+struct CombatProp {
+    std::uint64_t id = 0;
+    std::array<std::int64_t, 3> center_mm{};
+    body::Vec3i half_mm{};
+    std::int32_t yaw = 0;
+    std::uint32_t mass_g = 0;
+};
+
+// The loose props near the arms, and the bodies that carry or drag one.
+struct CombatProps {
+    std::vector<CombatProp> targets; // ascending by id
+    std::vector<std::uint64_t> carriers;
+};
+
 // What the arms may read from the world during one tick. Nothing here is
 // written: the host applies the report after the step was published.
 struct CombatWorld {
     std::function<std::optional<Luminumbra::world::GroundObject>(std::uint64_t)> ground;
     std::span<const CombatTarget> creatures;
+    std::span<const CombatProp> props;
+    // The bodies that carry or drag a loose prop, besides what is in their hand.
+    std::span<const std::uint64_t> carriers;
 };
 
 struct CombatTake {
@@ -67,12 +85,21 @@ struct CombatCarry {
     std::array<std::int32_t, 3> velocity_mm_s{};
 };
 
+// The grab or throw key let go of a loose prop. The host moves the prop.
+struct CombatPropRelease {
+    body::BodyKey owner;
+    bool thrown = false;
+    std::array<std::int64_t, 3> feet_mm{};
+};
+
 // Valid only when the step was published. Takes come before transfers.
 struct CombatReport {
     body::CustodyReport custody;
     std::vector<CombatTake> taken;
     std::vector<CombatCarry> carried;
-    std::vector<body::BodyImpact> impacts; // a creature target has BodyKind::Creature
+    // A creature target has BodyKind::Creature, a loose prop BodyKind::Other.
+    std::vector<body::BodyImpact> impacts;
+    std::vector<CombatPropRelease> prop_releases;
 };
 
 // The strike policy of the live game. A player has no health yet, so nothing
@@ -114,8 +141,10 @@ public:
     }
 
     [[nodiscard]] body::LegalityVerdict Legal(Fighter& fighter, const body::LegalityQuery& query);
-    [[nodiscard]] body::SweepFault
-    Decide(Fighter& fighter, const body::DecideInput& in, body::BodyState& state, body::Decision& d);
+    [[nodiscard]] body::SweepFault Decide(Fighter& fighter,
+                                          const body::DecideInput& in,
+                                          body::BodyState& state,
+                                          body::Decision& d);
     [[nodiscard]] body::SweepFault Posture(Fighter& fighter,
                                            const body::DecideInput& in,
                                            body::BodyState& state,

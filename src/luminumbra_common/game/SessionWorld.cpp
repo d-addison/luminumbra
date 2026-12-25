@@ -9,6 +9,7 @@
 #include "../systems/PhysicsSystem.h"
 #include "../systems/SHIELD_WorldSystem.h"
 #include "../world/Chunk.h"
+#include "../world/LooseProps.h"
 #include "../world/TerrainSpawn.h"
 #include "BipedRoster.h"
 
@@ -211,10 +212,14 @@ bool SessionPlayers::Change(GameSession& session,
     if (avatars.size() != m_roster.entries().size() || !m_roster.Plan(record, change, next))
         return false;
     std::vector<std::pair<std::uint64_t, Vec3>> departed;
+    std::vector<std::uint64_t> gone;
     for (const auto& event : record.events) {
         const auto* entry = m_roster.Find(event.player);
-        if (event.kind == Net::SessionEventKind::Depart && entry && entry->avatar < avatars.size())
+        if (event.kind == Net::SessionEventKind::Depart && entry &&
+            entry->avatar < avatars.size()) {
             departed.emplace_back(event.player, avatars[entry->avatar].position);
+            gone.push_back(entry->body.id);
+        }
     }
     std::vector<World::PlayerAvatar> projected;
     projected.reserve(change.order.size());
@@ -230,6 +235,9 @@ bool SessionPlayers::Change(GameSession& session,
     m_roster = std::move(next);
     for (const auto& [player, position] : departed)
         m_actions.Depart(session, player, position);
+    if (auto* const props = session.Props())
+        for (const auto body : gone)
+            props->Drop(body);
     session.ConfigureOwnerContinuation(
         avatars, static_cast<std::uint32_t>(avatars.size()), false, false);
     return true;

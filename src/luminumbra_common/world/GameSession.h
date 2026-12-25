@@ -127,11 +127,16 @@ namespace luminumbra::sim {
 struct WeatherEventState; //  (): the epoch-schedule POD (WeatherEventSystem.h)
 }
 
+namespace Luminumbra::World {
+struct PropCatalog;
+}
+
 namespace Luminumbra::world {
 
 class DrinkingPlaces;
 class RegionConsumerGate;
 struct Hearth;
+class LooseProps;
 class ThrownItems;
 
 struct OwnerContinuationOptions {
@@ -1254,10 +1259,15 @@ public:
     // Fires, thrown items, and the warmth, wetness and food of players. Every played world has
     // them. Register once, before a world exists; the session owns their state.
     [[nodiscard]] bool RegisterPlayModules(std::string& error);
+    // With the loose props of the installed kits. Without kinds a world has none.
+    [[nodiscard]] bool RegisterPlayModules(std::string& error,
+                                           std::shared_ptr<const World::PropCatalog> prop_kinds);
     // The fires of this world, by ascending id. Empty without the play modules.
     [[nodiscard]] std::span<const Hearth> PlacedHearths() const;
     // What players have thrown and still flies. Null without the play modules.
     [[nodiscard]] ThrownItems* Thrown() const;
+    // The loose props of the world. Null without the play modules.
+    [[nodiscard]] LooseProps* Props() const;
     // Between ticks: places a burning hearth. Its logs fill the bed first and the rest stay
     // beside it. A refusal gives the reason and changes nothing.
     [[nodiscard]] bool PlaceLitHearth(const glm::vec3& position,
@@ -1574,9 +1584,12 @@ private:
     std::vector<CombatEvents> m_combatLog;
     std::uint64_t m_combatSerial = 0;
     [[nodiscard]] std::vector<luminumbra::game::CombatTarget> CombatTargets() const;
-    // The creatures must outlive the result.
+    [[nodiscard]] luminumbra::game::CombatProps PropsForCombat() const;
+    // Both must outlive the result.
     [[nodiscard]] luminumbra::game::CombatWorld
-    CombatScene(const std::vector<luminumbra::game::CombatTarget>& creatures) const;
+    CombatScene(const std::vector<luminumbra::game::CombatTarget>& creatures,
+                const luminumbra::game::CombatProps& props) const;
+    void ApplyToProps(const luminumbra::game::CombatReport& report);
     void ApplyCombat(const luminumbra::game::CombatReport& report, std::uint64_t tick);
     void PutDown(GroundObject object, const body::SweepPose& at);
     void Release(GroundObject object, const body::CustodyEvent& event, const body::BodyKey& owner);

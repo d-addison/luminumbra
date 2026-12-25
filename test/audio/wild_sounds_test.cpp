@@ -154,6 +154,21 @@ TEST(PropIslandSounds, AFallingCrateStrikesTheFloorOnce) {
     EXPECT_TRUE(props.Drags().empty());
 }
 
+TEST(PropIslandSounds, ABoulderSoundsLikeItself) {
+    auto scene = Yard();
+    scene.floor_material_id = "soil";
+    scene.obstacles.emplace_back().material_id = "stone";
+    auto touch = Touch(0, 7, true);
+    for (auto& contact : touch.contacts)
+        contact.first_solid = 1;
+    PropIslandSounds props;
+    std::set<std::string> materials;
+    for (const auto& sound :
+         props.Step(scene, touch, {}, All({0.0f, -4.0f, 0.0f}), All(glm::vec3(0.0f))))
+        materials.insert(std::string(sound.material));
+    EXPECT_EQ(materials, (std::set<std::string>{"stone", "wood"}));
+}
+
 TEST(PropIslandSounds, RestingIsSilentAndDraggingLasts) {
     PropIslandSounds props;
     const auto still = All(glm::vec3(0.0f));

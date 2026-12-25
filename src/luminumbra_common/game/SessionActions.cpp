@@ -10,6 +10,7 @@
 #include "../systems/SHIELD_WorldSystem.h"
 #include "../systems/WildTrees.h"
 #include "../world/GameSession.h"
+#include "../world/LooseProps.h"
 #include "ThrownItems.h"
 
 #include <algorithm>
@@ -78,10 +79,37 @@ struct Actor {
     SessionActions::Player& player;
     const std::vector<luminumbra::foliage::SpeciesTemplate>& species;
     SessionDeed& deed;
+    LooseProps* const props = session.Props();
 
     void Handled(const GroundObject& item) const {
         deed.item = item.id;
         deed.item_type = item.type;
+    }
+
+    PropWalker Hand() const {
+        return {.body = self.body.id, .feet = glm::dvec3(avatars[self.avatar].position)};
+    }
+
+    static Result Answer(PropRefusal refusal) {
+        switch (refusal) {
+            case PropRefusal::None:
+                return Result::Done;
+            case PropRefusal::NothingThere:
+                return Result::NothingThere;
+            case PropRefusal::TooFar:
+                return Result::TooFar;
+            case PropRefusal::TooHeavy:
+                return Result::TooHeavy;
+            case PropRefusal::HandsFull:
+                return Result::HandsFull;
+            case PropRefusal::Taken:
+                return Result::Taken;
+            case PropRefusal::NothingHeld:
+                return Result::NothingHeld;
+            case PropRefusal::Full:
+                break;
+        }
+        return Result::Unavailable;
     }
 
     Result EditGround(bool fill) const {
@@ -141,9 +169,6 @@ struct Actor {
     }
 
     Result PickUp() const {
-        const auto place = FreePlace(player);
-        if (!place)
-            return Result::HandsFull;
         const auto& store = session.GetGroundObjects();
         constexpr auto kReach = static_cast<std::int64_t>(kItemRadius * 1000.0f);
         auto best = kReach * kReach + 1;
@@ -174,6 +199,15 @@ struct Actor {
         }
         for (const auto& key : regions)
             store.for_each_in_region(key, visit);
+        // A prop takes no place among the items. Whichever is nearer to the aim is meant.
+        if (const auto prop = props ? props->NearestTo(glm::dvec3(aim)) : std::nullopt) {
+            const auto away = props->CenterOf(*prop) - glm::dvec3(aim);
+            if (chosen == 0 || glm::dot(away, away) * 1e6 < static_cast<double>(best))
+                return Answer(props->PickUp(Hand(), glm::dvec3(aim)).refusal);
+        }
+        const auto place = FreePlace(player);
+        if (!place)
+            return Result::HandsFull;
         if (chosen == 0)
             return Result::NothingThere;
         player.items[*place] = session.TakeGroundObject(chosen);
@@ -186,6 +220,8 @@ struct Actor {
     }
 
     Result Throw() const {
+        if (props && props->HeldBy(self.body.id))
+            return Answer(props->Release(Hand(), glm::dvec3(aim)).refusal);
         auto& held = player.items[player.in_hand];
         if (!held)
             return Result::NothingHeld;
@@ -406,7 +442,7 @@ bool SessionActions::RestoreSaved(std::string_view bytes) {
         player.harvests = Get<std::uint16_t>(bytes, at);
         player.in_hand = Get<std::uint8_t>(bytes, at);
         if (id <= previous || player.last_sequence == 0 || !KnownSessionAction(kind) ||
-            result > static_cast<std::uint8_t>(Result::Unsupported) || player.seeds > kMaxCount ||
+            result > static_cast<std::uint8_t>(Result::Taken) || player.seeds > kMaxCount ||
             player.harvests > kMaxCount || player.in_hand >= kSessionCarriedItems ||
             Get<std::uint8_t>(bytes, at) != 0)
             return false;

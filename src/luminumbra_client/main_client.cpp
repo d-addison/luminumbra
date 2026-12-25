@@ -41,6 +41,8 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "app/MenuScreens.h"
 #include "app/PlayerChoices.h"
 #include "app/ProcgenPalettes.h"
+#include "app/PropSounds.h"
+#include "app/PropUse.h"
 #include "app/QualificationBake.h"
 #include "app/RegionPanel.h"
 #include "app/RegisterDeveloperWidgets.h"
@@ -137,6 +139,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "luminumbra_common/world/FarLodStore.h"
 #include "luminumbra_common/world/GameSession.h"
 #include "luminumbra_common/world/KnobLayer.h" //  semantic-knob layer + startup invariant
+#include "luminumbra_common/world/LooseProps.h"
 #include "luminumbra_common/world/RockSites.h"
 #include "luminumbra_common/world/ScriptPackages.h"
 #include "luminumbra_common/world/TerrainPresetLoader.h"
@@ -1717,6 +1720,48 @@ static void HearVisitDeeds(Luminumbra::Client::VisitClient& visit,
     }
 }
 
+// Take, set down or let go of the loose prop in front of the player with the use key, and write
+// the prompt for it. `body` is the player's own body. The throw and melee keys belong to that
+// body, which moves props too. `send` asks the simulation, which checks it all. True while the
+// use key means a prop.
+static bool HandlePropVerbs(
+    const PlayerVerbs& verbs,
+    const Luminumbra::world::LooseProps* props,
+    std::uint64_t body,
+    bool at_hearth,
+    const std::function<void(Luminumbra::Client::App::PropVerb, const glm::dvec3&)>& send) {
+    using IA = Luminumbra::Client::InputAction;
+    namespace App = Luminumbra::Client::App;
+    const bool use = verbs.Pressed(IA::Interact, verbs.app.interactions.propUse);
+    const auto* world = verbs.session.GetWorldSystem();
+    if (at_hearth || !props || !world || body == 0)
+        return false;
+    const App::PropGroundHeight ground = [world](double x, double z) {
+        return world->GetTerrainHeightAt(static_cast<float>(x), static_cast<float>(z));
+    };
+    const glm::dvec3 eye(verbs.camera.Position);
+    const glm::dvec3 front(verbs.camera.Front);
+    const auto held = props->HeldBy(body);
+    const auto sight =
+        App::PropInSight(*props, eye, front, App::kPropSightMetres, held ? held->id : 0);
+    verbs.app.hud.game->usePrompt =
+        App::PropPrompt(*props,
+                        held,
+                        sight,
+                        {.take = KeyDisplayLabel(verbs.player.key(IA::Interact)),
+                         .toss = KeyDisplayLabel(verbs.player.key(IA::Throw)),
+                         .strike = KeyDisplayLabel(verbs.player.key(IA::Melee))});
+    if (use && held)
+        send(App::PropVerb::Release, App::PropSetDownAim(*props, held->id, ground, eye, front));
+    else if (use && sight)
+        send(App::PropVerb::PickUp, sight->aim);
+    return held || sight;
+}
+
+static const std::string& FirstOf(const std::string& error, const std::string& other) {
+    return error.empty() ? other : error;
+}
+
 // The same keys in a visited world. Nothing changes here: the host decides, and its answer
 // arrives with a later tick.
 static void HandleVisitVerbs(const PlayerVerbs& verbs,
@@ -1729,6 +1774,16 @@ static void HandleVisitVerbs(const PlayerVerbs& verbs,
     auto& held = verbs.app.interactions;
     CycleFarmSpecies(verbs);
     const bool at_hearth = HandleHearthVerbs(verbs, now, &visit);
+    using Luminumbra::Client::App::PropVerb;
+    const bool at_prop =
+        HandlePropVerbs(verbs,
+                        visit.props(),
+                        visit.body_id(),
+                        at_hearth,
+                        [&](PropVerb verb, const glm::dvec3& aim) {
+                            (void)visit.ActAt(verb == PropVerb::PickUp ? Kind::PickUp : Kind::Throw,
+                                              Luminumbra::Vec3(aim));
+                        });
     const auto& species = hud.game->farmSpecies.all();
     const auto send = [&](Kind kind) {
         std::string planted;
@@ -1756,7 +1811,7 @@ static void HandleVisitVerbs(const PlayerVerbs& verbs,
                                                               verbs.camera.Front,
                                                               {},
                                                               nullptr);
-        const auto used = aimed ? UsePlant(verbs, aimed->aim, at_hearth) : std::nullopt;
+        const auto used = aimed ? UsePlant(verbs, aimed->aim, at_hearth || at_prop) : std::nullopt;
         if (used)
             send(*used == PlantVerb::Water  ? Kind::Water
                  : *used == PlantVerb::Feed ? Kind::Fertilize
@@ -1779,7 +1834,9 @@ static void HandleVisitVerbs(const PlayerVerbs& verbs,
     const auto carries = [](const auto& item) {
         return item.has_value();
     };
-    if (carried && !verbs.player.HoldsItem() && std::ranges::any_of(carried->items, carries)) {
+    const bool has_prop = visit.props() && visit.props()->HeldBy(visit.body_id());
+    if (carried && !has_prop && !verbs.player.HoldsItem() &&
+        std::ranges::any_of(carried->items, carries)) {
         ask(IA::Throw, held.visitThrow, Kind::Throw);
         ask(IA::Reload, held.visitEquip, Kind::Equip);
     }
@@ -1823,7 +1880,23 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
         HandleVisitVerbs(verbs, *visit, ui, frame_seconds);
         return;
     }
-    HandleFarmingVerbs(verbs, g_procgen, HandleHearthVerbs(verbs, frame_seconds, nullptr));
+    const bool at_hearth = HandleHearthVerbs(verbs, frame_seconds, nullptr);
+    using Luminumbra::Client::App::PropVerb;
+    const bool at_prop =
+        HandlePropVerbs(verbs,
+                        gameSession->Props(),
+                        Luminumbra::Client::App::LoneAvatar(*gameSession),
+                        at_hearth,
+                        [&](PropVerb verb, const glm::dvec3& aim) {
+                            const auto result = gameSession->SubmitCommand(
+                                Luminumbra::Client::App::PropCommand(verb, aim),
+                                {Luminumbra::Commands::EntryPoint::Shortcut,
+                                 Luminumbra::Commands::Authority::Authoritative});
+                            if (result.status != Luminumbra::Commands::Status::Queued &&
+                                result.status != Luminumbra::Commands::Status::Ok)
+                                LUMINUMBRA_CORE_WARN("Prop: {}", result.message);
+                        });
+    HandleFarmingVerbs(verbs, g_procgen, at_hearth || at_prop);
     if (gameSession->GetWorldSystem())
         HandleTerraformVerbs(verbs);
 }
@@ -2900,6 +2973,8 @@ int main(int argc, char* argv[]) {
     Luminumbra::JobSystem jobSystem;
     // The session calls into the packages until it ends, so they are destroyed after it.
     Luminumbra::world::ScriptPackages script_packages;
+    Luminumbra::Client::App::PropSounds prop_sounds;
+    std::string prop_error; // a damaged prop kit blocks world entry
     if (!g_app.components.Register(g_app.hud.game->hearthLooks.Presentation()))
         LUMINUMBRA_CORE_ERROR("The hearths have no light: another adapter already draws them");
     if (!g_app.components.Register(g_app.hud.game->wildfireLooks.Presentation()))
@@ -3102,9 +3177,15 @@ int main(int argc, char* argv[]) {
                                                g_app.capture.timelapse_frames == 0);
         // g_systemConfig already holds the game's configuration layer.
         game_package.config.clear();
+        Luminumbra::World::PropKinds prop_kinds;
+        try {
+            prop_kinds = Luminumbra::World::InstalledPropKinds(root_path_str);
+        } catch (const std::exception& error) {
+            prop_error = error.what();
+        }
         if (std::string package_error;
             !gameSession->SetGamePackage(game_package, package_error) ||
-            !gameSession->RegisterPlayModules(package_error) ||
+            !gameSession->RegisterPlayModules(package_error, std::move(prop_kinds)) ||
             !Luminumbra::world::LoadScriptPackages(
                 *gameSession, path_options.packages, script_packages, package_error)) {
             return refuse_verdict_run(package_error);
@@ -3364,7 +3445,7 @@ int main(int argc, char* argv[]) {
         // A damaged kit blocks world entry with its message, like a damaged required pack.
         if (const auto refusal = g_app.kits.Load(root_dir, &InstalledKitPacks);
             game_asset_startup_error.empty())
-            game_asset_startup_error = refusal;
+            game_asset_startup_error = FirstOf(refusal, prop_error);
         if (auto& trees = g_app.kits.Content().trees) {
             renderPipeline.set_canopy_variants(
                 trees->kit, trees->anchor, std::move(trees->variants));
@@ -3613,6 +3694,7 @@ int main(int argc, char* argv[]) {
         ImGui::DestroyContext();
     };
     factory.release_session = [&] {
+        prop_sounds.Attach(nullptr);
         gameSession.reset();
         jobSystem.shutdown();
     };
@@ -3890,6 +3972,8 @@ int main(int argc, char* argv[]) {
         g_app.worldDressing = {};
         g_app.foragers = {};
         g_app.kits.ResetWorld();
+        g_app.propDraws.Clear();
+        prop_sounds.Attach(nullptr);
         renderPipeline.set_authored_static_draws({});
         trace_events = {};
         renderPipeline.UpdateGroundTraces(trace_events.mirror);
@@ -6213,6 +6297,8 @@ int main(int argc, char* argv[]) {
         together->DropBody();
         together->others.Forget();
         together->items.Forget();
+        g_app.propDraws.Clear();
+        prop_sounds.Attach(nullptr);
         trace_events = {};
         renderPipeline.UpdateGroundTraces(trace_events.mirror);
         g_app.hud.game->visitedAnts.Leave();
@@ -6868,7 +6954,8 @@ int main(int argc, char* argv[]) {
                 g_app.audio.caves.drawn = false;
             }
             if (currentState == GameState::IN_GAME && gameSession && g_localPlayer) {
-                for (auto& sound : hands.Update(*gameSession, g_localPlayer->Profile(), kitGround, deltaTime))
+                for (auto& sound :
+                     hands.Update(*gameSession, g_localPlayer->Profile(), kitGround, deltaTime))
                     g_app.audio.world.handed.push_back(std::move(sound));
                 showHeld();
             } else if (!gameSession) {
@@ -6904,6 +6991,23 @@ int main(int argc, char* argv[]) {
         if (currentState == GameState::IN_GAME)
             g_app.audio.world.fires =
                 Luminumbra::Client::App::HearthFires(gameSession->PlacedHearths());
+        // The loose props of the world on screen, which can be somebody else's.
+        auto* const shown_props = gameSession ? gameSession->Props() : nullptr;
+        const bool props_heard = currentState == GameState::IN_GAME && shown_props;
+        if (props_heard)
+            prop_sounds.Attach(
+                shown_props,
+                audioManager ? audioManager->PhysicalMaterials() : nullptr,
+                [&](const glm::dvec3& at) -> std::string_view {
+                    const auto* const ground = gameSession->GetWorldSystem();
+                    if (!ground)
+                        return {};
+                    const float x = static_cast<float>(at.x), z = static_cast<float>(at.z);
+                    return Luminumbra::Client::Audio::GroundMaterialId(
+                        ground->SurfaceVertexMaterial(x, z, ground->GetTerrainHeightAt(x, z)));
+                });
+        prop_sounds.Play(
+            props_heard && !g_app.hud.paused, g_app.audio.world.handed, g_app.audio.props);
 
         // Frame audio — 3D listener, player footsteps, and the living-world
         // rain/creature-call region (app/FrameAudio.cpp).
@@ -8658,6 +8762,14 @@ int main(int argc, char* argv[]) {
                         // The ticks and the camera moved since the frame began.
                         if (g_localPlayer)
                             showHeld();
+                        if (shown_props) {
+                            g_app.propDraws.Frame(*shown_props,
+                                                  g_app.kits.Content().props,
+                                                  g_camera->Position,
+                                                  gameSession->GetSimulationTickCount(),
+                                                  deltaTime);
+                            cave = g_app.propDraws.AddTo(std::move(cave));
+                        }
                         const bool shown = kitBrowser.Submit(
                             renderPipeline,
                             *g_camera,

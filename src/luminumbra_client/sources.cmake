@@ -37,6 +37,8 @@ set(CLIENT_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/app/PlaceMotes.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/HeldDraws.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/PlaceNotice.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/PropDraws.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/PropSounds.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/BodyKit.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/BodyTuning.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/WorldContentKit.cpp
@@ -301,6 +303,7 @@ set(CLIENT_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/app/WildfireLook.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/InputCallbacks.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/HandsPresentation.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/PropUse.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/PlayerChoices.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/LocalBodySession.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/BoxFigure.cpp

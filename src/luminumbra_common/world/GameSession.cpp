@@ -6692,7 +6692,13 @@ bool GameSession::AdmitBodySpawnAt(body::ContinuationPlan plan,
         error = "The ground at the body spawn is not readable.";
         return false;
     }
-    plan.geometry.assign(scene.view().begin(), scene.view().end());
+    // Heavy props are published anew in every tick, so between ticks they can differ between
+    // players. They make way for a body that stands in them.
+    std::ranges::copy_if(
+        scene.view(), std::back_inserter(plan.geometry), [](const auto& candidate) {
+            const auto& id = candidate.target.geometry;
+            return id.kind != body::GeometryKind::SolidFace || id.primary != body::kPropProvider;
+        });
     plan.live_scene = true;
     for (int step = 0; step <= kLiftSteps; ++step) {
         const Vec3 lift(0.0f, static_cast<float>(step * kLiftStepMm) / 1000.0f, 0.0f);
@@ -6821,7 +6827,7 @@ GameSession::ForecastBody(const body::BodyKey& key, std::span<const body::BodyIn
         command.tick = tick;
         medium.tick = label.tick = tick;
         medium.content_hash = body::HashMedium(medium);
-        bipeds.Enter(CombatScene({}));
+        bipeds.Enter(CombatScene({}, {}));
         if (entry.ledger.Admit(command).status != body::AdmitStatus::Accepted ||
             !bipeds.Add(
                 entry, participant->biped, participant->load, medium, label, token, gather)) {
@@ -6913,8 +6919,9 @@ void GameSession::StepReadyBodies(std::uint64_t tick,
     static const body::MediumView kNoMedium{};
     const auto* medium = BodyMediumView();
     const auto creatures = CombatTargets();
+    const auto props = PropsForCombat();
     if (m_bipeds)
-        m_bipeds->Enter(CombatScene(creatures));
+        m_bipeds->Enter(CombatScene(creatures, props));
     std::erase_if(eligible, [&](const body::BodyKey& key) {
         const auto* participant = FindBodyParticipant(key);
         if (!participant->biped) {

@@ -3,6 +3,7 @@
 #include "luminumbra_common/game/ThrownItems.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/GameSession.h"
+#include "luminumbra_common/world/LooseProps.h"
 #include "rendering/Camera.h"
 
 #include <algorithm>
@@ -21,6 +22,7 @@ constexpr float kBeside = 0.30f;
 constexpr float kBelow = 0.30f;
 // A world that catches up runs through its past, which nobody needs to hear.
 constexpr std::uint64_t kRecentTicks = 30;
+constexpr float kPropThrowMps = 9.0f; // most props; heavy ones fly slower
 
 // How far a strike has brought the hand across: -1 fully drawn back, +1 at its end, 0 at rest.
 float Across(const body::MeleeState& melee) {
@@ -192,6 +194,13 @@ void HandsPresentation::Hear(world::GameSession& session,
                     object.parent = take.owner;
         add(m_custody.Step(tick, report.custody, hands, material));
 
+        for (const auto& release : report.prop_releases)
+            if (release.thrown)
+                out.push_back(Audio::PropThrowSound(release.owner,
+                                                    tick,
+                                                    glm::vec3(Metres(release.feet_mm)) +
+                                                        glm::vec3(0.0f, 1.2f, 0.0f),
+                                                    kPropThrowMps));
         for (const auto& impact : report.impacts) {
             Audio::ImpactMaterials materials;
             for (const auto& carry : report.carried)
@@ -206,6 +215,11 @@ void HandsPresentation::Hear(world::GameSession& session,
                 materials.target = Audio::GroundMaterialId(world->SurfaceVertexMaterial(
                     at.x, at.z, world->GetTerrainHeightAt(at.x, at.z)));
             }
+            const auto* const props = session.Props();
+            if (props && impact.id.target.kind == body::BodyKind::Other)
+                if (const auto prop = props->Find(impact.id.target.id))
+                    if (const auto* const kind = props->Kinds()->Find(prop->kind))
+                        materials.target = kind->material_id;
             add(Audio::ImpactSounds(impact, materials));
         }
     }

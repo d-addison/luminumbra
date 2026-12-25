@@ -17,6 +17,7 @@
 #include "app/GaitRig.h"
 #include "app/PlaceMotes.h"
 #include "app/PlaceNotice.h"
+#include "app/PropDraws.h"
 #include "app/VisitedAnimals.h"
 #include "app/WildlifeContacts.h"
 #include "app/WildlifeLibrary.h"
@@ -389,6 +390,8 @@ struct InteractionEdgeState {
     bool farmCycleSpecies = false;
     bool terraformDig = false;
     bool terraformFill = false;
+    // Loose props everywhere.
+    bool propUse = false;
     // Only while visiting a world.
     bool visitThrow = false;
     bool visitEquip = false;
@@ -464,6 +467,7 @@ struct ClientAppContext {
     Luminumbra::Rendering::EffectAnchorSet effectAnchors;
     PlaceMotes placeMotes;
     PlaceNotice placeNotice;
+    PropDraws propDraws;
     FoliageRenderState foliage;
     Luminumbra::Client::App::WorldKits kits;
     InteractionEdgeState interactions;

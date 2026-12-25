@@ -9,10 +9,14 @@
 #include "../core/Log.h"
 #include "../game/BipedRoster.h"
 #include "../game/ThrownItems.h"
+#include "../systems/SHIELD_WorldSystem.h"
+#include "LooseProps.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -22,6 +26,7 @@ namespace {
 namespace Comp = Luminumbra::Components;
 
 constexpr double kCreatureRangeM = 4.0;
+constexpr double kPropRangeM = 4.0;
 constexpr double kCreatureHeightMm = 900.0;
 constexpr double kCreatureRadiusMm = 350.0;
 constexpr double kCreatureMassG = 40000.0;
@@ -36,6 +41,31 @@ std::uint64_t CreatureId(const entt::registry& registry, entt::entity entity) {
 
 std::int64_t Millimetres(double metres) {
     return std::llround(metres * 1000.0);
+}
+
+glm::dvec3 Metres(const std::array<std::int64_t, 3>& mm) {
+    return glm::dvec3(mm[0], mm[1], mm[2]) / 1000.0;
+}
+
+// Where a prop goes that a body lets go of: well ahead of the eyes, or to its feet.
+glm::dvec3
+PropAim(const body::BodyState& state, bool thrown, const Systems::SHIELD_WorldSystem* terrain) {
+    constexpr double kOne = body::kQ30One;
+    constexpr double kEyeM = 1.6, kThrowM = 6.0, kSetDownM = 1.2;
+    const auto yaw = body::RotationOf(state.yaw);
+    const auto pitch = body::RotationOf(state.pitch);
+    const double level = thrown ? kThrowM * (pitch.c / kOne) : kSetDownM;
+    auto aim = Metres(state.position_mm);
+    aim.x += level * (yaw.s / kOne);
+    aim.z += level * (yaw.c / kOne);
+    if (thrown)
+        aim.y += kEyeM + kThrowM * (pitch.s / kOne);
+    if (terrain) {
+        const double ground =
+            terrain->GetTerrainHeightAt(static_cast<float>(aim.x), static_cast<float>(aim.z));
+        aim.y = thrown ? std::max(aim.y, ground) : ground;
+    }
+    return aim;
 }
 } // namespace
 
@@ -76,8 +106,44 @@ std::vector<luminumbra::game::CombatTarget> GameSession::CombatTargets() const {
     return out;
 }
 
+luminumbra::game::CombatProps GameSession::PropsForCombat() const {
+    luminumbra::game::CombatProps out;
+    const auto* const props = Props();
+    if (!props)
+        return out;
+    std::map<std::uint64_t, luminumbra::game::CombatProp> near;
+    for (const auto& participant : m_bodyParticipants) {
+        const auto* entry = m_bodyRoster.Find(participant.key);
+        if (!entry || !participant.biped || !participant.biped->arms)
+            continue;
+        if (props->HeldBy(participant.key.id))
+            out.carriers.push_back(participant.key.id);
+        for (const auto& box :
+             props->Boxes(Metres(entry->ledger.state().position_mm), kPropRangeM)) {
+            const auto& solid = box.solid;
+            luminumbra::game::CombatProp target;
+            target.id = box.id;
+            target.center_mm = {Millimetres(solid.center.x),
+                                Millimetres(solid.center.y),
+                                Millimetres(solid.center.z)};
+            const auto half = [](float metres) {
+                return std::max<std::int64_t>(Millimetres(metres), 1);
+            };
+            target.half_mm = {
+                half(solid.half_extents.x), half(solid.half_extents.y), half(solid.half_extents.z)};
+            target.yaw = body::RadiansToYaw(solid.yaw);
+            target.mass_g = static_cast<std::uint32_t>(Millimetres(box.kilograms));
+            near.emplace(box.id, target);
+        }
+    }
+    for (const auto& [id, target] : near)
+        out.targets.push_back(target);
+    return out;
+}
+
 luminumbra::game::CombatWorld
-GameSession::CombatScene(const std::vector<luminumbra::game::CombatTarget>& creatures) const {
+GameSession::CombatScene(const std::vector<luminumbra::game::CombatTarget>& creatures,
+                         const luminumbra::game::CombatProps& props) const {
     luminumbra::game::CombatWorld world;
     // A world without active regions could not give the item back.
     if (m_activeRegionsEnabled)
@@ -86,6 +152,8 @@ GameSession::CombatScene(const std::vector<luminumbra::game::CombatTarget>& crea
             return found ? std::optional(*found) : std::nullopt;
         };
     world.creatures = creatures;
+    world.props = props.targets;
+    world.carriers = props.carriers;
     return world;
 }
 
@@ -112,9 +180,36 @@ void GameSession::Release(GroundObject object,
     PutDown(object, event.destination);
 }
 
+void GameSession::ApplyToProps(const luminumbra::game::CombatReport& report) {
+    auto* const props = Props();
+    if (!props)
+        return;
+    const auto hand = [&](const body::BodyKey& owner) -> std::optional<PropWalker> {
+        const auto* entry = m_bodyRoster.Find(owner);
+        if (!entry)
+            return std::nullopt;
+        return PropWalker{.body = owner.id, .feet = Metres(entry->ledger.state().position_mm)};
+    };
+    for (const auto& release : report.prop_releases)
+        if (const auto walker = hand(release.owner))
+            (void)props->Release(*walker,
+                                 PropAim(m_bodyRoster.Find(release.owner)->ledger.state(),
+                                         release.thrown,
+                                         m_worldSystem.get()));
+    for (const auto& impact : report.impacts) {
+        const auto& target = impact.id.target;
+        const auto prop =
+            target.kind == body::BodyKind::Other ? props->Find(target.id) : std::nullopt;
+        const auto walker = hand(impact.id.action.key);
+        if (prop && walker)
+            (void)props->Strike(*walker, props->CenterOf(*prop));
+    }
+}
+
 void GameSession::ApplyCombat(const luminumbra::game::CombatReport& report, std::uint64_t tick) {
     m_bodyCombat = report;
-    if (!report.taken.empty() || !report.custody.transfers.empty() || !report.impacts.empty()) {
+    if (!report.taken.empty() || !report.custody.transfers.empty() || !report.impacts.empty() ||
+        !report.prop_releases.empty()) {
         constexpr std::size_t kLoggedTicks = 64;
         if (m_combatLog.size() == kLoggedTicks)
             m_combatLog.erase(m_combatLog.begin());
@@ -154,6 +249,7 @@ void GameSession::ApplyCombat(const luminumbra::game::CombatReport& report, std:
     std::ranges::sort(m_bodyCustody, [](const auto& a, const auto& b) {
         return body::CompareKeys(a.object.key, b.object.key) < 0;
     });
+    ApplyToProps(report);
     for (const auto& impact : report.impacts) {
         const auto& target = impact.id.target;
         if (target.kind != body::BodyKind::Creature)

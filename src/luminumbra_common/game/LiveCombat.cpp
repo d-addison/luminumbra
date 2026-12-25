@@ -330,6 +330,15 @@ LegalityVerdict LiveCombat::Handle(Fighter& a, const BodyEdge& edge) {
         return a.Refuse(CustodyReason::InvalidAction);
     auto& hands = a.hands;
     if (edge.verb_namespace == verbs::kHandling) {
+        // The prop comes first: it fills both arms.
+        if (std::ranges::find(m_world.carriers, a.key.id) != m_world.carriers.end()) {
+            if (std::ranges::find(m_report.prop_releases, a.key, &CombatPropRelease::owner) !=
+                m_report.prop_releases.end())
+                return a.Refuse(CustodyReason::HandsBusy);
+            m_report.prop_releases.push_back(
+                {a.key, edge.verb == verbs::kThrow, a.entry.ledger.state().position_mm});
+            return LegalityVerdict::Start();
+        }
         if (edge.verb == verbs::kGrab)
             return Claim(a, edge);
         if (!a.holding() || (edge.target && *edge.target != hands.object))
@@ -548,6 +557,43 @@ RoleVolume Standing(const CombatTarget& target) {
     c.q.y = std::max<std::int64_t>(c.p.y, target.height_mm - c.radius);
     return out;
 }
+
+RoleVolume Standing(const CombatProp& prop) {
+    RoleVolume out;
+    out.layer = ContactLayer::Hurt;
+    auto& c = out.shape;
+    c.kind = c.target.kind = CandidateKind::Box;
+    c.priority = Obstruction::Body;
+    c.target.body = {BodyKind::Other, prop.id, 1};
+    c.origin_mm = prop.center_mm;
+    c.half_mm = prop.half_mm;
+    c.yaw = prop.yaw;
+    return out;
+}
+
+// A swing goes level at the height of the hand. The arm reaches down to what stands lower on
+// the same ground, so its volume counts up to that height.
+RoleVolume Reached(RoleVolume low, std::int64_t feet_mm, std::int64_t hand_mm) {
+    auto& c = low.shape;
+    const bool box = c.kind == CandidateKind::Box;
+    const auto top = c.origin_mm[1] + (box ? c.half_mm.y : c.q.y + c.radius);
+    if (top >= hand_mm || top <= feet_mm)
+        return low;
+    if (box) {
+        const auto bottom = c.origin_mm[1] - c.half_mm.y;
+        c.half_mm.y = (hand_mm - bottom + 1) / 2;
+        c.origin_mm[1] = bottom + c.half_mm.y;
+    } else {
+        c.q.y = hand_mm - c.origin_mm[1];
+    }
+    return low;
+}
+
+// A heavy prop stops bodies with a solid of its own. A strike meets the prop itself.
+bool BelongsToProp(const SweepCandidate& c) {
+    const auto& id = c.target.geometry;
+    return id.kind == GeometryKind::SolidFace && id.primary == kPropProvider;
+}
 } // namespace
 
 void LiveCombat::Trace(Fighter& a, std::vector<RoleContact>& all) const {
@@ -569,7 +615,7 @@ void LiveCombat::Trace(Fighter& a, std::vector<RoleContact>& all) const {
             near.emplace_back(gap, volume);
     };
     for (const auto& obstacle : a.actions.frozen.view())
-        if (Solid(obstacle))
+        if (Solid(obstacle) && !BelongsToProp(obstacle))
             add({obstacle});
     for (const auto& other : m_fighters) {
         if (other.get() == &a || !other->body)
@@ -591,8 +637,12 @@ void LiveCombat::Trace(Fighter& a, std::vector<RoleContact>& all) const {
             add(volume);
         }
     }
+    const auto feet = a.body->end.position_mm[1];
+    const auto hand = end.position_mm[1];
     for (const auto& creature : m_world.creatures)
-        add(Standing(creature));
+        add(Reached(Standing(creature), feet, hand));
+    for (const auto& prop : m_world.props)
+        add(Reached(Standing(prop), feet, hand));
     std::sort(near.begin(), near.end(), [](const auto& x, const auto& y) {
         if (x.first != y.first)
             return x.first < y.first;
@@ -641,8 +691,11 @@ void LiveCombat::Resolve(std::span<const RoleContact> contacts) {
                 defense = target->clock.state.Defend(melee.sector);
         } else if (!world) {
             for (const auto& creature : m_world.creatures)
-                if (creature.id == key.id)
+                if (key.kind == BodyKind::Creature && creature.id == key.id)
                     mass = std::max<std::uint32_t>(creature.mass_g, 1);
+            for (const auto& prop : m_world.props)
+                if (key.kind == BodyKind::Other && prop.id == key.id)
+                    mass = std::max<std::uint32_t>(prop.mass_g, 1);
         }
         BodyImpact event;
         if (!m_effects.Evaluate(
@@ -670,7 +723,7 @@ void LiveCombat::Resolve(std::span<const RoleContact> contacts) {
                 source.clock.state.Stop();
             source.body->pending.push_back({event.tick, event.id.target, event.recoil_mm_s});
         } else if (!target) {
-            // A creature has no slot in the strike's own hit list. The first
+            // A creature or a prop has no slot in the strike's own hit list. The first
             // contact ends the swing, so one swing never hits it twice.
             source.clock.state.Stop();
         }

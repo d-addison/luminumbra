@@ -1,5 +1,5 @@
 """Stage a small installed kit pack: ground cover, one silent tree, rocks with every finish,
-and the shells of ruins and cairns.
+the shells of ruins and cairns, and a loose prop that breaks.
 
 All geometry and colour comes from this file. The result is a whole game root:
 config/game-asset-packs.json pins game-assets/kits/fixture/1.0.0 file by file.
@@ -14,9 +14,11 @@ import zlib
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(ROOT / "tools/assets"), str(ROOT / "tools/blender"),
-                str(Path(__file__).resolve().parent)]
+                str(Path(__file__).resolve().parent),
+                str(Path(__file__).resolve().parents[1] / "fracture")]
 import prepare_kit_browser as browser
 import make_canopy
+import make_fracture_fixture
 import make_matlib_seed
 from fixtures.make_fixtures import GlbBuilder, make_document
 from luminumbra_author.contracts import canonical, digest, parse_json
@@ -119,10 +121,13 @@ def matte(name, color, **extra):
                                           metallicFactor=0), **extra)
 
 
-def install(pack, key, manifest, glbs):
+def install(pack, key, manifest, glbs, sidecars=None):
     """The same layout as tools/assets/parts_library.py fetch, for a local archive."""
     manifest = dict(manifest, glbs={name: digest(data) for name, data in glbs.items()})
     files = dict(glbs)
+    if sidecars:
+        manifest["fracture_sidecars"] = {name: digest(data) for name, data in sidecars.items()}
+        files.update(sidecars)
     files["manifest.json"] = canonical(manifest)
     members = {name: dict(size=len(data), sha256=digest(data)) for name, data in files.items()}
     archive = digest(canonical(members))
@@ -246,6 +251,30 @@ def structures():
     return manifest, glbs, pieces
 
 
+def props():
+    """A slab that breaks into the four break-stage blocks of the synthetic wall."""
+    template = parse_json(Path(__file__).with_name("prop_kit.json").read_bytes())["parts"][0]["prop"]
+    low, high = (-.9, 0, -.1), (.9, 1, .1)
+    glbs, lods = {}, []
+    for level, splits in enumerate((6, 1)):
+        file = f"slab_{level}.glb"
+        glbs[file] = glb([crate(low, high, splits)], [matte("stone", (.40, .36, .30))])
+        lods.append(dict(level=level, glb=file, max_deviation_m=.001 * (level + 1)))
+    document, binary, sidecar = make_fracture_fixture.build()
+    document["materials"] = [matte("stone", (.40, .36, .30))]
+    for primitive in document["meshes"][0]["primitives"]:
+        primitive["material"] = 0
+    glbs["slab_pieces.glb"] = encode_glb(document, binary)
+    sidecar["glb_sha256"] = digest(glbs["slab_pieces.glb"])
+    prop = {key: template[key] for key in ("bench_frame", "item_origin", "footprint",
+                                           "contact_centroid", "support_normal")}
+    prop.update(mass_g=20000, material_id="stone", sockets=[], fracture="slab_pieces.glb",
+                proxies=[dict(shape="box", center=[0, .5, 0], half_extents=[.9, .5, .1])])
+    manifest = dict(schema="luminumbra.asset_kit.v2", kit_id="fixture_props", material_version=1,
+                    acoustic_version=1, parts=[dict(id="slab", kind="prop", lods=lods, prop=prop)])
+    return manifest, glbs, {"slab_pieces.fracture.json": canonical(sidecar)}
+
+
 # Kit trees wear the engine's leaf cutout, and startup compares the silhouette with
 # views.alpha. The solid crown stays on the main stem of the generated leaf spray, which has no
 # holes. generated_trees_test checks this patch.
@@ -321,6 +350,7 @@ def stage(root, processor):
                                   "rocks-v1": (rock_manifest, rock_glbs),
                                   "structures-v1": (structure_manifest, structure_glbs)}.items():
         pins[key], bundles[key] = install(pack, key, manifest, glbs)
+    pins["props-v1"], bundles["props-v1"] = install(pack, "props-v1", *props())
     (pack / "library/pins.json").write_bytes(canonical(pins))
     (pack / "library/bundles.json").write_bytes(canonical(bundles))
     browser.prepare(pack / "library", pack / "installed", pack / "cache", processor,

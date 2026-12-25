@@ -41,6 +41,7 @@
 #include "luminumbra_common/world/AuthorityBootDescriptor.h"
 #include "luminumbra_common/world/GameSession.h"
 #include "luminumbra_common/world/PlayerAvatar.h"
+#include "luminumbra_common/world/PropKinds.h"
 #include "luminumbra_common/world/ScriptPackages.h"
 
 namespace luminumbra::game {
@@ -536,7 +537,6 @@ public:
     world::GameSession* Session() {
         return m_session.get();
     }
-
     //  the deterministic player avatars spawned at boot (empty when
     // avatar_count == 0). Read-only view for tests/telemetry.
     const std::vector<World::PlayerAvatar>& Avatars() const {
@@ -672,6 +672,7 @@ private:
     std::shared_ptr<SessionParts> m_parts;
     // m_session calls into the packages until it is destroyed.
     world::ScriptPackages m_packages;
+    World::PropKinds m_propKinds;
     std::unique_ptr<world::GameSession> m_session;
     const Net::SessionTickRecord* m_sessionRecord = nullptr;
     bool m_sessionRecordApplied = false;

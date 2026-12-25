@@ -12,6 +12,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -34,6 +35,7 @@ struct DiscoveryIdentity;
 namespace world {
 class GameSession;
 enum class HearthAction : std::uint8_t;
+class LooseProps;
 } // namespace world
 } // namespace Luminumbra
 
@@ -92,6 +94,12 @@ public:
              const Vec3& eye,
              const Vec3& front,
              std::string_view species = {});
+    // The same for a place that the caller picked: a loose prop, or where one goes.
+    bool ActAt(world::SessionActionKind kind, const Vec3& aim);
+    // The loose props of the visited world and the id of the player's body there. Null and
+    // zero until the world has arrived.
+    [[nodiscard]] world::LooseProps* props() const;
+    [[nodiscard]] std::uint64_t body_id() const;
     struct Answer {
         world::SessionActionKind kind{};
         world::SessionActionResult result{};
@@ -121,6 +129,7 @@ public:
 private:
     struct State;
     std::unique_ptr<State> m_state;
+    std::deque<Vec3> m_prop_aims; // of ActAt, until their answers arrive
     bool m_link_lost = false;
     std::chrono::steady_clock::time_point m_say_again{};
 };
