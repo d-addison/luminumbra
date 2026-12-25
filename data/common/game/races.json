@@ -1,0 +1,17 @@
+{
+  "schema": "luminumbra.race_bodies.v1",
+  "races": {
+    "lowhead": {
+      "note": "Each race has its own view height. The capsule, stride and speeds stay the shared body so that every player moves under the same rules and the saved spawn anchor keeps its meaning.",
+      "eye_height_mm": 1500,
+      "view_forward_mm": 100,
+      "body_height_mm": 1620
+    },
+    "dipsnout": {
+      "note": "Same shared capsule, stride and speeds as every race.",
+      "eye_height_mm": 1620,
+      "view_forward_mm": 90,
+      "body_height_mm": 1850
+    }
+  }
+}

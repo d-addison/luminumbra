@@ -32,6 +32,7 @@ set(LUMINUMBRA_RUNTIME_DATA_MANIFEST
     "common/foliage/scatter_set.json"
     "common/foliage/species/annual.json"
     "common/foliage/species/perennial.json"
+    "common/game/races.json"
     "common/game/systems.json"
     "common/items/items.json"
     "common/materials.json"

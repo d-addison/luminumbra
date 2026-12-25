@@ -54,9 +54,11 @@ struct Regions {
 
 class PlayedWorld {
 public:
-    explicit PlayedWorld(LocalBodySession::Mode mode = LocalBodySession::Mode::Live,
-                         float height = 0.5f,
-                         const Regions& regions = {}) {
+    explicit PlayedWorld(
+        LocalBodySession::Mode mode = LocalBodySession::Mode::Live,
+        float height = 0.5f,
+        const Regions& regions = {},
+        const luminumbra::game::RaceBody& race = luminumbra::game::DefaultRaceBody()) {
         jobs_.startup(1);
         session_ = std::make_unique<Luminumbra::world::GameSession>();
         session_->SetRootPath(root_.root_string());
@@ -76,7 +78,7 @@ public:
             spawn.x, session_->GetWorldSystem()->GetTerrainHeightAt(spawn.x, spawn.z), spawn.z);
         camera_ = std::make_unique<Camera>(
             client::Player::SavedSpawnAnchorForFeet(ground + glm::vec3(0, height, 0)));
-        player_ = LocalBodySession::Create(*session_, *camera_, std::nullopt, mode, error);
+        player_ = LocalBodySession::Create(*session_, *camera_, std::nullopt, mode, error, race);
         EXPECT_NE(player_, nullptr) << error;
         if (player_) {
             player_->Host().ApplyKeyBindings(config_);
@@ -160,6 +162,24 @@ TEST(BodyHostCutover, Production) {
     world.player().reset();
     EXPECT_TRUE(world.session().BodyRoster().empty());
     world.Tick();
+}
+
+// Each race has its own view height. Where the player is saved does not depend on it.
+TEST(BodyHostCutover, EachRaceHasItsOwnViewHeight) {
+    luminumbra::game::RaceBody lowhead;
+    lowhead.id = "lowhead";
+    lowhead.eye_height_mm = 1500;
+    lowhead.view_forward_mm = 100;
+    PlayedWorld world(LocalBodySession::Mode::Live, 0.5f, {}, lowhead);
+    ASSERT_NE(world.player(), nullptr);
+    world.Tick(60);
+    world.player()->Present(1.0f / 60.0f);
+    const auto feet = world.player()->Host().GetPosition();
+    EXPECT_NEAR(world.camera().Position.y - feet.y, 1.5f, 0.05f);
+    // The saved anchor is a coordinate convention, so the other races meet it unchanged.
+    EXPECT_EQ(world.player()->Host().SavedSpawnAnchor(),
+              client::Player::SavedSpawnAnchorForFeet(feet));
+    EXPECT_FLOAT_EQ(client::Player::SavedSpawnAnchorForFeet(feet).y - feet.y, 1.8f * 0.95f);
 }
 
 // The whole way from the keys to the ground and back, in a world of one's own.

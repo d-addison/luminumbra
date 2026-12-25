@@ -46,6 +46,7 @@ std::int32_t BodyYaw(float camera_yaw) {
 LocalBodySession::LocalBodySession(world::GameSession& session,
                                    Rendering::Camera& camera,
                                    std::shared_ptr<const luminumbra::game::BipedPolicy> policy,
+                                   const luminumbra::game::RaceBody& race,
                                    bool live)
     : m_session(session)
     , m_camera(camera)
@@ -53,7 +54,10 @@ LocalBodySession::LocalBodySession(world::GameSession& session,
     , m_live(live) {
     // Until the player has a visible mesh, the view needs only a root and an eye. The arm has
     // no joints.
-    const auto& eye = m_policy->rig.viewOrigin; // micrometres
+    // The race moves only the eye: the body that is simulated stays the policy's.
+    auto eye = m_policy->rig.viewOrigin; // micrometres
+    eye.y = static_cast<std::int64_t>(race.eye_height_mm) * 1000;
+    eye.z = static_cast<std::int64_t>(race.view_forward_mm) * 1000;
     m_roles.roleIds = {"base", "eye"};
     m_roles.roleJoint = {0, 1};
     for (std::size_t i = 2; i < m_policy->rig.roles.size(); ++i) {
@@ -85,12 +89,13 @@ LocalBodySession::Create(world::GameSession& session,
                          Rendering::Camera& camera,
                          const std::optional<glm::vec3>& restored_feet,
                          Mode mode,
-                         std::string& error) {
-    auto policy = luminumbra::game::CompileBalancedBiped(error);
+                         std::string& error,
+                         const luminumbra::game::RaceBody& race) {
+    auto policy = luminumbra::game::CompileRaceBiped(race, error);
     if (!policy)
         return {};
     std::unique_ptr<LocalBodySession> player(
-        new LocalBodySession(session, camera, std::move(policy), mode == Mode::Live));
+        new LocalBodySession(session, camera, std::move(policy), race, mode == Mode::Live));
     if (restored_feet)
         camera.Position = Player::SavedSpawnAnchorForFeet(*restored_feet);
     body::BodyState like;
@@ -125,20 +130,22 @@ LocalBodySession::Create(world::GameSession& session,
     return player;
 }
 
-std::unique_ptr<LocalBodySession> LocalBodySession::CreateRemote(world::GameSession& session,
-                                                                 Rendering::Camera& camera,
-                                                                 RemoteBody& remote,
-                                                                 std::string& error) {
+std::unique_ptr<LocalBodySession>
+LocalBodySession::CreateRemote(world::GameSession& session,
+                               Rendering::Camera& camera,
+                               RemoteBody& remote,
+                               std::string& error,
+                               const luminumbra::game::RaceBody& race) {
     const auto* entry = remote.Body();
     if (!entry) {
         error = "The player has no body in this world.";
         return {};
     }
-    auto policy = luminumbra::game::CompileBalancedBiped(error);
+    auto policy = luminumbra::game::CompileRaceBiped(race, error);
     if (!policy)
         return {};
     std::unique_ptr<LocalBodySession> player(
-        new LocalBodySession(session, camera, std::move(policy), false));
+        new LocalBodySession(session, camera, std::move(policy), race, false));
     player->m_remote = &remote;
     player->m_joined = true;
     player->m_previous = player->m_current = entry->ledger.state();

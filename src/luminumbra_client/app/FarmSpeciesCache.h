@@ -8,6 +8,7 @@
 #include "PlantUse.h"
 #include "WildfireLook.h"
 #include "luminumbra_client/game/AntColony.h"
+#include "luminumbra_client/game/PlayerRace.h"
 #include "luminumbra_client/game/WildlifeCapture.h"
 #include "luminumbra_common/ai/CreatureSpeciesRegistry.h"
 #include "luminumbra_common/foliage/SpeciesRegistry.h"
@@ -94,6 +95,7 @@ struct HudGameState {
     HearthDraws hearthDraws;
     WildfireLooks wildfireLooks; // its burning plants
     HearthCapture hearthCapture;
+    Luminumbra::Client::PlayerRace playerRace; // the race this player plays and its body settings
     // The use keys and prompt of the hearth in reach. The prompt is written once per frame
     // of play and shown once, so it clears itself.
     HearthUse hearthUse;

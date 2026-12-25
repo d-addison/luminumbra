@@ -1,0 +1,229 @@
+// Race body settings: data in, the same default body out, each race its own view and build.
+//
+// Red: a race entry cannot change the eye, stance heights, stride or gait speeds, an unusable
+// entry is accepted, or the default race stops being the body every player had before.
+
+#include "../support/GameSessionTestWorld.h"
+#include "luminumbra_common/animation/RigCompanion.h"
+#include "luminumbra_common/game/BipedRoster.h"
+#include "luminumbra_common/game/RaceBodies.h"
+#include "luminumbra_server/ServerWorldRunner.h"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace {
+namespace body = luminumbra::body;
+namespace game = luminumbra::game;
+namespace server = Luminumbra::Server;
+using Runner = server::ServerWorldRunner;
+
+constexpr body::BodyKey kPlayer{body::BodyKind::Avatar, 93, 1};
+
+// The pin every body had before races existed.
+constexpr const char* kOriginalPin =
+    "luminumbra.biped.v2:base.eye:1700,90/r150/1800,1200,600/step350/paths2,3/stride3600"
+    "/arm:-180,1450,0;0,-230,120;100,80,180/pole-y/grip:r60@40/swing:r60,240@300"
+    "/guard:250,300,40@1250,400/hurt:body120,300@1050;head120@1700;legs100,275@375";
+
+bool Parse(game::RaceBodies& table, const std::string& text, std::vector<std::string>& errors) {
+    return table.Parse(text, errors);
+}
+
+std::string Doc(const std::string& race) {
+    return R"({"schema":"luminumbra.race_bodies.v1","races":{"tall":)" + race + "}}";
+}
+
+std::filesystem::path SourceRoot() {
+    auto path = std::filesystem::path(__FILE__).parent_path();
+    while (!std::filesystem::exists(path / game::kRaceBodiesPath) && path.has_parent_path() &&
+           path != path.parent_path())
+        path = path.parent_path();
+    return path;
+}
+
+TEST(RaceBodies, TheShippedTableGivesEachRaceItsOwnViewAndTheSameBuild) {
+    game::RaceBodies table;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(table.Read(SourceRoot(), errors)) << (errors.empty() ? "" : errors.front());
+    ASSERT_TRUE(table.Has("lowhead"));
+    ASSERT_TRUE(table.Has("dipsnout"));
+    const auto& lowhead = table.Find("lowhead");
+    const auto& dipsnout = table.Find("dipsnout");
+    EXPECT_EQ(lowhead.eye_height_mm, 1500);
+    EXPECT_EQ(lowhead.view_forward_mm, 100);
+    EXPECT_EQ(dipsnout.eye_height_mm, 1620);
+    EXPECT_FALSE(game::SameView(lowhead, dipsnout));
+    EXPECT_FALSE(game::SameView(lowhead, game::DefaultRaceBody()));
+    // Peers need no new rules for the shipped races: the simulated body is the default.
+    EXPECT_TRUE(game::SameBuild(lowhead, game::DefaultRaceBody()));
+    EXPECT_TRUE(game::SameBuild(dipsnout, game::DefaultRaceBody()));
+}
+
+TEST(RaceBodies, AMissingEntryOrFileIsTheBodyOfBefore) {
+    game::RaceBodies table;
+    std::vector<std::string> errors;
+    Luminumbra::TestSupport::HeadlessRoot root;
+    ASSERT_TRUE(table.Read(root.path(), errors));
+    EXPECT_TRUE(errors.empty());
+    EXPECT_FALSE(table.Has("lowhead"));
+    const auto& body = table.Find("lowhead");
+    EXPECT_EQ(body.eye_height_mm, 1700);
+    EXPECT_EQ(body.view_forward_mm, 90);
+    EXPECT_EQ(body.stance_heights_mm, (std::array<std::int32_t, 3>{1800, 1200, 600}));
+    EXPECT_EQ(body.stride_mm, 3600);
+    EXPECT_EQ(body.speeds_mm_s, (std::array<std::int32_t, 4>{3600, 6000, 1800, 900}));
+}
+
+TEST(RaceBodies, AnEntryKeepsTheDefaultForEveryFieldItLeavesOut) {
+    game::RaceBodies table;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(Parse(table, Doc(R"({"eye_height_mm":1400,"stride_mm":3000})"), errors));
+    const auto& race = table.Find("tall");
+    EXPECT_EQ(race.eye_height_mm, 1400);
+    EXPECT_EQ(race.stride_mm, 3000);
+    EXPECT_EQ(race.view_forward_mm, 90);
+    EXPECT_EQ(race.speeds_mm_s, game::DefaultRaceBody().speeds_mm_s);
+}
+
+TEST(RaceBodies, UnusableEntriesAreRefusedAndLeaveTheTableAlone) {
+    game::RaceBodies table;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(Parse(table, Doc(R"({"eye_height_mm":1400})"), errors));
+    for (const char* bad : {R"({"eye_height_mm":50})",
+                            R"({"eye_height_mm":"high"})",
+                            R"({"eye_height_mm":1900})", // above the standing capsule
+                            R"({"stance_heights_mm":[1800,1800,600]})",
+                            R"({"stance_heights_mm":[1800,1200]})",
+                            R"({"speeds_mm_s":[7000,6000,1800,900]})", // walks faster than sprints
+                            R"({"speed":1})",
+                            R"({"selectable":"yes"})"}) {
+        errors.clear();
+        EXPECT_FALSE(Parse(table, Doc(bad), errors)) << bad;
+        EXPECT_FALSE(errors.empty()) << bad;
+        EXPECT_EQ(table.Find("tall").eye_height_mm, 1400) << bad;
+    }
+    errors.clear();
+    EXPECT_FALSE(Parse(table, R"({"schema":"other","races":{}})", errors));
+    EXPECT_FALSE(Parse(table, "not json", errors));
+    EXPECT_FALSE(
+        Parse(table, R"({"schema":"luminumbra.race_bodies.v1","races":{"Bad Name":{}}})", errors));
+}
+
+TEST(RaceBodies, TheDefaultRaceIsExactlyTheBalancedBodyOfBefore) {
+    std::string error;
+    const auto balanced = game::CompileBalancedBiped(error);
+    ASSERT_NE(balanced, nullptr) << error;
+    EXPECT_EQ(balanced->profile->rig_authority, body::Sha256Hex(kOriginalPin));
+    const auto race = game::CompileRaceBiped(game::DefaultRaceBody(), error);
+    ASSERT_NE(race, nullptr) << error;
+    EXPECT_EQ(race->profile->rig_authority, balanced->profile->rig_authority);
+    EXPECT_EQ(race->profile->authority_sha256, balanced->profile->authority_sha256);
+    EXPECT_EQ(race->stances.heights_mm, balanced->stances.heights_mm);
+    EXPECT_EQ(race->stances.stride_um, 3600000);
+    // The shipped races do not change the simulated body either.
+    game::RaceBodies table;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(table.Read(SourceRoot(), errors));
+    for (const char* id : {"lowhead", "dipsnout"}) {
+        const auto policy = game::CompileRaceBiped(table.Find(id), error);
+        ASSERT_NE(policy, nullptr) << error;
+        EXPECT_EQ(policy->profile->authority_sha256, balanced->profile->authority_sha256) << id;
+    }
+}
+
+TEST(RaceBodies, AChangedBuildIsAnotherPinnedBody) {
+    std::string error;
+    game::RaceBody race = game::DefaultRaceBody();
+    race.id = "short";
+    race.stance_heights_mm = {1750, 1150, 600};
+    race.stride_mm = 3000;
+    const auto policy = game::CompileRaceBiped(race, error);
+    ASSERT_NE(policy, nullptr) << error;
+    const auto balanced = game::CompileBalancedBiped(error);
+    ASSERT_NE(balanced, nullptr);
+    EXPECT_NE(policy->profile->rig_authority, balanced->profile->rig_authority);
+    EXPECT_EQ(policy->stances.heights_mm[0], 1750);
+    EXPECT_EQ(policy->stances.heights_mm[1], 1150);
+    EXPECT_EQ(policy->stances.stride_um, 3000000);
+    EXPECT_EQ(policy->rig.envelope.height, 1750000);
+}
+
+server::ServerWorldRunnerConfig Config(const std::string& root,
+                                       std::shared_ptr<const game::BipedPolicy> policy) {
+    server::ServerWorldRunnerConfig config;
+    config.root_path = root;
+    config.seed = "1337";
+    config.surface_radius = config.collision_radius = config.test_streaming_radius_cap = 1;
+    config.finite_hydrology = false;
+    config.avatar_count = 1;
+    auto& plan = config.body_plan.emplace();
+    plan.owners = {{0, 1, kPlayer}};
+    plan.spawn.profile = policy->profile;
+    plan.spawn.standing = policy->stances.sets[0];
+    plan.spawn.motion = policy->motion;
+    plan.spawn.policy_epoch = 1;
+    plan.spawn.join_epoch = 5;
+    plan.spawn.item_digest = body::Sha256Hex("none");
+    plan.spawn.module_digest = body::Sha256Hex("biped/1");
+    plan.biped = std::move(policy);
+    return config;
+}
+
+// The fastest the player moves along z in 12 ticks of full forward input.
+int PeakWalk(const std::shared_ptr<const game::BipedPolicy>& policy) {
+    Luminumbra::TestSupport::HeadlessRoot root;
+    Runner runner(Config(root.root_string(), policy));
+    EXPECT_TRUE(runner.Boot()) << runner.GetBootError();
+    if (!runner.Session())
+        return -1;
+    auto& session = *runner.Session();
+    for (int i = 0; i < 90; ++i)
+        EXPECT_EQ(runner.RunFixedTicks(1).ticks_executed, 1u);
+    int peak = 0;
+    for (int i = 0; i < 12; ++i) {
+        auto* entry = session.BodyRoster().Find(kPlayer);
+        if (!entry)
+            return -1;
+        body::BodyIntentV1 command;
+        const auto& state = entry->ledger.state();
+        command.key = state.key;
+        command.session_epoch = state.session_epoch;
+        command.control_epoch = state.control_epoch;
+        command.tick = entry->ledger.next_tick();
+        command.command_sequence = static_cast<std::uint32_t>(command.tick);
+        command.axes[static_cast<std::size_t>(body::BodyAxis::Forward)] = body::kAxisMax;
+        command.pace = 65535;
+        EXPECT_EQ(entry->ledger.Admit(command).status, body::AdmitStatus::Accepted);
+        EXPECT_EQ(runner.RunFixedTicks(1).ticks_executed, 1u);
+        peak = std::max(peak, std::abs(entry->ledger.state().velocity_mm_s[2]));
+    }
+    return peak;
+}
+
+TEST(RaceBodies, ARaceWalksAtItsOwnSpeedAndTheDefaultAtTheOldOne) {
+    std::string error;
+    game::RaceBody slow = game::DefaultRaceBody();
+    slow.id = "slow";
+    slow.speeds_mm_s = {1200, 3000, 900, 450};
+    const auto slow_policy = game::CompileRaceBiped(slow, error);
+    ASSERT_NE(slow_policy, nullptr) << error;
+    // Only the speeds differ, so peers share the pin and only the walk changes.
+    EXPECT_EQ(slow_policy->profile->rig_authority,
+              game::CompileBalancedBiped(error)->profile->rig_authority);
+    const int slow_peak = PeakWalk(slow_policy);
+    EXPECT_GT(slow_peak, 600);
+    EXPECT_LE(slow_peak, 1200);
+    const int default_peak = PeakWalk(game::CompileRaceBiped(game::DefaultRaceBody(), error));
+    EXPECT_GT(default_peak, 1800);
+    EXPECT_LE(default_peak, 3600);
+}
+
+} // namespace

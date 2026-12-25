@@ -1,0 +1,49 @@
+#pragma once
+
+// The race the player in this client plays, and the body settings it brings. The table is data
+// (data/common/game/races.json); without an entry the body is the one every player had before
+// races existed.
+
+#include "luminumbra_common/game/RaceBodies.h"
+
+#include <filesystem>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace Luminumbra::Client {
+
+class PlayerRace {
+public:
+    // Reads the table below `root`. False, with the problems in `errors`, leaves the default
+    // body for every race.
+    bool Load(const std::filesystem::path& root, std::vector<std::string>& errors);
+    // Reads the table and logs every problem, for the places that cannot act on them.
+    void LoadLogged(const std::filesystem::path& root);
+
+    // An id without an entry still counts as chosen: it keeps the default body.
+    void Choose(std::string_view id) {
+        m_id = std::string(id);
+    }
+    [[nodiscard]] const std::string& id() const {
+        return m_id;
+    }
+    [[nodiscard]] bool HasEntry() const {
+        return m_table.Has(m_id);
+    }
+    [[nodiscard]] const luminumbra::game::RaceBody& Body() const {
+        return m_table.Find(m_id);
+    }
+    [[nodiscard]] const luminumbra::game::RaceBodies& Table() const {
+        return m_table;
+    }
+    // The eye height of a hearth capture: the race's when it has an entry, otherwise the
+    // capture's own.
+    [[nodiscard]] float HearthEyeHeight(float fallback) const;
+
+private:
+    luminumbra::game::RaceBodies m_table;
+    std::string m_id;
+};
+
+} // namespace Luminumbra::Client

@@ -1,0 +1,66 @@
+#pragma once
+
+// Body settings of each playable race, read from data/common/game/races.json so that a
+// race is data and a missing entry is the body every player had before races existed.
+//
+// Two groups, with different reach:
+//  - View (eye height, how far forward of the body centre the eye sits) only moves the
+//    camera and the drawn eye. It is presentation and is never hashed or replicated.
+//  - Build (stance heights, stride, gait speeds) feeds the simulated body through
+//    CompileRaceBiped. Peers must compile the same values, so changing one of these in the
+//    shipped table is an authority change.
+
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace luminumbra::game {
+
+inline constexpr const char* kRaceBodiesPath = "data/common/game/races.json";
+
+struct RaceBody {
+    std::string id = "default";
+    // View.
+    std::int32_t eye_height_mm = 1700;
+    std::int32_t view_forward_mm = 90;
+    // The standing height of the drawn body. Only presentation reads it.
+    std::int32_t body_height_mm = 1800;
+    // Build: capsule height while standing, crouching and prone.
+    std::array<std::int32_t, 3> stance_heights_mm{1800, 1200, 600};
+    // One left and one right foot contact per this much full-speed walking.
+    std::int32_t stride_mm = 3600;
+    // Top speed when walking, sprinting, crouching and crawling.
+    std::array<std::int32_t, 4> speeds_mm_s{3600, 6000, 1800, 900};
+    // Whether a new player can pick this race at the start of a world.
+    bool selectable = false;
+};
+
+// The body of a player whose race has no entry: today's values.
+[[nodiscard]] const RaceBody& DefaultRaceBody();
+
+// Equal in every field except the id, that is, equal as a simulated body and as a view.
+[[nodiscard]] bool SameBuild(const RaceBody& a, const RaceBody& b);
+[[nodiscard]] bool SameView(const RaceBody& a, const RaceBody& b);
+
+class RaceBodies {
+public:
+    // Replaces the table. False, with every problem named in `errors`, leaves it unchanged.
+    bool Parse(std::string_view text, std::vector<std::string>& errors);
+    // A missing file is not an error: the table stays empty and every race is the default.
+    bool Read(const std::filesystem::path& root, std::vector<std::string>& errors);
+
+    // The entry of `id`, or the default body when there is none.
+    [[nodiscard]] const RaceBody& Find(std::string_view id) const;
+    [[nodiscard]] bool Has(std::string_view id) const;
+    [[nodiscard]] const std::vector<RaceBody>& races() const {
+        return m_races;
+    }
+
+private:
+    std::vector<RaceBody> m_races;
+};
+
+} // namespace luminumbra::game

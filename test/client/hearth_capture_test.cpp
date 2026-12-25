@@ -120,6 +120,16 @@ TEST(HearthCaptureOptionsTest, TheDefaultViewLooksAtTheFire) {
     EXPECT_LT(height, spawn.y + 0.6f);
 }
 
+TEST(HearthCaptureOptionsTest, TheCameraStandsAtTheEyeHeightOfTheRaceItWasGiven) {
+    const glm::vec3 spawn{5.0f, 20.0f, 7.0f};
+    HearthCapture tall;
+    tall.Configure({.enabled = true, .distance = 3.0f});
+    HearthCapture low;
+    low.Configure({.enabled = true, .distance = 3.0f, .eye_height = 1.5f});
+    EXPECT_FLOAT_EQ(tall.DefaultPose(spawn).position.y, spawn.y + 1.6f);
+    EXPECT_FLOAT_EQ(low.DefaultPose(spawn).position.y, spawn.y + 1.5f);
+}
+
 TEST_F(HearthCaptureTest, TheFlagPlacesExactlyOneLitHearthAheadOfTheCamera) {
     ASSERT_NO_FATAL_FAILURE(Open({.enabled = true}));
     Update(std::nullopt);

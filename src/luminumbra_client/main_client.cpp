@@ -2705,7 +2705,12 @@ int main(int argc, char* argv[]) {
         argc, argv, g_app.capture.timelapse_frames, hearth_error);
     if (!capture_hearth)
         return refuse_verdict_run(hearth_error);
-    g_app.hud.game->hearthCapture.Configure(*capture_hearth);
+    g_app.hud.game->playerRace.LoadLogged(root_dir);
+    {
+        auto hearth = *capture_hearth;
+        hearth.eye_height = g_app.hud.game->playerRace.HearthEyeHeight(hearth.eye_height);
+        g_app.hud.game->hearthCapture.Configure(hearth);
+    }
     if (capture_hearth->enabled)
         g_app.capture.timelapse_settle_frames =
             std::max(g_app.capture.timelapse_settle_frames,
@@ -5667,8 +5672,8 @@ int main(int argc, char* argv[]) {
             release_player_controller();
         }
         std::string error; // No body yet: the next frame asks again.
-        g_localPlayer =
-            LocalBodySession::CreateRemote(*gameSession, *g_camera, *together->body(), error);
+        g_localPlayer = LocalBodySession::CreateRemote(
+            *gameSession, *g_camera, *together->body(), error, g_app.hud.game->playerRace.Body());
         if (g_localPlayer)
             bind_local_player();
     };
@@ -5711,7 +5716,8 @@ int main(int argc, char* argv[]) {
                     : std::nullopt,
                 scenario_config.active() || benchmark_v4 ? LocalBodySession::Mode::Parked
                                                          : LocalBodySession::Mode::Live,
-                playerError);
+                playerError,
+                g_app.hud.game->playerRace.Body());
             if (g_localPlayer) {
                 bind_local_player();
             } else {

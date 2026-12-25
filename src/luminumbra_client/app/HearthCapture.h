@@ -24,6 +24,8 @@ struct HearthCaptureOptions {
     bool enabled = false;
     bool sheltered = false; // out of the rain; no roof is drawn
     float distance = 3.0f;  // metres from the camera's ground point
+    float eye_height =
+        1.6f; // metres above the ground: the capture camera stands at the player's eye
     Weather weather = Weather::Clear;
 };
 

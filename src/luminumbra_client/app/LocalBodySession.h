@@ -9,6 +9,7 @@
 #include "luminumbra_common/animation/BodyPose.h"
 #include "luminumbra_common/body/BodyRegistry.h"
 #include "luminumbra_common/body/IntentLedger.h"
+#include "luminumbra_common/game/RaceBodies.h"
 #include "player/BodySounds.h"
 #include "player/LocalBodyHost.h"
 #include "session/RemoteBody.h"
@@ -44,13 +45,16 @@ public:
            Rendering::Camera& camera,
            const std::optional<glm::vec3>& restored_feet,
            Mode mode,
-           std::string& error);
+           std::string& error,
+           const luminumbra::game::RaceBody& race = luminumbra::game::DefaultRaceBody());
     // Follows a body that is already in the session and never writes to the session. `body`
     // must outlive the result. Null and `error` when there is no body yet.
-    [[nodiscard]] static std::unique_ptr<LocalBodySession> CreateRemote(world::GameSession& session,
-                                                                        Rendering::Camera& camera,
-                                                                        RemoteBody& body,
-                                                                        std::string& error);
+    [[nodiscard]] static std::unique_ptr<LocalBodySession>
+    CreateRemote(world::GameSession& session,
+                 Rendering::Camera& camera,
+                 RemoteBody& body,
+                 std::string& error,
+                 const luminumbra::game::RaceBody& race = luminumbra::game::DefaultRaceBody());
     ~LocalBodySession();
     LocalBodySession(const LocalBodySession&) = delete;
     LocalBodySession& operator=(const LocalBodySession&) = delete;
@@ -94,6 +98,7 @@ private:
     LocalBodySession(world::GameSession& session,
                      Rendering::Camera& camera,
                      std::shared_ptr<const luminumbra::game::BipedPolicy> policy,
+                     const luminumbra::game::RaceBody& race,
                      bool live);
 
     // Builds the idle body at `eye` and, when live, adds it to the roster. `like` carries the

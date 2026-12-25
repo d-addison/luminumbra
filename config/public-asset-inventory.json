@@ -190,6 +190,13 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
+      "bytes": 554,
+      "license": "MIT",
+      "path": "data/common/game/races.json",
+      "sha256": "d2dea1d8353474b8d52bc40ae496b500bc589bfbbf63c0dfea2f94f6d472afdc",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
       "bytes": 2208,
       "license": "MIT",
       "path": "data/common/game/systems.json",
