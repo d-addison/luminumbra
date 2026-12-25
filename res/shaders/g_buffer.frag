@@ -848,6 +848,8 @@ void main()
             vec3 tn = (u_staticNormalsBound == 1
                 ? sampleBias(u_staticNormals, vec3(fs_in.UV, float(u_skinnedNormalLayer)))
                 : sampleBias(u_skinnedTextures, vec3(fs_in.UV, float(u_skinnedNormalLayer)))).xyz * 2.0 - 1.0;
+            // BC5 stores X and Y only, and its blue reads as zero.
+            if (tn.z <= -0.999) tn.z = sqrt(max(0.0, 1.0 - dot(tn.xy, tn.xy)));
             normalMapped = true;
             // Mip-filtered normals shorten where texels disagree (Toksvig).
             normalLength = length(tn);

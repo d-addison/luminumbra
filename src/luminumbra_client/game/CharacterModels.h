@@ -114,18 +114,21 @@ public:
     struct TextureFiles {
         std::filesystem::path albedo;
         std::filesystem::path normal;
+        std::filesystem::path orm;
+
+        bool operator==(const TextureFiles&) const = default;
     };
     [[nodiscard]] const std::vector<TextureFiles>& textures() const {
         return m_textures;
     }
     void AssignTextureSets(std::int32_t first);
     // Appends the texture files after those already in `sets` and points each figure at its
-    // own. `Set` is built from an albedo and a normal path.
+    // own. `Set` is built from an albedo, a normal and an orm path.
     template<typename Set>
     void AppendTextureSets(std::vector<Set>& sets) {
         AssignTextureSets(static_cast<std::int32_t>(sets.size()));
         for (const auto& files : m_textures)
-            sets.push_back(Set{files.albedo, files.normal});
+            sets.push_back(Set{files.albedo, files.normal, files.orm});
     }
 
 private:

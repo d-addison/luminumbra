@@ -92,6 +92,11 @@ public:
                       std::uint32_t level,
                       std::uint32_t layer,
                       std::span<const std::byte> pixels);
+    // Whole rows of blocks of the first layer, from the given texel row on.
+    bool upload_rows(TextureHandle handle,
+                     std::uint32_t level,
+                     std::uint32_t first,
+                     std::span<const std::byte> pixels);
     bool fill_levels(TextureHandle handle);
     // What a draw reads from a unit that it names no image for. Null when nothing fits.
     void place(std::uint32_t unit, TextureHandle handle);

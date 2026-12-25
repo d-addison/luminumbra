@@ -895,6 +895,17 @@ add_custom_command(OUTPUT ${canopy_files}
     VERBATIM)
 add_custom_target(canopy_fixture DEPENDS ${canopy_files})
 
+set(moving_model_dir "${kit_fixture_dir}/moving_model")
+set(moving_model_script "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/world_content/make_moving_model.py")
+set(moving_model_files "${moving_model_dir}/color.ktx2" "${moving_model_dir}/normal.ktx2"
+    "${moving_model_dir}/orm.ktx2")
+add_custom_command(OUTPUT ${moving_model_files}
+    COMMAND "${Python3_EXECUTABLE}" -B "${moving_model_script}" "${moving_model_dir}"
+            "$<TARGET_FILE:asset_processor>"
+    DEPENDS asset_processor "${moving_model_script}"
+    VERBATIM)
+add_custom_target(moving_model_fixture DEPENDS ${moving_model_files})
+
 set(kit_material_dir "${kit_fixture_dir}/materials")
 set(kit_material_script "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/world_content/make_kit_materials.py")
 set(kit_material_files "${kit_material_dir}/lamp.lmesh.0.ktx2"
@@ -2249,6 +2260,7 @@ add_executable(pass_context_test
     rendering/rhi_asset_texture_test.cpp
     rendering/rhi_10x_test.cpp
     rendering/rhi_10re_test.cpp
+    rendering/skinned_page_test.cpp
     rendering/synthetic_mesh_fixture.cpp
     rendering/diagnostic_inspector_test.cpp
     rendering/diagnostic_contributions_test.cpp
@@ -2272,7 +2284,8 @@ add_executable(pass_context_test
     rendering/wildlife_viewfinder_test.cpp
 )
 
-add_dependencies(pass_context_test world_content_fixture canopy_fixture kit_material_fixture)
+add_dependencies(pass_context_test world_content_fixture canopy_fixture kit_material_fixture
+    moving_model_fixture)
 target_compile_definitions(pass_context_test PRIVATE
     KIT_FIXTURE_DIR="${kit_fixture_dir}"
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
@@ -2652,7 +2665,8 @@ if(LUMINUMBRA_ENABLE_DILIGENT)
     # The suite draws with the modules that ship, and compiles only its own shaders.
     target_compile_definitions(rhi_vulkan_pass_test PRIVATE
         LUMINUMBRA_VULKAN_MODULES="${LUMINUMBRA_VULKAN_MODULES}")
-    add_dependencies(rhi_vulkan_pass_test vulkan_modules)
+    target_compile_definitions(rhi_vulkan_pass_test PRIVATE KIT_FIXTURE_DIR="${kit_fixture_dir}")
+    add_dependencies(rhi_vulkan_pass_test vulkan_modules moving_model_fixture)
     add_test(NAME RhiVulkanModuleFile.MatchesTheShaders COMMAND luminumbra_vulkan_modules
         --root "${CMAKE_SOURCE_DIR}" --check "${LUMINUMBRA_VULKAN_MODULES}")
 endif()

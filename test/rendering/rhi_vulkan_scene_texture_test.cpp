@@ -529,6 +529,53 @@ TEST_F(RhiVulkanSceneTexture, KeepsMaterialsAndFields) {
     expect_same_accounts();
 }
 
+// A model with textures of its own size gets the same picture on both devices.
+TEST_F(RhiVulkanSceneTexture, GrowsThePagesOfMovingModels) {
+    const std::filesystem::path made = std::filesystem::path(KIT_FIXTURE_DIR) / "moving_model";
+    write_plate(folder / "color.ltex", 512, 10, 5);
+    write_plate(folder / "small.ltex", 256, 9, 5);
+    on_both([&](auto& images) {
+        images.skinned_pages().configure({4096, 64 * kTextureMiB});
+        EXPECT_TRUE(images.load_skinned_texture_sets(
+            {{made / "color.ktx2", made / "normal.ktx2", made / "orm.ktx2"},
+             {folder / "color.ltex", {}, {}},
+             {folder / "small.ltex", {}, {}}}));
+        EXPECT_EQ(images.skinned_set_layer(2), 0);
+    });
+    const auto same = [&](std::uint32_t side) {
+        for (const std::uint32_t set : {0u, 1u}) {
+            const auto* want = reference->skinned_pages().view(set);
+            const auto* got = textures->skinned_pages().view(set);
+            ASSERT_TRUE(want && got);
+            EXPECT_EQ(want->side, side);
+            EXPECT_EQ(got->side, side);
+            for (std::size_t map = 0; map < 3; ++map) {
+                SCOPED_TRACE(map);
+                ASSERT_EQ(bool(want->maps[map]), bool(got->maps[map]));
+                if (want->maps[map])
+                    ASSERT_NO_FATAL_FAILURE(expect_same_picture(want->maps[map], got->maps[map]));
+            }
+        }
+        EXPECT_EQ(textures->skinned_pages().bytes(), reference->skinned_pages().bytes());
+    };
+    ASSERT_NO_FATAL_FAILURE(same(128));
+    on_both([&](auto& images) {
+        for (int frame = 0; frame < 20; ++frame) {
+            for (const std::uint32_t set : {0u, 1u})
+                images.skinned_pages().request(set, 1000);
+            images.skinned_pages().update();
+        }
+    });
+    ASSERT_NO_FATAL_FAILURE(same(512));
+    on_both([&](auto& images) {
+        EXPECT_FALSE(images.load_skinned_texture_sets({{folder / "missing.ltex", {}, {}}}));
+        EXPECT_EQ(images.skinned_errors().size(), 1u);
+        EXPECT_EQ(images.skinned_pages().bytes(), 0u);
+    });
+    const auto both = contexts();
+    expect_same_image(gl_name(both->gl.skinned_textures), both->vulkan.skinned_textures, 2);
+}
+
 TEST_F(RhiVulkanSceneTexture, PlacesTheGroundUntilItIsReleased) {
     using Rhi::ViewDimension;
     constexpr auto unit = Rhi::SceneTextures::kGroundPatchUnit;

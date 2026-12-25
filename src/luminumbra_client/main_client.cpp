@@ -3501,10 +3501,13 @@ int main(int argc, char* argv[]) {
             Luminumbra::Client::ReadWildlifeTable(root_dir, table, errors);
             std::vector<Luminumbra::Rendering::RenderPipeline::SkinnedTextureFiles> sets;
             for (const auto& model : table.models)
-                sets.push_back({root_dir / model.albedo, root_dir / model.normal});
+                sets.push_back({root_dir / model.albedo,
+                                root_dir / model.normal,
+                                model.orm.empty() ? std::filesystem::path{}
+                                                  : root_dir / model.orm});
             g_app.hud.game->characters.AppendTextureSets(sets);
             if (!renderPipeline.load_skinned_texture_sets(sets))
-                LUMINUMBRA_CORE_ERROR("Some animals will be untextured");
+                LUMINUMBRA_CORE_ERROR("Some moving models have no usable textures; see above");
         }
         return 0;
     };

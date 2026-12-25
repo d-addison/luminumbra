@@ -1696,6 +1696,8 @@ RenderContext RenderPipeline::make_gbuffer_context(const Camera& camera,
     ctx.taau_jitter_ndc = m_taau_jitter_ndc;
     ctx.prev_view_proj = m_prev_view_proj;
     ctx.prev_time = m_prev_time;
+    if (!ctx.frozen_replay)
+        m_scene_textures.skinned_pages().update();
     m_scene_textures.populate_gbuffer(ctx);
     ctx.frustum_planes = frustum_planes;
     ctx.isolation = &m_isolation_config;
@@ -5229,12 +5231,16 @@ bool RenderPipeline::apply_graphics(const luminumbra::core::ResolvedGraphics& re
     // Reserve space for the three model arrays and skins alongside terrain.
     // Only reload on crossing the threshold, never during per-frame sampling.
     const auto skins = m_scene_textures.skinned_set_count();
-    const auto full = Rhi::SceneTextures::pinned_bytes(m_staticModelContentEnabled, 0, skins) +
-                      m_scene_textures.model_page_bytes() + m_scene_textures.cover_page_bytes();
+    auto& skin_pages = m_scene_textures.skinned_pages();
+    skin_pages.configure(SkinnedPageLimitFor(resolved.base_preset, pool.budget));
+    const auto pages = m_scene_textures.model_page_bytes() + m_scene_textures.cover_page_bytes() +
+                       skin_pages.reserve();
+    const auto full =
+        Rhi::SceneTextures::pinned_bytes(m_staticModelContentEnabled, 0, skins) + pages;
     const unsigned first = full >= pool.budget * 9 / 10 ? 1u : 0u;
     if (m_started && (m_treeImpostorsEnabled || m_treeAtlasPlan.first)) {
-        pool.pinned = Rhi::SceneTextures::pinned_bytes(m_staticModelContentEnabled, first, skins) +
-                      m_scene_textures.model_page_bytes() + m_scene_textures.cover_page_bytes();
+        pool.pinned =
+            Rhi::SceneTextures::pinned_bytes(m_staticModelContentEnabled, first, skins) + pages;
         try {
             refresh_tree_atlases(pool, config.shared_tree_impostors);
         } catch (const std::exception& e) {
