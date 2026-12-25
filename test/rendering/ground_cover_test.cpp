@@ -453,6 +453,40 @@ TEST(GroundCoverTable, OneCandidateStreamMixesKitPartsWithoutAChunkDensityStep) 
     }
 }
 
+// #2960: a plain at exactly 32 m lost its grass in whole chunks, because its columns were given to
+// the empty chunk above the border.
+TEST(FoliageColumns, GroundOnAChunkBorderBelongsToTheChunkThatHoldsItsMesh) {
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.caves_enabled = false;
+    params.base_amplitude = 0;
+    params.peaks_amplitude = 0;
+    params.height_offset = static_cast<float>(Luminumbra::CHUNK_SIZE_Y);
+    Luminumbra::JobSystem jobs;
+    jobs.startup();
+    {
+        Luminumbra::Systems::SHIELD_WorldSystem world(&jobs, nullptr, params, 17);
+        ASSERT_EQ(world.GetTerrainHeightAt(8, 8), static_cast<float>(Luminumbra::CHUNK_SIZE_Y));
+        world.debug_set_streaming_radius_cap(1);
+        entt::registry registry;
+        for (int frame = 0; frame < 48; ++frame) {
+            world.update(registry, Luminumbra::Vec3(8, 34, 8), nullptr);
+            world.wait_for_streaming_jobs();
+        }
+        std::set<int> meshed, planted;
+        for (const auto* chunk : world.get_renderable_chunks()) {
+            const auto coords = chunk->get_coords();
+            if (coords.x == 0 && coords.z == 0 && !chunk->mesh_indices.empty())
+                meshed.insert(coords.y);
+        }
+        for (int y = -1; y <= 2; ++y)
+            if (Luminumbra::Rendering::FoliageScatterColumn(world, {0, y, 0}))
+                planted.insert(y);
+        EXPECT_EQ(planted.size(), 1u) << "one chunk plants a column";
+        EXPECT_EQ(planted, meshed);
+    }
+    jobs.shutdown();
+}
+
 TEST_F(GroundCoverTest, BlendedBuffersRespectSpawnClearanceAndInvalidateOnClimateChanges) {
     auto dependencies = std::make_shared<Luminumbra::World::WorldgenDependencySnapshot>();
     dependencies->biome_table = BorderBiomes();
