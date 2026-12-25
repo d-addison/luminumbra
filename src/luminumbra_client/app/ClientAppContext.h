@@ -56,7 +56,7 @@ namespace Luminumbra::Client::App {
 using Rendering::CaptureFeaturePolicy;
 using Rendering::CaptureGameplayFeatures;
 
-struct HudGameState; // app/FarmSpeciesCache.h
+struct HudGameState; // app/HudGameState.h
 
 struct TimelapseDrainState {
     bool init = false;

@@ -1,7 +1,7 @@
 #include "app/FrameAudio.h"
 #include "app/WildlifeContacts.h"
 
-#include "app/FarmSpeciesCache.h"
+#include "app/HudGameState.h"
 #include "audio/AudioPropagationSystem.h"   // ComputeWaterfallRoar (static)
 #include "audio/EnvironmentalAudioSystem.h" // day/night beds + biome/weather reverb
 #include "audio/IAudioManager.h"

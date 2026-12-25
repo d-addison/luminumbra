@@ -254,12 +254,12 @@
     [
       "luminumbra_client_main",
       "src/luminumbra_client/main_client.cpp",
-      "src/luminumbra_client/app/FarmSpeciesCache.h"
+      "src/luminumbra_client/app/GameAssets.h"
     ],
     [
       "luminumbra_client_main",
       "src/luminumbra_client/main_client.cpp",
-      "src/luminumbra_client/app/GameAssets.h"
+      "src/luminumbra_client/app/HudGameState.h"
     ],
     [
       "luminumbra_client_main",
