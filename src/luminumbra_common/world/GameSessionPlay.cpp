@@ -49,6 +49,11 @@ bool GameSession::RegisterPlayModules(std::string& error, World::PropKinds prop_
            m_playModules->containers.Register(*this, error);
 }
 
+bool GameSession::IsPlayContent(std::string_view package) {
+    return package == BodyPacks::kModule || package == LooseProps::kModule ||
+           package == WorldContainers::kModule;
+}
+
 void GameSession::SetItems(std::shared_ptr<const luminumbra::game::ItemCatalogue> items) {
     m_items = std::move(items);
     if (m_items && m_items->Containers())

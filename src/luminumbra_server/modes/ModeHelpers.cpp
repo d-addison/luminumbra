@@ -2,11 +2,8 @@
 #include "../BalancedBodies.h"
 #include "luminumbra_common/ai/DistantPolicy.h"
 #include "luminumbra_common/core/Log.h"
-#include "luminumbra_common/world/BodyPacks.h"
-#include "luminumbra_common/world/LooseProps.h"
 #include "luminumbra_common/world/RockSites.h"
 #include "luminumbra_common/world/SceneSolids.h"
-#include "luminumbra_common/world/WorldContainers.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -213,9 +210,7 @@ std::string ReplayPackageRefusal(const ServerCliOptions& options,
     // only after the boot, which RecordedContentRefusal checks.
     auto scripts = header.packages;
     std::erase_if(scripts, [](const luminumbra::mods::PackageIdentity& package) {
-        return package.id == Luminumbra::world::BodyPacks::kModule ||
-               package.id == Luminumbra::world::LooseProps::kModule ||
-               package.id == Luminumbra::world::WorldContainers::kModule;
+        return Luminumbra::world::GameSession::IsPlayContent(package.id);
     });
     return luminumbra::mods::DescribeRecordedPackageMismatch(packages->identities(), scripts);
 }

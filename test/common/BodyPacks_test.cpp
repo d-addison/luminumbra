@@ -347,6 +347,15 @@ TEST_F(BodyPacksTest, AJoiningPlayerSeesTheSamePacks) {
     EXPECT_EQ(joined.Hash(copy->session()), players.Hash(*session));
 }
 
+// A replay is told before its start which recorded packages are scripts that it has to load.
+TEST_F(BodyPacksTest, TheContentOfTheGameIsNotAScriptPackage) {
+    const auto recorded = session->PackageIdentities();
+    ASSERT_FALSE(recorded.empty());
+    for (const auto& package : recorded)
+        EXPECT_TRUE(GameSession::IsPlayContent(package.id)) << package.id;
+    EXPECT_FALSE(GameSession::IsPlayContent("test.breeze"));
+}
+
 TEST_F(BodyPacksTest, ASaveKeepsEveryPack) {
     session = std::make_unique<GameSession>();
     session->SetRootPath(root.root_string());

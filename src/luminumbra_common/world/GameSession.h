@@ -1305,6 +1305,8 @@ public:
     // Fires, thrown items, and the warmth, wetness and food of players. Every played world has
     // them. Register once, before a world exists; the session owns their state.
     [[nodiscard]] bool RegisterPlayModules(std::string& error);
+    // Whether PackageIdentities names one of these modules, and not a script package.
+    [[nodiscard]] static bool IsPlayContent(std::string_view package);
     // With the loose props of the installed kits. Without kinds a world has none.
     [[nodiscard]] bool RegisterPlayModules(std::string& error,
                                            std::shared_ptr<const World::PropCatalog> prop_kinds);
