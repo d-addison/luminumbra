@@ -2956,6 +2956,9 @@ int main(int argc, char* argv[]) {
     static const UiInputRouter* entry_router = nullptr;
     static ImVec4 entry_cancel_bounds{};
     static bool entry_cancel_visible = false;
+    // The same for the loading screen of a visit: a press counts only while it shows.
+    static bool visit_loading_visible = false;
+    static bool visit_cancel_pressed = false;
     static double entry_cursor_x = 0.0;
     static double entry_cursor_y = 0.0;
 
@@ -3542,6 +3545,8 @@ int main(int argc, char* argv[]) {
             window, [](GLFWwindow* callback_window, int key, int scancode, int action, int mods) {
                 if (key == GLFW_KEY_ESCAPE && entry_router->LegacyScreenFocused())
                     entry_input->cancel_input(action == GLFW_PRESS);
+                if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS && visit_loading_visible)
+                    visit_cancel_pressed = true;
                 key_callback(callback_window, key, scancode, action, mods);
             });
         glfwSetWindowCloseCallback(window, [](GLFWwindow*) { entry_input->cancel_input(true); });
@@ -6315,7 +6320,8 @@ int main(int argc, char* argv[]) {
                                                      : together->Activity();
         const float progress = gameSession.visiting() ? 0.95f : together->progress().value_or(0.0f);
         Luminumbra::Client::DrawLoadingOverlay(activity, progress, 0, 1, "Hosted world");
-        bool leave = glfwGetKey(window, GLFW_KEY_ESCAPE) == GLFW_PRESS;
+        visit_loading_visible = true;
+        bool leave = std::exchange(visit_cancel_pressed, false);
         if (g_app.overlay.imgui_enabled) {
             ImGui::SetNextWindowPos(ImVec2(20.0f, 20.0f));
             ImGui::Begin("Hosted world controls",
@@ -6736,6 +6742,7 @@ int main(int argc, char* argv[]) {
             glfwPollEvents();
             RefreshInputOwnership(window);
         }
+        visit_loading_visible = false; // until this frame draws it again
         rb_poll_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
                                                                _rb_poll_t0)
                          .count();
