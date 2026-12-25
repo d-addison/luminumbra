@@ -1,5 +1,6 @@
 #include "body/BodyOwners.h"
 
+#include "body/BodyHands.h"
 #include "body/MeleeClock.h"
 
 #include <algorithm>
@@ -73,7 +74,7 @@ bool ForgetBody(const BodyProfile& profile,
 
 } // namespace
 
-bool ResetBodyInput(BodyEntry& entry, const VerbSupport& verbs, std::uint32_t session_epoch) {
+bool ResetBodyInput(BodyEntry& entry, const BodyProfile& profile, std::uint32_t session_epoch) {
     BodyState state = entry.ledger.state();
     if (session_epoch != 0) {
         if (session_epoch <= state.session_epoch)
@@ -86,7 +87,20 @@ bool ResetBodyInput(BodyEntry& entry, const VerbSupport& verbs, std::uint32_t se
         ++state.control_epoch;
     }
     state.ledger = {};
-    entry.ledger = IntentLedger(std::move(state), verbs);
+    // Press numbers start again at 1, and the hands name theirs by number.
+    if (BodyHands::Select(profile)) {
+        HandState hands;
+        if (!BodyHands::Read(profile, state, hands))
+            return false;
+        if (hands.object.valid()) {
+            hands.grab = kHeldBeforeFirstPress;
+            hands.charge = hands.pending_drop = 0;
+            hands.ticks = 0;
+            if (!BodyHands::Write(profile, hands, state))
+                return false;
+        }
+    }
+    entry.ledger = IntentLedger(std::move(state), profile.verbs);
     return true;
 }
 

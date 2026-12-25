@@ -30,9 +30,11 @@ struct BodyOwnerChange {
 };
 
 // Forgets all buffered and held input of one body, so that it stands still and refuses every
-// command that was sealed before. False when the epoch would not advance.
+// command that was sealed before. What it holds stays in its hands, as if held since before the
+// first press of the new epoch; a throw being charged or a drop under way ends. False when the
+// epoch would not advance or the hands are unreadable.
 [[nodiscard]] bool
-ResetBodyInput(BodyEntry& entry, const VerbSupport& verbs, std::uint32_t session_epoch);
+ResetBodyInput(BodyEntry& entry, const BodyProfile& profile, std::uint32_t session_epoch);
 
 // Removes `key` and every reference to it from the group. Shared items that it held come back
 // in `dropped` at their last held place. False when the body is unknown or a state is

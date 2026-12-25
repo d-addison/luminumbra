@@ -67,7 +67,7 @@ enum class HandVerb : std::uint8_t {
 
 struct HandState {
     BodyKey object;
-    std::uint32_t grab = 0;
+    std::uint32_t grab = 0; // the press that took it
     std::uint32_t charge = 0;
     std::uint32_t pending_drop = 0;
     std::uint8_t ticks = 0;

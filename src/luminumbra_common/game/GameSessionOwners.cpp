@@ -160,7 +160,7 @@ bool GameSession::ChangeBodyOwners(
     }
     for (const auto& reset : change.resets) {
         auto* entry = roster.Find(reset.key);
-        if (!entry || !body::ResetBodyInput(*entry, current->profile->verbs, reset.session_epoch))
+        if (!entry || !body::ResetBodyInput(*entry, *current->profile, reset.session_epoch))
             return refuse("The input epoch of a body does not advance.");
     }
     for (const auto& spawn : change.added) {

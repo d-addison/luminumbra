@@ -218,6 +218,8 @@ struct Course {
             cmd.tick = State().tick + 1;
             cmd.command_sequence = static_cast<std::uint32_t>(cmd.tick);
             cmd.key = i ? kNpc : kPlayer;
+            cmd.session_epoch = State(cmd.key).session_epoch;
+            cmd.control_epoch = State(cmd.key).control_epoch;
             cmd.edges = i ? npc : player;
             if (!i && walk) {
                 cmd.axes[1] = kAxisMax;
@@ -837,18 +839,22 @@ TEST(HeldObjectCustody, RemovedCargoFreesHands) {
 // A reconnect resets the input of the body. What it carries stays in its hands.
 TEST(HeldObjectCustody, ResetHolderKeepsItem) {
     Course c;
+    auto& entry = *c.registry.Find(kPlayer);
     c.Tick({Action(1, verbs::kGrab, kParcel)});
     c.Queue({Address(2, HandVerb::Drop, 1)}); // Sealed before the reset, so it must not run.
-    auto& entry = *c.registry.Find(kPlayer);
     const auto before = entry.ledger.state();
     ASSERT_FALSE(entry.ledger.pending_commands().empty());
-    ASSERT_FALSE(ResetBodyInput(entry, c.profile->verbs, before.session_epoch));
-    ASSERT_TRUE(ResetBodyInput(entry, c.profile->verbs, before.session_epoch + 1));
+    ASSERT_FALSE(ResetBodyInput(entry, *c.profile, before.session_epoch));
+    ASSERT_TRUE(ResetBodyInput(entry, *c.profile, before.session_epoch + 1));
 
     auto expected = before;
     expected.session_epoch = before.session_epoch + 1;
     expected.control_epoch = 1;
     expected.ledger = {};
+    // Presses count from 1 again, and so does the one that the hands name.
+    auto hands = c.Hands();
+    hands.grab = kHeldBeforeFirstPress;
+    ASSERT_TRUE(BodyHands::Write(*c.profile, hands, expected));
     EXPECT_EQ(entry.ledger.state(), expected);
     EXPECT_TRUE(entry.ledger.pending_commands().empty());
     EXPECT_EQ(c.Hands().object, kParcel);
@@ -858,6 +864,57 @@ TEST(HeldObjectCustody, ResetHolderKeepsItem) {
     ASSERT_EQ(c.Run().status, StepStatus::Published);
     EXPECT_EQ(c.Hands().object, kParcel);
     EXPECT_TRUE(c.graph.ground.empty());
+}
+
+// The first press after either kind of reset lets go. A press sealed before it stays refused.
+TEST(HeldObjectCustody, FirstPressAfterAResetLetsGo) {
+    for (const bool new_session : {true, false}) {
+        SCOPED_TRACE(new_session ? "new session" : "same session");
+        Course c;
+        auto& entry = *c.registry.Find(kPlayer);
+        auto start = entry.ledger.state();
+        start.session_epoch = start.control_epoch = 3;
+        entry.ledger = IntentLedger(start, c.profile->verbs);
+        c.Tick({Action(5, verbs::kGrab, kParcel)});
+        ASSERT_EQ(c.Hands().grab, 5u);
+
+        const auto drop = [&](std::uint32_t sequence, std::uint32_t named) {
+            BodyIntentV1 command;
+            command.key = kPlayer;
+            command.session_epoch = c.State().session_epoch;
+            command.control_epoch = c.State().control_epoch;
+            command.tick = c.State().tick + 1;
+            command.command_sequence = 1;
+            command.edges = {Address(sequence, HandVerb::Drop, named)};
+            return command;
+        };
+        const auto old = drop(6, 5);
+        const auto forged = drop(1, 1); // names what the reset is about to call press 1
+        ASSERT_TRUE(ResetBodyInput(entry, *c.profile, new_session ? 4 : 0));
+        EXPECT_EQ(entry.ledger.Admit(old).status, AdmitStatus::WrongEpoch);
+        EXPECT_EQ(entry.ledger.Admit(forged).status, AdmitStatus::WrongEpoch);
+        ASSERT_EQ(c.Run().status, StepStatus::Published);
+        ASSERT_EQ(c.Hands().object, kParcel);
+
+        c.Tick({Address(1, HandVerb::Drop, c.Hands().grab)});
+        for (int i = 0; i < 3 && c.Hands().object.valid(); ++i)
+            ASSERT_EQ(c.Run().status, StepStatus::Published);
+        EXPECT_EQ(c.Hands(), HandState{});
+    }
+}
+
+// A throw that is being charged ends with the connection, and the item stays in the hands.
+TEST(HeldObjectCustody, AResetEndsAChargedThrow) {
+    Course c;
+    c.Tick({Action(1, verbs::kGrab, kParcel)});
+    c.Tick({Action(2, verbs::kThrow)});
+    ASSERT_NE(c.Hands().charge, 0u);
+    ASSERT_TRUE(ResetBodyInput(*c.registry.Find(kPlayer), *c.profile, 0));
+    EXPECT_EQ(c.Hands().object, kParcel);
+    EXPECT_EQ(c.Hands().charge, 0u);
+    EXPECT_EQ(c.Hands().ticks, 0);
+    ASSERT_EQ(c.Run().status, StepStatus::Published);
+    EXPECT_EQ(c.Hands().object, kParcel);
 }
 
 TEST(HeldObjectCustody, Transfer) {

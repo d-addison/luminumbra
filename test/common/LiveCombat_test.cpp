@@ -325,6 +325,33 @@ TEST_F(LiveCombatTest, TheVeryFirstPressCanLetGoOfAGift) {
     EXPECT_FALSE(Hands(1).object.valid());
 }
 
+// Losing the connection starts the press numbers again. The item in the hand must follow.
+TEST_F(LiveCombatTest, TheFirstPressAfterAReconnectCanLetGo) {
+    const auto id = Take();
+    ASSERT_TRUE(Tick({}, {{1, Input(1, Hand(body::HandVerb::Drop, Hands(1).grab))}}));
+    ASSERT_TRUE(Wait(3));
+    ASSERT_FALSE(Hands(1).object.valid());
+    ASSERT_TRUE(Tick({}, {{1, Input(1, Grab(id))}}));
+    ASSERT_TRUE(Wait(3));
+    ASSERT_TRUE(Hands(1).object.valid());
+    ASSERT_GT(Hands(1).grab, body::kHeldBeforeFirstPress);
+    const auto old = Input(1, Hand(body::HandVerb::Drop, Hands(1).grab));
+    ASSERT_FALSE(old.empty());
+    const auto held = Hands(1).object;
+    ASSERT_TRUE(Tick({{SessionEventKind::Suspend, 1, 1, {}}}));
+    ASSERT_TRUE(Wait(3));
+    ASSERT_TRUE(Tick({{SessionEventKind::Resume, 1, 2, {}}}));
+    ASSERT_EQ(Hands(1).object, held);
+    (void)Tick({}, {{1, old}});
+    ASSERT_TRUE(Wait(3));
+    EXPECT_EQ(Hands(1).object, held);
+    const auto drop = Input(1, Hand(body::HandVerb::Drop, Hands(1).grab));
+    ASSERT_FALSE(drop.empty());
+    ASSERT_TRUE(Tick({}, {{1, drop}}));
+    ASSERT_TRUE(Wait(3));
+    EXPECT_FALSE(Hands(1).object.valid());
+}
+
 TEST_F(LiveCombatTest, OnlyTheFirstPressMayNameWhatWasHeldBeforeIt) {
     const auto encodes = [&](body::BodyEdge edge, std::uint32_t sequence, std::uint32_t named) {
         const auto poll = SessionWalkInput(State(1), 0.0f, 0.0f);

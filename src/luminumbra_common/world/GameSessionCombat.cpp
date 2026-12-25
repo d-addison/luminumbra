@@ -383,7 +383,7 @@ bool GameSession::RestoreHeldItem(const luminumbra::game::BipedPolicy& policy,
         return false;
     hands = {};
     hands.object = luminumbra::game::GroundItemKey(marked->first);
-    hands.grab = 1;
+    hands.grab = body::kHeldBeforeFirstPress;
     auto next = state;
     if (!body::BodyHands::Write(*policy.profile, hands, next))
         return false;

@@ -343,7 +343,7 @@ void LiveCombat::Receive(Fighter& a) {
         return;
     a.hands.object = GroundItemKey(gift->object);
     // No key was pressed for it, so it counts as the oldest press there is.
-    a.hands.grab = 1;
+    a.hands.grab = kHeldBeforeFirstPress;
     a.acquired = true;
     m_report.taken.push_back({a.key, gift->object, a.hands.grab});
 }
