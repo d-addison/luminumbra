@@ -263,6 +263,35 @@ void cursor_enter_callback(GLFWwindow* window, int entered) {
         ImGui_ImplGlfw_CursorEnterCallback(window, entered);
 }
 
+namespace {
+
+struct NavigationKey {
+    Input::GamepadButton button;
+    int glfw;
+    int imgui;
+    bool items_only = false; // means something on the page of a chest or the pack
+};
+constexpr NavigationKey kUiNavigationKeys[] = {
+    {Input::GamepadButton::DpadUp, GLFW_KEY_UP, ImGuiKey_UpArrow},
+    {Input::GamepadButton::DpadDown, GLFW_KEY_DOWN, ImGuiKey_DownArrow},
+    {Input::GamepadButton::DpadLeft, GLFW_KEY_LEFT, ImGuiKey_LeftArrow},
+    {Input::GamepadButton::DpadRight, GLFW_KEY_RIGHT, ImGuiKey_RightArrow},
+    {Input::GamepadButton::A, GLFW_KEY_ENTER, ImGuiKey_Enter},
+    {Input::GamepadButton::RightBumper, GLFW_KEY_TAB, ImGuiKey_Tab},
+    {Input::GamepadButton::LeftBumper, GLFW_KEY_H, ImGuiKey_H, true},
+    {Input::GamepadButton::X, GLFW_KEY_X, ImGuiKey_X, true},
+    {Input::GamepadButton::Y, GLFW_KEY_E, ImGuiKey_E, true}};
+
+} // namespace
+
+int UiNavigationKey(Input::GamepadButton button, bool items_page) {
+    for (const auto& key : kUiNavigationKeys) {
+        if (key.button == button && (items_page || !key.items_only))
+            return key.glfw;
+    }
+    return GLFW_KEY_UNKNOWN;
+}
+
 void DispatchUiNavigation(GLFWwindow* window, Input::GamepadInput& pad) {
     auto& b = CallbackBindings(window);
     if (!b.router)
@@ -297,27 +326,12 @@ void DispatchUiNavigation(GLFWwindow* window, Input::GamepadInput& pad) {
         else if (pad.NavigationPressed(InputAction::Screenshot))
             b.app->hud.freeCamera.RequestScreenshot();
     } else {
-        struct NavigationKey {
-            Button button;
-            int glfw;
-            ImGuiKey imgui;
-            bool items_only = false; // means something on the page of a chest or the pack
-        };
-        constexpr NavigationKey keys[] = {{Button::DpadUp, GLFW_KEY_UP, ImGuiKey_UpArrow},
-                                          {Button::DpadDown, GLFW_KEY_DOWN, ImGuiKey_DownArrow},
-                                          {Button::DpadLeft, GLFW_KEY_LEFT, ImGuiKey_LeftArrow},
-                                          {Button::DpadRight, GLFW_KEY_RIGHT, ImGuiKey_RightArrow},
-                                          {Button::A, GLFW_KEY_ENTER, ImGuiKey_Enter},
-                                          {Button::RightBumper, GLFW_KEY_TAB, ImGuiKey_Tab},
-                                          {Button::LeftBumper, GLFW_KEY_TAB, ImGuiKey_Tab, true},
-                                          {Button::X, GLFW_KEY_X, ImGuiKey_X, true},
-                                          {Button::Y, GLFW_KEY_E, ImGuiKey_E, true}};
-        for (const auto& [button, glfw, imgui, items_only] : keys) {
+        for (const auto& [button, glfw, imgui, items_only] : kUiNavigationKeys) {
             if (!edge(button) || (items_only && !items))
                 continue;
             if (owner == InputOwner::Developer && ImGui::GetCurrentContext()) {
-                ImGui::GetIO().AddKeyEvent(imgui, true);
-                ImGui::GetIO().AddKeyEvent(imgui, false);
+                ImGui::GetIO().AddKeyEvent(static_cast<ImGuiKey>(imgui), true);
+                ImGui::GetIO().AddKeyEvent(static_cast<ImGuiKey>(imgui), false);
             } else if (owner == InputOwner::RmlUi && *b.uiManager) {
                 Rml_UIManager::KeyCallback(window, glfw, 0, GLFW_PRESS, 0);
                 Rml_UIManager::KeyCallback(window, glfw, 0, GLFW_RELEASE, 0);

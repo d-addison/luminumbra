@@ -19,6 +19,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <initializer_list>
 #include <memory>
@@ -291,6 +292,22 @@ TEST_F(InputCaptureOneShotTest, BackDoesNotDismissPauseUnderAnotherRegisteredMen
     Key(GLFW_KEY_ESCAPE, GLFW_RELEASE);
     EXPECT_TRUE(app_.hud.paused);
     EXPECT_EQ(router_.Contexts().Focused(), pause);
+}
+
+TEST(UiNavigationKeys, TheLeftBumperHoldsAnItemAndNoTwoButtonsMeanTheSame) {
+    using Luminumbra::Client::Input::GamepadButton;
+    EXPECT_EQ(UiNavigationKey(GamepadButton::LeftBumper, true), GLFW_KEY_H);
+    EXPECT_EQ(UiNavigationKey(GamepadButton::LeftBumper, false), GLFW_KEY_UNKNOWN);
+    EXPECT_EQ(UiNavigationKey(GamepadButton::RightBumper, true), GLFW_KEY_TAB);
+    std::vector<int> keys;
+    for (int button = 0; button < static_cast<int>(GamepadButton::Count); ++button) {
+        const int key = UiNavigationKey(static_cast<GamepadButton>(button), true);
+        if (key == GLFW_KEY_UNKNOWN)
+            continue;
+        EXPECT_EQ(std::count(keys.begin(), keys.end(), key), 0) << key;
+        keys.push_back(key);
+    }
+    EXPECT_EQ(keys.size(), 9u);
 }
 
 TEST_F(InputCaptureOneShotTest, FreeCameraGamepadChordAndBackNeverReachThePlayer) {
