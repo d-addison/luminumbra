@@ -26,6 +26,7 @@ the rig source and the checks. The tool
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -344,6 +345,20 @@ def compare_with_races(measured: dict, races_file: Path, race: str) -> list[str]
     return lines
 
 
+def refresh_manifest_mesh(stage: Path, stem: str) -> None:
+    """The processor pins the mesh it wrote in the kit manifest. Putting the head's triangles
+    first rewrites that mesh, so the pin is made again for the file that is shipped."""
+    path = stage / f"{stem}.body_rig.manifest.json"
+    if not path.is_file():
+        return
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    mesh = stage / f"{stem}.lmesh"
+    data = mesh.read_bytes()
+    manifest["mesh"]["sha256"] = hashlib.sha256(data).hexdigest()
+    manifest["mesh"]["bytes"] = len(data)
+    path.write_text(json.dumps(manifest, separators=(",", ":"), sort_keys=True), encoding="utf-8")
+
+
 def build(race: str, source: Path, out: Path, processor: Path, rig_source: Path | None) -> Path:
     recipe = load_recipe(race)
     stem = recipe["name"]
@@ -376,6 +391,7 @@ def build(race: str, source: Path, out: Path, processor: Path, rig_source: Path 
         mesh = read_lmesh(stage / f"{stem}.lmesh")
         hide = recipe.get("hide_joint", recipe["head_joint"])
         hide_first(stage / f"{stem}.lmesh", hide)
+        refresh_manifest_mesh(stage, stem)
         mesh = read_lmesh(stage / f"{stem}.lmesh")
         ranges = head_ranges(mesh, hide)
         check_hidden_run(ranges, f"{stem}: ")

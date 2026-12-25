@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests of the character pack compiler's own logic. The asset processor is not run here."""
 
+import hashlib
 import json
 import shutil
 import struct
@@ -222,6 +223,8 @@ class CharacterKit(unittest.TestCase):
             # The rig source the engine reads has no field it does not know.
             f'if grep -q clip_speeds_m_s "$(dirname "$1")/lowhead.body_rig_source.json"; then exit 7; fi\n'
             f'cp "{self.root}/fixed.lmesh" "$2"\n'
+            # The real processor pins the mesh it wrote in the kit manifest.
+            f'printf \'{{"mesh":{{"bytes":1,"file":"lowhead.lmesh","sha256":"0"}}}}\' > "$(dirname "$2")/lowhead.body_rig.manifest.json"\n'
             f'for c in {names}; do printf x > "$(dirname "$2")/lowhead.$c.lanim"; done\n',
             encoding="utf-8")
         processor.chmod(0o755)
@@ -232,6 +235,14 @@ class CharacterKit(unittest.TestCase):
         written = json.loads((pack / "character.json").read_text(encoding="utf-8"))
         self.assertEqual(written["clip_speeds_m_s"], {"walk": 1.25, "run": 6.0})
         self.assertEqual(written["roles"]["player"]["head_hidden"][0]["first"], 0)
+
+    def test_the_manifest_pins_the_mesh_that_is_shipped_after_the_head_moves_first(self):
+        pack = self.build_with({"walk": 1.25, "run": 6.0}, ["idle", "walk", "run"])
+        manifest = json.loads((pack / "lowhead.body_rig.manifest.json").read_text(encoding="utf-8"))
+        shipped = (pack / "lowhead.lmesh").read_bytes()
+        self.assertNotEqual(shipped, (self.root / "fixed.lmesh").read_bytes())
+        self.assertEqual(manifest["mesh"]["sha256"], hashlib.sha256(shipped).hexdigest())
+        self.assertEqual(manifest["mesh"]["bytes"], len(shipped))
 
     def test_a_jog_clip_is_carried_with_its_speed(self):
         pack = self.build_with({"walk": 1.25, "jog": 3.6, "run": 6.0}, ["idle", "walk", "jog", "run"])
