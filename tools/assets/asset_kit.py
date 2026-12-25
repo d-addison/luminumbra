@@ -783,6 +783,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--admission", choices=ADMISSIONS, default="mod")
     parser.add_argument("--variations", type=Path, help="variation_set.v1 sidecar for the complete kit")
     parser.add_argument("--merge", action="store_true", help="treat the manifests as every bundle of one split kit")
+    parser.add_argument("--cover-surface", nargs=2, metavar=("DIR", "SHA256"),
+                        help="validate the cover_kit_surface.v1 in DIR (surface.json and its images) against the kit parts")
     args = parser.parse_args(argv)
     try:
         materials = material_ids(args.materials) if args.materials else None
@@ -793,8 +795,11 @@ def main(argv: list[str] | None = None) -> int:
             directory, pin = args.matlib
             library = pin, matlib.load(directory, pin, args.materials)[1]
         summaries = []
+        kinds: dict[str, str] = {}
         for path in args.manifests:
             manifest = read_manifest(path)
+            kinds.update({part["id"]: part["kind"] for part in (manifest.get("parts", []) if isinstance(manifest, dict) else [])
+                          if isinstance(part, dict) and "id" in part and "kind" in part})
             glbs = read_glbs(manifest, args.glb_dir) if args.glb_dir else None
             summaries.append(load_manifest(manifest, glbs, materials, library, strict=args.strict,
                                            admission=args.admission))
@@ -810,6 +815,12 @@ def main(argv: list[str] | None = None) -> int:
                 sidecar = candidate
         if sidecar:
             load_variation_sets(kit, sidecar.read_text(encoding="utf-8"))
+        if args.cover_surface:
+            import cover_surface
+            try:
+                cover_surface.load_directory(Path(args.cover_surface[0]), args.cover_surface[1], kinds)
+            except cover_surface.SurfaceError as error:
+                raise KitError(str(error)) from error
         if args.admission != "mod":
             require(kit["bundle"]["count"] == 1, "merge bundles before variety admission")
             require(args.glb_dir, "variety admission requires --glb-dir")

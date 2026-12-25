@@ -712,6 +712,164 @@ SceneTextures::upload_model_page(const std::array<StaticTexture, 3>& maps) {
     return page;
 }
 
+namespace {
+// Every page must agree with the first, because they become layers of one image.
+void check_cover_pages(std::span<const std::array<StaticTexture, 3>> pages) {
+    if (pages.empty() || pages.size() > 16)
+        throw std::invalid_argument("a cover surface has one to sixteen pages");
+    for (const auto& page : pages) {
+        for (std::size_t map = 0; map < page.size(); ++map) {
+            const auto& first = pages.front()[map];
+            const auto& texture = page[map];
+            check_page_map(texture, map);
+            const bool same = texture.storage == first.storage &&
+                              texture.mips.size() == first.mips.size() &&
+                              texture.mips.front().width == first.mips.front().width &&
+                              texture.mips.front().height == first.mips.front().width;
+            if (!same)
+                throw std::invalid_argument("cover pages differ in size, levels or storage");
+        }
+    }
+}
+
+std::string cover_key(std::size_t map) {
+    return std::string("cover_surface_") + kPageMaps[map];
+}
+} // namespace
+
+SceneTextures::CoverArrays
+SceneTextures::upload_device_cover(PassResources& device,
+                                   std::span<const std::array<StaticTexture, 3>> pages) {
+    CoverArrays arrays;
+    for (std::size_t map = 0; map < 3; ++map) {
+        const auto& first = pages.front()[map];
+        auto& owned = m_coverPages.emplace_back();
+        const auto key = cover_key(map);
+        owned.image =
+            m_render_registry.create_layers(device,
+                                            key,
+                                            {.side = first.mips.front().width,
+                                             .layers = static_cast<u32>(pages.size()),
+                                             .levels = static_cast<u32>(first.mips.size()),
+                                             .format = page_format(first),
+                                             .srgb_blocks = map == 0},
+                                            key.c_str());
+        for (std::size_t layer = 0; layer < pages.size(); ++layer) {
+            const auto& texture = pages[layer][map];
+            for (std::size_t level = 0; level < texture.mips.size(); ++level) {
+                const auto bytes = std::as_bytes(std::span(texture.mips[level].rgba8));
+                if (!owned.image ||
+                    !device.write(
+                        owned.image, static_cast<u32>(level), static_cast<u32>(layer), bytes))
+                    throw std::runtime_error("the device refused a cover page");
+                owned.bytes += bytes.size();
+            }
+        }
+        arrays.maps[map] = owned.image;
+    }
+    return arrays;
+}
+
+SceneTextures::CoverArrays
+SceneTextures::upload_cover_pages(std::span<const std::array<StaticTexture, 3>> pages) {
+    check_cover_pages(pages);
+    release_cover_pages();
+    if (auto* device = PassResources::current())
+        return upload_device_cover(*device, pages);
+    const Gl::TextureUnpack unpack;
+    float anisotropy = 1.0f;
+    if (GLAD_GL_VERSION_4_6 ||
+        glfwExtensionSupported("GL_ARB_texture_filter_anisotropic") == GLFW_TRUE ||
+        glfwExtensionSupported("GL_EXT_texture_filter_anisotropic") == GLFW_TRUE)
+        anisotropy = Gl::query_max_texture_anisotropy(8.0f);
+    CoverArrays arrays;
+    for (std::size_t map = 0; map < 3; ++map) {
+        const auto& first = pages.front()[map];
+        const bool blocks = first.storage == StaticStorage::Bc7;
+        const bool srgb = map == 0;
+        auto& owned = m_coverPages.emplace_back();
+        glGenTextures(1, &owned.name);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, owned.name);
+        const auto key = cover_key(map);
+        Gl::label_gl_object(GL_TEXTURE, owned.name, key.c_str());
+        const auto format = page_format(first);
+        glTexStorage3D(GL_TEXTURE_2D_ARRAY,
+                       static_cast<GLsizei>(first.mips.size()),
+                       Gl::native_format(format).storage,
+                       static_cast<GLsizei>(first.mips.front().width),
+                       static_cast<GLsizei>(first.mips.front().height),
+                       static_cast<GLsizei>(pages.size()));
+        for (std::size_t layer = 0; layer < pages.size(); ++layer) {
+            const auto& texture = pages[layer][map];
+            for (std::size_t i = 0; i < texture.mips.size(); ++i) {
+                const auto& mip = texture.mips[i];
+                const auto level = static_cast<GLint>(i);
+                const auto w = static_cast<GLsizei>(mip.width);
+                const auto h = static_cast<GLsizei>(mip.height);
+                const auto z = static_cast<GLint>(layer);
+                if (blocks)
+                    glCompressedTexSubImage3D(GL_TEXTURE_2D_ARRAY,
+                                              level,
+                                              0,
+                                              0,
+                                              z,
+                                              w,
+                                              h,
+                                              1,
+                                              srgb ? GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM
+                                                   : GL_COMPRESSED_RGBA_BPTC_UNORM,
+                                              static_cast<GLsizei>(mip.rgba8.size()),
+                                              mip.rgba8.data());
+                else
+                    glTexSubImage3D(GL_TEXTURE_2D_ARRAY,
+                                    level,
+                                    0,
+                                    0,
+                                    z,
+                                    w,
+                                    h,
+                                    1,
+                                    GL_RGBA,
+                                    GL_UNSIGNED_BYTE,
+                                    mip.rgba8.data());
+                owned.bytes += mip.rgba8.size();
+            }
+        }
+        repeat_with_mips();
+        glTexParameteri(
+            GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_LEVEL, static_cast<GLint>(first.mips.size()) - 1);
+        Gl::set_bound_texture_array_anisotropy(anisotropy);
+        m_render_registry.track_texture_allocation(key,
+                                                   owned.name,
+                                                   array_description(first.mips.front().width,
+                                                                     static_cast<u32>(pages.size()),
+                                                                     page_format(first)),
+                                                   static_cast<u32>(first.mips.size()));
+        arrays.names[map] = owned.name;
+        arrays.maps[map] = Gl::Resources::import_texture(
+            m_render_registry, key, owned.name, ViewDimension::Array2D);
+    }
+    glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+    return arrays;
+}
+
+void SceneTextures::release_cover_pages() {
+    for (auto& map : m_coverPages) {
+        if (map.image)
+            (void)m_render_registry.release(map.image);
+        else
+            Gl::Resources::destroy_tracked_texture(m_render_registry, map.name);
+    }
+    m_coverPages.clear();
+}
+
+std::size_t SceneTextures::cover_page_bytes() const {
+    std::size_t bytes = 0;
+    for (const auto& map : m_coverPages)
+        bytes += map.bytes;
+    return bytes;
+}
+
 void SceneTextures::release_model_pages() {
     for (auto& map : m_modelPages) {
         if (map.image)
@@ -1199,6 +1357,7 @@ void SceneTextures::bind_ground_patch() const {
 
 void SceneTextures::destroy() {
     release_model_pages();
+    release_cover_pages();
     if (m_groundPatch != 0)
         glDeleteTextures(1, &m_groundPatch);
     m_groundPatch = 0;

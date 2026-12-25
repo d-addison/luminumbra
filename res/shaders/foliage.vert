@@ -29,7 +29,8 @@
 //   3: sway (vec2)       per-instance raw wind input (world XZ)
 //   4: phase (f16)       per-instance sway phase offset (radians)
 //   5: facing (f16)      yaw of the card in the XZ plane (radians)
-//   6: rampIndex (f32)   one-based seasonal palette index
+//   6: rampIndex (f32)   one-based seasonal palette index, plus 1024 * cover
+//                        surface page (0 = the procedural blade, no page)
 // ===========================================================================
 
 layout (location = 0) in vec3  aPos;
@@ -66,6 +67,7 @@ out VS_OUT {
     vec3  worldNormal;
     vec4  currClip;   // unjittered current clip position (for motion vectors)
     vec4  prevClip;   // unjittered previous clip position (previous-time sway)
+    flat int coverPage; // one-based cover surface page, 0 for the procedural blade
 } vs_out;
 
 // Consolidated wind sway displacement at a given wall-clock time. Both current
@@ -94,6 +96,7 @@ void emitCulled(vec3 worldPos) {
     vs_out.worldNormal = vec3(0.0, 1.0, 0.0);
     vs_out.currClip = vec4(0.0);
     vs_out.prevClip = vec4(0.0);
+    vs_out.coverPage = 0;
 }
 
 void main() {
@@ -169,8 +172,14 @@ void main() {
 
     vs_out.texCoord = vec2(cornerX * 0.5 + 0.5, cornerY);
     vs_out.color = aColor;
-    if (aRampIndex >= 1.0 && aRampIndex <= 256.0) {
-        uvec3 keys = u_seasonRamps[int(aRampIndex) - 1];
+    // A cover surface page rides above the ramp: rampIndex = ramp + 1024 * page.
+    // Every value below 1024 (all kits without a surface) splits to page 0 and the
+    // unchanged ramp, bit for bit.
+    float page = clamp(floor(aRampIndex / 1024.0), 0.0, 16.0);
+    float ramp = aRampIndex - page * 1024.0;
+    vs_out.coverPage = int(page);
+    if (ramp >= 1.0 && ramp <= 256.0) {
+        uvec3 keys = u_seasonRamps[int(ramp) - 1];
         mat4 ramp = transpose(mat4(unpackUnorm4x8(keys.r), unpackUnorm4x8(keys.g),
                                    unpackUnorm4x8(keys.b), vec4(0.0)));
         vs_out.color.rgb *= seasonTint(ramp, aPos.xz) * (255.0 / 64.0);

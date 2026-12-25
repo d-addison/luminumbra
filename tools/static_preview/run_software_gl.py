@@ -65,6 +65,8 @@ SHADER_CASES = frozenset({("ShaderScene", name) for name in (
     "BirchAndPineTurnByStandAndKeepUnrampedCardsUnchanged",
     "CanopyReducesCoveredSnowTexelsAndHollowsCollectWater",
     "GrassHasSeparatedBladesAndClutterHasCutoutCorners")} | {
+        ("CoverScene", name) for name in ("ALeafIsLitFromBehindAndAPageNeverBoundKeepsTheBlade",
+                                          "TheCostOfADensePatch")} | {
         ("HdrScene", name) for name in ("GlossyMetalVarianceAgainstSixteenSamples",
                                         "IndirectSpecularUsesViewDependentOcclusion",
                                         "EmissionBloomThresholdAndTonemapOnly",

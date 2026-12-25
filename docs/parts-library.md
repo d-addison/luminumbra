@@ -258,6 +258,8 @@ its generated plant. The cards show every species variant. Near the camera, a sh
 cards also gets the part's real mesh. That needs a last LOD of at most 800 triangles, the
 average budget of `ModelDetail.h`. A part without one stays on cards and logs a notice.
 
+Cover can bring its own textures and leaf light, see @ref parts-cover-surface.
+
 Near meshes sway in the same wind as grass and trees. A part with `_WIND` (trunk, branch,
 flutter and phase, as in a canopy) uses its own weights. Without it, the engine derives them
 from height: the root stands still and the top moves most. Give a stiff plant such as a cactus
@@ -561,6 +563,71 @@ The far picture is baked from the same pages and keeps the same share. It has on
 roughness for the leaves and one roughness for the wood. The share and tint have 32 steps. The
 seasons still tint the leaves. Snow settles on them and stops the light that crosses. A refused
 surface keeps the engine's trees and textures.
+
+### Cover surfaces {#parts-cover-surface}
+
+Ground cover from a kit is drawn as pairs of cards. Without a surface the cards are the
+engine's drawn blades, which have no colour, normal or surface maps and let no light through.
+A kit can give each cover part a surface instead. A part without a page keeps its drawn blades,
+and a kit without a surface, such as every kit made before this field, draws as it did.
+
+Add `"surface": {"directory": "cover/surface", "sha256": "<surface.json sha256>"}` to the
+`cover` role of `kit.json`. The directory holds a `surface.json` in the same style as
+@ref parts-canopy-surface:
+
+```json
+{
+  "schema": "cover_kit_surface.v1",
+  "pages": [
+    {"part": "fern",
+     "base_color": {"path": "fern_color.ktx2", "sha256": "..."},
+     "normal": {"path": "fern_normal.ktx2", "sha256": "..."},
+     "orm": {"path": "fern_orm.ktx2", "sha256": "..."},
+     "transmitted_light": 0.5, "transmitted_tint": [0.8, 0.9, 0.3],
+     "back_tint": [0.8, 0.9, 0.8], "thickness": "orm_alpha",
+     "alpha_cutoff": 0.5, "double_sided": true}
+  ]
+}
+```
+
+- `part` is a scatter part of the same kit and appears once. The page is drawn on every card of
+  that part, whatever the shape of its leaf or frond: the maps are laid over the card, whose
+  root is the bottom edge of the image, and the cut-out alpha shapes it.
+- At most 16 pages. Every image of every page is a square KTX2 file with a full mip chain, and
+  all of them share one side, a power of two from 4 to 1024. An image is at most 8 MiB.
+- `base_color` is sRGB and its alpha is the cut-out. It multiplies the colour of each plant, so
+  the seasons and the wetness still change the plant. `normal` is a tangent-space normal in the
+  OpenGL convention, laid over the card. `orm` holds occlusion in red, and roughness and
+  metallic, which the cover shader carries but does not use. Occlusion darkens the ambient light
+  of the card.
+- Memory: one page is three images. With BC7 that is about three times side x side x 4/3 bytes,
+  4 MiB at 1024 and 1 MiB at 512; 16 pages of 1024 are 64 MiB. A GPU without BC7 needs four
+  times as much. The pack limits and the kit residency limits still apply, and the pages are
+  counted as pinned texture memory. Use 512 or less for plants that fill a patch.
+- Light through leaves follows the tree rules: `transmitted_light` (0 to 1, default 0) is the
+  share of light that crosses the leaf, `transmitted_tint` (default white, linear RGB) its colour,
+  and the share at a pixel is `transmitted_light` x thickness x cut-out alpha. With
+  `"thickness": "orm_alpha"` the thickness is the alpha of the `orm` image, which needs
+  `transmitted_light` above 0; without it the thickness is one. The light is lit from the far side
+  with the same cosine as a canopy leaf, for the sun and for the moon. Settled snow stops it.
+- The back of a card is the side that faces away from the eye. Its normal is flipped, so a
+  leaf seen from behind is lit like one seen from the front. `back_tint` (default white, linear
+  RGB) multiplies the colour there, for a paler underside. `"double_sided": false` hides the back.
+- `alpha_cutoff` (0.05 to 0.95, default 0.5) is the edge of the cut-out. The shader sharpens
+  the edge from the screen-space slope of the alpha, so a leaf does not thin out as it shrinks.
+  The checker also measures plain RGBA8 images, and refuses one whose coverage in a mip of 8
+  pixels or more differs from the full size by more than a fifth plus one percent of the image.
+  A block-compressed image cannot be measured by the checker. Build its mips so that each keeps
+  the coverage of the one above, as for tree leaves.
+- Wind: near meshes use their `_WIND` weights. Cards use the root-to-tip weights of the
+  variant, which the surface does not change.
+
+The checker reads and checks the surface with
+`asset_kit.py --cover-surface <directory> <surface.json sha256>`. A surface that fails to
+transcode or upload at startup is logged and the cover keeps its drawn blades. The pages cost
+three more samples a pixel, and a dense patch costs more than blades; measure it with the opt-in
+test `CoverScene.TheCostOfADensePatch` of `shader_scene_render_test`
+(`LUMINUMBRA_MEASURE_COVER_PATCH=1`).
 
 ## Meshopt release candidates {#parts-meshopt}
 

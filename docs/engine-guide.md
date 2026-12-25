@@ -1288,6 +1288,15 @@ The weather fog layer activates for fog weather; clear-air haze belongs to the
 aerial pass. Both layers account for how much of an elevated sightline passes
 through air near the ground.
 
+Ground cover from a kit may carry a surface page (`cover_kit_surface.v1`,
+@ref parts-cover-surface). The page index rides above the palette index in the instance's
+`rampIndex` (1024 per page), so the 40-byte instance and the scatter compute shader do not
+change, and a card without a page keeps the drawn blade bit for bit. `foliage.frag` then reads
+three layered images, lights the leaf from behind with the canopy rules (`u_leafLight` of
+`g_buffer.frag`: share x thickness x cut-out, snow stops it), flips the normal on the side
+that faces away from the eye, and applies the page's back tint. Both devices draw it: OpenGL
+binds the arrays on texture units 12 to 14, Vulkan through the program's resources.
+
 Live thunder and lightning consume the same visible weather events, including
 the strike tick, storm salt, position and magnitude. The terrain height sampled
 at impact fixes both the listener distance and the base of the bolt. Thunder

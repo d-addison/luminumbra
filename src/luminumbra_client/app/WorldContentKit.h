@@ -160,6 +160,8 @@ struct WorldContentKit {
     std::vector<BiomeContent> biomes; // First-match order, not indexed by biome ID.
     std::map<std::string, std::vector<std::string>> speciesVariants;
     std::set<std::string> treeSpecies;
+    // Scatter part to its one-based cover surface page. Empty: procedural blades.
+    std::map<std::string, std::uint32_t> coverSlots;
     KitAdmission admission = KitAdmission::Mod;
     std::vector<std::string> warnings;
     VariationSets variations;

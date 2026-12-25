@@ -44,7 +44,7 @@ import prop_rig
 VERSION = "0.2.0"
 MODULES = ("kit_check.py", "kit_contract.py", "kit_geometry.py", "prop_rig.py", "validate_glb.py",
            "kit_finish.py", "kit_finish.json")
-ASSET_MODULES = ("asset_kit.py", "physical_materials.py", "matlib.py")
+ASSET_MODULES = ("asset_kit.py", "physical_materials.py", "matlib.py", "cover_surface.py")
 MANIFESTS = ("asset_kit.v1", "asset_kit.v2", "prop_rig.v1")
 SIDECARS = ("receipt.json", "materials.json", "variation_sets.json")
 PROFILES = ("auto", *MANIFESTS, "ordinary", "rigid", "skinned", "static_morph")

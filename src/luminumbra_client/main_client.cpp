@@ -3370,6 +3370,9 @@ int main(int argc, char* argv[]) {
                 trees->kit, trees->anchor, std::move(trees->variants));
             renderPipeline.set_canopy_pages(std::move(trees->pages));
         }
+        // Ground cover keeps its drawn blades unless the kit brings a surface for it.
+        if (auto& surface = g_app.kits.Content().coverSurface)
+            renderPipeline.set_cover_surface(std::move(*surface));
         // Always: caves are dressed from the engine's own parts when no kit is installed.
         renderPipeline.set_world_static_draws(true);
         // Before any world opens: the drawn kit rocks also block.

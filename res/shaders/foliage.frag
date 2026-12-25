@@ -49,6 +49,7 @@ in VS_OUT {
     vec3  worldNormal;
     vec4  currClip;
     vec4  prevClip;
+    flat int coverPage; // one-based cover surface page, 0 for the procedural blade
 } fs_in;
 
 uniform vec2  u_renderSize;
@@ -72,6 +73,20 @@ uniform float u_cloudBiomeVariation;  // biome coverage bias
 uniform float u_cloudPlaneHeight;     // world Y of the cloud sheet
 uniform float u_cloudShadowStrength;  // [0,1] max darkening under a cloud core
 uniform vec3  u_cloudSunDir;          // sun TRAVEL direction (== u_sunDirection)
+
+// Cover surface (kit ground cover). Pages are layers of three arrays with one
+// shared side. A page is three vec4 in u_coverPage, in this order:
+//   [0] transmitted tint rgb, transmitted_light     (same meaning as a tree leaf)
+//   [1] back tint rgb, alpha cut-off
+//   [2] x: 1 when thickness is in the ORM alpha, y: 1 when the back is drawn,
+//       z: 1 when the page is bound (a draw with no maps keeps the plain blade)
+// Page 0 (no surface) never reads any of this, so older kits draw as before.
+const int COVER_PAGES = 16;
+uniform vec4 u_coverPage[COVER_PAGES * 3];
+uniform sampler2DArray u_coverColor;  // sRGB colour, alpha is the leaf cut-out
+uniform sampler2DArray u_coverNormal; // tangent-space (OpenGL) normal, card frame
+uniform sampler2DArray u_coverOrm;    // occlusion, roughness, metallic, thickness
+uniform float u_snowCover = 0.0;      // settled snow, 0 to 1 (stops leaf light)
 
 layout (location = 0) out vec4 FragColor;
 layout (location = 1) out vec2 gMotionVector;
@@ -162,32 +177,99 @@ float bladeDistance(vec2 p, float root, float lean, float height) {
     return max(abs(p.x - center) - halfWidth, p.y - height);
 }
 
+// Same filtered cosines as scatterCosine in lighting_pass.frag, so a cover leaf
+// and a tree leaf spread light over the same angles.
+float scatterCosine(float cosine, float offset) {
+    const float width = .45;
+    float x = cosine + offset;
+    float shoulder = max(width - abs(x), 0.0);
+    float filtered = max(x, 0.0) + shoulder * shoulder / (4.0 * width);
+    return filtered / ((1.0 + offset) * (1.0 + offset) + width * width / 3.0);
+}
+
+// Cut-out coverage that does not shrink in the small mips. A blurred alpha keeps
+// its cut-off contour where the full-size edge was, so measuring the distance to
+// that contour in screen space (rather than comparing the raw alpha) holds the
+// leaf's coverage at any mip and still anti-aliases the edge.
+float coverCoverage(float a, float cutoff) {
+    float width = max(fwidth(a), 1.0 / 128.0);
+    return clamp((a - cutoff) / width + 0.5, 0.0, 1.0);
+}
+
 uniform vec3 u_cameraPos;
 void main() {
-    vec2 p = vec2(fs_in.texCoord.x * 2.0 - 1.0, fs_in.texCoord.y);
-    // Three separated blades per card instead of one full-width conical taper.
-    // Fixed work per fragment; placement, instance count and wind stay unchanged.
-    float grassDistance = min(bladeDistance(p, -0.55, -0.20, 0.78),
-                              min(bladeDistance(p, 0.0, 0.16, 1.0),
-                                  bladeDistance(p, 0.55, 0.20, 0.88)));
-    // Non-swaying pebbles/twigs also need a silhouette: their crossed cards
-    // previously had alpha 1 right out to all four rectangular corners.
-    float clutterDistance = length(vec2(p.x, p.y * 2.0 - 1.0)) - 1.0;
-    float silhouette = fs_in.color.a > 0.5 ? grassDistance : clutterDistance;
-    float edgeAA = max(fwidth(silhouette), 0.015);
-    float alpha = (1.0 - smoothstep(-edgeAA, edgeAA, silhouette)) * fs_in.fade;
-    if (alpha < 0.02) {
-        discard;
-    }
-
+    int page = fs_in.coverPage;
+    if (page > 0 && u_coverPage[(min(page, COVER_PAGES) - 1) * 3 + 2].z < 0.5)
+        page = 0;
     vec3 albedo = fs_in.color.rgb;
+    vec3 N = normalize(fs_in.worldNormal);
+    vec3 leafNormal = N;   // The card or leaf surface normal, facing the viewer.
+    float leafShare = 0.0; // Light that crosses the leaf, as in g_buffer.frag.
+    vec3 leafTint = vec3(1.0);
+    float alpha;
+    float cardOcclusion = 1.0;
+    if (page > 0) {
+        int at = (min(page, COVER_PAGES) - 1) * 3;
+        vec4 light = u_coverPage[at], back = u_coverPage[at + 1], flags = u_coverPage[at + 2];
+        // The image rows run top down, the card runs root up.
+        vec3 uv = vec3(fs_in.texCoord.x, 1.0 - fs_in.texCoord.y, float(page - 1));
+        // Sample everything before any discard: derivatives stop at a Vulkan kill.
+        vec4 texel = texture(u_coverColor, uv);
+        vec3 tangent = texture(u_coverNormal, uv).xyz * 2.0 - 1.0;
+        vec4 orm = texture(u_coverOrm, uv);
+        float cut = coverCoverage(texel.a, back.a);
+        alpha = cut * fs_in.fade;
+        if (alpha < 0.02) {
+            discard;
+        }
+        // Card frame: front normal across the card, tangent along it, up the root.
+        vec3 face = normalize(vec3(N.x, 0.0, N.z));
+        vec3 side = vec3(face.z, 0.0, -face.x);
+        tangent.z = sqrt(max(1.0 - dot(tangent.xy, tangent.xy), 0.0));
+        vec3 mapped = normalize(tangent.x * side + tangent.y * vec3(0.0, 1.0, 0.0) + tangent.z * face);
+        // The back of the card is the other side of the leaf: its normal flips and
+        // it may take a paler tint. Taken from the camera so both backends agree.
+        bool backSide = dot(face, u_cameraPos - fs_in.worldPos) < 0.0;
+        if (backSide) {
+            if (flags.y < 0.5) {
+                discard;
+            }
+            mapped = -mapped;
+        }
+        leafNormal = mapped;
+        // Keep the up bias that lets ground cover catch the sky, around the new normal.
+        N = normalize(mapped + vec3(0.0, 1.6, 0.0));
+        albedo *= texel.rgb;
+        if (backSide) {
+            albedo *= back.rgb;
+        }
+        cardOcclusion = orm.r;
+        float thickness = flags.x > 0.5 ? orm.a : 1.0;
+        leafShare = light.a * thickness * cut;
+        leafTint = light.rgb;
+    } else {
+        vec2 p = vec2(fs_in.texCoord.x * 2.0 - 1.0, fs_in.texCoord.y);
+        // Three separated blades per card instead of one full-width conical taper.
+        // Fixed work per fragment; placement, instance count and wind stay unchanged.
+        float grassDistance = min(bladeDistance(p, -0.55, -0.20, 0.78),
+                                  min(bladeDistance(p, 0.0, 0.16, 1.0),
+                                      bladeDistance(p, 0.55, 0.20, 0.88)));
+        // Non-swaying pebbles/twigs also need a silhouette: their crossed cards
+        // previously had alpha 1 right out to all four rectangular corners.
+        float clutterDistance = length(vec2(p.x, p.y * 2.0 - 1.0)) - 1.0;
+        float silhouette = fs_in.color.a > 0.5 ? grassDistance : clutterDistance;
+        float edgeAA = max(fwidth(silhouette), 0.015);
+        alpha = (1.0 - smoothstep(-edgeAA, edgeAA, silhouette)) * fs_in.fade;
+        if (alpha < 0.02) {
+            discard;
+        }
+    }
 
     // Base-to-tip ambient-occlusion gradient: roots in self-shadow, tips fully
     // exposed. This is a MULTIPLIER on the scene light (never additive), so it
     // only ever darkens -- it cannot make a night blade glow.
-    float ao = mix(0.45, 1.0, fs_in.heightT); // darker root, fully lit tip
+    float ao = mix(0.45, 1.0, fs_in.heightT) * cardOcclusion; // darker root, fully lit tip
 
-    vec3 N = normalize(fs_in.worldNormal);
     vec4 surface = vec4(albedo, 0.85);
     applySurfaceWeather(surface, fs_in.worldPos, N.y, ao, u_surfaceResponse, 1.0, false);
     albedo = surface.rgb;
@@ -260,7 +342,17 @@ void main() {
     // their faces and were blowing out to bright yellow slivers (reading as fake lit decals,
     // not grass). A gentler direct + the existing green ambient keeps a believable lit-grass
     // body with bright TIPS (via the AO gradient) instead of uniform blown-out blades..
-    vec3 direct = (albedo / PI) * sunRadiance * ndl * (1.0 - directLoss) * 0.6;
+    vec3 sunLit = vec3(ndl);
+    float share = leafShare;
+    if (page > 0 && share > 0.0) {
+        // Leaf light, g_buffer.frag and lighting_pass.frag rules: the share is the
+        // authored light that crosses the leaf (times thickness and cut-out), snow
+        // stops it, and what remains is the tinted cosine from the far side.
+        share *= 1.0 - localSnowCover(u_snowCover, fs_in.worldPos, N.y);
+        float nl = dot(leafNormal, -normalize(u_sunDirection));
+        sunLit = mix(sunLit, leafTint * scatterCosine(-nl, 0.0), share);
+    }
+    vec3 direct = (albedo / PI) * sunRadiance * sunLit * (1.0 - directLoss) * 0.6;
 
     vec3 color = (ambient + direct) * ao;
     if (surface.a < 0.85) {
@@ -277,7 +369,11 @@ void main() {
     // Wrap the moon Lambert a little (half-lit) so vertical blade backs aren't pure
     // black under an overhead midnight moon; keep it dim. Blade albedo and the
     // cool moon colour retain a muted green hue with a cool cast.
-    float moonWrap = ndlMoon * 0.7 + 0.3;
+    vec3 moonWrap = vec3(ndlMoon * 0.7 + 0.3);
+    if (page > 0 && share > 0.0) {
+        float nlMoon = dot(leafNormal, -normalize(u_moonDir));
+        moonWrap = mix(moonWrap, leafTint * scatterCosine(-nlMoon, 0.0), share);
+    }
     vec3 moonFill = (albedo / PI) * u_moonRadiance *
                     (kMoonKeyScale * u_moonIllum * SUN_IRRADIANCE_SCALE) * moonWrap;
     float moonLuma = dot(moonFill, LUMA);

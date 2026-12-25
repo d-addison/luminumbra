@@ -5,6 +5,7 @@
 
 #include "BenchmarkGpuQueries.h"
 #include "CaptureManifest.h"
+#include "CoverSurface.h"
 #include "DiagnosticCapture.h"
 #include "luminumbra_client/app/GpuPassTiming.h"
 #include "luminumbra_common/core/SimulationClock.h"
@@ -1985,6 +1986,8 @@ public:
     // The surfaces of the trees set last, one for each of their roles. Empty keeps the engine's.
     // Every set_canopy call drops them.
     void set_canopy_pages(std::vector<CanopyPage> pages);
+    // The surface a kit gives its ground cover. Empty keeps the drawn blades. Before startup only.
+    void set_cover_surface(CoverSurface surface);
     // The tree that a single-atlas diagnostic shows; null before any tree is set.
     const Canopy* canopy() const {
         return m_canopies.empty() ? nullptr : m_canopies.front().get();
@@ -2017,6 +2020,10 @@ public:
     const std::string& canopy_refusal() const {
         return m_canopyRefusal;
     }
+    // Why startup kept the drawn blades for ground cover instead of a kit's surface.
+    const std::string& cover_refusal() const {
+        return m_coverRefusal;
+    }
 
 private:
     std::vector<std::shared_ptr<const Canopy>> m_canopies;
@@ -2024,6 +2031,11 @@ private:
     bool m_canopiesFromKit = false;
     std::string m_canopyRefusal;
     std::vector<CanopyPage> m_canopyPages;
+    CoverSurface m_coverSurface;
+    std::string m_coverRefusal;
+    // Uploads the cover pages and hands them to the foliage pass. A page that does not fit leaves
+    // the cover as drawn blades and is reported.
+    void install_cover_surface();
     // Uploads the pages over the engine's tree materials, which it returns for a fallback.
     std::vector<std::pair<std::string, StaticModelTex>> install_canopy_pages();
     void refresh_tree_atlases(TexturePoolConfig pool, bool shared);

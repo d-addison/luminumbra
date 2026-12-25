@@ -28,6 +28,7 @@
 namespace Luminumbra::Rendering::Rhi {
 struct ArrayRange;
 struct CausticsDraw;
+struct CoverMaps;
 struct FoliageInstance;
 struct IndexedRange;
 struct IndirectRange;
@@ -510,6 +511,9 @@ private:
     bool plan_waterfalls(const WaterfallDraw& draw, Program& program, Steps& steps);
     bool plan_particles(const ParticleDraw& draw, Program& program, Steps& steps);
     bool set_ramps(Program& program, std::span<const u32> packed);
+    // The page parameters and the three images of the cover surface, if the program reads them.
+    bool set_cover(Program& program, const CoverMaps& cover);
+    bool give_cover(const Program& program, Views& views, const CoverMaps& cover);
     bool plan_blades(const FoliageDraw& draw, Step& step);
     bool plan_foliage(const FoliageDraw& draw, Program& program, Steps& steps, bool& captures);
     bool plan_foliage_feedback(const FoliageDraw& draw, const Step& whole, Steps& steps);

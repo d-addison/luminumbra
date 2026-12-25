@@ -1001,6 +1001,7 @@ luminumbra_configure_first_party_target(headless_audio_harness_test)
 add_executable(world_content_kit_test
     rendering/canopy_test.cpp
     rendering/canopy_surface_test.cpp
+    rendering/cover_surface_test.cpp
     rendering/generated_trees_test.cpp
     client/world_content_kit_test.cpp
     audio/part_audio_test.cpp
@@ -1197,6 +1198,8 @@ add_test(NAME BlenderQualifyExportsTwoVersionPart8Python COMMAND "${Python3_EXEC
 add_dependencies(world_content_kit_test asset_processor)
 add_test(NAME WorldContentKitBundles
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/assets/test_parts_library.py")
+add_test(NAME CoverSurfaceChecker
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/assets/test_cover_surface.py")
 add_test(NAME WorldContentKitWorldProfile
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/assets/test_prepare_kit_browser.py")
 add_test(NAME WorldContentKitTurntableMetrics

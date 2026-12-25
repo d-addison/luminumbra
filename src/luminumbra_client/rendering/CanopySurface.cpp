@@ -1,12 +1,11 @@
 #include "CanopySurface.h"
 
+#include "Ktx2Pin.h"
 #include "luminumbra_common/authoring/KitJson.h"
 #include "luminumbra_common/authoring/PrefabDigest.h"
-#include "luminumbra_common/core/CaptureContentPaths.h"
 
 #include <algorithm>
 #include <bit>
-#include <iterator>
 #include <optional>
 #include <stdexcept>
 
@@ -34,39 +33,6 @@ std::optional<std::size_t> Role(std::string_view material) {
         if (material == Canopy::roles[role])
             return role;
     return std::nullopt;
-}
-
-std::uint32_t Word(std::span<const std::uint8_t> bytes, std::size_t at) {
-    return bytes[at] | static_cast<std::uint32_t>(bytes[at + 1]) << 8 |
-           static_cast<std::uint32_t>(bytes[at + 2]) << 16 |
-           static_cast<std::uint32_t>(bytes[at + 3]) << 24;
-}
-
-std::vector<std::uint8_t>
-Image(const Json& entry, const std::filesystem::path& directory, const std::string& what) {
-    Authoring::KitJson::Fields(entry, {"path", "sha256"});
-    const auto relative = entry.at("path").get<std::string>();
-    const std::filesystem::path path(relative);
-    Require(!relative.empty() && !path.is_absolute() && path.generic_string() == relative &&
-                relative.find_first_of("\\:") == std::string::npos &&
-                std::none_of(
-                    path.begin(),
-                    path.end(),
-                    [](const auto& part) { return part.empty() || part == "." || part == ".."; }),
-            what + " has an invalid path");
-    const auto file = directory / path;
-    std::error_code error;
-    const auto size = std::filesystem::file_size(file, error);
-    Require(!error && size >= 80 && size <= kMaxImageBytes, what + " is missing or oversized");
-    Filesystem::ContentInput stream(file, std::ios::binary);
-    std::vector<std::uint8_t> bytes{std::istreambuf_iterator<char>(stream), {}};
-    Require(bytes.size() == size &&
-                Authoring::Detail::Sha256(bytes) == entry.at("sha256").get<std::string>(),
-            what + " does not match its sha256");
-    constexpr auto magic = std::to_array<std::uint8_t>(
-        {0xab, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a});
-    Require(std::equal(magic.begin(), magic.end(), bytes.begin()), what + " is not a KTX2 image");
-    return bytes;
 }
 
 // The leaf share lives in the normal's length; see --leaf-light in asset_processor.
@@ -129,10 +95,8 @@ std::vector<CanopyPage> LoadCanopySurface(std::string_view document,
                 name + " passes light, but a mesh has no COLOR_0 alpha from --leaf-light");
         for (std::size_t map = 0; map < kMaps.size(); ++map) {
             const auto what = name + " " + kMaps[map];
-            page.maps[map] = Image(entry.at(kMaps[map]), directory, what);
-            const auto width = Word(page.maps[map], 20);
-            const auto height = Word(page.maps[map], 24);
-            const auto levels = Word(page.maps[map], 40);
+            page.maps[map] = ReadKtx2Pin(entry.at(kMaps[map]), directory, what, kMaxImageBytes);
+            const auto [width, height, levels] = ReadKtx2Size(page.maps[map]);
             const auto size = std::to_string(width) + "x" + std::to_string(height);
             Require(width == height && std::has_single_bit(width) && width >= 4 &&
                         width <= CanopyPage::kMaxSide,
