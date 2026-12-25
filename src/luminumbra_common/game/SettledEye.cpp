@@ -51,7 +51,8 @@ void HoldBack(SettledEye& eye, const body::CandidateSet& cover, body::WorkBudget
     body::SweepMotion path;
     path.start.position_mm = {eye.axis.x, eye.axis.y, eye.axis.z};
     path.window_begin = body::kToiOne;
-    path.delta_mm = {static_cast<int>(delta.x), static_cast<int>(delta.y), static_cast<int>(delta.z)};
+    path.delta_mm = {
+        static_cast<int>(delta.x), static_cast<int>(delta.y), static_cast<int>(delta.z)};
     body::SweepFault fault{};
     // As for the camera: a head that starts inside a wall, or a cast that cannot be told, gives
     // the way up and keeps the axis.

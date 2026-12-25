@@ -144,8 +144,7 @@ bool ValidPreset(std::string_view preset) {
 } // namespace
 
 bool ValidSessionCharacter(std::string_view id) {
-    return id.empty() || (id.size() <= kMaxCharacterBytes &&
-                          std::ranges::all_of(id, [](char c) {
+    return id.empty() || (id.size() <= kMaxCharacterBytes && std::ranges::all_of(id, [](char c) {
                               return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
                           }));
 }

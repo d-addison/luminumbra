@@ -2837,6 +2837,11 @@ else()
     target_link_libraries(ui_smoke_test PRIVATE OpenGL::GL)
 endif()
 
+add_library(needs_use_test_support STATIC
+    ../src/luminumbra_client/app/NeedsUse.cpp)
+target_include_directories(needs_use_test_support PUBLIC ../src ../src/luminumbra_client)
+target_link_libraries(needs_use_test_support PUBLIC luminumbra_client)
+
 # UI page-load test. Mirrors ui_smoke_test: live headless RmlUi context
 # (hidden GL window), loads every shipped data/ui/*.rml and asserts a populated body.
 add_executable(ui_page_load_test
@@ -2844,7 +2849,6 @@ add_executable(ui_page_load_test
     ui/player_choices_screen_test.cpp
     ui/needs_panel_test.cpp
     ../src/luminumbra_client/app/NeedsPanel.cpp
-    ../src/luminumbra_client/app/NeedsUse.cpp
     ui/shell_test.cpp
 ../src/luminumbra_client/ui/core/UIComponent.cpp
 ../src/luminumbra_client/ui/core/UIStateManager.cpp
@@ -2861,6 +2865,7 @@ target_include_directories(ui_page_load_test PRIVATE
 )
 
 target_link_libraries(ui_page_load_test PRIVATE
+    needs_use_test_support
     gtest_main
     luminumbra_client
 )
@@ -4219,11 +4224,10 @@ target_link_libraries(loose_prop_test PRIVATE gtest_main luminumbra_client)
 luminumbra_configure_first_party_target(loose_prop_test)
 
 add_executable(needs_use_test
-    client/needs_use_test.cpp
-    ../src/luminumbra_client/app/NeedsUse.cpp)
+    client/needs_use_test.cpp)
 target_include_directories(needs_use_test PRIVATE ../src ../src/luminumbra_client)
 target_compile_definitions(needs_use_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
-target_link_libraries(needs_use_test PRIVATE gtest_main luminumbra_client)
+target_link_libraries(needs_use_test PRIVATE gtest_main needs_use_test_support)
 luminumbra_configure_first_party_target(needs_use_test)
 
 add_executable(declared_component_test common/DeclaredComponent_test.cpp)

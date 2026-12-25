@@ -3,8 +3,8 @@
 #include "app/LocalBodySession.h"
 #include "luminumbra_common/body/BodyHands.h"
 #include "luminumbra_common/components/CoreComponents.h"
-#include "player/BodyView.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
+#include "player/BodyView.h"
 #include "rendering/RenderPipeline.h"
 
 #include <cmath>
@@ -119,7 +119,12 @@ void OwnBody::Present(entt::registry& scene,
         Hide(scene, pipeline);
         return;
     }
-    Show(scene, pipeline, figure, view, MotionOf(player.State(), player.Profile(), wall_ahead), seconds);
+    Show(scene,
+         pipeline,
+         figure,
+         view,
+         MotionOf(player.State(), player.Profile(), wall_ahead),
+         seconds);
 }
 
 void OwnBody::Hide(entt::registry& scene, Rendering::RenderPipeline& pipeline) {

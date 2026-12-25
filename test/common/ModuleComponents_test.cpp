@@ -614,7 +614,8 @@ TEST_F(ModuleComponentTest, PeersWithAnotherGameTableRefuseEachOtherByName) {
     const std::string differ = "Game data tables differ (the race bodies in "
                                "data/common/game/races.json): ";
     EXPECT_FALSE(RuntimeCheckpoint::Restore(bytes, std::move(other), m_root.path(), report));
-    EXPECT_EQ(report.error, differ + "000000001234abcd in the checkpoint and 000000000000feed here");
+    EXPECT_EQ(report.error,
+              differ + "000000001234abcd in the checkpoint and 000000000000feed here");
     EXPECT_FALSE(RuntimeCheckpoint::Restore(bytes, Session(false), m_root.path(), report));
     EXPECT_EQ(report.error, differ + "000000001234abcd in the checkpoint and none here");
 

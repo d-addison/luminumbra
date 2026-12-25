@@ -5,6 +5,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <fstream>
 #include <sstream>
@@ -124,18 +125,18 @@ void ParseRace(const std::string& id,
         errors.push_back(where + " must be an object");
         return;
     }
-    static constexpr std::array<std::string_view, 12> kKeys{"eye_height_mm",
-                                                           "view_forward_mm",
-                                                           "stance_eye_mm",
-                                                           "stance_forward_mm",
-                                                           "wall_reach_mm",
-                                                           "view_forward_by_pitch",
-                                                           "body_height_mm",
-                                                           "stance_heights_mm",
-                                                           "stride_mm",
-                                                           "speeds_mm_s",
-                                                           "selectable",
-                                                           "note"};
+    static constexpr auto kKeys = std::to_array<std::string_view>({"eye_height_mm",
+                                                                   "view_forward_mm",
+                                                                   "stance_eye_mm",
+                                                                   "stance_forward_mm",
+                                                                   "wall_reach_mm",
+                                                                   "view_forward_by_pitch",
+                                                                   "body_height_mm",
+                                                                   "stance_heights_mm",
+                                                                   "stride_mm",
+                                                                   "speeds_mm_s",
+                                                                   "selectable",
+                                                                   "note"});
     for (const auto& item : entry.items()) {
         if (std::ranges::find(kKeys, item.key()) == kKeys.end())
             errors.push_back(where + " has the unknown field " + item.key());
@@ -383,7 +384,7 @@ std::string RaceBodies::Admit(std::string_view requested) const {
     if (startable.empty())
         return {};
     return std::ranges::find(startable, requested) != startable.end() ? std::string(requested)
-                                                                       : startable.front();
+                                                                      : startable.front();
 }
 
 } // namespace luminumbra::game

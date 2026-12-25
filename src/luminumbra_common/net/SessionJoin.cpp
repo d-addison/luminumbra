@@ -424,7 +424,8 @@ void SessionJoinHost::Admit(Connection& connection,
 
 std::string_view SessionJoinHost::RequestedCharacter(std::uint64_t player) const {
     const auto found = m_members.find(player);
-    return found == m_members.end() ? std::string_view{} : std::string_view{found->second.character};
+    return found == m_members.end() ? std::string_view{}
+                                    : std::string_view{found->second.character};
 }
 
 void SessionJoinHost::Attach(Member& member, Connection& connection) {

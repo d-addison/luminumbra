@@ -160,8 +160,10 @@ TEST(SessionJoinProtocolTest, EveryMessageRoundTripsAndRefusesOtherLengths) {
     ASSERT_TRUE(DecodeSessionJoinRequest(frame, request_out));
     EXPECT_EQ(request_out.character, "dipsnout");
     EXPECT_EQ(request_out.identity, Credential());
-    for (const auto& bad : {std::string(kMaxCharacterBytes + 1, 'a'), std::string("Lowhead"),
-                                  std::string("low head"), std::string("low-head")}) {
+    for (const auto& bad : {std::string(kMaxCharacterBytes + 1, 'a'),
+                            std::string("Lowhead"),
+                            std::string("low head"),
+                            std::string("low-head")}) {
         auto other = raced;
         other.character = bad;
         EXPECT_FALSE(DecodeSessionJoinRequest(EncodeSessionJoinRequest(other), request_out)) << bad;

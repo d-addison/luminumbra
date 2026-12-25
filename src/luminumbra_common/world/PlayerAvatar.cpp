@@ -325,11 +325,9 @@ bool SessionRoster::Adopt(std::uint64_t player,
             return entry.avatar == avatar || entry.body == body;
         }))
         return false;
-    m_entries.insert(std::ranges::lower_bound(m_entries, player, {}, &Entry::player),
-                     Entry{.player = player,
-                                .avatar = avatar,
-                                .body = body,
-                                .character = std::move(character)});
+    m_entries.insert(
+        std::ranges::lower_bound(m_entries, player, {}, &Entry::player),
+        Entry{.player = player, .avatar = avatar, .body = body, .character = std::move(character)});
     return true;
 }
 
@@ -408,8 +406,8 @@ void SessionRoster::Capture(std::string& bytes) const {
     bytes.clear();
     PutScalar(bytes, static_cast<std::uint32_t>(m_entries.size()));
     // Without any race the roster keeps its old layout and so its old bytes.
-    const bool with_character = std::any_of(m_entries.begin(), m_entries.end(),
-                                            [](const Entry& e) { return !e.character.empty(); });
+    const bool with_character = std::any_of(
+        m_entries.begin(), m_entries.end(), [](const Entry& e) { return !e.character.empty(); });
     for (const auto& entry : m_entries) {
         PutScalar(bytes, entry.player);
         PutScalar(bytes, entry.avatar);

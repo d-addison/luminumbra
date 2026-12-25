@@ -236,8 +236,8 @@ TEST(BodyHostCutover, TheEyeFollowsTheRaceStanceAndComesForwardLookingDown) {
     const auto reach = [](PlayedWorld& world) {
         world.player()->Present(1.0f / 60.0f);
         const auto feet = world.player()->Host().GetPosition();
-        return glm::length(glm::vec2(world.camera().Position.x - feet.x,
-                                     world.camera().Position.z - feet.z));
+        return glm::length(
+            glm::vec2(world.camera().Position.x - feet.x, world.camera().Position.z - feet.z));
     };
     for (const bool own : {true, false}) {
         PlayedWorld world(LocalBodySession::Mode::Live,

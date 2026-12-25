@@ -397,9 +397,10 @@ void LocalBodySession::Present(float seconds) {
     // The eye sinks to the race's own height for the stance, and sits further forward the
     // further the view tips down. The camera gets there smoothly. The action ray starts at the
     // settled place at once, see RayOrigin.
-    const float drop = static_cast<float>(luminumbra::game::StanceEyeMm(m_race, 0) -
-                                          luminumbra::game::StanceEyeMm(m_race, m_current.posture)) /
-                       1000.0f;
+    const float drop =
+        static_cast<float>(luminumbra::game::StanceEyeMm(m_race, 0) -
+                           luminumbra::game::StanceEyeMm(m_race, m_current.posture)) /
+        1000.0f;
     const float step = std::max(0.0f, seconds) * kStanceEyeSpeed;
     m_eyeDrop += std::clamp(drop - m_eyeDrop, -step, step);
 
@@ -410,10 +411,9 @@ void LocalBodySession::Present(float seconds) {
     pose.joints[1].translation[1] -= m_eyeDrop;
     // The level offset follows the stance like the height; what the pitch adds follows the view.
     const float pitch_deg = static_cast<float>(m_current.pitch) / 256.0f;
-    const float level =
-        luminumbra::game::ViewForwardMm(m_race, 0.0f, m_current.posture) / 1000.0f;
-    m_eyeForward = m_eyeForward < 0.0f ? level
-                                       : m_eyeForward + std::clamp(level - m_eyeForward, -step, step);
+    const float level = luminumbra::game::ViewForwardMm(m_race, 0.0f, m_current.posture) / 1000.0f;
+    m_eyeForward =
+        m_eyeForward < 0.0f ? level : m_eyeForward + std::clamp(level - m_eyeForward, -step, step);
     pose.joints[1].translation[2] =
         m_eyeForward +
         (luminumbra::game::ViewForwardMm(m_race, pitch_deg, m_current.posture) / 1000.0f - level);

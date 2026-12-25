@@ -330,19 +330,21 @@ TEST(RaceBodies, TheDigestFollowsEveryValueAndNothingElse) {
     game::RaceBodies empty;
     EXPECT_EQ(empty.Digest(), 0u);
 
-    const std::array<std::pair<const char*, std::string>, 9> changes{{
+    const auto changes = std::to_array<std::pair<const char*, std::string>>({
         {"eye", R"({"eye_height_mm":1501,"selectable":true})"},
         {"selectable", R"({"eye_height_mm":1500})"},
         {"forward", R"({"eye_height_mm":1500,"selectable":true,"view_forward_mm":91})"},
-        {"stance eye", R"({"eye_height_mm":1500,"selectable":true,"stance_eye_mm":[1500,900,300]})"},
+        {"stance eye",
+         R"({"eye_height_mm":1500,"selectable":true,"stance_eye_mm":[1500,900,300]})"},
         {"stance forward",
          R"({"eye_height_mm":1500,"selectable":true,"stance_forward_mm":[100,500,300]})"},
         {"wall reach", R"({"eye_height_mm":1500,"selectable":true,"wall_reach_mm":[700,900,650]})"},
         {"pitch curve",
          R"({"eye_height_mm":1500,"selectable":true,"view_forward_by_pitch":[[0,90],[-45,120]]})"},
         {"stride", R"({"eye_height_mm":1500,"selectable":true,"stride_mm":3000})"},
-        {"speeds", R"({"eye_height_mm":1500,"selectable":true,"speeds_mm_s":[3600,6000,1800,800]})"},
-    }};
+        {"speeds",
+         R"({"eye_height_mm":1500,"selectable":true,"speeds_mm_s":[3600,6000,1800,800]})"},
+    });
     for (const auto& [what, race] : changes)
         EXPECT_NE(digest(two(race, small)), base) << what;
     EXPECT_NE(digest(two(small, tall)), base) << "the order of the races is a value";
@@ -350,9 +352,9 @@ TEST(RaceBodies, TheDigestFollowsEveryValueAndNothingElse) {
                      R"(,"b":)" + small + "}}"),
               base)
         << "so is a race's id";
-    EXPECT_NE(digest(std::string(R"({"schema":"luminumbra.race_bodies.v1","races":{"a":)") + tall +
-                     "}}"),
-              base)
+    EXPECT_NE(
+        digest(std::string(R"({"schema":"luminumbra.race_bodies.v1","races":{"a":)") + tall + "}}"),
+        base)
         << "and a missing race";
 }
 
@@ -388,10 +390,8 @@ TEST(RaceBodies, ABootedWorldFingerprintsItsOwnRaceTable) {
         // What a joining or hosting world sends: the same call as at the end of its boot.
         return world::RuntimeCheckpoint::Fingerprint(*runner.Session());
     };
-    const std::string first =
-        Doc(R"({"eye_height_mm":1500,"selectable":true})");
-    const std::string second =
-        Doc(R"({"eye_height_mm":1620,"selectable":true})");
+    const std::string first = Doc(R"({"eye_height_mm":1500,"selectable":true})");
+    const std::string second = Doc(R"({"eye_height_mm":1620,"selectable":true})");
     std::uint64_t none = 1, a = 0, b = 0, again = 0;
     const auto bare = booted("", none);
     const auto one = booted(first, a);

@@ -248,11 +248,10 @@ void PlayerStandIns::Draw(entt::registry& scene,
         motion.crouched = now.crouched;
         motion.lying = now.flat;
         motion.holding = now.holding;
-        motion.wall_ahead =
-            m_wall && m_wall(player.key,
-                             transform.position,
-                             transform.rotation,
-                             now.flat ? 2u : (now.crouched ? 1u : 0u));
+        motion.wall_ahead = m_wall && m_wall(player.key,
+                                             transform.position,
+                                             transform.rotation,
+                                             now.flat ? 2u : (now.crouched ? 1u : 0u));
         motion.pitch = now.pitch;
         scene.get<Components::SkinnedMeshComponent>(player.entity).textureSet =
             figure->textureSet();

@@ -43,8 +43,7 @@ struct SettledEye {
 void HoldBack(SettledEye& eye, const body::CandidateSet& cover, body::WorkBudget& budget);
 
 // Whether `aim` (millimetres) is within `reach_mm` of the settled eye and of the axis.
-[[nodiscard]] bool Reaches(const SettledEye& eye,
-                           const std::array<std::int32_t, 3>& aim_mm,
-                           std::int64_t reach_mm);
+[[nodiscard]] bool
+Reaches(const SettledEye& eye, const std::array<std::int32_t, 3>& aim_mm, std::int64_t reach_mm);
 
 } // namespace luminumbra::game
