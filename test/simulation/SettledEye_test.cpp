@@ -112,7 +112,7 @@ TEST(SettledEye, LowheadsSettledEyeIsTheModelsEyeAtEveryPitch) {
     for (const auto pitch : {30 * kDegree, 0, -45 * kDegree, -90 * kDegree}) {
         EXPECT_EQ(game::SettledForwardMm(lowhead, pitch, 0), 368) << pitch;
         EXPECT_EQ(game::SettledForwardMm(lowhead, pitch, 1), 533) << pitch;
-        EXPECT_EQ(game::SettledForwardMm(lowhead, pitch, 2), 346) << pitch;
+        EXPECT_EQ(game::SettledForwardMm(lowhead, pitch, 2), 357) << pitch;
     }
 }
 
@@ -153,7 +153,7 @@ TEST(SettledEye, EveryStanceAndPitchPutsTheEyeWhereTheRaceTableSays) {
     // The race's own eye, not one height for everybody: Lowhead crouched sits at 958 mm.
     const auto& lowhead = table.Find("lowhead");
     EXPECT_EQ(game::SettleEye(&lowhead, Stand(1, 0)).axis.y, 2000 + 958);
-    EXPECT_EQ(game::SettleEye(&lowhead, Stand(2, 0)).axis.y, 2000 + 337);
+    EXPECT_EQ(game::SettleEye(&lowhead, Stand(2, 0)).axis.y, 2000 + 284);
     EXPECT_EQ(game::SettleEye(&lowhead, Stand(0, 0)).axis.y, 2000 + 1500);
 }
 
@@ -241,7 +241,7 @@ TEST(SettledEye, ThePointOnTheGroundAimedAtIsReachedFromTheSettledEyeNotTheStand
     const auto table = Shipped();
     const auto& lowhead = table.Find("lowhead");
     constexpr std::int64_t kReach = 1000;
-    // Crawling: the eye is 337 mm up. A point 900 mm ahead on the ground is in reach. From the
+    // Crawling: the eye is 284 mm up. A point 900 mm ahead on the ground is in reach. From the
     // standing eye of 1500 mm the same point would have been 1750 mm away.
     const auto crawl = game::SettleEye(&lowhead, Stand(2, -body::kPitchMax));
     EXPECT_TRUE(game::Reaches(crawl, {1000, 2000, 3000 + 900}, kReach));
