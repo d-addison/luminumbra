@@ -8,6 +8,7 @@
 
 #include "luminumbra_common/ai/DistantPolicy.h"
 #include "luminumbra_common/game/ItemCatalogue.h"
+#include "luminumbra_common/game/SessionWorld.h"
 #include "luminumbra_common/net/BodyPrediction.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
@@ -212,7 +213,8 @@ protected:
 // The pack of a player who comes and goes. It exists once, whatever happens to the link.
 class SessionPackTest : public SessionWorldRunnerTest {
 protected:
-    static constexpr std::uint64_t kGuest = 2; // the first player after the host's own
+    // The first player after the host's own.
+    static constexpr std::uint64_t kGuest = Luminumbra::world::kSessionCommandPlayer + 1;
 
     ServerWorldRunnerConfig PackConfig() const {
         namespace fs = std::filesystem;
