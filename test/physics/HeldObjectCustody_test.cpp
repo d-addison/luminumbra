@@ -840,8 +840,11 @@ TEST(HeldObjectCustody, RemovedCargoFreesHands) {
 TEST(HeldObjectCustody, ResetHolderKeepsItem) {
     Course c;
     auto& entry = *c.registry.Find(kPlayer);
-    c.Tick({Action(1, verbs::kGrab, kParcel)});
-    c.Queue({Address(2, HandVerb::Drop, 1)}); // Sealed before the reset, so it must not run.
+    auto start = entry.ledger.state();
+    start.session_epoch = start.control_epoch = 3; // 0 would mean "the same session"
+    entry.ledger = IntentLedger(start, c.profile->verbs);
+    c.Tick({Action(5, verbs::kGrab, kParcel)});
+    c.Queue({Address(6, HandVerb::Drop, 5)}); // Sealed before the reset, so it must not run.
     const auto before = entry.ledger.state();
     ASSERT_FALSE(entry.ledger.pending_commands().empty());
     ASSERT_FALSE(ResetBodyInput(entry, *c.profile, before.session_epoch));
