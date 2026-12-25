@@ -62,7 +62,8 @@ bool PlaceRock(ScatterSite& site,
     if (site.draw() > 0.93f)
         s *= 2.6f; // rare sentinel boulders
     out.scale = glm::vec3(s, s * (0.7f + 0.5f * site.draw()), s);
-    out.rotation = glm::angleAxis(site.draw() * kTau, glm::vec3(0.0f, 1.0f, 0.0f));
+    out.yaw = site.draw() * kTau;
+    out.rotation = glm::angleAxis(out.yaw, glm::vec3(0.0f, 1.0f, 0.0f));
     out.settle = 0.35f * s;
     out.position = {x, *ground - out.settle, z};
     out.surface = {x, *ground, z};

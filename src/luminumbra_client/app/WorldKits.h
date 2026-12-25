@@ -3,6 +3,7 @@
 #include "app/InstalledPack.h"
 #include "app/WorldContentKit.h"
 #include "luminumbra_common/world/RockField.h"
+#include "luminumbra_common/world/SceneSolids.h"
 #include "rendering/Canopy.h"
 #include "rendering/CanopySurface.h"
 #include "rendering/CoverSurface.h"
@@ -51,7 +52,8 @@ struct WorldKitContent {
     std::map<std::string, Model> plants; // Part id to its model. Cards cover the rest.
     std::optional<Trees> trees;
     std::vector<Model> rocks;
-    World::RockShapes rockShapes; // Collision of `rocks`, in the same order.
+    World::RockShapes rockShapes;  // Collision of `rocks`, in the same order.
+    World::RockShapes trunkShapes; // Collision of `trees`, in the same order.
     // Structure type and piece name, such as {"ruin", "ruin_wall"}, to its model.
     std::map<std::pair<std::string, std::string>, Model> structures;
     std::shared_ptr<const CaveSet> caves; // Null: the engine's own cave parts.
@@ -95,6 +97,10 @@ public:
     // Null when no pack supplies rocks.
     [[nodiscard]] const World::RockShapes& CollisionShapes() const {
         return content.rockShapes;
+    }
+    // What World::WorldSceneSolids needs from the installed kits.
+    [[nodiscard]] World::SolidShapes SceneShapes() const {
+        return {content.rockShapes, content.trunkShapes};
     }
     // For a scatter that unloads cells. Takes the same point; unknown points are ignored.
     void RemoveRock(const glm::vec3& surface);

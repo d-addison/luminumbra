@@ -165,14 +165,6 @@ BiomassBand Band(float biomass) {
     return BiomassBand::Healthy;
 }
 
-float GrowthScale(float growth) {
-    return 0.16f + 0.84f * (growth / static_cast<float>(C::PlantStage::Fruiting));
-}
-
-float GenomeScale(const C::PlantGenomeComponent& genome) {
-    return 0.6f + 1.8f * genome.gene(C::PlantGene::MaxScale);
-}
-
 std::vector<PlantSnapshot> Snapshot(const entt::registry& registry,
                                     const PlantVisuals& visuals,
                                     const glm::vec3& sun,
@@ -211,13 +203,13 @@ std::vector<PlantSnapshot> Snapshot(const entt::registry& registry,
             const auto applied = visuals.applied.find(id);
             const auto previous =
                 applied == visuals.applied.end() ? -1 : applied->second.previousLod;
-            const auto choice =
-                Rendering::SelectMeshLod(lodView,
-                                         distance,
-                                         scale * GenomeScale(genome) * GrowthScale(stage),
-                                         chain.deviation,
-                                         Rendering::SelectTreeLod(distance, {}),
-                                         previous);
+            const auto choice = Rendering::SelectMeshLod(lodView,
+                                                         distance,
+                                                         scale * F::PlantGenomeScale(genome) *
+                                                             F::PlantGrowthScale(stage),
+                                                         chain.deviation,
+                                                         Rendering::SelectTreeLod(distance, {}),
+                                                         previous);
             history = choice.history;
             authored = &chain.meshes.at(
                 std::min(static_cast<std::size_t>(choice.level), chain.meshes.size() - 1));
@@ -273,7 +265,7 @@ void AppendPlant(PlantVisuals::Mesh& mesh,
     constexpr auto fruiting = static_cast<float>(C::PlantStage::Fruiting);
     const float growth = std::clamp(stageF, 0.0f, fruiting);
     const auto stage = static_cast<std::uint8_t>(growth);
-    const float scale = plant.effScale * GrowthScale(growth);
+    const float scale = plant.effScale * F::PlantGrowthScale(growth);
     const auto& genome = plant.genome;
     const auto rot = glm::mat3_cast(plant.rot);
     const float hue = genome.gene(G::LeafDensity);
@@ -322,7 +314,7 @@ PlantVisuals::LiveMesh Bake(const PlantSnapshot& plant, std::uint64_t shape) {
     const auto seed =
         static_cast<std::uint32_t>(plant.id ^ ((plant.id & ~F::kLegacyPlantIdTag) >> 32));
     const float yaw = (static_cast<float>((seed * 2654435761u) >> 8) / 16777216.0f) * 6.2831853f;
-    const float scale = GenomeScale(plant.genome);
+    const float scale = F::PlantGenomeScale(plant.genome);
     PlantVisuals::LiveMesh result;
     result.shape = shape;
     result.previousLod = plant.lodHistory;

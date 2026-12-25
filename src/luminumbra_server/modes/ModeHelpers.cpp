@@ -3,6 +3,7 @@
 #include "luminumbra_common/ai/DistantPolicy.h"
 #include "luminumbra_common/core/Log.h"
 #include "luminumbra_common/world/RockSites.h"
+#include "luminumbra_common/world/SceneSolids.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -100,8 +101,10 @@ Luminumbra::Net::HelloMsg RuntimeHelloFrom(const ServerCliOptions& options) {
     if (options.session)
         hello.protocol_version = Luminumbra::Net::kSessionDiscoveryProtocol;
     try {
+        const auto solids = Luminumbra::World::InstalledSolidShapes(root);
         hello.protocol.rock_kit =
-            Luminumbra::World::RockShapesDigest(Luminumbra::World::InstalledRockShapes(root));
+            Luminumbra::World::SolidKitDigest(Luminumbra::World::RockShapesDigest(solids.rocks),
+                                              Luminumbra::World::RockShapesDigest(solids.trunks));
     } catch (const std::exception& e) {
         // Shared admission refuses the empty preset identity.
         LUMINUMBRA_CORE_ERROR("Content pack refused: {}", e.what());

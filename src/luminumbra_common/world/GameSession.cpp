@@ -23,6 +23,7 @@
 #include "Chunk.h"
 #include "DrinkingPlaces.h"
 #include "FarWorldAuthorityProducer.h"
+#include "GrownTrunks.h"
 #include "MarchingCubes.h"
 #include "StormReloadAccess.h"
 #include "SurfaceWorkBudget.h"
@@ -2134,6 +2135,7 @@ GameSession::WorldPreparationOptions GameSession::CaptureWorldPreparationOptions
             .owner_water_smoke = m_ownerWaterSmoke,
             .container_tables = m_containerTables,
             .rock_fields = m_rockFieldSource,
+            .scene_solids = m_sceneSolidSource,
             .rock_kit_required = m_rockKitRequired,
             .fractures = m_destruction.fracture_library(),
             .content_roots = m_contentRoots,
@@ -4880,12 +4882,19 @@ GameSession::PrepareWorldState(const WorldPreparationOptions& options,
 }
 
 void GameSession::InstallRockField() {
+    if (m_sceneSolidSource)
+        m_worldSystem->set_scene_solids(m_sceneSolidSource(*m_worldSystem));
     if (!m_rockFieldSource)
         return;
     m_worldSystem->set_rock_field(m_rockFieldSource(*m_worldSystem));
     // A world keeps the record of its kit when it is opened without one.
-    if (const auto digest = RockKitDigest(); digest != 0)
+    if (const auto digest = m_worldSystem->rock_field_digest(); digest != 0)
         m_metadata.rockKit = digest;
+}
+
+void GameSession::RefreshGrownTrunks() {
+    if (m_worldSystem && m_worldSystem->scene_solids())
+        m_worldSystem->scene_solids()->SetGrown(World::GrownTrunks(m_registry));
 }
 
 Vec3 GameSession::SpawnClearOfRocks(const Vec3& spawn) const {
@@ -4898,7 +4907,11 @@ Vec3 GameSession::SpawnClearOfRocks(const Vec3& spawn) const {
 }
 
 std::uint64_t GameSession::RockKitDigest() const {
-    return m_worldSystem ? m_worldSystem->rock_field_digest() : 0;
+    if (!m_worldSystem)
+        return 0;
+    const auto* solids = m_worldSystem->scene_solids();
+    return World::SolidKitDigest(m_worldSystem->rock_field_digest(),
+                                 solids ? solids->trunk_kit_digest() : 0);
 }
 
 bool GameSession::AdoptLoadedWorld(WorldPreparation& prepared) {
@@ -6188,6 +6201,7 @@ void GameSession::StepHostPhysics() {
 bool GameSession::PrepareSimulationCollisions(std::uint64_t tick) {
     // The roster's collision view is reserved here, before either host spends work;
     // a refusal leaves the tick unconsumed exactly like a refused legacy barrier.
+    RefreshGrownTrunks();
     return PrepareLegacySimulationCollisions(tick) && PrepareBodyRosterView(tick);
 }
 bool GameSession::PrepareLegacySimulationCollisions(std::uint64_t tick) {
@@ -10564,6 +10578,14 @@ bool GameSession::ReadPreparedWorldState(
             error = "Saved-input admission refused: missing terrain sampler.";
             return false;
         }
+        entt::registry plants;
+        if (options.scene_solids &&
+            !luminumbra::foliage::ApplyPlantEntitySnapshot(plants, state.plants)) {
+            state.input_refused = true;
+            error = "Saved-input admission refused: invalid plants.";
+            return false;
+        }
+        const auto grown_trunks = World::GrownTrunks(plants);
         const auto make_sampler = [&](bool durable) {
             auto sampler = std::make_unique<Systems::SHIELD_WorldSystem>(
                 nullptr,
@@ -10587,6 +10609,11 @@ bool GameSession::ReadPreparedWorldState(
             }
             if (options.rock_fields)
                 sampler->set_rock_field(options.rock_fields(*sampler));
+            if (options.scene_solids) {
+                auto solids = options.scene_solids(*sampler);
+                solids->SetGrown(grown_trunks);
+                sampler->set_scene_solids(std::move(solids));
+            }
             return sampler;
         };
         // Legacy chunk bodies belong to worlds without durable residency, and a
@@ -10930,6 +10957,7 @@ void GameSession::AdoptWorldStateFrom(const fs::path& save_dir, LoadedWorldState
     // Restore the farming refusal before input can reach an unfinished window,
     // including the interval between loading and the first simulation update.
     FoliageStep::Initialize(*this);
+    RefreshGrownTrunks();
 
     // Commit the validated cursor only after every refusing load step passes.
     m_worldSystem->SetWaterSimWindowCursor(saved.water_sim_cursor);

@@ -308,10 +308,9 @@ bool RockStandsNear(const ::luminumbra::body::ColumnRocks& rocks, float x, float
         const float part_x = c * dx - s * dz;
         const float part_z = s * dx + c * dz;
         return std::ranges::any_of((*rocks.shapes)[pose.shape].solids, [&](const auto& solid) {
-            const auto box = ::luminumbra::body::BoxOf(solid);
-            const auto gap = [&](float part, float center, float half_extent) {
-                return std::max(std::abs(part - center * pose.scale) - half_extent * pose.scale,
-                                0.0f);
+            const auto box = ::luminumbra::body::BoxOf(solid, pose);
+            const auto gap = [](float part, float center, float half_extent) {
+                return std::max(std::abs(part - center) - half_extent, 0.0f);
             };
             return std::hypot(gap(part_x, box.center.x, box.half_extents.x),
                               gap(part_z, box.center.z, box.half_extents.z)) <= kRockCellReach;
@@ -9343,6 +9342,64 @@ std::size_t SHIELD_WorldSystem::simulation_collision_projection_bytes() const {
     return bytes;
 }
 
+namespace {
+// The slab that closes the top of the highest voxel, below every slab without voxels.
+i32 structure_top_slab(std::span<const World::StructureVoxel> voxels) {
+    i32 top = Chunk::kPackedMinY;
+    for (const auto& voxel : voxels)
+        top = std::max(top,
+                       static_cast<i32>(std::floor(static_cast<float>(voxel.position.y + 1) /
+                                                   static_cast<float>(CHUNK_SIZE_Y))));
+    return top;
+}
+
+void stamp_column_structures(std::span<const World::StructureVoxel> voxels, Chunk& chunk) {
+    constexpr int kSide = CHUNK_SIZE_X + 1;
+    const IVec3 coords = chunk.get_coords();
+    for (const auto& voxel : voxels) {
+        const int lx = voxel.position.x - coords.x * CHUNK_SIZE_X;
+        const int ly = voxel.position.y - coords.y * CHUNK_SIZE_Y;
+        const int lz = voxel.position.z - coords.z * CHUNK_SIZE_Z;
+        if (ly >= 0 && ly <= CHUNK_SIZE_Y)
+            chunk.sdf_data[static_cast<std::size_t>(lx + ly * kSide +
+                                                    lz * kSide * (CHUNK_SIZE_Y + 1))] = -1.0f;
+    }
+}
+} // namespace
+
+// The solid voxels of the structures that reach one column, as the drawn chunks stamp them.
+std::vector<World::StructureVoxel> SHIELD_WorldSystem::column_structures(i32 x, i32 z) const {
+    std::vector<World::StructureVoxel> result;
+    if (!m_structures_enabled)
+        return result;
+    const int min_x = x * CHUNK_SIZE_X;
+    const int min_z = z * CHUNK_SIZE_Z;
+    for (const World::StructureTemplatePool& pool : m_structure_pools) {
+        if (!pool.ok())
+            continue;
+        const int pad = std::max(0, pool.footprint_radius);
+        for (World::StructureSite site : World::SitesInArea(pool,
+                                                            m_seed,
+                                                            min_x - pad,
+                                                            min_z - pad,
+                                                            min_x + CHUNK_SIZE_X + pad + 1,
+                                                            min_z + CHUNK_SIZE_Z + pad + 1)) {
+            const float surface = GetTerrainHeightAt(static_cast<float>(site.origin.x),
+                                                     static_cast<float>(site.origin.z));
+            if (surface < SEA_LEVEL)
+                continue;
+            site.origin.y = static_cast<int>(std::floor(surface));
+            for (const World::StructureVoxel& voxel : AssembleSite(pool, site)) {
+                const int lx = voxel.position.x - min_x;
+                const int lz = voxel.position.z - min_z;
+                if (lx >= 0 && lx <= CHUNK_SIZE_X && lz >= 0 && lz <= CHUNK_SIZE_Z)
+                    result.push_back(voxel);
+            }
+        }
+    }
+    return result;
+}
+
 // The same bounded column cache serves the body view and Jolt. Build only on
 // misses. Generated render residency (including coarse placeholders) is never
 // an input, so promotion, eviction and worker order cannot change contacts.
@@ -9357,7 +9414,11 @@ bool SHIELD_WorldSystem::sample_collision_layers(CollisionSamples& cached,
         return true;
     }
     layers.reset();
-    if (!m_params.caves_enabled && !cached.sdf)
+    if (!cached.structures_ready) {
+        cached.structures = column_structures(cached.x, cached.z);
+        cached.structures_ready = true;
+    }
+    if (!m_params.caves_enabled && !cached.sdf && cached.structures.empty())
         return true;
 
     // Cover at least 64 m below the highest sample, allowing another three
@@ -9366,7 +9427,7 @@ bool SHIELD_WorldSystem::sample_collision_layers(CollisionSamples& cached,
     const auto slab = [](float h) {
         return static_cast<i32>(std::floor(h / CHUNK_SIZE_Y));
     };
-    const i32 last = slab(*high);
+    const i32 last = std::max(slab(*high), structure_top_slab(cached.structures));
     const i32 first = std::max(
         {Chunk::kPackedMinY, slab(*low) - 4, last + 1 - static_cast<i32>(Layers::kSlabBudget)});
     std::array<std::shared_ptr<const Chunk>, Layers::kSlabBudget> slabs;
@@ -9473,59 +9534,9 @@ bool SHIELD_WorldSystem::sample_collision_layers(CollisionSamples& cached,
             slabs[count++] = std::move(generated);
         }
     }
-    // Stamp structures once per column across all generated slabs rather than
-    // enumerating and assembling each site per slab.
-    if (m_structures_enabled && !m_structure_pools.empty()) {
-        const bool any_generated = std::any_of(
-            generated_slab.begin(), generated_slab.begin() + count, [](bool v) { return v; });
-        if (any_generated) {
-            const int min_x = cached.x * CHUNK_SIZE_X;
-            const int min_z = cached.z * CHUNK_SIZE_Z;
-            constexpr int size_x = CHUNK_SIZE_X + 1;
-            constexpr int size_y = CHUNK_SIZE_Y + 1;
-            constexpr int size_z = CHUNK_SIZE_Z + 1;
-            for (const World::StructureTemplatePool& pool : m_structure_pools) {
-                if (!pool.ok())
-                    continue;
-                const int pad = std::max(0, pool.footprint_radius);
-                const std::vector<World::StructureSite> sites =
-                    World::SitesInArea(pool,
-                                       m_seed,
-                                       min_x - pad,
-                                       min_z - pad,
-                                       min_x + CHUNK_SIZE_X + pad + 1,
-                                       min_z + CHUNK_SIZE_Z + pad + 1);
-                for (const World::StructureSite& enumerated : sites) {
-                    const float surface =
-                        GetTerrainHeightAt(static_cast<float>(enumerated.origin.x),
-                                           static_cast<float>(enumerated.origin.z));
-                    if (surface < SEA_LEVEL)
-                        continue;
-                    World::StructureSite site = enumerated;
-                    site.origin.y = static_cast<int>(std::floor(surface));
-                    const auto voxels = AssembleSite(pool, site);
-                    for (std::size_t i = 0; i < count; ++i) {
-                        if (!generated_slab[i])
-                            continue;
-                        auto* chunk = const_cast<Chunk*>(slabs[i].get());
-                        const int min_y = chunk->get_coords().y * CHUNK_SIZE_Y;
-                        for (const World::StructureVoxel& voxel : voxels) {
-                            const int lx = voxel.position.x - min_x;
-                            const int ly = voxel.position.y - min_y;
-                            const int lz = voxel.position.z - min_z;
-                            if (lx < 0 || lx >= size_x || ly < 0 || ly >= size_y || lz < 0 ||
-                                lz >= size_z)
-                                continue;
-                            const size_t index = static_cast<size_t>(lx) +
-                                                 static_cast<size_t>(ly) * size_x +
-                                                 static_cast<size_t>(lz) * size_x * size_y;
-                            chunk->sdf_data[index] = -1.0f;
-                        }
-                    }
-                }
-            }
-        }
-    }
+    for (std::size_t i = 0; i < count; ++i)
+        if (generated_slab[i])
+            stamp_column_structures(cached.structures, *const_cast<Chunk*>(slabs[i].get()));
     std::array<const Chunk*, Layers::kSlabBudget> sources;
     for (std::size_t i = 0; i < count; ++i)
         sources[i] = slabs[i].get();
@@ -9727,51 +9738,10 @@ bool SHIELD_WorldSystem::build_generated_collision_layers(
             sources[i] = &chunk;
         }
 
-        if (m_structures_enabled && !m_structure_pools.empty()) {
-            const int min_x = base_x;
-            const int min_z = base_z;
-            for (const World::StructureTemplatePool& pool : m_structure_pools) {
-                if (!pool.ok())
-                    continue;
-                const int pad = std::max(0, pool.footprint_radius);
-                const std::vector<World::StructureSite> sites =
-                    World::SitesInArea(pool,
-                                       m_seed,
-                                       min_x - pad,
-                                       min_z - pad,
-                                       min_x + CHUNK_SIZE_X + pad + 1,
-                                       min_z + CHUNK_SIZE_Z + pad + 1);
-                for (const World::StructureSite& enumerated : sites) {
-                    const float surface =
-                        GetTerrainHeightAt(static_cast<float>(enumerated.origin.x),
-                                           static_cast<float>(enumerated.origin.z));
-                    if (surface < SEA_LEVEL)
-                        continue;
-                    World::StructureSite site = enumerated;
-                    site.origin.y = static_cast<int>(std::floor(surface));
-                    const auto voxels = AssembleSite(pool, site);
-                    for (std::size_t i = 0; i < slab_count; ++i) {
-                        if (!generated_slab[i])
-                            continue;
-                        Chunk& chunk = *local_chunks[i];
-                        const int min_y = chunk.get_coords().y * CHUNK_SIZE_Y;
-                        for (const World::StructureVoxel& voxel : voxels) {
-                            const int lx = voxel.position.x - min_x;
-                            const int ly = voxel.position.y - min_y;
-                            const int lz = voxel.position.z - min_z;
-                            if (lx < 0 || lx >= size_x || ly < 0 || ly >= size_y || lz < 0 ||
-                                lz >= size_z)
-                                continue;
-                            const std::size_t index =
-                                static_cast<std::size_t>(lx) +
-                                static_cast<std::size_t>(ly) * size_x +
-                                static_cast<std::size_t>(lz) * size_x * size_y;
-                            chunk.sdf_data[index] = -1.0f;
-                        }
-                    }
-                }
-            }
-        }
+        const auto structures = column_structures(chunk_x, chunk_z);
+        for (std::size_t i = 0; i < slab_count; ++i)
+            if (generated_slab[i])
+                stamp_column_structures(structures, *local_chunks[i]);
     }
 
     const bool built =
@@ -9878,7 +9848,8 @@ bool SHIELD_WorldSystem::refresh_chunk_collisions_batch(PhysicsSystem& physics_s
                 std::ranges::equal(cached->layer_heights, item.column.heights)) {
                 item.column.layers = cached->layers;
                 item.needs_layers = false;
-            } else if (!m_params.caves_enabled && (!cached || !cached->sdf)) {
+            } else if (const auto structures = column_structures(cc.x, cc.z);
+                       !m_params.caves_enabled && (!cached || !cached->sdf) && structures.empty()) {
                 item.column.layers.reset();
                 item.needs_layers = false;
             } else {
@@ -9887,7 +9858,7 @@ bool SHIELD_WorldSystem::refresh_chunk_collisions_batch(PhysicsSystem& physics_s
                 const auto slab_of = [](float h) {
                     return static_cast<i32>(std::floor(h / CHUNK_SIZE_Y));
                 };
-                const i32 last = slab_of(*high);
+                const i32 last = std::max(slab_of(*high), structure_top_slab(structures));
                 const i32 first = std::max({Chunk::kPackedMinY,
                                             slab_of(*low) - 4,
                                             last + 1 - static_cast<i32>(Layers::kSlabBudget)});
@@ -10064,6 +10035,7 @@ bool SHIELD_WorldSystem::sample_simulation_collision(
         cached.sdf = false;
         cached.projected = false;
         cached.layers_ready = false;
+        cached.structures_ready = false;
         cached.layers.reset();
         cached.x = chunk_x;
         cached.z = chunk_z;

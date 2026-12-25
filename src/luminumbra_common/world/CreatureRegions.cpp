@@ -11,6 +11,7 @@
 #include "systems/PhysicsSystem.h"
 #include "world/DrinkingPlaces.h"
 #include "world/RegionPopulator.h"
+#include "world/TerrainSpawn.h"
 #include "world/WildlifeGround.h"
 
 #include <algorithm>
@@ -475,6 +476,9 @@ void GameSession::AdvanceCreatureRegions() {
         if (full && state.tier == C::CreatureTier::Coarse) {
             RestoreFull(m_registry, entity, state);
             RestoreFlightAltitude(entity);
+            // Distant animals walk without collision, so one can arrive inside a trunk.
+            auto& place = m_registry.get<C::TransformComponent>(entity).position;
+            place = World::AnimalGroundClearOfSolids(*m_worldSystem, place).value_or(place);
             state.tier = C::CreatureTier::Full;
         } else if (!full && state.tier == C::CreatureTier::Full) {
             EnterCoarseSimulation(entity);

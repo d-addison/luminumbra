@@ -3404,6 +3404,8 @@ int main(int argc, char* argv[]) {
         // Before any world opens: the drawn kit rocks also block.
         gameSession->SetRockFieldSource(
             Luminumbra::World::WorldRockFields(g_app.kits.CollisionShapes()));
+        gameSession->SetSceneSolidSource(
+            Luminumbra::World::WorldSceneSolids(g_app.kits.SceneShapes()));
         if (!game_asset_startup_error.empty())
             LUMINUMBRA_CORE_WARN("{}", game_asset_startup_error);
         // Share the existing startup refusal/teardown path; no world exists yet.

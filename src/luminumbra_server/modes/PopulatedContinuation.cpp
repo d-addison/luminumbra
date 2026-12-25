@@ -144,6 +144,8 @@ Json RunBranch(const ServerCliOptions& options, JobSystem& jobs, bool reload) {
         game.SetSaveRootPath(std::filesystem::absolute(options.artifact_path).parent_path());
         game.SetJobSystem(&jobs);
         game.SetRockFieldSource(World::WorldRockFields(World::InstalledRockShapes(options.root)));
+        game.SetSceneSolidSource(
+            World::WorldSceneSolids(World::InstalledSolidShapes(options.root)));
         game.SetRockKitRequired(true);
         std::string error;
         if (!game.RegisterComposedGame(

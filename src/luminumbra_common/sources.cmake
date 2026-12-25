@@ -256,6 +256,9 @@ set(COMMON_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/world/PropKinds.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/PropSites.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/RockSites.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/GrownTrunks.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/SceneSolids.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/TreeTrunks.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/StructurePlacement.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/TerrainPresetLoader.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/StationDiscovery.cpp

@@ -504,10 +504,12 @@ WorldKitContent LoadWorldKits(std::span<const InstalledPack> packs, const fs::pa
             throw std::runtime_error("Kit pack " + pack.id + " was refused: " + error.what());
         }
     }
+    std::vector<fs::path> directories;
+    for (const auto& pack : packs)
+        directories.push_back(pack.directory);
+    if (result.trees)
+        result.trunkShapes = World::LoadTrunkShapes(directories);
     if (!result.rocks.empty()) {
-        std::vector<fs::path> directories;
-        for (const auto& pack : packs)
-            directories.push_back(pack.directory);
         result.rockShapes = World::LoadRockShapes(directories);
         Require(result.rockShapes && result.rockShapes->size() == result.rocks.size(),
                 "the rock collision data does not match the rock models");

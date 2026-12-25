@@ -26,6 +26,8 @@ struct SessionHost::Impl {
         game.SetSaveRootPath(Luminumbra::Filesystem::AbsolutePath(paths.save_root));
         game.SetRockFieldSource(
             Luminumbra::World::WorldRockFields(Luminumbra::World::InstalledRockShapes(root)));
+        game.SetSceneSolidSource(
+            Luminumbra::World::WorldSceneSolids(Luminumbra::World::InstalledSolidShapes(root)));
         game.SetRockKitRequired(true);
         std::string error;
         if (!game.SetGamePackage({.config = paths.game_config,

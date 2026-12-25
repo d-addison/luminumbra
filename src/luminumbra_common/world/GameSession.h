@@ -65,6 +65,7 @@ struct PlayerAvatarOwnerState;
 struct PhysicsOwnerState;
 struct FarWorldAuthorityConfig;
 class RockField;
+class SceneSolids;
 } // namespace Luminumbra::World
 
 namespace Luminumbra::Ecs {
@@ -288,6 +289,8 @@ public:
 
     using RockFieldSource = std::function<std::shared_ptr<const World::RockField>(
         const Systems::SHIELD_WorldSystem& world)>;
+    using SceneSolidSource =
+        std::function<std::shared_ptr<World::SceneSolids>(const Systems::SHIELD_WorldSystem&)>;
     // Copy on the owner thread, then prepare without reading any live session.
     // The opaque result owns all admitted input; cancellation never adopts it.
     struct WorldPreparationOptions {
@@ -322,6 +325,7 @@ public:
         // Definition and item tables the container member is validated against.
         std::shared_ptr<const Containers::ContainerTables> container_tables;
         RockFieldSource rock_fields{};
+        SceneSolidSource scene_solids{};
         bool rock_kit_required = false;
         Destruction::FractureLibrary fractures{};
         WorldgenContentRoots content_roots{};
@@ -804,6 +808,14 @@ public:
     }
     [[nodiscard]] const RockFieldSource& GetRockFieldSource() const {
         return m_rockFieldSource;
+    }
+    // The same for the trunks and boulders of the scenery (World::WorldSceneSolids). Grown
+    // plants join them every tick.
+    void SetSceneSolidSource(SceneSolidSource source) {
+        m_sceneSolidSource = std::move(source);
+    }
+    [[nodiscard]] const SceneSolidSource& GetSceneSolidSource() const {
+        return m_sceneSolidSource;
     }
     // Refuses to open a save with kit rocks while no source is set. For dedicated servers:
     // a client may still open its own world, without the rocks.
@@ -1449,6 +1461,7 @@ private:
                                   std::string& error);
     bool AdoptLoadedWorld(WorldPreparation& prepared);
     void InstallRockField();
+    void RefreshGrownTrunks();
     [[nodiscard]] Vec3 SpawnClearOfRocks(const Vec3& spawn) const;
     void AdoptWorldStateFrom(const std::filesystem::path& save_dir, LoadedWorldState& state);
     WorldClock m_worldClock;
@@ -1742,6 +1755,7 @@ private:
     std::shared_ptr<const luminumbra::ai::DistantPolicy> m_distantPolicy;
     std::shared_ptr<const Containers::ContainerTables> m_containerTables;
     RockFieldSource m_rockFieldSource;
+    SceneSolidSource m_sceneSolidSource;
     bool m_rockKitRequired = false;
     // Living-world substrate fields (lazily created when a participant first opts in, so a world
     // with none stays byte-identical). Anchored at the spawn point with a fixed grid extent.

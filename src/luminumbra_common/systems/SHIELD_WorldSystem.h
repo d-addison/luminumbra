@@ -12,6 +12,7 @@
 #include "../world/FarVolume.h"
 #include "../world/LakeField.h"
 #include "../world/RockField.h"
+#include "../world/SceneSolids.h"
 #include "../world/SimulationTerrain.h"
 #include "../world/StructurePlacement.h"
 #include "../world/WorldgenDependencySnapshot.h"
@@ -1325,8 +1326,21 @@ public:
     void set_rock_field(std::shared_ptr<const World::RockField> field) {
         m_rock_field = std::move(field);
     }
+    // Trunks and boulders beside the kit rocks. Set them before the first chunk gets
+    // collision too; only the grown plants in them may change later.
+    void set_scene_solids(std::shared_ptr<World::SceneSolids> solids) {
+        m_scene_solids = std::move(solids);
+    }
+    [[nodiscard]] World::SceneSolids* scene_solids() const {
+        return m_scene_solids.get();
+    }
+    // Everything solid in the scenery of a column: kit rocks, boulders, trunks.
     [[nodiscard]] ::luminumbra::body::ColumnRocksPtr collision_rocks(i32 x, i32 z) const {
-        return m_rock_field ? m_rock_field->column(x, z) : nullptr;
+        auto rocks = m_rock_field ? m_rock_field->column(x, z) : nullptr;
+        return m_scene_solids ? m_scene_solids->column(x, z, rocks) : rocks;
+    }
+    [[nodiscard]] bool has_collision_rocks() const {
+        return m_scene_solids || rock_field_digest() != 0;
     }
     // 0 without kit rocks.
     std::uint64_t rock_field_digest() const {
@@ -1706,6 +1720,8 @@ private:
         bool layers_ready = false;
         ::luminumbra::body::TerrainLayerPtr layers;
         std::vector<float> layer_heights;
+        bool structures_ready = false;
+        std::vector<World::StructureVoxel> structures;
         bool initialized = false;
         bool valid = false;
         bool complete = false;
@@ -1720,6 +1736,7 @@ private:
     u64 m_collision_edit_revision = 0;
     mutable u64 m_collision_sample_clock = 0;
     mutable u64 m_collision_layer_rebuilds = 0;
+    [[nodiscard]] std::vector<World::StructureVoxel> column_structures(i32 x, i32 z) const;
     bool sample_collision_layers(CollisionSamples& cached,
                                  std::span<const float> heights,
                                  ::luminumbra::body::TerrainLayerPtr& layers,
@@ -1757,6 +1774,7 @@ private:
     bool m_durable_residency = false;
     std::shared_ptr<World::FarWorldAuthorityChanges> m_far_world_changes;
     std::shared_ptr<const World::RockField> m_rock_field;
+    std::shared_ptr<World::SceneSolids> m_scene_solids;
     std::shared_ptr<ChunkWaterChanges> m_water_changes = std::make_shared<ChunkWaterChanges>();
     std::vector<ChunkID> m_pending_water_changes;
     u64 m_water_authority_input_items = 0;
