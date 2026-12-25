@@ -687,6 +687,27 @@ TEST_F(SessionWorldRunnerTest, TheOwnBodyMovesBeforeTheHostAnswers) {
     EXPECT_EQ(guest->forecast(), nullptr);
 }
 
+TEST_F(SessionWorldRunnerTest, BothWorldsHoldTheTracksOfAGuest) {
+    ASSERT_NO_FATAL_FAILURE(Host(Config()));
+    ASSERT_NO_FATAL_FAILURE(Connect());
+    ASSERT_NO_FATAL_FAILURE(UntilActive());
+    ASSERT_NO_FATAL_FAILURE(Steps(90));
+    ASSERT_TRUE(guest->Move(1.0f, 0.0f));
+    ASSERT_NO_FATAL_FAILURE(Steps(90));
+    luminumbra::body::PollInput still;
+    ASSERT_TRUE(guest->Act(still));
+    ASSERT_NO_FATAL_FAILURE(Steps(90)); // the last step reaches both
+    const auto prints = [](const Luminumbra::world::GameSession& session) {
+        return std::ranges::count_if(session.GetTraceField().cells(), [](const auto& it) {
+            return it.second.actor == Luminumbra::world::TraceActorKind::Player;
+        });
+    };
+    ASSERT_NE(guest->world(), nullptr);
+    EXPECT_GE(prints(*guest->world()->Session()), 3);
+    EXPECT_EQ(prints(*guest->world()->Session()), prints(*host->Session()));
+    ExpectSameTraces(5);
+}
+
 // A host of a body that moves 100 mm per command, for the arithmetic alone.
 class GuestForecastTest : public testing::Test {
 protected:

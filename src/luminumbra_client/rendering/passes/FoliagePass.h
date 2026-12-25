@@ -269,8 +269,8 @@ public:
         return m_foliage_build_backlog;
     }
 
-    // Publish before dispatching world dressing. An empty snapshot restores
-    // ordinary scatter on the next rebuild, including previously resident slots.
+    // For grass only: trees, rocks and bushes follow the landmarks of the world system. An empty
+    // snapshot restores ordinary scatter on the next rebuild, including previously resident slots.
     void set_landmark_volumes(LandmarkVolumes volumes);
     std::shared_ptr<const LandmarkVolumes> landmark_volumes() const {
         return m_landmarks;

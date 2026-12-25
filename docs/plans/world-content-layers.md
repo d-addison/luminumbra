@@ -281,26 +281,29 @@ require separate authority and persistence review.
 
 ### Landmark sightlines and trails
 
-Build a `Rendering::LandmarkVolumes` snapshot from
-`src/luminumbra_client/rendering/LandmarkVolumes.h` in world XZ metres. Publish it with
-`FoliagePass::set_landmark_volumes` after world entry clears previous terrain
-and before world dressing dispatch. Keep
+Build a `World::LandmarkVolumes` snapshot from
+`src/luminumbra_common/world/LandmarkVolumes.h` in world XZ metres. Publish it
+twice after world entry clears previous terrain and before world dressing dispatch:
+`SHIELD_WorldSystem::set_landmarks` covers trees, rocks and bushes, and
+`FoliagePass::set_landmark_volumes` covers grass. Trees can be tended, so every
+peer must publish the same rules to the world system. Keep
 authored instances in the scene and reserve their sites before scattering.
 These rules operate independently of camera position, light selection and LOD.
 
 ```cpp
-Luminumbra::Rendering::LandmarkVolumes rules;
+Luminumbra::World::LandmarkVolumes rules;
 rules.protect_radius({40, 0}, 4, 0);
 rules.protect_cone({{0, 0}, {40, 0}, 0.1f}, 0.5f);
 rules.frame({{0, 0}, {40, 0}, 0.3f});
 foliage.set_landmark_volumes(rules);
+world.set_landmarks(std::make_shared<const Luminumbra::World::LandmarkVolumes>(rules));
 ```
 
 The radius and finite cone include their boundaries. A cone's slope gives
 its half-width per metre along the eye-to-landmark axis. Protection rejects
 anchors whose height above support exceeds the ceiling. Cover uses the
-jittered card height, trees use the scaled canopy or atlas sphere top, and
-rocks and bushes use the settled palette top. Missing bounds count as tall.
+jittered card height, trees always count as tall because meshes differ between
+peers, and rocks and bushes use the settled palette top. Missing bounds count as tall.
 Framing retains a fraction equal to lateral distance divided by local
 half-width, capped at one. Overlapping frames use the lowest fraction and
 one stable rank per candidate.

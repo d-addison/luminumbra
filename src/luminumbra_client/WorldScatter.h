@@ -13,6 +13,7 @@
 // The results are client decoration. They never feed world_hash, saves or the
 // simulation. Where rocks stand comes from World::RockSites, which every peer shares.
 
+#include "luminumbra_common/world/PlantSites.h"
 #include "luminumbra_common/world/RockField.h"
 #include "luminumbra_common/world/RockSites.h"
 
@@ -29,10 +30,6 @@
 
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
-
-namespace Luminumbra::Rendering {
-class LandmarkVolumes;
-}
 
 namespace Luminumbra::Client {
 
@@ -78,7 +75,7 @@ struct ScatterPart {
     ScatterLayer layer = ScatterLayer::Tree;
     std::vector<ScatterMesh> meshes{};
     // Highest local Y before scale, for landmark protection. Zero means unknown,
-    // which counts as tall.
+    // which counts as tall. Trees always count as tall (World::StandingTrees).
     float top_m = 0;
     // Relative weight against the other parts of the layer, by biome name. Empty
     // means weight 1 in every biome. A biome that is not listed has weight 0.
@@ -104,12 +101,13 @@ struct ScatterParams {
     std::vector<std::string> biome_names{};
     // No tree stands this close to the spawn anchor, so a new player never starts
     // inside a crown. Zero turns it off.
+    // World::WorldPlantRules says where that is, or a tree could be tended where none is drawn.
     glm::vec2 spawn_anchor{0.0f};
     float spawn_clear_radius_m = 16.0f;
     // The clearing stretches this far toward +Z, so the raised view over the spawn
     // grove (TimelapseVista::GroveFraming) does not stand inside a crown either.
     float spawn_clear_overlook_m = 20.0f;
-    std::shared_ptr<const Rendering::LandmarkVolumes> landmarks{};
+    std::shared_ptr<const World::LandmarkVolumes> landmarks{};
     // Collision shapes of the installed kit rocks. A rock that they make solid is drawn
     // whatever the landmark rules of this client say.
     World::RockShapes solid_rocks{};
@@ -121,12 +119,15 @@ struct ScatterParams {
 
 // Share of the full tree density that a biome carries: 1 in woodland, 0 where no
 // trees belong. A biome this table does not know follows its ground cover.
-float ScatterTreeCover(const std::string& biome, float vegetation);
+using World::ScatterTreeCover;
 
 // One tree part for each named canopy, or one for the shared tree keys when none is
 // named. The parts have equal weight and one height, so their number changes neither
 // where trees stand nor how many there are.
 std::vector<ScatterPart> ScatterTreeParts(std::span<const std::string> canopies, float top_m);
+
+// Seed, biomes, spawn and landmarks as the simulation of `world` uses them. No parts yet.
+ScatterParams ScatterWorldParams(const Systems::SHIELD_WorldSystem& world);
 
 class WorldScatter {
 public:
@@ -142,14 +143,11 @@ public:
     std::size_t meshes_per_placement(ScatterLayer layer) const;
 
 private:
-    using Site = World::ScatterSite;
     std::vector<ScatterPlacement> rocks(ScatterCell cell) const;
     std::vector<ScatterPlacement> dressing(ScatterCell cell) const;
-    bool place_tree(Site& site, ScatterPlacement& out) const;
-    bool place_bush(Site& site, ScatterPlacement& out) const;
+    std::vector<ScatterPlacement> trees(ScatterCell cell) const;
     // Weighted choice among the layer's parts, or false when none grows here.
     bool choose_part(ScatterLayer layer, std::size_t biome, float roll, std::uint32_t& part) const;
-    std::size_t biome_at(float x, float z) const;
     bool landmark_allows(const ScatterPlacement& placement, std::uint64_t site) const;
 
     ScatterParams m_params;

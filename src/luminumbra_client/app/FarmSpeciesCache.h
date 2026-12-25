@@ -4,6 +4,7 @@
 #include "HearthLook.h"
 #include "HearthSounds.h"
 #include "HearthUse.h"
+#include "PlantUse.h"
 #include "WildfireLook.h"
 #include "game/AntColony.h"
 #include "luminumbra_common/ai/CreatureSpeciesRegistry.h"
@@ -95,6 +96,7 @@ struct HudGameState {
     HearthUse hearthUse;
     // Settled only in a visited world, whose simulation has no ants.
     VisitedAnts visitedAnts;
+    PlantUse plantUse;
     std::string usePrompt;
     std::string usePromptShown;
 };

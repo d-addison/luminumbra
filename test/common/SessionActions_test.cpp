@@ -8,6 +8,7 @@
 #include "luminumbra_common/game/RuntimeCheckpoint.h"
 #include "luminumbra_common/game/SessionInput.h"
 #include "luminumbra_common/game/ThrownItems.h"
+#include "luminumbra_common/systems/WildTrees.h"
 #include "luminumbra_common/world/Hearths.h"
 
 #include <gtest/gtest.h>
@@ -236,7 +237,15 @@ TEST_F(SessionActionsTest, APlayerThatAsksTooFastIsRefusedAndNobodyElseIs) {
 
 TEST_F(SessionActionsTest, PlantsAreSownTendedAndHarvested) {
     const auto wheat = luminumbra::foliage::SpeciesId16("test_wheat");
-    const auto at = Ground(100.0f, 103.0f);
+    // Open ground within reach of both players.
+    const auto& world = *session->GetWorldSystem();
+    const auto clearing = luminumbra::foliage::WildTreeClearing(world);
+    auto at = Ground(100.0f, 103.0f);
+    for (const float z : {103.0f, 97.0f, 102.0f, 98.0f})
+        for (const float x : {100.0f, 101.0f, 102.0f})
+            if (luminumbra::foliage::WildTreeInReach(world, clearing, at))
+                at = Ground(x, z);
+    ASSERT_FALSE(luminumbra::foliage::WildTreeInReach(world, clearing, at));
     EXPECT_EQ(Do(1, Kind::Water, at), Result::NothingThere);
     EXPECT_EQ(Do(1, Kind::Plant, at, wheat + 1u), Result::Unsupported);
     EXPECT_EQ(Do(1, Kind::Plant, at, wheat + 0x10000u), Result::Unsupported);
@@ -548,4 +557,35 @@ TEST_F(SessionActionsTest, HandsAreHashedAndDamagedHandsAreRefused) {
     hands.Capture(again);
     EXPECT_EQ(again, good) << "a refused state changes nothing";
 }
+
+TEST_F(SessionActionsTest, AWildTreeIsTendedLikeAPlantAndKeepsStanding) {
+    namespace Farm = luminumbra::foliage;
+    const auto& world = *session->GetWorldSystem();
+    const auto clearing = Farm::WildTreeClearing(world);
+    // The nearest tree on a line of samples through the wood.
+    std::optional<Vec3> tree;
+    for (int z = 0; z < 60 && !tree; ++z)
+        for (int x = 0; x < 60 && !tree; ++x) {
+            const auto at = Ground(100.0f + 4.0f * static_cast<float>(x),
+                                   100.0f + 4.0f * static_cast<float>(z));
+            if (Farm::WildTreeInReach(world, clearing, at))
+                tree = at;
+        }
+    ASSERT_TRUE(tree) << "the test world has trees";
+    const auto at = Luminumbra::TestSupport::Value(tree);
+    ASSERT_TRUE(Tick({Support::Arrival(3, Support::StandingEye(*session, at.x, at.z - 2.0f))}));
+    for (int i = 0; i < 10; ++i)
+        ASSERT_TRUE(Tick());
+
+    const auto before = Plants();
+    ASSERT_EQ(Do(3, Kind::Water, at), Result::Done);
+    EXPECT_EQ(Plants(), before + 1);
+    ASSERT_EQ(Do(3, Kind::Harvest, at), Result::Done) << "a wild tree is grown";
+    EXPECT_EQ(Hands(3).harvests, 1u);
+    EXPECT_EQ(Plants(), before + 1) << "it stays and is not counted twice";
+    EXPECT_EQ(Do(3, Kind::Harvest, at), Result::NotRipe);
+    EXPECT_EQ(Do(3, Kind::Fertilize, at), Result::Done);
+    EXPECT_EQ(Plants(), before + 1);
+}
+
 } // namespace

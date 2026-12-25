@@ -25,7 +25,6 @@ std::shared_ptr<const WorldScatter> MakeWorldScatter(const Systems::SHIELD_World
                                                      const Rendering::RenderPipeline& pipeline,
                                                      std::span<const float> rock_tops,
                                                      std::span<const float> bush_tops,
-                                                     glm::vec2 spawn_anchor,
                                                      const std::filesystem::path& data,
                                                      const World::RockShapes& solid_rocks);
 

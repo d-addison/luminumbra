@@ -77,6 +77,7 @@ bool ServerWorldRunner::PrepareSession() {
         m_bootError = "A joinable session needs a body policy";
         return false;
     }
+    m_session->SetSimulatedTracesEnabled(true); // the players of a session see the same tracks
     m_parts = std::make_shared<SessionParts>();
     auto seeds = world::LoadSessionSeeds(m_config.species_directory.empty()
                                              ? std::filesystem::path(m_config.root_path) /

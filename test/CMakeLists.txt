@@ -4116,6 +4116,20 @@ target_include_directories(hearth_use_test PRIVATE ../src ../src/luminumbra_clie
 target_link_libraries(hearth_use_test PRIVATE gtest_main glfw luminumbra_common)
 luminumbra_configure_first_party_target(hearth_use_test)
 
+add_executable(plant_use_test
+    client/plant_use_test.cpp
+    ../src/luminumbra_client/app/PlantUse.cpp)
+target_include_directories(plant_use_test PRIVATE ../src ../src/luminumbra_client)
+target_compile_definitions(plant_use_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_link_libraries(plant_use_test PRIVATE gtest_main luminumbra_common luminumbra_save_fixture_support)
+luminumbra_configure_first_party_target(plant_use_test)
+
+add_executable(trace_stamps_test rendering/trace_stamps_test.cpp)
+target_include_directories(trace_stamps_test PRIVATE ../src ../src/luminumbra_client)
+target_compile_definitions(trace_stamps_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_link_libraries(trace_stamps_test PRIVATE gtest_main luminumbra_client)
+luminumbra_configure_first_party_target(trace_stamps_test)
+
 add_executable(hearth_look_test
     client/hearth_look_test.cpp
     client/wildfire_look_test.cpp)
@@ -4510,6 +4524,8 @@ set(LUMINUMBRA_GTEST_TARGETS
     body_needs_test
     hearth_use_test
     hearth_look_test
+    plant_use_test
+    trace_stamps_test
     declared_component_test
     bounded_script_test
     script_module_test

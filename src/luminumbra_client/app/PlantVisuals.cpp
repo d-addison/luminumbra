@@ -188,6 +188,8 @@ std::vector<PlantSnapshot> Snapshot(const entt::registry& registry,
     const PlantProfile fallback;
     for (const auto entity : view) {
         const auto& growth = view.get<const C::PlantGrowthComponent>(entity);
+        if (growth.species_id == F::WildTreeSpecies())
+            continue; // the scenery already draws this tree
         const auto* grazeable = registry.try_get<const C::GrazeableComponent>(entity);
         const bool useProfile = visuals.enabled && grazeable;
         const auto band = useProfile ? Band(grazeable->biomass) : BiomassBand::Healthy;

@@ -8,6 +8,7 @@
 #include "../net/SessionJoinProtocol.h"
 #include "../systems/FarmingSystem.h"
 #include "../systems/SHIELD_WorldSystem.h"
+#include "../systems/WildTrees.h"
 #include "../world/GameSession.h"
 
 #include <algorithm>
@@ -28,7 +29,6 @@ using Result = SessionActionResult;
 using luminumbra::foliage::FarmingController;
 
 constexpr float kEyeHeight = 1.7f;
-constexpr float kPlantRadius = 3.0f; // as for the player of a world of its own
 constexpr float kItemRadius = 1.0f;
 constexpr float kHandHeight = 1.4f; // a throw starts here
 constexpr float kStrikeRadius = 1.0f;
@@ -125,7 +125,10 @@ struct Actor {
 
     Result Tend() const {
         auto& registry = session.GetRegistry();
-        const auto plant = FarmingController::NearestPlant(registry, aim, kPlantRadius);
+        const auto* world = session.GetWorldSystem();
+        if (!world)
+            return Result::Unsupported;
+        const auto plant = luminumbra::foliage::TendedPlantAt(registry, *world, aim, tick);
         if (plant == entt::null)
             return Result::NothingThere;
         FarmingController farm{.seeds = player.seeds};

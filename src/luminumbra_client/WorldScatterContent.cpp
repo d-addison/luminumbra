@@ -5,7 +5,6 @@
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/PlaceDiscovery.h"
 #include "rendering/RenderPipeline.h"
-#include "rendering/passes/FoliagePass.h"
 
 #include <stdexcept>
 #include <string>
@@ -71,18 +70,11 @@ std::shared_ptr<const WorldScatter> MakeWorldScatter(const Systems::SHIELD_World
                                                      const Rendering::RenderPipeline& pipeline,
                                                      std::span<const float> rock_tops,
                                                      std::span<const float> bush_tops,
-                                                     glm::vec2 spawn_anchor,
                                                      const std::filesystem::path& data,
                                                      const World::RockShapes& solid_rocks) {
-    ScatterParams params;
-    params.seed = static_cast<std::uint64_t>(world.get_seed());
-    params.biome_names = ScatterBiomeNames(world);
-    params.spawn_anchor = spawn_anchor;
+    ScatterParams params = ScatterWorldParams(world);
     params.solid_rocks = solid_rocks;
     params.rock_rules = World::WorldRockRules(world, solid_rocks);
-    if (const auto* foliage = pipeline.foliage())
-        params.landmarks = foliage->landmark_volumes();
-
     params.parts = ScatterTreeParts(pipeline.canopy_parts(), pipeline.tree_height_bound());
     AddPalette(params.parts, ScatterLayer::Rock, "procgen://rock_", kStone, rock_tops);
     AddPalette(params.parts, ScatterLayer::Bush, "procgen://bush_", kLeaf, bush_tops);

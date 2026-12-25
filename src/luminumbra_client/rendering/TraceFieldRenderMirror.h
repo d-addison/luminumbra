@@ -28,6 +28,7 @@ public:
     static constexpr std::size_t dirty_budget = 256;
     static constexpr std::uint64_t regrowth_ticks = 900;
     static constexpr unsigned path_mask = 7;
+    static constexpr unsigned path_worn = 4;
     static constexpr unsigned scorch = 8;
     static constexpr unsigned spill = 16;
 
@@ -37,8 +38,16 @@ public:
         glm::vec4 texel;
     };
 
+    // An old road lies under whatever comes later: a bound field covers it only where it has
+    // traces.
     void seed_road(glm::vec3 at) {
-        stamp(at, 4, 0);
+        if (!valid(at))
+            return;
+        roads_[address(at)] = {tile(at), at.y};
+        if (simulated_ != nullptr)
+            simulated_dirty_ = true;
+        else
+            stamp(at, path_worn, 0);
     }
     void step(glm::vec3 at) {
         stamp(at, 1, 0);
@@ -73,13 +82,10 @@ public:
             }
             std::sort(stale_indices.begin(), stale_indices.end());
             for (const int index : stale_indices) {
-                auto& cell = cells_.at(index);
-                cell.flags = 0;
-                cell.expires = 0;
-                if (!cell.queued) {
-                    pending_.push_back(index);
-                    cell.queued = true;
-                }
+                uncover(index);
+            }
+            for (const auto& [index, road] : roads_) {
+                uncover(index);
             }
         }
     }
@@ -219,6 +225,11 @@ private:
             cells_.erase(index);
     }
 
+    struct Road {
+        glm::vec2 tag{0};
+        float height = 0.0f;
+    };
+
     struct DesiredCell {
         glm::vec2 tag{0};
         float height = 0.0f;
@@ -226,6 +237,87 @@ private:
         std::uint64_t stamp_tick = 0;
         world::TraceCellKey key{};
     };
+
+    void show(int index, const DesiredCell& want) {
+        shown_[index] = want.key;
+        unsigned flags = want.flags;
+        const auto road = roads_.find(index);
+        if (road != roads_.end() && road->second.tag == want.tag &&
+            std::abs(road->second.height - want.height) <= 1.5f) {
+            flags = (flags & ~path_mask) | path_worn;
+        }
+        put(index, want.tag, want.height, flags);
+    }
+
+    // The simulated trace of a pixel is gone: back to the old road, or to bare ground.
+    void uncover(int index) {
+        if (const auto road = roads_.find(index); road != roads_.end()) {
+            put(index, road->second.tag, road->second.height, path_worn);
+        } else if (const auto cell = cells_.find(index); cell != cells_.end()) {
+            put(index, cell->second.tag, cell->second.height, 0);
+        }
+    }
+
+    void put(int index, glm::vec2 tag, float height, unsigned flags) {
+        auto& cell = cells_[index];
+        cell.expires = 0;
+        if (cell.tag == tag && cell.height == height && cell.flags == flags) {
+            return;
+        }
+        cell.tag = tag;
+        cell.height = height;
+        cell.flags = flags;
+        if (!cell.queued) {
+            pending_.push_back(index);
+            cell.queued = true;
+        }
+    }
+
+    // One changed cell. Where two cells of the world share a pixel, the newer one shows; when
+    // that one goes, the other returns with its next change or the next full pass.
+    void sync_cell(world::TraceCellKey key, std::uint64_t tick) {
+        const auto* sim_cell = simulated_->find_cell(key);
+        unsigned active_flags = sim_cell ? sim_cell->flags : 0u;
+        if ((active_flags & scorch) != 0) {
+            if (sim_cell->burn_expiry_tick <= tick) {
+                active_flags &= ~scorch;
+            } else {
+                next_simulated_expiry_ =
+                    std::min(next_simulated_expiry_, sim_cell->burn_expiry_tick);
+            }
+        }
+        const glm::vec3 pos(static_cast<float>(key.x) + 0.5f,
+                            sim_cell ? static_cast<float>(sim_cell->height_mm) * 0.001f : 0.0f,
+                            static_cast<float>(key.z) + 0.5f);
+        if (!valid(pos)) {
+            return;
+        }
+        const int index = address(pos);
+        const auto now = shown_.find(index);
+        const bool shows_other = now != shown_.end() && now->second != key;
+        if (active_flags == 0) {
+            if (now == shown_.end() || shows_other) {
+                return;
+            }
+            shown_.erase(now);
+            uncover(index);
+            return;
+        }
+        if (shows_other) {
+            const auto* other = simulated_->find_cell(now->second);
+            if (other &&
+                (other->last_stamp_tick > sim_cell->last_stamp_tick ||
+                 (other->last_stamp_tick == sim_cell->last_stamp_tick && key < now->second))) {
+                return;
+            }
+        }
+        show(index,
+             {.tag = tile(pos),
+              .height = pos.y,
+              .flags = active_flags,
+              .stamp_tick = sim_cell->last_stamp_tick,
+              .key = key});
+    }
 
     void sync_simulated(std::uint64_t tick) {
         if (!simulated_) {
@@ -236,7 +328,18 @@ private:
             tick < next_simulated_expiry_) {
             return;
         }
+        // Walkers change a few cells per tick in a field of many thousands.
+        if (!simulated_dirty_ && tick < next_simulated_expiry_) {
+            if (const auto changes = simulated_->changes_since(synced_generation_)) {
+                for (const auto& key : *changes) {
+                    sync_cell(key, tick);
+                }
+                synced_generation_ = current_gen;
+                return;
+            }
+        }
         next_simulated_expiry_ = std::numeric_limits<std::uint64_t>::max();
+        shown_.clear();
         std::map<int, DesiredCell> desired;
         for (const auto& [key, sim_cell] : simulated_->cells()) {
             unsigned active_flags = sim_cell.flags;
@@ -281,32 +384,23 @@ private:
         }
         std::sort(stale_indices.begin(), stale_indices.end());
         for (const int index : stale_indices) {
-            auto& cell = cells_.at(index);
-            cell.flags = 0;
-            cell.expires = 0;
-            if (!cell.queued) {
-                pending_.push_back(index);
-                cell.queued = true;
+            uncover(index);
+        }
+        for (const auto& [index, road] : roads_) {
+            if (!desired.contains(index)) {
+                uncover(index);
             }
         }
         for (const auto& [index, want] : desired) {
-            auto& cell = cells_[index];
-            if (cell.tag != want.tag || cell.height != want.height || cell.flags != want.flags) {
-                cell.tag = want.tag;
-                cell.height = want.height;
-                cell.flags = want.flags;
-                cell.expires = 0;
-                if (!cell.queued) {
-                    pending_.push_back(index);
-                    cell.queued = true;
-                }
-            }
+            show(index, want);
         }
         synced_generation_ = current_gen;
         simulated_dirty_ = false;
     }
 
     std::unordered_map<int, Cell> cells_;
+    std::unordered_map<int, world::TraceCellKey> shown_; // the simulated cell behind each pixel
+    std::map<int, Road> roads_;                          // drawn by this client only
     std::deque<int> pending_;
     std::set<std::pair<std::uint64_t, int>> expirations_;
     std::vector<Update> updates_;

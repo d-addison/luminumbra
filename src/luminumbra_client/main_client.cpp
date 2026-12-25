@@ -187,6 +187,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "rendering/rhi/ReadPixels.h"
 #include "rendering/rhi/Startup.h"
 #include "rendering/rhi/WindowHost.h"
+#include "session/VisitActions.h"
 #include "session/VisitClient.h"
 #include "ui/FarWorldSettingMessage.h"
 #include "ui/GraphicsSettingsState.h"
@@ -1433,6 +1434,26 @@ HandleHearthVerbs(const PlayerVerbs& verbs, double now, Luminumbra::Client::Visi
     return true;
 }
 
+// The use key on the plant or wild tree at `aim`, with its prompt. A hearth in reach wins.
+static std::optional<Luminumbra::Client::App::PlantVerb>
+UsePlant(const PlayerVerbs& verbs, const Luminumbra::Vec3& aim, bool at_hearth) {
+    namespace App = Luminumbra::Client::App;
+    auto& game = *verbs.app.hud.game;
+    const int use_key = verbs.player.key(Luminumbra::Client::InputAction::Interact);
+    const bool use = verbs.Down(Luminumbra::Client::InputAction::Interact);
+    const auto* world = verbs.session.GetWorldSystem();
+    const auto offer = world && !at_hearth
+                           ? game.plantUse.OfferAt(verbs.session.GetRegistry(), *world, aim)
+                           : std::nullopt;
+    if (!offer) {
+        game.plantUse.Leave(use);
+        return std::nullopt;
+    }
+    const auto verb = game.plantUse.Update(*offer, use, glfwGetTime());
+    game.usePrompt = App::PlantPrompt(*offer, KeyDisplayLabel(use_key), game.plantUse.Progress());
+    return verb;
+}
+
 // Plant / water / fertilize / harvest (K/G/H/J) the plant nearest the player's aim point,
 // via the deterministic FarmingSystem verbs (FarmingController).
 static void
@@ -1449,9 +1470,12 @@ HandleFarmingVerbs(const PlayerVerbs& verbs, ProcgenPlantState& g_procgen, bool 
     auto& registry = verbs.session.GetRegistry();
     auto& farming = verbs.app.hud.game->farming;
     auto& held = verbs.app.interactions;
-    // Settings saved before the use key existed may still plant with it. The hearth wins.
+    using PlantVerb = Luminumbra::Client::App::PlantVerb;
+    const auto used = UsePlant(verbs, aim, at_hearth);
+    // Settings saved before the use key existed may still plant with it. Using things wins.
     const bool plant_key_is_busy =
-        at_hearth && verbs.player.key(IA::FarmPlant) == verbs.player.key(IA::Interact);
+        !verbs.app.hud.game->usePrompt.empty() &&
+        verbs.player.key(IA::FarmPlant) == verbs.player.key(IA::Interact);
     if (verbs.Pressed(IA::FarmPlant, held.farmPlant) && !plant_key_is_busy)
         PlantAtAim(verbs, aim);
     // Tend the nearest plant; if there's no SIM plant in reach but a wild scatter tree is,
@@ -1467,14 +1491,20 @@ HandleFarmingVerbs(const PlayerVerbs& verbs, ProcgenPlantState& g_procgen, bool 
             promoted = true;
             verbs.Play(VerbEvent::kPlant, aimSnd);
             LUMINUMBRA_CORE_INFO("Farm: promoted a wild plant to a tended crop");
+            return e;
         }
-        return e;
+        return world ? PlantToTend(registry, *world, aim, verbs.session.GetSimulationTickCount())
+                     : e;
     };
-    if (verbs.Pressed(IA::FarmWater, held.farmWater) && farming.Water(registry, pick()))
+    const auto asked = [&](IA key, bool& previous, PlantVerb verb) {
+        return verbs.Pressed(key, previous) || used == verb;
+    };
+    if (asked(IA::FarmWater, held.farmWater, PlantVerb::Water) && farming.Water(registry, pick()))
         verbs.Play(VerbEvent::kWater, aimSnd);
-    if (verbs.Pressed(IA::FarmFertilize, held.farmFertilize) && farming.Fertilize(registry, pick()))
+    if (asked(IA::FarmFertilize, held.farmFertilize, PlantVerb::Feed) &&
+        farming.Fertilize(registry, pick()))
         verbs.Play(VerbEvent::kFertilize, aimSnd);
-    if (verbs.Pressed(IA::FarmHarvest, held.farmHarvest)) {
+    if (asked(IA::FarmHarvest, held.farmHarvest, PlantVerb::Harvest)) {
         const auto hr = farming.Harvest(registry, pick());
         if (hr.harvestable) {
             verbs.Play(VerbEvent::kHarvest, aimSnd);
@@ -1606,13 +1636,9 @@ static void HandleVisitVerbs(const PlayerVerbs& verbs,
     auto& hud = verbs.app.hud;
     auto& held = verbs.app.interactions;
     CycleFarmSpecies(verbs);
-    // Settings saved before the use key existed may still plant with it. The hearth wins.
-    const bool fire_has_key = HandleHearthVerbs(verbs, now, &visit) &&
-                              verbs.player.key(IA::FarmPlant) == verbs.player.key(IA::Interact);
+    const bool at_hearth = HandleHearthVerbs(verbs, now, &visit);
     const auto& species = hud.game->farmSpecies.all();
-    const auto ask = [&](IA key, bool& previous, Kind kind) {
-        if (!verbs.Pressed(key, previous) || (key == IA::FarmPlant && fire_has_key))
-            return;
+    const auto send = [&](Kind kind) {
         std::string planted;
         if (kind == Kind::Plant) {
             if (species.empty())
@@ -1624,7 +1650,32 @@ static void HandleVisitVerbs(const PlayerVerbs& verbs,
         const glm::vec3 eye(verbs.camera.Position);
         (void)visit.Act(kind, eye, verbs.camera.Front, planted);
     };
-    ask(IA::FarmPlant, held.farmPlant, Kind::Plant);
+    const auto ask = [&](IA key, bool& previous, Kind kind) {
+        if (verbs.Pressed(key, previous))
+            send(kind);
+    };
+    if (const auto* world = verbs.session.GetWorldSystem()) {
+        using PlantVerb = Luminumbra::Client::App::PlantVerb;
+        // The same point the request will aim at.
+        const auto aimed = Luminumbra::Client::AimVisitAction(Kind::Water,
+                                                              *world,
+                                                              verbs.session.GetGroundObjects(),
+                                                              glm::vec3(verbs.camera.Position),
+                                                              verbs.camera.Front,
+                                                              {},
+                                                              nullptr);
+        const auto used = aimed ? UsePlant(verbs, aimed->aim, at_hearth) : std::nullopt;
+        if (used)
+            send(*used == PlantVerb::Water  ? Kind::Water
+                 : *used == PlantVerb::Feed ? Kind::Fertilize
+                                            : Kind::Harvest);
+    }
+    // Settings saved before the use key existed may still plant with it. Using things wins.
+    const bool plant_key_is_busy =
+        !hud.game->usePrompt.empty() &&
+        verbs.player.key(IA::FarmPlant) == verbs.player.key(IA::Interact);
+    if (verbs.Pressed(IA::FarmPlant, held.farmPlant) && !plant_key_is_busy)
+        send(Kind::Plant);
     ask(IA::FarmWater, held.farmWater, Kind::Water);
     ask(IA::FarmFertilize, held.farmFertilize, Kind::Fertilize);
     ask(IA::FarmHarvest, held.farmHarvest, Kind::Harvest);
@@ -2940,6 +2991,9 @@ int main(int argc, char* argv[]) {
         gameSession->SetRootPath(root_path_str);
         gameSession->SetSaveRootPath(path_options.save_root);
         gameSession->ApplySystemConfig(g_systemConfig);
+        // Captures and benchmarks keep the marks of their own frames.
+        gameSession->SetSimulatedTracesEnabled(!scenario_config.active() && !benchmark_v4 &&
+                                               g_app.capture.timelapse_frames == 0);
         // g_systemConfig already holds the game's configuration layer.
         game_package.config.clear();
         if (std::string package_error;
@@ -3726,6 +3780,7 @@ int main(int argc, char* argv[]) {
         renderPipeline.set_authored_static_draws({});
         trace_events = {};
         renderPipeline.UpdateGroundTraces(trace_events.mirror);
+        renderPipeline.SetDecalInstances({});
         const auto& world_type = gameSession->GetMetadata().worldType;
         if (traces_enabled && !world_type.empty() &&
             world_type.find_first_of("/\\:") == std::string::npos &&
@@ -6038,6 +6093,7 @@ int main(int argc, char* argv[]) {
         g_app.hud.game->visitedAnts.Leave();
         g_app.foragers = {};
         renderPipeline.UpdateScentDecals(g_app.foragers.scentMirror);
+        renderPipeline.SetDecalInstances({});
         gameSession.EndVisit();
         if (together->screen == Luminumbra::Client::VisitScreen::World) {
             together->screen = Luminumbra::Client::VisitScreen::Waiting;
@@ -7636,14 +7692,12 @@ int main(int argc, char* argv[]) {
                     }
                     if (ws && (scatter_starts ||
                                ws->water_seed_terrain_generation() != world_scatter_generation)) {
-                        const auto anchor = gameSession->GetMetadata().spawnPoint;
                         world_scatter_generation = ws->water_seed_terrain_generation();
                         auto scatter =
                             Luminumbra::Client::MakeWorldScatter(*ws,
                                                                  renderPipeline,
                                                                  g_procgen.rockTops,
                                                                  g_procgen.bushTops,
-                                                                 {anchor.x, anchor.z},
                                                                  root_dir / "data/common",
                                                                  g_app.kits.CollisionShapes());
                         if (world_scatter)
@@ -8225,20 +8279,22 @@ int main(int argc, char* argv[]) {
                                                           !gameSession->GetTraceField().empty();
                         trace_events.bind_simulated(
                             use_simulated_traces ? &gameSession->GetTraceField() : nullptr);
+                        // The simulation records the tracks of a shared field in its own ticks.
                         std::optional<Luminumbra::Vec3> feet;
                         if (g_localPlayer && g_localPlayer->Walking() && g_localPlayer->Grounded())
                             feet = g_localPlayer->Host().GetPosition();
-                        if (use_simulated_traces && !gameSession.visiting() &&
-                            gameSession->SimulatedTracesEnabled() && feet.has_value()) {
-                            const std::array<std::pair<std::uint64_t, Luminumbra::Vec3>, 1>
-                                local_mover{{{1u, *feet}}};
-                            gameSession->ObserveSimulatedTraces(local_mover);
-                        } else {
-                            trace_events.observe<Luminumbra::Components::CreatureComponent>(
-                                gameSession->GetRegistry(), tick, feet);
-                        }
+                        trace_events.observe<Luminumbra::Components::CreatureComponent>(
+                            gameSession->GetRegistry(), tick, feet);
                         trace_events.mirror.publish(tick);
                         renderPipeline.UpdateGroundTraces(trace_events.mirror);
+                        if (const auto* decals = renderPipeline.decal_manifest();
+                            decals && use_simulated_traces)
+                            if (auto stamps =
+                                    trace_events.stamps.Update(*decals,
+                                                               gameSession->GetTraceField(),
+                                                               g_camera->Position,
+                                                               tick))
+                                renderPipeline.SetDecalInstances(std::move(*stamps));
                     }
                     // Apply functional foliage QA after all camera/time overrides.
                     // Normal play, other scenarios and --play-paths retain the common path.

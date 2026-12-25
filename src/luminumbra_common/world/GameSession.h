@@ -877,6 +877,8 @@ public:
     }
     // The local-player and anchor setters call this; hosts that use neither call it directly.
     void RecordExploredAreas(std::span<const Vec3> players);
+    // On: the footprints of players and animals, fires and kills of this world are part of its
+    // state. Every copy of a shared world has to use the same setting.
     void SetSimulatedTracesEnabled(bool enabled) {
         m_simulatedTracesEnabled = enabled;
     }
@@ -1479,6 +1481,8 @@ private:
     bool PrepareContainerSave(const Ecs::EntityRegistrySnapshot& plants, std::string& bytes);
     bool PrepareTraceFieldSave(std::string& bytes) const;
     void ClearTraceObserverState();
+    void ObserveTraceEvents(std::uint64_t tick,
+                            std::span<const std::pair<std::uint64_t, Vec3>> movers);
     void AdvanceSimulatedTraces(std::uint64_t tick);
     bool PrepareCreatureSave(const Ecs::EntityRegistrySnapshot& plants, std::string& bytes);
     RegionSchedule m_regionSchedule;

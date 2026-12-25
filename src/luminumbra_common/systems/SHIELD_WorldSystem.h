@@ -46,8 +46,9 @@ struct SimulationTerrainSource;
 } // namespace Luminumbra::Persistence
 
 namespace Luminumbra::World {
+class LandmarkVolumes;
 struct WaterfallSite;
-}
+} // namespace Luminumbra::World
 
 namespace Luminumbra::world {
 class GameSession;
@@ -847,6 +848,14 @@ public:
     // seed. Minimal insertion - no height/noise path is touched.
     int get_seed() const {
         return m_seed;
+    }
+    // Views that wild plants keep clear of. They decide which trees can be tended, so every peer
+    // must publish the same ones, before the world is shown or simulated.
+    void set_landmarks(std::shared_ptr<const World::LandmarkVolumes> landmarks) {
+        m_landmarks = std::move(landmarks);
+    }
+    const std::shared_ptr<const World::LandmarkVolumes>& landmarks() const {
+        return m_landmarks;
     }
     void set_params(const TerrainGenParams& params);
     void set_seed(int seed);
@@ -2095,6 +2104,7 @@ private:
     JobSystem* m_job_system;
     TerrainGenParams m_params;
     int m_seed;
+    std::shared_ptr<const World::LandmarkVolumes> m_landmarks;
 
     // Noise states for procedural generation
     FastNoise::SmartNode<FastNoise::Generator> m_terrain_generator;
