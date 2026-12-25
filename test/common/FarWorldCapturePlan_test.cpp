@@ -1,5 +1,6 @@
 #include "../fixtures/TerrainFixtureParams.h"
 #include "../support/UniqueTempPath.h"
+#include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
 #include "luminumbra_common/world/FarWorldCapturePlan.h"
 #include "luminumbra_common/world/WorldStreamingState.h"
@@ -7,11 +8,15 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <limits>
 #include <memory>
+#include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -359,6 +364,117 @@ TEST_F(FarWorldCapturePlan, TimeLimitedPumpsPlanTheSameTiles) {
         EXPECT_EQ(sliced->spans[i].request, whole->spans[i].request);
     }
 }
+
+// Workers bake the relief ahead of the plan. How many there are, the order they finish in, a
+// short slice or a failed bake must not show in the result, and planning never waits (#2979).
+TEST_F(FarWorldCapturePlan, WorkersBakeAheadAndThePlanStaysTheSame) {
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.caves_enabled = false;
+    params.hydro_enabled = params.lakes_enabled = true;
+    params.hydro_iterations = 4;
+    params.hydro_cell_size_m = 2.0f; // relief regions of 128 m
+    const std::array<FarTileKey, 4> keys{{{1, -1, -1}, {1, 0, -1}, {1, -1, 0}, {1, 0, 0}}};
+    world = std::make_shared<Systems::SHIELD_WorldSystem>(nullptr, nullptr, params, 1337);
+    policy.pristine_identity = WorldFarVolumeIdentity(
+        *world, FarCaveMode::BandLimited, FarVolumeNumericProfile::RawFloat, 4);
+    ASSERT_EQ(plan.SetWanted(keys), Plan::Error::None);
+    ASSERT_NO_FATAL_FAILURE(Capture());
+    ASSERT_NO_FATAL_FAILURE(Build());
+    const auto whole = plan.accepted();
+    ASSERT_EQ(whole->tiles.size(), keys.size());
+
+    enum class Case {
+        OneWorker,
+        FourWorkers,
+        ShortSlices,
+        FailedBake
+    };
+    for (const auto run :
+         {Case::OneWorker, Case::FourWorkers, Case::ShortSlices, Case::FailedBake}) {
+        SCOPED_TRACE(static_cast<int>(run));
+        JobSystem jobs;
+        jobs.startup(run == Case::OneWorker ? 1 : 4);
+        auto baked = std::make_shared<Systems::SHIELD_WorldSystem>(&jobs, nullptr, params, 1337);
+        std::atomic<unsigned> bakes = 0;
+        baked->set_ground_bake_hook_for_testing([&bakes, run] {
+            const auto bake = ++bakes;
+            if (run == Case::FailedBake && bake == 5)
+                throw std::runtime_error("bake failed");
+            std::this_thread::sleep_for(std::chrono::microseconds(bake * 7919 % 3000));
+        });
+        struct SliceClock {
+            mutable std::uint64_t now = 0;
+        } clock;
+        FarFrozenCaptureDeadline slice{[](const void* context) noexcept {
+                                           return ++static_cast<const SliceClock*>(context)->now;
+                                       },
+                                       &clock,
+                                       0};
+        auto timed = sampling;
+        if (run == Case::ShortSlices)
+            timed.frame_slice = &slice;
+        Plan ahead{pool};
+        ASSERT_EQ(ahead.SetWanted(keys), Plan::Error::None);
+        ASSERT_TRUE(ahead.Start(producer, baked, policy, timed, limits).ok());
+        unsigned waits = 0;
+        std::uint64_t work = 0;
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+        while (ahead.active() && std::chrono::steady_clock::now() < end) {
+            slice.expires_at = clock.now + 700;
+            const auto result = ahead.Pump(1u << 20);
+            ASSERT_TRUE(result.ok()) << static_cast<int>(result.error);
+            work += result.work;
+            if (result.baking) {
+                ++waits;
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+            } else {
+                ASSERT_GT(result.work, 0u);
+            }
+        }
+        EXPECT_GT(waits, 0u);
+        EXPECT_GT(bakes, 4u);
+        const auto image = ahead.accepted();
+        ASSERT_NE(image, nullptr);
+        ASSERT_EQ(image->tiles.size(), whole->tiles.size());
+        ASSERT_EQ(image->spans.size(), whole->spans.size());
+        for (std::size_t i = 0; i < whole->tiles.size(); ++i) {
+            EXPECT_EQ(image->tiles[i].key, whole->tiles[i].key);
+            EXPECT_EQ(image->tiles[i].request, whole->tiles[i].request);
+            EXPECT_EQ(image->spans[i].request, whole->spans[i].request);
+        }
+        // Drops the producer's hold on this world before its workers go.
+        ahead.Reset();
+    }
+}
+
+TEST_F(FarWorldCapturePlan, LeavingWhileWorkersBakeIsSafe) {
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.caves_enabled = false;
+    params.hydro_enabled = params.lakes_enabled = true;
+    params.hydro_iterations = 4;
+    params.hydro_cell_size_m = 2.0f; // relief regions of 128 m
+    JobSystem jobs;
+    jobs.startup(2);
+    world = std::make_shared<Systems::SHIELD_WorldSystem>(&jobs, nullptr, params, 1337);
+    world->set_ground_bake_hook_for_testing(
+        [] { std::this_thread::sleep_for(std::chrono::milliseconds(5)); });
+    policy.pristine_identity = WorldFarVolumeIdentity(
+        *world, FarCaveMode::BandLimited, FarVolumeNumericProfile::RawFloat, 4);
+    const std::array<FarTileKey, 1> keys{{{1, 0, 0}}};
+    ASSERT_EQ(plan.SetWanted(keys), Plan::Error::None);
+    ASSERT_NO_FATAL_FAILURE(Capture());
+    ASSERT_TRUE(plan.Start(producer, world, policy, sampling, limits).ok());
+    Plan::Result result;
+    for (unsigned i = 0; i < 16 && !result.baking; ++i)
+        ASSERT_TRUE((result = plan.Pump(1u << 20)).ok());
+    ASSERT_TRUE(result.baking);
+    plan.Reset();
+    const std::weak_ptr<Systems::SHIELD_WorldSystem> left = world;
+    world.reset();
+    EXPECT_TRUE(left.expired());
+    EXPECT_EQ(jobs.get_runtime_stats().queue_depth, 0u);
+}
+
 TEST_F(FarWorldCapturePlan, EveryPlanReservationUnwindsAndInvalidInputsPreservePublication) {
     EXPECT_THROW(Plan{std::shared_ptr<FarVolumeMemoryPool>{}}, FarVolumeMemoryRefused);
     const auto controls = pool->used();

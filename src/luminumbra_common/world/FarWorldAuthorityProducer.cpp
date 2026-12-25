@@ -1559,6 +1559,7 @@ struct FarWorldAuthorityProducer::FrozenComposition {
     FarVolumePosition lo{}, hi{}, node{};
     const FrozenRecord* other = nullptr;
     bool discovery = false;
+    bool baking = false;
     FarVolumeCoverageIntent coverage_intent;
     FarVolumeCoverageCursor coverage;
     FarVolumeRequest coverage_request;
@@ -2007,6 +2008,19 @@ struct FarWorldAuthorityProducer::FrozenComposition {
             }
             const auto x = min_x + static_cast<std::int64_t>(cursor % side) * step;
             const auto z = min_z + static_cast<std::int64_t>(cursor / side) * step;
+            // Relief and lakes come from workers, one row at a time. Water is read at the
+            // middle of its cell, which lies in the same chunk column.
+            using World = Systems::SHIELD_WorldSystem;
+            constexpr auto edge_x = static_cast<float>(CHUNK_SIZE_X);
+            constexpr auto edge_z = static_cast<float>(CHUNK_SIZE_Z);
+            if (cursor % side == 0 && c.world->GroundStateOf({static_cast<float>(min_x) - edge_x,
+                                                              static_cast<float>(z) - edge_z,
+                                                              static_cast<float>(max_x) + edge_x,
+                                                              static_cast<float>(z) + edge_z}) ==
+                                          World::GroundState::Baking) {
+                baking = true;
+                return {};
+            }
             std::optional<FarFrozenWaterSample> sample;
             for (unsigned layer = 0; layer < 3; ++layer) {
                 if (!c.work.ChargeWater()) {
@@ -2106,8 +2120,13 @@ struct FarWorldAuthorityProducer::FrozenComposition {
                         result.result.source = Error::WaterUnavailable;
                     }
                 } else {
-                    ++result.work;
+                    baking = false;
                     result.result = Step();
+                    if (baking) {
+                        result.baking = true;
+                        break;
+                    }
+                    ++result.work;
                 }
                 if (discovery) {
                     if (!FrozenContext::Current(context.get())) {

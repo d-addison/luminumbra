@@ -3851,7 +3851,6 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertIn("new SHIELD_WorldSystem(*this, WaterSeedSamplerTag{})", capture)
         constructor = compact(block(world, "SHIELD_WorldSystem::SHIELD_WorldSystem("
                                     "const SHIELD_WorldSystem& source"))
-        self.assertIn("hydro_lock(source.m_hydro_mutex)", constructor)
         self.assertIn("m_hydro_cache = source.m_hydro_cache", constructor)
         self.assertIn("m_job_system(nullptr)", world)
         self.assertIn("m_params(source.m_params)", world)

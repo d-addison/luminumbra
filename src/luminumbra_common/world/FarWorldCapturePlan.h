@@ -35,6 +35,7 @@ public:
         FarWorldAuthorityProducer::FrozenResult source{};
         std::uint64_t work = 0;
         bool complete = false;
+        bool baking = false; // stopped until workers have baked the next ground
         bool ok() const {
             return error == Error::None;
         }
@@ -72,6 +73,9 @@ public:
     // A unit starts one tile, pumps one producer unit, commits one descriptor,
     // or publishes the image. operations bounds the entire transaction. Refusal
     // (including expiry, invalid span and pool exhaustion) preserves accepted().
+    // Workers bake the ground ahead of the sampling. A pump that finds the next row still
+    // missing returns at once with baking set; a pump that does not advances by a unit at
+    // least. The plan never depends on who baked, in which order or when.
     Result Pump(std::uint64_t allowance);
     void Cancel();
     // Drop the binding and monotone history before using another world/epoch.

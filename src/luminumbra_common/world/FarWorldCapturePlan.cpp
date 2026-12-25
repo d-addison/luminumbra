@@ -28,6 +28,7 @@ struct FarWorldCapturePlan::Impl {
     std::optional<FarFrozenCaptureWork> aggregate;
     std::uint64_t generation = 0, operations = 0;
     std::size_t cursor = 0;
+    std::size_t bake_cursor = 0; // tiles before this one are with the workers
     std::size_t history_cursor = 0, wanted_cursor = 0;
     bool history_ready = false;
     bool sampling_active = false, tile_ready = false;
@@ -37,6 +38,24 @@ struct FarWorldCapturePlan::Impl {
         return status.error == Producer::Error::None && !status.paused &&
                status.serving_serial == pending->source_serial &&
                generation == world->water_seed_terrain_generation();
+    }
+    void QueueBakes() {
+        for (; bake_cursor < count; ++bake_cursor) {
+            const auto& key = keys[bake_cursor];
+            const auto tier = FarTierAt(key.tier);
+            if (!tier) {
+                continue; // sampling refuses it
+            }
+            // The tile's lattice and the chunk columns around it.
+            const auto edge = std::int64_t{tier->tile_edge_meters};
+            const auto pad = std::int64_t{tier->sample_spacing_meters} + CHUNK_SIZE_X;
+            if (!world->QueueGroundBakes({static_cast<float>(key.tx * edge - pad),
+                                          static_cast<float>(key.tz * edge - pad),
+                                          static_cast<float>((key.tx + 1) * edge + pad),
+                                          static_cast<float>((key.tz + 1) * edge + pad)})) {
+                return;
+            }
+        }
     }
     bool AdmitSpan(Tile& tile) const {
         const auto& span = tile.request.span;
@@ -201,6 +220,7 @@ FarWorldCapturePlan::Start(const std::shared_ptr<Producer>& producer,
     impl_->limits = limits;
     impl_->operations = 0;
     impl_->cursor = 0;
+    impl_->bake_cursor = 0;
     impl_->history_cursor = 0;
     impl_->wanted_cursor = 0;
     impl_->history_ready = false;
@@ -211,6 +231,9 @@ FarWorldCapturePlan::Result FarWorldCapturePlan::Pump(std::uint64_t allowance) {
         return {Error::Inactive};
     }
     Result result;
+    if (impl_->Current()) {
+        impl_->QueueBakes();
+    }
     while (result.work < allowance && (result.work == 0 || !impl_->sampling.ShouldYield())) {
         if (!impl_->Current()) {
             result.error = Error::SourceChanged;
@@ -285,6 +308,12 @@ FarWorldCapturePlan::Result FarWorldCapturePlan::Pump(std::uint64_t allowance) {
         } else if (impl_->sampling_active) {
             const auto sampled = impl_->producer->pump_coverage(1, impl_->request);
             result.source = sampled.result;
+            if (sampled.baking) {
+                --result.work;
+                --impl_->operations;
+                result.baking = true;
+                break;
+            }
             if (!sampled.result.ok()) {
                 result.error = Error::SourceRefused;
                 break;

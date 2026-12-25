@@ -859,8 +859,7 @@ SHIELD_WorldSystem::SHIELD_WorldSystem(const SHIELD_WorldSystem& source, WaterSe
     // The epoch is held by capture. Nodes are configured before publication and
     // replaced on reset, never mutated. Surface/rest sampling does not consult
     // material or structure tables: no content reload or world-sized data copy.
-    // Copy at most the existing 2048 hydro handles; region bytes stay shared const.
-    const std::shared_lock<std::shared_mutex> hydro_lock(source.m_hydro_mutex);
+    // Both worlds bake the same bytes, so they share one relief cache.
     m_hydro_cache = source.m_hydro_cache;
     m_lake_field = make_lake_field(source.m_lake_field.get());
 }
@@ -1496,13 +1495,9 @@ void SHIELD_WorldSystem::reinitialize_noise(const TerrainGenParams* params,
         m_seed = *seed;
     }
 
-    // Lock order is epoch -> hydro. Every bake holds the shared epoch, so
-    // none can publish offsets from the old generators after this invalidation.
-    // Per-job caches retain immutable shared region ownership until they finish.
-    {
-        const std::unique_lock<std::shared_mutex> hydro_lock(m_hydro_mutex);
-        m_hydro_cache.clear();
-    }
+    // Every bake holds the shared epoch, so none can publish offsets from the old
+    // generators into the new cache. Samplers of the old world keep the old one.
+    m_hydro_cache = std::make_shared<HydroCache>(m_hydro_cache->capacity());
     // Terrain height is a pure function of seed/params; drop dependent spans too.
     m_activation_index.invalidate_spans();
     m_activation_plan_valid = false;
@@ -1510,6 +1505,7 @@ void SHIELD_WorldSystem::reinitialize_noise(const TerrainGenParams* params,
     {
         const std::lock_guard<std::mutex> prefetch_lock(m_hydro_prefetch_mutex);
         m_hydro_prefetch_inflight.clear();
+        m_ground_bake_failed = false;
     }
     m_lake_field = make_lake_field();
 
@@ -1890,13 +1886,10 @@ namespace {
 // margin keeps the interior strictly independent of terrain beyond the halo.
 constexpr int kHydroRegionCells = 64;
 constexpr int kHydroHaloMargin = 8;
-// Cap on resident baked regions. Each entry is kHydroRegionCells^2 floats
-// (16 KB), so 2048 regions bound the cache at 32 MB while covering a
-// 32x32-region (~16x16 km) working set — far beyond the far-LOD prefetch
-// reach, so a live session never evicts what it is still reading. Bakes are
-// pure recompute-on-load, so eviction can only cost a re-bake, never change
-// a sampled offset.
-constexpr std::size_t kHydroCacheMaxRegions = 2048;
+static_assert(SHIELD_WorldSystem::kHydroRegionBytes ==
+              std::size_t{kHydroRegionCells} * kHydroRegionCells * sizeof(float));
+// Far-land bakes that may wait for a worker.
+constexpr std::size_t kGroundBakeQueue = 512;
 
 std::int64_t HydroFloorDiv(std::int64_t a, std::int64_t b) {
     const std::int64_t q = a / b;
@@ -1904,6 +1897,52 @@ std::int64_t HydroFloorDiv(std::int64_t a, std::int64_t b) {
     return (r != 0 && ((r < 0) != (b < 0))) ? q - 1 : q;
 }
 } // namespace
+
+// Bake one region's interior offset grid. PURE function of (region, seed,
+// params); runs outside every cache lock, so chunk-gen threads only wait for
+// the region they need.
+std::vector<float> SHIELD_WorldSystem::bake_hydro_region(std::int64_t rx, std::int64_t rz) const {
+    const float cs = m_params.hydro_cell_size_m;
+    const int halo = m_params.hydro_iterations + kHydroHaloMargin;
+    const int m = kHydroRegionCells + 2 * halo;
+    const std::size_t cells = static_cast<std::size_t>(m) * static_cast<std::size_t>(m);
+    // Build the padded grid's world coords, then sample the NO-hydro base
+    // heights in ONE SIMD batch (ApplyHydro=false: no recursion, and the
+    // GenPositionArray2D path is ~10x faster than per-cell GenSingle2D --
+    // keeps the bake off the far-LOD settle critical path). Freeze the
+    // historical substrate: adding the four missing shaping stages here
+    // would change generated terrain in existing worlds (issue #453).
+    std::vector<float> xs(cells, 0.0f);
+    std::vector<float> zs(cells, 0.0f);
+    for (int pz = 0; pz < m; ++pz) {
+        for (int px = 0; px < m; ++px) {
+            const std::size_t idx = static_cast<std::size_t>(pz) * static_cast<std::size_t>(m) +
+                                    static_cast<std::size_t>(px);
+            xs[idx] = static_cast<float>(rx * kHydroRegionCells + (px - halo)) * cs;
+            zs[idx] = static_cast<float>(rz * kHydroRegionCells + (pz - halo)) * cs;
+        }
+    }
+    std::vector<float> heights(cells, 0.0f);
+    ComputeShapedHeightsAtPositionsImpl<false>(xs.data(),
+                                               zs.data(),
+                                               cells,
+                                               heights.data(),
+                                               m_params.surface_sampling_revision >=
+                                                   kClimateTerrainRevision);
+    World::HydroErosionParams p;
+    p.iterations = m_params.hydro_iterations;
+    p.talus_height = m_params.hydro_talus_height;
+    p.thermal_rate = m_params.hydro_thermal_rate;
+    p.rain_per_sweep = m_params.hydro_rain_per_sweep;
+    p.solubility = m_params.hydro_solubility;
+    p.deposition = m_params.hydro_deposition;
+    p.evaporation = m_params.hydro_evaporation;
+    p.sediment_capacity = m_params.hydro_sediment_capacity;
+    p.max_offset = m_params.hydro_max_offset;
+    std::vector<float> offset;
+    World::BakeHydraulicErosion(heights, kHydroRegionCells, halo, p, offset);
+    return offset;
+}
 
 float SHIELD_WorldSystem::SampleHydroOffsetMeters(float world_x,
                                                   float world_z,
@@ -1920,113 +1959,31 @@ float SHIELD_WorldSystem::SampleHydroOffsetMeters(float world_x,
     const float fx = gxf - static_cast<float>(gx0);
     const float fz = gzf - static_cast<float>(gz0);
 
-    // Bake one region's interior offset grid. PURE function of (region, seed,
-    // params); runs OUTSIDE any lock so concurrent chunk-gen threads never
-    // serialize on the (expensive) bake -- a duplicate concurrent bake is
-    // byte-identical, so try_emplace keeps whichever lands first.
-    auto bake_region = [this, cs](std::int64_t rx, std::int64_t rz) -> std::vector<float> {
-        const int halo = m_params.hydro_iterations + kHydroHaloMargin;
-        const int m = kHydroRegionCells + 2 * halo;
-        const std::size_t cells = static_cast<std::size_t>(m) * static_cast<std::size_t>(m);
-        // Build the padded grid's world coords, then sample the NO-hydro base
-        // heights in ONE SIMD batch (ApplyHydro=false: no recursion, and the
-        // GenPositionArray2D path is ~10x faster than per-cell GenSingle2D --
-        // keeps the bake off the far-LOD settle critical path). Freeze the
-        // historical substrate: adding the four missing shaping stages here
-        // would change generated terrain in existing worlds (issue #453).
-        std::vector<float> xs(cells, 0.0f);
-        std::vector<float> zs(cells, 0.0f);
-        for (int pz = 0; pz < m; ++pz) {
-            for (int px = 0; px < m; ++px) {
-                const std::size_t idx = static_cast<std::size_t>(pz) * static_cast<std::size_t>(m) +
-                                        static_cast<std::size_t>(px);
-                xs[idx] = static_cast<float>(rx * kHydroRegionCells + (px - halo)) * cs;
-                zs[idx] = static_cast<float>(rz * kHydroRegionCells + (pz - halo)) * cs;
-            }
-        }
-        std::vector<float> heights(cells, 0.0f);
-        ComputeShapedHeightsAtPositionsImpl<false>(xs.data(),
-                                                   zs.data(),
-                                                   cells,
-                                                   heights.data(),
-                                                   m_params.surface_sampling_revision >=
-                                                       kClimateTerrainRevision);
-        World::HydroErosionParams p;
-        p.iterations = m_params.hydro_iterations;
-        p.talus_height = m_params.hydro_talus_height;
-        p.thermal_rate = m_params.hydro_thermal_rate;
-        p.rain_per_sweep = m_params.hydro_rain_per_sweep;
-        p.solubility = m_params.hydro_solubility;
-        p.deposition = m_params.hydro_deposition;
-        p.evaporation = m_params.hydro_evaporation;
-        p.sediment_capacity = m_params.hydro_sediment_capacity;
-        p.max_offset = m_params.hydro_max_offset;
-        std::vector<float> offset;
-        World::BakeHydraulicErosion(heights, kHydroRegionCells, halo, p, offset);
-        return offset;
-    };
-
-    // Fetch one global cell's baked offset. Warm-cache reads take a SHARED lock
-    // (concurrent across chunk-gen jobs); a cold region is baked OUTSIDE the lock
-    // then inserted under the exclusive lock. std::map node storage keeps cached
-    // values immutable; recompute-on-load (not persisted), deterministic.
-    auto offset_at = [this, &bake_region, cache](std::int64_t gx, std::int64_t gz) -> float {
+    // Fetch one global cell's baked offset; a cold region is baked here.
+    auto offset_at = [this, cache](std::int64_t gx, std::int64_t gz) -> float {
         const std::int64_t rx = HydroFloorDiv(gx, kHydroRegionCells);
         const std::int64_t rz = HydroFloorDiv(gz, kHydroRegionCells);
         const int lx = static_cast<int>(gx - rx * kHydroRegionCells);
         const int lz = static_cast<int>(gz - rz * kHydroRegionCells);
-        const std::pair<std::int64_t, std::int64_t> key(rx, rz);
+        const HydroCache::Key key(rx, rz);
         const std::size_t local =
             static_cast<std::size_t>(lz) * static_cast<std::size_t>(kHydroRegionCells) +
             static_cast<std::size_t>(lx);
+        const auto bake = [this, rx, rz] {
+            return bake_hydro_region(rx, rz);
+        };
         if (cache) {
             if (const auto* retained = cache->hydro.find(key))
                 return (**retained)[local];
             ++cache->work.hydro_regions;
-        }
-        std::shared_ptr<const std::vector<float>> region;
-        {
-            const std::shared_lock<std::shared_mutex> rlock(m_hydro_mutex);
-            const auto found = m_hydro_cache.find(key);
-            if (found != m_hydro_cache.end()) {
-                if (!cache)
-                    return (*found->second)[local];
-                region = found->second;
-            }
-        }
-        if (region) {
-            if (cache)
-                cache->hydro.insert(key, region);
+            const auto region = m_hydro_cache->get(key, bake);
+            cache->hydro.insert(key, region);
             return (*region)[local];
         }
-        auto baked = std::make_shared<const std::vector<float>>(bake_region(rx, rz));
-        const std::unique_lock<std::shared_mutex> wlock(m_hydro_mutex);
-        auto it = m_hydro_cache.try_emplace(key, std::move(baked)).first;
-        // Bound the cache: past the cap, evict the region FARTHEST (Chebyshev)
-        // from the one just requested — the just-requested key approximates the
-        // current activity centre, so hot neighbourhoods survive and only stale
-        // far-behind regions fall out. Safe under the exclusive lock: readers
-        // retain immutable region ownership or copy a float under the lock. Purely
-        // a cost bound; a re-read of an evicted region re-bakes byte-identically.
-        if (m_hydro_cache.size() > kHydroCacheMaxRegions) {
-            auto victim = m_hydro_cache.end();
-            std::int64_t worst = -1;
-            for (auto cit = m_hydro_cache.begin(); cit != m_hydro_cache.end(); ++cit) {
-                const std::int64_t d = std::max(std::llabs(cit->first.first - key.first),
-                                                std::llabs(cit->first.second - key.second));
-                if (d > worst) {
-                    worst = d;
-                    victim = cit;
-                }
-            }
-            if (victim != m_hydro_cache.end() && victim != it) {
-                m_hydro_cache.erase(victim);
-            }
-        }
-        region = it->second;
-        if (cache)
-            cache->hydro.insert(key, region);
-        return (*region)[local];
+        float offset = 0.0f;
+        if (m_hydro_cache->read(key, [&](const auto& region) { offset = (*region)[local]; }))
+            return offset;
+        return (*m_hydro_cache->get(key, bake))[local];
     };
 
     const float o00 = offset_at(gx0, gz0);
@@ -2104,19 +2061,10 @@ void SHIELD_WorldSystem::PrefetchHydroRegions(float cx, float cz, float radius_m
         for (std::int64_t dz = -reach; dz <= reach; ++dz) {
             for (std::int64_t dx = -reach; dx <= reach; ++dx) {
                 const std::pair<std::int64_t, std::int64_t> rkey(crx + dx, crz + dz);
-                {
-                    std::shared_lock<std::shared_mutex> rl(m_hydro_mutex);
-                    if (m_hydro_cache.find(rkey) != m_hydro_cache.end()) {
-                        continue; // already baked
-                    }
-                }
-                const float sample_x =
-                    static_cast<float>(rkey.first * kHydroRegionCells) * cs + region_m * 0.5f;
-                const float sample_z =
-                    static_cast<float>(rkey.second * kHydroRegionCells) * cs + region_m * 0.5f;
-                enqueue({0, rkey.first, rkey.second}, [this, sample_x, sample_z] {
-                    SampleHydroOffsetMeters(sample_x, sample_z); // triggers + caches the bake
-                });
+                if (m_hydro_cache->contains(rkey))
+                    continue; // already baked
+                const HydroPrefetchKey key{0, rkey.first, rkey.second};
+                enqueue(key, [this, key] { bake_ground(key); });
             }
         }
     }
@@ -2128,7 +2076,7 @@ void SHIELD_WorldSystem::PrefetchHydroRegions(float cx, float cz, float radius_m
         for (auto z = World::LakeField::CellOf(cz - radius_m); z <= last_z; ++z) {
             for (auto x = first_x; x <= last_x; ++x) {
                 if (!m_lake_field->known(x, z))
-                    enqueue({1, x, z}, [this, x, z] { m_lake_field->LakesNear(x, z); });
+                    enqueue({1, x, z}, [this, x, z] { bake_ground({1, x, z}); });
             }
         }
     }
@@ -2144,8 +2092,184 @@ void SHIELD_WorldSystem::wait_for_hydro_prefetch_jobs() const {
     }
     m_hydro_prefetch_handle = {};
     std::unique_lock<std::mutex> prefetch_lock(m_hydro_prefetch_mutex);
-    m_hydro_prefetch_finished.wait(prefetch_lock,
-                                   [this]() { return m_hydro_prefetch_inflight.empty(); });
+    // Far-land bakes that have not started are dropped; planning asks again if it goes on.
+    for (const auto& key : m_ground_bakes) {
+        m_ground_bakes_open.erase(key);
+    }
+    m_ground_bakes.clear();
+    m_hydro_prefetch_finished.wait(prefetch_lock, [this]() {
+        return m_hydro_prefetch_inflight.empty() && m_ground_bake_runners == 0;
+    });
+}
+
+void SHIELD_WorldSystem::set_hydro_cache_regions(std::size_t regions) {
+    wait_for_hydro_prefetch_jobs();
+    m_hydro_cache = std::make_shared<HydroCache>(regions);
+}
+
+void SHIELD_WorldSystem::bake_ground(const HydroPrefetchKey& key) const {
+    const auto [kind, x, z] = key;
+    if (kind == 0) {
+        m_hydro_cache->get({x, z}, [&] { return bake_hydro_region(x, z); });
+    } else {
+        m_lake_field->LakesNear(x, z);
+    }
+}
+
+// Released with the last copy of its job, whether the job ran, threw or was refused.
+struct SHIELD_WorldSystem::GroundBakeRunner {
+    explicit GroundBakeRunner(const SHIELD_WorldSystem& baked_world)
+        : world(baked_world) {}
+    GroundBakeRunner(const GroundBakeRunner&) = delete;
+    GroundBakeRunner& operator=(const GroundBakeRunner&) = delete;
+    ~GroundBakeRunner() {
+        if (!counted)
+            return;
+        const std::lock_guard<std::mutex> lock(world.m_hydro_prefetch_mutex);
+        --world.m_ground_bake_runners;
+        world.m_hydro_prefetch_finished.notify_all();
+    }
+    const SHIELD_WorldSystem& world;
+    bool counted = false;
+};
+
+template<typename Visit>
+void SHIELD_WorldSystem::visit_missing_ground(const GroundArea& area, Visit&& visit) const {
+    const float cs = m_params.hydro_cell_size_m;
+    if (m_params.hydro_enabled && cs > 0.0f) {
+        const auto region = [cs](float world, int cells) {
+            return HydroFloorDiv(static_cast<std::int64_t>(std::floor(world / cs)) + cells,
+                                 kHydroRegionCells);
+        };
+        // A sample also reads the next cell over.
+        const auto last_x = region(area.max_x, 1), last_z = region(area.max_z, 1);
+        for (auto z = region(area.min_z, 0); z <= last_z; ++z) {
+            for (auto x = region(area.min_x, 0); x <= last_x; ++x) {
+                if (!m_hydro_cache->contains({x, z}) && !visit(HydroPrefetchKey{0, x, z}))
+                    return;
+            }
+        }
+    }
+    if (m_lake_field) {
+        const auto last_x = World::LakeField::CellOf(area.max_x);
+        const auto last_z = World::LakeField::CellOf(area.max_z);
+        for (auto z = World::LakeField::CellOf(area.min_z); z <= last_z; ++z) {
+            for (auto x = World::LakeField::CellOf(area.min_x); x <= last_x; ++x) {
+                if (!m_lake_field->known(x, z) && !visit(HydroPrefetchKey{1, x, z}))
+                    return;
+            }
+        }
+    }
+}
+
+std::size_t SHIELD_WorldSystem::ground_bake_workers() const {
+    if (!m_job_system)
+        return 0;
+    {
+        const std::lock_guard<std::mutex> lock(m_hydro_prefetch_mutex);
+        if (m_ground_bake_failed)
+            return 0;
+    }
+    const auto stats = m_job_system->get_runtime_stats();
+    if (!stats.accepting_jobs || stats.stop_requested || stats.worker_count == 0)
+        return 0;
+    // One worker stays free for everything else.
+    return std::max<std::size_t>(1, stats.worker_count - 1);
+}
+
+bool SHIELD_WorldSystem::queue_ground_bakes(const GroundArea& area, bool urgent) const {
+    const auto workers = ground_bake_workers();
+    if (workers == 0)
+        return true;
+    bool room = true;
+    std::size_t starts = 0;
+    {
+        const std::lock_guard<std::mutex> lock(m_hydro_prefetch_mutex);
+        visit_missing_ground(area, [&](const HydroPrefetchKey& key) {
+            if (m_ground_bakes_open.contains(key)) {
+                const auto queued =
+                    urgent ? std::ranges::find(m_ground_bakes, key) : m_ground_bakes.end();
+                if (queued != m_ground_bakes.end()) {
+                    m_ground_bakes.erase(queued);
+                    m_ground_bakes.push_front(key);
+                }
+                return true;
+            }
+            if (!urgent && m_ground_bakes.size() >= kGroundBakeQueue) {
+                room = false;
+                return false;
+            }
+            m_ground_bakes_open.insert(key);
+            if (urgent)
+                m_ground_bakes.push_front(key);
+            else
+                m_ground_bakes.push_back(key);
+            return true;
+        });
+        const auto wanted = std::min(workers, m_ground_bakes.size());
+        starts = wanted - std::min(wanted, m_ground_bake_runners);
+    }
+    for (; starts > 0; --starts) {
+        auto runner = std::make_shared<GroundBakeRunner>(*this);
+        {
+            const std::lock_guard<std::mutex> lock(m_hydro_prefetch_mutex);
+            ++m_ground_bake_runners;
+            runner->counted = true;
+        }
+        run_ground_bake(std::move(runner));
+    }
+    return room;
+}
+
+void SHIELD_WorldSystem::run_ground_bake(std::shared_ptr<GroundBakeRunner> runner) const {
+    m_job_system->dispatch([this, runner = std::move(runner)]() {
+        HydroPrefetchKey key;
+        {
+            const std::lock_guard<std::mutex> lock(m_hydro_prefetch_mutex);
+            if (m_ground_bakes.empty())
+                return;
+            key = m_ground_bakes.front();
+            m_ground_bakes.pop_front();
+        }
+        bool baked = false;
+        try {
+            const auto worldgen_scope = acquire_worldgen_sample_scope();
+            if (m_ground_bake_hook)
+                m_ground_bake_hook();
+            bake_ground(key);
+            baked = true;
+        } catch (...) {
+            // Planning bakes for itself from here on and reports what it runs into.
+            LUMINUMBRA_CORE_WARN("A far-land terrain bake failed on a worker.");
+        }
+        bool more = false;
+        {
+            const std::lock_guard<std::mutex> lock(m_hydro_prefetch_mutex);
+            m_ground_bakes_open.erase(key);
+            m_ground_bake_failed = m_ground_bake_failed || !baked;
+            more = !m_ground_bakes.empty() && !m_ground_bake_failed;
+        }
+        if (more)
+            run_ground_bake(runner);
+    });
+}
+
+bool SHIELD_WorldSystem::QueueGroundBakes(const GroundArea& area) const {
+    return queue_ground_bakes(area, /*urgent=*/false);
+}
+
+SHIELD_WorldSystem::GroundState SHIELD_WorldSystem::GroundStateOf(const GroundArea& area) const {
+    bool missing = false;
+    visit_missing_ground(area, [&](const HydroPrefetchKey&) {
+        missing = true;
+        return false;
+    });
+    if (!missing)
+        return GroundState::Ready;
+    if (ground_bake_workers() == 0)
+        return GroundState::Unaided;
+    queue_ground_bakes(area, /*urgent=*/true);
+    return GroundState::Baking;
 }
 
 float SHIELD_WorldSystem::RiverCarveAmount(float final_height, float influence) const {
@@ -5960,7 +6084,8 @@ bool SHIELD_WorldSystem::TryCompleteBootWaterSettle(entt::registry& registry,
     {
         const std::lock_guard<std::mutex> dispatch_lock(m_hydro_prefetch_dispatch_mutex);
         const std::lock_guard<std::mutex> prefetch_lock(m_hydro_prefetch_mutex);
-        if (has_active_job(m_hydro_prefetch_handle) || !m_hydro_prefetch_inflight.empty())
+        if (has_active_job(m_hydro_prefetch_handle) || !m_hydro_prefetch_inflight.empty() ||
+            m_ground_bake_runners != 0)
             return false;
         if (m_params.hydro_enabled && m_job_system && !anchors.empty()) {
             const float cell_size = m_params.hydro_cell_size_m;
@@ -5972,11 +6097,10 @@ bool SHIELD_WorldSystem::TryCompleteBootWaterSettle(entt::registry& registry,
                     return false;
                 const float reach_value = std::ceil(768.0f / region_size) + 1.0f;
                 // At most 45*45 = 2025 lookups per fixed boot anchor, below the
-                // 2048-region cache bound. Larger footprints conservatively run in full.
+                // smallest cache bound. Larger footprints conservatively run in full.
                 if (!std::isfinite(reach_value) || reach_value > 22.0f)
                     return false;
                 const auto reach = static_cast<std::int64_t>(reach_value);
-                const std::shared_lock<std::shared_mutex> cache_lock(m_hydro_mutex);
                 for (const auto& anchor : anchors) {
                     if (!world::ActiveRegionLedger::valid_anchor(anchor))
                         return false;
@@ -5988,7 +6112,8 @@ bool SHIELD_WorldSystem::TryCompleteBootWaterSettle(entt::registry& registry,
                                       kHydroRegionCells);
                     for (std::int64_t offset_z = -reach; offset_z <= reach; ++offset_z) {
                         for (std::int64_t offset_x = -reach; offset_x <= reach; ++offset_x) {
-                            if (!m_hydro_cache.contains({center_x + offset_x, center_z + offset_z}))
+                            if (!m_hydro_cache->contains(
+                                    {center_x + offset_x, center_z + offset_z}))
                                 return false;
                         }
                     }

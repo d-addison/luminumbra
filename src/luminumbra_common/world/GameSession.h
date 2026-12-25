@@ -912,6 +912,11 @@ public:
     }
     // The local-player and anchor setters call this; hosts that use neither call it directly.
     void RecordExploredAreas(std::span<const Vec3> players);
+    // Before a world is created or loaded: how many regions of baked relief it keeps, for
+    // example SHIELD_WorldSystem::kClientHydroCacheRegions. 0 keeps the server size.
+    void SetGroundCacheRegions(std::size_t regions) {
+        m_groundCacheRegions = regions;
+    }
     // On: the footprints of players and animals, fires and kills of this world are part of its
     // state. Every copy of a shared world has to use the same setting.
     void SetSimulatedTracesEnabled(bool enabled) {
@@ -1769,6 +1774,7 @@ private:
     luminumbra::core::SystemConfig m_appliedSystemConfig =
         luminumbra::core::SystemConfig::Defaults();
     bool m_activeRegionsEnabled = true;
+    std::size_t m_groundCacheRegions = 0;
     bool m_simulationBatchInProgress = false;
     bool CreateWorldInternal(const std::string& name,
                              const std::string& seed,

@@ -11,6 +11,7 @@
 #include "../world/FarLodStore.h"
 #include "../world/FarVolume.h"
 #include "../world/LakeField.h"
+#include "../world/RegionCache.h"
 #include "../world/RockField.h"
 #include "../world/SceneSolids.h"
 #include "../world/SimulationTerrain.h"
@@ -299,6 +300,14 @@ struct ChunkLOD {
 };
 
 class WaterSystem;
+
+// A rectangle of ground in metres, edges included.
+struct GroundArea {
+    float min_x = 0.0f;
+    float min_z = 0.0f;
+    float max_x = 0.0f;
+    float max_z = 0.0f;
+};
 
 class SHIELD_WorldSystem {
     friend class FarDensityRow;
@@ -2156,25 +2165,15 @@ private:
 
     WaterSystem* m_water_system;
 
-    // per-region baked hydraulic-relief offset cache. Keyed by integer
-    // region (rx,rz) on a kHydroRegionMeters grid; each entry is the cropped
-    // interior offset (row-major, kHydroRegionCells^2). Lazily baked on first
-    // lookup (pure function of region+seed+params -> recompute-on-load, NOT
-    // persisted, like wind/aether). `mutable` + a mutex because the height path
-    // is queried from multithreaded chunk-gen jobs; the bake is deterministic so
-    // a duplicate concurrent bake would be identical, the mutex only guards the
-    // map. Empty/unused when hydro is disabled. BOUNDED: past
-    // kHydroCacheMaxRegions entries the farthest region from the latest request
-    // is evicted (see offset_at), so long exploration cannot grow this without
-    // limit; eviction only ever costs a byte-identical re-bake.
-    mutable std::map<std::pair<std::int64_t, std::int64_t>,
-                     std::shared_ptr<const std::vector<float>>>
-        m_hydro_cache;
+    // Baked relief offsets of one region: the cropped interior (row-major,
+    // kHydroRegionCells^2). A pure function of region, seed and params, so nothing is
+    // saved and an evicted region is baked again bit for bit. Unused without hydro.
+    // Water seed samplers share the cache of the world they were taken from; a reset
+    // gives the world a new one.
+    using HydroCache = World::RegionCache<std::vector<float>>;
+    std::shared_ptr<HydroCache> m_hydro_cache =
+        std::make_shared<HydroCache>(kServerHydroCacheRegions);
     std::unique_ptr<const World::LakeField> m_lake_field;
-    // shared_mutex: warm-cache lookups take a SHARED lock (concurrent across the
-    // multithreaded chunk-gen jobs); only the one-time per-region bake takes the
-    // exclusive lock, and the bake itself runs OUTSIDE any lock (pure function).
-    mutable std::shared_mutex m_hydro_mutex;
     // Hydro PREFETCH (re-enable erosion without the on-demand bake hitch): regions
     // currently queued for a background bake, so PrefetchHydroRegions doesn't
     // re-dispatch the same region every tick before its job lands.
@@ -2191,6 +2190,23 @@ private:
     mutable std::mutex m_hydro_prefetch_dispatch_mutex;
     mutable JobHandle m_hydro_prefetch_handle;
     mutable std::condition_variable m_hydro_prefetch_finished;
+    // Ground that far-land planning asked for, under m_hydro_prefetch_mutex. Each runner is
+    // one job that bakes one key and then queues itself again behind other work, so terrain
+    // near the player waits for one bake at most.
+    struct GroundBakeRunner;
+    mutable std::deque<HydroPrefetchKey> m_ground_bakes;
+    mutable std::set<HydroPrefetchKey> m_ground_bakes_open; // queued or running
+    mutable std::size_t m_ground_bake_runners = 0;
+    mutable bool m_ground_bake_failed = false;
+    mutable std::function<void()> m_ground_bake_hook;
+    template<typename Visit>
+    void visit_missing_ground(const GroundArea& area, Visit&& visit) const;
+    // How many workers may bake for the far land, 0 when none will.
+    std::size_t ground_bake_workers() const;
+    bool queue_ground_bakes(const GroundArea& area, bool urgent) const;
+    void run_ground_bake(std::shared_ptr<GroundBakeRunner> runner) const;
+    void bake_ground(const HydroPrefetchKey& key) const;
+    std::vector<float> bake_hydro_region(std::int64_t rx, std::int64_t rz) const;
     // Owner-thread reset/teardown drains queued bakes before taking the epoch
     // exclusively or releasing this world. Never wait while holding the epoch.
     void wait_for_hydro_prefetch_jobs() const;
@@ -2204,6 +2220,36 @@ public:
     // so the far-LOD scheduler (which holds a const SHIELD_WorldSystem*) can warm far
     // regions ahead of BuildPristineFarLodTile.
     void PrefetchHydroRegions(float cx, float cz, float radius_m) const;
+
+    // Asks the workers for relief and lakes under the area that nobody has worked out yet.
+    // Never waits. False when the queue is full: ask again later.
+    bool QueueGroundBakes(const GroundArea& area) const;
+    enum class GroundState {
+        Ready,   // sampling the area bakes nothing
+        Baking,  // the workers are on it: come back later
+        Unaided, // no worker will bake it: sampling bakes on the calling thread
+    };
+    // Never waits. Puts what is missing at the front of the queue.
+    GroundState GroundStateOf(const GroundArea& area) const;
+
+    // The baked relief kept in memory, 16 KiB per region of 512 m. A server keeps 32 MiB. A
+    // client also plans the far land, which reads about 5,400 regions each time, and keeps
+    // up to 128 MiB so that a refresh does not bake them all again.
+    static constexpr std::size_t kHydroRegionBytes = 64 * 64 * sizeof(float);
+    static constexpr std::size_t kServerHydroCacheRegions = 2048;
+    static constexpr std::size_t kClientHydroCacheRegions = 8192;
+    // Before play: starts an empty cache of this size.
+    void set_hydro_cache_regions(std::size_t regions);
+    std::size_t hydro_cache_regions() const {
+        return m_hydro_cache->capacity();
+    }
+    World::RegionCache<std::vector<float>>::Stats hydro_cache_stats() const {
+        return m_hydro_cache->stats();
+    }
+    // Tests only, before any request: runs on the worker before each far-land bake.
+    void set_ground_bake_hook_for_testing(std::function<void()> hook) {
+        m_ground_bake_hook = std::move(hook);
+    }
 };
 
 } // namespace Luminumbra::Systems

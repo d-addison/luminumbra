@@ -3290,6 +3290,8 @@ int main(int argc, char* argv[]) {
         gameSession = std::make_unique<Luminumbra::world::GameSession>();
         g_app.audio.Reset();
         gameSession->SetJobSystem(&jobSystem);
+        gameSession->SetGroundCacheRegions(
+            Luminumbra::Systems::SHIELD_WorldSystem::kClientHydroCacheRegions);
         gameSession->SetRootPath(root_path_str);
         gameSession->SetSaveRootPath(path_options.save_root);
         gameSession->ApplySystemConfig(g_systemConfig);

@@ -1747,6 +1747,8 @@ std::string ReadSource(const std::filesystem::path& relative) {
 // the scheduling contract above without those services or a wall clock.
 TEST(WorldEntryWiring, PresentationWaitPrecedesBothActivationsAndCapture) {
     const auto source = ReadSource("src/luminumbra_client/main_client.cpp");
+    // The far land needs more baked relief than a server keeps (#2979).
+    EXPECT_NE(source.find("SHIELD_WorldSystem::kClientHydroCacheRegions"), std::string::npos);
     const auto bypass_start = source.find("if (bypass_loading_ui)");
     const auto bypass_end = source.find("// Hide the main menu UI", bypass_start);
     ASSERT_NE(bypass_start, std::string::npos);
