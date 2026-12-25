@@ -5,8 +5,9 @@ proven yet.
 
 One campfire near the player casts real shadows, on OpenGL and on Vulkan. Animals, held
 items, trees, authored rocks and plants and terrain within the fire's light block it, and
-the shadows move when they move. The player's own body does not cast yet: no live host
-gives the shadow passes a body, for the sun or for the fire. All other point lights stay unshadowed.
+the shadows move when they move. The player's own body casts too, for the sun and for the
+fire, with the head that the first person view hides. It is always the first of the 32
+moving casters. All other point lights stay unshadowed.
 
 ## Limits
 
@@ -63,7 +64,7 @@ draw loop for one layer into a helper that both calls use.
 |---|---|
 | Terrain | None; culled by the face's planes |
 | Animals | None |
-| Player body | Not a caster yet, as above |
+| Player body | A moving caster like the animals, from its own frame and with its head |
 | Trees, props, hearth stones | Filter the prepared groups by sphere against radius and face |
 | Held items | Draw by plane test, not by cascade number |
 

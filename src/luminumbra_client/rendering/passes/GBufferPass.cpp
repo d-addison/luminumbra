@@ -286,6 +286,7 @@ void GBufferPass::select_body_view(entt::entity owner,
                                    std::shared_ptr<const BodyViewFrame> frame,
                                    BodyPass pass) {
     m_bodyCaster = nullptr;
+    m_creatureCasters.clear(); // they may refer to the frame that is replaced here
     m_bodyFrame = std::move(frame);
     m_bodyOwner = owner;
     m_bodyPass = pass;
@@ -1210,6 +1211,7 @@ void GBufferPass::destroy_instanced_static_mesh() {
 void GBufferPass::destroy_skinned_mesh() {
     m_palette.reset();
     m_bodyCaster = nullptr;
+    m_creatureCasters.clear();
     m_bodyFrame.reset();
     m_bodyOwner = entt::null;
     std::erase_if(m_mesh_preparation->pending, [](const auto& pending) { return pending.skinned; });
@@ -3379,12 +3381,11 @@ void GBufferPass::prepare_creature_casters(const RenderContext& ctx,
                                     const Components::SkinnedMeshComponent,
                                     const anim::AnimationPlayerComponent>();
     for (const auto entity : view) {
-        // A selected body already casts from its own frame.
-        if (m_bodyFrame && entity == m_bodyOwner) {
-            continue;
-        }
+        // The player's own body stands where its frame puts it, and never loses its place to
+        // an animal. Its caster keeps the head that the first person view hides.
+        const bool own = m_bodyFrame && entity == m_bodyOwner;
         const auto& transform = view.get<const Components::TransformComponent>(entity);
-        const float distance = glm::distance(ctx.camera->Position, transform.position);
+        const float distance = own ? 0.0f : glm::distance(ctx.camera->Position, transform.position);
         if (!(distance <= kTreeCasterMaxDistance)) {
             continue;
         }
@@ -3392,18 +3393,21 @@ void GBufferPass::prepare_creature_casters(const RenderContext& ctx,
         const auto& player = view.get<const anim::AnimationPlayerComponent>(entity);
         const auto found = m_skinnedMeshCache.find(info.meshPath);
         const Mesh* mesh = found != m_skinnedMeshCache.end() ? found->second.get() : nullptr;
+        const std::span<const float> palette = own ? std::span<const float>(m_bodyFrame->palette)
+                                                   : std::span<const float>(player.palette);
         // The caster upload never grows the shared palette buffer.
         if (!mesh || !mesh->jointCount ||
-            player.palette.size() != static_cast<std::size_t>(mesh->jointCount) * 16 ||
-            player.palette.size() * sizeof(float) > m_palette.capacity_bytes()) {
+            palette.size() != static_cast<std::size_t>(mesh->jointCount) * 16 ||
+            palette.size() * sizeof(float) > m_palette.capacity_bytes()) {
             continue;
         }
-        m_creatureCasters.push_back({.mesh = mesh,
-                                     .level = anim::SelectSkinLod(distance, mesh->skinLods.size()),
-                                     .model = SkinnedModel(transform, info),
-                                     .morph = DrawMorphWeights(*mesh, &player),
-                                     .palette = player.palette,
-                                     .distance = distance});
+        m_creatureCasters.push_back(
+            {.mesh = mesh,
+             .level = anim::SelectSkinLod(distance, mesh->skinLods.size()),
+             .model = own ? m_bodyFrame->model : SkinnedModel(transform, info),
+             .morph = DrawMorphWeights(*mesh, &player),
+             .palette = palette,
+             .distance = distance});
     }
     if (m_creatureCasters.size() > kCreatureCasterBudget) {
         const auto end =
@@ -3568,9 +3572,8 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
             const float tall = 2.0f * float(ctx.internal_h()); // Close enough to touch.
             textures->skinned_pages().request(
                 static_cast<u32>(mesh_info.textureSet),
-                local || away <= 0.0f
-                    ? tall
-                    : std::min(tall, 2.0f * sphere.w * pixels_per_slope / away));
+                local || away <= 0.0f ? tall
+                                      : std::min(tall, 2.0f * sphere.w * pixels_per_slope / away));
         }
         const auto requested =
             local || base->skinLods.empty()
