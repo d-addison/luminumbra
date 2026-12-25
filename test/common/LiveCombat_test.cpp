@@ -246,6 +246,36 @@ TEST_F(LiveCombatTest, ASwingHitsAndPushesTheOtherPlayerOnly) {
     EXPECT_LE(std::abs(State(1).position_mm[2] - self[2]), 20);
 }
 
+// A creature is much lower than a player, and the swing must still come down to it.
+TEST_F(LiveCombatTest, ASwingHitsACreatureOnTheSameGroundOnce) {
+    namespace Comp = Luminumbra::Components;
+    ASSERT_TRUE(Tick({{SessionEventKind::Depart, 2, 1, {}}}));
+    auto& registry = session->GetRegistry();
+    const auto deer = registry.create();
+    const auto ground = session->GetWorldSystem()->GetTerrainHeightAt(100.0f, 101.0f);
+    registry.emplace<Comp::TransformComponent>(deer).position = Vec3{100.0f, ground, 101.0f};
+    auto& creature = registry.emplace<Comp::CreatureComponent>(deer);
+    creature.species_id = Comp::CreatureSpeciesId16("deer");
+    creature.move_speed = 0;
+
+    std::vector<body::BodyImpact> hits;
+    ASSERT_TRUE(Tick({}, {{1, Input(1, Verb(body::verbs::kMelee, 1))}}));
+    for (int i = 0; i < 40; ++i) {
+        ASSERT_TRUE(Tick());
+        const auto& now = session->BodyCombat().impacts;
+        hits.insert(hits.end(), now.begin(), now.end());
+    }
+    ASSERT_EQ(hits.size(), 1u);
+    EXPECT_EQ(hits[0].id.target.kind, body::BodyKind::Creature);
+    std::size_t logged = 0;
+    for (const auto& deed : session->CombatLog())
+        logged += deed.report.impacts.size();
+    EXPECT_EQ(logged, 1u) << "it is seen and heard once";
+    // Until the owner decides otherwise, a hit does a creature no harm.
+    ASSERT_TRUE(registry.valid(deer));
+    EXPECT_FALSE(registry.get<Comp::CreatureComponent>(deer).eaten);
+}
+
 TEST_F(LiveCombatTest, ASwingInTheEmptyAirHitsNobody) {
     ASSERT_TRUE(Tick({{SessionEventKind::Depart, 2, 1, {}}}));
     ASSERT_TRUE(Tick({}, {{1, Input(1, Verb(body::verbs::kMelee, 1))}}));
