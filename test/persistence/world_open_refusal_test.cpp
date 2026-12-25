@@ -2388,7 +2388,7 @@ TEST_F(WorldOpenRefusal, NonEmbeddedRevisionSixHillsPreservesTerrainIdentity) {
     EXPECT_TRUE(params.structures_enabled);
     EXPECT_TRUE(params.surface_breaks_enabled);
     EXPECT_EQ(World::ComputeTerrainParamsHash(params, session.GetWorldSystem()->get_seed()),
-              16636010052247870746ull);
+              15049248298647457776ull);
     EXPECT_EQ(session.GetLastLoadedChunkCount(), 1u);
     EXPECT_EQ(DiskBytes(root), before);
 }

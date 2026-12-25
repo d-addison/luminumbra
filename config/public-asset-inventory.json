@@ -190,10 +190,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 550,
+      "bytes": 552,
       "license": "MIT",
       "path": "data/common/particles/ambient_motes.json",
-      "sha256": "7e65b7a1c7da665d2480d6de5d9f10a5d751648efeb1b2c71af8dbcb2c06cb42",
+      "sha256": "521bc9ed466daabd9efa6e30b7dbf7784c27a69730937b86b53b4c7e75127e1d",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -1152,7 +1152,7 @@
       "bytes": 4563,
       "license": "MIT",
       "path": "test/fixtures/extraction/regional.json",
-      "sha256": "59a88ddffd459f648d4b986c670d8324687b6c6b2f4d609c38d6757e20668f22",
+      "sha256": "2a9bb2a3ae6d9f26514346d2617038e4f5fe2cd721d0ece5ab9841d04018c797",
       "source": "Luminumbra test fixtures"
     },
     {
@@ -1558,7 +1558,7 @@
       "bytes": 1121,
       "license": "MIT",
       "path": "test/fixtures/worldgen/digests.json",
-      "sha256": "3b39041d3e032fc5636e3ac22665796b0b86b114529c52e4843b58d021706238",
+      "sha256": "a23cec1692df997eae44ab95662df29268587cfd88b9739fcbf44b09332b391a",
       "source": "Luminumbra test fixtures"
     },
     {

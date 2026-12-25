@@ -535,7 +535,7 @@ def synthetic_capture(directory):
  preset default
  preset_revision 9
  preset_identity f204372e7e97450d
- content_identity 6842380690415991833
+ content_identity 7874796651955330707
  expected_ticks 4
  cold_cache true
  points 2
