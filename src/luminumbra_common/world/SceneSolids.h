@@ -59,7 +59,7 @@ public:
     using Stands = std::function<std::vector<::luminumbra::body::RockPose>(int cell_x, int cell_z)>;
 
     // `stands` gives one 128 m scatter cell and must be a pure function of the world.
-    SceneSolids(SolidShapes kit, Stands stands);
+    SceneSolids(const SolidShapes& kit, Stands stands);
 
     // The trees come first, then the boulders.
     [[nodiscard]] static std::uint32_t TreeShape(std::size_t tree) {

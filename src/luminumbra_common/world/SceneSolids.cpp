@@ -178,7 +178,7 @@ std::uint64_t SolidKitDigest(std::uint64_t rocks, std::uint64_t trunks) {
     return both != 0 ? both : 1;
 }
 
-SceneSolids::SceneSolids(SolidShapes kit, Stands stands)
+SceneSolids::SceneSolids(const SolidShapes& kit, Stands stands)
     : m_kit_trunks(RockShapesDigest(kit.trunks))
     , m_stands(std::move(stands)) {
     if (!m_stands)

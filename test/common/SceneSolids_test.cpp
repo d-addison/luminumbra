@@ -201,13 +201,13 @@ TEST(SceneSolidsTest, PlayersAndAnimalsStartBesideATrunk) {
         return poses;
     }));
     EXPECT_TRUE(RockBlocks(*world, trunk, 0.3f));
-    const auto player = GroundClearOfRocks(*world, trunk);
-    ASSERT_TRUE(player);
-    EXPECT_FALSE(RockBlocks(*world, *player, 0.6f));
-    const auto animal = AnimalGroundClearOfSolids(*world, trunk);
-    ASSERT_TRUE(animal);
-    EXPECT_FALSE(RockBlocks(*world, *animal, 0.9f));
-    EXPECT_LE(glm::distance(*animal, trunk), 4.0f);
+    const auto player = Support::Value(GroundClearOfRocks(*world, trunk));
+    ASSERT_GT(player.y, 0.0f);
+    EXPECT_FALSE(RockBlocks(*world, player, 0.6f));
+    const auto animal = Support::Value(AnimalGroundClearOfSolids(*world, trunk));
+    ASSERT_GT(animal.y, 0.0f);
+    EXPECT_FALSE(RockBlocks(*world, animal, 0.9f));
+    EXPECT_LE(glm::distance(animal, trunk), 4.0f);
     // One that stands free stays.
     const Vec3 free = trunk + Vec3(5, 0, 5);
     EXPECT_EQ(AnimalGroundClearOfSolids(*world, free), free);
