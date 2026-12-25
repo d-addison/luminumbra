@@ -197,6 +197,7 @@ TEST_F(RhiVulkanCapture, DrawsTheFogOfTheFrameAgain) {
 
     // Without the sky the fog cannot be drawn again, and the receipt must not pass.
     const auto sky = std::exchange(context.sky_view, {});
+    seen.clear();
     EXPECT_FALSE(Rhi::capture_coverage_sources(context, {}, program, keep(seen)));
     context.sky_view = sky;
     close_fog();

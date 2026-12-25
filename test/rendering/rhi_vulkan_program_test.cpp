@@ -83,7 +83,7 @@ uniform int u_bias = -1;
 uniform bool u_on = false;
 uniform mat4 view = mat4(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16);
 uniform Sun u_sun;
-uniform float u_weights[2] = float[2](1.0, 1.0);
+uniform float u_weights[2];
 void main() {
     vec4 sum = view * u_row + vec4(u_tint * u_gain, u_bias) + u_delta.xyxy +
                vec4(u_sun.direction, u_sun.power);

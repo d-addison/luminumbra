@@ -401,6 +401,7 @@ TEST_F(RhiVulkanDiagnostic, ShowsSurfacesEdgesAndOverdraw) {
         expect_near(texels[0], {0, 0, 0, 255});
         expect_near(at(texels, single, row), {0, 0, 255, 255});
         expect_near(at(texels, both, row), {18, 18, 238, 255});
+        controls.inspector_open = true; // A closed inspector takes no questions.
         const auto count = [&](int column) {
             controls.x = column;
             controls.y = high - 1 - row;

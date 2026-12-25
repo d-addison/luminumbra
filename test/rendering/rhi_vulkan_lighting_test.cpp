@@ -298,13 +298,15 @@ TEST_F(RhiVulkanLighting, ShowsTheSameDebugViews) {
             SCOPED_TRACE("view " + std::to_string(mode));
             opengl_view.set_mode(mode);
             vulkan_view.set_mode(mode);
-            glBindFramebuffer(GL_FRAMEBUFFER, frame);
-            glViewport(0, 0, wide, high);
-            opengl_view.execute(context);
+            // Copied before OpenGL draws, so Vulkan cannot show a picture it did not draw.
             begin_command();
+            mirror_target(context.presentation);
             for (const auto image :
                  {context.gbuffer_position, context.gbuffer_normal, context.gbuffer_albedo, depth})
                 mirror_image(image, "Debug view input");
+            glBindFramebuffer(GL_FRAMEBUFFER, frame);
+            glViewport(0, 0, wide, high);
+            opengl_view.execute(context);
             on_vulkan([&] { vulkan_view.execute(context); });
             compare_image(shown, 1.5f / 255, "debug view");
             pictures.insert(gl_values(shown));
