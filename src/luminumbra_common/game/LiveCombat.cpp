@@ -335,8 +335,7 @@ LegalityVerdict LiveCombat::Handle(Fighter& a, const BodyEdge& edge) {
             if (std::ranges::find(m_report.prop_releases, a.key, &CombatPropRelease::owner) !=
                 m_report.prop_releases.end())
                 return a.Refuse(CustodyReason::HandsBusy);
-            m_report.prop_releases.push_back(
-                {a.key, edge.verb == verbs::kThrow, a.entry.ledger.state().position_mm});
+            m_report.prop_releases.push_back({a.key, edge.verb == verbs::kThrow});
             return LegalityVerdict::Start();
         }
         if (edge.verb == verbs::kGrab)

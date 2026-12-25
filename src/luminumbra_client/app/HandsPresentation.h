@@ -47,7 +47,9 @@ private:
         luminumbra::body::MeleeState melee;
         bool seen = false;
     };
-    void HearLandings(const world::GameSession& session, std::vector<Audio::WorldSound>& out);
+    void HearLandings(const world::GameSession& session,
+                      const KitGroundDraws& parts,
+                      std::vector<Audio::WorldSound>& out);
     void Hear(world::GameSession& session,
               const KitGroundDraws& parts,
               std::vector<Audio::WorldSound>& out);

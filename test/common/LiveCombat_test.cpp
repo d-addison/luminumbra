@@ -190,6 +190,37 @@ TEST_F(LiveCombatTest, AChargedThrowLandsAwayFromThePlayer) {
     EXPECT_GT(thrown->z_mm, State(1).position_mm[2] + 1000);
 }
 
+TEST_F(LiveCombatTest, AThrowThatTheFullAirRefusesIsReportedAsADrop) {
+    ASSERT_TRUE(Tick({{SessionEventKind::Depart, 2, 1, {}}}));
+    const auto id = Take();
+    ASSERT_TRUE(Tick({}, {{1, Input(1, Verb(body::verbs::kThrow))}}));
+    ASSERT_TRUE(Wait(12));
+    const auto charge = Hands(1).charge;
+    ASSERT_NE(charge, 0u);
+    // Straight up from high above, so that they are all still in the air.
+    auto& flights = *session->Thrown();
+    GroundObject other;
+    other.type = 7;
+    other.x_mm = 100000;
+    other.y_mm = static_cast<std::int32_t>(State(1).position_mm[1]) + 20000;
+    other.z_mm = 100000;
+    for (other.id = 100000; flights.items().size() < ThrownItems::kMaxItems; ++other.id)
+        ASSERT_TRUE(flights.Launch(1, other, {0, 5000, 0}));
+
+    ASSERT_TRUE(Tick({}, {{1, Input(1, Hand(body::HandVerb::Release, charge))}}));
+    ASSERT_TRUE(Wait(3));
+    EXPECT_FALSE(Hands(1).object.valid());
+    EXPECT_FALSE(flights.Flies(id));
+    EXPECT_NE(session->GetGroundObjects().find(id), nullptr) << "it fell at the hand";
+    int drops = 0;
+    for (const auto& deed : session->CombatLog())
+        for (const auto& transfer : deed.report.custody.transfers) {
+            EXPECT_FALSE(transfer.thrown);
+            drops += transfer.object == luminumbra::game::GroundItemKey(id) ? 1 : 0;
+        }
+    EXPECT_EQ(drops, 1);
+}
+
 TEST_F(LiveCombatTest, APlayerThatLeavesDropsWhatItHeld) {
     const auto id = Take();
     ASSERT_TRUE(Tick({{SessionEventKind::Depart, 1, 1, {}}}));

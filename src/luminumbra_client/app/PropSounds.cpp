@@ -1,5 +1,6 @@
 #include "app/PropSounds.h"
 
+#include "audio/BodyActionSounds.h"
 #include "audio/PropAudioDrive.h"
 #include "luminumbra_common/materials/PhysicalMaterial.h"
 
@@ -96,6 +97,12 @@ void PropSounds::OnPropStep(const world::PropStepReport& report) {
     for (auto& sound : sounds)
         if (m_sounds.size() < kMaxWaiting)
             m_sounds.push_back(std::move(sound));
+}
+
+void PropSounds::OnPropHands(const world::PropHandsReport& report) {
+    ++m_handled;
+    if (m_sounds.size() < kMaxWaiting)
+        m_sounds.push_back(Audio::PropHandsSound(report, m_handled));
 }
 
 void PropSounds::OnPropDamage(const world::PropDamageReport& report) {

@@ -167,7 +167,7 @@ void GameSession::PutDown(GroundObject object, const body::SweepPose& at) {
         LUMINUMBRA_CORE_WARN("The dropped item {} found no place in the world.", object.id);
 }
 
-void GameSession::Release(GroundObject object,
+bool GameSession::Release(GroundObject object,
                           const body::CustodyEvent& event,
                           const body::BodyKey& owner) {
     auto* const thrown = Thrown();
@@ -176,10 +176,11 @@ void GameSession::Release(GroundObject object,
         object.y_mm = event.destination.position_mm[1];
         object.z_mm = event.destination.position_mm[2];
         if (thrown->Launch(owner.id, object, event.velocity_mm_s))
-            return;
+            return true;
     }
     // Too many items are in the air. This one falls where it was let go.
     PutDown(object, event.destination);
+    return false;
 }
 
 void GameSession::ApplyToProps(const luminumbra::game::CombatReport& report) {
@@ -237,15 +238,17 @@ void GameSession::ApplyCombat(const luminumbra::game::CombatReport& report, std:
             item->object.velocity_mm_s = carry.velocity_mm_s;
         }
     }
-    for (const auto& event : report.custody.transfers) {
+    for (std::size_t i = 0; i < report.custody.transfers.size(); ++i) {
+        const auto& event = report.custody.transfers[i];
         const auto item = held(event.object);
         if (item == m_bodyCustody.end())
             continue;
         const auto object = item->retained;
         const auto owner = item->object.parent;
         m_bodyCustody.erase(item);
-        if (object)
-            Release(*object, event, owner);
+        // What fell at the hand was no throw to those who watch and listen.
+        if (object && !Release(*object, event, owner) && event.thrown)
+            m_combatLog.back().report.custody.transfers[i].thrown = false;
     }
     // Records are saved in the order of their items, not in the order of pick-up.
     std::ranges::sort(m_bodyCustody, [](const auto& a, const auto& b) {

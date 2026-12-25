@@ -160,7 +160,8 @@ std::optional<VisitClient::Answer> VisitClient::TakeAnswer() {
                   answer->aim,
                   prop && answer->result == world::SessionActionResult::Done
                       ? std::string{}
-                      : VisitActionText(answer->kind, answer->result, *carried)};
+                      : VisitActionText(answer->kind, answer->result, *carried),
+                  prop};
 }
 
 std::vector<world::SessionDeed> VisitClient::TakeDeeds() {

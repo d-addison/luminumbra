@@ -1605,7 +1605,8 @@ static void HandleTerraformVerbs(const PlayerVerbs& verbs) {
 
 static const char* VisitActionSound(Luminumbra::world::GameSession& session,
                                     Luminumbra::world::SessionActionKind kind,
-                                    const glm::vec3& at) {
+                                    const glm::vec3& at,
+                                    bool prop) {
     using Kind = Luminumbra::world::SessionActionKind;
     switch (kind) {
         case Kind::Dig: {
@@ -1624,11 +1625,9 @@ static const char* VisitActionSound(Luminumbra::world::GameSession& session,
         case Kind::Harvest:
             return "farm_harvest";
         case Kind::PickUp:
-            return "item_pick_up";
+            return prop ? nullptr : "item_pick_up";
         case Kind::Throw:
-            return "item_throw";
-        case Kind::Equip:
-            return "item_equip";
+            return prop ? nullptr : "item_throw";
         default:
             return nullptr;
     }
@@ -1638,14 +1637,18 @@ static const char* VisitActionSound(Luminumbra::world::GameSession& session,
 static void HearVisitDeeds(Luminumbra::Client::VisitClient& visit,
                            Luminumbra::world::GameSession& session,
                            Luminumbra::Client::IAudioManager* audio,
-                           Luminumbra::Client::Audio::SoundGaps& gaps) {
+                           Luminumbra::Client::Audio::SoundGaps& gaps,
+                           std::vector<Luminumbra::Client::Audio::WorldSound>& handed) {
     using Kind = Luminumbra::world::SessionActionKind;
     for (const auto& deed : visit.TakeDeeds()) {
         glm::vec3 at(deed.at_mm[0], deed.at_mm[1], deed.at_mm[2]);
         at *= 0.001f;
-        const char* const event = VisitActionSound(session, deed.kind, at);
+        const char* const event = VisitActionSound(session, deed.kind, at, deed.item == 0);
         if (deed.kind == Kind::Throw || deed.kind == Kind::Equip)
             at = visit.HandsAt(deed).value_or(at);
+        if (deed.kind == Kind::Equip)
+            handed.push_back(Luminumbra::Client::Audio::EquipSound(
+                {deed.player, deed.tick, deed.subject, true, at}));
         if (audio && event)
             PlayEvent(*audio, gaps, event, at);
     }
@@ -1778,7 +1781,13 @@ static void HandleVisitVerbs(const PlayerVerbs& verbs,
         using Result = Luminumbra::world::SessionActionResult;
         if (answer->result != Result::Done)
             continue;
-        if (const auto* sound = VisitActionSound(verbs.session, answer->kind, answer->at))
+        if (answer->kind == Kind::Equip)
+            verbs.app.audio.world.handed.push_back(Luminumbra::Client::Audio::EquipSound(
+                {.owner = visit.body_id(),
+                 .tick = verbs.session.GetSimulationTickCount(),
+                 .position = glm::vec3(verbs.camera.Position)}));
+        if (const auto* sound =
+                VisitActionSound(verbs.session, answer->kind, answer->at, answer->prop))
             verbs.Play(sound, answer->at);
     }
     if (const auto* hands = visit.hands()) {
@@ -7222,8 +7231,11 @@ int main(int argc, char* argv[]) {
                         deltaTime,
                         static_cast<float>(gameSession->GetSimulationClock().fixed_dt()),
                         g_localPlayer ? &g_localPlayer->Profile() : nullptr);
-                    HearVisitDeeds(
-                        *together, *gameSession, audioManager.get(), g_app.audio.world.gaps);
+                    HearVisitDeeds(*together,
+                                   *gameSession,
+                                   audioManager.get(),
+                                   g_app.audio.world.gaps,
+                                   g_app.audio.world.handed);
                     if (g_app.worldDressing.visitedWildlife) {
                         UpdateVisitedWildlife(g_app.worldDressing.visited,
                                               gameSession.scene(),

@@ -339,6 +339,58 @@ TEST_F(PropSoundsTest, AThrownCrateLandsInItsMaterialAndTheGrounds) {
     EXPECT_EQ(struck, (std::set<std::string>{"stone", "wood_dry"}));
 }
 
+TEST_F(PropSoundsTest, EveryActionOnAPropIsHeardOnceWhereItHappens) {
+    const auto actions = [&] {
+        handed.clear();
+        sounds.Play(true, handed, queue);
+        std::vector<std::string> events;
+        for (const auto& sound : handed)
+            if (!sound.event.empty())
+                events.emplace_back(sound.event);
+        return events;
+    };
+    using Events = std::vector<std::string>;
+    const auto crate = yard.Put("engine_crate", 0, 1.2);
+    yard.Tick();
+    ASSERT_TRUE(yard.props.PickUp(yard.walkers[0], yard.Center(crate)).ok());
+    EXPECT_EQ(actions(), Events{"item_pick_up"});
+    yard.Tick(3);
+    EXPECT_EQ(actions(), Events{}) << "holding it is silent";
+    ASSERT_TRUE(yard.props.Release(yard.walkers[0], {0, 0, 1.2}).ok());
+    EXPECT_EQ(actions(), Events{"item_put_down"});
+    yard.Tick(30);
+    EXPECT_EQ(actions(), Events{});
+
+    ASSERT_TRUE(yard.props.PickUp(yard.walkers[0], yard.Center(crate)).ok());
+    EXPECT_EQ(actions(), Events{"item_pick_up"});
+    yard.Tick(3);
+    ASSERT_TRUE(yard.props.Release(yard.walkers[0], {0, 1.2, 6}).ok());
+    EXPECT_EQ(actions(), Events{"item_throw"});
+    yard.Tick(60);
+    EXPECT_EQ(actions(), Events{}) << "its landing sounds as its material";
+}
+
+TEST_F(PropSoundsTest, ADragIsHeardWhenItStartsAndWhenItStops) {
+    const auto barrel = yard.Put("engine_barrel", 0, 1.2);
+    yard.Tick();
+    std::vector<std::string> events;
+    const auto listen = [&] {
+        handed.clear();
+        sounds.Play(true, handed, queue);
+        for (const auto& sound : handed)
+            if (!sound.event.empty())
+                events.emplace_back(sound.event);
+    };
+    ASSERT_TRUE(yard.props.PickUp(yard.walkers[0], yard.Center(barrel)).ok());
+    listen();
+    yard.Tick(10);
+    listen();
+    // However far away the player looks, a dragged prop is let go and not thrown.
+    ASSERT_TRUE(yard.props.Release(yard.walkers[0], {0, 1.2, 6}).ok());
+    listen();
+    EXPECT_EQ(events, (std::vector<std::string>{"item_pick_up", "item_put_down"}));
+}
+
 TEST_F(PropSoundsTest, ADraggedBarrelScrapesForAsLongAsItMoves) {
     const auto barrel = yard.Put("engine_barrel", 0, 1.2);
     yard.Tick();

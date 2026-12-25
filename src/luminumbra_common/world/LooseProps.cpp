@@ -593,6 +593,15 @@ void LooseProps::WakeAbove(const LooseProp& prop) {
 
 // --- Actions ---
 
+void LooseProps::ReportHands(PropHandling what, const LooseProp& prop, std::uint64_t body) {
+    if (m_listener)
+        m_listener->OnPropHands({what,
+                                 prop.id,
+                                 body,
+                                 CenterOf(prop),
+                                 what == PropHandling::Thrown ? glm::length(prop.velocity) : 0.0f});
+}
+
 PropResult LooseProps::PickUp(const PropWalker& hand, const glm::dvec3& aim) {
     const auto found = NearestTo(aim);
     if (!found)
@@ -618,6 +627,8 @@ PropResult LooseProps::PickUp(const PropWalker& hand, const glm::dvec3& aim) {
         prop->velocity = prop->spin = glm::vec3(0.0f);
         WakeAbove(before);
     }
+    ReportHands(
+        mass <= kCarryKg ? PropHandling::PickedUp : PropHandling::DragStarted, before, hand.body);
     return {PropRefusal::None, before.id};
 }
 
@@ -628,8 +639,10 @@ PropResult LooseProps::Release(const PropWalker& hand, const glm::dvec3& aim) {
     CloseIslandOf(held->id);
     auto* prop = Touch(held->id);
     prop->holder = 0;
-    if (prop->state != LoosePropState::Held)
+    if (prop->state != LoosePropState::Held) {
+        ReportHands(PropHandling::DragStopped, *prop, hand.body);
         return {PropRefusal::None, held->id};
+    }
     prop->state = LoosePropState::Loose;
     const auto* shape = ShapeOf(*prop);
     if (!shape)
@@ -641,6 +654,7 @@ PropResult LooseProps::Release(const PropWalker& hand, const glm::dvec3& aim) {
         prop->position = {aim.x - extent.center.x,
                           floor + extent.half - extent.center.y,
                           aim.z - extent.center.z};
+        ReportHands(PropHandling::SetDown, *prop, hand.body);
         return {PropRefusal::None, held->id};
     }
     const auto way = aim - CenterOf(*prop);
@@ -648,6 +662,7 @@ PropResult LooseProps::Release(const PropWalker& hand, const glm::dvec3& aim) {
     const double speed = std::min(9.0, 90.0 / shape->Kilograms());
     if (distance > 0.001)
         prop->velocity = glm::vec3(way * (speed / distance) + glm::dvec3(0, 2, 0));
+    ReportHands(PropHandling::Thrown, *prop, hand.body);
     return {PropRefusal::None, held->id};
 }
 

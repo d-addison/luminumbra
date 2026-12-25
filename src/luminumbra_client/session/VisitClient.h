@@ -103,7 +103,8 @@ public:
         world::SessionActionKind kind{};
         world::SessionActionResult result{};
         Vec3 at{0.0f};
-        std::string text; // for the player, or empty
+        std::string text;  // for the player, or empty
+        bool prop = false; // a loose prop, which reports its own sounds
     };
     [[nodiscard]] std::optional<Answer> TakeAnswer();
     // What the other players did, once. Their figures move an arm.
