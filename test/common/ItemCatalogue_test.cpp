@@ -115,6 +115,7 @@ TEST(ItemCatalogueTest, SoundFallbackAndFoodAreOptionalAndStrict) {
     document["items"][0]["sound"] = "wood_dry";
     document["items"][0]["fallback"] = "seeds";
     document["items"][0]["food_milli"] = 1000;
+    document["items"][0]["stack"] = 50;
     ASSERT_TRUE(ItemCatalogue::parse(Bytes(document), catalogue, error)) << error;
     EXPECT_NE(catalogue.Digest(), plain);
     const auto* seed = catalogue.FindByName("farming-seed");
@@ -122,6 +123,10 @@ TEST(ItemCatalogueTest, SoundFallbackAndFoodAreOptionalAndStrict) {
     EXPECT_EQ(seed->sound, "wood_dry");
     EXPECT_EQ(seed->fallback, "seeds");
     EXPECT_EQ(seed->food_milli, 1000u);
+    EXPECT_EQ(seed->stack, 50u);
+    const auto* traits = catalogue.ContainerTraits().Find(seed->container_id);
+    ASSERT_NE(traits, nullptr);
+    EXPECT_EQ(traits->max_stack, 50u);
     const std::vector<std::pair<const char*, Json>> refused{{"sound", ""},
                                                             {"sound", "Wood dry"},
                                                             {"sound", 4},
@@ -129,6 +134,8 @@ TEST(ItemCatalogueTest, SoundFallbackAndFoodAreOptionalAndStrict) {
                                                             {"food_milli", 0},
                                                             {"food_milli", 1001},
                                                             {"food_milli", 0.5},
+                                                            {"stack", 0},
+                                                            {"stack", 1'000'001},
                                                             {"edible", 1}};
     for (const auto& [key, value] : refused) {
         auto bad = document;

@@ -175,6 +175,12 @@ guests. `needs_panel` in `data/ui/hud.rml` holds the limits and cues of the disp
 The local player is body 1. Run `body_needs_test` and
 `needs_use_test`.
 
+`world/BodyPacks.h` keeps the pack of each body: twelve places beside the hand, in
+the required component `game.body_pack`. An item that carries a payload stays out of
+it. A pack stays with a player whose link is lost. When the player leaves for good,
+everything in it lies where the player stood. The player alone in a world uses
+`pack.use act slot to item`, where `act` is `stow`, `hold`, `arrange` or `eat`.
+
 ## Presentation
 
 `PartSound` is the typed projection of a `luminumbra.part_sound.v2` binding. Check

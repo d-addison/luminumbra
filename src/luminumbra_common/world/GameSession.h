@@ -139,6 +139,7 @@ class RegionConsumerGate;
 struct Hearth;
 class LooseProps;
 class BodyNeedsModule;
+class BodyPacks;
 class WorldContainers;
 enum class SessionActionResult : std::uint8_t;
 class ThrownItems;
@@ -1318,6 +1319,8 @@ public:
     [[nodiscard]] LooseProps* Props() const;
     // Warmth, wetness and food of everybody, and the rule of this world for them.
     [[nodiscard]] const BodyNeedsModule* Needs() const;
+    // What the players carry beside the hand. Null without the play modules.
+    [[nodiscard]] BodyPacks* Packs() const;
     // The containers that stand in the world. Null without the play modules.
     [[nodiscard]] WorldContainers* PlacedContainers() const;
     // Between ticks: places a burning hearth. Its logs fill the bed first and the rest stay

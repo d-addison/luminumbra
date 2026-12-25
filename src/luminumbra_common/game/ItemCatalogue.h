@@ -43,6 +43,8 @@ struct ItemDefinition {
     // Optional in the file. The food that eating it gives, in thousandths of a full stomach.
     // Zero: it cannot be eaten.
     std::uint32_t food_milli = 0;
+    // How many share one place of a container or a pack.
+    std::uint32_t stack = Luminumbra::Containers::kMaxStackCount;
 };
 
 inline constexpr std::uint32_t kMaxFoodMilli = 1000;

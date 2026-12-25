@@ -1,0 +1,288 @@
+// The packs of the players: places and stacks, the hand, saves, joining players and leaving.
+
+#include "../support/OptionalValue.h"
+#include "../support/SessionBodyWorld.h"
+
+#include "luminumbra_common/containers/ContainerOps.h"
+#include "luminumbra_common/game/ItemCatalogue.h"
+#include "luminumbra_common/game/RuntimeCheckpoint.h"
+#include "luminumbra_common/world/BodyNeeds.h"
+#include "luminumbra_common/world/BodyPacks.h"
+#include "luminumbra_common/world/WorldContainers.h"
+
+#include <gtest/gtest.h>
+
+#include <map>
+
+namespace {
+namespace Support = Luminumbra::TestSupport;
+namespace Box = Luminumbra::Containers;
+using namespace Luminumbra::Net;
+using namespace Luminumbra::world;
+using luminumbra::game::ItemCatalogue;
+using Luminumbra::World::PlayerAvatar;
+using Luminumbra::World::SessionBodyKey;
+using Result = SessionActionResult;
+
+std::shared_ptr<const ItemCatalogue> Shipped() {
+    static const auto items = [] {
+        std::string error;
+        auto read = ItemCatalogue::Installed(
+            Luminumbra::Filesystem::PathFromUtf8(LUMINUMBRA_SOURCE_ROOT), error);
+        if (!read)
+            throw std::runtime_error("Items: " + error);
+        return read;
+    }();
+    return items;
+}
+
+void WithItems(GameSession& world) {
+    std::string error;
+    world.SetItems(Shipped());
+    if (!world.RegisterPlayModules(error))
+        throw std::runtime_error(error);
+}
+
+using Counts = std::map<std::string, std::uint32_t>;
+
+class BodyPacksTest : public testing::Test {
+protected:
+    Support::HeadlessRoot root;
+    Luminumbra::JobSystem jobs;
+    SessionPlayers players;
+    std::vector<PlayerAvatar> avatars;
+    std::unique_ptr<GameSession> session;
+
+    void SetUp() override {
+        jobs.startup(1);
+        session = Support::SessionBodyWorld(root.root_string(), jobs, players, {}, WithItems);
+        session->ConfigureOwnerContinuation(avatars, 0, false, false);
+        ASSERT_TRUE(Tick({Support::Arrival(1, Support::StandingEye(*session, 100.0f, 100.0f)),
+                          Support::Arrival(2, Support::StandingEye(*session, 104.0f, 100.0f))}));
+        ASSERT_TRUE(Wait(10));
+    }
+    bool Tick(std::vector<SessionEvent> events = {}) {
+        SessionTickRecord record;
+        record.tick = session->GetSimulationTickCount() + 1;
+        record.events = std::move(events);
+        return Support::AdvanceSession(*session, avatars, players, record);
+    }
+    bool Wait(int ticks) {
+        for (int i = 0; i < ticks; ++i)
+            if (!Tick())
+                return false;
+        return true;
+    }
+    BodyPacks& Packs() const {
+        return *session->Packs();
+    }
+    void Give(std::uint64_t player, std::size_t slot, const char* item, std::uint32_t count) const {
+        auto pack = Packs().Of(SessionBodyKey(player).id);
+        pack.slots[slot] = {item, count};
+        ASSERT_TRUE(Packs().Set(SessionBodyKey(player).id, pack));
+    }
+    Box::ItemStack Place(std::uint64_t player, std::size_t slot) const {
+        return Packs().Of(SessionBodyKey(player).id).slots[slot];
+    }
+    // One act, and the tick in which the hand changes.
+    Result Do(std::uint64_t player, const PackRequest& request) {
+        const auto result = Packs().Use(SessionBodyKey(player), request);
+        EXPECT_TRUE(Wait(2));
+        return result;
+    }
+    const GroundObject* Held(std::uint64_t player) const {
+        return session->HeldItemOf(SessionBodyKey(player));
+    }
+    // Everything in packs, in hands and on the ground.
+    static Counts Everything(const GameSession& game) {
+        Counts counts;
+        const auto add = [&](std::uint32_t type) {
+            const auto* item = Shipped()->FindByType(type);
+            ++counts[item ? item->container_id : "?"];
+        };
+        for (const auto& pack : game.Packs()->All())
+            for (const auto& stack : pack.store.slots)
+                if (!stack.empty())
+                    counts[stack.item_id] += stack.count;
+        for (const auto& held : game.BodyCustody())
+            if (held.retained)
+                add(held.retained->type);
+        for (const auto& [id, object] : game.GetGroundObjects().objects())
+            add(object.type);
+        return counts;
+    }
+};
+
+TEST(PackRequestTest, ARequestSurvivesItsActionAndItsCommand) {
+    const PackRequest request{PackAct::Arrange, 11, 4, ContainerItemTag("wild_root")};
+    EXPECT_EQ(PackRequestOf(PackAct::Arrange, PackSubject(request)), request);
+    EXPECT_EQ(PackCommand({PackAct::Hold, 3, 0, 7}), "pack.use hold 3 0 7");
+}
+
+TEST_F(BodyPacksTest, AnItemGoesFromThePackToTheHandAndBack) {
+    ASSERT_NO_FATAL_FAILURE(Give(1, 2, "log", 2));
+    const auto before = Everything(*session);
+    const auto log = ContainerItemTag("log");
+    EXPECT_EQ(Do(1, {PackAct::Stow}), Result::NothingHeld);
+    EXPECT_EQ(Do(1, {PackAct::Hold, 3, 0, log}), Result::NothingThere);
+    EXPECT_EQ(Do(1, {PackAct::Hold, 2, 0, ContainerItemTag("stone")}), Result::NothingThere)
+        << "another item than the player saw";
+    EXPECT_EQ(Do(1, {PackAct::Hold, 12, 0, log}), Result::Unsupported);
+    ASSERT_EQ(Do(1, {PackAct::Hold, 2, 0, log}), Result::Done);
+    ASSERT_NE(Held(1), nullptr);
+    EXPECT_EQ(Place(1, 2).count, 1u);
+    EXPECT_EQ(Do(1, {PackAct::Hold, 2, 0, log}), Result::HandsFull);
+    EXPECT_EQ(Everything(*session), before);
+    ASSERT_EQ(Do(1, {PackAct::Stow}), Result::Done);
+    EXPECT_EQ(Held(1), nullptr);
+    EXPECT_EQ(Place(1, 2).count, 2u) << "with its own kind";
+    EXPECT_EQ(Everything(*session), before);
+    EXPECT_TRUE(Place(2, 2).empty()) << "everybody has a pack of their own";
+}
+
+TEST_F(BodyPacksTest, AFullPackRefusesAndTheHandKeepsItsItem) {
+    const auto* log = Shipped()->FindByContainerId("log");
+    ASSERT_NE(log, nullptr);
+    ASSERT_NO_FATAL_FAILURE(Give(1, 0, "log", 1));
+    ASSERT_EQ(Do(1, {PackAct::Hold, 0, 0, ContainerItemTag("log")}), Result::Done);
+    for (std::size_t slot = 0; slot < BodyPacks::kPlaces; ++slot)
+        ASSERT_NO_FATAL_FAILURE(Give(1, slot, "log", log->stack));
+    const auto before = Everything(*session);
+    EXPECT_EQ(Do(1, {PackAct::Stow}), Result::NoRoom);
+    EXPECT_NE(Held(1), nullptr);
+    EXPECT_EQ(Everything(*session), before);
+    ASSERT_NO_FATAL_FAILURE(Give(1, 7, "log", log->stack - 1));
+    EXPECT_EQ(Do(1, {PackAct::Stow}), Result::Done);
+    EXPECT_EQ(Place(1, 7).count, log->stack);
+}
+
+TEST_F(BodyPacksTest, PlacesJoinTheSameKindAndSwapAnother) {
+    const auto limit = Shipped()->FindByContainerId("stone")->stack;
+    ASSERT_NO_FATAL_FAILURE(Give(1, 0, "stone", 3));
+    ASSERT_NO_FATAL_FAILURE(Give(1, 1, "stone", limit - 1));
+    ASSERT_NO_FATAL_FAILURE(Give(1, 2, "berries", 4));
+    const auto stone = ContainerItemTag("stone");
+    ASSERT_EQ(Do(1, {PackAct::Arrange, 0, 1, stone}), Result::Done);
+    EXPECT_EQ(Place(1, 0).count, 2u);
+    EXPECT_EQ(Place(1, 1).count, limit);
+    EXPECT_EQ(Do(1, {PackAct::Arrange, 0, 1, stone}), Result::NoRoom);
+    ASSERT_EQ(Do(1, {PackAct::Arrange, 0, 2, stone}), Result::Done);
+    EXPECT_EQ(Place(1, 0).item_id, "berries");
+    EXPECT_EQ(Place(1, 2).item_id, "stone");
+    ASSERT_EQ(Do(1, {PackAct::Arrange, 2, 11, stone}), Result::Done);
+    EXPECT_TRUE(Place(1, 2).empty());
+    EXPECT_EQ(Place(1, 11).count, 2u);
+    EXPECT_EQ(Do(1, {PackAct::Arrange, 11, 11, stone}), Result::Unsupported);
+}
+
+TEST_F(BodyPacksTest, FoodIsEatenFromThePack) {
+    ASSERT_NO_FATAL_FAILURE(Give(1, 4, "berries", 2));
+    ASSERT_NO_FATAL_FAILURE(Give(1, 5, "stone", 1));
+    const auto berries = ContainerItemTag("berries");
+    EXPECT_EQ(Do(1, {PackAct::Eat, 5, 0, ContainerItemTag("stone")}), Result::NotFood);
+    EXPECT_EQ(Do(1, {PackAct::Eat, 4, 0, berries}), Result::NotHungry);
+    EXPECT_EQ(Place(1, 4).count, 2u) << "nothing is wasted";
+    ASSERT_EQ(session
+                  ->SubmitCommand("needs.set " + std::to_string(SessionBodyKey(1).id) + " 1 0 0.2",
+                                  {Luminumbra::Commands::EntryPoint::Headless,
+                                   Luminumbra::Commands::Authority::Authoritative,
+                                   Luminumbra::Commands::Permission::Modify})
+                  .status,
+              Luminumbra::Commands::Status::Queued);
+    ASSERT_TRUE(Wait(2));
+    EXPECT_EQ(Do(1, {PackAct::Eat, 4, 0, berries}), Result::Done);
+    EXPECT_EQ(Place(1, 4).count, 1u);
+}
+
+TEST_F(BodyPacksTest, ALostLinkKeepsThePackAndLeavingPutsItDown) {
+    ASSERT_NO_FATAL_FAILURE(Give(1, 0, "log", 3));
+    ASSERT_NO_FATAL_FAILURE(Give(2, 0, "stone", 2));
+    const auto before = Everything(*session);
+    ASSERT_TRUE(Tick({{SessionEventKind::Suspend, 1, 1, {}}}));
+    EXPECT_EQ(Place(1, 0).count, 3u);
+    ASSERT_TRUE(Tick({{SessionEventKind::Depart, 1, 1, {}}}));
+    EXPECT_TRUE(Place(1, 0).empty());
+    EXPECT_EQ(session->GetGroundObjects().objects().size(), 3u);
+    EXPECT_EQ(Place(2, 0).count, 2u);
+    EXPECT_EQ(Everything(*session), before);
+}
+
+TEST_F(BodyPacksTest, AJoiningPlayerSeesTheSamePacks) {
+    ASSERT_NO_FATAL_FAILURE(Give(1, 0, "log", 3));
+    ASSERT_NO_FATAL_FAILURE(Give(2, 11, "berries", 7));
+    RuntimeCheckpointReport report;
+    std::string checkpoint;
+    const auto captured = RuntimeCheckpoint::Capture(*session, report);
+    ASSERT_TRUE(captured) << report.error;
+    ASSERT_TRUE(captured->Encode(checkpoint, report)) << report.error;
+    SessionPlayers joined;
+    auto copy = RuntimeCheckpoint::Restore(
+        checkpoint,
+        Support::SessionBodyWorld(root.root_string(), jobs, joined, {}, WithItems),
+        root.path(),
+        report);
+    ASSERT_TRUE(copy) << report.error;
+    std::string error;
+    ASSERT_TRUE(joined.BindRestored(copy->session(), error)) << error;
+    EXPECT_EQ(Everything(copy->session()), Everything(*session));
+    EXPECT_EQ(copy->session().Packs()->Of(SessionBodyKey(2).id).slots[11].count, 7u);
+    EXPECT_EQ(joined.Hash(copy->session()), players.Hash(*session));
+}
+
+TEST_F(BodyPacksTest, ASaveKeepsThePackAndNobodyFindsThePackOfAStranger) {
+    session = std::make_unique<GameSession>();
+    session->SetRootPath(root.root_string());
+    session->SetJobSystem(&jobs);
+    session->SetActiveRegionsEnabled(true);
+    WithItems(*session);
+    ASSERT_TRUE(session->CreateWorld("Packs", "1337", "default")) << session->GetWorldOpenError();
+    ASSERT_NO_FATAL_FAILURE(Give(1, 3, "log", 2));
+    ASSERT_NO_FATAL_FAILURE(Give(5, 0, "stone", 1));
+    const auto before = Everything(*session);
+    const auto save = root.path() / "packs";
+    ASSERT_TRUE(session->SaveWorldStateTo(save, nullptr, true));
+    ASSERT_NO_FATAL_FAILURE(Give(1, 3, "berries", 9));
+    ASSERT_TRUE(session->LoadWorldStateFrom(save)) << session->GetWorldOpenError();
+    EXPECT_EQ(Everything(*session), before);
+    EXPECT_EQ(Place(1, 3).count, 2u);
+
+    // Player 5 was a guest of a session that nobody can return to.
+    SessionPlayers host;
+    std::vector<PlayerAvatar> own(1);
+    own.front().position = Support::StandingEye(*session, 100.0f, 100.0f);
+    ASSERT_TRUE(host.AdoptHost(*session, own, 1));
+    EXPECT_EQ(Place(1, 3).count, 2u);
+    EXPECT_TRUE(Place(5, 0).empty());
+    EXPECT_EQ(session->GetGroundObjects().objects().size(), 1u);
+    EXPECT_EQ(Everything(*session), before);
+}
+
+TEST(BodyPacksRecordTest, ImpossibleRecordsAreRefused) {
+    BodyPacks packs;
+    const auto codec = packs.Module().components.front();
+    auto pack = packs.Of(1);
+    pack.slots[0] = {"log", 4};
+    ASSERT_TRUE(packs.Set(1, pack));
+    std::vector<Luminumbra::ComponentRecord> records;
+    const entt::registry registry;
+    ASSERT_TRUE(codec.encode(codec.state, registry, records));
+    ASSERT_EQ(records.size(), 1u);
+    std::string reason;
+    EXPECT_TRUE(codec.validate(records, reason)) << reason;
+    const auto refused = [&](auto change) {
+        auto bad = records;
+        change(bad.front());
+        return !codec.validate(bad, reason);
+    };
+    EXPECT_TRUE(refused([](auto& record) { record.entity = 0; }));
+    EXPECT_TRUE(refused([](auto& record) { record.bytes.pop_back(); }));
+    EXPECT_TRUE(refused([](auto& record) { record.bytes.push_back('x'); }));
+    EXPECT_TRUE(refused([](auto& record) { record.bytes[0] = 0; })) << "an item without a count";
+    EXPECT_TRUE(refused([](auto& record) { record.bytes[3] = 127; })) << "far too many";
+    EXPECT_TRUE(refused([](auto& record) { record.bytes[5] = ' '; })) << "no item name";
+    pack.slots[0] = {};
+    ASSERT_TRUE(packs.Set(1, pack));
+    EXPECT_TRUE(packs.All().empty()) << "an empty pack needs no record";
+}
+
+} // namespace

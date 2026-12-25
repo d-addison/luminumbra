@@ -3,6 +3,7 @@
 #include "../components/SimulationIdentityComponent.h"
 
 #include <algorithm>
+#include <utility>
 
 namespace Luminumbra::Containers {
 namespace {
@@ -299,6 +300,36 @@ std::vector<ContainerEvent> ContainerEventStream::Drain() {
     m_events.clear();
     m_dropped = 0;
     return out;
+}
+
+// --- Stores without a lid -----------------------------------------------------------------------
+
+std::uint32_t RoomFor(const OpContext& ctx,
+                      const ItemStore& store,
+                      const std::string& item_id,
+                      std::uint32_t count) {
+    // Whatever takes some units also takes fewer.
+    std::vector<ItemStack> planned;
+    std::uint32_t fits = 0, above = count;
+    while (fits < above) {
+        const std::uint32_t middle = above - (above - fits) / 2;
+        if (PlanInsert(ctx, store, item_id, middle, planned) == Refusal::None)
+            fits = middle;
+        else
+            above = middle - 1;
+    }
+    return fits;
+}
+
+Refusal
+Insert(const OpContext& ctx, ItemStore& store, const std::string& item_id, std::uint32_t count) {
+    if (count == 0)
+        return Refusal::InvalidCount;
+    std::vector<ItemStack> planned;
+    const Refusal refusal = PlanInsert(ctx, store, item_id, count, planned);
+    if (refusal == Refusal::None)
+        store.slots = std::move(planned);
+    return refusal;
 }
 
 // --- Checks -------------------------------------------------------------------------------------

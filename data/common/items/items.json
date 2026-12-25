@@ -9,7 +9,8 @@
       "payload": 0,
       "sound": "gourd_shell",
       "fallback": "berries",
-      "food_milli": 120
+      "food_milli": 120,
+      "stack": 20
     },
     {
       "id": "cooked-fish",
@@ -19,7 +20,8 @@
       "payload": 0,
       "sound": "leather",
       "fallback": "fish",
-      "food_milli": 400
+      "food_milli": 400,
+      "stack": 5
     },
     {
       "id": "farming-seed",
@@ -28,7 +30,8 @@
       "despawn_after": 900,
       "payload": 0,
       "sound": "wood_dry",
-      "fallback": "seeds"
+      "fallback": "seeds",
+      "stack": 50
     },
     {
       "id": "garden-greens",
@@ -38,7 +41,8 @@
       "payload": 0,
       "sound": "grass",
       "fallback": "greens",
-      "food_milli": 250
+      "food_milli": 250,
+      "stack": 10
     },
     {
       "id": "log",
@@ -47,7 +51,8 @@
       "despawn_after": 18000,
       "payload": 0,
       "sound": "wood_dry",
-      "fallback": "log"
+      "fallback": "log",
+      "stack": 4
     },
     {
       "id": "raw-fish",
@@ -57,7 +62,8 @@
       "payload": 0,
       "sound": "leather",
       "fallback": "fish",
-      "food_milli": 80
+      "food_milli": 80,
+      "stack": 5
     },
     {
       "id": "stone",
@@ -66,7 +72,8 @@
       "despawn_after": 18000,
       "payload": 0,
       "sound": "stone",
-      "fallback": "stone"
+      "fallback": "stone",
+      "stack": 10
     },
     {
       "id": "wild-root",
@@ -76,7 +83,8 @@
       "payload": 0,
       "sound": "wood_wet",
       "fallback": "root",
-      "food_milli": 200
+      "food_milli": 200,
+      "stack": 10
     }
   ]
 }

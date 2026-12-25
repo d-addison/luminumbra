@@ -1,0 +1,396 @@
+#include "BodyPacks.h"
+
+#include "../containers/ContainerOps.h"
+#include "../core/Log.h"
+#include "../game/ItemCatalogue.h"
+#include "GameSession.h"
+#include "LooseProps.h"
+#include "WorldContainers.h"
+
+#include <algorithm>
+#include <cmath>
+#include <iterator>
+#include <limits>
+#include <optional>
+#include <utility>
+
+namespace Luminumbra::world {
+namespace {
+
+namespace body = luminumbra::body;
+using Containers::ItemStack;
+using Containers::ItemStore;
+using Result = SessionActionResult;
+
+constexpr std::array<const char*, 4> kActNames{"stow", "hold", "arrange", "eat"};
+constexpr std::uint32_t kPlaceMask = 15;
+constexpr std::uint32_t kTagMask = (1u << 14) - 1;
+// Count and length of the name of each place. The names follow.
+constexpr std::size_t kPlaceBytes = 4 + 1;
+constexpr std::size_t kMaxNameBytes = 64;
+constexpr std::size_t kMaxRecordBytes = BodyPacks::kPlaces * (kPlaceBytes + kMaxNameBytes);
+
+ItemStore EmptyPack() {
+    constexpr auto kAny = std::uint64_t{std::numeric_limits<std::uint32_t>::max()} << 16;
+    return Containers::MakeStore(BodyPacks::kPlaces, kAny, kAny);
+}
+
+std::string Encode(const ItemStore& store) {
+    std::string bytes;
+    for (const auto& stack : store.slots) {
+        for (int shift = 0; shift < 32; shift += 8)
+            bytes.push_back(static_cast<char>(static_cast<unsigned char>(stack.count >> shift)));
+        bytes.push_back(static_cast<char>(static_cast<unsigned char>(stack.item_id.size())));
+        bytes += stack.item_id;
+    }
+    return bytes;
+}
+
+// Refuses every record that a running world could not have written. Which items exist and how
+// many share a place is part of the content digest of the module.
+const char* Decode(const ComponentRecord& record, ItemStore& store) {
+    if (record.entity == 0)
+        return "body id out of range";
+    store = EmptyPack();
+    const std::string_view bytes = record.bytes;
+    std::size_t at = 0;
+    bool any = false;
+    for (auto& stack : store.slots) {
+        if (bytes.size() - at < kPlaceBytes)
+            return "pack record ends early";
+        for (std::size_t i = 0; i < 4; ++i)
+            stack.count |= std::uint32_t{static_cast<unsigned char>(bytes[at + i])} << (8 * i);
+        const std::size_t length = static_cast<unsigned char>(bytes[at + 4]);
+        at += kPlaceBytes;
+        if (length > kMaxNameBytes || bytes.size() - at < length)
+            return "pack record ends early";
+        stack.item_id = std::string(bytes.substr(at, length));
+        at += length;
+        if (stack.count > Containers::kMaxStackCount || (stack.count == 0) != (length == 0) ||
+            (length != 0 && !Containers::IsValidId(stack.item_id)))
+            return "impossible item in a pack";
+        any = any || length != 0;
+    }
+    if (at != bytes.size())
+        return "pack record is too long";
+    return any ? nullptr : "record of an empty pack";
+}
+
+std::int64_t Millimetres(float metres) {
+    // Exact in double for every float, and rounded without the rounding mode.
+    return static_cast<std::int64_t>(std::floor(static_cast<double>(metres) * 1000.0 + 0.5));
+}
+
+std::optional<std::array<std::int64_t, 3>> FeetOf(const GameSession& session,
+                                                  const body::BodyKey& key) {
+    const auto motion = session.BodyParticipantMotion(key);
+    if (!motion)
+        return std::nullopt;
+    const auto& at = motion->position;
+    return std::array{Millimetres(at.x), Millimetres(at.y), Millimetres(at.z)};
+}
+
+Containers::OpContext Context(const luminumbra::game::ItemCatalogue& items) {
+    static const Containers::ContainerDefinitionTable kNoContainers;
+    return {items.ContainerTraits(), kNoContainers};
+}
+
+void RemoveOne(ItemStack& stack) {
+    if (--stack.count == 0)
+        stack.item_id.clear();
+}
+
+} // namespace
+
+std::uint32_t PackSubject(const PackRequest& request) {
+    return (request.slot & kPlaceMask) | (request.to & kPlaceMask) << 4 |
+           (request.item & kTagMask) << 8;
+}
+
+PackRequest PackRequestOf(PackAct act, std::uint32_t subject) {
+    return {act, subject & kPlaceMask, (subject >> 4) & kPlaceMask, subject >> 8};
+}
+
+std::string PackCommand(const PackRequest& request) {
+    return "pack.use " + std::string(kActNames.at(static_cast<std::size_t>(request.act))) + ' ' +
+           std::to_string(request.slot) + ' ' + std::to_string(request.to) + ' ' +
+           std::to_string(request.item);
+}
+
+std::string_view PackRefusalText(Result result) {
+    switch (result) {
+        case Result::Done:
+            return "";
+        case Result::NothingThere:
+            return "It is no longer there";
+        case Result::HandsFull:
+            return "Your hands are full";
+        case Result::NothingHeld:
+            return "There is nothing in your hand";
+        case Result::NoRoom:
+            return "Your pack is full";
+        case Result::NotAccepted:
+            return "That does not go into your pack";
+        case Result::NotFood:
+            return "You cannot eat that";
+        case Result::NotHungry:
+            return "You are not hungry";
+        default:
+            return "That does not work here";
+    }
+}
+
+bool BodyPacks::Register(GameSession& session, std::string& error) {
+    auto module = Module();
+    module.content_digest = session.Items() ? session.Items()->Digest() : 0;
+    const auto result = session.RegisterModule(kModule, std::move(module));
+    if (result != SessionModuleResult::Ok)
+        error = "The packs could not join the session (" +
+                std::to_string(static_cast<int>(result)) + ")";
+    return result == SessionModuleResult::Ok;
+}
+
+ItemStore BodyPacks::Of(std::uint64_t body) const {
+    const auto found = std::ranges::lower_bound(m_packs, body, {}, &BodyPack::body);
+    return found == m_packs.end() || found->body != body ? EmptyPack() : found->store;
+}
+
+bool BodyPacks::Set(std::uint64_t body, const ItemStore& store) {
+    if (body == 0 || store.slots.size() != kPlaces)
+        return false;
+    const auto found = std::ranges::lower_bound(m_packs, body, {}, &BodyPack::body);
+    const bool known = found != m_packs.end() && found->body == body;
+    if (std::ranges::all_of(store.slots, &ItemStack::empty)) {
+        if (known)
+            m_packs.erase(found);
+        return true;
+    }
+    if (known)
+        found->store = store;
+    else if (m_packs.size() < kMaxPacks)
+        m_packs.insert(found, {body, store});
+    else
+        return false;
+    return true;
+}
+
+Result BodyPacks::Use(const body::BodyKey& key, const PackRequest& request) {
+    const auto* items = m_session ? m_session->Items() : nullptr;
+    if (!items)
+        return Result::Unsupported;
+    if (request.act == PackAct::Stow)
+        return Stow(key);
+    if (request.slot >= kPlaces || request.to >= kPlaces)
+        return Result::Unsupported;
+    auto pack = Of(key.id);
+    auto& stack = pack.slots[request.slot];
+    if (stack.empty() || ContainerItemTag(stack.item_id) != request.item)
+        return Result::NothingThere;
+    if (request.act == PackAct::Hold)
+        return Hold(key, request.slot);
+    if (request.act == PackAct::Arrange) {
+        auto& other = pack.slots[request.to];
+        const auto* traits = items->ContainerTraits().Find(stack.item_id);
+        if (request.to == request.slot || !traits)
+            return Result::Unsupported;
+        if (other.item_id != stack.item_id) {
+            std::swap(stack, other);
+        } else {
+            const auto room = traits->max_stack - (std::min)(other.count, traits->max_stack);
+            const auto moved = (std::min)(room, stack.count);
+            if (moved == 0)
+                return Result::NoRoom;
+            other.count += moved;
+            stack.count -= moved;
+            if (stack.count == 0)
+                stack.item_id.clear();
+        }
+        return Set(key.id, pack) ? Result::Done : Result::Unavailable;
+    }
+    const auto* item = items->FindByContainerId(stack.item_id);
+    const auto eaten = item ? m_session->EatItem(key, item->type) : Result::NotFood;
+    if (eaten != Result::Done)
+        return eaten;
+    RemoveOne(stack);
+    static_cast<void>(Set(key.id, pack)); // a known pack always takes its new contents
+    return Result::Done;
+}
+
+Result BodyPacks::Stow(const body::BodyKey& key) {
+    const auto* held = m_session->HeldItemOf(key);
+    if (!held)
+        return Result::NothingHeld;
+    const auto* item = m_session->Items()->FindByType(held->type);
+    // A pack counts things and keeps nothing else about them.
+    if (!item || held->payload != item->payload || item->payload != 0)
+        return Result::NotAccepted;
+    const auto pack = Of(key.id);
+    if (Containers::RoomFor(Context(*m_session->Items()), pack, item->container_id, 1) == 0)
+        return Result::NoRoom;
+    const auto put = [this, key, name = item->container_id](const GroundObject& spent) {
+        Insert(key.id, name, spent);
+    };
+    return m_session->SpendHeldItem(key, put) ? Result::Done : Result::Unavailable;
+}
+
+void BodyPacks::Insert(std::uint64_t body, const std::string& item, const GroundObject& spent) {
+    auto pack = Of(body);
+    if (Containers::Insert(Context(*m_session->Items()), pack, item, 1) ==
+            Containers::Refusal::None &&
+        Set(body, pack))
+        return;
+    // Something else took the last room in the same step.
+    if (!m_session->ReturnGroundObject(spent))
+        LUMINUMBRA_CORE_WARN("The item {} found no place in the world.", spent.id);
+}
+
+Result BodyPacks::Hold(const body::BodyKey& key, std::uint32_t slot) {
+    const auto* props = m_session->Props();
+    if (m_session->HeldItemOf(key) || (props && props->HeldBy(key.id)))
+        return Result::HandsFull;
+    auto pack = Of(key.id);
+    const auto* item = m_session->Items()->FindByContainerId(pack.slots[slot].item_id);
+    const auto feet = FeetOf(*m_session, key);
+    if (!item || !feet)
+        return Result::Unavailable;
+    // First the thing itself: when the world has no place for it, the pack keeps it.
+    const auto object = m_session->SpawnGroundObject(
+        item->type, (*feet)[0], (*feet)[1], (*feet)[2], item->despawn_after, item->payload);
+    if (object == 0)
+        return Result::Unavailable;
+    RemoveOne(pack.slots[slot]);
+    static_cast<void>(Set(key.id, pack)); // a known pack always takes its new contents
+    // A hand that something else fills in this step leaves it at the feet.
+    static_cast<void>(m_session->GiveGroundItem(key, object));
+    return Result::Done;
+}
+
+void BodyPacks::PutDown(std::uint64_t body, const Vec3& position) {
+    if (!m_session || !m_session->Items())
+        return;
+    auto pack = Of(body);
+    const std::array at{Millimetres(position.x), Millimetres(position.y), Millimetres(position.z)};
+    for (auto& stack : pack.slots) {
+        const auto* item =
+            stack.empty() ? nullptr : m_session->Items()->FindByContainerId(stack.item_id);
+        while (item && !stack.empty() &&
+               m_session->SpawnGroundObject(
+                   item->type, at[0], at[1], at[2], item->despawn_after, item->payload) != 0)
+            RemoveOne(stack);
+        if (!stack.empty())
+            LUMINUMBRA_CORE_WARN("{} of {} from the pack of body {} found no place in the world.",
+                                 stack.count,
+                                 stack.item_id,
+                                 body);
+    }
+    static_cast<void>(Set(body, pack)); // a known pack always takes its new contents
+}
+
+ComponentCodec BodyPacks::Codec() {
+    ComponentCodec codec;
+    codec.id = kComponent;
+    codec.version = kComponentVersion;
+    codec.state = this;
+    codec.max_record_bytes = kMaxPacks * (kMaxRecordBytes + ComponentCodec::kRecordOverheadBytes);
+    codec.encode = [](const void* state, const entt::registry&, std::vector<ComponentRecord>& out) {
+        for (const auto& pack : static_cast<const BodyPacks*>(state)->m_packs)
+            out.push_back({pack.body, Encode(pack.store)});
+        return true;
+    };
+    codec.validate = [](std::span<const ComponentRecord> records, std::string& reason) {
+        if (records.size() > kMaxPacks) {
+            reason = "too many packs";
+            return false;
+        }
+        ItemStore store;
+        for (const auto& record : records)
+            if (const char* refusal = Decode(record, store)) {
+                reason = refusal;
+                return false;
+            }
+        return true;
+    };
+    codec.decode =
+        [](void* state, entt::registry&, std::span<const ComponentRecord> records) noexcept {
+            auto& own = *static_cast<BodyPacks*>(state);
+            own.m_packs.clear();
+            for (const auto& record : records) {
+                BodyPack pack{.body = record.entity, .store = {}};
+                if (Decode(record, pack.store) == nullptr)
+                    own.m_packs.push_back(std::move(pack));
+            }
+            std::ranges::sort(own.m_packs, {}, &BodyPack::body);
+        };
+    return codec;
+}
+
+SessionModule BodyPacks::Module() {
+    SessionModule module;
+    module.state = this;
+    module.components = {Codec()};
+    module.start = [](void* state, GameSession& session, ModuleRegistry&) noexcept {
+        static_cast<BodyPacks*>(state)->m_session = &session;
+        return true;
+    };
+    module.stop = [](void* state, GameSession&) noexcept {
+        static_cast<BodyPacks*>(state)->m_session = nullptr;
+    };
+    // The component holds all state, and a checkpoint already carries that.
+    module.checkpoint = SessionModuleState{.version = 1,
+                                           .max_bytes = 1,
+                                           .state = this,
+                                           .capture =
+                                               [](const void*, std::string& bytes) {
+                                                   bytes.clear();
+                                                   return true;
+                                               },
+                                           .restore =
+                                               [](void*, std::string_view bytes) {
+                                                   return bytes.empty();
+                                               }};
+    // For a player alone in a world. Players of a shared world act through SessionActions,
+    // which knows who asks.
+    Commands::Definition use;
+    use.name = "pack.use";
+    use.description = "Stow the held item, or hold, move or eat what is in a place of the pack";
+    const auto number = [](const char* name, float maximum) {
+        return Commands::Argument{.name = name,
+                                  .type = Commands::ArgumentType::Float,
+                                  .minimum = 0.0f,
+                                  .maximum = maximum};
+    };
+    use.arguments = {{.name = "act",
+                      .type = Commands::ArgumentType::Enum,
+                      .choices = {kActNames.begin(), kActNames.end()}},
+                     number("slot", static_cast<float>(kPlaces - 1)),
+                     number("to", static_cast<float>(kPlaces - 1)),
+                     number("item", static_cast<float>(kTagMask))};
+    use.authority = Commands::Authority::Authoritative;
+    use.state = this;
+    use.execute = [](void* state, const Commands::Invocation& call) -> Commands::Result {
+        auto& own = *static_cast<BodyPacks*>(state);
+        std::vector<body::BodyKey> people;
+        if (own.m_session)
+            for (const auto& participant : own.m_session->BodyParticipants())
+                if (participant.key.kind == body::BodyKind::Avatar)
+                    people.push_back(participant.key);
+        if (people.size() != 1)
+            return {Commands::Status::Unavailable, "This works only for a player alone in a world"};
+        const auto whole = [&](std::size_t i) {
+            return static_cast<std::uint32_t>(std::get<float>(call.arguments[i]));
+        };
+        const auto act = std::ranges::find(kActNames, std::get<std::string>(call.arguments[0]));
+        const auto result = own.Use(people.front(),
+                                    {static_cast<PackAct>(std::distance(kActNames.begin(), act)),
+                                     whole(1),
+                                     whole(2),
+                                     whole(3)});
+        if (result != Result::Done)
+            return {Commands::Status::Failed, std::string(PackRefusalText(result))};
+        return {Commands::Status::Ok, "Pack"};
+    };
+    module.commands = {use};
+    return module;
+}
+
+} // namespace Luminumbra::world

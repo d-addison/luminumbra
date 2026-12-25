@@ -1,0 +1,92 @@
+#pragma once
+
+// The pack of each player: twelve places beside the hand.
+//
+// A session module. It saves, hashes, checkpoints and replicates the pack of every body that
+// carries something in it. An item in a pack is a kind and a count, as in a container, and the
+// item catalogue says how many share one place. Weight has no limit here.
+//
+// Every world of a session moves the items itself, at the same tick and in the order of the
+// players. A pack stays with its body while the player is only disconnected. When the body
+// leaves for good, everything lies where it stood.
+
+#include "../body/BodyState.h"
+#include "../containers/ContainerTypes.h"
+#include "SessionAction.h"
+#include "SessionModule.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace Luminumbra::world {
+
+enum class PackAct : std::uint8_t {
+    Stow,    // what is in the hand
+    Hold,    // one item from the place, into the empty hand
+    Arrange, // the whole place onto another one: the same kind joins, another kind swaps
+    Eat,     // one item from the place
+};
+
+struct PackRequest {
+    PackAct act = PackAct::Stow;
+    std::uint32_t slot = 0;
+    std::uint32_t to = 0;   // Arrange
+    std::uint32_t item = 0; // not Stow: ContainerItemTag of what the player saw in the place
+    bool operator==(const PackRequest&) const = default;
+};
+
+// The 32-bit subject of a session action. The action's kind holds the act.
+[[nodiscard]] std::uint32_t PackSubject(const PackRequest& request);
+[[nodiscard]] PackRequest PackRequestOf(PackAct act, std::uint32_t subject);
+// The authoritative command for a player alone in a world.
+[[nodiscard]] std::string PackCommand(const PackRequest& request);
+[[nodiscard]] std::string_view PackRefusalText(SessionActionResult result);
+
+struct BodyPack {
+    std::uint64_t body = 0;
+    Containers::ItemStore store;
+};
+
+class BodyPacks {
+public:
+    static constexpr std::size_t kPlaces = 12;
+    static constexpr std::size_t kMaxPacks = 256;
+    static constexpr std::string_view kModule = "body_packs";
+    static constexpr std::string_view kComponent = "game.body_pack";
+    static constexpr std::uint32_t kComponentVersion = 1;
+
+    [[nodiscard]] SessionModule Module();
+    // Register before a world opens. This object must outlive the registration.
+    [[nodiscard]] bool Register(GameSession& session, std::string& error);
+
+    // Those with something in them, ascending by body id.
+    [[nodiscard]] std::span<const BodyPack> All() const {
+        return m_packs;
+    }
+    // A copy, empty for a body that carries nothing.
+    [[nodiscard]] Containers::ItemStore Of(std::uint64_t body) const;
+    // Replaces the pack. False, and nothing changes, when there are too many packs.
+    bool Set(std::uint64_t body, const Containers::ItemStore& store);
+
+    // Inside a tick, before the bodies step. What goes into the hand lies at the feet until the
+    // hand closes around it; what is stowed leaves the hand in the same step.
+    SessionActionResult Use(const luminumbra::body::BodyKey& body, const PackRequest& request);
+    // Puts everything of this body on the ground. What finds no place in the world stays.
+    void PutDown(std::uint64_t body, const Vec3& position);
+
+private:
+    SessionActionResult Stow(const luminumbra::body::BodyKey& body);
+    SessionActionResult Hold(const luminumbra::body::BodyKey& body, std::uint32_t slot);
+    void Insert(std::uint64_t body, const std::string& item, const GroundObject& spent);
+    ComponentCodec Codec();
+
+    std::vector<BodyPack> m_packs;
+    GameSession* m_session = nullptr; // while its world is open
+};
+
+} // namespace Luminumbra::world
