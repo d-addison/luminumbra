@@ -347,12 +347,8 @@ TEST_F(BodyPacksTest, AJoiningPlayerSeesTheSamePacks) {
     EXPECT_EQ(joined.Hash(copy->session()), players.Hash(*session));
 }
 
-TEST_F(BodyPacksTest, ASaveKeepsThePackAndNobodyFindsThePackOfAStranger) {
-    // A session host always has a body plan; the server refuses to boot without one.
-    const auto plan = Support::SessionBodyPlan();
-    plan->avatars = {SessionBodyKey(1)};
-    session = std::make_unique<GameSession>(
-        OwnerContinuationOptions{.owner_continuation = true, .body_plan = plan});
+TEST_F(BodyPacksTest, ASaveKeepsEveryPack) {
+    session = std::make_unique<GameSession>();
     session->SetRootPath(root.root_string());
     session->SetJobSystem(&jobs);
     session->SetActiveRegionsEnabled(true);
@@ -364,15 +360,22 @@ TEST_F(BodyPacksTest, ASaveKeepsThePackAndNobodyFindsThePackOfAStranger) {
     const auto save = root.path() / "packs";
     ASSERT_TRUE(session->SaveWorldStateTo(save, nullptr, true));
     ASSERT_NO_FATAL_FAILURE(Give(1, 3, "berries", 9));
+    ASSERT_NO_FATAL_FAILURE(Give(5, 0, "berries", 9));
     ASSERT_TRUE(session->LoadWorldStateFrom(save)) << session->GetWorldOpenError();
     EXPECT_EQ(Everything(*session), before);
     EXPECT_EQ(Place(1, 3).count, 2u);
+    EXPECT_EQ(Place(5, 0).count, 1u);
+}
 
+TEST_F(BodyPacksTest, NobodyFindsThePackOfAStranger) {
+    ASSERT_NO_FATAL_FAILURE(Give(1, 3, "log", 2));
     // Player 5 was a guest of a session that nobody can return to.
+    ASSERT_NO_FATAL_FAILURE(Give(5, 0, "stone", 1));
+    const auto before = Everything(*session);
     SessionPlayers host;
-    std::vector<PlayerAvatar> own(1);
-    own.front().position = Support::StandingEye(*session, 100.0f, 100.0f);
-    ASSERT_TRUE(host.AdoptHost(*session, own, 1));
+    auto own = avatars;
+    ASSERT_EQ(own.size(), 2u);
+    ASSERT_TRUE(host.AdoptHost(*session, own, own.size()));
     EXPECT_EQ(Place(1, 3).count, 2u);
     EXPECT_TRUE(Place(5, 0).empty());
     EXPECT_EQ(Left(*session).size(), 1u);
