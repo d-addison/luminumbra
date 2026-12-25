@@ -334,19 +334,20 @@ TEST_F(SessionActionsTest, TheRayStartsAtTheEyeOfTheStanceAndPitchOnTheHostAndAG
         return std::pair{inside, outside};
     };
     std::vector<float> edge_of_each;
-    for (const std::uint8_t posture : {0, 1, 2}) {
+    for (const int stance : {0, 1, 2}) {
+        const auto posture = static_cast<std::uint8_t>(stance);
         for (const auto pitch : {0, -45 * 256, -luminumbra::body::kPitchMax}) {
             const auto [inside, outside] = edges(posture, pitch);
-            ASSERT_TRUE(inside && outside) << int{posture} << " " << pitch;
+            ASSERT_TRUE(inside.has_value() && outside.has_value()) << int{posture} << " " << pitch;
             const auto feet_x =
                 static_cast<float>(entry->ledger.state().position_mm[0]) * 0.001f;
             // Aim just inside and just beyond the settled reach. The host decides alike for
             // each: a guest runs the same body and table and has the same answer.
-            const auto near = Ground(feet_x, *inside);
-            const auto far = Ground(feet_x, *outside);
+            const auto near = Ground(feet_x, Luminumbra::TestSupport::Value(inside));
+            const auto far = Ground(feet_x, Luminumbra::TestSupport::Value(outside));
             EXPECT_EQ(Do(3, Kind::Throw, near), Result::NothingHeld) << int{posture} << " " << pitch;
             EXPECT_EQ(Do(3, Kind::Throw, far), Result::TooFar) << int{posture} << " " << pitch;
-            edge_of_each.push_back(*inside);
+            edge_of_each.push_back(Luminumbra::TestSupport::Value(inside));
             // The tick that ran the action did not move the body out of its stance.
             EXPECT_EQ(entry->ledger.state().posture, posture);
         }

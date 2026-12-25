@@ -1133,7 +1133,7 @@ void SessionJoinClient::Handle(const SessionFrame& frame) {
         m_challenge = nonce;
         if (m_phase == SessionJoinPhase::Requesting)
             (void)m_link->SendFrame(
-                signs
+                signs && m_config.identity
                     ? EncodeSessionSignature(SignSession(*m_config.identity, m_request, Context()))
                     : EncodeSessionProof(ProveSession(
                           m_credential, SessionProofSide::Player, m_request, Context())));

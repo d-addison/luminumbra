@@ -2,6 +2,7 @@
 // dead and the ant trail, plus the promise that none of it writes simulation state.
 
 #include "../support/UniqueTempPath.h"
+#include "../support/OptionalValue.h"
 #include "game/AntColony.h"
 #include "game/WildlifeFlight.h"
 #include "game/WildlifePresentation.h"
@@ -973,8 +974,8 @@ TEST(WildlifeOwnText, NamesEveryProblem) {
     const auto row =
         std::ranges::find(parsed.species, std::string(kOwnSpecies), &WildlifeSpecies::id);
     ASSERT_TRUE(row->own);
-    EXPECT_EQ(row->own->clips.size(), 6u);
-    EXPECT_EQ(row->own->scale, Vec3(0.5f));
+    EXPECT_EQ(Luminumbra::TestSupport::Value(row->own).clips.size(), 6u);
+    EXPECT_EQ(Luminumbra::TestSupport::Value(row->own).scale, Vec3(0.5f));
     EXPECT_EQ(row->own_model, static_cast<std::size_t>(-1)) << "parsing installs nothing";
 
     refuses([](auto& own) { own["mesh"] = "../own.lmesh"; }, "'mesh' must be a file name");

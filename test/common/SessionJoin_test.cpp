@@ -1,3 +1,4 @@
+#include "../support/OptionalValue.h"
 #include "../support/SessionJoinLink.h"
 
 #include "luminumbra_common/net/SessionJoin.h"
@@ -1364,15 +1365,15 @@ TEST_F(SessionJoinTest, AStrangerCannotSendALargeFrame) {
     const auto end = std::make_shared<LinkEnd>(state, 0);
     ASSERT_TRUE(host->AddConnection(end));
     ASSERT_TRUE(end->frame_limit.has_value());
-    EXPECT_GE(*end->frame_limit, kMaxSessionJoinRequestBytes + kSessionSealBytes);
-    EXPECT_LT(*end->frame_limit, 64u * 1024u);
+    EXPECT_GE(Luminumbra::TestSupport::Value(end->frame_limit), kMaxSessionJoinRequestBytes + kSessionSealBytes);
+    EXPECT_LT(Luminumbra::TestSupport::Value(end->frame_limit), 64u * 1024u);
     SessionLink peer(std::make_shared<LinkEnd>(state, 1), SessionProofSide::Player);
     peer.Greet();
     host->Poll();
     SessionFrame none;
     ASSERT_FALSE(peer.TryReceiveFrame(none));
     ASSERT_TRUE(peer.sealed());
-    ASSERT_TRUE(peer.SendFrame(SessionFrame(*end->frame_limit)));
+    ASSERT_TRUE(peer.SendFrame(SessionFrame(Luminumbra::TestSupport::Value(end->frame_limit))));
     host->Poll();
     EXPECT_FALSE(state->open[0]);
     EXPECT_EQ(host->status().connections, 0u);

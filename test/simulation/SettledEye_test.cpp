@@ -173,8 +173,10 @@ TEST(SettledEye, LeaningForwardGainsNoReach) {
                                         std::pow(static_cast<double>(level.axis.y - 2000), 2);
                 const double limit = std::pow(static_cast<double>(kReach + level.level_forward_mm), 2);
                 // Nothing beyond what the stance reaches from its own centre line.
-                if (game::Reaches(down, aim, kReach))
-                    EXPECT_LE(level_axis, limit) << race.id << " stance " << int{posture} << " z " << z;
+                if (game::Reaches(down, aim, kReach)) {
+                    EXPECT_LE(level_axis, limit)
+                        << race.id << " stance " << int{posture} << " z " << z;
+                }
                 const auto from_eye = std::pow(static_cast<double>(z - down.eye.z), 2) +
                                       std::pow(static_cast<double>(down.eye.y - 2000), 2);
                 if (from_eye <= std::pow(static_cast<double>(kReach), 2) && level_axis > limit)
