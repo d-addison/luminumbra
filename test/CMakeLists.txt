@@ -451,6 +451,7 @@ set_tests_properties(MovingResidencyContract PROPERTIES LABELS "streaming")
 add_executable(creature_continuation_test common/CreatureContinuation_test.cpp
     common/GameSessionCreatures_test.cpp
     common/CreatureCoarse_test.cpp
+    common/GameSessionFlight_test.cpp
     common/RegionRng_test.cpp
     ai/creature_region_gates_test.cpp
     common/DistantAdmission_test.cpp
@@ -3257,6 +3258,7 @@ add_executable(frontier_gates_test
     ai/utility_ai_test.cpp
     ai/creature_brain_test.cpp
     ai/creature_brain_system_test.cpp
+    ai/creature_flight_test.cpp
     ai/creature_reproduction_test.cpp
     ai/creature_identity_test.cpp
     ai/flocking_test.cpp

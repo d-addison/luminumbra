@@ -70,6 +70,38 @@ struct CreatureLocomotionStateComponent {
     bool grounded = false;
 };
 
+enum class CreatureFlightMode : std::uint8_t {
+    Grounded = 0,
+    TakingOff = 1,
+    Flying = 2,
+    Circling = 3,
+    Landing = 4
+};
+inline constexpr std::uint8_t kCreatureFlightModeCount = 5;
+
+// Flight state of a creature whose species has flight data (ai/CreatureFlight.h adds it,
+// grounded). A creature without it never flies. Height is saved in the transform; `agl`
+// repeats it as the height above the surface (terrain or water) so a creature that was
+// carried off the map by the coarse tier is put back at the same height above the ground.
+struct CreatureFlightComponent {
+    CreatureFlightMode mode = CreatureFlightMode::Grounded;
+    float agl = 0.0f;       // m above max(terrain, water)
+    float heading_x = 1.0f; // unit horizontal heading
+    float heading_z = 0.0f;
+    float vertical_speed = 0.0f;  // m/s, up positive
+    float energy = 1.0f;          // [0,1] flight fuel: drains aloft, refills on the ground
+    std::uint32_t mode_ticks = 0; // ticks in the current mode (saturating)
+    float anchor_x = 0.0f;        // orbit centre while Circling; landing site while Landing
+    float anchor_z = 0.0f;
+    std::int8_t circle_dir = 1; // +1 or -1
+    bool site_valid = false;    // Landing: anchor is a checked site
+};
+
+// True while a flyer is off the ground; null (no flight state) means grounded.
+[[nodiscard]] inline bool CreatureIsAirborne(const CreatureFlightComponent* flight) {
+    return flight != nullptr && flight->mode != CreatureFlightMode::Grounded;
+}
+
 // Stable 16-bit creature SPECIES id derived from a species name string (FNV-1a folded
 // to 16 bits) — the same scheme foliage uses (foliage::SpeciesId16), kept here as a
 // dependency-light free function so the spawn sites and the species registry agree on the key.

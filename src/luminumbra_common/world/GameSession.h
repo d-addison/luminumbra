@@ -1457,6 +1457,12 @@ private:
     bool MayRoam(entt::entity entity, const Vec3& from, const Vec3& to, CreatureCounts& counts);
     bool MoveCreature(entt::entity entity, const Vec3& proposed, CreatureCounts& counts);
     void StepCreatureControllers(std::span<const entt::entity> controllers, CreatureCounts& counts);
+    // Flight of species with a flight block (ai/CreatureFlight.h): runs before the controllers.
+    void StepCreatureFlight(luminumbra::ai::CreatureTickAdmission* admission,
+                            bool persistent,
+                            CreatureCounts& counts);
+    // Puts a flyer that returns from the coarse tier back at its flight altitude.
+    void RestoreFlightAltitude(entt::entity entity);
     // Death test shared with the decomposition stage; defined where the game-owned header lives.
     bool CreatureIsDead(entt::entity entity) const;
     // Advances persistent creature regions when any are owned; returns whether they are.

@@ -197,6 +197,20 @@ void EveryComponent(entt::registry& r, entt::entity e, entt::entity target) {
         Nondefault(c.activity);
     }
     {
+        auto& c = r.get_or_emplace<C::CreatureFlightComponent>(e);
+        Nondefault(c.mode);
+        Nondefault(c.agl);
+        c.heading_x = 0.6f; // a saved heading is a unit vector
+        c.heading_z = 0.8f;
+        Nondefault(c.vertical_speed);
+        Nondefault(c.energy);
+        Nondefault(c.mode_ticks);
+        Nondefault(c.anchor_x);
+        Nondefault(c.anchor_z);
+        Nondefault(c.circle_dir);
+        Nondefault(c.site_valid);
+    }
+    {
         auto& c = r.get_or_emplace<C::AlarmComponent>(e);
         Nondefault(c.level);
         Nondefault(c.alarmed);
@@ -550,6 +564,22 @@ void ExpectEveryField(const entt::registry& original,
         ExpectValue(actual.activity, expected.activity);
     }
     {
+        SCOPED_TRACE("CreatureFlightComponent");
+        const auto& expected = original.get<C::CreatureFlightComponent>(source);
+        const auto& actual = restored.get<C::CreatureFlightComponent>(destination);
+        ExpectValue(actual.mode, expected.mode);
+        ExpectValue(actual.agl, expected.agl);
+        ExpectValue(actual.heading_x, expected.heading_x);
+        ExpectValue(actual.heading_z, expected.heading_z);
+        ExpectValue(actual.vertical_speed, expected.vertical_speed);
+        ExpectValue(actual.energy, expected.energy);
+        ExpectValue(actual.mode_ticks, expected.mode_ticks);
+        ExpectValue(actual.anchor_x, expected.anchor_x);
+        ExpectValue(actual.anchor_z, expected.anchor_z);
+        ExpectValue(actual.circle_dir, expected.circle_dir);
+        ExpectValue(actual.site_valid, expected.site_valid);
+    }
+    {
         SCOPED_TRACE("AlarmComponent");
         const auto& expected = original.get<C::AlarmComponent>(source);
         const auto& actual = restored.get<C::AlarmComponent>(destination);
@@ -875,6 +905,7 @@ TEST(CreaturePersistence, EveryComponentAndEveryFieldRoundTripsBitExactly) {
     ASSERT_EQ(components.at("Decay").at("data").size(), 4u) << "Decay";
     ASSERT_EQ(components.at("Thirst").at("data").size(), 5u) << "Thirst";
     ASSERT_EQ(components.at("Circadian").at("data").size(), 2u) << "Circadian";
+    ASSERT_EQ(components.at("Flight").at("data").size(), 11u) << "Flight";
     ASSERT_EQ(components.at("Alarm").at("data").size(), 2u) << "Alarm";
     ASSERT_EQ(components.at("PackHunter").at("data").size(), 3u) << "PackHunter";
     ASSERT_EQ(components.at("Territory").at("data").size(), 4u) << "Territory";
@@ -1118,6 +1149,39 @@ TEST(CreaturePersistence, UnknownVersionsKeysTypesBoundsAndNonfiniteBitsRefuseAt
     EXPECT_FALSE(A::LoadCreatureSnapshot(std::string(A::kMaxCreatureBytes + 1, ' '), out, error));
     EXPECT_FALSE(
         A::LoadCreatureSnapshot(std::string(40, '[') + "0" + std::string(40, ']'), out, error));
+}
+
+TEST(CreaturePersistence, SaveWithoutFlightLoadsGroundedAndBadFlightRefuses) {
+    entt::registry r;
+    const auto e = Creature(r, 1);
+    const auto baseline = A::SerializeCreatureSnapshot(A::BuildCreatureSnapshot(r));
+    // An older save has no Flight entry: the creature loads without the component (grounded).
+    entt::registry restored;
+    A::CreatureSnapshot loaded;
+    std::string error;
+    ASSERT_TRUE(A::LoadCreatureSnapshot(baseline, loaded, error)) << error;
+    A::ApplyCreatureSnapshot(restored, loaded);
+    EXPECT_EQ(restored.view<C::CreatureFlightComponent>().size(), 0u);
+
+    r.emplace<C::CreatureFlightComponent>(e);
+    const auto parsed =
+        nlohmann::json::parse(A::SerializeCreatureSnapshot(A::BuildCreatureSnapshot(r)));
+    ASSERT_TRUE(parsed["entities"][0]["components"].contains("Flight"));
+    const auto refuses = [&](const auto& change) {
+        auto j = parsed;
+        change(j);
+        A::CreatureSnapshot out;
+        std::string why;
+        return !A::LoadCreatureSnapshot(j.dump(), out, why);
+    };
+    EXPECT_FALSE(refuses([](auto&) {}));
+    EXPECT_TRUE(
+        refuses([](auto& j) { j["entities"][0]["components"]["Flight"]["data"]["mode"] = 9; }));
+    EXPECT_TRUE(refuses([](auto& j) {
+        j["entities"][0]["components"]["Flight"]["data"]["heading_x_bits"] = 0;
+        j["entities"][0]["components"]["Flight"]["data"]["heading_z_bits"] = 0;
+    }));
+    EXPECT_TRUE(refuses([](auto& j) { j["entities"][0]["components"]["Flight"]["version"] = 2; }));
 }
 
 TEST(CreaturePersistence, CompleteProjectionDetectsFieldsMissingFromLegacyEcologyHash) {

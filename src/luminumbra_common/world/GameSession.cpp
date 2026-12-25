@@ -327,8 +327,13 @@ bool StepCreatureAvatars(entt::registry& registry,
     }
     // Release all resuming capsules before any new freeze can consume their
     // slots. Both passes visit only the participating physics creatures.
+    // An airborne flyer is moved by the flight step: its capsule waits, parked at the creature,
+    // until it lands and is released at the landing spot like any resuming creature.
+    const auto airborne = [&registry](entt::entity entity) {
+        return Comp::CreatureIsAirborne(registry.try_get<Comp::CreatureFlightComponent>(entity));
+    };
     for (auto entity : entities) {
-        if (!admission || admission->Allows(entity)) {
+        if ((!admission || admission->Allows(entity)) && !airborne(entity)) {
             physics.set_avatar_frozen(view.get<Comp::CreaturePhysicsComponent>(entity).avatar_index,
                                       false,
                                       view.get<Comp::TransformComponent>(entity).position);
@@ -337,7 +342,7 @@ bool StepCreatureAvatars(entt::registry& registry,
     for (auto entity : entities) {
         const auto& creature = view.get<Comp::CreatureComponent>(entity);
         const auto& motor = view.get<Comp::CreaturePhysicsComponent>(entity);
-        const bool denied = admission && !admission->Allows(entity);
+        const bool denied = (admission && !admission->Allows(entity)) || airborne(entity);
         if (denied) {
             physics.set_avatar_frozen(
                 motor.avatar_index, true, view.get<Comp::TransformComponent>(entity).position);
@@ -348,7 +353,7 @@ bool StepCreatureAvatars(entt::registry& registry,
     }
     physics.update_avatars(dt);
     for (auto entity : entities) {
-        if (admission && !admission->Allows(entity)) {
+        if ((admission && !admission->Allows(entity)) || airborne(entity)) {
             continue;
         }
         const auto& motor = view.get<Comp::CreaturePhysicsComponent>(entity);
@@ -3452,6 +3457,7 @@ void GameSession::RunCreatureStages(std::uint64_t current_tick,
         } else if (id == "creatures.physics") {
             if (has_creatures) {
                 MeasureTickSlot(timing, &SimulationTickTiming::physics_ms, [&] {
+                    StepCreatureFlight(creature_admission, persistent_creatures, counts);
                     if (m_physicsSystem) {
                         StepCreatureControllers(controllers, counts);
                     }
