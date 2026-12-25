@@ -5,6 +5,7 @@
 #include "../support/SessionBodyWorld.h"
 
 #include "luminumbra_common/components/PlantComponents.h"
+#include "luminumbra_common/game/RaceBodies.h"
 #include "luminumbra_common/game/RuntimeCheckpoint.h"
 #include "luminumbra_common/game/SessionInput.h"
 #include "luminumbra_common/game/ThrownItems.h"
@@ -226,6 +227,56 @@ TEST_F(SessionActionsTest, GroundWithinReachIsEditedOnceForEachRequest) {
     EXPECT_EQ(Do(1, Kind::Dig, far), Result::TooFar);
     EXPECT_FLOAT_EQ(Ground(100.0f, 112.0f).y, far.y);
     EXPECT_EQ(Do(1, Kind::Fill, Ground(102.0f, 101.0f)), Result::Occupied);
+}
+
+// The action ray starts at the eye of the race the player began as, on the host and on every
+// guest alike, so what a player can reach is what its view shows. Red: every player reached from
+// the one height of before and a lower eye changed nothing.
+TEST_F(SessionActionsTest, ThePlayersRaceDecidesWhereItsReachStarts) {
+    auto races = std::make_shared<luminumbra::game::RaceBodies>();
+    std::vector<std::string> errors;
+    ASSERT_TRUE(races->Parse(
+        R"({"schema":"luminumbra.race_bodies.v1","races":{"tall":{"selectable":true,"eye_height_mm":1000}}})",
+        errors));
+    players.SetRaces(races);
+    EXPECT_EQ(players.Admit("tall"), "tall");
+    EXPECT_EQ(players.Admit("other"), "tall") << "not a race: the first one that can be begun as";
+    EXPECT_FLOAT_EQ(players.actions().EyeHeight("tall"), 1.0f);
+    EXPECT_FLOAT_EQ(players.actions().EyeHeight(""), 1.7f);
+    EXPECT_FLOAT_EQ(players.actions().EyeHeight("unknown"), 1.7f);
+
+    const auto arrive = [&](std::uint64_t player, float x, std::string character) {
+        const auto eye = Support::StandingEye(*session, x, 100.0f);
+        ASSERT_TRUE(Tick({{Luminumbra::Net::SessionEventKind::Activate,
+                           player,
+                           1,
+                           Luminumbra::World::EncodeSessionSpawn({.body = Luminumbra::World::SessionBodyKey(player),
+                                                      .anchor = eye,
+                                                      .character = std::move(character)})}}));
+        for (int i = 0; i < 10; ++i)
+            ASSERT_TRUE(Tick());
+    };
+    ASSERT_NO_FATAL_FAILURE(arrive(3, 110.0f, "tall"));
+    ASSERT_NO_FATAL_FAILURE(arrive(4, 118.0f, ""));
+    ASSERT_NE(players.roster().Find(3), nullptr);
+    EXPECT_EQ(players.roster().Find(3)->character, "tall");
+    EXPECT_TRUE(players.roster().Find(4)->character.empty());
+
+    // The first ground, going forward, that the default eye cannot reach and the low eye can.
+    const float reach = SessionActionReach(Kind::Dig);
+    const auto edge = [&](std::uint64_t player) {
+        const auto feet = avatars.at(players.roster().Find(player)->avatar).position;
+        for (float z = feet.z; z < feet.z + 2.0f * reach; z += 0.05f) {
+            const auto aim = Ground(feet.x, z);
+            const float high = glm::distance(feet + Vec3(0.0f, 1.7f, 0.0f), aim);
+            const float low = glm::distance(feet + Vec3(0.0f, 1.0f, 0.0f), aim);
+            if (high > reach + 0.02f && low < reach - 0.02f)
+                return aim;
+        }
+        throw std::runtime_error("The ground has no such place");
+    };
+    EXPECT_EQ(Do(3, Kind::Dig, edge(3)), Result::Done);
+    EXPECT_EQ(Do(4, Kind::Dig, edge(4)), Result::TooFar);
 }
 
 TEST_F(SessionActionsTest, APlayerThatAsksTooFastIsRefusedAndNobodyElseIs) {

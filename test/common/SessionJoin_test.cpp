@@ -175,6 +175,8 @@ protected:
     std::optional<SessionWorldInfo> player_world;
     // The secret of the installation that the next players come from.
     std::optional<SessionCredential> player_identity;
+    // The character that the next players ask to begin as.
+    std::string player_character;
     std::vector<luminumbra::mods::PackageIdentity> player_packages;
     // Where the next players connect from.
     std::string player_address;
@@ -258,6 +260,7 @@ protected:
         settings.packages = player_packages;
         settings.resume = resume;
         settings.identity = player_identity;
+        settings.character = player_character;
         settings.world = player_world.value_or(config.world);
         client.sealed = std::make_shared<SessionLink>(std::make_shared<LinkEnd>(client.link, 1),
                                                       SessionProofSide::Player);
@@ -378,6 +381,26 @@ TEST_F(SessionJoinTest, JoinsAContinuingWorldOnce) {
     auto& second = Join();
     ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(second); }));
     EXPECT_EQ(second.player(), 3u);
+}
+
+// The host knows which character each new player asked for, as sent and by player, so that
+// it can decide which one the player gets. A player that did not ask has none; text that is
+// not an id is never sent.
+TEST_F(SessionJoinTest, TheHostLearnsWhichCharacterANewPlayerAskedFor) {
+    Start();
+    player_character = "dipsnout";
+    auto& asked = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(asked); }));
+    player_character.clear();
+    auto& silent = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(silent); }));
+    player_character = "Not An Id";
+    auto& unclean = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(unclean); }));
+    EXPECT_EQ(host->RequestedCharacter(asked.player()), "dipsnout");
+    EXPECT_EQ(host->RequestedCharacter(silent.player()), "");
+    EXPECT_EQ(host->RequestedCharacter(unclean.player()), "");
+    EXPECT_EQ(host->RequestedCharacter(999), "");
 }
 
 TEST_F(SessionJoinTest, LossAndReorderingOnlyDelayAJoin) {

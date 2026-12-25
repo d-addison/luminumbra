@@ -226,4 +226,38 @@ TEST(RaceBodies, ARaceWalksAtItsOwnSpeedAndTheDefaultAtTheOldOne) {
     EXPECT_LE(default_peak, 3600);
 }
 
+// A host gives a player the race it asked for when that race can be started and otherwise the
+// first one that can. It never refuses, and a world with no table gives no race at all, which is
+// the body every player had before races existed.
+TEST(RaceBodies, TheHostGivesWhatWasAskedForOrTheFirstStartableRace) {
+    game::RaceBodies table;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(table.Read(SourceRoot(), errors)) << (errors.empty() ? "" : errors.front());
+    EXPECT_EQ(table.Startable(), (std::vector<std::string>{"lowhead", "dipsnout"}));
+    EXPECT_EQ(table.Admit("dipsnout"), "dipsnout");
+    EXPECT_EQ(table.Admit("lowhead"), "lowhead");
+    EXPECT_EQ(table.Admit(""), "lowhead") << "nobody asked: the first one";
+    EXPECT_EQ(table.Admit("grovestrider"), "lowhead") << "not a race";
+    EXPECT_EQ(table.Admit("Dipsnout"), "lowhead") << "ids are exact, not case folded";
+
+    game::RaceBodies locked;
+    ASSERT_TRUE(Parse(locked, Doc(R"({"eye_height_mm":1400})"), errors));
+    EXPECT_TRUE(locked.Startable().empty());
+    EXPECT_EQ(locked.Admit("tall"), "") << "a race that is not selectable cannot be begun as";
+    game::RaceBodies none;
+    EXPECT_EQ(none.Admit("lowhead"), "");
+}
+
+TEST(RaceBodies, ALoadedTableIsNeverNullAndNamesItsProblems) {
+    std::vector<std::string> errors;
+    const auto shipped = game::LoadRaceBodies(SourceRoot(), errors);
+    ASSERT_NE(shipped, nullptr);
+    EXPECT_TRUE(shipped->Has("dipsnout"));
+    EXPECT_TRUE(errors.empty());
+    Luminumbra::TestSupport::HeadlessRoot root;
+    const auto empty = game::LoadRaceBodies(root.path(), errors);
+    ASSERT_NE(empty, nullptr);
+    EXPECT_TRUE(empty->races().empty());
+}
+
 } // namespace

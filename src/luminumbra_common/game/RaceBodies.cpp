@@ -1,5 +1,7 @@
 #include "game/RaceBodies.h"
 
+#include "net/SessionJoinProtocol.h"
+
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -14,10 +16,9 @@ using Json = nlohmann::json;
 constexpr std::string_view kSchema = "luminumbra.race_bodies.v1";
 constexpr std::size_t kMaxRaces = 16;
 
+// The id of a race is also the character that a player names when it joins.
 bool ValidId(std::string_view id) {
-    return !id.empty() && id.size() <= 32 && std::ranges::all_of(id, [](char c) {
-        return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
-    });
+    return !id.empty() && Luminumbra::Net::ValidSessionCharacter(id);
 }
 
 // Reads an integer in [low, high] when the key is present.
@@ -190,6 +191,30 @@ const RaceBody& RaceBodies::Find(std::string_view id) const {
 
 bool RaceBodies::Has(std::string_view id) const {
     return std::ranges::find(m_races, id, &RaceBody::id) != m_races.end();
+}
+
+std::vector<std::string> RaceBodies::Startable() const {
+    std::vector<std::string> ids;
+    for (const auto& race : m_races)
+        if (race.selectable)
+            ids.push_back(race.id);
+    return ids;
+}
+
+std::shared_ptr<const RaceBodies> LoadRaceBodies(const std::filesystem::path& root,
+                                                 std::vector<std::string>& errors) {
+    auto table = std::make_shared<RaceBodies>();
+    if (!table->Read(root, errors))
+        table = std::make_shared<RaceBodies>();
+    return table;
+}
+
+std::string RaceBodies::Admit(std::string_view requested) const {
+    const auto startable = Startable();
+    if (startable.empty())
+        return {};
+    return std::ranges::find(startable, requested) != startable.end() ? std::string(requested)
+                                                                       : startable.front();
 }
 
 } // namespace luminumbra::game

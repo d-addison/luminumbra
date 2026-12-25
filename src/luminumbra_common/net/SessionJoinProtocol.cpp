@@ -143,6 +143,13 @@ bool ValidPreset(std::string_view preset) {
 }
 } // namespace
 
+bool ValidSessionCharacter(std::string_view id) {
+    return id.empty() || (id.size() <= kMaxCharacterBytes &&
+                          std::ranges::all_of(id, [](char c) {
+                              return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+                          }));
+}
+
 const char* DescribeSessionJoinRefusal(SessionJoinRefusal refusal) {
     switch (refusal) {
         case SessionJoinRefusal::None:
@@ -203,6 +210,8 @@ SessionFrame EncodeSessionJoinRequest(const SessionJoinRequest& message) {
     out.put(message.completed_tick);
     out.put(message.completed_hash);
     out.bytes(message.identity);
+    out.put(static_cast<std::uint8_t>(message.character.size()));
+    out.text(message.character);
     return out.finish();
 }
 
@@ -231,6 +240,10 @@ bool DecodeSessionJoinRequest(Bytes frame, SessionJoinRequest& out) {
     out.completed_hash = in.get<std::uint64_t>();
     in.secret(out.identity);
     in.require(out.player == 0 || out.identity == SessionIdentity{});
+    const auto character = in.get<std::uint8_t>();
+    in.require(character <= kMaxCharacterBytes);
+    out.character = in.text(character);
+    in.require(ValidSessionCharacter(out.character) && (out.player == 0 || out.character.empty()));
     return in.end();
 }
 

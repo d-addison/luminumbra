@@ -30,7 +30,7 @@ using Kind = SessionActionKind;
 using Result = SessionActionResult;
 using luminumbra::foliage::FarmingController;
 
-constexpr float kEyeHeight = 1.7f;
+constexpr float kDefaultEyeHeight = 1.7f;
 constexpr float kItemRadius = 1.0f;
 constexpr float kHandHeight = 1.4f; // a throw starts here
 constexpr float kBodyHeight = 1.8f;
@@ -79,6 +79,7 @@ struct Actor {
     SessionActions::Player& player;
     const std::vector<luminumbra::foliage::SpeciesTemplate>& species;
     SessionDeed& deed;
+    float eye_height = kDefaultEyeHeight;
     LooseProps* const props = session.Props();
 
     void Handled(const GroundObject& item) const {
@@ -269,7 +270,7 @@ struct Actor {
     }
 
     Result Run() const {
-        const Vec3 eye = avatars[self.avatar].position + Vec3(0.0f, kEyeHeight, 0.0f);
+        const Vec3 eye = avatars[self.avatar].position + Vec3(0.0f, eye_height, 0.0f);
         if (!(glm::distance(eye, aim) <= SessionActionReach(action.kind)))
             return Result::TooFar;
         switch (action.kind) {
@@ -315,6 +316,17 @@ std::shared_ptr<const SessionSeeds> LoadSessionSeeds(const std::filesystem::path
 SessionActions::SessionActions()
     : m_seeds(MakeSessionSeeds({})) {}
 
+void SessionActions::SetRaces(std::shared_ptr<const luminumbra::game::RaceBodies> races) {
+    m_races = std::move(races);
+}
+
+float SessionActions::EyeHeight(std::string_view character) const {
+    // Whole millimetres of the data table, so every machine reaches from the same point.
+    return m_races && m_races->Has(character)
+               ? static_cast<float>(m_races->Find(character).eye_height_mm) * 0.001f
+               : kDefaultEyeHeight;
+}
+
 void SessionActions::SetSeeds(std::shared_ptr<const SessionSeeds> seeds) {
     m_seeds = seeds ? std::move(seeds) : MakeSessionSeeds({});
 }
@@ -348,7 +360,8 @@ void SessionActions::Apply(GameSession& session,
                      .at_mm = action.aim_mm,
                      .subject = action.subject};
     state.last_result =
-        Actor{session, avatars, roster, *self, tick, action, aim, state, m_seeds->species, deed}
+        Actor{session, avatars, roster, *self, tick, action, aim, state, m_seeds->species, deed,
+              EyeHeight(self->character)}
             .Run();
     if (state.last_result == Result::Done)
         m_deeds.push_back(deed);

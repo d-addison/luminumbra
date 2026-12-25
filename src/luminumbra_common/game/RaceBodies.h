@@ -13,6 +13,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -55,6 +56,13 @@ public:
     // The entry of `id`, or the default body when there is none.
     [[nodiscard]] const RaceBody& Find(std::string_view id) const;
     [[nodiscard]] bool Has(std::string_view id) const;
+    // The ids that a new player can begin as, in table order.
+    [[nodiscard]] std::vector<std::string> Startable() const;
+    // What a host gives a player who asks to begin as `requested`: that race when it is
+    // startable, otherwise the first startable race. Empty when the table has none, which is
+    // also the race of a world without a table. Never refuses, so a newer or older player still
+    // joins; it sees the race it was given.
+    [[nodiscard]] std::string Admit(std::string_view requested) const;
     [[nodiscard]] const std::vector<RaceBody>& races() const {
         return m_races;
     }
@@ -62,5 +70,10 @@ public:
 private:
     std::vector<RaceBody> m_races;
 };
+
+// The table of a data root for a session, never null. One that cannot be read leaves it empty
+// and names each problem in `errors`, so that every player has the default body.
+[[nodiscard]] std::shared_ptr<const RaceBodies> LoadRaceBodies(const std::filesystem::path& root,
+                                                               std::vector<std::string>& errors);
 
 } // namespace luminumbra::game

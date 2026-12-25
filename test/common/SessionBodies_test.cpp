@@ -283,6 +283,56 @@ TEST(SessionInputTest, SpawnAndRosterStateAreExact) {
     EXPECT_EQ(again, state) << "a refused state changes nothing";
 }
 
+// The race a player begins as rides in the spawn and stays in the roster, which is what a
+// saved session keeps. Without a race every byte is what it was before races existed.
+TEST(SessionInputTest, TheRaceRidesInTheSpawnAndStaysInTheRoster) {
+    SessionSpawn spawn{.body = SessionBodyKey(7), .anchor = {1.0f, 2.0f, 3.0f}};
+    const auto plain = Luminumbra::World::EncodeSessionSpawn(spawn);
+    EXPECT_EQ(plain.size(), 32u) << "no race: the layout that existed before";
+    spawn.character = "dipsnout";
+    const auto bytes = Luminumbra::World::EncodeSessionSpawn(spawn);
+    ASSERT_EQ(bytes.size(), 48u);
+    EXPECT_LE(bytes.size(), kMaxSpawnBytes);
+    SessionSpawn decoded;
+    ASSERT_TRUE(Luminumbra::World::DecodeSessionSpawn(bytes, decoded));
+    EXPECT_EQ(decoded.character, "dipsnout");
+    ASSERT_TRUE(Luminumbra::World::DecodeSessionSpawn(plain, decoded));
+    EXPECT_TRUE(decoded.character.empty());
+    for (std::size_t size = 33; size < bytes.size(); ++size)
+        EXPECT_FALSE(Luminumbra::World::DecodeSessionSpawn({bytes.data(), size}, decoded)) << size;
+    auto bad = bytes;
+    bad[40] = 'X'; // upper case is not an id
+    EXPECT_FALSE(Luminumbra::World::DecodeSessionSpawn(bad, decoded));
+    bad = bytes;
+    bad[32 + 3] = '\0';
+    bad[32 + 4] = 'a'; // text after the end of the id
+    EXPECT_FALSE(Luminumbra::World::DecodeSessionSpawn(bad, decoded));
+
+    SessionRoster roster;
+    ASSERT_TRUE(roster.Adopt(1, 0, SessionBodyKey(1)));
+    std::string legacy;
+    roster.Capture(legacy);
+    EXPECT_EQ(legacy.size(), 4u + 29u) << "no race: the layout that existed before";
+    EXPECT_FALSE(roster.Adopt(2, 1, SessionBodyKey(2), "Bad Id"));
+    EXPECT_FALSE(roster.Adopt(2, 1, SessionBodyKey(2), std::string(kMaxCharacterBytes + 1, 'a')));
+    ASSERT_TRUE(roster.Adopt(2, 1, SessionBodyKey(2), "lowhead"));
+    std::string state, again;
+    roster.Capture(state);
+    EXPECT_EQ(state.size(), 4u + 2u * 45u);
+    SessionRoster restored;
+    ASSERT_TRUE(restored.Restore(state));
+    ASSERT_NE(restored.Find(2), nullptr);
+    EXPECT_EQ(restored.Find(2)->character, "lowhead");
+    EXPECT_TRUE(restored.Find(1)->character.empty());
+    restored.Capture(again);
+    EXPECT_EQ(again, state);
+    for (std::size_t size = 0; size < state.size(); ++size)
+        EXPECT_FALSE(restored.Restore(std::string_view(state).substr(0, size))) << size;
+    SessionRoster old;
+    ASSERT_TRUE(old.Restore(legacy)) << "a session saved before races still loads";
+    EXPECT_TRUE(old.Find(1)->character.empty());
+}
+
 TEST_F(SessionBodiesTest, ACheckpointWithMovingAndWaitingBodiesContinuesAlike) {
     ASSERT_TRUE(Advance(Next({Support::Arrival(1, Place(0)),
                               Support::Arrival(66, Place(2)),

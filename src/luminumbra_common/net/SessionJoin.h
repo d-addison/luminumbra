@@ -188,6 +188,10 @@ public:
 
     // The players whose avatars are in the world now. Without a secret there are none.
     [[nodiscard]] SessionSavedMembers Save() const;
+    // The character that the player asked for when it first joined, empty when it asked for
+    // none, did not join in this run of the host or is not known. The host's spawn hook reads it
+    // and decides what the player gets.
+    [[nodiscard]] std::string_view RequestedCharacter(std::uint64_t player) const;
 
     [[nodiscard]] SessionJoinStatus status() const;
     [[nodiscard]] std::uint64_t completed_tick() const {
@@ -218,6 +222,8 @@ private:
         std::uint32_t issued = 0;
         std::uint32_t oldest = 1;
         SessionIdentity identity{};
+        // See RequestedCharacter.
+        std::string character;
         // How long the place is kept after `lost`.
         std::uint64_t reserve = 0;
         // The answer to the latest return.
@@ -268,7 +274,7 @@ private:
     // The credential of a player, made from the host secret when there is one.
     [[nodiscard]] SessionCredential
     MakeCredential(std::uint64_t player, const SessionCredential& salt, std::uint32_t number) const;
-    void Admit(Connection& connection, SessionIdentity identity);
+    void Admit(Connection& connection, SessionIdentity identity, std::string character);
     // Gives a player that it knows its place again. True once the connection is dealt with.
     // Clears the identity when it is in use by another connection.
     [[nodiscard]] bool Recognise(Connection& connection, SessionIdentity& identity);
@@ -367,6 +373,9 @@ struct SessionJoinClientConfig {
     std::optional<SessionCredential> identity = std::nullopt;
     // The world that the player prepared. What proves the player holds for this one alone.
     SessionWorldInfo world = {};
+    // The character to begin as in a first join; see SessionJoinRequest. One that is not a valid
+    // id is not sent, which asks for the host's default.
+    std::string character = {};
     std::size_t checkpoint_bytes = kMaxJoinCheckpointBytes;
     // Records applied per Poll. More than one lets a joiner catch up.
     std::size_t ticks_per_poll = 8;

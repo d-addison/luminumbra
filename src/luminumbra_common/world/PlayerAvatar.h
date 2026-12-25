@@ -89,6 +89,9 @@ struct SessionSpawn {
     Vec3 anchor{0.0f}; // standing eye height
     std::uint32_t session_epoch = 1;
     std::uint32_t control_epoch = 1;
+    // The character the player begins as, see Net::kMaxCharacterBytes. Empty is the default.
+    // The host has already checked it against what the game knows. This layer only keeps it.
+    std::string character = {};
 };
 std::vector<std::uint8_t> EncodeSessionSpawn(const SessionSpawn& spawn);
 // Refuses positions that are not finite, and a key or epoch that no body can have.
@@ -104,18 +107,22 @@ luminumbra::body::BodyKey SessionBodyKey(std::uint64_t player);
 class SessionRoster {
 public:
     static constexpr std::uint32_t kStateVersion = 2;
-    static constexpr std::size_t kMaxStateBytes = 4 + Net::kMaxSessionPlayers * 29;
+    static constexpr std::size_t kMaxStateBytes = 4 + Net::kMaxSessionPlayers * 45;
     struct Entry {
         std::uint64_t player = 0;
         std::uint32_t avatar = 0;
         std::uint32_t epoch = 0;
         bool suspended = false;
         luminumbra::body::BodyKey body;
+        // The character of the player, see SessionSpawn. It stays with the player for good.
+        std::string character = {};
     };
 
     // Names the player of an avatar that exists already. Call it before the first tick.
-    [[nodiscard]] bool
-    Adopt(std::uint64_t player, std::uint32_t avatar, const luminumbra::body::BodyKey& body);
+    [[nodiscard]] bool Adopt(std::uint64_t player,
+                             std::uint32_t avatar,
+                             const luminumbra::body::BodyKey& body,
+                             std::string character = {});
     // Works out what the events of one record mean: the bodies to change and the roster that
     // is right once they have changed. The avatar indices stay dense and the surviving ones
     // keep their order. Refuses an event that does not fit. Changes nothing itself.

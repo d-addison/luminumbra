@@ -148,6 +148,32 @@ TEST(SessionJoinProtocolTest, EveryMessageRoundTripsAndRefusesOtherLengths) {
         EXPECT_FALSE(DecodeSessionJoinRequest(EncodeSessionJoinRequest(other), request_out));
     }
 
+    // A new player says which character it wants to begin as. A returning player does not: its
+    // character is the one the session already holds.
+    auto raced = named;
+    raced.player = 0;
+    raced.credential_number = 0;
+    raced.character = "dipsnout";
+    frame = EncodeSessionJoinRequest(raced);
+    ExpectExact(frame, With(&DecodeSessionJoinRequest));
+    request_out = {};
+    ASSERT_TRUE(DecodeSessionJoinRequest(frame, request_out));
+    EXPECT_EQ(request_out.character, "dipsnout");
+    EXPECT_EQ(request_out.identity, Credential());
+    for (const std::string bad : {std::string(kMaxCharacterBytes + 1, 'a'), std::string("Lowhead"),
+                                  std::string("low head"), std::string("low-head")}) {
+        auto other = raced;
+        other.character = bad;
+        EXPECT_FALSE(DecodeSessionJoinRequest(EncodeSessionJoinRequest(other), request_out)) << bad;
+    }
+    auto comes_back = request;
+    comes_back.character = "lowhead";
+    EXPECT_FALSE(DecodeSessionJoinRequest(EncodeSessionJoinRequest(comes_back), request_out))
+        << "a comes_back player does not choose again";
+    EXPECT_TRUE(ValidSessionCharacter(""));
+    EXPECT_TRUE(ValidSessionCharacter("lowhead_2"));
+    EXPECT_FALSE(ValidSessionCharacter("Lowhead"));
+
     frame = EncodeSessionLinkKey(Credential());
     ExpectExact(frame, With(&DecodeSessionLinkKey));
     SessionLinkKey key{};
