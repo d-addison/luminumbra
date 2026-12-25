@@ -613,6 +613,9 @@ TEST(ItemContainersTest, TheShippedContainersReadAndEveryBreakIsRefused) {
     refused([](Json& data) { data["schema"] = "luminumbra.game.containers.v2"; });
     refused([](Json& data) { data["surprise"] = 1; });
     refused([](Json& data) { data["places"][0]["container"] = "no_such_chest"; });
+    refused([](Json& data) {
+        data["parts"][0]["container"]["slots"] = ItemContainers::kMaxSlots + 1; // the page's rows
+    });
     refused([](Json& data) { data["places"][0]["loot"][0]["item"] = "no-such-item"; });
     refused([](Json& data) { data["places"][0]["loot"][0]["max"] = 100000; });
     refused([](Json& data) { data["places"][0]["loot"][0]["min"] = 9; });

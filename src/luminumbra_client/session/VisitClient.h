@@ -89,6 +89,8 @@ public:
     // when there is nothing to ask for or enough requests wait.
     // Asks the host to tend a fire of the visited world.
     bool TendFire(std::uint32_t fire, const Vec3& at, world::HearthAction action);
+    // Something at a known place, such as a container. `subject` says which and what of it.
+    bool AskAt(world::SessionActionKind kind, const Vec3& at, std::uint32_t subject);
     bool Act(world::SessionActionKind kind,
              const Vec3& eye,
              const Vec3& front,

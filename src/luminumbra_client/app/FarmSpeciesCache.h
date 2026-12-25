@@ -1,16 +1,20 @@
 #pragma once
 
+#include "ContainerDraws.h"
+#include "ContainerUse.h"
 #include "HearthCapture.h"
 #include "HearthDraws.h"
 #include "HearthLook.h"
 #include "HearthSounds.h"
 #include "HearthUse.h"
 #include "PlantUse.h"
+#include "StandInShapes.h"
 #include "WildfireLook.h"
 #include "luminumbra_client/game/AntColony.h"
 #include "luminumbra_client/game/WildlifeCapture.h"
 #include "luminumbra_common/ai/CreatureSpeciesRegistry.h"
 #include "luminumbra_common/foliage/SpeciesRegistry.h"
+#include "luminumbra_common/game/HarvestItems.h"
 #include "luminumbra_common/systems/FarmingSystem.h"
 
 #include <cstdint>
@@ -92,6 +96,8 @@ struct HudGameState {
     // How the hearths of the shown world look.
     HearthLooks hearthLooks;
     HearthDraws hearthDraws;
+    ContainerDraws containerDraws;
+    ContainerScreen containerScreen;
     WildfireLooks wildfireLooks; // its burning plants
     HearthCapture hearthCapture;
     // The use keys and prompt of the hearth in reach. The prompt is written once per frame

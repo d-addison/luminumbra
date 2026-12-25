@@ -459,3 +459,52 @@ Retained evidence:
 - None qualified for this catalog row.
 
 Next action: Keep the page off by default until it is accepted. Capture the listed states natively with the switch set and submit them for review.
+
+## U13
+
+**Container**
+
+Make what is in a chest, what the hand holds and why something cannot be taken or stored clear.
+
+Origin: added. Parents: U01. Priority: P2. Execution: **not_captured**. Approval: **pending**.
+
+Fixture: An open chest with full and empty places, an empty and a full hand, the lid still opening and a refusal; focus at supported scale profiles.
+
+Source links:
+
+- [data/ui/container.rml](https://github.com/d-addison/luminumbra/blob/adf38deea16aa20540d30e28424d0818bcfba9f9/data/ui/container.rml)
+- [test/ui/ui_smoke_test.cpp](https://github.com/d-addison/luminumbra/blob/adf38deea16aa20540d30e28424d0818bcfba9f9/test/ui/ui_smoke_test.cpp)
+- [test/ui/ui_page_load_test.cpp](https://github.com/d-addison/luminumbra/blob/adf38deea16aa20540d30e28424d0818bcfba9f9/test/ui/ui_page_load_test.cpp)
+
+Required variants:
+
+- filled-chest
+- empty-chest
+- empty-hand
+- full-hand
+- lid-opening
+- focus
+- supported-scales
+
+Automated temporal evidence: **required**.
+
+Implementation dependencies:
+
+- S1: Immutable scenario packets, capture validation and explicit approval records.
+- S5: Actual UI states and disposable public save fixtures.
+
+Capture: **missing**. No reviewed command retains the required images. The page tests load the document and do not fill this gap.
+
+Acceptance checks:
+
+- Make what is in a chest, what the hand holds and why something cannot be taken or stored clear.
+- An open chest with full and empty places, an empty and a full hand, the lid still opening and a refusal; focus at supported scale profiles.
+- Meet the shared packet contract for every required variant and parent mapping.
+
+Source reconciliation at `adf38deea16aa20540d30e28424d0818bcfba9f9`: The page is the plain first version of three sketched layouts. It has load tests, no retained screenshots and no acceptance.
+
+Retained evidence:
+
+- None qualified for this catalog row.
+
+Next action: Let the owner choose a layout from the sketches. Then capture the listed states natively and submit them for review.

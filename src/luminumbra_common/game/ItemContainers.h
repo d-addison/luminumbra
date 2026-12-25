@@ -37,6 +37,8 @@ struct ContainerPlace {
 };
 
 struct ItemContainers {
+    // The container screen has this many rows.
+    static constexpr std::size_t kMaxSlots = 16;
     static constexpr const char* kSchema = "luminumbra.game.containers.v1";
     static constexpr const char* kRelativePath = "data/common/items/containers.json";
 

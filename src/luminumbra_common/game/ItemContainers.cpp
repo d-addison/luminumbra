@@ -98,7 +98,9 @@ bool ItemContainers::parse(std::string_view bytes,
         Require(tables->definitions.AddFromKitJson(document, refusal), refusal);
         for (const auto& part : document.at("parts")) {
             const auto id = part.at("id").get<std::string>();
-            Require(tables->definitions.Find(id) != nullptr, id + " is no container");
+            const auto* definition = tables->definitions.Find(id);
+            Require(definition != nullptr, id + " is no container");
+            Require(definition->slots <= kMaxSlots, id + " has more places than its screen");
             candidate.bodies.emplace(id, Body(part));
         }
         for (const auto& row : document.at("places")) {

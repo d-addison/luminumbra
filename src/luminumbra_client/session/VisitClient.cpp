@@ -120,6 +120,11 @@ bool VisitClient::TendFire(std::uint32_t fire, const Vec3& at, world::HearthActi
                               fire | static_cast<std::uint32_t>(action) << 8);
 }
 
+bool VisitClient::AskAt(world::SessionActionKind kind, const Vec3& at, std::uint32_t subject) {
+    auto* const guest = m_state->play.visit().guest();
+    return guest && guest->Do(kind, at, subject);
+}
+
 bool VisitClient::ActAt(world::SessionActionKind kind, const Vec3& aim) {
     auto* const guest = m_state->play.visit().guest();
     if (!guest || !guest->Do(kind, aim))

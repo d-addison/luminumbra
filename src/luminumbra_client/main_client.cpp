@@ -220,6 +220,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include <fstream>
 #include <imgui.h>
 #include <iomanip>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -1538,7 +1539,7 @@ HandleFarmingVerbs(const PlayerVerbs& verbs, ProcgenPlantState& g_procgen, bool 
         farming.Fertilize(registry, pick()))
         verbs.Play(VerbEvent::kFertilize, aimSnd);
     if (asked(IA::FarmHarvest, held.farmHarvest, PlantVerb::Harvest)) {
-        const auto hr = farming.Harvest(registry, pick());
+        const auto hr = luminumbra::game::HarvestIntoWorld(verbs.session, farming, pick());
         if (hr.harvestable) {
             verbs.Play(VerbEvent::kHarvest, aimSnd);
             LUMINUMBRA_CORE_INFO("Farm: harvested yield {:.2f} (+{} seeds, {} total)",
@@ -1696,6 +1697,51 @@ static bool HandlePropVerbs(
     return held || sight;
 }
 
+// Open the container in front of the player with the use key, and put the held item away. True
+// while the use key means a container.
+static bool HandleContainerVerbs(const PlayerVerbs& verbs,
+                                 const Luminumbra::Client::App::ContainerHands& hands,
+                                 bool busy,
+                                 double now) {
+    using IA = Luminumbra::Client::InputAction;
+    namespace App = Luminumbra::Client::App;
+    auto& game = *verbs.app.hud.game;
+    auto& edges = verbs.app.interactions;
+    const bool use = verbs.Pressed(IA::Interact, edges.containerUse);
+    if (verbs.Pressed(IA::PutAway, edges.putAway))
+        game.containerScreen.PutAway(hands, now);
+    const auto* seen = busy ? nullptr
+                            : App::ContainerInSight(hands,
+                                                    glm::dvec3(verbs.camera.Position),
+                                                    glm::dvec3(verbs.camera.Front));
+    if (!seen)
+        return false;
+    game.usePrompt = App::ContainerPrompt(
+        *seen, *verbs.session.PlacedContainers(), KeyDisplayLabel(verbs.player.key(IA::Interact)));
+    if (use) {
+        game.containerScreen.Open(hands, seen->id, now);
+        Luminumbra::Client::App::SetContainerOpen(verbs.window, seen->id);
+    }
+    return true;
+}
+
+// Every frame in a world, also while the container's page owns the input.
+static void RunContainerScreen(ClientAppContext& app,
+                               GLFWwindow* window,
+                               const Luminumbra::Client::App::ContainerHands& hands,
+                               Luminumbra::Client::RmlUiManager& ui,
+                               double now) {
+    auto& screen = app.hud.game->containerScreen;
+    if (screen.shown() == 0) {
+        screen.Continue(hands, now);
+        return;
+    }
+    if (app.hud.containerOpen != 0 && !screen.Update(hands, ui, now))
+        Luminumbra::Client::App::SetContainerOpen(window, 0);
+    if (app.hud.containerOpen == 0)
+        screen.Leave(hands);
+}
+
 static const std::string& FirstOf(const std::string& error, const std::string& other) {
     return error.empty() ? other : error;
 }
@@ -1722,6 +1768,11 @@ static void HandleVisitVerbs(const PlayerVerbs& verbs,
                             (void)visit.ActAt(verb == PropVerb::PickUp ? Kind::PickUp : Kind::Throw,
                                               Luminumbra::Vec3(aim));
                         });
+    const bool at_container = HandleContainerVerbs(
+        verbs,
+        Luminumbra::Client::App::LocalContainerHands(verbs.session, &visit, ui),
+        at_hearth || at_prop,
+        now);
     const auto& species = hud.game->farmSpecies.all();
     const auto send = [&](Kind kind) {
         std::string planted;
@@ -1749,7 +1800,8 @@ static void HandleVisitVerbs(const PlayerVerbs& verbs,
                                                               verbs.camera.Front,
                                                               {},
                                                               nullptr);
-        const auto used = aimed ? UsePlant(verbs, aimed->aim, at_hearth || at_prop) : std::nullopt;
+        const auto used = aimed ? UsePlant(verbs, aimed->aim, at_hearth || at_prop || at_container)
+                                : std::nullopt;
         if (used)
             send(*used == PlantVerb::Water  ? Kind::Water
                  : *used == PlantVerb::Feed ? Kind::Fertilize
@@ -1778,7 +1830,14 @@ static void HandleVisitVerbs(const PlayerVerbs& verbs,
         ask(IA::Throw, held.visitThrow, Kind::Throw);
         ask(IA::Reload, held.visitEquip, Kind::Equip);
     }
+}
 
+// What the host said. Also while a page owns the input.
+static void ShowVisitAnswers(const PlayerVerbs& verbs,
+                             Luminumbra::Client::VisitClient& visit,
+                             Luminumbra::Client::RmlUiManager* ui) {
+    using Kind = Luminumbra::world::SessionActionKind;
+    auto& hud = verbs.app.hud;
     while (const auto answer = visit.TakeAnswer()) {
         if (!answer->text.empty() && ui)
             ui->ShowMessage(answer->text);
@@ -1814,12 +1873,26 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
                               double frame_seconds,
                               Luminumbra::Client::VisitClient* visit,
                               Luminumbra::Client::RmlUiManager* ui) {
-    if (!inputRouter.GameplayAllowed() || !player || currentState != GameState::IN_GAME ||
-        scenario_config.active() || g_app.hud.paused || !gameSession || !g_camera)
+    if (!player || currentState != GameState::IN_GAME || scenario_config.active() || !gameSession ||
+        !g_camera) {
+        g_app.hud.game->containerScreen = {};
+        if (g_app.hud.containerOpen != 0) {
+            g_app.hud.containerOpen = 0;
+            Luminumbra::Client::App::RefreshInputOwnership(window);
+        }
         return;
-    UpdateFarmSpecies(g_app, root_dir, frame_seconds);
+    }
     const PlayerVerbs verbs{
         g_app, window, inputRouter, *player, *g_camera, audioManager, *gameSession};
+    const auto container_hands =
+        Luminumbra::Client::App::LocalContainerHands(*gameSession, visit, ui);
+    if (ui)
+        RunContainerScreen(g_app, window, container_hands, *ui, frame_seconds);
+    if (visit)
+        ShowVisitAnswers(verbs, *visit, ui);
+    if (!inputRouter.GameplayAllowed() || g_app.hud.paused)
+        return;
+    UpdateFarmSpecies(g_app, root_dir, frame_seconds);
     if (visit) {
         HandleVisitVerbs(verbs, *visit, ui, frame_seconds);
         return;
@@ -1840,7 +1913,9 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
                                 result.status != Luminumbra::Commands::Status::Ok)
                                 LUMINUMBRA_CORE_WARN("Prop: {}", result.message);
                         });
-    HandleFarmingVerbs(verbs, g_procgen, at_hearth || at_prop);
+    const bool at_container =
+        HandleContainerVerbs(verbs, container_hands, at_hearth || at_prop, frame_seconds);
+    HandleFarmingVerbs(verbs, g_procgen, at_hearth || at_prop || at_container);
     if (gameSession->GetWorldSystem())
         HandleTerraformVerbs(verbs);
 }
@@ -4743,6 +4818,7 @@ int main(int argc, char* argv[]) {
         g_uiManager->SetColorVision(g_systemConfig.user().color_vision);
         g_uiManager->SetLanguage(g_systemConfig.user().language);
         g_uiManager->SetSettingsBridge(std::move(sb));
+        g_app.hud.game->containerScreen.Bind(*g_uiManager);
         // Pause document actions and keyboard/controller Back share the same transition.
         g_uiManager->Actions().Register(
             Luminumbra::Client::GameUi::kPause, [&](const std::string& act) {
@@ -4972,7 +5048,9 @@ int main(int argc, char* argv[]) {
     std::optional<luminumbra::game::KitItemJoin> itemParts;
     HeldDraws heldDraws([&](std::uint32_t type) -> std::optional<KitPlacement> {
         const auto part = itemParts ? itemParts->PartOf(type) : std::nullopt;
-        return part ? kitBrowser.Part(part->bundle, part->part, part->pin) : std::nullopt;
+        auto model = part ? kitBrowser.Part(part->bundle, part->part, part->pin) : std::nullopt;
+        return Luminumbra::Client::App::ItemModel(
+            std::move(model), gameSession ? gameSession->Items() : nullptr, type);
     });
     const auto readItemModels = [&] {
         itemParts.reset();
@@ -6962,6 +7040,12 @@ int main(int argc, char* argv[]) {
                     return Luminumbra::Client::Audio::GroundMaterialId(
                         ground->SurfaceVertexMaterial(x, z, ground->GetTerrainHeightAt(x, z)));
                 });
+        if (auto* const chests = currentState == GameState::IN_GAME && gameSession
+                                     ? gameSession->PlacedContainers()
+                                     : nullptr)
+            std::ranges::move(Luminumbra::Client::App::ContainerSounds(
+                                  chests->DrainEvents(), *chests, gameSession->Items()),
+                              std::back_inserter(g_app.audio.world.handed));
         prop_sounds.Play(
             props_heard && !g_app.hud.paused, g_app.audio.world.handed, g_app.audio.props);
 
@@ -8716,6 +8800,9 @@ int main(int argc, char* argv[]) {
                         g_app.hud.game->hearthDraws.Frame(gameSession->PlacedHearths(),
                                                           g_camera->Position);
                         cave = g_app.hud.game->hearthDraws.AddTo(std::move(cave));
+                        g_app.hud.game->containerDraws.Frame(gameSession->PlacedContainers(),
+                                                             g_camera->Position);
+                        cave = g_app.hud.game->containerDraws.AddTo(std::move(cave));
                         // The ticks and the camera moved since the frame began.
                         if (g_localPlayer)
                             showHeld();

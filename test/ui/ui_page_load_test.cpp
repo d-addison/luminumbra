@@ -35,8 +35,8 @@
 #include "app/GameScreens.h"
 #include "app/InputCallbacks.h"
 #include "app/UiInputRouter.h"
-#include "luminumbra_common/game/ItemDrop.h"
 #include "session/PlayTogetherMenu.h"
+#include "ui/ContainerPage.h"
 #include "ui/Rml_UIManager.h"
 
 namespace fs = std::filesystem;
@@ -163,10 +163,13 @@ protected:
     bool SampleDrop(int action) {
         Luminumbra::Client::App::RefreshInputOwnership(context.window());
         router.Key(GLFW_KEY_B, action, false, false);
-        return luminumbra::game::FarmDropSeedPressed(action != GLFW_RELEASE,
-                                                     router.GameplayAllowed(),
-                                                     router.GameplayKeyAllowed(GLFW_KEY_B),
-                                                     edge);
+        // Only an allowed release followed by an allowed press counts, as for every held key.
+        const bool down = action != GLFW_RELEASE;
+        const bool allowed = router.GameplayAllowed() && router.GameplayKeyAllowed(GLFW_KEY_B);
+        const bool pressed = allowed && was_allowed && down && !was_down;
+        was_down = down;
+        was_allowed = allowed;
+        return pressed;
     }
 
     HiddenGlContext context;
@@ -175,7 +178,8 @@ protected:
     Luminumbra::Client::App::ClientAppContext app;
     Luminumbra::Client::App::UiInputRouter router;
     Luminumbra::Client::App::InputCallbackBindings bindings;
-    luminumbra::game::FarmDropSeedEdge edge;
+    bool was_down = false;
+    bool was_allowed = false;
 };
 
 TEST_F(HudKeyboardTest, DefaultFocusAllowsOneSeedDropPerPressAndTypingBlocksDrops) {
@@ -292,6 +296,7 @@ TEST(UiPageLoadTest, EveryShippedDocumentLoadsWithAPopulatedBody) {
         {"world_creation.rml", "world_creation", false},
         {"world_selection.rml", "world_selection", false},
         {"play_together.rml", "play_together", false},
+        {"container.rml", "container", false},
         {"hud.rml", "hud", true},
         {"hud_layout.rml", "hud_layout", false},
         {"pause.rml", "pause", true},
@@ -339,6 +344,69 @@ bool Shown(Rml::ElementDocument* page, const char* id) {
     return element && !element->IsClassSet("hidden");
 }
 } // namespace
+
+TEST_F(HudKeyboardTest, AContainerTakesTheInputAndEscapeGivesItBack) {
+    EXPECT_FALSE(SampleDrop(GLFW_RELEASE));
+    Luminumbra::Client::App::SetContainerOpen(context.window(), 3);
+    ui->Update();
+    ASSERT_NE(FindDocumentByBodyId(ui->GetContext(), "container"), nullptr);
+    EXPECT_FALSE(router.GameplayAllowed());
+    EXPECT_FALSE(app.hud.paused) << "the world goes on";
+    EXPECT_FALSE(SampleDrop(GLFW_PRESS));
+
+    Luminumbra::Client::App::key_callback(context.window(), GLFW_KEY_ESCAPE, 0, GLFW_PRESS, 0);
+    ui->Update();
+    EXPECT_EQ(app.hud.containerOpen, 0u);
+    EXPECT_FALSE(app.hud.paused);
+    EXPECT_NE(ui->GetContext()->GetDocument("hud"), nullptr);
+    EXPECT_FALSE(SampleDrop(GLFW_RELEASE));
+    EXPECT_TRUE(SampleDrop(GLFW_PRESS));
+}
+
+TEST(ContainerPageTest, ShowsTheContentsAndItsButtonsSayWhichPlaceWasMeant) {
+    HiddenGlContext context;
+    if (!context.ready()) {
+        GTEST_SKIP() << context.error();
+    }
+    Luminumbra::Client::Rml_UIManager ui(SourceRoot().string() + "/");
+    ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
+    namespace UI = Luminumbra::Client::UI;
+    std::vector<std::string> clicks;
+    for (const char* name : {"container.take", "container.store", "container.close"})
+        (void)ui.Actions().Set(UI::ActionKey<UI::ButtonCallback>{name},
+                               [&clicks, name](const UI::ButtonEvent& event) {
+                                   clicks.push_back(std::string(name) + ":" + event.value);
+                               });
+    ui.Init(context.window(), nullptr);
+    ui.RequestLoadDocument("container.rml");
+    ui.Update();
+    auto* page = FindDocumentByBodyId(ui.GetContext(), "container");
+    ASSERT_NE(page, nullptr);
+
+    UI::ContainerView view;
+    view.title = "Chest";
+    view.rows = {{}, {"<b>Log</b>", 2, 7, true}, {"Stone", 1, 8, false}};
+    view.held = "Your hand is empty.";
+    UI::DrawContainer(*page, view);
+    EXPECT_TRUE(Shown(page, "container_slot_1"));
+    EXPECT_FALSE(Shown(page, "container_slot_3"));
+    Rml::ElementList bold;
+    page->GetElementById("container_slot_1_name")->GetElementsByTagName(bold, "b");
+    EXPECT_TRUE(bold.empty()) << "names stay text";
+    EXPECT_FALSE(page->GetElementById("container_slot_1_take")->HasAttribute("disabled"));
+    EXPECT_TRUE(page->GetElementById("container_slot_2_take")->HasAttribute("disabled"));
+    EXPECT_TRUE(page->GetElementById("container_store")->HasAttribute("disabled"));
+
+    page->GetElementById("container_slot_1_take")->Click();
+    page->GetElementById("container_slot_2_take")->Click();
+    view.can_store = true;
+    UI::DrawContainer(*page, view);
+    page->GetElementById("container_store")->Click();
+    page->GetElementById("container_close")->Click();
+    EXPECT_EQ(
+        clicks,
+        (std::vector<std::string>{"container.take:1", "container.store:", "container.close:"}));
+}
 
 TEST(PlayTogetherPageTest, ShowsWhatIsHappeningAndKeepsNamesAsText) {
     HiddenGlContext context;

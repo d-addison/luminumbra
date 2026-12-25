@@ -55,7 +55,11 @@ void HandleUiBack(GLFWwindow* window) {
     } else if (owner == InputOwner::FreeCamera) {
         SetFreeCamera(window, false);
     } else if (owner == InputOwner::RmlUi) {
-        if ((!ui || !ui->Back()) && b.app->hud.paused)
+        if (ui && ui->Back())
+            return;
+        if (b.app->hud.containerOpen != 0)
+            SetContainerOpen(window, 0);
+        else if (b.app->hud.paused)
             SetGamePaused(window, false);
     }
 }
@@ -150,7 +154,7 @@ void RefreshInputOwnership(GLFWwindow* window) {
                                   b.developerConsole->Widgets().HasInteractivePanel("ui.debugger");
     ownership.interactive_panel = ownership.interactive_panel || ViewportPickingAllowed(b);
     ownership.rml_debugger = ui_enabled && ui && ui->DeveloperDebuggerVisible();
-    ownership.modal_menu = app.hud.paused;
+    ownership.modal_menu = app.hud.paused || app.hud.containerOpen != 0;
     ownership.free_camera = b.in_world && app.hud.freeCamera.active();
     ownership.rml_interaction = ownership.rml_debugger || (ui && ui->HasInputInteraction());
     ownership.rml_text_input = ui && ui->HasTextInputFocus();
@@ -480,8 +484,17 @@ void SetGamePaused(GLFWwindow* window, bool paused) {
     ClientAppContext& app = *bindings.app;
     Luminumbra::Client::Rml_UIManager* uiManager = bindings.uiManager->get();
     app.hud.paused = paused;
+    app.hud.containerOpen = 0;
     if (uiManager)
         uiManager->RequestLoadDocument(paused ? "pause.rml" : "hud.rml");
+    RefreshInputOwnership(window);
+}
+
+void SetContainerOpen(GLFWwindow* window, std::uint32_t container) {
+    InputCallbackBindings& bindings = CallbackBindings(window);
+    bindings.app->hud.containerOpen = container;
+    if (auto* ui = bindings.uiManager->get())
+        ui->RequestLoadDocument(container != 0 ? "container.rml" : "hud.rml");
     RefreshInputOwnership(window);
 }
 
