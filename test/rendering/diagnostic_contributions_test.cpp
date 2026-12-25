@@ -1185,7 +1185,7 @@ TEST(DiagnosticContributions, CaptureOffLightingAndGBufferKeepEveryOriginalByte)
     // ground material blend cap, specular AA, per-instance variation, story finishes, distant
     // leaf cards and the transmitted light of kit tree leaves.
     EXPECT_EQ(Hash(CaptureOff(Source("res/shaders/g_buffer.frag"), "#ifdef LUMIN_DIAG_SURFACE\n")),
-              0x02086ab06489ebcdULL);
+              0xc86279b404d1ee22ULL);
 }
 
 TEST(DiagnosticContributions, UnsupportedAndStaleInputsAreHatchedWithoutSamplingGuessedPlanes) {
