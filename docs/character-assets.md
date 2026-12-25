@@ -411,7 +411,7 @@ pictures.
   ahead of the root (Lowhead 100, Dipsnout 90) and the standing body is `body_height_mm`
   tall (Lowhead 1620, Dipsnout 1850). A race whose model differs changes its row in
   `races.json`, not the model.
-- **View only, per race**: `stance_eye_mm` lists the eye height standing, crouching and
+- **View and action ray, per race**: `stance_eye_mm` lists the eye height standing, crouching and
   prone (Lowhead 1500, 958, 337; absent means the standing eye minus what the capsule has
   sunk) and `view_forward_by_pitch` lists `[pitch in degrees, millimetres]`, level first and
   equal to `view_forward_mm`, so the eye comes forward as the view tips down and stays out
@@ -420,11 +420,18 @@ pictures.
   (Lowhead 100, 533, 346) and the pitch list adds what it adds to its level entry on top.
   `wall_reach_mm` is how far ahead of the body centre the wall probe of the `wall_pull` clip
   reaches by stance (Lowhead 700, 900, 650, past the snout of the clip: 0.774 m crouch
-  walking, 0.516 crawling), at two thirds of the stance's eye height. These move the camera
-  and the probe only. The action ray starts at the body's eye
-  without that offset, so the view's centre line and the ray part by the offset times the
-  sine of the pitch: 0 level, 85 mm at 45 degrees, 370 mm straight down standing, and
-  800 mm straight down crouched, where the eye is further forward. The walk and run eye
+  walking, 0.516 crawling), at two thirds of the stance's eye height. The camera follows
+  them smoothed. The action ray does not: the host, the player and every guest start it at the
+  same settled point, worked out in whole millimetres from the race, the stance and the pitch
+  (`SettleEye` in `game/SettledEye.h`): the body's position at the stance's eye height, moved
+  ahead by the stance's forward offset plus the pitch curve. What the player aims at on screen is
+  what the ray reaches. The point is swept as a small sphere from the body axis, so it stops
+  before a wall and never lies inside or behind one; where the cover cannot be read it stays on
+  the axis. The reach is measured from that point and, so that leaning or looking down gains
+  nothing, also from the axis point at the stance's eye height with only the stance's level
+  forward added to the limit. All machines must read the same `races.json`: its digest
+  (`RaceBodies::Digest`) is part of the runtime checkpoint fingerprint, and a peer with another
+  table is refused with both digests named. Walk and run eye
   heights of a clip (Lowhead 1411 and 1350) are not read: the camera holds the standing eye
   and the hidden head moves under it.
 - **Head ranges**: the `player` role's `head_hidden` lists the head's triangles, in whole

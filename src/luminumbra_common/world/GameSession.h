@@ -813,6 +813,15 @@ public:
     // RockField::shapes_digest of the open world, or 0 without kit rocks. Peers compare it
     // when they join.
     [[nodiscard]] std::uint64_t RockKitDigest() const;
+    // A hash of the game data tables that every peer of one world must share, such as the race
+    // bodies (RaceBodies::Digest); 0 without any. It is part of the runtime checkpoint
+    // configuration, so that peers with other tables refuse each other with a reason.
+    void SetGameTablesDigest(std::uint64_t digest) {
+        m_gameTablesDigest = digest;
+    }
+    [[nodiscard]] std::uint64_t GameTablesDigest() const {
+        return m_gameTablesDigest;
+    }
 
     // Container definition and item tables. A save that carries container state refuses to load
     // without them, and a save validates its containers against them when set. Install before
@@ -1743,6 +1752,7 @@ private:
     std::shared_ptr<const Containers::ContainerTables> m_containerTables;
     RockFieldSource m_rockFieldSource;
     bool m_rockKitRequired = false;
+    std::uint64_t m_gameTablesDigest = 0;
     // Living-world substrate fields (lazily created when a participant first opts in, so a world
     // with none stays byte-identical). Anchored at the spawn point with a fixed grid extent.
     std::unique_ptr<luminumbra::foliage::SoilGrid> m_soilGrid;

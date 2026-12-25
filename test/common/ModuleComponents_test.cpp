@@ -588,6 +588,53 @@ struct Peer {
     }
 };
 
+// Red: two machines with other game tables (the race bodies) have the same fingerprint, so a
+// guest joins a host whose eye heights, and so whose action ray, it computes differently; or the
+// refusal says nothing of why. Green: the tables are part of the fingerprint and the refusal
+// names them, with the components when those differ too.
+TEST_F(ModuleComponentTest, PeersWithAnotherGameTableRefuseEachOtherByName) {
+    auto host = Session(false);
+    const auto bare = RuntimeCheckpoint::Fingerprint(*host);
+    host->SetGameTablesDigest(0x1234abcdull);
+    const auto with_table = RuntimeCheckpoint::Fingerprint(*host);
+    EXPECT_NE(with_table, bare);
+
+    auto same = Session(false);
+    same->SetGameTablesDigest(0x1234abcdull);
+    EXPECT_EQ(RuntimeCheckpoint::Fingerprint(*same), with_table);
+    auto other = Session(false);
+    other->SetGameTablesDigest(0xfeedull);
+    EXPECT_NE(RuntimeCheckpoint::Fingerprint(*other), with_table);
+
+    RuntimeCheckpointReport report;
+    std::string bytes;
+    auto frozen = RuntimeCheckpoint::Capture(*host, report);
+    ASSERT_TRUE(frozen) << report.error;
+    ASSERT_TRUE(frozen->Encode(bytes, report)) << report.error;
+    const std::string differ = "Game data tables differ (the race bodies in "
+                               "data/common/game/races.json): ";
+    EXPECT_FALSE(RuntimeCheckpoint::Restore(bytes, std::move(other), m_root.path(), report));
+    EXPECT_EQ(report.error, differ + "000000001234abcd in the checkpoint and 000000000000feed here");
+    EXPECT_FALSE(RuntimeCheckpoint::Restore(bytes, Session(false), m_root.path(), report));
+    EXPECT_EQ(report.error, differ + "000000001234abcd in the checkpoint and none here");
+
+    // A table on this side only, and the components differing as well.
+    Values warmth{{7, "warm"}};
+    auto bare_host = Session(false);
+    ASSERT_EQ(bare_host->RegisterModule("camp", Module({Codec(warmth, "camp.warmth")})),
+              SessionModuleResult::Ok);
+    auto bare_frozen = RuntimeCheckpoint::Capture(*bare_host, report);
+    ASSERT_TRUE(bare_frozen) << report.error;
+    ASSERT_TRUE(bare_frozen->Encode(bytes, report)) << report.error;
+    auto receiver = Session(false);
+    receiver->SetGameTablesDigest(0xfeedull);
+    EXPECT_FALSE(RuntimeCheckpoint::Restore(bytes, std::move(receiver), m_root.path(), report));
+    EXPECT_EQ(report.error,
+              "Checkpoint components differ: 'camp.warmth' (version 1, required) is not "
+              "registered here; " +
+                  differ + "none in the checkpoint and 000000000000feed here");
+}
+
 TEST(ComponentReplicationTest, ClientsAndLateJoinersReachTheServerState) {
     Values warmth;
     Values notes{{1, "private"}};

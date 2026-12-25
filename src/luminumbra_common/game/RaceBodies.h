@@ -4,8 +4,9 @@
 // race is data and a missing entry is the body every player had before races existed.
 //
 // Two groups, with different reach:
-//  - View (eye height, how far forward of the body centre the eye sits) only moves the
-//    camera and the drawn eye. It is presentation and is never hashed or replicated.
+//  - View (eye height, how far forward of the body centre the eye sits) moves the camera and
+//    the drawn eye. It also decides where an action ray starts, see SettledEye.h, so every
+//    machine of a session has to read the same table (RaceBodies::Digest).
 //  - Build (stance heights, stride, gait speeds) feeds the simulated body through
 //    CompileRaceBiped. Peers must compile the same values, so changing one of these in the
 //    shipped table is an authority change.
@@ -65,11 +66,11 @@ struct RaceBody {
 // millimetres: the stance's own offset plus what the pitch list adds to its level value,
 // interpolated between the listed pitches and held beyond the first and last.
 [[nodiscard]] float ViewForwardMm(const RaceBody& race, float pitch_deg, std::size_t posture = 0);
-// How far the view's centre line runs from the action ray, which starts at the body's eye
 // The same forward distance in whole millimetres from a pitch in 1/256 degree (positive looks
 // up), worked out with integers only, so that every machine reaches from the same point.
 [[nodiscard]] std::int32_t
 SettledForwardMm(const RaceBody& race, std::int32_t pitch_units, std::size_t posture = 0);
+// How far the view's centre line runs from the action ray, which starts at the body's eye
 // without the forward offset and points the same way, in millimetres.
 [[nodiscard]] float ViewRayGapMm(const RaceBody& race, float pitch_deg, std::size_t posture = 0);
 
@@ -108,6 +109,10 @@ public:
     [[nodiscard]] const std::vector<RaceBody>& races() const {
         return m_races;
     }
+    // A hash of every value of every race in table order, from the parsed values and not the
+    // text, so that spacing and notes do not matter. Two machines that read the same
+    // table give the same number, on any platform. Zero for an empty table.
+    [[nodiscard]] std::uint64_t Digest() const;
 
 private:
     std::vector<RaceBody> m_races;

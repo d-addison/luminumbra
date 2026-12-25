@@ -90,8 +90,11 @@ bool ServerWorldRunner::PrepareSession() {
     {
         // Every player's eye, and so where its actions start, comes from this table.
         std::vector<std::string> problems;
-        m_parts->players.SetRaces(
-            luminumbra::game::LoadRaceBodies(std::filesystem::path(m_config.root_path), problems));
+        auto races =
+            luminumbra::game::LoadRaceBodies(std::filesystem::path(m_config.root_path), problems);
+        // Peers with another table would drift apart, so the checkpoint fingerprint names it.
+        m_session->SetGameTablesDigest(races->Digest());
+        m_parts->players.SetRaces(std::move(races));
         for (const auto& problem : problems)
             LUMINUMBRA_CORE_ERROR("Race bodies: {}", problem);
     }

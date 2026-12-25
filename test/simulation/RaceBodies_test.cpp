@@ -7,6 +7,7 @@
 #include "luminumbra_common/animation/RigCompanion.h"
 #include "luminumbra_common/game/BipedRoster.h"
 #include "luminumbra_common/game/RaceBodies.h"
+#include "luminumbra_common/game/RuntimeCheckpoint.h"
 #include "luminumbra_server/ServerWorldRunner.h"
 
 #include <gtest/gtest.h>
@@ -24,6 +25,7 @@ namespace {
 namespace body = luminumbra::body;
 namespace game = luminumbra::game;
 namespace server = Luminumbra::Server;
+namespace world = Luminumbra::world;
 using Runner = server::ServerWorldRunner;
 
 constexpr body::BodyKey kPlayer{body::BodyKind::Avatar, 93, 1};
@@ -302,6 +304,110 @@ TEST(RaceBodies, TheHostGivesWhatWasAskedForOrTheFirstStartableRace) {
     EXPECT_EQ(locked.Admit("tall"), "") << "a race that is not selectable cannot be begun as";
     game::RaceBodies none;
     EXPECT_EQ(none.Admit("lowhead"), "");
+}
+
+// Red: a peer with another table cannot be told apart, or a harmless change of spacing or notes
+// does. Green: the digest follows every value in table order, and nothing else.
+TEST(RaceBodies, TheDigestFollowsEveryValueAndNothingElse) {
+    const auto digest = [](const std::string& text) {
+        game::RaceBodies table;
+        std::vector<std::string> errors;
+        EXPECT_TRUE(table.Parse(text, errors)) << text;
+        return table.Digest();
+    };
+    const auto two = [](const std::string& a, const std::string& b) {
+        return std::string(R"({"schema":"luminumbra.race_bodies.v1","races":{"a":)") + a +
+               R"(,"b":)" + b + "}}";
+    };
+    const std::string tall = R"({"eye_height_mm":1500,"selectable":true})";
+    const std::string small = R"({"eye_height_mm":1620,"stride_mm":3000})";
+    const auto base = digest(two(tall, small));
+    EXPECT_NE(base, 0u);
+    EXPECT_EQ(digest(two(tall, small)), base);
+    EXPECT_EQ(digest(two(R"({ "selectable" : true , "eye_height_mm" : 1500, "note":"x" })", small)),
+              base)
+        << "spacing, key order and notes are not values";
+    game::RaceBodies empty;
+    EXPECT_EQ(empty.Digest(), 0u);
+
+    const std::array<std::pair<const char*, std::string>, 9> changes{{
+        {"eye", R"({"eye_height_mm":1501,"selectable":true})"},
+        {"selectable", R"({"eye_height_mm":1500})"},
+        {"forward", R"({"eye_height_mm":1500,"selectable":true,"view_forward_mm":91})"},
+        {"stance eye", R"({"eye_height_mm":1500,"selectable":true,"stance_eye_mm":[1500,900,300]})"},
+        {"stance forward",
+         R"({"eye_height_mm":1500,"selectable":true,"stance_forward_mm":[100,500,300]})"},
+        {"wall reach", R"({"eye_height_mm":1500,"selectable":true,"wall_reach_mm":[700,900,650]})"},
+        {"pitch curve",
+         R"({"eye_height_mm":1500,"selectable":true,"view_forward_by_pitch":[[0,90],[-45,120]]})"},
+        {"stride", R"({"eye_height_mm":1500,"selectable":true,"stride_mm":3000})"},
+        {"speeds", R"({"eye_height_mm":1500,"selectable":true,"speeds_mm_s":[3600,6000,1800,800]})"},
+    }};
+    for (const auto& [what, race] : changes)
+        EXPECT_NE(digest(two(race, small)), base) << what;
+    EXPECT_NE(digest(two(small, tall)), base) << "the order of the races is a value";
+    EXPECT_NE(digest(std::string(R"({"schema":"luminumbra.race_bodies.v1","races":{"c":)") + tall +
+                     R"(,"b":)" + small + "}}"),
+              base)
+        << "so is a race's id";
+    EXPECT_NE(digest(std::string(R"({"schema":"luminumbra.race_bodies.v1","races":{"a":)") + tall +
+                     "}}"),
+              base)
+        << "and a missing race";
+}
+
+// Red: a server never tells its session which race table it read, so every machine has the same
+// fingerprint whatever its table. Green: a booted world carries the digest of its own table, and
+// its join fingerprint follows it.
+TEST(RaceBodies, ABootedWorldFingerprintsItsOwnRaceTable) {
+    const auto booted = [&](const std::string& table, std::uint64_t& digest) {
+        Luminumbra::TestSupport::HeadlessRoot root;
+        if (!table.empty()) {
+            const auto path = root.path() / game::kRaceBodiesPath;
+            std::filesystem::create_directories(path.parent_path());
+            std::ofstream(path) << table;
+        }
+        // Only a world that hosts a session reads the table: the tables of the two sides of a
+        // session are what has to match.
+        server::ServerWorldRunnerConfig config;
+        config.root_path = root.root_string();
+        config.seed = "1337";
+        config.surface_radius = config.collision_radius = 1;
+        config.test_streaming_radius_cap = 2;
+        config.finite_hydrology = false;
+        config.autosave_interval_ticks = 0;
+        Luminumbra::Net::SessionJoinLimits limits;
+        limits.players = 2;
+        limits.reserve_ticks = 100000;
+        config.session_host = limits;
+        Runner runner(std::move(config));
+        EXPECT_TRUE(runner.Boot()) << runner.GetBootError();
+        if (!runner.Session())
+            return std::uint64_t{0};
+        digest = runner.Session()->GameTablesDigest();
+        // What a joining or hosting world sends: the same call as at the end of its boot.
+        return world::RuntimeCheckpoint::Fingerprint(*runner.Session());
+    };
+    const std::string first =
+        Doc(R"({"eye_height_mm":1500,"selectable":true})");
+    const std::string second =
+        Doc(R"({"eye_height_mm":1620,"selectable":true})");
+    std::uint64_t none = 1, a = 0, b = 0, again = 0;
+    const auto bare = booted("", none);
+    const auto one = booted(first, a);
+    const auto two = booted(second, b);
+    const auto repeat = booted(first, again);
+    EXPECT_EQ(none, 0u);
+    game::RaceBodies table;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(table.Parse(first, errors));
+    EXPECT_EQ(a, table.Digest());
+    EXPECT_NE(a, b);
+    EXPECT_EQ(again, a);
+    EXPECT_NE(one, 0u);
+    EXPECT_EQ(one, repeat);
+    EXPECT_NE(one, two) << "another table is another fingerprint";
+    EXPECT_NE(one, bare);
 }
 
 TEST(RaceBodies, ALoadedTableIsNeverNullAndNamesItsProblems) {

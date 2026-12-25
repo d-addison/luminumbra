@@ -318,6 +318,50 @@ bool RaceBodies::Has(std::string_view id) const {
     return std::ranges::find(m_races, id, &RaceBody::id) != m_races.end();
 }
 
+std::uint64_t RaceBodies::Digest() const {
+    if (m_races.empty())
+        return 0;
+    // FNV-1a over fixed-width little-endian values; text is hashed with its length.
+    std::uint64_t hash = 0xcbf29ce484222325ull;
+    const auto byte = [&](std::uint8_t value) {
+        hash = (hash ^ value) * 0x100000001b3ull;
+    };
+    const auto number = [&](std::int64_t value) {
+        for (int shift = 0; shift < 64; shift += 8)
+            byte(static_cast<std::uint8_t>(static_cast<std::uint64_t>(value) >> shift));
+    };
+    const auto text = [&](const std::string& value) {
+        number(static_cast<std::int64_t>(value.size()));
+        for (const char c : value)
+            byte(static_cast<std::uint8_t>(c));
+    };
+    number(static_cast<std::int64_t>(m_races.size()));
+    for (const auto& race : m_races) {
+        text(race.id);
+        number(race.eye_height_mm);
+        number(race.view_forward_mm);
+        for (const auto value : race.stance_eye_mm)
+            number(value);
+        for (const auto value : race.stance_forward_mm)
+            number(value);
+        for (const auto value : race.wall_reach_mm)
+            number(value);
+        number(static_cast<std::int64_t>(race.view_forward_by_pitch.size()));
+        for (const auto& entry : race.view_forward_by_pitch) {
+            number(entry.pitch_deg);
+            number(entry.forward_mm);
+        }
+        number(race.body_height_mm);
+        for (const auto value : race.stance_heights_mm)
+            number(value);
+        number(race.stride_mm);
+        for (const auto value : race.speeds_mm_s)
+            number(value);
+        byte(race.selectable ? 1 : 0);
+    }
+    return hash == 0 ? 1 : hash;
+}
+
 std::vector<std::string> RaceBodies::Startable() const {
     std::vector<std::string> ids;
     for (const auto& race : m_races)
