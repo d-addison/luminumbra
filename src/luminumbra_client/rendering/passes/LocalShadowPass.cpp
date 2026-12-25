@@ -14,6 +14,7 @@ TerrainSubmitStats LocalShadowPass::execute(RenderResourceRegistry& registry,
                                             const LocalShadowInput& input,
                                             const Rhi::RasterState& caller) {
     LUMIN_PROFILE_ZONE_N("GL LocalShadowPass.execute");
+    PassGl::ScopedDebugGroup group("local_shadow");
     m_ready = false;
     TerrainSubmitStats stats;
     if (!input.light || !input.submit_terrain || !sun.shader() || !sun.shader()->IsValid())
