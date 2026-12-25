@@ -86,6 +86,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <source_location>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -7444,6 +7445,13 @@ void ExpectLedgerEntry(Luminumbra::Rendering::RenderResourceRegistry& registry,
     EXPECT_EQ(w, static_cast<GLint>(width));
     EXPECT_EQ(h, static_cast<GLint>(height));
 }
+
+void ExpectValid(const Luminumbra::Rendering::RenderResourceRegistry& registry,
+                 const auto handle,
+                 bool valid,
+                 const std::source_location caller = std::source_location::current()) {
+    EXPECT_EQ(registry.valid(handle), valid) << "line " << caller.line();
+}
 } // namespace
 
 TEST(RhiMigration, DescriptorRoundTrip) {
@@ -7539,11 +7547,11 @@ TEST(RhiMigration, DescriptorRoundTrip) {
     EXPECT_FALSE(registry.replace_targets(mismatched));
     EXPECT_FALSE(registry.resize_texture("color", 13, 9));
     EXPECT_EQ(registry.history_storage(), original);
-    EXPECT_TRUE(registry.valid(color));
-    EXPECT_TRUE(registry.valid(depth));
-    EXPECT_TRUE(registry.valid(stencil));
-    EXPECT_TRUE(registry.valid(target));
-    EXPECT_TRUE(registry.valid(dependent));
+    ExpectValid(registry, color, true);
+    ExpectValid(registry, depth, true);
+    ExpectValid(registry, stencil, true);
+    ExpectValid(registry, target, true);
+    ExpectValid(registry, dependent, true);
 
     const std::string vertex = R"(#version 450 core
 void main() {
@@ -7604,11 +7612,11 @@ void main() {
     };
     ASSERT_NO_FATAL_FAILURE(check(7, 5, "retained"));
     ASSERT_TRUE(registry.replace_targets(resize));
-    EXPECT_FALSE(registry.valid(color));
-    EXPECT_FALSE(registry.valid(depth));
-    EXPECT_FALSE(registry.valid(stencil));
-    EXPECT_FALSE(registry.valid(target));
-    EXPECT_FALSE(registry.valid(dependent));
+    ExpectValid(registry, color, false);
+    ExpectValid(registry, depth, false);
+    ExpectValid(registry, stencil, false);
+    ExpectValid(registry, target, false);
+    ExpectValid(registry, dependent, false);
     EXPECT_EQ(registry.history_storage().allocations, original.allocations + 1);
     // History is invalidated on resize. Populate new storage with the same known inputs.
     clear();
