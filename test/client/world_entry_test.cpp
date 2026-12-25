@@ -172,18 +172,26 @@ constexpr bool TimelapseWaterFollowsTheCamera() {
 }
 static_assert(TimelapseWaterFollowsTheCamera());
 
-constexpr bool ProfileFlyReportsTheHill() {
-    Luminumbra::Client::ProfileFlyGround ground;
-    ground.observe(11.4, 5.0);
-    const bool above = !ground.is_underground() && ground.underground == 0;
-    ground.observe(11.4, 21.4);
-    const bool below = ground.is_underground();
-    ground.observe(11.4, 15.4);
-    ground.observe(11.4, 11.4);
-    return above && below && !ground.is_underground() && ground.underground == 2 &&
-           ground.deepest == 10.0;
+TEST(ProfileFly, ReportsWhenTheCameraWasInsideAHill) {
+    Luminumbra::Client::ProfileFlyPath path;
+    path.start(1.0);
+    // 100 frames per second along x at a fixed height of 10 m.
+    for (int frame = 0; frame <= 100; ++frame)
+        path.record(frame * 0.01, static_cast<float>(frame), 10.0f, 0.0f);
+    EXPECT_GT(path.samples(), 10u);
+    EXPECT_LT(path.samples(), 25u);
+    const auto hills = path.underground([](float x, float) {
+        if (x > 85.0f)
+            return 11.0f;
+        return x > 20.0f && x < 50.0f ? 10.0f + (x > 30.0f && x < 40.0f ? 9.0f : 2.0f) : 4.0f;
+    });
+    ASSERT_EQ(hills.size(), 2u);
+    EXPECT_NEAR(hills[0].begin, 0.25, 0.06);
+    EXPECT_NEAR(hills[0].end, 0.45, 0.06);
+    EXPECT_FLOAT_EQ(hills[0].deepest, 9.0f);
+    EXPECT_FLOAT_EQ(hills[1].deepest, 1.0f);
+    EXPECT_TRUE(path.underground([](float, float) { return 10.0f; }).empty());
 }
-static_assert(ProfileFlyReportsTheHill());
 
 constexpr bool PresentationStepsReportFarLand() {
     using Luminumbra::Client::DescribeWorldPresentation;

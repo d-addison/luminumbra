@@ -339,7 +339,7 @@ struct ProfileFlyState {
     bool completed = false;   // elapsed passed the requested duration
     double elapsed = 0.0;     // seconds since start at the last driven frame
     std::uint64_t frames = 0; // frames attributed inside the window
-    ProfileFlyGround ground;
+    ProfileFlyPath path;
     std::uint64_t slow_frames = 0; // SLOWFRAME records logged inside the window
 };
 

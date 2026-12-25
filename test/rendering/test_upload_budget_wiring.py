@@ -197,10 +197,13 @@ class UploadBudgetWiring(unittest.TestCase):
                         loop.index("_wallMs > 12.0"))
         self.assertIn("render-split: {}", loop)
         self.assertIn("World presentation timeout: missing={} waited={:.1f}s frames={}", self.main)
-        # Each flight frame records whether the fixed-height camera went into a hill.
-        self.assertLess(loop.index("g_app.profileFly.ground.observe("),
-                        loop.index("_wallMs > 12.0"))
-        self.assertIn("  profile-fly-ground: camera_y={:.2f} ground_y={:.2f} underground={}", loop)
+        # A height lookup can bake erosion, so the flight records positions only and looks
+        # the ground up after its last frame.
+        self.assertIn("g_app.profileFly.path.record(", loop)
+        flight = loop.index("g_app.profileFly.path.record(")
+        self.assertNotIn("GetTerrainHeightAt", loop[flight - 200:flight + 300])
+        self.assertLess(loop.index("PROFILEFLY end frames="),
+                        loop.index("g_app.profileFly.path.underground("))
         self.assertLess(loop.index("far-prepare: tiles="), loop.index("far-session: generation="))
         self.assertIn("Entry readiness: stream_observations=", preload)
         self.assertIn("streaming.frames_observed", preload)

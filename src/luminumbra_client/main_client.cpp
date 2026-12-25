@@ -7602,6 +7602,7 @@ int main(int argc, char* argv[]) {
                     if (!g_app.profileFly.initialized) {
                         g_app.profileFly.start = glfwGetTime();
                         g_app.profileFly.initialized = true;
+                        g_app.profileFly.path.start(g_app.capture.profile_fly_seconds);
                         LUMINUMBRA_CORE_INFO("PROFILEFLY start seconds={:.3f}",
                                              g_app.capture.profile_fly_seconds);
                     }
@@ -9879,11 +9880,11 @@ int main(int argc, char* argv[]) {
             const auto cpu_steps = renderPipeline.take_frame_cpu_steps();
             if (profile_fly_frame)
                 ++g_app.profileFly.frames;
-            // One height lookup, during the flight only.
-            if (profile_fly_frame && g_camera && gameSession && gameSession->GetWorldSystem())
-                g_app.profileFly.ground.observe(g_camera->Position.y,
-                                                gameSession->GetWorldSystem()->GetTerrainHeightAt(
-                                                    g_camera->Position.x, g_camera->Position.z));
+            if (profile_fly_frame && g_camera)
+                g_app.profileFly.path.record(g_app.profileFly.elapsed,
+                                             g_camera->Position.x,
+                                             g_camera->Position.y,
+                                             g_camera->Position.z);
             if (_wallMs > 12.0 && (profile_fly_frame || g_app.telemetry.slowFrameCount++ < 400)) {
                 const auto slow_far = renderPipeline.far_world_reporting_state();
                 const double _other =
@@ -10064,12 +10065,6 @@ int main(int argc, char* argv[]) {
                     LUMINUMBRA_CORE_WARN("  profile-fly: t={:.3f} frame={}",
                                          g_app.profileFly.elapsed,
                                          g_app.profileFly.frames);
-                    const auto& ground = g_app.profileFly.ground;
-                    LUMINUMBRA_CORE_WARN(
-                        "  profile-fly-ground: camera_y={:.2f} ground_y={:.2f} underground={}",
-                        ground.camera_y,
-                        ground.ground_y,
-                        ground.is_underground() ? 1 : 0);
                 }
             }
         }
@@ -10938,9 +10933,21 @@ int main(int argc, char* argv[]) {
                              g_app.profileFly.slow_frames,
                              g_app.profileFly.elapsed,
                              g_app.profileFly.completed ? 1 : 0);
-        LUMINUMBRA_CORE_INFO("PROFILEFLY ground underground_frames={} deepest={:.2f}",
-                             g_app.profileFly.ground.underground,
-                             g_app.profileFly.ground.deepest);
+        if (gameSession && gameSession->GetWorldSystem()) {
+            const auto* world = gameSession->GetWorldSystem();
+            const auto hills = g_app.profileFly.path.underground(
+                [&](float x, float z) { return world->GetTerrainHeightAt(x, z); });
+            LUMINUMBRA_CORE_INFO("PROFILEFLY ground samples={} underground_spans={}",
+                                 g_app.profileFly.path.samples(),
+                                 hills.size());
+            for (const auto& hill : hills)
+                LUMINUMBRA_CORE_INFO("PROFILEFLY underground from={:.2f} to={:.2f} deepest={:.2f}",
+                                     hill.begin,
+                                     hill.end,
+                                     hill.deepest);
+        } else {
+            LUMINUMBRA_CORE_INFO("PROFILEFLY ground unknown");
+        }
     }
     if (!frame_recorder.finish()) {
         LUMINUMBRA_CORE_ERROR("Frame attribution CSV finalization failed");
