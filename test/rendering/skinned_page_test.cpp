@@ -162,7 +162,8 @@ TEST_F(SkinnedPageGpu, UsesATextureLargerThanTheSharedArray) {
     EXPECT_EQ(first_texel(name(pages.view(1)->maps[0]), 0), red);
     settle(1, 1000);
     ASSERT_EQ(pages.view(1)->side, 1024u);
-    for (const auto& [map, want, side] : {std::tuple{0, red, 1024}, {1, up, 1024}, {2, rough, 512}}) {
+    for (const auto& [map, want, side] :
+         {std::tuple{0, red, 1024}, {1, up, 1024}, {2, rough, 512}}) {
         const auto texture = name(pages.view(1)->maps[static_cast<std::size_t>(map)]);
         GLint width = 0;
         glGetTextureLevelParameteriv(texture, 0, GL_TEXTURE_WIDTH, &width);

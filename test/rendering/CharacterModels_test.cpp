@@ -120,6 +120,24 @@ TEST(CharacterPack, ParsesAndResolvesMissingRolesToTheNextOne) {
     EXPECT_EQ(pack.Resolve(CharacterRole::Villager)->albedo, "a/c.ltex");
 }
 
+TEST(CharacterPack, ReadsTheThreeTextures) {
+    CharacterPack pack;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(ParseCharacterPack(
+        R"({"schema":"luminumbra.character_pack.v1","race":"x","roles":{"player":{"kit":"k",
+            "albedo":"a.ktx2","normal":"n.ktx2","orm":"o.ktx2"}}})",
+        pack,
+        errors));
+    EXPECT_EQ(pack.Entry(CharacterRole::Player).normal, "n.ktx2");
+    EXPECT_EQ(pack.Entry(CharacterRole::Player).orm, "o.ktx2");
+    EXPECT_FALSE(ParseCharacterPack(
+        R"({"schema":"luminumbra.character_pack.v1","race":"x","roles":{"player":{"kit":"k",
+            "orm":"o.ktx2"}}})",
+        pack,
+        errors))
+        << "a surface map without a colour map";
+}
+
 TEST(CharacterPack, RefusesWhatItCannotUse) {
     const auto refused = [](const std::string& text) {
         CharacterPack pack;
@@ -389,14 +407,16 @@ TEST(OwnBodyTest, TheModelNeverChangesWhetherThePlayerIsAiming) {
             host->third_person = third;
             const auto dressed = body.Dress(figure, host, motion, 0.1f);
             ASSERT_NE(dressed, nullptr);
-            EXPECT_EQ(dressed->aiming_down_sights, aiming) << "aiming " << aiming << " third " << third;
+            EXPECT_EQ(dressed->aiming_down_sights, aiming)
+                << "aiming " << aiming << " third " << third;
             EXPECT_EQ(dressed->third_person, third);
             EXPECT_EQ(dressed->eye_mm, host->eye_mm);
             EXPECT_EQ(dressed->camera_mm, host->camera_mm);
         }
     }
-    EXPECT_EQ(body.Dress(nullptr, std::make_shared<Luminumbra::Rendering::BodyViewFrame>(), motion, 0.1f),
-              nullptr)
+    EXPECT_EQ(
+        body.Dress(nullptr, std::make_shared<Luminumbra::Rendering::BodyViewFrame>(), motion, 0.1f),
+        nullptr)
         << "without a model nothing replaces the host's own view";
 }
 

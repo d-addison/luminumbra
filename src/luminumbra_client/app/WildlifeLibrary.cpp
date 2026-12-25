@@ -95,7 +95,8 @@ private:
 
 WildlifeModel ReadModel(Reader& read, const std::string& id, const Json& row) {
     const std::string where = "model '" + id + "'";
-    if (!read.Object(row, where, {"mesh", "idle_clip", "walk_clip", "albedo", "normal", "orm", "gait"}))
+    if (!read.Object(
+            row, where, {"mesh", "idle_clip", "walk_clip", "albedo", "normal", "orm", "gait"}))
         return {};
     return {id,
             read.Path(row, where, "mesh"),

@@ -57,8 +57,8 @@ StaticTexture SceneTextures::read_skinned_plate(const std::filesystem::path& pat
         auto& mip = texture.mips.emplace_back();
         mip.width = std::max(1u, image.width >> level);
         mip.height = std::max(1u, image.height >> level);
-        const auto next = from + static_cast<std::ptrdiff_t>(std::size_t{4} * mip.width *
-                                                              mip.height);
+        const auto next =
+            from + static_cast<std::ptrdiff_t>(std::size_t{4} * mip.width * mip.height);
         mip.rgba8.assign(from, next);
         from = next;
     }
@@ -70,8 +70,8 @@ std::array<std::future<StaticTexture>, 3>
 SceneTextures::read_skinned_maps(const SkinnedTextureFiles& files) {
     const auto* device = PassResources::current();
     const bool blocks = device && device->block_compression();
-    auto support = device ? Kit::TextureSupport{.bc5 = blocks, .bc7 = blocks}
-                          : Gl::KitTextureSupport();
+    auto support =
+        device ? Kit::TextureSupport{.bc5 = blocks, .bc7 = blocks} : Gl::KitTextureSupport();
     support.bc1 = false; // Colour keeps the quality of the file.
     std::array<std::future<StaticTexture>, 3> maps;
     const std::array paths{&files.albedo, &files.normal, &files.surface};
@@ -101,11 +101,11 @@ SceneTextures::read_skinned_maps(const SkinnedTextureFiles& files) {
     return maps;
 }
 
-SkinnedPageStore::Maps SceneTextures::finish_skinned_maps(
-    const SkinnedTextureFiles& files,
-    std::array<std::future<StaticTexture>, 3>& pending,
-    bool shared,
-    std::string& error) {
+SkinnedPageStore::Maps
+SceneTextures::finish_skinned_maps(const SkinnedTextureFiles& files,
+                                   std::array<std::future<StaticTexture>, 3>& pending,
+                                   bool shared,
+                                   std::string& error) {
     SkinnedPageStore::Maps maps;
     const std::array paths{&files.albedo, &files.normal, &files.surface};
     for (std::size_t map = 0; map < maps.size(); ++map) {
@@ -146,15 +146,15 @@ bool SceneTextures::load_skinned_texture_sets(const std::vector<SkinnedTextureFi
             pending.push_back(read_skinned_maps(sets[i]));
         for (auto i = first; i < end; ++i) {
             const auto& files = sets[i];
-            const bool plain = files.surface.empty() && !compressed(files.albedo) &&
-                               !compressed(files.normal);
+            const bool plain =
+                files.surface.empty() && !compressed(files.albedo) && !compressed(files.normal);
             std::string error;
             auto maps = finish_skinned_maps(files, pending[i - first], plain, error);
-            const auto small = [](const StaticTexture& map) {
+            const auto plate_size = [](const StaticTexture& map) {
                 return map.mips.empty() || map.mips.front().width == kSkinnedTextureResolution;
             };
             const auto set = static_cast<u32>(i);
-            if (error.empty() && !(plain && small(maps[0]) && small(maps[1]))) {
+            if (error.empty() && !(plain && plate_size(maps[0]) && plate_size(maps[1]))) {
                 const auto reader = [files] {
                     auto again = read_skinned_maps(files);
                     std::string problem;

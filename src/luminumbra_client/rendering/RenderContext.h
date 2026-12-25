@@ -34,7 +34,7 @@ namespace Luminumbra::Rendering {
 namespace Rhi {
 class SceneTextures;
 struct GBufferSamples;
-}
+} // namespace Rhi
 class Camera;
 class RenderView;
 

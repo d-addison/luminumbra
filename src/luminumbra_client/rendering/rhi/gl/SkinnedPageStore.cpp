@@ -153,8 +153,7 @@ bool SkinnedPageStore::create(Page& page, Copy& copy, std::uint32_t side, const 
         const auto mips = levels(texture, side);
         if (mips.empty())
             continue;
-        const auto key =
-            "skinned_page" + std::to_string(page.set) + "_" + part + "_" + kMaps[map];
+        const auto key = "skinned_page" + std::to_string(page.set) + "_" + part + "_" + kMaps[map];
         const LayeredImage image{.side = mips.front().width,
                                  .levels = static_cast<u32>(mips.size()),
                                  .format = format_of(texture),
@@ -184,10 +183,8 @@ void SkinnedPageStore::release(Copy& copy) {
     copy = {};
 }
 
-std::optional<bool> SkinnedPageStore::write(const Page& page,
-                                            const Copy& copy,
-                                            Upload& at,
-                                            std::uint64_t& allowance) {
+std::optional<bool>
+SkinnedPageStore::write(const Page& page, const Copy& copy, Upload& at, std::uint64_t& allowance) {
     std::optional<Gl::TextureUnpack> unpack;
     if (copy.images[0].name)
         unpack.emplace();
@@ -257,8 +254,7 @@ void SkinnedPageStore::trim(Page& page) const {
     const auto keep = std::max(limit_.side, kSkinnedPageFloor);
     for (auto& map : page.maps) {
         const auto kept = levels(map, keep);
-        map.mips.erase(map.mips.begin(),
-                       map.mips.end() - static_cast<std::ptrdiff_t>(kept.size()));
+        map.mips.erase(map.mips.begin(), map.mips.end() - static_cast<std::ptrdiff_t>(kept.size()));
         map.mips.shrink_to_fit();
     }
 }
@@ -339,8 +335,8 @@ const SkinnedPageView* SkinnedPageStore::view(std::uint32_t set) const {
 std::uint64_t SkinnedPageStore::reserve() const {
     std::uint64_t bytes = 0;
     for (const auto& page : pages_)
-        bytes += page.demand.cost(std::max(page.demand.floor(),
-                                           std::min(page.demand.authored, limit_.side)));
+        bytes += page.demand.cost(
+            std::max(page.demand.floor(), std::min(page.demand.authored, limit_.side)));
     return std::max(std::min(bytes, limit_.budget), allocated_);
 }
 
@@ -390,9 +386,8 @@ void SkinnedPageStore::begin(const std::vector<std::uint32_t>& sides) {
         upload_ = Upload{.page = *next};
         return;
     }
-    LUMINUMBRA_CORE_ERROR("The graphics card has no room for a {0}x{0} texture of moving model {1}.",
-                          side,
-                          page.set);
+    LUMINUMBRA_CORE_ERROR(
+        "The graphics card has no room for a {0}x{0} texture of moving model {1}.", side, page.set);
     page.changed = frame_;
 }
 

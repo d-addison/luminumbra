@@ -100,7 +100,7 @@ enum class StorageFormat : u8 {
     Depth24Stencil8,
     BC7Unorm,
     BC5Unorm, // Two channels, for normal maps. The shader rebuilds the third.
-    RGBA32UI // Per-pixel identities. Sampled without filtering.
+    RGBA32UI  // Per-pixel identities. Sampled without filtering.
 };
 
 // Sixteen bytes for four by four texels.

@@ -43,7 +43,7 @@ inline constexpr std::size_t kMaxDetailLevels = 8;
 inline constexpr std::string_view kDefaultHandSocket = "grip_r";
 
 struct CharacterRoleFiles {
-    std::string kit;    // the *.body_rig.manifest.json of the published kit; empty: no entry
+    std::string kit; // the *.body_rig.manifest.json of the published kit; empty: no entry
     // Square .ktx2 or .ltex files, optional. The other two need an albedo.
     std::string albedo;
     std::string normal;

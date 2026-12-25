@@ -17,8 +17,15 @@ TOOL = ROOT / "tools" / "check_model_pack.py"
 CLIPS = ("idle", "walk", "run", "stance", "crouch_walk", "grip")
 
 
-def ltex(size: int = 256, channels: int = 4, magic: bytes = b"LTEX") -> bytes:
-    return magic + struct.pack("<HHIIB", 1, 1, size, size, channels) + b"\0" * 8
+def ltex(size: int = 256, channels: int = 4, magic: bytes = b"LTEX", mips: int = 1) -> bytes:
+    return magic + struct.pack("<HHIIB", 1, mips, size, size, channels) + b"\0" * 8
+
+
+def ktx2(size: int = 4096, mips: int | None = None, transfer: int = 1) -> bytes:
+    mips = size.bit_length() if mips is None else mips
+    head = b"\xabKTX 20\xbb\r\n\x1a\n" + struct.pack("<9I", 0, 1, size, size, 0, 0, 1, mips, 0)
+    head += struct.pack("<I", 80) + b"\0" * 28
+    return head + b"\0" * 14 + bytes([transfer]) + b"\0" * 30
 
 
 def put(directory: Path, name: str, data: bytes) -> dict:
@@ -98,12 +105,34 @@ class CheckModelPack(unittest.TestCase):
         (self.dir / "tall.body_rig.manifest.json").write_text(json.dumps(manifest))
         self.expect_error("<mesh stem>.<clip>.lanim", "kit", self.dir / "tall.body_rig.manifest.json")
 
-    def test_textures_must_be_the_size_the_game_reads(self) -> None:
+    def test_textures_must_be_what_the_game_reads(self) -> None:
         character(self.dir)
-        (self.dir / "a.ltex").write_bytes(ltex(size=2048))
-        self.expect_error("2048x2048", "character", self.dir)
-        (self.dir / "a.ltex").write_bytes(ltex(magic=b"PNG\0"))
-        self.expect_error("not an .ltex file", "character", self.dir)
+        for data, problem in (
+            (ltex(size=2048), "has 1 mip levels and needs all 12"),
+            (ltex(size=8192, mips=14), "8192x8192"),
+            (ltex(size=300, mips=9), "300x300"),
+            (ltex(channels=3), "has 3 channels"),
+            (ltex(magic=b"PNG\0"), "not a .ktx2 or .ltex file"),
+            (ktx2(transfer=2), "must end in .ktx2"),
+        ):
+            with self.subTest(problem):
+                (self.dir / "a.ltex").write_bytes(data)
+                self.expect_error(problem, "character", self.dir)
+
+    def test_large_compressed_textures_pass(self) -> None:
+        maps = {"albedo": "a.ktx2", "normal": "n.ktx2", "orm": "o.ktx2"}
+        character(self.dir, **maps)
+        (self.dir / "a.ktx2").write_bytes(ktx2(transfer=2))
+        (self.dir / "n.ktx2").write_bytes(ktx2())
+        (self.dir / "o.ktx2").write_bytes(ktx2(size=2048))
+        code, out = run("character", self.dir)
+        self.assertEqual(code, 0, out)
+        (self.dir / "n.ktx2").write_bytes(ktx2(transfer=2))
+        self.expect_error("--encode-ktx2 normal", "character", self.dir)
+        (self.dir / "n.ktx2").write_bytes(ktx2(mips=1))
+        self.expect_error("needs all 13", "character", self.dir)
+        (self.dir / "o.ktx2").unlink()
+        self.expect_error("'o.ktx2' is not there", "character", self.dir)
 
     def test_paths_cannot_leave_the_pack(self) -> None:
         character(self.dir, albedo="../a.ltex")
@@ -154,7 +183,7 @@ class CheckModelPack(unittest.TestCase):
             (self.dir / "bird.gait.json").write_text(json.dumps({"species": {"other": {}}}))
             self.expect_error("no entry for 'bird'", "creature", self.dir, "bird", "--own", entry)
             (self.dir / "bird_albedo.ltex").write_bytes(ltex(size=2048))
-            self.expect_error("2048x2048", "creature", self.dir, "bird", "--own", entry)
+            self.expect_error("needs all 12", "creature", self.dir, "bird", "--own", entry)
             own["clips"]["swim"] = "bird.fly.lanim"
             entry.write_text(json.dumps(own))
             self.expect_error("unknown clip 'swim'", "creature", self.dir, "bird", "--own", entry)

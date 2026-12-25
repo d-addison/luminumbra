@@ -131,8 +131,8 @@ bool ParseCharacterPack(std::string_view text,
             auto& files = parsed.roles[static_cast<std::size_t>(role)];
             const std::string where = "roles." + name;
             for (const auto& [field, ignored] : entry.items()) {
-                if (field != "kit" && field != "albedo" && field != "normal" &&
-                    field != "orm" && field != "head_hidden" && field != "hand")
+                if (field != "kit" && field != "albedo" && field != "normal" && field != "orm" &&
+                    field != "head_hidden" && field != "hand")
                     errors.push_back("unknown field " + where + "." + field);
             }
             ReadPath(entry, "kit", where, files.kit, errors);

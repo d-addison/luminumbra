@@ -31,7 +31,14 @@ CORE_CLIPS = ("idle", "run", "stance", "walk")
 # Chosen by speed and stance. A missing one falls back to the nearest, so it only warns.
 MOVE_CLIPS = ("crouch", "crouch_walk", "crawl", "grip", "wall_pull")
 FLIGHT_CLIPS = ("unfold", "take_off", "fly", "glide", "land", "fold")
-SKINNED_TEXTURE = 256
+# The game picks 512 to 4096 pixels by graphics preset and by size on screen, so the file holds
+# the largest size and every smaller one.
+MIN_SIDE, MAX_SIDE = 4, 4096
+# Plates of this side may come as .ltex without mip levels: the game makes them.
+PLATE_SIDE = 256
+TEXTURES = ("albedo", "normal", "orm")
+KTX2_MAGIC = b"\xabKTX 20\xbb\r\n\x1a\n"
+KTX2_TRANSFER = {1: "linear", 2: "sRGB"}
 ID = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 FILE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$")
 LTEX_MAGIC = b"LTEX"
@@ -66,19 +73,47 @@ def inside(base: Path, name: str, report: Report, what: str) -> Path | None:
     return path
 
 
-def check_texture(path: Path, report: Report, what: str) -> None:
-    """The skinned texture sets are 256 x 256, four channels, in .ltex."""
-    head = path.read_bytes()[:17]
-    if len(head) < 17 or head[:4] != LTEX_MAGIC:
-        report.error(f"{what}: {path.name} is not an .ltex file")
+def check_texture(path: Path, report: Report, what: str, kind: str) -> None:
+    """A square .ktx2 or RGBA .ltex with every mip level, as SkinnedPageStore::problem asks."""
+    data = path.read_bytes()
+    if data[:12] == KTX2_MAGIC and len(data) >= 80:
+        _format, _type, width, height, depth, layers, faces, mips = struct.unpack_from(
+            "<8I", data, 12
+        )
+        if depth or layers or faces != 1:
+            report.error(f"{what}: {path.name} is not one flat image")
+            return
+        descriptor = struct.unpack_from("<I", data, 48)[0]
+        transfer = data[descriptor + 14] if descriptor + 14 < len(data) else 0
+        wanted = 2 if kind == "albedo" else 1
+        if transfer != wanted:
+            report.error(
+                f"{what}: {path.name} is {KTX2_TRANSFER.get(transfer, 'damaged')} and must be "
+                f"{KTX2_TRANSFER[wanted]}; encode it with --encode-ktx2 "
+                f"{'color' if kind == 'albedo' else kind}"
+            )
+        suffix = ".ktx2"
+    elif data[:4] == LTEX_MAGIC and len(data) >= 17:
+        version, mips, width, height, channels = struct.unpack_from("<HHIIB", data, 4)
+        if version != 1:
+            report.error(f"{what}: {path.name} is .ltex version {version}, the game reads 1")
+            return
+        if channels != 4:
+            report.error(f"{what}: {path.name} has {channels} channels, the game reads 4")
+        suffix = ".ltex"
+    else:
+        report.error(f"{what}: {path.name} is not a .ktx2 or .ltex file")
         return
-    version, _mips, width, height, channels = struct.unpack("<HHIIB", head[4:17])
-    if version != 1:
-        report.error(f"{what}: {path.name} is .ltex version {version}, the game reads 1")
-    elif (width, height, channels) != (SKINNED_TEXTURE, SKINNED_TEXTURE, 4):
+    if path.suffix != suffix:
+        report.error(f"{what}: {path.name} holds {suffix} data, so its name must end in {suffix}")
+    if width != height or not MIN_SIDE <= width <= MAX_SIDE or width & (width - 1):
         report.error(
-            f"{what}: {path.name} is {width}x{height} with {channels} channels; "
-            f"a character or animal texture is {SKINNED_TEXTURE}x{SKINNED_TEXTURE} RGBA"
+            f"{what}: {path.name} is {width}x{height}; it must be square, with a power of two "
+            f"from {MIN_SIDE} to {MAX_SIDE} as its side"
+        )
+    elif mips != width.bit_length() and (suffix != ".ltex" or width != PLATE_SIDE):
+        report.error(
+            f"{what}: {path.name} has {mips} mip levels and needs all {width.bit_length()}"
         )
 
 
@@ -168,13 +203,16 @@ def check_character(root: Path, races: Path | None, report: Report) -> None:
         kit = inside(root, role.get("kit", ""), report, what + " kit")
         if kit is not None:
             check_kit(kit, report, what)
-        for key in ("albedo", "normal"):
+        if "albedo" not in role and ("normal" in role or "orm" in role):
+            report.error(f"{what}: normal and orm need an albedo")
+        for key in TEXTURES:
             if key not in role:
-                report.warn(f"{what}: no {key} texture; the body is drawn flat")
+                if key != "orm":
+                    report.warn(f"{what}: no {key} texture; the body is drawn flat")
                 continue
             path = inside(root, role[key], report, f"{what} {key}")
             if path is not None:
-                check_texture(path, report, f"{what} {key}")
+                check_texture(path, report, f"{what} {key}", key)
         if name == "player":
             check_head_hidden(role.get("head_hidden"), report, what)
             if "hand" in role and not (isinstance(role["hand"], str) and ID.match(role["hand"])):
@@ -183,15 +221,17 @@ def check_character(root: Path, races: Path | None, report: Report) -> None:
 
 def check_creature(root: Path, species: str, own: dict, report: Report) -> None:
     what = f"species {species}"
-    for key in ("mesh", "idle_clip", "walk_clip", "albedo", "normal", "gait"):
+    for key in ("mesh", "idle_clip", "walk_clip", *TEXTURES, "gait"):
         if key not in own:
+            if key == "orm":
+                continue
             report.error(f"{what}: the own entry has no '{key}'")
             continue
         path = inside(root, own[key], report, f"{what} {key}")
         if path is None:
             continue
-        if key in ("albedo", "normal"):
-            check_texture(path, report, f"{what} {key}")
+        if key in TEXTURES:
+            check_texture(path, report, f"{what} {key}", key)
         if key == "gait":
             try:
                 gait = json.loads(path.read_text())

@@ -266,8 +266,8 @@ bool CharacterModels::LoadPack(const fs::path& directory,
                 files.albedo.empty() ? fs::path{} : directory / files.albedo,
                 files.normal.empty() ? fs::path{} : directory / files.normal,
                 files.orm.empty() ? fs::path{} : directory / files.orm};
-            const auto texture =
-                static_cast<std::size_t>(std::ranges::find(textures, files_here) - textures.begin());
+            const auto texture = static_cast<std::size_t>(std::ranges::find(textures, files_here) -
+                                                          textures.begin());
             if (texture == textures.size())
                 textures.push_back(files_here);
             made.push_back({pack.race, role, std::move(figure), texture});

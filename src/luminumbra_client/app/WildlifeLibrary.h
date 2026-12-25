@@ -38,7 +38,7 @@ struct WildlifeModel {
     std::string walk_clip;
     std::string albedo;
     std::string normal;
-    std::string orm; // occlusion, roughness and metal, optional
+    std::string orm;  // occlusion, roughness and metal, optional
     std::string gait; // when the feet land in the walk clip, per species
     // A model installed for one species rather than shipped: its files may be missing or
     // unusable, which only costs that species its own model. `clips` are optional flight clips.
