@@ -164,9 +164,16 @@ modules. A host that predicts its own body must set the same condition.
 | Command | Effect |
 | --- | --- |
 | `needs.eat body amount` | Feeds a body; `1` is a full meal |
+| `needs.eat_held body` | Eats the item in the hand: `food_milli` in the item catalogue |
 | `needs.set body warmth wetness food` | Sets the three values, each 0 to 1 |
+| `needs.survival 0` or `1` | Uses `SurvivalNeedsTuning`: sooner and stronger, still harmless |
 
-The local player is body 1. Run `body_needs_test`.
+The player eats with the use key, and visitors send `SessionActionKind::Eat`. The
+survival rule is chosen on the new-world page, saved with the world and sent to
+guests. `needs_panel` in `data/ui/hud.rml` holds the limits and cues of the display.
+
+The local player is body 1. Run `body_needs_test` and
+`needs_use_test`.
 
 ## Presentation
 

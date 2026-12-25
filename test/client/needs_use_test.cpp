@@ -99,21 +99,21 @@ TEST(FoodAtHandTest, OnlyAHungryPlayerWithFoodIsAsked) {
     Luminumbra::JobSystem jobs;
     jobs.startup(1);
     Luminumbra::world::SessionPlayers players;
-    std::vector<Luminumbra::world::PlayerAvatar> avatars;
+    std::vector<Luminumbra::World::PlayerAvatar> avatars;
     const auto session = Support::SessionBodyWorld(root.root_string(), jobs, players);
     std::string error;
     const auto items = luminumbra::game::ItemCatalogue::Installed(LUMINUMBRA_SOURCE_ROOT, error);
     ASSERT_TRUE(items) << error;
     session->ConfigureOwnerContinuation(avatars, 0, false, false);
-    const auto tick = [&](std::vector<Luminumbra::world::SessionEvent> events) {
-        Luminumbra::world::SessionTickRecord record;
+    const auto tick = [&](std::vector<Luminumbra::Net::SessionEvent> events) {
+        Luminumbra::Net::SessionTickRecord record;
         record.tick = session->GetSimulationTickCount() + 1;
         record.events = std::move(events);
         return Support::AdvanceSession(*session, avatars, players, record);
     };
     ASSERT_TRUE(tick({Support::Arrival(1, Support::StandingEye(*session, 100.0f, 100.0f))}));
     ASSERT_TRUE(tick({}));
-    const auto id = Luminumbra::world::SessionBodyKey(1).id;
+    const auto id = Luminumbra::World::SessionBodyKey(1).id;
 
     Luminumbra::world::SessionHands hands;
     const auto carry = [&](bool food) {
