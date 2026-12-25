@@ -10,6 +10,7 @@
 #include "world/FarVolumeMesher.h"
 #include "world/FarVolumeTile.h"
 #include "world/HydraulicErosion.h"
+#include "world/LakeField.h"
 
 #include <algorithm>
 #include <array>
@@ -250,6 +251,7 @@ FarFrozenCaptureError FarFrozenWorldSource::Step() {
             }
             if (params.lakes_enabled) {
                 MixScalar(hash, static_cast<u8>(4));
+                MixScalar(hash, kLakeWorldgenVersion);
                 MixScalar(hash, params.lake_frequency);
                 MixScalar(hash, params.lake_threshold);
                 MixScalar(hash, params.lake_depth);

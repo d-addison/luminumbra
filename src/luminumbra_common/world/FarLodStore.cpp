@@ -1,6 +1,7 @@
 #include "FarLodStore.h"
 
 #include "HydraulicErosion.h"
+#include "LakeField.h"
 #include "MarchingCubes.h"
 #include "core/Crc32.h"
 #include "persistence/SaveFormatRegistry.h"
@@ -251,6 +252,7 @@ u64 ComputeTerrainParamsHash(const Systems::TerrainGenParams& params, int seed) 
     //  mix lake params ONLY when lakes are enabled (byte-zero drift off).
     if (params.lakes_enabled) {
         FnvMixValue(hash, static_cast<u8>(4));
+        FnvMixValue(hash, kLakeWorldgenVersion);
         FnvMixValue(hash, params.lake_frequency);
         FnvMixValue(hash, params.lake_threshold);
         FnvMixValue(hash, params.lake_depth);

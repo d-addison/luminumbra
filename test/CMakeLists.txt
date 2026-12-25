@@ -97,6 +97,7 @@ add_executable(world_generation_test
     shield/worldgen_hardening_test.cpp
     shield/meshing_hardening_test.cpp
     shield/async_water_meshing_test.cpp
+    shield/lake_field_test.cpp
 )
 
 target_include_directories(world_generation_test PRIVATE
@@ -109,6 +110,7 @@ target_link_libraries(world_generation_test PRIVATE
 )
 
 target_compile_definitions(world_generation_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
     LUMINUMBRA_TEST_ARTIFACT_DIR="${CMAKE_BINARY_DIR}/test-artifacts"
 )
 

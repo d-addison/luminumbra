@@ -772,7 +772,10 @@ struct SHIELD_WorldSystem::SamplingCache {
                        std::shared_ptr<const std::vector<float>>,
                        4>
         hydro;
-    SamplingWorkingSet<std::pair<float, float>, std::array<float, 4>, 4> lakes;
+    SamplingWorkingSet<std::pair<std::int64_t, std::int64_t>,
+                       std::shared_ptr<const World::LakeField::Lakes>,
+                       4>
+        lakes;
     SamplingWorkingSet<std::pair<int, int>, SurfaceBreakFeature, 16> features;
     MaterialSamplingWork work{};
 };
@@ -860,6 +863,7 @@ SHIELD_WorldSystem::SHIELD_WorldSystem(const SHIELD_WorldSystem& source, WaterSe
     // Copy at most the existing 2048 hydro handles; region bytes stay shared const.
     const std::shared_lock<std::shared_mutex> hydro_lock(source.m_hydro_mutex);
     m_hydro_cache = source.m_hydro_cache;
+    m_lake_field = make_lake_field(source.m_lake_field.get());
 }
 
 std::shared_ptr<const SHIELD_WorldSystem> SHIELD_WorldSystem::capture_water_seed_sampler() const {
@@ -1508,6 +1512,7 @@ void SHIELD_WorldSystem::reinitialize_noise(const TerrainGenParams* params,
         const std::lock_guard<std::mutex> prefetch_lock(m_hydro_prefetch_mutex);
         m_hydro_prefetch_inflight.clear();
     }
+    m_lake_field = make_lake_field();
 
     // FastNoise2 uses a node-based system to build complex generators.
 
@@ -1719,11 +1724,11 @@ float SHIELD_WorldSystem::EvaluateShapingSpline(const std::vector<std::array<flo
 
 SHIELD_WorldSystem::ShapedHeightSample
 SHIELD_WorldSystem::ComputeShapedHeightSample(float world_x, float world_z) const {
-    return ComputeShapedHeightSampleImpl(world_x, world_z, /*apply_hydro=*/true);
+    return ComputeShapedHeightSampleImpl(world_x, world_z, /*apply_hydro=*/true, /*lakes=*/true);
 }
 
 SHIELD_WorldSystem::ShapedHeightSample SHIELD_WorldSystem::ComputeShapedHeightSampleImpl(
-    float world_x, float world_z, bool apply_hydro) const {
+    float world_x, float world_z, bool apply_hydro, bool lakes) const {
     // Sampling scopes hold the shared epoch while reinitialization takes the
     // exclusive epoch. Shaping nodes are always built; local references pin
     // their lifetimes throughout this sample without an algorithm fallback.
@@ -1771,8 +1776,8 @@ SHIELD_WorldSystem::ShapedHeightSample SHIELD_WorldSystem::ComputeShapedHeightSa
                                              .base_noise = base_noise,
                                              .island_noise = island_noise},
                                             /*complete_shaping=*/true);
-    if (apply_hydro && m_params.hydro_enabled) {
-        sample.final_height += SampleHydroOffsetMeters(world_x, world_z);
+    if (apply_hydro) {
+        sample.final_height = FinishSurfaceHeight(world_x, world_z, sample.final_height, lakes);
     }
     return sample;
 }
@@ -1865,16 +1870,6 @@ SHIELD_WorldSystem::CombineShapedHeightSample(float world_x,
         sample.final_height -= RiverCarveAmount(sample.final_height, influence);
     }
 
-    //  lake basins. Where the lake field is high, pull the surface toward a
-    // floor below SEA_LEVEL so the global water plane fills it (mirrors the river
-    // carve; lake_max_carve gates it to low terrain only). Skipped (byte-zero) when
-    // lakes are disabled. Kept byte-identical to ComputeShapedHeightGrid.
-    if (complete_shaping && m_params.lakes_enabled) {
-        const float lake_influence = LakeInfluenceFromNoise(world_x, world_z);
-        const float lake_surface = LakeSurfaceLevel(world_x, world_z, cache);
-        sample.final_height -= LakeCarveAmount(sample.final_height, lake_influence, lake_surface);
-    }
-
     // sinkhole/cave-mouth RIM depression. Dips the heightfield inside a
     // doline footprint so the feature reads at distance/coarse-LOD (the SDF carve
     // alone is invisible on the SDF-ignoring far path). Folded into ALL THREE
@@ -1883,8 +1878,8 @@ SHIELD_WorldSystem::CombineShapedHeightSample(float world_x,
         sample.final_height -= SurfaceBreakRimDepression(world_x, world_z, cache);
     }
 
-    // Callers add hydraulic relief LAST. The bake uses the frozen historical
-    // substrate without hydro, preserving the terrain in existing saved worlds.
+    // Callers finish the surface with FinishSurfaceHeight. The hydro bake uses the
+    // frozen historical substrate without it, so neither step can recurse.
     return sample;
 }
 
@@ -2064,18 +2059,13 @@ void SHIELD_WorldSystem::PrefetchHydroRegions(float cx, float cz, float radius_m
         }
     }
     const float cs = m_params.hydro_cell_size_m;
-    if (!m_params.hydro_enabled || m_job_system == nullptr || cs <= 0.0f) {
+    const bool hydro = m_params.hydro_enabled && cs > 0.0f;
+    if ((!hydro && !m_lake_field) || m_job_system == nullptr) {
         return;
     }
-    const float region_m = static_cast<float>(kHydroRegionCells) * cs; // 512 m
-    const std::int64_t reach = static_cast<std::int64_t>(std::ceil(radius_m / region_m)) + 1;
-    const std::int64_t crx =
-        HydroFloorDiv(static_cast<std::int64_t>(std::floor(cx / cs)), kHydroRegionCells);
-    const std::int64_t crz =
-        HydroFloorDiv(static_cast<std::int64_t>(std::floor(cz / cs)), kHydroRegionCells);
     struct Completion {
         const SHIELD_WorldSystem& world;
-        std::pair<std::int64_t, std::int64_t> key;
+        HydroPrefetchKey key;
         bool registered = false;
         ~Completion() {
             if (!registered)
@@ -2086,39 +2076,61 @@ void SHIELD_WorldSystem::PrefetchHydroRegions(float cx, float cz, float radius_m
         }
     };
     std::vector<Job> jobs;
-    for (std::int64_t dz = -reach; dz <= reach; ++dz) {
-        for (std::int64_t dx = -reach; dx <= reach; ++dx) {
-            const std::pair<std::int64_t, std::int64_t> rkey(crx + dx, crz + dz);
-            {
-                std::shared_lock<std::shared_mutex> rl(m_hydro_mutex);
-                if (m_hydro_cache.find(rkey) != m_hydro_cache.end()) {
-                    continue; // already baked
+    const auto enqueue = [&](const HydroPrefetchKey& key, auto work) {
+        std::shared_ptr<Completion> completion;
+        {
+            std::lock_guard<std::mutex> g(m_hydro_prefetch_mutex);
+            // Allocate before registration so an allocation failure cannot
+            // leave a key behind that reset/teardown would wait on forever.
+            completion = std::make_shared<Completion>(*this, key);
+            m_hydro_prefetch_inflight.insert(key);
+            completion->registered = true;
+        }
+        // The last callable copy releases the inflight key, including when
+        // dispatch is rejected or a bake throws. Teardown waits for these
+        // owners before releasing the world they reference.
+        jobs.emplace_back([this, completion, work]() {
+            static_cast<void>(completion);
+            const auto worldgen_scope = acquire_worldgen_sample_scope();
+            work();
+        });
+    };
+    if (hydro) {
+        const float region_m = static_cast<float>(kHydroRegionCells) * cs; // 512 m
+        const std::int64_t reach = static_cast<std::int64_t>(std::ceil(radius_m / region_m)) + 1;
+        const std::int64_t crx =
+            HydroFloorDiv(static_cast<std::int64_t>(std::floor(cx / cs)), kHydroRegionCells);
+        const std::int64_t crz =
+            HydroFloorDiv(static_cast<std::int64_t>(std::floor(cz / cs)), kHydroRegionCells);
+        for (std::int64_t dz = -reach; dz <= reach; ++dz) {
+            for (std::int64_t dx = -reach; dx <= reach; ++dx) {
+                const std::pair<std::int64_t, std::int64_t> rkey(crx + dx, crz + dz);
+                {
+                    std::shared_lock<std::shared_mutex> rl(m_hydro_mutex);
+                    if (m_hydro_cache.find(rkey) != m_hydro_cache.end()) {
+                        continue; // already baked
+                    }
                 }
+                const float sample_x =
+                    static_cast<float>(rkey.first * kHydroRegionCells) * cs + region_m * 0.5f;
+                const float sample_z =
+                    static_cast<float>(rkey.second * kHydroRegionCells) * cs + region_m * 0.5f;
+                enqueue({0, rkey.first, rkey.second}, [this, sample_x, sample_z] {
+                    SampleHydroOffsetMeters(sample_x, sample_z); // triggers + caches the bake
+                });
             }
-            std::shared_ptr<Completion> completion;
-            {
-                std::lock_guard<std::mutex> g(m_hydro_prefetch_mutex);
-                if (m_hydro_prefetch_inflight.contains(rkey)) {
-                    continue; // already queued
-                }
-                // Allocate before registration so an allocation failure cannot
-                // leave a key behind that reset/teardown would wait on forever.
-                completion = std::make_shared<Completion>(*this, rkey);
-                m_hydro_prefetch_inflight.insert(rkey);
-                completion->registered = true;
+        }
+    }
+    // Lakes stand on the relief above, so they follow in the next batch.
+    if (m_lake_field && jobs.empty()) {
+        const auto first_x = World::LakeField::CellOf(cx - radius_m);
+        const auto last_x = World::LakeField::CellOf(cx + radius_m);
+        const auto last_z = World::LakeField::CellOf(cz + radius_m);
+        for (auto z = World::LakeField::CellOf(cz - radius_m); z <= last_z; ++z) {
+            for (auto x = first_x; x <= last_x; ++x) {
+                if (!m_lake_field->known(x, z))
+                    enqueue({1, x, z}, [this, x, z] { m_lake_field->LakesNear(x, z); });
             }
-            const float sample_x =
-                static_cast<float>(rkey.first * kHydroRegionCells) * cs + region_m * 0.5f;
-            const float sample_z =
-                static_cast<float>(rkey.second * kHydroRegionCells) * cs + region_m * 0.5f;
-            // The last callable copy releases the inflight key, including when
-            // dispatch is rejected or a bake throws. Teardown waits for these
-            // owners before releasing the world they reference.
-            jobs.emplace_back([this, completion, sample_x, sample_z]() {
-                static_cast<void>(completion);
-                const auto worldgen_scope = acquire_worldgen_sample_scope();
-                SampleHydroOffsetMeters(sample_x, sample_z); // triggers + caches the region bake
-            });
         }
     }
     if (!jobs.empty()) {
@@ -2152,90 +2164,91 @@ float SHIELD_WorldSystem::RiverCarveAmount(float final_height, float influence) 
     return std::min(final_height - channel_floor, m_params.river_max_carve * influence);
 }
 
-float SHIELD_WorldSystem::LakeInfluenceFromNoise(float world_x, float world_z) const {
-    // Lake field: a smooth FBM (reusing the continentalness generator at seed +11)
-    // so lakes are blobby basins. Influence ramps 0->1 above lake_threshold. Pure;
-    // 0 when lakes are disabled.
-    if (!m_params.lakes_enabled) {
-        return 0.0f;
-    }
-    const float v = m_continentalness_generator->GenSingle2D(
-        world_x * m_params.lake_frequency, world_z * m_params.lake_frequency, m_seed + 11);
-    if (v < m_params.lake_threshold) {
-        return 0.0f;
-    }
-    const float span = std::max(1e-4f, 1.0f - m_params.lake_threshold);
-    return std::clamp((v - m_params.lake_threshold) / span, 0.0f, 1.0f);
-}
-
-float SHIELD_WorldSystem::ContinentalBaseHeight(float world_x, float world_z) const {
-    // Smooth regional base: height_offset + the continental spline of the
-    // continentalness control noise (seed +3) ONLY — no ridge, no base detail
-    // noise. Low-frequency, so a lake's surface (derived from this) reads ~flat
-    // over its extent.
-
-    const float continentalness =
-        m_continentalness_generator->GenSingle2D(world_x * m_params.continentalness_frequency,
-                                                 world_z * m_params.continentalness_frequency,
-                                                 m_seed + 3);
-    return m_params.height_offset +
-           EvaluateShapingSpline(m_params.continental_spline, continentalness, 0.0f);
-}
-
-float SHIELD_WorldSystem::LakeSurfaceLevel(float world_x, float world_z) const {
-    return LakeSurfaceLevel(world_x, world_z, nullptr);
-}
-
-float SHIELD_WorldSystem::LakeSurfaceLevel(float world_x,
-                                           float world_z,
-                                           SamplingCache* cache) const {
-    // the lake surface must be near-constant (flat) over a lake's extent AND
-    // continuous across the coarse-cell boundaries. The old code snapped to the
-    // NEAREST 768 m node (std::round), so a lake straddling a cell boundary saw two
-    // different surface levels and STEPPED at the seam. Instead, sample
-    // ContinentalBaseHeight at the FOUR surrounding 768 m grid nodes and BILINEARLY
-    // interpolate: the result is continuous everywhere (no step), still very flat
-    // within a basin (the continental base is low-frequency, so the four nodes of a
-    // single lake's enclosing cell are nearly equal). The carve (LakeCarveAmount via
-    // WaterLevelAt) and the water mesh both call this, so basin floor and surface
-    // stay consistent — the basin floor remains BELOW the surface because the carve
-    // references the SAME interpolated value. Pure fn of (x,z,params,seed),
-    // evaluated identically in every path.
-    constexpr float kLakeCellMeters = 768.0f;
-    const float gx = world_x / kLakeCellMeters;
-    const float gz = world_z / kLakeCellMeters;
-    const float fx0 = std::floor(gx);
-    const float fz0 = std::floor(gz);
-    const float tx = gx - fx0; // [0,1) within the cell
-    const float tz = gz - fz0;
-    const float x0 = fx0 * kLakeCellMeters;
-    const float z0 = fz0 * kLakeCellMeters;
-    const float x1 = x0 + kLakeCellMeters;
-    const float z1 = z0 + kLakeCellMeters;
-    const std::pair<float, float> key{fx0, fz0};
-    const auto* retained = cache ? cache->lakes.find(key) : nullptr;
-    std::array<float, 4> corners{};
-    if (retained) {
-        corners = *retained;
-    } else {
-        corners = {ContinentalBaseHeight(x0, z0),
-                   ContinentalBaseHeight(x1, z0),
-                   ContinentalBaseHeight(x0, z1),
-                   ContinentalBaseHeight(x1, z1)};
-        if (cache) {
-            cache->lakes.insert(key, corners);
-            ++cache->work.lake_cells;
+std::unique_ptr<World::LakeField>
+SHIELD_WorldSystem::make_lake_field(const World::LakeField* warm) const {
+    if (!m_params.lakes_enabled)
+        return nullptr;
+    const World::LakeField::Params params{.depth_m = m_params.lake_depth,
+                                          .max_carve_m = m_params.lake_max_carve,
+                                          .threshold = m_params.lake_threshold,
+                                          .floor_level_m = SEA_LEVEL,
+                                          .bank_m = m_params.lake_bank_offset};
+    // The lake noise is the continentalness generator at its own seed.
+    auto noise =
+        [this](std::span<const float> xs, std::span<const float> zs, std::span<float> out) {
+            const std::size_t pad = PadToNoiseSimd(xs.size());
+            std::vector<float> px(pad), pz(pad), values(pad);
+            for (std::size_t i = 0; i < xs.size(); ++i) {
+                px[i] = xs[i] * m_params.lake_frequency;
+                pz[i] = zs[i] * m_params.lake_frequency;
+            }
+            m_continentalness_generator->GenPositionArray2D(values.data(),
+                                                            static_cast<int>(xs.size()),
+                                                            px.data(),
+                                                            pz.data(),
+                                                            0.0f,
+                                                            0.0f,
+                                                            m_seed + 11);
+            std::copy_n(values.begin(), xs.size(), out.begin());
+        };
+    auto ground = [this](std::span<const float> xs,
+                         std::span<const float> zs,
+                         std::span<float> bed,
+                         std::span<float> hold) {
+        ComputeShapedHeightsAtPositionsImpl<true>(xs.data(),
+                                                  zs.data(),
+                                                  xs.size(),
+                                                  bed.data(),
+                                                  /*complete_shaping=*/true,
+                                                  /*lakes=*/false);
+        for (std::size_t i = 0; i < xs.size(); ++i) {
+            hold[i] = bed[i];
+            const float influence = RiverInfluenceFromNoise(xs[i], zs[i]);
+            if (influence > 0.0f) {
+                const auto shaped = ComputeShapedHeightSampleImpl(
+                    xs[i], zs[i], /*apply_hydro=*/true, /*lakes=*/false);
+                hold[i] = shaped.final_height + RiverDepth(shaped.pre_carve_height, influence);
+            }
         }
+    };
+    return std::make_unique<World::LakeField>(params, std::move(noise), std::move(ground), warm);
+}
+
+std::optional<World::LakeField::Column>
+SHIELD_WorldSystem::LakeColumnAt(float world_x, float world_z, SamplingCache* cache) const {
+    if (!m_lake_field)
+        return std::nullopt;
+    const std::pair key{World::LakeField::CellOf(world_x), World::LakeField::CellOf(world_z)};
+    if (cache) {
+        if (const auto* retained = cache->lakes.find(key))
+            return World::LakeField::At(**retained, world_x, world_z);
     }
-    const auto [h00, h10, h01, h11] = corners;
-    const float a = h00 + (h10 - h00) * tx;
-    const float b = h01 + (h11 - h01) * tx;
-    const float surface = a + (b - a) * tz;
-    const float bank = surface - m_params.lake_bank_offset;
-    // WaterLevelAt also floors the lake at sea level. Deeper banks must
-    // not deepen a submerged basin after the water plane stops moving.
-    return m_params.surface_sampling_revision >= kClimateTerrainRevision ? std::max(SEA_LEVEL, bank)
-                                                                         : bank;
+    const auto lakes = m_lake_field->LakesNear(key.first, key.second);
+    if (cache) {
+        cache->lakes.insert(key, lakes);
+        ++cache->work.lake_cells;
+    }
+    return World::LakeField::At(*lakes, world_x, world_z);
+}
+
+float SHIELD_WorldSystem::FinishSurfaceHeight(
+    float world_x, float world_z, float height, bool lakes, SamplingCache* cache) const {
+    if (m_params.hydro_enabled)
+        height += SampleHydroOffsetMeters(world_x, world_z, cache);
+    // Lakes come last: their level is measured against this ground, so nothing may move it later.
+    if (lakes) {
+        if (const auto lake = LakeColumnAt(world_x, world_z, cache))
+            height -= m_lake_field->Carve(*lake, height);
+    }
+    return height;
+}
+
+float SHIELD_WorldSystem::RiverDepth(float pre_carve_height, float influence) const {
+    // The generated depth is metres, scaled by the same course influence as
+    // the carve. Limit it to the actual carve so a shallow bank cannot spill.
+    // Later relief shifts bed and bank together; no terrain or RNG is changed.
+    const float bank_depth = std::max(0.0f, RiverCarveAmount(pre_carve_height, influence));
+    return std::clamp(m_params.river_depth * influence, 0.0f, bank_depth);
 }
 
 SHIELD_WorldSystem::GeneratedWater SHIELD_WorldSystem::GeneratedWaterAt(float world_x,
@@ -2243,26 +2256,29 @@ SHIELD_WorldSystem::GeneratedWater SHIELD_WorldSystem::GeneratedWaterAt(float wo
     // Initial surfaces only: finite hydrology never restores these levels after
     // seeding. Sea and lake surfaces retain precedence where they are deeper.
     float level = SEA_LEVEL;
-    if (m_params.lakes_enabled && LakeInfluenceFromNoise(world_x, world_z) > 0.0f) {
-        level = std::max(level, LakeSurfaceLevel(world_x, world_z));
+    const auto lake = LakeColumnAt(world_x, world_z);
+    if (lake) {
+        level = std::max(level, lake->level);
     }
     auto source = level > SEA_LEVEL ? WaterSource::Lake : WaterSource::Sea;
     const float influence = RiverInfluenceFromNoise(world_x, world_z);
     if (influence > 0.0f) {
-        const auto shaped = ComputeShapedHeightSample(world_x, world_z);
-        // The generated depth is metres, scaled by the same course influence as
-        // the carve. Limit it to the actual carve so a shallow bank cannot spill.
-        // Later relief shifts bed and bank together; no terrain or RNG is changed.
-        const float bank_depth =
-            std::max(0.0f, RiverCarveAmount(shaped.pre_carve_height, influence));
-        const float depth = std::clamp(m_params.river_depth * influence, 0.0f, bank_depth);
-        const float channel = shaped.final_height + depth;
+        const auto shaped =
+            ComputeShapedHeightSampleImpl(world_x, world_z, /*apply_hydro=*/true, /*lakes=*/false);
+        float channel = shaped.final_height + RiverDepth(shaped.pre_carve_height, influence);
+        if (lake)
+            channel = m_lake_field->RiverSurface(*lake, channel);
         if (channel > level) {
             level = channel;
             source = WaterSource::River;
         }
     }
     return {.source = source, .level = level};
+}
+
+bool SHIELD_WorldSystem::LakesReadyAt(float world_x, float world_z) const {
+    return !m_lake_field || m_lake_field->known(World::LakeField::CellOf(world_x),
+                                                World::LakeField::CellOf(world_z));
 }
 
 float SHIELD_WorldSystem::WaterLevelAt(float world_x, float world_z) const {
@@ -2339,23 +2355,6 @@ bool SHIELD_WorldSystem::IsUnderwater(const Vec3& world_pos) const {
         return false;
     const float bed = GetTerrainHeightAt(world_pos.x, world_pos.z);
     return world_pos.y >= bed && surface > bed + margin;
-}
-
-float SHIELD_WorldSystem::LakeCarveAmount(float final_height,
-                                          float influence,
-                                          float lake_surface) const {
-    // Carve a basin whose floor sits lake_depth below the LOCAL lake surface (which
-    // is at the basin's elevation, not SEA_LEVEL — that is what lets a lake form on
-    // a mountain/valley). lake_max_carve * influence clamps the drop so the rim
-    // (low influence) stays above the surface and holds the water. Zero outside.
-    if (influence <= 0.0f) {
-        return 0.0f;
-    }
-    const float lake_floor = lake_surface - m_params.lake_depth * influence;
-    if (final_height <= lake_floor) {
-        return 0.0f;
-    }
-    return std::min(final_height - lake_floor, m_params.lake_max_carve * influence);
 }
 
 float SHIELD_WorldSystem::CliffTerracedHeight(float world_x, float world_z, float height) const {
@@ -2931,31 +2930,12 @@ float SHIELD_WorldSystem::GetTerrainHeightAtCoarse(float world_x,
         }
     }
     float result = h - carve_sum / 9.0f;
-    //  far-field fidelity: the coarse reconstruction (pre_carve + river
-    // stencil) otherwise MISSES the lake carve the near path applies after
-    // pre_carve_height, so lakes would pop in at the LOD seam. Apply the lake carve
-    // here too (one cheap point-sample of the smooth lake field) so lakes read
-    // consistently into the distance.
-    if (m_params.lakes_enabled) {
-        const float lake_surface = LakeSurfaceLevel(world_x, world_z);
-        result -= LakeCarveAmount(result, LakeInfluenceFromNoise(world_x, world_z), lake_surface);
-    }
     //  rim depression — same single point-sample the near/grid paths apply, so
-    // dolines dip the surface consistently into the far field (matches the lake
-    // carve handling above).
+    // dolines dip the surface consistently into the far field.
     result -= SurfaceBreakRimDepression(world_x, world_z);
-    //  far/amplified hydro seam fix: the near path adds the baked hydraulic
-    // erosion offset (ComputeShapedHeightSampleImpl), so omitting it here left a
-    // faint near/far drainage STEP at the live/far LOD boundary. Add the SAME
-    // offset on the coarse/far path so near and far agree. SampleHydroOffsetMeters
-    // is deterministic + recompute-on-load (per-region bake, cached), so run==replay
-    // holds; the hitch is hidden by PrefetchHydroRegions warming the far regions
-    // ahead of the bake (FarLodSystem + the far-field pass). No-op when hydro is
-    // disabled (the guard skips the bake entirely, matching the near path).
-    if (m_params.hydro_enabled) {
-        result += SampleHydroOffsetMeters(world_x, world_z);
-    }
-    return result;
+    // Hydraulic relief and lakes are the near path's own last step, so the live and
+    // far ground agree at the LOD boundary. PrefetchHydroRegions warms both ahead.
+    return FinishSurfaceHeight(world_x, world_z, result, /*lakes=*/true);
 }
 
 float SHIELD_WorldSystem::ComputeShapedHeight(float world_x, float world_z) const {
@@ -3096,19 +3076,16 @@ void SHIELD_WorldSystem::ComputeShapedHeightGrid(
         }
     }
 
-    // hydraulic relief post-pass (decision a). Adds the same baked
-    // offset the scalar path adds in ComputeShapedHeightSampleImpl, so batch and
-    // scalar stay byte-identical (parity gate). Skipped when hydro is disabled
-    // -> batch output byte-identical to the legacy path (world_hash unchanged).
-    if (m_params.hydro_enabled) {
-        for (int z = 0; z < size_z; ++z) {
-            for (int x = 0; x < size_x; ++x) {
-                const std::size_t i =
-                    static_cast<std::size_t>(x) +
-                    static_cast<std::size_t>(z) * static_cast<std::size_t>(size_x);
-                out[i] += SampleHydroOffsetMeters(
-                    static_cast<float>(base_x + x), static_cast<float>(base_z + z), &cache);
-            }
+    // Hydraulic relief and lakes: the same last step as the scalar path (parity gate).
+    for (int z = 0; z < size_z; ++z) {
+        for (int x = 0; x < size_x; ++x) {
+            const std::size_t i = static_cast<std::size_t>(x) +
+                                  static_cast<std::size_t>(z) * static_cast<std::size_t>(size_x);
+            out[i] = FinishSurfaceHeight(static_cast<float>(base_x + x),
+                                         static_cast<float>(base_z + z),
+                                         out[i],
+                                         /*lakes=*/true,
+                                         &cache);
         }
     }
 }
@@ -3317,8 +3294,12 @@ void SHIELD_WorldSystem::ComputeShapedHeightsAtPositions(
 }
 
 template<bool ApplyHydro>
-void SHIELD_WorldSystem::ComputeShapedHeightsAtPositionsImpl(
-    const float* xs, const float* zs, std::size_t count, float* out, bool complete_shaping) const {
+void SHIELD_WorldSystem::ComputeShapedHeightsAtPositionsImpl(const float* xs,
+                                                             const float* zs,
+                                                             std::size_t count,
+                                                             float* out,
+                                                             bool complete_shaping,
+                                                             bool lakes) const {
     if (count == 0) {
         return;
     }
@@ -3404,11 +3385,7 @@ void SHIELD_WorldSystem::ComputeShapedHeightsAtPositionsImpl(
                                                        &cache)
                                  .final_height;
         if constexpr (ApplyHydro) {
-            if (m_params.hydro_enabled) {
-                out[i] = height + SampleHydroOffsetMeters(xs[i], zs[i], &cache);
-            } else {
-                out[i] = height;
-            }
+            out[i] = FinishSurfaceHeight(xs[i], zs[i], height, lakes && complete_shaping, &cache);
         } else {
             out[i] = height;
         }
@@ -3573,8 +3550,8 @@ void SHIELD_WorldSystem::ClassifyVertexMaterials(const Vec3* positions,
                                                      complete_shaping,
                                                      &cache)
                                .final_height;
-            if (complete_shaping && m_params.hydro_enabled) {
-                final_height += SampleHydroOffsetMeters(p.x, p.z, &cache);
+            if (complete_shaping) {
+                final_height = FinishSurfaceHeight(p.x, p.z, final_height, /*lakes=*/true, &cache);
             }
             column = {p.x, p.z, final_height, true};
             ++cache.work.shaped_columns;
