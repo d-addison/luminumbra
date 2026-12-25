@@ -510,6 +510,7 @@ TEST(ContainerPageTest, ShowsTheContentsAndItsButtonsSayWhichPlaceWasMeant) {
     EXPECT_FALSE(Shown(page, "container_chest")) << "only the pack";
     EXPECT_FALSE(Shown(page, "container_take_all"));
     EXPECT_TRUE(Shown(page, "pack_0"));
+    ui.Shutdown();
 }
 
 TEST(ContainerPageTest, KeysAndTheMouseReachEveryPlace) {
@@ -679,6 +680,7 @@ TEST(ContainerPageTest, KeysAndTheMouseReachEveryPlace) {
                       (std::vector<std::string>{"drop chest:0 pack:5", "drop chest:0 hand:0"}));
         }
     }
+    ui.Shutdown();
 }
 
 TEST(PlayTogetherPageTest, ShowsWhatIsHappeningAndKeepsNamesAsText) {
