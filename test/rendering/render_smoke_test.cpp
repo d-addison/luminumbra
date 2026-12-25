@@ -11652,6 +11652,20 @@ public:
         glViewport(0, 0, 1, 1);
         return glGetError() == GL_NO_ERROR;
     }
+    // Where the depth buffer puts a drawn point. The corners are pushed back by the bias along
+    // their own view rays, as (p, r / (r + bias)); the last component is interpolated between.
+    glm::vec3 RasterPoint(const glm::vec3& point, double bias) const {
+        glm::dvec3 weights =
+            glm::inverse(glm::dmat3(view_corners_[0], view_corners_[1], view_corners_[2])) *
+            glm::dvec3(point);
+        weights /= weights.x + weights.y + weights.z;
+        double shortening = 0;
+        for (int i = 0; i < 3; ++i) {
+            const double radius = glm::length(view_corners_[i]);
+            shortening += weights[i] * radius / (radius + bias);
+        }
+        return glm::vec3(glm::dvec3(point) / shortening);
+    }
     Pixel Draw(const Camera& camera,
                const glm::vec3& relative,
                float bias,
@@ -11742,6 +11756,10 @@ public:
             FarTileVertex encoded;
             ASSERT_TRUE(
                 EncodeFarTileVertex({local.x, local.y, local.z}, {0, 0, 1}, 1, 512, encoded));
+            const auto drawn = DecodeFarTilePosition(encoded, 512);
+            view_corners_[mesh.vertices.size()] =
+                glm::dmat3(rotation) *
+                (glm::dvec3(drawn.x, drawn.y, drawn.z) - glm::dvec3(256) + glm::dvec3(relative));
             mesh.vertices.push_back(encoded);
         }
         mesh.indices = {0, 1, 2};
@@ -12038,6 +12056,7 @@ private:
     bool ordinary_input_ = false;
     GLuint ordinary_vbo_ = 0;
     glm::dvec3 geometry_origin_{};
+    std::array<glm::dvec3, 3> view_corners_{};
     // Alternate vertex layouts require individually mutable VAOs.
     FarVolumeGlDriver attribute_driver_{FarVolumeGlPoolConfig{0, 0, 0}};
     std::unique_ptr<FarVolumeGpuAllocation> allocation_;
@@ -12078,7 +12097,9 @@ TEST(RenderSmokeTest, FarWorldRayDepthBothPlanesAwayDirectionAndTierPriority) {
                     static_cast<float>(Luminumbra::World::FarWantedRadiusMeters(tier));
                 const auto pixel = probe.Draw(camera, relative, bias, outer);
                 EXPECT_NEAR(pixel.depth,
-                            RayDepthExpected(unbiased.position, bias, camera.GetFarPlane()),
+                            RayDepthExpected(probe.RasterPoint(unbiased.position, bias),
+                                             0,
+                                             camera.GetFarPlane()),
                             1e-9);
                 EXPECT_NEAR(
                     glm::length(pixel.position) - glm::length(unbiased.position), bias, .005);
@@ -12113,7 +12134,8 @@ TEST(RenderSmokeTest, FarWorldRayBiasElevatedPitchedUnbiasedClipsAndJitterMotion
         const glm::vec2 jitter(.03f, -.02f);
         const auto unbiased = probe.Draw(camera, relative, 0, 1040, jitter);
         const auto biased = probe.Draw(camera, relative, 32, 1040, jitter);
-        EXPECT_NEAR(biased.depth, RayDepthExpected(unbiased.position, 32, 17408), 1e-9);
+        const auto raster_point = probe.RasterPoint(unbiased.position, 32);
+        EXPECT_NEAR(biased.depth, RayDepthExpected(raster_point, 0, 17408), 1e-9);
         EXPECT_NEAR(glm::length(biased.position) - glm::length(unbiased.position), 32, .001);
         EXPECT_EQ(biased.albedo, unbiased.albedo);
         EXPECT_NEAR(biased.motion.x, 0, 1e-5);
@@ -12126,7 +12148,7 @@ TEST(RenderSmokeTest, FarWorldRayBiasElevatedPitchedUnbiasedClipsAndJitterMotion
         EXPECT_NEAR(clip.y / clip.w, 0, 1e-5);
         const auto reconstructed = glm::inverse(projection) * glm::vec4(0, 0, biased.depth, 1);
         EXPECT_NEAR(
-            glm::length(glm::vec3(reconstructed) / reconstructed.w - biased.position), 0, .002);
+            glm::length(glm::vec3(reconstructed) / reconstructed.w - raster_point), 0, .002);
         const auto shifted_unbiased =
             probe.Draw(camera, relative, 0, 1040, jitter, 0, true, true, camera.Right * 20.0f);
         const auto shifted_biased =
@@ -13770,9 +13792,9 @@ void CheckDirectFarWorldReload(bool prepare_first) {
                 uniforms.Reset();
             }
             EXPECT_EQ(ReadIntUniform(program, "u_farWorldLadder"), 0);
-            EXPECT_EQ(PreprocessedLinkedFragment(shader.handle()).find("gl_FragDepth =") !=
-                          std::string::npos,
-                      ladder_variant);
+            const auto linked = PreprocessedLinkedFragment(shader.handle());
+            EXPECT_EQ(linked.find("depthPosition") != std::string::npos, ladder_variant);
+            EXPECT_EQ(linked.find("gl_FragDepth ="), std::string::npos);
             EXPECT_EQ(glGetError(), GL_NO_ERROR);
         }
     }
@@ -13842,6 +13864,11 @@ TEST(RenderSmokeTest, FarWorldRasterDepthKeepsTheBiasInsideEveryTriangle) {
     glVertexAttribI1ui(2, 1);
     glVertexAttribI1ui(8, 0);
     glUseProgram(program);
+    // Array and plain samplers must not share a unit.
+    glUniform1i(at("u_materialLUT"), 0);
+    for (const char* sampler :
+         {"u_terrainTextures", "u_terrainNormals", "u_terrainRoughness", "u_skinnedTextures"})
+        glUniform1i(at(sampler), 1);
     glUniform1i(at("u_farWorldLadder"), 1);
     glUniform1f(at("u_farTileEdge"), 32768); // Positions below are in metres, height in quarters.
     glUniform1f(at("u_farOuterRadius"), 1e6f);
@@ -13886,6 +13913,8 @@ TEST(RenderSmokeTest, FarWorldRasterDepthKeepsTheBiasInsideEveryTriangle) {
                 Camera camera(
                     {0, 0, 0}, {0, 1, 0}, -90, -glm::degrees(std::atan2(height, aim)));
                 camera.SelectFarWorldPlane(FarWorldMode::Ladder);
+                // About eight cells across, so that land seen edge-on still covers many pixels.
+                camera.Zoom = glm::degrees(std::atan2(8 * spacing, start));
                 const auto view = camera.GetViewMatrix();
                 const auto projection = camera.GetProjectionMatrix(size, size);
                 glUniformMatrix4fv(at("view"), 1, GL_FALSE, &view[0][0]);
@@ -13913,7 +13942,7 @@ TEST(RenderSmokeTest, FarWorldRasterDepthKeepsTheBiasInsideEveryTriangle) {
                 EXPECT_GT(drawn, 100);
                 // Whole cells at their own distance are far finer than this. The bound is for
                 // the coarsest cell, 64 m, seen from 176 m.
-                EXPECT_LT(worst, bias * (start > 176 || tier == 1 ? .01 : .2));
+                EXPECT_LT(worst, bias * (start > 176 || tier == 1 ? .01 : .05));
                 RecordProperty("worst_bias_error_tier_" + std::to_string(tier) + "_" +
                                    std::to_string(static_cast<int>(start)) + "_" +
                                    std::to_string(static_cast<int>(height)),
