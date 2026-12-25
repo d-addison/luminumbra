@@ -2864,6 +2864,7 @@ int main(int argc, char* argv[]) {
     if (g_app.capture.timelapse_frames == 0)
         g_app.hud.game->playerRace.LoadChoiceLogged();
     g_app.hud.game->playerRace.LoadModelsLogged(root_dir, g_app.hud.game->characters);
+    g_app.hud.game->characterPreview.Bind(&g_app.hud.game->characters, &g_app.hud.game->playerRace.Table());
     if (capture_body->enabled) {
         // The capture plays the race it names, whatever this player chose.
         if (!g_app.hud.game->playerRace.Table().Has(capture_body->race))

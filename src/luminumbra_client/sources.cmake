@@ -330,6 +330,8 @@ set(CLIENT_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/game/CharacterModels.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/CharacterMotion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/CharacterPack.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/CharacterPreview.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/CharacterPreviewDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/OwnBody.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/OwnBodyDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/PlayerRace.cpp

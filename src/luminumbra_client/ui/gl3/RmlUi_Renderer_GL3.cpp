@@ -255,6 +255,15 @@ Rml::TextureHandle RenderInterface_GL3::LoadTexture(Rml::Vector2i& texture_dimen
     return texture;
 }
 
+bool RenderInterface_GL3::UpdateTexture(Rml::TextureHandle texture_handle,
+                                        Rml::Span<const Rml::byte> source_data,
+                                        Rml::Vector2i source_dimensions) {
+    return canvas.update_texture(texture_handle,
+                                 {source_data.data(), source_data.size()},
+                                 source_dimensions.x,
+                                 source_dimensions.y);
+}
+
 Rml::TextureHandle RenderInterface_GL3::GenerateTexture(Rml::Span<const Rml::byte> source_data,
                                                         Rml::Vector2i source_dimensions) {
     const Luminumbra::Client::Attribution::PhaseScope texture_phase(

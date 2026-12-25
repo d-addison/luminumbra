@@ -2,11 +2,15 @@
 // as, an arrow each way that wraps, and the keys of a keyboard and a pad.
 
 #include "ui/CharacterPicker.h"
+#include "ui/CharacterPickerPage.h"
 
 #include "game/PlayerRace.h"
 
 #include <gtest/gtest.h>
 
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -107,4 +111,26 @@ TEST(CharacterPicker, TheShippedTableOffersExactlyTheTwoStartingRaces) {
     EXPECT_EQ(picker.Shown()->name, "Lowhead");
     ASSERT_TRUE(picker.Step(1));
     EXPECT_EQ(picker.Shown()->name, "Dipsnout");
+}
+
+namespace {
+std::string FileText(const char* relative) {
+    std::ifstream in(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / relative, std::ios::binary);
+    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+} // namespace
+
+// The live figure reaches the page by a picture the style sheet knows by one name: when the two
+// disagree the page shows nothing at all instead of the portrait.
+TEST(CharacterPicker, ThePageShowsTheLivePictureUnderTheNameTheGameKeepsItBy) {
+    const std::string name = Luminumbra::Client::UI::kLiveCharacterTexture;
+    EXPECT_EQ(name, "live_character");
+    const std::string sheet = FileText("data/ui/game_theme.rcss");
+    EXPECT_NE(sheet.find(".character-figure.live { decorator: image(" + name + " contain); }"),
+              std::string::npos);
+    const std::string page = FileText("data/ui/world_creation.rml");
+    EXPECT_NE(page.find("id=\"character_figure\""), std::string::npos)
+        << "the element the picture is put on";
+    // The figure is tall enough for a standing character.
+    EXPECT_NE(sheet.find(".character-figure { height: 200dp;"), std::string::npos);
 }

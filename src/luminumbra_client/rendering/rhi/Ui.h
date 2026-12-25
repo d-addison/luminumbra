@@ -139,6 +139,9 @@ public:
     void release_geometry(Token);
     const Geometry* geometry(Token) const;
     Token create_texture(std::span<const unsigned char> pixels, int width, int height);
+    // Replaces the pixels of a texture made here, keeping its token, when the size is the one it
+    // was made at. False for any other size or token, and without OpenGL (the old pixels stay).
+    bool update_texture(Token, std::span<const unsigned char> pixels, int width, int height);
     TextureHandle texture(Token) const;
     void release_texture(Token);
     void draw(ProgramHandle,

@@ -526,6 +526,33 @@ Canvas::Token Canvas::create_texture(std::span<const unsigned char> pixels, int 
     return token;
 }
 
+bool Canvas::update_texture(Token token,
+                            std::span<const unsigned char> pixels,
+                            int width,
+                            int height) {
+    const auto handle = texture(token);
+    if (!handle || width < 1 || height < 1 ||
+        pixels.size() != static_cast<u64>(width) * static_cast<u64>(height) * 4 ||
+        without_opengl())
+        return false;
+    const auto name = Resources::name(storage->resources, handle);
+    GLint bound = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+    glBindTexture(GL_TEXTURE_2D, name);
+    GLint have_width = 0;
+    GLint have_height = 0;
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &have_width);
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &have_height);
+    const bool same = have_width == width && have_height == height;
+    if (same) {
+        const auto format = Gl::native_format(StorageFormat::RGBA8Unorm);
+        glTexSubImage2D(
+            GL_TEXTURE_2D, 0, 0, 0, width, height, format.pixels, format.type, pixels.data());
+    }
+    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(bound));
+    return same;
+}
+
 TextureHandle Canvas::texture(Token token) const {
     const auto it = storage->textures.find(token);
     return it == storage->textures.end() ? TextureHandle{} : it->second;

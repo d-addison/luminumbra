@@ -69,6 +69,13 @@ Luminumbra::Vec3 WorldgenPreview::look_at_center() {
     return Luminumbra::Vec3(kCenterX, kCenterY, kCenterZ);
 }
 
+Luminumbra::Vec3 WorldgenPreview::figure_stand() const {
+    if (!m_world)
+        return Luminumbra::Vec3(0.0f);
+    return Luminumbra::Vec3(
+        kCenterX, m_world->GetTerrainHeightAt(kCenterX, kCenterZ), kCenterZ);
+}
+
 WorldgenPreview::WorldgenPreview() {
     // Seed the pending params with engine defaults so an immediate render (before
     // any set_candidate) still shows a sane world rather than nothing.

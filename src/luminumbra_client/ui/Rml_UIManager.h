@@ -194,6 +194,20 @@ public:
         float tod = 0.24f;
     };
     PreviewState GetWorldCreationPreviewState() const;
+
+    // The character page's live figure. `active` while the new-world page is the visible
+    // document with a character on show; `race` is the one shown, and `drag_pixels` what the
+    // pointer dragged across the figure since the last call (right is positive).
+    struct CharacterPreviewState {
+        bool active = false;
+        std::string race;
+        float drag_pixels = 0.0f;
+    };
+    CharacterPreviewState TakeCharacterPreviewState();
+    // Shows a picture (RGBA, top row first) on the page in place of the portrait, and takes it
+    // away again. Without a renderer that can swap the pixels, nothing is shown.
+    void SetCharacterPreviewImage(std::span<const unsigned char> rgba, int width, int height);
+    void ClearCharacterPreviewImage();
     // Returns true once after the reset-view control was clicked, clearing the
     // pending marker (the host then re-centers the orbit camera).
     bool ConsumeWorldCreationResetView();
@@ -328,6 +342,20 @@ private:
     public:
         Rml::TextureHandle LoadTexture(Rml::Vector2i& dimensions,
                                        const Rml::String& source) override;
+        void ReleaseTexture(Rml::TextureHandle texture_handle) override;
+        // The picture behind the name kLiveCharacterTexture: kept here, and swapped in place
+        // on the texture the page holds, so a new picture needs no new load.
+        bool SetLive(std::span<const unsigned char> rgba, int width, int height);
+        void ClearLive();
+        [[nodiscard]] bool HasLive() const {
+            return !m_live.empty();
+        }
+
+    private:
+        std::vector<unsigned char> m_live;
+        int m_liveWidth = 0;
+        int m_liveHeight = 0;
+        Rml::TextureHandle m_liveTexture = 0;
     };
     GameRenderer m_renderInterface;
     BackdropBlurQuality m_backdropBlur;
@@ -385,6 +413,7 @@ private:
     std::string m_selectedWorldId;
     // The character screen of the new-world page, shown while that page is.
     std::shared_ptr<UI::CharacterPicker> m_characterPicker;
+    float m_characterDrag = 0.0f; // pixels, since the host last took it
 
     UI::ColorVisionPalette m_colorVision = UI::ColorVisionPalette::Default;
     UI::ScreenText m_screenText;

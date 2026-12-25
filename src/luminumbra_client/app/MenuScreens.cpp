@@ -3,6 +3,7 @@
 
 #include "app/ClientAppContext.h"
 #include "app/FrameAttribution.h"
+#include "app/HudGameState.h"
 #include "app/MenuSceneSchedule.h"
 #include "app/MenuScreens.h"
 #include "app/UiInputRouter.h"
@@ -78,6 +79,49 @@ MenuCameraRevision::State MenuCameraState(const Luminumbra::Rendering::Camera& c
             camera.Yaw,
             camera.Pitch,
             camera.Zoom};
+}
+
+// The character page's live figure, drawn into the back buffer before the diorama is (which
+// then draws over it) and read back as the picture the page shows. Anything that is missing, from
+// the page not being open to a model not being installed, leaves the portrait.
+void DrawCharacterPreview(ClientAppContext& app,
+                          GLFWwindow* window,
+                          float delta,
+                          Luminumbra::Rendering::RenderPipeline& pipeline,
+                          Luminumbra::Client::Rml_UIManager& ui,
+                          Luminumbra::Client::WorldgenPreview& diorama) {
+    auto& figure = app.hud.game->characterPreview;
+    const auto state = ui.TakeCharacterPreviewState();
+    auto* world = diorama.figure_world();
+    if (!state.active || !world) {
+        figure.Hide();
+        ui.ClearCharacterPreviewImage();
+        return;
+    }
+    figure.Show(state.race);
+    if (!figure.Showing()) {
+        ui.ClearCharacterPreviewImage();
+        return;
+    }
+    figure.Drag(state.drag_pixels);
+    figure.Advance(delta);
+    int width = 0, height = 0;
+    glfwGetFramebufferSize(window, &width, &height);
+    // The far ground belongs to the world on show: it is not drawn for this one pass.
+    pipeline.set_far_lod_enabled(false);
+    const bool drawn = figure.Draw(pipeline,
+                                   *world,
+                                   diorama.figure_stand(),
+                                   glm::vec3(0.0f, 0.0f, 1.0f),
+                                   delta,
+                                   width,
+                                   height);
+    pipeline.set_far_lod_enabled(true);
+    if (drawn)
+        ui.SetCharacterPreviewImage(
+            figure.pixels(), Luminumbra::Client::kPreviewWidth, Luminumbra::Client::kPreviewHeight);
+    else
+        ui.ClearCharacterPreviewImage();
 }
 
 } // namespace
@@ -597,6 +641,9 @@ void RenderMenuScreens(ClientAppContext& app,
                 const float render_delta = previewState.schedule.render_delta_seconds();
                 bool rendered = false;
                 if (previewActive) {
+                    if (uiManager && worldgenPreview)
+                        DrawCharacterPreview(
+                            app, window, render_delta, renderPipeline, *uiManager, *worldgenPreview);
                     rendered = worldgenPreview->render_to_backbuffer(renderPipeline, render_delta);
                 } else {
                     renderPipeline.set_time_of_day(0.24f);
