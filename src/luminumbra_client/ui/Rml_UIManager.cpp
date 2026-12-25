@@ -2304,7 +2304,9 @@ void RmlUiManager::KeyCallback(GLFWwindow*, int key, int, int action, int mods) 
                 focused->Click();
             return;
         }
-        if ((key == GLFW_KEY_DOWN || key == GLFW_KEY_UP) &&
+        // An element with `nav` in its style moves the focus by itself, in all four directions.
+        const bool own_way = focused && focused->GetLocalProperty(Rml::PropertyId::NavUp);
+        if ((key == GLFW_KEY_DOWN || key == GLFW_KEY_UP) && !own_way &&
             (!focused || focused->GetTagName() != "select")) {
             if (key == GLFW_KEY_UP)
                 mods |= GLFW_MOD_SHIFT;

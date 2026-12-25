@@ -1732,8 +1732,8 @@ static bool HandlePropVerbs(
     return held || sight;
 }
 
-// Open the container in front of the player with the use key, and put the held item away. True
-// while the use key means a container.
+// Open the container in front of the player with the use key, open the pack anywhere, and put the
+// held item away. True while the use key means a container.
 static bool HandleContainerVerbs(const PlayerVerbs& verbs,
                                  const Luminumbra::Client::App::ContainerHands& hands,
                                  bool busy,
@@ -1745,6 +1745,10 @@ static bool HandleContainerVerbs(const PlayerVerbs& verbs,
     const bool use = verbs.Pressed(IA::Interact, edges.containerUse);
     if (verbs.Pressed(IA::PutAway, edges.putAway))
         game.containerScreen.PutAway(hands, now);
+    if (verbs.Pressed(IA::Pack, edges.pack) && game.containerScreen.OpenPack(hands)) {
+        App::SetContainerOpen(verbs.window, App::ContainerScreen::kPackOnly);
+        return true;
+    }
     const auto* seen =
         busy
             ? nullptr
@@ -1931,7 +1935,12 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
     const PlayerVerbs verbs{
         g_app, window, inputRouter, *player, *g_camera, audioManager, *gameSession, rayOrigin};
     const auto container_hands =
-        Luminumbra::Client::App::LocalContainerHands(*gameSession, visit, ui);
+        Luminumbra::Client::App::LocalContainerHands(*gameSession, visit, ui, [&verbs](auto act) {
+            using enum Luminumbra::world::PackAct;
+            if (act == Stow || act == Eat)
+                verbs.Play(act == Eat ? kEatSound : "item_pick_up",
+                           glm::vec3(verbs.camera.Position));
+        });
     if (ui)
         RunContainerScreen(g_app, window, container_hands, *ui, frame_seconds);
     if (visit)

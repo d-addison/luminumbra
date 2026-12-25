@@ -288,7 +288,8 @@ void DispatchUiNavigation(GLFWwindow* window, Input::GamepadInput& pad) {
     };
     // Back wins a simultaneous confirm. Never replay the other edges into the
     // newly exposed screen, or pass UI events through gameplay key bindings.
-    if (edge(Button::B)) {
+    const bool items = owner == InputOwner::RmlUi && b.app->hud.containerOpen != 0;
+    if (edge(Button::B) || (items && edge(Button::Back))) {
         HandleUiBack(window);
     } else if (owner == InputOwner::FreeCamera) {
         if (pad.NavigationPressed(InputAction::ToggleFreeCamera))
@@ -300,15 +301,19 @@ void DispatchUiNavigation(GLFWwindow* window, Input::GamepadInput& pad) {
             Button button;
             int glfw;
             ImGuiKey imgui;
+            bool items_only = false; // means something on the page of a chest or the pack
         };
         constexpr NavigationKey keys[] = {{Button::DpadUp, GLFW_KEY_UP, ImGuiKey_UpArrow},
                                           {Button::DpadDown, GLFW_KEY_DOWN, ImGuiKey_DownArrow},
                                           {Button::DpadLeft, GLFW_KEY_LEFT, ImGuiKey_LeftArrow},
                                           {Button::DpadRight, GLFW_KEY_RIGHT, ImGuiKey_RightArrow},
                                           {Button::A, GLFW_KEY_ENTER, ImGuiKey_Enter},
-                                          {Button::RightBumper, GLFW_KEY_TAB, ImGuiKey_Tab}};
-        for (const auto& [button, glfw, imgui] : keys) {
-            if (!edge(button))
+                                          {Button::RightBumper, GLFW_KEY_TAB, ImGuiKey_Tab},
+                                          {Button::LeftBumper, GLFW_KEY_TAB, ImGuiKey_Tab, true},
+                                          {Button::X, GLFW_KEY_X, ImGuiKey_X, true},
+                                          {Button::Y, GLFW_KEY_E, ImGuiKey_E, true}};
+        for (const auto& [button, glfw, imgui, items_only] : keys) {
+            if (!edge(button) || (items_only && !items))
                 continue;
             if (owner == InputOwner::Developer && ImGui::GetCurrentContext()) {
                 ImGui::GetIO().AddKeyEvent(imgui, true);
@@ -375,6 +380,12 @@ void key_callback(GLFWwindow* window, int key, int scancode, int action, int mod
     }
     if (route == KeyRoute::DeveloperShortcut) {
         RefreshInputOwnership(window);
+        return;
+    }
+    // The key that shows the pack also puts it away.
+    if (route == KeyRoute::RmlUi && app.hud.containerOpen != 0 && action == GLFW_PRESS &&
+        key == PlayerKey(bindings, InputAction::Pack)) {
+        SetContainerOpen(window, 0);
         return;
     }
     if (route == KeyRoute::WindowShortcut) {

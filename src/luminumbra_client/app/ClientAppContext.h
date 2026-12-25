@@ -91,7 +91,8 @@ struct HudState {
     // rebindCaptureAction >= 0 the next key press is captured as that action's
     // binding.
     bool paused = false; //  in-game pause overlay active
-    // The container whose screen is shown, or 0. The world goes on behind it.
+    // The container whose screen is shown, or 0. The world goes on behind it. The largest
+    // number is the player's own pack without a container (ContainerScreen::kPackOnly).
     std::uint32_t containerOpen = 0;
     int rebindCaptureAction = -1;
     // The capture waits for a controller button instead of a key or mouse button.
@@ -392,6 +393,7 @@ struct InteractionEdgeState {
     bool foodUse = false;
     bool containerUse = false;
     bool putAway = false;
+    bool pack = false;
     // Only while visiting a world.
     bool visitThrow = false;
     bool visitEquip = false;

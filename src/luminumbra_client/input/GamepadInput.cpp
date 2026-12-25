@@ -66,6 +66,8 @@ GamepadBindings GamepadBindings::Defaults() {
     bindings.Bind(InputAction::Melee, GamepadButton::RightStick);
     bindings.Bind(InputAction::PaceDown, GamepadButton::DpadLeft);
     bindings.Bind(InputAction::PaceUp, GamepadButton::DpadRight);
+    bindings.Bind(InputAction::Interact, GamepadButton::DpadDown);
+    bindings.Bind(InputAction::Pack, GamepadButton::Back);
     constexpr GamepadButton kChord = GamepadButton::LeftBumper;
     bindings.Bind(InputAction::LeanLeft, GamepadButton::LeftTrigger, kChord);
     bindings.Bind(InputAction::LeanRight, GamepadButton::RightTrigger, kChord);

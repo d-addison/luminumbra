@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <map>
+#include <variant>
 
 namespace {
 namespace Support = Luminumbra::TestSupport;
@@ -24,6 +25,8 @@ namespace Box = Luminumbra::Containers;
 namespace Net = Luminumbra::Net;
 using namespace Luminumbra::Client::App;
 using namespace Luminumbra::world;
+using Luminumbra::Client::UI::ItemSide;
+using Luminumbra::Client::UI::ItemSpot;
 using luminumbra::game::ItemCatalogue;
 using Luminumbra::World::SessionBodyKey;
 
@@ -58,6 +61,27 @@ SessionActionKind KindOf(ContainerAct act) {
     }
     return SessionActionKind::PutIn;
 }
+SessionActionKind KindOf(PackAct act) {
+    switch (act) {
+        case PackAct::Stow:
+            return SessionActionKind::StowInPack;
+        case PackAct::Hold:
+            return SessionActionKind::HoldFromPack;
+        case PackAct::Eat:
+            return SessionActionKind::EatFromPack;
+        case PackAct::Arrange:
+            break;
+    }
+    return SessionActionKind::ArrangePack;
+}
+using Asked = std::variant<ContainerRequest, PackRequest>;
+constexpr ItemSpot ChestSpot(std::uint32_t slot) {
+    return {ItemSide::Chest, slot};
+}
+constexpr ItemSpot PackSpot(std::uint32_t slot) {
+    return {ItemSide::Pack, slot};
+}
+constexpr ItemSpot kHand{ItemSide::Hand};
 
 // Two players at one chest. The screen of player 1 asks through the shared session.
 class ContainerUseTest : public testing::Test {
@@ -70,7 +94,7 @@ protected:
     std::vector<Luminumbra::World::PlayerAvatar> avatars;
     std::unique_ptr<GameSession> session;
     std::map<std::uint64_t, std::uint32_t> sequences;
-    std::vector<ContainerRequest> asked;
+    std::vector<Asked> asked;
     ContainerScreen screen;
     std::uint32_t chest = 0;
     double now = 10.0;
@@ -103,9 +127,10 @@ protected:
         return const_cast<Box::ContainerComponent&>(*all.StateOf(*all.Find(chest)));
     }
     ContainerHands Hands(std::uint64_t body = 1) {
-        return {.session = *session, .body = body, .send = [this](const ContainerRequest& request) {
-                    asked.push_back(request);
-                }};
+        const auto ask = [this](const auto& request) {
+            asked.emplace_back(request);
+        };
+        return {.session = *session, .body = body, .send = ask, .pack = ask};
     }
     bool Tick(std::vector<Net::SessionEvent> events = {},
               std::vector<Net::SessionInput> inputs = {}) {
@@ -129,11 +154,21 @@ protected:
             while (hands && session->GetSimulationTickCount() + 1 < hands->ready_tick)
                 if (!Tick())
                     return false;
-            const auto* placed = session->PlacedContainers()->Find(request.id);
-            const SessionAction action{++sequences[player],
-                                       KindOf(request.act),
-                                       placed->position_mm,
-                                       ContainerSubject(request)};
+            SessionAction action{.sequence = ++sequences[player]};
+            if (const auto* use = std::get_if<ContainerRequest>(&request)) {
+                action.kind = KindOf(use->act);
+                action.aim_mm = session->PlacedContainers()->Find(use->id)->position_mm;
+                action.subject = ContainerSubject(*use);
+            } else {
+                const auto& pack = std::get<PackRequest>(request);
+                const auto body = session->BodyParticipantMotion(SessionBodyKey(player));
+                const auto at = body ? SessionActionAim(body->position) : std::nullopt;
+                if (!at)
+                    return false;
+                action.kind = KindOf(pack.act);
+                action.aim_mm = *at;
+                action.subject = PackSubject(pack);
+            }
             if (!Tick({}, {{player, JoinSessionInput(action, {})}}))
                 return false;
         }
@@ -143,6 +178,17 @@ protected:
         const auto* held = session->HeldItemOf(SessionBodyKey(player));
         const auto* item = held ? Shipped()->FindByType(held->type) : nullptr;
         return item ? item->container_id : "";
+    }
+    std::uint32_t InPack(std::uint64_t player, const std::string& item) const {
+        std::uint32_t count = 0;
+        for (const auto& stack : session->Packs()->Of(player).slots)
+            count += stack.item_id == item ? stack.count : 0;
+        return count;
+    }
+    // Shows the page once more, and lets the world do what was asked there.
+    bool Do() {
+        return screen.Update(Hands(), nullptr, now) && Deliver() &&
+               screen.Update(Hands(), nullptr, now);
     }
     bool OtherLeaves() {
         return Tick({{Net::SessionEventKind::Depart, 2, 1, {}}});
@@ -180,30 +226,29 @@ TEST_F(ContainerUseTest, TheScreenTakesStoresAndClosesThroughTheSession) {
     ASSERT_EQ(view->rows.size(), 8u);
     EXPECT_EQ(view->rows[2].name, "Log");
     EXPECT_EQ(view->rows[2].count, 2u);
-    EXPECT_TRUE(view->rows[2].can_take);
-    EXPECT_FALSE(view->can_store);
+    EXPECT_TRUE(view->rows[2].can_move);
+    EXPECT_TRUE(view->can_take_all);
+    EXPECT_EQ(view->pack.size(), 12u);
+    EXPECT_EQ(view->pack_load, "0 of 12");
+    EXPECT_EQ(view->notice, "");
 
-    screen.Click(ContainerAct::Take, 2);
-    ASSERT_TRUE(screen.Update(Hands(), nullptr, now));
-    ASSERT_TRUE(Deliver());
+    screen.Hold(ChestSpot(2));
+    ASSERT_TRUE(Do());
     EXPECT_EQ(Held(1), "log");
-    ASSERT_TRUE(screen.Update(Hands(), nullptr, now));
     view = DescribeContainer(Hands(), chest);
     if (!view) {
         FAIL() << "view is missing";
     }
     EXPECT_EQ(view->rows[2].count, 1u);
-    EXPECT_FALSE(view->rows[2].can_take) << "the hand is full";
-    EXPECT_TRUE(view->can_store);
-    EXPECT_EQ(view->held, "In your hand: Log");
+    EXPECT_EQ(view->hand.name, "Log");
+    EXPECT_TRUE(view->hand.can_move);
 
-    screen.Click(ContainerAct::Store);
-    ASSERT_TRUE(screen.Update(Hands(), nullptr, now));
-    ASSERT_TRUE(Deliver());
+    screen.Move(kHand, ChestSpot(0));
+    ASSERT_TRUE(Do());
     EXPECT_EQ(Held(1), "");
     EXPECT_EQ(State().store.slots[2].count, 2u);
 
-    screen.Click(ContainerAct::Close);
+    screen.Close();
     EXPECT_FALSE(screen.Update(Hands(), nullptr, now));
     screen.Leave(Hands());
     EXPECT_EQ(screen.shown(), 0u);
@@ -212,12 +257,101 @@ TEST_F(ContainerUseTest, TheScreenTakesStoresAndClosesThroughTheSession) {
     EXPECT_EQ(State().lid, Box::LidState::Closed);
 }
 
+TEST_F(ContainerUseTest, AClickBringsAPlaceToTheOtherSideAndLightsIt) {
+    ASSERT_TRUE(OpenIt());
+    screen.Move(ChestSpot(2));
+    ASSERT_TRUE(Do());
+    EXPECT_EQ(InPack(1, "log"), 2u);
+    EXPECT_TRUE(State().store.slots[2].empty());
+    EXPECT_TRUE(screen.view().pack[0].lit);
+    EXPECT_FALSE(screen.view().pack[1].lit);
+    ASSERT_TRUE(screen.Update(Hands(), nullptr, now + 2.0));
+    EXPECT_FALSE(screen.view().pack[0].lit) << "for a moment only";
+
+    screen.Move(PackSpot(0));
+    ASSERT_TRUE(Do());
+    EXPECT_EQ(InPack(1, "log"), 0u);
+
+    screen.TakeAll();
+    ASSERT_TRUE(Do());
+    EXPECT_EQ(InPack(1, "log"), 2u);
+    EXPECT_EQ(InPack(1, "stone"), 1u);
+
+    screen.Hold(PackSpot(0));
+    ASSERT_TRUE(Do());
+    ASSERT_TRUE(Wait(2));
+    EXPECT_EQ(InPack(1, "log"), 1u);
+    EXPECT_NE(Held(1), "");
+    ASSERT_TRUE(screen.Update(Hands(), nullptr, now));
+    screen.Move(kHand);
+    ASSERT_TRUE(Do());
+    EXPECT_EQ(InPack(1, "log"), 2u);
+    EXPECT_EQ(Held(1), "");
+}
+
+TEST_F(ContainerUseTest, ThePackOpensWithoutAChestAndFeedsThePlayer) {
+    auto pack = session->Packs()->Of(1);
+    pack.slots[0] = {"berries", 3};
+    pack.slots[1] = {"stone", 2};
+    ASSERT_TRUE(session->Packs()->Set(1, pack));
+    ASSERT_TRUE(screen.OpenPack(Hands()));
+    EXPECT_EQ(screen.shown(), ContainerScreen::kPackOnly);
+    ASSERT_TRUE(screen.Update(Hands(), nullptr, now));
+    const auto& view = screen.view();
+    EXPECT_EQ(view.title, "") << "no chest";
+    EXPECT_TRUE(view.rows.empty());
+    EXPECT_TRUE(view.pack[0].can_eat);
+    EXPECT_FALSE(view.pack[1].can_eat);
+    EXPECT_EQ(view.pack[0].picture, "item-shape-berries") << "it has no model yet";
+
+    screen.Eat(PackSpot(1));
+    screen.TakeAll();
+    screen.Move(PackSpot(4));
+    screen.Move(PackSpot(0), ChestSpot(0));
+    ASSERT_TRUE(screen.Update(Hands(), nullptr, now));
+    EXPECT_TRUE(asked.empty()) << "none of these mean anything here";
+
+    screen.Eat(PackSpot(0));
+    ASSERT_TRUE(screen.Update(Hands(), nullptr, now));
+    ASSERT_EQ(asked.size(), 1u);
+    EXPECT_EQ(std::get<PackRequest>(asked[0]),
+              (PackRequest{.act = PackAct::Eat, .item = ContainerItemTag("berries")}));
+    asked.clear();
+
+    screen.Move(PackSpot(1), PackSpot(7));
+    ASSERT_TRUE(Do());
+    EXPECT_EQ(session->Packs()->Of(1).slots[7].item_id, "stone");
+    screen.Move(PackSpot(7));
+    ASSERT_TRUE(Do());
+    ASSERT_TRUE(Wait(2));
+    EXPECT_EQ(Held(1), "stone") << "a click brings it into the hand";
+
+    screen.Leave(Hands());
+    EXPECT_TRUE(asked.empty()) << "there is no lid";
+    EXPECT_EQ(screen.shown(), 0u);
+    EXPECT_FALSE(screen.OpenPack(Hands(0))) << "nobody";
+}
+
+TEST_F(ContainerUseTest, AHostHearsOneRequestAtATime) {
+    ASSERT_TRUE(OpenIt());
+    auto hands = Hands();
+    hands.pause = 0.25;
+    screen.Move(ChestSpot(2));
+    screen.Move(ChestSpot(4));
+    ASSERT_TRUE(screen.Update(hands, nullptr, now));
+    EXPECT_EQ(asked.size(), 1u);
+    ASSERT_TRUE(screen.Update(hands, nullptr, now + 0.1));
+    EXPECT_EQ(asked.size(), 1u);
+    ASSERT_TRUE(screen.Update(hands, nullptr, now + 0.3));
+    EXPECT_EQ(asked.size(), 2u);
+}
+
 TEST_F(ContainerUseTest, AClickOnWhatSomebodyElseTookGivesNothingElse) {
     ASSERT_TRUE(OpenIt());
-    screen.Click(ContainerAct::Take, 4);
+    screen.Hold(ChestSpot(4));
     ASSERT_TRUE(screen.Update(Hands(), nullptr, now));
     const auto mine = std::exchange(asked, {});
-    asked = {{ContainerAct::Take, chest, 4, ContainerItemTag("stone")}};
+    asked = {ContainerRequest{ContainerAct::Take, chest, 4, ContainerItemTag("stone")}};
     ASSERT_TRUE(Deliver(2));
     State().store.slots[4] = {"log", 1}; // and put something else there
     asked = mine;
@@ -244,7 +378,7 @@ TEST_F(ContainerUseTest, TheScreenGoesWhenTheChestIsShutOrNothingAnswers) {
 TEST_F(ContainerUseTest, PuttingAwayOpensTheChestFirst) {
     ASSERT_TRUE(OtherLeaves()) << "a chest stays open for whoever still stands at it";
     ASSERT_TRUE(OpenIt());
-    screen.Click(ContainerAct::Take, 2);
+    screen.Hold(ChestSpot(2));
     ASSERT_TRUE(screen.Update(Hands(), nullptr, now));
     ASSERT_TRUE(Deliver());
     screen.Leave(Hands());
@@ -270,12 +404,12 @@ TEST_F(ContainerUseTest, TheLidAndAStoredItemAreHeardOnceEach) {
     (void)all.DrainEvents();
     ASSERT_TRUE(OpenIt());
     EXPECT_EQ(ContainerSounds(all.DrainEvents(), all, Shipped().get()).size(), 1u);
-    screen.Click(ContainerAct::Take, 2);
+    screen.Hold(ChestSpot(2));
     ASSERT_TRUE(screen.Update(Hands(), nullptr, now));
     ASSERT_TRUE(Deliver());
     EXPECT_TRUE(ContainerSounds(all.DrainEvents(), all, Shipped().get()).empty())
         << "taking is the hand's sound";
-    screen.Click(ContainerAct::Store);
+    screen.Move(kHand, ChestSpot(0));
     ASSERT_TRUE(screen.Update(Hands(), nullptr, now));
     ASSERT_TRUE(Deliver());
     const auto stored = ContainerSounds(all.DrainEvents(), all, Shipped().get());
@@ -283,10 +417,10 @@ TEST_F(ContainerUseTest, TheLidAndAStoredItemAreHeardOnceEach) {
     EXPECT_FALSE(stored[0].material.empty());
 
     // Nothing passes through the hand between a pack and the chest, so the item itself is heard.
-    asked = {{ContainerAct::TakeToPack, chest, 2, ContainerItemTag("log")}};
+    asked = {ContainerRequest{ContainerAct::TakeToPack, chest, 2, ContainerItemTag("log")}};
     ASSERT_TRUE(Deliver());
     EXPECT_EQ(ContainerSounds(all.DrainEvents(), all, Shipped().get()).size(), 1u);
-    asked = {{ContainerAct::PutFromPack, chest, 0, ContainerItemTag("log")}};
+    asked = {ContainerRequest{ContainerAct::PutFromPack, chest, 0, ContainerItemTag("log")}};
     ASSERT_TRUE(Deliver());
     EXPECT_EQ(ContainerSounds(all.DrainEvents(), all, Shipped().get()).size(), 1u);
 }

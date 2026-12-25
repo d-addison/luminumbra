@@ -64,6 +64,7 @@ enum class InputAction : int {
     Dismount,       // core:dismount
     Cancel,         // core:cancel, addressed to the newest pending press
     PutAway,        // the held item into the container in reach; no key until the player picks one
+    Pack,           // shows what the player carries
     Count
 };
 
@@ -123,6 +124,7 @@ inline constexpr std::array<InputActionDef, kInputActionCount> kInputActionDefs 
     {InputAction::Dismount, "Dismount", GLFW_KEY_7},
     {InputAction::Cancel, "Cancel", GLFW_KEY_8},
     {InputAction::PutAway, "PutAway", GLFW_KEY_UNKNOWN},
+    {InputAction::Pack, "Pack", GLFW_KEY_C},
 }};
 
 } // namespace Luminumbra::Client

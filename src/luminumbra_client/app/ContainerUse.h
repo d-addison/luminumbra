@@ -1,19 +1,24 @@
 #pragma once
 
-// A chest in front of the player: its prompt, the screen that shows what is in it, and what
-// its buttons ask the simulation for. Nothing changes here. Every request goes through `send`
-// and the screen shows the state of the world, so it is right for two players at one chest.
+// A chest in front of the player: its prompt, the screen that shows it beside the player's pack,
+// and what the player asks the simulation for there. The pack opens alone, too. Nothing changes
+// here. Every request goes through `send` or `pack`, and the screen shows the state of the
+// world, so it is right for two players at one chest.
 
 #include "luminumbra_client/ui/ContainerPage.h"
+#include "luminumbra_common/world/BodyPacks.h"
 #include "luminumbra_common/world/WorldContainers.h"
 
+#include <array>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <glm/vec3.hpp>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 namespace Luminumbra::Client::Audio {
@@ -41,12 +46,18 @@ struct ContainerHands {
     const world::GameSession& session;
     std::uint64_t body = 0; // the player's own; 0 without one
     std::function<void(const world::ContainerRequest&)> send;
+    std::function<void(const world::PackRequest&)> pack;
+    // Seconds between two requests. A host refuses hands that are still busy.
+    double pause = 0.0;
 };
 
 // The local player's: straight into a world of their own, or asked of the host of a visited one.
-// A refusal in their own world is shown by `ui`; a host's arrives as a visit answer.
-[[nodiscard]] ContainerHands
-LocalContainerHands(world::GameSession& session, VisitClient* visit, RmlUiManager* ui);
+// A refusal in their own world is shown by `ui`; a host's arrives as a visit answer. `heard` is
+// told what the player did with the pack in their own world.
+[[nodiscard]] ContainerHands LocalContainerHands(world::GameSession& session,
+                                                 VisitClient* visit,
+                                                 RmlUiManager* ui,
+                                                 std::function<void(world::PackAct)> heard = {});
 
 // The container in reach that the player faces, or null.
 [[nodiscard]] const world::PlacedContainer*
@@ -54,7 +65,8 @@ ContainerInSight(const ContainerHands& hands, const glm::dvec3& eye, const glm::
 [[nodiscard]] std::string ContainerPrompt(const world::PlacedContainer& container,
                                           const world::WorldContainers& all,
                                           std::string_view key);
-// Nothing when the container is gone or the body cannot reach it any more.
+// What the page shows: container `id` and the pack, or for ContainerScreen::kPackOnly the pack
+// alone. Nothing when the container is gone or the body cannot reach it any more.
 [[nodiscard]] std::optional<UI::ContainerView> DescribeContainer(const ContainerHands& hands,
                                                                  std::uint32_t id);
 // What everybody near hears. Taking into the hand has the sound of the hand.
@@ -66,12 +78,16 @@ ContainerSounds(std::span<const Containers::ContainerEvent> events,
 class ContainerScreen {
 public:
     static constexpr const char* kPage = "container.rml";
+    // In place of a container: the player's pack without one.
+    static constexpr std::uint32_t kPackOnly = UINT32_MAX;
 
     // The buttons of the page. Call once, before it can load.
     void Bind(RmlUiManager& ui);
 
     // Asks for the lid. The page is then shown until Update returns false.
     void Open(const ContainerHands& hands, std::uint32_t id, double now);
+    // False when this world has no packs.
+    [[nodiscard]] bool OpenPack(const ContainerHands& hands);
     // Carries out what was clicked and redraws the page, if there is one. False when the page has
     // to go: closed by the player, out of reach, or shut by somebody else.
     [[nodiscard]] bool Update(const ContainerHands& hands, RmlUiManager* ui, double now);
@@ -84,17 +100,37 @@ public:
     [[nodiscard]] std::uint32_t shown() const {
         return m_id;
     }
-    // From the page's buttons.
-    void Click(world::ContainerAct act, std::uint32_t slot = 0);
+    // What the player saw last.
+    [[nodiscard]] const UI::ContainerView& view() const {
+        return m_view;
+    }
+
+    // From the page. Each means the item that the player sees there, so it never moves what
+    // lies there by the time the world hears of it.
+    void Move(UI::ItemSpot from); // to where a click brings it
+    void Move(UI::ItemSpot from, UI::ItemSpot to);
+    void Hold(UI::ItemSpot from);
+    void Eat(UI::ItemSpot from);
+    void TakeAll();
+    void Close();
 
 private:
-    struct Wanted {
-        world::ContainerAct act{};
-        std::uint32_t slot = 0;
-        std::uint32_t item = 0;
-    };
-    std::vector<Wanted> m_clicks;
+    static constexpr std::size_t kSpots =
+        UI::ContainerView::kMaxRows + UI::ContainerView::kPackPlaces + 1;
+    using Wanted = std::variant<world::ContainerRequest, world::PackRequest>;
+
+    [[nodiscard]] bool Chest() const {
+        return m_id != 0 && m_id != kPackOnly;
+    }
+    void Ask(Wanted wanted);
+    void LightArrivals(UI::ContainerView& view, double now);
+    void Draw(RmlUiManager& ui, const UI::ContainerView& view);
+
+    std::deque<Wanted> m_clicks;
+    bool m_close = false;
+    double m_next_request = 0.0;
     UI::ContainerView m_view;
+    std::array<double, kSpots> m_lit_until{};
     std::uint32_t m_id = 0;
     bool m_seen_open = false;
     double m_since = 0.0;
