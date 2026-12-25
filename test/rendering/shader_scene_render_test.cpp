@@ -222,7 +222,7 @@ protected:
         return shader;
     }
     // Inlines each shared include recursively and snapshots every raw include file.
-    static std::string Expand(std::string source) {
+    static std::string Expand(const std::string& source) {
         return ExpandIncludesText(source, "res/shaders", "shader");
     }
     static GLuint Compile(GLenum stage, const std::string& filename) {

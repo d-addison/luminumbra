@@ -107,7 +107,9 @@ TEST(WorldKits, TheInstalledPackSuppliesCoverTreesAndRocks) {
     ASSERT_EQ(packs.size(), 1u);
     EXPECT_EQ(packs[0].id, "kit-fixture");
     const auto& content = Content();
-    ASSERT_TRUE(content.cover);
+    if (!content.cover) {
+        FAIL() << "content.cover is missing";
+    }
     EXPECT_EQ(content.cover->kitId, "atlas");
 
     // Fern and tuft have a chain that reaches the budget, with and without wind data.
@@ -125,7 +127,9 @@ TEST(WorldKits, TheInstalledPackSuppliesCoverTreesAndRocks) {
     EXPECT_TRUE(noticed("part cactus shows only as ground cover cards"));
     EXPECT_TRUE(noticed("no part moss for moss"));
 
-    ASSERT_TRUE(content.trees);
+    if (!content.trees) {
+        FAIL() << "content.trees is missing";
+    }
     ASSERT_EQ(content.trees->variants.size(), 1u);
     EXPECT_EQ(content.trees->anchor, "fixture_oak");
     EXPECT_TRUE(content.trees->variants[0].sound.soundId.empty());

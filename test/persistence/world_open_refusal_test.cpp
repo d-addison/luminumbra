@@ -844,29 +844,32 @@ TEST_F(WorldOpenRefusal, NobodySpawnsInsideAKitRock) {
                                       static_cast<float>(z) * 16 + origin.z);
         }
     }
-    ASSERT_TRUE(inside);
-    ASSERT_TRUE(blocked(host, *inside));
+    if (!inside) {
+        FAIL() << "no kit rock near the origin";
+    }
+    const auto start = *inside;
+    ASSERT_TRUE(blocked(host, start));
 
-    host.SetSpawnPoint(*inside);
-    peer.SetSpawnPoint(*inside);
-    plain.SetSpawnPoint(*inside);
+    host.SetSpawnPoint(start);
+    peer.SetSpawnPoint(start);
+    plain.SetSpawnPoint(start);
     const auto moved = host.GetMetadata().spawnPoint;
     EXPECT_FALSE(blocked(host, moved));
-    EXPECT_LT(glm::distance(moved, *inside), 48.0f);
+    EXPECT_LT(glm::distance(moved, start), 48.0f);
     EXPECT_NEAR(
         moved.y, host.GetWorldSystem()->GetTerrainHeightAt(moved.x, moved.z) + 1.95f, 1e-3f);
     EXPECT_EQ(peer.GetMetadata().spawnPoint, moved);
-    EXPECT_EQ(plain.GetMetadata().spawnPoint, *inside); // nothing changes without a kit
+    EXPECT_EQ(plain.GetMetadata().spawnPoint, start); // nothing changes without a kit
     host.SetSpawnPoint(moved);
     EXPECT_EQ(host.GetMetadata().spawnPoint, moved);
 
     // The client's own body uses the same rule.
-    const auto feet = *inside - Luminumbra::Vec3(0, kEye, 0);
+    const auto feet = start - Luminumbra::Vec3(0, kEye, 0);
     const auto clear = host.GetPhysicsSystem()->feet_clear_of_rocks(feet);
     EXPECT_FALSE(Luminumbra::World::RockBlocks(*host.GetWorldSystem(), clear, 0.3f));
     EXPECT_EQ(plain.GetPhysicsSystem()->feet_clear_of_rocks(feet), feet);
     // On top of the rock is a fine place to stand.
-    auto top = *inside;
+    auto top = start;
     top.y += 1.5f + 0.01f;
     while (blocked(host, top)) // the part is scaled
         top.y += 0.05f;
@@ -883,7 +886,7 @@ TEST_F(WorldOpenRefusal, NobodySpawnsInsideAKitRock) {
     GameSession still_plain;
     open(still_plain, false);
     ASSERT_TRUE(still_plain.LoadWorld(id)) << still_plain.GetWorldOpenError();
-    EXPECT_EQ(still_plain.GetMetadata().spawnPoint, *inside);
+    EXPECT_EQ(still_plain.GetMetadata().spawnPoint, start);
 }
 
 TEST_F(WorldOpenRefusal, AWorldWithKitRocksNeedsAKitOnADedicatedServer) {
@@ -5923,7 +5926,9 @@ TEST_F(WorldOpenRefusal, ServerAvatarsRecordTheLandTheyExploreWithAndWithoutRegi
         ASSERT_TRUE(runner.Boot()) << runner.GetBootError();
         ASSERT_EQ(runner.RunFixedTicks(2).ticks_executed, 2u);
         const auto column = world::ExploredAreaRecord::column_at(runner.Avatars()[0].position);
-        ASSERT_TRUE(column);
+        if (!column) {
+            FAIL() << "the avatar stands outside the recorded land";
+        }
         EXPECT_EQ(runner.Session()->GetExploredAreas().revision_at(*column),
                   WorldSaveService::kTerrainGenerationRevision);
     }

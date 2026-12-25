@@ -317,7 +317,9 @@ TEST_F(HybridRtGiTest, ResolvedAmbientControlsShapeTracedAndRasterEnergyOnce) {
         "scene_overrides": {"cabin": {"ambient_intensity": 0.5}}
     })";
     const auto model = LookModel::Parse(document, error);
-    ASSERT_TRUE(model.has_value()) << error;
+    if (!model) {
+        FAIL() << "model is missing" << ": " << error;
+    }
     const auto look = model->Resolve("forest", "cabin");
     const glm::vec3 expected(0.125F, 0.5F, 0.75F);
     const auto tiers = std::to_array({&plan, &off});

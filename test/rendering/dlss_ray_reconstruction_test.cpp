@@ -342,7 +342,9 @@ TEST_F(DlssRayReconstruction, MovingShadowRejectsTrailsWithinTheNoiseLimit) {
         ASSERT_TRUE(history.publish(sdk.key, RequiredPlanes()));
     }
     const auto clean = Motion::MeasureGhosting(truth, capture);
-    ASSERT_TRUE(clean);
+    if (!clean) {
+        FAIL() << "ghosting could not be measured";
+    }
     EXPECT_EQ(clean->max_error, 0);
     EXPECT_EQ(clean->trail_px, 0);
 
@@ -356,7 +358,9 @@ TEST_F(DlssRayReconstruction, MovingShadowRejectsTrailsWithinTheNoiseLimit) {
     sdk.bias = -6.0F;
     ExpectFallback(evaluate_shadow(), SelectionReason::QualityRejected);
     const auto trail = Motion::MeasureGhosting(truth, capture);
-    ASSERT_TRUE(trail);
+    if (!trail) {
+        FAIL() << "ghosting could not be measured";
+    }
     EXPECT_LE(trail->max_error, gate.limits.ghosting.max_error);
     EXPECT_GT(trail->trail_px, gate.limits.ghosting.trail_px);
 }

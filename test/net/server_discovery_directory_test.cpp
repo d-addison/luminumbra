@@ -129,7 +129,9 @@ TEST(ServerDiscoveryDirectory, WorldPopulationAndAdmissionAreStrict) {
     server.admission = ServerAdmission::ReturningOnly;
     const auto beacon = EncodeBeacon(server);
     const auto decoded = DecodeBeacon(beacon);
-    ASSERT_TRUE(decoded);
+    if (!decoded) {
+        FAIL() << "the beacon was refused";
+    }
     EXPECT_EQ(*decoded, server);
     EXPECT_EQ(decoded->Humans(), 1);
 

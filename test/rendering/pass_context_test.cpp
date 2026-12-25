@@ -4021,7 +4021,9 @@ TEST(PassContext, GpuTimerPollHalvesAvailabilityCallsWithoutReadingPendingQuerie
     EXPECT_FALSE(pending.total_ms);
     std::size_t pending_count = 0;
     for (const auto& panel : pending.panels) {
-        ASSERT_TRUE(panel);
+        if (!panel) {
+            FAIL() << "panel is missing";
+        }
         for (std::size_t i = 0; i < panel->metric_count; ++i) {
             const auto& metric = panel->metrics[i];
             EXPECT_FALSE(metric.value);
@@ -4043,7 +4045,9 @@ TEST(PassContext, GpuTimerPollHalvesAvailabilityCallsWithoutReadingPendingQuerie
     EXPECT_EQ(polls, single);
     EXPECT_FALSE(invalid.total_ms);
     for (const auto& panel : invalid.panels) {
-        ASSERT_TRUE(panel);
+        if (!panel) {
+            FAIL() << "panel is missing";
+        }
         for (std::size_t i = 0; i < panel->metric_count; ++i) {
             EXPECT_EQ(panel->metrics[i].availability,
                       luminumbra::core::MetricAvailability::Unavailable);
