@@ -82,7 +82,8 @@ TEST(ItemCatalogueTest, ShippedItemsHaveASoundAFallbackAndTheAgreedFood) {
     ASSERT_NE(items, nullptr) << error;
     std::ifstream input(root / "data/common/physical_materials.json", std::ios::binary);
     std::set<std::string> materials;
-    for (const auto& material : Json::parse(input).at("materials"))
+    const auto document = Json::parse(input);
+    for (const auto& material : document.at("materials"))
         materials.insert(material.at("id").get<std::string>());
     for (const auto& [type, name] : items->Types()) {
         const auto* item = items->FindByType(type);

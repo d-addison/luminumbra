@@ -938,7 +938,7 @@ TEST(CreaturePersistence, EveryComponentAndEveryFieldRoundTripsBitExactly) {
     ASSERT_EQ(components.at("WaterSource").at("data").size(), 1u) << "WaterSource";
     ASSERT_EQ(components.at("WaterFlowSource").at("data").size(), 1u) << "WaterFlowSource";
     ASSERT_EQ(components.at("Controller").at("data").size(), 1u);
-    ASSERT_EQ(components.size(), 41u);
+    ASSERT_EQ(components.size(), 42u); // Flight is the newest
     EXPECT_FALSE(components.contains("CreaturePhysics"));
     EXPECT_EQ(components.at("Creature").at("data").at("wish_z_bits"), 0x80000000u);
     const auto bytes = A::SerializeCreatureSnapshot(snapshot);

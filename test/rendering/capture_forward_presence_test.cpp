@@ -418,7 +418,7 @@ protected:
             "float viewDepth; vec3 worldPos; flat float streakAspect; flat float particleSize; "
             "flat float particleAngle; vec4 currClip; vec4 prevClip; flat uint hasMotion; } v;",
             "out VS_OUT { vec2 texCoord; vec4 color; float fade; float heightT; vec3 worldPos; "
-            "vec3 worldNormal; vec4 currClip; vec4 prevClip; } v;"};
+            "vec3 worldNormal; vec4 currClip; vec4 prevClip; flat int coverPage; } v;"};
         const std::array<std::string_view, 4> assignments{
             "v.world_pos=vec3(0,1,0); v.world_normal=vec3(0,1,0); v.body=1.0;",
             "FragPos=vec3(0,0.5,0); Normal=vec3(0,0,1);",
@@ -429,7 +429,7 @@ protected:
             "v.hasMotion=0u;",
             "v.texCoord=vec2(0.5); v.color=vec4(1); v.fade=1; v.heightT=0.5; "
             "v.worldPos=vec3(0); v.worldNormal=vec3(0,1,0); v.currClip=vec4(0,0,0,1); "
-            "v.prevClip=vec4(0,0,0,1);"};
+            "v.prevClip=vec4(0,0,0,1); v.coverPage=0;"};
         return "#version 450 core\n" + std::string(outputs[producer]) +
                "\nvoid main(){ vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2); "
                "gl_Position=vec4(p*2.0-1.0,0,1); " +

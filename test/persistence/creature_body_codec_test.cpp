@@ -52,7 +52,9 @@ entt::entity Creature(entt::registry& r, std::uint64_t id, bool participating = 
     creature.species_id = 1;
     creature.stamina = 0.7f;
     creature.energy = 1.0f / 3.0f;
-    r.emplace<C::CreatureRegionComponent>(e).persistent_id = id;
+    auto& owner = r.emplace<C::CreatureRegionComponent>(e);
+    owner.persistent_id = id;
+    owner.owner_z = -1; // the region of z -7.75
     r.emplace<C::CreatureCoarseComponent>(e);
     r.emplace<C::CreatureControllerComponent>(e, participating);
     auto& motion = r.emplace<C::CreatureLocomotionStateComponent>(e);

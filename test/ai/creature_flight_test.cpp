@@ -21,6 +21,7 @@
 #include "components/CoreComponents.h"
 #include "components/CreatureComponents.h"
 #include "components/MortalComponents.h"
+#include "world/ActiveRegionLedger.h"
 
 namespace {
 
@@ -508,6 +509,12 @@ TEST(CreatureFlight, SaveAndReloadMidFlightGivesTheSameFuture) {
         Drive(r, who, tick % 400 < 200 ? CreatureAction::Wander : CreatureAction::Flee, 1.0f, 0.5f);
     };
     RunTicks(original, w, 137, [&](int t) { drive(original, e, t); });
+    // A session keeps the owning region of a moving animal current; this test has no session.
+    const auto region = Luminumbra::world::ActiveRegionLedger::region_at(
+        original.get<Comp::TransformComponent>(e).position);
+    auto& owner = original.get<Comp::CreatureRegionComponent>(e);
+    owner.owner_x = region.x;
+    owner.owner_z = region.z;
 
     const auto bytes = ai::SerializeCreatureSnapshot(ai::BuildCreatureSnapshot(original));
     ai::CreatureSnapshot loaded;
@@ -553,7 +560,8 @@ TEST(CreatureFlight, SpeciesWithoutFlightDataBehaveBitIdenticallyToBefore) {
     const auto build = [&](entt::registry& r) {
         std::vector<entt::entity> all;
         for (int i = 0; i < 6; ++i) {
-            const auto e = Spawn(r, w.walker, 3.0f * static_cast<float>(i), 2.0f * (i % 3));
+            const auto e =
+                Spawn(r, w.walker, 3.0f * static_cast<float>(i), 2.0f * static_cast<float>(i % 3));
             r.get<Comp::CreatureComponent>(e).is_predator = i == 5;
             r.get<Comp::CreatureComponent>(e).hunger = i == 5 ? 0.9f : 0.1f;
             all.push_back(e);

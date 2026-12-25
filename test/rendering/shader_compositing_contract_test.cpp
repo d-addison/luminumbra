@@ -1005,8 +1005,8 @@ TEST(GlassOitContract, DestroyedBeforeLightingDepthInEveryLifecyclePath) {
     // candidates. In either case every framebuffer precedes depth storage.
     const auto storage = ReadShader("src/luminumbra_client/rendering/rhi/gl/ResourceStorage.cpp");
     const auto retire = ExtractBlock(storage, "void RenderResourceRegistry::destroy_all_owned()");
-    const auto delete_fbos = retire.find("glDeleteFramebuffers(");
-    const auto delete_depth = retire.find("glDeleteRenderbuffers(");
+    const auto delete_fbos = retire.find("retire(fbo_entry, glDeleteFramebuffers)");
+    const auto delete_depth = retire.find("retire(rb_entry, glDeleteRenderbuffers)");
     ASSERT_NE(delete_fbos, std::string::npos);
     ASSERT_NE(delete_depth, std::string::npos);
     EXPECT_LT(delete_fbos, delete_depth);

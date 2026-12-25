@@ -518,7 +518,9 @@ TEST_F(WorldContainersTest, ASaveKeepsContainersAndWhatIsInThem) {
     ASSERT_NE(id, 0u);
     State(id).store.slots[2] = {"log", 2};
     State(id).lid = Box::LidState::Open;
-    const auto placed = Boxes().All();
+    // Copies: the list belongs to the session, and the world may have containers of its own.
+    const auto count = Boxes().All().size();
+    const auto position = Boxes().Find(id)->position_mm;
     const auto before = Everything(*session);
     const auto save = root.path() / "chest";
     ASSERT_TRUE(session->SaveWorldStateTo(save, nullptr, true));
@@ -527,8 +529,9 @@ TEST_F(WorldContainersTest, ASaveKeepsContainersAndWhatIsInThem) {
     State(id).lid = Box::LidState::Closed;
     ASSERT_NE(PlaceAt(104.0f, 104.0f), 0u);
     ASSERT_TRUE(session->LoadWorldStateFrom(save)) << session->GetWorldOpenError();
-    ASSERT_EQ(Boxes().All().size(), placed.size());
-    EXPECT_EQ(Boxes().Find(id)->position_mm, placed.back().position_mm);
+    ASSERT_EQ(Boxes().All().size(), count);
+    ASSERT_NE(Boxes().Find(id), nullptr);
+    EXPECT_EQ(Boxes().Find(id)->position_mm, position);
     EXPECT_EQ(Everything(*session), before);
     EXPECT_EQ(State(id).store.slots[2].count, 2u);
     EXPECT_EQ(State(id).lid, Box::LidState::Open);
