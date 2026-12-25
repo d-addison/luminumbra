@@ -1147,6 +1147,12 @@ public:
     [[nodiscard]] const std::vector<CombatEvents>& CombatLog() const {
         return m_combatLog;
     }
+    // Takes the item out of the hand in this tick's body step and then calls `then` with
+    // it. Call it during a tick, before the bodies step. False when the hand is empty or
+    // already gives its item away. The request ends with the tick: a body that cannot
+    // step keeps its item.
+    using SpentItem = std::function<void(const GroundObject&)>;
+    bool SpendHeldItem(const body::BodyKey& owner, SpentItem then);
     // Gives a new body the item its player held in the save. Call it before the body
     // joins. False leaves the state unchanged.
     bool RestoreHeldItem(const luminumbra::game::BipedPolicy& policy, body::BodyState& state);
@@ -1596,6 +1602,9 @@ private:
     BodyHostTrace m_bodyTrace;
     BodyTickHooks m_bodyTickHooks;
     luminumbra::game::CombatReport m_bodyCombat;
+    // The requests of this tick, and what follows each of them.
+    std::vector<luminumbra::game::CombatSpend> m_handSpends;
+    std::vector<SpentItem> m_handSpendFollowUps;
     std::vector<CombatEvents> m_combatLog;
     std::uint64_t m_combatSerial = 0;
     [[nodiscard]] std::vector<luminumbra::game::CombatTarget> CombatTargets() const;
@@ -1604,6 +1613,7 @@ private:
     [[nodiscard]] luminumbra::game::CombatWorld
     CombatScene(const std::vector<luminumbra::game::CombatTarget>& creatures,
                 const luminumbra::game::CombatProps& props) const;
+    void ApplySpent(std::uint64_t tick);
     void ApplyToProps(const luminumbra::game::CombatReport& report);
     void ApplyCombat(const luminumbra::game::CombatReport& report, std::uint64_t tick);
     void PutDown(GroundObject object, const body::SweepPose& at);

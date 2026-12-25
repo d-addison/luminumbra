@@ -228,6 +228,64 @@ TEST_F(LiveCombatTest, APlayerThatLeavesDropsWhatItHeld) {
     EXPECT_NE(session->GetGroundObjects().find(id), nullptr);
 }
 
+TEST_F(LiveCombatTest, ASpentItemIsGoneFromTheHandAndTheWorld) {
+    const auto id = Take();
+    std::vector<GroundObject> spent;
+    const auto keep = [&](const GroundObject& item) {
+        spent.push_back(item);
+    };
+    EXPECT_FALSE(session->SpendHeldItem(SessionBodyKey(2), keep)) << "an empty hand";
+    ASSERT_TRUE(session->SpendHeldItem(SessionBodyKey(1), keep));
+    EXPECT_FALSE(session->SpendHeldItem(SessionBodyKey(1), keep)) << "it can only go once";
+    EXPECT_TRUE(spent.empty()) << "nothing happens before the body steps";
+    ASSERT_TRUE(Tick());
+
+    ASSERT_EQ(spent.size(), 1u);
+    EXPECT_EQ(spent[0].id, id);
+    EXPECT_EQ(spent[0].type, 7u);
+    EXPECT_FALSE(Hands(1).object.valid());
+    EXPECT_TRUE(session->BodyCustody().empty());
+    EXPECT_EQ(session->GetGroundObjects().find(id), nullptr);
+    ASSERT_FALSE(session->CombatLog().empty());
+    const auto& logged = session->CombatLog().back().report;
+    ASSERT_EQ(logged.spent.size(), 1u);
+    EXPECT_EQ(logged.spent[0].owner, SessionBodyKey(1));
+    ASSERT_TRUE(logged.spent[0].item);
+    EXPECT_EQ(logged.spent[0].item->id, id);
+    EXPECT_TRUE(logged.custody.transfers.empty()) << "it was not dropped";
+
+    // The hand is free again, and no request is left over for the next item.
+    const auto next = Take();
+    ASSERT_TRUE(Wait(5));
+    EXPECT_EQ(Hands(1).object, luminumbra::game::GroundItemKey(next));
+    EXPECT_EQ(spent.size(), 1u);
+}
+
+TEST_F(LiveCombatTest, OnlyTheBodyThatAskedSpendsItsItem) {
+    const auto first = Take();
+    const auto second = Item(100.4f, 101.4f);
+    ASSERT_TRUE(Tick({}, {{2, Input(2, Grab(second))}}));
+    ASSERT_TRUE(Wait(3));
+    ASSERT_EQ(session->BodyCustody().size(), 2u);
+    ASSERT_TRUE(session->SpendHeldItem(SessionBodyKey(2), {}));
+    ASSERT_TRUE(Tick());
+    EXPECT_FALSE(Hands(2).object.valid());
+    EXPECT_EQ(Hands(1).object, luminumbra::game::GroundItemKey(first));
+    ASSERT_EQ(session->BodyCustody().size(), 1u);
+    EXPECT_EQ(session->BodyCustody().front().object.parent, SessionBodyKey(1));
+}
+
+TEST_F(LiveCombatTest, AnItemThatIsSpentIsNotDroppedInTheSameTick) {
+    const auto id = Take();
+    int spent = 0;
+    ASSERT_TRUE(session->SpendHeldItem(SessionBodyKey(1), [&](const GroundObject&) { ++spent; }));
+    ASSERT_TRUE(Tick({}, {{1, Input(1, Hand(body::HandVerb::Drop, Hands(1).grab))}}));
+    ASSERT_TRUE(Wait(3));
+    EXPECT_EQ(spent, 1);
+    EXPECT_EQ(session->GetGroundObjects().find(id), nullptr);
+    EXPECT_TRUE(session->BodyCustody().empty());
+}
+
 TEST_F(LiveCombatTest, ASwingHitsAndPushesTheOtherPlayerOnly) {
     const auto self = State(1).position_mm;
     const auto other = State(2).position_mm;
