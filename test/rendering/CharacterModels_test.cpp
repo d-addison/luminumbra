@@ -1,14 +1,16 @@
 // A character model installed as a local pack: which clip each way of moving picks, what a
 // pack file may say, and a real compiled kit admitted as a figure.
 
-#include "../support/UniqueTempPath.h"
 #include "../support/OptionalValue.h"
+#include "../support/UniqueTempPath.h"
 #include "game/CharacterModels.h"
 #include "game/CharacterMotion.h"
 #include "game/CharacterPack.h"
 #include "game/OwnBody.h"
 #include "luminumbra_common/game/RaceBodies.h"
 #include "player/BodyView.h"
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -50,7 +52,6 @@ void Write(const fs::path& path, const std::string& text) {
     std::ofstream(path, std::ios::binary) << text;
 }
 
-constexpr float kWalk = 3.6f;
 
 MoveInput Input(float speed) {
     MoveInput input;
@@ -61,7 +62,8 @@ MoveInput Input(float speed) {
 TEST(CharacterMotion, SpeedAndStancePickTheClip) {
     const MoveSpeeds speeds;
     EXPECT_EQ(ChooseMove(Input(0.0f), speeds), Move::Idle);
-    EXPECT_EQ(ChooseMove(Input(kWalk), speeds), Move::Walk);
+    EXPECT_EQ(ChooseMove(Input(1.0f), speeds), Move::Walk);
+    EXPECT_EQ(ChooseMove(Input(speeds.jog), speeds), Move::Jog);
     EXPECT_EQ(ChooseMove(Input(speeds.run), speeds), Move::Run);
     auto crouched = Input(0.0f);
     crouched.crouched = true;
@@ -103,9 +105,148 @@ TEST(CharacterMotion, LocomotionFollowsGroundSpeedAndStaysInRange) {
     const MoveSpeeds speeds;
     EXPECT_FLOAT_EQ(ClipRate(Move::Walk, speeds.walk, speeds), 1.0f);
     EXPECT_FLOAT_EQ(ClipRate(Move::Idle, 3.0f, speeds), 1.0f);
-    EXPECT_LE(ClipRate(Move::Run, 100.0f, speeds), 2.0f);
-    EXPECT_GE(ClipRate(Move::Walk, 0.01f, speeds), 0.4f);
+    EXPECT_FLOAT_EQ(ClipRate(Move::Run, 100.0f, speeds), kMaxClipRate);
+    EXPECT_FLOAT_EQ(ClipRate(Move::Walk, 0.01f, speeds), kMinClipRate);
     EXPECT_FLOAT_EQ(ClipRate(Move::Crawl, 0.0f, speeds), 0.0f);
+}
+
+// Walks the speed through `speeds` one frame at a time, as a body would, and returns the moves
+// shown, starting from `first` as the gait before.
+std::vector<Move> Follow(const std::vector<float>& path, Move first, const MoveSpeeds& authored) {
+    std::vector<Move> shown;
+    Move previous = first;
+    for (const float speed : path) {
+        MoveInput input = Input(speed);
+        input.previous = previous;
+        const Move move = ChooseMove(input, authored);
+        shown.push_back(move);
+        previous = move;
+    }
+    return shown;
+}
+
+std::size_t Changes(const std::vector<Move>& shown) {
+    std::size_t changes = 0;
+    for (std::size_t i = 1; i < shown.size(); ++i)
+        changes += shown[i] != shown[i - 1] ? 1u : 0u;
+    return changes;
+}
+
+// The feet of a clip stand still on the ground when the body moves as fast as the clip was
+// authored for, however fast the body goes: the speed of the foot at the ground is the speed of
+// the clip's own ground travel (its authored speed) times the rate it plays at.
+TEST(CharacterMotion, FeetAtTheGroundMoveAsFastAsTheBody) {
+    const MoveSpeeds speeds;
+    struct Case {
+        float speed;
+        Move gait;
+    };
+    for (const Case& c : {Case{1.0f, Move::Walk},
+                          Case{2.5f, Move::Jog},
+                          Case{3.6f, Move::Jog},
+                          Case{4.0f, Move::Jog},
+                          Case{5.0f, Move::Run},
+                          Case{6.0f, Move::Run}}) {
+        const Move move = ChooseMove(Input(c.speed), speeds);
+        EXPECT_EQ(move, c.gait) << c.speed << " m/s";
+        const float rate = ClipRate(move, c.speed, speeds);
+        EXPECT_GT(rate, kMinClipRate) << "the clamp is not what holds the feet at " << c.speed;
+        EXPECT_LT(rate, kMaxClipRate) << "the clamp is not what holds the feet at " << c.speed;
+        EXPECT_NEAR(rate * AuthoredSpeed(move, speeds), c.speed, 1e-4f) << c.speed << " m/s";
+    }
+    // Every speed from a slow walk to the top run stays off the clamp in its own gait.
+    for (float speed = 0.2f; speed <= 6.5f; speed += 0.05f) {
+        const Move move = ChooseMove(Input(speed), speeds);
+        const float rate = ClipRate(move, speed, speeds);
+        EXPECT_GT(rate, kMinClipRate) << speed;
+        EXPECT_LT(rate, kMaxClipRate) << speed;
+    }
+    // The stances follow their own authored speed.
+    EXPECT_NEAR(ClipRate(Move::CrouchWalk, 1.8f, speeds), 1.0f, 1e-6f);
+    EXPECT_NEAR(ClipRate(Move::Crawl, 0.45f, speeds), 0.5f, 1e-6f);
+}
+
+TEST(CharacterMotion, AGaitChangeNeedsASpeedPastTheBoundaryAndDoesNotFlicker) {
+    const MoveSpeeds speeds;
+    // Around the walk to jog boundary at 2 m/s and the jog to run boundary halfway between the
+    // jog and the run (4.8 m/s).
+    for (const float boundary : {2.0f, 4.8f}) {
+        std::vector<float> path;
+        for (int frame = 0; frame < 60; ++frame)
+            path.push_back(boundary + (frame % 2 ? 0.1f : -0.1f));
+        const Move lower = boundary < 3.0f ? Move::Walk : Move::Jog;
+        const Move upper = boundary < 3.0f ? Move::Jog : Move::Run;
+        EXPECT_EQ(Changes(Follow(path, lower, speeds)), 0u) << "from below " << boundary;
+        EXPECT_EQ(Follow(path, lower, speeds).front(), lower);
+        EXPECT_EQ(Changes(Follow(path, upper, speeds)), 0u) << "from above " << boundary;
+        EXPECT_EQ(Follow(path, upper, speeds).front(), upper);
+        // Leaving the band changes the gait once, and coming back inside does not undo it.
+        const auto up = Follow(
+            {boundary - 0.3f, boundary + 0.3f, boundary + 0.1f, boundary - 0.1f}, lower, speeds);
+        EXPECT_EQ(up, (std::vector<Move>{lower, upper, upper, upper}));
+        const auto down = Follow(
+            {boundary + 0.3f, boundary - 0.3f, boundary - 0.1f, boundary + 0.1f}, upper, speeds);
+        EXPECT_EQ(down, (std::vector<Move>{upper, lower, lower, lower}));
+    }
+    EXPECT_EQ(Follow({6.0f}, Move::Walk, speeds).front(), Move::Run) << "a jump over the jog";
+    EXPECT_EQ(Follow({1.0f}, Move::Run, speeds).front(), Move::Walk);
+    // A walk gives way to the jog about 2 m/s and the jog to the run about halfway to it.
+    EXPECT_EQ(ChooseMove(Input(1.9f), speeds), Move::Walk);
+    EXPECT_EQ(ChooseMove(Input(2.1f), speeds), Move::Jog);
+    EXPECT_EQ(ChooseMove(Input(4.7f), speeds), Move::Jog);
+    EXPECT_EQ(ChooseMove(Input(4.9f), speeds), Move::Run);
+}
+
+TEST(CharacterMotion, AKitWithoutAJogSwitchesWhereTheRateChangesLeast) {
+    MoveSpeeds speeds;
+    speeds.jog = 0.0f;
+    const float boundary = std::sqrt(speeds.walk * speeds.run);
+    EXPECT_EQ(ChooseMove(Input(boundary - 0.3f), speeds), Move::Walk);
+    EXPECT_EQ(ChooseMove(Input(boundary + 0.3f), speeds), Move::Run);
+    // At the boundary the walk speeds up by as much as the run slows down.
+    EXPECT_NEAR(ClipRate(Move::Walk, boundary, speeds) * ClipRate(Move::Run, boundary, speeds),
+                1.0f,
+                1e-4f);
+    for (float speed = 0.2f; speed <= 6.5f; speed += 0.05f) {
+        const Move move = ChooseMove(Input(speed), speeds);
+        EXPECT_TRUE(move == Move::Walk || move == Move::Run) << speed;
+        EXPECT_LT(ClipRate(move, speed, speeds), kMaxClipRate) << speed;
+    }
+    // It does not flicker there either.
+    std::vector<float> path;
+    for (int frame = 0; frame < 40; ++frame)
+        path.push_back(boundary + (frame % 2 ? 0.05f : -0.05f));
+    EXPECT_EQ(Changes(Follow(path, Move::Walk, speeds)), 0u);
+    EXPECT_EQ(Changes(Follow(path, Move::Run, speeds)), 0u);
+    // A kit with only a walk walks at any speed, and one without a walk starts with the jog.
+    MoveSpeeds only_walk;
+    only_walk.jog = 0.0f;
+    only_walk.run = 0.0f;
+    EXPECT_EQ(ChooseMove(Input(6.0f), only_walk), Move::Walk);
+    MoveSpeeds no_walk;
+    no_walk.walk = 0.0f;
+    EXPECT_EQ(ChooseMove(Input(1.0f), no_walk), Move::Jog);
+    // The clip the figure takes when the jog is missing from the model.
+    const auto has = [](std::initializer_list<Move> moves) {
+        return [moves](Move move) {
+            return std::ranges::find(moves, move) != moves.end();
+        };
+    };
+    EXPECT_EQ(ResolveMove(Move::Jog, has({Move::Idle, Move::Walk, Move::Run})), Move::Run);
+    EXPECT_EQ(ResolveMove(Move::Jog, has({Move::Idle, Move::Walk})), Move::Walk);
+    EXPECT_EQ(ResolveMove(Move::Run, has({Move::Idle, Move::Walk, Move::Jog})), Move::Jog);
+}
+
+TEST(CharacterMotion, AuthoredSpeedsExistOnlyForLocomotionClips) {
+    const MoveSpeeds speeds;
+    for (const Move move : {Move::Idle, Move::Crouch, Move::Grip, Move::WallPull})
+        EXPECT_EQ(AuthoredSpeed(move, speeds), 0.0f) << ClipOf(move);
+    for (const Move move : {Move::Walk, Move::Jog, Move::Run, Move::CrouchWalk, Move::Crawl})
+        EXPECT_GT(AuthoredSpeed(move, speeds), 0.0f) << ClipOf(move);
+    EXPECT_EQ(ClipRate(Move::Walk, std::nanf(""), speeds), 1.0f);
+    MoveSpeeds none;
+    none.walk = 0.0f;
+    EXPECT_EQ(ClipRate(Move::Walk, 3.0f, none), 1.0f) << "no authored speed: play as authored";
 }
 
 constexpr const char* kGoodPack =
@@ -120,6 +261,52 @@ TEST(CharacterPack, ParsesAndResolvesMissingRolesToTheNextOne) {
     ASSERT_NE(pack.Resolve(CharacterRole::Visitor), nullptr);
     EXPECT_EQ(pack.Resolve(CharacterRole::Visitor)->kit, "a/rig.body_rig.manifest.json");
     EXPECT_EQ(pack.Resolve(CharacterRole::Villager)->albedo, "a/c.ltex");
+}
+
+TEST(CharacterPack, ReadsTheAuthoredSpeedOfEachLocomotionClip) {
+    CharacterPack pack;
+    std::vector<std::string> errors;
+    const std::string text =
+        R"({"schema":"luminumbra.character_pack.v1","race":"dipsnout",
+            "clip_speeds_m_s":{"walk":1.25,"jog":3.6,"run":6,"crouch_walk":1.8,"crawl":0.9},
+            "roles":{"player":{"kit":"a/rig.body_rig.manifest.json"}}})";
+    ASSERT_TRUE(ParseCharacterPack(text, pack, errors)) << (errors.empty() ? "" : errors.front());
+    EXPECT_FLOAT_EQ(pack.clip_speeds.walk, 1.25f);
+    EXPECT_FLOAT_EQ(pack.clip_speeds.jog, 3.6f);
+    EXPECT_FLOAT_EQ(pack.clip_speeds.run, 6.0f);
+    EXPECT_FLOAT_EQ(pack.clip_speeds.crouch_walk, 1.8f);
+    EXPECT_FLOAT_EQ(pack.clip_speeds.crawl, 0.9f);
+    CharacterPack without;
+    ASSERT_TRUE(ParseCharacterPack(kGoodPack, without, errors));
+    EXPECT_EQ(without.clip_speeds, CharacterClipSpeeds{}) << "a pack may state none";
+}
+
+TEST(CharacterPack, RefusesAClipSpeedThatIsNotAPositiveFiniteNumber) {
+    const auto parse = [](const std::string& speeds) {
+        CharacterPack pack;
+        std::vector<std::string> errors;
+        const bool ok = ParseCharacterPack(
+            R"({"schema":"luminumbra.character_pack.v1","race":"dipsnout","clip_speeds_m_s":)" +
+                speeds + R"(,"roles":{"player":{"kit":"a/rig.body_rig.manifest.json"}}})",
+            pack,
+            errors);
+        return std::pair{ok, errors};
+    };
+    EXPECT_TRUE(parse(R"({"walk":1.25})").first);
+    for (const char* bad : {R"({"walk":0})",
+                            R"({"walk":-1.25})",
+                            R"({"run":"fast"})",
+                            R"({"jog":null})",
+                            R"({"crawl":true})",
+                            R"({"run":1e999})",
+                            R"({"run":21})",
+                            R"({"sprint":9})",
+                            R"([1.25])",
+                            R"(3.6)"}) {
+        const auto [ok, errors] = parse(bad);
+        EXPECT_FALSE(ok) << bad;
+        EXPECT_FALSE(errors.empty()) << bad;
+    }
 }
 
 TEST(CharacterPack, ReadsTheThreeTextures) {
@@ -253,21 +440,26 @@ TEST(CharacterModelsTest, ABrokenPackIsReportedAndSkipped) {
     EXPECT_TRUE(models.empty());
 }
 
+constexpr const char* kTesterSpeeds = R"("clip_speeds_m_s":{"walk":1.25,"run":6.0},)";
+
 // A compiled biped installed as the pack "tester" below `root`. `fields` are more fields of its
-// player role.
-void InstallTester(const fs::path& root, const std::string& fields = {}) {
+// player role, `speeds` is the pack's clip_speeds_m_s member with its comma ("" for none), and
+// `clips` are the clips of the kit.
+void InstallTester(const fs::path& root,
+                   const std::string& fields = {},
+                   const std::string& speeds = kTesterSpeeds,
+                   const std::vector<std::string>& clips = {"idle", "walk", "run"}) {
     const auto pack = root / kCharacterPacksDirectory / "tester";
     fs::create_directories(pack);
-    Luminumbra::BodyKitFixture::WriteBipedSources(pack, {"idle", "walk", "run"});
+    Luminumbra::BodyKitFixture::WriteBipedSources(pack, clips);
     testing::internal::CaptureStderr();
     EXPECT_TRUE(process_gltf_checked((pack / "rig.gltf").string(), (pack / "rig.lmesh").string()));
     (void)testing::internal::GetCapturedStderr();
     fs::remove(pack / "rig.gltf");
     fs::remove(pack / "rig.body_rig_source.json");
     Write(pack / kCharacterPackFile,
-          R"({"schema":"luminumbra.character_pack.v1","race":"tester",
-              "roles":{"player":{"kit":"rig.body_rig.manifest.json")" +
-              fields + "}}}");
+          R"({"schema":"luminumbra.character_pack.v1","race":"tester",)" + speeds +
+              R"("roles":{"player":{"kit":"rig.body_rig.manifest.json")" + fields + "}}}");
 }
 
 TEST(CharacterModelsTest, AnInstalledKitBecomesAFigureThatPicksItsClips) {
@@ -310,6 +502,120 @@ TEST(CharacterModelsTest, AnInstalledKitBecomesAFigureThatPicksItsClips) {
     EXPECT_EQ(visitors.FigureFor(key), nullptr) << "an uninstalled race stays a box";
 }
 
+// A kit's clips play at the speed the pack says they were authored at, not at the body's gait
+// speed: at that ground speed they play at their own rate.
+TEST(CharacterModelsTest, ClipsPlayAtGroundSpeedOverTheirAuthoredSpeed) {
+    const TempDir temp;
+    InstallTester(temp.path(),
+                  "",
+                  R"("clip_speeds_m_s":{"walk":1.25,"jog":3.0,"run":6.0},)",
+                  {"idle", "walk", "jog", "run"});
+    CharacterModels models;
+    std::vector<std::string> errors;
+    ASSERT_EQ(models.Load(temp.path(), luminumbra::game::RaceBodies{}, errors), 1u)
+        << (errors.empty() ? "" : errors.front());
+    const auto* figure = models.Find("tester", CharacterRole::Player);
+    ASSERT_NE(figure, nullptr);
+    EXPECT_FLOAT_EQ(figure->speeds().walk, 1.25f);
+    EXPECT_FLOAT_EQ(figure->speeds().jog, 3.0f);
+    EXPECT_FLOAT_EQ(figure->speeds().run, 6.0f);
+    EXPECT_FLOAT_EQ(figure->speeds().crouch, 0.0f) << "no such clip in the kit";
+    App::FigurePlay play;
+    luminumbra::animation::Pose pose;
+    App::FigureMotion motion;
+    motion.speed = 2.5f;
+    figure->Pose(motion, 0.0f, play, pose);
+    EXPECT_EQ(play.gait, static_cast<std::uint8_t>(Move::Jog)) << "2.5 m/s is the jog";
+    const float before = play.time;
+    figure->Pose(motion, 0.01f, play, pose);
+    // 2.5 m/s over a jog authored at 3 m/s: five sixths of the clip's own time.
+    EXPECT_NEAR(play.time - before, 0.01f * 2.5f / 3.0f, 1e-6f);
+}
+
+// Walking into a jog and into a run goes on from the same point of the step: the feet do not
+// start the cycle again.
+TEST(CharacterModelsTest, ChangingGaitKeepsThePhaseOfTheStep) {
+    const TempDir temp;
+    InstallTester(temp.path(),
+                  "",
+                  R"("clip_speeds_m_s":{"walk":1.25,"jog":3.6,"run":6.0},)",
+                  {"idle", "walk", "jog", "run"});
+    CharacterModels models;
+    std::vector<std::string> errors;
+    ASSERT_EQ(models.Load(temp.path(), luminumbra::game::RaceBodies{}, errors), 1u)
+        << (errors.empty() ? "" : errors.front());
+    const auto* figure = models.Find("tester", CharacterRole::Player);
+    ASSERT_NE(figure, nullptr);
+    App::FigurePlay play;
+    luminumbra::animation::Pose pose;
+    App::FigureMotion motion;
+    motion.speed = 1.25f;
+    const float walk_length = figure->duration(Move::Walk);
+    ASSERT_GT(walk_length, 0.0f);
+    const float frame = walk_length / 8.0f;
+    for (int i = 0; i < 3; ++i)
+        figure->Pose(motion, frame, play, pose);
+    const float walking = play.time / walk_length;
+    ASSERT_GT(walking, 0.2f);
+    ASSERT_LT(walking, 0.8f);
+    for (const Move gait : {Move::Jog, Move::Run, Move::Walk}) {
+        motion.speed = gait == Move::Jog ? 3.0f : gait == Move::Run ? 5.5f : 1.0f;
+        const float before = play.time / figure->duration(gait == Move::Jog   ? Move::Walk
+                                                          : gait == Move::Run ? Move::Jog
+                                                                              : Move::Run);
+        figure->Pose(motion, 0.0f, play, pose);
+        const float after = play.time / figure->duration(gait);
+        EXPECT_NEAR(after, before, 1e-4f) << ClipOf(gait);
+        EXPECT_EQ(play.gait, static_cast<std::uint8_t>(gait));
+    }
+    EXPECT_EQ(play.gait, static_cast<std::uint8_t>(Move::Walk));
+}
+
+// Standing still, crouching and the grip are not gaits: nothing of the last gait is held then.
+TEST(CharacterModelsTest, AGaitIsRememberedOnlyWhileTheBodyKeepsOne) {
+    const TempDir temp;
+    InstallTester(temp.path());
+    CharacterModels models;
+    std::vector<std::string> errors;
+    ASSERT_EQ(models.Load(temp.path(), luminumbra::game::RaceBodies{}, errors), 1u);
+    const auto* figure = models.Find("tester", CharacterRole::Player);
+    ASSERT_NE(figure, nullptr);
+    App::FigurePlay play;
+    luminumbra::animation::Pose pose;
+    App::FigureMotion motion;
+    motion.speed = 6.0f;
+    figure->Pose(motion, 0.01f, play, pose);
+    EXPECT_EQ(play.gait, static_cast<std::uint8_t>(Move::Run));
+    motion.speed = 0.0f;
+    figure->Pose(motion, 0.01f, play, pose);
+    EXPECT_EQ(play.gait, 0u);
+}
+
+// A kit with a locomotion clip whose speed the pack does not give would slide its feet: the pack
+// is refused with the clip named, and the stand-in stays.
+TEST(CharacterModelsTest, AClipWithoutAuthoredSpeedRefusesThePack) {
+    const std::vector<std::string> speeds{
+        "",
+        R"("clip_speeds_m_s":{"walk":1.25},)",
+        R"("clip_speeds_m_s":{"run":6.0},)",
+        R"("clip_speeds_m_s":{"walk":1.25,"run":6.0,"jog":3.6},)"};
+    for (std::size_t i = 0; i < speeds.size(); ++i) {
+        const TempDir temp;
+        InstallTester(temp.path(), "", speeds[i]);
+        CharacterModels models;
+        std::vector<std::string> errors;
+        const std::size_t made = models.Load(temp.path(), luminumbra::game::RaceBodies{}, errors);
+        // The last pack states a speed for a clip the kit does not have: that is harmless.
+        if (i + 1 == speeds.size()) {
+            EXPECT_EQ(made, 1u) << (errors.empty() ? "" : errors.front());
+            continue;
+        }
+        EXPECT_EQ(made, 0u) << "case " << i;
+        ASSERT_FALSE(errors.empty()) << "case " << i;
+        EXPECT_NE(errors.front().find("clip_speeds_m_s"), std::string::npos) << errors.front();
+    }
+}
+
 // The compiled Lowhead pack is not part of the repository. Where it is installed
 // (tools/assets/character_kit.py lowhead ...) the game root is the folder named by
 // LUMINUMBRA_GAME_ROOT, or the working folder; elsewhere the test says so and skips.
@@ -326,8 +632,11 @@ TEST(CharacterModelsTest, TheInstalledLowheadPackIsAFigureForEveryRoleAndHidesIt
     for (const auto role : {CharacterRole::Player, CharacterRole::Visitor, CharacterRole::Villager}) {
         const auto* figure = models.Find("lowhead", role);
         ASSERT_NE(figure, nullptr) << RoleName(role);
-        for (std::size_t move = 0; move < static_cast<std::size_t>(Move::Count); ++move)
+        for (std::size_t move = 0; move < static_cast<std::size_t>(Move::Count); ++move) {
+            if (static_cast<Move>(move) == Move::Jog)
+                continue; // optional
             EXPECT_TRUE(figure->Has(static_cast<Move>(move))) << kMoveClips[move];
+        }
     }
     const auto* own = models.Find("lowhead", CharacterRole::Player);
     ASSERT_NE(own, nullptr);

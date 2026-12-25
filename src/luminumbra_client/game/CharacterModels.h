@@ -54,6 +54,11 @@ public:
     [[nodiscard]] std::size_t clips() const {
         return m_clips.size();
     }
+    // The length in seconds of the clip of a move, 0 when the kit has none.
+    [[nodiscard]] float duration(Move move) const {
+        const int clip = m_clip_of[static_cast<std::size_t>(move)];
+        return clip < 0 ? 0.0f : m_clips[static_cast<std::size_t>(clip)].duration;
+    }
     // The head's triangles that the own view hides at a detail level (0 is the full detail); the
     // last range serves any coarser level. Empty when the pack names none.
     [[nodiscard]] IndexRange HeadHidden(std::size_t level) const {
@@ -64,7 +69,7 @@ public:
     // Where the hand socket is, in the model's own space, for a pose made by Pose(). Empty when
     // the kit has no such socket.
     [[nodiscard]] std::optional<glm::mat4> HandFrame(const luminumbra::animation::Pose& pose) const;
-    // The ground speeds the clips were authored for.
+    // The ground speeds the clips of this kit were authored at (0: it has no such clip).
     [[nodiscard]] const MoveSpeeds& speeds() const {
         return m_speeds;
     }
@@ -88,8 +93,9 @@ private:
 class CharacterModels {
 public:
     // Looks at every pack below <root>/game-assets/characters. A missing directory is no
-    // problem. A pack that cannot be used is reported in `errors` and skipped. `races` gives
-    // the gait speeds the clips follow. Returns how many figures were made.
+    // problem. A pack that cannot be used is reported in `errors` and skipped. The clips follow
+    // the speeds the pack states (`clip_speeds_m_s`); `races` is not read for them. Returns how
+    // many figures were made.
     std::size_t Load(const std::filesystem::path& root,
                      const luminumbra::game::RaceBodies& races,
                      std::vector<std::string>& errors);

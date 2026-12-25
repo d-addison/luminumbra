@@ -9,11 +9,13 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <fstream>
 #include <iterator>
 #include <stdexcept>
+#include <utility>
 
 namespace Luminumbra::Client {
 namespace {
@@ -75,17 +77,35 @@ void CharacterFigure::Pose(const App::FigureMotion& motion,
                           .crouched = motion.crouched,
                           .lying = motion.lying,
                           .holding = motion.holding,
-                          .wall_ahead = motion.wall_ahead};
+                          .wall_ahead = motion.wall_ahead,
+                          .previous = static_cast<Move>(play.gait)};
     const auto move = ResolveMove(ChooseMove(input, m_speeds), [&](Move m) { return Has(m); });
+    // The move a clip of this figure stands for.
+    const auto moveOf = [&](int clip) -> std::optional<Move> {
+        for (std::size_t i = 0; i < m_clip_of.size(); ++i)
+            if (clip >= 0 && m_clip_of[i] == clip)
+                return static_cast<Move>(i);
+        return std::nullopt;
+    };
     if (move) {
         const int clip = m_clip_of[static_cast<std::size_t>(*move)];
         if (play.clip != clip) {
+            const auto before = moveOf(play.clip);
             play.from = play.clip;
             play.from_time = play.time;
             play.blend = play.from >= 0 ? 0.0f : 1.0f;
             play.clip = clip;
             play.time = 0.0f;
+            // Walk, jog and run are cycles of the same steps: carry the phase over, so that the
+            // feet go on from where they were instead of starting the step again.
+            if (before && IsGait(*before) && IsGait(*move)) {
+                const float left = m_clips[static_cast<std::size_t>(play.from)].duration;
+                const float right = m_clips[static_cast<std::size_t>(clip)].duration;
+                if (left > 0.0f && right > 0.0f)
+                    play.time = Wrap(play.from_time / left, 1.0f) * right;
+            }
         }
+        play.gait = IsGait(*move) ? static_cast<std::uint8_t>(*move) : std::uint8_t{0};
         const auto& current = m_clips[static_cast<std::size_t>(clip)];
         play.time =
             Wrap(play.time + ClipRate(*move, motion.speed, m_speeds) * seconds, current.duration);
@@ -93,8 +113,10 @@ void CharacterFigure::Pose(const App::FigureMotion& motion,
         if (play.blend < 1.0f && play.from >= 0 &&
             static_cast<std::size_t>(play.from) < m_clips.size()) {
             const auto& left = m_clips[static_cast<std::size_t>(play.from)];
+            const auto leaving = moveOf(play.from);
+            const float rate = leaving ? ClipRate(*leaving, motion.speed, m_speeds) : 1.0f;
             play.blend = std::min(1.0f, play.blend + seconds / kBlendSeconds);
-            play.from_time = Wrap(play.from_time + seconds, left.duration);
+            play.from_time = Wrap(play.from_time + rate * seconds, left.duration);
             out = anim::BlendPoses(
                 anim::SamplePose(m_skeleton, left, play.from_time), out, play.blend);
         } else {
@@ -174,7 +196,7 @@ std::size_t CharacterModels::Load(const fs::path& root,
 }
 
 bool CharacterModels::LoadPack(const fs::path& directory,
-                               const luminumbra::game::RaceBodies& races,
+                               const luminumbra::game::RaceBodies&,
                                std::vector<std::string>& errors) {
     const std::string name = directory.filename().string();
     CharacterPack pack;
@@ -193,11 +215,6 @@ bool CharacterModels::LoadPack(const fs::path& directory,
         errors.push_back("character pack " + name + ": race " + pack.race + " is already loaded");
         return false;
     }
-    const auto& body = races.Find(pack.race);
-    const MoveSpeeds speeds{.walk = static_cast<float>(body.speeds_mm_s[0]) / 1000.0f,
-                            .run = static_cast<float>(body.speeds_mm_s[1]) / 1000.0f,
-                            .crouch = static_cast<float>(body.speeds_mm_s[2]) / 1000.0f,
-                            .crawl = static_cast<float>(body.speeds_mm_s[3]) / 1000.0f};
     std::vector<Entry> made;
     std::vector<TextureFiles> textures = m_textures;
     try {
@@ -215,7 +232,6 @@ bool CharacterModels::LoadPack(const fs::path& directory,
             figure->m_race = pack.race;
             figure->m_mesh = MeshOf(manifest, text).string();
             figure->m_scale = pack.scale;
-            figure->m_speeds = speeds;
             figure->m_skeleton = anim::BuildSkeleton(*kit.mesh);
             figure->m_clip_of.fill(-1);
             const auto add = [&](const App::BodyKitClip& listed) {
@@ -262,6 +278,42 @@ bool CharacterModels::LoadPack(const fs::path& directory,
             }
             if (!figure->Has(Move::Idle))
                 throw std::invalid_argument(std::string(RoleName(role)) + " has no idle clip");
+            // A locomotion clip plays at ground speed / the speed it was authored at, so the pack
+            // has to say it: a clip without one would slide its feet, and a role is refused.
+            const std::array<std::pair<Move, float>, 5> authored{
+                {{Move::Walk, pack.clip_speeds.walk},
+                 {Move::Jog, pack.clip_speeds.jog},
+                 {Move::Run, pack.clip_speeds.run},
+                 {Move::CrouchWalk, pack.clip_speeds.crouch_walk},
+                 {Move::Crawl, pack.clip_speeds.crawl}}};
+            MoveSpeeds speeds{
+                .walk = 0.0f, .jog = 0.0f, .run = 0.0f, .crouch = 0.0f, .crawl = 0.0f};
+            for (const auto& [move, speed] : authored) {
+                if (!figure->Has(move))
+                    continue;
+                if (!(speed > 0.0f))
+                    throw std::invalid_argument(
+                        std::string(RoleName(role)) + " has a " + std::string(ClipOf(move)) +
+                        " clip but the pack gives no clip_speeds_m_s for it");
+                switch (move) {
+                    case Move::Walk:
+                        speeds.walk = speed;
+                        break;
+                    case Move::Jog:
+                        speeds.jog = speed;
+                        break;
+                    case Move::Run:
+                        speeds.run = speed;
+                        break;
+                    case Move::CrouchWalk:
+                        speeds.crouch = speed;
+                        break;
+                    default:
+                        speeds.crawl = speed;
+                        break;
+                }
+            }
+            figure->m_speeds = speeds;
             const TextureFiles files_here{
                 files.albedo.empty() ? fs::path{} : directory / files.albedo,
                 files.normal.empty() ? fs::path{} : directory / files.normal,

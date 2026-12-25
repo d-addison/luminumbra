@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compiles a character source into an installable pack: game-assets/characters/<race>/.
 
-The sources (a skinned GLB, its .body_rig_source.json and three PNG maps) are made elsewhere
+The sources (a skinned GLB, its .body_rig_source.json and the PNG maps) are made elsewhere
 and are never committed. Run this again whenever a new GLB with the same skeleton arrives:
 
     python3 -I -B tools/assets/character_kit.py lowhead \
@@ -12,9 +12,13 @@ the rig source and the checks. The tool
 
 * writes a corrected copy of the rig source (the delivered file is never edited),
 * compiles the GLB with `asset_processor --skinned-morph`,
-* encodes the three maps to KTX2 (largest side 4096, the Ultra limit),
+* encodes the maps of the recipe (albedo, normal and orm; a race may have fewer, but never a
+  normal or orm map without an albedo) to KTX2 (largest side 4096, the Ultra limit),
 * puts the triangles of the hide joint (the neck, head included) first at every detail level and
   records the one run for the player's own view; it refuses a run that is not one from index 0,
+* copies the authored ground speed of each locomotion clip (`clip_speeds_m_s` of the rig source,
+  walk, jog, run, crouch_walk, crawl) into character.json and refuses a clip without a positive
+  finite one; the game plays a clip at ground speed / that speed, so its feet do not slide,
 * writes character.json, runs tools/check_model_pack.py on the result, and
 * measures the eye in the idle, crouch and crawl clips against data/common/game/races.json.
 """
@@ -37,6 +41,9 @@ RECIPES = Path(__file__).resolve().parent / "character_kits"
 PACK_SCHEMA = "luminumbra.character_pack.v1"
 MAX_SIDE = 4096  # the Ultra limit of moving models
 STANCES = ("stand", "crouch", "crawl")
+LOCOMOTION_CLIPS = ("walk", "jog", "run", "crouch_walk", "crawl")
+MAX_CLIP_SPEED = 20.0  # metres per second, the largest authored speed a pack may state
+CLIP_SPEEDS_KEY = "clip_speeds_m_s"
 STANCE_CLIPS = {"stand": "idle", "crouch": "crouch", "crawl": "crawl"}
 
 
@@ -243,8 +250,43 @@ def load_recipe(race: str) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def clip_speeds_of(rig: dict, where: str = "") -> dict[str, float]:
+    """The authored ground speed of each locomotion clip in a rig source (empty: none)."""
+    speeds = rig.get(CLIP_SPEEDS_KEY, {})
+    if not isinstance(speeds, dict):
+        raise SystemExit(f"{where}{CLIP_SPEEDS_KEY} must name a speed for each locomotion clip")
+    for name, value in speeds.items():
+        if name not in LOCOMOTION_CLIPS:
+            raise SystemExit(f"{where}{CLIP_SPEEDS_KEY}.{name}: not a locomotion clip "
+                             f"({', '.join(LOCOMOTION_CLIPS)})")
+        if (isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
+                or not 0 < value <= MAX_CLIP_SPEED):
+            raise SystemExit(f"{where}{CLIP_SPEEDS_KEY}.{name} must be a speed above 0 and at most "
+                             f"{MAX_CLIP_SPEED:g} m/s, not {value!r}")
+    return {name: float(value) for name, value in speeds.items()}
+
+
+def staged_clips(stage: Path, stem: str) -> list[str]:
+    """The clip names compiled next to the mesh: <stem>.<clip>.lanim."""
+    prefix, suffix = f"{stem}.", ".lanim"
+    return sorted(f.name[len(prefix):-len(suffix)] for f in stage.iterdir()
+                  if f.name.startswith(prefix) and f.name.endswith(suffix) and len(f.name) > len(prefix + suffix))
+
+
+def pack_clip_speeds(speeds: dict[str, float], clips: list[str], where: str = "") -> dict[str, float]:
+    """The speeds for the locomotion clips the kit has; each one needs a speed."""
+    present = [name for name in LOCOMOTION_CLIPS if name in clips]
+    missing = [name for name in present if name not in speeds]
+    if missing:
+        raise SystemExit(f"{where}no {CLIP_SPEEDS_KEY} for the clip {', '.join(missing)}: the rig source "
+                         f"must give the authored ground speed of every locomotion clip")
+    return {name: speeds[name] for name in present}
+
+
 def correct_rig_source(source: Path, destination: Path, corrections: list[dict]) -> None:
     rig = json.loads(source.read_text(encoding="utf-8"))
+    # Not a field of the rig source the engine reads: it goes to the pack (see build()).
+    rig.pop(CLIP_SPEEDS_KEY, None)
     for correction in corrections:
         role = next((r for r in rig["roles"] if r["id"] == correction["role"]), None)
         if role is None:
@@ -266,9 +308,21 @@ def run(command: list[str]) -> None:
         raise SystemExit(f"{' '.join(command[:3])} failed ({done.returncode}):\n{done.stdout[-600:]}{done.stderr[-600:]}")
 
 
-def stance_eyes(pack_dir: Path, stem: str, recipe: dict) -> dict:
+def eye_in_head(recipe: dict, rig_source: Path) -> list[float]:
+    """The eye in the head's frame: the recipe's correction, else the one the rig source has."""
+    for correction in recipe.get("rig_corrections", []):
+        if correction["role"] == "eye":
+            return list(correction["t"])
+    rig = json.loads(rig_source.read_text(encoding="utf-8"))
+    eye = next((r for r in rig["roles"] if r["id"] == "eye"), None)
+    if eye is None:
+        raise SystemExit("the rig source has no eye role")
+    return list(eye.get("local", {}).get("t", [0.0, 0.0, 0.0]))
+
+
+def stance_eyes(pack_dir: Path, stem: str, recipe: dict, rig_source: Path) -> dict:
     mesh = read_lmesh(pack_dir / f"{stem}.lmesh")
-    eye = recipe["rig_corrections"][0]["t"]
+    eye = eye_in_head(recipe, rig_source)
     result = {}
     for stance, clip_name in STANCE_CLIPS.items():
         clip_path = pack_dir / f"{stem}.{clip_name}.lanim"
@@ -299,6 +353,8 @@ def build(race: str, source: Path, out: Path, processor: Path, rig_source: Path 
         if not needed.is_file():
             raise SystemExit(f"missing source file {needed}")
     maps = {kind: source / name for kind, name in recipe["textures"].items()}
+    if set(maps) - {"albedo", "normal", "orm"} or (maps and "albedo" not in maps):
+        raise SystemExit("the recipe's textures are albedo, normal and orm, and need an albedo")
     for kind, path in maps.items():
         width, height = png_side(path)
         if width != height or width & (width - 1) or not 4 <= width <= MAX_SIDE:
@@ -309,11 +365,13 @@ def build(race: str, source: Path, out: Path, processor: Path, rig_source: Path 
         work = Path(tempfile.mkdtemp(prefix=".src-", dir=out.parent))
         try:
             shutil.copyfile(glb, work / f"{stem}.glb")
-            correct_rig_source(rig, work / f"{stem}.body_rig_source.json", recipe["rig_corrections"])
+            correct_rig_source(rig, work / f"{stem}.body_rig_source.json", recipe.get("rig_corrections", []))
             run([str(processor), str(work / f"{stem}.glb"), str(stage / f"{stem}.lmesh"), "--skinned-morph"])
         finally:
             shutil.rmtree(work)
         for kind, suffix in (("albedo", "color"), ("normal", "normal"), ("orm", "orm")):
+            if kind not in maps:
+                continue
             run([str(processor), "--encode-ktx2", suffix, str(maps[kind]), str(stage / f"{stem}_{kind}.ktx2")])
         mesh = read_lmesh(stage / f"{stem}.lmesh")
         hide = recipe.get("hide_joint", recipe["head_joint"])
@@ -321,11 +379,14 @@ def build(race: str, source: Path, out: Path, processor: Path, rig_source: Path 
         mesh = read_lmesh(stage / f"{stem}.lmesh")
         ranges = head_ranges(mesh, hide)
         check_hidden_run(ranges, f"{stem}: ")
-        player = {"kit": f"{stem}.body_rig.manifest.json", "albedo": f"{stem}_albedo.ktx2",
-                  "normal": f"{stem}_normal.ktx2", "orm": f"{stem}_orm.ktx2",
+        player = {"kit": f"{stem}.body_rig.manifest.json",
+                  **{kind: f"{stem}_{kind}.ktx2" for kind in ("albedo", "normal", "orm") if kind in maps},
                   "head_hidden": [{"first": r["first"], "count": r["count"]} for r in ranges],
                   "hand": recipe["hand"]}
+        rig_speeds = clip_speeds_of(json.loads(rig.read_text(encoding="utf-8")), f"{stem}: ")
+        speeds = pack_clip_speeds(rig_speeds, staged_clips(stage, stem), f"{stem}: ")
         pack = {"schema": PACK_SCHEMA, "race": race, "scale": recipe.get("scale", 1.0),
+                CLIP_SPEEDS_KEY: speeds,
                 "roles": {"player": player, "visitor": {k: v for k, v in player.items() if k != "head_hidden"}}}
         (stage / "character.json").write_text(json.dumps(pack, indent=2) + "\n", encoding="utf-8")
         for level, r in enumerate(ranges):
@@ -363,7 +424,8 @@ def main(argv: list[str] | None = None) -> int:
     if done.returncode != 0:
         print(done.stderr.strip(), file=sys.stderr)
         return done.returncode
-    measured = stance_eyes(out, recipe["name"], recipe)
+    rig_file = args.rig_source or args.source / recipe["rig_source"]
+    measured = stance_eyes(out, recipe["name"], recipe, rig_file)
     worst = 0.0
     for line in compare_with_races(measured, races, args.race):
         print(line)

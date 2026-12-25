@@ -29,6 +29,8 @@ struct FigurePlay {
     float time = 0.0f;      // seconds into `clip`
     float from_time = 0.0f; // seconds into `from`
     float blend = 1.0f;
+    std::uint8_t gait =
+        0; // the walk, jog or run last shown (a Move), 0 when none: for the hysteresis
 };
 
 class PlayerFigure {
