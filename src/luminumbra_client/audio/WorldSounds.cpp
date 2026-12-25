@@ -14,23 +14,22 @@ namespace {
 namespace body = luminumbra::body;
 using namespace Detail;
 
-// Sustained sounds of the listener's surroundings. One source per key.
+// Sustained sounds of the listener's surroundings. One source per key, one key per place.
+constexpr std::size_t kRoundPlaces = 5;
+constexpr std::size_t kAirPlaces = 3;
 enum Bed : std::uint64_t {
-    kWindOpen = 1,
-    kWindSheltered,
-    kRainOpen,
-    kRainSheltered,
-    kLeaves,
-    kShore,
-    kAir,
-    kWindSide,                  // and the next one
-    kRainRound = kWindSide + 2, // and the next two
+    kWindRound = 1,
+    kRainRound = kWindRound + kRoundPlaces,
+    kAir = kRainRound + kRoundPlaces,
+    kLeaves = kAir + kAirPlaces,
+    kShore = kLeaves + 2,
 };
 
 constexpr std::uint64_t kStrikeSalt = 0x53;
 constexpr std::uint64_t kCueSalt = 0x43;
 constexpr std::uint64_t kThunderSalt = 0x54;
 constexpr std::uint64_t kFireSalt = 0x46;
+constexpr std::uint64_t kSnapSalt = 0x73;
 constexpr std::uint64_t kSlideSalt = 0x4c;
 constexpr std::uint64_t kClimbSalt = 0x4d;
 constexpr std::uint64_t kBreathSalt = 0x42;
@@ -51,17 +50,33 @@ constexpr float kAirFullMmS = 45'000.0f;
 // The wind at which outdoor wind is at full strength.
 constexpr float kFullWindMps = 20.0f;
 constexpr float kFarThunderM = 1'500.0f;
-constexpr float kUpwindM = 10.0f;
-constexpr float kOpeningM = 6.0f;
-// Open wind is mostly heard from where it blows, the rest from both sides behind.
+// Wind and rain are heard from this many places around the listener, rain from a little
+// above the ear. Wind is mostly heard from where it blows.
+constexpr float kWindM = 10.0f;
 constexpr float kUpwindPart = 0.4f;
-constexpr float kWindSideTurn = 1.92f; // 110 degrees
-// Rain falls all around: this many places on a circle, a little above the ear.
-constexpr std::size_t kRainPlaces = 4;
-constexpr float kRainRoundM = 8.0f;
+constexpr float kRainM = 8.0f;
 constexpr float kRainAboveM = 3.0f;
-constexpr float kQuietestShare = 0.003f;
+constexpr float kRainTurn = 0.45f;
+// Under cover they draw together towards the opening, which becomes their source.
+constexpr float kOpeningM = 6.0f;
+constexpr float kDrawTogether = 0.65f;
+// The air of a cave is close and on every side.
+constexpr float kAirM = 3.0f;
+constexpr float kAirTurn = 0.4f;
+// A tree and a stretch of shore are wide: two halves, this far from the middle.
+constexpr float kTreeHalfM = 3.0f;
+constexpr float kShoreHalfM = 5.0f;
+constexpr float kHalfDb = -3.0f;
+// The low air of a cave belongs to closed spaces, not to the foot of a cliff.
+constexpr float kEnclosedBelow = 0.4f;
 constexpr float kSmoulderHeat = 0.05f;
+constexpr float kCrackleRangeM = 25.0f;
+constexpr float kCracklePauseS = 0.9f; // Mean, at half heat.
+constexpr float kLongestPauseS = 6.0f;
+constexpr float kTogetherOdds = 0.35f; // That the next snap follows at once.
+constexpr float kPopOdds = 0.12f;
+constexpr float kFireWideM = 0.8f;
+constexpr float kFireHalfM = 0.9f;
 
 std::uint64_t BodyId(std::uint64_t salt, const body::BodySoundId& id) {
     return Id(salt, BodyKeyId(salt, id.key), id.session_epoch, id.tick, id.kind, id.detail);
@@ -385,6 +400,31 @@ std::vector<WorldSound> ColonySounds::Frame(std::span<const NestHeard> nests, fl
     return out;
 }
 
+ListenerPlace ShelterGlide::Follow(ListenerPlace place, float dt) {
+    // What shelter does is heard per metre walked. Standing still, a closing door still
+    // takes a few seconds.
+    constexpr float kPerMetre = 0.05f;
+    constexpr float kPerSecond = 0.10f;
+    constexpr float kOpeningTauS = 1.0f;
+    constexpr float kJumpM = 8.0f; // Farther than anyone moves between two frames.
+    const float moved = glm::distance(place.position, m_position);
+    const float openness = Detail::Unit(place.openness);
+    if (!m_started || !(moved <= kJumpM)) {
+        m_started = true;
+        m_openness = openness;
+        m_opening = place.opening;
+    } else {
+        const float time = std::isfinite(dt) ? std::max(dt, 0.0f) : 0.0f;
+        const float step = kPerMetre * moved + kPerSecond * time;
+        m_openness += std::clamp(openness - m_openness, -step, step);
+        m_opening += (place.opening - m_opening) * (1.0f - std::exp(-time / kOpeningTauS));
+    }
+    m_position = place.position;
+    place.openness = m_openness;
+    place.opening = m_opening;
+    return place;
+}
+
 std::vector<WorldSound> SurroundingSounds(const ListenerPlace& place,
                                           const WeatherHeard& weather,
                                           const std::optional<TreeHeard>& tree,
@@ -394,52 +434,66 @@ std::vector<WorldSound> SurroundingSounds(const ListenerPlace& place,
         out.push_back(Lasting(Named("air_underwater", place.position, 1.0f, 1.0f), kAir));
         return out;
     }
-    const float open = Unit(place.openness);
+    const float cover = CoverOf(place.openness);
     const float speed = glm::length(weather.wind_mps);
     const float wind = Unit(speed / kFullWindMps);
     const float rain = weather.snow ? 0.0f : Unit(weather.precipitation);
-    // Shares of one sound's power, so moving into cover crossfades evenly.
-    const auto share =
-        [&](std::string_view event, Bed key, float part, const glm::vec3& at, float strength) {
-            if (strength <= 0.0f || part < kQuietestShare)
-                return;
-            out.push_back(Lasting(Named(event, at, strength, rain), key));
-            out.back().state.gain_db = 10.0f * std::log10(part);
-        };
-    const glm::vec2 from =
-        speed > 1e-3f ? weather.wind_mps * (-kUpwindM / speed) : glm::vec2(0.0f, kUpwindM);
-    const auto wind_at = [&](float turn) {
-        const float c = std::cos(turn);
-        const float s = std::sin(turn);
-        return place.position + glm::vec3(c * from.x - s * from.y, 0.0f, s * from.x + c * from.y);
+    // One set of places, indoors and out. Walking into a cave changes how they sound and
+    // starts, stops and swaps nothing.
+    const auto bed = [&](std::string_view event,
+                         std::uint64_t key,
+                         float share,
+                         const glm::vec3& from,
+                         float strength) {
+        if (strength <= 0.0f)
+            return;
+        const glm::vec3 at =
+            place.position + glm::mix(from, place.opening * kOpeningM, kDrawTogether * cover);
+        out.push_back(Lasting(Covered(Named(event, at, strength, rain), cover), key));
+        out.back().state.gain_db = 10.0f * std::log10(share);
     };
-    const float side = 0.5f * (1.0f - kUpwindPart);
-    share("wind_open", kWindOpen, open * kUpwindPart, wind_at(0.0f), wind);
-    share("wind_open", kWindSide, open * side, wind_at(kWindSideTurn), wind);
-    share("wind_open", Bed{kWindSide + 1}, open * side, wind_at(-kWindSideTurn), wind);
-    // Under cover, weather is outside: it comes through the opening, or from all around
-    // where there is none on any one side.
-    const glm::vec3 opening = place.position + place.opening * kOpeningM;
-    share("wind_sheltered", kWindSheltered, 1.0f - open, opening, wind);
-    for (std::size_t i = 0; i < kRainPlaces; ++i) {
-        const float angle = (static_cast<float>(i) + 0.5f) * glm::half_pi<float>();
-        const glm::vec3 round(
-            std::cos(angle) * kRainRoundM, kRainAboveM, std::sin(angle) * kRainRoundM);
-        share("rain_open",
-              i == 0 ? kRainOpen : Bed{kRainRound + i - 1},
-              open / static_cast<float>(kRainPlaces),
-              place.position + round,
-              rain);
+    const float upwind = speed > 1e-3f ? std::atan2(-weather.wind_mps.y, -weather.wind_mps.x) : 0;
+    const float other_wind = (1.0f - kUpwindPart) / static_cast<float>(kRoundPlaces - 1);
+    for (std::size_t i = 0; i < kRoundPlaces; ++i) {
+        bed("wind_open",
+            kWindRound + i,
+            i == 0 ? kUpwindPart : other_wind,
+            OnCircle(i, kRoundPlaces, upwind, kWindM),
+            wind);
+        bed("rain_open",
+            kRainRound + i,
+            1.0f / static_cast<float>(kRoundPlaces),
+            OnCircle(i, kRoundPlaces, kRainTurn, kRainM) + glm::vec3(0.0f, kRainAboveM, 0.0f),
+            rain);
     }
-    share("rain_sheltered", kRainSheltered, 1.0f - open, opening, rain);
+    // Two unrelated halves, left and right of the middle as the listener sees it.
+    const auto wide = [&](const WorldSound& sound, std::uint64_t key, float half_m) {
+        const glm::vec3 to = sound.state.position - place.position;
+        const float flat = std::hypot(to.x, to.z);
+        const glm::vec3 across =
+            flat > 0.1f ? glm::vec3(-to.z, 0.0f, to.x) / flat : glm::vec3(1.0f, 0.0f, 0.0f);
+        // Close by they stay close, or a bank at one's feet would grow quieter.
+        const float reach = std::min(half_m, 0.8f * flat);
+        for (std::uint64_t half = 0; half < 2; ++half) {
+            out.push_back(Lasting(sound, key + half));
+            out.back().state.position += across * (half == 0 ? reach : -reach);
+            out.back().state.gain_db += kHalfDb;
+        }
+    };
     if (tree && wind > 0.0f)
-        out.push_back(
-            Lasting(Named("leaves_wind", tree->position, wind, tree->precipitation), kLeaves));
+        wide(Named("leaves_wind", tree->position, wind, tree->precipitation), kLeaves, kTreeHalfM);
     if (shore)
-        out.push_back(Lasting(Named("shore_water", *shore, wind, 1.0f), kShore));
+        wide(Named("shore_water", *shore, wind, 1.0f), kShore, kShoreHalfM);
     // The event's start_above and stop_below decide when a place counts as enclosed.
-    if (open < 1.0f)
-        out.push_back(Lasting(Named("air_enclosed", place.position, 1.0f - open), kAir));
+    if (const float enclosed = 1.0f - Unit(place.openness / kEnclosedBelow); enclosed > 0.0f) {
+        for (std::size_t i = 0; i < kAirPlaces; ++i) {
+            out.push_back(Lasting(Named("air_enclosed",
+                                        place.position + OnCircle(i, kAirPlaces, kAirTurn, kAirM),
+                                        enclosed),
+                                  kAir + i));
+            out.back().state.gain_db = -10.0f * std::log10(static_cast<float>(kAirPlaces));
+        }
+    }
     return out;
 }
 
@@ -457,6 +511,13 @@ WorldSound ThunderSound(const StrikeHeard& strike) {
 std::vector<WorldSound> FireSounds::Frame(std::span<const FireSource> sources,
                                           const glm::vec3& listener,
                                           float precipitation) {
+    return Frame(sources, listener, precipitation, 0.0f);
+}
+
+std::vector<WorldSound> FireSounds::Frame(std::span<const FireSource> sources,
+                                          const glm::vec3& listener,
+                                          float precipitation,
+                                          float dt) {
     std::vector<WorldSound> out;
     std::map<std::uint64_t, FirePhase> seen;
     std::vector<std::pair<float, const FireSource*>> lit;
@@ -497,12 +558,63 @@ std::vector<WorldSound> FireSounds::Frame(std::span<const FireSource> sources,
             event = "fire_embers";
             strength = source->embers;
         }
+        // A fire is as wide as it burns: two unrelated halves, left and right as seen.
+        const glm::vec3 to = source->position - listener;
+        const float flat = std::hypot(to.x, to.z);
+        const glm::vec3 across =
+            flat > 0.1f ? glm::vec3(-to.z, 0.0f, to.x) / flat : glm::vec3(0.0f);
+        const float reach = std::min(kFireHalfM, 0.5f * flat);
         // Damp fuel hisses: the event decides how wetness sounds.
-        out.push_back(Lasting(
-            Named(event, source->position, strength, std::max(source->moisture, precipitation)),
-            Id(kFireSalt, source->key)));
+        for (const std::uint64_t half : {0u, 1u}) {
+            out.push_back(Lasting(Named(event,
+                                        source->position + across * (half == 0 ? reach : -reach),
+                                        strength,
+                                        std::max(source->moisture, precipitation)),
+                                  Id(kFireSalt, source->key, half)));
+            out.back().state.gain_db = kHalfDb;
+        }
     }
+    Crackle(lit, dt, out);
     return out;
+}
+
+// Wood bursts at uneven moments: a few snaps close together, then a pause.
+void FireSounds::Crackle(std::span<const std::pair<float, const FireSource*>> lit,
+                         float dt,
+                         std::vector<WorldSound>& out) {
+    if (std::isfinite(dt) && dt > 0.0f)
+        m_clock += dt;
+    std::map<std::uint64_t, double> next;
+    for (const auto& [distance, source] : lit) {
+        const bool burning = source->phase == FirePhase::Burning;
+        if (distance > kCrackleRangeM || (!burning && source->embers <= 0.0f))
+            continue;
+        const float strength =
+            burning ? std::max(0.2f, Unit(source->heat > 0.0f ? source->heat : source->fuel))
+                    : 0.3f * Unit(source->embers);
+        const auto old = m_next_snap.find(source->key);
+        double due = old != m_next_snap.end() ? old->second : m_clock + kCracklePauseS;
+        if (dt > 0.0f && due <= m_clock) {
+            const auto draw = [&, count = std::llround(due * 1000.0)](std::uint64_t what) {
+                return Fraction(Id(kSnapSalt, source->key, count, what));
+            };
+            const bool pop = draw(0) < kPopOdds;
+            const glm::vec3 off(draw(1) - 0.5f, 0.3f * draw(2), draw(3) - 0.5f);
+            // Most snaps are small.
+            const float loud = strength * (0.25f + 0.75f * draw(4) * draw(4));
+            out.push_back(Named(pop ? "fire_pop" : "fire_crackle",
+                                source->position + off * kFireWideM,
+                                loud,
+                                source->moisture));
+            const float wait =
+                draw(5) < kTogetherOdds
+                    ? 0.04f + 0.18f * draw(6)
+                    : 0.15f - kCracklePauseS / (0.5f + strength) * std::log(1.0f - draw(6));
+            due = m_clock + std::min(wait, kLongestPauseS);
+        }
+        next.emplace(source->key, due);
+    }
+    m_next_snap = std::move(next);
 }
 
 } // namespace Luminumbra::Client::Audio

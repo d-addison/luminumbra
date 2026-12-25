@@ -30,6 +30,11 @@ std::uint64_t Id(std::uint64_t salt, Values... values) {
     return hash != 0 ? hash : 1;
 }
 
+// A hash as a number in [0, 1).
+inline float Fraction(std::uint64_t hash) {
+    return static_cast<float>(hash >> 40) / static_cast<float>(1u << 24);
+}
+
 inline std::uint64_t BodyKeyId(std::uint64_t salt, const luminumbra::body::BodyKey& key) {
     return Id(salt, key.kind, key.id, key.generation);
 }
@@ -39,7 +44,7 @@ Named(std::string_view event, const glm::vec3& at, float intensity, float wetnes
     WorldSound sound;
     sound.event = event;
     sound.state.position = at;
-    sound.state.parameters = {Unit(intensity), Unit(wetness), 0.0f};
+    sound.state.parameters = {Unit(intensity), Unit(wetness), 0.0f, 0.0f};
     return sound;
 }
 
@@ -49,6 +54,26 @@ Surface(const GroundSurface& ground, SurfaceContact contact, const glm::vec3& at
     sound.material = ground.material;
     sound.contact = contact;
     return sound;
+}
+
+// Level ground hides half of all directions, so an open plain measures about 0.82. From
+// here up a place counts as fully open.
+inline constexpr float kOpenGround = 0.8f;
+
+inline float CoverOf(float openness) {
+    return 1.0f - Unit(openness / kOpenGround);
+}
+
+inline WorldSound Covered(WorldSound sound, float cover) {
+    sound.state.parameters[static_cast<std::size_t>(SoundParameter::Cover)] = Unit(cover);
+    return sound;
+}
+
+// One of `count` places evenly on a circle, `turn` radians from the X axis. Five of them
+// have no mirrored pairs, whose equal delays between the ears would sound hollow.
+inline glm::vec3 OnCircle(std::size_t place, std::size_t count, float turn, float radius) {
+    const float angle = turn + 6.2831853f * static_cast<float>(place) / static_cast<float>(count);
+    return {std::cos(angle) * radius, 0.0f, std::sin(angle) * radius};
 }
 
 inline WorldSound Lasting(WorldSound sound, std::uint64_t key) {

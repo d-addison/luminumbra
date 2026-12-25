@@ -14,11 +14,15 @@ constexpr std::uint64_t kDripSalt = 0x64;
 // Birds and insects are heard from a field around the listener and not from one animal.
 constexpr float kFieldM = 25.0f;
 constexpr float kTreetopM = 6.0f;
-constexpr float kNeedsOpen = 0.35f;
+constexpr float kOverheadPart = 0.6f; // Of the field's reach, 50 degrees up.
+constexpr float kOverheadUpM = 18.0f;
+constexpr std::size_t kFieldPlaces = 5;
 // Wind that silences birds and insects.
 constexpr float kTooWindyMps = 14.0f;
 constexpr float kRainQuiet = 0.35f;
 constexpr float kFaintest = 0.02f;
+constexpr float kNothingLeft = 0.98f;
+constexpr float kFieldTurn = 0.7f; // Radians; keeps the fields off the axes.
 
 constexpr float kDripPlaceOdds = 0.3f;
 constexpr float kDripFastestS = 2.0f;
@@ -29,30 +33,34 @@ float Ramp(float value, float from, float to) {
     return Unit((value - from) / (to - from));
 }
 
-float Fraction(std::uint64_t hash) {
-    return static_cast<float>(hash >> 40) / static_cast<float>(1u << 24);
-}
-
 } // namespace
 
 std::vector<WorldSound> WildlifeSounds(const WildPlace& place) {
     std::vector<WorldSound> out;
-    if (place.underwater || place.underground)
+    // Shelter muffles them little by little, and deep inside nothing is left.
+    const float cover = CoverOf(place.openness);
+    if (place.underwater || cover >= kNothingLeft)
         return out;
     const float rain = Unit(place.weather.precipitation);
     const float calm = (1.0f - Ramp(glm::length(place.weather.wind_mps), 4.0f, kTooWindyMps)) *
-                       (1.0f - Ramp(rain, 0.05f, kRainQuiet)) *
-                       Ramp(place.openness, 0.0f, kNeedsOpen);
+                       (1.0f - Ramp(rain, 0.05f, kRainQuiet));
     const float sun = std::isfinite(place.sun_height) ? place.sun_height : 1.0f;
     const auto field = [&](std::string_view event, std::uint64_t key, float strength, float up) {
         if (strength < kFaintest)
             return;
-        for (std::uint64_t side = 0; side < 2; ++side) {
-            const glm::vec3 at =
-                place.listener + glm::vec3(side == 0 ? kFieldM : -0.6f * kFieldM,
-                                           up,
-                                           side == 0 ? -0.3f * kFieldM : 0.8f * kFieldM);
-            out.push_back(Lasting(Named(event, at, strength, rain), Id(kWildSalt, key, side)));
+        for (std::size_t side = 0; side < kFieldPlaces; ++side) {
+            // Some call from the trees overhead. With all of them level around the head, the
+            // ears would hear a hollow, opposed band near one kilohertz.
+            const bool above = side % 2 == 1;
+            const glm::vec3 at = place.listener +
+                                 OnCircle(side,
+                                          kFieldPlaces,
+                                          kFieldTurn * static_cast<float>(key),
+                                          above ? kOverheadPart * kFieldM : kFieldM) +
+                                 glm::vec3(0.0f, above ? kOverheadUpM : up, 0.0f);
+            auto sound = Covered(Named(event, at, strength, rain), cover);
+            sound.state.gain_db = -10.0f * std::log10(static_cast<float>(kFieldPlaces));
+            out.push_back(Lasting(std::move(sound), Id(kWildSalt, key, side)));
         }
     };
     if (place.tree) {
@@ -63,11 +71,10 @@ std::vector<WorldSound> WildlifeSounds(const WildPlace& place) {
     }
     if (place.shore) {
         // Frogs do not mind rain.
-        const float dark =
-            (1.0f - Ramp(sun, -0.15f, -0.02f)) * Ramp(place.openness, 0.0f, kNeedsOpen);
+        const float dark = 1.0f - Ramp(sun, -0.15f, -0.02f);
         if (dark >= kFaintest)
-            out.push_back(
-                Lasting(Named("frogs_night", *place.shore, dark, rain), Id(kWildSalt, 3)));
+            out.push_back(Lasting(Covered(Named("frogs_night", *place.shore, dark, rain), cover),
+                                  Id(kWildSalt, 3)));
     }
     return out;
 }

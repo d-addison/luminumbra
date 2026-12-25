@@ -43,7 +43,7 @@ constexpr std::array<RoleMix, kSoundRoleCount> kRoleMix{{
 constexpr std::array<std::string_view, kMixBusCount> kBusNames{
     "music", "ambient", "sfx", "events", "ui", "dialogue"};
 constexpr std::array<std::string_view, kSoundParameterCount> kParameterNames{
-    "intensity", "wetness", "wear"};
+    "intensity", "wetness", "wear", "cover"};
 
 [[noreturn]] void Fail(const std::string& where, const std::string& why) {
     throw std::invalid_argument("sound events: " + where + ": " + why);
@@ -198,7 +198,8 @@ SoundLayer ParseLayer(const Json& json, const std::string& where, std::vector<st
                          "loop_crossfade_s",
                          "intensity",
                          "wetness",
-                         "wear"});
+                         "wear",
+                         "cover"});
     SoundLayer layer;
     const Json* clips = reader.Get("clips");
     const Json* synth = reader.Get("synth");
@@ -266,6 +267,7 @@ SoundEvent ParseEvent(const std::string& name, const Json& json, std::vector<std
                          "max_distance_m",
                          "radius_m",
                          "reverb_send",
+                         "surrounds",
                          "fade_in_s",
                          "fade_out_s",
                          "start_above",
@@ -300,6 +302,9 @@ SoundEvent ParseEvent(const std::string& name, const Json& json, std::vector<std
         Fail(name, "max_distance_m must be above min_distance_m");
     event.radius_m = reader.Number("radius_m", 0.0f, 0.0f, 1'000.0f);
     event.reverb_send = reader.Number("reverb_send", 1.0f, 0.0f, 4.0f);
+    event.surrounds = reader.Flag("surrounds", false);
+    if (event.surrounds && !event.spatial)
+        Fail(name, "surrounds needs a spatial event");
     event.fade_in_s = reader.Number("fade_in_s", 0.0f, 0.0f, 60.0f);
     event.fade_out_s = reader.Number("fade_out_s", 0.1f, 0.01f, 60.0f);
     event.start_above = reader.Number("start_above", 0.0f, 0.0f, 1.0f);

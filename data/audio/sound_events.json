@@ -1,6 +1,6 @@
 {
   "schema": "luminumbra.sound_events.v1",
-  "summary": "Every event the game asks the sound engine for. An entry with no_recording is silent and reported: nothing in the library fits it yet. game-assets/sounds/1.0.0/clips/SOURCES.json names the source, author and licence of every clip. docs/audio-sound-engine.md describes the fields.",
+  "summary": "Every event the game asks the sound engine for. An entry with no_recording is silent and reported: nothing in the library fits it yet. data/audio/sound_sources.json names the source, author and licence of every clip. docs/audio-sound-engine.md describes the fields.",
   "events": {
     "air_enclosed": {
       "role": "room_air",
@@ -8,7 +8,7 @@
       "fade_in_s": 1.0,
       "fade_out_s": 1.0,
       "min_distance_m": 12,
-      "max_instances": 1,
+      "max_instances": 3,
       "reverb_send": 0.0,
       "layers": [
         {
@@ -19,7 +19,8 @@
           "loop": true,
           "loop_crossfade_s": 3
         }
-      ]
+      ],
+      "level_lufs": -34
     },
     "air_underwater": {
       "role": "room_air",
@@ -29,7 +30,7 @@
       "min_distance_m": 12,
       "max_instances": 1,
       "reverb_send": 0.0,
-      "level_lufs": -32,
+      "level_lufs": -28,
       "layers": [
         {
           "clips": [
@@ -47,8 +48,9 @@
       "max_distance_m": 200,
       "fade_in_s": 4.0,
       "fade_out_s": 5.0,
-      "max_instances": 2,
+      "max_instances": 5,
       "reverb_send": 0.0,
+      "surrounds": true,
       "layers": [
         {
           "clips": [
@@ -60,9 +62,14 @@
           "loop_crossfade_s": 3,
           "intensity": {
             "gain_db": [[0, -24], [0.3, -9], [1, 0]]
+          },
+          "cover": {
+            "gain_db": [[0, 0], [0.4, -2], [0.7, -12], [0.9, -30], [1, -60]],
+            "lowpass_hz": [[0, 20000], [0.5, 6000], [1, 1500]]
           }
         }
-      ]
+      ],
+      "level_lufs": -26.5
     },
     "body_air_rush": {
       "role": "wind",
@@ -84,7 +91,8 @@
             "pitch": [[0, 1], [1, 1.3]]
           }
         }
-      ]
+      ],
+      "level_lufs": -26
     },
     "body_breath": {
       "role": "voice",
@@ -92,7 +100,7 @@
       "fade_in_s": 0.8,
       "fade_out_s": 1.0,
       "max_instances": 3,
-      "level_lufs": -37,
+      "level_lufs": -33.5,
       "layers": [
         {
           "clips": [
@@ -135,13 +143,14 @@
             "gain_db": [[0, -20], [0.3, -10.0], [1, 0]]
           }
         }
-      ]
+      ],
+      "level_lufs": -21
     },
     "cave_drip": {
       "role": "drip",
       "max_distance_m": 40,
       "max_instances": 4,
-      "min_interval_s": 0.05,
+      "min_interval_s": 0.45,
       "layers": [
         {
           "clips": [
@@ -164,14 +173,15 @@
             "gain_db": [[0, -8], [0.3, -4.0], [1, 0]]
           }
         }
-      ]
+      ],
+      "level_lufs": -35.5
     },
     "climb_end": {
       "role": "strain",
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -40,
+      "level_lufs": -36,
       "layers": [
         {
           "clips": [
@@ -208,7 +218,7 @@
       "fade_in_s": 0.1,
       "fade_out_s": 0.2,
       "max_instances": 4,
-      "level_lufs": -39,
+      "level_lufs": -35,
       "layers": [
         {
           "clips": [
@@ -228,7 +238,7 @@
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -38,
+      "level_lufs": -34,
       "layers": [
         {
           "clips": [
@@ -304,7 +314,8 @@
           "gain_jitter_db": 2,
           "pitch_jitter": 0.9
         }
-      ]
+      ],
+      "level_lufs": -24.5
     },
     "creature_colony": {
       "role": "creature",
@@ -340,7 +351,8 @@
           "gain_jitter_db": 2,
           "pitch_jitter": 0.9
         }
-      ]
+      ],
+      "level_lufs": -24.5
     },
     "creature_ember_skink_call": {
       "role": "creature",
@@ -366,14 +378,15 @@
           "gain_jitter_db": 2,
           "pitch_jitter": 0.9
         }
-      ]
+      ],
+      "level_lufs": -24.5
     },
     "creature_feed": {
       "role": "creature",
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.3,
-      "level_lufs": -36,
+      "level_lufs": -31,
       "layers": [
         {
           "clips": [
@@ -423,7 +436,8 @@
           "gain_jitter_db": 2,
           "pitch_jitter": 0.9
         }
-      ]
+      ],
+      "level_lufs": -24.5
     },
     "creature_gloomstalker_call": {
       "role": "creature",
@@ -443,7 +457,8 @@
           "gain_jitter_db": 2,
           "pitch_jitter": 0.9
         }
-      ]
+      ],
+      "level_lufs": -24.5
     },
     "creature_grovestrider_call": {
       "role": "creature",
@@ -465,7 +480,8 @@
           "gain_jitter_db": 2,
           "pitch_jitter": 0.9
         }
-      ]
+      ],
+      "level_lufs": -24.5
     },
     "creature_lumen_moth_call": {
       "role": "creature",
@@ -473,7 +489,7 @@
       "max_distance_m": 120,
       "max_instances": 3,
       "min_interval_s": 0.5,
-      "level_lufs": -42,
+      "level_lufs": -37,
       "layers": [
         {
           "clips": [
@@ -520,7 +536,8 @@
           "gain_jitter_db": 2,
           "pitch_jitter": 0.9
         }
-      ]
+      ],
+      "level_lufs": -24.5
     },
     "creature_ridgeback_stalker_call": {
       "role": "creature",
@@ -541,14 +558,15 @@
           "gain_jitter_db": 2,
           "pitch_jitter": 0.9
         }
-      ]
+      ],
+      "level_lufs": -24.5
     },
     "creature_sleep": {
       "role": "creature",
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.3,
-      "level_lufs": -40,
+      "level_lufs": -35,
       "layers": [
         {
           "clips": [
@@ -586,7 +604,8 @@
           "gain_jitter_db": 2,
           "pitch_jitter": 0.9
         }
-      ]
+      ],
+      "level_lufs": -24.5
     },
     "creature_unknown_call": {
       "role": "creature",
@@ -601,7 +620,7 @@
       "max_distance_m": 35,
       "max_instances": 4,
       "min_interval_s": 0.03,
-      "level_lufs": -36,
+      "level_lufs": -31,
       "layers": [
         {
           "clips": [
@@ -625,7 +644,7 @@
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -40,
+      "level_lufs": -36,
       "layers": [
         {
           "clips": [
@@ -661,7 +680,7 @@
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -38,
+      "level_lufs": -34,
       "layers": [
         {
           "clips": [
@@ -716,7 +735,7 @@
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -40,
+      "level_lufs": -36,
       "layers": [
         {
           "clips": [
@@ -752,7 +771,7 @@
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -38,
+      "level_lufs": -34,
       "layers": [
         {
           "clips": [
@@ -807,7 +826,7 @@
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -40,
+      "level_lufs": -36,
       "layers": [
         {
           "clips": [
@@ -843,7 +862,7 @@
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -38,
+      "level_lufs": -34,
       "layers": [
         {
           "clips": [
@@ -898,7 +917,7 @@
       "max_distance_m": 45,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -33,
+      "level_lufs": -28.5,
       "layers": [
         {
           "clips": [
@@ -931,7 +950,7 @@
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -36,
+      "level_lufs": -28.5,
       "layers": [
         {
           "clips": [
@@ -961,7 +980,7 @@
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -36,
+      "level_lufs": -28.5,
       "layers": [
         {
           "clips": [
@@ -991,7 +1010,7 @@
       "max_distance_m": 45,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -38,
+      "level_lufs": -34.5,
       "layers": [
         {
           "clips": [
@@ -1019,29 +1038,20 @@
       "radius_m": 0.3,
       "fade_in_s": 0.8,
       "fade_out_s": 1.5,
-      "max_instances": 6,
+      "max_instances": 12,
+      "reverb_send": 1.0,
+      "level_lufs": -22.5,
       "layers": [
         {
           "clips": [
-            "game-assets/sounds/1.0.0/clips/fire/hearth_01.mp3",
-            "game-assets/sounds/1.0.0/clips/fire/hearth_02.mp3"
+            "game-assets/sounds/1.0.0/clips/fire/flame_01.mp3",
+            "game-assets/sounds/1.0.0/clips/fire/flame_02.mp3"
           ],
           "gain_db": 0,
           "loop": true,
           "loop_crossfade_s": 2.0,
           "intensity": {
-            "gain_db": [[0, -14], [0.4, -4], [1, 2]]
-          }
-        },
-        {
-          "clips": [
-            "game-assets/sounds/1.0.0/clips/fire/flame_01.mp3"
-          ],
-          "gain_db": -8,
-          "loop": true,
-          "loop_crossfade_s": 2.0,
-          "intensity": {
-            "gain_db": [[0, -14], [0.4, -4], [1, 2]]
+            "gain_db": [[0, -8], [0.4, -3], [1, 2]]
           }
         }
       ]
@@ -1051,7 +1061,7 @@
       "max_distance_m": 60,
       "max_instances": 3,
       "min_interval_s": 0.2,
-      "level_lufs": -33,
+      "level_lufs": -20.5,
       "layers": [
         {
           "clips": [
@@ -1074,7 +1084,7 @@
       "max_distance_m": 60,
       "max_instances": 3,
       "min_interval_s": 0.2,
-      "level_lufs": -33,
+      "level_lufs": -20.5,
       "layers": [
         {
           "clips": [
@@ -1109,12 +1119,69 @@
         }
       ]
     },
+    "fire_crackle": {
+      "role": "fire",
+      "min_distance_m": 1.5,
+      "max_distance_m": 30,
+      "max_instances": 6,
+      "level_lufs": -20.5,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/fire/crackle_01.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_02.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_03.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_04.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_05.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_06.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_07.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_08.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_09.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_10.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_11.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_12.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_13.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_14.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_15.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_16.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_17.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_18.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_19.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_20.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_21.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_22.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_23.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_24.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_25.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_26.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_27.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_28.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_29.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_30.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_31.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_32.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_33.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_34.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_35.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_36.flac",
+            "game-assets/sounds/1.0.0/clips/fire/crackle_37.flac"
+          ],
+          "gain_db": 0,
+          "gain_jitter_db": 5,
+          "pitch_jitter": 1.7,
+          "intensity": {
+            "gain_db": [[0, -10], [0.3, -5.0], [1, 0]],
+            "lowpass_hz": [[0, 5000], [1, 11000]]
+          }
+        }
+      ]
+    },
     "fire_douse": {
       "role": "fire",
       "max_distance_m": 60,
       "max_instances": 3,
       "min_interval_s": 0.2,
-      "level_lufs": -30,
+      "level_lufs": -17.5,
       "layers": [
         {
           "clips": [
@@ -1137,16 +1204,53 @@
       "radius_m": 0.3,
       "fade_in_s": 0.8,
       "fade_out_s": 1.5,
-      "max_instances": 6,
-      "level_lufs": -38,
+      "max_instances": 12,
+      "level_lufs": -31.5,
       "layers": [
         {
           "clips": [
-            "game-assets/sounds/1.0.0/clips/fire/ember_01.mp3"
+            "game-assets/sounds/1.0.0/clips/fire/flame_01.mp3",
+            "game-assets/sounds/1.0.0/clips/fire/flame_02.mp3"
+          ],
+          "gain_db": -3,
+          "loop": true,
+          "loop_crossfade_s": 2.0,
+          "intensity": {
+            "lowpass_hz": [[0, 600], [1, 900]]
+          }
+        }
+      ]
+    },
+    "fire_pop": {
+      "role": "fire",
+      "min_distance_m": 1.5,
+      "max_distance_m": 30,
+      "max_instances": 2,
+      "level_lufs": -19.5,
+      "layers": [
+        {
+          "clips": [
+            "game-assets/sounds/1.0.0/clips/fire/pop_01.flac",
+            "game-assets/sounds/1.0.0/clips/fire/pop_02.flac",
+            "game-assets/sounds/1.0.0/clips/fire/pop_03.flac",
+            "game-assets/sounds/1.0.0/clips/fire/pop_04.flac",
+            "game-assets/sounds/1.0.0/clips/fire/pop_05.flac",
+            "game-assets/sounds/1.0.0/clips/fire/pop_06.flac",
+            "game-assets/sounds/1.0.0/clips/fire/pop_07.flac",
+            "game-assets/sounds/1.0.0/clips/fire/pop_08.flac",
+            "game-assets/sounds/1.0.0/clips/fire/pop_09.flac",
+            "game-assets/sounds/1.0.0/clips/fire/pop_10.flac",
+            "game-assets/sounds/1.0.0/clips/fire/pop_11.flac",
+            "game-assets/sounds/1.0.0/clips/fire/pop_12.flac",
+            "game-assets/sounds/1.0.0/clips/fire/pop_13.flac",
+            "game-assets/sounds/1.0.0/clips/fire/pop_14.flac"
           ],
           "gain_db": 0,
-          "loop": true,
-          "loop_crossfade_s": 1
+          "gain_jitter_db": 4,
+          "pitch_jitter": 1.7,
+          "intensity": {
+            "gain_db": [[0, -8], [0.3, -4.0], [1, 0]]
+          }
         }
       ]
     },
@@ -1156,16 +1260,20 @@
       "radius_m": 0.3,
       "fade_in_s": 0.8,
       "fade_out_s": 1.5,
-      "max_instances": 6,
-      "level_lufs": -40,
+      "max_instances": 12,
+      "level_lufs": -33.5,
       "layers": [
         {
           "clips": [
-            "game-assets/sounds/1.0.0/clips/fire/ember_01.mp3"
+            "game-assets/sounds/1.0.0/clips/fire/flame_01.mp3",
+            "game-assets/sounds/1.0.0/clips/fire/flame_02.mp3"
           ],
-          "gain_db": -3,
+          "gain_db": -4,
           "loop": true,
-          "loop_crossfade_s": 1
+          "loop_crossfade_s": 2.0,
+          "intensity": {
+            "lowpass_hz": [[0, 400], [1, 700]]
+          }
         }
       ]
     },
@@ -1317,7 +1425,8 @@
             "gain_db": [[0, -90], [0.15, -24], [0.5, -9], [1, -3]]
           }
         }
-      ]
+      ],
+      "level_lufs": -25.0
     },
     "footstep_hard_organic": {
       "role": "footstep",
@@ -1400,7 +1509,8 @@
             "gain_db": [[0, -90], [0.15, -24], [0.5, -9], [1, -3]]
           }
         }
-      ]
+      ],
+      "level_lufs": -25.0
     },
     "footstep_metal": {
       "role": "footstep",
@@ -1479,7 +1589,8 @@
             "gain_db": [[0, -90], [0.15, -24], [0.5, -9], [1, -3]]
           }
         }
-      ]
+      ],
+      "level_lufs": -25.0
     },
     "footstep_sand": {
       "role": "footstep",
@@ -1501,7 +1612,8 @@
             "gain_db": [[0, -9], [0.3, -4.5], [1, 0]]
           }
         }
-      ]
+      ],
+      "level_lufs": -25.0
     },
     "footstep_soft_organic": {
       "role": "footstep",
@@ -1575,7 +1687,8 @@
             "gain_db": [[0, -9], [0.3, -4.5], [1, 0]]
           }
         }
-      ]
+      ],
+      "level_lufs": -25.0
     },
     "footstep_soil": {
       "role": "footstep",
@@ -1642,7 +1755,8 @@
             "gain_db": [[0, -90], [0.15, -24], [0.5, -9], [1, -3]]
           }
         }
-      ]
+      ],
+      "level_lufs": -25.0
     },
     "footstep_stone": {
       "role": "footstep",
@@ -1714,7 +1828,8 @@
             "gain_db": [[0, -90], [0.15, -24], [0.5, -9], [1, -3]]
           }
         }
-      ]
+      ],
+      "level_lufs": -25.0
     },
     "footstep_wood": {
       "role": "footstep",
@@ -1797,7 +1912,8 @@
             "gain_db": [[0, -90], [0.15, -24], [0.5, -9], [1, -3]]
           }
         }
-      ]
+      ],
+      "level_lufs": -25.0
     },
     "frogs_night": {
       "role": "insects",
@@ -1807,7 +1923,7 @@
       "fade_in_s": 4.0,
       "fade_out_s": 5.0,
       "max_instances": 1,
-      "level_lufs": -37,
+      "level_lufs": -28,
       "layers": [
         {
           "clips": [
@@ -1818,6 +1934,10 @@
           "loop_crossfade_s": 3,
           "intensity": {
             "gain_db": [[0, -24], [0.3, -9], [1, 0]]
+          },
+          "cover": {
+            "gain_db": [[0, 0], [0.4, -2], [0.7, -12], [0.9, -30], [1, -60]],
+            "lowpass_hz": [[0, 20000], [0.5, 6000], [1, 1500]]
           }
         }
       ]
@@ -1863,7 +1983,8 @@
             "gain_db": [[0, -20], [0.3, -10.0], [1, 0]]
           }
         }
-      ]
+      ],
+      "level_lufs": -21
     },
     "impact_earth": {
       "role": "impact",
@@ -1889,7 +2010,8 @@
             "gain_db": [[0, -20], [0.3, -10.0], [1, 0]]
           }
         }
-      ]
+      ],
+      "level_lufs": -21
     },
     "impact_glass": {
       "role": "impact",
@@ -1916,7 +2038,8 @@
             "gain_db": [[0, -20], [0.3, -10.0], [1, 0]]
           }
         }
-      ]
+      ],
+      "level_lufs": -21
     },
     "impact_hard_organic": {
       "role": "impact",
@@ -1959,7 +2082,8 @@
             "gain_db": [[0, -20], [0.3, -10.0], [1, 0]]
           }
         }
-      ]
+      ],
+      "level_lufs": -21
     },
     "impact_metal": {
       "role": "impact",
@@ -1986,7 +2110,8 @@
             "gain_db": [[0, -20], [0.3, -10.0], [1, 0]]
           }
         }
-      ]
+      ],
+      "level_lufs": -21
     },
     "impact_soft_organic": {
       "role": "impact",
@@ -2019,7 +2144,8 @@
             "gain_db": [[0, -20], [0.3, -10.0], [1, 0]]
           }
         }
-      ]
+      ],
+      "level_lufs": -21
     },
     "impact_stone": {
       "role": "impact",
@@ -2062,7 +2188,8 @@
             "gain_db": [[0, -20], [0.3, -10.0], [1, 0]]
           }
         }
-      ]
+      ],
+      "level_lufs": -21
     },
     "impact_wood": {
       "role": "impact",
@@ -2105,7 +2232,8 @@
             "gain_db": [[0, -20], [0.3, -10.0], [1, 0]]
           }
         }
-      ]
+      ],
+      "level_lufs": -21
     },
     "insects_night": {
       "role": "insects",
@@ -2113,19 +2241,25 @@
       "max_distance_m": 200,
       "fade_in_s": 4.0,
       "fade_out_s": 5.0,
-      "max_instances": 2,
+      "max_instances": 5,
       "reverb_send": 0.0,
-      "level_lufs": -43,
+      "surrounds": true,
+      "level_lufs": -37,
       "layers": [
         {
           "clips": [
-            "game-assets/sounds/1.0.0/clips/life/insects_01.mp3"
+            "game-assets/sounds/1.0.0/clips/life/insects_01.mp3",
+            "game-assets/sounds/1.0.0/clips/life/insects_02.mp3"
           ],
           "gain_db": 0,
           "loop": true,
-          "loop_crossfade_s": 1.5,
+          "loop_crossfade_s": 3,
           "intensity": {
             "gain_db": [[0, -24], [0.3, -9], [1, 0]]
+          },
+          "cover": {
+            "gain_db": [[0, 0], [0.4, -2], [0.7, -12], [0.9, -30], [1, -60]],
+            "lowpass_hz": [[0, 20000], [0.5, 6000], [1, 1500]]
           }
         }
       ]
@@ -2135,7 +2269,7 @@
       "max_distance_m": 25,
       "max_instances": 3,
       "min_interval_s": 0.05,
-      "level_lufs": -38,
+      "level_lufs": -34,
       "layers": [
         {
           "clips": [
@@ -2190,7 +2324,7 @@
       "max_distance_m": 25,
       "max_instances": 3,
       "min_interval_s": 0.05,
-      "level_lufs": -38,
+      "level_lufs": -34,
       "layers": [
         {
           "clips": [
@@ -2245,7 +2379,7 @@
       "max_distance_m": 25,
       "max_instances": 3,
       "min_interval_s": 0.05,
-      "level_lufs": -40,
+      "level_lufs": -36,
       "layers": [
         {
           "clips": [
@@ -2281,7 +2415,7 @@
       "max_distance_m": 25,
       "max_instances": 3,
       "min_interval_s": 0.05,
-      "level_lufs": -37,
+      "level_lufs": -33,
       "layers": [
         {
           "clips": [
@@ -2331,7 +2465,7 @@
       "max_distance_m": 25,
       "max_instances": 3,
       "min_interval_s": 0.05,
-      "level_lufs": -40,
+      "level_lufs": -36,
       "layers": [
         {
           "clips": [
@@ -2367,7 +2501,7 @@
       "max_distance_m": 45,
       "max_instances": 4,
       "min_interval_s": 0.05,
-      "level_lufs": -40,
+      "level_lufs": -37,
       "layers": [
         {
           "clips": [
@@ -2403,7 +2537,7 @@
       "max_distance_m": 45,
       "max_instances": 4,
       "min_interval_s": 0.05,
-      "level_lufs": -29,
+      "level_lufs": -25.5,
       "layers": [
         {
           "clips": [
@@ -2451,7 +2585,7 @@
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -40,
+      "level_lufs": -36,
       "layers": [
         {
           "clips": [
@@ -2488,7 +2622,7 @@
       "fade_in_s": 0.1,
       "fade_out_s": 0.2,
       "max_instances": 4,
-      "level_lufs": -39,
+      "level_lufs": -35,
       "layers": [
         {
           "clips": [
@@ -2508,7 +2642,7 @@
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -38,
+      "level_lufs": -34,
       "layers": [
         {
           "clips": [
@@ -2563,7 +2697,7 @@
       "max_distance_m": 45,
       "max_instances": 4,
       "min_interval_s": 0.05,
-      "level_lufs": -26,
+      "level_lufs": -23,
       "layers": [
         {
           "clips": [
@@ -2621,7 +2755,7 @@
       "max_distance_m": 45,
       "max_instances": 4,
       "min_interval_s": 0.05,
-      "level_lufs": -36,
+      "level_lufs": -33,
       "layers": [
         {
           "clips": [
@@ -2679,7 +2813,7 @@
       "max_distance_m": 45,
       "max_instances": 4,
       "min_interval_s": 0.05,
-      "level_lufs": -29,
+      "level_lufs": -25.5,
       "layers": [
         {
           "clips": [
@@ -2729,7 +2863,7 @@
       "radius_m": 4,
       "fade_in_s": 1.5,
       "fade_out_s": 2.0,
-      "max_instances": 1,
+      "max_instances": 2,
       "layers": [
         {
           "clips": [
@@ -2755,14 +2889,15 @@
             "gain_db": [[0, -90], [0.1, -20], [1, 3]]
           }
         }
-      ]
+      ],
+      "level_lufs": -32.5
     },
     "mantle_end": {
       "role": "strain",
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -40,
+      "level_lufs": -36,
       "layers": [
         {
           "clips": [
@@ -2798,7 +2933,7 @@
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -38,
+      "level_lufs": -34,
       "layers": [
         {
           "clips": [
@@ -2895,7 +3030,8 @@
           "gain_jitter_db": 2,
           "pitch_jitter": 1.0
         }
-      ]
+      ],
+      "level_lufs": -21
     },
     "melee_guard_break": {
       "role": "impact",
@@ -2944,7 +3080,8 @@
           "gain_jitter_db": 2,
           "pitch_jitter": 1.0
         }
-      ]
+      ],
+      "level_lufs": -21
     },
     "melee_hit": {
       "role": "impact",
@@ -2996,7 +3133,8 @@
           "gain_jitter_db": 2,
           "pitch_jitter": 1.0
         }
-      ]
+      ],
+      "level_lufs": -21
     },
     "melee_parry": {
       "role": "impact",
@@ -3036,7 +3174,8 @@
           "gain_jitter_db": 2,
           "pitch_jitter": 1.0
         }
-      ]
+      ],
+      "level_lufs": -21
     },
     "melee_parry_perfect": {
       "role": "impact",
@@ -3076,14 +3215,15 @@
           "gain_jitter_db": 2,
           "pitch_jitter": 1.0
         }
-      ]
+      ],
+      "level_lufs": -21
     },
     "melee_swing_heavy": {
       "role": "strain",
       "max_distance_m": 30,
       "max_instances": 4,
       "min_interval_s": 0.05,
-      "level_lufs": -30,
+      "level_lufs": -26,
       "layers": [
         {
           "clips": [
@@ -3109,7 +3249,7 @@
       "max_distance_m": 30,
       "max_instances": 4,
       "min_interval_s": 0.05,
-      "level_lufs": -33,
+      "level_lufs": -29,
       "layers": [
         {
           "clips": [
@@ -3133,8 +3273,9 @@
       "fade_in_s": 2.0,
       "fade_out_s": 3.0,
       "min_distance_m": 12,
-      "max_instances": 4,
-      "reverb_send": 0.0,
+      "max_instances": 5,
+      "reverb_send": 0.6,
+      "surrounds": true,
       "layers": [
         {
           "clips": [
@@ -3146,6 +3287,10 @@
           "loop_crossfade_s": 3,
           "intensity": {
             "gain_db": [[0, -24], [0.15, -8], [0.5, 0], [0.8, -3], [1, -6]]
+          },
+          "cover": {
+            "gain_db": [[0, 0], [1, -3]],
+            "lowpass_hz": [[0, 20000], [0.25, 9000], [0.5, 4500], [0.75, 2500], [1, 1400]]
           }
         },
         {
@@ -3158,46 +3303,14 @@
           "loop_crossfade_s": 3,
           "intensity": {
             "gain_db": [[0, -90], [0.35, -30], [0.7, -3], [1, 3]]
+          },
+          "cover": {
+            "gain_db": [[0, 0], [1, -3]],
+            "lowpass_hz": [[0, 20000], [0.25, 9000], [0.5, 4500], [0.75, 2500], [1, 1400]]
           }
         }
-      ]
-    },
-    "rain_sheltered": {
-      "role": "rain",
-      "max_distance_m": 200,
-      "fade_in_s": 2.0,
-      "fade_out_s": 3.0,
-      "min_distance_m": 12,
-      "max_instances": 1,
-      "reverb_send": 0.0,
-      "layers": [
-        {
-          "clips": [
-            "game-assets/sounds/1.0.0/clips/weather/rain_01.mp3",
-            "game-assets/sounds/1.0.0/clips/weather/rain_02.mp3"
-          ],
-          "gain_db": -3,
-          "loop": true,
-          "loop_crossfade_s": 3,
-          "intensity": {
-            "gain_db": [[0, -24], [0.15, -8], [0.5, 0], [0.8, -3], [1, -6]],
-            "lowpass_hz": [[0, 1400], [1, 2200]]
-          }
-        },
-        {
-          "clips": [
-            "game-assets/sounds/1.0.0/clips/weather/heavy_01.mp3",
-            "game-assets/sounds/1.0.0/clips/weather/heavy_02.mp3"
-          ],
-          "gain_db": -3,
-          "loop": true,
-          "loop_crossfade_s": 3,
-          "intensity": {
-            "gain_db": [[0, -90], [0.35, -30], [0.7, -3], [1, 3]],
-            "lowpass_hz": [[0, 900], [1, 1500]]
-          }
-        }
-      ]
+      ],
+      "level_lufs": -21.5
     },
     "scrape_ceramic": {
       "role": "strain",
@@ -3213,7 +3326,7 @@
       "fade_in_s": 0.05,
       "fade_out_s": 0.15,
       "max_instances": 3,
-      "level_lufs": -32,
+      "level_lufs": -28,
       "layers": [
         {
           "clips": [
@@ -3243,7 +3356,7 @@
       "fade_in_s": 0.05,
       "fade_out_s": 0.15,
       "max_instances": 3,
-      "level_lufs": -32,
+      "level_lufs": -28,
       "layers": [
         {
           "clips": [
@@ -3264,7 +3377,7 @@
       "fade_in_s": 0.05,
       "fade_out_s": 0.15,
       "max_instances": 3,
-      "level_lufs": -32,
+      "level_lufs": -28,
       "layers": [
         {
           "clips": [
@@ -3286,7 +3399,7 @@
       "fade_in_s": 0.05,
       "fade_out_s": 0.15,
       "max_instances": 3,
-      "level_lufs": -34,
+      "level_lufs": -30,
       "layers": [
         {
           "clips": [
@@ -3307,7 +3420,7 @@
       "fade_in_s": 0.05,
       "fade_out_s": 0.15,
       "max_instances": 3,
-      "level_lufs": -32,
+      "level_lufs": -28,
       "layers": [
         {
           "clips": [
@@ -3329,7 +3442,7 @@
       "fade_in_s": 0.05,
       "fade_out_s": 0.15,
       "max_instances": 3,
-      "level_lufs": -32,
+      "level_lufs": -28,
       "layers": [
         {
           "clips": [
@@ -3352,8 +3465,8 @@
       "radius_m": 6,
       "fade_in_s": 1.5,
       "fade_out_s": 2.0,
-      "max_instances": 1,
-      "level_lufs": -33,
+      "max_instances": 2,
+      "level_lufs": -28.5,
       "layers": [
         {
           "clips": [
@@ -3382,7 +3495,7 @@
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -40,
+      "level_lufs": -36,
       "layers": [
         {
           "clips": [
@@ -3418,7 +3531,7 @@
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -38,
+      "level_lufs": -34,
       "layers": [
         {
           "clips": [
@@ -3473,7 +3586,7 @@
       "max_distance_m": 15,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -40,
+      "level_lufs": -36,
       "layers": [
         {
           "clips": [
@@ -3509,7 +3622,7 @@
       "max_distance_m": 15,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -40,
+      "level_lufs": -36,
       "layers": [
         {
           "clips": [
@@ -3545,7 +3658,7 @@
       "max_distance_m": 15,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -40,
+      "level_lufs": -36,
       "layers": [
         {
           "clips": [
@@ -3581,7 +3694,7 @@
       "max_distance_m": 30,
       "max_instances": 8,
       "min_interval_s": 0.02,
-      "level_lufs": -42,
+      "level_lufs": -37.5,
       "layers": [
         {
           "clips": [
@@ -3617,7 +3730,7 @@
       "max_distance_m": 30,
       "max_instances": 8,
       "min_interval_s": 0.02,
-      "level_lufs": -48,
+      "level_lufs": -43.5,
       "layers": [
         {
           "clips": [
@@ -3653,7 +3766,7 @@
       "max_distance_m": 30,
       "max_instances": 8,
       "min_interval_s": 0.02,
-      "level_lufs": -48,
+      "level_lufs": -43.5,
       "layers": [
         {
           "clips": [
@@ -3689,7 +3802,7 @@
       "max_distance_m": 30,
       "max_instances": 8,
       "min_interval_s": 0.02,
-      "level_lufs": -43,
+      "level_lufs": -38.5,
       "layers": [
         {
           "clips": [
@@ -3725,7 +3838,7 @@
       "max_distance_m": 45,
       "max_instances": 4,
       "min_interval_s": 0.05,
-      "level_lufs": -32,
+      "level_lufs": -28.5,
       "layers": [
         {
           "clips": [
@@ -3755,7 +3868,7 @@
       "max_distance_m": 45,
       "max_instances": 4,
       "min_interval_s": 0.05,
-      "level_lufs": -33,
+      "level_lufs": -29.5,
       "layers": [
         {
           "clips": [
@@ -3785,7 +3898,7 @@
       "max_distance_m": 45,
       "max_instances": 4,
       "min_interval_s": 0.05,
-      "level_lufs": -29,
+      "level_lufs": -25.5,
       "layers": [
         {
           "clips": [
@@ -3833,7 +3946,7 @@
       "max_distance_m": 30,
       "max_instances": 8,
       "min_interval_s": 0.02,
-      "level_lufs": -48,
+      "level_lufs": -43.5,
       "layers": [
         {
           "clips": [
@@ -3869,7 +3982,7 @@
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -40,
+      "level_lufs": -36,
       "layers": [
         {
           "clips": [
@@ -3905,7 +4018,7 @@
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -38,
+      "level_lufs": -34,
       "layers": [
         {
           "clips": [
@@ -3960,7 +4073,7 @@
       "max_distance_m": 45,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -33,
+      "level_lufs": -28.5,
       "layers": [
         {
           "clips": [
@@ -4007,7 +4120,8 @@
           "gain_jitter_db": 2,
           "pitch_jitter": 1.4
         }
-      ]
+      ],
+      "level_lufs": -21.5
     },
     "thunder_near": {
       "role": "thunder",
@@ -4039,14 +4153,15 @@
           "pitch_jitter": 1.0,
           "delay_s": [0.4, 0.8]
         }
-      ]
+      ],
+      "level_lufs": -21.5
     },
     "vault_end": {
       "role": "strain",
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -40,
+      "level_lufs": -36,
       "layers": [
         {
           "clips": [
@@ -4082,7 +4197,7 @@
       "max_distance_m": 30,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -38,
+      "level_lufs": -34,
       "layers": [
         {
           "clips": [
@@ -4137,7 +4252,7 @@
       "max_distance_m": 45,
       "max_instances": 4,
       "min_interval_s": 0.05,
-      "level_lufs": -33,
+      "level_lufs": -29.5,
       "layers": [
         {
           "clips": [
@@ -4164,7 +4279,7 @@
       "max_distance_m": 45,
       "max_instances": 4,
       "min_interval_s": 0.05,
-      "level_lufs": -33,
+      "level_lufs": -29.5,
       "layers": [
         {
           "clips": [
@@ -4191,7 +4306,7 @@
       "max_distance_m": 45,
       "max_instances": 3,
       "min_interval_s": 0.1,
-      "level_lufs": -34,
+      "level_lufs": -30.5,
       "layers": [
         {
           "clips": [
@@ -4211,7 +4326,7 @@
       "max_distance_m": 45,
       "max_instances": 4,
       "min_interval_s": 0.05,
-      "level_lufs": -33,
+      "level_lufs": -29.5,
       "layers": [
         {
           "clips": [
@@ -4238,7 +4353,7 @@
       "max_distance_m": 45,
       "max_instances": 4,
       "min_interval_s": 0.4,
-      "level_lufs": -26,
+      "level_lufs": -22.5,
       "layers": [
         {
           "clips": [
@@ -4273,7 +4388,7 @@
       "max_distance_m": 45,
       "max_instances": 4,
       "min_interval_s": 0.05,
-      "level_lufs": -29,
+      "level_lufs": -25.5,
       "layers": [
         {
           "clips": [
@@ -4322,8 +4437,9 @@
       "fade_in_s": 2.0,
       "fade_out_s": 3.0,
       "min_distance_m": 12,
-      "max_instances": 3,
-      "reverb_send": 0.0,
+      "max_instances": 5,
+      "reverb_send": 0.6,
+      "surrounds": true,
       "layers": [
         {
           "clips": [
@@ -4336,6 +4452,10 @@
           "intensity": {
             "gain_db": [[0, -20], [0.15, -9], [0.5, -2], [1, 3]],
             "lowpass_hz": [[0, 2500], [0.5, 7000], [1, 14000]]
+          },
+          "cover": {
+            "gain_db": [[0, 0], [1, -4]],
+            "lowpass_hz": [[0, 20000], [0.25, 7000], [0.5, 3000], [0.75, 1500], [1, 700]]
           }
         },
         {
@@ -4347,33 +4467,14 @@
           "loop_crossfade_s": 3,
           "intensity": {
             "gain_db": [[0, -90], [0.25, -18], [0.6, -4], [1, 2]]
+          },
+          "cover": {
+            "gain_db": [[0, 0], [1, -4]],
+            "lowpass_hz": [[0, 20000], [0.25, 7000], [0.5, 3000], [0.75, 1500], [1, 700]]
           }
         }
-      ]
-    },
-    "wind_sheltered": {
-      "role": "wind",
-      "max_distance_m": 200,
-      "fade_in_s": 2.0,
-      "fade_out_s": 3.0,
-      "min_distance_m": 12,
-      "max_instances": 1,
-      "reverb_send": 0.0,
-      "layers": [
-        {
-          "clips": [
-            "game-assets/sounds/1.0.0/clips/weather/wind_01.mp3",
-            "game-assets/sounds/1.0.0/clips/weather/wind_02.mp3"
-          ],
-          "gain_db": -4,
-          "loop": true,
-          "loop_crossfade_s": 3,
-          "intensity": {
-            "gain_db": [[0, -20], [0.5, -3], [1, 2]],
-            "lowpass_hz": [[0, 500], [1, 900]]
-          }
-        }
-      ]
+      ],
+      "level_lufs": -26
     }
   }
 }

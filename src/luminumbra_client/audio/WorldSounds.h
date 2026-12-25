@@ -17,6 +17,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace luminumbra::body {
@@ -139,6 +140,19 @@ struct TreeHeard {
     float precipitation = 0.0f;
 };
 
+// Smooths how sheltered the listener is, so that a cave mouth is heard over several metres
+// and not at one step. Snaps when the listener is somewhere else altogether.
+class ShelterGlide {
+public:
+    [[nodiscard]] ListenerPlace Follow(ListenerPlace place, float dt);
+
+private:
+    glm::vec3 m_position{0.0f};
+    glm::vec3 m_opening{0.0f};
+    float m_openness = 1.0f;
+    bool m_started = false;
+};
+
 // Wind and rain in the open and as heard from cover, leaves and the shore moving
 // with them, and the air of an enclosed or flooded place. Request every frame.
 [[nodiscard]] std::vector<WorldSound> SurroundingSounds(const ListenerPlace& place,
@@ -181,9 +195,20 @@ public:
     // All sources in range this frame; keeps the nearest fires.
     [[nodiscard]] std::vector<WorldSound>
     Frame(std::span<const FireSource> sources, const glm::vec3& listener, float precipitation);
+    // The same, with single crackles and pops at uneven moments of the time that passes.
+    [[nodiscard]] std::vector<WorldSound> Frame(std::span<const FireSource> sources,
+                                                const glm::vec3& listener,
+                                                float precipitation,
+                                                float dt);
 
 private:
+    void Crackle(std::span<const std::pair<float, const FireSource*>> lit,
+                 float dt,
+                 std::vector<WorldSound>& out);
+
     std::map<std::uint64_t, FirePhase> m_seen;
+    std::map<std::uint64_t, double> m_next_snap; // By fire, on m_clock.
+    double m_clock = 0.0;
 };
 
 // --- Animals ----------------------------------------------------------------
@@ -293,6 +318,7 @@ inline constexpr std::array kAll{kPlant, kWater, kFertilize, kHarvest, kPlaceTer
 struct WorldSoundState {
     SoundGaps gaps;
     BodyMotionSounds motion;
+    ShelterGlide shelter;
     FireSounds fire;
     AnimalSounds animals;
     ColonySounds colonies;
