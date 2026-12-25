@@ -100,9 +100,12 @@ protected:
             throw std::runtime_error("The action was not decided");
         return Hands(player).last_result;
     }
-    // On the ground, in front of the players.
+    // On the ground, in front of the players. Ground that was dug or filled counts as it is now.
     Vec3 Ground(float x, float z) const {
-        return {x, session->GetWorldSystem()->GetTerrainHeightAt(x, z), z};
+        const auto& world = *session->GetWorldSystem();
+        const auto now = world.LoadedSurfaceHeightAt(static_cast<int>(std::lround(x)),
+                                                     static_cast<int>(std::lround(z)));
+        return {x, now.value_or(world.GetTerrainHeightAt(x, z)), z};
     }
     std::uint64_t Drop(const Vec3& at) {
         const auto mm = Luminumbra::TestSupport::Value(SessionActionAim(at));
@@ -233,7 +236,9 @@ TEST_F(SessionActionsTest, APlayerThatAsksTooFastIsRefusedAndNobodyElseIs) {
     ASSERT_TRUE(Tick({}, {{1, Input(1, Kind::Dig, at)}}));
     ASSERT_EQ(Hands(1).last_result, Result::Done);
     const auto ready = Hands(1).ready_tick;
-    ASSERT_TRUE(Tick({}, {{1, Input(1, Kind::Dig, at)}, {2, Input(2, Kind::Dig, at)}}));
+    // The same hole again would change nothing, so the other player digs beside it.
+    ASSERT_TRUE(
+        Tick({}, {{1, Input(1, Kind::Dig, at)}, {2, Input(2, Kind::Dig, Ground(103.0f, 103.0f))}}));
     EXPECT_EQ(Hands(1).last_result, Result::TooSoon);
     EXPECT_EQ(Hands(1).ready_tick, ready) << "asking early does not cost more";
     EXPECT_EQ(Hands(2).last_result, Result::Done);
@@ -543,7 +548,7 @@ TEST_F(SessionActionsTest, HandsAreHashedAndDamagedHandsAreRefused) {
     ASSERT_EQ(Do(2, Kind::Equip, Ground(100.0f, 101.0f), 0), Result::NothingHeld);
     std::string good;
     players.actions().Capture(good);
-    ASSERT_EQ(good.size(), 12 + 2 * SessionActions::kPlayerBytes + 4);
+    ASSERT_EQ(good.size(), 12 + 2 * SessionActions::kPlayerBytes);
     SessionActions hands;
     hands.SetSeeds(MakeSessionSeeds(Species()));
     ASSERT_TRUE(hands.Restore(good));
@@ -565,7 +570,7 @@ TEST_F(SessionActionsTest, HandsAreHashedAndDamagedHandsAreRefused) {
     EXPECT_FALSE(hands.Restore(damaged(8, 127))) << "count";
     EXPECT_FALSE(hands.Restore(damaged(kSecond, 1))) << "the same player twice";
     EXPECT_FALSE(hands.Restore(damaged(kFirst + 12, 12))) << "kind";
-    EXPECT_FALSE(hands.Restore(damaged(kFirst + 13, 11))) << "result";
+    EXPECT_FALSE(hands.Restore(damaged(kFirst + 13, 13))) << "result";
     EXPECT_FALSE(hands.Restore(damaged(kFirst + 26, 4))) << "hand";
     EXPECT_FALSE(hands.Restore(damaged(kFirst + 28, 2))) << "item flag";
     EXPECT_FALSE(hands.Restore(damaged(kFirst + 28, 0))) << "an item in an empty place";

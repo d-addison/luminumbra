@@ -314,14 +314,17 @@ protected:
             throw std::runtime_error(session->GetWorldOpenError());
         return session;
     }
-    // Rows over the whole square a scheduled strike can hit.
+    // Rows over the whole square around the spawn that a scheduled strike can hit.
     static void Sow(GameSession& session, float spacing = 3.0f) {
+        const glm::vec3 centre = session.GetMetadata().spawnPoint;
         const auto rows = static_cast<int>(36.0f / spacing);
         for (int x = -rows; x <= rows; ++x)
             for (int z = -rows; z <= rows; ++z)
                 Plant(session.GetRegistry(),
                       0,
-                      {static_cast<float>(x) * spacing, 0.0f, static_cast<float>(z) * spacing},
+                      {centre.x + static_cast<float>(x) * spacing,
+                       0.0f,
+                       centre.z + static_cast<float>(z) * spacing},
                       PlantStage::Fruiting);
     }
     static void Allow(GameSession& session) {

@@ -184,11 +184,17 @@ TEST_F(PropObstacleTest, ARestoredIslandGoesOnTheSame) {
 }
 
 TEST_F(PropObstacleTest, ASnapshotNeedsTheSameObstacles) {
+    // With a single obstacle its contacts carry the same number as those of a floor alone.
+    scene.obstacles.push_back({{5, 0.25f, 0}, {0.5f, 0.25f, 0.5f}, {0, 0, 0, 1}, "block"});
+    tick = 0;
+    ASSERT_TRUE(island.Open(scene, Material));
+    StepTo(5);
     const auto snapshot = island.Capture();
-    StepTo(60);
+    StepTo(20); // still awake: a sleeping box keeps no contacts
+    ASSERT_TRUE(MotionOf(island, 1).active);
     const auto touching = island.Capture();
-    EXPECT_TRUE(PropIsland::Inspect(touching, 1));
-    EXPECT_FALSE(PropIsland::Inspect(touching)) << "the scene has an obstacle";
+    EXPECT_TRUE(PropIsland::Inspect(touching, 2));
+    EXPECT_FALSE(PropIsland::Inspect(touching)) << "the scene has obstacles";
 
     scene.obstacles[0].center[0] = 0.1f;
     PropIsland resume;

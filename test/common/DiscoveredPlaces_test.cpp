@@ -165,7 +165,8 @@ TEST_P(DiscoveredPlacesSessionTest, ComingNearIsRecordedOnceSavedAndNotHashed) {
 
     GameSession loaded;
     Configure(loaded);
-    ASSERT_TRUE(loaded.LoadWorldStateFrom(save));
+    ASSERT_TRUE(loaded.CreateTransientWorld("Places", "4242", "default"));
+    ASSERT_TRUE(loaded.LoadWorldStateFrom(save)) << loaded.GetWorldOpenError();
     EXPECT_EQ(loaded.GetDiscoveredPlaces().places(), found);
 }
 

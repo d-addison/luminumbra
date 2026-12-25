@@ -1698,7 +1698,7 @@ TEST(WorldEntryWiring, PresentationWaitPrecedesBothActivationsAndCapture) {
     EXPECT_EQ(water_calls, 2u);
     EXPECT_EQ(preload.find("TickSimulation("), std::string::npos);
     EXPECT_NE(preload.find("ObserveWorldPresentation("), std::string::npos);
-    const auto simulation_gate = source.find("const bool simulate_frame = !timelapse_waiting && "
+    const auto simulation_gate = source.find("const bool simulate_frame = !timelapse_held && "
                                              "!scenario_config.temporal_audit &&");
     ASSERT_NE(simulation_gate, std::string::npos);
     const auto simulation_gate_end = source.find(';', simulation_gate);
