@@ -1,5 +1,6 @@
 #pragma once
 
+#include "HearthCapture.h"
 #include "HearthDraws.h"
 #include "HearthLook.h"
 #include "HearthSounds.h"
@@ -91,6 +92,7 @@ struct HudGameState {
     HearthLooks hearthLooks;
     HearthDraws hearthDraws;
     WildfireLooks wildfireLooks; // its burning plants
+    HearthCapture hearthCapture;
     // The use keys and prompt of the hearth in reach. The prompt is written once per frame
     // of play and shown once, so it clears itself.
     HearthUse hearthUse;

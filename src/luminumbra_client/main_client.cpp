@@ -2586,6 +2586,16 @@ int main(int argc, char* argv[]) {
         return refuse_verdict_run("--timelapse-falling accepts rain or snow in a timelapse run "
                                   "with --timelapse-fixed-clock");
     }
+    std::string hearth_error;
+    const auto capture_hearth = Luminumbra::Client::App::ParseHearthCapture(
+        argc, argv, g_app.capture.timelapse_frames, hearth_error);
+    if (!capture_hearth)
+        return refuse_verdict_run(hearth_error);
+    g_app.hud.game->hearthCapture.Configure(*capture_hearth);
+    if (capture_hearth->enabled)
+        g_app.capture.timelapse_settle_frames =
+            std::max(g_app.capture.timelapse_settle_frames,
+                     Luminumbra::Client::App::kHearthCaptureSettleFrames);
     // An authored look and a lighting preset, for captures and look development.
     Luminumbra::Rendering::LightingSettings lighting_settings;
     if (HasCommandLineOption(argc, argv, "--lighting-preset")) {
@@ -3003,6 +3013,8 @@ int main(int argc, char* argv[]) {
                 *gameSession, path_options.packages, script_packages, package_error)) {
             return refuse_verdict_run(package_error);
         }
+        if (!g_app.hud.game->hearthCapture.PinWeather(*gameSession))
+            return refuse_verdict_run("--timelapse-hearth cannot set the weather");
         if (scenario_config.temporal_audit &&
             scenario_config.temporal_audit->plan.request.span ==
                 Luminumbra::Rendering::TemporalAuditSpan::WeatherCycle) {
@@ -8190,12 +8202,24 @@ int main(int argc, char* argv[]) {
                         }
                         renderPipeline.set_time_of_day(Luminumbra::BenchmarkPose::kTimeOfDay);
                     }
+                    auto& hearth_capture = g_app.hud.game->hearthCapture;
+                    if (hearth_capture.enabled() && !g_app.capture.fixed_cam) {
+                        const auto sp = gameSession->GetMetadata().spawnPoint;
+                        const auto pose = hearth_capture.DefaultPose({sp.x, sp.y, sp.z});
+                        g_app.capture.fixed_cam = true;
+                        g_app.capture.fixed_cam_pos = pose.position;
+                        g_app.capture.fixed_cam_yaw = pose.yaw;
+                        g_app.capture.fixed_cam_pitch = pose.pitch;
+                    }
                     if (g_app.capture.fixed_cam && g_camera) {
                         g_camera->Position = g_app.capture.fixed_cam_pos;
                         g_camera->Yaw = g_app.capture.fixed_cam_yaw;
                         g_camera->Pitch = g_app.capture.fixed_cam_pitch;
                         g_camera->updateCameraVectors();
                     }
+                    // Lit once the view is ready, so loading burns no wood.
+                    if (g_app.capture.timelapse_settle > 0 && g_camera)
+                        hearth_capture.Update(*gameSession, g_camera->Position, g_camera->Front);
                     if (g_app.capture.scene_active) {
                         if (g_app.capture.scene_fov > 0.0f && g_camera)
                             g_camera->Zoom = g_app.capture.scene_fov;
@@ -10289,6 +10313,10 @@ int main(int argc, char* argv[]) {
         g_app.capture.timelapse_captured < g_app.capture.timelapse_frames && exit_code == 0)
         capture_failure(g_app.capture.timelapse_dir / "timelapse.json",
                         "timelapse_capture_incomplete");
+    if (g_app.hud.game->hearthCapture.enabled() && !g_app.hud.game->hearthCapture.placed() &&
+        exit_code == 0)
+        capture_failure(g_app.capture.timelapse_dir / "timelapse.json",
+                        "timelapse_hearth_not_placed");
     if (menuPreviewState.capture_failed && exit_code == 0)
         exit_code = 1;
     // Completion record for validate-moving-hitch.ps1: slow_frames counts the
