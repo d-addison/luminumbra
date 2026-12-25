@@ -146,7 +146,7 @@ protected:
 // The fault that this covers: a texture of any size but 256 left a flat colour and no word in the
 // result.
 TEST_F(SkinnedPageGpu, UsesATextureLargerThanTheSharedArray) {
-    ASSERT_TRUE(textures->load_skinned_texture_sets({{plate("small.ltex", 256, up), {}},
+    ASSERT_TRUE(textures->load_skinned_texture_sets({{plate("small.ltex", 256, up), {}, {}},
                                                      {plate("color.ltex", 1024, red),
                                                       plate("normal.ltex", 1024, up),
                                                       plate("orm.ltex", 512, rough)}}));
@@ -259,8 +259,9 @@ TEST_F(SkinnedPageGpu, StaysWithinItsBudget) {
 TEST_F(SkinnedPageGpu, ShippedPlatesStayInTheSharedArray) {
     const std::filesystem::path creature =
         std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "data/textures/creatures/grovestrider";
-    ASSERT_TRUE(textures->load_skinned_texture_sets(
-        {{creature / "grovestrider_albedo_256.ltex", creature / "grovestrider_normal_256.ltex"}}));
+    ASSERT_TRUE(textures->load_skinned_texture_sets({{creature / "grovestrider_albedo_256.ltex",
+                                                      creature / "grovestrider_normal_256.ltex",
+                                                      {}}}));
     EXPECT_EQ(textures->skinned_set_layer(0), 0);
     EXPECT_EQ(textures->skinned_pages().bytes(), 0u);
 }

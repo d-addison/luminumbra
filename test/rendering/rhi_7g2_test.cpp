@@ -400,8 +400,8 @@ TEST(CreatureShadow, NearAnimalsCastMoveLeaveAndKeepTheBudget) {
         glm::translate(glm::mat4(1.0f), place) * glm::mat4_cast(stand.rotation) * actor.drawOffset;
     body->model = glm::scale(body->model, stand.scale);
     body->interior = {0, 3};
-    ASSERT_EQ(PlanBodyDraw(*body, BodyPass::Local, body->palette.size() / 16, 6).ranges[0].count,
-              0u);
+    const auto joints = static_cast<std::uint32_t>(body->palette.size() / 16);
+    ASSERT_EQ(PlanBodyDraw(*body, BodyPass::Local, joints, 6).ranges[0].count, 0u);
     place.z = -100;
     const auto extra = scene.entities.create();
     scene.entities.emplace<Components::TransformComponent>(extra).position = {0, 0, 3};

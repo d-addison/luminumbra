@@ -4012,7 +4012,7 @@ std::uint32_t PhysicsSystem::sky_open_milli(const glm::vec3& at) const {
                              glm::vec3(-kOut, kUp, 0.0f),
                              glm::vec3(0.0f, kUp, kOut),
                              glm::vec3(0.0f, kUp, -kOut)})
-        open += world_blocks(at, at + lean) ? 0 : 150;
+        open += world_blocks(at, at + lean) ? 0u : 150u;
     return open;
 }
 

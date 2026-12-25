@@ -350,8 +350,10 @@ void BuildProcgenRockPalette(ProcgenPlantState& state, Luminumbra::Rendering::Re
         std::vector<std::uint32_t> idx;
         verts.reserve(60);
         idx.reserve(60);
-        for (int f = 0; f < 20; ++f) {
-            const glm::vec3 a = dv[faces[f][0]], b = dv[faces[f][1]], c = dv[faces[f][2]];
+        for (const auto& face : faces) {
+            const glm::vec3 a = dv[static_cast<std::size_t>(face[0])],
+                            b = dv[static_cast<std::size_t>(face[1])],
+                            c = dv[static_cast<std::size_t>(face[2])];
             const glm::vec3 cr = glm::cross(b - a, c - a);
             const float crLen = glm::length(cr);
             const glm::vec3 nrm = (crLen > 1e-6f)
