@@ -7460,7 +7460,6 @@ TEST(RhiMigration, DescriptorRoundTrip) {
     using Rhi::ResourceKind;
     using Rhi::StorageFormat;
     using Rhi::Gl::Resources;
-    using AllocationKind = RenderResourceRegistry::AllocationKind;
     using TargetExtent = RenderResourceRegistry::TargetExtent;
     HiddenGlContext gl;
     ASSERT_TRUE(gl.ready()) << gl.error();
