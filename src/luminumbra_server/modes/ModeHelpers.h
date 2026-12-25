@@ -14,6 +14,9 @@ std::string ScheduledWorkloadRefusal(const ServerCliOptions& options,
 // Empty if --packages has the packages of the recording. Otherwise names the one that differs.
 std::string ReplayPackageRefusal(const ServerCliOptions& options,
                                  const Luminumbra::Replay::ReplayHeader& header);
+// The same check for a booted session, with the content of the game's own modules.
+std::string RecordedContentRefusal(const Luminumbra::world::GameSession& session,
+                                   const Luminumbra::Replay::ReplayHeader& header);
 // Refuses invalid or unmatched identities before playback can create a world.
 std::optional<Luminumbra::Server::ServerWorldRunnerConfig>
 ReplayRunnerConfigFrom(const ServerCliOptions& options,

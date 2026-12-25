@@ -299,6 +299,10 @@ TEST(UiNavigationKeys, TheLeftBumperHoldsAnItemAndNoTwoButtonsMeanTheSame) {
     EXPECT_EQ(UiNavigationKey(GamepadButton::LeftBumper, true), GLFW_KEY_H);
     EXPECT_EQ(UiNavigationKey(GamepadButton::LeftBumper, false), GLFW_KEY_UNKNOWN);
     EXPECT_EQ(UiNavigationKey(GamepadButton::RightBumper, true), GLFW_KEY_TAB);
+    EXPECT_EQ(UiNavigationKey(GamepadButton::DpadUp, true), GLFW_KEY_UP);
+    EXPECT_EQ(UiNavigationKey(GamepadButton::DpadDown, true), GLFW_KEY_DOWN);
+    EXPECT_EQ(UiNavigationKey(GamepadButton::DpadLeft, true), GLFW_KEY_LEFT);
+    EXPECT_EQ(UiNavigationKey(GamepadButton::DpadRight, true), GLFW_KEY_RIGHT);
     std::vector<int> keys;
     for (int button = 0; button < static_cast<int>(GamepadButton::Count); ++button) {
         const int key = UiNavigationKey(static_cast<GamepadButton>(button), true);

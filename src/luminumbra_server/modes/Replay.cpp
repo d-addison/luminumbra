@@ -430,6 +430,10 @@ int RunReplay(const ServerCliOptions& options) {
         return 1;
     }
     save_cleanup.Arm(runner.Session()->GetWorldSaveDir());
+    if (const auto changed = RecordedContentRefusal(*runner.Session(), header); !changed.empty()) {
+        LUMINUMBRA_CORE_ERROR("replay: {}", changed);
+        return 1;
+    }
 
     if (bodies && !Luminumbra::Replay::InstallBodyReplay(*runner.Session(), *bodies))
         return 1;

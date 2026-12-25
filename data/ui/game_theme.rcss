@@ -144,10 +144,12 @@ body#main_menu {
 .together-text { flex: 1; }
 
 /* The chest and the pack. A dragged cell is drawn outside the page, so cells use classes only. */
-.slot-page { max-width: 100%; }
+/* The places share the width of their panel, so four stand in a row at every window size and
+   interface size. */
+.slot-page { width: 820dp; max-width: 98%; max-height: 98%; overflow-y: auto; }
 .slot-panels { display: flex; justify-content: center; }
 .slot-panel {
-    box-sizing: border-box; width: 398dp; margin: 0 6dp; padding: 12dp 14dp;
+    box-sizing: border-box; flex: 0 1 398dp; margin: 0 6dp; padding: 12dp 10dp 12dp 14dp;
     background-color: $panel; border: 1dp $rule; border-radius: 6dp;
 }
 .slot-panel.hidden { display: none; }
@@ -156,21 +158,21 @@ body#main_menu {
 .slot-heading { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8dp; }
 .slot-heading h2 { font-size: 1.5rem; color: $ink; }
 .slot-grid { display: flex; flex-wrap: wrap; max-height: 56vh; overflow-y: auto; }
-.slot { position: relative; width: 84dp; height: 76dp; margin: 0 8dp 8dp 0; }
+.slot { position: relative; box-sizing: border-box; width: 25%; height: 84dp; padding: 0 4dp 8dp 0; }
 .slot.hidden { display: none; }
 .slot-cell {
-    display: block; position: relative; box-sizing: border-box; width: 84dp; height: 76dp;
-    min-width: 0; padding: 0; line-height: 120%; drag: clone; nav: auto;
+    display: block; position: relative; box-sizing: border-box; width: 100%; height: 76dp;
+    min-width: 0; padding: 0; line-height: 120%; overflow: hidden; drag: clone; nav: auto;
 }
 .slot-cell.slot-empty { drag: none; }
 .slot-cell.slot-off { opacity: 0.55; }
 .slot-cell.slot-lit { border-color: $accent; background-color: $hover; }
 .slot-cell:drag { opacity: 0.85; border-color: $accent; }
-.slot-picture { position: absolute; left: 22dp; top: 8dp; width: 40dp; height: 40dp; pointer-events: none; }
+.slot-picture { position: absolute; left: 50%; margin-left: -20dp; top: 8dp; width: 40dp; height: 40dp; pointer-events: none; }
 .slot-picture.hidden { display: none; }
 .slot-count { position: absolute; right: 6dp; top: 3dp; font-size: 0.8125rem; color: $ink; pointer-events: none; }
 .slot-name {
-    position: absolute; left: 2dp; bottom: 4dp; width: 78dp; font-size: 0.75rem; color: $ink;
+    position: absolute; left: 0; bottom: 4dp; width: 100%; font-size: 0.75rem; color: $ink;
     text-align: center; white-space: nowrap; overflow: hidden; pointer-events: none;
 }
 .slot-eat {
@@ -179,7 +181,7 @@ body#main_menu {
 }
 .slot-eat.hidden { display: none; }
 .slot-bar { display: flex; align-items: center; margin: 10dp 6dp 0 6dp; }
-.slot-bar .slot { margin-bottom: 0; }
+.slot-bar .slot { flex: none; width: 88dp; height: 76dp; padding-bottom: 0; }
 .slot-bar button { nav: auto; }
 .slot-hand { flex: 1; }
 #container_take_all { margin-right: 10dp; }

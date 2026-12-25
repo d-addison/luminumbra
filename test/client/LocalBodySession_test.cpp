@@ -234,7 +234,9 @@ TEST(BodyHostCutover, TheEyeFollowsTheRaceStanceAndComesForwardLookingDown) {
     lowhead.stance_forward_mm = {100, 533, 346};
     lowhead.view_forward_by_pitch = {{0, 100}, {-45, 120}, {-90, 370}};
     const auto reach = [](PlayedWorld& world) {
-        world.player()->Present(1.0f / 60.0f);
+        // The camera goes out slowly (ForwardHold), so give it half a second to arrive.
+        for (int frame = 0; frame < 30; ++frame)
+            world.player()->Present(1.0f / 60.0f);
         const auto feet = world.player()->Host().GetPosition();
         return glm::length(
             glm::vec2(world.camera().Position.x - feet.x, world.camera().Position.z - feet.z));

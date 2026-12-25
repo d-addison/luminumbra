@@ -348,7 +348,11 @@ TEST_F(BodyPacksTest, AJoiningPlayerSeesTheSamePacks) {
 }
 
 TEST_F(BodyPacksTest, ASaveKeepsThePackAndNobodyFindsThePackOfAStranger) {
-    session = std::make_unique<GameSession>();
+    // A session host always has a body plan; the server refuses to boot without one.
+    const auto plan = Support::SessionBodyPlan();
+    plan->avatars = {SessionBodyKey(1)};
+    session = std::make_unique<GameSession>(
+        OwnerContinuationOptions{.owner_continuation = true, .body_plan = plan});
     session->SetRootPath(root.root_string());
     session->SetJobSystem(&jobs);
     session->SetActiveRegionsEnabled(true);

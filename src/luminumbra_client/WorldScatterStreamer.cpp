@@ -3,6 +3,7 @@
 #include "luminumbra_common/components/CoreComponents.h"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <numbers>
 #include <utility>
@@ -18,15 +19,36 @@ bool Finished(const JobHandle& handle) {
     return !handle.counter || handle.counter->load(std::memory_order_acquire) <= 0;
 }
 
-// Most entities the resident cells of one layer can need. The cells that touch a
-// disc cover, on average, the area of the disc grown by one cell; 8% covers how
-// much the count varies with the position of the disc on the grid.
+// Most cells that can be resident at once, wherever the player stands in a cell. It counts at
+// points 4 m apart, with a reach that also covers every place between them.
+std::size_t MostResidentCells(float reach_m) {
+    constexpr int kStep = 4;
+    const double cell = kScatterCellSize;
+    const double reach = reach_m + kStep * std::numbers::sqrt2 / 2.0;
+    const int around = static_cast<int>(reach / cell) + 1;
+    int most = 0;
+    for (int x = 0; x <= static_cast<int>(cell); x += kStep) {
+        for (int z = 0; z <= static_cast<int>(cell); z += kStep) {
+            int count = 0;
+            for (int row = -around; row <= around; ++row) {
+                const double off = std::max({row * cell - x, x - (row + 1) * cell, 0.0});
+                if (off > reach)
+                    continue;
+                const double half = std::sqrt(reach * reach - off * off);
+                count += static_cast<int>(std::floor((z + half) / cell)) -
+                         static_cast<int>(std::ceil((z - half) / cell)) + 2;
+            }
+            most = std::max(most, count);
+        }
+    }
+    return static_cast<std::size_t>(most);
+}
+
+// Most entities the resident cells of one layer can need.
 std::size_t LayerEntities(const WorldScatter& scatter, ScatterLayer layer) {
     const auto& rule = ScatterRule(layer);
-    const double r = (rule.reach_m + WorldScatterStreamer::kUnloadMargin) / kScatterCellSize;
-    const double cells = (std::numbers::pi * r * r + 4 * r + 1) * 1.08;
-    return static_cast<std::size_t>(cells) * static_cast<std::size_t>(rule.max_per_cell) *
-           scatter.meshes_per_placement(layer);
+    return MostResidentCells(rule.reach_m + WorldScatterStreamer::kUnloadMargin) *
+           static_cast<std::size_t>(rule.max_per_cell) * scatter.meshes_per_placement(layer);
 }
 
 } // namespace

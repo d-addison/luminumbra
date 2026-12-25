@@ -9,10 +9,10 @@
       ],
       "generation_samples": 384000,
       "interior_air": [
-        377679,
-        392206
+        376329,
+        391195
       ],
-      "mesh_samples": 155262,
+      "mesh_samples": 155274,
       "mode": "BandLimited",
       "mouths": [
         9,
@@ -23,16 +23,16 @@
         253
       ],
       "phase_flips": [
-        20068,
-        629828
+        20124,
+        628718
       ],
       "silhouette": [
         65342,
         65417
       ],
       "tier": 3,
-      "triangles": 107186,
-      "unique_build_samples": 221788,
+      "triangles": 107326,
+      "unique_build_samples": 221800,
       "y_m": [
         -64,
         128
@@ -46,10 +46,10 @@
       ],
       "generation_samples": 384000,
       "interior_air": [
-        377679,
-        392206
+        376329,
+        391195
       ],
-      "mesh_samples": 155262,
+      "mesh_samples": 155274,
       "mode": "BoxFiltered",
       "mouths": [
         9,
@@ -60,33 +60,33 @@
         253
       ],
       "phase_flips": [
-        20068,
-        629828
+        20124,
+        628718
       ],
       "silhouette": [
         65342,
         65417
       ],
       "tier": 3,
-      "triangles": 107186,
-      "unique_build_samples": 221788,
+      "triangles": 107326,
+      "unique_build_samples": 221800,
       "y_m": [
         -64,
         128
       ]
     },
     {
-      "bricks": 1077,
+      "bricks": 1082,
       "false_openings": [
-        146,
+        151,
         65283
       ],
       "generation_samples": 256000,
       "interior_air": [
         1,
-        392206
+        391195
       ],
-      "mesh_samples": 103738,
+      "mesh_samples": 104018,
       "mode": "BandLimited",
       "mouths": [
         4,
@@ -97,15 +97,15 @@
         253
       ],
       "phase_flips": [
-        304,
-        629828
+        309,
+        628718
       ],
       "silhouette": [
-        65216,
+        65211,
         65417
       ],
       "tier": 4,
-      "triangles": 36490,
+      "triangles": 36514,
       "unique_build_samples": 150805,
       "y_m": [
         -128,
@@ -115,15 +115,15 @@
     {
       "bricks": 2048,
       "false_openings": [
-        9340,
+        9301,
         65283
       ],
       "generation_samples": 256000,
       "interior_air": [
-        288766,
-        392206
+        288287,
+        391195
       ],
-      "mesh_samples": 159468,
+      "mesh_samples": 159601,
       "mode": "BoxFiltered",
       "mouths": [
         6,
@@ -134,33 +134,33 @@
         253
       ],
       "phase_flips": [
-        64154,
-        629828
+        64774,
+        628718
       ],
       "silhouette": [
-        56074,
+        56113,
         65417
       ],
       "tier": 4,
-      "triangles": 119502,
-      "unique_build_samples": 159468,
+      "triangles": 120552,
+      "unique_build_samples": 159601,
       "y_m": [
         -128,
         128
       ]
     },
     {
-      "bricks": 1101,
+      "bricks": 1105,
       "false_openings": [
-        1279,
+        1303,
         65283
       ],
       "generation_samples": 256000,
       "interior_air": [
         0,
-        392206
+        391195
       ],
-      "mesh_samples": 106161,
+      "mesh_samples": 106413,
       "mode": "BandLimited",
       "mouths": [
         0,
@@ -171,15 +171,15 @@
         253
       ],
       "phase_flips": [
-        1610,
-        629828
+        1609,
+        628718
       ],
       "silhouette": [
-        63643,
+        63596,
         65417
       ],
       "tier": 5,
-      "triangles": 33244,
+      "triangles": 33268,
       "unique_build_samples": 150801,
       "y_m": [
         -256,
@@ -189,15 +189,15 @@
     {
       "bricks": 2048,
       "false_openings": [
-        57669,
+        57361,
         65283
       ],
       "generation_samples": 256000,
       "interior_air": [
-        278235,
-        392206
+        275571,
+        391195
       ],
-      "mesh_samples": 164065,
+      "mesh_samples": 164202,
       "mode": "BoxFiltered",
       "mouths": [
         10,
@@ -208,16 +208,16 @@
         253
       ],
       "phase_flips": [
-        192064,
-        629828
+        193868,
+        628718
       ],
       "silhouette": [
-        7683,
+        7991,
         65417
       ],
       "tier": 5,
-      "triangles": 126554,
-      "unique_build_samples": 164065,
+      "triangles": 127738,
+      "unique_build_samples": 164202,
       "y_m": [
         -256,
         256

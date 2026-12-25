@@ -509,12 +509,15 @@ TEST(CreatureFlight, SaveAndReloadMidFlightGivesTheSameFuture) {
         Drive(r, who, tick % 400 < 200 ? CreatureAction::Wander : CreatureAction::Flee, 1.0f, 0.5f);
     };
     RunTicks(original, w, 137, [&](int t) { drive(original, e, t); });
-    // A session keeps the owning region of a moving animal current; this test has no session.
-    const auto region = Luminumbra::world::ActiveRegionLedger::region_at(
-        original.get<Comp::TransformComponent>(e).position);
-    auto& owner = original.get<Comp::CreatureRegionComponent>(e);
-    owner.owner_x = region.x;
-    owner.owner_z = region.z;
+    // A session brings the owning region up to date before each save; this test has no session.
+    const auto own_region = [](entt::registry& r, entt::entity who) {
+        const auto region = Luminumbra::world::ActiveRegionLedger::region_at(
+            r.get<Comp::TransformComponent>(who).position);
+        auto& owner = r.get<Comp::CreatureRegionComponent>(who);
+        owner.owner_x = region.x;
+        owner.owner_z = region.z;
+    };
+    own_region(original, e);
 
     const auto bytes = ai::SerializeCreatureSnapshot(ai::BuildCreatureSnapshot(original));
     ai::CreatureSnapshot loaded;
@@ -527,6 +530,8 @@ TEST(CreatureFlight, SaveAndReloadMidFlightGivesTheSameFuture) {
 
     RunTicks(original, w, 600, [&](int t) { drive(original, e, 137 + t); });
     RunTicks(restored, w, 600, [&](int t) { drive(restored, copy, 137 + t); });
+    own_region(original, e);
+    own_region(restored, copy);
 
     EXPECT_EQ(ai::SerializeCreatureSnapshot(ai::BuildCreatureSnapshot(original)),
               ai::SerializeCreatureSnapshot(ai::BuildCreatureSnapshot(restored)));

@@ -57,10 +57,11 @@ SweepFault MeasurePose(const SweepShapeSet& shapes,
         const auto gap = Separation(shapes, pose, {&obstacle, 1}, at, fault);
         if (fault != SweepFault::None)
             return fault;
-        // Only the surface below may touch. Separation includes the
-        // narrow phase's conservative distance slack.
+        // Only the surface below may touch. Separation includes the narrow phase's conservative
+        // distance slack, and is the largest number there is for an obstacle out of its reach.
         if (support && SameSurface(obstacle.target, *support))
-            contact.overlap = std::max(contact.overlap, -kDistanceSlackMm - gap);
+            contact.overlap =
+                std::max(contact.overlap, gap < -kDistanceSlackMm ? -kDistanceSlackMm - gap : 0);
         else if (gap < 0)
             contact.blocked = true;
     }
@@ -231,17 +232,17 @@ SweepFault PlaceHeld(const GripBinding& grip,
         const auto vertical = [&](std::int64_t along_normal) {
             return (along_normal * kQ15One + first.normal[1] - 1) / first.normal[1];
         };
-        const auto low = std::max(std::int64_t{motion.delta_mm[1]},
-                                  stop - vertical(kDistanceSlackMm + kContactGapMm + 1));
+        const auto given = std::max(std::int64_t{motion.delta_mm[1]},
+                                    stop - vertical(kDistanceSlackMm + kContactGapMm + 1));
         const auto start = path.pose.position_mm[1];
         path.velocity_mm_s = {};
-        path.pose.position_mm[1] = start + low;
+        path.pose.position_mm[1] = start + given;
         PoseContact contact;
         if (auto f = MeasurePose(shapes, path.pose, scene, budget, work, contact, &support.target);
             f != SweepFault::None || contact.clear())
             return f;
         // Too deep: lift it out by what was measured. The cast's own stop is the last resort.
-        const auto lifted = std::min(stop, low + vertical(contact.overlap));
+        const auto lifted = std::min(stop, given + vertical(contact.overlap));
         if (!contact.blocked && lifted < stop) {
             path.pose.position_mm[1] = start + lifted;
             if (auto f =

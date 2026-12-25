@@ -987,6 +987,8 @@ TEST(HeldObjectCustody, APutDownItemNeitherHangsNorSinks) {
         // Its other end lies over ground that is this much higher.
         CandidateSet ground;
         AddGround(ground, 1, {-2000, 0, -2000}, kNorth, kEast);
+        // Ground out of reach has no part in it.
+        AddGround(ground, 3, {3000, 0, -2000}, kNorth, kEast);
         if (step)
             AddGround(ground, 2, {50, step, -2000}, kNorth, kEast);
         const auto on_ground = PutDown(ground, 150);
