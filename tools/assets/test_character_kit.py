@@ -44,6 +44,76 @@ class CharacterKit(unittest.TestCase):
         self.assertEqual((ranges[0]["first"], ranges[0]["count"], ranges[0]["head"]), (3, 6, 2))
         self.assertEqual((ranges[1]["first"], ranges[1]["count"], ranges[1]["head"]), (3, 3, 1))
 
+    def scattered(self):
+        """Neck and head triangles mixed into the body's, as a compiler that reorders leaves them."""
+        joints = [{"hash": kit.fnv1a(n), "parent": p}
+                  for n, p in (("root", -1), ("neck", 0), ("head", 1), ("chest", 0))]
+        vertices = [vertex(3), vertex(2), vertex(1), vertex(3)]
+        level0 = {"slots": None, "vertices": vertices,
+                  "indices": (0, 0, 0, 2, 2, 2, 3, 3, 3, 1, 1, 1, 0, 3, 0)}
+        level1 = {"slots": (3, 1, 2), "vertices": [vertex(0), vertex(1), vertex(2)],
+                  "indices": (0, 0, 0, 1, 1, 1, 0, 0, 0, 2, 2, 2)}
+        return {"joints": joints, "levels": [level0, level1]}
+
+    def write_lmesh(self, path, mesh):
+        """The LMS2 layout read_lmesh expects: header, level 0, joints, then the lower levels."""
+        level0 = mesh["levels"][0]
+        out = struct.pack("<4sIIIIffff", b"LMS2", 3, len(level0["vertices"]), len(level0["indices"]),
+                          len(mesh["joints"]), 0, 0, 0, 1)
+        out += b"".join(level0["vertices"]) + struct.pack(f"<{len(level0['indices'])}I", *level0["indices"])
+        for joint in mesh["joints"]:
+            out += struct.pack("<Ii16f3f4f3f", joint["hash"], joint["parent"], *([0.0] * 16),
+                               0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0)
+        out += struct.pack("<II", 0, len(mesh["levels"]))
+        for level in mesh["levels"][1:]:
+            out += struct.pack("<III", len(level["slots"]), len(level["vertices"]), len(level["indices"]))
+            out += struct.pack(f"<{len(level['slots'])}I", *level["slots"]) + b"".join(level["vertices"])
+            out += struct.pack(f"<{len(level['indices'])}I", *level["indices"])
+        path.write_bytes(out)
+
+    def test_a_scattered_neck_is_not_one_run_from_index_0(self):
+        ranges = kit.head_ranges(self.scattered(), "neck")
+        self.assertEqual([(r["first"], r["head"], r["covered"]) for r in ranges], [(3, 2, 3), (3, 2, 3)])
+        with self.assertRaisesRegex(ValueError, "not one run from index 0"):
+            kit.check_hidden_run(ranges, "x: ")
+
+    def test_hide_first_puts_the_neck_and_head_in_one_run_from_index_0_at_every_level(self):
+        path = self.root / "x.lmesh"
+        self.write_lmesh(path, self.scattered())
+        before = path.read_bytes()
+        kit.hide_first(path, "neck")
+        mesh = kit.read_lmesh(path)
+        ranges = kit.head_ranges(mesh, "neck")
+        self.assertEqual([(r["first"], r["count"], r["head"]) for r in ranges], [(0, 6, 2), (0, 6, 2)])
+        kit.check_hidden_run(ranges)
+        # Only the index order moved: same size, same vertices, the same set of triangles, and the
+        # rest of the body keeps its order.
+        after = path.read_bytes()
+        self.assertEqual(len(after), len(before))
+        original = kit.read_lmesh(self.write_and_read(before))
+        for old, new in zip(original["levels"], mesh["levels"]):
+            self.assertEqual(old["vertices"], new["vertices"])
+            triangles = lambda level: [tuple(level["indices"][i:i + 3]) for i in range(0, len(level["indices"]), 3)]
+            self.assertCountEqual(triangles(old), triangles(new))
+        self.assertEqual(tuple(mesh["levels"][0]["indices"]), (2, 2, 2, 1, 1, 1, 0, 0, 0, 3, 3, 3, 0, 3, 0))
+        # Doing it again changes nothing.
+        kit.hide_first(path, "neck")
+        self.assertEqual(path.read_bytes(), after)
+
+    def write_and_read(self, data):
+        copy = self.root / "before.lmesh"
+        copy.write_bytes(data)
+        return copy
+
+    def test_hide_first_refuses_a_joint_the_mesh_does_not_have(self):
+        path = self.root / "x.lmesh"
+        self.write_lmesh(path, self.scattered())
+        with self.assertRaises(ValueError):
+            kit.hide_first(path, "tail")
+
+    def test_a_clean_run_passes_the_check(self):
+        kit.check_hidden_run([{"first": 0, "count": 6, "head": 2, "covered": 2}])
+
     def test_a_mesh_without_the_head_joint_is_refused(self):
         with self.assertRaises(ValueError):
             kit.head_ranges(self.mesh(), "tail")
@@ -84,6 +154,8 @@ class CharacterKit(unittest.TestCase):
         recipe = kit.load_recipe("lowhead")
         self.assertEqual(recipe["rig_corrections"], [{"role": "eye", "t": [0.0, 0.0384, 0.1648]}])
         self.assertEqual(recipe["head_joint"], "head")
+        # First person hides the neck's skin as well as the head: a torn neck edge shows otherwise.
+        self.assertEqual(recipe["hide_joint"], "neck")
 
     def test_a_map_over_the_ultra_limit_is_refused_before_anything_runs(self):
         source = self.root / "src"

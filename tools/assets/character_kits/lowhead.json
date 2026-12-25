@@ -12,6 +12,7 @@
     {"role": "eye", "t": [0.0, 0.0384, 0.1648]}
   ],
   "head_joint": "head",
+  "hide_joint": "neck",
   "hand": "grip_r",
   "scale": 1.0
 }

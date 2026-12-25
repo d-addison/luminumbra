@@ -86,15 +86,34 @@ body::CandidateSet Cover(const std::vector<body::SweepCandidate>& boxes) {
     return set;
 }
 
-std::int32_t Cleared(std::uint8_t posture,
-                     const std::vector<body::SweepCandidate>& boxes,
-                     std::int32_t yaw = 0) {
-    const auto& race = Lowhead();
+const game::RaceBody& Dipsnout() {
+    static const game::RaceBodies table = [] {
+        game::RaceBodies shipped;
+        std::vector<std::string> errors;
+        if (!shipped.Read(SourceRoot(), errors))
+            ADD_FAILURE() << (errors.empty() ? "" : errors.front());
+        return shipped;
+    }();
+    return table.Find("dipsnout");
+}
+
+std::int32_t ClearedFor(const game::RaceBody& race,
+                        std::uint8_t posture,
+                        float pitch_deg,
+                        const std::vector<body::SweepCandidate>& boxes,
+                        std::int32_t yaw = 0) {
     const auto axis = game::SettleEye(&race, Stand(posture)).axis;
     const auto cover = Cover(boxes);
     body::WorkBudget budget;
-    const auto wanted = static_cast<std::int32_t>(std::lround(game::ViewForwardMm(race, 0.0f, posture)));
+    const auto wanted =
+        static_cast<std::int32_t>(std::lround(game::ViewForwardMm(race, pitch_deg, posture)));
     return ClearForwardMm(axis, yaw, wanted, cover, budget);
+}
+
+std::int32_t Cleared(std::uint8_t posture,
+                     const std::vector<body::SweepCandidate>& boxes,
+                     std::int32_t yaw = 0) {
+    return ClearedFor(Lowhead(), posture, 0.0f, boxes, yaw);
 }
 } // namespace
 
@@ -175,6 +194,21 @@ TEST(CameraClearance, ALowCeilingEdgeHoldsACrouchedCameraBack) {
     EXPECT_LT(reached, 100);
     // Open ahead of the same player is the race's own 533.
     EXPECT_EQ(Cleared(1, {}), 533);
+}
+
+TEST(CameraClearance, DipsnoutsCurveForwardLookingDownIsHeldBackFromAWallToo) {
+    const auto floor = Slab('f', 0, 0, 1);
+    const auto& race = Dipsnout();
+    // Level it is 90 mm ahead; straight down the table puts it 360 mm ahead, and open ground
+    // leaves it there.
+    EXPECT_EQ(ClearedFor(race, 0, 0.0f, {floor}), 90);
+    EXPECT_EQ(ClearedFor(race, 0, -90.0f, {floor}), 360);
+    EXPECT_EQ(ClearedFor(race, 1, -90.0f, {floor}), 620);
+    // A wall 468 mm away holds the way down to 84 mm like any other; 150 mm leaves the axis.
+    EXPECT_LE(ClearedFor(race, 0, -90.0f, {Slab('z', 468, 1500, 1)}), 468 - 384 + 6);
+    EXPECT_LE(ClearedFor(race, 0, -90.0f, {Slab('z', 150, 1500, 1)}), 10);
+    // Level, 90 mm ahead is inside what a wall 520 mm away allows (136 mm) and is left alone.
+    EXPECT_EQ(ClearedFor(race, 0, 0.0f, {Slab('z', 520, 1500, 1)}), 90);
 }
 
 TEST(CameraClearance, ARefusedOrUnreadableCoverLeavesTheCameraOnTheAxis) {

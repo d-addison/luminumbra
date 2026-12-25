@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -100,10 +101,42 @@ TEST(RaceBodies, LowheadsEyeIsTheModelsEyeInEveryStanceAndPitch) {
         for (std::size_t stance = 0; stance < 3; ++stance) {
             const auto level = race.stance_forward_mm[stance] > 0 ? race.stance_forward_mm[stance]
                                                                   : race.view_forward_mm;
-            EXPECT_GT(race.wall_reach_mm[stance], level + kNearPlaneMm) << race.id << " " << stance;
+            // Looking straight down is where a pitch curve puts the eye furthest forward.
+            const auto furthest = std::max(
+                level, static_cast<std::int32_t>(std::lround(game::ViewForwardMm(race, -90.0f, stance))));
+            EXPECT_GT(race.wall_reach_mm[stance], furthest + kNearPlaneMm) << race.id << " " << stance;
         }
     // The eye eases between stances, and standing is now closer to crouching than it was.
     EXPECT_LT(lowhead.stance_forward_mm[1] - lowhead.stance_forward_mm[0], 533 - 100);
+}
+
+// Dipsnout's view with the head tipped far down showed the inside of the cowl, so its eye comes
+// forward on a curve (90 level, 110 at 45 degrees, 360 straight down) and the eye heights and
+// offsets of the crouch and the crawl are the model's. Red: the table had the default crouch
+// (1020) and 90 mm at every pitch and stance.
+TEST(RaceBodies, DipsnoutsEyeLeavesTheCowlWhenTheViewTipsDown) {
+    game::RaceBodies table;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(table.Read(SourceRoot(), errors)) << (errors.empty() ? "" : errors.front());
+    const auto& dipsnout = table.Find("dipsnout");
+    EXPECT_EQ(dipsnout.stance_eye_mm, (std::array<std::int32_t, 3>{1620, 1098, 421}));
+    EXPECT_EQ(dipsnout.stance_forward_mm, (std::array<std::int32_t, 3>{90, 350, 113}));
+    ASSERT_EQ(dipsnout.view_forward_by_pitch.size(), 3u);
+    EXPECT_FLOAT_EQ(game::ViewForwardMm(dipsnout, 30.0f), 90.0f);
+    EXPECT_FLOAT_EQ(game::ViewForwardMm(dipsnout, 0.0f), 90.0f);
+    EXPECT_FLOAT_EQ(game::ViewForwardMm(dipsnout, -22.5f), 100.0f);
+    EXPECT_FLOAT_EQ(game::ViewForwardMm(dipsnout, -45.0f), 110.0f);
+    EXPECT_FLOAT_EQ(game::ViewForwardMm(dipsnout, -90.0f), 360.0f);
+    // The curve adds the same to every stance's own level offset.
+    EXPECT_FLOAT_EQ(game::ViewForwardMm(dipsnout, -90.0f, 1), 350.0f + 270.0f);
+    EXPECT_FLOAT_EQ(game::ViewForwardMm(dipsnout, -90.0f, 2), 113.0f + 270.0f);
+    EXPECT_EQ(game::StanceEyeMm(dipsnout, 1), 1098);
+    EXPECT_EQ(game::StanceEyeMm(dipsnout, 2), 421);
+    // The wall probe still reaches past the furthest eye and the near plane (checked for every
+    // race above); Dipsnout lists its own reach for that.
+    EXPECT_GT(dipsnout.wall_reach_mm[1], 350 + 270 + 100);
+    // The simulated body is still the shared one.
+    EXPECT_TRUE(game::SameBuild(dipsnout, game::DefaultRaceBody()));
 }
 
 // A race may list how far further forward the eye sits when the view tips down, so that it stays
@@ -136,14 +169,12 @@ TEST(RaceBodies, ARaceWithoutAPitchCurveKeepsOneOffsetAndEachRaceHasItsStances) 
     std::vector<std::string> errors;
     ASSERT_TRUE(table.Read(SourceRoot(), errors)) << (errors.empty() ? "" : errors.front());
     const auto& lowhead = table.Find("lowhead");
-    EXPECT_FLOAT_EQ(game::ViewForwardMm(table.Find("dipsnout"), -80.0f), 90.0f);
+    EXPECT_FLOAT_EQ(game::ViewForwardMm(lowhead, -80.0f), 368.0f);
     EXPECT_FLOAT_EQ(game::ViewForwardMm(game::DefaultRaceBody(), -80.0f), 90.0f);
     EXPECT_EQ(game::StanceEyeMm(game::DefaultRaceBody(), 0), 1700);
     EXPECT_EQ(game::StanceEyeMm(game::DefaultRaceBody(), 1), 1100);
     EXPECT_EQ(game::StanceEyeMm(game::DefaultRaceBody(), 2), 500);
-    EXPECT_EQ(game::StanceEyeMm(table.Find("dipsnout"), 1), 1620 - 600);
     // A crouched snout needs a longer and lower probe.
-    EXPECT_FLOAT_EQ(game::ViewForwardMm(table.Find("dipsnout"), 0.0f, 1), 90.0f);
     const auto standing = game::WallProbeOf(lowhead, 0);
     const auto crouched = game::WallProbeOf(lowhead, 1);
     const auto prone = game::WallProbeOf(lowhead, 2);
