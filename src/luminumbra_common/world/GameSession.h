@@ -1486,6 +1486,12 @@ private:
     bool ReconcileWorldStateMetadataTo(const std::filesystem::path& save_dir,
                                        const std::string* owner_bytes = nullptr);
     struct LoadedWorldState;
+    // The container part of ReadPreparedWorldState. True when the save has none.
+    [[nodiscard]] static bool ReadPreparedContainers(const std::filesystem::path& save_dir,
+                                                     const WorldPreparationOptions& options,
+                                                     LoadedWorldState& state,
+                                                     std::string& error,
+                                                     const std::stop_token& stop);
     bool ReadWorldStateFrom(const std::filesystem::path& save_dir,
                             LoadedWorldState& state,
                             bool resetting_clock = false);
