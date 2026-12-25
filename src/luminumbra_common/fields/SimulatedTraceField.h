@@ -3,6 +3,7 @@
 #include <compare>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <glm/glm.hpp>
 #include <map>
 #include <optional>
@@ -122,6 +123,12 @@ public:
     static constexpr std::uint8_t kValidFlagsMask = 0x1Fu;
     static constexpr std::uint64_t kDefaultRegrowthTicks = 900;
     static constexpr std::uint64_t kDefaultTrackMaxAgeTicks = 18'000;
+    // Tracks and spills disappear on multiples of this many ticks, so when they go depends only
+    // on the tick and not on when a copy of the world was made.
+    static constexpr std::uint64_t kFadeStepTicks = 300;
+    // Cells a full field gives up at once to make room.
+    static constexpr std::size_t kEvictionBatch = 4'096;
+    static constexpr std::size_t kMaxChangeLog = 4'096;
     static constexpr std::int32_t kMaxQueryRadiusCells = 32;
     static constexpr std::size_t kMaxQueryResults = 256;
 
@@ -147,11 +154,16 @@ public:
     [[nodiscard]] const std::map<TraceCellKey, SimulatedTraceCell>& cells() const noexcept {
         return m_cells;
     }
+    // Cells touched since `generation`, oldest first and possibly repeated. Empty optional: the
+    // history does not reach back that far and the reader has to look at every cell.
+    [[nodiscard]] std::optional<std::vector<TraceCellKey>>
+    changes_since(std::uint64_t generation) const;
     [[nodiscard]] const SimulatedTraceCell* find_cell(TraceCellKey key) const noexcept;
     [[nodiscard]] bool equivalent_state(const SimulatedTraceField& other) const noexcept;
 
-    // Server-authoritative stamp operations. Reject non-finite or out-of-range inputs
-    // and refuse new cell admission once kMaxCells is reached.
+    // Server-authoritative stamp operations. Reject non-finite or out-of-range inputs.
+    // A full field forgets its oldest tracks first; roads and live scorch stay. It refuses a new
+    // cell only when nothing can go.
     bool seed_road(glm::vec3 at, std::uint64_t tick = 0);
     bool stamp_step(glm::vec3 at,
                     glm::vec3 travel_dir,
@@ -167,8 +179,9 @@ public:
     bool upsert_cell(TraceCellKey key, const SimulatedTraceCell& cell);
     bool erase_cell(TraceCellKey key);
 
-    // Advances burn regrowth up to `current_tick`, clearing expired scorch bits and
-    // removing cells that carry no remaining trace channels. Returns expired count.
+    // Advances burn regrowth and track age up to `current_tick`, clearing expired scorch bits,
+    // tracks and spills older than kDefaultTrackMaxAgeTicks (not roads), and removing cells that
+    // carry no remaining trace channels. Returns the number of cells that changed.
     std::size_t advance(std::uint64_t current_tick);
     void clear();
 
@@ -202,6 +215,11 @@ public:
 
 private:
     SimulatedTraceCell* prepare_cell_for_stamp(TraceCellKey key, std::int32_t height_mm);
+    bool evict_oldest();
+    void touched(TraceCellKey key);
+    // Tick at which the cell next loses a channel.
+    static std::uint64_t next_change(const SimulatedTraceCell& cell) noexcept;
+    static std::uint64_t fade_tick(const SimulatedTraceCell& cell) noexcept;
     static std::uint32_t next_revision(std::uint32_t current) noexcept;
     static std::uint8_t effective_flags(const SimulatedTraceCell& cell,
                                         std::uint64_t current_tick) noexcept;
@@ -213,6 +231,10 @@ private:
 
     std::map<TraceCellKey, SimulatedTraceCell> m_cells;
     std::uint64_t m_generation = 0;
+    // Runtime only. One key per generation, ending at m_generation.
+    std::deque<TraceCellKey> m_changes;
+    // Runtime only. No cell changes by itself before this tick.
+    std::uint64_t m_next_change = 0;
 };
 
 } // namespace Luminumbra::world

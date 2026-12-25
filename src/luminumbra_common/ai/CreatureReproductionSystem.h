@@ -24,6 +24,7 @@
 // REPRODUCTION CLAIMS +16. Recorded here and at the GameSession wire site.
 
 #include "CreatureBehaviours.h"
+#include "CreatureSquare.h"
 #include "CreatureTickAdmission.h"
 #include "DecompositionSystem.h"
 #include "DistantPolicy.h"
@@ -511,6 +512,9 @@ RunMatingResolveOnTick(entt::registry& reg,
                         reg.get<Comp::TransformComponent>(entity).position);
                     if (!policy->TryAdd(durable_counts, creature.species_id, key.x, key.z))
                         throw std::invalid_argument("Invalid durable creature census");
+                    if (policy->Bounds() && !DecompIsDead(reg, entity))
+                        policy->Arrive(
+                            durable_counts, CreatureSquare(reg, entity), creature.is_predator);
                 }
                 const auto* mortal = reg.try_get<Comp::MortalComponent>(entity);
                 if ((!admission || admission->Allows(entity)) && !creature.eaten &&
@@ -563,10 +567,14 @@ RunMatingResolveOnTick(entt::registry& reg,
             b.nocturnal = clock->nocturnal != 0;
         if (policy) {
             const auto key = ::Luminumbra::world::ActiveRegionLedger::region_at({b.x, b.y, b.z});
-            if (!policy->TryAdd(durable_counts, b.species_id, key.x, key.z)) {
+            // A calf is never a predator. It waits until its square has room.
+            const auto square = SquareOfPosition(b.x, b.z);
+            if (!policy->SquareOpen(durable_counts, square, false) ||
+                !policy->TryAdd(durable_counts, b.species_id, key.x, key.z)) {
                 --gn.courting_ticks;
                 continue;
             }
+            policy->Arrive(durable_counts, square, false);
         }
         male_used[best] = true;
 

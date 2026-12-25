@@ -176,10 +176,6 @@ TEST(CreatureBodyCodec, SnapshotRefusesInconsistentBodies) {
          [](auto& r, auto e, auto&) {
              r.template remove<C::CreatureLocomotionStateComponent>(e);
          }},
-        {"second owner",
-         [](auto& r, auto e, auto&) {
-             r.template emplace<C::CreaturePhysicsComponent>(e);
-         }},
         {"identity",
          [](auto&, auto, auto& b) {
              b.state.key.id = 100;

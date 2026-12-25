@@ -8,6 +8,7 @@
 
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/packing.hpp>
+#include <numeric>
 
 namespace VulkanTest {
 namespace {
@@ -82,7 +83,8 @@ protected:
     }
 
     // Three rows of blades with their own size, tint, wind, phase and turn.
-    void plant() {
+    // `page` is the one-based cover surface page the plants carry above the palette index.
+    void plant(unsigned page = 0) {
         blades.clear();
         for (int row = 0; row < 3; ++row)
             for (int i = 0; i < 7; ++i) {
@@ -99,7 +101,7 @@ protected:
                 blade.sway[1] = -.5f;
                 blade.phase = glm::packHalf1x16(.7f * float(i));
                 blade.facing = glm::packHalf1x16(.4f * float(i) + .1f);
-                blade.rampIndex = float(i % 3);
+                blade.rampIndex = float(i % 3) + 1024.f * float(page);
                 blades.push_back(blade);
             }
         ASSERT_EQ(buffers.upload(blades), blades.size());
@@ -205,6 +207,35 @@ void main() {
         return result;
     }
 
+    // One cover page of 4 by 4 pixels: opaque green, a flat normal, occlusion of one, and the
+    // given thickness in the alpha of the surface image. The page vectors stay in `cover_pages`.
+    Rhi::CoverMaps cover(float transmitted, unsigned thickness) {
+        const auto layered = [&](const char* key, std::array<std::uint8_t, 4> texel) {
+            GLuint name = 0;
+            glCreateTextures(GL_TEXTURE_2D_ARRAY, 1, &name);
+            names.push_back(name);
+            glTextureStorage3D(name, 1, GL_RGBA8, 4, 4, 1);
+            glTextureParameteri(name, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTextureParameteri(name, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            std::vector<std::uint8_t> texels;
+            for (int i = 0; i < 16; ++i)
+                texels.insert(texels.end(), texel.begin(), texel.end());
+            glTextureSubImage3D(
+                name, 0, 0, 0, 0, 4, 4, 1, GL_RGBA, GL_UNSIGNED_BYTE, texels.data());
+            return RenderProbe::Array(registry, key, name);
+        };
+        cover_pages = {{.3f, .9f, .3f, transmitted}, {.8f, .9f, .8f, .5f}, {1.f, 1.f, 1.f, 0.f}};
+        return {.maps = {layered("cover color", {70, 190, 60, 255}),
+                         layered("cover normal", {128, 128, 255, 255}),
+                         layered("cover orm", {255, 160, 0, static_cast<std::uint8_t>(thickness)})},
+                .pages = cover_pages};
+    }
+
+    static float total(const std::vector<float>& values) {
+        return std::accumulate(values.begin(), values.end(), 0.f);
+    }
+
+    std::vector<Luminumbra::Vec4> cover_pages;
     FoliagePass pass;
     std::optional<Rhi::AsyncReadbackRing> opengl_vertices;
     Rhi::Program placer;
@@ -228,6 +259,42 @@ TEST_F(RhiVulkanFoliage, MatchesPlantsThatSwayWithTheirMotion) {
     EXPECT_EQ(run(command()), 1u);
     EXPECT_NE(gl_values(color_image), bare);
     EXPECT_NE(gl_values(motion_image), still);
+}
+
+// Plants of a kit with a surface page take the page's colour, and light that crosses the leaf
+// from the far side reaches the eye on both devices. Without the page they stay plain blades.
+TEST_F(RhiVulkanFoliage, MatchesCoverPagesLitFromBehind) {
+    plant();
+    const auto bare = gl_values(color_image);
+    EXPECT_EQ(run(command()), 1u);
+    const auto blades_only = gl_values(color_image);
+    EXPECT_NE(blades_only, bare);
+
+    // The sun shines toward the eye, through the plants.
+    const auto daylight = sun.direction;
+    sun.direction = glm::normalize(glm::vec3(0, -.3f, .95f));
+    plant(1);
+    auto draw = command();
+    draw.cover = cover(0, 255);
+    clear_scene();
+    EXPECT_EQ(run(draw), 1u);
+    const auto dark = gl_values(color_image);
+    EXPECT_NE(dark, blades_only);
+
+    draw.cover = cover(.8f, 255);
+    clear_scene();
+    EXPECT_EQ(run(draw), 1u);
+    const auto lit = gl_values(color_image);
+    EXPECT_GT(total(lit), total(dark));
+
+    // A page with no bound maps leaves the plants as drawn blades, as before the surface.
+    sun.direction = daylight;
+    plant(1);
+    auto plain = command();
+    plain.cover = {};
+    clear_scene();
+    EXPECT_EQ(run(plain), 1u);
+    EXPECT_EQ(gl_values(color_image), blades_only);
 }
 
 TEST_F(RhiVulkanFoliage, MatchesWithoutAMotionImage) {

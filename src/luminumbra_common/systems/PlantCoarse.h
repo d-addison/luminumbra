@@ -170,6 +170,12 @@ RunRegionalPlantGrowthOnTick(entt::registry& reg,
     }
     PlantGrowthStats stats;
     for (const auto entity : entities) {
+        if (PlantStandsDead(reg, entity)) {
+            view.get<Comp::PlantGrowthComponent>(entity).last_tick = current_tick;
+            if (auto* identity = reg.try_get<Comp::PlantRegionComponent>(entity))
+                identity->region_stamp = current_tick;
+            continue;
+        }
         const auto env = std::invoke(sample_env, view.get<const Comp::TransformComponent>(entity));
         const auto* health = reg.try_get<const Comp::PlantHealthComponent>(entity);
         const std::uint16_t infection = health ? health->infection : std::uint16_t{0};

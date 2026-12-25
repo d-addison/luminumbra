@@ -79,7 +79,7 @@ Omitting the key preserves manual admission, existing policy bytes and legacy
 client dressing. Changing the list changes the population part of content identity.
 
 The shipped `data/common/sim/distant_policy.json` founds all ten species. Each
-512 m region offers 21 slots and habitat leaves 4 to 13 of them, so animals stay
+512 m region offers 21 slots and habitat leaves at most 4 to 13 of them, so animals stay
 sparse. Coarse aging and breeding are off. A world binds the policy, the founder
 list and the species files when it is created or first opened with them. It
 refuses to open after any of them changes, so treat them as frozen per release.
@@ -112,6 +112,48 @@ a one-byte pending-wake flag (0 or 1). History is bounded by the ledger's region
 count limit and shares its byte ceiling. Rows survive eviction and extinction.
 The same value follows `|population:v1:` in canonical ledger bytes. Absent
 history contributes no bytes. The creature codec and rules revision stay unchanged.
+
+## Wildlife bounds
+
+An optional `bounds` object in `population` keeps wild animals in their habitat
+and spread out. All six fields are required:
+
+```json
+"bounds": {
+  "player_distance_m": 12,
+  "predator_distance_m": 64,
+  "animals_per_square": 6,
+  "predators_per_square": 1,
+  "active_near_player": 24,
+  "generalists": []
+}
+```
+
+- No founder is placed closer to a player than `player_distance_m`, and no
+  predator closer than `predator_distance_m`. The largest distance is 256 m.
+- `animals_per_square` and `predators_per_square` limit the living animals in
+  each square of a fixed 64 m grid. Founding, births, distant travel and nearby
+  movement all obey the limits. Founders obey them in every 64 m window of
+  their region.
+- At most `active_near_player` animals within 96 m of a player are simulated in
+  full. Animals that are already active keep their place, then the nearest ones
+  go first. The others stay in the distant simulation.
+- A species that names no biome can only be founded if `generalists` lists it.
+- An animal does not wander out of its biomes. Fleeing and walking to water may
+  lead it out, and it may always walk back in.
+- A founder needs dry ground with a walkable way through. Up to eight places
+  are drawn for a founder that finds its place crowded or blocked.
+
+A policy without `bounds` keeps its bytes, its identity and the earlier rules.
+Nocturnal species are founded at any hour and sleep by day. Sounds and drawn
+wildlife outside the simulation do not count towards the limits.
+
+## Drinking
+
+In a world with active regions, thirsty animals find generated water as well as
+placed water holes. The nearest shore is looked up on a fixed grid from the
+terrain alone, so the answer does not depend on loaded chunks or on earlier
+lookups.
 
 ## Creature snapshot
 
@@ -303,9 +345,16 @@ including the final newline. The legacy runtime roster retains its v2 hash.
 
 ## Body continuation {#creature-body}
 
-A creature can carry the common body state: position in millimetres, velocity,
-gait, resources, queued actions and support. This path is switched off. No
-session adds the component, and saves without it keep the v1 schema and bytes.
+Every physics-controlled persistent creature carries the common body state:
+position in millimetres, velocity, gait, resources, queued actions and support.
+It gets one when it is founded, born or admitted. Creatures from a v1 save get
+one when the world opens, and the next save is v2. Own worlds, hosted worlds,
+checkpoints for visitors and saves all carry it.
+
+`ai/CreatureBodyMirror.h` keeps the body equal to whatever moves the animal: the
+physics avatar in full simulation, the coarse step at a distance. The body does
+not move by itself yet, because the common body step has no creature profiles
+(#2391). So yaw stays zero and a grounded body has a placeholder support.
 
 A document with at least one `Body` member uses
 `luminumbra.creature_entities.v2`. Load and build refuse such a document unless
@@ -333,7 +382,16 @@ Every check runs before the destination registry changes:
 ## Body tier transfer {#creature-body-tiers}
 
 `ai/CreatureTierTransfer.h` holds the rules that move a body between full,
-coarse and suspended simulation. No session calls them yet.
+coarse and suspended simulation. The session uses them like this:
+
+- The species' `promote_distance_m` and the wildlife bounds select the animals
+  that are near enough. The plan then ranks them for the owners that players
+  leave free. An animal without an owner stays coarse and asks again next tick.
+- The saved tier is Full, Coarse or Suspended. A frozen region suspends its
+  bodies. Their last simulated tick stays where it was.
+
+The body pool, the 48 m and 64 m distances, and the certified routes below wait
+for the common body step.
 
 | Tier | Owner | Time |
 | --- | --- | --- |

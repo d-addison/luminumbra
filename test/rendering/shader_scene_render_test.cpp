@@ -14,9 +14,11 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -389,7 +391,7 @@ protected:
     }
 
     void SurfaceGrain() const {
-        constexpr std::array<float, 9> identity3{1, 0, 0, 0, 1, 0, 0, 0, 1};
+        constexpr auto identity3 = std::to_array<float>({1, 0, 0, 0, 1, 0, 0, 0, 1});
         const auto wall = Tile(0, 1, 0, 0);
         // Close-up grain: tilts the normal, varies roughness, and shifts with the
         // view only where it has depth. A negative layer leaves every output alone.
@@ -1097,7 +1099,7 @@ TEST_F(ShaderScene, MaterialLinearReferenceAndOcclusionBlend) {
     ASSERT_EQ(linked, GL_TRUE) << log.data();
     glUseProgram(program);
     constexpr std::array<float, 16> identity4{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-    constexpr std::array<float, 9> identity3{1, 0, 0, 0, 1, 0, 0, 0, 1};
+    constexpr auto identity3 = std::to_array<float>({1, 0, 0, 0, 1, 0, 0, 0, 1});
     for (const auto* name : {"u_model", "u_view", "u_projection"}) {
         glUniformMatrix4fv(Uniform(name), 1, GL_FALSE, identity4.data());
     }
@@ -2687,6 +2689,187 @@ TEST_F(ShaderScene, GrassHasSeparatedBladesAndClutterHasCutoutCorners) {
     for (std::size_t pixel = 0; pixel < PixelCount; ++pixel) {
         EXPECT_EQ(pixels[pixel * 4 + 3], 0) << "fully faded cards must leave no silhouette";
     }
+}
+
+// The foliage program over one cover card, with a kit's surface page bound as three layered
+// images. Page one is bound by the page vectors; page zero is the drawn blade.
+class CoverScene : public ShaderScene {
+protected:
+    std::array<GLuint, 3> maps{};
+    std::array<float, PixelCount * 4> pixels{};
+
+    void TearDown() override {
+        glDeleteTextures(static_cast<GLsizei>(maps.size()), maps.data());
+        ShaderScene::TearDown();
+    }
+
+    void Prepare() {
+        program = Link(Compile(GL_VERTEX_SHADER, "foliage.vert"),
+                       Compile(GL_FRAGMENT_SHADER, "foliage.frag"));
+        ASSERT_NE(program, 0u);
+        glUseProgram(program);
+        constexpr std::array<float, 16> identity{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+        for (const auto* name : {"u_view", "u_projection"})
+            glUniformMatrix4fv(Uniform(name), 1, GL_FALSE, identity.data());
+        glUniform3f(Uniform("u_cameraPos"), 0, 0, 3);
+        glUniform1f(Uniform("u_fadeStart"), 10);
+        glUniform1f(Uniform("u_fadeEnd"), 20);
+        glUniform3f(Uniform("u_sunColor"), 1, 1, 1);
+        glUniform1f(Uniform("u_sunIntensity"), 2);
+        glUniform3f(Uniform("u_moonDir"), 0, 1, 0);
+        glUniform3f(Uniform("u_ambientColor"), .05f, .05f, .05f);
+
+        glGenVertexArrays(1, &vao);
+        glBindVertexArray(vao);
+        glVertexAttrib3f(0, 0, -.8f, 0);
+        glVertexAttrib2f(1, .8f, 1.6f);
+        glVertexAttrib4f(2, .5f, .5f, .5f, 0);
+        glVertexAttrib2f(3, 0, 0);
+        glVertexAttrib1f(4, 0);
+        glVertexAttrib1f(5, 0);
+        glGenFramebuffers(1, &framebuffer);
+        glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+        glGenTextures(1, attachments.data());
+        glBindTexture(GL_TEXTURE_2D, attachments[0]);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, Size, Size, 0, GL_RGBA, GL_FLOAT, nullptr);
+        glFramebufferTexture2D(
+            GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, attachments[0], 0);
+        glDrawBuffer(GL_COLOR_ATTACHMENT0);
+        ASSERT_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
+        glDisable(GL_CULL_FACE);
+        glViewport(0, 0, Size, Size);
+
+        // One layer each of green with full cut-out, a flat normal, and a surface image whose
+        // alpha holds the leaf thickness.
+        glGenTextures(static_cast<GLsizei>(maps.size()), maps.data());
+        const std::array<std::array<std::uint8_t, 4>, 3> texels{
+            {{70, 190, 60, 255}, {128, 128, 255, 255}, {255, 160, 0, 255}}};
+        for (std::size_t map = 0; map < maps.size(); ++map) {
+            std::vector<std::uint8_t> data;
+            for (int i = 0; i < 16; ++i)
+                data.insert(data.end(), texels[map].begin(), texels[map].end());
+            glActiveTexture(GL_TEXTURE0 + static_cast<GLenum>(map));
+            glBindTexture(GL_TEXTURE_2D_ARRAY, maps[map]);
+            glTexImage3D(GL_TEXTURE_2D_ARRAY,
+                         0,
+                         GL_RGBA8,
+                         4,
+                         4,
+                         1,
+                         0,
+                         GL_RGBA,
+                         GL_UNSIGNED_BYTE,
+                         data.data());
+            glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        }
+        glUniform1i(Uniform("u_coverColor"), 0);
+        glUniform1i(Uniform("u_coverNormal"), 1);
+        glUniform1i(Uniform("u_coverOrm"), 2);
+    }
+
+    // The page's vectors are the transmitted tint and light, the back tint and cut-off, then
+    // thickness in alpha, a drawn back, and the page marked as bound.
+    void Draw(float page,
+              float sun_travel_z,
+              float transmitted,
+              float bound,
+              GLsizei count = 1,
+              bool read = true) {
+        std::array<float, 48 * 4> vectors{};
+        const std::array<float, 12> first{
+            .3f, .9f, .3f, transmitted, .8f, .9f, .8f, .5f, 1.f, 1.f, bound, 0.f};
+        std::copy(first.begin(), first.end(), vectors.begin());
+        glUniform4fv(Uniform("u_coverPage[0]"), 48, vectors.data());
+        glUniform3f(Uniform("u_sunDirection"), 0, 0, sun_travel_z);
+        glVertexAttrib1f(6, 1024.f * page);
+        constexpr std::array<float, 4> clear{};
+        glClearBufferfv(GL_COLOR, 0, clear.data());
+        glDrawArraysInstanced(GL_TRIANGLES, 0, 12, count);
+        if (read)
+            glReadPixels(0, 0, Size, Size, GL_RGBA, GL_FLOAT, pixels.data());
+        ASSERT_EQ(glGetError(), GL_NO_ERROR);
+    }
+};
+
+// A cover card whose surface page comes from a kit: the page's colour reaches the screen, light
+// from behind crosses the leaf where its thickness allows, and a draw with no bound page is the
+// plain blade as before.
+TEST_F(CoverScene, ALeafIsLitFromBehindAndAPageNeverBoundKeepsTheBlade) {
+    Prepare();
+    ASSERT_FALSE(HasFailure());
+    const auto centre = (64 * Size + 64) * 4;
+    // The sun travels away from the eye (front lit), and toward it (the leaf is backlit).
+    Draw(1, -1, 0, 1);
+    ASSERT_FALSE(HasFailure());
+    const float front_green = pixels[centre + 1], front_red = pixels[centre];
+    EXPECT_GT(pixels[centre + 3], .9f);
+    EXPECT_GT(front_green, front_red) << "the page's green colour reaches the screen";
+
+    Draw(1, 1, 0, 1);
+    ASSERT_FALSE(HasFailure());
+    const float behind_dark = pixels[centre + 1];
+    EXPECT_LT(behind_dark, front_green * .5f) << "without leaf light the far side stays dark";
+
+    Draw(1, 1, .8f, 1);
+    ASSERT_FALSE(HasFailure());
+    const float behind_lit = pixels[centre + 1];
+    EXPECT_GT(behind_lit, behind_dark * 2.f) << "light crosses a leaf that passes light";
+    EXPECT_GT(pixels[centre + 1], pixels[centre]) << "and takes the leaf's tint";
+
+    // The same card with the page unbound is the drawn blade, so it takes no page colour.
+    Draw(1, -1, 0, 0);
+    ASSERT_FALSE(HasFailure());
+    const float blade_green = pixels[centre + 1];
+    Draw(0, -1, 0, 1);
+    ASSERT_FALSE(HasFailure());
+    EXPECT_EQ(pixels[centre + 1], blade_green) << "no page and no flag draw the same blade";
+}
+
+// The cost of a dense patch of cover cards, drawn as blades and from a surface page. It stacks
+// every card on one spot, which is the worst case for overdraw. By default it draws a few cards
+// for a few frames, so that the measurement itself stays working. For the real figure:
+//   LUMINUMBRA_MEASURE_COVER_PATCH=1 [LUMINUMBRA_COVER_PATCH_CARDS=65536] shader_scene_render_test
+//     --gtest_filter=CoverScene.TheCostOfADensePatch
+// It prints one COVER_PATCH_COST line with the mean milliseconds of each frame.
+TEST_F(CoverScene, TheCostOfADensePatch) {
+    Prepare();
+    ASSERT_FALSE(HasFailure());
+    const bool measuring = std::getenv("LUMINUMBRA_MEASURE_COVER_PATCH") != nullptr;
+    GLsizei cards = measuring ? 16384 : 16;
+    if (const char* text = measuring ? std::getenv("LUMINUMBRA_COVER_PATCH_CARDS") : nullptr)
+        cards = std::clamp(std::atoi(text), 1, 1 << 20);
+    const int warmup = measuring ? 5 : 1, frames = measuring ? 30 : 2;
+    // Mean milliseconds per frame of one kind of card: blade, surface page, or backlit page.
+    const auto measure = [&](float page, float travel, float transmitted, float bound) {
+        double total = 0;
+        for (int frame = 0; frame < warmup + frames; ++frame) {
+            glFinish();
+            const auto start = std::chrono::steady_clock::now();
+            Draw(page, travel, transmitted, bound, cards, false);
+            glFinish();
+            const std::chrono::duration<double, std::milli> taken =
+                std::chrono::steady_clock::now() - start;
+            if (frame >= warmup)
+                total += taken.count();
+        }
+        return total / frames;
+    };
+    const double blade = measure(0, -1, 0, 0);
+    const double page = measure(1, -1, 0, 1);
+    const double backlit = measure(1, 1, .8f, 1);
+    ASSERT_FALSE(HasFailure());
+    std::printf("COVER_PATCH_COST cards=%d blade_ms=%.4f page_ms=%.4f backlit_ms=%.4f "
+                "page_over_blade=%.3f backlit_over_blade=%.3f\n",
+                static_cast<int>(cards),
+                blade,
+                page,
+                backlit,
+                page / blade,
+                backlit / blade);
+    EXPECT_GT(blade, 0.0);
+    EXPECT_GT(page, 0.0);
+    EXPECT_GT(backlit, 0.0);
 }
 
 TEST_F(ShaderScene, BirchAndPineTurnByStandAndKeepUnrampedCardsUnchanged) {

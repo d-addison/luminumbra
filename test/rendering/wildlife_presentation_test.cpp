@@ -2,6 +2,7 @@
 // dead and the ant trail, plus the promise that none of it writes simulation state.
 
 #include "../support/UniqueTempPath.h"
+#include "game/AntColony.h"
 #include "game/WildlifePresentation.h"
 #include "luminumbra_common/ai/CreatureReproductionSystem.h"
 #include "luminumbra_common/ai/CreatureSpeciesRegistry.h"
@@ -10,6 +11,8 @@
 #include "luminumbra_common/components/CreatureComponents.h"
 #include "luminumbra_common/components/DecayComponents.h"
 #include "luminumbra_common/components/ForagingComponents.h"
+#include "luminumbra_common/components/ThirstComponents.h"
+#include "rendering/ScentFieldRenderMirror.h"
 
 #include <glm/gtc/type_ptr.hpp>
 #include <gtest/gtest.h>
@@ -179,6 +182,9 @@ TEST(WildlifeNormalPlay, IsPopulatedWithoutAnyTimelapse) {
     EXPECT_FALSE(WantsAmbientWildlife({.timelapse_frames = 8}));
     EXPECT_FALSE(WantsAmbientWildlife({.scenario = true}));
     EXPECT_FALSE(WantsAmbientWildlife({.timelapse_creatures = true}));
+    EXPECT_TRUE(WantsAmbientWildlife(
+        {.timelapse_creatures = true, .regional_wildlife = true, .timelapse_frames = 8}));
+    EXPECT_FALSE(WantsAmbientWildlife({.regional_wildlife = true, .timelapse_frames = 8}));
 }
 
 TEST_F(WildlifePresentation, AMissingEntryIsNamedAndStillDrawn) {
@@ -266,6 +272,48 @@ TEST_F(WildlifePresentation, AVisitedWorldWithoutSpeciesOrModelsShowsNoAnimals) 
         visited, scene, registry, &species, WildlifeLibrary{}, kFrame, Vec3(0.0f));
     EXPECT_EQ(visited.copies.size(), 0u);
     EXPECT_TRUE(scene.view<C::CreatureComponent>().empty());
+}
+
+// The host's world has no ants, so a visitor's own colony walks and lays the trails.
+TEST(VisitedAnts, ForageAroundTheSpawnOfTheVisitedWorld) {
+    const Vec3 spawn(1200.4f, 30.0f, -845.7f);
+    const auto deliveries = [](const VisitedAnts& ants) {
+        std::uint32_t total = 0;
+        for (const auto [entity, ant] : ants.registry().view<const C::ForagerComponent>().each())
+            total += ant.deliveries;
+        return total;
+    };
+    VisitedAnts ants;
+    VisitedAnts other;
+    EXPECT_FALSE(ants.settled());
+    for (std::uint64_t tick = 500; tick <= 800; ++tick) {
+        ants.Follow(tick, spawn, spawn, {}, {});
+        other.Follow(tick, spawn, spawn, {}, {});
+    }
+    ASSERT_TRUE(ants.settled());
+    EXPECT_EQ(ants.registry().view<const C::ForagerComponent>().size(), 24u);
+    EXPECT_GT(deliveries(ants), 0u);
+    EXPECT_EQ(deliveries(ants), deliveries(other));
+    for (const auto [entity, ant] : ants.registry().view<const C::ForagerComponent>().each()) {
+        const Vec2 nest = ants.ground().World(ant.home_x, ant.home_z);
+        EXPECT_NEAR(nest.x, spawn.x, 1.0f);
+        EXPECT_NEAR(nest.y, spawn.z + 6.0f, 1.0f);
+    }
+
+    Luminumbra::Rendering::ScentFieldRenderMirror mirror;
+    EXPECT_GT(ShowScentTrails(mirror, ants.field(), ants.ground()), 0.0f);
+    EXPECT_TRUE(mirror.valid);
+    EXPECT_TRUE(mirror.any_scent);
+    EXPECT_EQ(mirror.origin_x, ants.ground().origin_x);
+
+    // Nobody sees them from far away, so they wait, and do not hurry when somebody returns.
+    const auto before = deliveries(ants);
+    ants.Follow(100000, spawn, spawn + Vec3(500.0f, 0.0f, 0.0f), {}, {});
+    EXPECT_EQ(deliveries(ants), before);
+
+    ants.Leave();
+    EXPECT_FALSE(ants.settled());
+    EXPECT_TRUE(ants.registry().view<const C::ForagerComponent>().empty());
 }
 
 TEST_F(WildlifePresentation, AMissingModelFileLeavesTheLibraryEmpty) {
@@ -607,6 +655,28 @@ TEST_F(WildlifePresentation, EachAnimalHasOneSourceOfSteps) {
     registry.get<C::CreatureComponent>(expected.begin()->first).eaten = true;
     EXPECT_EQ(AnimalsHeard(registry, species, partial, Vec3(0.0f)).size(), expected.size() - 1);
     EXPECT_TRUE(AnimalsHeard(registry, species, partial, Vec3(500.0f, 0.0f, 0.0f)).empty());
+}
+
+TEST_F(WildlifePresentation, AnAnimalSoundsLikeDrinkingOnlyAtTheWater) {
+    using Doing = Luminumbra::Client::Audio::AnimalDoing;
+    const TableRoot root(TableText());
+    WildlifeLibrary shown;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(LoadWildlife(root.Path(), species, shown, errors));
+    const auto entity = AddCreature();
+    registry.get<C::CreatureComponent>(entity).species_id =
+        species.FindByName("tide_grazer")->species_id();
+    registry.get<C::CreatureComponent>(entity).last_action =
+        static_cast<int>(luminumbra::ai::CreatureAction::Drink);
+    auto& thirst = registry.get_or_emplace<C::ThirstComponent>(entity);
+    thirst.drinking = 0;
+    const auto doing = [&] {
+        const auto heard = AnimalsHeard(registry, species, shown, Vec3(0.0f));
+        return heard.size() == 1 ? heard[0].doing : Doing::Sleeping;
+    };
+    EXPECT_EQ(doing(), Doing::Quiet) << "still walking to the water";
+    thirst.drinking = 1;
+    EXPECT_EQ(doing(), Doing::Drinking);
 }
 
 TEST(WildlifeFootfalls, NameTheSoundAndDropTheDistant) {

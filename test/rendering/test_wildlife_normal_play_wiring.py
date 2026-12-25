@@ -21,6 +21,15 @@ def code(path):
                   lambda match: '""' if match[0][0] == '"' else "", text, flags=re.DOTALL)
 
 
+def flat_main():
+    """main_client.cpp without the line breaks that the formatter chooses."""
+    return re.sub(r"\(\s+", "(", " ".join(code("main_client.cpp").split()))
+
+
+OWN_ANTS = "UpdateAntMarkers(renderPipeline.small_fauna(), *gameSession, wreg,"
+VISITED_ANTS = "UpdateAntMarkers(renderPipeline.small_fauna(), *gameSession, ants.registry(),"
+
+
 def conditions(source, call):
     """The heads of the blocks around the only call, innermost first."""
     places = [match.start() for match in re.finditer(re.escape(call), source)]
@@ -39,16 +48,20 @@ def conditions(source, call):
 
 
 def check_main(source):
-    for call in ("DressNewbornWildlife(", "UpdateWildlifePresentation(", "UpdateAntMarkers("):
+    for call in ("DressNewbornWildlife(", "UpdateWildlifePresentation(", OWN_ANTS):
         heads = conditions(source, call)[:-1]  # without main() itself
         if heads != FRAME:
             raise AssertionError(f"{call} does not run in every frame of play: {heads}")
+    visited = conditions(source, VISITED_ANTS)[:-1]
+    if visited != ["if (gameSession.visiting() && g_app.worldDressing.visitedWildlife)", *FRAME[1:]]:
+        raise AssertionError(f"ants of a visited world are not drawn in every frame: {visited}")
+    if source.count("UpdateAntMarkers(") != 2:
+        raise AssertionError("ants are drawn from one own and one visited colony")
     flat = " ".join(source.split())
     for needed in ("const bool ambient_wildlife = g_app.worldDressing.ambientWildlife;",
                    "g_app.worldDressing.ambientWildlife = pending->wildlife;",
                    "pending->wildlife = interactive_play && g_app.hud.game->creatureSpecies.size() > 0;",
-                   "pending->wildlife && !g_app.worldDressing.regionalWildlife;",
-                   "UpdateAntMarkers(renderPipeline.small_fauna(),"):
+                   "pending->wildlife && !g_app.worldDressing.regionalWildlife;"):
         if needed not in flat:
             raise AssertionError(f"missing: {needed}")
     loads = conditions(source, "LoadWildlife(")
@@ -60,22 +73,24 @@ def check_main(source):
 
 class WildlifeNormalPlay(unittest.TestCase):
     def test_play_updates_animals_and_ants_every_frame(self):
-        check_main(code("main_client.cpp"))
+        check_main(flat_main())
 
     def test_a_timelapse_only_update_is_refused(self):
-        source = code("main_client.cpp")
+        source = flat_main()
         for old, new in (
                 ("if (ambient_wildlife) {", "if (g_app.capture.timelapse_creatures) {"),
                 ("= g_app.worldDressing.ambientWildlife;", "= g_app.capture.timelapse_living;"),
-                ("UpdateAntMarkers(renderPipeline.small_fauna()",
-                 "UpdateAntMarkers(renderPipeline.plant_procgen()")):
+                (OWN_ANTS, OWN_ANTS.replace("small_fauna", "plant_procgen")),
+                (VISITED_ANTS, VISITED_ANTS.replace("small_fauna", "plant_procgen")),
+                ("if (gameSession.visiting() && g_app.worldDressing.visitedWildlife) {",
+                 "if (g_app.capture.timelapse_creatures) {")):
             with self.subTest(new):
                 self.assertEqual(source.count(old), 1)
                 with self.assertRaises(AssertionError):
                     check_main(source.replace(old, new))
 
     def test_missing_models_never_change_which_animals_live(self):
-        source = code("main_client.cpp")
+        source = flat_main()
         with self.assertRaises(AssertionError):  # the old gate
             check_main(source.replace("= g_app.worldDressing.ambientWildlife;",
                                       "= !g_app.worldDressing.wildlife.empty();"))

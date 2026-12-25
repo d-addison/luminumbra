@@ -167,6 +167,12 @@ public:
     [[nodiscard]] bool IsPublicPlaintext() const override {
         return m_transport.IsPublicPlaintext();
     }
+    void LimitReceiveFrames(std::size_t payload_bytes) override {
+        m_transport.LimitReceiveFrames(payload_bytes);
+    }
+    [[nodiscard]] std::string PeerAddress() const override {
+        return m_transport.PeerAddress();
+    }
     void CloseWithReason(const std::string& reason) override;
 
 private:

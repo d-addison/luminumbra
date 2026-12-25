@@ -106,6 +106,19 @@ struct FireIgnitionSource {
     std::uint64_t source_id = 0;
 };
 
+// Whether every participant can be ordered by its simulation identity. Entity handles differ
+// between a world and its restored copy, and the order decides the last bit of summed heat.
+inline bool FireParticipantsIdentified(const entt::registry& reg) {
+    const auto identified = [&](auto view) {
+        return std::all_of(view.begin(), view.end(), [&](entt::entity entity) {
+            const auto* identity = reg.try_get<const Comp::SimulationIdentityComponent>(entity);
+            return identity && ::Luminumbra::simulation::IsValidSimulationId(identity->id);
+        });
+    };
+    return identified(reg.view<const Comp::CombustibleComponent>()) &&
+           identified(reg.view<const Comp::IgnitionSourceComponent>());
+}
+
 namespace fire_detail {
 struct PropStep {
     Comp::PropCombustionComponent* prop = nullptr;

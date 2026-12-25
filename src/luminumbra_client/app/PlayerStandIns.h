@@ -36,6 +36,9 @@ public:
                 const std::optional<luminumbra::body::BodyKey>& own,
                 float seconds,
                 float tick_seconds);
+    // Moves an arm of the player's figure once: `overhead` for a throw or a blow, otherwise
+    // for work in front of it.
+    void Gesture(const luminumbra::body::BodyKey& key, bool overhead);
     // The scene is gone, or about to go.
     void Forget() {
         m_players.clear();
@@ -58,10 +61,13 @@ private:
         entt::entity entity = entt::null;
         Stand before;
         Stand now;
-        float since_tick = 0.0f; // seconds
-        float stride = 0.0f;     // radians
+        float since_tick = 0.0f;   // seconds
+        float gesture_left = 0.0f; // seconds
+        bool overhead = false;
+        float stride = 0.0f; // radians
         bool seen = false;
     };
+    [[nodiscard]] static float GestureOf(const Player& player);
     static Stand Read(const luminumbra::body::BodyState& state);
     void Draw(entt::registry& scene, Player& player, float seconds, float tick_seconds) const;
 

@@ -2034,10 +2034,10 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertIn('const bool fixed_view_capture = benchmark_v3 && !traversal && '
                       'g_app.capture.profile_fly_seconds <= 0.0 && '
                       'g_app.capture.timelapse_frames <= 0;', main)
-        self.assertIn('const bool simulate_frame = !timelapse_waiting && !scenario_config.temporal_audit && Measurement::frame_simulation_enabled('
+        self.assertIn('const bool simulate_frame = !timelapse_held && !scenario_config.temporal_audit && Measurement::frame_simulation_enabled('
                       'benchmark_v4, traversal.has_value(), fixed_view_capture, measuring_v3, '
                       'g_app.hud.paused, g_app.capture.timeScale);', main)
-        self.assertIn('const bool advance_frame_simulation = !timelapse_waiting && !scenario_config.temporal_audit && (!g_rb_active || simulate_frame);', main)
+        self.assertIn('const bool advance_frame_simulation = !timelapse_held && !scenario_config.temporal_audit && (!g_rb_active || simulate_frame);', main)
         session = block(self.main, 'if (!scenario_config.networked_session_smoke())')
         ticking = block(session, 'if (simulate_frame)')
         self.assertEqual(session.count('gameSession->TickSimulation('),
@@ -2049,7 +2049,11 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertIn('g_app.capture.profile_fly_seconds > 0.0 && g_localPlayer && g_camera && '
                       'advance_frame_simulation)', main)
         anchors = block(session, 'if (advance_frame_simulation)')
-        self.assertEqual(anchors.count('SetLocalPlayerSimulationPosition('), 2)
+        # The camera's, the player's, and the spawn point's while real animals are photographed.
+        self.assertEqual(anchors.count('SetLocalPlayerSimulationPosition('), 3)
+        self.assertIn('if (PhotographsWildlife(g_app, gameSession.get())) '
+                      'gameSession->SetLocalPlayerSimulationPosition( '
+                      'gameSession->GetMetadata().spawnPoint, true);', compact(anchors))
         # The streaming call stays outside the tick gate on held warmup/menu frames.
         self.assertNotIn('GetWorldSystem()->update(', ticking)
         self.assertIn('gameSession->GetWorldSystem()->update(gameSession->GetRegistry(), '
@@ -2154,7 +2158,8 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertRegex(compact(self.main),
                          r"menuPreviewState.schedule = \{\}; "
                          r"menuPreviewState.last_menu_frame = \{\}; "
-                         r"//[^\n]*? if \(g_app.capture.timelapse_creatures\) "
+                         r"//[^\n]*? if \(g_app.capture.timelapse_creatures && "
+                         r"!UsesRegionalWildlife\(\*gameSession\)\) "
                          r"DrawCreatureNameplates\(")
 
     def test_timelapse_day_drift_overrides_live_clock_by_frame_order(self):
@@ -4968,19 +4973,25 @@ class TemporalSweepRuntimeWiring(unittest.TestCase):
                          compact(self.main))
         self.assertIn("deltaTime = static_cast<float>(scenario_config.temporal_presentation_delta);",
                       self.main)
+        # Only the search for a living animal lets the world run before the first picture.
+        self.assertIn("const bool timelapse_held = timelapse_waiting && !seeking_wildlife;",
+                      self.main)
+        self.assertIn("const bool seeking_wildlife = timelapse_waiting && "
+                      "currentState == GameState::IN_GAME && "
+                      "PhotographsWildlife(g_app, gameSession.get())", compact(self.main))
         simulation = re.search(r"const bool simulate_frame = (.*?);", self.main, re.S).group(1)
         simulation = re.sub(r"Measurement::frame_simulation_enabled\([^;]+\)",
                             "ordinary", simulation)
-        advancement = re.search(r"const bool advance_frame_simulation = (.*?);",
+        advancement = re.search(r"const bool advance_frame_simulation =\s+(.*?);",
                                 self.main, re.S).group(1)
         for temporal in (False, True):
             for waiting in (False, True):
                 for ordinary in (False, True):
-                    self.assertEqual(cpp_expression(simulation, timelapse_waiting=waiting,
+                    self.assertEqual(cpp_expression(simulation, timelapse_held=waiting,
                         ordinary=ordinary, **{"scenario_config.temporal_audit": temporal}),
                         not waiting and not temporal and ordinary)
                     for benchmark in (False, True):
-                        self.assertEqual(cpp_expression(advancement, timelapse_waiting=waiting,
+                        self.assertEqual(cpp_expression(advancement, timelapse_held=waiting,
                             g_rb_active=benchmark, simulate_frame=ordinary,
                             **{"scenario_config.temporal_audit": temporal}),
                             not waiting and not temporal and (not benchmark or ordinary))

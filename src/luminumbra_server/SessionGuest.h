@@ -23,6 +23,7 @@
 namespace Luminumbra::world {
 enum class SessionActionKind : std::uint8_t;
 enum class SessionActionResult : std::uint8_t;
+struct SessionDeed;
 struct SessionHands;
 } // namespace Luminumbra::world
 
@@ -80,6 +81,9 @@ public:
         Vec3 aim{0.0f};
     };
     [[nodiscard]] std::optional<Answer> TakeAnswer();
+    // What the other players did in the last second, and how their throws and this player's
+    // landed. Each once, oldest first. The world has applied it already.
+    [[nodiscard]] std::vector<Luminumbra::world::SessionDeed> TakeDeeds();
     // What the player carries. Null before its first action.
     [[nodiscard]] const Luminumbra::world::SessionHands* hands() const;
     // The player's body as of completed_tick(). Null while the player has none.
@@ -158,6 +162,7 @@ private:
     [[nodiscard]] luminumbra::body::IntentCapture* Input();
     void SendInput();
     void SettleActions();
+    void KeepDeeds();
     [[nodiscard]] Look LookAfter(std::uint32_t sequence) const;
     bool Capture(luminumbra::body::IntentCapture& input, const luminumbra::body::PollInput& poll);
 

@@ -6,6 +6,7 @@
 
 #include "luminumbra_common/core/Log.h"
 #include "luminumbra_common/game/SessionWorld.h"
+#include "luminumbra_common/net/SessionProof.h"
 #include "luminumbra_common/persistence/SavedInputLimits.h"
 #include "luminumbra_common/persistence/SavedJsonAdmission.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
@@ -76,6 +77,7 @@ bool ServerWorldRunner::PrepareSession() {
         m_bootError = "A joinable session needs a body policy";
         return false;
     }
+    m_session->SetSimulatedTracesEnabled(true); // the players of a session see the same tracks
     m_parts = std::make_shared<SessionParts>();
     auto seeds = world::LoadSessionSeeds(m_config.species_directory.empty()
                                              ? std::filesystem::path(m_config.root_path) /
@@ -98,6 +100,7 @@ bool ServerWorldRunner::OpenHostSession() {
     const auto own = static_cast<std::size_t>(m_config.avatar_count);
     const auto saved = m_avatars.size();
     std::optional<Net::SessionCredential> secret;
+    const Net::SecretWiper wiper(secret);
     world::SessionRecord record;
     bool returning = false;
     if (!OpenSessionRecord(secret, record, returning))
@@ -134,14 +137,21 @@ bool ServerWorldRunner::OpenHostSession() {
             on_session_hash(tick, hash);
     };
     m_sessionFingerprint = m_parts->host->fingerprint();
-    if (secret)
-        m_session->SetSessionRecord([this, own, secret = *secret] {
+    if (secret) {
+        // One copy, which goes when the host stops.
+        const std::shared_ptr<Net::SessionCredential> kept(new Net::SessionCredential(*secret),
+                                                           [](Net::SessionCredential* key) {
+                                                               Net::WipeSecret(*key);
+                                                               delete key;
+                                                           });
+        m_session->SetSessionRecord([this, own, kept] {
             world::SessionRecord now;
             now.own = static_cast<std::uint32_t>(own);
             now.members = m_parts->host->SaveMembers();
             m_parts->players.Save(now);
-            return world::EncodeSessionRecord(now, secret);
+            return world::EncodeSessionRecord(now, *kept);
         });
+    }
     return true;
 }
 
@@ -154,6 +164,7 @@ bool ServerWorldRunner::OpenSessionRecord(std::optional<Net::SessionCredential>&
     if (m_session->GetMetadata().worldId.empty() || directory.empty())
         return true;
     Net::SessionCredential own{};
+    const Net::SecretWiper wiper(own);
     if (!OpenHostSecret(m_session->GetSaveRootPath() / "session_host.key", own, m_bootError))
         return false;
     secret = own;
@@ -303,6 +314,18 @@ ServerWorldRunner::EncodeSessionInput(const world::SessionAction& action,
 
 const world::SessionHands* ServerWorldRunner::SessionActionState(std::uint64_t player) const {
     return m_parts ? m_parts->players.actions().Find(player) : nullptr;
+}
+
+std::span<const world::SessionDeed> ServerWorldRunner::SessionDeeds() const {
+    if (!m_parts)
+        return {};
+    return m_parts->players.actions().deeds();
+}
+
+std::span<const world::ThrownItem> ServerWorldRunner::SessionThrown() const {
+    if (!m_parts)
+        return {};
+    return m_parts->players.actions().thrown();
 }
 
 bool ServerWorldRunner::RestoreSession(std::string_view checkpoint,

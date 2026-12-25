@@ -1,5 +1,7 @@
 #include "app/HearthSounds.h"
 
+#include "audio/WorldSounds.h"
+
 #include <algorithm>
 #include <cstdint>
 

@@ -5,6 +5,7 @@
 #include "app/DeveloperKeyDispatch.h"
 #include "app/GameplayBindingCapture.h"
 #include "app/InputCallbacks.h"
+#include "app/PlayerChoices.h"
 #include "player/BindingRules.h"
 
 #include "core/Log.h"
@@ -73,7 +74,8 @@ void RebindPlayer(InputCallbackBindings& b, const luminumbra::core::SystemConfig
         return;
     }
     if (b.bodyCapture)
-        b.bodyCapture->Rebind(ResolvePlayerKeys(config));
+        b.bodyCapture->Rebind(
+            ResolvePlayerKeys(config), ResolveMouseButtons(config), ResolveToggles(config));
 }
 
 // Arming yields the world cursor, but must not steal a menu or debugger interaction.
@@ -110,6 +112,7 @@ void RefreshInputSettings(GLFWwindow* window) {
     settings.sensitivity = user.mouse_sensitivity;
     settings.ui_scale = user.ui_scale;
     settings.text_scale = user.text_scale;
+    settings.invert_y = user.invert_look;
     glfwGetWindowContentScale(window, &settings.dpi_x, &settings.dpi_y);
     service.SetSettings(settings);
     if (b.camera && *b.camera)
@@ -190,6 +193,14 @@ void mouse_button_callback(GLFWwindow* window, int button, int action, int mods)
     RefreshInputOwnership(window);
     const auto owner =
         b.router ? b.router->MouseButton(button, action == GLFW_PRESS) : InputOwner::Gameplay;
+    if (action == GLFW_PRESS && owner != InputOwner::Unfocused && b.systemConfig &&
+        CaptureMouseBinding(*b.app, *b.systemConfig, button)) {
+        RebindPlayer(b, *b.systemConfig);
+        if (b.uiManager && *b.uiManager)
+            (*b.uiManager)->RefreshDeveloperSettings();
+        RefreshInputOwnership(window);
+        return;
+    }
     if ((owner == InputOwner::Developer || action == GLFW_RELEASE) &&
         b.app->overlay.imgui_enabled && ImGui::GetCurrentContext())
         ImGui_ImplGlfw_MouseButtonCallback(window, button, action, mods);
@@ -248,10 +259,20 @@ void cursor_enter_callback(GLFWwindow* window, int entered) {
         ImGui_ImplGlfw_CursorEnterCallback(window, entered);
 }
 
-void DispatchUiNavigation(GLFWwindow* window, const Input::GamepadInput& pad) {
+void DispatchUiNavigation(GLFWwindow* window, Input::GamepadInput& pad) {
     auto& b = CallbackBindings(window);
     if (!b.router)
         return;
+    if (b.systemConfig && std::exchange(b.app->hud.padBindingsChanged, false))
+        pad.Bindings() = ResolvePadBindings(*b.systemConfig);
+    if (b.app->hud.rebindCaptureAction >= 0) {
+        if (b.window_focused && b.systemConfig && CapturePadBinding(*b.app, *b.systemConfig, pad) &&
+            b.uiManager && *b.uiManager) {
+            (*b.uiManager)->RefreshDeveloperSettings();
+            RefreshInputOwnership(window);
+        }
+        return;
+    }
     const auto owner = b.router->NavigationOwner();
     const auto pressed = pad.NavigationPresses();
     if (pressed.none() || owner == InputOwner::Unfocused || owner == InputOwner::Gameplay)
@@ -378,6 +399,15 @@ void key_callback(GLFWwindow* window, int key, int scancode, int action, int mod
     // Rebind capture: while waiting for a key for some action, the next key press becomes
     // its binding (Escape cancels). Intercept first so any key — even F-keys — can be bound.
     if (app.hud.rebindCaptureAction >= 0) {
+        if (CaptureDeviceClear(app, systemConfig, key, action)) {
+            RebindPlayer(bindings, systemConfig);
+            if (uiManager)
+                uiManager->RefreshDeveloperSettings();
+            RefreshInputOwnership(window);
+            return;
+        }
+        if (app.hud.rebindCapturePad && key != GLFW_KEY_ESCAPE)
+            return; // waiting for a controller button
         const auto captured = CaptureGameplayBinding(app.hud.rebindCaptureAction, key, action);
         if (captured &&
             captured->actionIndex < static_cast<int>(Luminumbra::Client::kInputActionCount)) {

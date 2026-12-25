@@ -720,6 +720,7 @@ add_library(server_world_test_support STATIC
     ../src/luminumbra_server/BalancedBodies.cpp
     ../src/luminumbra_server/ServerWorldRunner.cpp
     ../src/luminumbra_server/HostSecret.cpp
+    ../src/luminumbra_server/PrivateKeyFile.cpp
     ../src/luminumbra_server/ServerWorldSession.cpp
     ../src/luminumbra_server/TerrainEditRoster.cpp
 )
@@ -732,11 +733,14 @@ add_executable(runtime_join_test
     ${_authority_profile_test_seam}
     common/LockstepReconnect_test.cpp
     common/RuntimeCheckpoint_test.cpp
+    common/PrivateKeyFile_test.cpp
     common/SessionActions_test.cpp
     common/SessionBodies_test.cpp
     common/SessionJoinProtocol_test.cpp
     common/SessionJoin_test.cpp
     common/SessionJoinWorld_test.cpp
+    common/SessionLink_test.cpp
+    common/SessionProof_test.cpp
     common/SessionRecord_test.cpp
     common/SessionWorldRunner_test.cpp
     common/SessionHost_test.cpp
@@ -757,10 +761,10 @@ target_link_libraries(runtime_join_test PRIVATE
 # The client's own part of a hosted world, without a window.
 add_executable(session_visit_test
     client/session_visit_test.cpp
-    ../src/luminumbra_client/session/SessionCredentials.cpp
+    ../src/luminumbra_client/session/PlayerKey.cpp
     ../src/luminumbra_client/session/SessionVisit.cpp
     ../src/luminumbra_client/session/PlayTogether.cpp
-    ../src/luminumbra_client/session/WorldCopy.cpp
+    ../src/luminumbra_client/session/HostedSave.cpp
     ../src/luminumbra_client/session/VisitActions.cpp
     ../src/luminumbra_client/session/VisitScreen.cpp
 )
@@ -997,6 +1001,7 @@ luminumbra_configure_first_party_target(headless_audio_harness_test)
 add_executable(world_content_kit_test
     rendering/canopy_test.cpp
     rendering/canopy_surface_test.cpp
+    rendering/cover_surface_test.cpp
     rendering/generated_trees_test.cpp
     client/world_content_kit_test.cpp
     audio/part_audio_test.cpp
@@ -1193,6 +1198,8 @@ add_test(NAME BlenderQualifyExportsTwoVersionPart8Python COMMAND "${Python3_EXEC
 add_dependencies(world_content_kit_test asset_processor)
 add_test(NAME WorldContentKitBundles
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/assets/test_parts_library.py")
+add_test(NAME CoverSurfaceChecker
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/assets/test_cover_surface.py")
 add_test(NAME WorldContentKitWorldProfile
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/assets/test_prepare_kit_browser.py")
 add_test(NAME WorldContentKitTurntableMetrics
@@ -1796,6 +1803,8 @@ luminumbra_configure_first_party_target(soundscape_render)
 # Client-side world placement without GL: the ambient wildlife, the scatter cells
 # and their streamer.
 add_library(world_dressing_test_support STATIC
+    ../src/luminumbra_client/GroundDressing.cpp
+    ../src/luminumbra_client/app/PlaceNotice.cpp
     ../src/luminumbra_client/WorldDressing.cpp
     ../src/luminumbra_client/WorldScatter.cpp
     ../src/luminumbra_client/WorldScatterStreamer.cpp)
@@ -1818,6 +1827,14 @@ target_link_libraries(world_dressing_test PRIVATE
     gtest_main
     world_dressing_test_support
 )
+
+# Habitat ground cover, arranged scenes and place notices in a real generated world.
+add_executable(places_in_world_test client/places_in_world_test.cpp)
+target_include_directories(places_in_world_test PRIVATE ../src ../src/luminumbra_client)
+target_link_libraries(places_in_world_test PRIVATE gtest_main world_dressing_test_support)
+target_compile_definitions(places_in_world_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+luminumbra_configure_first_party_target(places_in_world_test)
 
 add_executable(world_anomaly_sweep_test
     common/WorldAnomalySweep_test.cpp
@@ -2224,6 +2241,7 @@ add_executable(pass_context_test
     rendering/instance_submission_test.cpp
     # Clip choice, facing, newborns, the dead and the ant trail of normal play.
     rendering/wildlife_presentation_test.cpp
+    rendering/wildlife_viewfinder_test.cpp
 )
 
 add_dependencies(pass_context_test world_content_fixture canopy_fixture kit_material_fixture)
@@ -2779,6 +2797,7 @@ endif()
 # (hidden GL window), loads every shipped data/ui/*.rml and asserts a populated body.
 add_executable(ui_page_load_test
     ui/ui_page_load_test.cpp
+    ui/player_choices_screen_test.cpp
     ui/shell_test.cpp
 ../src/luminumbra_client/ui/core/UIComponent.cpp
 ../src/luminumbra_client/ui/core/UIStateManager.cpp
@@ -3269,6 +3288,7 @@ add_executable(frontier_gates_test
     persistence/world_save_service_test.cpp
     persistence/creature_body_codec_test.cpp
     persistence/creature_persistence_test.cpp
+    ai/creature_body_mirror_test.cpp
     ai/creature_tier_transfer_test.cpp
     persistence/plant_persistence_test.cpp
     persistence/plant_v2_test.cpp
@@ -3646,6 +3666,7 @@ luminumbra_configure_first_party_target(component_presentation_test)
 # hidden no-API window (no GL context) and the shared client library.
 add_executable(input_capture_one_shot_test
     client/input_capture_one_shot_test.cpp
+    client/player_choices_test.cpp
     client/free_camera_test.cpp
     client/BodyDeviceParity_test.cpp
     client/BodyPredictionHost_test.cpp
@@ -4059,6 +4080,13 @@ target_compile_definitions(explored_area_record_test PRIVATE
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 luminumbra_configure_first_party_target(explored_area_record_test)
 
+add_executable(discovered_places_test common/DiscoveredPlaces_test.cpp)
+target_include_directories(discovered_places_test PRIVATE ../src)
+target_link_libraries(discovered_places_test PRIVATE gtest_main luminumbra_common)
+target_compile_definitions(discovered_places_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+luminumbra_configure_first_party_target(discovered_places_test)
+
 add_executable(module_components_test common/ModuleComponents_test.cpp)
 target_include_directories(module_components_test PRIVATE ../src)
 target_link_libraries(module_components_test PRIVATE gtest_main luminumbra_common)
@@ -4080,6 +4108,13 @@ target_compile_definitions(body_needs_test PRIVATE
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 luminumbra_configure_first_party_target(body_needs_test)
 
+add_executable(living_danger_test common/LivingDanger_test.cpp)
+target_include_directories(living_danger_test PRIVATE ../src ../src/luminumbra_common ../include)
+target_link_libraries(living_danger_test PRIVATE gtest_main luminumbra_common)
+target_compile_definitions(living_danger_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+luminumbra_configure_first_party_target(living_danger_test)
+
 add_executable(hearth_use_test
     client/hearth_use_test.cpp
     ../src/luminumbra_client/app/HearthUse.cpp)
@@ -4087,7 +4122,24 @@ target_include_directories(hearth_use_test PRIVATE ../src ../src/luminumbra_clie
 target_link_libraries(hearth_use_test PRIVATE gtest_main glfw luminumbra_common)
 luminumbra_configure_first_party_target(hearth_use_test)
 
-add_executable(hearth_look_test client/hearth_look_test.cpp)
+add_executable(plant_use_test
+    client/plant_use_test.cpp
+    ../src/luminumbra_client/app/PlantUse.cpp)
+target_include_directories(plant_use_test PRIVATE ../src ../src/luminumbra_client)
+target_compile_definitions(plant_use_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_link_libraries(plant_use_test PRIVATE gtest_main luminumbra_common luminumbra_save_fixture_support)
+luminumbra_configure_first_party_target(plant_use_test)
+
+add_executable(trace_stamps_test rendering/trace_stamps_test.cpp)
+target_include_directories(trace_stamps_test PRIVATE ../src ../src/luminumbra_client)
+target_compile_definitions(trace_stamps_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_link_libraries(trace_stamps_test PRIVATE gtest_main luminumbra_client)
+luminumbra_configure_first_party_target(trace_stamps_test)
+
+add_executable(hearth_look_test
+    client/hearth_look_test.cpp
+    client/wildfire_look_test.cpp
+    client/hearth_capture_test.cpp)
 target_include_directories(hearth_look_test PRIVATE ../src ../src/luminumbra_client)
 target_compile_definitions(hearth_look_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 target_link_libraries(hearth_look_test PRIVATE gtest_main luminumbra_client)
@@ -4473,11 +4525,14 @@ set(LUMINUMBRA_GTEST_TARGETS
     game_session_container_persistence_test
     simulated_trace_field_test
     explored_area_record_test
+    discovered_places_test
     module_components_test
     hearths_test
     body_needs_test
     hearth_use_test
     hearth_look_test
+    plant_use_test
+    trace_stamps_test
     declared_component_test
     bounded_script_test
     script_module_test
@@ -4573,6 +4628,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     frame_audio_state_test
     prop_feedback_test
     # world-dressing placement determinism (CPU-only).
+    places_in_world_test
     world_dressing_test
     world_anomaly_sweep_test
     foliage_cache_prune_test

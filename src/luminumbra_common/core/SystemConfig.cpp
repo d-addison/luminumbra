@@ -495,6 +495,27 @@ void ParseUserSection(const nlohmann::json& data, UserSettings& user) {
                 user.keybinds[action] = key.get<int>();
         }
     }
+    if (u.contains("mouse_binds") && u["mouse_binds"].is_object()) {
+        for (const auto& [action, button] : u["mouse_binds"].items())
+            if (button.is_number_integer())
+                user.mouse_binds[action] = button.get<int>();
+    }
+    if (u.contains("pad_binds") && u["pad_binds"].is_object()) {
+        for (const auto& [action, buttons] : u["pad_binds"].items())
+            if (buttons.is_string())
+                user.pad_binds[action] = buttons.get<std::string>();
+    }
+    if (u.contains("toggle_actions") && u["toggle_actions"].is_object()) {
+        for (const auto& [action, toggle] : u["toggle_actions"].items())
+            if (toggle.is_boolean())
+                user.toggle_actions[action] = toggle.get<bool>();
+    }
+    if (u.contains("invert_look") && u["invert_look"].is_boolean())
+        user.invert_look = u["invert_look"].get<bool>();
+    if (u.contains("color_vision") && u["color_vision"].is_string())
+        user.color_vision = u["color_vision"].get<std::string>();
+    if (u.contains("language") && u["language"].is_string())
+        user.language = u["language"].get<std::string>();
 }
 
 constexpr std::array kBackendNames{"gl", "vulkan"};
@@ -1206,6 +1227,12 @@ bool SystemConfig::SaveUserOverlay(const std::filesystem::path& path) const {
     for (const auto& [action, key] : m_user.keybinds)
         controls[action] = key;
     user["controls"] = controls;
+    user["mouse_binds"] = m_user.mouse_binds;
+    user["pad_binds"] = m_user.pad_binds;
+    user["toggle_actions"] = m_user.toggle_actions;
+    user["invert_look"] = m_user.invert_look;
+    user["color_vision"] = m_user.color_vision;
+    user["language"] = m_user.language;
     nlohmann::json developer;
     developer["schema_version"] = 1;
     developer["widgets"] = nlohmann::json::object();

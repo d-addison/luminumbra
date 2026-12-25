@@ -35,14 +35,14 @@ void GuestForecast::Update(const body::BodyState& confirmed,
         for (const auto& state : states)
             if (state.ledger.last_command_sequence <= last)
                 now = &state;
-        bool near = true;
+        bool close = true;
         for (std::size_t axis = 0; axis < 3; ++axis) {
             const auto wrong = m_shown->position_mm[axis] - now->position_mm[axis];
-            near = near && wrong <= kSmoothMm && wrong >= -kSmoothMm;
+            close = close && wrong <= kSmoothMm && wrong >= -kSmoothMm;
             // Down to nothing within half a second.
             m_correction[axis] = wrong * 4 / 5;
         }
-        if (!near)
+        if (!close)
             m_correction = {};
     }
 

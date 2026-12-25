@@ -1,10 +1,12 @@
 #include "SessionGuest.h"
 
 #include "luminumbra_common/net/BodyPrediction.h"
+#include "luminumbra_common/net/SessionProof.h"
 #include "luminumbra_common/world/SessionAction.h"
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <deque>
 #include <exception>
 #include <utility>
@@ -16,11 +18,14 @@ namespace {
 constexpr std::size_t kRepeatedCommands = 3;
 constexpr std::size_t kWaitingLooks = 256;
 constexpr std::size_t kWaitingActions = 4;
+constexpr std::size_t kWaitingDeeds = 256;
+constexpr std::uint64_t kRecentTicks = 30;
 } // namespace
 
 struct SessionGuest::Requests {
     std::deque<world::SessionAction> actions;
     std::deque<Answer> answers;
+    std::vector<world::SessionDeed> deeds; // oldest first
     std::uint32_t sequence = 0;
 };
 
@@ -60,16 +65,22 @@ bool SessionGuest::Prepare() {
 
 bool SessionGuest::Connect(std::shared_ptr<Net::ILockstepTransport> link,
                            Net::SessionJoinClientConfig config) {
+    // The join keeps its own copies.
+    const Net::SecretWiper wiper(config.identity);
     CancelRestore();
     m_requests->actions.clear();
-    if (m_join)
-        config.resume = m_join->resume();
     if (!Prepare())
         return false;
+    if (m_join)
+        config.resume = m_join->resume();
     auto& runner = m_world ? *m_world : *m_candidate;
     config.fingerprint = runner.SessionFingerprint();
     config.rock_kit = runner.Session()->RockKitDigest();
     config.packages = runner.Session()->PackageIdentities();
+    const auto& metadata = runner.Session()->GetMetadata();
+    config.world = {.seed = std::strtoull(metadata.seed.c_str(), nullptr, 10),
+                    .preset = metadata.worldType};
+    bool joined = true;
     try {
         m_join = std::make_unique<Net::SessionJoinClient>(
             std::move(link),
@@ -83,6 +94,7 @@ bool SessionGuest::Connect(std::shared_ptr<Net::ILockstepTransport> link,
                            std::optional<std::uint64_t>& hash) {
                         if (!m_world || !m_world->ApplySessionTick(record, verify, hash))
                             return false;
+                        KeepDeeds();
                         if (hash && on_hash)
                             on_hash(record.tick, *hash);
                         return true;
@@ -90,9 +102,11 @@ bool SessionGuest::Connect(std::shared_ptr<Net::ILockstepTransport> link,
         m_join->BindPrediction(m_prediction);
     } catch (const std::exception& error) {
         m_error = error.what();
-        return false;
+        joined = false;
     }
-    return true;
+    if (config.resume)
+        Net::WipeSecret(config.resume->credential);
+    return joined;
 }
 
 void SessionGuest::BindPrediction(std::weak_ptr<Net::BodyPrediction> prediction) {
@@ -330,6 +344,24 @@ void SessionGuest::SettleActions() {
                                                 static_cast<float>(action.aim_mm[2]) * 0.001f)});
         m_requests->actions.pop_front();
     }
+}
+
+void SessionGuest::KeepDeeds() {
+    const auto news = m_world->SessionDeeds();
+    auto& deeds = m_requests->deeds;
+    deeds.insert(deeds.end(), news.begin(), news.end());
+    if (deeds.size() > kWaitingDeeds)
+        deeds.erase(deeds.begin(), deeds.end() - static_cast<std::ptrdiff_t>(kWaitingDeeds));
+}
+
+std::vector<world::SessionDeed> SessionGuest::TakeDeeds() {
+    auto deeds = std::exchange(m_requests->deeds, {});
+    // A world that catches up runs through its past, which nobody needs to hear.
+    const auto now = m_world ? m_world->TickCount() : 0;
+    std::erase_if(deeds, [&](const world::SessionDeed& deed) {
+        return (deed.player == player() && !deed.landed) || deed.tick + kRecentTicks < now;
+    });
+    return deeds;
 }
 
 std::optional<SessionGuest::Answer> SessionGuest::TakeAnswer() {

@@ -10,8 +10,9 @@
 
 namespace Luminumbra::Server {
 
-// Reads the secret, or makes one in a file that only its owner can read. False with a reason
-// when the file is damaged or cannot be written. A damaged file is left as it is.
+// Reads the secret, or makes one in a file that only its owner can read. Two runs that start at
+// once get the same one. False with a reason when the file is damaged, a link or no regular file,
+// or cannot be written. Such a file is left as it is.
 [[nodiscard]] bool OpenHostSecret(const std::filesystem::path& file,
                                   Net::SessionCredential& secret,
                                   std::string& error);

@@ -131,28 +131,31 @@ class FakeClient:
                             for n in self.tests)
             cases += "".join(f'<testcase classname="A" name="{name}" status="notrun"/>'
                              for name in self.not_run)
-            Path(argv[-1].partition("xml:")[2]).write_text(f"<testsuites>{cases}</testsuites>")
+            Path(argv[-1].partition("xml:")[2]).write_text(f"<testsuites>{cases}</testsuites>",
+                                                           encoding="utf-8")
             return 0
         wanted = environment["LUMIN_RHI"]
         assert (environment.get("LUMIN_VULKAN_MODULES") == "require") == (wanted == "vulkan")
         if "LUMIN_RHI_LOSE_AFTER" in environment:
-            log.write_text(REPORT + backend.LOSS + "\n")
+            log.write_text(REPORT + backend.LOSS + "\n", encoding="utf-8")
             return self.loss_exit
         if "VK_DRIVER_FILES" in environment:
-            log.write_text(self.fallback + "Graphics backend requested=vulkan effective=gl\n")
+            log.write_text(self.fallback + "Graphics backend requested=vulkan effective=gl\n",
+                           encoding="utf-8")
             self.images(argv, None)
             return 0
         if wanted == "gl":
             log.write_text("GL_VENDOR='V' GL_RENDERER='Example GPU' GL_VERSION='4.6' software=false\n"
                            "Graphics backend requested=gl effective=gl\n"
                            "Far world: requested=ladder effective=ladder refusal=none\n"
-                           "Far world: requested=legacy effective=legacy refusal=none\n")
+                           "Far world: requested=legacy effective=legacy refusal=none\n",
+                           encoding="utf-8")
             self.images(argv, None)
             return 0
         far = "legacy" if "--systems-config" in argv else self.vulkan_far
         log.write_text(f"{self.report}Graphics backend requested=vulkan effective="
                        f"{self.vulkan_effective}\nFar world: requested={far} effective={far} "
-                       f"refusal=none\n{self.vulkan_log}")
+                       f"refusal=none\n{self.vulkan_log}", encoding="utf-8")
         if self.write_vulkan:
             self.images(argv, self.vulkan_image)
         return self.vulkan_exit

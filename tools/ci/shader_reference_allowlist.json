@@ -92,6 +92,56 @@
       "reason": "The shader ABI test loads its generated-block fragment fixture from the test tree; it never ships under res/shaders/."
     },
     {
+      "file": "test/rendering/rhi_vulkan_program_test.cpp",
+      "names": [
+        "image.frag",
+        "image.geom",
+        "image.vert"
+      ],
+      "reason": "The test writes these programs from its own source strings into a temporary directory; they never ship under res/shaders/."
+    },
+    {
+      "file": "test/rendering/rhi_vulkan_registry_test.cpp",
+      "names": [
+        "both.frag",
+        "both.vert"
+      ],
+      "reason": "The test writes these programs from its own source strings into a temporary directory; they never ship under res/shaders/."
+    },
+    {
+      "file": "test/rendering/rhi_vulkan_rewrite_test.cpp",
+      "names": [
+        "other.glsl"
+      ],
+      "reason": "Deliberately absent include: the source rewriter test checks that it is refused."
+    },
+    {
+      "file": "test/rendering/rhi_vulkan_scene_draw_test.cpp",
+      "names": [
+        "draw_points.vert",
+        "draw_range.frag",
+        "draw_range.vert"
+      ],
+      "reason": "The test writes these programs from its own source strings into a temporary directory; they never ship under res/shaders/."
+    },
+    {
+      "file": "test/rendering/rhi_vulkan_scene_mesh_test.cpp",
+      "names": [
+        "scene_mesh.frag",
+        "scene_mesh.vert"
+      ],
+      "reason": "The test writes these programs from its own source strings into a temporary directory; they never ship under res/shaders/."
+    },
+    {
+      "file": "test/rendering/rhi_vulkan_scene_texture_test.cpp",
+      "names": [
+        "flat.frag",
+        "grazing.frag",
+        "page.frag"
+      ],
+      "reason": "The test writes these programs from its own source strings into a temporary directory; they never ship under res/shaders/."
+    },
+    {
       "file": "tools/ci/shader_programs.json",
       "names": [
         "a.glsl",

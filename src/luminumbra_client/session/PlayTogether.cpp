@@ -90,8 +90,8 @@ std::string DescribeVisitFailure(VisitFailure failure, Refusal refusal, std::str
 
 PlayTogether::PlayTogether(PlayTogetherConfig config)
     : m_config(std::move(config))
-    , m_credentials(m_config.directory / "players")
-    , m_visit(&m_credentials) {}
+    , m_key(m_config.directory / "players" / "player.key")
+    , m_visit(&m_key) {}
 
 PlayTogether::~PlayTogether() {
     // The futures wait for their work.
@@ -175,8 +175,7 @@ bool PlayTogether::HostCopy(const std::string& world_id) {
 bool PlayTogether::BeginVisit(std::string address,
                               std::uint16_t port,
                               std::string seed,
-                              std::string preset,
-                              std::string remember_as) {
+                              std::string preset) {
     VisitTarget target;
     target.world = m_config.world;
     target.world.world_id.clear();
@@ -184,7 +183,6 @@ bool PlayTogether::BeginVisit(std::string address,
     target.world.preset = std::move(preset);
     target.address = std::move(address);
     target.port = port;
-    target.remember_as = std::move(remember_as);
     return m_visit.Begin(std::move(target)) || Refuse("The last world is still closing.");
 }
 
@@ -279,11 +277,7 @@ void PlayTogether::PollHost() {
         if (status.state == HostState::Running) {
             m_host_starting = false;
             // The saved world keeps this player's place, whatever port it gets next time.
-            if (!BeginVisit(kLoopback,
-                            status.port,
-                            std::to_string(status.seed),
-                            status.preset,
-                            "hosted/" + status.world_id))
+            if (!BeginVisit(kLoopback, status.port, std::to_string(status.seed), status.preset))
                 m_host.RequestStop();
         } else if (status.state == HostState::Failed) {
             m_host_starting = false;
@@ -401,7 +395,7 @@ std::string PlayTogether::Activity() const {
                 case Phase::CatchingUp:
                     return "Catching up with the host";
                 default:
-                    return m_visit.returning() ? "Returning to the host" : "Contacting the host";
+                    return "Contacting the host";
             }
         case PlayStage::Playing:
             return m_hosting ? "Hosting" : "Playing";

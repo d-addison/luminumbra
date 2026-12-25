@@ -7,6 +7,9 @@
 #include "luminumbra_common/components/PlantComponents.h"
 #include "luminumbra_common/game/RuntimeCheckpoint.h"
 #include "luminumbra_common/game/SessionInput.h"
+#include "luminumbra_common/game/ThrownItems.h"
+#include "luminumbra_common/systems/WildTrees.h"
+#include "luminumbra_common/world/Hearths.h"
 
 #include <gtest/gtest.h>
 
@@ -37,11 +40,16 @@ protected:
     SessionPlayers players;
     std::vector<PlayerAvatar> avatars;
     std::unique_ptr<GameSession> session;
+
+    virtual void BeforeOpen(GameSession& /*world*/) {}
     std::map<std::uint64_t, std::uint32_t> sequences;
 
     void SetUp() override {
         jobs.startup(1);
-        session = Support::SessionBodyWorld(root.root_string(), jobs, players, Species());
+        session = Support::SessionBodyWorld(
+            root.root_string(), jobs, players, Species(), [this](GameSession& world) {
+                BeforeOpen(world);
+            });
         session->ConfigureOwnerContinuation(avatars, 0, false, false);
         ASSERT_TRUE(Tick({Support::Arrival(1, Support::StandingEye(*session, 100.0f, 100.0f)),
                           Support::Arrival(2, Support::StandingEye(*session, 102.0f, 100.0f))}));
@@ -99,6 +107,11 @@ protected:
             ++count;
         return count;
     }
+    void UntilLanded() {
+        for (int i = 0; i < 300 && !players.actions().thrown().empty(); ++i)
+            ASSERT_TRUE(Tick());
+        ASSERT_TRUE(players.actions().thrown().empty());
+    }
     void Ripen() {
         for (const auto entity : session->GetRegistry().view<Comp::PlantGrowthComponent>())
             session->GetRegistry().get<Comp::PlantGrowthComponent>(entity).stage =
@@ -119,7 +132,7 @@ TEST(SessionActionCodecTest, OnlyExactAndSaneActionsAreRead) {
     EXPECT_FALSE(DecodeSessionAction(longer, read));
     for (const auto& bad : {SessionAction{0, Kind::Dig, {}, 0},
                             SessionAction{1, Kind{}, {}, 0},
-                            SessionAction{1, Kind{11}, {}, 0},
+                            SessionAction{1, Kind{12}, {}, 0},
                             SessionAction{1, Kind::Dig, {32'000'001, 0, 0}, 0},
                             SessionAction{1, Kind::Dig, {0, INT32_MIN, 0}, 0}}) {
         EXPECT_FALSE(DecodeSessionAction(EncodeSessionAction(bad), read));
@@ -127,6 +140,57 @@ TEST(SessionActionCodecTest, OnlyExactAndSaneActionsAreRead) {
     }
     EXPECT_FALSE(SessionActionAim({std::numeric_limits<float>::quiet_NaN(), 0, 0}));
     EXPECT_FALSE(SessionActionAim({0, 40000.0f, 0}));
+}
+
+class SessionFiresTest : public SessionActionsTest {
+protected:
+    ~SessionFiresTest() override {
+        session.reset(); // it calls into the hearths until then
+    }
+    void BeforeOpen(GameSession& world) override {
+        std::string error;
+        if (!hearths.Register(world, error))
+            throw std::runtime_error(error);
+    }
+    static std::uint32_t Subject(std::uint32_t id, HearthAction action) {
+        return id | static_cast<std::uint32_t>(action) << 8;
+    }
+    Hearths hearths;
+};
+
+TEST_F(SessionFiresTest, APlayerTendsTheFireInReach) {
+    const auto near = Ground(100.0f, 101.5f);
+    ASSERT_TRUE(hearths.Place(near, 0, 4).ok());
+    const auto at = hearths.Find(1)->Position();
+    ASSERT_EQ(Do(1, Kind::TendFire, at, Subject(1, HearthAction::Add)), Result::Done);
+    ASSERT_EQ(Do(2, Kind::TendFire, at, Subject(1, HearthAction::Add)), Result::Done);
+    ASSERT_TRUE(Tick());
+    EXPECT_EQ(hearths.Find(1)->PileLogs(), 2u);
+    ASSERT_EQ(Do(1, Kind::TendFire, at, Subject(1, HearthAction::Light)), Result::Done);
+    ASSERT_TRUE(Tick());
+    EXPECT_NE(Hearths::Rules().StateOf(hearths.Find(1)->bed),
+              Luminumbra::Components::FuelBedState::Cold);
+    ASSERT_EQ(Do(2, Kind::TendFire, at, Subject(1, HearthAction::PutOut)), Result::Done);
+    ASSERT_TRUE(Tick());
+    auto after = *hearths.Find(1);
+    EXPECT_FALSE(Hearths::Apply(after, HearthAction::PutOut).ok()) << "it is out";
+}
+
+TEST_F(SessionFiresTest, AFireOutOfReachOrElsewhereStaysAsItIs) {
+    ASSERT_TRUE(hearths.Place(Ground(100.0f, 101.5f), 0, 4).ok());
+    ASSERT_TRUE(hearths.Place(Ground(100.0f, 112.0f), 0, 4).ok());
+    const auto add = [](std::uint32_t id) {
+        return Subject(id, HearthAction::Add);
+    };
+    const auto near = hearths.Find(1)->Position();
+    EXPECT_EQ(Do(1, Kind::TendFire, hearths.Find(2)->Position(), add(2)), Result::TooFar);
+    // The aim is in reach, but the hearth with that id stands somewhere else.
+    (void)Do(1, Kind::TendFire, near, add(2));
+    for (const std::uint32_t bad : {0u, 65u, 1u | 4u << 8, 1u | 1u << 16})
+        EXPECT_EQ(Do(1, Kind::TendFire, near, bad), Result::Unsupported) << bad;
+    ASSERT_TRUE(Tick());
+    EXPECT_EQ(hearths.Find(1)->PileLogs(), 4u);
+    EXPECT_EQ(hearths.Find(2)->PileLogs(), 4u);
 }
 
 TEST_F(SessionActionsTest, GroundWithinReachIsEditedOnceForEachRequest) {
@@ -173,7 +237,15 @@ TEST_F(SessionActionsTest, APlayerThatAsksTooFastIsRefusedAndNobodyElseIs) {
 
 TEST_F(SessionActionsTest, PlantsAreSownTendedAndHarvested) {
     const auto wheat = luminumbra::foliage::SpeciesId16("test_wheat");
-    const auto at = Ground(100.0f, 103.0f);
+    // Open ground within reach of both players.
+    const auto& world = *session->GetWorldSystem();
+    const auto clearing = luminumbra::foliage::WildTreeClearing(world);
+    auto at = Ground(100.0f, 103.0f);
+    for (const float z : {103.0f, 97.0f, 102.0f, 98.0f})
+        for (const float x : {100.0f, 101.0f, 102.0f})
+            if (luminumbra::foliage::WildTreeInReach(world, clearing, at))
+                at = Ground(x, z);
+    ASSERT_FALSE(luminumbra::foliage::WildTreeInReach(world, clearing, at));
     EXPECT_EQ(Do(1, Kind::Water, at), Result::NothingThere);
     EXPECT_EQ(Do(1, Kind::Plant, at, wheat + 1u), Result::Unsupported);
     EXPECT_EQ(Do(1, Kind::Plant, at, wheat + 0x10000u), Result::Unsupported);
@@ -224,8 +296,10 @@ TEST_F(SessionActionsTest, ItemsHaveOneOwnerAtATime) {
     const auto thrown = Luminumbra::TestSupport::Value(Hands(1).items[2]).id;
     ASSERT_EQ(Do(1, Kind::Throw, landing), Result::Done);
     EXPECT_FALSE(Hands(1).items[2]);
+    EXPECT_FALSE(lying(thrown)) << "it flies first";
+    ASSERT_NO_FATAL_FAILURE(UntilLanded());
     ASSERT_TRUE(lying(thrown));
-    EXPECT_EQ(session->GetGroundObjects().find(thrown)->z_mm, 106000);
+    EXPECT_NEAR(static_cast<double>(session->GetGroundObjects().find(thrown)->z_mm), 106000, 700);
     EXPECT_EQ(Do(1, Kind::Throw, landing), Result::NothingHeld) << "nothing is thrown twice";
     // Both reach for the one item in the same tick.
     const auto last = Drop(at);
@@ -235,6 +309,117 @@ TEST_F(SessionActionsTest, ItemsHaveOneOwnerAtATime) {
     EXPECT_EQ(Hands(1).last_result, Result::Done);
     EXPECT_EQ(Hands(2).last_result, Result::NothingThere);
     EXPECT_FALSE(lying(last));
+}
+
+TEST_F(SessionActionsTest, AThrownItemFliesInAnArcAndLandsWhereItWasAimed) {
+    const auto at = Ground(101.0f, 102.0f);
+    const auto id = Drop(at);
+    ASSERT_NE(id, 0u);
+    ASSERT_EQ(Do(1, Kind::PickUp, at), Result::Done);
+    ASSERT_EQ(players.actions().deeds().size(), 1u);
+    EXPECT_EQ(players.actions().deeds()[0].kind, Kind::PickUp);
+    EXPECT_EQ(players.actions().deeds()[0].item, id);
+
+    const auto aim = Ground(100.0f, 107.0f);
+    ASSERT_EQ(Do(1, Kind::Throw, aim), Result::Done);
+    ASSERT_EQ(players.actions().thrown().size(), 1u);
+    ASSERT_EQ(players.actions().deeds().size(), 1u);
+    EXPECT_FALSE(players.actions().deeds()[0].landed);
+    auto last = players.actions().thrown()[0].item;
+    EXPECT_LT(last.z_mm, 102000) << "it starts at the player";
+    int ticks = 0;
+    std::optional<SessionDeed> landing;
+    for (; ticks < 90 && !landing; ++ticks) {
+        ASSERT_TRUE(Tick());
+        if (const auto thrown = players.actions().thrown(); !thrown.empty()) {
+            EXPECT_GE(thrown[0].item.z_mm, last.z_mm);
+            EXPECT_LE(thrown[0].item.z_mm - last.z_mm, 500) << "no jumps";
+            last = thrown[0].item;
+        }
+        for (const auto& deed : players.actions().deeds())
+            landing = deed;
+    }
+    EXPECT_GE(ticks, 8);
+    ASSERT_TRUE(landing);
+    const auto deed = Luminumbra::TestSupport::Value(landing);
+    EXPECT_TRUE(deed.landed);
+    EXPECT_EQ(deed.player, 1u);
+    EXPECT_EQ(deed.item, id);
+    const auto* lying = session->GetGroundObjects().find(id);
+    ASSERT_NE(lying, nullptr);
+    EXPECT_NEAR(static_cast<double>(lying->x_mm), 100000, 700);
+    EXPECT_NEAR(static_cast<double>(lying->z_mm), 107000, 700);
+    ASSERT_TRUE(Tick());
+    EXPECT_TRUE(players.actions().deeds().empty()) << "a deed is news for one tick";
+}
+
+TEST_F(SessionActionsTest, AThrowGoesOnInACheckpointAndDamagedFlightsAreRefused) {
+    const auto at = Ground(101.0f, 102.0f);
+    ASSERT_NE(Drop(at), 0u);
+    ASSERT_EQ(Do(1, Kind::PickUp, at), Result::Done);
+    ASSERT_EQ(Do(1, Kind::Throw, Ground(100.0f, 107.0f)), Result::Done);
+    ASSERT_TRUE(Tick());
+    ASSERT_EQ(players.actions().thrown().size(), 1u);
+
+    RuntimeCheckpointReport report;
+    std::string checkpoint;
+    const auto captured = RuntimeCheckpoint::Capture(*session, report);
+    ASSERT_TRUE(captured) << report.error;
+    ASSERT_TRUE(captured->Encode(checkpoint, report)) << report.error;
+    SessionPlayers joined;
+    auto copy = RuntimeCheckpoint::Restore(
+        checkpoint,
+        Support::SessionBodyWorld(root.root_string(), jobs, joined, Species()),
+        root.path(),
+        report);
+    ASSERT_TRUE(copy) << report.error;
+    std::string error;
+    ASSERT_TRUE(joined.BindRestored(copy->session(), error)) << error;
+    ASSERT_EQ(joined.actions().thrown().size(), 1u);
+    for (int i = 0; i < 60; ++i) {
+        const auto record = Next();
+        ASSERT_TRUE(Support::AdvanceSession(*session, avatars, players, record));
+        ASSERT_TRUE(Support::AdvanceSession(copy->session(), copy->avatars(), joined, record));
+        ASSERT_EQ(joined.Hash(copy->session()), players.Hash(*session)) << i;
+    }
+    EXPECT_TRUE(joined.actions().thrown().empty());
+    EXPECT_EQ(copy->session().GetGroundObjects().size(), session->GetGroundObjects().size());
+}
+
+TEST_F(SessionActionsTest, FlightsThatNoThrowMakesAreRefused) {
+    ThrownItems flights;
+    GroundObject item;
+    item.id = 5;
+    item.type = 7;
+    item.x_mm = 100000;
+    item.y_mm = 90000;
+    item.z_mm = 100000;
+    ASSERT_TRUE(flights.Throw(1, item, {101000, 90000, 103000}));
+    EXPECT_FALSE(flights.Throw(1, item, {900000, 90000, 103000})) << "too far for any arm";
+    std::string good;
+    flights.Capture(good);
+    ThrownItems copy;
+    ASSERT_TRUE(copy.Restore(good));
+    std::string again;
+    copy.Capture(again);
+    EXPECT_EQ(again, good);
+    for (std::size_t size = 0; size < good.size(); ++size)
+        EXPECT_FALSE(copy.Restore(std::string_view(good).substr(0, size))) << size;
+    EXPECT_FALSE(copy.Restore(good + '\0'));
+    for (const std::size_t place : {std::size_t{1}, std::size_t{3}}) {
+        auto many = good;
+        many[place] = 127;
+        EXPECT_FALSE(copy.Restore(many)) << "count " << place;
+    }
+    auto fast = good;
+    fast[good.size() - 3] = 127; // the highest byte of the last speed
+    EXPECT_FALSE(copy.Restore(fast));
+    auto old = good;
+    old.back() = 127; // the highest byte of its age
+    EXPECT_FALSE(copy.Restore(old));
+    while (flights.items().size() < ThrownItems::kMaxItems)
+        ASSERT_TRUE(flights.Throw(1, item, {101000, 90000, 103000}));
+    EXPECT_FALSE(flights.Throw(1, item, {101000, 90000, 103000}));
 }
 
 TEST_F(SessionActionsTest, APlayerThatLeavesPutsItsItemsDown) {
@@ -335,7 +520,7 @@ TEST_F(SessionActionsTest, HandsAreHashedAndDamagedHandsAreRefused) {
     ASSERT_EQ(Do(2, Kind::Equip, Ground(100.0f, 101.0f), 0), Result::NothingHeld);
     std::string good;
     players.actions().Capture(good);
-    ASSERT_EQ(good.size(), 12 + 2 * SessionActions::kPlayerBytes);
+    ASSERT_EQ(good.size(), 12 + 2 * SessionActions::kPlayerBytes + 4);
     SessionActions hands;
     hands.SetSeeds(MakeSessionSeeds(Species()));
     ASSERT_TRUE(hands.Restore(good));
@@ -356,7 +541,7 @@ TEST_F(SessionActionsTest, HandsAreHashedAndDamagedHandsAreRefused) {
     EXPECT_FALSE(hands.Restore(damaged(0, static_cast<char>(good[0] + 1)))) << "species";
     EXPECT_FALSE(hands.Restore(damaged(8, 127))) << "count";
     EXPECT_FALSE(hands.Restore(damaged(kSecond, 1))) << "the same player twice";
-    EXPECT_FALSE(hands.Restore(damaged(kFirst + 12, 11))) << "kind";
+    EXPECT_FALSE(hands.Restore(damaged(kFirst + 12, 12))) << "kind";
     EXPECT_FALSE(hands.Restore(damaged(kFirst + 13, 11))) << "result";
     EXPECT_FALSE(hands.Restore(damaged(kFirst + 26, 4))) << "hand";
     EXPECT_FALSE(hands.Restore(damaged(kFirst + 28, 2))) << "item flag";
@@ -372,4 +557,35 @@ TEST_F(SessionActionsTest, HandsAreHashedAndDamagedHandsAreRefused) {
     hands.Capture(again);
     EXPECT_EQ(again, good) << "a refused state changes nothing";
 }
+
+TEST_F(SessionActionsTest, AWildTreeIsTendedLikeAPlantAndKeepsStanding) {
+    namespace Farm = luminumbra::foliage;
+    const auto& world = *session->GetWorldSystem();
+    const auto clearing = Farm::WildTreeClearing(world);
+    // The nearest tree on a line of samples through the wood.
+    std::optional<Vec3> tree;
+    for (int z = 0; z < 60 && !tree; ++z)
+        for (int x = 0; x < 60 && !tree; ++x) {
+            const auto at = Ground(100.0f + 4.0f * static_cast<float>(x),
+                                   100.0f + 4.0f * static_cast<float>(z));
+            if (Farm::WildTreeInReach(world, clearing, at))
+                tree = at;
+        }
+    ASSERT_TRUE(tree) << "the test world has trees";
+    const auto at = Luminumbra::TestSupport::Value(tree);
+    ASSERT_TRUE(Tick({Support::Arrival(3, Support::StandingEye(*session, at.x, at.z - 2.0f))}));
+    for (int i = 0; i < 10; ++i)
+        ASSERT_TRUE(Tick());
+
+    const auto before = Plants();
+    ASSERT_EQ(Do(3, Kind::Water, at), Result::Done);
+    EXPECT_EQ(Plants(), before + 1);
+    ASSERT_EQ(Do(3, Kind::Harvest, at), Result::Done) << "a wild tree is grown";
+    EXPECT_EQ(Hands(3).harvests, 1u);
+    EXPECT_EQ(Plants(), before + 1) << "it stays and is not counted twice";
+    EXPECT_EQ(Do(3, Kind::Harvest, at), Result::NotRipe);
+    EXPECT_EQ(Do(3, Kind::Fertilize, at), Result::Done);
+    EXPECT_EQ(Plants(), before + 1);
+}
+
 } // namespace

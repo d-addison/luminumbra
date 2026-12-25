@@ -239,9 +239,6 @@ const char* CreatureBodyConflict(const entt::registry& registry, entt::entity en
     const auto* transform = registry.try_get<C::TransformComponent>(entity);
     if (!motion || !owner || !coarse || !transform)
         return "missing creature controller continuation state";
-    // The legacy avatar would be a second owner of the same position.
-    if (registry.all_of<C::CreaturePhysicsComponent>(entity))
-        return "creature body beside a legacy controller";
     const auto& state = body->state;
     if (!ValidRecord(*body))
         return "invalid creature body continuation";

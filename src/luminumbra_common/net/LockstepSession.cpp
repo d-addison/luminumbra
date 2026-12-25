@@ -532,7 +532,7 @@ std::size_t TcpTransport::ReceiveBytesNeeded() {
     std::uint32_t frame_len = 0;
     for (std::size_t i = 0; i < 4; ++i)
         frame_len |= static_cast<std::uint32_t>(m_recv_buffer[m_recv_offset + i]) << (8 * i);
-    if (frame_len > m_first_frame_limit) {
+    if (frame_len > FrameLimit()) {
         Close();
         return 0;
     }
@@ -569,7 +569,7 @@ bool TcpTransport::IsPeerConnected() const {
     std::uint32_t frame_len = 0;
     for (std::size_t i = 0; i < 4; ++i)
         frame_len |= static_cast<std::uint32_t>(m_recv_buffer[m_recv_offset + i]) << (8 * i);
-    return frame_len <= kMaxFramePayloadBytes && frame_len <= buffered - 4;
+    return frame_len <= FrameLimit() && frame_len <= buffered - 4;
 }
 
 std::unique_ptr<ILockstepTransport> TcpListener::AcceptOne() {
@@ -600,8 +600,7 @@ bool TcpTransport::PumpRecv() {
         CompactReceiveBuffer();
         // Read beyond the current frame, bounded even for a maximum-size payload.
         // Stop pumping once the front frame is complete; drain buffered frames first.
-        const std::size_t want =
-            std::min(sizeof(buf), 4 + m_first_frame_limit - m_recv_buffer.size());
+        const std::size_t want = std::min(sizeof(buf), 4 + FrameLimit() - m_recv_buffer.size());
         const int n = ::recv(static_cast<SOCKET>(m_socket), buf, static_cast<int>(want), 0);
         if (n > 0) {
             if (m_recv_buffer.size() + static_cast<std::size_t>(n) > m_recv_buffer.capacity())
@@ -757,7 +756,7 @@ bool TcpTransport::TryReceiveFrame(std::vector<std::uint8_t>& out) {
 }
 
 void TcpTransport::Close() {
-    m_first_frame_limit = kMaxFramePayloadBytes;
+    m_first_frame_limit = m_frame_limit = kMaxFramePayloadBytes;
     std::vector<std::uint8_t>().swap(m_recv_buffer);
     m_recv_offset = 0;
     if (m_socket >= 0) {
@@ -909,8 +908,7 @@ bool TcpTransport::PumpRecv() {
         if (ReceiveBytesNeeded() == 0)
             return m_socket >= 0;
         CompactReceiveBuffer();
-        const std::size_t want =
-            std::min(sizeof(buf), 4 + m_first_frame_limit - m_recv_buffer.size());
+        const std::size_t want = std::min(sizeof(buf), 4 + FrameLimit() - m_recv_buffer.size());
         const ssize_t n = ::recv(static_cast<int>(m_socket), buf, want, 0);
         if (n > 0) {
             if (m_recv_buffer.size() + static_cast<std::size_t>(n) > m_recv_buffer.capacity())
@@ -1042,7 +1040,7 @@ bool TcpTransport::TryReceiveFrame(std::vector<std::uint8_t>& out) {
 }
 
 void TcpTransport::Close() {
-    m_first_frame_limit = kMaxFramePayloadBytes;
+    m_first_frame_limit = m_frame_limit = kMaxFramePayloadBytes;
     std::vector<std::uint8_t>().swap(m_recv_buffer);
     m_recv_offset = 0;
     if (m_socket >= 0)
@@ -1145,20 +1143,44 @@ bool TcpTransport::IsLocalAddress(std::uint32_t address) {
            in(0xA9FE0000u, 16);
 }
 
-bool TcpTransport::IsPublicPlaintext() const {
-    if (m_socket < 0)
-        return false; // nothing can be sent
+namespace {
+// The IPv4 address of the peer in host order. Empty when it cannot be read.
+std::optional<std::uint32_t> PeerOf(std::intptr_t socket) {
     sockaddr_in peer{};
 #ifdef _WIN32
     int size = sizeof(peer);
-    const auto handle = static_cast<SOCKET>(m_socket);
+    const auto handle = static_cast<SOCKET>(socket);
 #else
     socklen_t size = sizeof(peer);
-    const auto handle = static_cast<int>(m_socket);
+    const auto handle = static_cast<int>(socket);
 #endif
+    if (::getpeername(handle, reinterpret_cast<sockaddr*>(&peer), &size) != 0 ||
+        peer.sin_family != AF_INET)
+        return std::nullopt;
+    return ntohl(peer.sin_addr.s_addr);
+}
+} // namespace
+
+bool TcpTransport::IsPublicPlaintext() const {
+    if (m_socket < 0)
+        return false; // nothing can be sent
     // An address that cannot be read counts as public.
-    return ::getpeername(handle, reinterpret_cast<sockaddr*>(&peer), &size) != 0 ||
-           peer.sin_family != AF_INET || !IsLocalAddress(ntohl(peer.sin_addr.s_addr));
+    const auto peer = PeerOf(m_socket);
+    return !peer || !IsLocalAddress(*peer);
+}
+
+void TcpTransport::LimitReceiveFrames(std::size_t payload_bytes) {
+    m_frame_limit = std::min(kMaxFramePayloadBytes, payload_bytes);
+}
+
+std::string TcpTransport::PeerAddress() const {
+    const auto peer = m_socket < 0 ? std::nullopt : PeerOf(m_socket);
+    if (!peer)
+        return {};
+    std::string text;
+    for (int shift = 24; shift >= 0; shift -= 8)
+        text += std::to_string(*peer >> shift & 0xFFu) + (shift ? "." : "");
+    return text;
 }
 
 // --- LockstepSession ---------------------------------------------------------------
@@ -2350,7 +2372,11 @@ bool LockstepSession::SendTicket() {
     if (!m_resume || m_transport->IsPublicPlaintext() ||
         m_transport->MaxFramePayloadBytes() < kLockstepResumeFrameBytes)
         return true;
-    m_resume->ticket = MakeSessionSecret();
+    const auto ticket = TryMakeSessionSecret();
+    // The session goes on. It only cannot be resumed after a lost connection.
+    if (!ticket)
+        return true;
+    m_resume->ticket = *ticket;
     return SendOrQueueFrame(EncodeLockstepTicket(m_resume->ticket));
 }
 
@@ -2383,6 +2409,9 @@ bool LockstepSession::Reconnect(ILockstepTransport* transport) {
     if (!m_status.suspended || !CanResume() || !transport || transport == m_resume->link ||
         transport->MaxFramePayloadBytes() < std::max(kLockstepResumeFrameBytes, m_frame_limit))
         return false;
+    const auto nonce = TryMakeSessionSecret();
+    if (!nonce)
+        return false;
     if (m_resume->link)
         m_resume->link->Close();
     m_resume->link = transport;
@@ -2390,7 +2419,7 @@ bool LockstepSession::Reconnect(ILockstepTransport* transport) {
                       .epoch = m_status.epoch,
                       .agreed_tick = m_agreed_tick,
                       .confirmed_tick = m_confirmed_peer_hash_tick,
-                      .nonce = MakeSessionSecret()};
+                      .nonce = *nonce};
     m_resume->peer.reset();
     m_resume->request_sent = m_resume->proof_sent = m_resume->peer_proven = false;
     m_status.reconnecting = true;

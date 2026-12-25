@@ -427,6 +427,49 @@ std::vector<std::pair<std::string, StaticModelTex>> RenderPipeline::install_cano
     return replaced;
 }
 
+void RenderPipeline::set_cover_surface(CoverSurface surface) {
+    if (m_started)
+        throw std::logic_error("cover surface replacement requires startup");
+    m_coverSurface = std::move(surface);
+}
+
+void RenderPipeline::install_cover_surface() {
+    if (m_coverSurface.pages.empty() || !m_foliage_pass)
+        return;
+    // As for the canopy pages: colour keeps its cut-out alpha, so BC7 or plain RGBA8.
+    const auto* device = Rhi::PassResources::current();
+    auto support = device ? Kit::TextureSupport{.bc7 = device->block_compression()}
+                          : Rhi::Gl::KitTextureSupport();
+    support.bc1 = support.bc5 = false;
+    constexpr auto kinds =
+        std::to_array({Kit::MapKind::Color, Kit::MapKind::Normal, Kit::MapKind::Orm});
+    try {
+        std::vector<std::array<StaticTexture, 3>> pages;
+        std::vector<Vec4> vectors;
+        for (const auto& page : m_coverSurface.pages) {
+            std::array<StaticTexture, 3> maps;
+            for (std::size_t map = 0; map < maps.size(); ++map) {
+                maps[map] = Kit::Transcode(page.maps[map], kinds[map], support);
+                if (maps[map].mips.empty() || maps[map].mips.front().width != m_coverSurface.side)
+                    throw std::runtime_error("cover page " + page.part + " has a bad image");
+            }
+            pages.push_back(std::move(maps));
+            // The three vectors of u_coverPage; the last one's z marks the page as bound.
+            vectors.emplace_back(page.transmittedTint, page.transmittedLight);
+            vectors.emplace_back(page.backTint, page.alphaCutoff);
+            vectors.emplace_back(
+                page.thicknessInAlpha ? 1.0f : 0.0f, page.doubleSided ? 1.0f : 0.0f, 1.0f, 0.0f);
+        }
+        const auto uploaded = m_scene_textures.upload_cover_pages(pages);
+        m_foliage_pass->set_cover_surface(uploaded.maps, std::move(vectors));
+    } catch (const std::exception& e) {
+        m_scene_textures.release_cover_pages();
+        m_foliage_pass->set_cover_surface({}, {});
+        m_coverRefusal = std::string("cover surface refused: ") + e.what();
+        LUMINUMBRA_CORE_WARN("{}", m_coverRefusal);
+    }
+}
+
 std::vector<std::string> RenderPipeline::canopy_parts() const {
     std::vector<std::string> parts;
     for (const auto& canopy : m_canopies)
@@ -603,6 +646,7 @@ bool RenderPipeline::startup(u32 screen_width,
         if (m_staticModelContentEnabled)
             register_static_model_textures(); // Tree-part bark and leaf textures.
         m_scene_textures.init_material_lut(m_material_texture_lut);
+        install_cover_surface();
         const bool requested =
             TreeImpostorsRequested(Core::ReadEnvironment("LUMIN_TREE_IMPOSTORS"));
         if (m_staticModelContentEnabled) {
@@ -5130,11 +5174,11 @@ bool RenderPipeline::apply_graphics(const luminumbra::core::ResolvedGraphics& re
     // Only reload on crossing the threshold, never during per-frame sampling.
     const auto skins = m_scene_textures.skinned_set_count();
     const auto full = Rhi::SceneTextures::pinned_bytes(m_staticModelContentEnabled, 0, skins) +
-                      m_scene_textures.model_page_bytes();
+                      m_scene_textures.model_page_bytes() + m_scene_textures.cover_page_bytes();
     const unsigned first = full >= pool.budget * 9 / 10 ? 1u : 0u;
     if (m_started && (m_treeImpostorsEnabled || m_treeAtlasPlan.first)) {
         pool.pinned = Rhi::SceneTextures::pinned_bytes(m_staticModelContentEnabled, first, skins) +
-                      m_scene_textures.model_page_bytes();
+                      m_scene_textures.model_page_bytes() + m_scene_textures.cover_page_bytes();
         try {
             refresh_tree_atlases(pool, config.shared_tree_impostors);
         } catch (const std::exception& e) {

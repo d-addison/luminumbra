@@ -108,7 +108,6 @@ test/rendering/shader_scene_render_test.cpp identity
 test/rendering/shader_scene_render_test.cpp identity
 test/rendering/shader_scene_render_test.cpp identity
 test/rendering/shader_scene_render_test.cpp identity
-test/rendering/shader_scene_render_test.cpp identity3
 test/rendering/shader_scene_render_test.cpp identity4
 test/rendering/shader_scene_render_test.cpp palette
 test/rendering/shader_scene_render_test.cpp rotation

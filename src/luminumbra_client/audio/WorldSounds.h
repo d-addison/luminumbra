@@ -258,6 +258,10 @@ struct NestHeard {
     std::size_t foragers = 0;
 };
 
+// An animal of a kind that the sound library has no call for speaks with the shared
+// "unknown" one. Without a library nothing changes.
+void UseKnownVoices(const SoundLibrary* library, std::span<AnimalHeard> animals);
+
 class ColonySounds {
 public:
     static constexpr float kRangeM = 25.0f;

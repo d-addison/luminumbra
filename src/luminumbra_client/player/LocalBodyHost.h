@@ -37,6 +37,9 @@ public:
 
     void ApplyKeyBindings(const luminumbra::core::SystemConfig& config);
     [[nodiscard]] int key(InputAction action) const;
+    // Whether a mouse button or controller button bound to `action` is held. Keys are read
+    // from the window by the verbs that use this.
+    [[nodiscard]] bool DeviceHeld(InputAction action) const;
     void ProcessKeyInput(int code, int event);
     void ApplyGamepadFrame(const Input::GamepadFrame& frame, double seconds);
     void ProcessMouseScroll(double offset);
@@ -112,6 +115,9 @@ private:
     BodyIntentHeader m_next;
     std::optional<Intent> m_sealed;
     Input::GamepadGate m_gate;
+    BodyMouseMap m_mouse = DefaultMouseButtons();
+    BodyActionSet m_mouseDown;
+    float m_lookYSign = 1.0f; // -1 while "invert look" is on
     BodyActionSet m_keysDown;
     BodyActionSet m_blockedPad;
     BodyControlSample m_pad;

@@ -25,6 +25,8 @@ namespace Luminumbra::Rendering::Rhi {
 namespace {
 constexpr auto blade_bytes = FoliageBuffers::capacity * sizeof(FoliageInstance);
 constexpr GLsizei vertices = 12;
+// Texture units that hold the cover colour, normal and surface page arrays during the draw.
+constexpr GLuint cover_first_unit = 12;
 constexpr GLbitfield mapping = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
 
 // A linked graphics program may support ordinary rendering without exporting
@@ -115,6 +117,9 @@ struct Bindings {
         int surface_pores = -1;
         int surface_dust = -1;
         int surface_moss = -1;
+        int snow_cover = -1;
+        int cover_pages = -1;
+        std::array<int, 3> cover_images{-1, -1, -1};
     } m_draw_uniforms;
 
     void cache_draw_uniforms(ProgramHandle next, GLuint program) {
@@ -167,7 +172,29 @@ struct Bindings {
             .surface_pores = glGetUniformLocation(program, "u_surfacePores"),
             .surface_dust = glGetUniformLocation(program, "u_surfaceDust"),
             .surface_moss = glGetUniformLocation(program, "u_surfaceMoss"),
+            .snow_cover = glGetUniformLocation(program, "u_snowCover"),
+            .cover_pages = glGetUniformLocation(program, "u_coverPage[0]"),
+            .cover_images = {glGetUniformLocation(program, "u_coverColor"),
+                             glGetUniformLocation(program, "u_coverNormal"),
+                             glGetUniformLocation(program, "u_coverOrm")},
         };
+    }
+
+    // Every vec4 of the page array is written, zero when no pages are drawn, so a page's enable
+    // flag never carries over from an earlier draw that used the same program.
+    void upload_cover(const FoliageDraw& draw) const {
+        constexpr std::size_t count = CoverMaps::max_pages * CoverMaps::vectors_per_page;
+        std::array<glm::vec4, count> pages{};
+        const auto given = std::min(draw.cover.pages.size(), count);
+        for (std::size_t i = 0; i < given; ++i)
+            pages[i] = draw.cover.pages[i];
+        if (m_draw_uniforms.cover_pages >= 0)
+            glUniform4fv(
+                m_draw_uniforms.cover_pages, static_cast<GLsizei>(count), glm::value_ptr(pages[0]));
+        for (std::size_t i = 0; i < m_draw_uniforms.cover_images.size(); ++i)
+            if (m_draw_uniforms.cover_images[i] >= 0)
+                glUniform1i(m_draw_uniforms.cover_images[i],
+                            static_cast<GLint>(cover_first_unit + i));
     }
 
     void upload(const FoliageDraw& draw) const {
@@ -225,6 +252,8 @@ struct Bindings {
         const glm::vec3 grid = surface ? surface->grid : glm::vec3(0);
         glUniform4fv(m_draw_uniforms.surface_history, 1, glm::value_ptr(history));
         glUniform3fv(m_draw_uniforms.surface_grid, 1, glm::value_ptr(grid));
+        glUniform1f(m_draw_uniforms.snow_cover, surface ? surface->snow_cover : 0.0f);
+        upload_cover(draw);
         if (surface) {
             const glm::vec4 profile = surface->Profile("fibre");
             glUniform4fv(m_draw_uniforms.surface_response, 1, glm::value_ptr(profile));
@@ -659,6 +688,12 @@ FoliageResult Gl::draw_foliage(const FoliageDraw& draw) {
         glDisable(GL_CULL_FACE);
     bind_program(draw.program);
     storage->bindings.upload(draw);
+    std::array<GLuint, 3> cover_names{};
+    for (std::size_t i = 0; i < cover_names.size(); ++i)
+        if (draw.cover.maps[i]) {
+            cover_names[i] = Resources::name(draw.resources, draw.cover.maps[i]);
+            glBindTextureUnit(cover_first_unit + static_cast<GLuint>(i), cover_names[i]);
+        }
     glBindVertexArray(storage->vao);
     PreserveReplayObject(ReplayObjectKind::VertexArray, storage->vao);
     glBindVertexBuffer(0, stream, 0, sizeof(FoliageInstance));
@@ -679,6 +714,9 @@ FoliageResult Gl::draw_foliage(const FoliageDraw& draw) {
                              static_cast<GLsizei>(draw.instance_limit));
     }
     glBindVertexArray(0);
+    for (std::size_t i = 0; i < cover_names.size(); ++i)
+        if (cover_names[i])
+            glBindTextureUnit(cover_first_unit + static_cast<GLuint>(i), 0);
     if (draw.cull_enabled)
         glEnable(GL_CULL_FACE);
     glDisable(GL_BLEND);

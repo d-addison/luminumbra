@@ -22,6 +22,7 @@ STARTUP_PARSERS = (
     "src/luminumbra_client/core/RuntimeScenarioConfig.cpp",
     "src/luminumbra_client/app/RenderMeasurement.h",
     "src/luminumbra_client/rendering/DiagnosticCapture.cpp",
+    "src/luminumbra_client/app/HearthCapture.cpp",
 )
 PUBLIC_HEADERS = {
     "include/luminumbra/abi/luminumbra_abi.h": "include/luminumbra/abi/luminumbra_abi.h",

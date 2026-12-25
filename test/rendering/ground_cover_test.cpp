@@ -168,6 +168,30 @@ TEST(SpeciesPlacement, TheShorterVariantListRepeatsSoEveryPartAndShapeIsUsed) {
     }
 }
 
+// A surface page rides above the seasonal ramp, so a kit without one keeps every old value.
+TEST(SpeciesPlacement, ACoverSurfacePageRidesAboveTheRampAndNoPageChangesNothing) {
+    using namespace Luminumbra::Rendering;
+    const auto atlas = Luminumbra::World::BiomeTable::Load(root / "data/common/atlas_biomes.json");
+    ASSERT_TRUE(atlas.ok());
+    const auto doc = nlohmann::json::parse(std::ifstream(palette));
+    Luminumbra::Client::App::WorldContentKit kit;
+    auto& ids = kit.speciesVariants["fern"];
+    ids = {"fern", "fern_1"};
+    const auto plain = GroundCover::Compile(doc, &atlas, 123, std::nullopt, &kit);
+    kit.coverSlots = {{"fern_1", 3}};
+    const auto paged = GroundCover::Compile(doc, &atlas, 123, std::nullopt, &kit);
+    ASSERT_EQ(plain.cards.size(), paged.cards.size());
+    std::size_t withPage = 0;
+    for (std::size_t i = 0; i < plain.cards.size(); ++i) {
+        const auto expected =
+            plain.cards[i].rampIndex + (plain.cards[i].part == "fern_1" ? 3072 : 0);
+        EXPECT_EQ(paged.cards[i].rampIndex, expected) << i;
+        withPage += paged.cards[i].rampIndex != plain.cards[i].rampIndex;
+        EXPECT_LE(plain.cards[i].rampIndex, 256.0f); // Old values keep the old range.
+    }
+    EXPECT_GT(withPage, 0u);
+}
+
 class GroundCoverTest : public FoliageRebuildTest {
 protected:
     Luminumbra::World::BiomeTable atlas =

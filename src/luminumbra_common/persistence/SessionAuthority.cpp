@@ -4,6 +4,7 @@
 
 #include "PlantPersistence.h"
 #include "WorldSaveService.h"
+#include "ai/CreatureBodyCodec.h"
 #include "ai/CreaturePersistence.h"
 
 #include <string_view>
@@ -37,11 +38,11 @@ SessionRoster::SessionRoster()
 SessionRoster::~SessionRoster() = default;
 
 std::size_t SessionRoster::MaxBytes() {
-    return luminumbra::ai::kMaxStampedCreatureBytes;
+    return luminumbra::ai::kMaxStampedCreatureBytes + luminumbra::ai::kMaxCreatureBodyTotalBytes;
 }
 
 bool SessionRoster::Load(const std::string& bytes, std::string& error) {
-    return luminumbra::ai::LoadCreatureSnapshot(bytes, *m_snapshot, error);
+    return luminumbra::ai::LoadCreatureSnapshot(bytes, *m_snapshot, error, {.bodies = true});
 }
 
 bool SessionRoster::empty() const {

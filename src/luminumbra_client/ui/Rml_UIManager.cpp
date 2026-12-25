@@ -10,6 +10,8 @@
 #include "luminumbra_common/core/CaptureContentPaths.h"
 #include "luminumbra_common/core/FramePacing.h"
 #include "rendering/passes/PassGlHelpers.h"
+#include "ui/ControlRows.h"
+#include "ui/WorldTypes.h"
 #include <GLFW/glfw3.h>
 #include <RmlUi/Core.h>
 #include <RmlUi/Core/Elements/ElementFormControl.h>
@@ -258,6 +260,7 @@ RmlUiManager::PreviewState RmlUiManager::GetWorldCreationPreviewState() const {
     st.params = CollectWorldGenParams(doc);
     st.seed = ReadFormControlValue(doc->GetElementById("world_seed"), "");
     st.worldType = ReadFormControlValue(doc->GetElementById("world_type"), "default");
+    st.wildfire = ReadFormControlValue(doc->GetElementById("world_wildfire"), "off") == "on";
 
     // Selected weather pill (defaults to clear).
     Rml::ElementList pills;
@@ -615,6 +618,7 @@ void RmlUiManager::LoadDocument(const std::string& rml_path, bool reload) {
     if (document->GetId() == "world_selection")
         StartWorldScan(document);
     BindEventListeners(document);
+    m_screenText.Apply(*document);
     document->Show();
     ApplyTheme();
     if (m_settingsSaveFailed) {
@@ -863,6 +867,7 @@ void RmlUiManager::BindWorldListeners(Rml::ElementDocument* document) {
 
     // Landscape preset chips (world_creation): clicking a chip selects it, drives the hidden
     // #world_type select that create_btn reads, and re-seeds the customize form from that preset.
+    ListWorldTypes(document);
     {
         Rml::ElementList chips;
         document->GetElementsByClassName(chips, "preset-chip");
@@ -1179,6 +1184,33 @@ void RmlUiManager::SeedWorldGenParams(Rml::ElementDocument* document,
     }
 }
 
+void RmlUiManager::ListWorldTypes(Rml::ElementDocument* document) {
+    auto* row = document->GetElementById("world_type_chips");
+    auto* select =
+        dynamic_cast<Rml::ElementFormControlSelect*>(document->GetElementById("world_type"));
+    const auto types = UI::FindWorldTypes(m_documents.ResolveFile("worlds/atlas/presets"));
+    if (!row || types.empty())
+        return; // the authored chips stay
+    while (row->GetNumChildren() > 0)
+        row->RemoveChild(row->GetChild(0));
+    if (select)
+        select->RemoveAll();
+    for (const auto& type : types) {
+        const auto label = Rml::StringUtilities::EncodeRml(type.label);
+        auto chip = document->CreateElement("span");
+        if (!chip)
+            continue;
+        chip->SetClassNames(type.id == "default" ? "preset-chip selected" : "preset-chip");
+        chip->SetAttribute("data-preset", type.id);
+        chip->SetInnerRML(label);
+        row->AppendChild(std::move(chip));
+        if (select)
+            select->Add(label, type.id);
+    }
+    if (select)
+        select->SetValue("default");
+}
+
 void RmlUiManager::PopulateUserPresets(Rml::ElementDocument* document) {
     const auto listPresets = m_actions.Find(GameUi::kListPresets);
     if (!document || !listPresets)
@@ -1379,7 +1411,7 @@ bool RmlUiManager::SetThemeId(const std::string& id) {
             value.find_first_not_of("0123456789abcdefABCDEF", 1) != std::string::npos)
             return false;
     }
-    m_fileInterface.theme = std::move(theme);
+    m_fileInterface.theme = UI::BuildAccessibleTheme(theme, m_colorVision, false);
     for (const std::string name : {"A", "B", "C"})
         m_context->ActivateTheme(name, name == CurrentTheme().id);
     if (ImGui::GetCurrentContext())
@@ -1391,6 +1423,22 @@ bool RmlUiManager::SetThemeId(const std::string& id) {
             doc->ReloadStyleSheet();
     }
     return true;
+}
+
+void RmlUiManager::SetColorVision(const std::string& id) {
+    if (!UI::ParseColorVisionPalette(id, m_colorVision))
+        m_colorVision = UI::ColorVisionPalette::Default;
+    // The current theme is rebuilt from its file with the new colours.
+    (void)SetThemeId(CurrentTheme().id);
+}
+
+void RmlUiManager::SetLanguage(const std::string& tag) {
+    m_screenText.SetLanguage(m_documents.ResolveFile("data/locales"), tag);
+    for (int i = 0; m_context && i < m_context->GetNumDocuments(); ++i) {
+        auto* document = m_context->GetDocument(i);
+        if (document && !document->GetId().starts_with("rmlui-debug"))
+            m_screenText.Apply(*document);
+    }
 }
 
 void RmlUiManager::ApplyTheme() {
@@ -1442,10 +1490,12 @@ void RmlUiManager::GenerateSettings(Rml::ElementDocument* document) {
             html += "<select class=\"form-control\" id=\"" + p.id + "\">";
             const auto choices =
                 p.choices.empty() ? std::vector<std::string>{"on", "off"} : p.choices;
-            for (const auto& option : choices) {
-                const auto escaped = Rml::StringUtilities::EncodeRml(option);
-                html += "<option value=\"" + escaped + "\">" +
-                        (option.empty() ? "Default" : escaped) + "</option>";
+            for (std::size_t i = 0; i < choices.size(); ++i) {
+                const auto& option = choices[i];
+                const auto& shown = i < p.choice_labels.size() ? p.choice_labels[i] : option;
+                html += "<option value=\"" + Rml::StringUtilities::EncodeRml(option) + "\">" +
+                        (shown.empty() ? "Default" : Rml::StringUtilities::EncodeRml(shown)) +
+                        "</option>";
             }
             html += "</select>";
         } else {
@@ -1468,6 +1518,8 @@ void RmlUiManager::GenerateSettings(Rml::ElementDocument* document) {
         if (auto* fields = document->GetElementById("fields_" + page))
             fields->SetInnerRML(rows[page]);
     }
+    if (auto* rows_host = document->GetElementById("keybind_rows"))
+        rows_host->SetInnerRML(UI::ControlRowsRml());
     document->GetElementById("settings_tabs")->SetInnerRML(tabs);
     const auto select = [document, pages, displayName](const std::string& selected) {
         for (const auto& page : pages) {
@@ -1643,8 +1695,9 @@ void RmlUiManager::PopulateSettingsForm(Rml::ElementDocument* document) {
             if (auto* chip = document->GetElementById("kb_" + action)) {
                 const std::string label = b.GetKeybind(action);
                 if (!label.empty())
-                    chip->SetInnerRML(label);
+                    chip->SetInnerRML(Rml::StringUtilities::EncodeRml(label));
             }
+            ShowPadBinding(document, action);
         }
     }
     if (b.GetKeybindStatus) {
@@ -2093,16 +2146,27 @@ void RmlUiManager::BindSettingsListeners(Rml::ElementDocument* document) {
                     r = r->GetParentNode();
                 if (!r)
                     return;
+                const bool pad = !ev.GetTargetElement()
+                                      ->GetAttribute<Rml::String>("data-pad-action", "")
+                                      .empty();
                 const std::string action = r->GetAttribute<Rml::String>("data-action", "");
                 Rml::ElementList all;
                 document->GetElementsByClassName(all, "keybind-rebind");
                 for (Rml::Element* x : all)
                     x->SetClass("selected", false);
                 r->SetClass("selected", true);
-                if (auto* chip = document->GetElementById("kb_" + action))
-                    chip->SetInnerRML("press a key");
-                if (m_settingsBridge.BeginRebind)
-                    m_settingsBridge.BeginRebind(action);
+                if (auto* chip = document->GetElementById((pad ? "pad_" : "kb_") + action))
+                    chip->SetInnerRML(pad ? "press a button" : "press a key");
+                if (auto* status = document->GetElementById("keybind_status"))
+                    status->SetInnerRML(
+                        pad ? "Press a controller button, or hold a bumper and press one. "
+                              "Delete removes it, Escape cancels."
+                            : "Press a key or a mouse button. Delete removes the mouse button, "
+                              "Escape cancels.");
+                const auto& begin =
+                    pad ? m_settingsBridge.BeginPadRebind : m_settingsBridge.BeginRebind;
+                if (begin)
+                    begin(action);
             }));
     }
 }
@@ -2121,6 +2185,13 @@ void RmlUiManager::DrawDeveloperDebuggerContents() {
     ImGui::TextWrapped("The RmlUi inspector renders in its own context. Close the console and "
                        "other developer panels to interact with it. Escape closes this adapter.");
 }
+void RmlUiManager::ShowPadBinding(Rml::ElementDocument* document, const std::string& action) {
+    if (!m_settingsBridge.GetPadBinding)
+        return;
+    if (auto* chip = document->GetElementById("pad_" + action))
+        chip->SetInnerRML(Rml::StringUtilities::EncodeRml(m_settingsBridge.GetPadBinding(action)));
+}
+
 void RmlUiManager::RefreshDeveloperSettings() {
     if (!m_context)
         return;
@@ -2137,6 +2208,7 @@ void RmlUiManager::RefreshDeveloperSettings() {
                 if (auto* chip = document->GetElementById("kb_" + action))
                     chip->SetInnerRML(
                         Rml::StringUtilities::EncodeRml(m_settingsBridge.GetKeybind(action)));
+                ShowPadBinding(document, action);
             }
         }
         if (auto* status = document->GetElementById("keybind_status")) {

@@ -56,6 +56,8 @@ enum class StampKind : std::uint8_t {
     Repair,
     Scorch,
     Splatter,
+    Bootprint,
+    Pawprint,
     Count
 };
 

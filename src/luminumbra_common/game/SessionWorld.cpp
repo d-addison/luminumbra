@@ -3,6 +3,7 @@
 #include "../ai/BodyWish.h"
 #include "../core/IntegerPrimitives.h"
 #include "../core/Log.h"
+#include "../net/SessionProof.h"
 #include "../persistence/WorldPersistenceRoundtrip.h"
 #include "../persistence/WorldSaveService.h"
 #include "../systems/PhysicsSystem.h"
@@ -233,6 +234,7 @@ bool SessionPlayers::Change(GameSession& session,
 bool SessionPlayers::Apply(GameSession& session,
                            std::vector<World::PlayerAvatar>& avatars,
                            const Net::SessionTickRecord& record) {
+    m_actions.Begin();
     if (record.tick != session.GetSimulationTickCount() + 1 ||
         (!record.events.empty() && !Change(session, avatars, record)))
         return false;
@@ -268,6 +270,7 @@ bool SessionPlayers::Apply(GameSession& session,
         }
         (void)AdmitSessionInput(session, entry->body, record.tick, bytes);
     }
+    m_actions.Step(session, record.tick);
     return true;
 }
 
@@ -329,13 +332,13 @@ bool FindSessionSpawn(GameSession& session,
         };
         if (blocked(0.0f) || blocked(kClearance))
             continue;
-        const auto near = [&](const Vec3& other) {
+        const auto is_near = [&](const Vec3& other) {
             const float dx = other.x - avatar.position.x;
             const float dz = other.z - avatar.position.z;
             return dx * dx + dz * dz < 1.0f;
         };
-        if (std::ranges::any_of(avatars, near, &World::PlayerAvatar::position) ||
-            std::ranges::any_of(taken, near))
+        if (std::ranges::any_of(avatars, is_near, &World::PlayerAvatar::position) ||
+            std::ranges::any_of(taken, is_near))
             continue;
         const Vec3 eye = avatar.position + Vec3(0.0f, kLift + kStandingEye, 0.0f);
         if (!session.ProbeBodySpawn(eye, refused))
@@ -374,7 +377,9 @@ WorldSessionHost::WorldSessionHost(GameSession& session,
                       m_taken.push_back(spawn.anchor);
                       bytes = World::EncodeSessionSpawn(spawn);
                       return true;
-                  }}) {}
+                  }}) {
+    const Net::SecretWiper wiper(secret);
+}
 
 void WorldSessionHost::Move(std::size_t avatar, float x, float z) {
     if (!m_players.roster().Find(avatar + 1))
