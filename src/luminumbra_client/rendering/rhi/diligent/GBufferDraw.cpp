@@ -36,6 +36,7 @@ bool is_model_array(const ImageStore::Image* image, bool color) {
         return false;
     const auto format = image->texture->GetDesc().Format;
     return format == TEX_FORMAT_RGBA8_UNORM || format == TEX_FORMAT_BC7_UNORM ||
+           (!color && format == TEX_FORMAT_BC5_UNORM) ||
            (color &&
             (format == TEX_FORMAT_RGBA8_UNORM_SRGB || format == TEX_FORMAT_BC7_UNORM_SRGB));
 }
@@ -364,6 +365,16 @@ bool FullscreenDevice::plan_skinned(const SkinnedDraw& draw, Program& program, S
     Views views;
     if (!gbuffer_step(draw.pipeline.stage, step) || !gbuffer_views(draw.pipeline, program, views))
         return false;
+    if (draw.maps[0]) {
+        constexpr auto names =
+            std::to_array<const char*>({"u_skinnedTextures", "u_staticNormals", "u_staticSurface"});
+        for (std::size_t map = 0; map < names.size(); ++map) {
+            const auto* image = images_.find(draw.maps[map] ? draw.maps[map] : draw.maps[0]);
+            if (!is_model_array(image, map == 0 || !draw.maps[map]))
+                return refuse("a texture of the moving model is not registered");
+            give(program, views, names[map], image->view);
+        }
+    }
     const auto palette = std::as_bytes(draw.matrices);
     set_uniform(program.handle, "model", draw.model);
     set_uniform(program.handle, "u_materialId", draw.material);

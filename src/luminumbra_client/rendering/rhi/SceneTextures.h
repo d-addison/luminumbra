@@ -1,14 +1,17 @@
 #pragma once
 
 #include "../RenderResourceHandles.h"
+#include "SkinnedPageStore.h"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <future>
 #include <glm/glm.hpp>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace Luminumbra::Rendering {
@@ -32,7 +35,8 @@ public:
     static constexpr int kStaticModelTextureMips = 10; // down to 1x1
 
     explicit SceneTextures(RenderResourceRegistry& registry)
-        : m_render_registry(registry) {}
+        : m_render_registry(registry)
+        , m_skinned_pages(registry) {}
     ~SceneTextures();
     SceneTextures(const SceneTextures&) = delete;
     SceneTextures& operator=(const SceneTextures&) = delete;
@@ -73,9 +77,25 @@ public:
     struct SkinnedTextureFiles {
         std::filesystem::path albedo;
         std::filesystem::path normal;
+        std::filesystem::path surface; // Occlusion, roughness and metal.
     };
-    // Set i fills layers 2i and 2i + 1. False if any file did not load.
+    // Plates of 256 pixels share one array. A set with any other size, a .ktx2 file or a surface
+    // map gets a page of its own. An empty path means that the model has no such map. A file that
+    // cannot be used is reported, turns its model into a magenta checker, and makes this false.
     bool load_skinned_texture_sets(const std::vector<SkinnedTextureFiles>& sets);
+    // One text for each set that cannot be used.
+    const std::vector<std::string>& skinned_errors() const {
+        return m_skinned_errors;
+    }
+    // The base colour layer of a set in the shared array, with its normals in the next one.
+    // Negative for a set with its own page.
+    int skinned_set_layer(u32 set) const;
+    SkinnedPageStore& skinned_pages() {
+        return m_skinned_pages;
+    }
+    const SkinnedPageStore& skinned_pages() const {
+        return m_skinned_pages;
+    }
 
     bool load_static_model_texture_set(const std::filesystem::path& albedo_path,
                                        const std::filesystem::path& normal_path,
@@ -133,7 +153,7 @@ public:
     }
 
     void populate_lighting(RenderContext& ctx) const;
-    void populate_gbuffer(RenderContext& ctx) const;
+    void populate_gbuffer(RenderContext& ctx);
     TextureHandle material_lut() const;
     TextureHandle model_albedo() const;
     TextureHandle model_normal() const;
@@ -178,7 +198,16 @@ public:
 private:
     static constexpr int kSkinnedTextureResolution = 256;
     bool upload_skinned_texture(const std::filesystem::path& path, int layer);
+    bool write_skinned_layer(const unsigned char* texels, int layer);
     void finish_skinned_textures();
+    static StaticTexture read_skinned_plate(const std::filesystem::path& path, bool color);
+    static std::array<std::future<StaticTexture>, 3>
+    read_skinned_maps(const SkinnedTextureFiles& files);
+    static SkinnedPageStore::Maps
+    finish_skinned_maps(const SkinnedTextureFiles& files,
+                        std::array<std::future<StaticTexture>, 3>& pending,
+                        bool shared,
+                        std::string& error);
     static constexpr int kStaticModelTextureLayers = 4;
     static constexpr float kEmissiveLutScale = 8.0f;
 
@@ -231,6 +260,9 @@ private:
     u32 m_materialLUT = 0;
     u32 m_skinnedTextureArray = 0;
     u32 m_skinned_sets = 0; // Set with the array, on either backend.
+    SkinnedPageStore m_skinned_pages;
+    std::vector<int> m_skinned_layers; // For each set, or empty before any were loaded.
+    std::vector<std::string> m_skinned_errors;
     u32 m_staticModelTextureArray = 0;
     u32 m_staticModelNormalArray = 0;
     u32 m_staticModelSurfaceArray = 0;

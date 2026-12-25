@@ -208,6 +208,8 @@ set(CLIENT_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/FrameStages.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/SceneStorage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/SceneTextures.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/SkinnedPageStore.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/SkinnedTextures.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DiagnosticStorage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DiagnosticTargets.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/WaterDraw.cpp

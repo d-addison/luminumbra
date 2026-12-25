@@ -107,6 +107,10 @@ public:
                std::uint32_t level,
                std::uint32_t layer,
                std::span<const std::byte> texels) override;
+    bool write_rows(TextureHandle image,
+                    std::uint32_t level,
+                    std::uint32_t first,
+                    std::span<const std::byte> texels) override;
     bool fill_levels(TextureHandle image) override;
     bool read(TextureHandle image, std::uint32_t level, std::span<std::byte> texels) override;
     bool read(const PixelRead& read) override;

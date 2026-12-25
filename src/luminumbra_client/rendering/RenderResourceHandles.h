@@ -99,8 +99,14 @@ enum class StorageFormat : u8 {
     Depth32F,
     Depth24Stencil8,
     BC7Unorm,
-    RGBA32UI // Per-pixel identities. Sampled without filtering.
+    BC5Unorm, // Two channels, for normal maps. The shader rebuilds the third.
+    RGBA32UI  // Per-pixel identities. Sampled without filtering.
 };
+
+// Sixteen bytes for four by four texels.
+constexpr bool block_compressed(StorageFormat format) {
+    return format == StorageFormat::BC7Unorm || format == StorageFormat::BC5Unorm;
+}
 
 enum class SamplerFilter : u8 {
     Default,

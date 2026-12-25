@@ -320,7 +320,8 @@ stand-ins and the own view has no body.
   "scale": 1.0,
   "roles": {
     "player":  { "kit": "dipsnout_player.body_rig.manifest.json",
-                 "albedo": "player_albedo.ltex", "normal": "player_normal.ltex",
+                 "albedo": "player_albedo.ktx2", "normal": "player_normal.ktx2",
+                 "orm": "player_orm.ktx2",
                  "head_hidden": [{"first": 4200, "count": 900}, {"first": 1800, "count": 300}],
                  "hand": "grip_r" },
     "visitor": { "kit": "dipsnout_npc.body_rig.manifest.json" }
@@ -330,8 +331,8 @@ stand-ins and the own view has no body.
 
 - A role is `player`, `visitor` or `villager`. A missing role uses the next one
   (visitor: visitor, player, villager). `kit` is the manifest of a published
-  body kit; textures are 256 x 256 RGBA `.ltex` (albedo and normal; a roughness-occlusion-
-  metal map is not read). All paths stay inside the pack.
+  body kit; `albedo`, `normal` and `orm` are textures as described under
+  [Textures of moving models](#textures-of-moving-models). All paths stay inside the pack.
 - The kit needs an `idle` clip. It picks `walk`, `run`, `crouch`,
   `crouch_walk`, `crawl`, `grip` and `wall_pull` by speed and stance, and a
   missing clip falls back to the nearest one (crawl to crouch walk to walk to
@@ -341,6 +342,50 @@ stand-ins and the own view has no body.
   the full detail first. `hand` is the kit socket that carries the held item.
 - The manifest of an installed pack is its own digest; the files it lists are
   still checked. A pack that cannot be used is reported at start and skipped.
+
+## Textures of moving models
+
+People, animals and the player's own body use the same three textures: `albedo` (sRGB),
+`normal` (OpenGL, +Y up) and an optional `orm` (red occlusion, green roughness, blue metal).
+
+| Rule | Limit |
+|---|---|
+| Shape | Square, the side a power of two from 4 to 4096 pixels |
+| Mip levels | All of them, down to 1 x 1 |
+| File | `.ktx2` (recommended), or `.ltex` version 1 with four channels |
+| Set | `normal` and `orm` need an `albedo`; each may have its own size |
+
+Make the files with the asset processor, which adds the mip levels:
+
+```
+asset_processor --encode-ktx2 color  base.png   name_albedo.ktx2
+asset_processor --encode-ktx2 normal normal.png name_normal.ktx2
+asset_processor --encode-ktx2 orm    orm.png    name_orm.ktx2
+```
+
+A `.ktx2` stays compressed on the graphics card (BC7, and BC5 for normals), at one byte per
+pixel. A `.ltex` takes four. An `.ltex` of 256 x 256 may have a single mip level; sets of only
+such plates share one array, as the shipped animals do.
+
+The file always holds the largest size. The game loads the mip levels it needs:
+
+| Graphics preset | Largest side | Memory for all moving models |
+|---|---|---|
+| Low | 512 | 32 MiB |
+| Medium | 1024 | 64 MiB |
+| High | 2048 | 192 MiB |
+| Ultra | 4096 | 384 MiB |
+
+The memory is also never more than a quarter of the texture pool. Within the limit a model
+gets about two texels for each pixel of its height on screen, so a distant or small one holds
+a small copy. Every model keeps a copy of 128 pixels from the start and shows it until a
+larger one is complete; larger copies arrive at 2 MiB per frame at most. When the models on
+screen want more than the budget, the one with the most texels per pixel is halved first,
+until all fit. A model that has not been seen for 300 frames gives its large copy back.
+
+A texture that cannot be used is an error in the log with the file and the reason, and the
+model is drawn with a magenta and black checker. It is never replaced by a plain colour.
+`tools/check_model_pack.py` finds the same problems before delivery.
 
 ## Animal models installed on a machine
 
@@ -354,8 +399,8 @@ so does one whose files cannot be loaded (that is reported at start).
 ```json
 "own": {
   "mesh": "cairnpicker.lmesh", "idle_clip": "cairnpicker.idle.lanim",
-  "walk_clip": "cairnpicker.walk.lanim", "albedo": "cairnpicker_albedo.ltex",
-  "normal": "cairnpicker_normal.ltex", "gait": "cairnpicker.gait.json",
+  "walk_clip": "cairnpicker.walk.lanim", "albedo": "cairnpicker_albedo.ktx2",
+  "normal": "cairnpicker_normal.ktx2", "gait": "cairnpicker.gait.json",
   "clips": { "unfold": "cairnpicker.unfold.lanim", "take_off": "cairnpicker.take_off.lanim",
              "fly": "cairnpicker.fly.lanim", "glide": "cairnpicker.glide.lanim",
              "land": "cairnpicker.land.lanim", "fold": "cairnpicker.fold.lanim" },
@@ -395,11 +440,11 @@ pictures.
 
 - **File set**, per role (`player`, `visitor`; `villager` falls back to them): the compiled
   body kit (`<name>.lmesh`, `<name>.body_rig.json`, one `<name>.<clip>.lanim` per clip and
-  `<name>.body_rig.manifest.json` that lists them all with sha256 and size), the albedo and
-  normal `.ltex`, and the pack's `character.json` as above. A GLB and its
+  `<name>.body_rig.manifest.json` that lists them all with sha256 and size), the albedo,
+  normal and orm textures, and the pack's `character.json` as above. A GLB and its
   `body_rig_source.json` are the source, not the delivery: the game reads only the compiled kit.
-- **Texture format**: `.ltex` version 1, 256 x 256, four channels. Larger textures are
-  refused and the body is drawn flat.
+- **Textures**: as under [Textures of moving models](#textures-of-moving-models), up to
+  4096 x 4096.
 - **Clips**, by file name `<mesh stem>.<clip>.lanim`: `idle`, `walk`, `run` and `stance`
   are required by the kit loader. `crouch`, `crouch_walk`, `crawl`, `grip` and `wall_pull`
   are chosen by speed and stance and each falls back to the nearest one when missing
@@ -445,10 +490,10 @@ pictures.
 ### Animals
 
 - **File set**, in `game-assets/creatures/<species>/`: the mesh `.lmesh`, `idle` and `walk`
-  clips, albedo and normal `.ltex`, a `<species>.gait.json` (schema
+  clips, albedo and normal textures and an optional `orm`, a `<species>.gait.json` (schema
   `luminumbra.creature_visual.v1`, with the species under `species`), and an `own` entry for
-  `presentation.json` that names them. The GLB, the roughness-occlusion-metal texture and the
-  review pictures are not part of the delivery.
+  `presentation.json` that names them. The GLB and the review pictures are not
+  part of the delivery.
 - **Clips**: `idle` and `walk` always. A flyer adds `unfold`, `take_off`, `fly`, `glide`, `land`
   and `fold`, named in the `own.clips` object; any of them can be left out (see above).
 - **Facing**: +Z forward, +Y up, feet at y = 0. The species' size comes from the model; the

@@ -289,6 +289,14 @@ bool PassStorage::write(TextureHandle image,
            images_.upload_layer(image, level, layer, texels);
 }
 
+bool PassStorage::write_rows(TextureHandle image,
+                             std::uint32_t level,
+                             std::uint32_t first,
+                             std::span<const std::byte> texels) {
+    return made(image) && device_.loss().empty() &&
+           images_.upload_rows(image, level, first, texels);
+}
+
 bool PassStorage::fill_levels(TextureHandle image) {
     return made(image) && device_.loss().empty() && images_.fill_levels(image);
 }

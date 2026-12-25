@@ -116,6 +116,7 @@ bool model_array(GLuint name, bool albedo) {
     GLint format = 0;
     glGetTextureLevelParameteriv(name, 0, GL_TEXTURE_INTERNAL_FORMAT, &format);
     return format == GL_RGBA8 || format == GL_COMPRESSED_RGBA_BPTC_UNORM ||
+           (!albedo && format == GL_COMPRESSED_RG_RGTC2) ||
            (albedo && (format == GL_SRGB8_ALPHA8 || format == GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM));
 }
 
@@ -496,6 +497,22 @@ bool Gl::draw_skinned(const SkinnedDraw& draw) {
     if (static_cast<GLuint>(bound) != fbo ||
         static_cast<GLuint>(active) != program_name(pipeline.program))
         return false;
+
+    const auto image = [&](TextureHandle handle) {
+        return Resources::sampled_name(stage.resources, handle, ViewDimension::Array2D);
+    };
+    const auto shared = stage.samples.skin ? stage.samples.skin : stage.samples.terrain;
+    const auto albedo = image(draw.maps[0] ? draw.maps[0] : shared);
+    if (draw.maps[0]) {
+        if (!model_array(albedo, true) ||
+            (draw.maps[1] && !model_array(image(draw.maps[1]), false)) ||
+            (draw.maps[2] && !model_array(image(draw.maps[2]), false)))
+            return false;
+        glBindTextureUnit(5, draw.maps[1] ? image(draw.maps[1]) : albedo);
+        glBindTextureUnit(6, draw.maps[2] ? image(draw.maps[2]) : albedo);
+    }
+    if (albedo) // The draw before may have used a page.
+        glBindTextureUnit(3, albedo);
 
     const auto bytes = static_cast<GLsizeiptr>(draw.matrices.size_bytes());
     const auto capacity = buffer_size(storage->name);

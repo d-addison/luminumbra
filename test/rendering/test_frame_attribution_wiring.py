@@ -6763,7 +6763,7 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         self.assertEqual(fingerprint(without_guard(self.lighting, "LUMIN_DIAG_CONTRIBUTIONS")),
                          0xe3a7e780d081650d)
         self.assertEqual(fingerprint(without_guard(self.fragment, "LUMIN_DIAG_SURFACE")),
-                         0x37883d9993af396c)
+                         0x02086ab06489ebcd)
 
     def test_ground_contact_runs_on_solid_props_only(self):
         pipeline = read(ROOT / "src/luminumbra_client/rendering/RenderPipeline.cpp")

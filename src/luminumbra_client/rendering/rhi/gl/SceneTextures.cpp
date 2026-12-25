@@ -429,46 +429,35 @@ void SceneTextures::finish_skinned_textures() {
         device->fill_levels(m_device.skinned);
         return;
     }
+    glBindTexture(GL_TEXTURE_2D_ARRAY, m_skinnedTextureArray);
     glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
     glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
 }
 
-// On OpenGL the array must be bound. The caller rebuilds the mips once for all layers.
+// The caller rebuilds the mips once for all layers.
 bool SceneTextures::upload_skinned_texture(const std::filesystem::path& path, int layer) {
     constexpr int res = kSkinnedTextureResolution;
     LtexCpuImage img;
     if (!load_ltex_cpu_image(path, img) || img.width != static_cast<uint32_t>(res) ||
         img.height != static_cast<uint32_t>(res) || img.channels != 4u) {
-        LUMINUMBRA_CORE_WARN("Skinned texture set: failed to load '{}', keeping flat fallback.",
-                             path.string());
+        LUMINUMBRA_CORE_ERROR("Skinned texture '{}' is not a {}x{} RGBA .ltex; the model keeps the "
+                              "texture that it had.",
+                              path.string(),
+                              res,
+                              res);
         return false;
     }
-    if (auto* device = PassResources::owner(m_device.skinned))
-        return device->write(
-            m_device.skinned, 0, static_cast<u32>(layer), texels(img.bytes.data(), res));
-    upload_layer(layer, 0, res, img.bytes.data());
-    return true;
+    return write_skinned_layer(img.bytes.data(), layer);
 }
 
-bool SceneTextures::load_skinned_texture_sets(const std::vector<SkinnedTextureFiles>& sets) {
-    if (sets.empty())
-        return false;
-    init_skinned_texture_array(static_cast<int>(sets.size()));
-    if (!m_skinnedTextureArray && !m_device.skinned)
-        return false;
-    std::optional<Gl::TextureUnpack> unpack;
-    if (!m_device.skinned) {
-        unpack.emplace();
-        glBindTexture(GL_TEXTURE_2D_ARRAY, m_skinnedTextureArray);
-    }
-    bool loaded = true;
-    int layer = 0;
-    for (const auto& set : sets) {
-        loaded &= upload_skinned_texture(set.albedo, layer++);
-        loaded &= upload_skinned_texture(set.normal, layer++);
-    }
-    finish_skinned_textures();
-    return loaded;
+bool SceneTextures::write_skinned_layer(const unsigned char* bytes, int layer) {
+    constexpr int res = kSkinnedTextureResolution;
+    if (auto* device = PassResources::owner(m_device.skinned))
+        return device->write(m_device.skinned, 0, static_cast<u32>(layer), texels(bytes, res));
+    const Gl::TextureUnpack unpack;
+    glBindTexture(GL_TEXTURE_2D_ARRAY, m_skinnedTextureArray);
+    upload_layer(layer, 0, res, bytes);
+    return true;
 }
 
 bool SceneTextures::load_skinned_texture_set(const std::filesystem::path& albedo_path,
@@ -1197,8 +1186,9 @@ TextureHandle SceneTextures::model_surface() const {
                                          ViewDimension::Array2D);
 }
 
-void SceneTextures::populate_gbuffer(RenderContext& ctx) const {
+void SceneTextures::populate_gbuffer(RenderContext& ctx) {
     ctx.registry = &m_render_registry;
+    ctx.scene_textures = this;
     ctx.terrain_roughness_valid = m_terrainRoughnessValid;
     ctx.skinned_albedo_layer = skinned_albedo_layer();
     ctx.skinned_normal_layer = skinned_normal_layer();
@@ -1356,6 +1346,8 @@ void SceneTextures::bind_ground_patch() const {
 }
 
 void SceneTextures::destroy() {
+    m_skinned_pages.clear();
+    m_skinned_layers.clear();
     release_model_pages();
     release_cover_pages();
     if (m_groundPatch != 0)

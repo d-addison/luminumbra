@@ -131,13 +131,16 @@ bool ParseCharacterPack(std::string_view text,
             auto& files = parsed.roles[static_cast<std::size_t>(role)];
             const std::string where = "roles." + name;
             for (const auto& [field, ignored] : entry.items()) {
-                if (field != "kit" && field != "albedo" && field != "normal" &&
+                if (field != "kit" && field != "albedo" && field != "normal" && field != "orm" &&
                     field != "head_hidden" && field != "hand")
                     errors.push_back("unknown field " + where + "." + field);
             }
             ReadPath(entry, "kit", where, files.kit, errors);
             ReadPath(entry, "albedo", where, files.albedo, errors);
             ReadPath(entry, "normal", where, files.normal, errors);
+            ReadPath(entry, "orm", where, files.orm, errors);
+            if (files.albedo.empty() && !(files.normal.empty() && files.orm.empty()))
+                errors.push_back(where + " names a normal or orm map but no albedo");
             ReadHeadHidden(entry, where, files.head_hidden, errors);
             if (entry.contains("hand")) {
                 const auto& hand = entry.at("hand");

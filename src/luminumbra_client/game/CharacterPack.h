@@ -43,9 +43,11 @@ inline constexpr std::size_t kMaxDetailLevels = 8;
 inline constexpr std::string_view kDefaultHandSocket = "grip_r";
 
 struct CharacterRoleFiles {
-    std::string kit;    // the *.body_rig.manifest.json of the published kit; empty: no entry
-    std::string albedo; // 256 x 256 .ltex, optional
-    std::string normal; // 256 x 256 .ltex, optional
+    std::string kit; // the *.body_rig.manifest.json of the published kit; empty: no entry
+    // Square .ktx2 or .ltex files, optional. The other two need an albedo.
+    std::string albedo;
+    std::string normal;
+    std::string orm; // occlusion, roughness and metal
     // The triangles of the head that the player's own view hides, one range for each detail
     // level of the mesh, the full detail first. Empty: nothing is hidden.
     std::vector<IndexRange> head_hidden;

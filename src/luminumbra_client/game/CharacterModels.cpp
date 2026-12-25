@@ -264,12 +264,10 @@ bool CharacterModels::LoadPack(const fs::path& directory,
                 throw std::invalid_argument(std::string(RoleName(role)) + " has no idle clip");
             const TextureFiles files_here{
                 files.albedo.empty() ? fs::path{} : directory / files.albedo,
-                files.normal.empty() ? fs::path{} : directory / files.normal};
-            std::size_t texture = 0;
-            for (; texture < textures.size(); ++texture)
-                if (textures[texture].albedo == files_here.albedo &&
-                    textures[texture].normal == files_here.normal)
-                    break;
+                files.normal.empty() ? fs::path{} : directory / files.normal,
+                files.orm.empty() ? fs::path{} : directory / files.orm};
+            const auto texture = static_cast<std::size_t>(std::ranges::find(textures, files_here) -
+                                                          textures.begin());
             if (texture == textures.size())
                 textures.push_back(files_here);
             made.push_back({pack.race, role, std::move(figure), texture});

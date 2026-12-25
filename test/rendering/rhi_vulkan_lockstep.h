@@ -1119,6 +1119,9 @@ private:
         if (const auto history = Resources::palette_history(command.pipeline.stage.resources)) {
             EXPECT_TRUE(draws->bind_palette_history(buffer_bytes(history, 0)));
         }
+        for (const auto image : command.maps)
+            if (image)
+                mirror_image(image, "Lockstep model page");
         ++skinned_;
         return compare_gbuffer(
             written, label, [&](auto& encoder) { return encoder.draw_skinned(command); });

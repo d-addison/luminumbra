@@ -95,7 +95,8 @@ private:
 
 WildlifeModel ReadModel(Reader& read, const std::string& id, const Json& row) {
     const std::string where = "model '" + id + "'";
-    if (!read.Object(row, where, {"mesh", "idle_clip", "walk_clip", "albedo", "normal", "gait"}))
+    if (!read.Object(
+            row, where, {"mesh", "idle_clip", "walk_clip", "albedo", "normal", "orm", "gait"}))
         return {};
     return {id,
             read.Path(row, where, "mesh"),
@@ -103,6 +104,7 @@ WildlifeModel ReadModel(Reader& read, const std::string& id, const Json& row) {
             read.Path(row, where, "walk_clip"),
             read.Path(row, where, "albedo"),
             read.Path(row, where, "normal"),
+            row.contains("orm") ? read.Path(row, where, "orm") : std::string(),
             read.Path(row, where, "gait")};
 }
 
@@ -115,6 +117,7 @@ WildlifeOwn ReadOwn(Reader& read, const std::string& where, const Json& row) {
                       "walk_clip",
                       "albedo",
                       "normal",
+                      "orm",
                       "gait",
                       "clips",
                       "scale",
@@ -126,6 +129,8 @@ WildlifeOwn ReadOwn(Reader& read, const std::string& where, const Json& row) {
     own.walk_clip = read.Name(row, where, "walk_clip");
     own.albedo = read.Name(row, where, "albedo");
     own.normal = read.Name(row, where, "normal");
+    if (row.contains("orm"))
+        own.orm = read.Name(row, where, "orm");
     own.gait = read.Name(row, where, "gait");
     if (row.contains("scale"))
         own.scale = read.Vector(row, where, "scale", 0.05f, 10.0f);
@@ -429,6 +434,8 @@ void InstallOwnModels(const std::filesystem::path& root,
         model.walk_clip = path(own.walk_clip);
         model.albedo = path(own.albedo);
         model.normal = path(own.normal);
+        if (!own.orm.empty())
+            model.orm = path(own.orm); // The renderer reports a missing one.
         model.gait = path(own.gait);
         for (const auto& [name, file] : own.clips) {
             if (there(file))

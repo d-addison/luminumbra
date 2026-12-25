@@ -32,8 +32,9 @@ class SHIELD_WorldSystem;
 namespace Luminumbra::Rendering {
 
 namespace Rhi {
+class SceneTextures;
 struct GBufferSamples;
-}
+} // namespace Rhi
 class Camera;
 class RenderView;
 
@@ -151,6 +152,8 @@ struct RenderContext {
     Rhi::TextureHandle skinned_textures{};  // <- m_skinnedTextureArray
     int skinned_albedo_layer = 0;           // <- m_skinnedAlbedoLayer
     int skinned_normal_layer = 0;           // <- m_skinnedNormalLayer
+    // Which image each texture set of a moving model uses. Null in scenes without sets.
+    Rhi::SceneTextures* scene_textures = nullptr;
 
     // Group G — aether field (Lighting).
     Rhi::TextureHandle aether_field{}; // <- m_aetherFieldTexture
