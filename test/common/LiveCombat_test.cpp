@@ -9,6 +9,7 @@
 #include "luminumbra_common/game/LiveCombat.h"
 #include "luminumbra_common/game/RuntimeCheckpoint.h"
 #include "luminumbra_common/game/SessionInput.h"
+#include "luminumbra_common/game/ThrownItems.h"
 #include "luminumbra_common/world/SessionAction.h"
 
 #include <gtest/gtest.h>
@@ -179,6 +180,11 @@ TEST_F(LiveCombatTest, AChargedThrowLandsAwayFromThePlayer) {
     ASSERT_TRUE(Tick({}, {{1, Input(1, Hand(body::HandVerb::Release, charge))}}));
     ASSERT_TRUE(Wait(3));
     EXPECT_FALSE(Hands(1).object.valid());
+    ASSERT_TRUE(session->Thrown()->Flies(id)) << "it is on its way, not there at once";
+    EXPECT_EQ(session->GetGroundObjects().find(id), nullptr);
+    for (int i = 0; i < 300 && session->Thrown()->Flies(id); ++i)
+        ASSERT_TRUE(Tick());
+    ASSERT_EQ(session->Thrown()->landed().size(), 1u);
     const auto* thrown = session->GetGroundObjects().find(id);
     ASSERT_NE(thrown, nullptr);
     EXPECT_GT(thrown->z_mm, State(1).position_mm[2] + 1000);
@@ -271,5 +277,42 @@ TEST_F(LiveCombatTest, AJoiningWorldContinuesWithTheSameHands) {
         ASSERT_NO_FATAL_FAILURE(both({}));
     EXPECT_NE(session->GetGroundObjects().find(id), nullptr);
     EXPECT_NE(copy->session().GetGroundObjects().find(id), nullptr);
+}
+
+TEST_F(LiveCombatTest, AJoiningWorldSeesAThrowComeDownAtTheSamePlace) {
+    ASSERT_TRUE(Tick({{SessionEventKind::Depart, 2, 1, {}}}));
+    const auto id = Take();
+    ASSERT_TRUE(Tick({}, {{1, Input(1, Verb(body::verbs::kThrow))}}));
+    ASSERT_TRUE(Wait(12));
+    ASSERT_TRUE(Tick({}, {{1, Input(1, Hand(body::HandVerb::Release, Hands(1).charge))}}));
+    ASSERT_TRUE(Wait(3));
+    ASSERT_TRUE(session->Thrown()->Flies(id));
+
+    RuntimeCheckpointReport report;
+    std::string checkpoint;
+    const auto captured = RuntimeCheckpoint::Capture(*session, report);
+    ASSERT_TRUE(captured) << report.error;
+    ASSERT_TRUE(captured->Encode(checkpoint, report)) << report.error;
+    SessionPlayers joined;
+    auto copy =
+        RuntimeCheckpoint::Restore(checkpoint,
+                                   Support::SessionBodyWorld(root.root_string(), jobs, joined),
+                                   root.path(),
+                                   report);
+    ASSERT_TRUE(copy) << report.error;
+    std::string error;
+    ASSERT_TRUE(joined.BindRestored(copy->session(), error)) << error;
+    ASSERT_TRUE(copy->session().Thrown()->Flies(id));
+    for (int i = 0; i < 300 && session->Thrown()->Flies(id); ++i) {
+        const auto record = Next({}, {});
+        ASSERT_TRUE(Support::AdvanceSession(*session, avatars, players, record));
+        ASSERT_TRUE(Support::AdvanceSession(copy->session(), copy->avatars(), joined, record));
+        ASSERT_EQ(joined.Hash(copy->session()), players.Hash(*session)) << record.tick;
+    }
+    const auto* here = session->GetGroundObjects().find(id);
+    const auto* there = copy->session().GetGroundObjects().find(id);
+    ASSERT_NE(here, nullptr);
+    ASSERT_NE(there, nullptr);
+    EXPECT_EQ(*here, *there);
 }
 } // namespace

@@ -5,7 +5,6 @@
 
 #include "luminumbra_common/systems/FuelBedSystem.h"
 #include "luminumbra_common/world/Hearths.h"
-#include "rendering/EffectAnchors.h"
 
 #include <cstdint>
 #include <glm/glm.hpp>
@@ -14,7 +13,13 @@
 #include <span>
 #include <vector>
 
+namespace Luminumbra::Rendering {
+class EffectAnchorSet;
+}
+
 namespace Luminumbra::Client::App {
+
+struct ComponentPresentation;
 
 // Shares in [0, 1] of the strongest version of each part.
 struct FireLook {
@@ -53,12 +58,14 @@ public:
 
     void OfferEffects(Rendering::EffectAnchorSet& anchors) const;
     void OfferLights(std::vector<Rendering::LightAndEffectRequest>& lights) const;
-    // As a ComponentPresentation adapter; `state` is a HearthLooks.
+    // The adapter that offers the lights of a session with hearths. It refers to this object.
+    [[nodiscard]] ComponentPresentation Presentation() const;
+
+private:
     static void Lights(const void* state,
                        const entt::registry&,
                        std::vector<Rendering::LightAndEffectRequest>& lights);
 
-private:
     struct Shown {
         FireLook look;
         glm::vec3 position{0.0f};

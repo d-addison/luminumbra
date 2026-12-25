@@ -17,6 +17,7 @@
 #include <limits>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 
@@ -422,16 +423,21 @@ TEST(SystemConfig, SplitGameFileKeepsTheEffectiveConfigurationAndIdentity) {
         EXPECT_EQ(composed.enabled(static_cast<SysKey>(key)),
                   before.enabled(static_cast<SysKey>(key)))
             << key;
+    struct Param {
+        SysParam id;
+        std::string_view name;
+        bool vector;
+    };
+#define PARAM_ROW(ENUM, OWNER, NAME, VEC, DEFAULT, X, Y, Z) Param{SysParam::ENUM, NAME, VEC},
+    constexpr auto params = std::to_array<Param>({LUMIN_CONFIG_PARAM_TABLE(PARAM_ROW)});
+#undef PARAM_ROW
     // Two different fallbacks: a value that only one side states cannot pass by accident.
     for (const float fallback : {-7.0f, -11.0f}) {
-#define CHECK_PARAM(ENUM, OWNER, NAME, VEC, DEFAULT, X, Y, Z)                                      \
-    if (!(VEC)) {                                                                                  \
-        EXPECT_EQ(composed.param(SysParam::ENUM, fallback),                                        \
-                  before.param(SysParam::ENUM, fallback))                                          \
-            << (NAME);                                                                             \
-    }
-        LUMIN_CONFIG_PARAM_TABLE(CHECK_PARAM)
-#undef CHECK_PARAM
+        for (const auto& [param, name, vector] : params) {
+            if (!vector) {
+                EXPECT_EQ(composed.param(param, fallback), before.param(param, fallback)) << name;
+            }
+        }
         const glm::vec3 color(fallback);
         EXPECT_EQ(composed.param3(SysParam::MoonlightColor, color),
                   before.param3(SysParam::MoonlightColor, color));

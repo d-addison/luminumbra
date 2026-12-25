@@ -35,10 +35,8 @@ set(CLIENT_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/app/AuthoringTools.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/WeatherPreview.h
     ${CMAKE_CURRENT_LIST_DIR}/app/PlaceMotes.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/app/HearthDraws.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/HeldDraws.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/app/HearthLook.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/app/HearthUse.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/PlaceNotice.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/BodyKit.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/BodyTuning.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/WorldContentKit.cpp
@@ -157,6 +155,7 @@ set(CLIENT_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FoliageSurface.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/WorldKitDraws.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/DecalStampInstances.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/TraceStamps.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FrameScan.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/CaptureVerdict.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FrameHealth.cpp
@@ -164,6 +163,8 @@ set(CLIENT_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/gl/DebugGroups.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/Canopy.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/CanopySurface.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/CoverSurface.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/Ktx2Pin.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/GeneratedTrees.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/ImpostorBake.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/PixelIo.cpp
@@ -261,6 +262,7 @@ set(CLIENT_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/world/WorldgenOverride.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/WorldgenPreview.cpp
     # ambient-wildlife placement, and the streamed tree/rock/bush scatter
+    ${CMAKE_CURRENT_LIST_DIR}/GroundDressing.cpp
     ${CMAKE_CURRENT_LIST_DIR}/WorldScatter.cpp
     ${CMAKE_CURRENT_LIST_DIR}/WorldScatterContent.cpp
     ${CMAKE_CURRENT_LIST_DIR}/WorldScatterStreamer.cpp
@@ -271,6 +273,7 @@ set(CLIENT_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/ui/RmlInterfaces.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ui/RmlHudLayout.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ui/Rml_UIManager.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ui/ScreenText.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ui/components/common/Button.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ui/components/common/Input.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ui/components/common/Panel.cpp
@@ -290,21 +293,32 @@ set(CLIENT_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/app/ComponentPresentation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/FrameAudio.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/GameAssets.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/HearthCapture.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/HearthDraws.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/HearthLook.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/HearthSounds.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/HearthUse.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/WildfireLook.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/InputCallbacks.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/HandsPresentation.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/PlayerChoices.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/LocalBodySession.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/BoxFigure.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/ItemStandIns.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/PlayerStandIns.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/MenuScreens.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/PlantUse.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/PlantVisuals.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/ProcgenPalettes.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/RuntimeStateRecorder.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/EnvironmentalAudioSystem.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/AntColony.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/VisitedWildlife.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/WildlifePresentation.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/session/SessionCredentials.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/session/PlayerKey.cpp
     ${CMAKE_CURRENT_LIST_DIR}/session/SessionVisit.cpp
     ${CMAKE_CURRENT_LIST_DIR}/session/PlayTogether.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/session/WorldCopy.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/session/HostedSave.cpp
     ${CMAKE_CURRENT_LIST_DIR}/session/PlayTogetherMenu.cpp
     ${CMAKE_CURRENT_LIST_DIR}/session/VisitActions.cpp
     ${CMAKE_CURRENT_LIST_DIR}/session/VisitClient.cpp
@@ -386,6 +400,7 @@ set(CLIENT_RHI_VULKAN_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/FullscreenDevice.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/GBufferDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/GlassDraw.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/GlslShader.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/GpuTimestamps.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/Ground.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/ImageStore.cpp
@@ -398,6 +413,7 @@ set(CLIENT_RHI_VULKAN_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/SceneDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/SceneMesh.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/StaticImages.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/ShaderModules.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/ShadowDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/StaticDraw.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/rhi/diligent/TerrainDraw.cpp

@@ -1,5 +1,6 @@
 #include "app/HandsPresentation.h"
 
+#include "luminumbra_common/game/ThrownItems.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/GameSession.h"
 #include "rendering/Camera.h"
@@ -18,6 +19,8 @@ constexpr float kPi = 3.14159265f;
 constexpr float kAhead = 0.62f;
 constexpr float kBeside = 0.30f;
 constexpr float kBelow = 0.30f;
+// A world that catches up runs through its past, which nobody needs to hear.
+constexpr std::uint64_t kRecentTicks = 30;
 
 // How far a strike has brought the hand across: -1 fully drawn back, +1 at its end, 0 at rest.
 float Across(const body::MeleeState& melee) {
@@ -48,12 +51,17 @@ void HandsPresentation::Forget() {
     m_custody = {};
     m_arms.clear();
     m_heard.reset();
+    m_tick = 0;
+    m_since_tick = 0.0f;
 }
 
 std::vector<Audio::WorldSound> HandsPresentation::Update(world::GameSession& session,
                                                          const body::BodyProfile& profile,
-                                                         const KitGroundDraws& parts) {
+                                                         const KitGroundDraws& parts,
+                                                         float seconds) {
     std::vector<Audio::WorldSound> sounds;
+    m_since_tick += std::max(0.0f, seconds);
+    HearLandings(session, sounds);
     for (auto& arm : m_arms)
         arm.seen = false;
     for (const auto& entry : session.BodyRoster().entries()) {
@@ -109,7 +117,41 @@ std::vector<HeldPart> HandsPresentation::Held(const world::GameSession& session,
         }
         held.push_back(part);
     }
+    const auto* const thrown = session.Thrown();
+    if (!thrown)
+        return held;
+    // One tick behind, so that it moves evenly between two ticks.
+    const float tick = static_cast<float>(session.GetSimulationClock().fixed_dt());
+    const float behind = std::max(0.0f, tick - m_since_tick);
+    for (const auto& flying : thrown->items()) {
+        const auto& speed = flying.velocity_mm_s;
+        const auto& item = flying.item;
+        HeldPart part;
+        part.id = item.id;
+        part.type = item.type;
+        part.position = Metres({item.x_mm, item.y_mm, item.z_mm}) -
+                        Metres({speed[0], speed[1], speed[2]}) * static_cast<double>(behind);
+        held.push_back(part);
+    }
     return held;
+}
+
+void HandsPresentation::HearLandings(const world::GameSession& session,
+                                     std::vector<Audio::WorldSound>& out) {
+    const auto now = session.GetSimulationTickCount();
+    if (now == m_tick)
+        return;
+    const auto last = std::exchange(m_tick, now);
+    m_since_tick = 0.0f;
+    const auto* const thrown = session.Thrown();
+    // Nothing that came down before the world was first shown is news.
+    if (!thrown || !m_heard || now < last)
+        return;
+    for (const auto& deed : thrown->landed())
+        if (deed.tick > last && deed.tick + kRecentTicks >= now)
+            out.push_back({.event = "item_put_down",
+                           .state = {.position = glm::vec3(
+                                         Metres({deed.at_mm[0], deed.at_mm[1], deed.at_mm[2]}))}});
 }
 
 void HandsPresentation::Hear(world::GameSession& session,
@@ -128,7 +170,7 @@ void HandsPresentation::Hear(world::GameSession& session,
         out.insert(out.end(), sounds.begin(), sounds.end());
     };
     for (const auto& [serial, tick, report] : log) {
-        if (serial <= *m_heard)
+        if (serial <= *m_heard || tick + kRecentTicks < session.GetSimulationTickCount())
             continue;
         body::CarryGraph hands;
         for (const auto& take : report.taken) {

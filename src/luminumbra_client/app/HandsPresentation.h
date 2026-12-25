@@ -26,13 +26,15 @@ namespace Luminumbra::Client::App {
 class HandsPresentation {
 public:
     // Call it once per frame after the ticks. Returns the sounds that began. `profile` is the
-    // one of the players, and `parts` knows what the items are made of.
+    // one of the players, and `parts` knows what the items are made of. `seconds` is the time
+    // since the last call.
     [[nodiscard]] std::vector<Audio::WorldSound>
     Update(world::GameSession& session,
            const luminumbra::body::BodyProfile& profile,
-           const KitGroundDraws& parts);
-    // Where every held item is, by the arms of the last Update. `own` is the body behind the
-    // camera, or empty when the camera is elsewhere.
+           const KitGroundDraws& parts,
+           float seconds = 0.0f);
+    // Where every held and every flying item is, by the arms of the last Update. `own` is the body
+    // behind the camera, or empty when the camera is elsewhere.
     [[nodiscard]] std::vector<HeldPart> Held(const world::GameSession& session,
                                              const std::optional<luminumbra::body::BodyKey>& own,
                                              const Rendering::Camera& camera) const;
@@ -45,6 +47,7 @@ private:
         luminumbra::body::MeleeState melee;
         bool seen = false;
     };
+    void HearLandings(const world::GameSession& session, std::vector<Audio::WorldSound>& out);
     void Hear(world::GameSession& session,
               const KitGroundDraws& parts,
               std::vector<Audio::WorldSound>& out);
@@ -52,6 +55,8 @@ private:
     Audio::CustodySounds m_custody;
     std::vector<Arm> m_arms;
     std::optional<std::uint64_t> m_heard; // the last serial of the combat log
+    std::uint64_t m_tick = 0;             // the last tick whose landings were heard
+    float m_since_tick = 0.0f;            // seconds
 };
 
 } // namespace Luminumbra::Client::App

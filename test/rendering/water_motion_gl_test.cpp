@@ -25,6 +25,8 @@
 #include <cstdint>
 #include <fstream>
 #include <glm/gtc/matrix_transform.hpp>
+#include <iostream>
+#include <map>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -618,6 +620,82 @@ TEST(WaterMotionGl, GerstnerWaveDisplacementAndCameraMotionMatchCpuReference) {
     EXPECT_GT(glm::length(expected_px - camera_only_px), 0.5f);
     EXPECT_GT(glm::length(actual_px - camera_only_px), 0.25f);
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+// The ripples were sums of sines. From any height they drew evenly spaced bands across
+// the river. A band is light that changes along one direction and not across it.
+TEST(WaterMotionGl, RipplesDrawNoBandsAcrossTheWater) {
+    luminumbra_shieldrt::HiddenGlContext context("water-ripple-bands");
+    ASSERT_TRUE(context.ready()) << context.error();
+    constexpr int size = 192;
+    constexpr int grid = 48;
+    WaterMotionFixtureHost host(size, size);
+    std::vector<float> positions;
+    std::vector<u32> indices;
+    for (int z = 0; z <= grid; ++z)
+        for (int x = 0; x <= grid; ++x)
+            positions.insert(
+                positions.end(),
+                {static_cast<float>(x - grid / 2), 0.0f, static_cast<float>(z - grid / 2)});
+    for (u32 z = 0; z < grid; ++z)
+        for (u32 x = 0; x < grid; ++x) {
+            const u32 at = z * (grid + 1) + x, below = at + grid + 1;
+            indices.insert(indices.end(), {at, below, at + 1, at + 1, below, below + 1});
+        }
+    host.UploadMesh(positions, indices);
+
+    const glm::vec3 eye(0.0f, 30.0f, 0.0f);
+    const Camera camera(eye, {0.0f, 0.0f, -1.0f}, -90.0f, -89.0f);
+    const glm::mat4 view = glm::lookAt(eye, glm::vec3(0.0f), {0, 0, -1});
+    const glm::mat4 ortho = ReversedZOrtho(16.0f, 16.0f, 60.0f);
+    for (const float seconds : {3.0f, 11.0f, 40.0f}) {
+        host.ClearTargets(0.0f);
+        const RenderContext ctx =
+            host.BaseContext(camera, view, ortho, ortho, ortho * view, seconds, seconds, false);
+        ASSERT_EQ(host.water.execute(ctx, host.BaseInput(), camera, false).water_draws, 1u);
+        std::vector<glm::vec4> pixels(size * size);
+        const auto& lit = host.lighting.lighting_fbo();
+        glBindFramebuffer(GL_FRAMEBUFFER, RenderProbe::Framebuffer(lit));
+        glReadPixels(0, 0, size, size, GL_RGBA, GL_FLOAT, pixels.data());
+
+        // The slow change of the view angle over the picture is not a band.
+        constexpr int blur = 16;
+        const auto light = [&](int x, int y) {
+            const auto& p = pixels[static_cast<std::size_t>(y * size + x)];
+            return .3 * p.r + .6 * p.g + .1 * p.b;
+        };
+        std::vector<glm::dvec3> field;
+        double total = 0;
+        for (int y = blur; y < size - blur; y += 2)
+            for (int x = blur; x < size - blur; x += 2) {
+                if (std::hypot(x - size / 2, y - size / 2) > size / 2 - blur)
+                    continue;
+                double mean = 0;
+                for (int j = -blur; j < blur; j += 4)
+                    for (int i = -blur; i < blur; i += 4)
+                        mean += light(x + i, y + j) / 64;
+                field.emplace_back(x - size / 2, y - size / 2, light(x, y) - mean);
+                total += field.back().z * field.back().z;
+            }
+        total /= static_cast<double>(field.size());
+        ASSERT_GT(std::sqrt(total), 1e-4) << "flat water shows no ripples at all";
+        double worst = 0;
+        for (int way = 0; way < 24; ++way) {
+            const double angle = way * 3.14159265 / 24;
+            std::map<int, glm::dvec2> lines;
+            for (const auto& p : field) {
+                auto& line = lines[static_cast<int>(
+                    std::floor((p.x * std::cos(angle) + p.y * std::sin(angle)) / 3))];
+                line += glm::dvec2(p.z, 1);
+            }
+            double banded = 0;
+            for (const auto& [at, line] : lines)
+                banded += line.x * line.x / line.y;
+            worst = std::max(worst, banded / static_cast<double>(field.size()) / total);
+        }
+        std::cout << "share of the light in bands at " << seconds << " s: " << worst << '\n';
+        EXPECT_LT(worst, .2) << seconds;
+    }
 }
 
 TEST(WaterMotionGl, UnservableSurfacesAndInvalidStatesEmitRejectHistorySentinel) {

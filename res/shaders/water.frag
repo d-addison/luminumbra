@@ -56,55 +56,11 @@ bool has_opaque_depth(float depth)
 // to the interpolated per-vertex world normal. Across the low-poly water mesh
 // that interpolation reads as hard-shaded triangle facets with visible seams
 // (the de-facet defect). To give the surface genuine per-pixel detail we add
-// an analytic ripple field: a sum of gently animated directional  whose
+// an analytic ripple field: gently drifting noise whose
 // horizontal gradient tilts the world normal. Because it is evaluated per
 // fragment from world position + time, the lighting/reflection now varies
 // smoothly and continuously across each triangle, breaking up the facets.
 //
-// Returns the XZ-plane gradient (slope.x, slope.z) of the height field; the
-// caller folds it into the world normal. Kept subtle (small amplitudes,
-// low frequencies) so the water reads as gentle ripples, not chop.
-// A wave narrower than a few pixels only aliases into stripes. Fade it out first.
-float resolved_wave(float phase)
-{
-    return cos(phase) * (1.0 - smoothstep(0.5, 2.0, fwidth(phase)));
-}
-
-vec2 ripple_gradient(vec2 p, float t, vec2 flow)
-{
-    // Drift the sample point along the flow so ripples travel with the water.
-    p += flow * t * 0.35;
-
-    // A handful of overlapping directional  at increasing frequency and
-    // decreasing amplitude (a small "ocean" spectrum). For wave
-    //   h = A * sin(dot(dir, p) * freq + speed * t)
-    // the horizontal gradient is
-    //   dh = A * freq * cos(...) * dir
-    // which is exactly the surface slope we add to the normal.
-    vec2 grad = vec2(0.0);
-
-    // dir, freq, amp, speed per octave. Directions are spread around the
-    // compass so the interference pattern is non-repeating and natural.
-    // 1
-    vec2  d1 = normalize(vec2( 0.80,  0.60));
-    float f1 = 0.55, a1 = 0.085, s1 = 0.9;
-    grad += a1 * f1 * resolved_wave(dot(d1, p) * f1 + t * s1) * d1;
-    // 2
-    vec2  d2 = normalize(vec2(-0.60,  0.80));
-    float f2 = 0.95, a2 = 0.060, s2 = 1.25;
-    grad += a2 * f2 * resolved_wave(dot(d2, p) * f2 + t * s2) * d2;
-    // 3
-    vec2  d3 = normalize(vec2( 0.20, -0.98));
-    float f3 = 1.70, a3 = 0.038, s3 = 1.7;
-    grad += a3 * f3 * resolved_wave(dot(d3, p) * f3 + t * s3) * d3;
-    // 4 (fine detail)
-    vec2  d4 = normalize(vec2(-0.95, -0.30));
-    float f4 = 3.10, a4 = 0.022, s4 = 2.3;
-    grad += a4 * f4 * resolved_wave(dot(d4, p) * f4 + t * s4) * d4;
-
-    return grad;
-}
-
 // Smooth 2D value noise (bilinear-interpolated hash) — replaces the old blocky
 // floor-cell foam hash that read as a hard pixel grid on the surface.
 float foam_hash(vec2 p) {
@@ -120,6 +76,45 @@ float foam_noise(vec2 p) {
     float d = foam_hash(i + vec2(1.0, 1.0));
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
+// Returns the XZ-plane gradient (slope.x, slope.z) of the height field; the
+// caller folds it into the world normal. The field is drifting noise, not a sum of
+// sines: even bent and mixed, sines drew evenly spaced dark bands across a river.
+vec2 noise_slope(vec2 p)
+{
+    vec2 i = floor(p), f = p - i;
+    vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    vec2 du = 30.0 * f * f * (f - 1.0) * (f - 1.0);
+    float a = foam_hash(i), b = foam_hash(i + vec2(1.0, 0.0));
+    float c = foam_hash(i + vec2(0.0, 1.0)), d = foam_hash(i + vec2(1.0, 1.0));
+    return du * vec2(mix(b - a, d - c, u.y), mix(c - a, d - b, u.x));
+}
+
+vec2 ripple_gradient(vec2 p, float t, vec2 flow)
+{
+    // Drift the sample point along the flow so ripples travel with the water.
+    p += flow * t * 0.35;
+
+    vec2 footprint = fwidth(p);
+    float widest = max(footprint.x, footprint.y);
+    vec2 grad = vec2(0.0);
+    float size = 5.3;      // metres per noise cell
+    float slope = 0.075;
+    vec2 drift = vec2(0.35, 0.21);
+    mat2 turn = mat2(0.80, 0.60, -0.60, 0.80); // no two octaves share their grid
+    mat2 frame = turn;
+    for (int octave = 0; octave < 5; ++octave) {
+        // Ripples smaller than a few pixels only alias. Fade them out first.
+        float seen = 1.0 - smoothstep(0.25, 0.9, widest / size);
+        if (seen > 0.0)
+            grad += transpose(frame) * noise_slope(frame * p / size + drift * t) * (slope * seen);
+        size *= 0.47;
+        slope *= 0.88;
+        drift = vec2(-drift.y, drift.x) * 1.45;
+        frame = turn * frame;
+    }
+    return grad;
+}
+
 // Two octaves of smoothly-drifting noise for broken-but-soft foam.
 float foam_fbm(vec2 p, float t, vec2 flow) {
     vec2 q = p + flow * t;
@@ -241,15 +236,14 @@ void main()
     // gradient is the XZ slope of the  field; a negative slope in
     // X/Z tilts the +Y normal toward -X/-Z, matching the tangent-space bump
     // convention used above (only XZ wobble, world up stays +Y).
-    // Bend the wave fronts. Straight ones draw the same dark lines across a whole river.
-    vec2 bend = vec2(foam_noise(fs_in.world_pos.xz * 0.13),
-                     foam_noise(fs_in.world_pos.zx * 0.13 + 19.0)) - 0.5;
-    vec2 ripple = ripple_gradient(fs_in.world_pos.xz + 5.0 * bend, u_time, flow_vector);
+    vec2 ripple = ripple_gradient(fs_in.world_pos.xz, u_time, flow_vector);
     float far_water = smoothstep(70.0, 150.0, distance(fs_in.world_pos.xz, u_camera_pos.xz));
     ripple *= 1.0 - far_water;
     bump += vec3(-ripple.x, 0.0, -ripple.y);
 
-    vec3 surface_normal = normalize(fs_in.world_normal + bump);
+    // The swell moves the surface, but its long straight fronts must not shade as bands.
+    vec3 swell_normal = mix(vec3(0.0, 1.0, 0.0), fs_in.world_normal, 0.25);
+    vec3 surface_normal = normalize(swell_normal + bump);
 
     // --- 3. Depth & Scene Reconstruction ---
     float background_depth_sample = texture(u_opaque_depth, screen_uv).r;
@@ -424,9 +418,9 @@ void main()
     float foam_phase = water_depth * 8.0 - u_time * 1.6 + (flow_vector.x + flow_vector.y) * 4.0;
     float foam_wave = 0.5 + 0.5 * sin(foam_phase);
     // Smooth animated noise (was a blocky floor-cell hash -> hard pixel grid).
-    // Sampled in world space at ~1.5 m features so foam reads as soft broken froth
+    // Sampled in world space at ~0.5 m features so foam reads as soft broken froth
     // at any view distance instead of a fixed-screen grid.
-    float foam_sparkle = foam_fbm(fs_in.world_pos.xz * 0.7, u_time * 0.6, flow_vector);
+    float foam_sparkle = foam_fbm(fs_in.world_pos.xz * 2.1, u_time * 0.6, flow_vector);
     float flow_foam = flow_data.b;
 
     // Quiet thin water must not become a continuous white plate. Break the
@@ -434,7 +428,7 @@ void main()
     // between them. Flow-authored froth can still contribute away from shore.
     float shore_patches = smoothstep(0.50, 0.72, foam_sparkle);
     float foam_factor = clamp(shoreline_band * shore_patches * (0.25 + 0.75 * foam_wave)
-                              + flow_foam * 0.5, 0.0, 0.65);
+                              + flow_foam * 0.5, 0.0, 0.40);
     // Surf needs a body of water behind it. On a film the band is wider than
     // the puddle, so the foam would paint the whole cell white.
     foam_factor *= fs_in.body;
@@ -477,8 +471,11 @@ void main()
     // Refraction already includes the bed. Use straight alpha for shore
     // coverage and retain the translucent pass's 0.97 ceiling so the
     // unfiltered scene contributes only a small fraction under full cover.
-    // A film thins out to bare wet ground instead of ending at its cell edge.
-    float alpha = 0.97 * mix(smoothstep(0.0, 0.15, water_depth), 1.0, foam_factor) * fs_in.body;
+    // A film thins out to bare wet ground instead of ending at its cell edge. The
+    // waterline wanders a little, which hides the straight steps of the bed mesh.
+    float wander = 0.12 * foam_noise(fs_in.world_pos.xz * 1.1);
+    float shore_cover = smoothstep(0.0, 0.26, water_depth - wander * exp(-6.0 * water_depth));
+    float alpha = 0.97 * mix(shore_cover, 1.0, foam_factor * min(1.0, 2.0 * shore_cover)) * fs_in.body;
     o_frag_color = vec4(final_color, alpha);
 #ifdef LUMIN_DIAG_IDS
     gDiagnosticIds = u_diagnosticIds;

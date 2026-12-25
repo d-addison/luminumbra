@@ -30,7 +30,7 @@ T Get(std::span<const std::uint8_t> in, std::size_t& at) {
 
 bool KnownSessionAction(std::uint8_t kind) {
     return kind >= static_cast<std::uint8_t>(Kind::Dig) &&
-           kind <= static_cast<std::uint8_t>(Kind::Strike);
+           kind <= static_cast<std::uint8_t>(Kind::TendFire);
 }
 
 float SessionActionReach(SessionActionKind kind) {
@@ -49,6 +49,8 @@ float SessionActionReach(SessionActionKind kind) {
             return kSessionThrowReach;
         case Kind::Strike:
             return kSessionStrikeReach;
+        case Kind::TendFire:
+            return kSessionFireReach;
         case Kind::Equip:
             break;
     }

@@ -76,6 +76,14 @@
     "max_creatures": 4096,
     "max_per_species": 1024,
     "max_per_region": 24,
+    "bounds": {
+      "player_distance_m": 12,
+      "predator_distance_m": 64,
+      "animals_per_square": 6,
+      "predators_per_square": 1,
+      "active_near_player": 24,
+      "generalists": []
+    },
     "founders": [
       "grovestrider",
       "grovestrider",

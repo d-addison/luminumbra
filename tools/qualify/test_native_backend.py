@@ -121,6 +121,7 @@ class FakeClient:
         self.loss_exit = 1
         self.fallback = "Graphics backend vulkan failed: no Vulkan device\n"
         self.tests = [*backend.RESIZE_TESTS, *backend.RECOVERY_TESTS]
+        self.not_run = ["DISABLED_HelperProcess"]
         self.calls = []
 
     def __call__(self, argv, environment, log, timeout, cwd):
@@ -128,27 +129,33 @@ class FakeClient:
         if any(a.startswith("--gtest_output") for a in argv):
             cases = "".join('<testcase classname="{}" name="{}" status="run"/>'.format(*n.split("."))
                             for n in self.tests)
-            Path(argv[-1].partition("xml:")[2]).write_text(f"<testsuites>{cases}</testsuites>")
+            cases += "".join(f'<testcase classname="A" name="{name}" status="notrun"/>'
+                             for name in self.not_run)
+            Path(argv[-1].partition("xml:")[2]).write_text(f"<testsuites>{cases}</testsuites>",
+                                                           encoding="utf-8")
             return 0
         wanted = environment["LUMIN_RHI"]
+        assert (environment.get("LUMIN_VULKAN_MODULES") == "require") == (wanted == "vulkan")
         if "LUMIN_RHI_LOSE_AFTER" in environment:
-            log.write_text(REPORT + backend.LOSS + "\n")
+            log.write_text(REPORT + backend.LOSS + "\n", encoding="utf-8")
             return self.loss_exit
         if "VK_DRIVER_FILES" in environment:
-            log.write_text(self.fallback + "Graphics backend requested=vulkan effective=gl\n")
+            log.write_text(self.fallback + "Graphics backend requested=vulkan effective=gl\n",
+                           encoding="utf-8")
             self.images(argv, None)
             return 0
         if wanted == "gl":
             log.write_text("GL_VENDOR='V' GL_RENDERER='Example GPU' GL_VERSION='4.6' software=false\n"
                            "Graphics backend requested=gl effective=gl\n"
                            "Far world: requested=ladder effective=ladder refusal=none\n"
-                           "Far world: requested=legacy effective=legacy refusal=none\n")
+                           "Far world: requested=legacy effective=legacy refusal=none\n",
+                           encoding="utf-8")
             self.images(argv, None)
             return 0
         far = "legacy" if "--systems-config" in argv else self.vulkan_far
         log.write_text(f"{self.report}Graphics backend requested=vulkan effective="
                        f"{self.vulkan_effective}\nFar world: requested={far} effective={far} "
-                       f"refusal=none\n{self.vulkan_log}")
+                       f"refusal=none\n{self.vulkan_log}", encoding="utf-8")
         if self.write_vulkan:
             self.images(argv, self.vulkan_image)
         return self.vulkan_exit
@@ -280,6 +287,16 @@ class Runs(unittest.TestCase):
     def test_a_resize_test_that_did_not_run_fails(self):
         self.fake.tests = self.fake.tests[1:]
         self.refused(f"{backend.RESIZE_TESTS[0]}: not run")
+
+    def test_a_skipped_test_fails(self):
+        self.fake.not_run = ["NeedsSomethingElse"]
+        self.refused("1 tests were skipped")
+
+    def test_the_passes_compile_their_programs(self):
+        self.run_tool()
+        environment = next(e for a, e in self.fake.calls
+                           if any(x.startswith("--gtest_output") for x in a))
+        self.assertEqual(environment["LUMINUMBRA_SHADER_CACHE"], "0")
 
     def test_a_card_run_needs_a_vendor(self):
         code, row = self.run_tool(vendor=None)

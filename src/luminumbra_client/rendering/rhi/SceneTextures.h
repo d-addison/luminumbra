@@ -98,6 +98,18 @@ public:
     // Part of static_model_texture_bytes(), but not of pinned_bytes().
     std::size_t model_page_bytes() const;
 
+    // The surface of kit ground cover: base colour, normal, and occlusion, roughness, metallic
+    // and thickness, each one array with a layer for every page. All pages share one side, level
+    // count and storage, or the call throws std::invalid_argument. A second call replaces the
+    // first.
+    struct CoverArrays {
+        std::array<TextureHandle, 3> maps{};
+        std::array<u32, 3> names{};
+    };
+    CoverArrays upload_cover_pages(std::span<const std::array<StaticTexture, 3>> pages);
+    void release_cover_pages();
+    std::size_t cover_page_bytes() const;
+
     void update_aether_field(std::span<const float> cells,
                              glm::vec2 origin,
                              int extent,
@@ -203,6 +215,8 @@ private:
                              const std::filesystem::path& root,
                              unsigned first_mip);
     ModelPage upload_device_page(PassResources& device, const std::array<StaticTexture, 3>& maps);
+    CoverArrays upload_device_cover(PassResources& device,
+                                    std::span<const std::array<StaticTexture, 3>> pages);
 
     void upload_field(
         std::span<const float> pixels, glm::vec2 origin, int extent, float cell_size, bool dual);
@@ -227,6 +241,7 @@ private:
         TextureHandle image; // In place of the name, away from OpenGL.
     };
     std::deque<PageMap> m_modelPages; // The ledger borrows the address of each name.
+    std::deque<PageMap> m_coverPages; // The same, one array for each of the three cover maps.
     DeviceTextures m_device;
     TextureHandle m_field;
     glm::vec2 m_field_origin{0.0f};

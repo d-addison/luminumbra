@@ -13,6 +13,7 @@
 #include "rendering/PerfLeverProbe.h"
 #include "rendering/rhi/Compute.h"
 #include "rendering/rhi/DrawResources.h"
+#include "rendering/rhi/EmbeddedShaders.h"
 #include "rendering/rhi/GraphicsDevice.h"
 #include "rendering/rhi/gl/Resources.h"
 
@@ -802,6 +803,13 @@ void LightingPass::execute_lightning_overlay(const RenderContext& ctx) {
         return;
     if (ctx.lighting_draws)
         ++(*ctx.lighting_draws);
+}
+
+const char* LightingPass::far_sun_source() {
+    return FarSunResources::kSource;
+}
+Rhi::EmbeddedShader Rhi::far_sun_shader() {
+    return {"far_sun", {}, {}, LightingPass::far_sun_source()};
 }
 
 } // namespace Luminumbra::Rendering

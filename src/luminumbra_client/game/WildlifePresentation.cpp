@@ -8,6 +8,7 @@
 #include "luminumbra_common/components/CreatureComponents.h"
 #include "luminumbra_common/components/DecayComponents.h"
 #include "luminumbra_common/components/ForagingComponents.h"
+#include "luminumbra_common/components/ThirstComponents.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/GameSession.h"
 #include "rendering/passes/PlantProcgenPass.h"
@@ -408,9 +409,13 @@ std::vector<Audio::AnimalHeard> AnimalsHeard(const entt::registry& registry,
             case Action::Graze:
                 animal.doing = Doing::Eating;
                 break;
-            case Action::Drink:
-                animal.doing = Doing::Drinking;
+            case Action::Drink: {
+                // The action begins far from the water. Only the drinking itself is heard.
+                const auto* thirst = registry.try_get<C::ThirstComponent>(entity);
+                if (thirst && thirst->drinking != 0)
+                    animal.doing = Doing::Drinking;
                 break;
+            }
             case Action::Sleep:
                 animal.doing = Doing::Sleeping;
                 break;
@@ -509,32 +514,32 @@ AntMesh BuildAntMesh(const entt::registry& registry,
 
 void UpdateAntMarkers(Rendering::PlantProcgenPass* pass,
                       world::GameSession& session,
+                      const entt::registry& registry,
+                      const AntGround& ground,
                       std::unordered_map<std::uint32_t, float>& cell_heights,
                       double time,
                       const Vec3& eye) {
     auto* world = session.GetWorldSystem();
     if (!pass || !world)
         return;
-    const int last_cell = session.ScentFieldCells() - 1;
+    const int last_cell = ground.cells - 1;
     const auto cell_height = [&](int x, int z) {
         x = std::clamp(x, 0, last_cell);
         z = std::clamp(z, 0, last_cell);
         const std::uint32_t key =
             (static_cast<std::uint32_t>(x) << 16) | static_cast<std::uint32_t>(z);
         auto found = cell_heights.find(key);
-        if (found == cell_heights.end())
-            found = cell_heights
-                        .emplace(key,
-                                 world->GetTerrainHeightAt(session.ScentCellToWorldX(x),
-                                                           session.ScentCellToWorldZ(z)))
-                        .first;
+        if (found == cell_heights.end()) {
+            const Vec2 at = ground.World(x, z);
+            found = cell_heights.emplace(key, world->GetTerrainHeightAt(at.x, at.y)).first;
+        }
         return found->second;
     };
     // One lookup per cell, then interpolation, so a walking ant follows the slope.
-    const auto ground = [&](Vec2 at) {
-        const float size = session.ScentCellSize();
-        const float gx = (at.x - session.ScentCellToWorldX(0)) / size;
-        const float gz = (at.y - session.ScentCellToWorldZ(0)) / size;
+    const auto height = [&](Vec2 at) {
+        const float size = ground.cell_size;
+        const float gx = (at.x - ground.origin_x) / size;
+        const float gz = (at.y - ground.origin_z) / size;
         const int x = static_cast<int>(std::floor(gx));
         const int z = static_cast<int>(std::floor(gz));
         const float fx = gx - static_cast<float>(x);
@@ -543,14 +548,8 @@ void UpdateAntMarkers(Rendering::PlantProcgenPass* pass,
                         glm::mix(cell_height(x, z + 1), cell_height(x + 1, z + 1), fx),
                         fz);
     };
-    const AntMesh mesh = BuildAntMesh(
-        session.GetRegistry(),
-        time,
-        eye,
-        [&](int x, int z) {
-            return Vec2(session.ScentCellToWorldX(x), session.ScentCellToWorldZ(z));
-        },
-        ground);
+    const AntMesh mesh =
+        BuildAntMesh(registry, time, eye, [&](int x, int z) { return ground.World(x, z); }, height);
     pass->set_enabled(!mesh.indices.empty());
     if (pass->enabled())
         pass->set_plants(mesh.vertices, mesh.indices, pass->signature() + 1);

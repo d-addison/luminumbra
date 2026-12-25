@@ -84,6 +84,10 @@ struct HearthResult {
     }
 };
 
+// The command line for Hearths::Tend.
+[[nodiscard]] std::string
+HearthTendCommand(std::uint32_t id, HearthAction action, const std::array<std::int32_t, 3>& at_mm);
+
 // Short text for a player, such as "The wood is soaked".
 [[nodiscard]] std::string_view HearthRefusalText(const HearthResult& result);
 [[nodiscard]] std::string_view FuelBedStateText(Components::FuelBedState state);
@@ -135,6 +139,9 @@ public:
     HearthResult Light(std::uint32_t id) {
         return Apply(id, HearthAction::Light);
     }
+    // The same for somebody that says where the hearth is. Refused when it is not there, so an
+    // id that now belongs to another hearth does nothing.
+    HearthResult Tend(std::uint32_t id, HearthAction action, const glm::vec3& at);
     HearthResult PutOut(std::uint32_t id) {
         return Apply(id, HearthAction::PutOut);
     }

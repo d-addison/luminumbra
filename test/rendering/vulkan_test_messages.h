@@ -9,6 +9,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 // Failure text for the Vulkan device and pass suites.
@@ -45,6 +46,15 @@ inline Luminumbra::Rendering::Rhi::DiligentBackend::DeviceVk::Creation validated
     if (made.device) {
         EXPECT_TRUE(made.snapshot.validation) << joined(made.snapshot);
         expect_wanted_adapter(made.snapshot.adapter);
+#ifdef LUMINUMBRA_VULKAN_MODULES
+        // Draw with the modules that ship. A test's own shaders are compiled here.
+        std::string error;
+        auto modules = Luminumbra::Rendering::Rhi::DiligentBackend::ShaderModules::load(
+            LUMINUMBRA_VULKAN_MODULES, error);
+        EXPECT_TRUE(modules) << error;
+        if (modules)
+            made.device->shaders().modules = std::move(*modules);
+#endif
     }
     return made;
 }

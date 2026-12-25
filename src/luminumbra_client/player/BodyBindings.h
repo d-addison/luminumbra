@@ -50,8 +50,8 @@ struct BodyActionMeaning {
 // Whether hold-or-toggle applies: held bits and hold verbs.
 [[nodiscard]] bool BodyToggleable(InputAction action);
 
-// Compiled mouse button defaults. user.controls stores one keyboard key per action, so the
-// mouse layer is not persisted yet; the keyboard keys stay bound alongside it.
+// Compiled mouse button defaults. An action has a keyboard key and, separately, at most one
+// mouse button. user.mouse_binds stores the buttons the player changed.
 struct BodyMouseBinding {
     int button;
     InputAction action;
@@ -61,6 +61,18 @@ inline constexpr std::array<BodyMouseBinding, 3> kBodyMouseDefaults = {{
     {GLFW_MOUSE_BUTTON_RIGHT, InputAction::Aim},
     {GLFW_MOUSE_BUTTON_MIDDLE, InputAction::Melee},
 }};
+
+// The mouse button of each action, or kNoMouseButton.
+using BodyMouseMap = std::array<int, kInputActionCount>;
+inline constexpr int kNoMouseButton = -1;
+[[nodiscard]] constexpr BodyMouseMap DefaultMouseButtons() {
+    BodyMouseMap map{};
+    for (auto& button : map)
+        button = kNoMouseButton;
+    for (const auto& binding : kBodyMouseDefaults)
+        map[static_cast<std::size_t>(binding.action)] = binding.button;
+    return map;
+}
 
 // Stepped walk pace levels. PaceDown/PaceUp move between them; the last is full pace.
 inline constexpr std::array<float, 4> kBodyPaceLevels = {0.25f, 0.5f, 0.75f, 1.0f};

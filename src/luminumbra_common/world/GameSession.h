@@ -31,6 +31,7 @@
 #include "ActiveRegionLedger.h"
 #include "ExploredAreaRecord.h"
 #include "GroundObjectStore.h"
+#include "PlaceDiscovery.h"
 #include "SessionModule.h"
 #include "TerrainPresetLoader.h"
 #include "WorldClock.h"
@@ -94,6 +95,8 @@ class LuaState;
 namespace luminumbra::ai {
 class ScentField;
 class DistantPolicy;
+struct NearWater;
+using FindWater = std::function<std::optional<NearWater>(float x, float z)>;
 class CreatureSpeciesRegistry; // per-world species definition table
 } // namespace luminumbra::ai
 
@@ -126,7 +129,10 @@ struct WeatherEventState; //  (): the epoch-schedule POD (WeatherEventSystem.h)
 
 namespace Luminumbra::world {
 
+class DrinkingPlaces;
 class RegionConsumerGate;
+struct Hearth;
+class ThrownItems;
 
 struct OwnerContinuationOptions {
     bool owner_continuation = false;
@@ -862,6 +868,11 @@ public:
     [[nodiscard]] const ExploredAreaRecord& GetExploredAreas() const {
         return m_exploredAreas;
     }
+    // Structures that any player of this world has come near, oldest first. Saved with the
+    // world; adds nothing to world hashes.
+    [[nodiscard]] const DiscoveredPlaces& GetDiscoveredPlaces() const {
+        return m_discoveredPlaces;
+    }
     // The terrain generator revision that must make a column: the recorded one where players have
     // been, `current` elsewhere. Generation does not ask yet, because only one revision exists;
     // a change that adds a second must choose the generator here for every column.
@@ -871,6 +882,8 @@ public:
     }
     // The local-player and anchor setters call this; hosts that use neither call it directly.
     void RecordExploredAreas(std::span<const Vec3> players);
+    // On: the footprints of players and animals, fires and kills of this world are part of its
+    // state. Every copy of a shared world has to use the same setting.
     void SetSimulatedTracesEnabled(bool enabled) {
         m_simulatedTracesEnabled = enabled;
     }
@@ -911,6 +924,8 @@ public:
     // Read-only diagnostics of the live legacy foliage grids.
     [[nodiscard]] const luminumbra::foliage::SoilGrid* GetFoliageSoilGrid() const;
     [[nodiscard]] const luminumbra::foliage::IrrigationGrid* GetFoliageIrrigationGrid() const;
+    // Water in the ground at a place, 0..1000, with or without active regions.
+    [[nodiscard]] std::int32_t GetFoliageMoisture(const Vec3& position) const;
 
     // Observational candidate size during a tick; never persisted or hashed.
     [[nodiscard]] std::size_t GetRegionalFieldCandidatePageCount() const {
@@ -1182,6 +1197,21 @@ public:
     // Puts a taken object back at its new position under its own id. It may lie down where a
     // new one of its type could not be placed.
     bool ReturnGroundObject(GroundObject object);
+    // As above, but the object rests where it is, for example on a rock, until the ground
+    // near it changes.
+    bool RestGroundObject(GroundObject object);
+    // Where a small ball that moves by `delta_mm` ends or first touches something that does
+    // not move by itself. Call it between ticks. Bodies do not stop it. Empty when the scene
+    // there is not readable. Changes no simulation state.
+    struct BallSweep {
+        std::array<std::int64_t, 3> position_mm{};
+        bool touched = false;
+        bool terrain = false;    // the ground, not a rock or another solid
+        std::int32_t up_q15 = 0; // of the touched face, 32767 for level ground
+    };
+    [[nodiscard]] std::optional<BallSweep> SweepBall(const std::array<std::int64_t, 3>& from_mm,
+                                                     const std::array<std::int32_t, 3>& delta_mm,
+                                                     std::int64_t radius_mm);
 
     // Fold only when enabled, inside the existing ecology hash slot.
     [[nodiscard]] std::string FoldClockIntoEcologyHash(const std::string& ecology_hash) const;
@@ -1221,6 +1251,19 @@ public:
     // world changes. A session without modules keeps its exact schedule and state.
     [[nodiscard]] SessionModuleResult RegisterModule(std::string_view owner,
                                                      SessionModule module) override;
+    // Fires, thrown items, and the warmth, wetness and food of players. Every played world has
+    // them. Register once, before a world exists; the session owns their state.
+    [[nodiscard]] bool RegisterPlayModules(std::string& error);
+    // The fires of this world, by ascending id. Empty without the play modules.
+    [[nodiscard]] std::span<const Hearth> PlacedHearths() const;
+    // What players have thrown and still flies. Null without the play modules.
+    [[nodiscard]] ThrownItems* Thrown() const;
+    // Between ticks: places a burning hearth. Its logs fill the bed first and the rest stay
+    // beside it. A refusal gives the reason and changes nothing.
+    [[nodiscard]] bool PlaceLitHearth(const glm::vec3& position,
+                                      std::uint32_t sky_open_milli,
+                                      std::size_t logs,
+                                      std::string& error);
     // Removes every callback of the owner. A refusal means the module must stay loaded.
     // Its queued commands finish as Unavailable. An unknown owner succeeds.
     [[nodiscard]] SessionModuleResult UnregisterModule(std::string_view owner) override;
@@ -1293,7 +1336,9 @@ private:
     void StoreCommandResults(Commands::TickResults results);
 
     struct SimulationSchedule;
+    struct PlayModules;
     const AuthorityProfileOptions m_authorityProfile;
+    std::shared_ptr<PlayModules> m_playModules; // the schedule calls into it
     std::unique_ptr<SimulationSchedule> m_simulationSchedule;
     Commands::Registry m_simulationCommands;
     std::deque<Commands::HistoryEntry> m_commandResults;
@@ -1417,16 +1462,24 @@ private:
             SyncCreatureRegions();
     }
     void PopulateActiveRegions();
+    // Finds the generated water of a regional world. Empty in any other world.
+    luminumbra::ai::FindWater GeneratedWaterFinder();
     void EnterCoarseSimulation(entt::entity entity);
     void AdvanceCreatureRegions();
     std::vector<Vec3> CreatureCollisionCandidates() const;
     std::vector<entt::entity>
     PrepareCreatureControllers(const luminumbra::ai::CreatureTickAdmission& admission);
-    using CreatureCounts = std::map<RegionKey, std::size_t>;
+    // Counts of one tick, each taken when an animal first crosses a border of its kind.
+    struct CreatureCounts {
+        std::map<RegionKey, std::size_t> regions;
+        std::optional<luminumbra::ai::DistantPopulation> squares;
+    };
+    std::set<entt::entity> CrowdedOutCreatures(std::span<const Vec3> anchors) const;
+    bool MayRoam(entt::entity entity, const Vec3& from, const Vec3& to, CreatureCounts& counts);
     bool MoveCreature(entt::entity entity, const Vec3& proposed, CreatureCounts& counts);
     void StepCreatureControllers(std::span<const entt::entity> controllers, CreatureCounts& counts);
     // Death test shared with the decomposition stage; defined where the game-owned header lives.
-    bool CreatureIsDead(entt::entity entity);
+    bool CreatureIsDead(entt::entity entity) const;
     // Advances persistent creature regions when any are owned; returns whether they are.
     bool AdvancePersistentCreatureRegions() {
         const bool persistent = m_activeRegionsEnabled && !m_creatureOwners.empty();
@@ -1434,17 +1487,7 @@ private:
             AdvanceCreatureRegions();
         return persistent;
     }
-    void AdvanceCoarseCreatures(luminumbra::ai::CreatureTickAdmission& admission) {
-        luminumbra::ai::StepCoarseCreatures(m_registry,
-                                            admission,
-                                            *m_distantPolicy,
-                                            *m_speciesTable,
-                                            m_reproductionTuning,
-                                            m_activeRegionLedger,
-                                            m_numericSeed,
-                                            m_jobSystem,
-                                            m_regionCompletedWork);
-    }
+    void AdvanceCoarseCreatures(luminumbra::ai::CreatureTickAdmission& admission);
     // Collects controller continuations only while persistent regions are owned.
     std::vector<entt::entity>
     PrepareCreatureControllersWhen(bool persistent,
@@ -1466,6 +1509,8 @@ private:
     bool PrepareContainerSave(const Ecs::EntityRegistrySnapshot& plants, std::string& bytes);
     bool PrepareTraceFieldSave(std::string& bytes) const;
     void ClearTraceObserverState();
+    void ObserveTraceEvents(std::uint64_t tick,
+                            std::span<const std::pair<std::uint64_t, Vec3>> movers);
     void AdvanceSimulatedTraces(std::uint64_t tick);
     bool PrepareCreatureSave(const Ecs::EntityRegistrySnapshot& plants, std::string& bytes);
     RegionSchedule m_regionSchedule;
@@ -1482,6 +1527,8 @@ private:
     ScheduledFieldBuffers m_scheduledFieldBuffers; // Reused storage only.
     SimulatedTraceField m_traceField;
     ExploredAreaRecord m_exploredAreas;
+    DiscoveredPlaces m_discoveredPlaces;
+    PlaceSearchGate m_placeSearch; // Limits cost only.
     bool m_simulatedTracesEnabled = false;
     std::map<std::uint64_t, Vec3> m_traceMoverPrevious;
     std::map<std::uint64_t, std::uint8_t> m_traceFireStates;
@@ -1531,9 +1578,8 @@ private:
     [[nodiscard]] luminumbra::game::CombatWorld
     CombatScene(const std::vector<luminumbra::game::CombatTarget>& creatures) const;
     void ApplyCombat(const luminumbra::game::CombatReport& report, std::uint64_t tick);
-    void PutDown(GroundObject object,
-                 const body::SweepPose& from,
-                 std::array<std::int32_t, 3> velocity_mm_s);
+    void PutDown(GroundObject object, const body::SweepPose& at);
+    void Release(GroundObject object, const body::CustodyEvent& event, const body::BodyKey& owner);
     void DropHeldItems(const body::BodyKey& owner);
     [[nodiscard]] GroundObjectStore GroundObjectsToSave() const;
     void HoldUnsteppedBipeds(std::uint64_t tick);
@@ -1552,6 +1598,7 @@ private:
     void SettleWaterAuthority(bool deferred);
     void RunRegionScheduler(std::uint64_t current_tick);
     std::optional<std::int64_t> GroundHeightMm(const GroundObject& object);
+    bool PutGroundObject(GroundObject object);
     void AdvanceGroundObjects(std::uint64_t tick);
     // Stage existing field authority; publish only after the tick's consumers and work succeed.
     [[nodiscard]] std::optional<FieldPageState> PrepareScheduledFieldPages(std::uint64_t tick);
@@ -1648,6 +1695,7 @@ private:
         luminumbra::core::SimulationClock::kCanonicalTickRateHz, 2u};
     luminumbra::simulation::OrderedEventBus m_simulationEventBus;
     std::shared_ptr<Systems::SHIELD_WorldSystem> m_worldSystem;
+    std::unique_ptr<DrinkingPlaces> m_drinkingPlaces; // derived from the terrain, never saved
     std::unique_ptr<Systems::WaterSystem> m_waterSystem;
     std::unique_ptr<Systems::WindFieldSystem> m_windFieldSystem;
     std::unique_ptr<Systems::WeatherSystem> m_weatherSystem;

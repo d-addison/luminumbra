@@ -5,6 +5,7 @@
 #include "luminumbra_common/world/RockField.h"
 #include "rendering/Canopy.h"
 #include "rendering/CanopySurface.h"
+#include "rendering/CoverSurface.h"
 #include "rendering/FoliageGroundWork.h"
 #include "rendering/WorldKitDraws.h"
 
@@ -41,6 +42,8 @@ struct WorldKitContent {
     };
 
     std::optional<WorldContentKit> cover;
+    // Surface pages for the cover cards, or empty: cards keep the procedural blade.
+    std::optional<Rendering::CoverSurface> coverSurface;
     std::map<std::string, Model> plants; // Part id to its model. Cards cover the rest.
     std::optional<Trees> trees;
     std::vector<Model> rocks;

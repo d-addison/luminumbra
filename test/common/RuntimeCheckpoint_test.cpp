@@ -1,6 +1,8 @@
 #include "../support/GameSessionTestWorld.h"
 #include "../support/WaterSchedulerFixture.h"
 
+#include "luminumbra_common/ai/CreatureBodyCodec.h"
+#include "luminumbra_common/ai/EcologyHash.h"
 #include "luminumbra_common/core/IntegerPrimitives.h"
 #include "luminumbra_common/fields/EnergyFieldState.h"
 #include "luminumbra_common/game/RuntimeCheckpoint.h"
@@ -173,6 +175,34 @@ protected:
         ASSERT_NO_FATAL_FAILURE(Continue(session, hashes));
     }
 };
+
+TEST_F(RuntimeCheckpointTest, AVisitorGetsTheSameAnimalsWithTheirBodies) {
+    namespace A = luminumbra::ai;
+    const auto source = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "data/common";
+    for (const auto* folder : {"creatures/species", "sim"}) {
+        std::filesystem::create_directories(root.path() / "data/common" / folder);
+        std::filesystem::copy(source / folder,
+                              root.path() / "data/common" / folder,
+                              std::filesystem::copy_options::overwrite_existing);
+    }
+    auto host = Fresh();
+    host->SetReplicatedSimulationAnchors({});
+    for (int x = -2; x < 2; ++x)
+        host->PinActiveRegion({x, 0}, true);
+    ASSERT_NO_FATAL_FAILURE(Advance(*host));
+    const auto bodies = host->GetRegistry().view<A::CreatureBodyComponent>().size();
+    ASSERT_GT(bodies, 0u);
+    RuntimeCheckpointReport report;
+    std::string bytes;
+    const auto frozen = RuntimeCheckpoint::Capture(*host, report);
+    ASSERT_TRUE(frozen) << report.error;
+    ASSERT_TRUE(frozen->Encode(bytes, report)) << report.error;
+    const auto visited = RuntimeCheckpoint::Restore(bytes, Fresh(), root.path(), report);
+    ASSERT_TRUE(visited) << report.error;
+    EXPECT_EQ(visited->session().GetRegistry().view<A::CreatureBodyComponent>().size(), bodies);
+    EXPECT_EQ(A::ComputeEcologySubHash(visited->session().GetRegistry()),
+              A::ComputeEcologySubHash(host->GetRegistry()));
+}
 
 TEST_F(RuntimeCheckpointTest, ARestoredWorldShowsItsFarTerrainWithoutChangingIt) {
     const World::FarWorldAuthorityConfig config{

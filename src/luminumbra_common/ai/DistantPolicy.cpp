@@ -197,6 +197,41 @@ bool DistantPolicy::TryAdd(DistantPopulation& counts,
     return true;
 }
 
+SquareKey DistantPolicy::SquareAt(std::int64_t x_mm, std::int64_t z_mm) {
+    const auto square = [](std::int64_t mm) {
+        const auto quotient = mm / WildlifeBounds::kSquareMm;
+        return quotient - (mm % WildlifeBounds::kSquareMm < 0 ? 1 : 0);
+    };
+    return {square(x_mm), square(z_mm)};
+}
+
+bool DistantPolicy::SquareOpen(const DistantPopulation& counts,
+                               SquareKey square,
+                               bool predator) const {
+    if (!m_bounds)
+        return true;
+    const auto found = counts.squares.find(square);
+    const auto load = found == counts.squares.end() ? SquareLoad{} : found->second;
+    return load.animals < m_bounds->animals_per_square &&
+           (!predator || load.predators < m_bounds->predators_per_square);
+}
+
+void DistantPolicy::Arrive(DistantPopulation& counts, SquareKey square, bool predator) const {
+    if (!m_bounds)
+        return;
+    auto& load = counts.squares[square];
+    ++load.animals;
+    load.predators += predator ? 1 : 0;
+}
+
+void DistantPolicy::Leave(DistantPopulation& counts, SquareKey square, bool predator) const {
+    if (!m_bounds)
+        return;
+    auto& load = counts.squares.at(square);
+    --load.animals;
+    load.predators -= predator ? 1 : 0;
+}
+
 Json DistantPolicy::Document() const {
     Json rows = Json::object();
     for (const auto& [id, entry] : m_entries) {
@@ -219,6 +254,17 @@ Json DistantPolicy::Document() const {
         founders = Json::array();
         for (const auto species : *m_founders)
             founders.push_back(m_entries.at(species).name);
+    }
+    if (m_bounds) {
+        auto& bounds = document["population"]["bounds"];
+        bounds = {{"player_distance_m", m_bounds->player_distance_m},
+                  {"predator_distance_m", m_bounds->predator_distance_m},
+                  {"animals_per_square", m_bounds->animals_per_square},
+                  {"predators_per_square", m_bounds->predators_per_square},
+                  {"active_near_player", m_bounds->active_near_player},
+                  {"generalists", Json::array()}};
+        for (const auto species : m_bounds->generalists)
+            bounds["generalists"].push_back(m_entries.at(species).name);
     }
     // Preserve the canonical bytes of policies without plant overrides.
     for (const auto& [id, entry] : m_plants) {
@@ -269,7 +315,7 @@ DistantPolicy DistantPolicy::Resolve(const Json* document,
             }
         }
         const auto& limits = document->at("population");
-        Keys(limits, {"max_creatures", "max_per_species", "max_per_region", "founders"});
+        Keys(limits, {"max_creatures", "max_per_species", "max_per_region", "founders", "bounds"});
         const auto total = Integer(limits.at("max_creatures"), kMaxCreatures, 1);
         candidate.m_limits = {total,
                               Integer(limits.at("max_per_species"), total, 1),
@@ -286,6 +332,32 @@ DistantPolicy DistantPolicy::Resolve(const Json* document,
                             candidate.TryAdd(empty_region, found->second, 0, 0),
                         "Unknown, excluded or over-limit regional founder");
                 founders.push_back(found->second);
+            }
+        }
+        if (limits.contains("bounds")) {
+            const auto& row = limits.at("bounds");
+            Keys(row,
+                 {"player_distance_m",
+                  "predator_distance_m",
+                  "animals_per_square",
+                  "predators_per_square",
+                  "active_near_player",
+                  "generalists"});
+            const auto animals = Integer(row.at("animals_per_square"), total, 1);
+            auto& bounds = candidate.m_bounds.emplace(
+                WildlifeBounds{Integer(row.at("player_distance_m"), 256),
+                               Integer(row.at("predator_distance_m"), 256),
+                               animals,
+                               Integer(row.at("predators_per_square"), animals),
+                               Integer(row.at("active_near_player"), total, 1),
+                               {}});
+            const auto& names = row.at("generalists");
+            Require(names.is_array() && names.size() <= kMaxSpecies, "Invalid generalist list");
+            for (const auto& name : names) {
+                const auto found = species.find(name.get<std::string>());
+                Require(found != species.end() && candidate.Find(found->second) &&
+                            bounds.generalists.insert(found->second).second,
+                        "Unknown, excluded or repeated generalist");
             }
         }
         candidate.m_authored = true;

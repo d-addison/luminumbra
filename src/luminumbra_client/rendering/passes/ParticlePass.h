@@ -79,6 +79,8 @@ public:
     static constexpr std::size_t kInstanceStride = 24;
     // Streak aspect quantization: aspect in [1, ~16] -> unorm8 (aspect/16*255).
     static constexpr float kMaxStreakAspect = 16.0f;
+    // A mote right before the camera would draw as a large white disc.
+    static float AmbientMoteFade(float camera_metres);
     // Double-buffer the persistent mapping so the CPU writes frame N+1 while the
     // GPU may still be reading frame N (avoids a coherent-write hazard).
     static constexpr std::size_t kRingFrames = Rhi::ParticleBuffers::kRingFrames;

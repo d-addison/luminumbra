@@ -95,8 +95,7 @@ std::optional<ComputeStore::Kernel> ComputeStore::compile(std::string_view text,
     auto source = to_vulkan_compute(text, error);
     if (!source)
         return {};
-    auto shader =
-        compile_glsl(device_.device(), SHADER_TYPE_COMPUTE, "Compute", source->compute, error);
+    auto shader = compile_glsl(device_, SHADER_TYPE_COMPUTE, "Compute", source->compute, error);
     if (!shader)
         return {};
     return Kernel{std::move(*source), std::move(shader)};

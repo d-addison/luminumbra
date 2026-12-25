@@ -1,4 +1,5 @@
 #include "SessionActions.h"
+#include "../world/Hearths.h"
 
 #include "../components/PlantComponents.h"
 #include "../core/IntegerPrimitives.h"
@@ -7,7 +8,9 @@
 #include "../net/SessionJoinProtocol.h"
 #include "../systems/FarmingSystem.h"
 #include "../systems/SHIELD_WorldSystem.h"
+#include "../systems/WildTrees.h"
 #include "../world/GameSession.h"
+#include "ThrownItems.h"
 
 #include <algorithm>
 #include <bit>
@@ -27,54 +30,17 @@ using Result = SessionActionResult;
 using luminumbra::foliage::FarmingController;
 
 constexpr float kEyeHeight = 1.7f;
-constexpr float kPlantRadius = 3.0f; // as for the player of a world of its own
 constexpr float kItemRadius = 1.0f;
+constexpr float kHandHeight = 1.4f; // a throw starts here
 constexpr float kBodyHeight = 1.8f;
 constexpr float kBodyRadius = 0.5f;
 constexpr std::uint64_t kActionTicks = 6;
 constexpr std::uint16_t kMaxCount = 999;
 
-template<std::unsigned_integral T, typename Output>
-void Put(Output& out, T value) {
-    for (std::size_t i = 0; i < sizeof(T); ++i)
-        out.push_back(static_cast<typename Output::value_type>((value >> (8 * i)) & 255u));
-}
-
-template<std::unsigned_integral T, typename Input>
-T Get(const Input& in, std::size_t& at) {
-    std::uint64_t value = 0;
-    for (std::size_t i = 0; i < sizeof(T); ++i)
-        value |= std::uint64_t{static_cast<std::uint8_t>(in[at++])} << (8 * i);
-    return static_cast<T>(value);
-}
-
-void PutItem(std::string& out, const GroundObject& item) {
-    Put(out, item.id);
-    Put(out, item.type);
-    Put(out, std::bit_cast<std::uint64_t>(item.x_mm));
-    Put(out, std::bit_cast<std::uint64_t>(item.y_mm));
-    Put(out, std::bit_cast<std::uint64_t>(item.z_mm));
-    Put(out, item.spawn_tick);
-    Put(out, item.active_age);
-    Put(out, item.despawn_after);
-    Put(out, item.payload);
-    Put(out, item.flags);
-}
-
-GroundObject GetItem(std::string_view in, std::size_t& at) {
-    GroundObject item;
-    item.id = Get<std::uint64_t>(in, at);
-    item.type = Get<std::uint32_t>(in, at);
-    item.x_mm = std::bit_cast<std::int64_t>(Get<std::uint64_t>(in, at));
-    item.y_mm = std::bit_cast<std::int64_t>(Get<std::uint64_t>(in, at));
-    item.z_mm = std::bit_cast<std::int64_t>(Get<std::uint64_t>(in, at));
-    item.spawn_tick = Get<std::uint64_t>(in, at);
-    item.active_age = Get<std::uint32_t>(in, at);
-    item.despawn_after = Get<std::uint32_t>(in, at);
-    item.payload = Get<std::uint32_t>(in, at);
-    item.flags = Get<std::uint16_t>(in, at);
-    return item;
-}
+using SessionBytes::Get;
+using SessionBytes::GetItem;
+using SessionBytes::Put;
+using SessionBytes::PutItem;
 
 std::uint64_t SpeciesDigest(const std::vector<luminumbra::foliage::SpeciesTemplate>& species) {
     std::string bytes;
@@ -111,13 +77,19 @@ struct Actor {
     Vec3 aim;
     SessionActions::Player& player;
     const std::vector<luminumbra::foliage::SpeciesTemplate>& species;
+    SessionDeed& deed;
+
+    void Handled(const GroundObject& item) const {
+        deed.item = item.id;
+        deed.item_type = item.type;
+    }
 
     Result EditGround(bool fill) const {
         // Ground must not grow into anybody.
         const auto touched = [&](const World::PlayerAvatar& avatar) {
-            Vec3 near = avatar.position;
-            near.y = std::clamp(aim.y, near.y, near.y + kBodyHeight);
-            return glm::distance(near, aim) < kSessionDigRadius + kBodyRadius;
+            Vec3 nearest = avatar.position;
+            nearest.y = std::clamp(aim.y, nearest.y, nearest.y + kBodyHeight);
+            return glm::distance(nearest, aim) < kSessionDigRadius + kBodyRadius;
         };
         if (fill && std::ranges::any_of(avatars, touched))
             return Result::Occupied;
@@ -150,7 +122,10 @@ struct Actor {
 
     Result Tend() const {
         auto& registry = session.GetRegistry();
-        const auto plant = FarmingController::NearestPlant(registry, aim, kPlantRadius);
+        const auto* world = session.GetWorldSystem();
+        if (!world)
+            return Result::Unsupported;
+        const auto plant = luminumbra::foliage::TendedPlantAt(registry, *world, aim, tick);
         if (plant == entt::null)
             return Result::NothingThere;
         FarmingController farm{.seeds = player.seeds};
@@ -204,6 +179,7 @@ struct Actor {
         player.items[*place] = session.TakeGroundObject(chosen);
         if (!player.items[*place])
             return Result::Unavailable;
+        Handled(*player.items[*place]);
         if (!player.items[player.in_hand])
             player.in_hand = *place;
         return Result::Done;
@@ -213,12 +189,18 @@ struct Actor {
         auto& held = player.items[player.in_hand];
         if (!held)
             return Result::NothingHeld;
-        auto item = *held;
-        item.x_mm = action.aim_mm[0];
-        item.y_mm = action.aim_mm[1];
-        item.z_mm = action.aim_mm[2];
-        if (!session.ReturnGroundObject(item))
+        const auto hand =
+            SessionActionAim(avatars[self.avatar].position + Vec3(0.0f, kHandHeight, 0.0f));
+        if (!hand)
             return Result::Unavailable;
+        auto item = *held;
+        item.x_mm = (*hand)[0];
+        item.y_mm = (*hand)[1];
+        item.z_mm = (*hand)[2];
+        auto* const thrown = session.Thrown();
+        if (!thrown || !thrown->Throw(self.player, item, action.aim_mm))
+            return Result::Unavailable;
+        Handled(item);
         held.reset();
         return Result::Done;
     }
@@ -229,7 +211,24 @@ struct Actor {
         if (!player.items[action.subject])
             return Result::NothingHeld;
         player.in_hand = static_cast<std::uint8_t>(action.subject);
+        Handled(*player.items[player.in_hand]);
         return Result::Done;
+    }
+
+    // The hearths are a module of their own, so the fire answers in the tick that comes next.
+    // Done says that the player reached it.
+    Result TendFire() const {
+        const std::uint32_t id = action.subject & 255u;
+        const std::uint32_t act = action.subject >> 8;
+        if (id == 0 || id > Hearths::kMaxHearths ||
+            act > static_cast<std::uint32_t>(HearthAction::PutOut))
+            return Result::Unsupported;
+        const auto sent = session.SubmitCommand(
+            HearthTendCommand(id, static_cast<HearthAction>(act), action.aim_mm),
+            {Commands::EntryPoint::Headless, Commands::Authority::Authoritative});
+        return sent.status == Commands::Status::Queued || sent.status == Commands::Status::Ok
+                   ? Result::Done
+                   : Result::Unavailable;
     }
 
     Result Run() const {
@@ -254,6 +253,8 @@ struct Actor {
                 return Equip();
             case Kind::Strike:
                 break; // a swing is body input, see game/LiveCombat.h
+            case Kind::TendFire:
+                return TendFire();
         }
         return Result::Unsupported;
     }
@@ -304,8 +305,32 @@ void SessionActions::Apply(GameSession& session,
     const Vec3 aim(static_cast<float>(action.aim_mm[0]) * 0.001f,
                    static_cast<float>(action.aim_mm[1]) * 0.001f,
                    static_cast<float>(action.aim_mm[2]) * 0.001f);
+    SessionDeed deed{.tick = tick,
+                     .player = player,
+                     .kind = action.kind,
+                     .at_mm = action.aim_mm,
+                     .subject = action.subject};
     state.last_result =
-        Actor{session, avatars, roster, *self, tick, action, aim, state, m_seeds->species}.Run();
+        Actor{session, avatars, roster, *self, tick, action, aim, state, m_seeds->species, deed}
+            .Run();
+    if (state.last_result == Result::Done)
+        m_deeds.push_back(deed);
+}
+
+void SessionActions::Begin() {
+    m_deeds.clear();
+}
+
+bool SessionActions::ItemsAreElsewhere(const GameSession& session) const {
+    const auto* thrown = session.Thrown();
+    return std::ranges::any_of(m_players, [&](const auto& entry) {
+        return std::ranges::any_of(entry.second.items, [&](const auto& item) {
+            return item && ((thrown && thrown->Flies(item->id)) ||
+                            std::ranges::any_of(session.BodyCustody(), [&](const auto& held) {
+                                return held.object.key.id == item->id;
+                            }));
+        });
+    });
 }
 
 void SessionActions::Depart(GameSession& session, std::uint64_t player, const Vec3& position) {
@@ -405,6 +430,7 @@ bool SessionActions::RestoreSaved(std::string_view bytes) {
     if (std::ranges::adjacent_find(items) != items.end())
         return false;
     m_players = std::move(players);
+    m_deeds.clear();
     return true;
 }
 

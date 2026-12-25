@@ -1,76 +1,39 @@
 #include "HostSecret.h"
 
+#include "PrivateKeyFile.h"
 #include "luminumbra_common/net/SessionProof.h"
 
-#include <array>
-#include <fstream>
-#include <system_error>
-
 namespace Luminumbra::Server {
-namespace {
-namespace fs = std::filesystem;
 
-bool Read(const fs::path& file, Net::SessionCredential& secret) {
-    // One byte more than the secret shows a file that is too long.
-    std::array<char, std::tuple_size_v<Net::SessionCredential> + 1> bytes{};
-    std::ifstream in(file, std::ios::binary);
-    in.read(bytes.data(), bytes.size());
-    if (in.bad() || in.gcount() != static_cast<std::streamsize>(secret.size()))
-        return false;
-    for (std::size_t i = 0; i < secret.size(); ++i)
-        secret[i] = static_cast<std::uint8_t>(bytes[i]);
-    return true;
-}
-
-bool Write(const fs::path& file, const Net::SessionCredential& secret) {
-    std::error_code error;
-    fs::create_directories(file.parent_path(), error);
-    auto draft = file;
-    draft += ".new";
-    fs::remove(draft, error);
-    {
-        std::ofstream out(draft, std::ios::binary);
-        if (!out)
-            return false;
-        // Closed to others while it is still empty.
-        fs::permissions(draft,
-                        fs::perms::owner_read | fs::perms::owner_write,
-                        fs::perm_options::replace,
-                        error);
-        if (!error) {
-            for (const auto byte : secret)
-                out.put(static_cast<char>(byte));
-        }
-        out.close();
-        if (error || !out) {
-            fs::remove(draft, error);
+bool OpenHostSecret(const std::filesystem::path& file,
+                    Net::SessionCredential& secret,
+                    std::string& error) {
+    const auto name = file.filename().string();
+    auto found = ReadPrivateFile(file, secret);
+    if (found == PrivateFileRead::Missing) {
+        auto made = Net::TryMakeSessionSecret();
+        if (!made) {
+            error = "The computer gave no random bytes for the host key " + name;
             return false;
         }
+        const auto created = CreatePrivateFile(file, *made);
+        if (created == PrivateFileCreate::Ok)
+            secret = *made;
+        Net::WipeSecret(*made);
+        if (created == PrivateFileCreate::Ok)
+            return true;
+        if (created == PrivateFileCreate::Failed) {
+            error = "The host key " + name + " cannot be written";
+            return false;
+        }
+        // Two first runs at once use the key of the faster one.
+        found = ReadPrivateFile(file, secret);
     }
-    fs::rename(draft, file, error);
-    if (!error)
+    if (found == PrivateFileRead::Ok)
         return true;
-    std::error_code ignored;
-    fs::remove(draft, ignored);
-    return false;
-}
-} // namespace
-
-bool OpenHostSecret(const fs::path& file, Net::SessionCredential& secret, std::string& error) {
-    std::error_code failure;
-    const bool exists = fs::exists(file, failure);
-    if (exists && Read(file, secret))
-        return true;
-    if (exists || failure) {
-        error = "The host key " + file.filename().string() +
-                " cannot be read. Remove it to host again. Players of your worlds then return "
-                "as new players";
-        return false;
-    }
-    secret = Net::MakeSessionSecret();
-    if (Write(file, secret))
-        return true;
-    error = "The host key " + file.filename().string() + " cannot be written";
+    error = "The host key " + name +
+            " cannot be read. Remove it to host again. Players of your worlds then return "
+            "as new players";
     return false;
 }
 

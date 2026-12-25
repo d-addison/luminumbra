@@ -2,7 +2,9 @@
 
 #include "BackdropBlurQuality.h"
 #include "GraphicsSettingsState.h"
+#include "ui/AccessibilityModel.h"
 #include "ui/GameUiActions.h"
+#include "ui/ScreenText.h"
 #include "ui/core/ScreenRegistry.h"
 #include "ui/core/ScreenStack.h"
 
@@ -82,6 +84,9 @@ struct SettingsBridge {
     // Refused rebind or duplicate saved bindings; empty when there is nothing to report.
     std::function<std::string()> GetKeybindStatus;
     std::function<void(const std::string&)> BeginRebind;
+    // The same for controller buttons.
+    std::function<std::string(const std::string&)> GetPadBinding;
+    std::function<void(const std::string&)> BeginPadRebind;
     // Developer preferences share the console registry authority.
     std::function<bool()> GetPerfHud;
     std::function<void(bool)> SetPerfHud;
@@ -132,6 +137,10 @@ public:
     bool Back();
     void ApplyTheme();
     bool SetThemeId(const std::string& id);
+    // Colours for a colour-vision difference, on top of the chosen theme.
+    void SetColorVision(const std::string& id);
+    // Shows the screens in a catalog of data/locales, now and for every later screen.
+    void SetLanguage(const std::string& tag);
     const UI::Theme& CurrentTheme() const {
         return m_fileInterface.theme;
     }
@@ -175,6 +184,7 @@ public:
         std::string worldType = "default";
         std::string seed;
         std::vector<WorldGenParam> params;
+        bool wildfire = false; // the rule of the new world
         int pane_x = 0;
         int pane_y = 0;
         int pane_w = 0;
@@ -362,10 +372,15 @@ private:
     void Checkpoint();
     void GenerateSettings(Rml::ElementDocument* document);
     std::span<const UI::Parameter> SettingsSchema() const;
+    void ListWorldTypes(Rml::ElementDocument* document);
+    void ShowPadBinding(Rml::ElementDocument* document, const std::string& action);
     std::string m_activeDocument;
     std::string m_activeBodyId;
     std::uint64_t m_documentGeneration = 0;
     std::string m_selectedWorldId;
+
+    UI::ColorVisionPalette m_colorVision = UI::ColorVisionPalette::Default;
+    UI::ScreenText m_screenText;
 
     // The asset root the file interface resolves against.
     std::string m_assetRoot;

@@ -6,8 +6,9 @@
 // Coarse: certified route segments move it, at a cadence, with no actions or contacts.
 // Suspended: nothing moves and no clock runs. The body waits for its region or a slot.
 //
-// Every function works on ticks and integers and reads no global state. No session calls
-// this yet: see "Body tier transfer" in docs/creature-entities.md.
+// Every function works on ticks and integers and reads no global state. The session uses
+// the plan. The pool moves wait for the common body step to drive creatures: see "Body tier
+// transfer" in docs/creature-entities.md.
 
 #include "ai/CreatureBodyCodec.h"
 #include "body/BodyContinuation.h"

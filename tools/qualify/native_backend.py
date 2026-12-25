@@ -230,6 +230,8 @@ class Session:
             run_qualification.seed_preset(directory, preset)
         environment = run_qualification.isolated_environment(directory)
         environment.update(LUMIN_RHI=backend, LUMIN_GL_DEBUG="1", **dict(extra))
+        if backend == "vulkan":  # Prove the shaders that ship, not ones compiled in play.
+            environment["LUMIN_VULKAN_MODULES"] = "require"
         return environment
 
     def common(self, directory, size):
@@ -415,6 +417,8 @@ class Session:
         """The single-pass comparisons, which also hold the resize and recovery tests."""
         report = self.out / "passes.xml"
         environment = run_qualification.sanitized_environment()
+        # These tests read each program's source, which a cached program does not have.
+        environment["LUMINUMBRA_SHADER_CACHE"] = "0"
         if self.args.vendor is not None and not self.args.software:
             environment["LUMINUMBRA_VULKAN_VENDOR"] = f"0x{self.args.vendor:04X}"
         code = launch([str(self.args.passes), f"--gtest_output=xml:{report}"], environment,
@@ -475,6 +479,8 @@ class Session:
 def read_tests(report):
     results = {}
     for case in ElementTree.parse(report).getroot().iter("testcase"):
+        if case.get("name", "").startswith("DISABLED_") and case.get("status") == "notrun":
+            continue  # Another test starts this one in a process of its own.
         state = ("failed" if case.find("failure") is not None else
                  "skipped" if case.find("skipped") is not None or case.get("status") != "run"
                  else "passed")

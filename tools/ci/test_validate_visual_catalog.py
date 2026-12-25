@@ -58,7 +58,7 @@ class CatalogTests(unittest.TestCase):
 
     def test_restored_catalog_and_baselines_validate(self):
         self.assertEqual([], check.validate(self.data, self.root))
-        self.assertEqual(79, len(self.data["rows"]))
+        self.assertEqual(81, len(self.data["rows"]))
         self.assertEqual(96, len(self.row("R01")["required_variants"]))
 
     def test_omitted_group_cannot_shrink_denominator(self):

@@ -1,3 +1,4 @@
+#include "BuiltinShaders.h"
 #include "FullscreenDevice.h"
 
 #include "../../RenderResourceRegistry.h"
@@ -10,33 +11,6 @@
 namespace Luminumbra::Rendering::Rhi::DiligentBackend {
 namespace {
 using namespace Diligent;
-
-constexpr char fill_fragment[] = "#version 450 core\n"
-                                 "layout (location = 0) out vec4 color;\n"
-                                 "uniform vec4 u_color;\n"
-                                 "void main() {\n"
-                                 "    color = u_color;\n"
-                                 "}\n";
-// A blit whose edges may be the wrong way round. OpenGL leaves pixels alone that come
-// from outside the source.
-constexpr char copy_fragment[] =
-    "#version 450 core\n"
-    "layout (location = 0) out vec4 color;\n"
-    "uniform sampler2D u_source;\n"
-    "uniform vec2 u_from;\n"
-    "uniform vec2 u_to;\n"
-    "uniform vec2 u_scale;\n"
-    "uniform bool u_linear;\n"
-    "void main() {\n"
-    "    vec2 position = u_from + (gl_FragCoord.xy - u_to) * u_scale;\n"
-    "    vec2 size = vec2(textureSize(u_source, 0));\n"
-    "    if (any(lessThan(position, vec2(0.0))) || any(greaterThanEqual(position, size)))\n"
-    "        discard;\n"
-    "    if (u_linear)\n"
-    "        color = textureLod(u_source, position / size, 0.0);\n"
-    "    else\n"
-    "        color = texelFetch(u_source, ivec2(position), 0);\n"
-    "}\n";
 
 std::uint32_t components(UniformType type) {
     switch (type) {

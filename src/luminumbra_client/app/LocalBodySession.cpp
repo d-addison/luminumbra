@@ -181,12 +181,12 @@ void LocalBodySession::ShowRemote(const body::BodyState& state) {
     constexpr std::int64_t kJumpMm = 2000;
     const auto* predicted = m_remote->Predicted();
     const auto& shown = predicted ? *predicted : state;
-    bool near = state.session_epoch == m_current.session_epoch;
+    bool close = state.session_epoch == m_current.session_epoch;
     for (std::size_t axis = 0; axis < 3; ++axis) {
         const auto step = shown.position_mm[axis] - m_current.position_mm[axis];
-        near = near && step <= kJumpMm && step >= -kJumpMm;
+        close = close && step <= kJumpMm && step >= -kJumpMm;
     }
-    m_previous = near ? m_current : shown;
+    m_previous = close ? m_current : shown;
     m_current = shown;
     GatherCover();
 }

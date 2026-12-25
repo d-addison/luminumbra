@@ -96,6 +96,16 @@ struct UserSettings {
     std::string audio_preset = "natural"; // natural, clear or night
     // controls: logical InputAction name -> GLFW key code. Ordered for deterministic save.
     std::map<std::string, int> keybinds;
+    // Changed controls only: action name -> mouse button (-1 = none), and action name ->
+    // controller buttons as text ("LeftBumper+A", "" = none).
+    std::map<std::string, int> mouse_binds;
+    std::map<std::string, std::string> pad_binds;
+    // Action name -> press once to switch (true) or hold (false). Absent = the action's default.
+    std::map<std::string, bool> toggle_actions;
+    bool invert_look = false;
+    // accessibility and language
+    std::string color_vision = "default"; // default, protanopia, deuteranopia or tritanopia
+    std::string language = "en-US";       // a catalog in data/locales
     GraphicsSettings graphics;
 };
 

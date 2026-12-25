@@ -2,6 +2,7 @@
 #include "AuthorityContributor.h"
 #include "ComponentMember.h"
 #include "CreatedWorldArtifacts.h"
+#include "DiscoveredPlacesPersistence.h"
 #include "ExploredAreaPersistence.h"
 #include "PublicationFilesystem.h"
 #include "RecoveryDurability.h"
@@ -4269,6 +4270,7 @@ WorldPersistenceInventory ReadWorldPersistenceInventory(const std::filesystem::p
             entry_path == save_dir / Luminumbra::Containers::kContainerStatePath ||
             entry_path == save_dir / Luminumbra::Persistence::kTraceFieldStatePath ||
             entry_path == save_dir / Luminumbra::Persistence::kExploredAreaPath ||
+            entry_path == save_dir / Luminumbra::Persistence::kDiscoveredPlacesPath ||
             entry_path == save_dir / Luminumbra::Persistence::kComponentStatePath ||
             entry_path == save_dir / SimulationPendingState::kMember ||
             entry_path == WorldSaveService::ground_objects_path(save_dir) ||
@@ -5038,6 +5040,7 @@ std::string VerifySnapshotIndex(const std::filesystem::path& save_dir,
                                               Luminumbra::Containers::kContainerStatePath,
                                               Luminumbra::Persistence::kTraceFieldStatePath,
                                               Luminumbra::Persistence::kExploredAreaPath,
+                                              Luminumbra::Persistence::kDiscoveredPlacesPath,
                                               Luminumbra::Persistence::kComponentStatePath,
                                               "chunks/region/field-pages.fpg",
                                               "chunks/region/active-regions.arl"};
@@ -8705,6 +8708,8 @@ bool WorldSaveService::member_digest_cancellable(const std::filesystem::path& sa
             maximum = Luminumbra::Persistence::kMaxTraceFieldBytes;
         else if (relative == Luminumbra::Persistence::kExploredAreaPath)
             maximum = Luminumbra::Persistence::kMaxExploredAreaBytes;
+        else if (relative == Luminumbra::Persistence::kDiscoveredPlacesPath)
+            maximum = Luminumbra::Persistence::kMaxDiscoveredPlacesBytes;
         else if (relative == Luminumbra::Persistence::kComponentStatePath)
             maximum = ComponentRegistry::kMaxBytes;
         else if (relative == "chunks/region/ground-objects.json")
@@ -8800,6 +8805,10 @@ bool WorldSaveService::member_digest_cancellable(const std::filesystem::path& sa
             world::ExploredAreaRecord explored;
             if (!Luminumbra::Persistence::DecodeExploredAreas(
                     member_bytes, WorldSaveService::kTerrainGenerationRevision, explored, error))
+                return false;
+        } else if (relative == Luminumbra::Persistence::kDiscoveredPlacesPath) {
+            world::DiscoveredPlaces places;
+            if (!Luminumbra::Persistence::DecodeDiscoveredPlaces(member_bytes, places, error))
                 return false;
         } else if (relative == Luminumbra::Persistence::kComponentStatePath) {
             // Framing only: the session decides whether it knows these components.
@@ -11210,6 +11219,10 @@ bool WorldSaveService::load_world_impl(WorldStreamingState& state,
             if (!ReadExploredAreaMember(
                     save_dir, stop, kTerrainGenerationRevision, explored, explored_error))
                 return reject(explored_error);
+            world::DiscoveredPlaces places;
+            std::string places_error;
+            if (!ReadDiscoveredPlacesMember(save_dir, stop, places, places_error))
+                return reject(places_error);
             const SavedInputFile creature_input(save_dir / kSessionRosterPath);
             const SavedInputFile container_input(save_dir / Containers::kContainerStatePath);
             // Only a regional world draws container ids from the ledger's allocator.

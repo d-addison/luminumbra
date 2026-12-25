@@ -39,9 +39,7 @@
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/world/ActiveRegionLedger.h"
 #include "luminumbra_common/world/AuthorityBootDescriptor.h"
-#include "luminumbra_common/world/BodyNeeds.h"
 #include "luminumbra_common/world/GameSession.h"
-#include "luminumbra_common/world/Hearths.h"
 #include "luminumbra_common/world/PlayerAvatar.h"
 #include "luminumbra_common/world/ScriptPackages.h"
 
@@ -55,8 +53,10 @@ struct ReplayHeader;
 
 namespace Luminumbra::world {
 struct SessionAction;
+struct SessionDeed;
 struct SessionHands;
 struct SessionRecord;
+struct ThrownItem;
 } // namespace Luminumbra::world
 
 namespace Luminumbra::Server {
@@ -412,6 +412,8 @@ public:
                        std::span<const luminumbra::body::BodyIntentV1> commands);
     // What the player carries and how its last action ended. Null before its first action.
     [[nodiscard]] const world::SessionHands* SessionActionState(std::uint64_t player) const;
+    // What all players did in the newest tick.
+    [[nodiscard]] std::span<const world::SessionDeed> SessionDeeds() const;
     // Joining side: continues the host's world from its checkpoint. After false the runner
     // is of no more use. scratch_parent must exist.
     [[nodiscard]] bool RestoreSession(std::string_view checkpoint,
@@ -668,10 +670,8 @@ private:
     // players and reads cold data from the scratch directory of the restored world.
     struct SessionParts;
     std::shared_ptr<SessionParts> m_parts;
-    // m_session calls into the packages and hearths until it is destroyed.
+    // m_session calls into the packages until it is destroyed.
     world::ScriptPackages m_packages;
-    world::Hearths m_hearths;
-    world::BodyNeedsModule m_needs{m_hearths};
     std::unique_ptr<world::GameSession> m_session;
     const Net::SessionTickRecord* m_sessionRecord = nullptr;
     bool m_sessionRecordApplied = false;

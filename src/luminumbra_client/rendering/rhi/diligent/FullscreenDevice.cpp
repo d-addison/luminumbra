@@ -5,6 +5,7 @@
 #include "../AtlasBake.h"
 #include "../FoliageDraw.h"
 #include "../SceneDraw.h"
+#include "BuiltinShaders.h"
 #include "GlslShader.h"
 #include "GpuTimestamps.h"
 
@@ -33,31 +34,6 @@ const VertexLayout& dome_layout() {
     static const VertexLayout layout{{{0, 0, 3}}, {{3 * sizeof(float)}}};
     return layout;
 }
-
-// The corners come from the vertex number, so a scaled copy needs no buffer.
-constexpr char scaled_vertex[] =
-    "#version 450 core\n"
-    "void main() {\n"
-    "    vec2 corner = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);\n"
-    "    gl_Position = vec4(corner * 2.0 - 1.0, 0.0, 1.0);\n"
-    "}\n";
-// Same texel choice as an OpenGL blit. Linear reads stay inside the source region.
-constexpr char scaled_fragment[] =
-    "#version 450 core\n"
-    "layout (location = 0) out vec4 color;\n"
-    "uniform sampler2D u_source;\n"
-    "uniform vec2 u_scale;\n"
-    "uniform vec2 u_extent;\n"
-    "uniform bool u_linear;\n"
-    "void main() {\n"
-    "    vec2 position = gl_FragCoord.xy * u_scale;\n"
-    "    if (u_linear) {\n"
-    "        vec2 inside = clamp(position, vec2(0.5), u_extent - 0.5);\n"
-    "        color = textureLod(u_source, inside / vec2(textureSize(u_source, 0)), 0.0);\n"
-    "    } else {\n"
-    "        color = texelFetch(u_source, ivec2(position), 0);\n"
-    "    }\n"
-    "}\n";
 
 // Whether the parameter can hold this kind of value.
 bool accepts(const UniformField& field, const UniformWrite& value) {
@@ -223,11 +199,11 @@ bool FullscreenDevice::link(Program& program, std::string& error, bool writes) {
         error = "the program numbers its triangles, and this device cannot";
         return false;
     }
-    program.vertex =
-        compile_glsl(device, SHADER_TYPE_VERTEX, "Fullscreen vertex", program.source.vertex, error);
+    program.vertex = compile_glsl(
+        device_, SHADER_TYPE_VERTEX, "Fullscreen vertex", program.source.vertex, error);
     if (program.vertex)
         program.fragment = compile_glsl(
-            device, SHADER_TYPE_PIXEL, "Fullscreen fragment", program.source.fragment, error);
+            device_, SHADER_TYPE_PIXEL, "Fullscreen fragment", program.source.fragment, error);
     if (!program.vertex || !program.fragment)
         return false;
     program.values = program.source.defaults;
@@ -754,7 +730,7 @@ void FullscreenDevice::name_program(ProgramHandle program) {
 // While a diagnostic capture is attached to the target, every draw to it also writes the
 // identity plane or, if its program knows no identities, leaves that plane alone.
 void FullscreenDevice::add_identities(const Program& program, Step& step) {
-    constexpr std::size_t location = 6; // That of the output in diagnostic_ids.glsl.
+    constexpr std::size_t location = 6; // That of the shaders' gDiagnosticIds output.
     auto* capture = GBufferDiagnosticCapture::Current();
     const auto first = step.state.first_output;
     if (!capture || !capture->attached_target() || first > location || step.layer >= 0 ||

@@ -653,6 +653,7 @@ TEST(TemporalAudit, FixedSiteRuntimeAdmissionChecksEveryInputBeforeStartupWrites
                                             "--timelapse-living",
                                             "--timelapse-calm",
                                             "--timelapse-fire",
+                                            "--timelapse-hearth",
                                             "--timelapse-dig",
                                             "--timelapse-vista",
                                             "--timelapse-drain",

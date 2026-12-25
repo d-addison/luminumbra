@@ -4,9 +4,9 @@
 // network list or a typed address. It owns the hosted world and the player's visit, and says
 // what the page shows. The host's own player joins like everybody else. It draws nothing.
 
-#include "SessionCredentials.h"
+#include "HostedSave.h"
+#include "PlayerKey.h"
 #include "SessionVisit.h"
-#include "WorldCopy.h"
 
 #include "luminumbra_common/net/ServerBrowser.h"
 #include "luminumbra_common/net/SessionWorldQuery.h"
@@ -124,18 +124,14 @@ private:
     bool Ready();
     bool Refuse(std::string notice);
     bool StartHost(Server::ServerWorldRunnerConfig world, std::string server_name);
-    bool BeginVisit(std::string address,
-                    std::uint16_t port,
-                    std::string seed,
-                    std::string preset,
-                    std::string remember_as = {});
+    bool BeginVisit(std::string address, std::uint16_t port, std::string seed, std::string preset);
     void PollCopy();
     void PollHost();
     void PollAddress();
     void PollVisit(Clock::time_point now);
 
     PlayTogetherConfig m_config;
-    SessionCredentials m_credentials;
+    PlayerKey m_key;
     Server::SessionHost m_host;
     // After the host, so that the visit ends first.
     SessionVisit m_visit;

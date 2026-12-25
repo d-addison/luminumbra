@@ -1,5 +1,6 @@
 #include "../support/GameSessionTestWorld.h"
 #include "../support/SystemConfigVariants.h"
+#include "ai/CreatureBodyCodec.h"
 #include "ai/CreaturePersistence.h"
 #include "ai/ThirstSystem.h"
 #include "components/AlarmComponents.h"
@@ -9,11 +10,13 @@
 #include "components/PackHunterComponents.h"
 #include "components/ScavengerComponent.h"
 #include "components/TerritoryComponents.h"
+#include "components/ThirstComponents.h"
 #include "core/JobSystem.h"
 #include "foliage/SpeciesRegistry.h"
 #include "simulation/RegionObservation.h"
 #include "systems/PhysicsSystem.h"
 #include "systems/RegionalFoliage.h"
+#include "world/DrinkingPlaces.h"
 
 #include <gtest/gtest.h>
 
@@ -42,6 +45,7 @@ struct CreatureWorld {
     GameSession game;
     world::RegionSchedulerConfig schedule{.hold_ticks = 100, .reduced_shift = 4};
     Json founders;
+    Json bounds;
     unsigned travel = 0;
     unsigned limit = 8;
 
@@ -68,6 +72,12 @@ struct CreatureWorld {
                                     {"max_per_region", limit},
                                     {"founders", founders}};
             policy["creature_species"]["deer"]["coarse_travel_m_per_cadence"] = travel;
+        }
+        if (!bounds.is_null()) {
+            policy["population"]["bounds"] = bounds;
+            for (const auto& name : founders)
+                policy["creature_species"][name.get<std::string>()] =
+                    policy["creature_species"]["deer"];
         }
         if (cap)
             policy["plant_species"]["wheat"] = {{"max_cadence_shift", 1},
@@ -351,9 +361,21 @@ void ControllerJourney(unsigned workers, std::vector<std::string>& hashes) {
     ASSERT_NO_FATAL_FAILURE(Tick(game));
     hashes.push_back(A::ComputeEcologySubHash(r));
     EXPECT_EQ(A::ComputeEcologySubHash(restored.GetRegistry()), hashes.back());
-    const auto before = A::ComputeEcologySubHash(r);
+    const auto awake = A::ComputeEcologySubHash(r);
     game.SetReplicatedSimulationAnchors({});
     world.State(origin, RegionState::Frozen);
+    ASSERT_NO_FATAL_FAILURE(Tick(game));
+    // A frozen region suspends the bodies in it. Nothing else about them changes.
+    for (const auto other : r.view<A::CreatureBodyComponent>()) {
+        auto& tier = r.get<A::CreatureBodyComponent>(other).tier;
+        EXPECT_EQ(tier, A::CreatureBodyTier::Suspended);
+        tier = r.get<C::CreatureCoarseComponent>(other).tier == CreatureTier::Full
+                   ? A::CreatureBodyTier::Full
+                   : A::CreatureBodyTier::Coarse;
+    }
+    EXPECT_EQ(A::ComputeEcologySubHash(r), awake);
+    ASSERT_NO_FATAL_FAILURE(Tick(game));
+    const auto before = A::ComputeEcologySubHash(r);
     ASSERT_NO_FATAL_FAILURE(Tick(game));
     EXPECT_EQ(A::ComputeEcologySubHash(r), before);
     EXPECT_TRUE(r.view<C::CreaturePhysicsComponent>().empty());
@@ -714,11 +736,229 @@ TEST(GameSessionCreatures, AShippedNewWorldHasPersistentAnimals) {
         ASSERT_NO_FATAL_FAILURE(Tick(game));
     const auto animals = game.GetRegistry().view<C::CreatureRegionComponent>().size();
     EXPECT_GT(animals, 16u);
+    const auto bodies = [](GameSession& session) {
+        return session.GetRegistry().view<A::CreatureBodyComponent>().size();
+    };
+    EXPECT_EQ(bodies(game), animals);
 
+    const auto exported = root.path() / "exported";
+    ASSERT_TRUE(game.SaveWorldStateTo(exported));
+    std::ifstream file(exported / A::kCreaturePath);
+    const std::string saved{std::istreambuf_iterator<char>(file), {}};
+    EXPECT_NE(saved.find(A::kCreatureBodySchema), std::string::npos);
     ASSERT_TRUE(game.SaveWorldState());
     GameSession restored;
     configure(restored);
     ASSERT_TRUE(restored.LoadWorld(game.GetMetadata().worldId)) << restored.GetWorldOpenError();
     EXPECT_EQ(restored.GetRegistry().view<C::CreatureRegionComponent>().size(), animals);
+    EXPECT_EQ(bodies(restored), animals);
+    EXPECT_EQ(A::ComputeEcologySubHash(restored.GetRegistry()),
+              A::ComputeEcologySubHash(game.GetRegistry()));
+}
+
+TEST(GameSessionCreatures, AThirstyAnimalDrinksFromTheGeneratedWater) {
+    CreatureWorld world;
+    auto preset = TestSupport::SpeciesIdentityFixture::Preset();
+    preset["generation_params"]["terrain"]["height_offset"] = 0.0; // rolling land and pools
+    std::ofstream(world.fixture.Root() / "worlds/atlas/presets/default.json",
+                  std::ios::binary | std::ios::trunc)
+        << preset.dump();
+    ASSERT_NO_FATAL_FAILURE(world.Start());
+    auto& game = world.game;
+    auto& terrain = *game.GetWorldSystem();
+
+    // The answer does not depend on what was asked before.
+    world::DrinkingPlaces forward(terrain);
+    world::DrinkingPlaces backward(terrain);
+    std::vector<std::optional<A::NearWater>> answers;
+    for (int x = 0; x < 512; x += 24)
+        answers.push_back(forward.Nearest(static_cast<float>(x), 100.0f));
+    std::optional<A::NearWater> water;
+    for (int x = 504; x >= 0; x -= 24) {
+        const auto found = backward.Nearest(static_cast<float>(x), 100.0f);
+        const auto& expected = answers[static_cast<std::size_t>(x / 24)];
+        ASSERT_EQ(found.has_value(), expected.has_value()) << x;
+        if (!found)
+            continue;
+        EXPECT_EQ(found->x, expected->x);
+        EXPECT_EQ(found->z, expected->z);
+        EXPECT_LE(terrain.GetTerrainHeightAt(found->x, found->z),
+                  terrain.WaterLevelAt(found->x, found->z));
+        if (found->x > 16.0f && found->x < 496.0f)
+            water = found;
+    }
+    ASSERT_TRUE(water) << "this terrain should hold water";
+
+    game.PinActiveRegion(origin, true);
+    game.SetReplicatedSimulationAnchors({{water->x, 10.0f, water->z}});
+    const auto animal = world.Add({water->x + 2.0f, 1.0f, water->z});
+    auto& registry = game.GetRegistry();
+    ASSERT_TRUE(registry.view<C::WaterHoleComponent>().empty());
+    registry.get_or_emplace<C::ThirstComponent>(animal).thirst = 0.9f;
+    bool drank = false;
+    for (int i = 0; i < 40 && !drank; ++i) {
+        ASSERT_NO_FATAL_FAILURE(Tick(game));
+        drank = registry.get<C::ThirstComponent>(animal).drinking != 0;
+    }
+    EXPECT_TRUE(drank);
+    EXPECT_LT(registry.get<C::ThirstComponent>(animal).thirst, 0.9f);
+}
+
+Json Bounds(unsigned per_square, unsigned near_player) {
+    return {{"player_distance_m", 12},
+            {"predator_distance_m", 64},
+            {"animals_per_square", per_square},
+            {"predators_per_square", 1},
+            {"active_near_player", near_player},
+            {"generalists", {"deer"}}};
+}
+
+// Founds two neighbouring regions around a player and returns every animal's place and hash.
+void FoundBoundedRegions(bool reverse, unsigned workers, std::vector<std::string>& result) {
+    CreatureWorld world;
+    world.fixture.Write("wolf.json", R"({"id":"wolf","predator":true})");
+    world.founders = Json::array();
+    for (int i = 0; i < 32; ++i)
+        world.founders.push_back(i % 4 == 0 ? "wolf" : "deer");
+    world.bounds = Bounds(6, 24);
+    world.bounds["generalists"].push_back("wolf");
+    world.limit = 200;
+    ASSERT_NO_FATAL_FAILURE(world.Start(256, workers));
+    auto& game = world.game;
+    std::vector<RegionKey> keys{{0, 0}, {1, 0}};
+    if (reverse)
+        std::reverse(keys.begin(), keys.end());
+    for (const auto key : keys)
+        game.PinActiveRegion(key, true);
+    const Vec3 player{500, 100, 256};
+    game.SetReplicatedSimulationAnchors({player});
+    ASSERT_NO_FATAL_FAILURE(Tick(game));
+
+    auto& registry = game.GetRegistry();
+    struct Animal {
+        Vec3 at;
+        bool hunts;
+        std::int32_t region;
+    };
+    std::vector<Animal> animals;
+    for (const auto e : registry.view<C::CreatureRegionComponent>())
+        animals.push_back({registry.get<C::TransformComponent>(e).position,
+                           registry.get<C::CreatureComponent>(e).is_predator,
+                           registry.get<C::CreatureRegionComponent>(e).owner_x});
+    ASSERT_GT(animals.size(), 20u);
+    EXPECT_TRUE(std::ranges::any_of(animals, [](const auto& a) { return a.hunts; }));
+    for (const auto& a : animals) {
+        const float distance = std::hypot(a.at.x - player.x, a.at.z - player.z);
+        // One tick of movement at most separates these places from the founding ones.
+        EXPECT_GE(distance, a.hunts ? 63.f : 11.f);
+        int near = 0, hunters = 0;
+        for (const auto& b : animals) {
+            if (std::floor(b.at.x / 64) != std::floor(a.at.x / 64) ||
+                std::floor(b.at.z / 64) != std::floor(a.at.z / 64))
+                continue;
+            ++near;
+            hunters += b.hunts ? 1 : 0;
+        }
+        EXPECT_LE(near, 6);
+        EXPECT_LE(hunters, 1);
+    }
+    result.push_back(A::ComputeEcologySubHash(registry));
+    ASSERT_TRUE(game.SaveWorldState());
+    GameSession restored;
+    world.Configure(restored);
+    ASSERT_TRUE(restored.LoadWorld(game.GetMetadata().worldId)) << restored.GetWorldOpenError();
+    EXPECT_EQ(A::ComputeEcologySubHash(restored.GetRegistry()), result.back());
+    for (int i = 0; i < 40; ++i) {
+        for (auto* branch : {&game, &restored}) {
+            branch->SetReplicatedSimulationAnchors({player});
+            ASSERT_NO_FATAL_FAILURE(Tick(*branch));
+        }
+        result.push_back(A::ComputeEcologySubHash(registry));
+        ASSERT_EQ(A::ComputeEcologySubHash(restored.GetRegistry()), result.back()) << i;
+    }
+}
+TEST(GameSessionCreatures, BoundedFoundersKeepTheirDistanceInAnyOrderAndAfterReload) {
+    std::vector<std::string> plain, reversed;
+    ASSERT_NO_FATAL_FAILURE(FoundBoundedRegions(false, 1, plain));
+    ASSERT_NO_FATAL_FAILURE(FoundBoundedRegions(true, 2, reversed));
+    EXPECT_EQ(plain, reversed);
+}
+
+TEST(GameSessionCreatures, UnderBoundsOnlyNamedGeneralistsLiveEverywhere) {
+    for (const bool named : {false, true}) {
+        CreatureWorld world;
+        world.founders = Json::array({"deer", "deer", "deer"});
+        world.bounds = Bounds(6, 8);
+        if (!named)
+            world.bounds["generalists"] = Json::array();
+        ASSERT_NO_FATAL_FAILURE(world.Start());
+        world.game.PinActiveRegion(origin, true);
+        ASSERT_NO_FATAL_FAILURE(Tick(world.game));
+        EXPECT_EQ(world.game.GetRegistry().view<C::CreatureRegionComponent>().empty(), !named);
+    }
+}
+
+TEST(GameSessionCreatures, OnlySoManyAnimalsAreActiveNearAPlayerAndTheyKeepTheirPlace) {
+    CreatureWorld world;
+    world.founders = Json::array();
+    world.bounds = Bounds(8, 2);
+    ASSERT_NO_FATAL_FAILURE(world.Start(512));
+    auto& game = world.game;
+    game.PinActiveRegion(origin, true);
+    std::array<entt::entity, 4> animals{};
+    for (std::size_t i = 0; i < animals.size(); ++i)
+        animals.at(i) = world.Add({200 + 10 * static_cast<float>(i), 100, 200});
+    auto& registry = game.GetRegistry();
+    // Mark all as waiting, so that the first choice is by distance alone.
+    for (const auto e : animals)
+        registry.get<C::CreatureCoarseComponent>(e).tier = CreatureTier::Coarse;
+    const auto active = [&] {
+        std::string tiers;
+        for (const auto e : animals)
+            tiers +=
+                registry.get<C::CreatureCoarseComponent>(e).tier == CreatureTier::Full ? 'F' : 'c';
+        return tiers;
+    };
+    game.SetReplicatedSimulationAnchors({{195, 100, 200}});
+    ASSERT_NO_FATAL_FAILURE(Tick(game));
+    EXPECT_EQ(active(), "FFcc");
+    game.SetReplicatedSimulationAnchors({{235, 100, 200}});
+    ASSERT_NO_FATAL_FAILURE(Tick(game));
+    EXPECT_EQ(active(), "FFcc");
+    // A second player shares the same two places.
+    game.SetReplicatedSimulationAnchors({{195, 100, 200}, {235, 100, 200}});
+    ASSERT_NO_FATAL_FAILURE(Tick(game));
+    EXPECT_EQ(active(), "FFcc");
+}
+
+TEST(GameSessionCreatures, AFleeingAnimalDoesNotEnterAFullSquare) {
+    for (const bool full : {false, true}) {
+        SCOPED_TRACE(full);
+        CreatureWorld world;
+        world.founders = Json::array();
+        world.bounds = Bounds(2, 8);
+        ASSERT_NO_FATAL_FAILURE(world.Start(512));
+        auto& game = world.game;
+        game.PinActiveRegion(origin, true);
+        game.SetReplicatedSimulationAnchors({{60, 100, 10}});
+        A::EcologyTuning tuning;
+        tuning.catch_radius = 0;
+        game.SetEcologyTuning(tuning);
+        const auto prey = world.Add({63, 100, 10});
+        const auto hunter = world.Add({61, 100, 10});
+        auto& registry = game.GetRegistry();
+        registry.get<C::CreatureComponent>(prey).move_speed = 2;
+        registry.get<C::CreatureComponent>(hunter).is_predator = true;
+        if (full)
+            for (const float z : {40.f, 50.f})
+                world.Add({110, 100, z});
+        for (int i = 0; i < 30; ++i)
+            ASSERT_NO_FATAL_FAILURE(Tick(game));
+        const float x = registry.get<C::TransformComponent>(prey).position.x;
+        if (full)
+            EXPECT_LT(x, 64.f);
+        else
+            EXPECT_GT(x, 64.f);
+    }
 }
 } // namespace

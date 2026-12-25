@@ -1,7 +1,8 @@
 #pragma once
 
-// Draws what is in the hands. The draw list changes only when a hand takes or gives something or
-// the world around it changes; a moving hand only moves the draws that are in the list.
+// Draws what is in the hands, or flies after a throw. The draw list changes only when a hand takes
+// or gives something or the world around it changes; a moving hand only moves the draws that are in
+// the list.
 
 #include "app/KitGroundDraws.h"
 

@@ -2,9 +2,9 @@
 
 // Durable body continuation of a persistent creature.
 //
-// A creature without CreatureBodyComponent is the existing Jolt or coarse creature,
-// and every hash and save byte stays as it was. The component is the opt-in. Nothing
-// in the session adds it until the common body path is activated for creatures.
+// Every physics-controlled creature of a session carries CreatureBodyComponent, which
+// ai/CreatureBodyMirror.h keeps equal to the avatar or coarse step that moves it. A
+// creature without the component is saved as before, in the version 1 schema.
 
 #include "body/BodyRegistry.h"
 #include "body/BodyResources.h"

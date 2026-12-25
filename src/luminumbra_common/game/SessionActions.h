@@ -4,6 +4,7 @@
 
 #include "../world/PlayerAvatar.h"
 #include "../world/SessionAction.h"
+#include "GroundObjectBytes.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -34,7 +35,7 @@ LoadSessionSeeds(const std::filesystem::path& directory);
 class SessionActions {
 public:
     static constexpr std::uint32_t kStateVersion = 1;
-    static constexpr std::size_t kItemBytes = 58;
+    static constexpr std::size_t kItemBytes = SessionBytes::kItemBytes;
     static constexpr std::size_t kPlayerBytes = 28 + kSessionCarriedItems * (1 + kItemBytes);
     static constexpr std::size_t kMaxStateBytes = 12 + Net::kMaxSessionPlayers * kPlayerBytes;
 
@@ -46,6 +47,8 @@ public:
     // them nothing can be planted.
     void SetSeeds(std::shared_ptr<const SessionSeeds> seeds);
 
+    // Once per tick, before its first Apply.
+    void Begin();
     // `tick` is the one that comes next. `player` drives the avatar with index `avatar`. An
     // action that was decided before changes nothing, because inputs repeat it.
     void Apply(GameSession& session,
@@ -54,11 +57,18 @@ public:
                std::uint64_t player,
                std::uint64_t tick,
                const SessionAction& action);
+    // True when an item that a player carries also flies, or is in a hand of a body.
+    [[nodiscard]] bool ItemsAreElsewhere(const GameSession& session) const;
     // The player is gone. What it carried lies where it stood.
     void Depart(GameSession& session, std::uint64_t player, const Vec3& position);
 
     // Null until the player's first action.
     [[nodiscard]] const Player* Find(std::uint64_t player) const;
+
+    // What was done since Begin, in the order in which it was decided. No part of the state.
+    [[nodiscard]] const std::vector<SessionDeed>& deeds() const {
+        return m_deeds;
+    }
 
     void Capture(std::string& bytes) const;
     [[nodiscard]] bool Restore(std::string_view bytes);
@@ -69,6 +79,7 @@ public:
 private:
     std::shared_ptr<const SessionSeeds> m_seeds;
     std::map<std::uint64_t, Player> m_players;
+    std::vector<SessionDeed> m_deeds;
 };
 
 } // namespace Luminumbra::world

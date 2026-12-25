@@ -174,8 +174,8 @@ body#main_menu {
 #section_title { text-transform: capitalize; margin-bottom: 16dp; }
 #settings_body { flex: 1; overflow-y: auto; min-height: 0; padding-right: 10dp; }
 #settings_actions { margin-top: 12dp; }
-/* The key binding list is longer than the panel, so the Controls page scrolls on its own. */
-#page_controls { height: 100%; overflow-y: auto; }
+/* These lists are longer than the panel, so their pages scroll on their own. */
+#page_controls, #page_accessibility { height: 100%; overflow-y: auto; }
 .settings-row, .settings-row-inline, .keybind-row {
     display: flex; justify-content: space-between; align-items: center; min-height: 52dp;
 }
@@ -185,6 +185,11 @@ body#main_menu {
 .settings-value, .knob-value, .param-value, .keybind-chip { color: $accent; margin-left: 8dp; }
 #settings_body .btn { margin: 10dp 0; }
 .keybind-row { display: flex; width: 100%; min-height: 38dp; margin-bottom: 4dp; }
+/* The key and mouse button, then the controller button, in two even columns. */
+.keybind-row .keybind-label { flex: 1; text-align: left; }
+.keybind-row .keybind-chip { width: 24%; text-align: right; }
+.keybind-row .keybind-pad { tab-index: auto; cursor: pointer; }
+.keybind-row .keybind-pad:hover, .keybind-row .keybind-pad:focus-visible { color: $highlight; }
 .preset-tools { display: flex; align-items: center; margin-bottom: 10dp; }
 .preset-tools button { margin-left: 8dp; padding: 0 12dp; font-size: 0.9375rem; }
 #settings_body .preset-tools .settings-row { flex: 1; min-height: 38dp; border-width: 0; }

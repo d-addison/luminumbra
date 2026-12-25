@@ -1,0 +1,27 @@
+{
+  "schema": "luminumbra.vignette.v1",
+  "kit_id": "atlas",
+  "id": "overgrown",
+  "slots": [
+    {
+      "id": "shrubs",
+      "pool": "shrub",
+      "class": "cosmetic",
+      "support": "ground",
+      "position": [0, 0, 0],
+      "position_jitter": [8, 0, 8],
+      "yaw_jitter": 180,
+      "count": [6, 10]
+    },
+    {
+      "id": "stones",
+      "pool": "ring",
+      "class": "cosmetic",
+      "support": "ground",
+      "position": [0, 0, 0],
+      "position_jitter": [7, 0, 7],
+      "yaw_jitter": 180,
+      "count": [3, 5]
+    }
+  ]
+}

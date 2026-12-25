@@ -2,7 +2,10 @@
 #include "ai/CreatureSpeciesRegistry.h"
 #include "ai/DistantPolicy.h"
 #include "components/CreatureComponents.h"
+#include "systems/SHIELD_WorldSystem.h"
+#include "world/RegionPopulator.h"
 #include "world/TerrainPresetLoader.h"
+#include "world/WildlifeGround.h"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -11,6 +14,9 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <set>
+#include <string>
+#include <vector>
 
 namespace {
 using luminumbra::ai::DistantPolicy;
@@ -112,6 +118,73 @@ TEST(DistantPolicyTest, FoundersAreOptionalBoundedAndPartOfPopulationIdentity) {
         founders.push_back("deer");
     EXPECT_FALSE(DistantPolicy::Parse(input.dump(), inventory, policy, error));
     EXPECT_EQ(policy.Identity(), identity);
+}
+
+TEST(DistantPolicyTest, WildlifeBoundsAreOptionalCheckedAndPartOfPopulationIdentity) {
+    SpeciesIdentityFixture fixture;
+    const auto preset = fixture.Resolve();
+    ASSERT_TRUE(preset.ok);
+    const auto& inventory = *preset.params.worldgen_dependencies;
+    DistantPolicy policy;
+    std::string error;
+    ASSERT_TRUE(DistantPolicy::Parse(document, inventory, policy, error)) << error;
+    EXPECT_FALSE(policy.Bounds());
+    // A policy from before the bounds keeps its bytes, so its worlds keep their identity.
+    EXPECT_EQ(policy.CanonicalBytes().find("bounds"), std::string::npos);
+    DistantPopulation open;
+    policy.Arrive(open, {0, 0}, true);
+    EXPECT_TRUE(open.squares.empty());
+    EXPECT_TRUE(policy.SquareOpen(open, {0, 0}, true));
+    const auto legacy = policy.Identity();
+
+    auto input = Json::parse(document);
+    auto& bounds = input["population"]["bounds"];
+    const Json valid{{"player_distance_m", 12},
+                     {"predator_distance_m", 64},
+                     {"animals_per_square", 2},
+                     {"predators_per_square", 1},
+                     {"active_near_player", 2},
+                     {"generalists", Json::array({"deer"})}};
+    bounds = valid;
+    ASSERT_TRUE(DistantPolicy::Parse(input.dump(), inventory, policy, error)) << error;
+    ASSERT_TRUE(policy.Bounds());
+    const auto parsed = policy.Bounds().value_or(luminumbra::ai::WildlifeBounds{});
+    EXPECT_TRUE(parsed.generalists.contains(CreatureSpeciesId16("deer")));
+    EXPECT_NE(policy.Identity(), legacy);
+    const auto identity = policy.Identity();
+    ASSERT_TRUE(DistantPolicy::Parse(policy.CanonicalBytes(), inventory, policy, error)) << error;
+    EXPECT_EQ(policy.Identity(), identity);
+
+    DistantPopulation counts;
+    policy.Arrive(counts, {0, 0}, true);
+    EXPECT_FALSE(policy.SquareOpen(counts, {0, 0}, true));
+    EXPECT_TRUE(policy.SquareOpen(counts, {0, 0}, false));
+    policy.Arrive(counts, {0, 0}, false);
+    EXPECT_FALSE(policy.SquareOpen(counts, {0, 0}, false));
+    EXPECT_TRUE(policy.SquareOpen(counts, {-1, 0}, true));
+    policy.Leave(counts, {0, 0}, true);
+    EXPECT_TRUE(policy.SquareOpen(counts, {0, 0}, true));
+    EXPECT_EQ(DistantPolicy::SquareAt(-1, 63999), (luminumbra::ai::SquareKey{-1, 0}));
+    EXPECT_EQ(DistantPolicy::SquareAt(-64000, 64000), (luminumbra::ai::SquareKey{-1, 1}));
+
+    const auto refuse = [&](const char* key, const Json& value) {
+        SCOPED_TRACE(key + value.dump());
+        bounds = valid;
+        bounds[key] = value;
+        EXPECT_FALSE(DistantPolicy::Parse(input.dump(), inventory, policy, error));
+        EXPECT_EQ(policy.Identity(), identity);
+    };
+    refuse("extra", 1);
+    refuse("animals_per_square", 0);
+    refuse("animals_per_square", 4); // more than the whole world may hold
+    refuse("predators_per_square", 3);
+    refuse("player_distance_m", -1);
+    refuse("active_near_player", "2");
+    refuse("generalists", Json::array({"missing"}));
+    refuse("generalists", Json::array({"deer", "deer"}));
+    bounds = valid;
+    bounds.erase("generalists");
+    EXPECT_FALSE(DistantPolicy::Parse(input.dump(), inventory, policy, error));
 }
 
 TEST(DistantPolicyTest, PlantOverridesAreBoundedAndPartOfPolicyIdentity) {
@@ -294,5 +367,80 @@ TEST(DistantPolicyTest, ShippedPopulationCoversEverySpeciesAndBiome) {
         EXPECT_GE(animals, 3) << biome;
         EXPECT_LE(animals, 16) << biome;
     }
+}
+
+// Plans the founders of real generated regions, so a species whose biomes a world never makes,
+// or makes only under water, is caught here.
+TEST(DistantPolicyTest, EverySpeciesReallyAppearsInEveryWorldPreset) {
+    namespace fs = std::filesystem;
+    namespace W = Luminumbra::world;
+    constexpr int kReach = 12; // regions each way: about 6 km from the start
+    constexpr std::uint64_t kSeed = 1337;
+    const auto root = fs::path(LUMINUMBRA_SOURCE_ROOT);
+    std::vector<fs::path> presets;
+    for (const auto& entry : fs::directory_iterator(root / "worlds/atlas/presets"))
+        presets.push_back(entry.path());
+    std::ranges::sort(presets);
+    ASSERT_FALSE(presets.empty());
+
+    std::set<std::string> settled, known;
+    for (const auto& path : presets) {
+        SCOPED_TRACE(path.stem().string());
+        std::ifstream file(path);
+        std::shared_ptr<const DistantPolicy> policy;
+        const auto preset =
+            DistantPolicy::LoadSessionPreset(Json::parse(file), root / "data", true, policy);
+        ASSERT_TRUE(preset.ok) << (preset.errors.empty() ? "" : preset.errors.front());
+        const auto& bounds = policy->Bounds();
+        ASSERT_TRUE(bounds);
+        const auto& world = *preset.params.worldgen_dependencies;
+        const Luminumbra::Systems::SHIELD_WorldSystem terrain(
+            nullptr, nullptr, preset.params, static_cast<int>(kSeed));
+        const W::WildlifeGround ground(terrain, *world.species_table, *policy);
+        const W::RegionPopulator::Surroundings around{
+            .players = {}, .hunts = [&](std::uint16_t id) {
+                return world.species_table->Find(id)->predator;
+            }};
+        for (std::size_t i = 0; i < world.biome_table.size(); ++i)
+            known.insert(world.biome_table.name_for(static_cast<std::uint8_t>(i)));
+
+        const std::set<std::uint16_t> listed(policy->Founders()->begin(),
+                                             policy->Founders()->end());
+        std::set<std::uint16_t> seen;
+        for (int x = -kReach; x < kReach && seen != listed; ++x)
+            for (int z = -kReach; z < kReach; ++z) {
+                DistantPopulation counts;
+                const auto plan = W::RegionPopulator::Plan(
+                    kSeed, {x, z}, *policy, ground, around, terrain, counts);
+                for (const auto& founder : plan) {
+                    const auto& at = founder.position;
+                    EXPECT_TRUE(ground.LivesAt(founder.species, at.x, at.z));
+                    EXPECT_TRUE(ground.Dry(at.x, at.z));
+                    EXPECT_TRUE(ground.HasPassingLane(at.x, at.z));
+                    seen.insert(founder.species);
+                    settled.insert(
+                        world.biome_table.name_for(terrain.SurfaceBiomeIdAt(at.x, at.z)));
+                }
+                for (const auto& [square, load] : counts.squares) {
+                    EXPECT_LE(load.animals, bounds->animals_per_square);
+                    EXPECT_LE(load.predators, bounds->predators_per_square);
+                }
+            }
+        // Along one long line there are borders of every range. An animal does not wander out,
+        // and one that is outside may always come back.
+        unsigned borders = 0;
+        for (const auto id : listed)
+            for (float at = -4096; at < 4096; at += 8) {
+                if (!ground.LivesAt(id, at, 100) || ground.LivesAt(id, at + 8, 100))
+                    continue;
+                ++borders;
+                EXPECT_FALSE(ground.MayWander(id, at, 100, at + 8, 100));
+                EXPECT_TRUE(ground.MayWander(id, at + 8, 100, at, 100));
+            }
+        EXPECT_GT(borders, 0u);
+        for (const auto id : listed)
+            EXPECT_TRUE(seen.contains(id)) << world.species_table->Find(id)->id;
+    }
+    EXPECT_EQ(settled, known) << "a biome without any animals";
 }
 } // namespace

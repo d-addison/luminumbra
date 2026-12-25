@@ -514,6 +514,10 @@ endforeach()
 # object libraries, shared tools and tests outside the warning-helper roster.
 include(cmake/first_party_exceptions.cmake)
 
+if(TARGET vulkan_modules)
+  add_dependencies(luminumbra_client_app vulkan_modules)
+endif()
+
 # Binary packaging is implemented for release dry runs but is dormant by
 # default. Source releases are produced directly from Git and never traverse
 # this install graph.
@@ -523,6 +527,10 @@ if(ENABLE_BINARY_RELEASES)
   target_compile_definitions(luminumbra_session_world PRIVATE LUMINUMBRA_PACKAGED_RUNTIME)
   install(TARGETS luminumbra_client_app luminumbra_server_app luminumbra_directory
           RUNTIME DESTINATION bin)
+  # A packaged client refuses Vulkan without its compiled shaders.
+  if(LUMINUMBRA_ENABLE_DILIGENT)
+    install(FILES "${LUMINUMBRA_VULKAN_MODULES}" DESTINATION bin)
+  endif()
   install(FILES config/game-asset-packs.json DESTINATION config)
   install(FILES config/luminumbra-directory.service DESTINATION config)
   install(FILES tools/assets/acquire.py DESTINATION tools/assets)

@@ -215,6 +215,30 @@ TEST_F(RhiVulkanGBuffer, MatchesModelTexturesWithHolesAndBothSides) {
     frame();
 }
 
+// A bush is lit alike from both sides, so its leaves keep one normal. A sheet of cloth turns its
+// normal to the viewer. Both are drawn two-sided.
+TEST_F(RhiVulkanGBuffer, KeepsTheNormalsOfBushesSeenFromBehind) {
+    StaticModelTex leaf;
+    leaf.albedoLayer = 0;
+    leaf.doubleSided = true;
+    input.static_model_texture_array = RenderProbe::Array(
+        registry, "model_texture", array({{190, 50, 17, 255}, {130, 82, 51, 255}}));
+    input.static_model_tex = [&](const std::string& key) -> const StaticModelTex* {
+        return key == "procgen://leaf" ? &leaf : nullptr;
+    };
+    pass.register_cached_mesh("procgen://leaf", card(1));
+    const auto bush = prop("procgen://leaf", {0, 0, -4}, 18);
+    entities.get<Place>(bush).rotation = glm::angleAxis(3.f, glm::vec3(0, 1, 0));
+
+    leaf.flipBackNormals = true;
+    frame();
+    const auto turned = gl_values(registry.texture("gbuffer_normal"));
+    leaf.flipBackNormals = false;
+    frame();
+    const auto kept = gl_values(registry.texture("gbuffer_normal"));
+    EXPECT_NE(turned, kept) << "the setting has to reach the picture";
+}
+
 TEST_F(RhiVulkanGBuffer, MatchesKitPagesAndLeavesThatPassLight) {
     // A page has its own three maps, so the shared arrays and other layers must not show through.
     const Texel shared{255, 0, 255, 255};

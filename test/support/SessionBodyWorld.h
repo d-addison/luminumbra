@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -69,18 +70,24 @@ inline world::SessionModule DropModule(GameSession& session) {
     return module;
 }
 
-// Nobody is in it. Outlived by `players`, `jobs` and `root`.
+// Nobody is in it. It has the modules of a played world, unless `before_open` registers others.
+// Outlived by `players`, `jobs` and `root`.
 inline std::unique_ptr<GameSession>
 SessionBodyWorld(const std::string& root,
                  JobSystem& jobs,
                  world::SessionPlayers& players,
-                 std::vector<luminumbra::foliage::SpeciesTemplate> species = {}) {
+                 std::vector<luminumbra::foliage::SpeciesTemplate> species = {},
+                 const std::function<void(GameSession&)>& before_open = {}) {
     auto game = std::make_unique<GameSession>(world::OwnerContinuationOptions{
         .owner_continuation = true, .body_plan = SessionBodyPlan()});
     game->SetRootPath(root);
     game->SetJobSystem(&jobs);
     game->SetActiveRegionsEnabled(true);
     game->SetAetherStateEnabled(true);
+    if (std::string error; before_open)
+        before_open(*game);
+    else if (!game->RegisterPlayModules(error))
+        throw std::runtime_error(error);
     if (!game->CreateTransientWorld("Session", "1337", "default"))
         throw std::runtime_error("World creation failed: " + game->GetWorldOpenError());
     if (!players.Register(*game, SessionPolicy(), world::MakeSessionSeeds(species)) ||

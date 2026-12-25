@@ -37,6 +37,8 @@ struct Parameter {
     bool restart = false;
     std::vector<std::string> choices;
     std::string page;
+    // What the player reads for each choice, in the same order. Empty shows the values.
+    std::vector<std::string> choice_labels;
 
     Parameter(std::string key,
               std::string title,

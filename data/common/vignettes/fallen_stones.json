@@ -1,0 +1,27 @@
+{
+  "schema": "luminumbra.vignette.v1",
+  "kit_id": "atlas",
+  "id": "fallen_stones",
+  "slots": [
+    {
+      "id": "near",
+      "pool": "ring",
+      "class": "cosmetic",
+      "support": "ground",
+      "position": [0, 0, 0],
+      "position_jitter": [6, 0, 6],
+      "yaw_jitter": 180,
+      "count": [4, 7]
+    },
+    {
+      "id": "far",
+      "pool": "pebble",
+      "class": "cosmetic",
+      "support": "ground",
+      "position": [0, 0, 0],
+      "position_jitter": [10, 0, 10],
+      "yaw_jitter": 180,
+      "count": [6, 10]
+    }
+  ]
+}

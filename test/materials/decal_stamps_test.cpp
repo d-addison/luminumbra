@@ -51,7 +51,7 @@ void Change(const char* pointer, const Json& value, std::string_view reason) {
 
 TEST(DecalManifest, ShippedManifestParsesAndIsConsistent) {
     const auto& manifest = Shipped();
-    EXPECT_EQ(manifest.Stamps().size(), 6u);
+    EXPECT_EQ(manifest.Stamps().size(), 8u);
     EXPECT_EQ(manifest.Digest().size(), 64u);
     for (std::size_t i = 0; i < manifest.Stamps().size(); ++i)
         EXPECT_EQ(manifest.Stamps()[i].cell, i);

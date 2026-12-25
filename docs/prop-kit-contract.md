@@ -1408,6 +1408,10 @@ only the selected part's LOD.
   supplies one card per variant in list order. The placement hash selects a
   slot uniformly. Species weights and the shared cover rustle stay unchanged.
   Legacy profiles retain weighted card selection.
+- A kit may add `cover_kit_surface.v1` pages for its cover parts: colour, normal and surface
+  maps, light through leaves from the same rules as `canopy_kit_surface.v1`, a back tint and a
+  coverage check of the mips. See @ref parts-cover-surface. A cover part without a page keeps
+  the drawn blades.
 - `PlantVisuals::bind_variants` takes static mesh payloads by GLB path. Live
   plants use their persistent simulation ID and clamp to the last available LOD.
 - For trees authored in a kit, compile one canopy per part with `Canopy::Compile`

@@ -94,6 +94,16 @@ class PlayTogetherWiring(unittest.TestCase):
         far = between(self.main, "active.get(); return session &&", "FenceFarWorldAuthorityReads")
         self.assertNotIn("own()", far)
 
+    def test_a_visited_world_has_a_nest_and_is_heard(self):
+        shown = self.main[self.main.index("auto& ants = g_app.hud.game->visitedAnts;"):]
+        self.in_order(shown, "ants.Follow(", "UpdateAntMarkers(")
+        audio = read("luminumbra_client/app/FrameAudio.cpp")
+        self.assertIn("NestsNear(*gameSession, visited.registry(), visited.ground(), pc)", audio)
+        self.assertIn("AnimalsHeard(*scene,", audio)
+        self.assertIn("UseKnownVoices(", audio)
+        call = self.main[self.main.rindex("UpdateFrameAudio("):]
+        self.assertIn("gameSession ? &gameSession.scene() : nullptr", call[:900])
+
     def test_quitting_a_visit_does_not_save_it(self):
         visit = between(self.main, 'act == "quit" && gameSession.visiting()',
                         'else if (act == "quit")')

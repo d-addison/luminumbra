@@ -17,7 +17,7 @@ struct KitLanding {
     glm::dvec3 position{};
 };
 
-// A part in somebody's hand, at the middle of the grip.
+// A part in somebody's hand, at the middle of the grip, or on its way after a throw.
 struct HeldPart {
     std::uint64_t id = 0;
     std::uint32_t type = 0; // The saved item type. It names the model after a load.
@@ -92,8 +92,8 @@ public:
             }
             const auto position = glm::dvec3(object->x_mm, object->y_mm, object->z_mm) / 1000.0;
             if (std::exchange(it->second.carried, false)) {
-                // Putting down has a sound of its own. Only a throw comes to rest elsewhere.
-                it->second.falling = glm::distance(it->second.position, position) > 2.5;
+                // Putting down and the end of a throw have sounds of their own.
+                it->second.falling = false;
                 snapshot.reset();
             }
             if (it->second.position != position) {

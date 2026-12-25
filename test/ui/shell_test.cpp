@@ -174,8 +174,9 @@ TEST(Shell, InGameDisplayElementsExistInTheHudDocument) {
     const auto& elements = registry.Hud().List();
     ASSERT_FALSE(elements.empty());
     for (const auto& element : elements) {
-        if (element.id != "perf.hud") // Drawn by the developer overlay instead.
+        if (element.id != "perf.hud") { // Drawn by the developer overlay instead.
             EXPECT_NE(hud.find("id=\"" + element.id + "\""), std::string::npos) << element.id;
+        }
     }
     EXPECT_NE(registry.Hud().Find("perf.hud"), nullptr);
 }

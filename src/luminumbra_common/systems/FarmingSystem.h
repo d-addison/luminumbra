@@ -341,7 +341,8 @@ struct FarmingController {
     HarvestResult Harvest(entt::registry& reg, entt::entity e) {
         HarvestResult r;
         if (!FarmingActionsAllowed(reg, e) || !reg.valid(e) ||
-            !reg.all_of<Comp::PlantGrowthComponent, Comp::PlantGenomeComponent>(e))
+            !reg.all_of<Comp::PlantGrowthComponent, Comp::PlantGenomeComponent>(e) ||
+            PlantStandsDead(reg, e))
             return r;
         r = luminumbra::foliage::Harvest(reg.get<Comp::PlantGrowthComponent>(e),
                                          reg.get<Comp::PlantGenomeComponent>(e));

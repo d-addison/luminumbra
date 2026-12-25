@@ -633,6 +633,7 @@ void resolve_conditions(Stage& stage) {
     std::vector<Condition> open;
     auto& text = stage.masked;
     std::set<std::string, std::less<>> uncertain;
+    std::string main_alias; // What a wrapped shader calls its own main function.
     const auto state = [&] {
         struct {
             bool known = true, active = true;
@@ -651,7 +652,7 @@ void resolve_conditions(Stage& stage) {
     for (std::size_t line = 0; line < text.size();) {
         const auto start = std::min(text.find_first_not_of(" \t\r", line), text.size());
         const bool directive = start < text.size() && text[start] == '#';
-        const auto end =
+        auto end =
             directive ? directive_end(text, start) : std::min(text.find('\n', line), text.size());
         const std::string whole = directive ? text.substr(start + 1, end - start - 1) : "";
         const auto tokens = tokenize(whole, 0, whole.size());
@@ -681,9 +682,12 @@ void resolve_conditions(Stage& stage) {
             drop = known || !state().active;
         } else if (outer.active && (name == "define" || name == "undef") && tokens.size() > 1) {
             const std::string macro(tokens[1].text);
-            if (!outer.known)
+            if (!outer.known) {
                 uncertain.insert(macro);
-            else if (name == "undef")
+            } else if (macro == "main" && tokens.size() == (name == "define" ? 3 : 2)) {
+                main_alias = name == "define" ? std::string(tokens[2].text) : "";
+                drop = true;
+            } else if (name == "undef")
                 stage.macros.erase(macro);
             else
                 // The whole replacement text. A macro with parameters is never expanded.
@@ -693,6 +697,16 @@ void resolve_conditions(Stage& stage) {
                                        tokens.back().begin + tokens.back().text.size() -
                                            tokens[2].begin)
                         : "";
+        } else if (!directive && !main_alias.empty() && !drop) {
+            const auto words = text.substr(line, end - line);
+            const auto uses = tokenize(words, 0, words.size());
+            for (auto use = uses.rbegin(); use != uses.rend(); ++use) {
+                if (use->text != "main")
+                    continue;
+                for (auto* copy : {&text, &stage.source})
+                    copy->replace(line + use->begin, use->text.size(), main_alias);
+                end += main_alias.size() - use->text.size();
+            }
         }
         if (drop)
             blank(line, end);

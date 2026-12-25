@@ -289,6 +289,16 @@ class UploadBudgetWiring(unittest.TestCase):
                       "cmd.baseInstance != i", "cmd.instanceCount != 1", "end != running"):
             self.assertLess(submit.index(guard), submit.index("glPushDebugGroup("))
 
+    def test_menu_backdrop_joins_the_far_ground_to_its_own_slice(self):
+        menu = compact(read(ROOT / "src/luminumbra_client/app/MenuScreens.cpp"))
+        anchored = ("const BackdropFarGround far_ground(renderPipeline); "
+                    "renderPipeline.render_frame(gameSession->GetRegistry(),")
+        self.assertEqual(menu.count("renderPipeline.render_frame("), 2)
+        self.assertEqual(menu.count(anchored), 2)
+        guard = menu[menu.index("class BackdropFarGround {"):menu.index("void RenderMenuScreens(")]
+        self.assertIn("Slice::far_inner_radius_m()", guard)
+        self.assertIn("~BackdropFarGround() { m_pipeline.clear_far_lod_preview_anchor(); }", guard)
+
     def test_waterfall_sheets_retire_excavated_crest_and_landing_before_unknown_water(self):
         source = read(RENDERING / "WaterfallDetect.cpp")
         live = compact(body(source, "float LiveWaterFactorAt("))
@@ -315,7 +325,8 @@ class UploadBudgetWiring(unittest.TestCase):
                         draw.index("if (live < 0.02f)"))
         update = compact(body(read(RENDERING / "passes/WaterfallPass.cpp"),
                               "void WaterfallPass::update_liveness("))
-        self.assertIn("Rendering::LiveWaterFactorAt(world, m_sheet_sites[i])", update)
+        self.assertIn("const auto& site = m_sheet_sites[i];", update)
+        self.assertIn("m_live_factors[i] = Rendering::LiveWaterFactorAt(world, m_sheet_sites[i]);", update)
         self.assertLess(draw.index("continue;"), draw.index("graphics().draw_waterfalls(draw)"))
 
     def test_waterfall_spray_reuses_prepared_site_liveness_before_particle_motion(self):
@@ -909,7 +920,10 @@ class UploadBudgetWiring(unittest.TestCase):
         bypass = body(self.main, "if (bypass_loading_ui)")
         self.assertNotIn("GameState::IN_GAME", bypass)
         self.assertNotIn("kTimelapseSettleFrames", self.main)
-        self.assertIn("const bool simulate_frame = !timelapse_waiting &&", compact(self.main))
+        # A held capture does not simulate, except while it waits for its first living animal.
+        self.assertIn("const bool timelapse_held = timelapse_waiting && !seeking_wildlife;",
+                      compact(self.main))
+        self.assertIn("const bool simulate_frame = !timelapse_held &&", compact(self.main))
         self.assertIn("scenario_drive = scenario_runner && !timelapse_waiting ?", compact(self.main))
         for hook in ("onPreRenderWorldSweep();", "onPostRenderCapture(deltaTime);"):
             self.assertRegex(compact(self.main), r"if \(scenario_runner && !timelapse_waiting\) \{ "
@@ -2565,7 +2579,13 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertTrue(arguments[6].endswith("DiagnosticCapturePolicy::Complete"))
         self.assertEqual(arguments[7], "sky_publication")
         self.assertEqual(arguments[3], "settling_benchmark_uploads || "
-                         "settling_capture_uploads ? 0.0f : deltaTime")
+                         "settling_capture_uploads ? 0.0f : effect_step")
+        # The step is the frame time; only a falling-weather timelapse fixes it.
+        self.assertEqual(re.findall(r"effect_step = ([^;]*);", source),
+                         ["deltaTime", "settled_one ? 1.0f / 20.0f : 0.0f"])
+        self.assertLess(source.index("float effect_step = deltaTime;"),
+                        source.index("falling = g_app.capture.timelapse_falling; !falling.empty()"))
+        self.assertLess(source.index("!falling.empty()"), source.index("effect_step = settled_one"))
         self.assertEqual(arguments[5], "settling_benchmark_uploads || "
                          "settling_capture_uploads "
                          "? Luminumbra::Rendering::UploadPresentation::Settled "

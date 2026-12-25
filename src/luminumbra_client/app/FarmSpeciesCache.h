@@ -1,12 +1,21 @@
 #pragma once
 
+#include "HearthCapture.h"
+#include "HearthDraws.h"
+#include "HearthLook.h"
+#include "HearthSounds.h"
 #include "HearthUse.h"
+#include "PlantUse.h"
+#include "WildfireLook.h"
+#include "luminumbra_client/game/AntColony.h"
+#include "luminumbra_client/game/WildlifeViewfinder.h"
 #include "luminumbra_common/ai/CreatureSpeciesRegistry.h"
 #include "luminumbra_common/foliage/SpeciesRegistry.h"
 #include "luminumbra_common/systems/FarmingSystem.h"
 
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -81,10 +90,18 @@ struct HudGameState {
     // Player-selected species to plant (index into farmSpecies.all;
     // FarmCycleSpecies cycles it).
     int farmSelectedSpecies = 0;
-    // The hearths of the session, and the use keys and prompt of the one in reach. The
-    // prompt is written once per frame of play and shown once, so it clears itself.
-    const world::Hearths* hearths = nullptr;
+    // How the hearths of the shown world look.
+    HearthLooks hearthLooks;
+    HearthDraws hearthDraws;
+    WildfireLooks wildfireLooks; // its burning plants
+    HearthCapture hearthCapture;
+    std::optional<WildlifeShot> wildlifeShot; // the animal that a creature capture frames
+    // The use keys and prompt of the hearth in reach. The prompt is written once per frame
+    // of play and shown once, so it clears itself.
     HearthUse hearthUse;
+    // Settled only in a visited world, whose simulation has no ants.
+    VisitedAnts visitedAnts;
+    PlantUse plantUse;
     std::string usePrompt;
     std::string usePromptShown;
 };

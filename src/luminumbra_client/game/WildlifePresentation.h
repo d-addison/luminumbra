@@ -8,6 +8,7 @@
 #include "app/VisitedAnimals.h"
 #include "app/WildlifeContacts.h"
 #include "app/WildlifeLibrary.h"
+#include "game/AntColony.h"
 #include "rendering/rhi/PlantDraw.h"
 
 #include <cstddef>
@@ -37,17 +38,21 @@ class GameSession;
 namespace Luminumbra::Client {
 
 // Whether this run fills the world with animals and ants. Normal play always does:
-// it is no scenario and takes no timelapse. Scenarios and the creature timelapse
-// place their own animals.
+// it is no scenario and takes no timelapse. Scenarios place their own animals, and so
+// does the creature timelapse unless the world has regional animals to photograph.
 struct WildlifeRun {
     bool scenario = false;
     bool timelapse_creatures = false;
+    bool regional_wildlife = false;
     int timelapse_frames = 0;
     bool timelapse_living = false; // a timelapse that asks for the living world
 };
 constexpr bool WantsAmbientWildlife(const WildlifeRun& run) {
-    return !run.scenario && !run.timelapse_creatures &&
-           (run.timelapse_frames == 0 || run.timelapse_living);
+    if (run.scenario)
+        return false;
+    if (run.timelapse_creatures)
+        return run.regional_wildlife;
+    return run.timelapse_frames == 0 || run.timelapse_living;
 }
 
 // Loads the models of every registered species. See WildlifeLibrary::Load.
@@ -140,10 +145,12 @@ AntMesh BuildAntMesh(const entt::registry& registry,
                      const std::function<Vec2(int, int)>& cell_to_world,
                      const std::function<float(Vec2)>& ground_height);
 
-// Uploads this frame's ants to `pass`, which nothing else may fill. `cell_heights`
-// caches ground height per scent cell, keyed (x << 16) | z.
+// Uploads this frame's ants of `registry`, which walk on `ground`, to `pass`, which nothing
+// else may fill. `cell_heights` caches ground height per scent cell, keyed (x << 16) | z.
 void UpdateAntMarkers(Rendering::PlantProcgenPass* pass,
                       world::GameSession& session,
+                      const entt::registry& registry,
+                      const AntGround& ground,
                       std::unordered_map<std::uint32_t, float>& cell_heights,
                       double time,
                       const Vec3& eye);

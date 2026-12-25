@@ -1,5 +1,6 @@
 #include "RuntimeCheckpoint.h"
 
+#include "../ai/CreatureBodyCodec.h"
 #include "../ai/CreaturePersistence.h"
 #include "../components/CreatureComponents.h"
 #include "../components/SimulationIdentityComponent.h"
@@ -213,7 +214,7 @@ constexpr CheckpointMemberSlot kMembers[] = {
     {Service::kPlantPath, &CheckpointMembers::plants, P::SavedInputLimits::kPlantFileBytes, true},
     {luminumbra::ai::kCreaturePath,
      &CheckpointMembers::creatures,
-     luminumbra::ai::kMaxStampedCreatureBytes},
+     luminumbra::ai::kMaxStampedCreatureBytes + luminumbra::ai::kMaxCreatureBodyTotalBytes},
     {GroundObjectStore::kRelativePath,
      &CheckpointMembers::ground,
      GroundObjectStore::kMaxFileBytes},
@@ -238,7 +239,7 @@ void CaptureCheckpointEntities(GameSession& host,
         !luminumbra::foliage::ValidatePlantEntitySnapshot(plants, ledger, ground, error) ||
         !Service::prepare_plant_entities(plants, members.plants))
         throw std::runtime_error("Checkpoint plant capture refused");
-    const auto creatures = luminumbra::ai::BuildCreatureSnapshot(registry);
+    const auto creatures = luminumbra::ai::BuildCreatureSnapshot(registry, {.bodies = true});
     if (!luminumbra::ai::ValidateCreatureSnapshot(creatures, ledger, ground, plants, error))
         throw std::runtime_error(error);
     if (!creatures.entities.empty())

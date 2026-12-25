@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DeviceProbe.h"
+#include "ShaderModules.h"
 
 #include "Buffer.h"
 #include "DeviceContext.h"
@@ -22,6 +23,13 @@ struct DeviceRequest {
     // Edits the facts the driver reported, before they are judged. Tests use it
     // to stand in for hardware that lacks a feature.
     std::function<void(std::vector<AdapterFacts>&)> amend_adapters;
+};
+
+// Where the shaders of a device come from. Set it before the first program.
+struct ShaderSupply {
+    ShaderModules modules;
+    ModulePolicy policy = ModulePolicy::Prefer;
+    std::size_t from_modules = 0, compiled_here = 0;
 };
 
 class DeviceVk {
@@ -47,6 +55,10 @@ public:
     }
     Diligent::IDeviceContext& context() {
         return *context_;
+    }
+
+    ShaderSupply& shaders() {
+        return shaders_;
     }
 
     // Warnings and errors from Diligent and the validation layer since creation.
@@ -91,6 +103,7 @@ private:
 
     CapabilitySnapshot snapshot_;
     std::string loss_;
+    ShaderSupply shaders_;
     Diligent::RefCntAutoPtr<Diligent::IRenderDevice> device_;
     Diligent::RefCntAutoPtr<Diligent::IDeviceContext> context_;
 };

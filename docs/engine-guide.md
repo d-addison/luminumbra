@@ -645,6 +645,12 @@ An interrupted, refused or timed-out join leaves no avatar. `SessionJoinLimits` 
 players, open connections, simultaneous joins, checkpoint size, pieces in flight, kept
 history and time.
 
+One network address gets at most four waiting connections and four places. An unencrypted
+connection is closed after five seconds. When there is no room for a new connection, the
+oldest one that has waited for a second gives way, unencrypted ones first. When two players of
+one address hold the joining slots, the later one gives way to a player from another address.
+A player that already has an avatar never does.
+
 The host also forgets the credential of such a join. When it refuses that credential,
 `SessionJoinClient::forgotten()` is true and `resume()` is empty, so the next connection
 joins as a new player. A player that has had its avatar keeps its credential instead, and
@@ -667,26 +673,44 @@ neutral input. To return, the client starts with `SessionResume` from `resume()`
 
 `Leave` and `Remove` end the membership at once, and so does the end of the reserved time.
 
-The host sends the credential once, when it accepts a new player. To return, the player
-answers the host's random challenge with an HMAC-SHA-256 proof, and the host proves itself
-the same way, so a return never sends the credential. Keep it out of logs. `TcpTransport`
-has no encryption. Someone who can read the link sees the world and the first delivery of the
-credential, and someone who can change the traffic can take over an admitted connection.
-Therefore both ends refuse a TCP peer outside the local network unless
-`allow_public_plaintext` is set.
+`SessionLink` encrypts every session connection, whatever transport carries it. Both ends make
+an X25519 key for this connection alone. BLAKE2b turns the shared secret and both opening frames
+into one key per direction, and XChaCha20-Poly1305 seals each frame with its number. A changed,
+shortened, repeated or missing frame closes the link. A transport that loses or reorders frames
+says so in `KeepsFrameOrder`, and then a repeated or plain frame is only dropped. Nothing about a player
+crosses an unsealed link, and there is no unencrypted way to join.
+
+Every accepted join brings a new credential, which ends the one before it as soon as the player
+answers. To return, the player answers the host's random challenge with an HMAC-SHA-256 proof,
+and the host proves itself the same way. A player that lost its credential, for example because
+the game was closed, signs the challenge with the key in `multiplayer/players/player.key` under
+its save root. The key never leaves that file. Each world sees another public half of it, made
+from its seed and preset. Hosts of the same seed and preset therefore see the same player.
+Proofs and signatures also cover this one encrypted connection and the seed and preset of the
+world, so a host cannot pass them on to another host. Keep credentials and keys out of logs.
+
+Encryption does not show who the host is. Whoever answers at the address can be a false host that
+sees what its visitors do there. Discovery is not authenticated either. Therefore both ends still
+refuse a TCP peer outside the local network unless `allow_public_plaintext` is set.
 
 Players also return after the host restarts. Every save of a hosted world holds, as
 `session_players` in `world_info.json`, who owns its avatars and what they carry. It does not
 hold credentials: the host makes each one from a random salt in the record and its own secret,
-`session_host.key` in the save root. Keep that file private. A returning player's place is kept
+`session_host.key` in the save root. Keep that file private: with it and the save, anybody can
+take a player's place. Both key files are made for the current user alone, and a link in their
+place is refused. A returning player's place is kept
 for `restart_reserve_ticks` (30 minutes at 30 Hz) from the start of the host.
 
 - A damaged record or key stops the host with an error that names it, and nothing is changed.
 - A record from another host's key, one with another number of the host's own avatars, or none
   at all lets nobody return. Those avatars leave, with what they carried, and a warning is logged.
 - A player lost before its activation is not in the record.
-- The client keeps its credential per address, port, seed and preset, so a host that changes
-  its address or port is a new server to it.
+- The client holds a credential in memory during a visit and never writes it down. After the game
+  was closed, or when the host moved to another address, the key brings the player back.
+- Anybody with a copy of `player.key` can take the player's place while the player is away. Of
+  two copies of the game that play at the same time, the second joins as a new player. Without
+  the file the game makes a new key, which hosts see as a new player. A damaged file is kept and
+  not used, so the player is new on every visit until the file is removed.
 
 `Server::ServerWorldRunner` hosts when `ServerWorldRunnerConfig::session_host` is set, and
 `Server::SessionGuest` joins. `FindSessionSpawn` admits an avatar only where the streamed chunk
@@ -694,7 +718,8 @@ has collision. Without those settings, no join class is constructed. In `luminum
 
 - `--net-host --session --clients <n>` hosts a world over TCP.
 - `--net-join --session --host <address>` joins it as a headless client.
-- `--allow-public-plaintext` lifts the restriction to the local network.
+- `--allow-public-plaintext` lifts the restriction to the local network. The session itself stays
+  encrypted.
 - `--artifact` writes the hashes, and on the host also the size and time of each checkpoint.
 
 The graphical client can host and join worlds too, but its menu entry is off by default. Start
@@ -712,7 +737,7 @@ are not resolved.
   original is only read, because a single-player game cannot continue a world that a host saved.
   The page says so. A save that was interrupted must be opened once in single player first.
 - Leaving gives up the player's place. Closing the game or losing the connection keeps it, and
-  the client returns with the credential that it saved. After a refused credential the page
+  the client returns with its credential or its key. After a refused credential the page
   offers to join as a new player.
 - A visited world follows the host's ticks, and other players are plain figures. The player's
   own body is shown ahead of them: `SessionGuest::forecast` steps a copy of it through the
@@ -1263,6 +1288,15 @@ The weather fog layer activates for fog weather; clear-air haze belongs to the
 aerial pass. Both layers account for how much of an elevated sightline passes
 through air near the ground.
 
+Ground cover from a kit may carry a surface page (`cover_kit_surface.v1`,
+@ref parts-cover-surface). The page index rides above the palette index in the instance's
+`rampIndex` (1024 per page), so the 40-byte instance and the scatter compute shader do not
+change, and a card without a page keeps the drawn blade bit for bit. `foliage.frag` then reads
+three layered images, lights the leaf from behind with the canopy rules (`u_leafLight` of
+`g_buffer.frag`: share x thickness x cut-out, snow stops it), flips the normal on the side
+that faces away from the eye, and applies the page's back tint. Both devices draw it: OpenGL
+binds the arrays on texture units 12 to 14, Vulkan through the program's resources.
+
 Live thunder and lightning consume the same visible weather events, including
 the strike tick, storm salt, position and magnitude. The terrain height sampled
 at impact fixes both the listener distance and the base of the bolt. Thunder
@@ -1491,6 +1525,7 @@ variables in CMake are build options, not these runtime environment controls.
 | `LUMIN_FRAME_SCAN_SETTLE` | Frame-scan capture default `90` frames. A positive `atoi` result overrides the settle target; other values leave it unchanged. This diagnostic override is not set by the gates. | Client argument/capture setup |
 | `LUMIN_GL_DEBUG` | Off if absent, empty or exactly `0`. Other values install synchronous GL debug output when KHR_debug entry points exist; exactly `verbose` also enables notification messages (low/medium warnings are already enabled). With Vulkan they switch the Khronos validation layer on instead, if it is installed. | Callback installation; subsequent calls return immediately once installed |
 | `LUMIN_RHI` | Selector default `gl`; case-insensitive `gl`/`opengl`, `vulkan`/`vk`. Empty leaves the saved `backend` graphics setting in charge; unknown values log a warning and select GL. Vulkan needs a build with `LUMINUMBRA_ENABLE_DILIGENT` and is experimental. Where it cannot start, the client logs the reason and starts GL. If the Vulkan device is lost during play, the client saves, leaves and starts itself again on GL. | Once at client startup, before the window |
+| `LUMIN_VULKAN_MODULES` | Exactly `require` makes Vulkan refuse to start without the compiled shaders in `vulkan.modules` beside the executable, and refuse a shader they lack, as a packaged game always does. Otherwise such a shader is compiled during play and the log says so. No effect with GL. | Vulkan startup |
 | `LUMIN_RHI_LOSE_AFTER` | Off if absent. A positive number makes the client treat its Vulkan device as lost after that many frames, to test the restart. No effect with GL. | Vulkan startup |
 
 Numeric parsers accept numeric prefixes rather than requiring the entire value
@@ -1506,8 +1541,8 @@ solver also supports amortized grid resizing. See the [water limits](known-limit
 
 ### Ground traces
 
-The client samples grounded walking, combustion transitions and predator catches
-after simulation ticks. Each entry into a one-metre cell increases soil tint and
+The simulation records grounded walking, combustion transitions and predator
+catches of everybody, and every peer draws the same field. Each entry into a one-metre cell increases soil tint and
 reduces grass density and height. Four crossings leave about a quarter of the
 blades at a quarter of their height. Fire suppresses grass and darkens the soil
 until 900 simulation ticks (30 seconds) after burnout. Regrowth restores any
@@ -1516,13 +1551,15 @@ underlying path or blood stain.
 World authors can supply `worlds/atlas/ecotopes/<worldType>.json` with an
 `old_roads` array of world-space ground positions in metres. For example,
 `{"old_roads":[[12,8,-5],[13,8,-5]]}` seeds two fully worn cells. Missing
-inputs leave the ground untouched.
+inputs leave the ground untouched. Each client draws these roads from its own
+files, under the shared tracks. They never fade and never enter the simulation.
 
 The renderer publishes up to 256 changed cells per frame, including seeds and
 expirations. Bursts drain over subsequent frames. A 512 by 512 cache checks
 world tile and ground height before applying each stamp. Distant cells sharing
-a slot evict one another. Traces reset on world entry and never enter simulation
-authority, saves or replication.
+a slot evict one another. Tracks and stains fade after 18,000 ticks (10 minutes).
+The field is part of authority and saves, and holds at most 65,536 cells. Captures
+and scenarios keep a field of their own client, which resets on world entry.
 
 ## Install and embed the runtime {#installed-runtime-sdk}
 

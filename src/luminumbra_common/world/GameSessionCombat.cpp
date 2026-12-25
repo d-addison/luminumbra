@@ -8,6 +8,7 @@
 #include "../components/SimulationIdentityComponent.h"
 #include "../core/Log.h"
 #include "../game/BipedRoster.h"
+#include "../game/ThrownItems.h"
 
 #include <algorithm>
 #include <cmath>
@@ -24,8 +25,6 @@ constexpr double kCreatureRangeM = 4.0;
 constexpr double kCreatureHeightMm = 900.0;
 constexpr double kCreatureRadiusMm = 350.0;
 constexpr double kCreatureMassG = 40000.0;
-constexpr std::int64_t kGravityMmS2 = 9810;
-constexpr int kMaxFlightTicks = 10 * body::kTickDivisor;
 
 // Persistent creatures have a stable number. The others exist only in this
 // session, so their handle is enough.
@@ -90,33 +89,27 @@ GameSession::CombatScene(const std::vector<luminumbra::game::CombatTarget>& crea
     return world;
 }
 
-void GameSession::PutDown(GroundObject object,
-                          const body::SweepPose& from,
-                          std::array<std::int32_t, 3> velocity_mm_s) {
-    auto& at = from.position_mm;
-    object.x_mm = at[0];
-    object.y_mm = at[1];
-    object.z_mm = at[2];
-    // The throw is decided at once. The item has no body of its own in flight.
-    if (velocity_mm_s != std::array<std::int32_t, 3>{}) {
-        for (int step = 0; step < kMaxFlightTicks; ++step) {
-            const auto ground = GroundHeightMm(object);
-            if (!ground || object.y_mm <= *ground)
-                break;
-            velocity_mm_s[1] -= static_cast<std::int32_t>(kGravityMmS2 / body::kTickDivisor);
-            object.x_mm += velocity_mm_s[0] / body::kTickDivisor;
-            object.y_mm += velocity_mm_s[1] / body::kTickDivisor;
-            object.z_mm += velocity_mm_s[2] / body::kTickDivisor;
-        }
-    }
-    if (ReturnGroundObject(object))
-        return;
-    // The far end is not loaded or has no room. The item falls where it was let go.
-    object.x_mm = at[0];
-    object.y_mm = at[1];
-    object.z_mm = at[2];
+void GameSession::PutDown(GroundObject object, const body::SweepPose& at) {
+    object.x_mm = at.position_mm[0];
+    object.y_mm = at.position_mm[1];
+    object.z_mm = at.position_mm[2];
     if (!ReturnGroundObject(object))
         LUMINUMBRA_CORE_WARN("The dropped item {} found no place in the world.", object.id);
+}
+
+void GameSession::Release(GroundObject object,
+                          const body::CustodyEvent& event,
+                          const body::BodyKey& owner) {
+    auto* const thrown = Thrown();
+    if (event.thrown && thrown) {
+        object.x_mm = event.destination.position_mm[0];
+        object.y_mm = event.destination.position_mm[1];
+        object.z_mm = event.destination.position_mm[2];
+        if (thrown->Launch(owner.id, object, event.velocity_mm_s))
+            return;
+    }
+    // Too many items are in the air. This one falls where it was let go.
+    PutDown(object, event.destination);
 }
 
 void GameSession::ApplyCombat(const luminumbra::game::CombatReport& report, std::uint64_t tick) {
@@ -152,11 +145,10 @@ void GameSession::ApplyCombat(const luminumbra::game::CombatReport& report, std:
         if (item == m_bodyCustody.end())
             continue;
         const auto object = item->retained;
+        const auto owner = item->object.parent;
         m_bodyCustody.erase(item);
         if (object)
-            PutDown(*object,
-                    event.destination,
-                    event.thrown ? event.velocity_mm_s : std::array<std::int32_t, 3>{});
+            Release(*object, event, owner);
     }
     // Records are saved in the order of their items, not in the order of pick-up.
     std::ranges::sort(m_bodyCustody, [](const auto& a, const auto& b) {
@@ -192,7 +184,7 @@ void GameSession::DropHeldItems(const body::BodyKey& owner) {
     });
     for (const auto& item : dropped)
         if (item.retained)
-            PutDown(*item.retained, item.object.pose, {});
+            PutDown(*item.retained, item.object.pose);
 }
 
 GroundObjectStore GameSession::GroundObjectsToSave() const {

@@ -35,9 +35,10 @@ namespace Luminumbra::Client::App {
 // Runs the whole frame-audio region at the exact point the inline code ran:
 // after the UI update, before the game-state switch. All parameters are the
 // same objects the inline code reached for (the audio manager and session are
-// main()-locals; the camera is the core singleton). `player` holds the local body's sounds
-// since the last frame: take them every frame, so a muted or paused step never plays later.
-// `body` is that body's current state, or null without one.
+// main()-locals; the camera is the core singleton). `scene` holds the animals and ants that
+// are drawn: the session's own, or the client's copies of a visited world. `player` holds the local
+// body's sounds since the last frame: take them every frame, so a muted or paused step never plays
+// later. `body` is that body's current state, or null without one.
 void UpdateFrameAudio(ClientAppContext& app,
                       FrameAudioState& audio,
                       GameState currentState,
@@ -47,6 +48,7 @@ void UpdateFrameAudio(ClientAppContext& app,
                       Luminumbra::Rendering::Camera* camera,
                       luminumbra::core::SystemConfig& systemConfig,
                       Luminumbra::world::GameSession* gameSession,
+                      const entt::registry* scene,
                       Luminumbra::Rendering::RenderPipeline& renderPipeline,
                       const ScenarioHarness::RuntimeScenarioConfig& scenario_config,
                       const BodySoundUpdate& player,

@@ -127,6 +127,7 @@ set(COMMON_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/net/ReplicationProtocol.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/ReplicationAdmission.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/SessionJoinProtocol.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/net/SessionLink.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/SessionProof.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/SessionJoin.cpp
     ${CMAKE_CURRENT_LIST_DIR}/net/SessionWorldQuery.cpp
@@ -157,8 +158,11 @@ set(COMMON_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/persistence/SimulationPendingState.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/TraceFieldPersistence.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/ExploredAreaPersistence.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/persistence/DiscoveredPlacesPersistence.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/ComponentMember.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/ExploredAreaRecord.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/DiscoveredPlaces.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/PlaceDiscovery.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/FarOverlaySave.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/WorldClockAuthorityAdapter.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/WorldSaveService.cpp
@@ -229,7 +233,6 @@ set(COMMON_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/world/FarFrozenObservation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/ActiveRegionLedger.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/GroundObjectStore.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/world/RegionPopulator.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/SimulationTerrain.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/WaterShare.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/WaterfallSites.cpp
@@ -248,6 +251,7 @@ set(COMMON_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/world/CaveManifest.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/PhysicsOwnerState.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/RockField.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/PlantSites.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/RockSites.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/StructurePlacement.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/TerrainPresetLoader.cpp
@@ -259,6 +263,7 @@ set(COMMON_ENGINE_SOURCES
 # Game policy compiled into luminumbra_common on top of the engine.
 set(COMMON_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/ai/CreatureBodyCodec.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ai/CreatureBodyMirror.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ai/CreaturePersistence.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ai/CreatureTierTransfer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/ComposedPackage.cpp
@@ -270,20 +275,29 @@ set(COMMON_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/persistence/SessionAuthority.cpp
     ${CMAKE_CURRENT_LIST_DIR}/replay/SessionReplay.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/RuntimeCheckpoint.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/LivingDanger.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/SessionActions.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/ThrownItems.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/SessionRecord.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/SessionAction.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/SessionInput.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/SessionWorld.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/GameSession.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/GameSessionSweep.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/GameSessionOwners.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/GameSessionPhysics.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/GameSessionCombat.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/GameSessionPlay.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/Hearths.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/BodyNeeds.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/ScriptModule.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/ScriptPackages.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/CreatureRegions.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/DrinkingPlaces.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/RegionPopulator.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/WildlifeGround.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/TraceWalkers.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/systems/WildTrees.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/PlayerAvatar.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/SessionSpecies.cpp
 )

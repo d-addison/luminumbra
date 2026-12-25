@@ -493,6 +493,39 @@ useful comparison evidence only.
    last good generation on bad edits. Test cold, warm, corrupt and changed
    include cases separately from `ProgramBinaryCache`.
 
+### What was built instead {#rhi-shader-departure}
+
+The Vulkan backend departs from items 2–5 above. **The rewriter stays, and the uniform
+migration was not done.** The OpenGL shader files still declare loose uniforms, and no byte
+of them changed. `VulkanGlsl` still turns each OpenGL text into Vulkan GLSL, with sets,
+bindings and a uniform block of its own, while the game runs.
+
+What moved to the build is the compilation. `luminumbra_vulkan_modules` puts every text
+together as the client does: the programs and variants of `tools/ci/shader_programs.json`,
+the terrain culling variants, the foliage measurements, and the shaders embedded in C++. It
+rewrites each text, compiles it with the glslang inside the pinned DiligentCore, validates it
+with that copy of SPIRV-Tools for Vulkan 1.1, and writes `bin/vulkan.modules`. The key of a
+module is the SHA-256 of its stage and rewritten text, so a module never stands in for a
+shader that has changed.
+
+- **Reason:** a uniform block in the shared sources changes the program that OpenGL
+  compiles, and OpenGL has to stay unchanged until parity is proven. The tests against OpenGL
+  already cover the rewriter for each family. Two hand-kept declarations of each uniform
+  would add a way to differ and remove none.
+- **Cost:** the client still carries the rewriter and hashes each text when it loads. The
+  rewriter chooses the bindings, so no reviewed file lists them.
+- **Stale file:** the CTest `RhiVulkanModuleFile.MatchesTheShaders` compares the file with
+  the shader sources. It names each text that is new, changed or gone.
+- **Missing module:** a developer build compiles the shader in play and logs a warning with
+  its name. A packaged build (`LUMINUMBRA_PACKAGED_RUNTIME`), or any build with
+  `LUMIN_VULKAN_MODULES=require`, refuses it. Without a usable file Vulkan does not start
+  there, and the client logs the reason and uses OpenGL. Packaging fails if the file is absent.
+- **Releases:** the release workflow does not set `LUMINUMBRA_ENABLE_DILIGENT`, so a
+  released game has no Vulkan backend and no module file today.
+
+The rest of the original plan, a block per program shared by both backends, can start when
+OpenGL no longer has to stay byte-exact.
+
 Step 11 keeps the same GL and Vulkan artifacts for all choices. Validate the
 chosen adapter's physical bindings against the logical manifest in steps 12–13.
 Diligent accepts [SPIR-V bytecode](https://github.com/DiligentGraphics/DiligentCore/blob/v2.5.6/Graphics/GraphicsEngine/interface/Shader.h)
@@ -617,7 +650,8 @@ multiple passes or subsystems are repeated **once per named pass or subsystem**,
 each with a separate diff and active fixture. Paths are relative to client
 rendering unless qualified. Dependencies denote prerequisites, independent
 repetitions can land separately. Rows 1–10 are implemented: no raw GL call is left
-outside `rhi/gl/`. Row 11 has its tooling but no migrated shader family.
+outside `rhi/gl/`. Row 11 is partial: the
+[build compiles every Vulkan shader](#rhi-shader-departure), but no uniform was migrated.
 
 Rows 12–14 exist behind `LUMINUMBRA_ENABLE_DILIGENT`, in
 `src/luminumbra_client/rendering/rhi/diligent/`. OpenGL stays the default. With
@@ -653,8 +687,8 @@ Rows 12–14 exist behind `LUMINUMBRA_ENABLE_DILIGENT`, in
 - Row 16 is partial. Capability reports, the vendor list and the qualification fixture
   `tools/qualify/native_backend.py` exist. No card has a recorded run, and the fixture's
   image limits wait for approval.
-- `VulkanGlsl` rewrites the OpenGL sources in memory, so parity can be proven before
-  row 11. Row 11's compiled families replace it.
+- `VulkanGlsl` rewrites the OpenGL sources in memory. The modules of row 11 are compiled
+  from its output, so it stays.
 
 A result on a software driver does not stand in for a hardware run.
 `docs/gpu-hardware-run.md` describes that run. A vendor without a recorded run is

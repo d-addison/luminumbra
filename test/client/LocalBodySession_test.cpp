@@ -8,6 +8,7 @@
 #include "../support/GameSessionTestWorld.h"
 #include "app/ActiveSession.h"
 #include "app/HandsPresentation.h"
+#include "app/ItemStandIns.h"
 #include "app/KitGroundDraws.h"
 #include "app/LocalBodySession.h"
 #include "app/PlayerStandIns.h"
@@ -18,6 +19,7 @@
 #include "luminumbra_common/body/MeleeClock.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/core/SystemConfig.h"
+#include "luminumbra_common/game/ThrownItems.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "player/FreeCamera.h"
 #include "player/SaveAnchor.h"
@@ -62,6 +64,8 @@ public:
         session_->SetJobSystem(&jobs_);
         if (regions.enabled)
             session_->SetActiveRegionsEnabled(true);
+        std::string error;
+        EXPECT_TRUE(session_->RegisterPlayModules(error)) << error;
         EXPECT_TRUE(session_->CreateTransientWorld("Local body", "1337", "default"));
         if (!regions.load.empty()) {
             EXPECT_TRUE(session_->LoadWorldStateFrom(regions.load));
@@ -73,7 +77,6 @@ public:
             spawn.x, session_->GetWorldSystem()->GetTerrainHeightAt(spawn.x, spawn.z), spawn.z);
         camera_ = std::make_unique<Camera>(
             client::Player::SavedSpawnAnchorForFeet(ground + glm::vec3(0, height, 0)));
-        std::string error;
         player_ = LocalBodySession::Create(*session_, *camera_, std::nullopt, mode, error);
         EXPECT_NE(player_, nullptr) << error;
         if (player_) {
@@ -256,6 +259,54 @@ TEST(LocalBodyHands, TheHeldItemIsShownBeforeTheEyeAlsoAfterALoad) {
     again.Tick(3);
     ASSERT_EQ(again.session().BodyCustody().size(), 1u);
     shown(again);
+}
+
+// Red: a throw jumps to its landing place, is drawn nowhere on the way, or sounds twice.
+TEST(LocalBodyHands, AThrownItemIsSeenInTheAirAndSoundsOnceAtEachEnd) {
+    PlayedWorld world;
+    ASSERT_NE(world.player(), nullptr);
+    world.Tick(30);
+    world.player()->Present(1.0f / 60.0f);
+    const auto id = world.session().SpawnGroundObject(
+        7, world.camera().Position + world.camera().Front * 1.0f, 0, 0);
+    world.Tick();
+    world.Key(InputAction::Grab, true);
+    world.Tick(3);
+    world.Key(InputAction::Grab, false);
+    world.Tick(3);
+    ASSERT_EQ(world.session().BodyCustody().size(), 1u);
+
+    client::App::HandsPresentation hands;
+    const client::App::KitGroundDraws parts;
+    (void)hands.Update(world.session(), world.player()->Profile(), parts);
+    int throws = 0, landings = 0, shown = 0, flying = 0;
+    const auto frames = [&](int count) {
+        for (int i = 0; i < count; ++i) {
+            world.Tick();
+            for (int frame = 0; frame < 2; ++frame)
+                for (const auto& sound : hands.Update(
+                         world.session(), world.player()->Profile(), parts, 1.0f / 60.0f)) {
+                    throws += sound.event == "item_throw" ? 1 : 0;
+                    landings += sound.event == "item_put_down" ? 1 : 0;
+                }
+            const auto* thrown = world.session().Thrown();
+            ASSERT_NE(thrown, nullptr);
+            if (!thrown->Flies(id))
+                continue;
+            ++flying;
+            for (const auto& part : hands.Held(world.session(), kPlayer, world.camera()))
+                shown += part.id == id ? 1 : 0;
+        }
+    };
+    world.Key(InputAction::Throw, true);
+    ASSERT_NO_FATAL_FAILURE(frames(12));
+    world.Key(InputAction::Throw, false);
+    ASSERT_NO_FATAL_FAILURE(frames(300));
+    EXPECT_GT(flying, 3);
+    EXPECT_EQ(shown, flying);
+    EXPECT_EQ(throws, 1);
+    EXPECT_EQ(landings, 1);
+    EXPECT_NE(world.session().GetGroundObjects().find(id), nullptr);
 }
 
 TEST(LocalBodyHands, OneSwingSoundsOnce) {
@@ -681,6 +732,19 @@ TEST(PlayerStandInsTest, ShowsTheOtherPlayersBetweenTheirTicks) {
     players.Update(scene, roster, kPlayer, 0.0f, tick_seconds);
     EXPECT_NEAR(scene.get<TransformComponent>(figure).position.x, 90.0f, 1e-3f);
 
+    // A throw moves the arm for a moment.
+    const auto pose = [&] {
+        return scene.get<AnimationPlayerComponent>(figure).palette;
+    };
+    players.Update(scene, roster, kPlayer, 0.0f, tick_seconds);
+    const auto still = pose();
+    players.Gesture(other, true);
+    players.Update(scene, roster, kPlayer, 0.1f, tick_seconds);
+    EXPECT_NE(pose(), still);
+    players.Update(scene, roster, kPlayer, 1.0f, tick_seconds);
+    players.Update(scene, roster, kPlayer, 0.0f, tick_seconds);
+    EXPECT_EQ(pose(), still);
+
     ASSERT_TRUE(roster.Remove(other));
     players.Update(scene, roster, kPlayer, 0.0f, tick_seconds);
     EXPECT_EQ(players.size(), 0u);
@@ -753,6 +817,71 @@ TEST(PlayerStandInsTest, TheRightArmShowsWhatTheOtherPlayerDoes) {
     guard.guard = 1;
     EXPECT_NEAR(pitch(guard, {}), -0.6f * kPi, 1e-4f);
     EXPECT_NEAR(pitch({}, {}), 0.0f, 1e-4f);
+}
+
+TEST(ItemStandInsTest, ShowsWhatLiesAndFliesNearTheViewer) {
+    using Luminumbra::Components::TransformComponent;
+    constexpr float tick_seconds = 1.0f / 30.0f;
+    const Luminumbra::TestSupport::HeadlessRoot root;
+    entt::registry scene;
+    Luminumbra::world::GroundObjectStore ground;
+    const auto item = [](std::uint64_t id, std::int64_t x) {
+        Luminumbra::world::GroundObject object;
+        object.id = id;
+        object.type = 7;
+        object.x_mm = x;
+        return object;
+    };
+    ASSERT_TRUE(ground.insert(item(1, 2000)));
+    ASSERT_TRUE(ground.insert(item(2, -3000))); // in another region
+    ASSERT_TRUE(ground.insert(item(3, 90000)));
+    ASSERT_TRUE(ground.insert(item(4, 1000)));
+    std::vector<Luminumbra::world::ThrownItem> thrown{{item(9, 5000), 1}};
+    client::App::ItemStandIns items;
+    items.has_model = [](const auto& object) {
+        return object.id == 4;
+    };
+    const auto update = [&](std::uint64_t tick, float seconds) {
+        items.Update(scene, ground, thrown, tick, glm::vec3(0.0f), seconds, tick_seconds);
+    };
+    update(1, 0.0f);
+    EXPECT_EQ(items.size(), 0u) << "nothing is drawn before the box exists";
+    std::string error;
+    ASSERT_TRUE(items.Prepare(root.path(), error)) << error;
+    update(1, 0.0f);
+    EXPECT_EQ(items.size(), 3u) << "not the far one, and not the one with a model";
+    const auto furthest = [&] {
+        float x = -100.0f;
+        for (const auto entity : scene.view<TransformComponent>())
+            x = std::max(x, scene.get<TransformComponent>(entity).position.x);
+        return x;
+    };
+    EXPECT_FLOAT_EQ(furthest(), 5.0f);
+    thrown[0].item.x_mm = 5400;
+    update(2, 0.0f);
+    EXPECT_NEAR(furthest(), 5.0f, 1e-3f);
+    update(2, 0.5f * tick_seconds);
+    EXPECT_NEAR(furthest(), 5.2f, 1e-3f) << "it glides between the ticks";
+    thrown.clear();
+    update(3, 0.0f);
+    EXPECT_EQ(items.size(), 2u);
+    EXPECT_FLOAT_EQ(furthest(), 2.0f);
+}
+
+TEST(BodyHostCutover, WalkingLeavesTracksInTheWorld) {
+    PlayedWorld world;
+    ASSERT_NE(world.player(), nullptr);
+    const auto own = [&] {
+        return std::ranges::count_if(world.session().GetTraceField().cells(), [](const auto& it) {
+            return it.second.actor == Luminumbra::world::TraceActorKind::Player;
+        });
+    };
+    world.Tick(60);
+    const auto standing = own();
+    world.Key(InputAction::MoveForward, true);
+    world.Tick(60);
+    world.Key(InputAction::MoveForward, false);
+    EXPECT_GE(own(), standing + 3) << "two seconds of walking";
 }
 
 } // namespace

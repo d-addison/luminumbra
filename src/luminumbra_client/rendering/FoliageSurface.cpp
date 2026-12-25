@@ -57,6 +57,10 @@ std::optional<FoliageScatterInput> FoliageScatterColumn(const Systems::SHIELD_Wo
     } else {
         column.density = .3f;
     }
+    column.sample_water([&](float x, float z) {
+        const auto level = world.WaterLevelAt(x, z);
+        return level > SEA_LEVEL ? std::max(0.0f, level - world.GetTerrainHeightAt(x, z)) : 0.0f;
+    });
     return column;
 }
 

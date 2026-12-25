@@ -1,5 +1,6 @@
 #include "PlayerStandIns.h"
 
+#include "BoxFigure.h"
 #include "luminumbra_common/animation/SkinnedMeshFormat.h"
 #include "luminumbra_common/body/BodyHands.h"
 #include "luminumbra_common/body/MeleeClock.h"
@@ -9,7 +10,6 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
-#include <fstream>
 #include <iterator>
 #include <numbers>
 
@@ -27,6 +27,7 @@ constexpr float kTeleport = 3.0f;  // metres in one tick that nobody walks
 constexpr float kFullSwing = 0.6f; // radians
 constexpr float kSwingSpeed = 3.0f;
 constexpr float kHeight = 1.82f;
+constexpr float kGestureSeconds = 0.4f;
 
 enum Joint : std::uint8_t {
     kBase,
@@ -38,103 +39,24 @@ enum Joint : std::uint8_t {
     kLegB,
     kJoints
 };
-struct Bind {
-    const char* name;
-    int parent;
-    glm::vec3 at; // in the figure, feet at the origin, looking along +z
-};
-const std::array<Bind, kJoints> kBind{{{"stand_in_base", -1, {0, 0, 0}},
-                                       {"stand_in_chest", kBase, {0, .92f, 0}},
-                                       {"stand_in_head", kChest, {0, 1.56f, 0}},
-                                       {"stand_in_arm_a", kChest, {.25f, 1.45f, 0}},
-                                       {"stand_in_arm_b", kChest, {-.25f, 1.45f, 0}},
-                                       {"stand_in_leg_a", kBase, {.1f, .92f, 0}},
-                                       {"stand_in_leg_b", kBase, {-.1f, .92f, 0}}}};
-struct Part {
-    glm::vec3 low;
-    glm::vec3 high;
-    Joint joint;
-};
-const std::array<Part, 9> kParts{{{{-.19f, .9f, -.11f}, {.19f, 1.52f, .11f}, kChest},
-                                  {{-.09f, 1.56f, -.1f}, {.09f, kHeight, .1f}, kHead},
-                                  // The face, so that one sees where a player looks.
-                                  {{-.03f, 1.64f, .1f}, {.03f, 1.7f, .14f}, kHead},
-                                  {{.2f, .84f, -.05f}, {.3f, 1.5f, .05f}, kArmA},
-                                  {{-.3f, .84f, -.05f}, {-.2f, 1.5f, .05f}, kArmB},
-                                  {{.03f, .08f, -.07f}, {.17f, .92f, .07f}, kLegA},
-                                  {{-.17f, .08f, -.07f}, {-.03f, .92f, .07f}, kLegB},
-                                  {{.04f, 0, -.09f}, {.16f, .08f, .17f}, kLegA},
-                                  {{-.16f, 0, -.09f}, {-.04f, .08f, .17f}, kLegB}}};
-
-void AddBox(const Part& part,
-            std::vector<anim::SkinnedVertexData>& vertices,
-            std::vector<std::uint32_t>& indices) {
-    const auto center = (part.low + part.high) * 0.5f;
-    const auto half = (part.high - part.low) * 0.5f;
-    for (int face = 0; face < 6; ++face) {
-        const int axis = face / 2;
-        const float sign = face % 2 ? -1.0f : 1.0f;
-        glm::vec3 normal(0.0f), u(0.0f), v(0.0f);
-        normal[axis] = sign;
-        u[(axis + 1) % 3] = sign;
-        v[(axis + 2) % 3] = 1.0f;
-        const auto base = static_cast<std::uint32_t>(vertices.size());
-        for (const auto& corner : {glm::vec2(-1, -1), {1, -1}, {1, 1}, {-1, 1}}) {
-            const auto at = center + half * (normal + u * corner.x + v * corner.y);
-            anim::SkinnedVertexData vertex{};
-            for (int i = 0; i < 3; ++i) {
-                vertex.pos[i] = at[i];
-                vertex.norm[i] = normal[i];
-            }
-            vertex.uv[0] = corner.x * 0.5f + 0.5f;
-            vertex.uv[1] = corner.y * 0.5f + 0.5f;
-            vertex.joints[0] = part.joint;
-            vertex.weights[0] = 255;
-            vertices.push_back(vertex);
-        }
-        for (const std::uint32_t i : {0u, 1u, 2u, 0u, 2u, 3u})
-            indices.push_back(base + i);
-    }
-}
-
-template<class T>
-void Put(std::ostream& out, const std::vector<T>& values) {
-    out.write(reinterpret_cast<const char*>(values.data()),
-              static_cast<std::streamsize>(values.size() * sizeof(T)));
-}
-
-bool WriteFigure(const std::filesystem::path& path) {
-    std::vector<anim::SkinnedVertexData> vertices;
-    std::vector<std::uint32_t> indices;
-    for (const auto& part : kParts)
-        AddBox(part, vertices, indices);
-    std::vector<anim::Lms2Joint> joints(kBind.size());
-    for (std::size_t i = 0; i < joints.size(); ++i) {
-        const auto& bind = kBind[i];
-        const auto parent =
-            bind.parent < 0 ? glm::vec3(0.0f) : kBind[static_cast<std::size_t>(bind.parent)].at;
-        joints[i].nameHash = anim::HashJointName(bind.name);
-        joints[i].parentIndex = bind.parent;
-        for (int axis = 0; axis < 3; ++axis) {
-            joints[i].localTranslation[axis] = bind.at[axis] - parent[axis];
-            joints[i].inverseBind[12 + axis] = -bind.at[axis];
-        }
-    }
-    anim::Lms2Header header{};
-    header.vertexCount = static_cast<std::uint32_t>(vertices.size());
-    header.indexCount = static_cast<std::uint32_t>(indices.size());
-    header.jointCount = static_cast<std::uint32_t>(joints.size());
-    // Room for a swung leg and arm.
-    header.boundingSphere[1] = kHeight * 0.5f;
-    header.boundingSphere[3] = 1.2f;
-    std::ofstream out(path, std::ios::binary);
-    out.write(reinterpret_cast<const char*>(&header), sizeof(header));
-    Put(out, vertices);
-    Put(out, indices);
-    Put(out, joints);
-    out.flush();
-    return static_cast<bool>(out);
-}
+const std::array<BoxFigure::Joint, kJoints> kBind{{{"stand_in_base", -1, {0, 0, 0}},
+                                                   {"stand_in_chest", kBase, {0, .92f, 0}},
+                                                   {"stand_in_head", kChest, {0, 1.56f, 0}},
+                                                   {"stand_in_arm_a", kChest, {.25f, 1.45f, 0}},
+                                                   {"stand_in_arm_b", kChest, {-.25f, 1.45f, 0}},
+                                                   {"stand_in_leg_a", kBase, {.1f, .92f, 0}},
+                                                   {"stand_in_leg_b", kBase, {-.1f, .92f, 0}}}};
+const auto kParts =
+    std::to_array<BoxFigure::Box>({{{-.19f, .9f, -.11f}, {.19f, 1.52f, .11f}, kChest},
+                                   {{-.09f, 1.56f, -.1f}, {.09f, kHeight, .1f}, kHead},
+                                   // The face, so that one sees where a player looks.
+                                   {{-.03f, 1.64f, .1f}, {.03f, 1.7f, .14f}, kHead},
+                                   {{.2f, .84f, -.05f}, {.3f, 1.5f, .05f}, kArmA},
+                                   {{-.3f, .84f, -.05f}, {-.2f, 1.5f, .05f}, kArmB},
+                                   {{.03f, .08f, -.07f}, {.17f, .92f, .07f}, kLegA},
+                                   {{-.17f, .08f, -.07f}, {-.03f, .92f, .07f}, kLegB},
+                                   {{.04f, 0, -.09f}, {.16f, .08f, .17f}, kLegA},
+                                   {{-.16f, 0, -.09f}, {-.04f, .08f, .17f}, kLegB}});
 
 void Pitch(anim::Pose& pose, Joint joint, float radians) {
     auto& rotation = pose.joints[joint].rotation;
@@ -177,7 +99,9 @@ std::optional<float> ArmOf(const body::BodyState& state, const body::BodyProfile
 bool PlayerStandIns::Prepare(const std::filesystem::path& directory, std::string& error) {
     const auto path = directory / "player_stand_in.lmesh";
     anim::SkinnedMeshAsset loaded;
-    if (directory.empty() || !WriteFigure(path) ||
+    // Room for a swung leg and a raised arm.
+    if (directory.empty() ||
+        !BoxFigure::Write(path, kBind, kParts, {0.0f, kHeight * 0.5f, 0.0f}, 1.4f) ||
         !anim::LoadSkinnedMeshAsset(path.string(), loaded)) {
         error = "The figure for other players could not be written.";
         return false;
@@ -185,6 +109,20 @@ bool PlayerStandIns::Prepare(const std::filesystem::path& directory, std::string
     m_skeleton = anim::BuildSkeleton(loaded);
     m_mesh = path.string();
     return true;
+}
+
+void PlayerStandIns::Gesture(const body::BodyKey& key, bool overhead) {
+    const auto found = std::ranges::find(m_players, key, &Player::key);
+    if (found == m_players.end())
+        return;
+    found->gesture_left = kGestureSeconds;
+    found->overhead = overhead;
+}
+
+float PlayerStandIns::GestureOf(const Player& player) {
+    const float done = 1.0f - player.gesture_left / kGestureSeconds;
+    // From above the head down to the front, or out to the front and back.
+    return player.overhead ? -(0.95f - 0.7f * done) * kPi : -0.45f * kPi * std::sin(done * kPi);
 }
 
 PlayerStandIns::Stand PlayerStandIns::Read(const body::BodyState& state,
@@ -281,8 +219,9 @@ void PlayerStandIns::Draw(entt::registry& scene,
     Pitch(figure.pose, kHead, now.flat ? -0.4f * kPi : -now.pitch);
     Pitch(figure.pose, kLegA, swing);
     Pitch(figure.pose, kLegB, -swing);
-    Pitch(figure.pose, kArmA, -swing);
+    Pitch(figure.pose, kArmA, player.gesture_left > 0.0f ? GestureOf(player) : -swing);
     Pitch(figure.pose, kArmB, now.arm.value_or(swing));
+    player.gesture_left = std::max(0.0f, player.gesture_left - seconds);
     anim::ComputeJointPalette(m_skeleton, figure.pose, figure.palette);
 }
 

@@ -18,6 +18,7 @@ set(SESSION_WORLD_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/BalancedBodies.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/ServerWorldRunner.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/HostSecret.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/PrivateKeyFile.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/ServerWorldSession.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/GuestForecast.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/SessionGuest.cpp"

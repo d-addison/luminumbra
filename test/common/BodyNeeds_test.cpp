@@ -394,4 +394,37 @@ TEST(BodyNeedsSessionTest, JoinsAfterTheHearthsAndNotWithoutThem) {
     EXPECT_EQ(session.BodyWaterDepth(kPlayer), 0.0f);
 }
 
+// Someone who visits a world has their own one open too. Each shows its own fires.
+TEST(BodyNeedsSessionTest, EachSessionOwnsItsFires) {
+    Luminumbra::TestSupport::HeadlessRoot root;
+    Luminumbra::JobSystem jobs;
+    jobs.startup(1);
+    std::string error;
+    const auto open = [&](GameSession& session) {
+        session.SetRootPath(root.root_string());
+        session.SetJobSystem(&jobs);
+        session.SetActiveRegionsEnabled(true);
+        EXPECT_TRUE(session.PlacedHearths().empty());
+        ASSERT_TRUE(session.RegisterPlayModules(error)) << error;
+        EXPECT_FALSE(session.RegisterPlayModules(error));
+        ASSERT_TRUE(session.CreateTransientWorld("Fires", "4242", "default"))
+            << session.GetWorldOpenError();
+    };
+    GameSession own;
+    GameSession visited;
+    ASSERT_NO_FATAL_FAILURE(open(own));
+    ASSERT_NO_FATAL_FAILURE(open(visited));
+    using namespace Luminumbra::Commands;
+    ASSERT_EQ(
+        visited
+            .SubmitCommand("hearth.place 0 0 0 1",
+                           {EntryPoint::Shortcut, Authority::Authoritative, Permission::Modify})
+            .status,
+        Status::Queued);
+    for (auto* session : {&own, &visited})
+        ASSERT_EQ(session->TickSimulation(session->GetSimulationClock().fixed_dt()), 1u);
+    EXPECT_EQ(visited.PlacedHearths().size(), 1u);
+    EXPECT_TRUE(own.PlacedHearths().empty());
+}
+
 } // namespace

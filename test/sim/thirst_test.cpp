@@ -332,4 +332,36 @@ TEST(Thirst, IdentityModeWithoutWaterResetsStaleWishAndProximity) {
     EXPECT_EQ(th.drinking, 0);
 }
 
+// ---- water that no entity stands for ----
+
+TEST(Thirst, AnAnimalWalksToAndDrinksGeneratedWater) {
+    entt::registry r;
+    const auto far = spawnCreature(r, 0, 0, 0.8f);
+    const auto close = spawnCreature(r, 18, 0, 0.8f);
+    const auto content = spawnCreature(r, 18, 0, 0.0f);
+    int asked = 0;
+    const luminumbra::ai::FindWater water = [&](float, float) {
+        ++asked;
+        return std::optional(luminumbra::ai::NearWater{20.0f, 0.0f, 4.0f});
+    };
+    RunThirstOnTick(r, kDt, {}, nullptr, water);
+    EXPECT_GT(thirstOf(r, far).wish_x, 0.0f);
+    EXPECT_EQ(thirstOf(r, far).drinking, 0);
+    EXPECT_EQ(thirstOf(r, close).drinking, 1);
+    EXPECT_LT(thirstOf(r, close).thirst, 0.8f);
+    EXPECT_EQ(thirstOf(r, content).drinking, 0);
+    EXPECT_GE(asked, 2);
+}
+
+TEST(Thirst, ANearerWaterHoleWinsOverGeneratedWater) {
+    entt::registry r;
+    const auto animal = spawnCreature(r, 0, 0, 0.8f);
+    spawnHole(r, -10, 0);
+    const luminumbra::ai::FindWater water = [](float, float) {
+        return std::optional(luminumbra::ai::NearWater{20.0f, 0.0f, 4.0f});
+    };
+    RunThirstOnTick(r, kDt, {}, nullptr, water);
+    EXPECT_LT(thirstOf(r, animal).wish_x, 0.0f);
+}
+
 } // namespace

@@ -1,0 +1,61 @@
+#include "../game/ThrownItems.h"
+#include "BodyNeeds.h"
+#include "GameSession.h"
+#include "Hearths.h"
+#include "LivingDanger.h"
+
+namespace Luminumbra::world {
+
+struct GameSession::PlayModules {
+    Hearths hearths;
+    LivingDanger danger;
+    BodyNeedsModule needs{hearths, danger};
+    ThrownItems thrown;
+};
+
+bool GameSession::RegisterPlayModules(std::string& error) {
+    if (m_playModules) {
+        error = "The play modules are already registered";
+        return false;
+    }
+    // Kept after a refusal: a part that joined still refers to it.
+    m_playModules = std::make_shared<PlayModules>();
+    return m_playModules->hearths.Register(*this, error) &&
+           m_playModules->danger.Register(*this, error) &&
+           m_playModules->needs.Register(*this, error) &&
+           m_playModules->thrown.Register(*this, error);
+}
+
+ThrownItems* GameSession::Thrown() const {
+    return m_playModules ? &m_playModules->thrown : nullptr;
+}
+
+std::span<const Hearth> GameSession::PlacedHearths() const {
+    return m_playModules ? std::span<const Hearth>(m_playModules->hearths.All())
+                         : std::span<const Hearth>();
+}
+
+bool GameSession::PlaceLitHearth(const glm::vec3& position,
+                                 std::uint32_t sky_open_milli,
+                                 std::size_t logs,
+                                 std::string& error) {
+    if (!m_playModules || !m_worldSystem) {
+        error = "No world with hearths is open";
+        return false;
+    }
+    auto& hearths = m_playModules->hearths;
+    const auto placed = hearths.Place(position, sky_open_milli, logs);
+    if (!placed.ok()) {
+        error = "The hearth cannot be placed there";
+        return false;
+    }
+    // Ends when the bed is full or the pile is empty.
+    while (hearths.Add(placed.id).ok()) {}
+    if (hearths.Light(placed.id).ok())
+        return true;
+    error = "The hearth does not light";
+    (void)hearths.Remove(placed.id);
+    return false;
+}
+
+} // namespace Luminumbra::world

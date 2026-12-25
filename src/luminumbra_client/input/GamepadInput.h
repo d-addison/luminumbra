@@ -185,6 +185,10 @@ public:
     GamepadButtonSet NavigationPresses() const {
         return m_navigationPressed;
     }
+    // Physical buttons (including digital triggers) down at the last poll.
+    GamepadButtonSet NavigationHeld() const {
+        return m_navigationHeld;
+    }
     bool NavigationPressed(InputAction action) const;
     GamepadBindings& Bindings() {
         return m_bindings;

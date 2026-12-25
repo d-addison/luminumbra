@@ -757,8 +757,10 @@ void DrawSettingsContents(ClientAppContext& app,
                 std::snprintf(btn, sizeof(btn), "key %d##%s", kc, def.name);
             ImGui::Text("%-12s", def.name);
             ImGui::SameLine(150);
-            if (ImGui::Button(btn))
+            if (ImGui::Button(btn)) {
+                app.hud.rebindCapturePad = false;
                 app.hud.rebindCaptureAction = idx;
+            }
         }
         ImGui::TextDisabled("click a binding, then press a key (Esc cancels)");
         if (ImGui::Button("Developer bindings and hotkey help"))

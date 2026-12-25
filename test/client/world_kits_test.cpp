@@ -501,6 +501,24 @@ TEST_F(WorldKitRefusal, AKitCaveSetIsLoadedCompleteOrRefused) {
     EXPECT_NE(Load(root).caves->parts.front().light, nullptr);
 }
 
+TEST_F(WorldKitRefusal, ACoverSurfaceIsReadFromItsPinnedDirectoryOrRefused) {
+    const auto original = ReadJson(pack / "kit.json");
+    const auto surface = [&](Json value) {
+        return RefuseKit([&](Json& kit) {
+            kit = original;
+            kit["cover"]["surface"] = std::move(value);
+        });
+    };
+    const std::string digest(64, '0');
+    Has(surface({{"directory", "cover_surface"}}), "unexpected kit fields");
+    Has(surface({{"directory", "../cover_surface"}, {"sha256", digest}}), "invalid directory");
+    Has(surface({{"directory", "cover_surface"}, {"sha256", digest}}), "surface.json");
+    // The kit without a surface keeps the engine's cards.
+    EXPECT_EQ(RefuseKit([&](Json& kit) { kit = original; }), "");
+    EXPECT_FALSE(Load(root).coverSurface);
+    EXPECT_TRUE(Load(root).cover->coverSlots.empty());
+}
+
 TEST_F(WorldKitRefusal, AMismatchedKitSaysWhatIsWrong) {
     const auto original = ReadJson(pack / "kit.json");
     const auto refuse = [&](const std::function<void(Json&)>& change) {

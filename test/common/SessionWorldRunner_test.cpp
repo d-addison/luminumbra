@@ -9,6 +9,7 @@
 #include "luminumbra_common/net/BodyPrediction.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
+#include "luminumbra_common/world/Hearths.h"
 #include "luminumbra_common/world/SessionAction.h"
 #include "luminumbra_server/BalancedBodies.h"
 #include "luminumbra_server/SessionGuest.h"
@@ -195,6 +196,39 @@ protected:
     }
 };
 
+// Someone who visits sees the host's fires, also what happens to them later. The equal
+// traces cover the warmth, wetness and food of every player as well.
+TEST_F(SessionWorldRunnerTest, AGuestSeesTheHostsFiresAndTheirState) {
+    using Luminumbra::Components::FuelBedState;
+    using Luminumbra::world::Hearths;
+    auto config = Config();
+    config.avatar_count = 1;
+    ASSERT_NO_FATAL_FAILURE(Host(std::move(config), 2));
+    const auto spawn = host->Session()->GetMetadata().spawnPoint;
+    std::string error;
+    ASSERT_TRUE(host->Session()->PlaceLitHearth({spawn.x + 1.0f, spawn.y, spawn.z}, 0, 6, error))
+        << error;
+    ASSERT_NO_FATAL_FAILURE(Steps(10));
+    ASSERT_NO_FATAL_FAILURE(Connect());
+    ASSERT_NO_FATAL_FAILURE(UntilActive());
+    const auto expect_same = [&](FuelBedState state) {
+        const auto theirs = host->Session()->PlacedHearths();
+        const auto seen = guest->world()->Session()->PlacedHearths();
+        ASSERT_EQ(theirs.size(), 1u);
+        ASSERT_EQ(seen.size(), 1u);
+        EXPECT_EQ(seen[0].id, theirs[0].id);
+        EXPECT_EQ(seen[0].position_mm, theirs[0].position_mm);
+        EXPECT_EQ(Hearths::Rules().StateOf(theirs[0].bed), state);
+        EXPECT_EQ(Hearths::Rules().StateOf(seen[0].bed), state);
+    };
+    ASSERT_NO_FATAL_FAILURE(expect_same(FuelBedState::Burning));
+    ASSERT_EQ(host->SubmitCommand("hearth.put_out 1", Commands::Permission::Modify).status,
+              Commands::Status::Queued);
+    ASSERT_NO_FATAL_FAILURE(Steps(60));
+    ASSERT_NO_FATAL_FAILURE(expect_same(FuelBedState::Embers));
+    ExpectSameTraces(4);
+}
+
 TEST_F(SessionWorldRunnerTest, AGuestFollowsAStreamedWorldThatIsEditedAndReturns) {
     auto config = Config();
     config.avatar_count = 1;
@@ -253,6 +287,70 @@ TEST_F(SessionWorldRunnerTest, AGuestFollowsAStreamedWorldThatIsEditedAndReturns
     guest->Leave();
     ASSERT_NO_FATAL_FAILURE(Steps(20));
     EXPECT_EQ(host->Avatars().size(), 1u);
+}
+
+TEST_F(SessionWorldRunnerTest, AGuestSharesTheWildfireRuleOfTheHost) {
+    auto config = Config();
+    config.avatar_count = 1;
+    ASSERT_NO_FATAL_FAILURE(Host(std::move(config), 2));
+    // Neither world refuses the command, so both carry the rule, which their traces hash.
+    ASSERT_EQ(host->SubmitCommand("danger.wildfire 1", Commands::Permission::Modify).status,
+              Commands::Status::Queued);
+    ASSERT_NO_FATAL_FAILURE(Steps(10));
+    ASSERT_NO_FATAL_FAILURE(Connect());
+    ASSERT_NO_FATAL_FAILURE(UntilActive());
+    ASSERT_NO_FATAL_FAILURE(ExpectSameTraces(10));
+    for (const auto* line : {"danger.wildfire 0", "danger.wildfire 1"}) {
+        ASSERT_EQ(host->SubmitCommand(line, Commands::Permission::Modify).status,
+                  Commands::Status::Queued);
+        ASSERT_NO_FATAL_FAILURE(Steps(20));
+        ASSERT_EQ(guest->phase(), SessionJoinPhase::Active)
+            << DescribeSessionJoinRefusal(guest->refusal());
+        ASSERT_NO_FATAL_FAILURE(ExpectSameTraces(10));
+    }
+}
+
+TEST_F(SessionWorldRunnerTest, EveryOtherPlayerLearnsWhatAGuestDoes) {
+    using Kind = Luminumbra::world::SessionActionKind;
+    ShipFounders();
+    auto config = Config();
+    config.avatar_count = 1;
+    ASSERT_NO_FATAL_FAILURE(Host(std::move(config)));
+    ASSERT_NO_FATAL_FAILURE(Connect());
+    ASSERT_NO_FATAL_FAILURE(UntilActive());
+    SessionGuest watcher(Config(), root.path());
+    ASSERT_TRUE(watcher.Prepare()) << watcher.error();
+    const auto other_link = std::make_shared<Support::LinkState>();
+    ASSERT_TRUE(watcher.Connect(std::make_shared<Support::LinkEnd>(other_link, 1)));
+    ASSERT_TRUE(host->AddPlayer(std::make_shared<Support::LinkEnd>(other_link, 0)));
+    const auto watch = [&](const std::function<bool()>& done) {
+        ASSERT_NO_FATAL_FAILURE(Steps(4000, [&] {
+            other_link->Advance();
+            watcher.Poll();
+            return done();
+        }));
+    };
+    ASSERT_NO_FATAL_FAILURE(watch([&] { return watcher.phase() == SessionJoinPhase::Active; }));
+    (void)watcher.TakeDeeds();
+
+    const auto& self = host->Avatars()[1].position;
+    const Luminumbra::Vec3 aim(
+        self.x,
+        host->Session()->GetWorldSystem()->GetTerrainHeightAt(self.x, self.z + 3.0f),
+        self.z + 3.0f);
+    ASSERT_TRUE(guest->Do(Kind::Dig, aim, 0));
+    std::vector<Luminumbra::world::SessionDeed> seen;
+    ASSERT_NO_FATAL_FAILURE(watch([&] {
+        EXPECT_TRUE(guest->TakeDeeds().empty()) << "its own deed is answered, not reported";
+        for (const auto& deed : watcher.TakeDeeds())
+            seen.push_back(deed);
+        return !seen.empty();
+    }));
+    ASSERT_EQ(seen.size(), 1u);
+    EXPECT_EQ(seen[0].kind, Kind::Dig);
+    EXPECT_EQ(seen[0].player, guest->player());
+    EXPECT_NEAR(seen[0].at_mm[2] / 1000.0, aim.z, 0.01);
+    EXPECT_TRUE(watcher.TakeDeeds().empty()) << "news is told once";
 }
 
 TEST_F(SessionWorldRunnerTest, WhatAGuestDoesHappensInBothWorldsAndIsAnswered) {
@@ -621,6 +719,27 @@ TEST_F(SessionWorldRunnerTest, TheOwnBodyMovesBeforeTheHostAnswers) {
     ASSERT_NO_FATAL_FAILURE(step());
     ASSERT_NO_FATAL_FAILURE(step());
     EXPECT_EQ(guest->forecast(), nullptr);
+}
+
+TEST_F(SessionWorldRunnerTest, BothWorldsHoldTheTracksOfAGuest) {
+    ASSERT_NO_FATAL_FAILURE(Host(Config()));
+    ASSERT_NO_FATAL_FAILURE(Connect());
+    ASSERT_NO_FATAL_FAILURE(UntilActive());
+    ASSERT_NO_FATAL_FAILURE(Steps(90));
+    ASSERT_TRUE(guest->Move(1.0f, 0.0f));
+    ASSERT_NO_FATAL_FAILURE(Steps(90));
+    luminumbra::body::PollInput still;
+    ASSERT_TRUE(guest->Act(still));
+    ASSERT_NO_FATAL_FAILURE(Steps(90)); // the last step reaches both
+    const auto prints = [](const Luminumbra::world::GameSession& session) {
+        return std::ranges::count_if(session.GetTraceField().cells(), [](const auto& it) {
+            return it.second.actor == Luminumbra::world::TraceActorKind::Player;
+        });
+    };
+    ASSERT_NE(guest->world(), nullptr);
+    EXPECT_GE(prints(*guest->world()->Session()), 3);
+    EXPECT_EQ(prints(*guest->world()->Session()), prints(*host->Session()));
+    ExpectSameTraces(5);
 }
 
 // A host of a body that moves 100 mm per command, for the arithmetic alone.

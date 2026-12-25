@@ -36,9 +36,10 @@ start at once.
 ## What the world asks for
 
 `UpdateFrameAudio` reads the state each frame and asks for these events.
-`sound_events.json` names every one of them. Each still has `no_recording`: it plays
-nothing, not even the older recording or a generated sound, and the log says once that it
-waits. The owner approves each recording before its event gets layers.
+`sound_events.json` names every one of them. An event with `no_recording` plays nothing,
+not even the older recording or a generated sound, and the log says so once. Nothing in the
+library fits these yet: `creature_colony`, `creature_drink`, `creature_unknown_call`,
+footsteps on glass, crystal and ceramic, and scrapes of glass and ceramic.
 
 | Source | Events | Follows |
 |---|---|---|
@@ -52,6 +53,8 @@ waits. The owner approves each recording before its event gets layers.
 | Ant nest | `creature_colony` | Food that reaches the nest |
 | Wind, rain | `wind_open`, `wind_sheltered`, `rain_open`, `rain_sheltered` | Weather, shared by how open the place is |
 | Leaves, shore | `leaves_wind`, `shore_water` | Nearest tree and bank |
+| Wildlife | `birds_dawn`, `insects_night`, `frogs_night` | Sun height, rain, wind; a tree or a bank nearby |
+| Cave | `cave_drip` | More than 2 m of ground overhead; each drop has its own place and rhythm |
 | Place | `air_enclosed`, `air_underwater` | Openness, water above the ear |
 | Cave mouth, doorway | `wind_sheltered`, `rain_sheltered`, placed towards the opening | Direction in which the surroundings are most open |
 | Falling fast | `body_air_rush` | Air speed |
@@ -60,6 +63,9 @@ waits. The owner approves each recording before its event gets layers.
 | Farming, raising ground | `farm_plant`, `farm_water`, `farm_fertilize`, `farm_harvest`, `terraform_place`, `water_rush` | Each action |
 | Placed kit prop | The `impact` event of the kit's `material_id` | The moment it comes to rest on the ground |
 | Fire | `fire_burn`, `fire_embers`, `fire_catch`, `fire_collapse`, `fire_douse`, `fire_smoulder` | Heat, fuel, embers, moisture, rain |
+| Hearth | The fire events | `HearthFires` reads every hearth of the world each frame |
+| Other players | The player's own events | `HearOtherPlayers` collects their body states after each tick of a visited world |
+| Pick up, throw, equip, strike with other players | `item_pick_up`, `item_throw`, `item_equip`, `melee_swing_light`, `melee_hit` | The host's answer to the player's own request. Other players' actions are not heard |
 
 The names of player cues come from `BodySoundEvents.h`, with `_` in place of `.`. Surface
 events come from `data/common/physical_materials.json`. A surface without a material there
@@ -71,12 +77,10 @@ Nothing asks for these yet, because the running game does not produce the event:
 | Sound | Waits for |
 |---|---|
 | Props that hit, scrape, roll or break | `PropIsland` contacts from live props (#2550). `PropAudio::Queue` is ready for them |
-| Pick up, put down, throw, land | `CustodySounds`, given `CustodyReport`; the game does not run `StepCustody` |
-| Melee swing, hit, block | `SwingSounds` and `ImpactSounds`; `StepMelee` is a test fixture |
-| Equip | `EquipSound`, given an equip event. None is defined |
-| Other players | `RemoteBodySounds`, given their `BodyState` on the client in `FrameAudioState::remoteBodies` |
+| Pick up, put down, throw, land from body custody | `CustodySounds`, given `CustodyReport`; the game does not run `StepCustody` |
+| Weapon swing, hit, block, parry | `SwingSounds` and `ImpactSounds`; `StepMelee` is a test fixture |
+| Equip, unequip on the body | `EquipSound`, given an equip event. None is defined |
 | Steps on a kit floor | The material under the foot. Today the terrain below is used |
-| More fires | `WorldSoundState::fires`, filled by the system that owns them |
 | Wingbeats of a flying species | A flight state. No shipped species has the `flight` profile |
 
 ## Event file
@@ -118,7 +122,7 @@ the event and the field, and the rest of the game's sound keeps working.
 | `max_instances`, `min_interval_s` | How many at once, and how soon again |
 | `duck_beds_db` | How far this event lowers the ambient beds and music |
 | `layers` | 1 to 4 layers that play together |
-| `no_recording` | `true` instead of `layers`: silent and reported until a recording is approved |
+| `no_recording` | `true` instead of `layers`: silent and reported until a fitting recording exists |
 
 A layer has either `clips` (up to 64 recordings) or `synth` (`noise`, `impact` or `drops`).
 It can also set `gain_db`, `gain_jitter_db`, `pitch_jitter` (semitones),
@@ -163,6 +167,23 @@ In the demo, cave reverb was between -24 and -27 LUFS and added 4 to 5 LU to the
 The mixer renders 480 frames at 48 kHz at a time, with at most 64 layers from up to 1,024
 sources. When there are more, the lowest priority loses, then the quietest. The audio
 thread does not allocate, lock or open files.
+
+## Recordings
+
+The clips are files of the game's sound pack, under `game-assets/sounds/<version>/`, like the
+other content packs in [game assets](game-assets.md). Git holds no audio. Without the pack
+the world is silent and the log says so.
+
+`data/audio/sound_sources.json` lists every clip with its SHA-256, the cuts and treatment,
+and the author, address, licence and SHA-256 of each source recording. Only CC0 recordings
+and public-domain recordings of the US National Park Service are used. A test compares the
+list with `sound_events.json`.
+
+A worker decodes all clips at start and stores them with 16 bits per sample. The mixer levels
+each clip by its measured loudness, so clips of one event sound equally loud.
+
+`soundscape_render <game root> <head filter file> <output.wav>` renders a scripted walk
+through the same request functions, mixer and spatializer the game uses, without a device.
 
 ## Placement
 

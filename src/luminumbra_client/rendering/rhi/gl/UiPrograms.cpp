@@ -674,3 +674,23 @@ void Programs::matrix(UniformId id, const float* values, bool transpose) const {
     send(data->program(), id, std::span<const float>(columns));
 }
 } // namespace Luminumbra::Rendering::Rhi::Ui
+
+// Down here because the shader text above records its own line numbers.
+#include "../EmbeddedShaders.h"
+
+namespace Luminumbra::Rendering::Rhi {
+std::vector<EmbeddedShader> ui_shaders() {
+    std::vector<EmbeddedShader> result;
+    for (const auto& def : Ui::program_definitions) {
+        const auto* vertex =
+            Ui::vert_shader_definitions[static_cast<int>(def.vert_shader)].code_str;
+        const auto* fragment =
+            Ui::frag_shader_definitions[static_cast<int>(def.frag_shader)].code_str;
+        result.push_back({std::string("ui.") + def.name_str,
+                          Ui::portable_source(vertex),
+                          Ui::portable_source(fragment),
+                          {}});
+    }
+    return result;
+}
+} // namespace Luminumbra::Rendering::Rhi
