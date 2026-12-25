@@ -3,6 +3,7 @@
 #include "../game/ItemContainers.h"
 #include "../game/ThrownItems.h"
 #include "BodyNeeds.h"
+#include "BodyPacks.h"
 #include "GameSession.h"
 #include "Hearths.h"
 #include "LivingDanger.h"
@@ -23,6 +24,7 @@ struct GameSession::PlayModules {
     BodyNeedsModule needs{hearths, danger};
     ThrownItems thrown;
     LooseProps props;
+    BodyPacks packs;
     WorldContainers containers;
 };
 
@@ -43,6 +45,7 @@ bool GameSession::RegisterPlayModules(std::string& error, World::PropKinds prop_
            m_playModules->needs.Register(*this, error) &&
            m_playModules->thrown.Register(*this, error) &&
            m_playModules->props.Register(*this, error) &&
+           m_playModules->packs.Register(*this, error) &&
            m_playModules->containers.Register(*this, error);
 }
 
@@ -54,6 +57,10 @@ void GameSession::SetItems(std::shared_ptr<const luminumbra::game::ItemCatalogue
 
 WorldContainers* GameSession::PlacedContainers() const {
     return m_playModules ? &m_playModules->containers : nullptr;
+}
+
+BodyPacks* GameSession::Packs() const {
+    return m_playModules ? &m_playModules->packs : nullptr;
 }
 
 ThrownItems* GameSession::Thrown() const {

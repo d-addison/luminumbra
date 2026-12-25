@@ -206,6 +206,8 @@ TEST(GamepadBindingsTest, DefaultsRebindUnbindAndShare) {
     const GamepadBindings defaults = GamepadBindings::Defaults();
     EXPECT_EQ(defaults.Get(InputAction::Jump), GamepadButton::A);
     EXPECT_FALSE(defaults.Get(InputAction::FarmPlant).has_value());
+    EXPECT_EQ(defaults.Get(InputAction::Interact), GamepadButton::DpadDown);
+    EXPECT_EQ(defaults.Get(InputAction::Pack), GamepadButton::Back);
 
     Rig rig;
     rig.pad.Bindings().Bind(InputAction::Jump, GamepadButton::X);

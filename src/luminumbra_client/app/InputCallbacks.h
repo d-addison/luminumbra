@@ -10,6 +10,7 @@
 #include "core/GameState.h"
 #include "debug/DeveloperConsole.h"
 
+#include <cstdint>
 #include <memory>
 
 struct GLFWwindow;
@@ -17,6 +18,7 @@ struct GLFWwindow;
 namespace Luminumbra::Client {
 namespace Input {
 class GamepadInput;
+enum class GamepadButton : std::uint8_t;
 }
 class BodyCapture;
 class LocalBodyHost;
@@ -57,6 +59,9 @@ void InstallInputCallbacks(GLFWwindow* window);
 void RefreshInputOwnership(GLFWwindow* window);
 void RefreshInputSettings(GLFWwindow* window);
 void DispatchUiNavigation(GLFWwindow* window, Input::GamepadInput& pad);
+// The key a controller button stands for on a screen, or GLFW_KEY_UNKNOWN.
+// `items_page` adds what only the page of a chest or the pack knows.
+int UiNavigationKey(Input::GamepadButton button, bool items_page);
 void content_scale_callback(GLFWwindow* window, float xscale, float yscale);
 void char_callback(GLFWwindow* window, unsigned int codepoint);
 void mouse_button_callback(GLFWwindow* window, int button, int action, int mods);

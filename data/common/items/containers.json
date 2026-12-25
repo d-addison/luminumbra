@@ -13,6 +13,16 @@
         "articulation": "lid",
         "settle_ticks": {"open": 9, "close": 9}
       }
+    },
+    {
+      "id": "dropped_pack",
+      "size_mm": [460, 380, 340],
+      "container": {
+        "slots": 12,
+        "max_mass_g": 1000000,
+        "max_volume_ml": 1000000,
+        "access": {"frame": "front", "radius_mm": 2600}
+      }
     }
   ],
   "places": [

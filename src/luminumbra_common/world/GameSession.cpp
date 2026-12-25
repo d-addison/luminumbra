@@ -7195,6 +7195,17 @@ std::optional<std::int64_t> GameSession::GroundHeightMm(const GroundObject& obje
     return std::nullopt;
 }
 
+std::optional<std::int64_t>
+GameSession::GroundBelowMm(const std::array<std::int64_t, 3>& position_mm) {
+    if (!m_worldSystem)
+        return std::nullopt;
+    GroundObject probe;
+    probe.x_mm = position_mm[0];
+    probe.y_mm = position_mm[1];
+    probe.z_mm = position_mm[2];
+    return GroundHeightMm(probe);
+}
+
 namespace {
 bool SettleGroundObjectOnTerrain(GroundObject& object, std::optional<std::int64_t> height) {
     if (object.settled())
@@ -10152,6 +10163,54 @@ bool GameSession::LoadedWorldState::FinishBodyAdmission(const WorldPreparationOp
     return true;
 }
 
+bool GameSession::ReadPreparedContainers(const fs::path& save_dir,
+                                         const WorldPreparationOptions& options,
+                                         LoadedWorldState& state,
+                                         std::string& error,
+                                         const std::stop_token& stop) {
+    if (const Persistence::SavedInputFile input(save_dir / Containers::kContainerStatePath);
+        !input.missing()) {
+        // Present state is admitted whole or refused: a world must not lose containers silently.
+        state.input_refused = true;
+        std::string bytes;
+        std::string detail;
+        if (!options.container_tables) {
+            error = "Saved-input admission refused: container state requires container tables.";
+            return false;
+        }
+        if (!input.read(bytes, Containers::kMaxPersistedBytes, stop)) {
+            error = stop.stop_requested()
+                        ? "Saved-world validation cancelled."
+                        : "Saved-input admission refused: unreadable container state.";
+            return false;
+        }
+        if (!Containers::ValidateContainerMemberFraming(bytes, detail) ||
+            !Containers::LoadContainerSnapshot(bytes,
+                                               options.container_tables->definitions,
+                                               options.container_tables->items,
+                                               state.containers,
+                                               detail)) {
+            error = "Saved-input admission refused: " + detail;
+            return false;
+        }
+        // A regional session draws container ids from its ledger, so they are admitted against it
+        // even when the save carried no ledger of its own (the save service checked the rest).
+        if (state.ledger) {
+            auto refusal = Persistence::ValidateContainerIdentities(state.containers,
+                                                                    *state.ledger,
+                                                                    state.ground_objects,
+                                                                    state.plants,
+                                                                    state.creatures);
+            if (!refusal.empty()) {
+                error = std::move(refusal);
+                return false;
+            }
+        }
+        state.input_refused = false;
+    }
+    return true;
+}
+
 bool GameSession::ReadPreparedWorldState(
     const fs::path& save_dir,
     const WorldPreparationOptions& options,
@@ -10410,46 +10469,8 @@ bool GameSession::ReadPreparedWorldState(
 
     if (cancelled())
         return false;
-    if (const Persistence::SavedInputFile input(save_dir / Containers::kContainerStatePath);
-        !input.missing()) {
-        // Present state is admitted whole or refused: a world must not lose containers silently.
-        state.input_refused = true;
-        std::string bytes;
-        std::string detail;
-        if (!options.container_tables) {
-            error = "Saved-input admission refused: container state requires container tables.";
-            return false;
-        }
-        if (!input.read(bytes, Containers::kMaxPersistedBytes, stop)) {
-            if (cancelled())
-                return false;
-            error = "Saved-input admission refused: unreadable container state.";
-            return false;
-        }
-        if (!Containers::ValidateContainerMemberFraming(bytes, detail) ||
-            !Containers::LoadContainerSnapshot(bytes,
-                                               options.container_tables->definitions,
-                                               options.container_tables->items,
-                                               state.containers,
-                                               detail)) {
-            error = "Saved-input admission refused: " + detail;
-            return false;
-        }
-        // A regional session draws container ids from its ledger, so they are admitted against it
-        // even when the save carried no ledger of its own (the save service checked the rest).
-        if (state.ledger) {
-            auto refusal = Persistence::ValidateContainerIdentities(state.containers,
-                                                                    *state.ledger,
-                                                                    state.ground_objects,
-                                                                    state.plants,
-                                                                    state.creatures);
-            if (!refusal.empty()) {
-                error = std::move(refusal);
-                return false;
-            }
-        }
-        state.input_refused = false;
-    }
+    if (!ReadPreparedContainers(save_dir, options, state, error, stop))
+        return false;
 
     if (cancelled())
         return false;

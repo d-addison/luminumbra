@@ -84,7 +84,7 @@ TEST_F(PlantUseTest, AWildTreeIsOfferedAndUsedInARealWorld) {
         const float z = 100.0f + 4.0f * static_cast<float>(i / 60);
         const Luminumbra::Vec3 at(x, world.GetTerrainHeightAt(x, z), z);
         const auto offer = use.OfferAt(registry, world, at);
-        if (!offer)
+        if (!offer.has_value())
             continue;
         EXPECT_TRUE(offer->ripe);
         tree = at;
@@ -99,15 +99,48 @@ TEST_F(PlantUseTest, AWildTreeIsOfferedAndUsedInARealWorld) {
     const auto was = health.state;
     health.state = static_cast<std::uint8_t>(PlantDiseaseState::Dead);
     const auto dead = use.OfferAt(registry, world, at);
-    ASSERT_TRUE(dead.has_value());
-    EXPECT_FALSE(dead->ripe) << "a dead plant has nothing to harvest";
+    EXPECT_EQ(dead, std::nullopt) << "a dead plant has no use for anything";
     registry.get<Luminumbra::Components::PlantHealthComponent>(plant).state = was;
     Farm::FarmingController farm;
     ASSERT_TRUE(farm.Harvest(registry, plant).harvestable);
     ASSERT_TRUE(registry.valid(plant));
     const auto after = use.OfferAt(registry, world, at);
-    ASSERT_TRUE(after.has_value());
+    if (!after) {
+        FAIL() << "after is missing";
+    }
     EXPECT_FALSE(after->ripe) << "now it needs care again";
+    EXPECT_TRUE(after->water && after->feed);
+
+    // The order of the use key follows what the plant can use at this moment.
+    const std::string food = "berries";
+    EXPECT_EQ(ChoosePlantOrFood(false, after, food).food, std::nullopt) << "the plant comes first";
+    for (int i = 0; i < 2; ++i)
+        ASSERT_TRUE(farm.Fertilize(registry, plant));
+    const auto tended = use.OfferAt(registry, world, at);
+    EXPECT_EQ(tended, std::nullopt) << "it has all it can use";
+    EXPECT_EQ(ChoosePlantOrFood(false, tended, food).food, food);
+    registry.ctx().emplace<Farm::FarmingReplayGate>().blocked = true;
+    registry.get<Luminumbra::Components::PlantGrowthComponent>(plant).tended = 0;
+    EXPECT_EQ(use.OfferAt(registry, world, at), std::nullopt) << "farming is held back";
+}
+
+TEST_F(PlantUseTest, ThePlantComesBeforeTheFoodInTheHand) {
+    const PlantOffer thirsty;
+    EXPECT_EQ(ChoosePlantOrFood(false, thirsty, "berries"), (PlantOrFood{thirsty, std::nullopt}));
+    EXPECT_EQ(ChoosePlantOrFood(false, std::nullopt, "berries"),
+              (PlantOrFood{std::nullopt, "berries"}));
+    EXPECT_EQ(ChoosePlantOrFood(true, thirsty, "berries"), PlantOrFood{}) << "a chest is nearer";
+}
+
+TEST_F(PlantUseTest, ThePromptNamesOnlyWhatTheKeyWillDo) {
+    const PlantOffer hungry{.ripe = false, .water = false, .feed = true};
+    EXPECT_EQ(PlantPrompt(hungry, "F", 0.0f), "<div>Hold <strong>F</strong> Feed</div>");
+    EXPECT_EQ(Hold(hungry, 0.1), std::nullopt);
+    EXPECT_EQ(LetGo(hungry), std::nullopt);
+    const PlantOffer ripe{.ripe = true, .water = false, .feed = false};
+    EXPECT_EQ(PlantPrompt(ripe, "F", 0.0f), "<div><strong>F</strong> Harvest</div>");
+    EXPECT_EQ(Hold(ripe, 2.0), std::nullopt) << "there is nothing to feed";
+    EXPECT_EQ(LetGo(ripe), PlantVerb::Harvest);
 }
 
 // A session saves where the player stood as the spawn point. The trees must not follow.

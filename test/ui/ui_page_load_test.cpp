@@ -372,10 +372,11 @@ TEST(ContainerPageTest, ShowsTheContentsAndItsButtonsSayWhichPlaceWasMeant) {
     ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
     namespace UI = Luminumbra::Client::UI;
     std::vector<std::string> clicks;
-    for (const char* name : {"container.take", "container.store", "container.close"})
+    for (const char* name :
+         {"container.move", "container.eat", "container.take_all", "container.close"})
         (void)ui.Actions().Set(UI::ActionKey<UI::ButtonCallback>{name},
                                [&clicks, name](const UI::ButtonEvent& event) {
-                                   clicks.push_back(std::string(name) + ":" + event.value);
+                                   clicks.push_back(std::string(name) + "=" + event.value);
                                });
     ui.Init(context.window(), nullptr);
     ui.RequestLoadDocument("container.rml");
@@ -385,27 +386,144 @@ TEST(ContainerPageTest, ShowsTheContentsAndItsButtonsSayWhichPlaceWasMeant) {
 
     UI::ContainerView view;
     view.title = "Chest";
-    view.rows = {{}, {"<b>Log</b>", 2, 7, true}, {"Stone", 1, 8, false}};
-    view.held = "Your hand is empty.";
+    view.rows.resize(8);
+    view.rows[1] = {.name = "<b>Log</b>",
+                    .count = 2,
+                    .item = 7,
+                    .picture = "item-shape-log",
+                    .shape = "item-log",
+                    .can_move = true};
+    view.pack.resize(12);
+    view.pack[3] = {.name = "Berries",
+                    .count = 9,
+                    .item = 8,
+                    .picture = "item-shape-berries",
+                    .shape = "item-berries",
+                    .can_move = true,
+                    .can_eat = true,
+                    .lit = true};
     UI::DrawContainer(*page, view);
-    EXPECT_TRUE(Shown(page, "container_slot_1"));
-    EXPECT_FALSE(Shown(page, "container_slot_3"));
+    EXPECT_TRUE(Shown(page, "container_chest"));
+    EXPECT_TRUE(Shown(page, "chest_7"));
+    EXPECT_FALSE(Shown(page, "chest_8"));
+    EXPECT_TRUE(Shown(page, "pack_11"));
+    EXPECT_TRUE(Shown(page, "hand_0"));
     Rml::ElementList bold;
-    page->GetElementById("container_slot_1_name")->GetElementsByTagName(bold, "b");
+    page->GetElementById("chest_1_name")->GetElementsByTagName(bold, "b");
     EXPECT_TRUE(bold.empty()) << "names stay text";
-    EXPECT_FALSE(page->GetElementById("container_slot_1_take")->HasAttribute("disabled"));
-    EXPECT_TRUE(page->GetElementById("container_slot_2_take")->HasAttribute("disabled"));
-    EXPECT_TRUE(page->GetElementById("container_store")->HasAttribute("disabled"));
+    EXPECT_TRUE(Shown(page, "chest_1_picture"));
+    EXPECT_FALSE(Shown(page, "chest_2_picture"));
+    EXPECT_TRUE(Shown(page, "pack_3_eat"));
+    EXPECT_FALSE(Shown(page, "pack_4_eat"));
+    EXPECT_TRUE(page->GetElementById("pack_3_move")->IsClassSet("slot-lit"));
+    EXPECT_TRUE(page->GetElementById("container_take_all")->HasAttribute("disabled"));
 
-    page->GetElementById("container_slot_1_take")->Click();
-    page->GetElementById("container_slot_2_take")->Click();
-    view.can_store = true;
+    page->GetElementById("chest_1_move")->Click();
+    page->GetElementById("pack_3_eat")->Click();
+    page->GetElementById("container_take_all")->Click();
+    view.can_take_all = true;
     UI::DrawContainer(*page, view);
-    page->GetElementById("container_store")->Click();
+    page->GetElementById("container_take_all")->Click();
     page->GetElementById("container_close")->Click();
-    EXPECT_EQ(
-        clicks,
-        (std::vector<std::string>{"container.take:1", "container.store:", "container.close:"}));
+    EXPECT_EQ(clicks,
+              (std::vector<std::string>{"container.move=chest:1",
+                                        "container.eat=3",
+                                        "container.take_all=",
+                                        "container.close="}));
+
+    view = {.pack = view.pack};
+    UI::DrawContainer(*page, view);
+    EXPECT_FALSE(Shown(page, "container_chest")) << "only the pack";
+    EXPECT_FALSE(Shown(page, "container_take_all"));
+    EXPECT_TRUE(Shown(page, "pack_0"));
+}
+
+TEST(ContainerPageTest, KeysAndTheMouseReachEveryPlace) {
+    HiddenGlContext context;
+    if (!context.ready()) {
+        GTEST_SKIP() << context.error();
+    }
+    Luminumbra::Client::Rml_UIManager ui(SourceRoot().string() + "/");
+    ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
+    ui.Init(context.window(), nullptr);
+    ui.RequestLoadDocument("container.rml");
+    ui.Update();
+    auto* rml = ui.GetContext();
+    auto* page = FindDocumentByBodyId(rml, "container");
+    ASSERT_NE(page, nullptr);
+
+    namespace UI = Luminumbra::Client::UI;
+    const auto text = [](const UI::ItemSpot& spot) {
+        constexpr const char* kNames[] = {"chest", "pack", "hand"};
+        return std::string(kNames[static_cast<std::size_t>(spot.side)]) + ":" +
+               std::to_string(spot.slot);
+    };
+    std::vector<std::string> done;
+    UI::ContainerView view;
+    view.title = "Chest";
+    view.rows.resize(8);
+    view.rows[0] = {.name = "Log", .count = 2, .picture = "item-shape-log", .can_move = true};
+    view.pack.resize(12);
+    UI::DrawContainer(*page, view);
+    UI::BindContainer(
+        *page,
+        {.drop = [&](UI::ItemSpot from,
+                     UI::ItemSpot to) { done.push_back("drop " + text(from) + " " + text(to)); },
+         .hold = [&](UI::ItemSpot from) { done.push_back("hold " + text(from)); },
+         .eat = [&](UI::ItemSpot from) { done.push_back("eat " + text(from)); },
+         .take_all =
+             [&] {
+                 done.emplace_back("all");
+             }});
+    ui.Update();
+    const auto focus = [&] {
+        const auto* element = rml->GetFocusElement();
+        return element ? element->GetId() : std::string();
+    };
+    const auto press = [&](int key) {
+        Luminumbra::Client::Rml_UIManager::KeyCallback(context.window(), key, 0, GLFW_PRESS, 0);
+        Luminumbra::Client::Rml_UIManager::KeyCallback(context.window(), key, 0, GLFW_RELEASE, 0);
+        ui.Update();
+    };
+    EXPECT_EQ(focus(), "chest_0_move");
+    press(GLFW_KEY_RIGHT);
+    EXPECT_EQ(focus(), "chest_1_move");
+    press(GLFW_KEY_LEFT);
+    press(GLFW_KEY_DOWN);
+    EXPECT_EQ(focus(), "chest_4_move") << "one row down in a grid of four";
+    press(GLFW_KEY_UP);
+    EXPECT_EQ(focus(), "chest_0_move");
+    press(GLFW_KEY_H);
+    press(GLFW_KEY_X);
+    press(GLFW_KEY_TAB);
+    EXPECT_EQ(focus(), "pack_0_move");
+    press(GLFW_KEY_E);
+    press(GLFW_KEY_TAB);
+    EXPECT_EQ(focus(), "chest_0_move");
+    EXPECT_EQ(done, (std::vector<std::string>{"hold chest:0", "all", "eat pack:0"}));
+
+    done.clear();
+    const auto middle = [&](const char* id) {
+        auto* element = page->GetElementById(id);
+        return Rml::Vector2i(element->GetAbsoluteOffset(Rml::BoxArea::Border) +
+                             element->GetBox().GetSize(Rml::BoxArea::Border) * 0.5f);
+    };
+    const auto drag = [&](const char* from, const char* to) {
+        const auto start = middle(from);
+        const auto end = middle(to);
+        rml->ProcessMouseMove(start.x, start.y, 0);
+        rml->ProcessMouseButtonDown(0, 0);
+        rml->ProcessMouseMove((start.x + end.x) / 2, (start.y + end.y) / 2, 0);
+        ui.Update();
+        rml->ProcessMouseMove(end.x, end.y, 0);
+        ui.Update();
+        rml->ProcessMouseButtonUp(0, 0);
+        ui.Update();
+    };
+    drag("chest_0_move", "pack_5_move");
+    drag("chest_0_move", "hand_0_move");
+    drag("chest_1_move", "pack_5_move"); // nothing lies there
+    EXPECT_EQ(done, (std::vector<std::string>{"drop chest:0 pack:5", "drop chest:0 hand:0"}));
 }
 
 TEST(PlayTogetherPageTest, ShowsWhatIsHappeningAndKeepsNamesAsText) {

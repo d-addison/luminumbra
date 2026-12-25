@@ -134,6 +134,15 @@ struct OpResult {
     }
 };
 
+// A store without a lid, such as what somebody carries. How many units of an item, up to
+// `count`, one insert would take, and the insert itself: all of `count`, or nothing.
+[[nodiscard]] std::uint32_t RoomFor(const OpContext& ctx,
+                                    const ItemStore& store,
+                                    const std::string& item_id,
+                                    std::uint32_t count);
+[[nodiscard]] Refusal
+Insert(const OpContext& ctx, ItemStore& store, const std::string& item_id, std::uint32_t count);
+
 // Pure validation: no state change and no event. The mutating verbs call these first, so the
 // context-action list shows exactly what the verb would do.
 [[nodiscard]] Refusal CheckOpen(const OpContext& ctx, const ContainerComponent& c, const Actor& a);

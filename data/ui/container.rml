@@ -7,85 +7,57 @@
     </head>
     <body id="container">
         <div class="pause-overlay">
-            <div class="library">
-                <h1 id="container_title"></h1>
-                <div id="container_slots" class="list-container">
-                <div id="container_slot_0" class="together-row hidden">
-                    <p id="container_slot_0_name" class="together-text"></p><p id="container_slot_0_count" class="text-secondary container-count"></p>
-                    <button id="container_slot_0_take" data-ui-action="container.take" data-value="0">Take</button>
+            <div class="slot-page">
+                <div class="slot-panels">
+                    <div id="container_chest" class="slot-panel">
+                        <div class="slot-heading"><h2 id="container_title"></h2><p id="container_load" class="text-secondary"></p></div>
+                        <div id="container_slots" class="slot-grid">
+                        <div id="chest_0" class="slot hidden"><button id="chest_0_move" class="slot-cell" data-ui-action="container.move" data-value="chest:0"><img id="chest_0_picture" class="slot-picture hidden"/><span id="chest_0_count" class="slot-count"></span><span id="chest_0_name" class="slot-name"></span></button></div>
+                        <div id="chest_1" class="slot hidden"><button id="chest_1_move" class="slot-cell" data-ui-action="container.move" data-value="chest:1"><img id="chest_1_picture" class="slot-picture hidden"/><span id="chest_1_count" class="slot-count"></span><span id="chest_1_name" class="slot-name"></span></button></div>
+                        <div id="chest_2" class="slot hidden"><button id="chest_2_move" class="slot-cell" data-ui-action="container.move" data-value="chest:2"><img id="chest_2_picture" class="slot-picture hidden"/><span id="chest_2_count" class="slot-count"></span><span id="chest_2_name" class="slot-name"></span></button></div>
+                        <div id="chest_3" class="slot hidden"><button id="chest_3_move" class="slot-cell" data-ui-action="container.move" data-value="chest:3"><img id="chest_3_picture" class="slot-picture hidden"/><span id="chest_3_count" class="slot-count"></span><span id="chest_3_name" class="slot-name"></span></button></div>
+                        <div id="chest_4" class="slot hidden"><button id="chest_4_move" class="slot-cell" data-ui-action="container.move" data-value="chest:4"><img id="chest_4_picture" class="slot-picture hidden"/><span id="chest_4_count" class="slot-count"></span><span id="chest_4_name" class="slot-name"></span></button></div>
+                        <div id="chest_5" class="slot hidden"><button id="chest_5_move" class="slot-cell" data-ui-action="container.move" data-value="chest:5"><img id="chest_5_picture" class="slot-picture hidden"/><span id="chest_5_count" class="slot-count"></span><span id="chest_5_name" class="slot-name"></span></button></div>
+                        <div id="chest_6" class="slot hidden"><button id="chest_6_move" class="slot-cell" data-ui-action="container.move" data-value="chest:6"><img id="chest_6_picture" class="slot-picture hidden"/><span id="chest_6_count" class="slot-count"></span><span id="chest_6_name" class="slot-name"></span></button></div>
+                        <div id="chest_7" class="slot hidden"><button id="chest_7_move" class="slot-cell" data-ui-action="container.move" data-value="chest:7"><img id="chest_7_picture" class="slot-picture hidden"/><span id="chest_7_count" class="slot-count"></span><span id="chest_7_name" class="slot-name"></span></button></div>
+                        <div id="chest_8" class="slot hidden"><button id="chest_8_move" class="slot-cell" data-ui-action="container.move" data-value="chest:8"><img id="chest_8_picture" class="slot-picture hidden"/><span id="chest_8_count" class="slot-count"></span><span id="chest_8_name" class="slot-name"></span></button></div>
+                        <div id="chest_9" class="slot hidden"><button id="chest_9_move" class="slot-cell" data-ui-action="container.move" data-value="chest:9"><img id="chest_9_picture" class="slot-picture hidden"/><span id="chest_9_count" class="slot-count"></span><span id="chest_9_name" class="slot-name"></span></button></div>
+                        <div id="chest_10" class="slot hidden"><button id="chest_10_move" class="slot-cell" data-ui-action="container.move" data-value="chest:10"><img id="chest_10_picture" class="slot-picture hidden"/><span id="chest_10_count" class="slot-count"></span><span id="chest_10_name" class="slot-name"></span></button></div>
+                        <div id="chest_11" class="slot hidden"><button id="chest_11_move" class="slot-cell" data-ui-action="container.move" data-value="chest:11"><img id="chest_11_picture" class="slot-picture hidden"/><span id="chest_11_count" class="slot-count"></span><span id="chest_11_name" class="slot-name"></span></button></div>
+                        <div id="chest_12" class="slot hidden"><button id="chest_12_move" class="slot-cell" data-ui-action="container.move" data-value="chest:12"><img id="chest_12_picture" class="slot-picture hidden"/><span id="chest_12_count" class="slot-count"></span><span id="chest_12_name" class="slot-name"></span></button></div>
+                        <div id="chest_13" class="slot hidden"><button id="chest_13_move" class="slot-cell" data-ui-action="container.move" data-value="chest:13"><img id="chest_13_picture" class="slot-picture hidden"/><span id="chest_13_count" class="slot-count"></span><span id="chest_13_name" class="slot-name"></span></button></div>
+                        <div id="chest_14" class="slot hidden"><button id="chest_14_move" class="slot-cell" data-ui-action="container.move" data-value="chest:14"><img id="chest_14_picture" class="slot-picture hidden"/><span id="chest_14_count" class="slot-count"></span><span id="chest_14_name" class="slot-name"></span></button></div>
+                        <div id="chest_15" class="slot hidden"><button id="chest_15_move" class="slot-cell" data-ui-action="container.move" data-value="chest:15"><img id="chest_15_picture" class="slot-picture hidden"/><span id="chest_15_count" class="slot-count"></span><span id="chest_15_name" class="slot-name"></span></button></div>
+                        </div>
+                    </div>
+                    <div id="container_pack" class="slot-panel">
+                        <div class="slot-heading"><h2>Your pack</h2><p id="container_pack_load" class="text-secondary"></p></div>
+                        <div class="slot-grid">
+                        <div id="pack_0" class="slot hidden"><button id="pack_0_move" class="slot-cell" data-ui-action="container.move" data-value="pack:0"><img id="pack_0_picture" class="slot-picture hidden"/><span id="pack_0_count" class="slot-count"></span><span id="pack_0_name" class="slot-name"></span></button><button id="pack_0_eat" class="slot-eat hidden" data-ui-action="container.eat" data-value="0">Eat</button></div>
+                        <div id="pack_1" class="slot hidden"><button id="pack_1_move" class="slot-cell" data-ui-action="container.move" data-value="pack:1"><img id="pack_1_picture" class="slot-picture hidden"/><span id="pack_1_count" class="slot-count"></span><span id="pack_1_name" class="slot-name"></span></button><button id="pack_1_eat" class="slot-eat hidden" data-ui-action="container.eat" data-value="1">Eat</button></div>
+                        <div id="pack_2" class="slot hidden"><button id="pack_2_move" class="slot-cell" data-ui-action="container.move" data-value="pack:2"><img id="pack_2_picture" class="slot-picture hidden"/><span id="pack_2_count" class="slot-count"></span><span id="pack_2_name" class="slot-name"></span></button><button id="pack_2_eat" class="slot-eat hidden" data-ui-action="container.eat" data-value="2">Eat</button></div>
+                        <div id="pack_3" class="slot hidden"><button id="pack_3_move" class="slot-cell" data-ui-action="container.move" data-value="pack:3"><img id="pack_3_picture" class="slot-picture hidden"/><span id="pack_3_count" class="slot-count"></span><span id="pack_3_name" class="slot-name"></span></button><button id="pack_3_eat" class="slot-eat hidden" data-ui-action="container.eat" data-value="3">Eat</button></div>
+                        <div id="pack_4" class="slot hidden"><button id="pack_4_move" class="slot-cell" data-ui-action="container.move" data-value="pack:4"><img id="pack_4_picture" class="slot-picture hidden"/><span id="pack_4_count" class="slot-count"></span><span id="pack_4_name" class="slot-name"></span></button><button id="pack_4_eat" class="slot-eat hidden" data-ui-action="container.eat" data-value="4">Eat</button></div>
+                        <div id="pack_5" class="slot hidden"><button id="pack_5_move" class="slot-cell" data-ui-action="container.move" data-value="pack:5"><img id="pack_5_picture" class="slot-picture hidden"/><span id="pack_5_count" class="slot-count"></span><span id="pack_5_name" class="slot-name"></span></button><button id="pack_5_eat" class="slot-eat hidden" data-ui-action="container.eat" data-value="5">Eat</button></div>
+                        <div id="pack_6" class="slot hidden"><button id="pack_6_move" class="slot-cell" data-ui-action="container.move" data-value="pack:6"><img id="pack_6_picture" class="slot-picture hidden"/><span id="pack_6_count" class="slot-count"></span><span id="pack_6_name" class="slot-name"></span></button><button id="pack_6_eat" class="slot-eat hidden" data-ui-action="container.eat" data-value="6">Eat</button></div>
+                        <div id="pack_7" class="slot hidden"><button id="pack_7_move" class="slot-cell" data-ui-action="container.move" data-value="pack:7"><img id="pack_7_picture" class="slot-picture hidden"/><span id="pack_7_count" class="slot-count"></span><span id="pack_7_name" class="slot-name"></span></button><button id="pack_7_eat" class="slot-eat hidden" data-ui-action="container.eat" data-value="7">Eat</button></div>
+                        <div id="pack_8" class="slot hidden"><button id="pack_8_move" class="slot-cell" data-ui-action="container.move" data-value="pack:8"><img id="pack_8_picture" class="slot-picture hidden"/><span id="pack_8_count" class="slot-count"></span><span id="pack_8_name" class="slot-name"></span></button><button id="pack_8_eat" class="slot-eat hidden" data-ui-action="container.eat" data-value="8">Eat</button></div>
+                        <div id="pack_9" class="slot hidden"><button id="pack_9_move" class="slot-cell" data-ui-action="container.move" data-value="pack:9"><img id="pack_9_picture" class="slot-picture hidden"/><span id="pack_9_count" class="slot-count"></span><span id="pack_9_name" class="slot-name"></span></button><button id="pack_9_eat" class="slot-eat hidden" data-ui-action="container.eat" data-value="9">Eat</button></div>
+                        <div id="pack_10" class="slot hidden"><button id="pack_10_move" class="slot-cell" data-ui-action="container.move" data-value="pack:10"><img id="pack_10_picture" class="slot-picture hidden"/><span id="pack_10_count" class="slot-count"></span><span id="pack_10_name" class="slot-name"></span></button><button id="pack_10_eat" class="slot-eat hidden" data-ui-action="container.eat" data-value="10">Eat</button></div>
+                        <div id="pack_11" class="slot hidden"><button id="pack_11_move" class="slot-cell" data-ui-action="container.move" data-value="pack:11"><img id="pack_11_picture" class="slot-picture hidden"/><span id="pack_11_count" class="slot-count"></span><span id="pack_11_name" class="slot-name"></span></button><button id="pack_11_eat" class="slot-eat hidden" data-ui-action="container.eat" data-value="11">Eat</button></div>
+                        </div>
+                    </div>
                 </div>
-                <div id="container_slot_1" class="together-row hidden">
-                    <p id="container_slot_1_name" class="together-text"></p><p id="container_slot_1_count" class="text-secondary container-count"></p>
-                    <button id="container_slot_1_take" data-ui-action="container.take" data-value="1">Take</button>
+                <div class="slot-bar">
+                    <div id="hand_0" class="slot hidden"><button id="hand_0_move" class="slot-cell" data-ui-action="container.move" data-value="hand:0"><img id="hand_0_picture" class="slot-picture hidden"/><span id="hand_0_count" class="slot-count"></span><span id="hand_0_name" class="slot-name"></span></button></div>
+                    <p class="slot-hand text-secondary">In your hand</p>
+                    <button id="container_take_all" data-ui-action="container.take_all">Take all</button>
+                    <button id="container_close" class="btn primary" data-ui-action="container.close">Close</button>
                 </div>
-                <div id="container_slot_2" class="together-row hidden">
-                    <p id="container_slot_2_name" class="together-text"></p><p id="container_slot_2_count" class="text-secondary container-count"></p>
-                    <button id="container_slot_2_take" data-ui-action="container.take" data-value="2">Take</button>
-                </div>
-                <div id="container_slot_3" class="together-row hidden">
-                    <p id="container_slot_3_name" class="together-text"></p><p id="container_slot_3_count" class="text-secondary container-count"></p>
-                    <button id="container_slot_3_take" data-ui-action="container.take" data-value="3">Take</button>
-                </div>
-                <div id="container_slot_4" class="together-row hidden">
-                    <p id="container_slot_4_name" class="together-text"></p><p id="container_slot_4_count" class="text-secondary container-count"></p>
-                    <button id="container_slot_4_take" data-ui-action="container.take" data-value="4">Take</button>
-                </div>
-                <div id="container_slot_5" class="together-row hidden">
-                    <p id="container_slot_5_name" class="together-text"></p><p id="container_slot_5_count" class="text-secondary container-count"></p>
-                    <button id="container_slot_5_take" data-ui-action="container.take" data-value="5">Take</button>
-                </div>
-                <div id="container_slot_6" class="together-row hidden">
-                    <p id="container_slot_6_name" class="together-text"></p><p id="container_slot_6_count" class="text-secondary container-count"></p>
-                    <button id="container_slot_6_take" data-ui-action="container.take" data-value="6">Take</button>
-                </div>
-                <div id="container_slot_7" class="together-row hidden">
-                    <p id="container_slot_7_name" class="together-text"></p><p id="container_slot_7_count" class="text-secondary container-count"></p>
-                    <button id="container_slot_7_take" data-ui-action="container.take" data-value="7">Take</button>
-                </div>
-                <div id="container_slot_8" class="together-row hidden">
-                    <p id="container_slot_8_name" class="together-text"></p><p id="container_slot_8_count" class="text-secondary container-count"></p>
-                    <button id="container_slot_8_take" data-ui-action="container.take" data-value="8">Take</button>
-                </div>
-                <div id="container_slot_9" class="together-row hidden">
-                    <p id="container_slot_9_name" class="together-text"></p><p id="container_slot_9_count" class="text-secondary container-count"></p>
-                    <button id="container_slot_9_take" data-ui-action="container.take" data-value="9">Take</button>
-                </div>
-                <div id="container_slot_10" class="together-row hidden">
-                    <p id="container_slot_10_name" class="together-text"></p><p id="container_slot_10_count" class="text-secondary container-count"></p>
-                    <button id="container_slot_10_take" data-ui-action="container.take" data-value="10">Take</button>
-                </div>
-                <div id="container_slot_11" class="together-row hidden">
-                    <p id="container_slot_11_name" class="together-text"></p><p id="container_slot_11_count" class="text-secondary container-count"></p>
-                    <button id="container_slot_11_take" data-ui-action="container.take" data-value="11">Take</button>
-                </div>
-                <div id="container_slot_12" class="together-row hidden">
-                    <p id="container_slot_12_name" class="together-text"></p><p id="container_slot_12_count" class="text-secondary container-count"></p>
-                    <button id="container_slot_12_take" data-ui-action="container.take" data-value="12">Take</button>
-                </div>
-                <div id="container_slot_13" class="together-row hidden">
-                    <p id="container_slot_13_name" class="together-text"></p><p id="container_slot_13_count" class="text-secondary container-count"></p>
-                    <button id="container_slot_13_take" data-ui-action="container.take" data-value="13">Take</button>
-                </div>
-                <div id="container_slot_14" class="together-row hidden">
-                    <p id="container_slot_14_name" class="together-text"></p><p id="container_slot_14_count" class="text-secondary container-count"></p>
-                    <button id="container_slot_14_take" data-ui-action="container.take" data-value="14">Take</button>
-                </div>
-                <div id="container_slot_15" class="together-row hidden">
-                    <p id="container_slot_15_name" class="together-text"></p><p id="container_slot_15_count" class="text-secondary container-count"></p>
-                    <button id="container_slot_15_take" data-ui-action="container.take" data-value="15">Take</button>
-                </div>
-                </div>
-                <p id="container_load" class="text-secondary"></p>
-                <div class="together-row">
-                    <p id="container_held" class="together-text"></p>
-                    <button id="container_store" data-ui-action="container.store">Store</button>
-                </div>
-                <p id="container_notice" class="text-secondary hidden"></p>
-                <button id="container_close" class="btn primary" data-ui-action="container.close">Close</button>
+                <p id="container_notice" class="slot-notice hidden"></p>
+                <p class="slot-notice text-secondary">Click or drag to move things. Enter moves, Tab changes side, H holds, E eats, X takes all.</p>
+                <p class="slot-notice text-secondary">Controller: A moves, RB changes side, LB holds, Y eats, X takes all, B closes.</p>
             </div>
-        </div>
-        <div id="notification" class="notification hidden">
-            <span id="notification_text"></span>
         </div>
     </body>
 </rml>

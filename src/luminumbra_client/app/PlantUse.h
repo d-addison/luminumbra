@@ -26,8 +26,11 @@ enum class PlantVerb : std::uint8_t {
     Harvest
 };
 
+// What the plant can use right now. Without any of these there is no offer.
 struct PlantOffer {
     bool ripe = false;
+    bool water = true;
+    bool feed = true;
     bool operator==(const PlantOffer&) const = default;
 };
 
@@ -70,5 +73,15 @@ private:
 // Inner RML of the prompt.
 [[nodiscard]] std::string
 PlantPrompt(const PlantOffer& offer, std::string_view use_key, float progress);
+
+// What the use key means when nothing else in front of the player has it: at most one of these.
+struct PlantOrFood {
+    std::optional<PlantOffer> plant;
+    std::optional<std::string> food; // its name
+    bool operator==(const PlantOrFood&) const = default;
+};
+// A plant that can use something comes before the food in the hand.
+[[nodiscard]] PlantOrFood
+ChoosePlantOrFood(bool busy, std::optional<PlantOffer> plant, std::optional<std::string> food);
 
 } // namespace Luminumbra::Client::App

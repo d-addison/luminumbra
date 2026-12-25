@@ -194,8 +194,8 @@ bool ItemCatalogue::parse(std::string_view bytes, ItemCatalogue& out, std::strin
             if (!entry.is_object())
                 throw std::invalid_argument("invalid item keys");
             std::size_t keys = 5;
-            for (const char* optional : {"render", "sound", "fallback", "food_milli"})
-                keys += entry.contains(optional) ? 1 : 0;
+            for (const char* optional : {"render", "sound", "fallback", "food_milli", "stack"})
+                keys += entry.contains(optional) ? 1u : 0u;
             if (entry.size() != keys)
                 throw std::invalid_argument("invalid item keys");
             ItemDefinition item;
@@ -236,11 +236,14 @@ bool ItemCatalogue::parse(std::string_view bytes, ItemCatalogue& out, std::strin
                 if (item.food_milli == 0 || item.food_milli > kMaxFoodMilli)
                     throw std::invalid_argument("item food_milli is outside 1..1000");
             }
+            if (entry.contains("stack")) {
+                item.stack = U32(entry.at("stack"));
+                if (item.stack == 0 || item.stack > Luminumbra::Containers::kMaxStackCount)
+                    throw std::invalid_argument("item stack is outside 1..1000000");
+            }
             item.container_id = ContainerItemId(item);
             if (!candidate.m_containerTraits.Add(
-                    item.container_id,
-                    {item.mass_g, item.volume_ml, Luminumbra::Containers::kMaxStackCount, {}},
-                    error))
+                    item.container_id, {item.mass_g, item.volume_ml, item.stack, {}}, error))
                 throw std::invalid_argument(error);
             candidate.m_types.emplace(item.type, item.id);
             candidate.m_items.emplace(item.id, std::move(item));

@@ -941,17 +941,17 @@ TEST_F(BodyDeviceParity, Ownership) {
     (void)capture_.TakeFeedback();
     app_.hud.rebindCaptureAction = static_cast<int>(Idx(InputAction::Use));
     EndOfBatch();
-    Key(GLFW_KEY_K, GLFW_PRESS);
-    Key(GLFW_KEY_K, GLFW_RELEASE);
+    Key(GLFW_KEY_9, GLFW_PRESS);
+    Key(GLFW_KEY_9, GLFW_RELEASE);
     EndOfBatch();
     ASSERT_EQ(app_.hud.rebindCaptureAction, -1);
-    ASSERT_EQ(config_.keybind("Use", key_use), GLFW_KEY_K);
+    ASSERT_EQ(config_.keybind("Use", key_use), GLFW_KEY_9);
     EXPECT_EQ(capture_.TakeFeedback(),
               (std::vector<BodyCaptureFeedback>{Fb(Kind::Released, InputAction::Guard, 10)}));
     Key(key_forward, GLFW_RELEASE);
     Key(key_guard, GLFW_RELEASE);
     Tap(key_use);
-    Tap(GLFW_KEY_K);
+    Tap(GLFW_KEY_9);
     {
         const body::BodyIntentV1 intent = Seal();
         ExpectEdges(intent.edges,

@@ -139,6 +139,7 @@ class RegionConsumerGate;
 struct Hearth;
 class LooseProps;
 class BodyNeedsModule;
+class BodyPacks;
 class WorldContainers;
 enum class SessionActionResult : std::uint8_t;
 class ThrownItems;
@@ -1244,6 +1245,9 @@ public:
     // Puts a taken object back at its new position under its own id. It may lie down where a
     // new one of its type could not be placed.
     bool ReturnGroundObject(GroundObject object);
+    // The terrain that something let go of here comes to rest on. None without any below.
+    [[nodiscard]] std::optional<std::int64_t>
+    GroundBelowMm(const std::array<std::int64_t, 3>& position_mm);
     // As above, but the object rests where it is, for example on a rock, until the ground
     // near it changes.
     bool RestGroundObject(GroundObject object);
@@ -1318,6 +1322,8 @@ public:
     [[nodiscard]] LooseProps* Props() const;
     // Warmth, wetness and food of everybody, and the rule of this world for them.
     [[nodiscard]] const BodyNeedsModule* Needs() const;
+    // What the players carry beside the hand. Null without the play modules.
+    [[nodiscard]] BodyPacks* Packs() const;
     // The containers that stand in the world. Null without the play modules.
     [[nodiscard]] WorldContainers* PlacedContainers() const;
     // Between ticks: places a burning hearth. Its logs fill the bed first and the rest stay
@@ -1480,6 +1486,12 @@ private:
     bool ReconcileWorldStateMetadataTo(const std::filesystem::path& save_dir,
                                        const std::string* owner_bytes = nullptr);
     struct LoadedWorldState;
+    // The container part of ReadPreparedWorldState. True when the save has none.
+    [[nodiscard]] static bool ReadPreparedContainers(const std::filesystem::path& save_dir,
+                                                     const WorldPreparationOptions& options,
+                                                     LoadedWorldState& state,
+                                                     std::string& error,
+                                                     const std::stop_token& stop);
     bool ReadWorldStateFrom(const std::filesystem::path& save_dir,
                             LoadedWorldState& state,
                             bool resetting_clock = false);

@@ -19,6 +19,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <initializer_list>
 #include <memory>
@@ -293,6 +294,22 @@ TEST_F(InputCaptureOneShotTest, BackDoesNotDismissPauseUnderAnotherRegisteredMen
     EXPECT_EQ(router_.Contexts().Focused(), pause);
 }
 
+TEST(UiNavigationKeys, TheLeftBumperHoldsAnItemAndNoTwoButtonsMeanTheSame) {
+    using Luminumbra::Client::Input::GamepadButton;
+    EXPECT_EQ(UiNavigationKey(GamepadButton::LeftBumper, true), GLFW_KEY_H);
+    EXPECT_EQ(UiNavigationKey(GamepadButton::LeftBumper, false), GLFW_KEY_UNKNOWN);
+    EXPECT_EQ(UiNavigationKey(GamepadButton::RightBumper, true), GLFW_KEY_TAB);
+    std::vector<int> keys;
+    for (int button = 0; button < static_cast<int>(GamepadButton::Count); ++button) {
+        const int key = UiNavigationKey(static_cast<GamepadButton>(button), true);
+        if (key == GLFW_KEY_UNKNOWN)
+            continue;
+        EXPECT_EQ(std::count(keys.begin(), keys.end(), key), 0) << key;
+        keys.push_back(key);
+    }
+    EXPECT_EQ(keys.size(), 9u);
+}
+
 TEST_F(InputCaptureOneShotTest, FreeCameraGamepadChordAndBackNeverReachThePlayer) {
     using namespace Luminumbra::Client::Input;
     struct Pad final : IGamepadBackend {
@@ -368,7 +385,7 @@ TEST_F(InputCaptureOneShotTest, FreeCameraTakesTheViewWithoutMovingOrTurningTheP
     config_.user().mouse_sensitivity = 0.5f;
     config_.user().keybinds["Screenshot"] = player_->key(InputAction::Jump);
     player_->ApplyKeyBindings(config_);
-    router_.Contexts().SetSettings({.invert_y = true});
+    config_.user().invert_look = true;
     RefreshInputSettings(window_);
     content_scale_callback(window_, 2.0f, 1.5f);
     EXPECT_FLOAT_EQ(router_.Contexts().Settings().dpi_x, 2.0f);

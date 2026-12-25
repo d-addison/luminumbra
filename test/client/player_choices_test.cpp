@@ -129,6 +129,7 @@ protected:
             raw_.state.buttons.set(static_cast<std::size_t>(button));
         (void)pad_.Poll(Client::Input::MakeGamepadGate(router_));
         DispatchUiNavigation(window_, pad_);
+        RefreshInputOwnership(window_); // as every frame of the game does
     }
 
     bool glfw_ready_ = false;
@@ -185,10 +186,10 @@ TEST_F(PlayerChoicesTest, DeleteRemovesTheMouseButtonOfTheChosenAction) {
 }
 
 TEST_F(PlayerChoicesTest, ControllerButtonsAndChordsAreCaptured) {
-    // Interact has no controller button until the player gives it one.
-    ASSERT_FALSE(PadBindingOf(pad_.Bindings(), InputAction::Interact));
+    // PutAway has no controller button until the player gives it one.
+    ASSERT_FALSE(PadBindingOf(pad_.Bindings(), InputAction::PutAway));
     PadFrame({});
-    bridge_.BeginPadRebind("Interact");
+    bridge_.BeginPadRebind("PutAway");
     PadFrame({});
     PadFrame({GamepadButton::RightBumper});
     EXPECT_GE(app_.hud.rebindCaptureAction, 0) << "a bumper may start a two-button binding";
@@ -196,13 +197,13 @@ TEST_F(PlayerChoicesTest, ControllerButtonsAndChordsAreCaptured) {
     EXPECT_EQ(app_.hud.rebindCaptureAction, -1);
     EXPECT_EQ(app_.hud.rebindStatus, "");
     const PadBinding expected{GamepadButton::X, GamepadButton::RightBumper};
-    EXPECT_EQ(PadBindingOf(pad_.Bindings(), InputAction::Interact), expected) << "applied at once";
-    EXPECT_EQ(PadBindingOf(ResolvePadBindings(config_), InputAction::Interact), expected);
+    EXPECT_EQ(PadBindingOf(pad_.Bindings(), InputAction::PutAway), expected) << "applied at once";
+    EXPECT_EQ(PadBindingOf(ResolvePadBindings(config_), InputAction::PutAway), expected);
 
     PadFrame({});
-    bridge_.BeginPadRebind("Interact");
+    bridge_.BeginPadRebind("PutAway");
     Key(GLFW_KEY_DELETE);
-    EXPECT_FALSE(PadBindingOf(ResolvePadBindings(config_), InputAction::Interact));
+    EXPECT_FALSE(PadBindingOf(ResolvePadBindings(config_), InputAction::PutAway));
 }
 
 TEST_F(PlayerChoicesTest, AControllerButtonInUseIsRefusedAndNamed) {

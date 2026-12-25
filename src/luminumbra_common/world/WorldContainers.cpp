@@ -7,6 +7,7 @@
 #include "../simulation/SimulationIdentity.h"
 #include "../systems/PhysicsSystem.h"
 #include "../systems/SHIELD_WorldSystem.h"
+#include "BodyPacks.h"
 #include "GameSession.h"
 #include "LooseProps.h"
 #include "StructurePlacement.h"
@@ -33,6 +34,7 @@ constexpr std::uint64_t kPlacingTicks = 30;
 constexpr double kClearOfBodies = 1.5; // metres
 constexpr double kNear = 16.0;         // metres, past the reach of any container
 constexpr float kLevelGround = 0.35f;  // metres between the corners of its place
+constexpr std::int64_t kStepMm = 300;
 constexpr std::uint32_t kTagMask = (1u << 14) - 1;
 
 void Put(std::string& bytes, std::uint64_t value, std::size_t size) {
@@ -214,7 +216,8 @@ std::optional<Spot> SpotBeside(const Systems::SHIELD_WorldSystem& world,
     return std::nullopt;
 }
 
-constexpr std::array<const char*, 4> kActNames{"open", "close", "take", "store"};
+constexpr std::array<const char*, 7> kActNames{
+    "open", "close", "take", "store", "pack", "unpack", "pack_all"};
 
 } // namespace
 
@@ -243,6 +246,8 @@ std::string_view ContainerAnswerText(ContainerAnswer answer) {
             return "Your hands are full";
         case ContainerAnswer::NothingHeld:
             return "You hold nothing to put in";
+        case ContainerAnswer::PackFull:
+            return "Your pack is full";
         case ContainerAnswer::Unavailable:
             break;
     }
@@ -396,6 +401,10 @@ ContainerAnswer WorldContainers::Use(const body::BodyKey& key, const ContainerRe
             return Take(key, *placed, *state, actor, request);
         case ContainerAct::Store:
             return Store(key, *placed, *state, actor);
+        case ContainerAct::TakeToPack:
+        case ContainerAct::PutFromPack:
+        case ContainerAct::TakeAll:
+            return MoveWithPack(key, *placed, *state, actor, request);
     }
     return ContainerAnswer::Unavailable;
 }
@@ -465,6 +474,58 @@ ContainerAnswer WorldContainers::Store(const body::BodyKey& key,
                                               : ContainerAnswer::Unavailable;
 }
 
+ContainerAnswer WorldContainers::MoveWithPack(const body::BodyKey& key,
+                                              const PlacedContainer& placed,
+                                              ContainerComponent& state,
+                                              Containers::Actor actor,
+                                              const ContainerRequest& request) {
+    auto* const packs = m_session->Packs();
+    if (!packs)
+        return ContainerAnswer::Unavailable;
+    auto pack = packs->Of(key.id);
+    actor.inventory = &pack;
+    const auto before = state;
+    const bool puts = request.act == ContainerAct::PutFromPack;
+    const auto& from = puts ? pack.slots : state.store.slots;
+    const auto& into = puts ? state.store : pack;
+    // One sound for a whole armful.
+    Containers::ContainerEventStream moves;
+    const auto quiet = Context(nullptr), loud = Context(&moves);
+    const auto move = [&](std::uint32_t slot) {
+        const auto count = Containers::RoomFor(quiet, into, from[slot].item_id, from[slot].count);
+        // Without room this asks for one, to learn the reason.
+        const auto wanted = (std::max)(count, 1u);
+        const auto refusal = puts ? Containers::CheckPut(quiet, state, actor, slot, wanted)
+                                  : Containers::CheckTake(quiet, state, actor, slot, wanted);
+        if (refusal != Refusal::None)
+            return refusal;
+        return (puts ? Containers::Put(loud, placed.identity, state, actor, slot, wanted)
+                     : Containers::Take(loud, placed.identity, state, actor, slot, wanted))
+            .refusal;
+    };
+    auto refusal = Refusal::SlotEmpty;
+    if (request.act == ContainerAct::TakeAll) {
+        for (std::uint32_t slot = 0; slot < from.size(); ++slot)
+            if (!from[slot].empty())
+                refusal = move(slot);
+    } else if (request.slot < from.size() && !from[request.slot].empty() &&
+               ContainerItemTag(from[request.slot].item_id) == request.item) {
+        refusal = move(request.slot);
+    }
+    auto moved = moves.Drain();
+    if (moved.empty()) {
+        const auto answer = AnswerOf(refusal);
+        return answer == ContainerAnswer::NoRoom && !puts ? ContainerAnswer::PackFull : answer;
+    }
+    if (!packs->Set(key.id, pack)) {
+        state = before; // too many packs in this world
+        return ContainerAnswer::Unavailable;
+    }
+    moved.front().verb = Containers::Verb::Transfer;
+    m_events.Push(std::move(moved.front()));
+    return ContainerAnswer::Done;
+}
+
 std::uint32_t WorldContainers::Place(std::string_view definition,
                                      const std::array<std::int32_t, 3>& position_mm,
                                      std::uint8_t quarter_turns,
@@ -496,6 +557,47 @@ std::uint32_t WorldContainers::Place(std::string_view definition,
     registry.emplace<ContainerComponent>(entity, std::move(state));
     m_placed.insert(at, placed);
     return placed.id;
+}
+
+std::uint32_t WorldContainers::LeavePack(const Containers::ItemStore& pack,
+                                         const std::array<std::int64_t, 3>& feet_mm) {
+    const auto* kind = m_catalogue ? m_catalogue->tables->definitions.Find(kLeftPack) : nullptr;
+    if (!m_session || !kind || kind->slots != pack.slots.size() ||
+        std::ranges::any_of(feet_mm,
+                            [](std::int64_t axis) {
+                                return axis < -kMaxCoordinateMm || axis > kMaxCoordinateMm;
+                            }) ||
+        Containers::StoreMassG(pack, m_catalogue->tables->items) > kind->max_mass_g ||
+        Containers::StoreVolumeMl(pack, m_catalogue->tables->items) > kind->max_volume_ml)
+        return 0;
+    // Feet may rest a little inside of the ground, so the search starts above them.
+    const auto ground = m_session->GroundBelowMm({feet_mm[0], feet_mm[1] + kStepMm, feet_mm[2]});
+    const auto id = Place(kLeftPack,
+                          {static_cast<std::int32_t>(feet_mm[0]),
+                           static_cast<std::int32_t>(ground.value_or(feet_mm[1])),
+                           static_cast<std::int32_t>(feet_mm[2])},
+                          0);
+    if (id != 0)
+        Mutable(*Find(id))->store.slots = pack.slots;
+    return id;
+}
+
+void WorldContainers::RemoveEmptyPacks() {
+    auto& registry = m_session->GetRegistry();
+    std::vector<entt::entity> empty;
+    for (const auto entity :
+         registry.view<ContainerComponent, const Components::SimulationIdentityComponent>()) {
+        const auto& state = registry.get<ContainerComponent>(entity);
+        if (state.definition_id == kLeftPack && state.lid == Containers::LidState::Closed &&
+            std::ranges::all_of(state.store.slots, &Containers::ItemStack::empty))
+            empty.push_back(entity);
+    }
+    for (const auto entity : empty) {
+        const auto identity = registry.get<Components::SimulationIdentityComponent>(entity).id;
+        std::erase_if(m_placed,
+                      [identity](const auto& placed) { return placed.identity == identity; });
+        registry.destroy(entity);
+    }
 }
 
 void WorldContainers::SupplyFrame(const PlacedContainer& placed, ContainerComponent& state) const {
@@ -534,6 +636,7 @@ void WorldContainers::Step(std::uint64_t tick) {
                 Containers::Close(Context(&m_events), placed.identity, *state, nobody));
     }
     Containers::TickContainers(m_session->GetRegistry(), Context(&m_events));
+    RemoveEmptyPacks();
     if (tick % kPlacingTicks == 0)
         PlaceNearPlayers();
     PublishSolids();
@@ -587,7 +690,11 @@ void WorldContainers::PlaceNearPlayers() {
                 if (!state)
                     return;
                 auto rng = luminumbra::core::DeterministicRng::for_module(
-                    world->get_seed(), "luminumbra", "container_loot", site.site_seed, 0);
+                    static_cast<std::uint64_t>(world->get_seed()),
+                    "luminumbra",
+                    "container_loot",
+                    site.site_seed,
+                    0);
                 std::size_t slot = 0;
                 for (const auto& loot : rule.loot) {
                     const auto count = loot.min + static_cast<std::uint32_t>(
@@ -613,8 +720,10 @@ void WorldContainers::PublishSolids() {
                 return LevelDistance(walker, placed) <= kPlacingRange;
             }))
             continue;
+        const auto* state = StateOf(placed);
         const auto* shape = BodyOf(placed);
-        if (!shape)
+        // A left pack appears where somebody may stand, so it stops nobody.
+        if (!state || !shape || state->definition_id == kLeftPack)
             continue;
         glm::vec3 half(static_cast<float>(shape->half_mm[0]),
                        static_cast<float>(shape->half_mm[1]),
@@ -714,7 +823,8 @@ SessionModule WorldContainers::Module() {
     // which knows who asks.
     Commands::Definition use;
     use.name = "container.use";
-    use.description = "Open or close a container, or move one item between it and the hand";
+    use.description =
+        "Open or close a container, or move items between it and the hand or the pack";
     const auto number = [](const char* name, float maximum) {
         return Commands::Argument{.name = name,
                                   .type = Commands::ArgumentType::Float,

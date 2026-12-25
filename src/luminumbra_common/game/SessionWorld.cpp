@@ -8,6 +8,7 @@
 #include "../persistence/WorldSaveService.h"
 #include "../systems/PhysicsSystem.h"
 #include "../systems/SHIELD_WorldSystem.h"
+#include "../world/BodyPacks.h"
 #include "../world/Chunk.h"
 #include "../world/LooseProps.h"
 #include "../world/TerrainSpawn.h"
@@ -136,10 +137,23 @@ bool SessionPlayers::AdoptHost(GameSession& session,
         if (i >= own)
             record.events.push_back({Net::SessionEventKind::Depart, i + 1, 0, {}});
     }
-    if (!record.events.empty())
-        return Change(session, avatars, record);
-    session.ConfigureOwnerContinuation(
-        avatars, static_cast<std::uint32_t>(avatars.size()), false, false);
+    if (!record.events.empty()) {
+        if (!Change(session, avatars, record))
+            return false;
+    } else {
+        session.ConfigureOwnerContinuation(
+            avatars, static_cast<std::uint32_t>(avatars.size()), false, false);
+    }
+    // Players that join get the next numbers. None may find the pack of somebody from before.
+    if (auto* const packs = session.Packs(); packs && !avatars.empty()) {
+        std::vector<std::uint64_t> strangers;
+        for (const auto& pack : packs->All())
+            if (std::ranges::none_of(m_roster.entries(),
+                                     [&](const auto& entry) { return entry.body.id == pack.body; }))
+                strangers.push_back(pack.body);
+        for (const auto body : strangers)
+            packs->PutDown(body, avatars.front().position);
+    }
     return true;
 }
 
@@ -228,13 +242,25 @@ bool SessionPlayers::Change(GameSession& session,
     if (avatars.size() != m_roster.entries().size() || !m_roster.Plan(record, change, next))
         return false;
     std::vector<std::pair<std::uint64_t, Vec3>> departed;
-    std::vector<std::uint64_t> gone;
+    std::vector<std::pair<std::uint64_t, Vec3>> gone;
+    // In the hands of those whose place expired. Whoever leaves by choice lets go of theirs.
+    std::vector<std::pair<std::uint64_t, Luminumbra::world::GroundObject>> held;
     for (const auto& event : record.events) {
         const auto* entry = m_roster.Find(event.player);
         if (event.kind == Net::SessionEventKind::Depart && entry &&
             entry->avatar < avatars.size()) {
             departed.emplace_back(event.player, avatars[entry->avatar].position);
-            gone.push_back(entry->body.id);
+            gone.emplace_back(entry->body.id, avatars[entry->avatar].position);
+            // A body found in a save has no epoch: its player had no place any more.
+            if (!entry->suspended && entry->epoch != 0)
+                continue;
+            for (const auto& item : session.BodyCustody())
+                if (item.object.parent == entry->body && item.retained)
+                    held.emplace_back(entry->body.id, *item.retained);
+            if (const auto* hands = m_actions.Find(event.player))
+                for (const auto& item : hands->items)
+                    if (item)
+                        held.emplace_back(entry->body.id, *item);
         }
     }
     std::vector<World::PlayerAvatar> projected;
@@ -251,9 +277,15 @@ bool SessionPlayers::Change(GameSession& session,
     m_roster = std::move(next);
     for (const auto& [player, position] : departed)
         m_actions.Depart(session, player, position);
-    if (auto* const props = session.Props())
-        for (const auto body : gone)
+    if (auto* const packs = session.Packs())
+        for (const auto& [body, item] : held)
+            packs->Collect(body, item);
+    for (const auto& [body, position] : gone) {
+        if (auto* const props = session.Props())
             props->Drop(body);
+        if (auto* const packs = session.Packs())
+            packs->PutDown(body, position);
+    }
     session.ConfigureOwnerContinuation(
         avatars, static_cast<std::uint32_t>(avatars.size()), false, false);
     return true;

@@ -187,6 +187,32 @@ refuses malformed frames. `ReplicationClient` applies a delta into
 next pump. The lock code never reaches the wire. The fixed `ReplEntityState` is
 left unchanged.
 
+## The pack and the chest page {#prop-containers-pack}
+
+Each player has a pack of twelve places besides the hand (`world/BodyPacks.h`). It
+is part of the authoritative session state: saved with the world, sent to joining
+players and changed only by the host. An item's `stack` in `items.json` limits
+how many share a place.
+
+The pack stays with its body for as long as the session keeps the player's place:
+five minutes after a lost connection, and thirty after the host restarted. Whoever
+returns with their credential in that time has it back. When the place expires, or
+the player gives it up by leaving the session, the whole pack stands where the body
+was, as one `dropped_pack` container. Anybody can open it. It is not solid, does
+not decay, and goes once it is empty and closed. When the world cannot hold another
+container, the record of the pack stays in the save and an error names the body.
+What was in the hand joins the pack when the place expires. Without room, or when the
+player left by choice, it lies on the ground and decays like anything else there.
+
+The page shows a chest on the left and the pack and hand on the right. A click
+brings a place to the other side, and a drag names the place it goes to. Every
+button is a session action, so a host checks a visitor's request again and
+refuses what no longer fits. The pack key opens the pack without a chest, with
+an Eat button on food. H, or the left bumper, takes the selected item into the hand.
+
+`tools/assets/render_item_pictures.py` draws a picture of each item that names a
+model (`render`). Items without a model show a drawn placeholder shape.
+
 ## Next wave needs {#prop-containers-next}
 
 - Placement writes `access_x_mm`, `access_y_mm` and `access_z_mm` from the

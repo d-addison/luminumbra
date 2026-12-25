@@ -172,7 +172,56 @@ inline TgaImage Film(bool motes) {
     return result;
 }
 
+// The shape of an item that has no picture of its model. Named after `fallback` in items.json.
+inline TgaImage ItemShape(std::string_view name) {
+    Drawing d(96);
+    if (name == "berries") {
+        d.Ring(8, 14.5f, 1.9f, 3.8f);
+        d.Ring(15.5f, 15, 1.9f, 3.8f);
+        d.Ring(12, 8.5f, 1.9f, 3.8f);
+        d.Line(12, 4.6f, 14.5f, 2.5f);
+    } else if (name == "fish") {
+        for (int i = -8; i <= 8; ++i) {
+            const float y = static_cast<float>(i) * 0.5f;
+            const float half = 7.2f * std::sqrt(1.0f - y * y / 17.0f);
+            d.Line(9.5f - half, 12 + y, 9.5f + half, 12 + y, 0.8f);
+        }
+        for (int i = -3; i <= 3; ++i)
+            d.Line(16, 12, 21.5f, 12 + static_cast<float>(i) * 1.5f, 1.8f);
+    } else if (name == "seeds") {
+        constexpr float at[][2] = {{8, 7}, {15, 6}, {11.5f, 12}, {6.5f, 16}, {16.5f, 15.5f}};
+        for (const auto& seed : at)
+            d.Line(seed[0], seed[1], seed[0] + 1.2f, seed[1] + 2.4f, 3.2f);
+    } else if (name == "greens") {
+        for (int i = -2; i <= 2; ++i) {
+            const float x = static_cast<float>(i);
+            d.Line(12, 20.5f, 12 + x * 3.8f, 6 + std::abs(x) * 1.8f, 1.8f);
+            d.Line(12 + x * 2.6f, 11 + std::abs(x), 12 + x * 3.8f, 6 + std::abs(x) * 1.8f, 3.6f);
+        }
+    } else if (name == "log") {
+        d.Line(5.5f, 12, 10.5f, 12, 7.5f);
+        d.Ring(18.2f, 12, 3.1f, 1.3f);
+        d.Ring(18.2f, 12, 0.6f, 1.2f);
+    } else if (name == "stone") {
+        d.Line(8, 13.5f, 16, 14, 8);
+        d.Line(9.5f, 10.5f, 13.5f, 9.5f, 7);
+    } else if (name == "root") {
+        for (int i = 0; i <= 8; ++i) {
+            const float t = static_cast<float>(i) / 8.0f;
+            d.Line(15.5f - 9 * t, 8.5f + 9 * t, 15 - 9 * t, 9 + 9 * t, 6.5f - 5.2f * t);
+        }
+        d.Line(16.5f, 7.5f, 20.5f, 5);
+        d.Line(16.5f, 7.5f, 18, 3);
+    } else {
+        d.Box(5, 5, 19, 19);
+        d.Line(9, 12, 15, 12);
+    }
+    return d.image;
+}
+
 inline TgaImage Mask(std::string_view name) {
+    if (name.starts_with("item-shape-"))
+        return ItemShape(name.substr(11));
     if (name.starts_with("glyph-"))
         return Glyph(name.substr(6));
     if (name == "film-grain" || name == "film-motes")

@@ -304,6 +304,7 @@ set(COMMON_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/world/LooseProps.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/LoosePropsStep.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/BodyNeeds.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/BodyPacks.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/ScriptModule.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/ScriptPackages.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/CreatureRegions.cpp

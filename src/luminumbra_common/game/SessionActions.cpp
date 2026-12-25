@@ -9,6 +9,7 @@
 #include "../systems/FarmingSystem.h"
 #include "../systems/SHIELD_WorldSystem.h"
 #include "../systems/WildTrees.h"
+#include "../world/BodyPacks.h"
 #include "../world/GameSession.h"
 #include "../world/LooseProps.h"
 #include "../world/WorldContainers.h"
@@ -305,6 +306,7 @@ struct Actor {
             case ContainerAnswer::NotOpen:
                 return Result::NotOpen;
             case ContainerAnswer::NoRoom:
+            case ContainerAnswer::PackFull:
                 return Result::NoRoom;
             case ContainerAnswer::Refused:
                 return Result::NotAccepted;
@@ -323,6 +325,12 @@ struct Actor {
         return containers
                    ? Answer(containers->Use(self.body, ContainerRequestOf(act, action.subject)))
                    : Result::Unsupported;
+    }
+
+    Result UsePack(PackAct act) const {
+        auto* const packs = session.Packs();
+        return packs ? packs->Use(self.body, PackRequestOf(act, action.subject))
+                     : Result::Unsupported;
     }
 
     // The ray of the player starts at the eye of its body after the stance and the pitch have
@@ -394,6 +402,20 @@ struct Actor {
                 return UseContainer(ContainerAct::Take);
             case Kind::PutIn:
                 return UseContainer(ContainerAct::Store);
+            case Kind::TakeToPack:
+                return UseContainer(ContainerAct::TakeToPack);
+            case Kind::PutFromPack:
+                return UseContainer(ContainerAct::PutFromPack);
+            case Kind::TakeAll:
+                return UseContainer(ContainerAct::TakeAll);
+            case Kind::StowInPack:
+                return UsePack(PackAct::Stow);
+            case Kind::HoldFromPack:
+                return UsePack(PackAct::Hold);
+            case Kind::ArrangePack:
+                return UsePack(PackAct::Arrange);
+            case Kind::EatFromPack:
+                return UsePack(PackAct::Eat);
         }
         return Result::Unsupported;
     }

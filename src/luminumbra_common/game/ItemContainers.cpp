@@ -28,7 +28,7 @@ std::uint32_t Number(const Json& value, std::uint32_t least, std::uint32_t most)
 ContainerBody Body(const Json& part) {
     std::size_t keys = 3;
     for (const char* optional : {"sound", "model"})
-        keys += part.contains(optional) ? 1 : 0;
+        keys += part.contains(optional) ? 1u : 0u;
     Require(part.size() == keys, "invalid part keys");
     const auto& size = part.at("size_mm");
     Require(size.is_array() && size.size() == 3, "size_mm needs three numbers");
@@ -70,6 +70,7 @@ Place(const Json& row, const ItemCatalogue& items, const Containers::ContainerTa
                           .min = Number(entry.at("min"), 0, Containers::kMaxStackCount),
                           .max = Number(entry.at("max"), 1, Containers::kMaxStackCount)};
         Require(one.min <= one.max, "min is above max for " + name);
+        Require(one.max <= item->stack, "more than one stack of " + name);
         fullest.store.slots[place.loot.size()] = {one.item, one.max};
         place.loot.push_back(std::move(one));
     }
