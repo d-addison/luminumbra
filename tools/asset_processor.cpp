@@ -2462,7 +2462,10 @@ static int g_only_primitive = -1;
 static bool g_bake_wear = false;
 
 // --wind: keep the authored _WIND stream (LMS5) without the other --kit rules.
-static bool g_wind = false;
+static bool& WindOnly() {
+    static constinit thread_local bool enabled = false;
+    return enabled;
+}
 
 // --texture-mode bc|basis selects the kit texture payload. Direct BC is the
 // first-party default; Basis Universal stays available per part.
@@ -2709,7 +2712,7 @@ static bool ProcessMesh(const std::string& input_path,
     }
 
     KitWind wind;
-    if ((kit || g_wind) && !ValidateKitWind(*data, wind)) {
+    if ((kit || WindOnly()) && !ValidateKitWind(*data, wind)) {
         cgltf_free(data);
         return false;
     }
@@ -3071,7 +3074,7 @@ int main(int argc, char* argv[]) {
     g_only_primitive = -1;
     g_max_tris = 0;
     g_bake_wear = false;
-    g_wind = false;
+    WindOnly() = false;
     if (argc == 6 && std::string_view(argv[3]) == "--kit-manifest") {
         const Luminumbra::Kit::MeshCompiler compile = [](const std::string& input,
                                                          const std::string& output,
@@ -3274,7 +3277,7 @@ int main(int argc, char* argv[]) {
         } else if (arg == "--bake-wear") {
             g_bake_wear = true;
         } else if (arg == "--wind") {
-            g_wind = true;
+            WindOnly() = true;
         } else if (arg == "--leaf-light") {
             leaf_light = true;
         } else {
