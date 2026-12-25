@@ -81,6 +81,20 @@ class PerfScript(unittest.TestCase):
 
 
 class StepMarkers(unittest.TestCase):
+
+    def test_a_wrapping_label_on_the_same_thread_is_the_step(self):
+        # A guest: `session_apply_tick` wraps `server_tick`, and one apply may retry the inner step.
+        lines = []
+        for n in range(10):
+            lines.append(f"step\t1\t7\tserver_tick\t{n}\t{n * 100 + 10}\t{n * 100 + 20}\t5")
+            lines.append(f"step\t1\t7\tsession_apply_tick\t{n}\t{n * 100}\t{n * 100 + 90}\t60")
+        lines.append("step\t1\t7\tserver_tick\t99\t2000\t2010\t5")
+        chosen = steps.main_steps(steps.read_markers(lines))
+        self.assertEqual({step.label for step in chosen}, {"session_apply_tick"})
+        # Without a wider label the busiest series stays as it was.
+        host = steps.main_steps(steps.read_markers(line for line in lines if "server_tick" in line))
+        self.assertEqual({step.label for step in host}, {"server_tick"})
+
     def test_marker_file_reads(self):
         marks = steps.read_marker_file(DATA / "planted.steps.tsv")
         self.assertEqual(len(marks), 30)

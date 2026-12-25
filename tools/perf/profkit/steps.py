@@ -60,6 +60,16 @@ def main_steps(steps: Sequence[Step], pid: int | None = None) -> list[Step]:
     if not groups:
         return []
     best = max(groups.values(), key=len)
+    # A label that wraps another one on the same thread (a guest's `session_apply_tick` around its
+    # `server_tick`) is the step the player sees, so prefer the wider series when it is nearly as
+    # frequent.
+    own = (best[0].pid, best[0].tid)
+    best_wall = sum(step.wall_ns for step in best)
+    for key, group in groups.items():
+        if (key[0], key[1]) == own and group is not best and len(group) * 2 >= len(best):
+            wall = sum(step.wall_ns for step in group)
+            if wall > best_wall:
+                best, best_wall = group, wall
     return sorted(best, key=lambda step: step.start_ns)
 
 
