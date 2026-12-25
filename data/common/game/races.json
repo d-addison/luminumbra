@@ -16,6 +16,10 @@
       "selectable": true,
       "eye_height_mm": 1620,
       "view_forward_mm": 90,
+      "stance_eye_mm": [1620, 1098, 421],
+      "stance_forward_mm": [90, 350, 113],
+      "view_forward_by_pitch": [[0, 90], [-45, 110], [-90, 360]],
+      "wall_reach_mm": [700, 900, 700],
       "body_height_mm": 1850
     }
   }

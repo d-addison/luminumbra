@@ -337,9 +337,9 @@ stand-ins and the own view has no body.
   `crouch_walk`, `crawl`, `grip` and `wall_pull` by speed and stance, and a
   missing clip falls back to the nearest one (crawl to crouch walk to walk to
   idle). Clip speeds follow the race's gait speeds in `data/common/game/races.json`.
-- `head_hidden` is the head's triangle range of the own view, as `first` and
-  `count` in whole triangles of indices, one entry for each detail level with
-  the full detail first. `hand` is the kit socket that carries the held item.
+- `head_hidden` is the triangle range of the own view that is left out (the head and the neck's
+  skin), as `first` and `count` in whole triangles of indices, one entry for each detail level
+  with the full detail first. `hand` is the kit socket that carries the held item.
 - The manifest of an installed pack is its own digest; the files it lists are
   still checked. A pack that cannot be used is reported at start and skipped.
 
@@ -467,7 +467,13 @@ pictures.
   crawl clips by `tools/assets/character_kit.py`) and the pitch list, when a race has one, adds
   what it adds to its level entry on top. The camera eases between stances, so the eye never
   jumps. The wall probe reaches past the eye and the near plane: each `wall_reach_mm` is larger
-  than the stance's forward offset plus 100 mm.
+  than the stance's forward offset plus 100 mm, with the pitch curve's furthest point included.
+- **Dipsnout's view**: stance eyes 1620, 1098, 421 and level offsets 90, 350, 113. Its head tips
+  the eye into the cowl when the view looks down past about 65 degrees, so
+  `view_forward_by_pitch` is [[0,90],[-45,110],[-90,360]]: the eye comes forward on that curve in
+  every stance (crouching straight down: 350 + 270 = 620 mm). The camera wall clamp (below) holds
+  the camera back from walls at any of these offsets; the action ray starts at the same settled
+  eye. `wall_reach_mm` [700, 900, 700] is set so the probe reaches past the furthest eye.
 - **Camera against walls** (client only, `player/CameraClearance.*`): the camera sits up to
   368 mm (Lowhead) ahead of the body axis, so a wall nearer than that would show through the near
   plane. Each frame a sphere sweeps from the axis at eye height to the wanted eye through the same
@@ -497,10 +503,14 @@ pictures.
   table is refused with both digests named. Walk and run eye
   heights of a clip (Lowhead 1411 and 1350) are not read: the camera holds the standing eye
   and the hidden head moves under it.
-- **Head ranges**: the `player` role's `head_hidden` lists the head's triangles, in whole
-  triangles of the index buffer, once per detail level with the full detail first. The own
-  view hides exactly these, so a neck or collar that belongs to the shoulders stays out of
-  them. `hand` names the socket (default `grip_r`) that carries the held item.
+- **Head ranges**: the `player` role's `head_hidden` lists the hidden triangles (the head and
+  the neck's skin: everything weighted mostly to the recipe's `hide_joint`, default the head
+  joint), in whole triangles of the index buffer, once per detail level with the full detail
+  first. The mesh compiler reorders triangles (vertex cache, overdraw, the lower detail levels),
+  so the order of the GLB does not survive; `character_kit.py` therefore moves the hidden
+  triangles to the front of every detail level's index array, in place, and refuses a pack
+  whose hidden triangles are not one run from index 0. Cloth weighted mostly to the neck
+  joint (a collar) is hidden with it; a body part that is not under that joint stays out. `hand` names the socket (default `grip_r`) that carries the held item.
 - **Today**: Dipsnout has `idle`, `walk`, `run`, `stance`, `crouch_walk` and `grip`; it lacks
   `crouch`, `crawl` and `wall_pull`. Lowhead has all eight moves and is compiled into an
   installed pack by `tools/assets/character_kit.py` (below).
