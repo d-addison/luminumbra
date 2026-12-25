@@ -190,10 +190,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 798,
+      "bytes": 731,
       "license": "MIT",
       "path": "data/common/game/races.json",
-      "sha256": "4e07f2c9e268cbfc04517627532a311a4ccb0c0d4b1db75f32bc72f389535ff0",
+      "sha256": "8f378c3c94b2b5a8783d22234a035ab49f1958c74bbed163895ec168f77b1cf0",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -785,10 +785,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 25724,
+      "bytes": 26166,
       "license": "MIT",
       "path": "data/ui/game_theme.rcss",
-      "sha256": "72312ea9805507fdf7dfcf2547947c3a41aa232c01ec0b3ed3f2bc3eecb9270e",
+      "sha256": "22a97ce90d082b883b3f0c2978750e6794aeb98e5643cae4e9017107bec10c65",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -855,10 +855,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 27996,
+      "bytes": 29101,
       "license": "MIT",
       "path": "data/ui/world_creation.rml",
-      "sha256": "7088293f0bbcd7441ff70d72ee63edb3ba7ea4de59b4fac803f8929c7a477251",
+      "sha256": "4ffc489aceba71d2701d8f0646da7a83e9678dcd225b5efa5869f425a9a16a7f",
       "source": "Luminumbra first-party runtime data"
     },
     {
