@@ -468,6 +468,19 @@ pictures.
   what it adds to its level entry on top. The camera eases between stances, so the eye never
   jumps. The wall probe reaches past the eye and the near plane: each `wall_reach_mm` is larger
   than the stance's forward offset plus 100 mm.
+- **Camera against walls** (client only, `player/CameraClearance.*`): the camera sits up to
+  368 mm (Lowhead) ahead of the body axis, so a wall nearer than that would show through the near
+  plane. Each frame a sphere sweeps from the axis at eye height to the wanted eye through the same
+  cover the body sweeps use (terrain, rocks, trunks, structures and props that block the body; not
+  the own body, held item or passable plants). Its radius is the near plane's corner distance at
+  the widest view the settings allow (110 degrees vertical, 3440x1440, 0.1 m: 384 mm); when
+  something is nearer to the axis than that the sphere shrinks to fit, down to 50 mm, below which
+  the camera stays on the axis. Standing, crouching and crawling, and low ceilings, are covered.
+  The camera comes in in the same frame and goes back out at 1.5 m/s, so it does not flicker along
+  rough rock. The head triangle range stays hidden at every distance; the torso is seen from
+  inside and is culled by its back faces. The action ray still starts from `SettleEye` and
+  `HoldBack` and does not depend on the clamp. With the body pressed to a side wall at the widest
+  view, the near plane's side edge can still reach the wall's inside.
   `wall_reach_mm` is how far ahead of the body centre the wall probe of the `wall_pull` clip
   reaches by stance (Lowhead 700, 900, 650, past the snout of the clip: 0.774 m crouch
   walking, 0.516 crawling), at two thirds of the stance's eye height. The camera follows

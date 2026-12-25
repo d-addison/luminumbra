@@ -3727,6 +3727,7 @@ add_executable(input_capture_one_shot_test
     client/BodyPredictionHost_test.cpp
     client/BodyTuning_test.cpp
     client/BodyView_test.cpp
+    client/CameraClearance_test.cpp
     client/BodyAimView_test.cpp
     client/BodyHostCutover_test.cpp
     client/BodyFeelMatrix_test.cpp

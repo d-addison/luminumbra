@@ -10,6 +10,7 @@
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/world/GameSession.h"
 #include "luminumbra_common/world/LooseProps.h"
+#include "player/CameraClearance.h"
 #include "player/SaveAnchor.h"
 #include "rendering/Camera.h"
 #include "session/ItemInSight.h"
@@ -278,6 +279,7 @@ bool LocalBodySession::Join(const glm::vec3& eye, const body::BodyState& like, s
     m_cover.count = 0;
     m_eyeDrop = 0.0f;
     m_eyeForward = -1.0f;
+    m_forwardHold.Reset();
     // A jump to another place is not a landing.
     m_timeline.Clear();
     return true;
@@ -414,9 +416,24 @@ void LocalBodySession::Present(float seconds) {
     const float level = luminumbra::game::ViewForwardMm(m_race, 0.0f, m_current.posture) / 1000.0f;
     m_eyeForward =
         m_eyeForward < 0.0f ? level : m_eyeForward + std::clamp(level - m_eyeForward, -step, step);
-    pose.joints[1].translation[2] =
+    const float forward =
         m_eyeForward +
         (luminumbra::game::ViewForwardMm(m_race, pitch_deg, m_current.posture) / 1000.0f - level);
+    // The eye sits ahead of the body's axis, further than the capsule and the near plane
+    // reach. A wall nearer than that is swept for from the axis, with the cover that blocks
+    // the body. The camera comes in at once and goes out slowly. The action ray below is not
+    // affected: it has its own wall rule and starts at the settled place.
+    float cleared = 0.0f;
+    if (m_coverReadable) {
+        body::WorkBudget clearance;
+        cleared = static_cast<float>(Rendering::ClearForwardMm(
+            luminumbra::game::SettleEye(&m_race, m_current).axis,
+            static_cast<std::int32_t>(m_current.yaw),
+            static_cast<std::int32_t>(std::lround(forward * 1000.0f)),
+            m_cover,
+            clearance));
+    }
+    pose.joints[1].translation[2] = m_forwardHold.Step(forward * 1000.0f, cleared, seconds) / 1000.0f;
 
     const float alpha = TickShare(seconds);
     glm::vec3 behind;

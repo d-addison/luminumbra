@@ -114,6 +114,7 @@ set(CLIENT_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/player/BodyCapture.cpp
     ${CMAKE_CURRENT_LIST_DIR}/player/BodyPredictionHost.cpp
     ${CMAKE_CURRENT_LIST_DIR}/player/BodyView.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/player/CameraClearance.cpp
     ${CMAKE_CURRENT_LIST_DIR}/player/BodyFeedback.cpp
     ${CMAKE_CURRENT_LIST_DIR}/player/FreeCamera.cpp
     ${CMAKE_CURRENT_LIST_DIR}/player/BodySounds.cpp
