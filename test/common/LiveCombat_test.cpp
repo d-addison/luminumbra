@@ -299,6 +299,53 @@ TEST_F(LiveCombatTest, AGiftGoesIntoAFreeHandAndOtherwiseStaysOnTheGround) {
     EXPECT_NE(session->GetGroundObjects().find(far), nullptr) << "it can be let go as usual";
 }
 
+// A player who is given something at the start has pressed nothing yet.
+TEST_F(LiveCombatTest, TheVeryFirstPressCanLetGoOfAGift) {
+    const auto id = Item(100.4f, 100.4f);
+    ASSERT_TRUE(session->GiveGroundItem(SessionBodyKey(1), id));
+    ASSERT_TRUE(Tick());
+    ASSERT_EQ(Hands(1).object, luminumbra::game::GroundItemKey(id));
+    const auto drop = Input(1, Hand(body::HandVerb::Drop, Hands(1).grab));
+    ASSERT_FALSE(drop.empty()) << "the first press is refused before it is sent";
+    ASSERT_TRUE(Tick({}, {{1, drop}}));
+    ASSERT_TRUE(Wait(2));
+    EXPECT_FALSE(Hands(1).object.valid());
+    EXPECT_NE(session->GetGroundObjects().find(id), nullptr);
+
+    // The same press, sent again, must not let go of the next gift.
+    ASSERT_TRUE(session->GiveGroundItem(SessionBodyKey(1), id));
+    ASSERT_TRUE(Tick());
+    ASSERT_TRUE(Hands(1).object.valid());
+    (void)Tick({}, {{1, drop}});
+    ASSERT_TRUE(Wait(3));
+    EXPECT_EQ(Hands(1).object, luminumbra::game::GroundItemKey(id));
+    // A new press may.
+    ASSERT_TRUE(Tick({}, {{1, Input(1, Hand(body::HandVerb::Drop, Hands(1).grab))}}));
+    ASSERT_TRUE(Wait(2));
+    EXPECT_FALSE(Hands(1).object.valid());
+}
+
+TEST_F(LiveCombatTest, OnlyTheFirstPressMayNameWhatWasHeldBeforeIt) {
+    const auto encodes = [&](body::BodyEdge edge, std::uint32_t sequence, std::uint32_t named) {
+        const auto poll = SessionWalkInput(State(1), 0.0f, 0.0f);
+        body::BodyIntentV1 command;
+        EXPECT_EQ(luminumbra::ai::SealLocalInput(Profile(), State(1), poll, command),
+                  luminumbra::ai::WishStatus::Ready);
+        edge.sequence = sequence;
+        edge.addressed = named;
+        command.edges = {edge};
+        Bytes bytes;
+        return body::EncodeIntent(command, bytes).ok();
+    };
+    const auto drop = Hand(body::HandVerb::Drop, 1);
+    EXPECT_TRUE(encodes(drop, 1, 1));
+    EXPECT_TRUE(encodes(drop, 2, 1));
+    EXPECT_FALSE(encodes(drop, 1, 0));
+    EXPECT_FALSE(encodes(drop, 1, 2));
+    EXPECT_FALSE(encodes(drop, 2, 2));
+    EXPECT_FALSE(encodes(drop, 2, 3));
+}
+
 TEST_F(LiveCombatTest, OnlyTheBodyThatAskedSpendsItsItem) {
     const auto first = Take();
     const auto second = Item(100.4f, 101.4f);

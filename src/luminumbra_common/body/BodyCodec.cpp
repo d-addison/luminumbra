@@ -250,7 +250,12 @@ CodecResult ValidateEdge(const BodyEdge& edge) {
             return key;
         }
     }
-    if (edge.addressed && (*edge.addressed == 0 || *edge.addressed >= edge.sequence)) {
+    // 1 also stands for what was in the hands before any press: a gift, or a loaded save. The
+    // very first press may name it, to let go of it. Any other press names an earlier one.
+    const bool names_first_hold =
+        edge.verb_namespace == verbs::kModule && edge.sequence == 1 && edge.addressed == 1u;
+    if (edge.addressed && !names_first_hold &&
+        (*edge.addressed == 0 || *edge.addressed >= edge.sequence)) {
         return Fail(CodecStatus::BadEdge, "edge.addressed");
     }
     if (edge.direction == EdgeDirection::Up) {
