@@ -106,10 +106,11 @@ bool BuildTerrainLayers(std::span<const Chunk* const> slabs,
                         body::TerrainLayerPtr& result) {
     if (slabs.size() > body::TerrainLayers::kSlabBudget || heights.size() != kSide * kSide)
         return false;
-    // Mark lattice sites with air below the upper projection. Replace the
+    // Mark lattice sites with air below the upper projection, or with stone of a structure
+    // above it: the heights are those of the ground alone. Replace the
     // incident cells as a whole, so a mouth has no invisible heightfield lid
     // and both the underside and the walls enter the capsule sweep.
-    std::array<bool, kSide * kSide> hidden{};
+    std::array<bool, kSide * kSide> differs{};
     std::array<bool, body::TerrainLayers::kSlabBudget> slab_active{};
     for (std::size_t s = 0; s < slabs.size(); ++s) {
         const auto* chunk = slabs[s];
@@ -127,13 +128,15 @@ bool BuildTerrainLayers(std::span<const Chunk* const> slabs,
                     const float d = *sdf++;
                     if (!std::isfinite(d))
                         return false;
+                    const auto index = z_row + static_cast<std::size_t>(x);
                     if (d < 0.0f) {
                         has_neg = true;
+                        if (world_y > heights[index])
+                            differs[index] = true;
                     } else {
                         has_pos = true;
-                        const auto index = z_row + static_cast<std::size_t>(x);
                         if (world_y < heights[index])
-                            hidden[index] = true;
+                            differs[index] = true;
                     }
                 }
             }
@@ -141,13 +144,13 @@ bool BuildTerrainLayers(std::span<const Chunk* const> slabs,
         slab_active[s] = has_neg && has_pos;
     }
     result.reset();
-    if (std::none_of(hidden.begin(), hidden.end(), [](bool b) { return b; }))
+    if (std::none_of(differs.begin(), differs.end(), [](bool b) { return b; }))
         return true;
     auto layers = std::make_shared<body::TerrainLayers>();
     for (int z = 0; z < CHUNK_SIZE_Z; ++z)
         for (int x = 0; x < CHUNK_SIZE_X; ++x) {
             const auto k = static_cast<std::size_t>(x + 17 * z);
-            if (hidden[k] || hidden[k + 1] || hidden[k + 17] || hidden[k + 18]) {
+            if (differs[k] || differs[k + 1] || differs[k + 17] || differs[k + 18]) {
                 layers->replaced.set(static_cast<std::size_t>(16 * z + x));
                 for (std::size_t s = 0; s < slabs.size(); ++s)
                     if (slab_active[s] && !EmitCell(*slabs[s], x, z, *layers))

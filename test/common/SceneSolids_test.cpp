@@ -14,6 +14,8 @@
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/GrownTrunks.h"
 #include "luminumbra_common/world/LooseProps.h"
+#include "luminumbra_common/world/PropKinds.h"
+#include "luminumbra_common/world/PropSites.h"
 #include "luminumbra_common/world/SceneSolids.h"
 #include "luminumbra_common/world/TerrainSpawn.h"
 #include "luminumbra_common/world/TreeTrunks.h"
@@ -221,7 +223,7 @@ TEST(SceneSolidsTest, StructuresAreSolidToTheTopWithAndWithoutCaves) {
         auto params = Luminumbra::Test::SyntheticTerrainParams();
         params.base_amplitude = 0;
         params.peaks_amplitude = 0;
-        params.height_offset = 14; // so that they reach into the slab above
+        params.height_offset = 15; // so that they reach into the slab above
         params.continental_spline = {{{-1, 0}}, {{1, 0}}};
         params.caves_enabled = caves;
         params.structures_enabled = true;
@@ -242,7 +244,7 @@ TEST(SceneSolidsTest, StructuresAreSolidToTheTopWithAndWithoutCaves) {
                     continue;
                 Luminumbra::Chunk upper(Luminumbra::IVec3(x, 1, z));
                 world.GenerateChunkData(upper, 1);
-                for (int y = 14; y > 1 && !top; --y)
+                for (int y = 14; y >= 1 && !top; --y)
                     for (int i = 2; i < 14 && !top; ++i)
                         for (int j = 2; j < 14 && !top; ++j)
                             if (upper.sdf_data[static_cast<std::size_t>(i + 17 * y + 289 * j)] < 0)
@@ -488,6 +490,48 @@ TEST_F(SolidSessionTest, AThrownItemStopsAtATrunkInEveryWorld) {
     const float stopped = land(*host);
     EXPECT_LT(stopped, 0.0f);
     EXPECT_EQ(stopped, land(*guest));
+}
+
+TEST_F(SolidSessionTest, AThrownPropStopsAtATrunkInEveryWorld) {
+    const auto tree = Lone(*host->session);
+    const auto kinds = InstalledPropKinds(LUMINUMBRA_SOURCE_ROOT);
+    ASSERT_TRUE(kinds);
+    const auto* crate = kinds->Find(PropKindKey("engine_crate"));
+    ASSERT_NE(crate, nullptr);
+    const glm::dvec3 hand(tree.at.x, tree.at.y, tree.at.z - 3);
+    const auto thrown = [&](Peer& peer) {
+        auto& props = *peer.session->Props();
+        const double ground =
+            peer.session->GetWorldSystem()->GetTerrainHeightAt(tree.at.x, tree.at.z - 2);
+        const glm::dvec3 place(
+            hand.x, ground - static_cast<double>(crate->whole.low.y), hand.z + 1);
+        const auto cell = PropCellAt(place.x, place.z);
+        const PropSite site{.id = PropId(cell.x, cell.z, 0),
+                            .kind = crate->key,
+                            .position = place,
+                            .ground = ground};
+        props.SetKinds(kinds);
+        props.OpenForTest([site](PropCell at) {
+            return PropCellOf(site.id) == at ? std::vector{site} : std::vector<PropSite>{};
+        });
+        EXPECT_TRUE(
+            Tick(peer,
+                 {Support::Arrival(
+                     1, Support::StandingEye(*peer.session, tree.at.x + 3, tree.at.z - 3))}));
+        const PropWalker walker{.body = 1, .feet = hand};
+        EXPECT_TRUE(props.PickUp(walker, props.CenterOf(Support::Value(props.Find(site.id)))).ok());
+        EXPECT_TRUE(props.Release(walker, hand + glm::dvec3(0, 1.2, 9)).ok());
+        for (int i = 0; i < 150; ++i)
+            EXPECT_TRUE(Tick(peer));
+        double furthest = -1e9; // whole or in pieces
+        for (const auto& prop : props.Near(glm::dvec3(tree.at), 20))
+            furthest = std::max(furthest, props.CenterOf(prop).z - static_cast<double>(tree.at.z));
+        return furthest;
+    };
+    EXPECT_GT(thrown(*Open({})), 0.5);
+    const auto stopped = thrown(*host);
+    EXPECT_LT(stopped, 0.0);
+    EXPECT_EQ(stopped, thrown(*guest));
 }
 
 TEST_F(SolidSessionTest, AFelledPlantLetsABodyThroughInTheSameTick) {
