@@ -215,7 +215,7 @@ void UpdateNeeds(ClientAppContext& app,
     const auto& world = gameSession->GetMetadata().worldId;
     const auto values = app.hud.freeCamera.active()
                             ? std::nullopt
-                            : Luminumbra::Client::App::ReadNeeds(*gameSession, game.ownBody);
+                            : Luminumbra::Client::App::ReadNeeds(*gameSession, game.needsBody);
     const auto cue =
         Luminumbra::Client::App::UpdateNeedsPanel(*panel, game.needs, values, world, glfwGetTime());
     if (audioManager && !cue.empty())

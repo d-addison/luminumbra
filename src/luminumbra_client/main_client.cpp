@@ -1717,7 +1717,7 @@ static bool HandleFoodVerbs(const PlayerVerbs& verbs,
     using IA = Luminumbra::Client::InputAction;
     namespace App = Luminumbra::Client::App;
     const bool use = verbs.Pressed(IA::Interact, verbs.app.interactions.foodUse);
-    verbs.app.hud.game->ownBody = body;
+    verbs.app.hud.game->needsBody = body;
     const auto food = busy ? std::nullopt : App::FoodAtHand(verbs.session, body, hands);
     if (!food)
         return false;
