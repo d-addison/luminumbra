@@ -189,12 +189,13 @@ TEST(BodyHostCutover, EachRaceHasItsOwnViewHeight) {
 
 // The eye sinks to the race's own height for a stance and comes forward when the view tips down,
 // clear of the chest. Without a race entry the eye does neither beyond what it always did.
-TEST(BodyHostCutover, TheEyeFollowsTheRaceStanceHeightAndComesForwardLookingDown) {
+TEST(BodyHostCutover, TheEyeFollowsTheRaceStanceAndComesForwardLookingDown) {
     luminumbra::game::RaceBody lowhead;
     lowhead.id = "lowhead";
     lowhead.eye_height_mm = 1500;
     lowhead.view_forward_mm = 100;
-    lowhead.stance_eye_mm = {1500, 1026, 337};
+    lowhead.stance_eye_mm = {1500, 958, 337};
+    lowhead.stance_forward_mm = {100, 533, 346};
     lowhead.view_forward_by_pitch = {{0, 100}, {-45, 120}, {-90, 370}};
     const auto reach = [](PlayedWorld& world) {
         world.player()->Present(1.0f / 60.0f);
@@ -221,8 +222,9 @@ TEST(BodyHostCutover, TheEyeFollowsTheRaceStanceHeightAndComesForwardLookingDown
         world.Tick(30);
         world.player()->Present(1.0f);
         const auto feet = world.player()->Host().GetPosition();
-        EXPECT_NEAR(world.camera().Position.y - feet.y, own ? 1.026f : 1.100f, 0.05f)
+        EXPECT_NEAR(world.camera().Position.y - feet.y, own ? 0.958f : 1.100f, 0.05f)
             << (own ? "race" : "default");
+        EXPECT_NEAR(reach(world), own ? 0.533f : 0.090f, 0.03f) << (own ? "race" : "default");
     }
 }
 

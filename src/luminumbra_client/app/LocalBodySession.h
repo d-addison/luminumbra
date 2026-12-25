@@ -149,6 +149,7 @@ private:
     luminumbra::animation::BodyRoleMap m_roles;
     luminumbra::animation::Skeleton m_skeleton;
     float m_eyeDrop = 0.0f; // metres below the standing eye
+    float m_eyeForward = -1.0f; // metres ahead of the body centre at a level view, <0 not set
     std::shared_ptr<const Rendering::BodyViewFrame> m_view;
 
     BodySoundTimeline m_timeline;

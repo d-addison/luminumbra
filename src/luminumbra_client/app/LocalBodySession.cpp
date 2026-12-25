@@ -276,6 +276,7 @@ bool LocalBodySession::Join(const glm::vec3& eye, const body::BodyState& like, s
     m_current = std::move(state);
     m_cover.count = 0;
     m_eyeDrop = 0.0f;
+    m_eyeForward = -1.0f;
     // A jump to another place is not a landing.
     m_timeline.Clear();
     return true;
@@ -399,9 +400,15 @@ void LocalBodySession::Present(float seconds) {
         return;
     auto pose = luminumbra::animation::MakeBindPose(m_skeleton);
     pose.joints[1].translation[1] -= m_eyeDrop;
+    // The level offset follows the stance like the height; what the pitch adds follows the view.
+    const float pitch_deg = static_cast<float>(m_current.pitch) / 256.0f;
+    const float level =
+        luminumbra::game::ViewForwardMm(m_race, 0.0f, m_current.posture) / 1000.0f;
+    m_eyeForward = m_eyeForward < 0.0f ? level
+                                       : m_eyeForward + std::clamp(level - m_eyeForward, -step, step);
     pose.joints[1].translation[2] =
-        luminumbra::game::ViewForwardMm(m_race, static_cast<float>(m_current.pitch) / 256.0f) /
-        1000.0f;
+        m_eyeForward +
+        (luminumbra::game::ViewForwardMm(m_race, pitch_deg, m_current.posture) / 1000.0f - level);
 
     const float alpha = TickShare(seconds);
     glm::vec3 behind;

@@ -5682,7 +5682,11 @@ int main(int argc, char* argv[]) {
             g_app.hud.game->playerRace.id(),
             *g_localPlayer,
             seconds,
-            physics && Luminumbra::Client::OwnBody::WallAhead(*physics, g_localPlayer->State()));
+            physics && Luminumbra::Client::OwnBody::WallAhead(
+                           *physics,
+                           g_localPlayer->State(),
+                           luminumbra::game::WallProbeOf(g_app.hud.game->playerRace.Body(),
+                                                         g_localPlayer->State().posture)));
     };
     // A return to the host can bring another body, so this also replaces a player view.
     const auto follow_visiting_player = [&] {

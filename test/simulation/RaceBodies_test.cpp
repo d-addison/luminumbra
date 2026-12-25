@@ -63,8 +63,8 @@ TEST(RaceBodies, TheShippedTableGivesEachRaceItsOwnViewAndTheSameBuild) {
     EXPECT_EQ(dipsnout.eye_height_mm, 1620);
     EXPECT_FALSE(game::SameView(lowhead, dipsnout));
     // The model's eye heights for standing, crouching and crawling are data.
-    EXPECT_EQ(lowhead.stance_eye_mm, (std::array<std::int32_t, 3>{1500, 1026, 337}));
-    EXPECT_EQ(game::StanceEyeMm(lowhead, 1), 1026);
+    EXPECT_EQ(lowhead.stance_eye_mm, (std::array<std::int32_t, 3>{1500, 958, 337}));
+    EXPECT_EQ(game::StanceEyeMm(lowhead, 1), 958);
     EXPECT_EQ(game::StanceEyeMm(lowhead, 2), 337);
     EXPECT_FALSE(game::SameView(lowhead, game::DefaultRaceBody()));
     // Peers need no new rules for the shipped races: the simulated body is the default.
@@ -97,6 +97,22 @@ TEST(RaceBodies, TheEyeComesForwardLookingDownAndTheRayGapIsPinned) {
     EXPECT_EQ(game::StanceEyeMm(game::DefaultRaceBody(), 1), 1100);
     EXPECT_EQ(game::StanceEyeMm(game::DefaultRaceBody(), 2), 500);
     EXPECT_EQ(game::StanceEyeMm(table.Find("dipsnout"), 1), 1620 - 600);
+    // The stance moves the eye forward, and a crouched snout needs a longer and lower probe.
+    EXPECT_FLOAT_EQ(game::ViewForwardMm(lowhead, 0.0f, 1), 533.0f);
+    EXPECT_FLOAT_EQ(game::ViewForwardMm(lowhead, 0.0f, 2), 346.0f);
+    EXPECT_FLOAT_EQ(game::ViewForwardMm(lowhead, -90.0f, 1), 533.0f + 270.0f);
+    EXPECT_FLOAT_EQ(game::ViewForwardMm(table.Find("dipsnout"), 0.0f, 1), 90.0f);
+    const auto standing = game::WallProbeOf(lowhead, 0);
+    const auto crouched = game::WallProbeOf(lowhead, 1);
+    const auto prone = game::WallProbeOf(lowhead, 2);
+    EXPECT_NEAR(standing.height_m, 0.97f, 0.01f);
+    EXPECT_LT(crouched.height_m, standing.height_m);
+    EXPECT_LT(prone.height_m, crouched.height_m);
+    EXPECT_GT(crouched.reach_m, 0.774f) << "past the crouch walking snout";
+    EXPECT_GT(prone.reach_m, 0.516f);
+    const auto before = game::WallProbeOf(game::DefaultRaceBody(), 0);
+    EXPECT_NEAR(before.height_m, 1.1f, 1e-4f);
+    EXPECT_FLOAT_EQ(before.reach_m, 0.7f);
 }
 
 TEST(RaceBodies, AMissingEntryOrFileIsTheBodyOfBefore) {
@@ -140,6 +156,8 @@ TEST(RaceBodies, UnusableEntriesAreRefusedAndLeaveTheTableAlone) {
                             R"({"view_forward_by_pitch":[[-10,90]]})",
                             R"({"view_forward_by_pitch":[[0,50]]})", // not view_forward_mm
                             R"({"view_forward_by_pitch":[]})",
+                            R"({"stance_forward_mm":[100,0,100]})",
+                            R"({"wall_reach_mm":[700,100,700]})",
                             R"({"speeds_mm_s":[7000,6000,1800,900]})", // walks faster than sprints
                             R"({"speed":1})",
                             R"({"selectable":"yes"})"}) {

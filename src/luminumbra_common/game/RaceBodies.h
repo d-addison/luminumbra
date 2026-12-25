@@ -30,10 +30,17 @@ struct RaceBody {
     // Eye height while standing, crouching and prone, in millimetres. All zero means the
     // eye follows the capsule: the standing eye minus what the capsule has sunk.
     std::array<std::int32_t, 3> stance_eye_mm{0, 0, 0};
-    // How far forward the eye sits when the view tips down, so that it stays clear of the
+    // How far forward of the body centre the eye sits standing, crouching and prone, in
+    // millimetres. Zero means view_forward_mm.
+    std::array<std::int32_t, 3> stance_forward_mm{0, 0, 0};
+    // How far ahead of the body centre the wall probe of the own body reaches standing,
+    // crouching and prone: past the snout of the race's model in that stance.
+    std::array<std::int32_t, 3> wall_reach_mm{700, 700, 700};
+    // How much further forward the eye sits when the view tips down, so that it stays clear of the
     // chest: {pitch in whole degrees (0 level, negative looking down), millimetres}, the
-    // first entry level and equal to view_forward_mm, pitches falling. Empty means
-    // view_forward_mm at every pitch. View only: the action ray never reads it.
+    // first entry level and equal to view_forward_mm, pitches falling. What it adds to the
+    // level value is added to the stance's forward offset. Empty adds nothing. View only: the
+    // action ray never reads it.
     struct ForwardAtPitch {
         std::int32_t pitch_deg = 0;
         std::int32_t forward_mm = 0;
@@ -54,12 +61,21 @@ struct RaceBody {
 
 // The eye height for a posture (0 standing, 1 crouching, 2 prone), in millimetres.
 [[nodiscard]] std::int32_t StanceEyeMm(const RaceBody& race, std::size_t posture);
-// The eye's forward offset for a camera pitch in degrees (negative looks down), in millimetres,
+// The eye's forward offset for a posture and a camera pitch in degrees (negative looks down), in
+// millimetres: the stance's own offset plus what the pitch list adds to its level value,
 // interpolated between the listed pitches and held beyond the first and last.
-[[nodiscard]] float ViewForwardMm(const RaceBody& race, float pitch_deg);
+[[nodiscard]] float ViewForwardMm(const RaceBody& race, float pitch_deg, std::size_t posture = 0);
 // How far the view's centre line runs from the action ray, which starts at the body's eye
 // without the forward offset and points the same way, in millimetres.
-[[nodiscard]] float ViewRayGapMm(const RaceBody& race, float pitch_deg);
+[[nodiscard]] float ViewRayGapMm(const RaceBody& race, float pitch_deg, std::size_t posture = 0);
+
+// The ray of the wall pull clip for a posture, in metres: its height above the feet (about two
+// thirds of the way to the eye, as 1.1 m is for 1.7 m) and its reach ahead of the body centre.
+struct WallProbe {
+    float height_m = 1.1f;
+    float reach_m = 0.7f;
+};
+[[nodiscard]] WallProbe WallProbeOf(const RaceBody& race, std::size_t posture);
 
 // The body of a player whose race has no entry: today's values.
 [[nodiscard]] const RaceBody& DefaultRaceBody();

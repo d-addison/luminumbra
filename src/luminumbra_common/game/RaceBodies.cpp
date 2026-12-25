@@ -122,9 +122,11 @@ void ParseRace(const std::string& id,
         errors.push_back(where + " must be an object");
         return;
     }
-    static constexpr std::array<std::string_view, 10> kKeys{"eye_height_mm",
+    static constexpr std::array<std::string_view, 12> kKeys{"eye_height_mm",
                                                            "view_forward_mm",
                                                            "stance_eye_mm",
+                                                           "stance_forward_mm",
+                                                           "wall_reach_mm",
                                                            "view_forward_by_pitch",
                                                            "body_height_mm",
                                                            "stance_heights_mm",
@@ -139,6 +141,8 @@ void ParseRace(const std::string& id,
     Number(entry, "eye_height_mm", 600, 3000, race.eye_height_mm, where, errors);
     Number(entry, "view_forward_mm", -500, 500, race.view_forward_mm, where, errors);
     List(entry, "stance_eye_mm", 100, 3000, race.stance_eye_mm, where, errors);
+    List(entry, "stance_forward_mm", 1, 1000, race.stance_forward_mm, where, errors);
+    List(entry, "wall_reach_mm", 200, 1500, race.wall_reach_mm, where, errors);
     ParseForwardByPitch(entry, where, race, errors);
     Number(entry, "body_height_mm", 600, 3000, race.body_height_mm, where, errors);
     // 300 mm is the least a capsule of the generated rig's radius can have.
@@ -179,7 +183,8 @@ bool SameBuild(const RaceBody& a, const RaceBody& b) {
 
 bool SameView(const RaceBody& a, const RaceBody& b) {
     return a.eye_height_mm == b.eye_height_mm && a.view_forward_mm == b.view_forward_mm &&
-           a.stance_eye_mm == b.stance_eye_mm &&
+           a.stance_eye_mm == b.stance_eye_mm && a.stance_forward_mm == b.stance_forward_mm &&
+           a.wall_reach_mm == b.wall_reach_mm &&
            a.view_forward_by_pitch == b.view_forward_by_pitch &&
            a.body_height_mm == b.body_height_mm;
 }
@@ -191,24 +196,39 @@ std::int32_t StanceEyeMm(const RaceBody& race, std::size_t posture) {
     return race.eye_height_mm - (race.stance_heights_mm[0] - race.stance_heights_mm[stance]);
 }
 
-float ViewForwardMm(const RaceBody& race, float pitch_deg) {
+float ViewForwardMm(const RaceBody& race, float pitch_deg, std::size_t posture) {
+    const auto stance = std::min(posture, race.stance_forward_mm.size() - 1);
+    const float level = race.stance_forward_mm[stance] > 0
+                            ? static_cast<float>(race.stance_forward_mm[stance])
+                            : static_cast<float>(race.view_forward_mm);
     const auto& list = race.view_forward_by_pitch;
     if (list.empty() || pitch_deg >= static_cast<float>(list.front().pitch_deg))
-        return static_cast<float>(race.view_forward_mm);
+        return level;
+    float curve = static_cast<float>(list.back().forward_mm);
     for (std::size_t i = 1; i < list.size(); ++i) {
         if (pitch_deg >= static_cast<float>(list[i].pitch_deg)) {
             const float span = static_cast<float>(list[i - 1].pitch_deg - list[i].pitch_deg);
             const float at = (static_cast<float>(list[i - 1].pitch_deg) - pitch_deg) / span;
-            return static_cast<float>(list[i - 1].forward_mm) +
-                   at * static_cast<float>(list[i].forward_mm - list[i - 1].forward_mm);
+            curve = static_cast<float>(list[i - 1].forward_mm) +
+                    at * static_cast<float>(list[i].forward_mm - list[i - 1].forward_mm);
+            break;
         }
     }
-    return static_cast<float>(list.back().forward_mm);
+    return level + curve - static_cast<float>(list.front().forward_mm);
 }
 
-float ViewRayGapMm(const RaceBody& race, float pitch_deg) {
+float ViewRayGapMm(const RaceBody& race, float pitch_deg, std::size_t posture) {
     constexpr float kRadiansPerDegree = 0.017453292519943295f;
-    return std::fabs(ViewForwardMm(race, pitch_deg) * std::sin(pitch_deg * kRadiansPerDegree));
+    return std::fabs(ViewForwardMm(race, pitch_deg, posture) *
+                     std::sin(pitch_deg * kRadiansPerDegree));
+}
+
+WallProbe WallProbeOf(const RaceBody& race, std::size_t posture) {
+    const auto stance = std::min(posture, race.wall_reach_mm.size() - 1);
+    // 1.1 m for the 1.7 m eye of the default body.
+    constexpr float kChestOfEye = 1.1f / 1.7f;
+    return {std::max(0.15f, static_cast<float>(StanceEyeMm(race, posture)) * 0.001f * kChestOfEye),
+            static_cast<float>(race.wall_reach_mm[stance]) * 0.001f};
 }
 
 bool RaceBodies::Parse(std::string_view text, std::vector<std::string>& errors) {

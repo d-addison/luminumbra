@@ -9,6 +9,7 @@
 #include "game/CharacterModels.h"
 #include "luminumbra_common/body/BodyProfile.h"
 #include "luminumbra_common/body/BodyState.h"
+#include "luminumbra_common/game/RaceBodies.h"
 
 #include <entt/entt.hpp>
 #include <glm/glm.hpp>
@@ -66,8 +67,10 @@ public:
 
     // True when solid ground or a wall stands close ahead of the body at chest height: one short
     // ray, so call it once a frame at most. Bodies and loose objects do not count.
+    // `probe` is the race's for the posture, from WallProbeOf: lower and longer when crouched.
     [[nodiscard]] static bool WallAhead(const Systems::PhysicsSystem& physics,
-                                        const luminumbra::body::BodyState& state);
+                                        const luminumbra::body::BodyState& state,
+                                        const luminumbra::game::WallProbe& probe = {});
 
     // Once a frame, after the player's own Present: shows the body of the race's player model
     // for the committed body of `player`, or takes it away when the race has none or the player
