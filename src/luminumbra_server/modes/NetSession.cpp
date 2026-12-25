@@ -26,6 +26,10 @@ constexpr auto kTick = std::chrono::nanoseconds(1'000'000'000 / 30);
 constexpr std::size_t kFirstFrameLimit = Net::kMaxSessionJoinRequestBytes;
 // Without a verified tick or an active avatar for this long, a joining process gives up.
 constexpr auto kJoinPatience = std::chrono::seconds(180);
+constexpr auto kJoinPollWait = std::chrono::milliseconds(5);
+// How long a joining player waits for a host that says nothing. A host is silent while one
+// of its ticks runs and while it encodes a checkpoint.
+constexpr auto kHostSilence = std::chrono::seconds(30);
 
 using Trace = std::map<std::uint64_t, std::uint64_t>;
 
@@ -200,6 +204,9 @@ int RunSessionJoin(const ServerCliOptions& options) {
     };
     Net::SessionJoinClientConfig config;
     config.allow_public_plaintext = options.allow_public_plaintext;
+    // The client counts this limit in Poll calls, and this loop polls far more often than
+    // once a tick.
+    config.stall_polls = kHostSilence / kJoinPollWait;
 
     std::shared_ptr<Net::TcpTransport> link;
     auto epochs = nlohmann::json::array();
@@ -265,7 +272,7 @@ int RunSessionJoin(const ServerCliOptions& options) {
                 }
             }
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        std::this_thread::sleep_for(kJoinPollWait);
     }
     const bool written = WriteTrace(options.artifact_path,
                                     {{"role", "join"},
