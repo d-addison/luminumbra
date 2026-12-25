@@ -28,7 +28,7 @@ std::uint32_t Number(const Json& value, std::uint32_t least, std::uint32_t most)
 ContainerBody Body(const Json& part) {
     std::size_t keys = 3;
     for (const char* optional : {"sound", "model"})
-        keys += part.contains(optional) ? 1 : 0;
+        keys += part.contains(optional) ? 1u : 0u;
     Require(part.size() == keys, "invalid part keys");
     const auto& size = part.at("size_mm");
     Require(size.is_array() && size.size() == 3, "size_mm needs three numbers");

@@ -272,7 +272,9 @@ TEST_F(WorldContainersTest, TwoPlayersAtOneChestNeitherDoubleNorLoseAnything) {
     // Both put something into the last free place.
     const auto stone = Shipped()->FindByContainerId("stone")->type;
     const auto root_type = Shipped()->FindByContainerId("wild_root")->type;
-    const auto feet = session->BodyParticipantMotion(SessionBodyKey(2))->position;
+    const auto motion = session->BodyParticipantMotion(SessionBodyKey(2));
+    ASSERT_TRUE(motion.has_value());
+    const auto feet = motion->position;
     ASSERT_NE(session->SpawnGroundObject(root_type, feet, 0, 0), 0u);
     ASSERT_TRUE(session->GiveGroundItem(SessionBodyKey(2),
                                         session->GetGroundObjects().objects().rbegin()->first));

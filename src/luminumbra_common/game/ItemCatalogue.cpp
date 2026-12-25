@@ -195,7 +195,7 @@ bool ItemCatalogue::parse(std::string_view bytes, ItemCatalogue& out, std::strin
                 throw std::invalid_argument("invalid item keys");
             std::size_t keys = 5;
             for (const char* optional : {"render", "sound", "fallback", "food_milli"})
-                keys += entry.contains(optional) ? 1 : 0;
+                keys += entry.contains(optional) ? 1u : 0u;
             if (entry.size() != keys)
                 throw std::invalid_argument("invalid item keys");
             ItemDefinition item;

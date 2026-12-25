@@ -235,7 +235,10 @@ bool GameSession::GiveGroundItem(const body::BodyKey& owner, std::uint64_t objec
 const GroundObject* GameSession::HeldItemOf(const body::BodyKey& owner) const {
     const auto item = std::ranges::find_if(
         m_bodyCustody, [&](const auto& held) { return held.object.parent == owner; });
-    return item == m_bodyCustody.end() || !item->retained ? nullptr : &*item->retained;
+    if (item == m_bodyCustody.end())
+        return nullptr;
+    const auto& retained = item->retained;
+    return retained ? &*retained : nullptr;
 }
 
 void GameSession::ApplySpent(std::uint64_t tick) {
@@ -253,7 +256,8 @@ void GameSession::ApplySpent(std::uint64_t tick) {
         m_bodyCustody.erase(item);
         const auto request =
             std::ranges::find(m_handSpends, spent.owner, &luminumbra::game::CombatSpend::owner);
-        const auto& then = m_handSpendFollowUps[request - m_handSpends.begin()];
+        const auto& then =
+            m_handSpendFollowUps[static_cast<std::size_t>(request - m_handSpends.begin())];
         if (then && spent.item)
             then(*spent.item);
     }

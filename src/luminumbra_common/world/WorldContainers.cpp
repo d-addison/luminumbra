@@ -587,7 +587,11 @@ void WorldContainers::PlaceNearPlayers() {
                 if (!state)
                     return;
                 auto rng = luminumbra::core::DeterministicRng::for_module(
-                    world->get_seed(), "luminumbra", "container_loot", site.site_seed, 0);
+                    static_cast<std::uint64_t>(world->get_seed()),
+                    "luminumbra",
+                    "container_loot",
+                    site.site_seed,
+                    0);
                 std::size_t slot = 0;
                 for (const auto& loot : rule.loot) {
                     const auto count = loot.min + static_cast<std::uint32_t>(
