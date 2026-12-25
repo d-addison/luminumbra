@@ -7379,6 +7379,73 @@ TEST(RhiMigration, UploadRollbackAndQuads) {
 }
 } // namespace
 
+namespace {
+// One allocation of the round-trip scene, compared with the object GL really made.
+void ExpectLedgerEntry(Luminumbra::Rendering::RenderResourceRegistry& registry,
+                       Luminumbra::TestSupport::MigrationCapture& capture,
+                       const auto& entry,
+                       unsigned width,
+                       unsigned height,
+                       const std::string& label) {
+    using namespace Luminumbra::Rendering;
+    using Rhi::StorageFormat;
+    using Rhi::Gl::Resources;
+    using AllocationKind = RenderResourceRegistry::AllocationKind;
+    const auto pixels = static_cast<std::size_t>(width) * height;
+    SCOPED_TRACE(entry.name);
+    const bool is_color = entry.name == "color";
+    EXPECT_EQ(entry.bytes, pixels * (is_color ? 8u : 4u));
+    GLint w = 0, h = 0, format = 0;
+    if (entry.name == "packed") {
+        EXPECT_EQ(entry.kind, AllocationKind::Renderbuffer);
+        EXPECT_EQ(entry.format, StorageFormat::Depth24Stencil8);
+        EXPECT_EQ(entry.gl_id, Resources::depth_name(registry, entry.name));
+        glGetNamedRenderbufferParameteriv(entry.gl_id, GL_RENDERBUFFER_WIDTH, &w);
+        glGetNamedRenderbufferParameteriv(entry.gl_id, GL_RENDERBUFFER_HEIGHT, &h);
+        glGetNamedRenderbufferParameteriv(entry.gl_id, GL_RENDERBUFFER_INTERNAL_FORMAT, &format);
+        EXPECT_EQ(format, GL_DEPTH24_STENCIL8);
+    } else {
+        ASSERT_TRUE(is_color || entry.name == "depth");
+        EXPECT_EQ(entry.kind, AllocationKind::Texture);
+        const auto* desc = registry.owned_texture_desc(entry.name);
+        ASSERT_NE(desc, nullptr);
+        EXPECT_EQ(desc->width, width);
+        EXPECT_EQ(desc->height, height);
+        EXPECT_EQ(entry.format, desc->format);
+        EXPECT_EQ(desc->format, is_color ? StorageFormat::RGBA16F : StorageFormat::Depth32F);
+        const auto id = Resources::sampled_name(
+            registry, registry.texture(entry.name), Rhi::ViewDimension::Image2D);
+        ASSERT_NE(id, 0u);
+        EXPECT_EQ(entry.gl_id, id);
+        glGetTextureLevelParameteriv(id, 0, GL_TEXTURE_WIDTH, &w);
+        glGetTextureLevelParameteriv(id, 0, GL_TEXTURE_HEIGHT, &h);
+        glGetTextureLevelParameteriv(id, 0, GL_TEXTURE_INTERNAL_FORMAT, &format);
+        EXPECT_EQ(format, is_color ? GL_RGBA16F : GL_DEPTH_COMPONENT32F);
+        GLint filter = 0, wrap = 0;
+        glGetTextureParameteriv(id, GL_TEXTURE_MIN_FILTER, &filter);
+        glGetTextureParameteriv(id, GL_TEXTURE_WRAP_T, &wrap);
+        EXPECT_EQ(filter, GL_NEAREST);
+        EXPECT_EQ(wrap, GL_CLAMP_TO_EDGE);
+        std::vector<std::byte> plane(entry.bytes);
+        glGetTextureImage(id,
+                          0,
+                          is_color ? GL_RGBA : GL_DEPTH_COMPONENT,
+                          is_color ? GL_HALF_FLOAT : GL_FLOAT,
+                          static_cast<GLsizei>(plane.size()),
+                          plane.data());
+        capture.plane(label + "_" + entry.name,
+                      width,
+                      height,
+                      is_color ? "RGBA16F" : "Depth32F",
+                      entry.bytes / height,
+                      plane);
+        glBindTextureUnit(is_color ? 0u : 1u, id);
+    }
+    EXPECT_EQ(w, static_cast<GLint>(width));
+    EXPECT_EQ(h, static_cast<GLint>(height));
+}
+} // namespace
+
 TEST(RhiMigration, DescriptorRoundTrip) {
     using namespace Luminumbra::Rendering;
     using Rhi::AttachmentAspect;
@@ -7509,61 +7576,9 @@ void main() {
         EXPECT_EQ(registry.history_storage().targets, 1u);
         const auto output =
             MakeTarget(static_cast<int>(width), static_cast<int>(height), GL_RGBA32F);
-        for (const auto& entry : ledger) {
-            SCOPED_TRACE(entry.name);
-            const bool is_color = entry.name == "color";
-            EXPECT_EQ(entry.bytes, pixels * (is_color ? 8u : 4u));
-            GLint w = 0, h = 0, format = 0;
-            if (entry.name == "packed") {
-                EXPECT_EQ(entry.kind, AllocationKind::Renderbuffer);
-                EXPECT_EQ(entry.format, StorageFormat::Depth24Stencil8);
-                EXPECT_EQ(entry.gl_id, Resources::depth_name(registry, entry.name));
-                glGetNamedRenderbufferParameteriv(entry.gl_id, GL_RENDERBUFFER_WIDTH, &w);
-                glGetNamedRenderbufferParameteriv(entry.gl_id, GL_RENDERBUFFER_HEIGHT, &h);
-                glGetNamedRenderbufferParameteriv(
-                    entry.gl_id, GL_RENDERBUFFER_INTERNAL_FORMAT, &format);
-                EXPECT_EQ(format, GL_DEPTH24_STENCIL8);
-            } else {
-                ASSERT_TRUE(is_color || entry.name == "depth");
-                EXPECT_EQ(entry.kind, AllocationKind::Texture);
-                const auto* desc = registry.owned_texture_desc(entry.name);
-                ASSERT_NE(desc, nullptr);
-                EXPECT_EQ(desc->width, width);
-                EXPECT_EQ(desc->height, height);
-                EXPECT_EQ(entry.format, desc->format);
-                EXPECT_EQ(desc->format,
-                          is_color ? StorageFormat::RGBA16F : StorageFormat::Depth32F);
-                const auto id = Resources::sampled_name(
-                    registry, registry.texture(entry.name), Rhi::ViewDimension::Image2D);
-                ASSERT_NE(id, 0u);
-                EXPECT_EQ(entry.gl_id, id);
-                glGetTextureLevelParameteriv(id, 0, GL_TEXTURE_WIDTH, &w);
-                glGetTextureLevelParameteriv(id, 0, GL_TEXTURE_HEIGHT, &h);
-                glGetTextureLevelParameteriv(id, 0, GL_TEXTURE_INTERNAL_FORMAT, &format);
-                EXPECT_EQ(format, is_color ? GL_RGBA16F : GL_DEPTH_COMPONENT32F);
-                GLint filter = 0, wrap = 0;
-                glGetTextureParameteriv(id, GL_TEXTURE_MIN_FILTER, &filter);
-                glGetTextureParameteriv(id, GL_TEXTURE_WRAP_T, &wrap);
-                EXPECT_EQ(filter, GL_NEAREST);
-                EXPECT_EQ(wrap, GL_CLAMP_TO_EDGE);
-                std::vector<std::byte> plane(entry.bytes);
-                glGetTextureImage(id,
-                                  0,
-                                  is_color ? GL_RGBA : GL_DEPTH_COMPONENT,
-                                  is_color ? GL_HALF_FLOAT : GL_FLOAT,
-                                  static_cast<GLsizei>(plane.size()),
-                                  plane.data());
-                capture.plane(label + "_" + entry.name,
-                              width,
-                              height,
-                              is_color ? "RGBA16F" : "Depth32F",
-                              entry.bytes / height,
-                              plane);
-                glBindTextureUnit(is_color ? 0u : 1u, id);
-            }
-            EXPECT_EQ(w, static_cast<GLint>(width));
-            EXPECT_EQ(h, static_cast<GLint>(height));
-        }
+        for (const auto& entry : ledger)
+            ASSERT_NO_FATAL_FAILURE(
+                ExpectLedgerEntry(registry, capture, entry, width, height, label));
         for (const auto* key : {"scene", "dependent"}) {
             const auto fbo = Resources::target_name(registry, key);
             ASSERT_NE(fbo, 0u);
