@@ -394,6 +394,7 @@ TEST_F(HudKeyboardTest, TheDpadWalksThePlacesOfAChest) {
         view.rows[0] = {.name = "Log", .count = 2, .picture = "item-shape-log", .can_move = true};
         view.pack.resize(12);
         UI::DrawContainer(*page, view);
+        UI::BindContainer(*page, {}); // after the first draw, as the game does
         frame();
         frame();
         ASSERT_EQ(focus(), "chest_0_move");
@@ -405,13 +406,16 @@ TEST_F(HudKeyboardTest, TheDpadWalksThePlacesOfAChest) {
         EXPECT_EQ(focus(), "chest_4_move");
         tap(GLFW_GAMEPAD_BUTTON_DPAD_UP);
         EXPECT_EQ(focus(), "chest_0_move");
-        // Across to the pack beside the chest, without a shoulder button.
-        for (int step = 0; step < 4; ++step)
-            tap(GLFW_GAMEPAD_BUTTON_DPAD_RIGHT);
+        // The page tells pad players that the right bumper changes the side.
+        tap(GLFW_GAMEPAD_BUTTON_RIGHT_BUMPER);
         EXPECT_EQ(focus(), "pack_0_move");
+        tap(GLFW_GAMEPAD_BUTTON_DPAD_RIGHT);
+        EXPECT_EQ(focus(), "pack_1_move");
         tap(GLFW_GAMEPAD_BUTTON_B);
         EXPECT_EQ(app.hud.containerOpen, 0u);
-        EXPECT_TRUE(router.GameplayAllowed());
+        EXPECT_FALSE(SampleDrop(GLFW_RELEASE));
+        EXPECT_TRUE(SampleDrop(GLFW_PRESS));
+        EXPECT_FALSE(SampleDrop(GLFW_RELEASE));
     }
 }
 
