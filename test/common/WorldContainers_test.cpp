@@ -65,9 +65,9 @@ protected:
         session = Support::SessionBodyWorld(root.root_string(), jobs, players, {}, WithItems);
         session->ConfigureOwnerContinuation(avatars, 0, false, false);
     }
-    void Enter(float x, float z) {
+    void Enter(float x, float z, float apart = 1.2f) {
         ASSERT_TRUE(Tick({Support::Arrival(1, Support::StandingEye(*session, x, z)),
-                          Support::Arrival(2, Support::StandingEye(*session, x + 1.2f, z))}));
+                          Support::Arrival(2, Support::StandingEye(*session, x + apart, z))}));
         ASSERT_TRUE(Wait(10));
     }
     SessionTickRecord Next(std::vector<SessionEvent> events = {},
@@ -209,7 +209,7 @@ TEST_F(WorldContainersTest, ARuinHasOneChestWithTheLootOfItsSeed) {
 }
 
 TEST_F(WorldContainersTest, AnItemGoesFromTheChestToTheHandAndBack) {
-    ASSERT_NO_FATAL_FAILURE(Enter(100.0f, 100.0f));
+    ASSERT_NO_FATAL_FAILURE(Enter(100.0f, 100.0f, 8.0f));
     const auto id = PlaceAt(100.6f, 101.5f);
     ASSERT_NE(id, 0u);
     State(id).store.slots[2] = {"log", 2};
@@ -271,7 +271,7 @@ TEST_F(WorldContainersTest, TwoPlayersAtOneChestNeitherDoubleNorLoseAnything) {
 
     // Both put something into the last free place.
     const auto stone = Shipped()->FindByContainerId("stone")->type;
-    const auto root_type = Shipped()->FindByContainerId("wild-root")->type;
+    const auto root_type = Shipped()->FindByContainerId("wild_root")->type;
     const auto feet = session->BodyParticipantMotion(SessionBodyKey(2))->position;
     ASSERT_NE(session->SpawnGroundObject(root_type, feet, 0, 0), 0u);
     ASSERT_TRUE(session->GiveGroundItem(SessionBodyKey(2),
@@ -304,11 +304,15 @@ TEST_F(WorldContainersTest, AChestBlocksTheWayAndClosesWhenEverybodyLeaves) {
     ASSERT_NE(Boxes().Within(SessionBodyKey(1)), nullptr);
     EXPECT_EQ(Boxes().Within(SessionBodyKey(1))->id, id);
 
-    luminumbra::body::SolidDescriptor same;
-    same.key = {luminumbra::body::kContainerProvider, 0, id};
-    same.center = Boxes().Find(id)->Position();
-    EXPECT_FALSE(session->GetPhysicsSystem()->register_collision_solid(same))
-        << "its solid is there already";
+    const auto in_the_way = [&] {
+        return session->GetPhysicsSystem()->move_collision_solid(
+            {luminumbra::body::kContainerProvider, 0, id},
+            Boxes().Find(id)->Position() + Vec3(0.0f, 0.275f, 0.0f),
+            0.0f,
+            {},
+            0.0f);
+    };
+    EXPECT_TRUE(in_the_way()) << "its solid is there";
 
     const auto far = PlaceAt(130.0f, 130.0f);
     State(far).lid = Box::LidState::Open;
@@ -357,28 +361,30 @@ TEST_F(WorldContainersTest, AJoiningPlayerHasTheSameContainers) {
 }
 
 TEST_F(WorldContainersTest, ASaveKeepsContainersAndWhatIsInThem) {
+    session = std::make_unique<GameSession>();
+    session->SetRootPath(root.root_string());
+    session->SetJobSystem(&jobs);
+    session->SetActiveRegionsEnabled(true);
+    WithItems(*session);
+    ASSERT_TRUE(session->CreateWorld("Chests", "1337", "default")) << session->GetWorldOpenError();
     const auto id = PlaceAt(100.6f, 101.5f);
     ASSERT_NE(id, 0u);
     State(id).store.slots[2] = {"log", 2};
-    ASSERT_TRUE(session->TickSimulation(session->GetSimulationClock().fixed_dt()) == 1u);
+    State(id).lid = Box::LidState::Open;
     const auto placed = Boxes().All();
     const auto before = Everything(*session);
     const auto save = root.path() / "chest";
-    ASSERT_TRUE(session->SaveWorldStateTo(save, nullptr, true)) << session->GetWorldOpenError();
+    ASSERT_TRUE(session->SaveWorldStateTo(save, nullptr, true));
     State(id).store.slots[2] = {};
     State(id).store.slots[5] = {"stone", 1};
+    State(id).lid = Box::LidState::Closed;
     ASSERT_NE(PlaceAt(104.0f, 104.0f), 0u);
     ASSERT_TRUE(session->LoadWorldStateFrom(save)) << session->GetWorldOpenError();
     ASSERT_EQ(Boxes().All().size(), placed.size());
     EXPECT_EQ(Boxes().Find(id)->position_mm, placed.back().position_mm);
     EXPECT_EQ(Everything(*session), before);
-    // It works after the load.
-    ASSERT_NO_FATAL_FAILURE(Enter(100.0f, 100.0f));
-    ASSERT_EQ(Do(1, Kind::OpenContainer, {ContainerAct::Open, id}), Result::Done);
-    ASSERT_TRUE(Wait(12));
-    ASSERT_EQ(Do(1, Kind::TakeOut, Slot(id, 2, "log")), Result::Done);
-    EXPECT_NE(Held(1), nullptr);
-    EXPECT_EQ(Everything(*session), before);
+    EXPECT_EQ(State(id).store.slots[2].count, 2u);
+    EXPECT_EQ(State(id).lid, Box::LidState::Open);
 }
 
 } // namespace

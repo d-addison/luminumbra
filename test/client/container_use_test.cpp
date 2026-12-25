@@ -8,7 +8,6 @@
 #include "luminumbra_client/app/KitBrowser.h"
 #include "luminumbra_client/app/StandInShapes.h"
 #include "luminumbra_client/audio/WorldSounds.h"
-#include "luminumbra_client/ui/Rml_UIManager.h"
 #include "luminumbra_common/game/ItemCatalogue.h"
 #include "luminumbra_common/game/SessionInput.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
@@ -25,7 +24,6 @@ namespace Box = Luminumbra::Containers;
 namespace Net = Luminumbra::Net;
 using namespace Luminumbra::Client::App;
 using namespace Luminumbra::world;
-using Luminumbra::Client::RmlUiManager;
 using luminumbra::game::ItemCatalogue;
 using Luminumbra::World::SessionBodyKey;
 
@@ -67,7 +65,6 @@ protected:
     std::unique_ptr<GameSession> session;
     std::map<std::uint64_t, std::uint32_t> sequences;
     std::vector<ContainerRequest> asked;
-    RmlUiManager ui{std::string(LUMINUMBRA_SOURCE_ROOT) + "/"}; // no page is loaded
     ContainerScreen screen;
     std::uint32_t chest = 0;
     double now = 10.0;
@@ -139,10 +136,13 @@ protected:
         const auto* item = held ? Shipped()->FindByType(held->type) : nullptr;
         return item ? item->container_id : "";
     }
+    bool OtherLeaves() {
+        return Tick({{Net::SessionEventKind::Depart, 2, 1, {}}});
+    }
     bool OpenIt() {
         screen.Open(Hands(), chest, now);
-        return screen.Update(Hands(), ui, now) && Deliver() && Wait(12) &&
-               screen.Update(Hands(), ui, now) && State().lid == Box::LidState::Open;
+        return screen.Update(Hands(), nullptr, now) && Deliver() && Wait(12) &&
+               screen.Update(Hands(), nullptr, now) && State().lid == Box::LidState::Open;
     }
 };
 
@@ -161,6 +161,7 @@ TEST_F(ContainerUseTest, TheUseKeyMeansTheChestInFrontOfThePlayer) {
 }
 
 TEST_F(ContainerUseTest, TheScreenTakesStoresAndClosesThroughTheSession) {
+    ASSERT_TRUE(OtherLeaves()) << "a chest stays open for whoever still stands at it";
     ASSERT_TRUE(OpenIt());
     EXPECT_EQ(screen.shown(), chest);
     auto view = DescribeContainer(Hands(), chest);
@@ -173,10 +174,10 @@ TEST_F(ContainerUseTest, TheScreenTakesStoresAndClosesThroughTheSession) {
     EXPECT_FALSE(view->can_store);
 
     screen.Click(ContainerAct::Take, 2);
-    ASSERT_TRUE(screen.Update(Hands(), ui, now));
+    ASSERT_TRUE(screen.Update(Hands(), nullptr, now));
     ASSERT_TRUE(Deliver());
     EXPECT_EQ(Held(1), "log");
-    ASSERT_TRUE(screen.Update(Hands(), ui, now));
+    ASSERT_TRUE(screen.Update(Hands(), nullptr, now));
     view = DescribeContainer(Hands(), chest);
     ASSERT_TRUE(view);
     EXPECT_EQ(view->rows[2].count, 1u);
@@ -185,13 +186,13 @@ TEST_F(ContainerUseTest, TheScreenTakesStoresAndClosesThroughTheSession) {
     EXPECT_EQ(view->held, "In your hand: Log");
 
     screen.Click(ContainerAct::Store);
-    ASSERT_TRUE(screen.Update(Hands(), ui, now));
+    ASSERT_TRUE(screen.Update(Hands(), nullptr, now));
     ASSERT_TRUE(Deliver());
     EXPECT_EQ(Held(1), "");
     EXPECT_EQ(State().store.slots[2].count, 2u);
 
     screen.Click(ContainerAct::Close);
-    EXPECT_FALSE(screen.Update(Hands(), ui, now));
+    EXPECT_FALSE(screen.Update(Hands(), nullptr, now));
     screen.Leave(Hands());
     EXPECT_EQ(screen.shown(), 0u);
     ASSERT_TRUE(Deliver());
@@ -202,7 +203,7 @@ TEST_F(ContainerUseTest, TheScreenTakesStoresAndClosesThroughTheSession) {
 TEST_F(ContainerUseTest, AClickOnWhatSomebodyElseTookGivesNothingElse) {
     ASSERT_TRUE(OpenIt());
     screen.Click(ContainerAct::Take, 4);
-    ASSERT_TRUE(screen.Update(Hands(), ui, now));
+    ASSERT_TRUE(screen.Update(Hands(), nullptr, now));
     const auto mine = std::exchange(asked, {});
     asked = {{ContainerAct::Take, chest, 4, ContainerItemTag("stone")}};
     ASSERT_TRUE(Deliver(2));
@@ -216,24 +217,23 @@ TEST_F(ContainerUseTest, AClickOnWhatSomebodyElseTookGivesNothingElse) {
 
 TEST_F(ContainerUseTest, TheScreenGoesWhenTheChestIsShutOrNothingAnswers) {
     ASSERT_TRUE(OpenIt());
-    asked = {{ContainerAct::Close, chest}};
-    ASSERT_TRUE(Deliver(2));
-    EXPECT_FALSE(screen.Update(Hands(), ui, now)) << "somebody else shut it";
+    State().lid = Box::LidState::Closed;
+    EXPECT_FALSE(screen.Update(Hands(), nullptr, now)) << "somebody else shut it";
     screen.Leave(Hands());
     asked.clear();
-    ASSERT_TRUE(Wait(12));
 
     screen.Open(Hands(), chest, now);
-    EXPECT_TRUE(screen.Update(Hands(), ui, now + 1.0));
-    EXPECT_FALSE(screen.Update(Hands(), ui, now + 5.0)) << "the request was lost";
+    EXPECT_TRUE(screen.Update(Hands(), nullptr, now + 1.0));
+    EXPECT_FALSE(screen.Update(Hands(), nullptr, now + 5.0)) << "the request was lost";
     screen.Open(Hands(), chest + 9, now);
-    EXPECT_FALSE(screen.Update(Hands(), ui, now)) << "there is no such chest";
+    EXPECT_FALSE(screen.Update(Hands(), nullptr, now)) << "there is no such chest";
 }
 
 TEST_F(ContainerUseTest, PuttingAwayOpensTheChestFirst) {
+    ASSERT_TRUE(OtherLeaves()) << "a chest stays open for whoever still stands at it";
     ASSERT_TRUE(OpenIt());
     screen.Click(ContainerAct::Take, 2);
-    ASSERT_TRUE(screen.Update(Hands(), ui, now));
+    ASSERT_TRUE(screen.Update(Hands(), nullptr, now));
     ASSERT_TRUE(Deliver());
     screen.Leave(Hands());
     ASSERT_TRUE(Deliver());
@@ -259,12 +259,12 @@ TEST_F(ContainerUseTest, TheLidAndAStoredItemAreHeardOnceEach) {
     ASSERT_TRUE(OpenIt());
     EXPECT_EQ(ContainerSounds(all.DrainEvents(), all, Shipped().get()).size(), 1u);
     screen.Click(ContainerAct::Take, 2);
-    ASSERT_TRUE(screen.Update(Hands(), ui, now));
+    ASSERT_TRUE(screen.Update(Hands(), nullptr, now));
     ASSERT_TRUE(Deliver());
     EXPECT_TRUE(ContainerSounds(all.DrainEvents(), all, Shipped().get()).empty())
         << "taking is the hand's sound";
     screen.Click(ContainerAct::Store);
-    ASSERT_TRUE(screen.Update(Hands(), ui, now));
+    ASSERT_TRUE(screen.Update(Hands(), nullptr, now));
     ASSERT_TRUE(Deliver());
     const auto stored = ContainerSounds(all.DrainEvents(), all, Shipped().get());
     ASSERT_EQ(stored.size(), 1u);

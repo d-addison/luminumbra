@@ -1736,7 +1736,7 @@ static void RunContainerScreen(ClientAppContext& app,
         screen.Continue(hands, now);
         return;
     }
-    if (app.hud.containerOpen != 0 && !screen.Update(hands, ui, now))
+    if (app.hud.containerOpen != 0 && !screen.Update(hands, &ui, now))
         Luminumbra::Client::App::SetContainerOpen(window, 0);
     if (app.hud.containerOpen == 0)
         screen.Leave(hands);

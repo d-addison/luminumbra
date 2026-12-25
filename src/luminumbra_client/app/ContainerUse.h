@@ -72,9 +72,9 @@ public:
 
     // Asks for the lid. The page is then shown until Update returns false.
     void Open(const ContainerHands& hands, std::uint32_t id, double now);
-    // Carries out what was clicked and redraws. False when the page has to go: closed by the
-    // player, out of reach, or shut by somebody else.
-    [[nodiscard]] bool Update(const ContainerHands& hands, RmlUiManager& ui, double now);
+    // Carries out what was clicked and redraws the page, if there is one. False when the page has
+    // to go: closed by the player, out of reach, or shut by somebody else.
+    [[nodiscard]] bool Update(const ContainerHands& hands, RmlUiManager* ui, double now);
     // The page went away. Shuts the lid, if there is still something to shut.
     void Leave(const ContainerHands& hands);
     // The held item into the container in reach, whose lid opens first when it is shut.

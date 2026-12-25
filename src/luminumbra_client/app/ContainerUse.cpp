@@ -233,7 +233,7 @@ void ContainerScreen::Open(const ContainerHands& hands, std::uint32_t id, double
     hands.send({ContainerAct::Open, id});
 }
 
-bool ContainerScreen::Update(const ContainerHands& hands, RmlUiManager& ui, double now) {
+bool ContainerScreen::Update(const ContainerHands& hands, RmlUiManager* ui, double now) {
     const auto view = DescribeContainer(hands, m_id);
     if (!view)
         return false;
@@ -249,7 +249,7 @@ bool ContainerScreen::Update(const ContainerHands& hands, RmlUiManager& ui, doub
         hands.send({click.act, m_id, click.slot, click.item});
     }
     // The page can load some frames after it was asked for.
-    auto* rows = ui.HostedElement("container_slots");
+    auto* rows = ui ? ui->HostedElement("container_slots") : nullptr;
     if (auto* page = rows ? rows->GetOwnerDocument() : nullptr;
         page && (*view != m_view || !rows->HasAttribute("data-drawn"))) {
         UI::DrawContainer(*page, *view);
