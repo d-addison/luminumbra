@@ -115,7 +115,7 @@
       "lake_frequency": 0.0009,
       "lake_threshold": 0.52,
       "lake_depth": 5.0,
-      "lake_max_carve": 16.0,
+      "lake_max_carve": 22.0,
       "lake_bank_offset": 2.0,
       "cliffs_enabled": true,
       "cliff_frequency": 0.0011,

@@ -29,7 +29,7 @@ struct Hill {
 
 // Noise from cones, over ground from any function.
 template<typename Ground>
-LakeField Field(std::vector<Hill> hills, Ground ground, const LakeField* warm = nullptr) {
+LakeField Field(const std::vector<Hill>& hills, Ground ground, const LakeField* warm = nullptr) {
     return LakeField(
         {.depth_m = 6.0f, .max_carve_m = 30.0f, .threshold = 0.5f, .floor_level_m = 0.0f},
         [hills](std::span<const float> xs, std::span<const float> zs, std::span<float> out) {
@@ -299,7 +299,8 @@ TEST(LakeField, StreamingComputesTheLakesAroundThePlayerInJobs) {
     jobs.shutdown();
 }
 
-INSTANTIATE_TEST_SUITE_P(Presets, ShippedLakes, testing::ValuesIn(Presets()), [](const auto& info) {
-    return info.param.stem().string();
-});
+INSTANTIATE_TEST_SUITE_P(Presets,
+                         ShippedLakes,
+                         testing::ValuesIn(Presets()),
+                         [](const auto& preset) { return preset.param.stem().string(); });
 } // namespace

@@ -15,15 +15,15 @@
       "preset": "default",
       "preset_revision": 9,
       "preset_identity": "f204372e7e97450d",
-      "content_identity": "6842380690415991833",
+      "content_identity": "5452236667030591454",
       "content_identity_placeholder": false,
       "seed": 424242,
       "inputs": {
         "worlds/atlas/presets/default.json": "cdc913de60806030580c5df9104ba7d75e6fa4dfde240254a1265381d7696958",
-        "data/common/atlas_biomes.json": "8a828ba71e8d0b725da0b2ebd128f4869549ba155889b9ac8cb2fc8b85fa9347"
+        "data/common/atlas_biomes.json": "a00266ba30be0cbcd7934c7de3721fe1018d76c7fe30236b42fad3a323406d44"
       },
       "script": "tools/perf/fixtures/surface-flight.traversal",
-      "script_sha256": "a65bd935d83b363db40c57b5cf5bb34f48538446788912c816e758c4889b81c6",
+      "script_sha256": "e377c625e05f7f08fcd421eee33238112af982902a66053cf1738351b5fd9594",
       "pose": {
         "x": 8,
         "y": 80,
@@ -39,15 +39,15 @@
       "preset": "mountains",
       "preset_revision": 9,
       "preset_identity": "ce1316097c816f1c",
-      "content_identity": "8802216637839332883",
+      "content_identity": "17900025439910882392",
       "content_identity_placeholder": false,
       "seed": 424242,
       "inputs": {
         "worlds/atlas/presets/mountains.json": "5dcc814a71c2662adc9382068a627fb9005a3620ec2d2dc3135aa879a90d0511",
-        "data/common/atlas_biomes.json": "8a828ba71e8d0b725da0b2ebd128f4869549ba155889b9ac8cb2fc8b85fa9347"
+        "data/common/atlas_biomes.json": "a00266ba30be0cbcd7934c7de3721fe1018d76c7fe30236b42fad3a323406d44"
       },
       "script": "tools/perf/fixtures/far-mountains.traversal",
-      "script_sha256": "b6e3dda46bdeb127fd11e8ecc1cddaa3841b6ae42f8d1b033e5f3bed47509570",
+      "script_sha256": "05c3a26d21e294a8938981722fc77519b361a8462172899fe4fab9f4e96858b6",
       "pose": {
         "x": 8,
         "y": 260,
@@ -63,15 +63,15 @@
       "preset": "cave_dense",
       "preset_revision": 9,
       "preset_identity": "dd8b34e77fc8ee3d",
-      "content_identity": "14769766832214642539",
+      "content_identity": "503548156755067428",
       "content_identity_placeholder": false,
       "seed": 424242,
       "inputs": {
         "worlds/atlas/presets/cave_dense.json": "d2c34d30140da14b0c6a3883f71f849f1915d9e34c80ac7a23d4fdaacfa24655",
-        "data/common/atlas_biomes.json": "8a828ba71e8d0b725da0b2ebd128f4869549ba155889b9ac8cb2fc8b85fa9347"
+        "data/common/atlas_biomes.json": "a00266ba30be0cbcd7934c7de3721fe1018d76c7fe30236b42fad3a323406d44"
       },
       "script": "tools/perf/fixtures/far-cave-dense.traversal",
-      "script_sha256": "fcdf856de9cb8f0a5f0c0b0f3abb728298e2958d9bd4d4279f029b32a6e76bac",
+      "script_sha256": "d2ea9b374a1c804a4d9fb2c65bbe9d18ea0455a9887fb80ba55168536e4884f8",
       "pose": {
         "x": 8,
         "y": 260,
@@ -87,15 +87,15 @@
       "preset": "default",
       "preset_revision": 9,
       "preset_identity": "f204372e7e97450d",
-      "content_identity": "6842380690415991833",
+      "content_identity": "5452236667030591454",
       "content_identity_placeholder": false,
       "seed": 424242,
       "inputs": {
         "worlds/atlas/presets/default.json": "cdc913de60806030580c5df9104ba7d75e6fa4dfde240254a1265381d7696958",
-        "data/common/atlas_biomes.json": "8a828ba71e8d0b725da0b2ebd128f4869549ba155889b9ac8cb2fc8b85fa9347"
+        "data/common/atlas_biomes.json": "a00266ba30be0cbcd7934c7de3721fe1018d76c7fe30236b42fad3a323406d44"
       },
       "script": "tools/perf/fixtures/far-edited.traversal",
-      "script_sha256": "b03f7c9ea144f7cc5d3e1ed29aae2b05f2e516486072364c61c0b2ee5c0e0151",
+      "script_sha256": "bf865344244633cc059936be5176bdedddc03ce34bd495b9ccb2d1b115037492",
       "pose": {
         "x": -23,
         "y": 120,

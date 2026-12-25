@@ -3576,8 +3576,21 @@ TEST(WaterSeedInputs, GeneratedRiverDepthIsNonnegativeAndBoundedByCarvedBank) {
     params.height_offset = 200.0f;
     params.lakes_enabled = true;
     params.lake_threshold = -2.0f;
+    // A lake stands below the lowest ground on its shore, here a river bed. On level ground that
+    // is the bank offset alone.
+    SHIELD_WorldSystem river_lake(nullptr, nullptr, params, 777);
+    EXPECT_LT(river_lake.WaterLevelAt(0.5f, 0.5f), params.height_offset - params.lake_bank_offset);
+    EXPECT_GT(river_lake.WaterLevelAt(0.5f, 0.5f), SEA_LEVEL);
+    params.rivers_enabled = false;
     SHIELD_WorldSystem lake(nullptr, nullptr, params, 777);
-    EXPECT_EQ(lake.WaterLevelAt(0.5f, 0.5f), params.height_offset - params.lake_bank_offset);
+    int wet = 0;
+    for (float z = 0.5f; z < 1024.0f; z += 32.0f)
+        for (float x = 0.5f; x < 1024.0f; x += 32.0f)
+            if (const float level = lake.WaterLevelAt(x, z); level > SEA_LEVEL) {
+                ++wet;
+                EXPECT_EQ(level, params.height_offset - params.lake_bank_offset);
+            }
+    EXPECT_GT(wet, 0);
 }
 
 TEST(WaterSeedInputs, CanonicalSeedBatchMatchesScalarDepthBitsWithRiversAndHydro) {

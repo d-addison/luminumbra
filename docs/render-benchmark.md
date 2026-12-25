@@ -582,7 +582,7 @@ seed 424242
 preset default
 preset_revision 9
 preset_identity f204372e7e97450d
-content_identity 6842380690415991833
+content_identity 5452236667030591454
 expected_ticks 1800
 cold_cache true
 points 3

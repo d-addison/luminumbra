@@ -1,8 +1,8 @@
 #include "VisitActions.h"
 
+#include "ItemInSight.h"
 #include "luminumbra_common/foliage/SpeciesId.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
-#include "session/ItemInSight.h"
 
 #include <algorithm>
 #include <cmath>

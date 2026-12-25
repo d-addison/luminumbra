@@ -25,5 +25,5 @@ Schema 8 added complete activation and material sampling. Schema 9 introduced
 climate terrain in sampling revision 3. Atlas default selects sampling revision
 4 for roof clearance at carved openings. The traversal uses preset checksum
 `f204372e7e97450d` from the frozen-preset test oracle and content identity
-`6842380690415991833` from `ComputeTerrainParamsHash` at seed 424242.
+`5452236667030591454` from `ComputeTerrainParamsHash` at seed 424242.
 Earlier measurements describe earlier terrain.
