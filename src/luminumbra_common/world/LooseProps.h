@@ -66,6 +66,8 @@ struct PropWalker {
     glm::dvec3 feet{0.0};
     glm::dvec3 velocity{0.0};
     glm::dvec3 forward{0.0, 0.0, 1.0}; // level, unit length
+    double radius = 0.3;               // of the body, in metres
+    double height = 1.7;
 };
 struct PropBox {
     std::uint64_t id = 0;
