@@ -743,6 +743,7 @@ add_executable(runtime_join_test
     common/SessionBodies_test.cpp
     common/SessionJoinProtocol_test.cpp
     common/SessionJoin_test.cpp
+    common/WorldContainers_test.cpp
     common/SessionJoinWorld_test.cpp
     common/SessionLink_test.cpp
     common/SessionProof_test.cpp
@@ -4169,6 +4170,20 @@ target_compile_definitions(hearth_look_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CM
 target_link_libraries(hearth_look_test PRIVATE gtest_main luminumbra_client)
 luminumbra_configure_first_party_target(hearth_look_test)
 
+# A chest's prompt, screen, sounds and look, and the plain shapes of items.
+add_executable(container_use_test client/container_use_test.cpp)
+target_include_directories(container_use_test PRIVATE ../src ../src/luminumbra_client)
+target_compile_definitions(container_use_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_link_libraries(container_use_test PRIVATE
+    gtest_main
+    luminumbra_client
+    luminumbra_session_world
+    server_world_test_support
+    luminumbra_common
+    luminumbra_save_fixture_support
+)
+luminumbra_configure_first_party_target(container_use_test)
+
 add_executable(loose_prop_test
     client/loose_prop_test.cpp
     ../src/luminumbra_client/app/PropUse.cpp)
@@ -4570,6 +4585,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     hearths_test
     body_needs_test
     hearth_use_test
+    container_use_test
     hearth_look_test
     plant_use_test
     trace_stamps_test

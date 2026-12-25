@@ -138,6 +138,7 @@ class RegionConsumerGate;
 struct Hearth;
 class LooseProps;
 class BodyNeedsModule;
+class WorldContainers;
 enum class SessionActionResult : std::uint8_t;
 class ThrownItems;
 
@@ -1162,6 +1163,11 @@ public:
     [[nodiscard]] SessionActionResult EatItem(const body::BodyKey& owner, std::uint32_t type);
     // Done when the body could eat an item of this type now.
     [[nodiscard]] SessionActionResult MayEat(const body::BodyKey& owner, std::uint32_t type) const;
+    // Puts an item that lies on the ground into a free hand in this tick's body step,
+    // from any distance. The same rules as for SpendHeldItem. The item keeps lying
+    // where it is when the hand cannot take it.
+    bool GiveGroundItem(const body::BodyKey& owner, std::uint64_t object);
+    [[nodiscard]] const GroundObject* HeldItemOf(const body::BodyKey& owner) const;
     // Gives a new body the item its player held in the save. Call it before the body
     // joins. False leaves the state unchanged.
     bool RestoreHeldItem(const luminumbra::game::BipedPolicy& policy, body::BodyState& state);
@@ -1279,9 +1285,7 @@ public:
                                            std::shared_ptr<const World::PropCatalog> prop_kinds);
     // What the things of this world weigh, sound like and are good for. Set it before a world
     // opens, the same in every world of a session. Without it nothing gives items.
-    void SetItems(std::shared_ptr<const luminumbra::game::ItemCatalogue> items) {
-        m_items = std::move(items);
-    }
+    void SetItems(std::shared_ptr<const luminumbra::game::ItemCatalogue> items);
     [[nodiscard]] const luminumbra::game::ItemCatalogue* Items() const {
         return m_items.get();
     }
@@ -1293,6 +1297,8 @@ public:
     [[nodiscard]] LooseProps* Props() const;
     // Warmth, wetness and food of everybody, and the rule of this world for them.
     [[nodiscard]] const BodyNeedsModule* Needs() const;
+    // The containers that stand in the world. Null without the play modules.
+    [[nodiscard]] WorldContainers* PlacedContainers() const;
     // Between ticks: places a burning hearth. Its logs fill the bed first and the rest stay
     // beside it. A refusal gives the reason and changes nothing.
     [[nodiscard]] bool PlaceLitHearth(const glm::vec3& position,
@@ -1616,6 +1622,7 @@ private:
     // The requests of this tick, and what follows each of them.
     std::vector<luminumbra::game::CombatSpend> m_handSpends;
     std::vector<SpentItem> m_handSpendFollowUps;
+    std::vector<luminumbra::game::CombatGift> m_handGifts;
     std::vector<CombatEvents> m_combatLog;
     std::uint64_t m_combatSerial = 0;
     [[nodiscard]] std::vector<luminumbra::game::CombatTarget> CombatTargets() const;

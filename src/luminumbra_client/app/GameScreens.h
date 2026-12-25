@@ -179,6 +179,7 @@ inline bool RegisterGameScreens(UI::ScreenRegistry& registry) {
     add("world_creation.rml", "Create world", "world_name", "main_menu.rml");
     add("play_together.rml", "Play together", "back_btn", "main_menu.rml", {"together_status"});
     add("pause.rml", "Pause", "resume_btn", "");
+    add("container.rml", "Container", "container_close", "", {"container_slots"});
     std::vector<std::string> settings_elements{"perf_hud_toggle",
                                                "open_developer_console",
                                                "developer_help_btn",

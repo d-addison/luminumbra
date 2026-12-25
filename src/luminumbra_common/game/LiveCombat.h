@@ -69,6 +69,13 @@ struct CombatSpend {
     body::BodyKey object;
 };
 
+// An item on the ground that goes into a free hand in this step, without a reach: out
+// of a chest, say. It stays on the ground for a hand that is not free.
+struct CombatGift {
+    body::BodyKey owner;
+    std::uint64_t object = 0;
+};
+
 // What the arms may read from the world during one tick. Nothing here is
 // written: the host applies the report after the step was published.
 struct CombatWorld {
@@ -79,6 +86,7 @@ struct CombatWorld {
     std::span<const std::uint64_t> carriers;
     // Skipped for a body that no longer holds that very item.
     std::span<const CombatSpend> spenders;
+    std::span<const CombatGift> gifts;
 };
 
 struct CombatTake {
@@ -177,6 +185,7 @@ private:
     [[nodiscard]] body::LegalityVerdict Handle(Fighter& fighter, const body::BodyEdge& edge);
     void Release(Fighter& fighter, const body::BodyState& state, body::SweepShapeSet& shapes);
     void Spend(Fighter& fighter, body::SweepShapeSet& shapes);
+    void Receive(Fighter& fighter);
     void Trace(Fighter& fighter, std::vector<body::RoleContact>& hits) const;
     void Resolve(std::span<const body::RoleContact> group);
 

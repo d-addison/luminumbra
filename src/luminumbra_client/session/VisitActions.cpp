@@ -40,6 +40,10 @@ const char* Refusal(Kind kind, Result result) {
         case Result::NothingThere:
             if (kind == Kind::PickUp)
                 return "There is nothing to pick up.";
+            if (kind == Kind::TakeOut)
+                return "Somebody took it.";
+            if (kind == Kind::OpenContainer || kind == Kind::CloseContainer || kind == Kind::PutIn)
+                return "It is gone.";
             return "No plant is within reach.";
         case Result::HandsFull:
             return "You cannot carry more.";
@@ -57,6 +61,12 @@ const char* Refusal(Kind kind, Result result) {
             return "That is too heavy to move.";
         case Result::Taken:
             return "Somebody else has it.";
+        case Result::NotOpen:
+            return "It is not open.";
+        case Result::NoRoom:
+            return "There is no room for it.";
+        case Result::NotAccepted:
+            return "That does not go in there.";
         case Result::Unsupported:
             return "This world does not allow that.";
     }
@@ -103,8 +113,12 @@ std::optional<VisitRequest> AimVisitAction(Kind kind,
         case Kind::Eat: // from the own hand
             break;
         case Kind::Strike:
-            return std::nullopt; // the body swings
-        case Kind::TendFire:     // VisitClient::TendFire knows the hearth
+            return std::nullopt;  // the body swings
+        case Kind::TendFire:      // VisitClient::TendFire knows the hearth
+        case Kind::OpenContainer: // VisitClient::UseContainer knows the container
+        case Kind::CloseContainer:
+        case Kind::TakeOut:
+        case Kind::PutIn:
             return std::nullopt;
         case Kind::Equip: {
             const std::size_t count = hands ? hands->items.size() : 0;

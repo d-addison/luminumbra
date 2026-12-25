@@ -142,6 +142,8 @@ body#main_menu {
 .list-container { max-height: 41vh; min-height: 150dp; overflow-y: auto; margin-bottom: 20dp; }
 .together-row { display: flex; align-items: center; margin: 6dp 10dp 6dp 0; }
 .together-text { flex: 1; }
+.container-count { width: 60dp; }
+.container-empty .together-text { color: $muted; }
 #together_status { margin-bottom: 14dp; }
 #together_activity { color: $accent; }
 #play_together h2 { margin: 12dp 0 6dp; }

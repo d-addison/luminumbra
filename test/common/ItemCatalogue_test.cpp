@@ -2,6 +2,7 @@
 #include "luminumbra_common/containers/ContainerPersistence.h"
 #include "luminumbra_common/core/FilesystemPath.h"
 #include "luminumbra_common/game/ItemCatalogue.h"
+#include "luminumbra_common/game/ItemContainers.h"
 #include "luminumbra_common/persistence/SavedInputLimits.h"
 #include <cstddef>
 #include <filesystem>
@@ -19,6 +20,7 @@
 namespace {
 namespace C = Luminumbra::Containers;
 using luminumbra::game::ItemCatalogue;
+using luminumbra::game::ItemContainers;
 using luminumbra::game::ItemTypeId;
 using luminumbra::game::PinnedKitParts;
 using Json = nlohmann::json;
@@ -585,4 +587,38 @@ TEST(ItemCatalogueTest, LoaderRefusesAbsentNonregularAndMalformedContentTransact
     ASSERT_NE(seed, nullptr);
     EXPECT_EQ(seed->type, 516719959u);
 }
+
+TEST(ItemContainersTest, TheShippedContainersReadAndEveryBreakIsRefused) {
+    std::string error;
+    const auto root = Luminumbra::Filesystem::PathFromUtf8(LUMINUMBRA_SOURCE_ROOT);
+    const auto items = ItemCatalogue::Installed(root, error);
+    ASSERT_NE(items, nullptr) << error;
+    ASSERT_NE(items->Containers(), nullptr);
+    EXPECT_TRUE(items->Containers()->bodies.contains("ruin_chest"));
+    EXPECT_FALSE(items->Containers()->places.empty());
+
+    std::ifstream input(root / ItemContainers::kRelativePath, std::ios::binary);
+    const auto shipped = Json::parse(input);
+    ItemContainers read;
+    ASSERT_TRUE(ItemContainers::parse(shipped.dump(), *items, read, error)) << error;
+    const auto places = read.places.size();
+    const auto refused = [&](const auto& change) {
+        auto broken = shipped;
+        change(broken);
+        error.clear();
+        EXPECT_FALSE(ItemContainers::parse(broken.dump(), *items, read, error)) << broken.dump();
+        EXPECT_FALSE(error.empty());
+        EXPECT_EQ(read.places.size(), places) << "unchanged";
+    };
+    refused([](Json& data) { data["schema"] = "luminumbra.game.containers.v2"; });
+    refused([](Json& data) { data["surprise"] = 1; });
+    refused([](Json& data) { data["places"][0]["container"] = "no_such_chest"; });
+    refused([](Json& data) {
+        data["parts"][0]["container"]["slots"] = ItemContainers::kMaxSlots + 1; // the page's rows
+    });
+    refused([](Json& data) { data["places"][0]["loot"][0]["item"] = "no-such-item"; });
+    refused([](Json& data) { data["places"][0]["loot"][0]["max"] = 100000; });
+    refused([](Json& data) { data["places"][0]["loot"][0]["min"] = 9; });
+}
+
 } // namespace

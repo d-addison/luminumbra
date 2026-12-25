@@ -147,7 +147,7 @@ TEST(SessionActionCodecTest, OnlyExactAndSaneActionsAreRead) {
     EXPECT_FALSE(DecodeSessionAction(longer, read));
     for (const auto& bad : {SessionAction{0, Kind::Dig, {}, 0},
                             SessionAction{1, Kind{}, {}, 0},
-                            SessionAction{1, Kind{12}, {}, 0},
+                            SessionAction{1, Kind{17}, {}, 0},
                             SessionAction{1, Kind::Dig, {32'000'001, 0, 0}, 0},
                             SessionAction{1, Kind::Dig, {0, INT32_MIN, 0}, 0}}) {
         EXPECT_FALSE(DecodeSessionAction(EncodeSessionAction(bad), read));
@@ -466,6 +466,21 @@ TEST_F(SessionActionsTest, APlayerThatLeavesPutsItsItemsDown) {
     ASSERT_NE(session->GetGroundObjects().find(id), nullptr);
 }
 
+// The numbers are sent and saved, so each deed keeps its own.
+TEST(SessionActionKinds, EveryNumberFromDiggingToPuttingInIsKnown) {
+    EXPECT_FALSE(world::KnownSessionAction(0));
+    for (std::uint8_t kind = 1; kind <= 16; ++kind)
+        EXPECT_TRUE(world::KnownSessionAction(kind)) << int{kind};
+    EXPECT_FALSE(world::KnownSessionAction(17));
+    EXPECT_EQ(static_cast<int>(Kind::TendFire), 11);
+    EXPECT_EQ(static_cast<int>(Kind::Eat), 12);
+    EXPECT_EQ(static_cast<int>(Kind::OpenContainer), 13);
+    EXPECT_EQ(static_cast<int>(Kind::PutIn), 16);
+    EXPECT_EQ(static_cast<int>(world::SessionActionResult::NotFood), 13);
+    EXPECT_EQ(static_cast<int>(world::SessionActionResult::NotOpen), 14);
+    EXPECT_EQ(static_cast<int>(world::SessionActionResult::NotHungry), 17);
+}
+
 // A swing is body input, see test/common/LiveCombat_test.cpp. The old request must not push too.
 TEST_F(SessionActionsTest, TheOldStrikeDoesNothing) {
     const auto body = [&] {
@@ -573,8 +588,8 @@ TEST_F(SessionActionsTest, HandsAreHashedAndDamagedHandsAreRefused) {
     EXPECT_FALSE(hands.Restore(damaged(0, static_cast<char>(good[0] + 1)))) << "species";
     EXPECT_FALSE(hands.Restore(damaged(8, 127))) << "count";
     EXPECT_FALSE(hands.Restore(damaged(kSecond, 1))) << "the same player twice";
-    EXPECT_FALSE(hands.Restore(damaged(kFirst + 12, 12))) << "kind";
-    EXPECT_FALSE(hands.Restore(damaged(kFirst + 13, 13))) << "result";
+    EXPECT_FALSE(hands.Restore(damaged(kFirst + 12, 17))) << "kind";
+    EXPECT_FALSE(hands.Restore(damaged(kFirst + 13, 18))) << "result";
     EXPECT_FALSE(hands.Restore(damaged(kFirst + 26, 4))) << "hand";
     EXPECT_FALSE(hands.Restore(damaged(kFirst + 28, 2))) << "item flag";
     EXPECT_FALSE(hands.Restore(damaged(kFirst + 28, 0))) << "an item in an empty place";
@@ -588,6 +603,47 @@ TEST_F(SessionActionsTest, HandsAreHashedAndDamagedHandsAreRefused) {
     again.clear();
     hands.Capture(again);
     EXPECT_EQ(again, good) << "a refused state changes nothing";
+}
+
+class HarvestedItemsTest : public SessionActionsTest {
+protected:
+    void BeforeOpen(GameSession& world) override {
+        std::string error;
+        items = luminumbra::game::ItemCatalogue::Installed(
+            Luminumbra::Filesystem::PathFromUtf8(LUMINUMBRA_SOURCE_ROOT), error);
+        if (!items)
+            throw std::runtime_error(error);
+        world.SetItems(items);
+        SessionActionsTest::BeforeOpen(world);
+    }
+    std::size_t Lying(const char* name) const {
+        const auto* item = items->FindByName(name);
+        std::size_t count = 0;
+        for (const auto& [id, object] : session->GetGroundObjects().objects())
+            count += item && object.type == item->type ? 1u : 0u;
+        return count;
+    }
+    std::shared_ptr<const luminumbra::game::ItemCatalogue> items;
+};
+
+TEST_F(HarvestedItemsTest, AHarvestLaysOneThingOnTheGround) {
+    const auto wheat = luminumbra::foliage::SpeciesId16("test_wheat");
+    const auto& world = *session->GetWorldSystem();
+    const auto clearing = luminumbra::foliage::WildTreeClearing(world);
+    std::optional<Vec3> at;
+    for (const float z : {103.0f, 97.0f, 102.0f, 98.0f})
+        for (const float x : {100.0f, 101.0f, 102.0f})
+            if (!at && !luminumbra::foliage::WildTreeInReach(world, clearing, Ground(x, z)))
+                at = Ground(x, z);
+    ASSERT_TRUE(at);
+    ASSERT_EQ(Do(1, Kind::Plant, *at, wheat), Result::Done);
+    EXPECT_EQ(Do(1, Kind::Harvest, *at), Result::NotRipe);
+    EXPECT_EQ(Lying("garden-greens"), 0u) << "nothing before it is ripe";
+    Ripen();
+    ASSERT_EQ(Do(1, Kind::Harvest, *at), Result::Done);
+    EXPECT_EQ(Lying("garden-greens"), 1u);
+    EXPECT_NE(Do(2, Kind::Harvest, *at), Result::Done);
+    EXPECT_EQ(Lying("garden-greens"), 1u) << "a second harvest gives nothing";
 }
 
 TEST_F(SessionActionsTest, AWildTreeIsTendedLikeAPlantAndKeepsStanding) {

@@ -73,6 +73,8 @@ void menu_scroll_callback(GLFWwindow* window, double xoffset, double yoffset);
 void GLFWErrorCallback(int error, const char* description);
 void SetGameState(GLFWwindow* window, GameStateManager& gameStateManager, GameState newState);
 void SetGamePaused(GLFWwindow* window, bool paused);
+// Shows the screen of a container, or the game again for 0. The world does not stop.
+void SetContainerOpen(GLFWwindow* window, std::uint32_t container);
 // Enters the free camera from the current view, or leaves it and restores that view.
 // Entering is refused outside a world and while paused.
 void SetFreeCamera(GLFWwindow* window, bool active);

@@ -140,7 +140,8 @@ TEST(Shell, SettingsSchemaAndRoutes) {
         ids.push_back(def.id);
     std::ranges::sort(ids);
     ASSERT_EQ(ids,
-              (std::vector<std::string>{"hud.rml",
+              (std::vector<std::string>{"container.rml",
+                                        "hud.rml",
                                         "hud_layout.rml",
                                         "main_menu.rml",
                                         "pause.rml",
@@ -160,7 +161,8 @@ TEST(Shell, SettingsSchemaAndRoutes) {
         if (!def.back.empty()) {
             EXPECT_NE(registry.Find(def.back), nullptr);
         } else {
-            EXPECT_TRUE(def.id == "main_menu.rml" || def.id == "hud.rml" || def.id == "pause.rml");
+            EXPECT_TRUE(def.id == "main_menu.rml" || def.id == "hud.rml" || def.id == "pause.rml" ||
+                        def.id == "container.rml");
         }
     }
     CheckSchema(registry.Find("settings.rml")->parameters);

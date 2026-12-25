@@ -445,7 +445,8 @@ TEST_F(BodyDeviceParity, EveryBodyActionIsReachable) {
         SCOPED_TRACE(kInputActionDefs[i].name);
         EXPECT_EQ(reserved.count(kInputActionDefs[i].default_key), 0u);
         for (std::size_t j = 0; j < kInputActionCount; ++j) {
-            if (j != i) {
+            // Several actions have no key until the player picks one.
+            if (j != i && kInputActionDefs[i].default_key != GLFW_KEY_UNKNOWN) {
                 EXPECT_NE(kInputActionDefs[i].default_key, kInputActionDefs[j].default_key)
                     << "shares a key with " << kInputActionDefs[j].name;
             }

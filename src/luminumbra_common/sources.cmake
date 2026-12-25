@@ -272,6 +272,8 @@ set(COMMON_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/ai/CreatureTierTransfer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/ComposedPackage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/ItemCatalogue.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/HarvestItems.cpp
+    game/ItemContainers.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/BodyItemProfile.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/BipedRoster.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/BodyEffects.cpp
@@ -293,6 +295,7 @@ set(COMMON_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/world/GameSessionCombat.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/GameSessionPlay.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/Hearths.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/WorldContainers.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/LooseProps.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/LoosePropsStep.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/BodyNeeds.cpp

@@ -799,7 +799,9 @@ void RmlUiManager::BindEventListeners(Rml::ElementDocument* document) {
             UI::ButtonEvent payload{m_activeDocument,
                                     element->GetId(),
                                     element->GetAttribute<Rml::String>("data-value", "")};
-            AddClickSoundListener(element, [this, action, payload](Rml::Event&) {
+            AddClickSoundListener(element, [this, action, payload](Rml::Event& event) {
+                if (event.GetCurrentElement()->HasAttribute("disabled"))
+                    return;
                 m_actions.Dispatch(UI::ActionKey<UI::ButtonCallback>{action}, payload);
             });
             continue;

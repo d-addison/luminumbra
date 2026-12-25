@@ -2372,6 +2372,70 @@
       }
     },
     {
+      "id": "U13",
+      "origin": "added",
+      "parents": [
+        "U01"
+      ],
+      "family": "ui",
+      "name": "Container",
+      "priority": "P2",
+      "visual_goal": "Make what is in a chest, what the hand holds and why something cannot be taken or stored clear.",
+      "fixture": {
+        "status": "source_fixture",
+        "description": "An open chest with full and empty places, an empty and a full hand, the lid still opening and a refusal; focus at supported scale profiles.",
+        "source_paths": [
+          "data/ui/container.rml",
+          "test/ui/ui_smoke_test.cpp",
+          "test/ui/ui_page_load_test.cpp"
+        ]
+      },
+      "required_variants": [
+        "filled-chest",
+        "empty-chest",
+        "empty-hand",
+        "full-hand",
+        "lid-opening",
+        "focus",
+        "supported-scales"
+      ],
+      "temporal_evidence_required": true,
+      "dependencies": [
+        "S1",
+        "S5"
+      ],
+      "capture": {
+        "state": "missing",
+        "command": null,
+        "environment": {},
+        "scope": "No reviewed command retains the required images. The page tests load the document and do not fill this gap."
+      },
+      "acceptance_checks": [
+        "Make what is in a chest, what the hand holds and why something cannot be taken or stored clear.",
+        "An open chest with full and empty places, an empty and a full hand, the lid still opening and a refusal; focus at supported scale profiles.",
+        "Meet the shared packet contract for every required variant and parent mapping."
+      ],
+      "reconciliation": {
+        "source_commit": "adf38deea16aa20540d30e28424d0818bcfba9f9",
+        "finding": "The page is the plain first version of three sketched layouts. It has load tests, no retained screenshots and no acceptance."
+      },
+      "runtime_selector": null,
+      "execution_state": "not_captured",
+      "evidence": [],
+      "review_packet": null,
+      "approval": {
+        "state": "pending",
+        "packet_sha256": null,
+        "decision_reference": null
+      },
+      "next_action": "Let the owner choose a layout from the sketches. Then capture the listed states natively and submit them for review.",
+      "performance_requirements": {
+        "scope": "report_only",
+        "profile_count": 0,
+        "metrics": []
+      }
+    },
+    {
       "id": "D01",
       "origin": "original",
       "parents": [],

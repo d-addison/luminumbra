@@ -1,5 +1,6 @@
 #include "../core/Log.h"
 #include "../game/ItemCatalogue.h"
+#include "../game/ItemContainers.h"
 #include "../game/ThrownItems.h"
 #include "BodyNeeds.h"
 #include "GameSession.h"
@@ -7,6 +8,7 @@
 #include "LivingDanger.h"
 #include "LooseProps.h"
 #include "SessionAction.h"
+#include "WorldContainers.h"
 
 #include <algorithm>
 #include <memory>
@@ -21,6 +23,7 @@ struct GameSession::PlayModules {
     BodyNeedsModule needs{hearths, danger};
     ThrownItems thrown;
     LooseProps props;
+    WorldContainers containers;
 };
 
 bool GameSession::RegisterPlayModules(std::string& error) {
@@ -39,7 +42,18 @@ bool GameSession::RegisterPlayModules(std::string& error, World::PropKinds prop_
            m_playModules->danger.Register(*this, error) &&
            m_playModules->needs.Register(*this, error) &&
            m_playModules->thrown.Register(*this, error) &&
-           m_playModules->props.Register(*this, error);
+           m_playModules->props.Register(*this, error) &&
+           m_playModules->containers.Register(*this, error);
+}
+
+void GameSession::SetItems(std::shared_ptr<const luminumbra::game::ItemCatalogue> items) {
+    m_items = std::move(items);
+    if (m_items && m_items->Containers())
+        SetContainerTables(m_items->Containers()->tables);
+}
+
+WorldContainers* GameSession::PlacedContainers() const {
+    return m_playModules ? &m_playModules->containers : nullptr;
 }
 
 ThrownItems* GameSession::Thrown() const {
