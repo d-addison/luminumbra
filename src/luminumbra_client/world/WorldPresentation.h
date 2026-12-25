@@ -110,7 +110,9 @@ public:
         if (m_state != WorldPresentationState::Waiting) {
             return m_state;
         }
+        ++m_frames;
         ++m_view_frames;
+        m_waited = elapsed;
         m_missing = readiness.missing();
         if (readiness.ready() && m_view_frames >= kWorldPresentationMinimumFrames) {
             m_state = WorldPresentationState::Ready;
@@ -131,6 +133,13 @@ public:
     }
     [[nodiscard]] constexpr bool timed_out() const {
         return m_state == WorldPresentationState::TimedOut;
+    }
+    // How long the wait lasted, and the frames drawn meanwhile. Frames never end the wait.
+    [[nodiscard]] constexpr double waited_seconds() const {
+        return std::chrono::duration<double>(m_waited).count();
+    }
+    [[nodiscard]] constexpr unsigned frames() const {
+        return m_frames;
     }
     // Automated readiness failures survive presentation deadlines. Normal play
     // can proceed on a presentation timeout without declaring automation ready.
@@ -154,7 +163,9 @@ public:
     }
 
 private:
+    unsigned m_frames = 0;
     unsigned m_view_frames = 0;
+    std::chrono::steady_clock::duration m_waited{};
     std::uint32_t m_missing = 0;
     WorldPresentationState m_state = WorldPresentationState::Waiting;
 };

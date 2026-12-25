@@ -470,6 +470,8 @@ TEST(WorldPresentation, MinimumFramesAndWallDeadlineBoundaryAreDeterministic) {
               WorldPresentationState::TimedOut);
     EXPECT_FALSE(frames.waiting());
     EXPECT_EQ(frames.missing_parts(), "terrain,horizon,water,foliage,uploads,streaming");
+    EXPECT_EQ(frames.waited_seconds(), 120.0);
+    EXPECT_EQ(frames.frames(), Luminumbra::Client::kWorldPresentationFrameDeadline + 2);
     EXPECT_EQ(frames.observe(kPresentationReady, 0s), WorldPresentationState::TimedOut);
     EXPECT_EQ(frames.missing_parts(), "terrain,horizon,water,foliage,uploads,streaming");
     WorldPresentationGate wall;

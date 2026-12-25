@@ -5729,7 +5729,10 @@ int main(int argc, char* argv[]) {
                    : horizon_radius;
     };
     const auto log_presentation_timeout = [](const auto& gate) {
-        LUMINUMBRA_CORE_WARN("World presentation timeout: missing={}", gate.missing_parts());
+        LUMINUMBRA_CORE_WARN("World presentation timeout: missing={} waited={:.1f}s frames={}",
+                             gate.missing_parts(),
+                             gate.waited_seconds(),
+                             gate.frames());
     };
     auto restore_worldgen_preview = [&]() {
         const auto currentState = gameStateManager.GetCurrentState();

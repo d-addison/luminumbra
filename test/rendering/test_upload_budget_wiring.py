@@ -196,6 +196,7 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertLess(loop.index("renderPipeline.take_frame_cpu_steps()"),
                         loop.index("_wallMs > 12.0"))
         self.assertIn("render-split: {}", loop)
+        self.assertIn("World presentation timeout: missing={} waited={:.1f}s frames={}", self.main)
         # Each flight frame records whether the fixed-height camera went into a hill.
         self.assertLess(loop.index("g_app.profileFly.ground.observe("),
                         loop.index("_wallMs > 12.0"))
