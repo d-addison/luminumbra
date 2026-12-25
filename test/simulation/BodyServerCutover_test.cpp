@@ -328,9 +328,15 @@ TEST(ServerWorldComponents, AttachedClientsReceiveWhatTheTickLeaves) {
                Luminumbra::world::SessionModuleResult::Ok;
     };
     Peer peer;
-    Luminumbra::ComponentRegistry own;
-    const std::vector codecs{codec(received)};
-    ASSERT_EQ(own.Add(codecs), Luminumbra::ComponentResult::Ok);
+    // A client registers what the server does: the game's own parts, then the module.
+    Luminumbra::world::GameSession visitor;
+    std::string refused;
+    ASSERT_TRUE(visitor.RegisterPlayModules(refused)) << refused;
+    Luminumbra::world::SessionModule camp;
+    camp.components.push_back(codec(received));
+    ASSERT_EQ(visitor.RegisterModule("camp", std::move(camp)),
+              Luminumbra::world::SessionModuleResult::Ok);
+    const auto own = visitor.RegisteredComponents();
     peer.client.components().SetRegistry(own);
     Runner runner(config);
     ASSERT_TRUE(runner.Boot()) << runner.GetBootError();
