@@ -190,6 +190,37 @@ TEST_F(LiveCombatTest, AChargedThrowLandsAwayFromThePlayer) {
     EXPECT_GT(thrown->z_mm, State(1).position_mm[2] + 1000);
 }
 
+TEST_F(LiveCombatTest, AThrowThatTheFullAirRefusesIsReportedAsADrop) {
+    ASSERT_TRUE(Tick({{SessionEventKind::Depart, 2, 1, {}}}));
+    const auto id = Take();
+    ASSERT_TRUE(Tick({}, {{1, Input(1, Verb(body::verbs::kThrow))}}));
+    ASSERT_TRUE(Wait(12));
+    const auto charge = Hands(1).charge;
+    ASSERT_NE(charge, 0u);
+    // Straight up from high above, so that they are all still in the air.
+    auto& flights = *session->Thrown();
+    GroundObject other;
+    other.type = 7;
+    other.x_mm = 100000;
+    other.y_mm = static_cast<std::int32_t>(State(1).position_mm[1]) + 20000;
+    other.z_mm = 100000;
+    for (other.id = 100000; flights.items().size() < ThrownItems::kMaxItems; ++other.id)
+        ASSERT_TRUE(flights.Launch(1, other, {0, 5000, 0}));
+
+    ASSERT_TRUE(Tick({}, {{1, Input(1, Hand(body::HandVerb::Release, charge))}}));
+    ASSERT_TRUE(Wait(3));
+    EXPECT_FALSE(Hands(1).object.valid());
+    EXPECT_FALSE(flights.Flies(id));
+    EXPECT_NE(session->GetGroundObjects().find(id), nullptr) << "it fell at the hand";
+    int drops = 0;
+    for (const auto& deed : session->CombatLog())
+        for (const auto& transfer : deed.report.custody.transfers) {
+            EXPECT_FALSE(transfer.thrown);
+            drops += transfer.object == luminumbra::game::GroundItemKey(id) ? 1 : 0;
+        }
+    EXPECT_EQ(drops, 1);
+}
+
 TEST_F(LiveCombatTest, APlayerThatLeavesDropsWhatItHeld) {
     const auto id = Take();
     ASSERT_TRUE(Tick({{SessionEventKind::Depart, 1, 1, {}}}));
@@ -213,6 +244,36 @@ TEST_F(LiveCombatTest, ASwingHitsAndPushesTheOtherPlayerOnly) {
     ASSERT_TRUE(Wait(10));
     EXPECT_GT(State(2).position_mm[2], other[2]);
     EXPECT_LE(std::abs(State(1).position_mm[2] - self[2]), 20);
+}
+
+// A creature is much lower than a player, and the swing must still come down to it.
+TEST_F(LiveCombatTest, ASwingHitsACreatureOnTheSameGroundOnce) {
+    namespace Comp = Luminumbra::Components;
+    ASSERT_TRUE(Tick({{SessionEventKind::Depart, 2, 1, {}}}));
+    auto& registry = session->GetRegistry();
+    const auto deer = registry.create();
+    const auto ground = session->GetWorldSystem()->GetTerrainHeightAt(100.0f, 101.0f);
+    registry.emplace<Comp::TransformComponent>(deer).position = Vec3{100.0f, ground, 101.0f};
+    auto& creature = registry.emplace<Comp::CreatureComponent>(deer);
+    creature.species_id = Comp::CreatureSpeciesId16("deer");
+    creature.move_speed = 0;
+
+    std::vector<body::BodyImpact> hits;
+    ASSERT_TRUE(Tick({}, {{1, Input(1, Verb(body::verbs::kMelee, 1))}}));
+    for (int i = 0; i < 40; ++i) {
+        ASSERT_TRUE(Tick());
+        const auto& now = session->BodyCombat().impacts;
+        hits.insert(hits.end(), now.begin(), now.end());
+    }
+    ASSERT_EQ(hits.size(), 1u);
+    EXPECT_EQ(hits[0].id.target.kind, body::BodyKind::Creature);
+    std::size_t logged = 0;
+    for (const auto& deed : session->CombatLog())
+        logged += deed.report.impacts.size();
+    EXPECT_EQ(logged, 1u) << "it is seen and heard once";
+    // Until the owner decides otherwise, a hit does a creature no harm.
+    ASSERT_TRUE(registry.valid(deer));
+    EXPECT_FALSE(registry.get<Comp::CreatureComponent>(deer).eaten);
 }
 
 TEST_F(LiveCombatTest, ASwingInTheEmptyAirHitsNobody) {

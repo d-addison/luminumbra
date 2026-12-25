@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace luminumbra::game {
 
@@ -35,6 +36,8 @@ public:
     // The pinned kit part that an item type renders, at the origin. Empty for a type that is
     // unknown or has no render reference.
     [[nodiscard]] std::optional<KitPartRequest> PartOf(std::uint32_t type) const;
+    // Every item type that PartOf knows a part for, in ascending order.
+    [[nodiscard]] std::vector<std::uint32_t> TypesWithParts() const;
 
 private:
     ItemCatalogue items;
@@ -100,6 +103,14 @@ inline std::optional<KitPartRequest> KitItemJoin::PartOf(std::uint32_t type) con
     if (!pin)
         return std::nullopt;
     return KitPartRequest{std::string(part->kit), std::string(part->part), *pin};
+}
+
+inline std::vector<std::uint32_t> KitItemJoin::TypesWithParts() const {
+    std::vector<std::uint32_t> types;
+    for (const auto& [type, name] : items.Types())
+        if (PartOf(type))
+            types.push_back(type);
+    return types;
 }
 
 inline KitPartPlacement

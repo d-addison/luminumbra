@@ -138,9 +138,25 @@ struct PropDamageReport {
     double energy_j = 0;
     std::uint64_t tick = 0;
 };
+enum class PropHandling : std::uint8_t {
+    PickedUp,
+    SetDown,
+    Thrown,
+    DragStarted,
+    DragStopped
+};
+struct PropHandsReport {
+    PropHandling what{};
+    std::uint64_t id = 0;
+    std::uint64_t body = 0; // whose hands
+    glm::dvec3 center{0.0};
+    float speed_mps = 0.0f; // of a throw
+};
 class PropListener {
 public:
     virtual ~PropListener() = default;
+    // Once for each time a player takes a prop or lets go of it.
+    virtual void OnPropHands(const PropHandsReport&) {}
     virtual void OnPropStep(const PropStepReport& report) = 0;
     virtual void OnPropDamage(const PropDamageReport& report) = 0;
 };
@@ -305,6 +321,8 @@ private:
     void Break(std::uint64_t id, double energy_j);
 
     World::PropKinds m_kinds;
+    void ReportHands(PropHandling what, const LooseProp& prop, std::uint64_t body);
+
     PropListener* m_listener = nullptr;
     const GameSession* m_session = nullptr;
 

@@ -1,6 +1,7 @@
 #pragma once
 
-// What loose props sound like: hits and drags from the contacts of their solver islands, and
+// What loose props sound like: hands that take them or let go, hits and drags
+// from the contacts of their solver islands, and
 // a crack or a break from the damage they take. Presentation only.
 
 #include "audio/PropAudio.h"
@@ -42,6 +43,7 @@ public:
     void Play(bool playing, std::vector<Audio::WorldSound>& handed, PropAudio::Queue& queue);
 
     void OnPropStep(const world::PropStepReport& report) override;
+    void OnPropHands(const world::PropHandsReport& report) override;
     void OnPropDamage(const world::PropDamageReport& report) override;
 
 private:
@@ -56,6 +58,7 @@ private:
     std::map<std::uint64_t, Island> m_islands;
     std::vector<Audio::WorldSound> m_sounds;
     std::vector<PropAudio::Cue> m_cues;
+    std::uint64_t m_handled = 0; // reports of hands so far
 };
 
 } // namespace Luminumbra::Client::App

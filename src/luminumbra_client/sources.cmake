@@ -306,7 +306,6 @@ set(CLIENT_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/app/PlayerChoices.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/LocalBodySession.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/BoxFigure.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/app/ItemStandIns.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/PlayerStandIns.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/MenuScreens.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/PlantUse.cpp

@@ -4,6 +4,7 @@
 #include "world/GroundObjectStore.h"
 
 #include <algorithm>
+#include <glm/geometric.hpp>
 #include <string>
 #include <utility>
 #include <vector>
@@ -35,6 +36,7 @@ public:
         std::string material;
         bool falling = true; // A placed part starts off the ground.
         bool carried = false;
+        bool found = false; // It lay there already; nobody placed it in this run.
     };
 
     // Each landing once.
@@ -46,6 +48,29 @@ public:
         parts.insert_or_assign(
             id, Part{request.draws, request.position, request.position, request.material});
         snapshot.reset();
+    }
+
+    // An item that lies in the world, as after a load or in somebody else's world. It made its
+    // landing sound long ago.
+    void TrackFound(std::uint64_t id, const KitPlacement& request) {
+        Track(id, request);
+        auto& part = parts.at(id);
+        part.falling = false;
+        part.found = true;
+    }
+
+    // Lets go of the found items that lie further than `range` metres from `eye`. They are found
+    // again when the player comes back.
+    void ForgetFar(const glm::dvec3& eye, double range) {
+        if (std::erase_if(parts, [&](const auto& entry) {
+                const auto& part = entry.second;
+                return part.found && !part.carried && glm::distance(part.position, eye) > range;
+            }) != 0)
+            snapshot.reset();
+    }
+
+    [[nodiscard]] std::size_t size() const {
+        return parts.size();
     }
 
     // The parts that are in a hand now, until the next call. They keep their looks while they are

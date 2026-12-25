@@ -17,6 +17,10 @@ struct CustodyReport;
 struct MeleeState;
 } // namespace luminumbra::body
 
+namespace Luminumbra::world {
+struct PropHandsReport;
+}
+
 namespace Luminumbra::Client::Audio {
 
 // The physical material ID of an object, or empty when nobody knows it.
@@ -51,11 +55,9 @@ struct ImpactMaterials {
     std::string weapon; // Physical material IDs; empty when unknown.
     std::string target; // Of the ground, wall, prop or shield. Unused for a hit on a body.
 };
-// A loose prop leaves the hands. What it lands on is heard from its own contact.
-[[nodiscard]] WorldSound PropThrowSound(const luminumbra::body::BodyKey& owner,
-                                        std::uint64_t tick,
-                                        const glm::vec3& at,
-                                        float mps);
+// A loose prop comes into the hands or leaves them. What it touches is heard from its own
+// contacts. `serial` differs for every report.
+[[nodiscard]] WorldSound PropHandsSound(const world::PropHandsReport& report, std::uint64_t serial);
 // What the weapon met: a body, a guard, a loose prop, or the world. At most two sounds.
 [[nodiscard]] std::vector<WorldSound> ImpactSounds(const luminumbra::body::BodyImpact& impact,
                                                    const ImpactMaterials& materials);

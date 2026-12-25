@@ -309,7 +309,7 @@ LegalityVerdict LiveCombat::Claim(Fighter& a, const BodyEdge& edge) {
         return a.Refuse(CustodyReason::OutOfReach);
     if (!CanCarry(a.profile, a.actions.biped.input.load, kItemMassG))
         return a.Refuse(CustodyReason::Overload);
-    SweepPose from{{object->x_mm, object->y_mm + kPickUpLiftMm, object->z_mm}, state.yaw};
+    const SweepPose from{{object->x_mm, object->y_mm + kPickUpLiftMm, object->z_mm}, state.yaw};
     HeldPath path;
     path.pose = GripPose(a.kit.carry, a.before, state);
     HeldWork held;
@@ -335,8 +335,7 @@ LegalityVerdict LiveCombat::Handle(Fighter& a, const BodyEdge& edge) {
             if (std::ranges::find(m_report.prop_releases, a.key, &CombatPropRelease::owner) !=
                 m_report.prop_releases.end())
                 return a.Refuse(CustodyReason::HandsBusy);
-            m_report.prop_releases.push_back(
-                {a.key, edge.verb == verbs::kThrow, a.entry.ledger.state().position_mm});
+            m_report.prop_releases.push_back({a.key, edge.verb == verbs::kThrow});
             return LegalityVerdict::Start();
         }
         if (edge.verb == verbs::kGrab)

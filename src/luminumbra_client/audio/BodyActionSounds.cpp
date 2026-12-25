@@ -3,6 +3,7 @@
 #include "audio/WorldSoundDetail.h"
 #include "luminumbra_common/body/HeldMotion.h"
 #include "luminumbra_common/body/RoleContacts.h"
+#include "luminumbra_common/world/LooseProps.h"
 
 #include <utility>
 
@@ -18,6 +19,7 @@ constexpr std::uint64_t kSwingSalt = 0x57;
 constexpr std::uint64_t kHitSalt = 0x48;
 constexpr std::uint64_t kHitWeaponSalt = 0x49;
 constexpr std::uint64_t kEquipSalt = 0x45;
+constexpr std::uint64_t kPropHandsSalt = 0x42;
 
 // A hard throw and a hard swing; faster contacts are full strength.
 constexpr float kFullThrowMps = 15.0f;
@@ -91,10 +93,23 @@ std::vector<WorldSound> SwingSounds(const body::BodyKey& who,
                  Id(kSwingSalt, BodyKeyId(kSwingSalt, who), now.action, now.start))};
 }
 
-WorldSound
-PropThrowSound(const body::BodyKey& owner, std::uint64_t tick, const glm::vec3& at, float mps) {
-    return Once(Named("item_throw", at, std::clamp(mps / kFullThrowMps, 0.1f, 1.0f)),
-                Id(kReleaseSalt, BodyKeyId(kReleaseSalt, owner), tick));
+WorldSound PropHandsSound(const world::PropHandsReport& report, std::uint64_t serial) {
+    using enum world::PropHandling;
+    const auto id = Id(kPropHandsSalt, report.id, serial);
+    const glm::vec3 at(report.center);
+    switch (report.what) {
+        case PickedUp:
+        case DragStarted:
+            return Once(Named("item_pick_up", at, 0.5f), id);
+        case Thrown:
+            return Once(
+                Named("item_throw", at, std::clamp(report.speed_mps / kFullThrowMps, 0.1f, 1.0f)),
+                id);
+        case SetDown:
+        case DragStopped:
+            break;
+    }
+    return Once(Named("item_put_down", at, 0.5f), id);
 }
 
 std::vector<WorldSound> ImpactSounds(const body::BodyImpact& impact,

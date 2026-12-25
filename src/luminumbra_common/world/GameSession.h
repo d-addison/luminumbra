@@ -1598,7 +1598,8 @@ private:
     void ApplyToProps(const luminumbra::game::CombatReport& report);
     void ApplyCombat(const luminumbra::game::CombatReport& report, std::uint64_t tick);
     void PutDown(GroundObject object, const body::SweepPose& at);
-    void Release(GroundObject object, const body::CustodyEvent& event, const body::BodyKey& owner);
+    // False when it fell at the hand instead of flying.
+    bool Release(GroundObject object, const body::CustodyEvent& event, const body::BodyKey& owner);
     void DropHeldItems(const body::BodyKey& owner);
     [[nodiscard]] GroundObjectStore GroundObjectsToSave() const;
     void HoldUnsteppedBipeds(std::uint64_t tick);

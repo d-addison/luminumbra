@@ -6,6 +6,7 @@
 #include "luminumbra_common/body/HeldMotion.h"
 #include "luminumbra_common/body/MeleeClock.h"
 #include "luminumbra_common/body/RoleContacts.h"
+#include "luminumbra_common/world/LooseProps.h"
 
 #include <gtest/gtest.h>
 
@@ -175,10 +176,21 @@ TEST(BodyActionSounds, ALoosePropIsHeardOnceWhenHitAndWhenThrown) {
     ASSERT_EQ(hit.size(), 1u);
     EXPECT_EQ(hit[0].material, "wood_dry");
 
-    const auto thrown = PropThrowSound(kOwner, 90, glm::vec3(1.0f), 9.0f);
+    using enum Luminumbra::world::PropHandling;
+    const auto handled = [](Luminumbra::world::PropHandling what, std::uint64_t serial) {
+        return PropHandsSound(
+            {.what = what, .id = 40, .body = 7, .center = {1.0, 2.0, 3.0}, .speed_mps = 9.0f},
+            serial);
+    };
+    EXPECT_EQ(handled(PickedUp, 1).event, "item_pick_up");
+    EXPECT_EQ(handled(DragStarted, 1).event, "item_pick_up");
+    EXPECT_EQ(handled(SetDown, 1).event, "item_put_down");
+    EXPECT_EQ(handled(DragStopped, 1).event, "item_put_down");
+    const auto thrown = handled(Thrown, 1);
     EXPECT_EQ(thrown.event, "item_throw");
-    EXPECT_EQ(thrown.event_id, PropThrowSound(kOwner, 90, glm::vec3(1.0f), 9.0f).event_id);
-    EXPECT_NE(thrown.event_id, PropThrowSound(kOwner, 91, glm::vec3(1.0f), 9.0f).event_id);
+    EXPECT_EQ(thrown.state.position, glm::vec3(1.0f, 2.0f, 3.0f));
+    EXPECT_EQ(thrown.event_id, handled(Thrown, 1).event_id);
+    EXPECT_NE(thrown.event_id, handled(Thrown, 2).event_id);
 }
 
 TEST(BodyActionSounds, EquippingAndTakingOffAreTwoSounds) {

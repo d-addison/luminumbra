@@ -89,7 +89,6 @@ struct CombatCarry {
 struct CombatPropRelease {
     body::BodyKey owner;
     bool thrown = false;
-    std::array<std::int64_t, 3> feet_mm{};
 };
 
 // Valid only when the step was published. Takes come before transfers.

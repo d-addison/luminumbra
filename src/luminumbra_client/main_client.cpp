@@ -1609,7 +1609,8 @@ static void HandleTerraformVerbs(const PlayerVerbs& verbs) {
 
 static const char* VisitActionSound(Luminumbra::world::GameSession& session,
                                     Luminumbra::world::SessionActionKind kind,
-                                    const glm::vec3& at) {
+                                    const glm::vec3& at,
+                                    bool prop) {
     using Kind = Luminumbra::world::SessionActionKind;
     switch (kind) {
         case Kind::Dig: {
@@ -1628,11 +1629,9 @@ static const char* VisitActionSound(Luminumbra::world::GameSession& session,
         case Kind::Harvest:
             return "farm_harvest";
         case Kind::PickUp:
-            return "item_pick_up";
+            return prop ? nullptr : "item_pick_up";
         case Kind::Throw:
-            return "item_throw";
-        case Kind::Equip:
-            return "item_equip";
+            return prop ? nullptr : "item_throw";
         default:
             return nullptr;
     }
@@ -1642,14 +1641,18 @@ static const char* VisitActionSound(Luminumbra::world::GameSession& session,
 static void HearVisitDeeds(Luminumbra::Client::VisitClient& visit,
                            Luminumbra::world::GameSession& session,
                            Luminumbra::Client::IAudioManager* audio,
-                           Luminumbra::Client::Audio::SoundGaps& gaps) {
+                           Luminumbra::Client::Audio::SoundGaps& gaps,
+                           std::vector<Luminumbra::Client::Audio::WorldSound>& handed) {
     using Kind = Luminumbra::world::SessionActionKind;
     for (const auto& deed : visit.TakeDeeds()) {
         glm::vec3 at(deed.at_mm[0], deed.at_mm[1], deed.at_mm[2]);
         at *= 0.001f;
-        const char* const event = VisitActionSound(session, deed.kind, at);
+        const char* const event = VisitActionSound(session, deed.kind, at, deed.item == 0);
         if (deed.kind == Kind::Throw || deed.kind == Kind::Equip)
             at = visit.HandsAt(deed).value_or(at);
+        if (deed.kind == Kind::Equip)
+            handed.push_back(Luminumbra::Client::Audio::EquipSound(
+                {deed.player, deed.tick, deed.subject, true, at}));
         if (audio && event)
             PlayEvent(*audio, gaps, event, at);
     }
@@ -1782,7 +1785,13 @@ static void HandleVisitVerbs(const PlayerVerbs& verbs,
         using Result = Luminumbra::world::SessionActionResult;
         if (answer->result != Result::Done)
             continue;
-        if (const auto* sound = VisitActionSound(verbs.session, answer->kind, answer->at))
+        if (answer->kind == Kind::Equip)
+            verbs.app.audio.world.handed.push_back(Luminumbra::Client::Audio::EquipSound(
+                {.owner = visit.body_id(),
+                 .tick = verbs.session.GetSimulationTickCount(),
+                 .position = glm::vec3(verbs.camera.Position)}));
+        if (const auto* sound =
+                VisitActionSound(verbs.session, answer->kind, answer->at, answer->prop))
             verbs.Play(sound, answer->at);
     }
     if (const auto* hands = visit.hands()) {
@@ -4957,14 +4966,21 @@ int main(int argc, char* argv[]) {
         return true;
     });
     // After a load nothing was placed here, so the item type names the part.
+    std::optional<luminumbra::game::KitItemJoin> itemParts;
     HeldDraws heldDraws([&](std::uint32_t type) -> std::optional<KitPlacement> {
-        const auto part = luminumbra::game::KitItemJoin::Load(root_dir).PartOf(type);
+        const auto part = itemParts ? itemParts->PartOf(type) : std::nullopt;
         return part ? kitBrowser.Part(part->bundle, part->part, part->pin) : std::nullopt;
     });
+    const auto readItemModels = [&] {
+        itemParts.reset();
+        itemParts = luminumbra::game::KitItemJoin::Load(root_dir);
+        return itemParts->TypesWithParts();
+    };
     const auto showHeld = [&] {
         const auto own =
             g_localPlayer->Walking() ? std::optional(g_localPlayer->State().key) : std::nullopt;
         heldDraws.Update(hands.Held(*gameSession, own, *g_camera), kitGround);
+        heldDraws.Lay(gameSession->GetGroundObjects(), g_camera->Position, kitGround);
     };
     widgetServices["assets.kits"] = kitBrowser.Widget(worldAvailable);
     widgetServices["assets.models"] = {{}, [&](Developer::DeveloperFrameAdapter&) {
@@ -6232,7 +6248,6 @@ int main(int argc, char* argv[]) {
         release_player_controller();
         together->DropBody();
         together->others.Forget();
-        together->items.Forget();
         g_app.propDraws.Clear();
         prop_sounds.Attach(nullptr);
         trace_events = {};
@@ -6889,6 +6904,8 @@ int main(int argc, char* argv[]) {
                 g_app.audio.hum.update(*audioManager, {}, false);
                 g_app.audio.caves.drawn = false;
             }
+            if (gameSession)
+                heldDraws.Preload(readItemModels); // once, while the world loads
             if (currentState == GameState::IN_GAME && gameSession && g_localPlayer) {
                 for (auto& sound :
                      hands.Update(*gameSession, g_localPlayer->Profile(), kitGround, deltaTime))
@@ -7218,12 +7235,11 @@ int main(int argc, char* argv[]) {
                         deltaTime,
                         static_cast<float>(gameSession->GetSimulationClock().fixed_dt()),
                         g_localPlayer ? &g_localPlayer->Profile() : nullptr);
-                    together->items.has_model = [&](const auto& item) {
-                        return kitGround.Tracked(item.id) != nullptr;
-                    };
-                    together->ShowItems(gameSession.scene(), g_camera->Position, deltaTime);
-                    HearVisitDeeds(
-                        *together, *gameSession, audioManager.get(), g_app.audio.world.gaps);
+                    HearVisitDeeds(*together,
+                                   *gameSession,
+                                   audioManager.get(),
+                                   g_app.audio.world.gaps,
+                                   g_app.audio.world.handed);
                     if (g_app.worldDressing.visitedWildlife) {
                         UpdateVisitedWildlife(g_app.worldDressing.visited,
                                               gameSession.scene(),

@@ -104,9 +104,52 @@ const std::optional<KitPlacement>& HeldDraws::Model(std::uint32_t type) {
         if (m_find)
             found->second = m_find(type);
     } catch (const std::exception& error) {
-        LUMINUMBRA_CORE_WARN("A held item shows as a plain box: {}", error.what());
+        LUMINUMBRA_CORE_WARN("An item shows as a plain box: {}", error.what());
     }
     return found->second;
+}
+
+void HeldDraws::Preload(const std::function<std::vector<std::uint32_t>()>& types) {
+    if (std::exchange(m_preloaded, true))
+        return;
+    try {
+        for (const auto type : types())
+            (void)Model(type);
+    } catch (const std::exception& error) {
+        LUMINUMBRA_CORE_WARN("The models of the items are not read ahead: {}", error.what());
+    }
+}
+
+void HeldDraws::Lay(const world::GroundObjectStore& lying,
+                    const glm::dvec3& eye,
+                    KitGroundDraws& ground) {
+    ground.ForgetFar(eye, 1.25 * kRange);
+    std::vector<world::RegionKey> regions;
+    for (const double x : {-kRange, kRange}) {
+        for (const double z : {-kRange, kRange}) {
+            world::GroundObject probe;
+            probe.x_mm = std::llround((eye.x + x) * 1000.0);
+            probe.z_mm = std::llround((eye.z + z) * 1000.0);
+            const auto key = world::GroundObjectStore::region_of(probe);
+            if (std::ranges::find(regions, key) == regions.end())
+                regions.push_back(key);
+        }
+    }
+    for (const auto& key : regions) {
+        lying.for_each_in_region(key, [&](const world::GroundObject& item) {
+            const auto at = glm::dvec3(item.x_mm, item.y_mm, item.z_mm) / 1000.0;
+            if (glm::distance(at, eye) > kRange || ground.size() >= kMaxLying ||
+                ground.Tracked(item.id))
+                return;
+            const auto& model = Model(item.type);
+            KitPlacement found = model && model->draws ? *model : KitPlacement{};
+            if (!found.draws) {
+                found.draws = Box();
+                found.position = {0.0, -kBoxHalf, 0.0}; // It stands on the ground.
+            }
+            ground.TrackFound(item.id, found);
+        });
+    }
 }
 
 void HeldDraws::Update(const std::vector<HeldPart>& held, KitGroundDraws& ground) {
@@ -124,7 +167,7 @@ void HeldDraws::Update(const std::vector<HeldPart>& held, KitGroundDraws& ground
         const auto* known = ground.Tracked(part.id);
         items.push_back({part.id,
                          known && known->draws ? known->draws : Box(),
-                         known ? known->pivot : glm::dvec3(0.0),
+                         known && known->draws != Box() ? known->pivot : glm::dvec3(0.0),
                          part.position,
                          part.yaw});
     }
@@ -175,6 +218,7 @@ void HeldDraws::Move() {
 }
 
 void HeldDraws::Clear() {
+    m_preloaded = false;
     m_models.clear();
     m_items.clear();
     m_world.reset();

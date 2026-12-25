@@ -50,16 +50,18 @@ glm::dvec3 Metres(const std::array<std::int64_t, 3>& mm) {
 // Where a prop goes that a body lets go of: well ahead of the eyes, or to its feet.
 glm::dvec3
 PropAim(const body::BodyState& state, bool thrown, const Systems::SHIELD_WorldSystem* terrain) {
-    constexpr double kOne = body::kQ30One;
+    const auto unit = [](std::int64_t q30) {
+        return static_cast<double>(q30) / static_cast<double>(body::kQ30One);
+    };
     constexpr double kEyeM = 1.6, kThrowM = 6.0, kSetDownM = 1.2;
     const auto yaw = body::RotationOf(state.yaw);
     const auto pitch = body::RotationOf(state.pitch);
-    const double level = thrown ? kThrowM * (pitch.c / kOne) : kSetDownM;
+    const double level = thrown ? kThrowM * unit(pitch.c) : kSetDownM;
     auto aim = Metres(state.position_mm);
-    aim.x += level * (yaw.s / kOne);
-    aim.z += level * (yaw.c / kOne);
+    aim.x += level * unit(yaw.s);
+    aim.z += level * unit(yaw.c);
     if (thrown)
-        aim.y += kEyeM + kThrowM * (pitch.s / kOne);
+        aim.y += kEyeM + kThrowM * unit(pitch.s);
     if (terrain) {
         const double ground =
             terrain->GetTerrainHeightAt(static_cast<float>(aim.x), static_cast<float>(aim.z));
@@ -165,7 +167,7 @@ void GameSession::PutDown(GroundObject object, const body::SweepPose& at) {
         LUMINUMBRA_CORE_WARN("The dropped item {} found no place in the world.", object.id);
 }
 
-void GameSession::Release(GroundObject object,
+bool GameSession::Release(GroundObject object,
                           const body::CustodyEvent& event,
                           const body::BodyKey& owner) {
     auto* const thrown = Thrown();
@@ -174,10 +176,11 @@ void GameSession::Release(GroundObject object,
         object.y_mm = event.destination.position_mm[1];
         object.z_mm = event.destination.position_mm[2];
         if (thrown->Launch(owner.id, object, event.velocity_mm_s))
-            return;
+            return true;
     }
     // Too many items are in the air. This one falls where it was let go.
     PutDown(object, event.destination);
+    return false;
 }
 
 void GameSession::ApplyToProps(const luminumbra::game::CombatReport& report) {
@@ -218,12 +221,13 @@ void GameSession::ApplyCombat(const luminumbra::game::CombatReport& report, std:
     for (const auto& take : report.taken) {
         const auto* participant = FindBodyParticipant(take.owner);
         const auto object = TakeGroundObject(take.object);
-        if (!participant || !participant->biped || !participant->biped->arms || !object) {
+        const auto* biped = participant && participant->biped ? &*participant->biped : nullptr;
+        if (!biped || !biped->arms || !object) {
             LUMINUMBRA_CORE_ERROR("The item {} left the world before it was taken.", take.object);
             continue;
         }
         m_bodyCustody.push_back(
-            {luminumbra::game::HeldItem(*participant->biped->arms, *object, take.owner), object});
+            {luminumbra::game::HeldItem(*biped->arms, *object, take.owner), object});
     }
     const auto held = [&](const body::BodyKey& key) {
         return std::ranges::find_if(m_bodyCustody,
@@ -235,15 +239,17 @@ void GameSession::ApplyCombat(const luminumbra::game::CombatReport& report, std:
             item->object.velocity_mm_s = carry.velocity_mm_s;
         }
     }
-    for (const auto& event : report.custody.transfers) {
+    for (std::size_t i = 0; i < report.custody.transfers.size(); ++i) {
+        const auto& event = report.custody.transfers[i];
         const auto item = held(event.object);
         if (item == m_bodyCustody.end())
             continue;
         const auto object = item->retained;
         const auto owner = item->object.parent;
         m_bodyCustody.erase(item);
-        if (object)
-            Release(*object, event, owner);
+        // What fell at the hand was no throw to those who watch and listen.
+        if (object && !Release(*object, event, owner) && event.thrown)
+            m_combatLog.back().report.custody.transfers[i].thrown = false;
     }
     // Records are saved in the order of their items, not in the order of pick-up.
     std::ranges::sort(m_bodyCustody, [](const auto& a, const auto& b) {

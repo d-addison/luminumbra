@@ -22,7 +22,6 @@ constexpr float kBeside = 0.30f;
 constexpr float kBelow = 0.30f;
 // A world that catches up runs through its past, which nobody needs to hear.
 constexpr std::uint64_t kRecentTicks = 30;
-constexpr float kPropThrowMps = 9.0f; // most props; heavy ones fly slower
 
 // How far a strike has brought the hand across: -1 fully drawn back, +1 at its end, 0 at rest.
 float Across(const body::MeleeState& melee) {
@@ -63,7 +62,7 @@ std::vector<Audio::WorldSound> HandsPresentation::Update(world::GameSession& ses
                                                          float seconds) {
     std::vector<Audio::WorldSound> sounds;
     m_since_tick += std::max(0.0f, seconds);
-    HearLandings(session, sounds);
+    HearLandings(session, parts, sounds);
     for (auto& arm : m_arms)
         arm.seen = false;
     for (const auto& entry : session.BodyRoster().entries()) {
@@ -139,6 +138,7 @@ std::vector<HeldPart> HandsPresentation::Held(const world::GameSession& session,
 }
 
 void HandsPresentation::HearLandings(const world::GameSession& session,
+                                     const KitGroundDraws& parts,
                                      std::vector<Audio::WorldSound>& out) {
     const auto now = session.GetSimulationTickCount();
     if (now == m_tick)
@@ -149,11 +149,20 @@ void HandsPresentation::HearLandings(const world::GameSession& session,
     // Nothing that came down before the world was first shown is news.
     if (!thrown || !m_heard || now < last)
         return;
-    for (const auto& deed : thrown->landed())
-        if (deed.tick > last && deed.tick + kRecentTicks >= now)
-            out.push_back({.event = "item_put_down",
-                           .state = {.position = glm::vec3(
-                                         Metres({deed.at_mm[0], deed.at_mm[1], deed.at_mm[2]}))}});
+    for (const auto& deed : thrown->landed()) {
+        if (deed.tick <= last || deed.tick + kRecentTicks < now)
+            continue;
+        Audio::WorldSound sound;
+        sound.state.position = glm::vec3(Metres({deed.at_mm[0], deed.at_mm[1], deed.at_mm[2]}));
+        // An item without a model has no material to hear.
+        if (auto material = parts.Material(deed.item); !material.empty()) {
+            sound.material = std::move(material);
+            sound.contact = Audio::SurfaceContact::Impact;
+        } else {
+            sound.event = "item_put_down";
+        }
+        out.push_back(std::move(sound));
+    }
 }
 
 void HandsPresentation::Hear(world::GameSession& session,
@@ -194,13 +203,6 @@ void HandsPresentation::Hear(world::GameSession& session,
                     object.parent = take.owner;
         add(m_custody.Step(tick, report.custody, hands, material));
 
-        for (const auto& release : report.prop_releases)
-            if (release.thrown)
-                out.push_back(Audio::PropThrowSound(release.owner,
-                                                    tick,
-                                                    glm::vec3(Metres(release.feet_mm)) +
-                                                        glm::vec3(0.0f, 1.2f, 0.0f),
-                                                    kPropThrowMps));
         for (const auto& impact : report.impacts) {
             Audio::ImpactMaterials materials;
             for (const auto& carry : report.carried)
