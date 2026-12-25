@@ -6,6 +6,7 @@
 #include "../support/SessionJoinLink.h"
 
 #include "luminumbra_common/ai/DistantPolicy.h"
+#include "luminumbra_common/game/ItemCatalogue.h"
 #include "luminumbra_common/net/BodyPrediction.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
@@ -302,7 +303,83 @@ TEST_F(SessionWorldRunnerTest, AGuestLearnsAndSharesTheSurvivalRuleOfTheHost) {
     const auto* needs = guest->world()->Session()->Needs();
     ASSERT_NE(needs, nullptr);
     EXPECT_TRUE(needs->survival());
-    ASSERT_NO_FATAL_FAILURE(ExpectSameTraces(10));
+    // A guest with the gentle rates would soon hash another state.
+    ASSERT_NO_FATAL_FAILURE(Steps(240));
+    ASSERT_NO_FATAL_FAILURE(ExpectSameTraces(30));
+}
+
+// The guest takes food off the ground and eats it. Both worlds feed it once and lose the food.
+TEST_F(SessionWorldRunnerTest, AGuestEatsWhatItPickedUp) {
+    using Kind = Luminumbra::world::SessionActionKind;
+    using Result = Luminumbra::world::SessionActionResult;
+    namespace fs = std::filesystem;
+    const fs::path items = "data/common/items";
+    fs::create_directories(root.path() / items);
+    fs::copy(fs::path(LUMINUMBRA_SOURCE_ROOT) / items, root.path() / items);
+    auto config = Config();
+    config.avatar_count = 1;
+    ASSERT_NO_FATAL_FAILURE(Host(std::move(config), 2));
+    ASSERT_NE(host->Session()->Items(), nullptr);
+    std::uint32_t fish = 0;
+    for (const auto& [type, id] : host->Session()->Items()->Types())
+        if (id == "cooked-fish")
+            fish = type;
+    // The food lies around the place where players arrive, before the guest gets the world.
+    const auto arrival = host->Avatars()[0].position;
+    for (int x = -4; x <= 4; ++x)
+        for (int z = -4; z <= 4; ++z) {
+            const float at_x = arrival.x + static_cast<float>(x);
+            const float at_z = arrival.z + static_cast<float>(z);
+            const float ground = host->Session()->GetWorldSystem()->GetTerrainHeightAt(at_x, at_z);
+            const auto mm = Luminumbra::TestSupport::Value(
+                Luminumbra::world::SessionActionAim({at_x, ground, at_z}));
+            ASSERT_NE(host->Session()->SpawnGroundObject(fish, mm[0], mm[1], mm[2], 0, 0), 0u);
+        }
+    ASSERT_NO_FATAL_FAILURE(Steps(10));
+    ASSERT_NO_FATAL_FAILURE(Connect());
+    ASSERT_NO_FATAL_FAILURE(UntilActive());
+    ASSERT_NO_FATAL_FAILURE(Steps(10));
+    const auto id = host->Session()->BodyParticipants()[1].key.id;
+    ASSERT_EQ(host->SubmitCommand("needs.set " + std::to_string(id) + " 1 0 0.2",
+                                  Commands::Permission::Modify)
+                  .status,
+              Commands::Status::Queued);
+    ASSERT_NO_FATAL_FAILURE(Steps(10));
+
+    std::optional<SessionGuest::Answer> answer;
+    const auto ask = [&](Kind kind, const Luminumbra::Vec3& aim) {
+        answer.reset();
+        ASSERT_TRUE(guest->Do(kind, aim, 0));
+        ASSERT_NO_FATAL_FAILURE(Steps(400, [&] {
+            answer = guest->TakeAnswer();
+            return answer.has_value();
+        }));
+        ASSERT_TRUE(answer);
+        ASSERT_NO_FATAL_FAILURE(Steps(120)); // the host refuses requests that follow too fast
+    };
+    const auto eye = host->Avatars()[1].position;
+    Luminumbra::Vec3 nearest(1.0e6f);
+    for (const auto& [number, item] : host->Session()->GetGroundObjects().objects()) {
+        const Luminumbra::Vec3 at(static_cast<float>(item.x_mm) / 1000.0f,
+                                  static_cast<float>(item.y_mm) / 1000.0f,
+                                  static_cast<float>(item.z_mm) / 1000.0f);
+        if (glm::distance(at, eye) < glm::distance(nearest, eye))
+            nearest = at;
+    }
+    const auto lying = host->Session()->GetGroundObjects().size();
+    ASSERT_NO_FATAL_FAILURE(ask(Kind::PickUp, nearest));
+    ASSERT_EQ(Luminumbra::TestSupport::Value(answer).result, Result::Done);
+    EXPECT_EQ(host->Session()->GetGroundObjects().size(), lying - 1);
+    ASSERT_NO_FATAL_FAILURE(ask(Kind::Eat, host->Avatars()[1].position));
+    EXPECT_EQ(Luminumbra::TestSupport::Value(answer).result, Result::Done);
+    ASSERT_NO_FATAL_FAILURE(ask(Kind::Eat, host->Avatars()[1].position));
+    EXPECT_EQ(Luminumbra::TestSupport::Value(answer).result, Result::NothingHeld);
+    ASSERT_NO_FATAL_FAILURE(Steps(240));
+    for (auto* world : {host->Session(), guest->world()->Session()}) {
+        EXPECT_NEAR(world->Needs()->Find(id)->needs.food, 600'000, 5'000);
+        EXPECT_EQ(world->GetGroundObjects().size(), lying - 1);
+    }
+    ASSERT_NO_FATAL_FAILURE(ExpectSameTraces(30));
 }
 
 TEST_F(SessionWorldRunnerTest, AGuestSharesTheWildfireRuleOfTheHost) {
