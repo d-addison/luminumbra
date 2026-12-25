@@ -19,6 +19,7 @@ inline constexpr std::size_t kGpuPassTimingFrameRing = 4;
 inline constexpr auto kAttributedPassNames = [] {
     constexpr auto groups = std::to_array<const char*>({
         "terrain",
+        "local_shadow",
         "instanced_static_mesh",
         "tree_impostors",
         "authored_mesh",
