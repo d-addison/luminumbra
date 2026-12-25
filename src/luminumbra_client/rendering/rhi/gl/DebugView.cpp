@@ -1256,8 +1256,8 @@ bool DebugView::Snapshot::inspect(std::size_t x, std::size_t y, InspectorPixel& 
     normal = glm::normalize(normal);
     pixel.normal_depth = {normal.x, normal.y, normal.z, depths[index]};
 
-    std::array<std::array<unsigned char, 4>, 81> near{};
-    for (std::size_t texel = 0; texel < near.size(); ++texel) {
+    std::array<std::array<unsigned char, 4>, 81> around{};
+    for (std::size_t texel = 0; texel < around.size(); ++texel) {
         // Four texels to each side, clamped to the image.
         const auto clamped = [](std::size_t center, std::size_t offset, std::size_t size) {
             const auto moved = center + offset;
@@ -1265,9 +1265,9 @@ bool DebugView::Snapshot::inspect(std::size_t x, std::size_t y, InspectorPixel& 
         };
         const auto source =
             at(clamped(x, texel % 9, extent.width), clamped(y, texel / 9, extent.height)) * 4;
-        near[texel] = {albedo[source], albedo[source + 1], albedo[source + 2], 255};
+        around[texel] = {albedo[source], albedo[source + 1], albedo[source + 2], 255};
     }
-    return zoom.fill({9, 9}, near, "debug_view_pass.snapshot.sample_texture");
+    return zoom.fill({9, 9}, around, "debug_view_pass.snapshot.sample_texture");
 }
 
 void DebugView::inspect_snapshot(const RenderContext& ctx) {

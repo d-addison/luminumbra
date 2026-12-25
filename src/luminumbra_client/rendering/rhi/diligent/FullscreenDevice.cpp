@@ -790,7 +790,7 @@ void FullscreenDevice::name_program(ProgramHandle program) {
 // Where the seventh output of the scene's shaders lands, if the draw is to that target.
 std::optional<std::size_t> FullscreenDevice::diagnostic_output(TargetHandle handle,
                                                                const Step& step) const {
-    constexpr std::size_t location = 6; // As in diagnostic_ids.glsl and g_buffer.frag.
+    constexpr std::size_t location = 6; // That of the shaders' gDiagnosticIds output.
     const auto first = step.state.first_output;
     if (!handle || first > location || step.layer >= 0 || !step.outputs[0])
         return std::nullopt;
