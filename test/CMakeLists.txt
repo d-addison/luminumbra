@@ -756,8 +756,9 @@ set_tests_properties(LockstepReconnectSeparateProcesses PROPERTIES TIMEOUT 120)
 
 add_test(NAME ServerSessionProcesses
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/common/server_session_process.py"
-            "$<TARGET_FILE:luminumbra_server_app>")
-set_tests_properties(ServerSessionProcesses PROPERTIES TIMEOUT 600)
+            "$<TARGET_FILE:luminumbra_server_app>" "$<IF:$<BOOL:${LUMINUMBRA_ENABLE_ASAN}>,1000,450>")
+set_tests_properties(ServerSessionProcesses PROPERTIES
+    TIMEOUT "$<IF:$<BOOL:${LUMINUMBRA_ENABLE_ASAN}>,1300,600>")
 
 # Explicit capture tool: built by default, never registered with CTest discovery.
 add_executable(region_fixture_capture tools/RegionFixtureCapture.cpp)
