@@ -253,7 +253,8 @@ rules, which landed together. All but the regional wildlife rules apply in both 
   step. A command that carries press 1 can release such an item. After a reset of the
   input (a reconnect or a change of control) the held item counts as taken by press 1,
   so the first press can let go of it. Commands from before the reset are still refused
-  by their epoch. An item that is put down on uneven ground comes to rest on it.
+  by their epoch. An item that is put down comes to rest on level and uneven ground,
+  without a gap below it or an overlap.
 - **Belongings.** Bodies have a pack, and placed containers hold items. Opening, closing,
   taking, storing, arranging, stowing and eating are session actions, checked by the host
   tick and hashed. The item, container and body tables join the content that peers compare.
