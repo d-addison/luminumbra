@@ -517,6 +517,7 @@ TEST(ContainerPageTest, KeysAndTheMouseReachEveryPlace) {
     // The D-pad sends the arrow keys; see UiNavigationKeys.
     const std::array sizes{
         Rml::Vector2i(800, 600), Rml::Vector2i(1920, 1080), Rml::Vector2i(3440, 1440)};
+    EXPECT_EQ(focus(), "chest_0_move") << "the page opens on the first place";
     for (const auto size : sizes) {
         for (const float wanted : {.5f, 1.f, 1.5f, 2.5f}) {
             SCOPED_TRACE(std::to_string(size.x) + " wide, interface size " +
@@ -526,6 +527,12 @@ TEST(ContainerPageTest, KeysAndTheMouseReachEveryPlace) {
             ui.Update();
             ui.Update();
             done.clear();
+            auto* panel = page->GetElementById("container_chest");
+            SCOPED_TRACE("page " +
+                         std::to_string(panel->GetParentNode()->GetParentNode()->GetClientWidth()) +
+                         ", one grid's panel " + std::to_string(panel->GetClientWidth()) +
+                         ", places " +
+                         std::to_string(page->GetElementById("container_slots")->GetClientWidth()));
             // Two grids next to each other, each with four places in a row.
             for (const std::string side : {"chest_", "pack_"}) {
                 const auto first = place(side + "0");
@@ -569,7 +576,10 @@ TEST(ContainerPageTest, KeysAndTheMouseReachEveryPlace) {
                         break;
                 }
             }
-            page->GetElementById("chest_0_move")->ScrollIntoView(false);
+            auto* start = page->GetElementById("chest_0_move");
+            start->ScrollIntoView(false);
+            // The drags at the size before this one moved the focus.
+            ASSERT_TRUE(start->Focus());
             ui.Update();
             EXPECT_EQ(focus(), "chest_0_move");
             press(GLFW_KEY_RIGHT);
