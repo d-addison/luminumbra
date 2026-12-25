@@ -70,24 +70,50 @@ body::CandidateSet Cover(const std::vector<body::SweepCandidate>& walls) {
     return set;
 }
 
+// A made-up race with a pitch curve, because the shipped races have none: 100 level, 120 at
+// 45 degrees down and 370 straight down.
+game::RaceBodies Curved() {
+    game::RaceBodies table;
+    std::vector<std::string> errors;
+    if (!table.Parse(R"({"schema":"luminumbra.race_bodies.v1","races":{"curved":{
+"selectable":true,"eye_height_mm":1500,"view_forward_mm":100,"stance_eye_mm":[1500,958,337],
+"stance_forward_mm":[100,533,346],"view_forward_by_pitch":[[0,100],[-45,120],[-90,370]]}}})",
+                     errors))
+        ADD_FAILURE() << (errors.empty() ? "" : errors.front());
+    return table;
+}
+
 TEST(SettledEye, ThePitchCurveIsWorkedOutInWholeMillimetresAndFollowsTheFloatOne) {
-    const auto table = Shipped();
-    const auto& lowhead = table.Find("lowhead");
-    // The table says 100 level, 120 at 45 degrees down and 370 straight down.
-    EXPECT_EQ(game::SettledForwardMm(lowhead, 0, 0), 100);
-    EXPECT_EQ(game::SettledForwardMm(lowhead, -45 * kDegree, 0), 120);
-    EXPECT_EQ(game::SettledForwardMm(lowhead, -90 * kDegree, 0), 370);
+    const auto table = Curved();
+    const auto& curved = table.Find("curved");
+    EXPECT_EQ(game::SettledForwardMm(curved, 0, 0), 100);
+    EXPECT_EQ(game::SettledForwardMm(curved, -45 * kDegree, 0), 120);
+    EXPECT_EQ(game::SettledForwardMm(curved, -90 * kDegree, 0), 370);
     // Looking up adds nothing, and a crouch brings the whole curve forward by its own level.
-    EXPECT_EQ(game::SettledForwardMm(lowhead, 30 * kDegree, 0), 100);
-    EXPECT_EQ(game::SettledForwardMm(lowhead, 0, 1), 533);
-    EXPECT_EQ(game::SettledForwardMm(lowhead, -90 * kDegree, 1), 533 + 270);
-    for (const auto& race : table.races())
+    EXPECT_EQ(game::SettledForwardMm(curved, 30 * kDegree, 0), 100);
+    EXPECT_EQ(game::SettledForwardMm(curved, 0, 1), 533);
+    EXPECT_EQ(game::SettledForwardMm(curved, -90 * kDegree, 1), 533 + 270);
+    auto races = Shipped().races();
+    races.push_back(curved);
+    for (const auto& race : races)
         for (std::size_t posture = 0; posture < 3; ++posture)
             for (std::int32_t units = -89 * kDegree; units <= 30 * kDegree; units += 97)
                 EXPECT_NEAR(static_cast<float>(game::SettledForwardMm(race, units, posture)),
                             game::ViewForwardMm(race, static_cast<float>(units) / 256.0f, posture),
                             1.0f)
                     << race.id << " stance " << posture << " pitch " << units;
+}
+
+// Lowhead's eye is the model's eye in every stance, so the settled offset does not move with the
+// pitch. Red: it was 100 level and 370 straight down.
+TEST(SettledEye, LowheadsSettledEyeIsTheModelsEyeAtEveryPitch) {
+    const auto table = Shipped();
+    const auto& lowhead = table.Find("lowhead");
+    for (const auto pitch : {30 * kDegree, 0, -45 * kDegree, -90 * kDegree}) {
+        EXPECT_EQ(game::SettledForwardMm(lowhead, pitch, 0), 368) << pitch;
+        EXPECT_EQ(game::SettledForwardMm(lowhead, pitch, 1), 533) << pitch;
+        EXPECT_EQ(game::SettledForwardMm(lowhead, pitch, 2), 346) << pitch;
+    }
 }
 
 TEST(SettledEye, EveryStanceAndPitchPutsTheEyeWhereTheRaceTableSays) {

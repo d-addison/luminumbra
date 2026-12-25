@@ -61,7 +61,7 @@ TEST(RaceBodies, TheShippedTableGivesEachRaceItsOwnViewAndTheSameBuild) {
     const auto& lowhead = table.Find("lowhead");
     const auto& dipsnout = table.Find("dipsnout");
     EXPECT_EQ(lowhead.eye_height_mm, 1500);
-    EXPECT_EQ(lowhead.view_forward_mm, 100);
+    EXPECT_EQ(lowhead.view_forward_mm, 368);
     EXPECT_EQ(dipsnout.eye_height_mm, 1620);
     EXPECT_FALSE(game::SameView(lowhead, dipsnout));
     // The model's eye heights for standing, crouching and crawling are data.
@@ -74,35 +74,75 @@ TEST(RaceBodies, TheShippedTableGivesEachRaceItsOwnViewAndTheSameBuild) {
     EXPECT_TRUE(game::SameBuild(dipsnout, game::DefaultRaceBody()));
 }
 
-// The eye sits further forward when the view tips down, so that it stays out of the chest. The
-// action ray starts at the body's eye and does not move with it, so the view's centre line and
-// the ray part by the gap pinned here. Looking down at the feet is the one place it is wide.
-TEST(RaceBodies, TheEyeComesForwardLookingDownAndTheRayGapIsPinned) {
+// Lowhead's eye sits where the model's eye is: 368 mm ahead of the root standing, 533 crouching and
+// 346 crawling, measured in the model's idle, crouch and crawl clips. Tipping the view adds nothing,
+// so the view's centre line and the action ray part only by the eye's own offset times the sine
+// of the pitch. Red: the table still said 100 standing, with 270 added looking down.
+TEST(RaceBodies, LowheadsEyeIsTheModelsEyeInEveryStanceAndPitch) {
     game::RaceBodies table;
     std::vector<std::string> errors;
     ASSERT_TRUE(table.Read(SourceRoot(), errors)) << (errors.empty() ? "" : errors.front());
     const auto& lowhead = table.Find("lowhead");
-    EXPECT_FLOAT_EQ(game::ViewForwardMm(lowhead, 0.0f), 100.0f);
-    EXPECT_FLOAT_EQ(game::ViewForwardMm(lowhead, 40.0f), 100.0f) << "looking up changes nothing";
-    EXPECT_FLOAT_EQ(game::ViewForwardMm(lowhead, -45.0f), 120.0f);
-    EXPECT_FLOAT_EQ(game::ViewForwardMm(lowhead, -22.5f), 110.0f);
-    EXPECT_FLOAT_EQ(game::ViewForwardMm(lowhead, -90.0f), 370.0f);
-    EXPECT_FLOAT_EQ(game::ViewForwardMm(lowhead, -120.0f), 370.0f);
+    EXPECT_EQ(lowhead.view_forward_mm, 368);
+    EXPECT_EQ(lowhead.stance_forward_mm, (std::array<std::int32_t, 3>{368, 533, 346}));
+    EXPECT_TRUE(lowhead.view_forward_by_pitch.empty());
+    for (const float pitch : {40.0f, 0.0f, -22.5f, -45.0f, -90.0f, -120.0f})
+        EXPECT_FLOAT_EQ(game::ViewForwardMm(lowhead, pitch), 368.0f) << pitch;
+    EXPECT_FLOAT_EQ(game::ViewForwardMm(lowhead, 0.0f, 1), 533.0f);
+    EXPECT_FLOAT_EQ(game::ViewForwardMm(lowhead, 0.0f, 2), 346.0f);
+    EXPECT_FLOAT_EQ(game::ViewForwardMm(lowhead, -90.0f, 1), 533.0f);
     EXPECT_NEAR(game::ViewRayGapMm(lowhead, 0.0f), 0.0f, 1e-3f);
+    EXPECT_NEAR(game::ViewRayGapMm(lowhead, -90.0f), 368.0f, 1e-2f);
+    // The wall probe reaches past the eye and the 0.1 m near plane in every stance, so a wall is
+    // sensed before the camera can be inside it.
+    constexpr std::int32_t kNearPlaneMm = 100;
+    for (const auto& race : table.races())
+        for (std::size_t stance = 0; stance < 3; ++stance) {
+            const auto level = race.stance_forward_mm[stance] > 0 ? race.stance_forward_mm[stance]
+                                                                  : race.view_forward_mm;
+            EXPECT_GT(race.wall_reach_mm[stance], level + kNearPlaneMm) << race.id << " " << stance;
+        }
+    // The eye eases between stances, and standing is now closer to crouching than it was.
+    EXPECT_LT(lowhead.stance_forward_mm[1] - lowhead.stance_forward_mm[0], 533 - 100);
+}
+
+// A race may list how far further forward the eye sits when the view tips down, so that it stays
+// out of the chest. This pins the curve with a made-up race.
+TEST(RaceBodies, AListedPitchCurveBringsTheEyeForwardLookingDown) {
+    game::RaceBodies table;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(Parse(table,
+                      Doc(R"({"eye_height_mm":1500,"view_forward_mm":100,
+"stance_eye_mm":[1500,958,337],"stance_forward_mm":[100,533,346],
+"view_forward_by_pitch":[[0,100],[-45,120],[-90,370]]})"),
+                      errors));
+    const auto& tall = table.Find("tall");
+    EXPECT_FLOAT_EQ(game::ViewForwardMm(tall, 0.0f), 100.0f);
+    EXPECT_FLOAT_EQ(game::ViewForwardMm(tall, 40.0f), 100.0f) << "looking up changes nothing";
+    EXPECT_FLOAT_EQ(game::ViewForwardMm(tall, -45.0f), 120.0f);
+    EXPECT_FLOAT_EQ(game::ViewForwardMm(tall, -22.5f), 110.0f);
+    EXPECT_FLOAT_EQ(game::ViewForwardMm(tall, -90.0f), 370.0f);
+    EXPECT_FLOAT_EQ(game::ViewForwardMm(tall, -120.0f), 370.0f);
+    EXPECT_NEAR(game::ViewRayGapMm(tall, 0.0f), 0.0f, 1e-3f);
     for (float pitch = -45.0f; pitch <= 60.0f; pitch += 5.0f)
-        EXPECT_LT(game::ViewRayGapMm(lowhead, pitch), 90.0f) << pitch;
-    EXPECT_NEAR(game::ViewRayGapMm(lowhead, -90.0f), 370.0f, 1e-2f);
-    // A race without the list, and a missing entry, keep one offset at every pitch.
+        EXPECT_LT(game::ViewRayGapMm(tall, pitch), 90.0f) << pitch;
+    EXPECT_NEAR(game::ViewRayGapMm(tall, -90.0f), 370.0f, 1e-2f);
+    EXPECT_FLOAT_EQ(game::ViewForwardMm(tall, -90.0f, 1), 533.0f + 270.0f);
+}
+
+// Races without the list, and a missing entry, keep one offset at every pitch.
+TEST(RaceBodies, ARaceWithoutAPitchCurveKeepsOneOffsetAndEachRaceHasItsStances) {
+    game::RaceBodies table;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(table.Read(SourceRoot(), errors)) << (errors.empty() ? "" : errors.front());
+    const auto& lowhead = table.Find("lowhead");
     EXPECT_FLOAT_EQ(game::ViewForwardMm(table.Find("dipsnout"), -80.0f), 90.0f);
     EXPECT_FLOAT_EQ(game::ViewForwardMm(game::DefaultRaceBody(), -80.0f), 90.0f);
     EXPECT_EQ(game::StanceEyeMm(game::DefaultRaceBody(), 0), 1700);
     EXPECT_EQ(game::StanceEyeMm(game::DefaultRaceBody(), 1), 1100);
     EXPECT_EQ(game::StanceEyeMm(game::DefaultRaceBody(), 2), 500);
     EXPECT_EQ(game::StanceEyeMm(table.Find("dipsnout"), 1), 1620 - 600);
-    // The stance moves the eye forward, and a crouched snout needs a longer and lower probe.
-    EXPECT_FLOAT_EQ(game::ViewForwardMm(lowhead, 0.0f, 1), 533.0f);
-    EXPECT_FLOAT_EQ(game::ViewForwardMm(lowhead, 0.0f, 2), 346.0f);
-    EXPECT_FLOAT_EQ(game::ViewForwardMm(lowhead, -90.0f, 1), 533.0f + 270.0f);
+    // A crouched snout needs a longer and lower probe.
     EXPECT_FLOAT_EQ(game::ViewForwardMm(table.Find("dipsnout"), 0.0f, 1), 90.0f);
     const auto standing = game::WallProbeOf(lowhead, 0);
     const auto crouched = game::WallProbeOf(lowhead, 1);

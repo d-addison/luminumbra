@@ -26,8 +26,9 @@ from pathlib import Path
 CHARACTER_SCHEMA = "luminumbra.character_pack.v1"
 KIT_SCHEMA = "luminumbra.body_rig.manifest.v2"
 ROLES = ("player", "visitor", "villager")
-# The kit loader refuses a biped kit without these.
+# A biped kit needs these. `stance` is the crouched hold; a `crouch` clip does the same work.
 CORE_CLIPS = ("idle", "run", "stance", "walk")
+CORE_STANDINS = {"stance": "crouch"}
 # Chosen by speed and stance. A missing one falls back to the nearest, so it only warns.
 MOVE_CLIPS = ("crouch", "crouch_walk", "crawl", "grip", "wall_pull")
 FLIGHT_CLIPS = ("unfold", "take_off", "fly", "glide", "land", "fold")
@@ -120,7 +121,7 @@ def check_texture(path: Path, report: Report, what: str, kind: str) -> None:
 def check_kit(manifest_path: Path, report: Report, what: str) -> set[str]:
     """Verifies one body kit and returns the names of its clips."""
     try:
-        manifest = json.loads(manifest_path.read_text())
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
         report.error(f"{what}: {manifest_path.name} cannot be read: {error}")
         return set()
@@ -148,7 +149,7 @@ def check_kit(manifest_path: Path, report: Report, what: str) -> set[str]:
             continue
         names.add(file[len(stem) : -len(".lanim")])
     for clip in CORE_CLIPS:
-        if clip not in names:
+        if clip not in names and CORE_STANDINS.get(clip) not in names:
             report.error(f"{what}: the kit has no '{clip}' clip, which every body kit needs")
     for clip in MOVE_CLIPS:
         if clip not in names:
@@ -175,7 +176,7 @@ def check_head_hidden(entry: object, report: Report, what: str) -> None:
 def check_character(root: Path, races: Path | None, report: Report) -> None:
     pack_file = root / "character.json"
     try:
-        pack = json.loads(pack_file.read_text())
+        pack = json.loads(pack_file.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
         report.error(f"character.json cannot be read: {error}")
         return
@@ -185,7 +186,7 @@ def check_character(root: Path, races: Path | None, report: Report) -> None:
     if not isinstance(race, str) or not ID.match(race):
         report.error("character.json: race must be a race id such as lowhead or dipsnout")
     elif races is not None:
-        known = json.loads(races.read_text()).get("races", {})
+        known = json.loads(races.read_text(encoding="utf-8")).get("races", {})
         if race not in known:
             report.error(f"character.json: race '{race}' is not in {races.name}")
     scale = pack.get("scale", 1.0)
@@ -234,7 +235,7 @@ def check_creature(root: Path, species: str, own: dict, report: Report) -> None:
             check_texture(path, report, f"{what} {key}", key)
         if key == "gait":
             try:
-                gait = json.loads(path.read_text())
+                gait = json.loads(path.read_text(encoding="utf-8"))
             except ValueError as error:
                 report.error(f"{what}: {own[key]} is not JSON: {error}")
                 continue
@@ -277,9 +278,9 @@ def main() -> int:
         check_character(args.pack, args.races, report)
     else:
         if args.own is not None:
-            own = json.loads(args.own.read_text())
+            own = json.loads(args.own.read_text(encoding="utf-8"))
         else:
-            row = json.loads(args.presentation.read_text()).get("species", {}).get(args.species)
+            row = json.loads(args.presentation.read_text(encoding="utf-8")).get("species", {}).get(args.species)
             own = (row or {}).get("own")
         if not isinstance(own, dict):
             report.error(f"species {args.species}: there is no own entry to check against")

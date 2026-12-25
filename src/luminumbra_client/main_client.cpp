@@ -4391,6 +4391,20 @@ int main(int argc, char* argv[]) {
                                  .wildfire = g_uiManager->GetWorldCreationPreviewState().wildfire,
                                  .survival = g_uiManager->GetWorldCreationPreviewState().survival});
             });
+        g_uiManager->SetCharacterChoice(
+            [&] {
+                const auto& race = g_app.hud.game->playerRace;
+                return Luminumbra::Client::UI::CharacterOptions{race.Startable(), race.chosen()};
+            },
+            [&](const std::string& id) {
+                auto& race = g_app.hud.game->playerRace;
+                std::string error;
+                if (race.Pick(id, Luminumbra::Client::PlayerRace::ChoiceFile(), error))
+                    return true;
+                // Not kept on this machine, but this run still begins as the choice.
+                LUMINUMBRA_CORE_WARN("{}", error);
+                return race.TryChoose(id);
+            });
         g_uiManager->SetServerBrowser(
             [&]() -> Luminumbra::Net::ServerBrowser& { return serverBrowser; },
             [&] {

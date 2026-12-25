@@ -11,6 +11,7 @@
 #include "luminumbra_common/core/FramePacing.h"
 #include "rendering/passes/PassGlHelpers.h"
 #include "ui/ControlRows.h"
+#include "ui/CharacterPickerPage.h"
 #include "ui/WorldTypes.h"
 #include <GLFW/glfw3.h>
 #include <RmlUi/Core.h>
@@ -852,6 +853,16 @@ void RmlUiManager::BindWorldListeners(Rml::ElementDocument* document) {
         });
     }
 
+    if (document->GetId() == "world_creation") {
+        m_characterPicker = std::make_shared<UI::CharacterPicker>();
+        if (const auto options = m_actions.Find(GameUi::kCharacterOptions))
+            m_characterPicker->Reset(options());
+        UI::BindCharacter(*document, m_characterPicker, [this] {
+            if (m_audioManager)
+                m_audioManager->PlayOneShot2D("ui_button_click", BusId::Ui);
+        });
+    }
+
     if (auto* e = document->GetElementById("create_btn")) {
         AddClickSoundListener(e, [this](Rml::Event& event) {
             if (const auto create = m_actions.Find(GameUi::kCreateWorld)) {
@@ -862,6 +873,12 @@ void RmlUiManager::BindWorldListeners(Rml::ElementDocument* document) {
                 std::string name = ReadFormControlValue(name_input, "New World");
                 std::string seed = ReadFormControlValue(seed_input, "");
                 std::string type = ReadFormControlValue(type_select, "default");
+                // The character shown is the one the new world begins as.
+                if (m_characterPicker && m_characterPicker->Shown()) {
+                    const auto choose = m_actions.Find(GameUi::kChooseCharacter);
+                    if (choose && !choose(m_characterPicker->Shown()->id))
+                        LUMINUMBRA_CORE_WARN("The character was not kept; the world begins as before");
+                }
                 // Gather the customize-form overrides; the host merges them onto the base preset.
                 create(name, seed, type, CollectWorldGenParams(doc));
             }

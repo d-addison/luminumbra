@@ -41,7 +41,7 @@ def kit(directory: Path, clips=CLIPS, stem: str = "tall") -> None:
         "clips": [put(directory, f"{stem}.{c}.lanim", c.encode()) for c in clips],
         "root_paths": [],
     }
-    (directory / f"{stem}.body_rig.manifest.json").write_text(json.dumps(manifest))
+    (directory / f"{stem}.body_rig.manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 
 
 def character(directory: Path, **role) -> None:
@@ -57,7 +57,7 @@ def character(directory: Path, **role) -> None:
     (directory / "a.ltex").write_bytes(ltex())
     (directory / "n.ltex").write_bytes(ltex())
     pack = {"schema": "luminumbra.character_pack.v1", "race": "lowhead", "roles": {"player": entry}}
-    (directory / "character.json").write_text(json.dumps(pack))
+    (directory / "character.json").write_text(json.dumps(pack), encoding="utf-8")
 
 
 def run(*args) -> tuple[int, str]:
@@ -93,6 +93,11 @@ class CheckModelPack(unittest.TestCase):
         kit(self.dir, clips=("idle", "walk", "run"))
         self.expect_error("no 'stance' clip", "kit", self.dir / "tall.body_rig.manifest.json")
 
+    def test_a_crouch_clip_stands_in_for_the_stance_clip(self) -> None:
+        kit(self.dir, clips=("idle", "walk", "run", "crouch"))
+        code, out = run("kit", self.dir / "tall.body_rig.manifest.json")
+        self.assertEqual(code, 0, out)
+
     def test_a_changed_file_is_refused(self) -> None:
         kit(self.dir)
         (self.dir / "tall.walk.lanim").write_bytes(b"changed")
@@ -100,9 +105,9 @@ class CheckModelPack(unittest.TestCase):
 
     def test_a_clip_not_named_after_the_mesh_is_refused(self) -> None:
         kit(self.dir)
-        manifest = json.loads((self.dir / "tall.body_rig.manifest.json").read_text())
+        manifest = json.loads((self.dir / "tall.body_rig.manifest.json").read_text(encoding="utf-8"))
         manifest["clips"][0]["file"] = "other.idle.lanim"
-        (self.dir / "tall.body_rig.manifest.json").write_text(json.dumps(manifest))
+        (self.dir / "tall.body_rig.manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
         self.expect_error("<mesh stem>.<clip>.lanim", "kit", self.dir / "tall.body_rig.manifest.json")
 
     def test_textures_must_be_what_the_game_reads(self) -> None:
@@ -142,21 +147,21 @@ class CheckModelPack(unittest.TestCase):
         character(self.dir, head_hidden=[{"first": 3}])
         self.expect_error("head_hidden[0]", "character", self.dir)
         character(self.dir)
-        pack = json.loads((self.dir / "character.json").read_text())
+        pack = json.loads((self.dir / "character.json").read_text(encoding="utf-8"))
         del pack["roles"]["player"]["head_hidden"]
-        (self.dir / "character.json").write_text(json.dumps(pack))
+        (self.dir / "character.json").write_text(json.dumps(pack), encoding="utf-8")
         code, out = run("character", self.dir)
         self.assertEqual(code, 0, out)
         self.assertIn("no head_hidden ranges", out)
         pack["roles"]["player"]["hand"] = "Right Hand"
-        (self.dir / "character.json").write_text(json.dumps(pack))
+        (self.dir / "character.json").write_text(json.dumps(pack), encoding="utf-8")
         self.expect_error("hand must be the id of a socket", "character", self.dir)
 
     def test_an_unknown_race_is_refused(self) -> None:
         character(self.dir)
-        pack = json.loads((self.dir / "character.json").read_text())
+        pack = json.loads((self.dir / "character.json").read_text(encoding="utf-8"))
         pack["race"] = "nobody"
-        (self.dir / "character.json").write_text(json.dumps(pack))
+        (self.dir / "character.json").write_text(json.dumps(pack), encoding="utf-8")
         self.expect_error("not in races.json", "character", self.dir, "--races", ROOT / "data/common/game/races.json")
 
     def test_an_animal_pack_is_checked_against_its_entry(self) -> None:
@@ -173,19 +178,19 @@ class CheckModelPack(unittest.TestCase):
             (self.dir / name).write_bytes(b"x")
         (self.dir / "bird_albedo.ltex").write_bytes(ltex())
         (self.dir / "bird_normal.ltex").write_bytes(ltex())
-        (self.dir / "bird.gait.json").write_text(json.dumps({"species": {"bird": {}}}))
+        (self.dir / "bird.gait.json").write_text(json.dumps({"species": {"bird": {}}}), encoding="utf-8")
         entry = self.dir.parent / (self.dir.name + "-own.json")
-        entry.write_text(json.dumps(own))
+        entry.write_text(json.dumps(own), encoding="utf-8")
         try:
             code, out = run("creature", self.dir, "bird", "--own", entry)
             self.assertEqual(code, 0, out)
             self.assertIn("no 'unfold' clip", out)
-            (self.dir / "bird.gait.json").write_text(json.dumps({"species": {"other": {}}}))
+            (self.dir / "bird.gait.json").write_text(json.dumps({"species": {"other": {}}}), encoding="utf-8")
             self.expect_error("no entry for 'bird'", "creature", self.dir, "bird", "--own", entry)
             (self.dir / "bird_albedo.ltex").write_bytes(ltex(size=2048))
             self.expect_error("needs all 12", "creature", self.dir, "bird", "--own", entry)
             own["clips"]["swim"] = "bird.fly.lanim"
-            entry.write_text(json.dumps(own))
+            entry.write_text(json.dumps(own), encoding="utf-8")
             self.expect_error("unknown clip 'swim'", "creature", self.dir, "bird", "--own", entry)
         finally:
             entry.unlink(missing_ok=True)

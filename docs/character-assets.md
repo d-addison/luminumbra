@@ -446,23 +446,41 @@ pictures.
 - **Textures**: as under [Textures of moving models](#textures-of-moving-models), up to
   4096 x 4096.
 - **Clips**, by file name `<mesh stem>.<clip>.lanim`: `idle`, `walk`, `run` and `stance`
-  are required by the kit loader. `crouch`, `crouch_walk`, `crawl`, `grip` and `wall_pull`
+  are the core clips; `tools/check_model_pack.py` accepts a `crouch` clip in place of `stance`.
+  `crouch`, `crouch_walk`, `crawl`, `grip` and `wall_pull`
   are chosen by speed and stance and each falls back to the nearest one when missing
   (`wall_pull` to `grip`, `crawl` to `crouch_walk` to `walk`, `crouch_walk` to `walk`,
   `crouch` to `idle`). Clip speeds follow
   the race's gait speeds in `races.json`: walk 3.6, run 6.0, crouch 1.8 and crawl 0.9 m/s.
 - **Facing and size**: the model faces +Z with +Y up and stands on y = 0. Its eye is at the
   race's `eye_height_mm` (Lowhead 1500, Dipsnout 1620), the view starts `view_forward_mm`
-  ahead of the root (Lowhead 100, Dipsnout 90) and the standing body is `body_height_mm`
+  ahead of the root (Lowhead 368, the model's own standing eye; Dipsnout 90) and the standing body is `body_height_mm`
   tall (Lowhead 1620, Dipsnout 1850). A race whose model differs changes its row in
   `races.json`, not the model.
 - **View and action ray, per race**: `stance_eye_mm` lists the eye height standing, crouching and
   prone (Lowhead 1500, 958, 337; absent means the standing eye minus what the capsule has
-  sunk) and `view_forward_by_pitch` lists `[pitch in degrees, millimetres]`, level first and
-  equal to `view_forward_mm`, so the eye comes forward as the view tips down and stays out
-  of the chest (Lowhead 100 level, 120 at 45 degrees, 370 straight down). Looking up holds
-  the level value; `stance_forward_mm` gives the level offset standing, crouching and prone
-  (Lowhead 100, 533, 346) and the pitch list adds what it adds to its level entry on top.
+  sunk) and an optional `view_forward_by_pitch` lists `[pitch in degrees, millimetres]`, level
+  first and equal to `view_forward_mm`, so the eye comes forward as the view tips down. Lowhead
+  has none: its eye sits where the model's eye is in every stance, so tipping the view adds
+  nothing. Looking up holds the level value; `stance_forward_mm` gives the level offset
+  standing, crouching and prone (Lowhead 368, 533, 346; measured in the model's idle, crouch and
+  crawl clips by `tools/assets/character_kit.py`) and the pitch list, when a race has one, adds
+  what it adds to its level entry on top. The camera eases between stances, so the eye never
+  jumps. The wall probe reaches past the eye and the near plane: each `wall_reach_mm` is larger
+  than the stance's forward offset plus 100 mm.
+- **Camera against walls** (client only, `player/CameraClearance.*`): the camera sits up to
+  368 mm (Lowhead) ahead of the body axis, so a wall nearer than that would show through the near
+  plane. Each frame a sphere sweeps from the axis at eye height to the wanted eye through the same
+  cover the body sweeps use (terrain, rocks, trunks, structures and props that block the body; not
+  the own body, held item or passable plants). Its radius is the near plane's corner distance at
+  the widest view the settings allow (110 degrees vertical, 3440x1440, 0.1 m: 384 mm); when
+  something is nearer to the axis than that the sphere shrinks to fit, down to 50 mm, below which
+  the camera stays on the axis. Standing, crouching and crawling, and low ceilings, are covered.
+  The camera comes in in the same frame and goes back out at 1.5 m/s, so it does not flicker along
+  rough rock. The head triangle range stays hidden at every distance; the torso is seen from
+  inside and is culled by its back faces. The action ray still starts from `SettleEye` and
+  `HoldBack` and does not depend on the clamp. With the body pressed to a side wall at the widest
+  view, the near plane's side edge can still reach the wall's inside.
   `wall_reach_mm` is how far ahead of the body centre the wall probe of the `wall_pull` clip
   reaches by stance (Lowhead 700, 900, 650, past the snout of the clip: 0.774 m crouch
   walking, 0.516 crawling), at two thirds of the stance's eye height. The camera follows
@@ -484,8 +502,29 @@ pictures.
   view hides exactly these, so a neck or collar that belongs to the shoulders stays out of
   them. `hand` names the socket (default `grip_r`) that carries the held item.
 - **Today**: Dipsnout has `idle`, `walk`, `run`, `stance`, `crouch_walk` and `grip`; it lacks
-  `crouch`, `crawl` and `wall_pull`. Lowhead has a GLB and a rig source but no compiled body
-  kit yet, so the game cannot show it.
+  `crouch`, `crawl` and `wall_pull`. Lowhead has all eight moves and is compiled into an
+  installed pack by `tools/assets/character_kit.py` (below).
+
+#### Building a pack from a delivered model
+
+`python3 -I -B tools/assets/character_kit.py lowhead --source <folder> --asset-processor
+<path>` reads the recipe `tools/assets/character_kits/lowhead.json` and writes the pack into
+`game-assets/characters/lowhead/`, which Git ignores. It can be rerun for a fixed model with the
+same skeleton: point `--source` at the new folder and, when that folder has no rig source,
+`--rig-source` at the earlier one.
+
+- Maps must be square, a power of two and at most 4096 pixels; the encoder sizes them for the
+  detail levels.
+- The rig source is never edited. A copy is corrected from the recipe's `rig_corrections` (the
+  `eye` role's offset from the head joint) before the compile.
+- The head range is the smallest run of triangles that holds every triangle weighted mostly to
+  the head joint or what hangs from it, per detail level.
+- The pack is checked with `tools/check_model_pack.py character`, which accepts a `crouch` clip
+  where a `stance` clip is missing. The eye is then measured in the idle, crouch and crawl clips
+  and printed beside `races.json`; `--eye-tolerance-mm N` makes a larger difference exit 3.
+- The test `CharacterModelsTest.TheInstalledLowheadPackIsAFigureForEveryRoleAndHidesItsHead`
+  reads the pack from `LUMINUMBRA_GAME_ROOT` (or the working folder) and skips when none is
+  installed.
 
 ### Animals
 
@@ -510,9 +549,20 @@ The choice is kept with the player on this machine, in `player_character.json` n
 to the user settings (schema `luminumbra.player_character.v1`, one `race` field), not in
 any world save. A choice that names a locked or unknown race is reported and ignored.
 
-`PlayerRace::Pick(id, file, error)` is the single call a character screen makes (there is none
-yet; the owner wants 2D sketches first). It chooses and stores in one step and changes nothing
-when the race is locked or the file cannot be written. The next world begins as the choice.
+The new-world page (`data/ui/world_creation.rml`) has a **Character** group that shows one
+character at a time, with an arrow to the previous and the next one; only the races a new
+player may begin as are listed, so a locked race is not shown. Arrows wrap. A click on an arrow,
+the Left and Right keys and the controller's pad (which the game turns into arrow keys) all move
+it, and the arrows are reachable with Tab, so the page works with a mouse, a keyboard and a
+controller. The arrows of the world name field stay with that field. With one race the arrows
+are hidden, and with none the group is.
+
+Nothing is kept until the world is made: **Create world** calls
+`PlayerRace::Pick(id, file, error)` for the shown race, which chooses and stores in one step and
+changes nothing when the race is locked or the file cannot be written (the run then still begins
+as the choice). The next world begins as the choice. Dipsnout shows with its stand-in until its
+model is installed. The large figure is an empty frame that a style rule can fill per race
+(`.character-figure[data-race=lowhead]`); no portrait is shipped yet.
 
 ### The race of players in a joined world
 

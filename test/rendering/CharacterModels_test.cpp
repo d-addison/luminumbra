@@ -9,6 +9,7 @@
 #include "game/OwnBody.h"
 #include "luminumbra_common/game/RaceBodies.h"
 #include "player/BodyView.h"
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <glm/gtc/matrix_transform.hpp>
@@ -307,6 +308,37 @@ TEST(CharacterModelsTest, AnInstalledKitBecomesAFigureThatPicksItsClips) {
     EXPECT_EQ(visitors.FigureFor(key), figure) << "the first installed race is the default";
     visitors.SetRace(key, "nobody");
     EXPECT_EQ(visitors.FigureFor(key), nullptr) << "an uninstalled race stays a box";
+}
+
+// The compiled Lowhead pack is not part of the repository. Where it is installed
+// (tools/assets/character_kit.py lowhead ...) the game root is the folder named by
+// LUMINUMBRA_GAME_ROOT, or the working folder; elsewhere the test says so and skips.
+TEST(CharacterModelsTest, TheInstalledLowheadPackIsAFigureForEveryRoleAndHidesItsHead) {
+    const char* named = std::getenv("LUMINUMBRA_GAME_ROOT");
+    const fs::path root = named ? fs::path(named) : fs::current_path();
+    if (!fs::exists(root / kCharacterPacksDirectory / "lowhead" / kCharacterPackFile))
+        GTEST_SKIP() << "no Lowhead pack installed below " << root.string();
+
+    CharacterModels models;
+    std::vector<std::string> errors;
+    ASSERT_EQ(models.Load(root, luminumbra::game::RaceBodies{}, errors), 1u)
+        << (errors.empty() ? "" : errors.front());
+    for (const auto role : {CharacterRole::Player, CharacterRole::Visitor, CharacterRole::Villager}) {
+        const auto* figure = models.Find("lowhead", role);
+        ASSERT_NE(figure, nullptr) << RoleName(role);
+        for (std::size_t move = 0; move < static_cast<std::size_t>(Move::Count); ++move)
+            EXPECT_TRUE(figure->Has(static_cast<Move>(move))) << kMoveClips[move];
+    }
+    const auto* own = models.Find("lowhead", CharacterRole::Player);
+    ASSERT_NE(own, nullptr);
+    const auto head = own->HeadHidden(0);
+    EXPECT_EQ(head.first % 3, 0u);
+    EXPECT_GE(head.count, 3u * 5000u) << "the head and what hangs from it is thousands of triangles";
+    EXPECT_TRUE(own->HandFrame(luminumbra::animation::MakeBindPose(own->skeleton())).has_value())
+        << "the pack names a hand socket the kit has";
+    const auto* other = models.Find("lowhead", CharacterRole::Visitor);
+    ASSERT_NE(other, nullptr);
+    EXPECT_EQ(other->HeadHidden(0).count, 0u) << "other players keep their heads";
 }
 
 TEST(CharacterModelsTest, TheFigureKnowsItsHeadRangesAndWhereTheHandSocketIs) {

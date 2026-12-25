@@ -225,6 +225,7 @@ PYTHON_TESTS = (
     "tools/release/test_cross_platform_determinism.py",
     "tools/assets/test_acquire.py",
     "tools/assets/test_check_provenance.py",
+    "tools/assets/test_character_kit.py",
     "tools/assets/test_validate_prop_container.py",
     "tools/audio/test_bank_validate.py",
     "tools/audio/test_loudness_spectral_reference.py",

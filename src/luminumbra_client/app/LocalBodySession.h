@@ -12,6 +12,7 @@
 #include "luminumbra_common/game/RaceBodies.h"
 #include "luminumbra_common/game/SettledEye.h"
 #include "player/BodySounds.h"
+#include "player/CameraClearance.h"
 #include "player/LocalBodyHost.h"
 #include "session/RemoteBody.h"
 
@@ -158,6 +159,7 @@ private:
     luminumbra::animation::Skeleton m_skeleton;
     float m_eyeDrop = 0.0f;     // metres below the standing eye
     float m_eyeForward = -1.0f; // metres ahead of the body centre at a level view, <0 not set
+    Rendering::ForwardHold m_forwardHold; // how far of that the camera is given, see Present
     std::shared_ptr<const Rendering::BodyViewFrame> m_view;
     std::optional<glm::vec3> m_rayOrigin;
     bool m_coverReadable = false;

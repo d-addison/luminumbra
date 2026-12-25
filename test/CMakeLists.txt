@@ -2932,7 +2932,7 @@ target_link_libraries(world_entry_test PRIVATE gtest_main luminumbra_common lumi
 luminumbra_configure_first_party_target(world_entry_test)
 
 # The local player on a real session. No window or GL context is opened.
-add_executable(local_body_session_test client/LocalBodySession_test.cpp)
+add_executable(local_body_session_test client/LocalBodySession_test.cpp client/CharacterPicker_test.cpp)
 target_include_directories(local_body_session_test PRIVATE ../src ../src/luminumbra_client)
 target_compile_definitions(local_body_session_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 target_link_libraries(local_body_session_test PRIVATE gtest_main luminumbra_client luminumbra_save_fixture_support)
@@ -3728,6 +3728,7 @@ add_executable(input_capture_one_shot_test
     client/BodyPredictionHost_test.cpp
     client/BodyTuning_test.cpp
     client/BodyView_test.cpp
+    client/CameraClearance_test.cpp
     client/BodyAimView_test.cpp
     client/BodyHostCutover_test.cpp
     client/BodyFeelMatrix_test.cpp
