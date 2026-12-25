@@ -313,7 +313,7 @@ TEST_F(FarWorldCapturePlan, TimeLimitedPumpsPlanTheSameTiles) {
     world = std::make_shared<Systems::SHIELD_WorldSystem>(nullptr, nullptr, params, 1337);
     policy.pristine_identity = WorldFarVolumeIdentity(
         *world, FarCaveMode::BandLimited, FarVolumeNumericProfile::RawFloat, 4);
-    const std::array<FarTileKey, 4> keys{{{1, 0, 0}, {1, -1, 0}, {2, 0, -1}, {3, 0, 0}}};
+    const std::array<FarTileKey, 4> keys{{{1, -1, -1}, {1, 0, -1}, {1, -1, 0}, {1, 0, 0}}};
     ASSERT_EQ(plan.SetWanted(keys), Plan::Error::None);
     ASSERT_NO_FATAL_FAILURE(Capture());
     ASSERT_NO_FATAL_FAILURE(Build());

@@ -1238,7 +1238,8 @@ std::uint64_t FarWorldAuthorityProducer::pump_capture(std::uint64_t budget,
                 return work;
             }
         }
-        while (work < budget && !frame_slice.expired()) {
+        // A slice spent before the first look still advances one unit, so loading always ends.
+        while (work < budget && (work == 0 || !frame_slice.expired())) {
             if (impl_->active->deadline.expired()) {
                 cancel_capture();
                 impl_->error = Error::SourceReadExpired;
@@ -2072,7 +2073,8 @@ struct FarWorldAuthorityProducer::FrozenComposition {
         try {
             const auto scope = context->world->acquire_worldgen_sample_scope();
             while (result.work < budget) {
-                if (!discovery && context->world_owner && context->limits.ShouldYield())
+                if (!discovery && context->world_owner && result.work != 0 &&
+                    context->limits.ShouldYield())
                     break;
                 if (!FrozenContext::Current(context.get())) {
                     const auto impl = context->producer.lock();

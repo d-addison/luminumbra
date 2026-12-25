@@ -514,11 +514,19 @@ TEST_F(LiveLadderWater, LoadingPumpsYieldOnTimeAndUploadTheSameTiles) {
     ASSERT_NO_FATAL_FAILURE(Settle());
     ASSERT_NO_FATAL_FAILURE(StepWater(100));
     std::uint64_t max_cost = 0;
-    unsigned planning_pumps = 0;
-    for (unsigned i = 0; i < 4096 && controller.phase() != Controller::Phase::Waiting; ++i) {
-        const bool planning = controller.phase() == Controller::Phase::Planning;
+    unsigned planning_pumps = 0, admission_pumps = 0;
+    // The two later phases end because every pump gets some work done, however little.
+    for (unsigned source = 0; controller.phase() != Controller::Phase::Waiting;) {
+        const auto before = controller.phase();
+        const bool planning = before == Controller::Phase::Planning;
+        const bool admission = before == Controller::Phase::Admission;
+        ASSERT_LT(source += !planning && !admission, 4096u);
+        const auto work = controller.work().capture_work + controller.work().admission_work;
         const auto start = ticks;
         ASSERT_NE(controller.Pump(++frame, true, {}, /*loading=*/true), Controller::Phase::Refused);
+        if (planning || admission)
+            ASSERT_GT(controller.work().capture_work + controller.work().admission_work, work);
+        admission_pumps += admission;
         if (planning) {
             ++planning_pumps;
             max_cost = std::max(max_cost, ticks - start);
@@ -527,12 +535,37 @@ TEST_F(LiveLadderWater, LoadingPumpsYieldOnTimeAndUploadTheSameTiles) {
     }
     ASSERT_EQ(controller.phase(), Controller::Phase::Waiting);
     EXPECT_GT(planning_pumps, 4u);
+    EXPECT_GT(admission_pumps, 4u);
     // One operation and the return path may still look at the clock.
     EXPECT_LE(max_cost, 6u * probes_per_ms);
     ASSERT_NO_FATAL_FAILURE(FinishBuild());
     ASSERT_NO_FATAL_FAILURE(AdvanceAndCapture());
     EXPECT_EQ(renderer.Diagnostic().manifest_fingerprint, manifest);
     EXPECT_EQ(UploadHashes(), hashes);
+}
+
+// One slow step can spend the whole slice before the next look at the clock. Such a pump must
+// still advance, or loading never ends.
+TEST_F(LiveLadderWater, SpentSliceStillAdvancesPlanningAndAdmission) {
+    limits.loading_ticks_per_pump = 4;
+    ASSERT_NO_FATAL_FAILURE(Settle());
+    ASSERT_NO_FATAL_FAILURE(StepWater(100));
+    for (const auto wanted : {Controller::Phase::Planning, Controller::Phase::Admission}) {
+        clock_step = 0;
+        // An unlimited pump reads the source itself; a sliced one polls the I/O thread, which
+        // pumps this fast would outrun.
+        for (unsigned i = 0; i < 4096 && controller.phase() != wanted; ++i)
+            ASSERT_NE(controller.Pump(++frame, controller.phase() == Controller::Phase::Source),
+                      Controller::Phase::Refused);
+        ASSERT_EQ(controller.phase(), wanted);
+        clock_step = 8 * probes_per_ms;
+        for (unsigned i = 0; i < 64 && controller.phase() == wanted; ++i) {
+            const auto work = controller.work().capture_work + controller.work().admission_work;
+            ASSERT_NE(controller.Pump(++frame, true, {}, /*loading=*/true),
+                      Controller::Phase::Refused);
+            ASSERT_GT(controller.work().capture_work + controller.work().admission_work, work) << i;
+        }
+    }
 }
 
 TEST_F(LiveLadderWater, ExplicitCaptureIncludesMinorDriftAndRefusedReadPreservesServing) {

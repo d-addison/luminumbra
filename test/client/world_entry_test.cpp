@@ -1763,16 +1763,28 @@ TEST(WorldEntryWiring, PresentationWaitPrecedesBothActivationsAndCapture) {
     const auto preload = source.substr(preload_start, preload_end - preload_start);
     EXPECT_EQ(preload.find("world->update("), std::string::npos);
     EXPECT_NE(preload.find("PrepareInitialWaterPresentationNear("), std::string::npos);
-    // Water preparation never streams, so it must use the admission anchor (the spawn
-    // point) at both call sites, never the camera, which may sit outside the admitted band.
+    // Water preparation never streams, so world entry must use the admission anchor (the spawn
+    // point), never the camera, which may sit outside the admitted band. Captures start there
+    // too and judge the camera's surroundings only when the camera is outside that band.
     std::size_t water_calls = 0;
     for (auto at = source.find("PrepareInitialWaterPresentationNear("); at != std::string::npos;
          at = source.find("PrepareInitialWaterPresentationNear(", at + 1)) {
         ++water_calls;
         const auto call = source.substr(at, source.find(';', at) - at);
-        EXPECT_NE(call.find("GetMetadata().spawnPoint"), std::string::npos);
+        const bool entry = at >= preload_start && at < preload_end;
+        EXPECT_NE(call.find(entry ? "GetMetadata().spawnPoint" : "center"), std::string::npos);
         EXPECT_EQ(call.find("g_camera->Position"), std::string::npos);
     }
+    const auto capture_start = source.find("return timelapse_water.prepare(");
+    ASSERT_NE(capture_start, std::string::npos);
+    const auto capture =
+        source.substr(capture_start, source.find("};", capture_start) - capture_start);
+    const auto band = capture.find("CameraInSpawnBand(");
+    const auto at_spawn = capture.find("prepare_band(spawn)");
+    const auto at_camera = capture.find("prepare_band(g_camera->Position)");
+    EXPECT_LT(band, at_spawn);
+    EXPECT_LT(at_spawn, at_camera);
+    EXPECT_NE(at_camera, std::string::npos);
     EXPECT_EQ(water_calls, 2u);
     EXPECT_EQ(preload.find("TickSimulation("), std::string::npos);
     EXPECT_NE(preload.find("ObserveWorldPresentation("), std::string::npos);
