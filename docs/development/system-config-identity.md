@@ -33,7 +33,7 @@ parameter emits its `SysParam` id as u8, then a scalar type tag and little-endia
 After the registry slots, v4 appends these fixed-width little-endian values without
 padding: finite hydrology (u8, 0 or 1), rain scale (i32, modulo-2^32 representation), region
 work limit (u64), hold ticks (u32), reduced cadence shift (u8) and authority-rules
-revision (u32, 25 with active regions, 21 otherwise). All six values are included even when their
+revision (u32, 27 with active regions, 22 otherwise). All six values are included even when their
 associated feature is disabled. No float conversion loses adjacent integer values.
 The enabled defaults append `0119000000ffffffffffffffff1e0000000117000000`.
 The explicit historical revision-3 encoder starts with `system-config:v3:` and ends with
@@ -54,12 +54,12 @@ and reproduction integers would lose adjacent values if converted to binary32. S
 zeros remain distinct. FNV-1a uses offset
 14695981039346656037 and prime 1099511628211, with unsigned 64-bit wraparound. The result
 is 16 lowercase hex digits emitted without locale formatting. Shipped defaults serialize
-to **359 bytes → `51ac3566060bf9a8`** for revision 24 with active regions enabled.
+to **359 bytes → `bf6db63ff12b73ff`** for revision 27 with active regions enabled.
 The final 20 bytes are ASCII `regional-cadence:v1:`, appended after the calendar
 only for enabled configurations at revision 9 or later. This distinguishes the earlier enabled
 revision-9 profile (**339 bytes → `bf48b15682a969bd`**) before elapsed consumers
 and fixed-tick regional water were activated.
-The off profile uses revision 21 and **339 bytes → `d1a78ca3525730e8`**.
+The off profile uses revision 22 and **339 bytes → `9efc075f55a44727`**.
 The explicit legacy revision-3 encoder still yields **297 bytes → `60ab3c242d54ce89`**. The independent stdlib computation in
 `test/tools/test_system_config_identity.py` resolves JSON inputs through binary32 as
 SystemConfig does, applies effective fallback/clamping/count conversion, encodes with
@@ -99,7 +99,7 @@ still requires a boot contract supplying its stable IDs and cursor.
 Regional foliage pages, plant ownership and water continuation use the existing
 identity slots. Enabled active regions select fixed-tick regional water in production.
 These consumers add no configuration field or mutable-state hash binding.
-Revisions 10 through 24 change the rules identity as described below.
+Revisions 10 through 27 change the rules identity as described below.
 Persistence resource limits and autosave intervals remain outside the simulation identity.
 
 `GameSession` supplies the current finite-hydrology boolean, signed rain scale, all
@@ -130,7 +130,7 @@ Deliberate exclusions from the setter audit:
   locate content, and required-client-asset lists validate client files; neither is a
   simulation rule value. Worldgen content is bound separately by the preset identity below.
 
-The encoder selects authority-rules revision 25 with active regions and 21
+The encoder selects authority-rules revision 27 with active regions and 22
 otherwise. Admission distinguishes compiled rules and configured values. It retains the resolved
 calendar that the admission identity already folds in. The shipping identity
 changed from `49f694fd70645bcc` to the revision-4 value `2f2a9405252345a8` when the revision
@@ -246,6 +246,35 @@ the shipping configuration to `e036440a9367a6d2` and the off profile to
 `d1a78ca3525730e8`. Peers, replays and saves from revision 25 (20 without active
 regions) are refused.
 
+`kAuthorityRulesRevision` 27 (`kNonRegionalAuthorityRulesRevision` 22) covers these
+rules, which landed together. All but the regional wildlife rules apply in both modes:
+
+- **Hands.** The host can put an item into a free hand, or take one out, within a body
+  step. A command that carries press 1 can release such an item. After a reset of the
+  input (a reconnect or a change of control) the held item counts as taken by press 1,
+  so the first press can let go of it. Commands from before the reset are still refused
+  by their epoch. An item that is put down on uneven ground comes to rest on it.
+- **Belongings.** Bodies have a pack, and placed containers hold items. Opening, closing,
+  taking, storing, arranging, stowing and eating are session actions, checked by the host
+  tick and hashed. The item, container and body tables join the content that peers compare.
+- **Body needs and fires.** Hunger, warmth, wetness and tiredness advance with the tick.
+  Players can feed fires and stand in their warmth.
+- **Danger.** Live plants burn, sicken and grow back. Spread and lightning ignition follow
+  a saved rule of each world, which is off by default.
+- **Bodies.** A character's kind sets its body size, eye height and the origin of the
+  ray that chooses what an action reaches. The kind is part of the session roster.
+- **Solid scenery.** Trees, boulders and structures have collision shapes.
+- **Generated world.** Every lake lies below the ground that holds it, and plants and
+  ground materials mix gradually where two biomes meet.
+- **Creatures.** Creatures can fly, keep their body between simulation tiers, saves and
+  joins, and wild animals follow the habitat and spacing rules of their region.
+- **Loose and thrown items, tracks and places.** They are simulated or recorded by the
+  host tick, saved and hashed.
+
+The shipping configuration advances to `bf6db63ff12b73ff` and the off profile to
+`9efc075f55a44727`. Peers, replays and saves from revision 26 (21 without active
+regions) are refused.
+
 The same step to `kNonRegionalAuthorityRulesRevision` 21 also floors a water source to its
 cell before subtracting the chunk origin. Without active regions, sources at negative
 fractional positions could fill the next cell; positions at or above zero and whole metres
@@ -258,7 +287,7 @@ revision-8 identity `bafe22eabc5fc385` refuse peer and replay admission before
 advancement. Historical replay parsing remains available for inspection. Save admission requires the plant envelope even after extinction.
 Older regional saves without a creature binding validate the roster against the resolved policy
 before adoption. Bound ledgers also require matching content on reload. Save
-metadata and region manifests require [authority rules revision 26](@ref simulation-authority-compatibility).
+metadata and region manifests require [authority rules revision 27](@ref simulation-authority-compatibility).
 World-state, water and replay checkpoint encodings remain unchanged.
 
 The current vectors in `SystemConfig_test.cpp` cover the complete encoding
@@ -282,7 +311,7 @@ revision-3 identity `60ab3c242d54ce89`, earlier authority identity
 Existing matching codec literals are fixtures, not a live admission fallback.
 Hello version and wire layout are unchanged.
 
-The current historical-defaults-off configuration has identity `515b38a7a47f06ac`.
+The current historical-defaults-off configuration has identity `3516c62c76ef0a1b`.
 Its explicit revision-3 identity remains `74f285c5fa387d66`. Newly created worlds
 record the current render calendar even when active regions are disabled, so the
 live identity continues to follow that marker.

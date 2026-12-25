@@ -365,7 +365,7 @@ TEST(SaveFormatFreeze, ManifestRejectsMalformedUnboundedAndAmbiguousDocuments) {
     invalid["format_minor"] = 65536;
     ExpectCorrupt(SaveArtifact::Manifest, invalid.dump());
     invalid["format_minor"] = 0;
-    invalid["authorityRulesRevision"] = 26;
+    invalid["authorityRulesRevision"] = 27;
     ExpectCorrupt(SaveArtifact::Manifest, invalid.dump(4) + "\n");
 }
 
