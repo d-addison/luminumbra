@@ -144,6 +144,30 @@ constexpr bool PresentationPolicyBlocksUntilReady() {
 }
 static_assert(PresentationPolicyBlocksUntilReady());
 
+// Loading pumps yield early to keep the screen drawing, so a slow PC spends more
+// frames on the same work. Only the wall deadline may end that wait.
+constexpr bool FarLandPreparationIsBoundedByTimeOnly() {
+    using Luminumbra::Client::kWorldPresentationFrameDeadline;
+    WorldPresentationGate gate;
+    for (unsigned frame = 0; frame <= kWorldPresentationFrameDeadline; ++frame)
+        if (gate.observe({}, 0s, true) != WorldPresentationState::Waiting)
+            return false;
+    if (gate.observe({}, 0s) != WorldPresentationState::Waiting)
+        return false;
+    return gate.observe({}, Luminumbra::Client::kWorldPresentationWallDeadline, true) ==
+           WorldPresentationState::TimedOut;
+}
+static_assert(FarLandPreparationIsBoundedByTimeOnly());
+
+constexpr bool PresentationStepsReportFarLand() {
+    using Luminumbra::Client::DescribeWorldPresentation;
+    const auto planning = DescribeWorldPresentation(true, 30, 120);
+    return planning.fraction == 0.25f && planning.done == 30 && planning.total == 120 &&
+           DescribeWorldPresentation(true, 0, 0).total == 1 &&
+           DescribeWorldPresentation(false, 30, 120).done == 0;
+}
+static_assert(PresentationStepsReportFarLand());
+
 constexpr bool PresentationFailurePolicy() {
     WorldPresentationGate waiting;
     if (waiting.permits_entry(false, true) || waiting.permits_entry(true, true)) {

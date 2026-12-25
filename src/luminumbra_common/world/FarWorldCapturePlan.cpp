@@ -334,6 +334,12 @@ void FarWorldCapturePlan::Reset() {
 bool FarWorldCapturePlan::active() const {
     return impl_->pending != nullptr;
 }
+std::size_t FarWorldCapturePlan::planned() const {
+    return active() ? impl_->cursor : 0;
+}
+std::size_t FarWorldCapturePlan::wanted() const {
+    return active() ? impl_->count : 0;
+}
 std::shared_ptr<const FarWorldCapturePlan::Image> FarWorldCapturePlan::accepted() const {
     return impl_->accepted;
 }

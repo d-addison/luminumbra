@@ -49,6 +49,26 @@ struct WorldPresentationReadiness {
     }
 };
 
+// What the loading screen says while the first view is prepared.
+struct WorldPresentationStep {
+    const char* text = "Preparing world presentation";
+    float fraction = 0.0f;
+    std::size_t done = 0, total = 1;
+    const char* unit = "Streaming terrain";
+};
+constexpr WorldPresentationStep
+DescribeWorldPresentation(bool preparing_far_land, std::size_t planned, std::size_t wanted) {
+    if (!preparing_far_land)
+        return {};
+    if (wanted == 0)
+        return {"Building distant land", 0.0f, 0, 1, "Distant land"};
+    return {"Planning distant land",
+            static_cast<float>(planned) / static_cast<float>(wanted),
+            planned,
+            wanted,
+            "Distant tiles"};
+}
+
 enum class WorldPresentationState {
     Waiting,
     Ready,
@@ -57,15 +77,19 @@ enum class WorldPresentationState {
 
 // Clock-free policy: the owner supplies elapsed steady-clock time and one
 // observation per rendered frame. A new view shares the original deadline;
-// timeout latches until world replacement.
+// timeout latches until world replacement. Frames spent preparing distant land
+// are cut short on purpose to keep the screen drawing, so only the wall
+// deadline bounds them.
 class WorldPresentationGate {
 public:
     constexpr WorldPresentationState observe(const WorldPresentationReadiness& readiness,
-                                             std::chrono::steady_clock::duration elapsed) {
+                                             std::chrono::steady_clock::duration elapsed,
+                                             bool preparing_far_land = false) {
         if (m_state != WorldPresentationState::Waiting) {
             return m_state;
         }
-        ++m_frames;
+        if (!preparing_far_land)
+            ++m_frames;
         ++m_view_frames;
         m_missing = readiness.missing();
         if (readiness.ready() && m_view_frames >= kWorldPresentationMinimumFrames) {

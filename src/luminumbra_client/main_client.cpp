@@ -5753,6 +5753,10 @@ int main(int argc, char* argv[]) {
         double phases = 0;
         double nested_foliage = 0;
     } entry_presentation_work;
+    const auto world_presentation_step = [&] {
+        const auto far = renderPipeline.far_land_preparation();
+        return Luminumbra::Client::DescribeWorldPresentation(far.active, far.planned, far.wanted);
+    };
     auto wait_for_world_presentation = [&]() {
         std::size_t entry_horizon_wanted = 0, entry_horizon_missing = 0;
         std::size_t entry_horizon_stale = 0, entry_horizon_pending = 0;
@@ -5832,7 +5836,9 @@ int main(int argc, char* argv[]) {
         }
         const bool was_waiting = entry_presentation_gate.waiting();
         entry_presentation_gate.observe(
-            readiness, std::chrono::steady_clock::now() - entry_presentation_started_at);
+            readiness,
+            std::chrono::steady_clock::now() - entry_presentation_started_at,
+            renderPipeline.far_land_preparation().active);
         if (was_waiting && entry_presentation_gate.timed_out()) {
             log_presentation_timeout(entry_presentation_gate);
             if (world) {
@@ -6548,10 +6554,17 @@ int main(int argc, char* argv[]) {
             g_uiManager->ShowMessage(message);
     };
     const auto draw_visit_loading = [&] {
-        const auto activity = gameSession.visiting() ? std::string("Preparing world presentation")
-                                                     : together->Activity();
-        const float progress = gameSession.visiting() ? 0.95f : together->progress().value_or(0.0f);
-        Luminumbra::Client::DrawLoadingOverlay(activity, progress, 0, 1, "Hosted world");
+        if (gameSession.visiting()) {
+            const auto step = world_presentation_step();
+            Luminumbra::Client::DrawLoadingOverlay(step.text,
+                                                   0.95f + 0.05f * step.fraction,
+                                                   static_cast<int>(step.done),
+                                                   step.total,
+                                                   step.unit);
+        } else {
+            Luminumbra::Client::DrawLoadingOverlay(
+                together->Activity(), together->progress().value_or(0.0f), 0, 1, "Hosted world");
+        }
         visit_loading_visible = true;
         bool leave = std::exchange(visit_cancel_pressed, false);
         if (g_app.overlay.imgui_enabled) {
@@ -7394,12 +7407,24 @@ int main(int argc, char* argv[]) {
                 if (together && together->screen != Luminumbra::Client::VisitScreen::None) {
                     load_visit();
                 } else if (world_entry.active()) {
-                    Luminumbra::Client::DrawLoadingOverlay(
-                        Luminumbra::Client::WorldEntryStageName(world_entry.stage()),
-                        world_entry.progress(),
-                        static_cast<int>(world_entry.stage()),
-                        static_cast<std::size_t>(Luminumbra::Client::WorldEntryStage::Count),
-                        "Stages complete");
+                    constexpr auto stages =
+                        static_cast<std::size_t>(Luminumbra::Client::WorldEntryStage::Count);
+                    if (world_entry.stage() == Luminumbra::Client::WorldEntryStage::Activate) {
+                        const auto step = world_presentation_step();
+                        Luminumbra::Client::DrawLoadingOverlay(
+                            step.text,
+                            world_entry.progress() + step.fraction / static_cast<float>(stages),
+                            static_cast<int>(step.done),
+                            step.total,
+                            step.unit);
+                    } else {
+                        Luminumbra::Client::DrawLoadingOverlay(
+                            Luminumbra::Client::WorldEntryStageName(world_entry.stage()),
+                            world_entry.progress(),
+                            static_cast<int>(world_entry.stage()),
+                            stages,
+                            "Stages complete");
+                    }
                     if (g_app.overlay.imgui_enabled) {
                         ImGui::SetNextWindowPos(ImVec2(20.0f, 20.0f));
                         ImGui::Begin("World entry controls",
@@ -7445,8 +7470,12 @@ int main(int argc, char* argv[]) {
                         // The preload draw is never presented as an in-game frame.
                         window_host.clear();
                         if (waiting) {
-                            Luminumbra::Client::DrawLoadingOverlay(
-                                "Preparing world presentation", 0.95f, 0, 1, "Streaming terrain");
+                            const auto step = world_presentation_step();
+                            Luminumbra::Client::DrawLoadingOverlay(step.text,
+                                                                   0.95f + 0.05f * step.fraction,
+                                                                   static_cast<int>(step.done),
+                                                                   step.total,
+                                                                   step.unit);
                         } else {
                             activate_loaded_world();
                         }

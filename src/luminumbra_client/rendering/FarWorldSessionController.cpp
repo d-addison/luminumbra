@@ -76,10 +76,12 @@ bool FarWorldSessionQualificationLimits::Complete() const noexcept {
         !Finite(planning_operations) || !Finite(admission_operations) ||
         !Finite(operations_per_pump) ||
         (warmup_operations_per_pump && !Finite(warmup_operations_per_pump)) ||
-        (live_ticks_per_pump && !Finite(live_ticks_per_pump)) || !Finite(sampling.max_bytes) ||
-        !Finite(sampling.max_height_samples) || !Finite(sampling.max_density_samples) ||
-        !Finite(sampling.max_water_samples) || !Finite(transaction_samples.height) ||
-        !Finite(transaction_samples.density) || !Finite(transaction_samples.water))
+        (live_ticks_per_pump && !Finite(live_ticks_per_pump)) ||
+        (loading_ticks_per_pump && !Finite(loading_ticks_per_pump)) ||
+        !Finite(sampling.max_bytes) || !Finite(sampling.max_height_samples) ||
+        !Finite(sampling.max_density_samples) || !Finite(sampling.max_water_samples) ||
+        !Finite(transaction_samples.height) || !Finite(transaction_samples.density) ||
+        !Finite(transaction_samples.water))
         return false;
     for (const auto value : {read.members,
                              read.records,
@@ -425,8 +427,11 @@ void FarWorldSessionController::PlanAdmission() {
     }
     phase_ = Phase::Admission;
 }
-FarWorldSessionController::Phase FarWorldSessionController::Pump(
-    std::uint64_t frame, bool benchmark_warmup, const Producer::BeforeCopy& before_copy) {
+FarWorldSessionController::Phase
+FarWorldSessionController::Pump(std::uint64_t frame,
+                                bool benchmark_warmup,
+                                const Producer::BeforeCopy& before_copy,
+                                bool loading) {
     CheckOwner();
     if (!impl_ || !impl_->producer)
         return phase_;
@@ -443,8 +448,10 @@ FarWorldSessionController::Phase FarWorldSessionController::Pump(
     // Keep the hard transaction and source deadlines independent of this
     // frame's yield point. All nested cursors share one rearmed slice.
     state.frame_slice = {};
-    const auto duration = state.limits.live_ticks_per_pump;
-    if (!benchmark_warmup && duration) {
+    const auto duration = loading            ? state.limits.loading_ticks_per_pump
+                          : benchmark_warmup ? 0
+                                             : state.limits.live_ticks_per_pump;
+    if (duration) {
         const auto& clock = state.limits.capture.clock;
         const auto now = clock.now(clock.context);
         const auto room = std::numeric_limits<std::uint64_t>::max() - now;
@@ -697,6 +704,12 @@ void FarWorldSessionController::Cancel() {
     refusal_ = FarWorldRefusal::None;
     failure_ = {};
     work_ = {};
+}
+FarWorldSessionController::Progress FarWorldSessionController::planning() const {
+    CheckOwner();
+    if (!impl_ || phase_ != Phase::Planning)
+        return {};
+    return {impl_->plan.planned(), impl_->plan.wanted()};
 }
 FarWorldSessionController::Phase FarWorldSessionController::phase() const {
     CheckOwner();

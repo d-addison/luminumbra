@@ -501,6 +501,40 @@ TEST_F(LiveLadderWater, SignificantChangePacesSourcePlanningAndAdmission) {
     EXPECT_EQ(UploadHashes(), hashes);
 }
 
+// Behind the loading screen a pump may take many operations, but not more time
+// than the screen can go without a frame (#2979).
+TEST_F(LiveLadderWater, LoadingPumpsYieldOnTimeAndUploadTheSameTiles) {
+    ASSERT_NO_FATAL_FAILURE(StepWater(100));
+    ASSERT_NO_FATAL_FAILURE(FinishWarmup());
+    const auto manifest = renderer.Diagnostic().manifest_fingerprint;
+    const auto hashes = UploadHashes();
+    ASSERT_NE(hashes[0], 0u);
+
+    limits.loading_ticks_per_pump = 4;
+    ASSERT_NO_FATAL_FAILURE(Settle());
+    ASSERT_NO_FATAL_FAILURE(StepWater(100));
+    std::uint64_t max_cost = 0;
+    unsigned planning_pumps = 0;
+    for (unsigned i = 0; i < 4096 && controller.phase() != Controller::Phase::Waiting; ++i) {
+        const bool planning = controller.phase() == Controller::Phase::Planning;
+        const auto start = ticks;
+        ASSERT_NE(controller.Pump(++frame, true, {}, /*loading=*/true), Controller::Phase::Refused);
+        if (planning) {
+            ++planning_pumps;
+            max_cost = std::max(max_cost, ticks - start);
+            EXPECT_LE(controller.planning().done, controller.planning().total);
+        }
+    }
+    ASSERT_EQ(controller.phase(), Controller::Phase::Waiting);
+    EXPECT_GT(planning_pumps, 4u);
+    // One operation and the return path may still look at the clock.
+    EXPECT_LE(max_cost, 6u * probes_per_ms);
+    ASSERT_NO_FATAL_FAILURE(FinishBuild());
+    ASSERT_NO_FATAL_FAILURE(AdvanceAndCapture());
+    EXPECT_EQ(renderer.Diagnostic().manifest_fingerprint, manifest);
+    EXPECT_EQ(UploadHashes(), hashes);
+}
+
 TEST_F(LiveLadderWater, ExplicitCaptureIncludesMinorDriftAndRefusedReadPreservesServing) {
     const auto serial = producer->capture_status().serving_serial;
     ASSERT_NO_FATAL_FAILURE(StepWater(2));

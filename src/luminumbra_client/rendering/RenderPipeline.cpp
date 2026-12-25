@@ -1921,16 +1921,25 @@ void RenderPipeline::prepare_far_world_session(Systems::SHIELD_WorldSystem& worl
         state.previous = state.wanted;
     const bool warmup = presentation == UploadPresentation::Loading || benchmark_warmup;
     const auto pump_begin = std::chrono::steady_clock::now();
-    state.controller->Pump(m_far_world_frame + 1, warmup, [&] {
+    const auto before_copy = [&] {
         if (copy_only)
             drain();
-    });
+    };
+    const bool loading = presentation == UploadPresentation::Loading;
+    state.controller->Pump(m_far_world_frame + 1, warmup, before_copy, loading);
     // Keep the benchmark's wait and pump intervals disjoint.
     state.pump_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pump_begin)
             .count() -
         (copy_only ? state.wait_ms : 0.0);
     state.pumped_while_settling = presentation == UploadPresentation::Settled;
+}
+
+RenderPipeline::FarLandPreparation RenderPipeline::far_land_preparation() const {
+    if (!m_far_session || !m_far_session->controller)
+        return {};
+    const auto planning = m_far_session->controller->planning();
+    return {m_far_session->awaiting_authority(), planning.done, planning.total};
 }
 
 void RenderPipeline::attach_farlod_job_system(JobSystem* job_system) {

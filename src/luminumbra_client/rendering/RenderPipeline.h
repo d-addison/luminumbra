@@ -1137,6 +1137,12 @@ public:
     // Installed only for a Ladder request. Binding waits for the saved world's
     // publication boundary, and is renewed after each world swap.
     void enable_far_world_session(JobSystem& jobs, const FarSessionHost& host);
+    // Distant land still being built for this world, for the loading screen.
+    struct FarLandPreparation {
+        bool active = false;
+        std::size_t planned = 0, wanted = 0;
+    };
+    FarLandPreparation far_land_preparation() const;
     const FarLadderBindingReport& far_ladder_binding_report() const noexcept {
         return m_far_ladder_binding;
     }

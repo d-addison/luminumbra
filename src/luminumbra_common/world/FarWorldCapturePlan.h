@@ -77,6 +77,9 @@ public:
     // Drop the binding and monotone history before using another world/epoch.
     void Reset();
     bool active() const;
+    // Finished tiles of the active plan and how many it was asked for.
+    std::size_t planned() const;
+    std::size_t wanted() const;
     std::shared_ptr<const Image> accepted() const;
 
 private:

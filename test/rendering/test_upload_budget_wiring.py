@@ -1957,7 +1957,7 @@ class UploadBudgetWiring(unittest.TestCase):
                          r"if \(before_copy\) before_copy\(\); const auto error = copy_published\(")
         self.assertLess(prepare.index("quiesce_streaming_jobs_for_save()"), prepare.index("->Pump("))
         pump = body(read(RENDERING / "FarWorldSessionController.cpp"),
-                    "FarWorldSessionController::Phase FarWorldSessionController::Pump(")
+                    "FarWorldSessionController::Pump(")
         self.assertRegex(compact(pump), r"pump_capture\(.*?, before_copy\)")
         waiting = body(pump, "else if (phase_ == Phase::Waiting)")
         self.assertIn("FarWorldHandoffTargetReady", waiting)
@@ -2035,6 +2035,8 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("state.controller->Request(state.wanted)", prepare)
         self.assertIn("state.host.benchmark_warmup && state.host.benchmark_warmup()", prepare)
         self.assertIn("state.controller->Pump(m_far_world_frame + 1, warmup,", prepare)
+        # Loading frames are cut short by time, benchmark warmup only by operations.
+        self.assertIn("const bool loading = presentation == UploadPresentation::Loading;", prepare)
         frame = body(self.pipeline, "void RenderPipeline::render_frame(")
         self.assertLess(frame.index("prepare_far_world_session(world_system, camera, presentation)"),
                         frame.index("select_frame_far_world("))
@@ -2113,7 +2115,7 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertLess(refused.index("impl_->Record("), refused.index("impl_->plan.Cancel()"))
         cancel = body(controller, "void FarWorldSessionController::Cancel(")
         self.assertLess(cancel.index("impl_->Record("), cancel.index("impl_->plan.Cancel()"))
-        pump = body(controller, "FarWorldSessionController::Phase FarWorldSessionController::Pump(")
+        pump = body(controller, "FarWorldSessionController::Pump(")
         self.assertRegex(pump, r"if \(phase_ == Phase::Complete\)\s*state.Record\(")
         session = read(ROOT / "src/luminumbra_common/world/GameSession.cpp")
         boundary = body(session, "bool GameSession::PumpFarWorldAuthorityCapture(")

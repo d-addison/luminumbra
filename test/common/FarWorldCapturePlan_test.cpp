@@ -305,6 +305,60 @@ TEST_F(FarWorldCapturePlan, PumpsRespectOperationAllowance) {
     EXPECT_EQ(plan.accepted(), accepted);
 }
 
+// The loading screen cuts pumps short by time (#2979). Where a pump stops must
+// not change what is planned.
+TEST_F(FarWorldCapturePlan, TimeLimitedPumpsPlanTheSameTiles) {
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.caves_enabled = false;
+    world = std::make_shared<Systems::SHIELD_WorldSystem>(nullptr, nullptr, params, 1337);
+    policy.pristine_identity = WorldFarVolumeIdentity(
+        *world, FarCaveMode::BandLimited, FarVolumeNumericProfile::RawFloat, 4);
+    const std::array<FarTileKey, 4> keys{{{1, 0, 0}, {1, -1, 0}, {2, 0, -1}, {3, 0, 0}}};
+    ASSERT_EQ(plan.SetWanted(keys), Plan::Error::None);
+    ASSERT_NO_FATAL_FAILURE(Capture());
+    ASSERT_NO_FATAL_FAILURE(Build());
+    const auto whole = plan.accepted();
+    ASSERT_EQ(whole->tiles.size(), keys.size());
+
+    // Every look at the clock is one tick, and a pump may take 700 of them.
+    struct SliceClock {
+        mutable std::uint64_t now = 0;
+    } clock;
+    FarFrozenCaptureDeadline slice{
+        [](const void* context) noexcept { return ++static_cast<const SliceClock*>(context)->now; },
+        &clock,
+        0};
+    auto timed = sampling;
+    timed.frame_slice = &slice;
+    Plan cut{pool};
+    ASSERT_EQ(cut.SetWanted(keys), Plan::Error::None);
+    ASSERT_TRUE(cut.Start(producer, world, policy, timed, limits).ok());
+    EXPECT_EQ(cut.wanted(), keys.size());
+    unsigned pumps = 0;
+    std::size_t planned = 0;
+    for (; pumps < 10'000 && cut.active(); ++pumps) {
+        slice.expires_at = clock.now + 700;
+        const auto result = cut.Pump(1u << 20);
+        ASSERT_TRUE(result.ok()) << static_cast<int>(result.error);
+        EXPECT_LE(result.work, 700u);
+        if (cut.active()) {
+            EXPECT_GE(cut.planned(), planned);
+            planned = cut.planned();
+        }
+    }
+    EXPECT_GT(pumps, 100u);
+    EXPECT_GT(planned, 0u);
+    const auto sliced = cut.accepted();
+    ASSERT_NE(sliced, nullptr);
+    ASSERT_EQ(sliced->tiles.size(), whole->tiles.size());
+    ASSERT_EQ(sliced->spans.size(), whole->spans.size());
+    for (std::size_t i = 0; i < whole->tiles.size(); ++i) {
+        EXPECT_EQ(sliced->tiles[i].key, whole->tiles[i].key);
+        EXPECT_EQ(sliced->tiles[i].request, whole->tiles[i].request);
+        EXPECT_EQ(sliced->spans[i].key, whole->spans[i].key);
+        EXPECT_EQ(sliced->spans[i].request, whole->spans[i].request);
+    }
+}
 TEST_F(FarWorldCapturePlan, EveryPlanReservationUnwindsAndInvalidInputsPreservePublication) {
     EXPECT_THROW(Plan{std::shared_ptr<FarVolumeMemoryPool>{}}, FarVolumeMemoryRefused);
     const auto controls = pool->used();
