@@ -484,19 +484,19 @@ pictures.
   tall (Lowhead 1620, Dipsnout 1850). A race whose model differs changes its row in
   `races.json`, not the model.
 - **View and action ray, per race**: `stance_eye_mm` lists the eye height standing, crouching and
-  prone (Lowhead 1500, 958, 337; absent means the standing eye minus what the capsule has
+  prone (Lowhead 1500, 958, 284; absent means the standing eye minus what the capsule has
   sunk) and an optional `view_forward_by_pitch` lists `[pitch in degrees, millimetres]`, level
   first and equal to `view_forward_mm`, so the eye comes forward as the view tips down. Lowhead
   has none: its eye sits where the model's eye is in every stance, so tipping the view adds
   nothing. Looking up holds the level value; `stance_forward_mm` gives the level offset
-  standing, crouching and prone (Lowhead 368, 533, 346; measured in the model's idle, crouch and
+  standing, crouching and prone (Lowhead 368, 533, 357; measured in the model's idle, crouch and
   crawl clips by `tools/assets/character_kit.py`) and the pitch list, when a race has one, adds
   what it adds to its level entry on top. The camera eases between stances, so the eye never
   jumps. The wall probe reaches past the eye and the near plane: each `wall_reach_mm` is larger
   than the stance's forward offset plus 100 mm, with the pitch curve's furthest point included.
-- **Dipsnout's view**: stance eyes 1620, 1098, 421 and level offsets 90, 350, 113. Its head tips
+- **Dipsnout's view**: stance eyes 1620, 1098, 419 and level offsets 63, 350, 107. Its head tips
   the eye into the cowl when the view looks down past about 65 degrees, so
-  `view_forward_by_pitch` is [[0,90],[-45,110],[-90,360]]: the eye comes forward on that curve in
+  `view_forward_by_pitch` is [[0,63],[-45,83],[-90,333]]: the eye comes forward on that curve in
   every stance (crouching straight down: 350 + 270 = 620 mm). The camera wall clamp (below) holds
   the camera back from walls at any of these offsets; the action ray starts at the same settled
   eye. `wall_reach_mm` [700, 900, 700] is set so the probe reaches past the furthest eye.

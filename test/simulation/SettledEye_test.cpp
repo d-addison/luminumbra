@@ -117,19 +117,19 @@ TEST(SettledEye, LowheadsSettledEyeIsTheModelsEyeAtEveryPitch) {
 }
 
 // Dipsnout's action ray starts where its camera does: out of the cowl when the view tips down.
-// Red: 90 mm at every pitch.
+// Red: 90 mm at every pitch (63 level since the second build of the model).
 TEST(SettledEye, DipsnoutsSettledEyeComesForwardOnTheTableCurve) {
     const auto table = Shipped();
     const auto& dipsnout = table.Find("dipsnout");
-    EXPECT_EQ(game::SettledForwardMm(dipsnout, 30 * kDegree, 0), 90);
-    EXPECT_EQ(game::SettledForwardMm(dipsnout, 0, 0), 90);
-    EXPECT_EQ(game::SettledForwardMm(dipsnout, -45 * kDegree, 0), 110);
-    EXPECT_EQ(game::SettledForwardMm(dipsnout, -90 * kDegree, 0), 360);
+    EXPECT_EQ(game::SettledForwardMm(dipsnout, 30 * kDegree, 0), 63);
+    EXPECT_EQ(game::SettledForwardMm(dipsnout, 0, 0), 63);
+    EXPECT_EQ(game::SettledForwardMm(dipsnout, -45 * kDegree, 0), 83);
+    EXPECT_EQ(game::SettledForwardMm(dipsnout, -90 * kDegree, 0), 333);
     EXPECT_EQ(game::SettledForwardMm(dipsnout, -90 * kDegree, 1), 620);
     EXPECT_EQ(game::SettledForwardMm(dipsnout, 0, 1), 350);
-    EXPECT_EQ(game::SettledForwardMm(dipsnout, 0, 2), 113);
+    EXPECT_EQ(game::SettledForwardMm(dipsnout, 0, 2), 107);
     EXPECT_EQ(game::SettleEye(&dipsnout, Stand(1, 0)).axis.y, 2000 + 1098);
-    EXPECT_EQ(game::SettleEye(&dipsnout, Stand(2, 0)).axis.y, 2000 + 421);
+    EXPECT_EQ(game::SettleEye(&dipsnout, Stand(2, 0)).axis.y, 2000 + 419);
 }
 
 TEST(SettledEye, EveryStanceAndPitchPutsTheEyeWhereTheRaceTableSays) {
