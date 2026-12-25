@@ -1842,7 +1842,7 @@ class PythonTestsRunnerTests(unittest.TestCase):
             "try:\n"
             "    if os.name == 'nt':\n"
             "        pathlib.Path('break.ready').write_text('ready', encoding='utf-8')\n"
-            "        time.sleep(30)\n"
+            "        for _ in range(600): time.sleep(0.05)\n"
             "    else:\n"
             "        handler(signal.SIGBREAK, None)\n"
             "finally:\n"
@@ -2574,7 +2574,8 @@ print('{me} saw {other}')
                     "try:\n"
                     "    print('before interrupt', flush=True)\n"
                     f"    pathlib.Path({marker!r}).write_text('ready', encoding='utf-8')\n"
-                    "    time.sleep(30)\n"
+                    # Short sleeps: a signal landing just before one long sleep is only seen when it ends.
+                    "    for _ in range(600): time.sleep(0.05)\n"
                     "finally:\n"
                     "    print('finally ran', file=sys.stderr, flush=True)\n"
                     "    sys.stdout.write('final fragment')\n"
@@ -2724,7 +2725,7 @@ print('{me} saw {other}')
             "try:\n"
             # The parent can interrupt as soon as the marker exists, even inside write_text.
             "    (root / 'cleanup.up').write_text('x', encoding='utf-8')\n"
-            "    time.sleep(60)\n"
+            "    for _ in range(1200): time.sleep(0.05)\n"
             "except KeyboardInterrupt:\n"
             "    (root / 'cleanup.began').write_text('x', encoding='utf-8')\n"
             "    time.sleep(0.6)\n"
