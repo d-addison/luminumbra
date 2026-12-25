@@ -31,9 +31,14 @@ class AssetAcquisition(unittest.TestCase):
         self.files = {"data/tree.lmesh": b"verified mesh", "data/leaf.ltex": b"verified texture"}
         self.pack, self.archive = self.make_archive(self.files)
 
-    def make_archive(self, members, *, link=None):
+    def make_archive(self, members, *, link=None, directories=()):
         buffer = io.BytesIO()
         with tarfile.open(fileobj=buffer, mode="w", format=tarfile.USTAR_FORMAT) as archive:
+            for name in directories:
+                info = tarfile.TarInfo(name)
+                info.type = tarfile.DIRTYPE
+                info.mode = 0o755
+                archive.addfile(info)
             for name, data in members.items():
                 info = tarfile.TarInfo(name)
                 info.size = len(data)
@@ -87,6 +92,16 @@ class AssetAcquisition(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.install(local=self.archive)
                 self.assertFalse((self.root / self.pack["install_dir"]).exists())
+
+    def test_directory_entries_for_pinned_parents_are_accepted_and_others_refused(self):
+        self.pack, self.archive = self.make_archive(self.files, directories=("data",))
+        target = self.install(local=self.archive)
+        self.assertEqual((target / "data/tree.lmesh").read_bytes(), self.files["data/tree.lmesh"])
+        self.pack, self.archive = self.make_archive(self.files, directories=("data", "elsewhere"))
+        self.pack["install_dir"] = "game-assets/tree/2.0.0"
+        with self.assertRaisesRegex(ValueError, "Unexpected archive member: elsewhere"):
+            self.install(local=self.archive)
+        self.assertFalse((self.root / self.pack["install_dir"]).exists())
 
     def test_file_hash_mismatch_refused_even_when_archive_hash_matches(self):
         self.pack, self.archive = self.make_archive(dict(self.files, **{"data/tree.lmesh": b"tampered mesh"}))

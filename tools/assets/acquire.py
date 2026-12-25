@@ -206,10 +206,15 @@ class BoundedReader(io.RawIOBase):
 
 def extract_verified(archive: Path, staging: Path, pack: dict, files: dict[str, dict]) -> None:
     seen = set()
+    # A tar written by `tar -c <dir>` lists each parent directory. Plain entries for the
+    # parents of pinned files are harmless; any other directory is still refused.
+    parents = {parent for name in files for parent in PurePosixPath(name).parents if str(parent) != "."}
     with gzip.open(archive, "rb") as compressed:
         bounded = BoundedReader(compressed, pack["archive"]["uncompressed_size"])
         with tarfile.open(fileobj=bounded, mode="r|") as source:
             for member in source:
+                if member.isdir() and not member.pax_headers and PurePosixPath(member.name) in parents:
+                    continue
                 if (not member.isfile() or member.name not in files or member.name in seen or
                         member.size != files[member.name]["size"] or member.pax_headers):
                     raise ValueError(f"Unexpected archive member: {member.name}")
