@@ -51,6 +51,7 @@ LocalBodySession::LocalBodySession(world::GameSession& session,
     : m_session(session)
     , m_camera(camera)
     , m_policy(std::move(policy))
+    , m_race(race)
     , m_live(live) {
     // Until the player has a visible mesh, the view needs only a root and an eye. The arm has
     // no joints.
@@ -385,9 +386,11 @@ void LocalBodySession::Present(float seconds) {
     m_view.reset();
     if (!m_joined || m_host->Detached())
         return;
-    const auto& heights = m_policy->stances.heights_mm;
-    const auto stance = std::min<std::size_t>(m_current.posture, heights.size() - 1);
-    const float drop = static_cast<float>(heights[0] - heights[stance]) / 1000.0f;
+    // The eye sinks to the race's own height for the stance, and sits further forward the
+    // further the view tips down. Both are the view only; the action ray does not read them.
+    const float drop = static_cast<float>(luminumbra::game::StanceEyeMm(m_race, 0) -
+                                          luminumbra::game::StanceEyeMm(m_race, m_current.posture)) /
+                       1000.0f;
     const float step = std::max(0.0f, seconds) * kStanceEyeSpeed;
     m_eyeDrop += std::clamp(drop - m_eyeDrop, -step, step);
 
@@ -396,6 +399,9 @@ void LocalBodySession::Present(float seconds) {
         return;
     auto pose = luminumbra::animation::MakeBindPose(m_skeleton);
     pose.joints[1].translation[1] -= m_eyeDrop;
+    pose.joints[1].translation[2] =
+        luminumbra::game::ViewForwardMm(m_race, static_cast<float>(m_current.pitch) / 256.0f) /
+        1000.0f;
 
     const float alpha = TickShare(seconds);
     glm::vec3 behind;

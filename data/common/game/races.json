@@ -6,6 +6,8 @@
       "selectable": true,
       "eye_height_mm": 1500,
       "view_forward_mm": 100,
+      "stance_eye_mm": [1500, 1026, 337],
+      "view_forward_by_pitch": [[0, 100], [-45, 120], [-90, 370]],
       "body_height_mm": 1620
     },
     "dipsnout": {

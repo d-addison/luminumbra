@@ -5,6 +5,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <fstream>
 #include <sstream>
 #include <utility>
@@ -74,6 +75,43 @@ void List(const Json& entry,
     out = next;
 }
 
+// A list of [pitch, millimetres] pairs, level first, pitches falling.
+void ParseForwardByPitch(const Json& entry,
+                         const std::string& where,
+                         RaceBody& race,
+                         std::vector<std::string>& errors) {
+    const auto found = entry.find("view_forward_by_pitch");
+    if (found == entry.end())
+        return;
+    const std::string name = where + ".view_forward_by_pitch";
+    if (!found->is_array() || found->empty() || found->size() > 8) {
+        errors.push_back(name + " must list 1 to 8 [pitch, millimetres] pairs");
+        return;
+    }
+    std::vector<RaceBody::ForwardAtPitch> list;
+    for (const auto& item : *found) {
+        if (!item.is_array() || item.size() != 2 || !item[0].is_number_integer() ||
+            !item[1].is_number_integer() || item[0].get<std::int64_t>() < -90 ||
+            item[0].get<std::int64_t>() > 0 || item[1].get<std::int64_t>() < -500 ||
+            item[1].get<std::int64_t>() > 500) {
+            errors.push_back(name + " pairs are a pitch from -90 to 0 and -500 to 500 mm");
+            return;
+        }
+        list.push_back({static_cast<std::int32_t>(item[0].get<std::int64_t>()),
+                        static_cast<std::int32_t>(item[1].get<std::int64_t>())});
+    }
+    for (std::size_t i = 1; i < list.size(); ++i)
+        if (list[i].pitch_deg >= list[i - 1].pitch_deg) {
+            errors.push_back(name + " pitches must fall from level to straight down");
+            return;
+        }
+    if (list.front().pitch_deg != 0 || list.front().forward_mm != race.view_forward_mm) {
+        errors.push_back(name + " must start level at view_forward_mm");
+        return;
+    }
+    race.view_forward_by_pitch = std::move(list);
+}
+
 void ParseRace(const std::string& id,
                const Json& entry,
                RaceBody& race,
@@ -84,8 +122,10 @@ void ParseRace(const std::string& id,
         errors.push_back(where + " must be an object");
         return;
     }
-    static constexpr std::array<std::string_view, 8> kKeys{"eye_height_mm",
+    static constexpr std::array<std::string_view, 10> kKeys{"eye_height_mm",
                                                            "view_forward_mm",
+                                                           "stance_eye_mm",
+                                                           "view_forward_by_pitch",
                                                            "body_height_mm",
                                                            "stance_heights_mm",
                                                            "stride_mm",
@@ -98,6 +138,8 @@ void ParseRace(const std::string& id,
     }
     Number(entry, "eye_height_mm", 600, 3000, race.eye_height_mm, where, errors);
     Number(entry, "view_forward_mm", -500, 500, race.view_forward_mm, where, errors);
+    List(entry, "stance_eye_mm", 100, 3000, race.stance_eye_mm, where, errors);
+    ParseForwardByPitch(entry, where, race, errors);
     Number(entry, "body_height_mm", 600, 3000, race.body_height_mm, where, errors);
     // 300 mm is the least a capsule of the generated rig's radius can have.
     List(entry, "stance_heights_mm", 300, 3000, race.stance_heights_mm, where, errors);
@@ -114,6 +156,12 @@ void ParseRace(const std::string& id,
         errors.push_back(where + ".stance_heights_mm must fall from standing to prone");
     if (race.eye_height_mm > heights[0])
         errors.push_back(where + ".eye_height_mm is above the standing capsule");
+    for (std::size_t i = 0; i < race.stance_eye_mm.size(); ++i)
+        if (race.stance_eye_mm[i] != 0 && race.stance_eye_mm[i] > heights[i])
+            errors.push_back(where + ".stance_eye_mm is above its stance capsule");
+    if (race.stance_eye_mm != std::array<std::int32_t, 3>{0, 0, 0} &&
+        race.stance_eye_mm[0] != race.eye_height_mm)
+        errors.push_back(where + ".stance_eye_mm must start at eye_height_mm");
     if (race.speeds_mm_s[0] > race.speeds_mm_s[1])
         errors.push_back(where + ".speeds_mm_s walks faster than it sprints");
 }
@@ -131,7 +179,36 @@ bool SameBuild(const RaceBody& a, const RaceBody& b) {
 
 bool SameView(const RaceBody& a, const RaceBody& b) {
     return a.eye_height_mm == b.eye_height_mm && a.view_forward_mm == b.view_forward_mm &&
+           a.stance_eye_mm == b.stance_eye_mm &&
+           a.view_forward_by_pitch == b.view_forward_by_pitch &&
            a.body_height_mm == b.body_height_mm;
+}
+
+std::int32_t StanceEyeMm(const RaceBody& race, std::size_t posture) {
+    const auto stance = std::min(posture, race.stance_heights_mm.size() - 1);
+    if (race.stance_eye_mm[stance] > 0)
+        return race.stance_eye_mm[stance];
+    return race.eye_height_mm - (race.stance_heights_mm[0] - race.stance_heights_mm[stance]);
+}
+
+float ViewForwardMm(const RaceBody& race, float pitch_deg) {
+    const auto& list = race.view_forward_by_pitch;
+    if (list.empty() || pitch_deg >= static_cast<float>(list.front().pitch_deg))
+        return static_cast<float>(race.view_forward_mm);
+    for (std::size_t i = 1; i < list.size(); ++i) {
+        if (pitch_deg >= static_cast<float>(list[i].pitch_deg)) {
+            const float span = static_cast<float>(list[i - 1].pitch_deg - list[i].pitch_deg);
+            const float at = (static_cast<float>(list[i - 1].pitch_deg) - pitch_deg) / span;
+            return static_cast<float>(list[i - 1].forward_mm) +
+                   at * static_cast<float>(list[i].forward_mm - list[i - 1].forward_mm);
+        }
+    }
+    return static_cast<float>(list.back().forward_mm);
+}
+
+float ViewRayGapMm(const RaceBody& race, float pitch_deg) {
+    constexpr float kRadiansPerDegree = 0.017453292519943295f;
+    return std::fabs(ViewForwardMm(race, pitch_deg) * std::sin(pitch_deg * kRadiansPerDegree));
 }
 
 bool RaceBodies::Parse(std::string_view text, std::vector<std::string>& errors) {

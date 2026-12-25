@@ -27,6 +27,19 @@ struct RaceBody {
     // View.
     std::int32_t eye_height_mm = 1700;
     std::int32_t view_forward_mm = 90;
+    // Eye height while standing, crouching and prone, in millimetres. All zero means the
+    // eye follows the capsule: the standing eye minus what the capsule has sunk.
+    std::array<std::int32_t, 3> stance_eye_mm{0, 0, 0};
+    // How far forward the eye sits when the view tips down, so that it stays clear of the
+    // chest: {pitch in whole degrees (0 level, negative looking down), millimetres}, the
+    // first entry level and equal to view_forward_mm, pitches falling. Empty means
+    // view_forward_mm at every pitch. View only: the action ray never reads it.
+    struct ForwardAtPitch {
+        std::int32_t pitch_deg = 0;
+        std::int32_t forward_mm = 0;
+        bool operator==(const ForwardAtPitch&) const = default;
+    };
+    std::vector<ForwardAtPitch> view_forward_by_pitch;
     // The standing height of the drawn body. Only presentation reads it.
     std::int32_t body_height_mm = 1800;
     // Build: capsule height while standing, crouching and prone.
@@ -38,6 +51,15 @@ struct RaceBody {
     // Whether a new player can pick this race at the start of a world.
     bool selectable = false;
 };
+
+// The eye height for a posture (0 standing, 1 crouching, 2 prone), in millimetres.
+[[nodiscard]] std::int32_t StanceEyeMm(const RaceBody& race, std::size_t posture);
+// The eye's forward offset for a camera pitch in degrees (negative looks down), in millimetres,
+// interpolated between the listed pitches and held beyond the first and last.
+[[nodiscard]] float ViewForwardMm(const RaceBody& race, float pitch_deg);
+// How far the view's centre line runs from the action ray, which starts at the body's eye
+// without the forward offset and points the same way, in millimetres.
+[[nodiscard]] float ViewRayGapMm(const RaceBody& race, float pitch_deg);
 
 // The body of a player whose race has no entry: today's values.
 [[nodiscard]] const RaceBody& DefaultRaceBody();

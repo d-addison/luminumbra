@@ -148,6 +148,23 @@ TEST(CharacterPack, RefusesWhatItCannotUse) {
                             "roles":{"player":{"kit":"k"}}})"));
 }
 
+// A head of tens of thousands of indices is read as written: the range is the model's, never
+// a number of the game's.
+TEST(CharacterPack, ALargeHeadRangeIsReadFromTheFileAsItIs) {
+    CharacterPack pack;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(ParseCharacterPack(
+        R"({"schema":"luminumbra.character_pack.v1","race":"x","roles":{"player":{"kit":"k",
+            "head_hidden":[{"first":6000,"count":37812},{"first":3000,"count":18000},
+                           {"first":900,"count":9000},{"first":300,"count":3600}]}}})",
+        pack,
+        errors));
+    const auto& player = pack.Entry(CharacterRole::Player);
+    ASSERT_EQ(player.head_hidden.size(), 4u);
+    EXPECT_EQ(player.head_hidden[0], (IndexRange{6000, 37812}));
+    EXPECT_EQ(player.head_hidden[3], (IndexRange{300, 3600}));
+}
+
 TEST(CharacterPack, TheHeadRangeIsOneForEachDetailLevelInWholeTriangles) {
     const auto with = [](const std::string& fields) {
         return R"({"schema":"luminumbra.character_pack.v1","race":"x","roles":{"player":{"kit":"k",)" +

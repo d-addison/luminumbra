@@ -133,6 +133,7 @@ private:
     world::GameSession& m_session;
     Rendering::Camera& m_camera;
     std::shared_ptr<const luminumbra::game::BipedPolicy> m_policy;
+    luminumbra::game::RaceBody m_race; // the view part is read every frame
     std::unique_ptr<LocalBodyHost> m_host;
     RemoteBody* m_remote = nullptr;
     // Edges of the capture that the host knows under another number, newest last.

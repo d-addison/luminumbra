@@ -187,6 +187,45 @@ TEST(BodyHostCutover, EachRaceHasItsOwnViewHeight) {
     EXPECT_FLOAT_EQ(client::Player::SavedSpawnAnchorForFeet(feet).y - feet.y, 1.8f * 0.95f);
 }
 
+// The eye sinks to the race's own height for a stance and comes forward when the view tips down,
+// clear of the chest. Without a race entry the eye does neither beyond what it always did.
+TEST(BodyHostCutover, TheEyeFollowsTheRaceStanceHeightAndComesForwardLookingDown) {
+    luminumbra::game::RaceBody lowhead;
+    lowhead.id = "lowhead";
+    lowhead.eye_height_mm = 1500;
+    lowhead.view_forward_mm = 100;
+    lowhead.stance_eye_mm = {1500, 1026, 337};
+    lowhead.view_forward_by_pitch = {{0, 100}, {-45, 120}, {-90, 370}};
+    const auto reach = [](PlayedWorld& world) {
+        world.player()->Present(1.0f / 60.0f);
+        const auto feet = world.player()->Host().GetPosition();
+        return glm::length(glm::vec2(world.camera().Position.x - feet.x,
+                                     world.camera().Position.z - feet.z));
+    };
+    for (const bool own : {true, false}) {
+        PlayedWorld world(LocalBodySession::Mode::Live,
+                          0.5f,
+                          {},
+                          own ? lowhead : luminumbra::game::DefaultRaceBody());
+        ASSERT_NE(world.player(), nullptr);
+        world.Tick(60);
+        EXPECT_NEAR(reach(world), own ? 0.100f : 0.090f, 0.02f);
+        world.player()->Host().OnLook(0.0, 100000.0);
+        world.Tick(30);
+        ASSERT_LT(world.state().pitch, -80 * 256) << "the mouse did not tip the view down";
+        EXPECT_NEAR(reach(world), own ? 0.364f : 0.090f, 0.03f) << (own ? "race" : "default");
+        world.player()->Host().OnLook(0.0, -100000.0);
+        world.Tick(30);
+        world.Key(InputAction::Crouch, true);
+        world.Key(InputAction::Crouch, false);
+        world.Tick(30);
+        world.player()->Present(1.0f);
+        const auto feet = world.player()->Host().GetPosition();
+        EXPECT_NEAR(world.camera().Position.y - feet.y, own ? 1.026f : 1.100f, 0.05f)
+            << (own ? "race" : "default");
+    }
+}
+
 // The committed body drives the clip of the own model, and the view it is drawn from is kept.
 TEST(OwnBodyTest, TheCommittedBodyDrivesTheClipAndTheViewIsKept) {
     PlayedWorld world;

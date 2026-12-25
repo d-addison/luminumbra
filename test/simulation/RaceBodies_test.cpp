@@ -12,6 +12,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -61,10 +62,41 @@ TEST(RaceBodies, TheShippedTableGivesEachRaceItsOwnViewAndTheSameBuild) {
     EXPECT_EQ(lowhead.view_forward_mm, 100);
     EXPECT_EQ(dipsnout.eye_height_mm, 1620);
     EXPECT_FALSE(game::SameView(lowhead, dipsnout));
+    // The model's eye heights for standing, crouching and crawling are data.
+    EXPECT_EQ(lowhead.stance_eye_mm, (std::array<std::int32_t, 3>{1500, 1026, 337}));
+    EXPECT_EQ(game::StanceEyeMm(lowhead, 1), 1026);
+    EXPECT_EQ(game::StanceEyeMm(lowhead, 2), 337);
     EXPECT_FALSE(game::SameView(lowhead, game::DefaultRaceBody()));
     // Peers need no new rules for the shipped races: the simulated body is the default.
     EXPECT_TRUE(game::SameBuild(lowhead, game::DefaultRaceBody()));
     EXPECT_TRUE(game::SameBuild(dipsnout, game::DefaultRaceBody()));
+}
+
+// The eye sits further forward when the view tips down, so that it stays out of the chest. The
+// action ray starts at the body's eye and does not move with it, so the view's centre line and
+// the ray part by the gap pinned here. Looking down at the feet is the one place it is wide.
+TEST(RaceBodies, TheEyeComesForwardLookingDownAndTheRayGapIsPinned) {
+    game::RaceBodies table;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(table.Read(SourceRoot(), errors)) << (errors.empty() ? "" : errors.front());
+    const auto& lowhead = table.Find("lowhead");
+    EXPECT_FLOAT_EQ(game::ViewForwardMm(lowhead, 0.0f), 100.0f);
+    EXPECT_FLOAT_EQ(game::ViewForwardMm(lowhead, 40.0f), 100.0f) << "looking up changes nothing";
+    EXPECT_FLOAT_EQ(game::ViewForwardMm(lowhead, -45.0f), 120.0f);
+    EXPECT_FLOAT_EQ(game::ViewForwardMm(lowhead, -22.5f), 110.0f);
+    EXPECT_FLOAT_EQ(game::ViewForwardMm(lowhead, -90.0f), 370.0f);
+    EXPECT_FLOAT_EQ(game::ViewForwardMm(lowhead, -120.0f), 370.0f);
+    EXPECT_NEAR(game::ViewRayGapMm(lowhead, 0.0f), 0.0f, 1e-3f);
+    for (float pitch = -45.0f; pitch <= 60.0f; pitch += 5.0f)
+        EXPECT_LT(game::ViewRayGapMm(lowhead, pitch), 90.0f) << pitch;
+    EXPECT_NEAR(game::ViewRayGapMm(lowhead, -90.0f), 370.0f, 1e-2f);
+    // A race without the list, and a missing entry, keep one offset at every pitch.
+    EXPECT_FLOAT_EQ(game::ViewForwardMm(table.Find("dipsnout"), -80.0f), 90.0f);
+    EXPECT_FLOAT_EQ(game::ViewForwardMm(game::DefaultRaceBody(), -80.0f), 90.0f);
+    EXPECT_EQ(game::StanceEyeMm(game::DefaultRaceBody(), 0), 1700);
+    EXPECT_EQ(game::StanceEyeMm(game::DefaultRaceBody(), 1), 1100);
+    EXPECT_EQ(game::StanceEyeMm(game::DefaultRaceBody(), 2), 500);
+    EXPECT_EQ(game::StanceEyeMm(table.Find("dipsnout"), 1), 1620 - 600);
 }
 
 TEST(RaceBodies, AMissingEntryOrFileIsTheBodyOfBefore) {
@@ -102,6 +134,12 @@ TEST(RaceBodies, UnusableEntriesAreRefusedAndLeaveTheTableAlone) {
                             R"({"eye_height_mm":1900})", // above the standing capsule
                             R"({"stance_heights_mm":[1800,1800,600]})",
                             R"({"stance_heights_mm":[1800,1200]})",
+                            R"({"stance_eye_mm":[1700,1300,500]})", // above the crouch capsule
+                            R"({"stance_eye_mm":[1600,1000,400]})", // not from the standing eye
+                            R"({"view_forward_by_pitch":[[0,90],[-45,100],[-30,110]]})",
+                            R"({"view_forward_by_pitch":[[-10,90]]})",
+                            R"({"view_forward_by_pitch":[[0,50]]})", // not view_forward_mm
+                            R"({"view_forward_by_pitch":[]})",
                             R"({"speeds_mm_s":[7000,6000,1800,900]})", // walks faster than sprints
                             R"({"speed":1})",
                             R"({"selectable":"yes"})"}) {

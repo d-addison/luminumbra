@@ -411,6 +411,16 @@ pictures.
   ahead of the root (Lowhead 100, Dipsnout 90) and the standing body is `body_height_mm`
   tall (Lowhead 1620, Dipsnout 1850). A race whose model differs changes its row in
   `races.json`, not the model.
+- **View only, per race**: `stance_eye_mm` lists the eye height standing, crouching and
+  prone (Lowhead 1500, 1026, 337; absent means the standing eye minus what the capsule has
+  sunk) and `view_forward_by_pitch` lists `[pitch in degrees, millimetres]`, level first and
+  equal to `view_forward_mm`, so the eye comes forward as the view tips down and stays out
+  of the chest (Lowhead 100 level, 120 at 45 degrees, 370 straight down). Looking up holds
+  the level value. Both move the camera only. The action ray starts at the body's eye
+  without that offset, so the view's centre line and the ray part by the offset times the
+  sine of the pitch: 0 level, 85 mm at 45 degrees, 370 mm straight down. The walk and run eye
+  heights of a clip (Lowhead 1411 and 1350) are not read: the camera holds the standing eye
+  and the hidden head moves under it.
 - **Head ranges**: the `player` role's `head_hidden` lists the head's triangles, in whole
   triangles of the index buffer, once per detail level with the full detail first. The own
   view hides exactly these, so a neck or collar that belongs to the shoulders stays out of
