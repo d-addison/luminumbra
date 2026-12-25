@@ -707,6 +707,9 @@ TEST(VisitActionTextTest, APlayerReadsWhyTheHostRefused) {
     EXPECT_EQ(texts.size(), static_cast<std::size_t>(Result::Unsupported));
     EXPECT_FALSE(texts.contains(""));
     EXPECT_EQ(VisitActionText(Kind::Dig, Result::Done, hands), "") << "the ground shows it";
+    EXPECT_NE(VisitActionText(Kind::Eat, Result::NotFood, hands), "");
+    EXPECT_NE(VisitActionText(Kind::Eat, Result::NotHungry, hands),
+              VisitActionText(Kind::Eat, Result::NotFood, hands));
     hands.items[2].emplace();
     EXPECT_NE(VisitActionText(Kind::PickUp, Result::Done, hands).find("1 of 4"), std::string::npos);
 }
@@ -742,6 +745,11 @@ TEST(VisitActionAimTest, WhatThePlayerLooksAtIsWithinReach) {
         AimVisitAction(Kind::PickUp, terrain, items, eye, glm::normalize(item - eye), "", nullptr);
     ASSERT_TRUE(found);
     EXPECT_LT(glm::distance(Luminumbra::TestSupport::Value(found).aim, item), 0.01f);
+    // Eating needs no target in the world.
+    const auto eat = AimVisitAction(Kind::Eat, terrain, items, eye, Vec3(0, 1, 0), "", nullptr);
+    ASSERT_TRUE(eat);
+    EXPECT_LE(glm::distance(eye, Luminumbra::TestSupport::Value(eat).aim),
+              Luminumbra::world::SessionActionReach(Kind::Eat));
     // Equipping goes round the carried items and needs another one.
     Luminumbra::world::SessionHands hands;
     hands.items[0].emplace();

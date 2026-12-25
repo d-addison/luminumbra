@@ -302,6 +302,8 @@ set(CLIENT_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/app/WildfireLook.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/InputCallbacks.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/HandsPresentation.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/NeedsPanel.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/NeedsUse.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/PropUse.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/PlayerChoices.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/LocalBodySession.cpp
