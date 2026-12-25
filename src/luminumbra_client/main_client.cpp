@@ -5835,10 +5835,10 @@ int main(int argc, char* argv[]) {
             }
         }
         const bool was_waiting = entry_presentation_gate.waiting();
-        entry_presentation_gate.observe(
-            readiness,
-            std::chrono::steady_clock::now() - entry_presentation_started_at,
-            renderPipeline.far_land_preparation().active);
+        entry_presentation_gate.observe(readiness,
+                                        std::chrono::steady_clock::now() -
+                                            entry_presentation_started_at,
+                                        renderPipeline.far_land_preparation().active);
         if (was_waiting && entry_presentation_gate.timed_out()) {
             log_presentation_timeout(entry_presentation_gate);
             if (world) {
@@ -9855,6 +9855,8 @@ int main(int argc, char* argv[]) {
             // The profile-fly window logs every slow frame, so loading cannot
             // exhaust the general cap before the measured interval.
             const bool profile_fly_frame = g_app.profileFly.initialized;
+            // Taken every frame, so a slow frame reports its own steps only.
+            const auto cpu_steps = renderPipeline.take_frame_cpu_steps();
             if (profile_fly_frame)
                 ++g_app.profileFly.frames;
             if (_wallMs > 12.0 && (profile_fly_frame || g_app.telemetry.slowFrameCount++ < 400)) {
@@ -9907,6 +9909,16 @@ int main(int argc, char* argv[]) {
                     Luminumbra::Rendering::FarWorldSubmissionRefusalName(
                         slow_far.submission_refusal),
                     slow_far.coverage_settled);
+                LUMINUMBRA_CORE_WARN("  render-split: {}", cpu_steps.describe(rb_render_call_ms));
+                // The session line below only exists once far land is published.
+                if (const auto far_land = renderPipeline.far_land_preparation(); far_land.active)
+                    LUMINUMBRA_CORE_WARN("  far-prepare: tiles={}/{} capture_work={} "
+                                         "wait_ms={:.3f} pump_ms={:.3f}",
+                                         far_land.planned,
+                                         far_land.wanted,
+                                         far_land.capture_work,
+                                         far_land.wait_ms,
+                                         far_land.pump_ms);
                 const auto& slow_authority = renderPipeline.far_world_diagnostic();
                 if (slow_authority.authority_kind ==
                     Luminumbra::Rendering::FarWorldAuthorityKind::Session) {

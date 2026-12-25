@@ -192,6 +192,11 @@ class UploadBudgetWiring(unittest.TestCase):
                       "entry_presentation_work.phases", accounting)
         self.assertIn("rb_scatter_ms += entry_presentation_work.scatter", accounting)
         self.assertIn("entry-split: total=", loop)
+        # A slow frame names its render step and the far land work from frame 1 on.
+        self.assertLess(loop.index("renderPipeline.take_frame_cpu_steps()"),
+                        loop.index("_wallMs > 12.0"))
+        self.assertIn("render-split: {}", loop)
+        self.assertLess(loop.index("far-prepare: tiles="), loop.index("far-session: generation="))
         self.assertIn("Entry readiness: stream_observations=", preload)
         self.assertIn("streaming.frames_observed", preload)
         self.assertIn("legacy_wanted=", preload)

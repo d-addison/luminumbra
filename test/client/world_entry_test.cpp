@@ -2,6 +2,7 @@
 #include "../support/PersistenceFileOps.h"
 #include "../support/SessionEnergyTick.h"
 #include "../support/WorldgenTestData.h"
+#include "luminumbra_client/rendering/FrameCpuSteps.h"
 #include "luminumbra_client/world/WorldEntry.h"
 #include "luminumbra_client/world/WorldPresentation.h"
 #include "luminumbra_common/core/FilesystemPath.h"
@@ -1926,3 +1927,26 @@ TEST(WorldEntryWiring, EarlyCancellationAndRefusalKeepTheMenuWorldAndBackdrop) {
 }
 
 } // namespace
+
+TEST(FrameCpuSteps, ChargesNestedWorkOnceAndNamesTheSlowestStep) {
+    using Steps = Luminumbra::Rendering::FrameCpuSteps;
+    using std::chrono::milliseconds;
+    static constexpr const char* kPrepare = "Prepare";
+    static constexpr const char* kUpload = "TerrainUpload";
+    const Steps::Clock::time_point start{};
+    Steps steps;
+    steps.begin(kPrepare, start);
+    steps.begin(kUpload, start + milliseconds(2));
+    steps.end(start + milliseconds(12));
+    steps.end(start + milliseconds(15));
+    steps.begin(kUpload, start + milliseconds(40));
+    steps.end(start + milliseconds(41));
+    EXPECT_DOUBLE_EQ(steps.sum(), 16.0);
+    const Steps frame = steps.take();
+    EXPECT_EQ(frame.describe(20.0),
+              "slowest=TerrainUpload:11.000ms TerrainUpload=11.000 Prepare=5.000 unnamed=4.000");
+    // Work outside every step must not be blamed on a named one.
+    EXPECT_EQ(frame.describe(116.0),
+              "slowest=unnamed:100.000ms TerrainUpload=11.000 Prepare=5.000 unnamed=100.000");
+    EXPECT_DOUBLE_EQ(steps.sum(), 0.0);
+}
