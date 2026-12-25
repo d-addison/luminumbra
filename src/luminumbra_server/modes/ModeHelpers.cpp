@@ -2,8 +2,11 @@
 #include "../BalancedBodies.h"
 #include "luminumbra_common/ai/DistantPolicy.h"
 #include "luminumbra_common/core/Log.h"
+#include "luminumbra_common/world/BodyPacks.h"
+#include "luminumbra_common/world/LooseProps.h"
 #include "luminumbra_common/world/RockSites.h"
 #include "luminumbra_common/world/SceneSolids.h"
+#include "luminumbra_common/world/WorldContainers.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -204,9 +207,23 @@ std::string ReplayPackageRefusal(const ServerCliOptions& options,
                                  const Luminumbra::Replay::ReplayHeader& header) {
     std::string error;
     const auto packages = Luminumbra::world::ScriptPackages::Load(options.packages_path, error);
-    return packages ? luminumbra::mods::DescribeRecordedPackageMismatch(packages->identities(),
-                                                                        header.packages)
-                    : "Script packages refused: " + error;
+    if (!packages)
+        return "Script packages refused: " + error;
+    // The game's own modules are recorded too, with the content that they loaded. They exist
+    // only after the boot, which RecordedContentRefusal checks.
+    auto scripts = header.packages;
+    std::erase_if(scripts, [](const luminumbra::mods::PackageIdentity& package) {
+        return package.id == Luminumbra::world::BodyPacks::kModule ||
+               package.id == Luminumbra::world::LooseProps::kModule ||
+               package.id == Luminumbra::world::WorldContainers::kModule;
+    });
+    return luminumbra::mods::DescribeRecordedPackageMismatch(packages->identities(), scripts);
+}
+
+std::string RecordedContentRefusal(const Luminumbra::world::GameSession& session,
+                                   const Luminumbra::Replay::ReplayHeader& header) {
+    return luminumbra::mods::DescribeRecordedPackageMismatch(session.PackageIdentities(),
+                                                             header.packages);
 }
 
 std::optional<Luminumbra::Server::ServerWorldRunnerConfig>

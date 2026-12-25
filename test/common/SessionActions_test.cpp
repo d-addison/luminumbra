@@ -137,6 +137,14 @@ protected:
     }
 };
 
+// The kind after the last one that the game knows.
+Kind FirstUnknownKind() {
+    std::uint8_t kind = 1;
+    while (KnownSessionAction(kind))
+        ++kind;
+    return Kind{kind};
+}
+
 TEST(SessionActionCodecTest, OnlyExactAndSaneActionsAreRead) {
     const SessionAction action{7, Kind::Throw, {-31'999'999, 12, 32'000'000}, 0xFFFF'0001u};
     const auto encoded = EncodeSessionAction(action);
@@ -150,7 +158,7 @@ TEST(SessionActionCodecTest, OnlyExactAndSaneActionsAreRead) {
     EXPECT_FALSE(DecodeSessionAction(longer, read));
     for (const auto& bad : {SessionAction{0, Kind::Dig, {}, 0},
                             SessionAction{1, Kind{}, {}, 0},
-                            SessionAction{1, Kind{17}, {}, 0},
+                            SessionAction{1, FirstUnknownKind(), {}, 0},
                             SessionAction{1, Kind::Dig, {32'000'001, 0, 0}, 0},
                             SessionAction{1, Kind::Dig, {0, INT32_MIN, 0}, 0}}) {
         EXPECT_FALSE(DecodeSessionAction(EncodeSessionAction(bad), read));
@@ -720,8 +728,10 @@ TEST_F(SessionActionsTest, HandsAreHashedAndDamagedHandsAreRefused) {
     EXPECT_FALSE(hands.Restore(damaged(0, static_cast<char>(good[0] + 1)))) << "species";
     EXPECT_FALSE(hands.Restore(damaged(8, 127))) << "count";
     EXPECT_FALSE(hands.Restore(damaged(kSecond, 1))) << "the same player twice";
-    EXPECT_FALSE(hands.Restore(damaged(kFirst + 12, 17))) << "kind";
-    EXPECT_FALSE(hands.Restore(damaged(kFirst + 13, 18))) << "result";
+    EXPECT_FALSE(hands.Restore(damaged(kFirst + 12, static_cast<char>(FirstUnknownKind()))))
+        << "kind";
+    EXPECT_FALSE(hands.Restore(damaged(kFirst + 13, static_cast<char>(Result::NotHungry) + 1)))
+        << "result";
     EXPECT_FALSE(hands.Restore(damaged(kFirst + 26, 4))) << "hand";
     EXPECT_FALSE(hands.Restore(damaged(kFirst + 28, 2))) << "item flag";
     EXPECT_FALSE(hands.Restore(damaged(kFirst + 28, 0))) << "an item in an empty place";

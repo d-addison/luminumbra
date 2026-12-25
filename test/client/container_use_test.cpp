@@ -405,8 +405,7 @@ TEST_F(ContainerUseTest, TheLidAndAStoredItemAreHeardOnceEach) {
     ASSERT_TRUE(OpenIt());
     EXPECT_EQ(ContainerSounds(all.DrainEvents(), all, Shipped().get()).size(), 1u);
     screen.Hold(ChestSpot(2));
-    ASSERT_TRUE(screen.Update(Hands(), nullptr, now));
-    ASSERT_TRUE(Deliver());
+    ASSERT_TRUE(Do()); // the page must show the log in the hand before it can be moved
     EXPECT_TRUE(ContainerSounds(all.DrainEvents(), all, Shipped().get()).empty())
         << "taking is the hand's sound";
     screen.Move(kHand, ChestSpot(0));

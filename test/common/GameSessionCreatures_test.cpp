@@ -387,6 +387,69 @@ TEST(GameSessionCreatures, ControllerContinuationAcrossTiersWorkersAndReload) {
     EXPECT_EQ(one, two);
 }
 
+TEST(GameSessionCreatures, AFlyerSavedOnTheTickItCrossesARegionBorderHasTheSameFuture) {
+    CreatureWorld world;
+    std::ifstream shipped(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) /
+                          "data/common/creatures/species/ashen_corvid.json");
+    auto species = Json::parse(TestSupport::SpeciesIdentityFixture::OriginalBytes());
+    species["flight"] = Json::parse(shipped).at("flight");
+    world.fixture.Write("deer.json", species.dump());
+    ASSERT_NO_FATAL_FAILURE(world.Start());
+    auto& game = world.game;
+    auto& registry = game.GetRegistry();
+    const RegionKey beyond{1, 0};
+    game.PinActiveRegion(origin, true);
+    game.PinActiveRegion(beyond, true);
+    const auto& terrain = *game.GetWorldSystem();
+    const float x = 509.0f;
+    const float z = 100.0f;
+    const float agl = 12.0f;
+    const float surface = std::max(terrain.GetTerrainHeightAt(x, z), terrain.WaterLevelAt(x, z));
+    const std::vector<Vec3> watchers{{x, surface, z}};
+    game.SetReplicatedSimulationAnchors(watchers);
+    const auto flyer = world.Add({x, surface + agl, z});
+    auto& flight = registry.emplace<C::CreatureFlightComponent>(flyer);
+    flight.mode = C::CreatureFlightMode::Circling;
+    flight.agl = agl;
+    flight.anchor_x = x;
+    flight.anchor_z = z + 20.0f;
+    ASSERT_EQ(ActiveRegionLedger::region_at(registry.get<C::TransformComponent>(flyer).position),
+              origin);
+
+    const auto region_of = [](GameSession& session, entt::entity who) {
+        const auto& owner = session.GetRegistry().get<C::CreatureRegionComponent>(who);
+        const RegionKey key{owner.owner_x, owner.owner_z};
+        EXPECT_EQ(key,
+                  ActiveRegionLedger::region_at(
+                      session.GetRegistry().get<C::TransformComponent>(who).position));
+        return key;
+    };
+    for (int tick = 0; tick < 120 && region_of(game, flyer) == origin; ++tick)
+        ASSERT_NO_FATAL_FAILURE(Tick(game));
+    ASSERT_EQ(region_of(game, flyer), beyond) << "it should fly over the border";
+    ASSERT_TRUE(C::CreatureIsAirborne(registry.try_get<C::CreatureFlightComponent>(flyer)));
+
+    ASSERT_TRUE(game.SaveWorldState());
+    GameSession restored;
+    world.Configure(restored);
+    ASSERT_TRUE(restored.LoadWorld(game.GetMetadata().worldId)) << restored.GetWorldOpenError();
+    restored.SetReplicatedSimulationAnchors(watchers);
+    auto& copies = restored.GetRegistry();
+    ASSERT_EQ(copies.view<C::CreatureFlightComponent>().size(), 1u);
+    const auto copy = *copies.view<C::CreatureFlightComponent>().begin();
+    ASSERT_EQ(region_of(restored, copy), beyond);
+    ASSERT_EQ(A::ComputeEcologySubHash(copies), A::ComputeEcologySubHash(registry));
+    for (int tick = 0; tick < 300; ++tick) {
+        ASSERT_NO_FATAL_FAILURE(Tick(game));
+        ASSERT_NO_FATAL_FAILURE(Tick(restored));
+        ASSERT_EQ(copies.get<C::TransformComponent>(copy).position,
+                  registry.get<C::TransformComponent>(flyer).position)
+            << tick;
+        ASSERT_EQ(region_of(restored, copy), region_of(game, flyer)) << tick;
+    }
+    EXPECT_EQ(A::ComputeEcologySubHash(copies), A::ComputeEcologySubHash(registry));
+}
+
 TEST(GameSessionCreatures, OverlappingVisitsUseHabitatAndDeferFirstControllerTick) {
     for (const bool suitable : {false, true}) {
         SCOPED_TRACE(suitable);

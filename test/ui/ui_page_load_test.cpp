@@ -15,6 +15,7 @@
 
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
+#include <array>
 #include <glad/glad.h>
 
 #include <RmlUi/Core.h>
@@ -445,6 +446,12 @@ TEST(ContainerPageTest, KeysAndTheMouseReachEveryPlace) {
     }
     Luminumbra::Client::Rml_UIManager ui(SourceRoot().string() + "/");
     ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
+    float scale = 1;
+    Luminumbra::Client::SettingsBridge settings;
+    settings.GetUiScale = [&scale] {
+        return scale;
+    };
+    ui.SetSettingsBridge(settings);
     ui.Init(context.window(), nullptr);
     ui.RequestLoadDocument("container.rml");
     ui.Update();
@@ -485,30 +492,14 @@ TEST(ContainerPageTest, KeysAndTheMouseReachEveryPlace) {
         Luminumbra::Client::Rml_UIManager::KeyCallback(context.window(), key, 0, GLFW_RELEASE, 0);
         ui.Update();
     };
-    EXPECT_EQ(focus(), "chest_0_move");
-    press(GLFW_KEY_RIGHT);
-    EXPECT_EQ(focus(), "chest_1_move");
-    press(GLFW_KEY_LEFT);
-    press(GLFW_KEY_DOWN);
-    EXPECT_EQ(focus(), "chest_4_move") << "one row down in a grid of four";
-    press(GLFW_KEY_UP);
-    EXPECT_EQ(focus(), "chest_0_move");
-    press(GLFW_KEY_H);
-    press(GLFW_KEY_X);
-    press(GLFW_KEY_TAB);
-    EXPECT_EQ(focus(), "pack_0_move");
-    press(GLFW_KEY_E);
-    press(GLFW_KEY_TAB);
-    EXPECT_EQ(focus(), "chest_0_move");
-    EXPECT_EQ(done, (std::vector<std::string>{"hold chest:0", "all", "eat pack:0"}));
-
-    done.clear();
     const auto middle = [&](const char* id) {
         auto* element = page->GetElementById(id);
         return Rml::Vector2i(element->GetAbsoluteOffset(Rml::BoxArea::Border) +
                              element->GetBox().GetSize(Rml::BoxArea::Border) * 0.5f);
     };
     const auto drag = [&](const char* from, const char* to) {
+        page->GetElementById(from)->ScrollIntoView(false);
+        ui.Update();
         const auto start = middle(from);
         const auto end = middle(to);
         rml->ProcessMouseMove(start.x, start.y, 0);
@@ -520,10 +511,101 @@ TEST(ContainerPageTest, KeysAndTheMouseReachEveryPlace) {
         rml->ProcessMouseButtonUp(0, 0);
         ui.Update();
     };
-    drag("chest_0_move", "pack_5_move");
-    drag("chest_0_move", "hand_0_move");
-    drag("chest_1_move", "pack_5_move"); // nothing lies there
-    EXPECT_EQ(done, (std::vector<std::string>{"drop chest:0 pack:5", "drop chest:0 hand:0"}));
+    const auto place = [&](const std::string& id) {
+        return page->GetElementById(id)->GetAbsoluteOffset(Rml::BoxArea::Border);
+    };
+    // The D-pad sends the arrow keys; see UiNavigationKeys.
+    const std::array sizes{
+        Rml::Vector2i(800, 600), Rml::Vector2i(1920, 1080), Rml::Vector2i(3440, 1440)};
+    EXPECT_EQ(focus(), "chest_0_move") << "the page opens on the first place";
+    for (const auto size : sizes) {
+        for (const float wanted : {.5f, 1.f, 1.5f, 2.5f}) {
+            SCOPED_TRACE(std::to_string(size.x) + " wide, interface size " +
+                         std::to_string(wanted));
+            scale = wanted;
+            glfwSetWindowSize(context.window(), size.x, size.y);
+            ui.Update();
+            ui.Update();
+            done.clear();
+            auto* panel = page->GetElementById("container_chest");
+            SCOPED_TRACE("page " +
+                         std::to_string(panel->GetParentNode()->GetParentNode()->GetClientWidth()) +
+                         ", one grid's panel " + std::to_string(panel->GetClientWidth()) +
+                         ", places " +
+                         std::to_string(page->GetElementById("container_slots")->GetClientWidth()));
+            // Two grids next to each other, each with four places in a row.
+            for (const std::string side : {"chest_", "pack_"}) {
+                const auto first = place(side + "0");
+                for (int slot = 1; slot < 8; ++slot) {
+                    const auto at = place(side + std::to_string(slot));
+                    EXPECT_NEAR(at.y, slot < 4 ? first.y : place(side + "4").y, 1) << side << slot;
+                    EXPECT_GT(at.x, slot % 4 ? place(side + std::to_string(slot - 1)).x : 0);
+                }
+                EXPECT_GT(place(side + "4").y, first.y);
+            }
+            EXPECT_GT(place("pack_0").x, place("chest_3").x);
+            const auto end = page->GetElementById("container_pack");
+            ASSERT_NE(end, nullptr);
+            EXPECT_LE(end->GetAbsoluteOffset(Rml::BoxArea::Border).x + end->GetOffsetWidth(),
+                      static_cast<float>(size.x) + 1);
+            // Whatever does not fit can be scrolled to, and nothing is cut off.
+            std::vector<std::string> buttons{
+                "hand_0_move", "container_take_all", "container_close"};
+            for (int slot = 0; slot < 8; ++slot)
+                buttons.push_back("chest_" + std::to_string(slot) + "_move");
+            for (int slot = 0; slot < 12; ++slot)
+                buttons.push_back("pack_" + std::to_string(slot) + "_move");
+            for (const auto& id : buttons) {
+                auto* button = page->GetElementById(id);
+                ASSERT_NE(button, nullptr) << id;
+                button->ScrollIntoView(false);
+                ui.Update();
+                const auto from = button->GetAbsoluteOffset(Rml::BoxArea::Border);
+                const auto extent = button->GetBox().GetSize(Rml::BoxArea::Border);
+                EXPECT_GT(extent.x, 24) << id;
+                for (auto* box = button->GetParentNode(); box; box = box->GetParentNode()) {
+                    if (box != page &&
+                        box->GetComputedValues().overflow_y() == Rml::Style::Overflow::Visible)
+                        continue;
+                    const auto corner = box->GetAbsoluteOffset(Rml::BoxArea::Padding);
+                    EXPECT_GE(from.x, corner.x - 1) << id;
+                    EXPECT_GE(from.y, corner.y - 1) << id;
+                    EXPECT_LE(from.x + extent.x, corner.x + box->GetClientWidth() + 1) << id;
+                    EXPECT_LE(from.y + extent.y, corner.y + box->GetClientHeight() + 1) << id;
+                    if (box == page)
+                        break;
+                }
+            }
+            auto* start = page->GetElementById("chest_0_move");
+            start->ScrollIntoView(false);
+            // The drags at the size before this one moved the focus.
+            ASSERT_TRUE(start->Focus());
+            ui.Update();
+            EXPECT_EQ(focus(), "chest_0_move");
+            press(GLFW_KEY_RIGHT);
+            EXPECT_EQ(focus(), "chest_1_move");
+            press(GLFW_KEY_LEFT);
+            press(GLFW_KEY_DOWN);
+            EXPECT_EQ(focus(), "chest_4_move") << "one row down in a grid of four";
+            press(GLFW_KEY_UP);
+            EXPECT_EQ(focus(), "chest_0_move");
+            press(GLFW_KEY_H);
+            press(GLFW_KEY_X);
+            press(GLFW_KEY_TAB);
+            EXPECT_EQ(focus(), "pack_0_move");
+            press(GLFW_KEY_E);
+            press(GLFW_KEY_TAB);
+            EXPECT_EQ(focus(), "chest_0_move");
+            EXPECT_EQ(done, (std::vector<std::string>{"hold chest:0", "all", "eat pack:0"}));
+
+            done.clear();
+            drag("chest_0_move", "pack_5_move");
+            drag("chest_0_move", "hand_0_move");
+            drag("chest_1_move", "pack_5_move"); // nothing lies there
+            EXPECT_EQ(done,
+                      (std::vector<std::string>{"drop chest:0 pack:5", "drop chest:0 hand:0"}));
+        }
+    }
 }
 
 TEST(PlayTogetherPageTest, ShowsWhatIsHappeningAndKeepsNamesAsText) {
@@ -868,9 +950,7 @@ TEST(UiPageLoadTest, CreationShowsOneCharacterAtATimeAndKeepsTheOneShown) {
     std::vector<std::string> chosen;
     std::vector<std::string> created;
     ui.SetCharacterChoice(
-        [] {
-            return Luminumbra::Client::UI::CharacterOptions{{"lowhead", "dipsnout"}, "lowhead"};
-        },
+        [] { return Luminumbra::Client::UI::CharacterOptions{{"lowhead", "dipsnout"}, "lowhead"}; },
         [&chosen](const std::string& id) {
             chosen.push_back(id);
             return true;

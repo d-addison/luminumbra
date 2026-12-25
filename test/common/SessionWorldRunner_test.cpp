@@ -8,6 +8,7 @@
 
 #include "luminumbra_common/ai/DistantPolicy.h"
 #include "luminumbra_common/game/ItemCatalogue.h"
+#include "luminumbra_common/game/SessionWorld.h"
 #include "luminumbra_common/net/BodyPrediction.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
@@ -212,7 +213,8 @@ protected:
 // The pack of a player who comes and goes. It exists once, whatever happens to the link.
 class SessionPackTest : public SessionWorldRunnerTest {
 protected:
-    static constexpr std::uint64_t kGuest = 2; // the first player after the host's own
+    // The first player after the host's own.
+    static constexpr std::uint64_t kGuest = Luminumbra::world::kSessionCommandPlayer + 1;
 
     ServerWorldRunnerConfig PackConfig() const {
         namespace fs = std::filesystem;
@@ -220,15 +222,20 @@ protected:
         fs::create_directories(root.path() / items);
         fs::copy(fs::path(LUMINUMBRA_SOURCE_ROOT) / items,
                  root.path() / items,
-                 fs::copy_options::overwrite_existing);
+                 fs::copy_options::recursive | fs::copy_options::overwrite_existing);
         auto config = Config();
         config.avatar_count = 1;
         return config;
     }
     void Give(std::uint64_t player, std::uint32_t logs) const {
         ASSERT_NE(host->Session()->Packs(), nullptr);
+        ASSERT_NE(host->Session()->Items(), nullptr);
         auto pack = host->Session()->Packs()->Of(SessionBodyKey(player).id);
-        pack.slots[3] = {"log", logs};
+        constexpr std::uint32_t kStack = 4; // of logs, in data/common/items/items.json
+        for (std::size_t slot = 3; logs > 0; ++slot) {
+            pack.slots.at(slot) = {"log", std::min(logs, kStack)};
+            logs -= std::min(logs, kStack);
+        }
         ASSERT_TRUE(host->Session()->Packs()->Set(SessionBodyKey(player).id, pack));
     }
     static std::uint32_t Logs(const Luminumbra::Containers::ItemStore& store) {
