@@ -6,6 +6,7 @@
 #include <charconv>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <map>
 #include <set>
 #include <span>
@@ -182,6 +183,7 @@ struct Stage {
     std::size_t main_name = 0;
     bool clips = false;
     std::map<std::string, std::string, std::less<>> macros;
+    std::map<std::string, std::string, std::less<>> constants; // const int at file scope
     std::vector<Structure> structures;
     std::vector<Uniform> uniforms;
     std::vector<SamplerField> samplers;
@@ -210,10 +212,28 @@ T parse_number(std::string_view text) {
     return value;
 }
 
-// A decimal literal, or a macro that stands for one.
+// A decimal literal, or a macro or an integer constant that stands for one.
 std::uint32_t parse_count(const Stage& stage, std::string_view text) {
+    if (const auto constant = stage.constants.find(text); constant != stage.constants.end())
+        return parse_number<std::uint32_t>(constant->second);
     const auto macro = stage.macros.find(text);
     return parse_number<std::uint32_t>(macro == stage.macros.end() ? text : macro->second);
+}
+
+// One count, or a product of counts such as PAGES * 3.
+std::uint32_t parse_product(const Stage& stage, std::span<const Token> tokens) {
+    std::uint64_t product = 1;
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+        if (i % 2 == 1) {
+            if (tokens[i].text != "*" || i + 1 == tokens.size())
+                refuse("unsupported array size");
+            continue;
+        }
+        product *= parse_count(stage, tokens[i].text);
+        if (product > std::numeric_limits<std::uint32_t>::max())
+            refuse("an array size is too large");
+    }
+    return static_cast<std::uint32_t>(product);
 }
 
 void append(std::vector<std::byte>& bytes, const auto& value) {
@@ -465,11 +485,13 @@ void parse_uniform(Stage& stage,
             replace(stage, structure->begin, structure->end, "");
     }
     tokens = tokens.subspan(2);
-    if (tokens.size() >= 3 && tokens[0].text == "[" && tokens[2].text == "]") {
-        uniform.count = parse_count(stage, tokens[1].text);
-        if (uniform.count == 0)
+    const auto close = std::ranges::find(tokens, std::string_view("]"), &Token::text);
+    if (tokens.size() >= 3 && tokens[0].text == "[" && close != tokens.end()) {
+        const auto length = static_cast<std::size_t>(close - tokens.begin());
+        uniform.count = parse_product(stage, tokens.subspan(1, length - 1));
+        if (length == 1 || uniform.count == 0)
             refuse("uniform '" + name + "' has no elements");
-        tokens = tokens.subspan(3);
+        tokens = tokens.subspan(length + 1);
     }
     // More names of the same type. A default or an array among them is refused below.
     while (type && !uniform.count && tokens.size() >= 2 && tokens[0].text == ",") {
@@ -559,6 +581,12 @@ void parse_declaration(Stage& stage, std::size_t begin, std::size_t end, bool co
     if (rest[0].text == "struct") {
         if (!conditional)
             parse_structure(stage, rest, begin, end + 1);
+        return;
+    }
+    if (rest.size() == 5 && rest[0].text == "const" && rest[1].text == "int" &&
+        rest[3].text == "=") {
+        if (!conditional)
+            stage.constants[std::string(rest[2].text)] = rest[4].text;
         return;
     }
     bool read_only = false;

@@ -49,6 +49,28 @@ T value(const VulkanProgram& program, const char* name, std::size_t index = 0) {
     return result;
 }
 
+TEST(VulkanGlslRewrite, ReadsAnArraySizeMadeOfConstants) {
+    std::string error;
+    const auto made = to_vulkan(vertex,
+                                fragment("#define PARTS 3\n"
+                                         "const int PAGES = 16;\n"
+                                         "uniform vec4 u_pages[PAGES * PARTS];\n"
+                                         "uniform vec4 u_plain[PAGES];\n"
+                                         "uniform float u_after = 2.0;"),
+                                error);
+    if (!made)
+        FAIL() << error;
+    ASSERT_NE(made->uniform("u_pages"), nullptr);
+    EXPECT_EQ(made->uniform("u_pages")->count, 48u);
+    EXPECT_EQ(made->uniform("u_plain")->count, 16u);
+    EXPECT_FLOAT_EQ(value<float>(*made, "u_after"), 2.0f);
+    for (const auto* size : {"", "PAGES *", "PAGES + 1", "UNKNOWN", "PAGES * 0"}) {
+        const auto source =
+            "const int PAGES = 16;\nuniform vec4 u_pages[" + std::string(size) + "];";
+        EXPECT_FALSE(to_vulkan(vertex, fragment(source), error)) << size;
+    }
+}
+
 TEST(VulkanGlslRewrite, LiftsUniformsWithDefaultsIntoOneAlignedBlock) {
     std::string error;
     const auto made = to_vulkan(vertex,

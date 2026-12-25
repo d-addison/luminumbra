@@ -911,6 +911,8 @@ private:
         const auto written = mirror_outputs(command.resources, command.inputs.scene.target);
         const auto motion = command.inputs.motion_vectors;
         mirror_image(motion, "Lockstep motion");
+        for (const auto map : command.cover.maps)
+            mirror_image(map, "Lockstep cover surface");
         if (!command.indirect) {
             EXPECT_TRUE(draws->write_foliage(command.geometry, blades));
         }
