@@ -466,7 +466,7 @@ double Unit(std::uint64_t hash) {
 } // namespace
 
 std::string PropPieceModel(const std::string& part, std::uint64_t piece) {
-    return part + "#" + std::to_string(piece);
+    return part + ":" + std::to_string(piece);
 }
 
 WorldKitContent LoadWorldKits(std::span<const InstalledPack> packs, const fs::path& data) {

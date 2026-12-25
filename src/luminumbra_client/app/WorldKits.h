@@ -31,7 +31,8 @@ namespace Luminumbra::Client::App {
 struct CaveSet;
 
 // The name in WorldKitContent::props of a piece of a broken prop, counted from 1 like
-// World::PropPieceOf. The model is centred on the collider of the piece.
+// World::PropPieceOf. It is a valid instance name and no kit part can have it. The model is centred
+// on the collider of the piece.
 [[nodiscard]] std::string PropPieceModel(const std::string& part, std::uint64_t piece);
 
 // Everything the installed kit packs contribute to a world, checked and in memory.
