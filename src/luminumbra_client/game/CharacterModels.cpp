@@ -3,6 +3,9 @@
 #include "app/BodyKit.h"
 #include "luminumbra_common/animation/RigCompanion.h"
 
+#include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/quaternion.hpp>
+#include <glm/gtc/type_ptr.hpp>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -101,6 +104,17 @@ void CharacterFigure::Pose(const App::FigureMotion& motion,
     }
     if (m_head >= 0 && static_cast<std::size_t>(m_head) < out.joints.size())
         Pitch(out.joints[static_cast<std::size_t>(m_head)], motion.lying ? 0.0f : -motion.pitch);
+}
+
+std::optional<glm::mat4> CharacterFigure::HandFrame(const anim::Pose& pose) const {
+    if (m_hand < 0 || pose.joints.size() != m_skeleton.joints.size())
+        return std::nullopt;
+    std::vector<float> globals;
+    anim::ComputeGlobalMatrices(m_skeleton, pose, globals);
+    const auto at = static_cast<std::size_t>(m_hand) * 16;
+    if (globals.size() < at + 16)
+        return std::nullopt;
+    return glm::make_mat4(globals.data() + at) * m_hand_local;
 }
 
 const CharacterFigure* CharacterModels::Find(std::string_view race, CharacterRole role) const {
@@ -224,6 +238,27 @@ bool CharacterModels::LoadPack(const fs::path& directory,
                 for (const auto& binding : kit.companion->visual->bindings)
                     if (binding.role == r && binding.joint < figure->m_skeleton.joints.size())
                         figure->m_head = static_cast<int>(binding.joint);
+            }
+            figure->m_head_hidden = files.head_hidden;
+            for (const auto& socket : geometry.sockets) {
+                if (socket.id != files.hand)
+                    continue;
+                for (const auto& binding : kit.companion->visual->bindings) {
+                    if (binding.role != socket.role ||
+                        binding.joint >= figure->m_skeleton.joints.size())
+                        continue;
+                    constexpr float kUnit = 1.0f / static_cast<float>(luminumbra::body::kRigUnit);
+                    const auto& at = socket.local.position;
+                    const auto& turn = socket.local.rotation;
+                    figure->m_hand = static_cast<int>(binding.joint);
+                    figure->m_hand_local =
+                        glm::translate(glm::mat4(1.0f), glm::vec3(at.x, at.y, at.z) * kUnit) *
+                        glm::mat4_cast(
+                            glm::normalize(glm::quat(static_cast<float>(turn.w) * kUnit,
+                                                     static_cast<float>(turn.x) * kUnit,
+                                                     static_cast<float>(turn.y) * kUnit,
+                                                     static_cast<float>(turn.z) * kUnit)));
+                }
             }
             if (!figure->Has(Move::Idle))
                 throw std::invalid_argument(std::string(RoleName(role)) + " has no idle clip");

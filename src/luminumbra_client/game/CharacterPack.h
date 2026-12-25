@@ -31,10 +31,26 @@ enum class CharacterRole : std::uint8_t {
 }
 
 // Paths are relative to the directory of the pack.
+// A run of triangle indices of the mesh, three to a triangle: `first` and `count` are both
+// multiples of three.
+struct IndexRange {
+    std::uint32_t first = 0;
+    std::uint32_t count = 0;
+    friend bool operator==(const IndexRange&, const IndexRange&) = default;
+};
+
+inline constexpr std::size_t kMaxDetailLevels = 8;
+inline constexpr std::string_view kDefaultHandSocket = "grip_r";
+
 struct CharacterRoleFiles {
     std::string kit;    // the *.body_rig.manifest.json of the published kit; empty: no entry
     std::string albedo; // 256 x 256 .ltex, optional
     std::string normal; // 256 x 256 .ltex, optional
+    // The triangles of the head that the player's own view hides, one range for each detail
+    // level of the mesh, the full detail first. Empty: nothing is hidden.
+    std::vector<IndexRange> head_hidden;
+    // The socket of the kit that carries what the hand holds in the player's own view.
+    std::string hand{kDefaultHandSocket};
 };
 
 // The roles a role may be drawn with, nearest first: a villager looks like a visitor, a visitor

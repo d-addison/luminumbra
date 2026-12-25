@@ -4986,7 +4986,8 @@ int main(int argc, char* argv[]) {
     const auto showHeld = [&] {
         const auto own =
             g_localPlayer->Walking() ? std::optional(g_localPlayer->State().key) : std::nullopt;
-        heldDraws.Update(hands.Held(*gameSession, own, *g_camera), kitGround);
+        heldDraws.Update(hands.Held(*gameSession, own, *g_camera, g_app.hud.game->ownBody.Hand()),
+                         kitGround);
         heldDraws.Lay(gameSession->GetGroundObjects(), g_camera->Position, kitGround);
     };
     widgetServices["assets.kits"] = kitBrowser.Widget(worldAvailable);
@@ -7622,6 +7623,13 @@ int main(int argc, char* argv[]) {
                             scenario_drive == ScenarioRunner::InGameDrive::kFallThrough &&
                             !g_app.capture.timelapse_moon && g_app.capture.timelapse_frames <= 0)
                             g_localPlayer->Present(deltaTime);
+                        if (g_localPlayer)
+                            g_app.hud.game->ownBody.Present(gameSession.scene(),
+                                                            renderPipeline,
+                                                            g_app.hud.game->characters,
+                                                            g_app.hud.game->playerRace.id(),
+                                                            *g_localPlayer,
+                                                            deltaTime);
                         developerConsole.ReportSessionResults(gameSession->TakeCommandResults());
                         Luminumbra::Client::PollSessionFault(
                             *gameSession, [&] { glfwSetWindowShouldClose(window, GLFW_TRUE); });

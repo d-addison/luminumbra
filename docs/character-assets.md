@@ -305,3 +305,38 @@ file voids it. Its schema is `luminumbra.creature_motion_review.v1`.
 
 The `grovestrider` stand-in predates this gate. It is admitted only while its
 source matches the digest pinned in the validator.
+
+## Character models installed on a machine
+
+The game shows a character model when a pack for the race is installed below
+`game-assets/characters/<name>/character.json`. Nothing is committed and nothing
+is needed: without a pack, or for a race with none, players keep the box
+stand-ins and the own view has no body.
+
+```json
+{
+  "schema": "luminumbra.character_pack.v1",
+  "race": "dipsnout",
+  "scale": 1.0,
+  "roles": {
+    "player":  { "kit": "dipsnout_player.body_rig.manifest.json",
+                 "albedo": "player_albedo.ltex", "normal": "player_normal.ltex",
+                 "head_hidden": [{"first": 4200, "count": 900}, {"first": 1800, "count": 300}],
+                 "hand": "grip_r" },
+    "visitor": { "kit": "dipsnout_npc.body_rig.manifest.json" }
+  }
+}
+```
+
+- A role is `player`, `visitor` or `villager`. A missing role uses the next one
+  (visitor: visitor, player, villager). `kit` is the manifest of a published
+  body kit; textures are 256 x 256 `.ltex`. All paths stay inside the pack.
+- The kit needs an `idle` clip. It picks `walk`, `run`, `crouch`,
+  `crouch_walk`, `crawl`, `grip` and `wall_pull` by speed and stance, and a
+  missing clip falls back to the nearest one (crawl to crouch walk to walk to
+  idle). Clip speeds follow the race's gait speeds in `data/common/game/races.json`.
+- `head_hidden` is the head's triangle range of the own view, as `first` and
+  `count` in whole triangles of indices, one entry for each detail level with
+  the full detail first. `hand` is the kit socket that carries the held item.
+- The manifest of an installed pack is its own digest; the files it lists are
+  still checked. A pack that cannot be used is reported at start and skipped.

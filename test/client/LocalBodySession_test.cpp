@@ -11,8 +11,8 @@
 #include "app/KitGroundDraws.h"
 #include "app/LocalBodySession.h"
 #include "app/PlayerStandIns.h"
-#include <utility>
 #include "game/BipedRoster.h"
+#include "game/OwnBody.h"
 #include "luminumbra_common/animation/RigCompanion.h"
 #include "luminumbra_common/body/BodyContinuation.h"
 #include "luminumbra_common/body/BodyHands.h"
@@ -24,6 +24,7 @@
 #include "player/FreeCamera.h"
 #include "player/SaveAnchor.h"
 #include "rendering/Camera.h"
+#include <utility>
 
 #include <GLFW/glfw3.h>
 #include <gtest/gtest.h>
@@ -183,6 +184,50 @@ TEST(BodyHostCutover, EachRaceHasItsOwnViewHeight) {
     EXPECT_FLOAT_EQ(client::Player::SavedSpawnAnchorForFeet(feet).y - feet.y, 1.8f * 0.95f);
 }
 
+// The committed body drives the clip of the own model, and the view it is drawn from is kept.
+TEST(OwnBodyTest, TheCommittedBodyDrivesTheClipAndTheViewIsKept) {
+    PlayedWorld world;
+    ASSERT_NE(world.player(), nullptr);
+    EXPECT_EQ(world.player()->View(), nullptr) << "nothing was presented yet";
+    world.Tick(60);
+    world.player()->Present(1.0f / 60.0f);
+    ASSERT_NE(world.player()->View(), nullptr);
+    const auto feet = world.player()->Host().GetPosition();
+    EXPECT_NEAR(world.player()->View()->model[3].x, feet.x, 0.15f);
+    EXPECT_NEAR(world.player()->View()->model[3].y, feet.y, 0.15f);
+    EXPECT_NEAR(world.player()->View()->model[3].z, feet.z, 0.15f);
+
+    const auto& profile = world.player()->Profile();
+    auto still = client::OwnBody::MotionOf(world.state(), profile);
+    EXPECT_LT(still.speed, 0.2f);
+    EXPECT_FALSE(still.crouched);
+    EXPECT_FALSE(still.lying);
+    EXPECT_FALSE(still.holding);
+    EXPECT_FALSE(still.wall_ahead);
+    EXPECT_TRUE(client::OwnBody::MotionOf(world.state(), profile, true).wall_ahead);
+
+    world.Key(InputAction::MoveForward, true);
+    world.Tick(40);
+    const auto walking = client::OwnBody::MotionOf(world.state(), profile);
+    EXPECT_GT(walking.speed, 1.0f);
+    EXPECT_LT(walking.speed, 4.0f);
+
+    auto state = world.state();
+    state.velocity_mm_s = {3000, 900, 4000};
+    state.posture = 1;
+    state.pitch = 45 * 256;
+    const auto crouched = client::OwnBody::MotionOf(state, profile);
+    EXPECT_NEAR(crouched.speed, 5.0f, 1e-3f) << "the ground speed, the climb left out";
+    EXPECT_TRUE(crouched.crouched);
+    EXPECT_FALSE(crouched.lying);
+    EXPECT_NEAR(crouched.pitch, 0.7853982f, 1e-4f);
+    state.posture = 2;
+    EXPECT_TRUE(client::OwnBody::MotionOf(state, profile).lying);
+    state.posture = 0;
+    state.medium = 1;
+    EXPECT_TRUE(client::OwnBody::MotionOf(state, profile).lying) << "a swimmer lies on the water";
+}
+
 // The whole way from the keys to the ground and back, in a world of one's own.
 TEST(LocalBodyHands, TheGrabKeyTakesTheItemInSightAndTheSaveKeepsItInTheHand) {
     PlayedWorld world(LocalBodySession::Mode::Live, 0.5f, {.enabled = true});
@@ -254,6 +299,16 @@ TEST(LocalBodyHands, TheHeldItemIsShownBeforeTheEyeAlsoAfterALoad) {
                                      in.state().position_mm[2]) /
                           1000.0;
         EXPECT_LT(glm::distance(body[0].position, feet), 2.5);
+        // A body drawn with a model holds it in the hand socket and not before the lens, and
+        // nobody else's item moves with it.
+        const glm::dvec3 socket{1.0, 2.0, 3.0};
+        const auto at_hand = hands.Held(in.session(), kPlayer, in.camera(), socket);
+        const auto of_other = hands.Held(in.session(), std::nullopt, in.camera(), socket);
+        ASSERT_EQ(at_hand.size(), 1u);
+        ASSERT_EQ(of_other.size(), 1u);
+        EXPECT_EQ(at_hand[0].position, socket);
+        EXPECT_EQ(of_other[0].position, body[0].position);
+        EXPECT_EQ(at_hand[0].yaw, own[0].yaw) << "it keeps its way of facing";
     };
 
     PlayedWorld world(LocalBodySession::Mode::Live, 0.5f, {.enabled = true});
@@ -747,7 +802,9 @@ namespace {
 class RecordingFigure final : public client::App::PlayerFigure {
 public:
     explicit RecordingFigure(std::string mesh, std::int32_t set, float scale)
-        : m_mesh(std::move(mesh)), m_set(set), m_scale(scale) {
+        : m_mesh(std::move(mesh))
+        , m_set(set)
+        , m_scale(scale) {
         m_skeleton.joints.resize(2);
         m_skeleton.joints[1].parentIndex = 0;
     }
@@ -838,8 +895,8 @@ TEST(PlayerStandInsTest, DrawsAnInstalledModelInsteadOfTheBoxes) {
     EXPECT_NEAR(model.last.speed, 3.0f, 0.05f);
     EXPECT_FALSE(model.last.crouched);
     EXPECT_FALSE(model.last.lying);
-    EXPECT_NEAR(scene.get<AnimationPlayerComponent>(entity).pose.joints[0].translation[0], 3.0f,
-                0.05f);
+    EXPECT_NEAR(
+        scene.get<AnimationPlayerComponent>(entity).pose.joints[0].translation[0], 3.0f, 0.05f);
     EXPECT_EQ(scene.get<AnimationPlayerComponent>(entity).palette.size(), 32u);
     EXPECT_EQ(scene.get<TransformComponent>(entity).rotation, glm::quat(1.0f, 0.0f, 0.0f, 0.0f))
         << "a model is never laid on its front";

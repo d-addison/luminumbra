@@ -5,9 +5,12 @@
 #include "game/CharacterModels.h"
 #include "game/CharacterMotion.h"
 #include "game/CharacterPack.h"
+#include "game/OwnBody.h"
 #include "luminumbra_common/game/RaceBodies.h"
+#include "player/BodyView.h"
 #include <filesystem>
 #include <fstream>
+#include <glm/gtc/matrix_transform.hpp>
 #include <gtest/gtest.h>
 #include <string>
 #include <system_error>
@@ -145,6 +148,44 @@ TEST(CharacterPack, RefusesWhatItCannotUse) {
                             "roles":{"player":{"kit":"k"}}})"));
 }
 
+TEST(CharacterPack, TheHeadRangeIsOneForEachDetailLevelInWholeTriangles) {
+    const auto with = [](const std::string& fields) {
+        return R"({"schema":"luminumbra.character_pack.v1","race":"x","roles":{"player":{"kit":"k",)" +
+               fields + "}}}";
+    };
+    CharacterPack pack;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(ParseCharacterPack(
+        with(
+            R"("head_hidden":[{"first":300,"count":600},{"first":90,"count":30}],"hand":"grip_l")"),
+        pack,
+        errors));
+    const auto& player = pack.Entry(CharacterRole::Player);
+    ASSERT_EQ(player.head_hidden.size(), 2u);
+    EXPECT_EQ(player.head_hidden[0], (IndexRange{300, 600}));
+    EXPECT_EQ(player.head_hidden[1], (IndexRange{90, 30}));
+    EXPECT_EQ(player.hand, "grip_l");
+    const auto refused = [&](const std::string& fields) {
+        CharacterPack bad;
+        std::vector<std::string> why;
+        return !ParseCharacterPack(with(fields), bad, why) && !why.empty();
+    };
+    EXPECT_TRUE(refused(R"("head_hidden":[{"first":1,"count":3}])")) << "not a whole triangle";
+    EXPECT_TRUE(refused(R"("head_hidden":[{"first":0,"count":4}])"));
+    EXPECT_TRUE(refused(R"("head_hidden":[])"));
+    EXPECT_TRUE(refused(R"("head_hidden":[{"first":0}])"));
+    EXPECT_TRUE(refused(R"("head_hidden":[{"first":0,"count":3,"x":1}])"));
+    EXPECT_TRUE(refused(R"("head_hidden":[{"first":-3,"count":3}])"));
+    EXPECT_TRUE(refused(R"("head_hidden":[{"first":4294967295,"count":3}])"));
+    EXPECT_TRUE(refused(R"("head_hidden":3)"));
+    EXPECT_TRUE(refused(R"("hand":"../x")"));
+    EXPECT_TRUE(refused(R"("hand":7)"));
+    std::string many = R"("head_hidden":[)";
+    for (std::size_t level = 0; level <= kMaxDetailLevels; ++level)
+        many += std::string(level ? "," : "") + R"({"first":0,"count":3})";
+    EXPECT_TRUE(refused(many + "]")) << "more levels than a mesh has";
+}
+
 TEST(CharacterModelsTest, NothingInstalledMeansNoFigureAndNoError) {
     const TempDir temp;
     CharacterModels models;
@@ -175,19 +216,26 @@ TEST(CharacterModelsTest, ABrokenPackIsReportedAndSkipped) {
     EXPECT_TRUE(models.empty());
 }
 
-TEST(CharacterModelsTest, AnInstalledKitBecomesAFigureThatPicksItsClips) {
-    const TempDir temp;
-    const auto pack = temp.path() / kCharacterPacksDirectory / "tester";
+// A compiled biped installed as the pack "tester" below `root`. `fields` are more fields of its
+// player role.
+void InstallTester(const fs::path& root, const std::string& fields = {}) {
+    const auto pack = root / kCharacterPacksDirectory / "tester";
     fs::create_directories(pack);
     Luminumbra::BodyKitFixture::WriteBipedSources(pack, {"idle", "walk", "run"});
     testing::internal::CaptureStderr();
-    ASSERT_TRUE(process_gltf_checked((pack / "rig.gltf").string(), (pack / "rig.lmesh").string()));
+    EXPECT_TRUE(process_gltf_checked((pack / "rig.gltf").string(), (pack / "rig.lmesh").string()));
     (void)testing::internal::GetCapturedStderr();
     fs::remove(pack / "rig.gltf");
     fs::remove(pack / "rig.body_rig_source.json");
     Write(pack / kCharacterPackFile,
           R"({"schema":"luminumbra.character_pack.v1","race":"tester",
-              "roles":{"player":{"kit":"rig.body_rig.manifest.json"}}})");
+              "roles":{"player":{"kit":"rig.body_rig.manifest.json")" +
+              fields + "}}}");
+}
+
+TEST(CharacterModelsTest, AnInstalledKitBecomesAFigureThatPicksItsClips) {
+    const TempDir temp;
+    InstallTester(temp.path());
 
     CharacterModels models;
     std::vector<std::string> errors;
@@ -223,6 +271,85 @@ TEST(CharacterModelsTest, AnInstalledKitBecomesAFigureThatPicksItsClips) {
     EXPECT_EQ(visitors.FigureFor(key), figure) << "the first installed race is the default";
     visitors.SetRace(key, "nobody");
     EXPECT_EQ(visitors.FigureFor(key), nullptr) << "an uninstalled race stays a box";
+}
+
+TEST(CharacterModelsTest, TheFigureKnowsItsHeadRangesAndWhereTheHandSocketIs) {
+    const TempDir temp;
+    InstallTester(temp.path(), R"(,"head_hidden":[{"first":30,"count":60},{"first":9,"count":6}])");
+    CharacterModels models;
+    std::vector<std::string> errors;
+    ASSERT_EQ(models.Load(temp.path(), luminumbra::game::RaceBodies{}, errors), 1u)
+        << (errors.empty() ? "" : errors.front());
+    const auto* figure = models.Find("tester", CharacterRole::Player);
+    ASSERT_NE(figure, nullptr);
+    EXPECT_EQ(figure->HeadHidden(0), (IndexRange{30, 60}));
+    EXPECT_EQ(figure->HeadHidden(1), (IndexRange{9, 6}));
+    EXPECT_EQ(figure->HeadHidden(5), (IndexRange{9, 6})) << "a coarser level keeps the last";
+
+    auto pose = luminumbra::animation::MakeBindPose(figure->skeleton());
+    const auto at_rest = figure->HandFrame(pose);
+    ASSERT_TRUE(at_rest.has_value()) << "the biped has a right grip";
+    pose.joints[0].translation[1] += 1.0f;
+    const auto lifted = figure->HandFrame(pose);
+    ASSERT_TRUE(lifted.has_value());
+    EXPECT_NEAR((*lifted)[3].y - (*at_rest)[3].y, 1.0f, 1e-4f) << "the socket follows its joint";
+    luminumbra::animation::Pose wrong;
+    EXPECT_FALSE(figure->HandFrame(wrong).has_value()) << "not a pose of this skeleton";
+}
+
+TEST(CharacterModelsTest, ASocketTheKitDoesNotHaveLeavesTheHandEmpty) {
+    const TempDir temp;
+    InstallTester(temp.path(), R"(,"hand":"no_such_socket")");
+    CharacterModels models;
+    std::vector<std::string> errors;
+    ASSERT_EQ(models.Load(temp.path(), luminumbra::game::RaceBodies{}, errors), 1u);
+    const auto* figure = models.Find("tester", CharacterRole::Player);
+    ASSERT_NE(figure, nullptr);
+    EXPECT_FALSE(
+        figure->HandFrame(luminumbra::animation::MakeBindPose(figure->skeleton())).has_value());
+}
+
+// The own view: the model of the race in the pose of the committed body, the head left out.
+TEST(OwnBodyTest, DressesTheViewOfTheCommittedBodyWithTheModel) {
+    const TempDir temp;
+    InstallTester(temp.path(), R"(,"head_hidden":[{"first":30,"count":60}])");
+    CharacterModels models;
+    std::vector<std::string> errors;
+    ASSERT_EQ(models.Load(temp.path(), luminumbra::game::RaceBodies{}, errors), 1u);
+    const auto* figure = models.Find("tester", CharacterRole::Player);
+    ASSERT_NE(figure, nullptr);
+
+    auto host = std::make_shared<Luminumbra::Rendering::BodyViewFrame>();
+    host->model = glm::translate(glm::mat4(1.0f), glm::vec3(1.0f, 2.0f, 3.0f));
+    host->yaw = 512;
+    host->aiming_down_sights = true;
+    OwnBody body;
+    const App::FigureMotion motion;
+    EXPECT_EQ(body.Dress(nullptr, host, motion, 0.1f), nullptr) << "no model, no change";
+    EXPECT_EQ(body.Dress(figure, nullptr, motion, 0.1f), nullptr) << "no view, nothing to dress";
+    EXPECT_FALSE(body.Hand().has_value());
+
+    const auto dressed = body.Dress(figure, host, motion, 0.1f);
+    ASSERT_NE(dressed, nullptr);
+    EXPECT_EQ(dressed->palette.size(), 16u * figure->skeleton().joints.size());
+    EXPECT_TRUE(host->palette.empty()) << "the host's own view is not touched";
+    EXPECT_EQ(dressed->interior.first, 30u);
+    EXPECT_EQ(dressed->interior.count, 60u);
+    EXPECT_EQ(dressed->yaw, 512);
+    EXPECT_TRUE(dressed->aiming_down_sights);
+    EXPECT_FALSE(dressed->third_person);
+    EXPECT_NEAR(dressed->model[3].x, 1.0f, 1e-5f);
+    EXPECT_NEAR(dressed->model[3].y, 2.0f, 1e-5f);
+    EXPECT_NEAR(dressed->model[3].z, 3.0f, 1e-5f);
+    ASSERT_TRUE(body.Hand().has_value());
+    EXPECT_GT(body.Hand()->y, 2.0) << "a hand is above the feet";
+
+    host->model = glm::translate(glm::mat4(1.0f), glm::vec3(11.0f, 2.0f, 3.0f));
+    const auto moved = body.Dress(figure, host, motion, 0.1f);
+    ASSERT_TRUE(moved && body.Hand().has_value());
+    EXPECT_NEAR(body.Hand()->x - dressed->model[3].x, 10.0, 1.0) << "the hand goes with the body";
+    EXPECT_EQ(body.Dress(nullptr, host, motion, 0.1f), nullptr);
+    EXPECT_FALSE(body.Hand().has_value()) << "no model: nothing in the socket";
 }
 
 } // namespace

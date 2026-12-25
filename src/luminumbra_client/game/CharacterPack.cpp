@@ -52,6 +52,35 @@ bool ReadPath(const Json& entry,
     return true;
 }
 
+void ReadHeadHidden(const Json& entry,
+                    const std::string& where,
+                    std::vector<IndexRange>& out,
+                    std::vector<std::string>& errors) {
+    if (!entry.contains("head_hidden"))
+        return;
+    const auto& list = entry.at("head_hidden");
+    const std::string name = where + ".head_hidden";
+    if (!list.is_array() || list.empty() || list.size() > kMaxDetailLevels) {
+        errors.push_back(name + " must list one range for each of up to " +
+                         std::to_string(kMaxDetailLevels) + " detail levels");
+        return;
+    }
+    std::vector<IndexRange> ranges;
+    for (const auto& item : list) {
+        const bool shaped = item.is_object() && item.size() == 2 && item.contains("first") &&
+                            item.contains("count") && item["first"].is_number_unsigned() &&
+                            item["count"].is_number_unsigned();
+        const std::uint64_t first = shaped ? item["first"].get<std::uint64_t>() : 0;
+        const std::uint64_t count = shaped ? item["count"].get<std::uint64_t>() : 0;
+        if (!shaped || first % 3 || count % 3 || first + count > 0x7fffffffULL) {
+            errors.push_back(name + " takes {first, count} in whole triangles");
+            return;
+        }
+        ranges.push_back({static_cast<std::uint32_t>(first), static_cast<std::uint32_t>(count)});
+    }
+    out = std::move(ranges);
+}
+
 } // namespace
 
 const CharacterRoleFiles* CharacterPack::Resolve(CharacterRole role) const {
@@ -102,12 +131,21 @@ bool ParseCharacterPack(std::string_view text,
             auto& files = parsed.roles[static_cast<std::size_t>(role)];
             const std::string where = "roles." + name;
             for (const auto& [field, ignored] : entry.items()) {
-                if (field != "kit" && field != "albedo" && field != "normal")
+                if (field != "kit" && field != "albedo" && field != "normal" &&
+                    field != "head_hidden" && field != "hand")
                     errors.push_back("unknown field " + where + "." + field);
             }
             ReadPath(entry, "kit", where, files.kit, errors);
             ReadPath(entry, "albedo", where, files.albedo, errors);
             ReadPath(entry, "normal", where, files.normal, errors);
+            ReadHeadHidden(entry, where, files.head_hidden, errors);
+            if (entry.contains("hand")) {
+                const auto& hand = entry.at("hand");
+                if (!hand.is_string() || !ValidId(hand.get<std::string>()))
+                    errors.push_back(where + ".hand must be the id of a socket");
+                else
+                    files.hand = hand.get<std::string>();
+            }
             if (files.kit.empty())
                 errors.push_back(where + ".kit is missing");
         }

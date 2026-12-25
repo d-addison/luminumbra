@@ -23,6 +23,9 @@
 namespace Luminumbra::world {
 class GameSession;
 }
+namespace Luminumbra::Rendering {
+struct BodyViewFrame;
+}
 namespace luminumbra::game {
 struct BipedPolicy;
 }
@@ -91,6 +94,12 @@ public:
     // after the frame's ticks. A parked or detached player leaves the camera alone.
     void Present(float seconds);
 
+    // The view of the last Present that was drawn from a committed body, or null when none was.
+    // It carries the model matrix of the body, which a drawn body of the player follows.
+    [[nodiscard]] const std::shared_ptr<const Rendering::BodyViewFrame>& View() const {
+        return m_view;
+    }
+
     // Sounds started and rejected since the last call.
     [[nodiscard]] BodySoundUpdate TakeSounds();
 
@@ -139,6 +148,7 @@ private:
     luminumbra::animation::BodyRoleMap m_roles;
     luminumbra::animation::Skeleton m_skeleton;
     float m_eyeDrop = 0.0f; // metres below the standing eye
+    std::shared_ptr<const Rendering::BodyViewFrame> m_view;
 
     BodySoundTimeline m_timeline;
     BodySoundUpdate m_sounds;

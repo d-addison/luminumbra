@@ -382,6 +382,7 @@ void LocalBodySession::GatherCover() {
 }
 
 void LocalBodySession::Present(float seconds) {
+    m_view.reset();
     if (!m_joined || m_host->Detached())
         return;
     const auto& heights = m_policy->stances.heights_mm;
@@ -407,11 +408,12 @@ void LocalBodySession::Present(float seconds) {
         *m_policy->profile, m_policy->rig, m_roles, m_skeleton, pose, m_current, motion, 1};
     input.root_correction = behind * (1.0f - alpha);
     body::WorkBudget work;
-    if (!m_host->Present(input, m_cover, work) && m_cover.count) {
+    m_view = m_host->Present(input, m_cover, work);
+    if (!m_view && m_cover.count) {
         // The eye can start inside a solid while the body is being pushed out of it.
         static const body::CandidateSet kOpen{};
         body::WorkBudget retry;
-        (void)m_host->Present(input, kOpen, retry);
+        m_view = m_host->Present(input, kOpen, retry);
     }
 }
 

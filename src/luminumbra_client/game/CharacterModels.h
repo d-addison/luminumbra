@@ -11,11 +11,15 @@
 #include "luminumbra_common/animation/AnimationRuntime.h"
 #include "luminumbra_common/game/RaceBodies.h"
 
+#include <algorithm>
+#include <glm/glm.hpp>
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -50,6 +54,16 @@ public:
     [[nodiscard]] std::size_t clips() const {
         return m_clips.size();
     }
+    // The head's triangles that the own view hides at a detail level (0 is the full detail); the
+    // last range serves any coarser level. Empty when the pack names none.
+    [[nodiscard]] IndexRange HeadHidden(std::size_t level) const {
+        if (m_head_hidden.empty())
+            return {};
+        return m_head_hidden[std::min(level, m_head_hidden.size() - 1)];
+    }
+    // Where the hand socket is, in the model's own space, for a pose made by Pose(). Empty when
+    // the kit has no such socket.
+    [[nodiscard]] std::optional<glm::mat4> HandFrame(const luminumbra::animation::Pose& pose) const;
     // The ground speeds the clips were authored for.
     [[nodiscard]] const MoveSpeeds& speeds() const {
         return m_speeds;
@@ -65,6 +79,9 @@ private:
     std::vector<luminumbra::animation::AnimationClip> m_clips;
     std::array<int, static_cast<std::size_t>(Move::Count)> m_clip_of{}; // -1: none
     int m_head = -1; // skeleton joint the look pitch turns
+    std::vector<IndexRange> m_head_hidden;
+    int m_hand = -1;              // skeleton joint the hand socket sits on
+    glm::mat4 m_hand_local{1.0f}; // the socket in that joint's space
     MoveSpeeds m_speeds;
 };
 

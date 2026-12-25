@@ -8,6 +8,7 @@
 #include "PlantUse.h"
 #include "WildfireLook.h"
 #include "luminumbra_client/game/AntColony.h"
+#include "luminumbra_client/game/OwnBody.h"
 #include "luminumbra_client/game/PlayerRace.h"
 #include "luminumbra_client/game/WildlifeCapture.h"
 #include "luminumbra_common/ai/CreatureSpeciesRegistry.h"
@@ -98,6 +99,7 @@ struct HudGameState {
     Luminumbra::Client::PlayerRace playerRace; // the race this player plays and its body settings
     Luminumbra::Client::CharacterModels characters; // the models installed here, often none
     Luminumbra::Client::VisitorFigures visitors;    // which of them other players wear
+    Luminumbra::Client::OwnBody ownBody; // the player's own body in the first person view
     // The use keys and prompt of the hearth in reach. The prompt is written once per frame
     // of play and shown once, so it clears itself.
     HearthUse hearthUse;

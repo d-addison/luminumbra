@@ -293,6 +293,7 @@ add_executable(client_body_kit_test
     ../src/luminumbra_client/game/CharacterModels.cpp
     ../src/luminumbra_client/game/CharacterMotion.cpp
     ../src/luminumbra_client/game/CharacterPack.cpp
+    ../src/luminumbra_client/game/OwnBody.cpp
     ../src/luminumbra_common/animation/AnimationRuntime.cpp
     ../src/luminumbra_common/game/RaceBodies.cpp)
 target_include_directories(client_body_kit_test PRIVATE ../src ../src/luminumbra_client)

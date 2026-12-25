@@ -1,0 +1,91 @@
+#pragma once
+
+// The player's own body in the first person view, drawn from an installed character model: arms,
+// torso and legs of the same model other players see, with the triangles of the head left out of
+// the view the player looks from. The model carries what the hand holds at its hand socket.
+// Without an installed model nothing here does anything and the view stays as it was.
+
+#include "app/PlayerFigure.h"
+#include "game/CharacterModels.h"
+#include "luminumbra_common/body/BodyProfile.h"
+#include "luminumbra_common/body/BodyState.h"
+
+#include <entt/entt.hpp>
+#include <glm/glm.hpp>
+
+#include <memory>
+#include <optional>
+#include <string_view>
+#include <vector>
+
+namespace Luminumbra::Client::App {
+class LocalBodySession;
+}
+namespace Luminumbra::Rendering {
+class RenderPipeline;
+struct BodyViewFrame;
+} // namespace Luminumbra::Rendering
+
+namespace Luminumbra::Client {
+
+class OwnBody {
+public:
+    // How the committed body moves, for the clip: its ground speed, stance, and whether a hand
+    // holds something. `wall_ahead` is for the wall pull clip.
+    [[nodiscard]] static App::FigureMotion MotionOf(const luminumbra::body::BodyState& state,
+                                                    const luminumbra::body::BodyProfile& profile,
+                                                    bool wall_ahead = false);
+
+    // The view `host` made for the committed body, drawing `figure` instead: its model matrix
+    // scaled by the figure, the figure's own pose as the palette and the head range of the
+    // full detail hidden. Null when there is no figure or no view. Remembers where the hand
+    // socket is, for Hand().
+    [[nodiscard]] std::shared_ptr<const Rendering::BodyViewFrame>
+    Dress(const CharacterFigure* figure,
+          const std::shared_ptr<const Rendering::BodyViewFrame>& host,
+          const App::FigureMotion& motion,
+          float seconds);
+
+    // Where the hand socket is in the world, after the last Dress that made a frame.
+    [[nodiscard]] const std::optional<glm::dvec3>& Hand() const {
+        return m_hand;
+    }
+
+    // Draws it: makes the entity the renderer draws the body on and selects the dressed view.
+    // With nothing to draw it takes the body away again.
+    void Show(entt::registry& scene,
+              Rendering::RenderPipeline& pipeline,
+              const CharacterFigure* figure,
+              const std::shared_ptr<const Rendering::BodyViewFrame>& host,
+              const App::FigureMotion& motion,
+              float seconds);
+    void Hide(entt::registry& scene, Rendering::RenderPipeline& pipeline);
+
+    // Once a frame, after the player's own Present: shows the body of the race's player model
+    // for the committed body of `player`, or takes it away when the race has none or the player
+    // is not walking.
+    void Present(entt::registry& scene,
+                 Rendering::RenderPipeline& pipeline,
+                 const CharacterModels& models,
+                 std::string_view race,
+                 const App::LocalBodySession& player,
+                 float seconds);
+
+    [[nodiscard]] bool Shown() const {
+        return m_entity != entt::null;
+    }
+
+private:
+    // Whether the entity is still ours in this scene (a new world has its own entities).
+    [[nodiscard]] bool Owns(const entt::registry& scene) const;
+
+    entt::entity m_entity = entt::null;
+    const luminumbra::animation::Skeleton* m_skeleton = nullptr;
+    const CharacterFigure* m_figure = nullptr;
+    App::FigurePlay m_play;
+    luminumbra::animation::Pose m_pose;
+    std::vector<float> m_palette;
+    std::optional<glm::dvec3> m_hand;
+};
+
+} // namespace Luminumbra::Client
