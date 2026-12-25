@@ -755,6 +755,7 @@ add_executable(runtime_join_test
     common/SessionJoin_test.cpp
     common/BodyPacks_test.cpp
     common/WorldContainers_test.cpp
+    common/SessionDigest_test.cpp
     common/SessionJoinWorld_test.cpp
     common/SessionLink_test.cpp
     common/SessionProof_test.cpp

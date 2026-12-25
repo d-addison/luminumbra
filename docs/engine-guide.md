@@ -838,6 +838,20 @@ is separated from simulation activation: commands and replicated state become
 authoritative only at their assigned tick/order. Hashes localize a desync without
 making logs or timing part of the state itself.
 
+The multiplayer session check (`SessionPlayers::Hash`, exchanged every
+`WorldSessionHost::kHashTicks` ticks) is a separate binary digest, not the canonical
+text hash. `GameSession::CaptureSessionDigest` folds the same authority state as the
+composite capture (chunks or regions, runtime slots, registered contributors) through
+`Core::SessionDigest`, a streaming XXH64 over a defined byte stream: little-endian
+integers, counted arrays, exact float bits with every NaN folded to one value and -0.0
+kept distinct from +0.0. The session hash adds owner continuation, roster and actions.
+It never equals a save, replay, checkpoint or golden hash, and those keep their bytes.
+The digest value is what peers compare, so any change to what it covers or how it folds
+bumps `Net::kSessionJoinVersion`. Add a chunk field to `ChunkHashField` and the digest
+refuses to compile (or throws) until the field has an encoding; add an
+`AuthorityRuntimeHashes` member and `ComputeSessionDigest` stops compiling until it is
+covered. The per-field tests are in `test/common/SessionDigest_test.cpp`.
+
 TCP admission, lockstep and replay compare effective simulation configuration and
 resolved preset-content identities before admitting state or stepping ticks. The
 content identity binds canonical preset JSON and a sorted manifest of exact biome

@@ -7682,6 +7682,79 @@ GameSession::CaptureAuthorityHashes(const std::string& entity_snapshot_json,
     }
 }
 
+std::optional<std::uint64_t>
+GameSession::CaptureSessionDigest(Persistence::AuthorityHashWork* work) {
+    // Same refusals, same owner-thread preflight and same regional projection as
+    // CaptureAuthorityHashes(Composite); only the folding differs. Keep the two in step.
+    if (!m_worldSystem || !m_waterSystem) {
+        return std::nullopt;
+    }
+    if (!m_worldUsable || !IsSimulationTickBoundary()) {
+        return std::nullopt;
+    }
+    try {
+        m_worldSystem->quiesce_streaming_jobs_for_save();
+        const auto cursor = m_worldSystem->CheckedWaterSimWindowCursor(m_waterSystem.get());
+        if (!cursor) {
+            return std::nullopt;
+        }
+        WorldStreamingState state;
+        for (const auto& chunk : m_worldSystem->snapshot_streamed_chunks()) {
+            if (chunk && chunk->has_simulation_authority() &&
+                chunk->get_state() == ChunkState::Loading) {
+                return std::nullopt;
+            }
+            state.insert_chunk(chunk);
+        }
+        std::optional<Persistence::SessionRegionDigests> projection;
+        if (m_activeRegionsEnabled) {
+            const auto keys = m_worldSystem->authority_region_keys();
+            const auto directory =
+                m_regionDurableDirectory.empty() ? GetWorldSaveDir() : m_regionDurableDirectory;
+            std::optional<Persistence::RegionDigestOperation> operation;
+            RunWorkerBoundary(m_jobSystem, "authority-digest-open", [&] {
+                operation.emplace(directory, m_regionRequiresIndex);
+            });
+            auto& regions = projection.emplace();
+            regions.reserve(keys.size());
+            for (const auto& [rx, rz] : keys) {
+                const RegionKey key{rx, rz};
+                Persistence::SessionRegionDigest input{key, false, 0};
+                if (const auto stamp = FrozenAuthority::Stamp(m_activeRegionLedger, key)) {
+                    input.frozen = true;
+                    input.digest = *stamp;
+                } else {
+                    auto inputs = m_worldSystem->region_digest_inputs(rx, rz);
+                    inputs.require_index = m_regionRequiresIndex;
+                    for (const auto& parked : inputs.parked) {
+                        if (parked && parked->has_simulation_authority() &&
+                            parked->get_state() == ChunkState::Loading) {
+                            return std::nullopt;
+                        }
+                    }
+                    std::optional<Persistence::PreparedRegionDigest> prepared;
+                    RunWorkerBoundary(m_jobSystem, "authority-digest-prepare", [&] {
+                        if (operation) {
+                            prepared = operation->prepare(key, inputs);
+                        }
+                    });
+                    if (!prepared.has_value()) {
+                        return std::nullopt;
+                    }
+                    input.digest = Persistence::HashPreparedRegionSessionDigest(*prepared, work);
+                }
+                regions.push_back(input);
+            }
+        }
+        const auto runtime =
+            CaptureRuntimeHashes(true, false, Persistence::AuthoritySubHashMask::All, work);
+        return Persistence::ComputeSessionDigest(state, *cursor, projection, runtime, work);
+    } catch (const std::exception& error) {
+        LatchRegionFault(m_worldClock.tick(), error.what());
+        return std::nullopt;
+    }
+}
+
 Persistence::AuthorityCaptureResult
 GameSession::CaptureAuthorityHashes(const std::string& entity_snapshot_json,
                                     Persistence::AuthorityCaptureParts parts) {

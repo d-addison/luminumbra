@@ -18,7 +18,10 @@
 namespace Luminumbra::Net {
 
 // Changes whenever a join frame or its meaning changes.
-inline constexpr std::uint16_t kSessionJoinVersion = 6;
+// 7: the 64-bit world check (SessionTickAck::hash, the history hashes and the completed
+// hash) is a binary digest of the same state instead of FNV-1a over canonical text. The frame
+// layouts did not change; a peer on 6 would report values no peer on 7 can match.
+inline constexpr std::uint16_t kSessionJoinVersion = 7;
 // No request is larger, even with the most packages. A host can refuse a larger first frame
 // before it buffers anything.
 inline constexpr std::size_t kMaxSessionJoinRequestBytes =
