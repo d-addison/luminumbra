@@ -63,6 +63,7 @@ GAME_PATTERNS = (
     "src/luminumbra_common/world/DrinkingPlaces.*",
     "src/luminumbra_common/world/GameSession.*",
     "src/luminumbra_common/world/BodyNeeds.*",
+    "src/luminumbra_common/world/BodyPacks.*",
     "src/luminumbra_common/world/GameSessionCombat.*",
     "src/luminumbra_common/world/GameSessionPhysics.*",
     "src/luminumbra_common/world/GameSessionPlay.*",
