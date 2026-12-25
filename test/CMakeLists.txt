@@ -736,6 +736,7 @@ add_executable(runtime_join_test
     ${_authority_profile_test_seam}
     common/LockstepReconnect_test.cpp
     common/LooseProps_test.cpp
+    common/SceneSolids_test.cpp
     common/RuntimeCheckpoint_test.cpp
     common/LiveCombat_test.cpp
     common/PrivateKeyFile_test.cpp

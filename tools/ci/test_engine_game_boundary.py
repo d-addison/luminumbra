@@ -66,6 +66,7 @@ GAME_PATTERNS = (
     "src/luminumbra_common/world/GameSessionCombat.*",
     "src/luminumbra_common/world/GameSessionPhysics.*",
     "src/luminumbra_common/world/GameSessionPlay.*",
+    "src/luminumbra_common/world/GrownTrunks.*",
     "src/luminumbra_common/world/Hearths.*",
     "src/luminumbra_common/world/LivingDanger.*",
     "src/luminumbra_common/world/LooseProps.cpp",
