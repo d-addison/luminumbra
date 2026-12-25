@@ -839,12 +839,12 @@ TEST(HeldObjectCustody, RemovedCargoFreesHands) {
 // A reconnect resets the input of the body. What it carries stays in its hands.
 TEST(HeldObjectCustody, ResetHolderKeepsItem) {
     Course c;
-    auto& entry = *c.registry.Find(kPlayer);
-    auto start = entry.ledger.state();
+    auto start = c.State();
     start.session_epoch = start.control_epoch = 3; // 0 would mean "the same session"
-    entry.ledger = IntentLedger(start, c.profile->verbs);
+    c.registry.Find(kPlayer)->ledger = IntentLedger(start, c.profile->verbs);
     c.Tick({Action(5, verbs::kGrab, kParcel)});
     c.Queue({Address(6, HandVerb::Drop, 5)}); // Sealed before the reset, so it must not run.
+    auto& entry = *c.registry.Find(kPlayer);  // a tick replaces the registry
     const auto before = entry.ledger.state();
     ASSERT_FALSE(entry.ledger.pending_commands().empty());
     ASSERT_FALSE(ResetBodyInput(entry, *c.profile, before.session_epoch));
@@ -874,12 +874,12 @@ TEST(HeldObjectCustody, FirstPressAfterAResetLetsGo) {
     for (const bool new_session : {true, false}) {
         SCOPED_TRACE(new_session ? "new session" : "same session");
         Course c;
-        auto& entry = *c.registry.Find(kPlayer);
-        auto start = entry.ledger.state();
+        auto start = c.State();
         start.session_epoch = start.control_epoch = 3;
-        entry.ledger = IntentLedger(start, c.profile->verbs);
+        c.registry.Find(kPlayer)->ledger = IntentLedger(start, c.profile->verbs);
         c.Tick({Action(5, verbs::kGrab, kParcel)});
         ASSERT_EQ(c.Hands().grab, 5u);
+        auto& entry = *c.registry.Find(kPlayer);
 
         const auto drop = [&](std::uint32_t sequence, std::uint32_t named) {
             BodyIntentV1 command;
