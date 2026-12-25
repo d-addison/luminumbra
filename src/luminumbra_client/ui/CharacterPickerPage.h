@@ -19,11 +19,18 @@ namespace Luminumbra::Client::UI {
 // without any. Safe on a page that has no character group.
 void DrawCharacter(Rml::ElementDocument& page, const CharacterPicker& picker);
 
+// The name the page's live picture is loaded under (see .character-figure.live in the style
+// sheet).
+inline constexpr const char* kLiveCharacterTexture = "live_character";
+
 // Draws the picker and keeps it drawn as it moves. `moved` runs after each move (for a sound).
-// Both stay alive with the document's listeners, so `picker` is shared.
+// `dragged`, when given, runs with the pixels the pointer moves across the figure while a button
+// is held (right is positive), to turn the live figure by hand. Both stay alive with the
+// document's listeners, so `picker` is shared.
 void BindCharacter(Rml::ElementDocument& page,
                    const std::shared_ptr<CharacterPicker>& picker,
-                   std::function<void()> moved);
+                   std::function<void()> moved,
+                   const std::function<void(float)>& dragged = {});
 
 // The key a page event carries (Rml::Input::KeyIdentifier), as the picker reads it.
 [[nodiscard]] CharacterKey CharacterKeyOf(int rml_key_identifier);

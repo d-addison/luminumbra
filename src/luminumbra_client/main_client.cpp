@@ -803,6 +803,10 @@ static bool CaptureTimelapseFrame(ClientAppContext& g_app,
     // --timelapse: dump the rendered frame, then fast-forward sim-time (+ the day clock)
     // for the next one. Pair with --no-ui so no overlay is baked into the frame.
     if (g_app.capture.timelapse_frames > 0 && currentState == GameState::IN_GAME && gameSession) {
+        // A scripted body is photographed once it stands as asked.
+        if (presentation_ready && g_app.hud.game->bodyShot.enabled() &&
+            !g_app.hud.game->bodyShot.Settled())
+            presentation_ready = false;
         // --timelapse-settle frames still render after the gate reports ready.
         if (presentation_ready &&
             g_app.capture.timelapse_settle < g_app.capture.timelapse_settle_frames) {
@@ -2850,11 +2854,25 @@ int main(int argc, char* argv[]) {
         argc, argv, g_app.capture.timelapse_frames, hearth_error);
     if (!capture_hearth)
         return refuse_verdict_run(hearth_error);
+    std::string body_shot_error;
+    const auto capture_body = Luminumbra::Client::App::ParseBodyShot(
+        argc, argv, g_app.capture.timelapse_frames, body_shot_error);
+    if (!capture_body)
+        return refuse_verdict_run(body_shot_error);
     g_app.hud.game->playerRace.LoadLogged(root_dir);
     // A capture is drawn the same on every machine, whatever this player chose.
     if (g_app.capture.timelapse_frames == 0)
         g_app.hud.game->playerRace.LoadChoiceLogged();
     g_app.hud.game->playerRace.LoadModelsLogged(root_dir, g_app.hud.game->characters);
+    g_app.hud.game->characterPreview.Bind(&g_app.hud.game->characters, &g_app.hud.game->playerRace.Table());
+    if (capture_body->enabled) {
+        // The capture plays the race it names, whatever this player chose.
+        if (!g_app.hud.game->playerRace.Table().Has(capture_body->race))
+            return refuse_verdict_run("--timelapse-body: no race is called " + capture_body->race);
+        g_app.hud.game->playerRace.Choose(capture_body->race);
+        g_app.hud.game->bodyShot.Configure(*capture_body);
+        g_app.capture.timelapse_settle_frames = std::max(g_app.capture.timelapse_settle_frames, 30);
+    }
     {
         auto hearth = *capture_hearth;
         hearth.eye_height = g_app.hud.game->playerRace.HearthEyeHeight(hearth.eye_height);
@@ -5863,7 +5881,8 @@ int main(int argc, char* argv[]) {
                            *physics,
                            g_localPlayer->State(),
                            luminumbra::game::WallProbeOf(g_app.hud.game->playerRace.Body(),
-                                                         g_localPlayer->State().posture)));
+                                                         g_localPlayer->State().posture)),
+            g_app.hud.game->bodyShot.Role());
     };
     // A return to the host can bring another body, so this also replaces a player view.
     const auto follow_visiting_player = [&] {
@@ -7588,7 +7607,14 @@ int main(int argc, char* argv[]) {
                     }
                     if (g_camera)
                         g_app.hud.freeCamera.ShowPlayer(*g_camera);
-                    host.ApplyGamepadFrame(gamepadFrame, deltaTime);
+                    if (g_app.hud.game->bodyShot.enabled() && g_camera)
+                        g_app.hud.game->bodyShot.Drive(*g_localPlayer,
+                                                       *gameSession,
+                                                       *g_camera,
+                                                       g_app.hud.game->playerRace.Body().speeds_mm_s,
+                                                       deltaTime);
+                    else
+                        host.ApplyGamepadFrame(gamepadFrame, deltaTime);
                     host.UpdateNoclip(deltaTime); // live input uses current ownership
                 }
                 if (g_app.capture.timelapse_moon && g_camera && gameSession) {
@@ -7599,7 +7625,8 @@ int main(int argc, char* argv[]) {
                     // Aimed after the simulation tick (WildlifeCapture::Frame). Stream around it
                     // here.
                     g_camera->Position = g_app.hud.game->wildlifeCapture.shot->camera;
-                } else if (g_app.capture.timelapse_frames > 0 && g_camera && gameSession) {
+                } else if (g_app.capture.timelapse_frames > 0 && g_camera && gameSession &&
+                           !g_app.hud.game->bodyShot.enabled()) {
                     // FIXED timelapse camera: elevated, looking down at the grove around spawn.
                     // NOT tied to the (settling) player physics, so it can never fall through the
                     // world -- and it frames the plants instead of whatever the avatar sees.
@@ -7860,8 +7887,13 @@ int main(int argc, char* argv[]) {
                         // The view follows the body committed above. Timelapse cameras are fixed.
                         if (g_localPlayer && !benchmark_v4 && advance_frame_simulation &&
                             scenario_drive == ScenarioRunner::InGameDrive::kFallThrough &&
-                            !g_app.capture.timelapse_moon && g_app.capture.timelapse_frames <= 0)
+                            !g_app.capture.timelapse_moon &&
+                            (g_app.capture.timelapse_frames <= 0 || g_app.hud.game->bodyShot.enabled())) {
                             g_localPlayer->Present(deltaTime);
+                            if (g_camera)
+                                g_app.hud.game->bodyShot.Frame(
+                                    *g_localPlayer, *g_camera, g_app.hud.game->playerRace.Body());
+                        }
                         present_own_body(deltaTime);
                         developerConsole.ReportSessionResults(gameSession->TakeCommandResults());
                         Luminumbra::Client::PollSessionFault(

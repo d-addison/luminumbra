@@ -4,9 +4,11 @@
 #include "../support/OptionalValue.h"
 #include "../support/UniqueTempPath.h"
 #include "game/CharacterModels.h"
+#include "game/CharacterPreview.h"
 #include "game/CharacterMotion.h"
 #include "game/CharacterPack.h"
 #include "game/OwnBody.h"
+#include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/game/RaceBodies.h"
 #include "player/BodyView.h"
 #include <algorithm>
@@ -778,3 +780,139 @@ TEST(OwnBodyTest, TheModelNeverChangesWhetherThePlayerIsAiming) {
 }
 
 } // namespace
+
+// The character page's live figure. The drawing itself needs a renderer; what it is told does
+// not: where the figure faces, how it turns, how large it is in the picture, and which model
+// stands on the page.
+TEST(CharacterPreviewTest, TheFigureTurnsByItselfAndADragTurnsItByHand) {
+    PreviewSpin spin;
+    spin.Advance(1.0f);
+    EXPECT_NEAR(spin.yaw(), PreviewSpin::kRadiansPerSecond, 1e-5f);
+    spin.Drag(100.0f);
+    const float dragged = spin.yaw();
+    EXPECT_NEAR(dragged, PreviewSpin::kRadiansPerSecond + 100.0f * PreviewSpin::kRadiansPerPixel, 1e-4f);
+    EXPECT_TRUE(spin.resting());
+    spin.Advance(1.0f);
+    EXPECT_FLOAT_EQ(spin.yaw(), dragged) << "the slow turn waits while the hand has it";
+    spin.Advance(PreviewSpin::kRestSeconds);
+    EXPECT_FALSE(spin.resting());
+    spin.Advance(1.0f);
+    EXPECT_GT(spin.yaw(), dragged) << "and goes on after it has waited";
+    spin.Reset();
+    spin.Drag(-10.0f);
+    EXPECT_GE(spin.yaw(), 0.0f);
+    EXPECT_LT(spin.yaw(), 6.2832f) << "a turn the other way stays within one round";
+    spin.Reset();
+    EXPECT_FLOAT_EQ(spin.yaw(), 0.0f);
+    EXPECT_FALSE(spin.resting());
+}
+
+TEST(CharacterPreviewTest, TheFigureFillsTheSameShareOfThePictureInAnyFrame) {
+    for (const int frame_height : {512, 720, 1080, 1440}) {
+        const glm::vec3 front(0.0f, 0.0f, 1.0f);
+        const auto shot = ShootFigure({8.0f, 5.0f, 8.0f}, front, 1.8f, frame_height);
+        const float half_frame = std::tan(glm::radians(shot.frame_fov_degrees) * 0.5f);
+        const float distance = glm::length(shot.target - shot.eye);
+        // Rows of the frame from the figure's middle to its top, against the picture's half.
+        const float rows = 0.9f / distance / half_frame * (static_cast<float>(frame_height) * 0.5f);
+        EXPECT_NEAR(rows / (static_cast<float>(kPreviewHeight) * 0.5f), 0.88f, 0.01f)
+            << frame_height;
+        EXPECT_FLOAT_EQ(shot.target.y, 5.9f) << "level with the middle of the figure";
+        EXPECT_FLOAT_EQ(shot.eye.y, shot.target.y);
+    }
+}
+
+TEST(CharacterPreviewTest, TheCameraLooksAlongTheDirectionAskedAndTheFigureFacesIt) {
+    for (const glm::vec3 front : {glm::vec3(0, 0, 1), glm::vec3(1, 0, 0), glm::vec3(0, 0, -1),
+                                  glm::normalize(glm::vec3(1, 0, 1))}) {
+        const auto shot = ShootFigure({0.0f, 0.0f, 0.0f}, front, 1.6f, 1080);
+        const float yaw = glm::radians(shot.yaw_degrees);
+        EXPECT_NEAR(std::cos(yaw), front.x, 1e-5f);
+        EXPECT_NEAR(std::sin(yaw), front.z, 1e-5f);
+        EXPECT_LT(glm::dot(glm::normalize(shot.target - shot.eye), front), 1.0f + 1e-5f);
+        EXPECT_GT(glm::dot(glm::normalize(glm::vec3(shot.target.x, 0, shot.target.z) -
+                                          glm::vec3(shot.eye.x, 0, shot.eye.z)),
+                           front),
+                  0.999f);
+        const glm::quat turn = glm::angleAxis(shot.facing, glm::vec3(0.0f, 1.0f, 0.0f));
+        const glm::vec3 faces = turn * glm::vec3(0.0f, 0.0f, 1.0f);
+        EXPECT_NEAR(glm::dot(faces, front), -1.0f, 1e-5f) << "the front of the figure to the camera";
+    }
+}
+
+TEST(CharacterPreviewTest, ThePictureIsCutFromAFrameThatIsLargeEnough) {
+    EXPECT_TRUE(PreviewFits(kPreviewWidth, kPreviewHeight));
+    EXPECT_TRUE(PreviewFits(1920, 1080));
+    EXPECT_FALSE(PreviewFits(kPreviewWidth - 1, kPreviewHeight));
+    EXPECT_FALSE(PreviewFits(kPreviewWidth, kPreviewHeight - 1));
+    EXPECT_FALSE(PreviewFits(800, 500));
+}
+
+namespace {
+std::size_t Figures(const CharacterPreview& preview) {
+    return preview.scene().view<Luminumbra::Components::SkinnedMeshComponent>().size();
+}
+} // namespace
+
+TEST(CharacterPreviewTest, AnInstalledModelStandsOnThePageAndAMissingOneLeavesThePortrait) {
+    const TempDir temp;
+    InstallTester(temp.path());
+    CharacterModels models;
+    std::vector<std::string> errors;
+    ASSERT_EQ(models.Load(temp.path(), luminumbra::game::RaceBodies{}, errors), 1u)
+        << (errors.empty() ? "" : errors.front());
+    const luminumbra::game::RaceBodies races;
+
+    CharacterPreview preview;
+    EXPECT_FALSE(preview.Showing());
+    preview.Show("tester");
+    EXPECT_FALSE(preview.Showing()) << "nothing is bound yet";
+    preview.Bind(&models, &races);
+    preview.Show("nobody");
+    EXPECT_FALSE(preview.Showing()) << "a race without a model keeps its portrait";
+    EXPECT_EQ(Figures(preview), 0u);
+
+    preview.Show("tester");
+    ASSERT_TRUE(preview.Showing());
+    EXPECT_EQ(preview.race(), "tester");
+    const auto* figure = models.Find("tester", CharacterRole::Visitor);
+    ASSERT_NE(figure, nullptr);
+    const auto view = preview.scene().view<Luminumbra::Components::SkinnedMeshComponent>();
+    ASSERT_EQ(view.size(), 1u);
+    for (const auto entity : view) {
+        EXPECT_EQ(view.get<Luminumbra::Components::SkinnedMeshComponent>(entity).meshPath,
+                  figure->mesh());
+    }
+    // Showing the same race again keeps the figure and its turn; another race starts afresh.
+    preview.Advance(1.0f);
+    const float turned = preview.spin().yaw();
+    preview.Show("tester");
+    EXPECT_FLOAT_EQ(preview.spin().yaw(), turned);
+    preview.Show("nobody");
+    EXPECT_FALSE(preview.Showing());
+    EXPECT_EQ(Figures(preview), 0u) << "the old figure is gone";
+    preview.Show("tester");
+    EXPECT_FLOAT_EQ(preview.spin().yaw(), 0.0f);
+    preview.Hide();
+    EXPECT_FALSE(preview.Showing());
+    EXPECT_EQ(Figures(preview), 0u);
+}
+
+TEST(CharacterPreviewTest, TheFigureIsAsTallAsItsRaceAndTheDefaultWhenTheRaceIsUnknown) {
+    const TempDir temp;
+    InstallTester(temp.path());
+    CharacterModels models;
+    std::vector<std::string> errors;
+    ASSERT_EQ(models.Load(temp.path(), luminumbra::game::RaceBodies{}, errors), 1u);
+    luminumbra::game::RaceBodies races;
+    CharacterPreview preview;
+    preview.Bind(&models, &races);
+    preview.Show("tester");
+    EXPECT_NEAR(preview.HeightMeters(), 1.8f, 1e-4f) << "the race table's default";
+    EXPECT_NEAR(glm::dot(preview.Rotation({0, 0, 1}) * glm::vec3(0, 0, 1), glm::vec3(0, 0, -1)),
+                1.0f,
+                1e-5f);
+    preview.Drag(100.0f);
+    EXPECT_LT(glm::dot(preview.Rotation({0, 0, 1}) * glm::vec3(0, 0, 1), glm::vec3(0, 0, -1)),
+              0.9f) << "a drag turns the figure away from the camera";
+}

@@ -307,11 +307,87 @@ bool RmlUiManager::ConsumeWorldCreationResetView() {
 Rml::TextureHandle RmlUiManager::GameRenderer::LoadTexture(Rml::Vector2i& dimensions,
                                                            const Rml::String& source) {
     const auto name = std::string_view(source).substr(source.find_last_of('/') + 1);
+    if (name == UI::kLiveCharacterTexture) {
+        // Made once at the size of the first picture (or blank), then swapped in place.
+        const int width = m_liveWidth > 0 ? m_liveWidth : 1;
+        const int height = m_liveHeight > 0 ? m_liveHeight : 1;
+        const std::vector<unsigned char> blank(static_cast<std::size_t>(width * height) * 4, 0);
+        const auto& pixels = m_live.empty() ? blank : m_live;
+        dimensions = {width, height};
+        m_liveTexture = GenerateTexture({pixels.data(), pixels.size()}, dimensions);
+        return m_liveTexture;
+    }
     auto mask = UiTexture::Mask(name);
     if (mask.pixels.empty())
         return RenderInterface_GL3::LoadTexture(dimensions, source);
     dimensions = {mask.width, mask.height};
     return GenerateTexture({mask.pixels.data(), mask.pixels.size()}, dimensions);
+}
+
+void RmlUiManager::GameRenderer::ReleaseTexture(Rml::TextureHandle texture_handle) {
+    if (texture_handle == m_liveTexture)
+        m_liveTexture = 0;
+    RenderInterface_GL3::ReleaseTexture(texture_handle);
+}
+
+bool RmlUiManager::GameRenderer::SetLive(std::span<const unsigned char> rgba,
+                                         int width,
+                                         int height) {
+    if (width < 1 || height < 1 ||
+        rgba.size() != static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4)
+        return false;
+    // The texture the page holds can only be swapped at its own size.
+    if (m_liveTexture != 0 &&
+        !UpdateTexture(m_liveTexture, {rgba.data(), rgba.size()}, {width, height}))
+        return false;
+    m_live.assign(rgba.begin(), rgba.end());
+    m_liveWidth = width;
+    m_liveHeight = height;
+    return true;
+}
+
+void RmlUiManager::GameRenderer::ClearLive() {
+    m_live.clear();
+}
+
+RmlUiManager::CharacterPreviewState RmlUiManager::TakeCharacterPreviewState() {
+    CharacterPreviewState state;
+    if (!m_context || !m_characterPicker || !m_characterPicker->Shown())
+        return state;
+    for (int i = 0; i < m_context->GetNumDocuments(); ++i) {
+        Rml::ElementDocument* document = m_context->GetDocument(i);
+        if (!document || !document->IsVisible() || document->GetId() != "world_creation")
+            continue;
+        const Rml::Element* group = document->GetElementById("character_group");
+        if (!group || group->IsClassSet("hidden"))
+            break;
+        state.active = true;
+        state.race = m_characterPicker->Shown()->id;
+        state.drag_pixels = m_characterDrag;
+        m_characterDrag = 0.0f;
+        break;
+    }
+    return state;
+}
+
+void RmlUiManager::SetCharacterPreviewImage(std::span<const unsigned char> rgba,
+                                            int width,
+                                            int height) {
+    if (!m_context)
+        return;
+    const bool kept = m_renderInterface.SetLive(rgba, width, height);
+    for (int i = 0; i < m_context->GetNumDocuments(); ++i)
+        if (auto* figure = m_context->GetDocument(i)->GetElementById("character_figure"))
+            figure->SetClass("live", kept);
+}
+
+void RmlUiManager::ClearCharacterPreviewImage() {
+    m_renderInterface.ClearLive();
+    if (!m_context)
+        return;
+    for (int i = 0; i < m_context->GetNumDocuments(); ++i)
+        if (auto* figure = m_context->GetDocument(i)->GetElementById("character_figure"))
+            figure->SetClass("live", false);
 }
 
 RmlUiManager::RmlUiManager(const std::string& asset_root_path)
@@ -857,10 +933,14 @@ void RmlUiManager::BindWorldListeners(Rml::ElementDocument* document) {
         m_characterPicker = std::make_shared<UI::CharacterPicker>();
         if (const auto options = m_actions.Find(GameUi::kCharacterOptions))
             m_characterPicker->Reset(options());
-        UI::BindCharacter(*document, m_characterPicker, [this] {
-            if (m_audioManager)
-                m_audioManager->PlayOneShot2D("ui_button_click", BusId::Ui);
-        });
+        UI::BindCharacter(
+            *document,
+            m_characterPicker,
+            [this] {
+                if (m_audioManager)
+                    m_audioManager->PlayOneShot2D("ui_button_click", BusId::Ui);
+            },
+            [this](float pixels) { m_characterDrag += pixels; });
     }
 
     if (auto* e = document->GetElementById("create_btn")) {

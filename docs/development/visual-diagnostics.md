@@ -1568,6 +1568,41 @@ luminumbra_client_app --hidden-window --no-ui --timelapse-hearth \
   --timelapse-tod 0.5 --timelapse-daystep 0 --timelapse-dir "$out/hearth-rain"
 ```
 
+Use `--timelapse-body RACE` to photograph a race's body in the real world with the real
+renderer, driven through the same body and session code that a player uses. The script presses the
+stance step and moves the stick as a pad does, so the picture shows what a player gets: the camera
+clamp, the stride of the step sounds and the figure's clips. Nothing changes in normal play. The
+race is an id of `data/common/game/races.json` and its character pack must be installed to see
+the figure; without a pack the stand-in is drawn. The frames start once the body stands as asked.
+
+- `--timelapse-body-stance stand|crouch|crawl` presses the stance step until the body is there.
+- `--timelapse-body-speed 1.25` walks at 0 to 8 m/s along the view. Above the walk speed of the
+  race the sprint is held, so 3.6 is a jog and 6 a run for a race with a 3.6 m/s walk.
+- `--timelapse-body-view first|outside` is the player's own view, or a camera round the body
+  with the full figure. The outside view also takes `--timelapse-body-distance 1..10` metres and
+  `--timelapse-body-angle` degrees from the front of the body: 0 in front, 90 its right side,
+  180 behind.
+- `--timelapse-body-pitch -89..89` and `--timelapse-body-yaw -180..180` turn the view from where
+  the body starts. The camera clamp still applies, so a steep angle shows what the player sees.
+- `--timelapse-body-place open|wall|corner|ceiling` builds a wall, a corner or a ceiling from
+  filled terrain at `--timelapse-body-gap` metres (0.3 to 3, default 0.7) from the feet, once the
+  stance is reached and the first 240 frames have passed (terrain edited before the ground's
+  water is admitted stops the region scheduler). For a ceiling the gap is the height of its
+  underside above the feet, which must be above the body's height in the stance. A body that
+  walks at a wall or a corner stops about 0.55 m from it and stands there: the game leads a body
+  that is pressed on a wall along it, and a shot at a wall wants the body at the wall. A face of
+  filled terrain is lumpy, so the body stands a little nearer than the gap when it is built.
+
+The body walks until the frames end, so `--timelapse-ticks` is the time between two pictures at
+30 ticks per second, for example 3 for a walk cycle. It excludes `--timelapse-hearth` and
+`--cam-pos`.
+
+```bash
+luminumbra_client_app --hidden-window --no-ui --timelapse-body dipsnout \
+  --timelapse-body-stance crouch --timelapse-body-speed 0.9 --timelapse-body-view outside \
+  --timelapse-frames 12 --timelapse-ticks 3 --timelapse-dir "$out/crouch-walk"
+```
+
 `tools/timelapse_critique.py analyze FRAMES_DIR --strict` checks frames tagged
 with `render_settings.timelapse_camera` set to `moon` using the recorded camera
 and sun direction. The frame report includes `moon_disc_pixels`. An absent

@@ -8,6 +8,7 @@
 #include "../support/GameSessionTestWorld.h"
 #include "../support/UniqueTempPath.h"
 #include "app/ActiveSession.h"
+#include "app/BodyShot.h"
 #include "app/HandsPresentation.h"
 #include "app/KitGroundDraws.h"
 #include "app/LocalBodySession.h"
@@ -1335,4 +1336,271 @@ TEST(PlayerRaceChoice, TheChoiceIsKeptWithThePlayerAndOnlyWhenItIsStillAllowed) 
         EXPECT_EQ(errors.size(), 1u) << text;
         EXPECT_TRUE(untouched.id().empty()) << text;
     }
+}
+
+// A body that a capture drives through the same input route as a pad. Red: the stance is never
+// reached or is pressed back, the stick does not give the speed asked for, or the view does not
+// turn to the angle asked for.
+namespace {
+using client::App::BodyShot;
+using client::App::BodyShotDriver;
+using client::App::BodyShotOptions;
+
+std::optional<BodyShotOptions>
+ParseShot(std::vector<std::string> arguments, std::string& error, int frames = 4) {
+    arguments.insert(arguments.begin(), "client");
+    std::vector<char*> argv;
+    for (auto& argument : arguments)
+        argv.push_back(argument.data());
+    return client::App::ParseBodyShot(static_cast<int>(argv.size()), argv.data(), frames, error);
+}
+
+BodyShotOptions Shot(BodyShotOptions::Stance stance, float speed = 0.0f) {
+    BodyShotOptions options;
+    options.enabled = true;
+    options.race = "default";
+    options.stance = stance;
+    options.speed = speed;
+    return options;
+}
+
+// The frames of a capture: the shot drives before the ticks and the view follows after them.
+class ShotRun {
+public:
+    explicit ShotRun(const BodyShotOptions& options) {
+        shot_.Configure(options);
+        world_.player()->Present(1.0f / 60.0f);
+    }
+    void Frames(int count) {
+        const auto& race = luminumbra::game::DefaultRaceBody();
+        for (int i = 0; i < count; ++i) {
+            shot_.Drive(*world_.player(),
+                        world_.session(),
+                        world_.camera(),
+                        race.speeds_mm_s,
+                        1.0 / 60.0);
+            world_.Tick(2);
+            world_.player()->Present(1.0f / 60.0f);
+            shot_.Frame(*world_.player(), world_.camera(), race);
+        }
+    }
+    bool Until(int limit, bool (*done)(const BodyShot&)) {
+        for (int i = 0; i < limit; ++i) {
+            if (shot_.driver() && done(shot_))
+                return true;
+            Frames(1);
+        }
+        return false;
+    }
+    float Speed() {
+        const auto& v = world_.state().velocity_mm_s;
+        return static_cast<float>(std::hypot(static_cast<double>(v[0]), static_cast<double>(v[2]))) *
+               0.001f;
+    }
+    PlayedWorld& world() {
+        return world_;
+    }
+    BodyShot& shot() {
+        return shot_;
+    }
+
+private:
+    PlayedWorld world_;
+    BodyShot shot_;
+};
+
+bool Settled(const BodyShot& shot) {
+    return shot.driver()->Settled();
+}
+} // namespace
+
+TEST(BodyShotOptions, ReadsTheFlagsAndRefusesWhatItCannotDo) {
+    std::string error;
+    const auto all = ParseShot({"--timelapse-body", "dipsnout", "--timelapse-body-stance", "crawl",
+                                "--timelapse-body-speed", "1.25", "--timelapse-body-view",
+                                "outside", "--timelapse-body-pitch", "-45", "--timelapse-body-yaw",
+                                "90", "--timelapse-body-distance", "4", "--timelapse-body-angle",
+                                "-30", "--timelapse-body-place", "wall", "--timelapse-body-gap",
+                                "0.5"},
+                               error);
+    ASSERT_TRUE(all) << error;
+    EXPECT_TRUE(all->enabled);
+    EXPECT_EQ(all->race, "dipsnout");
+    EXPECT_EQ(all->stance, BodyShotOptions::Stance::Crawl);
+    EXPECT_FLOAT_EQ(all->speed, 1.25f);
+    EXPECT_EQ(all->view, BodyShotOptions::View::Outside);
+    EXPECT_FLOAT_EQ(all->pitch, -45.0f);
+    EXPECT_FLOAT_EQ(all->yaw, 90.0f);
+    EXPECT_FLOAT_EQ(all->distance, 4.0f);
+    EXPECT_FLOAT_EQ(all->angle, -30.0f);
+    EXPECT_EQ(all->place, BodyShotOptions::Place::Wall);
+    EXPECT_FLOAT_EQ(all->gap, 0.5f);
+
+    const auto plain = ParseShot({"--timelapse-body=lowhead"}, error);
+    ASSERT_TRUE(plain) << error;
+    EXPECT_EQ(plain->race, "lowhead");
+    EXPECT_EQ(plain->stance, BodyShotOptions::Stance::Stand);
+    EXPECT_EQ(plain->view, BodyShotOptions::View::First);
+
+    const auto off = ParseShot({}, error);
+    ASSERT_TRUE(off) << error;
+    EXPECT_FALSE(off->enabled);
+
+    const std::vector<std::vector<std::string>> refused = {
+        {"--timelapse-body-stance", "crawl"},                       // no --timelapse-body
+        {"--timelapse-body"},                                       // no race
+        {"--timelapse-body", "lowhead", "--timelapse-body-stance", "sit"},
+        {"--timelapse-body", "lowhead", "--timelapse-body-view", "above"},
+        {"--timelapse-body", "lowhead", "--timelapse-body-place", "pit"},
+        {"--timelapse-body", "lowhead", "--timelapse-body-speed", "9"},
+        {"--timelapse-body", "lowhead", "--timelapse-body-speed", "fast"},
+        {"--timelapse-body", "lowhead", "--timelapse-body-pitch", "-90"},
+        {"--timelapse-body", "lowhead", "--timelapse-body-yaw", "181"},
+        {"--timelapse-body", "lowhead", "--timelapse-body-distance", "0.5"},
+        {"--timelapse-body", "lowhead", "--timelapse-body-gap", "1"}, // gap without a place
+        {"--timelapse-body", "lowhead", "--timelapse-hearth"},
+        {"--timelapse-body", "lowhead", "--cam-pos", "1,2,3"},
+    };
+    for (const auto& arguments : refused) {
+        error.clear();
+        EXPECT_FALSE(ParseShot(arguments, error)) << arguments.back();
+        EXPECT_FALSE(error.empty()) << arguments.back();
+    }
+    error.clear();
+    EXPECT_FALSE(ParseShot({"--timelapse-body", "lowhead"}, error, 0)); // no frames asked for
+    EXPECT_NE(error.find("--timelapse-frames"), std::string::npos);
+}
+
+TEST(BodyShotDriver, TheStickGivesTheSpeedAskedForInTheStanceAskedFor) {
+    const std::array<std::int32_t, 4> speeds{3600, 6000, 1800, 900};
+    const auto pace = [&](BodyShotOptions::Stance stance, float speed) {
+        return BodyShotDriver(Shot(stance, speed), speeds).PaceFor();
+    };
+    using Stance = BodyShotOptions::Stance;
+    EXPECT_NEAR(pace(Stance::Stand, 1.25f).stick, 1.25f / 3.6f, 1e-4f);
+    EXPECT_FALSE(pace(Stance::Stand, 1.25f).sprint);
+    EXPECT_NEAR(pace(Stance::Stand, 3.6f).stick, 1.0f, 1e-4f);
+    EXPECT_FALSE(pace(Stance::Stand, 3.6f).sprint);
+    EXPECT_NEAR(pace(Stance::Stand, 6.0f).stick, 1.0f, 1e-4f);
+    EXPECT_TRUE(pace(Stance::Stand, 6.0f).sprint); // above the walk, sprint is held
+    EXPECT_NEAR(pace(Stance::Crouch, 0.9f).stick, 0.5f, 1e-4f);
+    EXPECT_NEAR(pace(Stance::Crawl, 0.45f).stick, 0.5f, 1e-4f);
+    EXPECT_FLOAT_EQ(pace(Stance::Stand, 0.0f).stick, 0.0f);
+}
+
+TEST(BodyShotDriver, PressesOncePerStageAndWaitsForTheBodyToAnswer) {
+    const std::array<std::int32_t, 4> speeds{3600, 6000, 1800, 900};
+    BodyShotDriver driver(Shot(BodyShotOptions::Stance::Crawl), speeds);
+    const auto crouch = static_cast<std::size_t>(client::InputAction::Crouch);
+    EXPECT_TRUE(driver.Step({0, 0.0f, 0.0f}, true).frame.pressed.test(crouch));
+    // While the change runs another press would turn it round.
+    for (int i = 0; i < 20; ++i)
+        EXPECT_FALSE(driver.Step({0, 0.0f, 0.0f}, true).frame.pressed.test(crouch));
+    // The body is down one stage: the second stage is a new press, and then it holds.
+    EXPECT_TRUE(driver.Step({1, 0.0f, 0.0f}, true).frame.pressed.test(crouch));
+    EXPECT_FALSE(driver.Step({1, 0.0f, 0.0f}, true).frame.pressed.test(crouch));
+    EXPECT_FALSE(driver.StanceReached());
+    EXPECT_FALSE(driver.Step({2, 0.0f, 0.0f}, true).frame.pressed.test(crouch));
+    EXPECT_TRUE(driver.StanceReached());
+}
+
+TEST(BodyShotDriver, AStanceTheBodyNeverTakesIsGivenUpNotPressedBack) {
+    const std::array<std::int32_t, 4> speeds{3600, 6000, 1800, 900};
+    BodyShotDriver driver(Shot(BodyShotOptions::Stance::Crouch), speeds);
+    int presses = 0;
+    for (int i = 0; i < 400; ++i)
+        presses += driver.Step({0, 0.0f, 0.0f}, true)
+                       .frame.pressed.test(static_cast<std::size_t>(client::InputAction::Crouch))
+                       ? 1
+                       : 0;
+    EXPECT_EQ(presses, 1);
+    EXPECT_TRUE(driver.StanceRefused());
+}
+
+TEST(BodyShotOutside, TheCameraStandsRoundTheBodyAtTheAngleAsked) {
+    BodyShotOptions options = Shot(BodyShotOptions::Stance::Stand);
+    options.distance = 3.0f;
+    const glm::vec3 feet(10.0f, 5.0f, 20.0f);
+    const glm::vec3 ahead(0.0f, 0.0f, -1.0f);
+    options.angle = 90.0f; // the right side of a body that faces -z is +x
+    auto pose = client::App::OutsidePose(options, feet, ahead, 0.9f);
+    EXPECT_NEAR(pose.position.x, 13.0f, 1e-4f);
+    EXPECT_NEAR(pose.position.z, 20.0f, 1e-4f);
+    EXPECT_NEAR(pose.position.y, 5.9f, 1e-4f);
+    EXPECT_NEAR(pose.target.y, 5.9f, 1e-4f);
+    options.angle = 0.0f; // in front of the body
+    pose = client::App::OutsidePose(options, feet, ahead, 0.9f);
+    EXPECT_NEAR(pose.position.z, 17.0f, 1e-4f);
+    options.angle = 180.0f; // behind it
+    pose = client::App::OutsidePose(options, feet, ahead, 0.9f);
+    EXPECT_NEAR(pose.position.z, 23.0f, 1e-4f);
+    EXPECT_EQ(BodyShot{}.Role(), Luminumbra::Client::CharacterRole::Player);
+    BodyShot outside;
+    options.view = BodyShotOptions::View::Outside;
+    outside.Configure(options);
+    EXPECT_EQ(outside.Role(), Luminumbra::Client::CharacterRole::Visitor);
+}
+
+TEST(BodyShotSession, TheBodyReachesTheStanceThePadWayAndKeepsIt) {
+    ShotRun run(Shot(BodyShotOptions::Stance::Crawl));
+    run.Frames(30); // lands
+    ASSERT_TRUE(run.Until(900, [](const BodyShot& shot) { return shot.driver()->StanceReached(); }))
+        << "posture " << static_cast<int>(run.world().state().posture);
+    EXPECT_EQ(run.world().state().posture, 2);
+    run.Frames(60);
+    EXPECT_EQ(run.world().state().posture, 2); // not pressed back up
+    EXPECT_TRUE(run.world().player()->Grounded());
+}
+
+TEST(BodyShotSession, TheBodyWalksAndRunsAtTheSpeedAsked) {
+    for (const float speed : {1.25f, 3.6f, 6.0f}) {
+        ShotRun run(Shot(BodyShotOptions::Stance::Stand, speed));
+        run.Frames(30);
+        ASSERT_TRUE(run.Until(900, Settled)) << speed;
+        // A run drains the stamina and the body drops to a walk when it is spent, so the speed
+        // asked for is the fastest the body reaches while it lasts.
+        float fastest = 0.0f;
+        for (int frame = 0; frame < 150; ++frame) {
+            run.Frames(1);
+            fastest = std::max(fastest, run.Speed());
+        }
+        EXPECT_TRUE(run.shot().driver()->Moving()) << speed;
+        EXPECT_NEAR(fastest, speed, speed * 0.12f) << speed;
+    }
+}
+
+TEST(BodyShotSession, TheViewTurnsToThePitchAndYawAsked) {
+    BodyShotOptions options = Shot(BodyShotOptions::Stance::Stand);
+    options.pitch = -45.0f;
+    options.yaw = 90.0f;
+    ShotRun run(options);
+    const float start_yaw = run.world().camera().Yaw;
+    ASSERT_TRUE(run.Until(900, [](const BodyShot& shot) { return shot.driver()->ViewReached(); }));
+    run.Frames(10);
+    EXPECT_NEAR(run.world().camera().Pitch, -45.0f, 1.5f);
+    float turned = run.world().camera().Yaw - start_yaw;
+    turned = std::fmod(turned + 540.0f, 360.0f) - 180.0f;
+    EXPECT_NEAR(turned, 90.0f, 2.5f);
+}
+
+TEST(BodyShotSession, AWallStopsABodyThatWalksAtIt) {
+    const auto walk = [](BodyShotOptions::Place place) {
+        BodyShotOptions options = Shot(BodyShotOptions::Stance::Stand, 1.25f);
+        options.place = place;
+        options.gap = 0.7f;
+        ShotRun run(options);
+        run.Frames(30);
+        const auto before = run.world().state().position_mm;
+        run.Frames(400);
+        EXPECT_EQ(run.shot().built(), place != BodyShotOptions::Place::Open);
+        const auto after = run.world().state().position_mm;
+        const double dx = static_cast<double>(after[0] - before[0]);
+        const double dz = static_cast<double>(after[2] - before[2]);
+        return std::pair{std::hypot(dx, dz) * 0.001, static_cast<double>(run.Speed())};
+    };
+    const auto open = walk(BodyShotOptions::Place::Open);
+    const auto wall = walk(BodyShotOptions::Place::Wall);
+    EXPECT_GT(open.first, 6.0);  // walks on
+    EXPECT_LT(wall.first, 0.7);  // halts short of the wall, built 0.7 m ahead of the body
+    EXPECT_LT(wall.second, 0.05);  // and stands there
 }

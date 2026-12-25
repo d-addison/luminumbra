@@ -112,8 +112,9 @@ void OwnBody::Present(entt::registry& scene,
                       std::string_view race,
                       const App::LocalBodySession& player,
                       float seconds,
-                      bool wall_ahead) {
-    const auto* figure = models.Find(race, CharacterRole::Player);
+                      bool wall_ahead,
+                      CharacterRole role) {
+    const auto* figure = models.Find(race, role);
     const auto& view = player.View();
     if (!figure || !view) {
         Hide(scene, pipeline);

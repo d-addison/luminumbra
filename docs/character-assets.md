@@ -500,6 +500,14 @@ pictures.
   every stance (crouching straight down: 350 + 270 = 620 mm). The camera wall clamp (below) holds
   the camera back from walls at any of these offsets; the action ray starts at the same settled
   eye. `wall_reach_mm` [700, 900, 700] is set so the probe reaches past the furthest eye.
+  Measured from the second-build pack (the head pitched as the game pitches it, millimetres, level
+  / 45 down / 90 down): the model's own eye goes down and slightly back when the head tips
+  (standing 1620/63, 1538/43, 1494/-29; crouched 1098/350, 1016/328, 973/255; crawling 419/107,
+  341/90, 300/25), so the curve is not the model's eye but the way the camera leaves the body.
+  The front of the visible body below the eye (head and neck hidden) is 204 (standing), 494
+  (crouched) and 569 (crawling, the hands) mm ahead of the axis. The camera looking straight down
+  is 112 to 129 mm past it standing (333) and 121 to 126 mm past it crouched (620), so the one
+  curve serves both; crawling it sits 377 mm, behind the hands. No per-stance curve is needed.
 - **Camera against walls** (client only, `player/CameraClearance.*`): the camera sits up to
   368 mm (Lowhead) ahead of the body axis, so a wall nearer than that would show through the near
   plane. Each frame a sphere sweeps from the axis at eye height to the wanted eye through the same
@@ -604,8 +612,21 @@ Nothing is kept until the world is made: **Create world** calls
 `PlayerRace::Pick(id, file, error)` for the shown race, which chooses and stores in one step and
 changes nothing when the race is locked or the file cannot be written (the run then still begins
 as the choice). The next world begins as the choice. Dipsnout shows with its stand-in until its
-model is installed. The large figure is an empty frame that a style rule can fill per race
+model is installed. The large figure is a frame that a style rule can fill per race
 (`.character-figure[data-race=lowhead]`); no portrait is shipped yet.
+
+**Live figure.** When the shown race has an installed model, the frame shows that character
+standing at rest in the real renderer (the model other players are seen as, with its head),
+turning slowly; a drag across it with the mouse turns it by hand and holds the slow turn off for
+two seconds. It is drawn only while this page is open: `CharacterPreview` (`game/CharacterPreview.*`)
+keeps a one-figure scene, `MenuScreens.cpp` draws it into the back buffer just before the
+diorama (which then draws over it), reads a 384 x 512 picture from the middle of the frame, and
+the page shows it under the name `live_character` (`.character-figure.live` in
+`data/ui/game_theme.rcss`). The picture is cut from the full-frame render, not drawn into an
+offscreen target of its own, because redirecting and resizing the shared pipeline every refresh
+is costly; the frame must be at least 384 x 512 pixels. A race without a model, a renderer that
+cannot swap the texture's pixels (a non-OpenGL device) or a frame that is too small leaves the
+frame as it was. A locked race is never listed, so it is never shown.
 
 ### The race of players in a joined world
 
