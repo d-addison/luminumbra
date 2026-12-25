@@ -113,7 +113,7 @@
         "motion_policy": "light_space_shadow_tint_cascade_no_screen_motion_write",
         "mask_policy": "receiver_clamp_and_reactive_boost_on_moving_tint_shadow",
         "fallback": "reject_history",
-        "draw_classes": ["ShadowDraw", "GlassPaneItem"]
+        "draw_classes": ["ShadowDraw", "LocalShadowDraw", "GlassPaneItem"]
       },
       "glass_oit_accum": {
         "pipeline_phase": "pre_resolve",
@@ -220,6 +220,13 @@
         "mask_policy": "receiver_clamp_and_reactive_boost_on_moving_tint_shadow",
         "fallback": "reject_history"
       },
+      "LocalShadowDraw": {
+        "kind": "fixed_command",
+        "stages": ["shadow"],
+        "motion_policy": "light_space_shadow_tint_cascade_no_screen_motion_write",
+        "mask_policy": "receiver_clamp_and_reactive_boost_on_moving_tint_shadow",
+        "fallback": "reject_history"
+      },
       "Blend": {
         "kind": "draw_state_variant",
         "stages": ["god_rays", "aerial"],
@@ -258,6 +265,12 @@
         "method": "draw_fullscreen",
         "owner": "Overlay",
         "stage": "lightning_overlay"
+      },
+      {
+        "file": "passes/LocalShadowPass.cpp",
+        "method": "draw_local_shadow",
+        "owner": "LocalShadowDraw",
+        "stage": "shadow"
       },
       {
         "file": "passes/ShadowPass.cpp",
