@@ -2878,8 +2878,8 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             # Runs in the pinned image and follows the base-loaded native route (9 shards).
             "tidy-shard": "aeb400f6965cd7e17a77d51fe6dc7c8de98f6c8af7e4f6e43d3914f8be6d9591",
             "tidy": "7dd58d7be29debd66dcc051f71544fed6155e3b97ac7b6d14653484997f9a19b",
-            # Includes literal array and public API checks against the integration base.
-            "public-tree": "b56a315fa3d687f405f884e41d6f86206729e13fe044608981233d89afa149f7",
+            # Includes the sound event test, and literal array and public API checks against the integration base.
+            "public-tree": "f7959ab511fd9f1356b470b6e3703b78ae553c22f7a7bae6779570ac2facfa7c",
         }
         actual = jobs(self.workflows["ci.yml"])
         self.assertTrue(all(not key.startswith("windows-") for key in actual))
