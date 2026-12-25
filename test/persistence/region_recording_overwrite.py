@@ -27,7 +27,7 @@ def main():
         recording = root / "overwrite.lrec"
         companion = Path(str(recording) + ".regions.json")
 
-        def run(*options, failure=False):
+        def run(*options, refusal=None):
             # Bound the ongoing wanted set too: --radius only bounds boot's
             # initial horizon, after which streaming otherwise fills 4,459 chunks.
             # Both shipping record/replay paths still verify the tick-30 checkpoint.
@@ -40,11 +40,16 @@ def main():
                                     timeout=HANG_GUARD_SECONDS)
             print(result.stdout, flush=True)
             print(f"Subprocess {options[0]}: {time.monotonic() - start:.2f}s", flush=True)
-            if failure:
-                assert result.returncode != 0, "recording reported success after removal failed"
-                assert "cannot remove stale region schedule trace" in result.stdout
+            if refusal:
+                assert result.returncode != 0, f"{options[0]} reported success"
+                assert refusal in result.stdout
             else:
                 assert result.returncode == 0, command
+            return result.stdout
+
+        def files():
+            return {path: path.read_bytes() for path in sorted(root.rglob("*"))
+                    if path.is_file() and "logs" not in path.relative_to(root).parts}
 
         systems["sim"]["active_regions"] = {"enabled": True}
         systems_path.write_text(json.dumps(systems), encoding="utf-8")
@@ -62,11 +67,32 @@ def main():
         assert not companion.exists(), "disabled recording retained enabled companion"
         run("--replay", recording)
 
+        # Other chests would let the same actions end in another way.
+        chests = root / "data/common/items/containers.json"
+        shipped = chests.read_text(encoding="utf-8")
+        assert '"max_mass_g": 60000' in shipped
+        chests.write_text(shipped.replace('"max_mass_g": 60000', '"max_mass_g": 59000', 1),
+                          encoding="utf-8")
+        before = files()
+        run("--replay", recording, refusal="is not the version that the recording was made with")
+        assert files() == before, "a refused replay left files behind"
+        chests.write_text(shipped, encoding="utf-8")
+
+        # A missing script package is refused before a world exists.
+        scripted = root / "scripted.lrec"
+        run("--record", scripted, "--ticks", "30", "--packages",
+            args.source / "test/fixtures/script_packages")
+        before = files()
+        output = run("--replay", scripted, refusal="The recording needs package 'test.breeze'")
+        assert "World created" not in output, "the world started before the refusal"
+        assert files() == before, "a refused replay left files behind"
+
         # A nonempty directory fails removal even when run as root; no chmod or
         # filesystem timing assumptions are needed to exercise the error path.
         companion.mkdir()
         (companion / "keep").write_text("unrelated file", encoding="utf-8")
-        run("--record", recording, "--ticks", "1", failure=True)
+        run("--record", recording, "--ticks", "1",
+            refusal="cannot remove stale region schedule trace")
         assert (companion / "keep").read_text(encoding="utf-8") == "unrelated file"
     print("Enabled/disabled replay overwrite and failed removal: PASS")
 
