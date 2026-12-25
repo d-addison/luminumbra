@@ -12,8 +12,10 @@
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/BodyNeeds.h"
+#include "luminumbra_common/world/BodyPacks.h"
 #include "luminumbra_common/world/Hearths.h"
 #include "luminumbra_common/world/SessionAction.h"
+#include "luminumbra_common/world/WorldContainers.h"
 #include "luminumbra_server/BalancedBodies.h"
 #include "luminumbra_server/SessionGuest.h"
 
@@ -118,10 +120,12 @@ protected:
         config.register_modules = RegisterCommands;
         return config;
     }
-    void Host(ServerWorldRunnerConfig config, std::size_t places = 4) {
+    void Host(ServerWorldRunnerConfig config,
+              std::size_t places = 4,
+              std::uint64_t reserve_ticks = 100000) {
         SessionJoinLimits limits;
         limits.players = places;
-        limits.reserve_ticks = 100000;
+        limits.reserve_ticks = reserve_ticks;
         config.session_host = limits;
         host = std::make_unique<ServerWorldRunner>(std::move(config));
         ASSERT_TRUE(host->Boot()) << host->GetBootError();
@@ -204,6 +208,157 @@ protected:
         EXPECT_GE(compared, least);
     }
 };
+
+// The pack of a player who comes and goes. It exists once, whatever happens to the link.
+class SessionPackTest : public SessionWorldRunnerTest {
+protected:
+    static constexpr std::uint64_t kGuest = 2; // the first player after the host's own
+
+    ServerWorldRunnerConfig PackConfig() const {
+        namespace fs = std::filesystem;
+        const fs::path items = "data/common/items";
+        fs::create_directories(root.path() / items);
+        fs::copy(fs::path(LUMINUMBRA_SOURCE_ROOT) / items,
+                 root.path() / items,
+                 fs::copy_options::overwrite_existing);
+        auto config = Config();
+        config.avatar_count = 1;
+        return config;
+    }
+    void Give(std::uint64_t player, std::uint32_t logs) const {
+        ASSERT_NE(host->Session()->Packs(), nullptr);
+        auto pack = host->Session()->Packs()->Of(SessionBodyKey(player).id);
+        pack.slots[3] = {"log", logs};
+        ASSERT_TRUE(host->Session()->Packs()->Set(SessionBodyKey(player).id, pack));
+    }
+    static std::uint32_t Logs(const Luminumbra::Containers::ItemStore& store) {
+        std::uint32_t logs = 0;
+        for (const auto& stack : store.slots)
+            logs += stack.item_id == "log" ? stack.count : 0;
+        return logs;
+    }
+    static std::uint32_t Carried(const GameSession& game, std::uint64_t player) {
+        return Logs(game.Packs()->Of(SessionBodyKey(player).id));
+    }
+    // In the packs that somebody left behind.
+    static std::uint32_t Left(const GameSession& game) {
+        std::uint32_t logs = 0;
+        const auto& all = *game.PlacedContainers();
+        for (const auto& placed : all.All())
+            if (const auto* state = all.StateOf(placed);
+                state && state->definition_id == Luminumbra::world::WorldContainers::kLeftPack)
+                logs += Logs(state->store);
+        return logs;
+    }
+    void Enter() {
+        ASSERT_NO_FATAL_FAILURE(Give(kGuest, 7)); // before it gets the world
+        ASSERT_NO_FATAL_FAILURE(Connect());
+        ASSERT_NO_FATAL_FAILURE(UntilActive());
+        ASSERT_EQ(guest->player(), kGuest);
+        ASSERT_EQ(Carried(*guest->world()->Session(), kGuest), 7u);
+    }
+};
+
+TEST_F(SessionPackTest, APlayerWhoReturnsHasThePackAlsoAfterASaveMeanwhile) {
+    auto config = PackConfig();
+    ASSERT_NO_FATAL_FAILURE(Host(config));
+    ASSERT_NO_FATAL_FAILURE(Enter());
+    link->open[1] = false;
+    ASSERT_NO_FATAL_FAILURE(Steps(20));
+    ASSERT_EQ(host->SessionStatus().suspended, 1u);
+    EXPECT_EQ(Carried(*host->Session(), kGuest), 7u);
+    ASSERT_NO_FATAL_FAILURE(Connect());
+    ASSERT_NO_FATAL_FAILURE(UntilActive());
+    EXPECT_EQ(guest->player(), kGuest);
+    EXPECT_EQ(Carried(*guest->world()->Session(), kGuest), 7u);
+    EXPECT_EQ(Left(*host->Session()), 0u);
+
+    // Away again, and the host saves, closes and opens the world.
+    link->open[1] = false;
+    ASSERT_NO_FATAL_FAILURE(Steps(20));
+    ASSERT_EQ(host->SessionStatus().suspended, 1u);
+    config.world_id = host->Session()->GetMetadata().worldId;
+    ASSERT_FALSE(host->Shutdown().save_failed);
+    host.reset();
+    link->open[0] = false;
+    guest->Poll();
+    guest->Poll();
+    host_trace.clear();
+    guest_trace.clear();
+    ASSERT_NO_FATAL_FAILURE(Host(config));
+    ASSERT_NO_FATAL_FAILURE(Steps(5));
+    EXPECT_EQ(Carried(*host->Session(), kGuest), 7u);
+    EXPECT_EQ(Left(*host->Session()), 0u);
+    ASSERT_NO_FATAL_FAILURE(Connect());
+    ASSERT_NO_FATAL_FAILURE(UntilActive());
+    EXPECT_EQ(guest->player(), kGuest);
+    EXPECT_EQ(Carried(*guest->world()->Session(), kGuest), 7u);
+    EXPECT_EQ(host->Session()->Packs()->All().size(), 1u);
+    ASSERT_NO_FATAL_FAILURE(Steps(60));
+    ExpectSameTraces(4);
+}
+
+TEST_F(SessionPackTest, ThePackIsPutDownOnceWhenThePlaceExpires) {
+    ASSERT_NO_FATAL_FAILURE(Host(PackConfig(), 4, 60));
+    ASSERT_NO_FATAL_FAILURE(Enter());
+    link->open[1] = false;
+    ASSERT_NO_FATAL_FAILURE(Steps(20));
+    ASSERT_EQ(host->SessionStatus().suspended, 1u);
+    EXPECT_EQ(Carried(*host->Session(), kGuest), 7u);
+    EXPECT_EQ(Left(*host->Session()), 0u);
+    ASSERT_NO_FATAL_FAILURE(Steps(100));
+    EXPECT_EQ(host->Avatars().size(), 1u);
+    EXPECT_EQ(Carried(*host->Session(), kGuest), 0u);
+    EXPECT_EQ(Left(*host->Session()), 7u);
+
+    // Whoever comes now is somebody else and finds it where it stands.
+    guest.reset();
+    guest_trace.clear();
+    ASSERT_NO_FATAL_FAILURE(Connect());
+    ASSERT_NO_FATAL_FAILURE(UntilActive());
+    EXPECT_NE(guest->player(), kGuest);
+    EXPECT_EQ(Carried(*guest->world()->Session(), guest->player()), 0u);
+    EXPECT_EQ(Left(*guest->world()->Session()), 7u);
+    ASSERT_NO_FATAL_FAILURE(Steps(60));
+    ExpectSameTraces(4);
+}
+
+// See also SessionJoinTest.OneCredentialUsedTwiceAtOnceGivesOneAvatar.
+TEST_F(SessionPackTest, TwoJoinsWithOneCredentialGiveOnePack) {
+    ASSERT_NO_FATAL_FAILURE(Host(PackConfig()));
+    ASSERT_NO_FATAL_FAILURE(Enter());
+    // The host still believes in the first link, and the second join stops on its way.
+    const auto first = link;
+    ASSERT_NO_FATAL_FAILURE(Connect());
+    ASSERT_NO_FATAL_FAILURE(Steps(3));
+    const auto second = link;
+    ASSERT_NO_FATAL_FAILURE(Connect());
+    ASSERT_NO_FATAL_FAILURE(UntilActive());
+    ASSERT_NO_FATAL_FAILURE(Steps(20));
+    EXPECT_EQ(guest->player(), kGuest);
+    EXPECT_EQ(host->Avatars().size(), 2u);
+    EXPECT_EQ(host->SessionStatus().in_world, 1u);
+    for (const auto* game : {host->Session(), guest->world()->Session()}) {
+        EXPECT_EQ(game->Packs()->All().size(), 1u);
+        EXPECT_EQ(Carried(*game, kGuest), 7u);
+        EXPECT_EQ(Left(*game), 0u);
+    }
+    ExpectSameTraces(4);
+}
+
+TEST_F(SessionPackTest, ThePackOfAPlayerAloneOutlivesSavingAndClosing) {
+    auto config = PackConfig();
+    ASSERT_NO_FATAL_FAILURE(Host(config));
+    ASSERT_NO_FATAL_FAILURE(Give(1, 9));
+    ASSERT_NO_FATAL_FAILURE(Steps(5));
+    config.world_id = host->Session()->GetMetadata().worldId;
+    ASSERT_FALSE(host->Shutdown().save_failed);
+    host.reset();
+    ASSERT_NO_FATAL_FAILURE(Host(config));
+    ASSERT_NO_FATAL_FAILURE(Steps(5));
+    EXPECT_EQ(Carried(*host->Session(), 1), 9u);
+    EXPECT_EQ(Left(*host->Session()), 0u);
+}
 
 // Someone who visits sees the host's fires, also what happens to them later. The equal
 // traces cover the warmth, wetness and food of every player as well.

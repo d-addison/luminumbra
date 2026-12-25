@@ -34,6 +34,7 @@ constexpr std::uint64_t kPlacingTicks = 30;
 constexpr double kClearOfBodies = 1.5; // metres
 constexpr double kNear = 16.0;         // metres, past the reach of any container
 constexpr float kLevelGround = 0.35f;  // metres between the corners of its place
+constexpr std::int64_t kStepMm = 300;
 constexpr std::uint32_t kTagMask = (1u << 14) - 1;
 
 void Put(std::string& bytes, std::uint64_t value, std::size_t size) {
@@ -558,6 +559,47 @@ std::uint32_t WorldContainers::Place(std::string_view definition,
     return placed.id;
 }
 
+std::uint32_t WorldContainers::LeavePack(const Containers::ItemStore& pack,
+                                         const std::array<std::int64_t, 3>& feet_mm) {
+    const auto* kind = m_catalogue ? m_catalogue->tables->definitions.Find(kLeftPack) : nullptr;
+    if (!m_session || !kind || kind->slots != pack.slots.size() ||
+        std::ranges::any_of(feet_mm,
+                            [](std::int64_t axis) {
+                                return axis < -kMaxCoordinateMm || axis > kMaxCoordinateMm;
+                            }) ||
+        Containers::StoreMassG(pack, m_catalogue->tables->items) > kind->max_mass_g ||
+        Containers::StoreVolumeMl(pack, m_catalogue->tables->items) > kind->max_volume_ml)
+        return 0;
+    // Feet may rest a little inside of the ground, so the search starts above them.
+    const auto ground = m_session->GroundBelowMm({feet_mm[0], feet_mm[1] + kStepMm, feet_mm[2]});
+    const auto id = Place(kLeftPack,
+                          {static_cast<std::int32_t>(feet_mm[0]),
+                           static_cast<std::int32_t>(ground.value_or(feet_mm[1])),
+                           static_cast<std::int32_t>(feet_mm[2])},
+                          0);
+    if (id != 0)
+        Mutable(*Find(id))->store.slots = pack.slots;
+    return id;
+}
+
+void WorldContainers::RemoveEmptyPacks() {
+    auto& registry = m_session->GetRegistry();
+    std::vector<entt::entity> empty;
+    for (const auto entity :
+         registry.view<ContainerComponent, const Components::SimulationIdentityComponent>()) {
+        const auto& state = registry.get<ContainerComponent>(entity);
+        if (state.definition_id == kLeftPack && state.lid == Containers::LidState::Closed &&
+            std::ranges::all_of(state.store.slots, &Containers::ItemStack::empty))
+            empty.push_back(entity);
+    }
+    for (const auto entity : empty) {
+        const auto identity = registry.get<Components::SimulationIdentityComponent>(entity).id;
+        std::erase_if(m_placed,
+                      [identity](const auto& placed) { return placed.identity == identity; });
+        registry.destroy(entity);
+    }
+}
+
 void WorldContainers::SupplyFrame(const PlacedContainer& placed, ContainerComponent& state) const {
     const auto body = m_catalogue->bodies.find(state.definition_id);
     state.access_x_mm = placed.position_mm[0];
@@ -594,6 +636,7 @@ void WorldContainers::Step(std::uint64_t tick) {
                 Containers::Close(Context(&m_events), placed.identity, *state, nobody));
     }
     Containers::TickContainers(m_session->GetRegistry(), Context(&m_events));
+    RemoveEmptyPacks();
     if (tick % kPlacingTicks == 0)
         PlaceNearPlayers();
     PublishSolids();
@@ -677,8 +720,10 @@ void WorldContainers::PublishSolids() {
                 return LevelDistance(walker, placed) <= kPlacingRange;
             }))
             continue;
+        const auto* state = StateOf(placed);
         const auto* shape = BodyOf(placed);
-        if (!shape)
+        // A left pack appears where somebody may stand, so it stops nobody.
+        if (!state || !shape || state->definition_id == kLeftPack)
             continue;
         glm::vec3 half(static_cast<float>(shape->half_mm[0]),
                        static_cast<float>(shape->half_mm[1]),

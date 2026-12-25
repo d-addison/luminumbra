@@ -602,6 +602,9 @@ TEST(ItemContainersTest, TheShippedContainersReadAndEveryBreakIsRefused) {
     ASSERT_NE(items, nullptr) << error;
     ASSERT_NE(items->Containers(), nullptr);
     EXPECT_TRUE(items->Containers()->bodies.contains("ruin_chest"));
+    const auto* left = items->Containers()->tables->definitions.Find("dropped_pack");
+    ASSERT_NE(left, nullptr) << "what a left pack is put down as";
+    EXPECT_EQ(left->slots, 12u) << "every place of a pack";
     EXPECT_FALSE(items->Containers()->places.empty());
 
     std::ifstream input(root / ItemContainers::kRelativePath, std::ios::binary);

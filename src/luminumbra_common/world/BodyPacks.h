@@ -7,8 +7,9 @@
 // item catalogue says how many share one place. Weight has no limit here.
 //
 // Every world of a session moves the items itself, at the same tick and in the order of the
-// players. A pack stays with its body while the player is only disconnected. When the body
-// leaves for good, everything lies where it stood.
+// players. A pack stays with its body for as long as the session keeps the player's place, so
+// also through a lost connection, a save and a restarted host. When the body leaves for good,
+// the whole pack stands where it was, as a container that anybody can open.
 
 #include "../body/BodyState.h"
 #include "../containers/ContainerTypes.h"
@@ -76,7 +77,8 @@ public:
     // Inside a tick, before the bodies step. What goes into the hand lies at the feet until the
     // hand closes around it; what is stowed leaves the hand in the same step.
     SessionActionResult Use(const luminumbra::body::BodyKey& body, const PackRequest& request);
-    // Puts everything of this body on the ground. What finds no place in the world stays.
+    // For a body that leaves for good: moves everything into one container on the ground (see
+    // WorldContainers::LeavePack). When the world cannot hold that, the record keeps it all.
     void PutDown(std::uint64_t body, const Vec3& position);
 
 private:

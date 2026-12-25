@@ -1245,6 +1245,9 @@ public:
     // Puts a taken object back at its new position under its own id. It may lie down where a
     // new one of its type could not be placed.
     bool ReturnGroundObject(GroundObject object);
+    // The terrain that something let go of here comes to rest on. None without any below.
+    [[nodiscard]] std::optional<std::int64_t>
+    GroundBelowMm(const std::array<std::int64_t, 3>& position_mm);
     // As above, but the object rests where it is, for example on a rock, until the ground
     // near it changes.
     bool RestGroundObject(GroundObject object);

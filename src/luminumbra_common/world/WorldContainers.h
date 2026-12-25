@@ -91,6 +91,8 @@ public:
     static constexpr std::string_view kComponent = "engine.container_place";
     static constexpr std::uint32_t kComponentVersion = 1;
     static constexpr std::size_t kMaxContainers = 4095;
+    // The part in containers.json that holds the pack of a player who left for good.
+    static constexpr std::string_view kLeftPack = "dropped_pack";
     // How near a player comes before the container of a structure is put there.
     static constexpr int kPlacingRange = 48; // metres
 
@@ -125,6 +127,12 @@ public:
                         std::uint8_t quarter_turns,
                         std::optional<std::array<std::int32_t, 2>> site = std::nullopt);
 
+    // Puts a pack down with everything in it, on the ground below. Whoever comes by can open it.
+    // It is not solid, never decays, and goes once it is empty and closed. Returns its id, or 0
+    // when the world cannot hold it, and then nothing changes.
+    std::uint32_t LeavePack(const Containers::ItemStore& pack,
+                            const std::array<std::int64_t, 3>& feet_mm);
+
     // What happened since the last call, for ears and eyes.
     [[nodiscard]] std::vector<Containers::ContainerEvent> DrainEvents() {
         return m_events.Drain();
@@ -150,6 +158,7 @@ private:
                                  const ContainerRequest& request);
     void Step(std::uint64_t tick);
     void PlaceNearPlayers();
+    void RemoveEmptyPacks();
     void PublishSolids();
     void SupplyFrame(const PlacedContainer& placed, Containers::ContainerComponent& state) const;
     ComponentCodec Codec();

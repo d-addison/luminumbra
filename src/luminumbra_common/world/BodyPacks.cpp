@@ -266,24 +266,18 @@ Result BodyPacks::Hold(const body::BodyKey& key, std::uint32_t slot) {
 }
 
 void BodyPacks::PutDown(std::uint64_t body, const Vec3& position) {
-    if (!m_session || !m_session->Items())
+    const auto pack = Of(body);
+    if (!m_session || std::ranges::all_of(pack.slots, &ItemStack::empty))
         return;
-    auto pack = Of(body);
-    const std::array at{Millimetres(position.x), Millimetres(position.y), Millimetres(position.z)};
-    for (auto& stack : pack.slots) {
-        const auto* item =
-            stack.empty() ? nullptr : m_session->Items()->FindByContainerId(stack.item_id);
-        while (item && !stack.empty() &&
-               m_session->SpawnGroundObject(
-                   item->type, at[0], at[1], at[2], item->despawn_after, item->payload) != 0)
-            RemoveOne(stack);
-        if (!stack.empty())
-            LUMINUMBRA_CORE_WARN("{} of {} from the pack of body {} found no place in the world.",
-                                 stack.count,
-                                 stack.item_id,
-                                 body);
+    auto* const containers = m_session->PlacedContainers();
+    if (!containers ||
+        containers->LeavePack(
+            pack, {Millimetres(position.x), Millimetres(position.y), Millimetres(position.z)}) ==
+            0) {
+        LUMINUMBRA_CORE_ERROR("The pack of body {} found no place in the world and is kept.", body);
+        return;
     }
-    static_cast<void>(Set(body, pack)); // a known pack always takes its new contents
+    static_cast<void>(Set(body, EmptyPack())); // emptying a pack always works
 }
 
 ComponentCodec BodyPacks::Codec() {

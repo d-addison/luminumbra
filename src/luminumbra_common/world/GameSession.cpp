@@ -7195,6 +7195,17 @@ std::optional<std::int64_t> GameSession::GroundHeightMm(const GroundObject& obje
     return std::nullopt;
 }
 
+std::optional<std::int64_t>
+GameSession::GroundBelowMm(const std::array<std::int64_t, 3>& position_mm) {
+    if (!m_worldSystem)
+        return std::nullopt;
+    GroundObject probe;
+    probe.x_mm = position_mm[0];
+    probe.y_mm = position_mm[1];
+    probe.z_mm = position_mm[2];
+    return GroundHeightMm(probe);
+}
+
 namespace {
 bool SettleGroundObjectOnTerrain(GroundObject& object, std::optional<std::int64_t> height) {
     if (object.settled())

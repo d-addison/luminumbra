@@ -93,7 +93,17 @@ protected:
     const GroundObject* Held(std::uint64_t player) const {
         return session->HeldItemOf(SessionBodyKey(player));
     }
-    // Everything in packs, in hands and on the ground.
+    // The packs that somebody left behind.
+    static std::vector<const Box::ContainerComponent*> Left(const GameSession& game) {
+        std::vector<const Box::ContainerComponent*> left;
+        const auto& all = *game.PlacedContainers();
+        for (const auto& placed : all.All())
+            if (const auto* state = all.StateOf(placed);
+                state && state->definition_id == WorldContainers::kLeftPack)
+                left.push_back(state);
+        return left;
+    }
+    // Everything in packs, in left packs, in hands and on the ground.
     static Counts Everything(const GameSession& game) {
         Counts counts;
         const auto add = [&](std::uint32_t type) {
@@ -102,6 +112,10 @@ protected:
         };
         for (const auto& pack : game.Packs()->All())
             for (const auto& stack : pack.store.slots)
+                if (!stack.empty())
+                    counts[stack.item_id] += stack.count;
+        for (const auto* state : Left(game))
+            for (const auto& stack : state->store.slots)
                 if (!stack.empty())
                     counts[stack.item_id] += stack.count;
         for (const auto& held : game.BodyCustody())
@@ -194,16 +208,81 @@ TEST_F(BodyPacksTest, FoodIsEatenFromThePack) {
     EXPECT_EQ(Place(1, 4).count, 1u);
 }
 
-TEST_F(BodyPacksTest, ALostLinkKeepsThePackAndLeavingPutsItDown) {
+TEST_F(BodyPacksTest, ALostLinkKeepsThePackAndLeavingPutsItDownWhole) {
     ASSERT_NO_FATAL_FAILURE(Give(1, 0, "log", 3));
+    ASSERT_NO_FATAL_FAILURE(Give(1, 7, "stone", 5));
     ASSERT_NO_FATAL_FAILURE(Give(2, 0, "stone", 2));
     const auto before = Everything(*session);
+    const auto feet = avatars[0].position;
     ASSERT_TRUE(Tick({{SessionEventKind::Suspend, 1, 1, {}}}));
     EXPECT_EQ(Place(1, 0).count, 3u);
-    ASSERT_TRUE(Tick({{SessionEventKind::Depart, 1, 1, {}}}));
+    EXPECT_TRUE(Left(*session).empty());
+    ASSERT_TRUE(Tick({{SessionEventKind::Resume, 1, 2, {}}}));
+    EXPECT_EQ(Place(1, 0).count, 3u);
+    ASSERT_TRUE(Tick({{SessionEventKind::Suspend, 1, 2, {}}}));
+    ASSERT_TRUE(Tick({{SessionEventKind::Depart, 1, 2, {}}}));
     EXPECT_TRUE(Place(1, 0).empty());
-    EXPECT_EQ(session->GetGroundObjects().objects().size(), 3u);
+    EXPECT_TRUE(session->GetGroundObjects().objects().empty()) << "not one object for each piece";
+    const auto left = Left(*session);
+    ASSERT_EQ(left.size(), 1u);
+    EXPECT_EQ(left[0]->store.slots[0].count, 3u);
+    EXPECT_EQ(left[0]->store.slots[7].count, 5u);
+    const auto at = session->PlacedContainers()->All().front().Position();
+    EXPECT_NEAR(at.x, feet.x, 0.1f);
+    EXPECT_NEAR(at.y, feet.y, 0.5f);
+    EXPECT_NEAR(at.z, feet.z, 0.1f);
     EXPECT_EQ(Place(2, 0).count, 2u);
+    EXPECT_EQ(Everything(*session), before);
+    // Nobody has to be near, and time does not take it.
+    ASSERT_TRUE(Wait(60));
+    EXPECT_EQ(Everything(*session), before);
+}
+
+TEST_F(BodyPacksTest, ALeftPackGoesOnceItIsEmptyAndClosed) {
+    ASSERT_NO_FATAL_FAILURE(Give(1, 0, "log", 3));
+    const auto before = Everything(*session);
+    auto& all = *session->PlacedContainers();
+    const auto feet = SessionActionAim(avatars[1].position);
+    if (!feet) {
+        FAIL() << "nobody stands there";
+        return;
+    }
+    const auto id = all.LeavePack(Packs().Of(SessionBodyKey(1).id),
+                                  {(*feet)[0] + 500, (*feet)[1] + 3000, (*feet)[2]});
+    ASSERT_NE(id, 0u);
+    ASSERT_TRUE(Packs().Set(SessionBodyKey(1).id, Packs().Of(99)));
+    EXPECT_NEAR(all.Find(id)->Position().y, avatars[1].position.y, 0.5f) << "it does not float";
+    ASSERT_TRUE(Wait(3));
+    const auto use = [&](ContainerAct act) {
+        const auto answer = all.Use(SessionBodyKey(2), {act, id});
+        EXPECT_TRUE(Wait(2));
+        return answer;
+    };
+    ASSERT_EQ(use(ContainerAct::Open), ContainerAnswer::Done);
+    ASSERT_EQ(use(ContainerAct::TakeAll), ContainerAnswer::Done);
+    EXPECT_NE(all.Find(id), nullptr) << "still open";
+    EXPECT_EQ(Place(2, 0).count, 3u);
+    ASSERT_EQ(use(ContainerAct::Close), ContainerAnswer::Done);
+    EXPECT_EQ(all.Find(id), nullptr);
+    EXPECT_TRUE(Left(*session).empty());
+    EXPECT_EQ(Everything(*session), before);
+}
+
+TEST_F(BodyPacksTest, AFullPackCanBeLeft) {
+    std::size_t slot = 0;
+    for (const auto& [type, id] : Shipped()->Types()) {
+        const auto* item = Shipped()->FindByType(type);
+        if (item && item->payload == 0 && slot < BodyPacks::kPlaces) {
+            ASSERT_NO_FATAL_FAILURE(Give(1, slot++, item->container_id.c_str(), item->stack));
+        }
+    }
+    while (slot < BodyPacks::kPlaces)
+        ASSERT_NO_FATAL_FAILURE(
+            Give(1, slot++, "stone", Shipped()->FindByContainerId("stone")->stack));
+    const auto before = Everything(*session);
+    ASSERT_TRUE(Tick({{SessionEventKind::Depart, 1, 1, {}}}));
+    EXPECT_EQ(Left(*session).size(), 1u);
+    EXPECT_TRUE(session->Packs()->All().empty());
     EXPECT_EQ(Everything(*session), before);
 }
 
@@ -253,7 +332,7 @@ TEST_F(BodyPacksTest, ASaveKeepsThePackAndNobodyFindsThePackOfAStranger) {
     ASSERT_TRUE(host.AdoptHost(*session, own, 1));
     EXPECT_EQ(Place(1, 3).count, 2u);
     EXPECT_TRUE(Place(5, 0).empty());
-    EXPECT_EQ(session->GetGroundObjects().objects().size(), 1u);
+    EXPECT_EQ(Left(*session).size(), 1u);
     EXPECT_EQ(Everything(*session), before);
 }
 
