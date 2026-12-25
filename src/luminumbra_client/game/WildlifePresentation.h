@@ -8,6 +8,7 @@
 #include "app/VisitedAnimals.h"
 #include "app/WildlifeContacts.h"
 #include "app/WildlifeLibrary.h"
+#include "game/AntColony.h"
 #include "rendering/rhi/PlantDraw.h"
 
 #include <cstddef>
@@ -140,10 +141,12 @@ AntMesh BuildAntMesh(const entt::registry& registry,
                      const std::function<Vec2(int, int)>& cell_to_world,
                      const std::function<float(Vec2)>& ground_height);
 
-// Uploads this frame's ants to `pass`, which nothing else may fill. `cell_heights`
-// caches ground height per scent cell, keyed (x << 16) | z.
+// Uploads this frame's ants of `registry`, which walk on `ground`, to `pass`, which nothing
+// else may fill. `cell_heights` caches ground height per scent cell, keyed (x << 16) | z.
 void UpdateAntMarkers(Rendering::PlantProcgenPass* pass,
                       world::GameSession& session,
+                      const entt::registry& registry,
+                      const AntGround& ground,
                       std::unordered_map<std::uint32_t, float>& cell_heights,
                       double time,
                       const Vec3& eye);

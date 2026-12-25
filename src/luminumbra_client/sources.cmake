@@ -297,15 +297,18 @@ set(CLIENT_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/app/InputCallbacks.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/PlayerChoices.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/LocalBodySession.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/BoxFigure.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/ItemStandIns.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/PlayerStandIns.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/MenuScreens.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/PlantVisuals.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/ProcgenPalettes.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/RuntimeStateRecorder.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/EnvironmentalAudioSystem.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/AntColony.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/VisitedWildlife.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/WildlifePresentation.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/session/SessionCredentials.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/session/PlayerKey.cpp
     ${CMAKE_CURRENT_LIST_DIR}/session/SessionVisit.cpp
     ${CMAKE_CURRENT_LIST_DIR}/session/PlayTogether.cpp
     ${CMAKE_CURRENT_LIST_DIR}/session/HostedSave.cpp

@@ -7,7 +7,7 @@
 
 #include "luminumbra_client/session/HostedSave.h"
 #include "luminumbra_client/session/PlayTogether.h"
-#include "luminumbra_client/session/SessionCredentials.h"
+#include "luminumbra_client/session/PlayerKey.h"
 #include "luminumbra_client/session/SessionVisit.h"
 #include "luminumbra_client/session/VisitActions.h"
 #include "luminumbra_client/session/VisitScreen.h"
@@ -41,10 +41,10 @@ namespace Support = Luminumbra::TestSupport;
 using Luminumbra::Vec3;
 using Luminumbra::Client::AimVisitAction;
 using Luminumbra::Client::DescribeVisitFailure;
+using Luminumbra::Client::PlayerKey;
 using Luminumbra::Client::PlayStage;
 using Luminumbra::Client::PlayTogether;
 using Luminumbra::Client::PlayTogetherConfig;
-using Luminumbra::Client::SessionCredentials;
 using Luminumbra::Client::SessionVisit;
 using Luminumbra::Client::VisitActionText;
 using Luminumbra::Client::VisitFailure;
@@ -53,89 +53,35 @@ using Luminumbra::Client::VisitTarget;
 using Refusal = Net::SessionJoinRefusal;
 
 struct TempFolder {
-    fs::path path = Support::CreateUniqueTempDirectory("luminumbra_credentials_test_");
+    fs::path path = Support::CreateUniqueTempDirectory("luminumbra_visit_test_");
     ~TempFolder() {
         std::error_code error;
         fs::remove_all(path, error);
     }
 };
 
-Net::SessionResume Somebody(std::uint64_t player) {
-    Net::SessionResume resume;
-    resume.player = player;
-    for (std::size_t i = 0; i < resume.credential.size(); ++i)
-        resume.credential[i] = static_cast<std::uint8_t>(i * 7 + 3);
-    resume.completed_tick = 99;
-    resume.completed_hash = 98;
-    return resume;
-}
-
-fs::path OnlyFile(const fs::path& directory) {
-    std::vector<fs::path> files;
-    for (const auto& entry : fs::directory_iterator(directory))
-        files.push_back(entry.path());
-    return files.size() == 1 ? files[0] : fs::path();
-}
-
-TEST(SessionCredentials, ReturnsWhatItKeptForThatServerOnly) {
+// Red: every start of the game is somebody new, or a host can follow a player to other worlds.
+TEST(PlayerKeyTest, AnInstallationHasOneSecretPerWorld) {
     const TempFolder folder;
-    const SessionCredentials store(folder.path / "players");
-    EXPECT_FALSE(store.Load("10.0.0.2:5000/default/7"));
-    ASSERT_TRUE(store.Save("10.0.0.2:5000/default/7", Somebody(12)));
-    const auto loaded = store.Load("10.0.0.2:5000/default/7");
-    ASSERT_TRUE(loaded);
-    const auto kept = loaded.value_or(Net::SessionResume{});
-    EXPECT_EQ(kept.player, 12u);
-    EXPECT_EQ(kept.credential, Somebody(12).credential);
-    EXPECT_TRUE(kept.entered);
-    EXPECT_EQ(kept.completed_tick, 0u) << "a new process has no world to continue";
-    EXPECT_EQ(kept.completed_hash, 0u);
-    EXPECT_FALSE(store.Load("10.0.0.2:5001/default/7"));
-
-    ASSERT_TRUE(store.Save("10.0.0.2:5000/default/7", Somebody(13)));
-    EXPECT_EQ(store.Load("10.0.0.2:5000/default/7").value_or(Net::SessionResume{}).player, 13u);
-    const auto file = OnlyFile(folder.path / "players");
-    ASSERT_FALSE(file.empty()) << "no draft stays behind";
+    const auto file = folder.path / "players" / "player.key";
+    const auto secret = PlayerKey(file).For("7", "default");
+    ASSERT_TRUE(secret);
+    EXPECT_EQ(PlayerKey(file).For("7", "default"), secret) << "a later start of the game";
+    EXPECT_NE(PlayerKey(file).For("8", "default"), secret);
+    EXPECT_NE(PlayerKey(file).For("7", "flat"), secret);
+    EXPECT_NE(PlayerKey(folder.path / "other" / "player.key").For("7", "default"), secret);
 #if !defined(_WIN32)
     EXPECT_EQ(fs::status(file).permissions(), fs::perms::owner_read | fs::perms::owner_write);
-    EXPECT_EQ(fs::status(folder.path / "players").permissions(), fs::perms::owner_all);
 #endif
-    store.Forget("10.0.0.2:5000/default/7");
-    EXPECT_FALSE(store.Load("10.0.0.2:5000/default/7"));
 }
 
-TEST(SessionCredentials, IgnoresFilesThatAreNotItsOwn) {
+TEST(PlayerKeyTest, ADamagedKeyIsKeptAndNotUsed) {
     const TempFolder folder;
-    const SessionCredentials store(folder.path);
-    ASSERT_TRUE(store.Save("a", Somebody(12)));
-    const auto file = OnlyFile(folder.path);
-    std::string good;
-    {
-        std::ifstream in(file, std::ios::binary);
-        good.assign(std::istreambuf_iterator<char>(in), {});
-    }
-    const auto loads = [&](const std::string& text) {
-        std::ofstream(file, std::ios::binary | std::ios::trunc) << text;
-        return store.Load("a").has_value();
-    };
-    const auto changed = [&good](const std::string& from, const std::string& to) {
-        auto text = good;
-        const auto at = text.find(from);
-        EXPECT_NE(at, std::string::npos) << from;
-        return at == std::string::npos ? std::string() : text.replace(at, from.size(), to);
-    };
-    ASSERT_TRUE(loads(good));
-    EXPECT_FALSE(loads(""));
-    EXPECT_FALSE(loads(good.substr(0, good.size() / 2)));
-    EXPECT_FALSE(loads(good + std::string(5000, ' '))) << "too long";
-    EXPECT_FALSE(loads("[1]"));
-    EXPECT_FALSE(loads(changed(R"("schema":"1")", R"("schema":"2")")));
-    EXPECT_FALSE(loads(changed(R"("server":"a")", R"("server":"b")")));
-    EXPECT_FALSE(loads(changed(R"("player":"12")", R"("player":"0")")));
-    EXPECT_FALSE(loads(changed(R"("player":"12")", R"("player":"12x")")));
-    EXPECT_FALSE(loads(changed(R"("player":"12")", R"("player":12)")));
-    EXPECT_FALSE(loads(changed(R"("credential":")", R"("credential":"0)")));
-    EXPECT_FALSE(loads(changed(R"("credential":"03)", R"("credential":"zz)")));
+    const auto file = folder.path / "player.key";
+    std::ofstream(file, std::ios::binary) << "short";
+    EXPECT_FALSE(PlayerKey(file).For("7", "default"));
+    std::ifstream in(file, std::ios::binary);
+    EXPECT_EQ(std::string(std::istreambuf_iterator<char>(in), {}), "short");
 }
 
 // Passes frames between a visit and a host, so that a test can cut the connection.
@@ -179,7 +125,7 @@ private:
 class SessionVisitTest : public testing::Test {
 protected:
     Support::HeadlessRoot root;
-    SessionCredentials credentials{root.path() / "players"};
+    PlayerKey key{root.path() / "players" / "player.key"};
     Server::SessionHost host;
     std::unique_ptr<Relay> relay;
 
@@ -241,7 +187,7 @@ TEST_F(SessionVisitTest, APlayerReturnsAfterARestartUntilItLeaves) {
     ASSERT_NO_FATAL_FAILURE(Host());
     std::uint64_t player = 0;
     {
-        SessionVisit visit(&credentials);
+        SessionVisit visit(&key);
         EXPECT_EQ(visit.world(), nullptr);
         ASSERT_TRUE(visit.Begin(Target()));
         EXPECT_FALSE(visit.Begin(Target())) << "one visit at a time";
@@ -253,10 +199,10 @@ TEST_F(SessionVisitTest, APlayerReturnsAfterARestartUntilItLeaves) {
         player = visit.guest()->player();
     }
     {
-        SessionVisit visit(&credentials);
+        SessionVisit visit(&key);
         ASSERT_TRUE(visit.Begin(Target()));
-        EXPECT_TRUE(visit.returning());
         ASSERT_TRUE(Until(visit, VisitState::Active)) << visit.detail();
+        EXPECT_TRUE(visit.returning());
         EXPECT_EQ(visit.guest()->player(), player);
 
         int released = 0;
@@ -272,17 +218,17 @@ TEST_F(SessionVisitTest, APlayerReturnsAfterARestartUntilItLeaves) {
         EXPECT_EQ(released, 1);
         EXPECT_TRUE(Until([this] { return host.status().players == 0; }));
     }
-    SessionVisit visit(&credentials);
+    SessionVisit visit(&key);
     ASSERT_TRUE(visit.Begin(Target()));
-    EXPECT_FALSE(visit.returning()) << "leaving gives the place up";
     ASSERT_TRUE(Until(visit, VisitState::Active)) << visit.detail();
+    EXPECT_FALSE(visit.returning()) << "leaving gives the place up";
     EXPECT_NE(visit.guest()->player(), player);
 }
 
 TEST_F(SessionVisitTest, ALostConnectionContinuesTheSameWorld) {
     ASSERT_NO_FATAL_FAILURE(Host());
     relay = std::make_unique<Relay>(host.status().port);
-    SessionVisit visit(&credentials);
+    SessionVisit visit(&key);
     ASSERT_TRUE(visit.Begin(Target()));
     ASSERT_TRUE(Until(visit, VisitState::Active)) << visit.detail();
     const auto player = visit.guest()->player();
@@ -304,7 +250,7 @@ TEST_F(SessionVisitTest, ARestartedHostGivesThePlaceBack) {
     ASSERT_NO_FATAL_FAILURE(Host());
     const auto port = host.status().port;
     const auto world_id = host.status().world_id;
-    SessionVisit visit(&credentials);
+    SessionVisit visit(&key);
     ASSERT_TRUE(visit.Begin(Target()));
     ASSERT_TRUE(Until(visit, VisitState::Active)) << visit.detail();
     const auto player = visit.guest()->player();
@@ -321,7 +267,7 @@ TEST_F(SessionVisitTest, AHostThatForgotThePlayerTakesItAsSomebodyNew) {
     ASSERT_NO_FATAL_FAILURE(Host());
     const auto port = host.status().port;
     const auto world_id = host.status().world_id;
-    SessionVisit visit(&credentials);
+    SessionVisit visit(&key);
     ASSERT_TRUE(visit.Begin(Target()));
     ASSERT_TRUE(Until(visit, VisitState::Active)) << visit.detail();
 
@@ -334,27 +280,67 @@ TEST_F(SessionVisitTest, AHostThatForgotThePlayerTakesItAsSomebodyNew) {
     EXPECT_EQ(visit.refusal(), Refusal::Credential);
 
     ASSERT_TRUE(visit.BeginAsNewPlayer());
-    EXPECT_FALSE(visit.returning());
     ASSERT_TRUE(Until(visit, VisitState::Active)) << visit.detail();
+    EXPECT_FALSE(visit.returning());
 }
 
 TEST_F(SessionVisitTest, CancelKeepsThePlaceOfAReturningPlayer) {
     ASSERT_NO_FATAL_FAILURE(Host());
+    std::uint64_t player = 0;
     {
-        SessionVisit visit(&credentials);
+        SessionVisit visit(&key);
         ASSERT_TRUE(visit.Begin(Target()));
         ASSERT_TRUE(Until(visit, VisitState::Active)) << visit.detail();
+        player = visit.guest()->player();
     }
+    SessionVisit visit(&key);
+    ASSERT_TRUE(visit.Begin(Target()));
+    visit.Cancel();
+    ASSERT_TRUE(Until(visit, VisitState::Idle));
+    ASSERT_TRUE(visit.Begin(Target())) << "the visit can be used again";
+    ASSERT_TRUE(Until(visit, VisitState::Active)) << visit.detail();
+    EXPECT_TRUE(visit.returning());
+    EXPECT_EQ(visit.guest()->player(), player);
+}
+
+// Red: the host opens its world again on another port, and its visitors have lost their places.
+TEST_F(SessionVisitTest, AHostIsTheSameAtAnotherAddress) {
+    ASSERT_NO_FATAL_FAILURE(Host());
+    const auto world_id = host.status().world_id;
+    const auto port = host.status().port;
+    std::uint64_t player = 0;
     {
-        SessionVisit visit(&credentials);
+        SessionVisit visit(&key);
         ASSERT_TRUE(visit.Begin(Target()));
-        visit.Cancel();
-        ASSERT_TRUE(Until(visit, VisitState::Idle));
-        ASSERT_TRUE(visit.Begin(Target())) << "the visit can be used again";
-        EXPECT_TRUE(visit.returning());
-        visit.Cancel();
-        ASSERT_TRUE(Until(visit, VisitState::Idle));
+        ASSERT_TRUE(Until(visit, VisitState::Active)) << visit.detail();
+        player = visit.guest()->player();
+        host.Stop();
     }
+    Net::TcpListener taken;
+    (void)taken.Listen(port, 1, "127.0.0.1");
+    ASSERT_NO_FATAL_FAILURE(Host(0, world_id));
+    ASSERT_NE(host.status().port, port);
+    SessionVisit visit(&key);
+    ASSERT_TRUE(visit.Begin(Target()));
+    ASSERT_TRUE(Until(visit, VisitState::Active)) << visit.detail();
+    EXPECT_TRUE(visit.returning());
+    EXPECT_EQ(visit.guest()->player(), player);
+}
+
+TEST_F(SessionVisitTest, TwoCopiesOfTheGamePlaySideBySide) {
+    ASSERT_NO_FATAL_FAILURE(Host());
+    SessionVisit first(&key);
+    ASSERT_TRUE(first.Begin(Target()));
+    ASSERT_TRUE(Until(first, VisitState::Active)) << first.detail();
+    SessionVisit second(&key);
+    ASSERT_TRUE(second.Begin(Target()));
+    ASSERT_TRUE(Until([&] {
+        first.Poll();
+        second.Poll();
+        return second.state() == VisitState::Active;
+    })) << second.detail();
+    EXPECT_EQ(first.state(), VisitState::Active);
+    EXPECT_NE(first.guest()->player(), second.guest()->player());
 }
 
 TEST_F(SessionVisitTest, NobodyAtTheAddressIsNamed) {
@@ -364,7 +350,7 @@ TEST_F(SessionVisitTest, NobodyAtTheAddressIsNamed) {
         ASSERT_TRUE(closed.Listen(0, 1, "127.0.0.1"));
         port = closed.port();
     }
-    SessionVisit visit(&credentials);
+    SessionVisit visit(&key);
     auto target = Target();
     target.port = port;
     ASSERT_TRUE(visit.Begin(std::move(target)));
@@ -375,7 +361,7 @@ TEST_F(SessionVisitTest, NobodyAtTheAddressIsNamed) {
 
 TEST_F(SessionVisitTest, AHostWithAnotherWorldIsRefusedByName) {
     ASSERT_NO_FATAL_FAILURE(Host());
-    SessionVisit visit(&credentials);
+    SessionVisit visit(&key);
     auto target = Target();
     target.world.seed = "4242";
     ASSERT_TRUE(visit.Begin(std::move(target)));
@@ -460,7 +446,7 @@ TEST_F(PlayTogetherTest, AHostThatCannotStartSaysWhy) {
     elsewhere.Shutdown();
 }
 
-TEST_F(PlayTogetherTest, ALaterStartReturnsAndAForgottenPlayerCanBeSomebodyNew) {
+TEST_F(PlayTogetherTest, ALaterStartReturnsAndAForgottenPlayerIsSomebodyNew) {
     Host();
     {
         PlayTogether play(Config("me"));
@@ -472,8 +458,8 @@ TEST_F(PlayTogetherTest, ALaterStartReturnsAndAForgottenPlayerCanBeSomebodyNew) 
     }
     PlayTogether play(Config("me"));
     ASSERT_TRUE(play.Join(Row()));
-    EXPECT_TRUE(play.visit().returning());
     ASSERT_TRUE(Until(play, PlayStage::Playing)) << play.notice();
+    EXPECT_TRUE(play.visit().returning());
     play.Cancel();
     ASSERT_TRUE(Until(play, PlayStage::Idle));
     play.visit().Clear();
@@ -483,12 +469,8 @@ TEST_F(PlayTogetherTest, ALaterStartReturnsAndAForgottenPlayerCanBeSomebodyNew) 
     ASSERT_TRUE(ForgetPlayers());
     Host(before.port, before.world_id);
     ASSERT_TRUE(play.Join(Row()));
-    ASSERT_TRUE(Until(play, PlayStage::Idle));
-    EXPECT_EQ(play.notice(), DescribeVisitFailure(VisitFailure::Refused, Refusal::Credential, {}));
-    ASSERT_TRUE(play.CanJoinAsNewPlayer());
-    ASSERT_TRUE(play.JoinAsNewPlayer());
-    EXPECT_EQ(play.notice(), "");
     ASSERT_TRUE(Until(play, PlayStage::Playing)) << play.notice();
+    EXPECT_FALSE(play.visit().returning());
     play.Shutdown();
 }
 
@@ -794,6 +776,24 @@ TEST(VisitScreenTest, TheScreenFollowsTheVisit) {
         EXPECT_EQ(NextVisitScreen(Screen::World, over, true, false), Screen::None);
         EXPECT_EQ(NextVisitScreen(Screen::Waiting, over, false, false), Screen::None);
     }
+}
+
+// A host that never answers must not hold the player for as long as the system would wait.
+TEST(SessionConnect, GivesUpWhenNobodyAnswersInTime) {
+    using Clock = std::chrono::steady_clock;
+    Luminumbra::Net::TcpListener busy;
+    ASSERT_TRUE(busy.Listen(0, 1, "127.0.0.1"));
+    // Nobody accepts, so the short queue of waiting connections fills up.
+    std::vector<std::unique_ptr<Luminumbra::Net::TcpTransport>> waiting;
+    bool refused = false;
+    for (int i = 0; i < 16 && !refused; ++i) {
+        auto transport = std::make_unique<Luminumbra::Net::TcpTransport>();
+        const auto start = Clock::now();
+        refused = !transport->Connect("127.0.0.1", busy.port(), 200);
+        EXPECT_LT(Clock::now() - start, std::chrono::seconds(5));
+        waiting.push_back(std::move(transport));
+    }
+    EXPECT_TRUE(refused);
 }
 
 } // namespace

@@ -53,8 +53,10 @@ struct ReplayHeader;
 
 namespace Luminumbra::world {
 struct SessionAction;
+struct SessionDeed;
 struct SessionHands;
 struct SessionRecord;
+struct ThrownItem;
 } // namespace Luminumbra::world
 
 namespace Luminumbra::Server {
@@ -410,6 +412,9 @@ public:
                        std::span<const luminumbra::body::BodyIntentV1> commands);
     // What the player carries and how its last action ended. Null before its first action.
     [[nodiscard]] const world::SessionHands* SessionActionState(std::uint64_t player) const;
+    // What all players did in the newest tick, and what they have thrown into the air.
+    [[nodiscard]] std::span<const world::SessionDeed> SessionDeeds() const;
+    [[nodiscard]] std::span<const world::ThrownItem> SessionThrown() const;
     // Joining side: continues the host's world from its checkpoint. After false the runner
     // is of no more use. scratch_parent must exist.
     [[nodiscard]] bool RestoreSession(std::string_view checkpoint,

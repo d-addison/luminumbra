@@ -55,6 +55,8 @@ VisitClient::VisitClient(VisitClientConfig config,
     m_state->play.visit().before_release = std::move(config.before_release);
     if (std::string error; !others.Prepare(m_state->figures.path, error))
         LUMINUMBRA_CORE_WARN("Other players stay invisible: {}", error);
+    if (std::string error; !items.Prepare(m_state->figures.path, error))
+        LUMINUMBRA_CORE_WARN("Items stay invisible: {}", error);
 }
 VisitClient::~VisitClient() = default;
 
@@ -110,6 +112,13 @@ bool VisitClient::Act(world::SessionActionKind kind,
     return request && guest->Do(kind, request->aim, request->subject);
 }
 
+bool VisitClient::TendFire(std::uint32_t fire, const Vec3& at, world::HearthAction action) {
+    auto* const guest = m_state->play.visit().guest();
+    return guest && guest->Do(world::SessionActionKind::TendFire,
+                              at,
+                              fire | static_cast<std::uint32_t>(action) << 8);
+}
+
 std::optional<VisitClient::Answer> VisitClient::TakeAnswer() {
     auto* const guest = m_state->play.visit().guest();
     const auto answer = guest ? guest->TakeAnswer() : std::nullopt;
@@ -120,6 +129,44 @@ std::optional<VisitClient::Answer> VisitClient::TakeAnswer() {
                   answer->result,
                   answer->aim,
                   VisitActionText(answer->kind, answer->result, *carried)};
+}
+
+std::vector<world::SessionDeed> VisitClient::TakeDeeds() {
+    auto* const guest = m_state->play.visit().guest();
+    auto* const session = world();
+    if (!guest || !session)
+        return {};
+    auto deeds = guest->TakeDeeds();
+    using Kind = world::SessionActionKind;
+    for (const auto& deed : deeds)
+        if (!deed.landed)
+            others.Gesture(World::SessionBodyKey(deed.player),
+                           deed.kind == Kind::Throw || deed.kind == Kind::Strike);
+    return deeds;
+}
+
+std::optional<Vec3> VisitClient::HandsAt(const world::SessionDeed& deed) const {
+    const auto* const session = world();
+    const auto* const body =
+        session ? session->BodyRoster().Find(World::SessionBodyKey(deed.player)) : nullptr;
+    if (!body)
+        return std::nullopt;
+    const auto& at = body->ledger.state().position_mm;
+    return glm::vec3(at[0], at[1] + 1200, at[2]) * 0.001f;
+}
+
+void VisitClient::ShowItems(entt::registry& scene, const Vec3& eye, float seconds) {
+    auto* const runner = m_state->play.visit().world();
+    if (!runner || !runner->Session())
+        return;
+    const auto& session = *runner->Session();
+    items.Update(scene,
+                 session.GetGroundObjects(),
+                 runner->SessionThrown(),
+                 session.GetSimulationTickCount(),
+                 eye,
+                 seconds,
+                 static_cast<float>(session.GetSimulationClock().fixed_dt()));
 }
 
 const world::SessionHands* VisitClient::hands() const {

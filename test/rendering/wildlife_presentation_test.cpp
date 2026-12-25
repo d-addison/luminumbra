@@ -2,6 +2,7 @@
 // dead and the ant trail, plus the promise that none of it writes simulation state.
 
 #include "../support/UniqueTempPath.h"
+#include "game/AntColony.h"
 #include "game/WildlifePresentation.h"
 #include "luminumbra_common/ai/CreatureReproductionSystem.h"
 #include "luminumbra_common/ai/CreatureSpeciesRegistry.h"
@@ -10,6 +11,7 @@
 #include "luminumbra_common/components/CreatureComponents.h"
 #include "luminumbra_common/components/DecayComponents.h"
 #include "luminumbra_common/components/ForagingComponents.h"
+#include "rendering/ScentFieldRenderMirror.h"
 
 #include <glm/gtc/type_ptr.hpp>
 #include <gtest/gtest.h>
@@ -266,6 +268,48 @@ TEST_F(WildlifePresentation, AVisitedWorldWithoutSpeciesOrModelsShowsNoAnimals) 
         visited, scene, registry, &species, WildlifeLibrary{}, kFrame, Vec3(0.0f));
     EXPECT_EQ(visited.copies.size(), 0u);
     EXPECT_TRUE(scene.view<C::CreatureComponent>().empty());
+}
+
+// The host's world has no ants, so a visitor's own colony walks and lays the trails.
+TEST(VisitedAnts, ForageAroundTheSpawnOfTheVisitedWorld) {
+    const Vec3 spawn(1200.4f, 30.0f, -845.7f);
+    const auto deliveries = [](const VisitedAnts& ants) {
+        std::uint32_t total = 0;
+        for (const auto [entity, ant] : ants.registry().view<const C::ForagerComponent>().each())
+            total += ant.deliveries;
+        return total;
+    };
+    VisitedAnts ants;
+    VisitedAnts other;
+    EXPECT_FALSE(ants.settled());
+    for (std::uint64_t tick = 500; tick <= 800; ++tick) {
+        ants.Follow(tick, spawn, spawn, {}, {});
+        other.Follow(tick, spawn, spawn, {}, {});
+    }
+    ASSERT_TRUE(ants.settled());
+    EXPECT_EQ(ants.registry().view<const C::ForagerComponent>().size(), 24u);
+    EXPECT_GT(deliveries(ants), 0u);
+    EXPECT_EQ(deliveries(ants), deliveries(other));
+    for (const auto [entity, ant] : ants.registry().view<const C::ForagerComponent>().each()) {
+        const Vec2 nest = ants.ground().World(ant.home_x, ant.home_z);
+        EXPECT_NEAR(nest.x, spawn.x, 1.0f);
+        EXPECT_NEAR(nest.y, spawn.z + 6.0f, 1.0f);
+    }
+
+    Luminumbra::Rendering::ScentFieldRenderMirror mirror;
+    EXPECT_GT(ShowScentTrails(mirror, ants.field(), ants.ground()), 0.0f);
+    EXPECT_TRUE(mirror.valid);
+    EXPECT_TRUE(mirror.any_scent);
+    EXPECT_EQ(mirror.origin_x, ants.ground().origin_x);
+
+    // Nobody sees them from far away, so they wait, and do not hurry when somebody returns.
+    const auto before = deliveries(ants);
+    ants.Follow(100000, spawn, spawn + Vec3(500.0f, 0.0f, 0.0f), {}, {});
+    EXPECT_EQ(deliveries(ants), before);
+
+    ants.Leave();
+    EXPECT_FALSE(ants.settled());
+    EXPECT_TRUE(ants.registry().view<const C::ForagerComponent>().empty());
 }
 
 TEST_F(WildlifePresentation, AMissingModelFileLeavesTheLibraryEmpty) {

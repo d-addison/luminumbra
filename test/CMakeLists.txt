@@ -720,6 +720,7 @@ add_library(server_world_test_support STATIC
     ../src/luminumbra_server/BalancedBodies.cpp
     ../src/luminumbra_server/ServerWorldRunner.cpp
     ../src/luminumbra_server/HostSecret.cpp
+    ../src/luminumbra_server/PrivateKeyFile.cpp
     ../src/luminumbra_server/ServerWorldSession.cpp
     ../src/luminumbra_server/TerrainEditRoster.cpp
 )
@@ -732,11 +733,14 @@ add_executable(runtime_join_test
     ${_authority_profile_test_seam}
     common/LockstepReconnect_test.cpp
     common/RuntimeCheckpoint_test.cpp
+    common/PrivateKeyFile_test.cpp
     common/SessionActions_test.cpp
     common/SessionBodies_test.cpp
     common/SessionJoinProtocol_test.cpp
     common/SessionJoin_test.cpp
     common/SessionJoinWorld_test.cpp
+    common/SessionLink_test.cpp
+    common/SessionProof_test.cpp
     common/SessionRecord_test.cpp
     common/SessionWorldRunner_test.cpp
     common/SessionHost_test.cpp
@@ -757,7 +761,7 @@ target_link_libraries(runtime_join_test PRIVATE
 # The client's own part of a hosted world, without a window.
 add_executable(session_visit_test
     client/session_visit_test.cpp
-    ../src/luminumbra_client/session/SessionCredentials.cpp
+    ../src/luminumbra_client/session/PlayerKey.cpp
     ../src/luminumbra_client/session/SessionVisit.cpp
     ../src/luminumbra_client/session/PlayTogether.cpp
     ../src/luminumbra_client/session/HostedSave.cpp

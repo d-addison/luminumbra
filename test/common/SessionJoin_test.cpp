@@ -1,14 +1,19 @@
 #include "../support/SessionJoinLink.h"
 
 #include "luminumbra_common/net/SessionJoin.h"
+#include "luminumbra_common/net/SessionLink.h"
+#include "luminumbra_common/net/SessionProof.h"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <cstdint>
+#include <initializer_list>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -115,6 +120,8 @@ struct ToyWorld {
 struct Client {
     ToyWorld world;
     std::shared_ptr<LinkState> link;
+    // A test can speak for the player through it.
+    std::shared_ptr<SessionLink> sealed;
     std::unique_ptr<SessionJoinClient> join;
     int restores = 0;
     int restore_delay = 0;
@@ -164,7 +171,13 @@ protected:
     bool spawn_ready = true;
     std::uint64_t verify_every = 3;
     std::uint64_t player_rock_kit = kRockKit;
+    // The world that the next players prepared, when it is not the one of the host.
+    std::optional<SessionWorldInfo> player_world;
+    // The secret of the installation that the next players come from.
+    std::optional<SessionCredential> player_identity;
     std::vector<luminumbra::mods::PackageIdentity> player_packages;
+    // Where the next players connect from.
+    std::string player_address;
     std::optional<std::pair<int, JoinCheckpoint>> encoding;
     // Every event the host published, to look for duplicates.
     std::vector<SessionEvent> events;
@@ -238,15 +251,41 @@ protected:
         auto& client = *clients.emplace_back(std::make_unique<Client>());
         client.link = std::make_shared<LinkState>();
         client.link->faults = faults;
+        client.link->address = player_address;
         SessionJoinClientConfig settings;
         settings.fingerprint = fingerprint;
         settings.rock_kit = player_rock_kit;
         settings.packages = player_packages;
         settings.resume = resume;
-        client.join = std::make_unique<SessionJoinClient>(
-            std::make_shared<LinkEnd>(client.link, 1), settings, client.Hooks());
+        settings.identity = player_identity;
+        settings.world = player_world.value_or(config.world);
+        client.sealed = std::make_shared<SessionLink>(std::make_shared<LinkEnd>(client.link, 1),
+                                                      SessionProofSide::Player);
+        client.join = std::make_unique<SessionJoinClient>(client.sealed, settings, client.Hooks());
         EXPECT_TRUE(host->AddConnection(std::make_shared<LinkEnd>(client.link, 0)));
         return client;
+    }
+    // Encrypts the links. The requests of these players are then on their way.
+    void Meet(std::initializer_list<Client*> players) {
+        for (auto* player : players)
+            player->join->Poll();
+        host->Poll();
+        for (auto* player : players) {
+            player->join->Poll();
+            EXPECT_TRUE(player->sealed->sealed());
+        }
+    }
+    // A connection that a test speaks through by hand.
+    std::shared_ptr<SessionLink> Dial(const std::shared_ptr<LinkState>& state) {
+        auto peer = std::make_shared<SessionLink>(std::make_shared<LinkEnd>(state, 1),
+                                                  SessionProofSide::Player);
+        EXPECT_TRUE(host->AddConnection(std::make_shared<LinkEnd>(state, 0)));
+        peer->Greet();
+        host->Poll();
+        SessionFrame none;
+        EXPECT_FALSE(peer->TryReceiveFrame(none));
+        EXPECT_TRUE(peer->sealed());
+        return peer;
     }
 
     void Step() {
@@ -406,6 +445,122 @@ TEST_F(SessionJoinTest, LimitsConcurrentTransfersAndOpenConnections) {
     EXPECT_EQ(host->status().connections, 0u);
 }
 
+TEST_F(SessionJoinTest, OneAddressCannotHoldEveryConnection) {
+    config.limits.connections = 3;
+    config.limits.connections_per_address = 2;
+    Start();
+    std::vector<std::shared_ptr<LinkState>> silent;
+    const auto dial = [&](const char* address) {
+        silent.push_back(std::make_shared<LinkState>());
+        silent.back()->address = address;
+        return host->AddConnection(std::make_shared<LinkEnd>(silent.back(), 0));
+    };
+    EXPECT_TRUE(dial("10.0.0.1"));
+    EXPECT_TRUE(dial("10.0.0.1"));
+    EXPECT_FALSE(dial("10.0.0.1"));
+    EXPECT_TRUE(dial("10.0.0.2"));
+    EXPECT_FALSE(dial("10.0.0.3")) << "the others have only just come";
+
+    // They had their time, so a newer connection takes the place of the oldest.
+    ASSERT_NO_FATAL_FAILURE(Steps(30));
+    EXPECT_TRUE(dial("10.0.0.1"));
+    EXPECT_FALSE(silent[0]->open[0]);
+    EXPECT_TRUE(silent[1]->open[0]);
+    player_address = "10.0.0.3";
+    auto& client = Join();
+    EXPECT_FALSE(silent[1]->open[0]);
+    EXPECT_TRUE(silent[3]->open[0]);
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(client); }));
+}
+
+TEST_F(SessionJoinTest, AConnectionThatDoesNotEncryptIsClosedSoon) {
+    config.limits.unsealed_ticks = 20;
+    Start();
+    auto silent = std::make_shared<LinkState>();
+    auto slow = std::make_shared<LinkState>();
+    EXPECT_TRUE(host->AddConnection(std::make_shared<LinkEnd>(silent, 0)));
+    const auto peer = Dial(slow);
+    ASSERT_NO_FATAL_FAILURE(Steps(18));
+    EXPECT_TRUE(silent->open[0]);
+    ASSERT_NO_FATAL_FAILURE(Steps(4));
+    EXPECT_FALSE(silent->open[0]);
+    EXPECT_TRUE(slow->open[0]);
+    EXPECT_EQ(host->status().last_refusal, SessionJoinRefusal::Timeout);
+}
+
+TEST_F(SessionJoinTest, OneAddressCannotHoldEveryPlace) {
+    config.limits.players_per_address = 2;
+    Start();
+    player_address = "10.0.0.1";
+    auto& first = Join();
+    auto& second = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(first) && Active(second); }));
+    auto& third = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Failed(third); }));
+    EXPECT_EQ(third.join->refusal(), SessionJoinRefusal::Full);
+    // It keeps nobody else out, and its own players still return.
+    player_address = "10.0.0.2";
+    auto& other = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(other); }));
+    Break(first);
+    player_address = "10.0.0.1";
+    auto& again = Return(first);
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(again); }));
+    EXPECT_EQ(again.player(), first.player());
+
+    second.join->Leave();
+    ASSERT_NO_FATAL_FAILURE(Steps(5));
+    auto& late = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(late); }));
+}
+
+TEST_F(SessionJoinTest, JoinersOfOneAddressDoNotKeepOthersWaiting) {
+    config.limits.players = 6;
+    config.limits.joining = 2;
+    spawn_ready = false;
+    Start();
+    player_address = "10.0.0.1";
+    auto& first = Join();
+    auto& second = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return host->status().joining == 2; }));
+    player_address = "10.0.0.2";
+    auto& other = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Failed(second); }));
+    EXPECT_EQ(second.join->refusal(), SessionJoinRefusal::Busy);
+    EXPECT_EQ(host->status().joining, 2u);
+    // Now each address has one, so nobody has to give way.
+    player_address = "10.0.0.3";
+    auto& late = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Failed(late); }));
+    EXPECT_EQ(late.join->refusal(), SessionJoinRefusal::Busy);
+    spawn_ready = true;
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(first) && Active(other); }));
+}
+
+TEST_F(SessionJoinTest, OneCredentialUsedTwiceAtOnceGivesOneAvatar) {
+    Start();
+    auto& client = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(client); }));
+    ASSERT_NO_FATAL_FAILURE(Steps(5));
+    const auto resume = ResumeOf(client);
+    Break(client);
+    auto& one = Return(client, resume);
+    auto& two = Return(client, resume);
+    Meet({&one, &two});
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(one) || Active(two); }));
+    ASSERT_NO_FATAL_FAILURE(Steps(60));
+    EXPECT_NE(Active(one), Active(two));
+    EXPECT_NE(Failed(one), Failed(two));
+    EXPECT_EQ(host->status().in_world, 1u);
+    EXPECT_EQ(Count(SessionEventKind::Activate, client.player()), 1);
+    EXPECT_EQ(Count(SessionEventKind::Resume, client.player()), 1);
+    // The one that got in has a newer credential, and that ended this one.
+    auto& late = Return(client, resume);
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Failed(late); }));
+    EXPECT_EQ(late.join->refusal(), SessionJoinRefusal::Credential);
+    EXPECT_NE(Active(one), Active(two));
+}
+
 TEST_F(SessionJoinTest, AnotherRockKitIsNamedAsTheCause) {
     Start();
     auto& client = Join();
@@ -463,7 +618,7 @@ TEST_F(SessionJoinTest, IncompatiblePeersAreRefusedBeforeACheckpoint) {
     auto state = std::make_shared<LinkState>();
     LinkEnd peer(state, 1);
     ASSERT_TRUE(host->AddConnection(std::make_shared<LinkEnd>(state, 0)));
-    ASSERT_TRUE(peer.SendFrame(EncodeSessionJoinRequest({.version = 9})));
+    ASSERT_TRUE(peer.SendFrame(EncodeSessionHello({.version = kSessionJoinVersion - 1})));
     auto garbage = std::make_shared<LinkState>();
     LinkEnd noise(garbage, 1);
     ASSERT_TRUE(host->AddConnection(std::make_shared<LinkEnd>(garbage, 0)));
@@ -548,7 +703,7 @@ TEST_F(SessionJoinTest, APlayerThatGaveUpWaitingFindsItsPlaceFree) {
     // The host sees the closed link and the new request in the same Poll.
     Break(impatient);
     auto& again = Join();
-    again.join->Poll();
+    Meet({&again});
     ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(again); }));
     EXPECT_EQ(world.avatars.size(), 2u);
     ExpectSame(again);
@@ -560,7 +715,7 @@ TEST_F(SessionJoinTest, AConnectionThatClosedBeforeTheHostLookedTakesNoPlace) {
     // A starting host reads nothing yet. The player gives up and dials again, twice.
     for (int attempt = 0; attempt < 2; ++attempt) {
         auto& gone = Join();
-        gone.join->Poll();
+        Meet({&gone});
         Break(gone);
     }
     auto& again = Join();
@@ -588,11 +743,10 @@ TEST_F(SessionJoinTest, OnlyTheOwnerGetsAHeldPlace) {
     auto forged = ResumeOf(owner);
     forged.credential[0] ^= 1;
     forged.entered = false;
-    Break(owner);
     auto& other = Join();
     auto& thief = Return(owner, forged);
-    other.join->Poll();
-    thief.join->Poll();
+    Meet({&other, &thief});
+    Break(owner);
     ASSERT_NO_FATAL_FAILURE(Until([&] { return Failed(other) && Failed(thief); }));
     EXPECT_EQ(other.join->refusal(), SessionJoinRefusal::Full);
     EXPECT_EQ(thief.join->refusal(), SessionJoinRefusal::Credential);
@@ -651,7 +805,7 @@ TEST_F(SessionJoinTest, AcknowledgingWithoutProgressIsAStall) {
         auto& client = Join();
         ASSERT_NO_FATAL_FAILURE(Until([&] { return client.join->phase() == stage; }));
         client.frozen = true;
-        LinkEnd raw(client.link, 1);
+        auto& raw = *client.sealed;
         for (std::uint64_t i = 0; i < config.limits.stall_ticks + 10; ++i) {
             (void)raw.SendFrame(stage == Phase::Transferring
                                     ? EncodeSessionPieceAck({1, 0})
@@ -813,7 +967,7 @@ TEST_F(SessionJoinTest, InputIsHeldBrieflyAndStaleInputIsDropped) {
     ASSERT_NO_FATAL_FAILURE(Steps(10));
     EXPECT_EQ(world.avatars.at(2).place, rest);
 
-    LinkEnd raw(client.link, 1);
+    auto& raw = *client.sealed;
     ASSERT_TRUE(raw.SendFrame(EncodeSessionInput({1, 1, {9}})));
     ASSERT_TRUE(raw.SendFrame(EncodeSessionInput({2, 5, {9}})));
     ASSERT_NO_FATAL_FAILURE(Steps(3));
@@ -827,7 +981,7 @@ TEST_F(SessionJoinTest, ReturningPlayerReplaysTheRecordsItMissed) {
     client->input = 5;
     ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(*client); }));
     ASSERT_NO_FATAL_FAILURE(Steps(20));
-    const auto secret = ResumeOf(*client).credential;
+    auto used = ResumeOf(*client).credential;
     for (int round = 1; round <= 5; ++round) {
         SCOPED_TRACE(round);
         Break(*client);
@@ -849,7 +1003,8 @@ TEST_F(SessionJoinTest, ReturningPlayerReplaysTheRecordsItMissed) {
         EXPECT_NE(world.avatars.at(2).place, place);
         ExpectOneAvatar(2, round);
         ExpectSame(*client);
-        EXPECT_EQ(ResumeOf(*client).credential, secret);
+        EXPECT_NE(std::exchange(used, ResumeOf(*client).credential), ResumeOf(*client).credential)
+            << "every return brings a new credential";
     }
     EXPECT_EQ(checkpoints, 1);
     EXPECT_EQ(host->status().suspended, 0u);
@@ -1003,51 +1158,212 @@ TEST_F(SessionJoinTest, WrongCredentialsAndConfigurationsCannotReturn) {
     ExpectOneAvatar(2, 1);
 }
 
-TEST_F(SessionJoinTest, AReturnProvesTheCredentialWithoutSendingIt) {
+TEST_F(SessionJoinTest, NobodyOnTheWaySeesACredentialOrCanRepeatAReturn) {
     Start();
+    player_identity = SessionCredential{5};
     auto& client = Join();
     ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(client); }));
-    const auto resume = ResumeOf(client);
-    const auto& secret = resume.credential;
-    const auto carries = [&](const Client& on) {
+    const auto first = ResumeOf(client);
+    const auto carries = [](const Client& on, const auto& secret) {
         for (const auto& side : on.link->sent)
             for (const auto& frame : side)
                 if (!std::ranges::search(frame, secret).empty())
                     return true;
         return false;
     };
-    EXPECT_TRUE(carries(client)) << "a first join delivers it once";
+    EXPECT_FALSE(carries(client, first.credential));
+    EXPECT_FALSE(carries(client, PublicIdentity(*player_identity)));
     Break(client);
     ASSERT_NO_FATAL_FAILURE(Steps(5));
     auto& back = Return(client);
     ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(back); }));
     ASSERT_NO_FATAL_FAILURE(Steps(20));
-    EXPECT_FALSE(carries(back));
-    EXPECT_EQ(ResumeOf(back).credential, secret);
+    const auto second = ResumeOf(back);
+    EXPECT_NE(second.credential, first.credential);
+    EXPECT_GT(second.credential_number, first.credential_number);
+    EXPECT_FALSE(carries(back, first.credential));
+    EXPECT_FALSE(carries(back, second.credential));
 
     // The recorded return is of no use on another connection.
     auto copied = std::make_shared<LinkState>();
     LinkEnd thief(copied, 1);
     ASSERT_TRUE(host->AddConnection(std::make_shared<LinkEnd>(copied, 0)));
-    ASSERT_GE(back.link->sent[1].size(), 2u);
-    ASSERT_EQ(PeekSessionJoinTag(back.link->sent[1][1]), SessionJoinTag::Proof);
-    ASSERT_TRUE(thief.SendFrame(back.link->sent[1][0]));
-    ASSERT_TRUE(thief.SendFrame(back.link->sent[1][1]));
+    ASSERT_GE(back.link->sent[1].size(), 3u);
+    for (std::size_t i = 0; i < 3; ++i)
+        ASSERT_TRUE(thief.SendFrame(back.link->sent[1][i]));
     ASSERT_NO_FATAL_FAILURE(Steps(3));
-    SessionJoinRefusal refusal{};
-    ASSERT_FALSE(copied->sent[0].empty());
-    ASSERT_TRUE(DecodeSessionJoinRefuse(copied->sent[0].back(), refusal));
-    EXPECT_EQ(refusal, SessionJoinRefusal::Credential);
+    EXPECT_FALSE(copied->open[0]) << "the host closes a link with a frame it cannot open";
     EXPECT_TRUE(Active(back));
+    ExpectOneAvatar(2, 1);
+}
+
+TEST_F(SessionJoinTest, ACredentialWorksOnlyOnce) {
+    Start();
+    auto& client = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(client); }));
+    const auto first = ResumeOf(client);
+    Break(client);
+    ASSERT_NO_FATAL_FAILURE(Steps(5));
+    auto& back = Return(client, first);
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(back); }));
+
+    for (const bool connected : {true, false}) {
+        SCOPED_TRACE(connected);
+        if (!connected) {
+            Break(back);
+            ASSERT_NO_FATAL_FAILURE(Steps(5));
+        }
+        auto& again = Return(client, first);
+        ASSERT_NO_FATAL_FAILURE(Until([&] { return Failed(again); }));
+        EXPECT_EQ(again.join->refusal(), SessionJoinRefusal::Credential);
+        EXPECT_EQ(Active(back), connected);
+        // Nor can it call itself the newer one.
+        auto renamed = first;
+        renamed.credential_number = ResumeOf(back).credential_number;
+        auto& other = Return(client, renamed);
+        ASSERT_NO_FATAL_FAILURE(Until([&] { return Failed(other); }));
+        EXPECT_EQ(other.join->refusal(), SessionJoinRefusal::Credential);
+    }
+    auto& last = Return(back);
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(last); }));
+    ExpectOneAvatar(2, 2);
+}
+
+// Red: the host replaces the credential when it sends the new one, and the player is locked out.
+TEST_F(SessionJoinTest, AnAnswerLostOnTheWayDoesNotLockThePlayerOut) {
+    Start();
+    auto& client = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(client); }));
+    const auto first = ResumeOf(client);
+    for (int round = 0; round < 3; ++round) {
+        Break(round == 0 ? client : *clients.back());
+        ASSERT_NO_FATAL_FAILURE(Steps(5));
+        auto& lost = Return(client, first);
+        // It proves itself and then never hears the answer.
+        Meet({&lost});
+        host->Poll();
+        lost.join->Poll();
+        lost.frozen = true;
+        ASSERT_NO_FATAL_FAILURE(Steps(5));
+        EXPECT_EQ(host->status().joining, 1u);
+    }
+    Break(*clients.back());
+    ASSERT_NO_FATAL_FAILURE(Steps(5));
+    auto& back = Return(client, first);
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(back); }));
+    EXPECT_EQ(back.player(), 2u);
+    ExpectOneAvatar(2, 1);
+}
+
+// Red: a host that a player visits passes the player's answers on to another host and takes its
+// place there.
+TEST_F(SessionJoinTest, AHostInBetweenCannotTakeThePlayersPlace) {
+    config.world = {.seed = 7, .preset = "islands"};
+    Start();
+    player_identity = SessionCredential{5};
+    auto& client = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(client); }));
+    const auto resume = ResumeOf(client);
+    Break(client);
+    ASSERT_NO_FATAL_FAILURE(Steps(5));
+
+    for (const bool returning : {true, false}) {
+        SCOPED_TRACE(returning);
+        Client victim;
+        victim.link = std::make_shared<LinkState>();
+        SessionJoinClientConfig settings;
+        settings.fingerprint = kFingerprint;
+        settings.rock_kit = kRockKit;
+        settings.world = config.world;
+        if (returning)
+            settings.resume = resume;
+        else
+            settings.identity = player_identity;
+        victim.join = std::make_unique<SessionJoinClient>(
+            std::make_shared<LinkEnd>(victim.link, 1), settings, victim.Hooks());
+        SessionLink inner(std::make_shared<LinkEnd>(victim.link, 0), SessionProofSide::Host);
+        const auto outward = std::make_shared<LinkState>();
+        const auto outer = Dial(outward);
+        // It opens each frame and seals it again for the other side.
+        const auto pass = [](SessionLink& from, SessionLink& to) {
+            SessionFrame frame;
+            std::vector<SessionJoinTag> tags;
+            while (from.TryReceiveFrame(frame)) {
+                tags.push_back(PeekSessionJoinTag(frame).value());
+                EXPECT_TRUE(to.SendFrame(frame));
+            }
+            return tags;
+        };
+        victim.join->Poll();
+        EXPECT_TRUE(pass(inner, *outer).empty()) << "only the opening";
+        victim.join->Poll();
+        EXPECT_EQ(pass(inner, *outer), std::vector{SessionJoinTag::Request});
+        host->Poll();
+        EXPECT_EQ(pass(*outer, inner), std::vector{SessionJoinTag::Challenge});
+        victim.join->Poll();
+        EXPECT_EQ(pass(inner, *outer),
+                  std::vector{returning ? SessionJoinTag::Proof : SessionJoinTag::Signature});
+        host->Poll();
+        SessionFrame frame;
+        SessionJoinRefusal refusal{};
+        ASSERT_TRUE(outer->TryReceiveFrame(frame));
+        ASSERT_TRUE(DecodeSessionJoinRefuse(frame, refusal));
+        EXPECT_EQ(refusal, SessionJoinRefusal::Credential);
+        EXPECT_EQ(host->status().joining, 0u);
+    }
+    player_world = {.seed = 8, .preset = "islands"};
+    auto& lost = Return(client, resume);
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Failed(lost); }));
+    EXPECT_EQ(lost.join->refusal(), SessionJoinRefusal::Credential) << "it prepared another world";
+    player_world.reset();
+    auto& back = Return(client, resume);
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(back); }));
     ExpectOneAvatar(2, 1);
 }
 
 TEST_F(SessionJoinTest, AProofWithoutARequestIsRefused) {
     Start();
+    const auto peer = Dial(std::make_shared<LinkState>());
+    ASSERT_TRUE(peer->SendFrame(EncodeSessionProof({})));
+    ASSERT_NO_FATAL_FAILURE(Steps(3));
+    std::vector<std::uint8_t> frame;
+    SessionJoinRefusal refusal{};
+    ASSERT_TRUE(peer->TryReceiveFrame(frame));
+    ASSERT_TRUE(DecodeSessionJoinRefuse(frame, refusal));
+    EXPECT_EQ(refusal, SessionJoinRefusal::Protocol);
+    ExpectNoTrace();
+}
+
+// Red: only the first frame was small, so a stranger could make the host hold 64 MiB.
+TEST_F(SessionJoinTest, AStrangerCannotSendALargeFrame) {
+    Start();
+    const auto state = std::make_shared<LinkState>();
+    const auto end = std::make_shared<LinkEnd>(state, 0);
+    ASSERT_TRUE(host->AddConnection(end));
+    ASSERT_TRUE(end->frame_limit.has_value());
+    EXPECT_GE(*end->frame_limit, kMaxSessionJoinRequestBytes + kSessionSealBytes);
+    EXPECT_LT(*end->frame_limit, 64u * 1024u);
+    SessionLink peer(std::make_shared<LinkEnd>(state, 1), SessionProofSide::Player);
+    peer.Greet();
+    host->Poll();
+    SessionFrame none;
+    ASSERT_FALSE(peer.TryReceiveFrame(none));
+    ASSERT_TRUE(peer.sealed());
+    ASSERT_TRUE(peer.SendFrame(SessionFrame(*end->frame_limit)));
+    host->Poll();
+    EXPECT_FALSE(state->open[0]);
+    EXPECT_EQ(host->status().connections, 0u);
+    ExpectNoTrace();
+}
+
+// There is no way to join over a link that is not encrypted.
+TEST_F(SessionJoinTest, APlainRequestIsRefused) {
+    Start();
     auto state = std::make_shared<LinkState>();
     LinkEnd peer(state, 1);
     ASSERT_TRUE(host->AddConnection(std::make_shared<LinkEnd>(state, 0)));
-    ASSERT_TRUE(peer.SendFrame(EncodeSessionProof({})));
+    ASSERT_TRUE(peer.SendFrame(
+        EncodeSessionJoinRequest({.fingerprint = kFingerprint, .rock_kit = kRockKit})));
     ASSERT_NO_FATAL_FAILURE(Steps(3));
     std::vector<std::uint8_t> frame;
     SessionJoinRefusal refusal{};
@@ -1075,8 +1391,12 @@ TEST_F(SessionJoinTest, AReturnChecksTheHostToo) {
         settings.resume = resume;
         victim.join = std::make_unique<SessionJoinClient>(
             std::make_shared<LinkEnd>(victim.link, 1), settings, victim.Hooks());
-        LinkEnd impostor(victim.link, 0);
+        SessionLink impostor(std::make_shared<LinkEnd>(victim.link, 0), SessionProofSide::Host);
+        SessionFrame frame;
         victim.join->Poll();
+        ASSERT_FALSE(impostor.TryReceiveFrame(frame));
+        victim.join->Poll();
+        ASSERT_TRUE(impostor.TryReceiveFrame(frame));
         ASSERT_TRUE(impostor.SendFrame(EncodeSessionChallenge({})));
         ASSERT_TRUE(impostor.SendFrame(EncodeSessionJoinAccept({.attempt = 1,
                                                                 .player = 2,
@@ -1164,7 +1484,7 @@ TEST_F(SessionJoinTest, ReturnReplacesAConnectionTheHostStillBelievesIn) {
 
     // Input from before the return is stale, whatever its sequence number.
     const auto place = world.avatars.at(2).place;
-    LinkEnd raw(back.link, 1);
+    auto& raw = *back.sealed;
     ASSERT_TRUE(raw.SendFrame(EncodeSessionInput({1, 5000, {9}})));
     ASSERT_NO_FATAL_FAILURE(Steps(3));
     EXPECT_EQ(world.avatars.at(2).place, place);
@@ -1307,6 +1627,282 @@ TEST_F(SessionJoinTest, PlayersReturnToARestartedHost) {
     EXPECT_TRUE(world.avatars.contains(player));
 }
 
+SessionCredential Installation(std::uint8_t number) {
+    SessionCredential secret{};
+    secret.fill(number);
+    return secret;
+}
+
+// Red: a player who starts the game again, or whose host moved, is a stranger to its own world.
+TEST_F(SessionJoinTest, AnInstallationIsRecognisedWithoutItsCredential) {
+    Start();
+    const auto key = Installation(1);
+    player_identity = key;
+    auto& first = Join({.latency = 2});
+    first.input = 5;
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(first); }));
+    ASSERT_NO_FATAL_FAILURE(Steps(20));
+    EXPECT_EQ(first.player(), 2u);
+    const auto credential = ResumeOf(first).credential;
+    for (const auto& side : first.link->sent)
+        for (const auto& frame : side)
+            EXPECT_TRUE(std::ranges::search(frame, key).empty()) << "the key is sent";
+    Break(first);
+    ASSERT_NO_FATAL_FAILURE(Steps(20));
+    EXPECT_TRUE(world.avatars.at(2).suspended);
+    const auto place = world.avatars.at(2).place;
+
+    auto& back = Join({.latency = 2});
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(back); }));
+    EXPECT_EQ(back.player(), 2u);
+    EXPECT_EQ(back.join->epoch(), 2u);
+    EXPECT_EQ(back.world.avatars.at(2).place, place);
+    EXPECT_NE(ResumeOf(back).credential, credential) << "it replaces the one that was lost";
+    ExpectOneAvatar(2, 1);
+    ExpectSame(back);
+
+    // The recognised player goes on like any other.
+    Break(back);
+    ASSERT_NO_FATAL_FAILURE(Steps(5));
+    auto& resumed = Return(back);
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(resumed); }));
+    ExpectOneAvatar(2, 2);
+
+    player_identity = Installation(2);
+    auto& other = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(other); }));
+    EXPECT_EQ(other.player(), 3u);
+    resumed.join->Leave();
+    ASSERT_NO_FATAL_FAILURE(Steps(5));
+    player_identity = Installation(1);
+    auto& anew = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(anew); }));
+    EXPECT_EQ(anew.player(), 4u) << "leaving gives the place up";
+}
+
+TEST_F(SessionJoinTest, ASecondCopyOfTheGamePlaysAsSomebodyElse) {
+    Start();
+    player_identity = Installation(1);
+    auto& first = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(first); }));
+    auto& second = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(second); }));
+    EXPECT_TRUE(Active(first)) << "it must not lose its place to its own second copy";
+    EXPECT_EQ(second.player(), 3u);
+
+    // The place belongs to the first copy, however the two end.
+    Break(second);
+    Break(first);
+    ASSERT_NO_FATAL_FAILURE(Steps(5));
+    auto& back = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(back); }));
+    EXPECT_EQ(back.player(), 2u);
+}
+
+TEST_F(SessionJoinTest, AnIdentityWithoutItsKeyIsRefused) {
+    Start();
+    player_identity = Installation(1);
+    auto& client = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(client); }));
+    Break(client);
+    ASSERT_NO_FATAL_FAILURE(Steps(5));
+
+    // Everybody who saw a request knows the identity. Only the key signs for it.
+    const auto attempt = [&](const auto& answer) {
+        const auto state = std::make_shared<LinkState>();
+        const auto thief = Dial(state);
+        SessionJoinRequest request{.fingerprint = kFingerprint, .rock_kit = kRockKit};
+        request.identity = PublicIdentity(Installation(1));
+        request.nonce.fill(4);
+        EXPECT_TRUE(thief->SendFrame(EncodeSessionJoinRequest(request)));
+        for (int i = 0; i < 3; ++i) {
+            Step();
+            state->Advance();
+        }
+        std::vector<std::uint8_t> frame;
+        SessionNonce nonce{};
+        EXPECT_TRUE(thief->TryReceiveFrame(frame));
+        EXPECT_TRUE(DecodeSessionChallenge(frame, nonce));
+        EXPECT_TRUE(thief->SendFrame(
+            answer(request, SessionProofContext{thief->binding(), nonce, config.world})));
+        for (int i = 0; i < 3; ++i) {
+            Step();
+            state->Advance();
+        }
+        SessionJoinRefusal refusal{};
+        EXPECT_TRUE(thief->TryReceiveFrame(frame));
+        EXPECT_TRUE(DecodeSessionJoinRefuse(frame, refusal));
+        return refusal;
+    };
+    const auto signed_for = [&](std::uint8_t installation, const auto& change) {
+        return attempt([&](const auto& request, SessionProofContext context) {
+            change(context);
+            return EncodeSessionSignature(
+                SignSession(Installation(installation), request, context));
+        });
+    };
+    using Context = SessionProofContext;
+    EXPECT_EQ(signed_for(2, [](Context&) {}), SessionJoinRefusal::Credential);
+    EXPECT_EQ(signed_for(1, [](Context& c) { c.nonce = {}; }), SessionJoinRefusal::Credential);
+    EXPECT_EQ(signed_for(1, [](Context& c) { c.link = {}; }), SessionJoinRefusal::Credential);
+    EXPECT_EQ(signed_for(1, [](Context& c) { ++c.world.seed; }), SessionJoinRefusal::Credential);
+    EXPECT_EQ(attempt([](const auto&, const auto&) { return EncodeSessionSignature({}); }),
+              SessionJoinRefusal::Credential);
+    ExpectOneAvatar(2, 0);
+    EXPECT_EQ(host->status().joining, 0u);
+}
+
+TEST_F(SessionJoinTest, ARestartedHostRecognisesAnInstallation) {
+    config.secret.emplace().fill(9);
+    Start();
+    player_identity = Installation(1);
+    auto& client = Join();
+    client.input = 4;
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(client); }));
+    ASSERT_NO_FATAL_FAILURE(Steps(20));
+    const auto place = world.avatars.at(2).place;
+    config.saved = host->Save();
+    ASSERT_EQ(config.saved.members.size(), 1u);
+    EXPECT_EQ(config.saved.members[0].identity, PublicIdentity(Installation(1)));
+    config.completed_tick = world.tick;
+    clients.clear();
+    events.clear();
+    Start();
+    ASSERT_NO_FATAL_FAILURE(Steps(5));
+    auto& back = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(back); }));
+    EXPECT_EQ(back.player(), 2u);
+    EXPECT_EQ(world.avatars.at(2).place, place);
+    EXPECT_EQ(Count(SessionEventKind::Activate, 2), 0);
+    ExpectSame(back);
+
+    auto twice = config.saved.members[0];
+    twice.player = config.saved.next_player++;
+    config.saved.members.push_back(twice);
+    EXPECT_THROW(Start(), std::invalid_argument) << "two places for one installation";
+}
+
+TEST_F(SessionJoinTest, ASaveDuringARejoinHoldsAnInstallationOnce) {
+    config.secret.emplace().fill(9);
+    Start();
+    player_identity = Installation(1);
+    auto& first = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(first); }));
+    auto& second = Join();
+    Meet({&second});
+    host->Poll();
+    second.join->Poll();
+    // The host sees that the first one leaves and that the same player joins, before a tick.
+    first.join->Leave();
+    first.join->Poll();
+    host->Poll();
+    const auto between = host->Save();
+    ASSERT_EQ(between.members.size(), 1u);
+    EXPECT_TRUE(between.members[0].departing);
+    EXPECT_EQ(between.members[0].identity, SessionIdentity{});
+
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(second); }));
+    EXPECT_EQ(second.player(), 3u);
+    const auto after = host->Save();
+    ASSERT_EQ(after.members.size(), 1u);
+    EXPECT_EQ(after.members[0].identity, PublicIdentity(Installation(1)));
+    config.completed_tick = world.tick;
+    for (const auto& saved : {between, after}) {
+        config.saved = saved;
+        EXPECT_NO_THROW(Start());
+    }
+}
+
+// The system gives no random bytes while this lives.
+struct NoRandomBytes {
+    NoRandomBytes() {
+        Detail::SetSessionRandomForTests([](std::span<std::uint8_t>) { return false; });
+    }
+    ~NoRandomBytes() {
+        Detail::SetSessionRandomForTests(nullptr);
+    }
+};
+
+// Red: the exception left Poll and ended the host with everybody in it.
+TEST_F(SessionJoinTest, ARefusalBeforeEncryptionCostsNoPlace) {
+    spawn_ready = false;
+    Start();
+    auto& client = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return client.join->resume().has_value(); }));
+    ASSERT_FALSE(ResumeOf(client).entered);
+
+    SessionJoinClientConfig settings;
+    settings.fingerprint = kFingerprint;
+    settings.rock_kit = kRockKit;
+    settings.resume = ResumeOf(client);
+    settings.world = config.world;
+    const auto run = [&](bool encrypted) {
+        auto state = std::make_shared<LinkState>();
+        SessionJoinClient join(std::make_shared<LinkEnd>(state, 1), settings, client.Hooks());
+        SessionLink peer(std::make_shared<LinkEnd>(state, 0), SessionProofSide::Host);
+        SessionFrame frame;
+        join.Poll();
+        if (encrypted) {
+            EXPECT_FALSE(peer.TryReceiveFrame(frame));
+            join.Poll();
+            EXPECT_TRUE(peer.TryReceiveFrame(frame));
+        }
+        (void)peer.SendFrame(EncodeSessionJoinRefuse(SessionJoinRefusal::Credential, {}));
+        join.Poll();
+        EXPECT_EQ(join.refusal(), SessionJoinRefusal::Credential);
+        EXPECT_EQ(join.forgotten(), encrypted);
+        EXPECT_EQ(join.resume().has_value(), !encrypted);
+    };
+    run(false);
+    run(true);
+}
+
+TEST_F(SessionJoinTest, AHostWithoutRandomBytesGoesOn) {
+    Start();
+    auto& playing = Join();
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(playing); }));
+
+    auto& opening = Join();
+    opening.join->Poll();
+    {
+        const NoRandomBytes none;
+        EXPECT_NO_THROW(host->Poll());
+    }
+    opening.join->Poll();
+    EXPECT_EQ(opening.join->refusal(), SessionJoinRefusal::Closed);
+
+    // The challenge of a known player needs random bytes, and so does the place of a new one.
+    for (const bool known : {true, false}) {
+        SCOPED_TRACE(known);
+        player_identity = known ? std::optional(Installation(1)) : std::nullopt;
+        auto& asking = Join();
+        Meet({&asking});
+        {
+            const NoRandomBytes none;
+            EXPECT_NO_THROW(host->Poll());
+        }
+        asking.join->Poll();
+        EXPECT_EQ(asking.join->refusal(), SessionJoinRefusal::Busy) << "it can try again";
+    }
+    player_identity.reset();
+    ASSERT_NO_FATAL_FAILURE(Steps(5));
+    EXPECT_TRUE(Active(playing));
+
+    // The same on the side of a returning player, which must not lose its way back.
+    const auto resume = ResumeOf(playing);
+    Break(playing);
+    Client* failed = nullptr;
+    {
+        const NoRandomBytes none;
+        failed = &Return(playing);
+    }
+    EXPECT_EQ(failed->join->refusal(), SessionJoinRefusal::Busy);
+    EXPECT_EQ(ResumeOf(*failed).credential, resume.credential);
+    auto& back = Return(*failed);
+    ASSERT_NO_FATAL_FAILURE(Until([&] { return Active(back); }));
+    EXPECT_EQ(back.player(), playing.player());
+}
+
 TEST_F(SessionJoinTest, SavedPlayersThatCannotBeRightAreRefused) {
     Start();
     EXPECT_TRUE(host->Save().members.empty()) << "nothing can return without a secret";
@@ -1316,6 +1912,9 @@ TEST_F(SessionJoinTest, SavedPlayersThatCannotBeRightAreRefused) {
     for (const auto& saved :
          {SessionSavedMembers{1, {}},
           SessionSavedMembers{5, {{1, 1, false, false, {}}}},
+          SessionSavedMembers{5, {{3, 1, false, false, {}, {}, 0}}},
+          SessionSavedMembers{
+              5, {{3, 1, false, false, {}, {}, std::numeric_limits<std::uint32_t>::max()}}},
           SessionSavedMembers{5, {{5, 1, false, false, {}}}},
           SessionSavedMembers{5, {{3, 1, false, false, {}}, {3, 1, false, false, {}}}},
           SessionSavedMembers{5, {{3, 1, false, false, {}}, {2, 1, false, false, {}}}}}) {
@@ -1337,8 +1936,12 @@ TEST_F(SessionJoinTest, ClientChecksWhatTheHostSends) {
         settings.checkpoint_bytes = 5000;
         client->join = std::make_unique<SessionJoinClient>(
             std::make_shared<LinkEnd>(client->link, 1), settings, client->Hooks());
-        LinkEnd peer(client->link, 0);
+        SessionLink peer(std::make_shared<LinkEnd>(client->link, 0), SessionProofSide::Host);
+        SessionFrame request;
         client->join->Poll();
+        EXPECT_FALSE(peer.TryReceiveFrame(request));
+        client->join->Poll();
+        EXPECT_TRUE(peer.TryReceiveFrame(request));
         talk(peer);
         client->join->Poll();
         return client;
@@ -1346,7 +1949,7 @@ TEST_F(SessionJoinTest, ClientChecksWhatTheHostSends) {
     SessionJoinAccept accept{
         .attempt = 1, .player = 2, .base_tick = 1, .checkpoint_bytes = 5000, .piece_bytes = 10};
     const std::vector<std::uint8_t> ten(10), nine(9);
-    auto client = run([&](LinkEnd& peer) {
+    auto client = run([&](SessionLink& peer) {
         (void)peer.SendFrame(EncodeSessionJoinAccept(accept));
         (void)peer.SendFrame(EncodeSessionJoinPiece(1, 0, ten));
         (void)peer.SendFrame(EncodeSessionJoinPiece(1, 5, ten));
@@ -1354,26 +1957,26 @@ TEST_F(SessionJoinTest, ClientChecksWhatTheHostSends) {
     });
     EXPECT_EQ(client->join->phase(), SessionJoinPhase::Transferring);
     EXPECT_EQ(client->join->staged_bytes(), 10u);
-    client = run([&](LinkEnd& peer) {
+    client = run([&](SessionLink& peer) {
         (void)peer.SendFrame(EncodeSessionJoinAccept(accept));
         (void)peer.SendFrame(EncodeSessionJoinPiece(1, 0, nine));
     });
     EXPECT_EQ(client->join->refusal(), SessionJoinRefusal::Protocol);
     accept.checkpoint_bytes = 10;
-    client = run([&](LinkEnd& peer) {
+    client = run([&](SessionLink& peer) {
         (void)peer.SendFrame(EncodeSessionJoinAccept(accept));
         (void)peer.SendFrame(EncodeSessionJoinPiece(1, 0, ten));
     });
     EXPECT_EQ(client->join->refusal(), SessionJoinRefusal::Protocol) << "wrong digest";
     EXPECT_EQ(client->restores, 0);
     accept.checkpoint_bytes = 5001;
-    client = run([&](LinkEnd& peer) { (void)peer.SendFrame(EncodeSessionJoinAccept(accept)); });
+    client = run([&](SessionLink& peer) { (void)peer.SendFrame(EncodeSessionJoinAccept(accept)); });
     EXPECT_EQ(client->join->refusal(), SessionJoinRefusal::Protocol);
     // Nothing to continue: this client never had a world.
     accept.checkpoint_bytes = accept.piece_bytes = 0;
-    client = run([&](LinkEnd& peer) { (void)peer.SendFrame(EncodeSessionJoinAccept(accept)); });
+    client = run([&](SessionLink& peer) { (void)peer.SendFrame(EncodeSessionJoinAccept(accept)); });
     EXPECT_EQ(client->join->refusal(), SessionJoinRefusal::Protocol);
-    client = run([](LinkEnd& peer) { (void)peer.SendFrame({0x7F, 0, 0}); });
+    client = run([](SessionLink& peer) { (void)peer.SendFrame({0x7F, 0, 0}); });
     EXPECT_EQ(client->join->refusal(), SessionJoinRefusal::Protocol);
 }
 

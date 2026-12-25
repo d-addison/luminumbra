@@ -6,8 +6,10 @@ server**:
 
 - the graphical client cannot join it;
 - the network modes create a new world on every run and cannot reopen one;
-- the TCP transport has no encryption and no password. Run it only on a machine
-  and network you trust, and do not expose its port to the internet.
+- the TCP transport has no encryption and no password. Sessions (`--session`) are
+  encrypted, but have no password either: anybody who reaches the port can join,
+  and players cannot check who the host is. Run it only on a machine and network
+  you trust, and do not expose its port to the internet.
 
 ## Common options
 

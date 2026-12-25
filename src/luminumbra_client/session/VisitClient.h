@@ -6,16 +6,19 @@
 
 #include "VisitScreen.h"
 
+#include "app/ItemStandIns.h"
 #include "app/PlayerStandIns.h"
 #include "luminumbra_common/world/SessionAction.h"
 
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace Luminumbra {
 namespace Client {
@@ -30,7 +33,8 @@ struct DiscoveryIdentity;
 } // namespace Net
 namespace world {
 class GameSession;
-}
+enum class HearthAction : std::uint8_t;
+} // namespace world
 } // namespace Luminumbra
 
 namespace Luminumbra::Client {
@@ -38,7 +42,7 @@ namespace Luminumbra::Client {
 struct VisitClientConfig {
     std::string root_path; // with a trailing separator
     std::string packages_path;
-    // Holds hosted worlds and the credentials of this player.
+    // Holds hosted worlds and the key of this player.
     std::filesystem::path directory;
     // The save root of the player's single-player worlds. They are only read.
     std::filesystem::path own_directory;
@@ -82,6 +86,8 @@ public:
 
     // Asks the host to change the world in front of the eye. `species` is for planting. False
     // when there is nothing to ask for or enough requests wait.
+    // Asks the host to tend a fire of the visited world.
+    bool TendFire(std::uint32_t fire, const Vec3& at, world::HearthAction action);
     bool Act(world::SessionActionKind kind,
              const Vec3& eye,
              const Vec3& front,
@@ -93,6 +99,12 @@ public:
         std::string text; // for the player, or empty
     };
     [[nodiscard]] std::optional<Answer> TakeAnswer();
+    // What the other players did, once, and where throws came down. Their figures move an arm.
+    [[nodiscard]] std::vector<world::SessionDeed> TakeDeeds();
+    // Where the hands of the player who did it are. Nothing without that player's body.
+    [[nodiscard]] std::optional<Vec3> HandsAt(const world::SessionDeed& deed) const;
+    // Draws the items near the eye. Once per frame, after the ticks.
+    void ShowItems(entt::registry& scene, const Vec3& eye, float seconds);
     // What the player carries. Null before its first action.
     [[nodiscard]] const world::SessionHands* hands() const;
 
@@ -104,6 +116,7 @@ public:
 
     VisitScreen screen = VisitScreen::None;
     App::PlayerStandIns others;
+    App::ItemStandIns items;
 
 private:
     struct State;

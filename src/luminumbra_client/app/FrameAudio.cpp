@@ -7,6 +7,7 @@
 #include "audio/IAudioManager.h"
 #include "audio/WorldSounds.h"
 #include "core/Log.h"
+#include "game/AntColony.h"
 #include "luminumbra_common/body/BodySoundEvents.h"
 #include "luminumbra_common/components/CombustionComponents.h"
 #include "luminumbra_common/components/CoreComponents.h"
@@ -295,13 +296,17 @@ std::vector<Audio::FireSource> FiresNear(const entt::registry& registry,
 }
 
 // The forager nests near the listener and the food brought to each so far.
-std::vector<Audio::NestHeard> NestsNear(world::GameSession& session, const glm::vec3& listener) {
+std::vector<Audio::NestHeard> NestsNear(world::GameSession& session,
+                                        const entt::registry& registry,
+                                        const AntGround& ground,
+                                        const glm::vec3& listener) {
     std::map<std::pair<std::int32_t, std::int32_t>, Audio::NestHeard> nests;
-    const auto view = session.GetRegistry().view<const Components::ForagerComponent>();
+    const auto view = registry.view<const Components::ForagerComponent>();
     for (const auto entity : view) {
         const auto& forager = view.get<const Components::ForagerComponent>(entity);
-        const float x = session.ScentCellToWorldX(forager.home_x);
-        const float z = session.ScentCellToWorldZ(forager.home_z);
+        const auto home = ground.World(forager.home_x, forager.home_z);
+        const float x = home.x;
+        const float z = home.y;
         if (glm::distance(glm::vec2(x, z), glm::vec2(listener.x, listener.z)) >
             Audio::ColonySounds::kRangeM)
             continue;
@@ -512,8 +517,15 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
             };
             for (const auto& sound : animals.sounds)
                 play(sound);
-            for (const auto& sound :
-                 audio.world.colonies.Frame(NestsNear(*gameSession, pc), deltaTime))
+            const auto& visited = app.hud.game->visitedAnts;
+            const auto nests =
+                visited.settled()
+                    ? NestsNear(*gameSession, visited.registry(), visited.ground(), pc)
+                    : NestsNear(*gameSession,
+                                gameSession->GetRegistry(),
+                                Luminumbra::Client::AntGroundOf(*gameSession),
+                                pc);
+            for (const auto& sound : audio.world.colonies.Frame(nests, deltaTime))
                 play(sound);
         }
         // Day/night: a soft cue as the sun crosses the horizon — brightening at dawn, settling

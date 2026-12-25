@@ -5,6 +5,7 @@
 #include "HearthSounds.h"
 #include "HearthUse.h"
 #include "WildfireLook.h"
+#include "game/AntColony.h"
 #include "luminumbra_common/ai/CreatureSpeciesRegistry.h"
 #include "luminumbra_common/foliage/SpeciesRegistry.h"
 #include "luminumbra_common/systems/FarmingSystem.h"
@@ -92,6 +93,8 @@ struct HudGameState {
     // The use keys and prompt of the hearth in reach. The prompt is written once per frame
     // of play and shown once, so it clears itself.
     HearthUse hearthUse;
+    // Settled only in a visited world, whose simulation has no ants.
+    VisitedAnts visitedAnts;
     std::string usePrompt;
     std::string usePromptShown;
 };

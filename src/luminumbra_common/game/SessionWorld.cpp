@@ -3,6 +3,7 @@
 #include "../ai/BodyWish.h"
 #include "../core/IntegerPrimitives.h"
 #include "../core/Log.h"
+#include "../net/SessionProof.h"
 #include "../persistence/WorldPersistenceRoundtrip.h"
 #include "../persistence/WorldSaveService.h"
 #include "../systems/PhysicsSystem.h"
@@ -233,6 +234,7 @@ bool SessionPlayers::Change(GameSession& session,
 bool SessionPlayers::Apply(GameSession& session,
                            std::vector<World::PlayerAvatar>& avatars,
                            const Net::SessionTickRecord& record) {
+    m_actions.Begin();
     if (record.tick != session.GetSimulationTickCount() + 1 ||
         (!record.events.empty() && !Change(session, avatars, record)))
         return false;
@@ -268,6 +270,7 @@ bool SessionPlayers::Apply(GameSession& session,
         }
         (void)AdmitSessionInput(session, entry->body, record.tick, bytes);
     }
+    m_actions.Step(session, record.tick);
     return true;
 }
 
@@ -374,7 +377,9 @@ WorldSessionHost::WorldSessionHost(GameSession& session,
                       m_taken.push_back(spawn.anchor);
                       bytes = World::EncodeSessionSpawn(spawn);
                       return true;
-                  }}) {}
+                  }}) {
+    const Net::SecretWiper wiper(secret);
+}
 
 void WorldSessionHost::Move(std::size_t avatar, float x, float z) {
     if (!m_players.roster().Find(avatar + 1))
