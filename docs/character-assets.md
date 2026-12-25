@@ -340,3 +340,37 @@ stand-ins and the own view has no body.
   the full detail first. `hand` is the kit socket that carries the held item.
 - The manifest of an installed pack is its own digest; the files it lists are
   still checked. A pack that cannot be used is reported at start and skipped.
+
+## Animal models installed on a machine
+
+Every species is drawn with a shared model, reshaped and tinted by its row in
+`data/common/creatures/presentation.json`. A species can also have a model of its
+own. Its row gets an `own` entry that names the files, and the files are installed
+below `game-assets/creatures/<species>/`. Nothing is committed and nothing is needed:
+a species whose files are not all there keeps the shared model with its build, and
+so does one whose files cannot be loaded (that is reported at start).
+
+```json
+"own": {
+  "mesh": "cairnpicker.lmesh", "idle_clip": "cairnpicker.idle.lanim",
+  "walk_clip": "cairnpicker.walk.lanim", "albedo": "cairnpicker_albedo.ltex",
+  "normal": "cairnpicker_normal.ltex", "gait": "cairnpicker.gait.json",
+  "clips": { "unfold": "cairnpicker.unfold.lanim", "take_off": "cairnpicker.take_off.lanim",
+             "fly": "cairnpicker.fly.lanim", "glide": "cairnpicker.glide.lanim",
+             "land": "cairnpicker.land.lanim", "fold": "cairnpicker.fold.lanim" },
+  "scale": [1, 1, 1]
+}
+```
+
+- Names are plain file names inside that folder. `scale` is the model's own size
+  (default 1) and `tint` multiplies its texture (default 1, so no tint);
+  `joints` and the row's `scale` and `tint` belong to the shared model and do not
+  apply. `gait_speed` defaults to the row's. Textures are 256 x 256 `.ltex`. The `gait`
+  file names the species under `species`, as in a delivery.
+- The row stays in the table, so a species is still named there and registered in
+  `data/common/creatures/species/`.
+- A flyer follows the simulation's flight mode: `unfold` then `take_off` while taking
+  off, `fly` while flying, `glide` while circling, `land` while landing, and `fold`
+  after it lands. Each is optional and falls back to a neighbour (unfold to take_off,
+  take_off to fly, glide to fly, land to glide, fold to the ground clips). A species
+  with none of them draws its idle and walk clips in the air, as before.
