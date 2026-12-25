@@ -19,6 +19,16 @@ SweepFault Reserve(const CandidateSet& scene, const SweepShapeSet& shapes, HeldW
     return work.Charge(shapes.count, scene.count);
 }
 
+// Ground is a mesh, so an item that lies on it also touches the faces beside the one below it.
+bool SameSurface(const SweepTarget& a, const SweepTarget& b) {
+    if (a.kind != b.kind || a.body != b.body || a.geometry.kind != b.geometry.kind)
+        return false;
+    return a.geometry.kind == GeometryKind::TerrainFace ||
+           (a.geometry.primary == b.geometry.primary &&
+            a.geometry.subshape == b.geometry.subshape &&
+            a.geometry.generation == b.geometry.generation);
+}
+
 SweepFault CheckPose(const SweepShapeSet& shapes,
                      const CandidateSet& scene,
                      WorkBudget& budget,
@@ -35,9 +45,10 @@ SweepFault CheckPose(const SweepShapeSet& shapes,
         const auto gap = Separation(shapes, path.pose, {&obstacle, 1}, at, fault);
         if (fault != SweepFault::None)
             return fault;
-        // Only the selected support may touch. Separation includes the
+        // Only the surface below may touch. Separation includes the
         // narrow phase's conservative distance slack.
-        const auto minimum = support && obstacle.target == *support ? -kDistanceSlackMm : 0;
+        const auto minimum =
+            support && SameSurface(obstacle.target, *support) ? -kDistanceSlackMm : 0;
         if (gap < minimum)
             path.obstruction = UINT16_MAX;
     }
@@ -51,19 +62,15 @@ SweepFault Cast(const SweepShapeSet& shapes,
                 HeldWork& work,
                 HeldPath& path,
                 std::uint32_t interval = 0,
-                std::uint32_t intervals = 1,
-                const SweepTarget* support = nullptr) {
+                std::uint32_t intervals = 1) {
     if (auto f = Reserve(scene, shapes, work); f != SweepFault::None)
         return f;
     CastResult cast;
     if (auto f = RelativeCast(shapes, motion, scene.view(), budget, cast); f != SweepFault::None)
         return f;
-    for (const auto& hit : cast.hits) {
-        if (support && hit.target == *support && Walkable(hit.normal))
-            continue;
-        const auto elapsed = (interval * kToiOne + hit.toi) / intervals;
+    if (cast.hit()) {
+        const auto elapsed = (interval * kToiOne + cast.toi()) / intervals;
         path.obstruction = static_cast<std::uint16_t>(std::min(kToiOne - elapsed, kToiOne - 1));
-        break;
     }
     return SweepFault::None;
 }
@@ -177,9 +184,22 @@ SweepFault PlaceHeld(const GripBinding& grip,
     motion.start = path.pose;
     motion.window_begin = kToiOne;
     motion.delta_mm[1] = static_cast<std::int32_t>(support.y_mm - bottom);
-    if (auto f = Cast(shapes, motion, scene, budget, work, path, 0, 1, &support.target);
-        f != SweepFault::None || !path.clear())
+    if (auto f = Reserve(scene, shapes, work); f != SweepFault::None)
         return f;
+    CastResult cast;
+    if (auto f = RelativeCast(shapes, motion, scene.view(), budget, cast); f != SweepFault::None)
+        return f;
+    // On a slope or a fold the item comes to rest before its lowest point is down.
+    if (cast.hit()) {
+        const auto& first = cast.hits.front();
+        if (!SameSurface(first.target, support.target) || !Walkable(first.normal)) {
+            path.obstruction =
+                static_cast<std::uint16_t>(std::min(kToiOne - first.toi, kToiOne - 1));
+            return SweepFault::None;
+        }
+        motion.delta_mm[1] = static_cast<std::int32_t>(std::int64_t{motion.delta_mm[1]} *
+                                                       first.toi / std::int64_t{kToiOne});
+    }
     path.pose.position_mm[1] += motion.delta_mm[1];
     path.velocity_mm_s = {};
     return CheckPose(shapes, scene, budget, work, path, &support.target);

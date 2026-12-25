@@ -128,10 +128,19 @@ protected:
         EXPECT_TRUE(Hands(1).object.valid());
         return id;
     }
+    // What a client sends in each tick while its player only holds keys down. Without input for
+    // some ticks the session lets go of every held key.
+    SessionInput Holding(std::uint64_t player) const {
+        const auto poll = SessionWalkInput(State(player), 0.0f, 0.0f);
+        body::BodyIntentV1 command;
+        EXPECT_EQ(luminumbra::ai::SealLocalInput(Profile(), State(player), poll, command),
+                  luminumbra::ai::WishStatus::Ready);
+        return {player, EncodeSessionIntents({&command, 1})};
+    }
     // The first hit within the time of one swing.
-    std::optional<body::BodyImpact> Hit() {
+    std::optional<body::BodyImpact> Hit(std::uint64_t holding = 0) {
         for (int i = 0; i < 40; ++i) {
-            if (!Tick())
+            if (!(holding ? Tick({}, {Holding(holding)}) : Tick()))
                 return std::nullopt;
             if (!session->BodyCombat().impacts.empty())
                 return session->BodyCombat().impacts.front();
@@ -295,10 +304,11 @@ TEST_F(LiveCombatTest, AnEarlyGuardBlocks) {
         ASSERT_TRUE(Tick({}, {{2, EncodeSessionIntents({&command, 1})}}));
     }
     ASSERT_TRUE(Tick({}, {{2, Input(2, Verb(body::verbs::kGuard))}}));
-    ASSERT_TRUE(Wait(10));
+    for (int i = 0; i < 10; ++i)
+        ASSERT_TRUE(Tick({}, {Holding(2)}));
     ASSERT_NE(Melee(2).guard, 0u);
-    ASSERT_TRUE(Tick({}, {{1, Input(1, Verb(body::verbs::kMelee, 1))}}));
-    const auto hit = Hit();
+    ASSERT_TRUE(Tick({}, {{1, Input(1, Verb(body::verbs::kMelee, 1))}, Holding(2)}));
+    const auto hit = Hit(2);
     if (!hit)
         FAIL() << "nobody was hit";
     EXPECT_EQ(hit->defense, body::Defense::Block);
