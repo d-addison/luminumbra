@@ -71,10 +71,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 4006,
+      "bytes": 3983,
       "license": "MIT",
       "path": "data/common/biomes.json",
-      "sha256": "833ad54158718956b5d0f92b4ec3bcc4dd3a3f3099b3f244dc6f8ebde177f56b",
+      "sha256": "3e679f3c95fa2e164c8c74769099c8bf8908640c0861943ee1e83733501780a3",
       "source": "Luminumbra first-party runtime data"
     },
     {
