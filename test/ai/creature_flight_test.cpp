@@ -227,9 +227,10 @@ TEST(CreatureFlight, CirclingKeepsItsRadiusAltitudeSpeedAndTurnLimits) {
     const auto e = SpawnAirborne(
         r, w, 0.0f, 0.0f, w.params.cruise_agl_m, Mode::Circling, CreatureAction::Wander);
     auto& flight = r.get<Comp::CreatureFlightComponent>(e);
-    flight.circle_dir = -1;
+    flight.circle_dir = 1;
     flight.anchor_x = 0.0f;
-    flight.anchor_z = w.params.circle_radius_m; // the centre lies to its left (+z side)
+    flight.anchor_z =
+        w.params.circle_radius_m; // the centre lies on the +z side of a heading toward +x
     flight.mode = Mode::Circling;
     const float max_turn = w.params.turn_rate_deg_s * 0.017453292f * kDt;
     float hx = flight.heading_x;

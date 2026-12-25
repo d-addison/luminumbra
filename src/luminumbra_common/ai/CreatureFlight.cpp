@@ -31,7 +31,9 @@ constexpr float kLandActivity = 0.3f;      // below this a calm flyer comes down
 constexpr float kTouchdownM = 0.05f;
 constexpr float kSnapLandingM = 3.0f; // this near the site a landing flyer turns freely
 constexpr float kTakeoffDoneFraction = 0.9f;
-constexpr float kSlowFraction = 0.5f; // speed while the terrain ahead is too steep to climb in time
+constexpr float kMinSlowFraction = 0.2f; // least speed kept while the ground ahead rises fast
+constexpr float kClimbMargin = 0.8f;     // share of the climb rate counted on to clear a rise
+constexpr int kLookSamples = 6;
 
 // Bearings tried around the heading when looking for a landing site: ahead first.
 struct Bearing {
@@ -357,10 +359,16 @@ bool StepAirborne(Flyer& a, entt::entity entity, const Move& move) {
     const float here = a.t.Surface(position.x, position.z);
     const float reach = std::max(speed, p.cruise_speed_mps * 0.5f) * p.lookahead_s;
     float ahead = here;
-    for (int k = 1; k <= 3; ++k) {
-        const float along = reach * static_cast<float>(k) / 3.0f;
-        ahead = std::max(
-            ahead, a.t.Surface(position.x + f.heading_x * along, position.z + f.heading_z * along));
+    float limit = speed;
+    for (int k = 1; k <= kLookSamples; ++k) {
+        const float along = reach * static_cast<float>(k) / static_cast<float>(kLookSamples);
+        const float surface_ahead =
+            a.t.Surface(position.x + f.heading_x * along, position.z + f.heading_z * along);
+        const float rise = surface_ahead + p.min_clearance_m - position.y;
+        ahead = std::max(ahead, surface_ahead);
+        // Slow down so the climb rate can lift the flyer over this point before it arrives.
+        if (rise > 0.0f)
+            limit = std::min(limit, along * p.climb_rate_mps * kClimbMargin / rise);
     }
     const bool final_approach = sited && site_distance <= reach;
     float target_agl = p.cruise_agl_m;
@@ -371,8 +379,7 @@ bool StepAirborne(Flyer& a, entt::entity entity, const Move& move) {
     float target_y = here + target_agl;
     if (!final_approach) {
         target_y = std::max(target_y, ahead + p.min_clearance_m);
-        if (ahead + p.min_clearance_m - position.y > p.climb_rate_mps * p.lookahead_s)
-            speed *= kSlowFraction;
+        speed = std::max(limit, speed * kMinSlowFraction);
     }
     target_y = std::min(target_y, here + p.max_agl_m);
     const float dy =
