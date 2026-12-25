@@ -244,10 +244,11 @@ struct Actor {
     Result Equip() const {
         if (action.subject >= player.items.size())
             return Result::Unsupported;
-        if (!player.items[action.subject])
+        const auto& item = player.items[action.subject];
+        if (!item)
             return Result::NothingHeld;
         player.in_hand = static_cast<std::uint8_t>(action.subject);
-        Handled(*player.items[player.in_hand]);
+        Handled(*item);
         return Result::Done;
     }
 

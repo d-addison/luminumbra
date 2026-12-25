@@ -221,12 +221,13 @@ void GameSession::ApplyCombat(const luminumbra::game::CombatReport& report, std:
     for (const auto& take : report.taken) {
         const auto* participant = FindBodyParticipant(take.owner);
         const auto object = TakeGroundObject(take.object);
-        if (!participant || !participant->biped || !participant->biped->arms || !object) {
+        const auto* biped = participant && participant->biped ? &*participant->biped : nullptr;
+        if (!biped || !biped->arms || !object) {
             LUMINUMBRA_CORE_ERROR("The item {} left the world before it was taken.", take.object);
             continue;
         }
         m_bodyCustody.push_back(
-            {luminumbra::game::HeldItem(*participant->biped->arms, *object, take.owner), object});
+            {luminumbra::game::HeldItem(*biped->arms, *object, take.owner), object});
     }
     const auto held = [&](const body::BodyKey& key) {
         return std::ranges::find_if(m_bodyCustody,
