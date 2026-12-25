@@ -546,39 +546,34 @@ void StampPiece(const StructurePiece& piece,
 
 } // namespace
 
-std::vector<StructureVoxel> AssembleStructure(const StructureTemplatePool& pool,
-                                              const StructureSite& site,
-                                              const std::set<std::string>* allowed) {
-    std::vector<StructureVoxel> voxels;
+std::vector<PlacedStructurePiece> AssembleStructurePieces(const StructureTemplatePool& pool,
+                                                          const StructureSite& site,
+                                                          const std::set<std::string>* allowed) {
     if (!ValidPool(pool))
-        return voxels;
+        return {};
     std::size_t template_voxels = 0;
     std::array<const StructurePiece*, kMaxStructurePieces> choices{};
     int choice_count = 0;
     for (const auto& piece : pool.pieces) {
         if (!CountPiece(piece, IVec3(0), template_voxels)) {
-            return voxels;
+            return {};
         }
         if (!allowed || allowed->contains(piece.name)) {
             choices[static_cast<std::size_t>(choice_count++)] = &piece;
         }
     }
     if (choice_count == 0) {
-        return voxels;
+        return {};
     }
     SplitMix64 rng(site.site_seed);
     const auto draw = [&]() -> const StructurePiece& {
         return *choices[static_cast<std::size_t>(rng.next_int(choice_count))];
     };
     const StructurePiece& root = draw();
-    struct Placement {
-        const StructurePiece* piece = nullptr;
-        IVec3 offset{0};
-    };
     // One root plus at most 32 socket attachments. No recursive expansion.
-    std::array<Placement, kMaxStructureSockets + 1> placements{};
-    placements[0] = {&root, site.origin};
-    std::size_t count = 1;
+    std::vector<PlacedStructurePiece> placements;
+    placements.reserve(root.sockets.size() + 1);
+    placements.push_back({&root, site.origin});
     for (const auto& socket : root.sockets) {
         const auto& candidate = draw();
         if (candidate.sockets.empty())
@@ -588,19 +583,30 @@ std::vector<StructureVoxel> AssembleStructure(const StructureTemplatePool& pool,
             const auto value = static_cast<std::int64_t>(site.origin[axis]) +
                                socket.position[axis] - candidate.sockets.front().position[axis];
             if (!Coordinate(value))
-                return voxels;
+                return {};
             offset[axis] = static_cast<int>(value);
         }
-        placements[count++] = {&candidate, offset};
+        placements.push_back({&candidate, offset});
     }
     std::size_t total = 0;
-    for (std::size_t i = 0; i < count; ++i)
-        if (!CountPiece(*placements[i].piece, placements[i].offset, total))
-            return voxels;
+    for (const auto& placed : placements)
+        if (!CountPiece(*placed.piece, placed.origin, total))
+            return {};
+    return placements;
+}
+
+std::vector<StructureVoxel> AssembleStructure(const StructureTemplatePool& pool,
+                                              const StructureSite& site,
+                                              const std::set<std::string>* allowed) {
+    const auto placements = AssembleStructurePieces(pool, site, allowed);
+    std::size_t total = 0;
+    for (const auto& placed : placements)
+        CountPiece(*placed.piece, placed.origin, total);
+    std::vector<StructureVoxel> voxels;
     // Exactly the checked output size; no vector growth beyond the 262144-voxel bound.
     voxels.reserve(total);
-    for (std::size_t i = 0; i < count; ++i)
-        StampPiece(*placements[i].piece, placements[i].offset, voxels);
+    for (const auto& placed : placements)
+        StampPiece(*placed.piece, placed.origin, voxels);
     return voxels;
 }
 

@@ -31,6 +31,8 @@ struct StaticMesh {
     // Baked wear texel per vertex (convex, concave, cavity, relief); empty when the
     // compiled mesh carries no wear channel.
     std::vector<std::array<std::uint8_t, 4>> wear;
+    // Normalized trunk, branch, flutter and phase per vertex, as in canopies. Empty stands still.
+    std::vector<std::array<std::uint8_t, 4>> wind;
 };
 enum class StaticEncoding {
     Linear,
@@ -102,6 +104,16 @@ enum class StaticFinishKind {
     Brushed,
     Subsurface
 };
+// Close-up relief authored on the material. Unset lets the renderer guess from
+// the id and log that it did, for content older than the field.
+enum class StaticGrain {
+    Unset,
+    None,
+    Cloth,
+    Wood,
+    Leather,
+    Stone
+};
 struct StaticFinish {
     StaticFinishKind kind = StaticFinishKind::Legacy;
     double dielectric_f0 = .04;
@@ -153,6 +165,7 @@ struct StaticMaterial {
     double glow_intensity = 1, glow_pulse = 1, glow_response = 0;
     double landmark_radius = 0;
     std::string landmark_hum;
+    StaticGrain grain = StaticGrain::Unset;
 };
 
 // Immutable validated generation, loaded by the real pinned PrefabAsset reader.
@@ -191,6 +204,7 @@ struct StaticDraw {
     PropVariation variation{};
     Props::StoryPlacement story{};
     double story_origin_y = 0; // Shared across all nodes of the placement.
+    PropSurfaceState surface{};
     bool hero_held = false;
     std::uint8_t lod_level = 0;
     bool merged_proxy = false; // One replacement instance, even when reusing a member key.

@@ -46,13 +46,13 @@ widgets draw independently and never take focus.
 
 Effect bindings belong to their module rows: `shader.reload`, `render.debug-cycle`,
 `render.wireframe-toggle`, `time.slower`, `time.faster` and `time.reset`. Showing or
-hiding their panels does not perform these actions. Photo mode owns `[` and `]`
-for aperture; developer time shortcuts are suppressed there.
+hiding their panels does not perform these actions. In the free camera only
+`time.reset` works; the slower and faster shortcuts are suppressed there.
 
 These are defaults. Module rows, **Actions and resolved bindings**, generated Help,
 `bindings` and the ordinary Settings shortcut list report the actual bindings, including
-changes and conflicts. Help also includes gameplay bindings and loading, photo,
-objectives and farming presentation controls. Availability snapshots refresh on
+changes and conflicts. Help also includes gameplay bindings and loading and
+farming presentation controls. Availability snapshots refresh on
 opening the hub and world/menu transitions; **Refresh services** updates them
 explicitly without polling hidden services every frame.
 
@@ -82,8 +82,8 @@ live-world regeneration console command.
 
 The RmlUi debugger retains its own rendering. Close the hub and other developer
 panels to interact with that inspector; its adapter still participates in
-visibility, persistence and Escape ordering. Loading UI, photo presentation, the
-creature journal, objectives and ordinary farming UI follow their existing
+visibility, persistence and Escape ordering. Loading UI, the free camera and
+ordinary farming UI follow their existing
 lifecycle or gameplay rules rather than developer preferences.
 
 ## Commands
@@ -103,8 +103,10 @@ containing spaces. There is no scripting language or arbitrary simulation setter
 | `render wireframe <bool>`, `render wireframe-toggle` | Set or toggle the rendering effect |
 | `render lod-crossfade-all <bool>` | Extend temporal LOD fades to all mesh levels |
 | `time scale <value>`, `time slower/faster/reset` | Explicit runtime time control |
+| `player noclip` | Toggle free flight in the loaded world (no key or gamepad button toggles it) |
 | `settings save`, `settings defaults developer` | Retry saving or reset developer preferences only |
 | `log clear`, `log level <level>` | Clear or filter the console display |
+| `capture bundle [mode]` | Queue a local snapshot of the next ordinary play frame |
 
 With `render.taau` enabled, hero props and trees switching to or from impostors
 share pixel coverage between two levels for up to seven frames. Shadows use a
@@ -139,6 +141,51 @@ The session log ring keeps the newest 2,048 records within a 512 KiB message
 budget. Each record holds severity, timestamp, sequence, a truncation flag and
 up to 8 KiB of text. Filtering affects only the display. Clearing releases
 message storage and preserves the sequence, eviction and truncation counters.
+
+### Local inspection captures
+
+Run `capture bundle` during ordinary play. The console reports the result and local
+directory under `captures/` beside the user settings. A queued request covers one frame.
+The default mode, `public`, includes engine version and revision, rendering configuration,
+camera lens, GL adapter identity, metric samples and log metadata. Log messages, camera
+pose and module state stay out of this bundle. Nothing is uploaded.
+
+Use `capture bundle private` for log text, camera pose and module contributions.
+Use `capture bundle private-renderdoc` to also capture GPU resources. Both modes
+can include sensitive data. The client brackets rendering only when the RenderDoc
+in-app API is already present and idle. A missing SDK or missing new capture leaves
+RenderDoc unavailable in the manifest. An SDK file can exceed the storage limit
+during recording. The client rejects oversized bundles after the SDK closes its file.
+
+The published limit is 256 MiB per directory including `manifest.json`. The manifest
+lists byte counts and SHA-256 digests for `metrics.json`, `logs.json` and any
+`modules.json` or `frame.rdc`. Use `LocalCapture::Verify` to check the files against
+the local manifest. This checks accidental corruption and missing or extra files.
+It provides no authentication against someone rewriting both manifest and artifacts.
+
+The GPU panel shows completed timestamp pairs from the rendering context. Age counts
+rendered frames. A pending, invalid or stale
+pass withholds the sum. A pass the frame did not record shows unavailable and is left out. CPU
+counters without a producer frame show unknown age. NVML benchmark data requires
+one NVIDIA board matching the GL renderer and successful power and clock reads.
+
+### Module lifecycle
+
+On the host thread, use `console.Inspectors().RegisterForModule` and
+`console.Widgets().RegisterForModule` with the host-assigned module ID. Register
+widgets before console initialization seals the bindings. IDs use up to 80 ASCII
+letters, digits, underscores, dots, hyphens or colons. Each module can own two of
+eight inspector panels and eight of 64 widgets. Each panel holds up to eight metrics.
+Publish completed samples on the owner thread. Draw from the value returned by
+`Read` using the same frame clock as the producer.
+
+Use `console.PublishCaptureContext(module, text)` to replace a private snapshot
+with up to 64 KiB of UTF-8 text per module for up to eight modules. The console
+copies the text immediately. In the module shutdown hook call
+`console.UnloadModule(module)` between frames before releasing callback state.
+A refusal during drawing means the host must keep the module alive and retry
+after the draw. Unload invalidates handles, closes visible widgets, removes their
+bindings and clears private context. Copied snapshots remain readable.
 
 ### Command hosts
 
@@ -191,7 +238,7 @@ Application-owned callbacks feed each UI backend once. Binding capture comes
 first: Escape cancels and modifier-only presses keep waiting. The console toggle
 remains usable during developer interaction; Escape closes the most recently
 focused developer interaction before gameplay pause. Developer interaction blocks
-movement, farming, terraforming, photo actions, mouse-look and gameplay scroll.
+movement, farming, terraforming, the free camera, mouse-look and gameplay scroll.
 Focused RmlUi controls retain ownership when developer interaction closes, and
 printable console bindings do not steal text-input characters. Resolved developer
 actions and panel bindings, including bindings on non-function keys, remain usable

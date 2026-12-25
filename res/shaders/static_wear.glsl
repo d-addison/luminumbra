@@ -72,3 +72,32 @@ void applyMacroTint(vec3 worldPos, inout vec3 albedo) {
         albedo *= max(vec3(0.0), 1.0 + u_wearLayer.w * vec3(s + h, s, s - h));
     }
 }
+
+// Close-up relief: weave, wood grain, hide or stone pores. Layer, repeats per
+// UV unit, normal scale and roughness scale, then mip bias, depth in tile UV,
+// parallax steps and fade. A negative layer is off. docs/prop-kit-contract.md
+// holds the model and SurfaceDetail.h fills both vectors.
+layout(binding = 15) uniform sampler2DArray u_grain;
+uniform vec4 u_grainDetail = vec4(-1.0, 0.0, 0.0, 0.0);
+uniform vec4 u_grainRelief = vec4(0.0);
+
+void applyGrain(sampler2DArray tiles, vec4 grain, vec4 relief, vec2 uvMetres, vec3 tangentView,
+                inout vec3 tangentNormal, inout float roughness) {
+    vec2 uv = uvMetres * grain.y;
+    vec2 dx = dFdx(uv) * exp2(relief.x);
+    vec2 dy = dFdy(uv) * exp2(relief.x);
+    if (grain.x < 0.0 || relief.w <= 0.0) return;
+    int steps = clamp(int(relief.z), 0, 24);
+    if (steps > 0 && tangentView.z > 0.0) {
+        vec2 ray = tangentView.xy * (relief.y / max(tangentView.z, 0.2));
+        for (int i = 0; i < steps; ++i) {
+            float h = textureGrad(tiles, vec3(uv, grain.x), dx, dy).a;
+            if (float(i) / float(steps) >= 1.0 - h) break;
+            uv -= ray / float(steps);
+        }
+    }
+    vec3 data = textureGrad(tiles, vec3(uv, grain.x), dx, dy).rgb * 2.0 - 1.0;
+    vec3 mapped = tangentNormal + vec3(data.xy * (grain.z * relief.w), 0.0);
+    if (dot(mapped, mapped) > 0.0) tangentNormal = normalize(mapped);
+    roughness = clamp(roughness + data.z * grain.w * relief.w, 0.0, 1.0);
+}

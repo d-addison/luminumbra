@@ -252,7 +252,7 @@ bool MenuCaptureContentReady(const MenuSceneState& previewState,
                              bool previewActive) {
     const bool content_ready =
         previewState.capture_document_ready &&
-        (!app.menu.menu_backdrop_active || scenic || previewActive) &&
+        (!app.menu.menu_backdrop_active || !app.menu.live_background || scenic || previewActive) &&
         (!expects_preview ||
          (previewActive && worldgenPreview && worldgenPreview->world_ready() &&
           worldgenPreview->candidate_ready() && !worldgenPreview->last_build_failed() &&
@@ -518,8 +518,9 @@ void RenderMenuScreens(ClientAppContext& app,
             }
         }
 
-        const bool scenic = !previewActive && app.menu.menu_backdrop_active && camera &&
-                            gameSession && gameSession->GetWorldSystem();
+        const bool scenic = !previewActive && app.menu.live_background &&
+                            app.menu.menu_backdrop_active && camera && gameSession &&
+                            gameSession->GetWorldSystem();
         bool scene_rendered = false;
         if (scenic || previewActive) {
             const Attribution::PhaseScope scene_phase(Attribution::Phase::MenuScene);

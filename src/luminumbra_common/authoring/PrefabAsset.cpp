@@ -1,8 +1,10 @@
 #include "../core/CaptureContentPaths.h"
 #include "PrefabRuntime.h"
 
+#include "MaterialGrain.h"
 #include "PrefabDigest.h"
 #include "PrefabValidation.h"
+#include "StaticMeshFormat.h"
 #include "WearFinish.h"
 #include "core/FilesystemPath.h"
 
@@ -146,18 +148,24 @@ std::shared_ptr<const PrefabMesh> Mesh(std::vector<std::uint8_t> bytes, const Js
     auto mesh = std::make_shared<PrefabMesh>();
     Reader reader(bytes);
     const auto magic = reader.Unsigned();
-    Require(magic == 0x48534d4c || magic == 0x33534d4c, "Expected static LMSH or LMS3 geometry");
+    Require(magic == 0x48534d4c || magic == 0x33534d4c || magic == kLMeshWindMagic,
+            "Expected static LMSH, LMS3 or LMS5 geometry");
     mesh->has_wear = magic == 0x33534d4c;
+    mesh->has_wind = magic == kLMeshWindMagic;
     mesh->vertex_count = reader.Unsigned();
     mesh->index_count = reader.Unsigned();
     for (int i = 0; i < 3; ++i)
         reader.Float();
     Require(reader.Float() >= 0, "Invalid compiled bounding sphere");
     Require(mesh->vertex_count > 0 && mesh->index_count > 0 && mesh->index_count % 3 == 0 &&
-                bytes.size() == 28ull + (mesh->has_wear ? 36ull : 32ull) * mesh->vertex_count +
-                                    4ull * mesh->index_count,
+                bytes.size() ==
+                    28ull +
+                        (mesh->has_wear || mesh->has_wind ? 36ull : 32ull) * mesh->vertex_count +
+                        4ull * mesh->index_count,
             "Invalid compiled mesh extent");
-    Require(entry.at("format") == (mesh->has_wear ? "LMS3" : "LMSH") &&
+    Require(entry.at("format") == (mesh->has_wear   ? "LMS3"
+                                   : mesh->has_wind ? "LMS5"
+                                                    : "LMSH") &&
                 entry.at("vertices") == mesh->vertex_count &&
                 entry.at("triangles") == mesh->index_count / 3 && entry.at("joints") == 0,
             "Compiled mesh metrics disagree with manifest");
@@ -242,7 +250,8 @@ void Finish(const Json& value, const Json& material) {
     Require(value.is_object() && value.contains("class") && value.at("class").is_string(),
             "Invalid compiled finish");
     const auto kind = value.at("class").get<std::string>();
-    const bool metal = kind == "polished_metal" || kind == "brushed_metal";
+    const bool metal =
+        kind == "polished_metal" || kind == "brushed_metal" || kind == "iridescent_metal";
     Require(material.at("alpha_mode") != "BLEND" &&
                 (kind == "clearcoat" || material.at("metallic") == (metal ? 1 : 0)),
             "Finish and base material disagree");
@@ -260,7 +269,7 @@ void Finish(const Json& value, const Json& material) {
     if (kind == "clearcoat" || kind == "eye") {
         Number(field("clearcoatFactor"), kind == "eye" ? .7 : .1, 1);
         Number(field("clearcoatRoughnessFactor"), .05, kind == "eye" ? .18 : .45);
-    } else if (kind == "pearlescent") {
+    } else if (kind == "pearlescent" || kind == "iridescent_metal") {
         Number(field("iridescenceFactor"), .1, 1);
         Number(field("iridescenceIor"), 1.2, 1.8);
         Number(field("iridescenceThicknessMinimum"), 0, 800);
@@ -308,7 +317,8 @@ Material(const Json& value,
             "textures",
             "normal_scale",
             "occlusion_strength"},
-           {"finish", "emissive_strength", "glass"});
+           {"finish", "emissive_strength", "glass", "grain"});
+    Require(!value.contains("grain") || GrainIndex(value.at("grain")), "Unknown material grain");
     Vector(value.at("base_color"), 4, 0, 1);
     Vector(value.at("emissive"), 3, 0, 1);
     for (const auto key : {"metallic", "roughness", "alpha_cutoff", "occlusion_strength"})

@@ -4,8 +4,10 @@
 #include "../components/CreatureComponents.h"
 #include "../components/SimulationIdentityComponent.h"
 #include "../containers/ContainerPersistence.h"
+#include "../core/ComponentRegistry.h"
 #include "../core/IntegerPrimitives.h"
 #include "../persistence/DestructionPersistence.h"
+#include "../persistence/ExploredAreaPersistence.h"
 #include "../persistence/PlantPersistence.h"
 #include "../persistence/SavedInputLimits.h"
 #include "../persistence/SimulationPendingState.h"
@@ -24,6 +26,7 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <functional>
 #include <map>
 #include <optional>
 #include <set>
@@ -43,6 +46,7 @@ constexpr std::string_view kMagic = "LUMRCP";
 constexpr std::size_t kMaxAnchors = Systems::PhysicsSystem::kSimulationOwnerBudget;
 constexpr std::size_t kMaxObservers = 65536;
 constexpr std::size_t kMaxInputs = 5u * 1024u * 1024u;
+constexpr std::size_t kMaxModules = 64;
 
 void RequireCheckpoint(bool ok, std::string_view message) {
     if (!ok)
@@ -156,11 +160,44 @@ private:
     std::string_view m_remaining;
 };
 
+constexpr std::size_t kMaxListedComponents = 8;
+
+// The lines of ComponentRegistry::Schema by id, such as "version 1, optional". A peer's text
+// ends up in a message, so anything but the exact form is refused.
+std::optional<std::map<std::string, std::string, std::less<>>>
+ReadComponentSchema(std::string_view schema) {
+    std::map<std::string, std::string, std::less<>> result;
+    while (!schema.empty()) {
+        const auto line = schema.substr(0, schema.find('\n'));
+        if (line.size() == schema.size())
+            return std::nullopt;
+        schema.remove_prefix(line.size() + 1);
+        const auto at = line.find('@');
+        const auto space = line.find(' ');
+        if (at == std::string_view::npos || space == std::string_view::npos || space < at)
+            return std::nullopt;
+        const auto id = line.substr(0, at);
+        const auto version = line.substr(at + 1, space - at - 1);
+        const auto need = line.substr(space + 1);
+        if (id.empty() || id.size() > ComponentCodec::kMaxIdBytes || version.empty() ||
+            version.size() > 10 || (need != "required" && need != "optional") ||
+            id.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_.:-") !=
+                std::string_view::npos ||
+            version.find_first_not_of("0123456789") != std::string_view::npos ||
+            result.size() == ComponentRegistry::kMaxComponents)
+            return std::nullopt;
+        if (!result.emplace(id, "version " + std::string(version) + ", " + std::string(need))
+                 .second)
+            return std::nullopt;
+    }
+    return result;
+}
+
 // This ordered inventory is part of the version. Paths are local constants.
 // Empty optional members are framed too, so a failed owner cannot shift slots.
 struct CheckpointMembers {
     std::string metadata, ledger, plants, creatures, ground, fields, energy, pending, containers,
-        traces;
+        traces, explored;
 };
 struct CheckpointMemberSlot {
     const char* path;
@@ -187,7 +224,8 @@ constexpr CheckpointMemberSlot kMembers[] = {
     {Containers::kContainerStatePath,
      &CheckpointMembers::containers,
      Containers::kMaxPersistedBytes},
-    {P::kTraceFieldStatePath, &CheckpointMembers::traces, P::kMaxTraceFieldBytes}};
+    {P::kTraceFieldStatePath, &CheckpointMembers::traces, P::kMaxTraceFieldBytes},
+    {P::kExploredAreaPath, &CheckpointMembers::explored, P::kMaxExploredAreaBytes}};
 
 void CaptureCheckpointEntities(GameSession& host,
                                CheckpointMembers& members,
@@ -377,6 +415,9 @@ struct RuntimeCheckpoint::FrozenRuntime {
     CheckpointChunks chunks;
     std::vector<ChunkID> residents;
     std::map<ChunkID, std::vector<float>> rest_levels;
+    std::vector<std::pair<ModuleSlot, std::string>> modules;
+    // Unset without registered components, which adds no bytes to the transfer.
+    std::optional<std::string> components;
     std::vector<IVec3> cold;
     fs::path directory;
     bool indexed = false;
@@ -414,9 +455,69 @@ std::string RuntimeCheckpoint::Configuration(const GameSession& session) {
                   4);
     config.number(static_cast<std::uint32_t>(session.m_waterSystem->sim_resolution()), 4);
     config.number(session.SimulationHostIntegrationEnabled(), 1);
+    // Only a world with kit rocks adds a value, so every other fingerprint stays the same.
+    if (const auto rocks = session.RockKitDigest(); rocks != 0)
+        config.number(rocks, 8);
     config.number(session.m_authorityProfile.elapsed_consumers, 1);
     config.number(std::bit_cast<std::uint64_t>(session.GetSimulationClock().tick_rate_hz()));
+    // Last, so that a receiver can tell a component difference from any other.
+    if (const auto components = session.RegisteredComponents().Schema(); !components.empty())
+        config.field(components);
     return config.finish();
+}
+
+std::string RuntimeCheckpoint::ConfigurationRefusal(std::string_view theirs,
+                                                    const GameSession& session) {
+    const auto ours = Configuration(session);
+    if (theirs == ours)
+        return {};
+    const std::string generic = "Incompatible checkpoint configuration or content";
+    const auto own_schema = session.RegisteredComponents().Schema();
+    const auto base = ours.size() - (own_schema.empty() ? 0 : 4 + own_schema.size());
+    if (theirs.substr(0, base) != std::string_view(ours).substr(0, base))
+        return generic;
+    // Both sides agree on everything else, so the components are what differs.
+    std::string_view schema;
+    if (theirs.size() > base) {
+        CheckpointReader rest(theirs.substr(base));
+        schema = rest.field(64 * 1024);
+        rest.end();
+    }
+    const auto sent = ReadComponentSchema(schema);
+    const auto own = ReadComponentSchema(own_schema);
+    if (!sent || !own)
+        return generic;
+    std::string text = "Checkpoint components differ:";
+    std::size_t listed = 0;
+    const auto list = [&](std::string_view id, const std::string& reason) {
+        if (++listed <= kMaxListedComponents)
+            text += std::string(listed == 1 ? " " : ", ") + "'" + std::string(id) + "' " + reason;
+    };
+    for (const auto& [id, kind] : *sent) {
+        const auto found = own->find(id);
+        if (found == own->end())
+            list(id, "(" + kind + ") is not registered here");
+        else if (found->second != kind)
+            list(id, "is " + kind + " in the checkpoint and " + found->second + " here");
+    }
+    for (const auto& [id, kind] : *own) {
+        if (!sent->contains(id))
+            list(id, "(" + kind + ") is not in the checkpoint");
+    }
+    if (listed == 0)
+        return generic;
+    if (listed > kMaxListedComponents)
+        text += " and " + std::to_string(listed - kMaxListedComponents) + " more";
+    return text;
+}
+
+std::uint64_t RuntimeCheckpoint::Fingerprint(const GameSession& session) {
+    std::vector<std::string> ignored;
+    std::string text = Configuration(session);
+    for (const auto& slot : Modules(session, ignored))
+        text +=
+            slot.owner + '\n' + std::to_string(slot.codec.version) + '\n' + slot.schedule + '\n';
+    return CheckpointDigest(text);
 }
 
 std::unique_ptr<RuntimeCheckpoint>
@@ -551,6 +652,8 @@ RuntimeCheckpoint::Capture(GameSession& host, RuntimeCheckpointReport& report, L
         members.traces = state.runtime.trace_fields;
         charge(members.traces.size() + state.runtime.trace_fields.size() +
                state.runtime.containers.size());
+        members.explored = P::SerializeExploredAreas(host.m_exploredAreas);
+        charge(members.explored.size());
         for (const auto& slot : kMembers) {
             const auto& member = members.*slot.value;
             RequireCheckpoint(member.size() <= slot.limit && (!slot.mandatory || !member.empty()),
@@ -584,6 +687,23 @@ RuntimeCheckpoint::Capture(GameSession& host, RuntimeCheckpointReport& report, L
         inputs.field(frames.finish());
         state.inputs = inputs.finish();
         charge(state.inputs.size());
+        for (auto& slot : Modules(host, report.not_captured)) {
+            RequireCheckpoint(state.modules.size() < kMaxModules, "Checkpoint module limit");
+            std::string bytes;
+            RequireCheckpoint(slot.codec.capture(slot.codec.state, bytes) &&
+                                  bytes.size() <= slot.codec.max_bytes,
+                              "Checkpoint module capture refused: " + slot.owner);
+            charge(bytes.size());
+            state.modules.emplace_back(std::move(slot), std::move(bytes));
+        }
+        if (const auto& components = host.RegisteredComponents(); !components.empty()) {
+            std::string error;
+            RequireCheckpoint(
+                components.Encode(
+                    host.m_registry, ComponentScope::All, state.components.emplace(), error),
+                "Checkpoint component capture refused: " + error);
+            charge(state.components->size());
+        }
         state.captured_bytes = report.captured_bytes;
         return checkpoint;
     } catch (const std::exception& error) {
@@ -689,6 +809,15 @@ bool RuntimeCheckpoint::Encode(std::string& output,
             for (const auto level : rest)
                 writer.number(std::bit_cast<std::uint32_t>(level), 4);
         }
+        writer.number(state.modules.size(), 4);
+        for (const auto& [slot, value] : state.modules) {
+            writer.field(slot.owner);
+            writer.number(slot.codec.version, 4);
+            writer.field(slot.schedule);
+            writer.field(value);
+        }
+        if (state.components)
+            writer.field(*state.components);
         auto bytes = writer.finish(true);
         check();
         report.authority_hash = hash;
@@ -803,7 +932,6 @@ void RestoreWaterLevels(CheckpointReader& input,
             RequireCheckpoint(std::isfinite(level), "Nonfinite checkpoint water level");
         }
     }
-    input.end();
 }
 } // namespace
 
@@ -843,9 +971,9 @@ RuntimeCheckpoint::Restore(std::string_view bytes,
                           "Unsupported runtime checkpoint version");
         report.tick = input.number();
         const auto config = input.field(64 * 1024);
-        RequireCheckpoint(report.tick <= WorldClock::kTickLimit &&
-                              config == Configuration(*candidate),
-                          "Incompatible checkpoint configuration or content");
+        RequireCheckpoint(report.tick <= WorldClock::kTickLimit, "Invalid checkpoint tick");
+        const auto refusal = ConfigurationRefusal(config, *candidate);
+        RequireCheckpoint(refusal.empty(), refusal);
         const auto hash = input.field(16);
         RequireCheckpoint(hash.size() == 16, "Invalid checkpoint authority hash");
         CheckpointReader inputs(input.field(kMaxInputs));
@@ -915,6 +1043,38 @@ RuntimeCheckpoint::Restore(std::string_view bytes,
                               Boundary(receiver) && Configuration(receiver) == config,
                           "Checkpoint tick or owner mismatch");
         RestoreWaterLevels(input, receiver, report);
+        auto modules = Modules(receiver, report.not_captured);
+        RequireCheckpoint(input.count(kMaxModules) == modules.size(),
+                          "Checkpoint module roster mismatch");
+        for (const auto& slot : modules) {
+            const auto& codec = slot.codec;
+            RequireCheckpoint(input.field(Commands::Registry::MaxModuleName) == slot.owner,
+                              "Checkpoint module roster mismatch");
+            RequireCheckpoint(input.number(4) == codec.version && input.field(64) == slot.schedule,
+                              "Incompatible checkpoint module: " + slot.owner);
+            const auto value = input.field(codec.max_bytes);
+            report.captured_bytes += value.size();
+            std::string checked;
+            RequireCheckpoint(codec.restore(codec.state, value) &&
+                                  codec.capture(codec.state, checked) && checked == value,
+                              "Checkpoint module restore refused: " + slot.owner);
+        }
+        if (const auto& components = receiver.RegisteredComponents(); !components.empty()) {
+            const auto value = input.field(ComponentRegistry::kMaxBytes);
+            report.captured_bytes += value.size();
+            std::vector<ComponentBlock> blocks;
+            std::string error;
+            RequireCheckpoint(DecodeComponentBlocks(value, blocks, error) &&
+                                  components.Admit(blocks, error),
+                              "Checkpoint components refused: " + error);
+            components.Restore(receiver.m_registry, blocks);
+            std::string checked;
+            RequireCheckpoint(
+                components.Encode(receiver.m_registry, ComponentScope::All, checked, error) &&
+                    checked == value,
+                "Checkpoint component restore refused: " + error);
+        }
+        input.end();
         receiver.m_replicatedSimulationAnchors = std::move(anchors);
         receiver.m_pendingLocalSimulationAnchor = local;
         receiver.m_traceMoverPrevious = std::move(observers);
@@ -959,6 +1119,44 @@ RuntimeCheckpoint::Restore(std::string_view bytes,
         report.error = "Unknown checkpoint restore failure";
     }
     return nullptr;
+}
+
+RuntimeCheckpointSource::RuntimeCheckpointSource(GameSession& host, RuntimeCheckpointLimits limits)
+    : m_host(host)
+    , m_limits(limits) {}
+
+RuntimeCheckpointSource::~RuntimeCheckpointSource() = default;
+
+Net::JoinWork RuntimeCheckpointSource::Retry() {
+    if (++m_failures < kTries)
+        return Net::JoinWork::Pending;
+    m_failures = 0;
+    return Net::JoinWork::Failed;
+}
+
+Net::JoinWork RuntimeCheckpointSource::Poll(Net::JoinCheckpoint& output) {
+    if (m_frozen) {
+        if (!m_done.load(std::memory_order_acquire))
+            return Net::JoinWork::Pending;
+        m_worker.join();
+        m_frozen.reset();
+        if (!m_encoded)
+            return Retry();
+        m_failures = 0;
+        output = {m_report.tick, std::make_shared<const std::string>(std::move(m_bytes))};
+        m_bytes = {};
+        return Net::JoinWork::Ready;
+    }
+    m_report = {};
+    m_frozen = RuntimeCheckpoint::Capture(m_host, m_report, m_limits);
+    if (!m_frozen)
+        return Retry();
+    m_done.store(false, std::memory_order_relaxed);
+    m_worker = std::jthread([this](const std::stop_token& stop) {
+        m_encoded = m_frozen->Encode(m_bytes, m_report, stop);
+        m_done.store(true, std::memory_order_release);
+    });
+    return Net::JoinWork::Pending;
 }
 
 } // namespace Luminumbra::world

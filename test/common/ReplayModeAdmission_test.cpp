@@ -13,6 +13,7 @@
 #include "luminumbra_common/replay/ReplayStream.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/systems/WeatherSystem.h"
+#include "luminumbra_server/BalancedBodies.h"
 #include "luminumbra_server/HeavyComparison.h"
 #include "luminumbra_server/modes/ModeHelpers.h"
 #include "luminumbra_server/modes/Modes.h"
@@ -411,11 +412,26 @@ TEST_F(SimulationContentAdmission, DisabledRegionsPreserveHelloAndReplayIdentity
     ASSERT_EQ(RunRecord(options), 0) << logs.str();
     // Two consecutive little-endian length-prefixed identities, with the new-world
     // calendar and the original preset/species hash, even with an authored policy.
-    // Revision 20 cave contacts replaced the revision 19 identity 018fcb6984d41804.
-    const std::string pinned = std::string("\x10\0\0\0", 4) + "c2fa782446b278e3" +
+    // Revision 21 water source cells and player bodies replaced the revision 20 identity
+    // c2fa782446b278e3.
+    const std::string pinned = std::string("\x10\0\0\0", 4) + "c2ca3c23875e0eb2" +
                                std::string("\x10\0\0\0", 4) + "a6863d1779c2f6b9";
     EXPECT_NE(std::string(hello.begin(), hello.end()).find(pinned), std::string::npos);
     EXPECT_NE(ReadReplayModeFile(options.record_path).find(pinned), std::string::npos);
+
+    const auto recorded = replay::ReadReplay(options.record_path);
+    if (!recorded.has_value()) {
+        FAIL() << "the recording cannot be read";
+    }
+    EXPECT_TRUE(ReplayRunnerConfigFrom(options, recorded->header).has_value());
+    auto legacy_player = recorded->header;
+    if (!legacy_player.authority_boot.has_value()) {
+        FAIL() << "the recording has no boot descriptor";
+    }
+    legacy_player.system_config_identity = "c2fa782446b278e3";
+    legacy_player.authority_boot->system_config_identity = "c2fa782446b278e3";
+    legacy_player.authority_boot->authority_rules_revision = 20;
+    EXPECT_FALSE(ReplayRunnerConfigFrom(options, legacy_player).has_value());
 }
 
 using CaptureRefusalCase = std::tuple<std::uint64_t, std::size_t, bool>;
@@ -990,6 +1006,40 @@ TEST_P(ReplayModeWeatherRoundtrip, ScheduledRecordPlaybackRestoresWeatherBeforeB
     ExpectAdmissionRefused("truncated (no valid trailer)");
 }
 
+TEST_F(ReplayModeAdmission, PlaybackNeedsTheRecordedPackages) {
+    const fs::path fixtures = fs::path(LUMINUMBRA_SOURCE_ROOT) / "test/fixtures/script_packages";
+    options.packages_path = fixtures.string();
+    options.ticks = 3;
+    ASSERT_EQ(RunRecord(options), 0) << logs.str();
+    const auto recorded = replay::ReadReplay(options.record_path);
+    ASSERT_TRUE(recorded.has_value());
+    if (!recorded.has_value()) {
+        return;
+    }
+    const auto& header = recorded->header;
+    ASSERT_EQ(header.packages.size(), 2u);
+    EXPECT_EQ(header.packages.front().id, "test.breeze");
+    ASSERT_EQ(RunReplay(options), 0) << logs.str();
+
+    const auto expect_refused = [&](const replay::ReplayHeader& other, const std::string& reason) {
+        EXPECT_FALSE(ReplayRunnerConfigFrom(options, other).has_value());
+        const auto refusal = ReplayPackageRefusal(options, other);
+        EXPECT_NE(refusal.find(reason), std::string::npos) << refusal;
+    };
+    auto changed = header;
+    changed.packages.back().digest ^= 1;
+    expect_refused(changed, "Package 'test.embers' is not the version");
+    changed = header;
+    std::swap(changed.packages.front(), changed.packages.back());
+    expect_refused(changed, "loads in another order");
+    changed.packages.clear();
+    expect_refused(changed, "Package 'test.breeze' is loaded, but the recording was made without");
+
+    options.packages_path.clear();
+    expect_refused(header, "The recording needs package 'test.breeze', which is not loaded");
+    ExpectAdmissionRefused("replay: The recording needs package 'test.breeze'");
+}
+
 INSTANTIATE_TEST_SUITE_P(WeatherBackends, ReplayModeWeatherRoundtrip, testing::Bool());
 
 TEST_F(ReplayModeAdmission, ScheduledRecordWithNonDefaultWorkloadRefusesBeforeBoot) {
@@ -1182,12 +1232,12 @@ TEST_F(ReplayModeAdmission, RegionalCadenceRejectsIncompatibleAuthority) {
         return;
     EXPECT_EQ(replay::kLrec1BootVersion, 5u);
     EXPECT_EQ(recorded->header.version, replay::kLrec1BootVersion);
-    EXPECT_EQ(recorded->header.authority_boot->authority_rules_revision, 25u);
+    EXPECT_EQ(recorded->header.authority_boot->authority_rules_revision, 26u);
     EXPECT_TRUE(ReplayRunnerConfigFrom(options, recorded->header).has_value());
     ASSERT_EQ(RunReplay(options), 0) << logs.str();
     // All historical enabled identities are readable, but cannot select the
     // current authority. A mismatched descriptor alone must also refuse.
-    for (unsigned mutation = 0; mutation < 19; ++mutation) {
+    for (unsigned mutation = 0; mutation < 21; ++mutation) {
         SCOPED_TRACE(mutation);
         auto changed = *recorded;
         if (!changed.header.authority_boot) {
@@ -1271,11 +1321,21 @@ TEST_F(ReplayModeAdmission, RegionalCadenceRejectsIncompatibleAuthority) {
             changed.header.system_config_identity = "20d5aab174fec48e";
             boot.system_config_identity = changed.header.system_config_identity;
             boot.authority_rules_revision = 22;
-        } else {
+        } else if (mutation == 18) {
             // Revision 23 projected roofed floors onto a single heightfield.
             changed.header.system_config_identity = "0a43814eb2168d0b";
             boot.system_config_identity = changed.header.system_config_identity;
             boot.authority_rules_revision = 23;
+        } else if (mutation == 19) {
+            // Revision 24 predates destructible props in authority.
+            changed.header.system_config_identity = "51ac3566060bf9a8";
+            boot.system_config_identity = changed.header.system_config_identity;
+            boot.authority_rules_revision = 24;
+        } else {
+            // Revision 25 moved players through the legacy character path.
+            changed.header.system_config_identity = "8beb22a82a91d65d";
+            boot.system_config_identity = changed.header.system_config_identity;
+            boot.authority_rules_revision = 25;
         }
         EXPECT_FALSE(ReplayRunnerConfigFrom(options, changed.header).has_value());
         if (mutation == 4) {
@@ -1448,6 +1508,30 @@ TEST_F(ReplayModeAdmission, BootDescriptionRefusesEmptySeedAndOutOfRangeRoster) 
     EXPECT_FALSE(fs::exists(root / "worlds/saves"));
 }
 
+// Avatars on a saved headless world are common bodies. Their exact state must
+// survive the save, the load and the resimulation after it.
+TEST_F(ReplayModeAdmission, HeavyAvatarBodiesRoundTripAndContinue) {
+    options.ticks = 45;
+    options.heavy_resim = 30;
+    options.avatars = 3;
+    options.seed = "424242";
+    for (const bool regions : {false, true}) {
+        SCOPED_TRACE(regions);
+        options.systems_config_override = luminumbra::core::SystemConfig::FromJsonString(
+            regions ? R"({"sim":{"active_regions":{"enabled":true}}})"
+                    : R"({"sim":{"active_regions":{"enabled":false}}})");
+        ASSERT_EQ(RunHeavy(options), 0) << logs.str();
+        const auto artifact = Artifact();
+        EXPECT_EQ(artifact.at("roundtrip_match"), true);
+        EXPECT_EQ(artifact.at("resim_match"), true);
+        const auto saved = artifact.at("original_at_save").at("saved_entities");
+        EXPECT_NE(saved, "");
+        EXPECT_EQ(saved, artifact.at("loaded_at_load").at("saved_entities"));
+        EXPECT_EQ(artifact.at("original_final").at("sub_hashes").at("entities"),
+                  artifact.at("loaded_final").at("sub_hashes").at("entities"));
+    }
+}
+
 class ReplayProducerBoot : public ReplayModeAdmission, public testing::WithParamInterface<bool> {};
 
 TEST_P(ReplayProducerBoot, CliAndAutomaticReconstructEquivalentAuthorityBoots) {
@@ -1468,8 +1552,9 @@ TEST_P(ReplayProducerBoot, CliAndAutomaticReconstructEquivalentAuthorityBoots) {
     }
     ASSERT_TRUE(cli->header.authority_boot.has_value());
     Luminumbra::Server::ThrowawaySaveDirGuard cleanup;
-    Luminumbra::Server::ServerWorldRunner runner(RunnerConfigFrom(options),
-                                                 {.owner_continuation = true});
+    auto direct = RunnerConfigFrom(options);
+    ASSERT_TRUE(Luminumbra::Server::UseDurableBodies(direct));
+    Luminumbra::Server::ServerWorldRunner runner(std::move(direct), {.owner_continuation = true});
     EXPECT_THROW(static_cast<void>(runner.CaptureReplayHeader()), std::invalid_argument);
     ASSERT_TRUE(runner.Boot());
     cleanup.Arm(runner.Session()->GetWorldSaveDir());
@@ -1535,11 +1620,12 @@ TEST_P(ReplayProducerBoot, CliAndAutomaticReconstructEquivalentAuthorityBoots) {
     options.avatars = 0;
     options.moving = false;
     options.parked_bytes_limit = Luminumbra::Server::ServerWorldRunnerConfig{}.parked_bytes_limit;
-    const auto restored_config = ReplayRunnerConfigFrom(options, automatic->header);
+    auto restored_config = ReplayRunnerConfigFrom(options, automatic->header);
     ASSERT_TRUE(restored_config.has_value());
     if (!restored_config) {
         return;
     }
+    ASSERT_TRUE(Luminumbra::Server::UseDurableBodies(*restored_config));
     Luminumbra::Server::ThrowawaySaveDirGuard restored_cleanup;
     Luminumbra::Server::ServerWorldRunner restored(*restored_config, {.owner_continuation = true});
     ASSERT_TRUE(restored.Boot());

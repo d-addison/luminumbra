@@ -778,25 +778,23 @@ class PostComputeTests(unittest.TestCase):
 
 
 class ShaderScenesTests(unittest.TestCase):
-    def test_near_shrubs_are_leaf_cards_and_every_bush_lod_avoids_grass_albedo(self):
+    def test_shrubs_are_leaf_sprays_and_every_bush_lod_avoids_grass_albedo(self):
         rendering = ROOT / "src/luminumbra_client/rendering"
         source = read(ROOT / "src/luminumbra_client/app/ProcgenPalettes.cpp")
         palette = compact(body(source, "void BuildProcgenBushPalette("))
-        self.assertIn("BuildBushLeafCard(center, normal, 0.24f, 0.18f)", palette)
-        for corner, uv in ((0, "0.0f, 0.0f"), (1, "1.0f, 0.0f"),
-                           (2, "1.0f, 1.0f"), (3, "0.0f, 1.0f")):
-            self.assertIn("verts.push_back({card[%d], normal, {%s}});" % (corner, uv), palette)
-        self.assertIn("{0u, 1u, 2u, 0u, 2u, 3u}", palette)
+        self.assertIn("GenerateBush(", palette)
+        self.assertIn("rp.share_leaf_texture(base);", palette)
+        self.assertNotIn("BuildGroundCoverMesh(", palette)
         draw = compact(body(read(rendering / "passes/GBufferPass.cpp"),
                             "void GBufferPass::geometry_pass_static_meshes("))
         self.assertIn('const bool bush = batch.basePath.starts_with("procgen://bush_");', draw)
-        self.assertIn("const bool cards = leaf || (bush && !distant);", draw)
+        self.assertIn("const bool cards = leaf || bush;", draw)
         self.assertIn("const int alpha = texture ? (texture->alphaTest ? 3 : 0) : (cards ? 2 : 0);", draw)
         self.assertIn("const bool two_sided = texture ? texture->doubleSided : cards;", draw)
         self.assertIn("const float wind = texture || mesh->hasWind ? batch.windStrength : (cards ? .85f : 0.f);", draw)
         self.assertNotIn("leaf ? .85f", draw)
         self.assertIn(".flat = !texture && (bush || (leaf && distant)),", draw)
-        # Closed far hulls keep the leaf reflectance; textured draws never take it.
+        # Untextured bushes keep the leaf reflectance; textured draws never take it.
         self.assertIn(".leaf_surface = !texture && bush,", draw)
         # The adapter writes both policies on every instanced draw, so none can leak.
         adapter = compact(read(rendering / "rhi/gl/GBufferDraw.cpp"))
@@ -813,7 +811,7 @@ class ShaderScenesTests(unittest.TestCase):
         self.assertIn("instanced_static_mesh_shader(input.far_selection.effective)", draw)
         native = read(ROOT / "test/rendering/diagnostic_attribution_test.cpp")
         for regression in ("LeafCardsAreFiniteOutwardQuadsForSideAndPolarNormals",
-                           "NearBushesUseFullLeafQuadsAndNeverTerrainGrassTexturing"):
+                           "BushesUseLeafSpraysAtEveryDistanceAndNeverTerrainGrassTexturing"):
             self.assertIn(regression, native)
 
 

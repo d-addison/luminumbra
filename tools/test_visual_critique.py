@@ -502,6 +502,23 @@ check("steep_night", ramp, dict(level, camera=dict(yaw=0, pitch=0, fov=45)),
       expect_present=["NIGHT_HORIZON_BAND"], expect_absent=["HORIZON_ROW_STEP"])
 a = frame((46, 63, 118)) - np.clip((yy-30)*2, 0, 32)[..., None]
 check("soft_night", a, level, expect_absent=["NIGHT_HORIZON_BAND"])
+
+# Row lumas of the v0.3.3-rc.1 native midnight frame, zenith side first: a sky at
+# 78-96 falls to 32 at the skyline (issue #2640). The fixed sky pales toward it.
+for name, above, present in (("moonlit_dark_band", (93, 95, 96, 93, 80, 62, 42, 32), True),
+                             ("moonlit_even_sky", (68, 70, 71, 73, 74, 75, 76, 77), False)):
+    a = frame((25, 28, 33))
+    # The first eight degrees above a level horizon.
+    rows = np.arange(H//2)
+    tall = .2 * H / (2*np.tan(np.radians(22.5)))
+    light = np.interp(rows, H/2 - tall + tall*np.arange(8)/7, above)
+    a[:H//2] = np.clip(light[:, None, None] * np.array((.78, 1., 1.6)), 0, 255)
+    a[H//2-6:H//2, ::3] = (12, 14, 12)  # trees on the skyline do not count
+    check(name, a, level, **{"expect_present" if present else "expect_absent":
+                             ["NIGHT_HORIZON_DARK_BAND"]})
+# A ridge across the whole horizon leaves nothing to judge.
+a[H//4:H//2] = (25, 28, 33)
+assert vc.night_horizon_deficit(a, H/2, 45) is None
 # Thin green grass at the horizon and the frame border are not aurora edges.
 a = frame((12, 19, 45))
 a[42:48] = (30, 90, 15)
@@ -597,7 +614,7 @@ raised = {"PLANT_OVERSATURATED", "DEAD_BLACK_FRAME", "FLAT_DARK_NO_DETAIL", "WAS
           "SKY_DECK_STREAKS_NATIVE", "SKY_DECK_FLAT_NATIVE", "HORIZON_ROW_STEP",
           "HORIZON_BRIGHT_BAND", "AURORA_PANEL_STEPS",
           "CHUNK_LUMA_STEP", "CHUNK_GRASS_STEP"} | set(tfd.fd.FLAGS)
-raised.update({"MOON_DISC_MISSING", "NIGHT_HORIZON_BAND", "AURORA_STRAIGHT_EDGE",
+raised.update({"MOON_DISC_MISSING", "NIGHT_HORIZON_BAND", "NIGHT_HORIZON_DARK_BAND", "AURORA_STRAIGHT_EDGE",
                "STORM_FOG_TINT", "SHRUB_DISC"})
 raised.update({"LUMA_TILE_REPEAT", "SKY_SILHOUETTE_REPEAT", "PATCH_REPEAT"})
 raised.update({"TINT_REGRESSION", "NIGHT_READABILITY_FLOOR"})

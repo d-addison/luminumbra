@@ -1,4 +1,5 @@
 #include "native_recovery_fixture.h"
+#include "native_recovery_identity.h"
 
 #include "persistence/SaveTransaction.h"
 
@@ -263,6 +264,71 @@ TEST(NativeRecoveryFixture, LabHoldLandsOnTheCaseCut) {
                   definition.cut_during_recovery ? 2 : 1)
             << Fixture::CaseName(id);
     }
+}
+
+// The red control of the Windows cells: with the commit point broken, every case must be
+// refused, whether the guest faults or holds at the cut, and never recorded as inspected.
+TEST(NativeRecoveryFixture, ABrokenCommitPointIsRefusedInEveryCase) {
+    for (const auto id : Fixture::kAllCases) {
+        for (const auto interrupt : {Fixture::Interrupt::Fault, Fixture::Interrupt::Hold}) {
+            SCOPED_TRACE(std::string(Fixture::CaseName(id)));
+            const Sandbox sandbox;
+            Fixture::Errors errors;
+            ASSERT_TRUE(RunStep(id, Fixture::Phase::Prepare, sandbox, errors)) << Join(errors);
+            {
+                const ObservedHolds observed;
+                ASSERT_TRUE(Fixture::RunPhase(id,
+                                              Fixture::Phase::Arm,
+                                              interrupt,
+                                              Fixture::CommitPoint::Broken,
+                                              sandbox.paths,
+                                              errors))
+                    << Join(errors);
+            }
+            EXPECT_FALSE(Luminumbra::Persistence::journal_pending(sandbox.paths.volume));
+            EXPECT_FALSE(RunStep(id, Fixture::Phase::Inspect, sandbox, errors));
+            EXPECT_EQ(errors, Fixture::Errors{std::string(Fixture::kBrokenCommitPointReason)});
+            Fixture::TreeImage oracle;
+            Fixture::TreeImage interrupted;
+            std::string error;
+            ASSERT_TRUE(
+                Fixture::ReadImage(sandbox.paths.trace / "oracle" / "image", oracle, error));
+            ASSERT_TRUE(
+                Fixture::ReadImage(sandbox.paths.trace / "interrupted", interrupted, error));
+            // A rollback case has really lost its committed bytes, not just its evidence.
+            if (!Fixture::Definition(id).oracle_commits) {
+                EXPECT_FALSE(Fixture::CompareWithOracle(oracle, interrupted).empty());
+            }
+            const auto events =
+                Fixture::ExternalTrace(sandbox.paths.trace, sandbox.paths.volume).events();
+            EXPECT_EQ(std::count(events.begin(),
+                                 events.end(),
+                                 std::string(Fixture::kCommitPointBrokenEvent)),
+                      1);
+            EXPECT_EQ(std::count(events.begin(), events.end(), std::string("inspected")), 0);
+        }
+    }
+}
+
+// What a lab binding pins about its guest: stable within one boot, and tied to a real volume.
+TEST(NativeRecoveryFixture, GuestIdentityIsStableWithinOneBoot) {
+#if defined(_WIN32)
+    GTEST_SKIP() << "the Windows boot marker needs the elevated lab guest";
+#else
+    const Sandbox sandbox;
+    std::string error;
+    const auto first = Fixture::ReadGuestIdentity(sandbox.volume_root, error);
+    const auto second = Fixture::ReadGuestIdentity(sandbox.volume_root, error);
+    if (!first || !second) {
+        FAIL() << error;
+    }
+    EXPECT_EQ(first->toolchain, "posix");
+    EXPECT_EQ(first->executable_sha256.size(), 64U);
+    EXPECT_FALSE(first->boot_id.empty());
+    EXPECT_EQ(first->boot_id, second->boot_id);
+    EXPECT_EQ(first->volume_id, second->volume_id);
+    EXPECT_FALSE(Fixture::ReadGuestIdentity(sandbox.volume_root / "absent", error).has_value());
+#endif
 }
 
 TEST(NativeRecoveryFixture, CaseNamesRoundTripAndPhasesParse) {

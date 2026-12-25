@@ -32,15 +32,9 @@
 
 namespace Luminumbra::Rendering {
 Rhi::GBufferSamples RenderContext::gbuffer_samples(RenderResourceRegistry& resources) const {
-    using Rhi::Gl::Resources;
-    const auto array = [&](const char* label, TextureHandle image) {
-        return Resources::import_texture(resources, label, image.id, Rhi::ViewDimension::Array2D);
-    };
-    return {Resources::import_texture(resources, "material_lut", material_lut.id),
-            array("terrain_textures", terrain_textures),
-            array("terrain_normals", terrain_normals),
-            array("skinned_textures", skinned_textures),
-            array("terrain_roughness", terrain_roughness)};
+    if (registry != &resources)
+        return {};
+    return {material_lut, terrain_textures, terrain_normals, skinned_textures, terrain_roughness};
 }
 
 namespace Rhi {
@@ -56,64 +50,32 @@ constexpr std::array<GLenum, 6> outputs{GL_COLOR_ATTACHMENT0,
 struct Attachment {
     const char* key;
     const char* label;
-    u32 GBuffer::*alias;
-    GLenum point, storage, format, type;
+    AttachmentAspect aspect;
+    StorageFormat storage;
 };
 constexpr auto attachments = std::to_array<Attachment>({
-    {"gbuffer_position",
-     "gbuffer.position",
-     &GBuffer::position_texture,
-     GL_COLOR_ATTACHMENT0,
-     GL_RGB16F,
-     GL_RGB,
-     GL_FLOAT},
+    {"gbuffer_position", "gbuffer.position", AttachmentAspect::Color0, StorageFormat::RGB16F},
     {"gbuffer_normal",
      "gbuffer.normal_material",
-     &GBuffer::normal_texture,
-     GL_COLOR_ATTACHMENT1,
-     GL_RGBA8,
-     GL_RGBA,
-     GL_UNSIGNED_BYTE},
+     AttachmentAspect::Color1,
+     StorageFormat::RGBA8Unorm},
     {"gbuffer_albedo",
      "gbuffer.albedo_roughness",
-     &GBuffer::albedo_texture,
-     GL_COLOR_ATTACHMENT2,
-     GL_RGBA8,
-     GL_RGBA,
-     GL_UNSIGNED_BYTE},
-    {"gbuffer_material",
-     "gbuffer.metallic_ao",
-     &GBuffer::material_texture,
-     GL_COLOR_ATTACHMENT3,
-     GL_RG16F,
-     GL_RG,
-     GL_FLOAT},
-    {"gbuffer_motion",
-     "gbuffer.motion_vectors",
-     &GBuffer::motion_vector_texture,
-     GL_COLOR_ATTACHMENT4,
-     GL_RG16F,
-     GL_RG,
-     GL_FLOAT},
-    {"gbuffer_depth",
-     "gbuffer.depth",
-     &GBuffer::depth_texture,
-     GL_DEPTH_ATTACHMENT,
-     GL_DEPTH_COMPONENT32F,
-     GL_DEPTH_COMPONENT,
-     GL_FLOAT},
+     AttachmentAspect::Color2,
+     StorageFormat::RGBA8Unorm},
+    {"gbuffer_material", "gbuffer.metallic_ao", AttachmentAspect::Color3, StorageFormat::RG16F},
+    {"gbuffer_motion", "gbuffer.motion_vectors", AttachmentAspect::Color4, StorageFormat::RG16F},
+    {"gbuffer_depth", "gbuffer.depth", AttachmentAspect::Depth, StorageFormat::Depth32F},
     {"gbuffer_authored",
      "gbuffer.authored_emission",
-     &GBuffer::authored_texture,
-     GL_COLOR_ATTACHMENT5,
-     GL_RGBA16F,
-     GL_RGBA,
-     GL_FLOAT},
+     AttachmentAspect::Color5,
+     StorageFormat::RGBA16F},
 });
 
-GLenum storage_format(const Attachment& image, bool authored) {
+StorageFormat storage_format(const Attachment& image, bool authored) {
     // Authored views can exceed binary16's finite position range.
-    return authored && image.alias == &GBuffer::position_texture ? GL_RGB32F : image.storage;
+    return authored && image.aspect == AttachmentAspect::Color0 ? StorageFormat::RGB32F
+                                                                : image.storage;
 }
 
 bool bound_target(const GBufferBegin& stage) {
@@ -132,17 +94,18 @@ bool sampleable(GLuint name, GLenum dimension) {
     return static_cast<GLenum>(target) == dimension;
 }
 
-GLint atlas_side(GLuint image, u32* storage = nullptr) {
+GLint atlas_side(GLuint image, StorageFormat* storage = nullptr) {
     if (!sampleable(image, GL_TEXTURE_2D))
         return 0;
     GLint width = 0, height = 0, format = 0;
     glGetTextureLevelParameteriv(image, 0, GL_TEXTURE_WIDTH, &width);
     glGetTextureLevelParameteriv(image, 0, GL_TEXTURE_HEIGHT, &height);
     glGetTextureLevelParameteriv(image, 0, GL_TEXTURE_INTERNAL_FORMAT, &format);
+    if (width != height || (format != GL_RGBA8 && format != GL_COMPRESSED_RGBA_BPTC_UNORM))
+        return 0;
     if (storage)
-        *storage = static_cast<u32>(format);
-    const bool supported = format == GL_RGBA8 || format == GL_COMPRESSED_RGBA_BPTC_UNORM;
-    return width == height && supported ? width : 0;
+        *storage = format == GL_RGBA8 ? StorageFormat::RGBA8Unorm : StorageFormat::BC7Unorm;
+    return width;
 }
 
 bool model_array(GLuint name, bool albedo) {
@@ -150,7 +113,8 @@ bool model_array(GLuint name, bool albedo) {
         return false;
     GLint format = 0;
     glGetTextureLevelParameteriv(name, 0, GL_TEXTURE_INTERNAL_FORMAT, &format);
-    return format == GL_RGBA8 || (albedo && format == GL_SRGB8_ALPHA8);
+    return format == GL_RGBA8 || format == GL_COMPRESSED_RGBA_BPTC_UNORM ||
+           (albedo && (format == GL_SRGB8_ALPHA8 || format == GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM));
 }
 
 bool feedback(const RenderResourceRegistry& resources, GLuint name) {
@@ -221,7 +185,6 @@ void create_gbuffer(GBuffer& gbuffer,
     pending.owner = &registry;
     FboDesc fbo;
     fbo.debug_label = "gbuffer.fbo";
-    fbo.draw_buffers.assign(outputs.begin(), outputs.begin() + (authored ? 6 : 5));
     static_assert(attachments.size() == pending.images.size());
     auto& created = pending.images;
     for (std::size_t i = 0; i < (authored ? 7u : 6u); ++i) {
@@ -229,29 +192,27 @@ void create_gbuffer(GBuffer& gbuffer,
         TextureDesc desc;
         desc.width = extent.width;
         desc.height = extent.height;
-        desc.internal_format = storage_format(image, authored);
-        desc.format = image.format;
-        desc.type = image.type;
-        desc.min_filter = desc.mag_filter = GL_NEAREST;
+        desc.format = storage_format(image, authored);
+        desc.min_filter = desc.mag_filter = SamplerFilter::Nearest;
         desc.debug_label = image.label;
-        if (image.alias == &GBuffer::motion_vector_texture)
+        if (image.aspect == AttachmentAspect::Color4)
             desc.lifetime = ResourceLifetime::History;
-        if (image.point == GL_DEPTH_ATTACHMENT) {
-            desc.wrap_s = desc.wrap_t = GL_CLAMP_TO_BORDER;
+        if (image.aspect == AttachmentAspect::Depth) {
+            desc.wrap_s = desc.wrap_t = SamplerWrap::ClampToBorder;
             desc.has_border_color = true; // cleared sky depth, zero border
             desc.expected_layout = "depth_attachment";
+        } else {
+            fbo.draw_buffers.push_back(image.aspect);
         }
         created[i] = registry.create_texture(image.key, desc);
         if (!created[i]) {
             destroy_gbuffer(pending, registry);
             return;
         }
-        publish_texture(registry, created[i], pending.*image.alias);
-        fbo.attachments.push_back({image.point, image.key});
+        fbo.attachments.push_back({image.aspect, image.key});
     }
     pending.target = registry.create_fbo("gbuffer_fbo", fbo);
-    pending.fbo_id = Resources::name(registry, pending.target);
-    if (!pending.fbo_id) {
+    if (!pending.target) {
         destroy_gbuffer(pending, registry);
         LUMINUMBRA_CORE_ERROR("G-Buffer FBO not complete!");
         return;
@@ -260,14 +221,15 @@ void create_gbuffer(GBuffer& gbuffer,
 }
 
 void refresh_gbuffer(GBuffer& gbuffer, RenderResourceRegistry& registry) {
+    if (gbuffer.owner != &registry)
+        return;
     gbuffer.target = registry.fbo("gbuffer_fbo");
-    gbuffer.fbo_id = Resources::name(registry, gbuffer.target);
+    gbuffer.images = {};
     for (std::size_t i = 0; i < attachments.size(); ++i) {
         const auto& image = attachments[i];
         if (!registry.owns_texture(image.key))
             continue;
         gbuffer.images[i] = registry.texture(image.key);
-        publish_texture(registry, gbuffer.images[i], gbuffer.*image.alias);
     }
 }
 
@@ -275,7 +237,7 @@ bool resize_gbuffer(GBuffer& gbuffer, RenderResourceRegistry& registry, Extent e
     if (gbuffer.owner != &registry || !registry.valid(gbuffer.target))
         return false;
     std::array<RenderResourceRegistry::TargetExtent, attachments.size()> extents{};
-    const auto count = gbuffer.authored_texture ? attachments.size() : attachments.size() - 1;
+    const auto count = gbuffer.authored() ? attachments.size() : attachments.size() - 1;
     for (std::size_t i = 0; i < count; ++i)
         extents[i] = {attachments[i].key, extent.width, extent.height};
     if (!registry.replace_targets(std::span(extents).first(count)))
@@ -304,14 +266,14 @@ bool Gl::begin_gbuffer(const GBufferBegin& command) {
         glCheckNamedFramebufferStatus(fbo, GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
         return false;
     for (const auto& image : attachments) {
-        if (!authored && image.point == GL_COLOR_ATTACHMENT5)
+        if (!authored && image.aspect == AttachmentAspect::Color5)
             continue;
         GLint attached = 0;
         glGetNamedFramebufferAttachmentParameteriv(
-            fbo, image.point, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &attached);
+            fbo, attachment_point(image.aspect), GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &attached);
         const auto* desc = resources.owned_texture_desc(image.key);
         if (!desc || desc->width != extent.width || desc->height != extent.height ||
-            desc->internal_format != storage_format(image, authored) || !attached ||
+            desc->format != storage_format(image, authored) || !attached ||
             Resources::texture_name(resources, image.key) != static_cast<GLuint>(attached))
             return false;
     }
@@ -588,7 +550,8 @@ bool valid_surface_layout(GLuint program) {
             return false;
         GLint values[3]{};
         glGetProgramResourceiv(program, GL_PROGRAM_INPUT, index, 3, properties, 3, nullptr, values);
-        if (values[0] != location || values[1] != GL_FLOAT_VEC3 || values[2] != 1)
+        const GLint expected = location >= 10 ? GL_FLOAT_VEC4 : GL_FLOAT_VEC3;
+        if (values[0] != location || values[1] != expected || values[2] != 1)
             return false;
     }
     return true;
@@ -596,7 +559,7 @@ bool valid_surface_layout(GLuint program) {
 
 struct BatchLocations {
     GLint material, albedo, normal, alpha, normals_bound, surface, two_sided, metallic, wind,
-        has_wind, flat, leaf, kit, base_factor, emission, cutoff, previous_model;
+        has_wind, flat, leaf, kit, base_factor, emission, cutoff, previous_model, leaf_light;
     bool valid_surface;
 };
 
@@ -648,7 +611,6 @@ struct InstanceStorage {
     DrawCount counted = resolve_draw_count();
     GLuint matrices = 0, surfaces = 0, quads = 0, vao = 0;
     mutable PassParameterCache<ProgramHandle, BatchLocations> locations;
-    mutable ResourceTable caster_images;
     ~InstanceStorage() {
         if (vao)
             glDeleteVertexArrays(1, &vao);
@@ -777,13 +739,10 @@ bool valid_layer(GLuint texture, int layer) {
 }
 } // namespace
 
-StaticSamples static_samples(RenderResourceRegistry& resources, const GBufferPassInput& input) {
-    const auto array = [&](const char* label, u32 name) {
-        return Resources::import_texture(resources, label, name, ViewDimension::Array2D);
-    };
-    return {array("static_model_albedo", input.static_model_texture_array),
-            array("static_model_normal", input.static_model_normal_array),
-            array("static_model_surface", input.static_model_surface_array)};
+StaticSamples static_samples(const GBufferPassInput& input) {
+    return {input.static_model_texture_array,
+            input.static_model_normal_array,
+            input.static_model_surface_array};
 }
 
 TextureHandle Gl::Resources::adopt_atlas_image(RenderResourceRegistry& registry,
@@ -792,17 +751,16 @@ TextureHandle Gl::Resources::adopt_atlas_image(RenderResourceRegistry& registry,
                                                u32 side) {
     TextureDesc desc;
     desc.width = desc.height = side;
-    if (static_cast<u32>(atlas_side(name, &desc.internal_format)) != side)
+    if (static_cast<u32>(atlas_side(name, &desc.format)) != side)
         throw std::invalid_argument("Invalid atlas image");
-    const bool packed = desc.internal_format == GL_COMPRESSED_RGBA_BPTC_UNORM;
-    desc.format = GL_RGBA;
-    desc.type = GL_UNSIGNED_BYTE;
-    desc.min_filter = packed ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR;
-    desc.mag_filter = GL_LINEAR;
-    desc.wrap_s = desc.wrap_t = GL_CLAMP_TO_EDGE;
+    const bool packed = desc.format == StorageFormat::BC7Unorm;
+    desc.min_filter = packed ? SamplerFilter::LinearMipmapLinear : SamplerFilter::Linear;
+    desc.mag_filter = SamplerFilter::Linear;
+    desc.wrap_s = desc.wrap_t = SamplerWrap::ClampToEdge;
     desc.expected_layout = "sampled";
-    const auto bytes =
-        packed ? TreeAtlasBytes(side) : RenderResourceRegistry::texture_allocation_bytes(desc);
+    const auto bytes = RenderResourceRegistry::texture_allocation_bytes(desc, packed ? 32u : 1u);
+    if (registry.owns_renderbuffer(key))
+        throw std::logic_error("Duplicate impostor atlas image");
     const auto [it, inserted] = registry.m_owned_textures.try_emplace(key);
     if (!inserted)
         throw std::logic_error("Duplicate impostor atlas image");
@@ -822,12 +780,7 @@ InstanceStreams::~InstanceStreams() {
 void InstanceStreams::reset() {
     instance_streams().retire(std::exchange(handle_, {}));
 }
-TextureHandle InstanceStreams::caster_texture(u32 name) const {
-    const auto* storage = instance_streams().find(handle_);
-    return storage ? storage->caster_images.borrow<ResourceKind::Texture>(
-                         "shadow_albedo", name, ViewDimension::Array2D)
-                   : TextureHandle{};
-}
+
 u32 InstanceStreams::inventory_name() const {
     const auto* storage = instance_streams().find(handle_);
     return storage ? storage->matrices : 0;
@@ -894,14 +847,22 @@ bool Gl::draw_instances(const InstanceDraw& draw) {
     const auto image = [&](TextureHandle handle) {
         return Resources::sampled_name(pipeline.stage.resources, handle, ViewDimension::Array2D);
     };
-    const auto source = texture ? models.albedo : (samples.skin ? samples.skin : samples.terrain);
+    // A kit page replaces the shared arrays for its own draw.
+    const std::array<TextureHandle, 3> page =
+        texture ? texture->maps : std::array<TextureHandle, 3>{};
+    const bool own = page[0] || page[1] || page[2];
+    const auto source = own       ? page[0]
+                        : texture ? models.albedo
+                                  : (samples.skin ? samples.skin : samples.terrain);
+    const auto normals = models.normal ? models.normal : samples.normals;
+    const auto surfaces = models.surface ? models.surface : samples.terrain;
     const auto albedo = image(source);
     if ((source && !albedo) ||
         (texture && (!albedo || !valid_layer(albedo, texture->albedoLayer) ||
-                     !valid_layer(image(models.normal ? models.normal : samples.normals),
-                                  texture->normalLayer) ||
-                     !valid_layer(image(models.surface ? models.surface : samples.terrain),
-                                  texture->surfaceLayer))))
+                     !valid_layer(image(own ? page[1] : normals), texture->normalLayer) ||
+                     !valid_layer(image(own ? page[2] : surfaces), texture->surfaceLayer))) ||
+        (own && (!model_array(albedo, true) || !model_array(image(page[1]), false) ||
+                 !model_array(image(page[2]), false))))
         return false;
 
     // Resolve the whole batch layout once per program generation. Diagnostic
@@ -928,6 +889,7 @@ bool Gl::draw_instances(const InstanceDraw& draw) {
                               get("u_kitEmission"),
                               get("u_kitCutoff"),
                               get("u_hasPreviousModel"),
+                              get("u_leafLight"),
                               valid_surface_layout(name)};
     });
     if (!loc.valid_surface)
@@ -935,6 +897,12 @@ bool Gl::draw_instances(const InstanceDraw& draw) {
     glUniform1i(loc.material, draw.material);
     glActiveTexture(GL_TEXTURE3);
     glBindTexture(GL_TEXTURE_2D_ARRAY, albedo);
+    if (own) {
+        glBindTextureUnit(5, image(page[1]));
+        glBindTextureUnit(6, image(page[2]));
+    }
+    const auto light = texture ? texture->leafLight : glm::vec4(1, 1, 1, 0);
+    glUniform4f(loc.leaf_light, light.x, light.y, light.z, light.w);
     glUniform1i(loc.albedo, texture ? texture->albedoLayer : -1);
     glUniform1i(loc.normal, texture ? texture->normalLayer : -1);
     glUniform1i(loc.alpha, draw.alpha_test);
@@ -1003,7 +971,7 @@ bool Gl::draw_instances(const InstanceDraw& draw) {
         const auto attribute = [&](GLuint location, GLenum type, std::size_t field) {
             glEnableVertexAttribArray(location);
             glVertexAttribPointer(location,
-                                  3,
+                                  type == GL_FLOAT ? 3 : 4,
                                   type,
                                   type == GL_FLOAT ? GL_FALSE : GL_TRUE,
                                   stride,
@@ -1014,7 +982,7 @@ bool Gl::draw_instances(const InstanceDraw& draw) {
         attribute(9, GL_FLOAT, offsetof(StaticInstanceSurface, variation));
         constexpr auto story = offsetof(StaticInstanceSurface, story);
         attribute(10, GL_UNSIGNED_BYTE, story);
-        attribute(11, GL_UNSIGNED_BYTE, story + offsetof(Props::StoryState, flood_line));
+        attribute(11, GL_UNSIGNED_BYTE, story + offsetof(Props::StoryState, damage));
         if (draw.indirect) {
             Gl::submit_elements(storage->counted,
                                 indirect.commands,
@@ -1042,6 +1010,11 @@ bool Gl::draw_instances(const InstanceDraw& draw) {
         }
         glBindVertexArray(0);
     }
+    if (own) {
+        // The next draw expects the arrays that bind_gbuffer set.
+        glBindTextureUnit(5, image(normals));
+        glBindTextureUnit(6, image(surfaces));
+    }
     return true;
 }
 
@@ -1050,13 +1023,17 @@ void finish_instances(bool cull) {
 }
 
 // ShadowDraw has already selected the layer, matrix and depth policy.
-bool bind_casters(ProgramHandle program, BufferHandle streams, float time, TextureHandle image) {
+bool bind_casters(ProgramHandle program,
+                  BufferHandle streams,
+                  float time,
+                  const RenderResourceRegistry* resources,
+                  TextureHandle image) {
     const auto* storage = instance_streams().find(streams);
     if (!storage || !active_program(program))
         return false;
-    const auto* slot = storage->caster_images.find(image);
-    const auto albedo = slot ? slot->object : 0;
-    if (image && !model_array(albedo, true))
+    const auto albedo =
+        resources ? Resources::sampled_name(*resources, image, ViewDimension::Array2D) : 0;
+    if (image && (!albedo || !model_array(albedo, true)))
         return false;
     set_uniform(program, "u_time", time);
     glActiveTexture(GL_TEXTURE3);
@@ -1071,9 +1048,15 @@ bool Gl::draw_casters(const CasterDraw& draw) {
     if (!storage || !active_program(draw.program) || !valid_instances(batch, mesh) ||
         batch.matrices.size() > kStaticInstanceCapacity)
         return false;
-    const auto* slot = storage->caster_images.find(draw.albedo);
-    if ((draw.albedo && !slot) || !valid_layer(slot ? slot->object : 0, draw.albedo_layer))
+    const auto albedo =
+        draw.resources
+            ? Resources::sampled_name(*draw.resources, draw.albedo, ViewDimension::Array2D)
+            : 0;
+    if ((draw.albedo && (!albedo || !model_array(albedo, true))) ||
+        !valid_layer(albedo, draw.albedo_layer))
         return false;
+    glActiveTexture(GL_TEXTURE3);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, albedo);
     set_uniform(draw.program, "u_alphaTest", draw.alpha_test);
     set_uniform(draw.program, "u_albedoLayer", draw.albedo_layer);
     set_uniform(draw.program, "u_windStrength", draw.wind);
@@ -1153,7 +1136,7 @@ bool Gl::draw_impostors(const ImpostorDraw& draw) {
 }
 
 void GBufferCaller::save(const GBuffer& target, bool cull) {
-    original_ = target.fbo_id;
+    original_ = Resources::name(target.owner, target.target);
     cull_ = cull;
     glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao_);
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_);
@@ -1163,7 +1146,7 @@ void GBufferCaller::save(const GBuffer& target, bool cull) {
 void GBufferCaller::restore(const GBuffer& target) const noexcept {
     const auto current = [&](int saved) {
         const auto name = static_cast<GLuint>(saved);
-        return original_ && name == original_ ? target.fbo_id : name;
+        return original_ && name == original_ ? Resources::name(target.owner, target.target) : name;
     };
     glBindVertexArray(static_cast<GLuint>(vao_));
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, current(draw_));
@@ -1176,7 +1159,7 @@ void GBufferCaller::restore(const GBuffer& target) const noexcept {
 
 StaticCallerState authored_caller(const GBuffer& target) {
     return {.depth = {.function = GL_GREATER, .write_mask = GL_TRUE, .test_enabled = GL_TRUE},
-            .draw_framebuffer = target.fbo_id};
+            .draw_framebuffer = Resources::name(target.owner, target.target)};
 }
 
 void finish_terrain() {

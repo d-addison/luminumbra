@@ -195,9 +195,10 @@ void main() {
         // (scene-light tint + additive HDR glow core), which painted small COLOURED
         // speckle scattered around the ground line. Now the splash is a fixed pale
         // near-white foam with a soft round mask and a low alpha, with NO scene-light
-        // tint and NO additive glow -- a faint white burst on impact, nothing more.
+        // colour and NO additive glow -- a faint white burst on impact, nothing more.
         const vec3 kFoamColor = vec3(0.92, 0.95, 1.0);   // pale near-white foam
-        finalColor.rgb = kFoamColor;
+        // Dimmed with the scene like rain, so a splash is not a light at night.
+        finalColor.rgb = kFoamColor * clamp(dot(lit, vec3(0.2126, 0.7152, 0.0722)), 0.04, 1.0);
         finalColor.a = clamp(fs_in.color.a, 0.0, 1.0) * shape * 0.5 * softFade;
     } else {
         // Emissive core: the particle is its own light source, modulated by the

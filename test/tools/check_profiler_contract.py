@@ -20,6 +20,13 @@ def require(condition, message):
         raise AssertionError(message)
 
 
+def links_profiler_publicly(cmake):
+    # Only names between PUBLIC and the next scope keyword are public links.
+    code = re.sub(r"#[^\n]*", "", cmake)
+    return re.search(r"target_link_libraries\(luminumbra_engine PUBLIC\s"
+                     r"(?:(?!\b(?:PRIVATE|INTERFACE)\b)[^()])*\bluminumbra_profiler\b", code) is not None
+
+
 def check_configuration():
     cmake = read("cmake/tracy.cmake")
     code = re.sub(r"(?m)#.*$", "", cmake)
@@ -56,8 +63,53 @@ def check_configuration():
     require(any(p["name"] == "profile" and p["configurePreset"] == "profile"
                 for p in presets["buildPresets"]), "Missing profile build preset")
     common = read("src/luminumbra_common/CMakeLists.txt")
-    require(re.search(r"target_link_libraries\(luminumbra_common PUBLIC\s+luminumbra_profiler", common),
+    require(links_profiler_publicly(common),
             "Common worker code and public headers must share the profile definition")
+    # The check must notice a removed, private or commented-out link.
+    link = re.compile(r"(target_link_libraries\(luminumbra_engine PUBLIC\s[^()]*?)\bluminumbra_profiler\b")
+    for name, replacement in (("removed", r"\1"), ("private", r"\1PRIVATE luminumbra_profiler PUBLIC"),
+                              ("interface", r"\1INTERFACE luminumbra_profiler PUBLIC"),
+                              ("commented", r"\1# luminumbra_profiler")):
+        changed, count = link.subn(replacement, common, count=1)
+        require(count == 1 and not links_profiler_publicly(changed),
+                f"Profiler link check must refuse a {name} link")
+
+
+def check_pix_markers():
+    pix = re.sub(r"(?m)#.*$", "", read("cmake/pix.cmake"))
+    before, enabled = pix.split("if(LUMINUMBRA_ENABLE_PIX_MARKERS)", 1)
+    require(re.fullmatch(r'\s*option\(LUMINUMBRA_ENABLE_PIX_MARKERS "[^"]*" OFF\)\s*', before),
+            "PIX markers must default to OFF and add nothing outside the opt-in gate")
+    require(enabled.strip().endswith("endif()"), "All PIX setup belongs to the opt-in gate")
+    require(not re.search(r"FetchContent|file\(DOWNLOAD|ExternalProject", pix),
+            "CMake must never download WinPixEventRuntime")
+    for line in ("if(NOT WIN32 OR NOT MSVC)",
+                 "target_link_libraries(luminumbra_profiler INTERFACE luminumbra_pix_markers)",
+                 "target_compile_definitions(luminumbra_profiler INTERFACE LUMINUMBRA_ENABLE_PIX_MARKERS)"):
+        require(line in enabled, f"Missing PIX setup: {line}")
+    root = read("CMakeLists.txt")
+    require(root.index("include(cmake/tracy.cmake)") < root.index("include(cmake/pix.cmake)")
+            < root.index("add_subdirectory(src)"), "PIX setup must follow the profiler target")
+    # Nothing that CI or a release configures may turn the markers on.
+    require("PIX_MARKERS" not in read("CMakePresets.json"), "No preset may enable PIX markers")
+    for workflow in (ROOT / ".github/workflows").glob("*.yml"):
+        require("PIX_MARKERS" not in workflow.read_text(encoding="utf-8"),
+                f"No workflow may enable PIX markers: {workflow.name}")
+    header = read("src/luminumbra_common/core/Profiler.h")
+    require(re.search(r"#elif defined\(LUMINUMBRA_ENABLE_PIX_MARKERS\)\s+(?://[^\n]*\s+)*"
+                      r'#include "core/PixProfiler\.h"\s+#else\n', header),
+            "Profiler.h must send its scopes to PIX when the markers are on")
+    for path, zone in (
+            ("src/luminumbra_client/main_client.cpp", "Input poll"),
+            ("src/luminumbra_client/main_client.cpp", "UI render"),
+            ("src/luminumbra_common/world/GameSession.cpp", "Simulation"),
+            ("src/luminumbra_common/systems/SHIELD_WorldSystem.cpp", "World streaming"),
+            ("src/luminumbra_client/rendering/RenderPipeline.cpp", "Render submit")):
+        require(read(path).count(f'LUMIN_PROFILE_ZONE_N("{zone}");') == 1,
+                f"Missing frame phase: {zone}")
+    notice = read("THIRD_PARTY_LICENSES.md")
+    for token in ("WinPixEventRuntime 1.0.240308001", "LUMINUMBRA_ENABLE_PIX_MARKERS"):
+        require(token in notice, f"Missing PIX runtime notice: {token}")
 
 
 def check_disabled():
@@ -316,8 +368,8 @@ def check_enabled_compile():
         manifest = re.sub(r"(?m)#.*$", "", read(f"src/{component}/sources.cmake"))
         # A path in set_source_files_properties alone does not compile it.
         sources = "\n".join(re.findall(
-            r"\bset\((?:COMMON_SOURCES|CLIENT_INTERNAL_SOURCES|CLIENT_VENDOR_SOURCES|"
-            r"CLIENT_QA_SOURCES|CLIENT_APP_SOURCES|SERVER_APP_SOURCES)\b(.*?)\n\)",
+            r"\bset\((?:COMMON_ENGINE_SOURCES|COMMON_GAME_SOURCES|COMMON_ENGINE_ONLY_SOURCES|CLIENT_ENGINE_SOURCES|CLIENT_GAME_SOURCES|CLIENT_VENDOR_SOURCES|"
+            r"CLIENT_QA_SOURCES|CLIENT_APP_SOURCES|SERVER_APP_SOURCES|SERVER_ENGINE_SOURCES)\b(.*?)\n\)",
             manifest, re.DOTALL))
         for source in (ROOT / "src" / component).rglob("*.cpp"):
             if re.search(r"\bLUMIN_PROFILE_\w+\(", source.read_text(encoding="utf-8")):
@@ -633,12 +685,18 @@ def check_zones():
             "Frame pacing must precede both the scoped profile zone and work timers")
     # Every presentation path, including capture and scenario paths, must keep
     # its wait zone when live settings update the swap interval.
+    host = ROOT / "src/luminumbra_client/rendering/rhi/gl/WindowHost.cpp"
     for source in (ROOT / "src/luminumbra_client").rglob("*.cpp"):
         text = source.read_text(encoding="utf-8")
-        for call in re.finditer(r"\bglfwSwapBuffers\(window\)", text):
-            require(text[:call.start()].rstrip().endswith(
-                'LUMIN_PROFILE_WAIT("Client present wait",'),
-                f"Missing presentation wait zone: {source.relative_to(ROOT)}")
+        if source != host:
+            require(not re.search(r"\bglfwSwapBuffers\s*\(", text),
+                    f"Presentation bypasses WindowHost: {source.relative_to(ROOT)}")
+    text = host.read_text(encoding="utf-8")
+    require(text.count("glfwSwapBuffers(") == 1 and
+            "glfwSwapBuffers(m_window);" in function_body(text, "void WindowHost::swap_buffers(")
+            and 'LUMIN_PROFILE_WAIT("Client present wait", swap_buffers());'
+            in function_body(text, "bool WindowHost::present("),
+            "Missing presentation wait zone")
     jobs = read("src/luminumbra_common/core/JobSystem.cpp")
     for name in ("Worker job execution", "Job queue delay (ms)", "Job queue lock wait",
                  "Job completion lock wait", "Job condition wait", "Worker condition wait"):
@@ -657,7 +715,9 @@ def check_zones():
     admission = function_body(tcp, "RuntimeTcpHost::Poll(")
     require(admission.lstrip().startswith('LUMIN_PROFILE_ZONE_N("TCP admission poll");'),
             "TCP admission must profile the whole poll including Hello processing")
-    require("m_listener.AcceptOne(" in admission and "TryReceiveFrame(" in admission,
+    greeting = function_body(tcp, "RuntimeTcpHost::Greet(")
+    require("m_listener.AcceptOne(" in admission and "Greet(pending" in admission and
+            "TryReceiveFrame(" in greeting,
             "TCP admission zone must cover nonblocking accept and receive")
     require(not re.search(r"\b(?:std::async|AcceptOneBlocking|LUMIN_PROFILE_THREAD|"
                           r"SetThreadName(?:WithHint)?)\s*\(", tcp),
@@ -680,7 +740,13 @@ def check_zones():
     require('LUMIN_PROFILE_ZONE_N("File preset load")' in preset
             and 'LUMIN_PROFILE_ZONE_N("File preset override load")' in preset,
             "Missing preset load sibling zones")
-    loader = function_body(preset, "LoadTerrainPreset(const std::filesystem::path& preset_path,")
+    head = ("LoadTerrainPreset(const std::filesystem::path& preset_path,\n" + " " * 42
+            + "const std::filesystem::path& data_root,\n" + " " * 42)
+    loader = function_body(preset, head + "const WorldgenContentRoots& roots,")
+    default_roots = function_body(preset, head + "const std::stop_token& stop)")
+    require("return LoadTerrainPreset(preset_path, data_root, WorldgenContentRoots{}, stop);" in default_roots
+            and "LUMIN_PROFILE_" not in default_roots,
+            "Default-root loads must delegate without duplicating the file-load zone")
     require(loader.lstrip().startswith('LUMIN_PROFILE_ZONE_N("File preset load");'),
             "Explicit runtime-root loads must share the file-load zone")
     wrapper = function_body(preset, "LoadTerrainPreset(const std::filesystem::path& preset_path)")
@@ -691,6 +757,7 @@ def check_zones():
 
 if __name__ == "__main__":
     check_configuration()
+    check_pix_markers()
     check_disabled()
     check_enabled_compile()
     check_disabled_gate()

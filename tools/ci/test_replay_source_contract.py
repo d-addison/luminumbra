@@ -183,11 +183,11 @@ class ReplaySourceContract(unittest.TestCase):
     def test_scheduled_workload_refusals_precede_boot(self):
         self.assert_scheduled_workload_admission(
             read_source(MODES + "Replay.cpp"), read_source(MODES + "Lockstep.cpp"),
-            read_source("src/luminumbra_common/replay/ReplayStream.cpp"))
+            read_source("src/luminumbra_common/replay/SessionReplay.cpp"))
 
     def test_scheduled_workload_contract_detects_each_missing_refusal(self):
         sources = [read_source(MODES + "Replay.cpp"), read_source(MODES + "Lockstep.cpp"),
-                   read_source("src/luminumbra_common/replay/ReplayStream.cpp")]
+                   read_source("src/luminumbra_common/replay/SessionReplay.cpp")]
         for index, token in ((0, "ScheduledWorkloadRefusal(options)"),
                              (0, "ScheduledWorkloadRefusal(options, header)"),
                              (1, "ScheduledWorkloadRefusal(options)"),
@@ -1059,7 +1059,8 @@ class ReplaySourceContract(unittest.TestCase):
         self.assertEqual(consumers, {"capture_manifest_test", "capture_feature_profile_test",
                                      "diagnostic_bundle_test", "runtime_surface_options_test",
                                      "audio_disabled_test", "temporal_sweep_test",
-                                     "render_capture_test", "capture_verdict_test"})
+                                     "render_capture_test", "capture_verdict_test",
+                                     "client_services_test"})
         for target, retained in (
             ("capture_manifest_test", ("rendering/capture_manifest_test.cpp",
                                        "rendering/diagnostic_capture_test.cpp",
@@ -1272,6 +1273,13 @@ class ThrowawaySaveSourceContract(unittest.TestCase):
         return {mode: compact_capture_source(read_source(MODES + mode + ".cpp"))
                 for mode, *_ in self.sites}
 
+    @staticmethod
+    def boot_check(runner, access):
+        # make_runner returns null when a runner refuses durable bodies, so a
+        # pointer runner is checked before it boots.
+        null_check = "!" + runner + "||" if access == "->" else ""
+        return "if(" + null_check + "!" + runner + access + "Boot())"
+
     def assert_cleanup(self, sources):
         for mode, entry, guard, runner, access in self.sites:
             body = capture_body(sources[mode], entry)
@@ -1280,7 +1288,7 @@ class ThrowawaySaveSourceContract(unittest.TestCase):
                                   "Luminumbra::Server::ServerWorldRunner" + runner + "(")
             self.assertIn(declaration, body)
             self.assertLess(body.index(declaration), body.index(runner_declaration))
-            boot = "if(!" + runner + access + "Boot())"
+            boot = self.boot_check(runner, access)
             arm = guard + ".Arm(" + runner + access + "Session()->GetWorldSaveDir());"
             # Arming is the first statement after successful Boot, before any
             # capture, snapshot, other boot, or refusal return can intervene.
@@ -1297,7 +1305,7 @@ class ThrowawaySaveSourceContract(unittest.TestCase):
             if mode == "Lockstep":
                 self.assertLess(body.index(declaration), body.index("autohost_runner="))
                 self.assertLess(body.index(declaration), body.index("autopeer_runner="))
-                self.assertLess(body.index("host_cleanup.Arm("), body.index("if(!peer_runner->Boot())"))
+                self.assertLess(body.index("host_cleanup.Arm("), body.index("if(!peer_runner||!peer_runner->Boot())"))
 
     def test_every_throwaway_mode_arms_cleanup_before_capture_and_outlives_runners(self):
         self.assert_cleanup(self.sources())
@@ -1308,7 +1316,7 @@ class ThrowawaySaveSourceContract(unittest.TestCase):
             body = capture_body(sources[mode], entry)
             declaration = "Luminumbra::Server::ThrowawaySaveDirGuard" + guard + ";"
             arm = guard + ".Arm(" + runner + access + "Session()->GetWorldSaveDir());"
-            boot = "if(!" + runner + access + "Boot())"
+            boot = self.boot_check(runner, access)
             boot_block = boot + capture_body(body, boot)
             mutations = (
                 body.replace(declaration, "", 1),
@@ -1396,6 +1404,12 @@ class AuthorityConsumerSourceContract(unittest.TestCase):
                  "returnresult.capture->composite;"),
                 ("ComputeWorldSubHashes", "entities_snapshot,Persistence::AuthorityCaptureParts::SubHashes",
                  "returnresult.capture->sub;"),
+                ("ComputeSavedEntitiesHash",
+                 "World::BuildSessionEntityProjection("
+                 "m_avatars,m_session->BodyRoster(),{},Replay::BodyBootOf(*m_session)),"
+                 "Persistence::AuthorityCaptureParts::SubHashes,"
+                 "Persistence::AuthoritySubHashMask::Entities",
+                 "returnresult.capture->sub.entities;"),
                 ("ComputeWorldHashAndSubHashes", "entities_snapshot",
                  "out_world_hash=result.capture->composite;out_sub=result.capture->sub;")):
             body = capture_body(sources["runner"], "ServerWorldRunner::" + name + "(")
@@ -1459,7 +1473,7 @@ class AuthorityConsumerSourceContract(unittest.TestCase):
                             "constHeavyHashesloaded_at_load=CaptureHashes(loaded);",
                             "constHeavyHashesorig_final=CaptureHashes(original);",
                             "constHeavyHashesloaded_final=CaptureHashes(loaded);",
-                            "AuthoritativeStateEqual(orig_at_save,loaded_at_load)",
+                            "SavedStateEqual(orig_at_save,loaded_at_load)",
                             "AuthoritativeStateEqual(orig_final,loaded_final)", "std::ofstreamout(artifact_path)")
         for key, entry in (("smoke", "RunSmoke"), ("lockstep", "RunLockstepLoopback")):
             source = sources[key]
@@ -2492,7 +2506,10 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         self.assertNotIn("std::filesystem::exists(", reader)
         self.assertNotIn("ifstream", reader)
         self.assertLess(reader.index("input.read(bytes, SavedInputLimits::kPlantFileBytes, stop)"),
-                        reader.index("DecodePlantSnapshot(bytes, candidate, error)"))
+                        reader.index("DecodeSessionPlants(bytes, candidate, error)"))
+        seam = self.function(read_source("src/luminumbra_common/persistence/SessionAuthority.cpp"),
+                             "DecodeSessionPlants", "bool ")
+        self.assertIn("DecodePlantSnapshot(", seam)
         admission = (self.function(source, "SavedInputFile", "SavedInputFile::") +
                      read_source("src/luminumbra_common/persistence/SavedInputFile.h"))
         self.assertIn("O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC", admission)
@@ -2695,9 +2712,11 @@ class SessionUsabilitySourceContract(unittest.TestCase):
 
     def test_saved_input_budgets_precede_allocations_and_publication(self):
         source = read_source("src/luminumbra_common/persistence/WorldSaveService.cpp")
-        region = source.split("bool ReadRegionFile(", 1)[1].split("bool AdmitRegionWrite(", 1)[0]
-        self.assertLess(region.index("RegionFileLengthAllowed(file_size)"), region.index("std::string manifest("))
-        self.assertLess(region.index("ReadU16(control + 4)"), region.index("std::string manifest("))
+        opened = source.split("bool ReadRegionFile(", 1)[1].split("bool AdmitRegionWrite(", 1)[0]
+        self.assertLess(opened.index("RegionFileLengthAllowed(file_size)"), opened.index("ReadRegionData("))
+        region = source.split("std::string ReadRegionData(", 1)[1].split("bool ReadRegionFile(", 1)[0]
+        self.assertLess(region.index("ReadU16(control + gate.prefix_size())"),
+                        region.index("std::string manifest("))
         for budget in ("kRegionRecordBytes", "kRegionCompressedBytes", "kRegionReadWorkBytes",
                        "kRegionCompressedAggregateBytes"):
             self.assertLess(region.index(budget), region.index("payload.resize("))
@@ -2788,7 +2807,10 @@ class SessionUsabilitySourceContract(unittest.TestCase):
                         loader.index("entity.components.push_back("))
         source = read_source("src/luminumbra_common/persistence/WorldSaveService.cpp")
         writer = self.function(source, "prepare_plant_entities", "WorldSaveService::")
-        self.assertIn("EncodePlantSnapshot(snapshot, bytes, error)", writer)
+        self.assertIn("EncodeSessionPlants(snapshot, bytes, error)", writer)
+        seam = self.function(read_source("src/luminumbra_common/persistence/SessionAuthority.cpp"),
+                             "EncodeSessionPlants", "bool ")
+        self.assertIn("EncodePlantSnapshot(", seam)
         codec = read_source("src/luminumbra_common/game/PlantSnapshot.h")
         encoder = codec.split("inline bool EncodePlantSnapshot(", 1)[1]
         self.assertLess(encoder.index("BoundedJsonDump(component.data,"),

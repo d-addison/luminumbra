@@ -32,6 +32,9 @@
 #include <vector>
 
 #include "app/GameScreens.h"
+#include "app/InputCallbacks.h"
+#include "app/UiInputRouter.h"
+#include "luminumbra_common/game/ItemDrop.h"
 #include "ui/Rml_UIManager.h"
 
 namespace fs = std::filesystem;
@@ -119,6 +122,132 @@ Rml::ElementDocument* FindDocumentByBodyId(Rml::Context* context, const char* bo
     return nullptr;
 }
 
+class HudKeyboardTest : public testing::Test {
+protected:
+    void SetUp() override {
+        if (!context.ready()) {
+            GTEST_SKIP() << context.error();
+        }
+        ui = std::make_unique<Luminumbra::Client::RmlUiManager>(SourceRoot().string() + "/");
+        ui->Init(context.window(), nullptr);
+        ASSERT_NE(ui->GetContext(), nullptr);
+        ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui->Documents()));
+        bindings.app = &app;
+        bindings.router = &router;
+        bindings.in_world = true;
+        bindings.uiManager = &ui;
+        glfwSetWindowUserPointer(context.window(), &bindings);
+
+        ui->RequestLoadDocument("hud.rml");
+        ui->Update();
+        hud = ui->GetContext()->GetDocument("hud");
+        ASSERT_NE(hud, nullptr);
+        ASSERT_EQ(ui->GetContext()->GetFocusElement(), hud);
+    }
+
+    void TearDown() override {
+        if (ui) {
+            glfwSetWindowUserPointer(context.window(), nullptr);
+            if (ui->GetContext())
+                ui->Shutdown();
+        }
+    }
+
+    // The shipped HUD has no text field, so the tests put their own block in it.
+    Rml::Element* AddHudBlock() {
+        return hud->AppendChild(hud->CreateElement("div"));
+    }
+
+    bool SampleDrop(int action) {
+        Luminumbra::Client::App::RefreshInputOwnership(context.window());
+        router.Key(GLFW_KEY_B, action, false, false);
+        return luminumbra::game::FarmDropSeedPressed(action != GLFW_RELEASE,
+                                                     router.GameplayAllowed(),
+                                                     router.GameplayKeyAllowed(GLFW_KEY_B),
+                                                     edge);
+    }
+
+    HiddenGlContext context;
+    std::unique_ptr<Luminumbra::Client::RmlUiManager> ui;
+    Rml::ElementDocument* hud = nullptr;
+    Luminumbra::Client::App::ClientAppContext app;
+    Luminumbra::Client::App::UiInputRouter router;
+    Luminumbra::Client::App::InputCallbackBindings bindings;
+    luminumbra::game::FarmDropSeedEdge edge;
+};
+
+TEST_F(HudKeyboardTest, DefaultFocusAllowsOneSeedDropPerPressAndTypingBlocksDrops) {
+    EXPECT_FALSE(ui->HasInputInteraction());
+    EXPECT_FALSE(ui->HasTextInputFocus());
+    EXPECT_FALSE(SampleDrop(GLFW_PRESS)) << "A key held through world entry must not fire";
+    EXPECT_EQ(router.Owner(), Luminumbra::Client::App::InputOwner::Gameplay);
+    EXPECT_FALSE(SampleDrop(GLFW_RELEASE));
+    EXPECT_TRUE(SampleDrop(GLFW_PRESS));
+    EXPECT_FALSE(SampleDrop(GLFW_REPEAT));
+    EXPECT_FALSE(SampleDrop(GLFW_RELEASE));
+    EXPECT_TRUE(SampleDrop(GLFW_PRESS));
+    EXPECT_FALSE(SampleDrop(GLFW_RELEASE));
+
+    // Keep the same in-world document so only the focused control can take the key.
+    auto* block = AddHudBlock();
+    ASSERT_NE(block, nullptr);
+    block->SetInnerRML(R"(<input type="text" id="chat"/>)");
+    ui->Update();
+    auto* field = hud->GetElementById("chat");
+    ASSERT_NE(field, nullptr);
+    ASSERT_TRUE(field->Focus());
+    EXPECT_TRUE(ui->HasInputInteraction());
+    EXPECT_TRUE(ui->HasTextInputFocus());
+    EXPECT_FALSE(SampleDrop(GLFW_PRESS));
+    EXPECT_EQ(router.Owner(), Luminumbra::Client::App::InputOwner::RmlUi);
+
+    ASSERT_TRUE(hud->Focus());
+    EXPECT_FALSE(SampleDrop(GLFW_REPEAT));
+    EXPECT_FALSE(router.GameplayKeyAllowed(GLFW_KEY_B));
+    EXPECT_FALSE(SampleDrop(GLFW_RELEASE));
+    EXPECT_TRUE(SampleDrop(GLFW_PRESS));
+    EXPECT_FALSE(SampleDrop(GLFW_REPEAT));
+}
+
+TEST_F(HudKeyboardTest, NearestEditableDeclarationControlsKeyboardCapture) {
+    auto* block = AddHudBlock();
+    ASSERT_NE(block, nullptr);
+    block->SetInnerRML(R"(<div contenteditable="true"><span id="line">Text</span></div>)");
+    ui->Update();
+    auto* line = hud->GetElementById("line");
+    ASSERT_NE(line, nullptr);
+    ASSERT_TRUE(line->Focus());
+    EXPECT_TRUE(ui->HasTextInputFocus());
+    EXPECT_FALSE(SampleDrop(GLFW_RELEASE));
+    EXPECT_FALSE(SampleDrop(GLFW_PRESS));
+    EXPECT_EQ(router.Owner(), Luminumbra::Client::App::InputOwner::RmlUi);
+
+    line->SetAttribute("contenteditable", "false");
+    EXPECT_FALSE(ui->HasInputInteraction());
+    EXPECT_FALSE(SampleDrop(GLFW_RELEASE));
+    EXPECT_TRUE(SampleDrop(GLFW_PRESS));
+}
+
+TEST_F(HudKeyboardTest, ModalBodyBlocksSeedDropUntilReleaseAfterClosing) {
+    EXPECT_FALSE(SampleDrop(GLFW_RELEASE));
+    // A modal owns the keyboard even with focus on its body and no pause flag set.
+    auto* menu = ui->GetContext()->LoadDocument("data/ui/pause.rml");
+    ASSERT_NE(menu, nullptr);
+    menu->Show(Rml::ModalFlag::Modal, Rml::FocusFlag::Document);
+    ASSERT_EQ(ui->GetContext()->GetFocusElement(), menu);
+    EXPECT_TRUE(ui->HasInputInteraction());
+    EXPECT_FALSE(ui->HasTextInputFocus());
+    EXPECT_FALSE(SampleDrop(GLFW_PRESS));
+    EXPECT_EQ(router.Owner(), Luminumbra::Client::App::InputOwner::RmlUi);
+
+    menu->Close();
+    ui->Update();
+    ASSERT_TRUE(hud->Focus());
+    EXPECT_FALSE(SampleDrop(GLFW_REPEAT));
+    EXPECT_FALSE(SampleDrop(GLFW_RELEASE));
+    EXPECT_TRUE(SampleDrop(GLFW_PRESS));
+}
+
 } // namespace
 
 static void AwaitWorldCatalog(Luminumbra::Client::Rml_UIManager& ui,
@@ -161,10 +290,7 @@ TEST(UiPageLoadTest, EveryShippedDocumentLoadsWithAPopulatedBody) {
         {"world_creation.rml", "world_creation", false},
         {"world_selection.rml", "world_selection", false},
         {"hud.rml", "hud", true},
-        {"photo_mode.rml", "photo_mode", true},
         {"pause.rml", "pause", true},
-        {"gallery.rml", "gallery", true},
-        {"codex.rml", "codex", false},
         {"window.rml", "window", false},
     };
 
@@ -205,8 +331,9 @@ TEST(UiPageLoadTest, EveryShippedDocumentLoadsWithAPopulatedBody) {
 
 TEST(UiPageLoadTest, SavedWorldSelectionUsesRealIdsAndReportsRefusals) {
     HiddenGlContext context;
-    if (!context.ready())
+    if (!context.ready()) {
         GTEST_SKIP() << context.error();
+    }
     Luminumbra::Client::Rml_UIManager ui(SourceRoot().string() + "/");
     ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
     ui.Init(context.window(), nullptr);
@@ -285,8 +412,9 @@ TEST(UiPageLoadTest, SavedWorldSelectionUsesRealIdsAndReportsRefusals) {
 
 TEST(UiPageLoadTest, PendingWorldValidationAllowsNavigationAndCannotPublishAfterReopening) {
     HiddenGlContext context;
-    if (!context.ready())
+    if (!context.ready()) {
         GTEST_SKIP() << context.error();
+    }
     std::promise<std::thread::id> started;
     Luminumbra::Client::Rml_UIManager ui(SourceRoot().string() + "/");
     ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
@@ -373,8 +501,9 @@ TEST(UiPageLoadTest, ShutdownDrainsAndReleasesMountedScreenProviders) {
 
 TEST(UiPageLoadTest, CreationCanScrollToItsActionAtSmallWindowSizes) {
     HiddenGlContext context;
-    if (!context.ready())
+    if (!context.ready()) {
         GTEST_SKIP() << context.error();
+    }
     Luminumbra::Client::Rml_UIManager ui(SourceRoot().string() + "/");
     ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
     ui.Init(context.window(), nullptr);
@@ -403,25 +532,26 @@ TEST(UiPageLoadTest, CreationCanScrollToItsActionAtSmallWindowSizes) {
 
 TEST(UiPageLoadTest, NestedBackAndEscapeRestorePauseFocus) {
     HiddenGlContext context;
-    if (!context.ready())
+    if (!context.ready()) {
         GTEST_SKIP() << context.error();
+    }
     Luminumbra::Client::Rml_UIManager ui(SourceRoot().string() + "/");
     ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
     ui.Init(context.window(), nullptr);
-    for (const auto& [button, page] :
-         {std::pair{"settings_btn", "settings"}, std::pair{"gallery_btn", "gallery"}}) {
+    const char* const button = "settings_btn";
+    for (const bool escape : {false, true}) {
         ui.RequestLoadDocument("pause.rml");
         ui.Update();
         auto* pause = ui.GetContext()->GetDocument("pause");
         ASSERT_NE(pause, nullptr);
         pause->GetElementById(button)->Click();
         ui.Update();
-        auto* child = ui.GetContext()->GetDocument(page);
+        auto* child = ui.GetContext()->GetDocument("settings");
         ASSERT_NE(child, nullptr);
-        if (std::string(page) == "settings")
-            child->GetElementById("back_btn")->Click();
-        else
+        if (escape)
             ui.KeyCallback(context.window(), GLFW_KEY_ESCAPE, 0, GLFW_PRESS, 0);
+        else
+            child->GetElementById("back_btn")->Click();
         ui.Update();
         pause = ui.GetContext()->GetDocument("pause");
         EXPECT_NE(pause, nullptr);
@@ -434,8 +564,9 @@ TEST(UiPageLoadTest, NestedBackAndEscapeRestorePauseFocus) {
 
 TEST(UiPageLoadTest, DefaultsRevertAndApplyAdvanceCheckpoint) {
     HiddenGlContext context;
-    if (!context.ready())
+    if (!context.ready()) {
         GTEST_SKIP() << context.error();
+    }
     Luminumbra::Client::Rml_UIManager ui(SourceRoot().string() + "/");
     ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
     ui.Init(context.window(), nullptr);
@@ -475,8 +606,9 @@ TEST(UiPageLoadTest, DefaultsRevertAndApplyAdvanceCheckpoint) {
 
 TEST(UiPageLoadTest, EveryControlAndHostedElementRegistered) {
     HiddenGlContext context;
-    if (!context.ready())
+    if (!context.ready()) {
         GTEST_SKIP() << context.error();
+    }
     Luminumbra::Client::Rml_UIManager ui(SourceRoot().string() + "/");
     ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui.Documents()));
     ui.Init(context.window(), nullptr);
@@ -512,9 +644,10 @@ TEST(UiPageLoadTest, EveryControlAndHostedElementRegistered) {
             }
             Rml::ElementList bindings;
             doc->GetElementsByClassName(bindings, "keybind-rebind");
-            for (auto* row : bindings)
+            for (auto* row : bindings) {
                 EXPECT_TRUE(
                     known.contains("kb_" + row->GetAttribute<Rml::String>("data-action", "")));
+            }
         }
     }
     ui.Shutdown();

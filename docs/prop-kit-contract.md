@@ -6,6 +6,9 @@ admit glass, emission and static morph targets, plus the detail budgets and LOD
 rules every kit mesh follows. It states what the engine validates today and,
 separately, what the renderer draws today.
 
+How an installed kit reaches the playable world, and what it must contain for that, is in
+@ref parts-world-kits.
+
 ## Physical material registry {#prop-kit-physical-materials}
 
 `data/common/physical_materials.json` (`luminumbra.physical_materials.v1`, schema in
@@ -652,6 +655,7 @@ in `data/common/physical_materials.json`. A class never assigns a terrain ID.
 | `subsurface` for wax, skin, fleshy petals and fruit | 0 | 0.20–0.95 / 0.10 | 0.005–0.90 | S, optional volume and diffuse transmission. Wrapped diffuse and tinted backlight |
 | `polished_metal` for buffed bare conductors | 1 | 0.05–0.35 / 0.05 | 0.35–1 | No reflection extensions. Base RGB is the normal-incidence reflection colour, no diffuse lobe |
 | `brushed_metal` for directional tool marks | 1 | 0.15–0.65 / 0.10 | 0.35–1 | Optional anisotropy. Stretch the direct GGX highlight along the rotated UV tangent, use average roughness for sky light |
+| `iridescent_metal` for tempered, anodised or oil-filmed metal | 1 | 0.05–0.55 / 0.05 | 0.35–1 | Optional iridescence. Interference dips tint the metal colour and shift with angle |
 
 Extension names in the table omit the `KHR_materials_` prefix. S permits
 optional [specular](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_specular)
@@ -760,6 +764,7 @@ for supported node connections.
 | `subsurface` | Balm wax, M 0, R 0.55. Omit volume for the warm wax preset. For a lilac portrait use R 0.65, thickness 0.006 m, attenuation distance 0.012 m and tint [0.75, 0.4, 1]. Check exported factors, since the renderer uses no Blender skin nodes |
 | `polished_metal` | Buffed metal, M 1, R 0.05–0.35, Y ≥ 0.35. Use the conductor reflection colour for Base Color |
 | `brushed_metal` | Satin metal, M 1, R 0.15–0.65, Y ≥ 0.35. Align UV +U with the highlight stretch. Use the preset or set Anisotropic 0.10–1 and verify the exported rotation in radians |
+| `iridescent_metal` | Tempered or anodised metal, M 1, R 0.05–0.55, Y ≥ 0.35. Export a constant iridescence layer with factor 0.10–1, IOR 1.2–1.8 and maximum thickness 100–800 nm |
 
 The four tideback materials can use their existing roughness maps with just
 the class declarations, subject to the measured limits. The legacy default
@@ -1015,6 +1020,15 @@ OIT. Overlaps give a weighted average with combined coverage, without
 recursive bending or cumulative absorption across separate shells. Glass
 writes no depth. Subsequent weather and aerial fog see the resolved colour
 and use the existing scene depth, so fog distance follows the background.
+
+### Close-up grain {#prop-kit-grain}
+
+Set `materials[i].extras.luminumbra_grain` to `none`, `cloth`, `wood`,
+`leather` or `stone` on every material that does not use the shared library.
+It picks the fine relief drawn within a few metres of the camera. A library
+entry carries the same value as `grain`. Any other value fails. A material
+without the field still loads: the client guesses from the words in its ID
+and logs that once, so an exporter should write it always.
 
 ### Emission {#prop-kit-emission}
 
@@ -1481,6 +1495,7 @@ Never reassign an ID. The schema tag changes for incompatible formats.
 | `maps` | Digests keyed by `base_color`, `normal`, `orm` and optionally `height`. Files are named `<id>.<key>.rgb8` except `<id>.height.r8`. |
 | `strips` (optional) | Makes the entry a trim sheet. Give 1–32 bands in increasing row order, each with a unique `id`, zero-based `first_row` and `rows` of at least two. Partition the entire height without gaps or overlaps. |
 | `macro_amplitude` (optional) | World-space tint strength from 0 through 0.5. A positive value enables tint for the whole tile or trim sheet without a wear bake. Zero or omission disables it. |
+| `grain` (optional) | Close-up relief: `none`, `cloth`, `wood`, `leather` or `stone`. Set it on every entry. Without it the client guesses from the words in the ID and logs the entry once. |
 
 Supply tightly packed headerless bytes, top row first, no padding. Base RGB
 is sRGB. Normal is linear tangent-space XYZ encoded as 0–255 for −1 to +1
@@ -1624,6 +1639,36 @@ projected role stamps pass the sampled story to `AppendPartDecals`.
 Damage weights cracks and repairs, and `FractureWeight()` exposes the
 same fraction to visual fracture or morph consumers.
 
+### Fire, frost and grime
+
+`PropAppearance::surface` holds a charred fraction, an ember glow and an edge
+grime amount, each from 0 to 1. Zero leaves the finish unchanged. Char spreads
+from patches until it covers the prop. Embers show through its cracks and add
+light to the emissive target. An entity with `CombustibleComponent` and
+`PropCombustionComponent` also takes both values from the running fire, never
+below the authored amounts. The renderer only reads fire state. The packed
+copy uses the two spare story bytes on the GPU; saved stories keep them zero.
+
+Static draws add the grime amount at a strength fixed by the material id, so
+neighbouring wall zones do not match. While snow lies on the ground, surface
+films freeze: standing water turns to smooth ice and damp pores to pale frost.
+Both need open sky and an upward face, and lying snow covers them. No ambient
+temperature reaches the renderer yet, so snow cover stands in for freezing air.
+
+### Ground contact
+
+Soil climbs the foot of a grounded prop in a ragged skirt, so a wall, rock or
+ruin stands in the ground instead of on it. The client keeps a map of 64 by 64
+one-metre cells around the viewer (`GroundPatch`). Each cell holds the terrain
+height at its centre and the average colour of the surface material there. The
+prop shader reads that map under every pixel, blending between cells, and takes
+the colour, the soil's roughness and part of the terrain normal near the
+terrain line. The skirt is 8 percent of the
+prop's height, from 4 to 45 cm; instanced props share 20 cm. It fades out 21 to
+28 m from the viewer. Upward faces keep most of their finish, so floors look
+walked clean. Leaf cards and surfaces more than 2.5 m under the terrain are
+left alone. Digging shows up within about two seconds.
+
 ## Edge wear, grime and layering {#prop-kit-wear}
 
 Kit props can draw procedural wear from the baked channel described in
@@ -1695,3 +1740,116 @@ for surfaces without a physical binding. The initial values are 0.65 for
 `matte_dielectric`, 0.08 for `painted_worn_metal` and 0 for `glass`.
 The client reads these defaults at configure time. Changing the registry
 changes its content digest. Regenerate any kit pin that covers the edited data.
+
+### Authored prop surface shader contract
+
+The CPU reference lives in `rendering/kit/SurfaceStateModel.h`,
+`rendering/kit/SurfaceDetail.h` and `rendering/PropSurface.h`. Inputs come from
+the current render snapshot. Sample in linear space. Keep these values out
+of the material registry, saved props and replay records.
+
+1. For grounded props, rocks and ruins, subtract the terrain height at world
+   XZ from fragment Y in metres. With a positive band, use
+   `smoothstep(0, 1, 1 - height / band) * clamp(terrainNormal.y, 0, 1)` for
+   terrain albedo, roughness, metalness and AO. Multiply that weight by
+   `smoothstep(0, 1, dot(propNormal, terrainNormal))` for normals. Use geometric
+   normals for the weights and normalize the blended normal in a common frame.
+   Keep opacity and response channels. Skip terrain sampling for ungrounded
+   instances, disabled bands and heights at or above the band.
+2. Composite marks, then apply `Modulate` using the authored zone ID. Multiply
+   colour by the albedo scale, then blend toward the componentwise minimum of
+   authored char and one quarter of that colour. Move roughness toward 1 by
+   the roughness gain. Copy `char_fraction` and `ember_glow` from `PresentFire`
+   into the exposure. Heat and char use the simulation's milli-unit scales.
+   Burning and residual embers emit at most the chosen ember radiance times
+   normalized heat to the fourth power. Quenching preserves char.
+3. Apply wetting once. Use `surfacePrecipitation(position)` for sky visibility
+   and collection, and the geometric normal Y for upward alignment.
+   `WeatherExposure` reads the accumulated `SnowCover::State` and surface
+   history. Supply ambient temperature in degrees Celsius. For each reservoir,
+   clamp its product with collection before multiplying by sky visibility,
+   positive normal Y and `smoothstep(0, 5, -ambientC)`. Film gets one more
+   normal Y factor and blends roughness toward 0.08 for ice. Pore water
+   supplies frost. Combine frost and snow as
+   `cover = 1 - (1 - 0.5 * frost) * (1 - snow)`. Blend toward the snow colour
+   and roughness 0.9 and attenuate ember emission by `1 - cover`. Apply snow
+   once on any path that also runs deferred snow.
+
+#### Detail sampling
+
+`DetailParameters` occupies two consecutive std140 vec4s. The opt-in
+`sampler2DArray` uses repeating linear RGBA8 with a full mip chain. In layer
+order the tiles are cloth weave, wood grain, leather grain and stone grain.
+Use the authored detail mask when resolving `Detail`. The first vector carries
+layer, repeats per metre, normal scale and roughness scale. The second carries
+mip bias, height in tile UV units, step count and fade. A negative layer skips
+the sample. Use the original gradients through parallax traversal.
+
+```glsl
+void applyGrain(sampler2DArray tiles, vec4 grain, vec4 relief,
+                vec2 uvMetres, vec3 tangentView,
+                inout vec3 tangentNormal, inout float roughness) {
+    vec2 uv = uvMetres * grain.y;
+    vec2 dx = dFdx(uv) * exp2(relief.x);
+    vec2 dy = dFdy(uv) * exp2(relief.x);
+    if (grain.x < 0.0 || relief.w <= 0.0) return;
+    int steps = clamp(int(relief.z), 0, 24);
+    if (steps > 0 && tangentView.z > 0.0) {
+        vec2 ray = tangentView.xy * (relief.y / max(tangentView.z, 0.2));
+        for (int i = 0; i < steps; ++i) {
+            float h = textureGrad(tiles, vec3(uv, grain.x), dx, dy).a;
+            if (float(i) / float(steps) >= 1.0 - h) break;
+            uv -= ray / float(steps);
+        }
+    }
+    vec3 data = textureGrad(tiles, vec3(uv, grain.x), dx, dy).rgb * 2.0 - 1.0;
+    vec3 mapped = tangentNormal + vec3(data.xy * (grain.z * relief.w), 0.0);
+    if (dot(mapped, mapped) > 0.0) tangentNormal = normalize(mapped);
+    roughness = clamp(roughness + data.z * grain.w * relief.w, 0.0, 1.0);
+}
+```
+
+#### Tangent finish and distance policy
+
+Use the rotated UV tangent and its orthogonal bitangent. Signed anisotropy
+exchanges the axes for negative values. Square the returned perceptual
+roughnesses for the two GGX widths. Reciprocal stretching preserves their
+product before the evaluation floor. For the half-vector H in this frame,
+use the normalized distribution in `SurfaceDetail.h`.
+
+For metallic film, multiply the conductor F0 by `Iridescence` before Fresnel.
+With film IOR clamped to 1.2–1.8 and thickness clamped to 100–800 nm, the
+round-trip path is `2 * thickness * sqrt(ior² - 1 + cosView²)`. Divide by
+650, 530 and 460 nm respectively. For the fractional cycles t, attenuate
+each channel by `1 - 0.85 * amount * smoothstep(0, 1, 2 * min(t, 1 - t))`.
+Amount is metalness times film strength times distance fade. Zero strength
+or absent film gives white. Keep the base diffuse budget and emission separate.
+
+| Effect | Last mesh level | Full through | Off at |
+| --- | --- | --- | --- |
+| Parallax, 4–24 steps and at most 0.04 UV height when enabled | LOD0 | 3.75 m | 5 m |
+| Grain normal and roughness | LOD1 | 15 m | 20 m |
+| Anisotropy and film | LOD1 | 30 m | 40 m |
+
+Fade with a smooth cubic between the distance limits. Static submissions
+measure to the nearest point of the world bounds. They scale the existing
+brushed and pearl strengths and select polished (metal) or glossy at
+the cutoff, on merged proxies or from LOD2. The base roughness, metalness
+and dielectric F0 remain available.
+
+`static_asset.frag` samples grain on unit 15 as `u_grain`. The engine generates
+the four tiles in `rendering/kit/GrainTiles.h`, so kits ship none. The words of
+the material ID choose the tile: `wood`, `stone`, `cloth`, `leather` and close
+relatives such as `oak` or `linen`. Other IDs take no grain.
+`rendering/static_scene/StaticGrain.h` measures metres per UV unit from the
+mesh, so grain keeps its real size on any chart. A mesh without UVs takes none.
+
+Creatures wear a coat chosen by the words of their species ID in
+`rendering/kit/CreatureCoat.h`: feathers for birds, fur for most mammals, none
+for skinks and unknown IDs. `g_buffer.frag` writes finish 9 with the axis across
+the hairs, and the lighting pass stretches the highlight along that axis with
+the same distribution and distance fade. It never changes the simulation.
+
+Metallic film ships as the `iridescent_metal` class. It uses the pearl finish
+tag with metalness 1, and the lighting pass switches to the conductor formula by
+metalness. Beyond the cutoff it becomes polished metal, not glossy dielectric.

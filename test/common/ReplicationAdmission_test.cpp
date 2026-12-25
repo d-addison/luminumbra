@@ -582,13 +582,16 @@ TEST(ReplicationAdmission, BothDirectionsRejectWrongVersionIdAndOtherIdentityFie
              {std::uint16_t{1},
               std::uint16_t{2},
               std::uint16_t{3},
+              std::uint16_t{4},
               static_cast<std::uint16_t>(kLockstepProtocolVersion + 1)}) {
             auto peer = compatible;
             peer.protocol_version = version;
             auto state = Waiting(role, local);
             state.OnFrame(EncodeHello(peer), FrameDelivery::Reliable);
             EXPECT_TRUE(state.failed());
-            EXPECT_EQ(state.reason(), "protocol version mismatch");
+            EXPECT_EQ(state.reason(),
+                      "Unsupported lockstep protocol (local 5, peer " + std::to_string(version) +
+                          "). Both sides need the same game version.");
         }
         for (int field = 0; field < 4; ++field) {
             auto peer = compatible;
@@ -705,6 +708,39 @@ TEST(ReplicationAdmission, JoinDeadlineStartsAtSuccessfulHelloEnqueue) {
     EXPECT_FALSE(state.failed());
     state.CheckDeadline(1150);
     EXPECT_EQ(state.reason(), "admission ack timeout");
+}
+
+TEST(ReplicationAdmission, AJoinerCanWaitForAHostThatIsStillLoading) {
+    Pair pair;
+    pair.join.AllowHostLoading();
+    pair.join.Begin(0);
+    pair.join.PumpAdmission(0);
+    for (std::uint64_t now = 1; now < kHostLoadingTimeoutTicks; ++now)
+        pair.join.PumpAdmission(now);
+    ASSERT_FALSE(pair.join.admission().failed());
+    // The host has finished loading and only now reads the waiting Hello.
+    pair.host.Begin(0);
+    pair.host.PumpAdmission(0);
+    pair.join.PumpAdmission(kHostLoadingTimeoutTicks - 1);
+    EXPECT_TRUE(pair.host.admission().admitted());
+    EXPECT_TRUE(pair.join.admission().admitted());
+}
+
+TEST(ReplicationAdmission, WaitingForALoadingHostStillEnds) {
+    ReplicationAdmissionState join(ReplicationAdmissionRole::Joiner, Identity(1), 0);
+    join.AllowHostLoading();
+    join.Begin(0);
+    join.OnHelloSendResult(true, 0);
+    join.CheckDeadline(kHostLoadingTimeoutTicks - 1);
+    EXPECT_FALSE(join.failed());
+    join.CheckDeadline(kHostLoadingTimeoutTicks);
+    EXPECT_EQ(join.reason(), "admission ack timeout");
+
+    ReplicationAdmissionState host(ReplicationAdmissionRole::Host, Identity(0), 1);
+    host.AllowHostLoading();
+    host.Begin(0);
+    host.CheckDeadline(kAdmissionTimeoutTicks);
+    EXPECT_EQ(host.reason(), "admission Hello timeout");
 }
 
 } // namespace

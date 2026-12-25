@@ -1782,6 +1782,30 @@ void PrepareWaterSession(world::GameSession& session,
               Systems::RegionalWater::kSimulationRingColumns);
 }
 
+TEST(RegionalWaterSession, BudgetMeasuresEveryRegionPhaseOnEveryTick) {
+    const TestSupport::HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    const world::GameSession::AuthorityProfileOptions profile{.regional_water = true};
+    world::GameSession session(profile, world::GameSession::AuthorityProfileTestOnly{});
+    ASSERT_NO_FATAL_FAILURE(PrepareWaterSession(session, root, jobs));
+    constexpr std::uint64_t ticks = 4;
+    session.SetSimBudgetTelemetryEnabled(true);
+    for (std::uint64_t tick = 0; tick < ticks; ++tick)
+        ASSERT_EQ(session.TickSimulation(SECONDS_PER_TICK), 1u);
+    ASSERT_FALSE(session.GetRegionSchedulerFault());
+    const auto& budget = session.GetSimBudgetTelemetry();
+    using luminumbra::simulation::SimRegionStage;
+    for (const auto stage : {SimRegionStage::RegionSchedule,
+                             SimRegionStage::FieldPages,
+                             SimRegionStage::RegionalWater}) {
+        SCOPED_TRACE(static_cast<int>(stage));
+        EXPECT_EQ(budget.Summarize(stage).samples, ticks);
+    }
+    EXPECT_GT(budget.Summarize(SimRegionStage::RegionSchedule).work_total, 0u);
+    EXPECT_GT(budget.Summarize(SimRegionStage::RegionalWater).work_total, 0u);
+}
+
 TEST(RegionalWaterSession, CallbackSourcesAffectCurrentTickWithActiveAndIdleFoliage) {
     for (const bool remove : {false, true}) {
         for (const bool deferred : {false, true}) {
@@ -4735,7 +4759,7 @@ TEST(RegionalWaterCadence, ReopenPreservesCursorDebtAndSealedMass) {
         ASSERT_TRUE(service.save_world(live, save, &errors));
         nlohmann::json metadata = {{"container_version", P::WorldSaveService::kContainerVersion},
                                    {"terrainGenerationRevision", 1},
-                                   {"authorityRulesRevision", 25}};
+                                   {"authorityRulesRevision", 26}};
         WorldClock(4).write_metadata(metadata);
         ASSERT_TRUE(P::WorldSaveService::save_metadata_and_active_regions(
             metadata.dump(), ledger, save, &errors));

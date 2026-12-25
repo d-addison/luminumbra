@@ -98,6 +98,21 @@ class AssetAcquisition(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Decompressed archive"):
             self.install(local=self.archive)
 
+    def test_file_limit_accepts_1024_and_refuses_1025(self):
+        self.files = {f"parts/p{index:04}.lmesh": b"%d" % index for index in range(1024)}
+        self.pack, self.archive = self.make_archive(self.files)
+        target = self.install(local=self.archive)
+        self.assertEqual(sum(path.is_file() for path in target.rglob("*")), 1024)
+        self.files["parts/extra.lmesh"] = b"x"
+        self.pack, self.archive = self.make_archive(self.files)
+        with self.assertRaisesRegex(ValueError, "count"):
+            acquire.install(self.pack, self.root / "second", self.cache, local=self.archive)
+        self.assertFalse((self.root / "second").exists())
+
+    def test_client_and_acquire_share_the_file_limit(self):
+        source = Path(__file__).resolve().parents[2] / "src/luminumbra_common/core/InstalledPacks.cpp"
+        self.assertIn(f"kMaxKitFiles = {acquire.MAX_FILES};", source.read_text(encoding="utf-8"))
+
     def test_unsafe_manifest_paths_are_refused(self):
         for path in ["../out", "/out", "C:/out", "data\\out", "data/../out", "data//out", "./out",
                      "data/CON.txt", "data/leaf.", "data/leaf "]:

@@ -13,6 +13,7 @@ uniform float u_time; // shared with the fragment stage (set once on the program
 out VS_OUT {
     vec3 world_pos;
     vec3 world_normal;
+    float body; // 1 on open water, falling to 0 on a film too thin to stand
 } vs_out;
 
 // ===========================================================================
@@ -75,6 +76,12 @@ void main()
     gerstner_wave(normalize(vec2( 1.00,  0.22)), 26.0, 0.16, 0.16, 0.55, base_xz, u_time, disp, nrm);
     gerstner_wave(normalize(vec2( 0.55, -0.84)), 17.0, 0.095, 0.22, 0.72, base_xz, u_time, disp, nrm);
     gerstner_wave(normalize(vec2(-0.72,  0.50)), 11.0, 0.055, 0.26, 0.95, base_xz, u_time, disp, nrm);
+
+    // The mesher marks thin films in the normal's X. A swell on a film a few
+    // centimetres deep would lift its straight cell edges clear of the ground.
+    vs_out.body = 1.0 - clamp(a_normal.x, 0.0, 1.0);
+    disp *= vs_out.body;
+    nrm = mix(vec3(0.0, 1.0, 0.0), nrm, vs_out.body);
 
     world_pos_4.xyz += disp;
     vs_out.world_pos = world_pos_4.xyz;

@@ -103,17 +103,22 @@ void ReplicationAdmissionState::OnBodyReplySendResult(bool sent) {
         m_phase = ReplicationAdmissionPhase::Admitted;
 }
 
+void ReplicationAdmissionState::AllowHostLoading() {
+    if (m_role == ReplicationAdmissionRole::Joiner)
+        m_limit = kHostLoadingTimeoutTicks;
+}
+
 void ReplicationAdmissionState::CheckDeadline(std::uint64_t now) {
     if ((m_phase == ReplicationAdmissionPhase::AwaitBodyHello ||
          m_phase == ReplicationAdmissionPhase::AwaitBodyReply) &&
-        now >= m_started && now - m_started >= kAdmissionTimeoutTicks) {
+        now >= m_started && now - m_started >= m_limit) {
         Fail("body handshake timeout");
         return;
     }
     if ((m_phase == ReplicationAdmissionPhase::AwaitHello ||
          m_phase == ReplicationAdmissionPhase::AwaitAck ||
          m_phase == ReplicationAdmissionPhase::SendingAck) &&
-        now >= m_started && now - m_started >= kAdmissionTimeoutTicks) {
+        now >= m_started && now - m_started >= m_limit) {
         Fail(m_role == ReplicationAdmissionRole::Host ? "admission Hello timeout"
                                                       : "admission ack timeout");
     }
@@ -165,9 +170,8 @@ ReplicationAdmissionState::OnFrame(const std::vector<std::uint8_t>& frame, Frame
     }
     // Inspect version before the shared decoder rejects unsupported versions,
     // so admission retains its specific protocol mismatch diagnostic.
-    if (length >= 7 &&
-        (frame[10] != static_cast<std::uint8_t>(kLockstepProtocolVersion) || frame[11] != 0)) {
-        Fail("protocol version mismatch");
+    if (const auto problem = UnsupportedHelloVersion(frame); !problem.empty()) {
+        Fail(problem);
         return ReplicationAdmissionAction::Discard;
     }
     HelloMsg peer;
@@ -180,6 +184,9 @@ ReplicationAdmissionState::OnFrame(const std::vector<std::uint8_t>& frame, Frame
     } else if (m_local.protocol_version != kLockstepProtocolVersion ||
                peer.protocol_version != m_local.protocol_version) {
         Fail("protocol version mismatch");
+    } else if (const auto result = NegotiateSessionProtocol(m_local.protocol, peer.protocol);
+               !result.accepted) {
+        Fail(result.reason);
     } else if (m_local.system_config_identity.empty() || peer.system_config_identity.empty() ||
                peer.system_config_identity != m_local.system_config_identity) {
         Fail("SystemConfig identity mismatch");

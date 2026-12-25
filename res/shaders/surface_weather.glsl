@@ -9,6 +9,7 @@ uniform mat4 u_surfaceCatchment; // change in water and snow relative to open gr
 uniform vec4 u_surfaceResponse; // retention, darkening, roughness delta, drying rate
 uniform mat4 u_surfaceGround;   // rock, soil, grass, sand
 uniform int u_retentionMask;
+uniform float u_surfaceCold = 0.0; // 0 thawed, 1 freezing
 
 float surfaceSample(mat4 field, vec2 cell) {
     vec2 p = clamp(cell, 0.0, 3.0);
@@ -45,8 +46,8 @@ float localSnowCover(float cover, vec3 position, float up) {
     return clamp(cover * exposure.y, 0.0, 1.0) * exposure.x * clamp(up, 0.0, 1.0);
 }
 
-void applySurfaceWeather(inout vec4 material, vec3 position, float up, float ao,
-                         vec4 response, float mask, bool terrain) {
+// Film, pore water, dust and damp age here, before roofs and collection.
+vec4 surfaceHistoryAt(vec3 position) {
     vec4 history = u_surfaceHistory;
     if (u_surfaceGrid.z > 0.0) {
         vec2 cell = (position.xz - u_surfaceGrid.xy) * u_surfaceGrid.z;
@@ -54,6 +55,28 @@ void applySurfaceWeather(inout vec4 material, vec3 position, float up, float ao,
                           surfaceSample(u_surfaceDust, cell), surfaceSample(u_surfaceMoss, cell));
         history = mix(history, local, surfaceCoverage(cell));
     }
+    return history;
+}
+
+// Pore water freezes to frost and a standing film to ice, only under open sky.
+// Same masks as SurfaceStateModel::Freeze. Snow settles on top afterwards.
+void applyFrozenWater(inout vec4 material, inout float metallic, vec3 position, float up) {
+    if (u_surfaceCold <= 0.0 || up <= 0.0) return;
+    vec2 water = surfaceHistoryAt(position).xy;
+    vec2 exposure = surfacePrecipitation(position);
+    vec2 frozen = clamp(water * exposure.y, 0.0, 1.0) * exposure.x * min(up, 1.0) * u_surfaceCold;
+    float ice = frozen.x * min(up, 1.0);
+    material.rgb = mix(material.rgb, material.rgb * 0.55 + vec3(0.16, 0.20, 0.24), 0.7 * ice);
+    material.a = mix(material.a, 0.12, ice);
+    float frost = 0.6 * frozen.y * (1.0 - ice);
+    material.rgb = mix(material.rgb, vec3(0.78, 0.83, 0.90), frost);
+    material.a = mix(material.a, 0.78, frost);
+    metallic *= 1.0 - max(0.7 * ice, frost);
+}
+
+void applySurfaceWeather(inout vec4 material, vec3 position, float up, float ao,
+                         vec4 response, float mask, bool terrain) {
+    vec4 history = surfaceHistoryAt(position);
     if (all(equal(history, vec4(0.0))) || up < -0.25) return;
 
     vec2 exposure = surfacePrecipitation(position);

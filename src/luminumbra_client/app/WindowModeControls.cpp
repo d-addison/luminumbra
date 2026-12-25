@@ -144,12 +144,4 @@ bool ReadPhotoCapturePixels(int width, int height, std::vector<unsigned char>& p
     return true;
 }
 
-bool WriteCaptureThumbnailTga(const std::filesystem::path& path,
-                              int srcW,
-                              int srcH,
-                              const std::vector<unsigned char>& rgb,
-                              int maxDim) {
-    return Luminumbra::Rendering::WritePixelBufferThumbnailTga(path, srcW, srcH, rgb, maxDim);
-}
-
 } // namespace Luminumbra::Client::App

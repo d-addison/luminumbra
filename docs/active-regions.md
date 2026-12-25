@@ -86,7 +86,9 @@ before scheduling, after movement and births, and at save/load boundaries.
 Creatures sharing a region hold it until the final departure. Releasing the
 flag leaves every other eviction condition in force, including ambient pages
 and completed work. Live runtime-only creatures also protect their current
-region through the ownership probe.
+region through the ownership probe. The optional
+[regional wildlife history](creature-entities.md)
+records first population separately and survives record eviction.
 
 Idle retention probes ownership only for otherwise evictable records. On the first ownership probe that needs it each tick,
 the host collects region keys for pending work, plants and live creatures.
@@ -154,6 +156,10 @@ Recovery verifies identities again, refuses removal of foreign and unknown artif
 Receipt streams write journal v6 with stable_volume as two unsigned 64-bit words encoding exact Windows volume GUID bits from the verified open handle independent of drive-letter remounts and filename aliases, or POSIX {st_dev, 1}, reserve {0, 0} for unavailable identity, retain v5 decoding, preserve immutable receipt identities across phase records, retain the 16 MiB journal limit, reserve completion capacity before forward publication, and bound save-root discovery by the existing member ceiling.
 NTFS abrupt VM reset qualification remains pending in a later native slice.
 World-owned v6 removal, publication retirement and recorded staging cleanup use explicit namespace completion, with empty never-committed save-root, chunks and chunks/region directories excluded because they hold no committed state and non-world removals plus ledger staging cleanup excluded and unqualified on Windows under issue #1324.
+
+Removals outside world saves, chiefly deleting a user graphics preset (`user_<slug>.json` through `remove_file_and_staging`), are not covered by the recovery journal or its receipts.
+On Windows the directory barrier after such a removal does nothing, so their crash durability is unqualified: after a crash or power loss a deleted preset, or its staging file, can reappear.
+No standalone receipt inventory exists for these artifacts and the removal behaviour is unchanged; adding one would be a journal format change that needs owner approval.
 Client periodic and pressure saves use the same entry, digest and capture-content refusal gate as exit saves.
 Region digest operations copy only each region's inputs and admit the index once per operation, invalidating that admission on publication while checking actual region bytes on every read, and water authority synchronization visits only queued dirty chunks.
 
@@ -214,7 +220,7 @@ ceiling starts at the restored WorldClock tick without executing a tick, so
 an immediate edit or pin can be saved before simulation advances.
 No old-world migration occurs. Corrupt, truncated, oversized, duplicate,
 misordered or inconsistent records refuse with `Corrupt active-region ledger.`
-A valid magic followed by a version greater than 3 refuses distinctly with
+A valid magic followed by a version greater than 4 refuses distinctly with
 `Unsupported future active-region ledger version.` Version zero is corrupt.
 A save containing the ledger requires `sim.active_regions`; opening or writing
 with it off refuses as incompatible configuration. Older engine builds refuse
@@ -231,14 +237,13 @@ behaviour, with no new files, bytes or hash terms.
 
 All integers are little endian, signed integers use two's complement, floats
 are IEEE binary32 (finite, with positive zero as the sole zero encoding),
-and the following table shows historical versions 1 and 2 with version 3
-using the value 3 in the same version field.
+and the version field identifies the extension set.
 The header is exactly 56 bytes:
 
 | Offset | Bytes | Value |
 |---|---:|---|
 | 0 | 4 | ASCII ARL1 |
-| 4 | 2 | version = 1 or 2 |
+| 4 | 2 | version = 1 through 4 |
 | 6 | 2 | reserved zero |
 | 8 | 8 | canonical scheduler tick; advances only when scheduling runs |
 | 16 | 8 | validation ceiling; observational restored clock bound |
@@ -268,7 +273,7 @@ Each record is exactly 104 bytes, sorted uniquely by signed X then Z:
 | 88 | 8 | u64 water cursor |
 | 96 | 8 | u64 frozen simulation content digest |
 
-Version 1 has no extensions. Versions 2 and 3 use the same header and records, then
+Version 1 has no extensions. Versions 2 through 4 use the same header and records, then
 a LE u32 `ext_len` followed by exactly that many extension bytes. Each extension
 is a TLV: LE u16 type, LE u32 value length, then the value bytes. Types must be
 strictly ascending, with no duplicates; unknown types, truncated values and
@@ -281,16 +286,18 @@ provided no legacy historical digest remains. A version 1 reload conservatively
 treats all historical digests as legacy, including any refreshed before saving.
 The encoder emits version 1 when the extension set is empty, version 2 when
 type 2 is the only extension, and version 3 whenever any of types 1 (persistent
-id allocator), 4 (energy ages), 5 (water debts) or 6 (completed work) is present,
-optionally with type 2, while readers retain historical extended-v2 compatibility
-and refuse envelope versions above 3 as future formats.
-The declaration belongs only to the persistence envelope and adds no canonical
-hash term.
+id allocator), 4 (energy ages), 5 (water debts), 6 (completed work) or 7
+(foliage completion) is present without a creature binding. A type 3 creature
+binding selects version 4, which also permits type 8 population history.
+Readers retain historical extended-v2 compatibility and refuse envelope
+versions above 4 as future formats.
+The frozen projection declaration belongs only to the persistence envelope
+and adds no canonical hash term.
 
 The footer is one LE u64 FNV-1a-64 checksum over every preceding byte, including
 the extension length and TLVs (offset basis 14695981039346656037, multiplier
 1099511628211). Total length must be exactly 56 + count * 104 + 8 for version 1,
-or 56 + count * 104 + 4 + ext_len + 8 for versions 2 and 3. Files are capped at
+or 56 + count * 104 + 4 + ext_len + 8 for versions 2 through 4. Files are capped at
 109,051,979 bytes before allocation. No trailing bytes, padding, native structs,
 section omission or alternate encodings are accepted. Stamps cannot exceed the
 validation ceiling, counters cannot exceed the hold or both be nonzero, phases

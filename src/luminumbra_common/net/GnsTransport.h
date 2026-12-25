@@ -40,8 +40,9 @@ public:
     GnsTransport(const GnsTransport&) = delete;
     GnsTransport& operator=(const GnsTransport&) = delete;
 
-    bool Listen(std::uint16_t port);                           // host
-    bool Connect(const std::string& host, std::uint16_t port); // client
+    bool Listen(std::uint16_t port);                             // host
+    bool Listen(std::uint16_t port, const std::string& address); // host on one address
+    bool Connect(const std::string& host, std::uint16_t port);   // client
 
     bool SendFrame(const std::vector<std::uint8_t>& frame,
                    FrameDelivery delivery = FrameDelivery::Reliable) override;

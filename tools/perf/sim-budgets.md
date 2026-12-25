@@ -76,17 +76,18 @@ Capture recomputes both common-data and preset hashes after all three runs and
 refuses to publish `capture.json` if either changed during capture.
 
 Positive stage maxima and the maximum of the summed per-tick traces receive
-integer ceiling headroom of 3/2. All three presets measured a total maximum
-of 147526 and pin a total limit of 221289. Stage maxima are not summed to
-derive that total limit.
+integer ceiling headroom of 3/2. The measured total maxima are 144264 for
+default, 144243 for mountains and 143788 for archipelago, which pin total
+limits of 216396, 216365 and 215682. Stage maxima are not summed to derive
+those total limits.
 
 The proposal emitter deliberately leaves `idle` (samples > 0, maximum work 0)
 limits null for calibration. The schema permits zero, and the checker treats
 zero as pinned: any positive work exceeds it. The committed baseline pins
-every zero-work stage to zero, symmetrically across stages and presets. This
-includes animation, instinct, perception, locomotion, energy, irrigation,
-disease, fire, circadian, events and server_streaming, each of which has 600
-samples. They remain expected-active; their zero counts describe this fixed
+every zero-work stage to zero. In all three presets this includes animation,
+instinct, perception, locomotion, energy, irrigation, disease and fire, each
+of which has 600 samples; archipelago also does no packs or server_streaming
+work. They remain expected-active; their zero counts describe this fixed
 workload's participants or submissions, not an absence of execution. New work
 requires measurement and an explicit budget update, rather than an arbitrary
 minimum allowance. Durations still do not gate.
@@ -155,6 +156,7 @@ for preset, data in proposal["presets"].items():
             entry["max_work_per_tick"] = 0
 budgets["identity"]["revision"] = None
 budgets["identity"]["fixture_hash"] = None
+budgets["identity"].pop("preset_hash", None)
 Path("tools/perf/baselines/sim-budgets.json").write_text(
     json.dumps(budgets, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 PY

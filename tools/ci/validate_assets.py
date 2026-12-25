@@ -14,12 +14,8 @@ from pathlib import Path
 
 ROOTS = ("data/", "docs/assets/", "test/fixtures/", "test/rendering/shader_scenes/references/", "worlds/")
 RULES = (
+    ("data/textures/ground/", "MIT", "Luminumbra tools/assets/ground_textures.py"),
     ("data/fonts/Lora/", "OFL-1.1", "Lora"),
-    ("data/textures/terrain/soil/", "CC0-1.0", "ambientCG Ground048"),
-    ("data/textures/terrain/grass/", "CC0-1.0", "ambientCG Grass003"),
-    ("data/textures/terrain/rock/", "CC0-1.0", "ambientCG Rock028"),
-    ("data/textures/terrain/sand/", "CC0-1.0", "ambientCG Ground087"),
-    ("data/textures/terrain/deepslate/", "CC0-1.0", "ambientCG Gravel040"),
     ("test/fixtures/dem/", "LicenseRef-Public-Domain", "documented DEM fixtures"),
     ("data/", "MIT", "Luminumbra first-party runtime data"),
     ("docs/assets/", "MIT", "Luminumbra documentation assets"),

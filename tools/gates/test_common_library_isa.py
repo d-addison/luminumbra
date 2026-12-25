@@ -69,6 +69,11 @@ class CommonLibraryIsaContract(unittest.TestCase):
                 lines.extend(['if(NOT flags STREQUAL "' + ';'.join(expected) + '")',
                               'message(FATAL_ERROR "incorrect baseline options: ${flags}")',
                               'endif()'])
+        # The shared object libraries need real toolchain targets; only the entry
+        # properties matter here.
+        lines += ["add_library(" + name + " INTERFACE)"
+                  for name in ("luminumbra_look_model", "luminumbra_hybrid_rt_gi",
+                               "luminumbra_hybrid_lighting")]
         for application in ("client", "server"):
             prefix = root + '/src/luminumbra_' + application
             lines.extend(['include("' + prefix + '/sources.cmake")',

@@ -1,5 +1,6 @@
 # tools/CMakeLists.txt
 
+if(NOT LUMINUMBRA_ENGINE_ONLY)
 # Only the composed build has the private simulation implementation.
 add_subdirectory(sdk/session)
 
@@ -13,6 +14,7 @@ luminumbra_configure_first_party_target(luminumbra_active_regions_dump)
 luminumbra_pin_fp_determinism(luminumbra_active_regions_dump)
 if(MINGW)
     target_link_options(luminumbra_active_regions_dump PRIVATE -municode)
+endif()
 endif()
 
 option(LUMINUMBRA_BUILD_TOOLS "Build optional command-line content tools" OFF)
@@ -134,6 +136,7 @@ target_include_directories(asset_processor SYSTEM PRIVATE
 # is not held to the project's -Werror warning policy.
 target_link_libraries(asset_processor PRIVATE kit_lod kit_finish luminumbra_matlib meshoptimizer stb_headers nlohmann_json::nlohmann_json)
 
+if(NOT LUMINUMBRA_ENGINE_ONLY)
 # CPU-only station discovery uses the common query surface without a server lifecycle.
 add_executable(luminumbra_station_discovery station_discovery.cpp HydroDomain.cpp)
 target_link_libraries(luminumbra_station_discovery PRIVATE luminumbra_common)
@@ -154,7 +157,7 @@ luminumbra_pin_fp_determinism(world_anomaly_checks)
 add_executable(luminumbra_world_anomaly_sweep
     world_anomaly_sweep.cpp
     HydroDomain.cpp
-    ../src/luminumbra_client/WorldDressing.cpp
+    ../src/luminumbra_client/WorldScatter.cpp
 )
 target_include_directories(luminumbra_world_anomaly_sweep PRIVATE
     ../src ../src/luminumbra_client)
@@ -177,6 +180,7 @@ if(NOT LUMINUMBRA_STATION_ENGINE_REVISION)
 endif()
 target_compile_definitions(luminumbra_station_discovery PRIVATE
     LUMINUMBRA_STATION_ENGINE_REVISION="${LUMINUMBRA_STATION_ENGINE_REVISION}")
+endif()
 
 option(LUMINUMBRA_ENABLE_PREFAB_RUNTIME "Build the optional compiled prefab ECS runtime and inspector" OFF)
 option(LUMINUMBRA_ENABLE_STATIC_PREVIEW "Build the neutral production static renderer and installed capture host" OFF)
@@ -322,6 +326,12 @@ set(CMAKE_CXX_LINKER_LAUNCHER [==[@CMAKE_CXX_LINKER_LAUNCHER@]==] CACHE STRING "
         COMMAND "${Python3_EXECUTABLE}" -I -B
                 "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_terrain_winding_contract.py")
     set_tests_properties(TerrainWindingContract
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME VertexFormatContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_vertex_format_contract.py")
+    set_tests_properties(VertexFormatContract
         PROPERTIES LABELS "ci;tools" TIMEOUT 30)
     add_test(
         NAME WaterMeshContract
@@ -2321,6 +2331,11 @@ set(CMAKE_CXX_LINKER_LAUNCHER [==[@CMAKE_CXX_LINKER_LAUNCHER@]==] CACHE STRING "
         COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_self_hosted_listener.py")
     set_tests_properties(SelfHostedListenerContract
         PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+    add_test(
+        NAME SelfHostedBridgeContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_self_hosted_bridge.py")
+    set_tests_properties(SelfHostedBridgeContract
+        PROPERTIES LABELS "ci;tools" TIMEOUT 30)
     # Disjoint policy partitions preserve every unittest case and the 30s deadline.
     # Direct Python invocation and unittest discovery still execute the full suite.
     # Partition 9 reserves two slots for its bounded route-grid overlap.
@@ -2576,6 +2591,12 @@ set(CMAKE_CXX_LINKER_LAUNCHER [==[@CMAKE_CXX_LINKER_LAUNCHER@]==] CACHE STRING "
                 BinarySbomValidatorTests ResolveReleaseTargetTests
                 WindowsPortabilityTests RunnerDecodingTests)
     set_tests_properties(ReleaseVerifyHelpersContract
+        PROPERTIES LABELS "release;tools" TIMEOUT 60)
+    add_test(
+        NAME ReleaseSigningContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/release/test_release_signing.py")
+    set_tests_properties(ReleaseSigningContract
         PROPERTIES LABELS "release;tools" TIMEOUT 60)
     add_test(
         NAME BinaryIdentityScriptContract

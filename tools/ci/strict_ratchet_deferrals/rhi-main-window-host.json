@@ -1,0 +1,5 @@
+{
+  "schema": 1,
+  "full_tree_inputs": "a2c1b4476140f99645bd4d97a01554407ad3a28101b3b42858c3e405c399e458",
+  "reason": "Registering the shared window host in the client and independent static preview and adding capture fixtures to the rendering test manifest selects the full compiler matrix. The integrated verification queue covers the changed translation units."
+}

@@ -116,6 +116,7 @@ REQUIRED_THREAT_MODEL_SECTIONS = (
 REQUIRED_FUZZ_TARGETS = (
     "save-loader-corruption-corpus",
     "network-wire-framing",
+    "server-discovery",
     "kit-glb-manifest",
     "luau-sandbox-escape",
 )
@@ -549,6 +550,23 @@ def _collect_vendored_dependencies(root: Path) -> list[DependencyRecord]:
         relationship="DEPENDS_ON",
         purpose="LIBRARY",
         sha256=cgltf_sha,
+    ))
+
+    # Monocypher vendored under vendor/monocypher (Ed25519 mod signatures)
+    monocypher_version = re.search(
+        r"^// Monocypher version ([0-9.]+)$",
+        _read_text(root / "vendor/monocypher/monocypher.c"), re.MULTILINE)
+    if not monocypher_version:
+        raise AuditError("vendor/monocypher/monocypher.c: missing version header")
+    records.append(DependencyRecord(
+        name="monocypher",
+        version=monocypher_version.group(1),
+        download_location="https://github.com/LoupVaillant/Monocypher",
+        acquisition="vendored",
+        source_file="vendor/monocypher",
+        relationship="DEPENDS_ON",
+        purpose="LIBRARY",
+        sha256=_hash_directory(root / "vendor/monocypher"),
     ))
 
     # RenderDoc header vendored under vendor/renderdoc

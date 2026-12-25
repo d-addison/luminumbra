@@ -4,7 +4,7 @@
 // Two halves, one file:
 //
 //   (a) Codegen fidelity: the GENERATED shared constant
-//       luminumbra::core::config_constants::kMoonlightStrength / kMoonlightColor
+//       luminumbra::core::config_constants::kMoonlightColor
 //       (src/luminumbra_common/core/ConfigConstants.gen.h, emitted by
 //       tools/config_codegen.py --emit-constants) must equal the config DEFAULT authored
 //       in ConfigSchema.json. The schema JSON is read here as the INDEPENDENT source of
@@ -72,21 +72,24 @@ const nlohmann::json& SchemaParamDefault(const nlohmann::json& schema,
 
 // ---- config-side rollback predicate (mirror of Shader::Reload / ValidateReflectedLayout) ----
 
+// The schema default of render.circadian.amplitude.
+constexpr float kDefaultAmplitude = 1.0f;
+
 struct ValidationResult {
     bool ok = false;
     std::string diagnostic;
 };
 
-// The config "expected layout": moonlight strength is a finite non-negative scale and each
-// color component is a finite normalized channel in [0,1]. A candidate that violates this
+// The config "expected layout": circadian amplitude is a finite non-negative scale and each
+// moonlight color component is a finite normalized channel in [0,1]. A candidate that violates this
 // contract is the config analogue of a reflected-layout mismatch. Resolved values fall back
 // to the GENERATED defaults when unset, so an all-default / moonlight-absent config is valid.
 ValidationResult ValidateConfig(const SystemConfig& c) {
-    const float strength = c.param(SysParam::MoonlightStrength, kc::kMoonlightStrength);
-    if (!std::isfinite(strength) || strength < 0.0f) {
+    const float amplitude = c.param(SysParam::CircadianAmplitude, kDefaultAmplitude);
+    if (!std::isfinite(amplitude) || amplitude < 0.0f) {
         return {false,
-                "render.moonlight.strength must be finite and >= 0 (got " +
-                    std::to_string(strength) + ")"};
+                "render.circadian.amplitude must be finite and >= 0 (got " +
+                    std::to_string(amplitude) + ")"};
     }
     const glm::vec3 color = c.param3(SysParam::MoonlightColor, kc::kMoonlightColor);
     for (int i = 0; i < 3; ++i) {
@@ -134,10 +137,6 @@ private:
 TEST(ConfigHotReloadRollback, GeneratedMoonlightConstantMatchesSchemaDefault) {
     const nlohmann::json schema = LoadSchema();
 
-    const nlohmann::json& strength = SchemaParamDefault(schema, "MoonlightStrength");
-    ASSERT_TRUE(strength.is_number()) << "MoonlightStrength default must be a scalar";
-    EXPECT_FLOAT_EQ(kc::kMoonlightStrength, static_cast<float>(strength.get<double>()));
-
     const nlohmann::json& color = SchemaParamDefault(schema, "MoonlightColor");
     ASSERT_TRUE(color.is_array() && color.size() == 3) << "MoonlightColor default must be a vec3";
     EXPECT_FLOAT_EQ(kc::kMoonlightColor.r, static_cast<float>(color[0].get<double>()));
@@ -153,11 +152,9 @@ TEST(ConfigHotReloadRollback, GeneratedMoonlightConstantMatchesSchemaDefault) {
 // SystemConfig fallback path and the schema-authored default are one and the same value.
 TEST(ConfigHotReloadRollback, GeneratedConstantIsTheRuntimeMoonlightDefault) {
     const SystemConfig defaults = SystemConfig::Defaults();
-    // Defaults-on: moonlight ships enabled (previously false); strength/color still
-    // resolve to the generated constants when no parameter override is authored.
+    // Defaults-on: moonlight ships enabled (previously false); color still
+    // resolves to the generated constant when no parameter override is authored.
     EXPECT_TRUE(defaults.enabled(SysKey::RenderMoonlight));
-    EXPECT_FLOAT_EQ(defaults.param(SysParam::MoonlightStrength, kc::kMoonlightStrength),
-                    kc::kMoonlightStrength);
     const glm::vec3 color = defaults.param3(SysParam::MoonlightColor, kc::kMoonlightColor);
     EXPECT_FLOAT_EQ(color.r, kc::kMoonlightColor.r);
     EXPECT_FLOAT_EQ(color.g, kc::kMoonlightColor.g);
@@ -170,12 +167,12 @@ TEST(ConfigHotReloadRollback, ValidatorAcceptsDefaultsRejectsOutOfRange) {
     EXPECT_TRUE(ValidateConfig(SystemConfig::Defaults()).ok);
     EXPECT_TRUE(ValidateConfig(SystemConfig::FromJsonString(
                                    R"({ "render": { "moonlight": { "enabled": true,
-                        "params": { "strength": 0.5, "color": [0.6, 0.7, 1.0] } } } })"))
+                        "params": { "color": [0.6, 0.7, 1.0] } }, "circadian": { "params": { "amplitude": 0.5 } } } })"))
                     .ok);
-    // negative strength
+    // negative amplitude
     EXPECT_FALSE(ValidateConfig(SystemConfig::FromJsonString(
-                                    R"({ "render": { "moonlight": { "enabled": true,
-                         "params": { "strength": -1.0 } } } })"))
+                                    R"({ "render": { "circadian": { "enabled": true,
+                         "params": { "amplitude": -1.0 } } } })"))
                      .ok);
     // color channel out of [0,1]
     EXPECT_FALSE(ValidateConfig(SystemConfig::FromJsonString(
@@ -191,30 +188,30 @@ TEST(ConfigHotReloadRollback, BadOverlayRejectedPriorConfigRetained) {
     // Last-good: moonlight enabled with valid, non-default values.
     ConfigHotReloader reloader(SystemConfig::FromJsonString(
         R"({ "render": { "moonlight": { "enabled": true,
-            "params": { "strength": 0.5, "color": [0.6, 0.7, 1.0] } } } })"));
+            "params": { "color": [0.6, 0.7, 1.0] } }, "circadian": { "params": { "amplitude": 0.5 } } } })"));
     ASSERT_TRUE(ValidateConfig(reloader.current()).ok);
-    ASSERT_FLOAT_EQ(reloader.current().param(SysParam::MoonlightStrength, kc::kMoonlightStrength),
+    ASSERT_FLOAT_EQ(reloader.current().param(SysParam::CircadianAmplitude, kDefaultAmplitude),
                     0.5f);
 
     // Bad overlay #1: blue channel out of [0,1] -> fails validation -> rollback.
     std::string diag;
     EXPECT_FALSE(reloader.TryReload(
         R"({ "render": { "moonlight": { "enabled": true,
-            "params": { "strength": 0.5, "color": [0.6, 0.7, 5.0] } } } })",
+            "params": { "color": [0.6, 0.7, 5.0] } }, "circadian": { "params": { "amplitude": 0.5 } } } })",
         &diag));
     EXPECT_FALSE(diag.empty()) << "a rejected reload must report a diagnostic";
 
     // The prior good config is retained: the invalid candidate was never adopted.
-    EXPECT_FLOAT_EQ(reloader.current().param(SysParam::MoonlightStrength, kc::kMoonlightStrength),
+    EXPECT_FLOAT_EQ(reloader.current().param(SysParam::CircadianAmplitude, kDefaultAmplitude),
                     0.5f);
     const glm::vec3 color =
         reloader.current().param3(SysParam::MoonlightColor, kc::kMoonlightColor);
     EXPECT_FLOAT_EQ(color.b, 1.0f); // NOT 5.0 — rolled back
 
-    // Bad overlay #2: negative strength -> also rejected, still the last-good is kept.
+    // Bad overlay #2: negative amplitude -> also rejected, still the last-good is kept.
     EXPECT_FALSE(reloader.TryReload(
-        R"({ "render": { "moonlight": { "enabled": true, "params": { "strength": -3.0 } } } })"));
-    EXPECT_FLOAT_EQ(reloader.current().param(SysParam::MoonlightStrength, kc::kMoonlightStrength),
+        R"({ "render": { "circadian": { "enabled": true, "params": { "amplitude": -3.0 } } } })"));
+    EXPECT_FLOAT_EQ(reloader.current().param(SysParam::CircadianAmplitude, kDefaultAmplitude),
                     0.5f);
     EXPECT_TRUE(ValidateConfig(reloader.current()).ok) << "retained config stays valid";
 }
@@ -225,18 +222,18 @@ TEST(ConfigHotReloadRollback, BadOverlayRejectedPriorConfigRetained) {
 TEST(ConfigHotReloadRollback, GoodOverlayApplies) {
     ConfigHotReloader reloader(SystemConfig::Defaults());
     // starts at the generated default
-    EXPECT_FLOAT_EQ(reloader.current().param(SysParam::MoonlightStrength, kc::kMoonlightStrength),
-                    kc::kMoonlightStrength);
+    EXPECT_FLOAT_EQ(reloader.current().param(SysParam::CircadianAmplitude, kDefaultAmplitude),
+                    kDefaultAmplitude);
 
     std::string diag;
     EXPECT_TRUE(reloader.TryReload(
         R"({ "render": { "moonlight": { "enabled": true,
-            "params": { "strength": 0.8, "color": [0.5, 0.6, 0.9] } } } })",
+            "params": { "color": [0.5, 0.6, 0.9] } }, "circadian": { "params": { "amplitude": 0.8 } } } })",
         &diag));
     EXPECT_TRUE(diag.empty());
 
     EXPECT_TRUE(reloader.current().enabled(SysKey::RenderMoonlight));
-    EXPECT_FLOAT_EQ(reloader.current().param(SysParam::MoonlightStrength, kc::kMoonlightStrength),
+    EXPECT_FLOAT_EQ(reloader.current().param(SysParam::CircadianAmplitude, kDefaultAmplitude),
                     0.8f);
     const glm::vec3 color =
         reloader.current().param3(SysParam::MoonlightColor, kc::kMoonlightColor);
@@ -248,16 +245,16 @@ TEST(ConfigHotReloadRollback, GoodOverlayApplies) {
 // A good overlay after a rejected one still applies: rollback leaves the reloader usable.
 TEST(ConfigHotReloadRollback, GoodOverlayAppliesAfterRollback) {
     ConfigHotReloader reloader(SystemConfig::FromJsonString(
-        R"({ "render": { "moonlight": { "enabled": true, "params": { "strength": 0.5 } } } })"));
+        R"({ "render": { "circadian": { "enabled": true, "params": { "amplitude": 0.5 } } } })"));
 
     EXPECT_FALSE(reloader.TryReload(
-        R"({ "render": { "moonlight": { "enabled": true, "params": { "strength": -1.0 } } } })"));
-    EXPECT_FLOAT_EQ(reloader.current().param(SysParam::MoonlightStrength, kc::kMoonlightStrength),
+        R"({ "render": { "circadian": { "enabled": true, "params": { "amplitude": -1.0 } } } })"));
+    EXPECT_FLOAT_EQ(reloader.current().param(SysParam::CircadianAmplitude, kDefaultAmplitude),
                     0.5f); // rolled back
 
     EXPECT_TRUE(reloader.TryReload(
-        R"({ "render": { "moonlight": { "enabled": true, "params": { "strength": 0.9 } } } })"));
-    EXPECT_FLOAT_EQ(reloader.current().param(SysParam::MoonlightStrength, kc::kMoonlightStrength),
+        R"({ "render": { "circadian": { "enabled": true, "params": { "amplitude": 0.9 } } } })"));
+    EXPECT_FLOAT_EQ(reloader.current().param(SysParam::CircadianAmplitude, kDefaultAmplitude),
                     0.9f); // adopted
 }
 

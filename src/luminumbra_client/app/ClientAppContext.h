@@ -11,19 +11,22 @@
 // byte for byte, and none of the member types logs from a destructor (the
 // teardown contract that moved the UI hot-reload watcher into main() scope).
 
+#include "app/ComponentPresentation.h"
 #include "app/DeveloperUiPolicy.h"
-#include "app/FarmSpeciesCache.h"
 #include "app/FrameAudioState.h"
-#include "app/PhotoEnvironment.h"
+#include "app/GaitRig.h"
+#include "app/PlaceMotes.h"
+#include "app/WildlifeContacts.h"
+#include "app/WildlifeLibrary.h"
+#include "app/WorldKits.h"
 
 #include "../../../include/luminumbra/core/Types.h"
 #include "core/HardwareInfo.h"
-#include "luminumbra_common/ai/CreatureSpeciesRegistry.h"
 #include "luminumbra_common/animation/AnimationRuntime.h"
 #include "luminumbra_common/core/JobSystem.h"
-#include "luminumbra_common/game/Objectives.h"
-#include "luminumbra_common/game/PhotoMode.h"
-#include "luminumbra_common/systems/FarmingSystem.h"
+#include "player/FreeCamera.h"
+#include "rendering/EffectAnchors.h"
+#include "rendering/EffectHost.h"
 #include "rendering/LightningBolt.h"
 #include "rendering/LiveStrikeTracker.h"
 #include "rendering/ScentFieldRenderMirror.h"
@@ -33,6 +36,7 @@
 #include <glm/glm.hpp>
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -48,6 +52,8 @@ namespace Luminumbra::Client::App {
 
 using Rendering::CaptureFeaturePolicy;
 using Rendering::CaptureGameplayFeatures;
+
+struct HudGameState; // app/FarmSpeciesCache.h
 
 struct TimelapseDrainState {
     bool init = false;
@@ -66,51 +72,24 @@ inline constexpr int kFrameScanSettleFrames = 90;
 // instead of looping forever.
 inline constexpr int kFrameScanWatchdogFrames = 4000;
 
-// Photo mode / codex / objectives / farming HUD / settings-rebind state.
+// Free camera / farming HUD / settings-rebind state.
 // Client-only presentation state — none of it participates in any baseline
-// NetworkStateHash (PhotoCodex.h documents this), so photo mode is a pure
-// read-mostly observer. The *Sig strings cache the last-rendered DOM text so
+// NetworkStateHash. The *Sig strings cache the last-rendered DOM text so
 // the RML documents are only touched when the content actually changes.
 struct HudState {
-    luminumbra::game::PhotoModeState photoMode;
-    PhotoEnvironmentOverride photoEnvironment;
-    PhotoExposureOverride photoExposure;
-    PhotoWeatherOverride photoWeather;
-    bool photoModeUiShown = false; //  photo_mode.rml vs hud.rml is the active in-game overlay
-    luminumbra::game::PhotoCodex photoCodex;
-    // Data-driven creature species metadata (display names + rarity) the
-    // codex/discovery HUD resolve a captured species_id against. Loaded once
-    // from data/common/creatures/species after the runtime root is known;
-    // client-only, never hashed.
-    luminumbra::ai::CreatureSpeciesRegistry creatureSpecies;
-    // Progression goals surfaced on the in-game HUD. Initialised lazily once
-    // in-game with the default world's first creature so the starter chain is
-    // always achievable. Client-only, never hashed.
-    luminumbra::game::ObjectiveSet objectives;
-    bool objectivesInit = false;
-    std::string objHudSig;
-    std::string farmHudSig;
+    // Detached view with the HUD hidden. The HUD is not drawn while it is active.
+    FreeCamera freeCamera;
+    // Creature and farming HUD state. The composed game owns it and sets this before
+    // the first frame; it stays null in a context built without a game.
+    HudGameState* game = nullptr;
     // Document generation last observed by the cached HUD signatures.
     std::uint64_t hudDocumentGeneration = 0;
-    // Creature codex browse overlay (client-only). codexOpen toggles via the
-    // ToggleCodex key; codexSig throttles re-population so rows are rebuilt
-    // only when discovery changes.
-    bool codexOpen = false;
-    std::string codexSig;
     // Settings menu — frees the cursor so the ImGui panel is clickable. While
     // rebindCaptureAction >= 0 the next key press is captured as that action's
     // binding.
     bool paused = false; //  in-game pause overlay active
     int rebindCaptureAction = -1;
-    //  player farming state. The controller holds the seed/harvest inventory;
-    // the species registry is loaded once for player seeding. Interactive-only
-    // (never touched by gates).
-    luminumbra::foliage::FarmingController farming;
-    FarmSpeciesCache farmSpecies;
-    // Player-selected species to plant (index into farmSpecies.all; V cycles
-    // it). So FarmPlant isn't hard-coded to wheat — the player picks
-    // oak/wheat/etc. from the data-driven registry.
-    int farmSelectedSpecies = 0;
+    std::string rebindStatus; // why the last rebind was refused; empty otherwise
 };
 
 // Developer runtime rendering effects and watcher state. Widget visibility
@@ -165,6 +144,7 @@ struct CaptureModes {
     int timelapse_rain_mm = 18; // rain rate (mm/tick) for the rain demo
     TimelapseDrainState drain_state;
     float timelapse_tod = 0.0f; // starting time-of-day (0 = noon/brightest; drifts by daystep)
+    bool timelapse_tod_explicit = false; // --timelapse-tod was given; hold it with a zero daystep
     std::filesystem::path timelapse_dir;
     bool timelapse_grow = false; // grow the procgen plants sapling->tree over the capture
     bool timelapse_simgrow =
@@ -178,6 +158,7 @@ struct CaptureModes {
     // Sky showcase: a low camera near the horizon looking toward the setting sun (-x), so the sky
     // fills the upper half of the frame. Render-only; takes precedence over the other framings.
     bool timelapse_vista = false;
+    std::optional<float> timelapse_snow; // settled snow cover pinned by --timelapse-snow
     bool timelapse_moon = false; // clear, full moon at midnight, tracking the disc as time advances
     float timelapse_pan = 0.0f;  // vista only: degrees of yaw added per captured frame (0 = fixed)
     // Frames rendered before frame 0 so terrain, far LOD and foliage stream in.
@@ -195,6 +176,13 @@ struct CaptureModes {
     // render/streaming paths instead of the gate-mode paths a scenario
     // normally forces.
     bool play_paths = false;
+    // --effect-heat-shimmer or scene-config "heat_shimmer": warm haze over sunlit
+    // ground. Off until the owner approves the look.
+    bool heat_shimmer = false;
+    // --effect-place-motes or scene-config "place_motes": glow motes at lit
+    // landmarks and pollen, dust or frost by biome. Off until the owner approves
+    // the look.
+    bool place_motes = false;
     // --profile-fly <seconds> drives the player FORWARD at a constant noclip
     // speed in NORMAL-PLAY mode (no scenario, no gate-mode). 0 = off.
     double profile_fly_seconds = 0.0;
@@ -268,6 +256,14 @@ struct CaptureModes {
     std::filesystem::path ui_thumbs_dir; // output dir; each -> thumb_<i>.ppm
     int ui_thumbs_index = 0;
     int ui_thumbs_settle = 0;
+
+    // Command-line runs whose output depends on the window size they were started with.
+    [[nodiscard]] bool automated() const {
+        return timelapse_frames > 0 || !render_benchmark_path.empty() || play_paths ||
+               profile_fly_seconds > 0.0 || fixed_cam || scene_active || frame_scan_active ||
+               render_parity_active || survey_active || !bake_impostor_path.empty() ||
+               !ui_screenshot_screen.empty();
+    }
 };
 
 // live scenic menu backdrop: a golden-hour world rendered behind the menus.
@@ -276,6 +272,10 @@ struct CaptureModes {
 // real world loads.
 struct MenuBackdrop {
     bool menu_backdrop_active = false;
+    // The live_menu_preview graphics setting, and whether it kept the world from being
+    // created at startup. That world is only created then.
+    bool live_background = true;
+    bool live_background_skipped = false;
     float menu_backdrop_yaw = 30.0f; // orbit accumulator (degrees)
     //  scroll-wheel accumulator for the create-world preview diorama. GLFW
     // scroll is event-driven (no poll API), so the menu scroll callback
@@ -307,6 +307,7 @@ struct ForagerRenderState {
     std::unordered_map<std::uint32_t, float> cellHeight;
     float forageLog = 0.0f;
     std::uint32_t lastDeliveries = 0;
+    double antTime = 0.0; // drawn walk clock; stops while the game is paused
     bool scentDecalInitialized = false;
     bool scentDecal = true;
     Luminumbra::Rendering::ScentFieldRenderMirror scentMirror;
@@ -326,11 +327,17 @@ struct ProfileFlyState {
     std::uint64_t slow_frames = 0; // SLOWFRAME records logged inside the window
 };
 
-// One-time live-world dressing state. Skeleton and clip addresses remain
+// One-time live-world dressing state. Skeleton, clip and look addresses remain
 // stable because ClientAppContext has process lifetime.
 struct WorldDressingState {
-    luminumbra::animation::Skeleton wildlifeSkeleton;
-    luminumbra::animation::AnimationClip wildlifeIdle;
+    // Models only. Nothing but drawing may depend on whether they could be loaded.
+    WildlifeLibrary wildlife;
+    bool ambientWildlife = false; // this world has the animals and ants of normal play
+    // Animals come from the session's founder list instead of the ambient ring.
+    bool regionalWildlife = false;
+    std::size_t wildlifeCursor = 0;
+    std::vector<WildlifeContact> wildlifeContacts;   // feet that landed in the last frame
+    std::vector<WildlifeFootfall> wildlifeFootfalls; // the audible ones, ready to play
     bool dispatched = false;
 };
 
@@ -425,11 +432,18 @@ struct ClientAppContext {
     LoadingState loading;
     MouseLookState input;
     FrameAudioState audio;
+    // Lights and sounds of module components. A host registers them beside the module.
+    ComponentPresenter components;
     ForagerRenderState foragers;
     ProfileFlyState profileFly;
     WorldDressingState worldDressing;
     LiveWeatherState weather;
+    Luminumbra::Rendering::EffectHost effects;
+    // Any system may offer an anchor before UpdateEffectFrame binds the frame's set.
+    Luminumbra::Rendering::EffectAnchorSet effectAnchors;
+    PlaceMotes placeMotes;
     FoliageRenderState foliage;
+    Luminumbra::Client::App::WorldKits kits;
     InteractionEdgeState interactions;
     SceneCaptureState sceneCapture;
     RuntimeTelemetryState telemetry;

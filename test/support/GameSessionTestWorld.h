@@ -8,7 +8,10 @@
 #include "luminumbra_common/ai/EcologyHash.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/components/PlantComponents.h"
+#include "luminumbra_common/persistence/ExploredAreaPersistence.h"
+#include "luminumbra_common/persistence/SaveTransaction.h"
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
+#include "luminumbra_common/persistence/WorldSaveService.h"
 #include "luminumbra_common/simulation/SimulationIdentity.h"
 #include "luminumbra_common/systems/AetherFieldSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
@@ -24,6 +27,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -137,6 +141,47 @@ inline entt::entity ClockTestPlant(entt::registry& registry,
 // singleton to its own production capture.
 inline std::string ExpectedRegionMember(const fs::path& fixture, const fs::path& name) {
     return ReadClockTestFile(name == "r.0.0.lmr" ? fixture / name : fixture / "v2" / name);
+}
+
+// Saves record explored land since #2416. The golden saves are older, so their members are
+// compared without the index entry of that record, and ExpectExploredLand checks the record.
+inline std::string SavedMemberWithoutExploredLand(const fs::path& path) {
+    auto bytes = ReadClockTestFile(path);
+    if (path.filename() != "snapshot.json")
+        return bytes;
+    auto index = nlohmann::json::parse(bytes);
+    auto& members = index.at("members");
+    for (std::size_t i = members.size(); i-- > 0;) {
+        if (members[i].at("path") == Luminumbra::Persistence::kExploredAreaPath)
+            members.erase(i);
+    }
+    return index.dump() + "\n";
+}
+
+inline void ExpectExploredLand(const fs::path& save, std::span<const Luminumbra::Vec3> visits) {
+    namespace P = Luminumbra::Persistence;
+    constexpr auto revision = P::WorldSaveService::kTerrainGenerationRevision;
+    Luminumbra::world::ExploredAreaRecord expected, saved;
+    for (const auto& visit : visits)
+        expected.visit(visit, revision);
+    ASSERT_FALSE(expected.empty());
+    const auto bytes = ReadClockTestFile(save / P::kExploredAreaPath);
+    std::string error;
+    ASSERT_TRUE(P::DecodeExploredAreas(bytes, revision, saved, error)) << error;
+    EXPECT_EQ(saved.areas(), expected.areas());
+    EXPECT_FALSE(saved.incomplete());
+    EXPECT_EQ(bytes, P::SerializeExploredAreas(expected));
+    std::size_t entries = 0;
+    const auto index = nlohmann::json::parse(ReadClockTestFile(P::snapshot_index_path(save)));
+    for (const auto& member : index.at("members")) {
+        if (member.at("path") != P::kExploredAreaPath)
+            continue;
+        ++entries;
+        EXPECT_EQ(member.at("bytes"), bytes.size());
+        EXPECT_EQ(member.at("class"), "authoritative");
+        EXPECT_EQ(member.at("state"), "present");
+    }
+    EXPECT_EQ(entries, 1u);
 }
 
 inline void AdoptRegionGoldenChunk(GameSession& session, int x) {

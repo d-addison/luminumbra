@@ -70,4 +70,20 @@ void ApplyCreatureSnapshot(entt::registry& registry, const CreatureSnapshot& sna
 std::string CreatureRegionProjection(const entt::registry& registry,
                                      Luminumbra::world::RegionKey key);
 
+struct FounderCreature {
+    std::uint64_t persistent_id;
+    Luminumbra::world::RegionKey region;
+    std::uint64_t tick;
+    Luminumbra::Vec3 position;
+    std::uint16_t species;
+    bool predator;
+    bool nocturnal;
+    bool female;
+};
+// Gives an empty entity the durable components of a region-owned animal. The caller
+// owns the persistent id and destroys the entity if the admission is refused.
+void InstallFounderCreature(entt::registry& registry,
+                            entt::entity entity,
+                            const FounderCreature& founder);
+
 } // namespace luminumbra::ai

@@ -2,9 +2,16 @@
 
 #include "../ServerCliOptions.h"
 
+#include <span>
+
+struct ServerMode;
+
 namespace Luminumbra::world {
 struct OwnerContinuationOptions;
 }
+
+// The session modes this game passes to RunServerMode.
+[[nodiscard]] std::span<const ServerMode> GameServerModes();
 
 int RunPopulatedContinuation(const ServerCliOptions& options);
 int RunMovingResidency(const ServerCliOptions& options);
@@ -26,6 +33,9 @@ int RunNetSoak(const ServerCliOptions& options);
 int RunNetSoakClient(const ServerCliOptions& options);
 int RunNetHost(const ServerCliOptions& options);
 int RunNetJoin(const ServerCliOptions& options);
+// A world that players join and leave while it runs. Every process simulates it.
+int RunSessionHost(const ServerCliOptions& options);
+int RunSessionJoin(const ServerCliOptions& options);
 
 #ifdef LUMINUMBRA_ENABLE_STEAM
 int RunSteamHost(const ServerCliOptions& options);

@@ -84,6 +84,11 @@ def names(path: Path) -> list[str]:
     return [name for name, _ in entries(path)]
 
 
+WILDLIFE_TABLE = "data/common/creatures/presentation.json"
+# Without its founder list a new world has no persistent animals.
+WILDLIFE_POPULATION = "data/common/sim/distant_policy.json"
+
+
 def runtime_sentinels() -> tuple[str, ...]:
     """Read discovery's paths and refuse drift between automatic and explicit roots."""
     source = (Path(__file__).resolve().parents[2] /
@@ -96,6 +101,33 @@ def runtime_sentinels() -> tuple[str, ...]:
             any(not path or relative_path(path) in (None, PurePosixPath(".")) for path in paths)):
         raise ValueError("cannot read runtime-root sentinels from RuntimeRoot.cpp")
     return paths
+
+
+def wildlife_model_paths() -> tuple[str, ...]:
+    """Read the model files the client loads for animals from its own table."""
+    data = Path(__file__).resolve().parents[2]
+    table = json.loads((data / WILDLIFE_TABLE).read_text(encoding="utf-8"))
+    kinds = {path.stem for path in (data / "data/common/creatures/species").glob("*.json")}
+    models, species = table.get("models"), table.get("species")
+    if not isinstance(models, dict) or not models or not isinstance(species, dict):
+        raise ValueError(f"{WILDLIFE_TABLE}: needs 'models' and 'species'")
+    for name in sorted(kinds ^ species.keys()):
+        problem = "has no entry" if name in kinds else "is not a registered species"
+        raise ValueError(f"{WILDLIFE_TABLE}: species '{name}' {problem}")
+    for name, row in species.items():
+        if row.get("model") not in models:
+            raise ValueError(f"{WILDLIFE_TABLE}: species '{name}' names an unknown model")
+        if row.get("coat") not in ("fur", "feathers", "none"):
+            raise ValueError(f"{WILDLIFE_TABLE}: species '{name}' names no coat")
+    paths = [WILDLIFE_TABLE, WILDLIFE_POPULATION]
+    for name, row in models.items():
+        for key in ("mesh", "idle_clip", "walk_clip", "albedo", "normal", "gait"):
+            path = row.get(key)
+            if (not isinstance(path, str) or not path.startswith("data/") or
+                    relative_path(path) is None):
+                raise ValueError(f"{WILDLIFE_TABLE}: model '{name}' has no usable '{key}'")
+            paths.append(path)
+    return tuple(paths)
 
 
 def relative_path(name: str) -> PurePosixPath | None:
@@ -203,7 +235,8 @@ def runtime_layout_errors(members: list[tuple[str, str]], archive) -> list[str]:
             continue
         checked_roots.add(key)
         required = [PurePosixPath("config/game-asset-packs.json"),
-                    PurePosixPath("tools/assets/acquire.py")]
+                    PurePosixPath("tools/assets/acquire.py"),
+                    *map(PurePosixPath, wildlife_model_paths())]
         manifest = root / required[0]
         if regular_file(manifest, windows):
             lookup = PurePosixPath(manifest.as_posix().lower()) if windows else manifest

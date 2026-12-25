@@ -4,6 +4,7 @@
 
 #include <glad/glad.h>
 
+#include "app/WildlifeLibrary.h"
 #include "core/Log.h"
 #include "core/RuntimeScenarioHarness.h"
 #include "core/scenarios/ScenarioCommon.h"
@@ -37,7 +38,6 @@
 // the AudioPropagationSystem ambience bed and emits the AtmosphereAudio artifact.
 // Client-side dressing only -- no world_hash, no visual-gate dependency.
 #include "audio/AudioPropagationSystem.h"
-#include "audio/EnvironmentalAudioSystem.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -281,7 +281,7 @@ SkinnedMeshVisualTarget SpawnSkinnedMeshVisualEntity(Luminumbra::world::GameSess
     luminumbra::ai::CreatureSpeciesRegistry row_species;
     {
         std::vector<std::string> _sp_errs;
-        row_species.LoadFromDirectory(root_dir / "data" / "common" / "creatures" / "species",
+        row_species.LoadFromDirectory(root_dir / "data" / game_session->ContentRoots().species,
                                       _sp_errs);
     }
     for (int i = 0; i < n; ++i) {
@@ -312,6 +312,9 @@ SkinnedMeshVisualTarget SpawnSkinnedMeshVisualEntity(Luminumbra::world::GameSess
             mesh_component.tintR = sp.base_color[0];
             mesh_component.tintG = sp.base_color[1];
             mesh_component.tintB = sp.base_color[2];
+            const auto coat = Luminumbra::Client::WildlifeCoat(root_dir, sp.id);
+            mesh_component.coatStrength = coat.strength;
+            mesh_component.coatLay = coat.lay;
         }
         auto& player = registry.emplace<anim::AnimationPlayerComponent>(entity);
         player.skeleton = use_skeleton;

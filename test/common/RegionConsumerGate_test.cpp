@@ -1,4 +1,5 @@
 #include "../fixtures/TerrainFixtureParams.h"
+#include "../support/FounderFreeRoot.h"
 #include "../support/IndexedSaveFixture.h"
 #include "../support/UniqueTempPath.h"
 #include "luminumbra_common/ai/CircadianSystem.h"
@@ -647,6 +648,13 @@ RunDecompositionOnTick(entt::registry& reg,
 } // namespace LegacyCreatureTickOracle
 
 namespace {
+// Every animal and plant in these gates is one that the test placed.
+const std::string& RosterRoot() {
+    static const Luminumbra::TestSupport::FounderFreeRoot root(LUMINUMBRA_SOURCE_ROOT);
+    static const std::string path = root.String();
+    return path;
+}
+
 namespace C = Luminumbra::Components;
 namespace F = luminumbra::foliage;
 using Luminumbra::world::RegionConsumerGate;
@@ -1051,7 +1059,7 @@ TEST(RegionConsumerGate, FrozenRegionDigestIncludesExactWaterDebtAndEmptyDebtKee
         const Luminumbra::TestSupport::ScopedTempFile temporary("region_water_debt_", ".json");
         const auto directory = temporary.Path().parent_path();
         W::GameSession session;
-        session.SetRootPath(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT).generic_string() + '/');
+        session.SetRootPath(RosterRoot());
         session.SetSaveRootPath(directory);
         session.SetJobSystem(&jobs);
         session.SetActiveRegionsEnabled(true);
@@ -1077,7 +1085,7 @@ TEST(RegionConsumerGate, FrozenRegionDigestIncludesExactWaterDebtAndEmptyDebtKee
         nlohmann::json metadata{{"container_version", P::WorldSaveService::kIndexedMetadataVersion},
                                 {"snapshotFormat", 1},
                                 {"terrainGenerationRevision", 1},
-                                {"authorityRulesRevision", 25}};
+                                {"authorityRulesRevision", 26}};
         clock.write_metadata(metadata);
         ASSERT_TRUE(P::WorldSaveService::save_metadata_and_active_regions(
             metadata.dump(), ledger, directory));
@@ -1259,7 +1267,7 @@ bool OpenLedger(W::GameSession& session,
                 Luminumbra::JobSystem& jobs,
                 const std::filesystem::path& directory,
                 W::ActiveRegionLedger& ledger) {
-    session.SetRootPath(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT).generic_string() + '/');
+    session.SetRootPath(RosterRoot());
     session.SetSaveRootPath(directory);
     session.SetJobSystem(&jobs);
     session.SetActiveRegionsEnabled(true);
@@ -1270,7 +1278,7 @@ bool OpenLedger(W::GameSession& session,
     std::filesystem::create_directories(directory);
     nlohmann::json metadata{{"container_version", P::WorldSaveService::kContainerVersion},
                             {"terrainGenerationRevision", 1},
-                            {"authorityRulesRevision", 25}};
+                            {"authorityRulesRevision", 26}};
     W::WorldClock{}.write_metadata(metadata);
     {
         P::WorldSaveService::SaveFactsScope facts(directory);
@@ -2708,7 +2716,7 @@ TEST(RegionConsumerGate, SessionPhysicsFreezeResumesWithPlantsAndKeepsInactivePa
         // This oracle counts consumer steps without a host rigid-body frame reset.
         W::GameSession session({}, W::GameSession::AuthorityProfileTestOnly{});
         session.SetActiveRegionsEnabled(active);
-        session.SetRootPath(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT).generic_string() + '/');
+        session.SetRootPath(RosterRoot());
         session.SetJobSystem(&jobs);
         session.SetAetherStateEnabled(false);
         ASSERT_TRUE(session.CreateTransientWorld("Frozen physics", "1337", "default"));
@@ -2774,7 +2782,7 @@ TEST(RegionConsumerGate, SessionMovingCreatureHitsFrozenCapsuleInEitherCreationO
         SCOPED_TRACE(reversed);
         W::GameSession session;
         session.SetActiveRegionsEnabled(true);
-        session.SetRootPath(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT).generic_string() + '/');
+        session.SetRootPath(RosterRoot());
         session.SetJobSystem(&jobs);
         session.SetAetherStateEnabled(false);
         ASSERT_TRUE(session.CreateTransientWorld("Frozen collision", "1337", "default"));
@@ -2828,7 +2836,7 @@ TEST(RegionConsumerGate, FrozenAvatarTeleportsAndRemovalLeaveNoStaleCollision) {
     jobs.startup(1);
     W::GameSession session;
     session.SetActiveRegionsEnabled(true);
-    session.SetRootPath(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT).generic_string() + '/');
+    session.SetRootPath(RosterRoot());
     session.SetJobSystem(&jobs);
     session.SetAetherStateEnabled(false);
     ASSERT_TRUE(session.CreateTransientWorld("Frozen lifecycle", "1337", "default"));
@@ -3308,7 +3316,7 @@ TEST(RegionConsumerGate, SessionReleasesResumingCapsulesBeforeFreezingAtBodyPool
         SCOPED_TRACE(reversed);
         W::GameSession session;
         session.SetActiveRegionsEnabled(true);
-        session.SetRootPath(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT).generic_string() + '/');
+        session.SetRootPath(RosterRoot());
         session.SetJobSystem(&jobs);
         session.SetAetherStateEnabled(false);
         ASSERT_TRUE(session.CreateTransientWorld("Capsule exchange", "1337", "default"));
@@ -3363,7 +3371,7 @@ TEST(RegionConsumerGate, SessionDeniedAvatarStaysFrozenWithoutCapsuleAndRetriesO
     // Keep per-consumer counters cumulative across the scripted host frames.
     W::GameSession session({}, W::GameSession::AuthorityProfileTestOnly{});
     session.SetActiveRegionsEnabled(true);
-    session.SetRootPath(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT).generic_string() + '/');
+    session.SetRootPath(RosterRoot());
     session.SetJobSystem(&jobs);
     session.SetAetherStateEnabled(false);
     ASSERT_TRUE(session.CreateTransientWorld("Capsule refusal", "1337", "default"));
@@ -3440,8 +3448,7 @@ TEST(RegionConsumerGate, SessionFreezesDeniedMotorWishesAndSuppressesAvatarInput
             W::GameSession session;
             session.SetActiveRegionsEnabled(active);
             if (physics_enabled) {
-                session.SetRootPath(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT).generic_string() +
-                                    '/');
+                session.SetRootPath(RosterRoot());
                 session.SetJobSystem(&jobs);
                 session.SetAetherStateEnabled(false);
                 ASSERT_TRUE(session.CreateTransientWorld("Creature motors", "1337", "default"));
@@ -4336,7 +4343,7 @@ TEST(RegionConsumerGate, SessionRetiresNewbornAfterCallbacksAndReleasesFrozenPhy
     for (const bool regional : {false, true}) {
         SCOPED_TRACE(regional);
         W::GameSession session;
-        session.SetRootPath(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT).generic_string() + '/');
+        session.SetRootPath(RosterRoot());
         session.SetJobSystem(&jobs);
         session.SetActiveRegionsEnabled(regional);
         session.SetAetherStateEnabled(false);
@@ -4392,7 +4399,7 @@ TEST(RegionConsumerGate, SessionContinuousBreedingAndDeathReuseRetiredAvatarSlot
     for (const bool regional : {false, true}) {
         SCOPED_TRACE(regional);
         W::GameSession session;
-        session.SetRootPath(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT).generic_string() + '/');
+        session.SetRootPath(RosterRoot());
         session.SetJobSystem(&jobs);
         session.SetActiveRegionsEnabled(regional);
         session.SetAetherStateEnabled(false);
@@ -4467,7 +4474,7 @@ TEST(RegionConsumerGate, UnfinishedDecayMatchesLegacySnapshotsHashesAndSaves) {
     jobs.startup(1);
     W::GameSession actual, reference;
     for (auto* session : {&actual, &reference}) {
-        session->SetRootPath(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT).generic_string() + '/');
+        session->SetRootPath(RosterRoot());
         session->SetJobSystem(&jobs);
         session->SetActiveRegionsEnabled(false);
         session->SetAetherStateEnabled(false);
@@ -4530,7 +4537,7 @@ TEST(RegionConsumerGate, RetiredCarcassCannotReturnOnLoadAndSaveBytesStayIdentic
     jobs.startup(1);
     W::GameSession cleaned, retained, loaded_first, loaded_second;
     for (auto* session : {&cleaned, &retained, &loaded_first, &loaded_second}) {
-        session->SetRootPath(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT).generic_string() + '/');
+        session->SetRootPath(RosterRoot());
         session->SetJobSystem(&jobs);
         session->SetActiveRegionsEnabled(false);
         session->SetAetherStateEnabled(false);

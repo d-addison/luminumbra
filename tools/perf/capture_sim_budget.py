@@ -26,6 +26,7 @@ STAGES = (
     "circadian", "territory", "packs", "migration", "events", "server_streaming",
     "server_water",
 )
+REGION_STAGES = ("region_schedule", "field_pages", "regional_water")
 WORK_ITEMS = (
     "water_cells", "streaming_generation", "streaming_meshing", "physics_bodies",
     "physics_characters", "active_region_records", "active_region_due", "snapshot_copies",
@@ -35,6 +36,41 @@ WORK_ITEMS = (
 
 def integer(value: Any) -> bool:
     return type(value) is int and 0 <= value < 2**64
+
+
+def validate_region_stages(block: Any, ticks: int) -> None:
+    """Validate the additive region phases. Phases that had nothing to do may skip ticks."""
+    if not isinstance(block, dict) or block.get("schema") != "luminumbra.sim_region_stages.v1":
+        raise ValueError("missing or unsupported region_stages schema")
+    stages = block.get("stages")
+    if (not isinstance(stages, list) or any(not isinstance(s, dict) for s in stages)
+            or [s.get("name") for s in stages] != list(REGION_STAGES)):
+        raise ValueError("missing, duplicate, reordered or unsupported region stage")
+    for stage in stages:
+        trace = stage.get("work_trace")
+        if (not isinstance(trace, list) or len(trace) > ticks
+                or not integer(stage.get("samples")) or stage["samples"] != len(trace)):
+            raise ValueError(f"invalid region stage trace: {stage['name']}")
+        previous = 0
+        for sample in trace:
+            if (not isinstance(sample, dict) or not integer(sample.get("tick"))
+                    or not previous < sample["tick"] <= ticks or not integer(sample.get("work"))):
+                raise ValueError(f"invalid region stage sample: {stage['name']}")
+            previous = sample["tick"]
+        if (not integer(stage.get("work_total"))
+                or stage["work_total"] != sum(s["work"] for s in trace)):
+            raise ValueError(f"invalid region stage total: {stage['name']}")
+        duration = stage.get("duration_ms")
+        if not trace:
+            if duration is not None:
+                raise ValueError(f"unexpected region stage duration: {stage['name']}")
+            continue
+        if not isinstance(duration, dict):
+            raise ValueError(f"missing region stage duration: {stage['name']}")
+        values = [duration.get(key) for key in ("p50", "p95", "p99", "maximum")]
+        if (any(type(v) not in (int, float) or not math.isfinite(v) or v < 0 for v in values)
+                or values != sorted(values)):
+            raise ValueError(f"invalid region stage duration: {stage['name']}")
 
 
 def validate_work_items(work: Any, ticks: int) -> None:
@@ -59,11 +95,16 @@ def validate_work_items(work: Any, ticks: int) -> None:
 
 
 def shipping_simulation_gates() -> tuple[str, ...]:
-    """Use the shipping systems document, ignoring its explanatory comment entries."""
-    path = resolve_reference(Path(__file__).resolve().parents[2] / "data/common", "systems.json")
+    """Use the engine's and the game's shipping documents, ignoring comment entries."""
+    common = Path(__file__).resolve().parents[2] / "data/common"
+    path = resolve_reference(common, "systems.json")
     systems = json.loads(read_text(path.parent, path, encoding="utf-8-sig"))
-    return tuple(sorted(name for name, gate in systems["sim"].items()
-                        if isinstance(gate, dict) and "enabled" in gate))
+    path = resolve_reference(common, "game/systems.json")
+    game = json.loads(read_text(path.parent, path, encoding="utf-8-sig"))
+    # The game's file only tunes: a gate it names is on unless the engine's file turns it off.
+    return tuple(sorted({name for name, gate in systems["sim"].items()
+                         if isinstance(gate, dict) and "enabled" in gate} |
+                        {name for name, gate in game["sim"].items() if isinstance(gate, dict)}))
 
 
 def validate_smoke_identity(data: dict[str, Any], preset: str, seed: str, ticks: int) -> None:
@@ -96,6 +137,8 @@ def validate_artifact(data: dict[str, Any], preset: str, seed: str, ticks: int) 
     # data is always refused, including null; absence alone remains compatible.
     if "work_items" in budget:
         validate_work_items(budget["work_items"], ticks)
+    if "region_stages" in budget:
+        validate_region_stages(budget["region_stages"], ticks)
     stages = budget.get("stages")
     if (not isinstance(stages, list) or any(not isinstance(s, dict) for s in stages)
             or [s.get("name") for s in stages] != list(STAGES)):

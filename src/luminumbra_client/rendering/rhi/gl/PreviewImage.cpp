@@ -8,7 +8,7 @@
 namespace Luminumbra::Rendering::Rhi {
 
 void PreviewImage::reset() {
-    m_resources.reset();
+    m_resources->reset();
     m_width = m_height = 0;
 }
 
@@ -37,28 +37,29 @@ bool PreviewImage::ensure(int width, int height) {
     bool ok = false;
     if (texture()) {
         using TargetExtent = RenderResourceRegistry::TargetExtent;
-        const std::array extents{TargetExtent{"color", w, h}, TargetExtent{"depth", w, h}};
-        ok = m_resources.replace_targets(std::span(extents).first(world ? 2u : 1u));
+        const std::array extents{TargetExtent{"color", w, h},
+                                 TargetExtent{"depth", w, h, ResourceKind::DepthAttachment}};
+        ok = m_resources->replace_targets(std::span(extents).first(world ? 2u : 1u));
     } else {
         TextureDesc desc;
         desc.width = w;
         desc.height = h;
-        desc.internal_format = rgb ? GL_RGB8 : GL_RGBA8;
-        desc.format = rgb ? GL_RGB : GL_RGBA;
-        desc.type = GL_UNSIGNED_BYTE;
-        desc.min_filter = desc.mag_filter = backdrop ? GL_NEAREST : GL_LINEAR;
-        desc.wrap_s = desc.wrap_t = world ? GL_CLAMP_TO_EDGE : GL_REPEAT;
+        desc.format = rgb ? StorageFormat::RGB8Unorm : StorageFormat::RGBA8Unorm;
+        desc.min_filter = desc.mag_filter =
+            backdrop ? SamplerFilter::Nearest : SamplerFilter::Linear;
+        desc.wrap_s = desc.wrap_t = world ? SamplerWrap::ClampToEdge : SamplerWrap::Repeat;
         desc.debug_label = "preview.color";
-        ok = static_cast<bool>(m_resources.create_texture("color", desc));
+        ok = static_cast<bool>(m_resources->create_texture("color", desc));
         if (ok && !rgb) {
             FboDesc target;
-            target.attachments.push_back({GL_COLOR_ATTACHMENT0, "color"});
+            target.attachments.push_back({AttachmentAspect::Color0, "color"});
             if (world) {
-                ok = static_cast<bool>(
-                    m_resources.create_renderbuffer("depth", {w, h, GL_DEPTH24_STENCIL8}));
-                target.attachments.push_back({GL_DEPTH_STENCIL_ATTACHMENT, "depth"});
+                ok = static_cast<bool>(m_resources->create_renderbuffer(
+                    "depth", {w, h, StorageFormat::Depth24Stencil8}));
+                target.attachments.push_back(
+                    {AttachmentAspect::DepthStencil, "depth", ResourceKind::DepthAttachment});
             }
-            ok = ok && m_resources.create_fbo("target", target);
+            ok = ok && m_resources->create_fbo("target", target);
         }
         if (!ok)
             reset();
@@ -76,7 +77,7 @@ bool PreviewImage::ensure(int width, int height) {
 }
 
 bool PreviewImage::upload_rgb(std::span<const unsigned char> pixels) {
-    const auto image = Gl::Resources::sampled_name(m_resources, texture(), ViewDimension::Image2D);
+    const auto image = Gl::Resources::sampled_name(resources(), texture(), ViewDimension::Image2D);
     if (m_use != PreviewUse::TerrainSlice || !image ||
         pixels.size() !=
             static_cast<std::size_t>(m_width) * static_cast<std::size_t>(m_height) * 3u)
@@ -93,18 +94,20 @@ bool PreviewImage::upload_rgb(std::span<const unsigned char> pixels) {
 }
 
 bool PreviewImage::redirect(RenderPipeline& pipeline) const {
-    const auto framebuffer = Gl::Resources::target_name(m_resources, "target");
-    if (m_use != PreviewUse::World || !framebuffer)
+    const auto target = resources().fbo("target");
+    if (m_use != PreviewUse::World || !resources().valid(target))
         return false;
     const auto w = static_cast<u32>(m_width);
     const auto h = static_cast<u32>(m_height);
     pipeline.on_resize(w, h);
-    pipeline.set_offscreen_target(framebuffer, w, h);
+    if (pipeline.screen_width() != w || pipeline.screen_height() != h)
+        return false;
+    pipeline.set_offscreen_target({.extent = {w, h}, .preview = target, .owner = m_resources});
     return true;
 }
 
 void PreviewImage::copy_backdrop(bool capture) const {
-    const auto framebuffer = Gl::Resources::target_name(m_resources, "target");
+    const auto framebuffer = Gl::Resources::target_name(resources(), "target");
     if (m_use != PreviewUse::MenuBackdrop || !framebuffer)
         return;
     GLint previous_read = 0, previous_draw = 0;

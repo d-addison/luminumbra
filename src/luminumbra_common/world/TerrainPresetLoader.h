@@ -98,6 +98,15 @@ struct TerrainPresetExtras {
     TerrainHydroPreset hydro;
 };
 
+// Folders below data_root that a game registers for its world generation content.
+// They are part of the preset identity, so a shipped game must keep them stable.
+// Absolute paths and ".." are refused. The defaults are the composed game's layout.
+struct WorldgenContentRoots {
+    std::string structures = "common/structures";
+    std::string species = "common/creatures/species"; // empty: the game has no species
+    bool operator==(const WorldgenContentRoots&) const = default;
+};
+
 struct TerrainPresetLoadResult {
     bool ok = false;
     // FNV-1a-64 of canonical resolved preset JSON and a sorted manifest of
@@ -147,6 +156,10 @@ std::string TerrainPresetContentHash(const nlohmann::json& preset);
 TerrainPresetLoadResult LoadTerrainPreset(const std::filesystem::path& preset_path,
                                           const std::filesystem::path& data_root,
                                           const std::stop_token& stop = {});
+TerrainPresetLoadResult LoadTerrainPreset(const std::filesystem::path& preset_path,
+                                          const std::filesystem::path& data_root,
+                                          const WorldgenContentRoots& roots,
+                                          const std::stop_token& stop = {});
 // Convenience for presets in the standard worlds/atlas/presets layout.
 TerrainPresetLoadResult LoadTerrainPreset(const std::filesystem::path& preset_path);
 
@@ -169,6 +182,15 @@ bool LoadTerrainPresetOverride(const std::filesystem::path& preset_path,
 TerrainPresetLoadResult LoadTerrainPresetFromJson(
     const nlohmann::json& data,
     const std::filesystem::path& data_root,
+    const std::string& provenance = "<memory>",
+    const World::WorldgenFileStatusReader& read_status = World::ReadWorldgenSymlinkStatus,
+    const World::WorldgenFileReader& dependency_reader = World::ReadWorldgenFile,
+    const std::stop_token& stop = {});
+// The same, for a game that keeps its content in other folders.
+TerrainPresetLoadResult LoadTerrainPresetFromJson(
+    const nlohmann::json& data,
+    const std::filesystem::path& data_root,
+    const WorldgenContentRoots& roots,
     const std::string& provenance = "<memory>",
     const World::WorldgenFileStatusReader& read_status = World::ReadWorldgenSymlinkStatus,
     const World::WorldgenFileReader& dependency_reader = World::ReadWorldgenFile,

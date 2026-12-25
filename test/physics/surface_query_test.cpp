@@ -27,6 +27,7 @@
 #include "systems/SHIELD_WorldSystem.h"
 #include "systems/WaterSystem.h"
 #include "world/Chunk.h"
+#include "world/RockField.h"
 #include "world/TerrainCollision.h"
 #include "world/WorldStreamingState.h"
 
@@ -464,6 +465,160 @@ TEST_P(TerrainEditCollision, RefreshAdmitsBrushAfterClearedOrEmptyHorizon) {
     ASSERT_TRUE(physics.prepare_simulation_collisions({}));
     ASSERT_TRUE(physics.refresh_simulation_collisions({8, 16, 8}));
     EXPECT_TRUE(physics.audio_raycast({8, 20, 8}, {8, 0, 8}).hit);
+}
+
+TEST_P(TerrainEditCollision, LoadedSurfaceHeightFollowsEditsWithoutReadingSaves) {
+    const auto expect_collision_heights = [](const SHIELD_WorldSystem& source) {
+        std::array<float, 17 * 17> heights{};
+        ASSERT_TRUE(source.sample_simulation_collision(0, 0, heights));
+        for (int z = 0; z < 16; ++z)
+            for (int x = 0; x < 16; ++x)
+                EXPECT_EQ(source.LoadedSurfaceHeightAt(x, z),
+                          heights[static_cast<std::size_t>(z * 17 + x)])
+                    << x << ' ' << z;
+    };
+    EXPECT_EQ(world->LoadedSurfaceHeightAt(8, 8), world->GetTerrainHeightAt(8, 8));
+    ASSERT_GT(world->EditTerrainVoxel({8, 8, 8}, 4, false, &physics), 0);
+    ASSERT_TRUE(world->LoadedSurfaceHeightAt(8, 8));
+    EXPECT_LT(world->LoadedSurfaceHeightAt(8, 8).value_or(1.0e9f), 5);
+    expect_collision_heights(*world);
+    ASSERT_GT(world->EditTerrainVoxel({8, 8, 8}, 6, true, &physics), 0);
+    EXPECT_GT(world->LoadedSurfaceHeightAt(8, 8).value_or(-1.0e9f), 11);
+    expect_collision_heights(*world);
+
+    // Saved edits that nothing has loaded yet: no answer, and no disk read.
+    auto cold = std::make_unique<SHIELD_WorldSystem>(nullptr, nullptr, world->get_params(), 4242);
+    cold->set_durable_residency(true);
+    std::size_t reads = 0;
+    cold->set_durable_chunk_loader(
+        [&](const IVec3& coords) {
+            ++reads;
+            auto slab = MakeFlatFloorChunk(coords, 8);
+            slab->sdf_data.assign(17 * 17 * 17, 1);
+            slab->mark_sdf_loaded_or_edited();
+            return slab;
+        },
+        {});
+    const std::vector<IVec3> inventory{{0, 0, 0}, {-1, 0, -1}};
+    cold->remember_durable_chunks(inventory);
+    EXPECT_FALSE(cold->LoadedSurfaceHeightAt(8, 8));
+    EXPECT_FALSE(cold->LoadedSurfaceHeightAt(-1, -16));
+    EXPECT_EQ(cold->LoadedSurfaceHeightAt(-1, 0), cold->GetTerrainHeightAt(-1, 0));
+    EXPECT_EQ(reads, 0u);
+    expect_collision_heights(*cold);
+    EXPECT_EQ(reads, 1u);
+}
+
+TEST(LoadedSurfaceHeight, IsEmptyWhereAKitRockStands) {
+    SHIELD_WorldSystem world(nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 4242);
+    luminumbra::body::RockShape shape;
+    auto& solid = shape.solids.emplace_back();
+    solid.center = {0.5f, 0.5f, 0.0f};
+    solid.half_extents = {2.0f, 0.5f, 0.3f};
+    shape.height = 1.0f;
+    const auto shapes =
+        std::make_shared<const std::vector<luminumbra::body::RockShape>>(1, std::move(shape));
+    // One point in four carries a rock. It stands at the edge of column (0, 0).
+    glm::vec3 point{15.5f, 0.0f, 0.25f};
+    while (!Luminumbra::World::ChooseRock(point, *shapes))
+        point.z += 0.25f;
+    ASSERT_LT(point.z, 16.0f);
+    point.y = world.GetTerrainHeightAt(point.x, point.z);
+    const auto chosen = Luminumbra::World::ChooseRock(point, *shapes);
+    if (!chosen)
+        FAIL() << "No rock stands at this point.";
+    const auto rock = *chosen;
+
+    const auto check = [&](bool with_rock) {
+        int covered = 0;
+        for (int z = -8; z < 24; ++z) {
+            for (int x = 8; x < 24; ++x) {
+                // The nearest approach of the drawn rock to this corner.
+                float nearest = std::numeric_limits<float>::max();
+                for (int i = 0; i <= 80; ++i) {
+                    for (int j = 0; j <= 12; ++j) {
+                        const float px = -1.5f + 0.05f * static_cast<float>(i);
+                        const float pz = -0.3f + 0.05f * static_cast<float>(j);
+                        const auto c = static_cast<float>(std::cos(rock.yaw) * rock.scale);
+                        const auto s = static_cast<float>(std::sin(rock.yaw) * rock.scale);
+                        nearest =
+                            std::min(nearest,
+                                     std::hypot(point.x + c * px + s * pz - static_cast<float>(x),
+                                                point.z - s * px + c * pz - static_cast<float>(z)));
+                    }
+                }
+                const auto height = world.LoadedSurfaceHeightAt(x, z);
+                if (with_rock && nearest < 0.7f) {
+                    EXPECT_FALSE(height) << x << ' ' << z;
+                    ++covered;
+                } else if (!with_rock || nearest > 0.8f) {
+                    EXPECT_EQ(
+                        height,
+                        world.GetTerrainHeightAt(static_cast<float>(x), static_cast<float>(z)));
+                }
+            }
+        }
+        EXPECT_EQ(covered > 0, with_rock);
+    };
+    check(false);
+    world.set_rock_field(std::make_shared<const Luminumbra::World::RockField>(
+        shapes, [point](int, int) { return std::vector<glm::vec3>{point}; }));
+    check(true);
+    EXPECT_FALSE(world.LoadedSurfaceHeightAt(16, static_cast<int>(std::lround(point.z))))
+        << "the rock reaches into the next column";
+}
+
+TEST(LoadedSurfaceHeight, IsEmptyOverGeneratedOpeningsUntilTheyAreFilled) {
+    TerrainGenParams params = Luminumbra::Test::SyntheticTerrainParams();
+    params.surface_sampling_revision = Luminumbra::Systems::kClimateTerrainRevision;
+    params.surface_breaks_enabled = true;
+    params.surface_break_density = 1.0f;
+    SHIELD_WorldSystem world(nullptr, nullptr, params, 4242);
+    int shafts = 0;
+    int funnels = 0;
+    for (int cell = 0; cell < 24; ++cell) {
+        const auto opening = world.SurfaceBreakInCell(cell, 0);
+        ASSERT_TRUE(opening.found);
+        ++(opening.shaft ? shafts : funnels);
+        const int cx = static_cast<int>(std::lround(opening.x));
+        const int cz = static_cast<int>(std::lround(opening.z));
+        EXPECT_FALSE(world.LoadedSurfaceHeightAt(cx, cz)) << cell;
+        int grounded = 0;
+        const int reach = static_cast<int>(opening.radius) + 4;
+        for (int dx = -reach; dx <= reach; ++dx) {
+            const auto x = static_cast<float>(cx + dx);
+            const auto z = static_cast<float>(cz);
+            const float height = world.GetTerrainHeightAt(x, z);
+            const bool open = world.get_density_at({x, height - 0.5f, z}) >= 0.0f;
+            const auto loaded = world.LoadedSurfaceHeightAt(cx + dx, cz);
+            EXPECT_EQ(loaded.has_value(), !open) << cell << ' ' << dx;
+            if (loaded) {
+                EXPECT_EQ(*loaded, height);
+                ++grounded;
+            }
+        }
+        EXPECT_GT(grounded, 0) << "ground beside the mouth keeps its height";
+    }
+    EXPECT_GT(shafts, 0);
+    EXPECT_GT(funnels, 0);
+
+    // A player fills the mouth: the loaded ground carries effects again.
+    const auto opening = world.SurfaceBreakInCell(0, 0);
+    const int x = static_cast<int>(std::lround(opening.x));
+    const int z = static_cast<int>(std::lround(opening.z));
+    const auto layer = [](float value) {
+        return static_cast<int>(std::floor(value / 16.0f));
+    };
+    const int y = layer(world.GetTerrainHeightAt(opening.x, opening.z)) + 1;
+    const auto floor_y = static_cast<float>(y * 16 + 8);
+    auto fill = MakeFlatFloorChunk({layer(static_cast<float>(x)), y, layer(static_cast<float>(z))},
+                                   floor_y);
+    fill->sdf_data.resize(17 * 17 * 17);
+    for (std::size_t i = 0; i < fill->sdf_data.size(); ++i)
+        fill->sdf_data[i] = static_cast<float>(i / 17 % 17) - 8.5f;
+    fill->mark_sdf_loaded_or_edited();
+    ASSERT_TRUE(world.adopt_streamed_chunk(fill));
+    EXPECT_FLOAT_EQ(world.LoadedSurfaceHeightAt(x, z).value_or(-1.0e9f), floor_y + 0.5f);
 }
 
 TEST_P(TerrainEditCollision, ColdInventoryAllocatesProjectionSamplesOnlyWhenQueried) {

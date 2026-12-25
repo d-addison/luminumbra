@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -10,6 +11,7 @@
 #include <fstream>
 #include <ios>
 #include <istream>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <set>
@@ -24,6 +26,7 @@
 #include "core/Environment.h"
 #include "core/FilesystemPath.h"
 #include "core/FramePacing.h"
+#include "core/GraphicsCapabilitySettings.h"
 #include "core/GraphicsPresets.h"
 #include "core/Log.h"
 #include "nlohmann/json.hpp"
@@ -419,6 +422,67 @@ void ParseUserSection(const nlohmann::json& data, UserSettings& user) {
     }
 }
 
+constexpr std::array kBackendNames{"gl", "vulkan"};
+constexpr std::array kUpscalerNames{"off", "fsr", "dlss"};
+constexpr std::array kRayTracingNames{"off", "reduced", "full"};
+constexpr std::array kLightingNames{"low", "high", "ultra-rt"};
+constexpr std::array kLookNames{"natural", "film", "painterly"};
+constexpr std::size_t kMaxFingerprintBytes = 4096;
+
+template<typename Choice, std::size_t Size>
+bool ParseFeatureChoice(const nlohmann::json& features,
+                        const char* key,
+                        const std::array<const char*, Size>& names,
+                        Choice& choice) {
+    const auto value = features.find(key);
+    if (value == features.end())
+        return true;
+    if (!value->is_string())
+        return false;
+    const auto& name = value->get_ref<const std::string&>();
+    const auto match = std::find(names.begin(), names.end(), name);
+    if (match == names.end())
+        return false;
+    choice = static_cast<Choice>(match - names.begin());
+    return true;
+}
+
+bool ParseGraphicsFeatures(const nlohmann::json& graphics, GraphicsSettings& settings) {
+    if (graphics.contains("last_verified_fingerprint")) {
+        const auto& value = graphics.at("last_verified_fingerprint");
+        if (!value.is_string() || value.get_ref<const std::string&>().size() > kMaxFingerprintBytes)
+            return false;
+        settings.last_verified_fingerprint = value.get<std::string>();
+    }
+    if (!graphics.contains("features"))
+        return true;
+    const auto& features = graphics.at("features");
+    auto& request = settings.features;
+    if (!features.is_object() ||
+        !ParseFeatureChoice(features, "backend", kBackendNames, request.backend) ||
+        !ParseFeatureChoice(features, "upscaler", kUpscalerNames, request.upscaler) ||
+        !ParseFeatureChoice(features, "ray_tracing", kRayTracingNames, request.ray_tracing) ||
+        !ParseFeatureChoice(features, "lighting", kLightingNames, request.lighting) ||
+        !ParseFeatureChoice(features, "look", kLookNames, request.look))
+        return false;
+    const auto read_switch = [&](const char* key, bool& value) {
+        if (!features.contains(key))
+            return true;
+        if (!features.at(key).is_boolean())
+            return false;
+        value = features.at(key).get<bool>();
+        return true;
+    };
+    if (features.contains("shadow_distance_m")) {
+        const auto& distance = features.at("shadow_distance_m");
+        if (!distance.is_number())
+            return false;
+        request.shadow_distance_m = distance.get<double>();
+    }
+    return read_switch("hdr", request.hdr) && read_switch("mesh_shaders", request.mesh_shaders) &&
+           read_switch("temporal_aa", request.temporal_aa) && ValidGraphicsFeatures(request);
+}
+
 bool ParseGraphicsSection(const nlohmann::json& data,
                           UserSettings& user,
                           bool legacy,
@@ -458,6 +522,10 @@ bool ParseGraphicsSection(const nlohmann::json& data,
              graphics["preset_revision"] != kGraphicsPresetRevision) ||
             !graphics.contains("overrides") || !graphics["overrides"].is_object()) {
             error = "invalid graphics preset, revision or overrides";
+            return false;
+        }
+        if (!ParseGraphicsFeatures(graphics, parsed)) {
+            error = "invalid graphics feature preferences or hardware fingerprint";
             return false;
         }
         parsed.preset_revision = graphics["preset_revision"].get<std::uint32_t>();
@@ -547,18 +615,9 @@ std::map<std::string, bool> SystemConfig::SimulationGates() const {
     return gates;
 }
 
-SystemConfig SystemConfig::FromJsonString(const std::string& json_text) {
-    SystemConfig cfg; // start from all-defaults; overlay only what the JSON names
-
-    nlohmann::json data;
-    try {
-        data = ParseSettingsJson(json_text);
-    } catch (const nlohmann::json::parse_error&) {
-        return cfg; // malformed/empty/blank -> defaults (graceful)
-    }
-    if (!data.is_object())
-        return cfg;
-
+// Applies one parsed systems document on top of the current values: only flags
+// and tuning that the document names change.
+void SystemConfig::ApplySystems(const nlohmann::json& data) {
     for (const auto& key_meta : kKeys) {
         if (!data.contains(key_meta.json_section))
             continue;
@@ -572,9 +631,9 @@ SystemConfig SystemConfig::FromJsonString(const std::string& json_text) {
         if (entry.contains("enabled") && entry["enabled"].is_boolean()) {
             const auto bit = 1u << static_cast<unsigned>(key_meta.key);
             if (entry["enabled"].get<bool>())
-                cfg.m_enabled |= bit;
+                m_enabled |= bit;
             else
-                cfg.m_enabled &= ~bit;
+                m_enabled &= ~bit;
         }
 
         if (!entry.contains("params") || !entry["params"].is_object())
@@ -589,9 +648,9 @@ SystemConfig SystemConfig::FromJsonString(const std::string& json_text) {
             const std::size_t pi = static_cast<std::size_t>(pm.id);
             if (pm.is_vec3) {
                 if (value.is_array() && value.size() == 3) {
-                    cfg.m_params[pi] = glm::vec3(
+                    m_params[pi] = glm::vec3(
                         value[0].get<float>(), value[1].get<float>(), value[2].get<float>());
-                    cfg.m_param_set |= (1ull << static_cast<unsigned>(pm.id));
+                    m_param_set |= (1ull << static_cast<unsigned>(pm.id));
                 }
             } else if (pm.id == SysParam::FarWorldCaveField) {
                 // An explicitly supplied value must be an exact numeric enum
@@ -600,16 +659,31 @@ SystemConfig SystemConfig::FromJsonString(const std::string& json_text) {
                 // Validate before float storage can round/underflow to 0 or 1.
                 const auto code = value.is_number() ? value.get<double>()
                                                     : std::numeric_limits<double>::quiet_NaN();
-                cfg.m_params[pi].x = code == 0.0   ? 0.0f
-                                     : code == 1.0 ? 1.0f
-                                                   : std::numeric_limits<float>::quiet_NaN();
-                cfg.m_param_set |= (1ull << static_cast<unsigned>(pm.id));
+                m_params[pi].x = code == 0.0   ? 0.0f
+                                 : code == 1.0 ? 1.0f
+                                               : std::numeric_limits<float>::quiet_NaN();
+                m_param_set |= (1ull << static_cast<unsigned>(pm.id));
             } else if (value.is_number()) {
-                cfg.m_params[pi].x = value.get<float>();
-                cfg.m_param_set |= (1ull << static_cast<unsigned>(pm.id));
+                m_params[pi].x = value.get<float>();
+                m_param_set |= (1ull << static_cast<unsigned>(pm.id));
             }
         }
     }
+}
+
+SystemConfig SystemConfig::FromJsonString(const std::string& json_text) {
+    SystemConfig cfg; // start from all-defaults; overlay only what the JSON names
+
+    nlohmann::json data;
+    try {
+        data = ParseSettingsJson(json_text);
+    } catch (const nlohmann::json::parse_error&) {
+        return cfg; // malformed/empty/blank -> defaults (graceful)
+    }
+    if (!data.is_object())
+        return cfg;
+
+    cfg.ApplySystems(data);
 
     if (data.contains("user") || data.contains("settings_schema_version"))
         cfg.OverlayUserFromJsonString(json_text); // user.* only; same migration on every load path
@@ -658,6 +732,80 @@ bool SystemConfig::TryLoadFromFile(const std::filesystem::path& path,
                 ": " + exception.what();
         return false;
     }
+    error.clear();
+    return true;
+}
+
+bool SystemConfig::ApplyGamePackage(const std::filesystem::path& path, std::string& error) {
+    const auto refuse = [&](const std::string& reason) {
+        error = "game package config " + Luminumbra::Filesystem::GenericUtf8PathString(path) +
+                ": " + reason;
+        return false;
+    };
+    std::ifstream file(path, std::ios::binary);
+    std::string text;
+    if (!file || !ReadSettingsText(file, text))
+        return refuse("cannot be read");
+    nlohmann::json data;
+    try {
+        data = ParseSettingsJson(text);
+    } catch (const nlohmann::json::exception& exception) {
+        return refuse(exception.what());
+    }
+    if (!data.is_object())
+        return refuse("must be a JSON object");
+    // A name this engine does not know would be a rule that silently does nothing.
+    for (const auto& [section_name, section] : data.items()) {
+        if (section_name.starts_with('_'))
+            continue;
+        if (section_name != "sim" && section_name != "render")
+            return refuse("unknown section '" + section_name + "'");
+        if (!section.is_object())
+            return refuse("section '" + section_name + "' must be an object");
+        for (const auto& [name, entry] : section.items()) {
+            if (name.starts_with('_'))
+                continue;
+            const auto label = section_name + "." + name;
+            const auto* key =
+                std::find_if(std::begin(kKeys), std::end(kKeys), [&label](const KeyMeta& meta) {
+                    return label ==
+                           std::string(meta.json_section) + "." + std::string(meta.json_name);
+                });
+            if (key == std::end(kKeys))
+                return refuse("unknown system '" + label + "'");
+            if (!entry.is_object())
+                return refuse("'" + label + "' must be an object");
+            for (const auto& [field, value] : entry.items()) {
+                if (field.starts_with('_'))
+                    continue;
+                if (field == "enabled" ? !value.is_boolean()
+                                       : field != "params" || !value.is_object())
+                    return refuse("invalid field '" + label + "." + field + "'");
+            }
+            if (!entry.contains("params"))
+                continue;
+            for (const auto& [param, value] : entry["params"].items()) {
+                if (param.starts_with('_'))
+                    continue;
+                const auto* meta = std::find_if(
+                    std::begin(kParams), std::end(kParams), [&](const ParamMeta& candidate) {
+                        return candidate.owner == key->key && candidate.json_name == param;
+                    });
+                if (meta == std::end(kParams))
+                    return refuse("unknown parameter '" + label + "." + param + "'");
+                const auto number = [](const nlohmann::json& candidate) {
+                    return candidate.is_number() && std::isfinite(candidate.get<float>());
+                };
+                const bool valid = meta->is_vec3
+                                       ? value.is_array() && value.size() == 3 &&
+                                             std::all_of(value.begin(), value.end(), number)
+                                       : number(value);
+                if (!valid)
+                    return refuse("invalid value for '" + label + "." + param + "'");
+            }
+        }
+    }
+    ApplySystems(data);
     error.clear();
     return true;
 }
@@ -951,6 +1099,8 @@ bool SystemConfig::SaveUserOverlay(const std::filesystem::path& path) const {
                          error,
                          {.vsync = m_user.vsync,
                           .frame_cap = IsValidFrameCap(m_user.frame_cap) ? m_user.frame_cap : 0}) ||
+        !ValidGraphicsFeatures(m_user.graphics.features) ||
+        m_user.graphics.last_verified_fingerprint.size() > kMaxFingerprintBytes ||
         GraphicsPresetName(m_user.graphics.detection.recommended_preset).empty() ||
         m_user.graphics.detection.observed_hardware.size() > 4096)
         return false;
@@ -1031,7 +1181,19 @@ bool SystemConfig::SaveUserOverlay(const std::filesystem::path& path) const {
         else
             return false;
     }
+    const auto& features = m_user.graphics.features;
     user["graphics"] = {
+        {"last_verified_fingerprint", m_user.graphics.last_verified_fingerprint},
+        {"features",
+         {{"backend", kBackendNames.at(static_cast<std::size_t>(features.backend))},
+          {"upscaler", kUpscalerNames.at(static_cast<std::size_t>(features.upscaler))},
+          {"ray_tracing", kRayTracingNames.at(static_cast<std::size_t>(features.ray_tracing))},
+          {"hdr", features.hdr},
+          {"mesh_shaders", features.mesh_shaders},
+          {"temporal_aa", features.temporal_aa},
+          {"shadow_distance_m", features.shadow_distance_m},
+          {"lighting", kLightingNames.at(static_cast<std::size_t>(features.lighting))},
+          {"look", kLookNames.at(static_cast<std::size_t>(features.look))}}},
         {"base_preset", GraphicsPresetName(m_user.graphics.base_preset)},
         {"preset_revision", m_user.graphics.preset_revision},
         {"overrides", overrides},

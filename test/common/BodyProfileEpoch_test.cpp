@@ -471,10 +471,11 @@ TEST(BodyProfileEpoch, Trace) {
     };
     // Ten full walk inputs after grounding. Integrate the two linear pieces
     // through (0,0), (A/2,2V/3) and (A,V), rounding each speed before summing.
+    // The digests cover gait_phase, which follows the stride length of each preset.
     constexpr auto goldens =
-        std::to_array<Golden>({{Preset::Balanced, 17137506320352960503ULL, 600, 860},
-                               {Preset::Agile, 13555298544079854222ULL, 933, 1120},
-                               {Preset::Milsim, 8645738082255307188ULL, 400, 633}});
+        std::to_array<Golden>({{Preset::Balanced, 3489278731819597300ULL, 600, 860},
+                               {Preset::Agile, 15629351087027063804ULL, 933, 1120},
+                               {Preset::Milsim, 16702675616499583417ULL, 400, 633}});
     for (const auto& golden : goldens) {
         SCOPED_TRACE(static_cast<unsigned>(golden.preset));
         replay::BodyTracePlayer a(boot, golden.preset, false);

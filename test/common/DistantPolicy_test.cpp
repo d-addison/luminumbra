@@ -1,4 +1,5 @@
 #include "../support/SystemConfigVariants.h"
+#include "ai/CreatureSpeciesRegistry.h"
 #include "ai/DistantPolicy.h"
 #include "components/CreatureComponents.h"
 #include "world/TerrainPresetLoader.h"
@@ -6,7 +7,10 @@
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
+#include <filesystem>
 #include <fstream>
+#include <memory>
 
 namespace {
 using luminumbra::ai::DistantPolicy;
@@ -55,6 +59,59 @@ TEST(DistantPolicyTest, CanonicalRoundTripAndAtomicRosterLimits) {
     EXPECT_EQ(counts.total, 3u);
     EXPECT_EQ(counts.regions.size(), 3u);
     EXPECT_EQ(counts.species.size(), 2u);
+}
+
+TEST(DistantPolicyTest, FoundersAreOptionalBoundedAndPartOfPopulationIdentity) {
+    SpeciesIdentityFixture fixture;
+    fixture.Write("elk.json", R"({"id":"elk"})");
+    const auto preset = fixture.Resolve();
+    ASSERT_TRUE(preset.ok);
+    const auto& inventory = *preset.params.worldgen_dependencies;
+    DistantPolicy policy;
+    std::string error;
+    ASSERT_TRUE(DistantPolicy::Parse(document, inventory, policy, error)) << error;
+    EXPECT_FALSE(policy.Founders());
+    const auto legacy = policy.Identity();
+    auto input = Json::parse(document);
+    auto& founders = input["population"]["founders"];
+    founders = Json::array();
+    ASSERT_TRUE(DistantPolicy::Parse(input.dump(), inventory, policy, error)) << error;
+    const auto& none = policy.Founders();
+    if (!none)
+        FAIL() << "an empty founder list was dropped";
+    EXPECT_TRUE(none->empty());
+    EXPECT_NE(policy.Identity(), legacy);
+    const auto empty = policy.Identity();
+    founders.push_back("deer");
+    ASSERT_TRUE(DistantPolicy::Parse(input.dump(), inventory, policy, error)) << error;
+    const auto& deer = policy.Founders();
+    if (!deer)
+        FAIL() << "the founder list was dropped";
+    ASSERT_EQ(deer->size(), 1u);
+    EXPECT_EQ(deer->front(), CreatureSpeciesId16("deer"));
+    const auto identity = policy.Identity();
+    EXPECT_EQ(identity.substr(0, 32), legacy.substr(0, 32));
+    EXPECT_NE(identity, empty);
+    ASSERT_TRUE(DistantPolicy::Parse(policy.CanonicalBytes(), inventory, policy, error)) << error;
+    EXPECT_EQ(policy.Identity(), identity);
+    for (const auto& invalid : Json::array({nullptr,
+                                            "deer",
+                                            Json::array({123}),
+                                            Json::array({"elk"}),
+                                            Json::array({"missing"}),
+                                            Json::array({"deer", "deer"})})) {
+        founders = invalid;
+        EXPECT_FALSE(DistantPolicy::Parse(input.dump(), inventory, policy, error));
+        EXPECT_EQ(policy.Identity(), identity);
+    }
+    input["population"]["max_creatures"] = 32;
+    input["population"]["max_per_region"] = 32;
+    input["population"]["max_per_species"] = 32;
+    founders = Json::array();
+    for (unsigned i = 0; i <= DistantPolicy::kMaxFounders; ++i)
+        founders.push_back("deer");
+    EXPECT_FALSE(DistantPolicy::Parse(input.dump(), inventory, policy, error));
+    EXPECT_EQ(policy.Identity(), identity);
 }
 
 TEST(DistantPolicyTest, PlantOverridesAreBoundedAndPartOfPolicyIdentity) {
@@ -133,6 +190,32 @@ TEST(DistantPolicyTest, MalformedUnknownDuplicateAndOutOfRangeRefuseWithoutRepla
     replace(R"("reproduce_cadences":0,)", "");
 }
 
+TEST(DistantPolicyTest, RegisteredSpeciesFolderIsCheckedAndBoundLikeTheDefaultOne) {
+    SpeciesIdentityFixture fixture;
+    std::shared_ptr<const DistantPolicy> composed;
+    const auto data = fixture.Root() / "data";
+    ASSERT_TRUE(DistantPolicy::LoadSessionPreset(fixture.Preset(), data, true, composed).ok);
+    std::filesystem::create_directories(data / "mygame");
+    std::filesystem::rename(fixture.Directory(), data / "mygame/animals");
+    const auto resolve = [&](const std::string& folder,
+                             std::shared_ptr<const DistantPolicy>& policy) {
+        const Luminumbra::world::WorldgenContentRoots roots{.species = folder};
+        return DistantPolicy::LoadSessionPreset(fixture.Preset(), data, true, policy, {}, roots);
+    };
+    // Species files outside the default folder still take part in the policy identity.
+    const auto extra = data / "mygame/animals/zz_extra.json";
+    std::ofstream(extra) << R"({"id":"zz_extra","rarity":0.25})";
+    std::shared_ptr<const DistantPolicy> first;
+    ASSERT_TRUE(resolve("mygame/animals", first).ok);
+    std::ofstream(extra) << R"({"id":"zz_extra","rarity":0.5})";
+    std::shared_ptr<const DistantPolicy> second;
+    ASSERT_TRUE(resolve("mygame/animals", second).ok);
+    EXPECT_NE(first->Identity(), second->Identity());
+    // They also get the strict checks.
+    std::ofstream(extra) << R"({"id":"zz_extra","rarity":1.1})";
+    EXPECT_FALSE(resolve("mygame/animals", second).ok);
+}
+
 TEST(DistantPolicyTest, RegionalResolutionRejectsLenientSpeciesFallbackAndBadOptionalFile) {
     SpeciesIdentityFixture fixture;
     std::shared_ptr<const DistantPolicy> policy;
@@ -175,5 +258,41 @@ TEST(DistantPolicyTest, RegionalResolutionRejectsLenientSpeciesFallbackAndBadOpt
     EXPECT_FALSE(resolve(true).ok);
     ASSERT_TRUE(resolve(false).ok);
     EXPECT_EQ(policy, nullptr);
+}
+
+// The shipped file is what gives a new world its persistent animals.
+TEST(DistantPolicyTest, ShippedPopulationCoversEverySpeciesAndBiome) {
+    const auto root = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT);
+    std::ifstream file(root / "worlds/atlas/presets/default.json");
+    std::shared_ptr<const DistantPolicy> policy;
+    const auto preset =
+        DistantPolicy::LoadSessionPreset(Json::parse(file), root / "data", true, policy);
+    ASSERT_TRUE(preset.ok) << (preset.errors.empty() ? "" : preset.errors.front());
+    ASSERT_TRUE(policy && policy->Authored());
+    const auto& listed = policy->Founders();
+    if (!listed)
+        FAIL() << "the default preset lists no founders";
+    const auto& world = *preset.params.worldgen_dependencies;
+    const auto& founders = *listed;
+
+    std::size_t kinds = 0;
+    for (const auto& entry :
+         std::filesystem::directory_iterator(root / "data/common/creatures/species")) {
+        const auto name = entry.path().stem().string();
+        EXPECT_NE(std::ranges::find(founders, CreatureSpeciesId16(name.c_str())), founders.end())
+            << name;
+        ++kinds;
+    }
+    EXPECT_EQ(kinds, world.species_table->size());
+
+    ASSERT_GT(world.biome_table.size(), 0u);
+    for (std::size_t i = 0; i < world.biome_table.size(); ++i) {
+        const auto& biome = world.biome_table.name_for(static_cast<std::uint8_t>(i));
+        const auto animals = std::ranges::count_if(
+            founders, [&](auto id) { return world.species_table->Find(id)->lives_in(biome); });
+        // Calm: a few animals in each 512 m region, never none and never a crowd.
+        EXPECT_GE(animals, 3) << biome;
+        EXPECT_LE(animals, 16) << biome;
+    }
 }
 } // namespace

@@ -61,6 +61,17 @@ struct SkinnedMeshComponent {
     float tintR = 1.0f;
     float tintG = 1.0f;
     float tintB = 1.0f;
+    // Fur or feathers: highlight stretch, and how far they lie down the body.
+    // Zero is bare skin. RENDER-only, never hashed.
+    float coatStrength = 0.0f;
+    float coatLay = 0.0f;
+    // Extra drawing transform, applied between the entity's rotation and scale. Lets a
+    // client turn or lay down the drawn mesh without touching the simulated transform.
+    // RENDER-only, never hashed.
+    Mat4 drawOffset{1.0f};
+    // Which loaded albedo/normal pair of the skinned texture array to sample.
+    // RENDER-only, never hashed.
+    std::int32_t textureSet = 0;
 };
 
 //  marks an entity for network REPLICATION to clients. The authoritative

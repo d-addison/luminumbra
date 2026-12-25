@@ -25,8 +25,10 @@ public:
     std::vector<std::vector<std::uint8_t>> attempts;
     std::vector<int> attempt_flags;
     std::string close_reason;
+    std::string listen_address;
 
-    HSteamListenSocket CreateListenSocketIP(const SteamNetworkingIPAddr&, int, const void*) {
+    HSteamListenSocket CreateListenSocketIP(const SteamNetworkingIPAddr& local, int, const void*) {
+        listen_address = local.address;
         return 1;
     }
     HSteamNetConnection ConnectByIPAddress(const SteamNetworkingIPAddr&, int, const void*) {

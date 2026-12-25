@@ -4,8 +4,10 @@
 #include "luminumbra_common/ai/CreaturePersistence.h"
 #include "luminumbra_common/ai/EcologyHash.h"
 #include "luminumbra_common/components/InstinctComponents.h"
+#include "luminumbra_common/core/IntegerPrimitives.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/world/GameSession.h"
+#include "luminumbra_common/world/RockSites.h"
 
 #include <map>
 #include <stdexcept>
@@ -35,13 +37,62 @@ Locations Observe(const entt::registry& registry) {
     return result;
 }
 
+bool Founded(const GameSession& game) {
+    const auto* policy = game.GetDistantPolicy();
+    if (!policy)
+        return false;
+    const auto& founders = policy->Founders();
+    return founders && !founders->empty();
+}
+
 Json Capture(GameSession& game) {
     const auto& registry = game.GetRegistry();
     const auto snapshot = ai::BuildCreatureSnapshot(registry);
-    return {{"tick", game.GetWorldClock().tick()},
-            {"next_id", game.GetActiveRegionLedger().next_persistent_id()},
-            {"ecology", ai::ComputeEcologySubHash(registry)},
-            {"projection", Json::parse(ai::SerializeCreatureSnapshot(snapshot))}};
+    Json state{{"tick", game.GetWorldClock().tick()},
+               {"next_id", game.GetActiveRegionLedger().next_persistent_id()},
+               {"ecology", ai::ComputeEcologySubHash(registry)},
+               {"projection", Json::parse(ai::SerializeCreatureSnapshot(snapshot))}};
+    if (Founded(game)) {
+        const auto ledger = game.GetActiveRegionLedger().canonical_bytes();
+        state["ledger"] = Core::Fnv1a64(ledger.data(), ledger.size(), Core::kFnv1a64StandardBasis);
+    }
+    return state;
+}
+
+// An authored founder list supplies the roster. The host walks between two
+// regions, so animals are founded, promoted and demoted without test hooks.
+void AdvanceFounded(GameSession& game, std::uint64_t end, Json& events) {
+    constexpr std::uint64_t kStay = 900;
+    auto& registry = game.GetRegistry();
+    auto previous = Observe(registry);
+    for (auto tick = game.GetWorldClock().tick() + 1; tick <= end; ++tick) {
+        const bool away = (tick - 1) / kStay % 2 != 0;
+        game.SetReplicatedSimulationAnchors({Vec3(away ? 1792 : 256, 0, 256)});
+        if (game.TickSimulation(game.GetSimulationClock().fixed_dt()) != 1 ||
+            game.GetRegionSchedulerFault() || game.GetWorldClock().tick() != tick)
+            throw std::runtime_error("Incomplete populated tick " + std::to_string(tick));
+        for (const auto key : game.GetRegionSchedule().activations)
+            events.push_back({{"tick", tick}, {"activated", {key.x, key.z}}});
+        auto current = Observe(registry);
+        for (const auto& [id, before] : previous)
+            if (!current.contains(id))
+                throw std::runtime_error("Lost founder " + std::to_string(id));
+        for (const auto& [id, now] : current) {
+            Json event{{"id", id},
+                       {"tick", tick},
+                       {"to", {now.region.x, now.region.z}},
+                       {"tier_after", now.tier}};
+            const auto before = previous.find(id);
+            if (before != previous.end()) {
+                if (before->second.region == now.region && before->second.tier == now.tier)
+                    continue;
+                event["from"] = {before->second.region.x, before->second.region.z};
+                event["tier_before"] = before->second.tier;
+            }
+            events.push_back(std::move(event));
+        }
+        previous.swap(current);
+    }
 }
 
 // Only inputs are the initial roster, a travel request before saving and the
@@ -92,10 +143,14 @@ Json RunBranch(const ServerCliOptions& options, JobSystem& jobs, bool reload) {
         game.SetRootPath(options.root);
         game.SetSaveRootPath(std::filesystem::absolute(options.artifact_path).parent_path());
         game.SetJobSystem(&jobs);
-        game.ApplySystemConfig(
-            options.systems_config_override
-                ? *options.systems_config_override
-                : luminumbra::core::SystemConfig::LoadFromRuntimeRoot(options.root));
+        game.SetRockFieldSource(World::WorldRockFields(World::InstalledRockShapes(options.root)));
+        game.SetRockKitRequired(true);
+        std::string error;
+        if (!game.RegisterComposedGame(
+                options.root,
+                options.systems_config_override ? &*options.systems_config_override : nullptr,
+                error))
+            throw std::runtime_error(error);
         if (!game.ActiveRegionsEnabled())
             throw std::runtime_error("Populated continuation requires active regions");
     };
@@ -109,7 +164,8 @@ Json RunBranch(const ServerCliOptions& options, JobSystem& jobs, bool reload) {
         throw std::runtime_error(game->GetWorldOpenError());
     cleanup.Arm(game->GetWorldSaveDir());
     const auto world_id = game->GetMetadata().worldId;
-    {
+    const bool founded = Founded(*game);
+    if (!founded) {
         auto& registry = game->GetRegistry();
         const auto spawn = [&](float x) {
             const auto entity = registry.create();
@@ -129,7 +185,13 @@ Json RunBranch(const ServerCliOptions& options, JobSystem& jobs, bool reload) {
     const auto split = options.ticks / 2;
     Json events = Json::array();
     Json run{{"initial", Capture(*game)}};
-    Advance(*game, split, split, events);
+    const auto advance = [&](std::uint64_t end) {
+        if (founded)
+            AdvanceFounded(*game, end, events);
+        else
+            Advance(*game, end, split, events);
+    };
+    advance(split);
     run["checkpoint"] = Capture(*game);
     if (reload) {
         if (!game->SaveWorldState())
@@ -141,7 +203,7 @@ Json RunBranch(const ServerCliOptions& options, JobSystem& jobs, bool reload) {
             throw std::runtime_error(game->GetWorldOpenError());
         run["restored"] = Capture(*game);
     }
-    Advance(*game, options.ticks, split, events);
+    advance(options.ticks);
     run["final"] = Capture(*game);
     run["events"] = std::move(events);
     return run;

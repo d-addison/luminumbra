@@ -5,5 +5,5 @@
   "predator": false,
   "rarity": 0.8,
   "base_color": [0.86, 0.78, 0.28],
-  "biomes": ["plains", "wetland"]
+  "biomes": ["plains", "wetland", "woodland"]
 }

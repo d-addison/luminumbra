@@ -2,6 +2,7 @@
 
 #include "../performance/shieldrt_gl_harness.h"
 #include "core/IsolationConfig.h"
+#include "pass_resource_probe.h"
 #include "rendering/Camera.h"
 #include "rendering/DiagnosticDrawTable.h"
 #include "rendering/GBufferTargets.h"
@@ -63,12 +64,18 @@ struct DeferredScene {
         glTextureSubImage2D(lut, 0, 0, 0, 1, 4, GL_RGBA, GL_UNSIGNED_BYTE, rows.data());
         glTextureParameteri(lut, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         glTextureParameteri(lut, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        ctx.material_lut = {lut};
         constexpr std::array<Color, 2> maps{{{61, 177, 99, 255}, {128, 128, 255, 255}}};
         glCreateTextures(GL_TEXTURE_2D_ARRAY, 1, &layers);
         glTextureStorage3D(layers, 1, GL_RGBA8, 1, 1, 2);
         glTextureSubImage3D(layers, 0, 0, 0, 0, 1, 1, 2, GL_RGBA, GL_UNSIGNED_BYTE, maps.data());
-        ctx.terrain_textures = ctx.terrain_normals = {layers};
+        import_samples();
+    }
+    // A registry reset retires every borrowed handle, as a world swap does. The client imports
+    // its textures again for each frame.
+    void import_samples() {
+        ctx.material_lut = RenderProbe::Texture(ctx, "material_lut", lut);
+        ctx.terrain_textures = ctx.terrain_normals =
+            RenderProbe::Array(resources, "terrain", layers);
     }
     ~DeferredScene() {
         glUseProgram(0);
@@ -80,12 +87,12 @@ struct DeferredScene {
         glDeleteTextures(1, &layers);
     }
     void resize(unsigned scale) {
-        if (pass.gbuffer().fbo_id)
+        if (RenderProbe::Framebuffer(pass.gbuffer()))
             pass.destroy_gbuffer(resources);
         width = ctx.internal_width = ctx.screen_width / scale;
         height = ctx.internal_height = ctx.screen_height / scale;
         pass.init_gbuffer(resources, width, height);
-        ASSERT_NE(pass.gbuffer().fbo_id, 0u);
+        ASSERT_NE(RenderProbe::Framebuffer(pass.gbuffer()), 0u);
         glViewport(0, 0, static_cast<GLsizei>(width), static_cast<GLsizei>(height));
     }
     void select(Rendering::FarWorldMode mode) {
@@ -132,16 +139,16 @@ struct DeferredScene {
             return data;
         };
         Pixels pixels;
-        if (g.authored_texture) {
+        if (RenderProbe::Name(g, g.authored())) {
             plane("position",
-                  g.position_texture,
+                  RenderProbe::Name(g, g.position()),
                   GL_RGB,
                   GL_FLOAT,
                   GL_RGB32F,
                   "RGB32F",
                   std::array<float, 3>{});
             const auto emission = plane("authored",
-                                        g.authored_texture,
+                                        RenderProbe::Name(g, g.authored()),
                                         GL_RGBA,
                                         GL_HALF_FLOAT,
                                         GL_RGBA16F,
@@ -151,22 +158,43 @@ struct DeferredScene {
                       isolation.layer_mask != 0);
         } else {
             plane("position",
-                  g.position_texture,
+                  RenderProbe::Name(g, g.position()),
                   GL_RGB,
                   GL_HALF_FLOAT,
                   GL_RGB16F,
                   "RGB16F",
                   std::array<u16, 3>{});
         }
-        pixels.normal = plane(
-            "normal", g.normal_texture, GL_RGBA, GL_UNSIGNED_BYTE, GL_RGBA8, "RGBA8", Color{});
-        pixels.albedo = plane(
-            "albedo", g.albedo_texture, GL_RGBA, GL_UNSIGNED_BYTE, GL_RGBA8, "RGBA8", Color{});
-        plane("material", g.material_texture, GL_RG, GL_HALF_FLOAT, GL_RG16F, "RG16F", Pair{});
-        pixels.motion = plane(
-            "motion", g.motion_vector_texture, GL_RG, GL_HALF_FLOAT, GL_RG16F, "RG16F", Pair{});
+        pixels.normal = plane("normal",
+                              RenderProbe::Name(g, g.normal()),
+                              GL_RGBA,
+                              GL_UNSIGNED_BYTE,
+                              GL_RGBA8,
+                              "RGBA8",
+                              Color{});
+        pixels.albedo = plane("albedo",
+                              RenderProbe::Name(g, g.albedo()),
+                              GL_RGBA,
+                              GL_UNSIGNED_BYTE,
+                              GL_RGBA8,
+                              "RGBA8",
+                              Color{});
+        plane("material",
+              RenderProbe::Name(g, g.material()),
+              GL_RG,
+              GL_HALF_FLOAT,
+              GL_RG16F,
+              "RG16F",
+              Pair{});
+        pixels.motion = plane("motion",
+                              RenderProbe::Name(g, g.motion()),
+                              GL_RG,
+                              GL_HALF_FLOAT,
+                              GL_RG16F,
+                              "RG16F",
+                              Pair{});
         pixels.depth = plane("depth",
-                             g.depth_texture,
+                             RenderProbe::DepthImage(g),
                              GL_DEPTH_COMPONENT,
                              GL_FLOAT,
                              GL_DEPTH_COMPONENT32F,

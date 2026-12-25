@@ -96,7 +96,7 @@
         "readability-function-cognitive-complexity"
       ],
       "scope": [],
-      "target": "static bool CaptureTimelapseFrame ( ClientAppContext & g_app , GLFWwindow * window , GameState currentState , bool presentation_ready , Luminumbra : : world : : GameSession * gameSession , Luminumbra : : Rendering : : RenderPipeline & renderPipeline , const luminumbra : : core : : ResolvedGraphics & graphics , ProcgenPlantState & g_procgen ) {"
+      "target": "static bool CaptureTimelapseFrame ( ClientAppContext & g_app , const Rhi : : WindowHost & window_host , GLFWwindow * window , GameState currentState , bool presentation_ready , Luminumbra : : world : : GameSession * gameSession , Luminumbra : : Rendering : : RenderPipeline & renderPipeline , const luminumbra : : core : : ResolvedGraphics & graphics , ProcgenPlantState & g_procgen ) {"
     },
     {
       "path": "src/luminumbra_client/main_client.cpp",
@@ -108,19 +108,7 @@
         "readability-function-cognitive-complexity"
       ],
       "scope": [],
-      "target": "static void UpdateFoliageScatter ( ClientAppContext & g_app , const std : : filesystem : : path & root_dir , const RuntimeScenarioConfig & scenario_config , Luminumbra : : Rendering : : Camera * g_camera , Luminumbra : : world : : GameSession * gameSession , Luminumbra : : Rendering : : RenderPipeline & renderPipeline , bool photo_mode_active , double & rb_scatter_ms , double & rb_foliage_ms ) {"
-    },
-    {
-      "path": "src/luminumbra_client/main_client.cpp",
-      "directive": "NOLINTNEXTLINE",
-      "checks": [
-        "readability-function-cognitive-complexity"
-      ],
-      "patterns": [
-        "readability-function-cognitive-complexity"
-      ],
-      "scope": [],
-      "target": "static void HandlePlayerVerbs ( ClientAppContext & g_app , GLFWwindow * window , GameState currentState , const RuntimeScenarioConfig & scenario_config , const std : : filesystem : : path & root_dir , Luminumbra : : Client : : PlayerController * g_playerController , Luminumbra : : Rendering : : Camera * g_camera , Luminumbra : : Client : : IAudioManager * audioManager , Luminumbra : : world : : GameSession * gameSession , ProcgenPlantState & g_procgen , const UiInputRouter & inputRouter , double frame_seconds ) {"
+      "target": "static void UpdateFoliageScatter ( ClientAppContext & g_app , const std : : filesystem : : path & root_dir , const RuntimeScenarioConfig & scenario_config , Luminumbra : : Rendering : : Camera * g_camera , Luminumbra : : world : : GameSession * gameSession , Luminumbra : : Rendering : : RenderPipeline & renderPipeline , bool free_camera_active , double & rb_scatter_ms , double & rb_foliage_ms ) {"
     },
     {
       "path": "src/luminumbra_client/main_client.cpp",
@@ -133,51 +121,6 @@
       ],
       "scope": [],
       "target": "int main ( int argc , char * argv [ ] ) {"
-    },
-    {
-      "path": "src/luminumbra_client/rendering/CaptureHooks.cpp",
-      "directive": "NOLINTNEXTLINE",
-      "checks": [
-        "cppcoreguidelines-avoid-non-const-global-variables"
-      ],
-      "patterns": [
-        "cppcoreguidelines-avoid-non-const-global-variables"
-      ],
-      "scope": [
-        "namespace Luminumbra : : Rendering",
-        "namespace"
-      ],
-      "target": "void * g_injected_renderdoc_api = nullptr ;"
-    },
-    {
-      "path": "src/luminumbra_client/rendering/CaptureHooks.cpp",
-      "directive": "NOLINTNEXTLINE",
-      "checks": [
-        "cppcoreguidelines-avoid-non-const-global-variables"
-      ],
-      "patterns": [
-        "cppcoreguidelines-avoid-non-const-global-variables"
-      ],
-      "scope": [
-        "namespace Luminumbra : : Rendering",
-        "namespace"
-      ],
-      "target": "void * g_injected_pix_api = nullptr ;"
-    },
-    {
-      "path": "src/luminumbra_client/rendering/CaptureHooks.cpp",
-      "directive": "NOLINTNEXTLINE",
-      "checks": [
-        "cppcoreguidelines-avoid-non-const-global-variables"
-      ],
-      "patterns": [
-        "cppcoreguidelines-avoid-non-const-global-variables"
-      ],
-      "scope": [
-        "namespace Luminumbra : : Rendering",
-        "namespace"
-      ],
-      "target": "void * g_injected_nsight_api = nullptr ;"
     },
     {
       "path": "src/luminumbra_common/core/CrashReport.cpp",
@@ -552,7 +495,8 @@
         "cppcoreguidelines-avoid-non-const-global-variables"
       ],
       "scope": [],
-      "target": "static Luminumbra : : Kit : : TextureMode g_texture_mode = Luminumbra : : Kit : : TextureMode : : Bc ;"    }
+      "target": "static Luminumbra : : Kit : : TextureMode g_texture_mode = Luminumbra : : Kit : : TextureMode : : Bc ;"
+    }
   ],
   "tracked_global_tus": []
 }

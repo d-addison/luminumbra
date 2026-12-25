@@ -2,7 +2,8 @@
 
 #include "../LodFade.h"
 #include "../RenderHistory.h"
-#include "../StaticPropSpatialIndex.h"
+#include "../StaticCasters.h"
+#include "../StaticPropRegions.h"
 #include "../UploadBudget.h"
 #include "../rhi/GBufferDraw.h"
 #include "../rhi/GlassDraw.h"
@@ -26,6 +27,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -79,7 +81,7 @@ public:
         glm::vec3 camera_position{0.0f};
         float time_seconds = 0.0f;
         int cascade = 0;
-        u32 static_model_texture_array = 0;
+        Rhi::TextureHandle static_model_texture_array{};
         const decltype(GBufferPassInput::static_model_tex)& static_model_tex;
         ModelDetailStats* detail = nullptr;
     };
@@ -114,11 +116,34 @@ public:
         return m_bodyCaster != nullptr;
     }
     void draw_shadow_casters(const glm::mat4& light_space);
+    // Animated animals share the tree caster range and cascades. Each caster is one
+    // skinned draw per near cascade, so the nearest animals win a small fixed budget.
+    static constexpr std::size_t kCreatureCasterBudget = 32;
+    // Replaces last frame's selection. Resident meshes only; an empty selection when
+    // disabled, during replay, or when no animal is near.
+    void prepare_creature_casters(const RenderContext& ctx, entt::registry& registry, bool enabled);
+    bool has_creature_casters() const {
+        return !m_creatureCasters.empty();
+    }
+    std::size_t creature_caster_count() const {
+        return m_creatureCasters.size();
+    }
+    // Returns the number of animals submitted to this light view.
+    std::size_t draw_creature_casters(const glm::mat4& light_space, const glm::vec4 (&planes)[6]);
+    const std::unique_ptr<Shader>& skinned_caster_shader() const {
+        return m_bodyShader;
+    }
     struct ShadowCasterWork {
         std::size_t candidate_visits = 0; // BVH nodes, including internal nodes and refused leaves
         std::size_t submitted_instances = 0;
     };
     // Last prepared selection in distance/content order; clock-free render diagnostics.
+    // Authored rocks and plants share the tree budget. Trees choose first, so call this after
+    // prepare_shadow_casters().
+    void prepare_authored_casters(const StaticDrawSnapshot* snapshot, const glm::vec3& camera);
+    bool has_authored_casters() const noexcept {
+        return !m_authoredCasters.empty();
+    }
     const std::vector<glm::vec3>& shadow_caster_positions() const noexcept {
         return m_shadowCasterPositions;
     }
@@ -138,6 +163,9 @@ public:
     ~GBufferPass();
 
     void prewarm_instance_culling(const std::filesystem::path& root);
+    // Worlds with kit placements build the authored program before the first frame and
+    // keep it while nothing is in reach, so no frame compiles it.
+    void prewarm_world_draws(const std::filesystem::path& root);
     void init_geometry_shader(const std::filesystem::path& root_path);
     void init_instanced_static_mesh(const std::filesystem::path& root_path);
     // non-instanced skinned draw stage (skinned_mesh.vert +
@@ -238,8 +266,10 @@ public:
 
     // CPU preparation shared by direct hosts and the draw path. Runtime edits
     // must use registry.patch/replace so EnTT emits its component update signal.
-    // Returns the number of instances rebuilt (zero for an unchanged registry).
+    // Returns the number of instances rebuilt (zero for an unchanged registry). Only
+    // changed entities are rebuilt, except on the first call and after a large change.
     std::size_t prepare_static_props(entt::registry& registry, bool frozen = false);
+    void refresh_prop_fire(const entt::registry& registry);
     // Read-only diagnostic; the pointer remains valid until the next cache rebuild.
     const glm::mat4* cached_static_prop_model(entt::entity entity) const;
 
@@ -292,6 +322,7 @@ private:
         m_skinned_ladder_uniforms;
     GBuffer m_gbuffer;
     std::unique_ptr<StaticDrawPass> m_authored_pass;
+    bool m_keep_authored_pass = false;
     TextureResidency m_texture_residency;
     Rhi::StaticGlass m_static_glass;
     std::vector<Rhi::RuntimeGlassBatch> m_runtime_glass;
@@ -338,6 +369,16 @@ private:
     glm::vec4 m_bodyMorphWeights{0.0f};
     std::size_t m_bodyCasterLevel = 0;
     std::unique_ptr<Shader> m_bodyShader;
+    struct CreatureCaster {
+        const Mesh* mesh = nullptr;
+        std::size_t level = 0;
+        glm::mat4 model{1.0f};
+        glm::vec4 morph{0.0f};
+        // Owned by the animation component; valid for the frame that selected it.
+        std::span<const float> palette;
+        float distance = 0.0f;
+    };
+    std::vector<CreatureCaster> m_creatureCasters;
 
     // Cached static-prop instance data. Model matrix, surface and base-mesh hash
     // are rebuilt on relevant component signals instead of for ALL ~84k instances every frame
@@ -365,9 +406,11 @@ private:
         glm::vec3 position; // transform.position (distance + sphere center)
         StaticInstanceSurface surface;
         std::uint64_t placement_tick = 0;
-        float maxScale = 1.0f;          // largest model basis length for the cull radius
-        std::uint64_t baseMeshHash = 0; // fnv64(meshPath) — resolve memo / group key seed
-        std::uint32_t pathIndex = 0;    // index into m_propMeshPaths (stable storage)
+        PropSurfaceState authored_state; // floor under the live fire below
+        bool live_fire = false;          // read the fire simulation every frame
+        float maxScale = 1.0f;           // largest model basis length for the cull radius
+        std::uint64_t baseMeshHash = 0;  // fnv64(meshPath) — resolve memo / group key seed
+        std::uint32_t pathIndex = 0;     // index into m_propMeshPaths (stable storage)
         std::uint32_t materialId = 0;
         //  impostors: classified ONCE at cache build (not per-frame string search). 1 = this prop
         // is a tree part replaced by the LOD3 impostor; impostorLeaf = the per-tree representative.
@@ -381,9 +424,11 @@ private:
         bool authoredTree = false;
         bool impostorTree = false;
         bool impostorLeaf = false;
+        bool leafPart = false;        // a leaf mesh, before one is chosen to represent its tree
         bool terrainAnchored = false; // procedural rocks/shrubs retain their generated support
         // Index into m_anchorChunks for terrain-anchored props, resolved at cache build.
         std::uint32_t anchorSlot = std::numeric_limits<std::uint32_t>::max();
+        StaticPropRegionKey region{};
         // Draw-time memo of the support answer for the slot generation it was
         // evaluated at (0 = never); it never changes what the prop is.
         mutable std::uint32_t supportGeneration = 0;
@@ -391,9 +436,15 @@ private:
     };
     std::vector<std::shared_ptr<const Canopy>> m_canopies;
     std::vector<std::array<std::string, 3>> m_canopyPaths;
+    // Keys that name one canopy (CanopyVariantPrefix) -> its variant and role.
+    std::unordered_map<std::string, std::pair<std::size_t, std::size_t>> m_canopyVariantKeys;
     LodChoice
     prop_level(const CachedStaticProp& prop, float distance, bool atlas, const LodView& view) const;
+    // Slots are stable while a prop is cached. A vacated slot holds a default prop
+    // (null entity) until reused, so a streamed cell never renumbers its neighbours.
     std::vector<CachedStaticProp> m_staticPropCache;
+    std::vector<std::size_t> m_staticPropFreeSlots;
+    std::unordered_map<entt::entity, std::size_t> m_staticPropSlots;
     std::vector<glm::mat4> m_previousModels;
     std::vector<HeldItemDraw> m_heldMain;
     std::vector<HeldItemDraw> m_heldShadows;
@@ -407,7 +458,7 @@ private:
     bool m_heldAiming = false;
     const Mesh* held_mesh(const CachedStaticProp& prop, int level) const;
     bool held_visible(const HeldItemDraw& draw, const glm::vec4* planes) const;
-    StaticPropSpatialIndex m_staticPropIndex;
+    StaticPropRegionIndex m_staticPropIndex;
     std::vector<std::size_t> m_staticPropAllCandidates;
     StaticPropSpatialIndex::Work m_staticPropWork{};
     bool m_staticPropIndexValid = false;
@@ -429,14 +480,25 @@ private:
         std::uint32_t supportRevision = 0;
         const float* supportSdf = nullptr;
         std::uint32_t supportGeneration = 1; // never 0, so new props evaluate once
+        std::size_t users = 0;               // cached props; an unused slot is recycled
     };
     std::vector<AnchorChunkSlot> m_anchorChunks;
     std::vector<std::uint32_t> m_resolvedAnchorSlots; // capacity reserved at cache build
+    std::vector<std::uint32_t> m_freeAnchorSlots;
+    std::map<std::tuple<int, int, int>, std::uint32_t> m_anchorSlots;
     // Resident-cache lookup paths per distinct base path, prepared only on cache rebuild.
     std::vector<std::array<std::string, kStaticPropLodCount>> m_propLodPaths;
-    std::vector<std::string> m_propMeshPaths;           // interned unique mesh paths
+    std::vector<std::string> m_propMeshPaths; // interned unique mesh paths
+    std::unordered_map<std::string, std::uint32_t> m_propPathSlots;
     std::size_t m_staticPropCachePopulation = SIZE_MAX; // invalidation signal
-    void build_static_prop_cache(entt::registry& registry);
+    // Caches every prop, or replaces only `changed` when given.
+    void build_static_prop_cache(entt::registry& registry,
+                                 const std::vector<entt::entity>* changed,
+                                 std::size_t& cached);
+    void clear_static_prop_cache();
+    void remove_static_prop(std::size_t slot);
+    void index_tree_region(StaticPropRegionKey key);
+    std::vector<std::size_t> m_fireProps; // cache slots with live fire
 
     // Reused across frames (avoid per-frame unordered_map / vector reallocation).
     // A group's mesh / drawPath / basePath / material are fixed by its key, so we
@@ -461,6 +523,7 @@ private:
     void count_glass(const InstanceBatchCached& batch);
     std::unordered_map<std::uint64_t, InstanceBatchCached> m_visibleGroups;
     struct ShadowCasterMaterial {
+        Rhi::TextureHandle albedo;
         int alpha_test = 0;
         int albedo_layer = -1;
         bool two_sided = false;
@@ -472,6 +535,7 @@ private:
     std::unique_ptr<TreeShadowCasterIndex> m_treeCasterIndex;
     std::vector<InstanceBatchCached> m_shadowCasterGroups;
     std::size_t m_shadowCasterPreparedVisits = 0;
+    std::vector<StaticCasterGroup> m_authoredCasters;
     std::vector<glm::vec3> m_shadowCasterPositions;
     bool static_prop_supported(const RenderContext& ctx, const CachedStaticProp& cp);
     void release_anchor_chunks();

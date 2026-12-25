@@ -17,10 +17,12 @@ struct UiInputSettings {
     float FontScale() const {
         return std::clamp(ui_scale * text_scale, 0.75f, 2.5f);
     }
+    // The layout is designed for 1040 by 720. Windows up to 1080 lines keep that size,
+    // and larger ones grow from there. Matching the window would double it at 1440 lines.
     float Density(int width, int height) const {
         const float fit =
             std::min(static_cast<float>(width) / 1040.0f, static_cast<float>(height) / 720.0f);
-        return std::max(0.875f, fit) * ui_scale;
+        return std::max({0.875f, std::min(fit, 1.0f), fit / 1.5f}) * ui_scale;
     }
 };
 

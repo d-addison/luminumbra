@@ -7,6 +7,9 @@
 // asserted here are exactly what the ParticleEmitterDeterminism gate relies on.
 
 #include "../support/UniqueTempPath.h"
+#include "luminumbra_common/core/IntegerPrimitives.h"
+#include "rendering/EffectHost.h"
+#include "rendering/ImpactSurface.h"
 #include "rendering/passes/ParticlePass.h"
 
 #include <glad/glad.h>
@@ -19,6 +22,7 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <string>
 
 namespace {
@@ -886,4 +890,562 @@ TEST_F(ParticleLiveTest, PrecipitationSwitchRetiresDisabledTypeAtNextUpdate) {
     pass.set_precipitation(particle_root, camera, 0.0f, 1.0f);
     pass.update(0.0f);
     EXPECT_EQ(count_type(2u), snow) << "retire once per switch";
+}
+
+namespace {
+
+using Luminumbra::Rendering::EffectRefusalReason;
+using Luminumbra::Rendering::ParticleCategory;
+namespace Falls = Luminumbra::Rendering::Falls;
+
+// Emitters that ask for far more than any reserve in one update and never die.
+struct FloodContent {
+    const Luminumbra::TestSupport::ScopedTempFile temp{"particle-flood-", ""};
+    fs::path root = temp.Path();
+    fs::path particles = root / "data/common/particles";
+
+    FloodContent() {
+        fs::create_directories(particles);
+        ParticlePass::EmitterData data;
+        data.spawn_rate = 1.0e6f;
+        data.lifetime = 1.0e4f;
+        for (const char* file : {"precip_rain.json",
+                                 "waterfall_spray.json",
+                                 "ambient_motes.json",
+                                 "fixture_sparkle.json"}) {
+            WriteEmitter(particles / file, data);
+        }
+    }
+};
+
+ParticlePass::EffectInstance TestEffectInstance(float x) {
+    ParticlePass::EffectInstance instance;
+    instance.record.pos[0] = x;
+    instance.record.size = 0.5f;
+    instance.record.color[3] = 255u;
+    return instance;
+}
+
+TEST_F(ParticleLiveTest, EffectHostInstancesReachTheDrawAndStopWithTheEffect) {
+    Luminumbra::Rendering::EffectHost host;
+    Luminumbra::Rendering::EffectHostFrame frame;
+    frame.world_seed = 9u;
+    frame.ground_warmth = 1.0f;
+    const auto flat = [](float, float) {
+        return 10.0f;
+    };
+
+    frame.heat_shimmer = true;
+    host.update(pass, frame, flat);
+    pass.update(1.0f / 30.0f);
+    ASSERT_GT(host.stats().instances, 0u);
+    EXPECT_EQ(pass.frame_instance_count(), host.stats().instances);
+    EXPECT_GE(Mapping().records[0].pos[1], 10.0f);
+    EXPECT_EQ(Mapping().records[0].rotation, -128);
+    EXPECT_EQ(pass.quota_telemetry().of(ParticleCategory::Effect).live, host.stats().instances);
+
+    frame.heat_shimmer = false;
+    host.update(pass, frame, flat);
+    pass.update(1.0f / 30.0f);
+    EXPECT_EQ(pass.frame_instance_count(), 0u);
+}
+
+} // namespace
+
+TEST_F(ParticleLiveTest, LiveRainSplashesOnTheGroundItReaches) {
+    constexpr uint32_t kSplashType = 3u;
+    const glm::vec3 camera(5.0f, 48.0f, -3.0f);
+    float raised = 0.0f;
+    const auto slope = [&](float x) {
+        return 40.0f + raised + 0.25f * x;
+    };
+    const auto rain = [&](bool followed) {
+        for (int frame = 0; frame < 90; ++frame) {
+            pass.set_precipitation(particle_root, camera, 1.0f, 0.0f);
+            if (followed) {
+                pass.follow_rain_ground(camera,
+                                        [&](int x, int) { return slope(static_cast<float>(x)); });
+            }
+            pass.update(1.0f / 60.0f);
+        }
+    };
+    const auto splashes = [&] {
+        pass.rebuild_emitter_descriptors(1u, 1u);
+        std::vector<ParticlePass::LiveParticleState> found;
+        for (const auto& particle : pass.live_particle_states()) {
+            if (pass.emitter_descriptors().at(particle.emitter_index).type == kSplashType) {
+                found.push_back(particle);
+            }
+        }
+        EXPECT_EQ(found.size(), pass.quota_telemetry().of(ParticleCategory::Contact).live);
+        return found;
+    };
+
+    rain(false);
+    EXPECT_TRUE(splashes().empty());
+    for (const float height : {0.0f, 3.0f}) { // Then the ground is filled in by 3 m.
+        raised = height;
+        rain(true);
+        const auto found = splashes();
+        ASSERT_GT(found.size(), 100u);
+        for (const auto& splash : found) {
+            // Crowns stay within a hand of the surface for their short life.
+            EXPECT_NEAR(splash.pos.y, slope(splash.pos.x), 1.0f);
+        }
+    }
+
+    // Clearing the pass, as a world change does, registers the splash afresh.
+    pass.clear_emitters();
+    rain(true);
+    EXPECT_GT(splashes().size(), 100u);
+
+    // Snow, and rain over unknown ground, never splash.
+    pass.clear_emitters();
+    for (int frame = 0; frame < 90; ++frame) {
+        pass.set_precipitation(particle_root, camera, 1.0f, 0.0f);
+        pass.follow_rain_ground(camera,
+                                [](int, int) { return std::numeric_limits<float>::quiet_NaN(); });
+        pass.update(1.0f / 60.0f);
+    }
+    EXPECT_TRUE(splashes().empty());
+}
+
+TEST(ImpactSurface, FillsWithinItsBudgetAndForgetsWhatTheCameraLeft) {
+    Luminumbra::Rendering::ImpactSurface surface;
+    std::size_t samples = 0;
+    const auto plane = [&](int x, int z) {
+        ++samples;
+        return static_cast<float>(x) + 2.0f * static_cast<float>(z);
+    };
+    EXPECT_TRUE(std::isnan(surface.height(0.0f, 0.0f)));
+    constexpr std::size_t kUpdates = surface.kSide * surface.kSide / surface.kSamplesPerUpdate;
+    for (std::size_t i = 0; i < kUpdates; ++i) {
+        samples = 0;
+        surface.follow(glm::vec3(-7.0f, 0.0f, 9.0f), plane);
+        EXPECT_EQ(samples, surface.kSamplesPerUpdate);
+    }
+    EXPECT_NEAR(surface.height(-20.3f, 21.7f), 23.1f, 1.0e-4f);
+    EXPECT_TRUE(std::isnan(surface.height(200.0f, 9.0f)));
+    // One slot per cell: the far window evicts the old one instead of aliasing it.
+    for (std::size_t i = 0; i < kUpdates; ++i) {
+        surface.follow(glm::vec3(505.0f, 0.0f, 9.0f), plane);
+    }
+    EXPECT_NEAR(surface.height(500.5f, 9.0f), 518.5f, 1.0e-3f);
+    EXPECT_TRUE(std::isnan(surface.height(-7.0f, 9.0f)));
+}
+
+TEST_F(ParticleLiveTest, FloodedCategoriesStopAtTheirReserveWithAReason) {
+    const FloodContent flood;
+    pass.set_precipitation(flood.particles, glm::vec3(0.0f), 1.0f, 0.0f);
+    ASSERT_NE(pass.add_waterfall_spray(flood.particles / "waterfall_spray.json", {}, 8.0f, 4.0f),
+              ParticlePass::kInvalidEmitter);
+    pass.update_ambient_motes(flood.root, glm::vec3(0.0f));
+    for (int frame = 0; frame < 2; ++frame) {
+        SCOPED_TRACE(frame);
+        pass.update(0.1f);
+        const auto& quota = pass.quota_telemetry();
+        EXPECT_TRUE(quota.consistent());
+        EXPECT_EQ(quota.of(ParticleCategory::Weather).live, 32768u);
+        EXPECT_EQ(quota.of(ParticleCategory::Contact).live, 8192u);
+        EXPECT_EQ(quota.of(ParticleCategory::Ambient).live, 4096u);
+        for (const auto category :
+             {ParticleCategory::Weather, ParticleCategory::Contact, ParticleCategory::Ambient}) {
+            EXPECT_GT(quota.of(category).refused, 0u);
+            EXPECT_EQ(quota.of(category).reason, EffectRefusalReason::EffectParticleQuotaExceeded);
+        }
+        EXPECT_EQ(pass.live_particle_count(), 32768u + 8192u + 4096u);
+        EXPECT_EQ(pass.frame_instance_count(), pass.live_particle_count());
+    }
+}
+
+TEST_F(ParticleLiveTest, AuthoredFloodNeverTakesAReservedSlot) {
+    const FloodContent flood;
+    ASSERT_NE(pass.add_emitter(flood.particles / "fixture_sparkle.json", glm::vec3(0.0f)),
+              ParticlePass::kInvalidEmitter);
+    pass.update(0.1f);
+    ASSERT_EQ(pass.live_particle_count(), ParticlePass::kMaxInstances);
+    // The reserves are honoured even when authored particles already fill the pool.
+    pass.set_precipitation(flood.particles, glm::vec3(0.0f), 1.0f, 0.0f);
+    ASSERT_NE(pass.add_waterfall_spray(flood.particles / "waterfall_spray.json", {}, 8.0f, 4.0f),
+              ParticlePass::kInvalidEmitter);
+    for (int frame = 0; frame < 3; ++frame) {
+        SCOPED_TRACE(frame);
+        pass.update(0.1f);
+        const auto& quota = pass.quota_telemetry();
+        EXPECT_TRUE(quota.consistent());
+        EXPECT_EQ(quota.of(ParticleCategory::Weather).live, 32768u);
+        EXPECT_EQ(quota.of(ParticleCategory::Contact).live, 8192u);
+        EXPECT_EQ(quota.of(ParticleCategory::Authored).live, 65536u - 32768u - 8192u);
+        EXPECT_EQ(pass.live_particle_count(), ParticlePass::kMaxInstances);
+    }
+}
+
+TEST_F(ParticleLiveTest, EmitterCapRefusalIsCounted) {
+    for (std::size_t i = 0; i < ParticlePass::kMaxEmitters; ++i) {
+        ASSERT_NE(pass.add_emitter(FixtureEmitter(), glm::vec3(0.0f)),
+                  ParticlePass::kInvalidEmitter);
+    }
+    EXPECT_EQ(pass.quota_telemetry().refused_emitters, 0u);
+    EXPECT_EQ(pass.add_emitter(FixtureEmitter(), glm::vec3(0.0f)), ParticlePass::kInvalidEmitter);
+    EXPECT_EQ(pass.quota_telemetry().refused_emitters, 1u);
+}
+
+TEST_F(ParticleLiveTest, EffectInstancesAreDrawnOnceAndClampedToTheirQuota) {
+    // No emitter is needed, and nothing outlives the update that drew it.
+    const std::array few{TestEffectInstance(1.0f), TestEffectInstance(2.0f)};
+    pass.set_effect_instances(few);
+    pass.update(0.1f);
+    ASSERT_EQ(pass.frame_instance_count(), 2u);
+    EXPECT_EQ(Mapping().records[0].pos[0], 1.0f);
+    EXPECT_EQ(Mapping().records[1].pos[0], 2.0f);
+    pass.update(0.1f);
+    EXPECT_EQ(pass.frame_instance_count(), 0u);
+
+    const FloodContent flood;
+    pass.update_ambient_motes(flood.root, glm::vec3(0.0f));
+    const std::vector many(30000u, TestEffectInstance(3.0f));
+    pass.set_effect_instances(many);
+    pass.update(0.1f);
+    const auto& quota = pass.quota_telemetry();
+    EXPECT_TRUE(quota.consistent());
+    EXPECT_EQ(quota.of(ParticleCategory::Effect).accepted, 24576u - 4096u);
+    EXPECT_EQ(quota.of(ParticleCategory::Effect).refused, 30000u - (24576u - 4096u));
+    EXPECT_EQ(quota.of(ParticleCategory::Effect).reason,
+              EffectRefusalReason::EffectParticleQuotaExceeded);
+    EXPECT_EQ(pass.frame_instance_count(), 24576u);
+}
+
+// Two fixed-step runs of the shipped content agree frame by frame; another world
+// seed changes a populated frame, and a deselected fall leaves no stale spray.
+TEST_F(ParticleLiveTest, FixedStepFramesRepeatForAWorldSeed) {
+    struct Frame {
+        uint64_t descriptors = 0;
+        uint64_t instances = 0;
+        std::size_t count = 0;
+        bool operator==(const Frame&) const = default;
+    };
+    constexpr int kFrames = 120;
+    constexpr int kFallRemovedAt = 60;
+    const auto run = [&](uint64_t world_seed) {
+        ParticlePass live;
+        live.init_buffers();
+        live.set_world_seed(world_seed);
+        EXPECT_NE(live.add_waterfall_spray(spray_file, glm::vec3(20.0f), 8.0f, 4.0f, 0),
+                  ParticlePass::kInvalidEmitter);
+        const std::array falls{Falls::Spray{
+            .index = 0, .foot = glm::vec3(20.0f), .width = 4.0f, .drop = 8.0f, .live = 1.0f}};
+        std::vector<Frame> frames;
+        for (int i = 0; i < kFrames; ++i) {
+            const glm::vec3 camera(static_cast<float>(i) * 0.1f, 10.0f, 0.0f);
+            live.set_world_seed(world_seed); // The host repeats this every frame.
+            live.update_ambient_motes(SourceRoot(), camera);
+            live.set_precipitation(particle_root, camera, 0.5f, 0.0f);
+            live.bind_waterfall_frame(i < kFallRemovedAt ? std::span<const Falls::Spray>(falls)
+                                                         : std::span<const Falls::Spray>());
+            live.rebuild_emitter_descriptors(world_seed, static_cast<uint64_t>(i));
+            live.update(1.0f / 60.0f);
+            const auto spray = live.quota_telemetry().of(ParticleCategory::Contact).live;
+            if (i == kFallRemovedAt - 1) {
+                EXPECT_GT(spray, 0u);
+            } else if (i >= kFallRemovedAt) {
+                EXPECT_EQ(spray, 0u) << "stale spray in frame " << i;
+            }
+            const auto count = live.frame_instance_count();
+            frames.push_back({.descriptors = live.emitter_descriptor_hash(),
+                              .instances = Luminumbra::Core::Fnv1a64(
+                                  Mapping().records.data(),
+                                  count * sizeof(ParticlePass::InstanceRecord),
+                                  Luminumbra::Core::kFnv1a64HistoricalBasis),
+                              .count = count});
+        }
+        live.destroy_buffers();
+        return frames;
+    };
+    const auto first = run(1234u);
+    const auto second = run(1234u);
+    const auto other = run(1235u);
+    ASSERT_EQ(first.size(), static_cast<std::size_t>(kFrames));
+    for (std::size_t i = 0; i < first.size(); ++i) {
+        ASSERT_EQ(first[i], second[i]) << "frame " << i;
+    }
+    ASSERT_GT(first.back().count, 0u);
+    EXPECT_EQ(first.back().count, other.back().count);
+    EXPECT_NE(first.back().instances, other.back().instances);
+    EXPECT_NE(first.back().descriptors, other.back().descriptors);
+}
+
+namespace {
+
+using Luminumbra::Rendering::EffectAnchor;
+using Luminumbra::Rendering::EffectAnchorSet;
+using Luminumbra::Rendering::EffectSource;
+
+// Fixture anchors: cave dressing and wildlife have no producer yet.
+EffectAnchor FixtureAnchor(EffectSource source, uint64_t parent, float x) {
+    EffectAnchor anchor;
+    anchor.source = source;
+    anchor.parent = parent;
+    anchor.emitter = "fixture_sparkle.json";
+    anchor.position.x = x;
+    return anchor;
+}
+
+} // namespace
+
+TEST_F(ParticleLiveTest, EveryBiomeHasItsOwnShareOfTheAmbientQuota) {
+    const FloodContent flood;
+    std::vector<EffectAnchor> anchors;
+    for (uint64_t biome = 0; biome < 7; ++biome) {
+        anchors.push_back(FixtureAnchor(EffectSource::Biome, biome, 0.0f));
+        anchors.back().index = 0;
+        anchors.push_back(anchors.back()); // two places in the same biome
+        anchors.back().index = 1;
+    }
+    const auto& quota = pass.quota_telemetry();
+    const auto& ambient = quota.of(ParticleCategory::Ambient);
+
+    // A flooded biome stops at its share and the next one still gets its own.
+    pass.bind_effect_anchors(flood.particles, std::span(anchors).first(4));
+    pass.update(0.1f);
+    EXPECT_EQ(quota.ambient_live[0], 4096u);
+    EXPECT_EQ(quota.ambient_live[1], 4096u);
+    EXPECT_EQ(ambient.live, 8192u);
+    EXPECT_EQ(ambient.reason, EffectRefusalReason::EffectParticleQuotaExceeded);
+    EXPECT_TRUE(quota.consistent());
+
+    // Six full biomes use up the total; the seventh gets nothing.
+    pass.bind_effect_anchors(flood.particles, anchors);
+    pass.update(0.1f);
+    EXPECT_EQ(ambient.live, 24576u);
+    EXPECT_EQ(quota.ambient_live[5], 4096u);
+    EXPECT_EQ(quota.ambient_live[6], 0u);
+
+    // Retired places give their share back.
+    pass.bind_effect_anchors(flood.particles, {});
+    EXPECT_EQ(ambient.live, 0u);
+    EXPECT_EQ(std::ranges::count(quota.ambient_live, 0u), std::ssize(quota.ambient_live));
+
+    // A landmark can stand in any biome, so its particles count against each.
+    const std::array lit{FixtureAnchor(EffectSource::Landmark, 1u, 0.0f), anchors.front()};
+    pass.bind_effect_anchors(flood.particles, lit);
+    pass.update(0.1f);
+    EXPECT_EQ(ambient.live, 4096u);
+}
+
+TEST_F(ParticleLiveTest, BiomeMotesAreLitDustAndLandmarkMotesGlow) {
+    // A record rotation of -128 selects the lit dust path in the shader.
+    const auto dust_records = [&](EffectSource source, const char* file) {
+        EffectAnchor anchor = FixtureAnchor(source, 3u, 0.0f);
+        anchor.emitter = file;
+        for (int i = 0; i < 60; ++i) {
+            pass.bind_effect_anchors(particle_root, std::span(&anchor, 1));
+            pass.update(1.0f / 30.0f);
+        }
+        const auto count = static_cast<std::ptrdiff_t>(pass.frame_instance_count());
+        EXPECT_GT(count, 0) << file;
+        const auto* records = &Mapping().records[0];
+        const auto dust = std::count_if(
+            records, records + count, [](const auto& record) { return record.rotation == -128; });
+        return std::pair(dust, count);
+    };
+    for (const char* file : {"biome_dust.json", "biome_pollen.json", "biome_frost.json"}) {
+        const auto [dust, count] = dust_records(EffectSource::Biome, file);
+        EXPECT_EQ(dust, count) << file;
+    }
+    EXPECT_EQ(dust_records(EffectSource::Landmark, "landmark_motes.json").first, 0);
+}
+
+TEST_F(ParticleLiveTest, AnchorsEmitWhereTheirParentIsAndRetireWithIt) {
+    std::array anchors{FixtureAnchor(EffectSource::CaveDressing, 1u, 0.0f),
+                       FixtureAnchor(EffectSource::Wildlife, 2u, 100.0f)};
+    const auto run = [&](std::span<const EffectAnchor> bound) {
+        for (int i = 0; i < 30; ++i) {
+            pass.bind_effect_anchors(particle_root, bound);
+            pass.update(1.0f / 30.0f);
+        }
+    };
+    const auto count_near = [&](float x) {
+        const auto live = pass.live_particle_states();
+        return std::ranges::count_if(live,
+                                     [&](const auto& p) { return std::abs(p.pos.x - x) < 10.0f; });
+    };
+    run(anchors);
+    EXPECT_EQ(pass.anchor_stats().bound, 2u);
+    EXPECT_GT(count_near(0.0f), 50);
+    EXPECT_GT(count_near(100.0f), 50);
+    EXPECT_EQ(pass.quota_telemetry().of(ParticleCategory::Ambient).live,
+              pass.live_particle_count());
+
+    // A moving parent takes its new particles along.
+    anchors[1].position.x = 200.0f;
+    run(anchors);
+    EXPECT_GT(count_near(200.0f), 50);
+
+    // A lost parent leaves nothing behind, and the other one is undisturbed.
+    pass.bind_effect_anchors(particle_root, std::span(anchors).first(1));
+    EXPECT_EQ(pass.anchor_stats().retired, 1u);
+    EXPECT_EQ(count_near(100.0f) + count_near(200.0f), 0);
+    EXPECT_GT(count_near(0.0f), 50);
+
+    // The world is cleared: the same anchor registers afresh.
+    pass.clear_emitters();
+    EXPECT_EQ(pass.live_particle_count(), 0u);
+    run(std::span(anchors).first(1));
+    EXPECT_GT(count_near(0.0f), 50);
+}
+
+TEST_F(ParticleLiveTest, AnchorOverflowKeepsTheMostImportantAndReusesEmitters) {
+    constexpr std::size_t kRoom = ParticlePass::kMaxPlaceEmitters;
+    std::vector<EffectAnchor> ranked;
+    for (std::size_t i = 0; i < kRoom + 6; ++i) {
+        ranked.push_back(FixtureAnchor(EffectSource::Landmark, i, static_cast<float>(i) * 50.0f));
+    }
+    pass.bind_effect_anchors(particle_root, ranked);
+    EXPECT_EQ(pass.anchor_stats().bound, kRoom);
+    EXPECT_EQ(pass.anchor_stats().refused_budget, 6u);
+    pass.update(1.0f / 30.0f);
+    ASSERT_GT(pass.live_particle_count(), 0u);
+    for (const auto& particle : pass.live_particle_states()) {
+        EXPECT_LT(particle.pos.x, static_cast<float>(kRoom) * 50.0f - 25.0f);
+    }
+
+    // Live waterfall spray outranks every anchor.
+    ASSERT_NE(pass.add_waterfall_spray(spray_file, glm::vec3(0.0f), 8.0f, 4.0f, 0),
+              ParticlePass::kInvalidEmitter);
+    const std::array falls{Falls::Spray{
+        .index = 0, .foot = glm::vec3(0.0f), .width = 4.0f, .drop = 8.0f, .live = 1.0f}};
+    pass.bind_waterfall_frame(falls);
+    pass.bind_effect_anchors(particle_root, ranked);
+    EXPECT_EQ(pass.anchor_stats().bound, kRoom - 1);
+    EXPECT_EQ(pass.anchor_stats().refused_budget, 7u);
+
+    // A stream of new parents never exhausts the emitter pool.
+    for (uint64_t i = 0; i < 1000; ++i) {
+        const std::array one{FixtureAnchor(EffectSource::Wildlife, i, 0.0f)};
+        pass.bind_effect_anchors(particle_root, one);
+        ASSERT_EQ(pass.anchor_stats().bound, 1u) << i;
+    }
+    EXPECT_EQ(pass.quota_telemetry().refused_emitters, 0u);
+}
+
+TEST_F(ParticleLiveTest, AnchorWithoutAReadableEmitterIsRefusedAndOthersStillBind) {
+    std::array anchors{FixtureAnchor(EffectSource::Landmark, 1u, 0.0f),
+                       FixtureAnchor(EffectSource::Landmark, 2u, 0.0f)};
+    anchors[0].emitter = "missing.json";
+    for (int i = 0; i < 3; ++i) {
+        pass.bind_effect_anchors(particle_root, anchors);
+        EXPECT_EQ(pass.anchor_stats().bound, 1u);
+        EXPECT_EQ(pass.anchor_stats().refused_file, 1u);
+    }
+}
+
+TEST_F(ParticleLiveTest, AnchorTintMultipliesTheAuthoredColour) {
+    const auto colour = [&](const glm::vec3& tint) {
+        pass.clear_emitters();
+        std::array anchors{FixtureAnchor(EffectSource::Landmark, 1u, 0.0f)};
+        anchors[0].tint = tint;
+        for (int i = 0; i < 30; ++i) {
+            pass.bind_effect_anchors(particle_root, anchors);
+            pass.update(1.0f / 30.0f);
+        }
+        glm::vec3 sum(0.0f);
+        for (std::size_t i = 0; i < pass.frame_instance_count(); ++i) {
+            const auto& c = Mapping().records[i].color;
+            sum += glm::vec3(c[0], c[1], c[2]);
+        }
+        return sum;
+    };
+    const glm::vec3 plain = colour(glm::vec3(1.0f));
+    const glm::vec3 red = colour(glm::vec3(1.0f, 0.5f, 0.0f));
+    ASSERT_GT(plain.b, 0.0f);
+    EXPECT_EQ(red.r, plain.r);
+    EXPECT_NEAR(red.g / plain.g, 0.5f, 0.02f);
+    EXPECT_EQ(red.b, 0.0f);
+}
+
+// Every effect that exists, driven as the game drives it: two runs agree frame
+// by frame and another seed differs.
+TEST_F(ParticleLiveTest, FullCatalogueRepeatsFrameByFrame) {
+    struct Frame {
+        uint64_t descriptors = 0;
+        uint64_t instances = 0;
+        std::size_t count = 0;
+        bool operator==(const Frame&) const = default;
+    };
+    constexpr int kFrames = 150;
+    constexpr int kSnowFrom = 90;
+    constexpr auto kCategories = static_cast<std::size_t>(ParticleCategory::Count);
+    std::array<std::size_t, kCategories> peak{};
+    const auto run = [&](uint64_t world_seed) {
+        ParticlePass live;
+        live.init_buffers();
+        Luminumbra::Rendering::EffectHost host;
+        EffectAnchorSet anchors;
+        EXPECT_NE(live.add_waterfall_spray(spray_file, glm::vec3(20.0f), 8.0f, 4.0f, 0),
+                  ParticlePass::kInvalidEmitter);
+        const std::array falls{Falls::Spray{
+            .index = 0, .foot = glm::vec3(20.0f), .width = 4.0f, .drop = 8.0f, .live = 1.0f}};
+        std::vector<Frame> frames;
+        for (int i = 0; i < kFrames; ++i) {
+            const glm::vec3 camera(static_cast<float>(i) * 0.1f, 12.0f, 0.0f);
+            const bool rain = i < kSnowFrom;
+            live.update_ambient_motes(SourceRoot(), camera);
+            live.set_precipitation(particle_root, camera, rain ? 1.0f : 0.0f, rain ? 0.0f : 1.0f);
+            Luminumbra::Rendering::EffectHostFrame frame;
+            frame.heat_shimmer = true;
+            frame.world_seed = world_seed;
+            frame.time_s = i / 30.0;
+            frame.camera = camera;
+            frame.ground_warmth = 1.0f;
+            host.update(live, frame, [](float x, float) { return 10.0f + 0.1f * x; });
+            live.follow_rain_ground(
+                camera, [](int x, int) { return 10.0f + 0.1f * static_cast<float>(x); });
+            constexpr std::array kPlaces{
+                std::pair{EffectSource::Landmark, "landmark_motes.json"},
+                std::pair{EffectSource::CaveDressing, "fixture_sparkle.json"},
+                std::pair{EffectSource::Wildlife, "fixture_sparkle.json"},
+                std::pair{EffectSource::Biome, "biome_pollen.json"},
+                std::pair{EffectSource::Biome, "biome_dust.json"},
+                std::pair{EffectSource::Biome, "biome_frost.json"}};
+            for (uint64_t n = 0; n < kPlaces.size(); ++n) {
+                if (kPlaces.at(n).first == EffectSource::Wildlife && i > 100) {
+                    continue; // It leaves during the run.
+                }
+                auto anchor = FixtureAnchor(kPlaces.at(n).first, n, static_cast<float>(n) * 3.0f);
+                anchor.emitter = kPlaces.at(n).second;
+                anchors.offer(anchor);
+            }
+            live.bind_effect_anchors(particle_root, anchors.select(camera));
+            live.bind_waterfall_frame(falls);
+            live.rebuild_emitter_descriptors(world_seed, static_cast<uint64_t>(i));
+            live.update(1.0f / 30.0f);
+            for (std::size_t c = 0; c < kCategories; ++c) {
+                peak.at(c) = std::max<std::size_t>(
+                    peak.at(c), live.quota_telemetry().of(static_cast<ParticleCategory>(c)).live);
+            }
+            const auto count = live.frame_instance_count();
+            frames.push_back({.descriptors = live.emitter_descriptor_hash(),
+                              .instances = Luminumbra::Core::Fnv1a64(
+                                  Mapping().records.data(),
+                                  count * sizeof(ParticlePass::InstanceRecord),
+                                  Luminumbra::Core::kFnv1a64HistoricalBasis),
+                              .count = count});
+        }
+        live.destroy_buffers();
+        return frames;
+    };
+    const auto first = run(1234u);
+    const auto second = run(1234u);
+    const auto other = run(1235u);
+    for (std::size_t i = 0; i < first.size(); ++i) {
+        ASSERT_EQ(first[i], second[i]) << "frame " << i;
+    }
+    EXPECT_NE(first.back().instances, other.back().instances);
+    EXPECT_NE(first.back().descriptors, other.back().descriptors);
+    for (const auto category : {ParticleCategory::Weather,
+                                ParticleCategory::Contact,
+                                ParticleCategory::Ambient,
+                                ParticleCategory::Effect}) {
+        EXPECT_GT(peak.at(static_cast<std::size_t>(category)), 0u) << static_cast<int>(category);
+    }
 }

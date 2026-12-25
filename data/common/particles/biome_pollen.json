@@ -1,0 +1,20 @@
+{
+  "schema": "luminumbra.particle_emitter.v1",
+  "name": "biome_pollen",
+  "type": 0,
+  "spawn_rate": 9.0,
+  "lifetime": 10.0,
+  "origin": [0.0, 1.0, 0.0],
+  "origin_extent": [22.0, 4.0, 22.0],
+  "base_velocity": [0.05, 0.02, 0.03],
+  "velocity_jitter": 0.12,
+  "size_curve": [0.0, 0.03, 0.035, 0.03, 0.0],
+  "color_r_curve": [0.95, 0.95, 0.95, 0.95, 0.95],
+  "color_g_curve": [0.88, 0.88, 0.88, 0.88, 0.88],
+  "color_b_curve": [0.62, 0.62, 0.62, 0.62, 0.62],
+  "color_a_curve": [0.0, 0.24, 0.36, 0.24, 0.0],
+  "atlas_layer": 0,
+  "blend": "additive",
+  "shading": "lit_dust",
+  "wind_response": 0.15
+}

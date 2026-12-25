@@ -86,6 +86,8 @@ GetCommandLineUInt64Option(int argc, char* argv[], const std::string& flag, uint
 struct RuntimePathOptions {
     std::filesystem::path runtime_root;
     std::filesystem::path save_root;
+    // A folder of script packages. Empty means none.
+    std::filesystem::path packages;
     Rendering::DiagnosticCaptureOptions diagnostics;
 };
 
@@ -166,6 +168,8 @@ struct RuntimeTimingModes {
 
 struct RuntimeScenarioConfig {
     bool allow_software_renderer = false;
+    // The client's --packages folder, for scenarios that start a host of their own.
+    std::filesystem::path packages_path;
     // Empty for gameplay, visual-only captures and explicitly opted-in diagnostics.
     [[nodiscard]] std::string_view software_renderer_refusal(RuntimeTimingModes modes) const;
 
@@ -216,6 +220,8 @@ struct RuntimeScenarioConfig {
     // shoots an arrow beside it (Jolt projectile), the splash scares the animal and it
     // flees. Reuses the skinned_mesh_visual_smoke two-creature spawn (animal + human).
     bool wildlife = false;
+    // Body A paired eye and observer captures, in place of the test rig.
+    bool body_views = false;
     int timed_run_seconds = 0;
     int readiness_timeout_seconds = 120;
     int horizon_radius = 12;

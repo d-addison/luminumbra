@@ -336,6 +336,15 @@ is a pre-publication record entry. Keep the download verification report as
 evidence after publication; do not declare it passed in advance. The verifier
 refuses drafts and requires the published prerelease flag to match the tag.
 
+## Download signatures
+
+`release_signing.py` signs one checksum manifest for all release files, and
+`authenticode.py` signs the two Windows programs. `release.yml` runs both and verifies
+the result before it uploads anything. Without a key, download signing does nothing
+before 1.0.0 and fails from 1.0.0. Without a certificate or trusted publisher, the Windows
+programs stay unsigned for every version and the release page says so. Setup, rotation and player instructions are in
+[`docs/release-signing.md`](../../docs/release-signing.md).
+
 ## Independent verification
 
 The `Verify published release` workflow (`verify-release.yml`) starts when
@@ -688,7 +697,8 @@ idempotent:
    exact head. See [Daily Windows](../../docs/windows-daily-runner.md) for evidence
    binding and candidate selection. Missing or unreadable API evidence fails closed.
 2. `CUT-RC` (decided on `main`): `main` is at `X.Y.Z-rc.N`, the tag `vX.Y.Z-rc.N` does not
-   exist, the milestone is empty, and `release-gates`, `native-evidence` and
+   exist, the milestone is empty, `main`'s own checks are ready (see
+   [Main checks](#main-checks)), and `release-gates`, `native-evidence` and
    `windows-hosted` pass for
    the `main` head. The validator runs for the candidate version in `main`'s `VERSION`
    (`X.Y.Z-rc.N`) in a checkout of exactly the `main` head: the committed record
@@ -701,7 +711,7 @@ idempotent:
    publishes it as a prerelease.
 3. `FINALIZE` (decided on `main`): `main` is at `X.Y.Z-rc.N`, `vX.Y.Z-rc.N` points at
    exactly the `main` head, that release is published (not a draft), the milestone is still
-   empty and all three gates still pass at the head. Devel's VERSION must be readable and
+   empty, `main`'s own checks are ready and all three gates still pass at the head. Devel's VERSION must be readable and
    valid, and whether its head is already in `main` must be known. If that head is
    absent from `main` and its VERSION core equals `X.Y.Z`, finalization returns NOOP
    and waits for re-promotion as `rc.N+1`. A later devel core does not block finalization.
@@ -710,7 +720,7 @@ idempotent:
    record `docs/release-gates/vX.Y.Z.json` and verdicts, committed on `main` after that
    pull request lands, as in step 2.
 4. `CUT-FINAL` (decided on `main`): `main` is at `X.Y.Z`, `vX.Y.Z` does not exist, the
-   milestone is empty and all three gates pass at the head. The tag is cut at the `main` head
+   milestone is empty, `main`'s own checks are ready and all three gates pass at the head. The tag is cut at the `main` head
    and published as the latest release.
 5. `BUMP-DEVEL` (decided on `devel`): once `vX.Y.Z` exists, the job pushes
    `release/vN-dev` (a merge of `main`, then one signed commit setting VERSION to the next
@@ -718,13 +728,38 @@ idempotent:
    milestone version above the released one; with none, nothing happens. Merging `main`
    first keeps the next promotion free of VERSION conflicts.
 
+#### Main checks
+
+A new tag and `FINALIZE` need `release_cut.py main-ready` to pass at the `main` head, for
+every version, before and after 1.0.0 and in addition to the gates above. It applies the
+`devel` readiness rules: every check `main` requires succeeded, and no other latest check
+run failed or is unfinished. No pull-request-only context is excused, and a workflow run
+that is still going refuses even if its current jobs are done. Missing, partial or
+unreadable API data refuses, as does a head with more than 1000 workflow runs. `PROMOTE`
+and `BUMP-DEVEL` do not depend on it.
+
+Runs are left out by workflow file, event and ref together, never by check name:
+
+- `release-cut.yml` (scheduled or dispatched on `main`): the deciding run is always in
+  progress, and an earlier failed cut must not lock the release.
+- `release.yml` at a release tag: the published release that `FINALIZE` requires judges it.
+- `cache-cleanup.yml` (`workflow_run`) and `devel-issue-sync.yml` (scheduled or dispatched)
+  on `main`: housekeeping that says nothing about the commit.
+
+`main`'s head can stay the same for days, so a failed check of a scheduled workflow is
+superseded by a newer scheduled success of the same check in the same workflow. Any other
+failure is cleared by re-running it, or by promoting a fix.
+
 Two resumptions repair a run that failed after its first irreversible step, without
 repeating that step:
 
 - `RESUME-CUT` (decided on `main`): the tag `vX.Y.Z-rc.N` (or `vX.Y.Z`) already points at
-  exactly the `main` head, both gates pass at the head, and the release list shows no
+  exactly the `main` head, the release gates pass at the head, and the release list shows no
   published release for the tag (the dispatch failed after the tag push, or publication
   never finished). The milestone no longer gates it, because it cannot undo the cut.
+  Red or unfinished main checks do not gate it either: the tag is already public and
+  never moves, so refusing would only leave a broken release that cannot be repaired. The
+  decision still reports them in its reason.
   The `cut` job never creates or moves a tag in this case: it fetches the tag, refuses
   unless it points at the decided commit, and skips dispatch if the release is already
   published. Otherwise it reuses the newest queued or active `release.yml` dispatch
@@ -757,8 +792,8 @@ match), or a release pull request for the same version is open.
 
 The decision tool reads the `candidate` version only for `main` (its `VERSION`); `devel`
 has no candidate. In the `decide` job the validator, the committed record and the
-verdict directory are consulted only for `main`; `devel` reports readiness from the
-check-runs API and its own required status checks. The job takes no secrets. `release.yml` verifies that the tag equals
+verdict directory are consulted only for `main`. Both branches report readiness from the
+check-runs API and their own required status checks. The job takes no secrets. `release.yml` verifies that the tag equals
 `v` plus `VERSION` through `release_cut.py check-tag`, which accepts `X.Y.Z-rc.N` and
 `X.Y.Z` and refuses `X.Y.Z-dev`; the CMake version module and the validator already
 accept `-rc.N` in VERSION.

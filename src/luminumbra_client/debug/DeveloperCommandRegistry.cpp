@@ -196,7 +196,7 @@ std::string DeveloperCommandRegistry::Help(const std::string& name, bool query_a
         help.replace(0, canonical.size(), def.name);
         out << help;
         for (const auto& [id, action] : m_actions)
-            if (action.first == def.name || action.first == canonical)
+            if (m_bindings.Contains(id) && (action.first == def.name || action.first == canonical))
                 out << " [" << id << ": " << FormatKeyChord(m_bindings.Get(id)) << ']';
         out << '\n';
     }
@@ -279,7 +279,7 @@ bool DeveloperCommandRegistry::BindAction(const std::string& id,
 }
 CommandResult DeveloperCommandRegistry::InvokeAction(const std::string& id) const {
     const auto it = m_actions.find(id);
-    if (it == m_actions.end())
+    if (it == m_actions.end() || !m_bindings.Contains(id))
         return {false,
                 "Unknown action: " + id.substr(0, Commands::Registry::MaxName),
                 Commands::Status::UnknownCommand};

@@ -34,6 +34,21 @@ from test_fixture_hash import (
 
 
 PRESETS = capture.PRESETS
+# The largest work per tick each preset does in the shipping capture; other stages do none.
+SHIPPING_COMMON = {"aether": 4096, "crops": 6, "events": 8, "grazing": 6, "plants": 6,
+                 "pollination": 6, "scent": 65536, "server_physics": 1, "server_water": 352,
+                 "soil": 65536, "wind_weather": 8192}
+SHIPPING_WORK = {
+    "default": {**SHIPPING_COMMON, "alarm": 12, "circadian": 13, "creatures": 72, "decay": 70,
+                "lifespan": 13, "migration": 13, "packs": 1, "server_streaming": 320,
+                "territory": 13},
+    "mountains": {**SHIPPING_COMMON, "alarm": 4, "circadian": 6, "creatures": 79, "decay": 77,
+                  "lifespan": 6, "migration": 6, "packs": 2, "server_streaming": 320,
+                  "territory": 6},
+    "archipelago": {**SHIPPING_COMMON, "alarm": 1, "circadian": 1, "creatures": 24, "decay": 22,
+                    "lifespan": 1, "migration": 1, "territory": 1},
+}
+SHIPPING_TOTAL = {"default": 144264, "mountains": 144243, "archipelago": 143788}
 HASH = "0123456789abcdef"
 FIXTURE_HASH = HASH * 4
 ZERO_HASH = "0" * 64
@@ -153,6 +168,44 @@ class SimBudgetGateTests(unittest.TestCase):
             valid["counters"][0]["work_trace"][0]["work"] = work
             valid["metadata"] = "diagnostic"
             capture.validate_work_items(valid, 4)
+
+    def test_region_stage_extension_is_validated(self):
+        reference = self.capture_dir("region-reference")
+        budgets = self.root / "region-budgets.json"
+        emit_budgets(reference, budgets)
+        duration = {"p50": 0.1, "p95": 0.2, "p99": 0.2, "maximum": 0.3}
+        valid = {"schema": "luminumbra.sim_region_stages.v1", "stages": [
+            {"name": name, "samples": 2, "work_total": 5, "duration_ms": duration,
+             "work_trace": [{"tick": 1, "work": 2}, {"tick": 3, "work": 3}]}
+            for name in capture.REGION_STAGES]}
+        valid["stages"][1].update(samples=0, work_total=0, work_trace=[], duration_ms=None)
+        invalid = [None, {}, dict(valid, schema="luminumbra.sim_region_stages.v2"),
+                   dict(valid, stages=valid["stages"][::-1]),
+                   dict(valid, stages=valid["stages"][:-1])]
+        for key, value in (("samples", 1), ("work_total", 6), ("duration_ms", None),
+                           ("duration_ms", dict(duration, p50=1.0)),
+                           ("work_trace", [{"tick": 3, "work": 3}, {"tick": 1, "work": 2}]),
+                           ("work_trace", [{"tick": 1, "work": 2}, {"tick": 5, "work": 3}])):
+            changed = copy.deepcopy(valid)
+            changed["stages"][0][key] = value
+            invalid.append(changed)
+        for index, extension in enumerate([valid] + invalid):
+            with self.subTest(case=index):
+                directory = self.capture_dir(f"region-extension-{index}")
+                path = directory / "default.json"
+                data = sim_budget_io.read_json(path)
+                data["sim_budget"]["region_stages"] = extension
+                path.write_text(json.dumps(data), encoding="utf-8")
+                self.assert_workload_acceptance(directory, reference, budgets,
+                                                "region stage" if index > 3 else "region_stages",
+                                                index == 0)
+
+    def test_region_stage_names_match_the_native_producer(self):
+        root = Path(__file__).resolve().parents[2]
+        header = (root / "src/luminumbra_common/simulation/SimBudgetTelemetry.h").read_text(
+            encoding="utf-8")
+        names = re.search(r'kSimRegionStageNames\{(.*?)\};', header, re.S).group(1)
+        self.assertEqual(tuple(re.findall(r'"([^"]+)"', names)), capture.REGION_STAGES)
 
     def test_work_counter_names_match_all_native_producers(self):
         root = Path(__file__).resolve().parents[2]
@@ -846,16 +899,16 @@ class SimBudgetGateTests(unittest.TestCase):
         self.assertIsNone(data["identity"]["revision"])
         self.assertIsNone(data["identity"]["fixture_hash"])
         self.assertEqual(set(data["presets"]), set(PRESETS))
-        idle = {"animation", "instinct", "perception", "locomotion", "energy",
-                "irrigation", "disease", "fire", "circadian", "events", "server_streaming"}
         for preset in PRESETS:
             entry = data["presets"][preset]
             self.assertEqual(set(entry["stages"]), set(capture.STAGES))
-            self.assertEqual(entry["total"]["max_work_per_tick"], 221289)
+            self.assertEqual(entry["total"]["max_work_per_tick"],
+                             sim_budget_io.headroom(SHIPPING_TOTAL[preset], 3, 2))
             self.assertEqual({name for name, stage in entry["stages"].items()
                               if stage["expect_inactive"]}, {"wind", "weather"})
             self.assertEqual({name for name, stage in entry["stages"].items()
-                              if stage["max_work_per_tick"] == 0}, idle | {"wind", "weather"})
+                              if stage["max_work_per_tick"] == 0},
+                             set(capture.STAGES) - set(SHIPPING_WORK[preset]))
             for name, stage in entry["stages"].items():
                 self.assertIs(type(stage["max_work_per_tick"]), int, f"{preset}/{name}")
                 self.assertGreaterEqual(stage["max_work_per_tick"], 0)
@@ -863,11 +916,6 @@ class SimBudgetGateTests(unittest.TestCase):
     def test_committed_limits_pass_complete_and_reject_each_stage_regression(self) -> None:
         budgets = check_sim_budgets.load_budgets(capture_baseline())
         # Synthetic traces exercise the pinned combined path, including sampled idle stages.
-        measured = {"server_physics": 1, "scent": 65536, "creatures": 11,
-                    "wind_weather": 8192, "aether": 4096, "soil": 65536,
-                    "plants": 6, "pollination": 6, "crops": 6, "grazing": 6,
-                    "lifespan": 8, "alarm": 6, "decay": 6, "territory": 6,
-                    "packs": 2, "migration": 6, "server_water": 4096}
         ticks = budgets["identity"]["ticks"]
         # Capture evidence keeps its own valid hash even though the baseline leaves it unpinned.
         directory = self.capture_dir("shipping", ticks=ticks)
@@ -876,7 +924,7 @@ class SimBudgetGateTests(unittest.TestCase):
             for stage in artifact["sim_budget"]["stages"]:
                 name = stage["name"]
                 inactive = name in {"wind", "weather"}
-                work = measured.get(name, 0)
+                work = SHIPPING_WORK[preset].get(name, 0)
                 stage.update(samples=0 if inactive else ticks,
                              work_total=work * ticks,
                              work_trace=[] if inactive else [

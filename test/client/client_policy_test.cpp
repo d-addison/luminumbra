@@ -33,69 +33,69 @@ constexpr float kCrouch = 0.9f;
 
 TEST(HudDocumentSignatures, UnchangedInitialGenerationPreservesSignatures) {
     std::uint64_t seen_generation = 0;
-    std::string objective = "objective";
+    std::string texture = "texture";
     std::string farming = "farming";
-    std::string codex = "codex";
+    std::string clock = "clock";
 
     EXPECT_FALSE(Luminumbra::Client::App::InvalidateHudSignaturesOnDocumentChange(
-        seen_generation, 0, objective, farming, codex));
+        seen_generation, 0, texture, farming, clock));
     EXPECT_EQ(seen_generation, 0u);
-    EXPECT_EQ(objective, "objective");
+    EXPECT_EQ(texture, "texture");
     EXPECT_EQ(farming, "farming");
-    EXPECT_EQ(codex, "codex");
+    EXPECT_EQ(clock, "clock");
 }
 
 TEST(HudDocumentSignatures, ReplacementClearsOnceAndPreservesRewrittenSignatures) {
     std::uint64_t seen_generation = 0;
-    std::string objective = "objective";
+    std::string texture = "texture";
     std::string farming = "farming";
-    std::string codex = "codex";
+    std::string clock = "clock";
 
     EXPECT_TRUE(Luminumbra::Client::App::InvalidateHudSignaturesOnDocumentChange(
-        seen_generation, 1, objective, farming, codex));
+        seen_generation, 1, texture, farming, clock));
     EXPECT_EQ(seen_generation, 1u);
-    EXPECT_TRUE(objective.empty());
+    EXPECT_TRUE(texture.empty());
     EXPECT_TRUE(farming.empty());
-    EXPECT_TRUE(codex.empty());
+    EXPECT_TRUE(clock.empty());
 
-    objective = "rewritten objective";
+    texture = "rewritten texture";
     farming = "rewritten farming";
-    codex = "rewritten codex";
+    clock = "rewritten clock";
     EXPECT_FALSE(Luminumbra::Client::App::InvalidateHudSignaturesOnDocumentChange(
-        seen_generation, 1, objective, farming, codex));
+        seen_generation, 1, texture, farming, clock));
     EXPECT_EQ(seen_generation, 1u);
-    EXPECT_EQ(objective, "rewritten objective");
+    EXPECT_EQ(texture, "rewritten texture");
     EXPECT_EQ(farming, "rewritten farming");
-    EXPECT_EQ(codex, "rewritten codex");
+    EXPECT_EQ(clock, "rewritten clock");
 }
 
 TEST(HudDocumentSignatures, HotReloadAndReentryEachClearOnce) {
     std::uint64_t seen_generation = 0;
-    std::string objective;
+    std::string texture;
     std::string farming;
-    std::string codex;
+    std::string clock;
 
     for (std::uint64_t generation = 1; generation <= 3; ++generation) {
         SCOPED_TRACE(generation);
-        objective = "objective";
+        texture = "texture";
         farming = "farming";
-        codex = "codex";
+        clock = "clock";
         EXPECT_TRUE(Luminumbra::Client::App::InvalidateHudSignaturesOnDocumentChange(
-            seen_generation, generation, objective, farming, codex));
+            seen_generation, generation, texture, farming, clock));
         EXPECT_EQ(seen_generation, generation);
-        EXPECT_TRUE(objective.empty());
+        EXPECT_TRUE(texture.empty());
         EXPECT_TRUE(farming.empty());
-        EXPECT_TRUE(codex.empty());
+        EXPECT_TRUE(clock.empty());
 
-        objective = "rewritten objective";
+        texture = "rewritten texture";
         farming = "rewritten farming";
-        codex = "rewritten codex";
+        clock = "rewritten clock";
         EXPECT_FALSE(Luminumbra::Client::App::InvalidateHudSignaturesOnDocumentChange(
-            seen_generation, generation, objective, farming, codex));
+            seen_generation, generation, texture, farming, clock));
         EXPECT_EQ(seen_generation, generation);
-        EXPECT_EQ(objective, "rewritten objective");
+        EXPECT_EQ(texture, "rewritten texture");
         EXPECT_EQ(farming, "rewritten farming");
-        EXPECT_EQ(codex, "rewritten codex");
+        EXPECT_EQ(clock, "rewritten clock");
     }
 }
 
@@ -111,7 +111,7 @@ TEST(SaveAnchor, StandingSaveRoundTripsFeet) {
 
 TEST(SaveAnchor, CrouchedSaveDoesNotLowerReloadedFeet) {
     const glm::vec3 feet(12.0f, 17.152279f, 8.0f);
-    // The live camera while crouched sits at feet + 0.9 * crouch height (PlayerController).
+    // The live camera while crouched sits at feet + 0.9 * crouch height.
     const glm::vec3 crouched_camera =
         feet + glm::vec3(0.0f, kCrouch * kCrouchingEyeHeightFactor, 0.0f);
     // Old behaviour: the save recorded the crouched camera; reload subtracted the standing eye.
@@ -220,6 +220,23 @@ TEST(TimelapseVista, SettleFramesStayWithinDefaultAndOneMinute) {
               TV::kMaxSettleFrames);
     EXPECT_EQ(TV::ClampSettleFrames(std::numeric_limits<int>::max(), kDefaultSettle),
               TV::kMaxSettleFrames);
+}
+
+TEST(TimelapseVista, AnExplicitStartTimeHoldsWithAZeroStep) {
+    EXPECT_TRUE(TV::PinsTimeOfDay(4, 0.0f, false, true));
+    EXPECT_TRUE(TV::PinsTimeOfDay(4, 0.01f, false, false));
+    EXPECT_TRUE(TV::PinsTimeOfDay(4, 0.0f, true, false));
+    EXPECT_FALSE(TV::PinsTimeOfDay(4, 0.0f, false, false)) << "no request leaves the live clock";
+    EXPECT_FALSE(TV::PinsTimeOfDay(0, 0.01f, true, true)) << "not a timelapse";
+}
+
+TEST(TimelapseVista, SnowCoverIsPinnedOnlyWhenRequested) {
+    EXPECT_FALSE(TV::SettledSnow(false, 100));
+    EXPECT_FLOAT_EQ(TV::SettledSnow(true, 100).value_or(-1.0f), 1.0f);
+    EXPECT_FLOAT_EQ(TV::SettledSnow(true, 40).value_or(-1.0f), 0.4f);
+    EXPECT_FLOAT_EQ(TV::SettledSnow(true, 0).value_or(-1.0f), 0.0f);
+    EXPECT_FLOAT_EQ(TV::SettledSnow(true, 900).value_or(-1.0f), 1.0f);
+    EXPECT_FLOAT_EQ(TV::SettledSnow(true, -5).value_or(-1.0f), 0.0f);
 }
 
 TEST(TimelapseVista, PanParsesFiniteValuesAndClampsToTwoDegrees) {
@@ -346,9 +363,27 @@ TEST(PerfLeverSwitches, DefaultsAndClosedIds) {
         const auto switches = PerfLeverSwitches::Parse(value);
         EXPECT_TRUE(switches.Error().empty());
         for (std::size_t index = 0; index < expected.size(); ++index) {
-            EXPECT_TRUE(switches.Enabled(static_cast<PerfLever>(index)));
+            const auto lever = static_cast<PerfLever>(index);
+            EXPECT_EQ(switches.Enabled(lever), lever != PerfLever::SkyLutAsyncReadback);
         }
     }
+}
+
+TEST(PerfLeverSwitches, SkyReadbackIsSynchronousExceptInEnabledTimingArms) {
+    using Luminumbra::Rendering::PerfLever;
+    using Luminumbra::Rendering::PerfLeverSwitches;
+    constexpr auto sky = PerfLever::SkyLutAsyncReadback;
+    EXPECT_FALSE(PerfLeverSwitches{}.Enabled(sky));
+    EXPECT_TRUE(PerfLeverSwitches::ForTimingArm("").Enabled(sky));
+    EXPECT_TRUE(PerfLeverSwitches::ForTimingArm("opaque_copy_prune").Enabled(sky));
+    const auto off = PerfLeverSwitches::ForTimingArm("sky_lut_async_readback");
+    ASSERT_TRUE(off.Error().empty());
+    EXPECT_FALSE(off.Enabled(sky));
+    EXPECT_TRUE(off.Enabled(PerfLever::OpaqueCopyPrune));
+    const auto invalid = PerfLeverSwitches::ForTimingArm("opaque_copy_prune,unknown");
+    EXPECT_FALSE(invalid.Error().empty());
+    EXPECT_FALSE(invalid.Enabled(sky));
+    EXPECT_TRUE(invalid.Enabled(PerfLever::OpaqueCopyPrune));
 }
 
 TEST(PerfLeverSwitches, SingleAndCombinedOffSwitches) {
@@ -359,14 +394,16 @@ TEST(PerfLeverSwitches, SingleAndCombinedOffSwitches) {
         const auto switches = PerfLeverSwitches::Parse(std::string(ids[selected]));
         EXPECT_TRUE(switches.Error().empty());
         for (std::size_t index = 0; index < ids.size(); ++index) {
-            EXPECT_EQ(switches.Enabled(static_cast<PerfLever>(index)), index != selected);
+            const auto lever = static_cast<PerfLever>(index);
+            EXPECT_EQ(switches.Enabled(lever),
+                      index != selected && lever != PerfLever::SkyLutAsyncReadback);
         }
     }
     const auto combined = PerfLeverSwitches::Parse("static_prop_spatial,opaque_copy_prune");
     EXPECT_FALSE(combined.Enabled(PerfLever::StaticPropSpatial));
     EXPECT_TRUE(combined.Enabled(PerfLever::WaterCausticsSkip));
     EXPECT_FALSE(combined.Enabled(PerfLever::OpaqueCopyPrune));
-    EXPECT_TRUE(combined.Enabled(PerfLever::SkyLutAsyncReadback));
+    EXPECT_FALSE(combined.Enabled(PerfLever::SkyLutAsyncReadback));
     const auto all = PerfLeverSwitches::Parse(
         "static_prop_spatial,water_caustics_skip,opaque_copy_prune,sky_lut_async_readback,"
         "far_mdi,far_unmapped_geometry,far_command_reuse,far_wait_prune,"
@@ -405,7 +442,8 @@ TEST(PerfLeverSwitches, InvalidInputNeverPublishesPartialSwitches) {
         const auto switches = PerfLeverSwitches::Parse("static_prop_spatial," + token);
         EXPECT_NE(switches.Error().find("'" + token + "'"), std::string::npos);
         for (std::size_t index = 0; index < PerfLeverSwitches::Ids().size(); ++index) {
-            EXPECT_TRUE(switches.Enabled(static_cast<PerfLever>(index)));
+            const auto lever = static_cast<PerfLever>(index);
+            EXPECT_EQ(switches.Enabled(lever), PerfLeverSwitches{}.Enabled(lever));
         }
     }
     for (const std::string value : {",static_prop_spatial",
@@ -417,7 +455,8 @@ TEST(PerfLeverSwitches, InvalidInputNeverPublishesPartialSwitches) {
         const auto switches = PerfLeverSwitches::Parse(value);
         EXPECT_FALSE(switches.Error().empty());
         for (std::size_t index = 0; index < PerfLeverSwitches::Ids().size(); ++index) {
-            EXPECT_TRUE(switches.Enabled(static_cast<PerfLever>(index)));
+            const auto lever = static_cast<PerfLever>(index);
+            EXPECT_EQ(switches.Enabled(lever), PerfLeverSwitches{}.Enabled(lever));
         }
     }
 }

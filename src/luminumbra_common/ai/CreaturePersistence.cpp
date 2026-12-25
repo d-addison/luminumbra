@@ -1,4 +1,5 @@
 #include "CreaturePersistence.h"
+#include "CreatureBehaviours.h"
 #include "CreatureReproductionSystem.h"
 
 #include "InstinctPlanner.h"
@@ -1506,5 +1507,26 @@ std::string CreatureRegionProjection(const entt::registry& registry,
         return owner.at("owner_x") != key.x || owner.at("owner_z") != key.z;
     });
     return snapshot.entities.empty() ? std::string{} : SerializeCreatureSnapshot(snapshot);
+}
+
+void InstallFounderCreature(entt::registry& registry,
+                            entt::entity entity,
+                            const FounderCreature& founder) {
+    const auto id = founder.persistent_id;
+    registry.emplace<C::SimulationIdentityComponent>(entity, id);
+    registry.emplace<C::CreatureRegionComponent>(
+        entity, id, founder.region.x, founder.region.z, founder.tick);
+    registry.emplace<C::TransformComponent>(entity).position = founder.position;
+    auto& creature = registry.emplace<C::CreatureComponent>(entity);
+    creature.species_id = founder.species;
+    creature.is_predator = founder.predator;
+    InstallCreatureBehaviours(registry, entity, founder.predator, founder.nocturnal);
+    registry.emplace<C::CreatureGenomeComponent>(entity).female = founder.female;
+    registry.emplace<C::MortalComponent>(entity);
+    registry.emplace<C::DecayComponent>(entity);
+    registry.emplace<C::ThirstComponent>(entity);
+    registry.emplace<C::CreatureControllerComponent>(entity, true);
+    registry.emplace<C::CreatureLocomotionStateComponent>(entity);
+    registry.emplace<C::CreatureCoarseComponent>(entity);
 }
 } // namespace luminumbra::ai

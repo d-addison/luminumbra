@@ -13,7 +13,8 @@ import asset_kit
 import kit_finish
 import matlib
 from luminumbra_author.contracts import GENERATION, MAX_OUTPUT, Refusal, canonical, digest, file_digest, parse_json
-from luminumbra_author.formats import mesh_info, texture_info
+from luminumbra_author.formats import FINISH_EXTENSIONS, has_kit_finishes, mesh_info, texture_info
+from luminumbra_author import kit_finish_glass as glass
 from luminumbra_author.prefab import PrefabPlan, encode_glb
 from validate_glb import parse_glb, report_for_path
 
@@ -64,8 +65,34 @@ def compile_library_lod(source, expected, processor, cache, pin, materials):
         return dict(matlib=pin, bindings=identity, finishes=finishes)
 
 
-def compile_lod(source, expected, processor, processor_digest, cache, morph, pack=None):
-    """Use the native kit check, then the static prefab profile for material draws."""
+def fit_static_profile(document):
+    """Drop what the static layout and the plain matte finish cannot hold; keep every other finish."""
+    for mesh in document.get("meshes", []):
+        for primitive in mesh["primitives"]:
+            # No colour or tangent stream. The shader derives tangents.
+            for name in ("COLOR_0", "TANGENT"):
+                primitive["attributes"].pop(name, None)
+    if has_kit_finishes(document):
+        return
+    # Exporters write specular and IOR even on plain matte slots, where they have no effect.
+    dropped = set()
+    for material in document.get("materials", []):
+        if not glass.candidate(material):
+            for name in FINISH_EXTENSIONS & material.get("extensions", {}).keys():
+                del material["extensions"][name]
+                dropped.add(name)
+    kept = {name for material in document.get("materials", []) for name in material.get("extensions", {})}
+    for key in ("extensionsUsed", "extensionsRequired"):
+        if key in document:
+            document[key] = [name for name in document[key] if name not in dropped - kept]
+
+
+def compile_lod(source, expected, processor, processor_digest, cache, morph, pack=None, world=False):
+    """Use the native kit check, then the static prefab profile for material draws.
+
+    A world pack keeps glass, emission and finish layers, and drops the vertex streams that the
+    static layout cannot hold. The developer browser shows the core PBR channels only.
+    """
     report, status = report_for_path(source, profile="morph" if morph else "kit", matlib=pack)
     if status:
         raise ValueError(f"{source.name}: {report['findings']}")
@@ -95,15 +122,20 @@ def compile_lod(source, expected, processor, processor_digest, cache, morph, pac
                     ("default" if i is None else f"material_{i}" for i in used)}
         if morph or report["profile"] != "static":
             return {"unsupported": "Requires a morph or skinned preview", "finishes": finishes}
-        if "glass" in finishes.values():
+        if "glass" in finishes.values() and not world:
             return {"unsupported": "Glass requires a transparent kit mesh draw", "finishes": finishes}
-        # The static material path owns the core PBR channels. Finish classes
-        # survive separately, including when an optional finish extension is used.
-        for material in document.get("materials", []):
-            for name in kit_finish.extensions(document):
-                material.get("extensions", {}).pop(name, None)
+        # The browser owns the core PBR channels. Finish classes survive separately,
+        # including when an optional finish extension is used.
+        if world:
+            fit_static_profile(document)
+        else:
+            for material in document.get("materials", []):
+                for name in kit_finish.extensions(document):
+                    material.get("extensions", {}).pop(name, None)
         try:
             plan = PrefabPlan(encode_glb(document, binary), "kit_lod")
+            if world and plan.kit_finishes:
+                plan.bind_finishes(report["finishes"])
         except Refusal as error:
             return {"unsupported": str(error), "finishes": finishes}
         finishes = {key: finishes[key] for key in plan.materials}
@@ -145,7 +177,7 @@ def compile_lod(source, expected, processor, processor_digest, cache, morph, pac
                 "finishes": finishes}
 
 
-def prepare(library, installed, cache, processor, material_library=None):
+def prepare(library, installed, cache, processor, material_library=None, *, world=False):
     pins = parse_json((library / "pins.json").read_bytes())
     bundles = parse_json((library / "bundles.json").read_bytes())
     cache.mkdir(parents=True, exist_ok=True)
@@ -167,7 +199,7 @@ def prepare(library, installed, cache, processor, material_library=None):
                 if expected not in compiled:
                     morph = part.get("prop", {}).get("morph", False)
                     compiled[expected] = compile_lod(source / name, expected, processor,
-                                                     processor_digest, cache, morph, pack)
+                                                     processor_digest, cache, morph, pack, world)
     if not compiled:
         raise ValueError("No installed kits. Fetch a pinned bundle first.")
     # Publish the index only after every generation is complete.
@@ -183,5 +215,8 @@ if __name__ == "__main__":
     parser.add_argument("--installed", type=Path, default=parts.ROOT / "build/parts-library")
     parser.add_argument("--cache", type=Path, default=parts.ROOT / "build/kit-browser")
     parser.add_argument("--matlib", nargs=2, metavar=("DIR", "SHA256"))
+    parser.add_argument("--library", type=Path, default=parts.LIBRARY)
+    parser.add_argument("--world", action="store_true",
+                        help="compile for an installed kit pack: keep glass, emission and finish layers")
     args = parser.parse_args()
-    prepare(parts.LIBRARY, args.installed, args.cache, args.processor, args.matlib)
+    prepare(args.library, args.installed, args.cache, args.processor, args.matlib, world=args.world)

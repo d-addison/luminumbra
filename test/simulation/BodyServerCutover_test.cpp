@@ -1,6 +1,7 @@
 #include "../support/BodyAimFixture.h"
 #include "../support/GameSessionTestWorld.h"
 #include "luminumbra_common/components/CoreComponents.h"
+#include "luminumbra_common/core/ComponentRegistry.h"
 #include "luminumbra_common/net/BodyPrediction.h"
 #include "luminumbra_common/net/NetworkSim.h"
 #include "luminumbra_common/net/ReplicationAdmission.h"
@@ -12,6 +13,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -285,6 +288,81 @@ TEST(ServerWorldCommands, QueuedCommandsRunOnTheServerTickAndReportTheirResults)
     EXPECT_EQ(ticks.size(), 1u);
 }
 
+TEST(ServerWorldComponents, AttachedClientsReceiveWhatTheTickLeaves) {
+    using Luminumbra::ComponentCodec;
+    using Luminumbra::ComponentRecord;
+    using Warmth = std::map<std::uint64_t, std::string>;
+    const auto codec = [](Warmth& values) {
+        ComponentCodec result;
+        result.id = "camp.warmth";
+        result.version = 1;
+        result.required = true;
+        result.state = &values;
+        result.encode =
+            [](const void* state, const entt::registry&, std::vector<ComponentRecord>& out) {
+                const auto& own = *static_cast<const Warmth*>(state);
+                for (const auto& [entity, bytes] : own)
+                    out.push_back({entity, bytes});
+                return !own.contains(99);
+            };
+        result.validate = [](std::span<const ComponentRecord>, std::string&) {
+            return true;
+        };
+        result.decode =
+            [](void* state, entt::registry&, std::span<const ComponentRecord> records) noexcept {
+                auto& own = *static_cast<Warmth*>(state);
+                own.clear();
+                for (const auto& record : records)
+                    own.emplace(record.entity, record.bytes);
+            };
+        return result;
+    };
+    Warmth served{{7, "warm"}};
+    Warmth received;
+    Luminumbra::TestSupport::HeadlessRoot root;
+    auto config = Config(root.root_string());
+    config.register_modules = [&](Luminumbra::world::GameSession& session) {
+        Luminumbra::world::SessionModule module;
+        module.components.push_back(codec(served));
+        return session.RegisterModule("camp", std::move(module)) ==
+               Luminumbra::world::SessionModuleResult::Ok;
+    };
+    Peer peer;
+    Luminumbra::ComponentRegistry own;
+    const std::vector codecs{codec(received)};
+    ASSERT_EQ(own.Add(codecs), Luminumbra::ComponentResult::Ok);
+    peer.client.components().SetRegistry(own);
+    Runner runner(config);
+    ASSERT_TRUE(runner.Boot()) << runner.GetBootError();
+    // Creating the world clears component values.
+    served = {{7, "warm"}};
+    peer.Handshake(*runner.BodyIdentity());
+    ASSERT_TRUE(runner.AttachClient(1, &peer.host));
+    entt::registry entities;
+    const auto step = [&] {
+        const auto report = runner.RunFixedTicks(1);
+        EXPECT_FALSE(report.region_fault) << report.region_fault_message;
+        EXPECT_TRUE(runner.BroadcastBodies());
+        peer.client.PumpInbound();
+        EXPECT_TRUE(peer.client.components().error().empty()) << peer.client.components().error();
+        own.Restore(
+            entities, peer.client.components().blocks(), Luminumbra::ComponentScope::Required);
+    };
+    step();
+    EXPECT_EQ(peer.client.components().sequence(), 1u);
+    EXPECT_EQ(received, served);
+    served = {{7, "hot"}, {8, "cold"}};
+    step();
+    EXPECT_EQ(received, served);
+    step();
+    EXPECT_EQ(peer.client.components().sequence(), 2u) << "unchanged values are not sent again";
+
+    served[99] = "cannot be encoded";
+    const auto report = runner.RunFixedTicks(1);
+    EXPECT_TRUE(report.region_fault);
+    EXPECT_NE(report.region_fault_message.find("Component replication failed"), std::string::npos);
+}
+
 void ExerciseHost(bool mixed, bool reverse, std::vector<std::uint64_t>& hashes) {
     SCOPED_TRACE(reverse);
     Luminumbra::TestSupport::HeadlessRoot root;
@@ -425,8 +503,16 @@ TEST(BodyHostCutover, ServerModes) {
         EXPECT_EQ(source.find(".SendUsercmd("), std::string::npos);
         EXPECT_EQ(source.find("set_avatar_wish_velocity("), std::string::npos);
         if (name != "NetRuntime") {
-            EXPECT_NE(source.find("movement.Send(client, cmd)"), std::string::npos);
+            EXPECT_NE(source.find("movement.Send(client, cmd"), std::string::npos);
+            EXPECT_NE(source.find("client.EnableBody()"), std::string::npos);
         }
+        // Each host boots Balanced bodies and admits a peer to them before attaching it.
+        EXPECT_NE(source.find("UseBalancedBodies(config)"), std::string::npos);
+        const bool tcp_host = name == "NetRuntime" || name == "NetSoak";
+        EXPECT_NE(source.find(name == "Replicate" ? "AdmitLoopback("
+                              : tcp_host          ? "host.SetBodyIdentity("
+                                                  : "AwaitBodyAdmission("),
+                  std::string::npos);
         if (name == "Replicate") {
             EXPECT_NE(source.find("runner.SetNpcMove("), std::string::npos);
             EXPECT_NE(source.find("runner.AttachNpc("), std::string::npos);

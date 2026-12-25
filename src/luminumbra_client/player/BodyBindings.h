@@ -17,7 +17,7 @@
 //    in degrees, and is consumed once per tick in 1/256 degree units.
 //  * A directional verb takes its sector from the quantized motion axes.
 //
-// Photo, codex and farming actions have no body meaning: they stay with their local or
+// Free camera and farming actions have no body meaning: they stay with their local or
 // game owners. No window, renderer or simulation dependencies.
 
 #include "input/GamepadInput.h"
@@ -139,6 +139,11 @@ public:
         std::int16_t pitch = 0;
     };
     Delta Take();
+    // What Take would return now, without consuming it.
+    [[nodiscard]] Delta Peek() const {
+        auto copy = *this;
+        return copy.Take();
+    }
     void Clear();
 
 private:

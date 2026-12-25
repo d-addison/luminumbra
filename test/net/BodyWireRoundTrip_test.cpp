@@ -206,9 +206,9 @@ TEST(BodyWireRoundTrip, Tags) {
     EXPECT_FALSE(BodyTagIsReliable(ReplMessageType::BodyState));
     EXPECT_FALSE(BodyTagIsReliable(ReplMessageType::BodySnapshot));
     EXPECT_FALSE(BodyTagIsReliable(ReplMessageType::BodyAck));
-    // The legacy protocol constants are untouched.
+    // The body wire never moves the replication or lockstep constants.
     EXPECT_EQ(kReplProtocolVersion, 1);
-    EXPECT_EQ(kLockstepProtocolVersion, 4);
+    EXPECT_EQ(kLockstepProtocolVersion, 5);
     EXPECT_EQ(kUsercmdPayloadBytes, 19u);
 
     // Canonical BodyHello bytes: envelope, magic, then the fixed little-endian block.
@@ -677,6 +677,75 @@ struct BodyRig {
         client.PumpInbound();
     }
 };
+
+// Every packet that carried a press is lost. The server consumes those ticks
+// without it, so only a resend can still give the press its one result.
+TEST(BodyWireRoundTrip, LostPressStillGetsOneResult) {
+    BodyRig rig;
+    std::vector<body::EdgeReceipt> results;
+    std::uint32_t press = 0;
+    for (std::uint64_t tick = 1; tick <= 60; ++tick) {
+        const auto command = rig.Seal(tick, tick == 10);
+        if (tick == 10)
+            press = command.edges.at(0).sequence;
+        ASSERT_TRUE(rig.client.SendBodyCommand(command, 0));
+        const auto packets = rig.TakeUp();
+        if (tick < 10 || tick > 12)
+            rig.Deliver(packets);
+        ASSERT_TRUE(rig.Commit());
+        rig.PumpClient();
+        for (const auto& receipt : rig.client.TakeBodyResults())
+            results.push_back(receipt);
+    }
+    ASSERT_NE(press, 0u);
+    ASSERT_EQ(results.size(), 1u);
+    EXPECT_EQ(results.front().sequence, press);
+    // Its buffer window closed long ago: it reports that and never starts late.
+    EXPECT_EQ(results.front().status, body::EdgeStatus::Expired);
+}
+
+TEST(BodyWireRoundTrip, ResendKeepsFreshCommandsRedundant) {
+    body::IntentCapture capture(TestKey(), 1, 1);
+    BodyCommandSender sender;
+    const auto seal = [&](std::uint64_t tick, bool jump) {
+        body::PollInput poll;
+        if (jump)
+            poll.edges.push_back(JumpEdge());
+        capture.Capture(poll);
+        return capture.Seal(tick, 1).commands.front();
+    };
+    const auto lost = seal(1, true);
+    ASSERT_TRUE(sender.Push(lost));
+    for (std::uint64_t tick = 2; tick <= 40; ++tick)
+        ASSERT_TRUE(sender.Push(seal(tick, false)));
+
+    const auto carries = [&](const BodyCommandEnvelope& e) {
+        return e.commands.front().tick == lost.tick;
+    };
+    // Still inside the buffer window: a resend could start the action too late.
+    sender.OnConsumed(1);
+    EXPECT_FALSE(carries(sender.Build(0)));
+    EXPECT_FALSE(carries(sender.Build(0)));
+
+    sender.OnConsumed(30);
+    int resent = 0;
+    for (int i = 0; i < 4; ++i) {
+        const auto e = sender.Build(0);
+        ASSERT_FALSE(EncodeBodyCommand(e).empty());
+        ASSERT_EQ(e.commands.size(), 3u);
+        EXPECT_EQ(e.commands[2].tick, 40u);
+        EXPECT_EQ(e.commands[1].tick, 39u);
+        resent += carries(e) ? 1 : 0;
+    }
+    EXPECT_EQ(resent, 2);
+
+    body::EdgeReceipt receipt;
+    receipt.sequence = lost.edges.front().sequence;
+    receipt.status = body::EdgeStatus::Expired;
+    sender.OnResults({receipt});
+    EXPECT_FALSE(carries(sender.Build(0)));
+    EXPECT_FALSE(carries(sender.Build(0)));
+}
 
 TEST(BodyWireRoundTrip, CommitCodec) {
     BodyCommandEnvelope e;

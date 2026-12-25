@@ -4,10 +4,12 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$PlayerHeaderPath = "src/luminumbra_client/player/PlayerController.h"
-$PlayerSourcePath = "src/luminumbra_client/player/PlayerController.cpp"
-$PhysicsHeaderPath = "src/luminumbra_common/systems/PhysicsSystem.h"
-$PhysicsSourcePath = "src/luminumbra_common/systems/PhysicsSystem.cpp"
+$IntentHeaderPath = "src/luminumbra_common/body/BodyIntent.h"
+$StateHeaderPath = "src/luminumbra_common/body/BodyState.h"
+$StepHeaderPath = "src/luminumbra_common/body/BodyStep.h"
+$MotionSourcePath = "src/luminumbra_common/body/BipedMotion.cpp"
+$HostHeaderPath = "src/luminumbra_client/player/LocalBodyHost.h"
+$HostSourcePath = "src/luminumbra_client/player/LocalBodyHost.cpp"
 $ArtifactDir = "build/$BuildPreset/test-artifacts/runtime/physics-replay"
 $ArtifactPath = Join-Path $ArtifactDir "physics-replay-endstate.json"
 
@@ -24,19 +26,6 @@ function Assert-Contains {
         passed = [bool]($Text -match $Pattern)
         evidence = $Evidence
     }
-}
-
-function Get-FloatInitializer {
-    param(
-        [string]$Text,
-        [string]$Name
-    )
-
-    $match = [regex]::Match($Text, "float\s+$Name\s*=\s*([0-9]+(?:\.[0-9]+)?)f")
-    if (-not $match.Success) {
-        throw "Missing float initializer for $Name"
-    }
-    [double]$match.Groups[1].Value
 }
 
 function Normalize-Vector {
@@ -61,84 +50,66 @@ function Round-Vector {
     return @($x, $y, $z)
 }
 
-foreach ($path in @($PlayerHeaderPath, $PlayerSourcePath, $PhysicsHeaderPath, $PhysicsSourcePath)) {
+$sources = @($IntentHeaderPath, $StateHeaderPath, $StepHeaderPath, $MotionSourcePath, $HostHeaderPath, $HostSourcePath)
+foreach ($path in $sources) {
     if (-not (Test-Path $path)) {
         throw "Missing physics replay source: $path"
     }
 }
 
-$playerHeader = Get-Content $PlayerHeaderPath -Raw
-$playerSource = Get-Content $PlayerSourcePath -Raw
-$physicsHeader = Get-Content $PhysicsHeaderPath -Raw
-$physicsSource = Get-Content $PhysicsSourcePath -Raw
+$intentHeader = Get-Content $IntentHeaderPath -Raw
+$stateHeader = Get-Content $StateHeaderPath -Raw
+$stepHeader = Get-Content $StepHeaderPath -Raw
+$motionSource = Get-Content $MotionSourcePath -Raw
+$hostSource = Get-Content $HostSourcePath -Raw
 
 $checks = @(
     Assert-Contains `
         -Name "replay input frame contract declared" `
-        -Text $playerHeader `
-        -Pattern "struct\s+PlayerReplayInputFrame[\s\S]*wishDirection[\s\S]*jumpPressed[\s\S]*crouchPressed[\s\S]*sprintHeld" `
-        -Evidence "PlayerController.h declares a replayable input frame with deterministic movement and action fields"
+        -Text $intentHeader `
+        -Pattern "struct\s+BodyIntentV1[\s\S]*std::uint64_t\s+tick[\s\S]*command_sequence[\s\S]*axes[\s\S]*look_yaw[\s\S]*held[\s\S]*edges" `
+        -Evidence "BodyIntentV1 carries one tick of quantized movement, look, holds and edges"
 
     Assert-Contains `
         -Name "replay snapshot contract declared" `
-        -Text $playerHeader `
-        -Pattern "struct\s+PlayerReplaySnapshot[\s\S]*frame[\s\S]*mode[\s\S]*position[\s\S]*velocity[\s\S]*noclipSpeedMultiplier" `
-        -Evidence "PlayerController.h declares a stable replay snapshot used by the gate endstate"
+        -Text $stateHeader `
+        -Pattern "struct\s+BodyState\s*\{[\s\S]*friend\s+bool\s+operator==\(const\s+BodyState&,\s*const\s+BodyState&\)\s*=\s*default" `
+        -Evidence "BodyState is the whole movement authority and compares field by field"
 
     Assert-Contains `
         -Name "replay frame application api declared" `
-        -Text $playerHeader `
-        -Pattern "void\s+ApplyReplayInput\s*\(\s*float\s+deltaTime,\s*const\s+PlayerReplayInputFrame&\s+inputFrame\s*\)" `
-        -Evidence "PlayerController exposes ApplyReplayInput so replay frames bypass live GLFW polling"
+        -Text $stepHeader `
+        -Pattern "StepBodies\(BodyRegistry&\s+registry,\s*std::uint64_t\s+tick" `
+        -Evidence "StepBodies runs one numbered tick from the intent ledger"
 
     Assert-Contains `
-        -Name "replay frame application api implemented" `
-        -Text $playerSource `
-        -Pattern "void\s+PlayerController::ApplyReplayInput[\s\S]*UpdateWalking\(deltaTime,\s*wishDir,\s*inputFrame\.jumpPressed,\s*inputFrame\.crouchPressed,\s*inputFrame\.sprintHeld\)[\s\S]*UpdateNoclip\(deltaTime,\s*wishDir,\s*inputFrame\.sprintHeld\)" `
-        -Evidence "ApplyReplayInput feeds deterministic frame data into walking and noclip movement"
+        -Name "live update submits the sealed command" `
+        -Text $hostSource `
+        -Pattern "bool\s+LocalBodyHost::Dispatch[\s\S]*m_capture\.Seal\(m_next\)[\s\S]*m_prediction->Submit\(\*m_sealed\)[\s\S]*local\(\*m_sealed\)" `
+        -Evidence "Local play and prediction consume the same sealed command that a replay does"
 
     Assert-Contains `
-        -Name "live update routes through replay api" `
-        -Text $playerSource `
-        -Pattern "void\s+PlayerController::Update[\s\S]*ApplyReplayInput\(deltaTime,\s*ReadLiveInputFrame\(\)\)" `
-        -Evidence "The live update path shares the same frame reducer used by replay"
+        -Name "replay refuses a tick out of order" `
+        -Text $hostSource `
+        -Pattern "bool\s+LocalBodyHost::Dispatch[\s\S]*tick\s*!=\s*m_next\.tick" `
+        -Evidence "A command is applied only at the tick it names"
 
     Assert-Contains `
-        -Name "replay snapshot captures endstate" `
-        -Text $playerSource `
-        -Pattern "PlayerReplaySnapshot\s+PlayerController::CaptureReplaySnapshot[\s\S]*snapshot\.frame\s*=\s*m_replayFrameCounter[\s\S]*snapshot\.position\s*=\s*m_position[\s\S]*snapshot\.velocity\s*=\s*m_velocity" `
-        -Evidence "CaptureReplaySnapshot records frame, position, and velocity for replay endstate comparison"
-
-    Assert-Contains `
-        -Name "replay frame counter reset api implemented" `
-        -Text $playerSource `
-        -Pattern "void\s+PlayerController::ResetReplayFrameCounter[\s\S]*m_replayFrameCounter\s*=\s*frame" `
-        -Evidence "Replay harnesses can reset the frame counter before deterministic playback"
-
-    Assert-Contains `
-        -Name "walking reducer avoids live sprint polling" `
-        -Text $playerSource `
-        -Pattern "void\s+PlayerController::UpdateWalking\s*\([^\)]*bool\s+jumpPressed,\s*bool\s+crouchPressed,\s*bool\s+sprintHeld\)[\s\S]*bool\s+is_sprinting\s*=\s*sprintHeld\s*&&\s*!m_isCrouching[\s\S]*update_player\(wishDir\s*\*\s*current_speed,\s*jumpPressed" `
-        -Evidence "Walking replay is driven by frame booleans instead of GLFW state"
-
-    Assert-Contains `
-        -Name "noclip reducer avoids live sprint polling" `
-        -Text $playerSource `
-        -Pattern "void\s+PlayerController::UpdateNoclip\s*\([^\)]*bool\s+sprintHeld\)[\s\S]*if\s*\(\s*sprintHeld\s*\)[\s\S]*m_velocity\s*=\s*wishDir\s*\*\s*current_speed" `
-        -Evidence "Noclip replay is driven by frame booleans and records velocity"
-
-    Assert-Contains `
-        -Name "physics replay dependencies remain available" `
-        -Text ($physicsHeader + "`n" + $physicsSource) `
-        -Pattern "class\s+PhysicsSystem[\s\S]*void\s+update_player[\s\S]*void\s+PhysicsSystem::update_player" `
-        -Evidence "The active physics system exposes and implements the player update used by replay"
+        -Name "walking reducer avoids live device polling" `
+        -Text $motionSource `
+        -Pattern "^(?![\s\S]*(glfw|GLFW|ImGui))[\s\S]*BipedTuning\s+kBalanced" `
+        -Evidence "Biped motion reads tuning and intents and never a device"
 )
 
-$walkSpeed = Get-FloatInitializer -Text $playerHeader -Name "m_walkSpeed"
-$sprintSpeed = Get-FloatInitializer -Text $playerHeader -Name "m_sprintSpeed"
-$crouchSpeed = Get-FloatInitializer -Text $playerHeader -Name "m_crouchSpeed"
+$tuning = [regex]::Match($motionSource, "kBalanced\{\{(\d+),\s*(\d+),\s*(\d+),")
+if (-not $tuning.Success) {
+    throw "Missing Balanced biped speeds"
+}
+$walkSpeed = [double]$tuning.Groups[1].Value / 1000.0
+$sprintSpeed = [double]$tuning.Groups[2].Value / 1000.0
+$crouchSpeed = [double]$tuning.Groups[3].Value / 1000.0
 
-$delta = 1.0 / 60.0
+$delta = 1.0 / 30.0
 $position = @(16.0, 100.0, 16.0)
 $velocity = @(0.0, 0.0, 0.0)
 $crouched = $false
@@ -207,16 +178,11 @@ $analysis = [ordered]@{
     generated_at_utc = (Get-Date).ToUniversalTime().ToString("o")
     build_preset = $BuildPreset
     controller = [ordered]@{
-        header = $PlayerHeaderPath
-        source = $PlayerSourcePath
-        input_api = "ApplyReplayInput"
-        snapshot_api = "CaptureReplaySnapshot"
-        frame_counter_api = "ResetReplayFrameCounter"
-    }
-    physics = [ordered]@{
-        header = $PhysicsHeaderPath
-        source = $PhysicsSourcePath
-        update_api = "update_player"
+        header = $HostHeaderPath
+        source = $HostSourcePath
+        input_api = "LocalBodyHost::Dispatch"
+        snapshot_api = "BodyState"
+        step_api = "StepBodies"
     }
     replay = [ordered]@{
         mode = "Walking"

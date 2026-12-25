@@ -28,6 +28,13 @@ bool LoadWorldFoliage(FoliagePass& pass,
                       const Systems::SHIELD_WorldSystem& world,
                       std::optional<glm::vec2> spawn = std::nullopt);
 
+// The same rules with an authored kit's parts and species variants behind them.
+bool LoadWorldFoliage(FoliagePass& pass,
+                      const std::filesystem::path& data_root,
+                      const Systems::SHIELD_WorldSystem& world,
+                      std::optional<glm::vec2> spawn,
+                      const Client::App::WorldContentKit* kit);
+
 // The surface column is shared by gameplay, preview and both capture paths.
 std::optional<FoliageScatterInput> FoliageScatterColumn(const Systems::SHIELD_WorldSystem& world,
                                                         const glm::ivec3& coords);

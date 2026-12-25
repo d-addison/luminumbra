@@ -142,9 +142,9 @@ TEST_F(RhiCompute, FroxelInjectionAndIntegration) {
             texture, 0, GL_RGBA, GL_FLOAT, texture == arrays[0] ? white.data() : red.data());
     }
     ctx.registry = &registry;
-    Rhi::Gl::Resources::import_texture(
+    ctx.shadow_depth_array = Rhi::Gl::Resources::import_texture(
         registry, "shadow_depth_cascades", arrays[0], Rhi::ViewDimension::Array2D);
-    Rhi::Gl::Resources::import_texture(
+    ctx.shadow_tint_array = Rhi::Gl::Resources::import_texture(
         registry, "shadow_tint_cascades", arrays[1], Rhi::ViewDimension::Array2D);
     ctx.frozen_replay = true;
     ctx.sun.color = glm::vec3(1);

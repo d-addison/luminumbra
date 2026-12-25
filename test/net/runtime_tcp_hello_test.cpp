@@ -364,6 +364,35 @@ TEST_F(RuntimeTcpHostTest, DirectAndDiscoveredClientsJoinLateLeaveAndReconnectOn
     EXPECT_EQ(stopped, (std::vector<std::uint32_t>{2, 1, 2, 1}));
 }
 
+// Discovery publishes this, so it has to agree with what admission does.
+TEST_F(RuntimeTcpHostTest, PopulationFollowsAdmission) {
+    const auto expect = [&](std::uint32_t players) {
+        const auto population = host.Population();
+        EXPECT_EQ(population.players, players);
+        EXPECT_EQ(population.max_players, 2u);
+        EXPECT_EQ(population.bots, 0u);
+        EXPECT_EQ(population.admission, Luminumbra::Net::ServerAdmission::AcceptingNew);
+    };
+    expect(0);
+    // The second peer takes the place that the first one left. It has no link to the first,
+    // so the host does accept a new player there.
+    for (unsigned round = 0; round < 2; ++round) {
+        TcpTransport peer;
+        ASSERT_TRUE(Join(peer, 1));
+        ASSERT_TRUE(WaitUntil([&]() {
+            Pump();
+            return server.client_count() == 1;
+        }));
+        expect(1);
+        peer.Close();
+        ASSERT_TRUE(WaitUntil([&]() {
+            Pump();
+            return server.client_count() == 0;
+        }));
+        expect(0);
+    }
+}
+
 TEST_F(RuntimeTcpHostTest, StalledAndIncompatiblePeersCannotDelayAdmissionOrSnapshots) {
     TcpTransport stalled;
     ASSERT_TRUE(stalled.Connect(address, port, 1000));
@@ -447,6 +476,25 @@ TEST_F(RuntimeTcpHostTest, DuplicateAndReservedIdsCannotReplaceLiveClient) {
     ASSERT_TRUE(Mirrored(client));
 }
 
+// 127.0.0.2 reaches this computer too, but only a listener on every interface accepts it.
+TEST(RuntimeTcpEndpointTest, OnlyAnExplicitAddressAcceptsMoreThanLoopback) {
+    const auto accepts = [](const ServerCliOptions& options, const char* address) {
+        RuntimeTcpHost host;
+        EXPECT_TRUE(host.Listen(options, 1));
+        TcpTransport peer;
+        return peer.Connect(address, host.port(), 1000);
+    };
+    ServerCliOptions options;
+    options.port = 0;
+    EXPECT_TRUE(accepts(options, "127.0.0.1"));
+    EXPECT_FALSE(accepts(options, "127.0.0.2"));
+    options.host = "127.0.0.1";
+    EXPECT_FALSE(accepts(options, "127.0.0.2"));
+    options.host = "0.0.0.0";
+    EXPECT_TRUE(accepts(options, "127.0.0.1"));
+    EXPECT_TRUE(accepts(options, "127.0.0.2"));
+}
+
 TEST(RuntimeTcpEndpointTest, InvalidBindAddressCannotBeAdvertised) {
     Luminumbra::TestSupport::ScopedTempFile discovery{"tcp-", ".json"};
     ServerCliOptions options;
@@ -460,7 +508,7 @@ TEST(RuntimeTcpEndpointTest, InvalidBindAddressCannotBeAdvertised) {
 
 TEST(RuntimeTcpEndpointTest, FirstFrameLimitRejectsOversizedPayloadBeforeDelivery) {
     Luminumbra::Net::TcpListener listener;
-    ASSERT_TRUE(listener.Listen(0));
+    ASSERT_TRUE(listener.Listen(0, /*backlog=*/1, "127.0.0.1"));
     TcpTransport peer;
     ASSERT_TRUE(peer.Connect("127.0.0.1", listener.port(), 1000));
     std::unique_ptr<TcpTransport> accepted;
@@ -475,6 +523,85 @@ TEST(RuntimeTcpEndpointTest, FirstFrameLimitRejectsOversizedPayloadBeforeDeliver
         return !accepted->IsPeerConnected();
     }));
     EXPECT_TRUE(received.empty());
+}
+
+Luminumbra::Net::BodyWireIdentity BodyRules() {
+    const luminumbra::body::FeatureCaps caps;
+    const luminumbra::body::VerbSupport support;
+    Luminumbra::Net::BodyWireIdentity id;
+    id.rules_revision = 7;
+    id.body_digest = std::string(64, 'a');
+    id.rig_digest = std::string(64, 'b');
+    id.item_digest = std::string(64, 'c');
+    id.module_digest = std::string(64, 'd');
+    id.plugin_features = caps.plugin_features;
+    id.state_bytes = caps.state_bytes;
+    id.id_length = caps.id_length;
+    id.events = caps.events;
+    id.core_handling_mask = support.core_handling_mask;
+    id.modules = support.modules;
+    id.policy_epoch = 1;
+    id.max_command_lead_ticks = 4;
+    return id;
+}
+
+// The slot opens only after the body rules match as well.
+TEST_F(RuntimeTcpHelloTest, BodyHostOpensTheSlotAfterBodyAdmission) {
+    host.SetBodyIdentity(BodyRules());
+    ASSERT_TRUE(peer.SendFrame(EncodeHello(expected)));
+    for (int i = 0; i < 10; ++i) {
+        EXPECT_FALSE(Poll(accepted_at));
+        std::this_thread::sleep_for(5ms);
+    }
+    EXPECT_EQ(host.pending_count(), 1u);
+    EXPECT_FALSE(host.slots().front().accepted);
+
+    Luminumbra::Net::AdmittedReplicationTransport gate(
+        peer, Luminumbra::Net::ReplicationAdmissionRole::Joiner, expected, 0);
+    gate.EnableBody(BodyRules());
+    gate.Begin(0);
+    bool joined = false;
+    ASSERT_TRUE(WaitUntil([&]() {
+        gate.PumpAdmission(0);
+        joined = Poll(accepted_at) || joined;
+        return joined && gate.admission().body_ready();
+    })) << gate.admission().reason();
+    const auto& slot = host.slots().front();
+    ASSERT_NE(slot.gate, nullptr);
+    EXPECT_EQ(slot.link(), slot.gate.get());
+    EXPECT_TRUE(slot.gate->admission().body_ready());
+    EXPECT_EQ(slot.gate->admission().body_command_lead(), 4u);
+}
+
+TEST_F(RuntimeTcpHelloTest, BodyHostRefusesOtherRulesAndASilentJoiner) {
+    host.SetBodyIdentity(BodyRules());
+    ASSERT_TRUE(peer.SendFrame(EncodeHello(expected)));
+    auto rules = BodyRules();
+    ++rules.rules_revision;
+    Luminumbra::Net::AdmittedReplicationTransport gate(
+        peer, Luminumbra::Net::ReplicationAdmissionRole::Joiner, expected, 0);
+    gate.EnableBody(rules);
+    gate.Begin(0);
+    ASSERT_TRUE(WaitUntil([&]() {
+        gate.PumpAdmission(0);
+        EXPECT_FALSE(Poll(accepted_at));
+        return host.pending_count() == 0;
+    }));
+    ExpectReleased();
+
+    // A legacy joiner that stops after the raw Hello does not hold the slot forever.
+    TcpTransport legacy;
+    ASSERT_TRUE(legacy.Connect("127.0.0.1", host.port(), 1000));
+    ASSERT_TRUE(legacy.SendFrame(EncodeHello(expected)));
+    ASSERT_TRUE(WaitUntil([&]() {
+        EXPECT_FALSE(Poll(accepted_at));
+        return host.pending_count() == 1;
+    }));
+    // Wait until the raw Hello was read, then let the admission limit pass.
+    std::this_thread::sleep_for(50ms);
+    EXPECT_FALSE(Poll(accepted_at));
+    EXPECT_FALSE(Poll(accepted_at + 6s));
+    ExpectReleased();
 }
 
 TEST(RuntimeTcpEndpointTest, ReportsShareOneTcpPortAndKeepUdpOffsets) {

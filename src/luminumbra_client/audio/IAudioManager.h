@@ -14,6 +14,10 @@ using Luminumbra::Common::AudioEventHandle;
 using Luminumbra::Common::AudioEventID;
 using Luminumbra::Common::AudioParamID;
 
+namespace Luminumbra::Systems {
+struct StrikeEvent;
+}
+
 namespace Luminumbra::Client {
 
 namespace App {
@@ -99,6 +103,11 @@ public:
     // Per-voice gain is applied before playback; defaults preserve existing callers.
     virtual bool
     PlayOneShot2D(const AudioEventID& eventID, BusId bus = BusId::Sfx, float gain = 1.0f) = 0;
+
+    // Return true when the backend takes ownership of the delayed strike.
+    virtual bool ScheduleThunder(const Systems::StrikeEvent&, float, const glm::vec3&, double) {
+        return false;
+    }
 
     // NEW
     virtual void PlayMusic(const AudioEventID& musicEventID) = 0;

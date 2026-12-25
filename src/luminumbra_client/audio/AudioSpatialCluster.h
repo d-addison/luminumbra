@@ -91,6 +91,14 @@ public:
                         float min_distance,
                         float max_distance);
     void RemoveAudioSource(Luminumbra::Common::AudioEventHandle event_handle);
+    // Shutdown has no next update to retire inactive sources or cached pointers.
+    void ClearSources() {
+        m_root_cluster.reset();
+        m_cluster_count = 0;
+        m_sources_to_process.clear();
+        m_active_sources.clear();
+        m_time_since_last_update = 0.0f;
+    }
     void UpdateSourcePosition(Luminumbra::Common::AudioEventHandle event_handle,
                               const glm::vec3& position);
     void UpdateSourceVolume(Luminumbra::Common::AudioEventHandle event_handle, float volume);

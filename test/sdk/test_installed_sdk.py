@@ -3,6 +3,7 @@
 import ast
 from pathlib import Path
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -28,6 +29,8 @@ PUBLIC_HEADERS = {
     "include/luminumbra/body/Feature.h": "include/luminumbra/body/Feature.h",
     "include/luminumbra/modules/AuthorityContributor.h": "src/luminumbra_common/core/AuthorityContributor.h",
     "include/luminumbra/modules/ConfigRegistry.h": "src/luminumbra_common/core/ConfigRegistry.h",
+    "include/luminumbra/rendering/LightAndEffectSubmissionQueue.h":
+        "include/luminumbra/rendering/LightAndEffectSubmissionQueue.h",
     "include/luminumbra/modules/ModuleRegistry.h": "src/luminumbra_common/core/ModuleRegistry.h",
     "include/luminumbra/modules/PhaseScheduler.h": "src/luminumbra_common/core/PhaseScheduler.h",
 }
@@ -661,7 +664,7 @@ def consume_session(producer, compiler, config=""):
         headers = {path.relative_to(prefix).as_posix() for path in (prefix / "include").rglob("*")
                    if path.is_file()}
         expected = set(PUBLIC_HEADERS) | set(RUNTIME_HEADERS) | {
-            "include/luminumbra/session/SessionHost.h"}
+            "include/luminumbra/session/SessionHost.h", "include/luminumbra/engine/EngineHost.h"}
         if headers != expected:
             raise AssertionError(f"unexpected session SDK headers: {headers ^ expected}")
         source = root / "consumer source"
@@ -690,6 +693,33 @@ def consume_session(producer, compiler, config=""):
             print("Session hashes", *observed[0])
 
 
+def consume_engine(producer, compiler, config, native_host):
+    """Build the engine's headless program from the relocated package and match the in-tree host."""
+    check = runpy.run_path(str(ROOT / "test/sdk/test_engine_headless.py"))["main"]
+    with tempfile.TemporaryDirectory(prefix="installed-engine-") as temporary:
+        root = Path(temporary)
+        prefix = relocate_sdk(root, Path(producer).resolve(), config)
+        library = prefix / "lib/libluminumbra_engine_host.so"
+        symbols = run("nm", "-DC", "--defined-only", str(library), cwd=root).stdout.splitlines()
+        leaked = [line for line in symbols if "luminumbra::engine::EngineHost::" not in line]
+        if not symbols or leaked:
+            raise AssertionError(f"unexpected engine host exports: {leaked[:10]}")
+        source = root / "consumer source"
+        shutil.copytree(ROOT / "test/sdk/engine_consumer", source)
+        shutil.copy(ROOT / "src/luminumbra_engine_host/HeadlessHost.cpp", source)
+        build = root / "consumer build"
+        run("cmake", "-G", "Ninja", "-S", str(source), "-B", str(build),
+            f"-DCMAKE_PREFIX_PATH={prefix.as_posix()}", f"-DCMAKE_CXX_COMPILER={compiler}",
+            f"-DCMAKE_BUILD_TYPE={config}", cwd=root, timeout=CMAKE_CONFIGURE_GUARD_SECONDS)
+        run("cmake", "--build", str(build), "--target", "engine_consumer", "--parallel", "1",
+            cwd=root)
+        installed = check(str(build / "engine_consumer"), prefix / "share/luminumbra/engine")
+        native = check(str(Path(native_host).resolve()))
+        if installed != native:
+            raise AssertionError(f"installed engine diverged:\n{installed}\n{native}")
+        print(installed)
+
+
 def prepare_runtime():
     # CTest runs both fixture stages in the test build directory. Transfer
     # only the installation between them, never a source or build tree.
@@ -715,8 +745,8 @@ def check_runtime_install(prefix, archives):
 def check_surface_components(root, prefix):
     result = probe(root, prefix, "optional services",
                    "CONFIG REQUIRED COMPONENTS Runtime SimulationClock "
-                   "OPTIONAL_COMPONENTS Commands Fields SessionHost", r'''
-foreach(service IN ITEMS Commands Fields SessionHost)
+                   "OPTIONAL_COMPONENTS Commands Fields SessionHost EngineHost", r'''
+foreach(service IN ITEMS Commands Fields SessionHost EngineHost)
     if(TARGET Luminumbra::${service} OR NOT DEFINED Luminumbra_${service}_FOUND
             OR Luminumbra_${service}_FOUND)
         message(FATAL_ERROR "Unexpected service: ${service}")
@@ -812,6 +842,8 @@ if __name__ == "__main__":
         consume()
     elif sys.argv[1:2] == ["--session"]:
         consume_session(*sys.argv[2:])
+    elif sys.argv[1:2] == ["--engine"]:
+        consume_engine(*sys.argv[2:])
     elif sys.argv[1:] == ["--prepare-runtime"]:
         prepare_runtime()
     elif sys.argv[1:] == ["--surface"]:

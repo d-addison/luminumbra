@@ -98,7 +98,7 @@ def index_check(image):
         allowed = {"world_info.json", "aether_state.efs", "chunks/region/world-manifest.json",
                    "chunks/region/plant-entities.json", "chunks/region/plant-identities.json",
                    "chunks/region/ground-objects.json", "chunks/region/field-pages.fpg",
-                   "chunks/region/active-regions.arl"}
+                   "chunks/region/active-regions.arl", "chunks/region/explored-areas.exa"}
         if path not in allowed and not re.fullmatch(r"chunks/region/r\.-?[0-9]+\.-?[0-9]+\.lmr", path):
             raise ValueError(f"snapshot member path not allowed: {path}")
         generation = item.get("generation")

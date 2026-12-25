@@ -290,8 +290,9 @@ jobs:
     runs-on: ubuntu-24.04
     # Promotion runs cannot restore devel-scoped caches. The cold build hit the
     # 60-minute cap at 6.5% cache hits, and so did main's own run at 65%, because both
-    # also validate the release packages; reserve twice that budget for main.
-    timeout-minutes: ${{ (github.ref_name == 'main' || github.base_ref == 'main') && 120 || 60 }}
+    # also validate the release packages; reserve twice that budget for main. An
+    # integration batch (int/ branch) changes most files, so it is a cold build too.
+    timeout-minutes: ${{ (github.ref_name == 'main' || github.base_ref == 'main' || startsWith(github.head_ref, 'int/')) && 120 || 60 }}
     strategy:
       fail-fast: false
       matrix:
@@ -299,7 +300,7 @@ jobs:
         shard: [1, 2, 3]
     env:
       CI_QUALIFICATION: ${{ github.event_name == 'workflow_dispatch' && inputs.qualification_capture }}
-      CI_JOB_TIMEOUT: ${{ (github.ref_name == 'main' || github.base_ref == 'main') && 120 || 60 }}
+      CI_JOB_TIMEOUT: ${{ (github.ref_name == 'main' || github.base_ref == 'main' || startsWith(github.head_ref, 'int/')) && 120 || 60 }}
       CI_NEEDS_HEAVY: ${{ needs.changes.outputs.needs_heavy }}
       CI_HEAVY_REASON: ${{ needs.changes.outputs.heavy_reason }}
       CCACHE_COMPILERCHECK: content
@@ -664,7 +665,7 @@ jobs:
           # performance tests; their release/perf lanes remain uninstrumented.
           cmake --build build/gns-probe --parallel 4 --target \
             luminumbra_common luminumbra_server_app luminumbra_client_app luminumbra_client_qa_app \
-            profiler_enabled_compile profiler_disabled_compile
+            profiler_enabled_compile profiler_disabled_compile net_sockets_transport_test
           # Fail loudly if the shared body was not actually part of that build,
           # so this job cannot silently degrade back into proving nothing.
           find build/gns-probe -name 'NetSocketsTransport.cpp.o' -print -quit \
@@ -673,6 +674,13 @@ jobs:
             | grep -q . || { echo "Gns.cpp was not compiled"; exit 1; }
       - name: Check profiler build and source contracts
         run: ctest --test-dir build/gns-probe --no-tests=error -R '^ProfilerSourceContract$' --output-on-failure
+      # The socket unit tests use a fake SDK. The loopback pair is the only run of
+      # the real GNS library; the fault and load matrix (#85) is not covered here.
+      - name: Test the shared socket transport
+        run: ctest --test-dir build/gns-probe --no-tests=error -R '^NetSockets' --output-on-failure
+      - name: Replicate between two processes over GNS loopback
+        timeout-minutes: 8
+        run: python3 -I -B tools/ci/gns_loopback.py --server build/gns-probe/bin/luminumbra_server_app --log-dir build/gns-probe/gns-loopback
 
   diligent-rhi:
     name: Diligent RHI / software GL

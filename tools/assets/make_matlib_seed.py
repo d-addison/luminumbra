@@ -13,7 +13,8 @@ def generate(root, *, dark_ramp=False):
     if dark_ramp:
         names.insert(0, "dark_ramp")
     for name in names:
-        row = dict(id=name, family="wood", physical_material_id="wood_dry",
+        # These rows prove that texels arrive unchanged; close-up relief would alter them.
+        row = dict(id=name, family="wood", physical_material_id="wood_dry", grain="none",
                    finish_class="matte_dielectric", texels_per_m=8, repeat_m=1, maps={})
         if name == "wood_trim":
             row["strips"] = [dict(id="rail", first_row=0, rows=4),

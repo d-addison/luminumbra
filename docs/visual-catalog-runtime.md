@@ -175,7 +175,7 @@ Implementation dependencies:
 
 - S1: Immutable scenario packets, capture validation and explicit approval records.
 - S2: Serialized native capture and source-correlated measurement on freshly identified local hardware.
-- S5: Actual UI states and disposable public save/photo fixtures.
+- S5: Actual UI states and disposable public save fixtures.
 
 Capture: **missing**. No reviewed command retaining the complete required image/temporal packet has been established. Supporting source tests do not fill this gap.
 
@@ -1102,7 +1102,7 @@ Implementation dependencies:
 - S2: Serialized native capture and source-correlated measurement on freshly identified local hardware.
 - S7: Installed authoring/character/behavior integration and immutable source/tool/asset identity.
 
-Capture: **existing_subset**. Source-wired still producer only; command has not been rerun for this catalog. Review source pins and workload before capture; variants, motion evidence and performance remain unqualified. First compile the shipped grovestrider and glow_bloom glTF inputs into the matching runtime lmesh files, using the pinned asset_processor; identify the output hashes.
+Capture: **existing_subset**. Source-wired still producer only; command has not been rerun for this catalog. Review source pins and workload before capture; variants, motion evidence and performance remain unqualified. The compiled grovestrider mesh is tracked. First compile the shipped glow_bloom glTF input into the matching runtime lmesh file, using the pinned asset_processor; identify the output hashes.
 
 Arguments are a command template, not a newly executed run. Replace placeholders with owned native paths and a fresh output directory; reserve the native slot first.
 
@@ -1153,7 +1153,7 @@ Implementation dependencies:
 
 - S1: Immutable scenario packets, capture validation and explicit approval records.
 - S2: Serialized native capture and source-correlated measurement on freshly identified local hardware.
-- S5: Actual UI states and disposable public save/photo fixtures.
+- S5: Actual UI states and disposable public save fixtures.
 
 Capture: **missing**. The scenario selector and numeric/transition receipts exist, but retained original pixels for this complete visual claim are not wired in the current capture orchestrator.
 
@@ -1243,7 +1243,7 @@ Automated temporal evidence: **required**.
 Implementation dependencies:
 
 - S1: Immutable scenario packets, capture validation and explicit approval records.
-- S5: Actual UI states and disposable public save/photo fixtures.
+- S5: Actual UI states and disposable public save fixtures.
 
 Capture: **existing_subset**. Source-wired still producer only; command has not been rerun for this catalog. Review source pins and workload before capture; variants, motion evidence and performance remain unqualified.
 

@@ -41,6 +41,20 @@ foreach(_lum_case IN LISTS render_smoke_test_TESTS frame_audio_state_test_TESTS)
 endforeach()
 unset(_lum_case)
 
+# This case draws every mesh level of every shipped tree against its full-detail views.
+# It spends 11 CPU seconds in software rendering and takes 19 to 30 on a busy host,
+# where the other canopy cases take under seven. They keep the 30-second bound.
+if(DEFINED canopy_render_test_TESTS)
+    set(_lum_case "CanopyRender.GeneratedTreesQualifyWithTheirOwnTexturesAndNoPack")
+    list(FIND canopy_render_test_TESTS "${_lum_case}" _lum_index)
+    if(_lum_index EQUAL -1)
+        message(FATAL_ERROR "Reviewed canopy case missing: ${_lum_case}")
+    endif()
+    set_tests_properties("${_lum_case}" PROPERTIES TIMEOUT 120)
+    unset(_lum_index)
+    unset(_lum_case)
+endif()
+
 # These long cases remain light. Add only COST, preserving all other properties.
 foreach(_lum_cost_case IN ITEMS
     "far_lod_worker_test_TESTS;FarLodWorker.CameraRegionCoveragePreservesLiveTerrainAndWaterOwnership;180"

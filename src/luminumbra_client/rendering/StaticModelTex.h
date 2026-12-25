@@ -1,23 +1,16 @@
 #pragma once
+#include "RenderResourceHandles.h"
 #include "SeasonRamp.h"
+#include <array>
+#include <cstdint>
+#include <glm/glm.hpp>
+#include <optional>
 #include <string>
-
-//  (Batch-0 struct extraction). Hoisted OUT of the nested
-// RenderPipeline::StaticModelTex so it can be named at namespace scope by the
-// per-pass input structs (RenderInputs.h's GBufferPassInput holds a
-// std::function<const StaticModelTex*(const std::string&)> lookup, which cannot
-// reference a private nested type from outside the class).
-//
-//  static-model UV texture lane: per-meshPath albedo+normal array layers (and
-// alpha-test flag) sampled by a static mesh's OWN UVs instead of the
-// world-projected terrain triplanar. Consumed by GBufferPass static-mesh draws.
-//
-// RenderPipeline.h keeps `using StaticModelTex = Luminumbra::Rendering::StaticModelTex;`
-// so the qualified name `RenderPipeline::StaticModelTex` (ImpostorBake.cpp:100)
-// still resolves unchanged.
 
 namespace Luminumbra::Rendering {
 
+// Per-mesh material metadata. SceneTextures owns the shared arrays and publishes
+// a layer only after loading the complete albedo, normal and surface mip chains.
 struct StaticModelTex {
     int albedoLayer = -1;
     int normalLayer = -1;
@@ -28,6 +21,12 @@ struct StaticModelTex {
     std::string physicalMaterial;
     bool retentionMask = false;
     std::optional<SeasonRamp> seasonRamp{};
+    // A kit page: its own one-layer albedo, normal and surface textures, sampled at layer 0
+    // in place of the shared arrays. Null handles select the shared arrays.
+    std::array<Rhi::TextureHandle, 3> maps{};
+    std::array<std::uint32_t, 3> mapNames{}; // The same textures for the atlas bake.
+    float meanRoughness = 0;                 // Of a page, for the far picture.
+    glm::vec4 leafLight{1, 1, 1, 0};         // Tint and share of transmitted light.
 };
 
 } // namespace Luminumbra::Rendering

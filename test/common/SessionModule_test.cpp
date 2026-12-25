@@ -349,6 +349,157 @@ TEST(SessionModules, RegistrationDuringATickOrCommandIsBusy) {
     EXPECT_EQ(session.UnregisterModule("game"), SessionModuleResult::Ok);
 }
 
+struct Weights {
+    int value = 5;
+};
+
+// One module with hooks: "rules" publishes a service and "scoring" uses it.
+struct HookedModule {
+    std::string name;
+    std::vector<std::string>* log = nullptr;
+    bool succeeds = true;
+    Weights weights{};
+    GameSession* session = nullptr;
+    SessionModuleResult nested = SessionModuleResult::Ok;
+    int seen = 0;
+};
+
+bool StartHooked(void* state, GameSession& session, Luminumbra::ModuleRegistry& modules) noexcept {
+    auto& self = *static_cast<HookedModule*>(state);
+    self.log->push_back("start " + self.name);
+    self.session = &session;
+    self.nested = session.UnregisterModule("rules");
+    if (self.name == "rules")
+        return modules.publish("game.weights", self.weights) && self.succeeds;
+    if (const auto* weights = modules.find_service<Weights>("game.weights"))
+        self.seen = weights->value;
+    return self.succeeds;
+}
+
+void StopHooked(void* state, GameSession& session) noexcept {
+    auto& self = *static_cast<HookedModule*>(state);
+    self.log->push_back("stop " + self.name);
+    self.session = &session;
+}
+
+SessionModule Hooked(HookedModule& state) {
+    SessionModule module;
+    module.state = &state;
+    module.start = StartHooked;
+    module.stop = StopHooked;
+    return module;
+}
+
+TEST(SessionModules, ServicesVersionsAndHooksFollowTheDeclaredDependencies) {
+    std::vector<std::string> log;
+    HookedModule rules{"rules", &log};
+    HookedModule scoring{"scoring", &log};
+    const auto scoring_module = [&](Luminumbra::ModuleVersion minimum) {
+        auto module = Hooked(scoring);
+        module.requires_services = {"game.weights"};
+        module.requires_modules = {{"rules", minimum}};
+        return module;
+    };
+    const auto rules_module = [&] {
+        auto module = Hooked(rules);
+        module.version = {1, 2, 0};
+        module.provides = {"game.weights"};
+        return module;
+    };
+    {
+        GameSession session;
+        EXPECT_EQ(session.RegisterModule("scoring", scoring_module({1, 0, 0})),
+                  SessionModuleResult::MissingService);
+        ASSERT_EQ(session.RegisterModule("rules", rules_module()), SessionModuleResult::Ok);
+        EXPECT_EQ(rules.nested, SessionModuleResult::Busy) << "a hook cannot change the modules";
+        EXPECT_EQ(session.RegisterModule("copy", rules_module()),
+                  SessionModuleResult::DuplicateService);
+        EXPECT_EQ(session.RegisterModule("scoring", scoring_module({1, 3, 0})),
+                  SessionModuleResult::IncompatibleVersion);
+        EXPECT_EQ(session.RegisterModule("scoring", scoring_module({2, 0, 0})),
+                  SessionModuleResult::IncompatibleVersion);
+        EXPECT_EQ(log, (std::vector<std::string>{"start rules"}));
+
+        ASSERT_EQ(session.RegisterModule("scoring", scoring_module({1, 2, 0})),
+                  SessionModuleResult::Ok);
+        EXPECT_EQ(scoring.seen, 5);
+        EXPECT_EQ(session.UnregisterModule("rules"), SessionModuleResult::MissingDependency);
+        ASSERT_NO_FATAL_FAILURE(Tick(session));
+        // The core schedule does not see modules without tasks.
+        EXPECT_EQ(session.GetSimulationScheduleTraceHash(), TraceHash(CoreTick(), 1));
+    }
+    EXPECT_EQ(
+        log,
+        (std::vector<std::string>{"start rules", "start scoring", "stop scoring", "stop rules"}))
+        << "destroying the session stops each module once, users first";
+}
+
+TEST(SessionModules, AFailedStartLeavesNoTaskCommandOrServiceBehind) {
+    GameSession session;
+    std::vector<std::string> log;
+    HookedModule rules{"rules", &log, false};
+    GameState state;
+    const auto module = [&] {
+        auto made = Hooked(rules);
+        made.provides = {"game.weights"};
+        made.tasks.push_back(Task(state, "game.task", "Agents"));
+        made.commands.push_back(AddCommand(state));
+        return made;
+    };
+    EXPECT_EQ(session.RegisterModule("rules", module()), SessionModuleResult::StartFailed);
+    ASSERT_NO_FATAL_FAILURE(Tick(session));
+    EXPECT_TRUE(state.task_ticks.empty());
+    EXPECT_EQ(session.GetSimulationScheduleTraceHash(), TraceHash(CoreTick(), 1));
+    EXPECT_NE(session.SubmitCommand("game.add 1", kAuthoritative).status, Commands::Status::Queued);
+
+    rules.succeeds = true;
+    ASSERT_EQ(session.RegisterModule("rules", module()), SessionModuleResult::Ok);
+    ASSERT_EQ(session.UnregisterModule("rules"), SessionModuleResult::Ok);
+    EXPECT_EQ(log, (std::vector<std::string>{"start rules", "start rules", "stop rules"}));
+}
+
+struct Draws {
+    std::vector<std::uint64_t> values;
+};
+
+void DrawTask(void* state, const SessionTaskContext& context) {
+    auto& draws = *static_cast<Draws*>(state);
+    draws.values.push_back(context.Random("spawn").next_u64());
+    draws.values.push_back(context.Random("spawn", 9).next_u64());
+}
+
+TEST(SessionModules, RandomStreamsDependOnTheModuleAndTickOnly) {
+    const auto module = [](Draws& draws, const std::string& task) {
+        SessionModule made;
+        made.tasks.push_back({task, "Agents", {}, {}, &draws, DrawTask});
+        return made;
+    };
+    Draws alone;
+    Draws beside;
+    Draws other;
+    {
+        GameSession session;
+        ASSERT_EQ(session.RegisterModule("game", module(alone, "game.draw")),
+                  SessionModuleResult::Ok);
+        ASSERT_NO_FATAL_FAILURE(Tick(session, 2));
+    }
+    {
+        GameSession session;
+        // Another module draws first in every tick.
+        ASSERT_EQ(session.RegisterModule("other", module(other, "a.draw")),
+                  SessionModuleResult::Ok);
+        ASSERT_EQ(session.RegisterModule("game", module(beside, "game.draw")),
+                  SessionModuleResult::Ok);
+        ASSERT_NO_FATAL_FAILURE(Tick(session, 2));
+    }
+    ASSERT_EQ(alone.values.size(), 4u);
+    EXPECT_EQ(alone.values, beside.values);
+    EXPECT_NE(alone.values, other.values);
+    auto distinct = alone.values;
+    std::ranges::sort(distinct);
+    EXPECT_EQ(std::ranges::unique(distinct).begin(), distinct.end());
+}
+
 TEST(SessionCommands, ApplyAtTheNextTickBeforeModuleTasksInAdmissionOrder) {
     GameSession session;
     GameState state;

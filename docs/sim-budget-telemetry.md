@@ -113,6 +113,44 @@ serialization are outside these stage distributions. No warm-up simulation
 ticks are excluded after boot. The supplements have no samples in a session
 driven directly without the server runner.
 
+## Always-on server stage summary
+
+Every run in a smoke artifact also carries `stage_telemetry`
+(`luminumbra.server_stages.v1`): p50/p95/p99/max/total milliseconds and total and
+largest per-tick work for the eight host stages of `tick_subsystem_ms`. It needs no
+option, reads the clocks that block already used, and samples completed ticks only.
+Percentiles are nearest rank, as in `main_wait_ms`. No verdict or hash reads it.
+
+| Stage | Integer work unit |
+|---|---|
+| `physics` | bodies given to the latest solver update plus character steps |
+| `simulation` | regions due this tick; 0 with active regions off |
+| `body_step` | bodies published by this tick's body step |
+| `terrain` | generation plus meshing jobs scheduled by the streaming update |
+| `water` | cells stepped by the latest water update |
+| `activation` | chunks loading or meshing at the streaming update (timing-dependent) |
+| `replication` | body owners committed; 0 without a body plan |
+| `autosave` | autosave writes collected this tick |
+
+With active regions on, `regions` adds the scheduler's totals and per-tick maxima for due
+regions and work, plus transitions, the largest ledger and rejected inputs.
+
+## Region stages
+
+With `sim.active_regions` on, three region phases run between the ordered stages:
+
+| Region stage | Integer work unit |
+|---|---|
+| `region_schedule` | Regions due this tick |
+| `field_pages` | Ambient field cells updated by this tick's page preparation, counted per owner |
+| `regional_water` | Water cells stepped for the due regions |
+
+They are reported in the optional `sim_budget.region_stages` object
+(`luminumbra.sim_region_stages.v1`), each entry shaped like one in `stages`.
+They are not part of the fixed stage order, overlap no stage's duration and
+may have fewer samples than ticks. The object is absent when no region phase
+ran. A budget profile can cap their work by name like any other stage.
+
 ## Artifact extension and compatibility
 
 The existing `luminumbra.server_tick.v1` JSON artifact gains exactly one
@@ -235,7 +273,7 @@ the generated SystemConfig registry. Tuning-only gates report whether the config
 override is enabled; runtime gates report their applied session state, including
 actual energy-field allocation and water resolution. The existing `finite_hydrology`
 and `weather_rain` fields remain present. Qualification derives required gate names
-from `data/common/systems.json`, ignoring comment entries, and refuses any absent
+from `data/common/systems.json` and `data/common/game/systems.json`, ignoring comment entries, and refuses any absent
 or non-true gate. Adding a shipping gate therefore requires artifact coverage
 automatically. Capture, comparison and budget consumers share this validation.
 Use the same compiler, build preset, hardware, content and command arguments

@@ -1,0 +1,16 @@
+{
+  "id": "contract.ar.activation.06",
+  "source": "docs/active-regions.md#activation-and-ordering",
+  "statement": "Acceptance obligations: the optional regional wildlife history records first population separately and survives record eviction.",
+  "status": "planned",
+  "requirements": [
+    "ar.activation.072"
+  ],
+  "evidence": [
+    {
+      "kind": "ctest",
+      "ref": "ArActivationContract.Requirements06",
+      "planned": "Named future oracle for a separate first-population record that survives record eviction. Not a landed test; no native execution or artifact qualification is supplied by this row.; owner: ds"
+    }
+  ]
+}

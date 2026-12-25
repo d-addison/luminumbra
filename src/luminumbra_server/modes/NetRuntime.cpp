@@ -1,6 +1,8 @@
+#include "../BalancedBodies.h"
 #include "JsonArtifact.h"
 #include "ModeHelpers.h"
 #include "Modes.h"
+#include "ServerDiscovery.h"
 
 namespace fs = std::filesystem;
 
@@ -20,7 +22,8 @@ int RunNetHostServerMode(const ServerCliOptions& options) {
 
     Luminumbra::Server::ServerWorldRunnerConfig config = RunnerConfigFrom(options);
     config.world_id.clear();
-    config.world_name = "Net Host Server Mode";
+    config.world_name = options.discovery.world_name.empty() ? "Net Host Server Mode"
+                                                             : options.discovery.world_name;
     config.autosave_interval_ticks = 0;
     const int required_avatars = static_cast<int>(expected_clients) + 1;
     if (config.avatar_count < required_avatars) {
@@ -35,12 +38,17 @@ int RunNetHostServerMode(const ServerCliOptions& options) {
                          expected_clients,
                          host.port());
 
+    if (!Luminumbra::Server::UseBalancedBodies(config)) {
+        LUMINUMBRA_CORE_ERROR("net-host: the body policy was refused");
+        return 1;
+    }
     Luminumbra::Server::ServerWorldRunner runner(std::move(config));
     if (!runner.Boot()) {
         LUMINUMBRA_CORE_ERROR("net-host server-mode: session failed to boot");
         return 1;
     }
 
+    host.SetBodyIdentity(*runner.BodyIdentity());
     auto& server = runner.Replication();
     auto expected_hello = RuntimeHelloFrom(options);
     auto& slots = host.slots();
@@ -50,6 +58,11 @@ int RunNetHostServerMode(const ServerCliOptions& options) {
     }
 
     server.SetAoiChunkRadius(/*chunk_radius=*/3, /*chunk_size_mm=*/Luminumbra::CHUNK_SIZE_X * 1000);
+
+    Luminumbra::Net::DiscoveryHost discovery;
+    if (!StartServerDiscovery(
+            options, runner.Session()->GetMetadata().name, host.port(), discovery))
+        return 1;
 
     std::uint64_t executed = 0;
     // Refusals share the requested tick budget; permanent pressure reaches the stall path.
@@ -66,15 +79,20 @@ int RunNetHostServerMode(const ServerCliOptions& options) {
         expected_hello.preset_content_hash = runner.Session()->PresetContentHash();
         server.PumpInbound();
         leave_events += host.Prune(server, executed, stop);
-        for (const auto* slot : host.Poll(expected_hello, executed)) {
-            if (!runner.AttachClient(slot->client_id, slot->transport.get()))
-                return 1;
+        for (auto* slot : host.Poll(expected_hello, executed)) {
+            if (!runner.AttachClient(slot->client_id, slot->link())) {
+                if (slot->transport->IsPeerConnected())
+                    return 1;
+                CloseRuntimeTcpSlot(*slot); // It left while the setup was on its way.
+                continue;
+            }
             ++accept_events;
             LUMINUMBRA_CORE_INFO("net-host: client {} joined on port {} at host tick {}",
                                  slot->client_id,
                                  host.port(),
                                  executed);
         }
+        PollServerDiscovery(discovery, host.Population(), expected_hello);
         for (const auto& slot : slots) {
             if (slot.transport && !runner.SetAvatarMove(slot.client_id))
                 return 1;
@@ -99,13 +117,8 @@ int RunNetHostServerMode(const ServerCliOptions& options) {
             return 1;
         }
 
-        if (runner.BodyIdentity()) {
-            if (!runner.BroadcastBodies())
-                return 1;
-        } else {
-            const auto states = Luminumbra::World::BuildAvatarReplStates(runner.Avatars());
-            server.BroadcastSnapshot(executed, states);
-        }
+        if (!runner.BroadcastBodies())
+            return 1;
         next_tick_time += std::chrono::milliseconds(33);
         std::this_thread::sleep_until(next_tick_time);
     }

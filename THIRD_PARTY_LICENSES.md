@@ -19,6 +19,7 @@ Each entry identifies how the build obtains the dependency:
 | --- | --- | --- |
 | [FastNoise2](https://github.com/Auburn/FastNoise2) | Coherent noise for terrain generation | MIT |
 | [cgltf](https://github.com/jkuhlmann/cgltf) | Single-header glTF 2.0 / GLB parser | MIT |
+| [Monocypher](vendor/monocypher/README.md) | Ed25519 mod package signatures | BSD-2-Clause OR CC0-1.0 |
 | [RenderDoc](https://github.com/baldurk/renderdoc) (`renderdoc_app.h` only) | In-application graphics capture API | MIT |
 | [Steam Audio](vendor/steam-audio/README.md) | Modified reverb core | Apache-2.0 |
 | fdlibm | Binary64 script trigonometric kernels and constants | Sun permissive notice (below) |
@@ -46,6 +47,11 @@ software is freely granted, provided that this notice
 is preserved.
 ```
 
+The audio libraries' versions, commits, licences and vendored file hashes are in
+[`vendor/audio-dependencies.json`](vendor/audio-dependencies.json), checked by
+`tools/audio/check_audio_dependencies.py`. Audio data must be CC0 or US National
+Park Service work; SADIE II (Apache-2.0) is the only exception.
+
 ## Fetched at configure time
 
 | Project | Use | License |
@@ -71,6 +77,7 @@ is preserved.
 | [GoogleTest](https://github.com/google/googletest) | Unit and integration test framework | BSD-3-Clause |
 | [LZ4](https://github.com/lz4/lz4) | Fast compression | BSD-2-Clause |
 | [Tracy](https://github.com/wolfpld/tracy) | On-demand profiling (optional, `LUMINUMBRA_ENABLE_TRACY`) | BSD-3-Clause |
+| [WinPixEventRuntime](https://www.nuget.org/packages/WinPixEventRuntime/1.0.240308001) | PIX timing-capture markers (optional, `LUMINUMBRA_ENABLE_PIX_MARKERS`, Windows only) | MIT |
 | [DiligentCore](https://github.com/DiligentGraphics/DiligentCore) | Optional RHI device bring-up pilot (`LUMINUMBRA_ENABLE_DILIGENT`, test-only) | Apache-2.0 |
 
 The [Basis Universal manifest](vendor/basisu/basisu-v1_60-source.json) records
@@ -120,6 +127,15 @@ ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
+
+## Optional PIX event runtime
+
+WinPixEventRuntime 1.0.240308001 marks frame phases in PIX timing captures.
+Microsoft publishes the package under the MIT license, copyright Microsoft
+Corporation. It is used only when `LUMINUMBRA_ENABLE_PIX_MARKERS=ON`, and this
+repository neither includes nor downloads it. Marker builds are for local
+profiling. Anyone who passes one on must include the package's `license.txt`
+with the DLL.
 
 ## External Windows gamepad dependency
 
@@ -184,15 +200,10 @@ bison-generated files that upstream no longer ships; the pinned build does not u
 
 | Asset | Repository path | License |
 | --- | --- | --- |
-| [Ground 048](https://ambientcg.com/view?id=Ground048) | `data/textures/terrain/soil/` | CC0 1.0 |
-| [Grass 003](https://ambientcg.com/view?id=Grass003) | `data/textures/terrain/grass/` | CC0 1.0 |
-| [Rock 028](https://ambientcg.com/view?id=Rock028) | `data/textures/terrain/rock/` | CC0 1.0 |
-| [Ground 087](https://ambientcg.com/view?id=Ground087) | `data/textures/terrain/sand/` | CC0 1.0 |
-| [Gravel 040](https://ambientcg.com/view?id=Gravel040) | `data/textures/terrain/deepslate/` | CC0 1.0 |
 | [Lora](https://github.com/cyrealtype/Lora-Cyrillic) | `data/fonts/Lora/` | SIL Open Font License 1.1 |
 
-Processed `.ltex` files in those terrain directories are derived from the named
-CC0 sources. The Lora license text is retained at `data/fonts/Lora/OFL.txt`.
+The ground textures in `data/textures/ground/` are first-party files made by
+`tools/assets/ground_textures.py`. The Lora license text is retained at `data/fonts/Lora/OFL.txt`.
 Other published runtime data, models, textures, worlds, fixtures, and documentation
 images are first-party files covered by this repository's MIT license, except for
 the public-domain DEM fixture provenance documented alongside those fixtures.

@@ -1,5 +1,7 @@
 #include "debug/DeveloperWidgetRegistry.h"
 
+#include "core/InspectorRegistry.h"
+
 #include <algorithm>
 #include <charconv>
 
@@ -352,7 +354,7 @@ std::vector<WidgetDef> BuiltinDeveloperWidgets() {
         false,
         {{"time.slower", KeyChord{91, 0}, Gameplay},
          {"time.faster", KeyChord{93, 0}, Gameplay},
-         {"time.reset", KeyChord{92, 0}, Gameplay | Photo}});
+         {"time.reset", KeyChord{92, 0}, Gameplay | FreeCamera}});
     add("runtime.time_indicator",
         "Time indicator",
         "Runtime",
@@ -443,8 +445,20 @@ std::vector<WidgetDef> BuiltinDeveloperWidgets() {
 }
 DeveloperWidgetRegistry::DeveloperWidgetRegistry(DeveloperBindings& bindings)
     : m_bindings(bindings) {}
+bool DeveloperWidgetRegistry::RegisterForModule(std::string_view module, WidgetDef def) {
+    if (!luminumbra::core::ValidInspectionModule(module))
+        return false;
+    def.module = module;
+    return Register(std::move(def));
+}
 bool DeveloperWidgetRegistry::Register(WidgetDef def) {
-    if (m_sealed || m_drawing || def.id.empty() || Find(def.id))
+    if (m_sealed || m_drawing || m_releasing || m_notifying || def.id.empty() || Find(def.id) ||
+        m_definitions.size() >= kWidgetLimit)
+        return false;
+    if (!def.module.empty() && (!luminumbra::core::ValidInspectionModule(def.module) ||
+                                def.shortcuts.size() > kModuleQuota ||
+                                std::ranges::count(m_definitions, def.module, &WidgetDef::module) >=
+                                    static_cast<std::ptrdiff_t>(kModuleQuota)))
         return false;
     if (def.persistence_key.empty())
         def.persistence_key = def.id;
@@ -490,11 +504,41 @@ void DeveloperWidgetRegistry::Seal() {
     m_sealed = true;
     m_bindings.Seal();
 }
+void DeveloperWidgetRegistry::ReleaseWidget(const WidgetDef& def) {
+    const bool visible = Visible(def.id);
+    m_visible.erase(def.id);
+    m_interactions.erase(def.id);
+    m_layouts.erase(def.id);
+    m_edits.erase(def.id);
+    m_filters.erase(def.id);
+    for (const auto& binding : def.BindingDefinitions()) {
+        std::erase_if(m_bindings.m_entries,
+                      [&](const auto& entry) { return entry.def.id == binding.id; });
+    }
+    if (visible && def.visibility_changed)
+        def.visibility_changed(false);
+}
+bool DeveloperWidgetRegistry::UnregisterModule(std::string_view module) {
+    if (m_drawing || m_bindings.m_drawing || m_releasing || m_notifying ||
+        !luminumbra::core::ValidInspectionModule(module))
+        return false;
+    const std::string owner(module);
+    m_releasing = true;
+    for (const auto& def : m_definitions)
+        if (def.module == owner)
+            ReleaseWidget(def);
+    std::erase_if(m_definitions, [&](const auto& def) { return def.module == owner; });
+    m_releasing = false;
+    return true;
+}
 void DeveloperWidgetRegistry::Shutdown() {
+    if (m_drawing || m_releasing || m_notifying)
+        return;
+    m_releasing = true;
     changed = {};
     for (const auto& def : m_definitions)
-        if (Visible(def.id) && def.visibility_changed)
-            def.visibility_changed(false);
+        ReleaseWidget(def);
+    m_releasing = false;
     m_definitions.clear();
     m_interactions.clear();
     m_visible.clear();
@@ -518,7 +562,7 @@ bool DeveloperWidgetRegistry::Visible(const std::string& id) const {
 }
 bool DeveloperWidgetRegistry::SetVisible(const std::string& id, bool visible) {
     const auto* def = Find(id);
-    if (!def || def->presentation == Presentation::ActionOnly)
+    if (m_releasing || !def || def->presentation == Presentation::ActionOnly)
         return false;
     if (m_drawing) {
         m_deferred.emplace_back(id, visible);
@@ -528,8 +572,18 @@ bool DeveloperWidgetRegistry::SetVisible(const std::string& id, bool visible) {
         m_visible[id] = visible;
         if (auto layout = m_layouts.find(id); layout != m_layouts.end())
             layout->second.open = visible;
-        if (def->visibility_changed)
-            def->visibility_changed(visible);
+        if (def->visibility_changed) {
+            // A callback must return before its owning definition can be erased.
+            const bool nested = m_notifying;
+            m_notifying = true;
+            try {
+                def->visibility_changed(visible);
+            } catch (...) {
+                m_notifying = nested;
+                throw;
+            }
+            m_notifying = nested;
+        }
         if (visible)
             FocusInteraction(id);
         else
@@ -578,7 +632,7 @@ void DeveloperWidgetRegistry::RestoreDefaults() {
     m_bindings.RestoreDefaults();
 }
 void DeveloperWidgetRegistry::DrawVisible(DeveloperFrameAdapter& frame, Presentation presentation) {
-    if (m_drawing)
+    if (m_drawing || m_releasing)
         return;
     m_sealed = true;
     m_drawing = true;

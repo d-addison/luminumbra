@@ -2,6 +2,7 @@
 """Exercise the complete attribution script with isolated command stubs."""
 
 import argparse
+import concurrent.futures
 import json
 import os
 from pathlib import Path
@@ -533,6 +534,14 @@ class AttributionTests(unittest.TestCase):
         self.assertFalse(any(call[0] in ("pacman", "curl", "cmake", "probe", "perf")
                              for call in calls))
 
+    def check_together(self, check, cases):
+        """Each case runs the whole script in its own directory, so the runs may overlap."""
+        with concurrent.futures.ThreadPoolExecutor(16) as pool:
+            runs = [(case, pool.submit(check, case)) for case in cases]
+        for case, run in runs:
+            with self.subTest(case=case):
+                run.result()
+
     def assert_invalid_report(self, content, reason):
         result, artifacts, calls, step_summary = self.run_script("good", probe_report=content)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -549,38 +558,45 @@ class AttributionTests(unittest.TestCase):
                          ["probe", "python", "perf"])
 
     def test_invalid_json_is_not_ok(self):
-        for content, reason in (("{", "worldgen full check failed"),
-                                ('{"timing": NaN}', "nonfinite JSON constant"),
-                                ('{"schema": "a", "schema": "b"}', "duplicate JSON key")):
-            with self.subTest(content=content):
-                self.assert_invalid_report(content, reason)
+        def check(case):
+            content, reason = case
+            self.assert_invalid_report(content, reason)
+
+        cases = (("{", "worldgen full check failed"),
+                 ('{"timing": NaN}', "nonfinite JSON constant"),
+                 ('{"schema": "a", "schema": "b"}', "duplicate JSON key"))
+        self.check_together(check, cases)
 
     def test_missing_report_evidence_is_not_ok(self):
         self.assert_invalid_report('{"fixture": true}', "unexpected schema")
-        for field in valid_report("full"):
-            with self.subTest(field=field):
-                report = valid_report("full")
-                del report[field]
-                self.assert_invalid_report(json.dumps(report), "worldgen full check failed")
+        def check(field):
+            report = valid_report("full")
+            del report[field]
+            self.assert_invalid_report(json.dumps(report), "worldgen full check failed")
+
+        self.check_together(check, valid_report("full"))
 
     def test_incomplete_or_wrong_workload_evidence_is_not_ok(self):
-        for failure, reason in (("coverage", "selected_chunks must match requested_chunks"),
-                                ("mesh", "polygonise.mesh_triangles"),
-                                ("spawn", "spawn.y must equal terrain_height"),
-                                ("smoke", "mode must be full")):
-            with self.subTest(failure=failure):
-                report = valid_report("smoke" if failure == "smoke" else "full")
-                if failure == "coverage":
-                    report["selected_chunks"] = 23
-                    for phase in ("generate_step1", "generate_step4", "polygonise"):
-                        report["phases"][phase].update(samples=23, total_ms=46.0)
-                    for entry in report["scaling"]:
-                        entry["chunks"] = 23
-                elif failure == "mesh":
-                    report["phases"]["polygonise"]["mesh_triangles"] = 0
-                elif failure == "spawn":
-                    report["spawn"]["y"] += 1.0
-                self.assert_invalid_report(json.dumps(report), reason)
+        def check(case):
+            failure, reason = case
+            report = valid_report("smoke" if failure == "smoke" else "full")
+            if failure == "coverage":
+                report["selected_chunks"] = 23
+                for phase in ("generate_step1", "generate_step4", "polygonise"):
+                    report["phases"][phase].update(samples=23, total_ms=46.0)
+                for entry in report["scaling"]:
+                    entry["chunks"] = 23
+            elif failure == "mesh":
+                report["phases"]["polygonise"]["mesh_triangles"] = 0
+            elif failure == "spawn":
+                report["spawn"]["y"] += 1.0
+            self.assert_invalid_report(json.dumps(report), reason)
+
+        cases = (("coverage", "selected_chunks must match requested_chunks"),
+                 ("mesh", "polygonise.mesh_triangles"),
+                 ("spawn", "spawn.y must equal terrain_height"),
+                 ("smoke", "mode must be full"))
+        self.check_together(check, cases)
 
     def test_missing_report_is_not_ok(self):
         result, artifacts, calls, step_summary = self.run_script("probe_missing_report")
@@ -593,32 +609,38 @@ class AttributionTests(unittest.TestCase):
         self.assertIn("| 0 | baseline | INVALID_REPORT | INVALID_REPORT | OK |", step_summary)
 
     def test_probe_failures_and_timeouts_skip_validation(self):
-        for code, status in ((7, "TEST_FAILED"), (124, "TIMED_OUT"), (137, "TIMED_OUT")):
-            with self.subTest(code=code):
-                result, artifacts, calls, step_summary = self.run_script(f"probe_exit_{code}")
-                self.assertEqual(result.returncode, 0, result.stderr)
-                cell = json.loads(artifacts["diag/cell-0/status.json"])
-                self.assertEqual((cell["status"], cell["probe_status"], cell["perf_status"]),
-                                 (status, status, "OK"))
-                self.assertFalse(any(call[0] == "python" for call in calls))
-                self.assertIn(f"| 0 | baseline | {status} | {status} | OK |", step_summary)
+        def check(case):
+            code, status = case
+            result, artifacts, calls, step_summary = self.run_script(f"probe_exit_{code}")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            cell = json.loads(artifacts["diag/cell-0/status.json"])
+            self.assertEqual((cell["status"], cell["probe_status"], cell["perf_status"]),
+                             (status, status, "OK"))
+            self.assertFalse(any(call[0] == "python" for call in calls))
+            self.assertIn(f"| 0 | baseline | {status} | {status} | OK |", step_summary)
+
+        cases = ((7, "TEST_FAILED"), (124, "TIMED_OUT"), (137, "TIMED_OUT"))
+        self.check_together(check, cases)
 
     def test_failed_help_ignores_partial_target_listing(self):
-        for code, status in ((7, "BUILD_FAILED"), (124, "TIMED_OUT"), (137, "TIMED_OUT")):
-            with self.subTest(code=code):
-                result, artifacts, calls, step_summary = self.run_script(f"help_{code}")
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assert_finalized(artifacts, step_summary, "COMPLETE")
-                cell = json.loads(artifacts["diag/cell-0/status.json"])
-                self.assertEqual(cell["status"], status)
-                self.assertEqual(cell["probe_status"], status)
-                self.assertEqual(cell["perf_status"], "NOT_RUN")
-                self.assertIn("worldgen_probe", artifacts["diag/cell-0/targets.txt"])
-                self.assertIn("fixture target listing failure", artifacts["diag/cell-0/targets.stderr.txt"])
-                self.assertFalse(any(call[0] in ("probe", "perf") for call in calls))
-                builds = [call for call in calls if call[0] == "cmake" and "--target" in call]
-                self.assertEqual(len(builds), 1)
-                self.assertIn("help", builds[0])
+        def check(case):
+            code, status = case
+            result, artifacts, calls, step_summary = self.run_script(f"help_{code}")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assert_finalized(artifacts, step_summary, "COMPLETE")
+            cell = json.loads(artifacts["diag/cell-0/status.json"])
+            self.assertEqual(cell["status"], status)
+            self.assertEqual(cell["probe_status"], status)
+            self.assertEqual(cell["perf_status"], "NOT_RUN")
+            self.assertIn("worldgen_probe", artifacts["diag/cell-0/targets.txt"])
+            self.assertIn("fixture target listing failure", artifacts["diag/cell-0/targets.stderr.txt"])
+            self.assertFalse(any(call[0] in ("probe", "perf") for call in calls))
+            builds = [call for call in calls if call[0] == "cmake" and "--target" in call]
+            self.assertEqual(len(builds), 1)
+            self.assertIn("help", builds[0])
+
+        cases = ((7, "BUILD_FAILED"), (124, "TIMED_OUT"), (137, "TIMED_OUT"))
+        self.check_together(check, cases)
 
     def test_successful_listing_without_probe_is_not_ok(self):
         result, artifacts, calls, step_summary = self.run_script("missing_target")

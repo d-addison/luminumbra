@@ -707,6 +707,75 @@ TEST(BodySweepCourse, SupportSteps) {
     }
 }
 
+// A low edge meets the round bottom of the capsule with a walkable normal. It
+// is a step, so a sprint keeps its velocity over it; under a roof that leaves
+// no step headroom it is not.
+TEST(BodySweepCourse, LowKerbKeepsTheSprint) {
+    using body::SweepFault;
+    constexpr std::int32_t kSprint = 6000;
+    auto wide = Standing();
+    auto narrow = Standing();
+    narrow.shapes[0].a.y = 150;
+    narrow.shapes[0].radius = 150;
+    for (const auto& shapes : {wide, narrow}) {
+        for (const std::int64_t rise : {2, 5, 10, 20, 40}) {
+            for (const std::int64_t offset : {0, 37, 90, 151}) {
+                SCOPED_TRACE(::testing::Message() << "radius " << shapes.shapes[0].radius
+                                                  << " rise " << rise << " offset " << offset);
+                const auto course =
+                    SetOf({Floor(), Box(2, {2000, rise - 500, 0}, {300, 500, 2000})});
+                auto state = SettledAt(course, shapes, {offset, 20, 0});
+                const auto ground_y = state.position_mm[1];
+                state.velocity_mm_s = {kSprint, 0, 0};
+                std::int64_t top = ground_y;
+                for (int tick = 0; tick < 20; ++tick) {
+                    const auto x = state.position_mm[0];
+                    const auto step = Tick(state, course, shapes);
+                    ASSERT_EQ(step.fault, SweepFault::None);
+                    EXPECT_EQ(state.velocity_mm_s[0], kSprint) << "tick " << tick;
+                    EXPECT_GE(state.position_mm[0] - x, kSprint / 30 - 10) << "tick " << tick;
+                    EXPECT_NE(state.support.kind, body::SupportKind::None) << "tick " << tick;
+                    top = std::max(top, state.position_mm[1]);
+                }
+                EXPECT_NEAR(static_cast<double>(top - ground_y), static_cast<double>(rise), 2);
+                EXPECT_NEAR(static_cast<double>(state.position_mm[1] - ground_y), 0, 2);
+            }
+        }
+    }
+
+    // The step's clearance still holds: 100 mm above the head is no headroom.
+    const auto roofed = SetOf({Floor(),
+                               Box(2, {2000, -480, 0}, {300, 500, 2000}),
+                               Box(3, {2000, 2400, 0}, {4000, 500, 2000})});
+    auto state = SettledAt(roofed, wide, {0, 20, 0});
+    state.velocity_mm_s = {kSprint, 0, 0};
+    for (int tick = 0; tick < 12; ++tick) {
+        const auto step = Tick(state, roofed, wide);
+        ASSERT_EQ(step.fault, SweepFault::None);
+        EXPECT_FALSE(step.result.stepped);
+    }
+}
+
+// The face of a slope is followed, never stepped.
+TEST(BodySweepCourse, SlopeFaceIsNotAnEdge) {
+    const auto standing = Standing();
+    for (const std::int64_t rise : {400, 2000, 3900}) {
+        SCOPED_TRACE(rise);
+        const auto course =
+            SetOf({Floor(),
+                   Face(1, 0, {1000, 0, -2000}, {0, 0, 4000}, {4000, rise, 0}),
+                   Face(1, 1, {1000, 0, 2000}, {4000, rise, 0}, {4000, rise, -4000})});
+        auto state = SettledAt(course, standing, {0, 20, 0});
+        for (int tick = 0; tick < 30; ++tick) {
+            state.velocity_mm_s = {3000, 0, 0};
+            const auto step = Tick(state, course, standing);
+            ASSERT_EQ(step.fault, body::SweepFault::None);
+            EXPECT_EQ(step.result.step_casts, 0) << "tick " << tick;
+        }
+        EXPECT_GT(state.position_mm[1], rise / 10);
+    }
+}
+
 // Same split as the analytic ramp, under the SDF contact rules. The vertical
 // riser also exercises the full capsule rise and the obstructed roof case.
 TEST(BodySweepCourse, LayeredStepSlopeAndHeadroom) {
@@ -867,6 +936,63 @@ TEST(BodySweepCourse, SupportMovingPlatform) {
         EXPECT_EQ(state.yaw, (yaw0 + tick * kTurn) % body::kYawUnitsPerTurn) << "tick " << tick;
         EXPECT_GE(SeparationAt(standing, PoseOf(state), platform.view(), 0), -2) << "tick " << tick;
     }
+}
+
+// A slab that moves reaches a body that does not, and takes it along without
+// overlap and without giving it speed.
+TEST(BodySweepCourse, AdvancingSolidPushesIdleBody) {
+    const auto standing = Standing();
+    auto scene = SetOf({Floor(), Box(5, {-600, 1000, 0}, {100, 900, 2000})});
+    auto state = SettledAt(scene, standing, {0, 20, 0});
+    auto& slab = scene.items[1];
+    slab.delta_mm = {50, 0, 0};
+    for (int tick = 1; tick <= 30; ++tick) {
+        const auto t = Tick(state, scene, standing);
+        ASSERT_EQ(t.fault, body::SweepFault::None) << "tick " << tick;
+        EXPECT_TRUE(t.result.grounded) << "tick " << tick;
+        EXPECT_GE(SeparationAt(standing, PoseOf(state), scene.view(), body::kToiOne), -2)
+            << "tick " << tick;
+        slab.origin_mm[0] += 50;
+    }
+    // The slab's face ends at 1000 and the body's radius is 300.
+    EXPECT_GE(state.position_mm[0], 1300 - 2);
+    EXPECT_LE(state.position_mm[0], 1300 + body::kContactGapMm + body::kDistanceSlackMm);
+    EXPECT_EQ(state.velocity_mm_s[0], 0);
+}
+
+// The same slab never drives the body through a wall behind it.
+TEST(BodySweepCourse, AdvancingSolidStopsAtAWall) {
+    const auto standing = Standing();
+    auto scene = SetOf({Floor(),
+                        Box(5, {-600, 1000, 0}, {100, 900, 2000}),
+                        Box(6, {600, 1000, 0}, {100, 900, 2000})});
+    auto state = SettledAt(scene, standing, {0, 20, 0});
+    auto& slab = scene.items[1];
+    slab.delta_mm = {50, 0, 0};
+    for (int tick = 1; tick <= 12; ++tick) {
+        ASSERT_EQ(Tick(state, scene, standing).fault, body::SweepFault::None) << "tick " << tick;
+        EXPECT_LE(state.position_mm[0], 500 - 300 + 2) << "tick " << tick;
+        slab.origin_mm[0] += 50;
+    }
+}
+
+// A body that falls onto a rising lift lands on it in that tick.
+TEST(BodySweepCourse, RisingLiftCatchesAFall) {
+    const auto standing = Standing();
+    auto lift = SetOf({Box(4, {0, -100, 0}, {3000, 100, 3000})});
+    body::BodyState state;
+    state.position_mm = {0, 400, 0};
+    auto& deck = lift.items[0];
+    deck.delta_mm = {0, 20, 0};
+    for (int tick = 1; tick <= 20; ++tick) {
+        ASSERT_EQ(Tick(state, lift, standing).fault, body::SweepFault::None) << "tick " << tick;
+        EXPECT_GE(SeparationAt(standing, PoseOf(state), lift.view(), body::kToiOne), -2)
+            << "tick " << tick;
+        deck.origin_mm[1] += 20;
+    }
+    EXPECT_EQ(state.support.kind, body::SupportKind::Rigid);
+    EXPECT_GE(state.position_mm[1], 400 - 2);
+    EXPECT_LE(state.position_mm[1], 400 + body::kContactGapMm + body::kDistanceSlackMm);
 }
 
 // Idle on the floor for 120 ticks: no drift, no sinking, the contact ages.

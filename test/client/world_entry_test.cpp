@@ -1300,7 +1300,7 @@ TEST_F(WorldEntryFilesystem, CancelRollsBackRealMetadataAndActiveRegionWriters) 
             nlohmann::json metadata = {
                 {"container_version", Luminumbra::Persistence::WorldSaveService::kContainerVersion},
                 {"terrainGenerationRevision", 1},
-                {"authorityRulesRevision", 25},
+                {"authorityRulesRevision", 26},
                 {"spawnPoint", {{"x", 0.0f}, {"y", 100.0f}, {"z", 0.0f}}}};
             clock.write_metadata(metadata);
             std::vector<std::string> errors;
@@ -1520,7 +1520,7 @@ TEST_F(WorldEntryFilesystem, FailedFinalLedgerReservationRollsBackEveryOwnedArti
     ASSERT_TRUE(ledger.try_set_local_anchor(Luminumbra::Vec3(0.0f, 100.0f, 0.0f)));
     nlohmann::json metadata = {{"container_version", WorldSaveService::kContainerVersion},
                                {"terrainGenerationRevision", 1},
-                               {"authorityRulesRevision", 25},
+                               {"authorityRulesRevision", 26},
                                {"spawnPoint", {{"x", 0.0f}, {"y", 100.0f}, {"z", 0.0f}}}};
     clock.write_metadata(metadata);
     EXPECT_FALSE(WorldSaveService::save_metadata_and_active_regions(
@@ -1731,12 +1731,16 @@ TEST(WorldEntryWiring, CreateAndLoadCallbacksOnlyRecordRequests) {
             EXPECT_EQ(callback.find(heavy), std::string::npos) << heavy;
     }
     const auto loading = source.find("case GameState::WORLD_LOADING:");
-    const auto present = source.find(
-        "LUMIN_PROFILE_WAIT(\"Client present wait\", glfwSwapBuffers(window));", loading);
+    const auto present = source.find("const bool presented = window_host.present();", loading);
     const auto painted = source.find("world_entry.loading_painted();");
+    const auto gate =
+        source.find("if (presented && currentState == GameState::WORLD_LOADING)", present);
     ASSERT_NE(present, std::string::npos);
     ASSERT_NE(painted, std::string::npos);
     EXPECT_GT(painted, present);
+    ASSERT_NE(gate, std::string::npos);
+    EXPECT_LT(gate, painted);
+    EXPECT_EQ(source.find(';', gate), source.find(';', painted));
     EXPECT_NE(source.find("\"Stages complete\""), std::string::npos);
     EXPECT_NE(source.find("entry_activated_this_frame ? GameState::WORLD_LOADING"),
               std::string::npos);
@@ -1869,12 +1873,12 @@ TEST(WorldEntryWiring, EarlyCancellationAndRefusalKeepTheMenuWorldAndBackdrop) {
                                         "cancel_waterfall_adoption()",
                                         "clear_world(",
                                         "menu_backdrop_active = false",
-                                        "g_playerController.reset()",
+                                        "g_localPlayer.reset()",
                                         "release_player_controller()"}) {
             EXPECT_EQ(outside.find(destructive), std::string::npos) << region << destructive;
         }
         EXPECT_NE(guarded.find("menu_backdrop_active = false"), std::string::npos);
-        // Controller retirement goes through the shared helper, which also releases photo state.
+        // Controller retirement goes through the shared helper.
         EXPECT_NE(guarded.find("release_player_controller()"), std::string::npos);
         if (std::string(region) == "auto drain_entry =") {
             EXPECT_NE(guarded.find("prepare_world_entry()"), std::string::npos);
@@ -1894,7 +1898,7 @@ TEST(WorldEntryWiring, EarlyCancellationAndRefusalKeepTheMenuWorldAndBackdrop) {
     const auto helper_end = source.find("\n    };", helper);
     ASSERT_NE(helper_end, std::string::npos);
     const auto helper_body = source.substr(helper, helper_end - helper);
-    EXPECT_NE(helper_body.find("g_playerController.reset()"), std::string::npos);
+    EXPECT_NE(helper_body.find("g_localPlayer.reset()"), std::string::npos);
 }
 
 } // namespace

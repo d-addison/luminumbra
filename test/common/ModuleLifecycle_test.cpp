@@ -597,4 +597,149 @@ TEST(ModuleLifecycleTest, RegistryBoundsAcceptExactLimitsAndRejectExcessWithoutM
     EXPECT_EQ(registry.shutdown(), ModuleResult::Ok);
 }
 
+struct Clock {
+    int ticks = 7;
+};
+
+struct Provider {
+    ModuleRegistry* registry = nullptr;
+    Clock clock{};
+    bool succeeds = true;
+    bool published = false;
+};
+
+bool PublishClock(void* data) noexcept {
+    auto& provider = *static_cast<Provider*>(data);
+    provider.published = provider.registry->publish("clock", provider.clock);
+    return provider.succeeds;
+}
+
+struct Consumer {
+    ModuleRegistry* registry = nullptr;
+    int at_start = 0;
+    int at_stop = 0;
+};
+
+int ReadClock(const ModuleRegistry& registry) noexcept {
+    const auto* clock = registry.find_service<Clock>("clock");
+    return clock ? clock->ticks : -1;
+}
+
+TEST(ModuleLifecycleTest, VersionsMustMatchTheMajorAndReachTheMinimum) {
+    const Luminumbra::ModuleVersion installed{2, 3, 1};
+    EXPECT_TRUE(installed.satisfies({2, 0, 0}));
+    EXPECT_TRUE(installed.satisfies({2, 3, 1}));
+    EXPECT_FALSE(installed.satisfies({2, 3, 2}));
+    EXPECT_FALSE(installed.satisfies({2, 4, 0}));
+    EXPECT_FALSE(installed.satisfies({1, 0, 0})) << "a new major version breaks its users";
+    EXPECT_FALSE(installed.satisfies({3, 0, 0}));
+
+    HookLog log;
+    HookContext base{&log, 1};
+    HookContext user{&log, 2};
+    const auto start = [&](Luminumbra::ModuleVersion needed) {
+        ModuleRegistry registry;
+        // The id order alone would start the user first.
+        EXPECT_EQ(registry.register_module(
+                      {"a.user", {}, {}, StartHook, StopHook, &user, {}, {{"z.base", needed}}}),
+                  ModuleResult::Ok);
+        EXPECT_EQ(
+            registry.register_module({"z.base", {}, {}, StartHook, StopHook, &base, installed}),
+            ModuleResult::Ok);
+        return registry.startup();
+    };
+    EXPECT_EQ(start({3, 0, 0}), ModuleResult::IncompatibleVersion);
+    EXPECT_EQ(start({2, 4, 0}), ModuleResult::IncompatibleVersion);
+    EXPECT_EQ(log.count, 0u) << "a refusal comes before every hook";
+    EXPECT_EQ(start({2, 1, 0}), ModuleResult::Ok);
+    ASSERT_EQ(log.count, 4u);
+    EXPECT_EQ(log.entries[0], 1);
+    EXPECT_EQ(log.entries[1], 2);
+
+    ModuleRegistry missing;
+    ASSERT_EQ(missing.register_module(
+                  {"a.user", {}, {}, StartHook, StopHook, &user, {}, {{"z.base", {}}}}),
+              ModuleResult::Ok);
+    EXPECT_EQ(missing.startup(), ModuleResult::MissingModule);
+    EXPECT_EQ(log.count, 4u);
+}
+
+TEST(ModuleLifecycleTest, ServicesAreTypedAndLiveOnlyWhileTheirProviderRuns) {
+    ModuleRegistry registry;
+    Provider provider{&registry};
+    Consumer consumer{&registry};
+    ASSERT_EQ(registry.register_module({"a.consumer",
+                                        {},
+                                        {"clock"},
+                                        [](void* data) noexcept {
+                                            auto& self = *static_cast<Consumer*>(data);
+                                            self.at_start = ReadClock(*self.registry);
+                                            return true;
+                                        },
+                                        [](void* data) noexcept {
+                                            auto& self = *static_cast<Consumer*>(data);
+                                            self.at_stop = ReadClock(*self.registry);
+                                        },
+                                        &consumer}),
+              ModuleResult::Ok);
+    ASSERT_EQ(
+        registry.register_module({"z.provider", {"clock"}, {}, PublishClock, nullptr, &provider}),
+        ModuleResult::Ok);
+    EXPECT_FALSE(registry.publish("clock", provider.clock)) << "the provider does not run yet";
+
+    ASSERT_EQ(registry.startup(), ModuleResult::Ok);
+    EXPECT_TRUE(provider.published);
+    EXPECT_EQ(consumer.at_start, 7);
+    EXPECT_EQ(registry.find_service<int>("clock"), nullptr) << "another type";
+    EXPECT_EQ(registry.find_service<Clock>("other"), nullptr);
+    EXPECT_FALSE(registry.publish("clock", provider.clock)) << "one instance only";
+    EXPECT_FALSE(registry.publish("undeclared", provider.clock));
+
+    ASSERT_EQ(registry.shutdown(), ModuleResult::Ok);
+    EXPECT_EQ(consumer.at_stop, 7) << "a consumer can still use the service while it stops";
+    EXPECT_EQ(registry.find_service<Clock>("clock"), nullptr);
+
+    provider.succeeds = false;
+    EXPECT_EQ(registry.startup(), ModuleResult::StartupFailed);
+    EXPECT_EQ(registry.find_service<Clock>("clock"), nullptr) << "a failed start withdraws it";
+}
+
+TEST(ModuleLifecycleTest, ARunningRegistryAttachesAndDetachesOneModuleAtATime) {
+    HookLog log;
+    HookContext core{&log, 1};
+    HookContext first{&log, 2};
+    HookContext second{&log, 3};
+    HookContext broken{&log, 4, false};
+    ModuleRegistry registry;
+    ASSERT_EQ(registry.register_module({"core", {"core"}, {}, StartHook, StopHook, &core}),
+              ModuleResult::Ok);
+    const ModuleDescriptor base{"base", {"base"}, {"core"}, StartHook, StopHook, &first};
+    EXPECT_EQ(registry.attach(base), ModuleResult::Busy) << "register it before startup instead";
+    ASSERT_EQ(registry.startup(), ModuleResult::Ok);
+
+    ASSERT_EQ(registry.attach(base), ModuleResult::Ok);
+    EXPECT_EQ(registry.attach(base), ModuleResult::DuplicateId);
+    EXPECT_EQ(registry.attach({"other", {}, {"absent"}, StartHook, StopHook, &broken}),
+              ModuleResult::MissingService);
+    EXPECT_EQ(registry.attach({"self", {"self"}, {"self"}, StartHook, StopHook, &broken}),
+              ModuleResult::Cycle);
+    EXPECT_EQ(log.count, 2u) << "refusals run no hook";
+    EXPECT_EQ(registry.attach({"broken", {}, {}, StartHook, StopHook, &broken}),
+              ModuleResult::StartupFailed);
+    EXPECT_FALSE(registry.contains("broken"));
+    EXPECT_TRUE(registry.running());
+
+    ASSERT_EQ(registry.attach({"user", {}, {"base"}, StartHook, StopHook, &second}),
+              ModuleResult::Ok);
+    EXPECT_EQ(registry.detach("base"), ModuleResult::InUse);
+    EXPECT_EQ(registry.detach("absent"), ModuleResult::Ok);
+    ASSERT_EQ(registry.detach("user"), ModuleResult::Ok);
+    ASSERT_EQ(registry.attach({"user", {}, {"core"}, StartHook, StopHook, &second}),
+              ModuleResult::Ok);
+    // Removing an earlier entry must keep the later one in the stop order.
+    ASSERT_EQ(registry.detach("base"), ModuleResult::Ok);
+    ASSERT_EQ(registry.shutdown(), ModuleResult::Ok);
+    EXPECT_EQ(log.values(), (std::vector<int>{1, 2, 4, 3, -3, 3, -2, -3, -1}));
+}
+
 } // namespace

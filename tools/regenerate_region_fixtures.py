@@ -158,7 +158,9 @@ def validate_index(document: dict, members: dict) -> None:
     require(isinstance(records, list) and len(records) <= 16, "invalid snapshot index")
     allowed = {REGION, MANIFEST, PLANTS, "world_info.json", "aether_state.efs",
                "chunks/region/plant-identities.json", "chunks/region/ground-objects.json",
-               "chunks/region/field-pages.fpg", "chunks/region/active-regions.arl"}
+               "chunks/region/field-pages.fpg", "chunks/region/active-regions.arl",
+               "chunks/region/explored-areas.exa",
+               "chunks/region/components.cmp"}
     previous, present = "", set()
     for record in records:
         require(isinstance(record, dict), "invalid snapshot member")
@@ -234,7 +236,7 @@ def artifacts(data: bytes) -> dict[str, bytes]:
                     version = 2 if INDEX in members else 1
                     require(document == {"container": "LMR1", "container_version": 2,
                                          "terrainGenerationRevision": 1,
-                                         "authorityRulesRevision": 25,
+                                         "authorityRulesRevision": 26,
                                          "schema": f"luminumbra.persistence.world_manifest.v{version}"}
                             and type(document["terrainGenerationRevision"]) is int
                             and type(document["authorityRulesRevision"]) is int,

@@ -10,7 +10,6 @@
 #include "gl3/RmlUi_Renderer_GL3.h" // RmlUi 6.1 reference backend: real blur/box-shadow/layers
 #include <RmlUi/Core.h>
 #include <cstdint>
-#include <filesystem> // gallery fixture capture-source override
 #include <functional>
 #include <memory>
 #include <optional>
@@ -52,12 +51,14 @@ struct SettingsBridge {
     std::function<bool()> GetContrast;
     std::function<void(bool)> SetContrast;
     // Video
-    std::function<std::string()> GetResolution; // "" = native/default, else "WxH"
+    std::function<std::string()> GetResolution; // "" = default, else "WxH"
     std::function<void(const std::string&)> SetResolution;
     std::function<std::string()> GetWindowMode; // "windowed" | "borderless" | "fullscreen"
     std::function<void(const std::string&)> SetWindowMode;
     std::function<bool()> GetVSync;
     std::function<void(bool)> SetVSync;
+    // True when this run ignores the saved VSync and frame cap.
+    std::function<bool()> FramePacingOverridden;
     std::function<int()> GetFrameCap; // 0 = unlimited; choices in core::kFrameCaps.
     std::function<void(int)> SetFrameCap;
     std::function<float()> GetFov;
@@ -76,6 +77,8 @@ struct SettingsBridge {
     // Controls: current binding label for a logical action (e.g. "MoveForward" -> "W"), and a
     // request to capture the next key press as that action's new binding. Optional/skippable.
     std::function<std::string(const std::string&)> GetKeybind;
+    // Refused rebind or duplicate saved bindings; empty when there is nothing to report.
+    std::function<std::string()> GetKeybindStatus;
     std::function<void(const std::string&)> BeginRebind;
     // Developer preferences share the console registry authority.
     std::function<bool()> GetPerfHud;
@@ -207,6 +210,10 @@ public:
     void SetLoadWorldCallback(LoadWorldCallback callback) {
         m_actions.Set(GameUi::kLoadWorld, std::move(callback));
     }
+    void SetServerBrowser(ServerBrowserAccess browser, ServerBrowserIdentity identity) {
+        m_actions.Set(GameUi::kServerBrowser, std::move(browser));
+        m_actions.Set(GameUi::kServerIdentity, std::move(identity));
+    }
     void SetSavedWorldList(SavedWorldList callback) {
         m_actions.Set(GameUi::kListWorlds, std::move(callback));
     }
@@ -227,17 +234,6 @@ public:
     }
     void SetPauseActionCallback(PauseActionCallback cb) {
         m_actions.Set(GameUi::kPause, std::move(cb));
-    }
-
-    //  (, --ui-fixtures): point the gallery at a deterministic
-    // capture source. `capture_dir` is the ABSOLUTE directory PopulateGallery
-    // enumerates for cap_<N>.tga; `img_prefix` is the document-relative <img src>
-    // prefix those ids resolve through (gallery.rml lives in data/ui/, so the
-    // default live dir <root>/data/ui/captures pairs with "captures/"). Unset =
-    // the live shutter-capture path.
-    void SetGalleryCaptureSource(std::filesystem::path capture_dir, std::string img_prefix) {
-        m_galleryCaptureDir = std::move(capture_dir);
-        m_galleryImgPrefix = std::move(img_prefix);
     }
 
     void SetDeveloperDebuggerVisible(bool visible);
@@ -269,10 +265,6 @@ private:
 
     // settings.rml support: populate widgets from the bridge on load, and push a single
     // changed widget's value back through the bridge live.
-    // gallery.rml: populate the grid with the player's real captures (newest first),
-    // Live photos require completed image, thumbnail and verdict outputs; authored
-    // fixture sources continue to enumerate flat cap_<N>.tga thumbnails.
-    void PopulateGallery(Rml::ElementDocument* document);
     void PopulateSettingsForm(Rml::ElementDocument* document);
     void PopulateGraphicsForm(Rml::ElementDocument* document);
     void ApplyBackdropClass(Rml::ElementDocument* document);
@@ -340,13 +332,8 @@ private:
     std::uint64_t m_documentGeneration = 0;
     std::string m_selectedWorldId;
 
-    // The asset root the file interface resolves against (kept here too so the
-    // gallery enumerates the SAME root its <img src> paths load through — the
-    // old CWD-relative enumeration only worked when CWD == root).: an
-    // explicit capture source overrides the live shutter path.
+    // The asset root the file interface resolves against.
     std::string m_assetRoot;
-    std::filesystem::path m_galleryCaptureDir;    // empty = <root>/data/ui/captures
-    std::string m_galleryImgPrefix = "captures/"; // document-relative img prefix
 
     //  cache the last pushed context size so SetDimensions only fires on an actual resize
     // (a per-frame SetDimensions can needlessly dirty layout). -1 forces the first push.

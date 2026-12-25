@@ -18,7 +18,7 @@ if not hasattr(globals().get("__loader__"), "archive"):
     sys.path[:0] = [str(HERE), str(HERE.parent / "blender")]
 import physical_materials
 from kit_contract import fields, identifier, integer, require
-from kit_finish import CLASS_KEY, TABLE, linear, rank
+from kit_finish import CLASS_KEY, GRAINS, TABLE, linear, rank
 
 KEY = "luminumbra_matlib"
 SCHEMA = "luminumbra.matlib.v1"
@@ -85,7 +85,8 @@ def load(root, pin, registry):
     for row in rows:
         require(isinstance(row, dict), "matlib.fields")
         fields(row, "id family finish_class physical_material_id texels_per_m repeat_m maps",
-               "matlib.fields", optional=("strips", "macro_amplitude"))
+               "matlib.fields", optional=("strips", "macro_amplitude", "grain"))
+        require("grain" not in row or row["grain"] in GRAINS, "matlib.grain")
         amplitude = row.get("macro_amplitude", 0)
         require(type(amplitude) in (int, float) and 0 <= amplitude <= 0.5, "matlib.macro_amplitude")
         name = identifier(row["id"], "matlib.id")

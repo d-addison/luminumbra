@@ -3,6 +3,8 @@
 #include "RenderResourceHandles.h"
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <glm/glm.hpp>
@@ -34,7 +36,17 @@ struct StaticInstanceSurface {
 static_assert(sizeof(StaticInstanceSurface) == 32 &&
               offsetof(StaticInstanceSurface, variation) == 12 &&
               offsetof(StaticInstanceSurface, story) == 24 &&
-              offsetof(Props::StoryState, flood_line) == 3);
+              offsetof(Props::StoryState, flood_line) == 3 &&
+              offsetof(Props::StoryState, damage) == 4 &&
+              offsetof(Props::StoryState, reserved) == 6);
+
+// The saved story keeps its padding zero. Only this GPU copy carries live fire
+// there: char in the first byte, ember glow in the second.
+inline void PackPropFire(StaticInstanceSurface& surface, float char_fraction, float ember_glow) {
+    const std::array bytes{Props::StoryState::Quantize(char_fraction),
+                           Props::StoryState::Quantize(ember_glow)};
+    surface.story.reserved = std::bit_cast<std::uint16_t>(bytes);
+}
 
 struct ImpostorInstance {
     glm::mat4 model;

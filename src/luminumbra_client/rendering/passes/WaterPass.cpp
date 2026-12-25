@@ -207,7 +207,12 @@ WaterDrawStats WaterPass::execute(const RenderContext& ctx,
         draw_shader->setFloat("u_time", ctx.time_seconds);
         draw_shader->setVec3("u_sun_direction", ctx.sun.direction);
         draw_shader->setVec3("u_sun_color", ctx.sun.color);
-        draw_shader->setVec3("u_sky_color", approximate_sky_reflection_color(ctx.sun.intensity));
+        const glm::vec3 incident =
+            incident_light(ctx.sun.color, ctx.sun.direction, ctx.sky_ambient_color);
+        draw_shader->setVec3("u_incident_light", incident);
+        draw_shader->setVec3(
+            "u_sky_color",
+            approximate_sky_reflection_color(ctx.sun.intensity, incident, ctx.sky_ambient_color));
         draw_shader->setVec3("u_shallow_color", glm::vec3(0.3, 0.8, 0.7));
         draw_shader->setVec3("u_deep_color", glm::vec3(0.02, 0.18, 0.34));
         draw_shader->setFloat("u_water_depth_scaler", 0.2f);
@@ -319,7 +324,7 @@ WaterDrawStats WaterPass::execute(const RenderContext& ctx,
         .caustics = caustics,
         .motion = motion,
         .capture_visibility = capture_visibility_requested && !ctx.frozen_replay &&
-                              (ctx.fullscreen.scene.target || ctx.lit_scene_depth) &&
+                              ctx.fullscreen.scene.depth &&
                               WaterVisibilityMask::valid_extent(ctx.internal_w(), ctx.internal_h()),
     });
     m_visibility_mask = std::move(result.visibility);

@@ -26,7 +26,7 @@
 
 #include "entt/entt.hpp"
 
-#include "../ai/CreatureTickAdmission.h"
+#include "../ai/TickAdmission.h"
 #include "../components/CoreComponents.h"
 #include "../components/FieldEmitterComponents.h"
 #include "../fields/EnergyFieldState.h"
@@ -110,7 +110,7 @@ inline FieldEmitterGatherStats
 GatherFieldEmitterDeposits(entt::registry& registry,
                            luminumbra::fields::EnergyFieldState& field,
                            bool clip_to_world = false,
-                           const luminumbra::ai::CreatureTickAdmission* admission = nullptr,
+                           const luminumbra::ai::TickAdmission* admission = nullptr,
                            FieldEmitterSourceOrder source_order = FieldEmitterSourceOrder::Legacy) {
     using Luminumbra::Components::FieldEmitterComponent;
     using Luminumbra::Components::TransformComponent;
@@ -202,7 +202,7 @@ inline bool AppendRegionalEmitterFootprint(
     int channels,
     const luminumbra::fields::EnergyFieldState::RegionRecords& records,
     bool clip_to_owners,
-    const luminumbra::ai::CreatureTickAdmission* admission = nullptr,
+    const luminumbra::ai::TickAdmission* admission = nullptr,
     const Components::SimulationIdentityComponent* identity = nullptr) {
     if (admission && !admission->Allows(entity)) {
         return true;
@@ -253,7 +253,7 @@ inline RegionalEmitterGatherStats GatherRegionalFieldEmitterDeposits(
     const luminumbra::fields::EnergyFieldState::RegionRecords& records,
     bool clip_to_owners = false,
     std::size_t available_slots = luminumbra::fields::EnergyFieldState::kMaxRegionalDeposits,
-    const luminumbra::ai::CreatureTickAdmission* admission = nullptr,
+    const luminumbra::ai::TickAdmission* admission = nullptr,
     FieldEmitterSourceOrder source_order = FieldEmitterSourceOrder::Legacy) {
     using luminumbra::fields::EnergyFieldState;
     RegionalEmitterGatherStats stats;

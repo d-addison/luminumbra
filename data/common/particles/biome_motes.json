@@ -1,0 +1,13 @@
+{
+  "schema": "luminumbra.biome_motes.v1",
+  "biomes": {
+    "plains": "biome_pollen.json",
+    "highlands": "biome_pollen.json",
+    "woodland": "biome_pollen.json",
+    "wetland": "biome_pollen.json",
+    "desert": "biome_dust.json",
+    "badlands": "biome_dust.json",
+    "alpine": "biome_frost.json",
+    "tundra": "biome_frost.json"
+  }
+}

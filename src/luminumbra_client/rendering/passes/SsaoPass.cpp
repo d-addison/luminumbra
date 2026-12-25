@@ -105,8 +105,9 @@ void SsaoPass::init_ssao(RenderResourceRegistry& registry, u32 width, u32 height
                                          Rhi::ColorUse::Sampled);
     if (!Rhi::upload_color(registry, "ssao_noise", noise, ssaoNoise))
         throw std::runtime_error("SSAO noise upload failed");
-    m_noise = noise;
-    Rhi::publish_occlusion(registry, m_ssao);
+    m_ssao.noise = noise;
+    m_ssao.owner = &registry;
+    m_ssao.targets = Rhi::occlusion_targets(registry);
 }
 
 void SsaoPass::destroy_ssao(RenderResourceRegistry& registry) {
@@ -117,15 +118,10 @@ void SsaoPass::destroy_ssao(RenderResourceRegistry& registry) {
     registry.destroy_owned("ssao_raw");
     registry.destroy_owned("ssao_blur");
     registry.destroy_owned("ssao_half");
-    m_ssao.fbo = 0;
-    m_ssao.blurFBO = 0;
-    m_ssao.halfFBO = 0;
-    m_ssao.ssaoColorBuffer = 0;
-    m_ssao.ssaoColorBufferBlur = 0;
-    m_ssao.halfTex = 0;
-    m_noise = {};
     registry.destroy_owned("ssao_noise");
-    m_ssao.noiseTexture = 0;
+    m_ssao.owner = nullptr;
+    m_ssao.targets = {};
+    m_ssao.noise = {};
     m_registry = nullptr;
     m_ssao.halfW = 0;
     m_ssao.halfH = 0;
@@ -144,13 +140,13 @@ void SsaoPass::execute_ssao(const RenderContext& ctx) {
     const bool use_gtao = quality > 0 && m_ssao.gtaoShader && m_ssao.gtaoShader->IsValid();
     if (!use_gtao && (!m_ssao.ssaoShader || !m_ssao.ssaoShader->IsValid()))
         return;
+    if (!m_registry || ctx.registry != m_registry || !ctx.camera)
+        return;
     const Camera& camera = *ctx.camera;
     // quality 3 = half-res GTAO: render into the 1/2-per-axis FBO (1/4 the fragments),
     // then execute_blur does the depth-aware upsample to full res.
-    const bool halfres = (quality == 3) && m_ssao.halfFBO != 0 && m_ssao.upsampleShader &&
+    const bool halfres = (quality == 3) && ctx.occlusion.half_target && m_ssao.upsampleShader &&
                          m_ssao.upsampleShader->IsValid();
-    if (!m_registry)
-        return;
     const auto inputs = Rhi::draw_inputs(ctx, *m_registry);
     const glm::mat4 projection =
         ctx.far_world_ladder
@@ -169,7 +165,7 @@ void SsaoPass::execute_ssao(const RenderContext& ctx) {
         {"gPosition", inputs.position},
         {"gDepth", depth, Rhi::ViewDimension::Image2D, false, use_gtao ? 2 : 3},
         {"gNormalMaterial", inputs.normal, Rhi::ViewDimension::Image2D, false, 1},
-        {"u_noiseTexture", m_noise, Rhi::ViewDimension::Image2D, false, 2}};
+        {"u_noiseTexture", m_ssao.noise, Rhi::ViewDimension::Image2D, false, 2}};
     const auto& kernel = m_ssao.kernel;
     const int fast_filter = PerformanceLevers().Enabled(PerfLever::SsaoFastFilter) ? 1 : 0;
     const Rhi::Parameter parameters[] = {
@@ -193,7 +189,7 @@ void SsaoPass::execute_ssao(const RenderContext& ctx) {
     (void)Rhi::current_device().graphics().draw_fullscreen(
         {.program = shader->handle(),
          .resources = *m_registry,
-         .target = m_registry->fbo(halfres ? "ssao_half_fbo" : "ssao_fbo"),
+         .target = halfres ? ctx.occlusion.half_target : ctx.occlusion.raw_target,
          .width = halfres ? m_ssao.halfW : full.width,
          .height = halfres ? m_ssao.halfH : full.height,
          .geometry = quad,
@@ -206,15 +202,14 @@ void SsaoPass::execute_ssao(const RenderContext& ctx) {
 
 void SsaoPass::execute_blur(const RenderContext& ctx) {
     LUMIN_PROFILE_ZONE_N("GL SsaoPass.execute_blur");
-    const bool upsample = ctx.ssao_quality == 3 && m_ssao.halfFBO && m_ssao.upsampleShader &&
-                          m_ssao.upsampleShader->IsValid();
+    const bool upsample = ctx.ssao_quality == 3 && ctx.occlusion.half_target &&
+                          m_ssao.upsampleShader && m_ssao.upsampleShader->IsValid();
     const auto& shader = upsample ? m_ssao.upsampleShader : m_ssao.blurShader;
-    if (!m_registry || !shader || !shader->IsValid())
+    if (!m_registry || ctx.registry != m_registry || !shader || !shader->IsValid())
         return;
     const auto inputs = Rhi::draw_inputs(ctx, *m_registry);
     const Rhi::SampledTexture textures[] = {
-        {upsample ? "u_aoHalf" : "u_ssaoInput",
-         m_registry->texture(upsample ? "ssao_half" : "ssao_raw")},
+        {upsample ? "u_aoHalf" : "u_ssaoInput", upsample ? ctx.occlusion.half : ctx.occlusion.raw},
         {"gPosition", inputs.position},
         {"gDepth", inputs.shared.sampled_depth}};
     // u_fastFilter leads so the box blur (1 parameter) and the upsample (all 4) share it.
@@ -227,7 +222,7 @@ void SsaoPass::execute_blur(const RenderContext& ctx) {
     (void)Rhi::current_device().graphics().draw_fullscreen(
         {.program = shader->handle(),
          .resources = *m_registry,
-         .target = m_registry->fbo("ssao_blur_fbo"),
+         .target = ctx.occlusion.blur_target,
          .width = ctx.internal_w(),
          .height = ctx.internal_h(),
          .geometry = inputs.shared.quad,

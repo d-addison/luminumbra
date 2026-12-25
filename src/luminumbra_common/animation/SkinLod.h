@@ -16,11 +16,17 @@ inline constexpr auto kSkinRoles = std::to_array<std::string_view>(
 inline constexpr auto kSkinBoneCaps = std::to_array<uint32_t>({128, 96, 64, 32, 24});
 inline constexpr auto kSkinInfluences = std::to_array<size_t>({4, 4, 2, 1, 1});
 
+// The most triangles a skin of this role may draw at full detail.
+constexpr uint32_t SkinTriangleCap(std::string_view role) {
+    const auto found = std::find(kSkinRoles.begin(), kSkinRoles.end(), role);
+    return found - kSkinRoles.begin() < 4 ? 50000 : 35000;
+}
+
 inline bool ValidSkinChain(uint32_t role, std::span<const uint32_t> triangles) {
     if (role >= kSkinRoles.size() || triangles.size() < 4 || triangles.size() > 5) {
         return false;
     }
-    const uint32_t cap = role < 4 ? 50000 : 35000;
+    const uint32_t cap = SkinTriangleCap(kSkinRoles[role]);
     const uint32_t target = role < 4 ? 8000 : 5600;
     constexpr auto percent = std::to_array<uint32_t>({100, 60, 35, 20});
     for (size_t level = 0; level < percent.size(); ++level) {

@@ -31,6 +31,11 @@ inline const std::string& TreeImpostorAtlasName() {
 inline std::string TreeMeshPrefix() {
     return "trees/" + TreeImpostorAtlasName() + "/";
 }
+// The mesh keys of one named canopy. A prop under TreeMeshPrefix() shows any bound
+// canopy, chosen by its site; a prop under this prefix always shows this one.
+inline std::string CanopyVariantPrefix(const std::string& part) {
+    return "canopy/" + part + "/";
+}
 
 enum class ImpostorCoverageState {
     Unchecked,

@@ -14,7 +14,7 @@
 #include <luminumbra/core/Types.h>
 
 #include "../body/CollisionView.h"
-#include "../world/PlayerAvatar.h"
+#include "../world/CharacterOwner.h"
 #include "AmbientContinuation.h"
 
 #include <array>
@@ -189,6 +189,10 @@ public:
     body::PrepareOutcome prepare_collision_view(std::span<const body::OwnerRequest> owners,
                                                 std::span<const body::OwnerGroupSpan> groups,
                                                 std::uint64_t tick);
+    // The same sampled view for a check between ticks. It creates, moves and
+    // removes no body on any host, so an exact save keeps its BodyID sequence.
+    body::PrepareOutcome sample_collision_view(std::span<const body::OwnerRequest> owners,
+                                               std::uint64_t tick);
     // True while the lease names the live view: no edit, failed preparation,
     // reset, restore or newer generation has intervened.
     bool collision_lease_valid(const body::CollisionLease& lease) const;
@@ -274,6 +278,10 @@ public:
     // Steps every avatar character by dt: the per-avatar horizontal wish velocity
     // (gravity when airborne, ground-stick when grounded) against the world geometry.
     void update_avatars(float delta_time);
+    // Drops retired slots and renumbers the live avatars in creation order, which is also
+    // the order they step in. Element i of the result is the old index of avatar i.
+    // Reorder every roster that uses these indices. Creature handles are not affected.
+    std::vector<std::size_t> compact_avatar_characters();
     // Removal holes count as slots; reuse bounds storage by the peak live count.
     std::size_t avatar_character_slot_count() const {
         return m_avatars.size();
@@ -375,6 +383,8 @@ public:
     // cannot dangle). Null (standalone tests) keeps the legacy Y-band
     // classification byte-identical.
     void set_world_system(const SHIELD_WorldSystem* world_system);
+    // The same feet, or free ground nearby when they are inside a kit rock.
+    [[nodiscard]] glm::vec3 feet_clear_of_rocks(const glm::vec3& feet) const;
 
     struct AudioRaycastResult {
         bool hit = false;
@@ -385,6 +395,9 @@ public:
         // static_cast<int>(MaterialType) codes (core/Types.h) when a world
         // system is attached; legacy 0=stone/1=dirt/2=grass band codes otherwise.
         int material_type = 0;
+        // Unambiguous acoustic classification alongside the legacy scalar and band codes.
+        MaterialType acoustic_surface = MaterialType::Stone;
+        bool dynamic_body = false;
     };
 
     AudioRaycastResult audio_raycast(const glm::vec3& from, const glm::vec3& to) const;
@@ -477,6 +490,10 @@ private:
     // Body collision view state; engine values only, never Jolt bodies.
     struct BodyViewState;
     std::unique_ptr<BodyViewState> m_body_view;
+    body::PrepareOutcome prepare_view(std::span<const body::OwnerRequest> owners,
+                                      std::span<const body::OwnerGroupSpan> groups,
+                                      std::uint64_t tick,
+                                      bool publish_terrain);
     void invalidate_collision_view();
     bool can_admit_simulation_owner(const glm::vec3& position, bool replacing_player) const;
     std::uint32_t non_simulation_body_count() const;

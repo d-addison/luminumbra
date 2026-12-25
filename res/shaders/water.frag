@@ -13,6 +13,7 @@ uniform uvec4 u_diagnosticIds;
 in VS_OUT {
     vec3 world_pos;
     vec3 world_normal;
+    float body; // see water.vert
 } fs_in;
 
 // --- Textures ---
@@ -39,6 +40,8 @@ uniform vec3 u_deep_color;
 uniform float u_water_depth_scaler;
 uniform float u_reflection_power;
 uniform vec3 u_sky_color; // approximate sky reflection color (time-of-day driven)
+// Sun and sky light reaching the level surface, relative to clear noon (0..1).
+uniform vec3 u_incident_light = vec3(1.0);
 
 bool has_opaque_depth(float depth)
 {
@@ -171,7 +174,9 @@ void main()
     float daylight = clamp(max(sky_light, sun_height), 0.0, 1.0);
     // Never fully zero so the lake does not become a pure-black hole; a faint
     // floor keeps a hint of ambient/moon sheen on the surface.
-    float light_scale = mix(0.06, 1.0, daylight);
+    // The daylight term saturates while the sun is still low, which left the water at
+    // noon brightness after the land had darkened. The measured light bounds it.
+    vec3 light_scale = min(vec3(mix(0.06, 1.0, daylight)), u_incident_light);
 
     // --- 2. Surface Normals & Flow ---
     vec4 flow_data = texture(u_flow_map, fs_in.world_pos.xz * 0.05);
@@ -369,7 +374,9 @@ void main()
     // procedurally: a depth-bounded shoreline band, animated
     // rolling shoreward (u_time + flow), and hashed sparkle so it reads as
     // broken foam rather than a solid stripe.
-    float shoreline_band = 1.0 - smoothstep(0.02, 0.35, water_depth);
+    float shoreline_band = 1.0 - smoothstep(0.02, 0.12, water_depth);
+    // The band is the last few centimetres of depth. A wider one covers whole cells
+    // of a shelving river bank and turns them into white blobs.
     float foam_phase = water_depth * 8.0 - u_time * 1.6 + (flow_vector.x + flow_vector.y) * 4.0;
     float foam_wave = 0.5 + 0.5 * sin(foam_phase);
     // Smooth animated noise (was a blocky floor-cell hash -> hard pixel grid).
@@ -384,6 +391,9 @@ void main()
     float shore_patches = smoothstep(0.50, 0.72, foam_sparkle);
     float foam_factor = clamp(shoreline_band * shore_patches * (0.25 + 0.75 * foam_wave)
                               + flow_foam * 0.5, 0.0, 0.65);
+    // Surf needs a body of water behind it. On a film the band is wider than
+    // the puddle, so the foam would paint the whole cell white.
+    foam_factor *= fs_in.body;
     // Foam is bright wind-whipped froth lit by the sky/sun; it is NOT emissive.
     // The base colour is near-white (luminance ~0.95), so without dimming it was
     // the brightest thing in a night frame -- the self-lit cyan-white shore band
@@ -417,7 +427,8 @@ void main()
     // Refraction already includes the bed. Use straight alpha for shore
     // coverage and retain the translucent pass's 0.97 ceiling so the
     // unfiltered scene contributes only a small fraction under full cover.
-    float alpha = 0.97 * mix(smoothstep(0.0, 0.15, water_depth), 1.0, foam_factor);
+    // A film thins out to bare wet ground instead of ending at its cell edge.
+    float alpha = 0.97 * mix(smoothstep(0.0, 0.15, water_depth), 1.0, foam_factor) * fs_in.body;
     o_frag_color = vec4(final_color, alpha);
 #ifdef LUMIN_DIAG_IDS
     gDiagnosticIds = u_diagnosticIds;

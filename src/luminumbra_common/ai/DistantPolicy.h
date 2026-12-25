@@ -5,10 +5,12 @@
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <optional>
 #include <stop_token>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include <nlohmann/json_fwd.hpp>
 
@@ -17,7 +19,8 @@ struct WorldgenDependencySnapshot;
 }
 namespace Luminumbra::world {
 struct TerrainPresetLoadResult;
-}
+struct WorldgenContentRoots;
+} // namespace Luminumbra::world
 
 namespace luminumbra::ai {
 
@@ -72,6 +75,13 @@ public:
     [[nodiscard]] bool
     TryAdd(DistantPopulation& counts, std::uint16_t species, std::int32_t x, std::int32_t z) const;
 
+    // Absent keeps manual admission. An explicit empty list requests notifications only.
+    static constexpr std::uint32_t kMaxFounders = 32;
+    using FounderList = std::vector<std::uint16_t>;
+    [[nodiscard]] const std::optional<FounderList>& Founders() const {
+        return m_founders;
+    }
+
     // Three fixed-width hex digests in policy, species manifest, population order.
     [[nodiscard]] const std::string& Identity() const {
         return m_identity;
@@ -88,6 +98,14 @@ public:
                       bool active_regions,
                       std::shared_ptr<const DistantPolicy>& policy,
                       const std::stop_token& stop = {});
+    // The same, for a game that keeps its content in other folders.
+    static Luminumbra::world::TerrainPresetLoadResult
+    LoadSessionPreset(const nlohmann::json& source,
+                      const std::filesystem::path& data_root,
+                      bool active_regions,
+                      std::shared_ptr<const DistantPolicy>& policy,
+                      const std::stop_token& stop,
+                      const Luminumbra::world::WorldgenContentRoots& roots);
 
 private:
     struct Entry {
@@ -97,12 +115,15 @@ private:
     // The game adapter supplies only the identities from the captured table.
     static std::map<std::string, std::uint16_t>
     SpeciesIndex(const Luminumbra::World::WorldgenDependencySnapshot& inventory);
+    // species_root is the logical folder of the species rows in the inventory manifest.
     static DistantPolicy Resolve(const nlohmann::json* document,
-                                 const Luminumbra::World::WorldgenDependencySnapshot& inventory);
+                                 const Luminumbra::World::WorldgenDependencySnapshot& inventory,
+                                 const std::string& species_root = "common/creatures/species");
     [[nodiscard]] nlohmann::json Document() const;
     std::map<std::uint16_t, Entry> m_entries;
     std::map<std::uint16_t, std::pair<std::string, DistantPlantRules>> m_plants;
     PopulationLimits m_limits{};
+    std::optional<FounderList> m_founders;
     std::string m_identity;
     bool m_authored = false;
 };

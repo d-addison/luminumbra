@@ -341,9 +341,16 @@ RuntimePathOptions ParseRuntimePathOptions(int argc, char* argv[]) {
         argc, argv, surface_radius, collision_radius, benchmark_stream_radius);
     RuntimePathOptions options;
     options.diagnostics = diagnostics;
-    for (const char* flag : {"--runtime-root", "--save-root"}) {
-        std::filesystem::path& path =
-            std::string(flag) == "--runtime-root" ? options.runtime_root : options.save_root;
+    struct FolderOption {
+        const char* flag;
+        std::filesystem::path& path;
+        bool absolute;
+    };
+    // --packages takes the same values as the server's.
+    for (const auto& [flag, path, absolute] :
+         {FolderOption{"--runtime-root", options.runtime_root, true},
+          FolderOption{"--save-root", options.save_root, true},
+          FolderOption{"--packages", options.packages, false}}) {
         bool seen = false;
         const std::string prefix = std::string(flag) + "=";
         for (int i = 1; i < argc; ++i) {
@@ -361,8 +368,9 @@ RuntimePathOptions ParseRuntimePathOptions(int argc, char* argv[]) {
                 value = argument.substr(prefix.size());
             }
             path = std::filesystem::path(value);
-            if (path.empty() || !Filesystem::IsAbsolutePath(path))
-                throw std::invalid_argument(std::string(flag) + " requires an absolute directory");
+            if (path.empty() || (absolute && !Filesystem::IsAbsolutePath(path)))
+                throw std::invalid_argument(std::string(flag) + " requires " +
+                                            (absolute ? "an absolute directory" : "a directory"));
         }
     }
     if (!options.save_root.empty()) {
@@ -447,6 +455,7 @@ ParseRuntimeScenarioConfig(int argc, char* argv[], const std::filesystem::path& 
     // sane max so a typo can't spawn thousands of rigs.
     config.avatars = std::clamp(GetCommandLineIntOption(argc, argv, "--avatars", 0), 0, 32);
     config.replicated = HasCommandLineFlag(argc, argv, "--replicated");
+    config.body_views = HasCommandLineFlag(argc, argv, "--body-views");
     config.wildlife = HasCommandLineFlag(argc, argv, "--wildlife");
     if (config.wildlife && config.avatars < 2)
         config.avatars = 2; // animal + human

@@ -5,6 +5,7 @@
 #include <luminumbra/modules/ConfigRegistry.h>
 #include <luminumbra/modules/ModuleRegistry.h>
 #include <luminumbra/modules/PhaseScheduler.h>
+#include <luminumbra/rendering/LightAndEffectSubmissionQueue.h>
 
 #include <cstdint>
 #include <cstring>
@@ -119,6 +120,12 @@ int main() {
         "consumer", {"consumer.service"}, {}, nullptr, nullptr, nullptr};
     const Luminumbra::PhaseTask task{"consumer.task", "Startup", {}};
     const Luminumbra::ExecutionTrace trace;
+    Luminumbra::Rendering::LightAndEffectSubmissionQueue lights;
+    const auto submit = lights.for_mod(9);
+    if (submit({}) != Luminumbra::Rendering::RejectionReason::None ||
+        lights.accepted().size() != 1 || lights.accepted().front().mod_id != 9) {
+        return 1;
+    }
     return luminumbra_sdk_abi_valid() != 0 && module.provides.size() == 1 &&
                    task.phase == "Startup" && trace.hash() == 14695981039346656037ULL &&
                    FeatureHelperWorks()

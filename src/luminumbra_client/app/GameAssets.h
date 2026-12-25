@@ -1,5 +1,7 @@
 #pragma once
 
+#include "InstalledPack.h"
+
 #include <filesystem>
 #include <string>
 
@@ -17,7 +19,7 @@ std::filesystem::path FoliageDirectory(const std::filesystem::path& root);
 // Empty when the pinned plant profiles are in use.
 std::string FoliageFallbackWarning(const std::filesystem::path& root);
 
-// Streaming SHA-256 used to verify the acquisition manifest's exact file identities.
-std::string AssetFileSha256(const std::filesystem::path& path);
+using Content::AssetFileSha256;
+using Content::InstalledKitPacks;
 
 } // namespace Luminumbra::Client::App

@@ -44,8 +44,8 @@ def make_bundles(commit=COMMIT):
         "commit": commit,
         "binary_sha256": str(index) * 64,
         "hash_revision": 1,
-        "historical": scenario(20, GOLDEN, GOLDEN),
-        "shipping": dict(scenario(25, "b" * 16, "c" * 16), schedule_sha256="d" * 64),
+        "historical": scenario(21, GOLDEN, GOLDEN),
+        "shipping": dict(scenario(26, "b" * 16, "c" * 16), schedule_sha256="d" * 64),
     } for index, lane in enumerate(LANES, 1)]
 
 
@@ -234,7 +234,7 @@ class CaptureTests(unittest.TestCase):
         from native_regions import build_lrec
 
         version = "1.0.0-rc.1+aaaaaaaaaaaa"
-        identity = {"version": version, "git_sha": COMMIT[:12], "authority_rules_revision": 25}
+        identity = {"version": version, "git_sha": COMMIT[:12], "authority_rules_revision": 26}
         start = "1" * 16
         calls = []
 
@@ -248,7 +248,7 @@ class CaptureTests(unittest.TestCase):
             world = GOLDEN if historical else "c" * 16
             if "--record" in command:
                 calls.append("record")
-                revision = 20 if historical else 25
+                revision = 21 if historical else 26
                 raw = bytearray(build_lrec(
                     revision=revision if failure != "boot" else 19, preset="default", seed=seed,
                     engine_version=version, start_hash=start, identity="d" * 16))
@@ -323,7 +323,7 @@ class CaptureTests(unittest.TestCase):
                 else:
                     captured = gate.capture(Path(__file__), LANES[0], COMMIT)
                     self.assertEqual(captured["historical"]["end_world_hash"], GOLDEN)
-                    self.assertEqual(captured["shipping"]["authority_rules_revision"], 25)
+                    self.assertEqual(captured["shipping"]["authority_rules_revision"], 26)
                     self.assertEqual(calls, ["record", "replay", "--smoke",
                                              "record", "replay", "--smoke-moving"])
 

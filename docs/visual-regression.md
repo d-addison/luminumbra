@@ -353,8 +353,8 @@ CLI frame-scan, SceneSurvey and timelapse captures write
 `<capture-stem>.manifest.json` beside the capture. Scene-config still captures use
 the same protocol. A survey or frame-scan image and its scan JSON share a stem
 and one manifest; completion covers both required outputs. Existing image, scan,
-health and survey-index formats are unchanged. Interactive photo sidecars retain
-their separate format.
+health and survey-index formats are unchanged. A player screenshot is a
+plain image without a manifest.
 
 The manifest is published with `status: "incomplete"` before readback, then
 atomically replaced with `complete` or `failed` after required payload writers

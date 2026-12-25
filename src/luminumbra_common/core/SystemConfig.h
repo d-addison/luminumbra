@@ -23,6 +23,7 @@
 #include <string_view>
 
 #include <glm/glm.hpp>
+#include <nlohmann/json_fwd.hpp>
 
 #include "ConfigRegistry.h"
 #include "DeveloperBindingSetting.h"
@@ -70,7 +71,7 @@ struct DeveloperSettings {
 struct UserSettings {
     DeveloperSettings developer;
     // video
-    std::string resolution;                 // "" = native/default; else "WxH"
+    std::string resolution;                 // "" = 1280x720; else windowed "WxH"
     std::string window_mode = "borderless"; // windowed | borderless | fullscreen
     bool vsync = true;                      // Saved user choices override this default.
     bool lod_crossfade_all = false;
@@ -134,13 +135,17 @@ struct SimulationIdentityValues {
     // Revision 24 (20 without active regions) adds SDF cave floor, wall and
     // roof contacts. Both hosts simulate these contacts, including after edits.
     // Revision 25 binds destructible props, rubble and terrain carves to authority.
-    static constexpr std::uint32_t kAuthorityRulesRevision = 25;
+    // Revision 26 (21 without active regions) moves player characters from the
+    // legacy physics players to the shared body controller, on client and server.
+    static constexpr std::uint32_t kAuthorityRulesRevision = 26;
     // Every revision 18, 19, 21 and 23 rule is gated on active regions; sessions without
     // them advance and hash exactly as under revision 17, except that revision 18
     // adds indexed plant persistence in both region modes. Revision 22 water
     // activity applies in both region modes and advances this profile to 19;
-    // revision 24 cave contacts apply in both modes and advance it to 20.
-    static constexpr std::uint32_t kNonRegionalAuthorityRulesRevision = 20;
+    // revision 24 cave contacts apply in both modes and advance it to 20;
+    // flooring water source cells, a path only this profile runs, and the revision 26
+    // player bodies, which apply in both modes, advance it to 21 together.
+    static constexpr std::uint32_t kNonRegionalAuthorityRulesRevision = 21;
     // Frozen first revision whose checked capture binds the water scheduling envelope.
     static constexpr std::uint32_t kWaterScheduleEnvelopeAuthorityRulesRevision = 13;
     // Historical issue #136/#138 activation revision; applies only with active regions.
@@ -204,6 +209,13 @@ public:
     [[nodiscard]] static bool
     TryLoadFromFile(const std::filesystem::path& path, SystemConfig& config, std::string& error);
 
+    // The game's own layer, between the engine defaults and the player's settings. The file
+    // has the systems.json shape, limited to "sim" and "render", and changes only what it
+    // names. Unknown names, wrong types and unreadable files are refused with this config
+    // unchanged; names starting with "_" are comments. Changed sim values take part in the config
+    // hash like any other value.
+    [[nodiscard]] bool ApplyGamePackage(const std::filesystem::path& path, std::string& error);
+
     // Replace all sim/render flags and tuning, including resetting omitted params to fallback.
     // Keep this config's player settings and load report together, so systems overrides/reloads
     // cannot clear Recovery protection or first-launch detection state. Ignores source user.*.
@@ -264,6 +276,8 @@ public:
     [[nodiscard]] static std::filesystem::path DefaultUserSaveRoot();
 
 private:
+    void ApplySystems(const nlohmann::json& data);
+
     static constexpr std::size_t kParamCount = static_cast<std::size_t>(SysParam::Count);
 
     static_assert(static_cast<unsigned>(SysKey::Count) < 32);

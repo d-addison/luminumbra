@@ -41,10 +41,10 @@ class DependencyIncludesTests(unittest.TestCase):
         dependencies = ("EnTT", "Jolt", "nlohmann_json", "Luau.VM", "Luau.Compiler",
                         "spdlog", "lz4_static", "glm", "FastNoise")
         aliases = {"EnTT": "entt", "lz4_static": "lz4"}
-        links = re.search(r"target_link_libraries\(luminumbra_common PUBLIC(.*?)\)", common, re.S)
+        links = re.search(r"target_link_libraries\(luminumbra_engine PUBLIC(.*?)\)", common, re.S)
         self.assertIsNotNone(links)
         self.assertEqual(links[1].split(),
-                         ["luminumbra_profiler"] + [aliases.get(name, name) for name in dependencies])
+                         ["luminumbra_profiler", "luminumbra_discovery"] + [aliases.get(name, name) for name in dependencies])
         # Fetched tool/client dependencies must follow the same export policy.
         # In particular meshoptimizer is declared by MakeAvailable before this
         # loop; testing only common-library links would miss its headers.
@@ -105,14 +105,14 @@ class DependencyIncludesTests(unittest.TestCase):
                 self.assertNotIn(path, system_paths)
 
     def test_common_and_client_vendor_roots_are_system_includes(self):
-        for path, target in (("src/luminumbra_common/CMakeLists.txt", "luminumbra_common"),
-                             ("src/CMakeLists.txt", "luminumbra_client")):
+        for path, target in (("src/luminumbra_common/CMakeLists.txt", "luminumbra_engine"),
+                             ("src/CMakeLists.txt", "luminumbra_client_engine")):
             with self.subTest(target=target):
                 source = (ROOT / path).read_text(encoding="utf-8")
                 source = re.sub(r"#[^\n]*", "", source)
                 blocks = re.findall(r"target_include_directories\(" + target + r"\s+(.*?)\)",
                                     source, re.S)
-                vendor = '"${CMAKE_SOURCE_DIR}/vendor"' if target == "luminumbra_common" else "${CMAKE_SOURCE_DIR}/vendor"
+                vendor = '"${CMAKE_SOURCE_DIR}/vendor"' if target == "luminumbra_engine" else "${CMAKE_SOURCE_DIR}/vendor"
                 self.assertTrue(any(block.startswith("SYSTEM PUBLIC") and vendor in block.split()
                                     for block in blocks))
                 self.assertFalse(any(not block.startswith("SYSTEM") and vendor in block.split()
@@ -911,7 +911,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
     def test_pilot_reflection_compile_database_without_optional_slangc(self):
         cmake = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
         declaration = cmake[cmake.index("find_program(LUMINUMBRA_SLANGC "):
-                            cmake.index("# the LUMIN_RHI backend-selector parse gate.")]
+                            cmake.index("# Backend parsing and injected startup run without a graphics library or display.")]
         registration = re.search(
             r"if\(LUMINUMBRA_PILOT_SHADER_TEST_AVAILABLE\).*?endif\(\)", cmake, re.S)
         self.assertIsNotNone(registration)
@@ -1796,9 +1796,8 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         self.assertIsNotNone(routed)
         targets = routed[1].split()
         self.assertIn("asset_processor", targets)
-        self.assertNotIn("luminumbra_client", targets)
-        self.assertNotIn("luminumbra_client_qa", targets)
-        for target in ("luminumbra_client", "luminumbra_client_qa"):
+        for target in ("luminumbra_client", "luminumbra_client_engine", "luminumbra_client_qa"):
+            self.assertNotIn(target, targets)
             self.assertIn(f"luminumbra_enable_coverage({target})", cmake)
             for script in ("CMakeLists.txt", "src/CMakeLists.txt"):
                 self.assertNotRegex((ROOT / script).read_text(encoding="utf-8"),

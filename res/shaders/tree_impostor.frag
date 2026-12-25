@@ -1,4 +1,5 @@
 #version 450 core
+#include "leaf_light.glsl"
 #include "lod_fade.glsl"
 #include "specular_aa.glsl"
 #include "surface_weather.glsl"
@@ -26,6 +27,9 @@ uniform mat4 u_view;
 
 uniform sampler2D u_albedo;   // impostor albedo atlas (linear; alpha = silhouette mask)
 uniform sampler2D u_normal;   // octahedral object normal (RG), roughness (B), AO (A)
+// Trees whose leaves pass light: B holds the share, and roughness is a mean per material.
+uniform vec4 u_farLeafLight = vec4(1.0, 1.0, 1.0, 0.0); // tint, on
+uniform vec2 u_farRoughness = vec2(1.0);               // leaves, bark
 uniform float u_grid;         // tiles per axis
 uniform float u_materialId;   // tree material id (0..1, == id/255), for gNormalMaterial.a
 
@@ -92,13 +96,17 @@ void main() {
         meanN += octaDecode(encoded) * weight;
         covered += weight;
     }
+    float share = u_farLeafLight.a > 0.0 ? normalSample.b : 0.0;
+    float baseRoughness = u_farLeafLight.a > 0.0
+        ? (share >= 0.5 / 31.0 ? u_farRoughness.x : u_farRoughness.y) : normalSample.b;
     // No screen derivatives here: neighbours past the cutout have no normal.
     float roughness =
-        filteredRoughness(normalSample.b, vec3(0.0), length(meanN) / covered, true);
+        filteredRoughness(baseRoughness, vec3(0.0), length(meanN) / covered, true);
     vec3 viewN = normalize(mat3(u_view) * worldN);
 
     gPosition = vViewPos;
     gNormalMaterial = vec4(encode_octahedral(viewN) * 0.5 + 0.5, 0.0, u_materialId);
+    writeLeafLight(u_farLeafLight.rgb, share, gNormalMaterial, gAuthoredSurface);
     gAlbedoRoughness = vec4((alb.rgb / alb.a) * vTint, roughness);
     gMetallicAO = vec2(0.0, normalSample.a);
     applySurfaceWeather(gAlbedoRoughness, transpose(mat3(u_view)) * (vViewPos - u_view[3].xyz),

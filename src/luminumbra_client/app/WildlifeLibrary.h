@@ -1,0 +1,131 @@
+#pragma once
+
+// Which model each animal species is drawn with, read from kWildlifeTablePath.
+// tools/release/validate_package.py reads the same table and refuses a package
+// that lacks a file or a species, so a new model is only data.
+
+#include "../../../include/luminumbra/core/Types.h"
+#include "app/GaitRig.h"
+#include "rendering/kit/CreatureCoat.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace Luminumbra::Client {
+
+inline constexpr const char* kWildlifeTablePath = "data/common/creatures/presentation.json";
+
+// Paths are relative to the runtime root.
+struct WildlifeModel {
+    std::string id;
+    std::string mesh;
+    std::string idle_clip;
+    std::string walk_clip;
+    std::string albedo;
+    std::string normal;
+    std::string gait; // when the feet land in the walk clip, per species
+};
+
+// Reshapes one joint, and what hangs from it, on top of every clip.
+struct JointProportion {
+    std::string joint;
+    Vec3 scale{1.0f};
+    Vec3 offset{0.0f}; // metres in the parent joint's space
+};
+
+struct WildlifeSpecies {
+    std::string id;
+    std::size_t model = 0; // index into WildlifeTable::models
+    Vec3 scale{1.0f};
+    Vec3 tint{1.0f};         // linear RGB, multiplies the albedo texture
+    float gait_speed = 1.0f; // ground speed in m/s at which the walk clip's feet do not slide
+    Rendering::SurfaceStateModel::CreatureCoat coat; // "fur", "feathers" or "none"
+    std::vector<JointProportion> joints;
+};
+
+struct WildlifeTable {
+    std::vector<WildlifeModel> models;
+    std::vector<WildlifeSpecies> species;
+};
+
+// The coat `species` has in `root`'s table. Bare skin without a valid entry.
+Rendering::SurfaceStateModel::CreatureCoat WildlifeCoat(const std::filesystem::path& root,
+                                                        std::string_view species);
+
+// False, with every problem named in `errors`, unless the whole table is valid.
+bool ParseWildlifeTable(std::string_view text,
+                        WildlifeTable& table,
+                        std::vector<std::string>& errors);
+bool ReadWildlifeTable(const std::filesystem::path& root,
+                       WildlifeTable& table,
+                       std::vector<std::string>& errors);
+
+// A foot whose landing makes a sound.
+struct WildlifeFoot {
+    std::string sound;         // an audio event, or kSurfaceSound
+    std::vector<float> events; // phases of the walk clip, in [0, 1)
+    Vec3 rest{0.0f};           // where it lands, in the drawn animal's own space
+};
+// The foot sounds like the material it steps on.
+inline constexpr std::string_view kSurfaceSound = "surface";
+
+// One species ready to draw.
+struct WildlifeLook {
+    const GaitRig* rig = nullptr;
+    std::string mesh;
+    std::int32_t texture_set = 0; // the model's index in the table
+    Vec3 scale{1.0f};
+    Vec3 tint{1.0f};
+    float gait_speed = 1.0f;
+    Rendering::SurfaceStateModel::CreatureCoat coat;
+    // Bounds of the reshaped bind pose before `scale`, for lying on its side.
+    float centre_height = 0.0f;
+    float half_width = 0.0f;
+    std::vector<luminumbra::animation::JointPose> proportions; // one per joint, or empty
+    std::vector<WildlifeFoot> feet;                            // empty for a flyer
+};
+
+// Reshapes a sampled pose to the species' build.
+void ApplyProportions(const WildlifeLook& look, luminumbra::animation::Pose& pose);
+
+// A species the game registers, as far as drawing it is concerned.
+struct WildlifeKind {
+    std::uint16_t species_id = 0;
+    std::string name;
+    Vec3 base_color{1.0f};
+};
+
+// Animals keep pointers into the library, so it cannot be copied and must outlive them.
+class WildlifeLibrary {
+public:
+    WildlifeLibrary() = default;
+    WildlifeLibrary(const WildlifeLibrary&) = delete;
+    WildlifeLibrary& operator=(const WildlifeLibrary&) = delete;
+    WildlifeLibrary(WildlifeLibrary&&) = default;
+    WildlifeLibrary& operator=(WildlifeLibrary&&) = default;
+
+    // Builds a look for every kind. A species without a table entry is
+    // reported and drawn as the first model in its base colour. False, leaving the
+    // library empty, when the table or any model cannot be used. A gait file that
+    // cannot be used is reported and only silences the feet.
+    bool Load(const std::filesystem::path& root,
+              std::span<const WildlifeKind> kinds,
+              std::vector<std::string>& errors);
+
+    bool empty() const {
+        return m_looks.empty();
+    }
+    const WildlifeLook* Find(std::uint16_t species_id) const;
+
+private:
+    std::vector<GaitRig> m_rigs;
+    std::unordered_map<std::uint16_t, WildlifeLook> m_looks;
+};
+
+} // namespace Luminumbra::Client

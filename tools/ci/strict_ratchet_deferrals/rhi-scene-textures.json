@@ -1,0 +1,5 @@
+{
+  "schema": 1,
+  "full_tree_inputs": "540520fbfd74da20f92bce2dfeca0417425eeaed09d176a56884ae2faa3cb976",
+  "reason": "The client and test manifests select all compilation units. The integration queue covers diagnostics for scene texture storage, its pipeline callers and the GL fixtures."
+}

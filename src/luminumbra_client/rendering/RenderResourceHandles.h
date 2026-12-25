@@ -57,6 +57,11 @@ struct TransparencyMasks {
     }
 };
 
+struct OcclusionTargets {
+    TargetHandle raw_target, blur_target, half_target;
+    TextureHandle raw, blur, half;
+};
+
 struct LitScene {
     TargetHandle target;
     TextureHandle color;
@@ -70,6 +75,63 @@ struct FullscreenInputs {
     LitScene scene;
     TextureHandle sampled_depth;
     GeometryHandle quad;
+};
+
+// Storage determines both the logical footprint and the backend upload layout.
+enum class StorageFormat : u8 {
+    Unknown,
+    R8Unorm,
+    RG8Unorm,
+    RGB8Unorm,
+    RGBA8Unorm,
+    RGB8Srgb,
+    RGBA8Srgb,
+    RGB10A2Unorm,
+    R16F,
+    RG16F,
+    RGB16F,
+    RGBA16F,
+    R32F,
+    RG32F,
+    RGB32F,
+    RGBA32F,
+    Depth24,
+    Depth32F,
+    Depth24Stencil8,
+    BC7Unorm
+};
+
+enum class SamplerFilter : u8 {
+    Default,
+    Nearest,
+    Linear,
+    LinearMipmapLinear
+};
+
+enum class SamplerWrap : u8 {
+    Default,
+    Repeat,
+    MirroredRepeat,
+    ClampToEdge,
+    ClampToBorder
+};
+
+enum class SamplerCompare : u8 {
+    Disabled,
+    LessEqual
+};
+
+enum class AttachmentAspect : u8 {
+    Color0,
+    Color1,
+    Color2,
+    Color3,
+    Color4,
+    Color5,
+    Color6,
+    Color7,
+    Depth,
+    DepthStencil
 };
 
 enum class ViewDimension {

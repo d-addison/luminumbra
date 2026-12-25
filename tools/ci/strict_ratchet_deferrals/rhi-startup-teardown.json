@@ -1,0 +1,5 @@
+{
+  "schema": 1,
+  "full_tree_inputs": "cba0f7c606b8027c20f2fd71e12a7507771f3ec87e025854d78adcf10d07755c",
+  "reason": "Sharing the startup library between the client and the graphics-independent backend tests changes the CMake manifests and selects the full compiler matrix. The integration queue covers the changed translation units."
+}

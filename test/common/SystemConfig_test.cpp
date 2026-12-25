@@ -17,6 +17,7 @@
 #include <limits>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 
@@ -114,6 +115,117 @@ TEST_F(RuntimeSystemConfig, OverlayReplacementFailurePreservesBytesAndRetryOverw
     config.user().fov = 110.0f;
     ASSERT_TRUE(config.SaveUserOverlay(path));
     EXPECT_FLOAT_EQ(SystemConfig::LoadFromFile(path).user().fov, 110.0f);
+}
+
+TEST_F(RuntimeSystemConfig, GamePackageChangesOnlyWhatItNames) {
+    Write(Runtime() / "data/common/systems.json",
+          R"({"sim":{"erosion":{"enabled":false},
+                     "plant_growth":{"enabled":true,"params":{"mutation_rate":0.25}}},
+              "user":{"video":{"fov":80}}})");
+    auto config = SystemConfig::LoadFromRuntimeRoot(Runtime());
+    const auto engine_hash = config.ComputeConfigSubHash();
+    const auto package = Directory() / "game.json";
+    std::string error = "stale";
+
+    Write(package, R"({"_comment":"nothing named","sim":{"_note":1}})");
+    ASSERT_TRUE(config.ApplyGamePackage(package, error)) << error;
+    EXPECT_TRUE(error.empty());
+    EXPECT_EQ(config.ComputeConfigSubHash(), engine_hash);
+
+    Write(package, R"({"sim":{"plant_growth":{"enabled":false}}})");
+    ASSERT_TRUE(config.ApplyGamePackage(package, error)) << error;
+    EXPECT_FALSE(config.enabled(SysKey::SimPlantGrowth));
+    EXPECT_FALSE(config.enabled(SysKey::SimErosion));
+    EXPECT_FLOAT_EQ(config.param(luminumbra::core::SysParam::PlantMutationRate, 0.0f), 0.25f);
+    EXPECT_FLOAT_EQ(config.user().fov, 80.0f);
+    EXPECT_NE(config.ComputeConfigSubHash(), engine_hash);
+}
+
+TEST_F(RuntimeSystemConfig, SessionRegistersTheGamePackageAsOneStep) {
+    const auto package = Directory() / "game.json";
+    std::string error;
+    Luminumbra::world::GameSession session;
+    const auto before = session.AppliedSystemConfig().ComputeConfigSubHash();
+    ASSERT_TRUE(session.SetGamePackage({}, error)) << error;
+    EXPECT_EQ(session.AppliedSystemConfig().ComputeConfigSubHash(), before);
+    EXPECT_EQ(session.ContentRoots(), Luminumbra::world::WorldgenContentRoots{});
+
+    const Luminumbra::world::WorldgenContentRoots roots{.structures = "mygame/buildings",
+                                                        .species = "mygame/animals"};
+    Write(package, R"({"sim":{"no_such_system":{"enabled":true}}})");
+    EXPECT_FALSE(session.SetGamePackage({.config = package, .content_roots = roots}, error));
+    EXPECT_FALSE(error.empty());
+    EXPECT_EQ(session.AppliedSystemConfig().ComputeConfigSubHash(), before);
+    EXPECT_EQ(session.ContentRoots(), Luminumbra::world::WorldgenContentRoots{});
+
+    Write(package, R"({"sim":{"plant_growth":{"params":{"mutation_rate":0.25}}}})");
+    ASSERT_TRUE(session.SetGamePackage({.config = package, .content_roots = roots}, error))
+        << error;
+    EXPECT_NE(session.AppliedSystemConfig().ComputeConfigSubHash(), before);
+    EXPECT_EQ(session.ContentRoots(), roots);
+    EXPECT_EQ(session.CaptureWorldPreparationOptions().content_roots, roots);
+}
+
+TEST_F(RuntimeSystemConfig, ComposedGameLayerReachesTheSessionAndOptOutsStayEffective) {
+    const auto game = Runtime() / "data/common/game/systems.json";
+    std::string error;
+    Luminumbra::world::GameSession engine_only;
+    ASSERT_TRUE(engine_only.RegisterComposedGame(Runtime(), nullptr, error)) << error;
+    const auto engine_identity = engine_only.SystemConfigIdentity();
+    EXPECT_EQ(engine_identity, Luminumbra::world::GameSession{}.SystemConfigIdentity());
+
+    std::filesystem::create_directories(game.parent_path());
+    Write(game, R"({"sim":{"thirst":{"params":{"seek_threshold":0.5}}}})");
+    Luminumbra::world::GameSession composed;
+    ASSERT_TRUE(composed.RegisterComposedGame(Runtime(), nullptr, error)) << error;
+    EXPECT_NE(composed.SystemConfigIdentity(), engine_identity);
+    EXPECT_FLOAT_EQ(composed.AppliedSystemConfig().param(SysParam::ThirstSeekThreshold, 0.0f),
+                    0.5f);
+
+    // An explicit configuration is complete: the game's layer does not go over it.
+    const auto defaults = SystemConfig::Defaults();
+    Luminumbra::world::GameSession explicit_config;
+    ASSERT_TRUE(explicit_config.RegisterComposedGame(Runtime(), &defaults, error)) << error;
+    EXPECT_EQ(explicit_config.SystemConfigIdentity(), engine_identity);
+
+    // Turning the system off in the engine's file still selects the compiled tuning.
+    Write(Runtime() / "data/common/systems.json", R"({"sim":{"thirst":{"enabled":false}}})");
+    Luminumbra::world::GameSession opted_out;
+    ASSERT_TRUE(opted_out.RegisterComposedGame(Runtime(), nullptr, error)) << error;
+    EXPECT_EQ(opted_out.SystemConfigIdentity(), engine_identity);
+
+    Write(game, R"({"sim":{"no_such_system":{}}})");
+    Luminumbra::world::GameSession refused;
+    EXPECT_FALSE(refused.RegisterComposedGame(Runtime(), nullptr, error));
+    EXPECT_FALSE(error.empty());
+}
+
+TEST_F(RuntimeSystemConfig, InvalidGamePackageIsRefusedWithoutChanges) {
+    auto config = SystemConfig::Defaults();
+    const auto before = config.ComputeConfigSubHash();
+    const auto package = Directory() / "game.json";
+    std::string error;
+    EXPECT_FALSE(config.ApplyGamePackage(Directory() / "absent.json", error));
+    EXPECT_FALSE(error.empty());
+    for (const char* text : {
+             "",
+             "[]",
+             R"({"user":{"video":{"fov":60}}})",
+             R"({"sim":[]})",
+             R"({"sim":{"erosion":{"enabled":false},"no_such_system":{"enabled":true}}})",
+             R"({"sim":{"erosion":{"enabled":false},"plant_growth":{"enabled":1}}})",
+             R"({"sim":{"erosion":{"enabled":false},"plant_growth":{"params":{"typo":1}}}})",
+             R"({"sim":{"erosion":{"enabled":false},
+                        "plant_growth":{"params":{"mutation_rate":"high"}}}})",
+         }) {
+        SCOPED_TRACE(text);
+        Write(package, text);
+        error.clear();
+        EXPECT_FALSE(config.ApplyGamePackage(package, error));
+        EXPECT_FALSE(error.empty());
+        EXPECT_EQ(config.ComputeConfigSubHash(), before);
+        EXPECT_TRUE(config.enabled(SysKey::SimErosion));
+    }
 }
 
 TEST_F(RuntimeSystemConfig, DefaultsAndUserOverlayComeFromRuntimeRoot) {
@@ -243,14 +355,14 @@ TEST(SystemConfig, SimulationIdentityPinsShippingDefaults) {
     // See docs/development/system-config-identity.md for the complete computation.
     EXPECT_EQ(Luminumbra::world::GameSession{}.LegacyRevision3SystemConfigIdentity(),
               "60ab3c242d54ce89");
-    EXPECT_EQ(ConfigIdentity(SystemConfig::Defaults()), "8beb22a82a91d65d");
+    EXPECT_EQ(ConfigIdentity(SystemConfig::Defaults()), "e036440a9367a6d2");
     const auto path = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path() /
                       "data/common/systems.json";
     ASSERT_TRUE(std::filesystem::exists(path));
     Luminumbra::world::GameSession legacy;
     legacy.ApplySystemConfig(SystemConfig::LoadFromFile(path));
     EXPECT_EQ(legacy.LegacyRevision3SystemConfigIdentity(), "60ab3c242d54ce89");
-    EXPECT_EQ(ConfigIdentity(SystemConfig::LoadFromFile(path)), "8beb22a82a91d65d");
+    EXPECT_EQ(ConfigIdentity(SystemConfig::LoadFromFile(path)), "e036440a9367a6d2");
     EXPECT_EQ(luminumbra::core::SimulationIdentityValues{}.ComputeIdentity(),
               ConfigIdentity(SystemConfig::Defaults()));
     // The previously admitted revision-4 shipping identity must no longer match.
@@ -263,14 +375,89 @@ TEST(SystemConfig, SimulationIdentityPinsShippingDefaults) {
     EXPECT_NE(ConfigIdentity(SystemConfig::Defaults()), "c77b015c7d1db61a");
 }
 
+// The document as it was before the game's rules moved to their own file, with the values
+// spelled out. The composed root must still resolve to exactly this configuration.
+constexpr const char* kUnsplitGameRules = R"({
+  "sim": {
+    "plant_growth": {"enabled": true, "params": {"mutation_rate": 0.05}},
+    "ecology": {"enabled": true, "params": {
+      "energy_drain_per_second": 0.006, "energy_rest_recover": 0.080,
+      "energy_sleep_recover": 0.160, "hunger_growth_per_second": 0.02,
+      "hunger_graze_sate": 0.5, "stamina_rest_recover": 0.3, "stamina_move_drain": 0.10,
+      "herd_weight": 0.8, "alignment_weight": 0.5, "catch_radius": 2.2, "catch_satiation": 0.8,
+      "flock_neighbor_radius": 12.0, "flock_separation_radius": 3.0,
+      "flock_cohesion_weight": 0.6, "flock_separation_weight": 1.4}},
+    "wildlife_foliage": {"enabled": true, "params": {
+      "graze_radius": 3.0, "graze_per_creature": 0.05, "regrow_per_tick": 0.01,
+      "feed_per_graze": 0.02}},
+    "thirst": {"enabled": true, "params": {
+      "rise_rate_per_second": 0.04, "drink_rate_per_second": 0.5, "seek_threshold": 0.3}},
+    "scavenging": {"enabled": true, "params": {
+      "hunger_threshold": 0.3, "feed_radius": 1.5, "feed_rate_per_tick": 0.05}},
+    "reproduction": {"enabled": true, "params": {
+      "maturity_ticks": 90, "cooldown_ticks": 300, "healthy_stamina": 0.5,
+      "mate_seek_radius": 45.0, "courtship_radius": 2.6, "courtship_ticks": 90,
+      "spawn_radius": 1.2}},
+    "foraging": {"enabled": true, "params": {
+      "deposit": 1.0, "trail_weight": 8.0, "goal_weight": 1.0}}
+  },
+  "render": {
+    "moonlight": {"enabled": true, "params": {"color": [0.6, 0.7, 1.0]}},
+    "circadian": {"enabled": true, "params": {"amplitude": 1.0}},
+    "creature_spawn": {"enabled": true, "params": {
+      "herd_count": 12, "predator_speed": 4.0, "prey_speed": 2.6, "initial_hunger": 0.2}},
+    "foraging_colony": {"enabled": true, "params": {"ant_count": 24, "food_amount": 1000000}},
+    "far_world_ladder": {"enabled": true, "params": {"cave_field": 0}}
+  }
+})";
+
+TEST(SystemConfig, SplitGameFileKeepsTheEffectiveConfigurationAndIdentity) {
+    const auto root = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path();
+    ASSERT_TRUE(std::filesystem::exists(root / "data/common/game/systems.json"));
+    Luminumbra::world::GameSession session;
+    std::string error;
+    ASSERT_TRUE(session.RegisterComposedGame(root, nullptr, error)) << error;
+    const auto& composed = session.AppliedSystemConfig();
+    const auto before = SystemConfig::FromJsonString(kUnsplitGameRules);
+    for (unsigned key = 0; key < static_cast<unsigned>(SysKey::Count); ++key)
+        EXPECT_EQ(composed.enabled(static_cast<SysKey>(key)),
+                  before.enabled(static_cast<SysKey>(key)))
+            << key;
+    struct Param {
+        SysParam id;
+        std::string_view name;
+        bool vector;
+    };
+#define PARAM_ROW(ENUM, OWNER, NAME, VEC, DEFAULT, X, Y, Z) Param{SysParam::ENUM, NAME, VEC},
+    constexpr auto params = std::to_array<Param>({LUMIN_CONFIG_PARAM_TABLE(PARAM_ROW)});
+#undef PARAM_ROW
+    // Two different fallbacks: a value that only one side states cannot pass by accident.
+    for (const float fallback : {-7.0f, -11.0f}) {
+        for (const auto& [param, name, vector] : params) {
+            if (!vector) {
+                EXPECT_EQ(composed.param(param, fallback), before.param(param, fallback)) << name;
+            }
+        }
+        const glm::vec3 color(fallback);
+        EXPECT_EQ(composed.param3(SysParam::MoonlightColor, color),
+                  before.param3(SysParam::MoonlightColor, color));
+    }
+    EXPECT_EQ(composed.ComputeConfigSubHash(), before.ComputeConfigSubHash());
+    Luminumbra::world::GameSession unsplit;
+    unsplit.ApplySystemConfig(before);
+    EXPECT_EQ(session.SystemConfigIdentity(), unsplit.SystemConfigIdentity());
+    EXPECT_EQ(session.SystemConfigIdentity(), "e036440a9367a6d2");
+    EXPECT_EQ(session.ContentRoots(), Luminumbra::world::WorldgenContentRoots{});
+}
+
 TEST(SystemConfig, RegionalCadenceAuthorityIdentity) {
     using Values = luminumbra::core::SimulationIdentityValues;
     namespace C = Luminumbra::Components;
     Luminumbra::world::GameSession session;
-    EXPECT_EQ(Values::kAuthorityRulesRevision, 25u);
-    EXPECT_EQ(Values::kNonRegionalAuthorityRulesRevision, 20u);
-    EXPECT_EQ(session.EffectiveIdentityValues().EffectiveAuthorityRulesRevision(), 25u);
-    EXPECT_EQ(session.SystemConfigIdentity(), "8beb22a82a91d65d");
+    EXPECT_EQ(Values::kAuthorityRulesRevision, 26u);
+    EXPECT_EQ(Values::kNonRegionalAuthorityRulesRevision, 21u);
+    EXPECT_EQ(session.EffectiveIdentityValues().EffectiveAuthorityRulesRevision(), 26u);
+    EXPECT_EQ(session.SystemConfigIdentity(), "e036440a9367a6d2");
     // Revision 18 distant creature admission and revision 19 storm drift applied only
     // with active regions.
     EXPECT_NE(session.SystemConfigIdentity(), "c77b015c7d1db61a");
@@ -279,19 +466,22 @@ TEST(SystemConfig, RegionalCadenceAuthorityIdentity) {
     EXPECT_NE(session.SystemConfigIdentity(), "150e44861315f399");
     EXPECT_NE(session.SystemConfigIdentity(), "20d5aab174fec48e");
     EXPECT_NE(session.SystemConfigIdentity(), "0a43814eb2168d0b");
+    EXPECT_NE(session.SystemConfigIdentity(), "8beb22a82a91d65d");
     EXPECT_NE(session.SystemConfigIdentity(), "bf48b15682a969bd");
     EXPECT_TRUE(session.SimulationHostIntegrationEnabled());
     session.SetActiveRegionsEnabled(false);
-    EXPECT_EQ(session.EffectiveIdentityValues().EffectiveAuthorityRulesRevision(), 20u);
+    EXPECT_EQ(session.EffectiveIdentityValues().EffectiveAuthorityRulesRevision(), 21u);
     EXPECT_NE(session.SystemConfigIdentity(), "bafe22eabc5fc385");
     // Plant persistence moves the nonregional profile from revision 17 to 18.
     EXPECT_NE(session.SystemConfigIdentity(), "55226f4e073e8f0c");
     // Layered cave contacts move it from revision 19 to 20.
     EXPECT_NE(session.SystemConfigIdentity(), "b796dfbcb733780a");
-    EXPECT_EQ(session.SystemConfigIdentity(), "777187cfc7a26889");
+    // Floored water source cells and player bodies move it from revision 20 to 21.
+    EXPECT_NE(session.SystemConfigIdentity(), "777187cfc7a26889");
+    EXPECT_EQ(session.SystemConfigIdentity(), "d1a78ca3525730e8");
     EXPECT_FALSE(session.SimulationHostIntegrationEnabled());
     session.SetActiveRegionsEnabled(true);
-    EXPECT_EQ(session.SystemConfigIdentity(), "8beb22a82a91d65d");
+    EXPECT_EQ(session.SystemConfigIdentity(), "e036440a9367a6d2");
 
     // Public production construction must dispatch elapsed consumers, including
     // reduced owners. Twelve ticks and one inert creature keep this bounded.
@@ -330,89 +520,89 @@ TEST(SystemConfig, FrozenHistoricalIdentityVectorsCoverEveryAppliedSetting) {
     };
     constexpr Vector vectors[]{
         {"hydrology_weather",
-         {"b1975c398a0d70f1", "6623442b14dc1e76", "23be26e2546a0e7a", "a7c06567bcebecd2"}},
+         {"b1975c398a0d70f1", "1dab2aa9e2123577", "23be26e2546a0e7a", "5375440554161c5d"}},
         {"weather_events",
-         {"979cacb197b79b45", "1202f8e544cf4bfa", "455e323c2d5080de", "a66f6dae768994d6"}},
+         {"979cacb197b79b45", "999b32f571742d6b", "455e323c2d5080de", "415e29aa0b834dc1"}},
         {"aether_state",
-         {"4da37f266978b979", "38d56aa5a98680ae", "a9f11c36b15d4702", "726cb2eb4c7d07ba"}},
+         {"4da37f266978b979", "9b2ba271b397f46f", "a9f11c36b15d4702", "d9d3115bc6e57c65"}},
         {"water_high_res",
-         {"f19ddc19ff363221", "b2ccc039801ed0e6", "77bc1aa8d3d992aa", "1113ff478c63bea2"}},
+         {"f19ddc19ff363221", "10cf80e9b6198367", "77bc1aa8d3d992aa", "ee1d1033287a66ad"}},
         {"active_regions",
-         {"0820e02bb23ece12", "777187cfc7a26889", "60ab3c242d54ce89", "8beb22a82a91d65d"}},
+         {"0820e02bb23ece12", "d1a78ca3525730e8", "60ab3c242d54ce89", "e036440a9367a6d2"}},
         {"mutation_rate",
-         {"685d3dd6e3bacd77", "bc03e9f7065062e4", "87c6f0914eb60e88", "4262a129f4b283e0"}},
+         {"685d3dd6e3bacd77", "14fdfd017b3a6525", "87c6f0914eb60e88", "bc427997d9213257"}},
         {"energy_drain_per_second",
-         {"f308a2a1a5d112a9", "801471db220e5ba2", "2049da7218c8c4b2", "583ad8812b1ed42e"}},
+         {"f308a2a1a5d112a9", "9cfe7fc3572653b3", "2049da7218c8c4b2", "5542c70ab3cd7939"}},
         {"energy_rest_recover",
-         {"f316851aa23f4334", "d4e5ff144249e693", "5c667288b978f003", "cb3384b5e4f1f24f"}},
+         {"f316851aa23f4334", "167c12b459974202", "5c667288b978f003", "31b8687a028fbbf8"}},
         {"energy_sleep_recover",
-         {"07d7dc3b1cb8e286", "c685e09dc79ddbd5", "10afe978edc705ad", "9dc454ac991240d9"}},
+         {"07d7dc3b1cb8e286", "580e124b9937e894", "10afe978edc705ad", "49b16d26eb4a79ce"}},
         {"hunger_growth_per_second",
-         {"789f49bc80b89f48", "66822327bef6bfdb", "fcded29c6381fc37", "88f7163be650cf47"}},
+         {"789f49bc80b89f48", "3ed5cc52ab4bceea", "fcded29c6381fc37", "ff01752e544e8090"}},
         {"hunger_graze_sate",
-         {"e0c54945f81bebd2", "28be0637d422b2c9", "bfa151bde98c6f49", "c4acc9364cd6b99d"}},
+         {"e0c54945f81bebd2", "ed76ee7abcb52d28", "bfa151bde98c6f49", "0a87e2d710981712"}},
         {"stamina_rest_recover",
-         {"1d8582c805590483", "3e4548dff90c3784", "7fbbf8d5d02193b4", "3f61ac544b55dc40"}},
+         {"1d8582c805590483", "d6038a6abfaf4145", "7fbbf8d5d02193b4", "0c6f8793c809d6b7"}},
         {"stamina_move_drain",
-         {"32e3f58cad39f794", "360831bf37829c4f", "3670057f1b14c3e3", "a4d2ed67a8fecd3b"}},
+         {"32e3f58cad39f794", "31a79c0114e9310e", "3670057f1b14c3e3", "8745afa192229314"}},
         {"herd_weight",
-         {"01da4d6dacc5ce11", "ae158f6b0ab955ca", "0cd5ce25eea4171a", "ff1462779fa64f46"}},
+         {"01da4d6dacc5ce11", "08ac6d34a600ba3b", "0cd5ce25eea4171a", "3d4d3f1b1bc976b1"}},
         {"alignment_weight",
-         {"8548338bfa873dd2", "d77d07817a899349", "64243c03ebf7c149", "a9710e0e7f3ab61d"}},
+         {"8548338bfa873dd2", "f5adb414d20dafa8", "64243c03ebf7c149", "275dbc94e8315592"}},
         {"catch_radius",
-         {"9c9a064a0d815352", "c3889fb16eec7349", "77592945e93dc0c9", "77a57c017cf3961d"}},
+         {"9c9a064a0d815352", "e1b94c44c6708fa8", "77592945e93dc0c9", "f5922a87e5ea3592"}},
         {"catch_satiation",
-         {"ff92cc970fa81e81", "00e6d76c0715ad92", "f4b51fb6cf0e578a", "d7e75f66a114ce3e"}},
+         {"ff92cc970fa81e81", "a0165867be165b63", "f4b51fb6cf0e578a", "e3e86b564539e849"}},
         {"flock_neighbor_radius",
-         {"66d35a8ed48e9382", "505201254208c019", "57846f6b4646eff9", "d98291296bdda58d"}},
+         {"66d35a8ed48e9382", "2b0136c050386cf8", "57846f6b4646eff9", "ba3495dae72e4d02"}},
         {"flock_separation_radius",
-         {"f36052321e998752", "98c0f319303aa7c9", "ce1f752dfa55f4c9", "9a05a1cb5a3dbe9d"}},
+         {"f36052321e998752", "5d79db5c18cd2228", "ce1f752dfa55f4c9", "dfe0bb6c1dff1c12"}},
         {"flock_cohesion_weight",
-         {"35799529611c3ef7", "eeec8ae4fdd2657c", "6419052d9ac49008", "8cc05ff74a3e3c48"}},
+         {"35799529611c3ef7", "326e766795eeef5d", "6419052d9ac49008", "8090b383ea2f9f9f"}},
         {"flock_separation_weight",
-         {"fc70e688455b7206", "323fba777b42bb65", "7b895025fac53f2d", "57d4394a9f689f09"}},
+         {"fc70e688455b7206", "d7d7db856a759e24", "7b895025fac53f2d", "5d30016fd42690fe"}},
         {"graze_radius",
-         {"43327ef3839a8cd2", "77f1580a13cc84c9", "220e876b750b1049", "425cbdfffeeb2b9d"}},
+         {"43327ef3839a8cd2", "3caa404cfc5eff28", "220e876b750b1049", "8837d7a0c2ac8912"}},
         {"graze_per_creature",
-         {"fc072684a572ed4b", "8278c7ee922941c8", "4821155bbaf8af5c", "17a7eec19c8ba984"}},
+         {"fc072684a572ed4b", "d6b1efd6190b6269", "4821155bbaf8af5c", "92a08c6eeef219eb"}},
         {"regrow_per_tick",
-         {"8829887f8c91cf3d", "0a7896b9fbabc71e", "a26425a9c07e3cd6", "ee7e8003744b088a"}},
+         {"8829887f8c91cf3d", "d58f59696a5e575f", "a26425a9c07e3cd6", "0cc2476a6365b9b5"}},
         {"feed_per_graze",
-         {"6a01bedb4fea3e78", "c046abb4f722f083", "4b8920bf3f9be767", "01c486ba47ed8f9f"}},
+         {"6a01bedb4fea3e78", "15c1e3c7b514a3b2", "4b8920bf3f9be767", "0df4332da7fc2c48"}},
         {"rise_rate_per_second",
-         {"d58e9289ead43be3", "c60bc4d1753617dc", "d20282977cf96f94", "388cd46ffae700e8"}},
+         {"d58e9289ead43be3", "9d4f274a13ea533d", "d20282977cf96f94", "4e679fe49118c03f"}},
         {"drink_rate_per_second",
-         {"23959a73c2d11e52", "7c4c5bba8e5117c9", "fe54bd6f9e8d8bc9", "1cdf49f5bf0f2e9d"}},
+         {"23959a73c2d11e52", "410543fd76e39228", "fe54bd6f9e8d8bc9", "62ba639682d08c12"}},
         {"seek_threshold",
-         {"a4818c84cd83cc33", "a9d71b540472b1ac", "77c086e95acb7d64", "5f235f466b7ebf18"}},
+         {"a4818c84cd83cc33", "1a14efb8407faecd", "77c086e95acb7d64", "54085bd4eabdccef"}},
         {"hunger_threshold",
-         {"187dca69ca9a513b", "13cf91c80864050c", "0e2a413a6b9f490c", "298e6118fa7406b8"}},
+         {"187dca69ca9a513b", "1e7e38dedcc540ad", "0e2a413a6b9f490c", "49fde2c803e7eb0f"}},
         {"feed_radius",
-         {"23cb6d3f5fd7e78b", "3f5bc8433f285254", "3262959885cf209c", "7cf3f4ec77ab04b0"}},
+         {"23cb6d3f5fd7e78b", "e904cadd8e88aa95", "3262959885cf209c", "30b013be980ec567"}},
         {"feed_rate_per_tick",
-         {"2634683024d49a3b", "cbd2ad337c007460", "1be0df00c5d9920c", "ab239967a675584c"}},
+         {"2634683024d49a3b", "68ebf12e615b0021", "1be0df00c5d9920c", "4c10eb471c8425b3"}},
         {"maturity_ticks",
-         {"aa5addef1bd017a3", "a98df68491f149b8", "8da2c96e50024954", "e76ccb44f6e82c94"}},
+         {"aa5addef1bd017a3", "cbc0af07eb2c6ad9", "8da2c96e50024954", "04fa090b0dc466bb"}},
         {"cooldown_ticks",
-         {"9855901802c6298b", "474ec08159a0d4d8", "a6ecb87128bd629c", "89e2099de23bf374"}},
+         {"9855901802c6298b", "2681c13384a19979", "a6ecb87128bd629c", "cbd252f918396e9b"}},
         {"healthy_stamina",
-         {"6f47172c8a7d2fd2", "cfba399d32491349", "4e231fa47bedb349", "351d5af5c692361d"}},
+         {"6f47172c8a7d2fd2", "edeae63089cd2fa8", "4e231fa47bedb349", "b30a097c2f88d592"}},
         {"mate_seek_radius",
-         {"f2dc3640d6074196", "a1d93ba4e3518925", "ea4ca76611a910fd", "751639236baa3fc9"}},
+         {"f2dc3640d6074196", "48df289a6e6786e4", "ea4ca76611a910fd", "69152d33c78525be"}},
         {"courtship_radius",
-         {"75bdd1c6e3c940d2", "4cd79995de028dc9", "5499da3ed539c449", "75f99ced5840849d"}},
+         {"75bdd1c6e3c940d2", "119081d8c6950828", "5499da3ed539c449", "bbd4b68e1c01e212"}},
         {"courtship_ticks",
-         {"bdf689fe074c9c27", "87aa5098e4f7a124", "1c0427bf58fe8038", "93daca15342c5720"}},
+         {"bdf689fe074c9c27", "e2122f8af5c4be65", "1c0427bf58fe8038", "cb9b56adbaafa697"}},
         {"spawn_radius",
-         {"9d31f8449f67230e", "e8f28f9f870dfbe9", "cfe1b76e5757ddb5", "3f8fc20681d2867d"}},
+         {"9d31f8449f67230e", "ee312c086f1d7d48", "cfe1b76e5757ddb5", "124ff31d927182f2"}},
         {"deposit",
-         {"7568296522c4fe1b", "6c62a64a42898324", "2857e1634040ad6c", "d91d4d668835d920"}},
+         {"7568296522c4fe1b", "c6ca853c5356a065", "2857e1634040ad6c", "10ddd9ff0eb92897"}},
         {"trail_weight",
-         {"5f470b8621134834", "04338abd18e81ac3", "c896f8f4384cf503", "ef30a4b5afec11df"}},
+         {"5f470b8621134834", "1a16da8782f2bdf2", "c896f8f4384cf503", "4675fb9ae8e6d488"}},
         {"goal_weight",
-         {"39b325ecef65bad3", "630969f2797abdfc", "05629935822ec304", "16991990c71138c8"}},
+         {"39b325ecef65bad3", "a68b5575119747dd", "05629935822ec304", "d257d837c1cd5a1f"}},
         {"amplitude",
-         {"a01007e699175c93", "14c21d9e7692296c", "fdcc2987aac02fdc", "6ea1172ebda49840"}},
+         {"a01007e699175c93", "817f569de7834d8d", "fdcc2987aac02fdc", "3baef26e3a5892b7"}},
     };
     const auto variants = Luminumbra::TestSupport::SimulationConfigVariants();
     ASSERT_EQ(variants.size(), std::size(vectors));
@@ -432,18 +622,18 @@ TEST(SystemConfig, FrozenHistoricalIdentityVectorsCoverEveryAppliedSetting) {
 
 TEST(SystemConfig, FrozenIdentitySessionOptionsCoverBothRegionProfiles) {
     constexpr std::array<const char*, 2> expected[]{
-        {"6940021d07bb62cf", "25fda01544d63944"},
-        {"dc39d8a56618c7ff", "2b1e2295deb7b1d0"},
-        {"0017f78957d1631d", "3aa0f64ce23a7932"},
-        {"c66b76418c25cab5", "3f5a733d7cd197ea"},
-        {"fb71ff0134ef6715", "8f755dd9b975570a"},
-        {"0820df2bb23ecc5f", "72bcf7194bd921f0"},
-        {"973a17daa4bfe1cc", "cb2cfb0fb210147c"},
-        {"e49a4f3da30a6690", "4551d6a8183a7e6c"},
-        {"8426406d0826954e", "85a094d256084746"},
-        {"acd293f874d98fe6", "ef74667dfb1f5bbe"},
-        {"6d5a1d4eaaa43586", "477fc881dd1a475e"},
-        {"60ab39242d54c970", "1107b46d7e98e88c"},
+        {"6940021d07bb62cf", "513ba1327f143605"},
+        {"dc39d8a56618c7ff", "e03ff44fcb96c791"},
+        {"0017f78957d1631d", "e525be3a2448c603"},
+        {"c66b76418c25cab5", "6706ca12907c88db"},
+        {"fb71ff0134ef6715", "b1f6834291e6277b"},
+        {"0820df2bb23ecc5f", "9ceb5b1c0cce1ab1"},
+        {"973a17daa4bfe1cc", "9476bfca79278fe3"},
+        {"e49a4f3da30a6690", "ea36f90105209b53"},
+        {"8426406d0826954e", "c3d97175d22b6eb1"},
+        {"acd293f874d98fe6", "fb75726d9f4475c9"},
+        {"6d5a1d4eaaa43586", "36f1e7125fbcb1e9"},
+        {"60ab39242d54c970", "727ea82c48a0f1f3"},
     };
     std::size_t index = 0;
     for (const bool regions : {false, true}) {
@@ -513,7 +703,7 @@ TEST(SystemConfig, SimulationIdentityUsesResolvedValuesAndIgnoresPresentation) {
     const auto baseline = ConfigIdentity(SystemConfig::Defaults());
     const auto explicit_defaults = SystemConfig::FromJsonString(R"({
         "user":{"video":{"fov":90}},
-        "render":{"moonlight":{"enabled":false,"params":{"strength":0.75}}},
+        "render":{"moonlight":{"enabled":false,"params":{"color":[0.1,0.2,0.3]}}},
         "sim":{"ecology":{"params":{"herd_weight":0.8,"energy_drain_per_second":0.006}},
                "plant_growth":{"params":{"mutation_rate":0.05}}}})");
     EXPECT_EQ(ConfigIdentity(explicit_defaults), baseline);
@@ -547,7 +737,7 @@ TEST(SystemConfig, ShippingDefaultsAllOn) {
     EXPECT_TRUE(cfg.enabled(SysKey::RenderMoonlight));
     EXPECT_TRUE(cfg.enabled(SysKey::RenderTreeWind));
     EXPECT_FLOAT_EQ(cfg.param(SysParam::PlantMutationRate, 0.123f), 0.123f);
-    EXPECT_FLOAT_EQ(cfg.param(SysParam::MoonlightStrength, 0.5f), 0.5f);
+    EXPECT_FLOAT_EQ(cfg.param(SysParam::CircadianAmplitude, 0.5f), 0.5f);
 }
 
 TEST(SystemConfig, DefaultsRequestFarWorldLadder) {
@@ -558,7 +748,7 @@ TEST(SystemConfig, DefaultsRequestFarWorldLadder) {
     EXPECT_TRUE(cfg.enabled(SysKey::RenderTreeWind));
     EXPECT_TRUE(cfg.enabled(SysKey::RenderFarWorldLadder));
     EXPECT_FLOAT_EQ(cfg.param(SysParam::PlantMutationRate, 0.123f), 0.123f);
-    EXPECT_FLOAT_EQ(cfg.param(SysParam::MoonlightStrength, 0.5f), 0.5f);
+    EXPECT_FLOAT_EQ(cfg.param(SysParam::CircadianAmplitude, 0.5f), 0.5f);
 }
 
 TEST(SystemConfig, MissingFileIsDefaults) {
@@ -567,7 +757,7 @@ TEST(SystemConfig, MissingFileIsDefaults) {
         EXPECT_TRUE(cfg.enabled(static_cast<SysKey>(key))) << key;
     EXPECT_TRUE(cfg.enabled(SysKey::RenderMoonlight));
     EXPECT_TRUE(cfg.enabled(SysKey::RenderFarWorldLadder));
-    EXPECT_FLOAT_EQ(cfg.param(SysParam::MoonlightStrength, 0.7f), 0.7f);
+    EXPECT_FLOAT_EQ(cfg.param(SysParam::CircadianAmplitude, 0.7f), 0.7f);
 }
 
 TEST(SystemConfig, ExplicitOverrideLoadsHistoricalConfiguration) {
@@ -677,7 +867,8 @@ TEST(SystemConfig, EmptyAndBlankJsonAreDefaults) {
 TEST(SystemConfig, RoundTripNamedValuesAndFallbacks) {
     const std::string json = R"({
       "render": {
-        "moonlight": { "enabled": true, "params": { "strength": 0.42, "color": [0.6, 0.7, 1.0] } }
+        "moonlight": { "enabled": true, "params": { "color": [0.6, 0.7, 1.0] } },
+        "circadian": { "params": { "amplitude": 0.42 } }
       },
       "sim": {
         "plant_growth": { "enabled": false, "params": { "mutation_rate": 0.08 } }
@@ -686,7 +877,7 @@ TEST(SystemConfig, RoundTripNamedValuesAndFallbacks) {
     const SystemConfig cfg = SystemConfig::FromJsonString(json);
     EXPECT_TRUE(cfg.enabled(SysKey::RenderMoonlight));
     EXPECT_FALSE(cfg.enabled(SysKey::SimPlantGrowth));
-    EXPECT_FLOAT_EQ(cfg.param(SysParam::MoonlightStrength, -1.0f), 0.42f);
+    EXPECT_FLOAT_EQ(cfg.param(SysParam::CircadianAmplitude, -1.0f), 0.42f);
     EXPECT_FLOAT_EQ(cfg.param(SysParam::PlantMutationRate, -1.0f), 0.08f);
     const glm::vec3 color = cfg.param3(SysParam::MoonlightColor, glm::vec3(0.0f));
     EXPECT_FLOAT_EQ(color.r, 0.6f);
@@ -727,8 +918,8 @@ TEST(SystemConfig, RenderFlagDoesNotMoveConfigSubHash) {
 #undef CHECK_RENDER_KEY
 #undef CHECK_RENDER_Render
 #undef CHECK_RENDER_Sim
-    on["render"]["moonlight"]["params"]["strength"] = 9.9;
-    off["render"]["moonlight"]["params"]["strength"] = 0.1;
+    on["render"]["moonlight"]["params"]["color"] = {0.9, 0.9, 0.9};
+    off["render"]["moonlight"]["params"]["color"] = {0.1, 0.1, 0.1};
     const auto enabled = SystemConfig::FromJsonString(on.dump());
     const auto disabled = SystemConfig::FromJsonString(off.dump());
     EXPECT_TRUE(enabled.enabled(SysKey::RenderMoonlight));
@@ -1160,7 +1351,21 @@ TEST(SystemConfig, PackagedFlagsAgreeWithCompiledDefaults) {
                       "data/common/systems.json";
     ASSERT_TRUE(std::filesystem::exists(path));
     std::ifstream file(path);
-    const auto document = nlohmann::json::parse(file);
+    auto document = nlohmann::json::parse(file);
+    // The game's file names the remaining systems. It only tunes them, so its flags stay on.
+    std::ifstream game_file(path.parent_path() / "game/systems.json");
+    // Named, because items() does not keep a temporary document alive.
+    const auto game_document = nlohmann::json::parse(game_file);
+    for (const auto& [section, entries] : game_document.items()) {
+        if (!entries.is_object())
+            continue;
+        for (const auto& [name, entry] : entries.items()) {
+            if (!entry.is_object())
+                continue;
+            EXPECT_FALSE(document.at(section).contains(name)) << name;
+            document[section][name] = {{"enabled", entry.value("enabled", true)}};
+        }
+    }
 #define CHECK_PACKAGED_FLAG(name, section, json_section, json_name, residency)                     \
     EXPECT_EQ(document.at(json_section).at(json_name).at("enabled").get<bool>(),                   \
               SystemConfig::Defaults().enabled(SysKey::name))                                      \
@@ -1243,11 +1448,11 @@ TEST(SystemConfig, ExplicitNonNumericCaveFieldsRefuseLadderWithoutChangingOtherP
         const auto cfg = SystemConfig::FromJsonString(
             std::string(
                 R"({"render":{"far_world_ladder":{"enabled":true,"params":{"cave_field":)") +
-            value + R"(}},"moonlight":{"params":{"strength":)" + value + "}}}}");
+            value + R"(}},"circadian":{"params":{"amplitude":)" + value + "}}}}");
         const auto requested = ResolveFarWorldCaveField(
             cfg.param(SysParam::FarWorldCaveField, kDefaultFarWorldCaveFieldCode));
         EXPECT_FALSE(requested); // Also selects startup's invalid-code warning.
-        EXPECT_FLOAT_EQ(cfg.param(SysParam::MoonlightStrength, .75f), .75f);
+        EXPECT_FLOAT_EQ(cfg.param(SysParam::CircadianAmplitude, .75f), .75f);
         FarWorldRenderer renderer(RequestedFarWorldMode(cfg.enabled(SysKey::RenderFarWorldLadder)));
         renderer.SetRequestedCavePolicy(requested);
         const auto selection = renderer.Selection(FarWorldPurpose::World);
