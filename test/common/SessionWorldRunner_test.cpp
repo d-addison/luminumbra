@@ -9,6 +9,7 @@
 #include "luminumbra_common/net/BodyPrediction.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
+#include "luminumbra_common/world/BodyNeeds.h"
 #include "luminumbra_common/world/Hearths.h"
 #include "luminumbra_common/world/SessionAction.h"
 #include "luminumbra_server/BalancedBodies.h"
@@ -287,6 +288,21 @@ TEST_F(SessionWorldRunnerTest, AGuestFollowsAStreamedWorldThatIsEditedAndReturns
     guest->Leave();
     ASSERT_NO_FATAL_FAILURE(Steps(20));
     EXPECT_EQ(host->Avatars().size(), 1u);
+}
+
+TEST_F(SessionWorldRunnerTest, AGuestLearnsAndSharesTheSurvivalRuleOfTheHost) {
+    auto config = Config();
+    config.avatar_count = 1;
+    ASSERT_NO_FATAL_FAILURE(Host(std::move(config), 2));
+    ASSERT_EQ(host->SubmitCommand("needs.survival 1", Commands::Permission::Modify).status,
+              Commands::Status::Queued);
+    ASSERT_NO_FATAL_FAILURE(Steps(10));
+    ASSERT_NO_FATAL_FAILURE(Connect());
+    ASSERT_NO_FATAL_FAILURE(UntilActive());
+    const auto* needs = guest->world()->Session()->Needs();
+    ASSERT_NE(needs, nullptr);
+    EXPECT_TRUE(needs->survival());
+    ASSERT_NO_FATAL_FAILURE(ExpectSameTraces(10));
 }
 
 TEST_F(SessionWorldRunnerTest, AGuestSharesTheWildfireRuleOfTheHost) {

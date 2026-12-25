@@ -1158,6 +1158,10 @@ public:
     // Eats the item in the hand: it leaves the world and its food counts in this tick's body
     // step. Call it as SpendHeldItem. Every refusal leaves the item where it is.
     [[nodiscard]] SessionActionResult EatHeldItem(const body::BodyKey& owner);
+    // Eats an item of this type at once. The caller has it and takes it away on Done.
+    [[nodiscard]] SessionActionResult EatItem(const body::BodyKey& owner, std::uint32_t type);
+    // Done when the body could eat an item of this type now.
+    [[nodiscard]] SessionActionResult MayEat(const body::BodyKey& owner, std::uint32_t type) const;
     // Gives a new body the item its player held in the save. Call it before the body
     // joins. False leaves the state unchanged.
     bool RestoreHeldItem(const luminumbra::game::BipedPolicy& policy, body::BodyState& state);

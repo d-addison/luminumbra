@@ -135,6 +135,32 @@ TEST(BodyNeedsRulesTest, LowValuesSlowRecoveryFirstThenSpeedAndStopAtTheFloor) {
     EXPECT_GT(t.recovery_floor_ppm, 0);
 }
 
+TEST(BodyNeedsRulesTest, SurvivalComesSoonerSlowsMoreAndNeverStopsAnyone) {
+    const auto& gentle = BodyNeedsRules::kTuning;
+    const auto& hard = BodyNeedsRules::Tuning(true);
+    EXPECT_EQ(&BodyNeedsRules::Tuning(false), &gentle);
+    const auto after = [&](const BodySurroundings& around, int ticks) {
+        BodyNeeds needs;
+        for (int i = 0; i < ticks; ++i)
+            BodyNeedsRules::Advance(needs, around, hard);
+        return needs;
+    };
+    EXPECT_LT(after(kStorm, 20 * kSecond).warmth, After({}, kStorm, 20 * kSecond).warmth);
+    EXPECT_GT(after(kStorm, 20 * kSecond).wetness, After({}, kStorm, 20 * kSecond).wetness);
+    EXPECT_LT(after({}, 30 * kMinute).food, After({}, {}, 30 * kMinute).food);
+    EXPECT_GT(after({}, 60 * kMinute).food, 0u) << "one meal lasts an hour";
+    EXPECT_EQ(after({}, 90 * kMinute).food, 0u);
+
+    const BodyNeeds worst{.warmth = 0, .wetness = kFullNeed, .food = 0};
+    EXPECT_LT(BodyNeedsRules::Condition(worst, hard).speed_ppm,
+              BodyNeedsRules::Condition(worst).speed_ppm);
+    EXPECT_LT(BodyNeedsRules::Condition(worst, hard).recovery_ppm,
+              BodyNeedsRules::Condition(worst).recovery_ppm);
+    EXPECT_GE(BodyNeedsRules::Condition(worst, hard).speed_ppm, body::kRigUnit / 2);
+    EXPECT_GT(BodyNeedsRules::Condition(worst, hard).recovery_ppm, 0);
+    EXPECT_EQ(BodyNeedsRules::Condition({}, hard), body::BodyCondition{});
+}
+
 // --- The body that is slowed ---
 
 TEST(BodyConditionTest, ScalesSpeedAndRecoveryAndIsNeutralByDefault) {
@@ -366,6 +392,41 @@ TEST(BodyNeedsTest, ARestoredWorldContinuesExactlyAndDamagedRecordsAreRefused) {
     broken = saved;
     broken[0].entity = 0;
     EXPECT_FALSE(codec.validate(broken, reason));
+}
+
+TEST(BodyNeedsTest, TheSurvivalRuleIsSavedAndAGentleWorldSavesNothingNew) {
+    World gentle;
+    World hard;
+    hard.needs.SetSurvival(true);
+    EXPECT_TRUE(gentle.Records().empty());
+    ASSERT_EQ(hard.Records().size(), 1u) << "also before anybody arrives";
+    gentle.Pass({At(1, 0.0f)}, 10 * kSecond);
+    hard.Pass({At(1, 0.0f)}, 10 * kSecond);
+    EXPECT_LT(hard.needs.Find(1)->needs.food, gentle.needs.Find(1)->needs.food);
+    const auto saved = hard.Records();
+    ASSERT_EQ(saved.size(), 2u);
+
+    World copy;
+    copy.tick = hard.tick;
+    const auto codec = copy.needs.Module().components.at(0);
+    std::string reason;
+    entt::registry registry;
+    ASSERT_TRUE(codec.validate(saved, reason)) << reason;
+    codec.decode(&copy.needs, registry, saved);
+    EXPECT_TRUE(copy.needs.survival());
+    EXPECT_EQ(copy.Records(), saved);
+    copy.Pass({At(1, 0.0f)}, 10 * kSecond);
+    hard.Pass({At(1, 0.0f)}, 10 * kSecond);
+    EXPECT_EQ(copy.Records(), hard.Records());
+
+    codec.decode(&copy.needs, registry, gentle.Records());
+    EXPECT_FALSE(copy.needs.survival()) << "the save decides, not the world before it";
+
+    for (const auto* bytes : {"", "\2", "\1\1"}) {
+        auto broken = saved;
+        broken.back().bytes = bytes;
+        EXPECT_FALSE(codec.validate(broken, reason)) << broken.back().bytes.size();
+    }
 }
 
 TEST(BodyNeedsSessionTest, JoinsAfterTheHearthsAndNotWithoutThem) {

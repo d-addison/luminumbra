@@ -268,13 +268,22 @@ struct Actor {
                    : Result::Unavailable;
     }
 
+    // The hand of the body comes first, then what the player carries.
     Result Eat() const {
         const auto& custody = session.BodyCustody();
         const auto held = std::ranges::find_if(
             custody, [&](const auto& item) { return item.object.parent == self.body; });
         if (held != custody.end() && held->retained)
             Handled(*held->retained);
-        return session.EatHeldItem(self.body);
+        const auto result = session.EatHeldItem(self.body);
+        auto& carried = player.items[player.in_hand];
+        if (!carried || (result != Result::NothingHeld && result != Result::NotFood))
+            return result;
+        Handled(*carried);
+        const auto eaten = session.EatItem(self.body, carried->type);
+        if (eaten == Result::Done)
+            carried.reset();
+        return eaten;
     }
 
     Result Run() const {

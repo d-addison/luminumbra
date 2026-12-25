@@ -5,10 +5,13 @@
 #include "../support/SessionBodyWorld.h"
 
 #include "luminumbra_common/components/PlantComponents.h"
+#include "luminumbra_common/game/ItemCatalogue.h"
+#include "luminumbra_common/game/LiveCombat.h"
 #include "luminumbra_common/game/RuntimeCheckpoint.h"
 #include "luminumbra_common/game/SessionInput.h"
 #include "luminumbra_common/game/ThrownItems.h"
 #include "luminumbra_common/systems/WildTrees.h"
+#include "luminumbra_common/world/BodyNeeds.h"
 #include "luminumbra_common/world/Hearths.h"
 
 #include <gtest/gtest.h>
@@ -22,6 +25,7 @@ using Luminumbra::ComponentRecord;
 using Luminumbra::Vec3;
 using luminumbra::foliage::SpeciesTemplate;
 using Luminumbra::World::PlayerAvatar;
+using Luminumbra::World::SessionBodyKey;
 using Kind = SessionActionKind;
 using Result = SessionActionResult;
 using Bytes = std::vector<std::uint8_t>;
@@ -609,6 +613,142 @@ TEST_F(SessionActionsTest, AWildTreeIsTendedLikeAPlantAndKeepsStanding) {
     EXPECT_EQ(Do(3, Kind::Harvest, at), Result::NotRipe);
     EXPECT_EQ(Do(3, Kind::Fertilize, at), Result::Done);
     EXPECT_EQ(Plants(), before + 1);
+}
+
+class SessionEatingTest : public SessionActionsTest {
+protected:
+    void SetUp() override {
+        ASSERT_NO_FATAL_FAILURE(SessionActionsTest::SetUp());
+        std::string error;
+        items = luminumbra::game::ItemCatalogue::Installed(LUMINUMBRA_SOURCE_ROOT, error);
+        ASSERT_TRUE(items) << error;
+        session->SetItems(items);
+    }
+    // The thing lies in front of both players, and one of them takes it.
+    void Carry(std::uint64_t player, const std::string& name) {
+        std::uint32_t type = 0;
+        for (const auto& [number, id] : items->Types())
+            if (id == name)
+                type = number;
+        ASSERT_NE(type, 0u) << name;
+        const auto at = Ground(101.0f, 102.0f);
+        const auto mm = Luminumbra::TestSupport::Value(SessionActionAim(at));
+        ASSERT_NE(session->SpawnGroundObject(type, mm[0], mm[1], mm[2], 0, 0), 0u);
+        ASSERT_EQ(Do(player, Kind::PickUp, at), Result::Done);
+    }
+    std::uint32_t Food(std::uint64_t player) const {
+        return session->Needs()->Find(SessionBodyKey(player).id)->needs.food;
+    }
+    void SetFood(std::uint64_t player, const std::string& part) {
+        ASSERT_EQ(session
+                      ->SubmitCommand("needs.set " + std::to_string(SessionBodyKey(player).id) +
+                                          " 1 0 " + part,
+                                      {Luminumbra::Commands::EntryPoint::Headless,
+                                       Luminumbra::Commands::Authority::Authoritative,
+                                       Luminumbra::Commands::Permission::Modify})
+                      .status,
+                  Luminumbra::Commands::Status::Queued);
+        ASSERT_TRUE(Tick());
+    }
+    Vec3 Eye(std::uint64_t player) const {
+        return avatars[player - 1].position;
+    }
+    std::shared_ptr<const luminumbra::game::ItemCatalogue> items;
+};
+
+TEST_F(SessionEatingTest, AHungryPlayerEatsWhatItCarriesOnce) {
+    EXPECT_EQ(Do(1, Kind::Eat, Eye(1)), Result::NothingHeld);
+    ASSERT_NO_FATAL_FAILURE(Carry(1, "cooked-fish"));
+    EXPECT_EQ(Do(1, Kind::Eat, Eye(1)), Result::NotHungry);
+    ASSERT_TRUE(Hands(1).items[0]) << "a full player keeps its food";
+    ASSERT_NO_FATAL_FAILURE(SetFood(1, "0.2"));
+    ASSERT_NO_FATAL_FAILURE(SetFood(2, "0.2"));
+
+    ASSERT_EQ(Do(1, Kind::Eat, Eye(1)), Result::Done);
+    EXPECT_FALSE(Hands(1).items[0]);
+    EXPECT_NEAR(Food(1), 600'000, 1'000);
+    EXPECT_NEAR(Food(2), 200'000, 1'000) << "nobody else is fed";
+    EXPECT_EQ(Do(1, Kind::Eat, Eye(1)), Result::NothingHeld);
+    EXPECT_NEAR(Food(1), 600'000, 1'000);
+}
+
+TEST_F(SessionEatingTest, FoodInTheHandOfTheBodyIsEatenInTheSameTick) {
+    namespace body = luminumbra::body;
+    std::uint32_t fish = 0;
+    for (const auto& [number, id] : items->Types())
+        if (id == "cooked-fish")
+            fish = number;
+    const auto mm = Luminumbra::TestSupport::Value(SessionActionAim(Ground(100.4f, 100.4f)));
+    const auto id = session->SpawnGroundObject(fish, mm[0], mm[1], mm[2], 0, 0);
+    ASSERT_NE(id, 0u);
+    const auto& state = session->BodyRoster().Find(SessionBodyKey(1))->ledger.state();
+    auto poll = SessionWalkInput(state, 0.0f, 0.0f);
+    body::BodyEdge grab;
+    grab.verb_namespace = body::verbs::kHandling;
+    grab.verb = body::verbs::kGrab;
+    grab.target = luminumbra::game::GroundItemKey(id);
+    poll.edges.push_back(grab);
+    body::BodyIntentV1 command;
+    ASSERT_EQ(luminumbra::ai::SealLocalInput(*session->BodyPlan()->profile, state, poll, command),
+              luminumbra::ai::WishStatus::Ready);
+    ASSERT_TRUE(Tick({}, {{1, EncodeSessionIntents({&command, 1})}}));
+    for (int i = 0; i < 3; ++i)
+        ASSERT_TRUE(Tick());
+    ASSERT_EQ(session->BodyCustody().size(), 1u);
+    EXPECT_EQ(Do(1, Kind::Eat, Eye(1)), Result::NotHungry);
+    ASSERT_EQ(session->BodyCustody().size(), 1u);
+    ASSERT_NO_FATAL_FAILURE(SetFood(1, "0.2"));
+
+    ASSERT_EQ(Do(1, Kind::Eat, Eye(1)), Result::Done);
+    EXPECT_TRUE(session->BodyCustody().empty());
+    EXPECT_EQ(session->GetGroundObjects().find(id), nullptr);
+    EXPECT_NEAR(Food(1), 600'000, 1'000);
+}
+
+TEST_F(SessionEatingTest, WhatIsNotFoodStaysInTheHand) {
+    ASSERT_NO_FATAL_FAILURE(SetFood(1, "0.2"));
+    const auto stone = std::ranges::find_if(items->Types(), [&](const auto& entry) {
+        return items->FindByType(entry.first)->food_milli == 0;
+    });
+    ASSERT_NE(stone, items->Types().end());
+    ASSERT_NO_FATAL_FAILURE(Carry(1, stone->second));
+    EXPECT_EQ(Do(1, Kind::Eat, Eye(1)), Result::NotFood);
+    EXPECT_TRUE(Hands(1).items[0]);
+    EXPECT_NEAR(Food(1), 200'000, 1'000);
+}
+
+TEST_F(SessionEatingTest, ALoadedWorldAndTheLiveOneEatAlike) {
+    ASSERT_NO_FATAL_FAILURE(Carry(1, "cooked-fish"));
+    ASSERT_NO_FATAL_FAILURE(SetFood(1, "0.2"));
+    RuntimeCheckpointReport report;
+    std::string checkpoint;
+    const auto captured = RuntimeCheckpoint::Capture(*session, report);
+    ASSERT_TRUE(captured) << report.error;
+    ASSERT_TRUE(captured->Encode(checkpoint, report)) << report.error;
+    SessionPlayers joined;
+    auto copy = RuntimeCheckpoint::Restore(checkpoint,
+                                           Support::SessionBodyWorld(root.root_string(),
+                                                                     jobs,
+                                                                     joined,
+                                                                     Species(),
+                                                                     [this](GameSession& world) {
+                                                                         BeforeOpen(world);
+                                                                         world.SetItems(items);
+                                                                     }),
+                                           root.path(),
+                                           report);
+    ASSERT_TRUE(copy) << report.error;
+    std::string error;
+    ASSERT_TRUE(joined.BindRestored(copy->session(), error)) << error;
+    for (int i = 0; i < 20; ++i) {
+        const auto record = i == 10 ? Next({}, {{1, Input(1, Kind::Eat, Eye(1))}}) : Next();
+        ASSERT_TRUE(Support::AdvanceSession(*session, avatars, players, record));
+        ASSERT_TRUE(Support::AdvanceSession(copy->session(), copy->avatars(), joined, record));
+        ASSERT_EQ(joined.Hash(copy->session()), players.Hash(*session)) << record.tick;
+    }
+    EXPECT_EQ(Hands(1).last_result, Result::Done);
+    EXPECT_NEAR(Food(1), 600'000, 1'000);
+    EXPECT_EQ(copy->session().Needs()->Find(SessionBodyKey(1).id)->needs.food, Food(1));
 }
 
 } // namespace
