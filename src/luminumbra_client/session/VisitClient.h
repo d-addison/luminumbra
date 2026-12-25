@@ -6,7 +6,6 @@
 
 #include "VisitScreen.h"
 
-#include "app/ItemStandIns.h"
 #include "app/PlayerStandIns.h"
 #include "luminumbra_common/world/SessionAction.h"
 
@@ -111,8 +110,6 @@ public:
     [[nodiscard]] std::vector<world::SessionDeed> TakeDeeds();
     // Where the hands of the player who did it are. Nothing without that player's body.
     [[nodiscard]] std::optional<Vec3> HandsAt(const world::SessionDeed& deed) const;
-    // Draws the items near the eye. Once per frame, after the ticks.
-    void ShowItems(entt::registry& scene, const Vec3& eye, float seconds);
     // What the player carries. Null before its first action.
     [[nodiscard]] const world::SessionHands* hands() const;
 
@@ -124,7 +121,6 @@ public:
 
     VisitScreen screen = VisitScreen::None;
     App::PlayerStandIns others;
-    App::ItemStandIns items;
 
 private:
     struct State;

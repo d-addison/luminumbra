@@ -4953,14 +4953,21 @@ int main(int argc, char* argv[]) {
         return true;
     });
     // After a load nothing was placed here, so the item type names the part.
+    std::optional<luminumbra::game::KitItemJoin> itemParts;
     HeldDraws heldDraws([&](std::uint32_t type) -> std::optional<KitPlacement> {
-        const auto part = luminumbra::game::KitItemJoin::Load(root_dir).PartOf(type);
+        const auto part = itemParts ? itemParts->PartOf(type) : std::nullopt;
         return part ? kitBrowser.Part(part->bundle, part->part, part->pin) : std::nullopt;
     });
+    const auto readItemModels = [&] {
+        itemParts.reset();
+        itemParts = luminumbra::game::KitItemJoin::Load(root_dir);
+        return itemParts->TypesWithParts();
+    };
     const auto showHeld = [&] {
         const auto own =
             g_localPlayer->Walking() ? std::optional(g_localPlayer->State().key) : std::nullopt;
         heldDraws.Update(hands.Held(*gameSession, own, *g_camera), kitGround);
+        heldDraws.Lay(gameSession->GetGroundObjects(), g_camera->Position, kitGround);
     };
     widgetServices["assets.kits"] = kitBrowser.Widget(worldAvailable);
     widgetServices["assets.models"] = {{}, [&](Developer::DeveloperFrameAdapter&) {
@@ -6228,7 +6235,6 @@ int main(int argc, char* argv[]) {
         release_player_controller();
         together->DropBody();
         together->others.Forget();
-        together->items.Forget();
         g_app.propDraws.Clear();
         prop_sounds.Attach(nullptr);
         trace_events = {};
@@ -6885,6 +6891,8 @@ int main(int argc, char* argv[]) {
                 g_app.audio.hum.update(*audioManager, {}, false);
                 g_app.audio.caves.drawn = false;
             }
+            if (gameSession)
+                heldDraws.Preload(readItemModels); // once, while the world loads
             if (currentState == GameState::IN_GAME && gameSession && g_localPlayer) {
                 for (auto& sound :
                      hands.Update(*gameSession, g_localPlayer->Profile(), kitGround, deltaTime))
@@ -7214,10 +7222,6 @@ int main(int argc, char* argv[]) {
                         deltaTime,
                         static_cast<float>(gameSession->GetSimulationClock().fixed_dt()),
                         g_localPlayer ? &g_localPlayer->Profile() : nullptr);
-                    together->items.has_model = [&](const auto& item) {
-                        return kitGround.Tracked(item.id) != nullptr;
-                    };
-                    together->ShowItems(gameSession.scene(), g_camera->Position, deltaTime);
                     HearVisitDeeds(
                         *together, *gameSession, audioManager.get(), g_app.audio.world.gaps);
                     if (g_app.worldDressing.visitedWildlife) {

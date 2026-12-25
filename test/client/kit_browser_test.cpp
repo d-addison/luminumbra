@@ -840,6 +840,68 @@ TEST(KitBrowser, TheHeldStandInFacesOutwards) {
     }
 }
 
+// Red: after a load, items on the ground were tracked only when placed in that run, so none were
+// drawn. Green: what lies near the viewer has the model of its type, or a plain box.
+TEST(KitBrowser, ItemsThatLieInTheWorldAreDrawnAfterALoad) {
+    KitBrowser browser;
+    Load(browser);
+    const auto pin = browser.Kits().at("salvage-v1").pin;
+    int lookups = 0;
+    Client::App::HeldDraws items([&](std::uint32_t type) {
+        ++lookups;
+        return type == 7 ? browser.Part("salvage-v1", "tin_cup", pin) : std::nullopt;
+    });
+    world::GroundObjectStore ground;
+    const auto put = [&](std::uint64_t id, std::uint32_t type, std::int64_t x) {
+        world::GroundObject object;
+        object.id = id;
+        object.type = type;
+        object.x_mm = x;
+        object.y_mm = 1000;
+        object.flags = world::GroundObject::kSettled;
+        ASSERT_TRUE(ground.insert(object));
+    };
+    put(1, 7, 2000);
+    put(2, 8, -3000); // no model, and in another region
+    put(3, 7, 90000); // far away
+
+    int listed = 0;
+    const auto types = [&] {
+        ++listed;
+        return std::vector<std::uint32_t>{7};
+    };
+    items.Preload(types);
+    items.Preload(types);
+    EXPECT_EQ(listed, 1);
+    EXPECT_EQ(lookups, 1);
+
+    Client::App::KitGroundDraws lying;
+    items.Lay(ground, glm::dvec3(0.0), lying);
+    const auto draws = lying.Snapshot(&ground);
+    ASSERT_TRUE(draws);
+    EXPECT_EQ(lying.size(), 2u);
+    EXPECT_EQ(lookups, 2) << "the model of type 7 was read ahead";
+    EXPECT_FALSE(lying.Material(1).empty());
+    const auto box = std::ranges::find_if(
+        draws->draws, [](const auto& draw) { return draw.mesh->identity == "held/standin/box"; });
+    ASSERT_NE(box, draws->draws.end());
+    EXPECT_NEAR(box->world_bounds.minimum[1], 1.0, 1e-6) << "it stands on the ground";
+    EXPECT_NEAR(box->model[12], -3.0, 1e-9);
+    EXPECT_GT(draws->draws.size(), 1u);
+    EXPECT_TRUE(lying.TakeLandings().empty()) << "it came to rest long ago";
+    items.Lay(ground, glm::dvec3(0.0), lying);
+    EXPECT_EQ(lying.Snapshot(&ground), draws);
+
+    // The viewer walks to the far one.
+    items.Lay(ground, glm::dvec3(90.0, 0.0, 0.0), lying);
+    EXPECT_EQ(lying.size(), 1u);
+    EXPECT_NE(lying.Tracked(3), nullptr);
+
+    items.Clear(); // the next world
+    items.Preload(types);
+    EXPECT_EQ(listed, 2);
+}
+
 TEST(KitBrowser, JoinedListsAreCopiedOnlyWhenOneChanges) {
     const auto list = [](const char* node) {
         auto made = std::make_shared<Rendering::StaticDrawSnapshot>();

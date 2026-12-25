@@ -58,8 +58,6 @@ VisitClient::VisitClient(VisitClientConfig config,
     m_state->play.visit().before_release = std::move(config.before_release);
     if (std::string error; !others.Prepare(m_state->figures.path, error))
         LUMINUMBRA_CORE_WARN("Other players stay invisible: {}", error);
-    if (std::string error; !items.Prepare(m_state->figures.path, error))
-        LUMINUMBRA_CORE_WARN("Items stay invisible: {}", error);
 }
 VisitClient::~VisitClient() = default;
 
@@ -185,20 +183,6 @@ std::optional<Vec3> VisitClient::HandsAt(const world::SessionDeed& deed) const {
         return std::nullopt;
     const auto& at = body->ledger.state().position_mm;
     return glm::vec3(at[0], at[1] + 1200, at[2]) * 0.001f;
-}
-
-void VisitClient::ShowItems(entt::registry& scene, const Vec3& eye, float seconds) {
-    auto* const runner = m_state->play.visit().world();
-    if (!runner || !runner->Session())
-        return;
-    const auto& session = *runner->Session();
-    items.Update(scene,
-                 session.GetGroundObjects(),
-                 {}, // HeldDraws shows what flies, here as in a world of one's own
-                 session.GetSimulationTickCount(),
-                 eye,
-                 seconds,
-                 static_cast<float>(session.GetSimulationClock().fixed_dt()));
 }
 
 const world::SessionHands* VisitClient::hands() const {

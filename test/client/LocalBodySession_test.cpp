@@ -8,7 +8,6 @@
 #include "../support/GameSessionTestWorld.h"
 #include "app/ActiveSession.h"
 #include "app/HandsPresentation.h"
-#include "app/ItemStandIns.h"
 #include "app/KitGroundDraws.h"
 #include "app/LocalBodySession.h"
 #include "app/PlayerStandIns.h"
@@ -817,55 +816,6 @@ TEST(PlayerStandInsTest, TheRightArmShowsWhatTheOtherPlayerDoes) {
     guard.guard = 1;
     EXPECT_NEAR(pitch(guard, {}), -0.6f * kPi, 1e-4f);
     EXPECT_NEAR(pitch({}, {}), 0.0f, 1e-4f);
-}
-
-TEST(ItemStandInsTest, ShowsWhatLiesAndFliesNearTheViewer) {
-    using Luminumbra::Components::TransformComponent;
-    constexpr float tick_seconds = 1.0f / 30.0f;
-    const Luminumbra::TestSupport::HeadlessRoot root;
-    entt::registry scene;
-    Luminumbra::world::GroundObjectStore ground;
-    const auto item = [](std::uint64_t id, std::int64_t x) {
-        Luminumbra::world::GroundObject object;
-        object.id = id;
-        object.type = 7;
-        object.x_mm = x;
-        return object;
-    };
-    ASSERT_TRUE(ground.insert(item(1, 2000)));
-    ASSERT_TRUE(ground.insert(item(2, -3000))); // in another region
-    ASSERT_TRUE(ground.insert(item(3, 90000)));
-    ASSERT_TRUE(ground.insert(item(4, 1000)));
-    std::vector<Luminumbra::world::ThrownItem> thrown{{item(9, 5000), 1}};
-    client::App::ItemStandIns items;
-    items.has_model = [](const auto& object) {
-        return object.id == 4;
-    };
-    const auto update = [&](std::uint64_t tick, float seconds) {
-        items.Update(scene, ground, thrown, tick, glm::vec3(0.0f), seconds, tick_seconds);
-    };
-    update(1, 0.0f);
-    EXPECT_EQ(items.size(), 0u) << "nothing is drawn before the box exists";
-    std::string error;
-    ASSERT_TRUE(items.Prepare(root.path(), error)) << error;
-    update(1, 0.0f);
-    EXPECT_EQ(items.size(), 3u) << "not the far one, and not the one with a model";
-    const auto furthest = [&] {
-        float x = -100.0f;
-        for (const auto entity : scene.view<TransformComponent>())
-            x = std::max(x, scene.get<TransformComponent>(entity).position.x);
-        return x;
-    };
-    EXPECT_FLOAT_EQ(furthest(), 5.0f);
-    thrown[0].item.x_mm = 5400;
-    update(2, 0.0f);
-    EXPECT_NEAR(furthest(), 5.0f, 1e-3f);
-    update(2, 0.5f * tick_seconds);
-    EXPECT_NEAR(furthest(), 5.2f, 1e-3f) << "it glides between the ticks";
-    thrown.clear();
-    update(3, 0.0f);
-    EXPECT_EQ(items.size(), 2u);
-    EXPECT_FLOAT_EQ(furthest(), 2.0f);
 }
 
 TEST(BodyHostCutover, WalkingLeavesTracksInTheWorld) {

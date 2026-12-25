@@ -82,6 +82,10 @@ public:
     static bool load(const std::filesystem::path& path, ItemCatalogue& out, std::string& error);
     [[nodiscard]] const ItemDefinition* FindByName(std::string_view name) const;
     [[nodiscard]] const ItemDefinition* FindByType(std::uint32_t type) const;
+    // Every type with the ID of its item, in ascending order.
+    [[nodiscard]] const std::map<std::uint32_t, std::string>& Types() const {
+        return m_types;
+    }
     // Items whose render reference names exactly this model_id, in item ID order.
     [[nodiscard]] std::vector<const ItemDefinition*> FindByModel(std::string_view model_id) const;
     // Admits a render reference only when it resolves to a part of a pinned kit. The overload

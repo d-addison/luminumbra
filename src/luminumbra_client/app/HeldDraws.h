@@ -18,6 +18,8 @@ namespace Luminumbra::Client::App {
 
 class HeldDraws {
 public:
+    static constexpr double kRange = 48.0;        // metres
+    static constexpr std::size_t kMaxLying = 256; // drawn at once
     using Draws = std::shared_ptr<const Rendering::StaticDrawSnapshot>;
     // The model of an item type. Empty when it has none; it may throw with the reason.
     using FindModel = std::function<std::optional<KitPlacement>(std::uint32_t type)>;
@@ -29,6 +31,15 @@ public:
     // save, gets the model of its type there. Without a model it shows as a plain box. Call it
     // before `ground` takes its snapshot.
     void Update(const std::vector<HeldPart>& held, KitGroundDraws& ground);
+
+    // Every item that lies near `eye` and that `ground` does not know yet, as after a load or in
+    // somebody else's world: with the model of its type, or as a plain box. Call it before
+    // `ground` takes its snapshot.
+    void Lay(const world::GroundObjectStore& lying, const glm::dvec3& eye, KitGroundDraws& ground);
+
+    // Reads the models of these types now, once per world, so that the first item of a type does
+    // not stop the game. `types` may throw with the reason.
+    void Preload(const std::function<std::vector<std::uint32_t>()>& types);
 
     // `world`, which may be null, with the held parts at their places. The result stays the same
     // object while `world` and the held items do. Only the transforms of its held draws change.
@@ -50,6 +61,7 @@ private:
 
     FindModel m_find;
     std::map<std::uint32_t, std::optional<KitPlacement>> m_models; // by item type
+    bool m_preloaded = false;
     std::vector<Item> m_items;
     Draws m_world;
     // No one else writes to it, and the renderer reads it between two calls of AddTo.
