@@ -37,9 +37,13 @@ public:
     void UseFigures(const PlayerFigureSource* source) {
         m_figures = source;
     }
-    // Tells whether a wall is close ahead of a body standing at `feet`, turned by `turn`. Only
-    // models read it.
-    using WallProbe = std::function<bool(const glm::vec3& feet, const glm::quat& turn)>;
+    // Tells whether a wall is close ahead of the body `key` standing at `feet`, turned by `turn`,
+    // in `posture` (0 standing, 1 crouching, 2 prone): the probe is the race's, lower and longer
+    // when crouched. Only models read it.
+    using WallProbe = std::function<bool(const luminumbra::body::BodyKey& key,
+                                         const glm::vec3& feet,
+                                         const glm::quat& turn,
+                                         std::size_t posture)>;
     void UseWallProbe(WallProbe probe) {
         m_wall = std::move(probe);
     }

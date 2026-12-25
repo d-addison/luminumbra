@@ -71,6 +71,12 @@ public:
     [[nodiscard]] static bool WallAhead(const Systems::PhysicsSystem& physics,
                                         const luminumbra::body::BodyState& state,
                                         const luminumbra::game::WallProbe& probe = {});
+    // The same for a body standing at `feet` (metres) and facing `ahead`, which is flattened: the
+    // one that another player's figure asks about.
+    [[nodiscard]] static bool WallAheadOf(const Systems::PhysicsSystem& physics,
+                                          const glm::vec3& feet,
+                                          const glm::vec3& ahead,
+                                          const luminumbra::game::WallProbe& probe = {});
 
     // Once a frame, after the player's own Present: shows the body of the race's player model
     // for the committed body of `player`, or takes it away when the race has none or the player

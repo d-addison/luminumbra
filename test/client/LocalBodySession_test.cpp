@@ -1052,6 +1052,64 @@ TEST(PlayerStandInsTest, ShowsTheOtherPlayersBetweenTheirTicks) {
     EXPECT_FALSE(scene.valid(figure));
 }
 
+// Red: a model of another player never learns that a wall is close ahead, so it never pulls
+// against it, or is asked with the standing probe whatever the stance. Green: the probe is asked
+// for that player, at its feet and facing, in its stance, and its answer reaches the model.
+TEST(PlayerStandInsTest, AWallAheadOfAnotherPlayerIsToldToItsModel) {
+    constexpr body::BodyKey other{body::BodyKind::Avatar, 2, 1};
+    constexpr float tick_seconds = 1.0f / 30.0f;
+    entt::registry scene;
+    body::BodyRegistry roster;
+    const auto put = [&](std::uint64_t tick, std::uint8_t posture) {
+        static_cast<void>(roster.Remove(other));
+        body::BodyState state;
+        state.key = other;
+        state.tick = tick;
+        state.position_mm[0] = 3000;
+        state.yaw = 90 * 256; // Faces +X.
+        state.posture = posture;
+        ASSERT_TRUE(roster.Add(body::BodyEntry(state, {})));
+    };
+    RecordingFigure model("character.lmesh", 7, 1.0f);
+    OneFigure source;
+    source.figure = &model;
+    client::App::PlayerStandIns players;
+    players.UseFigures(&source);
+    std::vector<std::size_t> asked;
+    glm::vec3 where(0.0f), ahead(0.0f);
+    bool wall = false;
+    players.UseWallProbe([&](const body::BodyKey& key,
+                             const glm::vec3& feet,
+                             const glm::quat& turn,
+                             std::size_t posture) {
+        EXPECT_EQ(key, other);
+        asked.push_back(posture);
+        where = feet;
+        ahead = turn * glm::vec3(0.0f, 0.0f, 1.0f);
+        return wall;
+    });
+
+    put(1, 0);
+    players.Update(scene, roster, kPlayer, 0.0f, tick_seconds);
+    EXPECT_FALSE(model.last.wall_ahead);
+    ASSERT_FALSE(asked.empty());
+    EXPECT_EQ(asked.back(), 0u);
+    EXPECT_NEAR(where.x, 3.0f, 1e-3f);
+    EXPECT_NEAR(ahead.x, 1.0f, 1e-3f);
+    EXPECT_NEAR(ahead.z, 0.0f, 1e-3f);
+
+    wall = true;
+    players.Update(scene, roster, kPlayer, 0.0f, tick_seconds);
+    EXPECT_TRUE(model.last.wall_ahead);
+
+    put(2, 1);
+    players.Update(scene, roster, kPlayer, tick_seconds, tick_seconds);
+    EXPECT_EQ(asked.back(), 1u) << "a crouching player is asked with the crouching probe";
+    put(3, 2);
+    players.Update(scene, roster, kPlayer, tick_seconds, tick_seconds);
+    EXPECT_EQ(asked.back(), 2u);
+}
+
 // Red: another player strikes, guards or holds something with idle arms. Green: the right arm
 // shows it, and swings with the walk again afterwards.
 TEST(PlayerStandInsTest, TheRightArmShowsWhatTheOtherPlayerDoes) {

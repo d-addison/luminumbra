@@ -7282,6 +7282,23 @@ int main(int argc, char* argv[]) {
                             !race.empty())
                             g_app.hud.game->visitors.SetRace(entry.ledger.state().key, race);
                     together->others.UseFigures(&g_app.hud.game->visitors);
+                    // Each model asks for the wall pull with the probe of its own race and stance.
+                    together->others.UseWallProbe(
+                        [physics = gameSession->GetPhysicsSystem(),
+                         visitors = &g_app.hud.game->visitors,
+                         table = &g_app.hud.game->playerRace.Table()](
+                            const luminumbra::body::BodyKey& key,
+                            const glm::vec3& feet,
+                            const glm::quat& turn,
+                            std::size_t posture) {
+                            return physics &&
+                                   Luminumbra::Client::OwnBody::WallAheadOf(
+                                       *physics,
+                                       feet,
+                                       turn * glm::vec3(0.0f, 0.0f, 1.0f),
+                                       luminumbra::game::WallProbeOf(
+                                           table->Find(visitors->RaceOf(key)), posture));
+                        });
                     together->others.Update(
                         gameSession.scene(),
                         gameSession->BodyRoster(),
@@ -9259,6 +9276,7 @@ int main(int argc, char* argv[]) {
                                       scenario_config,
                                       root_dir,
                                       g_localPlayer ? &g_localPlayer->Host() : nullptr,
+                                      g_localPlayer ? g_localPlayer->RayOrigin() : kNoRayOrigin,
                                       g_camera.get(),
                                       audioManager.get(),
                                       gameSession.get(),
@@ -9276,7 +9294,6 @@ int main(int argc, char* argv[]) {
                                           root_path_str,
                                           g_camera.get(),
                                           g_uiManager.get(),
-                                      g_localPlayer ? g_localPlayer->RayOrigin() : kNoRayOrigin,
                                           audioManager.get(),
                                           gameSession.get(),
                                           scenario_config);

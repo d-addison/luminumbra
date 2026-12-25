@@ -40,9 +40,18 @@ bool OwnBody::WallAhead(const Systems::PhysicsSystem& physics,
                          static_cast<float>(state.position_mm[1]) * kMetresPerMm,
                          static_cast<float>(state.position_mm[2]) * kMetresPerMm);
     // The figure faces +Z and a yaw turns it about +Y.
+    return WallAheadOf(physics, feet, glm::vec3(std::sin(turn), 0.0f, std::cos(turn)), probe);
+}
+
+bool OwnBody::WallAheadOf(const Systems::PhysicsSystem& physics,
+                          const glm::vec3& feet,
+                          const glm::vec3& ahead,
+                          const luminumbra::game::WallProbe& probe) {
+    const glm::vec3 flat(ahead.x, 0.0f, ahead.z);
+    if (glm::dot(flat, flat) < 1e-8f)
+        return false;
     const glm::vec3 from = feet + glm::vec3(0.0f, probe.height_m, 0.0f);
-    const auto hit =
-        physics.audio_raycast(from, from + probe.reach_m * glm::vec3(std::sin(turn), 0.0f, std::cos(turn)));
+    const auto hit = physics.audio_raycast(from, from + probe.reach_m * glm::normalize(flat));
     return hit.hit && !hit.dynamic_body && std::abs(hit.surface_normal.y) < kWallUprightNormalY;
 }
 
