@@ -284,6 +284,14 @@ protected:
     GLFWwindow* window = nullptr;
     std::size_t said = 0;
 
+    // The shaders compiled with the game, where this build makes them.
+    static Rhi::VulkanOptions shipped() {
+        Rhi::VulkanOptions options;
+#ifdef LUMINUMBRA_VULKAN_MODULES
+        options.modules = LUMINUMBRA_VULKAN_MODULES;
+#endif
+        return options;
+    }
     static void ask_for_validation(const char* value) {
 #ifdef _WIN32
         _putenv_s("LUMIN_GL_DEBUG", value);
@@ -311,7 +319,7 @@ TEST_F(RhiVulkanClientWindow, OpensDrawsAndCloses) {
     EXPECT_TRUE(Rhi::BackendRefusal(Rhi::Backend::Vulkan).empty());
     EXPECT_FALSE(host.load_graphics()) << "the window has no images yet";
     std::string error;
-    auto backend = Rhi::open_vulkan_client(*window, error);
+    auto backend = Rhi::open_vulkan_client(*window, error, shipped());
     ASSERT_TRUE(backend) << error;
     ASSERT_TRUE(host.attach(std::move(backend)));
     EXPECT_FALSE(host.attach(nullptr));
@@ -330,10 +338,19 @@ TEST_F(RhiVulkanClientWindow, OpensDrawsAndCloses) {
     EXPECT_TRUE(client->loss().empty());
 }
 
+TEST_F(RhiVulkanClientWindow, RefusesToOpenWithoutTheShadersOfAPackagedGame) {
+    std::string error;
+    EXPECT_FALSE(Rhi::open_vulkan_client(
+        *window, error, {.modules = "no/such/vulkan.modules", .require_modules = true}));
+    EXPECT_NE(error.find("the compiled shaders cannot be used"), std::string::npos) << error;
+    // OpenGL is still the device, so the game can go on with it.
+    EXPECT_EQ(Rhi::current_device().capabilities().backend, Rhi::Backend::Gl);
+}
+
 TEST_F(RhiVulkanClientWindow, LosesTheDeviceOnRequest) {
     setenv("LUMIN_RHI_LOSE_AFTER", "2", 1);
     std::string error;
-    auto backend = Rhi::open_vulkan_client(*window, error);
+    auto backend = Rhi::open_vulkan_client(*window, error, shipped());
     unsetenv("LUMIN_RHI_LOSE_AFTER");
     ASSERT_TRUE(backend) << error;
     ASSERT_TRUE(host.attach(std::move(backend)));
@@ -376,7 +393,7 @@ TEST(BackendRestart, StartsTheSameProgramOnOpenGl) {
 
 TEST_F(RhiVulkanClientWindow, NamesCallsThatStillGoToOpenGl) {
     std::string error;
-    ASSERT_TRUE(host.attach(Rhi::open_vulkan_client(*window, error))) << error;
+    ASSERT_TRUE(host.attach(Rhi::open_vulkan_client(*window, error, shipped()))) << error;
     ASSERT_NE(glHint, nullptr);
     glHint(GL_LINE_SMOOTH_HINT, GL_NICEST);
     const auto used = Rhi::Gl::CallGuard::used();

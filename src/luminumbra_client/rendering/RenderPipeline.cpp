@@ -76,6 +76,7 @@
 #include "rendering/Shader.h"
 #include "rendering/TreeImpostorPolicy.h"
 #include "rendering/kit/KitTexture.h"
+#include "rendering/rhi/EmbeddedShaders.h"
 #include "rendering/rhi/gl/KitTexture.h"
 #include "rendering/rhi/gl/LegacyResources.h"
 #include "rendering/rhi/gl/Resources.h"
@@ -115,6 +116,14 @@
 // fresh CMake configure would fail; folding the impl here keeps the build
 // incremental). The.ipp opens its own Luminumbra::Rendering namespace.
 #include "SkyAtmosphereLut.ipp"
+
+std::vector<Luminumbra::Rendering::Rhi::EmbeddedShader>
+Luminumbra::Rendering::Rhi::atmosphere_shaders() {
+    const auto& kernels = kAtmosphereKernels;
+    return {{"sky_transmittance", {}, {}, std::string(kernels.transmittance)},
+            {"sky_multiscatter", {}, {}, std::string(kernels.multiscatter)},
+            {"sky_view", {}, {}, std::string(kernels.sky_view)}};
+}
 
 namespace Luminumbra::Rendering {
 using GlResources = Rhi::Gl::Resources;

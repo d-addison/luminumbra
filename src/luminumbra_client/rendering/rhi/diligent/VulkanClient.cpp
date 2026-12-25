@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <optional>
+#include <utility>
 
 namespace Luminumbra::Rendering::Rhi {
 namespace {
@@ -29,12 +30,22 @@ int frames_until_loss() {
     return frames ? std::atoi(frames->c_str()) : 0;
 }
 
+// Makes a developer build as strict as a packaged one.
+bool requires_modules() {
+    const auto mode = Core::ReadEnvironment("LUMIN_VULKAN_MODULES");
+    return mode && *mode == "require";
+}
+
 class VulkanClient final : public ClientBackend {
 public:
     ~VulkanClient() override {
         if (current_ == this)
             current_ = nullptr;
         if (device_) {
+            const auto& shaders = device_->shaders();
+            LUMINUMBRA_CORE_INFO("Vulkan shaders: {} from the module file, {} compiled in play",
+                                 shaders.from_modules,
+                                 shaders.compiled_here);
             measure_memory();
             if (peak_memory_.budget_bytes > 0)
                 LUMINUMBRA_CORE_INFO("{}", memory_report(peak_memory_));
@@ -46,7 +57,7 @@ public:
         report();
     }
 
-    bool open(GLFWwindow& window, std::string& error) {
+    bool open(GLFWwindow& window, std::string& error, const VulkanOptions& options) {
         Diligent::NativeWindow native;
         if (!native_window(window, native)) {
             error = "Vulkan needs a window of X11 or Windows, and this one is neither";
@@ -61,6 +72,8 @@ public:
         }
         device_ = std::move(made.device);
         LUMINUMBRA_CORE_INFO("{}", capability_report(device_->snapshot()));
+        if (!supply_shaders(options, error))
+            return false;
         int width = 0, height = 0;
         glfwGetFramebufferSize(&window, &width, &height);
         window_ = Window::open(
@@ -135,6 +148,27 @@ public:
     }
 
 private:
+    bool supply_shaders(const VulkanOptions& options, std::string& error) {
+        const bool require = options.require_modules || requires_modules();
+        if (options.modules.empty() && !require)
+            return true;
+        auto& shaders = device_->shaders();
+        std::string reason;
+        auto modules = ShaderModules::load(options.modules, reason);
+        if (modules) {
+            shaders.modules = std::move(*modules);
+        } else if (require) {
+            error = "the compiled shaders cannot be used: " + reason;
+            return false;
+        } else {
+            LUMINUMBRA_CORE_WARN("[Vulkan] {} cannot be used: {}. Every shader is compiled now.",
+                                 module_file_name,
+                                 reason);
+        }
+        shaders.policy = require ? ModulePolicy::Require : ModulePolicy::Prefer;
+        return true;
+    }
+
     void measure_memory() {
         const auto use = device_->memory_use();
         if (use && use->used_bytes >= peak_memory_.used_bytes)
@@ -161,9 +195,10 @@ private:
 };
 } // namespace
 
-std::unique_ptr<ClientBackend> open_vulkan_client(GLFWwindow& window, std::string& error) {
+std::unique_ptr<ClientBackend>
+open_vulkan_client(GLFWwindow& window, std::string& error, const VulkanOptions& options) {
     auto client = std::make_unique<VulkanClient>();
-    if (!client->open(window, error))
+    if (!client->open(window, error, options))
         return nullptr;
     return client;
 }

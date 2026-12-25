@@ -135,6 +135,7 @@ class FakeClient:
                                                            encoding="utf-8")
             return 0
         wanted = environment["LUMIN_RHI"]
+        assert (environment.get("LUMIN_VULKAN_MODULES") == "require") == (wanted == "vulkan")
         if "LUMIN_RHI_LOSE_AFTER" in environment:
             log.write_text(REPORT + backend.LOSS + "\n", encoding="utf-8")
             return self.loss_exit

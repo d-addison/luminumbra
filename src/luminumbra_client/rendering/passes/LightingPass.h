@@ -41,6 +41,7 @@ public:
     const FarSunStats& far_sun_stats() const noexcept {
         return m_far_sun_stats;
     }
+    static const char* far_sun_source();
     LightingPass();
     ~LightingPass();
 

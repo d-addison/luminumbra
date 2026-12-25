@@ -17,6 +17,34 @@ if(MINGW)
 endif()
 endif()
 
+# The shaders of the Vulkan backend, compiled with the game and placed beside it.
+if(LUMINUMBRA_ENABLE_DILIGENT AND NOT LUMINUMBRA_ENGINE_ONLY)
+    add_executable(luminumbra_vulkan_modules rendering/vulkan_modules.cpp)
+    target_include_directories(luminumbra_vulkan_modules PRIVATE "${CMAKE_SOURCE_DIR}/src")
+    target_include_directories(luminumbra_vulkan_modules SYSTEM PRIVATE
+        "${diligentcore_SOURCE_DIR}/Graphics/ShaderTools/include"
+        "${diligentcore_SOURCE_DIR}/ThirdParty/SPIRV-Tools/include")
+    target_link_libraries(luminumbra_vulkan_modules PRIVATE
+        luminumbra_rhi_vulkan Diligent-ShaderTools SPIRV-Tools-static nlohmann_json::nlohmann_json)
+    luminumbra_configure_first_party_target(luminumbra_vulkan_modules)
+    luminumbra_pin_fp_determinism(luminumbra_vulkan_modules)
+    if(MINGW)
+        target_link_options(luminumbra_vulkan_modules PRIVATE -municode)
+    endif()
+    file(GLOB _vulkan_shader_files CONFIGURE_DEPENDS
+        "${CMAKE_SOURCE_DIR}/res/shaders/*.vert" "${CMAKE_SOURCE_DIR}/res/shaders/*.frag"
+        "${CMAKE_SOURCE_DIR}/res/shaders/*.comp" "${CMAKE_SOURCE_DIR}/res/shaders/*.glsl")
+    set(LUMINUMBRA_VULKAN_MODULES "${CMAKE_BINARY_DIR}/bin/vulkan.modules" CACHE INTERNAL
+        "Vulkan shaders compiled with the game")
+    add_custom_command(OUTPUT "${LUMINUMBRA_VULKAN_MODULES}"
+        COMMAND luminumbra_vulkan_modules --root "${CMAKE_SOURCE_DIR}"
+            --out "${LUMINUMBRA_VULKAN_MODULES}"
+        DEPENDS luminumbra_vulkan_modules ${_vulkan_shader_files}
+            "${CMAKE_CURRENT_SOURCE_DIR}/ci/shader_programs.json"
+        COMMENT "Compiling the Vulkan shaders" VERBATIM)
+    add_custom_target(vulkan_modules ALL DEPENDS "${LUMINUMBRA_VULKAN_MODULES}")
+endif()
+
 option(LUMINUMBRA_BUILD_TOOLS "Build optional command-line content tools" OFF)
 if(LUMINUMBRA_BUILD_TOOLS OR BUILD_TESTING)
     add_executable(luminumbra_active_regions_bench active_regions_bench.cpp)
