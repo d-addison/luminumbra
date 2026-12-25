@@ -36,6 +36,9 @@
 #include "app/GameScreens.h"
 #include "app/InputCallbacks.h"
 #include "app/UiInputRouter.h"
+#include "input/GamepadGate.h"
+#include "input/GamepadInput.h"
+#include "input/GlfwGamepadBackend.h"
 #include "session/PlayTogetherMenu.h"
 #include "ui/ContainerPage.h"
 #include "ui/Rml_UIManager.h"
@@ -345,6 +348,72 @@ bool Shown(Rml::ElementDocument* page, const char* id) {
     return element && !element->IsClassSet("hidden");
 }
 } // namespace
+
+// From the state that GLFW reports for a pad to the place that is chosen on the page.
+TEST_F(HudKeyboardTest, TheDpadWalksThePlacesOfAChest) {
+    namespace UI = Luminumbra::Client::UI;
+    using namespace Luminumbra::Client::Input;
+    struct Pad final : IGamepadBackend {
+        GLFWgamepadstate state{};
+        const char* Name() const override {
+            return "test";
+        }
+        GamepadRawState Poll() override {
+            return ConvertGlfwGamepadState(0, state);
+        }
+    } backend;
+    backend.state.axes[GLFW_GAMEPAD_AXIS_LEFT_TRIGGER] = -1;
+    backend.state.axes[GLFW_GAMEPAD_AXIS_RIGHT_TRIGGER] = -1;
+    GamepadInput pad(backend);
+    const auto frame = [&] {
+        const auto play = pad.Poll(MakeGamepadGate(router));
+        EXPECT_TRUE(play.pressed.none()) << "the player must not act";
+        Luminumbra::Client::App::DispatchUiNavigation(context.window(), pad);
+        ui->Update();
+    };
+    const auto tap = [&](int button) {
+        backend.state.buttons[button] = GLFW_PRESS;
+        frame();
+        backend.state.buttons[button] = GLFW_RELEASE;
+        frame();
+    };
+    const auto focus = [&] {
+        const auto* element = ui->GetContext()->GetFocusElement();
+        return element ? element->GetId() : std::string();
+    };
+    for (const auto size : {Rml::Vector2i(800, 600), Rml::Vector2i(3440, 1440)}) {
+        SCOPED_TRACE(size.x);
+        glfwSetWindowSize(context.window(), size.x, size.y);
+        Luminumbra::Client::App::SetContainerOpen(context.window(), 3);
+        ui->Update();
+        auto* page = FindDocumentByBodyId(ui->GetContext(), "container");
+        ASSERT_NE(page, nullptr);
+        UI::ContainerView view;
+        view.title = "Chest";
+        view.rows.resize(8);
+        view.rows[0] = {.name = "Log", .count = 2, .picture = "item-shape-log", .can_move = true};
+        view.pack.resize(12);
+        UI::DrawContainer(*page, view);
+        frame();
+        frame();
+        ASSERT_EQ(focus(), "chest_0_move");
+        tap(GLFW_GAMEPAD_BUTTON_DPAD_RIGHT);
+        EXPECT_EQ(focus(), "chest_1_move");
+        tap(GLFW_GAMEPAD_BUTTON_DPAD_DOWN);
+        EXPECT_EQ(focus(), "chest_5_move");
+        tap(GLFW_GAMEPAD_BUTTON_DPAD_LEFT);
+        EXPECT_EQ(focus(), "chest_4_move");
+        tap(GLFW_GAMEPAD_BUTTON_DPAD_UP);
+        EXPECT_EQ(focus(), "chest_0_move");
+        // Across to the pack beside the chest, without a shoulder button.
+        for (int step = 0; step < 4; ++step)
+            tap(GLFW_GAMEPAD_BUTTON_DPAD_RIGHT);
+        EXPECT_EQ(focus(), "pack_0_move");
+        tap(GLFW_GAMEPAD_BUTTON_B);
+        EXPECT_EQ(app.hud.containerOpen, 0u);
+        EXPECT_TRUE(router.GameplayAllowed());
+    }
+}
 
 TEST_F(HudKeyboardTest, AContainerTakesTheInputAndEscapeGivesItBack) {
     EXPECT_FALSE(SampleDrop(GLFW_RELEASE));
