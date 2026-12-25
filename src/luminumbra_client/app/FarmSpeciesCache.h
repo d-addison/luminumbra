@@ -1,6 +1,7 @@
 #pragma once
 
 #include "HearthUse.h"
+#include "game/WildlifeCapture.h"
 #include "luminumbra_common/ai/CreatureSpeciesRegistry.h"
 #include "luminumbra_common/foliage/SpeciesRegistry.h"
 #include "luminumbra_common/systems/FarmingSystem.h"
@@ -87,6 +88,7 @@ struct HudGameState {
     HearthUse hearthUse;
     std::string usePrompt;
     std::string usePromptShown;
+    Luminumbra::Client::WildlifeCapture wildlifeCapture;
 };
 
 } // namespace Luminumbra::Client::App

@@ -299,6 +299,7 @@ set(CLIENT_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/audio/EnvironmentalAudioSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/ForagerNest.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/VisitedWildlife.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/WildlifeCapture.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/WildlifePresentation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/WildlifeViewfinder.cpp
     ${CMAKE_CURRENT_LIST_DIR}/session/SessionCredentials.cpp

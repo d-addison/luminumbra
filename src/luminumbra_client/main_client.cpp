@@ -87,7 +87,6 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "debug/widgets/PassiveDeveloperWidgets.h"
 #include "debug/widgets/RenderControlWidgets.h"
 #include "game/WildlifePresentation.h"
-#include "game/WildlifeViewfinder.h"
 #include "input/GamepadGate.h"
 #include "input/GlfwGamepadBackend.h"
 #include "luminumbra_common/ai/CreatureSpeciesRegistry.h" // species metadata for interactive spawning
@@ -401,78 +400,6 @@ static bool PhotographsWildlife(const ClientAppContext& app,
                                 const Luminumbra::world::GameSession* session) {
     return app.capture.timelapse_creatures && app.capture.timelapse_frames > 0 && session &&
            UsesRegionalWildlife(*session);
-}
-
-// Points the camera at the animal of the picture. False when no living animal can be seen.
-static bool FrameWildlife(ClientAppContext& app,
-                          Luminumbra::world::GameSession& session,
-                          const entt::registry& registry,
-                          const Luminumbra::Client::WorldScatter* scatter,
-                          Luminumbra::Rendering::Camera& camera,
-                          float aspect) {
-    namespace Cl = Luminumbra::Client;
-    auto& capture = app.capture;
-    const auto* world = session.GetWorldSystem();
-    const auto* table = session.GetSpeciesTable();
-    if (!world || !table)
-        return false;
-    std::uint16_t wanted = 0;
-    if (!capture.timelapse_species.empty()) {
-        const auto* kind = table->FindByName(capture.timelapse_species);
-        if (!kind)
-            return false;
-        wanted = kind->species_id();
-    }
-    const auto all = Cl::DrawnWildlife(registry);
-    auto subjects = all;
-    std::erase_if(subjects,
-                  [&](const auto& animal) { return wanted != 0 && animal.species != wanted; });
-    const Luminumbra::Vec3 origin = session.GetMetadata().spawnPoint;
-    std::vector<Cl::WildlifeObstacle> obstacles;
-    Cl::WildlifeSurroundings around{
-        .ground = [&](float x, float z) { return world->GetTerrainHeightAt(x, z); },
-        .water = [&](float x, float z) { return world->WaterLevelAt(x, z); },
-        .vertical_fov_degrees = camera.Zoom,
-        .aspect = aspect};
-    if (const auto* physics = session.GetPhysicsSystem())
-        around.blocked = [physics](const glm::vec3& from, const glm::vec3& to) {
-            return physics->world_blocks(from, to);
-        };
-    std::ranges::stable_sort(subjects, {}, [&](const auto& animal) {
-        const bool kept = capture.wildlife_shot && capture.wildlife_shot->entity == animal.entity;
-        return kept ? -1.0f : glm::distance(animal.feet, origin);
-    });
-    // One animal at a time, so only the plants and rocks around it are looked up.
-    for (const auto& subject : subjects) {
-        obstacles.clear();
-        if (scatter)
-            Cl::AddScatterObstacles(*scatter, subject.feet, obstacles);
-        around.obstacles = obstacles;
-        const auto shot =
-            Cl::ChooseWildlifeShot({&subject, 1},
-                                   all,
-                                   origin,
-                                   around,
-                                   capture.wildlife_shot ? &*capture.wildlife_shot : nullptr);
-        if (!shot)
-            continue;
-        if (!capture.wildlife_shot || capture.wildlife_shot->entity != shot->entity) {
-            const auto* kind = table->Find(shot->species);
-            LUMINUMBRA_CORE_INFO("Timelapse-creatures: framing {} from {:.1f} m, {:.0f} m from the "
-                                 "spawn point",
-                                 kind ? kind->id : std::to_string(shot->species),
-                                 shot->distance,
-                                 glm::distance(subject.feet, origin));
-        }
-        capture.wildlife_shot = shot;
-        const glm::vec3 d = glm::normalize(shot->target - shot->camera);
-        camera.Position = shot->camera;
-        camera.Yaw = glm::degrees(std::atan2(d.z, d.x));
-        camera.Pitch = glm::degrees(std::asin(std::clamp(d.y, -1.0f, 1.0f)));
-        camera.updateCameraVectors();
-        return true;
-    }
-    return false;
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
@@ -974,7 +901,7 @@ static bool CaptureTimelapseFrame(ClientAppContext& g_app,
                 if (!captured)
                     return false;
                 ++g_app.capture.timelapse_captured;
-                if (const auto& shot = g_app.capture.wildlife_shot) {
+                if (const auto& shot = g_app.hud.game->wildlifeCapture.shot) {
                     const auto* table = gameSession->GetSpeciesTable();
                     const auto* kind = table ? table->Find(shot->species) : nullptr;
                     LUMINUMBRA_CORE_INFO(
@@ -2456,7 +2383,8 @@ int main(int argc, char* argv[]) {
     g_app.capture.timelapse_season = HasCommandLineFlag(argc, argv, "--timelapse-season");
     g_app.capture.timelapse_creatures = HasCommandLineFlag(argc, argv, "--timelapse-creatures");
     // One species id for --timelapse-creatures in a world with regional animals.
-    g_app.capture.timelapse_species = GetCommandLineOption(argc, argv, "--timelapse-species", "");
+    g_app.hud.game->wildlifeCapture.species =
+        GetCommandLineOption(argc, argv, "--timelapse-species", "");
     g_app.capture.timelapse_living = HasCommandLineFlag(argc, argv, "--timelapse-living");
     g_app.capture.timelapse_calm = HasCommandLineFlag(argc, argv, "--timelapse-calm");
     if (g_app.capture.timelapse_calm)
@@ -7086,9 +7014,9 @@ int main(int argc, char* argv[]) {
                     // Stream above the spawn canopy. Aim after the simulation tick and clock pin.
                     const auto sp = gameSession->GetMetadata().spawnPoint;
                     g_camera->Position = glm::vec3(sp.x, sp.y + 30.0f, sp.z);
-                } else if (g_app.capture.wildlife_shot && g_camera) {
+                } else if (g_app.hud.game->wildlifeCapture.shot && g_camera) {
                     // Aimed after the simulation tick (FrameWildlife). Stream around it here.
-                    g_camera->Position = g_app.capture.wildlife_shot->camera;
+                    g_camera->Position = g_app.hud.game->wildlifeCapture.shot->camera;
                 } else if (g_app.capture.timelapse_frames > 0 && g_camera && gameSession) {
                     // FIXED timelapse camera: elevated, looking down at the grove around spawn.
                     // NOT tied to the (settling) player physics, so it can never fall through the
@@ -7369,7 +7297,7 @@ int main(int argc, char* argv[]) {
                             // black" bug). g_app.capture.fixed_cam covers the capture/showcase
                             // path; the scenario smokes keep their existing behaviour.
                             const bool cam_anchored =
-                                (g_app.capture.fixed_cam || g_app.capture.wildlife_shot ||
+                                (g_app.capture.fixed_cam || g_app.hud.game->wildlifeCapture.shot ||
                                  ((scenario_config.lod_ground_smoke() ||
                                    scenario_config.water_visual_smoke() ||
                                    scenario_config.material_visual_smoke() ||
@@ -8093,31 +8021,32 @@ int main(int argc, char* argv[]) {
                                                              g_app.foragers.antTime,
                                                              g_camera->Position);
                     }
-                    if (g_camera && (seeking_wildlife ||
-                                     (timelapse_mode_prepared && !g_app.capture.wildlife_lost &&
-                                      PhotographsWildlife(g_app, gameSession.get())))) {
+                    if (g_camera &&
+                        (seeking_wildlife ||
+                         (timelapse_mode_prepared && !g_app.hud.game->wildlifeCapture.lost &&
+                          PhotographsWildlife(g_app, gameSession.get())))) {
                         const auto tick = gameSession->GetSimulationTickCount();
-                        if (seeking_wildlife && g_app.capture.wildlife_seek_frames++ == 0)
-                            g_app.capture.wildlife_seek_tick = tick;
-                        const auto ticks = tick - g_app.capture.wildlife_seek_tick;
+                        if (seeking_wildlife && g_app.hud.game->wildlifeCapture.seek_frames++ == 0)
+                            g_app.hud.game->wildlifeCapture.seek_tick = tick;
+                        const auto ticks = tick - g_app.hud.game->wildlifeCapture.seek_tick;
                         // Let the nearer animals wake up before one is chosen.
                         const bool settled = !seeking_wildlife || ticks >= kWildlifeSettleTicks;
-                        if (settled &&
-                            FrameWildlife(g_app,
-                                          *gameSession,
-                                          gameSession->GetRegistry(),
-                                          scatter_content.get(),
-                                          *g_camera,
-                                          static_cast<float>(renderPipeline.screen_width()) /
-                                              static_cast<float>(
-                                                  std::max(1u, renderPipeline.screen_height())))) {
+                        if (settled && g_app.hud.game->wildlifeCapture.Frame(
+                                           *gameSession,
+                                           gameSession->GetRegistry(),
+                                           scatter_content.get(),
+                                           *g_camera,
+                                           static_cast<float>(renderPipeline.screen_width()) /
+                                               static_cast<float>(
+                                                   std::max(1u, renderPipeline.screen_height())))) {
                             if (seeking_wildlife) {
                                 timelapse_mode_prepared = true;
                                 timelapse_presentation_gate.restart_for_view();
                             }
                         } else if (!seeking_wildlife || ticks >= kWildlifeSeekTicks ||
-                                   g_app.capture.wildlife_seek_frames >= kWildlifeSeekFrames) {
-                            const auto& wanted = g_app.capture.timelapse_species;
+                                   g_app.hud.game->wildlifeCapture.seek_frames >=
+                                       kWildlifeSeekFrames) {
+                            const auto& wanted = g_app.hud.game->wildlifeCapture.species;
                             const auto* table = gameSession->GetSpeciesTable();
                             if (!wanted.empty() && !(table && table->FindByName(wanted)))
                                 LUMINUMBRA_CORE_ERROR("Timelapse-creatures: unknown species '{}'",
@@ -8128,7 +8057,7 @@ int main(int argc, char* argv[]) {
                                 wanted.empty() ? "animal" : wanted,
                                 Luminumbra::Client::DrawnWildlife(gameSession->GetRegistry())
                                     .size());
-                            g_app.capture.wildlife_lost = true;
+                            g_app.hud.game->wildlifeCapture.lost = true;
                             capture_failure(g_app.capture.timelapse_dir / "timelapse.json",
                                             "timelapse_no_living_animal_in_view");
                         }
@@ -9130,7 +9059,7 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        if (g_app.capture.timelapse_frames > 0 && !g_app.capture.wildlife_lost) {
+        if (g_app.capture.timelapse_frames > 0 && !g_app.hud.game->wildlifeCapture.lost) {
             if (!CaptureTimelapseFrame(g_app,
                                        window_host,
                                        window,
