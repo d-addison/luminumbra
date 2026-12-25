@@ -4415,9 +4415,13 @@ TEST(RenderSmokeTest, AmbientDustWarmsOnlySunlitShafts) {
             // Subtract an uncovered pixel on the same half-float target.
             return glm::vec3(pixels[16] - pixels[0]);
         };
+    // The motes are fainter than at first (peak 0.26, not 0.42), so the backdrop is bright enough
+    // for their colours to differ by three half-float steps, and the sum still stays below 1.
+    const float peak_alpha = peak("color_a_curve");
+    const float backdrop = 0.84f;
     for (int alpha_batch : {0, 1}) {
         glUniform1i(glGetUniformLocation(program, "u_alphaBlendBatch"), alpha_batch);
-        const auto delta = contribution(1, 1, 1, 0.435f);
+        const auto delta = contribution(1, 1, 1, backdrop);
         const auto rgb =
             (testing::Message() << delta.r << ", " << delta.g << ", " << delta.b).GetString();
         RecordProperty(alpha_batch ? "alpha_rgb" : "additive_rgb", rgb);
@@ -4427,21 +4431,21 @@ TEST(RenderSmokeTest, AmbientDustWarmsOnlySunlitShafts) {
         EXPECT_GT(delta.r, delta.g + kMargin);
         EXPECT_GT(delta.g, delta.b + kMargin);
         EXPECT_GT(delta.b, 0.0f);
-        EXPECT_LE(delta.r, 0.435f * 0.42f) << "stay inside the original peak gain";
+        EXPECT_LE(delta.r, backdrop * peak_alpha) << "stay inside the peak gain";
         // At UV radius 0.25 the sprite mask is still full but the core has faded.
         glVertexAttrib3f(0, kCenter + 0.5f * peak("size_curve"), 0, -1.5f);
-        const auto rim = contribution(1, 1, 1, 0.435f);
+        const auto rim = contribution(1, 1, 1, backdrop);
         EXPECT_GT(delta.r, rim.r + kMargin);
         EXPECT_GT(rim.r, 0.7f * delta.r) << "only a faint core";
         glVertexAttrib3f(0, kCenter, 0, -1.5f);
-        EXPECT_EQ(contribution(1, 0, 1, 0.435f), glm::vec3(0)) << "occluded mote";
+        EXPECT_EQ(contribution(1, 0, 1, backdrop), glm::vec3(0)) << "occluded mote";
         EXPECT_EQ(contribution(1, 1, 0, 0.135f), glm::vec3(0)) << "shaded ground";
-        EXPECT_EQ(contribution(0, 1, 1, 0.435f), glm::vec3(0)) << "ambient alone";
+        EXPECT_EQ(contribution(0, 1, 1, backdrop), glm::vec3(0)) << "ambient alone";
     }
     probe.texture(2, {glm::vec4(0.5f, 0, 0, 0)}); // Back-facing ground.
-    EXPECT_EQ(contribution(1, 1, 1, 0.435f), glm::vec3(0));
+    EXPECT_EQ(contribution(1, 1, 1, backdrop), glm::vec3(0));
     glUniform3f(glGetUniformLocation(program, "u_sunDirection"), 0, 0.8f, -0.6f);
-    EXPECT_EQ(contribution(1, 1, 1, 0.435f), glm::vec3(0)) << "sun below horizon";
+    EXPECT_EQ(contribution(1, 1, 1, backdrop), glm::vec3(0)) << "sun below horizon";
     glUniform3f(glGetUniformLocation(program, "u_sunDirection"), 0, -0.8f, -0.6f);
     probe.texture(2, {glm::vec4(0.5f, 1, 0, 0)});
     probe.texture(3, {glm::vec4(0)});
@@ -7609,11 +7613,31 @@ TEST(RenderSmokeTest, RoughAmbientReflectionMatchesIntegratedGgx) {
     const auto grazing_gloss = render(0.05f, 0.0f);
     EXPECT_GT(grazing_gloss.r, 0.8f);
     EXPECT_LE(grazing_gloss.r, 1.0f);
-    for (const float ndv : {1.0f, 0.1f}) {
-        const auto matte_water = render(1.0f, ndv, 200);
-        EXPECT_FLOAT_EQ(matte_water.r, 4.0f / 255.0f);
-        EXPECT_FLOAT_EQ(matte_water.g, 4.0f / 255.0f);
-        EXPECT_FLOAT_EQ(matte_water.b, 4.0f / 255.0f);
+    // Far water continues the live water, so it keeps that look and not a matte sheet. The probe
+    // has no sun, so no glint, and the shader has the default sky and light of the live surface.
+    const auto far_water = [&](float up) {
+        const glm::vec3 shallow(0.10f, 0.40f, 0.38f), deep(0.02f, 0.15f, 0.25f);
+        const glm::vec3 sky(0.45f, 0.68f, 0.95f);
+        const auto smooth = [](float edge, float x) {
+            const float t = std::clamp(x / edge, 0.0f, 1.0f);
+            return t * t * (3.0f - 2.0f * t);
+        };
+        const float haze = 1.2f * glm::dot(sky, glm::vec3(0.2126f, 0.7152f, 0.0722f));
+        const auto above = glm::mix(glm::vec3(haze), sky, smooth(1.0f, up));
+        const auto mirrored = glm::mix(deep, above, glm::mix(0.45f, 1.0f, smooth(0.5f, up)));
+        const float fresnel = glm::mix(0.08f, 0.95f, std::pow(1.0f - up, 3.0f));
+        const auto linear = glm::mix(glm::mix(shallow, deep, 0.6f), mirrored * 0.7f, fresnel);
+        return display.pixel(glm::vec4(linear, 1.0f));
+    };
+    for (const float ndv : {1.0f, 0.5f, 0.1f}) {
+        SCOPED_TRACE(::testing::Message() << "far water N.V=" << ndv);
+        const auto expected = far_water(ndv);
+        for (const float roughness : {0.2f, 1.0f}) {
+            const auto water = render(roughness, ndv, 200);
+            EXPECT_NEAR(water.r, expected.r, 0.01);
+            EXPECT_NEAR(water.g, expected.g, 0.01);
+            EXPECT_NEAR(water.b, expected.b, 0.01);
+        }
     }
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
     glDeleteProgram(program);
