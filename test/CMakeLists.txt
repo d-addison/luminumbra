@@ -6385,6 +6385,9 @@ set_tests_properties(RegionAuthorityWiringContract PROPERTIES TIMEOUT 30)
 add_test(NAME BodyHostCutover.Writers COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/test/tools/test_body_host_cutover.py Writers)
 set_tests_properties(BodyHostCutover.Writers PROPERTIES TIMEOUT 30)
+add_test(NAME ModelPackChecker COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/test/tools/test_check_model_pack.py)
+set_tests_properties(ModelPackChecker PROPERTIES LABELS "tools" TIMEOUT 60)
 add_test(NAME BodyAQualification.Evidence COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_body_a_evidence.py)
 set_tests_properties(BodyAQualification.Evidence PROPERTIES TIMEOUT 30)

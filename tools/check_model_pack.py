@@ -1,0 +1,257 @@
+#!/usr/bin/env python3
+"""Check a finished character or animal model against what the game loads.
+
+    check_model_pack.py kit      <body_rig.manifest.json>
+    check_model_pack.py character <pack dir> [--races data/common/game/races.json]
+    check_model_pack.py creature <species dir> <species id> [--own FILE | --presentation FILE]
+
+A pack dir is what is installed below game-assets/characters/<name>/ (it holds
+character.json) or game-assets/creatures/<species>/. The contract is in
+docs/character-assets.md. Prints one line for each problem and exits 1 when any is an error.
+Warnings (a clip a model could still add) do not fail it. What it cannot see, and the model
+agents must look at themselves: which way the model faces (+Z, +Y up), the triangle ranges of
+the head against the mesh, and whether the textures look right.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import struct
+import sys
+from pathlib import Path
+
+CHARACTER_SCHEMA = "luminumbra.character_pack.v1"
+KIT_SCHEMA = "luminumbra.body_rig.manifest.v2"
+ROLES = ("player", "visitor", "villager")
+# The kit loader refuses a biped kit without these.
+CORE_CLIPS = ("idle", "run", "stance", "walk")
+# Chosen by speed and stance. A missing one falls back to the nearest, so it only warns.
+MOVE_CLIPS = ("crouch", "crouch_walk", "crawl", "grip", "wall_pull")
+FLIGHT_CLIPS = ("unfold", "take_off", "fly", "glide", "land", "fold")
+SKINNED_TEXTURE = 256
+ID = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+FILE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$")
+LTEX_MAGIC = b"LTEX"
+
+
+class Report:
+    def __init__(self) -> None:
+        self.errors: list[str] = []
+        self.warnings: list[str] = []
+
+    def error(self, text: str) -> None:
+        self.errors.append(text)
+
+    def warn(self, text: str) -> None:
+        self.warnings.append(text)
+
+
+def sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def inside(base: Path, name: str, report: Report, what: str) -> Path | None:
+    """The file `name` of the pack, or None when it escapes the pack or is not there."""
+    parts = Path(name).parts
+    if not name or Path(name).is_absolute() or ".." in parts or "\\" in name:
+        report.error(f"{what}: '{name}' must stay inside the pack")
+        return None
+    path = base.joinpath(*parts)
+    if not path.is_file():
+        report.error(f"{what}: '{name}' is not there")
+        return None
+    return path
+
+
+def check_texture(path: Path, report: Report, what: str) -> None:
+    """The skinned texture sets are 256 x 256, four channels, in .ltex."""
+    head = path.read_bytes()[:17]
+    if len(head) < 17 or head[:4] != LTEX_MAGIC:
+        report.error(f"{what}: {path.name} is not an .ltex file")
+        return
+    version, _mips, width, height, channels = struct.unpack("<HHIIB", head[4:17])
+    if version != 1:
+        report.error(f"{what}: {path.name} is .ltex version {version}, the game reads 1")
+    elif (width, height, channels) != (SKINNED_TEXTURE, SKINNED_TEXTURE, 4):
+        report.error(
+            f"{what}: {path.name} is {width}x{height} with {channels} channels; "
+            f"a character or animal texture is {SKINNED_TEXTURE}x{SKINNED_TEXTURE} RGBA"
+        )
+
+
+def check_kit(manifest_path: Path, report: Report, what: str) -> set[str]:
+    """Verifies one body kit and returns the names of its clips."""
+    try:
+        manifest = json.loads(manifest_path.read_text())
+    except (OSError, ValueError) as error:
+        report.error(f"{what}: {manifest_path.name} cannot be read: {error}")
+        return set()
+    if manifest.get("schema") != KIT_SCHEMA:
+        report.error(f"{what}: schema must be {KIT_SCHEMA}")
+        return set()
+    base = manifest_path.parent
+    mesh = manifest.get("mesh", {}).get("file", "")
+    stem = Path(mesh).stem + "."
+    listed = [manifest.get("mesh", {}), manifest.get("companion", {})]
+    listed += manifest.get("clips", [])
+    for entry in listed:
+        path = inside(base, entry.get("file", ""), report, what)
+        if path is None:
+            continue
+        if sha256(path) != entry.get("sha256"):
+            report.error(f"{what}: {entry['file']} is not the file the manifest was made for")
+        if path.stat().st_size != entry.get("bytes"):
+            report.error(f"{what}: {entry['file']} has another size than the manifest says")
+    names: set[str] = set()
+    for entry in manifest.get("clips", []):
+        file = entry.get("file", "")
+        if not (file.startswith(stem) and file.endswith(".lanim") and len(file) > len(stem) + 6):
+            report.error(f"{what}: clip {file} must be named <mesh stem>.<clip>.lanim")
+            continue
+        names.add(file[len(stem) : -len(".lanim")])
+    for clip in CORE_CLIPS:
+        if clip not in names:
+            report.error(f"{what}: the kit has no '{clip}' clip, which every body kit needs")
+    for clip in MOVE_CLIPS:
+        if clip not in names:
+            report.warn(f"{what}: no '{clip}' clip; the nearest clip is drawn instead")
+    return names
+
+
+def check_head_hidden(entry: object, report: Report, what: str) -> None:
+    if not isinstance(entry, list) or not entry:
+        report.warn(f"{what}: no head_hidden ranges; the own view would show the inside of the head")
+        return
+    for index, item in enumerate(entry):
+        ok = (
+            isinstance(item, dict)
+            and set(item) == {"first", "count"}
+            and all(isinstance(item[k], int) and not isinstance(item[k], bool) for k in item)
+            and item["first"] >= 0
+            and item["count"] > 0
+        )
+        if not ok:
+            report.error(f"{what}: head_hidden[{index}] must be {{first, count}}, whole triangles")
+
+
+def check_character(root: Path, races: Path | None, report: Report) -> None:
+    pack_file = root / "character.json"
+    try:
+        pack = json.loads(pack_file.read_text())
+    except (OSError, ValueError) as error:
+        report.error(f"character.json cannot be read: {error}")
+        return
+    if pack.get("schema") != CHARACTER_SCHEMA:
+        report.error(f"character.json: schema must be {CHARACTER_SCHEMA}")
+    race = pack.get("race", "")
+    if not isinstance(race, str) or not ID.match(race):
+        report.error("character.json: race must be a race id such as lowhead or dipsnout")
+    elif races is not None:
+        known = json.loads(races.read_text()).get("races", {})
+        if race not in known:
+            report.error(f"character.json: race '{race}' is not in {races.name}")
+    scale = pack.get("scale", 1.0)
+    if not isinstance(scale, (int, float)) or not 0.1 <= scale <= 10:
+        report.error("character.json: scale must be between 0.1 and 10")
+    roles = pack.get("roles", {})
+    if not isinstance(roles, dict) or not roles:
+        report.error("character.json: roles must name at least one role")
+        return
+    for name, role in roles.items():
+        what = f"role {name}"
+        if name not in ROLES:
+            report.error(f"{what}: the roles are {', '.join(ROLES)}")
+            continue
+        kit = inside(root, role.get("kit", ""), report, what + " kit")
+        if kit is not None:
+            check_kit(kit, report, what)
+        for key in ("albedo", "normal"):
+            if key not in role:
+                report.warn(f"{what}: no {key} texture; the body is drawn flat")
+                continue
+            path = inside(root, role[key], report, f"{what} {key}")
+            if path is not None:
+                check_texture(path, report, f"{what} {key}")
+        if name == "player":
+            check_head_hidden(role.get("head_hidden"), report, what)
+            if "hand" in role and not (isinstance(role["hand"], str) and ID.match(role["hand"])):
+                report.error(f"{what}: hand must be the id of a socket of the kit")
+
+
+def check_creature(root: Path, species: str, own: dict, report: Report) -> None:
+    what = f"species {species}"
+    for key in ("mesh", "idle_clip", "walk_clip", "albedo", "normal", "gait"):
+        if key not in own:
+            report.error(f"{what}: the own entry has no '{key}'")
+            continue
+        path = inside(root, own[key], report, f"{what} {key}")
+        if path is None:
+            continue
+        if key in ("albedo", "normal"):
+            check_texture(path, report, f"{what} {key}")
+        if key == "gait":
+            try:
+                gait = json.loads(path.read_text())
+            except ValueError as error:
+                report.error(f"{what}: {own[key]} is not JSON: {error}")
+                continue
+            if species not in gait.get("species", {}):
+                report.error(f"{what}: {own[key]} has no entry for '{species}' under 'species'")
+    clips = own.get("clips", {})
+    for clip, file in clips.items():
+        if clip not in FLIGHT_CLIPS:
+            report.error(f"{what}: clips has unknown clip '{clip}'")
+        else:
+            inside(root, file, report, f"{what} clip {clip}")
+    if clips:
+        for clip in FLIGHT_CLIPS:
+            if clip not in clips:
+                report.warn(f"{what}: no '{clip}' clip; a neighbouring flight clip is drawn")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    sub = parser.add_subparsers(dest="what", required=True)
+    kit = sub.add_parser("kit")
+    kit.add_argument("manifest", type=Path)
+    character = sub.add_parser("character")
+    character.add_argument("pack", type=Path)
+    character.add_argument("--races", type=Path)
+    creature = sub.add_parser("creature")
+    creature.add_argument("pack", type=Path)
+    creature.add_argument("species")
+    creature.add_argument("--own", type=Path, help="JSON file holding the own entry")
+    creature.add_argument(
+        "--presentation",
+        type=Path,
+        default=Path(__file__).resolve().parents[1] / "data/common/creatures/presentation.json",
+    )
+    args = parser.parse_args()
+    report = Report()
+    if args.what == "kit":
+        check_kit(args.manifest, report, args.manifest.name)
+    elif args.what == "character":
+        check_character(args.pack, args.races, report)
+    else:
+        if args.own is not None:
+            own = json.loads(args.own.read_text())
+        else:
+            row = json.loads(args.presentation.read_text()).get("species", {}).get(args.species)
+            own = (row or {}).get("own")
+        if not isinstance(own, dict):
+            report.error(f"species {args.species}: there is no own entry to check against")
+        else:
+            check_creature(args.pack, args.species, own, report)
+    for line in report.errors:
+        print("error:", line)
+    for line in report.warnings:
+        print("warning:", line)
+    print(f"{len(report.errors)} errors, {len(report.warnings)} warnings")
+    return 1 if report.errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

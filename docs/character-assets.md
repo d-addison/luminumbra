@@ -330,7 +330,8 @@ stand-ins and the own view has no body.
 
 - A role is `player`, `visitor` or `villager`. A missing role uses the next one
   (visitor: visitor, player, villager). `kit` is the manifest of a published
-  body kit; textures are 256 x 256 `.ltex`. All paths stay inside the pack.
+  body kit; textures are 256 x 256 RGBA `.ltex` (albedo and normal; a roughness-occlusion-
+  metal map is not read). All paths stay inside the pack.
 - The kit needs an `idle` clip. It picks `walk`, `run`, `crouch`,
   `crouch_walk`, `crawl`, `grip` and `wall_pull` by speed and stance, and a
   missing clip falls back to the nearest one (crawl to crouch walk to walk to
@@ -365,7 +366,7 @@ so does one whose files cannot be loaded (that is reported at start).
 - Names are plain file names inside that folder. `scale` is the model's own size
   (default 1) and `tint` multiplies its texture (default 1, so no tint);
   `joints` and the row's `scale` and `tint` belong to the shared model and do not
-  apply. `gait_speed` defaults to the row's. Textures are 256 x 256 `.ltex`. The `gait`
+  apply. `gait_speed` defaults to the row's. Textures are 256 x 256 RGBA `.ltex`. The `gait`
   file names the species under `species`, as in a delivery.
 - The row stays in the table, so a species is still named there and registered in
   `data/common/creatures/species/`.
@@ -375,6 +376,64 @@ so does one whose files cannot be loaded (that is reported at start).
   take_off to fly, glide to fly, land to glide, fold to the ground clips). A species
   with none of them draws its idle and walk clips in the air, as before.
 
+## What a model maker delivers
+
+Run the checker on the output before handing it over. It prints one line per problem
+and fails (exit 1) on errors only; a missing optional clip is a warning.
+
+```
+python3 tools/check_model_pack.py kit <kit>.body_rig.manifest.json
+python3 tools/check_model_pack.py character <pack dir> --races data/common/game/races.json
+python3 tools/check_model_pack.py creature <species dir> <species id> [--own own.json]
+```
+
+It cannot see which way a model faces, whether the head ranges cover the head, or whether
+the textures look right. Those are checked by eye from the turnaround and first-person
+pictures.
+
+### Characters (Lowhead, Dipsnout)
+
+- **File set**, per role (`player`, `visitor`; `villager` falls back to them): the compiled
+  body kit (`<name>.lmesh`, `<name>.body_rig.json`, one `<name>.<clip>.lanim` per clip and
+  `<name>.body_rig.manifest.json` that lists them all with sha256 and size), the albedo and
+  normal `.ltex`, and the pack's `character.json` as above. A GLB and its
+  `body_rig_source.json` are the source, not the delivery: the game reads only the compiled kit.
+- **Texture format**: `.ltex` version 1, 256 x 256, four channels. Larger textures are
+  refused and the body is drawn flat.
+- **Clips**, by file name `<mesh stem>.<clip>.lanim`: `idle`, `walk`, `run` and `stance`
+  are required by the kit loader. `crouch`, `crouch_walk`, `crawl`, `grip` and `wall_pull`
+  are chosen by speed and stance and each falls back to the nearest one when missing
+  (`wall_pull` to `grip`, `crawl` to `crouch_walk` to `walk`, `crouch_walk` to `walk`,
+  `crouch` to `idle`). Clip speeds follow
+  the race's gait speeds in `races.json`: walk 3.6, run 6.0, crouch 1.8 and crawl 0.9 m/s.
+- **Facing and size**: the model faces +Z with +Y up and stands on y = 0. Its eye is at the
+  race's `eye_height_mm` (Lowhead 1500, Dipsnout 1620), the view starts `view_forward_mm`
+  ahead of the root (Lowhead 100, Dipsnout 90) and the standing body is `body_height_mm`
+  tall (Lowhead 1620, Dipsnout 1850). A race whose model differs changes its row in
+  `races.json`, not the model.
+- **Head ranges**: the `player` role's `head_hidden` lists the head's triangles, in whole
+  triangles of the index buffer, once per detail level with the full detail first. The own
+  view hides exactly these, so a neck or collar that belongs to the shoulders stays out of
+  them. `hand` names the socket (default `grip_r`) that carries the held item.
+- **Today**: Dipsnout has `idle`, `walk`, `run`, `stance`, `crouch_walk` and `grip`; it lacks
+  `crouch`, `crawl` and `wall_pull`. Lowhead has a GLB and a rig source but no compiled body
+  kit yet, so the game cannot show it.
+
+### Animals
+
+- **File set**, in `game-assets/creatures/<species>/`: the mesh `.lmesh`, `idle` and `walk`
+  clips, albedo and normal `.ltex`, a `<species>.gait.json` (schema
+  `luminumbra.creature_visual.v1`, with the species under `species`), and an `own` entry for
+  `presentation.json` that names them. The GLB, the roughness-occlusion-metal texture and the
+  review pictures are not part of the delivery.
+- **Clips**: `idle` and `walk` always. A flyer adds `unfold`, `take_off`, `fly`, `glide`, `land`
+  and `fold`, named in the `own.clips` object; any of them can be left out (see above).
+- **Facing**: +Z forward, +Y up, feet at y = 0. The species' size comes from the model; the
+  `own` entry's `scale` only adjusts it (0.05 to 10).
+- **Sockets**: none are read. A creature carries nothing the game draws.
+- **Limits**: textures 256 x 256 RGBA `.ltex` (a 2048 x 2048 texture is refused and the
+  species keeps the shared model); file names are plain names without folders.
+
 ## Choosing the starting character
 
 A new player may begin as a race whose entry in `data/common/game/races.json` has
@@ -382,3 +441,17 @@ A new player may begin as a race whose entry in `data/common/game/races.json` ha
 The choice is kept with the player on this machine, in `player_character.json` next
 to the user settings (schema `luminumbra.player_character.v1`, one `race` field), not in
 any world save. A choice that names a locked or unknown race is reported and ignored.
+
+`PlayerRace::Pick(id, file, error)` is the single call a character screen makes (there is none
+yet; the owner wants 2D sketches first). It chooses and stores in one step and changes nothing
+when the race is locked or the file cannot be written. The next world begins as the choice.
+
+### The race of players in a joined world
+
+A joining player sends the race it chose with its join request (an id of at most 16 characters,
+`a-z`, `0-9` and `_`; a returning player sends none). The host gives it that race when it is
+startable and otherwise the first startable race; it never refuses a join for this. The given race
+rides in the player's activation event and stays in the session's player roster, so every guest,
+a returning player and a saved session show the same body. A guest uses the race the host gave
+it, not the one it asked for. Reach and aim start at that race's eye height on the host and on
+every guest; capsule, speeds, stride and the spawn anchor are the same for every race.
