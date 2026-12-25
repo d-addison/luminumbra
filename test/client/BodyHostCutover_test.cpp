@@ -103,7 +103,7 @@ protected:
         Tap(GLFW_KEY_ENTER);
         EXPECT_TRUE(view.TakeScreenshotRequest());
         EXPECT_FALSE(view.TakeScreenshotRequest());
-        Tap(GLFW_KEY_F);
+        Tap(host.key(InputAction::FarmPlant));
         EXPECT_TRUE(host.Commands().TakeFarming().none()) << "the free camera owns the keys";
         Tap(GLFW_KEY_P);
         ASSERT_FALSE(view.active());
@@ -116,7 +116,7 @@ protected:
         Tap(GLFW_KEY_F8);
         EXPECT_TRUE(view.TakeScreenshotRequest());
         Tap(GLFW_KEY_P);
-        Tap(GLFW_KEY_F);
+        Tap(host.key(InputAction::FarmPlant));
         EXPECT_EQ(host.Commands().TakeFarming().count(), 1u);
         EXPECT_TRUE(host.Commands().TakeFarming().none());
     }
@@ -166,7 +166,7 @@ protected:
         Key(GLFW_KEY_LEFT_CONTROL, GLFW_RELEASE);
         host.ProfileDriveNoclip(0.25f, {1, 0, 0});
         EXPECT_EQ(host.GetPosition().x, 5);
-        Tap(GLFW_KEY_F);
+        Tap(host.key(InputAction::FarmPlant));
         Tap(GLFW_KEY_U);
         mouse_button_callback(window, GLFW_MOUSE_BUTTON_LEFT, GLFW_PRESS, 0);
         mouse_button_callback(window, GLFW_MOUSE_BUTTON_LEFT, GLFW_RELEASE, 0);

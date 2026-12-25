@@ -368,7 +368,7 @@ TEST_F(InputCaptureOneShotTest, FreeCameraTakesTheViewWithoutMovingOrTurningTheP
     config_.user().mouse_sensitivity = 0.5f;
     config_.user().keybinds["Screenshot"] = player_->key(InputAction::Jump);
     player_->ApplyKeyBindings(config_);
-    router_.Contexts().SetSettings({.invert_y = true});
+    config_.user().invert_look = true;
     RefreshInputSettings(window_);
     content_scale_callback(window_, 2.0f, 1.5f);
     EXPECT_FLOAT_EQ(router_.Contexts().Settings().dpi_x, 2.0f);
