@@ -358,9 +358,9 @@ People, animals and the player's own body use the same three textures: `albedo` 
 Make the files with the asset processor, which adds the mip levels:
 
 ```
-luminumbra_asset_processor --encode-ktx2 color  base.png   name_albedo.ktx2
-luminumbra_asset_processor --encode-ktx2 normal normal.png name_normal.ktx2
-luminumbra_asset_processor --encode-ktx2 orm    orm.png    name_orm.ktx2
+asset_processor --encode-ktx2 color  base.png   name_albedo.ktx2
+asset_processor --encode-ktx2 normal normal.png name_normal.ktx2
+asset_processor --encode-ktx2 orm    orm.png    name_orm.ktx2
 ```
 
 A `.ktx2` stays compressed on the graphics card (BC7, and BC5 for normals), at one byte per

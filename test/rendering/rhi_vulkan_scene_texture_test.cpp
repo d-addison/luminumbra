@@ -552,8 +552,9 @@ TEST_F(RhiVulkanSceneTexture, GrowsThePagesOfMovingModels) {
             for (std::size_t map = 0; map < 3; ++map) {
                 SCOPED_TRACE(map);
                 ASSERT_EQ(bool(want->maps[map]), bool(got->maps[map]));
-                if (want->maps[map])
+                if (want->maps[map]) {
                     ASSERT_NO_FATAL_FAILURE(expect_same_picture(want->maps[map], got->maps[map]));
+                }
             }
         }
         EXPECT_EQ(textures->skinned_pages().bytes(), reference->skinned_pages().bytes());

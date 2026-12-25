@@ -2,6 +2,7 @@
 #include "luminumbra_common/animation/AnimationRuntime.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "pass_resource_probe.h"
+#include "player/BodyView.h"
 #include "rendering/Mesh.h"
 #include "rendering/passes/ShadowPass.h"
 #include "rendering/rhi/DebugGroups.h"
@@ -9,6 +10,7 @@
 #include "synthetic_mesh_fixture.h"
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/quaternion.hpp>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -393,7 +395,10 @@ TEST(CreatureShadow, NearAnimalsCastMoveLeaveAndKeepTheBudget) {
     const auto& actor = scene.entities.get<Components::SkinnedMeshComponent>(scene.visible);
     auto body = std::make_shared<BodyViewFrame>();
     body->palette = scene.entities.get<Player>(scene.visible).palette;
-    body->model = glm::translate(glm::mat4(1.0f), place) * actor.drawOffset;
+    const auto& stand = scene.entities.get<Components::TransformComponent>(scene.visible);
+    body->model =
+        glm::translate(glm::mat4(1.0f), place) * glm::mat4_cast(stand.rotation) * actor.drawOffset;
+    body->model = glm::scale(body->model, stand.scale);
     body->interior = {0, 3};
     ASSERT_EQ(PlanBodyDraw(*body, BodyPass::Local, body->palette.size() / 16, 6).ranges[0].count,
               0u);
