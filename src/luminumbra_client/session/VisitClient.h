@@ -49,6 +49,8 @@ struct VisitClientConfig {
     std::filesystem::path own_directory;
     // Called just before the visited world goes away. Let go of everything that reads it.
     std::function<void()> before_release;
+    // The race this player begins as, a startable id of races.json; see PlayTogether.
+    std::string character;
 };
 
 class VisitClient {
@@ -84,6 +86,9 @@ public:
     App::RemoteBody& TakeBody();
     void DropBody();
     [[nodiscard]] App::RemoteBody* body() const;
+    // The race that the host gave a player of the visited world, the same for every guest. Empty
+    // for an unknown player and until the world has arrived.
+    [[nodiscard]] std::string Character(std::uint64_t player) const;
 
     // Asks the host to change the world in front of the eye. `species` is for planting. False
     // when there is nothing to ask for or enough requests wait.

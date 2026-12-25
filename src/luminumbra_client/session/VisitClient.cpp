@@ -34,7 +34,9 @@ struct VisitClient::State {
           RmlUiManager& ui,
           Net::DiscoveryIdentity discovery)
         : play(ControllerConfig(config))
-        , menu(play, browser, ui, std::move(discovery)) {}
+        , menu(play, browser, ui, std::move(discovery)) {
+        play.SetCharacter(config.character);
+    }
 
     // The figure for the other players.
     Server::SessionScratch figures;
@@ -86,6 +88,11 @@ void VisitClient::Shutdown() {
 world::GameSession* VisitClient::world() const {
     auto* const runner = m_state->play.visit().world();
     return runner ? runner->Session() : nullptr;
+}
+
+std::string VisitClient::Character(std::uint64_t player) const {
+    const auto* const runner = m_state->play.visit().world();
+    return runner ? runner->SessionCharacter(player) : std::string{};
 }
 
 App::RemoteBody& VisitClient::TakeBody() {

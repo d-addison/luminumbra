@@ -1139,6 +1139,33 @@ TEST(PlayerRaceChoice, ALockedOrUnknownRaceCannotBeChosen) {
     EXPECT_EQ(race.Body().eye_height_mm, 1620);
 }
 
+// What a character screen calls: one step that chooses and keeps, and that changes nothing when
+// either part fails.
+TEST(PlayerRaceChoice, PickingChoosesAndKeepsInOneStepOrChangesNothing) {
+    const RaceRoot root;
+    const auto file = root.Path() / "user/player_character.json";
+    Luminumbra::Client::PlayerRace race;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(race.Load(root.Path(), errors));
+    std::string error;
+    EXPECT_FALSE(race.Pick("guest", file, error));
+    EXPECT_FALSE(error.empty());
+    EXPECT_TRUE(race.id().empty());
+    EXPECT_FALSE(std::filesystem::exists(file));
+    ASSERT_TRUE(race.Pick("dipsnout", file, error)) << error;
+    EXPECT_EQ(race.id(), "dipsnout");
+    Luminumbra::Client::PlayerRace later;
+    ASSERT_TRUE(later.Load(root.Path(), errors));
+    ASSERT_TRUE(later.ReadChoice(file, errors));
+    EXPECT_EQ(later.id(), "dipsnout");
+    // A file that cannot be written leaves the first choice in place.
+    std::ofstream(root.Path() / "blocked") << "a file where a folder is needed";
+    error.clear();
+    EXPECT_FALSE(race.Pick("lowhead", root.Path() / "blocked/player_character.json", error));
+    EXPECT_FALSE(error.empty());
+    EXPECT_EQ(race.id(), "dipsnout");
+}
+
 TEST(PlayerRaceChoice, TheChoiceIsKeptWithThePlayerAndOnlyWhenItIsStillAllowed) {
     const RaceRoot root;
     const auto file = root.Path() / "user/player_character.json";

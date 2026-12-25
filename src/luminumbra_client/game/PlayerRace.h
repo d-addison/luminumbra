@@ -46,14 +46,31 @@ public:
     void LoadChoiceLogged();
     // Writes the choice atomically. False, with the reason in `error`, when it cannot.
     bool WriteChoice(const std::filesystem::path& file, std::string& error) const;
+    // The one call for a screen that lets a player pick a character (there is none yet): chooses
+    // `id` as TryChoose does and keeps it in `file` (ChoiceFile() for this machine). False, with
+    // the reason in `error`, leaves the choice as it was. The next world begins as the choice;
+    // a world that already exists keeps the race its player began with.
+    bool Pick(std::string_view id, const std::filesystem::path& file, std::string& error);
+    // The race this player plays now: the one a host gave it while it visits a world, otherwise
+    // its own choice.
     [[nodiscard]] const std::string& id() const {
+        return m_granted.empty() ? m_id : m_granted;
+    }
+    // What the player chose, whatever a host gave it.
+    [[nodiscard]] const std::string& chosen() const {
         return m_id;
     }
+    // The race that a host gave this player in a world that it visits. A host decides it, and it
+    // is not the player's choice and is never stored. Empty ends it. Set before the body of the
+    // visit is made.
+    void Grant(std::string_view id) {
+        m_granted = std::string(id);
+    }
     [[nodiscard]] bool HasEntry() const {
-        return m_table.Has(m_id);
+        return m_table.Has(id());
     }
     [[nodiscard]] const luminumbra::game::RaceBody& Body() const {
-        return m_table.Find(m_id);
+        return m_table.Find(id());
     }
     [[nodiscard]] const luminumbra::game::RaceBodies& Table() const {
         return m_table;
@@ -65,6 +82,7 @@ public:
 private:
     luminumbra::game::RaceBodies m_table;
     std::string m_id;
+    std::string m_granted;
 };
 
 } // namespace Luminumbra::Client

@@ -352,4 +352,35 @@ TEST(OwnBodyTest, DressesTheViewOfTheCommittedBodyWithTheModel) {
     EXPECT_FALSE(body.Hand().has_value()) << "no model: nothing in the socket";
 }
 
+// Only a player who really aims down sights changes how the held item is drawn: the dressed view
+// carries the host's flag as it is, in every combination, and a body that cannot be drawn leaves
+// no view selected at all, as before models.
+TEST(OwnBodyTest, TheModelNeverChangesWhetherThePlayerIsAiming) {
+    const TempDir temp;
+    InstallTester(temp.path(), "");
+    CharacterModels models;
+    std::vector<std::string> errors;
+    ASSERT_EQ(models.Load(temp.path(), luminumbra::game::RaceBodies{}, errors), 1u);
+    const auto* figure = models.Find("tester", CharacterRole::Player);
+    ASSERT_NE(figure, nullptr);
+    OwnBody body;
+    const App::FigureMotion motion;
+    for (const bool aiming : {false, true}) {
+        for (const bool third : {false, true}) {
+            auto host = std::make_shared<Luminumbra::Rendering::BodyViewFrame>();
+            host->aiming_down_sights = aiming;
+            host->third_person = third;
+            const auto dressed = body.Dress(figure, host, motion, 0.1f);
+            ASSERT_NE(dressed, nullptr);
+            EXPECT_EQ(dressed->aiming_down_sights, aiming) << "aiming " << aiming << " third " << third;
+            EXPECT_EQ(dressed->third_person, third);
+            EXPECT_EQ(dressed->eye_mm, host->eye_mm);
+            EXPECT_EQ(dressed->camera_mm, host->camera_mm);
+        }
+    }
+    EXPECT_EQ(body.Dress(nullptr, std::make_shared<Luminumbra::Rendering::BodyViewFrame>(), motion, 0.1f),
+              nullptr)
+        << "without a model nothing replaces the host's own view";
+}
+
 } // namespace

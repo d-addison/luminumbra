@@ -4,6 +4,7 @@
 #include "luminumbra_common/body/BodyHands.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "player/BodyView.h"
+#include "luminumbra_common/systems/PhysicsSystem.h"
 #include "rendering/RenderPipeline.h"
 
 #include <cmath>
@@ -25,7 +26,25 @@ bool Holds(const body::BodyState& state, const body::BodyProfile& profile) {
            hands.object.valid();
 }
 
+// A wall that the wall pull clip can reach for: a hit within an arm and a half at chest height
+// on a surface that stands more upright than a slope that can be walked.
+constexpr float kWallChestHeight = 1.1f;
+constexpr float kWallReach = 0.7f;
+constexpr float kWallUprightNormalY = 0.5f;
+
 } // namespace
+
+bool OwnBody::WallAhead(const Systems::PhysicsSystem& physics, const body::BodyState& state) {
+    const float turn = glm::radians(static_cast<float>(state.yaw) / 256.0f);
+    const glm::vec3 feet(static_cast<float>(state.position_mm[0]) * kMetresPerMm,
+                         static_cast<float>(state.position_mm[1]) * kMetresPerMm,
+                         static_cast<float>(state.position_mm[2]) * kMetresPerMm);
+    // The figure faces +Z and a yaw turns it about +Y.
+    const glm::vec3 from = feet + glm::vec3(0.0f, kWallChestHeight, 0.0f);
+    const auto hit =
+        physics.audio_raycast(from, from + kWallReach * glm::vec3(std::sin(turn), 0.0f, std::cos(turn)));
+    return hit.hit && !hit.dynamic_body && std::abs(hit.surface_normal.y) < kWallUprightNormalY;
+}
 
 bool OwnBody::Owns(const entt::registry& scene) const {
     if (m_entity == entt::null || !scene.valid(m_entity))
@@ -83,14 +102,15 @@ void OwnBody::Present(entt::registry& scene,
                       const CharacterModels& models,
                       std::string_view race,
                       const App::LocalBodySession& player,
-                      float seconds) {
+                      float seconds,
+                      bool wall_ahead) {
     const auto* figure = models.Find(race, CharacterRole::Player);
     const auto& view = player.View();
     if (!figure || !view) {
         Hide(scene, pipeline);
         return;
     }
-    Show(scene, pipeline, figure, view, MotionOf(player.State(), player.Profile()), seconds);
+    Show(scene, pipeline, figure, view, MotionOf(player.State(), player.Profile(), wall_ahead), seconds);
 }
 
 void OwnBody::Hide(entt::registry& scene, Rendering::RenderPipeline& pipeline) {

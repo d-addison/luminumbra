@@ -46,11 +46,7 @@ constexpr const char* kChoiceSchema = "luminumbra.player_character.v1";
 }
 
 std::vector<std::string> PlayerRace::Startable() const {
-    std::vector<std::string> ids;
-    for (const auto& race : m_table.races())
-        if (race.selectable)
-            ids.push_back(race.id);
-    return ids;
+    return m_table.Startable();
 }
 
 bool PlayerRace::TryChoose(std::string_view id) {
@@ -86,6 +82,19 @@ std::filesystem::path PlayerRace::ChoiceFile() {
     const auto settings = luminumbra::core::SystemConfig::DefaultUserOverlayPath();
     return settings.empty() ? std::filesystem::path{}
                             : settings.parent_path() / "player_character.json";
+}
+
+bool PlayerRace::Pick(std::string_view id, const std::filesystem::path& file, std::string& error) {
+    const std::string before = m_id;
+    if (!TryChoose(id)) {
+        error = "a new player cannot begin as '" + std::string(id) + "'";
+        return false;
+    }
+    if (!WriteChoice(file, error)) {
+        m_id = before;
+        return false;
+    }
+    return true;
 }
 
 void PlayerRace::LoadChoiceLogged() {

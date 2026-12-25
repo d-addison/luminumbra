@@ -21,6 +21,9 @@
 namespace Luminumbra::Client::App {
 class LocalBodySession;
 }
+namespace Luminumbra::Systems {
+class PhysicsSystem;
+}
 namespace Luminumbra::Rendering {
 class RenderPipeline;
 struct BodyViewFrame;
@@ -61,6 +64,11 @@ public:
               float seconds);
     void Hide(entt::registry& scene, Rendering::RenderPipeline& pipeline);
 
+    // True when solid ground or a wall stands close ahead of the body at chest height: one short
+    // ray, so call it once a frame at most. Bodies and loose objects do not count.
+    [[nodiscard]] static bool WallAhead(const Systems::PhysicsSystem& physics,
+                                        const luminumbra::body::BodyState& state);
+
     // Once a frame, after the player's own Present: shows the body of the race's player model
     // for the committed body of `player`, or takes it away when the race has none or the player
     // is not walking.
@@ -69,7 +77,8 @@ public:
                  const CharacterModels& models,
                  std::string_view race,
                  const App::LocalBodySession& player,
-                 float seconds);
+                 float seconds,
+                 bool wall_ahead = false);
 
     [[nodiscard]] bool Shown() const {
         return m_entity != entt::null;

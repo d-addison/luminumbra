@@ -5670,6 +5670,20 @@ int main(int argc, char* argv[]) {
         host.OnFocus(inputCallbackBindings.window_focused);
         host.ApplyKeyBindings(g_systemConfig); // user.controls.* (rebindable)
     };
+    // The body that the player's own race draws for itself, in its own world and in a visited one.
+    const auto present_own_body = [&](float seconds) {
+        if (!g_localPlayer)
+            return;
+        const auto* physics = gameSession->GetPhysicsSystem();
+        g_app.hud.game->ownBody.Present(
+            gameSession.scene(),
+            renderPipeline,
+            g_app.hud.game->characters,
+            g_app.hud.game->playerRace.id(),
+            *g_localPlayer,
+            seconds,
+            physics && Luminumbra::Client::OwnBody::WallAhead(*physics, g_localPlayer->State()));
+    };
     // A return to the host can bring another body, so this also replaces a player view.
     const auto follow_visiting_player = [&] {
         if (g_localPlayer) {
@@ -5678,6 +5692,10 @@ int main(int argc, char* argv[]) {
             release_player_controller();
         }
         std::string error; // No body yet: the next frame asks again.
+        // The host decides the race of a guest, whatever it asked for.
+        if (together->world() && together->body()->Body())
+            g_app.hud.game->playerRace.Grant(
+                together->Character(together->body()->Body()->ledger.state().key.id));
         g_localPlayer = LocalBodySession::CreateRemote(
             *gameSession, *g_camera, *together->body(), error, g_app.hud.game->playerRace.Body());
         if (g_localPlayer)
@@ -6258,6 +6276,7 @@ int main(int argc, char* argv[]) {
         prepare_world_entry();
         renderPipeline.cancel_waterfall_adoption();
         release_player_controller();
+        g_app.hud.game->playerRace.Grant({});
         together->DropBody();
         together->others.Forget();
         g_app.propDraws.Clear();
@@ -6367,6 +6386,7 @@ int main(int argc, char* argv[]) {
         config.own_directory = gameSession->GetSaveRootPath();
         config.directory = config.own_directory / "multiplayer";
         config.before_release = release_visited_world;
+        config.character = g_app.hud.game->playerRace.id();
         together = std::make_unique<Luminumbra::Client::VisitClient>(
             std::move(config),
             serverBrowser,
@@ -7239,9 +7259,15 @@ int main(int argc, char* argv[]) {
                     follow_visiting_player();
                     if (g_localPlayer)
                         g_localPlayer->Present(deltaTime);
+                    present_own_body(deltaTime);
                     const auto* own = together->body()->Body();
                     g_app.hud.game->visitors.Use(&g_app.hud.game->characters,
                                                  g_app.hud.game->playerRace.id());
+                    // Each player is drawn as the race that the host gave it.
+                    for (const auto& entry : gameSession->BodyRoster().entries())
+                        if (const auto race = together->Character(entry.ledger.state().key.id);
+                            !race.empty())
+                            g_app.hud.game->visitors.SetRace(entry.ledger.state().key, race);
                     together->others.UseFigures(&g_app.hud.game->visitors);
                     together->others.Update(
                         gameSession.scene(),
@@ -7626,13 +7652,7 @@ int main(int argc, char* argv[]) {
                             scenario_drive == ScenarioRunner::InGameDrive::kFallThrough &&
                             !g_app.capture.timelapse_moon && g_app.capture.timelapse_frames <= 0)
                             g_localPlayer->Present(deltaTime);
-                        if (g_localPlayer)
-                            g_app.hud.game->ownBody.Present(gameSession.scene(),
-                                                            renderPipeline,
-                                                            g_app.hud.game->characters,
-                                                            g_app.hud.game->playerRace.id(),
-                                                            *g_localPlayer,
-                                                            deltaTime);
+                        present_own_body(deltaTime);
                         developerConsole.ReportSessionResults(gameSession->TakeCommandResults());
                         Luminumbra::Client::PollSessionFault(
                             *gameSession, [&] { glfwSetWindowShouldClose(window, GLFW_TRUE); });
