@@ -52,7 +52,6 @@ void Write(const fs::path& path, const std::string& text) {
     std::ofstream(path, std::ios::binary) << text;
 }
 
-
 MoveInput Input(float speed) {
     MoveInput input;
     input.speed = speed;
@@ -629,7 +628,8 @@ TEST(CharacterModelsTest, TheInstalledLowheadPackIsAFigureForEveryRoleAndHidesIt
     std::vector<std::string> errors;
     ASSERT_EQ(models.Load(root, luminumbra::game::RaceBodies{}, errors), 1u)
         << (errors.empty() ? "" : errors.front());
-    for (const auto role : {CharacterRole::Player, CharacterRole::Visitor, CharacterRole::Villager}) {
+    for (const auto role :
+         {CharacterRole::Player, CharacterRole::Visitor, CharacterRole::Villager}) {
         const auto* figure = models.Find("lowhead", role);
         ASSERT_NE(figure, nullptr) << RoleName(role);
         for (std::size_t move = 0; move < static_cast<std::size_t>(Move::Count); ++move) {
@@ -642,7 +642,8 @@ TEST(CharacterModelsTest, TheInstalledLowheadPackIsAFigureForEveryRoleAndHidesIt
     ASSERT_NE(own, nullptr);
     const auto head = own->HeadHidden(0);
     EXPECT_EQ(head.first % 3, 0u);
-    EXPECT_GE(head.count, 3u * 5000u) << "the head and what hangs from it is thousands of triangles";
+    EXPECT_GE(head.count, 3u * 5000u)
+        << "the head and what hangs from it is thousands of triangles";
     EXPECT_TRUE(own->HandFrame(luminumbra::animation::MakeBindPose(own->skeleton())).has_value())
         << "the pack names a hand socket the kit has";
     const auto* other = models.Find("lowhead", CharacterRole::Visitor);
@@ -669,7 +670,11 @@ TEST(CharacterModelsTest, TheFigureKnowsItsHeadRangesAndWhereTheHandSocketIs) {
     pose.joints[0].translation[1] += 1.0f;
     const auto lifted = figure->HandFrame(pose);
     ASSERT_TRUE(lifted.has_value());
-    EXPECT_NEAR(Luminumbra::TestSupport::Value(lifted)[3].y - Luminumbra::TestSupport::Value(at_rest)[3].y, 1.0f, 1e-4f) << "the socket follows its joint";
+    EXPECT_NEAR(Luminumbra::TestSupport::Value(lifted)[3].y -
+                    Luminumbra::TestSupport::Value(at_rest)[3].y,
+                1.0f,
+                1e-4f)
+        << "the socket follows its joint";
     luminumbra::animation::Pose wrong;
     EXPECT_FALSE(figure->HandFrame(wrong).has_value()) << "not a pose of this skeleton";
 }
@@ -724,7 +729,8 @@ TEST(OwnBodyTest, DressesTheViewOfTheCommittedBodyWithTheModel) {
     host->model = glm::translate(glm::mat4(1.0f), glm::vec3(11.0f, 2.0f, 3.0f));
     const auto moved = body.Dress(figure, host, motion, 0.1f);
     ASSERT_TRUE(moved && body.Hand().has_value());
-    EXPECT_NEAR(Luminumbra::TestSupport::Value(body.Hand()).x - dressed->model[3].x, 10.0, 1.0) << "the hand goes with the body";
+    EXPECT_NEAR(Luminumbra::TestSupport::Value(body.Hand()).x - dressed->model[3].x, 10.0, 1.0)
+        << "the hand goes with the body";
     EXPECT_EQ(body.Dress(nullptr, host, motion, 0.1f), nullptr);
     EXPECT_FALSE(body.Hand().has_value()) << "no model: nothing in the socket";
 }
