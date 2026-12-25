@@ -60,6 +60,7 @@ GAME_PATTERNS = (
     "src/luminumbra_common/persistence/SessionAuthority.cpp",
     "src/luminumbra_common/replay/SessionReplay.*",
     "src/luminumbra_common/world/CreatureRegions.*",
+    "src/luminumbra_common/world/DrinkingPlaces.*",
     "src/luminumbra_common/world/GameSession.*",
     "src/luminumbra_common/world/BodyNeeds.*",
     "src/luminumbra_common/world/GameSessionPhysics.*",
@@ -67,8 +68,10 @@ GAME_PATTERNS = (
     "src/luminumbra_common/world/Hearths.*",
     "src/luminumbra_common/world/LivingDanger.*",
     "src/luminumbra_common/world/PlayerAvatar.*",
+    "src/luminumbra_common/world/RegionPopulator.*",
     "src/luminumbra_common/world/SessionSpecies.*",
     "src/luminumbra_common/world/TraceWalkers.*",
+    "src/luminumbra_common/world/WildlifeGround.*",
     "src/luminumbra_client/WorldDressing.*",
     "src/luminumbra_client/app/LocalBodySession.*",
     *("src/luminumbra_client/app/" + name + "*" for name in (

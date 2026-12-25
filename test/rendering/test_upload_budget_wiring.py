@@ -920,7 +920,10 @@ class UploadBudgetWiring(unittest.TestCase):
         bypass = body(self.main, "if (bypass_loading_ui)")
         self.assertNotIn("GameState::IN_GAME", bypass)
         self.assertNotIn("kTimelapseSettleFrames", self.main)
-        self.assertIn("const bool simulate_frame = !timelapse_waiting &&", compact(self.main))
+        # A held capture does not simulate, except while it waits for its first living animal.
+        self.assertIn("const bool timelapse_held = timelapse_waiting && !seeking_wildlife;",
+                      compact(self.main))
+        self.assertIn("const bool simulate_frame = !timelapse_held &&", compact(self.main))
         self.assertIn("scenario_drive = scenario_runner && !timelapse_waiting ?", compact(self.main))
         for hook in ("onPreRenderWorldSweep();", "onPostRenderCapture(deltaTime);"):
             self.assertRegex(compact(self.main), r"if \(scenario_runner && !timelapse_waiting\) \{ "

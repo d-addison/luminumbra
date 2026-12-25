@@ -2238,6 +2238,7 @@ add_executable(pass_context_test
     rendering/instance_submission_test.cpp
     # Clip choice, facing, newborns, the dead and the ant trail of normal play.
     rendering/wildlife_presentation_test.cpp
+    rendering/wildlife_viewfinder_test.cpp
 )
 
 add_dependencies(pass_context_test world_content_fixture canopy_fixture kit_material_fixture)
@@ -3283,6 +3284,7 @@ add_executable(frontier_gates_test
     persistence/world_save_service_test.cpp
     persistence/creature_body_codec_test.cpp
     persistence/creature_persistence_test.cpp
+    ai/creature_body_mirror_test.cpp
     ai/creature_tier_transfer_test.cpp
     persistence/plant_persistence_test.cpp
     persistence/plant_v2_test.cpp

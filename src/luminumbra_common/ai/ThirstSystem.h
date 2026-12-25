@@ -29,6 +29,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <optional>
 #include <vector>
 
 #include <entt/entity/registry.hpp>
@@ -76,6 +78,14 @@ struct ThirstTuning {
     float drink_rate = kThirstDrink;
     float seek_threshold = kThirstSeekThreshold;
 };
+
+// Water that no WaterHoleComponent marks, such as a generated lake. The nearest to a place.
+struct NearWater {
+    float x = 0.0f;
+    float z = 0.0f;
+    float radius = 0.0f;
+};
+using FindWater = std::function<std::optional<NearWater>(float x, float z)>;
 
 [[nodiscard]] inline float ThirstClamp01(float v) {
     if (v < 0.0f)
@@ -138,7 +148,8 @@ template<bool IdentityOrder>
 inline ThirstStats RunThirstOnTickImpl(entt::registry& reg,
                                        float dt,
                                        const ThirstTuning& tuning = {},
-                                       const CreatureTickAdmission* admission = nullptr) {
+                                       const CreatureTickAdmission* admission = nullptr,
+                                       const FindWater& find_water = {}) {
     ThirstStats stats;
 
     // Snapshot every water hole once (deterministic, read-only this tick). id-ordered for a
@@ -203,7 +214,7 @@ inline ThirstStats RunThirstOnTickImpl(entt::registry& reg,
         float best_d2 = 0.0f;
         float best_dx = 0.0f, best_dz = 0.0f;
         float best_radius = 0.0f;
-        for (const Hole& h : holes) {
+        const auto consider = [&](const auto& h) {
             const float dx = h.x - tf.position.x;
             const float dz = h.z - tf.position.z;
             const float d2 = dx * dx + dz * dz;
@@ -214,7 +225,12 @@ inline ThirstStats RunThirstOnTickImpl(entt::registry& reg,
                 best_dz = dz;
                 best_radius = h.radius;
             }
-        }
+        };
+        for (const Hole& h : holes)
+            consider(h);
+        if (find_water)
+            if (const auto water = find_water(tf.position.x, tf.position.z))
+                consider(*water);
 
         // Default: not steering, not drinking, no water known.
         th.wish_x = 0.0f;
@@ -259,16 +275,18 @@ inline ThirstStats RunThirstOnTickImpl(entt::registry& reg,
 inline ThirstStats RunThirstOnTick(entt::registry& reg,
                                    float dt,
                                    const ThirstTuning& tuning = {},
-                                   const CreatureTickAdmission* admission = nullptr) {
-    return detail::RunThirstOnTickImpl<false>(reg, dt, tuning, admission);
+                                   const CreatureTickAdmission* admission = nullptr,
+                                   const FindWater& find_water = {}) {
+    return detail::RunThirstOnTickImpl<false>(reg, dt, tuning, admission, find_water);
 }
 
 // Dormant candidate: shipping callers select this only with the v2 authority activation.
 inline ThirstStats RunThirstOnTickV2(entt::registry& reg,
                                      float dt,
                                      const ThirstTuning& tuning = {},
-                                     const CreatureTickAdmission* admission = nullptr) {
-    return detail::RunThirstOnTickImpl<true>(reg, dt, tuning, admission);
+                                     const CreatureTickAdmission* admission = nullptr,
+                                     const FindWater& find_water = {}) {
+    return detail::RunThirstOnTickImpl<true>(reg, dt, tuning, admission, find_water);
 }
 
 } // namespace luminumbra::ai

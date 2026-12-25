@@ -427,6 +427,26 @@ TEST(WorldSounds, AnimalsAreHeardWhenTheyStartToDoSomething) {
     EXPECT_EQ(run(AnimalDoing::Sleeping, 5.0f), Events{});
 }
 
+TEST(WorldSounds, ASpeciesWithoutAVoiceOfItsOwnUsesTheUnknownCall) {
+    std::ifstream file(LUMINUMBRA_TEST_SOURCE_DIR "/data/audio/sound_events.json");
+    const auto library = SoundLibrary::Parse(std::string(std::istreambuf_iterator<char>(file), {}));
+    std::array<AnimalHeard, 2> animals{AnimalHeard{.key = 1, .species = "mire_lurker"},
+                                       AnimalHeard{.key = 2, .species = "modded_newt"}};
+    UseKnownVoices(nullptr, animals);
+    EXPECT_EQ(animals[1].species, "modded_newt");
+    UseKnownVoices(&library, animals);
+    EXPECT_EQ(animals[0].species, "mire_lurker");
+    AnimalSounds sounds;
+    (void)sounds.Frame(animals, glm::vec3(0.0f), 0.1f);
+    animals[1].doing = AnimalDoing::Fleeing;
+    std::set<std::string> events;
+    for (int i = 0; i < 60; ++i)
+        for (const auto& sound : sounds.Frame(animals, glm::vec3(0.0f), 0.1f).sounds)
+            events.insert(sound.event);
+    EXPECT_EQ(events, std::set<std::string>{"creature_unknown_call"});
+    EXPECT_TRUE(library.Find("creature_unknown_call"));
+}
+
 TEST(WorldSounds, AStartledHerdIsHeardThroughItsNearest) {
     AnimalSounds sounds;
     std::vector<AnimalHeard> herd;

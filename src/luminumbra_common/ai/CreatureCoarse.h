@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CreatureReproductionSystem.h"
+#include "CreatureSquare.h"
 #include "DistantPolicy.h"
 #include "core/JobSystem.h"
 #include "core/SimulationClock.h"
@@ -8,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <limits>
 #include <map>
 #include <set>
@@ -16,6 +18,14 @@
 #include <vector>
 
 namespace luminumbra::ai {
+
+// Whether a species may go from one place to another, in millimetres. Empty allows every step.
+using CoarseGround = std::function<bool(std::uint16_t species,
+                                        std::int64_t from_x_mm,
+                                        std::int64_t from_z_mm,
+                                        std::int64_t to_x_mm,
+                                        std::int64_t to_z_mm)>;
+
 namespace coarse_detail {
 namespace C = Luminumbra::Components;
 using Luminumbra::world::ActiveRegionLedger;
@@ -49,6 +59,7 @@ struct Step {
     std::int64_t distance;
     bool ready;
     bool female;
+    bool predator;
     bool dies = false;
     unsigned direction = 0;
     bool evaluated = false;
@@ -97,7 +108,8 @@ Project(const entt::registry& registry, entt::entity entity, const DistantPolicy
             c,
             distance,
             ready,
-            genome && genome->female};
+            genome && genome->female,
+            creature.is_predator};
 }
 
 inline void Evaluate(Step& step, std::uint64_t seed, std::uint64_t tick) {
@@ -198,13 +210,45 @@ inline float Metres(std::int64_t mm, std::int32_t coordinate) {
                       std::nextafter(lower + 512, lower));
 }
 
+// Settles a step that has already moved its projection. A full square or ground on which the
+// species does not live sends it back and ends its journey, so the next step turns elsewhere.
+inline bool Enter(Step& step,
+                  std::int64_t from_x,
+                  std::int64_t from_z,
+                  const DistantPolicy& policy,
+                  const CoarseGround& ground,
+                  DistantPopulation& counts) {
+    if (!policy.Bounds())
+        return true;
+    auto& c = step.next;
+    const auto from = DistantPolicy::SquareAt(from_x, from_z);
+    const auto to = DistantPolicy::SquareAt(c.x_mm, c.z_mm);
+    if ((from != to && !policy.SquareOpen(counts, to, step.predator)) ||
+        (ground && !ground(step.species, from_x, from_z, c.x_mm, c.z_mm))) {
+        c.x_mm = from_x;
+        c.z_mm = from_z;
+        c.travel_pending = false;
+        c.destination_x = step.owner.x;
+        c.destination_z = step.owner.z;
+        return false;
+    }
+    if (from != to) {
+        policy.Leave(counts, from, step.predator);
+        policy.Arrive(counts, to, step.predator);
+    }
+    return true;
+}
+
 inline void Travel(Step& step,
                    const ActiveRegionLedger& ledger,
                    const DistantPolicy& policy,
+                   const CoarseGround& ground,
                    DistantPopulation& counts) {
     if (step.dies || !step.distance)
         return;
     auto& c = step.next;
+    const auto from_x = c.x_mm;
+    const auto from_z = c.z_mm;
     const bool east_west = step.direction < 2;
     const bool positive = (step.direction & 1) == 0;
     auto& position = east_west ? c.x_mm : c.z_mm;
@@ -212,8 +256,10 @@ inline void Travel(Step& step,
     const auto lower = static_cast<std::int64_t>(start) * kRegionMm;
     position += positive ? step.distance : -step.distance;
     // The policy bounds the allowance to one region width. At most one border can be crossed.
-    if (position >= lower && position < lower + kRegionMm)
+    if (position >= lower && position < lower + kRegionMm) {
+        Enter(step, from_x, from_z, policy, ground, counts);
         return;
+    }
     auto destination = step.owner;
     auto& coordinate = east_west ? destination.x : destination.z;
     coordinate += positive ? 1 : -1;
@@ -224,6 +270,8 @@ inline void Travel(Step& step,
     const auto key = std::pair{destination.x, destination.z};
     if (!valid || !open || counts.regions[key] >= policy.Limits().max_per_region) {
         position = positive ? lower + kRegionMm - 1 : lower;
+        if (!Enter(step, from_x, from_z, policy, ground, counts))
+            return;
         if (!c.travel_pending && valid) {
             c.travel_pending = true;
             c.destination_x = destination.x;
@@ -231,6 +279,8 @@ inline void Travel(Step& step,
         }
         return;
     }
+    if (!Enter(step, from_x, from_z, policy, ground, counts))
+        return;
     --counts.regions.at({step.owner.x, step.owner.z});
     ++counts.regions[key];
     step.owner = destination;
@@ -271,8 +321,11 @@ ReserveBirths(std::vector<Step>& steps, const DistantPolicy& policy, DistantPopu
         father->ready = false;
         c.courting_cadences = Increment(c.courting_cadences);
         const auto key = mother.owner;
-        if (c.courting_cadences < 3 || !policy.TryAdd(counts, mother.species, key.x, key.z))
+        const auto square = DistantPolicy::SquareAt(c.x_mm, c.z_mm);
+        if (c.courting_cadences < 3 || !policy.SquareOpen(counts, square, mother.predator) ||
+            !policy.TryAdd(counts, mother.species, key.x, key.z))
             continue;
+        policy.Arrive(counts, square, mother.predator);
 
         pairs.push_back({&mother, father});
         for (auto* parent : {&mother, father}) {
@@ -327,7 +380,8 @@ inline void StepCoarseCreatures(entt::registry& registry,
                                 Luminumbra::world::ActiveRegionLedger& ledger,
                                 std::uint64_t world_seed,
                                 Luminumbra::JobSystem* jobs,
-                                std::vector<Luminumbra::world::RegionWork>& work) {
+                                std::vector<Luminumbra::world::RegionWork>& work,
+                                const CoarseGround& ground = {}) {
     using namespace coarse_detail;
     // Limits cover the complete durable roster, including full, off-due and
     // retained carcass records. Death releases capacity only on actual removal.
@@ -338,6 +392,10 @@ inline void StepCoarseCreatures(entt::registry& registry,
         const auto species_id = registry.get<C::CreatureComponent>(e).species_id;
         if (!policy.TryAdd(counts, species_id, owner.owner_x, owner.owner_z))
             throw std::invalid_argument("Invalid coarse creature population");
+        if (policy.Bounds() && !DecompIsDead(registry, e))
+            policy.Arrive(counts,
+                          CreatureSquare(registry, e),
+                          registry.get<C::CreatureComponent>(e).is_predator);
         if (admission.AllowsCoarse(e) && owner.region_stamp < ledger.tick())
             entities.push_back(e);
     }
@@ -389,7 +447,7 @@ inline void StepCoarseCreatures(entt::registry& registry,
         ++updates[key];
     }
     for (auto& step : steps) {
-        Travel(step, ledger, policy, counts);
+        Travel(step, ledger, policy, ground, counts);
         const auto e = step.entity;
         auto& owner = registry.get<C::CreatureRegionComponent>(e);
         owner = {step.id, step.owner.x, step.owner.z, ledger.tick()};

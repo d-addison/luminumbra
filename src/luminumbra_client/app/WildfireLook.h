@@ -4,7 +4,7 @@
 // plant. Presentation only. Its sounds come from the frame audio, which hears every object
 // that burns.
 
-#include "app/HearthLook.h"
+#include "HearthLook.h"
 #include "luminumbra_common/world/LivingDanger.h"
 
 #include <cstddef>

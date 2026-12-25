@@ -233,7 +233,6 @@ set(COMMON_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/world/FarFrozenObservation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/ActiveRegionLedger.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/GroundObjectStore.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/world/RegionPopulator.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/SimulationTerrain.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/WaterShare.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/WaterfallSites.cpp
@@ -264,6 +263,7 @@ set(COMMON_ENGINE_SOURCES
 # Game policy compiled into luminumbra_common on top of the engine.
 set(COMMON_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/ai/CreatureBodyCodec.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ai/CreatureBodyMirror.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ai/CreaturePersistence.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ai/CreatureTierTransfer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/ComposedPackage.cpp
@@ -291,6 +291,9 @@ set(COMMON_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/world/ScriptModule.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/ScriptPackages.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/CreatureRegions.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/DrinkingPlaces.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/RegionPopulator.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/WildlifeGround.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/TraceWalkers.cpp
     ${CMAKE_CURRENT_LIST_DIR}/systems/WildTrees.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/PlayerAvatar.cpp

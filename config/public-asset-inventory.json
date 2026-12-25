@@ -330,10 +330,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 2606,
+      "bytes": 2813,
       "license": "MIT",
       "path": "data/common/sim/distant_policy.json",
-      "sha256": "f8e6fe9096c5f5db7dd27d4ccbe363f07a6848e48237a41a15474bfe09fba50a",
+      "sha256": "80fa7494aba9380a3f26101276e1d3838a2223b3a3b8209b64964ddf70042037",
       "source": "Luminumbra first-party runtime data"
     },
     {

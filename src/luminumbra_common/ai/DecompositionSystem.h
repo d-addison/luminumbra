@@ -110,7 +110,7 @@ inline const std::set<entt::entity>& DecompositionParticipants(entt::registry& r
 
 // Is this entity dead? Death is marked by MortalComponent.dead, OR (if the entity is a
 // creature) by CreatureComponent.eaten (the carcass seam used by the brain/predation).
-[[nodiscard]] inline bool DecompIsDead(entt::registry& reg, entt::entity e) {
+[[nodiscard]] inline bool DecompIsDead(const entt::registry& reg, entt::entity e) {
     if (const auto* m = reg.try_get<Comp::MortalComponent>(e)) {
         if (m->dead != 0)
             return true;

@@ -11,6 +11,7 @@
 #include "luminumbra_common/components/CreatureComponents.h"
 #include "luminumbra_common/components/DecayComponents.h"
 #include "luminumbra_common/components/ForagingComponents.h"
+#include "luminumbra_common/components/ThirstComponents.h"
 #include "rendering/ScentFieldRenderMirror.h"
 
 #include <glm/gtc/type_ptr.hpp>
@@ -181,6 +182,9 @@ TEST(WildlifeNormalPlay, IsPopulatedWithoutAnyTimelapse) {
     EXPECT_FALSE(WantsAmbientWildlife({.timelapse_frames = 8}));
     EXPECT_FALSE(WantsAmbientWildlife({.scenario = true}));
     EXPECT_FALSE(WantsAmbientWildlife({.timelapse_creatures = true}));
+    EXPECT_TRUE(WantsAmbientWildlife(
+        {.timelapse_creatures = true, .regional_wildlife = true, .timelapse_frames = 8}));
+    EXPECT_FALSE(WantsAmbientWildlife({.regional_wildlife = true, .timelapse_frames = 8}));
 }
 
 TEST_F(WildlifePresentation, AMissingEntryIsNamedAndStillDrawn) {
@@ -651,6 +655,28 @@ TEST_F(WildlifePresentation, EachAnimalHasOneSourceOfSteps) {
     registry.get<C::CreatureComponent>(expected.begin()->first).eaten = true;
     EXPECT_EQ(AnimalsHeard(registry, species, partial, Vec3(0.0f)).size(), expected.size() - 1);
     EXPECT_TRUE(AnimalsHeard(registry, species, partial, Vec3(500.0f, 0.0f, 0.0f)).empty());
+}
+
+TEST_F(WildlifePresentation, AnAnimalSoundsLikeDrinkingOnlyAtTheWater) {
+    using Doing = Luminumbra::Client::Audio::AnimalDoing;
+    const TableRoot root(TableText());
+    WildlifeLibrary shown;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(LoadWildlife(root.Path(), species, shown, errors));
+    const auto entity = AddCreature();
+    registry.get<C::CreatureComponent>(entity).species_id =
+        species.FindByName("tide_grazer")->species_id();
+    registry.get<C::CreatureComponent>(entity).last_action =
+        static_cast<int>(luminumbra::ai::CreatureAction::Drink);
+    auto& thirst = registry.get_or_emplace<C::ThirstComponent>(entity);
+    thirst.drinking = 0;
+    const auto doing = [&] {
+        const auto heard = AnimalsHeard(registry, species, shown, Vec3(0.0f));
+        return heard.size() == 1 ? heard[0].doing : Doing::Sleeping;
+    };
+    EXPECT_EQ(doing(), Doing::Quiet) << "still walking to the water";
+    thirst.drinking = 1;
+    EXPECT_EQ(doing(), Doing::Drinking);
 }
 
 TEST(WildlifeFootfalls, NameTheSoundAndDropTheDistant) {

@@ -1,4 +1,5 @@
 #include "GameSession.h"
+
 #include "../ai/CreatureBrain.h"
 #include "../ai/CreaturePersistence.h"
 #include "../ai/DistantPolicy.h"
@@ -20,6 +21,7 @@
 #include "ActiveRegionLedger.h"
 #include "AuthorityHashState.h"
 #include "Chunk.h"
+#include "DrinkingPlaces.h"
 #include "FarWorldAuthorityProducer.h"
 #include "MarchingCubes.h"
 #include "StormReloadAccess.h"
@@ -1043,7 +1045,7 @@ std::string FirstErrorOr(const std::vector<std::string>& errors, std::string_vie
 }
 } // namespace
 
-bool GameSession::CreatureIsDead(entt::entity entity) {
+bool GameSession::CreatureIsDead(entt::entity entity) const {
     return luminumbra::ai::DecompIsDead(m_registry, entity);
 }
 
@@ -2913,6 +2915,7 @@ GameSession::~GameSession() {
         m_physicsSystem->set_world_system(nullptr);
     if (m_worldSystem)
         m_worldSystem->release_session_services(Systems::SHIELD_WorldSystem::SessionServicesKey{});
+    m_drinkingPlaces.reset();
     m_worldSystem.reset();
 }
 
@@ -2945,6 +2948,7 @@ void GameSession::ResetWorldSystems() {
     if (m_worldSystem)
         m_worldSystem->release_session_services(Systems::SHIELD_WorldSystem::SessionServicesKey{});
     ++m_worldRevision;
+    m_drinkingPlaces.reset();
     m_worldSystem.reset();
     m_physicsSystem.reset();
     m_waterSystem.reset();
@@ -3439,7 +3443,8 @@ void GameSession::RunCreatureStages(std::uint64_t current_tick,
                 luminumbra::ai::RunThirstOnTick(m_registry,
                                                 static_cast<float>(m_simulationClock.fixed_dt()),
                                                 m_thirstTuning,
-                                                creature_admission);
+                                                creature_admission,
+                                                GeneratedWaterFinder());
                 luminumbra::ai::RunScavengingOnTick(
                     m_registry, current_tick, m_scavengingTuning, creature_admission);
                 luminumbra::ai::BlendCreatureSurvivalWishes(m_registry, creature_admission);
@@ -8839,7 +8844,8 @@ bool GameSession::PrepareCreatureSave(const Ecs::EntityRegistrySnapshot& plants,
     try {
         SyncCreatureRegionsWhen(m_activeRegionsEnabled);
         if (m_activeRegionsEnabled && !m_creatureOwners.empty()) {
-            const auto snapshot = luminumbra::ai::BuildCreatureSnapshot(m_registry);
+            const auto snapshot =
+                luminumbra::ai::BuildCreatureSnapshot(m_registry, {.bodies = true});
             std::string error;
             if (!AdmitSessionCreatures(
                     snapshot, m_distantPolicy.get(), &m_activeRegionLedger, error) ||
@@ -8878,9 +8884,10 @@ bool GameSession::PrepareContainerSave(const Ecs::EntityRegistrySnapshot& plants
         }
         if (m_activeRegionsEnabled) {
             // The save must not publish identities its own load would refuse.
-            const auto creatures = m_creatureOwners.empty()
-                                       ? luminumbra::ai::CreatureSnapshot{}
-                                       : luminumbra::ai::BuildCreatureSnapshot(m_registry);
+            const auto creatures =
+                m_creatureOwners.empty()
+                    ? luminumbra::ai::CreatureSnapshot{}
+                    : luminumbra::ai::BuildCreatureSnapshot(m_registry, {.bodies = true});
             const std::string refusal = Persistence::ValidateContainerIdentities(
                 snapshot, m_activeRegionLedger, m_groundObjects, plants, creatures);
             if (!refusal.empty()) {

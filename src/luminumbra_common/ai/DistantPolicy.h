@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -44,11 +45,35 @@ struct PopulationLimits {
     std::size_t max_per_region;
 };
 
+// How close wild animals may live to players and to each other. A policy without these
+// keeps the older rules, under which only the region limits apply.
+struct WildlifeBounds {
+    // A grid of squares this wide carries the group limits.
+    static constexpr std::int64_t kSquareMm = 64000;
+    // Animals within this distance of a player count towards `active_near_player`.
+    static constexpr std::int64_t kNearPlayerM = 96;
+
+    std::uint32_t player_distance_m;     // no founder closer to a player
+    std::uint32_t predator_distance_m;   // no founding predator closer to a player
+    std::uint32_t animals_per_square;    // living, predators included
+    std::uint32_t predators_per_square;  // living
+    std::uint32_t active_near_player;    // fully simulated at once
+    std::set<std::uint16_t> generalists; // may live in every biome without naming any
+};
+
+struct SquareLoad {
+    std::uint32_t animals = 0;
+    std::uint32_t predators = 0;
+};
+using SquareKey = std::pair<std::int64_t, std::int64_t>;
+
 // Counts belong to one candidate roster. Failed reservations leave it unchanged.
 struct DistantPopulation {
     std::size_t total = 0;
     std::map<std::uint16_t, std::size_t> species;
     std::map<std::pair<std::int32_t, std::int32_t>, std::size_t> regions;
+    // Living animals per square. Only policies with wildlife bounds fill it.
+    std::map<SquareKey, SquareLoad> squares;
 };
 
 class DistantPolicy {
@@ -74,6 +99,17 @@ public:
     }
     [[nodiscard]] bool
     TryAdd(DistantPopulation& counts, std::uint16_t species, std::int32_t x, std::int32_t z) const;
+
+    [[nodiscard]] const std::optional<WildlifeBounds>& Bounds() const {
+        return m_bounds;
+    }
+    [[nodiscard]] static SquareKey SquareAt(std::int64_t x_mm, std::int64_t z_mm);
+    // Whether one more animal fits in the square. Always true without bounds.
+    [[nodiscard]] bool
+    SquareOpen(const DistantPopulation& counts, SquareKey square, bool predator) const;
+    // Records a living animal that arrived in a square, or one that left it.
+    void Arrive(DistantPopulation& counts, SquareKey square, bool predator) const;
+    void Leave(DistantPopulation& counts, SquareKey square, bool predator) const;
 
     // Absent keeps manual admission. An explicit empty list requests notifications only.
     static constexpr std::uint32_t kMaxFounders = 32;
@@ -124,6 +160,7 @@ private:
     std::map<std::uint16_t, std::pair<std::string, DistantPlantRules>> m_plants;
     PopulationLimits m_limits{};
     std::optional<FounderList> m_founders;
+    std::optional<WildlifeBounds> m_bounds;
     std::string m_identity;
     bool m_authored = false;
 };
