@@ -429,6 +429,10 @@ add_test(NAME ServerDiscoveryProcesses
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/gates/test_server_discovery.py"
             "$<TARGET_FILE:luminumbra_server_app>" "$<TARGET_FILE:luminumbra_directory>" -v)
 set_tests_properties(ServerDiscoveryProcesses PROPERTIES TIMEOUT 900)
+if(LUMINUMBRA_ENABLE_ASAN)
+    # Leaves the one case that replays a whole join to the builds without ASan.
+    set_property(TEST ServerDiscoveryProcesses PROPERTY ENVIRONMENT "LUMINUMBRA_TEST_ASAN=1")
+endif()
 
 add_test(NAME EditedTerrainContract
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/gates/test_edited_terrain.py"

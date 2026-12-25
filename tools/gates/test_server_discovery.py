@@ -176,6 +176,12 @@ class ServerDiscovery(unittest.TestCase):
         self.assertNotEqual(last.wait(timeout=60), 0)
         self.assertIn("seen: none", self.text(last))
 
+    # Under ASan the session's world hash, taken every 10th tick, costs 2 to 4 seconds, in
+    # the host and again in the joining player, which therefore gains on the host only slowly.
+    # Measured 2026-12-25 on 4 CPUs of a loaded machine: still 182 ticks behind 330 s after
+    # the join began, with 30 allowed. The builds without ASan run this case.
+    @unittest.skipIf(os.environ.get("LUMINUMBRA_TEST_ASAN"),
+                     "an ASan player needs over 10 minutes to catch up with an ASan host")
     def test_session_host_keeps_a_lost_players_place(self):
         port = free_port()
         host = self.server("--net-host", "--session", "--seed", "424242", "--ticks", "100000",
