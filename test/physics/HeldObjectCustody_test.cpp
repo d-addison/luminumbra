@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cmath>
 #include <stdexcept>
 
 namespace {
@@ -929,5 +930,112 @@ TEST(HeldObjectCustody, Transfer) {
     CheckMovingOccupant();
     CheckUnsupportedDrop();
     CheckThrowReplay();
+}
+
+// Two terrain faces from `a`, spanned by `p` and `q`, with the normal p x q upwards.
+void AddGround(CandidateSet& scene, std::uint16_t cell, Vec3i a, Vec3i p, Vec3i q) {
+    WorkBudget budget;
+    for (std::uint8_t i = 0; i < 2; ++i) {
+        SweepCandidate face;
+        face.kind = face.target.kind = CandidateKind::Triangle;
+        face.priority = Obstruction::Terrain;
+        face.target.geometry = {.kind = GeometryKind::TerrainFace,
+                                .face = i,
+                                .cell = cell,
+                                .generation = 1,
+                                .subshape = 0,
+                                .primary = 7};
+        const auto from = i ? a + p + q : a;
+        face.origin_mm = {from.x, from.y, from.z};
+        face.p = i ? Vec3i{-p.x, -p.y, -p.z} : p;
+        face.q = i ? Vec3i{-q.x, -q.y, -q.z} : q;
+        ASSERT_EQ(AddCandidate(scene, face, budget), SweepFault::None);
+    }
+}
+
+// A lying capsule of 40 mm radius, or a ball when `half` is 0, let go 500 mm up.
+constexpr std::int64_t kItemRadius = 40;
+HeldPath PutDown(CandidateSet scene, std::int64_t half) {
+    FinalizeCandidates(scene);
+    GripBinding grip;
+    grip.solids.count = 1;
+    grip.solids.shapes[0].a = {-half, 0, 0};
+    grip.solids.shapes[0].b = {half, 0, 0};
+    grip.solids.shapes[0].radius = kItemRadius;
+    HeldPath path;
+    path.pose.position_mm = {0, 500, 0};
+    WorkBudget budget;
+    HeldWork work;
+    EXPECT_EQ(PlaceHeld(grip, scene, budget, work, path), SweepFault::None);
+    return path;
+}
+
+// An item must neither hang nor sink. It may hang by the contact gap that every body keeps, and
+// sink by the one millimetre to which distances are rounded.
+constexpr double kMostGapMm = static_cast<double>(kContactGapMm);
+constexpr double kMostOverlapMm = 1.0;
+void ExpectAtRest(double gap_mm) {
+    EXPECT_LE(gap_mm, kMostGapMm) << "the item hangs";
+    EXPECT_GE(gap_mm, -kMostOverlapMm) << "the item is in the ground";
+}
+
+TEST(HeldObjectCustody, APutDownItemNeitherHangsNorSinks) {
+    constexpr Vec3i kEast{4000, 0, 0};
+    constexpr Vec3i kNorth{0, 0, 4000};
+    for (const std::int64_t step : {0, 3, 6, 9, 12, 30}) {
+        SCOPED_TRACE(step);
+        // Its other end lies over ground that is this much higher.
+        CandidateSet ground;
+        AddGround(ground, 1, {-2000, 0, -2000}, kNorth, kEast);
+        // Ground out of reach has no part in it.
+        AddGround(ground, 3, {3000, 0, -2000}, kNorth, kEast);
+        if (step)
+            AddGround(ground, 2, {50, step, -2000}, kNorth, kEast);
+        const auto on_ground = PutDown(ground, 150);
+        ASSERT_TRUE(on_ground.clear());
+        ExpectAtRest(static_cast<double>(on_ground.pose.position_mm[1] - kItemRadius - step));
+
+        // It lies on a solid thing of this height.
+        CandidateSet solid;
+        WorkBudget budget;
+        ASSERT_EQ(AddCandidate(solid, Box(1, {0, step - 500, 0}, {2000, 500, 2000}), budget),
+                  SweepFault::None);
+        const auto on_solid = PutDown(solid, 150);
+        ASSERT_TRUE(on_solid.clear());
+        ExpectAtRest(static_cast<double>(on_solid.pose.position_mm[1] - kItemRadius - step));
+
+        // A solid thing under one end only would carry it at a tilt. The hand keeps it.
+        if (step) {
+            CandidateSet mixed;
+            AddGround(mixed, 1, {-2000, 0, -2000}, kNorth, kEast);
+            ASSERT_EQ(AddCandidate(mixed, Box(1, {550, step - 500, 0}, {500, 500, 500}), budget),
+                      SweepFault::None);
+            EXPECT_FALSE(PutDown(mixed, 150).clear());
+        }
+    }
+}
+
+TEST(HeldObjectCustody, APutDownItemRestsOnSlopesAndInFolds) {
+    for (const std::int64_t rise : {100, 577, 800, 990}) {
+        SCOPED_TRACE(rise);
+        const double cosine = 1000.0 / std::hypot(1000.0, static_cast<double>(rise));
+        const auto gap = [&](const HeldPath& path) {
+            return static_cast<double>(path.pose.position_mm[1]) * cosine -
+                   static_cast<double>(kItemRadius);
+        };
+        CandidateSet slope;
+        AddGround(slope, 1, {-2000, -2 * rise, -2000}, {0, 4 * rise, 4000}, {4000, 0, 0});
+        const auto on_slope = PutDown(slope, 0);
+        ASSERT_TRUE(on_slope.clear());
+        ExpectAtRest(gap(on_slope));
+
+        // Two slopes that meet below it. Both carry it.
+        CandidateSet fold;
+        AddGround(fold, 1, {-2000, 0, 0}, {0, 2 * rise, 2000}, {4000, 0, 0});
+        AddGround(fold, 2, {-2000, 2 * rise, -2000}, {0, -2 * rise, 2000}, {4000, 0, 0});
+        const auto in_fold = PutDown(fold, 0);
+        ASSERT_TRUE(in_fold.clear());
+        ExpectAtRest(gap(in_fold));
+    }
 }
 } // namespace
