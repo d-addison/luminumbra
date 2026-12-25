@@ -276,6 +276,8 @@ set(CLIENT_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/ui/UiLayout.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ui/RmlInterfaces.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ui/RmlHudLayout.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ui/CharacterPicker.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ui/CharacterPickerPage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ui/Rml_UIManager.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ui/ScreenText.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ui/components/common/Button.cpp
@@ -346,8 +348,6 @@ set(CLIENT_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/CaptureManifestLive.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/SceneSurvey.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ui/ContainerPage.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/ui/CharacterPicker.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/ui/CharacterPickerPage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ui/PlayTogetherPage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ui/components/game/WorldList.cpp
     ${CMAKE_CURRENT_LIST_DIR}/WorldDressing.cpp
