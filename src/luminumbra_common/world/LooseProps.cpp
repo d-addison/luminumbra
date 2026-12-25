@@ -721,7 +721,7 @@ LooseProps::Adoption LooseProps::Decide() const {
 void LooseProps::Decode(std::span<const ComponentRecord> records) noexcept {
     const bool marked = !records.empty() && records.front().entity == kMarkerEntity;
     const auto props = marked ? records.subspan(1) : records;
-    // The islands of a checkpoint were restored before its records are, once more.
+    // The same records again, after the islands of a checkpoint, leave the islands alone.
     bool same =
         m_restored && marked == (m_adoption == Adoption::Placed) && props.size() == m_props.size();
     for (std::size_t i = 0; same && i < props.size(); ++i) {

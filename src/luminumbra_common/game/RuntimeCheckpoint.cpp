@@ -1063,32 +1063,43 @@ RuntimeCheckpoint::Restore(std::string_view bytes,
         auto modules = Modules(receiver, report.not_captured);
         RequireCheckpoint(input.count(kMaxModules) == modules.size(),
                           "Checkpoint module roster mismatch");
+        std::vector<std::string> states;
+        states.reserve(modules.size());
         for (const auto& slot : modules) {
             const auto& codec = slot.codec;
             RequireCheckpoint(input.field(Commands::Registry::MaxModuleName) == slot.owner,
                               "Checkpoint module roster mismatch");
             RequireCheckpoint(input.number(4) == codec.version && input.field(64) == slot.schedule,
                               "Incompatible checkpoint module: " + slot.owner);
-            const auto value = input.field(codec.max_bytes);
-            report.captured_bytes += value.size();
-            std::string checked;
-            RequireCheckpoint(codec.restore(codec.state, value) &&
-                                  codec.capture(codec.state, checked) && checked == value,
-                              "Checkpoint module restore refused: " + slot.owner);
+            states.emplace_back(input.field(codec.max_bytes));
+            report.captured_bytes += states.back().size();
         }
-        if (const auto& components = receiver.RegisteredComponents(); !components.empty()) {
-            const auto value = input.field(ComponentRegistry::kMaxBytes);
-            report.captured_bytes += value.size();
+        const auto& components = receiver.RegisteredComponents();
+        std::string records;
+        if (!components.empty()) {
+            records = input.field(ComponentRegistry::kMaxBytes);
+            report.captured_bytes += records.size();
             std::vector<ComponentBlock> blocks;
             std::string error;
-            RequireCheckpoint(DecodeComponentBlocks(value, blocks, error) &&
+            RequireCheckpoint(DecodeComponentBlocks(records, blocks, error) &&
                                   components.Admit(blocks, error),
                               "Checkpoint components refused: " + error);
             components.Restore(receiver.m_registry, blocks);
+        }
+        // The state of a module can name records, such as the props of a running tumble.
+        for (std::size_t i = 0; i < modules.size(); ++i) {
+            const auto& codec = modules[i].codec;
             std::string checked;
+            RequireCheckpoint(codec.restore(codec.state, states[i]) &&
+                                  codec.capture(codec.state, checked) && checked == states[i],
+                              "Checkpoint module restore refused: " + modules[i].owner);
+        }
+        if (!components.empty()) {
+            std::string checked;
+            std::string error;
             RequireCheckpoint(
                 components.Encode(receiver.m_registry, ComponentScope::All, checked, error) &&
-                    checked == value,
+                    checked == records,
                 "Checkpoint component restore refused: " + error);
         }
         input.end();
