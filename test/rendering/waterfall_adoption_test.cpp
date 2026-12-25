@@ -484,10 +484,10 @@ TEST(WaterfallLatticeStep, IntegralDefaultSurveyOfTheSeedCensusWorldIsUnchanged)
     EXPECT_EQ(stats.lattice.side, 385);
     EXPECT_EQ(stats.river_samples, 385 * 385);
     ExpectCrestsOnLattice(sites, 768, 4.0f);
-    // Measured on the unmodified integral-step arithmetic; any change to the survey of the
-    // shipped defaults changes this list.
-    EXPECT_EQ(sites.size(), 303u);
-    EXPECT_EQ(HashWaterfallSites(sites), 13550912307884458580ull);
+    // Any change to the survey of the shipped defaults, or to their ground and water, changes this
+    // list. Before lakes kept below their banks (#2959): 303 sites, 13550912307884458580.
+    EXPECT_EQ(sites.size(), 302u);
+    EXPECT_EQ(HashWaterfallSites(sites), 11814164316370662406ull);
 }
 
 // The survey reads only generated noise (terrain height, river and lake surfaces), so a
@@ -723,86 +723,55 @@ TEST(WaterfallDetection, BiomeReliefInputsSupplementSharedTerrainIdentity) {
 }
 
 TEST(WaterfallDetection, LakeToggleResurveysSharedCacheInEitherOrder) {
-    {
-        using namespace Luminumbra::Rendering;
-        using Luminumbra::Systems::SHIELD_WorldSystem;
-        const auto preset = Luminumbra::world::LoadTerrainPreset(
-            std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "worlds/atlas/presets/mountains.json");
-        ASSERT_TRUE(preset.ok);
-        auto terrain = preset.params;
-        terrain.rivers_enabled = false;
-        terrain.lakes_enabled = true;
-        const SHIELD_WorldSystem lakes_on(nullptr, nullptr, terrain, 424242);
-        terrain.lakes_enabled = false; // The two worlds differ only in this scan gate.
-        const SHIELD_WorldSystem lakes_off(nullptr, nullptr, terrain, 424242);
-        const WaterfallDetectParams detect; // Bounded 385 by 385 lattice; same as the visual gate.
-        ASSERT_EQ(lakes_on.get_seed(), lakes_off.get_seed());
-        ASSERT_EQ(lakes_on.water_epoch(), lakes_off.water_epoch());
-        const auto expected = DetectWaterfalls(lakes_on, detect);
-        ASSERT_FALSE(expected.empty());
-        EXPECT_TRUE(std::all_of(
-            expected.begin(), expected.end(), [](const auto& site) { return site.lake_outlet; }));
-        EXPECT_TRUE(DetectWaterfalls(lakes_off, detect).empty());
-        EXPECT_FALSE(MakeWaterfallDetectKey(lakes_on, detect) ==
-                     MakeWaterfallDetectKey(lakes_off, detect));
+    using namespace Luminumbra::Rendering;
+    using Luminumbra::Systems::SHIELD_WorldSystem;
+    const auto preset = Luminumbra::world::LoadTerrainPreset(
+        std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "worlds/atlas/presets/mountains.json");
+    ASSERT_TRUE(preset.ok);
+    const WaterfallDetectParams detect; // Bounded 385 by 385 lattice; same as the visual gate.
+    auto terrain = preset.params;
+    terrain.lakes_enabled = true;
+    terrain.rivers_enabled = false;
+    // A lake is level up to its shore, so without rivers nothing leaves it over a lip (#2959).
+    EXPECT_TRUE(
+        DetectWaterfalls(SHIELD_WorldSystem(nullptr, nullptr, terrain, 424242), detect).empty());
 
-        WaterfallSiteCache enabled_first;
-        const auto& enabled = enabled_first.sites_for(lakes_on, detect);
-        ASSERT_FALSE(enabled.empty());
-        EXPECT_EQ(HashWaterfallSites(enabled), HashWaterfallSites(expected));
-        EXPECT_TRUE(enabled_first.sites_for(lakes_off, detect).empty());
-        EXPECT_EQ(enabled_first.cached_world_count(), 2u);
-        EXPECT_EQ(&enabled_first.sites_for(lakes_on, detect), &enabled);
+    terrain.rivers_enabled = true;
+    const SHIELD_WorldSystem lakes_on(nullptr, nullptr, terrain, 424242);
+    terrain.lakes_enabled = false; // The two worlds differ only in this scan gate.
+    const SHIELD_WorldSystem lakes_off(nullptr, nullptr, terrain, 424242);
+    ASSERT_EQ(lakes_on.get_seed(), lakes_off.get_seed());
+    ASSERT_EQ(lakes_on.water_epoch(), lakes_off.water_epoch());
+    ASSERT_FALSE(MakeWaterfallDetectKey(lakes_on, detect) ==
+                 MakeWaterfallDetectKey(lakes_off, detect));
+    const auto lake_sites = DetectWaterfalls(lakes_on, detect);
+    const auto river_sites = DetectWaterfalls(lakes_off, detect);
+    ASSERT_FALSE(lake_sites.empty());
+    ASSERT_FALSE(river_sites.empty());
+    EXPECT_TRUE(std::ranges::any_of(lake_sites, &WaterfallSite::lake_outlet));
+    EXPECT_TRUE(std::ranges::none_of(river_sites, &WaterfallSite::lake_outlet));
+    // A lake stands over some of the river's falls and takes them away.
+    EXPECT_TRUE(std::ranges::any_of(river_sites, [&](const WaterfallSite& fall) {
+        return std::ranges::none_of(lake_sites, [&](const WaterfallSite& other) {
+            return glm::distance(other.crest, fall.crest) < 16.0f;
+        });
+    }));
+    const auto lake_hash = HashWaterfallSites(lake_sites);
+    const auto river_hash = HashWaterfallSites(river_sites);
+    ASSERT_NE(lake_hash, river_hash);
 
-        WaterfallSiteCache disabled_first;
-        EXPECT_TRUE(disabled_first.sites_for(lakes_off, detect).empty());
-        const auto& resurveyed = disabled_first.sites_for(lakes_on, detect);
-        EXPECT_FALSE(resurveyed.empty());
-        EXPECT_EQ(HashWaterfallSites(resurveyed), HashWaterfallSites(expected));
-        EXPECT_EQ(disabled_first.cached_world_count(), 2u);
-        EXPECT_TRUE(disabled_first.sites_for(lakes_off, detect).empty());
-    }
-    {
-        using namespace Luminumbra::Rendering;
-        auto lake_params = ShallowRiverParams();
-        lake_params.lakes_enabled = true;
-        // A constant lake field floods the entire bounded river survey. Its flat
-        // surface removes the falls; disabling lakes restores the shallow river lips.
-        lake_params.lake_frequency = 0.0f;
-        lake_params.lake_threshold = -4.0f;
-        lake_params.lake_depth = 50.0f;
-        lake_params.lake_max_carve = 200.0f;
-        auto river_params = lake_params;
-        river_params.lakes_enabled = false;
-        const Luminumbra::Systems::SHIELD_WorldSystem lake_world(
-            nullptr, nullptr, lake_params, 424242);
-        const Luminumbra::Systems::SHIELD_WorldSystem river_world(
-            nullptr, nullptr, river_params, 424242);
-        WaterfallDetectParams detection;
-        detection.half_extent = 64; // At most two 33 by 33 candidate scans per survey.
-        const auto lake_sites = Luminumbra::World::DetectWaterfalls(lake_world, detection);
-        const auto river_sites = Luminumbra::World::DetectWaterfalls(river_world, detection);
-        ASSERT_TRUE(lake_sites.empty());
-        ASSERT_FALSE(river_sites.empty());
-        ASSERT_EQ(lake_world.water_epoch(), river_world.water_epoch());
-        ASSERT_FALSE(MakeWaterfallDetectKey(lake_world, detection) ==
-                     MakeWaterfallDetectKey(river_world, detection));
-        const auto lake_hash = HashWaterfallSites(lake_sites);
-        const auto river_hash = HashWaterfallSites(river_sites);
-        for (const bool lake_first : {false, true}) {
-            SCOPED_TRACE(lake_first);
-            WaterfallSiteCache cache;
-            const auto& first = lake_first ? lake_world : river_world;
-            const auto& second = lake_first ? river_world : lake_world;
-            EXPECT_EQ(HashWaterfallSites(cache.sites_for(first, detection)),
-                      lake_first ? lake_hash : river_hash);
-            EXPECT_EQ(HashWaterfallSites(cache.sites_for(second, detection)),
-                      lake_first ? river_hash : lake_hash);
-            EXPECT_EQ(cache.cached_world_count(), 2u);
-            EXPECT_EQ(HashWaterfallSites(cache.sites_for(first, detection)),
-                      lake_first ? lake_hash : river_hash);
-            EXPECT_EQ(cache.cached_world_count(), 2u);
-        }
+    for (const bool lake_first : {false, true}) {
+        SCOPED_TRACE(lake_first);
+        WaterfallSiteCache cache;
+        const auto& first = lake_first ? lakes_on : lakes_off;
+        const auto& second = lake_first ? lakes_off : lakes_on;
+        const auto& kept = cache.sites_for(first, detect);
+        EXPECT_EQ(HashWaterfallSites(kept), lake_first ? lake_hash : river_hash);
+        EXPECT_EQ(HashWaterfallSites(cache.sites_for(second, detect)),
+                  lake_first ? river_hash : lake_hash);
+        EXPECT_EQ(cache.cached_world_count(), 2u);
+        EXPECT_EQ(&cache.sites_for(first, detect), &kept);
+        EXPECT_EQ(cache.cached_world_count(), 2u);
     }
 }
 

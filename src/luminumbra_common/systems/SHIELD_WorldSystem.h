@@ -10,6 +10,7 @@
 #include "../world/Chunk.h"
 #include "../world/FarLodStore.h"
 #include "../world/FarVolume.h"
+#include "../world/LakeField.h"
 #include "../world/RockField.h"
 #include "../world/SimulationTerrain.h"
 #include "../world/StructurePlacement.h"
@@ -35,6 +36,7 @@
 #include <span>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -188,19 +190,16 @@ struct TerrainGenParams {
     float river_pv_max = -0.85f;   // valleys band upper edge (folded PV)
     float river_depth = 8.0f;      // metres of generated depth at full river influence
     float river_max_carve = 60.0f; // clamp on terrain lowered into the channel
-    // Lakes (elevation lakes): where the lake field (smooth FBM, seed +11) exceeds
-    // lake_threshold, the terrain is carved into a basin BELOW the LOCAL surface
-    // level (ContinentalBaseHeight - lake_bank_offset), not below SEA_LEVEL — so a
-    // basin on a mountain or in a valley gets a lake at THAT elevation (alpine
-    // tarns, valley pools), held by its higher rim. WaterLevelAt returns that local
-    // surface for the water mesh + the WaterSystem initial rest level. Finite
-    // hydrology can drain it. Sea-level oceans still form wherever the
-    // continental base dips below SEA_LEVEL. Disabled -> byte-zero drift.
+    // Lakes: World::LakeField lays one flat lake inside a closed contour of the lake
+    // noise (smooth FBM, seed +11) above lake_threshold. Its level stands lake_bank_offset
+    // below the lowest finished ground along its shore, so the ground always holds it.
+    // The basin is carved below that level. WaterLevelAt returns the level for the water
+    // mesh and the WaterSystem's initial rest level. Finite hydrology can drain it.
     bool lakes_enabled = true;
     float lake_frequency = 0.0009f; // ~1100 m feature scale
     float lake_threshold = 0.52f;   // lake field value above which a lake forms (moderate)
     float lake_depth = 5.0f;        // metres the basin floor sits below the lake surface
-    float lake_max_carve = 22.0f;   // clamp on terrain lowered into the basin
+    float lake_max_carve = 16.0f;   // clamp on terrain lowered into the basin
     float lake_bank_offset = 2.0f;  // lake surface sits this far below the local land level (banks)
     // fnv1a64 of the canonicalized biome table content, stamped by the world
     // system when it loads the table (0 when biomes are disabled or the table
@@ -620,6 +619,8 @@ public:
         float level;
     };
     GeneratedWater GeneratedWaterAt(float world_x, float world_z) const;
+    // Whether a lake lookup here is already computed and will not wait. True without lakes.
+    bool LakesReadyAt(float world_x, float world_z) const;
     float WaterLevelAt(float world_x, float world_z) const;
 
     static constexpr std::int64_t kImmersionMarginMm = 50;
@@ -2001,7 +2002,8 @@ private:
                                              const float* zs,
                                              std::size_t count,
                                              float* out,
-                                             bool complete_shaping) const;
+                                             bool complete_shaping,
+                                             bool lakes = true) const;
 
     // SIMD-batched shaped heights for a chunk-aligned
     // (size_x * size_z) column grid whose origin is the integer world position
@@ -2020,7 +2022,7 @@ private:
     // The bake intentionally uses the historical incomplete analytic substrate
     // with hydro disabled, preserving terrain in saved worlds (issue #453).
     ShapedHeightSample
-    ComputeShapedHeightSampleImpl(float world_x, float world_z, bool apply_hydro) const;
+    ComputeShapedHeightSampleImpl(float world_x, float world_z, bool apply_hydro, bool lakes) const;
     float
     SampleHydroOffsetMeters(float world_x, float world_z, SamplingCache* cache = nullptr) const;
 
@@ -2040,23 +2042,18 @@ private:
     // influence [0, 1] (pure; 0 outside the band). Factored out so the coarse
     // anti-aliased sampler can re-evaluate the carve over a footprint stencil.
     float RiverCarveAmount(float final_height, float influence) const;
-    // Lakes: lake influence [0,1] from the smooth lake field (seed +11),
-    // and the carve toward a sub-SEA_LEVEL floor. Mirror the river helpers so the
-    // scalar + batched height paths stay byte-identical. 0 when lakes disabled.
-    float LakeInfluenceFromNoise(float world_x, float world_z) const;
-    // Carve toward a basin floor below `lake_surface` (the LOCAL lake level), so a
-    // lake forms at its basin elevation, not at SEA_LEVEL. 0 when not in a lake.
-    float LakeCarveAmount(float final_height, float influence, float lake_surface) const;
-    // Smooth regional base elevation (height_offset + continental spline only, no
-    // ridge/detail) — the level a lake's surface nestles at. Low-frequency so a
-    // lake reads ~flat over its extent. Pure.
-    float ContinentalBaseHeight(float world_x, float world_z) const;
-    float LakeSurfaceLevel(float world_x, float world_z, SamplingCache* cache) const;
-    // FLAT lake surface: ContinentalBaseHeight sampled at a coarse-snapped position
-    // so the surface is constant over a lake (a smoothly-varying surface reads as a
-    // concave/tilted lake). The carve + water mesh both use this so basin + surface
-    // agree. Pure.
-    float LakeSurfaceLevel(float world_x, float world_z) const;
+    // Water depth over a river bed, from the ground before its carve.
+    float RiverDepth(float pre_carve_height, float influence) const;
+    // Lakes that the finished ground holds (LakeField). Null when lakes are disabled.
+    std::unique_ptr<World::LakeField> make_lake_field(const World::LakeField* warm = nullptr) const;
+    std::optional<World::LakeField::Column>
+    LakeColumnAt(float world_x, float world_z, SamplingCache* cache = nullptr) const;
+    // The last step of every height path: hydraulic relief, then the lake basin.
+    float FinishSurfaceHeight(float world_x,
+                              float world_z,
+                              float height,
+                              bool lakes,
+                              SamplingCache* cache = nullptr) const;
     //  terrace the height into cliff benches inside cliff-zones (smooth
     // mask, seed +12). Pure; returns `height` unchanged when cliffs disabled or
     // outside a cliff zone. Shared by the scalar + batched paths (byte-identical).
@@ -2155,6 +2152,7 @@ private:
     mutable std::map<std::pair<std::int64_t, std::int64_t>,
                      std::shared_ptr<const std::vector<float>>>
         m_hydro_cache;
+    std::unique_ptr<const World::LakeField> m_lake_field;
     // shared_mutex: warm-cache lookups take a SHARED lock (concurrent across the
     // multithreaded chunk-gen jobs); only the one-time per-region bake takes the
     // exclusive lock, and the bake itself runs OUTSIDE any lock (pure function).
@@ -2166,7 +2164,9 @@ private:
     // const SHIELD_WorldSystem* and warms far regions ahead of the bake). It only
     // touches the deterministic, recompute-on-load hydro caches (already mutable),
     // so const-correctness is preserved (no world_hash-affecting state changes).
-    mutable std::set<std::pair<std::int64_t, std::int64_t>> m_hydro_prefetch_inflight;
+    // Kind (0 relief region, 1 lake cell) and its coordinates.
+    using HydroPrefetchKey = std::tuple<int, std::int64_t, std::int64_t>;
+    mutable std::set<HydroPrefetchKey> m_hydro_prefetch_inflight;
     mutable std::mutex m_hydro_prefetch_mutex;
     // One prefetch batch owns all queued/running hydro callbacks. Serializing
     // admission and fences keeps handle storage O(1); workers use the other mutex.

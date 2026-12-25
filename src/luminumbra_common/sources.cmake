@@ -209,6 +209,7 @@ set(COMMON_ENGINE_SOURCES
 
     # World
     ${CMAKE_CURRENT_LIST_DIR}/world/BiomeTable.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/LakeField.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/CultureTable.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/Ecotope.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/EcotopeGraph.cpp

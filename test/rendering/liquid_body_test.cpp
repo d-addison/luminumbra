@@ -149,34 +149,53 @@ TEST(AtlasLiquid, DeeperLakeTakesPrecedenceOnRiverCourse) {
         world::LoadTerrainPreset(root / "worlds/atlas/presets/mountains.json", root / "data");
     ASSERT_TRUE(preset.ok);
     WorldSampler mountains(nullptr, nullptr, preset.params, 1337);
-    const auto lake = Observe(mountains, 328, 128, 1);
-    ASSERT_GT(mountains.RiverInfluenceAt(328, 128), 0);
+    // A river course under a lake deeper than the river, one 8 m column west of a chunk corner.
+    IVec3 corner(0);
+    Column lake;
+    const auto column_x = [&] {
+        return static_cast<float>(corner.x * CHUNK_SIZE_X - 8);
+    };
+    const auto column_z = [&] {
+        return static_cast<float>(corner.z * CHUNK_SIZE_Z);
+    };
+    for (int i = 0; i < 128 * 128; ++i) {
+        corner = {i % 128 - 64, 0, i / 128 - 64};
+        if (mountains.RiverInfluenceAt(column_x(), column_z()) <= 0)
+            continue;
+        lake = Observe(mountains, column_x(), column_z(), 1);
+        if (lake.source == Source::Lake && lake.depth() > Millimetres(preset.params.river_depth))
+            break;
+    }
+    const float x = column_x(), z = column_z();
+    const glm::ivec2 at(static_cast<int>(x) / 8, static_cast<int>(z) / 8);
+    const Cell here{at.x, at.y}, east{at.x + 1, at.y};
+    ASSERT_GT(mountains.RiverInfluenceAt(x, z), 0);
     ASSERT_GT(lake.depth(), Millimetres(preset.params.river_depth));
     EXPECT_EQ(lake.source, Source::Lake);
     EXPECT_EQ(lake.flow, glm::vec2(0));
-    EXPECT_EQ(lake.level, Millimetres(mountains.WaterLevelAt(328, 128)));
+    EXPECT_EQ(lake.level, Millimetres(mountains.WaterLevelAt(x, z)));
 
-    const auto crossing = std::make_shared<Chunk>(IVec3(21, 0, 8));
+    const auto crossing = std::make_shared<Chunk>(corner);
     crossing->current_water_resolution.store(2);
     crossing->water_bed_mm.assign(4, static_cast<std::int32_t>(lake.level + 100));
     crossing->water_depth_mm.assign(4, 0);
     crossing->has_water_sim.store(true);
     ASSERT_TRUE(mountains.adopt_streamed_chunk(crossing));
-    const Grid grid{{{41, 16}, lake}, {{42, 16}, Observe(mountains, 336, 128, 1)}};
+    const Grid grid{{here, lake}, {east, Observe(mountains, x + 8, z, 1)}};
     const auto body = Build(grid, 8);
     EXPECT_GT(Validate(body, grid), 0);
     const float y = static_cast<float>(lake.level) / 1000.f;
-    EXPECT_TRUE(mountains.IsUnderwater({328, y - .2f, 128}));
-    EXPECT_FALSE(mountains.IsUnderwater({336, y - .2f, 128}));
-    EXPECT_TRUE(body.immersed({41, 16}, lake.level - 200));
-    EXPECT_FALSE(body.immersed({42, 16}, lake.level - 200));
-    const auto bank = body.nearest_bank({336, y + 1, 128}, 14);
+    EXPECT_TRUE(mountains.IsUnderwater({x, y - .2f, z}));
+    EXPECT_FALSE(mountains.IsUnderwater({x + 8, y - .2f, z}));
+    EXPECT_TRUE(body.immersed(here, lake.level - 200));
+    EXPECT_FALSE(body.immersed(east, lake.level - 200));
+    const auto bank = body.nearest_bank({x + 8, y + 1, z}, 14);
     ASSERT_TRUE(bank.has_value());
     if (!bank) {
         return;
     }
-    EXPECT_EQ(bank->x, 332);
-    EXPECT_EQ(bank->z, 128);
+    EXPECT_EQ(bank->x, x + 4);
+    EXPECT_EQ(bank->z, z);
     EXPECT_NEAR(bank->y, y, .001);
     unsigned visible = 0;
     body.exposed([&](const Face& face, const Column&) {
@@ -208,10 +227,23 @@ TEST(AtlasLiquid, GeneratedLakeAndChannelMatchSource) {
         p.river_pv_min = -1;
         p.river_pv_max = 1;
         WorldSampler generator(nullptr, nullptr, p, 424242);
+        // Lakes stand apart, so sample around a column inside one.
+        glm::ivec2 centre(0);
+        if (!river) {
+            for (int i = 0; i < 64 * 64; ++i) {
+                centre = {i % 64 * 12, i / 64 * 12};
+                if (Observe(generator,
+                            static_cast<float>(centre.x * 4),
+                            static_cast<float>(centre.y * 4),
+                            1)
+                        .depth() > 0)
+                    break;
+            }
+        }
         Grid samples;
         unsigned flowing = 0;
-        for (int x = -6; x < 6; ++x)
-            for (int z = -4; z < 4; ++z) {
+        for (int x = centre.x - 6; x < centre.x + 6; ++x)
+            for (int z = centre.y - 4; z < centre.y + 4; ++z) {
                 const float wx = static_cast<float>(x) * 4, wz = static_cast<float>(z) * 4;
                 const auto col = Observe(generator, wx, wz, 1);
                 if (col.depth() == 0)
