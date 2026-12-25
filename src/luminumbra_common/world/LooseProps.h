@@ -303,6 +303,7 @@ private:
                                                             const Systems::PropStep& step,
                                                             const PropWorld& world) const;
     [[nodiscard]] bool LostSupport(const LooseProp& prop, const PropWorld& world) const;
+    [[nodiscard]] bool HangsInAir(const LooseProp& prop, const PropWorld& world) const;
     Course
     TakeMotion(const Island& island, std::uint64_t id, const PropWorld& world, glm::vec3& after);
     [[nodiscard]] bool
