@@ -1,0 +1,57 @@
+{
+  "schema": 1,
+  "comment": "Scenarios are data. A scenario names the binary kind it needs and a list of processes; `{name}` placeholders are filled from `params` (override with --param name=value) and from the run: {root} the process's own server root, {port} a free TCP port shared by the whole scenario, {seed}, {artifact} the process's JSON output, {source} the repository root. See docs/profiling.md.",
+  "defaults": {"frequency_hz": 499, "timeout_s": 240},
+  "scenarios": {
+    "session-host-alone": {
+      "description": "A session host with its own avatar and nobody joining: the steady cost of hosting.",
+      "binary": "server",
+      "params": {"seed": 1337, "ticks": 900},
+      "work": {"ticks": "ticks"},
+      "processes": [
+        {"name": "host", "profile": true,
+         "args": ["--root", "{root}", "--no-audio", "--seed", "{seed}", "--session", "--net-host",
+                  "--port", "{port}", "--avatars", "1", "--clients", "1", "--ticks", "{ticks}",
+                  "--artifact", "{artifact}"]}
+      ]
+    },
+    "session-host-join": {
+      "description": "A session host plus one joining player: the cost of hosting while a player joins, plays and leaves.",
+      "binary": "server",
+      "params": {"seed": 1337, "ticks": 12000, "guest_ticks": 450},
+      "work": {"ticks": "ticks"},
+      "processes": [
+        {"name": "host", "profile": true,
+         "args": ["--root", "{root}", "--no-audio", "--seed", "{seed}", "--session", "--net-host",
+                  "--port", "{port}", "--avatars", "1", "--clients", "1", "--session-until-empty",
+                  "--ticks", "{ticks}", "--artifact", "{artifact}"]},
+        {"name": "guest", "profile": true,
+         "args": ["--root", "{root}", "--no-audio", "--seed", "{seed}", "--session", "--net-join",
+                  "--host", "127.0.0.1", "--port", "{port}", "--ticks", "{guest_ticks}",
+                  "--artifact", "{artifact}"]}
+      ]
+    },
+    "headless-world": {
+      "description": "The headless smoke world: generation, meshing, streaming and fixed ticks with no network.",
+      "binary": "server",
+      "params": {"seed": 1337, "ticks": 300, "radius": 3},
+      "work": {"ticks": "ticks"},
+      "processes": [
+        {"name": "world", "profile": true,
+         "args": ["--root", "{root}", "--no-audio", "--smoke", "--preset", "default", "--seed", "{seed}",
+                  "--ticks", "{ticks}", "--autosave-ticks", "{ticks}", "--radius", "{radius}",
+                  "--collision-radius", "{radius}", "--artifact", "{artifact}"]}
+      ]
+    },
+    "selftest-planted": {
+      "description": "Self-test program with a planted slow function and a planted periodic hitch.",
+      "binary": "planted",
+      "params": {"seed": 0, "steps": 300, "slowdown": 0},
+      "work": {"steps": "steps", "work_units": "work_units"},
+      "processes": [
+        {"name": "planted", "profile": true, "needs_root": false,
+         "args": ["--steps", "{steps}", "--slowdown-percent", "{slowdown}", "--artifact", "{artifact}"]}
+      ]
+    }
+  }
+}

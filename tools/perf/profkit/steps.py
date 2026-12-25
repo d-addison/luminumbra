@@ -1,0 +1,174 @@
+"""Step boundaries: from the engine's step markers when present, else inferred from the samples.
+
+Markers (core/StepMarker.h) give each simulation step an exact start, end and thread CPU time.
+Without them the only evidence is the gaps in a thread's samples: a paced loop sleeps between
+steps, so a gap means "between steps". That is weaker (a step that overruns its slot has no gap)
+and every document says which source it used.
+"""
+
+from __future__ import annotations
+
+import bisect
+from dataclasses import dataclass
+from typing import Iterable, Sequence
+
+from .perfscript import Sample
+
+
+@dataclass
+class Step:
+    pid: int
+    tid: int
+    label: str
+    index: int
+    start_ns: int
+    end_ns: int
+    cpu_ns: int | None  # None: unknown (inferred steps, or a platform without a thread clock)
+
+    @property
+    def wall_ns(self) -> int:
+        return self.end_ns - self.start_ns
+
+
+def read_markers(lines: Iterable[str]) -> list[Step]:
+    steps = []
+    for raw in lines:
+        parts = raw.rstrip("\n").split("\t")
+        if len(parts) != 8 or parts[0] != "step":
+            continue
+        try:
+            pid, tid, index, start, end, cpu = (int(parts[i]) for i in (1, 2, 4, 5, 6, 7))
+        except ValueError:
+            continue
+        if end < start:
+            continue
+        steps.append(Step(pid, tid, parts[3], index, start, end, cpu if cpu > 0 else None))
+    return steps
+
+
+def read_marker_file(path) -> list[Step]:
+    with open(path, "r", encoding="utf-8", errors="replace") as handle:
+        return read_markers(handle)
+
+
+def main_steps(steps: Sequence[Step], pid: int | None = None) -> list[Step]:
+    """The steps of the busiest (pid, tid, label) series, ordered by start."""
+    groups: dict[tuple[int, int, str], list[Step]] = {}
+    for step in steps:
+        if pid is None or step.pid == pid:
+            groups.setdefault((step.pid, step.tid, step.label), []).append(step)
+    if not groups:
+        return []
+    best = max(groups.values(), key=len)
+    return sorted(best, key=lambda step: step.start_ns)
+
+
+def infer_steps(samples: Sequence[Sample], gap_factor: float = 1.6) -> list[Step]:
+    """Busy runs of the busiest thread: samples closer together than gap_factor sampling periods."""
+    by_thread: dict[int, list[Sample]] = {}
+    for sample in samples:
+        by_thread.setdefault(sample.tid, []).append(sample)
+    if not by_thread:
+        return []
+    tid = max(by_thread, key=lambda key: len(by_thread[key]))
+    series = sorted(by_thread[tid], key=lambda sample: sample.time_ns)
+    period = max((sample.period_ns for sample in series), default=0)
+    if period <= 0 and len(series) > 1:
+        gaps = sorted(b.time_ns - a.time_ns for a, b in zip(series, series[1:]))
+        period = gaps[len(gaps) // 2]
+    limit = int(period * gap_factor)
+    runs: list[Step] = []
+    first = last = series[0]
+    for sample in series[1:]:
+        if sample.time_ns - last.time_ns > limit:
+            runs.append(Step(first.pid, tid, "busy-run", len(runs) + 1, first.time_ns,
+                             last.time_ns + period, None))
+            first = sample
+        last = sample
+    runs.append(Step(first.pid, tid, "busy-run", len(runs) + 1, first.time_ns,
+                     last.time_ns + period, None))
+    return runs
+
+
+class Assigner:
+    """Finds the step a sample falls in (same thread, start <= time <= end)."""
+
+    def __init__(self, steps: Sequence[Step]):
+        self._by_thread: dict[int, tuple[list[int], list[Step]]] = {}
+        grouped: dict[int, list[Step]] = {}
+        for step in steps:
+            grouped.setdefault(step.tid, []).append(step)
+        for tid, items in grouped.items():
+            items.sort(key=lambda step: step.start_ns)
+            self._by_thread[tid] = ([step.start_ns for step in items], items)
+
+    def find(self, sample: Sample) -> Step | None:
+        entry = self._by_thread.get(sample.tid)
+        if not entry:
+            return None
+        starts, items = entry
+        at = bisect.bisect_right(starts, sample.time_ns) - 1
+        if at >= 0 and sample.time_ns <= items[at].end_ns:
+            return items[at]
+        return None
+
+
+def period_of(indices: Sequence[int]) -> dict | None:
+    """If the slow steps recur at one spacing, say so: {"every": N, "agreement": fraction}."""
+    ordered = sorted(indices)
+    gaps = [b - a for a, b in zip(ordered, ordered[1:]) if b > a]
+    if len(gaps) < 2:
+        return None
+    counts: dict[int, int] = {}
+    for gap in gaps:
+        counts[gap] = counts.get(gap, 0) + 1
+    gap, hits = max(counts.items(), key=lambda item: (item[1], -item[0]))
+    agreement = hits / len(gaps)
+    if agreement < 0.7:
+        return None
+    return {"every": gap, "agreement": round(agreement, 3), "observed_gaps": len(gaps)}
+
+
+def period_of_steps(slow: Sequence["Step"]) -> dict | None:
+    """`period_of` for steps in time order. A run that restarts its step numbering (a second pass of
+    the same world) does not make a gap; only increasing indices do.
+
+    Gaps are fragile when a few unrelated slow steps are mixed in (each one breaks two gaps), so a
+    second method asks "do most slow steps share one remainder of the index modulo P?" and the better
+    of the two answers is kept. Both need 70 % agreement.
+    """
+    ordered = sorted(slow, key=lambda step: step.start_ns)
+    gaps = [b.index - a.index for a, b in zip(ordered, ordered[1:]) if b.index > a.index]
+    if len(gaps) < 2:
+        return None
+    counts: dict[int, int] = {}
+    for gap in gaps:
+        counts[gap] = counts.get(gap, 0) + 1
+    gap, hits = max(counts.items(), key=lambda item: (item[1], -item[0]))
+    best = {"every": gap, "agreement": hits / len(gaps), "observed_gaps": len(gaps)}
+    residue = _period_by_residue(ordered)
+    if residue and residue["agreement"] > best["agreement"]:
+        best = residue
+    if best["agreement"] < 0.7:
+        return None
+    best["agreement"] = round(best["agreement"], 3)
+    return best
+
+
+def _period_by_residue(ordered: Sequence["Step"], longest: int = 64) -> dict | None:
+    """The largest P from 4 to `longest` for which at least 70 % of the slow steps have the same index modulo P (needs 10 slow steps, so that chance agreement is rare)."""
+    indices = [step.index for step in ordered]
+    if len(indices) < 10:
+        return None
+    span = max(indices) - min(indices)
+    found = None
+    for period in range(4, longest + 1):
+        if span < 3 * period:
+            break
+        tally: dict[int, int] = {}
+        for index in indices:
+            tally[index % period] = tally.get(index % period, 0) + 1
+        agreement = max(tally.values()) / len(indices)
+        if agreement >= 0.7:
+            found = {"every": period, "agreement": agreement, "observed_gaps": len(indices) - 1}
+    return found
