@@ -1,0 +1,36 @@
+#pragma once
+
+// Which point light casts shadows this frame. One light at most: a campfire near the camera.
+
+#include "RenderFrameTypes.h"
+#include "ShadowAtlasBudget.h"
+
+#include <glm/vec3.hpp>
+#include <span>
+
+namespace Luminumbra::Rendering {
+
+// The passes prepare shadow casters only this near to the camera, so the whole reach of a
+// light that casts shadows has to lie inside.
+inline constexpr float kLocalShadowRangeM = 40.0f;
+inline constexpr std::uint32_t kLocalShadowSize = 512;
+
+class LocalShadowChooser {
+public:
+    // The index of the light to draw shadows for, or -1. A light keeps its place against
+    // another of nearly the same importance, so that two fires do not take turns.
+    [[nodiscard]] int
+    Choose(std::span<const PointLight> lights, const glm::vec3& camera, const glm::vec3& forward);
+    void Reset() {
+        m_selector.reset_history();
+    }
+
+private:
+    ShadowAtlasSelector m_selector{{.atlas_width = 3 * kLocalShadowSize,
+                                    .atlas_height = 2 * kLocalShadowSize,
+                                    .max_shadowed_lights = 1,
+                                    .min_tile_size = kLocalShadowSize,
+                                    .max_tile_size = kLocalShadowSize}};
+};
+
+} // namespace Luminumbra::Rendering

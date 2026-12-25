@@ -1911,11 +1911,13 @@ luminumbra_configure_first_party_target(shadow_cascade_schedule_test)
 
 # GL-free: budgeted local-light shadow atlas allocator and stable selector.
 add_executable(shadow_atlas_budget_test
+    rendering/local_shadows_test.cpp
     rendering/shadow_atlas_budget_test.cpp
+    ../src/luminumbra_client/rendering/LocalShadows.cpp
     ../src/luminumbra_client/rendering/ShadowAtlasBudget.cpp
 )
 target_include_directories(shadow_atlas_budget_test PRIVATE ../src ../src/luminumbra_client)
-target_link_libraries(shadow_atlas_budget_test PRIVATE gtest_main glm::glm)
+target_link_libraries(shadow_atlas_budget_test PRIVATE gtest_main luminumbra_common glm::glm)
 luminumbra_configure_first_party_target(shadow_atlas_budget_test)
 
 add_executable(foliage_ground_work_test rendering/foliage_ground_work_test.cpp)

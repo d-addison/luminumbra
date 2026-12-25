@@ -23,6 +23,7 @@ struct RuntimeLighting {
     Rgb ramp_high = kUnit;
     float quantization = 0.0f;
     float banding = 0.0f;
+    bool local_shadows = false; // one campfire near the camera casts shadows
 
     // True when the display transform has look work beyond the shipped grade.
     [[nodiscard]] bool has_display_look() const noexcept {

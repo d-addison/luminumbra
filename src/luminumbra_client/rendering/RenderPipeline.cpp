@@ -3518,6 +3518,14 @@ void RenderPipeline::prepare_frame(entt::registry& registry,
         }
     }
     const auto strike_lights = gather_lights(registry, camera.Position);
+    static_assert(kLocalShadowRangeM == GBufferPass::kTreeCasterMaxDistance);
+    if (m_runtime_lighting.local_shadows) {
+        m_local_shadow_light =
+            m_local_shadow_chooser.Choose(m_point_lights_this_frame, camera.Position, camera.Front);
+    } else {
+        m_local_shadow_chooser.Reset();
+        m_local_shadow_light = -1;
+    }
     // Underwater is a water-volume membership query, not a global height cutoff.
     // Dry caves below sea/lake level retain their air lighting.
     m_underwater_factor = world_system.IsUnderwater(camera.Position) ? 1.0f : 0.0f;

@@ -169,6 +169,7 @@ void HearthLooks::OfferLights(std::vector<Rendering::LightAndEffectRequest>& lig
         light.color = {color.r, color.g, color.b};
         light.radius_m = FireLightRadius(shown.look);
         light.intensity = kLightIntensity * shown.look.light * shown.level;
+        light.casts_shadow = true;
         lights.push_back(light);
     }
 }

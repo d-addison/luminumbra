@@ -160,7 +160,8 @@ TEST(HearthLookTest, ALitHearthOffersItsPartsAndOneWarmLight) {
     EXPECT_GT(lights[0].color[0], lights[0].color[1]);
     EXPECT_GT(lights[0].color[1], lights[0].color[2]);
     EXPECT_LE(lights[0].radius_m, 7.0f);
-    EXPECT_FALSE(lights[0].casts_shadow);
+    EXPECT_TRUE(lights[0].casts_shadow);
+    EXPECT_EQ(lights[0].source_id, hearth.id);
 
     looks.Update({}, 101, glm::vec3(0.0f), true);
     EXPECT_TRUE(EffectsOf(looks).empty());

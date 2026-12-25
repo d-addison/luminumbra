@@ -23,6 +23,7 @@
 #include "ImpostorCoverage.h"
 #include "Landmarks.h"
 #include "LightingRuntime.h"
+#include "LocalShadows.h"
 #include "Mesh.h"
 #include "NearTerrainRefinement.h"
 #include "RenderContext.h"    // pass contract (make_ssao_context returns by value)
@@ -2096,6 +2097,8 @@ private:
         RenderScratchAllocator<PointLightCandidate>(m_preparation_scratch_allocations)};
     std::vector<PointLight> m_point_lights_this_frame;
     std::vector<Landmark> m_landmarks;
+    LocalShadowChooser m_local_shadow_chooser;
+    int m_local_shadow_light = -1; // into m_point_lights_this_frame
 
     std::size_t gather_lights(entt::registry& registry, const glm::vec3& camera_pos);
 

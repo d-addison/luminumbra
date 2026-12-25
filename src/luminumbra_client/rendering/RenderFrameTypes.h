@@ -12,6 +12,7 @@
 #include "LiveStrikeFlash.h"
 #include "luminumbra/core/Types.h"
 
+#include <cstdint>
 #include <glm/glm.hpp>
 #include <vector>
 
@@ -28,6 +29,9 @@ struct PointLight {
     float radius; // Using std140 layout padding for future UBO compatibility
     glm::vec3 color;
     float intensity;
+    // Set only for a light that may cast shadows. The id tells such lights apart.
+    std::uint32_t source_id = 0;
+    bool casts_shadow = false;
 };
 
 // Engine-generic runtime weather state. Default Off: the weather

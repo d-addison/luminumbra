@@ -156,6 +156,8 @@ Point, spot and disc area lights can cast shadows. Spot and area directions
 must be nonzero. Spot half-angles must be positive and at most 90 degrees.
 The disc radius must be positive and fit within the influence radius.
 Volumetric fog, decals, particles and screen effects cannot cast shadows.
+`host_shadow_casters` gives the host's own lights, with mod ID 0, a separate
+allowance of shadow casters. At its default of zero they count like any mod's.
 Every kind needs a positive influence radius in metres, including a budget
 charge for screen effects. Supply finite values, nonnegative intensity and
 nonnegative linear RGB channels.

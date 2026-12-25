@@ -23,7 +23,10 @@ void AppendSubmittedLights(std::span<const AcceptedLightAndEffect> accepted,
         const PointLight light{.position = position,
                                .radius = request.radius_m,
                                .color = {request.color[0], request.color[1], request.color[2]},
-                               .intensity = request.intensity};
+                               .intensity = request.intensity,
+                               .source_id = request.source_id,
+                               // The queue refuses a mod's caster. Only the host's get here.
+                               .casts_shadow = request.casts_shadow};
         const auto delta = position - camera;
         candidates.push_back({light, glm::dot(delta, delta)});
     }
