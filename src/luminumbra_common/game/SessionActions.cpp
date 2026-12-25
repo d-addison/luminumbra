@@ -268,6 +268,15 @@ struct Actor {
                    : Result::Unavailable;
     }
 
+    Result Eat() const {
+        const auto& custody = session.BodyCustody();
+        const auto held = std::ranges::find_if(
+            custody, [&](const auto& item) { return item.object.parent == self.body; });
+        if (held != custody.end() && held->retained)
+            Handled(*held->retained);
+        return session.EatHeldItem(self.body);
+    }
+
     Result Run() const {
         const Vec3 eye = avatars[self.avatar].position + Vec3(0.0f, kEyeHeight, 0.0f);
         if (!(glm::distance(eye, aim) <= SessionActionReach(action.kind)))
@@ -288,6 +297,8 @@ struct Actor {
                 return Throw();
             case Kind::Equip:
                 return Equip();
+            case Kind::Eat:
+                return Eat();
             case Kind::Strike:
                 break; // a swing is body input, see game/LiveCombat.h
             case Kind::TendFire:
@@ -443,7 +454,7 @@ bool SessionActions::RestoreSaved(std::string_view bytes) {
         player.harvests = Get<std::uint16_t>(bytes, at);
         player.in_hand = Get<std::uint8_t>(bytes, at);
         if (id <= previous || player.last_sequence == 0 || !KnownSessionAction(kind) ||
-            result > static_cast<std::uint8_t>(Result::Taken) || player.seeds > kMaxCount ||
+            result > static_cast<std::uint8_t>(Result::NotHungry) || player.seeds > kMaxCount ||
             player.harvests > kMaxCount || player.in_hand >= kSessionCarriedItems ||
             Get<std::uint8_t>(bytes, at) != 0)
             return false;

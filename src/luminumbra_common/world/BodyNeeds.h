@@ -52,7 +52,8 @@ struct BodyNeedsTuning {
     std::uint32_t water_wet_per_tick = 6'700; // 5 s, up to the depth of the water
     std::uint32_t air_dry_per_tick = 37;      // soaked to dry in 15 min
     std::uint32_t fire_dry_per_tick = 370;    // 90 s right beside a full fire
-    std::uint32_t warmth_per_tick = 56;       // 10 min over the full range, up or down
+    std::uint32_t warmth_per_tick = 56;       // 10 min over the full range
+    std::uint32_t cooling_per_tick = 56;      // the same way down
     std::uint32_t fire_warmth_per_tick = 560; // 1 min right beside a full fire
     std::uint32_t soaked_warmth = 200'000;    // where a soaked body settles without a fire
     std::uint32_t hunger_per_tick = 3;        // full to empty in about 3 hours
@@ -70,15 +71,40 @@ struct BodyNeedsTuning {
     std::int32_t speed_floor_ppm = 800'000;
 };
 
+// The rule of a survival world: needs come sooner and slow the body more. Nothing here
+// harms anyone, and the floors stay well above zero.
+[[nodiscard]] constexpr BodyNeedsTuning SurvivalNeedsTuning() {
+    BodyNeedsTuning tuning;
+    tuning.rain_wet_per_tick = 560; // soaked in 1 min of the heaviest rain
+    tuning.cooling_per_tick = 140;  // 4 min
+    tuning.hunger_per_tick = 8;     // full to empty in about 70 min
+    tuning.recovery_floor_ppm = 200'000;
+    tuning.speed_floor_ppm = 600'000;
+    return tuning;
+}
+
 // Pure integer rules, equal on every platform.
 class BodyNeedsRules {
 public:
     static constexpr BodyNeedsTuning kTuning{};
+    static constexpr BodyNeedsTuning kSurvivalTuning = SurvivalNeedsTuning();
+    [[nodiscard]] static constexpr const BodyNeedsTuning& Tuning(bool survival) {
+        return survival ? kSurvivalTuning : kTuning;
+    }
 
     [[nodiscard]] static bool Valid(const BodyNeeds& needs);
     static void Advance(BodyNeeds& needs, const BodySurroundings& around);
+    static void
+    Advance(BodyNeeds& needs, const BodySurroundings& around, const BodyNeedsTuning& tuning);
+    // Nobody eats on a nearly full stomach, so a meal is not wasted by accident.
+    static constexpr std::uint32_t kFedEnough = 950'000;
+    [[nodiscard]] static constexpr bool Hungry(const BodyNeeds& needs) {
+        return needs.food < kFedEnough;
+    }
     // Neutral while all three values are fine.
     [[nodiscard]] static luminumbra::body::BodyCondition Condition(const BodyNeeds& needs);
+    [[nodiscard]] static luminumbra::body::BodyCondition Condition(const BodyNeeds& needs,
+                                                                   const BodyNeedsTuning& tuning);
     // The effect of a fire of the given heat (0..1000) at a distance, 0..1000.
     [[nodiscard]] static std::uint32_t FireWarmth(std::uint32_t heat_milli,
                                                   std::int64_t distance_squared_mm);
@@ -116,6 +142,11 @@ public:
         return m_people;
     }
     [[nodiscard]] const BodyNeedsRecord* Find(std::uint64_t body_id) const;
+    // The rule of this world, gentle unless its maker chose survival. It is saved with the
+    // needs, and only a survival world has a record of it.
+    [[nodiscard]] bool survival() const {
+        return m_survival;
+    }
 
     // --- Between ticks ---
 
@@ -124,6 +155,9 @@ public:
     bool Eat(std::uint64_t body_id, std::uint32_t food);
     // Replaces the three values. False for an unknown body or an impossible value.
     bool Set(std::uint64_t body_id, const BodyNeeds& needs);
+    void SetSurvival(bool survival) {
+        m_survival = survival;
+    }
 
     // --- Time ---
 
@@ -151,6 +185,8 @@ private:
     const Hearths& m_hearths;
     const LivingDanger* m_danger = nullptr;
     std::vector<BodyNeedsRecord> m_people;
+    bool m_survival = false;
+    GameSession* m_session = nullptr; // while its world is open
 };
 
 } // namespace Luminumbra::world

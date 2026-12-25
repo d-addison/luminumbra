@@ -1,10 +1,13 @@
+#include "../game/ItemCatalogue.h"
 #include "../game/ThrownItems.h"
 #include "BodyNeeds.h"
 #include "GameSession.h"
 #include "Hearths.h"
 #include "LivingDanger.h"
 #include "LooseProps.h"
+#include "SessionAction.h"
 
+#include <algorithm>
 #include <memory>
 #include <string>
 #include <utility>
@@ -40,6 +43,32 @@ bool GameSession::RegisterPlayModules(std::string& error, World::PropKinds prop_
 
 ThrownItems* GameSession::Thrown() const {
     return m_playModules ? &m_playModules->thrown : nullptr;
+}
+
+const BodyNeedsModule* GameSession::Needs() const {
+    return m_playModules ? &m_playModules->needs : nullptr;
+}
+
+SessionActionResult GameSession::EatHeldItem(const body::BodyKey& owner) {
+    using Result = SessionActionResult;
+    const auto held = std::ranges::find_if(
+        m_bodyCustody, [&](const auto& item) { return item.object.parent == owner; });
+    if (held == m_bodyCustody.end() || !held->retained)
+        return Result::NothingHeld;
+    const auto* items = Items();
+    const auto* item = items ? items->FindByType(held->retained->type) : nullptr;
+    if (!item || item->food_milli == 0)
+        return Result::NotFood;
+    const auto* person = m_playModules ? m_playModules->needs.Find(owner.id) : nullptr;
+    if (!person)
+        return Result::Unavailable;
+    if (!BodyNeedsRules::Hungry(person->needs))
+        return Result::NotHungry;
+    const std::uint32_t food = item->food_milli * (kFullNeed / 1000);
+    const bool spent = SpendHeldItem(owner, [this, body = owner.id, food](const GroundObject&) {
+        (void)m_playModules->needs.Eat(body, food);
+    });
+    return spent ? Result::Done : Result::Unavailable;
 }
 
 LooseProps* GameSession::Props() const {

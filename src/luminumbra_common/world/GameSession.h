@@ -137,6 +137,8 @@ class DrinkingPlaces;
 class RegionConsumerGate;
 struct Hearth;
 class LooseProps;
+class BodyNeedsModule;
+enum class SessionActionResult : std::uint8_t;
 class ThrownItems;
 
 struct OwnerContinuationOptions {
@@ -1153,6 +1155,9 @@ public:
     // step keeps its item.
     using SpentItem = std::function<void(const GroundObject&)>;
     bool SpendHeldItem(const body::BodyKey& owner, SpentItem then);
+    // Eats the item in the hand: it leaves the world and its food counts in this tick's body
+    // step. Call it as SpendHeldItem. Every refusal leaves the item where it is.
+    [[nodiscard]] SessionActionResult EatHeldItem(const body::BodyKey& owner);
     // Gives a new body the item its player held in the save. Call it before the body
     // joins. False leaves the state unchanged.
     bool RestoreHeldItem(const luminumbra::game::BipedPolicy& policy, body::BodyState& state);
@@ -1282,6 +1287,8 @@ public:
     [[nodiscard]] ThrownItems* Thrown() const;
     // The loose props of the world. Null without the play modules.
     [[nodiscard]] LooseProps* Props() const;
+    // Warmth, wetness and food of everybody, and the rule of this world for them.
+    [[nodiscard]] const BodyNeedsModule* Needs() const;
     // Between ticks: places a burning hearth. Its logs fill the bed first and the rest stay
     // beside it. A refusal gives the reason and changes nothing.
     [[nodiscard]] bool PlaceLitHearth(const glm::vec3& position,
