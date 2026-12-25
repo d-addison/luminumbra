@@ -565,9 +565,9 @@ same skeleton: point `--source` at the new folder and, when that folder has no r
 - The pack is checked with `tools/check_model_pack.py character`, which accepts a `crouch` clip
   where a `stance` clip is missing. The eye is then measured in the idle, crouch and crawl clips
   and printed beside `races.json`; `--eye-tolerance-mm N` makes a larger difference exit 3.
-- The test `CharacterModelsTest.TheInstalledLowheadPackIsAFigureForEveryRoleAndHidesItsHead`
-  reads the pack from `LUMINUMBRA_GAME_ROOT` (or the working folder) and skips when none is
-  installed.
+- The test `CharacterModelsTest.EveryInstalledPackIsAFigureForEveryRoleAndHidesItsHead`
+  reads the Lowhead and Dipsnout packs from `LUMINUMBRA_GAME_ROOT` (or the working folder) and
+  skips when none is installed.
 
 ### Animals
 
