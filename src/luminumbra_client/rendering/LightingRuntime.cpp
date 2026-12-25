@@ -48,7 +48,11 @@ ResolvedRuntimeLighting ResolveRuntimeLighting(const LightingCapabilities& caps,
     // Drawn on every tier, so only an explicit request turns them off.
     values.cascaded_shadows = report.cascaded_shadows.effective;
     values.screen_space_ao = report.screen_space_ao.effective;
-    RefuseMissing(report.local_shadows, false, "Point lights cast no shadows in this renderer.");
+    // Apart from the tier below, which also needs what this renderer lacks.
+    if (!renderer.local_shadows)
+        RefuseMissing(
+            report.local_shadows, false, "Point lights cast no shadows in this renderer.");
+    values.local_shadows = report.local_shadows.effective;
     RefuseMissing(report.screen_space_reflections,
                   false,
                   "Screen-space reflections are drawn on water only.");
@@ -112,8 +116,10 @@ LightAndEffectLimits RendererSubmissionLimits(LightAndEffectLimits host) {
         if (kind != static_cast<std::size_t>(LightAndEffectKind::Point))
             host.disabled.at(kind) = true;
     }
-    // No local shadow maps: refuse a caster instead of drawing it unshadowed.
+    // Mods get no shadow maps: refuse a caster instead of drawing it unshadowed.
     host.frame.shadow_casters = 0;
+    // The host's own fires only ask. Those that get no shadow are still drawn.
+    host.host_shadow_casters = 8;
     return host;
 }
 

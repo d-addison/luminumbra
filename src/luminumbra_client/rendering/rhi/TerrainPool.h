@@ -251,6 +251,24 @@ public:
         Occlusion* m_lent;
     };
 
+    // The culler's history belongs to the camera and the sun. Any other view submits
+    // through this scope, which draws every command and leaves that history alone.
+    class WithoutOcclusion {
+    public:
+        explicit WithoutOcclusion(TerrainStream& stream)
+            : m_stream(stream)
+            , m_held(std::move(stream.m_occlusion)) {}
+        ~WithoutOcclusion() {
+            m_stream.m_occlusion = std::move(m_held);
+        }
+        WithoutOcclusion(const WithoutOcclusion&) = delete;
+        WithoutOcclusion& operator=(const WithoutOcclusion&) = delete;
+
+    private:
+        TerrainStream& m_stream;
+        std::unique_ptr<Occlusion> m_held;
+    };
+
     TerrainStream();
     ~TerrainStream();
     TerrainStream(const TerrainStream&) = delete;

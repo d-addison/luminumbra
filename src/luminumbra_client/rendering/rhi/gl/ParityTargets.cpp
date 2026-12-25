@@ -1,9 +1,12 @@
 #include "../ParityTargets.h"
 #include "../DrawResources.h"
+#include "../PassResources.h"
 #include "../ReadPixels.h"
 #include "Resources.h"
 
 #include <glad/glad.h>
+#include <limits>
+#include <utility>
 
 namespace Luminumbra::Rendering::Rhi {
 namespace {
@@ -13,6 +16,10 @@ bool matches(const RenderResourceRegistry& resources,
              TargetHandle target,
              TextureHandle texture,
              Extent expected) {
+    // Elsewhere a target never changes its images, so both live or neither does.
+    if (const auto* device = PassResources::current())
+        return resources.valid(target) && PassResources::owner(target) == device &&
+               device->size(texture, 0) == std::pair(expected.width, expected.height);
     const auto framebuffer = Gl::Resources::name(resources, target);
     const auto image = Gl::Resources::name(resources, texture);
     Extent actual{};
@@ -23,7 +30,10 @@ bool matches(const RenderResourceRegistry& resources,
 } // namespace
 
 ParityTargets::ParityTargets(RenderResourceRegistry& resources)
-    : resources_(resources) {
+    : resources_(resources)
+    , alive_(&resources, [](const RenderResourceRegistry*) {}) {
+    if (without_opengl())
+        return;
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_);
     glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_);
     glGetIntegerv(GL_ACTIVE_TEXTURE, &active_);
@@ -39,6 +49,8 @@ ParityTargets::~ParityTargets() {
         if (plane.texture)
             (void)resources_.release(plane.texture);
     }
+    if (without_opengl())
+        return;
     // Scale changes can retire scene attachments that were bound on entry.
     if (!draw_ || glIsFramebuffer(static_cast<GLuint>(draw_)))
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(draw_));
@@ -52,12 +64,15 @@ ParityTargets::~ParityTargets() {
 }
 
 bool ParityTargets::clean() {
+    if (without_opengl())
+        return current_device().loss().empty();
     return glGetError() == GL_NO_ERROR;
 }
 
 TargetHandle ParityTargets::create_rgba(Extent extent) {
-    GLint limit = 0;
-    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &limit);
+    GLint limit = std::numeric_limits<GLint>::max(); // Another device refuses by itself.
+    if (!without_opengl())
+        glGetIntegerv(GL_MAX_TEXTURE_SIZE, &limit);
     if (!clean() || limit <= 0 || !extent.width || !extent.height ||
         extent.width > static_cast<u32>(limit) || extent.height > static_cast<u32>(limit))
         return {};
@@ -93,6 +108,19 @@ u32 ParityTargets::framebuffer(TargetHandle target) const {
             return Gl::Resources::name(resources_, target);
     }
     return 0;
+}
+
+FrameStages::OffscreenTarget ParityTargets::output(TargetHandle target, Extent extent) const {
+    if (without_opengl()) {
+        for (const auto& plane : planes_) {
+            if (target && plane.target == target && resources_.valid(target))
+                return {.extent = extent, .preview = target, .owner = alive_};
+        }
+        return {};
+    }
+    const auto name = framebuffer(target);
+    return name ? FrameStages::OffscreenTarget{.extent = extent, .external = name}
+                : FrameStages::OffscreenTarget{};
 }
 
 bool ParityTargets::read_rgba(TargetHandle target,

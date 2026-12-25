@@ -214,14 +214,15 @@ void main() {
             GLuint name = 0;
             glCreateTextures(GL_TEXTURE_2D_ARRAY, 1, &name);
             names.push_back(name);
-            glTextureStorage3D(name, 1, GL_RGBA8, 4, 4, 1);
+            // Two pages: the mirror makes a plain image of a single layer.
+            glTextureStorage3D(name, 1, GL_RGBA8, 4, 4, 2);
             glTextureParameteri(name, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
             glTextureParameteri(name, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
             std::vector<std::uint8_t> texels;
-            for (int i = 0; i < 16; ++i)
+            for (int i = 0; i < 32; ++i)
                 texels.insert(texels.end(), texel.begin(), texel.end());
             glTextureSubImage3D(
-                name, 0, 0, 0, 0, 4, 4, 1, GL_RGBA, GL_UNSIGNED_BYTE, texels.data());
+                name, 0, 0, 0, 0, 4, 4, 2, GL_RGBA, GL_UNSIGNED_BYTE, texels.data());
             return RenderProbe::Array(registry, key, name);
         };
         cover_pages = {{.3f, .9f, .3f, transmitted}, {.8f, .9f, .8f, .5f}, {1.f, 1.f, 1.f, 0.f}};

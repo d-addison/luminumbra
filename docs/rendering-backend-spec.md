@@ -662,15 +662,18 @@ Rows 12–14 exist behind `LUMINUMBRA_ENABLE_DILIGENT`, in
   Khronos validation layer.
 - Row 13 is implemented. `FrameProfiler` feeds `GpuTimestamps` to the shared profiling
   session, and `CaptureHooks` marks the frames that `docs/gpu-capture-recipe.md` captures.
-- Row 14 is partial. Compute, occlusion, lighting, sky, temporal, G-buffer, terrain,
+- Row 14 is implemented, and checked on a software driver only. Compute, occlusion,
+  lighting, sky, temporal, G-buffer, terrain,
   shadow, foliage, far world, static, water, particle, glass, decal, atlas, post and UI
   commands run on Vulkan. Each family has a test against OpenGL. Terrain and
   far tiles that the depth pyramid hides are culled there too, and `LUMIN_HIZ_STATS` counts
   their triangles. The vertex stage reports where sampled plants put their vertices,
   where OpenGL uses transform feedback. Diagnostic captures work. The geometry stage of the
-  particles, which only a test switches on, is refused. Still OpenGL only: the debug views,
-  the parity and coverage captures, the far world replay, and reading uniforms back for the
-  benchmark report and the debug panel.
+  particles, which only a test switches on, is refused. The debug views, the parity and
+  coverage captures, the far world replay, and reading uniforms back for the benchmark
+  report and the debug panel also run on Vulkan, each with a test. The client comparison
+  with a software driver uses the legacy distant land, so the ladder terrain still needs a
+  run on a card. No scene compares a filled HUD: `noon-hud` shows only the version badge.
 - Row 15 is partial. `Window` shows an image through a swap chain, follows the size of
   the window and waits while it is minimized. The client reads
   the backend request, and `Startup` already retries once with OpenGL and restores the

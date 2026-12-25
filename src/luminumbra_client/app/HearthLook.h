@@ -45,6 +45,10 @@ struct FireLook {
 // light cannot flash. `steady` leaves only half the swell.
 [[nodiscard]] float FireFlicker(std::uint32_t id, std::uint64_t tick, float wind, bool steady);
 
+// How far the light has moved from its place, in metres: slow waves, never more than 4 cm,
+// so that the shadows around a fire drift a little. `steady` keeps it still.
+[[nodiscard]] glm::vec3 FireSway(std::uint32_t id, std::uint64_t tick, bool steady);
+
 // Follows every hearth of a session, so that a change of state fades instead of popping.
 class HearthLooks {
 public:
@@ -69,6 +73,7 @@ private:
     struct Shown {
         FireLook look;
         glm::vec3 position{0.0f};
+        glm::vec3 sway{0.0f};
         std::uint64_t tick = 0;
         float level = 1.0f;    // flicker
         float distance = 0.0f; // to the camera

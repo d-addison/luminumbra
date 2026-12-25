@@ -1,3 +1,6 @@
+#include "../GraphicsDevice.h"
+#include "../PassResources.h"
+#include "../Program.h"
 #include "../Replay.h"
 #include "rendering/AttributedGl.h"
 #include <array>
@@ -702,8 +705,28 @@ public:
         glClipControl(token(clip_origin_), token(clip_depth_));
     }
 };
+
+// Elsewhere each draw names its whole state, and targets and meshes never change. Only the
+// loose parameters stay with a program from one draw to the next.
+class DeviceAccess final : public ReplayStateAccess {
+    UniformReceiver* receiver_ = current_device().uniforms();
+    std::vector<UniformValues> saved_;
+
+public:
+    void PreserveObject(ReplayObjectKind, std::uint32_t) override {}
+    void Save() override {
+        if (receiver_)
+            saved_ = receiver_->save_uniforms();
+    }
+    void Restore() noexcept override {
+        if (receiver_)
+            receiver_->restore_uniforms(saved_);
+    }
+};
 } // namespace
 std::unique_ptr<ReplayStateAccess> make_replay_state() {
+    if (without_opengl())
+        return std::make_unique<DeviceAccess>();
     return std::make_unique<GlAccess>();
 }
 } // namespace Luminumbra::Rendering::Rhi

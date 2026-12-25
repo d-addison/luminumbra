@@ -2,10 +2,12 @@
 
 #include "../support/UniqueTempPath.h"
 #include "luminumbra_client/rendering/GBufferTargets.h"
+#include "luminumbra_client/rendering/LocalShadows.h"
 #include "luminumbra_client/rendering/Mesh.h"
 #include "luminumbra_client/rendering/Shader.h"
 #include "luminumbra_client/rendering/StaticCasters.h"
 #include "luminumbra_client/rendering/passes/GBufferPass.h"
+#include "luminumbra_client/rendering/passes/LocalShadowPass.h"
 #include "luminumbra_client/rendering/passes/ShadowPass.h"
 #include "luminumbra_client/rendering/passes/StaticDrawPass.h"
 #include "luminumbra_common/animation/SkinnedMeshFormat.h"
@@ -478,6 +480,126 @@ TEST_F(RhiVulkanShadow, RefusesTheSameBrokenCasters) {
     frame();
     EXPECT_GT(tried, 0u);
     EXPECT_EQ(covered(0), 0u);
+}
+
+// A light between two cards: each of its views sees only what stands on that side.
+TEST_F(RhiVulkanShadow, MatchesTheSixViewsOfALight) {
+    TerrainChunks ground;
+    ASSERT_NO_FATAL_FAILURE(ground.add_wall({0, -2, 0}, {1.5f, 0, 0}, {0, 0, 1.5f}));
+    auto targets = Rhi::create_local_shadow(registry, side);
+    ASSERT_TRUE(targets.depth && targets.target);
+    ASSERT_NE(pass.shader(), nullptr);
+    ASSERT_NE(pass.caster_shader(), nullptr);
+    glDisable(GL_CULL_FACE);
+    const auto matrices = LocalShadowFaces({}, 7);
+    std::array<Rhi::ShadowLayer, Rhi::kLocalShadowFaces> layers{};
+    layers.fill({.depth = true, .caster = true});
+    std::array places{glm::translate(glm::mat4(1), glm::vec3(0, 0, -2))};
+    const auto terrain = [&](int) {
+        submit_terrain(ground.pool, ground.stream, ground.submission());
+    };
+    const auto caster = [&](int) {
+        auto command = trees(*pass.caster_shader(), places);
+        command.two_sided = true;
+        EXPECT_TRUE(plant(command)) << draws->last_refusal();
+    };
+    Rhi::ShadowParameters parameters;
+    const auto draw = [&](auto change) {
+        Rhi::LocalShadowDraw command{registry,
+                                     targets,
+                                     parameters,
+                                     {side,
+                                      Rhi::RasterState::QueryExternal(),
+                                      pass.shader()->handle(),
+                                      pass.caster_shader()->handle(),
+                                      matrices,
+                                      layers,
+                                      Rhi::ShadowSubmit(terrain),
+                                      Rhi::ShadowSubmit(caster)}};
+        change(command);
+        bool accepted = false;
+        lockstep([&] { accepted = Rhi::current_device().graphics().draw_local_shadow(command); });
+        EXPECT_EQ(glGetError(), GLenum{GL_NO_ERROR});
+        return accepted;
+    };
+    const auto covered_faces = [&] {
+        const auto depth = gl_values(targets.depth);
+        std::array<bool, Rhi::kLocalShadowFaces> covered{};
+        for (std::size_t i = 0; i < depth.size(); ++i)
+            covered[i / layer_texels] |= depth[i] < 1;
+        return covered;
+    };
+    const auto keep = [](auto&) {
+    };
+    ASSERT_TRUE(draw(keep));
+    EXPECT_EQ(covered_faces(), (std::array{false, false, false, true, false, true}));
+    places[0] = glm::rotate(glm::mat4(1), glm::radians(90.f), glm::vec3(0, 1, 0)) *
+                glm::translate(glm::mat4(1), glm::vec3(0, 0, 2));
+    ASSERT_TRUE(draw(keep));
+    EXPECT_EQ(covered_faces(), (std::array{true, false, false, true, false, false}))
+        << "the shadow did not follow what casts it";
+
+    expect_accepted = false;
+    EXPECT_FALSE(draw([](auto& bad) { bad.faces.resolution *= 2; }));
+    EXPECT_FALSE(draw([](auto& bad) { bad.faces.matrices = bad.faces.matrices.first(5); }));
+    EXPECT_FALSE(draw([](auto& bad) { bad.faces.terrain = {}; }));
+    EXPECT_FALSE(draw([](auto& bad) { bad.faces.caster = {}; }));
+    EXPECT_FALSE(draw([](auto& bad) { bad.targets.target = {}; }));
+    Rhi::destroy_local_shadow(registry, targets);
+    EXPECT_FALSE(targets.depth || targets.target);
+}
+
+TEST_F(RhiVulkanShadow, OnlyAChosenLightDrawsAndFollowsItsCasters) {
+    LocalShadowPass local;
+    LocalShadowInput around;
+    std::size_t asked = 0;
+    glm::mat4 place = glm::translate(glm::mat4(1), glm::vec3(2, 0, 0)) *
+                      glm::rotate(glm::mat4(1), glm::radians(90.f), glm::vec3(0, 1, 0));
+    around.submit_terrain = [&](const glm::vec4(&)[6]) {
+        ++asked;
+        return TerrainSubmitStats{.visible_chunks = 1, .draws = 2, .indices = 3};
+    };
+    around.submit_casters = [&](Shader& shader, const glm::vec4(&)[6]) {
+        auto command = trees(shader, {&place, 1});
+        command.two_sided = true;
+        EXPECT_TRUE(plant(command)) << draws->last_refusal();
+    };
+    const auto draw = [&] {
+        TerrainSubmitStats stats;
+        const auto run = [&] {
+            stats = local.execute(registry, pass, around, Rhi::RasterState::QueryExternal());
+        };
+        if (around.light) {
+            lockstep(run);
+        } else {
+            const Rhi::DeviceScope scope(*this); // nothing reaches either backend
+            run();
+        }
+        EXPECT_EQ(glGetError(), GLenum{GL_NO_ERROR});
+        return stats.draws;
+    };
+    EXPECT_EQ(draw(), 0u);
+    EXPECT_EQ(asked, 0u);
+    EXPECT_EQ(local_shadows(), 0u);
+    EXPECT_FALSE(local.ready() || local.targets().depth) << "no light, no images";
+
+    const PointLight fire{.position = {0, 0, 0}, .radius = 7};
+    around.light = &fire;
+    EXPECT_GT(draw(), 0u);
+    ASSERT_TRUE(local.ready());
+    EXPECT_EQ(local_shadows(), 1u);
+    const auto right = gl_values(local.targets().depth);
+    EXPECT_TRUE(std::ranges::any_of(right, [](float z) { return z < 1; }));
+    place = glm::translate(glm::mat4(1), glm::vec3(0, .5f, 0)) * place;
+    EXPECT_GT(draw(), 0u);
+    EXPECT_NE(gl_values(local.targets().depth), right) << "the caster moved";
+
+    around.light = nullptr;
+    EXPECT_EQ(draw(), 0u);
+    EXPECT_FALSE(local.ready()) << "the fire is out";
+    EXPECT_EQ(local_shadows(), 2u);
+    local.destroy(registry);
+    EXPECT_FALSE(local.targets().depth || local.targets().target);
 }
 
 TEST_F(RhiVulkanShadow, KeepsCastersInsideAShadowDraw) {

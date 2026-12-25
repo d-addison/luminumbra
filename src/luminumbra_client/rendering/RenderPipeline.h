@@ -23,6 +23,7 @@
 #include "ImpostorCoverage.h"
 #include "Landmarks.h"
 #include "LightingRuntime.h"
+#include "LocalShadows.h"
 #include "Mesh.h"
 #include "NearTerrainRefinement.h"
 #include "RenderContext.h"    // pass contract (make_ssao_context returns by value)
@@ -49,6 +50,7 @@
 #include "luminumbra_common/components/LightingComponents.h"
 #include "luminumbra_common/world/Chunk.h"
 #include "passes/ChunkGeometryPool.h"
+#include "passes/LocalShadowPass.h"
 #include "passes/SsaoData.h" // SSAOData (extracted; still read here for stats)
 #include "passes/WaterfallPass.h"
 #include "rhi/FrameStages.h"
@@ -559,6 +561,7 @@ public:
         return m_lod_crossfade_all;
     }
     void set_taau_enabled(bool e);
+    void restart_taau(); // Drops the history and starts the jitter sequence again.
     bool taau_enabled() const {
         return m_taau_enabled;
     }
@@ -1779,6 +1782,7 @@ private:
     bool m_far_world_pair_prev_motion_valid = false;
     std::unique_ptr<GBufferPass> m_gbuffer_pass;
     std::unique_ptr<ShadowPass> m_shadow_pass;
+    LocalShadowPass m_local_shadow_pass;
     std::unique_ptr<SsaoPass> m_ssao_pass;
     std::unique_ptr<LightingPass> m_lighting_pass;
     std::unique_ptr<WaterPass> m_water_pass;
@@ -2095,6 +2099,8 @@ private:
         RenderScratchAllocator<PointLightCandidate>(m_preparation_scratch_allocations)};
     std::vector<PointLight> m_point_lights_this_frame;
     std::vector<Landmark> m_landmarks;
+    LocalShadowChooser m_local_shadow_chooser;
+    int m_local_shadow_light = -1; // into m_point_lights_this_frame
 
     std::size_t gather_lights(entt::registry& registry, const glm::vec3& camera_pos);
 

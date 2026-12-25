@@ -8,6 +8,7 @@
 #include "RenderResourceRegistry.h"
 #include "luminumbra/core/Types.h"
 
+#include <array>
 #include <cstddef>
 #include <glm/glm.hpp>
 #include <memory>
@@ -192,7 +193,11 @@ struct RenderContext {
         nullptr;                                           // <- &shadow_map.light_space_matrices
     const std::vector<PointLight>* point_lights = nullptr; // <- &m_point_lights_this_frame
     std::size_t strike_light_count = 0; // Prefix of point_lights from active strikes.
-    CloudRenderState cloud_state{};     // <- m_cloud_state (by value)
+    // Depth around the one light that casts shadows, and its place in point_lights.
+    Rhi::TextureHandle local_shadow{};
+    const std::array<glm::mat4, 6>* local_shadow_matrices = nullptr;
+    int local_shadow_light = -1;
+    CloudRenderState cloud_state{};                        // <- m_cloud_state (by value)
     const WeatherRenderState* weather_state = nullptr;     // <- &m_weather_state
     WeatherType weather_type = WeatherType::None;          // <- m_weather_type
     float weather_intensity = 0.0f;                        // <- m_weather_intensity

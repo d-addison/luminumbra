@@ -236,6 +236,7 @@ set(CLIENT_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/HizPyramidPass.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/InstanceCullPass.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/LightingPass.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/LocalShadowPass.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/LuminanceMeterPass.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/ShadowAtlasBudget.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/passes/ShadowPass.cpp
@@ -320,6 +321,7 @@ set(CLIENT_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/game/WildlifeCapture.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/WildlifeViewfinder.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/WildlifePresentation.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/WildlifeViewfinder.cpp
     ${CMAKE_CURRENT_LIST_DIR}/session/PlayerKey.cpp
     ${CMAKE_CURRENT_LIST_DIR}/session/SessionVisit.cpp
     ${CMAKE_CURRENT_LIST_DIR}/session/PlayTogether.cpp
@@ -479,7 +481,8 @@ endif()
 list(APPEND CLIENT_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/LightingSettings.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/LightingReport.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/rendering/LightingRuntime.cpp)
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/LightingRuntime.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/LocalShadows.cpp)
 
 # Objects of the shared GL-free libraries above. An OBJECT library does not pass on
 # the objects of another one, so each archive or executable takes them directly.

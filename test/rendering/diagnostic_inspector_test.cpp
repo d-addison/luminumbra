@@ -1032,8 +1032,8 @@ TEST(DiagnosticInspector, InspectorStorageRefusesMissingPartialAndOversizedStore
     EXPECT_LT(storage.find("if (sample_bytes != sizeof(InspectorPixel))"),
               storage.find("return true;"));
     EXPECT_LT(begin.find("m_snapshot->ready = false;"),
-              begin.find("if (!prepare_inspector_storage())"));
-    EXPECT_LT(begin.find("if (!prepare_inspector_storage())"),
+              begin.find("if (opengl && !prepare_inspector_storage())"));
+    EXPECT_LT(begin.find("if (opengl && !prepare_inspector_storage())"),
               begin.find("return std::make_shared<Frame>"));
     EXPECT_LT(begin.find("if (!m_snapshot->targets.reset() || !m_snapshot->contributors.reset())"),
               begin.find("m_snapshot->draws.clear();"));

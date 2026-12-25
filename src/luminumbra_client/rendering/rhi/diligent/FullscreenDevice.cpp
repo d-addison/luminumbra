@@ -3,6 +3,7 @@
 #include "../../GBufferTargets.h"
 #include "../../RenderResourceRegistry.h"
 #include "../AtlasBake.h"
+#include "../DebugView.h"
 #include "../FoliageDraw.h"
 #include "../SceneDraw.h"
 #include "BuiltinShaders.h"
@@ -421,6 +422,64 @@ void FullscreenDevice::set_uniform(ProgramHandle handle,
         parameter_error_ = "parameter '" + std::string(name) + "' has the wrong type";
 }
 
+std::vector<UniformValues> FullscreenDevice::save_uniforms() const {
+    std::vector<UniformValues> result;
+    for (const auto& program : programs_)
+        if (program.handle && !program.values.empty())
+            result.push_back({program.handle, program.values});
+    return result;
+}
+
+void FullscreenDevice::restore_uniforms(std::span<const UniformValues> saved) noexcept {
+    for (const auto& [handle, values] : saved) {
+        auto* program = lookup(programs_, handle);
+        if (program && program->values.size() == values.size())
+            std::ranges::copy(values, program->values.begin());
+    }
+}
+
+std::vector<UniformRead> FullscreenDevice::read_uniforms(ProgramHandle handle) const {
+    std::vector<UniformRead> result;
+    const auto program = std::ranges::find(programs_, handle, &Program::handle);
+    if (!handle || program == programs_.end())
+        return result;
+    for (const auto& field : program->source.uniforms) {
+        if (field.count)
+            continue;
+        const auto read = [&]<class T>(T value) {
+            std::memcpy(&value, program->values.data() + field.offset, sizeof(value));
+            return value;
+        };
+        // Array elements aside, these types lie in the block as they do in memory.
+        switch (field.type) {
+            case UniformType::Float:
+                result.push_back({field.name, read(0.f)});
+                break;
+            case UniformType::Vec2:
+                result.push_back({field.name, read(glm::vec2(0))});
+                break;
+            case UniformType::Vec3:
+                result.push_back({field.name, read(glm::vec3(0))});
+                break;
+            case UniformType::Vec4:
+                result.push_back({field.name, read(glm::vec4(0))});
+                break;
+            case UniformType::Mat4:
+                result.push_back({field.name, read(glm::mat4(0))});
+                break;
+            case UniformType::Int:
+                result.push_back({field.name, read(0)});
+                break;
+            case UniformType::Bool:
+                result.push_back({field.name, read(0u) != 0});
+                break;
+            default:
+                break;
+        }
+    }
+    return result;
+}
+
 void FullscreenDevice::assign(Program& program, std::string_view name, const UniformWrite& value) {
     if (const auto field = program.source.locate(name); field && accepts(*field, value))
         write(program.values, *field, value);
@@ -444,6 +503,7 @@ IPipelineState* FullscreenDevice::pipeline(Program& program, const State& key) {
     // The first row in memory is the bottom of the picture, as on OpenGL. Vulkan
     // measures the winding with that row on top, so it sees the other one.
     graphics.RasterizerDesc.FrontCounterClockwise = key.cull == Cull::BackMirrored;
+    graphics.RasterizerDesc.FillMode = key.lines ? FILL_MODE_WIREFRAME : FILL_MODE_SOLID;
     graphics.RasterizerDesc.DepthBias = key.depth_bias;
     graphics.RasterizerDesc.SlopeScaledDepthBias = key.slope_bias;
     graphics.DepthStencilDesc.DepthEnable = key.depth_test != DepthTest::None;
@@ -727,37 +787,77 @@ void FullscreenDevice::name_program(ProgramHandle program) {
         capture->use(program);
 }
 
+// Where the seventh output of the scene's shaders lands, if the draw is to that target.
+std::optional<std::size_t> FullscreenDevice::diagnostic_output(TargetHandle handle,
+                                                               const Step& step) const {
+    constexpr std::size_t location = 6; // That of the shaders' gDiagnosticIds output.
+    const auto first = step.state.first_output;
+    if (!handle || first > location || step.layer >= 0 || !step.outputs[0])
+        return std::nullopt;
+    const auto* target = images_.find(handle);
+    const auto* glass = lookup(glass_, handle);
+    if ((glass && glass->accum == step.outputs[0]) ||
+        (target && (target->color == step.outputs[0] ||
+                    std::ranges::find(target->more, step.outputs[0]) != target->more.end())))
+        return location - first;
+    return std::nullopt;
+}
+
 // While a diagnostic capture is attached to the target, every draw to it also writes the
 // identity plane or, if its program knows no identities, leaves that plane alone.
 void FullscreenDevice::add_identities(const Program& program, Step& step) {
-    constexpr std::size_t location = 6; // That of the shaders' gDiagnosticIds output.
     auto* capture = GBufferDiagnosticCapture::Current();
-    const auto first = step.state.first_output;
-    if (!capture || !capture->attached_target() || first > location || step.layer >= 0 ||
-        !step.outputs[0])
+    if (!capture)
         return;
-    const auto handle = capture->attached_target();
-    const auto* target = images_.find(handle);
-    const auto* glass = lookup(glass_, handle);
-    if (!(glass && glass->accum == step.outputs[0]) &&
-        !(target && (target->color == step.outputs[0] ||
-                     std::ranges::find(target->more, step.outputs[0]) != target->more.end())))
+    const auto output = diagnostic_output(capture->attached_target(), step);
+    if (!output)
         return;
-    const auto output = location - first;
     auto* plane = texture(capture->plane());
-    if (!plane || step.outputs[output] || !same_extent(*plane, *step.outputs[0])) {
+    if (!plane || step.outputs[*output] || !same_extent(*plane, *step.outputs[0])) {
         capture->abort();
         return;
     }
-    step.outputs[output] = plane;
-    step.state.blending[output] = {};
-    step.state.blending[output].mask =
+    step.outputs[*output] = plane;
+    step.state.blending[*output] = {};
+    step.state.blending[*output].mask =
         capture->writes_ids(program.handle) ? COLOR_MASK_ALL : COLOR_MASK_NONE;
+}
+
+// The same for the plane of a surface view. A replay draws the scene once more for the plane
+// alone, so it leaves every image of the scene as it is.
+void FullscreenDevice::add_surface(const Program& program, Step& step) {
+    const auto surface = DebugView::surface_output(program.handle);
+    const auto output = surface ? diagnostic_output(surface->target, step) : std::nullopt;
+    if (!output)
+        return;
+    const bool lines = surface->replay && !surface->overdraw;
+    auto* plane = texture(surface->plane);
+    const bool fits = plane && !step.outputs[*output] && same_extent(*plane, *step.outputs[0]) &&
+                      (!lines || device_.device().GetDeviceInfo().Features.WireframeFill);
+    if (!fits)
+        DebugView::unsupported_surface();
+    if (surface->replay) {
+        for (auto& blending : step.state.blending)
+            blending = {.mask = COLOR_MASK_NONE};
+        step.state.depth_write = false;
+        step.state.depth_test = surface->overdraw ? DepthTest::None : DepthTest::GreaterEqual;
+        step.state.lines = lines && fits;
+    }
+    if (!fits)
+        return;
+    step.outputs[*output] = plane;
+    auto& blending = step.state.blending[*output];
+    blending = {};
+    if (!surface->writes)
+        blending.mask = COLOR_MASK_NONE;
+    else if (surface->overdraw)
+        blending = {true, BLEND_FACTOR_ONE, BLEND_FACTOR_ONE, BLEND_FACTOR_ONE, BLEND_FACTOR_ONE};
 }
 
 bool FullscreenDevice::prepare(Program& program, const Views& views, Step step, Steps& steps) {
     const auto* any = any_attachment(step);
     add_identities(program, step);
+    add_surface(program, step);
     for (std::size_t i = 0; i < step.outputs.size(); ++i) {
         const auto* output = step.outputs[i];
         if (!output)
@@ -910,7 +1010,14 @@ bool FullscreenDevice::plan(const Draw& draw,
         return false;
     const auto* dome = std::get_if<Dome>(&draw.state);
     const auto* geometry = lookup(geometry_, draw.geometry);
-    if (!geometry || geometry->count != (dome ? dome_vertices : quad_vertices))
+    // Some programs make one large triangle of their own instead of the usual quad.
+    const auto fits = [&](const Geometry& shape) {
+        if (dome)
+            return shape.count == dome_vertices;
+        return shape.count == quad_vertices ||
+               (shape.count == triangle_vertices && shape.vertices.empty() && !shape.indices);
+    };
+    if (!geometry || !fits(*geometry))
         return refuse("the geometry is not registered");
     Step step;
     use(*geometry, step);
@@ -946,8 +1053,15 @@ bool FullscreenDevice::plan(const Draw& draw,
             step.outputs[i + 1] = target.more[i];
             step.clears[i + 1] = opaque_black;
         }
-    } else if (std::holds_alternative<Presentation>(draw.state)) {
-        step.clears[0] = opaque_black;
+    } else if (const auto* shown = std::get_if<Presentation>(&draw.state)) {
+        if (shown->over)
+            step.state.blending[0] = {true,
+                                      BLEND_FACTOR_SRC_ALPHA,
+                                      BLEND_FACTOR_INV_SRC_ALPHA,
+                                      BLEND_FACTOR_ZERO,
+                                      BLEND_FACTOR_ONE};
+        else
+            step.clears[0] = opaque_black;
     } else if (overlay) {
         // Weather and lightning replace the color and keep the stored alpha.
         step.state.blending[0].mask = COLOR_MASK_RGB;

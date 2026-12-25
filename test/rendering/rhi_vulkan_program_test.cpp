@@ -1,9 +1,11 @@
 #include "luminumbra_client/rendering/PassShaderLayouts.h"
+#include "luminumbra_client/rendering/rhi/ProgramInspection.h"
 #include "luminumbra_client/rendering/rhi/gl/LegacyResources.h"
 #include "rhi_vulkan_pass_fixture.h"
 
 #include <filesystem>
 #include <fstream>
+#include <map>
 
 // Shaders that a pass builds while Vulkan is in use. OpenGL never sees them.
 namespace VulkanTest {
@@ -66,6 +68,96 @@ protected:
 
     std::filesystem::path folder;
 };
+
+// The benchmark report and the shader panel read what the last frame was drawn with.
+TEST_F(RhiVulkanProgram, ReadsAndEditsParametersLikeOpenGl) {
+    write("image.frag", R"(#version 450 core
+layout(location = 0) in vec2 v_uv;
+layout(location = 0) out vec4 color;
+struct Sun { vec3 direction; float power; };
+uniform float u_gain = 0.5;
+uniform vec2 u_delta = vec2(2, 3);
+uniform vec3 u_tint = vec3(4, 5, 6);
+uniform vec4 u_row = vec4(7, 8, 9, 10);
+uniform int u_bias = -1;
+uniform bool u_on = false;
+uniform mat4 view = mat4(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16);
+uniform Sun u_sun;
+uniform float u_weights[2];
+void main() {
+    vec4 sum = view * u_row + vec4(u_tint * u_gain, u_bias) + u_delta.xyxy +
+               vec4(u_sun.direction, u_sun.power);
+    color = u_on ? sum * u_weights[int(v_uv.x * 2.0)] : sum;
+}
+)");
+    using Known = std::map<std::string, Rhi::UniformValue>;
+    struct Seen {
+        Known first, last;
+        std::array<float, 16> view{};
+        std::array<float, 3> sun{};
+        bool operator==(const Seen&) const = default;
+    };
+    const auto all = [](Rhi::ProgramHandle program) {
+        Known known;
+        for (const auto& uniform : Rhi::inspect_uniforms(program))
+            known.emplace(uniform.name(), uniform.value());
+        return known;
+    };
+    const auto visit = [&](Seen& seen) {
+        const auto shader = image_shader();
+        ASSERT_TRUE(shader->IsValid()) << shader->Diagnostic();
+        shader->use();
+        shader->setVec3("u_sun.direction", {.1f, .2f, .3f});
+        const auto program = shader->handle();
+        seen.first = all(program);
+        const std::map<std::string, Rhi::UniformValue> edits{
+            {"u_gain", 1.f},
+            {"u_delta", glm::vec2(1, 2)},
+            {"u_tint", glm::vec3(11, 22, 33)},
+            {"u_row", glm::vec4(40, 50, 60, 2)},
+            {"u_bias", 3},
+            {"u_on", true},
+        };
+        for (const auto& uniform : Rhi::inspect_uniforms(program))
+            if (const auto edit = edits.find(uniform.name()); edit != edits.end()) {
+                EXPECT_TRUE(uniform.edit(edit->second)) << uniform.name();
+                EXPECT_FALSE(uniform.edit(glm::vec4(0)) && uniform.value().index() != 3)
+                    << uniform.name() << " took another type";
+            }
+        // The attempt above does change the one that is a vec4.
+        for (const auto& uniform : Rhi::inspect_uniforms(program))
+            if (uniform.name() == "u_row") {
+                EXPECT_TRUE(uniform.edit(edits.at("u_row")));
+            }
+        seen.last = all(program);
+        for (const auto& [name, value] : edits)
+            EXPECT_EQ(seen.last.at(name), value) << name;
+
+        EXPECT_TRUE(Rhi::inspect_constant(program, "view", seen.view));
+        EXPECT_TRUE(Rhi::inspect_constant(program, "u_sun.direction", seen.sun));
+        EXPECT_FALSE(Rhi::inspect_constant(program, "view", seen.sun));
+        EXPECT_FALSE(Rhi::inspect_constant(program, "u_sun.direction", seen.view));
+        EXPECT_FALSE(Rhi::inspect_constant(program, "u_gain", seen.sun));
+        EXPECT_FALSE(Rhi::inspect_constant(program, "missing", seen.sun));
+
+        const auto kept = Rhi::inspect_uniforms(program);
+        ASSERT_TRUE(shader->Reload()) << shader->Diagnostic();
+        EXPECT_TRUE(Rhi::inspect_uniforms(program).empty());
+        EXPECT_FALSE(Rhi::inspect_constant(program, "view", seen.view));
+        for (const auto& uniform : kept)
+            EXPECT_FALSE(uniform.edit(uniform.value())) << uniform.name();
+        EXPECT_EQ(std::get<float>(all(shader->handle()).at("u_gain")), .5f);
+    };
+    Seen on_gl, on_vulkan;
+    ASSERT_NO_FATAL_FAILURE(visit(on_gl));
+    {
+        const Rhi::DeviceScope scope(*draws);
+        ASSERT_NO_FATAL_FAILURE(visit(on_vulkan));
+    }
+    EXPECT_EQ(on_gl.first.size(), 8u);
+    EXPECT_EQ(on_vulkan, on_gl);
+    EXPECT_EQ(on_vulkan.sun, (std::array<float, 3>{.1f, .2f, .3f}));
+}
 
 TEST_F(RhiVulkanProgram, DrawsLikeOpenGlAndFollowsReloads) {
     const Rhi::SampledTexture inputs[] = {

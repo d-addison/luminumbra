@@ -1,14 +1,19 @@
 #include "rhi_vulkan_lockstep.h"
 
 #include "luminumbra_client/rendering/Camera.h"
+#include "luminumbra_client/rendering/LocalShadows.h"
 #include "luminumbra_client/rendering/RenderContext.h"
 #include "luminumbra_client/rendering/ShadowMap.h"
+#include "luminumbra_client/rendering/passes/DebugViewPass.h"
 #include "luminumbra_client/rendering/passes/LightingPass.h"
 #include "pass_resource_probe.h"
 
 #include <cmath>
 #include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/type_ptr.hpp>
 #include <limits>
+#include <optional>
+#include <set>
 
 namespace VulkanTest {
 namespace {
@@ -81,6 +86,7 @@ protected:
                 }
                 const auto place = view * glm::vec4(camera.Position + ray * reach, 1);
                 const auto clip = projection * place;
+                grounds[std::size_t(y) * wide + std::size_t(x)] = camera.Position + ray * reach;
                 places.insert(places.end(), {place.x, place.y, place.z, 1});
                 auto normal = glm::mat3(view) * (wall ? glm::vec3(0, 0, 1) : glm::vec3(0, 1, 0));
                 normal /= std::abs(normal.x) + std::abs(normal.y) + std::abs(normal.z);
@@ -175,6 +181,7 @@ protected:
     LightingPass pass;
     std::vector<glm::mat4> matrices;
     std::vector<PointLight> lamps;
+    std::vector<std::optional<glm::vec3>> grounds{std::size_t{wide} * high}; // empty for sky
     Rhi::TextureHandle field_image, tint_image;
     GLuint surface = 0;
 };
@@ -216,6 +223,117 @@ TEST_F(RhiVulkanLighting, MatchesByNight) {
     (void)light(false);
 }
 
+struct Post {
+    glm::vec3 low, high;
+
+    // How far along the ray it is, as a multiple of the ray's length.
+    [[nodiscard]] std::optional<float> hit(glm::vec3 from, glm::vec3 ray, float grow = 0) const {
+        const auto a = (low - grow - from) / ray, b = (high + grow - from) / ray;
+        const auto in = glm::min(a, b), out = glm::max(a, b);
+        const float enter = std::max({in.x, in.y, in.z}), leave = std::min({out.x, out.y, out.z});
+        return enter < leave && enter > 0 ? std::optional(enter) : std::nullopt;
+    }
+};
+
+// The image is computed here, apart from any draw: what each texel of the six views sees of
+// a post and of the floor.
+TEST_F(RhiVulkanLighting, APostTakesTheLightFromWhatIsBehindIt) {
+    context.sun.direction = glm::normalize(glm::vec3(3, 8, 4));
+    context.sun.color = {0, 0, 0};
+    context.sky_ambient_color = {.2f, .3f, .5f};
+    context.point_lights = &lamps;
+    const auto dark = light(false);
+
+    constexpr int size = 256;
+    const auto shade = [&](const glm::vec3& at, const Post& post) {
+        lamps = {{.position = at, .radius = 9, .color = {6, 5, 4}, .intensity = 4}};
+        const auto faces = LocalShadowFaces(at, 9);
+        std::vector<float> depths;
+        for (const auto& face : faces) {
+            const auto back = glm::inverse(face);
+            for (int y = 0; y < size; ++y)
+                for (int x = 0; x < size; ++x) {
+                    const auto far_end = back * glm::vec4((float(x) + .5f) / size * 2 - 1,
+                                                          (float(y) + .5f) / size * 2 - 1,
+                                                          1,
+                                                          1);
+                    const auto ray = glm::vec3(far_end) / far_end.w - at;
+                    float reach = post.hit(at, ray).value_or(1.f);
+                    if (ray.y < 0)
+                        reach = std::min(reach, -at.y / ray.y);
+                    const auto clip = face * glm::vec4(at + ray * reach, 1);
+                    depths.push_back(std::clamp(clip.z / clip.w * .5f + .5f, 0.f, 1.f));
+                }
+        }
+        GLuint image = 0;
+        glCreateTextures(GL_TEXTURE_2D_ARRAY, 1, &image);
+        names.push_back(image);
+        glTextureStorage3D(image, 1, GL_DEPTH_COMPONENT32F, size, size, 6);
+        glTextureSubImage3D(
+            image, 0, 0, 0, 0, size, size, 6, GL_DEPTH_COMPONENT, GL_FLOAT, depths.data());
+        glTextureParameteri(image, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTextureParameteri(image, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        context.local_shadow = RenderProbe::Array(
+            registry, ("local_shadow_" + std::to_string(names.size())).c_str(), image);
+        context.local_shadow_matrices = &faces;
+
+        context.local_shadow_light = -1;
+        const auto open = light(false);
+        context.local_shadow_light = 0;
+        const auto shaded = light(false);
+        context.local_shadow_light = -1;
+
+        std::size_t behind = 0, clear = 0;
+        for (std::size_t i = 0; i < grounds.size(); ++i) {
+            if (!grounds[i])
+                continue;
+            const auto ray = *grounds[i] - at;
+            const float without = dark[4 * i + 1], with = open[4 * i + 1], now = shaded[4 * i + 1];
+            if (with - without < .02f)
+                continue;
+            EXPECT_GE(now, without - .01f) << "pixel " << i;
+            EXPECT_LE(now, with) << "pixel " << i;
+            // The foot of the wall is the edge of what the floor hides, and is soft as well.
+            if (grounds[i]->y > .001f && grounds[i]->y < .08f)
+                continue;
+            // Within a few centimetres of the edge of the shadow either answer is right.
+            if (const auto inner = post.hit(at, ray, -.08f); inner && *inner < .97f) {
+                EXPECT_NEAR(now, without, .01f) << "pixel " << i << " is behind the post";
+                ++behind;
+            } else if (const auto outer = post.hit(at, ray, .08f); !outer || *outer > 1.03f) {
+                EXPECT_EQ(now, with) << "pixel " << i << " has nothing before it";
+                ++clear;
+            }
+        }
+        EXPECT_GT(behind, 3u);
+        EXPECT_GT(clear, 50u);
+        return shaded;
+    };
+    {
+        SCOPED_TRACE("low fire, post across the edge of two views");
+        const glm::vec3 fire{0, .7f, 1};
+        const auto first = shade(fire, {{.6f, 0, -.4f}, {1.2f, 1.2f, .2f}});
+        SCOPED_TRACE("the post has moved");
+        EXPECT_NE(shade(fire, {{-1.2f, 0, -.4f}, {-.6f, 1.2f, .2f}}), first);
+    }
+    {
+        SCOPED_TRACE("light above, cover below");
+        (void)shade({1, 3, -1}, {{.5f, 1.5f, -1.5f}, {1.5f, 1.7f, -.5f}});
+    }
+    {
+        SCOPED_TRACE("post on the far side of the light");
+        (void)shade({1, .7f, -3}, {{.6f, 0, -2.2f}, {1.4f, 1.4f, -1.8f}});
+    }
+    {
+        SCOPED_TRACE("to the left");
+        (void)shade({3, .7f, -1}, {{1.8f, 0, -1.5f}, {2.2f, 1.2f, -.5f}});
+    }
+    {
+        SCOPED_TRACE("wall above a low light");
+        (void)shade({4, .5f, -4.6f}, {{3, 1.2f, -5}, {5, 1.3f, -4.3f}});
+    }
+}
+
 // The pass copies the depth of the scene and leaves the sky for the pass after it.
 TEST_F(RhiVulkanLighting, MatchesWhenTheSkyFollows) {
     context.sun.direction = glm::normalize(glm::vec3(-3, -8, -4));
@@ -254,6 +372,91 @@ TEST_F(RhiVulkanLighting, MatchesASnapshotAndLightning) {
     context.lightning_state = &storm;
     lockstep([&] { pass.execute_lightning_overlay(context); });
     EXPECT_NE(gl_values(context.fullscreen.scene.color), before) << "the strike left no trace";
+    EXPECT_EQ(glGetError(), GLenum{GL_NO_ERROR});
+}
+
+// The views draw past the lockstep device on OpenGL, so each device runs a pass of its own
+// here and the two pictures are compared.
+TEST_F(RhiVulkanLighting, ShowsTheSameDebugViews) {
+    const auto shown = input("debug_view",
+                             wide,
+                             high,
+                             GL_RGBA8,
+                             GL_RGBA,
+                             std::vector<float>(std::size_t{wide} * high * 4, 0.f));
+    GLuint frame = 0;
+    glCreateFramebuffers(1, &frame);
+    glNamedFramebufferTexture(frame, GL_COLOR_ATTACHMENT0, Resources::name(registry, shown), 0);
+    context.presentation = Resources::import_target(registry, "debug_target", frame);
+    context.offscreen_active = true;
+    context.offscreen_w = wide;
+    context.offscreen_h = high;
+    context.sun.direction = glm::normalize(glm::vec3(-3, -8, -4));
+    context.sun.color = {3, 2.8f, 2.4f};
+    context.sky_ambient_color = {.2f, .3f, .5f};
+    const auto depth = context.fullscreen.sampled_depth;
+
+    auto& controls = DebugViewPass::controls();
+    controls = {};
+    {
+        DebugViewPass opengl_view, vulkan_view;
+        const auto open = [](DebugViewPass& view) {
+            view.init_shader(LUMINUMBRA_SOURCE_ROOT);
+            view.init_buffers();
+        };
+        open(opengl_view);
+        {
+            const Rhi::DeviceScope scope(*draws);
+            open(vulkan_view);
+        }
+        std::set<std::vector<float>> pictures;
+        const auto compare = [&](int mode) {
+            SCOPED_TRACE("view " + std::to_string(mode));
+            opengl_view.set_mode(mode);
+            vulkan_view.set_mode(mode);
+            // Copied before OpenGL draws, so Vulkan cannot show a picture it did not draw.
+            begin_command();
+            const auto drawn = mirror_target(context.presentation);
+            for (const auto image :
+                 {context.gbuffer_position, context.gbuffer_normal, context.gbuffer_albedo, depth})
+                mirror_image(image, "Debug view input");
+            glBindFramebuffer(GL_FRAMEBUFFER, frame);
+            glViewport(0, 0, wide, high);
+            opengl_view.execute(context);
+            on_vulkan([&] { vulkan_view.execute(context); });
+            compare_image(drawn, 1.5f / 255, "debug view");
+            pictures.insert(gl_values(shown));
+        };
+        for (int mode = DebugViewPass::Albedo; mode <= DebugViewPass::Position; ++mode)
+            compare(mode);
+
+        controls.enabled = true;
+        for (int mode = DebugViewPass::DirectSun; mode <= DebugViewPass::ShadowFootprint; ++mode) {
+            if (!DebugViewPass::supported_contribution(mode))
+                continue;
+            controls.view = mode;
+            (void)light(false);
+            ASSERT_EQ(controls.contribution_view, mode);
+            // The mirror gave Vulkan its own copy of the lighting term.
+            ASSERT_TRUE(draws->texture(controls.contribution_image));
+            glBindFramebuffer(GL_FRAMEBUFFER, frame);
+            glViewport(0, 0, wide, high);
+            compare(mode);
+        }
+        // Some terms are flat in this scene, such as the moon by day.
+        EXPECT_GE(pictures.size(), 10u) << "the views must not all show the same picture";
+
+        const Rhi::DeviceScope scope(*draws);
+        // No scene was drawn for this view: the hatch must be drawn and the status explains it.
+        controls.view = DebugViewPass::ActualMip;
+        vulkan_view.execute(context);
+        EXPECT_EQ(draws->last_refusal(), "");
+        EXPECT_NE(controls.status.find("hatch=unavailable"), std::string::npos) << controls.status;
+        vulkan_view.destroy_buffers();
+        vulkan_view.reset_shader();
+    }
+    controls = {};
+    glDeleteFramebuffers(1, &frame);
     EXPECT_EQ(glGetError(), GLenum{GL_NO_ERROR});
 }
 } // namespace

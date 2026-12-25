@@ -7,11 +7,11 @@
 namespace Luminumbra::Rendering::Rhi::ImGuiBackend {
 
 ImTextureRef inspector_image(Inspector view) {
-    // The inspector works on OpenGL names, which only OpenGL has.
-    if (ImGuiOverlay::current())
-        return {};
     const auto& control = DebugViewPass::controls();
     const auto& image = view == Inspector::Snapshot ? control.image_texture : control.zoom_texture;
+    if (auto* overlay = ImGuiOverlay::current())
+        return ImTextureRef(
+            static_cast<ImTextureID>(overlay->borrow(Gl::InspectorImage::resolve_image(image))));
     return ImTextureRef(static_cast<ImTextureID>(Gl::InspectorImage::resolve(image)));
 }
 

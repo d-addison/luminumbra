@@ -74,8 +74,11 @@ with `set_scene_lighting` and the authored look with `set_look`. Call
 `resolve_lighting()` to read what the passes draw. It starts from the plan and
 corrects every value the renderer cannot honour:
 
-- Local shadows, opaque screen-space reflections and all ray effects report
+- Opaque screen-space reflections and all ray effects report
   `renderer_feature_missing`, so the effective tier is Low.
+- Local shadows are drawn on High and above for one campfire near the camera, also while
+  the effective tier is Low for want of reflections. See
+  [Campfire shadows](campfire-shadow-design.md).
 - Cascaded shadows and ambient occlusion are drawn on every tier unless a
   request turns them off. Then every surface within the cascades is fully lit,
   and the occlusion image is white. The long-range terrain shadow and cave
@@ -156,6 +159,8 @@ Point, spot and disc area lights can cast shadows. Spot and area directions
 must be nonzero. Spot half-angles must be positive and at most 90 degrees.
 The disc radius must be positive and fit within the influence radius.
 Volumetric fog, decals, particles and screen effects cannot cast shadows.
+`host_shadow_casters` gives the host's own lights, with mod ID 0, a separate
+allowance of shadow casters. At its default of zero they count like any mod's.
 Every kind needs a positive influence radius in metres, including a budget
 charge for screen effects. Supply finite values, nonnegative intensity and
 nonnegative linear RGB channels.

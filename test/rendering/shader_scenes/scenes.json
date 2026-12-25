@@ -135,7 +135,7 @@
     }
   ],
   "diagnostic_shader_sha256": {
-    "res/shaders/debug_view.frag": "1cf6e11af393befe2df9fd2d74588616694b2782a826552025307668f100b75a",
+    "res/shaders/debug_view.frag": "9842e752e959f66d6fc4c39eba1c69e930e8142c7647a7076e5ec16fe6cdd0ca",
     "res/shaders/waterfall.frag": "5a1ff0179761195421856e35c7bfd346d9937b1326d19e5fc78c33d123458b38"
   },
   "inputs": {
@@ -149,7 +149,7 @@
     "res/shaders/grass_compact_prefix.comp": "efcb77ed4b0f514887b79883345b16e7485dbbb9317ce607db3344413b5a1203",
     "res/shaders/grass_scatter.comp": "a920ac3e87e7677098b67dab6beb81626319e16ab1f5bb9c352ac814e0b6ae52",
     "res/shaders/instanced_mesh.vert": "900a2c026837427f04854a3259561f000632836e7d872d462cca53d0d4b78773",
-    "res/shaders/lighting_pass.frag": "e4d3875fe9077688f6df909672bd74a5412b5486d3b5ff69a51460a71e5b699a",
+    "res/shaders/lighting_pass.frag": "52151cbc9738500780288ec61e6516d1b788cf7d4e3300e38a7ee9a9bb677100",
     "res/shaders/leaf_light.glsl": "cef1c25aa2ec737c29a88e23364f877225b6a6c09c03ff9d0980dcb780de1df4",
     "res/shaders/lod_fade.glsl": "06d5aaf3ef79bfc28b854ea42e6953fc4b63ca3abec6d7d1ec21ad20538cef59",
     "res/shaders/magical_particles.frag": "cfdc6107a3c47d93b2d5bcdd3935d21913903f246cbb7a6ec5420601d5c723c5",

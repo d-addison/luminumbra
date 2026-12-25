@@ -177,6 +177,49 @@ uniform PointLight u_pointLights[MAX_POINT_LIGHTS];
 uniform int u_pointLightCount;
 uniform int u_strikeLightCount;
 
+// One light may cast shadows. Six square views around it, in the order +X, -X, +Y, -Y, +Z
+// and -Z, are the layers of one depth image.
+layout(binding = 14) uniform sampler2DArray u_localShadow;
+uniform mat4 u_localShadowMatrices[6];
+uniform int u_localShadowLight = -1; // its place among the point lights, or -1 for none
+
+// The share of that light that reaches a surface.
+float localShadow(vec3 surface, vec3 normal, vec3 light, float viewDepth) {
+    int size = textureSize(u_localShadow, 0).x;
+    vec3 away = abs(surface - light);
+    float texel = 2.0 * max(max(away.x, away.y), away.z) / float(size);
+    // No sample lies further out than two texels on each axis. Lifting the point by as
+    // much keeps a flat surface clear of its own depth at any angle. The last term covers
+    // the precision of the position, which falls with the distance to the camera.
+    surface += normal * (2.0 * texel * dot(abs(normal), vec3(1.0)) + 0.001 * viewDepth);
+
+    vec3 ray = surface - light;
+    away = abs(ray);
+    int axis = away.x >= away.y && away.x >= away.z ? 0 : (away.y >= away.z ? 1 : 2);
+    int face = 2 * axis + (ray[axis] < 0.0 ? 1 : 0);
+    vec4 clip = u_localShadowMatrices[face] * vec4(surface, 1.0);
+    if (clip.w <= 0.0) return 1.0;
+    vec3 at = clip.xyz / clip.w * 0.5 + 0.5;
+
+    // Four by four samples whose outer weights slide with the point, so that an edge moves
+    // smoothly. Samples stop at the edge of the view.
+    vec2 place = at.xy * float(size) - 0.5;
+    ivec2 base = ivec2(floor(place)) - 1;
+    vec2 part = fract(place);
+    float lit = 0.0;
+    for (int y = 0; y < 4; ++y) {
+        float wy = y == 0 ? 1.0 - part.y : (y == 3 ? part.y : 1.0);
+        for (int x = 0; x < 4; ++x) {
+            float wx = x == 0 ? 1.0 - part.x : (x == 3 ? part.x : 1.0);
+            ivec2 pixel = clamp(base + ivec2(x, y), ivec2(0), ivec2(size - 1));
+            vec2 uv = (vec2(pixel) + 0.5) / float(size);
+            float depth = textureLod(u_localShadow, vec3(uv, float(face)), 0.0).r;
+            lit += min(at.z, 1.0) > depth ? 0.0 : wx * wy;
+        }
+    }
+    return lit / 9.0;
+}
+
 // --- Cave / sky-visibility ambient occlusion (render-only, enabled by default) ---
 // SSAO uses a ~0.8m radius, so a fragment deep in a cave still receives the FULL
 // daylight sky-ambient and reads as flat-lit grey, swamping any point light placed
@@ -1117,6 +1160,8 @@ void main() {
                 float obscured = cloudCoverageAt(footprint) * u_cloudShadowStrength;
                 radiance *= 1.0 - 0.35 * clamp(obscured, 0.0, 1.0);
             }
+            if (i == u_localShadowLight)
+                radiance *= localShadow(FragPos, Normal, u_pointLights[i].position, abs(viewPos.z));
             Lo += CalculateLightContribution(L_point, V, Normal, F0, Albedo, Metallic, a2, k, radiance);
 #ifdef LUMIN_DIAG_CONTRIBUTIONS
             diagnosticSpecular += diagnosticLightSpecular;

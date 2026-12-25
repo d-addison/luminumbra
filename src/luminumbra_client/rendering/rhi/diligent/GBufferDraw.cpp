@@ -64,7 +64,7 @@ void add_columns(VertexLayout& layout, std::uint32_t location, std::uint32_t slo
         add(layout,
             {location + i, slot, 4, VT_FLOAT32, false, i * std::uint32_t{sizeof(glm::vec4)}});
 }
-void add_surface(VertexLayout& layout, std::uint32_t slot, std::size_t base) {
+void surface_attributes(VertexLayout& layout, std::uint32_t slot, std::size_t base) {
     const auto at = [&](std::size_t field) {
         return static_cast<std::uint32_t>(base + field);
     };
@@ -265,7 +265,7 @@ bool FullscreenDevice::plan_instances(const InstanceDraw& draw, Program& program
     layout.slots.push_back({sizeof(Mat4), true});
     add_columns(layout, 3, first);
     layout.slots.push_back({sizeof(StaticInstanceSurface), true});
-    add_surface(layout, first + 1, 0);
+    surface_attributes(layout, first + 1, 0);
     if (moving) {
         layout.slots.push_back({sizeof(Mat4), true});
         add_columns(layout, 12, first + 2);
@@ -332,7 +332,7 @@ bool FullscreenDevice::plan_indirect(
     const auto slot = static_cast<std::uint32_t>(step.state.layout.slots.size());
     step.state.layout.slots.push_back({sizeof(CullInstance), true});
     add_columns(step.state.layout, 3, slot);
-    add_surface(step.state.layout, slot, offsetof(CullInstance, surface));
+    surface_attributes(step.state.layout, slot, offsetof(CullInstance, surface));
     step.vertices.push_back(items);
     step.indirect.commands = commands;
     step.indirect.offset = std::uint64_t{args.first} * sizeof(IndexedRange);

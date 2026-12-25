@@ -38,6 +38,18 @@ struct TargetImages {
     DepthHandle depth_only; // In place of the depth image, when nothing samples it.
 };
 
+// The first level of an image. Everything is zero for an image that is gone.
+struct ImageShape {
+    std::uint32_t width = 0, height = 0;
+    std::uint32_t layers = 0; // Slices of a volume.
+    std::uint32_t channels = 0;
+    bool volume = false;
+
+    explicit operator bool() const {
+        return layers != 0;
+    }
+};
+
 // Square images of one size in layers, as shaders read materials. They repeat and blend between
 // levels. Even a single layer is an array.
 struct LayeredImage {
@@ -159,6 +171,7 @@ public:
     // Width and height of one level of a flat image, or zeros.
     virtual std::pair<std::uint32_t, std::uint32_t> size(TextureHandle image,
                                                          std::uint32_t level) const = 0;
+    virtual ImageShape shape(TextureHandle image) const = 0;
     // The image that a scene draw finds at this unit when it names no other for it, until
     // the image is gone or another takes its place.
     virtual void place(std::uint32_t unit, TextureHandle image) = 0;

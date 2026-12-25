@@ -11,6 +11,7 @@ struct RendererLightingState {
     bool bloom = false;
     bool volumetric_lighting = false;
     float bloom_intensity = 0.08f;
+    bool local_shadows = false; // the passes can draw them
 
     bool operator==(const RendererLightingState&) const = default;
 };

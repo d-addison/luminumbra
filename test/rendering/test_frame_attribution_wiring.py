@@ -1480,6 +1480,8 @@ class ProgramCreationCoverage(unittest.TestCase):
             ("exempt", 'Opt-in identity snapshot variant; developer diagnostics are off by default.'),
         ('rendering/rhi/gl/DebugView.cpp', 'DebugView::execute'):
             ("exempt", 'Opt-in contribution view variant; developer diagnostics are off by default.'),
+        ('rendering/rhi/gl/DebugView.cpp', 'DebugView::draw_without_opengl'):
+            ("exempt", 'The same opt-in views on Vulkan; developer diagnostics are off by default.'),
         ('rendering/passes/LightingPass.cpp', 'LightingPass::prepare_contributions'):
             ("exempt", 'Opt-in LUMIN_DIAG_CONTRIBUTIONS variant; developer diagnostics are off by default.'),
         ('rendering/passes/GBufferPass.cpp', 'GBufferPass::execute'):
@@ -6041,7 +6043,9 @@ class DeferredDiagnosticLeaseWiring(unittest.TestCase):
         gather = block(source, "void DebugView::finish_frame(")
         self.assertIn('"Identity snapshot (incomplete coverage)"', gather)
         inspect = block(source, "void DebugView::inspect_snapshot(")
-        self.assertIn('{"identity_complete", m_snapshot->identity_complete}', inspect)
+        self.assertIn("describe_pixel(", inspect)
+        described = block(source, "void DebugView::describe_pixel(")
+        self.assertIn('{"identity_complete", m_snapshot->identity_complete}', described)
         self.assertIn("m_snapshot->identity_complete && kind != Pass::ProducerKind::Unsupported", gather)
         readback = block(read(CLIENT / "rendering/DiagnosticReadback.h"),
                          "class DiagnosticFrameCapture")
@@ -6757,7 +6761,7 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
             return value
 
         self.assertEqual(fingerprint(without_guard(self.lighting, "LUMIN_DIAG_CONTRIBUTIONS")),
-                         0x8f87b98850b28cf0)
+                         0xe3a7e780d081650d)
         self.assertEqual(fingerprint(without_guard(self.fragment, "LUMIN_DIAG_SURFACE")),
                          0x37883d9993af396c)
 
@@ -8200,7 +8204,8 @@ class PassCallerStateContract(unittest.TestCase):
         stage = block(pipeline, "void RenderPipeline::execute_stage_shadow(")
         self.assertRegex(stage, r"m_shadow_pass->execute\(shadow_ctx,\s*shadow_input,\s*caller\)")
         self.assertIn("current_device().graphics().draw_shadow(draw)", execute)
-        paths = (stage, execute, encode, block(adapter, "void draw_depth("),
+        paths = (stage, execute, encode, block(adapter, "bool Gl::draw_local_shadow("),
+                 block(adapter, "void draw_depth("),
                  block(adapter, "void draw_tint("), block(adapter, "bool resolve("),
                  block(adapter, "GeometryHandle shadow_quad("),
                  block(depth, "void RasterState::Restore()"),
@@ -8218,8 +8223,24 @@ class PassCallerStateContract(unittest.TestCase):
             self.assertNotIn("execute_external(", path)
             self.assertNotIn("glPolygonOffset", path)
         self.assertIn("draw.caller.Restore()", encode)
-        self.assertLess(encode.index("ReplayRollback restore_raster"), encode.index("glClipControl("))
         self.assertLess(encode.index("draw_depth("), encode.index("draw_tint("))
+        local = block(adapter, "bool Gl::draw_local_shadow(")
+        self.assertIn("draw.faces.caller.Restore()", local)
+        # The first state change is the clip control in draw_depth, after the rollback is armed.
+        self.assertIn("glClipControl(", block(adapter, "void draw_depth("))
+        for entry in (encode, local):
+            armed = entry.index("ReplayRollback restore_raster")
+            self.assertLess(armed, entry.index("draw_depth("))
+            self.assertNotRegex(entry[:armed], r"\bgl[A-Z]\w*\s*\(")
+
+    def test_campfire_views_follow_the_sun_and_leave_its_culling_history_alone(self):
+        stage = block(read(CLIENT / "rendering/RenderPipeline.cpp"),
+                      "void RenderPipeline::execute_stage_shadow(")
+        order = [stage.index(step) for step in (
+            "m_shadow_pass->execute(", "WithoutOcclusion all_chunks(m_mdi_stream)",
+            "m_local_shadow_pass.execute(")]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("if (m_local_shadow_light >= 0)", stage)
 
     def test_tree_caster_gate_clock_and_scheduled_submission_are_wired(self):
         pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")

@@ -12,12 +12,23 @@ using namespace Diligent;
 constexpr float white[] = {1, 1, 1, 1};
 constexpr std::uint32_t pane_vertices = 6;
 
-bool is_cascades(const ITexture* image, u32 resolution) {
+// Clears what the callbacks of a shadow draw use, also after a failure.
+template<class Target, class Terrain>
+struct Finish {
+    Target& target;
+    Terrain& terrain;
+    ~Finish() {
+        target.reset();
+        terrain.reset();
+    }
+};
+
+bool has_layers(const ITexture* image, u32 resolution, std::size_t layers) {
     if (!image)
         return false;
     const auto& desc = image->GetDesc();
     return desc.Type == RESOURCE_DIM_TEX_2D_ARRAY && desc.Width == resolution &&
-           desc.Height == resolution && desc.ArraySize == ShadowMap::CASCADE_COUNT;
+           desc.Height == resolution && desc.ArraySize == layers;
 }
 } // namespace
 
@@ -36,6 +47,18 @@ bool FullscreenDevice::has_parameter(const Program* program,
     return field && field->type == type;
 }
 
+bool FullscreenDevice::check_shadow_layers(const ShadowLayers& draw) {
+    if (!draw.caller.valid() || draw.matrices.size() < draw.layers.size())
+        return refuse("the shadow draw is incomplete");
+    const auto* terrain = lookup(programs_, draw.terrain);
+    if (!has_parameter(terrain, "u_useInstanceOrigin", UniformType::Int) ||
+        !has_parameter(terrain, "u_lightSpaceMatrix", UniformType::Mat4))
+        return refuse("the terrain shadow program is not registered");
+    return std::ranges::none_of(draw.layers, &ShadowLayer::caster) ||
+           has_parameter(lookup(programs_, draw.caster), "u_lightSpaceMatrix", UniformType::Mat4) ||
+           refuse("the caster program is not registered");
+}
+
 bool FullscreenDevice::check_shadow(const ShadowDraw& draw) {
     const auto& [depth, tint, depth_target, tint_target] = draw.targets;
     if (shadow_)
@@ -45,26 +68,18 @@ bool FullscreenDevice::check_shadow(const ShadowDraw& draw) {
         draw.resources.texture("shadow_tint_cascades") != tint ||
         draw.resources.fbo("shadow_fbo") != depth_target ||
         draw.resources.fbo("shadow_tint_fbo") != tint_target ||
-        !is_cascades(texture(depth), draw.resolution) ||
-        !is_cascades(texture(tint), draw.resolution))
+        !has_layers(texture(depth), draw.resolution, ShadowMap::CASCADE_COUNT) ||
+        !has_layers(texture(tint), draw.resolution, ShadowMap::CASCADE_COUNT))
         return refuse("the shadow images are not the current ones");
-    if (!draw.caller.valid() || draw.matrices.size() < draw.layers.size())
-        return refuse("the shadow draw is incomplete");
     const bool panes = !draw.panes.empty();
-    bool any_caster = false, any_tint = false;
+    bool any_tint = false;
     for (const auto& layer : draw.layers) {
         if ((layer.caster && !layer.depth) || (panes && layer.tint != layer.depth))
             return refuse("the parts of a shadow layer do not match");
-        any_caster |= layer.caster;
         any_tint |= layer.tint;
     }
-    const auto* terrain = lookup(programs_, draw.terrain);
-    if (!has_parameter(terrain, "u_useInstanceOrigin", UniformType::Int) ||
-        !has_parameter(terrain, "u_lightSpaceMatrix", UniformType::Mat4))
-        return refuse("the terrain shadow program is not registered");
-    if (any_caster &&
-        !has_parameter(lookup(programs_, draw.caster), "u_lightSpaceMatrix", UniformType::Mat4))
-        return refuse("the caster program is not registered");
+    if (!check_shadow_layers(draw.depth_layers()))
+        return false;
     if (!panes)
         return (!draw.quad && !draw.tint) || refuse("there are no panes to tint the shadow");
     const auto* quad = lookup(geometry_, draw.quad);
@@ -80,17 +95,16 @@ bool FullscreenDevice::check_shadow(const ShadowDraw& draw) {
 }
 
 // The callbacks draw through this same encoder. shadow_ tells them into which layer.
-bool FullscreenDevice::draw_shadow_depth(const ShadowDraw& draw) {
+bool FullscreenDevice::draw_shadow_depth(const ShadowLayers& draw, TextureHandle image) {
     const Extent extent{draw.resolution, draw.resolution};
     Views views;
     if (!empty_views(*lookup(programs_, draw.terrain), views))
         return false;
-    for (int i = 0; i < ShadowMap::CASCADE_COUNT; ++i) {
-        const auto index = static_cast<std::size_t>(i);
+    for (std::size_t index = 0; index < draw.layers.size(); ++index) {
         if (!draw.layers[index].depth)
             continue;
-        shadow_ =
-            ShadowLayerTarget{texture(draw.targets.depth), i, extent, draw.caller.cull_enabled};
+        const auto i = static_cast<int>(index);
+        shadow_ = ShadowLayerTarget{texture(image), i, extent, draw.caller.cull_enabled};
         Step clear;
         clear.depth = shadow_->depth;
         clear.layer = i;
@@ -169,21 +183,35 @@ bool FullscreenDevice::draw_shadow(const ShadowDraw& draw) {
     if (!check_shadow(draw))
         return false;
     const DeviceScope scope(*this);
-    struct Finish {
-        std::optional<ShadowLayerTarget>& target;
-        std::optional<TerrainState>& terrain;
-        ~Finish() {
-            target.reset();
-            terrain.reset();
-        }
-    } finish{shadow_, terrain_};
+    const Finish finish{shadow_, terrain_};
     // Planned first, so that a pane which cannot be drawn leaves the images alone.
     auto* program = draw.panes.empty() ? nullptr : lookup(programs_, draw.tint);
     Steps tint;
     parameter_error_.clear();
-    if (!plan_shadow_tint(draw, program, tint) || !draw_shadow_depth(draw))
+    if (!plan_shadow_tint(draw, program, tint) ||
+        !draw_shadow_depth(draw.depth_layers(), draw.targets.depth))
         return false;
     if (!tint.empty() && !record(tint))
+        return false;
+    refusal_.clear();
+    return true;
+}
+
+bool FullscreenDevice::draw_local_shadow(const LocalShadowDraw& draw) {
+    const auto [depth, target] = draw.targets;
+    if (shadow_)
+        return refuse("a shadow draw cannot start inside another one");
+    if (!depth || !target || draw.resources.texture("local_shadow_depth") != depth ||
+        draw.resources.fbo("local_shadow_fbo") != target ||
+        draw.faces.layers.size() != kLocalShadowFaces ||
+        !has_layers(texture(depth), draw.faces.resolution, kLocalShadowFaces))
+        return refuse("the images of the local shadow are not the current ones");
+    if (!check_shadow_layers(draw.faces))
+        return false;
+    const DeviceScope scope(*this);
+    const Finish finish{shadow_, terrain_};
+    parameter_error_.clear();
+    if (!draw_shadow_depth(draw.faces, depth))
         return false;
     refusal_.clear();
     return true;

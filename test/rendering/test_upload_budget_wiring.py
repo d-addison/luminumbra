@@ -222,7 +222,7 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("TerrainStreamRing::kSlotCount> frames", self.terrain)
         self.assertIn("Rhi::TerrainStream m_mdi_stream;", self.header)
         ring = read(RENDERING / "TerrainStreamRing.h")
-        self.assertIn("kSubmissionsPerFrame = 5", ring)
+        self.assertIn("kSubmissionsPerFrame = 11", ring)
         self.assertIn("kFramesInFlight = 3", ring)
         self.assertIn("m_live[m_cursor] && !completion_signalled", ring)
         self.assertIn("m_mdi_stream.begin_frame();", body(self.pipeline, "void RenderPipeline::prepare_frame("))
@@ -263,7 +263,7 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn('"Terrain upload"', submit)
         self.assertIn("terrain_stream_diagnostics() const", self.header)
         regression = read(ROOT / "test/rendering/terrain_stream_ring_test.cpp")
-        self.assertIn("FiveSubmissionsAcrossDelayedFramesNeverOverlapLiveStorage", regression)
+        self.assertIn("EverySubmissionAcrossDelayedFramesNeverOverlapLiveStorage", regression)
         self.assertIn("ReplayRestoresSchedulingButNeverRollsBackLiveOwnership", regression)
         self.assertIn("rendering/terrain_stream_ring_test.cpp", read(ROOT / "test/CMakeLists.txt"))
 
@@ -3511,6 +3511,7 @@ class UploadBudgetWiring(unittest.TestCase):
     def test_parity_captures_refuse_frame_errors_before_allocations_can_consume_them(self):
         adapter = read(RENDERING / "rhi/gl/ParityTargets.cpp")
         self.assertEqual(compact(body(adapter, "bool ParityTargets::clean(")),
+                         "if (without_opengl()) return current_device().loss().empty(); "
                          "return glGetError() == GL_NO_ERROR;")
         allocation = body(adapter, "TargetHandle ParityTargets::create_rgba(")
         self.assertLess(allocation.index("!clean()"), allocation.index("resources_.create_texture("))

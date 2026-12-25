@@ -1179,7 +1179,7 @@ TEST(DiagnosticContributions, CaptureOffLightingAndGBufferKeepEveryOriginalByte)
     EXPECT_NE(lighting.find("#ifdef LUMIN_DIAG_CONTRIBUTIONS\n"), std::string::npos);
     // Includes studio reflections, smooth subsurface lobes, local snow coverage, storm lighting,
     // far terrain sun and distant water.
-    EXPECT_EQ(Hash(CaptureOff(lighting)), 0x8f87b98850b28cf0ULL);
+    EXPECT_EQ(Hash(CaptureOff(lighting)), 0xe3a7e780d081650dULL);
     // Pin the production source outside additive diagnostic instrumentation. Re-pinned for
     // the matte grass and dry soil roughness floor in terrainSurface, then for the four-lane
     // ground material blend cap, specular AA, per-instance variation, story finishes, distant
@@ -2681,7 +2681,7 @@ TEST(DiagnosticContributions, EveryFullscreenOverlayDrawIsGuardedByAFillPolygonM
     }
     EXPECT_EQ(draws, 2U);
     const auto begin = pass.find("void DebugView::execute(const RenderContext& ctx, int view) {");
-    const auto end = pass.find("void DebugView::bind_sources(", begin);
+    const auto end = pass.find("void DebugView::draw_without_opengl(", begin);
     ASSERT_NE(begin, std::string::npos);
     ASSERT_NE(end, std::string::npos);
     const auto execute = pass.substr(begin, end - begin);

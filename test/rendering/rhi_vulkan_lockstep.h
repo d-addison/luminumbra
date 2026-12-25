@@ -98,6 +98,9 @@ protected:
     std::size_t shadow_casters() const {
         return shadow_casters_;
     }
+    std::size_t local_shadows() const {
+        return local_shadows_;
+    }
     std::size_t scene_draws() const {
         return scene_draws_;
     }
@@ -846,6 +849,30 @@ private:
         }
         return accepted;
     }
+    bool draw_local_shadow(const Rhi::LocalShadowDraw& command) override {
+        begin_command();
+        const auto label = "local shadow " + std::to_string(compared_);
+        SCOPED_TRACE(label);
+        for (const auto program : {command.faces.terrain, command.faces.caster}) {
+            if (program) {
+                EXPECT_TRUE(mirror_program(program));
+            }
+        }
+        mirror_image(command.targets.depth, "Lockstep local shadow");
+        in_shadow_ = true;
+        const bool accepted = opengl_->graphics().draw_local_shadow(command);
+        in_shadow_ = false;
+        const auto casters = std::exchange(casters_, {});
+        const Rhi::DeviceScope scope(*draws);
+        const bool same = draws->graphics().draw_local_shadow(command);
+        ++compared_;
+        ++local_shadows_;
+        expect_outcome(same, accepted);
+        shadow_casters_ += casters;
+        if (accepted && same)
+            compare_image(command.targets.depth, image_tolerance, label);
+        return accepted;
+    }
     // The encoder throws for a scene it cannot draw, and the pass lets that through.
     bool draw_static(const Rhi::StaticBatch& command) override {
         begin_command();
@@ -911,6 +938,8 @@ private:
         const auto written = mirror_outputs(command.resources, command.inputs.scene.target);
         const auto motion = command.inputs.motion_vectors;
         mirror_image(motion, "Lockstep motion");
+        for (const auto map : command.cover.maps)
+            mirror_image(map, "Lockstep cover surface");
         if (!command.indirect) {
             EXPECT_TRUE(draws->write_foliage(command.geometry, blades));
         }
@@ -1162,7 +1191,7 @@ private:
     std::vector<Rhi::ProgramHandle> programs_;
     std::size_t compared_ = 0;
     bool in_shadow_ = false;
-    std::size_t casters_ = 0, shadow_casters_ = 0, static_casters_ = 0;
+    std::size_t casters_ = 0, shadow_casters_ = 0, local_shadows_ = 0, static_casters_ = 0;
     std::size_t skinned_ = 0, instanced_ = 0, impostors_ = 0, scene_draws_ = 0, terrain_draws_ = 0,
                 static_scenes_ = 0, decal_draws_ = 0, ui_draws_ = 0, window_draws_ = 0;
     UiObjects ui_objects_{*this};

@@ -54,6 +54,7 @@
 #include <deque>
 #include <exception>
 #include <filesystem>
+#include <iterator>
 #include <limits>
 #include <mutex>
 #include <numeric>
@@ -445,20 +446,38 @@ void GBufferPass::prepare_authored_casters(const StaticDrawSnapshot* snapshot,
 }
 
 void GBufferPass::draw_shadow_casters(Shader& caster, const ShadowCasterView& view) {
-    m_shadowCasterWork = {};
-    if (view.cascade < 0 || view.cascade >= kTreeCasterCascades || !caster.IsValid())
+    ShadowCasterWork work;
+    if (!view.planes)
+        m_shadowCasterWork = {};
+    if ((!view.planes && (view.cascade < 0 || view.cascade >= kTreeCasterCascades)) ||
+        !caster.IsValid())
         return;
     const auto albedo = view.static_model_texture_array;
     if (!Rhi::bind_casters(
             caster.handle(), m_instances.handle(), view.time_seconds, m_gbuffer.owner, albedo))
         return;
     static_assert(kTreeCasterInstanceBudget / kTreeCasterCascades <= kStaticInstanceCapacity);
-    m_shadowCasterWork.candidate_visits = m_shadowCasterPreparedVisits;
+    work.candidate_visits = m_shadowCasterPreparedVisits;
+    // The padding covers wind, as for animals.
+    const auto inside = [&](const std::vector<glm::mat4>& models,
+                            const glm::vec4& sphere) -> const std::vector<glm::mat4>& {
+        if (!view.planes)
+            return models;
+        m_litCasters.clear();
+        std::ranges::copy_if(models, std::back_inserter(m_litCasters), [&](const auto& model) {
+            return !InstanceSphereCulled(TransformInstanceSphere(model, sphere, 1.5f),
+                                         *view.planes);
+        });
+        return m_litCasters;
+    };
     auto& encoder = Rhi::current_device().graphics();
     for (const auto& batch : m_shadowCasterGroups) {
+        const auto& models = inside(batch.mats, batch.mesh->boundingSphere);
+        if (models.empty())
+            continue;
         const auto material = classify_shadow_caster(batch, view);
         const Rhi::InstanceBatch instances{
-            m_instances.handle(), batch.mesh->geometry(), batch.mesh->indexCount, batch.mats};
+            m_instances.handle(), batch.mesh->geometry(), batch.mesh->indexCount, models};
         if (encoder.draw_casters({caster.handle(),
                                   m_gbuffer.owner,
                                   material.albedo,
@@ -467,20 +486,38 @@ void GBufferPass::draw_shadow_casters(Shader& caster, const ShadowCasterView& vi
                                   material.albedo_layer,
                                   material.wind_strength,
                                   material.two_sided})) {
-            m_shadowCasterWork.submitted_instances += batch.mats.size();
+            work.submitted_instances += models.size();
             if (view.detail)
                 view.detail->submit(
-                    batch.residentLevel, batch.mesh->indexCount / 3u, batch.mats.size());
+                    batch.residentLevel, batch.mesh->indexCount / 3u, models.size());
         }
     }
+    StaticCasterGroup lit;
     for (const auto& group : m_authoredCasters) {
-        if (!m_authored_pass || !m_authored_pass->DrawCasters(caster.handle(), group))
+        const auto* drawn = &group;
+        if (view.planes) {
+            const auto& low = group.mesh->bounds.minimum;
+            const auto& high = group.mesh->bounds.maximum;
+            const glm::vec3 minimum(low[0], low[1], low[2]), maximum(high[0], high[1], high[2]);
+            lit = {.mesh = group.mesh,
+                   .material = group.material,
+                   .reversed = group.reversed,
+                   .lod_level = group.lod_level,
+                   .models = inside(
+                       group.models,
+                       {(minimum + maximum) * 0.5f, glm::distance(minimum, maximum) * 0.5f})};
+            drawn = &lit;
+        }
+        if (drawn->models.empty() || !m_authored_pass ||
+            !m_authored_pass->DrawCasters(caster.handle(), *drawn))
             continue;
-        m_shadowCasterWork.submitted_instances += group.models.size();
+        work.submitted_instances += drawn->models.size();
         if (view.detail)
             view.detail->submit(
-                group.lod_level, group.mesh->indices.size() / 3u, group.models.size());
+                group.lod_level, group.mesh->indices.size() / 3u, drawn->models.size());
     }
+    if (!view.planes)
+        m_shadowCasterWork = work;
     // ShadowPass restores its known caller enable state after this callback.
     Rhi::finish_casters();
 }
@@ -2183,8 +2220,18 @@ void GBufferPass::draw_held_casters(Shader& caster, const ShadowCasterView& view
             caster.handle(), m_instances.handle(), view.time_seconds, m_gbuffer.owner, albedo)) {
         return;
     }
+    std::vector<HeldItemDraw> lit;
+    if (view.planes) {
+        for (auto draw : m_heldMain) {
+            draw.cascade = view.cascade;
+            draw.select_shadow();
+            if (held_visible(draw, *view.planes)) {
+                lit.push_back(draw);
+            }
+        }
+    }
     auto& encoder = Rhi::current_device().graphics();
-    for (const auto& draw : m_heldShadows) {
+    for (const auto& draw : view.planes ? lit : m_heldShadows) {
         if (draw.cascade != view.cascade || draw.level < 0) {
             continue;
         }
@@ -2206,7 +2253,8 @@ void GBufferPass::draw_held_casters(Shader& caster, const ShadowCasterView& view
                                   texture ? texture->albedoLayer : -1,
                                   mesh->hasWind ? 1.f : 0.f,
                                   texture && texture->doubleSided})) {
-            m_heldStats.shadow_triangles += draw.cost();
+            if (!view.planes)
+                m_heldStats.shadow_triangles += draw.cost();
             if (view.detail)
                 view.detail->submit(draw.level, draw.cost());
         }

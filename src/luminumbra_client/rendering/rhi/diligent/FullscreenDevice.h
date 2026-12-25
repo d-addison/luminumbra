@@ -34,6 +34,7 @@ struct IndexedRange;
 struct IndirectRange;
 struct ParticleInstance;
 struct ParticleMotionHistory;
+struct ShadowLayers;
 struct StaticGlass;
 } // namespace Luminumbra::Rendering::Rhi
 
@@ -268,6 +269,7 @@ private:
         std::uint32_t first_output = 0; // Outputs of the shader before this one are dropped.
         DepthTest depth_test = DepthTest::None;
         bool depth_write = false;
+        bool lines = false; // Only the edges of the triangles.
         int depth_bias = 0;
         float slope_bias = 0;
         Cull cull = Cull::None;
@@ -402,6 +404,7 @@ private:
         std::vector<Ref<Diligent::ITexture>> images; // Keeps those of the step alive.
     };
 
+    static constexpr std::uint32_t triangle_vertices = 3;
     static constexpr std::uint32_t quad_vertices = 4;
     static constexpr std::uint32_t dome_vertices = 36;
 
@@ -467,6 +470,9 @@ private:
     const ImageStore::Target* output(TargetHandle handle, bool window) const;
     void
     set_uniform(ProgramHandle program, std::string_view name, const UniformWrite& value) override;
+    std::vector<UniformRead> read_uniforms(ProgramHandle program) const override;
+    std::vector<UniformValues> save_uniforms() const override;
+    void restore_uniforms(std::span<const UniformValues> saved) noexcept override;
     // For the programs of this device, which no pass has a handle for.
     static void assign(Program& program, std::string_view name, const UniformWrite& value);
     Diligent::IPipelineState* pipeline(Program& program, const State& key);
@@ -481,7 +487,9 @@ private:
     give(const Program& program, Views& views, std::string_view name, Diligent::ITextureView* view);
     // Checks the attachments, then makes the pipeline and bindings.
     bool prepare(Program& program, const Views& views, Step step, Steps& steps);
+    std::optional<std::size_t> diagnostic_output(TargetHandle handle, const Step& step) const;
     void add_identities(const Program& program, Step& step);
+    void add_surface(const Program& program, Step& step);
     // A plain copy if size and format allow it, else a draw that scales.
     bool copy_image(Diligent::ITexture* from,
                     Extent from_extent,
@@ -530,8 +538,9 @@ private:
     bool plan_impostors(const ImpostorDraw& draw, Program& program, Steps& steps);
     static glm::mat4 light_space(const glm::mat4& matrix);
     static bool has_parameter(const Program* program, std::string_view name, UniformType type);
+    bool check_shadow_layers(const ShadowLayers& draw);
     bool check_shadow(const ShadowDraw& draw);
-    bool draw_shadow_depth(const ShadowDraw& draw);
+    bool draw_shadow_depth(const ShadowLayers& draw, TextureHandle image);
     bool plan_shadow_tint(const ShadowDraw& draw, Program* program, Steps& steps);
     void keep_terrain(ProgramHandle program, Step step, Views views);
     bool plan_terrain(const TerrainDraw& draw,
@@ -613,6 +622,7 @@ private:
     bool copy_depth(const Blit&, bool) override;
     bool copy_color(const RenderResourceRegistry&, TargetHandle, TextureHandle, Extent) override;
     bool draw_shadow(const ShadowDraw&) override;
+    bool draw_local_shadow(const LocalShadowDraw&) override;
     bool draw_static(const StaticBatch&) override;
     bool draw_static_casters(const StaticCasterBatch&) override;
     FoliageResult draw_foliage(const FoliageDraw&) override;

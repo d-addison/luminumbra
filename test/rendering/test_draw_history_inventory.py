@@ -46,7 +46,7 @@ FIXED = {
     "water": "WaterDraw WaterDrawItem WaterMotionDraw WaterfallDraw CausticsDraw",
     "particles": "ParticleDraw",
     "transparent": ("GlassAccum GlassResolve GlassPaneItem StaticGlass RuntimeGlassBatch "
-                    "Overlay ShadowDraw"),
+                    "Overlay ShadowDraw LocalShadowDraw"),
     "sky": "Dome Composite",
     "other": ("AtlasBake DecalDraw DecalBoxes Presentation ClearColor Deferred Resolve UiDraw "
               "DebugViewPass FogReadback WorldLoadingVisualizer LoadingDraw LineDraw "
@@ -56,7 +56,9 @@ FIXED = {
 # In source order, including repeat submissions. The second column names the
 # tagged command or the DrawState alternative selected by a shared encoder.
 PRODUCERS = {
-    "RenderPipeline.cpp": [("draw_shadow_casters", "CasterDraw"), ("submit", "Submission")],
+    "RenderPipeline.cpp": [("draw_shadow_casters", "CasterDraw"), ("submit", "Submission"),
+                           ("draw_creature_casters", "SkinnedCasterDraw"),
+                           ("draw_shadow_casters", "CasterDraw"), ("draw_held_casters", "CasterDraw")],
     "FarLodSystem.cpp": [("draw", "FarRegionDraw"), ("draw", "FarRegionDraw")],
     "FarVolumeGpuBackend.cpp": [("DrawOwnedPooledTile", "FarWorldDrawCommand"),
                                 ("DrawPooledTile", "FarWorldDrawCommand"),
@@ -82,6 +84,7 @@ PRODUCERS = {
     "passes/ParticlePass.cpp": [("draw_particles", "ParticleDraw")],
     "passes/PlantProcgenPass.cpp": [("draw_scene", "PlantDraw")],
     "passes/PostPass.h": [("draw_fullscreen", "Presentation")],
+    "passes/LocalShadowPass.cpp": [("draw_local_shadow", "LocalShadowDraw")],
     "passes/ShadowPass.cpp": [("draw_shadow_casters", "SkinnedCasterDraw"),
                               ("draw_creature_casters", "SkinnedCasterDraw"),
                               ("draw_held_casters", "CasterDraw"),
@@ -103,6 +106,9 @@ PRODUCERS = {
     # Shows the finished picture. Its history was settled by the draws before it.
     "rhi/diligent/Window.cpp": [("Draw", "Draw")],
     "rhi/gl/FarDraw.cpp": [("draw_region", "FarRegionDraw")],
+    # Draws the fog of a frame again for a capture. Class other, like FogReadback on OpenGL.
+    "rhi/gl/CoverageCapture.cpp": [("draw_fullscreen", "Presentation")],
+    "rhi/gl/DebugView.cpp": [("draw_fullscreen", "Presentation")],
     "rhi/gl/TerrainPool.cpp": [("draw_terrain", "TerrainDraw")],
     "rhi/gl/Ui.cpp": [("draw_ui", "UiDraw")],
     "rhi/gl/LoadingDraw.cpp": [("draw_lines", "LoadingDraw")],

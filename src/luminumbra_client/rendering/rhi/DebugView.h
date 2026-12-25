@@ -1,11 +1,13 @@
 #pragma once
 
 #include "../DiagnosticCapture.h"
+#include "../RenderResourceHandles.h"
 
 #include <array>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -19,6 +21,7 @@ namespace Rhi {
 namespace Gl {
 class InspectorImage;
 }
+class SceneGeometry;
 
 // A borrow identifies one publication, even when a later frame reuses the same storage.
 // Only the image bridge can resolve it. Copies never extend the lifetime of a texture.
@@ -30,7 +33,12 @@ public:
 
 private:
     friend class Gl::InspectorImage;
-    std::weak_ptr<const std::uint32_t> image_;
+    // What OpenGL calls the image, or its handle on another device.
+    struct Name {
+        std::uint32_t name = 0;
+        TextureHandle image;
+    };
+    std::weak_ptr<const Name> image_;
 };
 
 // Render-thread storage for the fullscreen overlay, deferred replay and retained inspector.
@@ -65,6 +73,16 @@ public:
     static void unsupported_surface();
     static bool replaying();
     static void replay_depth_policy();
+    // What a draw to the target must add while a surface scope is open, on a device where
+    // each draw names its own outputs. The plane is the seventh output of the shaders.
+    struct SurfaceOutput {
+        TargetHandle target;
+        TextureHandle plane;
+        bool writes = false;   // Otherwise this program leaves the plane alone.
+        bool replay = false;   // Nothing but the plane may change.
+        bool overdraw = false; // Counts every fragment. Any other replay draws lines.
+    };
+    static std::optional<SurfaceOutput> surface_output(ProgramHandle program);
 
     struct InspectorPixel {
         DiagnosticId id{};
@@ -88,11 +106,15 @@ private:
     bool prepare_inspector_storage();
     void finish_frame(const RenderContext& ctx);
     bool retain_images(const RenderContext& ctx);
+    bool retain_device_images(const RenderContext& ctx);
     void inspect_snapshot(const RenderContext& ctx);
+    void describe_pixel(const InspectorPixel& pixel);
+    void draw_without_opengl(const RenderContext& ctx, int view);
     void bind_sources(const RenderContext& ctx, Shader& shader, int view);
     std::unique_ptr<Shader> m_shader;
     std::unique_ptr<Shader> m_contribution_shader;
     std::uint32_t m_vao = 0;
+    std::unique_ptr<SceneGeometry> m_triangle; // In place of the empty array without OpenGL.
 };
 
 } // namespace Rhi

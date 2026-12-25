@@ -561,19 +561,46 @@ void encode(const Draw& draw, const ResolvedDraw& r, Overlay) {
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
 
-void encode(const Draw& draw, const ResolvedDraw& r, Presentation) {
+// Blends by alpha and keeps the stored alpha, then restores the blend of the first output.
+void composite_over(const Draw& draw, const ResolvedDraw& r) {
+    constexpr std::array functions{
+        GL_BLEND_SRC_RGB, GL_BLEND_DST_RGB, GL_BLEND_SRC_ALPHA, GL_BLEND_DST_ALPHA};
+    std::array<GLint, 4> function{};
+    for (std::size_t i = 0; i < functions.size(); ++i)
+        glGetIntegeri_v(functions[i], 0, &function[i]);
+    GLint equation = 0, alpha_equation = 0;
+    glGetIntegeri_v(GL_BLEND_EQUATION_RGB, 0, &equation);
+    glGetIntegeri_v(GL_BLEND_EQUATION_ALPHA, 0, &alpha_equation);
+    glEnablei(GL_BLEND, 0);
+    glBlendFuncSeparatei(0, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+    glBlendEquationSeparatei(0, GL_FUNC_ADD, GL_FUNC_ADD);
+    submit(draw, r, draw.program);
+    glDisablei(GL_BLEND, 0);
+    glBlendFuncSeparatei(0,
+                         static_cast<GLenum>(function[0]),
+                         static_cast<GLenum>(function[1]),
+                         static_cast<GLenum>(function[2]),
+                         static_cast<GLenum>(function[3]));
+    glBlendEquationSeparatei(0, static_cast<GLenum>(equation), static_cast<GLenum>(alpha_equation));
+}
+
+void encode(const Draw& draw, const ResolvedDraw& r, Presentation state) {
     const auto depth = glIsEnabled(GL_DEPTH_TEST);
     const auto blend = glIsEnabled(GL_BLEND);
     const auto cull = glIsEnabled(GL_CULL_FACE);
     GLint saved[4]{};
     glGetIntegerv(GL_VIEWPORT, saved);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, r.target);
-    clear_destination();
+    if (!state.over)
+        clear_destination();
     viewport({draw.width, draw.height});
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_BLEND);
     glDisable(GL_CULL_FACE);
-    submit(draw, r, draw.program);
+    if (state.over)
+        composite_over(draw, r);
+    else
+        submit(draw, r, draw.program);
     if (depth)
         glEnable(GL_DEPTH_TEST);
     if (blend)
@@ -617,6 +644,9 @@ private:
     }
     bool draw_shadow(const ShadowDraw& command) override {
         return Gl::draw_shadow(command);
+    }
+    bool draw_local_shadow(const LocalShadowDraw& command) override {
+        return Gl::draw_local_shadow(command);
     }
     bool draw_static(const StaticBatch& batch) override {
         return Gl::draw_static(batch);
