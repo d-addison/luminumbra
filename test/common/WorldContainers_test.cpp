@@ -273,7 +273,9 @@ TEST_F(WorldContainersTest, TwoPlayersAtOneChestNeitherDoubleNorLoseAnything) {
     const auto stone = Shipped()->FindByContainerId("stone")->type;
     const auto root_type = Shipped()->FindByContainerId("wild_root")->type;
     const auto motion = session->BodyParticipantMotion(SessionBodyKey(2));
-    ASSERT_TRUE(motion.has_value());
+    if (!motion) {
+        FAIL() << "motion is missing";
+    }
     const auto feet = motion->position;
     ASSERT_NE(session->SpawnGroundObject(root_type, feet, 0, 0), 0u);
     ASSERT_TRUE(session->GiveGroundItem(SessionBodyKey(2),

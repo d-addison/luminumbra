@@ -765,7 +765,9 @@ TEST_F(HarvestedItemsTest, AHarvestLaysOneThingOnTheGround) {
         for (const float x : {100.0f, 101.0f, 102.0f})
             if (!at && !luminumbra::foliage::WildTreeInReach(world, clearing, Ground(x, z)))
                 at = Ground(x, z);
-    ASSERT_TRUE(at);
+    if (!at) {
+        FAIL() << "at is missing";
+    }
     ASSERT_EQ(Do(1, Kind::Plant, *at, wheat), Result::Done);
     EXPECT_EQ(Do(1, Kind::Harvest, *at), Result::NotRipe);
     EXPECT_EQ(Lying("garden-greens"), 0u) << "nothing before it is ripe";

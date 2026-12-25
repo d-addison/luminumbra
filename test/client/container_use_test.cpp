@@ -84,7 +84,9 @@ protected:
         ASSERT_TRUE(Wait(10));
         const float y = session->GetWorldSystem()->GetTerrainHeightAt(100.6f, 101.5f);
         const auto at = SessionActionAim({100.6f, y, 101.5f});
-        ASSERT_TRUE(at);
+        if (!at) {
+            FAIL() << "at is missing";
+        }
         chest = session->PlacedContainers()->Place("ruin_chest", *at, 0);
         ASSERT_NE(chest, 0u);
         State().store.slots[2] = {"log", 2};
@@ -165,7 +167,9 @@ TEST_F(ContainerUseTest, TheScreenTakesStoresAndClosesThroughTheSession) {
     ASSERT_TRUE(OpenIt());
     EXPECT_EQ(screen.shown(), chest);
     auto view = DescribeContainer(Hands(), chest);
-    ASSERT_TRUE(view);
+    if (!view) {
+        FAIL() << "view is missing";
+    }
     EXPECT_EQ(view->title, "Chest");
     ASSERT_EQ(view->rows.size(), 8u);
     EXPECT_EQ(view->rows[2].name, "Log");
@@ -179,7 +183,9 @@ TEST_F(ContainerUseTest, TheScreenTakesStoresAndClosesThroughTheSession) {
     EXPECT_EQ(Held(1), "log");
     ASSERT_TRUE(screen.Update(Hands(), nullptr, now));
     view = DescribeContainer(Hands(), chest);
-    ASSERT_TRUE(view);
+    if (!view) {
+        FAIL() << "view is missing";
+    }
     EXPECT_EQ(view->rows[2].count, 1u);
     EXPECT_FALSE(view->rows[2].can_take) << "the hand is full";
     EXPECT_TRUE(view->can_store);
@@ -306,7 +312,10 @@ TEST(StandInItemTest, EveryShippedItemHasAShapeUntilItsModelIsInstalled) {
     for (const auto& [type, name] : Shipped()->Types()) {
         const auto& item = *Shipped()->FindByType(type);
         const auto model = ItemModel(std::nullopt, Shipped().get(), item.type);
-        ASSERT_TRUE(model && model->draws) << item.container_id;
+        if (!model) {
+            FAIL() << item.container_id << " has no model";
+        }
+        ASSERT_NE(model->draws, nullptr) << item.container_id;
         EXPECT_EQ(model->material, item.sound);
         EXPECT_LT(model->position.y, 0.0) << "it stands on the ground";
         for (const auto& draw : model->draws->draws)
@@ -318,7 +327,9 @@ TEST(StandInItemTest, EveryShippedItemHasAShapeUntilItsModelIsInstalled) {
         KitPlacement kit;
         kit.draws = std::make_shared<const Luminumbra::Rendering::StaticDrawSnapshot>();
         const auto installed = ItemModel(kit, Shipped().get(), item.type);
-        ASSERT_TRUE(installed);
+        if (!installed) {
+            FAIL() << "installed is missing";
+        }
         EXPECT_EQ(installed->draws, kit.draws);
     }
     EXPECT_FALSE(ItemModel(std::nullopt, Shipped().get(), 1u));
