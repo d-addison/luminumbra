@@ -76,9 +76,9 @@ TEST(RaceBodies, TheShippedTableGivesEachRaceItsOwnViewAndTheSameBuild) {
 }
 
 // Lowhead's eye sits where the model's eye is: 368 mm ahead of the root standing, 533 crouching and
-// 346 crawling, measured in the model's idle, crouch and crawl clips. Tipping the view adds nothing,
-// so the view's centre line and the action ray part only by the eye's own offset times the sine
-// of the pitch. Red: the table still said 100 standing, with 270 added looking down.
+// 346 crawling, measured in the model's idle, crouch and crawl clips. Tipping the view adds
+// nothing, so the view's centre line and the action ray part only by the eye's own offset times the
+// sine of the pitch. Red: the table still said 100 standing, with 270 added looking down.
 TEST(RaceBodies, LowheadsEyeIsTheModelsEyeInEveryStanceAndPitch) {
     game::RaceBodies table;
     std::vector<std::string> errors;
@@ -103,8 +103,10 @@ TEST(RaceBodies, LowheadsEyeIsTheModelsEyeInEveryStanceAndPitch) {
                                                                   : race.view_forward_mm;
             // Looking straight down is where a pitch curve puts the eye furthest forward.
             const auto furthest = std::max(
-                level, static_cast<std::int32_t>(std::lround(game::ViewForwardMm(race, -90.0f, stance))));
-            EXPECT_GT(race.wall_reach_mm[stance], furthest + kNearPlaneMm) << race.id << " " << stance;
+                level,
+                static_cast<std::int32_t>(std::lround(game::ViewForwardMm(race, -90.0f, stance))));
+            EXPECT_GT(race.wall_reach_mm[stance], furthest + kNearPlaneMm)
+                << race.id << " " << stance;
         }
     // The eye eases between stances, and standing is now closer to crouching than it was.
     EXPECT_LT(lowhead.stance_forward_mm[1] - lowhead.stance_forward_mm[0], 533 - 100);

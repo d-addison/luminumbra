@@ -121,7 +121,8 @@ TEST(CameraClearance, TheSweepHoldsEveryCornerOfTheNearPlaneAtTheWidestView) {
     // 110 degrees vertical on 3440x1440 at 0.1 m: half height 142.8, half width 341.2 mm.
     const double half_height = 0.1 * std::tan(55.0 * 3.14159265358979323846 / 180.0);
     const double half_width = half_height * 3440.0 / 1440.0;
-    const double corner = 1000.0 * std::sqrt(0.01 + half_height * half_height + half_width * half_width);
+    const double corner =
+        1000.0 * std::sqrt(0.01 + half_height * half_height + half_width * half_width);
     EXPECT_GE(static_cast<double>(CameraClearanceRadiusMm()), corner);
     EXPECT_LE(static_cast<double>(CameraClearanceRadiusMm()), corner + 1.0);
     EXPECT_EQ(CameraClearanceRadiusMm(), 384);
