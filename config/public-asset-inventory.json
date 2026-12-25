@@ -1611,10 +1611,10 @@
       "source": "Luminumbra test fixtures"
     },
     {
-      "bytes": 1376,
+      "bytes": 1418,
       "license": "MIT",
       "path": "test/fixtures/world_content/make_moving_model.py",
-      "sha256": "80d7e54d11570f41d837ee6e10eb91e2d90bbb809644e88d5f53b6cdb0c2547c",
+      "sha256": "41658098273dc944177f7fa1d2cec23d67a01dbd12eb8002ab07a15391939c54",
       "source": "Luminumbra test fixtures"
     },
     {
