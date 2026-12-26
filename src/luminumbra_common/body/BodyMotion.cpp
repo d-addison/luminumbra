@@ -394,6 +394,106 @@ std::uint64_t TargetDigest(const SweepTarget& target) {
     return hash;
 }
 
+namespace {
+
+constexpr int kTurnProofSteps = 5;
+
+// How much of `turn` (yaw units) the body can turn on the spot at `pos`.
+// One cast of the pure rotation shortens it at the first contact the rotation
+// closes on. The end pose is then proved free: a rotation about a body that
+// is long (a crawling one) swings a far end into a wall that the closest pair
+// at the start does not show, so a pose that is worse than the start pose, or
+// that overlaps, halves the turn, at most kTurnProofSteps times, down to none.
+SweepFault GrantTurn(const SweepShapeSet& shapes,
+                     std::span<const SweepCandidate> view,
+                     const Vec3i& pos,
+                     std::int64_t yaw,
+                     std::int64_t turn,
+                     std::uint32_t window,
+                     WorkBudget& budget,
+                     std::int64_t& granted) {
+    granted = 0;
+    SweepMotion motion;
+    motion.start = {ToArray(pos), static_cast<std::int32_t>(WrapYaw(yaw))};
+    motion.delta_yaw = static_cast<std::int32_t>(turn);
+    motion.window_begin = window;
+    motion.window_end = kToiOne;
+    CastResult cast;
+    if (const auto f = RelativeCast(shapes, motion, view, budget, cast); f != SweepFault::None)
+        return f;
+    std::int64_t candidate = cast.hit() ? AtFraction(turn, cast.hits.front().toi) : turn;
+    if (candidate == 0)
+        return SweepFault::None;
+    const auto separation = [&](std::int64_t at, SweepFault& f) {
+        if (!WorkBudget::take(budget.casts, kSweepCastBudget)) {
+            f = SweepFault::CastBudget;
+            return std::int64_t{0};
+        }
+        const SweepPose pose{ToArray(pos), static_cast<std::int32_t>(WrapYaw(at))};
+        return Separation(shapes, pose, view, kToiOne, f);
+    };
+    SweepFault f = SweepFault::None;
+    const std::int64_t now = separation(yaw, f);
+    if (f != SweepFault::None)
+        return f;
+    const std::int64_t floor = std::min<std::int64_t>(now, 0);
+    for (int step = 0; step < kTurnProofSteps && candidate != 0; ++step) {
+        const std::int64_t after = separation(yaw + candidate, f);
+        if (f != SweepFault::None)
+            return f;
+        if (after >= floor) {
+            granted = candidate;
+            return SweepFault::None;
+        }
+        candidate /= 2;
+    }
+    return SweepFault::None;
+}
+
+// The turn the sweep already applied (`turn` from `base`) is proved at the
+// pose the body ends in: a rotation about a long body swings a far end into a
+// wall that a closest pair does not show, and a cast that found no contact
+// along the way has not proved the end pose. The turn is granted whole when
+// the end pose is no worse than the pose without it (or free), else halved at
+// most kTurnProofSteps times, down to none.
+SweepFault ProveTurn(const SweepShapeSet& shapes,
+                     std::span<const SweepCandidate> view,
+                     const Vec3i& pos,
+                     std::int64_t base,
+                     std::int64_t turn,
+                     WorkBudget& budget,
+                     std::int64_t& granted) {
+    granted = turn;
+    SweepFault f = SweepFault::None;
+    const auto separation = [&](std::int64_t at) {
+        if (!WorkBudget::take(budget.casts, kSweepCastBudget)) {
+            f = SweepFault::CastBudget;
+            return std::int64_t{0};
+        }
+        const SweepPose pose{ToArray(pos), static_cast<std::int32_t>(WrapYaw(at))};
+        return Separation(shapes, pose, view, kToiOne, f);
+    };
+    const std::int64_t now = separation(base);
+    if (f != SweepFault::None)
+        return f;
+    const std::int64_t floor = std::min<std::int64_t>(now, 0);
+    std::int64_t candidate = turn;
+    for (int step = 0; step < kTurnProofSteps && candidate != 0; ++step) {
+        const std::int64_t after = separation(base + candidate);
+        if (f != SweepFault::None)
+            return f;
+        if (after >= floor) {
+            granted = candidate;
+            return SweepFault::None;
+        }
+        candidate /= 2;
+    }
+    granted = 0;
+    return SweepFault::None;
+}
+
+} // namespace
+
 SweepFault IntegrateAndConstrain(BodyState& state,
                                  const SweepShapeSet& shapes,
                                  const MotionRequest& request,
@@ -483,6 +583,7 @@ SweepFault IntegrateAndConstrain(BodyState& state,
     std::int64_t yaw = state.yaw;
     std::int64_t yaw_left = static_cast<std::int64_t>(request.delta_yaw) + carry_yaw;
     std::uint32_t window = 0;
+    std::int64_t turn_left = 0; // turn a contact kept out of the passes
     std::array<Vec3i, kSweepPassBudget> normals{};
     std::array<SweepTarget, kSweepPassBudget> touched{};
     std::size_t clips = 0;
@@ -543,8 +644,12 @@ SweepFault IntegrateAndConstrain(BodyState& state,
                             AtFraction(remaining.z, hit->toi)};
         pos = pos + advance;
         remaining = remaining - advance;
-        yaw += AtFraction(yaw_left, hit->toi);
-        // A turn cannot be clipped: the rest of it is dropped at the first contact.
+        const std::int64_t turned = AtFraction(yaw_left, hit->toi);
+        yaw += turned;
+        // A turn is not part of the translation's clip: what is left of it
+        // waits until the body has stopped moving, and is then granted as far
+        // as the pose it ends in is free (see GrantTurn).
+        turn_left += yaw_left - turned;
         yaw_left = 0;
         window += static_cast<std::uint32_t>(AtFraction(kToiOne - window, hit->toi));
 
@@ -772,6 +877,35 @@ SweepFault IntegrateAndConstrain(BodyState& state,
                                state.support.contact_age_ticks + 1U, 0xffffU))
                          : 0;
             }
+        }
+    }
+
+    // The controller's own turn that the passes applied is proved at the pose
+    // the body ends in. A turn that a platform carries is not the body's to
+    // refuse.
+    if (fault == SweepFault::None && carry_yaw == 0 && yaw != state.yaw) {
+        std::int64_t granted = 0;
+        if (const auto f =
+                ProveTurn(shapes, view, pos, state.yaw, yaw - state.yaw, budget, granted);
+            f != SweepFault::None) {
+            fault = f;
+        } else {
+            if (granted != yaw - state.yaw)
+                turn_left = 0; // a turn that was cut back does not go on
+            yaw = state.yaw + granted;
+        }
+    }
+
+    // A turn a contact interrupted: the body turns on the spot as far as the
+    // pose it ends in is free. It never turns into a solid, and a turn away
+    // from a wall is not held back by the wall.
+    if (fault == SweepFault::None && turn_left != 0) {
+        std::int64_t granted = 0;
+        if (const auto f = GrantTurn(shapes, view, pos, yaw, turn_left, window, budget, granted);
+            f != SweepFault::None) {
+            fault = f;
+        } else {
+            yaw += granted;
         }
     }
 

@@ -464,8 +464,19 @@ skips such a normal so the slide is not zeroed. A facet that leans against the
 travel by at least 90 degrees minus the approach angle stops the body, as it
 stops a straight-line walker.
 
-Known and not changed here: a turn is dropped at the first contact of the
-tick, so a body pressed into a wall does not turn until it leaves it.
+A contact no longer drops the turn (#3003). The sweep still turns only the
+part of the turn that came before the first contact, but it keeps the rest and,
+after the translation has ended, asks for it in a separate step. That step casts
+the pure rotation through the world and the peers' end paths, stops at the
+first closing contact, and then checks the end yaw with `Separation` against
+the pose the body already holds. It tries the whole remainder and then four halvings of it:
+the first yaw that does not close the gap (the body may already
+be touching, but may not get deeper) is granted, else none. It is integer math
+on the same inputs, so every host, guest and prediction agrees; it spends the
+body's cast budget and faults like any other cast. A body turning on the spot
+against a wall, in a corner, crouched or crawling therefore turns; a long
+crawling body whose end would swing into the wall turns only as far as it fits
+and finishes the turn once it has walked away.
 
 ### Isolated traversal fixture
 
