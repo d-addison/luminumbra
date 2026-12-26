@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <filesystem>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -99,6 +100,47 @@ TEST(CreatureSpeciesRegistry, HealthIsAWholeNumberOfDamagePoints) {
         EXPECT_FALSE(reg.AddFromJsonText(json, err)) << wrong;
     }
     EXPECT_EQ(points("wrong"), 0u);
+}
+
+TEST(CreatureSpeciesRegistry, OnlyTheHuntersAttackPeople) {
+    CreatureSpeciesRegistry reg;
+    std::vector<std::string> errors;
+    reg.LoadFromDirectory(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "data" / "common" /
+                              "creatures" / "species",
+                          errors);
+    ASSERT_TRUE(errors.empty()) << errors.front();
+    std::set<std::string> hunters;
+    for (const auto& species : reg.all()) {
+        if (!species.attack)
+            continue;
+        hunters.insert(species.id);
+        EXPECT_GE(species.attack->warn_ticks, 45u) << species.id << " warns for too short a time";
+        EXPECT_GE(species.attack->windup_ticks, 10u) << species.id;
+    }
+    EXPECT_EQ(hunters,
+              (std::set<std::string>{"gloomstalker", "mire_lurker", "ridgeback_stalker"}));
+}
+
+TEST(CreatureSpeciesRegistry, AnAttackWithAWrongValueIsRefused) {
+    CreatureSpeciesRegistry reg;
+    std::string err;
+    ASSERT_TRUE(reg.AddFromJsonText(R"({"id":"biter","attack":{}})", err)) << err;
+    const auto refused = [&](const std::string& attack) {
+        err.clear();
+        return reg.AddFromJsonText(R"({"id":"wrong","attack":)" + attack + "}", err)
+                   ? std::string("accepted")
+                   : err;
+    };
+    const auto names = [&](const std::string& attack, const char* problem) {
+        const auto error = refused(attack);
+        EXPECT_NE(error.find(problem), std::string::npos) << attack << ": " << error;
+    };
+    names("7", "attack must be an object");
+    names(R"({"warn_tick":60})", "attack has unknown key 'warn_tick'");
+    names(R"({"warn_ticks":0})", "attack.warn_ticks must be a whole number");
+    names(R"({"warn_ticks":60.5})", "attack.warn_ticks must be a whole number");
+    names(R"({"strike_region":"claw"})", "attack.strike_region must be");
+    names(R"({"notice_mm":2000,"reach_mm":2000})", "reach_mm must be less than notice_mm");
 }
 
 TEST(CreatureSpeciesRegistry, RejectsSpeciesWithoutId) {

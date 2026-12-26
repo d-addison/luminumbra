@@ -4,9 +4,11 @@
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -170,6 +172,19 @@ TEST_F(SoundscapeTest, FixedSeedReplaysTimingSitesAndEventsAcrossFrameSizes) {
     EXPECT_EQ(frames, full);
     SoundscapeState other;
     EXPECT_NE(model.Advance(other, 101, 600, {-17, 43, .3f}, biomes, Forest), full);
+}
+
+TEST_F(SoundscapeTest, ASilencedEventIsLeftOutAndTheOthersStay) {
+    SoundscapeState state;
+    const auto full = model.Advance(state, 100, 600, {-17, 43, .3f}, biomes, Forest);
+    SoundscapeState quiet;
+    quiet.silenced = {"fox"};
+    const auto rest = model.Advance(quiet, 100, 600, {-17, 43, .3f}, biomes, Forest);
+    std::vector<AmbientShot> expected;
+    std::ranges::copy_if(
+        full, std::back_inserter(expected), [](const auto& shot) { return shot.event != "fox"; });
+    ASSERT_LT(expected.size(), full.size());
+    EXPECT_EQ(rest, expected);
 }
 
 TEST_F(SoundscapeTest, ZeroWindowAllowsRepeatedWeightedDraws) {

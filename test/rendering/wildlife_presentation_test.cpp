@@ -682,6 +682,52 @@ TEST_F(WildlifePresentation, AnAnimalSoundsLikeDrinkingOnlyAtTheWater) {
     EXPECT_EQ(doing(), Doing::Drinking);
 }
 
+TEST_F(WildlifePresentation, AnAnimalThatWarnsCrouchesTurnsToThePersonAndSoundsLikeIt) {
+    using Doing = Luminumbra::Client::Audio::AnimalDoing;
+    using Stage = C::CreatureThreatStage;
+    const auto entity = AddDressed();
+    Walk(entity, Vec2(0.0f), 30);
+    const auto height = [&] {
+        return registry.get<C::SkinnedMeshComponent>(entity).drawOffset[1][1];
+    };
+    const auto& motion = registry.get<WildlifeMotion>(entity);
+    const float stands = height();
+    registry.emplace<C::CreatureThreatComponent>(entity).aim_x_mm = 5000;
+    Walk(entity, Vec2(0.0f), 120);
+    EXPECT_GT(motion.threat, 0.4f);
+    EXPECT_LT(height(), stands * 0.95f);
+    // To +x, where the person is.
+    const auto& offset = registry.get<C::SkinnedMeshComponent>(entity).drawOffset;
+    const Vec3 forward = glm::normalize(Vec3(offset[2]));
+    EXPECT_GT(std::abs(forward.x), 0.95f);
+    const float warns = motion.threat;
+    registry.get<C::CreatureThreatComponent>(entity).stage = Stage::WindUp;
+    Walk(entity, Vec2(0.0f), 60);
+    EXPECT_GE(motion.threat, warns);
+    registry.remove<C::CreatureThreatComponent>(entity);
+    Walk(entity, Vec2(0.0f), 120);
+    EXPECT_EQ(motion.threat, 0.0f);
+    EXPECT_NEAR(height(), stands, 1e-4f);
+
+    const TableRoot root(TableText());
+    WildlifeLibrary shown;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(LoadWildlife(root.Path(), species, shown, errors));
+    const auto hunter = AddCreature();
+    registry.get<C::CreatureComponent>(hunter).species_id =
+        species.FindByName("tide_grazer")->species_id();
+    registry.get<C::TransformComponent>(hunter).position = Vec3(400.0f, 0.0f, 400.0f);
+    const auto doing = [&] {
+        const auto heard = AnimalsHeard(registry, species, shown, Vec3(400.0f, 0.0f, 400.0f));
+        return heard.size() == 1 ? heard[0].doing : Doing::Sleeping;
+    };
+    EXPECT_EQ(doing(), Doing::Quiet);
+    auto& threat = registry.emplace<C::CreatureThreatComponent>(hunter);
+    EXPECT_EQ(doing(), Doing::Threatening);
+    threat.stage = Stage::Leave;
+    EXPECT_NE(doing(), Doing::Threatening);
+}
+
 TEST(WildlifeFootfalls, NameTheSoundAndDropTheDistant) {
     const WildlifeFoot hoof{.sound = "creature_grovestrider_footstep", .events = {0.0f}};
     const WildlifeFoot paw{.sound = std::string(kSurfaceSound), .events = {0.0f}};

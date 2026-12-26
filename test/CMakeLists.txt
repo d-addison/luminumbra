@@ -4178,6 +4178,13 @@ target_compile_definitions(body_health_test PRIVATE
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 luminumbra_configure_first_party_target(body_health_test)
 
+add_executable(hunter_attacks_test common/HunterAttacks_test.cpp)
+target_include_directories(hunter_attacks_test PRIVATE ../src ../src/luminumbra_common ../include)
+target_link_libraries(hunter_attacks_test PRIVATE gtest_main luminumbra_common)
+target_compile_definitions(hunter_attacks_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+luminumbra_configure_first_party_target(hunter_attacks_test)
+
 add_executable(living_danger_test common/LivingDanger_test.cpp)
 target_include_directories(living_danger_test PRIVATE ../src ../src/luminumbra_common ../include)
 target_link_libraries(living_danger_test PRIVATE gtest_main luminumbra_common)
@@ -4629,6 +4636,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     hearths_test
     body_needs_test
     body_health_test
+    hunter_attacks_test
     hearth_use_test
     container_use_test
     hearth_look_test
