@@ -1,8 +1,10 @@
 # Hunters that attack players
 
-The gloomstalker, the mire lurker and the ridgeback stalker can attack a player who comes too close or is hurt. They do not track players across the map, and a warning always comes first. What a hit does is described in [Damage, injury and death](damage-and-death.md). Status: design, not built.
+The gloomstalker, the mire lurker and the ridgeback stalker can attack a player who comes too close or is hurt. They do not track players across the map, and a warning always comes first. What a hit does is described in [Damage, injury and death](damage-and-death.md). The rules are in `HunterAttacks` (`src/luminumbra_common/world/HunterAttacks.h`).
 
-All times are ticks at 30 per second. All numbers below belong in an optional `attack` block of the species file. A species without the block never attacks a player.
+All times are ticks at 30 per second. The numbers of a species are in an optional `attack` block of the species file. A species without the block never attacks a player. What holds for all species is in `HunterTuning`.
+
+Whoever creates a world can turn this off with "Hunters attack players", next to "Players can hurt each other". It is on by default and is saved with the world. When it is off, hunters ignore players completely and give no warnings.
 
 ## The course of an attack
 
@@ -19,6 +21,8 @@ No strike can happen without a complete Warn stage against that same player and 
 
 **Notice.** Only an awake, grown, unhurt hunter in full simulation notices a player, within its notice range, with at most 3 m of height between them and no solid object in the way. Crouching halves the range and lying down quarters it. A sleeping hunter notices nobody.
 
+**Never noticed.** Hunters ignore a player who is down, has not entered the world yet, has lost the connection while the body stays, or watches through the free camera. An attack in progress ends when the player goes down or leaves, starts watching, or loses the connection.
+
 **Decision.** After the minimum warning the hunter adds up points each tick. It attacks at 1000.
 
 | Reason | Points |
@@ -33,12 +37,13 @@ Hunger only shifts the distance: a fed hunter attacks too when a player comes ve
 
 **Strike.** The strike goes in the direction fixed at the start of Wind up. It lands if the player is then in reach, within 45° of that direction, at most 1.2 m higher or lower, and nothing solid is between them. Stepping aside or back avoids it. A strike that lands calls `GameSession::StrikeAvatar` once, between the creature brains and the body step of the same tick. It always hits the body region, never the head or legs. A parry doubles the Recover stage.
 
-**Several hunters.** At most two hunters are occupied with one player, and only one of them may close in or strike. The other keeps warning. That one player is struck at most once in 45 ticks, whoever strikes. If two hunters could begin in the same tick, the one with more points does, then the one with the lower identity.
+**Several hunters.** At most two hunters are occupied with one player, and only one of them may close in or strike. The recovery after a strike counts as part of the attack. The other keeps warning. That one player is struck at most once in 45 ticks, whoever strikes. If two hunters could begin in the same tick, the one with more points does, then the one with the lower identity.
 
 ## Breaking off
 
-- **Hurt.** Any hit makes it flee for 10 s, the existing rule for animals. It then leaves the player alone for its calm time. Below half its health it does not attack until it has healed.
-- **Escape.** It gives up when the player is farther away than the chase distance, or the chase time is over.
+- **Hurt.** Any hit that does damage makes it flee for 10 s, the existing rule for animals. It then leaves the player alone for its calm time. A hit without damage changes nothing. Below `min_health_ppm`, half its health for all three species, it does not attack until it has healed.
+- **Escape.** It gives up when the player is farther away than the chase distance, or the chase time is over. `chase_ticks` counts from the first step towards the player until the hunter leaves, with all strikes in between.
+- **Out of reach.** It looks one step ahead and does not enter water deeper than 0.5 m or climb a step higher than 0.7 m. If it moves less than 0.5 m in 45 ticks, it leaves. This covers water, cliffs, walls and a player who stands on something.
 - **Death of the player.** It leaves at once. It does not eat the player or the dropped gear.
 - **Fire.** A hearth that gives heat keeps hunters 10 m away. They do not warn, close in or strike if they or the player are within that distance. A strike already winding up is broken off. A fire that is out protects nobody.
 - **After returning.** A player in the 10 safe seconds is ignored, and a hunter within 16 m walks away. This holds beside a cold fire too. When the time ends, or the player ends it early by striking, a hunter must still give a complete warning.
@@ -76,12 +81,14 @@ A hunter runs at about 4.5 m/s. A player walks at 3.6 m/s and sprints at 6 m/s, 
 - It is saved as an optional creature record, `Threat`, like `Wound`. Saves without it load unchanged. If the target is gone after loading, the hunter leaves.
 - The time since a player was last struck comes from the records of the hunters, so the player needs no new field.
 - Decisions use whole numbers, the body states of the previous step and hearths from the session, in order of creature identity. Nothing is random and nothing depends on the camera or on a client.
-- A hunter that leaves full simulation goes to Leave. Distant hunters never attack.
-- The feature changes the simulation of every world with hunters, so it belongs to a rules revision, and the identity of the species data changes.
+- A hunter that leaves full simulation goes to Leave. Distant hunters never attack. The record holds the last tick in which the hunter was seen, so a gap of any kind ends the attack and never leads to a strike.
+- The world switch and the players in the free camera are saved in the session component `game.hunter_attacks`. It is empty in a world with the defaults.
+- The cost follows the awake hunters near players. `HunterAttacks::considered()` counts them, and a test holds it at zero for 300 hunters that are too far away.
+- The feature changes the simulation of every world with hunters, so it belongs to the rules revision of the damage rules, and the identity of the species data changes.
 
 ## What the player sees and hears
 
-The engine plays only idle and walk for animals. Until the models have more, the client shows the stage with the joints it already moves: the head goes down in Warn, the body goes down in Wind up, and the body jerks forward on the strike.
+The engine plays only idle and walk for animals. Until the models have more, the client shows the stage with the joints it already moves. The hunter faces the player, its head goes down and its body gets lower, most of all in Wind up.
 
 | Needed from the models | Length | Requirement |
 | --- | --- | --- |
@@ -92,14 +99,13 @@ The engine plays only idle and walk for animals. Until the models have more, the
 | Hurt | about 10 ticks | can start from every other clip |
 | Run | loop | for closing in and fleeing at 4.5 m/s |
 
-The engine must be able to select a clip by stage and start it at the stage's tick. Sounds need a growl for Warn, a snarl for Wind up and a hit or snap for the strike, for each species, placed at the animal. Until they exist, Warn uses the species' existing call. That call is also heard at random in the surroundings, so it is not a sufficient warning in the long run.
+The engine must then select a clip by stage and start it at the stage's tick. The stage is in `CreatureThreatComponent`.
 
-## Checks
+Until there are real growls, a warning hunter gives the call of its species, `creature_<species>_call`, at once and at full strength. The surroundings also play that call at random. They leave it out while a hunter of that species warns, so that the warning is not taken for background.
 
-1. Each species: no strike before a complete warning and wind up, from any approach speed.
-2. Healthy, injured, hungry and accompanied players give the distances in the table.
-3. Stepping aside, sprinting, guarding and parrying each have their effect.
-4. A hit, distance, time, a burning fire, death and the safe seconds each end an attack. A cold fire does not.
-5. Three hunters around one player: two occupied, one striking, never more than one strike in 45 ticks.
-6. Two worlds with the same input agree in every tick. Saving and loading in every stage continues identically.
-7. An old save, and a world without hunters, keep their bytes.
+| Needed sound, for each of the three species | Length | Requirement |
+| --- | --- | --- |
+| Growl for Warn | loop or 1 to 2 s with variants | used for nothing else, heard and located at 16 m |
+| Snarl for Wind up | at most 0.5 s | clearly different from the growl, starts at once |
+| Strike | at most 0.3 s | one for a hit and one for a miss |
+| Giving up | about 1 s | tells the player that the danger is over |

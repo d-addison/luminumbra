@@ -25,7 +25,7 @@ Health comes from an optional `health` number in the species file, scaled by the
 
 Thrown items test the path of each tick against the same animal volumes that a swing uses.
 
-The three hunters (`gloomstalker`, `mire_lurker`, `ridgeback_stalker`) may also attack players. This work supplies the strike: an animal that hits an avatar body goes through `BodyEffects::Evaluate` like any other contact, so guard, protection, region and reaction count. When a hunter decides to attack belongs to the creature brains and is built separately.
+The three hunters (`gloomstalker`, `mire_lurker`, `ridgeback_stalker`) may also attack players. This work supplies the strike: an animal that hits an avatar body goes through `BodyEffects::Evaluate` like any other contact, so guard, protection, region and reaction count. When a hunter attacks is described in [Hunters that attack players](hunter-attacks.md).
 
 ## Players
 
@@ -71,6 +71,7 @@ Each is one named constant or world rule.
 | Rule | Default |
 | --- | --- |
 | Players hurt each other | on; whoever creates the world can turn it off, and it is saved (`health.players_hurt`) |
+| Hunters attack players | on; whoever creates the world can turn it off, and it is saved (`hunters.attack_players`) |
 | Thrown items hurt animals | on |
 | Animals attack players | the three hunters can |
 | Return place | beside the last campfire the player rested at, else the start place |
