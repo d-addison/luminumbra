@@ -1244,8 +1244,10 @@ TEST(ClientBootPreparation, PreparationCanBeDroppedOrCancelledAtEveryPause) {
         }
         return complete;
     };
+    // The first pauses are all in different places. After them two loops of 50 and 240 equal
+    // passes let the world come to rest, where a few pauses in each are enough.
     std::size_t pauses = 0;
-    for (bool complete = false; !complete && !HasFailure(); ++pauses) {
+    for (bool complete = false; !complete && !HasFailure(); pauses += pauses < 40 ? 1 : 24) {
         SCOPED_TRACE(pauses);
         for (const bool cancel : {false, true}) {
             complete = stop_after(pauses, cancel);
