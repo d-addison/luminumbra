@@ -2874,8 +2874,8 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             "diligent-rhi": "3e95e478549b608579ad0ada53b38d7eebe12eeff24a145d84201e7e54897d0a",
             "linux-result": "54406ca920e7abcac46da370da16433f9ae942b2f14bacad5c906058871ed632",
             "lint": "1c3f16ca83af19751ae8361feefabf8d1dd33650744f4d16e70c7cbade291a29",
-            # Runs in the pinned image and follows the base-loaded native route (8 shards).
-            "tidy-shard": "4dbf70180ef874b87e926c77be50da9ab08e91e18d07dfdd0432b6bc4cfa2d16",
+            # Runs in the pinned image and follows the base-loaded native route (11 shards).
+            "tidy-shard": "dbd881fb8ffedff2a58b428337a1c74d7f0b541dac067cd337f7bcfbc1f36ebf",
             "tidy": "7dd58d7be29debd66dcc051f71544fed6155e3b97ac7b6d14653484997f9a19b",
             # Includes literal array and public API checks against the integration base.
             "public-tree": "b56a315fa3d687f405f884e41d6f86206729e13fe044608981233d89afa149f7",

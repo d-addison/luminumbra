@@ -157,6 +157,7 @@ PYTHON_TESTS = (
     "tools/ci/test_check_pinned_source_links.py",
     "tools/ci/test_check_range_for_temporaries.py",
     "tools/ci/test_check_json_string_view_compare.py",
+    "tools/ci/test_replaced_allocation_family.py",
     "tools/ci/test_check_relative_includes.py",
     "tools/ci/test_check_python_floor.py",
     "tools/ci/test_wmain_municode.py",

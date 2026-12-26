@@ -1218,7 +1218,7 @@ jobs:
             --job-started-epoch "$CI_JOB_STARTED_EPOCH" --summary-file "$GITHUB_STEP_SUMMARY"
 
   tidy-shard:
-    name: Static analysis / clang-tidy shard ${{ matrix.shard }}/8
+    name: Static analysis / clang-tidy shard ${{ matrix.shard }}/11
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.needs_native != 'false' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
     runs-on: ubuntu-24.04
@@ -1232,7 +1232,7 @@ jobs:
       fail-fast: false
       max-parallel: 4
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     defaults:
       run:
         shell: python3 -I -B tools/ci/image/runner.py run {0}
@@ -1272,19 +1272,19 @@ jobs:
         if: github.event_name == 'pull_request'
         with:
           path: .tidy-cache
-          key: tidy-cache-${{ runner.os }}-shard${{ matrix.shard }}of8-${{ github.sha }}
-          restore-keys: tidy-cache-${{ runner.os }}-shard${{ matrix.shard }}of8-
+          key: tidy-cache-${{ runner.os }}-shard${{ matrix.shard }}of11-${{ github.sha }}
+          restore-keys: tidy-cache-${{ runner.os }}-shard${{ matrix.shard }}of11-
       - name: Run blocking clang-tidy gate
         env:
           TIDY_CACHE_MODE: ${{ github.event_name == 'pull_request' && 'readwrite' || 'writeonly' }}
-        run: scripts/tidy.sh --build-dir build/tidy --jobs 4 --shard ${{ matrix.shard }}/8 --cache-dir .tidy-cache --cache-mode "$TIDY_CACHE_MODE"
+        run: scripts/tidy.sh --build-dir build/tidy --jobs 4 --shard ${{ matrix.shard }}/11 --cache-dir .tidy-cache --cache-mode "$TIDY_CACHE_MODE"
       - name: Save clang-tidy result cache
         if: ${{ !cancelled() && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devel') && steps.tidy-cache.outputs.cache-hit != 'true' }}
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .tidy-cache
-          key: tidy-cache-${{ runner.os }}-shard${{ matrix.shard }}of8-${{ github.sha }}
+          key: tidy-cache-${{ runner.os }}-shard${{ matrix.shard }}of11-${{ github.sha }}
 
   tidy:
     # Report the required result on uncancelled ready runs, including routed skips.

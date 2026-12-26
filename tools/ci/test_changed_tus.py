@@ -3411,11 +3411,20 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         self.assertEqual(self.ci_log.count("compile 2/3 finished"), 1)
         self.assertIn("budget_exceeded", self.ci_log)
 
+    def test_ci_scans_use_the_runner_cpus_while_replay_keeps_its_jobs(self):
+        for cpus, jobs, expected in ((8, 2, 4), (3, 2, 3), (1, 2, 2), (None, 1, 1)):
+            with self.subTest(cpus=cpus, jobs=jobs), \
+                    patch.object(tus.os, "cpu_count", return_value=cpus):
+                self.run_ci(jobs=jobs)
+                self.assertRegex(self.ci_log, rf"scan-gcc: \d+ units, {expected} jobs")
+
     def test_ci_over_budget_scan_ends_with_named_result_and_unfinished_scans(self):
         clang = self.budget_databases()
         clock = self.fake_clock()
         slow = self.slow_execute(clock, lambda command: "-M" in command, 30)
-        with patch.object(tus, "execute", side_effect=slow):
+        # One CPU keeps the scans serial, so the unit left unfinished is deterministic.
+        with patch.object(tus, "execute", side_effect=slow), \
+                patch.object(tus.os, "cpu_count", return_value=1):
             code = self.run_ci(clang_build_dir=clang, jobs=1, time_budget_seconds=100)
         self.assertEqual(code, 3)
         report = self.ci_evidence()

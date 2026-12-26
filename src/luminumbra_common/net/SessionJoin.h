@@ -28,6 +28,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace Luminumbra::Net {
@@ -126,6 +127,58 @@ struct SessionJoinStatus {
         return std::chrono::nanoseconds::zero();
     return std::clamp(cost, std::chrono::nanoseconds::zero(), kLongest);
 }
+
+enum class SessionJoinPhase {
+    Requesting,
+    Transferring,
+    Restoring,
+    CatchingUp,
+    Active,
+    // Tells the host. Keep polling until Failed, or the host may only see a lost player.
+    Leaving,
+    Failed,
+};
+
+// How long a joining player goes on without progress. A lost link always gets a whole window
+// for its retry, even after a load that showed no progress for longer than the window. It gets
+// only one until progress shows again, so that a host that is gone ends the attempt.
+class SessionJoinPatience {
+public:
+    using Time = std::chrono::steady_clock::time_point;
+
+    constexpr SessionJoinPatience(Time now, std::chrono::steady_clock::duration window)
+        : m_since(now)
+        , m_window(window) {}
+    constexpr void Progress(Time now) {
+        m_since = now;
+        m_retried = false;
+    }
+    constexpr void Lost(Time now) {
+        if (std::exchange(m_retried, true))
+            return;
+        m_since = now;
+        // The retry loads from the start again, and that counts once more.
+        m_furthest = {};
+    }
+    // Loading verifies no hash, so a later phase or more of the checkpoint counts instead. Only
+    // what goes further than before counts, so that a load cannot hold the attempt for ever.
+    constexpr void Loading(Time now, SessionJoinPhase phase, std::size_t staged) {
+        const std::pair reached{phase, staged};
+        if (reached <= m_furthest)
+            return;
+        m_furthest = reached;
+        m_since = now;
+    }
+    [[nodiscard]] constexpr bool Expired(Time now) const {
+        return now - m_since >= m_window;
+    }
+
+private:
+    Time m_since;
+    std::chrono::steady_clock::duration m_window;
+    bool m_retried = false;
+    std::pair<SessionJoinPhase, std::size_t> m_furthest{};
+};
 
 // Per fixed tick: Poll, BeginTick, apply the record and step the world, EndTick.
 class SessionJoinHost {
@@ -296,17 +349,6 @@ struct SessionJoinClientConfig {
     std::uint64_t stall_polls = 900;
     // As in SessionJoinLimits.
     bool allow_public_plaintext = false;
-};
-
-enum class SessionJoinPhase {
-    Requesting,
-    Transferring,
-    Restoring,
-    CatchingUp,
-    Active,
-    // Tells the host. Keep polling until Failed, or the host may only see a lost player.
-    Leaving,
-    Failed,
 };
 
 class SessionJoinClient {

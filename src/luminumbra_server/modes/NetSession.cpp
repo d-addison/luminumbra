@@ -24,8 +24,13 @@ namespace {
 constexpr auto kTick = std::chrono::nanoseconds(1'000'000'000 / 30);
 // Checked before anything of a new connection is buffered.
 constexpr std::size_t kFirstFrameLimit = Net::kMaxSessionJoinRequestBytes;
-// Without a verified tick or an active avatar for this long, a joining process gives up.
+// Without a verified tick, an active avatar or a load that gets further for this long, a joining
+// process gives up.
 constexpr auto kJoinPatience = std::chrono::seconds(180);
+constexpr auto kJoinPollWait = std::chrono::milliseconds(5);
+// How long a joining player waits for a host that says nothing. A host is silent while one
+// of its ticks runs and while it encodes a checkpoint.
+constexpr auto kHostSilence = std::chrono::seconds(30);
 
 using Trace = std::map<std::uint64_t, std::uint64_t>;
 
@@ -193,13 +198,16 @@ int RunSessionJoin(const ServerCliOptions& options) {
         return 1;
     }
     Trace trace;
-    auto changed = Clock::now();
+    Net::SessionJoinPatience patience(Clock::now(), kJoinPatience);
     guest.on_hash = [&](std::uint64_t tick, std::uint64_t hash) {
         trace[tick] = hash;
-        changed = Clock::now();
+        patience.Progress(Clock::now());
     };
     Net::SessionJoinClientConfig config;
     config.allow_public_plaintext = options.allow_public_plaintext;
+    // The client counts this limit in Poll calls, and this loop polls far more often than
+    // once a tick.
+    config.stall_polls = kHostSilence / kJoinPollWait;
 
     std::shared_ptr<Net::TcpTransport> link;
     auto epochs = nlohmann::json::array();
@@ -210,7 +218,7 @@ int RunSessionJoin(const ServerCliOptions& options) {
     auto phase = Net::SessionJoinPhase::Failed;
     bool leaving = false;
     bool finished = false;
-    while (!finished && Clock::now() - changed < kJoinPatience) {
+    while (!finished && !patience.Expired(Clock::now())) {
         if (!link) {
             link = std::make_shared<Net::TcpTransport>();
             // The host may still be busy starting.
@@ -225,10 +233,12 @@ int RunSessionJoin(const ServerCliOptions& options) {
             }
         }
         guest.Poll();
+        if (guest.phase() <= Net::SessionJoinPhase::CatchingUp)
+            patience.Loading(Clock::now(), guest.phase(), guest.staged_bytes());
         if (guest.phase() != phase) {
             phase = guest.phase();
             if (phase == Net::SessionJoinPhase::Active) {
-                changed = Clock::now();
+                patience.Progress(Clock::now());
                 active_since = guest.completed_tick();
                 epochs.push_back(guest.epoch());
                 LUMINUMBRA_CORE_INFO("session join: player {} is active at tick {}, epoch {}",
@@ -244,6 +254,7 @@ int RunSessionJoin(const ServerCliOptions& options) {
                        guest.refusal() == Net::SessionJoinRefusal::Timeout || guest.forgotten()) {
                 LUMINUMBRA_CORE_WARN("session join: link lost ({}), trying again",
                                      Net::DescribeSessionJoinRefusal(guest.refusal()));
+                patience.Lost(Clock::now());
                 link.reset(); // lost: return with the same player, or join anew when forgotten
             } else {
                 LUMINUMBRA_CORE_ERROR("session join refused: {} {} {}",
@@ -265,7 +276,7 @@ int RunSessionJoin(const ServerCliOptions& options) {
                 }
             }
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        std::this_thread::sleep_for(kJoinPollWait);
     }
     const bool written = WriteTrace(options.artifact_path,
                                     {{"role", "join"},
