@@ -921,4 +921,66 @@ TEST(CreatureReproduction, CleanupEcologyHashesMatchTwoRunsAndRecordedInputRepla
     EXPECT_EQ(first, run(true, replay->header.seed));
 }
 
+TEST(CreatureLifetimes, StageComesFromAgeMaturityAndLifespan) {
+    using luminumbra::ai::kEndlessLifespan;
+    using luminumbra::ai::LifeStage;
+    using luminumbra::ai::LifeStageOf;
+    EXPECT_EQ(LifeStageOf(0, 100, 400), LifeStage::Young);
+    EXPECT_EQ(LifeStageOf(99, 100, 400), LifeStage::Young);
+    EXPECT_EQ(LifeStageOf(100, 100, 400), LifeStage::Adult);
+    EXPECT_EQ(LifeStageOf(299, 100, 400), LifeStage::Adult);
+    EXPECT_EQ(LifeStageOf(300, 100, 400), LifeStage::Old);
+    EXPECT_EQ(LifeStageOf(4000000000u, 100, kEndlessLifespan), LifeStage::Adult);
+    // An animal that would die before it grows up stays young.
+    EXPECT_EQ(LifeStageOf(80, 100, 90), LifeStage::Young);
+
+    entt::registry r;
+    EXPECT_EQ(LifeStageOf(r, r.create(), {}), LifeStage::Adult) << "no age is known";
+}
+
+TEST(CreatureLifetimes, StartingLivesCoverTheirWholeRange) {
+    unsigned young = 0, old = 0;
+    for (std::uint64_t seed = 0; seed < 4000; ++seed) {
+        const auto life = luminumbra::ai::DrawStartingLife(300, 400, 50, seed);
+        ASSERT_GE(life.lifespan_ticks, 300u);
+        ASSERT_LE(life.lifespan_ticks, 400u);
+        ASSERT_LT(life.age_ticks, life.lifespan_ticks);
+        ASSERT_LE(life.cooldown_ticks, 50u);
+        young += life.age_ticks < 100 ? 1 : 0;
+        old += life.age_ticks * 4 >= life.lifespan_ticks * 3 ? 1 : 0;
+    }
+    EXPECT_NEAR(young, 4000 * 100 / 350, 150);
+    EXPECT_NEAR(old, 1000, 150);
+    EXPECT_EQ(luminumbra::ai::DrawLifespan(300, 0, 12345), 300u);
+}
+
+TEST(CreatureLifetimes, OnlyGrownAnimalsBreedAndTheirYoungGetALifespan) {
+    luminumbra::ai::ReproductionTuning lives;
+    lives.maturity_ticks = 1000;
+    lives.lifespan_min_ticks = 3000;
+    lives.lifespan_max_ticks = 4000;
+    entt::registry r;
+    const std::array pair{spawnMate(r, 0, 0, true), spawnMate(r, 1, 0, false)};
+    const auto age = [&](std::uint32_t ticks) {
+        for (const auto e : pair)
+            r.get<Comp::CreatureGenomeComponent>(e).age_ticks = ticks;
+    };
+    std::uint64_t tick = 0;
+    for (; tick < 500; ++tick) {
+        age(900);
+        RunMatingResolveOnTick(r, tick, 7, lives);
+    }
+    EXPECT_EQ(creatureCount(r), 2u);
+    for (; tick < 1000 && creatureCount(r) == 2; ++tick) {
+        age(1000);
+        RunMatingResolveOnTick(r, tick, 7, lives);
+    }
+    ASSERT_EQ(creatureCount(r), 3u);
+    const auto child = *r.view<luminumbra::ai::ReproductionBorn>().begin();
+    EXPECT_EQ(r.get<Comp::CreatureGenomeComponent>(child).age_ticks, 0u);
+    EXPECT_GE(r.get<Comp::MortalComponent>(child).lifespan_ticks, 3000u);
+    EXPECT_LE(r.get<Comp::MortalComponent>(child).lifespan_ticks, 4000u);
+    EXPECT_EQ(luminumbra::ai::LifeStageOf(r, child, lives), luminumbra::ai::LifeStage::Young);
+}
+
 } // namespace

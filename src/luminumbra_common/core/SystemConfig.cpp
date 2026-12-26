@@ -959,6 +959,13 @@ std::string SystemConfig::ComputeConfigSubHash() const {
     return CreateConfigRegistry().ComputeSubHash();
 }
 
+namespace {
+bool IsLifetimeParam(SysParam id) {
+    return id == SysParam::ReproLifespanMinTicks || id == SysParam::ReproLifespanMaxTicks ||
+           id == SysParam::ReproOldAgePercent || id == SysParam::EcoPredatorHungerGrowth;
+}
+} // namespace
+
 SimulationIdentityValues::SimulationIdentityValues() {
     enabled.fill(true);
     for (const auto& pm : kParams) {
@@ -1014,7 +1021,7 @@ std::string SimulationIdentityValues::ComputeIdentityForRevision(std::uint32_t r
         byte(static_cast<std::uint8_t>(key.key));
         byte(static_cast<std::uint8_t>(enabled[static_cast<std::size_t>(key.key)]));
         for (const auto& pm : kParams) {
-            if (pm.owner != key.key)
+            if (pm.owner != key.key || IsLifetimeParam(pm.id))
                 continue;
             byte(static_cast<std::uint8_t>(pm.id));
             const bool binary64 = pm.owner == SysKey::SimForaging;
@@ -1056,6 +1063,19 @@ std::string SimulationIdentityValues::ComputeIdentityForRevision(std::uint32_t r
         integer(daylight_numerator, 32);
         integer(daylight_denominator, 32);
         integer(lunar_cycle_days, 32);
+        // Sessions without lifetimes keep the bytes that they had before these parameters existed.
+        for (const auto& pm : kParams) {
+            const auto value = scalars[static_cast<std::size_t>(pm.id)];
+            if (!IsLifetimeParam(pm.id) || value == pm.default_scalar)
+                continue;
+            for (const char ch : std::string("lifetimes:v1:"))
+                byte(static_cast<std::uint8_t>(static_cast<unsigned char>(ch)));
+            byte(static_cast<std::uint8_t>(pm.id));
+            if (pm.owner == SysKey::SimReproduction)
+                integer(static_cast<std::uint32_t>(value), 32);
+            else
+                scalar(static_cast<float>(value));
+        }
         if (revision >= kRegionalActivationAuthorityRulesRevision &&
             enabled[static_cast<std::size_t>(SysKey::SimActiveRegions)]) {
             // Distinguish enabled recordings made before elapsed consumers and

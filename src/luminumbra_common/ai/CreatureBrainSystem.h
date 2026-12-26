@@ -151,6 +151,9 @@ struct EcologyTuning {
     float energy_rest_recover = kEnergyRestRecover;
     float energy_sleep_recover = kEnergySleepRecover;
     float hunger_growth_per_second = kHungerGrowthPerSecond;
+    // Prey graze whenever they like, but every meal of a predator is an animal. Zero gives
+    // predators the same rate as prey.
+    float predator_hunger_growth_per_second = 0.0f;
     float hunger_graze_sate = kHungerGrazeSatePerSecond;
     float stamina_rest_recover = kStaminaRestRecover;
     float stamina_move_drain = kStaminaMoveDrain;
@@ -626,8 +629,11 @@ inline CreatureBrainStats RunCreatureBrainSystemOnTick(
                     tf.position = proposed;
             }
         }
-        cr.hunger =
-            utility_clamp01(cr.hunger + tuning.hunger_growth_per_second * dt); // hunger grows
+        const float hunger_growth =
+            cr.is_predator && tuning.predator_hunger_growth_per_second > 0.0f
+                ? tuning.predator_hunger_growth_per_second
+                : tuning.hunger_growth_per_second;
+        cr.hunger = utility_clamp01(cr.hunger + hunger_growth * dt);
         cr.energy = utility_clamp01(cr.energy - tuning.energy_drain_per_second *
                                                     dt); // awake tires (Rest net-recovers)
         ++stats.updated;

@@ -33,6 +33,13 @@ def layered(engine, game):
 
 SHIPPED = layered(ENGINE, GAME)
 
+# Added after the slots were frozen: they follow the calendar, and only when set.
+LIFETIME_PARAMS = {"ReproLifespanMinTicks", "ReproLifespanMaxTicks", "ReproOldAgePercent",
+                   "EcoPredatorHungerGrowth"}
+# The game's own animal lives. A bare engine keeps the short compiled ones.
+GAME_LIVES = {"ReproMaturityTicks", "ReproCooldownTicks", "ReproLifespanMinTicks",
+              "ReproLifespanMaxTicks", "EcoPredatorHungerGrowth"}
+
 
 def canonical_bytes(document, *, finite_hydrology=True, rain_scale_mm=25,
                     region_work_limit=(1 << 64) - 1, region_hold_ticks=30,
@@ -52,7 +59,7 @@ def canonical_bytes(document, *, finite_hydrology=True, rain_scale_mm=25,
                  "SimWaterHighRes", "SimActiveRegions"}
         result.extend((key_id, int(enabled if key["enum"] in gates else True)))
         for param_id, param in enumerate(SCHEMA["params"]):
-            if param["owner"] != key["enum"]:
+            if param["owner"] != key["enum"] or param["enum"] in LIFETIME_PARAMS:
                 continue
             vector = param["type"] == "vec3"
             binary64 = param["owner"] == "SimForaging"
@@ -82,6 +89,21 @@ def canonical_bytes(document, *, finite_hydrology=True, rain_scale_mm=25,
             calendar = (162000, 8, 2, 3, 8) if active else (216000, 8, 1, 2, 8)
         result.extend(b"calendar-epoch:v1:")
         result.extend(struct.pack("<IIIII", *calendar))
+        for param_id, param in enumerate(SCHEMA["params"]):
+            if param["enum"] not in LIFETIME_PARAMS:
+                continue
+            key = next(key for key in SCHEMA["keys"] if key["enum"] == param["owner"])
+            entry = document.get(key["section"], {}).get(key["json_name"], {})
+            value = param["default"]
+            if entry.get("enabled", True):
+                value = entry.get("params", {}).get(param["json_name"], value)
+            resolved = struct.unpack("<f", struct.pack("<f", value))[0]
+            if resolved == param["default"]:
+                continue
+            ticks = param["owner"] == "SimReproduction"
+            result.extend(b"lifetimes:v1:")
+            result.append(param_id)
+            result.extend(struct.pack("<I" if ticks else "<f", int(resolved) if ticks else resolved))
         if (regional_cadence and authority_rules_revision >= 9 and
                 document.get("sim", {}).get("active_regions", {}).get("enabled", True)):
             result.extend(b"regional-cadence:v1:")
@@ -150,7 +172,7 @@ class SystemConfigIdentityTest(unittest.TestCase):
                                 for revision in (3, 27 if regions else 22))
         self.assertEqual(re.findall(r'"([0-9a-f]{16})"', table), expected)
 
-    def test_game_rules_left_the_engine_file_without_changing_the_identity(self):
+    def test_the_game_file_changes_only_animal_lives(self):
         game_only = {"sim": {"ecology", "wildlife_foliage", "thirst", "scavenging",
                              "reproduction", "foraging"},
                      "render": {"creature_spawn", "foraging_colony"}}
@@ -170,10 +192,18 @@ class SystemConfigIdentityTest(unittest.TestCase):
         for param in SCHEMA["params"]:
             key = owners[param["owner"]]
             stated = SHIPPED[key["section"]][key["json_name"]].get("params", {})
-            if param["json_name"] in stated:
+            if param["enum"] in GAME_LIVES:
+                self.assertNotEqual(stated[param["json_name"]], param["default"], param["enum"])
+            elif param["json_name"] in stated:
                 self.assertEqual(stated[param["json_name"]], param["default"], param["enum"])
-        self.assertEqual(canonical_bytes(ENGINE), canonical_bytes(SHIPPED))
-        self.assertEqual(identity(SHIPPED), "bf6db63ff12b73ff")
+        without_lives = copy.deepcopy(SHIPPED)
+        for param in SCHEMA["params"]:
+            if param["enum"] in GAME_LIVES:
+                key = owners[param["owner"]]
+                del without_lives[key["section"]][key["json_name"]]["params"][param["json_name"]]
+        self.assertEqual(canonical_bytes(ENGINE), canonical_bytes(without_lives))
+        self.assertEqual(identity(ENGINE), "bf6db63ff12b73ff")
+        self.assertEqual(identity(SHIPPED), "6afa26bda775db78")
 
     def test_literal_ctest_names_are_unique_in_each_registration_directory(self):
         # Check each first-party registration directory separately: CTest names
@@ -244,7 +274,7 @@ class SystemConfigIdentityTest(unittest.TestCase):
             ),
         )
         for regions, expected in zip((False, True), frozen):
-            document = copy.deepcopy(SHIPPED)
+            document = copy.deepcopy(ENGINE)
             document["sim"]["active_regions"]["enabled"] = regions
             self.assertEqual(canonical_bytes(document, authority_rules_revision=3), expected)
             self.assertEqual(canonical_bytes(document, authority_rules_revision=5), b"system-config:v4:" + expected[17:] + b"\x05\0\0\0" +
@@ -255,93 +285,93 @@ class SystemConfigIdentityTest(unittest.TestCase):
         self.assertRegex(source, r"if \(!legacy\)\s*\{\s*integer\(revision, 32\);")
 
     def test_exact_revision5_shipping_pin(self):
-        self.assertEqual(len(canonical_bytes(SHIPPED)), 359)
-        self.assertEqual(identity(SHIPPED, authority_rules_revision=3), "60ab3c242d54ce89")
-        self.assertEqual(identity(SHIPPED, authority_rules_revision=5), "35e233a89e8c87b1")
-        self.assertEqual(identity(SHIPPED, authority_rules_revision=6), "b439df88e7c3623a")
-        self.assertEqual(identity(SHIPPED, authority_rules_revision=7), "bf3da613768a50cb")
-        self.assertEqual(identity(SHIPPED, authority_rules_revision=8), "45664f7615d96904")
-        self.assertEqual(identity(SHIPPED, authority_rules_revision=9, regional_cadence=False), "bf48b15682a969bd")
-        self.assertEqual(canonical_bytes({}), canonical_bytes(SHIPPED))
+        self.assertEqual(len(canonical_bytes(ENGINE)), 359)
+        self.assertEqual(identity(ENGINE, authority_rules_revision=3), "60ab3c242d54ce89")
+        self.assertEqual(identity(ENGINE, authority_rules_revision=5), "35e233a89e8c87b1")
+        self.assertEqual(identity(ENGINE, authority_rules_revision=6), "b439df88e7c3623a")
+        self.assertEqual(identity(ENGINE, authority_rules_revision=7), "bf3da613768a50cb")
+        self.assertEqual(identity(ENGINE, authority_rules_revision=8), "45664f7615d96904")
+        self.assertEqual(identity(ENGINE, authority_rules_revision=9, regional_cadence=False), "bf48b15682a969bd")
+        self.assertEqual(canonical_bytes({}), canonical_bytes(ENGINE))
 
     def test_authority_rules_revision_is_bound(self):
-        self.assertEqual(len(canonical_bytes(SHIPPED, authority_rules_revision=3)), 297)
-        self.assertEqual(canonical_bytes(SHIPPED)[297:301], struct.pack("<I", 27))
-        self.assertNotEqual(identity(SHIPPED), identity(SHIPPED, authority_rules_revision=1))
-        self.assertNotEqual(identity(SHIPPED), identity(SHIPPED, authority_rules_revision=2))
+        self.assertEqual(len(canonical_bytes(ENGINE, authority_rules_revision=3)), 297)
+        self.assertEqual(canonical_bytes(ENGINE)[297:301], struct.pack("<I", 27))
+        self.assertNotEqual(identity(ENGINE), identity(ENGINE, authority_rules_revision=1))
+        self.assertNotEqual(identity(ENGINE), identity(ENGINE, authority_rules_revision=2))
         header = (ROOT / "src/luminumbra_common/core/SystemConfig.h").read_text(encoding="utf-8")
         self.assertIn("kAuthorityRulesRevision = 27;", header)
         self.assertIn("kNonRegionalAuthorityRulesRevision = 22;", header)
         self.assertIn("kWaterScheduleEnvelopeAuthorityRulesRevision = 13;", header)
-        self.assertEqual(identity(SHIPPED, authority_rules_revision=12), "8f3c209a22e1ba6c")
+        self.assertEqual(identity(ENGINE, authority_rules_revision=12), "8f3c209a22e1ba6c")
         disabled = {"sim": {"active_regions": {"enabled": False}}}
         self.assertEqual(identity(disabled, authority_rules_revision=12), "52219fa3a23b5b01")
-        for document, previous in ((SHIPPED, "d927d41f80a63381"),
+        for document, previous in ((ENGINE, "d927d41f80a63381"),
                                    (disabled, "f3262c50214c5f40")):
             with self.subTest(previous=previous):
                 self.assertEqual(identity(document, authority_rules_revision=13), previous)
                 self.assertNotEqual(identity(document), previous)
-        for document, previous in ((SHIPPED, "458db7209241a996"),
+        for document, previous in ((ENGINE, "458db7209241a996"),
                                    (disabled, "c9bde1ac55e9be1f")):
             with self.subTest(previous=previous):
                 self.assertEqual(identity(document, authority_rules_revision=14), previous)
                 self.assertNotEqual(identity(document), previous)
-        for document, previous in ((SHIPPED, "342142f30fc7d753"),
+        for document, previous in ((ENGINE, "342142f30fc7d753"),
                                    (disabled, "50ee4cebf51212de")):
             with self.subTest(previous=previous):
                 self.assertEqual(identity(document, authority_rules_revision=15), previous)
                 self.assertNotEqual(identity(document), previous)
-        for document, previous in ((SHIPPED, "2f9b14f07886cb10"),
+        for document, previous in ((ENGINE, "2f9b14f07886cb10"),
                                    (disabled, "5fd11664db9fcaad")):
             with self.subTest(previous=previous):
                 self.assertEqual(identity(document, authority_rules_revision=16), previous)
                 self.assertNotEqual(identity(document), previous)
-        for document, previous in ((SHIPPED, "76ed4b4f10779f45"),
+        for document, previous in ((ENGINE, "76ed4b4f10779f45"),
                                    (disabled, "55226f4e073e8f0c")):
             with self.subTest(previous=previous):
                 self.assertEqual(identity(document, authority_rules_revision=17), previous)
                 self.assertNotEqual(identity(document), previous)
                 # Both profiles move; only the revision word differs from revision 17.
                 old = canonical_bytes(document, authority_rules_revision=17)
-                current = 27 if document is SHIPPED else 22
+                current = 27 if document is ENGINE else 22
                 self.assertEqual(canonical_bytes(document),
                                  old[:297] + struct.pack("<I", current) + old[301:])
-        self.assertEqual(identity(SHIPPED, authority_rules_revision=20), "85ad75eb0241b724")
-        self.assertEqual(identity(SHIPPED, authority_rules_revision=21), "150e44861315f399")
+        self.assertEqual(identity(ENGINE, authority_rules_revision=20), "85ad75eb0241b724")
+        self.assertEqual(identity(ENGINE, authority_rules_revision=21), "150e44861315f399")
         self.assertEqual(identity(disabled, authority_rules_revision=20), "777187cfc7a26889")
         self.assertNotEqual(identity(disabled), "777187cfc7a26889")
-        self.assertEqual(identity(SHIPPED, authority_rules_revision=22), "20d5aab174fec48e")
-        self.assertEqual(identity(SHIPPED, authority_rules_revision=23), "0a43814eb2168d0b")
-        self.assertEqual(identity(SHIPPED, authority_rules_revision=25), "8beb22a82a91d65d")
-        self.assertEqual(identity(SHIPPED, authority_rules_revision=26), "e036440a9367a6d2")
+        self.assertEqual(identity(ENGINE, authority_rules_revision=22), "20d5aab174fec48e")
+        self.assertEqual(identity(ENGINE, authority_rules_revision=23), "0a43814eb2168d0b")
+        self.assertEqual(identity(ENGINE, authority_rules_revision=25), "8beb22a82a91d65d")
+        self.assertEqual(identity(ENGINE, authority_rules_revision=26), "e036440a9367a6d2")
         self.assertEqual(identity(disabled, authority_rules_revision=21), "d1a78ca3525730e8")
         self.assertEqual(identity(disabled, authority_rules_revision=20), "777187cfc7a26889")
-        self.assertNotEqual(identity(SHIPPED), "8beb22a82a91d65d")
+        self.assertNotEqual(identity(ENGINE), "8beb22a82a91d65d")
         self.assertNotEqual(identity(disabled), "777187cfc7a26889")
         self.assertEqual(identity(disabled, authority_rules_revision=18), "da1805258fa4487b")
         self.assertEqual(identity(disabled, authority_rules_revision=19), "b796dfbcb733780a")
-        self.assertEqual(identity(SHIPPED, authority_rules_revision=18), "c77b015c7d1db61a")
-        self.assertEqual(identity(SHIPPED, authority_rules_revision=19), "817f21186553d7c7")
-        self.assertNotEqual(identity(SHIPPED), "817f21186553d7c7")
-        self.assertNotEqual(identity(SHIPPED), "85ad75eb0241b724")
-        self.assertNotEqual(identity(SHIPPED), "150e44861315f399")
-        self.assertNotEqual(identity(SHIPPED), "20d5aab174fec48e")
-        self.assertNotEqual(identity(SHIPPED), "0a43814eb2168d0b")
+        self.assertEqual(identity(ENGINE, authority_rules_revision=18), "c77b015c7d1db61a")
+        self.assertEqual(identity(ENGINE, authority_rules_revision=19), "817f21186553d7c7")
+        self.assertNotEqual(identity(ENGINE), "817f21186553d7c7")
+        self.assertNotEqual(identity(ENGINE), "85ad75eb0241b724")
+        self.assertNotEqual(identity(ENGINE), "150e44861315f399")
+        self.assertNotEqual(identity(ENGINE), "20d5aab174fec48e")
+        self.assertNotEqual(identity(ENGINE), "0a43814eb2168d0b")
         self.assertNotEqual(identity(disabled), "b796dfbcb733780a")
-        self.assertNotEqual(identity(SHIPPED), identity(SHIPPED, authority_rules_revision=5))
-        self.assertNotEqual(identity(SHIPPED), identity(SHIPPED, authority_rules_revision=6))
-        self.assertNotEqual(identity(SHIPPED), identity(SHIPPED, authority_rules_revision=7))
-        self.assertNotEqual(identity(SHIPPED), identity(SHIPPED, authority_rules_revision=8))
-        self.assertNotEqual(identity(SHIPPED), identity(SHIPPED, authority_rules_revision=9))
-        self.assertNotEqual(identity(SHIPPED), identity(SHIPPED, authority_rules_revision=10))
-        self.assertNotEqual(identity(SHIPPED), identity(SHIPPED, authority_rules_revision=11))
-        self.assertEqual(identity(SHIPPED, authority_rules_revision=10), "a281d995a5f63702")
-        self.assertEqual(identity(SHIPPED, authority_rules_revision=11), "b371f110a92c82ef")
-        self.assertNotEqual(identity(SHIPPED), identity(SHIPPED, authority_rules_revision=12))
-        self.assertEqual(identity(SHIPPED, authority_rules_revision=12), "8f3c209a22e1ba6c")
+        self.assertNotEqual(identity(ENGINE), identity(ENGINE, authority_rules_revision=5))
+        self.assertNotEqual(identity(ENGINE), identity(ENGINE, authority_rules_revision=6))
+        self.assertNotEqual(identity(ENGINE), identity(ENGINE, authority_rules_revision=7))
+        self.assertNotEqual(identity(ENGINE), identity(ENGINE, authority_rules_revision=8))
+        self.assertNotEqual(identity(ENGINE), identity(ENGINE, authority_rules_revision=9))
+        self.assertNotEqual(identity(ENGINE), identity(ENGINE, authority_rules_revision=10))
+        self.assertNotEqual(identity(ENGINE), identity(ENGINE, authority_rules_revision=11))
+        self.assertEqual(identity(ENGINE, authority_rules_revision=10), "a281d995a5f63702")
+        self.assertEqual(identity(ENGINE, authority_rules_revision=11), "b371f110a92c82ef")
+        self.assertNotEqual(identity(ENGINE), identity(ENGINE, authority_rules_revision=12))
+        self.assertEqual(identity(ENGINE, authority_rules_revision=12), "8f3c209a22e1ba6c")
         # The previously admitted shipping rules must fail compatibility.
-        self.assertNotEqual(identity(SHIPPED), "60ab3c242d54ce89")
-        self.assertNotEqual(identity(SHIPPED), "2f2a9405252345a8")  # revision 4
+        self.assertNotEqual(identity(ENGINE), "60ab3c242d54ce89")
+        self.assertNotEqual(identity(ENGINE), "2f2a9405252345a8")  # revision 4
 
     def test_disabled_new_world_hello_and_replay_identity(self):
         disabled = {"sim": {"active_regions": {"enabled": False}}}
@@ -379,13 +409,13 @@ class SystemConfigIdentityTest(unittest.TestCase):
         self.assertRegex(source, r'if \(revision >= kRegionalActivationAuthorityRulesRevision &&\s*'
                          r'enabled\[static_cast<std::size_t>\(SysKey::SimActiveRegions\)\]\) \{')
         self.assertIn('std::string("regional-cadence:v1:")', source)
-        self.assertEqual(identity(SHIPPED, authority_rules_revision=17), "76ed4b4f10779f45")
-        self.assertEqual(identity(SHIPPED, authority_rules_revision=18), "c77b015c7d1db61a")
-        self.assertEqual(identity(SHIPPED, authority_rules_revision=21), "150e44861315f399")
-        self.assertEqual(identity(SHIPPED, authority_rules_revision=22), "20d5aab174fec48e")
-        self.assertEqual(identity(SHIPPED, authority_rules_revision=23), "0a43814eb2168d0b")
-        self.assertEqual(identity(SHIPPED, authority_rules_revision=24), "51ac3566060bf9a8")
-        self.assertEqual(identity(SHIPPED), "bf6db63ff12b73ff")
+        self.assertEqual(identity(ENGINE, authority_rules_revision=17), "76ed4b4f10779f45")
+        self.assertEqual(identity(ENGINE, authority_rules_revision=18), "c77b015c7d1db61a")
+        self.assertEqual(identity(ENGINE, authority_rules_revision=21), "150e44861315f399")
+        self.assertEqual(identity(ENGINE, authority_rules_revision=22), "20d5aab174fec48e")
+        self.assertEqual(identity(ENGINE, authority_rules_revision=23), "0a43814eb2168d0b")
+        self.assertEqual(identity(ENGINE, authority_rules_revision=24), "51ac3566060bf9a8")
+        self.assertEqual(identity(ENGINE), "bf6db63ff12b73ff")
         disabled = {"sim": {"active_regions": {"enabled": False}}}
         self.assertEqual(len(canonical_bytes(disabled)), 339)
         self.assertEqual(identity(disabled), "9efc075f55a44727")
@@ -402,14 +432,14 @@ class SystemConfigIdentityTest(unittest.TestCase):
 
     def test_revision5_profile_pins_are_independently_encoded(self):
         historical = json.loads((ROOT / "test/fixtures/historical-defaults-off.json").read_text(encoding="utf-8"))
-        self.assertEqual(identity(SHIPPED, authority_rules_revision=5), "35e233a89e8c87b1")
+        self.assertEqual(identity(ENGINE, authority_rules_revision=5), "35e233a89e8c87b1")
         self.assertEqual(identity(historical, authority_rules_revision=3), '74f285c5fa387d66')
         self.assertEqual(identity(historical, authority_rules_revision=5), "a73bf062e167d55c")
         self.assertEqual(identity(historical, authority_rules_revision=17), "0bb22949f8386508")
         self.assertEqual(identity(historical, authority_rules_revision=20), "c1990d0be08c03cd")
         self.assertEqual(identity(historical), "3516c62c76ef0a1b")
-        self.assertEqual(canonical_bytes(SHIPPED, authority_rules_revision=3)[17:],
-                         canonical_bytes(SHIPPED, authority_rules_revision=5)[17:297])
+        self.assertEqual(canonical_bytes(ENGINE, authority_rules_revision=3)[17:],
+                         canonical_bytes(ENGINE, authority_rules_revision=5)[17:297])
         source = (ROOT / "src/luminumbra_common/core/SystemConfig.cpp").read_text(encoding="utf-8")
         self.assertIn("return ComputeIdentityForRevision(EffectiveAuthorityRulesRevision());", source)
         self.assertIn("return ComputeIdentityForRevision(kLegacyAuthorityRulesRevision);", source)
@@ -417,13 +447,13 @@ class SystemConfigIdentityTest(unittest.TestCase):
         self.assertNotIn("water_scheduler_cursor", source)
 
     def test_every_applied_flag_and_parameter(self):
-        baseline = identity(SHIPPED)
+        baseline = identity(ENGINE)
         for key in SCHEMA["keys"]:
             if key["section"] != "sim" and key["enum"] != "RenderCircadian":
                 continue
             with self.subTest(flag=key["enum"]):
-                changed = copy.deepcopy(SHIPPED)
-                changed[key["section"]][key["json_name"]]["enabled"] = False
+                changed = copy.deepcopy(ENGINE)
+                changed[key["section"]].setdefault(key["json_name"], {})["enabled"] = False
                 if key["enum"] in {"SimHydrologyWeather", "SimWeatherEvents", "SimAetherState",
                                    "SimWaterHighRes", "SimActiveRegions"}:
                     self.assertNotEqual(identity(changed), baseline)
@@ -433,10 +463,10 @@ class SystemConfigIdentityTest(unittest.TestCase):
                 if param["owner"] != key["enum"]:
                     continue
                 with self.subTest(param=param["enum"]):
-                    changed = copy.deepcopy(SHIPPED)
+                    changed = copy.deepcopy(ENGINE)
                     value = param["default"]
                     value = [value[0] + 1, *value[1:]] if isinstance(value, list) else value + 1
-                    changed[key["section"]][key["json_name"]].setdefault("params", {})[
+                    changed[key["section"]].setdefault(key["json_name"], {}).setdefault("params", {})[
                         param["json_name"]
                     ] = value
                     self.assertNotEqual(identity(changed), baseline)

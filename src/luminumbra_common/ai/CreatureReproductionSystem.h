@@ -28,6 +28,7 @@
 #include "CreatureTickAdmission.h"
 #include "DecompositionSystem.h"
 #include "DistantPolicy.h"
+#include "LifeStage.h"
 #include "MateSpatialIndex.h"
 
 #include <algorithm>
@@ -193,14 +194,45 @@ struct ReproductionTuning {
     // Fixed shipping defaults, also available to synthetic herds through this tuning API.
     // No additional config/hash slots: 48 is four times the default initial herd of 12.
     std::uint32_t species_capacity = 48;
-    std::uint32_t lifespan_ticks = 108000; // matches the ambient spawn lifespan floor
+    std::uint32_t lifespan_ticks = 108000; // of every newborn without natural lifetimes
+    // Natural lifetimes, on when the minimum is not zero: each animal gets its own lifespan in
+    // this range, founders start at mixed ages, and distant animals age, breed and die by the
+    // same rules as near ones.
+    std::uint32_t lifespan_min_ticks = 0;
+    std::uint32_t lifespan_max_ticks = 0;
+    std::uint32_t old_age_percent = 75; // of its own lifespan
+    [[nodiscard]] bool NaturalLifetimes() const {
+        return lifespan_min_ticks != 0;
+    }
 };
+
+// The life of an animal that a new world starts with.
+[[nodiscard]] inline StartingLife DrawStartingLife(const ReproductionTuning& t,
+                                                   std::uint64_t seed) {
+    if (!t.NaturalLifetimes())
+        return {.lifespan_ticks = t.lifespan_ticks};
+    return DrawStartingLife(t.lifespan_min_ticks, t.lifespan_max_ticks, t.cooldown_ticks, seed);
+}
+
+// The life stage of any creature, near or distant.
+[[nodiscard]] inline LifeStage
+LifeStageOf(const entt::registry& registry, entt::entity entity, const ReproductionTuning& t) {
+    const auto* genome = registry.try_get<Comp::CreatureGenomeComponent>(entity);
+    const auto* mortal = registry.try_get<Comp::MortalComponent>(entity);
+    if (!genome && !mortal)
+        return LifeStage::Adult;
+    return LifeStageOf(genome ? genome->age_ticks : mortal->age_ticks,
+                       t.maturity_ticks,
+                       mortal ? mortal->lifespan_ticks : kEndlessLifespan,
+                       t.old_age_percent);
+}
 
 // Ready to mate? (prey, alive, mature, off cooldown, well-fed, healthy)
 [[nodiscard]] inline bool IsReadyToMate(const Comp::CreatureComponent& cr,
                                         const Comp::CreatureGenomeComponent& gn,
                                         const ReproductionTuning& t = {}) {
-    return !cr.eaten && !cr.is_predator && gn.age_ticks >= t.maturity_ticks &&
+    return !cr.eaten && !cr.is_predator &&
+           LifeStageOf(gn.age_ticks, t.maturity_ticks) != LifeStage::Young &&
            gn.reproduce_cooldown == 0 && cr.hunger <= gn.hunger_threshold &&
            cr.stamina >= t.healthy_stamina;
 }
@@ -312,7 +344,21 @@ struct CreatureBirth {
     std::uint64_t identity = 0;
     bool herd = false; // the mother has the herd behaviours
     bool nocturnal = false;
+    bool predator = false;
+    bool body = false;                // walks with collision and drinks, like its mother
+    std::uint32_t lifespan_ticks = 0; // zero takes the tuning's fixed lifespan
 };
+
+// What a newborn gets only under natural lifetimes, where it lives long enough to need it.
+inline void InheritLife(const entt::registry& reg,
+                        entt::entity mother,
+                        const ReproductionTuning& t,
+                        std::uint64_t random,
+                        CreatureBirth& birth) {
+    birth.predator = reg.get<Comp::CreatureComponent>(mother).is_predator;
+    birth.body = reg.all_of<Comp::CreatureControllerComponent>(mother);
+    birth.lifespan_ticks = DrawLifespan(t.lifespan_min_ticks, t.lifespan_max_ticks, random);
+}
 
 inline entt::entity CreateCreatureOffspring(entt::registry& reg,
                                             const CreatureBirth& b,
@@ -328,15 +374,21 @@ inline entt::entity CreateCreatureOffspring(entt::registry& reg,
     tf.scale = ::Luminumbra::Vec3(b.genome.size_scale);
 
     auto& cr = reg.emplace<Comp::CreatureComponent>(child);
-    cr.is_predator = false;
+    cr.is_predator = b.predator;
     cr.species_id = b.species_id; // inherit the species from the mother
     cr.hunger = 0.5f;
     cr.stamina = 1.0f;
     cr.move_speed = b.genome.move_speed;
     if (b.herd)
         InstallCreatureBehaviours(reg, child, cr.is_predator, b.nocturnal);
+    if (b.body) {
+        reg.emplace<Comp::ThirstComponent>(child);
+        reg.emplace<Comp::CreatureControllerComponent>(child, true);
+        reg.emplace<Comp::CreatureLocomotionStateComponent>(child);
+    }
 
-    reg.emplace<Comp::MortalComponent>(child).lifespan_ticks = tuning.lifespan_ticks;
+    reg.emplace<Comp::MortalComponent>(child).lifespan_ticks =
+        b.lifespan_ticks ? b.lifespan_ticks : tuning.lifespan_ticks;
     // Reuse the ambient carcass/scavenger/decomposition flow for every newborn.
     reg.emplace<Comp::DecayComponent>(child).decay_duration = 900u;
 
@@ -435,6 +487,7 @@ RunMatingResolveOnTick(entt::registry& reg,
     };
     PopulationCensus live_counts;
     DistantPopulation durable_counts;
+    RegionHerds herds;
     bool census_taken = false;
     // Stage only participating parents. Refused birth batches leave even age/cooldown
     // untouched. The legacy lane continues writing directly to its existing components.
@@ -512,6 +565,8 @@ RunMatingResolveOnTick(entt::registry& reg,
                         reg.get<Comp::TransformComponent>(entity).position);
                     if (!policy->TryAdd(durable_counts, creature.species_id, key.x, key.z))
                         throw std::invalid_argument("Invalid durable creature census");
+                    if (!DecompIsDead(reg, entity))
+                        ++herds[{key.x, key.z, creature.species_id}];
                     if (policy->Bounds() && !DecompIsDead(reg, entity))
                         policy->Arrive(
                             durable_counts, CreatureSquare(reg, entity), creature.is_predator);
@@ -569,12 +624,15 @@ RunMatingResolveOnTick(entt::registry& reg,
             const auto key = ::Luminumbra::world::ActiveRegionLedger::region_at({b.x, b.y, b.z});
             // A calf is never a predator. It waits until its square has room.
             const auto square = SquareOfPosition(b.x, b.z);
-            if (!policy->SquareOpen(durable_counts, square, false) ||
+            if ((tuning.NaturalLifetimes() &&
+                 !policy->RoomToBreed(durable_counts, herds, b.species_id, key.x, key.z)) ||
+                !policy->SquareOpen(durable_counts, square, false) ||
                 !policy->TryAdd(durable_counts, b.species_id, key.x, key.z)) {
                 --gn.courting_ticks;
                 continue;
             }
             policy->Arrive(durable_counts, square, false);
+            ++herds[{key.x, key.z, b.species_id}];
         }
         male_used[best] = true;
 
@@ -598,6 +656,8 @@ RunMatingResolveOnTick(entt::registry& reg,
 
         b.genome = childG;
         b.female = childFemale;
+        if (tuning.NaturalLifetimes())
+            InheritLife(reg, e, tuning, rng.next_u64(), b);
         births.push_back(b);
         live_counts.Increment(cr.species_id);
 

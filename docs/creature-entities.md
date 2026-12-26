@@ -475,6 +475,44 @@ the father's ID as draw index. The resulting seed drives genome blending
 and its mixed low bit determines sex. No cursor needs saving. The existing
 `ecology:v3:` projection covers the resulting state across save and reload.
 
+### Natural lifetimes {#creature-lifetimes}
+
+`sim.reproduction` in `data/common/game/systems.json` is the one source for how fast
+animals live. The engine's own defaults keep natural lifetimes off, so a bare engine keeps
+the cadence rules above.
+
+| Setting | Game value | Meaning at 30 ticks per second |
+|---|---|---|
+| `maturity_ticks` | 108,000 | One hour to grow up |
+| `lifespan_min_ticks`, `lifespan_max_ticks` | 324,000 to 432,000 | Three to four hours, drawn for each animal |
+| `old_age_percent` | 75 | Old from this share of its own lifespan |
+| `cooldown_ticks` | 54,000 | Half an hour between young, one at a time |
+| `sim.ecology.predator_hunger_growth_per_second` | 0.0003 | About one hunt in 45 minutes |
+
+`LifeStageOf` in `ai/LifeStage.h` turns age, maturity and lifespan into `Young`, `Adult`
+or `Old`. Breeding uses it. Models, sounds and behaviour must use it too, and must not
+compare ages themselves.
+
+While natural lifetimes are on:
+
+- Each founder starts at an age, lifespan and cooldown drawn from the world seed, its region
+  and its number. A new world has every life stage, and its animals do not die together.
+- Distant animals age by the ticks that passed since their last step, at most one cadence
+  window. A frozen region does not age. They mature, rest and die by the same numbers as
+  near animals. A species rule with its own `lifespan_cadences` or `reproduce_cadences`
+  keeps the cadence rules.
+- A distant pair may meet anywhere in its region. Distant predators breed as well.
+- Births in a region stop once a third of its founder places are filled, which is about what
+  a new region holds. No herd passes its founder share by more than one. A species with fewer
+  living animals in the whole world than twice its founder share may breed in a full region.
+- When a region holds no grown partner for a distant animal, that animal still has young. Its
+  partner counts as one that passed through from outside, so small herds do not die out by
+  chance. The young one takes after its only parent. This never happens beside a player.
+- A dead founder leaves a carcass and then frees its place, as a dead newborn does.
+
+Animals from a save without natural lifetimes load unchanged. Its founders have no end of
+life.
+
 ## Continuation checks
 
 The `PopulatedWorldReplay` gate compares two 54,000-tick runs at 30 Hz.

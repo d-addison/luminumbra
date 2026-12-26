@@ -90,5 +90,9 @@
   PARAM(SpawnInitialHunger, RenderCreatureSpawn, "initial_hunger", false, 0.2f, 0.0f, 0.0f, 0.0f) \
   PARAM(ColonyAntCount, RenderForagingColony, "ant_count", false, 24.0f, 0.0f, 0.0f, 0.0f) \
   PARAM(ColonyFoodAmount, RenderForagingColony, "food_amount", false, 1000000.0f, 0.0f, 0.0f, 0.0f) \
-  PARAM(FarWorldCaveField, RenderFarWorldLadder, "cave_field", false, 0.0f, 0.0f, 0.0f, 0.0f)
+  PARAM(FarWorldCaveField, RenderFarWorldLadder, "cave_field", false, 0.0f, 0.0f, 0.0f, 0.0f) \
+  PARAM(ReproLifespanMinTicks, SimReproduction, "lifespan_min_ticks", false, 0.0f, 0.0f, 0.0f, 0.0f) \
+  PARAM(ReproLifespanMaxTicks, SimReproduction, "lifespan_max_ticks", false, 0.0f, 0.0f, 0.0f, 0.0f) \
+  PARAM(ReproOldAgePercent, SimReproduction, "old_age_percent", false, 75.0f, 0.0f, 0.0f, 0.0f) \
+  PARAM(EcoPredatorHungerGrowth, SimEcology, "predator_hunger_growth_per_second", false, 0.0f, 0.0f, 0.0f, 0.0f)
 // clang-format on

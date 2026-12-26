@@ -102,8 +102,8 @@ world::AuthorityBootDescriptor CaptureReplayBoot(const world::GameSession& sessi
     boot.resolved_world_seed = seed;
     boot.system_config_identity = session.SystemConfigIdentity(calendar);
     static_assert(boot.system_gates.size() == values.enabled.size());
-    static_assert(boot.scalar_bits.size() == values.scalars.size());
-    // Fixed registry slots: at most 25 gates and 46 scalar/vector settings.
+    static_assert(boot.scalar_bits.size() + boot.lifetime_bits.size() == values.scalars.size());
+    // Fixed registry slots: 25 gates, 46 scalar/vector settings and 4 lifetime scalars.
     for (std::size_t i = 0; i < boot.system_gates.size(); ++i) {
         boot.system_gates[i] = static_cast<std::uint8_t>(values.enabled[i]);
     }
@@ -113,6 +113,10 @@ world::AuthorityBootDescriptor CaptureReplayBoot(const world::GameSession& sessi
             boot.vector_bits[i][axis] =
                 std::bit_cast<std::uint32_t>(values.vectors[i][static_cast<int>(axis)]);
         }
+    }
+    for (std::size_t i = 0; i < boot.lifetime_bits.size(); ++i) {
+        boot.lifetime_bits[i] =
+            std::bit_cast<std::uint64_t>(values.scalars[boot.scalar_bits.size() + i]);
     }
     boot.finite_hydrology = values.finite_hydrology_enabled;
     boot.weather_rain_scale_mm = values.weather_rain_scale_mm;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -10,6 +11,7 @@
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -76,6 +78,9 @@ struct DistantPopulation {
     std::map<SquareKey, SquareLoad> squares;
 };
 
+// Living animals by region x, region z and species.
+using RegionHerds = std::map<std::tuple<std::int32_t, std::int32_t, std::uint16_t>, std::size_t>;
+
 class DistantPolicy {
 public:
     static constexpr std::string_view kSchema = "luminumbra.distant_policy.v1";
@@ -117,6 +122,21 @@ public:
     [[nodiscard]] const std::optional<FounderList>& Founders() const {
         return m_founders;
     }
+
+    [[nodiscard]] bool Founds(std::uint16_t species) const {
+        return m_founders &&
+               std::find(m_founders->begin(), m_founders->end(), species) != m_founders->end();
+    }
+    // Whether a species may have more young in a region. Most founder places do not suit the
+    // land, so births stop at a third of them, which is about what a new region holds. No herd
+    // passes its founder share by more than one. A species that has become rare in the whole
+    // world may breed in a full region too, so it does not die out by chance. A policy that
+    // founds none of the species leaves only the population limits.
+    [[nodiscard]] bool RoomToBreed(const DistantPopulation& counts,
+                                   const RegionHerds& herds,
+                                   std::uint16_t species,
+                                   std::int32_t x,
+                                   std::int32_t z) const;
 
     // Three fixed-width hex digests in policy, species manifest, population order.
     [[nodiscard]] const std::string& Identity() const {
