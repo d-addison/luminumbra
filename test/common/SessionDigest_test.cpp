@@ -96,24 +96,24 @@ TEST(SessionDigestHasher, IntegersAreLittleEndianBytesOfTheirOwnWidth) {
     typed.I32(-2);
     typed.U64(0x0807060504030201ull);
     typed.Bool(true);
-    const std::array<unsigned char, 18> bytes{0x01,
-                                              0x01,
-                                              0x02,
-                                              0x03,
-                                              0x04,
-                                              0xFE,
-                                              0xFF,
-                                              0xFF,
-                                              0xFF,
-                                              0x01,
-                                              0x02,
-                                              0x03,
-                                              0x04,
-                                              0x05,
-                                              0x06,
-                                              0x07,
-                                              0x08,
-                                              0x01};
+    const auto bytes = std::to_array<unsigned char>({0x01,
+                                                     0x01,
+                                                     0x02,
+                                                     0x03,
+                                                     0x04,
+                                                     0xFE,
+                                                     0xFF,
+                                                     0xFF,
+                                                     0xFF,
+                                                     0x01,
+                                                     0x02,
+                                                     0x03,
+                                                     0x04,
+                                                     0x05,
+                                                     0x06,
+                                                     0x07,
+                                                     0x08,
+                                                     0x01});
     SessionDigest raw;
     raw.Bytes(bytes.data(), bytes.size());
     EXPECT_EQ(typed.Finish(), raw.Finish());

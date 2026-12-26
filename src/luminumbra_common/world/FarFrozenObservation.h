@@ -14,7 +14,7 @@ namespace Luminumbra::Systems {
 class FarDensityBlock;
 class FarDensityJobs;
 class FarDensityRow;
-}
+} // namespace Luminumbra::Systems
 
 namespace Luminumbra::World {
 
