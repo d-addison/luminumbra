@@ -5224,7 +5224,7 @@ detail::CheckpointInputs* CurrentCheckpoint() {
 } // namespace
 
 WorldSaveService::CheckpointReadScope::CheckpointReadScope(std::string_view plants,
-                                                            std::string_view creatures)
+                                                           std::string_view creatures)
     : m_data(std::make_unique<detail::CheckpointInputs>()) {
     m_data->plant_bytes = plants;
     m_data->creature_bytes = creatures;
@@ -5240,9 +5240,9 @@ WorldSaveService::CheckpointReadScope::~CheckpointReadScope() {
 }
 
 std::size_t WorldSaveService::CheckpointReadScope::add_chunk(ChunkID id,
-                                                            bool owned,
-                                                            std::string_view payload,
-                                                            std::size_t remaining) {
+                                                             bool owned,
+                                                             std::string_view payload,
+                                                             std::size_t remaining) {
     WorldStreamingSnapshotDecoder decoder;
     WorldStreamingState singleton;
     std::vector<std::string> errors;
