@@ -16,6 +16,7 @@
 #include "containers/ContainerPersistence.h"
 #include "core/Crc32.h"
 #include "core/Profiler.h"
+#include "core/SessionDigest.h"
 #include "core/SystemConfig.h"
 #include "systems/WeatherSystem.h"
 #include "world/FarVolumeMemory.h"
@@ -6863,9 +6864,10 @@ private:
     std::string_view m_state;
 };
 
-// Empty contributor state reproduces the seven-slot legacy composite byte for byte.
-std::string ComposeCompositeWorldHash(const std::string& chunk,
-                                      const AuthorityRuntimeHashes& runtime) {
+// The composite and the session digest cover exactly the same contributors: both extend
+// the caller's registry through this one function, so a contributor added here reaches both.
+template<class Consume>
+auto WithCompositeContributors(const AuthorityRuntimeHashes& runtime, Consume&& consume) {
     const RuntimeContributor containers(Containers::ContainerAuthorityContributor::kId,
                                         runtime.containers);
     const RuntimeContributor destruction("destruction", runtime.destruction);
@@ -6878,14 +6880,23 @@ std::string ComposeCompositeWorldHash(const std::string& chunk,
         !contributors.Register(trace_fields) || !contributors.Register(components)) {
         throw std::logic_error("authority contributor registration refused");
     }
-    return ComposeWorldHash(chunk,
-                            runtime.wind,
-                            runtime.weather,
-                            runtime.aether,
-                            runtime.scent,
-                            runtime.ecology,
-                            runtime.plant,
-                            contributors);
+    return consume(std::as_const(contributors));
+}
+
+// Empty contributor state reproduces the seven-slot legacy composite byte for byte.
+std::string ComposeCompositeWorldHash(const std::string& chunk,
+                                      const AuthorityRuntimeHashes& runtime) {
+    return WithCompositeContributors(runtime,
+                                     [&](const AuthorityContributorRegistry& contributors) {
+                                         return ComposeWorldHash(chunk,
+                                                                 runtime.wind,
+                                                                 runtime.weather,
+                                                                 runtime.aether,
+                                                                 runtime.scent,
+                                                                 runtime.ecology,
+                                                                 runtime.plant,
+                                                                 contributors);
+                                     });
 }
 
 } // namespace
@@ -7297,6 +7308,97 @@ std::uint64_t HashRegionDigestChunks(const std::vector<std::shared_ptr<Chunk>>& 
 std::uint64_t HashPreparedRegionDigest(const PreparedRegionDigest& prepared) {
     return HashRegionDigestChunks(
         prepared.chunks, prepared.ground_object_bytes, prepared.field_page_bytes);
+}
+
+std::uint64_t HashPreparedRegionSessionDigest(const PreparedRegionDigest& prepared,
+                                              AuthorityHashWork* work) {
+    return ComputeRegionSessionDigest(
+        prepared.chunks, prepared.ground_object_bytes, prepared.field_page_bytes, work);
+}
+
+std::uint64_t ComputeSessionDigest(const WorldStreamingState& state,
+                                   std::uint64_t water_sim_cursor,
+                                   const std::optional<SessionRegionDigests>& regions,
+                                   const AuthorityRuntimeHashes& runtime,
+                                   AuthorityHashWork* work) {
+    Core::SessionDigest digest;
+    digest.Label("session2");
+    // World slot. Regional worlds fold the per-region digests, exactly like the composite's
+    // chunk slot; others fold every streamed chunk. The cursor binds the water window.
+    if (regions.has_value()) {
+        digest.Label("regions");
+        digest.U64(water_sim_cursor);
+        digest.U64(regions->size());
+        std::optional<world::RegionKey> previous;
+        for (const auto& region : *regions) {
+            CheckNextRegionKey(previous, region.key);
+            digest.I32(region.key.x);
+            digest.I32(region.key.z);
+            // A frozen region folds its ledger stamp and a live one its live digest, and the
+            // flag says which. The stamp is projected from the ledger when the region freezes
+            // and is not the live digest (see SessionDigestFrozen in SessionDigest_test.cpp),
+            // so the flag is needed, and it is safe because peers always agree on it: the
+            // ledger decides every transition from replicated inputs only (work units,
+            // replicated anchors, hold counters; ActiveRegionLedger::schedule), the scheduler
+            // config is part of the boot descriptor that a join refuses on mismatch, a joining
+            // guest receives the ledger and the stamps in the runtime checkpoint
+            // (RuntimeCheckpoint::Capture), and the freeze digest is computed synchronously at
+            // the freeze, not on a worker. The ledger itself is also in the ecology slot below.
+            digest.Bool(region.frozen);
+            digest.U64(region.digest);
+        }
+    } else {
+        digest.Label("streamed");
+        digest.U64(ComputeWorldStreamingStateSessionDigest(state, water_sim_cursor, work));
+    }
+    // Runtime slots. The structured binding names every member of AuthorityRuntimeHashes:
+    // adding one without deciding how it is covered stops this from compiling.
+    const auto& [wind,
+                 weather,
+                 aether,
+                 scent,
+                 ecology,
+                 plant,
+                 aether_state,
+                 containers,
+                 trace_fields,
+                 destruction,
+                 contributors,
+                 components] = runtime;
+    // aether_state is folded into aether by the capture, as in the composite; containers,
+    // trace fields, destruction and components travel as registered contributors below.
+    static_cast<void>(aether_state);
+    static_cast<void>(containers);
+    static_cast<void>(trace_fields);
+    static_cast<void>(destruction);
+    static_cast<void>(contributors);
+    static_cast<void>(components);
+    digest.Label("wind");
+    digest.String(wind);
+    digest.Label("weather");
+    digest.String(weather);
+    digest.Label("aether");
+    digest.String(aether);
+    digest.Label("scents");
+    digest.String(scent);
+    digest.Label("ecology");
+    digest.String(ecology);
+    digest.Label("plants");
+    digest.String(plant);
+    digest.Label("contrib");
+    WithCompositeContributors(runtime, [&](const AuthorityContributorRegistry& registry) {
+        const auto state_bytes = registry.SerializeCanonicalState();
+        digest.String(state_bytes);
+        if (work) {
+            work->digested_elements += state_bytes.size();
+        }
+        return 0;
+    });
+    if (work) {
+        work->digest_bytes += digest.Length();
+        ++work->digest_calls;
+    }
+    return digest.Finish();
 }
 
 std::uint64_t WorldSaveService::region_simulation_digest(const std::filesystem::path& save_dir,

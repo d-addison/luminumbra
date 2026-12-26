@@ -14,6 +14,7 @@
 #include "../HashCheckpoint.h"
 #include "../core/Log.h"
 #include "../core/ResidencyContract.h" // the hash scope derives from the contract
+#include "../core/SessionDigest.h"
 #include "ecs/EntitySnapshot.h"
 #include "nlohmann/json.hpp"
 
@@ -3728,6 +3729,183 @@ struct AuthorityByteCapture {
     }
 };
 } // namespace
+
+namespace {
+// Binary twin of WriteAuthorityField for the session check. One switch over every chunk field:
+// a field added to ChunkHashField is a -Wswitch error here, and a field the world-hash selection
+// carries but that has no encoding below throws instead of silently dropping out of the check.
+// Fields whose residency class is Render (meshes, meshing bookkeeping, derived water mirrors)
+// are not part of any session projection and return false.
+bool AppendSessionField(Core::SessionDigest& digest,
+                        const Chunk& chunk,
+                        ChunkHashField field,
+                        ChunkState lifecycle,
+                        bool guard_terrain_by_authority,
+                        AuthorityHashWork* work) {
+    const auto array = [&](const auto& values, bool present = true) {
+        const auto count = digest.Array(values.data(), present ? values.size() : 0);
+        if (work)
+            work->digested_elements += count;
+    };
+    const bool terrain = !guard_terrain_by_authority || chunk.has_terrain_authority();
+    switch (field) {
+        case ChunkHashField::chunk_id:
+            digest.U64(chunk.get_id());
+            return true;
+        case ChunkHashField::coords:
+            digest.I32(chunk.get_coords().x);
+            digest.I32(chunk.get_coords().y);
+            digest.I32(chunk.get_coords().z);
+            return true;
+        case ChunkHashField::current_water_resolution:
+            digest.I32(chunk.current_water_resolution.load(std::memory_order_acquire));
+            return true;
+        case ChunkHashField::has_collision:
+            digest.Bool(chunk.has_collision.load(std::memory_order_acquire));
+            return true;
+        case ChunkHashField::has_water_sim:
+            digest.Bool(chunk.has_water_sim.load(std::memory_order_acquire));
+            return true;
+        case ChunkHashField::heightmap_data:
+            array(chunk.heightmap_data, terrain);
+            return true;
+        case ChunkHashField::is_water_sleeping:
+            digest.Bool(chunk.is_water_sleeping.load(std::memory_order_acquire));
+            return true;
+        case ChunkHashField::material_data:
+            array(chunk.material_data, terrain);
+            return true;
+        case ChunkHashField::max_water_delta_last_tick:
+            digest.F32(chunk.max_water_delta_last_tick);
+            return true;
+        case ChunkHashField::sdf_data:
+            array(chunk.sdf_data, terrain);
+            return true;
+        case ChunkHashField::state:
+        case ChunkHashField::state_value:
+            // The text spells the lifecycle twice (name and number); one value carries both.
+            digest.U32(static_cast<std::uint32_t>(lifecycle));
+            return true;
+        case ChunkHashField::ticks_below_threshold:
+            digest.I32(chunk.ticks_below_threshold);
+            return true;
+        case ChunkHashField::water_bed_mm:
+            array(chunk.water_bed_mm);
+            return true;
+        case ChunkHashField::water_depth_mm:
+            array(chunk.water_depth_mm);
+            return true;
+        case ChunkHashField::water_edge_flux:
+            array(chunk.water_edge_flux);
+            return true;
+        case ChunkHashField::water_state:
+            // The nested object repeats fields that are digested on their own above; the one
+            // member it adds is the terrain-authority flag of indexed water authority.
+            digest.Bool(chunk.has_water_authority());
+            if (chunk.has_water_authority())
+                digest.Bool(chunk.has_terrain_authority());
+            return true;
+        case ChunkHashField::current_lod:
+        case ChunkHashField::mesh_indices:
+        case ChunkHashField::mesh_version:
+        case ChunkHashField::mesh_vertices:
+        case ChunkHashField::pending_lod:
+        case ChunkHashField::pending_mesh_failed:
+        case ChunkHashField::pending_mesh_indices:
+        case ChunkHashField::pending_mesh_ready:
+        case ChunkHashField::pending_mesh_vertices:
+        case ChunkHashField::pending_water_mesh_indices:
+        case ChunkHashField::pending_water_mesh_vertices:
+        case ChunkHashField::water_flow_data:
+        case ChunkHashField::water_level_data:
+        case ChunkHashField::water_mesh_dirty_ticks:
+        case ChunkHashField::water_mesh_generated:
+        case ChunkHashField::water_mesh_indices:
+        case ChunkHashField::water_mesh_version:
+        case ChunkHashField::water_mesh_vertices:
+        case ChunkHashField::water_sim_terrain_height:
+            return false;
+    }
+    return false;
+}
+
+void AppendSessionChunk(Core::SessionDigest& digest,
+                        const Chunk& chunk,
+                        AuthorityProjection projection,
+                        AuthorityHashWork* work) {
+    const auto lifecycle = chunk.get_state();
+    const bool region = projection == AuthorityProjection::Region;
+    for (std::size_t index = 0; index < kChunkSerializedFields.size(); ++index) {
+        const auto field = static_cast<ChunkHashField>(index);
+        if (!IncludesAuthorityField(projection, field))
+            continue;
+        digest.U64(index);
+        if (!AppendSessionField(digest, chunk, field, lifecycle, region, work))
+            throw std::logic_error(std::string("Session digest has no encoding for chunk field ") +
+                                   ChunkFieldName(field));
+    }
+}
+
+std::vector<std::string> SessionDigestFields(AuthorityProjection projection) {
+    std::vector<std::string> names;
+    for (std::size_t index = 0; index < kChunkSerializedFields.size(); ++index) {
+        if (IncludesAuthorityField(projection, static_cast<ChunkHashField>(index)))
+            names.emplace_back(kChunkSerializedFields[index]);
+    }
+    return names;
+}
+} // namespace
+
+std::uint64_t ComputeWorldStreamingStateSessionDigest(const WorldStreamingState& state,
+                                                      std::uint64_t water_sim_cursor,
+                                                      AuthorityHashWork* work) {
+    VerifyChunkFieldResidencyCoverage();
+    const auto chunks = SortedAuthorityChunks(state);
+    Core::SessionDigest digest;
+    digest.Label("streamed");
+    digest.U64(water_sim_cursor);
+    digest.U64(chunks.size());
+    for (const auto& chunk : chunks)
+        AppendSessionChunk(digest, *chunk, AuthorityProjection::World, work);
+    if (work)
+        work->digest_bytes += digest.Length();
+    return digest.Finish();
+}
+
+std::uint64_t ComputeRegionSessionDigest(std::span<const std::shared_ptr<Chunk>> chunks,
+                                         std::string_view ground_object_bytes,
+                                         std::string_view field_page_bytes,
+                                         AuthorityHashWork* work) {
+    VerifyChunkFieldResidencyCoverage();
+    Core::SessionDigest digest;
+    digest.Label("region");
+    ChunkID last = 0;
+    bool any = false;
+    for (const auto& chunk : chunks) {
+        if (!chunk->has_simulation_authority())
+            continue;
+        if (any && chunk->get_id() <= last)
+            throw std::invalid_argument("Region content chunks must have increasing ids");
+        last = chunk->get_id();
+        any = true;
+        digest.Bool(true);
+        AppendSessionChunk(digest, *chunk, AuthorityProjection::Region, work);
+    }
+    digest.Bool(false);
+    digest.String(ground_object_bytes);
+    digest.String(field_page_bytes);
+    if (work)
+        work->digest_bytes += digest.Length();
+    return digest.Finish();
+}
+
+std::vector<std::string> SessionDigestWorldFields_for_testing() {
+    return SessionDigestFields(AuthorityProjection::World);
+}
+
+std::vector<std::string> SessionDigestRegionFields_for_testing() {
+    return SessionDigestFields(AuthorityProjection::Region);
+}
 
 std::string ComputeWorldStreamingStateHash(const WorldStreamingState& state,
                                            std::uint64_t water_sim_cursor,

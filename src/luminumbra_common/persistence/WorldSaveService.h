@@ -107,6 +107,11 @@ struct PreparedRegionDigest {
     std::string field_page_bytes;
 };
 std::uint64_t HashPreparedRegionDigest(const PreparedRegionDigest& prepared);
+// Binary twin of HashPreparedRegionDigest for the multiplayer session check only. It folds
+// the same projection (chunks with simulation authority, ground objects, field pages) through
+// Core::SessionDigest and never formats text. Values are not comparable with the text digest.
+std::uint64_t HashPreparedRegionSessionDigest(const PreparedRegionDigest& prepared,
+                                              AuthorityHashWork* work = nullptr);
 
 // Process-local values only: never serialized or used as a cache key.
 struct AuthorityRuntimeHashes {
@@ -183,6 +188,26 @@ struct AuthorityRegionDigest {
     std::uint64_t digest;
 };
 using AuthorityRegionDigests = std::vector<AuthorityRegionDigest>;
+
+// One participating region in the session check. A frozen region contributes its cached
+// ledger stamp (the same value the composite reads); the flag is part of the digest, so peers
+// whose ledgers disagree about which regions are frozen are reported as different.
+struct SessionRegionDigest {
+    world::RegionKey key;
+    bool frozen;
+    std::uint64_t digest;
+};
+using SessionRegionDigests = std::vector<SessionRegionDigest>;
+
+// Session-check digest over the same authority state as AuthorityCaptureParts::Composite:
+// the world projection (regional digests when given, else every streamed chunk), the six
+// runtime slots, and every registered contributor. No text is formatted. Throws
+// std::invalid_argument on an unordered region list; callers treat that as a refusal.
+[[nodiscard]] std::uint64_t ComputeSessionDigest(const WorldStreamingState& state,
+                                                 std::uint64_t water_sim_cursor,
+                                                 const std::optional<SessionRegionDigests>& regions,
+                                                 const AuthorityRuntimeHashes& runtime,
+                                                 AuthorityHashWork* work = nullptr);
 
 // Owner-thread, settled inputs only. Refusal never returns a partially filled capture.
 // Absent digests select the legacy streamed slot. An empty list is a regional world.

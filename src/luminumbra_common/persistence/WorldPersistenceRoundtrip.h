@@ -7,7 +7,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -47,6 +49,13 @@ struct AuthorityHashWork {
     std::size_t runtime_hashes = 0;
     // Direct writer visits, counting shared terrain values only once per encoding.
     std::size_t serialized_terrain_elements = 0;
+    // Array elements folded straight into the binary session digest. The session check never
+    // writes canonical text, so it leaves the two serialized counters above at zero.
+    std::size_t digested_elements = 0;
+    // Bytes folded into every binary session digest stream, counting the nested digests once each.
+    std::uint64_t digest_bytes = 0;
+    // Session checksums computed (one per SessionPlayers::Hash that reaches the world digest).
+    std::uint64_t digest_calls = 0;
 };
 
 struct WorldPersistenceRoundtripCheck {
@@ -176,6 +185,24 @@ bool ValidateWorldStreamingChunkFormatJson(const std::string& chunk_json,
 std::string ComputeWorldStreamingStateHash(const WorldStreamingState& state,
                                            std::uint64_t water_sim_cursor = 0,
                                            AuthorityHashWork* work = nullptr);
+
+// Session-check digests. Binary, fast, and valid only between peers running this build: they are
+// never saved, replayed or compared with the canonical text hashes above, which keep their bytes.
+// Both walk the same chunk field lists as those hashes (the world-hash selection and the region
+// projection), so a field that feeds one feeds the other.
+// All sim-truth chunk fields of the streamed set, in canonical chunk-id order, plus the cursor.
+std::uint64_t ComputeWorldStreamingStateSessionDigest(const WorldStreamingState& state,
+                                                      std::uint64_t water_sim_cursor,
+                                                      AuthorityHashWork* work = nullptr);
+// The region content projection: chunks with simulation authority in strictly increasing id
+// order, then the ground-object and field-page bytes of the region.
+std::uint64_t ComputeRegionSessionDigest(std::span<const std::shared_ptr<Chunk>> chunks,
+                                         std::string_view ground_object_bytes,
+                                         std::string_view field_page_bytes,
+                                         AuthorityHashWork* work = nullptr);
+// Names of the chunk fields each digest folds in, for coverage tests.
+std::vector<std::string> SessionDigestWorldFields_for_testing();
+std::vector<std::string> SessionDigestRegionFields_for_testing();
 
 // Active-region freeze identity: voxel/material and water solver contents only.
 // Caller filters incomplete live/parked inputs; durable edited records allow every lifecycle.

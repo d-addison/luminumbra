@@ -238,6 +238,7 @@ class SimBudgetGateTests(unittest.TestCase):
                                    backlog_growth=17, drain_steps=3),
             "water_upload": dict(uploaded_bytes=1048576, uploads=4, backlog=17,
                                  backlog_growth=17, drain_steps=5),
+            "session_digest": dict(calls=1, bytes_folded=40000),
         })
         registration = (root / "test/CMakeLists.txt").read_text(encoding="utf-8")
         cmake = re.sub(r"#[^\n]*", "", registration)

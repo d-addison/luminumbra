@@ -1288,6 +1288,12 @@ public:
                            Persistence::AuthorityCaptureParts parts,
                            Persistence::AuthoritySubHashMask requested,
                            Persistence::AuthorityHashWork* work = nullptr);
+    // The multiplayer session check: a binary digest over the same authority state as the
+    // Composite capture (every chunk or region, runtime slots and contributors), built without
+    // formatting any text. Host and guests compare it every few ticks; it is not a save, replay
+    // or checkpoint hash and never equals one. Empty where CaptureAuthorityHashes would refuse.
+    [[nodiscard]] std::optional<std::uint64_t>
+    CaptureSessionDigest(Persistence::AuthorityHashWork* work = nullptr);
     [[nodiscard]] bool IsSimulationTickBoundary() const {
         return !m_activeRegionsEnabled || (!m_simulationBatchInProgress && m_regionWork.empty());
     }

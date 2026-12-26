@@ -47,6 +47,10 @@
       "backlog": 128,
       "backlog_growth": 64,
       "drain_steps": 64
+    },
+    "session_digest": {
+      "calls": 1,
+      "bytes_folded": 40000
     }
   }
 }

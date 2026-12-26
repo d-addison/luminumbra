@@ -3,6 +3,7 @@
 #include "../ai/BodyWish.h"
 #include "../core/IntegerPrimitives.h"
 #include "../core/Log.h"
+#include "../core/SessionDigest.h"
 #include "../net/SessionProof.h"
 #include "../persistence/WorldPersistenceRoundtrip.h"
 #include "../persistence/WorldSaveService.h"
@@ -334,16 +335,33 @@ bool SessionPlayers::Apply(GameSession& session,
 }
 
 std::optional<std::uint64_t> SessionPlayers::Hash(GameSession& session) const {
-    const auto world =
-        session.CaptureAuthorityHashes({}, Persistence::AuthorityCaptureParts::Composite);
+    return Hash(session, nullptr);
+}
+
+std::optional<std::uint64_t> SessionPlayers::Hash(GameSession& session,
+                                                  Persistence::AuthorityHashWork* work) const {
+    // The check is a binary digest: the saved text hashes keep their bytes, but nothing here
+    // formats state as text, because this runs on the host every kHashTicks ticks.
+    const auto world = session.CaptureSessionDigest(work);
     std::string avatars, players, actions;
-    if (!world.capture || !session.CaptureOwnerContinuation(avatars))
+    if (!world || !session.CaptureOwnerContinuation(avatars))
         return std::nullopt;
     m_roster.Capture(players);
     m_actions.Capture(actions);
-    const std::string text =
-        world.capture->composite + Persistence::StableChecksum(avatars) + players + actions;
-    return Core::Fnv1a64(text.data(), text.size(), Core::kFnv1a64StandardBasis);
+    Core::SessionDigest digest;
+    digest.Label("session3");
+    digest.U64(*world);
+    digest.Label("avatars");
+    digest.String(avatars);
+    digest.Label("players");
+    digest.String(players);
+    digest.Label("actions");
+    digest.String(actions);
+    if (work) {
+        work->digested_elements += avatars.size() + players.size() + actions.size();
+        work->digest_bytes += digest.Length();
+    }
+    return digest.Finish();
 }
 
 bool FindSessionSpawn(GameSession& session,

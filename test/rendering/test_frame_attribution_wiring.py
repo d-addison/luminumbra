@@ -3795,7 +3795,8 @@ class FrameAttributionWiring(unittest.TestCase):
         data = json.loads(read(ROOT / "test/fixtures/deterministic-work-budgets.json"))
         self.assertEqual(data["schema"], "luminumbra.deterministic_work_budgets.v1")
         self.assertEqual(set(data["limits"]),
-                         {"idle", "foliage", "simulation", "terrain_upload", "water_upload"})
+                         {"idle", "foliage", "simulation", "terrain_upload", "water_upload",
+                          "session_digest"})
         for limits in data["limits"].values():
             self.assertTrue(limits)
             for name, limit in limits.items():

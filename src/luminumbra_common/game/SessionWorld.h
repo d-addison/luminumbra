@@ -82,6 +82,10 @@ public:
     // Covers the world and the exact state of every avatar and player. Empty when the
     // world is not at a boundary that can be captured.
     [[nodiscard]] std::optional<std::uint64_t> Hash(GameSession& session) const;
+    // The same value, also counting what was folded. Tests use the count to prove the check
+    // never formats state as text again: serialized_* stay zero while digested_elements grows.
+    [[nodiscard]] std::optional<std::uint64_t> Hash(GameSession& session,
+                                                    Persistence::AuthorityHashWork* work) const;
     [[nodiscard]] const World::SessionRoster& roster() const {
         return m_roster;
     }

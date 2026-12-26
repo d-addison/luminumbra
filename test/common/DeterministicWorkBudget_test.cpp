@@ -859,7 +859,7 @@ TEST(DeterministicWorkBudget, OccupiedPromotionLaneKeepsRefusedCandidatesInBackl
 
 TEST(DeterministicWorkBudget, EveryPinnedLimitRejectsAnInjectedExcess) {
     const auto data = TestSupport::WorkBudgetData();
-    ASSERT_EQ(data.size(), 5u);
+    ASSERT_EQ(data.size(), 6u);
     for (const auto& [scenario, values] : data.items()) {
         (void)values;
         const auto limits = WorkLimits(scenario);
