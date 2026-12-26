@@ -25,8 +25,12 @@
         <!-- What the use keys do to the thing in reach, low in the center. Filled by the client. -->
         <div class="hud-use hidden" id="use_prompt"></div>
         <!-- What the body needs, low on the left. A row shows below data-low percent and is marked
-             below data-bad, or for a moment after a change. data-cue is heard when it gets worse. -->
+             below data-bad, or for a moment after a change. data-cue is heard when it gets worse.
+             data-drop also shows it for a moment after it fell that many percent at once. -->
         <div class="hud-needs hidden" id="needs_panel">
+            <div class="hud-need hidden" data-need="health" data-low="60" data-bad="30" data-drop="1" data-cue="body_breath">
+                <span class="hud-need-name">Health</span><div class="hud-need-track"><div class="hud-need-bar"></div></div>
+            </div>
             <div class="hud-need hidden" data-need="food" data-low="50" data-bad="25" data-cue="body_breath">
                 <span class="hud-need-name">Food</span><div class="hud-need-track"><div class="hud-need-bar"></div></div>
             </div>
@@ -40,6 +44,8 @@
                 <span class="hud-need-name">Energy</span><div class="hud-need-track"><div class="hud-need-bar"></div></div>
             </div>
         </div>
+        <!-- What happened to a player who died, and when they return. Filled by the client. -->
+        <div class="hud-use hud-down hidden" id="down_notice"></div>
         <div id="notification" class="notification hidden">
             <span id="notification_text"></span>
         </div>

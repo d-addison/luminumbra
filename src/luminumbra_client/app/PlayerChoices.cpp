@@ -383,6 +383,14 @@ void WirePlayerChoices(SettingsBridge& bridge, PlayerChoicesHost host) {
                     set(config.user().color_vision);
             },
         .unavailable = available};
+    // The world is told by DeathCostChoice while the player is in it.
+    bridge.fields["setting_death_cost"] = {
+        .read = [&config](const std::string&) -> Value { return config.user().death_cost; },
+        .write =
+            [&config](const std::string&, const Value& next) {
+                config.user().death_cost = std::get<std::string>(next);
+            },
+        .unavailable = available};
     bridge.fields["setting_language"] = {
         .read = [&config](const std::string&) -> Value { return config.user().language; },
         .write =

@@ -92,8 +92,13 @@ SettingsParameters(const std::vector<UI::Language>& languages = {}) {
                  "automatic",
                  {"automatic", "speakers", "headphones"}),
           Choice("setting_audio_preset", "Loudness", "natural", {"natural", "clear", "night"})});
+    auto death_cost =
+        Choice("setting_death_cost", "When you die", "drop", {"drop", "keep", "lose"});
+    death_cost.choice_labels = {
+        "Drop what you carry", "Keep what you carry", "Lose what you carry"};
     page("controls",
-         {{"setting_mouse_sensitivity", "Look sensitivity", 0.025, 0.01, 1, 0.005},
+         {std::move(death_cost),
+          {"setting_mouse_sensitivity", "Look sensitivity", 0.025, 0.01, 1, 0.005},
           {"setting_invert_look", "Invert look up and down", false}});
     auto color_vision = Choice("setting_color_vision",
                                "Colour vision",
@@ -210,7 +215,7 @@ inline bool RegisterGameScreens(UI::ScreenRegistry& registry) {
         "Heads-up display",
         "",
         "",
-        {"farming_panel", "farm_inv", "farm_crop", "use_prompt", "needs_panel"});
+        {"farming_panel", "farm_inv", "farm_crop", "use_prompt", "needs_panel", "down_notice"});
     add("hud_layout.rml", "Edit display", "hud_scale", "settings.rml");
     // Elements of the in-game display: name, default place and expected size in dp. A new
     // element needs only an entry here and its markup in hud.rml. Mark a warning the player
@@ -223,7 +228,12 @@ inline bool RegisterGameScreens(UI::ScreenRegistry& registry) {
              {.id = "needs_panel",
               .name = "Needs",
               .anchor = {-1, 1, 28, 28},
-              .size = {200, 102},
+              .size = {200, 124},
+              .essential = true},
+             {.id = "down_notice",
+              .name = "Death notice",
+              .anchor = {0, -1, 0, 200},
+              .size = {360, 90},
               .essential = true},
              {"texture_pool_meter", "Texture memory", {-1, -1, 28, 24}, {340, 50}}}) {
         if (!registry.Hud().Register(std::move(element)))

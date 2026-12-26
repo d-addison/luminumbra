@@ -25,7 +25,8 @@ std::string UpdateNeedsPanel(Rml::Element& panel,
             continue;
         rows.push_back({static_cast<Need>(need - kNeedNames.begin()),
                         element->GetAttribute<int>("data-low", 0),
-                        element->GetAttribute<int>("data-bad", 0)});
+                        element->GetAttribute<int>("data-bad", 0),
+                        element->GetAttribute<int>("data-drop", 0)});
         elements.push_back(element);
     }
     std::string cue;

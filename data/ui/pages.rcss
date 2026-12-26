@@ -54,6 +54,7 @@ body#hud_layout { background-color: transparent; decorator: none; }
     background-color: $papereb; border: 1dp $rule; border-top-color: $accent;
 }
 .hud-use strong { color: $accent; }
+.hud-down { bottom: auto; top: 30%; width: 360dp; }
 .hud-use-reason { color: $muted; font-size: 0.9375rem; }
 .hud-needs {
     position: absolute; box-sizing: border-box; bottom: 28dp; left: 28dp;

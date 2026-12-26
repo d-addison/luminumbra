@@ -77,10 +77,10 @@ TEST_F(NeedsPanelTest, OnlyWhatIsLowIsOnTheScreen) {
     for (const auto need : kNeedNames)
         ASSERT_NE(row(need), nullptr) << need;
     NeedsDisplay display;
-    EXPECT_EQ(UpdateNeedsPanel(*panel, display, NeedValues{100, 100, 100, 100}, "a", 0), "");
+    EXPECT_EQ(UpdateNeedsPanel(*panel, display, NeedValues{100, 100, 100, 100, 100}, "a", 0), "");
     EXPECT_TRUE(panel->IsClassSet("hidden"));
 
-    EXPECT_NE(UpdateNeedsPanel(*panel, display, NeedValues{40, 100, 100, 100}, "a", 1), "");
+    EXPECT_NE(UpdateNeedsPanel(*panel, display, NeedValues{40, 100, 100, 100, 100}, "a", 1), "");
     EXPECT_FALSE(panel->IsClassSet("hidden"));
     EXPECT_FALSE(row("food")->IsClassSet("hidden"));
     EXPECT_TRUE(row("food")->IsClassSet("low"));
@@ -92,15 +92,34 @@ TEST_F(NeedsPanelTest, OnlyWhatIsLowIsOnTheScreen) {
     EXPECT_GT(track, 0.0f);
     EXPECT_NEAR(bar->GetBox().GetSize().x, track * 0.4f, 1.0f);
 
-    EXPECT_EQ(UpdateNeedsPanel(*panel, display, NeedValues{39, 100, 100, 100}, "a", 2), "")
+    EXPECT_EQ(UpdateNeedsPanel(*panel, display, NeedValues{39, 100, 100, 100, 100}, "a", 2), "")
         << "a cue is heard once";
-    (void)UpdateNeedsPanel(*panel, display, NeedValues{10, 100, 100, 100}, "a", 3);
+    (void)UpdateNeedsPanel(*panel, display, NeedValues{10, 100, 100, 100, 100}, "a", 3);
     EXPECT_TRUE(row("food")->IsClassSet("bad"));
     EXPECT_FALSE(row("food")->IsClassSet("low"));
+
+    // A hit shows health for a moment, and no other need.
+    (void)UpdateNeedsPanel(*panel, display, NeedValues{100, 100, 100, 100, 100}, "b", 10);
+    EXPECT_TRUE(panel->IsClassSet("hidden"));
+    (void)UpdateNeedsPanel(*panel, display, NeedValues{100, 100, 90, 90, 90}, "b", 11);
+    EXPECT_FALSE(row("health")->IsClassSet("hidden"));
+    EXPECT_FALSE(row("health")->IsClassSet("low"));
+    EXPECT_TRUE(row("energy")->IsClassSet("hidden"));
 
     // No own body, such as in the free camera.
     EXPECT_EQ(UpdateNeedsPanel(*panel, display, std::nullopt, "a", 4), "");
     EXPECT_TRUE(panel->IsClassSet("hidden"));
+}
+
+TEST_F(NeedsPanelTest, TheDeathNoticeHasItsPlace) {
+    auto* page = Open("hud");
+    ASSERT_NE(page, nullptr);
+    auto* notice = page->GetElementById("down_notice");
+    ASSERT_NE(notice, nullptr);
+    EXPECT_TRUE(notice->IsClassSet("hidden"));
+    const auto* element = ui_->Documents().Hud().Find("down_notice");
+    ASSERT_NE(element, nullptr);
+    EXPECT_TRUE(element->essential);
 }
 
 TEST_F(NeedsPanelTest, ThePlayerCanMoveItButNotHideIt) {

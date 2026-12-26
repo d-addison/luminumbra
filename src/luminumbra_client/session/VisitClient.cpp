@@ -132,6 +132,10 @@ bool VisitClient::AskAt(world::SessionActionKind kind, const Vec3& at, std::uint
     return guest && guest->Do(kind, at, subject);
 }
 
+bool VisitClient::ChooseDeathCost(std::uint32_t cost, const Vec3& eye) {
+    return AskAt(world::SessionActionKind::ChooseDeathCost, eye, cost);
+}
+
 bool VisitClient::ActAt(world::SessionActionKind kind, const Vec3& aim) {
     auto* const guest = m_state->play.visit().guest();
     if (!guest || !guest->Do(kind, aim))

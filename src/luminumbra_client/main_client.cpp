@@ -1912,6 +1912,29 @@ static void ShowVisitAnswers(const PlayerVerbs& verbs,
 
 static const std::optional<glm::vec3> kNoRayOrigin;
 
+// Tells the world what death costs this player, whenever it does not know the saved choice.
+static void TellDeathCost(Luminumbra::Client::App::DeathCostChoice& choice,
+                          std::string_view chosen,
+                          Luminumbra::world::GameSession& session,
+                          Luminumbra::Client::VisitClient* visit,
+                          const glm::vec3& eye) {
+    const auto body = visit ? visit->body_id() : Luminumbra::Client::App::LoneAvatar(session);
+    const auto cost = choice.Update(session, body, chosen, glfwGetTime());
+    if (!cost)
+        return;
+    if (visit) {
+        (void)visit->ChooseDeathCost(*cost, eye);
+        return;
+    }
+    const auto result = session.SubmitCommand("health.death_cost " + std::to_string(body) + ' ' +
+                                                  std::to_string(*cost),
+                                              {Luminumbra::Commands::EntryPoint::Shortcut,
+                                               Luminumbra::Commands::Authority::Authoritative});
+    if (result.status != Luminumbra::Commands::Status::Queued &&
+        result.status != Luminumbra::Commands::Status::Ok)
+        LUMINUMBRA_CORE_WARN("The cost of death: {}", result.message);
+}
+
 static void HandlePlayerVerbs(ClientAppContext& g_app,
                               GLFWwindow* window,
                               GameState currentState,
@@ -3121,7 +3144,8 @@ int main(int argc, char* argv[]) {
         std::vector<Luminumbra::Client::WorldGenParam> params;
         std::string id;
         bool wildfire = false; // the rule of a created world
-        bool survival = false; // its other rule
+        bool survival = false; // its other rules
+        bool players_hurt = true;
     };
     Luminumbra::Client::WorldEntry<EntryRequest> world_entry;
     // GLFW callbacks cannot capture main's locals. These point to the entry
@@ -4400,15 +4424,16 @@ int main(int argc, char* argv[]) {
                 const std::vector<Luminumbra::Client::WorldGenParam>& params) {
                 const Luminumbra::Client::Attribution::PhaseScope callback_phase(
                     Luminumbra::Client::Attribution::Phase::WorldCreateCallback);
-                world_entry.request(
-                    EntryRequest{.create = true,
-                                 .name = name,
-                                 .seed = seed,
-                                 .world_type = type,
-                                 .params = params,
-                                 .id = {},
-                                 .wildfire = g_uiManager->GetWorldCreationPreviewState().wildfire,
-                                 .survival = g_uiManager->GetWorldCreationPreviewState().survival});
+                world_entry.request(EntryRequest{
+                    .create = true,
+                    .name = name,
+                    .seed = seed,
+                    .world_type = type,
+                    .params = params,
+                    .id = {},
+                    .wildfire = g_uiManager->GetWorldCreationPreviewState().wildfire,
+                    .survival = g_uiManager->GetWorldCreationPreviewState().survival,
+                    .players_hurt = g_uiManager->GetWorldCreationPreviewState().players_hurt});
             });
         g_uiManager->SetCharacterChoice(
             [&] {
@@ -6328,7 +6353,8 @@ int main(int argc, char* argv[]) {
                 // tick and is saved with the world.
                 for (const auto& [chosen, command, name] :
                      {std::tuple{request.wildfire, "danger.wildfire 1", "Wildfire"},
-                      std::tuple{request.survival, "needs.survival 1", "Survival"}}) {
+                      std::tuple{request.survival, "needs.survival 1", "Survival"},
+                      std::tuple{!request.players_hurt, "health.players_hurt 0", "Peace"}}) {
                     if (!request.create || !chosen)
                         continue;
                     const auto rule = gameSession->SubmitCommand(
@@ -9503,6 +9529,14 @@ int main(int argc, char* argv[]) {
                                       observedFrame,
                                       gameSession.visiting() ? together.get() : nullptr,
                                       g_uiManager.get());
+                    if (g_localPlayer && gameSession && currentState == GameState::IN_GAME &&
+                        !scenario_config.active())
+                        TellDeathCost(
+                            g_app.hud.game->deathCost,
+                            g_systemConfig.user().death_cost,
+                            *gameSession,
+                            gameSession.visiting() ? together.get() : nullptr,
+                            g_localPlayer->RayOrigin().value_or(glm::vec3(g_camera->Position)));
                     // Free camera screenshot + farming HUD (app/DebugOverlays.cpp).
                     // Render-side, read-only observer.
                     if (g_localPlayer)

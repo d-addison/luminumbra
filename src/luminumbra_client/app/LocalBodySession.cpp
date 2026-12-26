@@ -43,6 +43,16 @@ std::int32_t BodyYaw(float camera_yaw) {
     return (units % body::kYawUnitsPerTurn + body::kYawUnitsPerTurn) % body::kYawUnitsPerTurn;
 }
 
+// No body gets farther than this in the ticks of one frame.
+bool Near(const body::BodyState& before, const body::BodyState& after) {
+    constexpr std::int64_t kJumpMm = 2000;
+    for (std::size_t axis = 0; axis < 3; ++axis) {
+        const auto step = after.position_mm[axis] - before.position_mm[axis];
+        if (step > kJumpMm || step < -kJumpMm)
+            return false;
+    }
+    return true;
+}
 } // namespace
 
 LocalBodySession::LocalBodySession(world::GameSession& session,
@@ -187,15 +197,9 @@ bool LocalBodySession::Follow() {
 }
 
 void LocalBodySession::ShowRemote(const body::BodyState& state) {
-    // Farther than any body gets in the ticks of one frame.
-    constexpr std::int64_t kJumpMm = 2000;
     const auto* predicted = m_remote->Predicted();
     const auto& shown = predicted ? *predicted : state;
-    bool close = state.session_epoch == m_current.session_epoch;
-    for (std::size_t axis = 0; axis < 3; ++axis) {
-        const auto step = shown.position_mm[axis] - m_current.position_mm[axis];
-        close = close && step <= kJumpMm && step >= -kJumpMm;
-    }
+    const bool close = state.session_epoch == m_current.session_epoch && Near(m_current, shown);
     m_previous = close ? m_current : shown;
     m_current = shown;
     GatherCover();
@@ -360,7 +364,9 @@ void LocalBodySession::AfterTick(std::uint64_t) {
 }
 
 void LocalBodySession::Observe(const body::BodyState& state) {
-    m_previous = state.tick == m_current.tick + 1 ? m_current : state;
+    // A body that returned after its death is not drawn on the way there.
+    const bool next = state.tick == m_current.tick + 1 && Near(m_current, state);
+    m_previous = next ? m_current : state;
     m_current = state;
     Hear(state);
     GatherCover();
