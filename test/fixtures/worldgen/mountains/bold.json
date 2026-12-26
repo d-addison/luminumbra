@@ -1,0 +1,62 @@
+{
+  "name": "Mountainous (Bold)",
+  "description": "High alpine spines separated by deep basins",
+  "schema_rev": 9,
+  "generation_params": {
+    "terrain": {
+      "surface_sampling_revision": 3,
+      "base_frequency": 0.004,
+      "base_amplitude": 70.0,
+      "octaves": 6,
+      "persistence": 0.5,
+      "lacunarity": 2.0,
+      "height_offset": 10.0,
+      "shaping": {
+        "continentalness_frequency": 0.0004,
+        "erosion_frequency": 0.0007,
+        "peaks_frequency": 0.001,
+        "peaks_amplitude": 150,
+        "domain_warp_amplitude": 44,
+        "domain_warp_frequency": 0.0015,
+        "continental_spline": [[-1, -42], [-0.2, -2], [0.1, 16], [0.4, 135], [0.7, 185], [1, 200]],
+        "erosion_spline": [
+          [-1, 0.5], [-0.6, 0.36], [-0.35, 0.25], [0, 0.18], [0.4, 0.13], [1, 0.1]
+        ],
+        "peaks_spline": [[-1, 0], [0.15, 0.04], [0.58, 0.68], [1, 1]]
+      },
+      "island_mask_enabled": false,
+      "island_mask_frequency": 0.0004,
+      "hydro": {
+        "enabled": true,
+        "iterations": 9,
+        "cell_size_m": 8.0,
+        "talus_height": 2.8,
+        "thermal_rate": 0.3,
+        "solubility": 0.06,
+        "deposition": 0.15,
+        "sediment_capacity": 0.35,
+        "max_offset": 14.0
+      }
+    },
+    "biomes": {
+      "table": "common/atlas_biomes.json",
+      "temperature_frequency": 0.003,
+      "humidity_frequency": 0.004,
+      "relief_enabled": true
+    },
+    "features": {
+      "caves_enabled": true,
+      "cave_frequency": 0.03,
+      "rivers_enabled": true,
+      "river_frequency": 0.0008,
+      "river_depth": 4.0,
+      "river_pv_min": -1.0,
+      "river_pv_max": -0.82,
+      "river_max_carve": 12.0,
+      "lakes_enabled": true,
+      "cliffs_enabled": true,
+      "structures_enabled": true,
+      "surface_breaks_enabled": true
+    }
+  }
+}
