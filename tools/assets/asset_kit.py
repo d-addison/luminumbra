@@ -345,9 +345,74 @@ def report_variety(messages, admission, warning_sink=None):
             warnings.warn(message, stacklevel=3)
 
 
+STAGE_LIMITS = {
+    "sprout": (1200, 1),
+    "young": (4000, 2),
+    "adult": (12000, 4),
+    "old": (10000, 4),
+    "dead": (6000, 3),
+}
+
+
+def check_lods(lods, part_id, v2, file_names, used, lod_files):
+    require(isinstance(lods, list) and 1 <= len(lods) <= (5 if v2 else 4),
+            f"invalid LOD count {part_id}")
+    previous = 0
+    seen: list[str] = []
+    for lod in lods:
+        require(not isinstance(lod, dict) or "sound_id" not in lod,
+                f"per-LOD sound change {part_id}")
+        fields(lod, ("level", "glb"), ("max_deviation_m",) if v2 else ())
+        require(is_unsigned(lod["level"]) and lod["level"] == len(seen),
+                f"non-contiguous LOD {part_id}")
+        if "max_deviation_m" in lod:
+            require(valid_deviation(lod["max_deviation_m"], previous),
+                    f"invalid max_deviation_m {part_id} LOD{len(seen)}")
+            previous = lod["max_deviation_m"]
+        name = lod["glb"]
+        require(isinstance(name, str), "unresolved GLB")
+        require(name in file_names, f"unresolved GLB {name}")
+        require(name not in seen, f"repeated LOD file {part_id}")
+        seen.append(name)
+        used.add(name)
+        lod_files.add(name)
+    return seen
+
+
+def check_growth(part, file_names, used, lod_files):
+    growth = part["plant_growth"]
+    fields(growth, ("schema", "root", "up", "texture_page", "grows", "stages"))
+    require(growth["schema"] == "luminumbra.plant_growth.v1", "invalid plant_growth schema")
+    vec3(growth["root"], 0, 0, "plant root")
+    require(growth["up"] == "+Y", "invalid plant up")
+    ident(growth, "texture_page")
+    require(isinstance(growth["grows"], bool), "grows must be a boolean")
+    stages = growth["stages"]
+    require(isinstance(stages, list) and len(stages) == len(STAGE_LIMITS),
+            "expected five plant stages")
+    seen = set()
+    for name, row in zip(STAGE_LIMITS, stages):
+        fields(row, ("stage", "lods"), ("closeup_triangles", "closeup_reason"))
+        require(row["stage"] == name, f"expected plant stage {name}")
+        if "closeup_triangles" in row or "closeup_reason" in row:
+            require(name in ("adult", "old"), "closeup requires adult or old")
+            cap = row.get("closeup_triangles")
+            require(is_unsigned(cap) and 1 <= cap <= 20000, "invalid closeup_triangles")
+            reason = row.get("closeup_reason")
+            require(isinstance(reason, str) and reason.strip(" \t\r\n\f\v"),
+                    "invalid closeup_reason")
+        keys = check_lods(row["lods"], f"{part['id']} {name}", True, file_names, used, lod_files)
+        require(len(keys) == len(part["lods"]), f"plant LOD count mismatch {name}")
+        if name == "adult":
+            require(row["lods"] == part["lods"], "adult LOD mismatch")
+        require(seen.isdisjoint(keys), f"repeated plant GLB {name}")
+        seen.update(keys)
+
+
 def part_files(part):
-    for lod in part["lods"]:
-        yield lod["glb"], lod["level"]
+    for row in part.get("plant_growth", {}).get("stages", [part]):
+        for lod in row["lods"]:
+            yield lod["glb"], lod["level"]
     fracture = part.get("prop", {}).get("fracture")
     if fracture:
         yield fracture, None
@@ -379,14 +444,74 @@ def material_warnings(counts):
             for name, count in sorted(counts.items()) if count > UNTINTED_PART_LIMIT]
 
 
-def check_library_parts(parts, glbs, library, v2):
+def check_plant_members(parts, read, library, warning_sink):
+    """Check each use against its stage budget even when variants share a member."""
+    from kit_geometry import plant_matches, plant_model
+
+    models = {}
+
+    def load(name, growth, byte_limit, where):
+        key = name, growth["grows"], growth["texture_page"]
+        cached = models.get(key)
+        data = None if cached else read(name)
+        size = cached[1] if cached else len(data)
+        if byte_limit is not None:
+            require(size <= byte_limit, f"byte budget exceeded {where} limit {byte_limit}")
+        if cached:
+            return cached[0]
+        try:
+            model = plant_model(name, data, growth, library)
+        except kit_contract.Refusal as error:
+            raise KitError(f"{name}: {error.rule}") from error
+        except (KeyError, IndexError, TypeError, ValueError, AttributeError,
+                OverflowError, RecursionError) as error:
+            raise KitError(f"invalid detail GLB {name}") from error
+        models[key] = model, size
+        return model
+
+    for part in parts:
+        if "plant_growth" not in part:
+            continue
+        growth = part["plant_growth"]
+        reference = None
+        previous = {}
+        for stage in growth["stages"]:
+            label = stage["stage"]
+            normal, mib = STAGE_LIMITS[label]
+            byte_limit = (6 if "closeup_triangles" in stage else mib) * kit_contract.MIB
+            caps = (stage.get("closeup_triangles", normal), normal * 60 // 100,
+                    normal * 35 // 100, normal * 20 // 100, LOD4_MAX_TRIANGLES)
+            for lod in stage["lods"]:
+                name, level = lod["glb"], lod["level"]
+                where = f"{part['id']} {label} LOD{level}"
+                model = load(name, growth, byte_limit if level == 0 else None, where)
+                cap = caps[level]
+                require(0 < model.triangles <= cap,
+                        f"triangle budget exceeded {where} limit {cap}")
+                check_detail(part, level, model.triangles, model.edge)
+                if reference is None:
+                    reference = model
+                require(model.slots == reference.slots, f"plant material slots mismatch {where}")
+                require(model.page == reference.page, f"plant texture page mismatch {where}")
+                if growth["grows"] and level in previous:
+                    if not plant_matches(previous[level], model.initial):
+                        warning_sink.append(f"plant initial bounds differ by over 25% {where}")
+                previous[level] = model.finished
+    return {key[0]: model for key, (model, _) in models.items()}
+
+
+def check_library_parts(parts, glbs, library, v2, warning_sink=None):
     """Join each library slot to the owning prop, once per LOD, after inventory checks."""
     from kit_geometry import indexed_triangles, texture_edge
 
-    cache = {}
-    measurements = {}
-    wind_glbs = set()
+    advisories = []
+    plants = check_plant_members(parts, glbs.__getitem__, library, advisories)
+    cache = {name: model.library_rows for name, model in plants.items()}
+    measurements = {name: (model.triangles, model.edge) for name, model in plants.items()}
+    wind_glbs = set(plants)
     for part in parts:
+        if "plant_growth" in part:
+            continue
         for name, level in part_files(part):
             if name not in cache:
                 data = glbs[name]
@@ -431,6 +556,11 @@ def check_library_parts(parts, glbs, library, v2):
             validate_wind_lods(parts, wind_glbs)
         except ValueError as error:
             raise KitError(str(error)) from error
+    if warning_sink is not None:
+        warning_sink.extend(advisories)
+    else:
+        for message in advisories:
+            warnings.warn(message, stacklevel=3)
     return library_usage(parts, cache, library)
 
 
@@ -496,6 +626,9 @@ def load_manifest(
         if is_prop:
             require("prop" in part, "unexpected kit fields")
             fields(part, ("id", "kind", "lods", "prop"), ("detail_role", "detail_tier"))
+        elif v2 and isinstance(part, dict) and "plant_growth" in part:
+            fields(part, ("id", "kind", "sound_id", "lods", "plant_growth"))
+            require(part["kind"] == "scatter", "plant_growth requires scatter")
         else:
             fields(part, ("id", "kind", "sound_id", "lods"))
         part_id = ident(part, "id")
@@ -509,24 +642,9 @@ def load_manifest(
             require(sound not in sounds, f"duplicate sound_id {sound}")
             sounds.add(sound)
         lods = part["lods"]
-        require(isinstance(lods, list) and 1 <= len(lods) <= (5 if v2 else 4), f"invalid LOD count {part_id}")
-        previous = 0
-        seen: list[str] = []
-        for lod in lods:
-            require(not isinstance(lod, dict) or "sound_id" not in lod, f"per-LOD sound change {part_id}")
-            fields(lod, ("level", "glb"), ("max_deviation_m",) if v2 else ())
-            require(is_unsigned(lod["level"]) and lod["level"] == len(seen), f"non-contiguous LOD {part_id}")
-            if "max_deviation_m" in lod:
-                require(valid_deviation(lod["max_deviation_m"], previous),
-                        f"invalid max_deviation_m {part_id} LOD{len(seen)}")
-                previous = lod["max_deviation_m"]
-            name = lod["glb"]
-            require(isinstance(name, str), "unresolved GLB")
-            require(name in file_names, f"unresolved GLB {name}")
-            require(name not in seen, f"repeated LOD file {part_id}")
-            seen.append(name)
-            used.add(name)
-            lod_files.add(name)
+        check_lods(lods, part_id, v2, file_names, used, lod_files)
+        if "plant_growth" in part:
+            check_growth(part, file_names, used, lod_files)
         if is_prop:
             fracture = check_prop(part["prop"], materials, file_names)
             require(len(lods) < 5 or not part["prop"].get("morph"), f"invalid LOD count {part_id}")
@@ -547,11 +665,20 @@ def load_manifest(
         require(SHA_RE.fullmatch(pin) is not None, f"invalid fracture sidecar pin {name}")
         if glbs is not None:
             check_fracture_bytes(name, glbs.get(name, b""), pin, files[glb])
-    counts = check_library_parts(parts, glbs, library, v2) if glbs is not None else Counter()
+    counts = Counter()
+    if glbs is not None:
+        counts = check_library_parts(parts, glbs, library, v2, warning_sink)
     try:
         messages = kit_contract.variant_warnings(manifest, strict)
     except kit_contract.Refusal as error:
         raise KitError(error.where["reason"]) from error
+    if any("plant_growth" in part for part in parts):
+        trees = {key for anchor in manifest.get("tree_species", [])
+                 for key in manifest["species_variants"][anchor]}
+        for part in parts:
+            for row in part.get("plant_growth", {}).get("stages", []):
+                require("closeup_triangles" not in row or part["id"] in trees,
+                        "closeup requires tree_species")
     if bundle["count"] == 1:
         messages.extend(material_warnings(counts))
     report_variety(messages, admission, warning_sink)

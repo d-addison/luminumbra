@@ -1320,11 +1320,13 @@ read only the mask, such as bakes, still see a consistent freedom value. Wood
 that sways with the canopy follows the same rule; only wood with all-zero
 `_WIND` weights keeps the rigid default (0,1,1,0).
 
-The static kit profile accepts only `_WIND` among underscore-prefixed
-attributes. When present, every primitive must supply one normalized
-unsigned-byte tuple per `POSITION`. Kit admission and manifest compilation
-check all authored levels of each part together. A single-file validation
-checks only that GLB. Skinned meshes and morph targets use separate profiles.
+The static kit profile accepts `_WIND` among underscore-prefixed attributes.
+Only [growing stage models](@ref prop-kit-plant-growth) also accept
+`_GROWTH_ORDER` during kit admission. When wind is present, every primitive
+must supply one normalized unsigned-byte tuple per `POSITION`.
+Kit admission and manifest compilation check all authored levels of each
+part together. A single-file validation checks only that GLB. Skinned
+meshes and morph targets use separate profiles.
 
 `asset_processor --kit` writes wind-bearing static geometry as `LMS5`.
 The 28-byte header, 32-byte vertices and 32-bit indices use the `LMSH`
@@ -1341,6 +1343,91 @@ even with nonzero A. The motion vector uses the same deformation at the
 previous frame time. Meshes without a stream retain their procedural sway
 and draw strength. Canopy level digests include the wind bytes after each
 role’s indices when present.
+
+### Plant life stages {#prop-kit-plant-growth}
+
+A v2 `scatter` part can carry one `plant_growth` object. Leave it out to
+keep the ordinary part contract. The following example shows the fields
+on one variant. Supply its usual species group and pin every named GLB
+in the same bundle's `glbs` inventory.
+
+```json
+{
+  "id": "sapling",
+  "kind": "scatter",
+  "sound_id": "sapling_rustle",
+  "lods": [{"level": 0, "glb": "adult.glb"}],
+  "plant_growth": {
+    "schema": "luminumbra.plant_growth.v1",
+    "root": [0, 0, 0],
+    "up": "+Y",
+    "texture_page": "leaves",
+    "grows": true,
+    "stages": [
+      {"stage": "sprout", "lods": [{"level": 0, "glb": "sprout.glb"}]},
+      {"stage": "young", "lods": [{"level": 0, "glb": "young.glb"}]},
+      {"stage": "adult", "lods": [{"level": 0, "glb": "adult.glb"}]},
+      {"stage": "old", "lods": [{"level": 0, "glb": "old.glb"}]},
+      {"stage": "dead", "lods": [{"level": 0, "glb": "dead.glb"}]}
+    ]
+  }
+}
+```
+
+Keep that exact stage order. Give every stage the same contiguous levels
+starting at zero, up to level four, with a distinct GLB key per stage and
+level within the part. The part's own `lods` must equal the adult rows,
+including any `max_deviation_m`. These are the levels the client still draws.
+Kit admission records and checks the other chains for future use. It does
+not select a stage, change the simulation or add save data.
+
+Use metres and keep the selected scene roots at the origin with local +Y
+pointing up. The page is a kit identifier shared across all stages and
+levels. If exporting `asset.extras.texture_page`, give it the same value.
+Keep the ordered material names and any material library references,
+texture table, texture bindings and embedded image bytes identical.
+Put the plant in the same region of the page at every level. Check UV
+placement and the actual root contact visually.
+
+Every primitive at every level must carry [wind](@ref prop-kit-wind),
+including on a dead plant. Use zero weights for a rigid plant. Export
+static indexed triangles without joints, skins, animation or morph targets.
+
+* With `grows: true`, every primitive also needs one `_GROWTH_ORDER` value
+  per `POSITION`. Export glTF `SCALAR`, `FLOAT` (5126), unnormalized.
+  Every value must be finite and in the inclusive range 0 to 1.
+* With `grows: false`, omit `_GROWTH_ORDER` on all five models and all
+  their levels. These plants still have distinct stage models.
+
+| Stage | LOD0 triangles | Maximum LOD0 GLB | LOD1 | LOD2 | LOD3 | LOD4 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| sprout | 1,200 | 1 MiB | 720 | 420 | 240 | 600 |
+| young | 4,000 | 2 MiB | 2,400 | 1,400 | 800 | 600 |
+| adult | 12,000 | 4 MiB | 7,200 | 4,200 | 2,400 | 600 |
+| old | 10,000 | 4 MiB | 6,000 | 3,500 | 2,000 | 600 |
+| dead | 6,000 | 3 MiB | 3,600 | 2,100 | 1,200 | 600 |
+
+Count all indexed triangles in the selected scene, including repeated
+instances. Count the complete stored GLB in bytes, with 1 MiB equal to
+1,048,576 bytes. Stricter limits for the part's kind still apply. LOD1,
+LOD2 and LOD3 use 60%, 35% and 20% of the **normal** LOD0 ceiling.
+
+For variants of an anchor explicitly listed in `tree_species`, an adult
+or old stage row can add both `"closeup_triangles": 18000` and
+`"closeup_reason": "Low branches frame the player's view"`. Supply a
+positive integer up to 20,000 and a nonblank explanation. Only that
+stage's LOD0 uses the declared ceiling and 6 MiB allowance. The table's
+other columns still apply.
+
+At growth value zero the layout and outline should resemble the finished
+preceding stage. Admission compares each LOD with the same preceding LOD
+after scene transforms. It measures height as Y span and width as the
+larger of X and Z spans. If no single positive uniform scale puts both
+zero-order spans within 25% of their previous values, it warns. A zero
+extent matches only another zero extent. An empty starting set also warns.
+The sprout has no predecessor. These warnings remain advisory under every
+admission policy. See [authoring plant stages](@ref parts-plant-growth)
+for the visual checks.
 
 ### Variety {#prop-kit-variety}
 
