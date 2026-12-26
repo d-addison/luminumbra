@@ -7,6 +7,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <future>
+#include <latch>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -17,6 +19,180 @@
 namespace {
 
 using namespace std::chrono_literals;
+
+template<typename Predicate>
+bool WaitUntil(Predicate ready) {
+    const auto deadline = std::chrono::steady_clock::now() + 10s;
+    while (!ready()) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return false;
+        }
+        std::this_thread::sleep_for(1ms);
+    }
+    return true;
+}
+
+TEST(JobSystemWakeTest, ConcurrentDispatchersWakeEveryIdleRound) {
+    constexpr std::size_t kWorkers = 4;
+    constexpr std::size_t kDispatchers = 8;
+    constexpr std::size_t kRounds = 32;
+    constexpr std::size_t kBurst = 16;
+    std::vector<std::atomic<int>> hits(kDispatchers * kRounds * kBurst);
+    Luminumbra::JobSystem jobs;
+    jobs.startup(kWorkers);
+    const auto idle = [&jobs] {
+        const auto stats = jobs.get_runtime_stats();
+        return stats.sleeping_workers == kWorkers && stats.queue_depth == 0;
+    };
+    ASSERT_TRUE(WaitUntil(idle));
+    for (std::size_t round = 0; round < kRounds; ++round) {
+        std::latch ready(kDispatchers);
+        std::vector<std::jthread> producers;
+        std::promise<void> start;
+        const auto gate = start.get_future().share();
+        for (std::size_t id = 0; id < kDispatchers; ++id) {
+            producers.emplace_back([&, gate, sender = round * kDispatchers + id] {
+                const auto lane = sender % 2 == 0 ? Luminumbra::JobPriority::High
+                                                  : Luminumbra::JobPriority::Normal;
+                ready.count_down();
+                gate.wait();
+                for (std::size_t offset = 0; offset < kBurst; ++offset) {
+                    const auto index = sender * kBurst + offset;
+                    jobs.dispatch([&hits, index] { ++hits[index]; }, lane);
+                }
+            });
+        }
+        ready.wait();
+        start.set_value();
+        producers.clear();
+        // No later dispatch or shutdown can rescue a stranded job.
+        ASSERT_TRUE(WaitUntil(idle)) << "round " << round;
+    }
+    for (const auto& count : hits) {
+        EXPECT_EQ(count.load(), 1);
+    }
+}
+
+TEST(JobSystemWakeTest, OversizedBatchWakesPoolOnceAndSkipsBusyWorkers) {
+    constexpr std::size_t kWorkers = 3;
+    constexpr std::size_t kJobs = 513;
+    std::atomic<std::size_t> entered{0};
+    std::atomic<bool> timed_out{false};
+    auto extra = std::make_shared<std::atomic<int>>(0);
+    Luminumbra::JobSystem jobs;
+    jobs.startup(kWorkers);
+    ASSERT_TRUE(WaitUntil([&] { return jobs.get_runtime_stats().sleeping_workers == kWorkers; }));
+    std::promise<void> release;
+    const auto gate = release.get_future().share();
+    const std::vector<Luminumbra::Job> batch(kJobs, [&, gate] {
+        ++entered;
+        if (gate.wait_for(10s) != std::future_status::ready) {
+            timed_out = true;
+        }
+    });
+    const auto handle = jobs.dispatch_batch(batch);
+    ASSERT_TRUE(WaitUntil([&] { return entered.load() == kWorkers; }));
+    const auto held = jobs.get_runtime_stats();
+    EXPECT_EQ(held.queue_depth, kJobs - kWorkers);
+    EXPECT_EQ(held.worker_wake_calls, 1u);
+    EXPECT_EQ(held.worker_wake_permits, kWorkers);
+    EXPECT_EQ(held.sleeping_workers, 0u);
+
+    const auto count = [extra] {
+        ++*extra;
+    };
+    jobs.dispatch(count);
+    jobs.dispatch_many(std::vector<Luminumbra::Job>(kJobs, count), Luminumbra::JobPriority::High);
+    EXPECT_TRUE(jobs.try_dispatch(
+        +[](void* data) { ++*static_cast<std::atomic<int>*>(data); }, extra, 2 * kJobs));
+    EXPECT_EQ(jobs.get_runtime_stats().high_priority_queue_depth, kJobs);
+    EXPECT_EQ(jobs.get_runtime_stats().worker_wake_calls, held.worker_wake_calls);
+    release.set_value();
+    ASSERT_TRUE(WaitUntil([&] { return jobs.get_runtime_stats().sleeping_workers == kWorkers; }));
+    ASSERT_TRUE(handle.counter);
+    ASSERT_EQ(handle.counter->load(), 0);
+    jobs.wait(handle);
+    EXPECT_FALSE(timed_out.load());
+    EXPECT_EQ(entered.load(), kJobs);
+    EXPECT_EQ(extra->load(), static_cast<int>(kJobs) + 2);
+}
+
+TEST(JobSystemWakeTest, ShutdownDrainsConcurrentAdmissionsAndRestarts) {
+    constexpr std::size_t kDispatchers = 6;
+    constexpr std::size_t kWorkers = 3;
+    std::atomic<int> accepted{0};
+    std::atomic<bool> timed_out{false};
+    auto completed = std::make_shared<std::atomic<int>>(0);
+    const auto run = +[](void* payload) {
+        ++*static_cast<std::atomic<int>*>(payload);
+    };
+    Luminumbra::JobSystem jobs;
+    jobs.startup(kWorkers);
+    // Hold shutdown in its drain until both kinds of batch have been refused.
+    std::promise<void> release;
+    jobs.dispatch([&timed_out, gate = release.get_future().share()] {
+        if (gate.wait_for(10s) != std::future_status::ready) {
+            timed_out = true;
+        }
+    });
+    std::latch started(kDispatchers);
+    std::vector<std::jthread> producers;
+    std::promise<void> race;
+    const auto start = race.get_future().share();
+    for (std::size_t id = 0; id < kDispatchers; ++id) {
+        producers.emplace_back([&, start, id] {
+            const auto lane =
+                id % 2 == 0 ? Luminumbra::JobPriority::High : Luminumbra::JobPriority::Normal;
+            if (jobs.try_dispatch(run, completed, 64, lane)) {
+                ++accepted;
+            }
+            started.count_down();
+            start.wait();
+            for (int attempt = 0; attempt < 1024; ++attempt) {
+                if (jobs.try_dispatch(run, completed, 64, lane)) {
+                    ++accepted;
+                } else if (!jobs.get_runtime_stats().accepting_jobs) {
+                    return;
+                }
+            }
+        });
+    }
+    started.wait();
+    std::jthread closer([&] {
+        start.wait();
+        jobs.shutdown();
+    });
+    race.set_value();
+    EXPECT_TRUE(WaitUntil([&] { return jobs.get_runtime_stats().stop_requested; }));
+    auto owner = std::make_shared<int>(1);
+    const std::weak_ptr<int> observer = owner;
+    jobs.dispatch_many({[token = std::move(owner), completed] {
+        completed->fetch_add(*token);
+    }});
+    EXPECT_TRUE(observer.expired());
+    const auto rejected = jobs.dispatch_batch({[completed] {
+        ++*completed;
+    }});
+    release.set_value();
+    producers.clear();
+    closer.join();
+    EXPECT_FALSE(timed_out.load());
+    ASSERT_TRUE(rejected.counter);
+    ASSERT_EQ(rejected.counter->load(), 0);
+    jobs.wait(rejected);
+    EXPECT_GE(accepted.load(), static_cast<int>(kDispatchers));
+    EXPECT_EQ(completed->load(), accepted.load());
+    EXPECT_FALSE(jobs.try_dispatch(run, completed, 64));
+    EXPECT_EQ(jobs.get_runtime_stats().queue_depth, 0u);
+    EXPECT_EQ(jobs.get_runtime_stats().sleeping_workers, 0u);
+
+    jobs.startup(kWorkers);
+    ASSERT_TRUE(WaitUntil([&] { return jobs.get_runtime_stats().sleeping_workers == kWorkers; }));
+    ASSERT_TRUE(jobs.try_dispatch(run, completed, 1));
+    ASSERT_TRUE(WaitUntil([&] { return completed->load() == accepted.load() + 1; }));
+    EXPECT_EQ(jobs.get_runtime_stats().worker_wake_calls, 1u);
+    EXPECT_EQ(jobs.get_runtime_stats().worker_wake_permits, 1u);
+}
 
 class RunningJobSystem {
 public:
