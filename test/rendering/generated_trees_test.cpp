@@ -257,9 +257,10 @@ constexpr int kLookSide = 200;
 Look View(const MeshPayload& mesh,
           const GeneratedTreeTexture& leaves,
           const glm::vec3& sun,
-          float turn) {
+          float turn,
+          float above = .24f) {
     constexpr float scale = 100; // pixels per metre
-    const glm::vec3 toward(std::sin(turn) * .97f, .24f, std::cos(turn) * .97f);
+    const glm::vec3 toward(std::sin(turn) * .97f, above, std::cos(turn) * .97f);
     const glm::vec3 right = glm::normalize(glm::cross(glm::vec3(0, 1, 0), toward));
     const glm::vec3 up = glm::cross(toward, right);
     Look look;
@@ -526,6 +527,125 @@ TEST(GeneratedBushes, KeepEveryLeafInTheLight) {
     EXPECT_NE(
         source("rhi/gl/GBufferDraw.cpp").find("texture->doubleSided && texture->flipBackNormals"),
         std::string::npos);
+}
+
+// What a flat leaf panel that stands clear of its bush does to the outline, seen level.
+struct Gaps {
+    double through = 0;  // sky inside the outline, as a share of the covered pixels
+    double detached = 0; // share of the leaves more than a leaf's length off the body
+    double notch = 0;    // the highest gap over the soil, as a share of the height
+};
+
+Gaps FindGaps(const std::vector<glm::vec3>& image) {
+    constexpr int side = kLookSide;
+    using Mask = std::vector<char>;
+    const auto index = [](int x, int y) {
+        return static_cast<std::size_t>(y * side + x);
+    };
+    // Grows the pixels that hold `value` by a disc.
+    const auto grow = [&](const Mask& from, char value, int radius) {
+        Mask to = from;
+        for (int y = radius; y < side - radius; ++y)
+            for (int x = radius; x < side - radius; ++x)
+                if (from[index(x, y)] == value)
+                    for (int v = -radius; v <= radius; ++v)
+                        for (int u = -radius; u <= radius; ++u)
+                            if (u * u + v * v <= radius * radius)
+                                to[index(x + u, y + v)] = value;
+        return to;
+    };
+    Mask leaf(image.size());
+    int covered = 0, left = side, right = 0, low = side, high = 0;
+    for (int y = 0; y < side; ++y)
+        for (int x = 0; x < side; ++x)
+            if (image[index(x, y)].x >= 0) {
+                leaf[index(x, y)] = 1;
+                ++covered;
+                left = std::min(left, x);
+                right = std::max(right, x);
+                low = std::min(low, y);
+                high = std::max(high, y);
+            }
+    Gaps gaps;
+    if (!covered)
+        return gaps;
+
+    // The pinholes between single leaves are no gaps.
+    const auto joined = grow(grow(leaf, 1, 2), 0, 2);
+    constexpr int slot = 15; // a slit this narrow is a gap even when it is open at the top
+    int sky = 0;
+    for (int y = low; y <= high; ++y)
+        for (int x = left; x <= right; ++x) {
+            if (joined[index(x, y)])
+                continue;
+            int before = x, after = x, over = y;
+            while (before >= left && !joined[index(before, y)])
+                --before;
+            while (after <= right && !joined[index(after, y)])
+                ++after;
+            while (over <= high && !joined[index(x, over)])
+                ++over;
+            if (before >= left && after <= right && (over <= high || after - before <= slot))
+                ++sky;
+        }
+    gaps.through = static_cast<double>(sky) / covered;
+
+    // The rounded sides may lift off the soil, the middle of the bush may not.
+    const int edge = (right - left) * 3 / 20;
+    for (int x = left + edge; x <= right - edge - 2; ++x) {
+        int least = side;
+        for (int u = 0; u < 3; ++u) {
+            int y = low;
+            while (y <= high && !joined[index(x + u, y)])
+                ++y;
+            least = std::min(least, y);
+        }
+        gaps.notch = std::max(gaps.notch, static_cast<double>(least - low) / (high - low + 1));
+    }
+
+    // The body is the largest part that is a hand's breadth thick. A panel seen on edge is
+    // thinner than that, and one seen from its face hangs on by a thin neck.
+    auto parts = grow(joined, 0, 8);
+    std::vector<std::size_t> body;
+    for (std::size_t at = 0; at < parts.size(); ++at) {
+        if (parts[at] != 1)
+            continue;
+        std::vector<std::size_t> todo{at};
+        parts[at] = 0;
+        for (std::size_t next = 0; next < todo.size(); ++next) {
+            const auto here = todo[next];
+            for (const auto to : {here - 1, here + 1, here - side, here + side})
+                if (to < parts.size() && parts[to] == 1) {
+                    parts[to] = 0;
+                    todo.push_back(to);
+                }
+        }
+        if (todo.size() > body.size())
+            body = std::move(todo);
+    }
+    for (const auto at : body)
+        parts[at] = 1;
+    parts = grow(parts, 1, 8 + 5); // and half a leaf around it
+    int off = 0;
+    for (std::size_t at = 0; at < leaf.size(); ++at)
+        off += leaf[at] && !parts[at];
+    gaps.detached = static_cast<double>(off) / covered;
+    return gaps;
+}
+
+// Leaf panels that stood off the body with sky behind them, and a skirt that stood on legs.
+TEST(GeneratedBushes, HoldEveryLeafOnTheBodyAndCloseTheGroundEdge) {
+    const auto leaves = GenerateTreeTexture("leaf_spray");
+    for (std::size_t p = 0; p < Bushes().size(); ++p)
+        for (std::size_t level = 0; level < kBushMeshLevels; ++level)
+            for (int step = 0; step < 12; ++step) {
+                const auto look = View(
+                    Bushes()[p][level], leaves, kSuns[0], static_cast<float>(step) * .5236f, 0);
+                const auto gaps = FindGaps(look.image);
+                EXPECT_LT(gaps.through, .08) << p << " level " << level << " step " << step;
+                EXPECT_LT(gaps.detached, .02) << p << " level " << level << " step " << step;
+                EXPECT_LT(gaps.notch, .2) << p << " level " << level << " step " << step;
+            }
 }
 
 // The old bush was a dozen plates per lobe, each one shade from edge to edge.

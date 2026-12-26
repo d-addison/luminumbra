@@ -682,7 +682,9 @@ GeneratedTreeTexture Pack(const Layer& source) {
 // Sprays per mesh level. A coarser level keeps the first sprays of the finer one and enlarges
 // them, so the leaf area, and with it the colour and light of a far bush, stays the same.
 constexpr std::array<std::size_t, kBushMeshLevels> kBushSprays{72, 28, 18};
-constexpr float kBushSpray = .52f;
+// The sprays grow in rings of six. One ring stands upright inside the body.
+constexpr std::size_t kBushRing = 6, kUprightRing = 2;
+constexpr float kBushSpray = .501f;
 // Share of the scattered box that the leaves fill sideways. The box is more than twice as wide
 // as it is tall, and leaves spread over all of it lie on the ground like a mat.
 constexpr float kBushWidth = .76f;
@@ -718,10 +720,13 @@ Spray BushSpray(const glm::vec3& middle,
                 const glm::vec3& heart,
                 float height,
                 bool loose,
+                bool skirt,
                 Rng& rng) {
     const auto across = glm::normalize(glm::cross(kUp, Level(out)));
     const float splay = loose ? rng.next_range(.5f, .9f) : rng.next_range(-.10f, .34f);
-    const float lean = rng.next_range(-.7f, .7f);
+    // The skirt lies along the soil: a spray that stands on its stem leaves a gap at each side.
+    const float tilt = rng.next_range(-.7f, .7f);
+    const float lean = skirt ? tilt * 1.741f : tilt;
     const auto y = glm::normalize(glm::cross(out, across) + across * lean + out * splay);
     const auto facing = glm::normalize(out - y * glm::dot(out, y));
     const auto x = glm::cross(y, facing);
@@ -765,40 +770,56 @@ std::array<MeshPayload, kBushMeshLevels> GenerateBush(std::span<const BushLobe> 
     const glm::vec3 heart((lo.x + hi.x) * .5f, hi.y - half.y, (lo.z + hi.z) * .5f);
 
     // A core that closes every side, and smaller masses around it at uneven heights.
-    std::vector<BushMass> masses{{heart - glm::vec3(0, half.y * .10f, 0), half * .86f}};
+    std::vector<BushMass> masses{{heart - glm::vec3(0, half.y * .10f, 0), half * .641f}};
+    // The foot. It is widest close to the soil, so the leaves stand on the ground all around.
+    masses.push_back({glm::vec3(heart.x, floor + .10f * tall, heart.z),
+                      glm::vec3(half.x * .9f, .484f * tall, half.z * .9f)});
     const std::size_t shoulders = 3 + seed % 3;
     const float first = rng.next_range(0.f, 6.2831853f);
     for (std::size_t i = 0; i < shoulders; ++i) {
         const float turn = first + (static_cast<float>(i) + rng.next_range(-.25f, .25f)) *
                                        6.2831853f / static_cast<float>(shoulders);
-        const float size = rng.next_range(.44f, .60f);
-        const float rise = i == 0 ? .42f : rng.next_range(-.42f, .20f);
-        const float away = i == 0 ? .22f : .98f - size;
+        const float size = rng.next_range(.352f, .585f);
+        const float rise = i == 0 ? .525f : rng.next_range(-.348f, .258f);
+        const float away = i == 0 ? .053f : 1.074f - size;
         masses.push_back(
             {heart + half * glm::vec3(dm::Cos(turn) * away, rise, dm::Sin(turn) * away),
-             half * glm::vec3(size, size * rng.next_range(.95f, 1.2f), size)});
+             half * glm::vec3(size, size * (1 - rng.next_range(0.f, .1f)), size)});
     }
 
-    std::vector<Spray> sprays;
+    // The masses lean to one side. The upright sprays stand around the middle of what grew.
+    glm::vec3 least(heart), most(heart);
+    for (const auto& body : masses) {
+        least = glm::min(least, body.center - body.radius);
+        most = glm::max(most, body.center + body.radius);
+    }
+    const glm::vec3 hub((least.x + most.x) * .5f, heart.y, (least.z + most.z) * .5f);
+
+    struct Leaves {
+        Spray spray;
+        float depth, lift; // as shares of the reach: where the spray lies and where its tip ends
+    };
+    std::vector<Leaves> sprays;
     sprays.reserve(kBushSprays[0]);
     for (std::size_t i = 0; i < kBushSprays[0]; ++i) {
         // Rings of six, one spray in each sixth of the turn, in the skirt or in the crown. A
         // coarse level keeps only the first rings, so those must already close every side.
-        constexpr std::array sixths{0, 3, 1, 4, 2, 5};
+        constexpr std::array<int, kBushRing> sixths{0, 3, 1, 4, 2, 5};
         constexpr std::array crown{false, true, true, false};
-        const std::size_t ring = i / sixths.size();
+        const std::size_t ring = i / kBushRing;
         // The first rings stay in their sixths, the crown staggered over the gaps of the skirt.
         // Later rings fill what is left.
         const float stray = ring < 3 ? .12f : .35f;
         const float stagger = ring == 0 ? -.2f : ring == 1 ? .2f : 0.f;
         const float turn = 6.2831853f / 6 *
-                           (static_cast<float>(sixths[i % sixths.size()]) + .5f + stagger +
+                           (static_cast<float>(sixths[i % kBushRing]) + .5f + stagger +
                             rng.next_range(-stray, stray));
+        const bool skirt = ring % 4 == 0 || ring == 3;
         const float part = (static_cast<float>(i) + .5f) * .5698403f;
         const float level = part - std::floor(part);
         const float rise = crown[ring % crown.size()]
-                               ? glm::mix(.27f, .98f, level)
-                               : glm::mix(-.48f, ring < 3 ? .08f : .27f, level);
+                               ? glm::mix(.564f, .98f, level)
+                               : glm::mix(skirt ? -.62f : -.48f, skirt ? -.30f : .27f, level);
         const float flat = dm::Sqrt(std::max(0.f, 1 - rise * rise));
         const glm::vec3 round(dm::Cos(turn) * flat, rise, dm::Sin(turn) * flat);
         float swell = 0;
@@ -808,24 +829,30 @@ std::array<MeshPayload, kBushMeshLevels> GenerateBush(std::span<const BushLobe> 
             if (reach > 1e-6f)
                 swell = std::max(swell, glm::dot(round, to) / dm::Sqrt(reach));
         }
-        // Some sprays stand clear of the body and break its edge.
-        const bool loose = ring >= 3 && i % 5 == 1 && rise < .87f;
-        // A shell of leaves alone can be seen through where two masses part. This ring stands
-        // inside it and closes the view.
-        const bool inner = ring == 2;
+        // The tips of some sprays stand clear of the body and break its edge.
+        const bool loose = !skirt && ring >= 3 && i % 3 == 1 && rise < .3f;
         const auto way = round * half;
         const auto [reach, mass] = BushReach(masses, heart, way);
-        const float depth = inner   ? rng.next_range(.45f, .62f)
-                            : loose ? rng.next_range(1.06f, 1.18f)
-                                    : rng.next_range(.82f, .98f);
+        float depth = rng.next_range(.86f, 1.f), lift = 0;
+        if (ring == kUprightRing) {
+            // Every other upright spray grows out of the body, high or low, and breaks the
+            // outline. The others stay inside and close it. Here the lift is a slope.
+            depth = i % 2 == 0 ? rng.next_range(.924f, 1.26f) : rng.next_range(.783f, .837f);
+            lift = rng.next_range(.369f, .7f);
+        } else {
+            lift = depth * (loose ? 1.272f : rng.next_range(1.f, skirt ? 1.03f : 1.12f));
+        }
         const auto middle = heart + way * (reach * depth + .06f * swell);
         const auto& body = masses[mass];
-        sprays.push_back(BushSpray(middle,
-                                   glm::normalize((middle - body.center) / body.radius / half),
-                                   body.center - glm::vec3(0, body.radius.y * .6f, 0),
-                                   glm::clamp((middle.y - floor) / (hi.y - floor), 0.f, 1.f),
-                                   loose,
-                                   rng));
+        sprays.push_back({BushSpray(middle,
+                                    glm::normalize((middle - body.center) / body.radius / half),
+                                    body.center - glm::vec3(0, body.radius.y * .6f, 0),
+                                    glm::clamp((middle.y - floor) / (hi.y - floor), 0.f, 1.f),
+                                    loose,
+                                    skirt,
+                                    rng),
+                          depth,
+                          lift});
     }
 
     // A placed bush keeps the height it was scattered with, stays inside its box, and its
@@ -835,16 +862,43 @@ std::array<MeshPayload, kBushMeshLevels> GenerateBush(std::span<const BushLobe> 
             dm::Sqrt(static_cast<float>(kBushSprays[0]) / static_cast<float>(kBushSprays[level]));
         auto& mesh = levels[level];
         for (std::size_t i = 0; i < kBushSprays[level]; ++i) {
-            auto spray = sprays[i];
+            auto [spray, depth, lift] = sprays[i];
+            // A shell of leaves alone is hollow: a spray seen on edge has the sky behind it.
+            // One ring stands upright between the stem and the shell, and fills the outline
+            // from every side. It is as large as the bush at each level.
+            if (i / kBushRing == kUprightRing) {
+                const float turn = 6.2831853f / 6 * (static_cast<float>(i % kBushRing) + .251f);
+                const glm::vec3 side(dm::Cos(turn), 0, dm::Sin(turn));
+                const auto edge = [&](float along, float rise, float out) {
+                    const auto way = glm::normalize(side * along + kUp * rise) * half;
+                    auto at = hub + way * (BushReach(masses, hub, way).first * out);
+                    at.y = std::max(at.y, floor);
+                    return at;
+                };
+                // The bare stem starts behind the middle, inside the body.
+                auto root = hub - side * half * .094f;
+                auto low = glm::mix(hub, edge(1, -.62f, .92f), .884f);
+                root.y = low.y = floor;
+                spray.position = {root, low, edge(1, lift, depth), edge(.097f, 1, .86f)};
+                for (std::size_t k = 0; k < 4; ++k)
+                    spray.normal[k] =
+                        glm::normalize(glm::normalize(spray.position[k] - hub) * .6f + kUp * .8f);
+                AddSpray(mesh, spray);
+                continue;
+            }
             const auto middle = (spray.position[0] + spray.position[2]) * .5f;
-            // Bend the spray around the body. A flat one stands off its edge and turns its
-            // unlit back to anyone looking from the other side.
-            const float shell = glm::length((middle - heart) / half);
-            for (auto& corner : spray.position) {
+            // Lay the spray around the body like a hand on a ball: every corner follows the
+            // masses under it, and only the tip may lift off. A flat spray stands free of the
+            // bush at its edges, with the sky behind it.
+            for (std::size_t k = 0; k < spray.position.size(); ++k) {
+                auto& corner = spray.position[k];
                 corner = middle + (corner - middle) * grow;
                 const auto from = (corner - heart) / half;
-                const float reach = std::max(glm::length(from), 1e-3f);
-                corner = heart + half * from * (glm::mix(reach, shell, .4f) / reach);
+                const auto way = from / std::max(glm::length(from), 1e-3f) * half;
+                const float reach = BushReach(masses, heart, way).first;
+                corner = heart + way * (reach * (k == 2 ? lift : k == 0 ? depth * .701f : depth));
+                // What would grow into the soil spreads over it and closes the ground edge.
+                corner.y = std::max(corner.y, floor);
             }
             AddSpray(mesh, spray);
         }
