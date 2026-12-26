@@ -5,6 +5,7 @@
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/simulation/SimBudgetTelemetry.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
+#include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/systems/WaterSystem.h"
 #include "luminumbra_common/world/ActiveRegionLedger.h"
 #include "luminumbra_common/world/Chunk.h"
@@ -1239,5 +1240,51 @@ TEST(DeterministicWorkBudget, WorkTraceIsDiagnosticAndRejectsCounterOrTickDrift)
         EXPECT_TRUE(samples.empty());
     first.Clear();
     EXPECT_TRUE(first.WorkMatches(replay));
+}
+
+// Water seed inputs: a chunk column's 16 x 16 cell centres do not depend on the chunk's y, so the
+// work must follow the number of columns, not the number of chunks. Eight vertical chunks of each
+// of four columns, asked for in an interleaved order, take 4 x 256 height and water-level samples.
+// Sampling every chunk afresh would take eight times that. No clock enters the comparison.
+WorkCounts MeasureWaterSeedColumnWork() {
+    using Systems::SHIELD_WorldSystem;
+    auto params = Test::SyntheticTerrainParams();
+    params.lakes_enabled = true;
+    SHIELD_WorldSystem world(nullptr, nullptr, params, 1337);
+    const std::array<IVec2, 4> columns{IVec2(0, 0), IVec2(-1, 3), IVec2(-6, -2), IVec2(4, -5)};
+    constexpr int kBottom = -3;
+    constexpr int kChunksPerColumn = 8;
+    const auto scope = world.acquire_worldgen_sample_scope();
+    for (int level = 0; level < kChunksPerColumn; ++level) {
+        for (const IVec2& column : columns) {
+            HighWaterSeedInputs inputs;
+            world.ComputeHighWaterSeedColumn(inputs,
+                                             IVec3(column.x, kBottom + level, column.y),
+                                             SHIELD_WorldSystem::WaterSeedSite::GenerationJob);
+        }
+    }
+    const auto work = world.water_seed_work();
+    EXPECT_EQ(work.total_requested(), columns.size() * kChunksPerColumn);
+    return {{"columns_computed", work.total_computed()},
+            {"height_samples", work.height_samples()},
+            {"water_level_samples", work.height_samples()},
+            {"cache_resident_bytes", world.water_seed_cache_resident_bytes()}};
+}
+
+TEST(DeterministicWorkBudget, WaterSeedInputsSampleOncePerColumnNotOncePerChunk) {
+    const auto observed = MeasureWaterSeedColumnWork();
+    EXPECT_TRUE(CheckWork(observed, "worldgen_sampling"));
+    EXPECT_GT(observed.at("columns_computed"), 0u);
+    // The limit is attained, not merely respected: a missing cache and a cache that never fills
+    // would both be wrong.
+    EXPECT_EQ(observed.at("columns_computed"), 4u);
+    const auto limits = WorkLimits("worldgen_sampling");
+    for (const auto& [name, limit] : limits) {
+        (void)limit;
+        auto plus_one = observed;
+        plus_one[name] = limits.at(name) + 1;
+        std::ostringstream report;
+        EXPECT_FALSE(CompareWork(plus_one, limits, report)) << name;
+    }
 }
 } // namespace

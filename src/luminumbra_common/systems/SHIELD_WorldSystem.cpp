@@ -41,6 +41,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <shared_mutex>
@@ -873,6 +874,54 @@ std::shared_ptr<const SHIELD_WorldSystem> SHIELD_WorldSystem::capture_water_seed
         new SHIELD_WorldSystem(*this, WaterSeedSamplerTag{}));
 }
 
+std::uint64_t SHIELD_WorldSystem::WaterSeedWork::total_requested() const {
+    return std::accumulate(requested.begin(), requested.end(), std::uint64_t{0});
+}
+
+std::uint64_t SHIELD_WorldSystem::WaterSeedWork::total_cache_hits() const {
+    return std::accumulate(cache_hits.begin(), cache_hits.end(), std::uint64_t{0});
+}
+
+std::uint64_t SHIELD_WorldSystem::WaterSeedWork::total_computed() const {
+    return std::accumulate(computed.begin(), computed.end(), std::uint64_t{0});
+}
+
+SHIELD_WorldSystem::WaterSeedWork SHIELD_WorldSystem::water_seed_work() const {
+    WaterSeedWork work;
+    for (std::size_t site = 0; site < WaterSeedWork::kSites; ++site) {
+        work.requested[site] =
+            m_water_seed_counters.requested[site].load(std::memory_order_relaxed);
+        work.cache_hits[site] =
+            m_water_seed_counters.cache_hits[site].load(std::memory_order_relaxed);
+        work.computed[site] = m_water_seed_counters.computed[site].load(std::memory_order_relaxed);
+    }
+    work.busy_lookups = m_water_seed_columns.busy_lookups();
+    work.busy_stores = m_water_seed_columns.busy_stores();
+    return work;
+}
+
+void SHIELD_WorldSystem::ComputeHighWaterSeedColumn(HighWaterSeedInputs& inputs,
+                                                    const IVec3& coords,
+                                                    WaterSeedSite site) const {
+    // The 256 cell centres, and so both arrays, depend on the column (coords.x, coords.z) and
+    // the terrain generation only: GetTerrainHeightAt and WaterLevelAt read the seed, the
+    // parameters and the noise nodes (all replaced under the exclusive epoch, which also
+    // advances the generation) and nothing a chunk edit, a structure or the y coordinate
+    // can change. The sampling scope the callers hold keeps the generation fixed here.
+    const auto index = static_cast<std::size_t>(site);
+    m_water_seed_counters.requested[index].fetch_add(1, std::memory_order_relaxed);
+    const std::uint64_t generation = water_seed_terrain_generation();
+    if (m_water_seed_columns.lookup(coords.x, coords.z, generation, inputs)) {
+        inputs.resolution = HighWaterSeedInputs::kResolution;
+        inputs.ready.store(true, std::memory_order_release);
+        m_water_seed_counters.cache_hits[index].fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    ComputeHighWaterSeedInputs(inputs, coords, *this);
+    m_water_seed_counters.computed[index].fetch_add(1, std::memory_order_relaxed);
+    m_water_seed_columns.store(coords.x, coords.z, generation, inputs);
+}
+
 std::shared_ptr<const SHIELD_WorldSystem> SHIELD_WorldSystem::capture_save_sampler() const {
     const auto scope = acquire_worldgen_sample_scope();
     auto sampler =
@@ -1489,6 +1538,8 @@ void SHIELD_WorldSystem::reinitialize_noise(const TerrainGenParams* params,
     if (seed_generation != std::numeric_limits<std::uint64_t>::max()) {
         m_water_seed_terrain_generation.store(seed_generation + 1, std::memory_order_release);
     }
+    // No column of the old generation can hit again; return the memory now.
+    m_water_seed_columns.clear();
     // Publish parameters and seed under the same epoch as their generators.
     // Preview readers must retain the previous complete world until they release it.
     if (params) {
@@ -5570,7 +5621,8 @@ bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
                 }
             }
             if (seed_inputs && seed_inputs->generation.terrain == water_seed_terrain_generation()) {
-                ComputeHighWaterSeedInputs(*seed_inputs, chunk->get_coords(), *this);
+                ComputeHighWaterSeedColumn(
+                    *seed_inputs, chunk->get_coords(), WaterSeedSite::MeshingJob);
             }
             set_renderable_chunk_state(*chunk, ChunkState::Meshing);
             Luminumbra::World::MarchingCubes::PolygoniseTerrain(
@@ -8213,7 +8265,8 @@ JobHandle SHIELD_WorldSystem::dispatch_generation_jobs(
             const auto worldgen_scope = acquire_worldgen_sample_scope(); //
             GenerateChunkData(*chunk, target_step);
             if (seed_inputs && seed_inputs->generation.terrain == water_seed_terrain_generation()) {
-                ComputeHighWaterSeedInputs(*seed_inputs, chunk->get_coords(), *this);
+                ComputeHighWaterSeedColumn(
+                    *seed_inputs, chunk->get_coords(), WaterSeedSite::GenerationJob);
             }
             // stage completion only — the MAIN thread flips
             // Loading→Idle in publish_completed_generation_jobs, so chunk
@@ -8495,7 +8548,8 @@ SHIELD_WorldSystem::dispatch_meshing_jobs(std::span<const MeshingWorkItem> chunk
                 auto& scratch = *scratch_owner;
                 if (seed_inputs &&
                     seed_inputs->generation.terrain == water_seed_terrain_generation()) {
-                    ComputeHighWaterSeedInputs(*seed_inputs, scratch.get_coords(), *this);
+                    ComputeHighWaterSeedColumn(
+                        *seed_inputs, scratch.get_coords(), WaterSeedSite::MeshingScratch);
                 }
                 if (terrain_mesh_required) {
                     // 1. Generate the terrain mesh from the SDF data into a scratch chunk.
@@ -10764,7 +10818,7 @@ std::shared_ptr<Chunk> SHIELD_WorldSystem::read_committed_chunk(const IVec3& coo
                 chunk->stage_water_seed_inputs({});
                 const auto scope = acquire_worldgen_sample_scope();
                 if (const auto inputs = request_water_seed_inputs(*chunk)) {
-                    ComputeHighWaterSeedInputs(*inputs, coords, *this);
+                    ComputeHighWaterSeedColumn(*inputs, coords, WaterSeedSite::DurableLoad);
                 }
             }
         });

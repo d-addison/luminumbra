@@ -34,6 +34,12 @@
       "backlog_growth": 17,
       "drain_steps": 5
     },
+    "worldgen_sampling": {
+      "columns_computed": 4,
+      "height_samples": 1024,
+      "water_level_samples": 1024,
+      "cache_resident_bytes": 8486912
+    },
     "simulation": {
       "water_cells": 64,
       "streaming_generation": 64,

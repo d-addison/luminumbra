@@ -19,6 +19,7 @@
 #include "../world/WorldgenDependencySnapshot.h"
 #include "FastNoise/FastNoise.h"
 #include "core/Profiler.h"
+#include "core/WaterSeedColumnCache.h"
 #include "entt/entity/registry.hpp"
 #include <array>
 #include <atomic>
@@ -582,6 +583,44 @@ public:
     // Changes with seed/terrain parameters, independently of worker completion.
     [[nodiscard]] std::uint64_t water_seed_terrain_generation() const {
         return m_water_seed_terrain_generation.load(std::memory_order_acquire);
+    }
+
+    // Which path asked for a column's water seed inputs. Used only to count work.
+    enum class WaterSeedSite : std::uint8_t {
+        GenerationJob,
+        MeshingJob,
+        MeshingScratch,
+        DurableLoad,
+        kCount
+    };
+    // Deterministic work counts of the water seed inputs, per site. A column is one
+    // 16 x 16 grid: computing one costs 256 height and 256 water-level samples, a hit
+    // costs none. Diagnostic only: never hashed, persisted or read by simulation.
+    struct WaterSeedWork {
+        static constexpr std::size_t kSites = static_cast<std::size_t>(WaterSeedSite::kCount);
+        std::array<std::uint64_t, kSites> requested{};
+        std::array<std::uint64_t, kSites> cache_hits{};
+        std::array<std::uint64_t, kSites> computed{};
+        // Cache accesses that gave up because another thread held the same stripe.
+        std::uint64_t busy_lookups = 0;
+        std::uint64_t busy_stores = 0;
+        static constexpr std::uint64_t kSamplesPerColumn = HighWaterSeedInputs::kCells;
+        [[nodiscard]] std::uint64_t total_requested() const;
+        [[nodiscard]] std::uint64_t total_cache_hits() const;
+        [[nodiscard]] std::uint64_t total_computed() const;
+        // Height samples taken (the water-level samples are the same number).
+        [[nodiscard]] std::uint64_t height_samples() const {
+            return total_computed() * kSamplesPerColumn;
+        }
+    };
+    [[nodiscard]] WaterSeedWork water_seed_work() const;
+    // Fills the High grid for `coords`, once per column. Call under the world's sampling
+    // scope, like ComputeHighWaterSeedInputs. Bit-identical to that function.
+    void ComputeHighWaterSeedColumn(HighWaterSeedInputs& inputs,
+                                    const IVec3& coords,
+                                    WaterSeedSite site) const;
+    [[nodiscard]] std::size_t water_seed_cache_resident_bytes() const {
+        return m_water_seed_columns.resident_bytes();
     }
     // the single cave-carve composition point. Samples the cheese BODY noise
     // and adds spaghetti EDGE tunnels and Worley caverns via order-free max. Called identically
@@ -1578,6 +1617,13 @@ private:
     mutable std::shared_mutex m_worldgen_epoch_mutex;
     mutable std::atomic<bool> m_worldgen_writer_pending{false};
     std::atomic<std::uint64_t> m_water_seed_terrain_generation{0};
+    mutable WaterSeedColumnCache m_water_seed_columns;
+    struct WaterSeedCounters {
+        std::array<std::atomic<std::uint64_t>, WaterSeedWork::kSites> requested{};
+        std::array<std::atomic<std::uint64_t>, WaterSeedWork::kSites> cache_hits{};
+        std::array<std::atomic<std::uint64_t>, WaterSeedWork::kSites> computed{};
+    };
+    mutable WaterSeedCounters m_water_seed_counters;
     std::shared_ptr<HighWaterSeedInputs> request_water_seed_inputs(Chunk& chunk) const;
     mutable std::atomic<u64> m_far_lod_capture_epoch{0};
     std::atomic<u64> m_far_lod_authority_revision{0};
