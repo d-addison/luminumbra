@@ -1154,9 +1154,10 @@ void CheckReceiptSamples(const std::string& line, std::string_view field, std::u
 // frames must not run into the frame limit of a refresh (#2979).
 TEST_F(FarWorldSessionController, WaitingForWorkersDoesNotSpendTheFrameLimit) {
     TestSupport::HeadlessRoot saved;
+    Luminumbra::world::GameSession session;
+    // Destroyed before the session, so that a failed check frees the waiting worker.
     std::promise<void> release;
     const auto released = release.get_future().share();
-    Luminumbra::world::GameSession session;
     const auto config = luminumbra::core::SystemConfig::LoadFromRuntimeRoot(LUMINUMBRA_SOURCE_ROOT);
     session.ApplySystemConfig(config);
     session.SetRootPath(saved.root_string());
