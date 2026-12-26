@@ -104,13 +104,23 @@ TEST(BodySweepCourse, BodyPairUsesWorldStopsAndRefusesIncompleteView) {
             }
             return AddCandidate(set, wall, budget);
         };
-    const auto before = HashRegistry(roster);
-    const auto refused = StepBodies(roster, 1, hooks);
-    ASSERT_EQ(refused.status, StepStatus::Refused);
-    EXPECT_EQ(refused.fault, SweepFault::CandidateOverflow);
-    EXPECT_EQ(HashRegistry(roster), before);
+    auto complete = roster;
+    // An incomplete view never moves a body (#2977): each body whose own gather
+    // overflowed is held where it began, proven free there, and the step still
+    // publishes every body once instead of stalling the world on the tick.
+    const auto incomplete = StepBodies(roster, 1, hooks);
+    ASSERT_EQ(incomplete.status, StepStatus::Published);
+    ASSERT_EQ(incomplete.published.size(), 2u);
+    EXPECT_EQ(incomplete.isolated, 2u);
+    for (const auto& outcome : incomplete.outcomes) {
+        EXPECT_EQ(outcome.fault, SweepFault::CandidateOverflow);
+        EXPECT_EQ(outcome.isolation, Isolation::Unproven);
+    }
+    EXPECT_EQ(roster.Find(kLeft)->ledger.state().position_mm, Start(kLeft, -900, 0).position_mm);
+    EXPECT_EQ(roster.Find(kRight)->ledger.state().position_mm, Start(kRight, 0, 0).position_mm);
+    // A complete view of the same roster and tick moves them.
     full = false;
-    const auto result = StepBodies(roster, 1, hooks);
+    const auto result = StepBodies(complete, 1, hooks);
     ASSERT_EQ(result.status, StepStatus::Published);
     const auto front = result.published.back().anchor_mm[0];
     EXPECT_NEAR(front, 332, 1);

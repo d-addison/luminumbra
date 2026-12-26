@@ -1010,7 +1010,9 @@ FarHandoffAdmissionPump FarVolumeHandoff::PumpAdmission(std::uint64_t budget) {
     };
     if (const auto refusal = check_current(); refusal != FarWorldRefusal::None)
         return refuse(refusal);
-    while (result.work < budget && pending.tile < pending.count && !pending.limits.ShouldYield()) {
+    // A spent frame slice still buys one operation, so that no pump leaves without progress.
+    while (result.work < budget && pending.tile < pending.count &&
+           (result.work == 0 || !pending.limits.ShouldYield())) {
         if (const auto refusal = check_current(); refusal != FarWorldRefusal::None)
             return refuse(refusal);
         if (pending.sampling && !pending.sampling->CheckDeadline()) {

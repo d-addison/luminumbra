@@ -60,6 +60,16 @@ def main_steps(steps: Sequence[Step], pid: int | None = None) -> list[Step]:
     if not groups:
         return []
     best = max(groups.values(), key=len)
+    # A label that wraps another one on the same thread (a guest's `session_apply_tick` around its
+    # `server_tick`) is the step the player sees, so prefer the wider series when it is nearly as
+    # frequent.
+    own = (best[0].pid, best[0].tid)
+    best_wall = sum(step.wall_ns for step in best)
+    for key, group in groups.items():
+        if (key[0], key[1]) == own and group is not best and len(group) * 2 >= len(best):
+            wall = sum(step.wall_ns for step in group)
+            if wall > best_wall:
+                best, best_wall = group, wall
     return sorted(best, key=lambda step: step.start_ns)
 
 
@@ -113,20 +123,23 @@ class Assigner:
         return None
 
 
+MIN_SLOW_FOR_PERIOD = 3   # two gaps at least; with few gaps the report says how few (a hint, not a finding)
+
+
 def period_of(indices: Sequence[int]) -> dict | None:
     """If the slow steps recur at one spacing, say so: {"every": N, "agreement": fraction}."""
     ordered = sorted(indices)
     gaps = [b - a for a, b in zip(ordered, ordered[1:]) if b > a]
-    if len(gaps) < 2:
+    if len(ordered) < MIN_SLOW_FOR_PERIOD or len(gaps) < 2:
         return None
     counts: dict[int, int] = {}
     for gap in gaps:
         counts[gap] = counts.get(gap, 0) + 1
     gap, hits = max(counts.items(), key=lambda item: (item[1], -item[0]))
     agreement = hits / len(gaps)
-    if agreement < 0.7:
+    if gap < 2 or agreement < 0.7:   # gap 1 = neighbouring steps: one slow stretch, not a hitch that comes back
         return None
-    return {"every": gap, "agreement": round(agreement, 3), "observed_gaps": len(gaps)}
+    return {"every": gap, "agreement": round(agreement, 3), "observed_gaps": len(gaps), "method": "gaps"}
 
 
 def period_of_steps(slow: Sequence["Step"]) -> dict | None:
@@ -138,6 +151,8 @@ def period_of_steps(slow: Sequence["Step"]) -> dict | None:
     of the two answers is kept. Both need 70 % agreement.
     """
     ordered = sorted(slow, key=lambda step: step.start_ns)
+    if len(ordered) < MIN_SLOW_FOR_PERIOD:
+        return None   # a handful of slow steps agree by chance
     gaps = [b.index - a.index for a, b in zip(ordered, ordered[1:]) if b.index > a.index]
     if len(gaps) < 2:
         return None
@@ -145,7 +160,8 @@ def period_of_steps(slow: Sequence["Step"]) -> dict | None:
     for gap in gaps:
         counts[gap] = counts.get(gap, 0) + 1
     gap, hits = max(counts.items(), key=lambda item: (item[1], -item[0]))
-    best = {"every": gap, "agreement": hits / len(gaps), "observed_gaps": len(gaps)}
+    # Neighbouring steps (gap 1) are one slow stretch, not a hitch that comes back; no period is reported for them.
+    best = {"every": gap, "agreement": hits / len(gaps) if gap > 1 else 0.0, "observed_gaps": len(gaps), "method": "gaps"}
     residue = _period_by_residue(ordered)
     if residue and residue["agreement"] > best["agreement"]:
         best = residue
@@ -170,5 +186,16 @@ def _period_by_residue(ordered: Sequence["Step"], longest: int = 64) -> dict | N
             tally[index % period] = tally.get(index % period, 0) + 1
         agreement = max(tally.values()) / len(indices)
         if agreement >= 0.7:
-            found = {"every": period, "agreement": agreement, "observed_gaps": len(indices) - 1}
+            found = {"every": period, "agreement": agreement, "observed_gaps": len(indices) - 1, "method": "phase"}
     return found
+
+
+def describe_pattern(pattern: dict, unit: str) -> str:
+    """The recurring-hitch clause of the text reports: the spacing, what agreed, and how few observations it rests on."""
+    if pattern.get("method") == "phase":
+        basis = f"{100 * pattern['agreement']:.0f} % of the {pattern.get('observed_gaps', 0) + 1} slow {unit} fall on the same position of a {pattern['every']}-{unit[:-1]} cycle"
+    else:
+        basis = f"{100 * pattern['agreement']:.0f} % of {pattern.get('observed_gaps', '?')} gaps agree"
+    if pattern.get("observed_gaps", 99) < 5:
+        basis += "; only a few observations, a hint and not a finding"
+    return f"recur every {pattern['every']} {unit} ({basis})"

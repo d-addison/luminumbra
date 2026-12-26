@@ -1,11 +1,13 @@
 #pragma once
 
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <shared_mutex>
 #include <span>
 #include <utility>
@@ -118,7 +120,16 @@ private:
     Params m_params;
     NoiseSampler m_noise;
     GroundSampler m_ground;
+    // One thread works out a missing entry; others that need it wait for that one. Shapes need no
+    // other entry and lakes need only shapes, so nobody waits in a circle.
+    template<typename Value, typename Build>
+    std::shared_ptr<const Value> once(std::map<Key, std::shared_ptr<const Value>>& entries,
+                                      std::set<Key>& building,
+                                      Key cell,
+                                      Build&& build) const;
     mutable std::shared_mutex m_mutex;
+    mutable std::condition_variable_any m_built;
+    mutable std::set<Key> m_building_shapes, m_building_candidates;
     mutable std::map<Key, std::shared_ptr<const Shape>> m_shapes;
     mutable std::map<Key, std::shared_ptr<const Lake>> m_candidates;
     mutable std::map<Key, std::shared_ptr<const Lakes>> m_near;

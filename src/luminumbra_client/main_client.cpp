@@ -3315,6 +3315,8 @@ int main(int argc, char* argv[]) {
         gameSession = std::make_unique<Luminumbra::world::GameSession>();
         g_app.audio.Reset();
         gameSession->SetJobSystem(&jobSystem);
+        gameSession->SetGroundCacheRegions(
+            Luminumbra::Systems::SHIELD_WorldSystem::kClientHydroCacheRegions);
         gameSession->SetRootPath(root_path_str);
         gameSession->SetSaveRootPath(path_options.save_root);
         gameSession->ApplySystemConfig(g_systemConfig);
@@ -4103,6 +4105,7 @@ int main(int argc, char* argv[]) {
 
     Luminumbra::Client::WorldPresentationGate entry_presentation_gate;
     Luminumbra::Client::WorldPresentationGate timelapse_presentation_gate;
+    Luminumbra::Client::TimelapseWater timelapse_water;
     std::chrono::steady_clock::time_point entry_presentation_started_at{};
     std::chrono::steady_clock::time_point timelapse_presentation_started_at{};
     bool entry_presentation_started = false;
@@ -4116,6 +4119,7 @@ int main(int argc, char* argv[]) {
     auto finish_world_entry = [&](bool staged_entry = false) {
         entry_presentation_gate = {};
         timelapse_presentation_gate = {};
+        timelapse_water = {};
         entry_presentation_started = false;
         entry_horizon_prepared = false;
         entry_water_prepared = false;
@@ -5753,7 +5757,10 @@ int main(int argc, char* argv[]) {
                    : horizon_radius;
     };
     const auto log_presentation_timeout = [](const auto& gate) {
-        LUMINUMBRA_CORE_WARN("World presentation timeout: missing={}", gate.missing_parts());
+        LUMINUMBRA_CORE_WARN("World presentation timeout: missing={} waited={:.1f}s frames={}",
+                             gate.missing_parts(),
+                             gate.waited_seconds(),
+                             gate.frames());
     };
     auto restore_worldgen_preview = [&]() {
         const auto currentState = gameStateManager.GetCurrentState();
@@ -5779,6 +5786,11 @@ int main(int argc, char* argv[]) {
         double phases = 0;
         double nested_foliage = 0;
     } entry_presentation_work;
+    const auto world_presentation_step = [&] {
+        const auto land = renderPipeline.far_land_preparation();
+        return Luminumbra::Client::DescribeWorldPresentation(
+            land.active, land.planned, land.wanted);
+    };
     auto wait_for_world_presentation = [&]() {
         std::size_t entry_horizon_wanted = 0, entry_horizon_missing = 0;
         std::size_t entry_horizon_stale = 0, entry_horizon_pending = 0;
@@ -6575,10 +6587,17 @@ int main(int argc, char* argv[]) {
             g_uiManager->ShowMessage(message);
     };
     const auto draw_visit_loading = [&] {
-        const auto activity = gameSession.visiting() ? std::string("Preparing world presentation")
-                                                     : together->Activity();
-        const float progress = gameSession.visiting() ? 0.95f : together->progress().value_or(0.0f);
-        Luminumbra::Client::DrawLoadingOverlay(activity, progress, 0, 1, "Hosted world");
+        if (gameSession.visiting()) {
+            const auto step = world_presentation_step();
+            Luminumbra::Client::DrawLoadingOverlay(step.text,
+                                                   0.95f + 0.05f * step.fraction,
+                                                   static_cast<int>(step.done),
+                                                   step.total,
+                                                   step.unit);
+        } else {
+            Luminumbra::Client::DrawLoadingOverlay(
+                together->Activity(), together->progress().value_or(0.0f), 0, 1, "Hosted world");
+        }
         visit_loading_visible = true;
         bool leave = std::exchange(visit_cancel_pressed, false);
         if (g_app.overlay.imgui_enabled) {
@@ -7421,12 +7440,24 @@ int main(int argc, char* argv[]) {
                 if (together && together->screen != Luminumbra::Client::VisitScreen::None) {
                     load_visit();
                 } else if (world_entry.active()) {
-                    Luminumbra::Client::DrawLoadingOverlay(
-                        Luminumbra::Client::WorldEntryStageName(world_entry.stage()),
-                        world_entry.progress(),
-                        static_cast<int>(world_entry.stage()),
-                        static_cast<std::size_t>(Luminumbra::Client::WorldEntryStage::Count),
-                        "Stages complete");
+                    constexpr auto stages =
+                        static_cast<std::size_t>(Luminumbra::Client::WorldEntryStage::Count);
+                    if (world_entry.stage() == Luminumbra::Client::WorldEntryStage::Activate) {
+                        const auto step = world_presentation_step();
+                        Luminumbra::Client::DrawLoadingOverlay(
+                            step.text,
+                            world_entry.progress() + step.fraction / static_cast<float>(stages),
+                            static_cast<int>(step.done),
+                            step.total,
+                            step.unit);
+                    } else {
+                        Luminumbra::Client::DrawLoadingOverlay(
+                            Luminumbra::Client::WorldEntryStageName(world_entry.stage()),
+                            world_entry.progress(),
+                            static_cast<int>(world_entry.stage()),
+                            stages,
+                            "Stages complete");
+                    }
                     if (g_app.overlay.imgui_enabled) {
                         ImGui::SetNextWindowPos(ImVec2(20.0f, 20.0f));
                         ImGui::Begin("World entry controls",
@@ -7472,8 +7503,12 @@ int main(int argc, char* argv[]) {
                         // The preload draw is never presented as an in-game frame.
                         window_host.clear();
                         if (waiting) {
-                            Luminumbra::Client::DrawLoadingOverlay(
-                                "Preparing world presentation", 0.95f, 0, 1, "Streaming terrain");
+                            const auto step = world_presentation_step();
+                            Luminumbra::Client::DrawLoadingOverlay(step.text,
+                                                                   0.95f + 0.05f * step.fraction,
+                                                                   static_cast<int>(step.done),
+                                                                   step.total,
+                                                                   step.unit);
                         } else {
                             activate_loaded_world();
                         }
@@ -7597,6 +7632,7 @@ int main(int argc, char* argv[]) {
                     if (!g_app.profileFly.initialized) {
                         g_app.profileFly.start = glfwGetTime();
                         g_app.profileFly.initialized = true;
+                        g_app.profileFly.path.start(g_app.capture.profile_fly_seconds);
                         LUMINUMBRA_CORE_INFO("PROFILEFLY start seconds={:.3f}",
                                              g_app.capture.profile_fly_seconds);
                     }
@@ -8962,16 +8998,33 @@ int main(int argc, char* argv[]) {
                     if (timelapse_legacy) {
                         timelapse_legacy->set_coverage_diagnostics_enabled(true);
                     }
-                    const bool water_prepared =
-                        timelapse_waiting &&
-                        gameSession->GetWorldSystem()->PrepareInitialWaterPresentationNear(
-                            // The admission anchor, not the vista camera, which sits outside
-                            // the admitted spawn band. Preparation never streams.
-                            gameSession->GetMetadata().spawnPoint,
-                            presentation_radius(),
-                            Luminumbra::Client::InitializeTimelapseWater(
-                                scenario_config.networked_session_smoke(),
-                                gameSession->ActiveRegionsEnabled()));
+                    const auto prepare_timelapse_water = [&] {
+                        auto& capture_world = *gameSession->GetWorldSystem();
+                        const auto spawn = gameSession->GetMetadata().spawnPoint;
+                        const auto spawn_chunk = capture_world.world_to_chunk_coords(spawn);
+                        const auto camera_chunk =
+                            capture_world.world_to_chunk_coords(g_camera->Position);
+                        const int radius = presentation_radius();
+                        // Preparation never streams. Admission loaded the spawn band once; a
+                        // camera far from it lets streaming evict that band for good.
+                        const auto prepare_band = [&](const Luminumbra::Vec3& center) {
+                            return capture_world.PrepareInitialWaterPresentationNear(
+                                center,
+                                radius,
+                                Luminumbra::Client::InitializeTimelapseWater(
+                                    scenario_config.networked_session_smoke(),
+                                    gameSession->ActiveRegionsEnabled()));
+                        };
+                        return timelapse_water.prepare(
+                            Luminumbra::Client::CameraInSpawnBand(camera_chunk.x,
+                                                                  camera_chunk.z,
+                                                                  spawn_chunk.x,
+                                                                  spawn_chunk.z,
+                                                                  radius),
+                            [&] { return prepare_band(spawn); },
+                            [&] { return prepare_band(g_camera->Position); });
+                    };
+                    const bool water_prepared = timelapse_waiting && prepare_timelapse_water();
                     if (timelapse_waiting) {
                         gameSession->GetWorldSystem()->sync_water_authority();
                     }
@@ -9863,8 +9916,15 @@ int main(int argc, char* argv[]) {
             // The profile-fly window logs every slow frame, so loading cannot
             // exhaust the general cap before the measured interval.
             const bool profile_fly_frame = g_app.profileFly.initialized;
+            // Taken every frame, so a slow frame reports its own steps only.
+            const auto cpu_steps = renderPipeline.take_frame_cpu_steps();
             if (profile_fly_frame)
                 ++g_app.profileFly.frames;
+            if (profile_fly_frame && g_camera)
+                g_app.profileFly.path.record(g_app.profileFly.elapsed,
+                                             g_camera->Position.x,
+                                             g_camera->Position.y,
+                                             g_camera->Position.z);
             if (_wallMs > 12.0 && (profile_fly_frame || g_app.telemetry.slowFrameCount++ < 400)) {
                 const auto slow_far = renderPipeline.far_world_reporting_state();
                 const double _other =
@@ -9915,6 +9975,16 @@ int main(int argc, char* argv[]) {
                     Luminumbra::Rendering::FarWorldSubmissionRefusalName(
                         slow_far.submission_refusal),
                     slow_far.coverage_settled);
+                LUMINUMBRA_CORE_WARN("  render-split: {}", cpu_steps.describe(rb_render_call_ms));
+                // The session line below only exists once far land is published.
+                if (const auto far_land = renderPipeline.far_land_preparation(); far_land.active)
+                    LUMINUMBRA_CORE_WARN("  far-prepare: tiles={}/{} capture_work={} "
+                                         "wait_ms={:.3f} pump_ms={:.3f}",
+                                         far_land.planned,
+                                         far_land.wanted,
+                                         far_land.capture_work,
+                                         far_land.wait_ms,
+                                         far_land.pump_ms);
                 const auto& slow_authority = renderPipeline.far_world_diagnostic();
                 if (slow_authority.authority_kind ==
                     Luminumbra::Rendering::FarWorldAuthorityKind::Session) {
@@ -10897,12 +10967,28 @@ int main(int argc, char* argv[]) {
         exit_code = 1;
     // Completion record for validate-moving-hitch.ps1: slow_frames counts the
     // profile-fly lines above, so a parser can prove it saw the whole window.
-    if (g_app.profileFly.initialized)
+    if (g_app.profileFly.initialized) {
         LUMINUMBRA_CORE_INFO("PROFILEFLY end frames={} slow_frames={} elapsed={:.3f} completed={}",
                              g_app.profileFly.frames,
                              g_app.profileFly.slow_frames,
                              g_app.profileFly.elapsed,
                              g_app.profileFly.completed ? 1 : 0);
+        if (gameSession && gameSession->GetWorldSystem()) {
+            const auto* world = gameSession->GetWorldSystem();
+            const auto hills = g_app.profileFly.path.underground(
+                [&](float x, float z) { return world->GetTerrainHeightAt(x, z); });
+            LUMINUMBRA_CORE_INFO("PROFILEFLY ground samples={} underground_spans={}",
+                                 g_app.profileFly.path.samples(),
+                                 hills.size());
+            for (const auto& hill : hills)
+                LUMINUMBRA_CORE_INFO("PROFILEFLY underground from={:.2f} to={:.2f} deepest={:.2f}",
+                                     hill.begin,
+                                     hill.end,
+                                     hill.deepest);
+        } else {
+            LUMINUMBRA_CORE_INFO("PROFILEFLY ground unknown");
+        }
+    }
     if (!frame_recorder.finish()) {
         LUMINUMBRA_CORE_ERROR("Frame attribution CSV finalization failed");
         if (exit_code == 0)

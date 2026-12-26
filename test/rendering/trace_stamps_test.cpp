@@ -69,7 +69,8 @@ TEST(TraceStampsTest, TheListIsRebuiltOnlyForAChange) {
     EXPECT_FALSE(stamps.Update(Shipped(), field, {0.2f, 0, 0.2f}, 1).has_value());
     ASSERT_TRUE(field.stamp_step({3.5f, 1.0f, 0.5f}, {1.0f, 0.0f, 0.0f}, 2));
     const auto next = stamps.Update(Shipped(), field, {}, 2);
-    ASSERT_TRUE(next.has_value());
+    if (!next)
+        FAIL() << "the list was not rebuilt";
     EXPECT_EQ(next->size(), 4u);
 }
 

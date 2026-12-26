@@ -315,7 +315,8 @@ layout(location = 6) out uvec4 zero;
 void main() { original_main(); zero = uvec4(0); }
 )",
                                    error);
-    ASSERT_TRUE(program) << error;
+    if (!program)
+        FAIL() << error;
     const auto& text = program->fragment;
     EXPECT_EQ(text.find("#define main"), std::string::npos) << text;
     EXPECT_NE(text.find("void original_main() { color = vec4(1); }"), std::string::npos) << text;

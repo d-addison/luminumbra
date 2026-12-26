@@ -263,7 +263,8 @@ TEST_F(PlacesInWorld, APlaceIsAnnouncedOnceAndNeverAgainAfterALoad) {
     // Silent until the HUD is up, without losing the place.
     EXPECT_FALSE(notice.update(world, beside, App::PlaceNotice::kSettleSeconds));
     const auto text = notice.update(world, beside, 0.02);
-    ASSERT_TRUE(text);
+    if (!text)
+        FAIL() << "no notice";
     EXPECT_NE(text->find(places.front().kind), std::string::npos);
     EXPECT_FALSE(notice.update(world, beside, 0.02));
 

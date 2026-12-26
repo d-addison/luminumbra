@@ -8,6 +8,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -2322,7 +2323,7 @@ TEST(GpuPassTiming, GroupCpuAndGpuIntervalsFollowNormalSwapsAcrossDelayedWrap) {
                 write_pass_attribution(rows, frame);
                 const auto prefix = std::to_string(expected + 1) + "," + std::to_string(expected);
                 EXPECT_NE(rows.str().find(prefix + ",ok,rml_ui," + std::to_string(expected) +
-                                          ".0000,2.0000\n"),
+                                          ".0000,2.0000,UI\n"),
                           std::string::npos);
             }
             summary.add(frame);
@@ -2355,8 +2356,8 @@ TEST(GpuPassTiming, SoftwareOrPendingGpuKeepsCpuWithoutInventingAGpuValue) {
         std::ostringstream rows;
         write_pass_attribution(rows, frame);
         EXPECT_EQ(rows.str(),
-                  hardware ? "1,7,dropped,far_lod,3.0000,unavailable\n"
-                           : "1,7,unsupported,far_lod,3.0000,unavailable\n");
+                  hardware ? "1,7,dropped,far_lod,3.0000,unavailable,\n"
+                           : "1,7,unsupported,far_lod,3.0000,unavailable,\n");
         GpuPassTimingSummary summary;
         summary.add(frame);
         std::ostringstream report;
@@ -2407,6 +2408,48 @@ TEST(GpuPassTiming, PairedAttributionCoversScatterWithoutChangingLegacyColumns) 
         EXPECT_EQ(cells[3 + pass], "not_instrumented");
     }
     EXPECT_EQ(state->stamps, 8);
+}
+
+TEST(GpuPassTiming, EveryPassAttributionRowHasTheHeadersColumnsAndNamesItsParent) {
+    auto state = std::make_shared<FakeTimestampState>();
+    GpuPassTimingRing<FakeTimestamps> ring(FakeTimestamps{state});
+    ring.initialize(true);
+    const auto count = timing_pass("foliage_count");
+    const auto prefix = timing_pass("foliage_prefix");
+    const auto emit = timing_pass("foliage_emit");
+    ring.begin_frame(1);
+    ring.begin_pass(count);
+    ring.begin_pass(prefix);
+    ring.end_pass(prefix);
+    ring.end_pass(count);
+    ring.begin_pass(emit);
+    ring.end_pass(emit);
+    ring.end_frame();
+    GpuPassTimingFrame frame;
+    ASSERT_TRUE(ring.pop(frame));
+
+    const Luminumbra::TestSupport::ScopedTempFile temp("gpu_parent_", ".csv");
+    const auto logs = temp.Path().parent_path() / "parent_logs";
+    GpuPassTimingRecorder recorder(true, logs, {});
+    ASSERT_TRUE(recorder.record(frame));
+    ASSERT_TRUE(recorder.finish());
+    std::istringstream lines(read_timing_file(logs / "pass-attribution.csv"));
+    std::string header;
+    ASSERT_TRUE(std::getline(lines, header));
+    EXPECT_TRUE(header.ends_with(",parent")) << header;
+    const auto columns = std::ranges::count(header, ',');
+    std::map<std::string, std::string> parents;
+    for (std::string line; std::getline(lines, line);) {
+        EXPECT_EQ(std::ranges::count(line, ','), columns) << line;
+        std::istringstream cells(line);
+        std::string pass;
+        for (int cell = 0; cell < 4; ++cell)
+            std::getline(cells, pass, ',');
+        parents[pass] = line.substr(line.rfind(',') + 1);
+    }
+    const std::map<std::string, std::string> expected{
+        {"foliage_count", ""}, {"foliage_emit", ""}, {"foliage_prefix", "foliage_count"}};
+    EXPECT_EQ(parents, expected);
 }
 
 TEST(GpuPassTiming, SummaryReportsPercentilesPerPass) {

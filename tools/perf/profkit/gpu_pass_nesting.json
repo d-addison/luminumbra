@@ -1,0 +1,220 @@
+{
+ "schema": 1,
+ "about": "Which GPU pass scope is opened inside which other one, read from the engine source (each entry cites the file and the text that opens the scope). Pass times are inclusive: a parent's time contains its children's. Used only for captures made before the engine wrote a `parent` column in pass-attribution.csv; a capture with that column is trusted over this table.",
+ "top_level": {
+  "shadow": {
+   "file": "src/luminumbra_client/rendering/RenderPipeline.cpp",
+   "needle": "begin_gpu_pass_timer(GpuTimerPass::Shadow)"
+  },
+  "gbuffer": {
+   "file": "src/luminumbra_client/rendering/RenderPipeline.cpp",
+   "needle": "begin_gpu_pass_timer(GpuTimerPass::GBuffer)"
+  },
+  "ssao": {
+   "file": "src/luminumbra_client/rendering/RenderPipeline.cpp",
+   "needle": "begin_gpu_pass_timer(GpuTimerPass::Ssao)"
+  },
+  "ssao_blur": {
+   "file": "src/luminumbra_client/rendering/RenderPipeline.cpp",
+   "needle": "begin_gpu_pass_timer(GpuTimerPass::SsaoBlur)"
+  },
+  "lighting": {
+   "file": "src/luminumbra_client/rendering/RenderPipeline.cpp",
+   "needle": "begin_gpu_pass_timer(GpuTimerPass::Lighting)"
+  },
+  "water": {
+   "file": "src/luminumbra_client/rendering/RenderPipeline.cpp",
+   "needle": "begin_gpu_pass_timer(GpuTimerPass::Water)"
+  },
+  "skybox": {
+   "file": "src/luminumbra_client/rendering/RenderPipeline.cpp",
+   "needle": "begin_gpu_pass_timer(GpuTimerPass::Skybox)"
+  },
+  "particle": {
+   "file": "src/luminumbra_client/rendering/RenderPipeline.cpp",
+   "needle": "begin_gpu_pass_timer(GpuTimerPass::Particle)"
+  },
+  "foliage": {
+   "file": "src/luminumbra_client/rendering/RenderPipeline.cpp",
+   "needle": "begin_gpu_pass_timer(GpuTimerPass::Foliage)"
+  },
+  "aerial": {
+   "file": "src/luminumbra_client/rendering/RenderPipeline.cpp",
+   "needle": "begin_gpu_pass_timer(GpuTimerPass::Aerial)"
+  },
+  "final_blit": {
+   "file": "src/luminumbra_client/rendering/RenderPipeline.cpp",
+   "needle": "begin_gpu_pass_timer(GpuTimerPass::FinalBlit)"
+  },
+  "depth_blit_to_lighting": {
+   "file": "src/luminumbra_client/rendering/RenderPipeline.cpp",
+   "needle": "begin_gpu_pass_timer(GpuTimerPass::DepthBlitToLighting)"
+  },
+  "opaque_snapshot": {
+   "file": "src/luminumbra_client/rendering/RenderPipeline.cpp",
+   "needle": "begin_gpu_pass_timer(GpuTimerPass::OpaqueSnapshot)"
+  },
+  "froxel_inject": {
+   "file": "src/luminumbra_client/rendering/RenderPipeline.cpp",
+   "needle": "begin_gpu_pass_timer(GpuTimerPass::FroxelInject)"
+  },
+  "froxel_integrate": {
+   "file": "src/luminumbra_client/rendering/RenderPipeline.cpp",
+   "needle": "begin_gpu_pass_timer(GpuTimerPass::FroxelIntegrate)"
+  },
+  "taau_resolve": {
+   "file": "src/luminumbra_client/rendering/RenderPipeline.cpp",
+   "needle": "begin_gpu_pass_timer(GpuTimerPass::TaauResolve)"
+  },
+  "ground_decals": {
+   "file": "src/luminumbra_client/rendering/RenderPipeline.cpp",
+   "needle": "ScopedDebugGroup group(\"ground_decals\")"
+  },
+  "waterfall": {
+   "file": "src/luminumbra_client/rendering/RenderPipeline.cpp",
+   "needle": "ScopedDebugGroup group(\"waterfall\")"
+  },
+  "glass_oit_accum": {
+   "file": "src/luminumbra_client/rendering/RenderPipeline.cpp",
+   "needle": "ScopedDebugGroup group(\"glass_oit_accum\")"
+  },
+  "glass_oit_resolve": {
+   "file": "src/luminumbra_client/rendering/RenderPipeline.cpp",
+   "needle": "ScopedDebugGroup group(\"glass_oit_resolve\")"
+  },
+  "weather_opaque_snapshot": {
+   "file": "src/luminumbra_client/rendering/RenderPipeline.cpp",
+   "needle": "ScopedDebugGroup group(\"weather_opaque_snapshot\")"
+  },
+  "god_rays_opaque_snapshot": {
+   "file": "src/luminumbra_client/rendering/RenderPipeline.cpp",
+   "needle": "ScopedDebugGroup group(\"god_rays_opaque_snapshot\")"
+  },
+  "weather_overlay": {
+   "file": "src/luminumbra_client/rendering/RenderPipeline.cpp",
+   "needle": "ScopedDebugGroup group(\"weather_overlay\")"
+  },
+  "god_rays": {
+   "file": "src/luminumbra_client/rendering/RenderPipeline.cpp",
+   "needle": "ScopedDebugGroup group(\"god_rays\")"
+  },
+  "luminance_meter": {
+   "file": "src/luminumbra_client/rendering/RenderPipeline.cpp",
+   "needle": "ScopedDebugGroup group(\"luminance_meter\")"
+  },
+  "lightning_overlay": {
+   "file": "src/luminumbra_client/rendering/RenderPipeline.cpp",
+   "needle": "ScopedDebugGroup group(\"lightning_overlay\")"
+  },
+  "debug_view": {
+   "file": "src/luminumbra_client/rendering/RenderPipeline.cpp",
+   "needle": "ScopedDebugGroup group(\"debug_view\")"
+  },
+  "UI": {
+   "file": "src/luminumbra_client/main_client.cpp",
+   "needle": "(\"UI\")"
+  },
+  "world_loading": {
+   "file": "src/luminumbra_client/rendering/WorldLoadingVisualizer.cpp",
+   "needle": "(\"world_loading\")"
+  },
+  "impostor_bake": {
+   "file": "src/luminumbra_client/rendering/ImpostorBake.cpp",
+   "needle": "(\"impostor_bake\")"
+  }
+ },
+ "parents": {
+  "cloud_dome": {
+   "parent": "skybox",
+   "file": "src/luminumbra_client/rendering/RenderPipeline.cpp",
+   "needle": "begin_gpu_pass_timer(GpuTimerPass::CloudDome)"
+  },
+  "cloud_composite": {
+   "parent": "skybox",
+   "file": "src/luminumbra_client/rendering/RenderPipeline.cpp",
+   "needle": "begin_gpu_pass_timer(GpuTimerPass::CloudComposite)"
+  },
+  "foliage_count": {
+   "parent": "foliage",
+   "file": "src/luminumbra_client/rendering/passes/FoliagePass.cpp",
+   "needle": "(\"foliage_count\")"
+  },
+  "foliage_prefix": {
+   "parent": "foliage",
+   "file": "src/luminumbra_client/rendering/passes/FoliagePass.cpp",
+   "needle": "(\"foliage_prefix\")"
+  },
+  "foliage_emit": {
+   "parent": "foliage",
+   "file": "src/luminumbra_client/rendering/passes/FoliagePass.cpp",
+   "needle": "(\"foliage_emit\")"
+  },
+  "foliage_draw": {
+   "parent": "foliage",
+   "file": "src/luminumbra_client/rendering/passes/FoliagePass.cpp",
+   "needle": "(\"foliage_draw\")"
+  },
+  "terrain": {
+   "parent": "gbuffer",
+   "file": "src/luminumbra_client/rendering/passes/GBufferPass.cpp",
+   "needle": "(\"terrain\")"
+  },
+  "instanced_static_mesh": {
+   "parent": "gbuffer",
+   "file": "src/luminumbra_client/rendering/passes/GBufferPass.cpp",
+   "needle": "(\"instanced_static_mesh\")"
+  },
+  "tree_impostors": {
+   "parent": "instanced_static_mesh",
+   "file": "src/luminumbra_client/rendering/passes/GBufferPass.cpp",
+   "needle": "(\"tree_impostors\")"
+  },
+  "authored_mesh": {
+   "parent": "gbuffer",
+   "file": "src/luminumbra_client/rendering/passes/StaticDrawPass.cpp",
+   "needle": "(\"authored_mesh\")"
+  },
+  "skinned_mesh": {
+   "parent": "gbuffer",
+   "file": "src/luminumbra_client/rendering/passes/GBufferPass.cpp",
+   "needle": "(\"skinned_mesh\")"
+  },
+  "plant_procgen": {
+   "parent": "gbuffer",
+   "file": "src/luminumbra_client/rendering/RenderPipeline.cpp",
+   "needle": "(\"plant_procgen\")"
+  },
+  "far_world": {
+   "parent": "terrain",
+   "file": "src/luminumbra_client/rendering/RenderPipeline.cpp",
+   "needle": "ScopedDebugGroup group(\"far_world\")"
+  },
+  "far_lod": {
+   "parent": "terrain",
+   "file": "src/luminumbra_client/rendering/FarLodSystem.cpp",
+   "needle": "(\"far_lod\")"
+  },
+  "far_water": {
+   "parent": "far_lod",
+   "file": "src/luminumbra_client/rendering/FarLodSystem.cpp",
+   "needle": "(\"far_water\")"
+  },
+  "local_shadow": {
+   "parent": "shadow",
+   "file": "src/luminumbra_client/rendering/passes/LocalShadowPass.cpp",
+   "needle": "(\"local_shadow\")"
+  },
+  "rml_ui": {
+   "parent": "UI",
+   "file": "src/luminumbra_client/ui/Rml_UIManager.cpp",
+   "needle": "(\"rml_ui\")"
+  }
+ },
+ "parent_varies": {
+  "hiz_pyramid": {
+   "file": "src/luminumbra_client/rendering/passes/HizPyramidPass.cpp",
+   "needle": "ScopedDebugGroup group(\"hiz_pyramid\")",
+   "why": "run from InstanceCullPass and from FarDraw, so it sits inside different passes depending on the frame; it is left out of the top-level sum and subtracted from no parent's self time"
+  }
+ }
+}

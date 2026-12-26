@@ -85,7 +85,8 @@ TEST(HudLayout, AMoveKeepsItsEdgeAcrossScreensAndNeverLeavesThem) {
         EXPECT_NEAR(moved.x, x, 0.01f);
         EXPECT_NEAR(moved.y, y, 0.01f);
         const auto anchor = settings.elements.at("hint").anchor;
-        ASSERT_TRUE(anchor);
+        if (!anchor)
+            FAIL() << "the hint has no anchor";
         for (const auto& screen : kScreens) {
             const auto other = ViewOf(screen);
             const auto box = ResolveHud(element, settings, other, element.size);

@@ -38,12 +38,19 @@ public:
     bool Request(std::span<const World::FarTileKey> keys);
     // At most one pump per increasing prepared-frame number. Only the
     // publication snapshot needs the owner boundary, and before_copy runs
-    // right before it. Play polls saved reads.
+    // right before it. Play polls saved reads. Loading takes the warmup slice
+    // but also yields after loading_ticks_per_pump, so the screen keeps drawing.
     Phase Pump(std::uint64_t frame,
                bool benchmark_warmup = false,
-               const World::FarWorldAuthorityProducer::BeforeCopy& before_copy = {});
+               const World::FarWorldAuthorityProducer::BeforeCopy& before_copy = {},
+               bool loading = false);
     void Cancel();
     Phase phase() const;
+    // Tiles planned so far out of the wanted set. Zero total outside Planning.
+    struct Progress {
+        std::size_t done = 0, total = 0;
+    };
+    Progress planning() const;
     const FarWorldRefreshWork& work() const;
     World::FarWorldAuthorityProducer::FrozenResult failure() const;
     // Retires handoff first, then prunes only keys absent from its complete

@@ -363,7 +363,7 @@ TEST(DiagnosticAttribution, DefaultShaderTextIsUnchangedWithoutTheVariant) {
     // Distant cutout leaves are roughened.
     // Moving models bring textures of their own size.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/g_buffer.frag"))),
-              0x5a6e72df20477f6aull);
+              0xf9c8390e0ca5b277ull);
     // Foliage separates diffuse sky attenuation from direct cloud shadows and emits sway
     // in render pixels.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/foliage.frag"))),
@@ -417,8 +417,7 @@ TEST(DiagnosticAttribution, BothFragmentWritersUseTheExistingDiscardAndDepth) {
         EXPECT_EQ(Count(main, "gDiagnosticIds ="), 1u);
     }
     const auto source = Read("res/shaders/g_buffer.frag");
-    EXPECT_LT(source.rfind("gl_FragDepth ="), source.find("gDiagnosticIds ="));
-    Contains(source, "gl_FragDepth = biasedDepth;");
+    EXPECT_EQ(source.find("gl_FragDepth"), std::string::npos);
     Contains(source, "u_alphaTest == 3 && baseColor.a < 0.5");
 }
 

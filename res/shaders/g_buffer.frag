@@ -197,8 +197,6 @@ uniform int u_farUseRecords;
 uniform int u_farWorldLadder;
 #ifdef LUMINUMBRA_FAR_WORLD_LADDER
 uniform float u_farRayBiasMeters;
-// Shared with the vertex stage: exactly the projection used for rasterization.
-uniform mat4 projection;
 #endif
 uniform float u_farOuterRadius;
 uniform float u_farTileEdge;
@@ -647,9 +645,8 @@ void main()
     diagnosticRasterDepth = gl_FragCoord.z;
 #endif
 #ifdef LUMINUMBRA_FAR_WORLD_LADDER
-    // A program writing gl_FragDepth must assign it on every surviving path.
-    // Live, legacy, static and skinned depth/material outputs stay inert.
-    gl_FragDepth = gl_FragCoord.z;
+    // The vertex stage already biased the rasterized depth. Do not assign the fragment depth
+    // here: that turns off the early depth test for near and distant land alike.
     vec3 depthPosition = fs_in.FragPos;
     if (u_farWorldLadder == 1) {
         if (any(isnan(depthPosition)) || any(isinf(depthPosition)) ||
@@ -659,21 +656,7 @@ void main()
         if (isnan(radius) || isinf(radius) || radius <= 0.0) discard;
         depthPosition *= 1.0 + farRayBiasMeters() / radius;
         if (any(isnan(depthPosition)) || any(isinf(depthPosition))) discard;
-        vec4 biasedClip = projection * vec4(depthPosition, 1.0);
-        if (any(isnan(biasedClip)) || any(isinf(biasedClip)) || biasedClip.w <= 0.0) discard;
-        float biasedDepth = biasedClip.z / biasedClip.w;
-        // Production float near-plane rounding: exactly nextafter(1.0f, 2.0f),
-        // matching ProjectFarWorldRayBias without widening any other boundary.
-        float nearDepthUpperBound = uintBitsToFloat(floatBitsToUint(1.0) + 1u);
-        if (biasedDepth > 1.0 && biasedDepth <= nearDepthUpperBound)
-            biasedDepth = 1.0;
-        if (isnan(biasedDepth) || isinf(biasedDepth) || biasedDepth < 0.0 || biasedDepth > 1.0)
-            discard;
-        gl_FragDepth = biasedDepth;
     }
-#ifdef LUMIN_DIAG_SURFACE
-    diagnosticRasterDepth = gl_FragDepth;
-#endif
 #endif
     gAuthoredSurface = vec4(0.0);
     // Public procedural trees have no leaf-card texture. Give their cards an
