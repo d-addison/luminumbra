@@ -512,6 +512,8 @@ void ParseUserSection(const nlohmann::json& data, UserSettings& user) {
     }
     if (u.contains("invert_look") && u["invert_look"].is_boolean())
         user.invert_look = u["invert_look"].get<bool>();
+    if (u.contains("death_cost") && u["death_cost"].is_string())
+        user.death_cost = u["death_cost"].get<std::string>();
     if (u.contains("color_vision") && u["color_vision"].is_string())
         user.color_vision = u["color_vision"].get<std::string>();
     if (u.contains("language") && u["language"].is_string())
@@ -1231,6 +1233,7 @@ bool SystemConfig::SaveUserOverlay(const std::filesystem::path& path) const {
     user["pad_binds"] = m_user.pad_binds;
     user["toggle_actions"] = m_user.toggle_actions;
     user["invert_look"] = m_user.invert_look;
+    user["death_cost"] = m_user.death_cost;
     user["color_vision"] = m_user.color_vision;
     user["language"] = m_user.language;
     nlohmann::json developer;

@@ -607,18 +607,20 @@ TEST_F(SessionActionsTest, APlayerThatLeavesPutsItsItemsDown) {
 // The numbers are sent and saved, so each deed keeps its own.
 TEST(SessionActionKinds, EveryNumberFromDiggingToThePackIsKnown) {
     EXPECT_FALSE(KnownSessionAction(0));
-    for (std::uint8_t kind = 1; kind <= 23; ++kind)
+    for (std::uint8_t kind = 1; kind <= 24; ++kind)
         EXPECT_TRUE(KnownSessionAction(kind)) << int{kind};
-    EXPECT_FALSE(KnownSessionAction(24));
+    EXPECT_FALSE(KnownSessionAction(25));
     EXPECT_EQ(static_cast<int>(Kind::TendFire), 11);
     EXPECT_EQ(static_cast<int>(Kind::Eat), 12);
     EXPECT_EQ(static_cast<int>(Kind::OpenContainer), 13);
     EXPECT_EQ(static_cast<int>(Kind::PutIn), 16);
     EXPECT_EQ(static_cast<int>(Kind::TakeToPack), 17);
     EXPECT_EQ(static_cast<int>(Kind::EatFromPack), 23);
+    EXPECT_EQ(static_cast<int>(Kind::ChooseDeathCost), 24);
     EXPECT_EQ(static_cast<int>(Result::NotFood), 13);
     EXPECT_EQ(static_cast<int>(Result::NotOpen), 14);
     EXPECT_EQ(static_cast<int>(Result::NotHungry), 17);
+    EXPECT_EQ(static_cast<int>(Result::Down), 18);
 }
 
 // A swing is body input, see test/common/LiveCombat_test.cpp. The old request must not push too.
@@ -730,7 +732,7 @@ TEST_F(SessionActionsTest, HandsAreHashedAndDamagedHandsAreRefused) {
     EXPECT_FALSE(hands.Restore(damaged(kSecond, 1))) << "the same player twice";
     EXPECT_FALSE(hands.Restore(damaged(kFirst + 12, static_cast<char>(FirstUnknownKind()))))
         << "kind";
-    EXPECT_FALSE(hands.Restore(damaged(kFirst + 13, static_cast<char>(Result::NotHungry) + 1)))
+    EXPECT_FALSE(hands.Restore(damaged(kFirst + 13, static_cast<char>(Result::Down) + 1)))
         << "result";
     EXPECT_FALSE(hands.Restore(damaged(kFirst + 26, 4))) << "hand";
     EXPECT_FALSE(hands.Restore(damaged(kFirst + 28, 2))) << "item flag";

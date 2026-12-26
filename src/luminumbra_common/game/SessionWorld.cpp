@@ -8,6 +8,7 @@
 #include "../persistence/WorldSaveService.h"
 #include "../systems/PhysicsSystem.h"
 #include "../systems/SHIELD_WorldSystem.h"
+#include "../world/BodyHealth.h"
 #include "../world/BodyPacks.h"
 #include "../world/Chunk.h"
 #include "../world/LooseProps.h"
@@ -330,7 +331,25 @@ bool SessionPlayers::Apply(GameSession& session,
         }
         (void)AdmitSessionInput(session, entry->body, record.tick, bytes);
     }
+    LayDownGear(session, avatars);
     return true;
+}
+
+// The body itself lets go inside the tick, see BodyHealth.h.
+void SessionPlayers::LayDownGear(GameSession& session,
+                                 std::span<const World::PlayerAvatar> avatars) {
+    const auto* const health = session.Health();
+    if (!health)
+        return;
+    for (const auto& entry : m_roster.entries()) {
+        const auto* person = health->Find(entry.body.id);
+        if (person && person->key == entry.body && person->health.gear == DeathGear::Landing &&
+            entry.avatar < avatars.size())
+            m_actions.LayDown(session,
+                              entry.player,
+                              avatars[entry.avatar].position,
+                              person->health.cost == DeathCost::Lose);
+    }
 }
 
 std::optional<std::uint64_t> SessionPlayers::Hash(GameSession& session) const {

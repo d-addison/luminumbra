@@ -6842,6 +6842,8 @@ GameSession::ForecastBody(const body::BodyKey& key, std::span<const body::BodyIn
     }
     auto& entry = alone.entries().front();
     luminumbra::game::BipedRoster bipeds;
+    auto load = participant->load;
+    load.condition = participant->condition;
     states.reserve(commands.size());
     for (auto command : commands) {
         const auto tick = entry.ledger.next_tick();
@@ -6850,8 +6852,7 @@ GameSession::ForecastBody(const body::BodyKey& key, std::span<const body::BodyIn
         medium.content_hash = body::HashMedium(medium);
         bipeds.Enter(CombatScene({}, {}));
         if (entry.ledger.Admit(command).status != body::AdmitStatus::Accepted ||
-            !bipeds.Add(
-                entry, participant->biped, participant->load, medium, label, token, gather)) {
+            !bipeds.Add(entry, participant->biped, load, medium, label, token, gather)) {
             break;
         }
         body::StepHooks hooks;
@@ -6878,6 +6879,7 @@ void GameSession::StepBodyRoster(std::uint64_t tick,
     m_handSpends.clear();
     m_handSpendFollowUps.clear();
     m_handGifts.clear();
+    m_strikes.clear();
     HoldUnsteppedBipeds(tick);
     if (m_bodyTickHooks.after) {
         m_bodyTickHooks.after(tick);

@@ -94,6 +94,8 @@ private:
     [[nodiscard]] bool Change(GameSession& session,
                               std::vector<World::PlayerAvatar>& avatars,
                               const Net::SessionTickRecord& record);
+    // Lays down what the bodies that just died carried beside the hand.
+    void LayDownGear(GameSession& session, std::span<const World::PlayerAvatar> avatars);
 
     World::SessionRoster m_roster;
     SessionActions m_actions;

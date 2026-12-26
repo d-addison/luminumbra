@@ -103,6 +103,7 @@ struct UserSettings {
     // Action name -> press once to switch (true) or hold (false). Absent = the action's default.
     std::map<std::string, bool> toggle_actions;
     bool invert_look = false;
+    std::string death_cost = "drop"; // what dying costs this player: drop, keep or lose
     // accessibility and language
     std::string color_vision = "default"; // default, protanopia, deuteranopia or tritanopia
     std::string language = "en-US";       // a catalog in data/locales

@@ -138,6 +138,7 @@ class DrinkingPlaces;
 class RegionConsumerGate;
 struct Hearth;
 class LooseProps;
+class BodyHealthModule;
 class BodyNeedsModule;
 class BodyPacks;
 class WorldContainers;
@@ -1190,6 +1191,11 @@ public:
     // from any distance. The same rules as for SpendHeldItem. The item keeps lying
     // where it is when the hand cannot take it.
     bool GiveGroundItem(const body::BodyKey& owner, std::uint64_t object);
+    // A creature's strike reaches an avatar in this tick's body step. Call it before that
+    // step. False for a strike without force, for a body that has no arms, is down or is not
+    // here, and for the second strike of the same creature on it in one tick. The published
+    // impact then hurts it like any other one.
+    bool StrikeAvatar(const luminumbra::game::CreatureStrike& strike);
     [[nodiscard]] const GroundObject* HeldItemOf(const body::BodyKey& owner) const;
     // Gives a new body the item its player held in the save. Call it before the body
     // joins. False leaves the state unchanged.
@@ -1246,6 +1252,10 @@ public:
     // Puts a taken object back at its new position under its own id. It may lie down where a
     // new one of its type could not be placed.
     bool ReturnGroundObject(GroundObject object);
+    // Whether something let go of here could come to rest and stay.
+    [[nodiscard]] bool GroundTakesObjects(const std::array<std::int64_t, 3>& at_mm) const;
+    // Stands a body up at rest at the first of these places that is free. False when none is.
+    bool ReturnBody(const body::BodyKey& key, std::span<const std::array<std::int32_t, 3>> feet_mm);
     // The terrain that something let go of here comes to rest on. None without any below.
     [[nodiscard]] std::optional<std::int64_t>
     GroundBelowMm(const std::array<std::int64_t, 3>& position_mm);
@@ -1333,6 +1343,8 @@ public:
     [[nodiscard]] LooseProps* Props() const;
     // Warmth, wetness and food of everybody, and the rule of this world for them.
     [[nodiscard]] const BodyNeedsModule* Needs() const;
+    // The health of everybody, and what a death costs. Null without the play modules.
+    [[nodiscard]] BodyHealthModule* Health() const;
     // What the players carry beside the hand. Null without the play modules.
     [[nodiscard]] BodyPacks* Packs() const;
     // The containers that stand in the world. Null without the play modules.
@@ -1668,6 +1680,7 @@ private:
     std::vector<luminumbra::game::CombatSpend> m_handSpends;
     std::vector<SpentItem> m_handSpendFollowUps;
     std::vector<luminumbra::game::CombatGift> m_handGifts;
+    std::vector<luminumbra::game::CreatureStrike> m_strikes;
     std::vector<CombatEvents> m_combatLog;
     std::uint64_t m_combatSerial = 0;
     [[nodiscard]] std::vector<luminumbra::game::CombatTarget> CombatTargets() const;

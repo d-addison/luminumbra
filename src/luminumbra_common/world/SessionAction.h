@@ -43,6 +43,8 @@ enum class SessionActionKind : std::uint8_t {
     HoldFromPack = 21,
     ArrangePack = 22,
     EatFromPack = 23,
+    // Subject: a DeathCost of world/BodyHealth.h.
+    ChooseDeathCost = 24,
 };
 
 struct SessionAction {
@@ -72,6 +74,7 @@ enum class SessionActionResult : std::uint8_t {
     NoRoom = 15,      // in the container or the pack
     NotAccepted = 16, // the container or the pack does not take such an item
     NotHungry = 17,
+    Down = 18, // the player is dead for now
 };
 
 inline constexpr std::size_t kSessionActionBytes = 21;

@@ -9,6 +9,7 @@
 #include "../systems/FarmingSystem.h"
 #include "../systems/SHIELD_WorldSystem.h"
 #include "../systems/WildTrees.h"
+#include "../world/BodyHealth.h"
 #include "../world/BodyPacks.h"
 #include "../world/GameSession.h"
 #include "../world/LooseProps.h"
@@ -369,7 +370,18 @@ struct Actor {
         return luminumbra::game::Reaches(eye, action.aim_mm, reach_mm);
     }
 
+    Result ChooseDeathCost(BodyHealthModule* health) const {
+        return action.subject < kDeathCosts && health &&
+                       health->Choose(self.body.id, static_cast<DeathCost>(action.subject))
+                   ? Result::Done
+                   : Result::Unsupported;
+    }
+
     Result Run() const {
+        auto* const health = session.Health();
+        const auto* person = health ? health->Find(self.body.id) : nullptr;
+        if (person && person->key == self.body && person->health.down())
+            return Result::Down;
         if (!InReach())
             return Result::TooFar;
         switch (action.kind) {
@@ -416,6 +428,8 @@ struct Actor {
                 return UsePack(PackAct::Arrange);
             case Kind::EatFromPack:
                 return UsePack(PackAct::Eat);
+            case Kind::ChooseDeathCost:
+                return ChooseDeathCost(health);
         }
         return Result::Unsupported;
     }
@@ -534,6 +548,26 @@ void SessionActions::Depart(GameSession& session, std::uint64_t player, const Ve
     m_players.erase(found);
 }
 
+void SessionActions::LayDown(GameSession& session,
+                             std::uint64_t player,
+                             const Vec3& at,
+                             bool lose) {
+    const auto found = m_players.find(player);
+    const auto place = SessionActionAim(at);
+    if (found == m_players.end() || !place)
+        return;
+    for (auto& item : found->second.items) {
+        if (!item)
+            continue;
+        auto object = *item;
+        object.x_mm = (*place)[0];
+        object.y_mm = (*place)[1];
+        object.z_mm = (*place)[2];
+        if (lose || session.ReturnGroundObject(object))
+            item.reset();
+    }
+}
+
 const SessionActions::Player* SessionActions::Find(std::uint64_t player) const {
     const auto found = m_players.find(player);
     return found == m_players.end() ? nullptr : &found->second;
@@ -588,7 +622,7 @@ bool SessionActions::RestoreSaved(std::string_view bytes) {
         player.harvests = Get<std::uint16_t>(bytes, at);
         player.in_hand = Get<std::uint8_t>(bytes, at);
         if (id <= previous || player.last_sequence == 0 || !KnownSessionAction(kind) ||
-            result > static_cast<std::uint8_t>(Result::NotHungry) || player.seeds > kMaxCount ||
+            result > static_cast<std::uint8_t>(Result::Down) || player.seeds > kMaxCount ||
             player.harvests > kMaxCount || player.in_hand >= kSessionCarriedItems ||
             Get<std::uint8_t>(bytes, at) != 0)
             return false;

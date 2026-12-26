@@ -9,6 +9,7 @@ namespace luminumbra::body {
 struct BodyCondition {
     std::int32_t speed_ppm = kRigUnit;    // 0..kRigUnit
     std::int32_t recovery_ppm = kRigUnit; // of the stamina regained at rest, 0..kRigUnit
+    bool down = false; // lies on the ground, and starts nothing and lets go of nothing
 
     friend bool operator==(const BodyCondition&, const BodyCondition&) = default;
 };

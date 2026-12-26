@@ -4170,6 +4170,13 @@ target_compile_definitions(body_needs_test PRIVATE
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 luminumbra_configure_first_party_target(body_needs_test)
 
+add_executable(body_health_test common/BodyHealth_test.cpp)
+target_include_directories(body_health_test PRIVATE ../src ../src/luminumbra_common ../include)
+target_link_libraries(body_health_test PRIVATE gtest_main luminumbra_common)
+target_compile_definitions(body_health_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+luminumbra_configure_first_party_target(body_health_test)
+
 add_executable(living_danger_test common/LivingDanger_test.cpp)
 target_include_directories(living_danger_test PRIVATE ../src ../src/luminumbra_common ../include)
 target_link_libraries(living_danger_test PRIVATE gtest_main luminumbra_common)
@@ -4620,6 +4627,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     module_components_test
     hearths_test
     body_needs_test
+    body_health_test
     hearth_use_test
     container_use_test
     hearth_look_test

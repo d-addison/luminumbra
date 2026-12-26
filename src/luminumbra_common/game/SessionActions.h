@@ -68,6 +68,10 @@ public:
     // The player is gone. What it carried lies where it stood.
     void Depart(GameSession& session, std::uint64_t player, const Vec3& position);
 
+    // The player stays and lets go of everything it carries. What the ground refuses it keeps.
+    // With `lose` nothing reaches the ground.
+    void LayDown(GameSession& session, std::uint64_t player, const Vec3& position, bool lose);
+
     // Null until the player's first action.
     [[nodiscard]] const Player* Find(std::uint64_t player) const;
 

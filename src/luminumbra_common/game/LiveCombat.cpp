@@ -132,13 +132,6 @@ bool Attach(SweepShapeSet& shapes, const GripBinding& grip, Vec3i offset) {
 }
 } // namespace
 
-bool LiveEffects::Evaluate(const EffectInput& input, BodyImpact& out) const {
-    if (!BodyEffects::Evaluate(input, out))
-        return false;
-    out.leg_injury = false;
-    return true;
-}
-
 std::optional<CombatKit> CompileCombatKit(const RigGeometry& rig) {
     const int carry = SocketIndex(rig, "grip");
     const int swing = SocketIndex(rig, "swing");
@@ -219,6 +212,9 @@ public:
     [[nodiscard]] bool holding() const {
         return hands.object.valid();
     }
+    [[nodiscard]] bool down() const {
+        return actions.biped.input.load.condition.down;
+    }
     [[nodiscard]] std::uint32_t strike_mass() const {
         return kArmMassG + (holding() ? kItemMassG / 2 : 0);
     }
@@ -271,6 +267,13 @@ LiveCombat::Fighter* LiveCombat::Join(const BodyProfile& profile,
     if (!BodyHands::Read(profile, state, fighter->hands) ||
         !fighter->clock.Begin(profile, state, m_effects.Rules(), actions.biped.input.load))
         return nullptr;
+    // A body that is down lies still, and drops the swing or the throw it was at.
+    if (fighter->down()) {
+        fighter->clock.state.Stop();
+        fighter->clock.state.React(Reaction::Knockdown, 2, false, false);
+        fighter->hands.charge = fighter->hands.pending_drop = 0;
+        fighter->hands.ticks = 0;
+    }
     fighter->reacting = fighter->clock.state.reaction;
     // A joined or forecast body has the host's hands on its own older shapes.
     const bool attached = Carries(entry.shapes, kit.carry);
@@ -332,7 +335,7 @@ LegalityVerdict LiveCombat::Claim(Fighter& a, const BodyEdge& edge) {
 }
 
 void LiveCombat::Receive(Fighter& a) {
-    if (a.holding() || a.clock.state.phase != MeleePhase::Ready || !m_world.ground)
+    if (a.down() || a.holding() || a.clock.state.phase != MeleePhase::Ready || !m_world.ground)
         return;
     const auto gift = std::ranges::find(m_world.gifts, a.key, &CombatGift::owner);
     if (gift == m_world.gifts.end() ||
@@ -387,6 +390,8 @@ LegalityVerdict LiveCombat::Handle(Fighter& a, const BodyEdge& edge) {
 }
 
 LegalityVerdict LiveCombat::Legal(Fighter& a, const LegalityQuery& query) {
+    if (a.down())
+        return a.Refuse(CustodyReason::InvalidAction);
     const auto& edge = query.queued.edge;
     const auto& melee = a.clock.state;
     const bool strike = a.clock.Owns(edge);
@@ -413,7 +418,7 @@ LiveCombat::Decide(Fighter& a, const DecideInput& in, BodyState& state, Decision
     Receive(a);
     if (a.acquired && !Attach(a.entry.shapes, a.kit.carry, a.before))
         return SweepFault::ShapeBudget;
-    if (a.holding()) {
+    if (a.holding() && !a.down()) {
         for (const auto& up : in.resolved.released) {
             if (up.verb_namespace == verbs::kHandling && up.verb == verbs::kGrab &&
                 up.sequence > a.hands.grab && !a.release) {
@@ -757,23 +762,77 @@ void LiveCombat::Resolve(std::span<const RoleContact> contacts) {
                 source.glancing = true;
             else
                 source.clock.state.Stop();
-            source.body->pending.push_back({event.tick, event.id.target, event.recoil_mm_s});
+            source.body->pending.push_back(
+                {event.tick, BodySource(event.id.target), event.recoil_mm_s});
         } else if (!target) {
             // A creature or a prop has no slot in the strike's own hit list. The first
             // contact ends the swing, so one swing never hits it twice.
             source.clock.state.Stop();
         }
-        if (target) {
-            auto& melee = target->clock.state;
-            if (event.defense == Defense::Perfect || event.defense == Defense::Parry)
-                melee.Parried(sector);
-            melee.React(
-                event.reaction, event.duration, event.leg_injury, event.defense == Defense::Broken);
-            auto& cost = target->body->cost;
-            cost = static_cast<std::uint16_t>(std::min<int>(UINT16_MAX, cost + event.guard_cost));
-            if (event.impulse_mm_s != std::array<std::int32_t, 3>{})
-                target->body->pending.push_back({event.tick, c.owner, event.impulse_mm_s});
-        }
+        if (target)
+            Hurt(*target, event, sector);
+        m_report.impacts.push_back(event);
+    }
+}
+
+// An impulse names its source only when that is a body in the step. A creature or a prop is none,
+// and a saved session could not resolve the name.
+BodyKey LiveCombat::BodySource(const BodyKey& key) const {
+    const bool known =
+        std::ranges::any_of(m_fighters, [&](const auto& fighter) { return fighter->key == key; });
+    return known ? key : BodyKey{};
+}
+
+void LiveCombat::Hurt(Fighter& target, const BodyImpact& impact, std::uint8_t sector) const {
+    auto& melee = target.clock.state;
+    if (impact.defense == Defense::Perfect || impact.defense == Defense::Parry)
+        melee.Parried(sector);
+    melee.React(impact.reaction, impact.duration, false, impact.defense == Defense::Broken);
+    auto& cost = target.body->cost;
+    cost = static_cast<std::uint16_t>(std::min<int>(UINT16_MAX, cost + impact.guard_cost));
+    if (impact.impulse_mm_s != std::array<std::int32_t, 3>{})
+        target.body->pending.push_back(
+            {impact.tick, BodySource(impact.contact.owner), impact.impulse_mm_s});
+}
+
+// A creature has no arms to sweep, so its strike arrives as one contact. After that it goes
+// through the same rules as a strike by hand.
+void LiveCombat::StruckByCreatures() {
+    for (const auto& strike : m_world.strikes) {
+        auto* target = Find(strike.target);
+        if (!target || !target->body)
+            continue;
+        const Vec3i back{
+            strike.from_mm[0] - strike.at_mm[0], 0, strike.from_mm[2] - strike.at_mm[2]};
+        if (std::abs(back.x) > kSweepLocalRangeMm || std::abs(back.z) > kSweepLocalRangeMm)
+            continue;
+        const auto& state = target->body->end;
+        // A guard only covers the side the body faces.
+        const auto ahead = RotateYaw(RotationOf(state.yaw), target->kit.carry.forward_q15);
+        const bool faced = ahead.x * back.x + ahead.z * back.z > 0;
+        const auto defense = faced ? target->clock.state.Defend(strike.sector) : Defense::Open;
+        RoleContact c;
+        c.owner = {BodyKind::Creature, strike.creature, 1};
+        c.layer = defense == Defense::Open ? ContactLayer::Hurt : ContactLayer::Guard;
+        c.item = strike.item;
+        c.region = strike.region;
+        c.closing_mm_s = strike.closing_mm_s;
+        c.hit.target.kind = CandidateKind::BodyShape;
+        c.hit.target.body = strike.target;
+        c.hit.point_mm = strike.at_mm;
+        if (const auto length = Length(back); length > 0)
+            c.hit.normal = {static_cast<std::int16_t>(RoundDiv(back.x * kQ15One, length)),
+                            0,
+                            static_cast<std::int16_t>(RoundDiv(back.z * kQ15One, length))};
+        const auto stamina = std::max(0, state.stamina - target->body->cost);
+        BodyImpact event;
+        if (!m_effects.Evaluate(
+                {c, defense, strike.mass_g, target->mass_g, static_cast<std::uint16_t>(stamina)},
+                event))
+            continue;
+        event.id = {{c.owner, 0, 0, 0}, strike.target, {}, 0};
+        event.tick = state.tick;
+        Hurt(*target, event, strike.sector);
         m_report.impacts.push_back(event);
     }
 }
@@ -793,6 +852,7 @@ void LiveCombat::Contacts(std::span<ContactBody> roster) {
         Resolve({first, end});
         first = end;
     }
+    StruckByCreatures();
     for (auto& fighter : m_fighters) {
         if (!fighter->body)
             continue;

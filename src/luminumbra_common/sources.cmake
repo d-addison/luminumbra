@@ -300,11 +300,13 @@ set(COMMON_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/world/GameSessionPhysics.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/GameSessionCombat.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/GameSessionPlay.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/GameSessionReturn.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/Hearths.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/GrownTrunks.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/WorldContainers.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/LooseProps.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/LoosePropsStep.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/BodyHealth.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/BodyNeeds.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/BodyPacks.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/ScriptModule.cpp

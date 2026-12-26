@@ -278,7 +278,8 @@ LegalityVerdict GroundActions::Legal(const LegalityQuery& query) {
     const auto& edge = query.queued.edge;
     const auto& profile = biped.profile;
     const auto active = ActiveGroundAction(old);
-    if (fault != SweepFault::None || !profile.verbs.Supports(edge))
+    if (fault != SweepFault::None || !profile.verbs.Supports(edge) ||
+        biped.input.load.condition.down)
         return refuse(GroundRefusal::Disabled);
     if (!query.started_this_tick.empty())
         return LegalityVerdict::Wait();

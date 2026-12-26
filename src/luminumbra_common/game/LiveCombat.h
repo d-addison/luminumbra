@@ -76,6 +76,21 @@ struct CombatGift {
     std::uint64_t object = 0;
 };
 
+// The strike of a creature that reached a body in this step. The creature decides that it
+// strikes and where it lands. How much it hurts, and whether a guard or a parry stops it, is
+// decided like for a strike by hand.
+struct CreatureStrike {
+    std::uint64_t creature = 0; // the id of its CombatTarget
+    body::BodyKey target;       // an avatar
+    std::array<std::int64_t, 3> from_mm{};
+    std::array<std::int64_t, 3> at_mm{}; // the point of contact
+    std::uint32_t mass_g = 0;            // that moves with the jaw or the claw
+    std::int32_t closing_mm_s = 0;
+    std::uint16_t region = 0; // of the target: 0 body, 1 head, 2 legs
+    body::ItemRegion item = body::ItemRegion::Blunt;
+    std::uint8_t sector = 1; // the side it comes from, like that of a strike by hand
+};
+
 // What the arms may read from the world during one tick. Nothing here is
 // written: the host applies the report after the step was published.
 struct CombatWorld {
@@ -87,6 +102,7 @@ struct CombatWorld {
     // Skipped for a body that no longer holds that very item.
     std::span<const CombatSpend> spenders;
     std::span<const CombatGift> gifts;
+    std::span<const CreatureStrike> strikes;
 };
 
 struct CombatTake {
@@ -126,12 +142,9 @@ struct CombatReport {
     std::vector<CombatSpent> spent;
 };
 
-// The strike policy of the live game. A player has no health yet, so nothing
-// could heal a leg: the injury stays out until survival brings one.
-class LiveEffects final : public BodyEffects {
-public:
-    [[nodiscard]] bool Evaluate(const EffectInput& input, body::BodyImpact& out) const override;
-};
+// The strike policy of the live game. An injured leg is part of the published impact:
+// world/BodyHealth.h keeps it and heals it, so the clock of the arms does not store it too.
+class LiveEffects final : public BodyEffects {};
 
 [[nodiscard]] body::BodyKey GroundItemKey(std::uint64_t object);
 [[nodiscard]] body::CarryObject HeldItem(const CombatKit& kit,
@@ -188,6 +201,9 @@ private:
     void Receive(Fighter& fighter);
     void Trace(Fighter& fighter, std::vector<body::RoleContact>& hits) const;
     void Resolve(std::span<const body::RoleContact> group);
+    [[nodiscard]] body::BodyKey BodySource(const body::BodyKey& key) const;
+    void Hurt(Fighter& target, const body::BodyImpact& impact, std::uint8_t sector) const;
+    void StruckByCreatures();
 
     CombatWorld m_world;
     LiveEffects m_effects;

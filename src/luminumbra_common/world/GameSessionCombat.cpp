@@ -169,6 +169,7 @@ GameSession::CombatScene(const std::vector<luminumbra::game::CombatTarget>& crea
     world.carriers = props.carriers;
     world.spenders = m_handSpends;
     world.gifts = m_handGifts;
+    world.strikes = m_strikes;
     return world;
 }
 
@@ -231,6 +232,19 @@ bool GameSession::SpendHeldItem(const body::BodyKey& owner, SpentItem then) {
         return false;
     m_handSpends.push_back({owner, item->object.key});
     m_handSpendFollowUps.push_back(std::move(then));
+    return true;
+}
+
+bool GameSession::StrikeAvatar(const luminumbra::game::CreatureStrike& strike) {
+    const auto* participant = FindBodyParticipant(strike.target);
+    const bool known = std::ranges::any_of(m_strikes, [&](const auto& other) {
+        return other.creature == strike.creature && other.target == strike.target;
+    });
+    if (known || strike.creature == 0 || strike.mass_g == 0 || strike.closing_mm_s <= 0 ||
+        strike.target.kind != body::BodyKind::Avatar || !participant || !participant->biped ||
+        !participant->biped->arms || participant->condition.down)
+        return false;
+    m_strikes.push_back(strike);
     return true;
 }
 
