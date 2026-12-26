@@ -85,6 +85,9 @@ public:
     // uint64 LE count, then sorted (uint64 LE ID size, ID, uint64 LE state size,
     // state) records. Throws length_error before allocation on oversized output.
     [[nodiscard]] std::string SerializeCanonicalState() const;
+    // Calls visit(id, state) for every contributor in sorted order, empty states included.
+    template<typename Visit>
+    void VisitCanonicalStates(Visit&& visit) const;
 
 private:
     struct Entry {
@@ -130,6 +133,14 @@ bool AuthorityContributorRegistry<Metadata>::Insert(
     m_entries.insert(
         position, Entry{std::string(id), std::cref(contributor), std::string(module_id), metadata});
     return true;
+}
+
+template<typename Metadata>
+template<typename Visit>
+void AuthorityContributorRegistry<Metadata>::VisitCanonicalStates(Visit&& visit) const {
+    for (const auto& entry : m_entries) {
+        visit(std::string_view(entry.id), entry.contributor.get().canonical_state());
+    }
 }
 
 template<typename Metadata>

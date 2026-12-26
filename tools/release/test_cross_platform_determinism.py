@@ -285,6 +285,7 @@ class CaptureTests(unittest.TestCase):
                 self.assertIn(mode, command)
                 calls.append(mode)
                 fields = "terrain water entities wind weather aether aether_state scents ecology plants"
+                fields += " components containers destruction trace_fields"
                 if not historical:
                     fields += " regions creatures items pages"
                 hashes = dict.fromkeys(fields.split(), "c" * 16)

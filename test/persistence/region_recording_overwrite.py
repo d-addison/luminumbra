@@ -11,6 +11,27 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/ci"))
 from hang_guard import HANG_GUARD_SECONDS  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/qualify"))
+from native_regions import parse_lrec_header  # noqa: E402
+
+
+def check_header_reader(raw, server):
+    """The release tools read the header that this server writes, and refuse a cut one."""
+    header = parse_lrec_header(raw)
+    identity = json.loads(subprocess.run([str(server), "--version-json"], check=True, text=True,
+                                         stdout=subprocess.PIPE, timeout=HANG_GUARD_SECONDS).stdout)
+    assert (header["preset"], header["engine_version"]) == ("flat_lands", identity["version"]), header
+    assert header["packages"], "the shipped world modules are missing from the header"
+    boot = header["authority_boot"]
+    assert boot["system_config_identity"] == header["system_config_identity"], header
+    assert boot["authority_rules_revision"] > 0, header
+    end = raw.index(b"AUBD") + 4
+    for size in range(end):
+        try:
+            parse_lrec_header(raw[:size])
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted a header cut to {size} bytes")
 
 
 def main():
@@ -58,12 +79,14 @@ def main():
         assert companion.is_file()
         assert len(json.loads(companion.read_text(encoding="utf-8"))["ticks"]) == 30
         enabled_bytes = recording.read_bytes()
+        check_header_reader(enabled_bytes, args.server)
         run("--replay", recording)
 
         systems["sim"]["active_regions"] = {"enabled": False}
         systems_path.write_text(json.dumps(systems), encoding="utf-8")
         run("--record", recording, "--ticks", "30")
         assert recording.read_bytes() != enabled_bytes
+        check_header_reader(recording.read_bytes(), args.server)
         assert not companion.exists(), "disabled recording retained enabled companion"
         run("--replay", recording)
 
