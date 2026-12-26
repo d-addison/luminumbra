@@ -33,7 +33,9 @@ std::vector<std::string> row(const std::string& csv, const std::string& pass) {
         std::istringstream columns(line);
         for (std::string cell; std::getline(columns, cell, ',');)
             cells.push_back(cell);
-        if (cells.size() == 6 && cells[3] == pass) {
+        if (line.ends_with(','))
+            cells.emplace_back(); // an outermost pass has no parent
+        if (cells.size() == 7 && cells[3] == pass) {
             EXPECT_TRUE(found.empty()) << "a second row: " << line;
             found = cells;
         }
@@ -108,7 +110,7 @@ TEST_F(RhiVulkanProfiling, TimesAProductionPassFromItsOrdinaryScope) {
     ASSERT_TRUE(profiler.finish());
 
     const auto cells = row(report(scratch.Path() / "pass-attribution.csv"), "god_rays");
-    ASSERT_EQ(cells.size(), 6u);
+    ASSERT_EQ(cells.size(), 7u);
     EXPECT_EQ(cells[0], "1");
     EXPECT_EQ(cells[1], "17");
     EXPECT_EQ(cells[2], "ok");
@@ -131,7 +133,7 @@ TEST_F(RhiVulkanProfiling, ReportsSoftwareTimingAsUnsupported) {
     profiler.end_frame();
     ASSERT_TRUE(profiler.finish());
     const auto cells = row(report(scratch.Path() / "pass-attribution.csv"), "god_rays");
-    ASSERT_EQ(cells.size(), 6u);
+    ASSERT_EQ(cells.size(), 7u);
     EXPECT_EQ(cells[2], "unsupported");
     EXPECT_EQ(cells[5], "unavailable");
 }
