@@ -3,6 +3,7 @@
 #include "../replay/BodyTickRecord.h"
 
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -20,18 +21,25 @@ namespace Luminumbra::world {
 struct AuthorityBootDescriptor {
     static constexpr std::uint16_t kLegacyVersion = 1;
     static constexpr std::uint16_t kVersion = 2;
+    // Written only when an animal lifetime setting differs from its default.
+    static constexpr std::uint16_t kLifetimesVersion = 3;
     static constexpr std::size_t kIdentityBytes = 256;
     // Frozen SysKey/SysParam ordinal slots from SystemConfigRegistry.gen.h.
     // New registry slots require an explicit descriptor version, never resizing
     // this wire layout in place. Gates 11/12 select high water/active regions.
     static constexpr std::size_t kSystemGateCount = 25;
     static constexpr std::size_t kSystemParamCount = 46;
+    // The scalar settings after those 46: shortest and longest natural life in
+    // ticks, old age in percent, and the predators' own hunger growth.
+    static constexpr std::size_t kLifetimeParamCount = 4;
+    static constexpr std::array<std::uint64_t, kLifetimeParamCount> kDefaultLifetimeBits{
+        0, 0, std::bit_cast<std::uint64_t>(75.0), 0};
     // Includes magic, version, lengths/counts and the maximum identity string.
     static constexpr std::size_t kLegacyMaxEncodedBytes =
         6 + 12 + 4 + kIdentityBytes + 2 + kSystemGateCount + 2 + kSystemParamCount * (8 + 3 * 4) +
         1 + 4 + 8 + 4 + 1 + 20 + 8 + 4 + 4;
     static constexpr std::size_t kMaxEncodedBytes =
-        kLegacyMaxEncodedBytes + Replay::kMaxBodyBootBytes;
+        kLegacyMaxEncodedBytes + 2 + kLifetimeParamCount * 8 + 1 + Replay::kMaxBodyBootBytes;
     static constexpr std::uint32_t kMaxAvatars = 1024;
 
     std::uint32_t authority_rules_revision = 0;
@@ -60,17 +68,20 @@ struct AuthorityBootDescriptor {
     bool planted_roster = false;
     bool moving_anchor = false;
     bool water_smoke = false;
-    std::optional<Replay::BodyReplayBoot> bodies; // present exactly in v2
+    std::optional<Replay::BodyReplayBoot> bodies; // present in v2, optional in v3
+    std::array<std::uint64_t, kLifetimeParamCount> lifetime_bits = kDefaultLifetimeBits; // v3
 
     bool operator==(const AuthorityBootDescriptor&) const = default;
 };
 
 // Wire order is declaration order above, preceded by ASCII AUBD and LE u16
-// version 1 or 2. Integers use their declared width in LE; booleans are u8 0/1;
+// version 1, 2 or 3. Integers use their declared width in LE; booleans are u8 0/1;
 // identity is u32 length + bytes; gate/scalar arrays have u16 exact counts,
 // followed by their elements (vectors share the scalar count). Signed rain uses
 // two's complement u32 bits. V2 appends a framed BodyHello, session epoch,
-// bounded spawn roster and its digest. Each version consumes the entire input.
+// bounded spawn roster and its digest. V3 appends a u16 count and the lifetime
+// scalars, then a boolean and, when it is 1, the same body section; it refuses
+// default lifetimes, so each descriptor has one encoding. Each version consumes the entire input.
 // Refusal supplies an error and leaves the caller's output unchanged.
 bool EncodeAuthorityBootDescriptor(const AuthorityBootDescriptor& descriptor,
                                    std::vector<std::uint8_t>& output,
