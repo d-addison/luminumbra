@@ -99,11 +99,12 @@ void ExpectFieldArityMatchesTable(const HeavyHashes& hashes, std::size_t table_r
                                   wind,
                                   weather,
                                   aether,
-                                  aether_state] = hashes.sub;
+                                  aether_state,
+                                  contributors] = hashes.sub;
     [[maybe_unused]] const auto& [regions, creatures, items, pages] = hashes.regional;
     constexpr std::size_t kTopLevelFields = 14;
     constexpr std::size_t kRegionalFields = 4;
-    constexpr std::size_t kSubFields = 8;
+    constexpr std::size_t kSubFields = 9;
     // Both sub and regional are containers, with one table row per leaf. saved_entities has no
     // row: only SavedStateEqual reads it, and its own test covers it.
     EXPECT_EQ(table_rows, kTopLevelFields - 3 + kSubFields + kRegionalFields);
@@ -117,7 +118,7 @@ TEST(HeavyComparison, TableCoversEveryHashField) {
         "active_regions", "clock",   "ledger",       "field_pages",    "wind",
         "weather",        "aether",  "aether_state", "mesh",           "scents",
         "scent_grid",     "regions", "creatures",    "items",          "pages",
-        "ecology",        "plants",  "world_hash"};
+        "ecology",        "plants",  "world_hash",   "contributors"};
     std::set<std::string> names;
     for (const auto& row : table) {
         names.insert(row.name);
@@ -204,8 +205,14 @@ TEST(HeavyComparison, InactiveRegionsStillComparesAlwaysRows) {
 }
 
 TEST(HeavyComparison, RegionalCompositeAndNamedSlotsGateBothDirections) {
-    for (const auto* name :
-         {"world_hash", "regions", "creatures", "items", "pages", "ecology", "plants"}) {
+    for (const auto* name : {"world_hash",
+                             "contributors",
+                             "regions",
+                             "creatures",
+                             "items",
+                             "pages",
+                             "ecology",
+                             "plants"}) {
         SCOPED_TRACE(name);
         const auto* row = FindRow(HeavySubsystemTable(), name);
         EXPECT_NE(row, nullptr);
