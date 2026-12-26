@@ -1421,7 +1421,8 @@ TEST(BodyShotOptions, ReadsTheFlagsAndRefusesWhatItCannotDo) {
                    "--timelapse-body-distance", "4",        "--timelapse-body-angle",  "-30",
                    "--timelapse-body-place",    "wall",     "--timelapse-body-gap",    "0.5"},
                   error);
-    ASSERT_TRUE(all) << error;
+    if (!all)
+        FAIL() << error;
     EXPECT_TRUE(all->enabled);
     EXPECT_EQ(all->race, "dipsnout");
     EXPECT_EQ(all->stance, BodyShotOptions::Stance::Crawl);
@@ -1435,13 +1436,15 @@ TEST(BodyShotOptions, ReadsTheFlagsAndRefusesWhatItCannotDo) {
     EXPECT_FLOAT_EQ(all->gap, 0.5f);
 
     const auto plain = ParseShot({"--timelapse-body=lowhead"}, error);
-    ASSERT_TRUE(plain) << error;
+    if (!plain)
+        FAIL() << error;
     EXPECT_EQ(plain->race, "lowhead");
     EXPECT_EQ(plain->stance, BodyShotOptions::Stance::Stand);
     EXPECT_EQ(plain->view, BodyShotOptions::View::First);
 
     const auto off = ParseShot({}, error);
-    ASSERT_TRUE(off) << error;
+    if (!off)
+        FAIL() << error;
     EXPECT_FALSE(off->enabled);
 
     const std::vector<std::vector<std::string>> refused = {

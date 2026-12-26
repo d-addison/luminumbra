@@ -921,11 +921,13 @@ TEST(SimulatedTraceFieldTest, ReadersLearnWhatChangedSinceTheyLooked) {
     ASSERT_TRUE(field.stamp_step({0.5f, 2.0f, 0.5f}, {1.0f, 0.0f, 0.0f}, 1));
     const auto seen = field.generation();
     auto changes = field.changes_since(seen);
-    ASSERT_TRUE(changes.has_value());
+    if (!changes)
+        FAIL() << "the changes are gone";
     EXPECT_TRUE(changes->empty());
     ASSERT_TRUE(field.stamp_step({9.5f, 2.0f, 0.5f}, {1.0f, 0.0f, 0.0f}, 2));
     changes = field.changes_since(seen);
-    ASSERT_TRUE(changes.has_value());
+    if (!changes)
+        FAIL() << "the changes are gone";
     ASSERT_FALSE(changes->empty());
     EXPECT_EQ(changes->back().x, 9);
     EXPECT_FALSE(field.changes_since(field.generation() + 1).has_value());

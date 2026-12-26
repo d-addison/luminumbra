@@ -10,12 +10,15 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <stdexcept>
 #include <vector>
 
 namespace Luminumbra::Net {
 // Moves a link to the end of its numbers, which no test can reach by sending.
 struct SessionCipherTestPeer {
     static void SetSent(SessionLink& link, std::uint64_t sent) {
+        if (!link.m_cipher)
+            throw std::logic_error("the link has no cipher yet");
         link.m_cipher->m_sent = sent;
     }
 };

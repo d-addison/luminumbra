@@ -1048,7 +1048,8 @@ TEST(WorldScatterTest, TheTreesOfTheSimulationAreTheOnesDrawn) {
             ++trees;
             const auto found = Luminumbra::World::NearestWildTree(
                 params.seed, params.biome_names, rules, queries, drawn.position, 0.5f);
-            ASSERT_TRUE(found.has_value());
+            if (!found)
+                FAIL() << "no wild tree at a drawn one";
             EXPECT_EQ(found->position, drawn.position);
         }
     }

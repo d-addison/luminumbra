@@ -31,7 +31,10 @@
 
 namespace Luminumbra::Net {
 namespace {
-std::atomic<Detail::RandomSource> g_test_random{nullptr};
+std::atomic<Detail::RandomSource>& TestRandom() {
+    static std::atomic<Detail::RandomSource> source{nullptr};
+    return source;
+}
 
 bool SystemRandom(std::span<std::uint8_t> bytes) {
 #ifdef _WIN32
@@ -166,7 +169,7 @@ bool SameProof(const SessionProof& a, const SessionProof& b) {
 
 std::optional<std::array<std::uint8_t, 32>> TryMakeSessionSecret() {
     std::array<std::uint8_t, 32> secret{};
-    const auto test = g_test_random.load();
+    const auto test = TestRandom().load();
     if (test ? test(secret) : SystemRandom(secret))
         return secret;
     return std::nullopt;
@@ -180,7 +183,7 @@ std::array<std::uint8_t, 32> MakeSessionSecret() {
 }
 
 void Detail::SetSessionRandomForTests(RandomSource source) {
-    g_test_random = source;
+    TestRandom() = source;
 }
 
 void WipeSecret(std::span<std::uint8_t> secret) {

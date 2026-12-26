@@ -167,6 +167,7 @@ bool SceneTextures::load_skinned_texture_sets(const std::vector<SkinnedTextureFi
                     m_skinned_layers.push_back(-1);
                     continue;
                 }
+                maps = {};
                 error = "the graphics card refused its textures";
             }
             m_skinned_layers.push_back(static_cast<int>(2 * plates.size()));

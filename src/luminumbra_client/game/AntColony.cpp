@@ -97,7 +97,7 @@ void VisitedAnts::Follow(std::uint64_t tick,
                          const Vec3& eye,
                          const AntColonySize& size,
                          const luminumbra::ai::ForagingParams& rules) {
-    if (!settled()) {
+    if (!m_field) {
         m_ground = {.cells = kCells,
                     .cell_size = 1.0f,
                     .origin_x = std::floor(spawn.x) - static_cast<float>(kCells / 2),
