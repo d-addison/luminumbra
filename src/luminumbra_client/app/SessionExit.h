@@ -44,6 +44,8 @@ void SaveSessionOnExit(world::GameSession* session,
         update_spawn();
         if (session->SaveWorld())
             mark_saved();
+        else if (!session->GetWorldSaveDir().empty())
+            LUMINUMBRA_CORE_WARN("Leaving the world with the last committed save.");
     }
 }
 

@@ -9,8 +9,10 @@
 #include "world/GroundObjectStore.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -87,6 +89,8 @@ struct CombatWorld {
     // Skipped for a body that no longer holds that very item.
     std::span<const CombatSpend> spenders;
     std::span<const CombatGift> gifts;
+    // Claims and gifts both reserve a departure slot until the host applies the report.
+    std::size_t take_limit = (std::numeric_limits<std::size_t>::max)();
 };
 
 struct CombatTake {

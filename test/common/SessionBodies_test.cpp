@@ -67,6 +67,15 @@ protected:
 TEST_F(SessionBodiesTest, PlayersAndBodiesChangeTogetherOrNotAtAll) {
     ASSERT_TRUE(Advance(Next({Support::Arrival(1, Place(0))})));
     ASSERT_TRUE(Advance(Next({}, {{1, Walk(1, 1, 0)}})));
+    auto& actions = const_cast<Luminumbra::world::SessionActions&>(players.actions());
+    const auto id = session->SpawnGroundObject(7, avatars.front().position, 0, 0);
+    ASSERT_NE(id, 0u);
+    const auto waiting = session->TakeGroundObject(id);
+    ASSERT_TRUE(waiting);
+    std::string bytes;
+    actions.Capture(bytes);
+    Luminumbra::world::SessionBytes::PutItem(bytes, *waiting);
+    ASSERT_TRUE(actions.Restore(bytes));
     const auto before = Support::SessionState(*session, players);
     const auto good = Support::Arrival(2, Place(1));
     auto buried = Place(2);
@@ -94,6 +103,7 @@ TEST_F(SessionBodiesTest, PlayersAndBodiesChangeTogetherOrNotAtAll) {
         SCOPED_TRACE(i);
         EXPECT_FALSE(players.Apply(*session, avatars, Next(refused[i])));
         EXPECT_EQ(Support::SessionState(*session, players), before);
+        EXPECT_EQ(session->GetGroundObjects().find(id), nullptr);
         EXPECT_EQ(avatars.size(), 1u);
     }
     auto late = Next({good});
@@ -102,6 +112,8 @@ TEST_F(SessionBodiesTest, PlayersAndBodiesChangeTogetherOrNotAtAll) {
     EXPECT_EQ(Support::SessionState(*session, players), before);
 
     ASSERT_TRUE(Advance(Next({good})));
+    EXPECT_NE(session->GetGroundObjects().find(id), nullptr);
+    EXPECT_FALSE(actions.HasItems());
     EXPECT_EQ(session->BodyRoster().size(), 2u);
     // One player leaves in the tick in which one waits and two others arrive.
     ASSERT_TRUE(Advance(Next({{Kind::Depart, 1, 1, {}},

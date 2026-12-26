@@ -150,7 +150,10 @@ GameSession::CombatScene(const std::vector<luminumbra::game::CombatTarget>& crea
                          const luminumbra::game::CombatProps& props) const {
     luminumbra::game::CombatWorld world;
     // A world without active regions could not give the item back.
-    if (m_activeRegionsEnabled && (!m_sessionPlayers || m_sessionPlayers->actions().CanAcquire())) {
+    if (m_activeRegionsEnabled) {
+        if (m_sessionPlayers) {
+            world.take_limit = m_sessionPlayers->actions().AcquisitionRoom(*this);
+        }
         world.ground = [this](std::uint64_t id) -> std::optional<GroundObject> {
             const auto* found = m_groundObjects.find(id);
             return found ? std::optional(*found) : std::nullopt;
@@ -179,9 +182,9 @@ void GameSession::CancelHandRequests(const body::BodyKey& owner) {
         const auto offset = spend - m_handSpends.begin();
         m_handSpendFollowUps.erase(m_handSpendFollowUps.begin() + offset);
         m_handSpends.erase(spend);
-        if (auto* boxes = PlacedContainers()) {
-            boxes->CancelReservation(owner);
-        }
+    }
+    if (auto* boxes = PlacedContainers()) {
+        boxes->CancelReservation(owner);
     }
 }
 
@@ -257,9 +260,12 @@ bool GameSession::TransferHeldItem(const body::BodyKey& owner, ItemDestination a
 
 bool GameSession::GiveGroundItem(const body::BodyKey& owner, std::uint64_t object) {
     if (!m_groundObjects.find(object) || HeldItemOf(owner) ||
+        (m_sessionPlayers &&
+         m_handGifts.size() >= m_sessionPlayers->actions().AcquisitionRoom(*this)) ||
         std::ranges::find(m_handGifts, owner, &luminumbra::game::CombatGift::owner) !=
-            m_handGifts.end())
+            m_handGifts.end()) {
         return false;
+    }
     m_handGifts.push_back({owner, object});
     return true;
 }
@@ -316,21 +322,25 @@ std::vector<body::BodyKey> GameSession::ApplyHands(const luminumbra::game::Comba
         }
     }
     m_bodyCombat.spent.clear();
-    for (auto spent : report.spent) {
-        const auto request =
-            std::ranges::find(m_handSpends, spent.owner, &luminumbra::game::CombatSpend::owner);
-        if (request == m_handSpends.end()) {
-            refused.push_back(spent.owner);
-            continue;
+    // The body report follows body order. Resolve the destinations in request order.
+    auto* boxes = PlacedContainers();
+    for (std::size_t index = 0; index < m_handSpends.size(); ++index) {
+        const auto owner = m_handSpends.at(index).owner;
+        const auto found =
+            std::ranges::find(report.spent, owner, &luminumbra::game::CombatSpent::owner);
+        if (found != report.spent.end()) {
+            auto spent = *found;
+            if (transfer(spent.object, [&](const GroundObject& item) {
+                    spent.item = item;
+                    return m_handSpendFollowUps.at(index)(item);
+                })) {
+                m_bodyCombat.spent.push_back(spent);
+            } else {
+                refused.push_back(spent.owner);
+            }
         }
-        const auto index = static_cast<std::size_t>(request - m_handSpends.begin());
-        if (transfer(spent.object, [&](const GroundObject& item) {
-                spent.item = item;
-                return m_handSpendFollowUps.at(index)(item);
-            })) {
-            m_bodyCombat.spent.push_back(spent);
-        } else {
-            refused.push_back(spent.owner);
+        if (boxes) {
+            boxes->CommitPacksAfter(owner);
         }
     }
     // Records are saved in the order of their items, not in the order of pick-up.

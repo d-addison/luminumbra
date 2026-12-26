@@ -302,7 +302,8 @@ void PlayTogether::PollHost() {
             if (!status.error.empty())
                 m_notice += ' ' + status.error;
         } else if (status.save_failed) {
-            m_notice = "The hosted world could not be saved. Check disk space and permissions.";
+            m_notice = "The hosted world could not be saved. The last committed save was kept. "
+                       "Check the log, disk space and permissions.";
         } else if (status.state == HostState::Failed) {
             m_notice = "The hosted world stopped. " + status.error;
         }

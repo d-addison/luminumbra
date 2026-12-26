@@ -225,12 +225,12 @@ public:
                                     bool moving_anchor,
                                     bool water_smoke);
     void SetOwnerContinuationAnchor(const Vec3& origin, const Vec3& anchor, std::uint64_t tick);
-    // Text about the players of a hosted session, asked for on the owner thread with every save
-    // that also writes the avatars. Empty text, or no function, removes an earlier one.
+    // A hosted save writes membership with the avatars. An empty result refuses the save.
+    // Clear the callback to remove earlier membership.
     void SetSessionRecord(std::function<std::string()> record);
     // Const owner-thread diagnostic using the same bounded capture as explicit saves.
     // Refusal leaves bytes unchanged; call only between completed simulation ticks.
-    bool CaptureOwnerContinuation(std::string& bytes) const;
+    bool CaptureOwnerContinuation(std::string& bytes, std::string* refusal = nullptr) const;
     const Persistence::OwnerContinuation* RestoredOwnerContinuation() const;
     // Runner boot reserves this storage through SetReplicatedSimulationAnchors.
     void SetOwnerContinuationSimulationAnchors(std::span<const Vec3> anchors);
@@ -1525,6 +1525,7 @@ private:
     std::unique_ptr<PendingAutosave> m_autosave;
     void DrainAutosave();
     struct SaveCompletion;
+    bool CaptureSaveOwners(std::optional<std::string>& owner) const;
     bool CaptureSave(SaveSnapshot& snapshot, SaveCompletion& completion, bool detached);
     static bool SavedPresetCompatible(const std::filesystem::path& save_dir,
                                       const std::string& canonical);

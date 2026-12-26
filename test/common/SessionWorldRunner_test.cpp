@@ -7,6 +7,8 @@
 #include "../support/SessionJoinLink.h"
 
 #include "luminumbra_common/ai/DistantPolicy.h"
+#include "luminumbra_common/core/Log.h"
+#include "luminumbra_common/core/LogDispatcherSink.h"
 #include "luminumbra_common/game/ItemCatalogue.h"
 #include "luminumbra_common/game/SessionWorld.h"
 #include "luminumbra_common/net/BodyPrediction.h"
@@ -22,6 +24,7 @@
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
+#include <spdlog/sinks/ostream_sink.h>
 
 #include <algorithm>
 #include <chrono>
@@ -33,6 +36,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -787,6 +791,13 @@ TEST_F(SessionWorldRunnerTest, CustodyWaitingItemSurvivesSaveAndRehostWithoutMem
     // Changing the host count invalidates membership. Save again before any retry.
     config.avatar_count = 0;
     ASSERT_NO_FATAL_FAILURE(Host(config));
+    ASSERT_TRUE(host->Avatars().empty());
+    const auto* previous = host->Session()->RestoredOwnerContinuation();
+    ASSERT_NE(previous, nullptr);
+    ASSERT_EQ(previous->avatars.size(), 1u);
+    ASSERT_NE(previous->anchor, previous->origin);
+    const auto stream_tick = previous->stream_tick;
+    ASSERT_GT(stream_tick, 0u);
     ASSERT_EQ(host->Session()->GetGroundObjects().find(carried.id), nullptr);
     ASSERT_FALSE(host->Shutdown().save_failed);
     host.reset();
@@ -794,6 +805,11 @@ TEST_F(SessionWorldRunnerTest, CustodyWaitingItemSurvivesSaveAndRehostWithoutMem
     ASSERT_EQ(metadata.erase("session_players"), 1u);
     ASSERT_NO_FATAL_FAILURE(WriteMetadata(metadata));
     ASSERT_NO_FATAL_FAILURE(Host(config));
+    const auto* saved = host->Session()->RestoredOwnerContinuation();
+    ASSERT_NE(saved, nullptr);
+    EXPECT_TRUE(saved->avatars.empty());
+    EXPECT_EQ(saved->stream_tick, stream_tick);
+    EXPECT_EQ(saved->anchor, saved->origin);
     ASSERT_NO_FATAL_FAILURE(Steps(3));
     const auto* returned = host->Session()->GetGroundObjects().find(carried.id);
     ASSERT_NE(returned, nullptr);
@@ -802,6 +818,38 @@ TEST_F(SessionWorldRunnerTest, CustodyWaitingItemSurvivesSaveAndRehostWithoutMem
     ASSERT_TRUE(host->Session()->TakeGroundObject(carried.id));
     ASSERT_NO_FATAL_FAILURE(Steps(3));
     EXPECT_EQ(host->Session()->GetGroundObjects().find(carried.id), nullptr);
+}
+
+TEST_F(SessionWorldRunnerTest, RefusedShutdownKeepsTheLastCommittedWorld) {
+    auto config = Config();
+    config.avatar_count = 1;
+    ASSERT_NO_FATAL_FAILURE(Host(config));
+    ASSERT_NO_FATAL_FAILURE(Steps(3));
+    ASSERT_EQ(host->Avatars().size(), 1u);
+    const auto id = host->Session()->SpawnGroundObject(7, host->Avatars().front().position, 0, 0);
+    ASSERT_NE(id, 0u);
+    ASSERT_TRUE(host->Session()->SaveWorldState());
+    config.world_id = host->Session()->GetMetadata().worldId;
+    const auto committed = SavedMetadata();
+
+    ASSERT_TRUE(host->Session()->TakeGroundObject(id));
+    host->Session()->SetSessionRecord([] { return std::string{}; });
+    std::ostringstream output;
+    const auto sink = std::make_shared<spdlog::sinks::ostream_sink_mt>(output);
+    sink->set_pattern("%v");
+    Log::GetDispatcherSink()->Attach(sink);
+    const auto shutdown = host->Shutdown();
+    Log::GetDispatcherSink()->Detach(sink);
+    EXPECT_TRUE(shutdown.save_failed);
+    const auto log = output.str();
+    EXPECT_NE(log.find("World save refused (cannot encode session membership)"), std::string::npos);
+    EXPECT_EQ(log.find("World save refused"), log.rfind("World save refused"));
+    EXPECT_NE(log.find("kept the last committed save"), std::string::npos);
+    host.reset();
+
+    ASSERT_EQ(SavedMetadata(), committed);
+    ASSERT_NO_FATAL_FAILURE(Host(config));
+    EXPECT_NE(host->Session()->GetGroundObjects().find(id), nullptr);
 }
 
 // The host process ends and another one opens the save. Its players come back as themselves.
@@ -860,6 +908,41 @@ TEST_F(SessionWorldRunnerTest, AGuestReturnsToARestartedHostAsItself) {
     EXPECT_EQ(guest->hands()->items, carried.items);
     ASSERT_NO_FATAL_FAILURE(Steps(60));
     ExpectSameTraces(4);
+}
+
+TEST_F(SessionWorldRunnerTest, LegacyInlineDropsCannotReplaceTheLiveGround) {
+    namespace world = Luminumbra::world;
+    auto config = Config();
+    config.avatar_count = 1;
+    ASSERT_NO_FATAL_FAILURE(Host(config));
+    ASSERT_NO_FATAL_FAILURE(Steps(3));
+    auto& session = *host->Session();
+    ASSERT_EQ(host->Avatars().size(), 1u);
+    const auto id = session.SpawnGroundObject(7, host->Avatars().front().position, 0, 0);
+    ASSERT_NE(id, 0u);
+    const auto item = session.TakeGroundObject(id);
+    ASSERT_TRUE(item);
+    world::SessionRecord record;
+    record.own = 1;
+    Luminumbra::World::SessionRoster roster;
+    ASSERT_TRUE(roster.Adopt(1, 0, SessionBodyKey(1)));
+    roster.Capture(record.roster);
+    world::SessionActions actions;
+    actions.Capture(record.actions);
+    world::SessionBytes::PutItem(record.actions, *item);
+    session.SetSessionRecord([record] { return world::EncodeSessionRecord(record, {}); });
+    const auto snapshot = root.path() / "inline";
+    ASSERT_TRUE(session.SaveWorldStateTo(snapshot));
+    session.SetSessionRecord({});
+
+    ASSERT_TRUE(actions.Restore(record.actions));
+    actions.RetryDrops(session);
+    ASSERT_FALSE(actions.HasItems());
+    ASSERT_NE(session.GetGroundObjects().find(id), nullptr);
+    EXPECT_FALSE(session.LoadWorldStateFrom(snapshot));
+    EXPECT_NE(session.GetWorldOpenError().find("legacy inline session inventory"),
+              std::string::npos);
+    EXPECT_NE(session.GetGroundObjects().find(id), nullptr);
 }
 
 TEST_F(SessionWorldRunnerTest, ADamagedPlayerRecordStopsTheHostByName) {

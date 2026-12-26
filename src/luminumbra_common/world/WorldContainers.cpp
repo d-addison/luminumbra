@@ -27,7 +27,6 @@ namespace body = luminumbra::body;
 using Containers::ContainerComponent;
 using Containers::Refusal;
 
-constexpr std::int32_t kMaxCoordinateMm = 2'000'000'000;
 constexpr std::size_t kRecordBytes = 8 + 2 * 4 + 3 * 4 + 1;
 constexpr std::uint64_t kPlacingTicks = 30;
 // Around a container, so that it never appears inside of anybody.
@@ -76,7 +75,8 @@ const char* Decode(const ComponentRecord& record, PlacedContainer& placed) {
         return "container identity out of range";
     const auto axis = [&](std::int32_t& value) {
         value = static_cast<std::int32_t>(static_cast<std::uint32_t>(Get(bytes, at, 4)));
-        return value >= -kMaxCoordinateMm && value <= kMaxCoordinateMm;
+        return value >= -WorldContainers::kMaxCoordinateMm &&
+               value <= WorldContainers::kMaxCoordinateMm;
     };
     if (!std::ranges::all_of(placed.site, axis) || !std::ranges::all_of(placed.position_mm, axis))
         return "container position out of range";
@@ -415,6 +415,9 @@ ContainerAnswer WorldContainers::Take(const body::BodyKey& key,
                                       ContainerComponent& state,
                                       Containers::Actor actor,
                                       const ContainerRequest& request) {
+    // An earlier hand still settles its deposit here; the stacks may change under this one.
+    if (m_reserved.contains(placed.identity))
+        return ContainerAnswer::Unavailable;
     const auto* props = m_session->Props();
     if (m_session->HeldItemOf(key) || (props && props->HeldBy(key.id)))
         return ContainerAnswer::HandsFull;
@@ -460,8 +463,7 @@ void WorldContainers::CancelReservation(const body::BodyKey& owner) {
     std::erase_if(m_reserved, [](const auto& entry) { return entry.second.empty(); });
 }
 
-// Replay only promises over the current chest so intervening withdrawals and pack
-// deposits are reflected without exposing a promised item as a source.
+// Replay promises over the current chest without exposing any of them as a source.
 bool WorldContainers::Reserve(std::uint64_t identity, Containers::ItemStore& store) const {
     const auto found = m_reserved.find(identity);
     if (found == m_reserved.end()) {
@@ -469,9 +471,67 @@ bool WorldContainers::Reserve(std::uint64_t identity, Containers::ItemStore& sto
     }
     return std::ranges::all_of(found->second, [&](const auto& request) {
         const auto& item = request.item;
-        return Containers::Insert(Context(nullptr), store, item.item_id, 1, item.state) ==
+        return Containers::Insert(Context(nullptr), store, item.item_id, item.count, item.state) ==
                Refusal::None;
     });
+}
+
+std::optional<bool> WorldContainers::PackDepositResult(const body::BodyKey& owner) const {
+    for (const auto& [identity, requests] : m_reserved) {
+        for (const auto& request : requests) {
+            if (request.pack && request.owner == owner) {
+                return request.pack->committed;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+bool WorldContainers::Deposit(std::uint64_t identity, const Reservation& request) {
+    if (!request.pack) {
+        return false;
+    }
+    const auto& deposit = *request.pack;
+    const auto* placed = Find(deposit.id);
+    auto* state = placed && placed->identity == identity ? Mutable(*placed) : nullptr;
+    auto* packs = m_session->Packs();
+    if (!state || !packs) {
+        return false;
+    }
+    auto pack = packs->Of(request.owner.id);
+    const auto& source = pack.slots.at(deposit.slot);
+    if (source.item_id != request.item.item_id || source.state != request.item.state ||
+        source.count < request.item.count) {
+        return false;
+    }
+    auto actor = deposit.actor;
+    actor.inventory = &pack;
+    auto after = *state;
+    Containers::ContainerEventStream events;
+    const auto move =
+        Containers::Put(Context(&events), identity, after, actor, deposit.slot, request.item.count);
+    if (!move.ok() || !packs->Set(request.owner.id, pack)) {
+        return false;
+    }
+    *state = std::move(after);
+    for (auto& event : events.Drain()) {
+        event.verb = Containers::Verb::Transfer;
+        m_events.Push(std::move(event));
+    }
+    return true;
+}
+
+void WorldContainers::CommitPacksAfter(const body::BodyKey& owner) {
+    for (auto& [identity, requests] : m_reserved) {
+        bool follows = false;
+        for (auto& request : requests) {
+            if (!request.pack) {
+                follows = request.owner == owner;
+            } else if (follows) {
+                request.pack->committed = Deposit(identity, request);
+            }
+        }
+    }
 }
 
 ContainerAnswer WorldContainers::Store(const body::BodyKey& key,
@@ -519,12 +579,16 @@ ContainerAnswer WorldContainers::MoveWithPack(const body::BodyKey& key,
                                               Containers::Actor actor,
                                               const ContainerRequest& request) {
     auto* const packs = m_session->Packs();
-    if (!packs)
+    if (!packs || PackDepositResult(key).has_value()) {
         return ContainerAnswer::Unavailable;
+    }
     auto pack = packs->Of(key.id);
     actor.inventory = &pack;
     const auto before = state;
     const bool puts = request.act == ContainerAct::PutFromPack;
+    if (!puts && m_reserved.contains(placed.identity)) {
+        return ContainerAnswer::Unavailable;
+    }
     const auto& from = puts ? pack.slots : state.store.slots;
     auto available = state;
     if (puts && !Reserve(placed.identity, available.store)) {
@@ -540,8 +604,19 @@ ContainerAnswer WorldContainers::MoveWithPack(const body::BodyKey& key,
         const auto wanted = (std::max)(count, 1u);
         const auto refusal = puts ? Containers::CheckPut(quiet, available, actor, slot, wanted)
                                   : Containers::CheckTake(quiet, state, actor, slot, wanted);
-        if (refusal != Refusal::None)
+        if (refusal != Refusal::None) {
             return refusal;
+        }
+        if (puts && m_reserved.contains(placed.identity)) {
+            // The earlier hand may fill a stack. Keep the batch in its pack until
+            // that hand has settled so the same stack gets the same date.
+            auto item = from.at(slot);
+            item.count = wanted;
+            actor.inventory = nullptr;
+            m_reserved.at(placed.identity)
+                .push_back({key, std::move(item), PackDeposit{placed.id, slot, actor}});
+            return Refusal::None;
+        }
         return (puts ? Containers::Put(loud, placed.identity, state, actor, slot, wanted)
                      : Containers::Take(loud, placed.identity, state, actor, slot, wanted))
             .refusal;

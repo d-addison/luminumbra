@@ -63,8 +63,8 @@ protected:
         jobs.startup(1);
     }
 
-    std::unique_ptr<GameSession> Fresh(SessionPlayers& players) {
-        return Support::SessionBodyWorld(root.root_string(), jobs, players);
+    std::unique_ptr<GameSession> Fresh(SessionPlayers& players, bool persistent = false) {
+        return Support::SessionBodyWorld(root.root_string(), jobs, players, {}, {}, persistent);
     }
 };
 
@@ -261,8 +261,8 @@ TEST_F(SessionJoinWorldTest, FoliageMatchesFullRebuildThroughUnloadReloadAndJoin
     const auto save = root.path() / "planted";
     {
         Host kept, rebuilt;
-        kept.session = Fresh(kept.players);
-        rebuilt.session = Fresh(rebuilt.players);
+        kept.session = Fresh(kept.players, /*persistent=*/true);
+        rebuilt.session = Fresh(rebuilt.players, /*persistent=*/true);
         rebuilt.session->RebuildFoliageEachTickForTesting();
         for (std::uint64_t tick = 1; tick <= 144; ++tick) {
             SCOPED_TRACE(tick);

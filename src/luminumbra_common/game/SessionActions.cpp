@@ -88,7 +88,8 @@ struct Actor {
     SessionActions::Player& player;
     const std::vector<luminumbra::foliage::SpeciesTemplate>& species;
     SessionDeed& deed;
-    bool can_acquire;
+    // At the departure limit a pickup can still move a waiting drop into a free slot.
+    std::deque<GroundObject>* waiting;
     const luminumbra::game::RaceBody* race = nullptr;
     LooseProps* const props = session.Props();
 
@@ -208,8 +209,13 @@ struct Actor {
                     regions.push_back(key);
             }
         }
-        for (const auto& key : regions)
-            store.for_each_in_region(key, visit);
+        if (waiting) {
+            std::ranges::for_each(*waiting, visit);
+        } else {
+            for (const auto& key : regions) {
+                store.for_each_in_region(key, visit);
+            }
+        }
         // A prop takes no place among the items. Whichever is nearer to the aim is meant.
         if (const auto prop = props ? props->NearestTo(glm::dvec3(aim)) : std::nullopt) {
             const auto away = props->CenterOf(*prop) - glm::dvec3(aim);
@@ -217,14 +223,25 @@ struct Actor {
                 return Answer(props->PickUp(Hand(), glm::dvec3(aim)).refusal);
         }
         const auto place = FreePlace(player);
-        if (!place || !can_acquire) {
+        if (!place || (waiting && chosen == 0)) {
             return Result::HandsFull;
         }
-        if (chosen == 0)
+        if (chosen == 0) {
             return Result::NothingThere;
-        player.items[*place] = session.TakeGroundObject(chosen);
-        if (!player.items[*place])
-            return Result::Unavailable;
+        }
+        if (waiting) {
+            const auto drop = std::ranges::find(*waiting, chosen, &GroundObject::id);
+            if (drop == waiting->end()) {
+                return Result::Unavailable;
+            }
+            player.items[*place] = *drop;
+            waiting->erase(drop);
+        } else {
+            player.items[*place] = session.TakeGroundObject(chosen);
+            if (!player.items[*place]) {
+                return Result::Unavailable;
+            }
+        }
         Handled(*player.items[*place]);
         if (!player.items[player.in_hand])
             player.in_hand = *place;
@@ -488,6 +505,8 @@ void SessionActions::Apply(GameSession& session,
                      .at_mm = action.aim_mm,
                      .subject = action.subject};
     const auto spends = session.m_handSpends.size();
+    const bool at_limit =
+        action.kind == Kind::PickUp && AcquisitionRoom(session) <= session.m_handGifts.size();
     state.last_result =
         Actor{session,
               avatars,
@@ -499,14 +518,17 @@ void SessionActions::Apply(GameSession& session,
               state,
               m_seeds->species,
               deed,
-              CanAcquire(),
+              at_limit ? &m_waiting : nullptr,
               m_races && m_races->Has(self->character) ? &m_races->Find(self->character) : nullptr}
             .Run();
     if (state.last_result != Result::Done) {
         return;
     }
-    if (session.m_handSpends.size() != spends) {
-        // A reservation is invisible until the filtered body report confirms it.
+    const auto* boxes = session.PlacedContainers();
+    if (session.m_handSpends.size() != spends ||
+        (action.kind == Kind::PutFromPack && boxes &&
+         boxes->PackDepositResult(self->body).has_value())) {
+        // A reservation is invisible until its destination accepts it.
         state.last_result = Result::Unavailable;
         m_pending.push_back({deed, action.sequence, m_deeds.size(), self->body});
     } else {
@@ -514,12 +536,17 @@ void SessionActions::Apply(GameSession& session,
     }
 }
 
-void SessionActions::Settle(const luminumbra::game::CombatReport& committed) {
+void SessionActions::Settle(const luminumbra::game::CombatReport& committed,
+                            const WorldContainers* boxes) {
     std::size_t added = 0;
     for (const auto& pending : m_pending) {
-        const auto spent = std::ranges::find(
-            committed.spent, pending.owner, &luminumbra::game::CombatSpent::owner);
-        if (spent == committed.spent.end()) {
+        if (pending.deed.kind == Kind::PutFromPack) {
+            if (!boxes || !boxes->PackDepositResult(pending.owner).value_or(false)) {
+                continue;
+            }
+        } else if (std::ranges::find(committed.spent, pending.owner,
+                                     &luminumbra::game::CombatSpent::owner) ==
+                   committed.spent.end()) {
             continue;
         }
         const auto player = m_players.find(pending.deed.player);
@@ -543,6 +570,19 @@ void SessionActions::Begin() {
 
 bool SessionActions::HasItems() const {
     return !CheckItems([](const GroundObject&) { return false; });
+}
+
+std::size_t SessionActions::AcquisitionRoom(const GameSession& session) const {
+    std::size_t used = m_waiting.size();
+    for (const auto& [id, player] : m_players) {
+        for (const auto& slot : player.items) {
+            used += slot.has_value();
+        }
+    }
+    for (const auto& grip : session.BodyCustody()) {
+        used += grip.retained.has_value();
+    }
+    return used < kMaxOutstanding ? kMaxOutstanding - used : 0;
 }
 
 bool SessionActions::OwnersFit(const World::SessionRoster& roster) const {

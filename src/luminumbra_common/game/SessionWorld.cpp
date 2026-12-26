@@ -176,7 +176,7 @@ bool SessionPlayers::AdoptHost(GameSession& session,
         }
     }
     if (!record.events.empty()) {
-        if (!staged.Change(session, avatars, record)) {
+        if (!staged.Change(session, avatars, record, false)) {
             return false;
         }
     } else {
@@ -287,7 +287,8 @@ bool SessionPlayers::BindRestored(GameSession& session, std::string& error) {
 
 bool SessionPlayers::Change(GameSession& session,
                             std::vector<World::PlayerAvatar>& avatars,
-                            const Net::SessionTickRecord& record) {
+                            const Net::SessionTickRecord& record,
+                            bool retry_drops) {
     luminumbra::body::BodyOwnerChange change;
     World::SessionRoster next;
     std::string error;
@@ -299,6 +300,10 @@ bool SessionPlayers::Change(GameSession& session,
     if (!session.ChangeBodyOwners(change, m_policy, released, error)) {
         LUMINUMBRA_CORE_ERROR("Session players refused at tick {}: {}", record.tick, error);
         return false;
+    }
+    // Only an accepted tick retries older drops, ahead of any new departures.
+    if (retry_drops) {
+        m_actions.RetryDrops(session);
     }
     for (const auto& key : change.order)
         projected.push_back(
@@ -329,11 +334,12 @@ bool SessionPlayers::Apply(GameSession& session,
     if (record.tick != session.GetSimulationTickCount() + 1) {
         return false;
     }
-    m_actions.Begin();
-    m_actions.RetryDrops(session);
-    if (!record.events.empty() && !Change(session, avatars, record)) {
+    if (record.events.empty()) {
+        m_actions.RetryDrops(session);
+    } else if (!Change(session, avatars, record, true)) {
         return false;
     }
+    m_actions.Begin();
     for (const auto& input : record.inputs) {
         if (input.player == kSessionCommandPlayer) {
             if (input.bytes.size() <= kCommandHeader ||

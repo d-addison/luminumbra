@@ -30,6 +30,7 @@ struct CombatReport;
 namespace Luminumbra::world {
 
 class GameSession;
+class WorldContainers;
 
 // The species that the players of a session can plant.
 struct SessionSeeds;
@@ -41,12 +42,11 @@ LoadSessionSeeds(const std::filesystem::path& directory);
 
 class SessionActions {
 public:
-    static constexpr std::uint32_t kStateVersion = 3;
+    static constexpr std::uint32_t kStateVersion = 4;
     static constexpr std::size_t kItemBytes = SessionBytes::kItemBytes;
     static constexpr std::size_t kPlayerBytes = 28 + kSessionCarriedItems * (1 + kItemBytes);
     static constexpr std::size_t kMaxWaiting = Net::kMaxSessionPlayers * (kSessionCarriedItems + 1);
-    // Older worlds can have a full queue AND a full roster. Keep one roster's worth
-    // of space in reserve so every accepted acquisition has a guaranteed disposition.
+    // Waiting drops, visitor slots and real grips share this departure capacity.
     static constexpr std::size_t kMaxOutstanding = kMaxWaiting * 2;
     static constexpr std::size_t kMaxStateBytes =
         12 + Net::kMaxSessionPlayers * kPlayerBytes + kMaxOutstanding * kItemBytes;
@@ -81,9 +81,6 @@ public:
     void AppendItems(std::string& bytes) const;
     // Keep custody until there is room on the ground, even across a save.
     void RetryDrops(GameSession& session);
-    [[nodiscard]] bool CanAcquire() const {
-        return m_waiting.size() <= kMaxOutstanding - kMaxWaiting;
-    }
     [[nodiscard]] bool HasItems() const;
     [[nodiscard]] bool OwnersFit(const World::SessionRoster& roster) const;
 
@@ -104,13 +101,14 @@ public:
 private:
     friend class SessionPlayers;
     friend class GameSession;
+    [[nodiscard]] std::size_t AcquisitionRoom(const GameSession& session) const;
     struct PendingDeed {
         SessionDeed deed;
         std::uint32_t sequence;
         std::size_t before;
         luminumbra::body::BodyKey owner;
     };
-    void Settle(const luminumbra::game::CombatReport& committed);
+    void Settle(const luminumbra::game::CombatReport& committed, const WorldContainers* boxes);
     void QueueDrop(GroundObject item, const Vec3& position);
     void Depart(GameSession& session,
                 const World::SessionRoster::Entry& entry,

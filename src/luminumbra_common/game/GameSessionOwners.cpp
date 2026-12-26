@@ -207,6 +207,12 @@ bool GameSession::ChangeBodyOwners(
     m_bodyRoster = std::move(roster);
     m_bodyCustody = std::move(custody);
     m_bodyParticipants = std::move(participants);
+    // The last avatar can leave during rehosting, before streaming runs again.
+    // A stationary, unattended host resumes at its origin on the same stream tick.
+    if (change.order.empty() && !change.removed.empty() && !m_ownerMovingAnchor &&
+        !m_ownerWaterSmoke) {
+        m_ownerAnchor = m_ownerOrigin;
+    }
     if (bipeds)
         m_bipeds = std::move(bipeds);
     m_bodyViewOwners.clear();

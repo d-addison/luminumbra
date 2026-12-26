@@ -171,7 +171,7 @@ void SessionHost::Run(SessionHostConfig config) {
     if (faulted)
         Fail(last.region_fault ? last.region_fault_message : *shutdown.fault_message);
     else if (shutdown.save_failed)
-        Fail("The world could not be saved.");
+        Fail("The world could not be saved. The last committed save was kept.");
     const std::lock_guard lock(m_mutex);
     m_status.save_failed = shutdown.save_failed;
     m_status.players = 0;

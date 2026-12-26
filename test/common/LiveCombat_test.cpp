@@ -171,6 +171,41 @@ TEST_F(LiveCombatTest, AnItemIsInTheHandOrOnTheGroundAndNeverBoth) {
     EXPECT_EQ(dropped->flags & GroundObject::kHeld, 0);
 }
 
+TEST_F(LiveCombatTest, TwoGrabsShareTheLastDepartureSlot) {
+    const auto first = Item(100.4f, 100.4f);
+    const auto second = Item(100.4f, 101.4f);
+    ASSERT_NE(first, 0u);
+    ASSERT_NE(second, 0u);
+    auto& ground = const_cast<GroundObjectStore&>(session->GetGroundObjects());
+    auto& ledger = const_cast<ActiveRegionLedger&>(session->GetActiveRegionLedger());
+    auto& actions = const_cast<SessionActions&>(players.actions());
+    std::string bytes;
+    actions.Capture(bytes);
+    ASSERT_NE(ground.find(first), nullptr);
+    auto item = *ground.find(first);
+    item.flags = GroundObject::kSettled;
+    for (std::size_t i = 1; i < SessionActions::kMaxOutstanding; ++i) {
+        ASSERT_TRUE(ledger.allocate_persistent_id(item.id));
+        SessionBytes::PutItem(bytes, item);
+    }
+    ASSERT_TRUE(actions.Restore(bytes));
+    do {
+        ASSERT_TRUE(ledger.allocate_persistent_id(item.id));
+    } while (ground.insert(item));
+    ASSERT_TRUE(Tick({}, {{1, Input(1, Grab(first))}, {2, Input(2, Grab(second))}}));
+    for (int tick = 0; tick < 3 && session->BodyCombat().taken.empty(); ++tick) {
+        ASSERT_TRUE(Tick());
+    }
+    ASSERT_EQ(session->BodyCombat().taken.size(), 1u);
+    EXPECT_EQ(session->BodyCombat().taken.front().object, first);
+    EXPECT_TRUE(Hands(1).object.valid());
+    EXPECT_FALSE(Hands(2).object.valid());
+    EXPECT_EQ(ground.find(first), nullptr);
+    EXPECT_NE(ground.find(second), nullptr);
+    EXPECT_FALSE(session->GiveGroundItem(SessionBodyKey(2), second));
+    EXPECT_TRUE(actions.ItemsFit(*session));
+}
+
 TEST_F(LiveCombatTest, RefusedDropKeepsTheOriginalGripForRetry) {
     const auto id = Take();
     const auto hand = Hands(1);

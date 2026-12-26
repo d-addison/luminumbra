@@ -99,7 +99,8 @@ private:
     [[nodiscard]] static bool BodiesMatch(GameSession& session, const World::SessionRoster& roster);
     [[nodiscard]] bool Change(GameSession& session,
                               std::vector<World::PlayerAvatar>& avatars,
-                              const Net::SessionTickRecord& record);
+                              const Net::SessionTickRecord& record,
+                              bool retry_drops);
 
     friend class RuntimeCheckpoint;
     friend class GameSession;

@@ -307,8 +307,9 @@ void LiveCombat::Leave(const Fighter& fighter) {
 LegalityVerdict LiveCombat::Claim(Fighter& a, const BodyEdge& edge) {
     if (!edge.target || edge.target->kind != BodyKind::Other || !m_world.ground)
         return a.Refuse(CustodyReason::Unknown);
-    if (a.holding())
+    if (a.holding() || m_report.taken.size() >= m_world.take_limit) {
         return a.Refuse(CustodyReason::HandsBusy);
+    }
     const auto id = edge.target->id;
     if (std::ranges::any_of(m_report.taken, [&](const auto& take) { return take.object == id; }))
         return a.Refuse(CustodyReason::Claimed);
@@ -344,8 +345,10 @@ LegalityVerdict LiveCombat::Claim(Fighter& a, const BodyEdge& edge) {
 }
 
 void LiveCombat::Receive(Fighter& a) {
-    if (a.holding() || a.clock.state.phase != MeleePhase::Ready || !m_world.ground)
+    if (a.holding() || a.clock.state.phase != MeleePhase::Ready || !m_world.ground ||
+        m_report.taken.size() >= m_world.take_limit) {
         return;
+    }
     const auto gift = std::ranges::find(m_world.gifts, a.key, &CombatGift::owner);
     if (gift == m_world.gifts.end() ||
         std::ranges::find(m_report.taken, gift->object, &CombatTake::object) !=

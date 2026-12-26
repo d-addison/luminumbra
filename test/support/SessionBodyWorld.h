@@ -77,7 +77,8 @@ SessionBodyWorld(const std::string& root,
                  JobSystem& jobs,
                  world::SessionPlayers& players,
                  std::vector<luminumbra::foliage::SpeciesTemplate> species = {},
-                 const std::function<void(GameSession&)>& before_open = {}) {
+                 const std::function<void(GameSession&)>& before_open = {},
+                 bool persistent = false) {
     auto game = std::make_unique<GameSession>(world::OwnerContinuationOptions{
         .owner_continuation = true, .body_plan = SessionBodyPlan()});
     game->SetRootPath(root);
@@ -88,7 +89,9 @@ SessionBodyWorld(const std::string& root,
         before_open(*game);
     else if (!game->RegisterPlayModules(error))
         throw std::runtime_error(error);
-    if (!game->CreateTransientWorld("Session", "1337", "default"))
+    const bool created = persistent ? game->CreateWorld("Session", "1337", "default")
+                                    : game->CreateTransientWorld("Session", "1337", "default");
+    if (!created)
         throw std::runtime_error("World creation failed: " + game->GetWorldOpenError());
     if (!players.Register(*game, SessionPolicy(), world::MakeSessionSeeds(species)) ||
         game->RegisterModule("test", DropModule(*game)) != world::SessionModuleResult::Ok)

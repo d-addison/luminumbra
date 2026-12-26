@@ -69,7 +69,8 @@ const char* Decode(const ComponentRecord& record, ItemStore& store, std::optiona
         }
         for (auto& axis : feet.emplace()) {
             axis = std::bit_cast<std::int64_t>(SessionBytes::Get<std::uint64_t>(bytes, at));
-            if (axis < -2'000'000'000 || axis > 2'000'000'000) {
+            if (axis < -WorldContainers::kMaxCoordinateMm ||
+                axis > WorldContainers::kMaxCoordinateMm) {
                 return "pack destination out of range";
             }
         }
@@ -105,6 +106,16 @@ const char* Decode(const ComponentRecord& record, ItemStore& store, std::optiona
 std::int64_t Millimetres(float metres) {
     // Exact in double for every float, and rounded without the rounding mode.
     return static_cast<std::int64_t>(std::floor(static_cast<double>(metres) * 1000.0 + 0.5));
+}
+
+std::optional<Feet> PackDestination(const Vec3& position) {
+    constexpr double kLimit = WorldContainers::kMaxCoordinateMm / 1000.0;
+    for (const auto axis : {position.x, position.y, position.z}) {
+        if (!std::isfinite(axis) || std::abs(axis) > kLimit) {
+            return std::nullopt;
+        }
+    }
+    return Feet{Millimetres(position.x), Millimetres(position.y), Millimetres(position.z)};
 }
 
 std::optional<std::array<std::int64_t, 3>> FeetOf(const GameSession& session,
@@ -342,7 +353,13 @@ void BodyPacks::PutDown(std::uint64_t body, const Vec3& position) {
     if (!m_session || found == m_packs.end() || found->body != body) {
         return;
     }
-    const Feet feet{Millimetres(position.x), Millimetres(position.y), Millimetres(position.z)};
+    // A body can travel beyond the container grid. Choose the recovery site once,
+    // even if the pack must wait through a restart for a free container.
+    auto destination = PackDestination(position);
+    if (!destination) {
+        destination = PackDestination(m_session->GetMetadata().spawnPoint);
+    }
+    const auto feet = destination.value_or(Feet{});
     auto* const boxes = m_session->PlacedContainers();
     if (!boxes || boxes->LeavePack(found->store, feet) == 0) {
         // Transfer the existing allocation, even at the pack limit.
