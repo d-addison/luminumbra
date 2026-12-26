@@ -17,8 +17,8 @@ class ShadowPass;
 struct LocalShadowInput {
     const PointLight* light = nullptr; // Null when no light casts a shadow this frame.
     SubmitTerrainChunksFn submit_terrain;
-    // Animals: each draw brings its own program. Optional, like the casters below.
-    std::function<std::size_t(const glm::mat4&, const glm::vec4 (&)[6])> submit_skinned;
+    // Players and animals use the sun's selection, culled again for each face.
+    std::function<TerrainSubmitStats(const glm::mat4&, const glm::vec4 (&)[6])> submit_skinned;
     // Trees, props, authored rocks and held items, drawn with the given program.
     std::function<void(Shader&, const glm::vec4 (&)[6])> submit_casters;
 };

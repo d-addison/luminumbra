@@ -42,7 +42,9 @@ TerrainSubmitStats LocalShadowPass::execute(RenderResourceRegistry& registry,
         stats.indices += drawn.indices;
         // The adapter binds no program between this callback and the next view.
         if (input.submit_skinned) {
-            stats.draws += input.submit_skinned(m_matrices[index], planes[index]);
+            const auto skinned = input.submit_skinned(m_matrices[index], planes[index]);
+            stats.draws += skinned.draws;
+            stats.indices += skinned.indices;
             sun.shader()->use();
         }
     };

@@ -181,6 +181,8 @@ private:
     std::array<bool, ShadowMap::CASCADE_COUNT> m_tint_layer_dirty{};
     ShadowCascadeSchedule m_schedule;
     bool m_had_body = false;
+    Rhi::ProgramHandle m_creature_program{};
+    std::uint64_t m_creature_revision = 0;
     bool m_had_held = false;
     bool m_has_trees = true;
     struct Layer {

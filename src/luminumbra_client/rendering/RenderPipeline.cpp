@@ -3893,13 +3893,16 @@ void RenderPipeline::execute_stage_shadow(const Camera& camera) {
             };
         }
         if (m_frame_prepared.registry) {
-            // The preset gate and range match the tree casters.
+            // Prepare once, including when only the selected fire needs shadows.
             m_gbuffer_pass->prepare_creature_casters(
                 shadow_ctx,
                 *m_frame_prepared.registry,
                 m_shadow_pass->tree_casters_enabled() &&
+                    (m_runtime_lighting.cascaded_shadows || m_local_shadow_light >= 0) &&
                     m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Skinned));
-            shadow_input.creature_casters = m_gbuffer_pass.get();
+            if (m_gbuffer_pass->has_creature_casters()) {
+                shadow_input.creature_casters = m_gbuffer_pass.get();
+            }
         }
         shadow_input.light_space_matrices = get_light_space_matrices(camera);
         shadow_input.submit_terrain = make_terrain_submitter();
@@ -3966,10 +3969,12 @@ void RenderPipeline::execute_stage_shadow(const Camera& camera) {
             local.light =
                 &m_point_lights_this_frame[static_cast<std::size_t>(m_local_shadow_light)];
         local.submit_terrain = make_terrain_submitter();
-        if (shadow_input.creature_casters)
-            local.submit_skinned = [this](const glm::mat4& view, const glm::vec4(&planes)[6]) {
-                return m_gbuffer_pass->draw_creature_casters(view, planes);
+        if (local.light && shadow_input.creature_casters) {
+            local.submit_skinned = [this, light = local.light](const glm::mat4& view,
+                                                               const glm::vec4(&planes)[6]) {
+                return m_gbuffer_pass->draw_creature_casters(view, planes, light);
             };
+        }
         const bool props = m_shadow_pass->tree_casters_enabled() && !m_far_world_paired &&
                            m_frame_prepared.registry;
         const decltype(GBufferPassInput::static_model_tex) lookup =

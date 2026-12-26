@@ -111,7 +111,7 @@ public:
     std::uint64_t held_glass_triangles() const {
         return m_heldGlassTriangles;
     }
-    // Explicit per-frame selection. Empty by default, including all live hosts.
+    // The selected owner uses the presented frame in place of its entity pose.
     void
     select_body_view(entt::entity owner, std::shared_ptr<const BodyViewFrame> frame, BodyPass pass);
     bool aiming_down_sights() const;
@@ -119,20 +119,24 @@ public:
         return m_bodyCaster != nullptr;
     }
     void draw_shadow_casters(const glm::mat4& light_space);
-    // Animated animals share the tree caster range and cascades. Each caster is one
-    // skinned draw per near cascade, so the nearest animals win a small fixed budget.
+    // One draw per actor per light view. The owner gets the first slot, then the
+    // closest players and animals share the remaining slots in the two near cascades.
     static constexpr std::size_t kCreatureCasterBudget = 32;
-    // Replaces last frame's selection. Resident meshes only; an empty selection when
-    // disabled, during replay, or when no animal is near.
-    void prepare_creature_casters(const RenderContext& ctx, entt::registry& registry, bool enabled);
+    // Returns true if the selection was rebuilt. Check for pose changes even on a
+    // hit. Never request meshes from a shadow pass.
+    bool prepare_creature_casters(const RenderContext& ctx, entt::registry& registry, bool enabled);
     bool has_creature_casters() const {
-        return !m_creatureCasters.empty();
+        return creature_caster_count() != 0;
     }
     std::size_t creature_caster_count() const {
-        return m_creatureCasters.size();
+        return m_creatureCastersReady ? m_creatureOrder.size() : 0;
     }
-    // Returns the number of animals submitted to this light view.
-    std::size_t draw_creature_casters(const glm::mat4& light_space, const glm::vec4 (&planes)[6]);
+    std::uint64_t creature_caster_revision() const {
+        return has_creature_casters() ? m_creatureRevision : 0;
+    }
+    TerrainSubmitStats draw_creature_casters(const glm::mat4& light_space,
+                                             const glm::vec4 (&planes)[6],
+                                             const PointLight* light = nullptr);
     const std::unique_ptr<Shader>& skinned_caster_shader() const {
         return m_bodyShader;
     }
@@ -372,16 +376,25 @@ private:
     glm::vec4 m_bodyMorphWeights{0.0f};
     std::size_t m_bodyCasterLevel = 0;
     std::unique_ptr<Shader> m_bodyShader;
+    using CreatureRank = std::pair<float, entt::entity>;
+    std::vector<CreatureRank> m_creatureOrder;
     struct CreatureCaster {
+        const Mesh* base = nullptr;
         const Mesh* mesh = nullptr;
         std::size_t level = 0;
         glm::mat4 model{1.0f};
+        glm::vec4 sphere{0.0f};
         glm::vec4 morph{0.0f};
-        // Owned by the animation component; valid for the frame that selected it.
-        std::span<const float> palette;
-        float distance = 0.0f;
+        // Keep the source pose for comparison. Frames and ECS storage can be replaced.
+        std::vector<float> full;
+        std::vector<float> reduced;
+        std::span<const float> palette() const {
+            return level ? reduced : full;
+        }
     };
-    std::vector<CreatureCaster> m_creatureCasters;
+    std::array<CreatureCaster, kCreatureCasterBudget> m_creatureCasters{};
+    bool m_creatureCastersReady = false;
+    std::uint64_t m_creatureRevision = 0;
 
     // Cached static-prop instance data. Model matrix, surface and base-mesh hash
     // are rebuilt on relevant component signals instead of for ALL ~84k instances every frame
