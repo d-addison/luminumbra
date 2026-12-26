@@ -152,6 +152,31 @@ class RegionsFamilyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             MODULE.parse_lrec_header(b"XXXXX" + raw[5:])
 
+    def test_header_with_packages(self):
+        def recording(packages, version=5):
+            return MODULE.build_lrec(revision=22, preset="default", seed="1337",
+                                     engine_version="9.9", start_hash="a" * 16, identity="ident",
+                                     version=version, packages=packages)
+        good = [("body_packs", 7), ("containers", 1 << 63)]
+        raw = recording(good)
+        header = MODULE.parse_lrec_header(raw)
+        self.assertEqual(header["version"], 5)
+        self.assertEqual([(entry["id"], entry["digest"]) for entry in header["packages"]], good)
+        self.assertEqual(header["preset"], "default")
+        self.assertEqual(header["authority_boot"]["authority_rules_revision"], 22)
+        for size in range(len(raw)):
+            with self.subTest(size=size), self.assertRaises(ValueError):
+                MODULE.parse_lrec_header(raw[:size])
+        for packages in ([("Bad Id", 1)], [("", 1)], [("a", 0)], [("a", 1), ("a", 2)],
+                         [(f"p{index}", 1) for index in range(65)]):
+            with self.subTest(packages=packages[0]), self.assertRaises(ValueError):
+                MODULE.parse_lrec_header(recording(packages))
+        for version in (2, 11, 12):
+            with self.subTest(version=version), self.assertRaises(ValueError):
+                MODULE.parse_lrec_header(recording(good, version))
+        with self.assertRaises(ValueError):
+            MODULE.parse_lrec_header(recording((), 12))
+
     def test_disable_only_touches_the_regional_gate(self):
         check = MODULE._check_module()
         baseline = MODULE._systems_baseline()
