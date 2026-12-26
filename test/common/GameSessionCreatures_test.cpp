@@ -14,6 +14,7 @@
 #include "core/JobSystem.h"
 #include "foliage/SpeciesRegistry.h"
 #include "simulation/RegionObservation.h"
+#include "systems/CropLifecycleSystem.h"
 #include "systems/PhysicsSystem.h"
 #include "systems/RegionalFoliage.h"
 #include "world/DrinkingPlaces.h"
@@ -112,7 +113,8 @@ struct CreatureWorld {
         record.state = state;
         record.wake_pending = false;
         record.under_hold = 0;
-        record.cadence_shift = state == RegionState::Active ? 0 : 4;
+        record.cadence_shift =
+            state == RegionState::Active ? std::uint8_t{0} : schedule.reduced_shift;
         record.cadence_phase = ActiveRegionLedger::phase(key, record.cadence_shift);
         record.frozen_at = state == RegionState::Frozen ? game.GetWorldClock().tick() + 1 : 0;
     }
@@ -734,6 +736,125 @@ TEST(GameSessionCreatures, RefusedActivationDoesNotConsumeIdsOrLeaveFounders) {
     EXPECT_EQ(bus.pending_count(), 0u);
 }
 
+// This owner runs at ticks 34 and 98. Wheat can also run on every even tick.
+constexpr RegionKey reducedOwner{7, 0};
+constexpr Vec3 reducedPosition{7 * 512 + 256, 100, 256};
+
+TEST(GameSessionCreatures, ReloadedCreatureAloneOwnsNoFoliageHistory) {
+    CreatureWorld world;
+    world.schedule.reduced_shift = 6;
+    ASSERT_EQ(ActiveRegionLedger::phase(reducedOwner, 6), 34u);
+    ASSERT_NO_FATAL_FAILURE(world.Start());
+    auto& game = world.game;
+    while (game.GetWorldClock().tick() < 33) {
+        ASSERT_NO_FATAL_FAILURE(Tick(game));
+    }
+    const auto creature = world.Add(reducedPosition);
+    ASSERT_TRUE(game.GetRegistry().all_of<C::CreatureRegionComponent>(creature));
+    world.State(reducedOwner, RegionState::Reduced);
+    ASSERT_NO_FATAL_FAILURE(Tick(game));
+    ASSERT_EQ(game.GetActiveRegionLedger().records().at(reducedOwner).last_ticked, 34u);
+    ASSERT_TRUE(game.SaveWorldState());
+
+    GameSession restored;
+    world.Configure(restored);
+    ASSERT_TRUE(restored.LoadWorld(game.GetMetadata().worldId)) << restored.GetWorldOpenError();
+    restored.SetReplicatedSimulationAnchors({});
+    const auto& registry = restored.GetRegistry();
+    ASSERT_EQ(registry.view<const C::CreatureRegionComponent>().size(), 1u);
+    ASSERT_TRUE(registry.view<const C::PlantTag>().empty());
+    ASSERT_TRUE(restored.GetFieldPages().soil().empty());
+    ASSERT_TRUE(restored.GetFieldPages().irrigation().empty());
+    const auto& gate = registry.ctx().get<F::FarmingReplayGate>();
+    ASSERT_NE(gate.owner_deadlines, nullptr);
+    EXPECT_FALSE(gate.owner_deadlines->contains(reducedOwner));
+    ASSERT_NO_FATAL_FAILURE(Tick(restored));
+    EXPECT_TRUE(F::FarmingActionsAllowed(registry, reducedPosition));
+    while (restored.GetWorldClock().tick() < 66) {
+        ASSERT_NO_FATAL_FAILURE(Tick(restored));
+    }
+    const auto& record = restored.GetActiveRegionLedger().records().at(reducedOwner);
+    ASSERT_EQ(record.state, RegionState::Reduced);
+    ASSERT_EQ(record.last_ticked, 34u);
+    EXPECT_TRUE(F::FarmingActionsAllowed(registry));
+    EXPECT_TRUE(restored.SaveWorldState());
+}
+
+TEST(GameSessionCreatures, OffPhaseAnnualDeathRetiresDeadlineOnlyForEmptyOwner) {
+    for (const bool sibling : {false, true}) {
+        SCOPED_TRACE(sibling);
+        CreatureWorld world;
+        world.schedule.reduced_shift = 6;
+        ASSERT_EQ(ActiveRegionLedger::phase(reducedOwner, 6), 34u);
+        ASSERT_NO_FATAL_FAILURE(world.Start(512, 1, 2));
+        auto& game = world.game;
+        auto& registry = game.GetRegistry();
+        while (game.GetWorldClock().tick() < 33) {
+            ASSERT_NO_FATAL_FAILURE(Tick(game));
+        }
+        game.NotifyGroundObjectEdit(reducedPosition);
+        world.State(reducedOwner, RegionState::Reduced);
+        const auto id = game.GetActiveRegionLedger().next_persistent_id();
+        auto rng = luminumbra::core::DeterministicRng::seeded(F::kGerminationSeedOffset, id, 36);
+        const float angle = rng.next_unit() * 6.2831853f;
+        const float radius = 1.0f + rng.next_unit() * 2.0f;
+        const float dx = radius * DeterministicMath::Cos(angle);
+        const float dz = radius * DeterministicMath::Sin(angle);
+        Vec3 position = reducedPosition;
+        if (std::abs(dx) > std::abs(dz)) {
+            position.x += (dx > 0 ? 256.0f : -256.0f) - dx * 0.5f;
+        } else {
+            position.z += (dz > 0 ? 256.0f : -256.0f) - dz * 0.5f;
+        }
+        const auto neighbor = ActiveRegionLedger::region_at(position + Vec3{dx, 0, dz});
+        ASSERT_EQ(ActiveRegionLedger::region_at(position), reducedOwner);
+        ASSERT_NE(neighbor, reducedOwner);
+        game.PinActiveRegion(neighbor, true);
+        const auto species = F::SpeciesId16("wheat");
+        const auto parent = F::PlantSeed(registry, position, {}, species, 33);
+        ASSERT_TRUE(registry.valid(parent));
+        ASSERT_EQ(registry.get<C::SimulationIdentityComponent>(parent).id, id);
+        registry.emplace<C::PlantRegionComponent>(
+            parent, id, reducedOwner.x, reducedOwner.z, std::uint64_t{33});
+        if (sibling) {
+            ASSERT_TRUE(registry.valid(F::PlantSeed(registry, reducedPosition, {}, 0, 33)));
+        }
+        ASSERT_NO_FATAL_FAILURE(Tick(game));
+        ASSERT_EQ(registry.get<C::PlantRegionComponent>(parent).region_stamp, 34u);
+        registry.patch<C::PlantGrowthComponent>(parent, [](auto& growth) {
+            growth.stage = static_cast<std::uint8_t>(C::PlantStage::Fruiting);
+        });
+        auto& crop = registry.emplace<C::CropLifecycleComponent>(parent);
+        crop.lifespan_ticks = 2;
+        crop.species_id = species;
+        ASSERT_NO_FATAL_FAILURE(Tick(game));
+        ASSERT_FALSE(F::FarmingActionsAllowed(registry, reducedOwner));
+        ASSERT_NO_FATAL_FAILURE(Tick(game));
+        ASSERT_EQ(game.GetWorldClock().tick(), 36u);
+        ASSERT_EQ(game.GetActiveRegionLedger().records().at(reducedOwner).last_ticked, 34u);
+        ASSERT_FALSE(registry.valid(parent));
+        ASSERT_TRUE(game.GetFieldPages().soil().empty());
+        ASSERT_TRUE(game.GetFieldPages().irrigation().empty());
+        const auto children = registry.view<const C::PlantRegionComponent>();
+        ASSERT_EQ(children.size(), 1u);
+        const auto& child = children.get<const C::PlantRegionComponent>(children.front());
+        EXPECT_EQ((RegionKey{child.owner_x, child.owner_z}), neighbor);
+        const auto& gate = registry.ctx().get<F::FarmingReplayGate>();
+        ASSERT_NE(gate.owner_deadlines, nullptr);
+        ASSERT_TRUE(gate.owner_deadlines->contains(neighbor));
+        EXPECT_EQ(gate.owner_deadlines->at(neighbor), 36u + F::FoliageWindowReplay::kStepBudget);
+        EXPECT_EQ(gate.owner_deadlines->contains(reducedOwner), sibling);
+        if (sibling) {
+            ASSERT_TRUE(gate.owner_deadlines->contains(reducedOwner));
+            EXPECT_EQ(gate.owner_deadlines->at(reducedOwner),
+                      34u + F::FoliageWindowReplay::kStepBudget);
+        }
+        EXPECT_EQ(F::FarmingActionsAllowed(registry, reducedOwner), !sibling);
+        const auto next = F::PlantSeed(registry, reducedPosition, {}, 0, 36);
+        EXPECT_EQ(registry.valid(next), !sibling);
+    }
+}
+
 constexpr Vec3 plantPosition{8, 0, 8};
 void Plant(CreatureWorld& world, unsigned cap, entt::entity& e) {
     ASSERT_NO_FATAL_FAILURE(world.Start(512, 1, cap));
@@ -745,7 +866,8 @@ void Plant(CreatureWorld& world, unsigned cap, entt::entity& e) {
     ASSERT_TRUE(ledger.allocate_persistent_id(id));
     e = TestSupport::ClockTestPlant(r, plantPosition, id);
     r.emplace<C::PlantRegionComponent>(e, id, 0, 0, 0u);
-    r.get<C::PlantGrowthComponent>(e).species_id = F::SpeciesId16("wheat");
+    r.patch<C::PlantGrowthComponent>(
+        e, [](auto& growth) { growth.species_id = F::SpeciesId16("wheat"); });
     r.emplace<C::MortalComponent>(e).age_ticks = 10;
 }
 TEST(GameSessionCreatures, PlantCadenceUsesSpeciesPhaseWithoutAdvancingPages) {

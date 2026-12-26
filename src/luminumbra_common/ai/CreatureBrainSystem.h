@@ -300,7 +300,7 @@ inline CreatureBrainStats RunCreatureBrainSystemOnTick(
 
     for (std::size_t selfIdx = 0; selfIdx < ents.size(); ++selfIdx) {
         const entt::entity e = ents[selfIdx];
-        auto& tf = view.get<Comp::TransformComponent>(e);
+        const auto& tf = view.get<Comp::TransformComponent>(e);
         auto& cr = view.get<Comp::CreatureComponent>(e);
 
         const auto* body_input = reg.try_get<BodyWishSource>(e);
@@ -623,10 +623,12 @@ inline CreatureBrainStats RunCreatureBrainSystemOnTick(
                 auto proposed = tf.position;
                 proposed.x += cr.wish_x * dt;
                 proposed.z += cr.wish_z * dt;
-                if (move)
+                if (move) {
                     move(e, proposed);
-                else
-                    tf.position = proposed;
+                } else {
+                    reg.patch<Comp::TransformComponent>(
+                        e, [&](auto& transform) { transform.position = proposed; });
+                }
             }
         }
         const float hunger_growth =

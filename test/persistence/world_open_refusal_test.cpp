@@ -3026,7 +3026,8 @@ void PreparePendingSnapshot(GameSession& session,
 
     chunk->heightmap_data.front() = 42.0f;
     chunk->mark_voxel_data_dirty();
-    registry.get<Components::PlantGrowthComponent>(plant).growth_points = 123;
+    registry.patch<Components::PlantGrowthComponent>(
+        plant, [](auto& growth) { growth.growth_points = 123; });
     energy->QueueDeposit(2, 0, 0, 0, 1000);
     ASSERT_NO_FATAL_FAILURE(ApplySnapshotTestEnergy(session, 0));
 }
@@ -6529,9 +6530,11 @@ TEST_P(CompleteSaveFailure, SiblingWriterFailureKeepsMetadataAndDirtyChunksPendi
     session->SetSpawnPoint(Vec3(21, 22, 23));
     chunk->heightmap_data.front() = 47.0f;
     chunk->mark_voxel_data_dirty();
-    auto plants = session->GetRegistry().view<Components::PlantGrowthComponent>();
-    for (auto plant : plants)
-        plants.get<Components::PlantGrowthComponent>(plant).growth_points += 7;
+    const auto plants = session->GetRegistry().view<const Components::PlantGrowthComponent>();
+    for (const auto plant : plants) {
+        session->GetRegistry().patch<Components::PlantGrowthComponent>(
+            plant, [](auto& growth) { growth.growth_points += 7; });
+    }
     session->GetEnergyFieldState()->QueueDeposit(7, 0, 0, 0, 500);
     ASSERT_NO_FATAL_FAILURE(ApplySnapshotTestEnergy(*session, 0));
 

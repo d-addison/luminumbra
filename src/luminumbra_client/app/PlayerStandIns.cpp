@@ -237,6 +237,7 @@ void PlayerStandIns::Draw(entt::registry& scene,
         transform.position += transform.rotation * glm::vec3(0.0f, 0.15f, -0.5f * kHeight);
         transform.rotation = transform.rotation * glm::angleAxis(0.5f * kPi, glm::vec3(1, 0, 0));
     }
+    scene.patch<Components::TransformComponent>(player.entity);
 
     step.y = 0.0f;
     const float speed = tick_seconds > 0.0f ? glm::length(step) / tick_seconds : 0.0f;

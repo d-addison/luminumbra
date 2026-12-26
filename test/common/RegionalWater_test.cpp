@@ -1894,8 +1894,9 @@ TEST(RegionalWaterSession, StagedSourceDeathPrecedesCurrentTickWater) {
     ASSERT_NO_FATAL_FAILURE(PrepareWaterSession(session, root, jobs));
     auto& registry = session.GetRegistry();
     const auto plant = TestSupport::ClockTestPlant(registry, Vec3(24, 0, 24));
-    registry.get<Components::PlantGrowthComponent>(plant).stage =
-        static_cast<std::uint8_t>(Components::PlantStage::Fruiting);
+    registry.patch<Components::PlantGrowthComponent>(plant, [](auto& growth) {
+        growth.stage = static_cast<std::uint8_t>(Components::PlantStage::Fruiting);
+    });
     registry.emplace<Components::CropLifecycleComponent>(plant).lifespan_ticks = 1;
     registry.emplace<Components::FlowingWaterSourceComponent>(plant).flow_rate = 1.0f;
     ASSERT_EQ(session.TickSimulation(SECONDS_PER_TICK), 1u);

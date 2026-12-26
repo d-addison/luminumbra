@@ -531,9 +531,10 @@ inline void StepCoarseCreatures(entt::registry& registry,
             if (auto* mortal = registry.try_get<C::MortalComponent>(e))
                 mortal->dead = 1;
         } else if (step.distance) {
-            auto& position = registry.get<C::TransformComponent>(e).position;
-            position.x = Metres(step.next.x_mm, step.owner.x);
-            position.z = Metres(step.next.z_mm, step.owner.z);
+            registry.patch<C::TransformComponent>(e, [&](auto& transform) {
+                transform.position.x = Metres(step.next.x_mm, step.owner.x);
+                transform.position.z = Metres(step.next.z_mm, step.owner.z);
+            });
         }
         registry.get<C::CreatureCoarseComponent>(e) = std::move(step.next);
     }

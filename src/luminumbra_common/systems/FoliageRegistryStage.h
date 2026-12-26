@@ -36,6 +36,28 @@
 namespace luminumbra::foliage {
 namespace stage_detail {
 namespace C = ::Luminumbra::Components;
+// Ordinary payload publication must not queue an unchanged participant again.
+template<class T>
+void PublishRetained(entt::registry& original, entt::entity entity, const T& value) {
+    auto& live = original.get<T>(entity);
+    if constexpr (std::is_same_v<T, C::TransformComponent>) {
+        if (live.position != value.position) {
+            original.replace<T>(entity, value);
+            return;
+        }
+    } else if constexpr (std::is_same_v<T, C::PlantRegionComponent>) {
+        if (live.owner_x != value.owner_x || live.owner_z != value.owner_z) {
+            original.replace<T>(entity, value);
+            return;
+        }
+    } else if constexpr (std::is_same_v<T, C::PlantGrowthComponent>) {
+        if (live.species_id != value.species_id) {
+            original.replace<T>(entity, value);
+            return;
+        }
+    }
+    live = value;
+}
 template<class T>
 void Copy(const entt::registry& from,
           entt::entity source,
@@ -410,7 +432,7 @@ public:
                 static_assert(std::is_nothrow_copy_assignable_v<T>);
                 if constexpr (!std::is_empty_v<T>) {
                     if (const auto* value = m_registry.try_get<const T>(entity)) {
-                        original.get<T>(entity) = *value;
+                        stage_detail::PublishRetained(original, entity, *value);
                         if constexpr (std::is_same_v<T, stage_detail::C::DecayComponent>) {
                             // Retire completed live roster entries only after publication,
                             // within this already bounded retained-entity walk.

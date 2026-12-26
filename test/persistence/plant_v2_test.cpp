@@ -221,21 +221,23 @@ TEST(PlantV2, EveryParticipatingFieldAndOptInAffectsTheProjection) {
         EXPECT_NE(hash(), before);
         return component;
     };
-    auto& position = registry.get<C::TransformComponent>(plant).position;
-    change(position.x, "x");
-    change(position.y, "y");
-    change(position.z, "z");
+    registry.patch<C::TransformComponent>(plant, [&](auto& transform) {
+        change(transform.position.x, "x");
+        change(transform.position.y, "y");
+        change(transform.position.z, "z");
+    });
     for (auto& gene : registry.get<C::PlantGenomeComponent>(plant).genes)
         change(gene, "genes");
-    auto& growth = registry.get<C::PlantGrowthComponent>(plant);
-    change(growth.species_id, "species_id");
-    change(growth.stage, "stage");
-    change(growth.quality, "quality");
-    change(growth.growth_points, "growth_points");
-    change(growth.stress_points, "stress_points");
-    change(growth.tended, "tended");
-    change(growth.planted_tick, "planted_tick");
-    change(growth.last_tick, "last_tick");
+    registry.patch<C::PlantGrowthComponent>(plant, [&](auto& growth) {
+        change(growth.species_id, "species_id");
+        change(growth.stage, "stage");
+        change(growth.quality, "quality");
+        change(growth.growth_points, "growth_points");
+        change(growth.stress_points, "stress_points");
+        change(growth.tended, "tended");
+        change(growth.planted_tick, "planted_tick");
+        change(growth.last_tick, "last_tick");
+    });
     auto& feeder = add.operator()<C::SoilFeederComponent>();
     change(feeder.uptake, "uptake");
     change(feeder.absorbed, "absorbed");
@@ -259,8 +261,10 @@ TEST(PlantV2, EveryParticipatingFieldAndOptInAffectsTheProjection) {
     const auto unowned = hash();
     auto& owner = registry.emplace<C::PlantRegionComponent>(plant, 1u, 0, 0, 0u);
     EXPECT_NE(hash(), unowned);
-    change(owner.owner_x, "owner_x");
-    change(owner.owner_z, "owner_z");
+    registry.patch<C::PlantRegionComponent>(plant, [&](auto& region) {
+        change(region.owner_x, "owner_x");
+        change(region.owner_z, "owner_z");
+    });
     change(owner.region_stamp, "region_stamp");
     const auto untagged = hash();
     registry.emplace<C::PollinationTag>(plant);

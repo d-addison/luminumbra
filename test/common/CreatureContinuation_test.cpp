@@ -232,12 +232,12 @@ TEST_F(CreatureRegionTest, MovementTransfersPopulationOnlyAfterTheLastDeparture)
     const auto first = *it++;
     const auto second = *it;
     const RegionKey destination{11, -3};
-    registry.get<C::TransformComponent>(first).position.x += 512;
+    registry.patch<C::TransformComponent>(first, [](auto& tf) { tf.position.x += 512; });
     ASSERT_NO_FATAL_FAILURE(Tick(session));
     const auto& records = session.GetActiveRegionLedger().records();
     ASSERT_TRUE(records.at(destination).populated);
     EXPECT_TRUE(records.at(owner).populated);
-    registry.get<C::TransformComponent>(second).position.x += 512;
+    registry.patch<C::TransformComponent>(second, [](auto& tf) { tf.position.x += 512; });
     ASSERT_NO_FATAL_FAILURE(Tick(session));
     EXPECT_TRUE(records.at(destination).populated);
     EXPECT_TRUE(!records.contains(owner) || !records.at(owner).populated);

@@ -328,7 +328,7 @@ bool StepGrounded(Flyer& a) {
 }
 
 // Moves an airborne flyer for one tick. Returns true when it touched down.
-bool StepAirborne(Flyer& a, entt::entity entity, const Move& move) {
+bool StepAirborne(entt::registry& registry, Flyer& a, entt::entity entity, const Move& move) {
     auto& f = a.f;
     const auto& p = a.p;
     auto& position = a.tf.position;
@@ -407,7 +407,8 @@ bool StepAirborne(Flyer& a, entt::entity entity, const Move& move) {
             return false;
         }
     } else {
-        position = next;
+        registry.patch<Comp::TransformComponent>(
+            entity, [&](auto& transform) { transform.position = next; });
     }
     // The mover may have placed the creature somewhere else than asked: read the result back.
     const float vx = (position.x - before.x) / a.dt;
@@ -517,7 +518,7 @@ CreatureFlightStats RunCreatureFlightOnTick(entt::registry& registry,
         if (f.mode == Mode::Grounded) {
             if (StepGrounded(a))
                 ++stats.took_off;
-        } else if (StepAirborne(a, entity, move)) {
+        } else if (StepAirborne(registry, a, entity, move)) {
             registry.patch<Comp::TransformComponent>(entity);
             ++stats.landed;
         }

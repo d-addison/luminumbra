@@ -15,6 +15,8 @@
 #include "../body/BodyOwners.h"
 #include "../body/BodyStep.h"
 #include "../body/MediumView.h"
+#include "../components/CoreComponents.h"
+#include "../components/PlantComponents.h"
 #include "../core/SimulationClock.h"
 #include "../core/SystemConfig.h"
 #include "../fields/FieldPageState.h"
@@ -51,6 +53,7 @@
 #include <span>
 #include <stop_token>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -133,6 +136,69 @@ struct PropCatalog;
 }
 
 namespace Luminumbra::world {
+
+// Session reads must not hand out unannounced edits to existing ownership
+// data. Construction emits on_construct, patch and replace emit on_update.
+// Engine systems taking entt::registry& still use the same pools and signals.
+class SessionRegistry final : public entt::registry {
+    using entt::registry::group;
+    using entt::registry::group_if_exists;
+
+    template<class T>
+    static constexpr bool indexed = std::is_same_v<T, Components::TransformComponent> ||
+                                    std::is_same_v<T, Components::PlantRegionComponent> ||
+                                    std::is_same_v<T, Components::PlantGrowthComponent>;
+
+    template<class T>
+    using Read = std::conditional_t<indexed<T>, const T, T>;
+
+public:
+    template<class... T>
+    decltype(auto) get(entt::entity entity) {
+        return entt::registry::get<Read<T>...>(entity);
+    }
+    template<class... T>
+    decltype(auto) get(entt::entity entity) const {
+        return entt::registry::get<T...>(entity);
+    }
+    template<class... T>
+    auto try_get(entt::entity entity) {
+        return entt::registry::try_get<Read<T>...>(entity);
+    }
+    template<class... T>
+    auto try_get(entt::entity entity) const {
+        return entt::registry::try_get<T...>(entity);
+    }
+    template<class T, class... Args>
+    decltype(auto) get_or_emplace(entt::entity entity, Args&&... args) {
+        if constexpr (indexed<T>) {
+            return std::as_const(
+                entt::registry::get_or_emplace<T>(entity, std::forward<Args>(args)...));
+        } else {
+            return entt::registry::get_or_emplace<T>(entity, std::forward<Args>(args)...);
+        }
+    }
+    template<class T>
+    decltype(auto) storage() {
+        if constexpr (indexed<T>) {
+            return std::as_const(entt::registry::storage<T>());
+        } else {
+            return entt::registry::storage<T>();
+        }
+    }
+    template<class T>
+    decltype(auto) storage() const {
+        return entt::registry::storage<T>();
+    }
+    template<class... T, class... Exclude>
+    auto view(entt::exclude_t<Exclude...> excluded = entt::exclude<Exclude...>) {
+        return entt::registry::view<Read<T>...>(excluded);
+    }
+    template<class... T, class... Exclude>
+    auto view(entt::exclude_t<Exclude...> excluded = entt::exclude<Exclude...>) const {
+        return entt::registry::view<T...>(excluded);
+    }
+};
 
 class DrinkingPlaces;
 class RegionConsumerGate;
@@ -636,7 +702,7 @@ public:
     const entt::registry& GetRegistry() const {
         return m_registry;
     }
-    entt::registry& GetRegistry() {
+    SessionRegistry& GetRegistry() {
         return m_registry;
     }
 
@@ -957,6 +1023,15 @@ public:
     [[nodiscard]] std::uint32_t GetFoliageReplayRemainingSteps() const;
     [[nodiscard]] std::uint64_t GetFoliageReplayCellVisits() const;
     [[nodiscard]] std::uint64_t GetFoliageReplayPreparationPages() const;
+    struct FoliageIndexWork {
+        std::uint64_t members = 0, windows = 0, captured_pages = 0, flattened_pages = 0;
+        std::uint64_t border_scans = 0;
+        bool operator==(const FoliageIndexWork&) const = default;
+    };
+    [[nodiscard]] FoliageIndexWork GetFoliageIndexWork() const;
+    [[nodiscard]] bool SameFoliageIndexes(const GameSession& other) const;
+    // Defined only in the test seam, like the partial authority profile constructor.
+    void RebuildFoliageEachTickForTesting();
     // Lifetime terrain height/material query pairs; derived cache work, never hashed or saved.
     [[nodiscard]] std::uint64_t GetPlantTerrainQueryMisses() const;
     // Read-only diagnostics of the live legacy foliage grids.
@@ -1452,9 +1527,10 @@ private:
     std::filesystem::path m_restoredFrom;
     luminumbra::simulation::SimBudgetTelemetry m_simBudgetTelemetry;
     Systems::DestructionSystem m_destruction;
-    entt::registry m_registry;
+    SessionRegistry m_registry;
     struct FoliageStep;
     std::unique_ptr<FoliageStep> m_foliageStep;
+    bool m_rebuildFoliageEachTick = false;
     std::unique_ptr<luminumbra::foliage::PlantTerrainCache> m_plantTerrainCache;
     luminumbra::ai::EcologyTuning m_ecologyTuning{}; // Defaults match compiled constants.
     luminumbra::ai::WildlifeFoliageTuning

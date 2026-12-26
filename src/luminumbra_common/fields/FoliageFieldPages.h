@@ -8,6 +8,7 @@
 #include <map>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace Luminumbra::world {
 struct RegionKey;
@@ -21,7 +22,11 @@ public:
     struct Page {
         std::array<std::uint64_t, 4> mask{};
         std::array<std::int32_t, 256> cells{};
-        bool operator==(const Page&) const = default;
+        // Scratch for sparse publication only. Records and equality cover authority alone.
+        bool dirty = false;
+        bool operator==(const Page& other) const {
+            return mask == other.mask && cells == other.cells;
+        }
     };
     static constexpr std::size_t kMaxPages = 4096;
     static constexpr std::size_t kRecordBytes = 1064;
@@ -35,6 +40,12 @@ public:
     [[nodiscard]] std::int32_t sample(const ScentCellKey& cell, std::int32_t baseline) const;
     [[nodiscard]] bool initialized(const ScentCellKey& cell) const;
     bool set(const ScentCellKey& cell, std::int32_t value, std::int32_t limit);
+    [[nodiscard]] std::uint64_t revision() const {
+        return m_revision;
+    }
+    [[nodiscard]] std::uint64_t edge_revision() const {
+        return m_edgeRevision;
+    }
     [[nodiscard]] bool owns_region(const RegionKey& owner) const;
     // Sparse candidates contain at most kMaxPages pages. Preflight both channels
     // before adopting either; node transfer then publishes without allocation.
@@ -48,9 +59,20 @@ public:
         return true;
     }
     void adopt(FoliageFieldPages&& candidate) noexcept {
+        if (candidate.empty()) {
+            return;
+        }
+        ++m_revision;
+        ++m_edgeRevision;
         m_pages.merge(candidate.m_pages);
         for (const auto& [key, page] : candidate.m_pages) {
             auto& target = m_pages.find(key)->second;
+            if (target.mask == page.mask) {
+                target.cells = page.cells;
+                target.dirty = true;
+                continue;
+            }
+            target.dirty = true;
             for (unsigned index = 0; index < 256; ++index) {
                 if ((page.mask[index / 64] >> (index % 64)) & 1) {
                     target.cells[index] = page.cells[index];
@@ -71,6 +93,14 @@ public:
                               FoliageFieldPages& out);
 
 private:
+    friend class FieldPageState;
+    void replace(FoliageFieldPages&& other) noexcept {
+        m_pages = std::move(other.m_pages);
+        ++m_revision;
+        ++m_edgeRevision;
+    }
+    // Runtime-only. A step can discard its private mirror on an unexpected live write.
+    std::uint64_t m_revision = 0, m_edgeRevision = 0;
     std::map<FieldPageKey, Page> m_pages;
 };
 } // namespace Luminumbra::world

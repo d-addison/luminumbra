@@ -5393,39 +5393,43 @@ TEST_F(PersistentPlantSessionTest, WorldPlantAuthorityRefusalPreservesResidentCh
 TEST_F(PersistentPlantSessionTest,
        InvalidPlantAuthorityRefusesSaveBeforeWritingAndValidRosterReloads) {
     namespace C = Luminumbra::Components;
-    const auto plants = session.GetRegistry().view<C::PlantRegionComponent>();
+    auto& registry = session.GetRegistry();
+    const auto plants = registry.view<const C::PlantRegionComponent>();
     ASSERT_NE(plants.begin(), plants.end());
-    auto& owner = plants.get<C::PlantRegionComponent>(*plants.begin());
-    const auto original = owner;
-    owner.persistent_id = session.GetActiveRegionLedger().next_persistent_id();
+    const auto plant = *plants.begin();
+    const auto original = registry.get<C::PlantRegionComponent>(plant);
+    registry.patch<C::PlantRegionComponent>(plant, [&](auto& owner) {
+        owner.persistent_id = session.GetActiveRegionLedger().next_persistent_id();
+    });
     const auto unallocated = root.path() / "unallocated";
     EXPECT_FALSE(session.SaveWorldStateTo(unallocated));
     EXPECT_FALSE(std::filesystem::exists(unallocated));
     const auto collision = session.SpawnGroundObject(1, 1000, 2000, -1000, 0, 0);
     ASSERT_NE(collision, 0u);
-    owner.persistent_id = collision;
+    registry.patch<C::PlantRegionComponent>(plant,
+                                            [&](auto& owner) { owner.persistent_id = collision; });
     const auto duplicate = root.path() / "collision";
     EXPECT_FALSE(session.SaveWorldStateTo(duplicate));
     EXPECT_FALSE(std::filesystem::exists(duplicate));
-    owner = original;
-    auto& growth = session.GetRegistry().get<C::PlantGrowthComponent>(*plants.begin());
-    growth.last_tick = 32;
+    registry.replace<C::PlantRegionComponent>(plant, original);
+    registry.patch<C::PlantGrowthComponent>(plant, [](auto& growth) { growth.last_tick = 32; });
     for (const std::uint64_t stamp : {31u, 32u}) {
-        owner.region_stamp = stamp;
+        registry.patch<C::PlantRegionComponent>(plant,
+                                                [&](auto& owner) { owner.region_stamp = stamp; });
         const auto future = root.path() / "future";
         EXPECT_FALSE(session.SaveWorldStateTo(future));
         EXPECT_FALSE(std::filesystem::exists(future));
     }
-    growth.last_tick = 31;
-    owner = original;
-    auto& position = session.GetRegistry().get<C::TransformComponent>(*plants.begin()).position;
-    position.x = 1025;
-    owner.owner_x = 2;
+    registry.patch<C::PlantGrowthComponent>(plant, [](auto& growth) { growth.last_tick = 31; });
+    registry.replace<C::PlantRegionComponent>(plant, original);
+    registry.patch<C::TransformComponent>(plant,
+                                          [](auto& transform) { transform.position.x = 1025; });
+    registry.patch<C::PlantRegionComponent>(plant, [](auto& region) { region.owner_x = 2; });
     const auto orphan = root.path() / "orphan";
     EXPECT_FALSE(session.SaveWorldStateTo(orphan));
     EXPECT_FALSE(std::filesystem::exists(orphan));
-    position.x = 1;
-    owner = original;
+    registry.patch<C::TransformComponent>(plant, [](auto& transform) { transform.position.x = 1; });
+    registry.replace<C::PlantRegionComponent>(plant, original);
     const auto before = session.ComputePlantSubHash();
     const auto valid = root.path() / "roundtrip";
     ASSERT_TRUE(session.SaveWorldStateTo(valid));

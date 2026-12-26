@@ -543,6 +543,7 @@ void UpdateCreatureSliceScene(Luminumbra::world::GameSession* game_session,
             // The quadruped mesh faces +Z; yaw toward the movement direction.
             const float yaw = std::atan2(direction.x, direction.y);
             transform->rotation = glm::angleAxis(yaw, glm::vec3(0.0f, 1.0f, 0.0f));
+            registry.patch<Luminumbra::Components::TransformComponent>(scene.creature);
         }
     }
     scene.ecology_scent_hash = game_session->ComputeScentSubHash();

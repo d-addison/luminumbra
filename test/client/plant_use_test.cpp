@@ -120,7 +120,8 @@ TEST_F(PlantUseTest, AWildTreeIsOfferedAndUsedInARealWorld) {
     EXPECT_EQ(tended, std::nullopt) << "it has all it can use";
     EXPECT_EQ(ChoosePlantOrFood(false, tended, food).food, food);
     registry.ctx().emplace<Farm::FarmingReplayGate>().blocked = true;
-    registry.get<Luminumbra::Components::PlantGrowthComponent>(plant).tended = 0;
+    registry.patch<Luminumbra::Components::PlantGrowthComponent>(
+        plant, [](auto& growth) { growth.tended = 0; });
     EXPECT_EQ(use.OfferAt(registry, world, at), std::nullopt) << "farming is held back";
 }
 

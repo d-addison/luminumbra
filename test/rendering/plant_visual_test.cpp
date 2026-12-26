@@ -517,7 +517,8 @@ TEST_F(PlantVisualTest, SpeciesVariantsChangeGeometryButPreserveAuthorityAndSave
     world.AdoptAuthority(session);
     auto& reg = session.GetRegistry();
     const auto plant = Plant(reg);
-    reg.get<C::TransformComponent>(plant).position = {256, 0, 256};
+    reg.patch<C::TransformComponent>(plant,
+                                     [](auto& transform) { transform.position = {256, 0, 256}; });
     ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
     const auto save = [&] {
         return E::SerializeEntityRegistrySnapshotJson(F::BuildPlantEntitySnapshot(reg));
@@ -596,7 +597,8 @@ TEST_F(PlantVisualTest, SpeciesVariantsRespectErrorDrivenLodProjectionAndPreset)
     world.AdoptAuthority(session);
     auto& reg = session.GetRegistry();
     const auto plant = Plant(reg);
-    reg.get<C::TransformComponent>(plant).position = {256, 0, 256};
+    reg.patch<C::TransformComponent>(plant,
+                                     [](auto& transform) { transform.position = {256, 0, 256}; });
     ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
     WorldContentKit kit;
     std::map<std::string, MeshPayload> meshes;
@@ -671,7 +673,8 @@ TEST_F(PlantVisualTest, ToggleLeavesFieldsGrazingAndReplayHashesIdentical) {
         world.AdoptAuthority(session);
         auto& reg = session.GetRegistry();
         const auto plant = Plant(reg);
-        reg.get<C::TransformComponent>(plant).position = {256, 0, 256};
+        reg.patch<C::TransformComponent>(
+            plant, [](auto& transform) { transform.position = {256, 0, 256}; });
         // Start one bite above the boundary. A single bite followed by one
         // tick of rest crosses it in both directions at the default rates.
         reg.get<C::GrazeableComponent>(plant).biomass = 0.295f;
@@ -688,8 +691,10 @@ TEST_F(PlantVisualTest, ToggleLeavesFieldsGrazingAndReplayHashesIdentical) {
             return E::SerializeEntityRegistrySnapshotJson(F::BuildPlantEntitySnapshot(reg));
         };
         for (int tick = 1; tick <= 2; ++tick) {
-            if (tick == 2)
-                reg.get<C::TransformComponent>(grazer).position.x += 20;
+            if (tick == 2) {
+                reg.patch<C::TransformComponent>(
+                    grazer, [](auto& transform) { transform.position.x += 20; });
+            }
             ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
             ASSERT_FALSE(session.GetRegionSchedulerFault())
                 << session.GetRegionSchedulerFault()->message;
