@@ -53,6 +53,7 @@ struct BodyKit {
 [[nodiscard]] BodyKit LoadBodyKit(const std::filesystem::path& manifestPath,
                                   std::string_view expectedManifestSha256,
                                   const std::filesystem::path& actionsPath = {},
-                                  std::string_view expectedActionsSha256 = {});
+                                  std::string_view expectedActionsSha256 = {},
+                                  luminumbra::animation::AnimDecodeBudget* budget = nullptr);
 
 } // namespace Luminumbra::Client::App

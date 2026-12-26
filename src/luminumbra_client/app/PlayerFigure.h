@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 
 namespace Luminumbra::Client::App {
 
@@ -34,8 +35,15 @@ struct FigurePlay {
     float blend = 1.0f;
     std::uint8_t gait =
         0; // the walk, jog or run last shown (a Move), 0 when none: for the hysteresis
+    ActionCursor cursor;
     std::unique_ptr<ActionPlayback> actions;
     bool actionSlot = true;
+    void ResetModel() {
+        FigurePlay fresh;
+        fresh.cursor = std::move(cursor);
+        fresh.actionSlot = actionSlot;
+        *this = std::move(fresh);
+    }
     [[nodiscard]] const ActionFrame* Action() const {
         return actionSlot && actions ? &actions->output : nullptr;
     }
@@ -50,6 +58,9 @@ public:
     [[nodiscard]] virtual const luminumbra::animation::Skeleton& skeleton() const = 0;
     // The drawn size against the model's own.
     [[nodiscard]] virtual float scale() const = 0;
+    [[nodiscard]] virtual bool SupportsActions() const {
+        return false;
+    }
     virtual void Prepare(FigurePlay&, luminumbra::animation::Pose&) const {}
     // The pose after `seconds` more of this motion.
     virtual void Pose(const FigureMotion& motion,
@@ -61,6 +72,11 @@ public:
 class PlayerFigureSource {
 public:
     virtual ~PlayerFigureSource() = default;
+    // Fixed sources own their figures. Reloadable sources return an owning handle.
+    [[nodiscard]] virtual std::shared_ptr<const PlayerFigure>
+    AcquireFigure(const luminumbra::body::BodyKey& key) const {
+        return {std::shared_ptr<const PlayerFigure>{}, FigureFor(key)};
+    }
     // The model to draw `key` with, or null for a box figure. The answer may change.
     [[nodiscard]] virtual const PlayerFigure*
     FigureFor(const luminumbra::body::BodyKey& key) const = 0;

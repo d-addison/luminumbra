@@ -8,11 +8,14 @@ namespace Luminumbra::Authoring {
 // the actual sampler, hierarchy and sockets. Includes every joint, even unbound fingers.
 bool ActionAccuracy(const luminumbra::animation::Skeleton& skeleton,
                     const luminumbra::animation::ActionClip& source,
-                    const luminumbra::animation::AnimationClip& decoded);
+                    const luminumbra::animation::AnimationClip& decoded,
+                    float modelScale = luminumbra::animation::kMaxActionModelScale,
+                    std::span<const luminumbra::animation::AnimationClip> movements = {});
 
 void ReduceActionKeys(const luminumbra::animation::Skeleton& skeleton,
                       const luminumbra::animation::ActionSet& set,
                       const std::string& name,
-                      luminumbra::animation::AnimClipAsset& asset);
+                      luminumbra::animation::AnimClipAsset& asset,
+                      std::span<const luminumbra::animation::AnimationClip> movements = {});
 
 } // namespace Luminumbra::Authoring

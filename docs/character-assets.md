@@ -420,6 +420,27 @@ for all roles and defaults to `realistic`. A single upper row looks like this.
   the action file's relative `file` and `sha256` in each role's `actions` object. Omitting
   that object leaves the role on its ordinary movement clips.
 
+### Named contacts and moving item parts
+
+Use `luminumbra.actions.v2` for items with an explicit tip, named markers or sliding parts.
+Every entry adds a `tip` such as `{"point_m":[0,0,1],"pivot":"blade"}`. Give the rest
+point in metres relative to the grip. Set `pivot` to the carrying part or `null` for a
+rigid item. The model scale moves the grip. The held item keeps its own dimensions.
+
+- Give simultaneous hits different names, such as `{"frame":30,"kind":"hit","name":"edge"}`
+  and `{"frame":30,"kind":"hit","name":"haft"}`. Names are optional. Each combination of
+  frame, kind and name must be unique. These markers drive presentation only.
+- List up to 32 pivots, parents first. The optional `motion` defaults to `"rotate"`.
+  Use `"translate"` for a button or slide. Its key values are distances along the unit
+  axis in metres. Keep markers, pivots and the tip identical across variants and styles.
+
+The processor compares the final joint and socket positions and the articulated tip over
+the allowed model scales, with the action applied to the bind pose and movement clips.
+Joint and socket errors can reach 1 mm and the tip error can reach 2 mm. At hits these
+limits halve. For v1 the processor bounds motion within one metre of the grip in every
+direction. Use v2 for longer items. Character packs have a 256 MiB budget for decoded
+animation tracks and key data across roles, including staged and bound copies.
+
 ## Textures of moving models
 
 People, animals and the player's own body use the same three textures: `albedo` (sRGB),

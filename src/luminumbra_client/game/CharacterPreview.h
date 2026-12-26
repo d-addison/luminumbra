@@ -14,6 +14,7 @@
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -124,7 +125,7 @@ private:
     const CharacterModels* m_models = nullptr;
     const luminumbra::game::RaceBodies* m_races = nullptr;
     std::string m_race;
-    const CharacterFigure* m_figure = nullptr;
+    std::shared_ptr<const CharacterFigure> m_figure;
     entt::registry m_scene;
     entt::entity m_entity = entt::null;
     App::FigurePlay m_play;

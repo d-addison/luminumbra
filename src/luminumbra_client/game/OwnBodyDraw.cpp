@@ -101,7 +101,7 @@ void OwnBody::Show(entt::registry& scene,
     player.skeleton = &figure->skeleton();
     m_skeleton = player.skeleton;
     player.pose = m_pose;
-    player.palette = m_palette;
+    player.palette = frame->palette;
     scene.get<Components::TransformComponent>(m_entity).position = glm::vec3(frame->model[3]);
     pipeline.select_body_view(m_entity, frame, Rendering::BodyPass::Local);
 }
@@ -115,7 +115,7 @@ void OwnBody::Present(entt::registry& scene,
                       bool wall_ahead,
                       CharacterRole role,
                       const App::FigureAction* action) {
-    const auto* figure = models.Find(race, role);
+    auto figure = models.Acquire(race, role);
     const auto& view = player.View();
     if (!figure || !view) {
         Hide(scene, pipeline);
@@ -123,7 +123,8 @@ void OwnBody::Present(entt::registry& scene,
     }
     auto motion = MotionOf(player.State(), player.Profile(), wall_ahead);
     motion.action = action;
-    Show(scene, pipeline, figure, view, motion, seconds);
+    Show(scene, pipeline, figure.get(), view, motion, seconds);
+    m_presented = std::move(figure);
 }
 
 void OwnBody::Hide(entt::registry& scene, Rendering::RenderPipeline& pipeline) {
@@ -136,6 +137,7 @@ void OwnBody::Hide(entt::registry& scene, Rendering::RenderPipeline& pipeline) {
         scene.destroy(m_entity);
     m_entity = entt::null;
     m_skeleton = nullptr;
+    m_presented.reset();
 }
 
 } // namespace Luminumbra::Client

@@ -16,7 +16,6 @@ the head against the mesh, and whether the textures look right.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import math
 import re
@@ -66,7 +65,7 @@ class Report:
 
 
 def sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    return action_set.digest(path)
 
 
 def inside(base: Path, name: str, report: Report, what: str) -> Path | None:
@@ -129,7 +128,7 @@ def check_texture(path: Path, report: Report, what: str, kind: str) -> None:
 def check_kit(manifest_path: Path, report: Report, what: str) -> set[str]:
     """Verifies one body kit and returns the names of its clips."""
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest = action_set.read(manifest_path, 1 << 20)
     except (OSError, ValueError) as error:
         report.error(f"{what}: {manifest_path.name} cannot be read: {error}")
         return set()
@@ -204,7 +203,7 @@ def check_clip_speeds(speeds: object, report: Report) -> dict:
 def check_character(root: Path, races: Path | None, report: Report) -> None:
     pack_file = root / "character.json"
     try:
-        pack = json.loads(pack_file.read_text(encoding="utf-8"))
+        pack = action_set.read(pack_file, 1 << 20)
     except (OSError, ValueError) as error:
         report.error(f"character.json cannot be read: {error}")
         return

@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -15,7 +16,9 @@
 namespace luminumbra::animation {
 
 inline constexpr size_t kMaxActionMarkers = 32;
-inline constexpr size_t kMaxActionPivots = 3;
+inline constexpr size_t kMaxActionPivots = 32;
+inline constexpr double kMinActionModelScale = 0.1;
+inline constexpr float kMaxActionModelScale = 10;
 
 enum class ActionStyle : uint8_t {
     Realistic,
@@ -31,6 +34,7 @@ enum class ActionEvent : uint8_t {
 struct ActionMarker {
     uint32_t frame = 0;
     ActionEvent kind = ActionEvent::Hit;
+    std::string name{};
     friend bool operator==(const ActionMarker&, const ActionMarker&) = default;
 };
 
@@ -38,7 +42,7 @@ struct ActionSocket {
     std::string id;
     size_t joint = 0;
     BodyVec3 offset{};
-    BodyQuat rotation{};
+    BodyQuat rotation{0, 0, 0, 1};
     friend bool operator==(const ActionSocket&, const ActionSocket&) = default;
 };
 
@@ -47,8 +51,16 @@ struct ActionPivot {
     int parent = -1; // earlier pivot, or item space
     BodyVec3 point{};
     BodyVec3 axis{};
-    std::vector<std::array<float, 2>> keys; // frame, degrees
+    bool translate = false;
+    std::vector<std::array<float, 2>> keys; // frame, degrees or metres
+    [[nodiscard]] float Sample(float frame) const;
     friend bool operator==(const ActionPivot&, const ActionPivot&) = default;
+};
+
+struct ActionTip {
+    BodyVec3 point{}; // metres relative to the grip, before articulation
+    int pivot = -1;
+    friend bool operator==(const ActionTip&, const ActionTip&) = default;
 };
 
 struct ActionClip {
@@ -65,6 +77,7 @@ struct ActionClip {
     size_t root = 0;
     ActionSocket grip;
     ActionSocket contact;
+    std::optional<ActionTip> tip;
     std::vector<ActionMarker> markers;
     std::vector<ActionPivot> pivots;
     std::vector<std::array<float, 4>> camera; // frame, pitch, yaw, roll in degrees
@@ -79,6 +92,10 @@ struct ActionClip {
         return static_cast<float>(frame - first) / static_cast<float>(last - first);
     }
 };
+
+// Keep root displacement and weighted overrides identical in playback and admission.
+bool ApplyActionLayer(
+    const ActionClip& row, const Pose& base, Pose& sample, Pose& out, Pose* scratch = nullptr);
 
 struct ActionSet {
     std::string manifestSha256;

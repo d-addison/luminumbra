@@ -141,7 +141,9 @@ bool ParseCharacterPack(std::string_view text,
         parsed.race = root["race"].get<std::string>();
     if (root.contains("scale")) {
         const auto& scale = root["scale"];
-        if (!scale.is_number() || scale.get<double>() < 0.1 || scale.get<double>() > 10.0)
+        if (!scale.is_number() ||
+            scale.get<double>() < luminumbra::animation::kMinActionModelScale ||
+            scale.get<double>() > luminumbra::animation::kMaxActionModelScale)
             errors.push_back("scale must be between 0.1 and 10");
         else
             parsed.scale = scale.get<float>();

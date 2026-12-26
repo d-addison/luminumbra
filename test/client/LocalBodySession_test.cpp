@@ -901,8 +901,12 @@ public:
     float scale() const override {
         return m_scale;
     }
+    bool SupportsActions() const override {
+        return true;
+    }
     void Prepare(client::App::FigurePlay& play,
                  luminumbra::animation::Pose&) const override {
+        ++preparations;
         play.actions = std::make_unique<client::App::ActionPlayback>();
     }
     void Pose(const client::App::FigureMotion& motion,
@@ -912,11 +916,20 @@ public:
         last = motion;
         ++play.clip;
         if (play.actions && motion.action) {
+            const auto sequence = motion.action->current.sequence;
+            if (sequence != play.cursor.sequence) {
+                play.cursor.sequence = sequence;
+                play.cursor.delivered = motion.action->progress >= 0.5f ? 1u : 0u;
+            }
+            const bool crossed = !play.cursor.delivered && motion.action->progress >= 0.5f;
+            play.actions->output.count = crossed ? 1u : 0u;
+            play.cursor.delivered += play.actions->output.count;
             play.actions->output.frame = motion.action->progress;
         }
         out = luminumbra::animation::MakeBindPose(m_skeleton);
         out.joints[0].translation[0] = motion.speed;
     }
+    mutable std::size_t preparations = 0;
     mutable client::App::FigureMotion last;
 
 private:
@@ -951,6 +964,7 @@ TEST(PlayerStandInsTest, BudgetsVisitorActionsAndKeepsEachBodySeparate) {
         ASSERT_TRUE(roster.Add(body::BodyEntry(state, {})));
     }
     client::App::FigureAction input;
+    input.current = {"tool", "chop", 1};
     std::size_t requests = 0;
     players.UseActions([&](const body::BodyKey& key) {
         ++requests;
@@ -959,6 +973,7 @@ TEST(PlayerStandInsTest, BudgetsVisitorActionsAndKeepsEachBodySeparate) {
     });
     players.Update(scene, roster, kPlayer, 0.01f, 1.0f / 30);
     EXPECT_EQ(requests, budget - 1);
+    EXPECT_EQ(model.preparations, budget - 1);
     EXPECT_EQ(players.size(), budget);
     EXPECT_EQ(players.Action(kPlayer), nullptr);
     const body::BodyKey waiting{body::BodyKind::Avatar, budget + 1, 1};
@@ -972,6 +987,49 @@ TEST(PlayerStandInsTest, BudgetsVisitorActionsAndKeepsEachBodySeparate) {
     players.Update(scene, roster, kPlayer, 0.01f, 1.0f / 30);
     ASSERT_NE(players.Action(waiting), nullptr);
     EXPECT_FLOAT_EQ(players.Action(waiting)->frame, static_cast<float>(waiting.id) / 20);
+}
+
+TEST(PlayerStandInsTest, IdleInputsLeaveSlotsFreeAndRedressingPreservesDelivery) {
+    entt::registry scene;
+    body::BodyRegistry roster;
+    RecordingFigure first("first.lmesh", 7, 1.0f);
+    RecordingFigure second("second.lmesh", 8, 1.0f);
+    OneFigure source;
+    source.figure = &first;
+    client::App::PlayerStandIns players;
+    players.UseFigures(&source);
+    constexpr auto budget = client::App::kActionBodyBudget;
+    for (std::uint64_t i = 2; i <= budget + 1; ++i) {
+        body::BodyState state;
+        state.key = {body::BodyKind::Avatar, i, 1};
+        ASSERT_TRUE(roster.Add(body::BodyEntry(state, {})));
+    }
+    const body::BodyKey active{body::BodyKind::Avatar, budget + 1, 1};
+    client::App::FigureAction idle;
+    client::App::FigureAction swing;
+    swing.current = {"tool", "chop", 5};
+    players.UseActions([&](const body::BodyKey& key) { return key == active ? &swing : &idle; });
+    players.Update(scene, roster, kPlayer, 0.01f, 1.0f / 30);
+    EXPECT_EQ(first.preparations, 1u);
+    EXPECT_EQ(players.Action({body::BodyKind::Avatar, 2, 1}), nullptr);
+    ASSERT_NE(players.Action(active), nullptr);
+    EXPECT_EQ(players.Action(active)->count, 0u);
+    swing.progress = 0.6f;
+    players.Update(scene, roster, kPlayer, 0.01f, 1.0f / 30);
+    EXPECT_EQ(players.Action(active)->count, 1u);
+    source.figure = &second;
+    swing.progress = 0.61f;
+    players.Update(scene, roster, kPlayer, 0.01f, 1.0f / 30);
+    EXPECT_EQ(second.preparations, 1u);
+    ASSERT_NE(players.Action(active), nullptr);
+    EXPECT_EQ(players.Action(active)->count, 0u);
+    EXPECT_FLOAT_EQ(players.Action(active)->frame, 0.61f);
+    source.figure = &first;
+    swing.progress = 0.1f;
+    players.Update(scene, roster, kPlayer, 0.01f, 1.0f / 30);
+    swing.progress = 0.6f;
+    players.Update(scene, roster, kPlayer, 0.01f, 1.0f / 30);
+    EXPECT_EQ(players.Action(active)->count, 0u);
 }
 
 // Red: an installed model never replaces the boxes, replaces them for everybody, or is told

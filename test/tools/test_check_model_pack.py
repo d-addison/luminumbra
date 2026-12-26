@@ -151,6 +151,41 @@ class CheckModelPack(unittest.TestCase):
                 publish(dict(actions, entries=[dict(entries[0], **change), *entries[1:]]))
                 self.expect_error(message, "character", self.dir)
 
+        named = [{"frame": 31, "kind": "hit", "name": name} for name in ("blade", "haft")]
+        button = dict(id="button", motion="translate", axis=[0, 0, 1], point_m=[0, 0, 0],
+                      parent=None, keys=[[0, 0], [31, 0.01]])
+        rows = [dict(row, markers=named, pivots=[button],
+                     tip={"point_m": [0, 0, 1], "pivot": "button"}) for row in entries]
+        extended = dict(actions, schema="luminumbra.actions.v2", entries=rows)
+        publish(extended)
+        code, output = run("character", self.dir)
+        self.assertEqual(code, 0, output)
+        for change, message in [
+            ({"markers": [named[0], named[0]]}, "duplicate marker"),
+            ({"pivots": [dict(button, motion="stretch")]}, "pivot motion"),
+            ({"tip": {"point_m": [0, 0, 1], "pivot": "missing"}}, "item tip"),
+        ]:
+            with self.subTest(change=change):
+                publish(dict(extended, entries=[dict(rows[0], **change), *rows[1:]]))
+                self.expect_error(message, "character", self.dir)
+
+        # Pin every malformed clip, manifest and action set so only decoding can reject it.
+        for data, message in [
+            (clip[:16], "truncated action clip"),
+            (clip[:-1], "truncated action clip"),
+            (clip + b"x", "action clip tail"),
+            (clip[:32] + struct.pack("<I", 7) + clip[36:], "action track"),
+            (clip[:36] + struct.pack("<f", 1.5) + clip[40:], "key time"),
+            (clip[:-4] + struct.pack("<f", float("nan")), "key value"),
+            (clip[:8] + struct.pack("<I", 2) + clip[12:] + clip[16:], "action track"),
+        ]:
+            with self.subTest(message=message, size=len(data)):
+                manifest["clips"][-1] = put(self.dir, "tall.chop.lanim", data)
+                manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+                digest = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+                publish(dict(actions, manifest_sha256=digest))
+                self.expect_error(message, "character", self.dir)
+
     def test_a_complete_character_pack_passes_and_names_what_is_missing(self) -> None:
         character(self.dir)
         races = ROOT / "data/common/game/races.json"

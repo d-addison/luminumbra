@@ -168,7 +168,7 @@ BodyMask Mask(const Json& spec,
     return result;
 }
 
-void ReadCurves(const Json& value, ActionClip& row) {
+void ReadCurves(const Json& value, ActionClip& row, bool extended) {
     row.camera = Curve<4>(value.at("camera"), row);
     for (const auto& key : row.camera) {
         Require(std::abs(key[1]) <= 2 && std::abs(key[2]) <= 2 && std::abs(key[3]) <= 1.5f,
@@ -180,10 +180,18 @@ void ReadCurves(const Json& value, ActionClip& row) {
     row.damping = response[1];
     row.limitMetres = response[2];
     const auto& pivots = value.at("pivots");
-    Require(pivots.is_array() && pivots.size() <= kMaxActionPivots, "invalid pivot count");
+    Require(pivots.is_array() && pivots.size() <= (extended ? kMaxActionPivots : 3),
+            "invalid pivot count");
     for (const auto& entry : pivots) {
-        Fields(entry, {"id", "parent", "point_m", "axis", "keys"});
         ActionPivot pivot;
+        if (extended && entry.contains("motion")) {
+            Fields(entry, {"id", "parent", "point_m", "axis", "keys", "motion"});
+            const auto motion = Id(entry.at("motion"));
+            Require(motion == "rotate" || motion == "translate", "invalid pivot motion");
+            pivot.translate = motion == "translate";
+        } else {
+            Fields(entry, {"id", "parent", "point_m", "axis", "keys"});
+        }
         pivot.id = Id(entry.at("id"));
         Require(std::ranges::find(row.pivots, pivot.id, &ActionPivot::id) == row.pivots.end(),
                 "duplicate pivot id");
@@ -201,20 +209,37 @@ void ReadCurves(const Json& value, ActionClip& row) {
         pivot.keys = Curve<2>(entry.at("keys"), row);
         row.pivots.push_back(std::move(pivot));
     }
+    if (extended) {
+        const auto& tip = value.at("tip");
+        Fields(tip, {"point_m", "pivot"});
+        row.tip.emplace();
+        row.tip->point = Vector<3>(tip.at("point_m"));
+        if (!tip.at("pivot").is_null()) {
+            const auto pivot = std::ranges::find(row.pivots, Id(tip.at("pivot")), &ActionPivot::id);
+            Require(pivot != row.pivots.end(), "missing tip pivot");
+            row.tip->pivot = static_cast<int>(pivot - row.pivots.begin());
+        }
+    }
 }
 
-void ReadMarkers(const Json& markers, ActionClip& row) {
+void ReadMarkers(const Json& markers, ActionClip& row, bool extended) {
     Require(markers.is_array() && markers.size() <= kMaxActionMarkers, "invalid marker count");
     constexpr auto names = std::to_array<std::string_view>({"hit", "link", "sound", "flame"});
     for (const auto& value : markers) {
-        Fields(value, {"frame", "kind"});
+        std::string name;
+        if (extended && value.contains("name")) {
+            Fields(value, {"frame", "kind", "name"});
+            name = Id(value.at("name"));
+        } else {
+            Fields(value, {"frame", "kind"});
+        }
         const auto frame = Number(value.at("frame"), row.last);
         const auto kind = Id(value.at("kind"));
         const auto it = std::ranges::find(names, std::string_view(kind));
         Require(it != names.end() && frame >= row.first &&
                     (row.markers.empty() || frame >= row.markers.back().frame),
                 "unknown, unordered or out-of-range action marker");
-        const ActionMarker marker{frame, static_cast<ActionEvent>(it - names.begin())};
+        const ActionMarker marker{frame, static_cast<ActionEvent>(it - names.begin()), name};
         Require(std::ranges::find(row.markers, marker) == row.markers.end(), "duplicate marker");
         row.markers.push_back(marker);
     }
@@ -229,13 +254,8 @@ Pose ContactPose(const ActionClip& row, const Skeleton& skeleton, uint32_t frame
     const auto base = MakeBindPose(skeleton);
     auto target =
         SamplePose(skeleton, *row.clip, static_cast<float>(frame) / static_cast<float>(row.rate));
-    if (row.full) {
-        std::copy_n(base.joints[row.root].translation, 3, target.joints[row.root].translation);
-    }
-    const auto layers = std::to_array<BodyPoseLayer>(
-        {{BodyLayerKind::Override, &target, nullptr, &row.mask, 1.0f}});
     Pose result;
-    Require(EvaluateBodyLayers(base, layers, result), "invalid action contact pose");
+    Require(ApplyActionLayer(row, base, target, result), "invalid action contact pose");
     return result;
 }
 
@@ -268,8 +288,8 @@ void CheckVariants(const ActionSet& set, const Skeleton& skeleton) {
                 "missing action variant");
         Require(upper->first == row.first && upper->last == row.last && upper->rate == row.rate &&
                     upper->markers == row.markers && upper->grip == row.grip &&
-                    upper->contact == row.contact && upper->pivots == row.pivots &&
-                    twin->mask.weights == row.mask.weights,
+                    upper->contact == row.contact && upper->tip == row.tip &&
+                    upper->pivots == row.pivots && twin->mask.weights == row.mask.weights,
                 "action timing, masks or contact geometry disagree");
         if (row.style == ActionStyle::Animated) {
             CheckContacts(*twin, row, skeleton);
@@ -278,6 +298,35 @@ void CheckVariants(const ActionSet& set, const Skeleton& skeleton) {
 }
 
 } // namespace
+
+float ActionPivot::Sample(float frame) const {
+    if (keys.empty()) {
+        return 0;
+    }
+    const auto next = std::ranges::lower_bound(keys, frame, {}, [](const auto& k) { return k[0]; });
+    if (next == keys.begin()) {
+        return keys.front()[1];
+    }
+    if (next == keys.end()) {
+        return keys.back()[1];
+    }
+    const auto& a = *(next - 1);
+    const auto& b = *next;
+    return std::lerp(a[1], b[1], (frame - a[0]) / (b[0] - a[0]));
+}
+
+bool ApplyActionLayer(
+    const ActionClip& row, const Pose& base, Pose& sample, Pose& out, Pose* scratch) {
+    if (row.root >= base.joints.size() || base.joints.size() != sample.joints.size()) {
+        return false;
+    }
+    if (row.full) {
+        std::copy_n(base.joints[row.root].translation, 3, sample.joints[row.root].translation);
+    }
+    const auto layers = std::to_array<BodyPoseLayer>(
+        {{BodyLayerKind::Override, &sample, nullptr, &row.mask, 1.0f}});
+    return EvaluateBodyLayers(base, layers, out, nullptr, nullptr, scratch);
+}
 
 const ActionClip* ActionSet::Find(std::string_view item,
                                   std::string_view action,
@@ -301,7 +350,8 @@ ActionSet ReadActionSet(std::string_view text,
         Require(doc.at("manifest_sha256").get<std::string>() == manifestSha256,
                 "stale action generation");
     }
-    Require(doc.at("schema") == "luminumbra.actions.v1", "unknown action schema");
+    const bool extended = doc.at("schema") == "luminumbra.actions.v2";
+    Require(extended || doc.at("schema") == "luminumbra.actions.v1", "unknown action schema");
     const auto& entries = doc.at("entries");
     Require(entries.is_array() && !entries.empty() && entries.size() <= 256,
             "invalid action entry count");
@@ -314,22 +364,25 @@ ActionSet ReadActionSet(std::string_view text,
     result.manifestSha256 = manifestSha256;
     std::map<std::string, std::shared_ptr<AnimationClip>> loaded;
     for (const auto& value : entries) {
-        Fields(value,
-               {"item",
-                "action",
-                "style",
-                "variant",
-                "clip",
-                "rate",
-                "first",
-                "last",
-                "mask",
-                "grip",
-                "contact",
-                "pivots",
-                "camera",
-                "response",
-                "markers"});
+        constexpr auto fields = std::to_array<std::string_view>({"item",
+                                                                 "action",
+                                                                 "style",
+                                                                 "variant",
+                                                                 "clip",
+                                                                 "rate",
+                                                                 "first",
+                                                                 "last",
+                                                                 "mask",
+                                                                 "grip",
+                                                                 "contact",
+                                                                 "pivots",
+                                                                 "camera",
+                                                                 "response",
+                                                                 "markers"});
+        Require(value.is_object() && value.size() == fields.size() + (extended ? 1u : 0u) &&
+                    (!extended || value.contains("tip")) &&
+                    std::ranges::all_of(fields, [&](auto field) { return value.contains(field); }),
+                "unexpected or missing action fields");
         ActionClip row;
         row.item = Id(value.at("item"));
         row.action = Id(value.at("action"));
@@ -366,8 +419,8 @@ ActionSet ReadActionSet(std::string_view text,
         row.grip = Socket(value.at("grip"), *rig.geometry, roles, true);
         row.contact = Socket(value.at("contact"), *rig.geometry, roles, false);
         row.mask = Mask(value.at("mask"), row, *rig.geometry, roles, skeleton);
-        ReadMarkers(value.at("markers"), row);
-        ReadCurves(value, row);
+        ReadMarkers(value.at("markers"), row, extended);
+        ReadCurves(value, row, extended);
         result.clips.push_back(std::move(row));
     }
     std::ranges::sort(result.clips, {}, Key);

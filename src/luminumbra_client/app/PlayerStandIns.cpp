@@ -173,7 +173,7 @@ void PlayerStandIns::Update(entt::registry& scene,
         auto found = std::find_if(m_players.begin(), m_players.end(), [&](const Player& player) {
             return player.key == state.key;
         });
-        const PlayerFigure* figure = m_figures ? m_figures->FigureFor(state.key) : nullptr;
+        const auto figure = m_figures ? m_figures->AcquireFigure(state.key) : nullptr;
         if (found == m_players.end()) {
             if (!figure && m_mesh.empty())
                 continue;
@@ -201,21 +201,28 @@ void PlayerStandIns::Update(entt::registry& scene,
         }
         found->seen = true;
         const FigureAction* action = nullptr;
-        if (auto& playback = found->play.actions) {
-            found->play.actionSlot = remaining > 0;
-            if (remaining && m_actions) {
-                action = m_actions(state.key);
-            }
-            // A fading action still consumes a slot. On eviction discard the old
-            // pose but retain the sequence cursor so a return cannot replay hits.
-            if (!remaining) {
-                playback->history = false;
-                playback->duration = 0;
-                playback->output.clip = nullptr;
-                playback->queued = nullptr;
-            } else if (action || playback->output.clip || playback->duration > 0) {
+        auto& play = found->play;
+        play.actionSlot = false;
+        if (figure && figure->SupportsActions() && remaining) {
+            action = m_actions ? m_actions(state.key) : nullptr;
+            const bool active = action && action->current.sequence && !found->now.flat &&
+                                std::isfinite(action->progress) &&
+                                (action->stop == ActionStop::None ||
+                                 (action->stop == ActionStop::Cancel && action->committed));
+            const bool fading =
+                play.actions && (play.actions->output.clip || play.actions->duration > 0);
+            if (active || fading) {
                 --remaining;
+                play.actionSlot = true;
+                if (!play.actions) {
+                    auto& model = scene.get<anim::AnimationPlayerComponent>(found->entity);
+                    figure->Prepare(play, model.pose);
+                }
             }
+        }
+        if (!play.actionSlot) {
+            play.actions.reset();
+            action = nullptr;
         }
         Draw(scene, *found, std::max(0.0f, seconds), tick_seconds, action);
     }
@@ -228,17 +235,14 @@ void PlayerStandIns::Update(entt::registry& scene,
 
 void PlayerStandIns::Dress(entt::registry& scene,
                            Player& player,
-                           const PlayerFigure* figure) const {
+                           const std::shared_ptr<const PlayerFigure>& figure) const {
     auto& mesh = scene.get<Components::SkinnedMeshComponent>(player.entity);
     mesh.meshPath = figure ? figure->mesh() : m_mesh;
     mesh.textureSet = figure ? figure->textureSet() : 0;
     scene.get<anim::AnimationPlayerComponent>(player.entity).skeleton =
         figure ? &figure->skeleton() : &m_skeleton;
     player.figure = figure;
-    player.play = {};
-    if (figure) {
-        figure->Prepare(player.play, scene.get<anim::AnimationPlayerComponent>(player.entity).pose);
-    }
+    player.play.ResetModel();
 }
 
 void PlayerStandIns::Draw(entt::registry& scene,
@@ -255,7 +259,7 @@ void PlayerStandIns::Draw(entt::registry& scene,
     auto& transform = scene.get<Components::TransformComponent>(player.entity);
     transform.position = player.before.feet + step * share;
     transform.rotation = glm::slerp(player.before.turn, now.turn, share);
-    const PlayerFigure* const figure = player.figure;
+    const PlayerFigure* const figure = player.figure.get();
     transform.scale =
         figure ? glm::vec3(figure->scale()) : glm::vec3(1.0f, now.crouched ? 0.72f : 1.0f, 1.0f);
     // A model lies down in its own clips; the box figure is laid on its front.

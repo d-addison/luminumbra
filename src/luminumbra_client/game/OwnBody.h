@@ -17,7 +17,6 @@
 #include <memory>
 #include <optional>
 #include <string_view>
-#include <vector>
 
 namespace Luminumbra::Client::App {
 class LocalBodySession;
@@ -106,9 +105,9 @@ private:
     entt::entity m_entity = entt::null;
     const luminumbra::animation::Skeleton* m_skeleton = nullptr;
     const CharacterFigure* m_figure = nullptr;
+    std::shared_ptr<const CharacterFigure> m_presented;
     App::FigurePlay m_play;
     luminumbra::animation::Pose m_pose;
-    std::vector<float> m_palette;
     std::optional<glm::dvec3> m_hand;
 };
 

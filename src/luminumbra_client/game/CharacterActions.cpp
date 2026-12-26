@@ -13,6 +13,8 @@ namespace Luminumbra::Client {
 namespace {
 
 namespace anim = luminumbra::animation;
+using App::ActionCursor;
+using App::ActionCurves;
 using App::ActionPlayback;
 using App::ActionStop;
 using App::FigureAction;
@@ -53,7 +55,7 @@ bool Scheduled(const FigureAction& input, const anim::ActionClip& clip) {
 }
 
 // A retimed release still reaches the authored pose on its caller's hit frame.
-float ScheduledFrame(const ActionPlayback& state, const anim::ActionClip& clip) {
+float ScheduledFrame(const ActionCursor& state, const anim::ActionClip& clip) {
     if (clip.markers.empty()) {
         return clip.Frame(state.progress);
     }
@@ -73,65 +75,122 @@ float ScheduledFrame(const ActionPlayback& state, const anim::ActionClip& clip) 
     return std::lerp(frame, static_cast<float>(clip.last), (state.progress - start) / (1 - start));
 }
 
-void Deliver(ActionPlayback& state, const anim::ActionClip& clip, float progress) {
-    // A monotone cursor survives corrections, style-equivalent variants and delayed pictures.
-    while (state.delivered < clip.markers.size() && state.times[state.delivered] <= progress) {
-        state.output.events[state.output.count++] = {state.sequence,
-                                                     clip.markers[state.delivered++]};
+// Stop at the first crossed contact, including every event on that frame. A later
+// contact (even on a linked action) gets its own picture. These are visual cues only.
+bool Deliver(ActionCursor& cursor,
+             const anim::ActionClip& clip,
+             float progress,
+             App::ActionFrame& output) {
+    bool contact = false;
+    while (cursor.delivered < clip.markers.size() && cursor.times[cursor.delivered] <= progress) {
+        const auto& marker = clip.markers[cursor.delivered];
+        if (contact && static_cast<float>(marker.frame) != output.frame) {
+            cursor.closing = progress;
+            break;
+        }
+        if (marker.kind == anim::ActionEvent::Hit) {
+            contact = true;
+            output.frame = static_cast<float>(marker.frame);
+        }
+        auto& event = output.events[output.count++];
+        event.sequence = cursor.sequence;
+        event.marker = marker;
+        ++cursor.delivered;
     }
+    return contact;
 }
 
-const anim::ActionClip* Select(const anim::ActionSet& set,
-                               anim::ActionStyle style,
+const anim::ActionClip* Select(anim::ActionStyle style,
                                const App::FigureMotion& motion,
-                               ActionPlayback& state) {
+                               ActionPlayback& state,
+                               ActionCursor& cursor,
+                               bool& contact) {
+    const auto& set = *state.generation;
     const auto* input = motion.action;
-    const auto* old = state.output.clip;
-    state.output.count = 0;
-    state.output.inHand = input ? input->inHand : motion.holding;
+    auto& output = state.output;
+    output.count = 0;
+    output.inHand = input ? input->inHand : motion.holding;
     if (!input || !std::isfinite(input->progress) || motion.lying ||
         (input->stop != ActionStop::None &&
          !(input->stop == ActionStop::Cancel && input->committed))) {
         if (input && input->stop == ActionStop::CustodyLost) {
-            state.output.inHand = false;
+            output.inHand = false;
         }
-        state.queued = nullptr;
+        cursor.current.reset();
+        cursor.queued.reset();
+        cursor.closing = -1;
         return nullptr;
     }
     const auto& id = input->current;
-    if (old && (id.sequence > state.sequence || !id.sequence) && input->previousProgress >= 0) {
-        Deliver(state, *old, input->previousProgress);
+    const bool full = CanPlantAction(motion.speed, motion.lying, input->allowFull);
+    if (cursor.current && (id.sequence > cursor.sequence || !id.sequence)) {
+        cursor.closing = std::max(cursor.closing, input->previousProgress);
+        if (cursor.closing >= 0) {
+            const auto& old = *cursor.current;
+            const auto* outgoing = set.Find(old.item, old.action, style, old.full && full);
+            if (outgoing && outgoing->markers == old.markers &&
+                Deliver(cursor, *outgoing, cursor.closing, output)) {
+                contact = true;
+                return outgoing;
+            }
+            cursor.closing = -1;
+        }
     }
-    if (!id.sequence || id.sequence < state.sequence) {
-        state.queued = nullptr;
+    if (!id.sequence || id.sequence < cursor.sequence) {
+        cursor.queued.reset();
+        if (!id.sequence) {
+            cursor.current.reset();
+        }
         return nullptr;
     }
-    const bool full = CanPlantAction(motion.speed, motion.lying, input->allowFull);
-    const auto* queued = state.queuedSequence == id.sequence ? state.queued : nullptr;
-    const auto* known = id.sequence == state.sequence ? old : queued;
+    const auto* queued = cursor.queuedSequence == id.sequence ? cursor.queued.get() : nullptr;
+    const auto* known = id.sequence == cursor.sequence ? cursor.current.get() : queued;
     const auto* clip = known && id.item.empty() && id.action.empty()
                            ? set.Find(known->item, known->action, style, full)
                            : set.Find(id.item, id.action, style, full);
     if (!clip || (known && (known->item != clip->item || known->action != clip->action))) {
-        state.queued = nullptr;
+        cursor.queued.reset();
         return nullptr;
     }
-    if (id.sequence != state.sequence) {
-        state.sequence = id.sequence;
-        state.delivered = 0;
-        state.queued = nullptr;
+    const bool joining = cursor.sequence == 0;
+    const bool remap =
+        id.sequence == cursor.sequence && known && known != clip && known->markers != clip->markers;
+    if (id.sequence != cursor.sequence) {
+        cursor.sequence = id.sequence;
+        cursor.furthest = 0;
+        cursor.delivered = 0;
+        cursor.queued.reset();
+        cursor.closing = -1;
     }
-    if (!state.queued && input->accepted.sequence > state.sequence) {
-        state.queued = set.Find(input->accepted.item, input->accepted.action, style, false);
-        state.queuedSequence = input->accepted.sequence;
+    if (cursor.current.get() != clip) {
+        cursor.current = {state.generation, clip};
+    }
+    if (!cursor.queued && input->accepted.sequence > cursor.sequence) {
+        const auto& next = input->accepted;
+        if (const auto* accepted = set.Find(next.item, next.action, style, false)) {
+            cursor.queued = {state.generation, accepted};
+            cursor.queuedSequence = next.sequence;
+        }
     }
     const bool scheduled = Scheduled(*input, *clip);
     for (std::size_t i = 0; i < clip->markers.size(); ++i) {
-        state.times[i] = scheduled ? input->eventTimes[i] : clip->Progress(clip->markers[i].frame);
+        cursor.times[i] = scheduled ? input->eventTimes[i] : clip->Progress(clip->markers[i].frame);
     }
-    state.progress = std::clamp(input->progress, 0.0f, 1.0f);
-    state.output.frame = ScheduledFrame(state, *clip);
-    Deliver(state, *clip, state.progress);
+    cursor.progress = std::clamp(input->progress, 0.0f, 1.0f);
+    output.frame = ScheduledFrame(cursor, *clip);
+    if ((joining && cursor.progress > 0) || remap) {
+        const float history = joining ? cursor.progress : cursor.furthest;
+        cursor.delivered = 0;
+        cursor.closing = -1;
+        while (cursor.delivered < clip->markers.size() &&
+               cursor.times[cursor.delivered] <= history) {
+            ++cursor.delivered;
+        }
+    }
+    cursor.furthest = std::max(cursor.furthest, cursor.progress);
+    const float through = std::max(cursor.progress, cursor.closing);
+    cursor.closing = -1;
+    contact = Deliver(cursor, *clip, through, output);
     return clip;
 }
 
@@ -203,7 +262,65 @@ void Carry(const anim::JointPose& origin,
     }
 }
 
+void StoreRotation(anim::JointPose& joint, const glm::quat& q) {
+    joint.rotation[0] = q.x;
+    joint.rotation[1] = q.y;
+    joint.rotation[2] = q.z;
+    joint.rotation[3] = q.w;
+}
+
+glm::vec3 Vector(const float* v) {
+    return {v[0], v[1], v[2]};
+}
+
+anim::JointPose Compose(const anim::JointPose& parent, const anim::JointPose& local) {
+    anim::JointPose result;
+    const auto turn = Rotation(parent);
+    const auto position =
+        Vector(parent.translation) + turn * (Vector(parent.scale) * Vector(local.translation));
+    StoreRotation(result, turn * Rotation(local));
+    for (int c = 0; c < 3; ++c) {
+        result.translation[c] = position[c];
+        result.scale[c] = parent.scale[c] * local.scale[c];
+    }
+    return result;
+}
+
+void ToModel(const anim::Skeleton& skeleton, const anim::Pose& local, anim::Pose& model) {
+    for (std::size_t j = 0; j < local.joints.size(); ++j) {
+        const auto parent = static_cast<std::size_t>(skeleton.joints[j].parentIndex);
+        model.joints[j] =
+            parent < j ? Compose(model.joints[parent], local.joints[j]) : local.joints[j];
+    }
+}
+
+void ToLocal(const anim::JointPose& parent, const anim::JointPose& model, anim::JointPose& out) {
+    const auto inverse = glm::conjugate(Rotation(parent));
+    const auto delta = inverse * (Vector(model.translation) - Vector(parent.translation));
+    StoreRotation(out, inverse * Rotation(model));
+    for (int c = 0; c < 3; ++c) {
+        if (std::abs(parent.scale[c]) > 1e-8f) {
+            out.translation[c] = delta[c] / parent.scale[c];
+            out.scale[c] = model.scale[c] / parent.scale[c];
+        }
+    }
+}
+
+template<typename F>
+void MapCurves(ActionCurves& out, const ActionCurves& a, const ActionCurves& b, F apply) {
+    const auto map = [&](auto member) {
+        for (std::size_t i = 0; i < (out.*member).size(); ++i) {
+            (out.*member)[i] = apply((out.*member)[i], (a.*member)[i], (b.*member)[i]);
+        }
+    };
+    map(&ActionCurves::camera);
+    map(&ActionCurves::pivotDegrees);
+    map(&ActionCurves::pivotMetres);
+}
+
 void Transition(ActionPlayback& state,
+                const ActionCursor& cursor,
+                const anim::Skeleton& skeleton,
                 const anim::ActionClip* old,
                 const anim::ActionClip* outgoingUpper,
                 bool changed,
@@ -214,13 +331,20 @@ void Transition(ActionPlayback& state,
     if (changed && state.history) {
         state.elapsed = 0;
         state.duration = 0.08f;
+        state.originCurves = state.lastCurves;
+        MapCurves(state.curveVelocity,
+                  state.previousCurves,
+                  state.lastCurves,
+                  [&](float, float before, float last) {
+                      return state.lastStep > 0 ? (last - before) / state.lastStep : 0.0f;
+                  });
+        ToModel(skeleton, state.previous, state.sample);
+        ToModel(skeleton, state.last, state.origin);
         for (std::size_t j = 0; j < out.joints.size(); ++j) {
             const bool incoming = clip && clip->mask.weights[j] > 0;
             const bool upper =
                 (outgoingUpper && outgoingUpper->mask.weights[j] > 0) || state.fading[j] == 1;
             const bool lower = (old && old->mask.weights[j] > 0) || state.fading[j] == 2;
-            // Once walking, the new gait owns every support immediately. Keep
-            // track of the lower joints in case movement begins during a cancel.
             if (upper || (incoming && !clip->full)) {
                 state.fading[j] = 1;
             } else if (incoming || (lower && planted && !clip)) {
@@ -230,18 +354,17 @@ void Transition(ActionPlayback& state,
             }
             if (state.fading[j]) {
                 state.arcs[j] = {0, 0, 0, 1};
-                state.origin.joints[j] = state.last.joints[j];
-                Capture(state.previous.joints[j],
-                        state.last.joints[j],
+                Capture(state.sample.joints[j],
+                        state.origin.joints[j],
                         state.lastStep,
                         state.velocity.joints[j]);
             }
         }
         if (clip) {
-            for (std::size_t i = 0; i < clip->markers.size(); ++i) {
+            for (std::size_t i = cursor.delivered; i < clip->markers.size(); ++i) {
                 if (clip->markers[i].kind == anim::ActionEvent::Hit &&
-                    state.times[i] >= state.progress) {
-                    const float remaining = (state.times[i] - state.progress) *
+                    cursor.times[i] > cursor.progress) {
+                    const float remaining = (cursor.times[i] - cursor.progress) *
                                             static_cast<float>(clip->last - clip->first) /
                                             static_cast<float>(clip->rate);
                     state.duration = std::min(state.duration, remaining);
@@ -252,45 +375,82 @@ void Transition(ActionPlayback& state,
     }
     state.elapsed += seconds;
     if (state.elapsed < state.duration) {
-        // Both ends have zero weight derivative. At the start only the outgoing
-        // velocity survives. At the end only the live target's velocity survives.
         const float u = state.elapsed / state.duration;
         const float weight = u * u * (3 - 2 * u);
+        MapCurves(state.output,
+                  state.originCurves,
+                  state.curveVelocity,
+                  [&](float target, float origin, float velocity) {
+                      return std::lerp(origin + velocity * state.elapsed, target, weight);
+                  });
+        // Blend the displayed frames before removing the new parent's transform. The
+        // pelvis may already belong entirely to gait on the first picture of this fade.
+        ToModel(skeleton, out, state.sample);
+        auto& model = state.sample.joints;
+        const auto root = state.generation->clips.front().root;
         for (std::size_t j = 0; j < out.joints.size(); ++j) {
+            const auto parent = static_cast<std::size_t>(skeleton.joints[j].parentIndex);
+            auto& local = out.joints[j];
             if (!planted && state.fading[j] == 2) {
                 state.fading[j] = 0;
-            } else if (state.fading[j]) {
-                Carry(state.origin.joints[j],
-                      state.velocity.joints[j],
-                      state.elapsed,
-                      weight,
-                      state.arcs[j],
-                      out.joints[j]);
+            }
+            if (!state.fading[j]) {
+                if (parent < j) {
+                    model[j] = Compose(model[parent], local);
+                }
+                continue;
+            }
+            const auto translation = std::to_array(local.translation);
+            Carry(state.origin.joints[j],
+                  state.velocity.joints[j],
+                  state.elapsed,
+                  weight,
+                  state.arcs[j],
+                  model[j]);
+            if (parent < j) {
+                ToLocal(model[parent], model[j], local);
+            } else {
+                local = model[j];
+            }
+            // Preserve simulated displacement before converting descendants back to local.
+            if (j == root) {
+                std::ranges::copy(translation, local.translation);
+                model[j] = parent < j ? Compose(model[parent], local) : local;
             }
         }
     } else if (state.duration > 0 || changed) {
         state.duration = 0;
         std::ranges::fill(state.fading, 0);
     }
+    if (!state.duration && !clip) {
+        state.output.curveClip = nullptr;
+    }
     if (!state.history) {
         state.previous = out;
+        state.previousCurves = state.output;
         state.lastStep = 0;
     } else if (seconds > 0) {
         state.previous.joints.swap(state.last.joints);
         state.previous.morphWeights.swap(state.last.morphWeights);
+        state.previousCurves = state.lastCurves;
         state.lastStep = seconds;
     }
     state.last = out;
+    state.lastCurves = state.output;
     state.history = true;
 }
 
 } // namespace
 
 void CharacterFigure::Prepare(App::FigurePlay& play, anim::Pose& out) const {
-    if (!m_actions) {
+    if (play.actions && play.actions->generation != m_actions) {
+        play.ResetModel();
+    }
+    if (!m_actions || !play.actionSlot || play.actions) {
         return;
     }
     play.actions = std::make_unique<ActionPlayback>();
+    play.actions->generation = m_actions;
     auto& state = *play.actions;
     const auto count = m_skeleton.joints.size();
     for (auto* pose : {&out,
@@ -304,70 +464,68 @@ void CharacterFigure::Prepare(App::FigurePlay& play, anim::Pose& out) const {
     }
     state.fading.resize(count);
     state.arcs.resize(count);
+    std::size_t longest = 0;
+    for (const auto& clip : m_actions->clips) {
+        for (const auto& marker : clip.markers) {
+            longest = std::max(longest, marker.name.size());
+        }
+    }
+    if (longest) {
+        for (auto& event : state.output.events) {
+            event.marker.name.reserve(longest);
+        }
+    }
 }
 
 void CharacterFigure::LayerAction(const App::FigureMotion& motion,
                                   float seconds,
-                                  ActionPlayback& state,
+                                  App::FigurePlay& play,
                                   anim::Pose& out) const {
+    auto& state = *play.actions;
+    auto& cursor = play.cursor;
     const auto* old = state.output.clip;
-    const auto sequence = state.sequence;
-    const auto progress = state.progress;
-    const auto delivered = state.delivered;
-    const auto* clip = Select(*m_actions, m_style, motion, state);
+    const auto sequence = cursor.sequence;
+    const auto progress = cursor.progress;
+    bool contact = false;
+    const auto* clip = Select(m_style, motion, state, cursor, contact);
     auto& output = state.output;
     output.clip = clip;
-    output.pivotDegrees = {};
-    const auto root = m_actions->clips.front().root;
-    const auto displacement = std::to_array(out.joints[root].translation);
-    bool changed = old != clip || state.sequence != sequence || (clip && state.progress < progress);
+    static_cast<ActionCurves&>(output) = {};
+    bool changed =
+        old != clip || cursor.sequence != sequence || (clip && cursor.progress < progress);
     if (clip) {
         anim::SamplePoseInto(
             m_skeleton, *clip->clip, output.frame / static_cast<float>(clip->rate), state.sample);
-        if (clip->full) {
-            // Preserve simulation displacement, including a rotated armature basis.
-            std::copy_n(
-                out.joints[clip->root].translation, 3, state.sample.joints[clip->root].translation);
-        }
-        const auto layers = std::to_array<anim::BodyPoseLayer>(
-            {{anim::BodyLayerKind::Override, &state.sample, nullptr, &clip->mask, 1.0f}});
-        anim::EvaluateBodyLayers(out, layers, out, nullptr, nullptr, &state.scratch);
+        anim::ApplyActionLayer(*clip, out, state.sample, out, &state.scratch);
+        output.curveClip = clip;
         for (std::size_t i = 0; i < output.camera.size(); ++i) {
             output.camera[i] = SampleCurve(clip->camera, output.frame, i + 1);
         }
         for (std::size_t i = 0; i < clip->pivots.size(); ++i) {
-            output.pivotDegrees[i] = SampleCurve(clip->pivots[i].keys, output.frame, 1);
+            const auto& pivot = clip->pivots[i];
+            auto& value = pivot.translate ? output.pivotMetres[i] : output.pivotDegrees[i];
+            value = pivot.Sample(output.frame);
         }
-        // A variable-speed release or a skipped picture can reach contact earlier
-        // than the nominal rate predicts. Never ease through an anchor.
-        for (std::size_t i = 0; i < clip->markers.size(); ++i) {
-            const bool fresh = state.sequence != sequence || i >= delivered;
-            if (clip->markers[i].kind == anim::ActionEvent::Hit &&
-                state.progress >= state.times[i] &&
-                (fresh || progress < state.times[i] || state.progress == state.times[i])) {
-                state.duration = 0;
-                changed = false;
-                std::ranges::fill(state.fading, 0);
-                break;
-            }
+        if (contact) {
+            state.duration = 0;
+            changed = false;
+            std::ranges::fill(state.fading, 0);
         }
     } else {
         output.frame = 0;
-        output.camera = {};
     }
     ApplyLookAndResponse(motion, &state, out);
     const auto* outgoingUpper =
         changed && old && old->full ? m_actions->Find(old->item, old->action, m_style, false) : old;
     Transition(state,
+               cursor,
+               m_skeleton,
                old,
                outgoingUpper,
                changed,
                std::max(0.0f, seconds),
                CanPlantAction(motion.speed, motion.lying, true),
                out);
-    // The outgoing root velocity must not move the body during a planted transition.
-    std::ranges::copy(displacement, out.joints[root].translation);
-    std::ranges::copy(displacement, state.last.joints[root].translation);
 }
 
 } // namespace Luminumbra::Client

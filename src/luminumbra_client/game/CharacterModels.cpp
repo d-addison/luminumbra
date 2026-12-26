@@ -2,6 +2,8 @@
 
 #include "app/BodyKit.h"
 #include "luminumbra_common/animation/RigCompanion.h"
+#include "luminumbra_common/core/BoundedFile.h"
+#include "luminumbra_common/core/FilesystemPath.h"
 
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/quaternion.hpp>
@@ -12,8 +14,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
-#include <fstream>
-#include <iterator>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -27,12 +28,12 @@ namespace fs = std::filesystem;
 constexpr std::uintmax_t kMaxPackFileBytes = 1u << 20;
 
 std::string ReadSmallFile(const fs::path& path) {
-    std::error_code ec;
-    const auto size = fs::file_size(path, ec);
-    if (ec || size > kMaxPackFileBytes)
-        throw std::invalid_argument(path.filename().string() + " is missing or too large");
-    std::ifstream in(path, std::ios::binary);
-    return std::string{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    std::string text;
+    if (!Filesystem::ReadBoundedFile(path, kMaxPackFileBytes, text)) {
+        throw std::invalid_argument(Filesystem::GenericUtf8PathString(path.filename()) +
+                                    " is missing, unreadable or too large");
+    }
+    return text;
 }
 
 // The mesh the manifest of a kit names, beside the manifest.
@@ -41,7 +42,7 @@ fs::path MeshOf(const fs::path& manifest, const std::string& text) {
     const auto file = json.at("mesh").at("file").get<std::string>();
     if (file.empty() || file.find_first_of("/\\") != std::string::npos)
         throw std::invalid_argument("the kit names a mesh outside its own directory");
-    return manifest.parent_path() / file;
+    return manifest.parent_path() / Filesystem::PathFromUtf8(file);
 }
 
 float Wrap(float time, float duration) {
@@ -73,7 +74,10 @@ void CharacterFigure::Pose(const App::FigureMotion& motion,
                            float seconds,
                            App::FigurePlay& play,
                            anim::Pose& out) const {
-    if (m_actions && !play.actions) {
+    if (play.actions && play.actions->generation != m_actions) {
+        play.ResetModel();
+    }
+    if (m_actions && play.actionSlot && !play.actions) {
         Prepare(play, out);
     }
     const MoveInput input{.speed = motion.speed,
@@ -133,7 +137,7 @@ void CharacterFigure::Pose(const App::FigureMotion& motion,
         out = anim::MakeBindPose(m_skeleton);
     }
     if (m_actions && play.actions && play.actionSlot) {
-        LayerAction(motion, seconds, *play.actions, out);
+        LayerAction(motion, seconds, play, out);
     } else {
         ApplyLookAndResponse(motion, nullptr, out);
     }
@@ -169,15 +173,34 @@ std::optional<glm::mat4> CharacterFigure::HandFrame(const anim::Pose& pose) cons
 }
 
 const CharacterFigure* CharacterModels::Find(std::string_view race, CharacterRole role) const {
+    auto figure = Acquire(race, role);
+    if (figure) {
+        std::lock_guard lock(*m_mutex);
+        if (std::ranges::find(m_pinned, figure) == m_pinned.end()) {
+            m_pinned.push_back(figure);
+        }
+    }
+    return figure.get();
+}
+
+std::shared_ptr<const CharacterFigure> CharacterModels::Acquire(std::string_view race,
+                                                                CharacterRole role) const {
+    std::lock_guard lock(*m_mutex);
     for (const auto candidate : FallbackRoles(role)) {
         for (const auto& entry : m_figures)
             if (entry.race == race && entry.role == candidate)
-                return entry.figure.get();
+                return entry.figure;
     }
     return nullptr;
 }
 
 void CharacterModels::AssignTextureSets(std::int32_t first) {
+    std::lock_guard lock(*m_mutex);
+    AssignLocked(first);
+}
+
+void CharacterModels::AssignLocked(std::int32_t first) {
+    m_firstTexture = first;
     for (auto& entry : m_figures)
         entry.figure->m_texture_set = first + static_cast<std::int32_t>(entry.texture);
 }
@@ -199,6 +222,14 @@ const std::string& VisitorFigures::RaceOf(const luminumbra::body::BodyKey& key) 
     return m_default;
 }
 
+std::shared_ptr<const App::PlayerFigure>
+VisitorFigures::AcquireFigure(const luminumbra::body::BodyKey& key) const {
+    if (!m_models)
+        return {};
+    const auto& race = RaceOf(key);
+    return m_models->Acquire(race.empty() ? m_models->FirstRace() : race, CharacterRole::Visitor);
+}
+
 const App::PlayerFigure* VisitorFigures::FigureFor(const luminumbra::body::BodyKey& key) const {
     if (!m_models)
         return nullptr;
@@ -218,16 +249,27 @@ std::size_t CharacterModels::Load(const fs::path& root,
         if (entry.is_directory() && fs::exists(entry.path() / kCharacterPackFile))
             packs.push_back(entry.path());
     std::ranges::sort(packs);
-    const auto before = m_figures.size();
+    const auto before = size();
     for (const auto& pack : packs)
         LoadPack(pack, races, errors);
-    return m_figures.size() - before;
+    const auto after = size();
+    return after > before ? after - before : 0;
 }
 
 bool CharacterModels::LoadPack(const fs::path& directory,
                                const luminumbra::game::RaceBodies&,
                                std::vector<std::string>& errors) {
-    const std::string name = directory.filename().string();
+    return Publish(directory, errors, false);
+}
+
+bool CharacterModels::ReloadPack(const fs::path& directory, std::vector<std::string>& errors) {
+    return Publish(directory, errors, true);
+}
+
+bool CharacterModels::Publish(const fs::path& directory,
+                              std::vector<std::string>& errors,
+                              bool replace) {
+    const std::string name = Filesystem::GenericUtf8PathString(directory.filename());
     CharacterPack pack;
     std::vector<std::string> problems;
     try {
@@ -240,26 +282,29 @@ bool CharacterModels::LoadPack(const fs::path& directory,
         errors.push_back("character pack " + name + ": " + e.what());
         return false;
     }
-    if (std::ranges::any_of(m_figures, [&](const Entry& e) { return e.race == pack.race; })) {
-        errors.push_back("character pack " + name + ": race " + pack.race + " is already loaded");
-        return false;
-    }
     std::vector<Entry> made;
-    std::vector<TextureFiles> textures = m_textures;
+    std::vector<TextureFiles> stagedTextures;
+    anim::AnimDecodeBudget budget;
     try {
         for (int index = 0; index < static_cast<int>(CharacterRole::Count); ++index) {
             const auto role = static_cast<CharacterRole>(index);
             const auto& files = pack.Entry(role);
             if (files.kit.empty())
                 continue;
-            const fs::path manifest = directory / files.kit;
+            const fs::path manifest = directory / Filesystem::PathFromUtf8(files.kit);
             const std::string text = ReadSmallFile(manifest);
             // The pack is the installer's own, so its manifest is its own reviewed digest: the
             // files are still checked against what the manifest lists.
-            const auto actions = files.actions.empty() ? fs::path{} : directory / files.actions;
-            const auto kit = App::LoadBodyKit(manifest, luminumbra::body::Sha256Hex(text),
-                                              actions, files.actions_sha256);
-            auto figure = std::make_unique<CharacterFigure>();
+            const auto resolve = [&](const std::string& file) {
+                return file.empty() ? fs::path{} : directory / Filesystem::PathFromUtf8(file);
+            };
+            const auto actions = resolve(files.actions);
+            const auto kit = App::LoadBodyKit(manifest,
+                                              luminumbra::body::Sha256Hex(text),
+                                              actions,
+                                              files.actions_sha256,
+                                              &budget);
+            auto figure = std::make_shared<CharacterFigure>();
             figure->m_actions = kit.actions;
             figure->m_style = pack.action_style;
             if (kit.actions && std::ranges::any_of(kit.actions->clips, [&](const auto& row) {
@@ -356,22 +401,44 @@ bool CharacterModels::LoadPack(const fs::path& directory,
             }
             figure->m_speeds = speeds;
             const TextureFiles files_here{
-                files.albedo.empty() ? fs::path{} : directory / files.albedo,
-                files.normal.empty() ? fs::path{} : directory / files.normal,
-                files.orm.empty() ? fs::path{} : directory / files.orm};
-            const auto texture = static_cast<std::size_t>(std::ranges::find(textures, files_here) -
-                                                          textures.begin());
-            if (texture == textures.size())
-                textures.push_back(files_here);
-            made.push_back({pack.race, role, std::move(figure), texture});
+                resolve(files.albedo), resolve(files.normal), resolve(files.orm)};
+            made.push_back({pack.race, role, std::move(figure), stagedTextures.size()});
+            stagedTextures.push_back(files_here);
         }
     } catch (const std::exception& e) {
         errors.push_back("character pack " + name + ": " + e.what());
         return false;
     }
-    for (auto& entry : made)
-        m_figures.push_back(std::move(entry));
-    m_textures = std::move(textures);
+    std::lock_guard lock(*m_mutex);
+    const auto sameRace = [&](const Entry& entry) {
+        return entry.race == pack.race;
+    };
+    const auto existing = std::ranges::find_if(m_figures, sameRace);
+    if ((existing != m_figures.end()) != replace) {
+        errors.push_back("character pack " + name + ": race " + pack.race +
+                         (replace ? " is not loaded" : " is already loaded"));
+        return false;
+    }
+    auto textures = m_textures;
+    for (auto& entry : made) {
+        const auto& files = stagedTextures[entry.texture];
+        const auto found = std::ranges::find(textures, files);
+        entry.texture = static_cast<std::size_t>(found - textures.begin());
+        if (found == textures.end())
+            textures.push_back(files);
+        if (m_firstTexture) {
+            entry.figure->m_texture_set =
+                *m_firstTexture + static_cast<std::int32_t>(entry.texture);
+        }
+    }
+    // Keep the default race stable. All allocations precede the swap, so even a
+    // failure while assembling the new index leaves existing readers untouched.
+    auto figures = m_figures;
+    const auto position = existing - m_figures.begin();
+    std::erase_if(figures, sameRace);
+    figures.insert(figures.begin() + position, made.begin(), made.end());
+    m_figures.swap(figures);
+    m_textures.swap(textures);
     return true;
 }
 

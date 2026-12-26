@@ -22,15 +22,14 @@ OwnBody::Dress(const CharacterFigure* figure,
     }
     if (figure != m_figure) {
         m_figure = figure;
-        m_play = {};
+        m_play.ResetModel();
         figure->Prepare(m_play, m_pose);
     }
     figure->Pose(motion, seconds, m_play, m_pose);
-    anim::ComputeJointPalette(figure->skeleton(), m_pose, m_palette);
 
     auto frame = std::make_shared<Rendering::BodyViewFrame>(*host);
     frame->model = host->model * glm::scale(glm::mat4(1.0f), glm::vec3(figure->scale()));
-    frame->palette = m_palette;
+    anim::ComputeJointPalette(figure->skeleton(), m_pose, frame->palette);
     const auto hidden = figure->HeadHidden(0);
     frame->interior = {hidden.first, hidden.count};
     if (const auto hand = figure->HandFrame(m_pose))

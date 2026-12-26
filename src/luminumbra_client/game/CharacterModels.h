@@ -15,10 +15,12 @@
 #include <glm/glm.hpp>
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -41,6 +43,9 @@ public:
     }
     float scale() const override {
         return m_scale;
+    }
+    bool SupportsActions() const override {
+        return m_actions != nullptr;
     }
     void Prepare(App::FigurePlay& play, luminumbra::animation::Pose& out) const override;
     void Pose(const App::FigureMotion& motion,
@@ -80,7 +85,9 @@ public:
 
 private:
     friend class CharacterModels;
-    void LayerAction(const App::FigureMotion& motion, float seconds, App::ActionPlayback& state,
+    void LayerAction(const App::FigureMotion& motion,
+                     float seconds,
+                     App::FigurePlay& play,
                      luminumbra::animation::Pose& out) const;
     void ApplyLookAndResponse(const App::FigureMotion& motion, App::ActionPlayback* state,
                               luminumbra::animation::Pose& out) const;
@@ -88,7 +95,7 @@ private:
     luminumbra::animation::ActionStyle m_style = luminumbra::animation::ActionStyle::Realistic;
     std::string m_race;
     std::string m_mesh;
-    std::int32_t m_texture_set = 0;
+    std::atomic<std::int32_t> m_texture_set{0};
     float m_scale = 1.0f;
     luminumbra::animation::Skeleton m_skeleton;
     std::vector<luminumbra::animation::AnimationClip> m_clips;
@@ -114,15 +121,22 @@ public:
                   const luminumbra::game::RaceBodies& races,
                   std::vector<std::string>& errors);
 
+    // Replace all roles of a loaded race in one publication after successful staging.
+    bool ReloadPack(const std::filesystem::path& directory, std::vector<std::string>& errors);
     [[nodiscard]] bool empty() const {
-        return m_figures.empty();
+        return size() == 0;
     }
     [[nodiscard]] std::size_t size() const {
+        std::lock_guard lock(*m_mutex);
         return m_figures.size();
     }
+    [[nodiscard]] std::shared_ptr<const CharacterFigure> Acquire(std::string_view race,
+                                                                 CharacterRole role) const;
+    // Raw lookups pin the returned figure for this registry's lifetime. Live views use Acquire.
     [[nodiscard]] const CharacterFigure* Find(std::string_view race, CharacterRole role) const;
     // The race of the first pack, by name, or empty.
     [[nodiscard]] std::string FirstRace() const {
+        std::lock_guard lock(*m_mutex);
         return m_figures.empty() ? std::string{} : m_figures.front().race;
     }
     // The texture files of every figure, in the order of their sets, to append after the
@@ -134,7 +148,8 @@ public:
 
         bool operator==(const TextureFiles&) const = default;
     };
-    [[nodiscard]] const std::vector<TextureFiles>& textures() const {
+    [[nodiscard]] std::vector<TextureFiles> textures() const {
+        std::lock_guard lock(*m_mutex);
         return m_textures;
     }
     void AssignTextureSets(std::int32_t first);
@@ -142,18 +157,25 @@ public:
     // own. `Set` is built from an albedo, a normal and an orm path.
     template<typename Set>
     void AppendTextureSets(std::vector<Set>& sets) {
-        AssignTextureSets(static_cast<std::int32_t>(sets.size()));
+        std::lock_guard lock(*m_mutex);
+        AssignLocked(static_cast<std::int32_t>(sets.size()));
         for (const auto& files : m_textures)
             sets.push_back(Set{files.albedo, files.normal, files.orm});
     }
 
 private:
+    bool
+    Publish(const std::filesystem::path& directory, std::vector<std::string>& errors, bool replace);
+    void AssignLocked(std::int32_t first);
     struct Entry {
         std::string race;
         CharacterRole role;
-        std::unique_ptr<CharacterFigure> figure;
+        std::shared_ptr<CharacterFigure> figure;
         std::size_t texture = 0; // into m_textures
     };
+    std::unique_ptr<std::mutex> m_mutex = std::make_unique<std::mutex>();
+    mutable std::vector<std::shared_ptr<const CharacterFigure>> m_pinned;
+    std::optional<std::int32_t> m_firstTexture;
     std::vector<Entry> m_figures;
     std::vector<TextureFiles> m_textures;
 };
@@ -172,6 +194,8 @@ public:
         m_races.clear();
     }
     [[nodiscard]] const std::string& RaceOf(const luminumbra::body::BodyKey& key) const;
+    std::shared_ptr<const App::PlayerFigure>
+    AcquireFigure(const luminumbra::body::BodyKey& key) const override;
     const App::PlayerFigure* FigureFor(const luminumbra::body::BodyKey& key) const override;
 
 private:

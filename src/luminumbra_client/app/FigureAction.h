@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -52,12 +53,18 @@ struct FigureEvent {
     luminumbra::animation::ActionMarker marker;
 };
 
-struct ActionFrame {
-    const luminumbra::animation::ActionClip* clip = nullptr;
-    float frame = 0;
-    bool inHand = false;
+struct ActionCurves {
     luminumbra::animation::BodyVec3 camera{};
     std::array<float, luminumbra::animation::kMaxActionPivots> pivotDegrees{};
+    std::array<float, luminumbra::animation::kMaxActionPivots> pivotMetres{};
+};
+
+struct ActionFrame : ActionCurves {
+    const luminumbra::animation::ActionClip* clip = nullptr;
+    // Retain the part bindings while a cancelled action returns to rest.
+    const luminumbra::animation::ActionClip* curveClip = nullptr;
+    float frame = 0;
+    bool inHand = false;
     std::array<FigureEvent, 2 * luminumbra::animation::kMaxActionMarkers> events{};
     std::size_t count = 0;
     [[nodiscard]] std::span<const FigureEvent> delivered() const {
@@ -65,15 +72,27 @@ struct ActionFrame {
     }
 };
 
-// Reserved once at model binding. All clip pointers refer to the immutable figure's set.
-struct ActionPlayback {
-    ActionFrame output;
-    const luminumbra::animation::ActionClip* queued = nullptr;
+// The logical clock follows a body across model changes and visitor budget eviction.
+// Aliasing owners keep names valid until they can be resolved on the new generation.
+struct ActionCursor {
+    std::shared_ptr<const luminumbra::animation::ActionClip> current;
+    std::shared_ptr<const luminumbra::animation::ActionClip> queued;
     std::uint64_t queuedSequence = 0;
     std::uint64_t sequence = 0;
     std::size_t delivered = 0;
     std::array<float, luminumbra::animation::kMaxActionMarkers> times{};
     float progress = 0;
+    float furthest = 0; // remap a changed marker list even during a correction
+    float closing = -1;
+};
+
+struct ActionPlayback {
+    std::shared_ptr<const luminumbra::animation::ActionSet> generation;
+    ActionFrame output;
+    ActionCurves previousCurves;
+    ActionCurves lastCurves;
+    ActionCurves originCurves;
+    ActionCurves curveVelocity;
     float elapsed = 0;
     float duration = 0;
     float lastStep = 0;

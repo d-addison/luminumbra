@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -95,7 +96,7 @@ private:
         bool overhead = false;
         float stride = 0.0f; // radians
         bool seen = false;
-        const PlayerFigure* figure = nullptr; // null: the box figure
+        std::shared_ptr<const PlayerFigure> figure; // null: the box figure
         FigurePlay play;
     };
     [[nodiscard]] static float GestureOf(const Player& player);
@@ -104,7 +105,9 @@ private:
     void Draw(entt::registry& scene, Player& player, float seconds, float tick_seconds,
               const FigureAction* action) const;
 
-    void Dress(entt::registry& scene, Player& player, const PlayerFigure* figure) const;
+    void Dress(entt::registry& scene,
+               Player& player,
+               const std::shared_ptr<const PlayerFigure>& figure) const;
 
     const PlayerFigureSource* m_figures = nullptr;
     WallProbe m_wall;

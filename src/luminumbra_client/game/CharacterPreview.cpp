@@ -93,7 +93,7 @@ void CharacterPreview::Show(std::string_view race) {
     if (!m_models || race.empty())
         return;
     // The role other players are seen in: the head is there.
-    m_figure = m_models->Find(race, CharacterRole::Visitor);
+    m_figure = m_models->Acquire(race, CharacterRole::Visitor);
     if (!m_figure)
         return;
     m_entity = m_scene.create();
