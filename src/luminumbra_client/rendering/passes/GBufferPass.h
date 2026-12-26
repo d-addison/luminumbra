@@ -545,7 +545,6 @@ private:
         int albedo_layer = -1;
         bool two_sided = false;
         float wind_strength = 0.0f;
-        bool operator==(const ShadowCasterMaterial&) const = default;
     };
     static ShadowCasterMaterial classify_shadow_caster(const InstanceBatchCached& batch,
                                                        const ShadowCasterView& view);

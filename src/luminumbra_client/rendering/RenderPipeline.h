@@ -2001,7 +2001,7 @@ public:
 
 private:
     bool m_staticModelContentEnabled = true;
-    std::unordered_map<std::string, StaticModelTex> m_staticModelTextures; // meshPath -> layers
+    StaticModelTexLookup::Table m_staticModelTextures; // meshPath -> layers
 
 public:
     // Far-field tree impostors (default ON, LUMIN_TREE_IMPOSTORS=0 disables).
@@ -2110,8 +2110,7 @@ public:
     // supplies the trees. Returns false, and the mesh keeps plain green leaves, without them.
     bool share_leaf_texture(const std::string& mesh_path);
     const StaticModelTex* static_model_tex(const std::string& mesh_path) const {
-        const auto it = m_staticModelTextures.find(mesh_path);
-        return it == m_staticModelTextures.end() ? nullptr : &it->second;
+        return StaticModelTexLookup{m_staticModelTextures}(mesh_path);
     }
 
 private:

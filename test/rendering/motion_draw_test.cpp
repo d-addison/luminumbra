@@ -269,7 +269,7 @@ struct ObserveSubmissions {
 struct SubmissionScene : MotionScene {
     TestSupport::ScopedTempFile asset{"submission-", ".lmesh"};
     RenderView view = TestSupport::Authored::view(32);
-    StaticModelTex material;
+    StaticModelTexLookup::Table materials;
     ShadowPass shadow;
     ShadowPassInput light;
     entt::entity card = entt::null, actor = entt::null;
@@ -318,12 +318,11 @@ struct SubmissionScene : MotionScene {
         shadow.init_shader(input.root_path);
         ASSERT_TRUE(shadow.init_shadow_map(resources));
         glClearColor(0, 0, 0, 0);
+        auto& material = materials["held.lmesh"];
         material.albedoLayer = 0;
         material.doubleSided = true;
         input.static_model_texture_array = ctx.terrain_textures;
-        input.static_model_tex = [this](const std::string& path) {
-            return path == "held.lmesh" ? &material : nullptr;
-        };
+        input.static_model_tex = StaticModelTexLookup{materials};
         light.static_model_texture_array = input.static_model_texture_array;
         light.static_model_tex = input.static_model_tex;
         light.held_items = &pass;

@@ -3951,9 +3951,7 @@ void RenderPipeline::execute_stage_shadow(const Camera& camera) {
             shadow_input.held_items = m_gbuffer_pass.get();
             shadow_input.cascade_detail = m_last_render_pass_stats.model_detail.shadow_cascades;
             shadow_input.static_model_texture_array = m_scene_textures.model_albedo();
-            shadow_input.static_model_tex = [this](const std::string& path) {
-                return static_model_tex(path);
-            };
+            shadow_input.static_model_tex = StaticModelTexLookup{m_staticModelTextures};
         }
         if (m_frame_prepared.registry) {
             // Prepare once, including when only the selected fire needs shadows.
@@ -4041,9 +4039,7 @@ void RenderPipeline::execute_stage_shadow(const Camera& camera) {
         const bool props = m_shadow_pass->tree_casters_enabled() && !m_far_world_paired &&
                            m_frame_prepared.registry;
         const decltype(GBufferPassInput::static_model_tex) lookup =
-            [this](const std::string& path) {
-                return static_model_tex(path);
-            };
+            StaticModelTexLookup{m_staticModelTextures};
         if (props || shadow_input.held_items)
             local.submit_casters = [&](Shader& caster, const glm::vec4(&planes)[6]) {
                 const GBufferPass::ShadowCasterView view{.camera_position = camera.Position,
