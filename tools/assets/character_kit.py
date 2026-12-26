@@ -5,7 +5,7 @@ The sources (a skinned GLB, its .body_rig_source.json and the PNG maps) are made
 and are never committed. Run this again whenever a new GLB with the same skeleton arrives:
 
     python3 -I -B tools/assets/character_kit.py lowhead \
-        --source /build/luminumbra/characters/lowhead --asset-processor <path>/asset_processor
+        --source <character folder> --asset-processor <path>/asset_processor
 
 The recipe tools/assets/character_kits/<race>.json names the files, the corrections applied to
 the rig source and the checks. The tool
