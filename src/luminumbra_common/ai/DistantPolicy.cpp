@@ -1,5 +1,6 @@
 #include "DistantPolicy.h"
 
+#include "CreatureAttackParams.h"
 #include "DistantContentLimits.h"
 #include "core/CaptureContentPaths.h"
 #include "core/JsonCompare.h"
@@ -87,7 +88,8 @@ void ValidateSpecies(const Json& value) {
           "biomes",
           "brain",
           "genome_ranges",
-          "flight"});
+          "flight",
+          "attack"});
     Require(!value.contains("schema") || value.at("schema") == "luminumbra.creature.species.v1",
             "Unknown creature species schema");
     const auto name = [](const Json& text) {
@@ -147,6 +149,11 @@ void ValidateSpecies(const Json& value) {
               "max_precipitation", "ground_urge_seconds"});
         for (const auto& item : flight)
             Number(item, 0, 3600);
+    }
+    if (value.contains("attack")) {
+        CreatureAttackParams attack;
+        std::string error;
+        Require(ParseCreatureAttack(value.at("attack"), attack, error), error.c_str());
     }
     if (value.contains("genome_ranges")) {
         const auto& genes = value.at("genome_ranges");

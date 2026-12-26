@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <optional>
@@ -46,6 +47,17 @@ using Threat = Comp::CreatureThreatComponent;
 
 constexpr std::array<const char*, 3> kHunters{"gloomstalker", "mire_lurker", "ridgeback_stalker"};
 constexpr auto& kT = HunterAttacks::kTuning;
+
+// A test root has no animals of its own. With `everything`, wild ones are placed too.
+void WithAnimals(const Support::HeadlessRoot& root, bool everything) {
+    const auto from =
+        Luminumbra::Filesystem::PathFromUtf8(LUMINUMBRA_SOURCE_ROOT) / "data" / "common";
+    const auto to = root.path() / "data" / "common" / (everything ? "" : "creatures");
+    std::filesystem::copy(everything ? from : from / "creatures",
+                          to,
+                          std::filesystem::copy_options::recursive |
+                              std::filesystem::copy_options::overwrite_existing);
+}
 
 void WithItems(GameSession& world) {
     static const auto items = [] {
@@ -77,6 +89,7 @@ protected:
     // One player, and only the animals of the test.
     void SetUp() override {
         jobs.startup(1);
+        WithAnimals(root, false);
         session = Support::SessionBodyWorld(root.root_string(), jobs, players, {}, WithItems);
         session->ConfigureOwnerContinuation(avatars, 0, false, false);
         ASSERT_NO_FATAL_FAILURE(Join(1, kX, kZ));
@@ -736,7 +749,8 @@ RunBesidePlayer(Luminumbra::JobSystem& jobs, const std::string& root, bool attac
 }
 
 TEST(HunterPopulation, AttackingPlayersNeitherWipesHuntersOutNorMultipliesThem) {
-    Support::HeadlessRoot root;
+    const Support::HeadlessRoot root;
+    WithAnimals(root, true);
     Luminumbra::JobSystem jobs;
     jobs.startup(1);
     // LUMINUMBRA_LONG_POPULATION=1 runs six hours instead of ten minutes.
