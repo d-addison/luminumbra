@@ -55,7 +55,9 @@ public:
     template<typename Build>
     Entry get(const Key& key, Build&& build) {
         Entry entry;
-        const auto keep = [&](const Entry& value) { entry = value; };
+        const auto keep = [&](const Entry& value) {
+            entry = value;
+        };
         if (read(key, keep))
             return entry;
         {
