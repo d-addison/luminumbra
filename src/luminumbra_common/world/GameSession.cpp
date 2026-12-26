@@ -3148,6 +3148,8 @@ luminumbra::core::SimulationIdentityValues GameSession::EffectiveIdentityValues(
         m_ecologyTuning.energy_rest_recover;
     values.scalars[static_cast<std::size_t>(SysParam::EcoEnergySleepRecover)] =
         m_ecologyTuning.energy_sleep_recover;
+    values.scalars[static_cast<std::size_t>(SysParam::EcoPredatorHungerGrowth)] =
+        m_ecologyTuning.predator_hunger_growth_per_second;
     values.scalars[static_cast<std::size_t>(SysParam::EcoHungerGrowth)] =
         m_ecologyTuning.hunger_growth_per_second;
     values.scalars[static_cast<std::size_t>(SysParam::EcoHungerGrazeSate)] =
@@ -3202,6 +3204,12 @@ luminumbra::core::SimulationIdentityValues GameSession::EffectiveIdentityValues(
         m_reproductionTuning.courtship_ticks;
     values.scalars[static_cast<std::size_t>(SysParam::ReproSpawnRadius)] =
         m_reproductionTuning.spawn_radius;
+    values.scalars[static_cast<std::size_t>(SysParam::ReproLifespanMinTicks)] =
+        m_reproductionTuning.lifespan_min_ticks;
+    values.scalars[static_cast<std::size_t>(SysParam::ReproLifespanMaxTicks)] =
+        m_reproductionTuning.lifespan_max_ticks;
+    values.scalars[static_cast<std::size_t>(SysParam::ReproOldAgePercent)] =
+        m_reproductionTuning.old_age_percent;
     values.scalars[static_cast<std::size_t>(SysParam::ForagingDeposit)] = m_foragingTuning.deposit;
     values.scalars[static_cast<std::size_t>(SysParam::ForagingTrailWeight)] =
         m_foragingTuning.trail_weight;

@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -10,6 +11,7 @@
 #include <nlohmann/json.hpp>
 
 #include "DistantContentLimits.h"
+#include "LifeStage.h"
 #include "world/ActiveRegionLedger.h"
 #include "world/GroundObjectStore.h"
 
@@ -91,6 +93,8 @@ struct FounderCreature {
     bool predator;
     bool nocturnal;
     bool female;
+    // Set for worlds with natural lifetimes. Others found animals that never die of old age.
+    std::optional<StartingLife> life = std::nullopt;
 };
 // Gives an empty entity the durable components of a region-owned animal. The caller
 // owns the persistent id and destroys the entity if the admission is refused.

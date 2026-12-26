@@ -706,7 +706,7 @@ public:
     // Capacity/lifespan use fixed session rules until a versioned config identity admits
     // overrides. Low-level tick callers can still use fast synthetic lifecycle tuning.
     void SetReproductionTuning(const luminumbra::ai::ReproductionTuning& t);
-    [[nodiscard]] const luminumbra::ai::ReproductionTuning& ReproductionRules() const {
+    [[nodiscard]] const luminumbra::ai::ReproductionTuning& GetReproductionTuning() const {
         return m_reproductionTuning;
     }
     void SetCircadianAmplitude(float a) {

@@ -345,6 +345,12 @@ bool ValidBootDescriptor(const BootDescriptor& boot, std::string& error) {
             }
         }
     }
+    for (const auto bits : boot.lifetime_bits) {
+        if ((bits & UINT64_C(0x7ff0000000000000)) == UINT64_C(0x7ff0000000000000)) {
+            error = "non-finite authority boot scalar";
+            return false;
+        }
+    }
     return true;
 }
 
@@ -359,7 +365,11 @@ bool EncodeBootDescriptor(const BootDescriptor& boot,
     std::vector<std::uint8_t> bytes;
     bytes.reserve(BootDescriptor::kMaxEncodedBytes);
     bytes.insert(bytes.end(), kBootMagic.begin(), kBootMagic.end());
-    PutU16(bytes, boot.bodies ? BootDescriptor::kVersion : BootDescriptor::kLegacyVersion);
+    const bool lifetimes = boot.lifetime_bits != BootDescriptor::kDefaultLifetimeBits;
+    PutU16(bytes,
+           lifetimes     ? BootDescriptor::kLifetimesVersion
+           : boot.bodies ? BootDescriptor::kVersion
+                         : BootDescriptor::kLegacyVersion);
     PutU32(bytes, boot.authority_rules_revision);
     PutU32(bytes, boot.resolved_world_seed);
     PutU32(bytes, boot.seed_conversion_version);
@@ -391,6 +401,13 @@ bool EncodeBootDescriptor(const BootDescriptor& boot,
     PutU8(bytes, static_cast<std::uint8_t>(boot.planted_roster));
     PutU8(bytes, static_cast<std::uint8_t>(boot.moving_anchor));
     PutU8(bytes, static_cast<std::uint8_t>(boot.water_smoke));
+    if (lifetimes) {
+        PutU16(bytes, BootDescriptor::kLifetimeParamCount);
+        for (const auto bits : boot.lifetime_bits) {
+            PutU64(bytes, bits);
+        }
+        PutU8(bytes, static_cast<std::uint8_t>(boot.bodies.has_value()));
+    }
     if (boot.bodies) {
         const auto body_bytes = EncodeBodyBoot(*boot.bodies);
         bytes.insert(bytes.end(), body_bytes.begin(), body_bytes.end());
@@ -414,7 +431,8 @@ bool DecodeBootDescriptor(std::span<const std::uint8_t> bytes,
         return false;
     }
     if (magic != kBootMagic ||
-        (version != BootDescriptor::kLegacyVersion && version != BootDescriptor::kVersion) ||
+        (version != BootDescriptor::kLegacyVersion && version != BootDescriptor::kVersion &&
+         version != BootDescriptor::kLifetimesVersion) ||
         (version == BootDescriptor::kLegacyVersion &&
          bytes.size() > BootDescriptor::kLegacyMaxEncodedBytes)) {
         error = "bad authority boot magic or unsupported descriptor version";
@@ -493,7 +511,29 @@ bool DecodeBootDescriptor(std::span<const std::uint8_t> bytes,
         return false;
     }
     boot.weather_rain_scale_mm = std::bit_cast<std::int32_t>(rain_bits);
-    if (version == BootDescriptor::kVersion) {
+    bool has_bodies = version == BootDescriptor::kVersion;
+    if (version == BootDescriptor::kLifetimesVersion) {
+        if (!cursor.GetU16(count)) {
+            return false;
+        }
+        if (count != BootDescriptor::kLifetimeParamCount) {
+            error = "unsupported authority boot lifetime count";
+            return false;
+        }
+        for (auto& bits : boot.lifetime_bits) {
+            if (!cursor.GetU64(bits)) {
+                return false;
+            }
+        }
+        if (boot.lifetime_bits == BootDescriptor::kDefaultLifetimeBits) {
+            error = "authority boot lifetimes repeat the defaults";
+            return false;
+        }
+        if (!boolean(has_bodies)) {
+            return false;
+        }
+    }
+    if (has_bodies) {
         if (!DecodeBodyBoot(bytes.subspan(cursor.pos), boot.bodies.emplace())) {
             error = "invalid body boot or stale roster digest";
             return false;

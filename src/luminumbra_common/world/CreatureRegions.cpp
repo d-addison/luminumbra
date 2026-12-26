@@ -11,6 +11,7 @@
 #include "systems/PhysicsSystem.h"
 #include "world/DrinkingPlaces.h"
 #include "world/RegionPopulator.h"
+#include "world/RegionRng.h"
 #include "world/TerrainSpawn.h"
 #include "world/WildlifeGround.h"
 
@@ -18,6 +19,7 @@
 #include <cmath>
 #include <limits>
 #include <map>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <tuple>
@@ -110,6 +112,11 @@ void GameSession::PopulateActiveRegions() {
                 const auto* species = m_speciesTable->Find(founder.species);
                 if (!species)
                     throw std::invalid_argument("Missing regional founder species");
+                std::optional<luminumbra::ai::StartingLife> life;
+                if (m_reproductionTuning.NaturalLifetimes()) {
+                    const RegionRng rng(m_numericSeed, key, RegionRngTag::Lifetimes, tick, next);
+                    life = luminumbra::ai::DrawStartingLife(m_reproductionTuning, rng.draw(0));
+                }
                 luminumbra::ai::InstallFounderCreature(m_registry,
                                                        created.back(),
                                                        {.persistent_id = next++,
@@ -119,7 +126,8 @@ void GameSession::PopulateActiveRegions() {
                                                         .species = founder.species,
                                                         .predator = species->predator,
                                                         .nocturnal = species->nocturnal,
-                                                        .female = founder.female});
+                                                        .female = founder.female,
+                                                        .life = life});
                 // Use the promotion radius on first entry. The current owner stamp
                 // prevents a founder consuming a cadence before its first full tick.
                 EnterCoarseSimulation(created.back());

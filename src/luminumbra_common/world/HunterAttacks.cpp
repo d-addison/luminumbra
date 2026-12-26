@@ -360,7 +360,7 @@ void HunterAttacks::Decide(GameSession& session, std::uint64_t tick) {
         const auto* genome = registry.try_get<Comp::CreatureGenomeComponent>(entity);
         hunter.rested =
             creature.last_action != static_cast<int>(ai::CreatureAction::Sleep) &&
-            (!genome || genome->age_ticks >= session.ReproductionRules().maturity_ticks) &&
+            (!genome || genome->age_ticks >= session.GetReproductionTuning().maturity_ticks) &&
             !(wound && tick - wound->hit_tick < kT.flee_ticks + hunter.params->calm_ticks);
         hunter.warm = scene.NearFire(hunter.at);
         (threat ? busy : calm).push_back(hunter);
