@@ -101,7 +101,9 @@ public:
         float coverage;
     };
     // Call after prepare_shadow_casters, once the two light volumes are known.
-    void prepare_bush_casters(const RenderContext& ctx, const ShadowPassInput& input);
+    void prepare_bush_casters(const RenderContext& ctx,
+                              const ShadowPassInput& input,
+                              glm::vec2 splits = {15.f, 40.f});
     std::size_t bush_caster_visits() const;
     std::span<const BushCaster> bush_casters(std::size_t layer) const;
     std::uint64_t bush_caster_revision(std::size_t layer) const;
@@ -515,7 +517,8 @@ private:
                                  std::size_t& cached);
     void clear_static_prop_cache();
     void remove_static_prop(std::size_t slot);
-    void index_tree_region(StaticPropRegionKey key);
+    void index_caster_region(StaticPropRegionKey key, bool bushes);
+    const Mesh* bush_caster_mesh(const CachedStaticProp& prop) const;
     std::vector<std::size_t> m_fireProps; // cache slots with live fire
 
     // Reused across frames (avoid per-frame unordered_map / vector reallocation).

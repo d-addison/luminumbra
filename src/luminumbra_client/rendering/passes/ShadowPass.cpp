@@ -147,7 +147,8 @@ ShadowPass::execute(const RenderContext& ctx,
     if (input.bush_casters && m_tree_casters_enabled && !ctx.frozen_replay &&
         PerformanceLevers().Enabled(PerfLever::BushShadows) && m_caster_shader &&
         m_caster_shader->IsValid()) {
-        input.bush_casters->prepare_bush_casters(ctx, input);
+        input.bush_casters->prepare_bush_casters(
+            ctx, input, {m_cascade_splits[1], m_cascade_splits[2]});
         for (std::size_t i = 0; i < bushDepth.size(); ++i) {
             const auto revision = input.bush_casters->bush_caster_revision(i);
             if (revision != 0) {

@@ -3882,13 +3882,15 @@ void RenderPipeline::execute_stage_shadow(const Camera& camera) {
                                              !m_gbuffer_pass->shadow_caster_positions().empty() ||
                                                  m_gbuffer_pass->has_authored_casters());
         ShadowPassInput shadow_input;
-        if (m_shadow_pass->tree_casters_enabled() && !m_far_world_paired &&
-            m_frame_prepared.registry && m_runtime_lighting.cascaded_shadows &&
+        const bool staticProps =
+            !m_far_world_paired && m_frame_prepared.registry &&
+            m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Terrain);
+        if (staticProps && m_shadow_pass->tree_casters_enabled() &&
+            m_runtime_lighting.cascaded_shadows &&
             PerformanceLevers().Enabled(PerfLever::BushShadows)) {
             shadow_input.bush_casters = m_gbuffer_pass.get();
         }
-        if (!m_far_world_paired && m_frame_prepared.registry &&
-            m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Terrain) &&
+        if (staticProps &&
             m_gbuffer_pass->prepare_held_items(shadow_ctx, *m_frame_prepared.registry)) {
             shadow_input.held_items = m_gbuffer_pass.get();
         }
