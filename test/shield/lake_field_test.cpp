@@ -187,6 +187,9 @@ TEST(LakeField, ColumnsAreTheSameInEveryOrderAndFromAWarmCache) {
     }
     for (const auto& result : results)
         EXPECT_EQ(result, forward);
+    EXPECT_EQ(shared.work().noise_samples, forward_field.work().noise_samples)
+        << "threads that need the same lake wait for one of them";
+    EXPECT_EQ(shared.work().ground_samples, forward_field.work().ground_samples);
 }
 
 std::vector<fs::path> Presets() {

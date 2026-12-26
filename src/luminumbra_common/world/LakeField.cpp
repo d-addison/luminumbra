@@ -302,30 +302,48 @@ std::shared_ptr<const LakeField::Lake> LakeField::build_candidate(const Shape& s
     return lake;
 }
 
-std::shared_ptr<const LakeField::Shape> LakeField::shape(Key cell) const {
+template<typename Value, typename Build>
+std::shared_ptr<const Value> LakeField::once(std::map<Key, std::shared_ptr<const Value>>& entries,
+                                             std::set<Key>& building,
+                                             Key cell,
+                                             Build&& build) const {
     {
         const std::shared_lock lock(m_mutex);
-        if (const auto found = m_shapes.find(cell); found != m_shapes.end())
+        if (const auto found = entries.find(cell); found != entries.end())
             return found->second;
     }
-    auto built = std::make_shared<const Shape>(build_shape(cell));
-    const std::unique_lock lock(m_mutex);
-    auto result = m_shapes.try_emplace(cell, std::move(built)).first->second;
-    EvictFarthest(m_shapes, cell);
-    return result;
+    std::unique_lock lock(m_mutex);
+    m_built.wait(lock, [&] { return !building.contains(cell); });
+    if (const auto found = entries.find(cell); found != entries.end())
+        return found->second;
+    building.insert(cell);
+    lock.unlock();
+    std::shared_ptr<const Value> value;
+    try {
+        value = build();
+    } catch (...) {
+        lock.lock();
+        building.erase(cell);
+        m_built.notify_all();
+        throw;
+    }
+    lock.lock();
+    building.erase(cell);
+    m_built.notify_all();
+    entries.try_emplace(cell, value);
+    EvictFarthest(entries, cell);
+    return value;
+}
+
+std::shared_ptr<const LakeField::Shape> LakeField::shape(Key cell) const {
+    return once(m_shapes, m_building_shapes, cell, [&] {
+        return std::make_shared<const Shape>(build_shape(cell));
+    });
 }
 
 std::shared_ptr<const LakeField::Lake> LakeField::candidate(Key cell) const {
-    {
-        const std::shared_lock lock(m_mutex);
-        if (const auto found = m_candidates.find(cell); found != m_candidates.end())
-            return found->second;
-    }
-    auto built = build_candidate(*shape(cell));
-    const std::unique_lock lock(m_mutex);
-    auto result = m_candidates.try_emplace(cell, std::move(built)).first->second;
-    EvictFarthest(m_candidates, cell);
-    return result;
+    return once(
+        m_candidates, m_building_candidates, cell, [&] { return build_candidate(*shape(cell)); });
 }
 
 bool LakeField::Touch(const Lake& a, const Lake& b) {
