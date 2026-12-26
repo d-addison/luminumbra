@@ -356,8 +356,8 @@ TEST_F(RhiVulkanGBuffer, MatchesActorsWithTheirPreviousPose) {
     // Changing only the shared normal must reach the G-buffer even beside a private page.
     const auto flat = gl_values(pass.gbuffer().normal());
     const auto colour = gl_values(pass.gbuffer().albedo());
-    context.skinned_normals =
-        RenderProbe::Array(registry, "tilted_normals", array({{227, 128, 210, 255}}));
+    context.skinned_normals = RenderProbe::Array(
+        registry, "tilted_normals", array({{227, 128, 210, 255}, {227, 128, 210, 255}}));
     frame();
     EXPECT_EQ(skinned(), 12u);
     EXPECT_NE(gl_values(pass.gbuffer().normal()), flat);
