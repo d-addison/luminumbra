@@ -913,6 +913,24 @@ class UploadBudgetWiring(unittest.TestCase):
                      "DirectWaterSelectionInvalidatesForDryAndInvalidGrids"):
             self.assertIn("TEST(AsyncWaterMeshing, " + name + ")", async_tests)
 
+    def test_only_the_loading_screen_gets_the_long_far_land_slice(self):
+        # Its 50 ms would be a visible hitch in play, where a pump gets 2 ms (#3004).
+        loading = "UploadPresentation::Loading"
+        preload = body(self.main, "auto wait_for_world_presentation =")
+        self.assertEqual(preload.count(loading), 1)
+        screens = ("main_client.cpp", "WorldgenPreview.cpp")  # the second draws the menu's card
+        for path in (ROOT / "src/luminumbra_client").rglob("*.cpp"):
+            passed = len(re.findall(re.escape(loading) + r"\s*\)", read(path)))
+            self.assertEqual(passed, int(path.name in screens), path)
+        pipeline = read(ROOT / "src/luminumbra_client/rendering/RenderPipeline.cpp")
+        self.assertIn("const bool loading = presentation == UploadPresentation::Loading;", pipeline)
+        self.assertEqual(len(re.findall(r"controller->Pump\(", pipeline)), 1)
+        self.assertIn("warmup, before_copy, loading);", pipeline)
+        loading_state = self.main.index("case GameState::WORLD_LOADING:")
+        play = self.main.index("case GameState::IN_GAME:")
+        self.assertIn("wait_for_world_presentation()", self.main[loading_state:play])
+        self.assertNotIn("wait_for_world_presentation", self.main[play:])
+
     def test_world_presentation_blocks_both_entry_paths_and_timelapse(self):
         preload = body(self.main, "auto wait_for_world_presentation =")
         self.assertNotIn("world->update(", preload)
