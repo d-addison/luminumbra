@@ -429,6 +429,7 @@ private:
         bool impostorLeaf = false;
         bool leafPart = false;        // a leaf mesh, before one is chosen to represent its tree
         bool terrainAnchored = false; // procedural rocks/shrubs retain their generated support
+        bool bush = false;            // changes its mesh by kBushLodDistance
         // Index into m_anchorChunks for terrain-anchored props, resolved at cache build.
         std::uint32_t anchorSlot = std::numeric_limits<std::uint32_t>::max();
         StaticPropRegionKey region{};

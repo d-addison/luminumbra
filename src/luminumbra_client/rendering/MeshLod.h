@@ -60,6 +60,22 @@ inline constexpr int LodPixelLimit(bool held, bool hero) {
     return held || hero ? 1 : 2;
 }
 
+// Bushes stand by the thousand, so their budget is set in metres and not in pixels. A bush of
+// size 1 takes its next mesh at these distances, one twice as big at twice as far.
+inline constexpr std::array<float, 3> kBushLodDistance{20.f, 50.f, 150.f};
+
+// The chain that makes SelectMeshLod() switch there at any resolution and zoom. The quality
+// setting and the hysteresis still apply. The last mesh stays for the farthest level.
+inline MeshLodChain BushLodChain(const LodView& view) {
+    MeshLodChain chain;
+    if (view.focalPixels > 0 && std::isfinite(view.focalPixels))
+        for (std::size_t i = 0; i < kBushLodDistance.size(); ++i)
+            chain.deviation[i + 1] = kBushLodDistance[i] *
+                                     static_cast<float>(LodPixelLimit(false, false)) /
+                                     view.focalPixels;
+    return chain;
+}
+
 struct LodChoice {
     int level;
     int history; // Unshifted level, or -1 before the first measured selection.
