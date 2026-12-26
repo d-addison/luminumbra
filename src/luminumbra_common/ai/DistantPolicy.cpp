@@ -1,6 +1,5 @@
 #include "DistantPolicy.h"
 
-#include "CreatureAttackParams.h"
 #include "DistantContentLimits.h"
 #include "core/CaptureContentPaths.h"
 #include "core/JsonCompare.h"
@@ -151,9 +150,12 @@ void ValidateSpecies(const Json& value) {
             Number(item, 0, 3600);
     }
     if (value.contains("attack")) {
-        CreatureAttackParams attack;
-        std::string error;
-        Require(ParseCreatureAttack(value.at("attack"), attack, error), error.c_str());
+        // The species registry checks the names and the range of each field.
+        const auto& attack = value.at("attack");
+        Require(attack.is_object(), "Invalid creature attack");
+        for (const auto& item : attack)
+            if (!item.is_string())
+                Number(item, 0, 1'000'000);
     }
     if (value.contains("genome_ranges")) {
         const auto& genes = value.at("genome_ranges");
