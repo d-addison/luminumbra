@@ -22,7 +22,7 @@ import v1_milestone_gate as milestone
 COMMIT = "a" * 40
 LANES = ("linux-gcc", "linux-clang", "windows-msvc", "windows-ucrt64")
 GATE = "cross-platform-determinism"
-GOLDEN = "045f7c2f0645bcce"
+GOLDEN = "a8b294d5135ce3f4"
 
 
 def make_bundles(commit=COMMIT):

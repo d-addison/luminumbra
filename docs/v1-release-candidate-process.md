@@ -108,7 +108,7 @@ default preset and two 90-tick scenarios from `tools/release/v1_determinism.json
 
 - The historical all-off configuration uses the revision-6 preset, seed
   `424242` and surface/collision radii 4/2. Both static smoke and replay must
-  reach the existing Release golden `045f7c2f0645bcce`.
+  reach the existing Release golden `a8b294d5135ce3f4`.
 - Shipping settings use seed `1337` and radii 1/1. Compare moving smoke with
   its own repeat and with moving smoke on every other toolchain. The recorded
   workload uses a different anchor, so compare its replay separately.

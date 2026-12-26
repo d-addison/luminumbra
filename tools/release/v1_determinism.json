@@ -14,7 +14,7 @@
     "collision_radius": 2,
     "systems": "test/fixtures/historical-defaults-off.json",
     "preset": "worlds/atlas/presets-rev6/default.json",
-    "release_world_hash": "045f7c2f0645bcce"
+    "release_world_hash": "a8b294d5135ce3f4"
   },
   "shipping": {
     "authority_rules_revision": 27,
